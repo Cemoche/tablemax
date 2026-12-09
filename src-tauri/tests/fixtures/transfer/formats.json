@@ -1,0 +1,1494 @@
+[
+  {
+    "name": "csv: delimiter, quotes and line breaks",
+    "dialect": "postgres",
+    "object": {"schema":"public","name":"notes"},
+    "columns": ["id","note"],
+    "rows": [
+      [{"t":"int","v":1}, {"t":"text","v":"a,b"}],
+      [{"t":"int","v":2}, {"t":"text","v":"say \"hi\""}],
+      [{"t":"int","v":3}, {"t":"text","v":"line1\nline2"}],
+      [{"t":"int","v":4}, {"t":"text","v":"cr\rx"}],
+      [{"t":"int","v":5}, {"t":"text","v":"crlf\r\nx"}],
+      [{"t":"int","v":6}, {"t":"text","v":"  padded  "}],
+      [{"t":"int","v":7}, {"t":"text","v":"semi;colon\ttab|pipe"}],
+      [{"t":"int","v":8}, {"t":"text","v":"\""}],
+      [{"t":"int","v":9}, {"t":"text","v":","}]
+    ],
+    "copy": {
+      "csv": "1,\"a,b\"\r\n2,\"say \"\"hi\"\"\"\r\n3,\"line1\nline2\"\r\n4,\"cr\rx\"\r\n5,\"crlf\r\nx\"\r\n6,  padded  \r\n7,semi;colon\ttab|pipe\r\n8,\"\"\"\"\r\n9,\",\"",
+      "csvHeader": "id,note\r\n1,\"a,b\"\r\n2,\"say \"\"hi\"\"\"\r\n3,\"line1\nline2\"\r\n4,\"cr\rx\"\r\n5,\"crlf\r\nx\"\r\n6,  padded  \r\n7,semi;colon\ttab|pipe\r\n8,\"\"\"\"\r\n9,\",\"",
+      "tsv": "id\tnote\n1\ta,b\n2\t\"say \"\"hi\"\"\"\n3\t\"line1\nline2\"\n4\t\"cr\rx\"\n5\t\"crlf\r\nx\"\n6\t  padded  \n7\t\"semi;colon\ttab|pipe\"\n8\t\"\"\"\"\n9\t,",
+      "json": "[\n  {\n    \"id\": 1,\n    \"note\": \"a,b\"\n  },\n  {\n    \"id\": 2,\n    \"note\": \"say \\\"hi\\\"\"\n  },\n  {\n    \"id\": 3,\n    \"note\": \"line1\\nline2\"\n  },\n  {\n    \"id\": 4,\n    \"note\": \"cr\\rx\"\n  },\n  {\n    \"id\": 5,\n    \"note\": \"crlf\\r\\nx\"\n  },\n  {\n    \"id\": 6,\n    \"note\": \"  padded  \"\n  },\n  {\n    \"id\": 7,\n    \"note\": \"semi;colon\\ttab|pipe\"\n  },\n  {\n    \"id\": 8,\n    \"note\": \"\\\"\"\n  },\n  {\n    \"id\": 9,\n    \"note\": \",\"\n  }\n]",
+      "insert": "INSERT INTO \"public\".\"notes\" (\"id\", \"note\") VALUES (1, 'a,b');\nINSERT INTO \"public\".\"notes\" (\"id\", \"note\") VALUES (2, 'say \"hi\"');\nINSERT INTO \"public\".\"notes\" (\"id\", \"note\") VALUES (3, 'line1\nline2');\nINSERT INTO \"public\".\"notes\" (\"id\", \"note\") VALUES (4, 'cr\rx');\nINSERT INTO \"public\".\"notes\" (\"id\", \"note\") VALUES (5, 'crlf\r\nx');\nINSERT INTO \"public\".\"notes\" (\"id\", \"note\") VALUES (6, '  padded  ');\nINSERT INTO \"public\".\"notes\" (\"id\", \"note\") VALUES (7, 'semi;colon\ttab|pipe');\nINSERT INTO \"public\".\"notes\" (\"id\", \"note\") VALUES (8, '\"');\nINSERT INTO \"public\".\"notes\" (\"id\", \"note\") VALUES (9, ',');"
+    },
+    "file": {
+      "csv": "id,note\r\n1,\"a,b\"\r\n2,\"say \"\"hi\"\"\"\r\n3,\"line1\nline2\"\r\n4,\"cr\rx\"\r\n5,\"crlf\r\nx\"\r\n6,  padded  \r\n7,semi;colon\ttab|pipe\r\n8,\"\"\"\"\r\n9,\",\"\r\n",
+      "tsv": "id\tnote\n1\ta,b\n2\t\"say \"\"hi\"\"\"\n3\t\"line1\nline2\"\n4\t\"cr\rx\"\n5\t\"crlf\r\nx\"\n6\t  padded  \n7\t\"semi;colon\ttab|pipe\"\n8\t\"\"\"\"\n9\t,\n",
+      "json": "[\n  {\n    \"id\": 1,\n    \"note\": \"a,b\"\n  },\n  {\n    \"id\": 2,\n    \"note\": \"say \\\"hi\\\"\"\n  },\n  {\n    \"id\": 3,\n    \"note\": \"line1\\nline2\"\n  },\n  {\n    \"id\": 4,\n    \"note\": \"cr\\rx\"\n  },\n  {\n    \"id\": 5,\n    \"note\": \"crlf\\r\\nx\"\n  },\n  {\n    \"id\": 6,\n    \"note\": \"  padded  \"\n  },\n  {\n    \"id\": 7,\n    \"note\": \"semi;colon\\ttab|pipe\"\n  },\n  {\n    \"id\": 8,\n    \"note\": \"\\\"\"\n  },\n  {\n    \"id\": 9,\n    \"note\": \",\"\n  }\n]\n",
+      "insert": "INSERT INTO \"public\".\"notes\" (\"id\", \"note\") VALUES (1, 'a,b');\nINSERT INTO \"public\".\"notes\" (\"id\", \"note\") VALUES (2, 'say \"hi\"');\nINSERT INTO \"public\".\"notes\" (\"id\", \"note\") VALUES (3, 'line1\nline2');\nINSERT INTO \"public\".\"notes\" (\"id\", \"note\") VALUES (4, 'cr\rx');\nINSERT INTO \"public\".\"notes\" (\"id\", \"note\") VALUES (5, 'crlf\r\nx');\nINSERT INTO \"public\".\"notes\" (\"id\", \"note\") VALUES (6, '  padded  ');\nINSERT INTO \"public\".\"notes\" (\"id\", \"note\") VALUES (7, 'semi;colon\ttab|pipe');\nINSERT INTO \"public\".\"notes\" (\"id\", \"note\") VALUES (8, '\"');\nINSERT INTO \"public\".\"notes\" (\"id\", \"note\") VALUES (9, ',');\n",
+      "insert3": "INSERT INTO \"public\".\"notes\" (\"id\", \"note\") VALUES\n(1, 'a,b'),\n(2, 'say \"hi\"'),\n(3, 'line1\nline2');\nINSERT INTO \"public\".\"notes\" (\"id\", \"note\") VALUES\n(4, 'cr\rx'),\n(5, 'crlf\r\nx'),\n(6, '  padded  ');\nINSERT INTO \"public\".\"notes\" (\"id\", \"note\") VALUES\n(7, 'semi;colon\ttab|pipe'),\n(8, '\"'),\n(9, ',');\n"
+    }
+  },
+  {
+    "name": "csv: column names that need quotes",
+    "dialect": "sqlite",
+    "object": {"schema":null,"name":"t"},
+    "columns": ["a,b","q\"uote","line\nbreak","plain"],
+    "rows": [
+      [{"t":"int","v":1}, {"t":"int","v":2}, {"t":"int","v":3}, {"t":"int","v":4}]
+    ],
+    "copy": {
+      "csv": "1,2,3,4",
+      "csvHeader": "\"a,b\",\"q\"\"uote\",\"line\nbreak\",plain\r\n1,2,3,4",
+      "tsv": "a,b\t\"q\"\"uote\"\t\"line\nbreak\"\tplain\n1\t2\t3\t4",
+      "json": "[\n  {\n    \"a,b\": 1,\n    \"q\\\"uote\": 2,\n    \"line\\nbreak\": 3,\n    \"plain\": 4\n  }\n]",
+      "insert": "INSERT INTO \"t\" (\"a,b\", \"q\"\"uote\", \"line\nbreak\", \"plain\") VALUES (1, 2, 3, 4);"
+    },
+    "file": {
+      "csv": "\"a,b\",\"q\"\"uote\",\"line\nbreak\",plain\r\n1,2,3,4\r\n",
+      "tsv": "a,b\t\"q\"\"uote\"\t\"line\nbreak\"\tplain\n1\t2\t3\t4\n",
+      "json": "[\n  {\n    \"a,b\": 1,\n    \"q\\\"uote\": 2,\n    \"line\\nbreak\": 3,\n    \"plain\": 4\n  }\n]\n",
+      "insert": "INSERT INTO \"t\" (\"a,b\", \"q\"\"uote\", \"line\nbreak\", \"plain\") VALUES (1, 2, 3, 4);\n",
+      "insert3": "INSERT INTO \"t\" (\"a,b\", \"q\"\"uote\", \"line\nbreak\", \"plain\") VALUES\n(1, 2, 3, 4);\n"
+    }
+  },
+  {
+    "name": "null and the empty string",
+    "dialect": "postgres",
+    "object": {"schema":"public","name":"t"},
+    "columns": ["a","b"],
+    "rows": [
+      [{"t":"null"}, {"t":"text","v":""}],
+      [{"t":"text","v":""}, {"t":"null"}],
+      [{"t":"text","v":"x"}, {"t":"null"}],
+      [{"t":"null"}, {"t":"null"}]
+    ],
+    "copy": {
+      "csv": ",\r\n,\r\nx,\r\n,",
+      "csvHeader": "a,b\r\n,\r\n,\r\nx,\r\n,",
+      "tsv": "a\tb\n\t\n\t\nx\t\n\t",
+      "json": "[\n  {\n    \"a\": null,\n    \"b\": \"\"\n  },\n  {\n    \"a\": \"\",\n    \"b\": null\n  },\n  {\n    \"a\": \"x\",\n    \"b\": null\n  },\n  {\n    \"a\": null,\n    \"b\": null\n  }\n]",
+      "insert": "INSERT INTO \"public\".\"t\" (\"a\", \"b\") VALUES (NULL, '');\nINSERT INTO \"public\".\"t\" (\"a\", \"b\") VALUES ('', NULL);\nINSERT INTO \"public\".\"t\" (\"a\", \"b\") VALUES ('x', NULL);\nINSERT INTO \"public\".\"t\" (\"a\", \"b\") VALUES (NULL, NULL);"
+    },
+    "file": {
+      "csv": "a,b\r\n,\r\n,\r\nx,\r\n,\r\n",
+      "tsv": "a\tb\n\t\n\t\nx\t\n\t\n",
+      "json": "[\n  {\n    \"a\": null,\n    \"b\": \"\"\n  },\n  {\n    \"a\": \"\",\n    \"b\": null\n  },\n  {\n    \"a\": \"x\",\n    \"b\": null\n  },\n  {\n    \"a\": null,\n    \"b\": null\n  }\n]\n",
+      "insert": "INSERT INTO \"public\".\"t\" (\"a\", \"b\") VALUES (NULL, '');\nINSERT INTO \"public\".\"t\" (\"a\", \"b\") VALUES ('', NULL);\nINSERT INTO \"public\".\"t\" (\"a\", \"b\") VALUES ('x', NULL);\nINSERT INTO \"public\".\"t\" (\"a\", \"b\") VALUES (NULL, NULL);\n",
+      "insert3": "INSERT INTO \"public\".\"t\" (\"a\", \"b\") VALUES\n(NULL, ''),\n('', NULL),\n('x', NULL);\nINSERT INTO \"public\".\"t\" (\"a\", \"b\") VALUES\n(NULL, NULL);\n"
+    }
+  },
+  {
+    "name": "one column: an empty field is a record of its own",
+    "dialect": "sqlite",
+    "object": {"schema":null,"name":"t"},
+    "columns": ["only"],
+    "rows": [
+      [{"t":"text","v":""}],
+      [{"t":"null"}],
+      [{"t":"text","v":"x"}],
+      [{"t":"text","v":""}]
+    ],
+    "copy": {
+      "csv": "\r\n\r\nx\r\n",
+      "csvHeader": "only\r\n\r\n\r\nx\r\n",
+      "tsv": "only\n\n\nx\n",
+      "json": "[\n  {\n    \"only\": \"\"\n  },\n  {\n    \"only\": null\n  },\n  {\n    \"only\": \"x\"\n  },\n  {\n    \"only\": \"\"\n  }\n]",
+      "insert": "INSERT INTO \"t\" (\"only\") VALUES ('');\nINSERT INTO \"t\" (\"only\") VALUES (NULL);\nINSERT INTO \"t\" (\"only\") VALUES ('x');\nINSERT INTO \"t\" (\"only\") VALUES ('');"
+    },
+    "file": {
+      "csv": "only\r\n\"\"\r\n\"\"\r\nx\r\n\"\"\r\n",
+      "tsv": "only\n\"\"\n\"\"\nx\n\"\"\n",
+      "json": "[\n  {\n    \"only\": \"\"\n  },\n  {\n    \"only\": null\n  },\n  {\n    \"only\": \"x\"\n  },\n  {\n    \"only\": \"\"\n  }\n]\n",
+      "insert": "INSERT INTO \"t\" (\"only\") VALUES ('');\nINSERT INTO \"t\" (\"only\") VALUES (NULL);\nINSERT INTO \"t\" (\"only\") VALUES ('x');\nINSERT INTO \"t\" (\"only\") VALUES ('');\n",
+      "insert3": "INSERT INTO \"t\" (\"only\") VALUES\n(''),\n(NULL),\n('x');\nINSERT INTO \"t\" (\"only\") VALUES\n('');\n"
+    }
+  },
+  {
+    "name": "one column with an empty name",
+    "dialect": "sqlite",
+    "object": {"schema":null,"name":"t"},
+    "columns": [""],
+    "rows": [
+      [{"t":"text","v":"v"}],
+      [{"t":"text","v":""}]
+    ],
+    "copy": {
+      "csv": "v\r\n",
+      "csvHeader": "\r\nv\r\n",
+      "tsv": "\nv\n",
+      "json": "[\n  {\n    \"\": \"v\"\n  },\n  {\n    \"\": \"\"\n  }\n]",
+      "insert": "INSERT INTO \"t\" (\"\") VALUES ('v');\nINSERT INTO \"t\" (\"\") VALUES ('');"
+    },
+    "file": {
+      "csv": "\"\"\r\nv\r\n\"\"\r\n",
+      "tsv": "\"\"\nv\n\"\"\n",
+      "json": "[\n  {\n    \"\": \"v\"\n  },\n  {\n    \"\": \"\"\n  }\n]\n",
+      "insert": "INSERT INTO \"t\" (\"\") VALUES ('v');\nINSERT INTO \"t\" (\"\") VALUES ('');\n",
+      "insert3": "INSERT INTO \"t\" (\"\") VALUES\n('v'),\n('');\n"
+    }
+  },
+  {
+    "name": "booleans and integers (postgres)",
+    "dialect": "postgres",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["flag","n"],
+    "rows": [
+      [{"t":"bool","v":true}, {"t":"int","v":1}],
+      [{"t":"bool","v":false}, {"t":"int","v":0}],
+      [{"t":"null"}, {"t":"int","v":-5}],
+      [{"t":"bool","v":true}, {"t":"int","v":9007199254740991}],
+      [{"t":"bool","v":false}, {"t":"int","v":-9007199254740991}]
+    ],
+    "copy": {
+      "csv": "true,1\r\nfalse,0\r\n,-5\r\ntrue,9007199254740991\r\nfalse,-9007199254740991",
+      "csvHeader": "flag,n\r\ntrue,1\r\nfalse,0\r\n,-5\r\ntrue,9007199254740991\r\nfalse,-9007199254740991",
+      "tsv": "flag\tn\ntrue\t1\nfalse\t0\n\t-5\ntrue\t9007199254740991\nfalse\t-9007199254740991",
+      "json": "[\n  {\n    \"flag\": true,\n    \"n\": 1\n  },\n  {\n    \"flag\": false,\n    \"n\": 0\n  },\n  {\n    \"flag\": null,\n    \"n\": -5\n  },\n  {\n    \"flag\": true,\n    \"n\": 9007199254740991\n  },\n  {\n    \"flag\": false,\n    \"n\": -9007199254740991\n  }\n]",
+      "insert": "INSERT INTO \"app\".\"items\" (\"flag\", \"n\") VALUES (TRUE, 1);\nINSERT INTO \"app\".\"items\" (\"flag\", \"n\") VALUES (FALSE, 0);\nINSERT INTO \"app\".\"items\" (\"flag\", \"n\") VALUES (NULL, -5);\nINSERT INTO \"app\".\"items\" (\"flag\", \"n\") VALUES (TRUE, 9007199254740991);\nINSERT INTO \"app\".\"items\" (\"flag\", \"n\") VALUES (FALSE, -9007199254740991);"
+    },
+    "file": {
+      "csv": "flag,n\r\ntrue,1\r\nfalse,0\r\n,-5\r\ntrue,9007199254740991\r\nfalse,-9007199254740991\r\n",
+      "tsv": "flag\tn\ntrue\t1\nfalse\t0\n\t-5\ntrue\t9007199254740991\nfalse\t-9007199254740991\n",
+      "json": "[\n  {\n    \"flag\": true,\n    \"n\": 1\n  },\n  {\n    \"flag\": false,\n    \"n\": 0\n  },\n  {\n    \"flag\": null,\n    \"n\": -5\n  },\n  {\n    \"flag\": true,\n    \"n\": 9007199254740991\n  },\n  {\n    \"flag\": false,\n    \"n\": -9007199254740991\n  }\n]\n",
+      "insert": "INSERT INTO \"app\".\"items\" (\"flag\", \"n\") VALUES (TRUE, 1);\nINSERT INTO \"app\".\"items\" (\"flag\", \"n\") VALUES (FALSE, 0);\nINSERT INTO \"app\".\"items\" (\"flag\", \"n\") VALUES (NULL, -5);\nINSERT INTO \"app\".\"items\" (\"flag\", \"n\") VALUES (TRUE, 9007199254740991);\nINSERT INTO \"app\".\"items\" (\"flag\", \"n\") VALUES (FALSE, -9007199254740991);\n",
+      "insert3": "INSERT INTO \"app\".\"items\" (\"flag\", \"n\") VALUES\n(TRUE, 1),\n(FALSE, 0),\n(NULL, -5);\nINSERT INTO \"app\".\"items\" (\"flag\", \"n\") VALUES\n(TRUE, 9007199254740991),\n(FALSE, -9007199254740991);\n"
+    }
+  },
+  {
+    "name": "booleans and integers (mySql)",
+    "dialect": "mySql",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["flag","n"],
+    "rows": [
+      [{"t":"bool","v":true}, {"t":"int","v":1}],
+      [{"t":"bool","v":false}, {"t":"int","v":0}],
+      [{"t":"null"}, {"t":"int","v":-5}],
+      [{"t":"bool","v":true}, {"t":"int","v":9007199254740991}],
+      [{"t":"bool","v":false}, {"t":"int","v":-9007199254740991}]
+    ],
+    "copy": {
+      "csv": "true,1\r\nfalse,0\r\n,-5\r\ntrue,9007199254740991\r\nfalse,-9007199254740991",
+      "csvHeader": "flag,n\r\ntrue,1\r\nfalse,0\r\n,-5\r\ntrue,9007199254740991\r\nfalse,-9007199254740991",
+      "tsv": "flag\tn\ntrue\t1\nfalse\t0\n\t-5\ntrue\t9007199254740991\nfalse\t-9007199254740991",
+      "json": "[\n  {\n    \"flag\": true,\n    \"n\": 1\n  },\n  {\n    \"flag\": false,\n    \"n\": 0\n  },\n  {\n    \"flag\": null,\n    \"n\": -5\n  },\n  {\n    \"flag\": true,\n    \"n\": 9007199254740991\n  },\n  {\n    \"flag\": false,\n    \"n\": -9007199254740991\n  }\n]",
+      "insert": "INSERT INTO `app`.`items` (`flag`, `n`) VALUES (TRUE, 1);\nINSERT INTO `app`.`items` (`flag`, `n`) VALUES (FALSE, 0);\nINSERT INTO `app`.`items` (`flag`, `n`) VALUES (NULL, -5);\nINSERT INTO `app`.`items` (`flag`, `n`) VALUES (TRUE, 9007199254740991);\nINSERT INTO `app`.`items` (`flag`, `n`) VALUES (FALSE, -9007199254740991);"
+    },
+    "file": {
+      "csv": "flag,n\r\ntrue,1\r\nfalse,0\r\n,-5\r\ntrue,9007199254740991\r\nfalse,-9007199254740991\r\n",
+      "tsv": "flag\tn\ntrue\t1\nfalse\t0\n\t-5\ntrue\t9007199254740991\nfalse\t-9007199254740991\n",
+      "json": "[\n  {\n    \"flag\": true,\n    \"n\": 1\n  },\n  {\n    \"flag\": false,\n    \"n\": 0\n  },\n  {\n    \"flag\": null,\n    \"n\": -5\n  },\n  {\n    \"flag\": true,\n    \"n\": 9007199254740991\n  },\n  {\n    \"flag\": false,\n    \"n\": -9007199254740991\n  }\n]\n",
+      "insert": "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `app`.`items` (`flag`, `n`) VALUES (TRUE, 1);\nINSERT INTO `app`.`items` (`flag`, `n`) VALUES (FALSE, 0);\nINSERT INTO `app`.`items` (`flag`, `n`) VALUES (NULL, -5);\nINSERT INTO `app`.`items` (`flag`, `n`) VALUES (TRUE, 9007199254740991);\nINSERT INTO `app`.`items` (`flag`, `n`) VALUES (FALSE, -9007199254740991);\n",
+      "insert3": "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `app`.`items` (`flag`, `n`) VALUES\n(TRUE, 1),\n(FALSE, 0),\n(NULL, -5);\nINSERT INTO `app`.`items` (`flag`, `n`) VALUES\n(TRUE, 9007199254740991),\n(FALSE, -9007199254740991);\n"
+    }
+  },
+  {
+    "name": "booleans and integers (sqlite)",
+    "dialect": "sqlite",
+    "object": {"schema":null,"name":"items"},
+    "columns": ["flag","n"],
+    "rows": [
+      [{"t":"bool","v":true}, {"t":"int","v":1}],
+      [{"t":"bool","v":false}, {"t":"int","v":0}],
+      [{"t":"null"}, {"t":"int","v":-5}],
+      [{"t":"bool","v":true}, {"t":"int","v":9007199254740991}],
+      [{"t":"bool","v":false}, {"t":"int","v":-9007199254740991}]
+    ],
+    "copy": {
+      "csv": "true,1\r\nfalse,0\r\n,-5\r\ntrue,9007199254740991\r\nfalse,-9007199254740991",
+      "csvHeader": "flag,n\r\ntrue,1\r\nfalse,0\r\n,-5\r\ntrue,9007199254740991\r\nfalse,-9007199254740991",
+      "tsv": "flag\tn\ntrue\t1\nfalse\t0\n\t-5\ntrue\t9007199254740991\nfalse\t-9007199254740991",
+      "json": "[\n  {\n    \"flag\": true,\n    \"n\": 1\n  },\n  {\n    \"flag\": false,\n    \"n\": 0\n  },\n  {\n    \"flag\": null,\n    \"n\": -5\n  },\n  {\n    \"flag\": true,\n    \"n\": 9007199254740991\n  },\n  {\n    \"flag\": false,\n    \"n\": -9007199254740991\n  }\n]",
+      "insert": "INSERT INTO \"items\" (\"flag\", \"n\") VALUES (1, 1);\nINSERT INTO \"items\" (\"flag\", \"n\") VALUES (0, 0);\nINSERT INTO \"items\" (\"flag\", \"n\") VALUES (NULL, -5);\nINSERT INTO \"items\" (\"flag\", \"n\") VALUES (1, 9007199254740991);\nINSERT INTO \"items\" (\"flag\", \"n\") VALUES (0, -9007199254740991);"
+    },
+    "file": {
+      "csv": "flag,n\r\ntrue,1\r\nfalse,0\r\n,-5\r\ntrue,9007199254740991\r\nfalse,-9007199254740991\r\n",
+      "tsv": "flag\tn\ntrue\t1\nfalse\t0\n\t-5\ntrue\t9007199254740991\nfalse\t-9007199254740991\n",
+      "json": "[\n  {\n    \"flag\": true,\n    \"n\": 1\n  },\n  {\n    \"flag\": false,\n    \"n\": 0\n  },\n  {\n    \"flag\": null,\n    \"n\": -5\n  },\n  {\n    \"flag\": true,\n    \"n\": 9007199254740991\n  },\n  {\n    \"flag\": false,\n    \"n\": -9007199254740991\n  }\n]\n",
+      "insert": "INSERT INTO \"items\" (\"flag\", \"n\") VALUES (1, 1);\nINSERT INTO \"items\" (\"flag\", \"n\") VALUES (0, 0);\nINSERT INTO \"items\" (\"flag\", \"n\") VALUES (NULL, -5);\nINSERT INTO \"items\" (\"flag\", \"n\") VALUES (1, 9007199254740991);\nINSERT INTO \"items\" (\"flag\", \"n\") VALUES (0, -9007199254740991);\n",
+      "insert3": "INSERT INTO \"items\" (\"flag\", \"n\") VALUES\n(1, 1),\n(0, 0),\n(NULL, -5);\nINSERT INTO \"items\" (\"flag\", \"n\") VALUES\n(1, 9007199254740991),\n(0, -9007199254740991);\n"
+    }
+  },
+  {
+    "name": "booleans and integers (sqlServer)",
+    "dialect": "sqlServer",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["flag","n"],
+    "rows": [
+      [{"t":"bool","v":true}, {"t":"int","v":1}],
+      [{"t":"bool","v":false}, {"t":"int","v":0}],
+      [{"t":"null"}, {"t":"int","v":-5}],
+      [{"t":"bool","v":true}, {"t":"int","v":9007199254740991}],
+      [{"t":"bool","v":false}, {"t":"int","v":-9007199254740991}]
+    ],
+    "copy": {
+      "csv": "true,1\r\nfalse,0\r\n,-5\r\ntrue,9007199254740991\r\nfalse,-9007199254740991",
+      "csvHeader": "flag,n\r\ntrue,1\r\nfalse,0\r\n,-5\r\ntrue,9007199254740991\r\nfalse,-9007199254740991",
+      "tsv": "flag\tn\ntrue\t1\nfalse\t0\n\t-5\ntrue\t9007199254740991\nfalse\t-9007199254740991",
+      "json": "[\n  {\n    \"flag\": true,\n    \"n\": 1\n  },\n  {\n    \"flag\": false,\n    \"n\": 0\n  },\n  {\n    \"flag\": null,\n    \"n\": -5\n  },\n  {\n    \"flag\": true,\n    \"n\": 9007199254740991\n  },\n  {\n    \"flag\": false,\n    \"n\": -9007199254740991\n  }\n]",
+      "insert": "INSERT INTO [app].[items] ([flag], [n]) VALUES (1, 1);\nINSERT INTO [app].[items] ([flag], [n]) VALUES (0, 0);\nINSERT INTO [app].[items] ([flag], [n]) VALUES (NULL, -5);\nINSERT INTO [app].[items] ([flag], [n]) VALUES (1, 9007199254740991);\nINSERT INTO [app].[items] ([flag], [n]) VALUES (0, -9007199254740991);"
+    },
+    "file": {
+      "csv": "flag,n\r\ntrue,1\r\nfalse,0\r\n,-5\r\ntrue,9007199254740991\r\nfalse,-9007199254740991\r\n",
+      "tsv": "flag\tn\ntrue\t1\nfalse\t0\n\t-5\ntrue\t9007199254740991\nfalse\t-9007199254740991\n",
+      "json": "[\n  {\n    \"flag\": true,\n    \"n\": 1\n  },\n  {\n    \"flag\": false,\n    \"n\": 0\n  },\n  {\n    \"flag\": null,\n    \"n\": -5\n  },\n  {\n    \"flag\": true,\n    \"n\": 9007199254740991\n  },\n  {\n    \"flag\": false,\n    \"n\": -9007199254740991\n  }\n]\n",
+      "insert": "INSERT INTO [app].[items] ([flag], [n]) VALUES (1, 1);\nINSERT INTO [app].[items] ([flag], [n]) VALUES (0, 0);\nINSERT INTO [app].[items] ([flag], [n]) VALUES (NULL, -5);\nINSERT INTO [app].[items] ([flag], [n]) VALUES (1, 9007199254740991);\nINSERT INTO [app].[items] ([flag], [n]) VALUES (0, -9007199254740991);\n",
+      "insert3": "INSERT INTO [app].[items] ([flag], [n]) VALUES\n(1, 1),\n(0, 0),\n(NULL, -5);\nINSERT INTO [app].[items] ([flag], [n]) VALUES\n(1, 9007199254740991),\n(0, -9007199254740991);\n"
+    }
+  },
+  {
+    "name": "floats are written like JavaScript numbers",
+    "dialect": "postgres",
+    "object": {"schema":"public","name":"m"},
+    "columns": ["f"],
+    "rows": [
+      [{"t":"float","v":0.1}],
+      [{"t":"float","v":1e21}],
+      [{"t":"float","v":1e-7}],
+      [{"t":"float","v":-0.0}],
+      [{"t":"float","v":0.30000000000000004}],
+      [{"t":"float","v":1.5e20}],
+      [{"t":"float","v":5e-324}],
+      [{"t":"float","v":1.7976931348623157e308}],
+      [{"t":"float","v":123456.789}],
+      [{"t":"float","v":-2.5}],
+      [{"t":"float","v":100.0}],
+      [{"t":"float","v":0.000001}],
+      [{"t":"float","v":1e20}],
+      [{"t":"float","v":1.5e-7}],
+      [{"t":"float","v":-1e21}],
+      [{"t":"float","v":4.35}],
+      [{"t":"float","v":9.007199254740992e15}],
+      [{"t":"float","v":1.2345e25}]
+    ],
+    "copy": {
+      "csv": "0.1\r\n1e+21\r\n1e-7\r\n0\r\n0.30000000000000004\r\n150000000000000000000\r\n5e-324\r\n1.7976931348623157e+308\r\n123456.789\r\n-2.5\r\n100\r\n0.000001\r\n100000000000000000000\r\n1.5e-7\r\n-1e+21\r\n4.35\r\n9007199254740992\r\n1.2345e+25",
+      "csvHeader": "f\r\n0.1\r\n1e+21\r\n1e-7\r\n0\r\n0.30000000000000004\r\n150000000000000000000\r\n5e-324\r\n1.7976931348623157e+308\r\n123456.789\r\n-2.5\r\n100\r\n0.000001\r\n100000000000000000000\r\n1.5e-7\r\n-1e+21\r\n4.35\r\n9007199254740992\r\n1.2345e+25",
+      "tsv": "f\n0.1\n1e+21\n1e-7\n0\n0.30000000000000004\n150000000000000000000\n5e-324\n1.7976931348623157e+308\n123456.789\n-2.5\n100\n0.000001\n100000000000000000000\n1.5e-7\n-1e+21\n4.35\n9007199254740992\n1.2345e+25",
+      "json": "[\n  {\n    \"f\": 0.1\n  },\n  {\n    \"f\": 1e+21\n  },\n  {\n    \"f\": 1e-7\n  },\n  {\n    \"f\": 0\n  },\n  {\n    \"f\": 0.30000000000000004\n  },\n  {\n    \"f\": 150000000000000000000\n  },\n  {\n    \"f\": 5e-324\n  },\n  {\n    \"f\": 1.7976931348623157e+308\n  },\n  {\n    \"f\": 123456.789\n  },\n  {\n    \"f\": -2.5\n  },\n  {\n    \"f\": 100\n  },\n  {\n    \"f\": 0.000001\n  },\n  {\n    \"f\": 100000000000000000000\n  },\n  {\n    \"f\": 1.5e-7\n  },\n  {\n    \"f\": -1e+21\n  },\n  {\n    \"f\": 4.35\n  },\n  {\n    \"f\": 9007199254740992\n  },\n  {\n    \"f\": 1.2345e+25\n  }\n]",
+      "insert": "INSERT INTO \"public\".\"m\" (\"f\") VALUES (0.1);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (1e+21);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (1e-7);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (0);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (0.30000000000000004);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (150000000000000000000);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (5e-324);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (1.7976931348623157e+308);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (123456.789);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (-2.5);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (100);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (0.000001);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (100000000000000000000);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (1.5e-7);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (-1e+21);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (4.35);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (9007199254740992);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (1.2345e+25);"
+    },
+    "file": {
+      "csv": "f\r\n0.1\r\n1e+21\r\n1e-7\r\n0\r\n0.30000000000000004\r\n150000000000000000000\r\n5e-324\r\n1.7976931348623157e+308\r\n123456.789\r\n-2.5\r\n100\r\n0.000001\r\n100000000000000000000\r\n1.5e-7\r\n-1e+21\r\n4.35\r\n9007199254740992\r\n1.2345e+25\r\n",
+      "tsv": "f\n0.1\n1e+21\n1e-7\n0\n0.30000000000000004\n150000000000000000000\n5e-324\n1.7976931348623157e+308\n123456.789\n-2.5\n100\n0.000001\n100000000000000000000\n1.5e-7\n-1e+21\n4.35\n9007199254740992\n1.2345e+25\n",
+      "json": "[\n  {\n    \"f\": 0.1\n  },\n  {\n    \"f\": 1e+21\n  },\n  {\n    \"f\": 1e-7\n  },\n  {\n    \"f\": 0\n  },\n  {\n    \"f\": 0.30000000000000004\n  },\n  {\n    \"f\": 150000000000000000000\n  },\n  {\n    \"f\": 5e-324\n  },\n  {\n    \"f\": 1.7976931348623157e+308\n  },\n  {\n    \"f\": 123456.789\n  },\n  {\n    \"f\": -2.5\n  },\n  {\n    \"f\": 100\n  },\n  {\n    \"f\": 0.000001\n  },\n  {\n    \"f\": 100000000000000000000\n  },\n  {\n    \"f\": 1.5e-7\n  },\n  {\n    \"f\": -1e+21\n  },\n  {\n    \"f\": 4.35\n  },\n  {\n    \"f\": 9007199254740992\n  },\n  {\n    \"f\": 1.2345e+25\n  }\n]\n",
+      "insert": "INSERT INTO \"public\".\"m\" (\"f\") VALUES (0.1);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (1e+21);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (1e-7);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (0);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (0.30000000000000004);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (150000000000000000000);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (5e-324);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (1.7976931348623157e+308);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (123456.789);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (-2.5);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (100);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (0.000001);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (100000000000000000000);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (1.5e-7);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (-1e+21);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (4.35);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (9007199254740992);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES (1.2345e+25);\n",
+      "insert3": "INSERT INTO \"public\".\"m\" (\"f\") VALUES\n(0.1),\n(1e+21),\n(1e-7);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES\n(0),\n(0.30000000000000004),\n(150000000000000000000);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES\n(5e-324),\n(1.7976931348623157e+308),\n(123456.789);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES\n(-2.5),\n(100),\n(0.000001);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES\n(100000000000000000000),\n(1.5e-7),\n(-1e+21);\nINSERT INTO \"public\".\"m\" (\"f\") VALUES\n(4.35),\n(9007199254740992),\n(1.2345e+25);\n"
+    }
+  },
+  {
+    "name": "integers above 2^53 and decimals keep every digit (postgres)",
+    "dialect": "postgres",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["big","dec"],
+    "rows": [
+      [{"t":"bigInt","v":"9007199254740993"}, {"t":"decimal","v":"12345678901234567890.123456789"}],
+      [{"t":"bigInt","v":"-9223372036854775808"}, {"t":"decimal","v":"1.50"}],
+      [{"t":"bigInt","v":"18446744073709551615"}, {"t":"decimal","v":"-0.00"}],
+      [{"t":"bigInt","v":"9223372036854775807"}, {"t":"decimal","v":"0.1000000000000000000000000001"}]
+    ],
+    "copy": {
+      "csv": "9007199254740993,12345678901234567890.123456789\r\n-9223372036854775808,1.50\r\n18446744073709551615,-0.00\r\n9223372036854775807,0.1000000000000000000000000001",
+      "csvHeader": "big,dec\r\n9007199254740993,12345678901234567890.123456789\r\n-9223372036854775808,1.50\r\n18446744073709551615,-0.00\r\n9223372036854775807,0.1000000000000000000000000001",
+      "tsv": "big\tdec\n9007199254740993\t12345678901234567890.123456789\n-9223372036854775808\t1.50\n18446744073709551615\t-0.00\n9223372036854775807\t0.1000000000000000000000000001",
+      "json": "[\n  {\n    \"big\": \"9007199254740993\",\n    \"dec\": \"12345678901234567890.123456789\"\n  },\n  {\n    \"big\": \"-9223372036854775808\",\n    \"dec\": \"1.50\"\n  },\n  {\n    \"big\": \"18446744073709551615\",\n    \"dec\": \"-0.00\"\n  },\n  {\n    \"big\": \"9223372036854775807\",\n    \"dec\": \"0.1000000000000000000000000001\"\n  }\n]",
+      "insert": "INSERT INTO \"app\".\"items\" (\"big\", \"dec\") VALUES ('9007199254740993', '12345678901234567890.123456789');\nINSERT INTO \"app\".\"items\" (\"big\", \"dec\") VALUES ('-9223372036854775808', '1.50');\nINSERT INTO \"app\".\"items\" (\"big\", \"dec\") VALUES ('18446744073709551615', '-0.00');\nINSERT INTO \"app\".\"items\" (\"big\", \"dec\") VALUES ('9223372036854775807', '0.1000000000000000000000000001');"
+    },
+    "file": {
+      "csv": "big,dec\r\n9007199254740993,12345678901234567890.123456789\r\n-9223372036854775808,1.50\r\n18446744073709551615,-0.00\r\n9223372036854775807,0.1000000000000000000000000001\r\n",
+      "tsv": "big\tdec\n9007199254740993\t12345678901234567890.123456789\n-9223372036854775808\t1.50\n18446744073709551615\t-0.00\n9223372036854775807\t0.1000000000000000000000000001\n",
+      "json": "[\n  {\n    \"big\": \"9007199254740993\",\n    \"dec\": \"12345678901234567890.123456789\"\n  },\n  {\n    \"big\": \"-9223372036854775808\",\n    \"dec\": \"1.50\"\n  },\n  {\n    \"big\": \"18446744073709551615\",\n    \"dec\": \"-0.00\"\n  },\n  {\n    \"big\": \"9223372036854775807\",\n    \"dec\": \"0.1000000000000000000000000001\"\n  }\n]\n",
+      "insert": "INSERT INTO \"app\".\"items\" (\"big\", \"dec\") VALUES ('9007199254740993', '12345678901234567890.123456789');\nINSERT INTO \"app\".\"items\" (\"big\", \"dec\") VALUES ('-9223372036854775808', '1.50');\nINSERT INTO \"app\".\"items\" (\"big\", \"dec\") VALUES ('18446744073709551615', '-0.00');\nINSERT INTO \"app\".\"items\" (\"big\", \"dec\") VALUES ('9223372036854775807', '0.1000000000000000000000000001');\n",
+      "insert3": "INSERT INTO \"app\".\"items\" (\"big\", \"dec\") VALUES\n('9007199254740993', '12345678901234567890.123456789'),\n('-9223372036854775808', '1.50'),\n('18446744073709551615', '-0.00');\nINSERT INTO \"app\".\"items\" (\"big\", \"dec\") VALUES\n('9223372036854775807', '0.1000000000000000000000000001');\n"
+    }
+  },
+  {
+    "name": "integers above 2^53 and decimals keep every digit (mySql)",
+    "dialect": "mySql",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["big","dec"],
+    "rows": [
+      [{"t":"bigInt","v":"9007199254740993"}, {"t":"decimal","v":"12345678901234567890.123456789"}],
+      [{"t":"bigInt","v":"-9223372036854775808"}, {"t":"decimal","v":"1.50"}],
+      [{"t":"bigInt","v":"18446744073709551615"}, {"t":"decimal","v":"-0.00"}],
+      [{"t":"bigInt","v":"9223372036854775807"}, {"t":"decimal","v":"0.1000000000000000000000000001"}]
+    ],
+    "copy": {
+      "csv": "9007199254740993,12345678901234567890.123456789\r\n-9223372036854775808,1.50\r\n18446744073709551615,-0.00\r\n9223372036854775807,0.1000000000000000000000000001",
+      "csvHeader": "big,dec\r\n9007199254740993,12345678901234567890.123456789\r\n-9223372036854775808,1.50\r\n18446744073709551615,-0.00\r\n9223372036854775807,0.1000000000000000000000000001",
+      "tsv": "big\tdec\n9007199254740993\t12345678901234567890.123456789\n-9223372036854775808\t1.50\n18446744073709551615\t-0.00\n9223372036854775807\t0.1000000000000000000000000001",
+      "json": "[\n  {\n    \"big\": \"9007199254740993\",\n    \"dec\": \"12345678901234567890.123456789\"\n  },\n  {\n    \"big\": \"-9223372036854775808\",\n    \"dec\": \"1.50\"\n  },\n  {\n    \"big\": \"18446744073709551615\",\n    \"dec\": \"-0.00\"\n  },\n  {\n    \"big\": \"9223372036854775807\",\n    \"dec\": \"0.1000000000000000000000000001\"\n  }\n]",
+      "insert": "INSERT INTO `app`.`items` (`big`, `dec`) VALUES ('9007199254740993', '12345678901234567890.123456789');\nINSERT INTO `app`.`items` (`big`, `dec`) VALUES ('-9223372036854775808', '1.50');\nINSERT INTO `app`.`items` (`big`, `dec`) VALUES ('18446744073709551615', '-0.00');\nINSERT INTO `app`.`items` (`big`, `dec`) VALUES ('9223372036854775807', '0.1000000000000000000000000001');"
+    },
+    "file": {
+      "csv": "big,dec\r\n9007199254740993,12345678901234567890.123456789\r\n-9223372036854775808,1.50\r\n18446744073709551615,-0.00\r\n9223372036854775807,0.1000000000000000000000000001\r\n",
+      "tsv": "big\tdec\n9007199254740993\t12345678901234567890.123456789\n-9223372036854775808\t1.50\n18446744073709551615\t-0.00\n9223372036854775807\t0.1000000000000000000000000001\n",
+      "json": "[\n  {\n    \"big\": \"9007199254740993\",\n    \"dec\": \"12345678901234567890.123456789\"\n  },\n  {\n    \"big\": \"-9223372036854775808\",\n    \"dec\": \"1.50\"\n  },\n  {\n    \"big\": \"18446744073709551615\",\n    \"dec\": \"-0.00\"\n  },\n  {\n    \"big\": \"9223372036854775807\",\n    \"dec\": \"0.1000000000000000000000000001\"\n  }\n]\n",
+      "insert": "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `app`.`items` (`big`, `dec`) VALUES ('9007199254740993', '12345678901234567890.123456789');\nINSERT INTO `app`.`items` (`big`, `dec`) VALUES ('-9223372036854775808', '1.50');\nINSERT INTO `app`.`items` (`big`, `dec`) VALUES ('18446744073709551615', '-0.00');\nINSERT INTO `app`.`items` (`big`, `dec`) VALUES ('9223372036854775807', '0.1000000000000000000000000001');\n",
+      "insert3": "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `app`.`items` (`big`, `dec`) VALUES\n('9007199254740993', '12345678901234567890.123456789'),\n('-9223372036854775808', '1.50'),\n('18446744073709551615', '-0.00');\nINSERT INTO `app`.`items` (`big`, `dec`) VALUES\n('9223372036854775807', '0.1000000000000000000000000001');\n"
+    }
+  },
+  {
+    "name": "integers above 2^53 and decimals keep every digit (sqlite)",
+    "dialect": "sqlite",
+    "object": {"schema":null,"name":"items"},
+    "columns": ["big","dec"],
+    "rows": [
+      [{"t":"bigInt","v":"9007199254740993"}, {"t":"decimal","v":"12345678901234567890.123456789"}],
+      [{"t":"bigInt","v":"-9223372036854775808"}, {"t":"decimal","v":"1.50"}],
+      [{"t":"bigInt","v":"18446744073709551615"}, {"t":"decimal","v":"-0.00"}],
+      [{"t":"bigInt","v":"9223372036854775807"}, {"t":"decimal","v":"0.1000000000000000000000000001"}]
+    ],
+    "copy": {
+      "csv": "9007199254740993,12345678901234567890.123456789\r\n-9223372036854775808,1.50\r\n18446744073709551615,-0.00\r\n9223372036854775807,0.1000000000000000000000000001",
+      "csvHeader": "big,dec\r\n9007199254740993,12345678901234567890.123456789\r\n-9223372036854775808,1.50\r\n18446744073709551615,-0.00\r\n9223372036854775807,0.1000000000000000000000000001",
+      "tsv": "big\tdec\n9007199254740993\t12345678901234567890.123456789\n-9223372036854775808\t1.50\n18446744073709551615\t-0.00\n9223372036854775807\t0.1000000000000000000000000001",
+      "json": "[\n  {\n    \"big\": \"9007199254740993\",\n    \"dec\": \"12345678901234567890.123456789\"\n  },\n  {\n    \"big\": \"-9223372036854775808\",\n    \"dec\": \"1.50\"\n  },\n  {\n    \"big\": \"18446744073709551615\",\n    \"dec\": \"-0.00\"\n  },\n  {\n    \"big\": \"9223372036854775807\",\n    \"dec\": \"0.1000000000000000000000000001\"\n  }\n]",
+      "insert": "INSERT INTO \"items\" (\"big\", \"dec\") VALUES ('9007199254740993', '12345678901234567890.123456789');\nINSERT INTO \"items\" (\"big\", \"dec\") VALUES ('-9223372036854775808', '1.50');\nINSERT INTO \"items\" (\"big\", \"dec\") VALUES ('18446744073709551615', '-0.00');\nINSERT INTO \"items\" (\"big\", \"dec\") VALUES ('9223372036854775807', '0.1000000000000000000000000001');"
+    },
+    "file": {
+      "csv": "big,dec\r\n9007199254740993,12345678901234567890.123456789\r\n-9223372036854775808,1.50\r\n18446744073709551615,-0.00\r\n9223372036854775807,0.1000000000000000000000000001\r\n",
+      "tsv": "big\tdec\n9007199254740993\t12345678901234567890.123456789\n-9223372036854775808\t1.50\n18446744073709551615\t-0.00\n9223372036854775807\t0.1000000000000000000000000001\n",
+      "json": "[\n  {\n    \"big\": \"9007199254740993\",\n    \"dec\": \"12345678901234567890.123456789\"\n  },\n  {\n    \"big\": \"-9223372036854775808\",\n    \"dec\": \"1.50\"\n  },\n  {\n    \"big\": \"18446744073709551615\",\n    \"dec\": \"-0.00\"\n  },\n  {\n    \"big\": \"9223372036854775807\",\n    \"dec\": \"0.1000000000000000000000000001\"\n  }\n]\n",
+      "insert": "INSERT INTO \"items\" (\"big\", \"dec\") VALUES (9007199254740993, '12345678901234567890.123456789');\nINSERT INTO \"items\" (\"big\", \"dec\") VALUES (-9223372036854775808, '1.50');\nINSERT INTO \"items\" (\"big\", \"dec\") VALUES ('18446744073709551615', '-0.00');\nINSERT INTO \"items\" (\"big\", \"dec\") VALUES (9223372036854775807, '0.1000000000000000000000000001');\n",
+      "insert3": "INSERT INTO \"items\" (\"big\", \"dec\") VALUES\n(9007199254740993, '12345678901234567890.123456789'),\n(-9223372036854775808, '1.50'),\n('18446744073709551615', '-0.00');\nINSERT INTO \"items\" (\"big\", \"dec\") VALUES\n(9223372036854775807, '0.1000000000000000000000000001');\n"
+    }
+  },
+  {
+    "name": "integers above 2^53 and decimals keep every digit (sqlServer)",
+    "dialect": "sqlServer",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["big","dec"],
+    "rows": [
+      [{"t":"bigInt","v":"9007199254740993"}, {"t":"decimal","v":"12345678901234567890.123456789"}],
+      [{"t":"bigInt","v":"-9223372036854775808"}, {"t":"decimal","v":"1.50"}],
+      [{"t":"bigInt","v":"18446744073709551615"}, {"t":"decimal","v":"-0.00"}],
+      [{"t":"bigInt","v":"9223372036854775807"}, {"t":"decimal","v":"0.1000000000000000000000000001"}]
+    ],
+    "copy": {
+      "csv": "9007199254740993,12345678901234567890.123456789\r\n-9223372036854775808,1.50\r\n18446744073709551615,-0.00\r\n9223372036854775807,0.1000000000000000000000000001",
+      "csvHeader": "big,dec\r\n9007199254740993,12345678901234567890.123456789\r\n-9223372036854775808,1.50\r\n18446744073709551615,-0.00\r\n9223372036854775807,0.1000000000000000000000000001",
+      "tsv": "big\tdec\n9007199254740993\t12345678901234567890.123456789\n-9223372036854775808\t1.50\n18446744073709551615\t-0.00\n9223372036854775807\t0.1000000000000000000000000001",
+      "json": "[\n  {\n    \"big\": \"9007199254740993\",\n    \"dec\": \"12345678901234567890.123456789\"\n  },\n  {\n    \"big\": \"-9223372036854775808\",\n    \"dec\": \"1.50\"\n  },\n  {\n    \"big\": \"18446744073709551615\",\n    \"dec\": \"-0.00\"\n  },\n  {\n    \"big\": \"9223372036854775807\",\n    \"dec\": \"0.1000000000000000000000000001\"\n  }\n]",
+      "insert": "INSERT INTO [app].[items] ([big], [dec]) VALUES (N'9007199254740993', N'12345678901234567890.123456789');\nINSERT INTO [app].[items] ([big], [dec]) VALUES (N'-9223372036854775808', N'1.50');\nINSERT INTO [app].[items] ([big], [dec]) VALUES (N'18446744073709551615', N'-0.00');\nINSERT INTO [app].[items] ([big], [dec]) VALUES (N'9223372036854775807', N'0.1000000000000000000000000001');"
+    },
+    "file": {
+      "csv": "big,dec\r\n9007199254740993,12345678901234567890.123456789\r\n-9223372036854775808,1.50\r\n18446744073709551615,-0.00\r\n9223372036854775807,0.1000000000000000000000000001\r\n",
+      "tsv": "big\tdec\n9007199254740993\t12345678901234567890.123456789\n-9223372036854775808\t1.50\n18446744073709551615\t-0.00\n9223372036854775807\t0.1000000000000000000000000001\n",
+      "json": "[\n  {\n    \"big\": \"9007199254740993\",\n    \"dec\": \"12345678901234567890.123456789\"\n  },\n  {\n    \"big\": \"-9223372036854775808\",\n    \"dec\": \"1.50\"\n  },\n  {\n    \"big\": \"18446744073709551615\",\n    \"dec\": \"-0.00\"\n  },\n  {\n    \"big\": \"9223372036854775807\",\n    \"dec\": \"0.1000000000000000000000000001\"\n  }\n]\n",
+      "insert": "INSERT INTO [app].[items] ([big], [dec]) VALUES (N'9007199254740993', N'12345678901234567890.123456789');\nINSERT INTO [app].[items] ([big], [dec]) VALUES (N'-9223372036854775808', N'1.50');\nINSERT INTO [app].[items] ([big], [dec]) VALUES (N'18446744073709551615', N'-0.00');\nINSERT INTO [app].[items] ([big], [dec]) VALUES (N'9223372036854775807', N'0.1000000000000000000000000001');\n",
+      "insert3": "INSERT INTO [app].[items] ([big], [dec]) VALUES\n(N'9007199254740993', N'12345678901234567890.123456789'),\n(N'-9223372036854775808', N'1.50'),\n(N'18446744073709551615', N'-0.00');\nINSERT INTO [app].[items] ([big], [dec]) VALUES\n(N'9223372036854775807', N'0.1000000000000000000000000001');\n"
+    }
+  },
+  {
+    "name": "stored JSON: valid is spliced compact, invalid becomes a string",
+    "dialect": "postgres",
+    "object": {"schema":"public","name":"docs"},
+    "columns": ["doc"],
+    "rows": [
+      [{"t":"json","v":"{\"a\": 1, \"b\": [1, 2.50, 1e400], \"c\": \"x y\"}"}],
+      [{"t":"json","v":"  [ 1 ,\n\t2 ]  "}],
+      [{"t":"json","v":"\"str with \\\" quote, \\\\ and \\u00e9\""}],
+      [{"t":"json","v":"12345678901234567890"}],
+      [{"t":"json","v":"0.10"}],
+      [{"t":"json","v":"null"}],
+      [{"t":"json","v":"true"}],
+      [{"t":"json","v":"{\"k\": \"a  b\\tc\", \"nested\": {\"deep\": [[], {}]}}"}],
+      [{"t":"json","v":"\"\\ud800\""}],
+      [{"t":"json","v":"{\"dup\": 1, \"dup\": 2}"}],
+      [{"t":"json","v":"{broken"}],
+      [{"t":"json","v":""}],
+      [{"t":"json","v":"{\"a\":1} trailing"}],
+      [{"t":"json","v":"{\"a\":\"raw\ttab\"}"}],
+      [{"t":"json","v":"NaN"}],
+      [{"t":"json","v":"01"}],
+      [{"t":"json","v":"[1,]"}],
+      [{"t":"json","v":"'single'"}]
+    ],
+    "copy": {
+      "csv": "\"{\"\"a\"\": 1, \"\"b\"\": [1, 2.50, 1e400], \"\"c\"\": \"\"x y\"\"}\"\r\n\"  [ 1 ,\n\t2 ]  \"\r\n\"\"\"str with \\\"\" quote, \\\\ and \\u00e9\"\"\"\r\n12345678901234567890\r\n0.10\r\nnull\r\ntrue\r\n\"{\"\"k\"\": \"\"a  b\\tc\"\", \"\"nested\"\": {\"\"deep\"\": [[], {}]}}\"\r\n\"\"\"\\ud800\"\"\"\r\n\"{\"\"dup\"\": 1, \"\"dup\"\": 2}\"\r\n{broken\r\n\r\n\"{\"\"a\"\":1} trailing\"\r\n\"{\"\"a\"\":\"\"raw\ttab\"\"}\"\r\nNaN\r\n01\r\n\"[1,]\"\r\n'single'",
+      "csvHeader": "doc\r\n\"{\"\"a\"\": 1, \"\"b\"\": [1, 2.50, 1e400], \"\"c\"\": \"\"x y\"\"}\"\r\n\"  [ 1 ,\n\t2 ]  \"\r\n\"\"\"str with \\\"\" quote, \\\\ and \\u00e9\"\"\"\r\n12345678901234567890\r\n0.10\r\nnull\r\ntrue\r\n\"{\"\"k\"\": \"\"a  b\\tc\"\", \"\"nested\"\": {\"\"deep\"\": [[], {}]}}\"\r\n\"\"\"\\ud800\"\"\"\r\n\"{\"\"dup\"\": 1, \"\"dup\"\": 2}\"\r\n{broken\r\n\r\n\"{\"\"a\"\":1} trailing\"\r\n\"{\"\"a\"\":\"\"raw\ttab\"\"}\"\r\nNaN\r\n01\r\n\"[1,]\"\r\n'single'",
+      "tsv": "doc\n\"{\"\"a\"\": 1, \"\"b\"\": [1, 2.50, 1e400], \"\"c\"\": \"\"x y\"\"}\"\n\"  [ 1 ,\n\t2 ]  \"\n\"\"\"str with \\\"\" quote, \\\\ and \\u00e9\"\"\"\n12345678901234567890\n0.10\nnull\ntrue\n\"{\"\"k\"\": \"\"a  b\\tc\"\", \"\"nested\"\": {\"\"deep\"\": [[], {}]}}\"\n\"\"\"\\ud800\"\"\"\n\"{\"\"dup\"\": 1, \"\"dup\"\": 2}\"\n{broken\n\n\"{\"\"a\"\":1} trailing\"\n\"{\"\"a\"\":\"\"raw\ttab\"\"}\"\nNaN\n01\n[1,]\n'single'",
+      "json": "[\n  {\n    \"doc\": {\"a\":1,\"b\":[1,2.50,1e400],\"c\":\"x y\"}\n  },\n  {\n    \"doc\": [1,2]\n  },\n  {\n    \"doc\": \"str with \\\" quote, \\\\ and \\u00e9\"\n  },\n  {\n    \"doc\": 12345678901234567890\n  },\n  {\n    \"doc\": 0.10\n  },\n  {\n    \"doc\": null\n  },\n  {\n    \"doc\": true\n  },\n  {\n    \"doc\": {\"k\":\"a  b\\tc\",\"nested\":{\"deep\":[[],{}]}}\n  },\n  {\n    \"doc\": \"\\ud800\"\n  },\n  {\n    \"doc\": {\"dup\":1,\"dup\":2}\n  },\n  {\n    \"doc\": \"{broken\"\n  },\n  {\n    \"doc\": \"\"\n  },\n  {\n    \"doc\": \"{\\\"a\\\":1} trailing\"\n  },\n  {\n    \"doc\": \"{\\\"a\\\":\\\"raw\\ttab\\\"}\"\n  },\n  {\n    \"doc\": \"NaN\"\n  },\n  {\n    \"doc\": \"01\"\n  },\n  {\n    \"doc\": \"[1,]\"\n  },\n  {\n    \"doc\": \"'single'\"\n  }\n]",
+      "insert": "INSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('{\"a\": 1, \"b\": [1, 2.50, 1e400], \"c\": \"x y\"}');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('  [ 1 ,\n\t2 ]  ');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES (E'\"str with \\\\\" quote, \\\\\\\\ and \\\\u00e9\"');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('12345678901234567890');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('0.10');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('null');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('true');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES (E'{\"k\": \"a  b\\\\tc\", \"nested\": {\"deep\": [[], {}]}}');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES (E'\"\\\\ud800\"');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('{\"dup\": 1, \"dup\": 2}');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('{broken');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('{\"a\":1} trailing');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('{\"a\":\"raw\ttab\"}');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('NaN');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('01');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('[1,]');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('''single''');"
+    },
+    "file": {
+      "csv": "doc\r\n\"{\"\"a\"\": 1, \"\"b\"\": [1, 2.50, 1e400], \"\"c\"\": \"\"x y\"\"}\"\r\n\"  [ 1 ,\n\t2 ]  \"\r\n\"\"\"str with \\\"\" quote, \\\\ and \\u00e9\"\"\"\r\n12345678901234567890\r\n0.10\r\nnull\r\ntrue\r\n\"{\"\"k\"\": \"\"a  b\\tc\"\", \"\"nested\"\": {\"\"deep\"\": [[], {}]}}\"\r\n\"\"\"\\ud800\"\"\"\r\n\"{\"\"dup\"\": 1, \"\"dup\"\": 2}\"\r\n{broken\r\n\"\"\r\n\"{\"\"a\"\":1} trailing\"\r\n\"{\"\"a\"\":\"\"raw\ttab\"\"}\"\r\nNaN\r\n01\r\n\"[1,]\"\r\n'single'\r\n",
+      "tsv": "doc\n\"{\"\"a\"\": 1, \"\"b\"\": [1, 2.50, 1e400], \"\"c\"\": \"\"x y\"\"}\"\n\"  [ 1 ,\n\t2 ]  \"\n\"\"\"str with \\\"\" quote, \\\\ and \\u00e9\"\"\"\n12345678901234567890\n0.10\nnull\ntrue\n\"{\"\"k\"\": \"\"a  b\\tc\"\", \"\"nested\"\": {\"\"deep\"\": [[], {}]}}\"\n\"\"\"\\ud800\"\"\"\n\"{\"\"dup\"\": 1, \"\"dup\"\": 2}\"\n{broken\n\"\"\n\"{\"\"a\"\":1} trailing\"\n\"{\"\"a\"\":\"\"raw\ttab\"\"}\"\nNaN\n01\n[1,]\n'single'\n",
+      "json": "[\n  {\n    \"doc\": {\"a\":1,\"b\":[1,2.50,1e400],\"c\":\"x y\"}\n  },\n  {\n    \"doc\": [1,2]\n  },\n  {\n    \"doc\": \"str with \\\" quote, \\\\ and \\u00e9\"\n  },\n  {\n    \"doc\": 12345678901234567890\n  },\n  {\n    \"doc\": 0.10\n  },\n  {\n    \"doc\": null\n  },\n  {\n    \"doc\": true\n  },\n  {\n    \"doc\": {\"k\":\"a  b\\tc\",\"nested\":{\"deep\":[[],{}]}}\n  },\n  {\n    \"doc\": \"\\ud800\"\n  },\n  {\n    \"doc\": {\"dup\":1,\"dup\":2}\n  },\n  {\n    \"doc\": \"{broken\"\n  },\n  {\n    \"doc\": \"\"\n  },\n  {\n    \"doc\": \"{\\\"a\\\":1} trailing\"\n  },\n  {\n    \"doc\": \"{\\\"a\\\":\\\"raw\\ttab\\\"}\"\n  },\n  {\n    \"doc\": \"NaN\"\n  },\n  {\n    \"doc\": \"01\"\n  },\n  {\n    \"doc\": \"[1,]\"\n  },\n  {\n    \"doc\": \"'single'\"\n  }\n]\n",
+      "insert": "INSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('{\"a\": 1, \"b\": [1, 2.50, 1e400], \"c\": \"x y\"}');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('  [ 1 ,\n\t2 ]  ');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES (E'\"str with \\\\\" quote, \\\\\\\\ and \\\\u00e9\"');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('12345678901234567890');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('0.10');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('null');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('true');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES (E'{\"k\": \"a  b\\\\tc\", \"nested\": {\"deep\": [[], {}]}}');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES (E'\"\\\\ud800\"');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('{\"dup\": 1, \"dup\": 2}');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('{broken');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('{\"a\":1} trailing');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('{\"a\":\"raw\ttab\"}');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('NaN');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('01');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('[1,]');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES ('''single''');\n",
+      "insert3": "INSERT INTO \"public\".\"docs\" (\"doc\") VALUES\n('{\"a\": 1, \"b\": [1, 2.50, 1e400], \"c\": \"x y\"}'),\n('  [ 1 ,\n\t2 ]  '),\n(E'\"str with \\\\\" quote, \\\\\\\\ and \\\\u00e9\"');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES\n('12345678901234567890'),\n('0.10'),\n('null');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES\n('true'),\n(E'{\"k\": \"a  b\\\\tc\", \"nested\": {\"deep\": [[], {}]}}'),\n(E'\"\\\\ud800\"');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES\n('{\"dup\": 1, \"dup\": 2}'),\n('{broken'),\n('');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES\n('{\"a\":1} trailing'),\n('{\"a\":\"raw\ttab\"}'),\n('NaN');\nINSERT INTO \"public\".\"docs\" (\"doc\") VALUES\n('01'),\n('[1,]'),\n('''single''');\n"
+    }
+  },
+  {
+    "name": "stored JSON in SQL (postgres)",
+    "dialect": "postgres",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["doc"],
+    "rows": [
+      [{"t":"json","v":"{\"a\": \"it's\", \"path\": \"C:\\\\dir\"}"}],
+      [{"t":"json","v":"{broken"}]
+    ],
+    "copy": {
+      "csv": "\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\r\n{broken",
+      "csvHeader": "doc\r\n\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\r\n{broken",
+      "tsv": "doc\n\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\n{broken",
+      "json": "[\n  {\n    \"doc\": {\"a\":\"it's\",\"path\":\"C:\\\\dir\"}\n  },\n  {\n    \"doc\": \"{broken\"\n  }\n]",
+      "insert": "INSERT INTO \"app\".\"items\" (\"doc\") VALUES (E'{\"a\": \"it''s\", \"path\": \"C:\\\\\\\\dir\"}');\nINSERT INTO \"app\".\"items\" (\"doc\") VALUES ('{broken');"
+    },
+    "file": {
+      "csv": "doc\r\n\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\r\n{broken\r\n",
+      "tsv": "doc\n\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\n{broken\n",
+      "json": "[\n  {\n    \"doc\": {\"a\":\"it's\",\"path\":\"C:\\\\dir\"}\n  },\n  {\n    \"doc\": \"{broken\"\n  }\n]\n",
+      "insert": "INSERT INTO \"app\".\"items\" (\"doc\") VALUES (E'{\"a\": \"it''s\", \"path\": \"C:\\\\\\\\dir\"}');\nINSERT INTO \"app\".\"items\" (\"doc\") VALUES ('{broken');\n",
+      "insert3": "INSERT INTO \"app\".\"items\" (\"doc\") VALUES\n(E'{\"a\": \"it''s\", \"path\": \"C:\\\\\\\\dir\"}'),\n('{broken');\n"
+    }
+  },
+  {
+    "name": "stored JSON in SQL (mySql)",
+    "dialect": "mySql",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["doc"],
+    "rows": [
+      [{"t":"json","v":"{\"a\": \"it's\", \"path\": \"C:\\\\dir\"}"}],
+      [{"t":"json","v":"{broken"}]
+    ],
+    "copy": {
+      "csv": "\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\r\n{broken",
+      "csvHeader": "doc\r\n\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\r\n{broken",
+      "tsv": "doc\n\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\n{broken",
+      "json": "[\n  {\n    \"doc\": {\"a\":\"it's\",\"path\":\"C:\\\\dir\"}\n  },\n  {\n    \"doc\": \"{broken\"\n  }\n]",
+      "insert": "INSERT INTO `app`.`items` (`doc`) VALUES ('{\"a\": \"it''s\", \"path\": \"C:\\\\\\\\dir\"}');\nINSERT INTO `app`.`items` (`doc`) VALUES ('{broken');"
+    },
+    "file": {
+      "csv": "doc\r\n\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\r\n{broken\r\n",
+      "tsv": "doc\n\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\n{broken\n",
+      "json": "[\n  {\n    \"doc\": {\"a\":\"it's\",\"path\":\"C:\\\\dir\"}\n  },\n  {\n    \"doc\": \"{broken\"\n  }\n]\n",
+      "insert": "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `app`.`items` (`doc`) VALUES ('{\"a\": \"it''s\", \"path\": \"C:\\\\\\\\dir\"}');\nINSERT INTO `app`.`items` (`doc`) VALUES ('{broken');\n",
+      "insert3": "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `app`.`items` (`doc`) VALUES\n('{\"a\": \"it''s\", \"path\": \"C:\\\\\\\\dir\"}'),\n('{broken');\n"
+    }
+  },
+  {
+    "name": "stored JSON in SQL (sqlite)",
+    "dialect": "sqlite",
+    "object": {"schema":null,"name":"items"},
+    "columns": ["doc"],
+    "rows": [
+      [{"t":"json","v":"{\"a\": \"it's\", \"path\": \"C:\\\\dir\"}"}],
+      [{"t":"json","v":"{broken"}]
+    ],
+    "copy": {
+      "csv": "\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\r\n{broken",
+      "csvHeader": "doc\r\n\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\r\n{broken",
+      "tsv": "doc\n\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\n{broken",
+      "json": "[\n  {\n    \"doc\": {\"a\":\"it's\",\"path\":\"C:\\\\dir\"}\n  },\n  {\n    \"doc\": \"{broken\"\n  }\n]",
+      "insert": "INSERT INTO \"items\" (\"doc\") VALUES ('{\"a\": \"it''s\", \"path\": \"C:\\\\dir\"}');\nINSERT INTO \"items\" (\"doc\") VALUES ('{broken');"
+    },
+    "file": {
+      "csv": "doc\r\n\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\r\n{broken\r\n",
+      "tsv": "doc\n\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\n{broken\n",
+      "json": "[\n  {\n    \"doc\": {\"a\":\"it's\",\"path\":\"C:\\\\dir\"}\n  },\n  {\n    \"doc\": \"{broken\"\n  }\n]\n",
+      "insert": "INSERT INTO \"items\" (\"doc\") VALUES ('{\"a\": \"it''s\", \"path\": \"C:\\\\dir\"}');\nINSERT INTO \"items\" (\"doc\") VALUES ('{broken');\n",
+      "insert3": "INSERT INTO \"items\" (\"doc\") VALUES\n('{\"a\": \"it''s\", \"path\": \"C:\\\\dir\"}'),\n('{broken');\n"
+    }
+  },
+  {
+    "name": "stored JSON in SQL (sqlServer)",
+    "dialect": "sqlServer",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["doc"],
+    "rows": [
+      [{"t":"json","v":"{\"a\": \"it's\", \"path\": \"C:\\\\dir\"}"}],
+      [{"t":"json","v":"{broken"}]
+    ],
+    "copy": {
+      "csv": "\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\r\n{broken",
+      "csvHeader": "doc\r\n\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\r\n{broken",
+      "tsv": "doc\n\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\n{broken",
+      "json": "[\n  {\n    \"doc\": {\"a\":\"it's\",\"path\":\"C:\\\\dir\"}\n  },\n  {\n    \"doc\": \"{broken\"\n  }\n]",
+      "insert": "INSERT INTO [app].[items] ([doc]) VALUES (N'{\"a\": \"it''s\", \"path\": \"C:\\\\dir\"}');\nINSERT INTO [app].[items] ([doc]) VALUES (N'{broken');"
+    },
+    "file": {
+      "csv": "doc\r\n\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\r\n{broken\r\n",
+      "tsv": "doc\n\"{\"\"a\"\": \"\"it's\"\", \"\"path\"\": \"\"C:\\\\dir\"\"}\"\n{broken\n",
+      "json": "[\n  {\n    \"doc\": {\"a\":\"it's\",\"path\":\"C:\\\\dir\"}\n  },\n  {\n    \"doc\": \"{broken\"\n  }\n]\n",
+      "insert": "INSERT INTO [app].[items] ([doc]) VALUES (N'{\"a\": \"it''s\", \"path\": \"C:\\\\dir\"}');\nINSERT INTO [app].[items] ([doc]) VALUES (N'{broken');\n",
+      "insert3": "INSERT INTO [app].[items] ([doc]) VALUES\n(N'{\"a\": \"it''s\", \"path\": \"C:\\\\dir\"}'),\n(N'{broken');\n"
+    }
+  },
+  {
+    "name": "bytes (postgres)",
+    "dialect": "postgres",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["data"],
+    "rows": [
+      [{"t":"bytes","v":{"len":4,"hexPreview":"deadbeef"}}],
+      [{"t":"bytes","v":{"len":0,"hexPreview":""}}],
+      [{"t":"bytes","v":{"len":4,"hexPreview":"00ff5c27"}}],
+      [{"t":"bytes","v":{"len":4,"hexPreview":"DEADBEEF"}}],
+      [{"t":"null"}]
+    ],
+    "copy": {
+      "csv": "0xdeadbeef\r\n0x\r\n0x00ff5c27\r\n0xDEADBEEF\r\n",
+      "csvHeader": "data\r\n0xdeadbeef\r\n0x\r\n0x00ff5c27\r\n0xDEADBEEF\r\n",
+      "tsv": "data\n0xdeadbeef\n0x\n0x00ff5c27\n0xDEADBEEF\n",
+      "json": "[\n  {\n    \"data\": \"0xdeadbeef\"\n  },\n  {\n    \"data\": \"0x\"\n  },\n  {\n    \"data\": \"0x00ff5c27\"\n  },\n  {\n    \"data\": \"0xDEADBEEF\"\n  },\n  {\n    \"data\": null\n  }\n]",
+      "insert": "INSERT INTO \"app\".\"items\" (\"data\") VALUES (E'\\\\xdeadbeef');\nINSERT INTO \"app\".\"items\" (\"data\") VALUES (E'\\\\x');\nINSERT INTO \"app\".\"items\" (\"data\") VALUES (E'\\\\x00ff5c27');\nINSERT INTO \"app\".\"items\" (\"data\") VALUES (E'\\\\xDEADBEEF');\nINSERT INTO \"app\".\"items\" (\"data\") VALUES (NULL);"
+    },
+    "file": {
+      "csv": "data\r\n0xdeadbeef\r\n0x\r\n0x00ff5c27\r\n0xDEADBEEF\r\n\"\"\r\n",
+      "tsv": "data\n0xdeadbeef\n0x\n0x00ff5c27\n0xDEADBEEF\n\"\"\n",
+      "json": "[\n  {\n    \"data\": \"0xdeadbeef\"\n  },\n  {\n    \"data\": \"0x\"\n  },\n  {\n    \"data\": \"0x00ff5c27\"\n  },\n  {\n    \"data\": \"0xDEADBEEF\"\n  },\n  {\n    \"data\": null\n  }\n]\n",
+      "insert": "INSERT INTO \"app\".\"items\" (\"data\") VALUES (E'\\\\xdeadbeef');\nINSERT INTO \"app\".\"items\" (\"data\") VALUES (E'\\\\x');\nINSERT INTO \"app\".\"items\" (\"data\") VALUES (E'\\\\x00ff5c27');\nINSERT INTO \"app\".\"items\" (\"data\") VALUES (E'\\\\xDEADBEEF');\nINSERT INTO \"app\".\"items\" (\"data\") VALUES (NULL);\n",
+      "insert3": "INSERT INTO \"app\".\"items\" (\"data\") VALUES\n(E'\\\\xdeadbeef'),\n(E'\\\\x'),\n(E'\\\\x00ff5c27');\nINSERT INTO \"app\".\"items\" (\"data\") VALUES\n(E'\\\\xDEADBEEF'),\n(NULL);\n"
+    }
+  },
+  {
+    "name": "bytes (mySql)",
+    "dialect": "mySql",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["data"],
+    "rows": [
+      [{"t":"bytes","v":{"len":4,"hexPreview":"deadbeef"}}],
+      [{"t":"bytes","v":{"len":0,"hexPreview":""}}],
+      [{"t":"bytes","v":{"len":4,"hexPreview":"00ff5c27"}}],
+      [{"t":"bytes","v":{"len":4,"hexPreview":"DEADBEEF"}}],
+      [{"t":"null"}]
+    ],
+    "copy": {
+      "csv": "0xdeadbeef\r\n0x\r\n0x00ff5c27\r\n0xDEADBEEF\r\n",
+      "csvHeader": "data\r\n0xdeadbeef\r\n0x\r\n0x00ff5c27\r\n0xDEADBEEF\r\n",
+      "tsv": "data\n0xdeadbeef\n0x\n0x00ff5c27\n0xDEADBEEF\n",
+      "json": "[\n  {\n    \"data\": \"0xdeadbeef\"\n  },\n  {\n    \"data\": \"0x\"\n  },\n  {\n    \"data\": \"0x00ff5c27\"\n  },\n  {\n    \"data\": \"0xDEADBEEF\"\n  },\n  {\n    \"data\": null\n  }\n]",
+      "insert": "INSERT INTO `app`.`items` (`data`) VALUES (X'deadbeef');\nINSERT INTO `app`.`items` (`data`) VALUES (X'');\nINSERT INTO `app`.`items` (`data`) VALUES (X'00ff5c27');\nINSERT INTO `app`.`items` (`data`) VALUES (X'DEADBEEF');\nINSERT INTO `app`.`items` (`data`) VALUES (NULL);"
+    },
+    "file": {
+      "csv": "data\r\n0xdeadbeef\r\n0x\r\n0x00ff5c27\r\n0xDEADBEEF\r\n\"\"\r\n",
+      "tsv": "data\n0xdeadbeef\n0x\n0x00ff5c27\n0xDEADBEEF\n\"\"\n",
+      "json": "[\n  {\n    \"data\": \"0xdeadbeef\"\n  },\n  {\n    \"data\": \"0x\"\n  },\n  {\n    \"data\": \"0x00ff5c27\"\n  },\n  {\n    \"data\": \"0xDEADBEEF\"\n  },\n  {\n    \"data\": null\n  }\n]\n",
+      "insert": "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `app`.`items` (`data`) VALUES (X'deadbeef');\nINSERT INTO `app`.`items` (`data`) VALUES (X'');\nINSERT INTO `app`.`items` (`data`) VALUES (X'00ff5c27');\nINSERT INTO `app`.`items` (`data`) VALUES (X'DEADBEEF');\nINSERT INTO `app`.`items` (`data`) VALUES (NULL);\n",
+      "insert3": "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `app`.`items` (`data`) VALUES\n(X'deadbeef'),\n(X''),\n(X'00ff5c27');\nINSERT INTO `app`.`items` (`data`) VALUES\n(X'DEADBEEF'),\n(NULL);\n"
+    }
+  },
+  {
+    "name": "bytes (sqlite)",
+    "dialect": "sqlite",
+    "object": {"schema":null,"name":"items"},
+    "columns": ["data"],
+    "rows": [
+      [{"t":"bytes","v":{"len":4,"hexPreview":"deadbeef"}}],
+      [{"t":"bytes","v":{"len":0,"hexPreview":""}}],
+      [{"t":"bytes","v":{"len":4,"hexPreview":"00ff5c27"}}],
+      [{"t":"bytes","v":{"len":4,"hexPreview":"DEADBEEF"}}],
+      [{"t":"null"}]
+    ],
+    "copy": {
+      "csv": "0xdeadbeef\r\n0x\r\n0x00ff5c27\r\n0xDEADBEEF\r\n",
+      "csvHeader": "data\r\n0xdeadbeef\r\n0x\r\n0x00ff5c27\r\n0xDEADBEEF\r\n",
+      "tsv": "data\n0xdeadbeef\n0x\n0x00ff5c27\n0xDEADBEEF\n",
+      "json": "[\n  {\n    \"data\": \"0xdeadbeef\"\n  },\n  {\n    \"data\": \"0x\"\n  },\n  {\n    \"data\": \"0x00ff5c27\"\n  },\n  {\n    \"data\": \"0xDEADBEEF\"\n  },\n  {\n    \"data\": null\n  }\n]",
+      "insert": "INSERT INTO \"items\" (\"data\") VALUES (X'deadbeef');\nINSERT INTO \"items\" (\"data\") VALUES (X'');\nINSERT INTO \"items\" (\"data\") VALUES (X'00ff5c27');\nINSERT INTO \"items\" (\"data\") VALUES (X'DEADBEEF');\nINSERT INTO \"items\" (\"data\") VALUES (NULL);"
+    },
+    "file": {
+      "csv": "data\r\n0xdeadbeef\r\n0x\r\n0x00ff5c27\r\n0xDEADBEEF\r\n\"\"\r\n",
+      "tsv": "data\n0xdeadbeef\n0x\n0x00ff5c27\n0xDEADBEEF\n\"\"\n",
+      "json": "[\n  {\n    \"data\": \"0xdeadbeef\"\n  },\n  {\n    \"data\": \"0x\"\n  },\n  {\n    \"data\": \"0x00ff5c27\"\n  },\n  {\n    \"data\": \"0xDEADBEEF\"\n  },\n  {\n    \"data\": null\n  }\n]\n",
+      "insert": "INSERT INTO \"items\" (\"data\") VALUES (X'deadbeef');\nINSERT INTO \"items\" (\"data\") VALUES (X'');\nINSERT INTO \"items\" (\"data\") VALUES (X'00ff5c27');\nINSERT INTO \"items\" (\"data\") VALUES (X'DEADBEEF');\nINSERT INTO \"items\" (\"data\") VALUES (NULL);\n",
+      "insert3": "INSERT INTO \"items\" (\"data\") VALUES\n(X'deadbeef'),\n(X''),\n(X'00ff5c27');\nINSERT INTO \"items\" (\"data\") VALUES\n(X'DEADBEEF'),\n(NULL);\n"
+    }
+  },
+  {
+    "name": "bytes (sqlServer)",
+    "dialect": "sqlServer",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["data"],
+    "rows": [
+      [{"t":"bytes","v":{"len":4,"hexPreview":"deadbeef"}}],
+      [{"t":"bytes","v":{"len":0,"hexPreview":""}}],
+      [{"t":"bytes","v":{"len":4,"hexPreview":"00ff5c27"}}],
+      [{"t":"bytes","v":{"len":4,"hexPreview":"DEADBEEF"}}],
+      [{"t":"null"}]
+    ],
+    "copy": {
+      "csv": "0xdeadbeef\r\n0x\r\n0x00ff5c27\r\n0xDEADBEEF\r\n",
+      "csvHeader": "data\r\n0xdeadbeef\r\n0x\r\n0x00ff5c27\r\n0xDEADBEEF\r\n",
+      "tsv": "data\n0xdeadbeef\n0x\n0x00ff5c27\n0xDEADBEEF\n",
+      "json": "[\n  {\n    \"data\": \"0xdeadbeef\"\n  },\n  {\n    \"data\": \"0x\"\n  },\n  {\n    \"data\": \"0x00ff5c27\"\n  },\n  {\n    \"data\": \"0xDEADBEEF\"\n  },\n  {\n    \"data\": null\n  }\n]",
+      "insert": "INSERT INTO [app].[items] ([data]) VALUES (0xdeadbeef);\nINSERT INTO [app].[items] ([data]) VALUES (0x);\nINSERT INTO [app].[items] ([data]) VALUES (0x00ff5c27);\nINSERT INTO [app].[items] ([data]) VALUES (0xDEADBEEF);\nINSERT INTO [app].[items] ([data]) VALUES (NULL);"
+    },
+    "file": {
+      "csv": "data\r\n0xdeadbeef\r\n0x\r\n0x00ff5c27\r\n0xDEADBEEF\r\n\"\"\r\n",
+      "tsv": "data\n0xdeadbeef\n0x\n0x00ff5c27\n0xDEADBEEF\n\"\"\n",
+      "json": "[\n  {\n    \"data\": \"0xdeadbeef\"\n  },\n  {\n    \"data\": \"0x\"\n  },\n  {\n    \"data\": \"0x00ff5c27\"\n  },\n  {\n    \"data\": \"0xDEADBEEF\"\n  },\n  {\n    \"data\": null\n  }\n]\n",
+      "insert": "INSERT INTO [app].[items] ([data]) VALUES (0xdeadbeef);\nINSERT INTO [app].[items] ([data]) VALUES (0x);\nINSERT INTO [app].[items] ([data]) VALUES (0x00ff5c27);\nINSERT INTO [app].[items] ([data]) VALUES (0xDEADBEEF);\nINSERT INTO [app].[items] ([data]) VALUES (NULL);\n",
+      "insert3": "INSERT INTO [app].[items] ([data]) VALUES\n(0xdeadbeef),\n(0x),\n(0x00ff5c27);\nINSERT INTO [app].[items] ([data]) VALUES\n(0xDEADBEEF),\n(NULL);\n"
+    }
+  },
+  {
+    "name": "backslashes and quotes in text (postgres)",
+    "dialect": "postgres",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["s"],
+    "rows": [
+      [{"t":"text","v":"a\\b"}],
+      [{"t":"text","v":"\\'"}],
+      [{"t":"text","v":"it's"}],
+      [{"t":"text","v":"C:\\new\\table"}],
+      [{"t":"text","v":"ends with \\"}],
+      [{"t":"text","v":"\\\\"}],
+      [{"t":"text","v":"'; DROP TABLE x; --"}],
+      [{"t":"text","v":"\\'); DROP TABLE x; --"}],
+      [{"t":"text","v":"''"}],
+      [{"t":"text","v":"\"double\""}],
+      [{"t":"text","v":"`tick`"}]
+    ],
+    "copy": {
+      "csv": "a\\b\r\n\\'\r\nit's\r\nC:\\new\\table\r\nends with \\\r\n\\\\\r\n'; DROP TABLE x; --\r\n\\'); DROP TABLE x; --\r\n''\r\n\"\"\"double\"\"\"\r\n`tick`",
+      "csvHeader": "s\r\na\\b\r\n\\'\r\nit's\r\nC:\\new\\table\r\nends with \\\r\n\\\\\r\n'; DROP TABLE x; --\r\n\\'); DROP TABLE x; --\r\n''\r\n\"\"\"double\"\"\"\r\n`tick`",
+      "tsv": "s\na\\b\n\\'\nit's\nC:\\new\\table\nends with \\\n\\\\\n'; DROP TABLE x; --\n\\'); DROP TABLE x; --\n''\n\"\"\"double\"\"\"\n`tick`",
+      "json": "[\n  {\n    \"s\": \"a\\\\b\"\n  },\n  {\n    \"s\": \"\\\\'\"\n  },\n  {\n    \"s\": \"it's\"\n  },\n  {\n    \"s\": \"C:\\\\new\\\\table\"\n  },\n  {\n    \"s\": \"ends with \\\\\"\n  },\n  {\n    \"s\": \"\\\\\\\\\"\n  },\n  {\n    \"s\": \"'; DROP TABLE x; --\"\n  },\n  {\n    \"s\": \"\\\\'); DROP TABLE x; --\"\n  },\n  {\n    \"s\": \"''\"\n  },\n  {\n    \"s\": \"\\\"double\\\"\"\n  },\n  {\n    \"s\": \"`tick`\"\n  }\n]",
+      "insert": "INSERT INTO \"app\".\"items\" (\"s\") VALUES (E'a\\\\b');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES (E'\\\\''');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES ('it''s');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES (E'C:\\\\new\\\\table');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES (E'ends with \\\\');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES (E'\\\\\\\\');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES ('''; DROP TABLE x; --');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES (E'\\\\''); DROP TABLE x; --');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES ('''''');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES ('\"double\"');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES ('`tick`');"
+    },
+    "file": {
+      "csv": "s\r\na\\b\r\n\\'\r\nit's\r\nC:\\new\\table\r\nends with \\\r\n\\\\\r\n'; DROP TABLE x; --\r\n\\'); DROP TABLE x; --\r\n''\r\n\"\"\"double\"\"\"\r\n`tick`\r\n",
+      "tsv": "s\na\\b\n\\'\nit's\nC:\\new\\table\nends with \\\n\\\\\n'; DROP TABLE x; --\n\\'); DROP TABLE x; --\n''\n\"\"\"double\"\"\"\n`tick`\n",
+      "json": "[\n  {\n    \"s\": \"a\\\\b\"\n  },\n  {\n    \"s\": \"\\\\'\"\n  },\n  {\n    \"s\": \"it's\"\n  },\n  {\n    \"s\": \"C:\\\\new\\\\table\"\n  },\n  {\n    \"s\": \"ends with \\\\\"\n  },\n  {\n    \"s\": \"\\\\\\\\\"\n  },\n  {\n    \"s\": \"'; DROP TABLE x; --\"\n  },\n  {\n    \"s\": \"\\\\'); DROP TABLE x; --\"\n  },\n  {\n    \"s\": \"''\"\n  },\n  {\n    \"s\": \"\\\"double\\\"\"\n  },\n  {\n    \"s\": \"`tick`\"\n  }\n]\n",
+      "insert": "INSERT INTO \"app\".\"items\" (\"s\") VALUES (E'a\\\\b');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES (E'\\\\''');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES ('it''s');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES (E'C:\\\\new\\\\table');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES (E'ends with \\\\');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES (E'\\\\\\\\');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES ('''; DROP TABLE x; --');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES (E'\\\\''); DROP TABLE x; --');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES ('''''');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES ('\"double\"');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES ('`tick`');\n",
+      "insert3": "INSERT INTO \"app\".\"items\" (\"s\") VALUES\n(E'a\\\\b'),\n(E'\\\\'''),\n('it''s');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES\n(E'C:\\\\new\\\\table'),\n(E'ends with \\\\'),\n(E'\\\\\\\\');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES\n('''; DROP TABLE x; --'),\n(E'\\\\''); DROP TABLE x; --'),\n('''''');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES\n('\"double\"'),\n('`tick`');\n"
+    }
+  },
+  {
+    "name": "backslashes and quotes in text (mySql)",
+    "dialect": "mySql",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["s"],
+    "rows": [
+      [{"t":"text","v":"a\\b"}],
+      [{"t":"text","v":"\\'"}],
+      [{"t":"text","v":"it's"}],
+      [{"t":"text","v":"C:\\new\\table"}],
+      [{"t":"text","v":"ends with \\"}],
+      [{"t":"text","v":"\\\\"}],
+      [{"t":"text","v":"'; DROP TABLE x; --"}],
+      [{"t":"text","v":"\\'); DROP TABLE x; --"}],
+      [{"t":"text","v":"''"}],
+      [{"t":"text","v":"\"double\""}],
+      [{"t":"text","v":"`tick`"}]
+    ],
+    "copy": {
+      "csv": "a\\b\r\n\\'\r\nit's\r\nC:\\new\\table\r\nends with \\\r\n\\\\\r\n'; DROP TABLE x; --\r\n\\'); DROP TABLE x; --\r\n''\r\n\"\"\"double\"\"\"\r\n`tick`",
+      "csvHeader": "s\r\na\\b\r\n\\'\r\nit's\r\nC:\\new\\table\r\nends with \\\r\n\\\\\r\n'; DROP TABLE x; --\r\n\\'); DROP TABLE x; --\r\n''\r\n\"\"\"double\"\"\"\r\n`tick`",
+      "tsv": "s\na\\b\n\\'\nit's\nC:\\new\\table\nends with \\\n\\\\\n'; DROP TABLE x; --\n\\'); DROP TABLE x; --\n''\n\"\"\"double\"\"\"\n`tick`",
+      "json": "[\n  {\n    \"s\": \"a\\\\b\"\n  },\n  {\n    \"s\": \"\\\\'\"\n  },\n  {\n    \"s\": \"it's\"\n  },\n  {\n    \"s\": \"C:\\\\new\\\\table\"\n  },\n  {\n    \"s\": \"ends with \\\\\"\n  },\n  {\n    \"s\": \"\\\\\\\\\"\n  },\n  {\n    \"s\": \"'; DROP TABLE x; --\"\n  },\n  {\n    \"s\": \"\\\\'); DROP TABLE x; --\"\n  },\n  {\n    \"s\": \"''\"\n  },\n  {\n    \"s\": \"\\\"double\\\"\"\n  },\n  {\n    \"s\": \"`tick`\"\n  }\n]",
+      "insert": "INSERT INTO `app`.`items` (`s`) VALUES ('a\\\\b');\nINSERT INTO `app`.`items` (`s`) VALUES ('\\\\''');\nINSERT INTO `app`.`items` (`s`) VALUES ('it''s');\nINSERT INTO `app`.`items` (`s`) VALUES ('C:\\\\new\\\\table');\nINSERT INTO `app`.`items` (`s`) VALUES ('ends with \\\\');\nINSERT INTO `app`.`items` (`s`) VALUES ('\\\\\\\\');\nINSERT INTO `app`.`items` (`s`) VALUES ('''; DROP TABLE x; --');\nINSERT INTO `app`.`items` (`s`) VALUES ('\\\\''); DROP TABLE x; --');\nINSERT INTO `app`.`items` (`s`) VALUES ('''''');\nINSERT INTO `app`.`items` (`s`) VALUES ('\"double\"');\nINSERT INTO `app`.`items` (`s`) VALUES ('`tick`');"
+    },
+    "file": {
+      "csv": "s\r\na\\b\r\n\\'\r\nit's\r\nC:\\new\\table\r\nends with \\\r\n\\\\\r\n'; DROP TABLE x; --\r\n\\'); DROP TABLE x; --\r\n''\r\n\"\"\"double\"\"\"\r\n`tick`\r\n",
+      "tsv": "s\na\\b\n\\'\nit's\nC:\\new\\table\nends with \\\n\\\\\n'; DROP TABLE x; --\n\\'); DROP TABLE x; --\n''\n\"\"\"double\"\"\"\n`tick`\n",
+      "json": "[\n  {\n    \"s\": \"a\\\\b\"\n  },\n  {\n    \"s\": \"\\\\'\"\n  },\n  {\n    \"s\": \"it's\"\n  },\n  {\n    \"s\": \"C:\\\\new\\\\table\"\n  },\n  {\n    \"s\": \"ends with \\\\\"\n  },\n  {\n    \"s\": \"\\\\\\\\\"\n  },\n  {\n    \"s\": \"'; DROP TABLE x; --\"\n  },\n  {\n    \"s\": \"\\\\'); DROP TABLE x; --\"\n  },\n  {\n    \"s\": \"''\"\n  },\n  {\n    \"s\": \"\\\"double\\\"\"\n  },\n  {\n    \"s\": \"`tick`\"\n  }\n]\n",
+      "insert": "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `app`.`items` (`s`) VALUES ('a\\\\b');\nINSERT INTO `app`.`items` (`s`) VALUES ('\\\\''');\nINSERT INTO `app`.`items` (`s`) VALUES ('it''s');\nINSERT INTO `app`.`items` (`s`) VALUES ('C:\\\\new\\\\table');\nINSERT INTO `app`.`items` (`s`) VALUES ('ends with \\\\');\nINSERT INTO `app`.`items` (`s`) VALUES ('\\\\\\\\');\nINSERT INTO `app`.`items` (`s`) VALUES ('''; DROP TABLE x; --');\nINSERT INTO `app`.`items` (`s`) VALUES ('\\\\''); DROP TABLE x; --');\nINSERT INTO `app`.`items` (`s`) VALUES ('''''');\nINSERT INTO `app`.`items` (`s`) VALUES ('\"double\"');\nINSERT INTO `app`.`items` (`s`) VALUES ('`tick`');\n",
+      "insert3": "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `app`.`items` (`s`) VALUES\n('a\\\\b'),\n('\\\\'''),\n('it''s');\nINSERT INTO `app`.`items` (`s`) VALUES\n('C:\\\\new\\\\table'),\n('ends with \\\\'),\n('\\\\\\\\');\nINSERT INTO `app`.`items` (`s`) VALUES\n('''; DROP TABLE x; --'),\n('\\\\''); DROP TABLE x; --'),\n('''''');\nINSERT INTO `app`.`items` (`s`) VALUES\n('\"double\"'),\n('`tick`');\n"
+    }
+  },
+  {
+    "name": "backslashes and quotes in text (sqlite)",
+    "dialect": "sqlite",
+    "object": {"schema":null,"name":"items"},
+    "columns": ["s"],
+    "rows": [
+      [{"t":"text","v":"a\\b"}],
+      [{"t":"text","v":"\\'"}],
+      [{"t":"text","v":"it's"}],
+      [{"t":"text","v":"C:\\new\\table"}],
+      [{"t":"text","v":"ends with \\"}],
+      [{"t":"text","v":"\\\\"}],
+      [{"t":"text","v":"'; DROP TABLE x; --"}],
+      [{"t":"text","v":"\\'); DROP TABLE x; --"}],
+      [{"t":"text","v":"''"}],
+      [{"t":"text","v":"\"double\""}],
+      [{"t":"text","v":"`tick`"}]
+    ],
+    "copy": {
+      "csv": "a\\b\r\n\\'\r\nit's\r\nC:\\new\\table\r\nends with \\\r\n\\\\\r\n'; DROP TABLE x; --\r\n\\'); DROP TABLE x; --\r\n''\r\n\"\"\"double\"\"\"\r\n`tick`",
+      "csvHeader": "s\r\na\\b\r\n\\'\r\nit's\r\nC:\\new\\table\r\nends with \\\r\n\\\\\r\n'; DROP TABLE x; --\r\n\\'); DROP TABLE x; --\r\n''\r\n\"\"\"double\"\"\"\r\n`tick`",
+      "tsv": "s\na\\b\n\\'\nit's\nC:\\new\\table\nends with \\\n\\\\\n'; DROP TABLE x; --\n\\'); DROP TABLE x; --\n''\n\"\"\"double\"\"\"\n`tick`",
+      "json": "[\n  {\n    \"s\": \"a\\\\b\"\n  },\n  {\n    \"s\": \"\\\\'\"\n  },\n  {\n    \"s\": \"it's\"\n  },\n  {\n    \"s\": \"C:\\\\new\\\\table\"\n  },\n  {\n    \"s\": \"ends with \\\\\"\n  },\n  {\n    \"s\": \"\\\\\\\\\"\n  },\n  {\n    \"s\": \"'; DROP TABLE x; --\"\n  },\n  {\n    \"s\": \"\\\\'); DROP TABLE x; --\"\n  },\n  {\n    \"s\": \"''\"\n  },\n  {\n    \"s\": \"\\\"double\\\"\"\n  },\n  {\n    \"s\": \"`tick`\"\n  }\n]",
+      "insert": "INSERT INTO \"items\" (\"s\") VALUES ('a\\b');\nINSERT INTO \"items\" (\"s\") VALUES ('\\''');\nINSERT INTO \"items\" (\"s\") VALUES ('it''s');\nINSERT INTO \"items\" (\"s\") VALUES ('C:\\new\\table');\nINSERT INTO \"items\" (\"s\") VALUES ('ends with \\');\nINSERT INTO \"items\" (\"s\") VALUES ('\\\\');\nINSERT INTO \"items\" (\"s\") VALUES ('''; DROP TABLE x; --');\nINSERT INTO \"items\" (\"s\") VALUES ('\\''); DROP TABLE x; --');\nINSERT INTO \"items\" (\"s\") VALUES ('''''');\nINSERT INTO \"items\" (\"s\") VALUES ('\"double\"');\nINSERT INTO \"items\" (\"s\") VALUES ('`tick`');"
+    },
+    "file": {
+      "csv": "s\r\na\\b\r\n\\'\r\nit's\r\nC:\\new\\table\r\nends with \\\r\n\\\\\r\n'; DROP TABLE x; --\r\n\\'); DROP TABLE x; --\r\n''\r\n\"\"\"double\"\"\"\r\n`tick`\r\n",
+      "tsv": "s\na\\b\n\\'\nit's\nC:\\new\\table\nends with \\\n\\\\\n'; DROP TABLE x; --\n\\'); DROP TABLE x; --\n''\n\"\"\"double\"\"\"\n`tick`\n",
+      "json": "[\n  {\n    \"s\": \"a\\\\b\"\n  },\n  {\n    \"s\": \"\\\\'\"\n  },\n  {\n    \"s\": \"it's\"\n  },\n  {\n    \"s\": \"C:\\\\new\\\\table\"\n  },\n  {\n    \"s\": \"ends with \\\\\"\n  },\n  {\n    \"s\": \"\\\\\\\\\"\n  },\n  {\n    \"s\": \"'; DROP TABLE x; --\"\n  },\n  {\n    \"s\": \"\\\\'); DROP TABLE x; --\"\n  },\n  {\n    \"s\": \"''\"\n  },\n  {\n    \"s\": \"\\\"double\\\"\"\n  },\n  {\n    \"s\": \"`tick`\"\n  }\n]\n",
+      "insert": "INSERT INTO \"items\" (\"s\") VALUES ('a\\b');\nINSERT INTO \"items\" (\"s\") VALUES ('\\''');\nINSERT INTO \"items\" (\"s\") VALUES ('it''s');\nINSERT INTO \"items\" (\"s\") VALUES ('C:\\new\\table');\nINSERT INTO \"items\" (\"s\") VALUES ('ends with \\');\nINSERT INTO \"items\" (\"s\") VALUES ('\\\\');\nINSERT INTO \"items\" (\"s\") VALUES ('''; DROP TABLE x; --');\nINSERT INTO \"items\" (\"s\") VALUES ('\\''); DROP TABLE x; --');\nINSERT INTO \"items\" (\"s\") VALUES ('''''');\nINSERT INTO \"items\" (\"s\") VALUES ('\"double\"');\nINSERT INTO \"items\" (\"s\") VALUES ('`tick`');\n",
+      "insert3": "INSERT INTO \"items\" (\"s\") VALUES\n('a\\b'),\n('\\'''),\n('it''s');\nINSERT INTO \"items\" (\"s\") VALUES\n('C:\\new\\table'),\n('ends with \\'),\n('\\\\');\nINSERT INTO \"items\" (\"s\") VALUES\n('''; DROP TABLE x; --'),\n('\\''); DROP TABLE x; --'),\n('''''');\nINSERT INTO \"items\" (\"s\") VALUES\n('\"double\"'),\n('`tick`');\n"
+    }
+  },
+  {
+    "name": "backslashes and quotes in text (sqlServer)",
+    "dialect": "sqlServer",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["s"],
+    "rows": [
+      [{"t":"text","v":"a\\b"}],
+      [{"t":"text","v":"\\'"}],
+      [{"t":"text","v":"it's"}],
+      [{"t":"text","v":"C:\\new\\table"}],
+      [{"t":"text","v":"ends with \\"}],
+      [{"t":"text","v":"\\\\"}],
+      [{"t":"text","v":"'; DROP TABLE x; --"}],
+      [{"t":"text","v":"\\'); DROP TABLE x; --"}],
+      [{"t":"text","v":"''"}],
+      [{"t":"text","v":"\"double\""}],
+      [{"t":"text","v":"`tick`"}]
+    ],
+    "copy": {
+      "csv": "a\\b\r\n\\'\r\nit's\r\nC:\\new\\table\r\nends with \\\r\n\\\\\r\n'; DROP TABLE x; --\r\n\\'); DROP TABLE x; --\r\n''\r\n\"\"\"double\"\"\"\r\n`tick`",
+      "csvHeader": "s\r\na\\b\r\n\\'\r\nit's\r\nC:\\new\\table\r\nends with \\\r\n\\\\\r\n'; DROP TABLE x; --\r\n\\'); DROP TABLE x; --\r\n''\r\n\"\"\"double\"\"\"\r\n`tick`",
+      "tsv": "s\na\\b\n\\'\nit's\nC:\\new\\table\nends with \\\n\\\\\n'; DROP TABLE x; --\n\\'); DROP TABLE x; --\n''\n\"\"\"double\"\"\"\n`tick`",
+      "json": "[\n  {\n    \"s\": \"a\\\\b\"\n  },\n  {\n    \"s\": \"\\\\'\"\n  },\n  {\n    \"s\": \"it's\"\n  },\n  {\n    \"s\": \"C:\\\\new\\\\table\"\n  },\n  {\n    \"s\": \"ends with \\\\\"\n  },\n  {\n    \"s\": \"\\\\\\\\\"\n  },\n  {\n    \"s\": \"'; DROP TABLE x; --\"\n  },\n  {\n    \"s\": \"\\\\'); DROP TABLE x; --\"\n  },\n  {\n    \"s\": \"''\"\n  },\n  {\n    \"s\": \"\\\"double\\\"\"\n  },\n  {\n    \"s\": \"`tick`\"\n  }\n]",
+      "insert": "INSERT INTO [app].[items] ([s]) VALUES (N'a\\b');\nINSERT INTO [app].[items] ([s]) VALUES (N'\\''');\nINSERT INTO [app].[items] ([s]) VALUES (N'it''s');\nINSERT INTO [app].[items] ([s]) VALUES (N'C:\\new\\table');\nINSERT INTO [app].[items] ([s]) VALUES (N'ends with \\');\nINSERT INTO [app].[items] ([s]) VALUES (N'\\\\');\nINSERT INTO [app].[items] ([s]) VALUES (N'''; DROP TABLE x; --');\nINSERT INTO [app].[items] ([s]) VALUES (N'\\''); DROP TABLE x; --');\nINSERT INTO [app].[items] ([s]) VALUES (N'''''');\nINSERT INTO [app].[items] ([s]) VALUES (N'\"double\"');\nINSERT INTO [app].[items] ([s]) VALUES (N'`tick`');"
+    },
+    "file": {
+      "csv": "s\r\na\\b\r\n\\'\r\nit's\r\nC:\\new\\table\r\nends with \\\r\n\\\\\r\n'; DROP TABLE x; --\r\n\\'); DROP TABLE x; --\r\n''\r\n\"\"\"double\"\"\"\r\n`tick`\r\n",
+      "tsv": "s\na\\b\n\\'\nit's\nC:\\new\\table\nends with \\\n\\\\\n'; DROP TABLE x; --\n\\'); DROP TABLE x; --\n''\n\"\"\"double\"\"\"\n`tick`\n",
+      "json": "[\n  {\n    \"s\": \"a\\\\b\"\n  },\n  {\n    \"s\": \"\\\\'\"\n  },\n  {\n    \"s\": \"it's\"\n  },\n  {\n    \"s\": \"C:\\\\new\\\\table\"\n  },\n  {\n    \"s\": \"ends with \\\\\"\n  },\n  {\n    \"s\": \"\\\\\\\\\"\n  },\n  {\n    \"s\": \"'; DROP TABLE x; --\"\n  },\n  {\n    \"s\": \"\\\\'); DROP TABLE x; --\"\n  },\n  {\n    \"s\": \"''\"\n  },\n  {\n    \"s\": \"\\\"double\\\"\"\n  },\n  {\n    \"s\": \"`tick`\"\n  }\n]\n",
+      "insert": "INSERT INTO [app].[items] ([s]) VALUES (N'a\\b');\nINSERT INTO [app].[items] ([s]) VALUES (N'\\''');\nINSERT INTO [app].[items] ([s]) VALUES (N'it''s');\nINSERT INTO [app].[items] ([s]) VALUES (N'C:\\new\\table');\nINSERT INTO [app].[items] ([s]) VALUES (N'ends with \\');\nINSERT INTO [app].[items] ([s]) VALUES (N'\\\\');\nINSERT INTO [app].[items] ([s]) VALUES (N'''; DROP TABLE x; --');\nINSERT INTO [app].[items] ([s]) VALUES (N'\\''); DROP TABLE x; --');\nINSERT INTO [app].[items] ([s]) VALUES (N'''''');\nINSERT INTO [app].[items] ([s]) VALUES (N'\"double\"');\nINSERT INTO [app].[items] ([s]) VALUES (N'`tick`');\n",
+      "insert3": "INSERT INTO [app].[items] ([s]) VALUES\n(N'a\\b'),\n(N'\\'''),\n(N'it''s');\nINSERT INTO [app].[items] ([s]) VALUES\n(N'C:\\new\\table'),\n(N'ends with \\'),\n(N'\\\\');\nINSERT INTO [app].[items] ([s]) VALUES\n(N'''; DROP TABLE x; --'),\n(N'\\''); DROP TABLE x; --'),\n(N'''''');\nINSERT INTO [app].[items] ([s]) VALUES\n(N'\"double\"'),\n(N'`tick`');\n"
+    }
+  },
+  {
+    "name": "duplicate column names: last value, first place",
+    "dialect": "postgres",
+    "object": {"schema":"public","name":"t"},
+    "columns": ["a","b","a","c","b"],
+    "rows": [
+      [{"t":"int","v":1}, {"t":"int","v":2}, {"t":"int","v":3}, {"t":"int","v":4}, {"t":"int","v":5}],
+      [{"t":"text","v":"x"}, {"t":"null"}, {"t":"null"}, {"t":"text","v":"y"}, {"t":"text","v":"z"}]
+    ],
+    "copy": {
+      "csv": "1,2,3,4,5\r\nx,,,y,z",
+      "csvHeader": "a,b,a,c,b\r\n1,2,3,4,5\r\nx,,,y,z",
+      "tsv": "a\tb\ta\tc\tb\n1\t2\t3\t4\t5\nx\t\t\ty\tz",
+      "json": "[\n  {\n    \"a\": 3,\n    \"b\": 5,\n    \"c\": 4\n  },\n  {\n    \"a\": null,\n    \"b\": \"z\",\n    \"c\": \"y\"\n  }\n]",
+      "insert": "INSERT INTO \"public\".\"t\" (\"a\", \"b\", \"a\", \"c\", \"b\") VALUES (1, 2, 3, 4, 5);\nINSERT INTO \"public\".\"t\" (\"a\", \"b\", \"a\", \"c\", \"b\") VALUES ('x', NULL, NULL, 'y', 'z');"
+    },
+    "file": {
+      "csv": "a,b,a,c,b\r\n1,2,3,4,5\r\nx,,,y,z\r\n",
+      "tsv": "a\tb\ta\tc\tb\n1\t2\t3\t4\t5\nx\t\t\ty\tz\n",
+      "json": "[\n  {\n    \"a\": 3,\n    \"b\": 5,\n    \"c\": 4\n  },\n  {\n    \"a\": null,\n    \"b\": \"z\",\n    \"c\": \"y\"\n  }\n]\n",
+      "insert": "INSERT INTO \"public\".\"t\" (\"a\", \"b\", \"a\", \"c\", \"b\") VALUES (1, 2, 3, 4, 5);\nINSERT INTO \"public\".\"t\" (\"a\", \"b\", \"a\", \"c\", \"b\") VALUES ('x', NULL, NULL, 'y', 'z');\n",
+      "insert3": "INSERT INTO \"public\".\"t\" (\"a\", \"b\", \"a\", \"c\", \"b\") VALUES\n(1, 2, 3, 4, 5),\n('x', NULL, NULL, 'y', 'z');\n"
+    }
+  },
+  {
+    "name": "NaN and the infinities arrive as text (postgres)",
+    "dialect": "postgres",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["f"],
+    "rows": [
+      [{"t":"text","v":"NaN"}],
+      [{"t":"text","v":"Infinity"}],
+      [{"t":"text","v":"-Infinity"}]
+    ],
+    "copy": {
+      "csv": "NaN\r\nInfinity\r\n-Infinity",
+      "csvHeader": "f\r\nNaN\r\nInfinity\r\n-Infinity",
+      "tsv": "f\nNaN\nInfinity\n-Infinity",
+      "json": "[\n  {\n    \"f\": \"NaN\"\n  },\n  {\n    \"f\": \"Infinity\"\n  },\n  {\n    \"f\": \"-Infinity\"\n  }\n]",
+      "insert": "INSERT INTO \"app\".\"items\" (\"f\") VALUES ('NaN');\nINSERT INTO \"app\".\"items\" (\"f\") VALUES ('Infinity');\nINSERT INTO \"app\".\"items\" (\"f\") VALUES ('-Infinity');"
+    },
+    "file": {
+      "csv": "f\r\nNaN\r\nInfinity\r\n-Infinity\r\n",
+      "tsv": "f\nNaN\nInfinity\n-Infinity\n",
+      "json": "[\n  {\n    \"f\": \"NaN\"\n  },\n  {\n    \"f\": \"Infinity\"\n  },\n  {\n    \"f\": \"-Infinity\"\n  }\n]\n",
+      "insert": "INSERT INTO \"app\".\"items\" (\"f\") VALUES ('NaN');\nINSERT INTO \"app\".\"items\" (\"f\") VALUES ('Infinity');\nINSERT INTO \"app\".\"items\" (\"f\") VALUES ('-Infinity');\n",
+      "insert3": "INSERT INTO \"app\".\"items\" (\"f\") VALUES\n('NaN'),\n('Infinity'),\n('-Infinity');\n"
+    }
+  },
+  {
+    "name": "NaN and the infinities arrive as text (mySql)",
+    "dialect": "mySql",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["f"],
+    "rows": [
+      [{"t":"text","v":"NaN"}],
+      [{"t":"text","v":"Infinity"}],
+      [{"t":"text","v":"-Infinity"}]
+    ],
+    "copy": {
+      "csv": "NaN\r\nInfinity\r\n-Infinity",
+      "csvHeader": "f\r\nNaN\r\nInfinity\r\n-Infinity",
+      "tsv": "f\nNaN\nInfinity\n-Infinity",
+      "json": "[\n  {\n    \"f\": \"NaN\"\n  },\n  {\n    \"f\": \"Infinity\"\n  },\n  {\n    \"f\": \"-Infinity\"\n  }\n]",
+      "insert": "INSERT INTO `app`.`items` (`f`) VALUES ('NaN');\nINSERT INTO `app`.`items` (`f`) VALUES ('Infinity');\nINSERT INTO `app`.`items` (`f`) VALUES ('-Infinity');"
+    },
+    "file": {
+      "csv": "f\r\nNaN\r\nInfinity\r\n-Infinity\r\n",
+      "tsv": "f\nNaN\nInfinity\n-Infinity\n",
+      "json": "[\n  {\n    \"f\": \"NaN\"\n  },\n  {\n    \"f\": \"Infinity\"\n  },\n  {\n    \"f\": \"-Infinity\"\n  }\n]\n",
+      "insert": "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `app`.`items` (`f`) VALUES ('NaN');\nINSERT INTO `app`.`items` (`f`) VALUES ('Infinity');\nINSERT INTO `app`.`items` (`f`) VALUES ('-Infinity');\n",
+      "insert3": "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `app`.`items` (`f`) VALUES\n('NaN'),\n('Infinity'),\n('-Infinity');\n"
+    }
+  },
+  {
+    "name": "NaN and the infinities arrive as text (sqlite)",
+    "dialect": "sqlite",
+    "object": {"schema":null,"name":"items"},
+    "columns": ["f"],
+    "rows": [
+      [{"t":"text","v":"NaN"}],
+      [{"t":"text","v":"Infinity"}],
+      [{"t":"text","v":"-Infinity"}]
+    ],
+    "copy": {
+      "csv": "NaN\r\nInfinity\r\n-Infinity",
+      "csvHeader": "f\r\nNaN\r\nInfinity\r\n-Infinity",
+      "tsv": "f\nNaN\nInfinity\n-Infinity",
+      "json": "[\n  {\n    \"f\": \"NaN\"\n  },\n  {\n    \"f\": \"Infinity\"\n  },\n  {\n    \"f\": \"-Infinity\"\n  }\n]",
+      "insert": "INSERT INTO \"items\" (\"f\") VALUES ('NaN');\nINSERT INTO \"items\" (\"f\") VALUES ('Infinity');\nINSERT INTO \"items\" (\"f\") VALUES ('-Infinity');"
+    },
+    "file": {
+      "csv": "f\r\nNaN\r\nInfinity\r\n-Infinity\r\n",
+      "tsv": "f\nNaN\nInfinity\n-Infinity\n",
+      "json": "[\n  {\n    \"f\": \"NaN\"\n  },\n  {\n    \"f\": \"Infinity\"\n  },\n  {\n    \"f\": \"-Infinity\"\n  }\n]\n",
+      "insert": "INSERT INTO \"items\" (\"f\") VALUES ('NaN');\nINSERT INTO \"items\" (\"f\") VALUES ('Infinity');\nINSERT INTO \"items\" (\"f\") VALUES ('-Infinity');\n",
+      "insert3": "INSERT INTO \"items\" (\"f\") VALUES\n('NaN'),\n('Infinity'),\n('-Infinity');\n"
+    }
+  },
+  {
+    "name": "NaN and the infinities arrive as text (sqlServer)",
+    "dialect": "sqlServer",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["f"],
+    "rows": [
+      [{"t":"text","v":"NaN"}],
+      [{"t":"text","v":"Infinity"}],
+      [{"t":"text","v":"-Infinity"}]
+    ],
+    "copy": {
+      "csv": "NaN\r\nInfinity\r\n-Infinity",
+      "csvHeader": "f\r\nNaN\r\nInfinity\r\n-Infinity",
+      "tsv": "f\nNaN\nInfinity\n-Infinity",
+      "json": "[\n  {\n    \"f\": \"NaN\"\n  },\n  {\n    \"f\": \"Infinity\"\n  },\n  {\n    \"f\": \"-Infinity\"\n  }\n]",
+      "insert": "INSERT INTO [app].[items] ([f]) VALUES (N'NaN');\nINSERT INTO [app].[items] ([f]) VALUES (N'Infinity');\nINSERT INTO [app].[items] ([f]) VALUES (N'-Infinity');"
+    },
+    "file": {
+      "csv": "f\r\nNaN\r\nInfinity\r\n-Infinity\r\n",
+      "tsv": "f\nNaN\nInfinity\n-Infinity\n",
+      "json": "[\n  {\n    \"f\": \"NaN\"\n  },\n  {\n    \"f\": \"Infinity\"\n  },\n  {\n    \"f\": \"-Infinity\"\n  }\n]\n",
+      "insert": "INSERT INTO [app].[items] ([f]) VALUES (N'NaN');\nINSERT INTO [app].[items] ([f]) VALUES (N'Infinity');\nINSERT INTO [app].[items] ([f]) VALUES (N'-Infinity');\n",
+      "insert3": "INSERT INTO [app].[items] ([f]) VALUES\n(N'NaN'),\n(N'Infinity'),\n(N'-Infinity');\n"
+    }
+  },
+  {
+    "name": "dates and times are written as the server gave them (postgres)",
+    "dialect": "postgres",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["at"],
+    "rows": [
+      [{"t":"temporal","v":"2025-01-01"}],
+      [{"t":"temporal","v":"2025-01-01 12:34:56.789+00"}],
+      [{"t":"temporal","v":"12:00:00"}],
+      [{"t":"temporal","v":"0001-01-01 00:00:00 BC"}]
+    ],
+    "copy": {
+      "csv": "2025-01-01\r\n2025-01-01 12:34:56.789+00\r\n12:00:00\r\n0001-01-01 00:00:00 BC",
+      "csvHeader": "at\r\n2025-01-01\r\n2025-01-01 12:34:56.789+00\r\n12:00:00\r\n0001-01-01 00:00:00 BC",
+      "tsv": "at\n2025-01-01\n2025-01-01 12:34:56.789+00\n12:00:00\n0001-01-01 00:00:00 BC",
+      "json": "[\n  {\n    \"at\": \"2025-01-01\"\n  },\n  {\n    \"at\": \"2025-01-01 12:34:56.789+00\"\n  },\n  {\n    \"at\": \"12:00:00\"\n  },\n  {\n    \"at\": \"0001-01-01 00:00:00 BC\"\n  }\n]",
+      "insert": "INSERT INTO \"app\".\"items\" (\"at\") VALUES ('2025-01-01');\nINSERT INTO \"app\".\"items\" (\"at\") VALUES ('2025-01-01 12:34:56.789+00');\nINSERT INTO \"app\".\"items\" (\"at\") VALUES ('12:00:00');\nINSERT INTO \"app\".\"items\" (\"at\") VALUES ('0001-01-01 00:00:00 BC');"
+    },
+    "file": {
+      "csv": "at\r\n2025-01-01\r\n2025-01-01 12:34:56.789+00\r\n12:00:00\r\n0001-01-01 00:00:00 BC\r\n",
+      "tsv": "at\n2025-01-01\n2025-01-01 12:34:56.789+00\n12:00:00\n0001-01-01 00:00:00 BC\n",
+      "json": "[\n  {\n    \"at\": \"2025-01-01\"\n  },\n  {\n    \"at\": \"2025-01-01 12:34:56.789+00\"\n  },\n  {\n    \"at\": \"12:00:00\"\n  },\n  {\n    \"at\": \"0001-01-01 00:00:00 BC\"\n  }\n]\n",
+      "insert": "INSERT INTO \"app\".\"items\" (\"at\") VALUES ('2025-01-01');\nINSERT INTO \"app\".\"items\" (\"at\") VALUES ('2025-01-01 12:34:56.789+00');\nINSERT INTO \"app\".\"items\" (\"at\") VALUES ('12:00:00');\nINSERT INTO \"app\".\"items\" (\"at\") VALUES ('0001-01-01 00:00:00 BC');\n",
+      "insert3": "INSERT INTO \"app\".\"items\" (\"at\") VALUES\n('2025-01-01'),\n('2025-01-01 12:34:56.789+00'),\n('12:00:00');\nINSERT INTO \"app\".\"items\" (\"at\") VALUES\n('0001-01-01 00:00:00 BC');\n"
+    }
+  },
+  {
+    "name": "dates and times are written as the server gave them (mySql)",
+    "dialect": "mySql",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["at"],
+    "rows": [
+      [{"t":"temporal","v":"2025-01-01"}],
+      [{"t":"temporal","v":"2025-01-01 12:34:56.789+00"}],
+      [{"t":"temporal","v":"12:00:00"}],
+      [{"t":"temporal","v":"0001-01-01 00:00:00 BC"}]
+    ],
+    "copy": {
+      "csv": "2025-01-01\r\n2025-01-01 12:34:56.789+00\r\n12:00:00\r\n0001-01-01 00:00:00 BC",
+      "csvHeader": "at\r\n2025-01-01\r\n2025-01-01 12:34:56.789+00\r\n12:00:00\r\n0001-01-01 00:00:00 BC",
+      "tsv": "at\n2025-01-01\n2025-01-01 12:34:56.789+00\n12:00:00\n0001-01-01 00:00:00 BC",
+      "json": "[\n  {\n    \"at\": \"2025-01-01\"\n  },\n  {\n    \"at\": \"2025-01-01 12:34:56.789+00\"\n  },\n  {\n    \"at\": \"12:00:00\"\n  },\n  {\n    \"at\": \"0001-01-01 00:00:00 BC\"\n  }\n]",
+      "insert": "INSERT INTO `app`.`items` (`at`) VALUES ('2025-01-01');\nINSERT INTO `app`.`items` (`at`) VALUES ('2025-01-01 12:34:56.789+00');\nINSERT INTO `app`.`items` (`at`) VALUES ('12:00:00');\nINSERT INTO `app`.`items` (`at`) VALUES ('0001-01-01 00:00:00 BC');"
+    },
+    "file": {
+      "csv": "at\r\n2025-01-01\r\n2025-01-01 12:34:56.789+00\r\n12:00:00\r\n0001-01-01 00:00:00 BC\r\n",
+      "tsv": "at\n2025-01-01\n2025-01-01 12:34:56.789+00\n12:00:00\n0001-01-01 00:00:00 BC\n",
+      "json": "[\n  {\n    \"at\": \"2025-01-01\"\n  },\n  {\n    \"at\": \"2025-01-01 12:34:56.789+00\"\n  },\n  {\n    \"at\": \"12:00:00\"\n  },\n  {\n    \"at\": \"0001-01-01 00:00:00 BC\"\n  }\n]\n",
+      "insert": "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `app`.`items` (`at`) VALUES ('2025-01-01');\nINSERT INTO `app`.`items` (`at`) VALUES ('2025-01-01 12:34:56.789+00');\nINSERT INTO `app`.`items` (`at`) VALUES ('12:00:00');\nINSERT INTO `app`.`items` (`at`) VALUES ('0001-01-01 00:00:00 BC');\n",
+      "insert3": "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `app`.`items` (`at`) VALUES\n('2025-01-01'),\n('2025-01-01 12:34:56.789+00'),\n('12:00:00');\nINSERT INTO `app`.`items` (`at`) VALUES\n('0001-01-01 00:00:00 BC');\n"
+    }
+  },
+  {
+    "name": "dates and times are written as the server gave them (sqlite)",
+    "dialect": "sqlite",
+    "object": {"schema":null,"name":"items"},
+    "columns": ["at"],
+    "rows": [
+      [{"t":"temporal","v":"2025-01-01"}],
+      [{"t":"temporal","v":"2025-01-01 12:34:56.789+00"}],
+      [{"t":"temporal","v":"12:00:00"}],
+      [{"t":"temporal","v":"0001-01-01 00:00:00 BC"}]
+    ],
+    "copy": {
+      "csv": "2025-01-01\r\n2025-01-01 12:34:56.789+00\r\n12:00:00\r\n0001-01-01 00:00:00 BC",
+      "csvHeader": "at\r\n2025-01-01\r\n2025-01-01 12:34:56.789+00\r\n12:00:00\r\n0001-01-01 00:00:00 BC",
+      "tsv": "at\n2025-01-01\n2025-01-01 12:34:56.789+00\n12:00:00\n0001-01-01 00:00:00 BC",
+      "json": "[\n  {\n    \"at\": \"2025-01-01\"\n  },\n  {\n    \"at\": \"2025-01-01 12:34:56.789+00\"\n  },\n  {\n    \"at\": \"12:00:00\"\n  },\n  {\n    \"at\": \"0001-01-01 00:00:00 BC\"\n  }\n]",
+      "insert": "INSERT INTO \"items\" (\"at\") VALUES ('2025-01-01');\nINSERT INTO \"items\" (\"at\") VALUES ('2025-01-01 12:34:56.789+00');\nINSERT INTO \"items\" (\"at\") VALUES ('12:00:00');\nINSERT INTO \"items\" (\"at\") VALUES ('0001-01-01 00:00:00 BC');"
+    },
+    "file": {
+      "csv": "at\r\n2025-01-01\r\n2025-01-01 12:34:56.789+00\r\n12:00:00\r\n0001-01-01 00:00:00 BC\r\n",
+      "tsv": "at\n2025-01-01\n2025-01-01 12:34:56.789+00\n12:00:00\n0001-01-01 00:00:00 BC\n",
+      "json": "[\n  {\n    \"at\": \"2025-01-01\"\n  },\n  {\n    \"at\": \"2025-01-01 12:34:56.789+00\"\n  },\n  {\n    \"at\": \"12:00:00\"\n  },\n  {\n    \"at\": \"0001-01-01 00:00:00 BC\"\n  }\n]\n",
+      "insert": "INSERT INTO \"items\" (\"at\") VALUES ('2025-01-01');\nINSERT INTO \"items\" (\"at\") VALUES ('2025-01-01 12:34:56.789+00');\nINSERT INTO \"items\" (\"at\") VALUES ('12:00:00');\nINSERT INTO \"items\" (\"at\") VALUES ('0001-01-01 00:00:00 BC');\n",
+      "insert3": "INSERT INTO \"items\" (\"at\") VALUES\n('2025-01-01'),\n('2025-01-01 12:34:56.789+00'),\n('12:00:00');\nINSERT INTO \"items\" (\"at\") VALUES\n('0001-01-01 00:00:00 BC');\n"
+    }
+  },
+  {
+    "name": "dates and times are written as the server gave them (sqlServer)",
+    "dialect": "sqlServer",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["at"],
+    "rows": [
+      [{"t":"temporal","v":"2025-01-01"}],
+      [{"t":"temporal","v":"2025-01-01 12:34:56.789+00"}],
+      [{"t":"temporal","v":"12:00:00"}],
+      [{"t":"temporal","v":"0001-01-01 00:00:00 BC"}]
+    ],
+    "copy": {
+      "csv": "2025-01-01\r\n2025-01-01 12:34:56.789+00\r\n12:00:00\r\n0001-01-01 00:00:00 BC",
+      "csvHeader": "at\r\n2025-01-01\r\n2025-01-01 12:34:56.789+00\r\n12:00:00\r\n0001-01-01 00:00:00 BC",
+      "tsv": "at\n2025-01-01\n2025-01-01 12:34:56.789+00\n12:00:00\n0001-01-01 00:00:00 BC",
+      "json": "[\n  {\n    \"at\": \"2025-01-01\"\n  },\n  {\n    \"at\": \"2025-01-01 12:34:56.789+00\"\n  },\n  {\n    \"at\": \"12:00:00\"\n  },\n  {\n    \"at\": \"0001-01-01 00:00:00 BC\"\n  }\n]",
+      "insert": "INSERT INTO [app].[items] ([at]) VALUES (N'2025-01-01');\nINSERT INTO [app].[items] ([at]) VALUES (N'2025-01-01 12:34:56.789+00');\nINSERT INTO [app].[items] ([at]) VALUES (N'12:00:00');\nINSERT INTO [app].[items] ([at]) VALUES (N'0001-01-01 00:00:00 BC');"
+    },
+    "file": {
+      "csv": "at\r\n2025-01-01\r\n2025-01-01 12:34:56.789+00\r\n12:00:00\r\n0001-01-01 00:00:00 BC\r\n",
+      "tsv": "at\n2025-01-01\n2025-01-01 12:34:56.789+00\n12:00:00\n0001-01-01 00:00:00 BC\n",
+      "json": "[\n  {\n    \"at\": \"2025-01-01\"\n  },\n  {\n    \"at\": \"2025-01-01 12:34:56.789+00\"\n  },\n  {\n    \"at\": \"12:00:00\"\n  },\n  {\n    \"at\": \"0001-01-01 00:00:00 BC\"\n  }\n]\n",
+      "insert": "INSERT INTO [app].[items] ([at]) VALUES (N'2025-01-01');\nINSERT INTO [app].[items] ([at]) VALUES (N'2025-01-01 12:34:56.789+00');\nINSERT INTO [app].[items] ([at]) VALUES (N'12:00:00');\nINSERT INTO [app].[items] ([at]) VALUES (N'0001-01-01 00:00:00 BC');\n",
+      "insert3": "INSERT INTO [app].[items] ([at]) VALUES\n(N'2025-01-01'),\n(N'2025-01-01 12:34:56.789+00'),\n(N'12:00:00');\nINSERT INTO [app].[items] ([at]) VALUES\n(N'0001-01-01 00:00:00 BC');\n"
+    }
+  },
+  {
+    "name": "formula-looking cells are written as stored",
+    "dialect": "sqlite",
+    "object": {"schema":null,"name":"t"},
+    "columns": ["id","cell"],
+    "rows": [
+      [{"t":"int","v":1}, {"t":"text","v":"=1+1"}],
+      [{"t":"int","v":2}, {"t":"text","v":"+1"}],
+      [{"t":"int","v":3}, {"t":"text","v":"-1"}],
+      [{"t":"int","v":4}, {"t":"text","v":"@SUM(A1)"}],
+      [{"t":"int","v":5}, {"t":"text","v":"\tx"}],
+      [{"t":"int","v":6}, {"t":"text","v":"\rx"}],
+      [{"t":"int","v":7}, {"t":"text","v":"=HYPERLINK(\"http://example.invalid\",\"y\")"}],
+      [{"t":"int","v":8}, {"t":"text","v":"=cmd|' /C calc'!A0"}]
+    ],
+    "copy": {
+      "csv": "1,=1+1\r\n2,+1\r\n3,-1\r\n4,@SUM(A1)\r\n5,\tx\r\n6,\"\rx\"\r\n7,\"=HYPERLINK(\"\"http://example.invalid\"\",\"\"y\"\")\"\r\n8,=cmd|' /C calc'!A0",
+      "csvHeader": "id,cell\r\n1,=1+1\r\n2,+1\r\n3,-1\r\n4,@SUM(A1)\r\n5,\tx\r\n6,\"\rx\"\r\n7,\"=HYPERLINK(\"\"http://example.invalid\"\",\"\"y\"\")\"\r\n8,=cmd|' /C calc'!A0",
+      "tsv": "id\tcell\n1\t=1+1\n2\t+1\n3\t-1\n4\t@SUM(A1)\n5\t\"\tx\"\n6\t\"\rx\"\n7\t\"=HYPERLINK(\"\"http://example.invalid\"\",\"\"y\"\")\"\n8\t=cmd|' /C calc'!A0",
+      "json": "[\n  {\n    \"id\": 1,\n    \"cell\": \"=1+1\"\n  },\n  {\n    \"id\": 2,\n    \"cell\": \"+1\"\n  },\n  {\n    \"id\": 3,\n    \"cell\": \"-1\"\n  },\n  {\n    \"id\": 4,\n    \"cell\": \"@SUM(A1)\"\n  },\n  {\n    \"id\": 5,\n    \"cell\": \"\\tx\"\n  },\n  {\n    \"id\": 6,\n    \"cell\": \"\\rx\"\n  },\n  {\n    \"id\": 7,\n    \"cell\": \"=HYPERLINK(\\\"http://example.invalid\\\",\\\"y\\\")\"\n  },\n  {\n    \"id\": 8,\n    \"cell\": \"=cmd|' /C calc'!A0\"\n  }\n]",
+      "insert": "INSERT INTO \"t\" (\"id\", \"cell\") VALUES (1, '=1+1');\nINSERT INTO \"t\" (\"id\", \"cell\") VALUES (2, '+1');\nINSERT INTO \"t\" (\"id\", \"cell\") VALUES (3, '-1');\nINSERT INTO \"t\" (\"id\", \"cell\") VALUES (4, '@SUM(A1)');\nINSERT INTO \"t\" (\"id\", \"cell\") VALUES (5, '\tx');\nINSERT INTO \"t\" (\"id\", \"cell\") VALUES (6, '\rx');\nINSERT INTO \"t\" (\"id\", \"cell\") VALUES (7, '=HYPERLINK(\"http://example.invalid\",\"y\")');\nINSERT INTO \"t\" (\"id\", \"cell\") VALUES (8, '=cmd|'' /C calc''!A0');"
+    },
+    "file": {
+      "csv": "id,cell\r\n1,=1+1\r\n2,+1\r\n3,-1\r\n4,@SUM(A1)\r\n5,\tx\r\n6,\"\rx\"\r\n7,\"=HYPERLINK(\"\"http://example.invalid\"\",\"\"y\"\")\"\r\n8,=cmd|' /C calc'!A0\r\n",
+      "tsv": "id\tcell\n1\t=1+1\n2\t+1\n3\t-1\n4\t@SUM(A1)\n5\t\"\tx\"\n6\t\"\rx\"\n7\t\"=HYPERLINK(\"\"http://example.invalid\"\",\"\"y\"\")\"\n8\t=cmd|' /C calc'!A0\n",
+      "json": "[\n  {\n    \"id\": 1,\n    \"cell\": \"=1+1\"\n  },\n  {\n    \"id\": 2,\n    \"cell\": \"+1\"\n  },\n  {\n    \"id\": 3,\n    \"cell\": \"-1\"\n  },\n  {\n    \"id\": 4,\n    \"cell\": \"@SUM(A1)\"\n  },\n  {\n    \"id\": 5,\n    \"cell\": \"\\tx\"\n  },\n  {\n    \"id\": 6,\n    \"cell\": \"\\rx\"\n  },\n  {\n    \"id\": 7,\n    \"cell\": \"=HYPERLINK(\\\"http://example.invalid\\\",\\\"y\\\")\"\n  },\n  {\n    \"id\": 8,\n    \"cell\": \"=cmd|' /C calc'!A0\"\n  }\n]\n",
+      "insert": "INSERT INTO \"t\" (\"id\", \"cell\") VALUES (1, '=1+1');\nINSERT INTO \"t\" (\"id\", \"cell\") VALUES (2, '+1');\nINSERT INTO \"t\" (\"id\", \"cell\") VALUES (3, '-1');\nINSERT INTO \"t\" (\"id\", \"cell\") VALUES (4, '@SUM(A1)');\nINSERT INTO \"t\" (\"id\", \"cell\") VALUES (5, '\tx');\nINSERT INTO \"t\" (\"id\", \"cell\") VALUES (6, '\rx');\nINSERT INTO \"t\" (\"id\", \"cell\") VALUES (7, '=HYPERLINK(\"http://example.invalid\",\"y\")');\nINSERT INTO \"t\" (\"id\", \"cell\") VALUES (8, '=cmd|'' /C calc''!A0');\n",
+      "insert3": "INSERT INTO \"t\" (\"id\", \"cell\") VALUES\n(1, '=1+1'),\n(2, '+1'),\n(3, '-1');\nINSERT INTO \"t\" (\"id\", \"cell\") VALUES\n(4, '@SUM(A1)'),\n(5, '\tx'),\n(6, '\rx');\nINSERT INTO \"t\" (\"id\", \"cell\") VALUES\n(7, '=HYPERLINK(\"http://example.invalid\",\"y\")'),\n(8, '=cmd|'' /C calc''!A0');\n"
+    }
+  },
+  {
+    "name": "identifiers are quoted (postgres)",
+    "dialect": "postgres",
+    "object": {"schema":"my \"schema\"","name":"we\"ird"},
+    "columns": ["a\"b","select","with space","MiXed"],
+    "rows": [
+      [{"t":"int","v":1}, {"t":"int","v":2}, {"t":"int","v":3}, {"t":"int","v":4}]
+    ],
+    "copy": {
+      "csv": "1,2,3,4",
+      "csvHeader": "\"a\"\"b\",select,with space,MiXed\r\n1,2,3,4",
+      "tsv": "\"a\"\"b\"\tselect\twith space\tMiXed\n1\t2\t3\t4",
+      "json": "[\n  {\n    \"a\\\"b\": 1,\n    \"select\": 2,\n    \"with space\": 3,\n    \"MiXed\": 4\n  }\n]",
+      "insert": "INSERT INTO \"my \"\"schema\"\"\".\"we\"\"ird\" (\"a\"\"b\", \"select\", \"with space\", \"MiXed\") VALUES (1, 2, 3, 4);"
+    },
+    "file": {
+      "csv": "\"a\"\"b\",select,with space,MiXed\r\n1,2,3,4\r\n",
+      "tsv": "\"a\"\"b\"\tselect\twith space\tMiXed\n1\t2\t3\t4\n",
+      "json": "[\n  {\n    \"a\\\"b\": 1,\n    \"select\": 2,\n    \"with space\": 3,\n    \"MiXed\": 4\n  }\n]\n",
+      "insert": "INSERT INTO \"my \"\"schema\"\"\".\"we\"\"ird\" (\"a\"\"b\", \"select\", \"with space\", \"MiXed\") VALUES (1, 2, 3, 4);\n",
+      "insert3": "INSERT INTO \"my \"\"schema\"\"\".\"we\"\"ird\" (\"a\"\"b\", \"select\", \"with space\", \"MiXed\") VALUES\n(1, 2, 3, 4);\n"
+    }
+  },
+  {
+    "name": "identifiers are quoted (mySql)",
+    "dialect": "mySql",
+    "object": {"schema":"db","name":"we`ird"},
+    "columns": ["a`b","select","with space"],
+    "rows": [
+      [{"t":"int","v":1}, {"t":"int","v":2}, {"t":"int","v":3}]
+    ],
+    "copy": {
+      "csv": "1,2,3",
+      "csvHeader": "a`b,select,with space\r\n1,2,3",
+      "tsv": "a`b\tselect\twith space\n1\t2\t3",
+      "json": "[\n  {\n    \"a`b\": 1,\n    \"select\": 2,\n    \"with space\": 3\n  }\n]",
+      "insert": "INSERT INTO `db`.`we``ird` (`a``b`, `select`, `with space`) VALUES (1, 2, 3);"
+    },
+    "file": {
+      "csv": "a`b,select,with space\r\n1,2,3\r\n",
+      "tsv": "a`b\tselect\twith space\n1\t2\t3\n",
+      "json": "[\n  {\n    \"a`b\": 1,\n    \"select\": 2,\n    \"with space\": 3\n  }\n]\n",
+      "insert": "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `db`.`we``ird` (`a``b`, `select`, `with space`) VALUES (1, 2, 3);\n",
+      "insert3": "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `db`.`we``ird` (`a``b`, `select`, `with space`) VALUES\n(1, 2, 3);\n"
+    }
+  },
+  {
+    "name": "identifiers are quoted (sqlServer)",
+    "dialect": "sqlServer",
+    "object": {"schema":"dbo","name":"we]ird"},
+    "columns": ["a]b","select","with [space]"],
+    "rows": [
+      [{"t":"int","v":1}, {"t":"int","v":2}, {"t":"int","v":3}]
+    ],
+    "copy": {
+      "csv": "1,2,3",
+      "csvHeader": "a]b,select,with [space]\r\n1,2,3",
+      "tsv": "a]b\tselect\twith [space]\n1\t2\t3",
+      "json": "[\n  {\n    \"a]b\": 1,\n    \"select\": 2,\n    \"with [space]\": 3\n  }\n]",
+      "insert": "INSERT INTO [dbo].[we]]ird] ([a]]b], [select], [with [space]]]) VALUES (1, 2, 3);"
+    },
+    "file": {
+      "csv": "a]b,select,with [space]\r\n1,2,3\r\n",
+      "tsv": "a]b\tselect\twith [space]\n1\t2\t3\n",
+      "json": "[\n  {\n    \"a]b\": 1,\n    \"select\": 2,\n    \"with [space]\": 3\n  }\n]\n",
+      "insert": "INSERT INTO [dbo].[we]]ird] ([a]]b], [select], [with [space]]]) VALUES (1, 2, 3);\n",
+      "insert3": "INSERT INTO [dbo].[we]]ird] ([a]]b], [select], [with [space]]]) VALUES\n(1, 2, 3);\n"
+    }
+  },
+  {
+    "name": "sqlite keeps the main schema",
+    "dialect": "sqlite",
+    "object": {"schema":"main","name":"t"},
+    "columns": ["a"],
+    "rows": [
+      [{"t":"int","v":1}]
+    ],
+    "copy": {
+      "csv": "1",
+      "csvHeader": "a\r\n1",
+      "tsv": "a\n1",
+      "json": "[\n  {\n    \"a\": 1\n  }\n]",
+      "insert": "INSERT INTO \"main\".\"t\" (\"a\") VALUES (1);"
+    },
+    "file": {
+      "csv": "a\r\n1\r\n",
+      "tsv": "a\n1\n",
+      "json": "[\n  {\n    \"a\": 1\n  }\n]\n",
+      "insert": "INSERT INTO \"main\".\"t\" (\"a\") VALUES (1);\n",
+      "insert3": "INSERT INTO \"main\".\"t\" (\"a\") VALUES\n(1);\n"
+    }
+  },
+  {
+    "name": "a table without a schema",
+    "dialect": "mySql",
+    "object": {"schema":null,"name":"t"},
+    "columns": ["a"],
+    "rows": [
+      [{"t":"int","v":1}]
+    ],
+    "copy": {
+      "csv": "1",
+      "csvHeader": "a\r\n1",
+      "tsv": "a\n1",
+      "json": "[\n  {\n    \"a\": 1\n  }\n]",
+      "insert": "INSERT INTO `t` (`a`) VALUES (1);"
+    },
+    "file": {
+      "csv": "a\r\n1\r\n",
+      "tsv": "a\n1\n",
+      "json": "[\n  {\n    \"a\": 1\n  }\n]\n",
+      "insert": "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `t` (`a`) VALUES (1);\n",
+      "insert3": "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `t` (`a`) VALUES\n(1);\n"
+    }
+  },
+  {
+    "name": "unicode and control characters (postgres)",
+    "dialect": "postgres",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["s"],
+    "rows": [
+      [{"t":"text","v":"é漢😀"}],
+      [{"t":"text","v":"\u0001\u001f\u007f"}],
+      [{"t":"text","v":"\b\f\n\r\t"}],
+      [{"t":"text","v":"line\u2028sep\u2029"}],
+      [{"t":"text","v":"\ufeffbom"}]
+    ],
+    "copy": {
+      "csv": "é漢😀\r\n\u0001\u001f\u007f\r\n\"\b\f\n\r\t\"\r\nline\u2028sep\u2029\r\n\ufeffbom",
+      "csvHeader": "s\r\né漢😀\r\n\u0001\u001f\u007f\r\n\"\b\f\n\r\t\"\r\nline\u2028sep\u2029\r\n\ufeffbom",
+      "tsv": "s\né漢😀\n\u0001\u001f\u007f\n\"\b\f\n\r\t\"\nline\u2028sep\u2029\n\ufeffbom",
+      "json": "[\n  {\n    \"s\": \"é漢😀\"\n  },\n  {\n    \"s\": \"\\u0001\\u001f\u007f\"\n  },\n  {\n    \"s\": \"\\b\\f\\n\\r\\t\"\n  },\n  {\n    \"s\": \"line\u2028sep\u2029\"\n  },\n  {\n    \"s\": \"\ufeffbom\"\n  }\n]",
+      "insert": "INSERT INTO \"app\".\"items\" (\"s\") VALUES ('é漢😀');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES ('\u0001\u001f\u007f');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES ('\b\f\n\r\t');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES ('line\u2028sep\u2029');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES ('\ufeffbom');"
+    },
+    "file": {
+      "csv": "s\r\né漢😀\r\n\u0001\u001f\u007f\r\n\"\b\f\n\r\t\"\r\nline\u2028sep\u2029\r\n\ufeffbom\r\n",
+      "tsv": "s\né漢😀\n\u0001\u001f\u007f\n\"\b\f\n\r\t\"\nline\u2028sep\u2029\n\ufeffbom\n",
+      "json": "[\n  {\n    \"s\": \"é漢😀\"\n  },\n  {\n    \"s\": \"\\u0001\\u001f\u007f\"\n  },\n  {\n    \"s\": \"\\b\\f\\n\\r\\t\"\n  },\n  {\n    \"s\": \"line\u2028sep\u2029\"\n  },\n  {\n    \"s\": \"\ufeffbom\"\n  }\n]\n",
+      "insert": "INSERT INTO \"app\".\"items\" (\"s\") VALUES ('é漢😀');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES ('\u0001\u001f\u007f');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES ('\b\f\n\r\t');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES ('line\u2028sep\u2029');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES ('\ufeffbom');\n",
+      "insert3": "INSERT INTO \"app\".\"items\" (\"s\") VALUES\n('é漢😀'),\n('\u0001\u001f\u007f'),\n('\b\f\n\r\t');\nINSERT INTO \"app\".\"items\" (\"s\") VALUES\n('line\u2028sep\u2029'),\n('\ufeffbom');\n"
+    }
+  },
+  {
+    "name": "unicode and control characters (mySql)",
+    "dialect": "mySql",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["s"],
+    "rows": [
+      [{"t":"text","v":"é漢😀"}],
+      [{"t":"text","v":"\u0001\u001f\u007f"}],
+      [{"t":"text","v":"\b\f\n\r\t"}],
+      [{"t":"text","v":"line\u2028sep\u2029"}],
+      [{"t":"text","v":"\ufeffbom"}]
+    ],
+    "copy": {
+      "csv": "é漢😀\r\n\u0001\u001f\u007f\r\n\"\b\f\n\r\t\"\r\nline\u2028sep\u2029\r\n\ufeffbom",
+      "csvHeader": "s\r\né漢😀\r\n\u0001\u001f\u007f\r\n\"\b\f\n\r\t\"\r\nline\u2028sep\u2029\r\n\ufeffbom",
+      "tsv": "s\né漢😀\n\u0001\u001f\u007f\n\"\b\f\n\r\t\"\nline\u2028sep\u2029\n\ufeffbom",
+      "json": "[\n  {\n    \"s\": \"é漢😀\"\n  },\n  {\n    \"s\": \"\\u0001\\u001f\u007f\"\n  },\n  {\n    \"s\": \"\\b\\f\\n\\r\\t\"\n  },\n  {\n    \"s\": \"line\u2028sep\u2029\"\n  },\n  {\n    \"s\": \"\ufeffbom\"\n  }\n]",
+      "insert": "INSERT INTO `app`.`items` (`s`) VALUES ('é漢😀');\nINSERT INTO `app`.`items` (`s`) VALUES ('\u0001\u001f\u007f');\nINSERT INTO `app`.`items` (`s`) VALUES ('\b\f\n\r\t');\nINSERT INTO `app`.`items` (`s`) VALUES ('line\u2028sep\u2029');\nINSERT INTO `app`.`items` (`s`) VALUES ('\ufeffbom');"
+    },
+    "file": {
+      "csv": "s\r\né漢😀\r\n\u0001\u001f\u007f\r\n\"\b\f\n\r\t\"\r\nline\u2028sep\u2029\r\n\ufeffbom\r\n",
+      "tsv": "s\né漢😀\n\u0001\u001f\u007f\n\"\b\f\n\r\t\"\nline\u2028sep\u2029\n\ufeffbom\n",
+      "json": "[\n  {\n    \"s\": \"é漢😀\"\n  },\n  {\n    \"s\": \"\\u0001\\u001f\u007f\"\n  },\n  {\n    \"s\": \"\\b\\f\\n\\r\\t\"\n  },\n  {\n    \"s\": \"line\u2028sep\u2029\"\n  },\n  {\n    \"s\": \"\ufeffbom\"\n  }\n]\n",
+      "insert": "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `app`.`items` (`s`) VALUES ('é漢😀');\nINSERT INTO `app`.`items` (`s`) VALUES ('\u0001\u001f\u007f');\nINSERT INTO `app`.`items` (`s`) VALUES ('\b\f\n\r\t');\nINSERT INTO `app`.`items` (`s`) VALUES ('line\u2028sep\u2029');\nINSERT INTO `app`.`items` (`s`) VALUES ('\ufeffbom');\n",
+      "insert3": "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `app`.`items` (`s`) VALUES\n('é漢😀'),\n('\u0001\u001f\u007f'),\n('\b\f\n\r\t');\nINSERT INTO `app`.`items` (`s`) VALUES\n('line\u2028sep\u2029'),\n('\ufeffbom');\n"
+    }
+  },
+  {
+    "name": "unicode and control characters (sqlite)",
+    "dialect": "sqlite",
+    "object": {"schema":null,"name":"items"},
+    "columns": ["s"],
+    "rows": [
+      [{"t":"text","v":"é漢😀"}],
+      [{"t":"text","v":"\u0001\u001f\u007f"}],
+      [{"t":"text","v":"\b\f\n\r\t"}],
+      [{"t":"text","v":"line\u2028sep\u2029"}],
+      [{"t":"text","v":"\ufeffbom"}]
+    ],
+    "copy": {
+      "csv": "é漢😀\r\n\u0001\u001f\u007f\r\n\"\b\f\n\r\t\"\r\nline\u2028sep\u2029\r\n\ufeffbom",
+      "csvHeader": "s\r\né漢😀\r\n\u0001\u001f\u007f\r\n\"\b\f\n\r\t\"\r\nline\u2028sep\u2029\r\n\ufeffbom",
+      "tsv": "s\né漢😀\n\u0001\u001f\u007f\n\"\b\f\n\r\t\"\nline\u2028sep\u2029\n\ufeffbom",
+      "json": "[\n  {\n    \"s\": \"é漢😀\"\n  },\n  {\n    \"s\": \"\\u0001\\u001f\u007f\"\n  },\n  {\n    \"s\": \"\\b\\f\\n\\r\\t\"\n  },\n  {\n    \"s\": \"line\u2028sep\u2029\"\n  },\n  {\n    \"s\": \"\ufeffbom\"\n  }\n]",
+      "insert": "INSERT INTO \"items\" (\"s\") VALUES ('é漢😀');\nINSERT INTO \"items\" (\"s\") VALUES ('\u0001\u001f\u007f');\nINSERT INTO \"items\" (\"s\") VALUES ('\b\f\n\r\t');\nINSERT INTO \"items\" (\"s\") VALUES ('line\u2028sep\u2029');\nINSERT INTO \"items\" (\"s\") VALUES ('\ufeffbom');"
+    },
+    "file": {
+      "csv": "s\r\né漢😀\r\n\u0001\u001f\u007f\r\n\"\b\f\n\r\t\"\r\nline\u2028sep\u2029\r\n\ufeffbom\r\n",
+      "tsv": "s\né漢😀\n\u0001\u001f\u007f\n\"\b\f\n\r\t\"\nline\u2028sep\u2029\n\ufeffbom\n",
+      "json": "[\n  {\n    \"s\": \"é漢😀\"\n  },\n  {\n    \"s\": \"\\u0001\\u001f\u007f\"\n  },\n  {\n    \"s\": \"\\b\\f\\n\\r\\t\"\n  },\n  {\n    \"s\": \"line\u2028sep\u2029\"\n  },\n  {\n    \"s\": \"\ufeffbom\"\n  }\n]\n",
+      "insert": "INSERT INTO \"items\" (\"s\") VALUES ('é漢😀');\nINSERT INTO \"items\" (\"s\") VALUES ('\u0001\u001f\u007f');\nINSERT INTO \"items\" (\"s\") VALUES ('\b\f\n\r\t');\nINSERT INTO \"items\" (\"s\") VALUES ('line\u2028sep\u2029');\nINSERT INTO \"items\" (\"s\") VALUES ('\ufeffbom');\n",
+      "insert3": "INSERT INTO \"items\" (\"s\") VALUES\n('é漢😀'),\n('\u0001\u001f\u007f'),\n('\b\f\n\r\t');\nINSERT INTO \"items\" (\"s\") VALUES\n('line\u2028sep\u2029'),\n('\ufeffbom');\n"
+    }
+  },
+  {
+    "name": "unicode and control characters (sqlServer)",
+    "dialect": "sqlServer",
+    "object": {"schema":"app","name":"items"},
+    "columns": ["s"],
+    "rows": [
+      [{"t":"text","v":"é漢😀"}],
+      [{"t":"text","v":"\u0001\u001f\u007f"}],
+      [{"t":"text","v":"\b\f\n\r\t"}],
+      [{"t":"text","v":"line\u2028sep\u2029"}],
+      [{"t":"text","v":"\ufeffbom"}]
+    ],
+    "copy": {
+      "csv": "é漢😀\r\n\u0001\u001f\u007f\r\n\"\b\f\n\r\t\"\r\nline\u2028sep\u2029\r\n\ufeffbom",
+      "csvHeader": "s\r\né漢😀\r\n\u0001\u001f\u007f\r\n\"\b\f\n\r\t\"\r\nline\u2028sep\u2029\r\n\ufeffbom",
+      "tsv": "s\né漢😀\n\u0001\u001f\u007f\n\"\b\f\n\r\t\"\nline\u2028sep\u2029\n\ufeffbom",
+      "json": "[\n  {\n    \"s\": \"é漢😀\"\n  },\n  {\n    \"s\": \"\\u0001\\u001f\u007f\"\n  },\n  {\n    \"s\": \"\\b\\f\\n\\r\\t\"\n  },\n  {\n    \"s\": \"line\u2028sep\u2029\"\n  },\n  {\n    \"s\": \"\ufeffbom\"\n  }\n]",
+      "insert": "INSERT INTO [app].[items] ([s]) VALUES (N'é漢😀');\nINSERT INTO [app].[items] ([s]) VALUES (N'\u0001\u001f\u007f');\nINSERT INTO [app].[items] ([s]) VALUES (N'\b\f\n\r\t');\nINSERT INTO [app].[items] ([s]) VALUES (N'line\u2028sep\u2029');\nINSERT INTO [app].[items] ([s]) VALUES (N'\ufeffbom');"
+    },
+    "file": {
+      "csv": "s\r\né漢😀\r\n\u0001\u001f\u007f\r\n\"\b\f\n\r\t\"\r\nline\u2028sep\u2029\r\n\ufeffbom\r\n",
+      "tsv": "s\né漢😀\n\u0001\u001f\u007f\n\"\b\f\n\r\t\"\nline\u2028sep\u2029\n\ufeffbom\n",
+      "json": "[\n  {\n    \"s\": \"é漢😀\"\n  },\n  {\n    \"s\": \"\\u0001\\u001f\u007f\"\n  },\n  {\n    \"s\": \"\\b\\f\\n\\r\\t\"\n  },\n  {\n    \"s\": \"line\u2028sep\u2029\"\n  },\n  {\n    \"s\": \"\ufeffbom\"\n  }\n]\n",
+      "insert": "INSERT INTO [app].[items] ([s]) VALUES (N'é漢😀');\nINSERT INTO [app].[items] ([s]) VALUES (N'\u0001\u001f\u007f');\nINSERT INTO [app].[items] ([s]) VALUES (N'\b\f\n\r\t');\nINSERT INTO [app].[items] ([s]) VALUES (N'line\u2028sep\u2029');\nINSERT INTO [app].[items] ([s]) VALUES (N'\ufeffbom');\n",
+      "insert3": "INSERT INTO [app].[items] ([s]) VALUES\n(N'é漢😀'),\n(N'\u0001\u001f\u007f'),\n(N'\b\f\n\r\t');\nINSERT INTO [app].[items] ([s]) VALUES\n(N'line\u2028sep\u2029'),\n(N'\ufeffbom');\n"
+    }
+  },
+  {
+    "name": "no rows",
+    "dialect": "postgres",
+    "object": {"schema":"public","name":"t"},
+    "columns": ["a","b"],
+    "rows": [],
+    "copy": {
+      "csv": "",
+      "csvHeader": "a,b",
+      "tsv": "a\tb",
+      "json": "[]",
+      "insert": ""
+    },
+    "file": {
+      "csv": "a,b\r\n",
+      "tsv": "a\tb\n",
+      "json": "[]\n",
+      "insert": "",
+      "insert3": ""
+    }
+  },
+  {
+    "name": "seven rows: statements of three, then one",
+    "dialect": "mySql",
+    "object": {"schema":"shop","name":"orders"},
+    "columns": ["id","label","paid"],
+    "rows": [
+      [{"t":"int","v":1}, {"t":"text","v":"o'1"}, {"t":"bool","v":false}],
+      [{"t":"int","v":2}, {"t":"null"}, {"t":"bool","v":false}],
+      [{"t":"int","v":3}, {"t":"text","v":"o'3"}, {"t":"bool","v":false}],
+      [{"t":"int","v":4}, {"t":"null"}, {"t":"bool","v":true}],
+      [{"t":"int","v":5}, {"t":"text","v":"o'5"}, {"t":"bool","v":true}],
+      [{"t":"int","v":6}, {"t":"null"}, {"t":"bool","v":true}],
+      [{"t":"int","v":7}, {"t":"text","v":"o'7"}, {"t":"bool","v":true}]
+    ],
+    "copy": {
+      "csv": "1,o'1,false\r\n2,,false\r\n3,o'3,false\r\n4,,true\r\n5,o'5,true\r\n6,,true\r\n7,o'7,true",
+      "csvHeader": "id,label,paid\r\n1,o'1,false\r\n2,,false\r\n3,o'3,false\r\n4,,true\r\n5,o'5,true\r\n6,,true\r\n7,o'7,true",
+      "tsv": "id\tlabel\tpaid\n1\to'1\tfalse\n2\t\tfalse\n3\to'3\tfalse\n4\t\ttrue\n5\to'5\ttrue\n6\t\ttrue\n7\to'7\ttrue",
+      "json": "[\n  {\n    \"id\": 1,\n    \"label\": \"o'1\",\n    \"paid\": false\n  },\n  {\n    \"id\": 2,\n    \"label\": null,\n    \"paid\": false\n  },\n  {\n    \"id\": 3,\n    \"label\": \"o'3\",\n    \"paid\": false\n  },\n  {\n    \"id\": 4,\n    \"label\": null,\n    \"paid\": true\n  },\n  {\n    \"id\": 5,\n    \"label\": \"o'5\",\n    \"paid\": true\n  },\n  {\n    \"id\": 6,\n    \"label\": null,\n    \"paid\": true\n  },\n  {\n    \"id\": 7,\n    \"label\": \"o'7\",\n    \"paid\": true\n  }\n]",
+      "insert": "INSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (1, 'o''1', FALSE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (2, NULL, FALSE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (3, 'o''3', FALSE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (4, NULL, TRUE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (5, 'o''5', TRUE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (6, NULL, TRUE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (7, 'o''7', TRUE);"
+    },
+    "file": {
+      "csv": "id,label,paid\r\n1,o'1,false\r\n2,,false\r\n3,o'3,false\r\n4,,true\r\n5,o'5,true\r\n6,,true\r\n7,o'7,true\r\n",
+      "tsv": "id\tlabel\tpaid\n1\to'1\tfalse\n2\t\tfalse\n3\to'3\tfalse\n4\t\ttrue\n5\to'5\ttrue\n6\t\ttrue\n7\to'7\ttrue\n",
+      "json": "[\n  {\n    \"id\": 1,\n    \"label\": \"o'1\",\n    \"paid\": false\n  },\n  {\n    \"id\": 2,\n    \"label\": null,\n    \"paid\": false\n  },\n  {\n    \"id\": 3,\n    \"label\": \"o'3\",\n    \"paid\": false\n  },\n  {\n    \"id\": 4,\n    \"label\": null,\n    \"paid\": true\n  },\n  {\n    \"id\": 5,\n    \"label\": \"o'5\",\n    \"paid\": true\n  },\n  {\n    \"id\": 6,\n    \"label\": null,\n    \"paid\": true\n  },\n  {\n    \"id\": 7,\n    \"label\": \"o'7\",\n    \"paid\": true\n  }\n]\n",
+      "insert": "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (1, 'o''1', FALSE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (2, NULL, FALSE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (3, 'o''3', FALSE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (4, NULL, TRUE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (5, 'o''5', TRUE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (6, NULL, TRUE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES (7, 'o''7', TRUE);\n",
+      "insert3": "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES\n(1, 'o''1', FALSE),\n(2, NULL, FALSE),\n(3, 'o''3', FALSE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES\n(4, NULL, TRUE),\n(5, 'o''5', TRUE),\n(6, NULL, TRUE);\nINSERT INTO `shop`.`orders` (`id`, `label`, `paid`) VALUES\n(7, 'o''7', TRUE);\n"
+    }
+  },
+  {
+    "name": "three rows: exactly one statement of three",
+    "dialect": "sqlServer",
+    "object": {"schema":"dbo","name":"t"},
+    "columns": ["id"],
+    "rows": [
+      [{"t":"int","v":1}],
+      [{"t":"int","v":2}],
+      [{"t":"int","v":3}]
+    ],
+    "copy": {
+      "csv": "1\r\n2\r\n3",
+      "csvHeader": "id\r\n1\r\n2\r\n3",
+      "tsv": "id\n1\n2\n3",
+      "json": "[\n  {\n    \"id\": 1\n  },\n  {\n    \"id\": 2\n  },\n  {\n    \"id\": 3\n  }\n]",
+      "insert": "INSERT INTO [dbo].[t] ([id]) VALUES (1);\nINSERT INTO [dbo].[t] ([id]) VALUES (2);\nINSERT INTO [dbo].[t] ([id]) VALUES (3);"
+    },
+    "file": {
+      "csv": "id\r\n1\r\n2\r\n3\r\n",
+      "tsv": "id\n1\n2\n3\n",
+      "json": "[\n  {\n    \"id\": 1\n  },\n  {\n    \"id\": 2\n  },\n  {\n    \"id\": 3\n  }\n]\n",
+      "insert": "INSERT INTO [dbo].[t] ([id]) VALUES (1);\nINSERT INTO [dbo].[t] ([id]) VALUES (2);\nINSERT INTO [dbo].[t] ([id]) VALUES (3);\n",
+      "insert3": "INSERT INTO [dbo].[t] ([id]) VALUES\n(1),\n(2),\n(3);\n"
+    }
+  },
+  {
+    "name": "a column named __proto__ is a normal key",
+    "dialect": "postgres",
+    "object": {"schema":"public","name":"t"},
+    "columns": ["__proto__","constructor","a\"b\\c\n"],
+    "rows": [
+      [{"t":"int","v":1}, {"t":"text","v":"x"}, {"t":"null"}]
+    ],
+    "copy": {
+      "csv": "1,x,",
+      "csvHeader": "__proto__,constructor,\"a\"\"b\\c\n\"\r\n1,x,",
+      "tsv": "__proto__\tconstructor\t\"a\"\"b\\c\n\"\n1\tx\t",
+      "json": "[\n  {\n    \"__proto__\": 1,\n    \"constructor\": \"x\",\n    \"a\\\"b\\\\c\\n\": null\n  }\n]",
+      "insert": "INSERT INTO \"public\".\"t\" (\"__proto__\", \"constructor\", \"a\"\"b\\c\n\") VALUES (1, 'x', NULL);"
+    },
+    "file": {
+      "csv": "__proto__,constructor,\"a\"\"b\\c\n\"\r\n1,x,\r\n",
+      "tsv": "__proto__\tconstructor\t\"a\"\"b\\c\n\"\n1\tx\t\n",
+      "json": "[\n  {\n    \"__proto__\": 1,\n    \"constructor\": \"x\",\n    \"a\\\"b\\\\c\\n\": null\n  }\n]\n",
+      "insert": "INSERT INTO \"public\".\"t\" (\"__proto__\", \"constructor\", \"a\"\"b\\c\n\") VALUES (1, 'x', NULL);\n",
+      "insert3": "INSERT INTO \"public\".\"t\" (\"__proto__\", \"constructor\", \"a\"\"b\\c\n\") VALUES\n(1, 'x', NULL);\n"
+    }
+  },
+  {
+    "name": "absent document fields: blank in CSV, no key in JSON",
+    "dialect": "postgres",
+    "object": {"schema":null,"name":"docs"},
+    "columns": ["a","b","a"],
+    "rows": [
+      [{"t":"int","v":1}, {"t":"absent"}, {"t":"absent"}],
+      [{"t":"absent"}, {"t":"int","v":2}, {"t":"int","v":3}],
+      [{"t":"int","v":1}, {"t":"null"}, {"t":"absent"}],
+      [{"t":"absent"}, {"t":"absent"}, {"t":"absent"}],
+      [{"t":"text","v":"x"}, {"t":"text","v":""}, {"t":"text","v":"y"}]
+    ],
+    "copy": {
+      "csv": "1,,\r\n,2,3\r\n1,,\r\n,,\r\nx,,y",
+      "csvHeader": "a,b,a\r\n1,,\r\n,2,3\r\n1,,\r\n,,\r\nx,,y",
+      "tsv": "a\tb\ta\n1\t\t\n\t2\t3\n1\t\t\n\t\t\nx\t\ty",
+      "json": "[\n  {\n    \"a\": 1\n  },\n  {\n    \"b\": 2,\n    \"a\": 3\n  },\n  {\n    \"a\": 1,\n    \"b\": null\n  },\n  {},\n  {\n    \"a\": \"y\",\n    \"b\": \"\"\n  }\n]",
+      "insert": "INSERT INTO \"docs\" (\"a\", \"b\", \"a\") VALUES (1, NULL, NULL);\nINSERT INTO \"docs\" (\"a\", \"b\", \"a\") VALUES (NULL, 2, 3);\nINSERT INTO \"docs\" (\"a\", \"b\", \"a\") VALUES (1, NULL, NULL);\nINSERT INTO \"docs\" (\"a\", \"b\", \"a\") VALUES (NULL, NULL, NULL);\nINSERT INTO \"docs\" (\"a\", \"b\", \"a\") VALUES ('x', '', 'y');"
+    },
+    "file": {
+      "csv": "a,b,a\r\n1,,\r\n,2,3\r\n1,,\r\n,,\r\nx,,y\r\n",
+      "tsv": "a\tb\ta\n1\t\t\n\t2\t3\n1\t\t\n\t\t\nx\t\ty\n",
+      "json": "[\n  {\n    \"a\": 1\n  },\n  {\n    \"b\": 2,\n    \"a\": 3\n  },\n  {\n    \"a\": 1,\n    \"b\": null\n  },\n  {},\n  {\n    \"a\": \"y\",\n    \"b\": \"\"\n  }\n]\n",
+      "insert": "INSERT INTO \"docs\" (\"a\", \"b\", \"a\") VALUES (1, NULL, NULL);\nINSERT INTO \"docs\" (\"a\", \"b\", \"a\") VALUES (NULL, 2, 3);\nINSERT INTO \"docs\" (\"a\", \"b\", \"a\") VALUES (1, NULL, NULL);\nINSERT INTO \"docs\" (\"a\", \"b\", \"a\") VALUES (NULL, NULL, NULL);\nINSERT INTO \"docs\" (\"a\", \"b\", \"a\") VALUES ('x', '', 'y');\n",
+      "insert3": "INSERT INTO \"docs\" (\"a\", \"b\", \"a\") VALUES\n(1, NULL, NULL),\n(NULL, 2, 3),\n(1, NULL, NULL);\nINSERT INTO \"docs\" (\"a\", \"b\", \"a\") VALUES\n(NULL, NULL, NULL),\n('x', '', 'y');\n"
+    }
+  },
+  {
+    "name": "one column: an absent field is an empty record too",
+    "dialect": "sqlite",
+    "object": {"schema":null,"name":"docs"},
+    "columns": ["only"],
+    "rows": [
+      [{"t":"absent"}],
+      [{"t":"text","v":"x"}]
+    ],
+    "copy": {
+      "csv": "\r\nx",
+      "csvHeader": "only\r\n\r\nx",
+      "tsv": "only\n\nx",
+      "json": "[\n  {},\n  {\n    \"only\": \"x\"\n  }\n]",
+      "insert": "INSERT INTO \"docs\" (\"only\") VALUES (NULL);\nINSERT INTO \"docs\" (\"only\") VALUES ('x');"
+    },
+    "file": {
+      "csv": "only\r\n\"\"\r\nx\r\n",
+      "tsv": "only\n\"\"\nx\n",
+      "json": "[\n  {},\n  {\n    \"only\": \"x\"\n  }\n]\n",
+      "insert": "INSERT INTO \"docs\" (\"only\") VALUES (NULL);\nINSERT INTO \"docs\" (\"only\") VALUES ('x');\n",
+      "insert3": "INSERT INTO \"docs\" (\"only\") VALUES\n(NULL),\n('x');\n"
+    }
+  },
+  {
+    "name": "a NUL character in text (postgres)",
+    "dialect": "postgres",
+    "object": {"schema":"app","name":"t"},
+    "columns": ["id","v"],
+    "rows": [
+      [{"t":"int","v":1}, {"t":"text","v":"a\u0000b"}],
+      [{"t":"int","v":2}, {"t":"text","v":"); DROP TABLE canary; --"}],
+      [{"t":"int","v":3}, {"t":"text","v":"\u0000it's\u0000\u0000\\"}],
+      [{"t":"int","v":4}, {"t":"json","v":"{\"a\":\"x\u0000\"}"}]
+    ],
+    "copy": {
+      "csv": "1,a\u0000b\r\n2,); DROP TABLE canary; --\r\n3,\u0000it's\u0000\u0000\\\r\n4,\"{\"\"a\"\":\"\"x\u0000\"\"}\"",
+      "csvHeader": "id,v\r\n1,a\u0000b\r\n2,); DROP TABLE canary; --\r\n3,\u0000it's\u0000\u0000\\\r\n4,\"{\"\"a\"\":\"\"x\u0000\"\"}\"",
+      "tsv": "id\tv\n1\ta\u0000b\n2\t); DROP TABLE canary; --\n3\t\u0000it's\u0000\u0000\\\n4\t\"{\"\"a\"\":\"\"x\u0000\"\"}\"",
+      "json": "[\n  {\n    \"id\": 1,\n    \"v\": \"a\\u0000b\"\n  },\n  {\n    \"id\": 2,\n    \"v\": \"); DROP TABLE canary; --\"\n  },\n  {\n    \"id\": 3,\n    \"v\": \"\\u0000it's\\u0000\\u0000\\\\\"\n  },\n  {\n    \"id\": 4,\n    \"v\": \"{\\\"a\\\":\\\"x\\u0000\\\"}\"\n  }\n]",
+      "insert": "INSERT INTO \"app\".\"t\" (\"id\", \"v\") VALUES (1, 'a\u0000b');\nINSERT INTO \"app\".\"t\" (\"id\", \"v\") VALUES (2, '); DROP TABLE canary; --');\nINSERT INTO \"app\".\"t\" (\"id\", \"v\") VALUES (3, E'\u0000it''s\u0000\u0000\\\\');\nINSERT INTO \"app\".\"t\" (\"id\", \"v\") VALUES (4, '{\"a\":\"x\u0000\"}');"
+    },
+    "file": {
+      "csv": "id,v\r\n1,a\u0000b\r\n2,); DROP TABLE canary; --\r\n3,\u0000it's\u0000\u0000\\\r\n4,\"{\"\"a\"\":\"\"x\u0000\"\"}\"\r\n",
+      "tsv": "id\tv\n1\ta\u0000b\n2\t); DROP TABLE canary; --\n3\t\u0000it's\u0000\u0000\\\n4\t\"{\"\"a\"\":\"\"x\u0000\"\"}\"\n",
+      "json": "[\n  {\n    \"id\": 1,\n    \"v\": \"a\\u0000b\"\n  },\n  {\n    \"id\": 2,\n    \"v\": \"); DROP TABLE canary; --\"\n  },\n  {\n    \"id\": 3,\n    \"v\": \"\\u0000it's\\u0000\\u0000\\\\\"\n  },\n  {\n    \"id\": 4,\n    \"v\": \"{\\\"a\\\":\\\"x\\u0000\\\"}\"\n  }\n]\n",
+      "insert": null,
+      "insert3": null
+    }
+  },
+  {
+    "name": "a NUL character in text (mySql)",
+    "dialect": "mySql",
+    "object": {"schema":"app","name":"t"},
+    "columns": ["id","v"],
+    "rows": [
+      [{"t":"int","v":1}, {"t":"text","v":"a\u0000b"}],
+      [{"t":"int","v":2}, {"t":"text","v":"); DROP TABLE canary; --"}],
+      [{"t":"int","v":3}, {"t":"text","v":"\u0000it's\u0000\u0000\\"}],
+      [{"t":"int","v":4}, {"t":"json","v":"{\"a\":\"x\u0000\"}"}]
+    ],
+    "copy": {
+      "csv": "1,a\u0000b\r\n2,); DROP TABLE canary; --\r\n3,\u0000it's\u0000\u0000\\\r\n4,\"{\"\"a\"\":\"\"x\u0000\"\"}\"",
+      "csvHeader": "id,v\r\n1,a\u0000b\r\n2,); DROP TABLE canary; --\r\n3,\u0000it's\u0000\u0000\\\r\n4,\"{\"\"a\"\":\"\"x\u0000\"\"}\"",
+      "tsv": "id\tv\n1\ta\u0000b\n2\t); DROP TABLE canary; --\n3\t\u0000it's\u0000\u0000\\\n4\t\"{\"\"a\"\":\"\"x\u0000\"\"}\"",
+      "json": "[\n  {\n    \"id\": 1,\n    \"v\": \"a\\u0000b\"\n  },\n  {\n    \"id\": 2,\n    \"v\": \"); DROP TABLE canary; --\"\n  },\n  {\n    \"id\": 3,\n    \"v\": \"\\u0000it's\\u0000\\u0000\\\\\"\n  },\n  {\n    \"id\": 4,\n    \"v\": \"{\\\"a\\\":\\\"x\\u0000\\\"}\"\n  }\n]",
+      "insert": "INSERT INTO `app`.`t` (`id`, `v`) VALUES (1, 'a\u0000b');\nINSERT INTO `app`.`t` (`id`, `v`) VALUES (2, '); DROP TABLE canary; --');\nINSERT INTO `app`.`t` (`id`, `v`) VALUES (3, '\u0000it''s\u0000\u0000\\\\');\nINSERT INTO `app`.`t` (`id`, `v`) VALUES (4, '{\"a\":\"x\u0000\"}');"
+    },
+    "file": {
+      "csv": "id,v\r\n1,a\u0000b\r\n2,); DROP TABLE canary; --\r\n3,\u0000it's\u0000\u0000\\\r\n4,\"{\"\"a\"\":\"\"x\u0000\"\"}\"\r\n",
+      "tsv": "id\tv\n1\ta\u0000b\n2\t); DROP TABLE canary; --\n3\t\u0000it's\u0000\u0000\\\n4\t\"{\"\"a\"\":\"\"x\u0000\"\"}\"\n",
+      "json": "[\n  {\n    \"id\": 1,\n    \"v\": \"a\\u0000b\"\n  },\n  {\n    \"id\": 2,\n    \"v\": \"); DROP TABLE canary; --\"\n  },\n  {\n    \"id\": 3,\n    \"v\": \"\\u0000it's\\u0000\\u0000\\\\\"\n  },\n  {\n    \"id\": 4,\n    \"v\": \"{\\\"a\\\":\\\"x\\u0000\\\"}\"\n  }\n]\n",
+      "insert": "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `app`.`t` (`id`, `v`) VALUES (1, 'a' '\\0' 'b');\nINSERT INTO `app`.`t` (`id`, `v`) VALUES (2, '); DROP TABLE canary; --');\nINSERT INTO `app`.`t` (`id`, `v`) VALUES (3, '' '\\0' 'it''s' '\\0' '' '\\0' '\\\\');\nINSERT INTO `app`.`t` (`id`, `v`) VALUES (4, '{\"a\":\"x' '\\0' '\"}');\n",
+      "insert3": "SET NAMES utf8mb4;\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\nINSERT INTO `app`.`t` (`id`, `v`) VALUES\n(1, 'a' '\\0' 'b'),\n(2, '); DROP TABLE canary; --'),\n(3, '' '\\0' 'it''s' '\\0' '' '\\0' '\\\\');\nINSERT INTO `app`.`t` (`id`, `v`) VALUES\n(4, '{\"a\":\"x' '\\0' '\"}');\n"
+    }
+  },
+  {
+    "name": "a NUL character in text (sqlite)",
+    "dialect": "sqlite",
+    "object": {"schema":null,"name":"t"},
+    "columns": ["id","v"],
+    "rows": [
+      [{"t":"int","v":1}, {"t":"text","v":"a\u0000b"}],
+      [{"t":"int","v":2}, {"t":"text","v":"); DROP TABLE canary; --"}],
+      [{"t":"int","v":3}, {"t":"text","v":"\u0000it's\u0000\u0000\\"}],
+      [{"t":"int","v":4}, {"t":"json","v":"{\"a\":\"x\u0000\"}"}]
+    ],
+    "copy": {
+      "csv": "1,a\u0000b\r\n2,); DROP TABLE canary; --\r\n3,\u0000it's\u0000\u0000\\\r\n4,\"{\"\"a\"\":\"\"x\u0000\"\"}\"",
+      "csvHeader": "id,v\r\n1,a\u0000b\r\n2,); DROP TABLE canary; --\r\n3,\u0000it's\u0000\u0000\\\r\n4,\"{\"\"a\"\":\"\"x\u0000\"\"}\"",
+      "tsv": "id\tv\n1\ta\u0000b\n2\t); DROP TABLE canary; --\n3\t\u0000it's\u0000\u0000\\\n4\t\"{\"\"a\"\":\"\"x\u0000\"\"}\"",
+      "json": "[\n  {\n    \"id\": 1,\n    \"v\": \"a\\u0000b\"\n  },\n  {\n    \"id\": 2,\n    \"v\": \"); DROP TABLE canary; --\"\n  },\n  {\n    \"id\": 3,\n    \"v\": \"\\u0000it's\\u0000\\u0000\\\\\"\n  },\n  {\n    \"id\": 4,\n    \"v\": \"{\\\"a\\\":\\\"x\\u0000\\\"}\"\n  }\n]",
+      "insert": "INSERT INTO \"t\" (\"id\", \"v\") VALUES (1, 'a\u0000b');\nINSERT INTO \"t\" (\"id\", \"v\") VALUES (2, '); DROP TABLE canary; --');\nINSERT INTO \"t\" (\"id\", \"v\") VALUES (3, '\u0000it''s\u0000\u0000\\');\nINSERT INTO \"t\" (\"id\", \"v\") VALUES (4, '{\"a\":\"x\u0000\"}');"
+    },
+    "file": {
+      "csv": "id,v\r\n1,a\u0000b\r\n2,); DROP TABLE canary; --\r\n3,\u0000it's\u0000\u0000\\\r\n4,\"{\"\"a\"\":\"\"x\u0000\"\"}\"\r\n",
+      "tsv": "id\tv\n1\ta\u0000b\n2\t); DROP TABLE canary; --\n3\t\u0000it's\u0000\u0000\\\n4\t\"{\"\"a\"\":\"\"x\u0000\"\"}\"\n",
+      "json": "[\n  {\n    \"id\": 1,\n    \"v\": \"a\\u0000b\"\n  },\n  {\n    \"id\": 2,\n    \"v\": \"); DROP TABLE canary; --\"\n  },\n  {\n    \"id\": 3,\n    \"v\": \"\\u0000it's\\u0000\\u0000\\\\\"\n  },\n  {\n    \"id\": 4,\n    \"v\": \"{\\\"a\\\":\\\"x\\u0000\\\"}\"\n  }\n]\n",
+      "insert": "INSERT INTO \"t\" (\"id\", \"v\") VALUES (1, 'a' || char(0) || 'b');\nINSERT INTO \"t\" (\"id\", \"v\") VALUES (2, '); DROP TABLE canary; --');\nINSERT INTO \"t\" (\"id\", \"v\") VALUES (3, '' || char(0) || 'it''s' || char(0) || '' || char(0) || '\\');\nINSERT INTO \"t\" (\"id\", \"v\") VALUES (4, '{\"a\":\"x' || char(0) || '\"}');\n",
+      "insert3": "INSERT INTO \"t\" (\"id\", \"v\") VALUES\n(1, 'a' || char(0) || 'b'),\n(2, '); DROP TABLE canary; --'),\n(3, '' || char(0) || 'it''s' || char(0) || '' || char(0) || '\\');\nINSERT INTO \"t\" (\"id\", \"v\") VALUES\n(4, '{\"a\":\"x' || char(0) || '\"}');\n"
+    }
+  },
+  {
+    "name": "a NUL character in text (sqlServer)",
+    "dialect": "sqlServer",
+    "object": {"schema":"app","name":"t"},
+    "columns": ["id","v"],
+    "rows": [
+      [{"t":"int","v":1}, {"t":"text","v":"a\u0000b"}],
+      [{"t":"int","v":2}, {"t":"text","v":"); DROP TABLE canary; --"}],
+      [{"t":"int","v":3}, {"t":"text","v":"\u0000it's\u0000\u0000\\"}],
+      [{"t":"int","v":4}, {"t":"json","v":"{\"a\":\"x\u0000\"}"}]
+    ],
+    "copy": {
+      "csv": "1,a\u0000b\r\n2,); DROP TABLE canary; --\r\n3,\u0000it's\u0000\u0000\\\r\n4,\"{\"\"a\"\":\"\"x\u0000\"\"}\"",
+      "csvHeader": "id,v\r\n1,a\u0000b\r\n2,); DROP TABLE canary; --\r\n3,\u0000it's\u0000\u0000\\\r\n4,\"{\"\"a\"\":\"\"x\u0000\"\"}\"",
+      "tsv": "id\tv\n1\ta\u0000b\n2\t); DROP TABLE canary; --\n3\t\u0000it's\u0000\u0000\\\n4\t\"{\"\"a\"\":\"\"x\u0000\"\"}\"",
+      "json": "[\n  {\n    \"id\": 1,\n    \"v\": \"a\\u0000b\"\n  },\n  {\n    \"id\": 2,\n    \"v\": \"); DROP TABLE canary; --\"\n  },\n  {\n    \"id\": 3,\n    \"v\": \"\\u0000it's\\u0000\\u0000\\\\\"\n  },\n  {\n    \"id\": 4,\n    \"v\": \"{\\\"a\\\":\\\"x\\u0000\\\"}\"\n  }\n]",
+      "insert": "INSERT INTO [app].[t] ([id], [v]) VALUES (1, N'a\u0000b');\nINSERT INTO [app].[t] ([id], [v]) VALUES (2, N'); DROP TABLE canary; --');\nINSERT INTO [app].[t] ([id], [v]) VALUES (3, N'\u0000it''s\u0000\u0000\\');\nINSERT INTO [app].[t] ([id], [v]) VALUES (4, N'{\"a\":\"x\u0000\"}');"
+    },
+    "file": {
+      "csv": "id,v\r\n1,a\u0000b\r\n2,); DROP TABLE canary; --\r\n3,\u0000it's\u0000\u0000\\\r\n4,\"{\"\"a\"\":\"\"x\u0000\"\"}\"\r\n",
+      "tsv": "id\tv\n1\ta\u0000b\n2\t); DROP TABLE canary; --\n3\t\u0000it's\u0000\u0000\\\n4\t\"{\"\"a\"\":\"\"x\u0000\"\"}\"\n",
+      "json": "[\n  {\n    \"id\": 1,\n    \"v\": \"a\\u0000b\"\n  },\n  {\n    \"id\": 2,\n    \"v\": \"); DROP TABLE canary; --\"\n  },\n  {\n    \"id\": 3,\n    \"v\": \"\\u0000it's\\u0000\\u0000\\\\\"\n  },\n  {\n    \"id\": 4,\n    \"v\": \"{\\\"a\\\":\\\"x\\u0000\\\"}\"\n  }\n]\n",
+      "insert": "INSERT INTO [app].[t] ([id], [v]) VALUES (1, N'a' + NCHAR(0) + N'b');\nINSERT INTO [app].[t] ([id], [v]) VALUES (2, N'); DROP TABLE canary; --');\nINSERT INTO [app].[t] ([id], [v]) VALUES (3, N'' + NCHAR(0) + N'it''s' + NCHAR(0) + N'' + NCHAR(0) + N'\\');\nINSERT INTO [app].[t] ([id], [v]) VALUES (4, N'{\"a\":\"x' + NCHAR(0) + N'\"}');\n",
+      "insert3": "INSERT INTO [app].[t] ([id], [v]) VALUES\n(1, N'a' + NCHAR(0) + N'b'),\n(2, N'); DROP TABLE canary; --'),\n(3, N'' + NCHAR(0) + N'it''s' + NCHAR(0) + N'' + NCHAR(0) + N'\\');\nINSERT INTO [app].[t] ([id], [v]) VALUES\n(4, N'{\"a\":\"x' + NCHAR(0) + N'\"}');\n"
+    }
+  }
+]

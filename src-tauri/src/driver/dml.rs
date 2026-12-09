@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::meta::{ColumnInfo, TableInfo};
 use super::query::{Builder, SqlParam, Statement};
-use super::sql::{qualified, quote_ident, quote_literal};
+use super::sql::{qualified, quote_ident, quote_literal, reserve_value};
 use super::{Dialect, ObjectKind};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::value::{BYTES_PREVIEW, CellValue, decode_hex};
@@ -270,6 +270,54 @@ fn cell_select(d: Dialect, info: &TableInfo, key: &RowKey, expr: &str) -> AppRes
     Ok(b.finish())
 }
 
+/// `s` as a text literal of the dialect, as the SQL preview and the `INSERT` export write
+/// it: `sql::quote_literal`. MySQL / MariaDB treat `\` as an escape under their default
+/// sql_mode: doubled, so the literal never reads as another value (or holds a quote that
+/// closes it). Under a known `NO_BACKSLASH_ESCAPES` it is a plain character: written
+/// single. `backslash_escapes` is the session's own reading (`Session::backslash_escapes`,
+/// which is `true` whenever the mode is not known); pass `true` when unsure.
+pub fn text_literal(d: Dialect, s: &str, backslash_escapes: bool) -> String {
+    quote_literal(d, s, backslash_escapes)
+}
+
+/// `b` as a binary literal of the dialect: `E'\\x…'` on PostgreSQL (reads the same
+/// whatever `standard_conforming_strings` is), `X'…'` on MySQL and SQLite, `0x…` on SQL
+/// Server. Same text as the frontend's `bytesLiteral` (src/lib/sqlIdent.ts).
+pub fn bytes_literal(d: Dialect, b: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut hex = String::with_capacity(b.len() * 2);
+    for x in b {
+        let _ = write!(hex, "{x:02x}");
+    }
+    let mut out = String::with_capacity(hex.len() + 5);
+    push_hex(&mut out, d, &hex);
+    out
+}
+
+/// Appends the binary literal ([`bytes_literal`]) of a value given as its hex digits,
+/// copied once into `out` (a file export holds binary values as hex text). `Invalid`,
+/// with nothing appended, unless `hex` is an even number of hex digits: the digits are
+/// written outside any quote on SQL Server, so nothing else may pass.
+pub fn push_hex_literal(out: &mut String, d: Dialect, hex: &str) -> AppResult<()> {
+    if !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid("a binary value is not written in hexadecimal"));
+    }
+    push_hex(out, d, hex);
+    Ok(())
+}
+
+fn push_hex(out: &mut String, d: Dialect, hex: &str) {
+    let (open, close) = match d {
+        Dialect::Postgres => ("E'\\\\x", "'"),
+        Dialect::MySql | Dialect::Sqlite => ("X'", "'"),
+        Dialect::SqlServer => ("0x", ""),
+    };
+    reserve_value(out, open.len() + hex.len() + close.len());
+    out.push_str(open);
+    out.push_str(hex);
+    out.push_str(close);
+}
+
 /// The statement with each parameter replaced by an escaped literal (texts through
 /// `sql::quote_literal`: `'…'`, `'` doubled; MySQL also doubles `\`). PostgreSQL writes a
 /// text with a backslash as `E'…'` with `\` doubled and bytes as `E'\\x…'`, so the preview
@@ -283,18 +331,8 @@ fn cell_select(d: Dialect, info: &TableInfo, key: &RowKey, expr: &str) -> AppRes
 /// NO_BACKSLASH_ESCAPES); pass `true` when unsure (#44). For display only: never executed.
 pub fn render_preview(d: Dialect, stmt: &Statement, backslash_escapes: bool) -> String {
     let literal = |p: &SqlParam| match p {
-        // MySQL treats `\` as an escape under its default sql_mode: doubled, so the preview
-        // never shows another value (or a quote that closes the literal). Under a known
-        // NO_BACKSLASH_ESCAPES it is a plain character: shown single.
-        SqlParam::Text(t) => quote_literal(d, t, backslash_escapes),
-        SqlParam::Bytes(b) => {
-            let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
-            match d {
-                Dialect::Postgres => format!("E'\\\\x{hex}'"),
-                Dialect::MySql | Dialect::Sqlite => format!("X'{hex}'"),
-                Dialect::SqlServer => format!("0x{hex}"),
-            }
-        }
+        SqlParam::Text(t) => text_literal(d, t, backslash_escapes),
+        SqlParam::Bytes(b) => bytes_literal(d, b),
     };
     let mut out = String::with_capacity(stmt.sql.len());
     let mut chars = stmt.sql.chars().peekable();
@@ -1545,6 +1583,59 @@ mod tests {
             ErrorKind::ConnectionLost,
             "no such table"
         )));
+    }
+
+    #[test]
+    fn render_preview_unchanged() {
+        // The literals taken out of `render_preview` are the ones it showed before.
+        let dialects = [
+            Dialect::Postgres,
+            Dialect::MySql,
+            Dialect::Sqlite,
+            Dialect::SqlServer,
+        ];
+        let text = r"it's C:\new";
+        let bytes = [0x00, 0x5c, 0x27, 0xff];
+        let want = [
+            (r"E'it''s C:\\new'", r"E'\\x005c27ff'"),
+            (r"'it''s C:\\new'", "X'005c27ff'"),
+            (r"'it''s C:\new'", "X'005c27ff'"),
+            (r"N'it''s C:\new'", "0x005c27ff"),
+        ];
+        for (d, (want_text, want_bytes)) in dialects.into_iter().zip(want) {
+            assert_eq!(text_literal(d, text, true), want_text, "{d:?}");
+            assert_eq!(bytes_literal(d, &bytes), want_bytes, "{d:?}");
+            let (a, b) = match d {
+                Dialect::Postgres => ("$1", "$2"),
+                Dialect::SqlServer => ("@P1", "@P2"),
+                Dialect::MySql | Dialect::Sqlite => ("?", "?"),
+            };
+            let s = Statement {
+                sql: format!("UPDATE t SET a = {a} WHERE b = {b}"),
+                params: vec![SqlParam::Text(text.into()), SqlParam::Bytes(bytes.to_vec())],
+            };
+            assert_eq!(
+                render_preview(d, &s, true),
+                format!("UPDATE t SET a = {want_text} WHERE b = {want_bytes}"),
+                "{d:?}"
+            );
+            // The hex form of the same bytes, as an export holds them.
+            let mut out = String::from("b = ");
+            push_hex_literal(&mut out, d, "005c27ff").unwrap();
+            assert_eq!(out, format!("b = {want_bytes}"), "{d:?}");
+            for bad in ["0", "zz", "00 OR 1=1", "é0", "00'"] {
+                let mut out = String::from("b = ");
+                let e = push_hex_literal(&mut out, d, bad).unwrap_err();
+                assert_eq!(e.kind, ErrorKind::Invalid, "{bad}");
+                assert_eq!(out, "b = ", "nothing appended for {bad}");
+            }
+        }
+        // Empty values are literals too.
+        assert_eq!(bytes_literal(Dialect::Postgres, &[]), r"E'\\x'");
+        assert_eq!(bytes_literal(Dialect::MySql, &[]), "X''");
+        assert_eq!(bytes_literal(Dialect::SqlServer, &[]), "0x");
+        // MySQL under a known NO_BACKSLASH_ESCAPES: `\` written single.
+        assert_eq!(text_literal(Dialect::MySql, text, false), r"'it''s C:\new'");
     }
 
     #[test]
