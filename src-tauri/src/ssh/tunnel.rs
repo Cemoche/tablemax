@@ -479,4 +479,180 @@ mod tests {
             "{target}"
         );
     }
+
+    /// Fake keys of `tests/fixtures/ssh-keys/` (README there).
+    fn key_fixture(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/ssh-keys")
+            .join(name)
+    }
+
+    #[test]
+    fn ecdsa_key_with_a_short_scalar_loads() {
+        // #516: about 1 P-256 key in 512 that ssh-keygen writes has a 31-byte scalar.
+        let key = load_key(&key_fixture("ecdsa-p256-short-scalar"), None)
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(
+            key.algorithm(),
+            russh::keys::Algorithm::Ecdsa {
+                curve: russh::keys::EcdsaCurve::NistP256
+            }
+        );
+        // The scalar, padded back to 32 bytes, is the one of the public key.
+        let data = b"tablemax #516";
+        let signature: russh::keys::ssh_key::Signature =
+            russh::keys::signature::Signer::try_sign(&key, data).unwrap();
+        russh::keys::signature::Verifier::verify(key.public_key(), data, &signature)
+            .expect("a signature of the loaded key checks out with its public key");
+    }
+
+    #[test]
+    fn encrypted_ecdsa_key_with_a_short_scalar_loads() {
+        let path = key_fixture("ecdsa-p256-short-scalar-enc");
+        for passphrase in [None, Some(""), Some("wrong")] {
+            let e = load_key(&path, passphrase).expect_err("must ask for the passphrase");
+            assert_eq!(e.kind, ErrorKind::Auth, "{passphrase:?}: {}", e.message);
+            assert_eq!(e.message, "ssh passphrase required", "{passphrase:?}");
+        }
+        let key = load_key(&path, Some("fixture-pass")).unwrap_or_else(|e| panic!("{e:?}"));
+        let plain = load_key(&key_fixture("ecdsa-p256-short-scalar"), None).unwrap();
+        assert_eq!(key.public_key(), plain.public_key());
+    }
+
+    #[test]
+    fn unusable_key_error_names_the_file_without_key_material() {
+        let text = std::fs::read_to_string(key_fixture("ecdsa-p256-short-scalar")).unwrap();
+        let body: Vec<&str> = text
+            .lines()
+            .skip_while(|l| !l.starts_with("-----BEGIN"))
+            .filter(|l| !l.starts_with("-----"))
+            .collect();
+        assert!(body.len() > 3, "fixture body");
+        // Valid base64 of the right length, wrong content: the key no longer parses.
+        let broken = text.replace(body[2], &"A".repeat(body[2].len()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("id_broken");
+        std::fs::write(&path, broken).unwrap();
+        let e = load_key(&path, None).expect_err("a broken key must be refused");
+        assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
+        let prefix = format!("unusable SSH key {}: ", path.display());
+        assert!(e.message.starts_with(&prefix), "{}", e.message);
+        for line in &body {
+            for window in line.as_bytes().windows(12) {
+                let window = std::str::from_utf8(window).unwrap();
+                assert!(!e.message.contains(window), "key material in the error");
+            }
+        }
+    }
+
+    /// Keys `ssh-keygen` writes: label, options, encrypted (passphrase `key-pass`), keys per
+    /// 1000 rounds (RSA keys are slow to generate). `-a 1`: one KDF round, same key shape.
+    const KEYGEN_SHAPES: &[(&str, &str, bool, usize)] = &[
+        ("ecdsa-256 openssh", "-t ecdsa -b 256", false, 1000),
+        ("ecdsa-256 openssh enc", "-t ecdsa -b 256 -a 1", true, 1000),
+        ("ecdsa-256 pem", "-t ecdsa -b 256 -m PEM", false, 1000),
+        ("ecdsa-256 pem enc", "-t ecdsa -b 256 -m PEM", true, 20),
+        ("ecdsa-256 pkcs8", "-t ecdsa -b 256 -m PKCS8", false, 1000),
+        ("ecdsa-384 openssh", "-t ecdsa -b 384", false, 1000),
+        ("ecdsa-384 openssh enc", "-t ecdsa -b 384 -a 1", true, 1000),
+        ("ecdsa-384 pem", "-t ecdsa -b 384 -m PEM", false, 1000),
+        ("ecdsa-384 pem enc", "-t ecdsa -b 384 -m PEM", true, 20),
+        ("ecdsa-521 openssh", "-t ecdsa -b 521", false, 1000),
+        ("ecdsa-521 openssh enc", "-t ecdsa -b 521 -a 1", true, 1000),
+        ("ecdsa-521 pem", "-t ecdsa -b 521 -m PEM", false, 1000),
+        ("ecdsa-521 pem enc", "-t ecdsa -b 521 -m PEM", true, 20),
+        ("ed25519 openssh", "-t ed25519", false, 1000),
+        ("ed25519 openssh enc", "-t ed25519 -a 1", true, 1000),
+        ("rsa-2048 openssh", "-t rsa -b 2048", false, 100),
+        ("rsa-2048 openssh enc", "-t rsa -b 2048 -a 1", true, 50),
+        ("rsa-2048 pem", "-t rsa -b 2048 -m PEM", false, 100),
+        ("rsa-2048 pem enc", "-t rsa -b 2048 -m PEM", true, 50),
+        ("rsa-3072 openssh", "-t rsa -b 3072", false, 30),
+        ("rsa-3072 pem", "-t rsa -b 3072 -m PEM", false, 30),
+        ("rsa-4096 openssh", "-t rsa -b 4096", false, 10),
+        ("rsa-4096 pem", "-t rsa -b 4096 -m PEM", false, 10),
+    ];
+
+    /// Shapes that do not load yet, for another reason than #516: reported, not failed.
+    fn keygen_known_gap(label: &str) -> Option<&'static str> {
+        (label.starts_with("ecdsa") && label.ends_with("pem enc"))
+            .then_some("russh decodes only RSA keys in an encrypted legacy PEM file")
+    }
+
+    /// Property test (#516): every private key `ssh-keygen` writes loads, per algorithm and
+    /// size, in the OpenSSH, legacy PEM and PKCS#8 formats, with and without a passphrase.
+    /// Needs `ssh-keygen` and takes minutes, so it is ignored; run it with
+    /// `cargo test --manifest-path src-tauri/Cargo.toml --lib every_ssh_keygen_key_loads -- --ignored --nocapture`
+    /// `TABLEMAX_KEYGEN_ROUNDS=<n>` (default 1000) scales the number of keys of each shape,
+    /// `TABLEMAX_KEYGEN_ONLY=<text>` keeps the shapes whose label contains the text, and
+    /// `TABLEMAX_KEYGEN_KEEP=<dir>` copies the keys that fail to load there. The keys are
+    /// throwaway, generated in a temporary directory; errors are printed without their path.
+    /// Before the fix: 11 of 5000 P-256 keys failed ("length invalid"), 6 of 5000 encrypted
+    /// ones ("ssh passphrase required" with the right passphrase).
+    #[test]
+    #[ignore = "slow: generates thousands of keys with ssh-keygen"]
+    fn every_ssh_keygen_key_loads() {
+        use std::collections::BTreeMap;
+        use std::process::Command;
+        use std::sync::atomic::AtomicUsize;
+
+        let env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+        let rounds: usize = env("TABLEMAX_KEYGEN_ROUNDS").map_or(1000, |v| v.parse().unwrap());
+        let only = env("TABLEMAX_KEYGEN_ONLY").unwrap_or_default();
+        let keep = env("TABLEMAX_KEYGEN_KEEP").map(PathBuf::from);
+        let dir = tempfile::tempdir().unwrap();
+        let mut failed = Vec::new();
+        for &(label, args, encrypted, per_1000) in
+            KEYGEN_SHAPES.iter().filter(|s| s.0.contains(only.as_str()))
+        {
+            let passphrase = encrypted.then_some("key-pass");
+            let n = (rounds * per_1000).div_ceil(1000);
+            let errors = Mutex::new(BTreeMap::<String, usize>::new());
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            if i >= n {
+                                break;
+                            }
+                            let name = format!("{}-{i}", label.replace(' ', "_"));
+                            let path = dir.path().join(&name);
+                            let out = Command::new("ssh-keygen")
+                                .args(["-q", "-C", "", "-N", passphrase.unwrap_or("")])
+                                .args(args.split(' '))
+                                .arg("-f")
+                                .arg(&path)
+                                .output()
+                                .expect("ssh-keygen must be installed");
+                            assert!(out.status.success(), "{label}: ssh-keygen failed");
+                            if let Err(e) = load_key(&path, passphrase) {
+                                let what = e.message.replace(&path.display().to_string(), "<key>");
+                                *errors
+                                    .lock()
+                                    .unwrap()
+                                    .entry(format!("{:?}: {what}", e.kind))
+                                    .or_default() += 1;
+                                if let Some(keep) = &keep {
+                                    std::fs::copy(&path, keep.join(&name)).unwrap();
+                                }
+                            }
+                            let _ = std::fs::remove_file(&path);
+                            let _ = std::fs::remove_file(path.with_extension("pub"));
+                        }
+                    });
+                }
+            });
+            let errors = errors.into_inner().unwrap();
+            let count: usize = errors.values().sum();
+            let gap = keygen_known_gap(label);
+            let note = gap.map_or(String::new(), |g| format!(" (known gap: {g})"));
+            println!("{label:<22} {count:>5}/{n:<5} failed{note} {errors:?}");
+            if count > 0 && gap.is_none() {
+                failed.push((label, count, n));
+            }
+        }
+        assert!(failed.is_empty(), "keys that did not load: {failed:?}");
+    }
 }
