@@ -552,15 +552,12 @@ impl PgSession {
             Some(first) if e.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION) => {
                 AppError::new(first.kind, first.message.clone())
             }
-            _ => map_err(e),
+            _ => self.map_live_err(e),
         };
         // Streamed so memory stays bounded by MAX_RESULT_ROWS: rows past the cap are
         // read and discarded (the protocol must be drained to keep the session in sync);
         // a cancel still interrupts the server and surfaces as an error here.
-        let stream = client
-            .simple_query_raw(sql)
-            .await
-            .map_err(|e| self.map_live_err(e))?;
+        let stream = client.simple_query_raw(sql).await.map_err(&map_err)?;
         let mut stream = std::pin::pin!(stream);
         let mut rows: Vec<Vec<CellValue>> = Vec::new();
         // The first result set the server describes is kept. A rule can send more for the
@@ -573,7 +570,7 @@ impl PgSession {
         let mut affected = 0u64;
         let mut truncated = false;
         while let Some(m) = stream.next().await {
-            match m.map_err(|e| self.map_live_err(e))? {
+            match m.map_err(&map_err)? {
                 SimpleQueryMessage::RowDescription(_) if described.is_some() => later_set = true,
                 SimpleQueryMessage::RowDescription(cols) => {
                     let names: Vec<String> = cols.iter().map(|c| c.name().to_string()).collect();
