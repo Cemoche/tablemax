@@ -2,7 +2,7 @@
 // row, and how typed text becomes an EditValue. Pure functions (no store, no IPC).
 import { dict, hasKey } from "../../lib/records";
 import { strings } from "../../lib/strings";
-import type { CellValue, ColumnInfo, EditValue, RowIds, RowKey, TableInfo } from "../../lib/types";
+import type { Capabilities, CellValue, ColumnInfo, EditValue, RowIds, RowKey, TableInfo } from "../../lib/types";
 import { cellContent } from "./cellContent";
 
 /** The loaded value is a preview: long text / JSON cut, or bytes beyond the preview. */
@@ -17,8 +17,28 @@ export function cellText(v: CellValue): string {
   return cellContent(v).copyText;
 }
 
-/** Why the whole table is read-only, or null when it can be edited. */
-export function readOnlyReason(info: TableInfo): string | null {
+/**
+ * What the grid asks of the workspace's capabilities: `gridEditing` only. Null / undefined
+ * (the capabilities are not known yet) is "off": editing fails closed.
+ */
+export type GridCaps = (Pick<Capabilities, "gridEditing"> & Partial<Pick<Capabilities, "sqlEditor">>) | null | undefined;
+
+/** The workspace's rows can be edited from the grid; anything else than a clear yes is no. */
+export const gridEditingOn = (caps: GridCaps): boolean => caps?.gridEditing === true;
+
+/** The engine reason; it points to the SQL editor only where the connection has one. */
+export const engineReason = (caps: GridCaps): string =>
+  caps?.sqlEditor === false ? strings.grid.readOnlyEngineNoSql : strings.grid.readOnlyEngine;
+
+/**
+ * Why the whole table is read-only, or null when it can be edited. The reasons in order,
+ * one only: the engine (`gridEditing` off: ClickHouse, documents, keys; also while the
+ * capabilities are unknown), then a view, then no row key. `info` null (not loaded yet):
+ * the engine reason when it applies, else nothing known.
+ */
+export function readOnlyReason(info: TableInfo | null, caps: GridCaps): string | null {
+  if (!gridEditingOn(caps)) return engineReason(caps);
+  if (!info) return null;
   if (info.kind === "view") return strings.grid.readOnlyView;
   if (!info.rowKey) return strings.grid.readOnlyNoKey;
   return null;
@@ -41,8 +61,15 @@ export function rowIdAt(ids: RowIds | undefined, index: number): RowId | null {
  * key column missing from the result), or null when it can. A NULL key value is fine when
  * the row's rowid is known (SQLite: `rowId`).
  */
-export function rowKeyIssue(info: TableInfo, columns: string[], row: CellValue[], rowId: RowId | null = null): string | null {
-  if (!info.rowKey) return readOnlyReason(info);
+export function rowKeyIssue(
+  info: TableInfo,
+  columns: string[],
+  row: CellValue[],
+  caps: GridCaps,
+  rowId: RowId | null = null,
+): string | null {
+  if (!gridEditingOn(caps)) return engineReason(caps);
+  if (!info.rowKey) return readOnlyReason(info, caps);
   for (const name of info.rowKey) {
     const v = row[columns.indexOf(name)];
     if (!v) return strings.grid.readOnlyNoKey;
@@ -56,8 +83,14 @@ export function rowKeyIssue(info: TableInfo, columns: string[], row: CellValue[]
  * The row key of a loaded row in row-key order, or null when it cannot identify the row.
  * A key holding NULL ends with the row's rowid (`k IS NULL AND rowid = …` finds it).
  */
-export function rowKeyOf(info: TableInfo, columns: string[], row: CellValue[], rowId: RowId | null = null): RowKey | null {
-  if (!info.rowKey || rowKeyIssue(info, columns, row, rowId) !== null) return null;
+export function rowKeyOf(
+  info: TableInfo,
+  columns: string[],
+  row: CellValue[],
+  caps: GridCaps,
+  rowId: RowId | null = null,
+): RowKey | null {
+  if (!info.rowKey || rowKeyIssue(info, columns, row, caps, rowId) !== null) return null;
   const key: RowKey = info.rowKey.map((name) => [name, row[columns.indexOf(name)]]);
   if (rowId && key.some(([, v]) => v.t === "null")) key.push([rowId.column, rowId.value]);
   return key;
@@ -69,8 +102,13 @@ export interface Editability {
 }
 
 /** Whether a cell of `column` holding `value` may be edited (the row key aside). */
-export function cellEditability(info: TableInfo, column: string, value: CellValue | null): Editability {
-  const table = readOnlyReason(info);
+export function cellEditability(
+  info: TableInfo,
+  column: string,
+  value: CellValue | null,
+  caps: GridCaps,
+): Editability {
+  const table = readOnlyReason(info, caps);
   if (table) return { editable: false, reason: table };
   const c = info.columns.find((x) => x.name === column);
   if (!c) return { editable: false, reason: strings.grid.readOnlyNoKey };

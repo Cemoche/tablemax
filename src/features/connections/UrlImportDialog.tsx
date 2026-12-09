@@ -21,12 +21,24 @@ interface Props {
    * and a `unix:` URL keeps that answer too (its own message comes with Redis).
    */
   redis?: boolean;
+  /**
+   * `clickhouse://` URLs are taken (experimental flag on, plan ClickHouse step 1). Off, they
+   * are not a valid URL, as before the driver existed: nothing names ClickHouse without its flag.
+   */
+  clickhouse?: boolean;
   onResult: (config: Partial<ConnectionConfig>, password: string | null, sslExplicit: boolean) => void;
   onCancel: () => void;
 }
 
 /** Modal to paste a connection URL; shows what the parser warns about before opening the form. */
-export function UrlImportDialog({ onResult, onCancel, mongodb = false, sqlserver = false, redis = false }: Props) {
+export function UrlImportDialog({
+  onResult,
+  onCancel,
+  mongodb = false,
+  sqlserver = false,
+  redis = false,
+  clickhouse = false,
+}: Props) {
   const [text, setText] = useState("");
   const ref = useRef<HTMLFormElement>(null);
   useModalFocus(ref);
@@ -47,8 +59,8 @@ export function UrlImportDialog({ onResult, onCancel, mongodb = false, sqlserver
   const parsed = useMemo(() => {
     if (!text.trim()) return null;
     // The same answer as a URL pasted in the form's Host field (ConnectionForm).
-    return importConnectionUrl(text, { mongodb, sqlserver, redis });
-  }, [text, mongodb, sqlserver, redis]);
+    return importConnectionUrl(text, { mongodb, sqlserver, redis, clickhouse });
+  }, [text, mongodb, sqlserver, redis, clickhouse]);
   const ok = parsed && "ok" in parsed ? parsed.ok : null;
 
   return (

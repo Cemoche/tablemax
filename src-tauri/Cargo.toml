@@ -34,8 +34,11 @@ tokio-postgres-rustls = { version = "0.14.0", features = ["ring"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-native-certs = "0.8.5"
 webpki-roots = "1.0.9"
-futures-util = { version = "0.3", default-features = false }
-mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"] }
+# `std`: `catch_unwind` around the MySQL connect (#520).
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# `client_ed25519`: MariaDB's ed25519 logins (pure-Rust curve25519-dalek; without it the
+# driver panics when a server asks for that plugin, #520).
+mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12", "client_ed25519"] }
 keyring = "4.2"
 uuid = { version = "1", features = ["v4"] }
 russh = { version = "0.64.1", default-features = false, features = ["ring", "rsa", "flate2"] }
@@ -45,6 +48,8 @@ hmac = "0.13.0"
 sha1 = "0.11.0"
 sha2 = "0.11.1"
 pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
+# Hashed known_hosts names (`|1|salt|hash`) read as russh reads them (ssh/known_hosts.rs); already in the tree.
+data-encoding = "2.3"
 # rustls with ring only (no aws-lc, no OpenSSL): re-check `cargo tree` when adding a feature.
 # socks5-proxy: how the driver reaches an SSH tunnel's authenticated loopback end (ssh/socks.rs).
 mongodb = { version = "3.9", default-features = false, features = ["compat-3-0-0", "rustls-tls", "dns-resolver", "socks5-proxy"] }

@@ -23,9 +23,15 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   over apart from the columns).
   `processes.rs`: server processes (Process List) through the `Session` trait: `list`
   (PostgreSQL `pg_stat_activity`, MySQL / MariaDB `SHOW FULL PROCESSLIST`, never the
-  listing session itself), `kill_sql` / `kill` (the id stays a `u64` up to the statement
-  text, one outcome per id, the own session refused). Other sessions' statement text is
-  cut like a cell, never logged, never in an error. Callers add the safe mode guard.
+  listing session itself), `kill_sql` / `kill` on typed `KillTarget { id, started }` (no
+  id-only kill; PostgreSQL: one statement checks the session's start, `PG_STARTED`, and
+  that it is not the listing session, then signals; MySQL / MariaDB: the id alone, at most
+  `u32::MAX`), one outcome per target with a `KillOutcomeKind` read from server error
+  codes (`AppError::sqlstate` on PostgreSQL, the number `AppError::code` on MySQL /
+  MariaDB; neither is serialised), targets deduplicated and capped. Other
+  sessions' statement text is cut like a cell, never logged, never in an error. The
+  manager's `processes_*` commands add the safe mode guard, the confirmed statements,
+  the batch control and the history, and kill only what the session's last list showed.
   `readonly.rs`: metrics board widget queries on any `&dyn Session`. `run` holds a lock per
   session for its whole sequence, sends only one read statement (allow-list of first
   keywords per engine; MySQL executable comments, hints and `INTO OUTFILE` refused), sends
@@ -71,7 +77,10 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   moved only at `commit`: renamed over a file the dialog confirmed replacing, hard-linked
   otherwise so a file created meanwhile is kept), `dialog.rs` (native save / open dialogs
   from Rust, safe suggested names), `formats.rs` (CSV / JSON / INSERT writers), `csv_in.rs`
-  (CSV reading). No command takes a path: files are chosen in dialogs opened by Rust, and
+  (CSV reading), `export.rs` (export of a table, filtered grid, page or selected rows:
+  `check` refuses before the dialog, the job reads in one read-only transaction on its own
+  connection, always ends it, and abandons the file on any error or cancel; exactly one
+  final event, even after a panic). No command takes a path: files are chosen in dialogs opened by Rust, and
   requests use `deny_unknown_fields`. A table export or import runs on its own connection
   (`SessionManager::open_job_session`); closing a workspace cancels its jobs first.
 - `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,
@@ -223,6 +232,9 @@ What these rules do not cover (say it again in a PR that touches them):
 
 - Unit tests in `#[cfg(test)] mod tests` next to the code; integration tests in `tests/`
   (helpers in `tests/common/mod.rs`, TablePlus fixtures in `tests/fixtures/`).
+  `tests/common/fake_mysql.rs`: a fake MySQL server for the handshakes real servers cannot
+  be made to send (any auth plugin name, malformed keys, repeated switches), used by
+  `tests/mysql_auth_plugins.rs` (no database needed).
 - Integration tests run against real servers and read `TABLEMAX_TEST_*`
   (`TABLEMAX_TEST_PG_URLS`, `TABLEMAX_TEST_MYSQL_URLS`, `TABLEMAX_TEST_MONGO_URLS`,
   `TABLEMAX_TEST_MONGO_READER_URL`, `TABLEMAX_TEST_TLS_DIR`, `TABLEMAX_TEST_SSH`,

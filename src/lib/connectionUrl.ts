@@ -1,10 +1,10 @@
 // Connection URLs: export a saved connection (never its password) and parse a pasted one.
 import { parseMongoUri, toMongoUri } from "./mongoUri";
 import { parseRedisUrl, toRedisUrl } from "./redisUrl";
-import { defaultSslMode } from "./ssl";
+import { defaultSslMode, defaultSslModeFor, isIpv6, isLocalHost, sslModesFor, tlsRisk } from "./ssl";
 import { strings } from "./strings";
 import type { ConnectionConfig, DriverKind, SshAuth, SshSettings, SslMode } from "./types";
-import { bracket, decode, parseSsh, parseSshAuth, sshQuery, withSshAuth } from "./urlParts";
+import { bracket, decode, parseSsh, parseSshAuth, sshQuery, userInfoEnd, withSshAuth } from "./urlParts";
 
 const SCHEME: Record<DriverKind, string> = {
   postgres: "postgresql",
@@ -86,6 +86,7 @@ const FROM_MYSQL: Record<string, SslMode> = {
 export function toConnectionUrl(cfg: ConnectionConfig): string {
   if (cfg.kind === "mongoDb") return toMongoUri(cfg);
   if (cfg.kind === "redis") return toRedisUrl(cfg);
+  if (cfg.kind === "clickHouse") return toClickHouseUrl(cfg);
   const scheme = SCHEME[cfg.kind];
   if (cfg.kind === "sqlite") {
     return `${scheme}://${(cfg.sqlitePath ?? "").split("/").map(encodeURIComponent).join("/")}`;
@@ -133,6 +134,7 @@ export interface UrlImportFlags {
   mongodb?: boolean;
   sqlserver?: boolean;
   redis?: boolean;
+  clickhouse?: boolean;
 }
 
 /** A text that starts like a URL of any scheme (`scheme://`): it may carry `user:password@`. */
@@ -141,8 +143,8 @@ export const looksLikeUrl = (text: string): boolean => /^\s*[a-z][a-z0-9+.-]*:\/
 /**
  * `text` as a connection to import, or why not: the one answer of Import from URL… and of a
  * URL pasted or dropped in the form's Host field. The URL of an experimental engine that is
- * off is refused before it is parsed (SQL Server and Redis: as any unknown scheme, nothing
- * names the engine; a `unix:` URL too, whose own message comes with Redis). No error text
+ * off is refused before it is parsed (SQL Server, Redis and ClickHouse: as any unknown scheme,
+ * nothing names the engine; a `unix:` URL too, whose own message comes with Redis). No error text
  * holds any part of the URL's user, password or host.
  */
 export function importConnectionUrl(
@@ -152,6 +154,7 @@ export function importConnectionUrl(
   if (!flags.mongodb && /^\s*mongodb(\+srv)?:/i.test(text)) return { error: strings.url.mongoOff };
   if (!flags.sqlserver && /^\s*(sqlserver|mssql):/i.test(text)) return { error: strings.url.invalid };
   if (!flags.redis && /^\s*(?:rediss?(?:\+unix)?|unix):/i.test(text)) return { error: strings.url.invalid };
+  if (!flags.clickhouse && /^\s*clickhouse:/i.test(text)) return { error: strings.url.invalid };
   try {
     return { ok: parseConnectionUrl(text) };
   } catch (e) {
@@ -176,6 +179,7 @@ export function parseConnectionUrl(input: string): ParsedConnectionUrl {
     // The scheme states the TLS mode (rediss:// or not): it never follows the host afterwards.
     return { config: patch, password, sslExplicit: true, warnings };
   }
+  if (scheme === "clickhouse") return parseClickHouseUrl(text);
   const kind = scheme ? KIND[scheme] : undefined;
   if (!kind) throw invalid();
   let url: URL;
@@ -248,4 +252,190 @@ export function parseConnectionUrl(input: string): ParsedConnectionUrl {
     sslExplicit,
     warnings,
   };
+}
+
+// ---- ClickHouse (plan 2026-12-08 ClickHouse step 1, Task 12; spec §4 "URL") ----
+//
+//   clickhouse://[user[:password]@]host[:port][/database][?sslmode=…&ssh=…&ssh-auth=…]
+//
+// Read strictly: a malformed %-escape, invalid UTF-8 or a control character is refused, not
+// kept as written (the user and password go into HTTP headers). Only sslmode, ssh and
+// ssh-auth are read; any other parameter (a server setting such as readonly=0 among them) is
+// named in the warnings and dropped, so none can become a setting of the connection. No
+// message repeats a part of the URL.
+
+/** The ClickHouse modes by their `sslmode` names; prefer is read apart (it is disable). */
+const CLICKHOUSE_SSLMODE: Record<string, SslMode> = {
+  disable: "disable",
+  require: "require",
+  "verify-ca": "verifyCa",
+  "verify-full": "verifyFull",
+};
+
+/** A raw character no URL holds: white space or a control character. */
+const RAW_REFUSED = /[\s\p{Cc}]/u;
+/**
+ * What a ClickHouse Host never holds (the form's `hostProblem` says so under the field): a user
+ * info, a path, a query or fragment, a space, a backslash, a ";" or a control character.
+ */
+export const HOST_REFUSED = /[@/\s\\;?#\p{Cc}]/u;
+/** A control character in a decoded name (C0, DEL, C1): it would end up in a header or a query. */
+const CONTROL = /\p{Cc}/u;
+
+/**
+ * `s` percent-decoded, strictly: null for a "%" not followed by two hex digits, or bytes that
+ * are not UTF-8 (`decodeURIComponent` refuses overlong forms and encoded surrogates).
+ */
+function strictDecode(s: string): string | null {
+  if (/%(?![0-9a-f]{2})/i.test(s)) return null;
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `host`, `host:port`, `[v6]` or `[v6]:port` of a ClickHouse URL: the host (an IPv6 literal
+ * without its brackets) and the port's digits (undefined when there is none). Null when the
+ * host is not one (an escape, an "@", a backslash or ";", a broken or non-IPv6 bracket) or
+ * what follows it is not ":" and digits (then it may be a `user:password` cut short by a raw
+ * "/", "?" or "#").
+ */
+function clickHouseAuthority(authority: string): { host: string; port: string | undefined } | null {
+  const m = /^(?:\[([^\]]*)\]|([^:[\]/@?#%\\;]+))(?::([0-9]*))?$/.exec(authority);
+  if (!m) return null;
+  if (m[1] !== undefined && !isIpv6(m[1])) return null;
+  return { host: m[1] ?? m[2], port: m[3] };
+}
+
+/**
+ * Whether a raw "@" after the host is what is left of a password cut short by a raw "/", "?"
+ * or "#" (`clickhouse://admin:1234/abc@host` reads as host `admin`, port 1234, database
+ * `abc@host`): with no user info found, any raw "@" after the host; with one, a raw "@" in
+ * the database or the fragment, or in the query outside an `ssh=` value (`ssh=me@bastion`).
+ * Such a URL is refused, never guessed: what is read there would be saved or shown.
+ */
+function strayAt(hasUserInfo: boolean, path = "", query = "", fragment = ""): boolean {
+  if (!hasUserInfo) return `${path}${query}${fragment}`.includes("@");
+  if (path.includes("@") || fragment.includes("@")) return true;
+  return query.split("&").some((pair) => !pair.startsWith("ssh=") && pair.includes("@"));
+}
+
+/** Where the user info of a ClickHouse URL ends (the index of its "@"), or -1 (`redisUserInfoEnd`'s rule). */
+function clickHouseUserInfoEnd(rest: string): number {
+  const authority = /^[^/?#]*/.exec(rest)?.[0] ?? "";
+  const at = authority.lastIndexOf("@");
+  if (at >= 0) return at;
+  return clickHouseAuthority(authority) ? -1 : userInfoEnd(rest);
+}
+
+function parseClickHouseUrl(input: string): ParsedConnectionUrl {
+  const invalid = () => new Error(strings.url.invalid);
+  const t = strings.clickHouseForm;
+  const text = input.trim();
+  if (RAW_REFUSED.test(text)) throw invalid();
+  const afterScheme = text.replace(/^clickhouse:\/\//i, "");
+  const at = clickHouseUserInfoEnd(afterScheme);
+  const userinfo = at >= 0 ? afterScheme.slice(0, at) : "";
+  const m = /^([^/?#]*)(?:\/([^?#]*))?(?:\?([^#]*))?(?:#(.*))?$/.exec(afterScheme.slice(at + 1));
+  const authority = m ? clickHouseAuthority(m[1]) : null;
+  if (!m || !authority) throw invalid();
+  if (strayAt(at >= 0, m[2], m[3], m[4])) throw new Error(t.urlRawAt);
+  const { host } = authority;
+  if (authority.port !== undefined && !/^[0-9]+$/.test(authority.port)) throw invalid();
+  const statedPort = authority.port === undefined ? null : Number(authority.port);
+  if (statedPort !== null && (statedPort < 1 || statedPort > 65535)) throw new Error(t.urlPort);
+  // One database, no deeper path.
+  const path = m[2] ?? "";
+  if (path.includes("/")) throw invalid();
+
+  /** A decoded name: refused for a bad escape, then for a control character. */
+  const name = (raw: string): string => {
+    const decoded = strictDecode(raw);
+    if (decoded === null) throw new Error(t.urlEncoding);
+    if (CONTROL.test(decoded)) throw new Error(t.urlControl);
+    return decoded;
+  };
+  const colon = userinfo.indexOf(":");
+  const user = name(colon >= 0 ? userinfo.slice(0, colon) : userinfo);
+  const rawPassword = colon >= 0 ? userinfo.slice(colon + 1) : "";
+  const password = rawPassword !== "" ? name(rawPassword) : null;
+  const database = name(path);
+
+  const warnings: string[] = [];
+  let mode: SslMode | null = null;
+  let ssh: SshSettings | null = null;
+  let sshAuth: SshAuth | null = null;
+  for (const pair of (m[3] ?? "").split("&")) {
+    if (pair === "") continue;
+    const eq = pair.indexOf("=");
+    const key = name((eq >= 0 ? pair.slice(0, eq) : pair).replace(/\+/g, " "));
+    const value = name((eq >= 0 ? pair.slice(eq + 1) : "").replace(/\+/g, " "));
+    if (key === "sslmode") {
+      const lower = value.toLowerCase();
+      if (lower === "prefer") {
+        mode = "disable";
+        warnings.push(t.urlPrefer);
+      } else if (CLICKHOUSE_SSLMODE[lower]) mode = CLICKHOUSE_SSLMODE[lower];
+      else if (lower === "allow") warnings.push(strings.url.sslAllowUnsupported);
+      else warnings.push(strings.url.invalidSslMode(value));
+    } else if (key === "ssh") {
+      ssh = parseSsh(value, warnings);
+      if (!ssh) throw invalid();
+    } else if (key === "ssh-auth") {
+      sshAuth = parseSshAuth(value, warnings) ?? sshAuth;
+    } else warnings.push(strings.url.unknownParam(key));
+  }
+  if (m[4] !== undefined) warnings.push(t.urlFragmentIgnored);
+  ssh = withSshAuth(ssh, sshAuth, warnings);
+
+  const sslExplicit = mode !== null;
+  const sslMode = mode ?? defaultSslModeFor("clickHouse", host, ssh !== null);
+  const port = statedPort ?? (sslMode === "disable" ? 8123 : 8443);
+  if (port === 9000 || port === 9440) warnings.push(t.nativePort);
+  // The other mode's default port: the request would fail (closed), said now.
+  if (port === 8443 && sslMode === "disable") warnings.push(t.urlHttpsPortWithoutTls);
+  if (port === 8123 && sslMode !== "disable") warnings.push(t.urlHttpPortWithTls);
+  // What the form says under its SSL mode line, said here too: clickhouse:// does not look unsafe.
+  const risk = tlsRisk(host, ssh !== null, sslMode);
+  if (risk) warnings.push(risk === "cleartext" ? strings.ssl.cleartextWarning : strings.ssl.unverifiedWarning);
+  return {
+    config: {
+      kind: "clickHouse",
+      host,
+      port,
+      ...(user ? { user } : {}),
+      database: database || null,
+      sqlitePath: null,
+      ssl: { mode: sslMode, caFile: null, certFile: null, keyFile: null },
+      ssh,
+    },
+    password,
+    sslExplicit,
+    warnings: [...new Set(warnings)],
+  };
+}
+
+/**
+ * The URL of a ClickHouse connection; it never contains a password. `sslmode` is left out
+ * only for disable on a local host or through SSH, where it is the default (parsing restores
+ * it). A Host that is not one (a URL or `user:password@host` typed in the field) is left out.
+ */
+function toClickHouseUrl(cfg: ConnectionConfig): string {
+  // A stored prefer (written by hand) is the disable the form shows for it (connectionDraft).
+  const mode: SslMode = sslModesFor("clickHouse").includes(cfg.ssl.mode)
+    ? cfg.ssl.mode
+    : cfg.ssl.mode === "prefer"
+      ? "disable"
+      : defaultSslModeFor("clickHouse", cfg.host, cfg.ssh !== null);
+  const user = cfg.user ? `${encodeURIComponent(cfg.user)}@` : "";
+  const db = cfg.database ? `/${encodeURIComponent(cfg.database)}` : "";
+  const params: string[] = [];
+  if (!(mode === "disable" && (cfg.ssh !== null || isLocalHost(cfg.host)))) params.push(`sslmode=${LIBPQ[mode]}`);
+  params.push(...sshQuery(cfg.ssh));
+  const query = params.length ? `?${params.join("&")}` : "";
+  const name = cfg.host.trim();
+  const host = HOST_REFUSED.test(name) ? "" : bracket(name);
+  return `clickhouse://${user}${host}:${cfg.port}${db}${query}`;
 }

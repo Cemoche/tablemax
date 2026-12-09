@@ -1,0 +1,2138 @@
+//! File export (plan `2026-12-08-tablemax-import-export-01.md`, Task 7): a table or view, a
+//! filtered grid, the page the grid shows, or selected rows read again by key, written as
+//! CSV, JSON or SQL `INSERT`s ([`formats`]) to the file the user chose in the native save
+//! dialog ([`super::dialog`]).
+//!
+//! What is read is built here from structured input, never from SQL text: the statements
+//! of `query::build_export` and `query::build_rows_by_keys` (identifiers quoted by the
+//! dialect, every value bound). The grid's "Raw SQL" filter is the one piece of user SQL,
+//! exactly as on the grid, and `Session::stream_rows` refuses any statement the safe-mode
+//! classifier does not call a plain read before running it.
+//!
+//! [`check`] refuses all it can before the dialog opens: an unsupported connection, an
+//! unknown table or column, a filter the grid would refuse, keys that cannot find their
+//! rows, options the writers cannot honour (a delimiter the import could not read back, an
+//! INSERT naming a column twice, a name the dialect cannot quote). [`start_export`] then
+//! registers a job ([`super::jobs`]), creates the part file ([`FileSink`]) and opens the
+//! job's own connection (`SessionManager::open_job_session`, never the browse connection).
+//! The job's task reads in one read-only transaction, a snapshot (PostgreSQL `REPEATABLE
+//! READ, READ ONLY`; MySQL / MariaDB `WITH CONSISTENT SNAPSHOT, READ ONLY`; SQLite a
+//! deferred transaction under `query_only`): no lock beyond a plain `SELECT`'s. Rows come
+//! through `stream_rows` into the writers and leave in chunks of about `CHUNK_BYTES`;
+//! every channel on the way is bounded, so a slow disk slows the read on the server
+//! instead of filling memory. The job always ends its transaction (`ROLLBACK`) and closes
+//! its connection, whatever happened.
+//!
+//! The file is committed (moved to the chosen name) only once every row was written. Any
+//! error of a writer, of the stream or of the file, and any cancel (`transfer_cancel`,
+//! workspace close or reconnect, app exit), abandons it (`FileSink::abort`): no file
+//! appears under the chosen name and the part file is removed. The task sends exactly one
+//! final event, even when it panics or is dropped ([`FinalEvent`]).
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde::Deserialize;
+use tokio::sync::mpsc;
+
+use super::dialog::SaveKind;
+use super::file::{CHUNK_BYTES, FileSink};
+use super::formats::{
+    self, CsvEncoder, CsvOptions, InsertWriter, JsonArrayWriter, LineBreak, MAX_ROWS_PER_STATEMENT,
+};
+use super::jobs::{Job, JobGuard, JobKind, TOO_MANY_JOBS, Throttle};
+use super::{EventSink, MAX_JOBS_PER_WORKSPACE, TransferEvent, TransferStart};
+use crate::driver::dml::RowKey;
+use crate::driver::meta::TableInfo;
+use crate::driver::sql::{qualified, quote_ident};
+use crate::driver::query::{self, Filter, FilterCombine, Statement};
+use crate::driver::{
+    AnySession, Canceller, Dialect, ObjectKind, ObjectRef, PageRequest, RowBatch, STREAM_QUEUE,
+    Session, SortDir,
+};
+use crate::error::{AppError, AppResult, ErrorKind};
+use crate::manager::{CANCEL_RESEND_INTERVAL, CLOSE_TIMEOUT, SessionManager};
+use crate::value::CellValue;
+
+/// Longest text a CSV export may write for NULL.
+pub const MAX_NULL_TEXT_CHARS: usize = 64;
+/// Longest error message an export reports: a database error may quote a value.
+const MAX_MESSAGE_CHARS: usize = 1000;
+/// How often a job waiting on its stream or on its file looks at its cancel flag.
+const CANCEL_POLL: Duration = CANCEL_RESEND_INTERVAL;
+/// What a failed job whose task panicked or was dropped reports.
+pub const STOPPED_UNEXPECTEDLY: &str = "the export stopped unexpectedly";
+/// SQL with DROP TABLE or CREATE TABLE of a view: replayed, its INSERTs would write into the
+/// view's base tables.
+pub const VIEW_STRUCTURE: &str =
+    "DROP TABLE and CREATE TABLE cannot be written for a view: export its rows only, into a table you name";
+/// SQL INSERTs of a view's rows with no table named: replayed, they would write into the
+/// view's base tables.
+pub const VIEW_TARGET: &str =
+    "the INSERTs of a view's rows need the name of the table they go into";
+/// CREATE TABLE of a PostgreSQL table whose column takes its default from a sequence
+/// (`serial`, `nextval`): the file would name a sequence it does not create.
+pub const SEQUENCE_DDL: &str =
+    "CREATE TABLE cannot be written for this table: a column takes its default from a sequence (serial), which the file would not create; export the rows only";
+/// SQL with DROP TABLE but no CREATE TABLE: replayed, it drops the table and every INSERT
+/// after it fails.
+pub const DROP_WITHOUT_CREATE: &str =
+    "DROP TABLE is written only with CREATE TABLE: without it the file would drop the table its rows go into";
+/// SQL export whose every chosen column is generated: nothing to insert.
+pub const ONLY_GENERATED: &str =
+    "every chosen column is generated by the database: an INSERT has nothing to write";
+
+// ---------------------------------------------------------------------------------------
+// Requests
+// ---------------------------------------------------------------------------------------
+
+/// An export as the export window asks for it (`export_start`). No path: the file is
+/// chosen in the save dialog Rust opens. Unknown fields are refused, at every level.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExportRequest {
+    pub source: ExportSource,
+    pub format: ExportFormat,
+}
+
+/// What is exported. `columns`: the exported columns by name, in the file's order; empty =
+/// every column, in definition order.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum ExportSource {
+    /// Every row of a table or view, through the grid's filters (joined by `combine`) and
+    /// in the grid's order (`sort`, then the row key).
+    Table {
+        #[serde(deserialize_with = "strict::object")]
+        object: ObjectRef,
+        columns: Vec<String>,
+        #[serde(default, deserialize_with = "strict::filters")]
+        filters: Vec<Filter>,
+        #[serde(default)]
+        combine: FilterCombine,
+        #[serde(default)]
+        sort: Option<(String, SortDir)>,
+    },
+    /// Exactly the page the grid shows (filters, order, limit, offset).
+    Page {
+        #[serde(deserialize_with = "strict::page")]
+        request: PageRequest,
+        columns: Vec<String>,
+    },
+    /// The selected rows, read again by their row key (at most `query::MAX_EXPORT_KEYS`).
+    Rows {
+        #[serde(deserialize_with = "strict::object")]
+        object: ObjectRef,
+        columns: Vec<String>,
+        keys: Vec<RowKey>,
+    },
+}
+
+/// How the rows are written ([`formats`]).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum ExportFormat {
+    /// `delimiter`: [`formats::check_delimiter`]; `null_text`: at most
+    /// [`MAX_NULL_TEXT_CHARS`] characters.
+    Csv {
+        delimiter: char,
+        header: bool,
+        null_text: String,
+        line_break: LineBreak,
+        bom: bool,
+    },
+    Json {},
+    /// `table`: the table the `INSERT`s name, when not the exported one;
+    /// `rows_per_statement`: 1 to [`MAX_ROWS_PER_STATEMENT`]; `create_table`: the exported
+    /// object's own DDL first (so not with another `table`).
+    Sql {
+        #[serde(default, deserialize_with = "strict::opt_object")]
+        table: Option<ObjectRef>,
+        rows_per_statement: u32,
+        drop_table: bool,
+        create_table: bool,
+    },
+}
+
+/// The shared grid types a request holds, read with unknown fields refused (they accept
+/// them elsewhere, for older frontends).
+mod strict {
+    use serde::{Deserialize, Deserializer};
+
+    use crate::driver::query::{Filter, FilterCombine, FilterOp};
+    use crate::driver::{ObjectRef, PageRequest, SortDir};
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Object {
+        #[serde(default)]
+        schema: Option<String>,
+        name: String,
+    }
+
+    impl From<Object> for ObjectRef {
+        fn from(o: Object) -> Self {
+            ObjectRef {
+                schema: o.schema,
+                name: o.name,
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct StrictFilter {
+        #[serde(default)]
+        column: Option<String>,
+        op: FilterOp,
+        values: Vec<String>,
+    }
+
+    impl From<StrictFilter> for Filter {
+        fn from(f: StrictFilter) -> Self {
+            Filter {
+                column: f.column,
+                op: f.op,
+                values: f.values,
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct Page {
+        object: Object,
+        limit: u32,
+        offset: u64,
+        #[serde(default)]
+        sort: Option<(String, SortDir)>,
+        #[serde(default)]
+        filters: Vec<StrictFilter>,
+        #[serde(default)]
+        combine: FilterCombine,
+    }
+
+    pub fn object<'de, D: Deserializer<'de>>(d: D) -> Result<ObjectRef, D::Error> {
+        Object::deserialize(d).map(Into::into)
+    }
+
+    pub fn opt_object<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ObjectRef>, D::Error> {
+        Ok(Option::<Object>::deserialize(d)?.map(Into::into))
+    }
+
+    pub fn filters<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Filter>, D::Error> {
+        Ok(Vec::<StrictFilter>::deserialize(d)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub fn page<'de, D: Deserializer<'de>>(d: D) -> Result<PageRequest, D::Error> {
+        let p = Page::deserialize(d)?;
+        Ok(PageRequest {
+            object: p.object.into(),
+            limit: p.limit,
+            offset: p.offset,
+            sort: p.sort,
+            filters: p.filters.into_iter().map(Into::into).collect(),
+            combine: p.combine,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Checks
+// ---------------------------------------------------------------------------------------
+
+fn invalid(message: impl Into<String>) -> AppError {
+    AppError::new(ErrorKind::Invalid, message)
+}
+
+fn cancelled() -> AppError {
+    AppError::new(ErrorKind::Cancelled, "export cancelled")
+}
+
+/// The dialect of a connection the export can read (`Session::stream_rows`): PostgreSQL,
+/// MySQL / MariaDB, SQLite. Anything else is `Invalid`, before any dialog or file.
+fn exportable(browse: &AnySession) -> AppResult<Dialect> {
+    match browse {
+        AnySession::Sql(s) => exportable_dialect(s.dialect()),
+        AnySession::Documents(_) | AnySession::KeyValue(_) => Err(invalid(
+            "export is not supported yet by this connection",
+        )),
+    }
+}
+
+/// [`exportable`] for a SQL session's dialect.
+fn exportable_dialect(d: Dialect) -> AppResult<Dialect> {
+    match d {
+        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite => Ok(d),
+        Dialect::SqlServer => Err(invalid("export is not supported yet on SQL Server")),
+        Dialect::ClickHouse => Err(invalid("export is not supported yet on ClickHouse")),
+    }
+}
+
+/// A name the dialect can quote as an identifier: not empty, no NUL (no engine has one in
+/// a name, and it would end the statement for some tools), and on MySQL / MariaDB no
+/// character outside the Basic Multilingual Plane (their identifiers cannot hold one).
+fn quotable(d: Dialect, what: &str, name: &str) -> AppResult<()> {
+    if name.is_empty() {
+        return Err(invalid(format!("the {what} name is empty")));
+    }
+    if name.contains('\0') {
+        return Err(invalid(format!(
+            "the {what} name holds a NUL character, which no SQL name can hold"
+        )));
+    }
+    if d == Dialect::MySql && name.chars().any(|c| c > '\u{FFFF}') {
+        return Err(invalid(format!(
+            "the {what} name holds a character MySQL and MariaDB cannot have in a name"
+        )));
+    }
+    Ok(())
+}
+
+/// The first name of `names` that the dialect reads as an earlier one (an `INSERT` naming
+/// a column twice is refused by every engine): exact on PostgreSQL, without case
+/// elsewhere (MySQL, MariaDB and SQLite compare column names without it).
+fn repeated_name(d: Dialect, names: &[String]) -> Option<&str> {
+    let mut seen = HashSet::new();
+    names
+        .iter()
+        .find(|n| {
+            let key = match d {
+                Dialect::Postgres | Dialect::ClickHouse => n.to_string(),
+                Dialect::MySql | Dialect::Sqlite | Dialect::SqlServer => n.to_lowercase(),
+            };
+            !seen.insert(key)
+        })
+        .map(String::as_str)
+}
+
+/// How the export reads its rows.
+#[derive(Debug, Clone)]
+enum Read {
+    /// One statement: the whole filtered grid, or one page of it.
+    Grid {
+        filters: Vec<Filter>,
+        combine: FilterCombine,
+        sort: Option<(String, SortDir)>,
+        page: Option<(u32, u64)>,
+    },
+    /// The selected rows, by key, each once.
+    Keys(Vec<RowKey>),
+}
+
+/// A checked request: what [`check`] validated and the job runs.
+#[derive(Debug, Clone)]
+struct Plan {
+    dialect: Dialect,
+    object: ObjectRef,
+    columns: Vec<String>,
+    read: Read,
+    format: ExportFormat,
+}
+
+/// `keys` without the ones given twice (in the row key's order, whatever their pairs'
+/// order): each selected row is read once and counted once.
+fn distinct_keys(info: &TableInfo, keys: &[RowKey]) -> Vec<RowKey> {
+    let cols = info.row_key.clone().unwrap_or_default();
+    let mut seen = HashSet::new();
+    keys.iter()
+        .filter(|key| {
+            let ordered: Vec<Option<&CellValue>> = cols
+                .iter()
+                .map(|c| key.0.iter().find(|(n, _)| n == c).map(|(_, v)| v))
+                .collect();
+            let id = serde_json::to_string(&ordered).unwrap_or_else(|_| format!("{key:?}"));
+            seen.insert(id)
+        })
+        .cloned()
+        .collect()
+}
+
+impl Plan {
+    fn new(dialect: Dialect, req: &ExportRequest, info: &TableInfo) -> AppResult<Plan> {
+        let (object, columns, read) = match &req.source {
+            ExportSource::Table {
+                object,
+                columns,
+                filters,
+                combine,
+                sort,
+            } => (
+                object.clone(),
+                columns.clone(),
+                Read::Grid {
+                    filters: filters.clone(),
+                    combine: *combine,
+                    sort: sort.clone(),
+                    page: None,
+                },
+            ),
+            ExportSource::Page { request, columns } => (
+                request.object.clone(),
+                columns.clone(),
+                Read::Grid {
+                    filters: request.filters.clone(),
+                    combine: request.combine,
+                    sort: request.sort.clone(),
+                    page: Some((request.limit, request.offset)),
+                },
+            ),
+            ExportSource::Rows {
+                object,
+                columns,
+                keys,
+            } => (
+                object.clone(),
+                columns.clone(),
+                Read::Keys(distinct_keys(info, keys)),
+            ),
+        };
+        let plan = Plan {
+            dialect,
+            object,
+            columns,
+            read,
+            format: req.format.clone(),
+        };
+        // Everything the job builds, built once here: refused before the dialog.
+        plan.check(info)?;
+        Ok(plan)
+    }
+
+    /// The exported column names, in the file's order: the chosen ones (all of them, in
+    /// definition order, when none is chosen); for SQL `INSERT`s, without the columns the
+    /// database generates (computed columns refuse a value: the replay would fail).
+    fn names(&self, info: &TableInfo) -> Vec<String> {
+        let chosen: Vec<String> = if self.columns.is_empty() {
+            info.columns.iter().map(|c| c.name.clone()).collect()
+        } else {
+            self.columns.clone()
+        };
+        match self.format {
+            ExportFormat::Sql { .. } => chosen
+                .into_iter()
+                .filter(|name| !info.column(name).is_some_and(|c| c.generated))
+                .collect(),
+            ExportFormat::Csv { .. } | ExportFormat::Json {} => chosen,
+        }
+    }
+
+    /// The table the `INSERT`s, `DROP TABLE` and `CREATE TABLE` name: the one the request
+    /// names when it is not the exported object, else the exported object. That one is
+    /// written as the DDL names it, so the three statements always name the same table:
+    /// schema-qualified on PostgreSQL (its DDL is), bare on MySQL / MariaDB (`SHOW CREATE
+    /// TABLE` is; a replay in another database never touches the source, as with
+    /// mysqldump) and on SQLite (its stored DDL is).
+    fn sql_target(&self) -> ObjectRef {
+        let named = match &self.format {
+            ExportFormat::Sql { table: Some(t), .. } if *t != self.object => Some(t.clone()),
+            _ => None,
+        };
+        named.unwrap_or_else(|| ObjectRef {
+            schema: match self.dialect {
+                Dialect::Postgres => self.object.schema.clone(),
+                _ => None,
+            },
+            name: self.object.name.clone(),
+        })
+    }
+
+    /// How the rows' `TIMESTAMP` values are read: a SQL file says they are UTC (MySQL /
+    /// MariaDB, `formats::MYSQL_HEADER`); CSV and JSON show what the grid shows. The
+    /// session stays in the server's time zone either way: filters and keys come from the
+    /// grid, which reads in that zone.
+    fn timestamps(&self) -> query::Timestamps {
+        match self.format {
+            ExportFormat::Sql { .. } => query::Timestamps::Utc,
+            ExportFormat::Csv { .. } | ExportFormat::Json {} => query::Timestamps::AsShown,
+        }
+    }
+
+    /// The statements that read the rows, with the number of keys each looks for (`Rows`).
+    fn statements(&self, info: &TableInfo) -> AppResult<Vec<(Statement, Option<u64>)>> {
+        let d = self.dialect;
+        let columns = self.names(info);
+        if columns.is_empty() {
+            return Err(invalid(ONLY_GENERATED));
+        }
+        match &self.read {
+            Read::Grid {
+                filters,
+                combine,
+                sort,
+                page,
+            } => Ok(vec![(
+                query::build_export_as(
+                    d,
+                    info,
+                    &query::ExportQuery {
+                        columns: &columns,
+                        filters,
+                        combine: *combine,
+                        sort: sort.as_ref(),
+                        page: *page,
+                        timestamps: self.timestamps(),
+                    },
+                )?,
+                None,
+            )]),
+            Read::Keys(keys) => {
+                if keys.is_empty() || keys.len() > query::MAX_EXPORT_KEYS {
+                    // The builder says why.
+                    query::build_rows_by_keys(d, info, &columns, keys)?;
+                }
+                query::key_chunks(keys)
+                    .into_iter()
+                    .map(|chunk| {
+                        let stmt = query::build_rows_by_keys_as(
+                            d,
+                            info,
+                            &columns,
+                            chunk,
+                            self.timestamps(),
+                        )?;
+                        Ok((stmt, Some(chunk.len() as u64)))
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// Everything about the request the writers would refuse, or could not write right,
+    /// checked against the table's metadata `info`.
+    fn check(&self, info: &TableInfo) -> AppResult<()> {
+        let d = self.dialect;
+        self.statements(info)?;
+        let names = self.names(info);
+        if let Some(schema) = &self.object.schema {
+            quotable(d, "schema", schema)?;
+        }
+        quotable(d, "table", &self.object.name)?;
+        for name in &names {
+            quotable(d, "column", name)?;
+        }
+        match &self.format {
+            ExportFormat::Csv {
+                delimiter,
+                null_text,
+                ..
+            } => {
+                formats::check_delimiter(*delimiter)?;
+                if null_text.chars().count() > MAX_NULL_TEXT_CHARS {
+                    return Err(invalid(format!(
+                        "the text written for NULL is {MAX_NULL_TEXT_CHARS} characters at most"
+                    )));
+                }
+            }
+            ExportFormat::Json {} => {}
+            ExportFormat::Sql {
+                table,
+                rows_per_statement,
+                drop_table,
+                create_table,
+            } => {
+                if *drop_table && !*create_table {
+                    return Err(invalid(DROP_WITHOUT_CREATE));
+                }
+                if info.kind == ObjectKind::View {
+                    if *drop_table || *create_table {
+                        return Err(invalid(VIEW_STRUCTURE));
+                    }
+                    if table.as_ref().is_none_or(|t| *t == self.object) {
+                        return Err(invalid(VIEW_TARGET));
+                    }
+                }
+                if *create_table
+                    && d == Dialect::Postgres
+                    && info.columns.iter().any(|c| {
+                        c.default
+                            .as_deref()
+                            .is_some_and(|v| v.to_ascii_lowercase().contains("nextval("))
+                    })
+                {
+                    return Err(invalid(SEQUENCE_DDL));
+                }
+                if !(1..=MAX_ROWS_PER_STATEMENT).contains(rows_per_statement) {
+                    return Err(invalid(format!(
+                        "rows per INSERT must be between 1 and {MAX_ROWS_PER_STATEMENT}"
+                    )));
+                }
+                if let Some(target) = table {
+                    if let Some(schema) = &target.schema {
+                        crate::driver::ddl::check_name(d, "schema", schema).map_err(invalid)?;
+                        quotable(d, "schema", schema)?;
+                    }
+                    crate::driver::ddl::check_name(d, "table", &target.name).map_err(invalid)?;
+                    quotable(d, "table", &target.name)?;
+                    if *create_table && *target != self.object {
+                        return Err(invalid(
+                            "CREATE TABLE writes the exported table's own definition: it cannot go with another table name",
+                        ));
+                    }
+                }
+                if let Some(name) = repeated_name(d, &names) {
+                    return Err(invalid(format!(
+                        "column {name} is named twice: an INSERT cannot name a column twice"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// [`check`]: the request checked against the browse connection's table metadata.
+async fn plan(mgr: &SessionManager, workspace_id: &str, req: &ExportRequest) -> AppResult<Plan> {
+    let dialect = exportable(&mgr.browse_any(workspace_id).await?)?;
+    if mgr.transfers().running(workspace_id) >= MAX_JOBS_PER_WORKSPACE {
+        return Err(invalid(TOO_MANY_JOBS));
+    }
+    let info = mgr.table_info(workspace_id, source_object(req)).await?;
+    Plan::new(dialect, req, &info)
+}
+
+/// Refuses, before the save dialog opens and before anything is written, every request the
+/// export would refuse: a connection it cannot read (SQL Server, MongoDB, Redis…), a full
+/// job list, an unknown table, column, filter or sort, keys that cannot find their rows,
+/// format options the writers cannot honour, names the dialect cannot quote.
+/// `confirmed` is for the export of a SQL result (Task 11): a table export is a read and is
+/// never confirmed.
+pub async fn check(
+    mgr: &SessionManager,
+    workspace_id: &str,
+    req: &ExportRequest,
+    confirmed: bool,
+) -> AppResult<()> {
+    let _ = confirmed;
+    plan(mgr, workspace_id, req).await.map(|_| ())
+}
+
+/// The name the save dialog proposes (the exported object's) and the file kind (a tab
+/// delimiter makes a TSV file).
+pub fn suggested(req: &ExportRequest) -> (String, SaveKind) {
+    let stem = &source_object(req).name;
+    let kind = match &req.format {
+        ExportFormat::Csv { delimiter: '\t', .. } => SaveKind::Tsv,
+        ExportFormat::Csv { .. } => SaveKind::Csv,
+        ExportFormat::Json {} => SaveKind::Json,
+        ExportFormat::Sql { .. } => SaveKind::Sql,
+    };
+    (stem.clone(), kind)
+}
+
+// ---------------------------------------------------------------------------------------
+// The job
+// ---------------------------------------------------------------------------------------
+
+/// Starts the export of `req` to `target` (chosen in the save dialog, which confirmed
+/// replacing a file already there): a job registered (`Invalid` past
+/// [`MAX_JOBS_PER_WORKSPACE`]), the part file created next to `target`, the job's own
+/// connection opened on `database` (the workspace's switched-to database when the export
+/// was asked for, `SessionManager::workspace_database` read before the dialog: a switch
+/// meanwhile does not change what is exported), then the request checked again against
+/// the table on that connection. Each of these errors is returned and leaves nothing
+/// behind. The rest runs in the job's task, which reports on `sink`.
+pub async fn start_export(
+    mgr: &SessionManager,
+    workspace_id: &str,
+    req: ExportRequest,
+    database: Option<String>,
+    target: PathBuf,
+    sink: EventSink,
+) -> AppResult<TransferStart> {
+    let job = mgr.transfers().begin(workspace_id, JobKind::Export)?;
+    // Right after the dialog: a file that exists now is the one it confirmed replacing.
+    let file = FileSink::create(target.clone(), &job).await?;
+    let session = match mgr.open_job_session_on(workspace_id, database.as_deref()).await {
+        Ok(session) => session,
+        Err(e) => {
+            file.abort().await;
+            return Err(e);
+        }
+    };
+    let planned = async {
+        let d = exportable_dialect(session.dialect())?;
+        let info = session.table_info(source_object(&req)).await?;
+        Plan::new(d, &req, &info)
+    };
+    match planned.await {
+        Ok(plan) => Ok(launch(job, session, file, plan, &target, sink)),
+        Err(e) => {
+            file.abort().await;
+            let close = tokio::spawn(async move { session.close().await });
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, close).await;
+            Err(e)
+        }
+    }
+}
+
+/// The table or view a request exports.
+fn source_object(req: &ExportRequest) -> &ObjectRef {
+    match &req.source {
+        ExportSource::Table { object, .. } | ExportSource::Rows { object, .. } => object,
+        ExportSource::Page { request, .. } => &request.object,
+    }
+}
+
+/// Starts the job's task on its own `session`, writing `file`.
+fn launch(
+    job: JobGuard,
+    session: Arc<dyn Session>,
+    file: FileSink,
+    plan: Plan,
+    target: &Path,
+    sink: EventSink,
+) -> TransferStart {
+    // A cancel requested before this (workspace closed while connecting) raised the flag:
+    // the task checks it first.
+    job.set_canceller(session.canceller());
+    let start = TransferStart {
+        job_id: job.id.clone(),
+        file_name: target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        path: target.to_string_lossy().into_owned(),
+    };
+    tokio::spawn(run_job(job, session, file, plan, sink));
+    start
+}
+
+/// Holds the job's guard and sends its final event once: [`Self::send`], or `failed`
+/// ([`STOPPED_UNEXPECTEDLY`]) when dropped without it (the task panicked, or was dropped
+/// at exit), so the frontend never shows a job running forever. Either way the job leaves
+/// the registry first.
+struct FinalEvent {
+    job: Option<JobGuard>,
+    sink: Option<EventSink>,
+    rows: Arc<AtomicU64>,
+}
+
+impl FinalEvent {
+    fn job(&self) -> &Job {
+        self.job.as_ref().map(|guard| &***guard).expect("held until sent")
+    }
+
+    fn send(mut self, event: TransferEvent) {
+        self.job.take();
+        if let Some(sink) = self.sink.take() {
+            sink(event);
+        }
+    }
+}
+
+impl Drop for FinalEvent {
+    fn drop(&mut self) {
+        self.job.take();
+        if let Some(sink) = self.sink.take() {
+            sink(TransferEvent::Failed {
+                rows: self.rows.load(SeqCst),
+                line: None,
+                error: AppError::new(ErrorKind::Io, STOPPED_UNEXPECTEDLY),
+            });
+        }
+    }
+}
+
+/// A cancel that sends nothing: the job's statements are over.
+struct Idle;
+
+#[async_trait]
+impl Canceller for Idle {
+    async fn cancel(&self) -> AppResult<()> {
+        Ok(())
+    }
+}
+
+/// An error message short enough to show: a database error may quote a value.
+fn bounded(mut e: AppError) -> AppError {
+    if e.message.chars().count() > MAX_MESSAGE_CHARS {
+        e.message = e.message.chars().take(MAX_MESSAGE_CHARS).collect();
+        e.message.push('…');
+    }
+    e
+}
+
+fn failed(rows: u64, error: AppError) -> TransferEvent {
+    TransferEvent::Failed {
+        rows,
+        line: None,
+        error: bounded(error),
+    }
+}
+
+/// The job's task: the rows read and written, then the transaction ended and the
+/// connection closed, then the file committed or abandoned, then the job unregistered,
+/// then its one final event.
+async fn run_job(
+    job: JobGuard,
+    session: Arc<dyn Session>,
+    file: FileSink,
+    plan: Plan,
+    sink: EventSink,
+) {
+    let rows = Arc::new(AtomicU64::new(0));
+    let last = FinalEvent {
+        job: Some(job),
+        sink: Some(sink.clone()),
+        rows: rows.clone(),
+    };
+    let job = last.job();
+    let outcome = read_and_write(job, &*session, &file, &plan, &sink, &rows).await;
+    end_read(job, session).await;
+    let done = rows.load(SeqCst);
+    let event = match outcome {
+        Ok(notes) if !job.is_cancelled() => match file.commit().await {
+            Ok(bytes) => TransferEvent::Finished {
+                rows: done,
+                bytes,
+                notes,
+            },
+            Err(e) => failed(done, e),
+        },
+        Err(e) if e.kind != ErrorKind::Cancelled && !job.is_cancelled() => {
+            abandon(file).await;
+            failed(done, e)
+        }
+        _ => {
+            abandon(file).await;
+            TransferEvent::Cancelled { rows: done }
+        }
+    };
+    last.send(event);
+}
+
+/// Removes the part file. Bounded: a writer thread stuck on a hung disk removes it on its
+/// own once the disk answers (and app exit removes it too).
+async fn abandon(file: FileSink) {
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, file.abort()).await;
+}
+
+/// Opens the export's read-only snapshot on the job's connection. The session keeps the
+/// server's time zone: a SQL file's `TIMESTAMP` values are turned to UTC in the select
+/// list only ([`Plan::timestamps`]), while filters and keys compare as the grid does.
+async fn begin_read(s: &dyn Session) -> AppResult<()> {
+    let statements: &[&str] = match s.dialect() {
+        Dialect::Postgres => &["BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY"],
+        Dialect::MySql => &[
+            // The snapshot needs REPEATABLE READ, whatever the default. For the session (the
+            // job's own connection): a "next transaction" setting would be used up by the
+            // driver's own read of the session state between the two statements.
+            "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+            "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY",
+        ],
+        // The first read takes the snapshot (WAL) or the shared lock, both held until the
+        // ROLLBACK: no more than one long SELECT holds.
+        Dialect::Sqlite => &["PRAGMA query_only = ON", "BEGIN"],
+        Dialect::SqlServer | Dialect::ClickHouse => {
+            return Err(invalid("export is not supported yet by this connection"));
+        }
+    };
+    if s.dialect() == Dialect::MySql {
+        // A slow disk may hold the read longer than the default 60 s the server waits on a
+        // client that does not read: the job's own connection waits longer. Best effort.
+        let _ = s.execute("SET SESSION net_write_timeout = 600").await;
+    }
+    for sql in statements {
+        s.execute(sql).await?;
+    }
+    Ok(())
+}
+
+/// Ends the transaction and closes the job's connection, both bounded, whatever happened
+/// before: a connection is never left "idle in transaction".
+async fn end_read(job: &Job, session: Arc<dyn Session>) {
+    // From here a cancel only raises the flag: a re-sent driver cancel must not interrupt
+    // the ROLLBACK.
+    job.set_canceller(Arc::new(Idle));
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, session.execute("ROLLBACK")).await;
+    // Past the bound the close goes on in the background; the connection is not used any
+    // more, and closing it ends the transaction on the server in any case.
+    let close = tokio::spawn(async move { session.close().await });
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, close).await;
+}
+
+fn missing_note(n: u64) -> String {
+    if n == 1 {
+        "1 selected row no longer exists".into()
+    } else {
+        format!("{n} selected rows no longer exist")
+    }
+}
+
+/// Reads every statement of the export in one read-only transaction and writes its rows;
+/// returns the notes of the finished export. Any `Err` means the file must be abandoned.
+async fn read_and_write(
+    job: &Job,
+    s: &dyn Session,
+    file: &FileSink,
+    plan: &Plan,
+    sink: &EventSink,
+    rows: &Arc<AtomicU64>,
+) -> AppResult<Vec<String>> {
+    if job.is_cancelled() {
+        return Err(cancelled());
+    }
+    begin_read(s).await?;
+    // The table as the snapshot sees it: a column dropped since the check is an error.
+    let info = s.table_info(&plan.object).await?;
+    plan.check(&info)?;
+    let statements = plan.statements(&info)?;
+    let names = plan.names(&info);
+    let ddl = match &plan.format {
+        ExportFormat::Sql {
+            create_table: true,
+            ..
+        } => Some(s.table_ddl(&plan.object).await?),
+        _ => None,
+    };
+    let (writer, start) = Writer::new(plan, &info, &names, ddl.as_deref())?;
+    let mut run = Run {
+        job,
+        file,
+        sink,
+        names: &names,
+        dialect: plan.dialect,
+        writer,
+        chunk: start,
+        rows: rows.clone(),
+        bytes: 0,
+        throttle: Throttle::new(),
+    };
+    let mut missing = 0;
+    for (stmt, keys) in &statements {
+        let found = run.stream(s, stmt).await?;
+        if let Some(keys) = keys {
+            // A row key matches one row at most: more rows would not be the selected ones.
+            if found > *keys {
+                return Err(invalid(
+                    "the selected rows' key matched more rows than were selected",
+                ));
+            }
+            missing += keys - found;
+        }
+    }
+    run.writer.end(&mut run.chunk);
+    run.flush().await?;
+    Ok(if missing > 0 {
+        vec![missing_note(missing)]
+    } else {
+        Vec::new()
+    })
+}
+
+/// The writer of the chosen format.
+enum Writer {
+    Csv(CsvEncoder),
+    Json(JsonArrayWriter),
+    /// `setvals`: what follows the last row (PostgreSQL identity sequences).
+    Sql {
+        writer: InsertWriter,
+        setvals: String,
+    },
+}
+
+/// The exported PostgreSQL identity columns (`GENERATED … AS IDENTITY`: an increment
+/// without a `nextval` default), in file order. Empty elsewhere.
+fn pg_identity_columns(d: Dialect, info: &TableInfo, names: &[String]) -> Vec<String> {
+    if d != Dialect::Postgres {
+        return Vec::new();
+    }
+    names
+        .iter()
+        .filter(|n| {
+            info.column(n)
+                .is_some_and(|c| c.auto_increment && c.default.is_none() && !c.generated)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Sets the identity sequence of `column` past the values the file inserted, so the next
+/// row the table generates does not collide: the largest value for an ascending sequence,
+/// the smallest for a descending one, kept within the sequence's bounds (`setval` refuses
+/// a value outside them, and the replay would stop there: ids of 0 or below an ascending
+/// sequence's minimum, for instance). Nothing when the table is empty.
+fn pg_identity_setval(table: &ObjectRef, column: &str) -> String {
+    let d = Dialect::Postgres;
+    let mut table_text = String::new();
+    crate::driver::sql::push_literal(&mut table_text, d, &qualified(d, table), true);
+    let mut column_text = String::new();
+    crate::driver::sql::push_literal(&mut column_text, d, column, true);
+    let col = quote_ident(d, column);
+    format!(
+        "SELECT setval(s.seq, GREATEST(p.seqmin, LEAST(p.seqmax, CASE WHEN p.seqincrement > 0 THEN t.hi ELSE t.lo END))) \
+         FROM (SELECT pg_get_serial_sequence({table_text}, {column_text})::regclass AS seq) AS s \
+         JOIN pg_catalog.pg_sequence AS p ON p.seqrelid = s.seq \
+         CROSS JOIN (SELECT max({col}) AS hi, min({col}) AS lo FROM {}) AS t WHERE t.hi IS NOT NULL;\n",
+        qualified(d, table)
+    )
+}
+
+impl Writer {
+    /// The writer and what the file starts with (CSV: byte order mark and column names;
+    /// JSON: `[`; SQL: MySQL header, `DROP TABLE`, DDL).
+    fn new(
+        plan: &Plan,
+        info: &TableInfo,
+        names: &[String],
+        ddl: Option<&str>,
+    ) -> AppResult<(Writer, String)> {
+        let d = plan.dialect;
+        Ok(match &plan.format {
+            ExportFormat::Csv {
+                delimiter,
+                header,
+                null_text,
+                line_break,
+                bom,
+            } => {
+                let encoder = CsvEncoder::new(CsvOptions {
+                    delimiter: *delimiter,
+                    header: *header,
+                    null_text: null_text.clone(),
+                    line_break: *line_break,
+                    bom: *bom,
+                });
+                let mut start = encoder.start();
+                start.push_str(&encoder.header(names));
+                (Writer::Csv(encoder), start)
+            }
+            ExportFormat::Json {} => (Writer::Json(JsonArrayWriter::new()), JsonArrayWriter::start()),
+            ExportFormat::Sql {
+                rows_per_statement,
+                drop_table,
+                create_table,
+                ..
+            } => {
+                let target = plan.sql_target();
+                let identity = pg_identity_columns(d, info, names);
+                let mut writer = InsertWriter::new(d, &target, names, *rows_per_statement)?;
+                if !identity.is_empty() {
+                    // Keeps the identity values a GENERATED ALWAYS column would refuse.
+                    writer = writer.overriding_system_value();
+                }
+                let start = writer.prelude(*drop_table, ddl);
+                // The table is created by the file: its identity sequences continue after
+                // the rows it gets (pg_dump's setval).
+                let setvals = if *create_table {
+                    identity.iter().map(|c| pg_identity_setval(&target, c)).collect()
+                } else {
+                    String::new()
+                };
+                (Writer::Sql { writer, setvals }, start)
+            }
+        })
+    }
+
+    /// Appends a row; on `Err` `out` is as it was and the export must be abandoned.
+    fn row(&mut self, out: &mut String, names: &[String], row: &[CellValue]) -> AppResult<()> {
+        match self {
+            Writer::Csv(encoder) => {
+                if row.len() != names.len() {
+                    return Err(invalid(format!(
+                        "a row has {} values for {} columns",
+                        row.len(),
+                        names.len()
+                    )));
+                }
+                encoder.write_row(out, row)
+            }
+            Writer::Json(writer) => writer.write_object(out, names, row),
+            Writer::Sql { writer, .. } => writer.write_row(out, row),
+        }
+    }
+
+    /// What a complete file ends with.
+    fn end(&mut self, out: &mut String) {
+        match self {
+            Writer::Csv(_) => {}
+            Writer::Json(writer) => out.push_str(&writer.end()),
+            Writer::Sql { writer, setvals } => {
+                writer.write_end(out);
+                out.push_str(setvals);
+                out.push_str(writer.footer());
+            }
+        }
+    }
+
+    /// The first value of a refused row that this format refuses on its own, if any.
+    fn refused_cell(&self, d: Dialect, row: &[CellValue]) -> Option<usize> {
+        row.iter().position(|v| match self {
+            Writer::Csv(_) => formats::csv_text(v, "").is_err(),
+            Writer::Json(_) => formats::json_text(v).is_err(),
+            Writer::Sql { .. } => formats::sql_literal(d, v).is_err(),
+        })
+    }
+}
+
+/// Where a writer refused a row: its number in the export (1 = the first row) and, when
+/// one value is the cause, its column. Never the value.
+fn row_error(e: AppError, row: u64, column: Option<&str>) -> AppError {
+    let at = match column {
+        Some(column) => format!("row {row}, column {column}"),
+        None => format!("row {row}"),
+    };
+    AppError::new(e.kind, format!("{at}: {}", e.message))
+}
+
+/// Writes `chunk`, unless the job is cancelled meanwhile (a full disk queue or a slow
+/// disk must not hold a cancel).
+async fn write_unless_cancelled(job: &Job, file: &FileSink, chunk: Vec<u8>) -> AppResult<()> {
+    let write = file.write(chunk);
+    let mut write = std::pin::pin!(write);
+    loop {
+        if job.is_cancelled() {
+            return Err(cancelled());
+        }
+        if let Ok(written) = tokio::time::timeout(CANCEL_POLL, &mut write).await {
+            return written;
+        }
+    }
+}
+
+/// One running export: the writer, the chunk being filled, the counts.
+struct Run<'a> {
+    job: &'a Job,
+    file: &'a FileSink,
+    sink: &'a EventSink,
+    names: &'a [String],
+    dialect: Dialect,
+    writer: Writer,
+    /// Text not handed to the file yet (about [`CHUNK_BYTES`] at most, plus one row).
+    chunk: String,
+    /// Rows written so far (shared with the final event).
+    rows: Arc<AtomicU64>,
+    /// Bytes handed to the file so far.
+    bytes: u64,
+    throttle: Throttle,
+}
+
+impl Run<'_> {
+    /// Hands the chunk to the file (waits while the file's queue is full: back-pressure).
+    async fn flush(&mut self) -> AppResult<()> {
+        if self.chunk.is_empty() {
+            return Ok(());
+        }
+        let chunk = std::mem::replace(&mut self.chunk, String::with_capacity(CHUNK_BYTES));
+        let len = chunk.len() as u64;
+        write_unless_cancelled(self.job, self.file, chunk.into_bytes()).await?;
+        self.bytes += len;
+        Ok(())
+    }
+
+    /// Reads `stmt` through `stream_rows` and writes its rows; returns how many. The read
+    /// and the writing run side by side over a channel of `STREAM_QUEUE` batches: when the
+    /// writing stops (an error, a cancel), the channel closes and the read stops on the
+    /// server.
+    async fn stream(&mut self, s: &dyn Session, stmt: &Statement) -> AppResult<u64> {
+        let (tx, rx) = mpsc::channel(STREAM_QUEUE);
+        let (read, written) = tokio::join!(s.stream_rows(stmt, tx), self.write_rows(rx));
+        match (read, written) {
+            // The writing's error is the cause: the read only saw its channel close.
+            (_, Err(e)) => Err(e),
+            (Err(e), Ok(_)) => Err(e),
+            (Ok(_), Ok(rows)) => Ok(rows),
+        }
+    }
+
+    /// The next batch, `None` at the end of the stream, `Cancelled` once the job is.
+    async fn next(&self, rx: &mut mpsc::Receiver<RowBatch>) -> AppResult<Option<RowBatch>> {
+        loop {
+            if self.job.is_cancelled() {
+                return Err(cancelled());
+            }
+            if let Ok(batch) = tokio::time::timeout(CANCEL_POLL, rx.recv()).await {
+                return Ok(batch);
+            }
+        }
+    }
+
+    async fn write_rows(&mut self, mut rx: mpsc::Receiver<RowBatch>) -> AppResult<u64> {
+        let mut written = 0;
+        while let Some(batch) = self.next(&mut rx).await? {
+            let batch = match batch {
+                RowBatch::Columns(columns) => {
+                    if columns.len() != self.names.len() {
+                        return Err(invalid(format!(
+                            "the table returned {} columns for {} exported",
+                            columns.len(),
+                            self.names.len()
+                        )));
+                    }
+                    continue;
+                }
+                RowBatch::Rows(batch) => batch,
+            };
+            for row in &batch {
+                let number = self.rows.load(SeqCst) + 1;
+                if let Err(e) = self.writer.row(&mut self.chunk, self.names, row) {
+                    let column = self
+                        .writer
+                        .refused_cell(self.dialect, row)
+                        .and_then(|i| self.names.get(i));
+                    return Err(row_error(e, number, column.map(String::as_str)));
+                }
+                self.rows.store(number, SeqCst);
+                written += 1;
+                if self.chunk.len() >= CHUNK_BYTES {
+                    self.flush().await?;
+                }
+            }
+            if self.throttle.due() {
+                (self.sink)(TransferEvent::Progress {
+                    rows: self.rows.load(SeqCst),
+                    bytes: self.bytes,
+                    total_bytes: None,
+                });
+            }
+        }
+        Ok(written)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+
+    use super::*;
+    use crate::driver::catalog::{Catalog, DbRoutine};
+    use crate::driver::dml::ApplyOutcome;
+    use crate::driver::keyvalue::KeyValueSession;
+    use crate::driver::meta::ColumnInfo;
+    use crate::driver::{
+        ColumnMeta, DbObject, DocumentSession, ObjectKind, ResultSet, RowCount, RowSender,
+        SessionBase, StatementOutcome,
+    };
+    use crate::transfer::jobs::Transfers;
+
+    // ---- Requests ----
+
+    /// A request of each source and format, as the frontend sends it (the same JSON as
+    /// `types.shape.test.ts`).
+    const TABLE_CSV: &str = r#"{"source":{"kind":"table","object":{"schema":"public","name":"items"},"columns":["id","name"],"filters":[{"column":"id","op":"gt","values":["5"]}],"combine":"or","sort":["name","desc"]},"format":{"kind":"csv","delimiter":";","header":true,"nullText":"\\N","lineBreak":"lf","bom":true}}"#;
+    const PAGE_JSON: &str = r#"{"source":{"kind":"page","request":{"object":{"schema":null,"name":"items"},"limit":300,"offset":600,"sort":null,"filters":[],"combine":"and"},"columns":[]},"format":{"kind":"json"}}"#;
+    const ROWS_SQL: &str = r#"{"source":{"kind":"rows","object":{"schema":"app","name":"items"},"columns":["id"],"keys":[[["id",{"t":"int","v":1}]],[["id",{"t":"int","v":2}]]]},"format":{"kind":"sql","table":null,"rowsPerStatement":100,"dropTable":true,"createTable":true}}"#;
+
+    fn parse(json: &str) -> Result<ExportRequest, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+
+    #[test]
+    fn request_shapes() {
+        let r = parse(TABLE_CSV).unwrap();
+        let ExportSource::Table {
+            object,
+            columns,
+            filters,
+            combine,
+            sort,
+        } = &r.source
+        else {
+            panic!("{r:?}")
+        };
+        assert_eq!(object.schema.as_deref(), Some("public"));
+        assert_eq!(columns, &["id", "name"]);
+        assert_eq!(filters[0].values, vec!["5"]);
+        assert_eq!(*combine, FilterCombine::Or);
+        assert_eq!(sort, &Some(("name".to_string(), SortDir::Desc)));
+        assert_eq!(
+            r.format,
+            ExportFormat::Csv {
+                delimiter: ';',
+                header: true,
+                null_text: "\\N".into(),
+                line_break: LineBreak::Lf,
+                bom: true,
+            }
+        );
+        let r = parse(PAGE_JSON).unwrap();
+        let ExportSource::Page { request, columns } = &r.source else {
+            panic!("{r:?}")
+        };
+        assert_eq!((request.limit, request.offset, columns.len()), (300, 600, 0));
+        assert_eq!(r.format, ExportFormat::Json {});
+        let r = parse(ROWS_SQL).unwrap();
+        let ExportSource::Rows { keys, .. } = &r.source else {
+            panic!("{r:?}")
+        };
+        assert_eq!(keys[1].0, vec![("id".to_string(), CellValue::Int(2))]);
+        assert_eq!(
+            r.format,
+            ExportFormat::Sql {
+                table: None,
+                rows_per_statement: 100,
+                drop_table: true,
+                create_table: true,
+            }
+        );
+        // Optional parts of a table source may be left out.
+        let r = parse(
+            r#"{"source":{"kind":"table","object":{"name":"t"},"columns":[]},"format":{"kind":"json"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(r.source, ExportSource::Table { ref filters, sort: None, .. } if filters.is_empty()));
+    }
+
+    #[test]
+    fn requests_reject_unknown_fields() {
+        let with_path = |json: &str, at: &str| -> String {
+            let mut v: serde_json::Value = serde_json::from_str(json).unwrap();
+            let target = if at.is_empty() {
+                &mut v
+            } else {
+                v.pointer_mut(at).unwrap()
+            };
+            target
+                .as_object_mut()
+                .unwrap()
+                .insert("path".into(), "/tmp/x".into());
+            v.to_string()
+        };
+        for (json, at) in [
+            (TABLE_CSV, ""),
+            (TABLE_CSV, "/source"),
+            (TABLE_CSV, "/source/object"),
+            (TABLE_CSV, "/source/filters/0"),
+            (TABLE_CSV, "/format"),
+            (PAGE_JSON, "/source/request"),
+            (PAGE_JSON, "/source/request/object"),
+            (PAGE_JSON, "/format"),
+            (ROWS_SQL, "/source"),
+            (ROWS_SQL, "/source/object"),
+            (ROWS_SQL, "/format"),
+        ] {
+            assert!(parse(json).is_ok());
+            let smuggled = with_path(json, at);
+            let e = parse(&smuggled).unwrap_err();
+            assert!(e.to_string().contains("unknown field"), "{at}: {e}");
+        }
+        // A target table with a path next to its name, an unknown kind, a two-character
+        // delimiter: refused as well.
+        let with_table = ROWS_SQL.replace(
+            r#""table":null"#,
+            r#""table":{"schema":null,"name":"t","path":"/tmp/x"}"#,
+        );
+        assert!(parse(&with_table).is_err());
+        assert!(parse(&TABLE_CSV.replace(r#""kind":"csv""#, r#""kind":"xlsx""#)).is_err());
+        assert!(parse(&TABLE_CSV.replace(r#""delimiter":";""#, r#""delimiter":";;""#)).is_err());
+    }
+
+    #[test]
+    fn suggested_names() {
+        let s = |json: &str| suggested(&parse(json).unwrap());
+        assert_eq!(s(TABLE_CSV), ("items".to_string(), SaveKind::Csv));
+        assert_eq!(s(PAGE_JSON), ("items".to_string(), SaveKind::Json));
+        assert_eq!(s(ROWS_SQL), ("items".to_string(), SaveKind::Sql));
+        let tab = TABLE_CSV.replace(r#""delimiter":";""#, r#""delimiter":"\t""#);
+        assert_eq!(s(&tab), ("items".to_string(), SaveKind::Tsv));
+    }
+
+    // ---- Checks ----
+
+    fn column(name: &str) -> ColumnInfo {
+        ColumnInfo {
+            name: name.into(),
+            type_name: "text".into(),
+            base_type: "text".into(),
+            nullable: true,
+            default: None,
+            auto_increment: false,
+            generated: false,
+            binary: false,
+            comment: None,
+        }
+    }
+
+    fn info(columns: &[&str]) -> TableInfo {
+        TableInfo {
+            object: ObjectRef {
+                schema: Some("app".into()),
+                name: "items".into(),
+            },
+            kind: ObjectKind::Table,
+            columns: columns.iter().map(|c| column(c)).collect(),
+            primary_key: vec!["id".into()],
+            indexes: vec![],
+            foreign_keys: vec![],
+            row_key: Some(vec!["id".into()]),
+            has_rowid: false,
+            order_key: Vec::new(),
+        }
+    }
+
+    fn csv() -> ExportFormat {
+        ExportFormat::Csv {
+            delimiter: ',',
+            header: true,
+            null_text: String::new(),
+            line_break: LineBreak::Crlf,
+            bom: false,
+        }
+    }
+
+    fn sql(table: Option<ObjectRef>, rows_per_statement: u32, create_table: bool) -> ExportFormat {
+        ExportFormat::Sql {
+            table,
+            rows_per_statement,
+            drop_table: false,
+            create_table,
+        }
+    }
+
+    fn table_request(columns: &[&str], format: ExportFormat) -> ExportRequest {
+        ExportRequest {
+            source: ExportSource::Table {
+                object: info(&[]).object,
+                columns: columns.iter().map(|c| c.to_string()).collect(),
+                filters: vec![],
+                combine: FilterCombine::And,
+                sort: None,
+            },
+            format,
+        }
+    }
+
+    fn refused(d: Dialect, info: &TableInfo, req: &ExportRequest) -> String {
+        let e = Plan::new(d, req, info).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
+        e.message
+    }
+
+    #[test]
+    fn checks_refuse_before_anything_is_written() {
+        let t = info(&["id", "name", "Name"]);
+        let d = Dialect::Postgres;
+        assert!(Plan::new(d, &table_request(&[], csv()), &t).is_ok());
+        // Delimiters the import could not read back (CsvEncoder::new takes any).
+        for bad in ['"', '\n', '\r', 'a', '7', '\'', 'é'] {
+            let format = ExportFormat::Csv {
+                delimiter: bad,
+                header: true,
+                null_text: String::new(),
+                line_break: LineBreak::Crlf,
+                bom: false,
+            };
+            assert!(refused(d, &t, &table_request(&[], format)).contains("delimiter"), "{bad:?}");
+        }
+        let long_null = ExportFormat::Csv {
+            delimiter: ';',
+            header: false,
+            null_text: "n".repeat(MAX_NULL_TEXT_CHARS + 1),
+            line_break: LineBreak::Lf,
+            bom: false,
+        };
+        assert!(refused(d, &t, &table_request(&[], long_null)).contains("NULL"));
+        // Unknown and repeated columns, whatever the format.
+        assert_eq!(refused(d, &t, &table_request(&["nope"], csv())), "unknown column nope");
+        assert_eq!(
+            refused(d, &t, &table_request(&["id", "id"], ExportFormat::Json {})),
+            "column id is exported twice"
+        );
+        // INSERT: rows per statement, names one engine reads as one.
+        for n in [0, MAX_ROWS_PER_STATEMENT + 1] {
+            assert!(refused(d, &t, &table_request(&[], sql(None, n, false))).contains("rows per INSERT"));
+        }
+        assert!(Plan::new(d, &table_request(&[], sql(None, 1000, true)), &t).is_ok());
+        for d in [Dialect::MySql, Dialect::Sqlite] {
+            assert_eq!(
+                refused(d, &t, &table_request(&["name", "Name"], sql(None, 1, false))),
+                "column Name is named twice: an INSERT cannot name a column twice"
+            );
+            // Not a problem for CSV and JSON.
+            assert!(Plan::new(d, &table_request(&["name", "Name"], csv()), &t).is_ok());
+        }
+        // A target table: a name the dialect can quote and keep; no CREATE of another one.
+        let target = |name: &str| {
+            Some(ObjectRef {
+                schema: None,
+                name: name.into(),
+            })
+        };
+        assert!(Plan::new(d, &table_request(&[], sql(target("copy"), 1, false)), &t).is_ok());
+        assert!(refused(d, &t, &table_request(&[], sql(target("copy"), 1, true))).contains("CREATE TABLE"));
+        assert!(Plan::new(d, &table_request(&[], sql(Some(t.object.clone()), 1, true)), &t).is_ok());
+        for bad in ["", " x", "a\0b", &"a".repeat(64)] {
+            refused(d, &t, &table_request(&[], sql(target(bad), 1, false)));
+        }
+        assert!(refused(Dialect::MySql, &t, &table_request(&[], sql(target("emoji😀"), 1, false))).contains("cannot have"));
+        // Names from the database that the dialect cannot quote.
+        let odd = info(&["id", "a\0b"]);
+        assert!(refused(d, &odd, &table_request(&[], ExportFormat::Json {})).contains("NUL"));
+        let astral = info(&["id", "x😀"]);
+        assert!(Plan::new(d, &table_request(&[], csv()), &astral).is_ok());
+        assert!(refused(Dialect::MySql, &astral, &table_request(&[], csv())).contains("cannot have"));
+        // Selected rows: refused without a usable key, deduplicated otherwise.
+        let rows = |keys: Vec<RowKey>| ExportRequest {
+            source: ExportSource::Rows {
+                object: t.object.clone(),
+                columns: vec![],
+                keys,
+            },
+            format: csv(),
+        };
+        let key = |v: i64| RowKey(vec![("id".into(), CellValue::Int(v))]);
+        assert_eq!(refused(d, &t, &rows(vec![])), "no row is selected");
+        let mut view = t.clone();
+        view.kind = ObjectKind::View;
+        assert!(refused(d, &view, &rows(vec![key(1)])).contains("view"));
+        let too_many: Vec<RowKey> = (0..=query::MAX_EXPORT_KEYS as i64).map(key).collect();
+        assert!(refused(d, &t, &rows(too_many)).contains("at most"));
+        let plan = Plan::new(d, &rows(vec![key(2), key(1), key(2)]), &t).unwrap();
+        let Read::Keys(keys) = &plan.read else { panic!() };
+        assert_eq!(keys, &vec![key(2), key(1)]);
+        // SQL Server: not yet.
+        assert!(refused(Dialect::SqlServer, &t, &table_request(&[], csv())).contains("SQL Server"));
+    }
+
+    // ---- Fake sessions ----
+
+    struct NoCancel;
+
+    #[async_trait]
+    impl Canceller for NoCancel {
+        async fn cancel(&self) -> AppResult<()> {
+            Ok(())
+        }
+    }
+
+    /// What a fake session does when its rows are streamed.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Stream {
+        /// Sends the rows, then ends.
+        Rows,
+        /// Sends the rows, then fails with a query error.
+        FailAfterRows,
+        /// Sends the rows, then waits until cancelled.
+        WaitForCancel,
+        /// Panics.
+        Panic,
+    }
+
+    /// A SQL session that logs what runs on it and streams fixed rows.
+    struct Fake {
+        dialect: Dialect,
+        info: TableInfo,
+        rows: Vec<Vec<CellValue>>,
+        stream: Stream,
+        log: Arc<Mutex<Vec<String>>>,
+        cancelled: Arc<AtomicBool>,
+    }
+
+    struct FakeCancel(Arc<AtomicBool>);
+
+    #[async_trait]
+    impl Canceller for FakeCancel {
+        async fn cancel(&self) -> AppResult<()> {
+            self.0.store(true, SeqCst);
+            Ok(())
+        }
+    }
+
+    impl Fake {
+        fn new(dialect: Dialect, rows: Vec<Vec<CellValue>>, stream: Stream) -> Fake {
+            Fake {
+                dialect,
+                info: info(&["id", "body"]),
+                rows,
+                stream,
+                log: Arc::default(),
+                cancelled: Arc::default(),
+            }
+        }
+
+        fn logged(&self, what: String) {
+            self.log.lock().unwrap().push(what);
+        }
+    }
+
+    #[async_trait]
+    impl SessionBase for Fake {
+        fn server_version(&self) -> String {
+            "fake".into()
+        }
+        async fn list_schemas(&self) -> AppResult<Vec<String>> {
+            Ok(vec![])
+        }
+        async fn list_objects(&self, _: Option<&str>) -> AppResult<Vec<DbObject>> {
+            Ok(vec![])
+        }
+        async fn count_rows(&self, _: &ObjectRef, _: u64) -> AppResult<RowCount> {
+            Ok(RowCount::Exact(0))
+        }
+        fn canceller(&self) -> Arc<dyn Canceller> {
+            Arc::new(FakeCancel(self.cancelled.clone()))
+        }
+        async fn close(&self) -> AppResult<()> {
+            self.logged("close".into());
+            Ok(())
+        }
+        async fn catalog(&self, _: Option<&str>) -> AppResult<Catalog> {
+            Ok(Catalog {
+                schema: None,
+                tables: vec![],
+            })
+        }
+        async fn list_databases(&self) -> AppResult<Vec<String>> {
+            Ok(vec![])
+        }
+    }
+
+    #[async_trait]
+    impl Session for Fake {
+        fn dialect(&self) -> Dialect {
+            self.dialect
+        }
+        async fn query(&self, _: &Statement) -> AppResult<ResultSet> {
+            Err(invalid("fake"))
+        }
+        async fn query_full(&self, _: &Statement) -> AppResult<ResultSet> {
+            Err(invalid("fake"))
+        }
+        async fn apply(&self, _: &[Statement], _: &[bool]) -> AppResult<ApplyOutcome> {
+            Err(invalid("fake"))
+        }
+        async fn table_info(&self, _: &ObjectRef) -> AppResult<TableInfo> {
+            Ok(self.info.clone())
+        }
+        async fn table_ddl(&self, _: &ObjectRef) -> AppResult<String> {
+            Ok("CREATE TABLE items (id text, body text)".into())
+        }
+        async fn execute(&self, sql: &str) -> AppResult<StatementOutcome> {
+            self.logged(sql.into());
+            Ok(StatementOutcome {
+                rows_affected: Some(0),
+                ..Default::default()
+            })
+        }
+        async fn list_routines(&self, _: Option<&str>) -> AppResult<Vec<DbRoutine>> {
+            Ok(vec![])
+        }
+        async fn stream_rows(&self, stmt: &Statement, out: RowSender) -> AppResult<u64> {
+            self.logged(format!("stream {}", stmt.sql));
+            if self.stream == Stream::Panic {
+                panic!("a driver bug");
+            }
+            let columns = self
+                .info
+                .columns
+                .iter()
+                .map(|c| ColumnMeta {
+                    name: c.name.clone(),
+                    type_name: c.type_name.clone(),
+                })
+                .collect();
+            let gone = || AppError::new(ErrorKind::Cancelled, "query cancelled");
+            out.send(RowBatch::Columns(columns)).await.map_err(|_| gone())?;
+            for row in &self.rows {
+                out.send(RowBatch::Rows(vec![row.clone()]))
+                    .await
+                    .map_err(|_| gone())?;
+            }
+            match self.stream {
+                Stream::FailAfterRows => Err(AppError::new(ErrorKind::Query, "the server went away")),
+                Stream::WaitForCancel => {
+                    while !self.cancelled.load(SeqCst) && !out.is_closed() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Err(gone())
+                }
+                _ => Ok(self.rows.len() as u64),
+            }
+        }
+    }
+
+    struct DocsOnly;
+
+    #[async_trait]
+    impl SessionBase for DocsOnly {
+        fn server_version(&self) -> String {
+            "docs".into()
+        }
+        async fn list_schemas(&self) -> AppResult<Vec<String>> {
+            Ok(vec![])
+        }
+        async fn list_objects(&self, _: Option<&str>) -> AppResult<Vec<DbObject>> {
+            Ok(vec![])
+        }
+        async fn count_rows(&self, _: &ObjectRef, _: u64) -> AppResult<RowCount> {
+            Ok(RowCount::Exact(0))
+        }
+        fn canceller(&self) -> Arc<dyn Canceller> {
+            Arc::new(NoCancel)
+        }
+        async fn close(&self) -> AppResult<()> {
+            Ok(())
+        }
+        async fn catalog(&self, _: Option<&str>) -> AppResult<Catalog> {
+            Ok(Catalog {
+                schema: None,
+                tables: vec![],
+            })
+        }
+        async fn list_databases(&self) -> AppResult<Vec<String>> {
+            Ok(vec![])
+        }
+    }
+
+    impl DocumentSession for DocsOnly {}
+    impl KeyValueSession for DocsOnly {}
+
+    #[test]
+    fn export_refuses_documents() {
+        for s in [
+            AnySession::Documents(Arc::new(DocsOnly)),
+            AnySession::KeyValue(Arc::new(DocsOnly)),
+        ] {
+            let e = exportable(&s).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid);
+            assert!(e.message.contains("not supported"), "{}", e.message);
+        }
+        for d in [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite] {
+            let s = AnySession::Sql(Arc::new(Fake::new(d, vec![], Stream::Rows)));
+            assert_eq!(exportable(&s).unwrap(), d);
+        }
+        let s = AnySession::Sql(Arc::new(Fake::new(Dialect::SqlServer, vec![], Stream::Rows)));
+        assert!(exportable(&s).unwrap_err().message.contains("not supported yet"));
+    }
+
+    // ---- Jobs on a fake session ----
+
+    fn text(s: &str) -> CellValue {
+        CellValue::Text(s.into())
+    }
+
+    fn rows(n: usize) -> Vec<Vec<CellValue>> {
+        (1..=n)
+            .map(|i| vec![text(&i.to_string()), text(&format!("body {i}"))])
+            .collect()
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// The events of a job, the last one final.
+    struct Started {
+        events: mpsc::UnboundedReceiver<TransferEvent>,
+        start: TransferStart,
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Started {
+        /// Every event until the final one; then checks that none follows.
+        async fn finish(&mut self) -> Vec<TransferEvent> {
+            let mut all = Vec::new();
+            loop {
+                let e = tokio::time::timeout(Duration::from_secs(10), self.events.recv())
+                    .await
+                    .expect("the job ended")
+                    .expect("a final event");
+                let last = !matches!(e, TransferEvent::Progress { .. });
+                all.push(e);
+                if last {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(self.events.try_recv().is_err(), "one final event only");
+            all
+        }
+
+        fn log(&self) -> Vec<String> {
+            self.log.lock().unwrap().clone()
+        }
+    }
+
+    async fn start_on(
+        t: &Transfers,
+        fake: Fake,
+        format: ExportFormat,
+        target: &Path,
+    ) -> Started {
+        let req = table_request(&[], format);
+        let plan = Plan::new(fake.dialect, &req, &fake.info).unwrap();
+        let log = fake.log.clone();
+        let job = t.begin("w", JobKind::Export).unwrap();
+        let file = FileSink::create(target.to_path_buf(), &job).await.unwrap();
+        let (tx, events) = mpsc::unbounded_channel();
+        let sink: EventSink = Arc::new(move |e| {
+            let _ = tx.send(e);
+        });
+        let start = launch(job, Arc::new(fake), file, plan, target, sink);
+        Started { events, start, log }
+    }
+
+    /// The statements the job ran: its snapshot, its read, its ROLLBACK, its close.
+    fn assert_ended(log: &[String], d: Dialect) {
+        let begin: Vec<&str> = match d {
+            Dialect::Postgres => vec!["BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY"],
+            Dialect::MySql => vec![
+                "SET SESSION net_write_timeout = 600",
+                "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+                "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY",
+            ],
+            _ => vec!["PRAGMA query_only = ON", "BEGIN"],
+        };
+        assert_eq!(&log[..begin.len()], begin.as_slice(), "{log:?}");
+        assert!(log[begin.len()].starts_with("stream SELECT "), "{log:?}");
+        assert_eq!(&log[log.len() - 2..], ["ROLLBACK", "close"], "{log:?}");
+    }
+
+    /// An event as JSON, to compare (the wire shape).
+    fn json(e: &TransferEvent) -> serde_json::Value {
+        serde_json::to_value(e).unwrap()
+    }
+
+    #[tokio::test]
+    async fn finished_export_commits_and_ends_its_transaction() {
+        for d in [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("items.csv");
+            let t = Transfers::new();
+            let mut job = start_on(&t, Fake::new(d, rows(3), Stream::Rows), csv(), &target).await;
+            assert_eq!(job.start.file_name, "items.csv");
+            assert_eq!(job.start.path, target.to_string_lossy());
+            let events = job.finish().await;
+            let want = "id,body\r\n1,body 1\r\n2,body 2\r\n3,body 3\r\n";
+            assert_eq!(
+                json(events.last().unwrap()),
+                serde_json::json!({"event": "finished",
+                    "data": {"rows": 3, "bytes": want.len(), "notes": []}}),
+                "{d:?}"
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), want, "{d:?}");
+            assert_eq!(names_in(dir.path()), vec!["items.csv"], "{d:?}");
+            assert_ended(&job.log(), d);
+            assert_eq!(t.running("w"), 0);
+        }
+    }
+
+    /// A cut value in the middle of an export: the export fails on that row, names it and
+    /// its column (never the value), and nothing is left, not even the rows before it
+    /// that already reached the file, nor an INSERT left open.
+    #[tokio::test]
+    async fn writer_error_abandons_the_file_and_names_the_row() {
+        let cut = CellValue::LongText {
+            preview: "abc".into(),
+            len: 20_000,
+        };
+        let formats = [
+            ("x.csv", csv()),
+            ("x.json", ExportFormat::Json {}),
+            ("x.sql", sql(None, 4, false)),
+        ];
+        for (name, format) in formats {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join(name);
+            // Enough rows before it for several chunks to reach the file.
+            let mut rs = rows(3000);
+            for r in &mut rs {
+                r[1] = text(&"y".repeat(100));
+            }
+            rs.insert(2002, vec![text("2003"), cut.clone()]);
+            let t = Transfers::new();
+            let fake = Fake::new(Dialect::Postgres, rs, Stream::Rows);
+            let mut job = start_on(&t, fake, format, &target).await;
+            let events = job.finish().await;
+            assert_eq!(
+                json(events.last().unwrap()),
+                serde_json::json!({"event": "failed", "data": {"rows": 2002, "line": null,
+                    "error": {"kind": "invalid",
+                        "message": "row 2003, column body: a value was cut before export"}}}),
+                "{name}"
+            );
+            assert!(names_in(dir.path()).is_empty(), "{name}: {:?}", names_in(dir.path()));
+            assert_ended(&job.log(), Dialect::Postgres);
+        }
+    }
+
+    /// The stream fails after some rows (the connection broke): the export fails with the
+    /// stream's error, nothing is left, and an existing file under the chosen name stays.
+    #[tokio::test]
+    async fn stream_error_abandons_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("items.json");
+        std::fs::write(&target, "an earlier export").unwrap();
+        let t = Transfers::new();
+        let fake = Fake::new(Dialect::MySql, rows(5000), Stream::FailAfterRows);
+        let mut job = start_on(&t, fake, ExportFormat::Json {}, &target).await;
+        let events = job.finish().await;
+        let last = json(events.last().unwrap());
+        assert_eq!(last["event"], "failed");
+        assert_eq!(last["data"]["error"]["message"], "the server went away");
+        assert_eq!(names_in(dir.path()), vec!["items.json"]);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "an earlier export");
+        assert_ended(&job.log(), Dialect::MySql);
+    }
+
+    /// A cancel while the rows stream: `cancelled`, the file abandoned (an existing file
+    /// under the chosen name kept), the transaction ended, the connection closed.
+    #[tokio::test]
+    async fn cancel_abandons_the_file_and_ends_the_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("items.csv");
+        std::fs::write(&target, "kept").unwrap();
+        let t = Transfers::new();
+        let fake = Fake::new(Dialect::Sqlite, rows(10), Stream::WaitForCancel);
+        let mut job = start_on(&t, fake, csv(), &target).await;
+        // Let it stream its rows, then cancel as `transfer_cancel` does.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        t.cancel(&job.start.job_id).await.unwrap();
+        let events = job.finish().await;
+        assert_eq!(
+            json(events.last().unwrap()),
+            serde_json::json!({"event": "cancelled", "data": {"rows": 10}})
+        );
+        assert_eq!(names_in(dir.path()), vec!["items.csv"]);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+        assert_ended(&job.log(), Dialect::Sqlite);
+        assert_eq!(t.running("w"), 0);
+    }
+
+    /// A cancel that arrives before the job's task runs (the workspace closed while the
+    /// connection opened): nothing is read, nothing is written.
+    #[tokio::test]
+    async fn cancel_before_the_first_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("items.csv");
+        let t = Arc::new(Transfers::new());
+        let fake = Fake::new(Dialect::Postgres, rows(10), Stream::Rows);
+        let req = table_request(&[], csv());
+        let plan = Plan::new(Dialect::Postgres, &req, &fake.info).unwrap();
+        let log = fake.log.clone();
+        let job = t.begin("w", JobKind::Export).unwrap();
+        let file = FileSink::create(target.clone(), &job).await.unwrap();
+        // A cancel while the job has no connection yet only raises the flag (and waits).
+        let cancel = tokio::spawn({
+            let (t, id) = (t.clone(), job.id.clone());
+            async move { t.cancel(&id).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(job.is_cancelled());
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let sink: EventSink = Arc::new(move |e| {
+            let _ = tx.send(e);
+        });
+        let _ = launch(job, Arc::new(fake), file, plan, &target, sink);
+        let e = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(json(&e), serde_json::json!({"event": "cancelled", "data": {"rows": 0}}));
+        cancel.await.unwrap().unwrap();
+        assert!(names_in(dir.path()).is_empty());
+        assert_eq!(*log.lock().unwrap(), vec!["ROLLBACK", "close"]);
+    }
+
+    /// The issue's comment on #488: a job whose task panics still sends exactly one final
+    /// event (`failed`), leaves the registry and removes its part file.
+    #[tokio::test]
+    async fn panicking_job_still_reports_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("items.csv");
+        let t = Transfers::new();
+        let fake = Fake::new(Dialect::Postgres, rows(3), Stream::Panic);
+        let mut job = start_on(&t, fake, csv(), &target).await;
+        let events = job.finish().await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            json(&events[0]),
+            serde_json::json!({"event": "failed", "data": {"rows": 0, "line": null,
+                "error": {"kind": "io", "message": STOPPED_UNEXPECTEDLY}}})
+        );
+        assert_eq!(t.running("w"), 0, "the job left the registry");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !names_in(dir.path()).is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the part file is removed");
+    }
+
+    /// Selected rows that no longer exist are counted in a note; the rows that do are the
+    /// file. A key that finds more rows than were selected fails the export.
+    #[tokio::test]
+    async fn missing_rows_are_noted() {
+        let dir = tempfile::tempdir().unwrap();
+        let t = Transfers::new();
+        let key = |v: &str| RowKey(vec![("id".into(), text(v))]);
+        for (found, selected, outcome) in [
+            (2, 5, serde_json::json!(["3 selected rows no longer exist"])),
+            (1, 2, serde_json::json!(["1 selected row no longer exists"])),
+            (2, 2, serde_json::json!([])),
+            (3, 2, serde_json::Value::Null),
+        ] {
+            let target = dir.path().join(format!("{found}-{selected}.csv"));
+            let fake = Fake::new(Dialect::Postgres, rows(found), Stream::Rows);
+            let req = ExportRequest {
+                source: ExportSource::Rows {
+                    object: fake.info.object.clone(),
+                    columns: vec![],
+                    keys: (0..selected).map(|i| key(&i.to_string())).collect(),
+                },
+                format: csv(),
+            };
+            let plan = Plan::new(Dialect::Postgres, &req, &fake.info).unwrap();
+            let job = t.begin("w", JobKind::Export).unwrap();
+            let file = FileSink::create(target.clone(), &job).await.unwrap();
+            let (tx, mut events) = mpsc::unbounded_channel();
+            let sink: EventSink = Arc::new(move |e| {
+                let _ = tx.send(e);
+            });
+            let _ = launch(job, Arc::new(fake), file, plan, &target, sink);
+            let mut last = None;
+            while let Some(e) = events.recv().await {
+                last = Some(json(&e));
+            }
+            let last = last.unwrap();
+            if outcome.is_null() {
+                assert_eq!(last["event"], "failed", "{last}");
+                assert!(!target.exists());
+            } else {
+                assert_eq!(last["event"], "finished", "{last}");
+                assert_eq!(last["data"]["notes"], outcome);
+                assert_eq!(last["data"]["rows"], found);
+            }
+        }
+    }
+
+    /// SQL files replay as they were read: generated columns left out, identity values kept,
+    /// views and sequence defaults refused with DROP / CREATE, one table name everywhere.
+    #[test]
+    fn sql_files_replay_what_they_read() {
+        let mut t = info(&["id", "a", "g"]);
+        t.columns[0].auto_increment = true;
+        t.columns[2].generated = true;
+        let sql_req = |columns: &[&str], table: Option<ObjectRef>, drop: bool, create: bool| {
+            table_request(
+                columns,
+                ExportFormat::Sql {
+                    table,
+                    rows_per_statement: 1,
+                    drop_table: drop,
+                    create_table: create,
+                },
+            )
+        };
+        // Generated columns: out of the INSERTs (and of the statement that reads them), not
+        // out of a CSV.
+        for d in [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite] {
+            let plan = Plan::new(d, &sql_req(&[], None, true, true), &t).unwrap();
+            assert_eq!(plan.names(&t), vec!["id", "a"], "{d:?}");
+            let (stmt, _) = &plan.statements(&t).unwrap()[0];
+            assert!(!stmt.sql.contains(&quote_ident(d, "g")), "{d:?}: {}", stmt.sql);
+            let csv_plan = Plan::new(d, &table_request(&[], csv()), &t).unwrap();
+            assert_eq!(csv_plan.names(&t), vec!["id", "a", "g"], "{d:?}");
+            assert_eq!(
+                refused(d, &t, &sql_req(&["g"], None, false, false)),
+                ONLY_GENERATED,
+                "{d:?}"
+            );
+        }
+        // One table name in DROP, CREATE and INSERT: as the DDL writes it.
+        let target = |d| Plan::new(d, &sql_req(&[], None, true, true), &t).unwrap().sql_target();
+        assert_eq!(target(Dialect::Postgres), t.object);
+        for d in [Dialect::MySql, Dialect::Sqlite] {
+            assert_eq!(
+                target(d),
+                ObjectRef {
+                    schema: None,
+                    name: "items".into()
+                },
+                "{d:?}"
+            );
+        }
+        let other = ObjectRef {
+            schema: Some("copies".into()),
+            name: "items_copy".into(),
+        };
+        let plan = Plan::new(Dialect::MySql, &sql_req(&[], Some(other.clone()), false, false), &t)
+            .unwrap();
+        assert_eq!(plan.sql_target(), other, "a table the user named stays as named");
+        // PostgreSQL identity: OVERRIDING SYSTEM VALUE, and the sequence set after the rows
+        // when the file creates the table.
+        let plan = Plan::new(Dialect::Postgres, &sql_req(&[], None, false, true), &t).unwrap();
+        let names = plan.names(&t);
+        let (mut writer, start) = Writer::new(&plan, &t, &names, Some("CREATE TABLE x ()")).unwrap();
+        assert!(start.contains("CREATE TABLE x ();"), "{start}");
+        let mut out = start;
+        writer
+            .row(&mut out, &names, &[CellValue::Int(7), CellValue::Int(1)])
+            .unwrap();
+        writer.end(&mut out);
+        assert!(
+            out.contains(r#"INSERT INTO "app"."items" ("id", "a") OVERRIDING SYSTEM VALUE VALUES (7, 1);"#),
+            "{out}"
+        );
+        assert!(
+            out.ends_with(
+                "SELECT setval(s.seq, GREATEST(p.seqmin, LEAST(p.seqmax, CASE WHEN p.seqincrement > 0 THEN t.hi ELSE t.lo END))) \
+                 FROM (SELECT pg_get_serial_sequence('\"app\".\"items\"', 'id')::regclass AS seq) AS s \
+                 JOIN pg_catalog.pg_sequence AS p ON p.seqrelid = s.seq \
+                 CROSS JOIN (SELECT max(\"id\") AS hi, min(\"id\") AS lo FROM \"app\".\"items\") AS t WHERE t.hi IS NOT NULL;\n"
+            ),
+            "{out}"
+        );
+        // A serial column (a nextval default) cannot be created by the file.
+        let mut serial = info(&["id", "a"]);
+        serial.columns[0].auto_increment = true;
+        serial.columns[0].default = Some("nextval('app.items_id_seq'::regclass)".into());
+        assert_eq!(
+            refused(Dialect::Postgres, &serial, &sql_req(&[], None, true, true)),
+            SEQUENCE_DDL
+        );
+        let rows_only = Plan::new(Dialect::Postgres, &sql_req(&[], None, false, false), &serial).unwrap();
+        let names = rows_only.names(&serial);
+        let (mut writer, mut out) = Writer::new(&rows_only, &serial, &names, None).unwrap();
+        writer
+            .row(&mut out, &names, &[CellValue::Int(1), CellValue::Int(2)])
+            .unwrap();
+        assert!(!out.contains("OVERRIDING") && !out.contains("setval"), "{out}");
+        // DROP TABLE comes with CREATE TABLE only.
+        for d in [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite] {
+            assert_eq!(refused(d, &t, &sql_req(&[], None, true, false)), DROP_WITHOUT_CREATE, "{d:?}");
+        }
+        // A view: rows only, into a table the user names; CSV and JSON as usual.
+        let mut view = info(&["a", "b"]);
+        view.kind = ObjectKind::View;
+        view.row_key = None;
+        for (drop, create) in [(false, true), (true, true)] {
+            assert_eq!(
+                refused(Dialect::Postgres, &view, &sql_req(&[], Some(other.clone()), drop, create)),
+                VIEW_STRUCTURE
+            );
+        }
+        assert_eq!(refused(Dialect::MySql, &view, &sql_req(&[], None, false, false)), VIEW_TARGET);
+        assert_eq!(
+            refused(Dialect::MySql, &view, &sql_req(&[], Some(view.object.clone()), false, false)),
+            VIEW_TARGET
+        );
+        assert!(Plan::new(Dialect::MySql, &sql_req(&[], Some(other), false, false), &view).is_ok());
+        assert!(Plan::new(Dialect::MySql, &table_request(&[], csv()), &view).is_ok());
+    }
+}

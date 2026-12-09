@@ -374,6 +374,9 @@ test.each([
   expect(screen.getByText(S.unavailable)).toBeInTheDocument();
   expect(screen.queryByRole("listbox")).toBeNull();
   expect(screen.queryByRole("button", { name: S.newBoard })).toBeNull();
+  // Nothing of the widget edits either (Task 13 turns the capability on).
+  expect(screen.queryByRole("button", { name: S.edit.addWidget })).toBeNull();
+  expect(screen.queryByRole("button", { name: S.frame.actions })).toBeNull();
   await new Promise((resolve) => setTimeout(resolve, 10));
   expect(ipc.boardsList).not.toHaveBeenCalled();
   expect(ipc.boardGet).not.toHaveBeenCalled();

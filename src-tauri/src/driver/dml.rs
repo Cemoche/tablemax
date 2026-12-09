@@ -657,17 +657,21 @@ fn once_each(pairs: &[(String, EditValue)]) -> AppResult<&[(String, EditValue)]>
     Ok(pairs)
 }
 
-/// ` WHERE k1 = … AND k2 = …` over the row key columns, in row key order. Each value is
-/// compared so that it matches only what the row stores (the key is unique, so one row at
-/// most): a SQLite column without type affinity, or declared `ANY`, by the storage class
-/// the value was loaded with (`CAST(? AS INTEGER) + 0`: no affinity either, so the integer
-/// 42 never matches the text '42'); a PostgreSQL array with the value cast to the column's
-/// own type (`type_name`: no `=` compares an array of a domain with its base type's array,
-/// and the bare column keeps its index; the loaded value already fits the modifier). A
-/// MySQL FLOAT key is refused: the server shows it rounded, so the loaded value finds no
-/// row or another one. A SQLite key holding NULL needs the row's rowid
-/// ([`rowid_fallback`]): `k IS NULL AND rowid = …`.
+/// ` WHERE ` and the row key condition ([`key_condition`]).
 fn push_key_where(b: &mut Builder, info: &TableInfo, key: &RowKey) -> AppResult<()> {
+    let condition = key_condition(b, info, key)?;
+    b.sql.push_str(" WHERE ");
+    b.sql.push_str(&condition);
+    Ok(())
+}
+
+/// `k1 = … AND k2 = …` over the row key columns, in row key order, each value bound
+/// ([`key_value`]): the condition that finds one row by its key (row changes, and the
+/// file export of selected rows, `query::build_rows_by_keys`). `Invalid` when the key
+/// misses a column, names another one or one twice, or holds a value that cannot find the
+/// row again (NULL, cut). A SQLite key holding NULL needs the row's rowid
+/// ([`rowid_fallback`]): `k IS NULL AND rowid = …`.
+pub(super) fn key_condition(b: &mut Builder, info: &TableInfo, key: &RowKey) -> AppResult<String> {
     let cols: &[String] = info.row_key.as_deref().unwrap_or_default();
     let rowid = rowid_fallback(b.d, info);
     let mut row_id = None;
@@ -698,37 +702,11 @@ fn push_key_where(b: &mut Builder, info: &TableInfo, key: &RowKey) -> AppResult<
                 return Err(invalid(format!("row key column {col} is given twice")));
             }
         };
-        let column = known(info, col)?;
-        if b.d == Dialect::MySql && mysql_single_float(&column.base_type) {
-            return Err(invalid(format!(
-                "row key column {col} is FLOAT: its values are shown rounded, so its row \
-                 cannot be found exactly"
-            )));
-        }
         if row_id.is_some() && *value == CellValue::Null {
             conds.push(format!("{} IS NULL", quote_ident(b.d, col)));
             continue;
         }
-        if *value == CellValue::Null
-            && b.d == Dialect::Sqlite
-            && info.has_rowid
-            && rowid_name(info).is_none()
-        {
-            return Err(invalid(
-                "row has a NULL key, and columns named rowid, _rowid_ and oid hide its rowid: \
-                 it cannot be edited",
-            ));
-        }
-        let rhs = match key_param(b.d, col, value)? {
-            SqlParam::Text(t) => match sqlite_storage_class(b.d, column, value) {
-                Some(class) => b.stored_as(&t, class),
-                None if b.d == Dialect::Postgres && column.base_type.ends_with("[]") => {
-                    b.typed(&t, &column.type_name)
-                }
-                None => b.typed(&t, &column.base_type),
-            },
-            SqlParam::Bytes(v) => b.bytes(v),
-        };
+        let rhs = key_value(b, info, col, value)?;
         conds.push(format!("{} = {rhs}", quote_ident(b.d, col)));
     }
     if let (Some(name), Some(id)) = (rowid, row_id) {
@@ -739,9 +717,53 @@ fn push_key_where(b: &mut Builder, info: &TableInfo, key: &RowKey) -> AppResult<
         };
         conds.push(format!("{name} = {}", b.stored_as(&id, "INTEGER")));
     }
-    b.sql.push_str(" WHERE ");
-    b.sql.push_str(&conds.join(" AND "));
-    Ok(())
+    Ok(conds.join(" AND "))
+}
+
+/// The bound value row key column `col` is compared with, so that it matches only what
+/// the row stores (the key is unique, so one row at most): complete bytes natively,
+/// anything else as text cast to the column's type like a filter value
+/// (`Builder::typed`), except a SQLite column without type affinity, or declared `ANY`,
+/// compared by the storage class the value was loaded with (`CAST(? AS INTEGER) + 0`: no
+/// affinity either, so the integer 42 never matches the text '42'), and a PostgreSQL array,
+/// cast to the column's own type (`type_name`: no `=` compares an array of a domain with
+/// its base type's array, and the bare column keeps its index; the loaded value already
+/// fits the modifier). A MySQL FLOAT key is refused: the server shows it rounded, so the
+/// loaded value finds no row or another one. So is a NULL value (a SQLite one needs the
+/// row's rowid: [`key_condition`]).
+pub(super) fn key_value(
+    b: &mut Builder,
+    info: &TableInfo,
+    col: &str,
+    value: &CellValue,
+) -> AppResult<String> {
+    let column = known(info, col)?;
+    if b.d == Dialect::MySql && mysql_single_float(&column.base_type) {
+        return Err(invalid(format!(
+            "row key column {col} is FLOAT: its values are shown rounded, so its row \
+             cannot be found exactly"
+        )));
+    }
+    if *value == CellValue::Null
+        && b.d == Dialect::Sqlite
+        && info.has_rowid
+        && rowid_name(info).is_none()
+    {
+        return Err(invalid(
+            "row has a NULL key, and columns named rowid, _rowid_ and oid hide its rowid: \
+             it cannot be edited",
+        ));
+    }
+    Ok(match key_param(b.d, col, value)? {
+        SqlParam::Text(t) => match sqlite_storage_class(b.d, column, value) {
+            Some(class) => b.stored_as(&t, class),
+            None if b.d == Dialect::Postgres && column.base_type.ends_with("[]") => {
+                b.typed(&t, &column.type_name)
+            }
+            None => b.typed(&t, &column.base_type),
+        },
+        SqlParam::Bytes(v) => b.bytes(v),
+    })
 }
 
 /// Whether `name` is one of the names SQLite reads as a table's rowid.

@@ -7,6 +7,7 @@ import {
   acceptsEmptyString,
   cellEditability,
   isTruncated,
+  type GridCaps,
   readOnlyReason,
   rowIdAt,
   rowKeyIssue,
@@ -47,6 +48,13 @@ export interface GridModel {
   info: TableInfo | null;
   /** A commit is running: nothing is editable and the menu offers nothing. */
   locked: boolean;
+  /**
+   * Why the whole table is read-only (engine, view, no key: `readOnlyReason`), else null.
+   * Not loaded yet (`info` null) counts as read-only without a reason.
+   */
+  readOnly: string | null;
+  /** The table accepts edits: its info is loaded and no reason says otherwise. */
+  editable: boolean;
   columns: string[];
   rows: DisplayRow[];
   cell: (row: number, col: number) => EditCell;
@@ -112,29 +120,33 @@ function changeIdOf(r: DisplayRow): string[] {
 
 /**
  * `locked`: a commit is running (nothing editable). `info` null: not loaded (read-only).
+ * `caps`: the workspace's capabilities; without `gridEditing` (or unknown) nothing is
+ * editable, whatever the table, and the model never holds an insert or a row key.
  */
 export function buildGridModel(
   data: ResultSet,
   info: TableInfo | null,
   pending: PendingTab | undefined,
   locked: boolean,
+  caps: GridCaps,
 ): GridModel {
   const columns = data.columns.map((c) => c.name);
-  const tableEditable = info !== null && readOnlyReason(info) === null;
+  const readOnly = readOnlyReason(info, caps);
+  const tableEditable = info !== null && readOnly === null;
   const rows: DisplayRow[] = [
     ...(tableEditable ? (pending?.inserts ?? []) : []).map(
       (i): DisplayRow => ({ kind: "insert", tempId: i.tempId, values: i.values }),
     ),
     ...data.rows.map((r, index): DisplayRow => {
       const rowId = rowIdAt(data.rowIds, index);
-      const key = info ? rowKeyOf(info, columns, r, rowId) : null;
+      const key = info ? rowKeyOf(info, columns, r, caps, rowId) : null;
       const keyId = key ? rowKeyId(key) : null;
       return {
         kind: "row",
         index,
         key,
         keyId,
-        keyIssue: info && tableEditable ? rowKeyIssue(info, columns, r, rowId) : null,
+        keyIssue: info && tableEditable ? rowKeyIssue(info, columns, r, caps, rowId) : null,
         deleted: keyId !== null && pending?.deletes[keyId] !== undefined,
         edit: keyId !== null ? (pending?.edits[keyId] ?? null) : null,
       };
@@ -160,7 +172,7 @@ export function buildGridModel(
     if (!r || name === undefined) return NONE;
     if (r.kind === "insert") {
       const v = r.values[name];
-      const e = info ? cellEditability(info, name, null) : { editable: false };
+      const e = info ? cellEditability(info, name, null, caps) : { editable: false };
       return {
         value: v ? toCell(v) : "default",
         editable: e.editable && !locked,
@@ -176,10 +188,10 @@ export function buildGridModel(
     let editable = false;
     let reason: string | null = null;
     if (!info) reason = null;
-    else if (!tableEditable) reason = readOnlyReason(info);
+    else if (!tableEditable) reason = readOnly;
     else if (r.keyIssue) reason = r.keyIssue;
     else if (!r.deleted) {
-      const e = cellEditability(info, name, loaded);
+      const e = cellEditability(info, name, loaded, caps);
       editable = e.editable && !locked;
       reason = e.reason ?? null;
     }
@@ -196,6 +208,8 @@ export function buildGridModel(
   return {
     info,
     locked,
+    readOnly,
+    editable: tableEditable,
     columns,
     rows,
     cell,
@@ -237,7 +251,7 @@ export type MenuAction =
 export function menuActions(model: GridModel, row: number, col: number | null): MenuAction[] {
   const { info } = model;
   const r = model.rows[row];
-  if (!r || !info || model.locked || readOnlyReason(info) !== null) return [];
+  if (!r || !info || model.locked || !model.editable) return [];
   const out: MenuAction[] = [];
   if (col !== null) {
     const c = model.cell(row, col);
