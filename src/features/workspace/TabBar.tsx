@@ -28,6 +28,7 @@ import {
 } from "../sidebar/ContextMenu";
 import { TabList } from "./TabList";
 import { tabDomId, tabPanelDomId } from "./tabDom";
+import { tabTitle } from "./tabInfo";
 import { goBack, goForward, useCanNavigate } from "./navigation";
 
 const S = strings.workspace;
@@ -262,7 +263,7 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
             >
               {renaming === t.id ? (
                 <RenameField
-                  tab={t}
+                  initial={tabTitle(t, workspace)}
                   onDone={(name, byKey) => {
                     setRenaming(null);
                     if (name !== null) useWorkspaces.getState().renameTab(id, t.id, name);
@@ -278,8 +279,8 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
                     type="button"
                     tabIndex={-1}
                     aria-hidden="true"
-                    aria-label={S.closeTab(t.title)}
-                    {...tip(busy ? strings.grid.closeWhileCommitting : S.closeTab(t.title))}
+                    aria-label={S.closeTab(tabTitle(t, workspace))}
+                    {...tip(busy ? strings.grid.closeWhileCommitting : S.closeTab(tabTitle(t, workspace)))}
                     // Still hovered for its reason while a commit runs; does nothing (review #109).
                     {...softDisabled(busy, () => closeTab(id, t.id))}
                     className={`absolute left-1.5 z-10 flex size-5 items-center justify-center rounded-full text-icon aria-disabled:opacity-40 ${
@@ -299,7 +300,7 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
                     aria-controls={active ? tabPanelDomId(id, pane) : undefined}
                     tabIndex={active ? 0 : -1}
                     aria-keyshortcuts="Delete F2 Shift+F10"
-                    {...tipIfCut(t.title)}
+                    {...tipIfCut(tabTitle(t, workspace))}
                     onClick={() => activateTab(id, t.id)}
                     onDoubleClick={() => pinTab(id, t.id)}
                     onKeyDown={(e) => onTabKeyDown(e, t)}
@@ -310,7 +311,7 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
                         t.kind === "table" && t.preview ? "italic" : ""
                       }`}
                     >
-                      {t.title}
+                      {tabTitle(t, workspace)}
                     </span>
                     {t.kind === "table" && <TabFilterMark tabId={t.id} />}
                     {t.kind === "query" && t.database && workspace.database && t.database !== workspace.database && (
@@ -369,8 +370,15 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
  * The capsule's name while it is renamed: Enter keeps a non-empty name (an empty one is
  * refused and marked), Escape cancels, leaving the field keeps it (or cancels when empty).
  */
-function RenameField({ tab, onDone }: { tab: Tab; onDone: (name: string | null, byKey: boolean) => void }) {
-  const [value, setValue] = useState(tab.title);
+function RenameField({
+  initial,
+  onDone,
+}: {
+  /** The title as shown (`tabTitle`): a key's label, never megabytes of key name in a field. */
+  initial: string;
+  onDone: (name: string | null, byKey: boolean) => void;
+}) {
+  const [value, setValue] = useState(initial);
   const [invalid, setInvalid] = useState(false);
   const done = useRef(false);
   const errorId = useId();
