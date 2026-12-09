@@ -1,4 +1,4 @@
-import { CircleX, Command, Database, Eye, ListChecks, PanelLeft, PanelRight, Plug, RotateCw, Settings } from "lucide-react";
+import { CircleX, Command, Database, Eye, ListChecks, PanelLeft, PanelRight, Plug, RotateCw, Settings, SquareTerminal } from "lucide-react";
 import { type MouseEvent, type ReactNode, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import * as ipc from "../../lib/ipc";
@@ -14,7 +14,7 @@ import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { runHasResults, useQueryRuns } from "../../stores/queryRuns";
-import { type Workspace, capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, capabilitiesOf, useQueryTabKind, useWorkspaces } from "../../stores/workspaces";
 import { focusActiveTab } from "../workspace/focusActiveTab";
 import { ConfirmDialog } from "../workspace/ConfirmDialog";
 import { tableLabel } from "../workspace/tabInfo";
@@ -44,7 +44,10 @@ function useHint(label: string, id: KeymapActionId): TipProps {
   return tip(label, formatShortcut(useEffectiveShortcut(id)));
 }
 
-/** Reloads what the workspace shows: its sidebar, its catalog and the active table tab's page. */
+/**
+ * Reloads what the workspace shows: its sidebar, its catalog and the active tab's content (a
+ * table tab's page, a diagram tab's schema).
+ */
 function reloadWorkspace(ws: Workspace | null) {
   if (!ws || ws.status !== "connected") return;
   const chrome = useChrome.getState();
@@ -52,6 +55,8 @@ function reloadWorkspace(ws: Workspace | null) {
   if (ws.currentSchema !== null) void useCatalog.getState().refreshCatalog(ws.id, ws.currentSchema);
   const tab = ws.tabs.find((x) => x.id === ws.activeTabId);
   if (tab?.kind === "table") chrome.requestReload(tab.id);
+  // ER diagrams: the active diagram tab reads its schema again.
+  if (tab?.kind === "diagram") chrome.requestReload(tab.id);
 }
 
 interface Props {
@@ -174,6 +179,9 @@ function WorkspaceTools({
   const commitHint = useHint(t.commit, "grid.commit");
   const databaseHint = useHint(t.database, "database.open");
   const sqlHint = useHint(t.sql, "editor.open");
+  const consoleHint = useHint(strings.console.openConsole, "editor.open");
+  // The SQL editor, or the command console of a key-value workspace (never both).
+  const queryKind = useQueryTabKind(workspace);
   const reloadHint = useHint(t.reload, "workspace.reload");
   const discardHint = useHint(t.discard, "grid.discard");
   const previewHint = useHint(t.preview, "grid.preview");
@@ -361,7 +369,7 @@ function WorkspaceTools({
         >
           <Database aria-hidden {...ICON} />
         </button>
-        {caps.sqlEditor && (
+        {queryKind === "sql" && (
           <button
             type="button"
             aria-label={t.sql}
@@ -370,6 +378,18 @@ function WorkspaceTools({
             className={`${iconButton} w-auto px-2.5 font-sans text-xs font-bold tracking-wide`}
           >
             <span aria-hidden>{t.sqlText}</span>
+          </button>
+        )}
+        {/* A key-value workspace (Redis): the same place opens its command console. */}
+        {queryKind === "console" && (
+          <button
+            type="button"
+            aria-label={strings.console.openConsole}
+            {...consoleHint}
+            onClick={() => openQueryTab(workspace.id)}
+            className={iconButton}
+          >
+            <SquareTerminal aria-hidden {...ICON} />
           </button>
         )}
       </Group>
