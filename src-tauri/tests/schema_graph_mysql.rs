@@ -15,8 +15,10 @@ use tablemax_lib::driver::graph::{
     GraphColumn, GraphLink, GraphTable, SchemaGraph, set_max_graph_tables_for_this_thread,
 };
 use tablemax_lib::driver::mysql::{
-    GRAPH_ROW_CAPS, GraphRowCaps, connect_mysql, set_graph_row_caps_for_this_thread,
+    GRAPH_ROW_CAPS, GRAPH_STATEMENTS, GraphRowCaps, connect_mysql,
+    set_graph_row_caps_for_this_thread,
 };
+use tablemax_lib::driver::query::{SqlParam, Statement};
 use tablemax_lib::driver::tls::{SslConfig, SslMode};
 use tablemax_lib::driver::{ConnectParams, DriverKind, Session};
 use tablemax_lib::error::ErrorKind;
@@ -588,9 +590,33 @@ async fn names_differing_only_by_case_stay_apart() {
             q(&upper)
         ))
         .await;
+        // A key to a table that does not exist, while one named almost so, in another
+        // case, does: with its checks off the server takes the key as written.
+        t.run("SET foreign_key_checks = 0").await;
+        t.run(
+            "CREATE TABLE d (id INT PRIMARY KEY, o INT, \
+             CONSTRAINT d_dangling FOREIGN KEY (o) REFERENCES orderz (id))",
+        )
+        .await;
+        t.run("CREATE TABLE Orderz (id INT PRIMARY KEY)").await;
+        t.run("SET foreign_key_checks = 1").await;
 
         let g = t.graph().await;
-        assert_eq!(table_names(&g), ["Orders", "c", "orders"], "{}", t.label);
+        assert_eq!(
+            table_names(&g),
+            ["Orders", "Orderz", "c", "d", "orders"],
+            "{}",
+            t.label
+        );
+        // It stays a key to a table that is not there: never drawn to `Orderz`.
+        let dangling = link(&g, "d_dangling");
+        assert_eq!(
+            (dangling.ref_schema.as_deref(), dangling.ref_table.as_str()),
+            (None, "orderz"),
+            "{}",
+            t.label
+        );
+        assert_eq!(dangling.ref_columns, v(&["id"]));
         let columns = |name: &str| -> Vec<String> {
             table(&g, name)
                 .columns
@@ -712,9 +738,11 @@ async fn row_caps_refuse_a_schema_too_large() {
              CONSTRAINT c_p FOREIGN KEY (a, b) REFERENCES p (a, b))",
         )
         .await;
-        // 5 columns, 3 key parts, 2 foreign key columns.
+        t.run("CREATE VIEW w AS SELECT id, a FROM c").await;
+        // 2 tables and their 5 columns, plus the 2 columns of the view (read, not kept);
+        // 3 key parts; 2 foreign key columns.
         let exact = GraphRowCaps {
-            columns: 5,
+            columns: 9,
             key_parts: 3,
             link_columns: 2,
         };
@@ -729,12 +757,12 @@ async fn row_caps_refuse_a_schema_too_large() {
         };
         assert_eq!(
             refused(GraphRowCaps {
-                columns: 4,
+                columns: 8,
                 ..exact
             })
             .await,
             format!(
-                "schema {} has more than 4 columns; diagrams read up to 4",
+                "schema {} has more than 8 columns; diagrams read up to 8",
                 t.db
             ),
             "{}",
@@ -769,6 +797,8 @@ async fn row_caps_refuse_a_schema_too_large() {
         // At the caps exactly, everything is there.
         let _caps = Caps::rows(exact);
         let g = t.graph().await;
+        assert_eq!(table_names(&g), ["c", "p"], "{}", t.label);
+        assert_eq!(table(&g, "c").columns.len(), 3, "{}", t.label);
         assert_eq!(table(&g, "p").primary_key, v(&["a", "b"]), "{}", t.label);
         assert_eq!(link(&g, "c_p").ref_columns, v(&["a", "b"]), "{}", t.label);
     }
@@ -848,6 +878,62 @@ async fn system_versioned_tables_are_tables() {
         assert_eq!(table_names(&g), ["c", "ver"], "{}", t.label);
         assert_eq!(table(&g, "ver").primary_key, v(&["id"]));
         assert_eq!(link(&g, "c_ver").ref_table, "ver");
+    }
+}
+
+/// MariaDB fills an `information_schema` table from the constants it finds for that table;
+/// without one it opens every table of every database of the server (a constant in the ON
+/// clause of an outer join is not one). Its plan says which: no statement of the read may
+/// scan every database, however many the server holds.
+#[tokio::test]
+async fn no_statement_reads_every_database() {
+    for t in targets().await {
+        t.run("CREATE TABLE p (id INT PRIMARY KEY)").await;
+        t.run(
+            "CREATE TABLE c (id INT PRIMARY KEY, p_id INT, \
+             CONSTRAINT c_p FOREIGN KEY (p_id) REFERENCES p (id))",
+        )
+        .await;
+        for (i, sql) in GRAPH_STATEMENTS.into_iter().enumerate() {
+            // The statement as the read sends it, its row limits written out.
+            let sql = format!("EXPLAIN {}", sql.replace("LIMIT ?", "LIMIT 10"));
+            let names = sql.matches('?').count();
+            assert!(names >= 2, "{sql}");
+            let plan = t
+                .session
+                .query(&Statement {
+                    sql,
+                    params: vec![SqlParam::Text(t.db.clone()); names],
+                })
+                .await
+                .unwrap_or_else(|e| panic!("{} statement {}: {e:?}", t.label, i + 1));
+            assert!(!plan.rows.is_empty(), "{} statement {}", t.label, i + 1);
+            if !t.mariadb {
+                // MySQL 8 reads its data dictionary through indexes: nothing to tell.
+                continue;
+            }
+            let notes: Vec<String> = plan
+                .rows
+                .iter()
+                .filter_map(|row| match row.last() {
+                    Some(CellValue::Text(extra)) => Some(extra.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                notes.iter().all(|n| !n.contains("Scanned all databases")),
+                "{} statement {}: {notes:?}",
+                t.label,
+                i + 1
+            );
+            // The same plan does say how far it looks, so the check above is not empty.
+            assert!(
+                notes.iter().any(|n| n.contains("Scanned 1 database")),
+                "{} statement {}: {notes:?}",
+                t.label,
+                i + 1
+            );
+        }
     }
 }
 
@@ -964,12 +1050,24 @@ async fn low_privilege_account_sees_only_its_tables() {
 
 /// A TCP proxy in front of a test server whose first connection (the session's) stops
 /// receiving the server's bytes while `hold` is set; `held` tells that some are waiting.
-/// Later connections (the canceller's) pass through.
+/// Later connections (the canceller's) pass through, unless `stall` is set: they then
+/// reach the server only once it is cleared, and `stalled` tells that one is waiting.
 struct Gate {
     addr: std::net::SocketAddr,
     hold: Arc<AtomicBool>,
     held: Arc<AtomicBool>,
+    stall: Arc<AtomicBool>,
+    stalled: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
+}
+
+/// Waits until `flag` is set (by the proxy), at most 20 s.
+async fn wait_for(flag: &AtomicBool, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !flag.load(Ordering::SeqCst) {
+        assert!(Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 impl Drop for Gate {
@@ -984,14 +1082,22 @@ async fn start_gate(upstream: String) -> Gate {
     let addr = listener.local_addr().unwrap();
     let hold = Arc::new(AtomicBool::new(false));
     let held = Arc::new(AtomicBool::new(false));
+    let stall = Arc::new(AtomicBool::new(false));
+    let stalled = Arc::new(AtomicBool::new(false));
     let (hold2, held2) = (hold.clone(), held.clone());
+    let (stall2, stalled2) = (stall.clone(), stalled.clone());
     let task = tokio::spawn(async move {
         let mut first = true;
         while let Ok((client, _)) = listener.accept().await {
             let gated = std::mem::take(&mut first);
             let (hold, held) = (hold2.clone(), held2.clone());
+            let (stall, stalled) = (stall2.clone(), stalled2.clone());
             let upstream = upstream.clone();
             tokio::spawn(async move {
+                while !gated && stall.load(Ordering::SeqCst) {
+                    stalled.store(true, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
                 let Ok(server) = tokio::net::TcpStream::connect(&upstream).await else {
                     return;
                 };
@@ -1030,8 +1136,25 @@ async fn start_gate(upstream: String) -> Gate {
         addr,
         hold,
         held,
+        stall,
+        stalled,
         task,
     }
+}
+
+/// A session on `t`'s server through a new [`Gate`].
+async fn gated_session(t: &Target) -> (Gate, Arc<dyn Session>) {
+    let gate = start_gate(format!("{}:{}", t.params.host, t.params.port)).await;
+    let mut params = t.params.clone();
+    params.host = gate.addr.ip().to_string();
+    params.port = gate.addr.port();
+    // Cleartext: the same bytes either way, and no TLS name to match the proxy.
+    params.ssl = SslConfig {
+        mode: SslMode::Disable,
+        ..Default::default()
+    };
+    let session = connect_mysql(&params).await.unwrap();
+    (gate, session)
 }
 
 /// A cancel sent while a statement of the read is running (`KILL QUERY`, through the
@@ -1047,31 +1170,14 @@ async fn cancel_during_the_read_reports_cancelled_and_the_session_survives() {
         }
         let expected = t.graph().await;
 
-        let gate = start_gate(format!("{}:{}", t.params.host, t.params.port)).await;
-        let mut params = t.params.clone();
-        params.host = gate.addr.ip().to_string();
-        params.port = gate.addr.port();
-        // Cleartext: the same bytes either way, and no TLS name to match the proxy.
-        params.ssl = SslConfig {
-            mode: SslMode::Disable,
-            ..Default::default()
-        };
-        let s = connect_mysql(&params).await.unwrap();
+        let (gate, s) = gated_session(&t).await;
         // Through the proxy, the read is the same.
         assert_eq!(s.schema_graph(Some(&t.db)).await.unwrap(), expected);
 
         gate.hold.store(true, Ordering::SeqCst);
         let (s2, db) = (s.clone(), t.db.clone());
         let read = tokio::spawn(async move { s2.schema_graph(Some(&db)).await });
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !gate.held.load(Ordering::SeqCst) {
-            assert!(
-                Instant::now() < deadline,
-                "{}: the read never reached the server",
-                t.label
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        wait_for(&gate.held, "the read never reached the server").await;
         // The first statement's answer is kept back: for the driver it is still running.
         assert!(!read.is_finished(), "{}", t.label);
         s.canceller().cancel().await.unwrap();
@@ -1095,6 +1201,64 @@ async fn cancel_during_the_read_reports_cancelled_and_the_session_survives() {
         // A cancel with nothing running sends nothing and breaks nothing.
         s.canceller().cancel().await.unwrap();
         assert_eq!(s.schema_graph(Some(&t.db)).await.unwrap(), expected);
+        s.close().await.unwrap();
+    }
+}
+
+/// A cancel asked for while a statement of the read runs, whose `KILL QUERY` is never sent
+/// because the statement returned first (the cancel connection opens too late), still
+/// stops the read there: the next statement does not start. The proxy keeps the first
+/// statement's answer back until the cancel is asked for, and the cancel connection back
+/// until that statement has returned.
+#[tokio::test]
+async fn cancel_requested_between_statements_stops_the_read() {
+    for t in targets().await {
+        for sql in SHOP {
+            t.run(sql).await;
+        }
+        let expected = t.graph().await;
+        let (gate, s) = gated_session(&t).await;
+        assert_eq!(s.schema_graph(Some(&t.db)).await.unwrap(), expected);
+        // What one read of the counter costs by itself (see `graph_cost`).
+        let name = "Com_stmt_execute";
+        status(&s, name).await;
+        let a = status(&s, name).await;
+        let b = status(&s, name).await;
+
+        gate.hold.store(true, Ordering::SeqCst);
+        gate.stall.store(true, Ordering::SeqCst);
+        let (s2, db) = (s.clone(), t.db.clone());
+        let read = tokio::spawn(async move { s2.schema_graph(Some(&db)).await });
+        wait_for(&gate.held, "the read never reached the server").await;
+        let canceller = s.canceller();
+        let cancel = tokio::spawn(async move { canceller.cancel().await });
+        // The cancel is recorded before its connection is opened.
+        wait_for(&gate.stalled, "the cancel never opened its connection").await;
+        gate.hold.store(false, Ordering::SeqCst);
+        let err = tokio::time::timeout(Duration::from_secs(20), read)
+            .await
+            .expect("the cancelled read never returned")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Cancelled, "{}: {err:?}", t.label);
+        // Too late for its statement: it sends nothing.
+        gate.stall.store(false, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(20), cancel)
+            .await
+            .expect("the cancel never returned")
+            .unwrap()
+            .unwrap();
+
+        // One statement of the four ran.
+        let c = status(&s, name).await;
+        assert_eq!((c - b) - (b - a), 1, "{}", t.label);
+        // And the session goes on.
+        assert_eq!(
+            s.schema_graph(Some(&t.db)).await.unwrap(),
+            expected,
+            "{}",
+            t.label
+        );
         s.close().await.unwrap();
     }
 }

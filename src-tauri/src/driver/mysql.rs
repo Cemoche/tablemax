@@ -2518,10 +2518,13 @@ impl MySession {
 // `information_schema` whose only inputs are bound parameters: the database name, compared
 // twice (plain equality, which lets the server open that database only, and `BINARY`,
 // which makes the comparison exact whatever `lower_case_table_names` and the collation of
-// the view), and a row limit. Every view of a join gets the database as a parameter of its
-// own: MariaDB fills an `information_schema` table from the constants it finds for THAT
-// table, and without one it opens every table of every database. Names come back as the
-// server stores them and are never compared after folding their case, nor put into SQL.
+// the view), and a row limit. MariaDB fills an `information_schema` table from the
+// constants its WHERE clause gives THAT table, and without one it opens every table of
+// every database of the server; a constant in the ON clause of an outer join is not one.
+// So every view a statement reads gets the database as a parameter of its own, and tables
+// and columns are read as a UNION, not as an outer join. Names come back as the server
+// stores them; they are compared without case only where the server does so itself
+// (`lower_case_table_names`), and never put into SQL.
 
 use super::graph::{
     GraphBuilder, GraphColumn, GraphLink, SchemaGraph, check_table_count, max_graph_tables,
@@ -2552,18 +2555,21 @@ const GRAPH_COUNT_SQL: &str = "SELECT /*+ MAX_EXECUTION_TIME(30000) */ \
      FROM information_schema.SCHEMATA \
      WHERE SCHEMA_NAME = ? AND BINARY SCHEMA_NAME = BINARY ? LIMIT 1";
 
-/// 2 of 4. The tables and their columns in definition order; a table none of whose
-/// columns this account sees comes as one row without a column.
+/// 2 of 4. One row for each table (no column), then one for each of its columns, in
+/// definition order. No join: MariaDB would read the columns of every database for the
+/// inner side of an outer join (see above). `COLUMNS` therefore gives the columns of views
+/// too; the reader keeps those whose table came from `TABLES`, by its exact name.
 const GRAPH_COLUMNS_SQL: &str = "SELECT /*+ MAX_EXECUTION_TIME(30000) */ \
-     CAST(t.TABLE_NAME AS CHAR), CAST(c.COLUMN_NAME AS CHAR), \
-     CAST(LEFT(c.COLUMN_TYPE, 256) AS CHAR), CAST(c.IS_NULLABLE AS CHAR) \
-     FROM information_schema.TABLES t \
-     LEFT JOIN information_schema.COLUMNS c \
-     ON c.TABLE_SCHEMA = ? AND BINARY c.TABLE_SCHEMA = BINARY ? \
-     AND c.TABLE_NAME = t.TABLE_NAME AND BINARY c.TABLE_NAME = BINARY t.TABLE_NAME \
-     WHERE t.TABLE_SCHEMA = ? AND BINARY t.TABLE_SCHEMA = BINARY ? \
-     AND t.TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED') \
-     ORDER BY BINARY t.TABLE_NAME, c.ORDINAL_POSITION LIMIT ?";
+     CAST(TABLE_NAME AS CHAR) AS t, NULL AS c, NULL AS ty, NULL AS n, 0 AS pos \
+     FROM information_schema.TABLES \
+     WHERE TABLE_SCHEMA = ? AND BINARY TABLE_SCHEMA = BINARY ? \
+     AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED') \
+     UNION ALL \
+     SELECT CAST(TABLE_NAME AS CHAR), CAST(COLUMN_NAME AS CHAR), \
+     CAST(LEFT(COLUMN_TYPE, 256) AS CHAR), CAST(IS_NULLABLE AS CHAR), ORDINAL_POSITION \
+     FROM information_schema.COLUMNS \
+     WHERE TABLE_SCHEMA = ? AND BINARY TABLE_SCHEMA = BINARY ? \
+     ORDER BY BINARY t, pos LIMIT ?";
 
 /// 3 of 4. The parts of every unique index, in index order. A part of a functional index
 /// (MySQL 8) has no column name; a prefix part names its column.
@@ -2592,13 +2598,23 @@ const GRAPH_LINKS_SQL: &str = "SELECT /*+ MAX_EXECUTION_TIME(30000) */ \
      ORDER BY BINARY k.TABLE_NAME, BINARY k.CONSTRAINT_NAME, k.ORDINAL_POSITION, \
      k.POSITION_IN_UNIQUE_CONSTRAINT LIMIT ?";
 
+/// The four statements, in the order they run (for tests that look at their plans).
+#[doc(hidden)]
+pub const GRAPH_STATEMENTS: [&str; 4] = [
+    GRAPH_COUNT_SQL,
+    GRAPH_COLUMNS_SQL,
+    GRAPH_KEYS_SQL,
+    GRAPH_LINKS_SQL,
+];
+
 /// Most rows each grouped read of a schema graph takes from the server. The table cap
 /// (`graph::max_graph_tables`) does not bound them: 2,000 tables can hold millions of
 /// columns. A schema past one of them is refused whole (`Invalid`), never cut: a cut graph
 /// would draw keys to columns it dropped. The diagram refuses the same sizes on its side.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GraphRowCaps {
-    /// Columns, plus one row for each table without a visible column.
+    /// Rows of the second statement: one for each table and one for each column of the
+    /// database, the columns of its views included (read, then left out).
     pub columns: u64,
     /// Parts of unique indexes.
     pub key_parts: u64,
@@ -2686,9 +2702,11 @@ impl MySession {
     /// One statement of a schema graph: bound parameters, rows handed to `on_row` as they
     /// arrive (never collected), under the connection lock. It counts as the session's
     /// running statement like `run_bound` does, so `cancel` sends `KILL QUERY` and no KILL
-    /// in flight outlives it; a cancel that landed reports `Cancelled` even when the
-    /// server had already answered. The session state is not re-read afterwards: these
-    /// statements are constants that cannot change it.
+    /// in flight outlives it. A cancel asked for while it ran ends the read as `Cancelled`
+    /// even when the server had already answered, or when the `KILL` was never sent (the
+    /// statement returned first): the next statement of the read does not start. The
+    /// session state is not re-read afterwards: these statements are constants that
+    /// cannot change it.
     async fn graph_rows<F>(&self, sql: &str, params: Vec<Value>, mut on_row: F) -> AppResult<()>
     where
         F: FnMut(Row) -> AppResult<()> + Send,
@@ -2722,7 +2740,8 @@ impl MySession {
         .await;
         self.canceller.running.store(false, Ordering::SeqCst);
         // Before anything else runs on the session: a KILL still on its way would hit it.
-        let was_cancelled = self.canceller.delivered(my_seq).await;
+        let was_cancelled = self.canceller.delivered(my_seq).await
+            || self.canceller.requested_seq.load(Ordering::SeqCst) == my_seq;
         match out {
             Err(e) => {
                 self.note_loss(&e);
@@ -2735,7 +2754,8 @@ impl MySession {
 
     /// `Session::schema_graph`: the four statements above, in order. The table cap is
     /// checked on the first one, before any column is read; each of the three others stops
-    /// at its row cap ([`GraphRowCaps`]) and a schema past one is refused. What the account
+    /// at its row cap ([`GraphRowCaps`]) and a schema past one is refused. A cancel asked
+    /// for during one of them stops the read there. What the account
     /// may not see is simply absent (`information_schema` filters by privilege): a database
     /// it has no right on is `NotFound`, like one that does not exist.
     async fn read_schema_graph(&self, schema: Option<&str>) -> AppResult<SchemaGraph> {
@@ -2761,17 +2781,32 @@ impl MySession {
         };
         check_table_count(&db, u64::try_from(tables).unwrap_or(0))?;
 
-        let mut b = GraphBuilder::new(db.clone(), true);
+        // A reference written in another case finds its table only where the server itself
+        // compares table names without case. Where it does not (0), `orders` and `Orders`
+        // are two tables, and a key to one that is missing must not be drawn to the other.
+        let mut b = GraphBuilder::new(db.clone(), lower_case_table_names != 0);
+        let mut tables: HashSet<String> = HashSet::new();
         let mut rows = 0u64;
         self.graph_rows(
             GRAPH_COLUMNS_SQL,
             vec![name(), name(), name(), name(), limit(caps.columns)],
             |row| {
-                type ColumnRow = (String, Option<String>, Option<String>, Option<String>);
-                let (table, column, ty, nullable): ColumnRow = graph_row(row)?;
+                // The last value only sorts the rows (a table before its columns).
+                type ColumnRow = (
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                    Value,
+                );
+                let (table, column, ty, nullable, _position): ColumnRow = graph_row(row)?;
                 rows += 1;
                 match column {
-                    Some(column) => b.column(
+                    None => {
+                        b.table(&table);
+                        tables.insert(table);
+                    }
+                    Some(column) if tables.contains(&table) => b.column(
                         &table,
                         GraphColumn {
                             name: column,
@@ -2779,7 +2814,8 @@ impl MySession {
                             nullable: nullable.as_deref() == Some("YES"),
                         },
                     ),
-                    None => b.table(&table),
+                    // A column of a view: not a table of the graph.
+                    Some(_) => {}
                 }
                 Ok(())
             },
@@ -2891,12 +2927,7 @@ mod schema_graph_tests {
     use super::*;
     use crate::safety::{StatementClass, classify, star_outside_count};
 
-    const STATEMENTS: [&str; 4] = [
-        GRAPH_COUNT_SQL,
-        GRAPH_COLUMNS_SQL,
-        GRAPH_KEYS_SQL,
-        GRAPH_LINKS_SQL,
-    ];
+    const STATEMENTS: [&str; 4] = GRAPH_STATEMENTS;
 
     fn count(sql: &str, part: &str) -> usize {
         sql.matches(part).count()
@@ -2919,8 +2950,9 @@ mod schema_graph_tests {
         }
     }
 
-    /// Every `information_schema` view a statement reads, on either side of a join, is
-    /// given the database as a parameter of its own, compared exactly as well.
+    /// Every `information_schema` view a statement reads is given the database as a
+    /// parameter of its own, compared exactly as well, where MariaDB looks for it: never in
+    /// the ON clause of an outer join (no statement has one).
     #[test]
     fn every_view_is_filtered_by_the_bound_database() {
         for (sql, views) in STATEMENTS.into_iter().zip([2, 2, 1, 2]) {
@@ -2930,10 +2962,16 @@ mod schema_graph_tests {
             assert!(plain >= views, "{sql}");
             assert_eq!(plain, exact, "{sql}");
         }
-        // Each alias of the two joins, by name.
-        for part in ["c.TABLE_SCHEMA = ?", "t.TABLE_SCHEMA = ?"] {
-            assert_eq!(count(GRAPH_COLUMNS_SQL, part), 1, "{part}");
+        for sql in STATEMENTS {
+            for outer in ["LEFT JOIN", "RIGHT JOIN", "OUTER JOIN", "NATURAL"] {
+                assert_eq!(count(sql, outer), 0, "{outer} in {sql}");
+            }
         }
+        // Tables and columns: two reads of one view each, no join at all.
+        assert_eq!(count(GRAPH_COLUMNS_SQL, "JOIN"), 0);
+        assert_eq!(count(GRAPH_COLUMNS_SQL, " WHERE TABLE_SCHEMA = ?"), 2);
+        // The one join left is an inner one, each side with its own parameter.
+        assert_eq!(count(GRAPH_LINKS_SQL, "JOIN"), 1);
         for part in ["r.CONSTRAINT_SCHEMA = ?", "k.TABLE_SCHEMA = ?"] {
             assert_eq!(count(GRAPH_LINKS_SQL, part), 1, "{part}");
         }
@@ -2958,7 +2996,7 @@ mod schema_graph_tests {
         }
         // The count stops at its own limit too, inside the statement.
         assert!(GRAPH_COUNT_SQL.contains("LIMIT ?) AS counted"));
-        let read = format!("LEFT(c.COLUMN_TYPE, {})", GRAPH_TYPE_CHARS + 1);
+        let read = format!("LEFT(COLUMN_TYPE, {})", GRAPH_TYPE_CHARS + 1);
         assert!(GRAPH_COLUMNS_SQL.contains(&read));
     }
 
