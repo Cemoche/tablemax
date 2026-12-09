@@ -355,10 +355,10 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
           label={S.tabMenu.label}
           anchor={menu.anchor}
           items={menuItems(menu.tabId)}
-          onClose={(reason) => {
+          onClose={(reason, pressed) => {
             const tabId = menu.tabId;
             setMenu(null);
-            restoreFocusOnClose(reason, () => tabButton(tabId)?.focus());
+            restoreFocusOnClose(reason, () => tabButton(tabId)?.focus(), pressed);
           }}
         />
       )}

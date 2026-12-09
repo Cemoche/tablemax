@@ -2,6 +2,10 @@
 const truncatedNote = (rows: number, truncated: boolean) =>
   truncated ? ` (truncated to first ${rows.toLocaleString("en-US")})` : "";
 
+/** A set of a several-set statement cut by the statement's row limit (#36). */
+const cutNote = (cutAt: number | null) =>
+  cutAt === null ? "" : ` (cut: ${cutAt.toLocaleString("en-US")} rows at most per statement)`;
+
 /** Longest table name a question prints; the rest is cut (a name is data, of any length). */
 const NAME_MAX = 60;
 /** Direction controls, which a name must not smuggle into a sentence (they reorder what follows). */
@@ -450,9 +454,33 @@ export const strings = {
     resultTab: (n: number) => `Result ${n}`,
     resultHeader: (rows: number, ms: number, truncated = false) =>
       `${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"}${truncatedNote(rows, truncated)} · ${ms} ms`,
+    /**
+     * The header of one result set of a statement that sent several (a MySQL CALL, #36), or of
+     * a set it sent before it failed. `dropped`: the statement's sets past the limit, not kept;
+     * `cutAt`: the statement's row limit when this set was cut by it. The time is the statement's.
+     */
+    setHeader: (
+      set: number,
+      sets: number,
+      dropped: number,
+      rows: number,
+      ms: number,
+      cutAt: number | null,
+      beforeError: boolean,
+    ) =>
+      `Set ${set} of ${sets}${dropped > 0 ? ` (${dropped.toLocaleString("en-US")} more not kept)` : ""}${beforeError ? ", sent before the error" : ""} · ${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"}${cutNote(cutAt)} · ${ms} ms`,
     noData: "No rows: this run returned no result set (see Message)",
     statementRows: (stmt: number, rows: number, ms: number, truncated = false) =>
       `Statement ${stmt}: ${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"} returned${truncatedNote(rows, truncated)} (${ms} ms)`,
+    /** Message: a statement that sent several result sets (#36); `cutAt` as in `setHeader`, when any set was cut. */
+    statementSets: (stmt: number, sets: number, rows: number, ms: number, cutAt: number | null) =>
+      `Statement ${stmt}: ${sets.toLocaleString("en-US")} result sets, ${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"} returned${cutNote(cutAt)} (${ms} ms)`,
+    /** Message: the result sets read past the limit of sets per statement and not kept (#36). */
+    setsDropped: (stmt: number, dropped: number, kept: number) =>
+      `Statement ${stmt}: ${dropped.toLocaleString("en-US")} more result ${dropped === 1 ? "set was" : "sets were"} read and not kept (${kept.toLocaleString("en-US")} at most per statement)`,
+    /** Message: what a statement sent before it failed, shown in Data (#36); its error follows. */
+    receivedBeforeError: (stmt: number, sets: number, rows: number) =>
+      `Statement ${stmt}: ${sets.toLocaleString("en-US")} result ${sets === 1 ? "set" : "sets"} (${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"}) received before the error, shown in Data`,
     rowsAffected: (stmt: number, rows: number, ms: number) =>
       `Statement ${stmt}: ${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"} affected (${ms} ms)`,
     done: (stmt: number, ms: number) => `Statement ${stmt}: done (${ms} ms)`,
@@ -1589,6 +1617,85 @@ export const strings = {
     /** The list of notes under a widget (rows cut, columns not found…). */
     notes: "Notes",
   },
+  /** The widget editor dialog (features/boards/WidgetEditor). */
+  widgetEditor: {
+    titleLabel: "Title",
+    typeLabel: "Type",
+    kind: { value: "Value", table: "Table", bar: "Bar", line: "Line" },
+    queryLabel: "Query",
+    /** Read after the Query field's name. */
+    queryHint: "One read statement (SELECT, WITH, SHOW, EXPLAIN…). The database checks it when you run or save.",
+    refreshLabel: "Refresh",
+    refreshOff: "Off",
+    /** A refresh rate: "5 s", "1 min", "30 min". */
+    refreshEvery: (secs: number) => (secs % 60 === 0 ? `${secs / 60} min` : `${secs} s`),
+    run: "Run",
+    /** The Run button's tooltip. */
+    runHint: "Run the query and preview the widget",
+    running: "Running…",
+    save: "Save",
+    saving: "Saving…",
+    cancel: "Cancel",
+    /** Save's tooltip once the widget is saved and nothing changed since. */
+    saved: "Saved",
+    previewLabel: "Preview",
+    previewEmpty: "Run the query to preview the widget.",
+    /** The preview shows the result of a text that was edited since. */
+    previewStale: "The query changed since this preview.",
+    columnsLabel: "Columns",
+    labelColumn: "Label column",
+    valueColumn: "Value column",
+    valueColumns: "Value columns",
+    automatic: "Automatic",
+    /** Under "Value columns": the limit, and what no choice means. */
+    valueColumnsHint: (max: number) => `Tick up to ${max}. With none ticked, the numeric columns are drawn.`,
+    /** A chosen column the last result does not have. */
+    notInResult: (name: string) => `${name} (not in the result)`,
+    /** No result yet: only the columns already chosen are listed. */
+    columnsHint: "Run the query to list its columns.",
+    /** What the widget does with a chosen column the query stops returning (WidgetBody does it). */
+    missingHint:
+      "If the query stops returning a chosen column, the widget names it in a note: a missing value column is left out, a missing label column falls back to the automatic one.",
+    columnsCut: (shown: number) => `Showing the first ${shown.toLocaleString("en-US")} columns.`,
+    xAxisLabel: "X axis",
+    xAxisColumn: "Column",
+    xAxisRefreshTime: "Time of refresh",
+    xAxisRefreshTimeHint: "Each refresh adds the first row of the result as one point.",
+    // ---- Problems, each with its limit (the numbers of board-limits.json) ----
+    titleEmpty: "Give the widget a title.",
+    titleTooLong: (chars: number, max: number) =>
+      `The title is ${chars.toLocaleString("en-US")} characters long; the limit is ${max.toLocaleString("en-US")}.`,
+    titleControl: "The title holds a control character (a tab or a line break, for example).",
+    /** Not an error: the backend takes these characters. `shown` has each of them replaced by a mark. */
+    titleInvisible: (shown: string) => `This title holds invisible or direction-changing characters. As written: ${shown}`,
+    sqlEmpty: "Write the widget's query.",
+    sqlTooLong: (bytes: number, max: number) =>
+      `The query is ${bytes.toLocaleString("en-US")} bytes long; the limit is ${max.toLocaleString("en-US")} bytes.`,
+    /** A paste or an edit that would have taken the text over the limit: nothing was inserted. */
+    sqlNotInserted: (max: number) =>
+      `That text was not inserted: a widget query holds at most ${max.toLocaleString("en-US")} bytes.`,
+    /** A stored query too long to open in the editor. */
+    sqlTooLongToEdit: (bytes: number, max: number) =>
+      `This query is ${bytes.toLocaleString("en-US")} bytes long, over the limit of ${max.toLocaleString("en-US")} bytes: it cannot be edited here.`,
+    sqlClear: "Clear the query",
+    refreshNotAChoice: (min: string, max: string) => `Pick Off or one of the listed rates, from ${min} to ${max}.`,
+    tooManyValueColumns: (max: number) => `A widget draws at most ${max} value columns.`,
+    columnNameTooLong: (max: number) => `A chosen column has a name longer than ${max} characters.`,
+    tooManyWidgets: (max: number) => `A board holds at most ${max} widgets.`,
+    /** The backend refused the preview (not a read statement, for example): nothing ran. */
+    previewRefused: (message: string) => `The preview was refused: ${message}`,
+    previewFailed: (message: string) => `The preview failed: ${message}`,
+    saveFailed: (message: string) => `The widget was not saved: ${message}`,
+    discardTitle: "Discard changes?",
+    discardBody: "Your changes to this widget will be lost.",
+    discardConfirm: "Discard",
+    discardCancel: "Keep Editing",
+    /** Cancel or Escape while the save has not answered yet. */
+    leaveSavingTitle: "Still saving",
+    leaveSavingBody: "The save has not answered yet. If you close now and it fails, your changes to this widget are lost.",
+    leaveSavingConfirm: "Close Anyway",
+    leaveSavingCancel: "Keep Waiting",
+  },
   /** Errors the metrics board runner makes itself (features/boards/useBoardRunner). */
   boardRunner: {
     /** A query, or the opening of the session, that got no answer before the runner's deadline. */
@@ -1647,11 +1754,92 @@ export const strings = {
     unreadable: "This board could not be read.",
     loadFailed: (message: string) => `Could not load the board: ${message}`,
     saveFailed: (message: string) => `Could not save the board: ${message}`,
+    /** `board_save` got no answer in time (the change is given up). */
+    saveNoAnswer: (seconds: number) => `the board store did not answer within ${seconds} s`,
+    /** A save nobody waits for any more (its tab was closed or left): error kind `cancelled`. */
+    saveCancelled: "save cancelled",
     noWidgets: "This board has no widgets yet.",
     choose: "Select a board in the list.",
     /** A board tab on a connection without metrics boards (restored from another version or connection kind). */
     unavailable: "Metrics boards are not available on this connection.",
     closeTab: "Close tab",
+    /** The live board (features/boards/BoardTab): its bar, its banners. */
+    toolbar: "Board actions",
+    refreshAll: "Refresh All",
+    pause: "Pause",
+    resume: "Resume",
+    /** The layout lock: no handles, no gestures (the widgets keep refreshing). */
+    lock: "Lock layout",
+    unlock: "Unlock layout",
+    lockHint: "Lock the layout: widgets can no longer be moved or resized",
+    unlockHint: "Unlock the layout",
+    /** The board's state, next to its name. */
+    paused: "Paused",
+    /**
+     * How many widgets show a failure or a refusal, said once for the board (its frames
+     * carry their own message as plain text); "" when none.
+     */
+    problems: (failed: number, refused: number) => {
+      const widgets = (n: number) => (n === 1 ? "1 widget" : `${n.toLocaleString("en-US")} widgets`);
+      if (failed > 0 && refused > 0) return `${widgets(failed)} failed, ${refused.toLocaleString("en-US")} refused`;
+      if (failed > 0) return `${widgets(failed)} failed`;
+      return refused > 0 ? `${widgets(refused)} refused` : "";
+    },
+    /** A widget's refresh rate, in the confirmation of "confirm all queries". */
+    rateOff: "refresh off",
+    rateSeconds: (n: number) => `every ${n} s`,
+    rateMinutes: (n: number) => `every ${n} min`,
+    /** Which widget runs a query to confirm, and how often: "Orders today (every 5 s)". */
+    confirmWidget: (title: string, rate: string) => `${title} (${rate})`,
+    confirmWidgetSeparator: ", ",
+    /** Why Refresh, Refresh All or Pause cannot act now (their tooltip). */
+    off: {
+      notStarted: "The board is not started",
+      paused: "The board is paused",
+      connectionLost: "The connection was lost",
+      confirm: "The board waits for your confirmation",
+      refused: "Edit the query to run it again",
+      noWidgets: "This board has no widgets",
+    },
+    connectionLost: "Connection lost. The widgets are paused.",
+    retryConnection: "Retry",
+    /** Safe mode "confirm all queries": nothing runs before Start and its confirmation. */
+    confirmAll: "This connection confirms every query.",
+    confirmCount: (n: number) =>
+      n === 1 ? "1 query waits for your confirmation." : `${n.toLocaleString("en-US")} queries wait for your confirmation.`,
+    start: "Start",
+    /** The scrolling area of the widgets. */
+    widgetsLabel: "Widgets",
+    /** One widget's frame (features/boards/WidgetFrame). */
+    frame: {
+      /** A widget saved without a title. */
+      untitled: "Untitled widget",
+      actions: "Widget actions",
+      refresh: "Refresh",
+      refreshing: "Refreshing…",
+      loading: "Loading…",
+      /** The age of the value shown: "Updated just now", "Updated 12 s ago", "Updated 5 min ago". */
+      updatedNow: "Updated just now",
+      updatedSeconds: (n: number) => `Updated ${n} s ago`,
+      updatedMinutes: (n: number) => `Updated ${n} min ago`,
+      updatedHours: (n: number) => `Updated ${n} h ago`,
+      updatedDays: (n: number) => `Updated ${n} d ago`,
+      /** The tooltip of that line: how long the query took. */
+      took: (ms: number) => `Query took ${ms.toLocaleString("en-US")} ms`,
+      /** The value shown is older than the last try (which failed, was refused or waits). */
+      stale: "Stale",
+      staleSeparator: " · ",
+      failed: "Query failed:",
+      retry: "Retry",
+      /** That button's name (a board has one per failed widget, and its own Retry). */
+      retryWidget: (title: string) => `Retry ${title}`,
+      /** The backend refused the query (not a read): its reason follows. */
+      refused: "Query refused:",
+      refusedHint: "Edit the query to run it again.",
+      needsConfirm: "Waiting for confirmation",
+      /** The end of an error message cut to a bounded length. */
+      ellipsis: "…",
+    },
   },
   /** The Process List dialog (server sessions; plan process-list-01). */
   processes: {
@@ -1815,7 +2003,7 @@ export const strings = {
       rolesHidden: "Role memberships are not shown: this connection's account may not read them.",
       routinesHidden: "Privileges on routines are not shown: this connection's account may not read them.",
       globalPrivilegesHidden:
-        "Global privileges are not shown for this account: the server does not list them for a role (MariaDB). It may hold some.",
+        "Global privileges are not shown: the server does not list those of a MariaDB role, so this role may hold more than what appears here.",
     },
     limitationOther: (key: string) => `Part of this information could not be read (${key}).`,
     detail: "Account details",

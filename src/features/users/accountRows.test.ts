@@ -108,6 +108,9 @@ test("an attribute key is never looked up in inherited properties: __proto__, co
   expect(kindLabel("user")).toBe(S.kind.user);
   expect(kindLabel("role")).toBe(S.kind.role);
   expect(limitationNote("ownAccountOnly")).toBe(S.limitation.ownAccountOnly);
+  // The one that is not about the connection's rights: a gap of the server's catalogs.
+  expect(limitationNote("globalPrivilegesHidden")).toBe(S.limitation.globalPrivilegesHidden);
+  expect(S.limitation.globalPrivilegesHidden).toMatch(/Global privileges are not shown/);
   // A key made of hidden characters, or an empty one, is still a visible row.
   expect(attributeRows([{ key: "a\u202Eb", value: "1\u200B" }])[0]).toEqual({ label: "a\\xe2\\x80\\xaeb", value: "1\\xe2\\x80\\x8b" });
   expect(attributeRows([{ key: "", value: "1" }])[0].label).toBe(S.none);

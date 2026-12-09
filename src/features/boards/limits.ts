@@ -18,6 +18,8 @@ export const MAX_SQL_BYTES: number = limits.maxSqlBytes;
 /** Board name and widget title, in characters. */
 export const MAX_NAME_CHARS: number = limits.maxNameChars;
 export const MAX_VALUE_COLUMNS: number = limits.maxValueColumns;
+/** A label or value column name, in characters. */
+export const MAX_COLUMN_CHARS: number = limits.maxColumnChars;
 /** Rows a widget query returns at most (the backend cuts the rest). */
 export const MAX_WIDGET_ROWS: number = limits.maxWidgetRows;
 /** Bars a bar chart draws at most (interface only). */
