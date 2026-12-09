@@ -54,6 +54,7 @@ import type {
   Settings,
   RowCount,
   SafeMode,
+  SavedFile,
   SchemaGraph,
   SshAuth,
   SslMode,
@@ -470,6 +471,13 @@ test("SchemaGraph (schema_graph)", () => {
   const note = g.notes[0];
   expect(note.kind).toBe("columnsUnreadable");
   expect(note).toEqual({ kind: "columnsUnreadable", table: "vt", message: "no such module: m" });
+});
+
+// transfer/image.rs saved_file_serde_shape (diagram_export_save).
+test("SavedFile (diagram_export_save)", () => {
+  const saved: SavedFile = JSON.parse('{"fileName":"shop-diagram.png","bytes":1234}');
+  expect(Object.keys(saved)).toEqual(["fileName", "bytes"]);
+  expect(saved).toEqual({ fileName: "shop-diagram.png", bytes: 1234 });
 });
 
 // driver/mod.rs DriverKind::SqlServer and Dialect::SqlServer (both "sqlServer" on the wire),

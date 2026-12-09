@@ -636,6 +636,33 @@ pub async fn schema_graph(
     state.schema_graph(&session_id, schema.as_deref()).await
 }
 
+/// Saves a diagram image the webview rendered (PNG or SVG bytes) to a file chosen in the
+/// native save dialog, which this command opens over the calling window: the webview
+/// sends the bytes as the raw body and, in headers, the format (`x-tablemax-format`:
+/// `png` | `svg`) and a suggested name (`x-tablemax-name`, percent-encoded), never a path.
+/// The image is checked before the dialog opens (`transfer::image::check_image`); `None`
+/// when the dialog is cancelled; one dialog at a time per window. `Invalid` while
+/// `TABLEMAX_EXPERIMENTAL` does not name `diagrams`.
+#[tauri::command]
+pub async fn diagram_export_save(
+    window: tauri::Window,
+    request: tauri::ipc::Request<'_>,
+) -> AppResult<Option<crate::transfer::image::SavedFile>> {
+    use crate::transfer::{dialog, image};
+    ensure_diagrams_enabled(crate::flags::experimental("diagrams"))?;
+    let bytes = image::raw_body(request.body())?;
+    let (format, name) = image::parse_headers(request.headers())?;
+    // Before the body is copied: a call while this window's dialog is open, or a body out
+    // of bounds, costs nothing. `save_image` then checks the content, once.
+    let open = image::SAVE_DIALOGS.open(window.label())?;
+    image::check_size(bytes)?;
+    let pick = move |kind, stem: String| async move {
+        let _open = open;
+        dialog::pick_save_over(&window, &stem, kind).await
+    };
+    image::save_image(format, &name, bytes.to_vec(), pick).await
+}
+
 fn settings_path(app: &AppHandle) -> AppResult<PathBuf> {
     let dir = app
         .path()
@@ -1077,6 +1104,33 @@ pub fn apply_window_zoom(window: &tauri::WebviewWindow, settings: &Settings) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The webview chooses the bytes, never the place: the command takes the calling
+    /// window (Tauri resolves it, a page cannot name another) and the raw request, no
+    /// path and no other argument; it is behind the diagrams flag and opens its dialog
+    /// over that window, one at a time.
+    #[test]
+    fn diagram_export_save_takes_no_path() {
+        let source = include_str!("commands.rs");
+        let from = source
+            .find("pub async fn diagram_export_save(")
+            .expect("diagram_export_save");
+        let command = &source[from..from + source[from..].find("\n}\n").unwrap()];
+        let params = &command[command.find('(').unwrap() + 1..command.find(") ->").unwrap()];
+        let params: Vec<&str> = params.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
+        assert_eq!(params, ["window: tauri::Window", "request: tauri::ipc::Request<'_>"]);
+        for call in [
+            "ensure_diagrams_enabled(crate::flags::experimental(\"diagrams\"))?",
+            "image::SAVE_DIALOGS.open(window.label())?",
+            "dialog::pick_save_over(&window, &stem, kind)",
+        ] {
+            assert!(command.contains(call), "diagram_export_save must call {call}");
+        }
+        // The slot is taken and the size checked before the body is copied.
+        let at = |what: &str| command.find(what).unwrap_or_else(|| panic!("{what}"));
+        assert!(at("SAVE_DIALOGS.open(") < at("check_size(bytes)?"));
+        assert!(at("check_size(bytes)?") < at("bytes.to_vec()"));
+    }
 
     #[test]
     fn schema_graph_needs_the_diagrams_flag() {
