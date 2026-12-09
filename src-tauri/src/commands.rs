@@ -19,7 +19,7 @@ use crate::driver::mongo::bson_value::DocFormat;
 use crate::driver::mongo::query::{DocumentPage, DocumentQuery};
 use crate::driver::processes::{KillAction, KillOutcome, KillStatement, KillTarget, ProcessList};
 use crate::driver::query::{Filter, FilterCombine, TablePage, WherePreview};
-use crate::driver::{DbObject, ObjectRef, PageRequest, ResultSet, RowCount};
+use crate::driver::{DbObject, ObjectRef, PageRequest, RowCount};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::history::HistoryEntry;
 use crate::import::{ImportPreview, ImportResult};
