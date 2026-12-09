@@ -52,18 +52,15 @@ impl Drop for Cleanup {
     }
 }
 
-/// What keeps an engine's schema alive until the end of the test.
-enum Keep {
-    Server(#[allow(dead_code)] Cleanup),
-    File(#[allow(dead_code)] tempfile::TempDir),
-}
-
 /// One engine under test, with a schema of its own that its session reads by default.
 struct Engine {
     label: String,
     session: Arc<dyn Session>,
     schema: String,
-    _keep: Keep,
+    /// Drops the server schema at the end.
+    _cleanup: Option<Cleanup>,
+    /// Holds the SQLite file.
+    _dir: Option<tempfile::TempDir>,
 }
 
 impl Engine {
@@ -106,7 +103,8 @@ async fn postgres(url: &str) -> Engine {
         label: format!("PostgreSQL {}", session.server_version()),
         session,
         schema: schema.clone(),
-        _keep: Keep::Server(cleanup),
+        _cleanup: Some(cleanup),
+        _dir: None,
     };
     e.run(&format!("CREATE SCHEMA \"{schema}\"")).await;
     e.run(&format!("SET search_path TO \"{schema}\"")).await;
@@ -125,7 +123,8 @@ async fn mysql(url: &str, kind: DriverKind) -> Engine {
         label: session.server_version(),
         session,
         schema: schema.clone(),
-        _keep: Keep::Server(cleanup),
+        _cleanup: Some(cleanup),
+        _dir: None,
     };
     e.run(&format!("CREATE DATABASE `{schema}`")).await;
     e.run(&format!("USE `{schema}`")).await;
@@ -140,7 +139,8 @@ async fn sqlite() -> Engine {
         label: "SQLite".into(),
         session: connect_sqlite(&path).await.unwrap(),
         schema: "main".into(),
-        _keep: Keep::File(dir),
+        _cleanup: None,
+        _dir: Some(dir),
     }
 }
 
