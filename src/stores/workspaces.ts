@@ -4,6 +4,7 @@ import { toAppError } from "../lib/errors";
 import { MAX_NAME_CHARS } from "../features/boards/limits";
 import { strings } from "../lib/strings";
 import type {
+  AppFlags,
   Capabilities,
   ConnectionConfig,
   Dialect,
@@ -16,6 +17,9 @@ import type {
 import { useBoardRuns } from "./boardRuns";
 import { useChrome } from "./chrome";
 import { useConnections } from "./connections";
+import { useConsoleRuns } from "./consoleRuns";
+import { useDiagramGraphs } from "./diagramGraphs";
+import { useFlags } from "./flags";
 import { type GridView, type TrailEntry, useGridViews } from "./gridViews";
 import { usePendingChanges } from "./pendingChanges";
 import { useQueryRuns } from "./queryRuns";
@@ -69,6 +73,17 @@ export type Tab =
       boardId: string | null;
       /** The tab's pane in a split workspace: absent = the first pane (see `SplitLayout`). */
       pane?: 1;
+    }
+  | {
+      id: string;
+      /** The ER diagram of one schema (one tab per workspace and schema, `openDiagramTab`). */
+      kind: "diagram";
+      /** `strings.diagram.tab.title(schema)` until the user renames the tab. */
+      title: string;
+      /** The schema drawn; it never changes (another schema is another tab). */
+      schema: string;
+      /** The tab's pane in a split workspace: absent = the first pane (see `SplitLayout`). */
+      pane?: 1;
     };
 
 /** A pane of a split workspace: 0 is the left (or top) one, 1 the right (or bottom) one. */
@@ -84,7 +99,7 @@ export type SplitDirection = "right" | "down";
  * it; `otherActiveTabId` is the active tab of the other pane. Invariants: no tab has
  * `pane: 1` without a split; each pane's active tab is one of its tabs, and a pane with tabs
  * has one; at most one preview tab per pane; a pane emptied by closing or moving its last
- * tab ends the split (only `splitPane` without a SQL editor leaves an empty pane).
+ * tab ends the split (only `splitPane` without query tabs, `queryTabKind`, leaves an empty pane).
  */
 export interface SplitLayout {
   direction: SplitDirection;
@@ -226,13 +241,19 @@ interface WorkspacesState {
    * `strings.boards.tabTitle` for none). No-op for another tab.
    */
   setBoardTabBoard: (wsId: string, tabId: string, boardId: string | null, title: string) => void;
+  /**
+   * Shows the ER diagram tab of `schema` (one per workspace and schema), wherever it is, else
+   * opens one in the focused pane; returns its id ("" for an unknown workspace). The callers
+   * offer it only where the connection draws diagrams (`Capabilities.diagrams`).
+   */
+  openDiagramTab: (wsId: string, schema: string) => string;
   /** The query tab opened by the user that must take the focus once its editor mounts (#39). */
   focusTabId: string | null;
   clearFocusTab: () => void;
   /**
    * PostgreSQL only: switches the workspace's database, closes its table tabs (they
    * would otherwise query the new database under the old title; query tabs stay, they
-   * keep their own SQL sessions), then reloads its schemas and resets the current
+   * keep their own SQL sessions) and its diagram tabs (`shownOfDatabase`), then reloads its schemas and resets the current
    * schema. Rejects with the workspace unchanged when the switch itself fails. Once the
    * switch succeeded the store follows the backend: a schemas failure leaves no schemas
    * and sets the workspace's notice (it resolves). Rejects with `invalid` and calls nothing
@@ -477,9 +498,37 @@ export function capabilitiesOf(w: Pick<Workspace, "capabilities" | "dialect" | "
   return w.kind === "redis" ? keyValueCapabilities : documentCapabilities;
 }
 
-/** Whether the workspace opens query tabs: a SQL editor, or a command console (keys). */
+/**
+ * Whether a connection with capabilities `c` has query tabs at all: a SQL editor, or a
+ * command console (keys). Capabilities only: what the interface offers is `queryTabKind`,
+ * which also wants the experimental flag of the console.
+ */
 export function canOpenQueryTab(c: Capabilities): boolean {
   return c.sqlEditor || c.keyValue;
+}
+
+/**
+ * What a query tab of `w` is, and so whether the interface offers one: the SQL editor
+ * ("sql"), the command console of a key-value workspace ("console"), or nothing (null).
+ * THE gate of every entry point (Mod+T, Mod+E, the palette, the tab menu, the sidebar
+ * footer, the toolbar, a new split pane, the empty pane's hint) and of what a query tab
+ * renders. The console needs the experimental `redis` flag as well as the capability: a
+ * restored Redis workspace is key-value by its driver before it ever connects
+ * (`capabilitiesOf`), flag or not, and must show nothing of the console without it.
+ * Components use `useQueryTabKind`, which follows the flag once the backend told it.
+ */
+export function queryTabKind(
+  w: Pick<Workspace, "capabilities" | "dialect" | "kind">,
+  flags: Pick<AppFlags, "redis"> = useFlags.getState(),
+): "sql" | "console" | null {
+  const c = capabilitiesOf(w);
+  if (c.sqlEditor) return "sql";
+  return c.keyValue && flags.redis ? "console" : null;
+}
+
+/** `queryTabKind` for a component: re-renders when the flags arrive. */
+export function useQueryTabKind(w: Pick<Workspace, "capabilities" | "dialect" | "kind">): "sql" | "console" | null {
+  return useFlags((flags) => queryTabKind(w, flags));
 }
 
 /**
@@ -728,6 +777,18 @@ function moveToOtherPane(w0: Workspace, tabId: string): Workspace {
 
 const sameObject = (a: ObjectRef, b: ObjectRef) => a.schema === b.schema && a.name === b.name;
 
+/**
+ * Does the tab show objects of the workspace's database under their names alone? Such a tab
+ * closes when the workspace moves to another database (a switch, a reconnect on the default
+ * one): it would show that database's objects under the old title.
+ */
+function shownOfDatabase(t: Tab): boolean {
+  if (t.kind === "table") return true;
+  // ER diagrams: the schema of the same name in another database is another schema.
+  if (t.kind === "diagram") return true;
+  return false;
+}
+
 /** At most this many back / forward steps are kept per workspace. */
 const NAV_MAX = 100;
 
@@ -915,6 +976,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       usePendingChanges.getState().drop(t.id);
       // A board tab: its query in flight is cancelled and its runner ends (boardRuns).
       useBoardRuns.getState().drop(t.id);
+      // ER diagrams: the graph a diagram tab read goes with it.
+      useDiagramGraphs.getState().drop(t.id);
     }
     set((s) => {
       const idx = s.workspaces.findIndex((w) => w.id === id);
@@ -945,6 +1008,9 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     useChrome.getState().forget(tabId);
     // A board tab: the only thing that ends its runner and closes its session (boardRuns).
     useBoardRuns.getState().drop(tabId);
+    // ER diagrams: the graph a diagram tab read goes with it (a database switch and a
+    // reconnect on another database close diagram tabs through here too).
+    useDiagramGraphs.getState().drop(tabId);
     update(wsId, (w) => withoutTab(w, tabId));
   };
 
@@ -1035,7 +1101,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       // the old titles. Query tabs stay (they open their own session).
       const stale = get().workspaces.find((w) => w.id === newId)?.tabs ?? [];
       for (const t of stale) {
-        if (t.kind === "table") get().closeTab(newId, t.id);
+        if (shownOfDatabase(t)) get().closeTab(newId, t.id);
       }
     }
   };
@@ -1194,7 +1260,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
         const db = info.database ?? database;
         const stale = get().workspaces.find((w) => w.id === wsId)?.tabs ?? [];
         for (const t of stale) {
-          if (t.kind === "table") get().closeTab(wsId, t.id);
+          if (shownOfDatabase(t)) get().closeTab(wsId, t.id);
         }
         // Database, schemas and schema change together (#40): the sidebar never lists the
         // old schema on the new database. The switch itself went through even when the
@@ -1265,6 +1331,26 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
         if (t?.kind !== "board" || (t.boardId === boardId && t.title === name)) return w;
         return { ...w, tabs: w.tabs.map((x) => (x === t ? { ...t, boardId, title: name } : x)) };
       });
+    },
+
+    openDiagramTab: (wsId, schema) => {
+      const w = get().workspaces.find((x) => x.id === wsId);
+      if (!w) return "";
+      const isIt = (t: Tab) => t.kind === "diagram" && t.schema === schema;
+      const tabId = w.tabs.find(isIt)?.id ?? crypto.randomUUID();
+      update(wsId, (x) => {
+        const open = x.tabs.find(isIt);
+        if (open) return show(x, open.id);
+        const tab: Tab = {
+          id: tabId,
+          kind: "diagram",
+          title: strings.diagram.tab.title(schema),
+          schema,
+          ...inPane(focusedPane(x)),
+        };
+        return visit({ ...x, tabs: [...x.tabs, tab] }, tab.id);
+      });
+      return tabId;
     },
 
     focusTabId: null,
@@ -1378,7 +1464,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
         activeTabId: null,
         split: { direction, ratio: SPLIT_RATIO_DEFAULT, focused: 1, otherActiveTabId: x.activeTabId },
       }));
-      if (capabilitiesOf(w).sqlEditor) get().openQueryTab(wsId);
+      if (queryTabKind(w) !== null) get().openQueryTab(wsId);
     },
 
     closeSplit: (wsId) => {
@@ -1460,10 +1546,13 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
         return;
       }
       const runs = useQueryRuns.getState().runs;
+      // A console (key-value workspace) is a query tab too: its batch is running work.
+      const consoles = useConsoleRuns.getState().tabs;
+      const isRunning = (tabId: string) => runs[tabId]?.running === true || consoles[tabId]?.running === true;
       const queries = w.tabs.filter((t) => t.kind === "query");
-      const running = queries.filter((t) => runs[t.id]?.running).length;
+      const running = queries.filter((t) => isRunning(t.id)).length;
       // A run whose session is still opening has none yet, and loses it all the same.
-      const sessions = queries.filter((t) => (t.kind === "query" && t.sqlSessionId) || runs[t.id]?.running).length;
+      const sessions = queries.filter((t) => (t.kind === "query" && t.sqlSessionId) || isRunning(t.id)).length;
       if (sessions > 0) {
         set({ reconnectAsk: { wsId, running, sessions } });
         return;

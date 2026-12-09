@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod cancel;
 pub mod catalog;
+pub mod clickhouse;
 pub mod ddl;
 pub mod dml;
 pub mod graph;
@@ -47,6 +48,7 @@ pub enum DriverKind {
     MariaDb,
     Sqlite,
     SqlServer,
+    ClickHouse,
     MongoDb,
     Redis,
 }
@@ -61,13 +63,17 @@ pub enum Dialect {
 }
 
 impl DriverKind {
-    /// The SQL dialect of the driver; `None` for a document or key-value database.
+    /// The SQL dialect of the driver; `None` for a document or key-value database, and
+    /// for ClickHouse until its dialect exists.
     pub fn dialect(self) -> Option<Dialect> {
         match self {
             DriverKind::Postgres => Some(Dialect::Postgres),
             DriverKind::MySql | DriverKind::MariaDb => Some(Dialect::MySql),
             DriverKind::SqlServer => Some(Dialect::SqlServer),
             DriverKind::Sqlite => Some(Dialect::Sqlite),
+            // Until Task 3 of the ClickHouse plan adds `Dialect::ClickHouse`: no dialect,
+            // so no session and nothing for safe mode to read as another engine's SQL.
+            DriverKind::ClickHouse => None,
             DriverKind::MongoDb | DriverKind::Redis => None,
         }
     }
@@ -395,6 +401,62 @@ pub trait Session: SessionBase {
     async fn stream_rows(&self, _stmt: &Statement, _out: RowSender) -> AppResult<u64> {
         Err(not_supported())
     }
+    /// The structure of a table as it is in the database now, with what the engine's
+    /// generator needs beyond it (`ddl::DialectContext`): read on this connection for each
+    /// structure preview and commit, never from a cache. A read only: it changes nothing,
+    /// and `canceller()` interrupts it (`Cancelled`). `NotFound` when the table is gone.
+    /// The context is of this session's dialect, and holds the session settings the plan is
+    /// written for (MySQL / MariaDB: the sql_mode, never a fallback when it is unknown).
+    /// `Invalid` ([`ddl::not_available`]) where the driver does not edit structure (the
+    /// default).
+    async fn ddl_context(&self, _obj: &ObjectRef) -> AppResult<ddl::DdlContext> {
+        Err(ddl::not_available())
+    }
+    /// Runs `plan.statements`, written by `ddl::plan` from `ctx` (this session's own
+    /// `ddl_context` of the same commit), exactly as written and in order. Those statements
+    /// are what the user approved: the driver adds only what frames them and is not in the
+    /// list (`BEGIN`, the lock wait bound of `ddl::ddl_lock_timeout_secs`, `COMMIT` /
+    /// `ROLLBACK`, SQLite's `foreign_keys` around a rebuild). Nothing else runs on the
+    /// session meanwhile. The driver's obligations:
+    ///
+    /// - **All or nothing** where `plan.transactional`: one transaction, rolled back at the
+    ///   first statement the server refuses.
+    /// - **A refused statement is an outcome, not an error**: `Ok` with `applied: false`,
+    ///   `failed_index`, the server's error and `committed` = the statements that stayed
+    ///   applied. Never `Err(Query)` once a statement was sent: the interface would read it
+    ///   as a commit that changed nothing.
+    /// - **`Err` only for what stops the commit or leaves its outcome open**: `Cancelled`
+    ///   (through `canceller()`) when everything was rolled back or nothing had started;
+    ///   `ConnectionLost` or `Connection` when the statements may or may not have been
+    ///   applied (the manager reports that as unknown, never as a failure); a refusal of the
+    ///   checks below (`Invalid`), before any statement.
+    /// - **A late cancel never hides a change**: once something has been committed (the
+    ///   `COMMIT` went through, or a non-transactional statement completed), the result is
+    ///   the applied outcome, never `Cancelled`.
+    /// - **The session must still be the one the plan was written for.** `ctx` is there for
+    ///   that: where the SQL text depends on session state, read that state again under the
+    ///   lock that runs the statements and refuse (`Invalid`, nothing sent) when it differs
+    ///   from `ctx` or is unknown. MySQL / MariaDB (`ddl::mysql::MyContext`): the sql_mode
+    ///   (`NO_BACKSLASH_ESCAPES` decides how the literals of the `ALTER` were escaped: a
+    ///   mismatch lets a literal end early inside the one statement, which no
+    ///   single-statement guard can see), never a fallback for unknown modes, MariaDB's
+    ///   `MSSQL` mode refused, and the `ALTER` passed through the driver's own statement
+    ///   guard (`refusal()`: client character set, dollar quotes, more than one statement)
+    ///   before it is sent.
+    /// - **The table may have changed since `ddl_context`**: a driver that can lock the
+    ///   table inside its transaction (PostgreSQL) reads the structure again there and
+    ///   refuses (`Invalid`) when it is no longer `ctx`, which closes the window between the
+    ///   read and the statements.
+    ///
+    /// `Invalid` ([`ddl::not_available`]) where the driver does not edit structure (the
+    /// default).
+    async fn apply_ddl(
+        &self,
+        _ctx: &ddl::DdlContext,
+        _plan: &ddl::DdlPlan,
+    ) -> AppResult<ddl::StructureOutcome> {
+        Err(ddl::not_available())
+    }
 }
 
 /// A live document session (collections of documents instead of SQL tables).
@@ -539,6 +601,16 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
             throughput: true,
             ..Capabilities::default()
         },
+        // The SQL editor, DDL text and the byte counter: read only in the grid, no
+        // routines, no foreign keys, no database switch. Named one by one over "nothing":
+        // a capability another plan adds (diagrams, boards, users…) stays off on
+        // ClickHouse until a ClickHouse task turns it on here.
+        DriverKind::ClickHouse => Capabilities {
+            sql_editor: true,
+            ddl: true,
+            throughput: true,
+            ..Capabilities::default()
+        },
         DriverKind::MongoDb => Capabilities {
             key_value: false,
             sql_editor: false,
@@ -607,6 +679,10 @@ pub async fn connect_with(
         DriverKind::SqlServer => {
             crate::flags::ensure_sqlserver_enabled(flags.sqlserver)?;
             sqlserver::connect_sqlserver(params).await
+        }
+        DriverKind::ClickHouse => {
+            crate::flags::ensure_clickhouse_enabled(flags.clickhouse)?;
+            clickhouse::connect_clickhouse(params).await
         }
     }?;
     Ok(AnySession::Sql(session))
@@ -728,6 +804,102 @@ mod tests {
     }
 
     #[test]
+    fn driver_kind_clickhouse_wire() {
+        let json = |kind: DriverKind| serde_json::to_value(kind).unwrap();
+        assert_eq!(json(DriverKind::ClickHouse), serde_json::json!("clickHouse"));
+        let kind: DriverKind = serde_json::from_value(serde_json::json!("clickHouse")).unwrap();
+        assert_eq!(kind, DriverKind::ClickHouse);
+        // Not another spelling, and the names stored in `app.db` did not move.
+        for other in ["clickhouse", "ClickHouse", "click_house"] {
+            assert!(serde_json::from_value::<DriverKind>(serde_json::json!(other)).is_err());
+        }
+        for (kind, name) in [
+            (DriverKind::Postgres, "postgres"),
+            (DriverKind::MySql, "mySql"),
+            (DriverKind::MariaDb, "mariaDb"),
+            (DriverKind::Sqlite, "sqlite"),
+            (DriverKind::SqlServer, "sqlServer"),
+            (DriverKind::MongoDb, "mongoDb"),
+            (DriverKind::Redis, "redis"),
+        ] {
+            assert_eq!(json(kind), serde_json::json!(name));
+        }
+        // No SQL dialect yet (Task 3 of the ClickHouse plan): until then nothing can read
+        // a ClickHouse statement with another engine's rules, safe mode included.
+        assert_eq!(kind.dialect(), None);
+    }
+
+    fn clickhouse_params() -> ConnectParams {
+        ConnectParams {
+            kind: DriverKind::ClickHouse,
+            host: "127.0.0.1".into(),
+            port: 1,
+            user: "default".into(),
+            password: Some("s3cret-value".into()),
+            database: None,
+            sqlite_path: None,
+            ssl: SslConfig::default(),
+            dial: None,
+            mongo: None,
+            traffic: None,
+        }
+    }
+
+    /// With the `clickhouse` flag off, `connect_with` refuses before the driver sees the
+    /// parameters, whatever the other flags say. The flags are given, not read from the
+    /// environment (CI runs with the flag on). `Invalid`, no panic, nothing dialed
+    /// (nothing listens on port 1: trying would be a `Connection` error), no secret in
+    /// the message.
+    #[tokio::test]
+    async fn connect_clickhouse_refused_when_flag_off() {
+        let params = clickhouse_params();
+        let off = crate::flags::AppFlags::default();
+        let others = crate::flags::AppFlags {
+            sqlserver: true,
+            mongodb: true,
+            redis: true,
+            ..off
+        };
+        for flags in [off, others] {
+            let err = connect_with(&params, flags)
+                .await
+                .err()
+                .expect("the clickhouse flag is off");
+            assert_eq!(err.kind, ErrorKind::Invalid);
+            assert_eq!(
+                err.message,
+                "ClickHouse support is experimental and switched off; \
+                 set TABLEMAX_EXPERIMENTAL=clickhouse to use it"
+            );
+            assert!(!err.message.contains("s3cret-value"));
+        }
+    }
+
+    /// With the flag on and no session yet (until Task 7 of the plan), connecting is
+    /// refused with an explanation: no panic, nothing dialed.
+    #[tokio::test]
+    async fn connect_clickhouse_is_explained_until_complete() {
+        let params = clickhouse_params();
+        let err = clickhouse::connect_clickhouse(&params)
+            .await
+            .err()
+            .expect("no ClickHouse session yet");
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(err.message, "the ClickHouse driver is not complete yet");
+        let on = crate::flags::AppFlags {
+            clickhouse: true,
+            ..Default::default()
+        };
+        let err = connect_with(&params, on)
+            .await
+            .err()
+            .expect("no ClickHouse session yet");
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert_eq!(err.message, "the ClickHouse driver is not complete yet");
+        assert!(!err.message.contains("s3cret-value"));
+    }
+
+    #[test]
     fn capabilities_per_kind() {
         let sql_but_switch = Capabilities {
             key_value: false,
@@ -787,6 +959,22 @@ mod tests {
             ]
         );
         assert!(!structure_editing_ready(DriverKind::SqlServer));
+        // ClickHouse: the SQL editor, DDL text and the byte counter, nothing else. Also
+        // an allowlist: `diagrams`, `boards`, `users`, `processes`… stay off.
+        let clickhouse = serde_json::to_value(capabilities(DriverKind::ClickHouse)).unwrap();
+        let clickhouse = clickhouse.as_object().unwrap();
+        assert!(clickhouse.values().all(serde_json::Value::is_boolean));
+        let mut on: Vec<&str> = clickhouse
+            .iter()
+            .filter(|(_, v)| **v == serde_json::Value::Bool(true))
+            .map(|(k, _)| k.as_str())
+            .collect();
+        on.sort_unstable();
+        assert_eq!(on, ["ddl", "sqlEditor", "throughput"]);
+        let ch = capabilities(DriverKind::ClickHouse);
+        assert!(!ch.grid_editing && !ch.routines && !ch.foreign_keys);
+        assert!(!ch.documents && !ch.database_switch && !ch.key_value);
+        assert!(!structure_editing_ready(DriverKind::ClickHouse));
         // `Default` offers nothing.
         let nothing = serde_json::to_value(Capabilities::default()).unwrap();
         let nothing = nothing.as_object().unwrap();

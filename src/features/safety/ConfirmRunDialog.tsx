@@ -14,6 +14,12 @@ interface Props {
   statements: string[];
   /** Indices (into `statements`) the backend wants confirmed. */
   flagged: number[];
+  /** Indices (into `statements`) of dangerous commands (the console's `admin` class): marked as such. */
+  dangerous?: number[];
+  /** The label of each statement instead of "Statement n" (the console: its editor line). */
+  labels?: string[];
+  /** Said under the introduction (the console: a long batch lists only the lines to confirm). */
+  note?: string;
   onRun: () => void;
   onCancel: () => void;
 }
@@ -21,7 +27,18 @@ interface Props {
 const btn = "rounded-sm border border-border px-3 py-1 hover:bg-surface-2 outline-none focus-visible:focus-ring";
 
 /** Modal shown when a protected connection refused an unconfirmed batch (nothing ran yet). */
-export function ConfirmRunDialog({ connectionName, envTag, safeMode, statements, flagged, onRun, onCancel }: Props) {
+export function ConfirmRunDialog({
+  connectionName,
+  envTag,
+  safeMode,
+  statements,
+  flagged,
+  dangerous = [],
+  labels,
+  note,
+  onRun,
+  onCancel,
+}: Props) {
   const dialogRef = useRef<HTMLDivElement>(null);
   useModalFocus(dialogRef);
   const cancelRef = useRef<HTMLButtonElement>(null);
@@ -58,19 +75,27 @@ export function ConfirmRunDialog({ connectionName, envTag, safeMode, statements,
         </h2>
         <p className="text-muted">{strings.safety.dialogIntro(connectionName, tag)}</p>
         {safeMode && <p className="text-muted">{strings.safety.bannerMode(safeModeBannerText(safeMode))}</p>}
+        {note && <p className="text-muted">{note}</p>}
         <ol className="flex min-h-0 flex-col gap-1 overflow-auto">
           {statements.map((s, i) => {
             const isFlagged = flagged.includes(i);
+            const isDangerous = dangerous.includes(i);
             return (
               <li
                 key={i}
                 data-flagged={isFlagged ? "true" : undefined}
+                data-dangerous={isDangerous ? "true" : undefined}
                 className={`rounded-sm border-l-4 px-2 py-1 ${
-                  isFlagged ? "border-warning bg-warning/15" : "border-border bg-bg"
+                  isDangerous
+                    ? "border-danger bg-warning/15"
+                    : isFlagged
+                      ? "border-warning bg-warning/15"
+                      : "border-border bg-bg"
                 }`}
               >
-                <span className="text-muted">{strings.safety.statementLabel(i + 1)}</span>
+                <span className="text-muted">{labels?.[i] ?? strings.safety.statementLabel(i + 1)}</span>
                 {isFlagged && <span className="ml-2 text-warning">{strings.safety.needsConfirmation}</span>}
+                {isDangerous && <span className="ml-2 font-semibold text-warning">{strings.console.confirm.dangerous}</span>}
                 <pre className="mt-0.5 whitespace-pre-wrap break-words font-mono text-sm">{s}</pre>
               </li>
             );
