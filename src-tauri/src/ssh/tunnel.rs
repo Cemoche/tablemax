@@ -393,26 +393,24 @@ struct Unsigned<'a> {
 impl russh::Signer for Unsigned<'_> {
     type Error = russh::AgentAuthError;
 
-    fn auth_sign(
+    async fn auth_sign(
         &mut self,
         key: &AgentIdentity,
         hash_alg: Option<HashAlg>,
         to_sign: Vec<u8>,
-    ) -> impl Future<Output = Result<Vec<u8>, Self::Error>> + Send {
-        async move {
-            self.signing.store(true, Ordering::SeqCst);
-            let signed =
-                russh::Signer::auth_sign(&mut *self.agent, key, hash_alg, to_sign.clone()).await;
-            self.signing.store(false, Ordering::SeqCst);
-            match signed {
-                Ok(signed) => Ok(signed),
-                // The agent's reason is not kept: it could name the key.
-                Err(_) => {
-                    if let Some(not_signed) = self.not_signed.take() {
-                        let _ = not_signed.send(());
-                    }
-                    Ok(to_sign)
+    ) -> Result<Vec<u8>, Self::Error> {
+        self.signing.store(true, Ordering::SeqCst);
+        let signed =
+            russh::Signer::auth_sign(&mut *self.agent, key, hash_alg, to_sign.clone()).await;
+        self.signing.store(false, Ordering::SeqCst);
+        match signed {
+            Ok(signed) => Ok(signed),
+            // The agent's reason is not kept: it could name the key.
+            Err(_) => {
+                if let Some(not_signed) = self.not_signed.take() {
+                    let _ = not_signed.send(());
                 }
+                Ok(to_sign)
             }
         }
     }
@@ -1259,7 +1257,7 @@ mod tests {
     // ---- Key files ----
 
     fn key_error(path: &Path) -> AppError {
-        load_key(path, None).err().expect("not a usable key")
+        load_key(path, None).expect_err("not a usable key")
     }
 
     #[test]
