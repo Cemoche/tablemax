@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use rusqlite::types::{ToSqlOutput, ValueRef};
 use rusqlite::{Connection, InterruptHandle, OpenFlags, OptionalExtension, ToSql};
 
+use super::cancel::StatementCancel;
 use super::catalog::{Catalog, CatalogColumn, DbRoutine, group_rows};
 use super::dml::{self, ApplyOutcome};
 use super::meta::{
@@ -661,6 +662,30 @@ impl Session for SqliteSession {
         self.query_with(stmt, true).await
     }
 
+    /// Armed under the connection's mutex: an interrupt with no statement running is a
+    /// no-op, so it can only stop this one.
+    async fn query_cancellable(
+        &self,
+        stmt: &Statement,
+        cancel: &StatementCancel,
+    ) -> AppResult<ResultSet> {
+        let stmt = stmt.clone();
+        let (cancel, canceller) = (cancel.clone(), self.canceller());
+        self.with_conn(move |c| {
+            cancel.arm(canceller)?;
+            let out = c.prepare(&stmt.sql).map_err(map_err).and_then(|mut prepared| {
+                read_rows(
+                    &mut prepared,
+                    rusqlite::params_from_iter(stmt.params.iter()),
+                    false,
+                )
+            });
+            cancel.disarm_blocking();
+            out
+        })
+        .await
+    }
+
     async fn apply(&self, stmts: &[Statement], expect_one: &[bool]) -> AppResult<ApplyOutcome> {
         dml::check_apply_args(stmts, expect_one)?;
         let (stmts, expect_one) = (stmts.to_vec(), expect_one.to_vec());
@@ -733,6 +758,88 @@ impl Session for SqliteSession {
 
     async fn list_routines(&self, _schema: Option<&str>) -> AppResult<Vec<DbRoutine>> {
         Ok(Vec::new())
+    }
+
+    async fn stream_rows(&self, stmt: &Statement, out: super::RowSender) -> AppResult<u64> {
+        self.stream_with(stmt, out).await
+    }
+}
+
+/// `Session::stream_rows`: reads only (the safe-mode classifier, then SQLite's own
+/// `sqlite3_stmt_readonly` and a result with columns, all before the first step). One
+/// `with_conn` call (the connection stays locked for the whole stream) steps the statement and hands each full batch to the reader with
+/// `blocking_send`, which waits while the channel is full. The interrupt handle stops a
+/// running stream (the next step fails); a reader that goes away stops it at the next
+/// batch, and dropping the statement resets it.
+mod stream {
+    use rusqlite::Connection;
+    use rusqlite::types::ValueRef;
+
+    use super::{SqliteSession, cell, map_err};
+    use crate::driver::query::Statement;
+    use crate::driver::{
+        ColumnMeta, Dialect, RowBatch, RowBuffer, RowSender, not_a_read, refuse_unless_read,
+        stream_cancelled,
+    };
+    use crate::error::{AppError, AppResult, ErrorKind};
+    use crate::value::{CellValue, bytes_whole};
+
+    /// A value for a file: text whole and every byte of a blob.
+    fn whole_cell(v: ValueRef<'_>) -> CellValue {
+        match v {
+            ValueRef::Blob(b) => bytes_whole(b),
+            v => cell(v, true),
+        }
+    }
+
+    fn stream_on(c: &Connection, stmt: &Statement, out: &RowSender) -> AppResult<u64> {
+        // rusqlite refuses anything after the first statement before running it.
+        let mut prepared = c.prepare(&stmt.sql).map_err(|e| match e {
+            rusqlite::Error::MultipleStatement => {
+                AppError::new(ErrorKind::Invalid, "execute accepts exactly one statement")
+            }
+            e => map_err(e),
+        })?;
+        // Reads only: SQLite's own verdict on the prepared statement, and rows to send.
+        if !prepared.readonly() || prepared.column_count() == 0 {
+            return Err(not_a_read());
+        }
+        let columns: Vec<ColumnMeta> = prepared
+            .columns()
+            .iter()
+            .map(|c| ColumnMeta {
+                name: c.name().to_string(),
+                type_name: c.decl_type().unwrap_or("").to_string(),
+            })
+            .collect();
+        let n = columns.len();
+        let send = |batch: RowBatch| out.blocking_send(batch).map_err(|_| stream_cancelled());
+        send(RowBatch::Columns(columns))?;
+        let mut buf = RowBuffer::default();
+        let mut rows = prepared
+            .query(rusqlite::params_from_iter(stmt.params.iter()))
+            .map_err(map_err)?;
+        while let Some(row) = rows.next().map_err(map_err)? {
+            let mut cells = Vec::with_capacity(n);
+            for i in 0..n {
+                cells.push(whole_cell(row.get_ref(i).map_err(map_err)?));
+            }
+            if let Some(batch) = buf.push(cells) {
+                send(batch)?;
+            }
+        }
+        if let Some(batch) = buf.rest() {
+            send(batch)?;
+        }
+        Ok(buf.count())
+    }
+
+    impl SqliteSession {
+        pub(super) async fn stream_with(&self, stmt: &Statement, out: RowSender) -> AppResult<u64> {
+            refuse_unless_read(Dialect::Sqlite, &stmt.sql)?;
+            let stmt = stmt.clone();
+            self.with_conn(move |c| stream_on(c, &stmt, &out)).await
+        }
     }
 }
 
