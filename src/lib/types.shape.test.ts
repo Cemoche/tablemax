@@ -72,7 +72,6 @@ import type {
 } from "./types";
 import { RESIZE_DIRECTIONS, type ResizeDirection } from "./types";
 import type { TransferEvent, TransferStart } from "./types";
-import type { AppError } from "./types";
 import type {
   AlterOp,
   ColumnPatch,
