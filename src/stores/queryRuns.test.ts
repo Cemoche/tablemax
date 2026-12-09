@@ -53,6 +53,19 @@ test("the sets a statement sent before its error are kept with the error (#36)",
   expect(run().error).toEqual({ index: 0, kind: "query", message: "boom" });
 });
 
+test("finished_statement_keeps_every_result_set: `result` then `more`, in order, with the sets not kept (#329)", () => {
+  // A MySQL CALL, or (SQL Server) one GO batch with three SELECTs: one statement, three sets.
+  const set = (name: string) => ({ ...rs, columns: [{ name, typeName: "int" }] });
+  useQueryRuns.getState().start("t1", ["select 1 as a\nselect 2 as b\nselect 3 as c"]);
+  const outcome = { result: set("a"), rowsAffected: null, elapsedMs: 4, more: [set("b"), set("c")], setsDropped: 2 };
+  ev({ event: "statementFinished", data: { index: 0, outcome } });
+  ev({ event: "batchFinished", data: { cancelled: false } });
+  const [kept] = run().results;
+  expect(kept.index).toBe(0);
+  expect(kept.outcome).toEqual(outcome);
+  expect([kept.outcome.result, ...(kept.outcome.more ?? [])].map((s) => s?.columns[0].name)).toEqual(["a", "b", "c"]);
+});
+
 test("cancelled flag is recorded", () => {
   useQueryRuns.getState().start("t1", ["a"]);
   ev({ event: "batchFinished", data: { cancelled: true } });
