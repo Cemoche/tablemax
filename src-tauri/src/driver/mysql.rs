@@ -3819,7 +3819,7 @@ mod bulk {
 
     /// Why `sql` must not be sent, under the session's state as last read: the one place
     /// the bulk insert asks the session's guard.
-    fn guard(inner: &Inner, sql: &str) -> Option<AppError> {
+    fn session_guard(inner: &Inner, sql: &str) -> Option<AppError> {
         refusal(
             sql,
             inner.modes,
@@ -3858,7 +3858,7 @@ mod bulk {
 
     impl MyExec<'_> {
         fn refused(&self, sql: &str) -> Option<AppError> {
-            guard(self.inner, sql)
+            session_guard(self.inner, sql)
         }
 
         /// Notes a lost link on the session.
@@ -4067,7 +4067,7 @@ mod bulk {
             let inner = &mut *guard;
             // The same session guard as `run_bound` (unknown state, client charset).
             self.recheck_session_state(inner).await?;
-            if let Some(e) = prelude.iter().find_map(|sql| guard(inner, sql)) {
+            if let Some(e) = prelude.iter().find_map(|sql| session_guard(inner, sql)) {
                 return Err(e);
             }
             if inner.conn.is_none() {
