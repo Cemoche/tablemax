@@ -326,8 +326,9 @@ fn unescape_mysql_expression(raw: &str) -> Option<String> {
 /// The default of a column for [`MyColumnDef::default`], from `COLUMN_DEFAULT` (`raw`,
 /// `None` for SQL NULL): `(default, is_expression)`, or why it cannot be restated.
 ///
-/// MariaDB writes an SQL expression: `NULL` (explicit or implicit DEFAULT NULL) and
-/// anything unquoted are expressions, a single quoted literal is its value.
+/// MariaDB writes an SQL expression: `NULL` (explicit or implicit DEFAULT NULL, which
+/// nothing restated means too) is no default, a single quoted literal is its value,
+/// anything else an expression.
 /// MySQL writes a literal's raw value, an expression only with `DEFAULT_GENERATED` in
 /// `EXTRA` (escaped, see [`unescape_mysql_expression`]), a BIT default as `b'…'` and a
 /// BINARY / VARBINARY one as `0x…` (both restated bare).
@@ -341,6 +342,11 @@ fn catalog_default(
         return Ok((None, false));
     };
     if mariadb {
+        // Every nullable column without a default reads `NULL`: restated, `DEFAULT NULL`
+        // would make the column's change to NOT NULL fail.
+        if raw.eq_ignore_ascii_case("NULL") {
+            return Ok((None, false));
+        }
         if raw.starts_with('\'')
             && let Some(literal) = unquote_mariadb_default(&raw)
         {
@@ -1035,6 +1041,15 @@ fn column_def(
             if !consistent(&seen, &def) {
                 unsupported.get_or_insert(UNREAD);
             }
+            // Restated only as the server prints them: MySQL 8 records a character set or
+            // collation given explicitly, so restating the table's default would print it
+            // in the definition from then on.
+            if !seen.charset {
+                def.charset = None;
+            }
+            if !seen.collate {
+                def.collation = None;
+            }
         }
         Some(Err(reason)) => {
             unsupported.get_or_insert(reason);
@@ -1667,7 +1682,7 @@ mod tests {
         let expr = |v: &str| Ok((Some(v.to_string()), true));
         // MariaDB: an SQL expression.
         assert_eq!(catalog_default(None, "int", "", true), Ok((None, false)));
-        assert_eq!(catalog_default(Some("NULL".into()), "int", "", true), expr("NULL"));
+        assert_eq!(catalog_default(Some("NULL".into()), "int", "", true), Ok((None, false)));
         assert_eq!(
             catalog_default(Some(r"'it''s \\ x'".into()), "varchar", "", true),
             lit(r"it's \ x")
@@ -1923,6 +1938,22 @@ mod tests {
         assert_eq!(ex.default.as_deref(), Some(r"concat(_latin1'a\'',_latin1'b\\c')"));
         assert!(ex.default_is_expression);
         assert_eq!(ex.unsupported_attribute, None);
+        // A character set SHOW CREATE TABLE does not print is not restated.
+        let mut shown = row("ex", "varchar(20)", "varchar", None, "");
+        shown.6 = Some("utf8mb4".into());
+        shown.7 = Some("utf8mb4_0900_ai_ci".into());
+        let plain = column_def(shown.clone(), Some(" varchar(20) DEFAULT NULL"), None, &my);
+        assert_eq!((plain.charset, plain.collation), (None, None));
+        let collated = column_def(
+            shown,
+            Some(" varchar(20) COLLATE utf8mb4_0900_ai_ci DEFAULT NULL"),
+            None,
+            &my,
+        );
+        assert_eq!(
+            (collated.charset, collated.collation.as_deref()),
+            (None, Some("utf8mb4_0900_ai_ci"))
+        );
         // COLUMN_FORMAT only shows in SHOW CREATE TABLE.
         let cf = column_def(
             row("cf", "int", "int", None, ""),
@@ -1953,7 +1984,11 @@ mod tests {
             &maria,
         );
         assert!(j.json_check);
-        assert_eq!(j.default.as_deref(), Some("NULL"));
+        assert_eq!(j.default, None);
+        assert_eq!(
+            (j.charset.as_deref(), j.collation.as_deref()),
+            (Some("utf8mb4"), Some("utf8mb4_bin"))
+        );
         assert_eq!(j.unsupported_attribute, None);
         // MariaDB geometry whose SRID could not be read.
         let p = column_def(

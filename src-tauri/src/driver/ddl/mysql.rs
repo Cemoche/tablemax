@@ -112,7 +112,8 @@ pub struct MyColumnDef {
     /// the 4-character text, and restated bare it would become the single byte `A`.
     ///
     /// Per server (`driver/mysql/structure.rs`, `catalog_default`): MariaDB `COLUMN_DEFAULT`
-    /// SQL NULL → `None`; `NULL` → `NULL` expression; a quoted literal →
+    /// SQL NULL → `None`; `NULL` → `None` (MariaDB writes it for every nullable column
+    /// without a default; restated, a change to NOT NULL would fail); a quoted literal →
     /// [`unquote_mariadb_default`] (literal); anything else → expression. MySQL SQL NULL →
     /// `None`; `EXTRA` with `DEFAULT_GENERATED` → expression (MySQL escapes it: `\\` and
     /// `\'` read back to `\` and `'`, any other escape refuses the `MODIFY`); a BIT column's
@@ -130,9 +131,12 @@ pub struct MyColumnDef {
     pub auto_increment: bool,
     /// `EXTRA` has `INVISIBLE`.
     pub invisible: bool,
-    /// `CHARACTER_SET_NAME` (text columns): restated while the type stays textual.
+    /// `CHARACTER_SET_NAME` (text columns): restated while the type stays textual. The
+    /// driver keeps it only when `SHOW CREATE TABLE` prints it: MySQL 8 records a character
+    /// set given explicitly, so restating the table's default would print it from then on.
     pub charset: Option<String>,
-    /// `COLLATION_NAME` (text columns): restated while the type stays textual.
+    /// `COLLATION_NAME` (text columns): restated while the type stays textual; kept by the
+    /// driver only when `SHOW CREATE TABLE` prints it, like `charset`.
     pub collation: Option<String>,
     /// `COLUMN_COMMENT` (`""`: none), raw: quoted with the session's mode like a literal.
     pub comment: String,

@@ -638,7 +638,10 @@ async fn expression_default_round_trip() {
         fx.applied(
             "t",
             &[
-                add("u", "char(36)", expr("(uuid())")),
+                // Deterministic: MySQL refuses to add a column whose default is not
+                // (`uuid()`) while it writes a binary log; `modify_keeps_column_attributes`
+                // restates one.
+                add("u", "char(36)", expr("(lower('ABC'))")),
                 add("ts", "datetime(3)", expr("CURRENT_TIMESTAMP(3)")),
                 add("n", "int", expr("(1 + 2)")),
             ],
@@ -649,7 +652,7 @@ async fn expression_default_round_trip() {
             fx.line("t", "ts").await,
             fx.line("t", "n").await,
         ];
-        assert!(lines[0].contains("uuid()"), "{lines:?}");
+        assert!(lines[0].contains("lower("), "{lines:?}");
         assert!(lines[1].to_ascii_lowercase().contains("current_timestamp(3)"), "{lines:?}");
         fx.applied(
             "t",
