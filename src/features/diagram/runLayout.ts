@@ -3,6 +3,9 @@ import type { LayoutRequest, LayoutResponse } from "./layout.worker";
 
 let lastRequest = 0;
 
+/** The message of a worker answer that could not be read (not shown as is: a developer's hint). */
+const LAYOUT_UNREADABLE = "The layout worker sent an answer that could not be read.";
+
 function aborted(): DOMException {
   return new DOMException("The layout was aborted.", "AbortError");
 }
@@ -13,7 +16,9 @@ function aborted(): DOMException {
  * One worker per call, terminated when the answer arrives or when `signal` aborts (the promise
  * then rejects with an `AbortError`). The worker is a bundled module file served from the app's
  * own origin, so the CSP stays as it is. Without `Worker` (jsdom), or when it cannot be built,
- * the layout runs on the main thread in a later task (`setTimeout(0)`).
+ * the layout runs on the main thread in a later task (`setTimeout(0)`). A worker that fails
+ * (its script, a request it cannot be sent, an answer that cannot be read) rejects the
+ * promise and is terminated: the caller says so and offers to try again.
  */
 export function runLayout(
   input: LayoutInput,
@@ -40,6 +45,7 @@ export function runLayout(
       signal.removeEventListener("abort", onAbort);
       running.onmessage = null;
       running.onerror = null;
+      running.onmessageerror = null;
       running.terminate();
     };
     const onAbort = () => {
@@ -57,9 +63,21 @@ export function runLayout(
       finish();
       reject(new Error(event.message));
     };
+    // An answer that cannot be deserialized: no other answer will come.
+    running.onmessageerror = () => {
+      finish();
+      reject(new Error(LAYOUT_UNREADABLE));
+    };
     signal.addEventListener("abort", onAbort, { once: true });
     const request: LayoutRequest = { id, input, opts };
-    running.postMessage(request);
+    try {
+      running.postMessage(request);
+    } catch (e) {
+      // A request that cannot be cloned (DataCloneError) or a worker that is gone (#446): no
+      // answer will come. The worker and the abort listener go; the caller shows the error.
+      finish();
+      reject(e instanceof Error || e instanceof DOMException ? e : new Error(String(e)));
+    }
   });
 }
 

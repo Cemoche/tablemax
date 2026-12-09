@@ -26,7 +26,10 @@ class FakeWorker {
   posted: LayoutRequest[] = [];
   onmessage: ((event: MessageEvent<LayoutResponse>) => void) | null = null;
   onerror: ((event: ErrorEvent) => void) | null = null;
+  onmessageerror: ((event: MessageEvent) => void) | null = null;
   terminate = vi.fn();
+  /** Set by a test: what `postMessage` throws (an input that cannot be cloned, a dead worker). */
+  throwOnPost: unknown = null;
 
   constructor(url: URL | string, options?: WorkerOptions) {
     this.url = url;
@@ -35,6 +38,7 @@ class FakeWorker {
   }
 
   postMessage(message: LayoutRequest): void {
+    if (this.throwOnPost !== null) throw this.throwOnPost;
     this.posted.push(message);
   }
 
@@ -128,6 +132,51 @@ describe("runLayout", () => {
     other.onerror?.({ message: "script error" } as ErrorEvent);
     await expect(crashed).rejects.toThrow("script error");
     expect(other.terminate).toHaveBeenCalledTimes(1);
+  });
+
+  it("post_message_failure_rejects_terminates_and_lets_go_of_the_signal", async () => {
+    // #446: a request that cannot be cloned (DataCloneError) or a worker that is gone. The
+    // promise rejects (the tab shows an error with Retry), the worker is terminated, and the
+    // abort listener is removed.
+    class ThrowingWorker extends FakeWorker {
+      constructor(url: URL | string, options?: WorkerOptions) {
+        super(url, options);
+        this.throwOnPost = new DOMException("could not be cloned", "DataCloneError");
+      }
+    }
+    vi.stubGlobal("Worker", ThrowingWorker);
+    const controller = new AbortController();
+    const removed = vi.spyOn(controller.signal, "removeEventListener");
+    await expect(runLayout(input, controller.signal)).rejects.toMatchObject({ name: "DataCloneError" });
+    const worker = FakeWorker.instances[0];
+    expect(worker.terminate).toHaveBeenCalledTimes(1);
+    expect(removed).toHaveBeenCalledWith("abort", expect.any(Function));
+    expect(worker.onmessage).toBeNull();
+    expect(worker.onerror).toBeNull();
+    // Aborting afterwards changes nothing.
+    controller.abort();
+    expect(worker.terminate).toHaveBeenCalledTimes(1);
+
+    // Something thrown that is not an Error still rejects with one.
+    class OddWorker extends FakeWorker {
+      constructor(url: URL | string, options?: WorkerOptions) {
+        super(url, options);
+        this.throwOnPost = "gone";
+      }
+    }
+    vi.stubGlobal("Worker", OddWorker);
+    await expect(runLayout(input, new AbortController().signal)).rejects.toThrow("gone");
+    expect(FakeWorker.instances[1].terminate).toHaveBeenCalledTimes(1);
+  });
+
+  it("an_answer_that_cannot_be_read_rejects_and_terminates", async () => {
+    vi.stubGlobal("Worker", FakeWorker);
+    const pending = runLayout(input, new AbortController().signal);
+    const worker = FakeWorker.instances[0];
+    worker.onmessageerror?.({} as MessageEvent);
+    await expect(pending).rejects.toThrow();
+    expect(worker.terminate).toHaveBeenCalledTimes(1);
+    expect(worker.onmessageerror).toBeNull();
   });
 
   it("abort_rejects_and_terminates_the_worker", async () => {
