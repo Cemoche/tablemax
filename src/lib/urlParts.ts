@@ -19,13 +19,73 @@ export const decode = (s: string) => {
  * Where the user info of a URL's text after the scheme ends (the index of its "@"), or -1.
  * As the Node.js MongoDB driver: the last "@" of the authority; when the authority has none,
  * a `user:password@` whose password holds a raw "/", "?" or "#" still ends at the first "@"
- * after it, so that no part of the password is read as a host, a port or a database.
+ * after it, so that no part of the password is read as a host, a port or a database. That
+ * fallback only serves an authority that is not a host (`isHost`, #483): `h:27017/?appName=a@b`
+ * is host `h`, not user `h` at host `b`; a raw "@" left after a host is `rawAtAfterHost`'s.
  */
-export function userInfoEnd(rest: string): number {
-  const standard = (/^[^/?#]*/.exec(rest)?.[0] ?? "").lastIndexOf("@");
+export function userInfoEnd(rest: string, isHost: (authority: string) => boolean = () => false): number {
+  const authority = /^[^/?#]*/.exec(rest)?.[0] ?? "";
+  const standard = authority.lastIndexOf("@");
   if (standard >= 0) return standard;
+  if (isHost(authority)) return -1;
   const node = /^[^:@/?#]*:[^@]*@/.exec(rest);
   return node ? node[0].length - 1 : -1;
+}
+
+/**
+ * What a Host never holds (#483): a user info, a path, a query or fragment, a parameter
+ * (`;`, `=`, `&`), a backslash, white space or a control character. A host that holds one is
+ * a URL, `user:password@host` or a connection string typed in the field: saved, its password
+ * would sit in the stored settings and the connection list.
+ */
+export const NOT_A_HOST = /[@/\s\\;?#=&\p{Cc}]/u;
+
+/**
+ * Whether a parameter's name says it carries a secret (#483): a password, a passphrase, a
+ * token, a key; not a file or a path (`sslkey`, `tlsCAFile` name files). Such a parameter is
+ * never kept, and the import says so without its value.
+ */
+export function isSecretParam(name: string): boolean {
+  const n = name.toLowerCase().replace(/[^a-z0-9]/g, "");
+  if (n.endsWith("file") || n.endsWith("path")) return false;
+  return n === "key" || /pass|pwd|secret|token|credential|apikey|accesskey|privatekey/.test(n);
+}
+
+/** The warning of a parameter a URL's parser does not read: a secret's says so (#483), never its value. */
+export const droppedParam = (name: string): string =>
+  isSecretParam(name) ? strings.url.secretParamDropped(name) : strings.url.unknownParam(name);
+
+/**
+ * Whether `text` (a user name, a database) holds a `name=value` whose name is a secret's, as a
+ * JDBC or ADO.NET string writes them (`app;password=…`): such a URL is refused, never kept.
+ */
+export function holdsSecretParam(text: string): boolean {
+  return text.split(/[;&?]/).some((part) => {
+    const eq = part.indexOf("=");
+    return eq > 0 && isSecretParam(part.slice(0, eq).trim());
+  });
+}
+
+/**
+ * Whether a raw "@" after the host is what is left of a password cut short by a raw "/", "?"
+ * or "#" (`scheme://admin:1234/abc@host` reads as host `admin`, port 1234, database `abc@host`):
+ * one in the path or the fragment, in a parameter's name, or in the value of a parameter
+ * other than `free` ones (an `ssh=user@bastion`). Such a URL is refused, never guessed: what
+ * is read there would be saved or shown (#483, review of #558).
+ */
+export function rawAtAfterHost(
+  path = "",
+  query = "",
+  fragment = "",
+  free: (name: string) => boolean = (name) => name === "ssh",
+): boolean {
+  if (path.includes("@") || fragment.includes("@")) return true;
+  return query.split("&").some((pair) => {
+    const eq = pair.indexOf("=");
+    const name = eq >= 0 ? pair.slice(0, eq) : pair;
+    if (name.includes("@")) return true;
+    return eq >= 0 && pair.slice(eq + 1).includes("@") && !free(decode(name));
+  });
 }
 
 /** The value of an `ssh=` parameter: `[user@]host[:port]`, never a password. */

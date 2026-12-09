@@ -440,12 +440,12 @@ test("clickhouse_url_never_keeps_password", () => {
     expect(everything(r), url).not.toContain(pw);
     expect(everything(r), url).not.toContain(encodeURIComponent(pw));
   }
-  // A password in a parameter is not a password: named as unknown, its value nowhere.
+  // A password in a parameter is not kept: named as a secret (#483), its value nowhere.
   const r = parseConnectionUrl("clickhouse://u@ch.example.com?password=s3cret&user=root");
   expect(r.password).toBeNull();
   expect(r.config.user).toBe("u");
   expect(everything(r)).not.toContain("s3cret");
-  expect(r.warnings).toEqual([strings.url.unknownParam("password"), strings.url.unknownParam("user")]);
+  expect(r.warnings).toEqual([strings.url.secretParamDropped("password"), strings.url.unknownParam("user")]);
 });
 
 test("a ClickHouse URL's port defaults to its TLS mode's: 8123 for HTTP, 8443 for HTTPS", () => {

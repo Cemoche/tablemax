@@ -31,6 +31,10 @@ function windowCloseTables(tables: readonly string[]): string {
   return shown.length > 3 ? `${head} and ${shown.length - 3} more` : head;
 }
 
+/** A raw "@" after a URL's host: what is left of a password cut short by a raw "/", "?" or "#" (#483). */
+const RAW_AT =
+  "This URL has an @ after its host: a password holding @, /, ? or # must be percent-encoded (%40, %2F, %3F, %23), and so must an @ in the database";
+
 export const strings = {
   appName: "TableMax",
   tagline: "A free, fast database client",
@@ -90,6 +94,12 @@ export const strings = {
     redisInsecureOverruled: "#insecure was ignored: sslmode says how the certificate is checked",
     redisFragmentIgnored: "the part after # was ignored",
     unixRefused: "Unix sockets are not supported yet: give a host and a port",
+    /** #483: none of these repeats a part of the URL; a parameter is named, never its value. */
+    rawAt: RAW_AT,
+    secretParamDropped: (name: string) =>
+      `parameter "${name}" holds a secret: it was not kept (a password goes in the Password field, kept in the system keyring)`,
+    misplacedSecret:
+      "This URL has a password parameter in its host, user or database: give the password after the user name (user:password@host), percent-encoded",
     /** After a URL pasted or dropped in Host: what its parser warned about (the dialog lists them itself). */
     pastedWarnings: (warnings: string[]) => `Imported with warnings: ${warnings.join("; ")}`,
     dialogTitle: "Import from URL",
@@ -346,8 +356,7 @@ export const strings = {
     urlPort: "The port of this URL must be a number from 1 to 65535",
     urlFragmentIgnored: "the part after # was ignored",
     /** A raw "@" after the host: what is left of a password cut short by a raw "/", "?" or "#". */
-    urlRawAt:
-      "This URL has an @ after its host: a password holding @, /, ? or # must be percent-encoded (%40, %2F, %3F, %23), and so must an @ in the database",
+    urlRawAt: RAW_AT,
     /** A URL whose port is the other TLS mode's default: the request would fail, said before. */
     urlHttpsPortWithoutTls: "Port 8443 is ClickHouse's HTTPS port, but TLS is off for this URL: check the SSL mode, or use 8123",
     urlHttpPortWithTls: "Port 8123 is ClickHouse's HTTP port, but TLS is on for this URL: check the SSL mode, or use 8443",

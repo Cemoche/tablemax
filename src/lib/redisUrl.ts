@@ -9,7 +9,19 @@
 import { tlsRisk } from "./ssl";
 import { strings } from "./strings";
 import type { ConnectionConfig, SshAuth, SshSettings, SslMode } from "./types";
-import { bracket, decode, parseSsh, parseSshAuth, sshQuery, userInfoEnd, withSshAuth } from "./urlParts";
+import {
+  bracket,
+  decode,
+  droppedParam,
+  holdsSecretParam,
+  NOT_A_HOST,
+  parseSsh,
+  parseSshAuth,
+  rawAtAfterHost,
+  sshQuery,
+  userInfoEnd,
+  withSshAuth,
+} from "./urlParts";
 
 export const REDIS_DEFAULT_PORT = 6379;
 /** The highest database index a Redis server can have (its `databases` setting is an int). */
@@ -68,10 +80,7 @@ function splitHost(entry: string): [string, number] | null {
  * password cut short by a raw "/", "?" or "#" (`userInfoEnd`).
  */
 function redisUserInfoEnd(rest: string): number {
-  const authority = /^[^/?#]*/.exec(rest)?.[0] ?? "";
-  const at = authority.lastIndexOf("@");
-  if (at >= 0) return at;
-  return splitHost(authority) ? -1 : userInfoEnd(rest);
+  return userInfoEnd(rest, (authority) => splitHost(authority) !== null);
 }
 
 /**
@@ -102,15 +111,20 @@ export function parseRedisUrl(url: string): {
   const hostPort = m ? splitHost(m[1]) : null;
   if (!m || !hostPort) throw invalid();
   const [host, port] = hostPort;
+  if (NOT_A_HOST.test(host)) throw invalid();
 
   const colon = userinfo.indexOf(":");
   const name = decode(colon >= 0 ? userinfo.slice(0, colon) : userinfo);
   const rawPassword = colon >= 0 ? userinfo.slice(colon + 1) : "";
   const password = rawPassword !== "" ? decode(rawPassword) : null;
+  // A connection string's `;password=` in the user would be saved as the user (#483).
+  if (holdsSecretParam(name)) throw new Error(strings.url.misplacedSecret);
 
   const path = m[2] ?? "";
   const index = path === "" ? 0 : redisDbIndex(path);
   if (index === null) throw new Error(strings.url.redisDatabase);
+  // A raw "@" left after the host is a password cut short (#483): never a parameter or a fragment.
+  if (rawAtAfterHost(path, m[3], m[4])) throw new Error(strings.url.rawAt);
 
   const warnings: string[] = [];
   let sslmode: SslMode | null = null;
@@ -128,7 +142,7 @@ export function parseRedisUrl(url: string): {
       if (!ssh) throw invalid();
     } else if (key === "ssh-auth") {
       sshAuth = parseSshAuth(value, warnings) ?? sshAuth;
-    } else warnings.push(strings.url.unknownParam(key));
+    } else warnings.push(droppedParam(key));
   }
   ssh = withSshAuth(ssh, sshAuth, warnings);
 

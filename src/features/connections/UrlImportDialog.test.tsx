@@ -200,7 +200,7 @@ test("a Redis URL that is refused shows why, never its password: not on screen, 
     await user.paste(`redis://alice:${secret}@cache.example.com?password=${secret}`);
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.getByText(strings.ssl.cleartextWarning)).toBeInTheDocument();
-    expect(screen.getByText(strings.url.unknownParam("password"))).toBeInTheDocument();
+    expect(screen.getByText(strings.url.secretParamDropped("password"))).toBeInTheDocument();
     expect(document.body.textContent).not.toContain(secret);
     expect(container.innerHTML).not.toContain(secret);
     for (const spy of logs) {

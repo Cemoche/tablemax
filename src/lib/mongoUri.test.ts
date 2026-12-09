@@ -161,9 +161,11 @@ test("a password with a raw /, ? or # ends at its @, like the Node.js driver: no
 });
 
 test("a database name MongoDB cannot have is refused, not guessed (#70)", () => {
-  for (const uri of ["mongodb://h/a/b", "mongodb://h/a@b", "mongodb://h/my.db", "mongodb://h/a%2Fb", "mongodb://h/a$b", "mongodb://h/a%20b"]) {
+  for (const uri of ["mongodb://h/a/b", "mongodb://h/my.db", "mongodb://h/a%2Fb", "mongodb://h/a$b", "mongodb://h/a%20b"]) {
     expect(() => parseMongoUri(uri), uri).toThrow(strings.url.invalid);
   }
+  // A raw @ there: what is left of a password cut short, said so (#483).
+  expect(() => parseMongoUri("mongodb://h/a@b")).toThrow(strings.url.rawAt);
   // Percent-encoded, an @ is a name like any other.
   expect(parseMongoUri("mongodb://h/a%40b").patch.database).toBe("a@b");
 });

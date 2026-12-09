@@ -261,7 +261,7 @@ test("unknown_params_warned", () => {
   expect(leaky.password).toBeNull();
   expect(leaky.patch.database).toBeNull();
   expect(JSON.stringify(leaky)).not.toContain("s3cret");
-  expect(leaky.warnings).toEqual([strings.url.unknownParam("password"), strings.url.unknownParam("db")]);
+  expect(leaky.warnings).toEqual([strings.url.secretParamDropped("password"), strings.url.unknownParam("db")]);
 });
 
 test("ssh= and ssh-auth= as the other connection URLs", () => {
