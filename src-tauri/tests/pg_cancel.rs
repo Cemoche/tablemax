@@ -3,8 +3,9 @@
 //! is never the one cancelled. The server handles a cancel request on a connection of its
 //! own, so a request still on its way when `cancel()` returns would hit whatever the session
 //! runs next. One loop per route the driver sends cancels on: a direct connection (host
-//! resolved again), a counted one (the address the session reached), TLS, and a dial address
-//! (what an SSH tunnel's local end is to the driver).
+//! resolved again), a counted one (the address the session reached) and TLS. Through an SSH
+//! tunnel the request goes on a channel of its own (#151): that loop is in `ssh_tunnel.rs`
+//! (`an_idle_pg_cancel_through_the_tunnel_never_reaches_the_next_commit`).
 
 mod common;
 
@@ -66,12 +67,5 @@ async fn an_idle_cancel_never_reaches_the_next_commit() {
         tls.host = "127.0.0.1".into();
         tls.ssl = ssl(SslMode::Require, None);
         check_idle_cancels_never_hit_the_next_commit(&tls, "counted TLS").await;
-
-        // `pg16` does not resolve here but is in the certificate: TCP goes to `dial`.
-        let mut dial = direct.clone();
-        dial.host = "pg16".into();
-        dial.ssl = ssl(SslMode::VerifyFull, Some("ca.pem"));
-        dial.dial = Some(format!("127.0.0.1:{}", direct.port).parse().unwrap());
-        check_idle_cancels_never_hit_the_next_commit(&dial, "dial TLS").await;
     }
 }

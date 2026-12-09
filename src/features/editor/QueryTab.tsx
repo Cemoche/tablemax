@@ -1,15 +1,15 @@
 import type { EditorView } from "@codemirror/view";
 import { ChevronDown, CircleStop, Play, WandSparkles } from "lucide-react";
-import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as ipc from "../../lib/ipc";
 import { isConfirmationRequired, parseConfirmationIndices, toAppError } from "../../lib/errors";
 import { useAction, useEffectiveShortcut } from "../../lib/keymap";
 import { registerPendingFlush } from "../../lib/pendingFlush";
 import { ariaShortcut, formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
+import { onToolbarKey } from "../../lib/toolbarKeys";
 import { tip } from "../../lib/tooltip";
 import { autoLimitTexts, limitMenuValues, useAutoLimit, useAutoLimitOf } from "../../stores/autoLimit";
-import { useCatalog } from "../../stores/catalog";
 import { useChrome } from "../../stores/chrome";
 import { buildGridModel } from "../grid/editModel";
 import { MenuButton } from "../grid/MenuButton";
@@ -22,7 +22,7 @@ import { runHasResults, useQueryRuns } from "../../stores/queryRuns";
 import { useSavedQueries } from "../../stores/savedQueries";
 import { useSettings } from "../../stores/settings";
 import { type Tab, type Workspace, capabilitiesOf, sqlDialect, useWorkspaces } from "../../stores/workspaces";
-import { buildCompletionSource } from "./completion";
+import { useCatalogCompletion } from "./useCatalogCompletion";
 import { ConfirmDialog, NameDialog } from "./Dialogs";
 import { runEditorCommand } from "./editorCommands";
 import { changesSchema } from "./schemaChange";
@@ -39,24 +39,6 @@ const SAVE_DEBOUNCE_MS = 300;
 const btnBase =
   "flex h-6 shrink-0 items-center justify-center gap-1 rounded-md border border-pill-border bg-btn px-2 text-sm outline-none hover:bg-seg-sel focus-visible:focus-ring aria-expanded:bg-seg-sel disabled:text-icon-dim disabled:hover:bg-btn";
 const btn = `${btnBase} text-text`;
-
-/**
- * ← / → (Home / End) move the focus along the toolbar's buttons (WAI-ARIA toolbar); the
- * keys stay a menu's while one is open.
- */
-function onToolbarKey(e: KeyboardEvent<HTMLElement>) {
-  if (e.ctrlKey || e.metaKey || e.altKey || (e.target as Element).closest('[role="menu"]')) return;
-  const buttons = [...e.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")].filter(
-    (b) => !b.closest('[role="menu"]'),
-  );
-  const at = buttons.indexOf(document.activeElement as HTMLButtonElement);
-  if (at < 0) return;
-  const next =
-    e.key === "ArrowRight" ? at + 1 : e.key === "ArrowLeft" ? at - 1 : e.key === "Home" ? 0 : e.key === "End" ? -1 : null;
-  if (next === null) return;
-  e.preventDefault();
-  buttons[(next + buttons.length) % buttons.length]?.focus();
-}
 
 /** No element has the focus (its owner was just removed): a new editor may take it. */
 function focusIsIdle(): boolean {
@@ -138,25 +120,9 @@ export function QueryTab({ workspace, tab }: Props) {
     return () => clearTimeout(t);
   }, [running, connectionId]);
 
-  // Completion catalog of the current schema (loaded once per schema by the store); other
-  // schemas already in the store are offered as `schema.table`.
-  const { status, currentSchema: schema, database, schemas } = workspace;
-  useEffect(() => {
-    if (status === "connected") void useCatalog.getState().ensureCatalog(wsId, schema);
-  }, [wsId, schema, status, database]);
-  const wsCatalogs = useCatalog((s) => s.catalogs[wsId]);
-  const completionSource = useMemo(() => {
-    const key = schema ?? "";
-    const others = Object.entries(wsCatalogs ?? {})
-      .filter(([k]) => k !== key)
-      .map(([, e]) => e.catalog);
-    return buildCompletionSource(wsCatalogs?.[key]?.catalog ?? null, dialect, {
-      otherCatalogs: others,
-      schemas,
-      loadSchema: (s) =>
-        status === "connected" ? useCatalog.getState().ensureCatalog(wsId, s) : Promise.resolve(null),
-    });
-  }, [wsCatalogs, schema, schemas, dialect, status, wsId]);
+  // Completion catalog of the current schema; other schemas already in the store are
+  // offered as `schema.table`.
+  const completionSource = useCatalogCompletion(workspace);
 
   const env = useLiveEnv(workspace);
 

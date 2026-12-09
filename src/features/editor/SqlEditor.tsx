@@ -8,16 +8,17 @@ import {
 import { defaultKeymap, isolateHistory, toggleComment, toggleLineComment } from "@codemirror/commands";
 import { HighlightStyle, LanguageSupport, syntaxHighlighting } from "@codemirror/language";
 import { MSSQL, MySQL, PostgreSQL, type SQLDialect, SQLite } from "@codemirror/lang-sql";
-import { EditorSelection as CmSelection, Prec, RangeSetBuilder, type Text } from "@codemirror/state";
+import { EditorSelection as CmSelection, type Extension, Prec, RangeSetBuilder, type Text } from "@codemirror/state";
 import { Decoration, type DecorationSet, EditorView, ViewPlugin, type ViewUpdate, keymap } from "@codemirror/view";
 import { tags as t } from "@lezer/highlight";
 import CodeMirror from "@uiw/react-codemirror";
 import { type CSSProperties, useEffect, useMemo, useRef } from "react";
 import { FOCUS_SCOPE_ATTR, useEffectiveShortcuts } from "../../lib/keymap";
-import { isModalOpen, matchCombination, matchShortcut } from "../../lib/shortcuts";
+import { isModalOpenOver, matchCombination, matchShortcut } from "../../lib/shortcuts";
 import { strings } from "../../lib/strings";
 import { useResolvedDark } from "../../lib/theme";
 import { onModalOpen } from "../../lib/useModalFocus";
+import { ClickHouse, clickHouseUnformattable } from "./clickhouseDialect";
 import { registerEditorCommands } from "./editorCommands";
 import { type Statement, delimiterAt, splitStatements, statementAt } from "./splitStatements";
 import { isComment, tokenize } from "./sqlLexer";
@@ -47,6 +48,11 @@ interface Props {
   onNotice?: (message: string) => void;
   /** The CodeMirror view once created (null on unmount), for insert/replace from panels. */
   onView?: (view: EditorView | null) => void;
+  /**
+   * More extensions of the host's own (a size limit, the field's ARIA attributes), after
+   * the editor's. Keep the same value across renders: a new one reconfigures the editor.
+   */
+  extensions?: Extension;
 }
 
 // Mod-Enter (insertBlankLine), Mod-/ (toggleComment) and Mod-i (selectParentSyntax) are
@@ -76,12 +82,14 @@ export const DIALECTS: Record<Dialect, SQLDialect> = {
   mySql: MySQL,
   sqlite: SQLite,
   sqlServer: MSSQL,
+  clickHouse: ClickHouse,
 };
 const FORMAT_LANGUAGE = {
   postgres: "postgresql",
   mySql: "mysql",
   sqlite: "sqlite",
   sqlServer: "transactsql",
+  clickHouse: "clickhouse",
 } as const satisfies Record<Dialect, string>;
 
 type Formatter = (typeof import("sql-formatter"))["format"];
@@ -114,6 +122,10 @@ export async function formatEditor(
     (DELIMITER_LINE.test(source) || delimiterAt(state.doc.toString(), from, dialect) !== ";")
   ) {
     onNotice(strings.query.formatDelimiter);
+    return;
+  }
+  if (dialect === "clickHouse" && clickHouseUnformattable(source)) {
+    onNotice(strings.query.formatClickHouse);
     return;
   }
   const format = await loadFormatter();
@@ -284,6 +296,7 @@ export function SqlEditor({
   completionSource,
   onNotice,
   onView,
+  extensions: hostExtensions,
 }: Props) {
   // Latest callbacks and inputs, so the extensions never have to be rebuilt for them.
   const runRef = useRef(onRun);
@@ -362,7 +375,8 @@ export function SqlEditor({
           {
             // Matched like the app shortcuts (matchShortcut: letters as the layout types them).
             any: (view, e) => {
-              if (isModalOpen()) return false;
+              // Behind a dialog the app keys are off; in the dialog that holds it they act.
+              if (isModalOpenOver(view.dom)) return false;
               const k = keysRef.current;
               // Holding a combination acts once: its repeats are swallowed, not passed on.
               if (e.repeat) {
@@ -392,8 +406,9 @@ export function SqlEditor({
       // After the app keys (same precedence, later = lower): an app binding always wins.
       Prec.highest(keymap.of(CM_COMPLETION_KEYMAP)),
       keymap.of(CM_DEFAULT_KEYMAP),
+      hostExtensions ?? [],
     ],
-    [dialect, dark],
+    [dialect, dark, hostExtensions],
   );
 
   return (

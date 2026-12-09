@@ -89,3 +89,11 @@ test("redis_default_by_host_and_ssh", () => {
   // A disabled TLS to a remote host reached directly is the clear-text risk the form warns about.
   expect(tlsRisk("cache.example.com", false, "disable")).toBe("cleartext");
 });
+
+test("clickhouse_modes_and_defaults_have_no_prefer", () => {
+  // Mirror of `ssl_modes_for_clickhouse` / `default_ssl_mode_for_clickhouse` (#509).
+  expect(sslModesFor("clickHouse")).toEqual(["disable", "require", "verifyCa", "verifyFull"]);
+  expect(defaultSslModeFor("clickHouse", "ch.example.com", false)).toBe("verifyFull");
+  expect(defaultSslModeFor("clickHouse", "ch.example.com", true)).toBe("disable");
+  expect(defaultSslModeFor("clickHouse", "localhost", false)).toBe("disable");
+});

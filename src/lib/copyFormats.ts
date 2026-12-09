@@ -166,6 +166,7 @@ function boolLiteral(d: Dialect, v: boolean): string {
   switch (d) {
     case "postgres":
     case "mySql":
+    case "clickHouse": // `true` / `false` are ClickHouse's Bool literals
       return v ? "TRUE" : "FALSE";
     case "sqlite":
     case "sqlServer":
@@ -189,8 +190,10 @@ function sqlLiteral(d: Dialect, c: CellValue): string {
       return Number.isFinite(c.v) ? String(c.v) : quoteString(d, String(c.v));
     case "bytes":
       return bytesLiteral(d, c.v.hexPreview);
-    case "text":
     case "bigInt":
+      // ClickHouse: bare digits, so an Int128 / UInt256 keeps every digit whatever the column.
+      return d === "clickHouse" && /^-?\d+$/.test(c.v) ? c.v : quoteString(d, c.v);
+    case "text":
     case "decimal":
     case "json":
     case "temporal":

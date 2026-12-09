@@ -127,7 +127,7 @@ fn guard(s: &dyn Session, timeout: Duration) -> AppResult<Guard> {
             begin: None,
             local: vec![],
         },
-        Dialect::SqlServer => {
+        Dialect::SqlServer | Dialect::ClickHouse => {
             return Err(AppError::new(ErrorKind::Invalid, ENGINE_NOT_SUPPORTED));
         }
     })
@@ -158,7 +158,7 @@ fn first_keywords(dialect: Dialect) -> &'static [&'static str] {
             "SELECT", "WITH", "VALUES", "TABLE", "SHOW", "EXPLAIN", "DESCRIBE", "DESC",
         ],
         Dialect::Sqlite => &["SELECT", "WITH", "VALUES"],
-        Dialect::SqlServer => &[],
+        Dialect::SqlServer | Dialect::ClickHouse => &[],
     }
 }
 
@@ -166,7 +166,10 @@ fn first_keywords(dialect: Dialect) -> &'static [&'static str] {
 fn banned_words(dialect: Dialect) -> &'static [&'static str] {
     match dialect {
         Dialect::MySql => &["OUTFILE", "DUMPFILE"],
-        _ => &[],
+        Dialect::Postgres | Dialect::Sqlite => &[],
+        // No widget statement runs there ([`first_keywords`] is empty): the task that adds
+        // one lists its file-writing words here (ClickHouse has `INTO OUTFILE`).
+        Dialect::SqlServer | Dialect::ClickHouse => &[],
     }
 }
 
@@ -323,6 +326,8 @@ async fn rollback(s: &dyn Session) -> AppResult<()> {
     ))
 }
 
+/// A widget gets exactly one result set: the first. Its allow-list already refuses
+/// `CALL`, the one statement that sends several (#36); nothing past `result` is kept.
 fn widget_outcome(mut out: StatementOutcome) -> StatementOutcome {
     if let Some(set) = out.result.as_mut()
         && set.rows.len() > MAX_WIDGET_ROWS
@@ -331,6 +336,8 @@ fn widget_outcome(mut out: StatementOutcome) -> StatementOutcome {
         set.truncated = true;
     }
     out.rows_affected = None;
+    out.more.clear();
+    out.sets_dropped = 0;
     out
 }
 
@@ -399,6 +406,7 @@ mod tests {
             result: None,
             rows_affected: Some(0),
             elapsed_ms: 1,
+            ..Default::default()
         }
     }
 
@@ -414,6 +422,7 @@ mod tests {
             }),
             rows_affected: None,
             elapsed_ms: 7,
+            ..Default::default()
         }
     }
 
@@ -650,6 +659,27 @@ mod tests {
     }
 
     /// The lock of a session is forgotten once nobody holds it.
+    /// Whatever a session answers, a widget gets one result set (#36).
+    #[tokio::test]
+    async fn a_widget_gets_only_the_first_result_set() {
+        let q = "SELECT 1";
+        let s = Recorder::replying(MYSQL.0, MYSQL.1, move |sql| {
+            Ok(if sql == q {
+                StatementOutcome {
+                    more: vec![rows(2, false).result.unwrap()],
+                    sets_dropped: 3,
+                    ..rows(1, false)
+                }
+            } else {
+                no_rows()
+            })
+        });
+        let out = run(&s, q, WIDGET_TIMEOUT).await.unwrap();
+        assert_eq!(out.result.unwrap().rows.len(), 1);
+        assert!(out.more.is_empty());
+        assert_eq!(out.sets_dropped, 0);
+    }
+
     #[tokio::test]
     async fn turns_are_forgotten_after_use() {
         let s = Recorder::new(SQLITE.0, SQLITE.1);
@@ -913,12 +943,17 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_engines_are_refused() {
-        let s = Recorder::new(Dialect::SqlServer, "Microsoft SQL Server 2022");
-        let e = run(&s, "SELECT 1", WIDGET_TIMEOUT).await.unwrap_err();
-        assert_eq!(e.kind, ErrorKind::Invalid);
-        assert_eq!(e.message, ENGINE_NOT_SUPPORTED);
-        assert!(prepare(&s, WIDGET_TIMEOUT).await.is_err());
-        assert!(s.log().is_empty());
+        for (dialect, version) in [
+            (Dialect::SqlServer, "Microsoft SQL Server 2022"),
+            (Dialect::ClickHouse, "ClickHouse 25.8.1.1"),
+        ] {
+            let s = Recorder::new(dialect, version);
+            let e = run(&s, "SELECT 1", WIDGET_TIMEOUT).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{version}");
+            assert_eq!(e.message, ENGINE_NOT_SUPPORTED, "{version}");
+            assert!(prepare(&s, WIDGET_TIMEOUT).await.is_err(), "{version}");
+            assert!(s.log().is_empty(), "{version}");
+        }
     }
 
     /// A transaction left open could not be trusted: the session is closed and reported

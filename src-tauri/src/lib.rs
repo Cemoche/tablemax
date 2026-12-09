@@ -7,7 +7,9 @@ pub mod flags;
 pub mod history;
 pub mod import;
 pub mod manager;
+pub mod menu;
 pub mod migrate;
+pub mod peer;
 pub mod private_fs;
 pub mod relay;
 pub mod safety;
@@ -34,7 +36,9 @@ use crate::store::ConnectionStore;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     driver::tls::install_crypto_provider();
-    tauri::Builder::default()
+    // The application menu, on macOS only (`menu.rs`): elsewhere the builder comes back
+    // untouched.
+    menu::install(tauri::Builder::default())
         // File pickers are opened from Rust only (`commands::file_pick`): no dialog
         // permission is granted to the webview.
         .plugin(tauri_plugin_dialog::init())
@@ -142,6 +146,11 @@ pub fn run() {
             commands::table_count_cancel,
             commands::filters_preview_sql,
             commands::documents_filter_with,
+            commands::documents_page,
+            commands::documents_count,
+            commands::documents_fields,
+            commands::document_get,
+            commands::documents_cancel,
             commands::table_info,
             commands::table_ddl,
             commands::changes_preview,
@@ -184,6 +193,7 @@ pub fn run() {
             commands::window_minimize,
             commands::window_toggle_maximize,
             commands::window_is_maximized,
+            commands::window_is_fullscreen,
             commands::window_start_drag,
             commands::window_start_resize,
             commands::window_close,
@@ -192,22 +202,26 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
-            // A programmatic exit (`AppHandle::exit`) flushes like a window close: it
-            // is held, the main window is closed once the frontend confirmed (or after
-            // the fallback), and the app then exits as its last window closed. Exits
-            // that are not requests are out of reach: the window already gone
-            // (`code: None`), a restart (cannot be prevented), and macOS Cmd+Q, which
-            // terminates without an `ExitRequested`.
-            if let tauri::RunEvent::ExitRequested {
-                api,
-                code: Some(code),
-                ..
-            } = &event
-                && *code != tauri::RESTART_EXIT_CODE
-                && let Some(main) = app.get_webview_window("main")
-                && close_gate::on_close_requested(&main.as_ref().window())
-            {
-                api.prevent_exit();
+            // An exit request (`AppHandle::exit`: the macOS menu's Quit and ⌘Q, `menu.rs`)
+            // flushes like a window close: it is held, every open window goes through its
+            // gate (its page flushes its session, asks about pending changes, or the
+            // fallback closes it), and the app exits as its last window closes. Not held:
+            // a restart, and Tauri's own request once the last window is gone
+            // (`code: None`). Out of reach: what ends the process without an
+            // `ExitRequested` (on macOS the Dock's Quit, an Apple event and a logout are a
+            // native `terminate:`).
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {
+                let open: Vec<tauri::Window> = app
+                    .try_state::<windows::WindowRegistry>()
+                    .map(|registry| registry.open_labels())
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|label| app.get_webview_window(label))
+                    .map(|window| window.as_ref().window())
+                    .collect();
+                if close_gate::exit_requested(*code, &open) {
+                    api.prevent_exit();
+                }
             }
             // No partial export file outlives the app: running transfers are flagged
             // cancelled and their part files removed.

@@ -15,7 +15,7 @@ import {
   type WidgetRun,
   type WidgetRunStatus,
 } from "../../stores/boardRuns";
-import type { Workspace } from "../../stores/workspaces";
+import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { MAX_SAMPLE_COLUMNS, MAX_VALUE_COLUMNS, MAX_WIDGETS, WIDGET_TIMEOUT_SECS } from "./limits";
 import { Scheduler, refreshIntervalMs, type Job } from "./scheduler";
 import type { Sample } from "./types";
@@ -195,10 +195,15 @@ class BoardEngine {
   private reopened = false;
   /** `start` was asked while the board was still loading. */
   private startPending = false;
+  /** The pause the board is in was set by a block, not by the user: unblocking ends it. */
+  private pausedByBlock = false;
+  /** The database the confirmed texts were confirmed on (undefined: not known yet). */
+  private confirmedOn: string | null | undefined = undefined;
   private adHoc: AdHoc[] = [];
   /** The widgets of the board shown, by id. */
   private widgets = new Map<string, Widget>();
   private readonly unsubscribe: () => void;
+  private readonly unfollow: () => void;
 
   constructor(private readonly tabId: string) {
     useBoardRuns.getState().ensure(tabId);
@@ -206,6 +211,28 @@ class BoardEngine {
     this.unsubscribe = useBoardRuns.subscribe((s) => {
       if (!s.tabs[tabId]) this.dispose();
     });
+    // The tab's workspace, whether or not the tab is shown: a session must not stay open on
+    // a database the workspace has left, nor be kept after its connection went.
+    this.unfollow = useWorkspaces.subscribe((state, prev) => {
+      if (state.workspaces !== prev.workspaces) this.followWorkspace(state.workspaces);
+    });
+  }
+
+  /**
+   * The workspace that holds the tab changed its database, its connection or its id while
+   * nothing may be showing the tab: the inputs follow at once (a hook that is mounted brings
+   * the same values with its next render).
+   */
+  private followWorkspace(workspaces: readonly Workspace[]): void {
+    const inputs = this.inputs;
+    if (this.disposed || !inputs) return;
+    const ws = workspaces.find((w) => w.tabs.some((t) => t.id === this.tabId));
+    // Not a tab of the store (closing: `drop` ends this engine).
+    if (!ws) return;
+    const connected = ws.status === "connected";
+    if (ws.id === inputs.workspaceId && connected === inputs.connected && ws.database === inputs.database) return;
+    this.inputs = { ...inputs, workspaceId: ws.id, connected, database: ws.database };
+    this.reconcile();
   }
 
   attach(): void {
@@ -245,8 +272,26 @@ class BoardEngine {
   }
 
   setPaused(paused: boolean): void {
+    // The user's own pause: nothing but the user ends it.
+    this.pausedByBlock = false;
     useBoardRuns.getState().update(this.tabId, { paused });
     this.apply();
+  }
+
+  /** The board waits for the user (a confirmation, a lost connection): paused until then. */
+  private block(blocked: "confirm" | "connectionLost"): void {
+    if (this.state()?.paused === false) this.pausedByBlock = true;
+    useBoardRuns.getState().update(this.tabId, { blocked, paused: true });
+  }
+
+  /**
+   * What the board was waiting for came: the pause the block set ends with it. A board the
+   * user had paused before stays paused.
+   */
+  private unblock(patch: { started?: boolean } = {}): void {
+    const paused = this.pausedByBlock ? false : (this.state()?.paused ?? false);
+    this.pausedByBlock = false;
+    useBoardRuns.getState().update(this.tabId, { ...patch, blocked: null, paused });
   }
 
   refresh(widgetId?: string): void {
@@ -261,7 +306,7 @@ class BoardEngine {
     // The texts are the tab's; the start is the board's.
     store.confirmSql(this.tabId, sqls);
     if (!this.showsItsBoard()) this.startPending = true;
-    else if (tab.blocked === "confirm") store.update(this.tabId, { started: true, blocked: null, paused: false });
+    else if (tab.blocked === "confirm") this.unblock({ started: true });
     else store.update(this.tabId, { started: true });
     this.reconcile();
   }
@@ -270,7 +315,7 @@ class BoardEngine {
     if (this.state()?.blocked !== "connectionLost") return;
     this.reopened = false;
     this.forgetSession(true);
-    useBoardRuns.getState().update(this.tabId, { blocked: null, paused: false });
+    this.unblock();
     this.apply();
   }
 
@@ -301,9 +346,18 @@ class BoardEngine {
     const store = useBoardRuns.getState();
     const now = tick();
 
+    // A confirmation is for a text on a database: on another one the same text is another
+    // query, to confirm again (whether or not a session was open when the workspace moved).
+    if (inputs.connected) {
+      if (this.confirmedOn !== undefined && this.confirmedOn !== inputs.database) store.forgetConfirmed(this.tabId);
+      this.confirmedOn = inputs.database;
+    }
+
     if (this.sessionFor !== null) {
       if (!inputs.connected || inputs.workspaceId !== this.sessionFor.workspaceId) {
-        // The backend closed the session with its workspace.
+        // The backend closes the session with its workspace (a disconnect, a reconnect in
+        // place): the query in flight is cancelled first, in case it is still there.
+        this.supersede(true);
         this.forgetSession(false);
       } else if (inputs.database !== this.sessionFor.database) {
         // The workspace moved to another database: what is shown belongs to the old one.
@@ -479,7 +533,7 @@ class BoardEngine {
   /** No answer within the deadline: the session is given up, and the board waits for "Retry". */
   private sessionStuck(): void {
     this.forgetSession(true);
-    useBoardRuns.getState().update(this.tabId, { blocked: "connectionLost", paused: true });
+    this.block("connectionLost");
   }
 
   /**
@@ -606,12 +660,12 @@ class BoardEngine {
         if (run) store.setStatus(this.tabId, id, settledStatus(run));
       } else {
         store.failed(this.tabId, id, error, "error");
-        store.update(this.tabId, { blocked: "connectionLost", paused: true });
+        this.block("connectionLost");
       }
     } else if (error.kind === "confirmationRequired") {
       // The connection now confirms every query: the board waits for the user.
       this.scheduler.abandon(id);
-      store.update(this.tabId, { blocked: "confirm", paused: true });
+      this.block("confirm");
       this.reconcile();
     } else if (error.kind === "invalid") {
       // Not a read: it will never run as it is.
@@ -664,6 +718,7 @@ class BoardEngine {
     this.startPending = false;
     document.removeEventListener("visibilitychange", this.onVisibility);
     this.unsubscribe();
+    this.unfollow();
     this.rejectAdHoc();
     // Whoever waits for an answer stops waiting (and its deadline timer goes).
     this.abortWire?.(CANCELLED);
@@ -681,6 +736,20 @@ function engineFor(tabId: string): BoardEngine {
     engines.set(tabId, engine);
   }
   return engine;
+}
+
+/**
+ * The run of one widget of the board `boardId` shown in the tab `tabId`, read by its own
+ * frame: a result that arrives draws that frame again, not the board. Like `BoardRunner.runs`,
+ * it is an idle run while the stored one is another board's or another query's (just edited).
+ */
+export function useWidgetRun(tabId: string, boardId: string, widget: Widget): WidgetRun {
+  const run = useBoardRuns((s) => {
+    const tab = s.tabs[tabId];
+    return tab !== undefined && tab.boardId === boardId ? tab.widgets[widget.id] : undefined;
+  });
+  const sql = widget.sql;
+  return useMemo(() => (run !== undefined && run.sql === sql ? run : idleRun(sql)), [run, sql]);
 }
 
 /**

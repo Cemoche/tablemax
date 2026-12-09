@@ -43,19 +43,28 @@ sha1 = "0.11.0"
 sha2 = "0.11.1"
 pbkdf2 = { version = "0.13.0", default-features = false, features = ["hmac"] }
 # rustls with ring only (no aws-lc, no OpenSSL): re-check `cargo tree` when adding a feature.
-mongodb = { version = "3.9", default-features = false, features = ["compat-3-0-0", "rustls-tls", "dns-resolver"] }
+# socks5-proxy: how the driver reaches an SSH tunnel's authenticated loopback end (ssh/socks.rs).
+mongodb = { version = "3.9", default-features = false, features = ["compat-3-0-0", "rustls-tls", "dns-resolver", "socks5-proxy"] }
 # Byte search for the CSV reader (`transfer/csv_in.rs`); already in the tree.
 memchr = "2"
 
 [target.'cfg(unix)'.dependencies]
 # O_NOFOLLOW / O_NONBLOCK for reading settings.json through one handle (#53); already in the tree.
 libc = "0.2"
+# Asks a descriptor of this process for its socket addresses (peer.rs); already in the tree.
+socket2 = "0.6"
 
 [dev-dependencies]
+# Tauri's mock runtime: the app `menu::install` builds off macOS has no menu (menu.rs tests).
+tauri = { version = "2", features = ["test"] }
+# The accelerator parser Tauri's menus use (already in the tree through tauri, same features).
+muda = { version = "0.20", default-features = false }
 tempfile = "3"
 url = "2"
 rand = "0.10"
 tokio = { version = "1", features = ["time", "test-util"] }
+# Resets a test connection (SO_LINGER 0) on every platform; already in the tree.
+socket2 = "0.6"
 # The parser of the `csv` crate: the CSV reader is compared with it in a test.
 csv-core = "0.1"
 
