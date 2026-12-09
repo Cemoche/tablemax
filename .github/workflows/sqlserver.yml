@@ -19,6 +19,7 @@ on:
       - "scripts/test-dbs.sh"
       - "scripts/test-secrets.sh"
       - "src-tauri/src/driver/sqlserver/**"
+      - "src-tauri/src/safety/**"
       - "src-tauri/tests/sqlserver_*.rs"
   workflow_dispatch:
 
@@ -74,6 +75,19 @@ jobs:
             | tr -d '[:space:]')
           echo "fixture.orders rows seen by reader: $rows"
           test "$rows" = 4
+      # What safe mode's T-SQL reader (src-tauri/src/safety/tsql.rs) takes for granted
+      # about how SQL Server reads a text, asked to the server itself; the answers to the
+      # questions it does not depend on are printed for the driver tasks. Twice: "…" is a
+      # string with QUOTED_IDENTIFIER OFF (sqlcmd's default) and a name with it ON (-I).
+      - name: SQL Server reads T-SQL the way safe mode relies on
+        run: |
+          for quoted_identifier in "" "-I"; do
+            echo "::group::sqlcmd ${quoted_identifier:-(QUOTED_IDENTIFIER OFF)}"
+            docker compose -p "$TABLEMAX_TEST_PROJECT" -f docker-compose.test.yml exec -T mssql \
+              /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Tablemax-test-1 \
+              $quoted_identifier -b -W -s '|' -i /dev/stdin < tests/docker/mssql-lexing-probe.sql
+            echo "::endgroup::"
+          done
       - name: cargo test, SQL Server tests only
         run: |
           eval "$(scripts/test-dbs.sh env)"

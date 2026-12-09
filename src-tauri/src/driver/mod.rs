@@ -1,4 +1,5 @@
 pub mod accounts;
+pub mod bulk;
 pub mod cancel;
 pub mod catalog;
 pub mod clickhouse;
@@ -31,6 +32,7 @@ use crate::ssh::tunnel::SshTunnel;
 use crate::store::MongoSettings;
 use crate::traffic::Traffic;
 use crate::value::CellValue;
+use bulk::{BulkOutcome, BulkReceiver, BulkTarget};
 use cancel::StatementCancel;
 use catalog::{Catalog, DbRoutine};
 use dml::ApplyOutcome;
@@ -181,12 +183,46 @@ pub struct ResultSet {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct StatementOutcome {
+    /// The statement's (first) result set; `None` for a statement that returned no rows.
     pub result: Option<ResultSet>,
     pub rows_affected: Option<u64>,
     pub elapsed_ms: u64,
+    /// The result sets the same statement sent after `result`, in order: a MySQL / MariaDB
+    /// `CALL` sends one per SELECT its procedure runs (#36). Empty (and absent on the wire)
+    /// for every statement that returns one set or none, so a caller that reads `result`
+    /// alone (boards, exports, history, `query`) sees what it always saw. Rows are capped
+    /// for the whole statement (`MAX_RESULT_ROWS`), sets at `MAX_RESULT_SETS`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more: Vec<ResultSet>,
+    /// Result sets read past `MAX_RESULT_SETS` and not kept (absent on the wire when 0).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub sets_dropped: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// A statement that failed. `received`: the result sets it had sent before the error, for
+/// an engine that sends several for one statement (a MySQL / MariaDB procedure that
+/// raises an error after a SELECT), as the mysql client prints them before the error.
+/// `None` when nothing complete came first, and always for a cancel or a lost link.
+#[derive(Debug)]
+pub struct ExecFailure {
+    pub error: AppError,
+    pub received: Option<StatementOutcome>,
+}
+
+impl From<AppError> for ExecFailure {
+    fn from(error: AppError) -> Self {
+        ExecFailure {
+            error,
+            received: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -295,6 +331,8 @@ pub(crate) fn not_a_read() -> AppError {
 /// `stream_rows` runs reads only, whatever the safe mode: refused before anything runs
 /// unless the safe-mode classifier calls `sql` a plain read (a write, a lock, a side-effect
 /// function, several statements: never streamed). Each driver also requires result columns.
+/// SQL Server is the exception for "several statements": a T-SQL read may be several
+/// `SELECT`s (`safety::classify`), so its `stream_rows` has to check that itself.
 pub(crate) fn refuse_unless_read(d: Dialect, sql: &str) -> AppResult<()> {
     match crate::safety::classify(d, sql) {
         crate::safety::StatementClass::Read => Ok(()),
@@ -366,6 +404,11 @@ pub trait Session: SessionBase {
     /// The `CREATE` statement(s) of a table or view (`NotFound` if absent).
     async fn table_ddl(&self, obj: &ObjectRef) -> AppResult<String>;
     async fn execute(&self, sql: &str) -> AppResult<StatementOutcome>;
+    /// `execute` for the SQL tab: a failure also carries the result sets the statement
+    /// sent before its error (see [`ExecFailure`]). The default has none to report.
+    async fn execute_with_received(&self, sql: &str) -> Result<StatementOutcome, ExecFailure> {
+        self.execute(sql).await.map_err(ExecFailure::from)
+    }
     /// Functions and procedures of `schema` (PostgreSQL: every non-system schema when
     /// `None`). SQLite has none.
     async fn list_routines(&self, schema: Option<&str>) -> AppResult<Vec<DbRoutine>>;
@@ -391,6 +434,29 @@ pub trait Session: SessionBase {
     /// (`safety::classify`), one that returns no columns, or more than one statement is
     /// `Invalid`, refused before anything runs. Nothing else runs on the session meanwhile.
     async fn stream_rows(&self, _stmt: &Statement, _out: RowSender) -> AppResult<u64> {
+        Err(not_supported())
+    }
+    /// Writes every row of `rx` to `target` in one transaction, for a file import (see
+    /// `bulk`): `prelude` (the caller's statements, one each, e.g. a `CREATE TABLE`) then
+    /// multi-row `INSERT`s, every value a bound parameter, and one `COMMIT`. All or
+    /// nothing. `Ok` without `failure`: committed. `Ok` with a `failure`: rolled back, with
+    /// the line (or line range) the database refused. `Err`: rolled back too (`Cancelled`
+    /// when `cancelled` says so or `canceller()` interrupts a statement, a lost
+    /// connection, a refused target), except the error `bulk::outcome_unknown` recognises:
+    /// the commit was interrupted and nobody knows whether the rows were written.
+    /// `progress` gets the rows written so far after each statement. The next batch is
+    /// taken from `rx` only once the server took the previous one. Nothing else runs on
+    /// the session meanwhile, and no transaction or lock outlives the call (a transaction
+    /// that cannot be rolled back closes the connection: the session is then lost).
+    /// A write: the caller applies safe mode before calling (`safety::needs_confirmation`).
+    async fn insert_batches(
+        &self,
+        _prelude: &[String],
+        _target: &BulkTarget,
+        _rx: BulkReceiver,
+        _cancelled: &(dyn Fn() -> bool + Send + Sync),
+        _progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> AppResult<BulkOutcome> {
         Err(not_supported())
     }
     /// The structure of a table as it is in the database now, with what the engine's
@@ -1173,6 +1239,45 @@ mod tests {
         }
     }
 
+    /// A statement with one set or none looks on the wire as it always did, and an outcome
+    /// without the fields (older frontends, saved snapshots) still reads (#36).
+    #[test]
+    fn extra_result_sets_are_additive_on_the_wire() {
+        let set = ResultSet {
+            columns: vec![ColumnMeta {
+                name: "a".into(),
+                type_name: "int".into(),
+            }],
+            rows: vec![vec![CellValue::Int(1)]],
+            truncated: false,
+        };
+        let one = StatementOutcome {
+            result: Some(set.clone()),
+            elapsed_ms: 3,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&one).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"result": {"columns": [{"name": "a", "typeName": "int"}],
+                "rows": [[{"t": "int", "v": 1}]], "truncated": false},
+                "rowsAffected": null, "elapsedMs": 3})
+        );
+        assert_eq!(serde_json::from_value::<StatementOutcome>(json).unwrap(), one);
+        let several = StatementOutcome {
+            more: vec![set],
+            sets_dropped: 4,
+            ..one
+        };
+        let json = serde_json::to_value(&several).unwrap();
+        assert_eq!(json["more"][0]["rows"][0][0]["v"], 1);
+        assert_eq!(json["setsDropped"], 4);
+        assert_eq!(
+            serde_json::from_value::<StatementOutcome>(json).unwrap(),
+            several
+        );
+    }
+
     #[tokio::test]
     async fn stream_rows_is_not_supported_by_default() {
         let (tx, mut rx) = tokio::sync::mpsc::channel(STREAM_QUEUE);
@@ -1188,6 +1293,33 @@ mod tests {
             err.message
         );
         assert!(rx.recv().await.is_none(), "nothing sent");
+    }
+
+    #[tokio::test]
+    async fn insert_batches_is_not_supported_by_default() {
+        let (tx, rx) = tokio::sync::mpsc::channel(bulk::BULK_QUEUE);
+        let target = BulkTarget {
+            object: ObjectRef {
+                schema: None,
+                name: "t".into(),
+            },
+            columns: vec![bulk::BulkColumn {
+                name: "id".into(),
+                base_type: "integer".into(),
+                binary: false,
+            }],
+        };
+        let err = StubDocuments
+            .insert_batches(&[], &target, rx, &|| false, &|_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid);
+        assert!(
+            err.message.contains("not supported by this connection"),
+            "{}",
+            err.message
+        );
+        assert!(tx.is_closed(), "the rows are not read");
     }
 
     #[tokio::test]

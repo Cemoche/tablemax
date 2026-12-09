@@ -13,6 +13,11 @@ export interface MenuEntry {
   shortcut?: string;
   /** Set on every item of a radio menu (one choice among several): the current one is true. */
   checked?: boolean;
+  /**
+   * Why the item cannot be chosen now: it stays in the menu, off (`aria-disabled`, so it
+   * keeps the focus and its tooltip, #110), with this reason as its tooltip.
+   */
+  off?: string | null;
   onSelect: () => void;
 }
 
@@ -33,8 +38,9 @@ interface Props {
   disabled?: boolean;
 }
 
+// An off item is in --text-2 and takes no fill (--text-2 does not read on --seg-sel).
 const itemClass =
-  "flex w-full items-center gap-2 rounded-md px-2 py-1 text-left whitespace-nowrap outline-none hover:bg-seg-sel focus-visible:bg-seg-sel focus-visible:focus-ring-inset";
+  "flex w-full items-center gap-2 rounded-md px-2 py-1 text-left whitespace-nowrap outline-none hover:bg-seg-sel focus-visible:bg-seg-sel focus-visible:focus-ring-inset aria-disabled:text-text-2 aria-disabled:hover:bg-transparent aria-disabled:focus-visible:bg-transparent";
 
 /**
  * A button that opens a menu below it (WAI-ARIA menu button): the focus moves to the checked
@@ -124,7 +130,11 @@ export function MenuButton({
               aria-label={item.ariaLabel ?? item.label}
               aria-keyshortcuts={item.shortcut ? ariaShortcut(item.shortcut) : undefined}
               tabIndex={-1}
+              aria-disabled={item.off ? true : undefined}
+              {...tip(item.off)}
               onClick={() => {
+                // Off: the menu stays open on it, with its reason.
+                if (item.off) return;
                 close(true);
                 item.onSelect();
               }}

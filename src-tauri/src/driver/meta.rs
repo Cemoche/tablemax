@@ -1,6 +1,8 @@
 //! Table metadata shared by every driver (`Session::table_info`): columns, keys, indexes,
 //! foreign keys, and the row key that decides whether the grid may edit the table.
 
+use std::cmp::Ordering;
+
 use serde::{Deserialize, Serialize};
 
 use super::{ObjectKind, ObjectRef};
@@ -10,7 +12,11 @@ use crate::error::{AppError, ErrorKind};
 #[serde(rename_all = "camelCase")]
 pub struct ColumnInfo {
     pub name: String,
-    /// PostgreSQL: `format_type`; MySQL/MariaDB: `COLUMN_TYPE`; SQLite: the declared type.
+    /// PostgreSQL: `format_type` (`character varying(20)[]`, `timestamp with time zone`,
+    /// an enum or domain off the search path schema-qualified); MySQL/MariaDB:
+    /// `COLUMN_TYPE` in MySQL 8.0.19+'s form on both (`int(11)` → `int`, `year(4)` →
+    /// `year`; a signed `tinyint(1)` and ZEROFILL widths kept, see `mysql::integer_type`);
+    /// SQLite: the declared type.
     pub type_name: String,
     /// The type without its modifier, for casting a value compared with or written to the
     /// column (a cast to `varchar(5)` / `numeric(12,2)` would truncate or round it first;
@@ -48,7 +54,11 @@ pub struct IndexInfo {
     pub columns: Vec<String>,
     pub unique: bool,
     pub primary: bool,
-    /// `CREATE INDEX ...` when the engine has one (PostgreSQL, SQLite named indexes).
+    /// `CREATE INDEX ...` when the engine has one: PostgreSQL (`pg_get_indexdef`), SQLite
+    /// named indexes, MySQL/MariaDB (written from `information_schema.STATISTICS`, the
+    /// primary key as `ALTER TABLE … ADD PRIMARY KEY`; with the method and `INVISIBLE` /
+    /// `IGNORED`, without the index COMMENT or a FULLTEXT `WITH PARSER`, which the catalog
+    /// does not give: the server's own DDL shows them).
     pub definition: Option<String>,
 }
 
@@ -60,7 +70,10 @@ pub struct ForeignKeyInfo {
     pub ref_schema: Option<String>,
     pub ref_table: String,
     pub ref_columns: Vec<String>,
-    /// `NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL` or `SET DEFAULT`, as the server reports.
+    /// `NO ACTION`, `RESTRICT`, `CASCADE`, `SET NULL` or `SET DEFAULT`, as the server reports,
+    /// except MySQL/MariaDB `RESTRICT`, read `NO ACTION` (one immediate check in InnoDB,
+    /// synonyms in MariaDB, whose default reads `RESTRICT`) but on a MySQL NDB table, where
+    /// `NO ACTION` is a deferred check.
     pub on_update: String,
     pub on_delete: String,
 }
@@ -76,7 +89,8 @@ pub struct TableInfo {
     pub indexes: Vec<IndexInfo>,
     pub foreign_keys: Vec<ForeignKeyInfo>,
     /// Columns identifying one row: the primary key, else the first (by name) unique
-    /// index whose columns are all NOT NULL, else `None`.
+    /// index whose columns are all NOT NULL, else `None`. Never a partial index (unique on
+    /// a subset of the rows), an index with an expression part, or an invalid one.
     pub row_key: Option<Vec<String>>,
     /// SQLite: a table with a rowid (not `WITHOUT ROWID`, not a view). Always false elsewhere.
     pub has_rowid: bool,
@@ -94,8 +108,8 @@ impl TableInfo {
 }
 
 /// The row key (see [`TableInfo::row_key`]). `candidates` are the unique indexes that may
-/// serve as a key: drivers leave out partial indexes, which are only unique on a subset.
-/// An expression part never matches a column, so such an index is skipped.
+/// serve as a key: drivers leave out partial indexes, which are only unique on a subset,
+/// and indexes with an expression part, whose text could match a column named like it.
 pub fn derive_row_key<'a>(
     primary_key: &[String],
     candidates: impl IntoIterator<Item = &'a IndexInfo>,
@@ -126,9 +140,14 @@ pub fn non_null_default(default: Option<String>) -> Option<String> {
     })
 }
 
-/// Primary index first, then by name.
+/// The order of [`TableInfo::indexes`]: primary index first, then by name.
+pub fn index_order(a: &IndexInfo, b: &IndexInfo) -> Ordering {
+    b.primary.cmp(&a.primary).then_with(|| a.name.cmp(&b.name))
+}
+
+/// Primary index first, then by name ([`index_order`]).
 pub fn sort_indexes(indexes: &mut [IndexInfo]) {
-    indexes.sort_by(|a, b| b.primary.cmp(&a.primary).then_with(|| a.name.cmp(&b.name)));
+    indexes.sort_by(index_order);
 }
 
 #[cfg(test)]

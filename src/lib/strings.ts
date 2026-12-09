@@ -2,6 +2,10 @@
 const truncatedNote = (rows: number, truncated: boolean) =>
   truncated ? ` (truncated to first ${rows.toLocaleString("en-US")})` : "";
 
+/** A set of a several-set statement cut by the statement's row limit (#36). */
+const cutNote = (cutAt: number | null) =>
+  cutAt === null ? "" : ` (cut: ${cutAt.toLocaleString("en-US")} rows at most per statement)`;
+
 /** Longest table name a question prints; the rest is cut (a name is data, of any length). */
 const NAME_MAX = 60;
 /** Direction controls, which a name must not smuggle into a sentence (they reorder what follows). */
@@ -174,6 +178,10 @@ export const strings = {
     statementLabel: (n: number) => `Statement ${n}`,
     confirmRun: "Run",
     confirmCancel: "Cancel",
+    /** A hidden or text-reordering character of a statement, drawn as a marked escape. */
+    hiddenChar: (codePoint: string) => `hidden character ${codePoint}`,
+    hiddenCharsShown:
+      "These statements hold hidden or text-reordering characters: each is shown as a marked escape, in a dashed box. What runs holds the characters themselves.",
   },
   windowTitle: { separator: " — " },
   driver: {
@@ -182,6 +190,7 @@ export const strings = {
     mariaDb: "MariaDB",
     sqlite: "SQLite",
     sqlServer: "SQL Server",
+    clickHouse: "ClickHouse",
     mongoDb: "MongoDB",
     redis: "Redis",
   },
@@ -450,9 +459,33 @@ export const strings = {
     resultTab: (n: number) => `Result ${n}`,
     resultHeader: (rows: number, ms: number, truncated = false) =>
       `${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"}${truncatedNote(rows, truncated)} · ${ms} ms`,
+    /**
+     * The header of one result set of a statement that sent several (a MySQL CALL, #36), or of
+     * a set it sent before it failed. `dropped`: the statement's sets past the limit, not kept;
+     * `cutAt`: the statement's row limit when this set was cut by it. The time is the statement's.
+     */
+    setHeader: (
+      set: number,
+      sets: number,
+      dropped: number,
+      rows: number,
+      ms: number,
+      cutAt: number | null,
+      beforeError: boolean,
+    ) =>
+      `Set ${set} of ${sets}${dropped > 0 ? ` (${dropped.toLocaleString("en-US")} more not kept)` : ""}${beforeError ? ", sent before the error" : ""} · ${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"}${cutNote(cutAt)} · ${ms} ms`,
     noData: "No rows: this run returned no result set (see Message)",
     statementRows: (stmt: number, rows: number, ms: number, truncated = false) =>
       `Statement ${stmt}: ${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"} returned${truncatedNote(rows, truncated)} (${ms} ms)`,
+    /** Message: a statement that sent several result sets (#36); `cutAt` as in `setHeader`, when any set was cut. */
+    statementSets: (stmt: number, sets: number, rows: number, ms: number, cutAt: number | null) =>
+      `Statement ${stmt}: ${sets.toLocaleString("en-US")} result sets, ${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"} returned${cutNote(cutAt)} (${ms} ms)`,
+    /** Message: the result sets read past the limit of sets per statement and not kept (#36). */
+    setsDropped: (stmt: number, dropped: number, kept: number) =>
+      `Statement ${stmt}: ${dropped.toLocaleString("en-US")} more result ${dropped === 1 ? "set was" : "sets were"} read and not kept (${kept.toLocaleString("en-US")} at most per statement)`,
+    /** Message: what a statement sent before it failed, shown in Data (#36); its error follows. */
+    receivedBeforeError: (stmt: number, sets: number, rows: number) =>
+      `Statement ${stmt}: ${sets.toLocaleString("en-US")} result ${sets === 1 ? "set" : "sets"} (${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"}) received before the error, shown in Data`,
     rowsAffected: (stmt: number, rows: number, ms: number) =>
       `Statement ${stmt}: ${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"} affected (${ms} ms)`,
     done: (stmt: number, ms: number) => `Statement ${stmt}: done (${ms} ms)`,
@@ -466,6 +499,8 @@ export const strings = {
     formatFailed: "Could not format: the SQL could not be parsed",
     // Plan 4 review fixes.
     formatDelimiter: "Formatting is not available for scripts with DELIMITER lines",
+    formatClickHouse:
+      "Formatting is not available for INSERT statements with inline data or for nested block comments",
   },
   sidebar: {
     label: "Sidebar",
@@ -1070,6 +1105,83 @@ export const strings = {
     // Task 13
     changes: {
       label: "Structure changes",
+      title: (n: number) => `Structure changes (${n.toLocaleString("en-US")})`,
+      listLabel: "Changes to commit",
+      badge: {
+        addColumn: "Add column",
+        alterColumn: "Change column",
+        dropColumn: "Drop column",
+        addIndex: "Add index",
+        dropIndex: "Drop index",
+        renameTable: "Rename table",
+      },
+      /** What a change does, in words (names and typed fragments are shown as text, cut). */
+      renamedTo: (name: string) => `rename to ${name}`,
+      typeTo: (type: string) => `type ${type}`,
+      nullable: "NULL allowed",
+      notNull: "NOT NULL",
+      defaultTo: (expression: string) => `default ${expression}`,
+      defaultNull: "default NULL",
+      noDefault: "no default",
+      commentSet: "comment changed",
+      commentCleared: "comment removed",
+      indexOn: (columns: string) => `on ${columns}`,
+      unique: "unique",
+      tableTo: (from: string, to: string) => `${from} to ${to}`,
+      detailSeparator: ", ",
+      /** A name or typed fragment cut for display. */
+      ellipsis: "…",
+      undo: "Undo",
+      undoLabel: (badge: string, name: string) => `Undo: ${badge} ${name}`,
+      /** A destructive change says so in words next to its icon, never by colour alone. */
+      dropsData: "Destructive: deletes the column and its data",
+      mayLoseData: "May lose data: the server's SQL mode is not strict, so values that do not fit the new type are cut silently",
+      refused: (reason: string) => `Refused: ${reason}`,
+      sqlTitle: "SQL of the commit",
+      sqlLabel: "Statements the commit will run",
+      statementLabel: (n: number) => `Statement ${n.toLocaleString("en-US")}`,
+      sqlPending: "Reading the table and planning the SQL…",
+      /** Announced once per preview (a polite live region). */
+      sqlReady: (n: number) =>
+        `SQL ready: ${n.toLocaleString("en-US")} ${n === 1 ? "statement" : "statements"}. Nothing has run yet.`,
+      allOrNothing: "All statements run in one transaction: all or nothing.",
+      /** Said next to `safety.hiddenCharsShown` when the SQL holds hidden characters. */
+      copyKeepsHidden: "Copy SQL copies them as they are.",
+      /** The columns of an added index past the ones listed. */
+      moreColumns: (n: number) => `and ${n.toLocaleString("en-US")} more`,
+      copy: "Copy SQL",
+      copied: "Copied",
+      copyFailed: "Could not copy to the clipboard",
+      previewFailed: (message: string) => `Could not plan the SQL: ${message}`,
+      retry: "Retry",
+      notesLabel: "Notes from the database",
+      notes: {
+        tableRebuild:
+          "SQLite cannot make these changes in place: the table is rebuilt (a new table is created, the rows are copied, then it replaces the old one). This can take a while on a large table.",
+        nonTransactional:
+          "These statements do not run in one transaction: if one fails, the ones before it stay applied.",
+        notStrictSqlMode:
+          "The server's SQL mode is not strict: a type change may cut or change stored values without an error.",
+        indexesAffected: (names: string) => `Dropping a column also drops these indexes: ${names}`,
+        /** A note of a kind this version cannot explain: said, with its kind, never hidden. */
+        unknown: (kind: string) => `The database reports something this version cannot explain (${kind}).`,
+        /** The names past the ones listed. */
+        moreNames: (n: number) => `and ${n.toLocaleString("en-US")} more`,
+        nameSeparator: ", ",
+      },
+      /** Commit is off until the SQL of the changes as they are now is on screen. */
+      previewFirst: "Commit is available once the SQL of these changes is shown below.",
+      /** The backend planned different statements than the ones shown: nothing ran. */
+      tableChanged:
+        "The table changed since this SQL was planned, so nothing was committed. Review the new SQL below, then commit again.",
+      /** `tab`: the title of the tab holding them (null: not known); it may be in the other pane. */
+      rowChangesElsewhere: (tab: string | null, otherPane: boolean) =>
+        `${tab === null ? "Another tab" : `The tab "${tab}"`}${otherPane ? " in the other pane" : ""} has pending row changes for this table: commit or discard them there first.`,
+      structureCommitRunning: "The structure of this table is being changed: wait for that commit to end.",
+      /** Never "failed" nor "done": the connection was lost while the commit ran. */
+      outcomeUnknown:
+        "The connection was lost during the commit: the structure changes may or may not have been applied. The structure is read again; check it, then reload the table before committing again.",
+      nothingApplied: "Nothing was applied; the changes are still pending.",
     },
     // Task 14
     columns: {
@@ -1527,7 +1639,38 @@ export const strings = {
       ellipsis: "…",
     },
     // Task 9
-    canvas: {},
+    canvas: {
+      /** The tab's toolbar and its group of view controls. */
+      toolbar: "Diagram",
+      viewGroup: "View",
+      zoomOut: "Zoom Out",
+      zoomIn: "Zoom In",
+      /** The zoom level, the text of the button that resets it. */
+      zoomPercent: (zoom: number) => `${Math.round(zoom * 100)}%`,
+      /** That button's name: its text, then what it does. */
+      zoomReset: (percent: string) => `Zoom ${percent}, reset to 100%`,
+      zoomResetHint: "Actual Size (100%)",
+      /** Said politely once a change of zoom settles. */
+      zoomAnnounce: (percent: string) => `Zoom ${percent}`,
+      fit: "Fit",
+      fitHint: "Show the whole diagram",
+      keysOnly: "Keys Only",
+      keysOnlyHint: "Show only primary and foreign key columns",
+      refresh: "Refresh",
+      refreshHint: "Read the schema again",
+      openData: "Open Data",
+      openDataHint: "Open the selected table's data (or double-click it)",
+      /** After "Open Data" in its name, for a screen reader: the table it opens. */
+      openDataOf: (table: string) => `: ${table}`,
+      /** The canvas area (it takes the focus): Enter opens the selected table. */
+      area: "Diagram canvas",
+      /** The tables are being placed (in a worker). */
+      layingOut: "Laying out…",
+      layoutCancelled: "Layout cancelled",
+      layoutFailed: "The diagram could not be laid out.",
+      /** A schema read without a single table. */
+      empty: "This schema has no tables.",
+    },
     // Task 10
     layout: {},
     // Task 11
@@ -1726,11 +1869,92 @@ export const strings = {
     unreadable: "This board could not be read.",
     loadFailed: (message: string) => `Could not load the board: ${message}`,
     saveFailed: (message: string) => `Could not save the board: ${message}`,
+    /** `board_save` got no answer in time (the change is given up). */
+    saveNoAnswer: (seconds: number) => `the board store did not answer within ${seconds} s`,
+    /** A save nobody waits for any more (its tab was closed or left): error kind `cancelled`. */
+    saveCancelled: "save cancelled",
     noWidgets: "This board has no widgets yet.",
     choose: "Select a board in the list.",
     /** A board tab on a connection without metrics boards (restored from another version or connection kind). */
     unavailable: "Metrics boards are not available on this connection.",
     closeTab: "Close tab",
+    /** The live board (features/boards/BoardTab): its bar, its banners. */
+    toolbar: "Board actions",
+    refreshAll: "Refresh All",
+    pause: "Pause",
+    resume: "Resume",
+    /** The layout lock: no handles, no gestures (the widgets keep refreshing). */
+    lock: "Lock layout",
+    unlock: "Unlock layout",
+    lockHint: "Lock the layout: widgets can no longer be moved or resized",
+    unlockHint: "Unlock the layout",
+    /** The board's state, next to its name. */
+    paused: "Paused",
+    /**
+     * How many widgets show a failure or a refusal, said once for the board (its frames
+     * carry their own message as plain text); "" when none.
+     */
+    problems: (failed: number, refused: number) => {
+      const widgets = (n: number) => (n === 1 ? "1 widget" : `${n.toLocaleString("en-US")} widgets`);
+      if (failed > 0 && refused > 0) return `${widgets(failed)} failed, ${refused.toLocaleString("en-US")} refused`;
+      if (failed > 0) return `${widgets(failed)} failed`;
+      return refused > 0 ? `${widgets(refused)} refused` : "";
+    },
+    /** A widget's refresh rate, in the confirmation of "confirm all queries". */
+    rateOff: "refresh off",
+    rateSeconds: (n: number) => `every ${n} s`,
+    rateMinutes: (n: number) => `every ${n} min`,
+    /** Which widget runs a query to confirm, and how often: "Orders today (every 5 s)". */
+    confirmWidget: (title: string, rate: string) => `${title} (${rate})`,
+    confirmWidgetSeparator: ", ",
+    /** Why Refresh, Refresh All or Pause cannot act now (their tooltip). */
+    off: {
+      notStarted: "The board is not started",
+      paused: "The board is paused",
+      connectionLost: "The connection was lost",
+      confirm: "The board waits for your confirmation",
+      refused: "Edit the query to run it again",
+      noWidgets: "This board has no widgets",
+    },
+    connectionLost: "Connection lost. The widgets are paused.",
+    retryConnection: "Retry",
+    /** Safe mode "confirm all queries": nothing runs before Start and its confirmation. */
+    confirmAll: "This connection confirms every query.",
+    confirmCount: (n: number) =>
+      n === 1 ? "1 query waits for your confirmation." : `${n.toLocaleString("en-US")} queries wait for your confirmation.`,
+    start: "Start",
+    /** The scrolling area of the widgets. */
+    widgetsLabel: "Widgets",
+    /** One widget's frame (features/boards/WidgetFrame). */
+    frame: {
+      /** A widget saved without a title. */
+      untitled: "Untitled widget",
+      actions: "Widget actions",
+      refresh: "Refresh",
+      refreshing: "Refreshing…",
+      loading: "Loading…",
+      /** The age of the value shown: "Updated just now", "Updated 12 s ago", "Updated 5 min ago". */
+      updatedNow: "Updated just now",
+      updatedSeconds: (n: number) => `Updated ${n} s ago`,
+      updatedMinutes: (n: number) => `Updated ${n} min ago`,
+      updatedHours: (n: number) => `Updated ${n} h ago`,
+      updatedDays: (n: number) => `Updated ${n} d ago`,
+      /** The tooltip of that line: how long the query took. */
+      took: (ms: number) => `Query took ${ms.toLocaleString("en-US")} ms`,
+      /** The value shown is older than the last try (which failed, was refused or waits). */
+      stale: "Stale",
+      staleSeparator: " · ",
+      failed: "Query failed:",
+      retry: "Retry",
+      /** That button's name (a board has one per failed widget, and its own Retry). */
+      retryWidget: (title: string) => `Retry ${title}`,
+      /** The backend refused the query (not a read): its reason follows. */
+      refused: "Query refused:",
+      refusedHint: "Edit the query to run it again.",
+      needsConfirm: "Waiting for confirmation",
+      /** The end of an error message cut to a bounded length. */
+      ellipsis: "…",
+    },
   },
   /** The Process List dialog (server sessions; plan process-list-01). */
   processes: {
@@ -1893,6 +2117,8 @@ export const strings = {
         "Only your own account is listed: this connection's account may not read the other accounts (on MySQL and MariaDB that takes SELECT on the mysql database).",
       rolesHidden: "Role memberships are not shown: this connection's account may not read them.",
       routinesHidden: "Privileges on routines are not shown: this connection's account may not read them.",
+      globalPrivilegesHidden:
+        "Global privileges are not shown: the server does not list those of a MariaDB role, so this role may hold more than what appears here.",
     },
     limitationOther: (key: string) => `Part of this information could not be read (${key}).`,
     detail: "Account details",
