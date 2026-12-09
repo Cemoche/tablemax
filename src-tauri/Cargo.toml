@@ -35,7 +35,23 @@ futures-util = { version = "0.3", default-features = false }
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12"] }
 keyring = "4.2"
 uuid = { version = "1", features = ["v4"] }
-russh = { version = "0.64.1", default-features = false, features = ["ring", "rsa", "flate2"] }
+# russh >= 0.66 (ssh-key 0.7.0-rc.13) loads every ECDSA key ssh-keygen writes (#516). Its
+# algorithms are features: the set 0.64 had (its defaults without the new ML-DSA keys and
+# NIST-curve ML-KEM exchanges), with `ring` instead of `aws-lc-rs`.
+russh = { version = "0.66.1", default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
 aes = "0.9.3"
 cbc = { version = "0.2.1", features = ["alloc"] }
 hmac = "0.13.0"
