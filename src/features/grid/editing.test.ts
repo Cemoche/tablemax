@@ -198,9 +198,10 @@ test("capabilities not loaded yet, or unknown, are not editable (fail closed)", 
   expect(readOnlyReason(tableInfo(), { gridEditing: "yes" } as unknown as { gridEditing: boolean })).toBe(engine);
 });
 
-test("documents, keys and ClickHouse give the same reason, and nothing more specific exists today", () => {
-  for (const caps of [documentCapabilities, keyValueCapabilities, clickHouseCapabilities]) {
-    expect(readOnlyReason(tableInfo(), caps)).toBe(engine);
+test("the engine reason points to the SQL editor only where there is one (ClickHouse yes, documents and keys no)", () => {
+  expect(readOnlyReason(tableInfo(), clickHouseCapabilities)).toBe(engine);
+  for (const caps of [documentCapabilities, keyValueCapabilities]) {
+    expect(readOnlyReason(tableInfo(), caps)).toBe(strings.grid.readOnlyEngineNoSql);
   }
 });
 
