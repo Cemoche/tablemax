@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useRef, useState } from "react";
 import { expect, test, vi } from "vitest";
+import { useModalFocus } from "../../lib/useModalFocus";
 import { ContextMenu, restoreFocusOnClose } from "./ContextMenu";
 
 /** A row that opens the menu, and gives the focus back to itself as the real callers do. */
@@ -203,6 +204,39 @@ test("a control that refuses the focus (its press prevents the default) is not f
   pressLikeWebKit(screen.getByRole("button", { name: "keeps the focus away" }));
   await settle();
   expect(row).toHaveFocus();
+});
+
+test("a dialog opened over the menu keeps the focus: a press on one of its buttons gives nothing back to the row", async () => {
+  function Dialog() {
+    const ref = useRef<HTMLDivElement>(null);
+    useModalFocus(ref);
+    return (
+      <div ref={ref} role="dialog" aria-modal="true" aria-label="dialog">
+        <button type="button" autoFocus>
+          ok
+        </button>
+        <button type="button">other</button>
+      </div>
+    );
+  }
+  render(<Row />);
+  const row = screen.getByRole("button", { name: "row" });
+  await userEvent.click(row);
+  expect(screen.getByRole("menuitem", { name: "Open" })).toHaveFocus();
+  // A modal opens while the menu is still up (a shortcut, an answer from the backend).
+  render(<Dialog />);
+  const dialog = screen.getByRole("dialog", { name: "dialog" });
+  expect(screen.getByRole("button", { name: "ok" })).toHaveFocus();
+  const focused: string[] = [];
+  row.addEventListener("focus", () => focused.push("row"));
+  // WebKit on macOS: the pressed button takes no focus. The dialog already holds it, so the
+  // closing menu has nothing to hand over, to the row or to the pressed button.
+  pressLikeWebKit(screen.getByRole("button", { name: "other" }));
+  await settle();
+  expect(screen.queryByRole("menu")).toBeNull();
+  expect(dialog).toContainElement(document.activeElement as HTMLElement);
+  expect(screen.getByRole("button", { name: "ok" })).toHaveFocus();
+  expect(focused).toEqual([]);
 });
 
 test("restoreFocusOnClose: only an outside press follows a pressed control", async () => {
