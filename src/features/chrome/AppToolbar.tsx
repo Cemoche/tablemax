@@ -14,7 +14,7 @@ import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { runHasResults, useQueryRuns } from "../../stores/queryRuns";
-import { type Workspace, canOpenQueryTab, capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, capabilitiesOf, useQueryTabKind, useWorkspaces } from "../../stores/workspaces";
 import { focusActiveTab } from "../workspace/focusActiveTab";
 import { ConfirmDialog } from "../workspace/ConfirmDialog";
 import { tableLabel } from "../workspace/tabInfo";
@@ -175,6 +175,8 @@ function WorkspaceTools({
   const databaseHint = useHint(t.database, "database.open");
   const sqlHint = useHint(t.sql, "editor.open");
   const consoleHint = useHint(strings.console.openConsole, "editor.open");
+  // The SQL editor, or the command console of a key-value workspace (never both).
+  const queryKind = useQueryTabKind(workspace);
   const reloadHint = useHint(t.reload, "workspace.reload");
   const discardHint = useHint(t.discard, "grid.discard");
   const previewHint = useHint(t.preview, "grid.preview");
@@ -362,7 +364,7 @@ function WorkspaceTools({
         >
           <Database aria-hidden {...ICON} />
         </button>
-        {caps.sqlEditor && (
+        {queryKind === "sql" && (
           <button
             type="button"
             aria-label={t.sql}
@@ -374,7 +376,7 @@ function WorkspaceTools({
           </button>
         )}
         {/* A key-value workspace (Redis): the same place opens its command console. */}
-        {!caps.sqlEditor && canOpenQueryTab(caps) && (
+        {queryKind === "console" && (
           <button
             type="button"
             aria-label={strings.console.openConsole}

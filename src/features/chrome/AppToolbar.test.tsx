@@ -1,12 +1,13 @@
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { CAPTURE_PHASE_ACTIONS, KEYMAP_ACTIONS } from "../../lib/keymap";
 import { strings } from "../../lib/strings";
 import type { ConnectionConfig } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
+import { useFlags } from "../../stores/flags";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { useQueryRuns } from "../../stores/queryRuns";
 import { useTransfers } from "../../stores/transfers";
@@ -898,6 +899,15 @@ test("row_details_button_sql_tab (#115): on with result sets (or a run going), s
 test("a key-value workspace: the SQL button's place opens a console; a document workspace has neither", async () => {
   const user = userEvent.setup();
   const redis = ws({ dialect: null, kind: "redis", capabilities: keyValueCapabilities, tabs: [], activeTabId: null, mru: [] });
+  // Not without the experimental flag (nor on a restored workspace, key-value by its driver alone).
+  onTestFinished(() => useFlags.setState({ redis: false }));
+  for (const w of [redis, ws({ dialect: null, kind: "redis", capabilities: undefined, status: "disconnected", tabs: [], activeTabId: null, mru: [] })]) {
+    const off = setup(w);
+    expect(screen.queryByRole("button", { name: strings.console.openConsole })).toBeNull();
+    expect(screen.queryByRole("button", { name: t.sql })).toBeNull();
+    off.view.unmount();
+  }
+  useFlags.setState({ redis: true });
   const first = setup(redis);
   expect(screen.queryByRole("button", { name: t.sql })).toBeNull();
   const button = screen.getByRole("button", { name: strings.console.openConsole });

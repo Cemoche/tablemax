@@ -11,10 +11,10 @@ import {
   type PaneIndex,
   type Tab,
   type Workspace,
-  canOpenQueryTab,
   capabilitiesOf,
   paneActiveTabId,
   sqlDialect,
+  useQueryTabKind,
   useWorkspaces,
 } from "../../stores/workspaces";
 import { BoardTab } from "../boards/BoardTab";
@@ -61,6 +61,7 @@ function useGotoTab(wsId: string, n: number) {
 }
 
 export function TabContent({ workspace, tab }: { workspace: Workspace; tab: Tab }) {
+  const queryKind = useQueryTabKind(workspace);
   if (tab.kind === "table") {
     return (
       <TableDataTab
@@ -72,8 +73,11 @@ export function TabContent({ workspace, tab }: { workspace: Workspace; tab: Tab 
     );
   }
   if (tab.kind === "board") return <BoardTab workspace={workspace} tab={tab} />;
-  // A key-value workspace (Redis): its query tab is the command console (Redis spec R20).
-  if (tab.kind === "query" && capabilitiesOf(workspace).keyValue) return <RedisConsoleTab workspace={workspace} tab={tab} />;
+  // A key-value workspace (Redis): its query tab is the command console (Redis spec R20),
+  // behind the experimental flag (`queryTabKind`). Without it nothing stands in: never the
+  // SQL editor on a connection without SQL.
+  if (queryKind === "console") return <RedisConsoleTab workspace={workspace} tab={tab} />;
+  if (queryKind === null && capabilitiesOf(workspace).keyValue) return null;
   return <QueryTab workspace={workspace} tab={tab} />;
 }
 
@@ -131,10 +135,10 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
   const { id, activeTabId, split } = workspace;
   const active = workspace.tabs.find((t) => t.id === activeTabId) ?? null;
   const newTabShortcut = useEffectiveShortcut("query.new");
-  const caps = capabilitiesOf(workspace);
-  const { processes } = caps;
+  const { processes } = capabilitiesOf(workspace);
   // A query tab is a SQL editor, or the command console of a key-value workspace.
-  const queryTabs = canOpenQueryTab(caps);
+  const queryKind = useQueryTabKind(workspace);
+  const queryTabs = queryKind !== null;
 
   // A restored workspace has a placeholder id until it connects: nothing below may
   // reach the backend with it.
@@ -231,7 +235,7 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
         <p>{strings.workspace.noTabs}</p>
         {queryTabs && (
           <p className="text-muted">
-            {(caps.keyValue ? strings.console.noTabsHint : strings.workspace.noTabsHint)(formatShortcut(newTabShortcut))}
+            {(queryKind === "console" ? strings.console.noTabsHint : strings.workspace.noTabsHint)(formatShortcut(newTabShortcut))}
           </p>
         )}
       </div>

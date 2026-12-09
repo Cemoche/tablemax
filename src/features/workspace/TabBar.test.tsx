@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, onTestFinished, test, vi } from "vitest"
 import { strings } from "../../lib/strings";
 import type { Capabilities, ObjectRef } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
+import { useFlags } from "../../stores/flags";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
@@ -675,6 +676,13 @@ test("the tab menu's New tab follows canOpenQueryTab: a console on a key-value w
       .map((m) => m.textContent);
     return { names, r };
   };
+  // Not without the experimental flag.
+  onTestFinished(() => useFlags.setState({ redis: false }));
+  const off = await menuOf(keyValueCapabilities);
+  expect(off.names).not.toContain(strings.workspace.tabMenu.newTab);
+  await userEvent.keyboard("{Escape}");
+  off.r.unmount();
+  useFlags.setState({ redis: true });
   const redis = await menuOf(keyValueCapabilities);
   expect(redis.names).toContain(strings.workspace.tabMenu.newTab);
   await userEvent.click(screen.getByRole("menuitem", { name: strings.workspace.tabMenu.newTab }));

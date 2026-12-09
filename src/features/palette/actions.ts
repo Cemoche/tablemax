@@ -3,10 +3,10 @@ import {
   type Tab,
   type Workspace,
   canOpenBoards,
-  canOpenQueryTab,
   capabilitiesOf,
   focusedPane,
   paneTabs,
+  queryTabKind,
   useWorkspaces,
 } from "../../stores/workspaces";
 import { useCatalog } from "../../stores/catalog";
@@ -75,8 +75,8 @@ export const ACTIONS: Action[] = [
     id: "query.new",
     title: t.newQuery,
     // On a key-value workspace (Redis) a query tab is the command console.
-    titleFor: (c) => (c.workspace && capabilitiesOf(c.workspace).keyValue ? strings.console.newConsole : t.newQuery),
-    when: (c) => c.workspace !== null && canOpenQueryTab(capabilitiesOf(c.workspace)),
+    titleFor: (c) => (c.workspace && queryTabKind(c.workspace) === "console" ? strings.console.newConsole : t.newQuery),
+    when: (c) => c.workspace !== null && queryTabKind(c.workspace) !== null,
     run: (c) => c.workspace && useWorkspaces.getState().openQueryTab(c.workspace.id),
   },
   {

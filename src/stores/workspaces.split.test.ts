@@ -1,10 +1,11 @@
 // Split view étape 1, Task 1: two panes in the workspace store (no interface yet).
-import { beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../lib/ipc";
 import { strings } from "../lib/strings";
 import type { Capabilities, ConnectionConfig, ObjectRef, WorkspaceInfo } from "../lib/types";
 import { useChrome } from "./chrome";
 import { useConnections } from "./connections";
+import { useFlags } from "./flags";
 import { useGridViews } from "./gridViews";
 import { usePendingChanges } from "./pendingChanges";
 import { useQueryRuns } from "./queryRuns";
@@ -930,6 +931,12 @@ test("splitPane opens a query tab in the new pane wherever a workspace has query
     useWorkspaces.setState({
       workspaces: [{ ...base, dialect: null, capabilities, tabs: [key], activeTabId: "k", mru: ["k"], split: null }],
     });
+  // Not without the experimental flag: the new pane stays empty.
+  onTestFinished(() => useFlags.setState({ redis: false }));
+  set(keyValueCapabilities);
+  useWorkspaces.getState().splitPane(base.id, "right");
+  expect(useWorkspaces.getState().workspaces[0].tabs.map((t) => t.kind)).toEqual(["table"]);
+  useFlags.setState({ redis: true });
   set(keyValueCapabilities);
   useWorkspaces.getState().splitPane(base.id, "right");
   expect(useWorkspaces.getState().workspaces[0].tabs.map((t) => [t.kind, t.pane ?? 0])).toEqual([["table", 0], ["query", 1]]);

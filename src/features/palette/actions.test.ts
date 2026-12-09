@@ -4,6 +4,7 @@ import { formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
 import type { Capabilities } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
+import { useFlags } from "../../stores/flags";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import type { Workspace } from "../../stores/workspaces";
@@ -486,7 +487,16 @@ test("new_query_offered_on_key_value: as a console, and it opens a query tab", (
   const t = strings.palette.action;
   const openQueryTab = vi.spyOn(useWorkspaces.getState(), "openQueryTab").mockImplementation(() => {});
   onTestFinished(() => openQueryTab.mockRestore());
+  onTestFinished(() => useFlags.setState({ redis: false }));
   const redis = ctx(ws({ dialect: null, kind: "redis", capabilities: keyValueCapabilities, tabs: [], activeTabId: null, mru: [] }));
+  // Without the experimental flag: no entry, connected or restored (key-value by its driver alone).
+  const restored = ctx(ws({ dialect: null, kind: "redis", capabilities: undefined, status: "disconnected", tabs: [], activeTabId: null, mru: [] }));
+  for (const off of [redis, restored]) {
+    expect(visibleActions(off).map((a) => a.id)).not.toContain("query.new");
+    expect(titles(off)).not.toContain(strings.console.newConsole);
+  }
+  useFlags.setState({ redis: true });
+  expect(titles(restored)).toContain(strings.console.newConsole);
   const entry = visibleActions(redis).find((a) => a.id === "query.new");
   // Named for what it opens there, with the same shortcut (the same action id).
   expect(entry?.title).toBe(strings.console.newConsole);

@@ -1,11 +1,12 @@
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { KEYMAP_ACTIONS, SKIP_IN_EDITOR_ACTIONS, effectiveShortcuts } from "../../lib/keymap";
 import { strings } from "../../lib/strings";
 import type { Capabilities } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
+import { useFlags } from "../../stores/flags";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import {
   type Workspace,
@@ -345,10 +346,17 @@ test("with no tab the content is no tabpanel", () => {
 
 // ---- Redis plan Task 11: a query tab of a key-value workspace is the command console ----
 
-/** A connected Redis workspace (its capabilities come from the backend, flag included). */
+/** A connected Redis workspace. */
 const KEY_VALUE: Partial<Workspace> = { dialect: null, kind: "redis", capabilities: keyValueCapabilities, schemas: ["db0"], currentSchema: "db0" };
 
+/** The experimental `redis` flag for one test (off again when it ends). */
+function redisFlag(on: boolean) {
+  useFlags.setState({ redis: on });
+  onTestFinished(() => useFlags.setState({ redis: false }));
+}
+
 test("ctrl_t_opens_a_console_on_key_value (and Mod+E, and the empty hint says so)", () => {
+  redisFlag(true);
   renderLive({ ...KEY_VALUE, tabs: [], activeTabId: null, mru: [] });
   expect(screen.getByText(strings.console.noTabsHint("Ctrl+T"))).toBeInTheDocument();
   press({ code: "KeyT" });
@@ -362,6 +370,7 @@ test("ctrl_t_opens_a_console_on_key_value (and Mod+E, and the empty hint says so
 });
 
 test("query_tab_renders_console_on_key_value, and only there", () => {
+  redisFlag(true);
   cleanup();
   const tab = workspace.tabs[0];
   const shown = (over: Partial<Workspace>) => {
@@ -378,6 +387,29 @@ test("query_tab_renders_console_on_key_value, and only there", () => {
   // key-value capability) keeps the SQL editor: the console shows nowhere else.
   expect(shown({})).toEqual(["sql-editor"]);
   expect(shown({ capabilities: { ...keyValueCapabilities, keyValue: false, sqlEditor: true } })).toEqual(["sql-editor"]);
+});
+
+test("without the redis flag a Redis workspace shows nothing of the console: no hint, no tab on Mod+T or Mod+E, no content", () => {
+  redisFlag(false);
+  // Restored and never connected: key-value by its driver alone (`capabilitiesOf`), whatever the flag.
+  const restored: Partial<Workspace> = { dialect: null, kind: "redis", capabilities: undefined, tabs: [], activeTabId: null, mru: [] };
+  for (const over of [{ ...restored, status: "disconnected" as const }, { ...restored, status: "connected" as const }, { ...KEY_VALUE, tabs: [], activeTabId: null, mru: [] }]) {
+    renderLive(over);
+    expect(screen.queryByText(strings.console.noTabsHint("Ctrl+T"))).toBeNull();
+    expect(screen.queryByText(strings.workspace.noTabsHint("Ctrl+T"))).toBeNull();
+    press({ code: "KeyT" });
+    press({ code: "KeyE" });
+    expect(tabs()).toHaveLength(0);
+    expect(screen.queryByTestId("console")).toBeNull();
+  }
+  // A query tab that is there all the same (an older session file) renders nothing: neither
+  // the console, nor the SQL editor on a connection without SQL.
+  cleanup();
+  const r = render(<TabContent workspace={{ ...workspace, ...KEY_VALUE }} tab={workspace.tabs[0]} />);
+  expect(r.container).toBeEmptyDOMElement();
+  // The flag arriving (App asks the backend at start) shows the console without a remount.
+  act(() => useFlags.setState({ redis: true }));
+  expect(screen.getByTestId("console")).toBeInTheDocument();
 });
 
 // ---- Process list entry points (process list plan, Task 5) ----

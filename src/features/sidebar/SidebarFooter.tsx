@@ -6,7 +6,7 @@ import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import { useCatalog } from "../../stores/catalog";
 import { useChrome } from "../../stores/chrome";
-import { type Workspace, canOpenQueryTab, capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, useQueryTabKind, useWorkspaces } from "../../stores/workspaces";
 import { ContextMenu, type MenuAnchor, restoreFocusOnClose } from "./ContextMenu";
 
 const S = strings.sidebar;
@@ -27,10 +27,10 @@ export function refreshSidebar(ws: Workspace) {
  */
 export function SidebarFooter({ workspace, schemaPicker = true }: { workspace: Workspace; schemaPicker?: boolean }) {
   const setSchema = useWorkspaces((s) => s.setSchema);
-  const caps = capabilitiesOf(workspace);
   // A new query tab: a SQL editor, or the command console of a key-value workspace.
-  const queryTabs = canOpenQueryTab(caps);
-  const newQueryLabel = caps.keyValue ? strings.console.newConsole : S.newQuery;
+  const queryKind = useQueryTabKind(workspace);
+  const queryTabs = queryKind !== null;
+  const newQueryLabel = queryKind === "console" ? strings.console.newConsole : S.newQuery;
   const [menu, setMenu] = useState<MenuAnchor | null>(null);
   const more = useRef<HTMLButtonElement>(null);
   const newQuery = () => useWorkspaces.getState().openQueryTab(workspace.id);

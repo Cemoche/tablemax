@@ -12,12 +12,11 @@ import {
   type PaneIndex,
   type Tab,
   type Workspace,
-  canOpenQueryTab,
-  capabilitiesOf,
   focusedPane,
   isQueryModified,
   paneActiveTabId,
   paneTabs,
+  useQueryTabKind,
   useWorkspaces,
 } from "../../stores/workspaces";
 import {
@@ -79,7 +78,7 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
   const tabs = paneTabs(workspace, pane);
   const activeTabId = paneActiveTabId(workspace, pane);
   const paneFocused = !workspace.split || focusedPane(workspace) === pane;
-  const queryTabs = canOpenQueryTab(capabilitiesOf(workspace));
+  const queryTabs = useQueryTabKind(workspace) !== null;
   const listRef = useRef<HTMLDivElement>(null);
   const [menu, setMenu] = useState<{ tabId: string; anchor: MenuAnchor } | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
