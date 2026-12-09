@@ -95,6 +95,13 @@ expect_hit npm.txt npm-token "np""m_$(mix 36)"
 expect_hit url-real.txt credential-url "postgres://app:$(mix 14)@db.example.com/shop"
 expect_hit url-encoded.txt credential-url "mysql://app:p%40$(mix 10)@127.0.0.1/x"
 expect_hit url-no-user.txt credential-url "redis://:$(mix 12)@cache.example.com"
+# Real-looking passwords that only resemble the exceptions (each built from pieces).
+PW1='Pa$$''w0rdProd2026'; PW2='Summer''fake2026'; PW3='Winter''s3cret77x'; PW4='Xk82@''hdPq9Lm'
+PW5='Pr0d*K3y''{2026}x'
+for i in 1 2 3 4 5; do v="PW$i"; expect_hit "url-close-$i.txt" credential-url "mysql://root:${!v}@db.example.com/x"; done
+expect_hit named-env.txt named-secret "DB_PASSWORD=$(mix 16)"
+expect_hit named-yaml.txt named-secret "GITHUB_TOKEN: \"$(mix 20)\""
+expect_hit named-export.txt named-secret "export API_KEY='$(mix 24)'"
 expect_hit home-linux.txt home-path "/home/$NAME/projects/x"
 expect_hit home-file-url.txt home-path "file:///home/$NAME/notes.txt"
 expect_hit home-macos.txt home-path "/Users/$NAME/Library"
@@ -111,9 +118,14 @@ expect_miss kebab.txt "desk-$(mix 40)"
 expect_miss aws-mention.txt "set aws_secret_""access_key in ~/.aws/credentials"
 expect_miss aws-in-word.txt "X$(rep A 4)IA$(up 16)"
 for pw in tablemax tunnel-pass fixture-pass Tablemax-test-1 demo-pass secret s3cret password \
-  typed-s3cret s3cretPW pw-fake 's3%63ret' '${PASSWORD}' '<password>' '***' pw x; do
+  typed-s3cret s3cretPW pw-fake 's3%63ret' '${PASSWORD}' '{FAKE_PASSWORD}' '$DB_PASSWORD' '<password>' \
+  '***' '...' pw x; do
   expect_miss "url-fake-$(printf '%s' "$pw" | tr -c 'A-Za-z0-9-' '_').txt" "postgres://app:$pw@db.example.com/shop"
 done
+expect_miss named-compose.txt "POSTGRES_PASSWORD: tablemax"
+expect_miss named-sqlserver.txt "MSSQL_SA_PASSWORD: \"Tablemax-test-1\""
+expect_miss named-type.txt "PASSWORD_MODES: PasswordMode[] = [];"
+expect_miss named-placeholder.txt "API_TOKEN=\${API_TOKEN} SECRET=short"
 expect_miss url-no-password.txt "ssh://deploy@bastion.example.test:22"
 expect_miss url-port.txt "redis://cache:6379?ssh=me@bastion.example.test"
 for user in demo u me runner; do expect_miss "home-$user.txt" "/home/$user/.ssh/id_ed25519"; done
@@ -124,6 +136,10 @@ expect_miss mail-example.txt "$NAME@example.com, $NAME@mail.example.org, $NAME@h
 expect_miss mail-noreply.txt "123+$NAME@users.noreply.github.com and noreply@$CORP"
 expect_miss mail-not-mail.txt "git@github.com:o/r.git icons/128x128@2x.png u@db.internal"
 expect_miss mail-in-url.txt "https://u:p@h.com/v1 and ssh://deploy@bastion.$CORP:22"
+# A file NAME and a symbolic link target are checked too.
+put "$R" "names/AK""IA$(up 16).txt" "nothing here"
+ln -s "/home/$NAME/notes" "$R/names/link"
+git -C "$R" add names/link
 git -C "$R" commit -q -m samples
 
 for mode in PCRE ERE; do
@@ -145,6 +161,8 @@ for mode in PCRE ERE; do
     file="${m%%|*}"
     [[ $err != *"miss/$file:"* ]] || extra+=("$file")
   done
+  [[ $err == *"names/<name not shown> (file name)  aws-access-key"* && $err == *"names/link (link target):1  home-path"* ]] \
+    && ok "rules ($mode): file names and symbolic link targets are checked" || fail "rules ($mode): names/links (err=$err)"
   [[ ${#extra[@]} -eq 0 ]] && ok "rules ($mode): certificates, public keys, fake passwords and placeholders pass (${#misses[@]} samples)" \
     || fail "rules ($mode): wrongly reported: ${extra[*]}"
   unset CHECK_NO_SECRETS_NO_PCRE
@@ -165,6 +183,12 @@ run_check "$E"
 [[ $code -eq 0 ]] && ok "allow: a line listed in check-no-secrets.allow (path + exact text) passes" \
   || fail "allow: listed line (code=$code err=$err)"
 git -C "$E" commit -q -m allow
+
+printf '# too broad\nsrc/tls.rs\t"\n' >>"$E/scripts/check-no-secrets.allow"
+run_check "$E"
+[[ $code -eq 2 && $err == *"shorter than 20 characters"* ]] && ok "allow: an allowed text under 20 characters is refused (exit 2)" \
+  || fail "allow: short text (code=$code err=$err)"
+git -C "$E" checkout -q -- scripts/check-no-secrets.allow
 
 # A private key dropped under tests/fixtures/ fails (no directory is skipped any more).
 put "$E" src-tauri/tests/fixtures/ssh-keys/id_test "$FAKE_BLOCK" "$(mix 70)" "$BEGIN"
@@ -187,6 +211,12 @@ run_check "$E"
   && ok "files: a listed fixture whose bytes changed fails" || fail "files: changed fixture (code=$code err=$err)"
 git -C "$E" checkout -q -- src-tauri/tests/fixtures/ssh-keys/id_test
 
+printf '%s  %s\n' "$sum" src/leak.ts >>"$E/scripts/check-no-secrets.files"
+run_check "$E"
+[[ $code -eq 2 && $err == *"lists src/leak.ts: only files under src-tauri/tests/fixtures/ or tests/"* ]] \
+  && ok "files: a listed path outside the fixture folders is refused (exit 2)" || fail "files: outside path (code=$code err=$err)"
+git -C "$E" checkout -q -- scripts/check-no-secrets.files
+
 printf '%s  %s\n' "$sum" src-tauri/tests/fixtures/gone.bin >>"$E/scripts/check-no-secrets.files"
 run_check "$E"
 [[ $code -eq 1 && $err == *"gone.bin (listed but not tracked"* ]] && ok "files: a listed file that is not tracked fails" \
@@ -207,6 +237,17 @@ git -C "$E" rm -q --cached pnpm-lock.yaml && rm "$E/pnpm-lock.yaml"
 
 # ---------------------------------------------------------------- --uncommitted
 
+git -C "$E" config user.email "$NAME@$CORP"
+run_check "$E" --uncommitted
+[[ $code -eq 1 && $err == *"commit author: the mail is not a no-reply"*"identity"* && $err != *"$CORP"* ]] \
+  && ok "uncommitted: a personal commit identity is refused, without printing it" || fail "uncommitted: identity (code=$code err=$err)"
+git -C "$E" config user.email test@example.com
+
+printf 'fix: x\nsee /home/%s/y\n' "$NAME" >"$TMP/msg"
+(cd "$E" && bash scripts/check-no-secrets.sh --text "commit message" <"$TMP/msg") >/dev/null 2>"$TMP/err"; code=$?
+[[ $code -eq 1 && "$(cat "$TMP/err")" == *"commit message:2  home-path"* ]] && ok "text: a commit message is checked line by line" \
+  || fail "text: message (code=$code err=$(cat "$TMP/err"))"
+
 run_check "$E" --uncommitted
 [[ $code -eq 0 ]] && ok "uncommitted: nothing pending passes" || fail "uncommitted: clean (code=$code err=$err)"
 
@@ -218,7 +259,7 @@ git -C "$E" rm -q --cached src/staged.ts
 
 # Not staged yet: `git add x && git commit` in one command is checked before `git add` runs.
 run_check "$E" --uncommitted
-[[ $code -eq 1 && $err == *"src/staged.ts:1 (not staged)  github-token"* ]] \
+[[ $code -eq 1 && $err == *"src/staged.ts:1 (untracked)  github-token"* ]] \
   && ok "uncommitted: an untracked file is scanned (git add && git commit)" || fail "uncommitted: untracked (code=$code err=$err)"
 echo "src/staged.ts" >"$E/.gitignore"
 run_check "$E" --uncommitted
@@ -276,6 +317,25 @@ git -C "$E" commit -q -m "fixture back"
 run_check "$E" --commits "$base..HEAD"
 [[ $code -eq 1 && $err == *"$F (commit $changed_at)"* ]] \
   && ok "commits: an intermediate fixture version with no listed hash fails" || fail "commits: fixture history (code=$code err=$err)"
+
+base="$(git -C "$E" rev-parse HEAD)"
+git -C "$E" commit -q --allow-empty -m "fix: token gh""p_$(mix 36) in the message"
+msg_at="$(git -C "$E" rev-parse --short=10 HEAD)"
+run_check "$E" --commits "$base..HEAD"
+[[ $code -eq 1 && $err == *"message of commit $msg_at:1  github-token"* ]] && ok "commits: commit messages are checked" \
+  || fail "commits: message (code=$code err=$err)"
+
+base="$(git -C "$E" rev-parse HEAD)"
+git -C "$E" -c user.email="$NAME@$CORP" commit -q --allow-empty -m "chore: personal identity"
+run_check "$E" --commits "$base..HEAD"
+[[ $code -eq 0 && $err == *"author: the mail is not a no-reply"* && $err != *"$CORP"* ]] \
+  && ok "commits: a personal identity is a warning by default (CI)" || fail "commits: identity warn (code=$code err=$err)"
+GITHUB_ACTIONS=true run_check "$E" --commits "$base..HEAD"
+[[ $code -eq 0 && $out == *"::warning title=Commit identity::"* ]] && ok "commits: on GitHub Actions the warning is an annotation" \
+  || fail "commits: identity annotation (code=$code out=$out)"
+run_check "$E" --commits --identity=block "$base..HEAD"
+[[ $code -eq 1 && $err == *"author: the mail is not a no-reply"*"identity"* ]] \
+  && ok "commits: --identity=block refuses it (push hook)" || fail "commits: identity block (code=$code err=$err)"
 
 run_check "$E" --commits
 [[ $code -eq 2 ]] && ok "usage: --commits without a range exits 2" || fail "usage: --commits (code=$code)"

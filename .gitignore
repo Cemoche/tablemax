@@ -19,6 +19,7 @@ CLAUDE.local.md
 # Secret-shaped files: never committed (CONTRIBUTING.md, "Secrets"). A fake fixture that must
 # be committed is pinned by hash in scripts/check-no-secrets.files and negated here by name.
 .env.*
+*.env
 !.env.example
 .npmrc
 .netrc

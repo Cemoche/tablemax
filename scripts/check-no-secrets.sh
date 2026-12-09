@@ -8,7 +8,8 @@
 # home directory other than a placeholder (/home/demo, /home/u…); a mail address that is not
 # a reserved example, a no-reply address or a documented fake. A certificate is not a secret.
 #
-# Exceptions, both reviewed in pull requests:
+# Exceptions, both reviewed in pull requests (and bounded: the check exits 2 on a listed
+# file outside src-tauri/tests/fixtures/ or tests/, or an allowed text under 20 characters):
 #   scripts/check-no-secrets.allow  single known fake lines: <path><TAB><exact text on the line>
 #   scripts/check-no-secrets.files  whole files that are fake by construction (encrypted
 #                                   exports of fake connections, generated test keys…), pinned
@@ -22,11 +23,16 @@
 #   bash scripts/check-no-secrets.sh --uncommitted   what the next commit can record: staged
 #                                                    content, unstaged changes of tracked files
 #                                                    and untracked files that are not ignored
-#   bash scripts/check-no-secrets.sh --commits <rev-list arguments…>
-#       every commit of the range, file by file as that commit left it, so a secret added
-#       then removed inside a branch is still found (e.g. `origin/main..HEAD`,
-#       `HEAD --not --remotes`). A listed file passes when its hash is listed in that commit's
-#       scripts/check-no-secrets.files or in the working tree's.
+#   bash scripts/check-no-secrets.sh --commits [--identity=block] <rev-list arguments…>
+#       every commit of the range: its message, its file names and each file as that commit
+#       left it, so a secret added then removed inside a branch is still found (e.g.
+#       `origin/main..HEAD`, `HEAD --not --remotes`). A listed file passes when its hash is
+#       listed in that commit's scripts/check-no-secrets.files or in the working tree's. An
+#       author or committer mail that is not a no-reply or reserved address is a warning
+#       (`::warning` on GitHub Actions), or a finding with --identity=block.
+#   bash scripts/check-no-secrets.sh --text <label>  the lines of stdin (a commit message)
+# --uncommitted also checks the identity the next commit will record (`git var`).
+# File names and symbolic link targets are checked like content.
 # Exit: 0 clean, 1 findings, 2 usage or git error.
 set -euo pipefail
 export LC_ALL=C
@@ -65,8 +71,12 @@ rule stripe-key '(sk|rk)_live_[0-9A-Za-z]{10,}'
 rule jwt 'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}'
 rule npm-token 'npm_[A-Za-z0-9]{36}'
 # scheme://user:password@ — the password is checked by fake_password below.
-rule credential-url '[A-Za-z][A-Za-z0-9+.-]*://[^]/[:space:]:@"'"'"'`<>?#[]*:[^]/[:space:]@"'"'"'`<>?#[]+@' \
-  '://[^]/[:space:]:@"'"'"'`<>?#[]*:[^]/[:space:]@"'"'"'`<>?#[]+@'
+rule credential-url '[A-Za-z][A-Za-z0-9+.-]*://[^]/[:space:]:@"'"'"'`<>?#[]*:[^]/[:space:]"'"'"'`<>?#[]+@' \
+  '://[^]/[:space:]:@"'"'"'`<>?#[]*:[^]/[:space:]"'"'"'`<>?#[]+@'
+# NAME=value / NAME: value with an upper-case secret-like name; the value (8+ characters,
+# ending at a quote, a space or the end of the line) is checked by fake_password below.
+rule named-secret '[A-Z0-9_]*(PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|ACCESS_KEY|PRIVATE_KEY)[A-Z0-9_]*[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Za-z0-9_+/=.~!@#%^&*:-]{8,}(["'"'"'[:space:]]|$)' \
+  '(PASSWORD|PASSWD|SECRET|TOKEN|API_KEY|ACCESS_KEY|PRIVATE_KEY)[A-Z0-9_]*[[:space:]]*[:=]'
 # Home directories (Linux, macOS, Windows): the name is checked by fake_user below.
 rule home-path '(^|[^A-Za-z0-9_.-])/home/[A-Za-z0-9_.-]+' '/home/[A-Za-z0-9_.-]'
 rule home-path '(^|[^A-Za-z0-9_.-])/Users/[A-Za-z0-9_.-]+' '/Users/[A-Za-z0-9_.-]'
@@ -80,22 +90,25 @@ rule personal-email '(^|mailto:|[^A-Za-z0-9._%+:/-])[A-Za-z0-9._%+-]+@[A-Za-z0-9
 # with only letters and digits kept.
 FAKE_PASSWORDS=" tablemax tunnelpass fixturepass tablemaxtest1 demopass sshdemopass keydemopass secret s3cret password pass "
 # Home directory names that are placeholders or test accounts, never a person.
-FAKE_USERS=" demo u me user username you tunnel runner linuxbrew shared public default "
+FAKE_USERS=" demo u me user username you tunnel runner runneradmin node ubuntu vscode linuxbrew shared public default "
 
-# A URL password is a test value when, percent-decoded, it is a documented fake, contains
-# `s3cret` or `fake` (the markers of the test suites), is a placeholder (${…}, <…>, ***), or
-# has fewer than five letters and digits.
+# A password (in a URL or a NAME=value) is a test value when it starts as a placeholder
+# (${…}, {…}, $VAR, <…>, ***, %s, ...), is a documented fake (compared lowercase, letters and
+# digits only, percent-decoded), starts with `s3cret` or `fake` or has one after a separator
+# (`typed-s3cret`, `pw-fake`: the markers of the test suites), or has fewer than five letters
+# and digits.
+PLACEHOLDER='^([$]?[{][^}]*[}]|[$][A-Za-z_][A-Za-z0-9_]*|<[^>]*>|[*]+|%s|[.][.][.])'
+MARKER='(^|[^A-Za-z0-9])(s3cret|fake)'
 fake_password() {
-  local pw="$1" decoded alnum
-  [[ $pw == *'$'* || $pw == *'{'* || $pw == *'<'* || $pw == *'*'* || $pw == '%s' ]] && return 0
+  local pw="$1" decoded alnum status=1
+  [[ $pw =~ $PLACEHOLDER ]] && return 0
   printf -v decoded '%b' "${pw//%/\\x}" 2>/dev/null || decoded="$pw"
   alnum="${decoded//[^A-Za-z0-9]/}"
   [[ ${#alnum} -lt 5 ]] && return 0
   shopt -s nocasematch
-  [[ $FAKE_PASSWORDS == *" $alnum "* || $alnum == *s3cret* || $alnum == *fake* ]] \
-    && { shopt -u nocasematch; return 0; }
+  if [[ $FAKE_PASSWORDS == *" $alnum "* || $decoded =~ $MARKER ]]; then status=0; fi
   shopt -u nocasematch
-  return 1
+  return "$status"
 }
 
 fake_user() {
@@ -109,21 +122,30 @@ fake_user() {
 # (RFC 2606/6761: example.*, *.example, *.test, *.invalid, *.localhost; plus *.internal and
 # *.local), it is a no-reply address (GitHub's users.noreply.github.com…), it is the `git@`
 # account of an SSH remote, or it is an image name (`icon@2x.png`).
+reserved_mail() { # $1 = address: a no-reply address or a reserved domain
+  local status=1
+  shopt -s nocasematch
+  case ${1#*@} in
+    example.com|example.net|example.org|*.example.com|*.example.net|*.example.org) status=0 ;;
+    *.example|*.test|*.invalid|*.localhost|*.internal|*.local) status=0 ;;
+    *noreply*|*no-reply*) status=0 ;;
+  esac
+  case ${1%%@*} in noreply|no-reply|*+noreply) status=0 ;; esac
+  shopt -u nocasematch
+  return "$status"
+}
+
 fake_email() {
   local m="$1" local_part domain status=1
   m="${m##*[!A-Za-z0-9._%+@-]}"
   local_part="${m%%@*}"
   domain="${m#*@}"
+  reserved_mail "$m" && return 0
   shopt -s nocasematch
   case $domain in
-    example.com|example.net|example.org|*.example.com|*.example.net|*.example.org) status=0 ;;
-    *.example|*.test|*.invalid|*.localhost|*.internal|*.local) status=0 ;;
-    *noreply*|*no-reply*) status=0 ;;
     *.png|*.jpg|*.jpeg|*.gif|*.svg|*.webp|*.ico|*.icns) status=0 ;;
   esac
-  case $local_part in
-    noreply|no-reply|*+noreply|git) status=0 ;;
-  esac
+  [[ $local_part == git ]] && status=0
   shopt -u nocasematch
   return "$status"
 }
@@ -134,7 +156,15 @@ counts() {
   case $id in
     credential-url)
       m="${m%@}"
-      fake_password "${m##*:}" && return 1
+      m="${m#*://}"
+      fake_password "${m#*:}" && return 1
+      ;;
+    named-secret)
+      m="${m#*[:=]}"
+      m="${m#"${m%%[![:space:]]*}"}"
+      m="${m#[\"\']}"
+      m="${m%[\"\'[:space:]]}"
+      fake_password "$m" && return 1
       ;;
     home-path)
       m="${m%/}"
@@ -154,6 +184,23 @@ classify() {
   hits=" "
   for i in "${!rule_res[@]}"; do
     [[ $hits == *" ${rule_ids[$i]} "* ]] && continue
+    # A literal each rule needs: skips most regexes on most lines.
+    case ${rule_ids[$i]} in
+      private-key) [[ $content == *BEGIN* || $content == *PuTTY* ]] ;;
+      github-token) [[ $content == *gh* || $content == *github_pat_* ]] ;;
+      anthropic-key|openai-key|sk-key) [[ $content == *sk-* ]] ;;
+      aws-access-key) [[ $content == *AKIA* || $content == *ASIA* ]] ;;
+      aws-secret-key) [[ $content == *_SECRET_* || $content == *_secret_* ]] ;;
+      google-api-key) [[ $content == *AIza* ]] ;;
+      slack-token) [[ $content == *xox* ]] ;;
+      stripe-key) [[ $content == *_live_* ]] ;;
+      jwt) [[ $content == *eyJ* ]] ;;
+      npm-token) [[ $content == *npm_* ]] ;;
+      credential-url) [[ $content == *://* ]] ;;
+      named-secret) [[ $content == *PASSW* || $content == *SECRET* || $content == *TOKEN* || $content == *_KEY* ]] ;;
+      home-path) [[ $content == */home/* || $content == *Users* ]] ;;
+      personal-email) [[ $content == *@* ]] ;;
+    esac || continue
     re="${rule_res[$i]}"
     rest="$content"
     while [[ -n $rest && $rest =~ $re ]]; do
@@ -170,6 +217,7 @@ allow_texts=()
 if [[ -f $ALLOW_LINES ]]; then
   while IFS=$'\t' read -r apath atext || [[ -n $apath ]]; do
     [[ -z $apath || $apath == \#* || -z ${atext:-} ]] && continue
+    [[ ${#atext} -ge 20 ]] || die "$ALLOW_LINES: the text for $apath is shorter than 20 characters (too broad)"
     allow_paths+=("$apath")
     allow_texts+=("$atext")
   done <"$ALLOW_LINES"
@@ -183,10 +231,22 @@ line_allowed() { # $1 = path, $2 = line content
   return 1
 }
 
-# The `<sha256> <path>` lines of a list (stdin), comments and blank lines dropped.
-list_entries() { awk 'NF >= 2 && $1 !~ /^#/ { print $1, $2 }'; }
+# The `<sha256> <path>` lines of a list (stdin), comments and blank lines dropped. Only test
+# fixtures may be listed.
+list_entries() {
+  local sum path
+  while read -r sum path _; do
+    [[ -n $path && $sum != \#* ]] || continue
+    case $path in
+      src-tauri/tests/fixtures/*|tests/*) printf '%s %s\n' "$sum" "$path" ;;
+      *) echo "check-no-secrets: $ALLOW_FILES lists $path: only files under src-tauri/tests/fixtures/ or tests/ may be listed" >&2
+         return 2 ;;
+    esac
+  done
+}
 
-worktree_list="$( [[ -f $ALLOW_FILES ]] && list_entries <"$ALLOW_FILES" || true )"
+worktree_list=""
+if [[ -f $ALLOW_FILES ]]; then worktree_list="$(list_entries <"$ALLOW_FILES")" || exit 2; fi
 listed_paths="$(printf '%s\n' "$worktree_list" | awk 'NF { print $2 }')"
 
 is_listed() { [[ $'\n'"$listed_paths"$'\n' == *$'\n'"$1"$'\n'* ]]; }
@@ -241,6 +301,41 @@ check_listed() {
   changed+=("$path${label:+ ($label)}")
 }
 
+# Lines of stdin (text that is not a file: a commit message…) → findings labelled $1. Feed
+# scan_text and scan_names by redirection, never by a pipe (a pipe runs them in a subshell
+# and their findings are lost).
+scan_text() {
+  local label="$1" line n id hits
+  while IFS= read -r line; do
+    n="${line%%:*}"
+    classify "${line#*:}"
+    for id in $hits; do findings+=("$label:$n  $id"); done
+  done < <(tr -d '\000' | grep -n -E "${name_args[@]}" || true)
+}
+
+# Paths (stdin, one per line): a file NAME can leak too (a token, a mail address).
+scan_names() {
+  local label="$1" path id hits dir
+  while IFS= read -r path; do
+    [[ -n $path ]] || continue
+    classify "$path"
+    # The name itself would show the value: only its folder is printed.
+    dir="${path%/*}"; [[ $dir != "$path" ]] || dir=.
+    for id in $hits; do findings+=("$dir/<name not shown> ($label)  $id"); done
+  done < <(grep -E "${name_args[@]}" || true)
+}
+name_args=()
+for re in "${rule_pre[@]}"; do name_args+=(-e "$re"); done
+
+# The mail of an identity line (`Name <mail> …`) must be a no-reply or reserved address.
+check_ident() { # $1 = what, $2 = mail, $3 = block|warn
+  reserved_mail "$2" && return 0
+  local msg="$1: the mail is not a no-reply or reserved address (set user.email to your GitHub no-reply address)"
+  if [[ $3 == block ]]; then findings+=("$msg  identity")
+  elif [[ ${GITHUB_ACTIONS:-} == true ]]; then echo "::warning title=Commit identity::$msg"
+  else echo "warning: $msg" >&2; fi
+}
+
 mode="${1:-}"
 case $mode in
   "")
@@ -261,9 +356,20 @@ case $mode in
       [[ -n $path ]] && excludes+=(":(exclude,literal)$path")
     done <<<"$listed_paths"
     scan "" "" -- . "${never[@]}" ${excludes[@]+"${excludes[@]}"}
+    scan_names "file name" < <(git ls-files)
+    # Symbolic links: the target path is the content.
+    while read -r path; do
+      scan_text "$path (link target)" < <(git cat-file blob ":$path"; echo)
+    done < <(git ls-files -s | awk '$1 == "120000" { sub(/^[^\t]*\t/, ""); print }')
     ;;
   --uncommitted)
     [[ $# -eq 1 ]] || die "--uncommitted takes no argument"
+    # Who the next commit will name.
+    for who in AUTHOR COMMITTER; do
+      ident="$(git var "GIT_${who}_IDENT" 2>/dev/null)" || continue
+      mail="${ident#*<}"; mail="${mail%%>*}"
+      check_ident "commit $(printf '%s' "$who" | tr 'A-Z' 'a-z')" "$mail" block
+    done
     # Staged content (the index), for every path that differs from HEAD.
     if git rev-parse -q --verify HEAD >/dev/null; then
       staged="$(git diff --cached --name-only --diff-filter=d --no-renames)"
@@ -282,28 +388,46 @@ case $mode in
       for p in "${paths[@]}"; do specs+=(":(literal)$p"); done
       scan "" staged --cached -- "${specs[@]}" "${never[@]}"
     fi
-    # Unstaged changes of tracked files and untracked files: `git add … && git commit`
+    scan_names "staged file name" <<<"$staged"
+    # Unstaged changes of tracked files, then untracked files: `git add … && git commit`
     # records them before this check could see them in the index.
-    paths=()
-    while IFS= read -r path; do
-      [[ -n $path && -f $path ]] || continue
-      if is_listed "$path"; then
-        check_listed "$path" "$(sha256 <"$path")" "not staged"
-      else paths+=("$path"); fi
-    done < <(git ls-files --modified --others --exclude-standard | awk '!seen[$0]++')
-    if [[ ${#paths[@]} -gt 0 ]]; then
-      specs=()
-      for p in "${paths[@]}"; do specs+=(":(literal)$p"); done
-      scan "" "not staged" --untracked -- "${specs[@]}" "${never[@]}"
-    fi
+    for kind in modified others; do
+      label="not staged"; [[ $kind == others ]] && label=untracked
+      paths=()
+      while IFS= read -r path; do
+        [[ -n $path && -f $path ]] || continue
+        if is_listed "$path"; then
+          check_listed "$path" "$(sha256 <"$path")" "$label"
+        else paths+=("$path"); fi
+      done < <(git ls-files "--$kind" --exclude-standard)
+      if [[ ${#paths[@]} -gt 0 ]]; then
+        specs=()
+        for p in "${paths[@]}"; do specs+=(":(literal)$p"); done
+        scan "" "$label" --untracked -- "${specs[@]}" "${never[@]}"
+        scan_names "$label file name" < <(printf '%s\n' "${paths[@]}")
+      fi
+    done
+    ;;
+  --text)
+    # stdin is text about to be recorded (a commit message): $2 names it in the report.
+    [[ $# -eq 2 ]] || die "--text takes one argument: a label"
+    scan_text "$2"
     ;;
   --commits)
     shift
+    identity=warn
+    if [[ ${1:-} == --identity=block ]]; then identity=block; shift; fi
     [[ $# -gt 0 ]] || die "--commits needs a revision range (e.g. origin/main..HEAD)"
     commits="$(git rev-list --reverse --parents "$@")" || die "bad revision range: $*"
     while read -r c parents; do
       [[ -n $c ]] || continue
       short="${c:0:10}"
+      # Author and committer, then the message: both are published with the commit.
+      meta="$(git log -1 --format='%ae%n%ce%n%B' "$c")"
+      author="${meta%%$'\n'*}"; meta="${meta#*$'\n'}"
+      check_ident "commit $short author" "$author" "$identity"
+      check_ident "commit $short committer" "${meta%%$'\n'*}" "$identity"
+      scan_text "message of commit $short" <<<"${meta#*$'\n'}"
       # Files as the commit left them: added or modified (a merge: only what the merge
       # itself changed, i.e. its conflict resolutions).
       if [[ $parents == *" "* ]]; then
@@ -312,7 +436,11 @@ case $mode in
         files="$(git diff-tree -r --root --name-only --no-commit-id --no-renames --diff-filter=d "$c")"
       fi
       [[ -n $files ]] || continue
-      commit_list="$(git cat-file blob "$c:$ALLOW_FILES" 2>/dev/null | list_entries || true)"
+      scan_names "file name, commit $short" <<<"$files"
+      commit_list=""
+      if git cat-file -e "$c:$ALLOW_FILES" 2>/dev/null; then
+        commit_list="$(git cat-file blob "$c:$ALLOW_FILES" | list_entries)" || exit 2
+      fi
       specs=()
       while IFS= read -r path; do
         [[ -n $path ]] || continue
@@ -326,7 +454,7 @@ case $mode in
       fi
     done <<<"$commits"
     ;;
-  -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
+  -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
   *) die "unknown option: $mode (see --help)" ;;
 esac
 
