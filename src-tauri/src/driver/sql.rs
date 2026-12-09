@@ -19,17 +19,54 @@ pub fn quote_ident(d: Dialect, ident: &str) -> String {
 /// SQL Server: `N'…'` with `'` doubled; `\` is an ordinary character in T-SQL, so the flag is
 /// ignored.
 pub fn quote_literal(d: Dialect, text: &str, backslash_escapes: bool) -> String {
+    let mut out = String::new();
+    push_literal(&mut out, d, text, backslash_escapes);
+    out
+}
+
+/// Appends [`quote_literal`]'s literal to `out`: the one place the rules are written.
+/// `text` is copied once, straight into `out`, whatever its size (a file export writes
+/// whole values, and a value can be very large).
+pub fn push_literal(out: &mut String, d: Dialect, text: &str, backslash_escapes: bool) {
+    let double_backslash = match d {
+        Dialect::MySql => backslash_escapes,
+        Dialect::Postgres => text.contains('\\'),
+        Dialect::Sqlite | Dialect::SqlServer => false,
+    };
+    let doubled = |b: u8| b == b'\'' || (double_backslash && b == b'\\');
+    let extra = text.bytes().filter(|b| doubled(*b)).count();
+    reserve_value(out, text.len() + extra + 3);
     match d {
-        Dialect::MySql if backslash_escapes => {
-            format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
-        }
-        Dialect::Postgres if text.contains('\\') => {
-            format!("E'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
-        }
-        Dialect::MySql | Dialect::Postgres | Dialect::Sqlite => {
-            format!("'{}'", text.replace('\'', "''"))
-        }
-        Dialect::SqlServer => format!("N'{}'", text.replace('\'', "''")),
+        Dialect::Postgres if double_backslash => out.push('E'),
+        Dialect::SqlServer => out.push('N'),
+        Dialect::Postgres | Dialect::MySql | Dialect::Sqlite => {}
+    }
+    out.push('\'');
+    // `'` and `\` are ASCII: cutting the text at their bytes keeps every piece valid UTF-8.
+    let mut rest = text;
+    while let Some(i) = rest.bytes().position(doubled) {
+        out.push_str(&rest[..=i]);
+        out.push_str(&rest[i..=i]);
+        rest = &rest[i + 1..];
+    }
+    out.push_str(rest);
+    out.push('\'');
+}
+
+/// Makes room in `out` for a value of `needed` bytes about to be appended, so the value
+/// is copied once: `out` never grows half way through it. A large value gets its exact
+/// room plus an eighth of the whole, not the usual doubling: the few bytes written after
+/// it (the rest of its row) then fit, and a buffer holding a 1 GB value is not regrown to
+/// 2 GB and copied again for a closing quote.
+pub(crate) fn reserve_value(out: &mut String, needed: usize) {
+    const LARGE: usize = 64 * 1024;
+    if out.capacity() - out.len() >= needed {
+        return;
+    }
+    if needed < LARGE {
+        out.reserve(needed);
+    } else {
+        out.reserve_exact(needed + (out.len() + needed) / 8);
     }
 }
 
@@ -71,6 +108,94 @@ mod tests {
             serde_json::to_value(Dialect::SqlServer).unwrap(),
             serde_json::json!("sqlServer")
         );
+    }
+
+    /// `quote_literal` as it was written before `push_literal` (whole-string replaces).
+    fn quote_literal_by_replace(d: Dialect, text: &str, backslash_escapes: bool) -> String {
+        match d {
+            Dialect::MySql if backslash_escapes => {
+                format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
+            }
+            Dialect::Postgres if text.contains('\\') => {
+                format!("E'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
+            }
+            Dialect::MySql | Dialect::Postgres | Dialect::Sqlite => {
+                format!("'{}'", text.replace('\'', "''"))
+            }
+            Dialect::SqlServer => format!("N'{}'", text.replace('\'', "''")),
+        }
+    }
+
+    #[test]
+    fn push_literal_writes_the_same_literal_in_place() {
+        let texts = [
+            "",
+            "plain",
+            "it's",
+            "'",
+            "''",
+            r"\",
+            r"\\",
+            r"\'",
+            r"'\",
+            r"a\b'c\\d''e",
+            r"ends with \",
+            "é'漢\\😀'",
+            "line\nbreak\r\n'\t",
+            "nul\0'",
+            "'; DROP TABLE t; --",
+        ];
+        for d in [
+            Dialect::Postgres,
+            Dialect::MySql,
+            Dialect::Sqlite,
+            Dialect::SqlServer,
+        ] {
+            for escapes in [true, false] {
+                for text in texts {
+                    let want = quote_literal_by_replace(d, text, escapes);
+                    assert_eq!(quote_literal(d, text, escapes), want, "{d:?} {text:?}");
+                    // Appended after what `out` already holds, which is left as it is.
+                    let mut out = String::from("x = ");
+                    push_literal(&mut out, d, text, escapes);
+                    assert_eq!(out, format!("x = {want}"), "{d:?} {text:?}");
+                }
+            }
+        }
+    }
+
+    /// Every string of up to 4 characters over a quote, a backslash, a letter, NUL and a
+    /// two-byte character: the literal is the one the replace form wrote, in every
+    /// dialect and mode.
+    #[test]
+    fn push_literal_matches_the_replace_form_on_every_short_string() {
+        let alphabet = ['\'', '\\', 'a', '\0', 'é'];
+        let mut texts = vec![String::new()];
+        let mut longest = vec![String::new()];
+        for _ in 0..4 {
+            longest = longest
+                .iter()
+                .flat_map(|t| alphabet.iter().map(move |c| format!("{t}{c}")))
+                .collect();
+            texts.extend(longest.iter().cloned());
+        }
+        assert_eq!(texts.len(), 1 + 5 + 25 + 125 + 625);
+        for d in [
+            Dialect::Postgres,
+            Dialect::MySql,
+            Dialect::Sqlite,
+            Dialect::SqlServer,
+        ] {
+            for escapes in [true, false] {
+                for text in &texts {
+                    assert_eq!(
+                        quote_literal(d, text, escapes),
+                        quote_literal_by_replace(d, text, escapes),
+                        "{d:?} {escapes} {text:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
