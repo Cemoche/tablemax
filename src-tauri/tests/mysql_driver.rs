@@ -2106,16 +2106,15 @@ async fn mysql_catalog_matches_the_outer_join_it_replaced() {
 #[tokio::test]
 async fn mysql_foreign_keys_match_the_join_they_replaced() {
     for (url, kind) in targets() {
-        let (s, g) = open(&url, kind).await;
-        let n = &g.name;
         // Another database with a key of the same name on a table of the same name: a read
-        // that looked beyond `n` would pick it up. `g` is bound again below it so that `n`,
-        // whose table `r` references this one, is dropped first.
+        // that looked beyond `n` would pick it up. Declared first, so that `n`, whose table
+        // `r` references this one, is dropped before it.
         let other = TestDb {
-            params: g.params.clone(),
+            params: params_from_url(&url, kind),
             name: unique_schema(),
         };
-        let g = g;
+        let (s, g) = open(&url, kind).await;
+        let n = &g.name;
         let o = &other.name;
         s.execute(&format!("CREATE DATABASE {}", quoted(o)))
             .await
