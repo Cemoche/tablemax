@@ -68,17 +68,29 @@ const RESERVED_WINDOWS_NAMES: &[&str] = &[
     "lpt6", "lpt7", "lpt8", "lpt9", "lpt¹", "lpt²", "lpt³",
 ];
 
-/// Invisible characters that reorder or hide text (bidirectional controls, zero-width
-/// characters, byte order mark): a name shown with them can read as another one.
-fn is_invisible_format(c: char) -> bool {
+/// Characters that reorder, hide or break text, so that a name shown with them can read as
+/// another one: every format character (Unicode category Cf: bidirectional controls,
+/// zero-width characters, the byte order mark, tag characters…, as of Unicode 16), the line
+/// and paragraph separators, and the Hangul fillers, which show as blanks.
+fn is_invisible(c: char) -> bool {
     matches!(c,
-        '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}'
-        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}')
+        // Cf
+        '\u{00AD}' | '\u{0600}'..='\u{0605}' | '\u{061C}' | '\u{06DD}' | '\u{070F}'
+        | '\u{0890}'..='\u{0891}' | '\u{08E2}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}'
+        | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{110BD}' | '\u{110CD}'
+        | '\u{13430}'..='\u{1343F}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
+        | '\u{E0001}' | '\u{E0020}'..='\u{E007F}'
+        // Zl, Zp
+        | '\u{2028}' | '\u{2029}'
+        // Hangul fillers
+        | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}')
 }
 
 /// The file name the save dialog proposes for `stem` (a table name, …): characters that
 /// are not allowed in a file name on some system (`/ \ : * ? " < > |`, controls), invisible
-/// formatting characters and a leading dot (a hidden file) become `_`, a name Windows
+/// characters ([`is_invisible`]), a leading dot (a hidden file) and a leading `-` become
+/// `_`, a name Windows
 /// reserves for a device gets a `_` in front, at most [`MAX_NAME_CHARS`] characters and
 /// [`MAX_NAME_BYTES`] bytes, then the extension of `kind`, always (a stem `x.exe` gives
 /// `x.exe.png`). An empty stem gives `export`. The result is one plain file name: no
@@ -86,7 +98,7 @@ fn is_invisible_format(c: char) -> bool {
 pub fn suggested_name(stem: &str, kind: SaveKind) -> String {
     let mut name = String::new();
     for c in stem.trim().chars().take(MAX_NAME_CHARS) {
-        let c = if c.is_control() || is_invisible_format(c) || r#"/\:*?"<>|"#.contains(c) {
+        let c = if c.is_control() || is_invisible(c) || r#"/\:*?"<>|"#.contains(c) {
             '_'
         } else {
             c
@@ -96,7 +108,8 @@ pub fn suggested_name(stem: &str, kind: SaveKind) -> String {
         }
         name.push(c);
     }
-    if name.starts_with('.') {
+    // Not hidden, and not read as an option by a command line (`-rf.png`).
+    if name.starts_with(['.', '-']) {
         name.replace_range(..1, "_");
     }
     let device = name.split('.').next().unwrap_or_default().trim_end().to_lowercase();
@@ -219,6 +232,18 @@ mod tests {
         // as another name.
         assert_eq!(suggested_name("x\u{202E}gnp.exe", SaveKind::Png), "x_gnp.exe.png");
         assert_eq!(suggested_name("a\u{200B}b\u{FEFF}c\u{2066}d", SaveKind::Svg), "a_b_c_d.svg");
+        for invisible in [
+            '\u{3164}', '\u{115F}', '\u{FFA0}', '\u{E0041}', '\u{E0001}', '\u{E007F}',
+            '\u{206A}', '\u{206F}', '\u{2028}', '\u{2029}', '\u{00AD}', '\u{0600}',
+            '\u{13430}', '\u{1D173}',
+        ] {
+            let name = suggested_name(&format!("a{invisible}b"), SaveKind::Png);
+            assert_eq!(name, "a_b.png", "U+{:04X}", u32::from(invisible));
+        }
+        // Not read as an option.
+        assert_eq!(suggested_name("-rf", SaveKind::Png), "_rf.png");
+        assert_eq!(suggested_name("--help", SaveKind::Svg), "_-help.svg");
+        assert_eq!(suggested_name("a-b", SaveKind::Svg), "a-b.svg");
         // The extension of the kind is always added: never `.exe`, `.desktop`, `.html`, nor
         // an extension that lies about the content.
         assert_eq!(suggested_name("x.svg", SaveKind::Png), "x.svg.png");
@@ -235,6 +260,7 @@ mod tests {
             ".",
             "a\0b",
             "~/x",
+            "-x",
         ] {
             for kind in [SaveKind::Png, SaveKind::Svg] {
                 let name = suggested_name(stem, kind);
@@ -245,7 +271,7 @@ mod tests {
                     "{stem:?} -> {name:?}"
                 );
                 assert!(!name.contains(['/', '\\', '\0', ':']), "{stem:?} -> {name:?}");
-                assert!(!name.starts_with('.'), "{stem:?} -> {name:?}");
+                assert!(!name.starts_with(['.', '-']), "{stem:?} -> {name:?}");
                 assert!(name.ends_with(&format!(".{}", kind.extension())), "{name}");
             }
         }

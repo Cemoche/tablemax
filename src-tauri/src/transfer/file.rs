@@ -55,14 +55,26 @@ fn cancelled() -> AppError {
     AppError::new(ErrorKind::Cancelled, "export cancelled")
 }
 
-fn appeared(target: &Path) -> AppError {
-    let name = target
+fn shown_name(target: &Path) -> String {
+    target
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn appeared(target: &Path) -> AppError {
+    let name = shown_name(target);
     AppError::new(
         ErrorKind::Io,
         format!("could not save the file: {name} was created meanwhile, it was kept"),
+    )
+}
+
+fn exists(target: &Path) -> AppError {
+    let name = shown_name(target);
+    AppError::new(
+        ErrorKind::Io,
+        format!("could not save the file: {name} already exists, it was kept"),
     )
 }
 
@@ -106,12 +118,13 @@ fn finish(part: &Path, target: &Path, how: Finish) -> AppResult<()> {
 
 /// Creates `part` for `target` (exclusive, never through a link, 0600 on Unix) and says how
 /// it will become `target`: a file there now was confirmed by the save dialog (see
-/// [`Finish`]). Blocking.
-fn create_part(part: &Path, target: &Path) -> AppResult<(File, Finish)> {
-    let how = if fs::symlink_metadata(target).is_ok() {
-        Finish::Replace
-    } else {
-        Finish::Keep
+/// [`Finish`]), unless `confirmed` is false (a name the dialog never showed): then a file
+/// there is kept and nothing is created. Blocking.
+fn create_part(part: &Path, target: &Path, confirmed: bool) -> AppResult<(File, Finish)> {
+    let how = match fs::symlink_metadata(target) {
+        Ok(_) if confirmed => Finish::Replace,
+        Ok(_) => return Err(exists(target)),
+        Err(_) => Finish::Keep,
     };
     let file = private_fs::create_new_private_file(part)
         .map_err(|e| io_err("could not create the file", e))?;
@@ -123,14 +136,25 @@ fn create_part(part: &Path, target: &Path) -> AppResult<(File, Finish)> {
 /// written. Blocking: call it through `spawn_blocking`. On any error the part file is
 /// removed, and a file that was at `target` is left as it was.
 pub fn write_whole(target: &Path, bytes: &[u8]) -> AppResult<u64> {
-    write_whole_then(target, bytes, || {})
+    write_whole_then(target, bytes, true, || {})
 }
 
-/// [`write_whole`], running `before_move` once the part is complete (tests use it to make
-/// a file appear meanwhile).
-fn write_whole_then(target: &Path, bytes: &[u8], before_move: impl FnOnce()) -> AppResult<u64> {
+/// [`write_whole`] to a name the save dialog did not show (the chosen name with an
+/// extension added): a file already there is never replaced (`Io`).
+pub fn write_whole_new(target: &Path, bytes: &[u8]) -> AppResult<u64> {
+    write_whole_then(target, bytes, false, || {})
+}
+
+/// [`write_whole`] (`confirmed`) or [`write_whole_new`], running `before_move` once the
+/// part is complete (tests use it to make a file appear meanwhile).
+fn write_whole_then(
+    target: &Path,
+    bytes: &[u8],
+    confirmed: bool,
+    before_move: impl FnOnce(),
+) -> AppResult<u64> {
     let part = part_path(target)?;
-    let (file, how) = create_part(&part, target)?;
+    let (file, how) = create_part(&part, target, confirmed)?;
     let moved = write_and_sync(file, bytes).and_then(|()| {
         before_move();
         finish(&part, target, how)
@@ -241,7 +265,7 @@ impl FileSink {
         // Registered first: an app exit while the file is being created still removes it.
         parts.add(part.clone());
         let (open, look) = (part.clone(), target.clone());
-        let opened = tokio::task::spawn_blocking(move || create_part(&open, &look))
+        let opened = tokio::task::spawn_blocking(move || create_part(&open, &look, true))
             .await
             .unwrap_or_else(|e| Err(AppError::new(ErrorKind::Io, e.to_string())));
         let (file, how) = match opened {
@@ -484,7 +508,7 @@ mod tests {
 
         // A file the dialog confirmed replacing stays as it was until the final move.
         let mut before_move = None;
-        let written = write_whole_then(&target, b"second", || {
+        let written = write_whole_then(&target, b"second", true, || {
             before_move = Some((fs::read(&target).unwrap(), names(dir.path())));
         });
         assert_eq!(written.unwrap(), 6);
@@ -498,7 +522,7 @@ mod tests {
         // No file under the chosen name when the dialog closed, one created meanwhile: it is
         // kept, the part removed.
         let late = dir.path().join("late.svg");
-        let err = write_whole_then(&late, b"mine", || fs::write(&late, "theirs").unwrap())
+        let err = write_whole_then(&late, b"mine", true, || fs::write(&late, "theirs").unwrap())
             .unwrap_err();
         assert_eq!(err.kind, ErrorKind::Io);
         assert_eq!(
@@ -518,6 +542,26 @@ mod tests {
         assert!(err.message.starts_with("could not save the file: "), "{}", err.message);
         assert_eq!(fs::read_to_string(busy.join("inside.txt")).unwrap(), "kept");
         assert_eq!(names(dir.path()), vec!["busy.png", "late.svg", "shop-diagram.png"]);
+    }
+
+    /// A name the dialog did not show never replaces a file, whether it was there before or
+    /// appeared meanwhile.
+    #[test]
+    fn write_whole_new_never_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("x.html.png");
+        assert_eq!(write_whole_new(&target, b"png").unwrap(), 3);
+        assert_eq!(fs::read(&target).unwrap(), b"png");
+        let err = write_whole_new(&target, b"other").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Io);
+        assert_eq!(err.message, "could not save the file: x.html.png already exists, it was kept");
+        assert_eq!(fs::read(&target).unwrap(), b"png");
+        let late = dir.path().join("y.svg");
+        let err = write_whole_then(&late, b"mine", false, || fs::write(&late, "theirs").unwrap())
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Io);
+        assert_eq!(fs::read_to_string(&late).unwrap(), "theirs");
+        assert_eq!(names(dir.path()), vec!["x.html.png", "y.svg"], "no part left");
     }
 
     #[test]

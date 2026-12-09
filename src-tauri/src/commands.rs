@@ -652,10 +652,12 @@ pub async fn diagram_export_save(
     ensure_diagrams_enabled(crate::flags::experimental("diagrams"))?;
     let bytes = image::raw_body(request.body())?;
     let (format, name) = image::parse_headers(request.headers())?;
-    // Refused before the body is copied.
-    image::check_image(format, bytes)?;
+    // Before the body is copied: a call while this window's dialog is open, or a body out
+    // of bounds, costs nothing. `save_image` then checks the content, once.
+    let open = image::SAVE_DIALOGS.open(window.label())?;
+    image::check_size(bytes)?;
     let pick = move |kind, stem: String| async move {
-        let _open = image::SAVE_DIALOGS.open(window.label())?;
+        let _open = open;
         dialog::pick_save_over(&window, &stem, kind).await
     };
     image::save_image(format, &name, bytes.to_vec(), pick).await
@@ -1124,6 +1126,10 @@ mod tests {
         ] {
             assert!(command.contains(call), "diagram_export_save must call {call}");
         }
+        // The slot is taken and the size checked before the body is copied.
+        let at = |what: &str| command.find(what).unwrap_or_else(|| panic!("{what}"));
+        assert!(at("SAVE_DIALOGS.open(") < at("check_size(bytes)?"));
+        assert!(at("check_size(bytes)?") < at("bytes.to_vec()"));
     }
 
     #[test]

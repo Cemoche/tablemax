@@ -13,6 +13,7 @@
 //! streaming, no limit of its own), so [`MAX_IMAGE_BYTES`] bounds what this module copies
 //! and writes, not what the webview can send.
 
+use std::ffi::OsString;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -143,6 +144,16 @@ pub fn parse_headers(headers: &HeaderMap) -> AppResult<(ImageFormat, String)> {
 /// Refuses (`Invalid`) an empty image, one above [`MAX_IMAGE_BYTES`], and one that is not
 /// what `f` says: see [`check_png`] and [`check_svg`].
 pub fn check_image(f: ImageFormat, bytes: &[u8]) -> AppResult<()> {
+    check_size(bytes)?;
+    match f {
+        ImageFormat::Png => check_png(bytes),
+        ImageFormat::Svg => check_svg(bytes),
+    }
+}
+
+/// The part of [`check_image`] that does not read the bytes: empty, or above
+/// [`MAX_IMAGE_BYTES`] → `Invalid`.
+pub fn check_size(bytes: &[u8]) -> AppResult<()> {
     if bytes.is_empty() {
         return Err(invalid("the image is empty"));
     }
@@ -152,10 +163,7 @@ pub fn check_image(f: ImageFormat, bytes: &[u8]) -> AppResult<()> {
             MAX_IMAGE_BYTES / (1024 * 1024)
         )));
     }
-    match f {
-        ImageFormat::Png => check_png(bytes),
-        ImageFormat::Svg => check_svg(bytes),
-    }
+    Ok(())
 }
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
@@ -202,9 +210,17 @@ const PREFIXED_ATTRIBUTES: &[&str] = &["xml:space", "xml:lang"];
 /// `&#x3c;` could spell anything).
 const ENTITIES: &[&str] = &["amp;", "lt;", "gt;", "quot;", "apos;"];
 /// What an attribute value must not contain, compared without ASCII whitespace and
-/// ignoring case: a way to fetch or run something (a CSS escape `\` included).
+/// ignoring case: a way to fetch or run something (a CSS escape `\` included), and the CSS
+/// functions that take a URL as a string (also refused through their quotes, see
+/// [`SvgScan::attribute`]).
 const ACTIVE_VALUE_PARTS: &[&str] = &[
     "url(",
+    "image-set(",
+    "image(",
+    "cross-fade(",
+    "src(",
+    "element(",
+    "paint(",
     "javascript:",
     "vbscript:",
     "data:",
@@ -231,9 +247,10 @@ fn svg_refused(why: impl std::fmt::Display) -> AppError {
 /// nothing after it but comments and white space. Inside: only [`SVG_ELEMENTS`], properly
 /// nested, at most [`MAX_SVG_DEPTH`] deep; no DOCTYPE, CDATA, entity declaration or
 /// processing instruction; no `on…` event handler, `href` (any prefix) or `style`
-/// attribute; `xmlns` only for [`SVG_NAMESPACE`]; no attribute value holding a URL or a
-/// script ([`ACTIVE_VALUE_PARTS`]); only the five predefined entities. Text content is
-/// free (a table named `javascript:` is text that does nothing).
+/// attribute; `xmlns` only for [`SVG_NAMESPACE`]; no attribute value holding a URL, a
+/// script or a CSS function that takes one ([`ACTIVE_VALUE_PARTS`]), nor a quote (a CSS
+/// string); only the five predefined entities. Text content is free (a table named
+/// `javascript:` is text that does nothing).
 ///
 /// A conservative scan in one pass, not an XML parser: it refuses more than XML does
 /// (comments holding `<`, `>` or `--`, character references), never less of what matters
@@ -327,7 +344,8 @@ impl<'a> SvgScan<'a> {
         }
     }
 
-    /// `<?xml …?>` at byte 0: version, encoding (UTF-8 only) and standalone, nothing else.
+    /// `<?xml …?>` at byte 0: `version`, `encoding` (UTF-8 only) and `standalone`, each at
+    /// most once, nothing else.
     fn declaration(&mut self) -> AppResult<()> {
         let head = &self.s[..self.s.len().min(MAX_XML_DECLARATION)];
         let end = memchr::memmem::find(head, b"?>")
@@ -337,16 +355,43 @@ impl<'a> SvgScan<'a> {
         if !inner.iter().all(allowed) {
             return Err(svg_refused("unexpected characters in the XML declaration"));
         }
-        let compact: Vec<u8> = inner
-            .iter()
-            .filter(|b| !is_space(**b))
-            .map(u8::to_ascii_lowercase)
-            .collect();
-        let names_encoding = memchr::memmem::find(&compact, b"encoding=").is_some();
-        let utf8 = memchr::memmem::find(&compact, b"encoding=\"utf-8\"").is_some()
-            || memchr::memmem::find(&compact, b"encoding='utf-8'").is_some();
-        if names_encoding && !utf8 {
-            return Err(svg_refused("the XML declaration names an encoding other than UTF-8"));
+        let bad = || svg_refused("the XML declaration is malformed");
+        let mut seen: Vec<&[u8]> = Vec::new();
+        let mut i = 0;
+        loop {
+            while inner.get(i).is_some_and(|b| is_space(*b)) {
+                i += 1;
+            }
+            if i == inner.len() {
+                break;
+            }
+            let name_len = inner[i..].iter().take_while(|b| b.is_ascii_alphabetic()).count();
+            let name = &inner[i..i + name_len];
+            i += name_len;
+            while inner.get(i).is_some_and(|b| is_space(*b)) {
+                i += 1;
+            }
+            if inner.get(i) != Some(&b'=') {
+                return Err(bad());
+            }
+            i += 1;
+            while inner.get(i).is_some_and(|b| is_space(*b)) {
+                i += 1;
+            }
+            let quote = *inner.get(i).filter(|q| **q == b'"' || **q == b'\'').ok_or_else(bad)?;
+            let len = memchr::memchr(quote, &inner[i + 1..]).ok_or_else(bad)?;
+            let value = &inner[i + 1..i + 1 + len];
+            i += len + 2;
+            if !matches!(name, b"version" | b"encoding" | b"standalone") {
+                return Err(bad());
+            }
+            if seen.contains(&name) {
+                return Err(svg_refused("the XML declaration repeats an attribute"));
+            }
+            seen.push(name);
+            if name == b"encoding" && !value.eq_ignore_ascii_case(b"utf-8") {
+                return Err(svg_refused("the XML declaration names an encoding other than UTF-8"));
+            }
         }
         self.at = end + 2;
         Ok(())
@@ -509,7 +554,18 @@ impl<'a> SvgScan<'a> {
             .find(|p| memchr::memmem::find(&compact, p.as_bytes()).is_some())
         {
             return Err(svg_refused(format!(
-                "the value of {} holds {part} (a URL, a script or a CSS escape)",
+                "the value of {} holds {part}, which can fetch or run something",
+                shown(name)
+            )));
+        }
+        // A quote: a CSS string can name a URL without `url(` (`image-set('m.png' 1x)`).
+        if value.contains(&b'"')
+            || value.contains(&b'\'')
+            || memchr::memmem::find(value, b"&quot;").is_some()
+            || memchr::memmem::find(value, b"&apos;").is_some()
+        {
+            return Err(svg_refused(format!(
+                "the value of {} holds a quote (a CSS string can name a URL)",
                 shown(name)
             )));
         }
@@ -597,11 +653,33 @@ impl Drop for OpenDialog<'_> {
 /// The dialogs of `diagram_export_save`.
 pub static SAVE_DIALOGS: OpenDialogs = OpenDialogs::new();
 
+/// The chosen path with the extension of `kind` added when it has another one or none
+/// (`foo.html` → `foo.html.png`, `foo` → `foo.png`; `foo.PNG` stays): the GTK, portal and
+/// Windows dialogs write the typed name as it is, and the image must not land in a file
+/// another program opens as something else (a PNG's text chunks under `.html`). `false`
+/// when the name changed: the dialog did not ask about replacing that one.
+fn with_extension(chosen: PathBuf, kind: SaveKind) -> (PathBuf, bool) {
+    let ext = kind.extension();
+    let Some(name) = chosen.file_name() else {
+        return (chosen, true);
+    };
+    if chosen
+        .extension()
+        .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case(ext))
+    {
+        return (chosen, true);
+    }
+    let mut name = OsString::from(name);
+    name.push(format!(".{ext}"));
+    (chosen.with_file_name(name), false)
+}
+
 /// Saves an image: [`check_image`] first (a refused image never opens the dialog), then
 /// `pick` (the save dialog, given the kind and the suggested name `stem`; `None` when
-/// cancelled: nothing is written), then [`file::write_whole`] off the async threads. The
-/// chosen path is written as it is: the dialog asked before replacing a file, and the
-/// user may have changed the name.
+/// cancelled: nothing is written), then [`file::write_whole`] off the async threads to the
+/// chosen path, which may replace a file the dialog asked about; when the chosen name does
+/// not end in the format's extension, it is added ([`with_extension`]) and a file under
+/// that new name is never replaced ([`file::write_whole_new`]).
 pub async fn save_image<P, Fut>(
     f: ImageFormat,
     stem: &str,
@@ -613,16 +691,23 @@ where
     Fut: Future<Output = AppResult<Option<PathBuf>>>,
 {
     check_image(f, &bytes)?;
-    let Some(target) = pick(f.save_kind(), stem.to_owned()).await? else {
+    let Some(chosen) = pick(f.save_kind(), stem.to_owned()).await? else {
         return Ok(None);
     };
+    let (target, confirmed) = with_extension(chosen, f.save_kind());
     let file_name = target
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let written = tokio::task::spawn_blocking(move || file::write_whole(&target, &bytes))
-        .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))??;
+    let written = tokio::task::spawn_blocking(move || {
+        if confirmed {
+            file::write_whole(&target, &bytes)
+        } else {
+            file::write_whole_new(&target, &bytes)
+        }
+    })
+    .await
+    .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))??;
     Ok(Some(SavedFile {
         file_name,
         bytes: written,
@@ -752,6 +837,18 @@ mod tests {
             "encoding other than UTF-8",
         );
         svg_refused_with("<?xml version=\"1.0\"<svg/>", "XML declaration is not closed");
+        svg_refused_with(
+            "<?xml version=\"1.0\" encoding=\"utf-16\" encoding=\"utf-8\"?><svg/>",
+            "encoding other than UTF-8",
+        );
+        svg_refused_with(
+            "<?xml version=\"1.0\" encoding=\"utf-8\" encoding=\"utf-8\"?><svg/>",
+            "repeats an attribute",
+        );
+        svg_refused_with("<?xml version=\"1.0\" version=\"1.1\"?><svg/>", "repeats an attribute");
+        svg_refused_with("<?xml version=\"1.0\" href=\"x\"?><svg/>", "malformed");
+        svg_refused_with("<?xml version=1.0?><svg/>", "malformed");
+        svg_refused_with("<?xml version=\"1.0?><svg/>", "malformed");
         svg_refused_with("<svg>\u{0}</svg>", "control character at byte 5");
         svg_refused_with("<svg>\u{1b}[31m</svg>", "control character");
         svg_refused_with("< svg/>", "malformed markup at byte 1");
@@ -812,6 +909,20 @@ mod tests {
             ("<svg><rect fill=\"data:image/svg+xml,x\"/></svg>", "data:"),
             ("<svg><rect fill=\"expression(alert(1))\"/></svg>", "expression("),
             ("<svg><rect x=\"<script>\"/></svg>", "a < in an attribute value"),
+            // CSS functions that take a URL as a string, and any quote in a value.
+            ("<svg><rect mask=\"image-set('m.png' 1x)\"/></svg>", "image-set("),
+            ("<svg><rect cursor=\"-webkit-image-set('c.png' 1x), auto\"/></svg>", "image-set("),
+            ("<svg><rect mask=\"image-set(&quot;/etc/x.png&quot; 1x)\"/></svg>", "image-set("),
+            ("<svg><rect fill=\"IMAGE ( 'w.png' )\"/></svg>", "image("),
+            ("<svg><rect fill=\"cross-fade('a.png', 'b.png')\"/></svg>", "cross-fade("),
+            ("<svg><rect fill=\"src('a.png')\"/></svg>", "src("),
+            ("<svg><rect fill=\"element(#x)\"/></svg>", "element("),
+            ("<svg><rect fill=\"paint(x)\"/></svg>", "paint("),
+            ("<svg><rect mask=\"later-function('m.png')\"/></svg>", "holds a quote"),
+            ("<svg><rect mask='later-function(\"m.png\")'/></svg>", "holds a quote"),
+            ("<svg><rect mask=\"f(&quot;m.png&quot;)\"/></svg>", "holds a quote"),
+            ("<svg><rect mask=\"f(&apos;m.png&apos;)\"/></svg>", "holds a quote"),
+            ("<svg><text font-family=\"'Inter', sans-serif\">a</text></svg>", "holds a quote"),
             // Another namespace.
             ("<svg xmlns=\"http://www.w3.org/1999/xhtml\"/>", "namespace other than SVG's"),
             ("<svg xmlns=\"http://www.w3.org/2000/svg \"/>", "namespace other than SVG's"),
@@ -1078,35 +1189,80 @@ mod tests {
         assert!(names(dir.path()).is_empty());
     }
 
+    /// Saves `bytes` as `f` where `pick` answers `chosen` (in `dir`).
+    async fn save_to(dir: &Path, f: ImageFormat, chosen: &str, bytes: Vec<u8>) -> AppResult<Option<SavedFile>> {
+        let pick = pick_counting(Arc::default(), Arc::default(), Some(dir.join(chosen)));
+        save_image(f, "x", bytes, pick).await
+    }
+
     #[tokio::test]
     async fn saves_the_bytes_where_the_dialog_says() {
         let dir = tempfile::tempdir().unwrap();
         let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\"><title>t</title></svg>".to_vec();
-        // The chosen path is written as it is, even under another extension the user typed.
-        let target = dir.path().join("my diagram.image");
+        let image = png(2, 2);
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = Arc::new(Mutex::new(None));
-        let pick = pick_counting(calls, seen.clone(), Some(target.clone()));
+        let pick = pick_counting(calls, seen.clone(), Some(dir.path().join("orders.svg")));
         let saved = save_image(ImageFormat::Svg, "orders-neighbours", svg.clone(), pick)
             .await
             .unwrap();
-        assert_eq!(
-            saved,
+        fn saved_as(name: &str, bytes: &[u8]) -> Option<SavedFile> {
             Some(SavedFile {
-                file_name: "my diagram.image".into(),
-                bytes: svg.len() as u64
+                file_name: name.into(),
+                bytes: bytes.len() as u64,
             })
-        );
+        }
+        assert_eq!(saved, saved_as("orders.svg", &svg));
         assert_eq!(seen.lock().unwrap().clone().unwrap().0, SaveKind::Svg);
-        assert_eq!(std::fs::read(&target).unwrap(), svg);
-        assert_eq!(names(dir.path()), vec!["my diagram.image"], "no part left");
+        assert_eq!(std::fs::read(dir.path().join("orders.svg")).unwrap(), svg);
+
+        // The extension of the format, in any case, is kept as typed.
+        let saved = save_to(dir.path(), ImageFormat::Png, "Shop.PNG", image.clone()).await;
+        assert_eq!(saved.unwrap(), saved_as("Shop.PNG", &image));
+        // Another extension, or none: the format's is added, for both formats.
+        for (f, chosen, written, bytes) in [
+            (ImageFormat::Png, "page.html", "page.html.png", &image),
+            (ImageFormat::Png, "diagram", "diagram.png", &image),
+            (ImageFormat::Png, "x.svg", "x.svg.png", &image),
+            (ImageFormat::Svg, "page.HTML", "page.HTML.svg", &svg),
+            (ImageFormat::Svg, "my diagram.image", "my diagram.image.svg", &svg),
+            (ImageFormat::Svg, "x.png", "x.png.svg", &svg),
+        ] {
+            let saved = save_to(dir.path(), f, chosen, bytes.clone()).await.unwrap();
+            assert_eq!(saved, saved_as(written, bytes), "{chosen}");
+            assert_eq!(&std::fs::read(dir.path().join(written)).unwrap(), bytes, "{chosen}");
+            assert!(!dir.path().join(chosen).exists(), "{chosen}");
+        }
+        assert_eq!(
+            names(dir.path()),
+            vec![
+                "Shop.PNG",
+                "diagram.png",
+                "my diagram.image.svg",
+                "orders.svg",
+                "page.HTML.svg",
+                "page.html.png",
+                "x.png.svg",
+                "x.svg.png",
+            ],
+            "no part left"
+        );
+
+        // The dialog asked about replacing `orders.svg`: replaced. It never showed
+        // `page.html.png`: kept, and the save fails.
+        let newer = b"<svg><desc>2</desc></svg>".to_vec();
+        save_to(dir.path(), ImageFormat::Svg, "orders.svg", newer.clone()).await.unwrap();
+        assert_eq!(std::fs::read(dir.path().join("orders.svg")).unwrap(), newer);
+        let e = save_to(dir.path(), ImageFormat::Png, "page.html", png(3, 3)).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Io);
+        assert_eq!(e.message, "could not save the file: page.html.png already exists, it was kept");
+        assert_eq!(std::fs::read(dir.path().join("page.html.png")).unwrap(), image);
+        assert!(!dir.path().join("page.html").exists());
 
         // A write that fails reports `Io` and leaves no part.
-        let gone = dir.path().join("gone").join("x.png");
-        let pick = pick_counting(Arc::default(), Arc::default(), Some(gone));
-        let e = save_image(ImageFormat::Png, "x", png(2, 2), pick).await.unwrap_err();
+        let e = save_to(dir.path(), ImageFormat::Png, "gone/x.png", png(2, 2)).await.unwrap_err();
         assert_eq!(e.kind, ErrorKind::Io);
-        assert_eq!(names(dir.path()), vec!["my diagram.image"]);
+        assert_eq!(names(dir.path()).len(), 8);
     }
 
     #[tokio::test]
