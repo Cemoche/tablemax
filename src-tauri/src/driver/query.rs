@@ -173,14 +173,84 @@ fn export_dialect(d: Dialect) -> AppResult<()> {
     }
 }
 
+/// How an export reads `TIMESTAMP` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Timestamps {
+    /// As the grid reads them: in the session's time zone (the server's).
+    AsShown,
+    /// MySQL / MariaDB `TIMESTAMP` columns as their UTC clock time, for a SQL file that
+    /// says its values are UTC (`transfer::formats::MYSQL_HEADER`). Only the select list
+    /// changes: the WHERE clause (filters, keys) and the order still read the column in
+    /// the session's zone, exactly as the grid does, so the same rows are found. No effect
+    /// elsewhere.
+    Utc,
+}
+
+/// The fractional-second digits of a MySQL / MariaDB `TIMESTAMP[(n)]` column type, `None`
+/// for another type.
+fn mysql_timestamp_digits(type_name: &str) -> Option<u32> {
+    let t = type_name.trim().to_ascii_lowercase();
+    let rest = t.strip_prefix("timestamp")?;
+    let rest = rest.trim_start();
+    if rest.is_empty() {
+        return Some(0);
+    }
+    rest.strip_prefix('(')?
+        .split(')')
+        .next()?
+        .trim()
+        .parse()
+        .ok()
+        .filter(|n: &u32| *n <= 6)
+}
+
+/// One column of an export's select list. With [`Timestamps::Utc`], a MySQL / MariaDB
+/// `TIMESTAMP` column becomes its UTC clock time with the column's fractional digits,
+/// whatever the session's time zone (a named one included, without the server's time
+/// zone tables, and in a DST-ambiguous hour): `UNIX_TIMESTAMP` of a `TIMESTAMP` column is
+/// the stored instant, added to the epoch as `DATETIME` arithmetic, which knows no time
+/// zone. The zero date (`UNIX_TIMESTAMP` 0, an instant no `TIMESTAMP` holds) and NULL
+/// stay as they are. No alias: the order (`ORDER BY` the column) keeps its index; the
+/// export names the columns itself.
+fn export_column(d: Dialect, info: &TableInfo, name: &str, timestamps: Timestamps) -> String {
+    let q = quote_ident(d, name);
+    let digits = match (d, timestamps, info.column(name)) {
+        (Dialect::MySql, Timestamps::Utc, Some(c)) => mysql_timestamp_digits(&c.type_name),
+        _ => None,
+    };
+    let Some(digits) = digits else {
+        return q;
+    };
+    let datetime = if digits == 0 {
+        "DATETIME".to_string()
+    } else {
+        format!("DATETIME({digits})")
+    };
+    format!(
+        "CASE WHEN UNIX_TIMESTAMP({q}) = 0 THEN {q} ELSE CAST(TIMESTAMPADD(MICROSECOND, \
+         CAST(UNIX_TIMESTAMP({q}) * 1000000 AS SIGNED), TIMESTAMP '1970-01-01 00:00:00') \
+         AS {datetime}) END"
+    )
+}
+
 /// `"c1", "c2", …`: the exported columns in the order given, every one a column of the
-/// table, none twice; all of them in definition order when `columns` is empty.
-fn select_list(d: Dialect, info: &TableInfo, columns: &[String]) -> AppResult<String> {
+/// table, none twice; all of them in definition order when `columns` is empty. Each read
+/// as [`export_column`] says.
+fn select_list(
+    d: Dialect,
+    info: &TableInfo,
+    columns: &[String],
+    timestamps: Timestamps,
+) -> AppResult<String> {
     if columns.is_empty() {
         if info.columns.is_empty() {
             return Err(invalid("the table has no column to export"));
         }
-        let all: Vec<String> = info.columns.iter().map(|c| quote_ident(d, &c.name)).collect();
+        let all: Vec<String> = info
+            .columns
+            .iter()
+            .map(|c| export_column(d, info, &c.name, timestamps))
+            .collect();
         return Ok(all.join(", "));
     }
     let mut list = Vec::with_capacity(columns.len());
@@ -189,7 +259,7 @@ fn select_list(d: Dialect, info: &TableInfo, columns: &[String]) -> AppResult<St
         if columns[..i].contains(name) {
             return Err(invalid(format!("column {name} is exported twice")));
         }
-        list.push(quote_ident(d, name));
+        list.push(export_column(d, info, name, timestamps));
     }
     Ok(list.join(", "))
 }
@@ -210,11 +280,47 @@ pub fn build_export(
     sort: Option<&(String, SortDir)>,
     page: Option<(u32, u64)>,
 ) -> AppResult<Statement> {
+    build_export_as(
+        d,
+        info,
+        &ExportQuery {
+            columns,
+            filters,
+            combine,
+            sort,
+            page,
+            timestamps: Timestamps::AsShown,
+        },
+    )
+}
+
+/// What [`build_export_as`] reads: [`build_export`]'s arguments and how `TIMESTAMP`
+/// values are read.
+#[derive(Debug, Clone, Copy)]
+pub struct ExportQuery<'a> {
+    pub columns: &'a [String],
+    pub filters: &'a [Filter],
+    pub combine: FilterCombine,
+    pub sort: Option<&'a (String, SortDir)>,
+    pub page: Option<(u32, u64)>,
+    pub timestamps: Timestamps,
+}
+
+/// [`build_export`] with `TIMESTAMP` values read as `q.timestamps` says.
+pub fn build_export_as(d: Dialect, info: &TableInfo, q: &ExportQuery<'_>) -> AppResult<Statement> {
+    let ExportQuery {
+        columns,
+        filters,
+        combine,
+        sort,
+        page,
+        timestamps,
+    } = *q;
     export_dialect(d)?;
     let mut b = Builder::new(d);
     b.sql = format!(
         "SELECT {} FROM {}",
-        select_list(d, info, columns)?,
+        select_list(d, info, columns, timestamps)?,
         qualified(d, &info.object)
     );
     b.push_where(info, filters, combine)?;
@@ -362,6 +468,18 @@ pub fn build_rows_by_keys(
     columns: &[String],
     keys: &[RowKey],
 ) -> AppResult<Statement> {
+    build_rows_by_keys_as(d, info, columns, keys, Timestamps::AsShown)
+}
+
+/// [`build_rows_by_keys`] with `TIMESTAMP` values read as `timestamps` says (the keys are
+/// still compared as the grid loaded them).
+pub fn build_rows_by_keys_as(
+    d: Dialect,
+    info: &TableInfo,
+    columns: &[String],
+    keys: &[RowKey],
+    timestamps: Timestamps,
+) -> AppResult<Statement> {
     export_dialect(d)?;
     if info.kind == ObjectKind::View {
         return Err(invalid(
@@ -393,7 +511,7 @@ pub fn build_rows_by_keys(
     let mut b = Builder::new(d);
     b.sql = format!(
         "SELECT {} FROM {} WHERE ",
-        select_list(d, info, columns)?,
+        select_list(d, info, columns, timestamps)?,
         qualified(d, &info.object)
     );
     let condition = if let [col] = cols {
@@ -3744,5 +3862,93 @@ mod tests {
         // A key larger than the bound still gets a statement of its own.
         let huge = [rk(&[("id", CellValue::Text("y".repeat(MAX_KEY_BYTES + 1)))]), id_key(1)];
         assert_eq!(key_chunks(&huge).iter().map(|c| c.len()).collect::<Vec<_>>(), vec![1, 1]);
+    }
+
+    /// A SQL file's MySQL / MariaDB TIMESTAMP columns: UTC clock time in the select list
+    /// only; the WHERE clause and the order read the column as the grid does.
+    #[test]
+    fn timestamps_in_utc_change_the_select_list_only() {
+        let mut info = info_with(
+            "shop",
+            vec![
+                column("id", "int"),
+                column("ts", "timestamp(6)"),
+                column("t0", "TIMESTAMP"),
+                column("dt", "datetime(3)"),
+            ],
+        );
+        info.row_key = Some(vec!["ts".into()]);
+        let utc = |c: &str, n: &str| {
+            format!(
+                "CASE WHEN UNIX_TIMESTAMP(`{c}`) = 0 THEN `{c}` ELSE CAST(TIMESTAMPADD(MICROSECOND, \
+                 CAST(UNIX_TIMESTAMP(`{c}`) * 1000000 AS SIGNED), TIMESTAMP '1970-01-01 00:00:00') \
+                 AS {n}) END"
+            )
+        };
+        let filters = [f("ts", FilterOp::Gt, &["2025-06-01 14:00:00"])];
+        let s = build_export_as(
+            Dialect::MySql,
+            &info,
+            &ExportQuery {
+                columns: &[],
+                filters: &filters,
+                combine: FilterCombine::And,
+                sort: None,
+                page: None,
+                timestamps: Timestamps::Utc,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            s.sql,
+            format!(
+                "SELECT `id`, {}, {}, `dt` FROM `shop`.`order` WHERE `ts` > ? ORDER BY `ts`",
+                utc("ts", "DATETIME(6)"),
+                utc("t0", "DATETIME")
+            )
+        );
+        assert_eq!(s.params, texts(&["2025-06-01 14:00:00"]));
+        // As the grid shows them: the columns themselves.
+        let shown = build_export(Dialect::MySql, &info, &[], &filters, FilterCombine::And, None, None)
+            .unwrap();
+        assert!(shown.sql.starts_with("SELECT `id`, `ts`, `t0`, `dt` FROM"), "{}", shown.sql);
+        // Keys are compared as loaded; only the select list changes.
+        let key = [rk(&[("ts", CellValue::Temporal("2025-06-01 14:00:00.000000".into()))])];
+        let s = build_rows_by_keys_as(Dialect::MySql, &info, &names(&["ts"]), &key, Timestamps::Utc)
+            .unwrap();
+        assert_eq!(
+            s.sql,
+            format!(
+                "SELECT {} FROM `shop`.`order` WHERE `ts` IN (?) ORDER BY `ts`",
+                utc("ts", "DATETIME(6)")
+            )
+        );
+        // Other engines: unchanged.
+        let ts = names(&["ts"]);
+        let pg = build_export_as(
+            Dialect::Postgres,
+            &info,
+            &ExportQuery {
+                columns: &ts,
+                filters: &[],
+                combine: FilterCombine::And,
+                sort: None,
+                page: None,
+                timestamps: Timestamps::Utc,
+            },
+        )
+        .unwrap();
+        assert!(pg.sql.starts_with(r#"SELECT "ts" FROM"#), "{}", pg.sql);
+        for (t, want) in [
+            ("timestamp", Some(0)),
+            ("TIMESTAMP(3)", Some(3)),
+            ("timestamp(6)", Some(6)),
+            ("timestamp (2)", Some(2)),
+            ("datetime", None),
+            ("timestamptz", None),
+            ("int", None),
+        ] {
+            assert_eq!(mysql_timestamp_digits(t), want, "{t}");
+        }
     }
 }

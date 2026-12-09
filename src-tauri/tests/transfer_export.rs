@@ -1519,9 +1519,55 @@ async fn sql_file_names_one_table_everywhere() {
     }
 }
 
-/// MySQL / MariaDB `TIMESTAMP` values are written in UTC and the file says so: replayed in
-/// a session with another time zone they are the same instants. The session gets its time
-/// zone, client character set and sql_mode back at the end of the file.
+/// The server's global time zone for new sessions, set back when dropped (also when an
+/// assertion fails).
+struct GlobalZone {
+    params: ConnectParams,
+    previous: String,
+}
+
+impl Drop for GlobalZone {
+    fn drop(&mut self) {
+        let (params, sql) = (
+            self.params.clone(),
+            format!("SET GLOBAL time_zone = '{}'", self.previous),
+        );
+        let _ = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                if let Ok(s) = connect_mysql(&params).await {
+                    let _ = s.execute(&sql).await;
+                    let _ = s.close().await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
+/// A plain client session on the test's database, in the server's (global) time zone.
+async fn mysql_client(fx: &Fx) -> mysql_async::Conn {
+    let p = fx.params.as_ref().unwrap();
+    let opts = mysql_async::OptsBuilder::default()
+        .ip_or_hostname(p.host.clone())
+        .tcp_port(p.port)
+        .user(Some(p.user.clone()))
+        .pass(p.password.clone())
+        .db_name(Some(fx.schema.clone()))
+        .prefer_socket(false);
+    mysql_async::Conn::new(opts).await.unwrap()
+}
+
+/// MySQL / MariaDB `TIMESTAMP` values on a server whose time zone is not UTC: a SQL file
+/// writes them in UTC (and says so), while the rows it exports are the ones the grid shows
+/// (keys and filters compare in the server's zone, as the grid does). Replayed in a session
+/// with another time zone they are the same instants, and the session gets its time zone,
+/// client character set and sql_mode back at the end of the file. Under `+02:00`,
+/// `Europe/Paris` (when the server has its time zone tables; with a DST-ambiguous hour)
+/// and `SYSTEM`.
 #[tokio::test]
 async fn mysql_timestamps_replay_in_any_time_zone() {
     for fx in all_fixtures().await {
@@ -1529,48 +1575,153 @@ async fn mysql_timestamps_replay_in_any_time_zone() {
             continue;
         }
         let k = fx.kind;
-        let t = fx.q("tz");
-        fx.run(&format!(
-            "CREATE TABLE {t} (id int PRIMARY KEY, ts TIMESTAMP(3) NULL, dt DATETIME NULL)"
-        ))
-        .await;
-        fx.run(&format!(
-            "INSERT INTO {t} VALUES (1, FROM_UNIXTIME(1748779200.123), '2025-06-01 12:00:00'), \
-             (2, FROM_UNIXTIME(1), NULL), (3, NULL, NULL)"
-        ))
-        .await;
-        let instants = format!("SELECT id, UNIX_TIMESTAMP(ts), dt FROM {t} ORDER BY id");
-        let before = fx.query(&instants).await.rows;
-        let sql = fx
-            .export_text(
-                ExportRequest {
-                    source: fx.table("tz", &[]),
-                    format: ExportFormat::Sql {
-                        table: None,
-                        rows_per_statement: 1,
-                        drop_table: true,
-                        create_table: true,
+        let mut admin = mysql_client(&fx).await;
+        let previous: Option<String> = admin.query_first("SELECT @@GLOBAL.time_zone").await.unwrap();
+        let _restore = GlobalZone {
+            params: fx.params.clone().unwrap(),
+            previous: previous.unwrap(),
+        };
+        let paris: Option<Option<String>> = admin
+            .query_first("SELECT CONVERT_TZ('2025-01-01 00:00:00', 'Europe/Paris', '+00:00')")
+            .await
+            .unwrap();
+        let mut zones = vec!["+02:00", "SYSTEM"];
+        if paris.flatten().is_some() {
+            zones.insert(1, "Europe/Paris");
+        } else {
+            eprintln!("{k:?}: no time zone tables, Europe/Paris skipped");
+        }
+        for zone in zones {
+            let what = format!("{k:?} at {zone}");
+            admin
+                .query_drop(format!("SET GLOBAL time_zone = '{zone}'"))
+                .await
+                .unwrap();
+            // Rows written as UTC instants, whatever the zone.
+            let mut setup = mysql_client(&fx).await;
+            for sql in [
+                "SET SESSION time_zone = '+00:00', SESSION sql_mode = ''",
+                "DROP TABLE IF EXISTS tzk, tzv",
+                "CREATE TABLE tzk (k TIMESTAMP(6) NOT NULL PRIMARY KEY, v varchar(5))",
+                "INSERT INTO tzk VALUES ('2025-06-01 12:00:00.123456', 'a'), ('2025-06-01 14:00:00', 'b')",
+                "CREATE TABLE tzv (id int PRIMARY KEY, ts TIMESTAMP(3) NULL)",
+                "INSERT INTO tzv VALUES (1, '2025-06-01 12:00:00.123'), (2, '2025-10-26 00:30:00'), \
+                 (3, '2025-10-26 01:30:00'), (4, NULL), (5, '0000-00-00 00:00:00')",
+            ] {
+                setup.query_drop(sql).await.unwrap();
+            }
+            setup.disconnect().await.unwrap();
+            fx.mgr.invalidate_table_info(&fx.ws, &fx.obj("tzk"));
+            fx.mgr.invalidate_table_info(&fx.ws, &fx.obj("tzv"));
+            // Row a's key as the grid loads it: in the server's zone.
+            let mut grid = mysql_client(&fx).await;
+            let shown: Option<String> = grid
+                .query_first("SELECT CAST(k AS CHAR) FROM tzk WHERE v = 'a'")
+                .await
+                .unwrap();
+            grid.disconnect().await.unwrap();
+            let shown = shown.unwrap();
+            let rows_only = || ExportFormat::Sql {
+                table: None,
+                rows_per_statement: 1,
+                drop_table: false,
+                create_table: false,
+            };
+            // Selected rows: the row the user selected, its instant in UTC.
+            let picked = fx
+                .export_text(
+                    ExportRequest {
+                        source: ExportSource::Rows {
+                            object: fx.obj("tzk"),
+                            columns: vec![],
+                            keys: vec![RowKey(vec![("k".into(), CellValue::Temporal(shown.clone()))])],
+                        },
+                        format: rows_only(),
                     },
+                    "tzk-rows.sql",
+                )
+                .await;
+            assert!(
+                picked.contains("('2025-06-01 12:00:00.123456', 'a');") && !picked.contains("'b'"),
+                "{what}: {picked}"
+            );
+            // A filter on the column: the same rows in a SQL file as in a CSV file.
+            let filtered = |format: ExportFormat| ExportRequest {
+                source: ExportSource::Table {
+                    object: fx.obj("tzk"),
+                    columns: s(&["v"]),
+                    filters: vec![Filter {
+                        column: Some("k".into()),
+                        op: FilterOp::Eq,
+                        values: vec![shown.clone()],
+                    }],
+                    combine: FilterCombine::And,
+                    sort: None,
                 },
-                "tz.sql",
+                format,
+            };
+            let csv = fx.export_text(filtered(csv_lf("")), "tzk-filter.csv").await;
+            assert_eq!(csv, "v\na\n", "{what}");
+            let sql = fx.export_text(filtered(rows_only()), "tzk-filter.sql").await;
+            assert!(sql.contains("('a');") && !sql.contains("'b'"), "{what}: {sql}");
+            // Values: UTC clock time with the column's digits, the two instants of a
+            // DST-ambiguous hour apart, NULL and the zero date as they are.
+            let values = fx
+                .export_text(
+                    ExportRequest {
+                        source: fx.table("tzv", &[]),
+                        format: rows_only(),
+                    },
+                    "tzv-values.sql",
+                )
+                .await;
+            for literal in [
+                "(1, '2025-06-01 12:00:00.123')",
+                "(2, '2025-10-26 00:30:00.000')",
+                "(3, '2025-10-26 01:30:00.000')",
+                "(4, NULL)",
+                "(5, '0000-00-00 00:00:00.000')",
+            ] {
+                assert!(values.contains(literal), "{what}: {literal} in {values}");
+            }
+            // Replayed in another zone: the same instants; the session gets its settings back.
+            fx.run(&format!("DELETE FROM {} WHERE id = 5", fx.q("tzv"))).await;
+            let instants = format!("SELECT id, UNIX_TIMESTAMP(ts) FROM {} ORDER BY id", fx.q("tzv"));
+            let before = fx.query(&instants).await.rows;
+            let file = fx
+                .export_text(
+                    ExportRequest {
+                        source: fx.table("tzv", &[]),
+                        format: ExportFormat::Sql {
+                            table: None,
+                            rows_per_statement: 2,
+                            drop_table: true,
+                            create_table: true,
+                        },
+                    },
+                    "tzv.sql",
+                )
+                .await;
+            let session = replay_in(
+                &fx,
+                None,
+                &[
+                    "SET time_zone = '+05:00'",
+                    "SET NAMES latin1",
+                    "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')",
+                ],
+                &file,
             )
             .await;
-        assert!(sql.contains("'2025-06-01 12:00:00.123'"), "{k:?}: written in UTC: {sql}");
-        let session = replay_in(
-            &fx,
-            None,
-            &[
-                "SET time_zone = '+02:00'",
-                "SET NAMES latin1",
-                "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES')",
-            ],
-            &sql,
-        )
-        .await;
-        assert_eq!(fx.query(&instants).await.rows, before, "{k:?}: the same instants");
-        assert_eq!(session[0], "+02:00", "{k:?}: time zone given back");
-        assert_eq!(session[1], "latin1", "{k:?}: client character set given back");
-        assert!(session[2].contains("NO_BACKSLASH_ESCAPES"), "{k:?}: sql_mode given back");
+            assert_eq!(fx.query(&instants).await.rows, before, "{what}: the same instants");
+            assert_eq!(session[0], "+05:00", "{what}: time zone given back");
+            assert_eq!(session[1], "latin1", "{what}: client character set given back");
+            assert!(session[2].contains("NO_BACKSLASH_ESCAPES"), "{what}: sql_mode given back");
+            for name in ["tzk-rows.sql", "tzk-filter.csv", "tzk-filter.sql", "tzv-values.sql", "tzv.sql"] {
+                let _ = std::fs::remove_file(fx.target(name));
+            }
+        }
+        admin.disconnect().await.unwrap();
     }
 }
 
@@ -1626,6 +1777,34 @@ async fn generated_and_identity_columns_replay() {
             other => panic!("{other:?}"),
         };
         assert!(id > 3, "{k:?}: the new row got id {id}, which a replayed row may hold");
+        if fx.kind == DriverKind::Postgres {
+            // Ids of 0 and below, under an ascending identity: the sequence stays within its
+            // bounds and the replay goes through.
+            let neg = fx.q("gen_neg");
+            fx.run(&format!(
+                "CREATE TABLE {neg} (id integer GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, a int)"
+            ))
+            .await;
+            fx.run(&format!("INSERT INTO {neg} VALUES (0, 1), (-5, 2)")).await;
+            let before = rows_json(&fx, "gen_neg").await;
+            let sql = fx
+                .export_text(
+                    ExportRequest {
+                        source: fx.table("gen_neg", &[]),
+                        format: ExportFormat::Sql {
+                            table: None,
+                            rows_per_statement: 1,
+                            drop_table: true,
+                            create_table: true,
+                        },
+                    },
+                    "gen_neg.sql",
+                )
+                .await;
+            replay(&fx, &sql).await;
+            assert_eq!(rows_json(&fx, "gen_neg").await, before, "{k:?}");
+            fx.run(&format!("INSERT INTO {neg} (a) VALUES (3)")).await;
+        }
     }
 }
 
