@@ -23,6 +23,7 @@ import { type FlushRequest, onFlushRequested } from "../lib/windowClose";
 import type { Dialect, DriverKind, Filter, FilterOp, ObjectRef, SortDir } from "../lib/types";
 import { useAutoLimit } from "./autoLimit";
 import { useConnections } from "./connections";
+import { useConsoleRuns } from "./consoleRuns";
 import { type GridView, type TrailEntry, useGridViews } from "./gridViews";
 import { usePendingChanges } from "./pendingChanges";
 import { useQueryRuns } from "./queryRuns";
@@ -702,12 +703,15 @@ export async function restoreSession(): Promise<void> {
  * What closing this window would lose or interrupt (`WindowCloseRequest` without the flags the
  * close flow adds): every tab of every workspace of this page (both panes of a split: the tabs
  * are one list), whose pending row and structure changes are counted, a running or lost commit
- * even when nothing else is pending (a commit is never cancelled silently), the SQL tabs whose
- * query is still running, and the imports and exports in flight of those workspaces.
+ * even when nothing else is pending (a commit is never cancelled silently), the query tabs
+ * whose query (or console batch, on a key-value workspace) is still running, and the imports
+ * and exports in flight of those workspaces.
  */
 export function windowCloseTotals(): Omit<WindowCloseRequest, "quitting" | "saveFailed"> {
   const pending = usePendingChanges.getState();
   const runs = useQueryRuns.getState().runs;
+  // A console (key-value workspace) is a query tab too: its running batch is interrupted alike.
+  const consoles = useConsoleRuns.getState().tabs;
   const workspaces = useWorkspaces.getState().workspaces;
   let count = 0;
   let tabs = 0;
@@ -717,7 +721,7 @@ export function windowCloseTotals(): Omit<WindowCloseRequest, "quitting" | "save
   for (const w of workspaces) {
     for (const t of w.tabs) {
       if (t.kind === "query") {
-        if (runs[t.id]?.running === true) queries += 1;
+        if (runs[t.id]?.running === true || consoles[t.id]?.running === true) queries += 1;
         continue;
       }
       // Only table tabs hold changes; a tab of another kind (board, diagram, keys...) has no `object`.
