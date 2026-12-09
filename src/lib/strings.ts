@@ -1639,7 +1639,38 @@ export const strings = {
       ellipsis: "…",
     },
     // Task 9
-    canvas: {},
+    canvas: {
+      /** The tab's toolbar and its group of view controls. */
+      toolbar: "Diagram",
+      viewGroup: "View",
+      zoomOut: "Zoom Out",
+      zoomIn: "Zoom In",
+      /** The zoom level, the text of the button that resets it. */
+      zoomPercent: (zoom: number) => `${Math.round(zoom * 100)}%`,
+      /** That button's name: its text, then what it does. */
+      zoomReset: (percent: string) => `Zoom ${percent}, reset to 100%`,
+      zoomResetHint: "Actual Size (100%)",
+      /** Said politely once a change of zoom settles. */
+      zoomAnnounce: (percent: string) => `Zoom ${percent}`,
+      fit: "Fit",
+      fitHint: "Show the whole diagram",
+      keysOnly: "Keys Only",
+      keysOnlyHint: "Show only primary and foreign key columns",
+      refresh: "Refresh",
+      refreshHint: "Read the schema again",
+      openData: "Open Data",
+      openDataHint: "Open the selected table's data (or double-click it)",
+      /** After "Open Data" in its name, for a screen reader: the table it opens. */
+      openDataOf: (table: string) => `: ${table}`,
+      /** The canvas area (it takes the focus): Enter opens the selected table. */
+      area: "Diagram canvas",
+      /** The tables are being placed (in a worker). */
+      layingOut: "Laying out…",
+      layoutCancelled: "Layout cancelled",
+      layoutFailed: "The diagram could not be laid out.",
+      /** A schema read without a single table. */
+      empty: "This schema has no tables.",
+    },
     // Task 10
     layout: {},
     // Task 11
