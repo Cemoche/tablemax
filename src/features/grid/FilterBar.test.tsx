@@ -434,6 +434,22 @@ test("a Raw SQL row says how it is read: filter syntax (bound) or SQL as written
   );
 });
 
+test("a Raw SQL row with ILIKE on MySQL says to write LIKE and is not applied", async () => {
+  setup({ dialect: "mySql" });
+  await userEvent.selectOptions(column(1), f.rawSql);
+  const raw = screen.getByRole("textbox", { name: f.rawLabel(1) });
+  await userEvent.type(raw, "notes ILIKE 'a%'");
+  expect(within(rowGroup(1)).getByTestId("raw-reading")).toHaveTextContent(f.rawRead.useLike);
+  expect(raw).toHaveAccessibleDescription(`${f.ilikePostgresOnly("mySql")} ${f.rawRead.applyNote}`);
+  await userEvent.click(screen.getByRole("button", { name: f.applyRow(1) }));
+  expect(screen.getByRole("alert")).toHaveTextContent(f.ilikePostgresOnly("mySql"));
+  expect(onApply).not.toHaveBeenCalled();
+  // LIKE is applied.
+  await userEvent.clear(raw);
+  await userEvent.type(raw, "notes LIKE 'a%'{Enter}");
+  expect(onApply).toHaveBeenLastCalledWith([{ column: "notes", op: "like", values: ["a%"] }], "and");
+});
+
 test("applying one row sets the join control back to AND (what is applied now)", async () => {
   await twoRows();
   await applyAllWith("OR");

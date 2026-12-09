@@ -23,9 +23,9 @@ export function refreshSidebar(ws: Workspace) {
 /**
  * The bottom of the sidebar (spec §2.3): [+ | ⌄] (new SQL tab; a menu with New SQL query
  * and Refresh) and the schema picker. The settings live at the bottom of the connections
- * column (#104).
+ * column (#104). `schemaPicker` off: the tab above has its own (the key sidebar's databases).
  */
-export function SidebarFooter({ workspace }: { workspace: Workspace }) {
+export function SidebarFooter({ workspace, schemaPicker = true }: { workspace: Workspace; schemaPicker?: boolean }) {
   const setSchema = useWorkspaces((s) => s.setSchema);
   const { sqlEditor } = capabilitiesOf(workspace);
   const [menu, setMenu] = useState<MenuAnchor | null>(null);
@@ -57,20 +57,22 @@ export function SidebarFooter({ workspace }: { workspace: Workspace }) {
           <ChevronDown aria-hidden size={14} strokeWidth={1.6} />
         </button>
       </div>
-      <select
-        aria-label={S.schema}
-        {...tip(S.schema)}
-        value={workspace.currentSchema ?? ""}
-        disabled={workspace.schemas.length === 0}
-        onChange={(e) => setSchema(workspace.id, e.target.value)}
-        className="h-6.5 min-w-0 flex-1 rounded-md border border-pill-border bg-btn px-1.5 font-mono text-sm text-text outline-none focus-visible:focus-ring"
-      >
-        {workspace.schemas.map((s) => (
-          <option key={s} value={s}>
-            {s}
-          </option>
-        ))}
-      </select>
+      {schemaPicker && (
+        <select
+          aria-label={S.schema}
+          {...tip(S.schema)}
+          value={workspace.currentSchema ?? ""}
+          disabled={workspace.schemas.length === 0}
+          onChange={(e) => setSchema(workspace.id, e.target.value)}
+          className="h-6.5 min-w-0 flex-1 rounded-md border border-pill-border bg-btn px-1.5 font-mono text-sm text-text outline-none focus-visible:focus-ring"
+        >
+          {workspace.schemas.map((s) => (
+            <option key={s} value={s}>
+              {s}
+            </option>
+          ))}
+        </select>
+      )}
       {menu && (
         <ContextMenu
           label={S.more}

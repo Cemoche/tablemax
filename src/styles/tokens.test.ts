@@ -266,7 +266,7 @@ test("an applied filter row's mark reads 3:1 on the tint and the bar: the cue is
 
 test("driver tiles: each engine's monogram reads 4.5:1 on its tile, the same in both themes (#88)", () => {
   const light = values(LIGHT);
-  const tiles = ["pg", "my", "ma", "sl", "other"];
+  const tiles = ["pg", "my", "ma", "sl", "rd", "other"];
   for (const t of tiles) {
     expect(light[`--driver-${t}`], t).toMatch(/^#[0-9A-F]{6}$/i);
     expect(contrastRatio(light[`--driver-${t}-text`], light[`--driver-${t}`]), t).toBeGreaterThanOrEqual(4.5);

@@ -158,6 +158,47 @@ pub(crate) fn star_outside_count(dialect: Dialect, sql: &str) -> bool {
         })
 }
 
+/// For metrics board widgets (`driver::readonly`, a barrier of its own next to
+/// [`classify`]): true when, under every reading [`classify`] knows (string syntaxes,
+/// MySQL executable comments as code and as comments), `sql` is one statement whose first
+/// token is one of `keywords` (upper case) and holds none of `banned` as a word. Only `;`
+/// may follow the first `;`. Fails closed like [`classify`]: a NUL byte, a text a reading
+/// cannot read to its end, or a dialect with no reading (SQL Server for now) is false.
+pub(crate) fn one_statement_starting_with(
+    dialect: Dialect,
+    sql: &str,
+    keywords: &[&str],
+    banned: &[&str],
+) -> bool {
+    if sql.contains('\0') {
+        return false;
+    }
+    let readings = lexings(dialect);
+    let chars: Vec<char> = sql.chars().collect();
+    let exec_readings = exec_readings(dialect, sql);
+    let fits = |toks: &[Tok]| {
+        matches!(toks.first(), Some(first) if is_word(first, keywords))
+            && toks
+                .iter()
+                .skip_while(|t| **t != Tok::Semi)
+                .all(|t| *t == Tok::Semi)
+            && !toks.iter().any(|t| is_word(t, banned))
+    };
+    !readings.is_empty()
+        && readings.iter().all(|&lexing| {
+            (0..exec_readings).all(|exec_code| {
+                tokens(
+                    &chars,
+                    Lexing {
+                        exec_code,
+                        ..lexing
+                    },
+                )
+                .is_some_and(|toks| fits(&toks))
+            })
+        })
+}
+
 /// Whether `text` is one SQL expression that cannot reach past the place it is written
 /// into (a column type or default inside a DDL statement: `ddl::fragment`), under every
 /// reading of the lexer that [`classify`] uses (server settings that change how strings
