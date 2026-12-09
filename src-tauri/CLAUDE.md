@@ -16,7 +16,11 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   table metadata (`TableInfo`: columns, keys, indexes, foreign keys, row key). `query.rs`: parameterized
   grid statements (`Statement`/`SqlParam`, filters, page and capped filtered count).
   `dml.rs`: row changes from the grid (`RowChange` → UPDATE/INSERT/DELETE, display-only
-  preview, full cell value statements); `Session::apply` runs them in one transaction.
+  preview, full cell value statements); `Session::apply` runs them in one transaction
+  (`apply_probed`: an UPDATE / DELETE that touched no row is probed there, a row still
+  present was skipped by a trigger or rule). SQLite rows whose key holds NULL are found
+  by their rowid (`query::rowid_fallback`: pages select it, `TablePage.row_ids` hands it
+  over apart from the columns).
   `processes.rs`: server processes (Process List) through the `Session` trait: `list`
   (PostgreSQL `pg_stat_activity`, MySQL / MariaDB `SHOW FULL PROCESSLIST`, never the
   listing session itself), `kill_sql` / `kill` on typed `KillTarget { id, started }` (no

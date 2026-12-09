@@ -18,8 +18,8 @@ use crate::driver::meta::TableInfo;
 use crate::driver::mongo::bson_value::DocFormat;
 use crate::driver::mongo::query::{DocumentPage, DocumentQuery};
 use crate::driver::processes::{KillAction, KillOutcome, KillStatement, KillTarget, ProcessList};
-use crate::driver::query::{Filter, FilterCombine, WherePreview};
-use crate::driver::{DbObject, ObjectRef, PageRequest, ResultSet, RowCount};
+use crate::driver::query::{Filter, FilterCombine, TablePage, WherePreview};
+use crate::driver::{DbObject, ObjectRef, PageRequest, RowCount};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::history::HistoryEntry;
 use crate::import::{ImportPreview, ImportResult};
@@ -272,8 +272,8 @@ pub async fn table_page(
     state: State<'_, SessionManager>,
     workspace_id: String,
     request: PageRequest,
-) -> AppResult<ResultSet> {
-    state.table_page(&workspace_id, &request).await
+) -> AppResult<TablePage> {
+    state.table_page_keyed(&workspace_id, &request).await
 }
 
 /// `filters` may be omitted (no filter), `combine` too (AND). The exact count threshold
