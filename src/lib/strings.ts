@@ -323,6 +323,27 @@ export const strings = {
     separatorBackslash: "The key separator cannot contain a backslash",
     separatorTooLong: "The key separator is 8 characters at most",
   },
+  /**
+   * The ClickHouse lines of the connection form and its `clickhouse://` URLs (plan
+   * 2026-12-08 ClickHouse step 1, Task 12). Fixed texts: none repeats a part of a URL.
+   */
+  clickHouseForm: {
+    /** Placeholders: what is used when the field is empty. */
+    userPlaceholder: "default",
+    databasePlaceholder: "The user's default database",
+    /** Under Port for 9000 / 9440, the native protocol's ports (spec §4). */
+    nativePort: "TableMax uses the HTTP interface (8123, or 8443 with TLS)",
+    /** After the clear-text warning: what HTTP without TLS sends in clear. */
+    passwordInClear: "ClickHouse sends the password in a request header: without TLS it crosses the network in clear text.",
+    /** A saved ClickHouse connection opened while the experimental flag is off. */
+    flagOff:
+      "ClickHouse support is experimental and switched off: start TableMax with TABLEMAX_EXPERIMENTAL=clickhouse to test, save or open this connection.",
+    urlPrefer: "ClickHouse has no sslmode prefer (HTTP and HTTPS are separate ports): it was read as disable",
+    urlEncoding: "This URL has a malformed %-escape in its user, password, database or parameters",
+    urlControl: "A ClickHouse user name, password or database cannot contain control characters (such as %00 or a line break)",
+    urlPort: "The port of this URL must be a number from 1 to 65535",
+    urlFragmentIgnored: "the part after # was ignored",
+  },
   ssh: {
     enable: "Over SSH",
     /** The Over SSH box. */
