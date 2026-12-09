@@ -19,6 +19,7 @@ import { useChrome } from "./chrome";
 import { useConnections } from "./connections";
 import { useConsoleRuns } from "./consoleRuns";
 import { useDiagramGraphs } from "./diagramGraphs";
+import { useDocumentTabs } from "./documentTabs";
 import { useFlags } from "./flags";
 import { type GridView, type TrailEntry, useGridViews } from "./gridViews";
 import { usePendingChanges } from "./pendingChanges";
@@ -902,6 +903,8 @@ function placeTable(
 function forgetReplaced(tabId: string) {
   useGridViews.getState().dropView(tabId);
   useChrome.getState().forget(tabId);
+  // A collection tab (MongoDB): its query and results, a read in flight cancelled.
+  useDocumentTabs.getState().drop(tabId);
 }
 
 /** The highest `n` of the query tabs titled `strings.workspace.queryTitle(n)`. */
@@ -978,6 +981,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       useBoardRuns.getState().drop(t.id);
       // ER diagrams: the graph a diagram tab read goes with it.
       useDiagramGraphs.getState().drop(t.id);
+      // A collection tab (MongoDB): its query and results, a read in flight cancelled.
+      useDocumentTabs.getState().drop(t.id);
     }
     set((s) => {
       const idx = s.workspaces.findIndex((w) => w.id === id);
@@ -1011,6 +1016,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     // ER diagrams: the graph a diagram tab read goes with it (a database switch and a
     // reconnect on another database close diagram tabs through here too).
     useDiagramGraphs.getState().drop(tabId);
+    // A collection tab (MongoDB): its query and results, a read in flight cancelled.
+    useDocumentTabs.getState().drop(tabId);
     update(wsId, (w) => withoutTab(w, tabId));
   };
 
@@ -1644,6 +1651,22 @@ usePendingChanges.subscribe((state, prev) => {
         useWorkspaces.getState().pinTab(w.id, tabId);
       }
     }
+  }
+});
+
+// A collection tab's query and results (documentTabs) go with the tab on every path, its
+// reads in flight cancelled: the store's own closes drop them themselves; this is for any
+// other way a tab leaves the store. A tab that changes pane, or whose workspace connects
+// under a new id, keeps its id and so its results.
+useWorkspaces.subscribe((state, prev) => {
+  if (state.workspaces === prev.workspaces) return;
+  const docs = useDocumentTabs.getState();
+  const held = new Set([...Object.keys(docs.tabs), ...Object.keys(docs.queries)]);
+  if (held.size === 0) return;
+  const now = new Set(state.workspaces.flatMap((w) => w.tabs.map((t) => t.id)));
+  const before = new Set(prev.workspaces.flatMap((w) => w.tabs.map((t) => t.id)));
+  for (const tabId of held) {
+    if (before.has(tabId) && !now.has(tabId)) docs.drop(tabId);
   }
 });
 
