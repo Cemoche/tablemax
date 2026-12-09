@@ -116,7 +116,7 @@ impl Utf8 {
                 }
             };
             (self.need, self.lo, self.hi) = (need, lo, hi);
-        } else if b < self.lo || b > self.hi {
+        } else if !(self.lo..=self.hi).contains(&b) {
             self.bad = true;
         } else {
             (self.need, self.lo, self.hi) = (self.need - 1, 0x80, 0xbf);
@@ -1425,9 +1425,20 @@ mod tests {
         }
     }
 
+    /// What a generated body must give.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Expect {
+        /// The modelled rows.
+        Rows,
+        Error,
+        /// Damaged at random: it may still be a valid body (cut at a line end, a stray `\`
+        /// that makes a valid escape…).
+        Any,
+    }
+
     /// A body, the rows the model expects (`None` where it does not model a column), and
-    /// whether the body is well formed.
-    fn gen_body(rng: &mut Rng) -> (Vec<u8>, Vec<Vec<Option<CellValue>>>, bool) {
+    /// what it must give.
+    fn gen_body(rng: &mut Rng) -> (Vec<u8>, Vec<Vec<Option<CellValue>>>, Expect) {
         let ncols = 1 + rng.below(4);
         let types: Vec<&str> = (0..ncols)
             .map(|_| GEN_TYPES[rng.below(GEN_TYPES.len())])
@@ -1461,29 +1472,29 @@ mod tests {
             body.extend(fields.join(&b'\t'));
             body.extend_from_slice(nl);
         }
-        let mut well_formed = true;
+        let mut expect = Expect::Rows;
         match rng.below(8) {
             0 => {
                 // Cut anywhere.
                 let at = rng.below(body.len() + 1);
                 body.truncate(at);
-                well_formed = false;
+                expect = Expect::Any;
             }
             1 => {
                 // A stray structural byte.
                 let at = rng.below(body.len() + 1);
                 body.insert(at, [b'\t', b'\r', b'\\', b'\n'][rng.below(4)]);
-                well_formed = false;
+                expect = Expect::Any;
             }
             2 => {
                 body.extend_from_slice(
                     b"Code: 241. DB::Exception: Memory limit (total) exceeded. (MEMORY_LIMIT_EXCEEDED) (version 24.3.1.1)\n",
                 );
-                well_formed = false;
+                expect = Expect::Error;
             }
             _ => {}
         }
-        (body, want, well_formed)
+        (body, want, expect)
     }
 
     /// Random chunk boundaries: one byte, tiny, small, or a few random cuts.
@@ -1516,7 +1527,7 @@ mod tests {
         let mut checked_rows = 0;
         for seed in 0..300u64 {
             let mut rng = Rng(seed);
-            let (body, want, well_formed) = gen_body(&mut rng);
+            let (body, want, expect) = gen_body(&mut rng);
             let end = if rng.chance(1, 10) {
                 BodyEnd::Broken
             } else {
@@ -1528,11 +1539,14 @@ mod tests {
                 let got = decode_pieces(preview(), pieces(&body, &cuts), end, None);
                 assert_eq!(got, whole, "seed {seed}, cuts {cuts:?}");
             }
-            if end == BodyEnd::Broken || !well_formed {
+            if end == BodyEnd::Broken || expect == Expect::Error {
                 assert!(
                     whole.is_err(),
                     "seed {seed}: a broken or malformed body is an error"
                 );
+                continue;
+            }
+            if expect == Expect::Any {
                 continue;
             }
             let (_, rows) = whole.unwrap_or_else(|e| panic!("seed {seed}: {e:?}"));
@@ -1728,7 +1742,7 @@ mod tests {
 
     #[test]
     fn header_problems_are_errors() {
-        for (body, want) in [
+        let cases: &[(&[u8], &str)] = &[
             (
                 &b""[..],
                 "the server's result is malformed: its header is missing or incomplete",
@@ -1761,7 +1775,8 @@ mod tests {
                 b"a\rb\nUInt8\n",
                 "the server's result is malformed: the column names line has a carriage return outside an escape sequence",
             ),
-        ] {
+        ];
+        for &(body, want) in cases {
             assert_eq!(
                 decode(body),
                 Err((ErrorKind::Query, want.to_string())),
