@@ -5,6 +5,8 @@ import fixture from "./keymap-actions.json";
 import {
   DEFAULT_KEYMAP,
   KEYMAP_ACTIONS,
+  actionCapability,
+  isActionListed,
   type KeymapActionId,
   SKIP_IN_EDITOR_ACTIONS,
   actionsAlsoIn,
@@ -210,6 +212,21 @@ test("processes_open_key_is_free: Mod+. is no other action's key in any scope, n
   const period = new KeyboardEvent("keydown", { key: ".", code: "Period", ctrlKey: true });
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
   expect(matchShortcut(period, "Mod+.")).toBe(true);
+});
+
+test("hidden_actions: an action whose feature no engine offers is not listed, and still reserves its keys", () => {
+  // The Process List is off for every engine of this build (capabilities.processes).
+  expect(actionCapability("processes.open")).toBe("processes");
+  expect(isActionListed("processes.open", () => false)).toBe(false);
+  expect(isActionListed("processes.open", (cap) => cap === "processes")).toBe(true);
+  // It is the only action behind a capability: every other one is listed whatever is offered.
+  expect(KEYMAP_ACTIONS.filter((a) => actionCapability(a.id) !== null).map((a) => a.id)).toEqual(["processes.open"]);
+  expect(KEYMAP_ACTIONS.filter((a) => !isActionListed(a.id, () => false)).map((a) => a.id)).toEqual(["processes.open"]);
+  // Hidden, it keeps Mod+.: a binding made now would collide with it once the feature ships.
+  for (const mac of [false, true]) {
+    expect(conflictFor("history.toggle", "Mod+.", {}, mac), `mac=${mac}`).toBe("processes.open");
+    expect(conflictAnywhere("history.toggle", "Mod+.", {}), `mac=${mac}`).toBe("processes.open");
+  }
 });
 
 test("shift_f6_is_valid (#264): Shift with a function key is a shortcut, and F6 / Shift+F6 match", () => {

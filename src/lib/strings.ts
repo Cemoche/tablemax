@@ -85,7 +85,6 @@ export const strings = {
     sshPasswordIgnored: "ssh password in the URL was ignored",
     mongoTlsConflict: (option: string) => `tls=false conflicts with ${option}`,
     mongoRefused: (names: string[]) => `MongoDB options not supported: ${names.join(", ")}`,
-    mongoOff: "MongoDB support is experimental and switched off: start TableMax with TABLEMAX_EXPERIMENTAL=mongodb",
     /** Redis URLs (redisUrl.ts, #297). None of these messages repeats a part of the URL. */
     redisDatabase: "The database of a Redis URL is its index: a whole number from 0, as in redis://host:6379/2",
     redisTlsConflict: "rediss:// means TLS: it cannot go with sslmode=disable (redis:// is the URL without TLS)",
@@ -410,6 +409,13 @@ export const strings = {
     noTabsHint: (shortcut: string) => `Pick a table in the sidebar or press ${shortcut} for a new query`,
     tabsLabel: "Open tabs",
     tabContentLabel: "Tab content",
+    /** A tab's content failed to render (TabErrorBoundary): the panel shown in its place. */
+    tabFailed: "This tab could not be shown.",
+    tabFailedHint: "The rest of TableMax still works. Close this tab, then open it again.",
+    tabFailedClose: "Close tab",
+    tabFailedUnknown: "Unknown error",
+    /** The console line logged with the error (not shown in the window). */
+    tabFailedLog: "TableMax: a tab's content failed to render",
     closeTab: (title: string) => `Close ${title}`,
     queryTitle: (n: number) => `Query ${n}`,
     tabList: "Search tabs",
@@ -1430,6 +1436,11 @@ export const strings = {
     editorKeysOwner: "the SQL editor",
     /** Who keeps Ctrl+C / X / V (#41), in `shortcutConflict` / `shortcutCollision`. */
     clipboardKeysOwner: "copy, cut and paste",
+    /**
+     * Who keeps the combination of an action Settings does not list (its feature is not in
+     * this build: `isActionListed`), in `shortcutConflict` / `shortcutCollision`.
+     */
+    reservedKeysOwner: "a feature of a later version",
     about: "About",
     version: "Version",
     versionUnknown: "…",

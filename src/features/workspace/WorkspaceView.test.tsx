@@ -413,6 +413,20 @@ test("without the redis flag a Redis workspace shows nothing of the console: no 
   expect(screen.getByTestId("console")).toBeInTheDocument();
 });
 
+test("tab_content_error_is_contained: a tab whose content throws (a MongoDB collection opened as a table tab) shows an error panel with Close tab, not a blank window", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  const tab = { id: "t1", kind: "table" as const, object: { schema: "app", name: "users" }, title: "users", preview: false };
+  renderLive({ dialect: null, kind: "mongoDb", capabilities: documentCapabilities, tabs: [tab], activeTabId: "t1", mru: ["t1"] });
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent(strings.workspace.tabFailed);
+  expect(alert).toHaveTextContent("SQL component on a connection without SQL");
+  // The window around the tab is still drawn.
+  expect(screen.getByRole("tablist", { name: strings.workspace.tabsLabel })).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: strings.workspace.tabFailedClose }));
+  expect(tabs()).toEqual([]);
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
 test("key_value_table_tab_renders_key_tab: the table tab of a key-value workspace is the key's tab, before any dialect; no other workspace shows it", async () => {
   const key = { schema: "db3", name: "user:1" };
   const tab = { id: "k1", kind: "table" as const, object: key, title: "user:1", preview: false };
