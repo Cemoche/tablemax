@@ -1,12 +1,13 @@
 import type { EditorView } from "@codemirror/view";
 import { ChevronDown, CircleStop, Play, WandSparkles } from "lucide-react";
-import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as ipc from "../../lib/ipc";
 import { isConfirmationRequired, parseConfirmationIndices, toAppError } from "../../lib/errors";
 import { useAction, useEffectiveShortcut } from "../../lib/keymap";
 import { registerPendingFlush } from "../../lib/pendingFlush";
 import { ariaShortcut, formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
+import { onToolbarKey } from "../../lib/toolbarKeys";
 import { tip } from "../../lib/tooltip";
 import { autoLimitTexts, limitMenuValues, useAutoLimit, useAutoLimitOf } from "../../stores/autoLimit";
 import { useChrome } from "../../stores/chrome";
@@ -38,24 +39,6 @@ const SAVE_DEBOUNCE_MS = 300;
 const btnBase =
   "flex h-6 shrink-0 items-center justify-center gap-1 rounded-md border border-pill-border bg-btn px-2 text-sm outline-none hover:bg-seg-sel focus-visible:focus-ring aria-expanded:bg-seg-sel disabled:text-icon-dim disabled:hover:bg-btn";
 const btn = `${btnBase} text-text`;
-
-/**
- * ← / → (Home / End) move the focus along the toolbar's buttons (WAI-ARIA toolbar); the
- * keys stay a menu's while one is open.
- */
-function onToolbarKey(e: KeyboardEvent<HTMLElement>) {
-  if (e.ctrlKey || e.metaKey || e.altKey || (e.target as Element).closest('[role="menu"]')) return;
-  const buttons = [...e.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")].filter(
-    (b) => !b.closest('[role="menu"]'),
-  );
-  const at = buttons.indexOf(document.activeElement as HTMLButtonElement);
-  if (at < 0) return;
-  const next =
-    e.key === "ArrowRight" ? at + 1 : e.key === "ArrowLeft" ? at - 1 : e.key === "Home" ? 0 : e.key === "End" ? -1 : null;
-  if (next === null) return;
-  e.preventDefault();
-  buttons[(next + buttons.length) % buttons.length]?.focus();
-}
 
 /** No element has the focus (its owner was just removed): a new editor may take it. */
 function focusIsIdle(): boolean {

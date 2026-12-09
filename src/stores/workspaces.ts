@@ -21,6 +21,7 @@ import { useChrome } from "./chrome";
 import { useConnections } from "./connections";
 import { useConsoleRuns } from "./consoleRuns";
 import { useDiagramGraphs } from "./diagramGraphs";
+import { useDiagramViews } from "./diagramViews";
 import { useFlags } from "./flags";
 import { type GridView, type TrailEntry, useGridViews } from "./gridViews";
 import { type StructureCommit, setTabLookup, usePendingChanges } from "./pendingChanges";
@@ -1053,8 +1054,9 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       // the board it showed is forgotten (boardDocs).
       useBoardRuns.getState().drop(t.id);
       useBoardDocs.getState().drop(t.id);
-      // ER diagrams: the graph a diagram tab read goes with it.
+      // ER diagrams: the graph a diagram tab read goes with it, and its layout and view.
       useDiagramGraphs.getState().drop(t.id);
+      useDiagramViews.getState().dropView(t.id);
     }
     set((s) => {
       const idx = s.workspaces.findIndex((w) => w.id === id);
@@ -1088,8 +1090,10 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     useBoardRuns.getState().drop(tabId);
     useBoardDocs.getState().drop(tabId);
     // ER diagrams: the graph a diagram tab read goes with it (a database switch and a
-    // reconnect on another database close diagram tabs through here too).
+    // reconnect on another database close diagram tabs through here too), and its layout
+    // and view.
     useDiagramGraphs.getState().drop(tabId);
+    useDiagramViews.getState().dropView(tabId);
     update(wsId, (w) => withoutTab(w, tabId));
   };
 

@@ -7,6 +7,7 @@ import { tableInfo } from "../test/tableInfo";
 import { useConnections } from "./connections";
 import { EMPTY_CONSOLE_RUN, useConsoleRuns } from "./consoleRuns";
 import { type DiagramGraph, useDiagramGraphs } from "./diagramGraphs";
+import { useDiagramViews } from "./diagramViews";
 import { useFlags } from "./flags";
 import { useGridViews } from "./gridViews";
 import { usePendingChanges } from "./pendingChanges";
@@ -1648,15 +1649,28 @@ test("the graph a diagram tab read is dropped with the tab, on every way it clos
     error: null,
     cancelled: false,
   });
-  const keptIds = () => Object.keys(useDiagramGraphs.getState().tabs).sort();
+  // The tab's layout and view (Task 9) go the same ways.
+  const keptIds = () => {
+    const graphs = Object.keys(useDiagramGraphs.getState().tabs).sort();
+    expect([...useDiagramViews.getState().views.keys()].sort()).toEqual(graphs);
+    return graphs;
+  };
+  const put = (tabId: string, entry: DiagramGraph) => {
+    useDiagramGraphs.getState().put(tabId, entry);
+    useDiagramViews.getState().setView(tabId, { selected: "t" });
+  };
   useDiagramGraphs.setState({ tabs: {} });
-  onTestFinished(() => useDiagramGraphs.setState({ tabs: {} }));
+  useDiagramViews.setState({ views: new Map() });
+  onTestFinished(() => {
+    useDiagramGraphs.setState({ tabs: {} });
+    useDiagramViews.setState({ views: new Map() });
+  });
   const id = await open();
   const s = useWorkspaces.getState();
   s.openQueryTab(id);
   const a = s.openDiagramTab(id, "public");
   const b = s.openDiagramTab(id, "audit");
-  for (const t of [a, b]) useDiagramGraphs.getState().put(t, read(`${id}\0x`));
+  for (const t of [a, b]) put(t, read(`${id}\0x`));
   // Shown, moved to the other pane, renamed: kept.
   s.activateTab(id, a);
   s.moveTabToOtherPane(id, a);
@@ -1671,7 +1685,7 @@ test("the graph a diagram tab read is dropped with the tab, on every way it clos
   expect(keptIds()).toEqual([]);
   // Closed with its workspace.
   const c = useWorkspaces.getState().openDiagramTab(id, "public");
-  useDiagramGraphs.getState().put(c, read(`${id}\0public`));
+  put(c, read(`${id}\0public`));
   await useWorkspaces.getState().closeWorkspace(id);
   expect(keptIds()).toEqual([]);
   // Closed by a reconnect that fell back on another database.
@@ -1681,7 +1695,7 @@ test("the graph a diagram tab read is dropped with the tab, on every way it clos
     activeTabId: "d1",
     mru: ["d1"],
   });
-  useDiagramGraphs.getState().put("d1", read("restored:1\0audit"));
+  put("d1", read("restored:1\0audit"));
   vi.mocked(ipc.workspaceOpen).mockResolvedValue(info({ database: "app" }));
   vi.mocked(ipc.workspaceSwitchDatabase).mockRejectedValue({ kind: "notFound", message: "no db" });
   await useWorkspaces.getState().openWorkspace("c1");
