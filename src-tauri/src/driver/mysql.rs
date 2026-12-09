@@ -314,7 +314,7 @@ fn map_err(e: &MyError, live: bool) -> AppError {
                 2002 | 2003 | 2013 | 2006 | 1053 | 1927 | 4031 => ErrorKind::ConnectionLost,
                 _ => ErrorKind::Query,
             };
-            AppError::new(kind, se.message.clone())
+            AppError::new(kind, se.message.clone()).with_code(se.code)
         }
         MyError::Io(_) | MyError::Driver(mysql_async::DriverError::ConnectionClosed) => {
             AppError::new(
@@ -3873,7 +3873,11 @@ mod tests {
             state: "28000".into(),
         });
         assert_eq!(map_err(&e, false).kind, ErrorKind::Auth);
+        // The server's number is kept (its message follows `lc_messages`); nothing else
+        // has one.
+        assert_eq!(map_err(&e, false).code, Some(1045));
         let e = MyError::Driver(mysql_async::DriverError::ConnectionClosed);
+        assert_eq!(map_err(&e, true).code, None);
         assert_eq!(map_err(&e, true).kind, ErrorKind::ConnectionLost);
         assert_eq!(map_err(&e, false).kind, ErrorKind::Connection);
         // MySQL 8 inactivity disconnect (wait_timeout) is a lost connection.
