@@ -3686,7 +3686,7 @@ mod users_tests {
             let fake = Arc::new(UsersFake::new(Dialect::Postgres));
             // Documents and keys have no SQL browse connection at all.
             let browse = match kind {
-                DriverKind::MongoDb => AnySession::Document(fake.clone()),
+                DriverKind::MongoDb => AnySession::Documents(fake.clone()),
                 DriverKind::Redis => AnySession::KeyValue(fake.clone()),
                 _ => AnySession::Sql(fake.clone()),
             };
@@ -3715,7 +3715,7 @@ mod users_tests {
             &mgr,
             "docs",
             DriverKind::Postgres,
-            AnySession::Document(fake.clone()),
+            AnySession::Documents(fake.clone()),
         );
         assert_eq!(
             mgr.users_list("docs").await.unwrap_err().kind,
