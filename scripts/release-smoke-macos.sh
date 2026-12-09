@@ -21,12 +21,12 @@
 #    within 30 s (System Events, which needs the Accessibility permission GitHub's macOS
 #    runners give osascript); its stdout and stderr in the files read below (lsof); still
 #    running <seconds> (default 20) later; screenshot
-#    (screencapture); AppleScript `quit` -> the process ends within 10 s. That quit is a
-#    native terminate:, which reaches close_gate only with #526's fix: it shows that the app
-#    ends, not that its session is saved. app.db exists. Second launch: the menu item
-#    "Quit TableMax" (ours, which menu.rs sends through close_gate) -> the process ends
-#    before close_gate's 2 s fallback (the page answered; whether it wrote anything is not
-#    visible from here). The quarantined copy is opened as a user would: whether macOS
+#    (screencapture); AppleScript `quit` -> the process ends within 10 s (an Apple event,
+#    which goes through close_gate since #526, terminate.rs). app.db exists. Second launch:
+#    the menu item "Quit TableMax" (ours, which menu.rs sends through close_gate) -> the
+#    process ends before close_gate's 2 s fallback. Neither launch's stderr may hold
+#    close_gate's "closed by the fallback" line: the page answered both flush requests
+#    (whether it wrote anything, and the pending-changes question, are not visible here). The quarantined copy is opened as a user would: whether macOS
 #    showed its window and the texts of the dialogs on screen are recorded (info), with a
 #    second screenshot.
 #    Last: no crash report in ~/Library/Logs/DiagnosticReports, no Rust panic in the output.
@@ -506,7 +506,7 @@ launch_checks() {
       out="$(bounded 20 osascript -e "tell application id \"$IDENTIFIER\" to quit" 2>&1)"
       rc=$?
       if elapsed="$(wait_gone "$PID" "$start" "$EXIT_TIMEOUT")"; then
-        ok "the app ended ${elapsed}s after AppleScript quit (osascript exit $rc): a native terminate:, which reaches close_gate only with #526's fix; this bounds the exit, it does not show that the session was saved"
+        ok "the app ended ${elapsed}s after AppleScript quit (osascript exit $rc): an Apple event, which goes through close_gate since #526 (its fallback line is checked below)"
       else
         fail "the app was still running ${EXIT_TIMEOUT}s after AppleScript quit (osascript exit $rc: $(one_line "$out"))"
         stop "$PID"
@@ -593,6 +593,13 @@ launch_checks() {
     ok "no Rust panic in the app's output ($(cat "$WORK"/*launch.out "$WORK"/*launch.err 2>/dev/null | wc -l | tr -d ' ') lines, both launches)"
   else
     fail "Rust panic in the app's output: $(one_line "$out")"
+  fi
+  # close_gate prints this when a page did not answer its flush request (close_gate.rs).
+  out="$(cat "$WORK"/*launch.err 2>/dev/null | grep 'closed by the fallback')"
+  if [[ -z "$out" ]]; then
+    ok "no window closed by close_gate's fallback: the page answered the flush request of both quits"
+  else
+    fail "close_gate's fallback closed a window: $(one_line "$out")"
   fi
   show_output "first launch"
   show_output "second launch"

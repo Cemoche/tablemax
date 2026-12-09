@@ -691,11 +691,14 @@ echo $$ >"$STUB_STATE/app.pid"
 mkdir -p "$HOME/Library/Application Support/io.github.cemoche.tablemax"
 echo db >"$HOME/Library/Application Support/io.github.cemoche.tablemax/app.db"
 [ "${STUB_APP_PANIC:-0}" = 1 ] && echo "thread 'main' panicked at src/lib.rs:1:1:" >&2
+trap 'exit 0' TERM
+if [ "${STUB_APP_FALLBACK:-0}" = 1 ]; then
+  trap 'echo "tablemax: window \"main\" did not answer its close request within 2s, closed by the fallback" >&2; exit 0' TERM
+fi
 if [ "${STUB_APP_CRASH_REPORT:-0}" = 1 ]; then
   mkdir -p "$HOME/Library/Logs/DiagnosticReports"
   : >"$HOME/Library/Logs/DiagnosticReports/tablemax-2026-12-09-120000.ips"
 fi
-trap 'exit 0' TERM
 while :; do sleep 0.1; done
 EOF
 stub osascript <<'EOF'
@@ -796,7 +799,7 @@ for needle in "ok   TableMax_1.2.3_universal.dmg attached read-only" \
   "info macOS showed no window of the quarantined copy, and started no process of it" \
   "info dialog on screen: CoreServicesUIAgent: “TableMax” Not Opened" \
   "ok   the README's xattr -dr com.apple.quarantine removed the attribute" \
-  "ok   no crash report" "ok   no Rust panic"; do
+  "ok   no crash report" "ok   no Rust panic" "ok   no window closed by close_gate's fallback"; do
   [[ "$out" == *"$needle"* ]] || missing+=" [$needle]"
 done
 if [[ $rc -eq 0 && -z "$missing" && "$out" != *"FAIL"* && -s "$M/shots/arm64.png" ]]; then
@@ -896,6 +899,9 @@ else
 fi
 mac_expect "macOS smoke: output that does not reach the files the panic check reads fails" 1 \
   "FAIL first launch: the app's stdout and stderr are '/dev/null' and '/dev/null' (lsof)" STUB_LSOF_DEVNULL=1 -- "$DMG" 1.2.3 1
+mac_expect "macOS smoke: a window closed by close_gate's fallback fails" 1 \
+  "FAIL close_gate's fallback closed a window: tablemax: window \"main\" did not answer its close request within 2s, closed by the fallback" \
+  STUB_APP_FALLBACK=1 -- "$DMG" 1.2.3 1
 mac_expect "macOS smoke: a menu Quit that waits for close_gate's fallback fails" 1 \
   "at or past close_gate's 2s fallback" STUB_MENU_QUIT_DELAY=2.3 -- "$DMG" 1.2.3 1
 
@@ -909,6 +915,11 @@ for pair in "13.3 13.30" "13.3 14.3" "11.0 13.3" "13.3 13.3.1" "13.3 13.3-beta" 
 done
 
 # The script's expectations are the shipped configuration's.
+if grep -q 'closed by the fallback' "$ROOT/src-tauri/src/close_gate.rs"; then
+  ok "release-smoke-macos.sh looks for a line close_gate.rs still prints ('closed by the fallback')"
+else
+  fail "release-smoke-macos.sh looks for a line close_gate.rs still prints ('closed by the fallback')"
+fi
 conf="$ROOT/src-tauri/tauri.macos.conf.json"
 const() { sed -n -e "s/^$1=\"\([^\"]*\)\".*/\1/p" -e "s/^$1=\([^\" ][^ ]*\).*/\1/p" "$MAC"; }
 if [[ "$(jq -c '.bundle.targets' "$conf")" == '["app","dmg"]' && "$(jq -r '.bundle.macOS.signingIdentity' "$conf")" == - \
