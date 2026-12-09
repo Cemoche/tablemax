@@ -37,6 +37,8 @@ use dml::ApplyOutcome;
 use graph::SchemaGraph;
 use keyvalue::KeyValueSession;
 use meta::TableInfo;
+use mongo::bson_value::DocFormat;
+use mongo::query::{DocumentPage, DocumentQuery};
 use query::{Filter, FilterCombine, Statement};
 use tls::SslConfig;
 
@@ -459,8 +461,55 @@ pub trait Session: SessionBase {
     }
 }
 
-/// A live document session (collections of documents instead of SQL tables).
-pub trait DocumentSession: SessionBase {}
+/// A live document session (collections of documents instead of SQL tables). Reads only:
+/// the trait has no method that writes. Every read is cancellable (`canceller()`, or
+/// `reads_canceller` for one collection) and bounded by its driver in time and in size.
+/// `Invalid` where a driver has no such read.
+#[async_trait]
+pub trait DocumentSession: SessionBase {
+    /// One page of the documents `q` selects in `obj`: `limit` documents from `offset`,
+    /// inside the query's own skip and limit. `known_columns`: the columns the table view
+    /// already shows, kept first (see [`DocumentPage::columns`]).
+    async fn find_page(
+        &self,
+        _obj: &ObjectRef,
+        _q: &DocumentQuery,
+        _offset: u64,
+        _limit: u32,
+        _known_columns: &[String],
+    ) -> AppResult<DocumentPage> {
+        Err(not_supported())
+    }
+    /// How many documents `q` selects. Without a filter: the engine's estimate. With one:
+    /// counted up to `exact_threshold + 1`, beyond it `Estimate(exact_threshold)`.
+    async fn count(
+        &self,
+        _obj: &ObjectRef,
+        _q: &DocumentQuery,
+        _exact_threshold: u64,
+    ) -> AppResult<RowCount> {
+        Err(not_supported())
+    }
+    /// Top-level field names of a sample of `obj` (its first documents), `_id` first.
+    async fn sample_fields(&self, _obj: &ObjectRef) -> AppResult<Vec<String>> {
+        Err(not_supported())
+    }
+    /// The whole document of `obj` whose `_id` is `id_canonical` (canonical Extended
+    /// JSON, as [`DocumentPage::ids`] gives it), written in `f`. `NotFound` when gone.
+    async fn get_document(
+        &self,
+        _obj: &ObjectRef,
+        _id_canonical: &str,
+        _f: DocFormat,
+    ) -> AppResult<String> {
+        Err(not_supported())
+    }
+    /// Cancels the reads above in flight on `obj`, and nothing else where the driver can
+    /// tell them apart (by default: everything in flight on the session).
+    fn reads_canceller(&self, _obj: &ObjectRef) -> Arc<dyn Canceller> {
+        self.canceller()
+    }
+}
 
 /// A session of any family, as `connect` opens it.
 #[derive(Clone)]
