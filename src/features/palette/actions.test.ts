@@ -4,6 +4,7 @@ import { formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
 import type { Capabilities } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
+import { useFlags } from "../../stores/flags";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import type { Workspace } from "../../stores/workspaces";
@@ -482,6 +483,34 @@ test("palette_split_actions_need_a_workspace: none without one; a disconnected o
   expect(paneTitles(ctx(ws({ tabs: [], activeTabId: null, mru: [] })))).toEqual([P.splitRight, P.splitDown]);
 });
 
+test("new_query_offered_on_key_value: as a console, and it opens a query tab", () => {
+  const t = strings.palette.action;
+  const openQueryTab = vi.spyOn(useWorkspaces.getState(), "openQueryTab").mockImplementation(() => {});
+  onTestFinished(() => openQueryTab.mockRestore());
+  onTestFinished(() => useFlags.setState({ redis: false }));
+  const redis = ctx(ws({ dialect: null, kind: "redis", capabilities: keyValueCapabilities, tabs: [], activeTabId: null, mru: [] }));
+  // Without the experimental flag: no entry, connected or restored (key-value by its driver alone).
+  const restored = ctx(ws({ dialect: null, kind: "redis", capabilities: undefined, status: "disconnected", tabs: [], activeTabId: null, mru: [] }));
+  for (const off of [redis, restored]) {
+    expect(visibleActions(off).map((a) => a.id)).not.toContain("query.new");
+    expect(titles(off)).not.toContain(strings.console.newConsole);
+  }
+  useFlags.setState({ redis: true });
+  expect(titles(restored)).toContain(strings.console.newConsole);
+  const entry = visibleActions(redis).find((a) => a.id === "query.new");
+  // Named for what it opens there, with the same shortcut (the same action id).
+  expect(entry?.title).toBe(strings.console.newConsole);
+  expect(titles(redis)).not.toContain(t.newQuery);
+  entry?.run(redis);
+  expect(openQueryTab).toHaveBeenCalledExactlyOnceWith("w1");
+  // A SQL workspace keeps its wording; a document one still has neither.
+  expect(titles(ctx(ws()))).toContain(t.newQuery);
+  expect(titles(ctx(ws()))).not.toContain(strings.console.newConsole);
+  const docs = titles(ctx(ws({ dialect: null, capabilities: documentCapabilities })));
+  expect(docs).not.toContain(t.newQuery);
+  expect(docs).not.toContain(strings.console.newConsole);
+});
+
 // ---- Metrics boards étape 1, Task 8 ----
 
 test("metrics_board_action_needs_the_capability", () => {
@@ -513,6 +542,49 @@ test("Metrics Board opens the workspace's board tab, once", () => {
   const board = current().tabs.filter((t) => t.kind === "board");
   expect(board).toHaveLength(1);
   expect(current().activeTabId).toBe(board[0].id);
+});
+
+// ---- Users and Privileges (user management plan, Task 5) ----
+
+test("users_action_only_with_the_capability: listed on a connected workspace that reads users while its view is on screen, never otherwise", () => {
+  const ids = (c: ActionCtx) => visibleActions(c).map((a) => a.id);
+  const withUsers: Capabilities = { ...sqlCapabilities("postgres"), users: true };
+  const withoutUsers: Capabilities = { ...sqlCapabilities("postgres"), users: false };
+  onTestFinished(() => useChrome.setState({ usersHost: null, usersRequest: null }));
+  // The workspace's view is on screen and offers the dialog (WorkspaceView sets it).
+  useChrome.setState({ usersHost: "w1", usersRequest: null });
+  const on = ctx(ws({ capabilities: withUsers }));
+  const action = visibleActions(on).find((a) => a.id === "users.open");
+  expect(action?.title).toBe(strings.palette.action.users);
+  // No shortcut: it is not a keymap action, so the palette shows no key beside it.
+  expect(isKeymapActionId("users.open")).toBe(false);
+  // It asks the view of that workspace for its dialog, through the chrome store.
+  action?.run(on);
+  expect(useChrome.getState().usersRequest).toEqual({ workspaceId: "w1", seq: 1 });
+  action?.run(on);
+  expect(useChrome.getState().usersRequest).toEqual({ workspaceId: "w1", seq: 2 });
+
+  // Without the capability the action is not listed (today: every engine, until the plan's last task).
+  expect(ids(ctx(ws({ capabilities: withoutUsers })))).not.toContain("users.open");
+  expect(ids(ctx(ws()))).not.toContain("users.open");
+  expect(ids(ctx(ws({ dialect: "sqlite", capabilities: sqlCapabilities("sqlite") })))).not.toContain("users.open");
+  expect(ids(ctx(ws({ dialect: null, capabilities: documentCapabilities })))).not.toContain("users.open");
+  // Nor without a workspace (the connections screen), nor while it is not connected.
+  expect(ids(ctx(null))).not.toContain("users.open");
+  for (const status of ["disconnected", "connecting"] as const) {
+    expect(ids(ctx(ws({ capabilities: withUsers, status }))), status).not.toContain("users.open");
+  }
+  // The connection list is shown over the active workspace: no view would answer the request.
+  useChrome.setState({ usersHost: null });
+  expect(ids(ctx(ws({ capabilities: withUsers })))).not.toContain("users.open");
+  // Another workspace's view is the one on screen.
+  useChrome.setState({ usersHost: "w2" });
+  expect(ids(ctx(ws({ capabilities: withUsers })))).not.toContain("users.open");
+});
+
+test("users.open is in the registry once, with no disabled state: an action is listed or it is not", () => {
+  expect(ACTIONS.filter((a) => a.id === "users.open")).toHaveLength(1);
+  expect(Object.keys(ACTIONS.find((a) => a.id === "users.open") ?? {}).sort()).toEqual(["id", "run", "title", "when"]);
 });
 
 // ---- ER diagrams (plan 2026-12-08 ER diagrams, Task 8) ----
