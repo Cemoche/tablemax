@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use common::{mysql_urls, params_from_url, pg_urls};
 use tablemax_lib::driver::processes::{
-    self, KillAction, KillOutcome, NO_SUCH_PROCESS, OWN_CONNECTION, ProcessInfo, kill_sql,
+    self, KillAction, KillOutcome, NO_SUCH_PROCESS, NOT_A_SESSION, OWN_CONNECTION, ProcessInfo,
+    kill_sql,
 };
 use tablemax_lib::driver::{
     ConnectParams, Dialect, DriverKind, Session, StatementOutcome, connect,
@@ -314,6 +315,40 @@ async fn background_processes_are_marked() {
                     background.iter().all(|x| !x.idle && x.state.is_none()),
                     "{background:?}"
                 );
+                // The server does not signal its auxiliary processes: said for that row,
+                // which is still listed (not "no such process"), and nothing is stopped.
+                let checkpointer = first_cell(
+                    lister.as_ref(),
+                    "SELECT pid FROM pg_stat_activity WHERE backend_type = 'checkpointer'",
+                )
+                .await;
+                let CellValue::Int(pid) = checkpointer else {
+                    panic!("{checkpointer:?}")
+                };
+                let pid = u64::try_from(pid).unwrap();
+                assert!(background.iter().any(|x| x.id == pid), "{background:?}");
+                for action in [KillAction::Query, KillAction::Connection] {
+                    let out = processes::kill(lister.as_ref(), &[pid], action)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        out,
+                        vec![outcome(Dialect::Postgres, pid, action, Some(NOT_A_SESSION))]
+                    );
+                }
+                // The next target is still handled (an idle client: the cancel is sent,
+                // and the server ignores it).
+                let out = processes::kill(lister.as_ref(), &[pid, id], KillAction::Query)
+                    .await
+                    .unwrap();
+                assert_eq!(out[0].error.as_deref(), Some(NOT_A_SESSION));
+                assert_eq!(
+                    out[1],
+                    outcome(Dialect::Postgres, id, KillAction::Query, None)
+                );
+                assert_eq!(id_of(client.as_ref()).await, id);
+                let after = processes::list(lister.as_ref()).await.unwrap();
+                assert!(after.processes.iter().any(|x| x.id == pid && x.background));
             }
             _ => {
                 // The event scheduler thread, where the server runs one (MySQL's default).
@@ -474,6 +509,19 @@ async fn own_connection_cannot_be_killed() {
         // An id no process can have refuses the whole request; nothing is stopped.
         let bystander = open(&p).await;
         let bystander_id = id_of(bystander.as_ref()).await;
+        // MySQL reads the id of KILL modulo 2^32: its own id + 2^32 would be itself, the
+        // bystander's + 2^32 the bystander. Refused everywhere, before anything is sent.
+        for wrapped in [me + (1 << 32), bystander_id + (1 << 32)] {
+            for action in [KillAction::Query, KillAction::Connection] {
+                let e = processes::kill(lister.as_ref(), &[wrapped], action)
+                    .await
+                    .unwrap_err();
+                assert_eq!(e.kind, ErrorKind::Invalid, "{wrapped}");
+            }
+        }
+        assert!(!lister.is_lost());
+        assert_eq!(id_of(lister.as_ref()).await, me);
+        assert_eq!(id_of(bystander.as_ref()).await, bystander_id);
         let e = processes::kill(lister.as_ref(), &[bystander_id, 0], KillAction::Connection)
             .await
             .unwrap_err();

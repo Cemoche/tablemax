@@ -5,7 +5,9 @@
 //!
 //! Rules of this module:
 //! - A process id is a `u64` from the wire to the statement text: `kill_sql` formats the
-//!   integer, nothing else is ever spliced into a statement.
+//!   integer, nothing else is ever spliced into a statement. An id the server would read
+//!   as another one is refused: MySQL reads the id of `KILL` modulo 2^32, so `KILL QUERY
+//!   4294967303` stops thread 7.
 //! - The session that lists is not in its own list and cannot be a kill target.
 //! - The statement text of a process is other users' data: it is cut like a cell
 //!   (`TEXT_PREVIEW_CHARS`), never logged and never put into an error message.
@@ -14,10 +16,13 @@
 //! - `KillOutcome::sql` is the very `String` `kill_sql` returns for that id and action,
 //!   and the one that is sent: a caller that showed `kill_sql`'s text for confirmation can
 //!   compare the two byte for byte.
-//! - `KillOutcome::error` is text without a kind. `OWN_CONNECTION`, `NO_SUCH_PROCESS` and
-//!   `NOT_SENT` are fixed texts a caller may compare exactly; anything else is the server's
-//!   own refusal (a missing privilege, for instance), which `AppError` hands over as text
-//!   only (no error code).
+//! - `kill` answers for every id, whatever happens in the middle (a refusal, a cancel, a
+//!   lost connection): a statement that was sent is never left without its outcome.
+//! - `KillOutcome::error` is text without a kind. The constants below (`OWN_CONNECTION`,
+//!   `NO_SUCH_PROCESS`, `NOT_A_SESSION`, `CANCELLED_IN_FLIGHT`, `NOT_SENT`,
+//!   `LOST_IN_FLIGHT`, `NOT_SENT_LOST`) are fixed texts a caller may compare exactly;
+//!   anything else is the server's own refusal (a missing privilege, for instance), which
+//!   `AppError` hands over as text only (no error code).
 //! - A target is an id alone: the list does not carry when a session started, so an id
 //!   the server gave to a new session between the list and the kill cannot be told apart.
 
@@ -90,8 +95,18 @@ pub struct KillOutcome {
 pub const OWN_CONNECTION: &str = "this is the process list's own connection";
 /// `KillOutcome::error` of a target the server does not know (any more).
 pub const NO_SUCH_PROCESS: &str = "no such process (it may have ended)";
+/// `KillOutcome::error` of a PostgreSQL process that is still listed but that the server
+/// does not signal (the checkpointer and the other auxiliary processes).
+pub const NOT_A_SESSION: &str = "not a client session: the server does not signal this process";
+/// `KillOutcome::error` of the kill a cancel of the list session interrupted: the server
+/// may have run it before the cancel landed.
+pub const CANCELLED_IN_FLIGHT: &str = "cancelled: this kill may have reached the server";
 /// `KillOutcome::error` of the targets after a cancelled kill: nothing was sent for them.
 pub const NOT_SENT: &str = "not sent: the kill was cancelled";
+/// `KillOutcome::error` of the kill during which the list session lost its connection.
+pub const LOST_IN_FLIGHT: &str = "the connection was lost: this kill may have reached the server";
+/// `KillOutcome::error` of the targets after that loss: nothing was sent for them.
+pub const NOT_SENT_LOST: &str = "not sent: the connection was lost";
 
 /// Why a dialect without a process list here is refused (step 1 covers PostgreSQL, MySQL
 /// and MariaDB): nothing is ever sent to such a session.
@@ -128,9 +143,13 @@ pub async fn list(s: &dyn Session) -> AppResult<ProcessList> {
 }
 
 /// The statement that stops process `id`: fixed text around the integer. `Invalid` for an
-/// id no server process can have (0, above `i32::MAX` on PostgreSQL, above 2^53 − 1
-/// anywhere: the frontend could not have read it exactly) and for a dialect without a
-/// process list here (SQLite, SQL Server).
+/// id the statement could not name exactly (0, above `i32::MAX` on PostgreSQL, above
+/// `u32::MAX` on MySQL and MariaDB) and for a dialect without a process list here (SQLite,
+/// SQL Server).
+///
+/// MySQL reads the id of `KILL` modulo 2^32: above `u32::MAX` the statement would name one
+/// process and stop another (the list session itself included). MariaDB reads all 64 bits
+/// but shares the dialect, and its ids stay below 2^32 for four billion connections.
 pub fn kill_sql(dialect: Dialect, id: u64, action: KillAction) -> AppResult<String> {
     // One arm per dialect, no catch-all: a dialect added later gets no `KILL` by accident.
     let (max, sql) = match (dialect, action) {
@@ -141,9 +160,9 @@ pub fn kill_sql(dialect: Dialect, id: u64, action: KillAction) -> AppResult<Stri
             i32::MAX as u64,
             format!("SELECT pg_terminate_backend({id})"),
         ),
-        (Dialect::MySql, KillAction::Query) => (JS_MAX_SAFE_INTEGER, format!("KILL QUERY {id}")),
+        (Dialect::MySql, KillAction::Query) => (u32::MAX as u64, format!("KILL QUERY {id}")),
         (Dialect::MySql, KillAction::Connection) => {
-            (JS_MAX_SAFE_INTEGER, format!("KILL CONNECTION {id}"))
+            (u32::MAX as u64, format!("KILL CONNECTION {id}"))
         }
         (Dialect::Sqlite | Dialect::SqlServer, _) => return Err(unsupported(dialect)),
     };
@@ -158,9 +177,14 @@ pub fn kill_sql(dialect: Dialect, id: u64, action: KillAction) -> AppResult<Stri
 ///
 /// Every id is checked before anything is sent (`Invalid` for the whole request, as
 /// `kill_sql`), and the session's own id is read once: a target that is `s` itself gets
-/// `OWN_CONNECTION` and no statement. `Err` otherwise only when `s` cannot say who it is
-/// or loses its connection (`ConnectionLost`; the kills already sent stay sent). A cancel
-/// of `s` during a kill ends the run: the remaining targets get `NOT_SENT`.
+/// `OWN_CONNECTION` and no statement. `Err` only before the first kill: an id out of
+/// range, a dialect without a process list, or `s` unable to say who it is (its
+/// connection already lost, for instance).
+///
+/// Once a kill is sent, every id gets its outcome. A cancel of `s` or the loss of its
+/// connection ends the run: the kill in flight may have reached the server
+/// (`CANCELLED_IN_FLIGHT`, `LOST_IN_FLIGHT`), nothing is sent for the ids after it
+/// (`NOT_SENT`, `NOT_SENT_LOST`).
 pub async fn kill(s: &dyn Session, ids: &[u64], action: KillAction) -> AppResult<Vec<KillOutcome>> {
     let dialect = s.dialect();
     if !matches!(dialect, Dialect::Postgres | Dialect::MySql) {
@@ -175,20 +199,33 @@ pub async fn kill(s: &dyn Session, ids: &[u64], action: KillAction) -> AppResult
     }
     let own = own_id(s).await?;
     let mut out = Vec::with_capacity(statements.len());
-    let mut cancelled = false;
+    // What ended the run early: the text of every id after it.
+    let mut stopped: Option<&'static str> = None;
     for (&id, sql) in ids.iter().zip(statements) {
-        let error = if cancelled {
-            Some(NOT_SENT.to_string())
+        let error = if let Some(not_sent) = stopped {
+            Some(not_sent.to_string())
         } else if id == own {
             Some(OWN_CONNECTION.to_string())
         } else {
             match s.execute(&sql).await {
-                Ok(answer) => kill_answer(dialect, &answer),
-                Err(e) if e.kind == ErrorKind::ConnectionLost => return Err(e),
-                Err(e) => {
-                    cancelled = e.kind == ErrorKind::Cancelled;
-                    Some(kill_error(dialect, e))
+                Ok(answer) => match kill_answer(dialect, &answer) {
+                    Answer::Sent => None,
+                    Answer::NotSignalled => {
+                        let (text, ended) = not_signalled(s, id).await;
+                        stopped = ended;
+                        Some(text.to_string())
+                    }
+                    Answer::Unexpected => Some("unexpected answer from the server".to_string()),
+                },
+                Err(e) if e.kind == ErrorKind::ConnectionLost => {
+                    stopped = Some(NOT_SENT_LOST);
+                    Some(LOST_IN_FLIGHT.to_string())
                 }
+                Err(e) if e.kind == ErrorKind::Cancelled => {
+                    stopped = Some(NOT_SENT);
+                    Some(CANCELLED_IN_FLIGHT.to_string())
+                }
+                Err(e) => Some(kill_error(dialect, e)),
             }
         };
         out.push(KillOutcome { id, sql, error });
@@ -196,11 +233,20 @@ pub async fn kill(s: &dyn Session, ids: &[u64], action: KillAction) -> AppResult
     Ok(out)
 }
 
-/// What the server's answer to a kill statement means (`None`: done).
-fn kill_answer(dialect: Dialect, answer: &StatementOutcome) -> Option<String> {
+/// What the server's answer to a kill statement means.
+#[derive(Debug, PartialEq)]
+enum Answer {
+    /// The signal was sent / the thread was killed.
+    Sent,
+    /// PostgreSQL answered `false`: the pid is not a backend it signals.
+    NotSignalled,
+    Unexpected,
+}
+
+fn kill_answer(dialect: Dialect, answer: &StatementOutcome) -> Answer {
     if dialect == Dialect::MySql {
         // `KILL` answers OK or an error.
-        return None;
+        return Answer::Sent;
     }
     // `pg_cancel_backend` / `pg_terminate_backend`: true once the signal is sent, false
     // (with a warning) when the pid is not a backend.
@@ -211,25 +257,46 @@ fn kill_answer(dialect: Dialect, answer: &StatementOutcome) -> Option<String> {
         .and_then(|row| row.first());
     // The driver hands the boolean over untyped (`t` / `f`) when it could not describe
     // the statement first: a signal that was sent must not read as a failure.
-    let sent = match sent {
-        Some(CellValue::Bool(sent)) => Some(*sent),
-        Some(CellValue::Text(text)) if text == "t" => Some(true),
-        Some(CellValue::Text(text)) if text == "f" => Some(false),
-        _ => None,
-    };
     match sent {
-        Some(true) => None,
-        Some(false) => Some(NO_SUCH_PROCESS.to_string()),
-        None => Some("unexpected answer from the server".to_string()),
+        Some(CellValue::Bool(true)) => Answer::Sent,
+        Some(CellValue::Bool(false)) => Answer::NotSignalled,
+        Some(CellValue::Text(text)) if text == "t" => Answer::Sent,
+        Some(CellValue::Text(text)) if text == "f" => Answer::NotSignalled,
+        _ => Answer::Unexpected,
+    }
+}
+
+/// Why PostgreSQL signalled nothing for `id`: the process is gone (`NO_SUCH_PROCESS`), or
+/// it is still there and is not a backend the server signals, like the checkpointer
+/// (`NOT_A_SESSION`). One read of `pg_stat_activity`, the id formatted from the integer.
+/// Also says what ends the run when that read is cancelled or loses the connection; the
+/// kill itself was answered, so the id keeps `NO_SUCH_PROCESS`.
+async fn not_signalled(s: &dyn Session, id: u64) -> (&'static str, Option<&'static str>) {
+    let sql = format!("SELECT count(*) FROM pg_stat_activity WHERE pid = {id}");
+    match s.execute(&sql).await {
+        Ok(answer) => {
+            let listed = answer
+                .result
+                .as_ref()
+                .and_then(|rs| rs.rows.first())
+                .and_then(|row| uint(row.first()));
+            match listed {
+                Some(n) if n > 0 => (NOT_A_SESSION, None),
+                _ => (NO_SUCH_PROCESS, None),
+            }
+        }
+        Err(e) if e.kind == ErrorKind::ConnectionLost => (NO_SUCH_PROCESS, Some(NOT_SENT_LOST)),
+        Err(e) if e.kind == ErrorKind::Cancelled => (NO_SUCH_PROCESS, Some(NOT_SENT)),
+        Err(_) => (NO_SUCH_PROCESS, None),
     }
 }
 
 /// The message of a refused kill. It is the server's, about the kill statement itself
 /// (an id, a privilege), except for an id MySQL / MariaDB do not know (error 1094).
 fn kill_error(dialect: Dialect, e: AppError) -> String {
-    // `Session` errors carry the server's message, not its code: 1094 is recognised by
-    // its (English) text; a server with other `lc_messages` keeps its own wording.
-    if dialect == Dialect::MySql && e.message.starts_with("Unknown thread id") {
+    // The driver maps error 1094 ("Unknown thread id", whatever the server's language) to
+    // `NotFound`; nothing else a `KILL` can answer has that kind.
+    if dialect == Dialect::MySql && e.kind == ErrorKind::NotFound {
         NO_SUCH_PROCESS.to_string()
     } else if e.message.is_empty() {
         "the server refused the statement".to_string()
@@ -513,8 +580,8 @@ mod tests {
             "SELECT pg_cancel_backend(2147483647)"
         );
         assert_eq!(
-            kill_sql(Dialect::MySql, JS_MAX_SAFE_INTEGER, KillAction::Connection).unwrap(),
-            "KILL CONNECTION 9007199254740991"
+            kill_sql(Dialect::MySql, u32::MAX as u64, KillAction::Connection).unwrap(),
+            "KILL CONNECTION 4294967295"
         );
         for action in [KillAction::Query, KillAction::Connection] {
             let e = kill_sql(Dialect::Sqlite, 1234, action).unwrap_err();
@@ -547,6 +614,9 @@ mod tests {
             for (dialect, id) in [
                 (Dialect::Postgres, i32::MAX as u64 + 1),
                 (Dialect::Postgres, u64::MAX),
+                // MySQL reads the id of KILL modulo 2^32: these would stop threads 0 and 7.
+                (Dialect::MySql, 1 << 32),
+                (Dialect::MySql, (1 << 32) + 7),
                 (Dialect::MySql, 1 << 53),
                 (Dialect::MySql, u64::MAX),
                 // No server process has id 0.
@@ -1139,11 +1209,7 @@ mod tests {
                 "SELECT pg_backend_pid()",
                 i32::MAX as u64,
             ),
-            (
-                Dialect::MySql,
-                "SELECT CONNECTION_ID()",
-                JS_MAX_SAFE_INTEGER,
-            ),
+            (Dialect::MySql, "SELECT CONNECTION_ID()", u32::MAX as u64),
         ];
         for (dialect, own_sql, max) in targets {
             for action in [KillAction::Query, KillAction::Connection] {
@@ -1187,7 +1253,7 @@ mod tests {
                 ("SELECT CONNECTION_ID()", one(CellValue::Int(7))),
                 (
                     "KILL CONNECTION 10",
-                    Answer::Fail(ErrorKind::Query, "Unknown thread id: 10"),
+                    Answer::Fail(ErrorKind::NotFound, "Unknown thread id: 10"),
                 ),
                 (
                     "KILL CONNECTION 11",
@@ -1205,12 +1271,25 @@ mod tests {
         }
     }
 
-    /// `KillOutcome::error` has no kind: these three texts are what a caller can compare.
+    /// `KillOutcome::error` has no kind: these texts are what a caller can compare.
     #[test]
     fn kill_outcome_texts_are_fixed() {
         assert_eq!(OWN_CONNECTION, "this is the process list's own connection");
         assert_eq!(NO_SUCH_PROCESS, "no such process (it may have ended)");
+        assert_eq!(
+            NOT_A_SESSION,
+            "not a client session: the server does not signal this process"
+        );
+        assert_eq!(
+            CANCELLED_IN_FLIGHT,
+            "cancelled: this kill may have reached the server"
+        );
         assert_eq!(NOT_SENT, "not sent: the kill was cancelled");
+        assert_eq!(
+            LOST_IN_FLIGHT,
+            "the connection was lost: this kill may have reached the server"
+        );
+        assert_eq!(NOT_SENT_LOST, "not sent: the connection was lost");
     }
 
     #[tokio::test]
@@ -1220,6 +1299,16 @@ mod tests {
             vec![
                 ("SELECT pg_backend_pid()", one(CellValue::Int(1))),
                 ("SELECT pg_cancel_backend(10)", one(CellValue::Bool(false))),
+                // After a `false`, one read tells a gone process (10) from one that is
+                // still listed and never signalled (15, the checkpointer for instance).
+                (
+                    "SELECT count(*) FROM pg_stat_activity WHERE pid = 10",
+                    one(CellValue::Int(0)),
+                ),
+                (
+                    "SELECT count(*) FROM pg_stat_activity WHERE pid = 15",
+                    one(CellValue::Int(1)),
+                ),
                 (
                     "SELECT pg_cancel_backend(11)",
                     Answer::Fail(ErrorKind::Query, "permission denied to cancel query"),
@@ -1251,7 +1340,7 @@ mod tests {
                     Some("unexpected answer from the server")
                 ),
                 outcome(14, "SELECT pg_cancel_backend(14)", None),
-                outcome(15, "SELECT pg_cancel_backend(15)", Some(NO_SUCH_PROCESS)),
+                outcome(15, "SELECT pg_cancel_backend(15)", Some(NOT_A_SESSION)),
                 outcome(
                     16,
                     "SELECT pg_cancel_backend(16)",
@@ -1265,8 +1354,9 @@ mod tests {
             vec![
                 ("SELECT CONNECTION_ID()", one(CellValue::Int(1))),
                 (
+                    // Error 1094 as the driver hands it over, in the server's language.
                     "KILL CONNECTION 10",
-                    Answer::Fail(ErrorKind::Query, "Unknown thread id: 10"),
+                    Answer::Fail(ErrorKind::NotFound, "Numéro de thread inconnu: 10"),
                 ),
                 (
                     "KILL CONNECTION 11",
@@ -1326,8 +1416,10 @@ mod tests {
         }
     }
 
+    /// The history is written from the outcomes: a kill that was sent keeps its outcome
+    /// when the list session dies after it.
     #[tokio::test]
-    async fn a_lost_list_session_is_an_error() {
+    async fn a_lost_list_session_keeps_every_outcome() {
         let pg = Scripted::new(
             Dialect::Postgres,
             vec![
@@ -1339,12 +1431,100 @@ mod tests {
                 ),
             ],
         );
-        let e = kill(&pg, &[10, 11, 12], KillAction::Query)
+        // 1 is the session itself: after the loss it is "not sent" like the others.
+        let got = kill(&pg, &[10, 11, 12, 1], KillAction::Query)
+            .await
+            .unwrap();
+        assert_eq!(
+            got,
+            vec![
+                outcome(10, "SELECT pg_cancel_backend(10)", None),
+                outcome(11, "SELECT pg_cancel_backend(11)", Some(LOST_IN_FLIGHT)),
+                outcome(12, "SELECT pg_cancel_backend(12)", Some(NOT_SENT_LOST)),
+                outcome(1, "SELECT pg_cancel_backend(1)", Some(NOT_SENT_LOST)),
+            ]
+        );
+        // Three statements: nothing is sent after the loss.
+        assert_eq!(
+            pg.sent(),
+            vec![
+                "SELECT pg_backend_pid()",
+                "SELECT pg_cancel_backend(10)",
+                "SELECT pg_cancel_backend(11)"
+            ]
+        );
+
+        // Lost before the first kill: nothing was sent, the call itself fails.
+        let my = Scripted::new(
+            Dialect::MySql,
+            vec![(
+                "SELECT CONNECTION_ID()",
+                Answer::Fail(ErrorKind::ConnectionLost, "connection lost"),
+            )],
+        );
+        let e = kill(&my, &[10, 11], KillAction::Connection)
             .await
             .unwrap_err();
         assert_eq!(e.kind, ErrorKind::ConnectionLost);
-        // Nothing is sent after the loss.
-        assert_eq!(pg.sent().len(), 3);
+        assert_eq!(my.sent(), vec!["SELECT CONNECTION_ID()"]);
+    }
+
+    /// MySQL would read 7 + 2^32 as 7: the statement shown would name one thread and stop
+    /// another, here the list session itself.
+    #[tokio::test]
+    async fn an_id_mysql_would_wrap_is_refused_before_anything_is_sent() {
+        let own = 7u64;
+        for action in [KillAction::Query, KillAction::Connection] {
+            for ids in [vec![own + (1 << 32)], vec![10, own + (1 << 32)]] {
+                let my = Scripted::new(
+                    Dialect::MySql,
+                    vec![
+                        ("SELECT CONNECTION_ID()", one(CellValue::Int(7))),
+                        ("KILL ", Answer::Done),
+                    ],
+                );
+                let e = kill(&my, &ids, action).await.unwrap_err();
+                assert_eq!(e.kind, ErrorKind::Invalid);
+                assert!(my.sent().is_empty(), "{:?}", my.sent());
+            }
+        }
+    }
+
+    /// PostgreSQL answered `false`; the read that follows is cancelled or loses the
+    /// connection: the id keeps its answer and the run ends there.
+    #[tokio::test]
+    async fn the_read_after_an_unsignalled_pid_can_end_the_run() {
+        for (kind, rest) in [
+            (ErrorKind::ConnectionLost, Some(NOT_SENT_LOST)),
+            (ErrorKind::Cancelled, Some(NOT_SENT)),
+            (ErrorKind::Query, None),
+        ] {
+            let pg = Scripted::new(
+                Dialect::Postgres,
+                vec![
+                    ("SELECT pg_backend_pid()", one(CellValue::Int(1))),
+                    (
+                        "SELECT pg_terminate_backend(10)",
+                        one(CellValue::Bool(false)),
+                    ),
+                    ("SELECT count(*)", Answer::Fail(kind, "boom")),
+                    (
+                        "SELECT pg_terminate_backend(11)",
+                        one(CellValue::Bool(true)),
+                    ),
+                ],
+            );
+            let got = kill(&pg, &[10, 11], KillAction::Connection).await.unwrap();
+            assert_eq!(
+                got,
+                vec![
+                    outcome(10, "SELECT pg_terminate_backend(10)", Some(NO_SUCH_PROCESS)),
+                    outcome(11, "SELECT pg_terminate_backend(11)", rest),
+                ],
+                "{kind:?}"
+            );
+            assert_eq!(pg.sent().len(), if rest.is_some() { 3 } else { 4 });
+        }
     }
 
     #[tokio::test]
@@ -1367,7 +1547,7 @@ mod tests {
             got,
             vec![
                 outcome(10, "KILL QUERY 10", None),
-                outcome(11, "KILL QUERY 11", Some("query cancelled")),
+                outcome(11, "KILL QUERY 11", Some(CANCELLED_IN_FLIGHT)),
                 outcome(12, "KILL QUERY 12", Some(NOT_SENT)),
                 outcome(13, "KILL QUERY 13", Some(NOT_SENT)),
             ]
