@@ -28,6 +28,8 @@ use crate::saved_queries::SavedQuery;
 use crate::settings::{self, Settings};
 use crate::store::ConnectionConfig;
 use crate::traffic::Throughput;
+use crate::transfer::export::{self, ExportRequest};
+use crate::transfer::{EventSink, TransferEvent, TransferStart, dialog};
 use crate::value::CellValue;
 
 #[tauri::command]
@@ -606,6 +608,38 @@ pub async fn sql_cancel(state: State<'_, SessionManager>, session_id: String) ->
 #[tauri::command]
 pub async fn transfer_cancel(state: State<'_, SessionManager>, job_id: String) -> AppResult<()> {
     state.transfers().cancel(&job_id).await
+}
+
+/// Exports rows to a file chosen in the native save dialog, which this command opens (no
+/// path ever comes from the webview). The request is refused before the dialog when the
+/// export would refuse it (`transfer::export::check`); `None` when the dialog is
+/// cancelled. Otherwise the job has started: its events arrive on `on_event`, and
+/// `transfer_cancel(jobId)` stops it. `confirmed`: for the export of a SQL result (a table
+/// export is a read and never needs one).
+#[tauri::command]
+pub async fn export_start(
+    app: AppHandle,
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    request: ExportRequest,
+    confirmed: bool,
+    on_event: Channel<TransferEvent>,
+) -> AppResult<Option<TransferStart>> {
+    // The database the export is asked on: a switch while the dialog is open (#542) does
+    // not change what is exported.
+    let database = state.workspace_database(&workspace_id)?;
+    export::check(&state, &workspace_id, &request, confirmed).await?;
+    let (stem, kind) = export::suggested(&request);
+    let Some(target) = dialog::pick_save(&app, &stem, kind).await? else {
+        return Ok(None);
+    };
+    let sink: EventSink = Arc::new(move |event| {
+        // A closed webview just drops the event; the job still ends and cleans up.
+        let _ = on_event.send(event);
+    });
+    export::start_export(&state, &workspace_id, request, database, target, sink)
+        .await
+        .map(Some)
 }
 
 /// Refuses diagram commands while they are experimental (`enabled` is
