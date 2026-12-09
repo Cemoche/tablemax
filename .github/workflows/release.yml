@@ -44,19 +44,22 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
-      # First, so that a tag without its notes fails in a minute, not after the builds.
-      - name: Tag matches the app version, and its release notes are written
+      # First, so that a wrong tag fails in a minute, not after the builds: its version files,
+      # its release notes, and no stable vX.Y.Z after a pre-release vX.Y.Z-* (apt would rank
+      # the beta above it). The checkout holds only this tag: the others are read from origin.
+      - name: Tag matches the app version, has its release notes, and comes after its pre-releases
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           version="$(bash scripts/release-check-version.sh "$GITHUB_REF_NAME")"
           bash scripts/release-notes.sh check "$version"
+          bash scripts/release-check-order.sh "$version" --remote origin
       - name: System packages (Tauri)
         timeout-minutes: 12
         run: |
           bash scripts/ci-apt-install.sh \
             libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
             libayatana-appindicator3-dev librsvg2-dev libfuse2 jq
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10
       - uses: actions/setup-node@v7
@@ -64,8 +67,8 @@ jobs:
           node-version: 22
           check-latest: true
           cache: pnpm
-      - uses: dtolnay/rust-toolchain@1.96.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0 (branch)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
       - run: pnpm install --frozen-lockfile
@@ -124,7 +127,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10
       - uses: actions/setup-node@v7
@@ -132,8 +135,8 @@ jobs:
           node-version: 22
           check-latest: true
           cache: pnpm
-      - uses: dtolnay/rust-toolchain@1.96.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0 (branch)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
           # A pull request's cache (~620 MB) is scoped to it and no other run can use it:

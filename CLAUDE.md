@@ -23,7 +23,8 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
   the UI redesign's (`ui-redesign-followups.md`, `ui-redesign-manual-check.md`), `team-setup.md`.
 - `scripts/` — test stack (`test-dbs.sh`, `test-secrets.sh`), `demo-db.sh`, team tooling
   (`plan-to-issues.mjs`, `github-bootstrap.sh`, `check-no-secrets.sh`), release checks
-  (`release-bump.sh`, `release-check-version.sh`, `release-notes.sh`: curated notes of a version,
+  (`release-bump.sh`, `release-check-version.sh`, `release-check-order.sh`: no stable after its
+  own pre-release, `release-notes.sh`: curated notes of a version,
   `release-smoke.sh`, `release-smoke-windows.ps1`, `release-files.sh`,
   `release-tools.sh`: pinned AppImage tools) and their tests, CI package install
   (`ci-apt-install.sh`: time-limited downloads, falls back to the main Ubuntu archive).

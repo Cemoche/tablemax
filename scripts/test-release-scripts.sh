@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests for scripts/release-check-version.sh, the glibc check of scripts/release-smoke.sh,
-# scripts/release-files.sh, scripts/release-bump.sh, scripts/release-notes.sh and
-# scripts/release-tools.sh.
+# scripts/release-files.sh, scripts/release-bump.sh, scripts/release-check-order.sh,
+# scripts/release-notes.sh and scripts/release-tools.sh.
 # Usage: bash scripts/test-release-scripts.sh
 #   (needs jq, dpkg-deb, objdump, objcopy, readelf, curl; no network: file:// URLs only)
 set -uo pipefail
@@ -383,6 +383,31 @@ expect "the next patch after a tagged pre-release is accepted" 0 "0.2.0-beta.2 -
 mkdir -p "$TMP/bump-nogit"; cp -r "$TMP/bump-before/." "$TMP/bump-nogit/"; rm -rf "$TMP/bump-nogit/.git"
 expect "a stable bump outside a git repository is refused (its tags cannot be checked)" 1 \
   "cannot list the tags" env GIT_CEILING_DIRECTORIES="$TMP" RELEASE_ROOT="$TMP/bump-nogit" bash "$BUMP" 0.2.0
+
+# The same guard on a remote's tags (the Release workflow, on a tag: its checkout has no other tag).
+ORDER="$ROOT/scripts/release-check-order.sh"
+git init -q --bare "$TMP/remote.git"
+git -C "$TMP/bump-pre" push -q "$TMP/remote.git" v0.2.0-beta.1
+expect "order: a stable tag after a pre-release of the same version on the remote is refused" 1 \
+  "v0.2.0-beta.1 was tagged, and dpkg orders 0.2.0-beta.1 after 0.2.0" \
+  env RELEASE_ROOT="$TMP/bump-pre" bash "$ORDER" 0.2.0 --remote "$TMP/remote.git"
+git -C "$TMP/bump-pre" -c user.name=t -c user.email=t@example.com tag -a v0.3.0-rc.1 -m rc
+git -C "$TMP/bump-pre" push -q "$TMP/remote.git" v0.3.0-rc.1
+expect "order: an annotated pre-release tag on the remote counts too" 1 \
+  "v0.3.0-rc.1 was tagged, and dpkg orders 0.3.0-rc.1 after 0.3.0" \
+  env RELEASE_ROOT="$TMP/bump-pre" bash "$ORDER" 0.3.0 --remote "$TMP/remote.git"
+expect "order: a stable version without a pre-release on the remote passes" 0 "" \
+  env RELEASE_ROOT="$TMP/bump-pre" bash "$ORDER" 0.2.1 --remote "$TMP/remote.git"
+git -C "$TMP/bump-pre" tag v0.2.1
+git -C "$TMP/bump-pre" push -q "$TMP/remote.git" v0.2.1
+expect "order: the tag v0.2.1 itself is no pre-release of 0.2.1 (only v0.2.1-* is)" 0 "" \
+  env RELEASE_ROOT="$TMP/bump-pre" bash "$ORDER" 0.2.1 --remote "$TMP/remote.git"
+expect "order: a pre-release version passes without looking at the tags" 0 "" \
+  env RELEASE_ROOT="$TMP/bump-pre" bash "$ORDER" 0.2.0-beta.2 --remote "$TMP/no-such-remote.git"
+expect "order: a remote whose tags cannot be listed is refused" 1 "cannot list the tags of $TMP/no-such-remote.git" \
+  env RELEASE_ROOT="$TMP/bump-pre" bash "$ORDER" 0.2.0 --remote "$TMP/no-such-remote.git"
+expect "order: a bad option prints usage" 2 "Usage:" env RELEASE_ROOT="$TMP/bump-pre" bash "$ORDER" 0.2.0 --remote
+expect "order: a version with a v is refused" 1 "is not a version" bash "$ORDER" v0.2.0
 
 # --- curated release notes -----------------------------------------------------------
 

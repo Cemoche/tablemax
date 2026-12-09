@@ -88,7 +88,8 @@ not internal tooling (`claude`, `ci`, `release`, `scripts`, `test`, `docs`, `dep
   `.deb` would be a downgrade that apt does not install over the beta. The stable release that
   follows `X.Y.Z-<suffix>` is therefore `X.Y.(Z+1)` (or a higher minor / major), never `X.Y.Z`:
   when `git tag -l "vX.Y.Z-*"` lists anything, do not propose `X.Y.Z`, and say why.
-  `release-bump.sh` refuses it too.
+  `release-bump.sh` refuses it too (local tags), and so does the Release workflow on the tag
+  (origin's tags), both through `scripts/release-check-order.sh`.
 
 Show: last release, proposed version and why, the user-visible changes (one line each), and
 how many internal commits are left out — then ask the user to confirm the version.
@@ -134,8 +135,11 @@ prints the version and the notes file.
    `tauri.conf.json`, so it also runs the Release workflow's builds and smoke tests, Linux
    and Windows (no publish): wait until **every** check is green (`gh pr checks <pr>`),
    "Smoke test on windows-2022" and "Smoke test on windows-2025" included: they install,
-   start, close and uninstall the installer of this exact version. A red check stops the
-   release: report it; it gets fixed through its own issue.
+   start, close and uninstall the installer of this exact version (its uninstall entry must
+   say `DisplayVersion` = `<version>`). A red check stops the release: report it; it gets
+   fixed through its own issue. That run's artefacts `tablemax-linux` and `tablemax-windows`
+   are the first builds that carry the new version: they are the ones to hand to the user to
+   try before the tag (artefacts of earlier PRs still carry the previous version).
 5. Ask the user to merge (hard rules). Once merged: `git fetch origin`, and
    `SHA` = `gh pr view <pr> --json mergeCommit --jq .mergeCommit.oid`.
 
