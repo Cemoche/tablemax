@@ -127,3 +127,52 @@ test("operator tables are shared with the quick filter", () => {
     expect(arityOf(op)).toBe(ARITY[op] ?? 1);
   }
 });
+
+test("ilike_offered_for_clickhouse: ILIKE on ClickHouse columns, the other dialects unchanged", () => {
+  expect(opsFor("clickHouse", "name")).toContain("ilike");
+  expect(opsFor("clickHouse", "name")).toEqual(opsFor("postgres", "name"));
+  expect(opsFor("clickHouse", ANY_COLUMN)).toEqual(["eq", "contains", "notContains", "like"]);
+  expect(opsFor("clickHouse", RAW_SQL)).toEqual(["raw"]);
+  for (const dialect of ["mySql", "sqlite", "sqlServer"] as const) expect(opsFor(dialect, "name")).not.toContain("ilike");
+  // The label comes from the strings.
+  expect(strings.filters.ops.ilike).toBe("ILIKE");
+});
+
+// The backend (`query.rs`, ClickHouse): ILIKE and LIKE read a text column as it is (`String`,
+// `FixedString(N)`) and any other column through `toString(c)`, so no column kind refuses an
+// operator the dialect offers. What the interface offers per ClickHouse type, as the backend takes it.
+const CLICKHOUSE_TYPES: [type: string, viaToString: boolean][] = [
+  ["String", false],
+  ["FixedString(16)", false],
+  ["Nullable(String)", false],
+  ["LowCardinality(String)", false],
+  ["LowCardinality(Nullable(String))", false],
+  ["Enum8('a' = 1, 'b' = 2)", true],
+  ["UInt64", true],
+  ["Int128", true],
+  ["Float64", true],
+  ["Decimal(18, 4)", true],
+  ["Date", true],
+  ["DateTime64(3, 'UTC')", true],
+  ["UUID", true],
+  ["IPv4", true],
+  ["Array(String)", true],
+  ["Tuple(String, UInt8)", true],
+  ["Map(String, UInt64)", true],
+  ["JSON", true],
+  ["Bool", true],
+  ["AggregateFunction(uniq, UInt64)", true],
+];
+
+test("ilike_per_clickhouse_type: every column kind gets the same operators, ILIKE included", () => {
+  const same = opsFor("clickHouse", "c");
+  for (const [type] of CLICKHOUSE_TYPES) {
+    // `opsFor` knows the column by its name: the type changes nothing the backend refuses.
+    const ops = opsFor("clickHouse", `col_${type}`);
+    expect(ops, type).toEqual(same);
+    expect(ops, type).toContain("ilike");
+    expect(ops, type).toContain("like");
+    expect(ops, type).not.toContain("raw");
+  }
+  expect(CLICKHOUSE_TYPES.filter(([, viaToString]) => viaToString).length).toBeGreaterThan(10);
+});

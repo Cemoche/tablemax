@@ -366,6 +366,14 @@ test("the operators follow the column: ILIKE on PostgreSQL only, four for Any co
   expect(optionValues(op(1))).toEqual(["=", "contains", "not contains", "LIKE"]);
 });
 
+test("ClickHouse offers ILIKE on a column and applies it as an ilike filter", async () => {
+  setup({ dialect: "clickHouse" });
+  expect(optionValues(op(1))).toContain("ILIKE");
+  await userEvent.selectOptions(op(1), "ILIKE");
+  await userEvent.type(value(1), "%Paris%{Enter}");
+  expect(onApply).toHaveBeenLastCalledWith([{ column: "status", op: "ilike", values: ["%Paris%"] }], "and");
+});
+
 test("value fields per operator: two for BETWEEN, a list for IN, none for IS NULL", async () => {
   setup();
   await userEvent.selectOptions(column(1), "total");

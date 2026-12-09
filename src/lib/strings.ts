@@ -699,6 +699,11 @@ export const strings = {
     binary: (len: number, hex: string) => `<binary ${len} B> ${hex}`,
     defaultText: "DEFAULT",
     readOnlyView: "Read-only: this is a view.",
+    /** The engine has no grid editing (`Capabilities.gridEditing` off: ClickHouse): first of the read-only reasons. */
+    readOnlyEngine:
+      "Read-only: rows of this database cannot be edited in the grid yet. Use the SQL editor to change data.",
+    /** The same for a connection without a SQL editor (documents, keys): no pointer to it. */
+    readOnlyEngineNoSql: "Read-only: rows of this database cannot be edited in the grid yet.",
     readOnlyNoKey:
       "Read-only: this table has no primary key and no unique index on NOT NULL columns, so a row cannot be identified.",
     infoFailed: (message: string) => `Read-only: could not load the table structure (${message}).`,
@@ -1216,6 +1221,101 @@ export const strings = {
     columns: {
       add: "+ Column",
       addHint: "Add a column",
+      /** Under the editable columns: how to work them (shortcuts from the live keymap). */
+      keysHelp: (menu: string, drop: string) =>
+        `Enter or F2 edits a cell (Enter keeps it, Escape cancels), Space switches NULL allowed, ${menu} lists types and defaults, Delete or ${drop} drops a column or brings it back.`,
+      /** The last column: what is pending on the line, and its Undo. */
+      changeHeader: "Pending",
+      state: { added: "New", changed: "Changed", dropped: "Dropped" },
+      /** Read after a changed cell's value (screen readers; an icon shows it). */
+      cellChanged: "(changed)",
+      undo: "Undo",
+      restore: "Restore",
+      undoLabel: (name: string) => `Undo the changes to column ${name}`,
+      removeLabel: (name: string) => `Remove the new column ${name}`,
+      restoreLabel: (name: string) => `Restore column ${name}`,
+      /** The field of a cell being edited. */
+      editLabel: {
+        name: (column: string) => `Name of column ${column}`,
+        type: (column: string) => `Type of column ${column}`,
+        default: (column: string) => `Default of column ${column}`,
+        comment: (column: string) => `Comment of column ${column}`,
+      },
+      nullableLabel: (column: string) => `NULL allowed in column ${column}`,
+      /** A default set to NULL (an expression shows as typed). */
+      defaultNull: "NULL",
+      rowMenuLabel: (column: string) => `Column ${column}`,
+      cellMenuLabel: (column: string) => `Values for column ${column}`,
+      menu: {
+        newColumn: "New column",
+        dropColumn: "Delete column",
+        restoreColumn: "Restore column",
+        removeColumn: "Remove new column",
+        copyName: "Copy name",
+        types: "Types",
+        noDefault: "No default",
+        null: "NULL",
+        emptyString: "Empty string",
+        currentTimestamp: "CURRENT_TIMESTAMP",
+        /** An entry that is off, with the reason. */
+        off: (label: string, reason: string) => `${label} (${reason})`,
+      },
+      copied: (column: string) => `Copied the name of column ${column}`,
+      copyFailed: "Could not copy to the clipboard",
+      /** Why a cell, or the whole view, cannot be changed now. */
+      reasons: {
+        primaryKeyDrop: "part of the primary key: it cannot be dropped at this step",
+        primaryKeyNull: "part of the primary key: it stays NOT NULL",
+        generated: "a generated column keeps its type and default",
+        generatedMySql: "on MySQL and MariaDB a generated column can only be renamed or dropped at this step",
+        dropped: "dropped: restore it to change it",
+        missing: "no longer in the table: undo its change",
+        committing: "A commit is running: wait for it to end.",
+        confirming: "Answer the confirmation first.",
+        reloading: "Reading the table again after the commit…",
+        loading: "Reading the table…",
+      },
+      /** What the backend would refuse, told in place. */
+      problems: {
+        nameEmpty: "The name is empty.",
+        nameNul: "The name contains a NUL character.",
+        nameEdges: "The name starts or ends with a space.",
+        nameHidden: (codePoint: string) => `The name contains the hidden or control character ${codePoint}.`,
+        nameTooLongBytes: (n: number) => `The name is longer than ${n} bytes.`,
+        nameTooLongChars: (n: number) => `The name is longer than ${n} characters.`,
+        duplicate: (name: string) => `A column named ${name} already exists.`,
+        duplicateChange: (name: string) => `Another new or renamed column is already named ${name}.`,
+        reusesFreed: (name: string) =>
+          `Column ${name} is dropped or renamed in these changes: commit that first, then reuse its name.`,
+        fragment: {
+          type: {
+            empty: "The type is empty.",
+            edges: "The type starts or ends with a space.",
+            hidden: (codePoint: string) => `The type contains the hidden or control character ${codePoint}.`,
+            tooLong: (n: number) => `The type is longer than ${n} characters.`,
+            ascii: "MySQL and MariaDB take only ASCII characters in a type.",
+          },
+          default: {
+            empty: "The default is empty.",
+            edges: "The default starts or ends with a space.",
+            hidden: (codePoint: string) => `The default contains the hidden or control character ${codePoint}.`,
+            tooLong: (n: number) => `The default is longer than ${n} characters.`,
+            ascii: "MySQL and MariaDB take only ASCII characters in a default: quote text in a string.",
+          },
+        },
+        commentNul: "The comment contains a NUL character.",
+        commentTooLong: (n: number) => `The comment is longer than ${n} characters.`,
+        lastColumn: "A table keeps at least one column: this drop is refused.",
+        missing: "This column is no longer in the table: undo its change.",
+      },
+      /** Why the structure is shown read-only while the connection can alter tables. */
+      readOnly: {
+        view: "This is a view: its structure is read-only.",
+        system: "This is a system table: its structure is read-only.",
+      },
+      tableName: "Table name",
+      /** Next to the table name field while a rename is pending (not applied before the commit). */
+      tableRenamed: (from: string) => `Renamed from ${from} when you commit`,
     },
     // Task 15
     indexes: {
@@ -2100,6 +2200,9 @@ export const strings = {
       },
       on: (connection: string) => `Connection ${connection}`,
       statements: (n: number) => (n === 1 ? "The statement that will be sent:" : "The statements that will be sent:"),
+      /** Under a target the backend flags as a process of the server itself, not a client session. */
+      backgroundTarget:
+        "A server process, not a client session: stopping it can disturb replication, vacuuming or scheduled events.",
       /** One target: its id, then who it is as the list showed it when the confirmation opened. */
       target: (id: number, user: string | null, host: string | null, database: string | null) =>
         [`Process ${id}`, [user, host].filter(Boolean).join("@"), database].filter(Boolean).join(" · "),

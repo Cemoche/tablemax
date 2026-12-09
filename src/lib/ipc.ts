@@ -50,11 +50,14 @@ import type {
   SavedQuery,
   KillAction,
   KillOutcome,
+  KillStatement,
+  KillTarget,
   ProcessList,
 } from "./types";
 import type { ResizeDirection } from "./types";
 import type { WindowReady } from "./types";
 import type { AlterOp, StructureOutcome, StructurePreview, TableAction } from "./types";
+import type { ExportRequest, TransferEvent, TransferStart } from "./types";
 
 export const connectionsList = () => invoke<ConnectionConfig[]>("connections_list");
 
@@ -350,6 +353,24 @@ export const sqlCancel = (sessionId: string) => invoke<void>("sql_cancel", { ses
 export const transferCancel = (jobId: string) => invoke<void>("transfer_cancel", { jobId });
 
 /**
+ * Exports rows to a file: the backend checks the request (rejects before any dialog when it
+ * would refuse it), opens the native save dialog itself (no path goes through the webview),
+ * then starts the job. Resolves `null` when the dialog is cancelled, else the started
+ * transfer; its events then arrive on `onEvent` (possibly before the promise resolves:
+ * keep them until the job id is known). `confirmed`: for a SQL result's export only.
+ */
+export const exportStart = (
+  workspaceId: string,
+  request: ExportRequest,
+  onEvent: (e: TransferEvent) => void,
+  confirmed = false,
+) => {
+  const channel = new Channel<TransferEvent>();
+  channel.onmessage = onEvent;
+  return invoke<TransferStart | null>("export_start", { workspaceId, request, confirmed, onEvent: channel });
+};
+
+/**
  * The ER graph of `schema` (null = the engine's default), read on the dedicated SQL session
  * `sessionId` as its batch: `sqlCancel(sessionId)` stops it (rejects with `cancelled`), a
  * batch already running there makes it reject with `invalid`. Catalog reads only.
@@ -585,17 +606,23 @@ export const windowClose = () => invoke<void>("window_close");
 export const processesList = (sessionId: string) =>
   invoke<ProcessList>("processes_list", { sessionId });
 
-/** The exact statements `processesKill` would send, one per id (display only, nothing sent). */
-export const processesKillSql = (sessionId: string, ids: number[], action: KillAction) =>
-  invoke<string[]>("processes_kill_sql", { sessionId, ids, action });
+/**
+ * The exact statements `processesKill` would send, one per target with its id (display only,
+ * nothing sent). Rejects (invalid) for a target the last list of this session did not show.
+ */
+export const processesKillSql = (sessionId: string, targets: KillTarget[], action: KillAction) =>
+  invoke<KillStatement[]>("processes_kill_sql", { sessionId, targets, action });
 
 /**
- * Kills each id, independently (one outcome per id, with its error). Unconfirmed on a
+ * Kills each target, independently (one outcome per target). `approved`: the `sql` of the
+ * statements the confirmation showed for exactly these targets, in order (required with
+ * `confirmed`; other statements reject with invalid, nothing sent). Unconfirmed on a
  * connection whose safe mode asks for it: rejects with confirmationRequired, nothing sent.
  */
 export const processesKill = (
   sessionId: string,
-  ids: number[],
+  targets: KillTarget[],
   action: KillAction,
   confirmed: boolean,
-) => invoke<KillOutcome[]>("processes_kill", { sessionId, ids, action, confirmed });
+  approved: string[] | null,
+) => invoke<KillOutcome[]>("processes_kill", { sessionId, targets, action, confirmed, approved });

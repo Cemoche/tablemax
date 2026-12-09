@@ -12,6 +12,7 @@ import {
   type PaneIndex,
   type Tab,
   type Workspace,
+  canCommitChanges,
   capabilitiesOf,
   paneActiveTabId,
   sqlDialect,
@@ -188,6 +189,8 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
   // document workspace (MongoDB, read only) has nothing to commit: the key does nothing.
   useAction("grid.commit", () => {
     if (!connected || active?.kind !== "table" || capabilitiesOf(workspace).documents) return;
+    // A connection that edits neither rows nor tables (ClickHouse today) commits nothing.
+    if (!canCommitChanges(workspace)) return;
     if (usePendingChanges.getState().editorOpen[active.id]) return;
     void usePendingChanges.getState().commit(active.id, id, active.object);
   });

@@ -3,7 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { expect, test, vi } from "vitest";
 import { strings } from "../../lib/strings";
 import { TIP_ATTR } from "../../lib/tooltip";
-import type { EnvTag, KillAction, ProcessInfo, SafeMode } from "../../lib/types";
+import type { EnvTag, KillAction, KillStatement, ProcessInfo, SafeMode } from "../../lib/types";
 import { expectModalFocus } from "../../test/modalFocus";
 import { KillConfirmDialog } from "./KillConfirmDialog";
 
@@ -11,6 +11,7 @@ const S = strings.processes.kill;
 
 const proc = (id: number, over: Partial<ProcessInfo> = {}): ProcessInfo => ({
   id,
+  started: 1_765_200_000_000_000 + id,
   user: "app",
   host: "10.0.0.5:51000",
   database: "shop",
@@ -21,6 +22,7 @@ const proc = (id: number, over: Partial<ProcessInfo> = {}): ProcessInfo => ({
   transactionSeconds: null,
   query: "SELECT 1",
   idle: false,
+  running: true,
   background: false,
   ...over,
 });
@@ -29,15 +31,17 @@ const proc = (id: number, over: Partial<ProcessInfo> = {}): ProcessInfo => ({
 interface Asked {
   action: KillAction;
   targets: ProcessInfo[];
-  statements: string[];
+  statements: KillStatement[];
 }
 
 const request = (action: KillAction, ...ids: number[]): Asked => ({
   action,
   targets: ids.map((id) => proc(id)),
-  statements: ids.map((id) =>
-    action === "query" ? `SELECT pg_cancel_backend(${id})` : `SELECT pg_terminate_backend(${id})`,
-  ),
+  statements: ids.map((id) => ({
+    id,
+    sql: action === "query" ? `SELECT pg_cancel_backend(${id})` : `SELECT pg_terminate_backend(${id})`,
+    background: false,
+  })),
 });
 
 function setup(req: Asked, env: { envTag?: EnvTag; mode?: SafeMode } = {}) {
@@ -68,6 +72,22 @@ test("shows_statements_and_consequence", () => {
   expect(within(items[0]).getByText("SELECT pg_cancel_backend(11)").tagName).toBe("PRE");
   expect(within(items[1]).getByText("SELECT pg_cancel_backend(15)").tagName).toBe("PRE");
   expect(items[0]).toHaveTextContent(S.target(11, "app", "10.0.0.5:51000", "shop"));
+});
+
+test("each statement goes with its own target, found by id, and a server process is flagged", () => {
+  const req = request("connection", 11, 15);
+  // The backend's order does not decide the pairing: its ids do.
+  req.statements = [
+    { id: 15, sql: "SELECT pg_terminate_backend(15)", background: true },
+    { id: 11, sql: "SELECT pg_terminate_backend(11)", background: false },
+  ];
+  setup(req);
+  const items = within(screen.getByRole("dialog")).getAllByRole("listitem");
+  expect(items[0]).toHaveTextContent(S.target(11, "app", "10.0.0.5:51000", "shop"));
+  expect(within(items[0]).getByText("SELECT pg_terminate_backend(11)")).toBeInTheDocument();
+  expect(within(items[0]).queryByText(S.backgroundTarget)).toBeNull();
+  expect(within(items[1]).getByText("SELECT pg_terminate_backend(15)")).toBeInTheDocument();
+  expect(within(items[1]).getByText(S.backgroundTarget)).toBeInTheDocument();
 });
 
 test("the two actions read differently: title, consequence and the destructive button", () => {
