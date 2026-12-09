@@ -18,15 +18,21 @@ export function noteText(note: DdlNote): string {
       return c.notes.nonTransactional;
     case "notStrictSqlMode":
       return c.notes.notStrictSqlMode;
-    case "indexesAffected": {
-      const names = Array.isArray(note.names) ? note.names.filter((n) => typeof n === "string") : [];
-      const listed = names.slice(0, MAX_NOTE_NAMES).map((n) => shownName(n));
-      if (names.length > listed.length) listed.push(c.notes.moreNames(names.length - listed.length));
-      return c.notes.indexesAffected(listed.join(c.notes.nameSeparator));
-    }
+    case "indexesAffected":
+      return c.notes.indexesAffected(listNames(note.names));
+    case "valuesConverted":
+      return c.notes.valuesConverted(listNames(note.columns));
     default:
       return c.notes.unknown(shownName(String((note as { kind: unknown }).kind)));
   }
+}
+
+/** The names a note carries, as shown: the first `MAX_NOTE_NAMES`, then a count. */
+function listNames(value: unknown): string {
+  const names = Array.isArray(value) ? value.filter((n): n is string => typeof n === "string") : [];
+  const listed = names.slice(0, MAX_NOTE_NAMES).map((n) => shownName(n));
+  if (names.length > listed.length) listed.push(c.notes.moreNames(names.length - listed.length));
+  return listed.join(c.notes.nameSeparator);
 }
 
 /**
