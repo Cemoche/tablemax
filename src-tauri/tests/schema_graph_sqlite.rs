@@ -730,7 +730,7 @@ async fn odd_names() {
     assert_eq!(child.columns[0].name, long_column);
     assert_eq!(g.links.len(), 2);
     let to_long = g.links.iter().find(|l| l.ref_table == long_table).unwrap();
-    assert_eq!(to_long.columns, [long_column.clone()]);
+    assert_eq!(to_long.columns, std::slice::from_ref(&long_column));
     assert_eq!(to_long.ref_columns, v(&["__proto__"]));
     assert_eq!(to_long.name, format!("child\nof_{long_column}_fkey"));
     let to_weird = g.links.iter().find(|l| l.ref_table == "we\"ird").unwrap();
