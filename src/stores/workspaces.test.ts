@@ -1349,15 +1349,18 @@ test("capability mirrors: no diagrams before the connection says so (experimenta
 
 test("sql_server_capabilities_and_dbo_default", async () => {
   // Mirror of `driver::capabilities(SqlServer)` (`capabilities_per_kind` in Rust): PostgreSQL's,
-  // with every capability another plan added switched off.
+  // with every capability another plan added switched off, and no row editing until Task 13.
   expect(sqlCapabilities("sqlServer")).toEqual({
     ...sqlCapabilities("postgres"),
+    gridEditing: false,
     structureEditing: false,
     boards: false,
     users: false,
     processes: false,
   });
-  expect(sqlCapabilities("sqlServer")).toMatchObject({ sqlEditor: true, gridEditing: true, documents: false });
+  expect(sqlCapabilities("sqlServer")).toMatchObject({ sqlEditor: true, gridEditing: false, documents: false });
+  // The other SQL engines keep their row editing.
+  for (const d of ["postgres", "mySql", "sqlite"] as const) expect(sqlCapabilities(d).gridEditing).toBe(true);
   expect(sqlCapabilities("sqlServer").databaseSwitch).toBe(true);
   expect(sqlCapabilities("sqlServer").throughput).toBe(true);
   expect(STRUCTURE_EDITING.sqlServer).toBe(false);

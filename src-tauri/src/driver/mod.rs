@@ -694,9 +694,12 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
         },
         // What PostgreSQL offers, named one by one: a capability another plan adds stays
         // off on SQL Server until that plan's own SQL Server task turns it on here.
+        // Row editing too: Task 13 of the SQL Server plan builds `Session::apply` and turns
+        // `grid_editing` on (here and in `sqlCapabilities`); until then the grid is
+        // read-only on a connected SQL Server.
         DriverKind::SqlServer => Capabilities {
             sql_editor: true,
-            grid_editing: true,
+            grid_editing: false,
             routines: true,
             ddl: true,
             foreign_keys: true,
@@ -1035,8 +1038,9 @@ mod tests {
                 "{kind:?}"
             );
         }
-        // SQL Server offers what PostgreSQL does and nothing else: the flags that are on
-        // are named here, so a capability another plan adds stays off without a line here.
+        // SQL Server offers what PostgreSQL does and nothing else, without row editing until
+        // Task 13 of its plan: the flags that are on are named here, so a capability another
+        // plan adds stays off without a line here.
         let sql_server = serde_json::to_value(capabilities(DriverKind::SqlServer)).unwrap();
         let sql_server = sql_server.as_object().unwrap();
         assert!(sql_server.values().all(serde_json::Value::is_boolean));
@@ -1052,12 +1056,12 @@ mod tests {
                 "databaseSwitch",
                 "ddl",
                 "foreignKeys",
-                "gridEditing",
                 "routines",
                 "sqlEditor",
                 "throughput"
             ]
         );
+        assert!(!capabilities(DriverKind::SqlServer).grid_editing);
         assert!(!structure_editing_ready(DriverKind::SqlServer));
         // ClickHouse: the SQL editor, DDL text and the byte counter, nothing else. Also
         // an allowlist: `diagrams`, `boards`, `users`, `processes`… stay off.

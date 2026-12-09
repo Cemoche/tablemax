@@ -436,6 +436,18 @@ export const STRUCTURE_EDITING: Record<Dialect, boolean> = {
   sqlite: false,
 };
 
+/**
+ * Row editing in the grid per dialect (mirror of `driver::capabilities`): SQL Server's turns on
+ * with Task 13 of its plan (row edits); until then its grid is read-only.
+ */
+const GRID_EDITING: Record<Dialect, boolean> = {
+  postgres: true,
+  mySql: true,
+  sqlite: true,
+  sqlServer: false,
+  clickHouse: false,
+};
+
 /** Dialects whose connection moves to another database of the server (the others use the schema). */
 const SWITCHES_DATABASE: Record<Dialect, boolean> = {
   postgres: true,
@@ -483,7 +495,7 @@ export function sqlCapabilities(dialect: Dialect): Capabilities {
   return {
     keyValue: false,
     sqlEditor: true,
-    gridEditing: true,
+    gridEditing: GRID_EDITING[dialect],
     routines: true,
     ddl: true,
     foreignKeys: true,
