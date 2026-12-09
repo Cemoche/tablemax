@@ -174,6 +174,21 @@ SET @s = N'declare @v int select @v = count(*) from #marks with ([xlock]) ' + @m
 EXEC #probe 'a bracketed table hint is a hint', NULL, @s;
 SET @s = N'declare @v int select @v = count(*) from #marks ([tablockx]) ' + @m;
 EXEC #probe 'a bracketed hint without WITH is a hint', NULL, @s;
+SET @s = N'declare @v int select @v = count(*) from #marks ([no_such_hint]) ' + @m;
+EXEC #probe 'any bracketed name without WITH is accepted', NULL, @s;
+SET @s = N'declare @v int select @v = count(*) from #marks ([tablockx ]) ' + @m;
+EXEC #probe 'a bracketed hint with a space after it is a hint', NULL, @s;
+SET @s = N'declare @v int select @v = count(*) from #marks ([ tablockx]) ' + @m;
+EXEC #probe 'a bracketed hint with a space before it is a hint', NULL, @s;
+SET @s = N'declare @v int select @v = count(*) from #marks ([' + NCHAR(65332) + NCHAR(65313)
+  + NCHAR(65314) + NCHAR(65324) + NCHAR(65327) + NCHAR(65315) + NCHAR(65323) + NCHAR(65336) + N']) ' + @m;
+EXEC #probe 'a bracketed full-width hint is a hint', NULL, @s;
+SET @s = N'declare @v int select @v = count(*) from #marks ([tabloc' + NCHAR(8490) + N'x]) ' + @m;
+EXEC #probe 'a bracketed hint with U+212A for k is a hint', NULL, @s;
+SET @s = N'declare @v int select @v = count(*) from #marks ([t' + NCHAR(224) + N'blockx]) ' + @m;
+EXEC #probe 'a bracketed hint with an accent is a hint', NULL, @s;
+SET @s = N'declare @v int select @v = count(*) from #marks ("tablockx") ' + @m;
+EXEC #probe 'a double-quoted hint without WITH is a hint', NULL, @s;
 SET @s = N'declare @v int select @v = count(*) from #marks with ("xlock") ' + @m;
 EXEC #probe 'a double-quoted table hint is a hint', NULL, @s;
 SET @s = N'declare @v int select @v = count(*) from #marks with (xlock) ' + @m;
