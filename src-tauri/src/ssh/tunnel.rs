@@ -13,7 +13,7 @@
 //!
 //! The host key is checked against `KnownHosts` during the key exchange, before any
 //! secret is sent: unknown keys are only trusted when the user confirmed the exact
-//! fingerprint; a changed or unverifiable key always blocks the connection.
+//! fingerprint; a changed, revoked or unverifiable key always blocks the connection.
 //!
 //! Opening a tunnel (TCP connect, key exchange, authentication) has one deadline,
 //! [`HANDSHAKE_TIMEOUT`]; an opening that is abandoned, at the deadline or because its
@@ -162,6 +162,10 @@ impl TunnelHandler {
                 HostKeyVerdict::Changed { fingerprint } => {
                     Err(AppError::new(ErrorKind::HostKeyChanged, fingerprint).with_host(label()))
                 }
+                HostKeyVerdict::Revoked { reason } => Err(AppError::new(
+                    ErrorKind::Connection,
+                    format!("the SSH host key is revoked: {reason}"),
+                )),
                 HostKeyVerdict::Unverifiable { reason } => Err(AppError::new(
                     ErrorKind::Connection,
                     format!("cannot verify the SSH host key: {reason}"),
