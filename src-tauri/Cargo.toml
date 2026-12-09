@@ -55,6 +55,10 @@ libc = "0.2"
 socket2 = "0.6"
 
 [dev-dependencies]
+# Tauri's mock runtime: the app `menu::install` builds off macOS has no menu (menu.rs tests).
+tauri = { version = "2", features = ["test"] }
+# The accelerator parser Tauri's menus use (already in the tree through tauri, same features).
+muda = { version = "0.20", default-features = false }
 tempfile = "3"
 url = "2"
 rand = "0.10"

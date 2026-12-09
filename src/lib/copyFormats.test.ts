@@ -293,6 +293,39 @@ describe("INSERT quoting per engine (Copy rows as INSERT)", () => {
   });
 });
 
+describe("clickhouse", () => {
+  test("insert_copy_clickhouse", () => {
+    const out = toInsert("clickHouse", { schema: "db", name: "we`ird" }, ["a", "b", "c", "d", "e", "f", "g", "h"], [
+      [
+        T("it's \\ here"),
+        { t: "bigInt", v: "340282366920938463463374607431768211455" },
+        { t: "bytes", v: { len: 2, hexPreview: "0aff" } },
+        N,
+        { t: "temporal", v: "2026-12-08 10:00:00.123" },
+        { t: "decimal", v: "1.10" },
+        { t: "bool", v: true },
+        T("-Infinity"), // what the backend sends for -inf: the server accepts it quoted
+      ],
+      [T("[1,2]"), { t: "bigInt", v: "-5" }, N, N, N, N, { t: "bool", v: false }, T("NaN")],
+    ]);
+    expect(out).toBe(
+      "INSERT INTO `db`.`we\\`ird` (`a`, `b`, `c`, `d`, `e`, `f`, `g`, `h`) VALUES " +
+        "('it\\'s \\\\ here', 340282366920938463463374607431768211455, unhex('0aff'), NULL, " +
+        "'2026-12-08 10:00:00.123', '1.10', TRUE, '-Infinity');\n" +
+        "INSERT INTO `db`.`we\\`ird` (`a`, `b`, `c`, `d`, `e`, `f`, `g`, `h`) VALUES " +
+        "('[1,2]', -5, NULL, NULL, NULL, NULL, FALSE, 'NaN');",
+    );
+  });
+  test("a bigInt that is not digits stays a string; a truncated row is skipped", () => {
+    expect(toInsert("clickHouse", { schema: null, name: "t" }, ["a"], [[{ t: "bigInt", v: "1e5" }]])).toBe(
+      "INSERT INTO `t` (`a`) VALUES ('1e5');",
+    );
+    expect(
+      toInsert("clickHouse", { schema: null, name: "t" }, ["a"], [[{ t: "longText", v: { preview: "x", len: 9 } }]]),
+    ).toContain("row 1 skipped");
+  });
+});
+
 /**
  * One case of `src-tauri/tests/fixtures/transfer/formats.json`, the file the export
  * writers of the backend are tested against too (`formats_match_the_shared_fixture` in
@@ -335,7 +368,8 @@ describe("copy formats and export files (shared fixture)", () => {
   // 4. A NUL character is never written raw (it ends the statement for the sqlite3 shell
   // and the mysql client): it goes between the pieces of the literal, by the engine's own
   // means. PostgreSQL cannot store one: the export refuses the rows.
-  const NUL_IN_SQL: Record<Exclude<Dialect, "postgres">, string> = {
+  // ClickHouse writes NUL as `\0` inside the literal, so no raw NUL ever reaches this table.
+  const NUL_IN_SQL: Record<Exclude<Dialect, "postgres" | "clickHouse">, string> = {
     sqlite: "' || char(0) || '",
     mySql: "' '\\0' '",
     sqlServer: "' + NCHAR(0) + N'",
@@ -364,6 +398,7 @@ describe("copy formats and export files (shared fixture)", () => {
       });
       if (statement.includes("\0")) {
         if (c.dialect === "postgres") return null;
+        if (c.dialect === "clickHouse") throw new Error(`raw NUL in a ClickHouse statement: ${c.name}`);
         statement = statement.split("\0").join(NUL_IN_SQL[c.dialect]);
       }
       expect(statement.startsWith(`${head} (`) && statement.endsWith(");"), c.name).toBe(true);

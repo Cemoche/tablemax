@@ -4,6 +4,7 @@ import type { Text } from "@codemirror/state";
 import { isReservedWord, quoteIdentIfNeeded } from "../../lib/sqlIdent";
 import { strings } from "../../lib/strings";
 import type { Catalog, CatalogTable, Dialect } from "../../lib/types";
+import { ClickHouse } from "./clickhouseDialect";
 import { type Token, identName, isComment, isPunct, tokenize, wordOf } from "./sqlLexer";
 
 export interface CompletionOptions {
@@ -18,7 +19,7 @@ export interface CompletionOptions {
   loadSchema?: (schema: string) => Promise<Catalog | null>;
 }
 
-const LANG: Record<Dialect, SQLDialect> = { postgres: PostgreSQL, mySql: MySQL, sqlite: SQLite, sqlServer: MSSQL };
+const LANG: Record<Dialect, SQLDialect> = { postgres: PostgreSQL, mySql: MySQL, sqlite: SQLite, sqlServer: MSSQL, clickHouse: ClickHouse };
 
 const keywordCache = new Map<Dialect, Completion[]>();
 /** The dialect's keywords, types and builtins as lang-sql knows them, upper-cased. */

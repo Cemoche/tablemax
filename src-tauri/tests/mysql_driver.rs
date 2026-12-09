@@ -4,9 +4,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{mysql_urls, params_from_url, ssl, tls_file, unique_schema};
-use tablemax_lib::driver::mysql::connect_mysql;
+use tablemax_lib::driver::catalog::{CatalogColumn, CatalogTable};
+use tablemax_lib::driver::mysql::{ReadParam, connect_mysql, integer_type, one_database_reads};
 use tablemax_lib::driver::query::{
-    Filter, FilterCombine, FilterOp, Statement, build_filtered_count, build_page, read_count,
+    Filter, FilterCombine, FilterOp, SqlParam, Statement, build_filtered_count, build_page,
+    read_count,
 };
 use tablemax_lib::driver::tls::{SslConfig, SslMode};
 use tablemax_lib::driver::{
@@ -1927,4 +1929,309 @@ async fn mysql_cancel_during_the_second_result_set() {
         admin.close().await.unwrap();
     })
     .await;
+}
+
+// ---- information_schema reads of one database (#523) ----
+
+/// The completion catalog statement before #523: `TABLES LEFT JOIN COLUMNS`. On MariaDB the
+/// database constant did not reach the inner side of the outer join, so the server read
+/// the columns of every database for it. The driver's read must give the same catalog.
+const CATALOG_BEFORE_523: &str = "SELECT CAST(t.TABLE_NAME AS CHAR), CAST(t.TABLE_TYPE AS CHAR), \
+     CAST(c.COLUMN_NAME AS CHAR), CAST(c.COLUMN_TYPE AS CHAR) \
+     FROM information_schema.TABLES t \
+     LEFT JOIN information_schema.COLUMNS c \
+     ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME \
+     AND BINARY c.TABLE_NAME = BINARY t.TABLE_NAME \
+     AND BINARY c.TABLE_SCHEMA = BINARY t.TABLE_SCHEMA \
+     WHERE t.TABLE_SCHEMA = ? AND BINARY t.TABLE_SCHEMA = BINARY ? \
+     AND t.TABLE_TYPE IN ('BASE TABLE', 'VIEW') \
+     ORDER BY BINARY t.TABLE_NAME, c.ORDINAL_POSITION";
+
+/// The foreign key statement of `table_info` before #523: on MariaDB the inner join's
+/// `REFERENTIAL_CONSTRAINTS` side read the keys of every database. Same rows wanted.
+const FOREIGN_KEYS_BEFORE_523: &str = "SELECT CAST(k.CONSTRAINT_NAME AS CHAR), \
+     CAST(k.COLUMN_NAME AS CHAR), \
+     CAST(k.REFERENCED_TABLE_SCHEMA AS CHAR), CAST(k.REFERENCED_TABLE_NAME AS CHAR), \
+     CAST(k.REFERENCED_COLUMN_NAME AS CHAR), CAST(r.UPDATE_RULE AS CHAR), \
+     CAST(r.DELETE_RULE AS CHAR) \
+     FROM information_schema.KEY_COLUMN_USAGE k \
+     JOIN information_schema.REFERENTIAL_CONSTRAINTS r \
+     ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA \
+     AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME AND r.TABLE_NAME = k.TABLE_NAME \
+     WHERE k.TABLE_SCHEMA = ? AND k.TABLE_NAME = ? \
+     AND k.REFERENCED_TABLE_NAME IS NOT NULL \
+     ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION";
+
+fn quoted(ident: &str) -> String {
+    format!("`{}`", ident.replace('`', "``"))
+}
+
+/// The driver's statement named `name` for the server `s`, its parameters bound to `db`
+/// and `table`.
+fn driver_read(s: &dyn Session, name: &str, db: &str, table: &str) -> Statement {
+    let (_, sql, params) = one_database_reads(&s.server_version())
+        .into_iter()
+        .find(|(n, _, _)| *n == name)
+        .unwrap_or_else(|| panic!("no read named {name}"));
+    Statement {
+        sql,
+        params: params
+            .into_iter()
+            .map(|p| match p {
+                ReadParam::Database => SqlParam::Text(db.to_string()),
+                ReadParam::Table => SqlParam::Text(table.to_string()),
+            })
+            .collect(),
+    }
+}
+
+fn text_or_null(v: &CellValue) -> Option<String> {
+    match v {
+        CellValue::Text(s) => Some(s.clone()),
+        CellValue::Null => None,
+        other => panic!("unexpected cell {other:?}"),
+    }
+}
+
+/// The reference statement's rows, grouped as the driver groups its own: a table per
+/// name, its columns in order with their types as the driver shows them, a table without
+/// columns kept (one row with NULLs).
+fn catalog_of(rs: &ResultSet) -> Vec<CatalogTable> {
+    let mut out: Vec<CatalogTable> = Vec::new();
+    for row in &rs.rows {
+        let name = text_or_null(&row[0]).expect("table name");
+        let kind = if text_or_null(&row[1]).as_deref() == Some("VIEW") {
+            ObjectKind::View
+        } else {
+            ObjectKind::Table
+        };
+        if out.last().is_none_or(|t| t.name != name) {
+            out.push(CatalogTable {
+                name,
+                kind,
+                columns: Vec::new(),
+            });
+        }
+        if let Some(column) = text_or_null(&row[2]) {
+            out.last_mut().unwrap().columns.push(CatalogColumn {
+                name: column,
+                type_name: integer_type(&text_or_null(&row[3]).unwrap_or_default()),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+#[tokio::test]
+async fn mysql_catalog_matches_the_outer_join_it_replaced() {
+    for (url, kind) in targets() {
+        let (s, g) = open(&url, kind).await;
+        let n = &g.name;
+        s.execute(&format!("USE {}", quoted(n))).await.unwrap();
+        let mut ddl = vec![
+            "CREATE TABLE plain (id INT PRIMARY KEY, zeta TEXT, alpha INT)".to_string(),
+            "CREATE TABLE gen (a INT, b INT AS (a * 2) VIRTUAL, c INT AS (a + 1) STORED)".into(),
+            // Names that differ only by case are two tables here (lower_case_table_names 0).
+            "CREATE TABLE `Mixed` (id INT)".into(),
+            "CREATE TABLE `mixed` (id INT, x INT)".into(),
+            "CREATE TABLE `we``ird` (`a.b` INT, `Mixed Case` INT, `col``q` INT)".into(),
+            "CREATE TABLE `a.b` (`dot.col` INT)".into(),
+            "CREATE TABLE `line\nbreak` (`col\nnl` INT, `ünï çödé` INT)".into(),
+            // Four-byte UTF-8 in a column type (identifiers are three-byte on MariaDB).
+            "CREATE TABLE four (id INT, e ENUM('\u{1F600}', '\u{1D518}', 'x''y') \
+             CHARACTER SET utf8mb4)"
+                .into(),
+            "CREATE VIEW v AS SELECT id, zeta FROM plain".into(),
+            // A view whose base table is gone has no columns: the reason the read keeps
+            // objects without columns.
+            "CREATE TABLE gone (id INT, x INT)".into(),
+            "CREATE VIEW broken AS SELECT id, x FROM gone".into(),
+            "DROP TABLE gone".into(),
+            // MariaDB lists a session's temporary tables in `TABLES` (type `TEMPORARY`),
+            // one of them under the name of a base table here; MySQL does not list them.
+            "CREATE TEMPORARY TABLE tmp_only (q INT)".into(),
+            "CREATE TEMPORARY TABLE mixed (z INT)".into(),
+        ];
+        if kind == DriverKind::MariaDb {
+            // Neither a table nor a view for the catalog; their columns go nowhere.
+            ddl.push("CREATE SEQUENCE seq".into());
+            ddl.push("CREATE TABLE hist (id INT, h INT) WITH SYSTEM VERSIONING".into());
+        } else {
+            // MySQL 8.4 takes a four-byte character in a table name (and stores it as `?`).
+            ddl.push("CREATE TABLE `emoji \u{1F600}` (id INT)".into());
+        }
+        for sql in &ddl {
+            s.execute(sql)
+                .await
+                .unwrap_or_else(|e| panic!("{kind:?} {sql}: {e:?}"));
+        }
+        let before = s
+            .query_full(&Statement {
+                sql: CATALOG_BEFORE_523.into(),
+                params: vec![SqlParam::Text(n.clone()), SqlParam::Text(n.clone())],
+            })
+            .await
+            .unwrap();
+        let want = catalog_of(&before);
+        let got = s.catalog(Some(n)).await.unwrap();
+        assert_eq!(got.schema.as_deref(), Some(n.as_str()), "{kind:?}");
+        assert_eq!(got.tables, want, "{kind:?}");
+        assert_eq!(s.catalog(None).await.unwrap(), got, "{kind:?}");
+
+        // The comparison covers the cases it is meant to.
+        let table = |name: &str| {
+            got.tables
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("{kind:?}: {name} missing in {:?}", got.tables))
+        };
+        let names = |t: &CatalogTable| t.columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(table("plain")), ["id", "zeta", "alpha"], "{kind:?}");
+        assert_eq!(names(table("gen")), ["a", "b", "c"], "{kind:?}");
+        assert_eq!(names(table("mixed")), ["id", "x"], "{kind:?}");
+        assert_eq!(names(table("Mixed")), ["id"], "{kind:?}");
+        assert_eq!(names(table("line\nbreak")), ["col\nnl", "ünï çödé"], "{kind:?}");
+        assert_eq!(names(table("we`ird")), ["a.b", "Mixed Case", "col`q"], "{kind:?}");
+        assert!(table("four").columns[1].type_name.starts_with("enum("), "{kind:?}");
+        assert_eq!(table("v").kind, ObjectKind::View, "{kind:?}");
+        assert_eq!(table("broken").kind, ObjectKind::View, "{kind:?}");
+        assert!(table("broken").columns.is_empty(), "{kind:?}");
+        for absent in ["seq", "hist", "tmp_only"] {
+            assert!(got.tables.iter().all(|t| t.name != absent), "{kind:?} {absent}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn mysql_foreign_keys_match_the_join_they_replaced() {
+    for (url, kind) in targets() {
+        // Another database with a key of the same name on a table of the same name: a read
+        // that looked beyond `n` would pick it up. Declared first, so that `n`, whose table
+        // `r` references this one, is dropped before it.
+        let other = TestDb {
+            params: params_from_url(&url, kind),
+            name: unique_schema(),
+        };
+        let (s, g) = open(&url, kind).await;
+        let n = &g.name;
+        let o = &other.name;
+        s.execute(&format!("CREATE DATABASE {}", quoted(o)))
+            .await
+            .unwrap();
+        let ddl = [
+            format!("CREATE TABLE {}.t2 (id INT PRIMARY KEY)", quoted(o)),
+            format!(
+                "CREATE TABLE {}.c (id INT PRIMARY KEY, x INT, \
+                 CONSTRAINT aa FOREIGN KEY (x) REFERENCES t2 (id))",
+                quoted(o)
+            ),
+            format!("USE {}", quoted(n)),
+            "CREATE TABLE p (id INT, k INT, PRIMARY KEY (id, k))".into(),
+            "CREATE TABLE q (id INT PRIMARY KEY)".into(),
+            "CREATE TABLE c (id INT PRIMARY KEY, p1 INT, p2 INT, q1 INT, s INT, \
+             CONSTRAINT zz FOREIGN KEY (p1, p2) REFERENCES p (id, k) ON DELETE CASCADE, \
+             CONSTRAINT aa FOREIGN KEY (q1) REFERENCES q (id) ON UPDATE SET NULL, \
+             CONSTRAINT `self` FOREIGN KEY (s) REFERENCES c (id))"
+                .into(),
+            format!(
+                "CREATE TABLE r (id INT PRIMARY KEY, y INT, \
+                 CONSTRAINT r_other FOREIGN KEY (y) REFERENCES {}.t2 (id))",
+                quoted(o)
+            ),
+            "CREATE TABLE `o``dd.x\ny` (id INT PRIMARY KEY, `p.1` INT, \
+             CONSTRAINT `k``e.y` FOREIGN KEY (`p.1`) REFERENCES q (id) ON DELETE SET NULL)"
+                .into(),
+        ];
+        for sql in &ddl {
+            s.execute(sql)
+                .await
+                .unwrap_or_else(|e| panic!("{kind:?} {sql}: {e:?}"));
+        }
+        for table in ["c", "r", "o`dd.x\ny", "p", "no_such_table"] {
+            let before = s
+                .query_full(&Statement {
+                    sql: FOREIGN_KEYS_BEFORE_523.into(),
+                    params: vec![SqlParam::Text(n.clone()), SqlParam::Text(table.into())],
+                })
+                .await
+                .unwrap();
+            let now = s
+                .query_full(&driver_read(&*s, "foreign keys", n, table))
+                .await
+                .unwrap();
+            assert_eq!(now.rows, before.rows, "{kind:?} {table}");
+            let expected = match table {
+                "c" => 4,
+                "r" | "o`dd.x\ny" => 1,
+                _ => 0,
+            };
+            assert_eq!(now.rows.len(), expected, "{kind:?} {table}: {:?}", now.rows);
+        }
+    }
+}
+
+/// The plan guard of #523: MariaDB's `EXPLAIN` says how many databases it reads for each
+/// `information_schema` view ("Scanned 0 databases" for one table, "Scanned 1 database",
+/// "Scanned all databases"). None of the driver's one-database reads may read them all.
+/// MySQL 8 reads its data dictionary through indexes and says nothing of the kind: there
+/// the statements are only checked to run with their parameters.
+#[tokio::test]
+async fn mysql_one_database_reads_scan_that_database_only() {
+    for (url, kind) in targets() {
+        let (s, g) = open(&url, kind).await;
+        let n = &g.name;
+        s.execute(&format!("USE {}", quoted(n))).await.unwrap();
+        s.execute("CREATE TABLE p (id INT PRIMARY KEY)").await.unwrap();
+        s.execute(
+            "CREATE TABLE c (id INT PRIMARY KEY, p_id INT, j LONGTEXT CHECK (json_valid(j)), \
+             CONSTRAINT c_p FOREIGN KEY (p_id) REFERENCES p (id))",
+        )
+        .await
+        .unwrap();
+        let mariadb = kind == DriverKind::MariaDb;
+        let reads = one_database_reads(&s.server_version());
+        assert!(reads.len() >= 8, "{kind:?}");
+        for (name, sql, _) in &reads {
+            let read = driver_read(&*s, name, n, "c");
+            let plan = s
+                .query(&Statement {
+                    sql: format!("EXPLAIN {}", read.sql),
+                    params: read.params,
+                })
+                .await
+                .unwrap_or_else(|e| panic!("{kind:?} {name}: {e:?}"));
+            assert!(!plan.rows.is_empty(), "{kind:?} {name}");
+            if !mariadb {
+                continue;
+            }
+            let notes: Vec<String> = plan
+                .rows
+                .iter()
+                .filter_map(|row| match row.last() {
+                    Some(CellValue::Text(extra)) => Some(extra.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                notes.iter().all(|e| !e.contains("Scanned all databases")),
+                "{name}: {notes:?}"
+            );
+            // Each view says how far it looks, so the check above is not empty; `ROUTINES`
+            // is read from `mysql.proc` and says nothing.
+            let views = sql.matches("information_schema.").count()
+                - sql.matches("information_schema.ROUTINES").count();
+            let scoped = notes
+                .iter()
+                .filter(|e| e.contains("Scanned 0 databases") || e.contains("Scanned 1 database"))
+                .count();
+            assert_eq!(scoped, views, "{name}: {notes:?}");
+        }
+        if !mariadb {
+            eprintln!(
+                "{kind:?}: no database scan reported in EXPLAIN (data dictionary): \
+                 plans not checked, statements run"
+            );
+        }
+    }
 }
