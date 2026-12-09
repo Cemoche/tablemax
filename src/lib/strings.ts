@@ -2,6 +2,29 @@
 const truncatedNote = (rows: number, truncated: boolean) =>
   truncated ? ` (truncated to first ${rows.toLocaleString("en-US")})` : "";
 
+/** Longest table name a question prints; the rest is cut (a name is data, of any length). */
+const NAME_MAX = 60;
+/** Direction controls, which a name must not smuggle into a sentence (they reorder what follows). */
+const BIDI_CONTROLS = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+
+/**
+ * A table name (data) as a question prints it: direction controls removed, cut to NAME_MAX
+ * characters, and isolated (FSI...PDI) when it holds non-ASCII text so that right-to-left letters
+ * cannot reorder the sentence around them. Plain ASCII names are printed as they are.
+ */
+export function questionName(name: string): string {
+  const clean = [...name.slice(0, NAME_MAX * 4).replace(BIDI_CONTROLS, "")];
+  const text = clean.length > NAME_MAX ? `${clean.slice(0, NAME_MAX - 1).join("")}…` : clean.join("");
+  return /[^\x20-\x7e]/.test(text) ? `\u2068${text}\u2069` : text;
+}
+
+/** The first tables of a close question, then how many more (names are data: no markup). */
+function windowCloseTables(tables: readonly string[]): string {
+  const shown = [...new Set(tables)];
+  const head = shown.slice(0, 3).map(questionName).join(", ");
+  return shown.length > 3 ? `${head} and ${shown.length - 3} more` : head;
+}
+
 export const strings = {
   appName: "TableMax",
   tagline: "A free, fast database client",
@@ -744,7 +767,7 @@ export const strings = {
     discardTitle: "Discard pending changes?",
     /** `table` names the tab's table (split view: two tables may have pending changes). */
     discardConfirm: (n: number, table?: string | null) =>
-      `Discard ${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"}${table ? ` to ${table}` : ""}?`,
+      `Discard ${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"}${table ? ` to ${questionName(table)}` : ""}?`,
     discardConfirmWorkspace: (n: number, tabs: number) =>
       `Discard ${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"} in ${tabs} ${tabs === 1 ? "tab" : "tabs"}?`,
     discardOk: "Discard",
@@ -905,6 +928,86 @@ export const strings = {
       useLike: "use LIKE",
       /** Added to each reading's long text. */
       applyNote: "This is how Apply All reads it; the row's own Apply always joins with AND.",
+    },
+  },
+  /** A Redis key's tab (plan redis-01, Task 9): its header, the string viewer, the key delete. */
+  keyTab: {
+    loading: "Loading key…",
+    notFound: "Key not found",
+    notFoundHint: "It may have expired or been deleted. Refresh to look again.",
+    loadFailed: (message: string) => `Could not load the key: ${message}`,
+    refresh: "Refresh",
+    refreshing: "Refreshing…",
+    noViewer: "No viewer for this type yet",
+    header: {
+      label: "Key details",
+      copyName: "Copy key name",
+      copied: "Copied",
+      copyFailed: "Could not copy to the clipboard",
+      type: "Type",
+      ttl: "TTL",
+      noExpiry: "No expiry",
+      expired: "Expired",
+      /** A time to live, largest unit first: "2d 03h 04m 05s", "4m 05s", "5s". */
+      duration: (days: number, hours: number, minutes: number, seconds: number) => {
+        const two = (n: number) => String(n).padStart(2, "0");
+        if (days > 0) return `${days.toLocaleString("en-US")}d ${two(hours)}h ${two(minutes)}m ${two(seconds)}s`;
+        if (hours > 0) return `${hours}h ${two(minutes)}m ${two(seconds)}s`;
+        if (minutes > 0) return `${minutes}m ${two(seconds)}s`;
+        return `${seconds}s`;
+      },
+      size: "Size",
+      elements: (n: number) => `${n.toLocaleString("en-US")} ${n === 1 ? "element" : "elements"}`,
+      encoding: "Encoding",
+      memory: "Memory",
+      delete: "Delete…",
+      deleteHint: "Delete this key",
+    },
+    /** Sizes in bytes: "512 B", "1.5 KiB", "16 MiB". */
+    bytes: (n: number) => {
+      const units = ["KiB", "MiB", "GiB", "TiB"];
+      if (n < 1024) return `${n.toLocaleString("en-US")} B`;
+      let v = n / 1024;
+      let u = 0;
+      while (v >= 1024 && u < units.length - 1) {
+        v /= 1024;
+        u++;
+      }
+      return `${v.toLocaleString("en-US", { maximumFractionDigits: 1 })} ${units[u]}`;
+    },
+    viewer: {
+      formats: "Value format",
+      format: { text: "Text", json: "JSON", hex: "Hex" },
+      value: "Value",
+      loading: "Loading value…",
+      loadFailed: (message: string) => `Could not load the value: ${message}`,
+      undecodable: "The value could not be decoded",
+      retry: "Retry",
+      empty: "Empty string",
+      partial: (shown: string, total: string) => `First ${shown} of ${total}`,
+      loadWhole: "Load whole value",
+      loadingWhole: "Loading the whole value…",
+      tooLarge: (max: string) => `Values over ${max} are not loaded whole.`,
+      hexPartial: (shown: string) => `The hex view shows the first ${shown}.`,
+      notUtf8: "Not valid UTF-8: the bytes that are not text are written \\xHH.",
+      notJson: "Not a JSON object or array: shown as text.",
+      jsonTooLarge: (max: string) => `JSON is read and indented up to ${max} only: shown as text.`,
+    },
+    delete: {
+      title: "Delete this key?",
+      /** `tag`: the environment tag in capitals; `db`: the logical database ("db3"). */
+      target: (connection: string, tag: string, db: string) => `Connection ${connection} · ${tag} · database ${db}`,
+      key: "Key",
+      command: "Command that will run",
+      /** The Redis command, as typed in redis-cli (not translated). */
+      unlink: (key: string) => `UNLINK ${key}`,
+      nameCut: (chars: number) =>
+        `The key name is ${chars.toLocaleString("en-US")} characters long: only its start is shown. The whole key is deleted.`,
+      irreversible: "The key and its value are removed. This cannot be undone.",
+      confirm: "Delete Key",
+      cancel: "Cancel",
+      running: "Deleting the key…",
+      failed: (message: string) => `Could not delete the key: ${message}`,
     },
   },
   structure: {
@@ -1146,16 +1249,34 @@ export const strings = {
     // #37: the restored workspace's connection was deleted since.
     connectionDeleted: "Its connection was deleted: this workspace cannot reconnect.",
     closeWorkspace: "Close workspace",
-    // #37: quitting with pending grid changes (they are not kept in the session).
-    quitTitle: "Quit with pending changes?",
-    quitMessage: (n: number, tabs: number) =>
-      `${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"} in ${tabs} ${tabs === 1 ? "tab" : "tabs"} ${n === 1 ? "is" : "are"} not committed. Quitting discards ${n === 1 ? "it" : "them"}.`,
-    quitOk: "Discard and quit",
-    quitCancel: "Cancel",
-    // A commit of some of them is running, or lost its connection: they may be written.
-    quitMessageUnsure: (n: number, tabs: number) =>
-      `${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"} in ${tabs} ${tabs === 1 ? "tab" : "tabs"}: a commit is still running or its outcome is unknown, so quitting now may leave it applied or rolled back.`,
-    quitOkUnsure: "Quit anyway",
+    // Closing a window (or quitting) with pending changes, a running query or a transfer in flight.
+    windowClose: {
+      closeTitle: "Close this window?",
+      quitTitle: "Quit TableMax?",
+      closeOk: "Discard and Close",
+      quitOk: "Discard and Quit",
+      /** A commit of some of the changes runs or lost its connection: they may be written. */
+      closeOkUnsure: "Close anyway",
+      quitOkUnsure: "Quit anyway",
+      cancel: "Cancel",
+      /** What would be lost, one sentence each; the dialog joins those that apply. */
+      changes: (n: number, tabs: number, tables: readonly string[]) => {
+        const where = tables.length > 0 ? ` (${windowCloseTables(tables)})` : "";
+        return `${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"} in ${tabs} ${tabs === 1 ? "tab" : "tabs"}${where} ${n === 1 ? "is" : "are"} not committed and will be discarded.`;
+      },
+      changesUnsure: (n: number, tabs: number, tables: readonly string[]) => {
+        const where = tables.length > 0 ? ` (${windowCloseTables(tables)})` : "";
+        return n > 0
+          ? `${n.toLocaleString("en-US")} pending ${n === 1 ? "change" : "changes"} in ${tabs} ${tabs === 1 ? "tab" : "tabs"}${where}: a commit is still running or its outcome is unknown, so closing now may leave it applied or rolled back.`
+          : `A commit is still running or its outcome is unknown${where}, so closing now may leave it applied or rolled back.`;
+      },
+      queries: (n: number) => `${n.toLocaleString("en-US")} ${n === 1 ? "query is" : "queries are"} still running and will be cancelled.`,
+      transfers: (n: number) =>
+        `${n.toLocaleString("en-US")} ${n === 1 ? "import or export is" : "imports or exports are"} still in progress and will be cancelled.`,
+      /** The pending state could not be read: nothing is known about what would be lost. */
+      unchecked: "TableMax could not check what is pending in this window: closing may lose changes or interrupt work.",
+      saveFailed: "The session could not be saved: this window's tabs may not come back at the next start.",
+    },
     // Plan 4 review fixes: the restored database could not be selected again.
     databaseFallback: (wanted: string, actual: string | null) =>
       `Database ${wanted} is unavailable: connected to ${actual ?? "the default database"} instead, and its table tabs were closed.`,

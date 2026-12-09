@@ -412,6 +412,31 @@ test("without the redis flag a Redis workspace shows nothing of the console: no 
   expect(screen.getByTestId("console")).toBeInTheDocument();
 });
 
+test("key_value_table_tab_renders_key_tab: the table tab of a key-value workspace is the key's tab, before any dialect; no other workspace shows it", async () => {
+  const key = { schema: "db3", name: "user:1" };
+  const tab = { id: "k1", kind: "table" as const, object: key, title: "user:1", preview: false };
+  const open = { tabs: [tab], activeTabId: "k1", mru: ["k1"] };
+  vi.mocked(ipc.keyInfo).mockResolvedValue({ key: "user:1", kind: "hash", ttlMs: null, length: 2, encoding: null, memoryBytes: null });
+  const keyHeader = () => screen.queryByRole("region", { name: strings.keyTab.header.label });
+  // A SQL workspace, connected (its capabilities) or restored (its dialect): the table tab as
+  // before. Without a Redis connection, which only the `redis` flag allows, nothing of the key
+  // tab is rendered and none of its commands is called.
+  for (const over of [{}, { capabilities: sqlCapabilities("postgres") }, { dialect: "sqlite" as const, kind: "sqlite" as const }]) {
+    renderLive({ ...over, ...open });
+    expect(screen.getByRole("tabpanel", { name: "user:1" })).toBeEmptyDOMElement();
+  }
+  expect(ipc.keyInfo).not.toHaveBeenCalled();
+  // Key-value as the connection reports it, even with a dialect left on the workspace.
+  renderLive({ dialect: "postgres", capabilities: keyValueCapabilities, ...open });
+  await waitFor(() => expect(keyHeader()).toBeInTheDocument());
+  expect(ipc.keyInfo).toHaveBeenCalledTimes(1);
+  expect(ipc.keyInfo).toHaveBeenCalledWith("w1", key);
+  // And a Redis workspace known by its driver only (restored, then connected).
+  renderLive({ dialect: null, kind: "redis", ...open });
+  await waitFor(() => expect(keyHeader()).toBeInTheDocument());
+  expect(ipc.keyInfo).toHaveBeenCalledTimes(2);
+});
+
 // ---- Process list entry points (process list plan, Task 5) ----
 
 /** A connection that lists its server's processes, and the same one without it. */
