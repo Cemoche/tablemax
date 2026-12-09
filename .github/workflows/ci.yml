@@ -62,6 +62,8 @@ jobs:
       TABLEMAX_TEST_MONGO_PORT: "27117"
       TABLEMAX_TEST_CLICKHOUSE_PORT: "18123"
       TABLEMAX_TEST_CLICKHOUSE_TLS_PORT: "18443"
+      TABLEMAX_TEST_REDIS_PORT: "63791"
+      TABLEMAX_TEST_REDIS_TLS_PORT: "63792"
     steps:
       - uses: actions/checkout@v7
       - name: System packages (Tauri, test tools)
