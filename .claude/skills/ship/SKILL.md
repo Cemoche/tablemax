@@ -1,6 +1,6 @@
 ---
 name: ship
-description: Ship the current TableMax issue branch — re-run the checks, push the branch, open or update the pull request to main with "Closes #<n>", set status:review and link the PR on the issue. Never merges. Use when the user says ship, open the PR, or send for review.
+description: 'Ship the current TableMax issue branch — re-run the checks, push the branch, open or update the pull request to main with "Closes #<n>", set status:review and link the PR on the issue. Never merges. Use when the user says ship, open the PR, or send for review.'
 argument-hint: "[--draft]"
 disable-model-invocation: true
 ---

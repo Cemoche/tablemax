@@ -42,13 +42,13 @@
       "Bash(gh issue list*)",
       "Bash(gh issue view*)",
       "Bash(gh issue status*)",
-      "Bash(gh issue comment *)",
+      "Bash(gh issue comment * --body-file - <<*)",
       "Bash(gh pr list*)",
       "Bash(gh pr view*)",
       "Bash(gh pr status*)",
       "Bash(gh pr diff*)",
       "Bash(gh pr checks*)",
-      "Bash(gh pr comment *)",
+      "Bash(gh pr comment * --body-file - <<*)",
       "Bash(gh label list*)",
       "Bash(gh project view*)",
       "Bash(gh project field-list*)",
@@ -73,7 +73,7 @@
       "Bash(git fetch origin main)",
       "Bash(git rev-parse *)",
       "Bash(git add *)",
-      "Bash(git commit *)",
+      "Bash(git commit -m *)",
       "Bash(git worktree list*)",
       "Bash(git worktree add *)"
     ],
@@ -112,7 +112,17 @@
       "Bash(git -c *)",
       "Bash(git * --ou*)",
       "Read(./.env)",
-      "Read(./.env.*)"
+      "Read(./.env.*)",
+      "Bash(gh issue comment *-R * --body-file*)",
+      "Bash(gh issue comment *--repo* --body-file*)",
+      "Bash(gh pr comment *-R * --body-file*)",
+      "Bash(gh pr comment *--repo* --body-file*)",
+      "Bash(git diff*--no-index*)",
+      "Bash(git commit -F *)",
+      "Bash(git commit *--file*)",
+      "Bash(git commit *--template*)",
+      "Bash(git commit *--reuse-message*)",
+      "Bash(git commit *--reedit-message*)"
     ]
   },
   "hooks": {

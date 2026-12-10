@@ -11,9 +11,21 @@ src-tauri/gen/schemas/
 .env
 .test-secrets/
 
-# Claude Code: per-session worktrees and personal settings
-.claude/worktrees/
-.claude/settings.local.json
+# Claude Code: in .claude/, only the shared workflow kit named below is tracked.
+# Everything else there (personal settings, worktrees, backups, other agents or skills)
+# stays local. To share a new piece, add its line here.
+.claude/*
+!.claude/settings.json
+!.claude/hooks/
+!.claude/skills/
+.claude/skills/*
+!.claude/skills/issue-comment/
+!.claude/skills/new-issue/
+!.claude/skills/pick-issue/
+!.claude/skills/plan-to-issues/
+!.claude/skills/release/
+!.claude/skills/ship/
+!.claude/skills/work-issue/
 CLAUDE.local.md
 
 # Secret-shaped files: never committed (CONTRIBUTING.md, "Secrets"). A fake fixture that must

@@ -32,6 +32,7 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
   server and user settings).
 - `docker-compose.test.yml` — test databases and sshd.
 - `.claude/` — shared Claude Code config: `settings.json`, `hooks/`, `skills/` (the workflow below).
+  Nothing else in `.claude/` is tracked: `.gitignore` names the shared files one by one.
 - `.github/` — issue forms, PR template, CI (`workflows/ci.yml`), Linux and Windows release (`workflows/release.yml`).
 
 ## Commands
