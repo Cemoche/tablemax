@@ -362,6 +362,9 @@ impl Fx {
         self.scalar(&sql).await != "0"
     }
 
+    /// Polls [`Self::busy`] every 250 ms: InnoDB refreshes what `INNODB_TRX` shows only
+    /// when it was not read for 100 ms, so reading it more often shows the same old state
+    /// forever.
     async fn until_busy(&self, id: &str, lock: bool) {
         let deadline = tokio::time::Instant::now() + WAIT;
         while !self.busy(id, lock).await {
@@ -370,7 +373,7 @@ impl Fx {
                 "{:?}: session {id} never got busy (lock: {lock})",
                 self.kind
             );
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 
