@@ -103,6 +103,9 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `readonly::run` with a backstop that cancels and never drops it; answers at once when
   the session is taken away; time limits → `Query` `WIDGET_TIMED_OUT`, read-only refusals
   of the database → `Invalid`; bounded messages, capped cells; no history).
+  Users reads (`users_list`, `user_detail`) on the browse connection, refused by engine
+  before it is used, seen by `driver::accounts` through `AccountReads` (only the statements
+  of its `ALL_SQL`), stopped by `users_cancel` with each statement's own cancel.
 - `store.rs` — `ConnectionStore`: local SQLite `app.db` (connections without secrets).
   Migrations are appended to `MIGRATIONS` (never edited or reordered) and stay additive;
   a `user_version` higher than the build knows is left alone.
@@ -196,8 +199,8 @@ pinned to an exact version in `Cargo.toml` because of that guard.
   the drivers for backend decisions and never serialized. Kinds (`ErrorKind`):
   `Connection`, `Auth`, `Query`, `Cancelled`, `ConnectionLost`, `NotFound`, `Secret`,
   `Io`, `Invalid`, `HostKeyUnknown`, `HostKeyChanged`, `OpenInOtherWindow`,
-  `ConfirmationRequired`. Pick the kind the frontend should branch on; a
-  new kind also goes into `ErrorKind` in `src/lib/types.ts`.
+  `ConfirmationRequired`, `CertificateUntrusted`, `TlsUnavailable`. Pick the kind the
+  frontend should branch on; a new kind also goes into `ErrorKind` in `src/lib/types.ts`.
 - `ConfirmationRequired`: `execute_batch` refuses an unconfirmed batch on a protected
   connection before anything of it runs (message: the indices to confirm). Grid commits
   (`changes_apply`) go through the same guard, every change counting as a write, before
@@ -265,6 +268,11 @@ What these rules do not cover (say it again in a PR that touches them):
 - rustls with the `ring` provider only (`install_crypto_provider` in `driver/tls.rs`),
   never `aws-lc`: new TLS-related crates use `default-features = false` + their `ring`
   feature. Check with `grep -c aws-lc src-tauri/Cargo.lock` (must print 0).
+- A refused server certificate is `CertificateUntrusted` and a server without TLS (under a
+  mode that requires it) `TlsUnavailable`, each with a fixed text (`driver/tls.rs`:
+  `certificate_error` reads the typed rustls / webpki cause through the driver's error
+  chain; never the library's text, a host name or the certificate). A driver that connects
+  through TLS maps both; `tests/tls_errors.rs` checks them against throwaway servers.
 
 ## Tests
 

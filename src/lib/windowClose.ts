@@ -10,16 +10,22 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 
 const FLUSH_EVENT = "session-flush-requested";
 
-/** What a close request says (the event's payload). `quitting`: the whole app is quitting. */
+/** What a close request says (the event's payload, `close_gate::FlushPayload` in Rust). */
 export interface FlushRequest {
+  /** The whole app is quitting, not only this window. */
   quitting: boolean;
+  /**
+   * The quit is a log out, restart or shut down of the system (macOS). If the page asks, that
+   * log out is cancelled and does not resume by itself: the question says so (#585).
+   */
+  systemRequest: boolean;
 }
 
 /** The request of a payload; a missing or malformed one is a plain window close. */
 export function flushRequestFrom(payload: unknown): FlushRequest {
-  const quitting =
-    typeof payload === "object" && payload !== null && (payload as { quitting?: unknown }).quitting === true;
-  return { quitting };
+  const fields = typeof payload === "object" && payload !== null ? (payload as Record<string, unknown>) : {};
+  const quitting = fields.quitting === true;
+  return { quitting, systemRequest: quitting && fields.systemRequest === true };
 }
 
 /** Calls `handler` on each close request of this window; resolves to the unlisten function. */

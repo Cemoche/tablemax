@@ -61,8 +61,12 @@ import type { ResizeDirection } from "./types";
 import type { WindowReady } from "./types";
 import type { AlterOp, StructureOutcome, StructurePreview, TableAction } from "./types";
 import type { ExportRequest, TransferEvent, TransferStart } from "./types";
+import type { RepairNotice } from "./types";
 
 export const connectionsList = () => invoke<ConnectionConfig[]>("connections_list");
+
+/** The notice of the start-up repair of saved connections (#483): due once, to the first window that asks. */
+export const connectionsRepairNotice = () => invoke<RepairNotice>("connections_repair_notice");
 
 export const connectionSave = (
   config: ConnectionConfig,
@@ -546,6 +550,13 @@ export const usersList = (workspaceId: string) => invoke<AccountList>("users_lis
 /** Attributes, role memberships and privileges of one account; `notFound` when it is gone. */
 export const userDetail = (workspaceId: string, account: AccountRef) =>
   invoke<AccountDetail>("user_detail", { workspaceId, account });
+
+/**
+ * Stops the workspace's `usersList` / `userDetail` in flight: they reject with `cancelled`.
+ * Only their own statement is interrupted, never a page, count or commit of the connection.
+ * Resolves when none runs; rejects with `notFound` once the workspace is closed.
+ */
+export const usersCancel = (workspaceId: string) => invoke<void>("users_cancel", { workspaceId });
 
 // ---- Key-value connections (Redis): keys, values, console ----
 // A key is an ObjectRef { schema: "db<n>", name: <escaped key> } (see types.ts). The

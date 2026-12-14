@@ -37,7 +37,14 @@ export type ErrorKind =
    * Safe mode: nothing of the batch ran; message = the indices of the statements to
    * confirm, comma-separated ("1", "0,2"). Re-run it with `confirmed`.
    */
-  | "confirmationRequired";
+  | "confirmationRequired"
+  /**
+   * The server's TLS certificate failed verification; message = a fixed text per cause
+   * (`CERT_*` in src-tauri/src/driver/tls.rs), never a host name (#588).
+   */
+  | "certificateUntrusted"
+  /** The SSL mode asks for TLS and the server offers none; message = a fixed text (#588). */
+  | "tlsUnavailable";
 
 export interface AppError {
   kind: ErrorKind;
@@ -288,6 +295,22 @@ export interface AppFlags {
  * `color` stores a swatch id "swatch-1".."swatch-6" (see SWATCHES), which maps to the
  * CSS variable `--swatch-N` in styles/tokens.css. `id` is "" for a not-yet-saved connection.
  */
+/**
+ * The one-time notice of the start-up repair of saved connections that held a password in a
+ * saved field (#483, `store::RepairNotice`): connection names only, never a value.
+ */
+export interface RepairNotice {
+  /** A password stored in clear in their settings was moved to the keyring or removed. */
+  repaired: string[];
+  /** Their settings may hold part of a password: to check by hand. */
+  check: string[];
+  /**
+   * Host, user and database rebuilt from an earlier cut-short import (also in `repaired`):
+   * not opened until saved again from their form.
+   */
+  rebuilt: { name: string; host: string }[];
+}
+
 export interface ConnectionConfig {
   id: string;
   name: string;
@@ -597,7 +620,11 @@ export type DdlNote =
   /** MySQL / MariaDB without a strict sql_mode: a type change may truncate values silently. */
   | { kind: "notStrictSqlMode" }
   /** Indexes the commit drops along with a dropped column. */
-  | { kind: "indexesAffected"; names: string[] };
+  | { kind: "indexesAffected"; names: string[] }
+  /** Foreign keys and CHECK constraints the commit drops along with a dropped column (PostgreSQL). */
+  | { kind: "constraintsAffected"; names: string[] }
+  /** A serial column changes type; the sequence it owns keeps its own type (PostgreSQL). */
+  | { kind: "sequenceTypeKept"; column: string; sequence: string; typeName: string };
 
 /** The exact SQL a structure commit runs (never executed by the preview). */
 export interface StructurePreview {

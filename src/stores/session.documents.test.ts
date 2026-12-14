@@ -52,7 +52,7 @@ beforeEach(() => {
   vi.resetAllMocks();
   useConnections.setState({ items: [cfg] });
   useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null, connectRequest: null });
-  useDocumentTabs.setState({ tabs: {}, queries: {} });
+  useDocumentTabs.setState({ tabs: {}, queries: {}, docViews: {} });
   vi.mocked(ipc.sessionSave).mockResolvedValue(undefined);
   vi.mocked(ipc.sessionLoad).mockResolvedValue(null);
 });
@@ -127,4 +127,29 @@ test("a collection tab holds no changes when the window closes", () => {
   useDocumentTabs.getState().ensure("t1", "w1", { schema: "shop", name: "orders" });
   useDocumentTabs.getState().update("t1", () => ({ requestId: 9, countId: 10 }));
   expect(windowCloseTotals()).toMatchObject({ count: 0, tabs: 0, unsure: false, queries: 0, tables: [] });
+});
+
+test("view_choice_restored_with_session: JSON or Tree is kept per tab, the table is the default", async () => {
+  useDocumentTabs.getState().setDocView("t1", "tree");
+  useDocumentTabs.getState().setDocView("t2", "table");
+  const s = snapshot({ workspaces: [workspace()], activeWorkspaceId: "w1" }, {
+    documentViews: useDocumentTabs.getState().docViews,
+  });
+  expect(s.workspaces[0].tabs[0]).toMatchObject({ documentView: "tree" });
+  expect(s.workspaces[0].tabs[1]).not.toHaveProperty("documentView");
+  expect(parseSnapshot(JSON.stringify(s))).toEqual(s);
+  // A value of another shape is dropped; the tab comes back with the table.
+  const bad = JSON.parse(JSON.stringify(s));
+  bad.workspaces[0].tabs[0].documentView = "<b>grid</b>";
+  expect(parseSnapshot(JSON.stringify(bad))?.workspaces[0].tabs[0]).not.toHaveProperty("documentView");
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(JSON.stringify(s));
+  useDocumentTabs.setState({ tabs: {}, queries: {}, docViews: {} });
+  await restoreSession();
+  const w = useWorkspaces.getState().workspaces[0];
+  expect(useDocumentTabs.getState().docViews[w.tabs[0].id]).toBe("tree");
+  expect(useDocumentTabs.getState().docViews[w.tabs[1].id]).toBeUndefined();
+  // Closing the tab forgets it.
+  useDocumentTabs.getState().drop(w.tabs[0].id);
+  expect(useDocumentTabs.getState().docViews).toEqual({});
+  useDocumentTabs.setState({ docViews: {} });
 });

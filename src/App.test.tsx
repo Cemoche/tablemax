@@ -288,14 +288,34 @@ test("a reconnect that meets a changed host key shows the warning, not the bare 
 test("a reconnect whose secret is gone runs the connect flow, which asks for it (#123)", async () => {
   const user = await connectedApp();
   vi.mocked(ipc.workspaceReconnect).mockRejectedValueOnce(passwordRequired);
-  vi.mocked(ipc.workspaceOpen).mockRejectedValueOnce(passwordRequired).mockResolvedValueOnce({ ...info, workspaceId: "w2" });
+  vi.mocked(ipc.workspaceOpen).mockResolvedValueOnce({ ...info, workspaceId: "w2" });
   await user.keyboard("{Control>}{Shift>}r{/Shift}{/Control}");
+  // The flow starts at the prompt: no attempt without the secret first (#597).
   const prompt = await screen.findByRole("dialog", { name: strings.secretPrompt.password.title });
+  expect(ipc.workspaceOpen).toHaveBeenCalledTimes(1);
   await user.type(within(prompt).getByLabelText(strings.secretPrompt.password.label), "pw");
   await user.click(within(prompt).getByRole("button", { name: strings.secretPrompt.ok }));
   expect(await screen.findByText("table data in w2")).toBeInTheDocument();
   expect(ipc.workspaceOpen).toHaveBeenLastCalledWith("c1", "pw", null, null);
+  expect(ipc.workspaceOpen).toHaveBeenCalledTimes(2);
   expect(screen.queryByText(passwordRequired.message)).toBeNull();
+});
+
+test("a reconnect refused by the server asks for the password at once: the refused one is not tried again (#597)", async () => {
+  const user = await connectedApp();
+  const refused = { kind: "auth", message: 'password authentication failed for user "app"' };
+  vi.mocked(ipc.workspaceReconnect).mockRejectedValueOnce(refused);
+  vi.mocked(ipc.workspaceOpen).mockResolvedValueOnce({ ...info, workspaceId: "w2" });
+  await user.keyboard("{Control>}{Shift>}r{/Shift}{/Control}");
+  const prompt = await screen.findByRole("dialog", { name: strings.secretPrompt.password.title });
+  expect(within(prompt).getByText(refused.message)).toBeInTheDocument();
+  // Only the first open of the test ran: no automatic login with the refused password.
+  expect(ipc.workspaceOpen).toHaveBeenCalledTimes(1);
+  await user.type(within(prompt).getByLabelText(strings.secretPrompt.password.label), "new-pw");
+  await user.click(within(prompt).getByRole("button", { name: strings.secretPrompt.ok }));
+  expect(await screen.findByText("table data in w2")).toBeInTheDocument();
+  expect(ipc.workspaceOpen).toHaveBeenLastCalledWith("c1", "new-pw", null, null);
+  expect(ipc.workspaceOpen).toHaveBeenCalledTimes(2);
 });
 
 test("a restored workspace whose connection was deleted says so and offers Close, not a dead Reconnect", async () => {
@@ -377,6 +397,86 @@ test("a changed SSH host key on a restored connection opened from the list is sh
   expect(
     await screen.findByText(strings.ssh.hostKeyChanged("SHA256:evil", "bastion:22")),
   ).toBeInTheDocument();
+});
+
+describe("a connection refused for its TLS, opened from the list (#588)", () => {
+  const UNTRUSTED =
+    "The server's certificate is not issued by an authority this computer trusts (it may be self-signed).";
+  const NO_TLS = "The server, or something on the network path, refused an encrypted connection (TLS).";
+  const remote = cfg({ host: "db.example.test", passwordMode: "keyring", ssl: { ...cfg().ssl, mode: "verifyFull" } });
+
+  /** The connection list on screen (the restored workspace stays behind it). */
+  const showList = async () => {
+    vi.mocked(ipc.connectionsList).mockResolvedValue([remote]);
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("tab", { name: "users" });
+    await user.click(screen.getByRole("button", { name: strings.connectionsColumn.connections }));
+    return user;
+  };
+
+  test("Connect without verifying saves Require (with the password the save asks for) and opens once more", async () => {
+    const user = await showList();
+    vi.mocked(ipc.workspaceOpen)
+      .mockRejectedValueOnce({ kind: "certificateUntrusted", message: UNTRUSTED })
+      .mockResolvedValueOnce(info);
+    // A weaker mode does not take the stored password along (#597): the save wants it again.
+    vi.mocked(ipc.connectionSave).mockRejectedValueOnce(passwordRequired).mockImplementationOnce(async (c) => c);
+    await user.dblClick(listRow("Prod PG"));
+    const dialog = await screen.findByRole("dialog", { name: strings.tls.certificateTitle });
+    expect(within(dialog).getByText(UNTRUSTED)).toBeInTheDocument();
+    expect(ipc.connectionSave).not.toHaveBeenCalled();
+    await user.click(within(dialog).getByRole("button", { name: strings.tls.connectUnverified }));
+    const prompt = await screen.findByRole("dialog", { name: strings.secretPrompt.password.title });
+    // Asked once, saying why (#597); the answer goes to the save, then to the open.
+    expect(within(prompt).getByText(strings.form.passwordWeakerTls)).toBeInTheDocument();
+    await user.type(within(prompt).getByLabelText(strings.secretPrompt.password.label), "pw");
+    await user.click(within(prompt).getByRole("button", { name: strings.secretPrompt.ok }));
+    expect(await screen.findByText("table data in w1")).toBeInTheDocument();
+    const saves = vi.mocked(ipc.connectionSave).mock.calls;
+    expect(saves).toHaveLength(2);
+    expect(saves[1][0]).toEqual({ ...remote, ssl: { ...remote.ssl, mode: "require" } });
+    expect(saves[1].slice(1)).toEqual(["pw", null]);
+    expect(useConnections.getState().items[0].ssl.mode).toBe("require");
+    expect(ipc.workspaceOpen).toHaveBeenCalledTimes(2);
+    expect(ipc.workspaceOpen).toHaveBeenLastCalledWith("c1", "pw", null, null);
+  });
+
+  test("a server without TLS: Cancel changes nothing; Connect without encryption saves Disable", async () => {
+    const user = await showList();
+    vi.mocked(ipc.workspaceOpen).mockRejectedValueOnce({ kind: "tlsUnavailable", message: NO_TLS });
+    await user.dblClick(listRow("Prod PG"));
+    let dialog = await screen.findByRole("dialog", { name: strings.tls.unavailableTitle });
+    await user.keyboard("{Enter}"); // Cancel has the focus
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(ipc.connectionSave).not.toHaveBeenCalled();
+    expect(ipc.workspaceOpen).toHaveBeenCalledTimes(1);
+
+    vi.mocked(ipc.workspaceOpen)
+      .mockRejectedValueOnce({ kind: "tlsUnavailable", message: NO_TLS })
+      .mockResolvedValueOnce(info);
+    vi.mocked(ipc.connectionSave).mockImplementationOnce(async (c) => c);
+    await user.dblClick(listRow("Prod PG"));
+    dialog = await screen.findByRole("dialog", { name: strings.tls.unavailableTitle });
+    await user.click(within(dialog).getByRole("button", { name: strings.tls.connectUnencrypted }));
+    expect(await screen.findByText("table data in w1")).toBeInTheDocument();
+    expect(vi.mocked(ipc.connectionSave).mock.calls[0][0].ssl.mode).toBe("disable");
+    expect(ipc.workspaceOpen).toHaveBeenCalledTimes(3);
+  });
+
+  test("Provide the CA certificate opens the connection's form with its CA… button focused", async () => {
+    const user = await showList();
+    vi.mocked(ipc.workspaceOpen).mockRejectedValueOnce({ kind: "certificateUntrusted", message: UNTRUSTED });
+    await user.dblClick(listRow("Prod PG"));
+    const dialog = await screen.findByRole("dialog", { name: strings.tls.certificateTitle });
+    await user.click(within(dialog).getByRole("button", { name: strings.tls.provideCa }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: strings.ssl.browseFor(strings.ssl.caFile) })).toHaveFocus(),
+    );
+    expect((screen.getByLabelText("SSL mode") as HTMLSelectElement).value).toBe("verifyFull");
+    expect(ipc.connectionSave).not.toHaveBeenCalled();
+    expect(ipc.workspaceOpen).toHaveBeenCalledTimes(1);
+  });
 });
 
 test("prod_title_kept: no environment banner, the pill badge and the window title say PROD", async () => {

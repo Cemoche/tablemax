@@ -42,6 +42,9 @@ interface Harness {
   onNeedFields: ReturnType<typeof vi.fn<() => void>>;
 }
 
+/** The draft's setter of the mounted bar: a change from outside (recall, "Filter by this value"). */
+let setDraftFromOutside: (p: Partial<QueryDraft>) => void = () => {};
+
 /** The bar with its draft held like the tab holds it. */
 function setup(props: { errors?: Partial<Record<QueryField, string>>; running?: boolean; draft?: Partial<QueryDraft> } = {}) {
   const h: Harness = {
@@ -54,6 +57,7 @@ function setup(props: { errors?: Partial<Record<QueryField, string>>; running?: 
   function Host() {
     const [draft, setDraft] = useState<QueryDraft>({ ...EMPTY_DRAFT, ...props.draft });
     const [open, setOpen] = useState(false);
+    setDraftFromOutside = (p) => setDraft((d) => ({ ...d, ...p }));
     return (
       <QueryBar
         draft={draft}
@@ -171,4 +175,18 @@ test("Cancel shows while a page loads; Reset empties and runs", async () => {
 test("folded options holding text say how many", async () => {
   setup({ draft: { sort: "{a: 1}", limit: "5" } });
   expect(screen.getByRole("button", { name: S.optionsSet(2) })).toBeInTheDocument();
+});
+
+test("draft_set_from_outside_shows_at_once, even right after typing (#626)", async () => {
+  const h = setup();
+  const filter = inputView(S.fields.filter);
+  typeIn(filter, "{total: {$gt: 5}}");
+  // "Filter by this value", a recall: the new text is in the bar now, not once typing settles.
+  act(() => setDraftFromOutside({ filter: '{"total": {"$gt": 5}, "status": "paid"}' }));
+  expect(filter.state.doc.toString()).toBe('{"total": {"$gt": 5}, "status": "paid"}');
+  // Typing on from there edits that text, and the draft follows what the bar shows.
+  typeIn(filter, "{status: 'void'}");
+  expect(filter.state.doc.toString()).toBe("{status: 'void'}");
+  await pressEnter(filter);
+  expect(h.onRun).toHaveBeenLastCalledWith(expect.objectContaining({ filter: "{status: 'void'}" }));
 });
