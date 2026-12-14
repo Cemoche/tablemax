@@ -77,6 +77,7 @@ test("without the flag nothing of it shows, connected or restored", () => {
   render(<WorkspaceView workspace={restored} />);
   expect(screen.queryByTestId("document-tab")).toBeNull();
   expect(screen.queryByRole("search", { name: strings.documents.queryBar })).toBeNull();
+  expect(screen.queryByRole("button", { name: strings.queryHistory.button })).toBeNull();
   expect(screen.getByText(strings.session.disconnected)).toBeInTheDocument();
 });
 

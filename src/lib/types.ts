@@ -168,6 +168,20 @@ export interface DocumentPage {
   columnsCapped: boolean;
 }
 
+/**
+ * A recent or favorite query of a collection (mongo_queries.rs SavedMongoQuery), kept in
+ * the local app.db per connection + database + collection.
+ */
+export interface SavedMongoQuery {
+  id: number;
+  /** The query bar as the user typed it; run as typed text (the backend checks it again). */
+  query: DocumentQuery;
+  /** null: a recent query. */
+  favoriteName: string | null;
+  /** Milliseconds since the Unix epoch of its last run; the last one run is the highest. */
+  usedAt: number;
+}
+
 /** Redis-only connection settings (store.rs RedisSettings); no secret fields. */
 export interface RedisSettings {
   /** Splits key names into the sidebar's namespace tree; "" = a flat list. Default ":". */
