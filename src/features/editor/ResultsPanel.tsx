@@ -1,11 +1,12 @@
 import { CircleAlert } from "lucide-react";
-import { type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
+import { type KeyboardEvent, type ReactNode, useEffect, useId, useRef, useState } from "react";
 import { useEffectiveShortcut } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
 import { type Dialect, MAX_RESULT_ROWS, MAX_RESULT_SETS, type ResultSet, type StatementOutcome } from "../../lib/types";
 import type { QueryRun } from "../../stores/queryRuns";
 import { ResultGrid } from "../grid/ResultGrid";
+import { useWindowedList } from "./useWindowedList";
 
 type View = "data" | "message";
 
@@ -43,6 +44,85 @@ function StatementSql({ text }: { text: string | undefined }) {
     <pre className="whitespace-pre-wrap break-words text-text-2">
       {sql.length > MESSAGE_SQL_MAX ? strings.query.sqlCut(sql.slice(0, MESSAGE_SQL_MAX)) : sql}
     </pre>
+  );
+}
+
+interface MessageItem {
+  key: number | string;
+  node: ReactNode;
+}
+
+/** From this many entries the Message list is windowed; below, every entry is drawn as ever. */
+export const MESSAGE_WINDOW_FROM = 60;
+
+/**
+ * The Message view: one `<li>` per statement, then the run's own lines (running, cancelled,
+ * an error with no statement). A long script is windowed (#434): only the entries near the
+ * viewport are in the DOM, each carrying `aria-setsize` / `aria-posinset`; the scroller is a
+ * Tab stop then, so the arrow / Page / Home / End keys scroll it natively.
+ */
+function MessageView({ run, items }: { run: QueryRun; items: MessageItem[] }) {
+  const trailing = (
+    <>
+      {run.running && <p className="text-text-2">{strings.query.running}</p>}
+      {run.cancelled && <p className="text-text-2">{strings.query.cancelled}</p>}
+      {run.error && run.error.index === null && (
+        <p role="alert" className="break-words text-danger-text">
+          {strings.query.failedNoIndex(run.error.message)}
+        </p>
+      )}
+      {run.error?.kind === "connectionLost" && <p className="text-text-2">{strings.query.connectionLostHint}</p>}
+    </>
+  );
+  if (items.length < MESSAGE_WINDOW_FROM) {
+    return (
+      <div className="min-h-0 flex-1 overflow-auto px-3 py-2 font-mono text-sm">
+        <ol className="flex flex-col gap-2">
+          {items.map((it) => (
+            <li key={it.key}>{it.node}</li>
+          ))}
+        </ol>
+        {trailing}
+      </div>
+    );
+  }
+  return <WindowedMessages key={run.id} run={run} items={items} trailing={trailing} />;
+}
+
+function WindowedMessages({ run, items, trailing }: { run: QueryRun; items: MessageItem[]; trailing: ReactNode }) {
+  const { scroller, indices, total, offsets, measure, scrollToRow, onScroll } = useWindowedList(items.length);
+  // The run stopped on an error: bring the failed statement (the last entry) into view.
+  const failed = run.error?.index != null;
+  const scrollRef = useRef(scrollToRow);
+  scrollRef.current = scrollToRow;
+  const lastIndex = items.length - 1;
+  useEffect(() => {
+    if (failed) scrollRef.current(lastIndex);
+  }, [failed, lastIndex]);
+  return (
+    <div
+      ref={scroller}
+      onScroll={onScroll}
+      // A scroll container with no focusable child must be a Tab stop to scroll by keyboard.
+      tabIndex={0}
+      className="min-h-0 flex-1 overflow-auto px-3 py-2 font-mono text-sm outline-none focus-visible:focus-ring"
+    >
+      <ol className="relative" style={{ height: total }}>
+        {indices.map((i) => (
+          <li
+            key={items[i].key}
+            ref={measure(i)}
+            aria-setsize={items.length}
+            aria-posinset={i + 1}
+            className="absolute inset-x-0 pb-2"
+            style={{ top: offsets[i] }}
+          >
+            {items[i].node}
+          </li>
+        ))}
+      </ol>
+      {trailing}
+    </div>
   );
 }
 
@@ -154,6 +234,63 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
         )
       : null;
 
+  // Each statement that ran or failed: its SQL, then what it did (#156).
+  const messageItems: MessageItem[] = ordered
+    .filter((r) => r !== received)
+    .map((r) => {
+      const all = setsOf(r.outcome);
+      const dropped = r.outcome.setsDropped ?? 0;
+      return {
+        key: r.index,
+        node: (
+          <>
+            <StatementSql text={run.statements[r.index]} />
+            <p>
+              {all.length > 1
+                ? strings.query.statementSets(
+                    r.index + 1,
+                    all.length,
+                    rowsIn(all),
+                    r.outcome.elapsedMs,
+                    all.some((set) => set.truncated) ? MAX_RESULT_ROWS : null,
+                  )
+                : r.outcome.result
+                  ? strings.query.statementRows(
+                      r.index + 1,
+                      r.outcome.result.rows.length,
+                      r.outcome.elapsedMs,
+                      r.outcome.result.truncated,
+                    )
+                  : r.outcome.rowsAffected === null
+                    ? strings.query.done(r.index + 1, r.outcome.elapsedMs)
+                    : strings.query.rowsAffected(r.index + 1, r.outcome.rowsAffected, r.outcome.elapsedMs)}
+            </p>
+            {dropped > 0 && <p>{strings.query.setsDropped(r.index + 1, dropped, MAX_RESULT_SETS)}</p>}
+            {/* A command that also returned rows (a PostgreSQL rule's SELECT, a CALL that ended with a write): its own count too. */}
+            {r.outcome.result && r.outcome.rowsAffected !== null && (
+              <p>{strings.query.rowsAffected(r.index + 1, r.outcome.rowsAffected, r.outcome.elapsedMs)}</p>
+            )}
+          </>
+        ),
+      };
+    });
+  if (run.error && failedAt !== null) {
+    messageItems.push({
+      key: "failed",
+      node: (
+        <>
+          <StatementSql text={run.statements[failedAt]} />
+          {receivedSets.length > 0 && (
+            <p>{strings.query.receivedBeforeError(failedAt + 1, receivedSets.length, rowsIn(receivedSets))}</p>
+          )}
+          <p role="alert" className="break-words text-danger-text">
+            {strings.query.failed(failedAt + 1, run.error.message)}
+          </p>
+        </>
+      ),
+    });
+  }
+
   return (
     <div className="flex h-full min-h-0 flex-col bg-content">
       <div
@@ -244,66 +381,7 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
             )}
           </>
         ) : (
-          <div className="min-h-0 flex-1 overflow-auto px-3 py-2 font-mono text-sm">
-            {/* Each statement that ran or failed: its SQL, then what it did (#156). */}
-            <ol className="flex flex-col gap-2">
-              {ordered
-                .filter((r) => r !== received)
-                .map((r) => {
-                  const all = setsOf(r.outcome);
-                  const dropped = r.outcome.setsDropped ?? 0;
-                  return (
-                    <li key={r.index}>
-                      <StatementSql text={run.statements[r.index]} />
-                      <p>
-                        {all.length > 1
-                          ? strings.query.statementSets(
-                              r.index + 1,
-                              all.length,
-                              rowsIn(all),
-                              r.outcome.elapsedMs,
-                              all.some((set) => set.truncated) ? MAX_RESULT_ROWS : null,
-                            )
-                          : r.outcome.result
-                            ? strings.query.statementRows(
-                                r.index + 1,
-                                r.outcome.result.rows.length,
-                                r.outcome.elapsedMs,
-                                r.outcome.result.truncated,
-                              )
-                            : r.outcome.rowsAffected === null
-                              ? strings.query.done(r.index + 1, r.outcome.elapsedMs)
-                              : strings.query.rowsAffected(r.index + 1, r.outcome.rowsAffected, r.outcome.elapsedMs)}
-                      </p>
-                      {dropped > 0 && <p>{strings.query.setsDropped(r.index + 1, dropped, MAX_RESULT_SETS)}</p>}
-                      {/* A command that also returned rows (a PostgreSQL rule's SELECT, a CALL that ended with a write): its own count too. */}
-                      {r.outcome.result && r.outcome.rowsAffected !== null && (
-                        <p>{strings.query.rowsAffected(r.index + 1, r.outcome.rowsAffected, r.outcome.elapsedMs)}</p>
-                      )}
-                    </li>
-                  );
-                })}
-              {run.error && failedAt !== null && (
-                <li>
-                  <StatementSql text={run.statements[failedAt]} />
-                  {receivedSets.length > 0 && (
-                    <p>{strings.query.receivedBeforeError(failedAt + 1, receivedSets.length, rowsIn(receivedSets))}</p>
-                  )}
-                  <p role="alert" className="break-words text-danger-text">
-                    {strings.query.failed(failedAt + 1, run.error.message)}
-                  </p>
-                </li>
-              )}
-            </ol>
-            {run.running && <p className="text-text-2">{strings.query.running}</p>}
-            {run.cancelled && <p className="text-text-2">{strings.query.cancelled}</p>}
-            {run.error && failedAt === null && (
-              <p role="alert" className="break-words text-danger-text">
-                {strings.query.failedNoIndex(run.error.message)}
-              </p>
-            )}
-            {run.error?.kind === "connectionLost" && <p className="text-text-2">{strings.query.connectionLostHint}</p>}
-          </div>
+          <MessageView run={run} items={messageItems} />
         )}
       </div>
     </div>
