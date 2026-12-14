@@ -252,3 +252,12 @@ test("sessionTlsRisk: verified is only taken from the driver, never from a verif
   // ...and an unknown state on prefer never turns into "encrypted".
   expect(sessionTlsRisk(remote("sqlServer", "prefer"), sec("unknown"))).toBe("maybeCleartext");
 });
+
+test("sessionTlsRisk: a verified state that contradicts the mode never hides the mode's warning", () => {
+  for (const tls of ["verified", "verifiedCa"] as TlsState[]) {
+    expect(sessionTlsRisk(remote("postgres", "require"), sec(tls)), tls).toBe("unverified");
+    expect(sessionTlsRisk(remote("postgres", "prefer"), sec(tls)), tls).toBe("maybeCleartext");
+    expect(sessionTlsRisk(remote("postgres", "disable"), sec(tls)), tls).toBe("cleartext");
+    expect(sessionTlsRisk(remote("postgres", "verifyFull"), sec(tls)), tls).toBeNull();
+  }
+});

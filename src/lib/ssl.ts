@@ -164,5 +164,7 @@ export function sessionTlsRisk(
   const pastSsh = cfg.ssh != null || security?.sshTunnel === true;
   if (tls === "off") return pastSsh ? "cleartextPastSsh" : "cleartext";
   if (tls === "unverified") return cfg.ssl?.mode === "prefer" ? configured : "unverified";
-  return null;
+  // verified / verifiedCa: nothing to add. A verify mode has no configured risk, so this is
+  // null; under any other mode a "verified" would contradict the mode, and the mode's warning stays.
+  return configured;
 }
