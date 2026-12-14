@@ -161,8 +161,8 @@ function applyAutoLimitClickHouse(sql: string, limit: number): string {
   if (d !== 0) return sql;
   const top = (i: number) => i >= 0 && i < end && depth[i] === 0;
   const isName = (i: number) => i < end && (code[i].kind === "word" || code[i].kind === "qident");
-  /** `SETTINGS <name> =` starts at `i`. */
-  const settingsAt = (i: number) => w(i) === "SETTINGS" && code[i + 1]?.kind === "word" && p(i + 2, "=");
+  /** `SETTINGS <name> =` starts at `i` (the server reads the name as a compound identifier: a quoted name is one). */
+  const settingsAt = (i: number) => w(i) === "SETTINGS" && (code[i + 1]?.kind === "word" || code[i + 1]?.kind === "qident") && p(i + 2, "=");
 
   let select = first === "SELECT" ? 0 : -1;
   let insertAt: number | null = null;

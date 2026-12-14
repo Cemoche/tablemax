@@ -267,3 +267,68 @@ describe("ClickHouse tokens (server rules, clickhouseCorpus.json)", () => {
     expect(identName('"a\\x41"', tokenize('"a\\x41"', "postgres")[0] as Token)).toEqual({ name: "a\\x41", quoted: true });
   });
 });
+
+describe("ClickHouse Unicode quotes (Lexer.cpp, quotedStringWithUnicodeQuotes)", () => {
+  const ch = (sql: string) => lex(sql, "clickHouse");
+
+  test("a ‘…’ is a string and a “…” a quoted name, up to the first matching closer", () => {
+    expect(ch("select ‘a; b’; select 2")).toEqual([
+      "word:select",
+      "string:‘a; b’",
+      "punct:;",
+      "word:select",
+      "number:2",
+    ]);
+    expect(ch("select “a; b”")).toEqual(["word:select", "qident:“a; b”"]);
+    // No escape: a backslash and the doubled closer do not continue the token.
+    expect(ch("‘a\\’b’")).toEqual(["string:‘a\\’", "word:b", "punct:’"]);
+    expect(ch("‘a’’b’")).toEqual(["string:‘a’", "punct:’", "word:b", "punct:’"]);
+    // The opener of the same kind, or the other kind's closer, does not end it.
+    expect(ch("‘a‘b’")).toEqual(["string:‘a‘b’"]);
+    expect(ch("‘a”b’")).toEqual(["string:‘a”b’"]);
+    expect(ch("“a’b”")).toEqual(["qident:“a’b”"]);
+    expect(ch("‘’ “”")).toEqual(["string:‘’", "qident:“”"]);
+  });
+
+  test("a closing quote without an opening one is a plain character", () => {
+    expect(ch("select 1’; select 2")).toEqual(["word:select", "number:1", "punct:’", "punct:;", "word:select", "number:2"]);
+    expect(ch("select ”x”; select 2")).toEqual([
+      "word:select",
+      "punct:”",
+      "word:x",
+      "punct:”",
+      "punct:;",
+      "word:select",
+      "number:2",
+    ]);
+  });
+
+  test("an ASCII quote does not close one, nor does a Unicode quote close an ASCII one", () => {
+    expect(ch("select ‘a'; drop table t; ")).toEqual(["word:select", "string:‘a'; drop table t; !"]);
+    expect(ch("select ‘a\"; b")).toEqual(["word:select", "string:‘a\"; b!"]);
+    expect(ch("select 'a’; b'; c")).toEqual(["word:select", "string:'a’; b'", "punct:;", "word:c"]);
+    expect(ch("select `a”; b` ; c")).toEqual(["word:select", "qident:`a”; b`", "punct:;", "word:c"]);
+  });
+
+  test("; -- /* $$ inside are text; an unterminated one runs to the end", () => {
+    expect(ch("‘a; b -- c /* d $$ e’ f")).toEqual(["string:‘a; b -- c /* d $$ e’", "word:f"]);
+    expect(ch("“a; b -- c /* d $$ e” f")).toEqual(["qident:“a; b -- c /* d $$ e”", "word:f"]);
+    expect(ch("select ‘x; drop table t; ")).toEqual(["word:select", "string:‘x; drop table t; !"]);
+    expect(ch("select “x; drop table t; ")).toEqual(["word:select", "qident:“x; drop table t; !"]);
+  });
+
+  test("an opener with fewer than 3 bytes after it is no string (the server's 6-byte rule)", () => {
+    // `‘a` is 4 bytes and `‘ab` 5: the server lexes neither as a string.
+    expect(ch("‘a")).toEqual(["punct:‘", "word:a"]);
+    expect(ch("‘ab")).toEqual(["punct:‘", "word:ab"]);
+    expect(ch("‘abc")).toEqual(["string:‘abc!"]);
+    expect(ch("‘é")).toEqual(["punct:‘", "punct:é"]); // 3 + 2 bytes
+    expect(ch("‘éa")).toEqual(["string:‘éa!"]); // 3 + 3 bytes
+  });
+
+  test("the other dialects do not read them", () => {
+    for (const d of ["postgres", "mySql", "sqlite", "sqlServer"] as const) {
+      expect(lex("select ‘a; b’", d).some((t) => t.startsWith("string:‘")), d).toBe(false);
+    }
+  });
+});

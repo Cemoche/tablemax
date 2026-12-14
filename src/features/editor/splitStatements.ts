@@ -980,7 +980,11 @@ function splitClickHouse(sql: string): Statement[] {
     else if (t.kind === "punct" && sql[t.from] === ")" && parens > 0) parens--;
     if (t.kind !== "word" || parens > 0) continue;
     const up = sql.slice(t.from, t.to).toUpperCase();
-    if (up === "INSERT" && (code.length === 1 || wordOfUp(sql, code[0]) === "WITH") && !insert) {
+    const lead = wordOfUp(sql, code[0]);
+    // `EXPLAIN [kind] INSERT …` follows the INSERT's rule: not shown to read no data, so the
+    // safe reading is that the rest is data (splitting inside it could run a piece of it).
+    const afterExplain = lead === "EXPLAIN" && prev?.kind === "word";
+    if (up === "INSERT" && (code.length === 1 || lead === "WITH" || afterExplain) && !insert) {
       insert = true;
       phase = "insert";
     } else if (!insert) continue;

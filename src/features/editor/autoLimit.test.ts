@@ -402,3 +402,18 @@ describe("ClickHouse: LIMIT before SETTINGS and FORMAT (server-checked cases: cl
     expect(ch("SELECT * EXCEPT (b) FROM t")).toBe("SELECT * EXCEPT (b) FROM t LIMIT 300");
   });
 });
+
+describe("ClickHouse: a quoted setting name still ends the statement's body", () => {
+  // ParserSetQuery.cpp reads a setting name with ParserCompoundIdentifier, which takes
+  // backtick- and double-quoted names, so the LIMIT goes before SETTINGS here too.
+  const ch = (sql: string) => applyAutoLimit(sql, "clickHouse", 300);
+
+  test("auto_limit_before_settings_with_a_quoted_name", () => {
+    expect(ch("select * from t settings max_threads = 1")).toBe("select * from t LIMIT 300 settings max_threads = 1");
+    expect(ch("select * from t settings `max_threads` = 1")).toBe("select * from t LIMIT 300 settings `max_threads` = 1");
+    expect(ch('select * from t settings "max_threads" = 1')).toBe('select * from t LIMIT 300 settings "max_threads" = 1');
+    expect(ch("select * from t format JSON settings `a` = 1;")).toBe("select * from t LIMIT 300 format JSON settings `a` = 1;");
+    // A quoted word after SETTINGS without `=` is still a name (an alias).
+    expect(ch("select a settings from t")).toBe("select a settings from t LIMIT 300");
+  });
+});

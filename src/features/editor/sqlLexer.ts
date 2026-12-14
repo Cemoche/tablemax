@@ -192,6 +192,8 @@ function tokenizeTsql(sql: string): Token[] {
  * - heredocs `$tag$…$tag$`, tag `[A-Za-z0-9_]*`, case-sensitive, no escapes, at any token start:
  *   right after a number (`1$x$…$x$`), a quote or a parenthesis too, never inside a word;
  * - words are ASCII: `[A-Za-z_$][A-Za-z0-9_$]*` (`a$x$` is one word, `é` an error token);
+ * - `‘…’` is a string and `“…”` a quoted name (Lexer.cpp, `quotedStringWithUnicodeQuotes`): no escape,
+ *   the first matching closer ends it, an unterminated one runs to the end;
  * - numbers: `0x…`, `0b…`, digits, a `.`, an exponent that takes its sign (`1e-` then `-5`: no
  *   `--` comment there), then any word characters glued to them (`1abc`), never a `$`; after a
  *   dot, digits only (`t.1.2`); a `.` after a word, number, quoted name, `)` or `]` is a dot;
@@ -272,6 +274,25 @@ export function readClickHouseToken(at: (k: number) => string, prev: ClickHouseP
         if (at(k + 1) !== c) return tok(kind, k + 1, true, kind === "qident");
         k += 2;
       } else k++;
+    }
+  }
+  if (c === "\u2018" || c === "\u201c") {
+    // `‘…’` is a string and `“…”` a quoted name: no escape, the first matching closer ends it
+    // (an ASCII quote, the other kind's closer or a doubled one does not). The server needs 3
+    // bytes after the opener to read one (`pos + 5 < end`): fewer, and the character is not a
+    // quote at all (an error token), so it is a plain character here.
+    let bytes = 0;
+    for (let k = 1; k <= 3 && bytes < 3; k++) {
+      const d = at(k);
+      if (d === "") break;
+      bytes += d < "\u0080" ? 1 : d < "\u0800" ? 2 : 3;
+    }
+    if (bytes >= 3) {
+      const kind = c === "\u2018" ? "string" : "qident";
+      const close = c === "\u2018" ? "\u2019" : "\u201d";
+      let k = 1;
+      while (at(k) !== "" && at(k) !== close) k++;
+      return at(k) === "" ? tok(kind, k, false) : tok(kind, k + 1, true, kind === "qident");
     }
   }
   if ((c === "x" || c === "X" || c === "b" || c === "B") && c1 === "'") {

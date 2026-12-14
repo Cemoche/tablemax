@@ -1,4 +1,4 @@
-import { expect, test } from "vitest";
+import { describe, expect, test } from "vitest";
 import { strings } from "../../lib/strings";
 import { applyAutoLimit } from "./autoLimit";
 import { type Statement, delimiterAt, splitBatches, splitStatements, statementAt } from "./splitStatements";
@@ -835,4 +835,43 @@ test("ClickHouse: INSERT data after FORMAT <name> is never split, before or afte
   expect(ch("insert into format format CSV\nx;y")).toEqual(["insert into format format CSV\nx;y"]);
   // VALUES rows end at their `;`.
   expect(ch("insert into t values ('a;b'), ($$c;d$$); select 2")).toEqual(["insert into t values ('a;b'), ($$c;d$$)", "select 2"]);
+});
+
+describe("ClickHouse Unicode quotes, \\G and EXPLAIN INSERT (server Lexer.cpp / parseQuery.cpp)", () => {
+  const ch = (sql: string) => splitStatements(sql, "clickHouse").map((s) => s.text);
+
+  test("a ; inside ‘…’ or “…” does not split", () => {
+    expect(ch("select ‘a; b’; select 2")).toEqual(["select ‘a; b’", "select 2"]);
+    expect(ch("select “a; b” from t; select 2")).toEqual(["select “a; b” from t", "select 2"]);
+    // The text Run All would otherwise send as a statement of its own.
+    expect(ch("select ‘x; drop table t; ’")).toEqual(["select ‘x; drop table t; ’"]);
+    expect(ch("select ‘x; drop table t; ")).toEqual(["select ‘x; drop table t; "]);
+    expect(ch("select ‘a'; drop table t; select 2")).toEqual(["select ‘a'; drop table t; select 2"]);
+    expect(ch("select 1’; select 2")).toEqual(["select 1’", "select 2"]);
+  });
+
+  test("the statement under a cursor inside such a string is the whole statement", () => {
+    const sql = "select 1; select ‘a; drop table t; b’; select 3";
+    const st = splitStatements(sql, "clickHouse");
+    expect(st.map((s) => s.text)).toEqual(["select 1", "select ‘a; drop table t; b’", "select 3"]);
+    expect(statementAt(st, sql.indexOf("drop"))?.text).toBe("select ‘a; drop table t; b’");
+  });
+
+  test("\\G is a clickhouse-client suffix, not a delimiter of the server's multi-statement parsing", () => {
+    // Server: only a Semicolon token ends a statement in parseQuery.cpp (the VerticalDelimiter
+    // token of Lexer.cpp is read by no parser); ClientBase.cpp strips a trailing `\G` before it.
+    expect(ch("select 1\\G select 2")).toEqual(["select 1\\G select 2"]);
+    expect(ch("select 1\\G; select 2")).toEqual(["select 1\\G", "select 2"]);
+  });
+
+  test("EXPLAIN … INSERT … FORMAT <name> is followed by data like the INSERT itself", () => {
+    // Not shown to be ignored by the server, so the safe reading: the rest is one statement
+    // (splitting at a `;` of the data could send a part of it as a statement of its own).
+    expect(ch("explain insert into t format CSV\n1;2")).toEqual(["explain insert into t format CSV\n1;2"]);
+    expect(ch("explain pipeline insert into t format CSV\n1;2; drop table t")).toEqual([
+      "explain pipeline insert into t format CSV\n1;2; drop table t",
+    ]);
+    // An EXPLAIN of a SELECT is cut as usual.
+    expect(ch("explain select 1; select 2")).toEqual(["explain select 1", "select 2"]);
+  });
 });

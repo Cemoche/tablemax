@@ -183,3 +183,15 @@ describe("formatting", () => {
     expect(clickHouseUnformattable("select 'a /* b' -- /* c")).toBe(false);
   });
 });
+
+describe("Unicode quotes are highlighted as the server lexes them", () => {
+  const kinds = (text: string) => nodes(text).filter((x) => /Comment|String|QuotedIdentifier/.test(x.name));
+
+  test("‘…’ is a String and “…” a QuotedIdentifier, whatever they hold", () => {
+    expect(kinds("select ‘a; b -- c’, “d; e /* f” from t")).toEqual([
+      { name: "String", text: "‘a; b -- c’" },
+      { name: "QuotedIdentifier", text: "“d; e /* f”" },
+    ]);
+    expect(kinds("select ‘a'; drop table t; ")).toEqual([{ name: "String", text: "‘a'; drop table t; " }]);
+  });
+});
