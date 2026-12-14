@@ -108,10 +108,10 @@ expect "unknown subcommand prints usage" 2 "Usage:" bash "$SMOKE" nope
 
 FILES="$ROOT/scripts/release-files.sh"
 mk() { mkdir -p "$1"; shift; local f; for f in "$@"; do : >"$f"; done; }
-# rel <dir> [<extra file name>...]: the three packages of a release, plus the extra files.
+# rel <dir> [<extra file name>...]: the four packages of a release, plus the extra files.
 rel() {
   local dir="$1" f; shift
-  mk "$dir" "$dir/T_1_amd64.deb" "$dir/T_1_amd64.AppImage" "$dir/T_1_x64-setup.exe"
+  mk "$dir" "$dir/T_1_amd64.deb" "$dir/T_1_amd64.AppImage" "$dir/T_1_x64-setup.exe" "$dir/T_1_universal.dmg"
   for f in "$@"; do : >"$dir/$f"; done
 }
 # sums <dir> <file name>...: writes <dir>/SHA256SUMS over these files, as the publish job does.
@@ -119,26 +119,41 @@ sums() { local dir="$1"; shift; (cd "$dir" && sha256sum -- "$@" >SHA256SUMS); }
 
 rel "$TMP/rel-ok"
 printf 'deb\n' >"$TMP/rel-ok/T_1_amd64.deb"; printf 'appimage\n' >"$TMP/rel-ok/T_1_amd64.AppImage"
-printf 'installer\n' >"$TMP/rel-ok/T_1_x64-setup.exe"
+printf 'installer\n' >"$TMP/rel-ok/T_1_x64-setup.exe"; printf 'dmg\n' >"$TMP/rel-ok/T_1_universal.dmg"
 expect "one .deb and one AppImage are listed" 0 "T_1_amd64.AppImage" bash "$FILES" "$TMP/rel-ok"
 expect "release-files: one setup.exe is listed" 0 "T_1_x64-setup.exe" bash "$FILES" "$TMP/rel-ok"
+expect "release-files: one universal dmg is listed" 0 "T_1_universal.dmg" bash "$FILES" "$TMP/rel-ok"
 listed="$(bash "$FILES" "$TMP/rel-ok" 2>&1)"
-if [[ "$listed" == "$TMP/rel-ok/T_1_amd64.deb"$'\n'"$TMP/rel-ok/T_1_amd64.AppImage"$'\n'"$TMP/rel-ok/T_1_x64-setup.exe" ]]; then
-  ok "the list is the three packages, one path per line"
+if [[ "$listed" == "$TMP/rel-ok/T_1_amd64.deb"$'\n'"$TMP/rel-ok/T_1_amd64.AppImage"$'\n'"$TMP/rel-ok/T_1_x64-setup.exe"$'\n'"$TMP/rel-ok/T_1_universal.dmg" ]]; then
+  ok "the list is the four packages, one path per line"
 else
-  fail "the list is the three packages, one path per line (got: $listed)"
+  fail "the list is the four packages, one path per line (got: $listed)"
 fi
 
 mk "$TMP/rel-two-exe" "$TMP/rel-two-exe/T.deb" "$TMP/rel-two-exe/T.AppImage" \
-  "$TMP/rel-two-exe/a_x64-setup.exe" "$TMP/rel-two-exe/b_x64-setup.exe"
+  "$TMP/rel-two-exe/a_x64-setup.exe" "$TMP/rel-two-exe/b_x64-setup.exe" "$TMP/rel-two-exe/T_universal.dmg"
 expect "release-files: two setup.exe are refused" 1 "expected 1 Windows installer (*_x64-setup.exe) in $TMP/rel-two-exe, found 2" \
   bash "$FILES" "$TMP/rel-two-exe"
 rel "$TMP/rel-msi" T_1_x64_en-US.msi
 expect "release-files: a stray .msi is refused" 1 "unexpected entries in $TMP/rel-msi: T_1_x64_en-US.msi" \
   bash "$FILES" "$TMP/rel-msi"
-mk "$TMP/rel-no-exe" "$TMP/rel-no-exe/T.deb" "$TMP/rel-no-exe/T.AppImage"
+mk "$TMP/rel-no-exe" "$TMP/rel-no-exe/T.deb" "$TMP/rel-no-exe/T.AppImage" "$TMP/rel-no-exe/T_universal.dmg"
 expect "release-files: missing setup.exe is refused" 1 "expected 1 Windows installer (*_x64-setup.exe) in $TMP/rel-no-exe, found 0" \
   bash "$FILES" "$TMP/rel-no-exe"
+mk "$TMP/rel-two-dmg" "$TMP/rel-two-dmg/T.deb" "$TMP/rel-two-dmg/T.AppImage" "$TMP/rel-two-dmg/T_x64-setup.exe" \
+  "$TMP/rel-two-dmg/a_universal.dmg" "$TMP/rel-two-dmg/b_universal.dmg"
+expect "release-files: two dmg are refused" 1 "expected 1 macOS DMG (*_universal.dmg) in $TMP/rel-two-dmg, found 2" \
+  bash "$FILES" "$TMP/rel-two-dmg"
+mk "$TMP/rel-no-dmg" "$TMP/rel-no-dmg/T.deb" "$TMP/rel-no-dmg/T.AppImage" "$TMP/rel-no-dmg/T_x64-setup.exe"
+expect "release-files: missing dmg is refused" 1 "expected 1 macOS DMG (*_universal.dmg) in $TMP/rel-no-dmg, found 0" \
+  bash "$FILES" "$TMP/rel-no-dmg"
+# Only the universal DMG: a single-architecture one (an aarch64 or x64 build) is another file.
+rel "$TMP/rel-arm-dmg" T_1_aarch64.dmg
+expect "release-files: a DMG that is not the universal one is refused" 1 "unexpected entries in $TMP/rel-arm-dmg: T_1_aarch64.dmg" \
+  bash "$FILES" "$TMP/rel-arm-dmg"
+rel "$TMP/rel-app-tgz" T_1_universal.app.tar.gz
+expect "release-files: an app archive (not published yet) is refused" 1 "unexpected entries in $TMP/rel-app-tgz: T_1_universal.app.tar.gz" \
+  bash "$FILES" "$TMP/rel-app-tgz"
 rel "$TMP/rel-exe" tablemax.exe
 expect "an .exe that is not the installer is refused" 1 "unexpected entries in $TMP/rel-exe: tablemax.exe" \
   bash "$FILES" "$TMP/rel-exe"
@@ -180,25 +195,33 @@ fi
 weird="$TMP/rel dir \$(touch pwned) * ; x"
 rel "$weird"
 mapfile -t lines < <(cd "$TMP/rel-meta-cwd" && bash "$FILES" "$weird" 2>&1)
-if [[ ${#lines[@]} -eq 3 && -f "${lines[0]}" && -f "${lines[1]}" && "${lines[2]}" == "$weird/T_1_x64-setup.exe" \
+if [[ ${#lines[@]} -eq 4 && -f "${lines[0]}" && -f "${lines[1]}" && "${lines[2]}" == "$weird/T_1_x64-setup.exe" \
+   && "${lines[3]}" == "$weird/T_1_universal.dmg" \
    && -z "$(ls -A "$TMP/rel-meta-cwd")" ]]; then
   ok "a directory name with spaces and shell metacharacters is listed as it is"
 else
   fail "a directory name with spaces and shell metacharacters is listed as it is (got: ${lines[*]})"
 fi
 
-# SHA256SUMS, when it is there, must cover every package (the Windows installer included).
-sums "$TMP/rel-ok" T_1_amd64.deb T_1_amd64.AppImage T_1_x64-setup.exe
-expect "SHA256SUMS is listed when present" 0 "$TMP/rel-ok/T_1_x64-setup.exe"$'\n'"$TMP/rel-ok/SHA256SUMS" \
+# SHA256SUMS, when it is there, must cover every package (the Windows installer and the DMG
+# included).
+sums "$TMP/rel-ok" T_1_amd64.deb T_1_amd64.AppImage T_1_x64-setup.exe T_1_universal.dmg
+expect "SHA256SUMS is listed when present" 0 "$TMP/rel-ok/T_1_universal.dmg"$'\n'"$TMP/rel-ok/SHA256SUMS" \
   bash "$FILES" "$TMP/rel-ok"
-cp -r "$TMP/rel-ok" "$TMP/rel-sums-linux"; sums "$TMP/rel-sums-linux" T_1_amd64.deb T_1_amd64.AppImage
+cp -r "$TMP/rel-ok" "$TMP/rel-sums-linux"; sums "$TMP/rel-sums-linux" T_1_amd64.deb T_1_amd64.AppImage T_1_universal.dmg
 expect "a SHA256SUMS without the Windows installer is refused" 1 \
   "SHA256SUMS does not list exactly the packages" bash "$FILES" "$TMP/rel-sums-linux"
+cp -r "$TMP/rel-ok" "$TMP/rel-sums-nodmg"; sums "$TMP/rel-sums-nodmg" T_1_amd64.deb T_1_amd64.AppImage T_1_x64-setup.exe
+expect "a SHA256SUMS without the DMG is refused" 1 \
+  "SHA256SUMS does not list exactly the packages" bash "$FILES" "$TMP/rel-sums-nodmg"
+cp -r "$TMP/rel-ok" "$TMP/rel-sums-dmg-old"; printf 'changed\n' >"$TMP/rel-sums-dmg-old/T_1_universal.dmg"
+expect "a SHA256SUMS that does not match the DMG is refused" 1 "T_1_universal.dmg: FAILED" \
+  bash "$FILES" "$TMP/rel-sums-dmg-old"
 cp -r "$TMP/rel-ok" "$TMP/rel-sums-old"; printf 'changed\n' >"$TMP/rel-sums-old/T_1_x64-setup.exe"
 expect "a SHA256SUMS that does not match a package is refused" 1 "T_1_x64-setup.exe: FAILED" \
   bash "$FILES" "$TMP/rel-sums-old"
 cp -r "$TMP/rel-ok" "$TMP/rel-sums-twice"
-sums "$TMP/rel-sums-twice" T_1_amd64.deb T_1_amd64.AppImage T_1_x64-setup.exe T_1_x64-setup.exe
+sums "$TMP/rel-sums-twice" T_1_amd64.deb T_1_amd64.AppImage T_1_x64-setup.exe T_1_x64-setup.exe T_1_universal.dmg
 expect "a SHA256SUMS that lists a package twice is refused" 1 \
   "SHA256SUMS does not list exactly the packages" bash "$FILES" "$TMP/rel-sums-twice"
 cp -r "$TMP/rel-ok" "$TMP/rel-sums-empty"; : >"$TMP/rel-sums-empty/SHA256SUMS"
@@ -208,28 +231,43 @@ expect "an empty SHA256SUMS is refused" 1 "SHA256SUMS does not list exactly the 
 # A line that is a bare file name (no hash) is still "listed" by name; only sha256sum --strict
 # refuses it, without --strict the line is skipped and the package it named goes unchecked.
 cp -r "$TMP/rel-ok" "$TMP/rel-sums-bare"
-(cd "$TMP/rel-sums-bare" && sha256sum -- T_1_amd64.AppImage T_1_x64-setup.exe >SHA256SUMS && echo T_1_amd64.deb >>SHA256SUMS)
+(cd "$TMP/rel-sums-bare" && sha256sum -- T_1_amd64.AppImage T_1_x64-setup.exe T_1_universal.dmg >SHA256SUMS \
+  && echo T_1_amd64.deb >>SHA256SUMS)
 expect "a SHA256SUMS line that is a bare file name without a hash is refused" 1 \
   "SHA256SUMS does not match the packages" bash "$FILES" "$TMP/rel-sums-bare"
 
 # --version: the exact names of the tag's version, not any name with the right ending.
 mk "$TMP/rel-named" "$TMP/rel-named/TableMax_1.2.3_amd64.deb" "$TMP/rel-named/TableMax_1.2.3_amd64.AppImage" \
-  "$TMP/rel-named/TableMax_1.2.3_x64-setup.exe"
+  "$TMP/rel-named/TableMax_1.2.3_x64-setup.exe" "$TMP/rel-named/TableMax_1.2.3_universal.dmg"
 mk "$TMP/rel-named-win" "$TMP/rel-named-win/TableMax_1.2.3_x64-setup.exe"
+mk "$TMP/rel-named-mac" "$TMP/rel-named-mac/TableMax_1.2.3_universal.dmg"
 expect "--version accepts the exact names" 0 "TableMax_1.2.3_x64-setup.exe" bash "$FILES" --version 1.2.3 "$TMP/rel-named"
+expect "--version accepts the exact DMG name" 0 "TableMax_1.2.3_universal.dmg" bash "$FILES" --version 1.2.3 "$TMP/rel-named"
+cp -r "$TMP/rel-named" "$TMP/rel-named-dmg-old"
+mv "$TMP/rel-named-dmg-old/TableMax_1.2.3_universal.dmg" "$TMP/rel-named-dmg-old/TableMax_1.2.2_universal.dmg"
+expect "--version refuses a DMG of another version" 1 "has no TableMax_1.2.3_universal.dmg" \
+  bash "$FILES" --version 1.2.3 "$TMP/rel-named-dmg-old"
+cp -r "$TMP/rel-named" "$TMP/rel-named-dmg-name"
+mv "$TMP/rel-named-dmg-name/TableMax_1.2.3_universal.dmg" "$TMP/rel-named-dmg-name/tablemax_1.2.3_universal.dmg"
+expect "--version refuses a DMG with another name" 1 "has no TableMax_1.2.3_universal.dmg" \
+  bash "$FILES" --version 1.2.3 "$TMP/rel-named-dmg-name"
 expect "--version refuses files of another version" 1 "has no TableMax_1.2.4_amd64.deb" \
   bash "$FILES" --version 1.2.4 "$TMP/rel-named"
 expect "--version refuses names that only end right" 1 "has no TableMax_1_amd64.AppImage" \
   bash "$FILES" --version 1 "$TMP/rel-ok"
 expect "--platform windows --version checks the installer only" 0 "TableMax_1.2.3_x64-setup.exe" \
   bash "$FILES" --platform windows --version 1.2.3 "$TMP/rel-named-win"
+expect "--platform macos --version checks the DMG only" 0 "TableMax_1.2.3_universal.dmg" \
+  bash "$FILES" --platform macos --version 1.2.3 "$TMP/rel-named-mac"
+expect "--platform macos --version refuses a DMG of another version" 1 "has no TableMax_1.2.4_universal.dmg" \
+  bash "$FILES" --platform macos --version 1.2.4 "$TMP/rel-named-mac"
 expect "--version without a usable value prints usage" 2 "Usage:" bash "$FILES" --version "" "$TMP/rel-named"
 
 # One platform's build artifact, before the publish job puts them together.
 mk "$TMP/rel-linux" "$TMP/rel-linux/T_1_amd64.deb" "$TMP/rel-linux/T_1_amd64.AppImage"
 expect "--platform linux lists the .deb and the AppImage without an installer" 0 \
   "$TMP/rel-linux/T_1_amd64.deb"$'\n'"$TMP/rel-linux/T_1_amd64.AppImage" bash "$FILES" --platform linux "$TMP/rel-linux"
-expect "--platform linux refuses a Windows installer" 1 "unexpected entries in $TMP/rel-ok: SHA256SUMS T_1_x64-setup.exe" \
+expect "--platform linux refuses a Windows installer and a DMG" 1 "unexpected entries in $TMP/rel-ok: SHA256SUMS T_1_universal.dmg T_1_x64-setup.exe" \
   bash "$FILES" --platform linux "$TMP/rel-ok"
 mk "$TMP/rel-linux-vite" "$TMP/rel-linux-vite/T.deb" "$TMP/rel-linux-vite/T.AppImage" "$TMP/rel-linux-vite/index.html"
 expect "--platform linux refuses a frontend build next to the packages (#60)" 1 "unexpected entries" \
@@ -237,9 +275,21 @@ expect "--platform linux refuses a frontend build next to the packages (#60)" 1 
 mk "$TMP/rel-windows" "$TMP/rel-windows/T_1_x64-setup.exe"
 expect "--platform windows lists the installer alone" 0 "$TMP/rel-windows/T_1_x64-setup.exe" \
   bash "$FILES" --platform windows "$TMP/rel-windows"
-expect "--platform windows refuses the Linux packages" 1 "unexpected entries in $TMP/rel-msi: T_1_amd64.AppImage T_1_amd64.deb T_1_x64_en-US.msi" \
+expect "--platform windows refuses the Linux packages and the DMG" 1 "unexpected entries in $TMP/rel-msi: T_1_amd64.AppImage T_1_amd64.deb T_1_universal.dmg T_1_x64_en-US.msi" \
   bash "$FILES" --platform windows "$TMP/rel-msi"
-expect "an unknown platform prints usage" 2 "Usage:" bash "$FILES" --platform macos "$TMP/rel-ok"
+mk "$TMP/rel-macos" "$TMP/rel-macos/T_1_universal.dmg"
+expect "--platform macos lists the DMG alone" 0 "$TMP/rel-macos/T_1_universal.dmg" \
+  bash "$FILES" --platform macos "$TMP/rel-macos"
+rel "$TMP/rel-macos-mixed"
+expect "--platform macos refuses the Linux packages and the installer" 1 "unexpected entries in $TMP/rel-macos-mixed: T_1_amd64.AppImage T_1_amd64.deb T_1_x64-setup.exe" \
+  bash "$FILES" --platform macos "$TMP/rel-macos-mixed"
+mk "$TMP/rel-macos-two" "$TMP/rel-macos-two/a_universal.dmg" "$TMP/rel-macos-two/b_universal.dmg"
+expect "--platform macos refuses two DMG" 1 "expected 1 macOS DMG (*_universal.dmg) in $TMP/rel-macos-two, found 2" \
+  bash "$FILES" --platform macos "$TMP/rel-macos-two"
+mk "$TMP/rel-macos-none"
+expect "--platform macos refuses a build without its DMG" 1 "expected 1 macOS DMG (*_universal.dmg) in $TMP/rel-macos-none, found 0" \
+  bash "$FILES" --platform macos "$TMP/rel-macos-none"
+expect "an unknown platform prints usage" 2 "Usage:" bash "$FILES" --platform darwin "$TMP/rel-ok"
 
 # README "Download" > Windows: its two PowerShell lines are run on Windows by the
 # smoke-windows job of release.yml. The same text in both, or the job tests something else.
@@ -452,12 +502,25 @@ if [[ ! -e "$TMP/notes/PWNED" && "$body_out" == *'`$(touch PWNED)` and ${version
 else
   fail "release-notes: shell syntax in the notes file is neither run nor expanded"
 fi
-for needle in "not signed" "Run anyway" "Get-FileHash" "SHA256SUMS" "macOS: not available yet"; do
+for needle in "not signed" "Run anyway" "Get-FileHash" "SHA256SUMS" "TableMax_0.3.0-beta.2_universal.dmg" \
+  "13.3 or later, Apple Silicon and Intel" "drag TableMax to Applications **first**" "signed ad hoc and not notarised" \
+  "Control-click TableMax" "Privacy & Security ▸ **Open Anyway**" "**macOS 15 and later**: only System Settings" \
+  "may hide this button" "shasum -a 256 -c SHA256SUMS --ignore-missing"; do
   if [[ "$body_out" != *"$needle"* ]]; then fail "release-notes: the install text says '$needle'"; continue; fi
   ok "release-notes: the install text says '$needle'"
 done
+# The quarantine shortcut is for the README's fallback only, with its warning; never in the notes.
+for needle in "xattr" "not available yet"; do
+  if [[ "$body_out" == *"$needle"* ]]; then fail "release-notes: the install text never says '$needle'"; continue; fi
+  ok "release-notes: the install text never says '$needle'"
+done
 expect "the repository has notes for its next release, 0.2.0-beta.1" 0 "docs/release-notes/0.2.0-beta.1.md" \
   bash "$NOTES" check 0.2.0-beta.1
+body_out="$(bash "$NOTES" body 0.2.0-beta.1 2>&1)"
+for needle in "xattr" "not available yet"; do
+  if [[ "$body_out" == *"$needle"* ]]; then fail "release-notes: the 0.2.0-beta.1 release text never says '$needle'"; continue; fi
+  ok "release-notes: the 0.2.0-beta.1 release text never says '$needle'"
+done
 
 # --- pinned AppImage tools -----------------------------------------------------------
 
@@ -1068,6 +1131,31 @@ for pair in "MIN_MACOS:$(jq -r '.bundle.macOS.minimumSystemVersion' "$conf")" \
     fail "release-smoke-macos.sh $name is '$(const "$name")', the shipped value is '$want'"
   fi
 done
+
+# --- macOS publication (release.yml publish, README) ----------------------------------
+
+# publish runs after the macOS smoke tests and downloads the DMG they tested.
+publish_job="$(sed -n '/^  publish:$/,$p' "$ROOT/.github/workflows/release.yml")"
+if [[ "$publish_job" == *"needs: [smoke, smoke-windows, smoke-macos]"* && "$publish_job" == *"name: tablemax-macos"* \
+   && "$publish_job" == *'dmg="packages/TableMax_${version}_universal.dmg"'* ]]; then
+  ok "release.yml: publish needs smoke-macos, downloads tablemax-macos and checks the DMG"
+else
+  fail "release.yml: publish needs smoke-macos, downloads tablemax-macos and checks the DMG"
+fi
+build_macos_job="$(sed -n '/^  build-macos:$/,/^  smoke-macos:$/p' "$ROOT/.github/workflows/release.yml")"
+if [[ "$build_macos_job" == *'bash scripts/release-files.sh --platform macos --version "$version" packages'* ]]; then
+  ok "release.yml: build-macos checks its artifact with release-files.sh --platform macos"
+else
+  fail "release.yml: build-macos checks its artifact with release-files.sh --platform macos"
+fi
+# The quarantine shortcut appears once in the README, as a fallback with its warning.
+xattr_warning="Only for a DMG you downloaded from the Releases page and checked against SHA256SUMS: this skips Apple's malware check for TableMax only. Prefer Open Anyway."
+readme_flat="$(tr -s ' \n' '  ' <"$ROOT/README.md")"
+if [[ "$(grep -c 'xattr' "$ROOT/README.md")" == 1 && "$readme_flat" == *"$xattr_warning"* ]]; then
+  ok "README: xattr appears once, with its warning"
+else
+  fail "README: xattr appears once, with its warning"
+fi
 
 echo
 if [[ $failures -eq 0 ]]; then echo "all release script tests passed"; else

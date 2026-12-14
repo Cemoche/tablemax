@@ -37,7 +37,6 @@ the list below.
 - Structure editing (the Structure view is read-only).
 - File import and export, the transfer center, bulk insert.
 - Multiple windows.
-- The macOS app and its menu (no macOS package yet).
 
 Keep this list up to date: a PR that switches one of these on in the default build removes
 its line, and a PR that merges a new hidden feature adds one.
