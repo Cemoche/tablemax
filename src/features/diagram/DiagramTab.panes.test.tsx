@@ -361,6 +361,7 @@ test("a database switch closes the diagram tab and cancels its read", async () =
   vi.mocked(ipc.schemaGraph).mockReturnValue(new Promise<SchemaGraph>(() => {}));
   vi.mocked(ipc.workspaceSwitchDatabase).mockResolvedValue({
     workspaceId: "w1",
+    security: { tls: "unknown" as const, sshTunnel: false },
     connectionId: "c1",
     dialect: "postgres",
     serverVersion: "16",

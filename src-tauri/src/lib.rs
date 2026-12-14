@@ -144,6 +144,8 @@ pub fn run() {
             commands::documents_fields,
             commands::document_get,
             commands::documents_cancel,
+            commands::documents_explain,
+            commands::documents_export,
             commands::collection_info,
             commands::database_stats,
             commands::mongo_queries_list,

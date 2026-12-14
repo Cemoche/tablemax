@@ -6,7 +6,7 @@ import { useConnections } from "../../stores/connections";
 import { type Workspace, capabilitiesOf } from "../../stores/workspaces";
 import { ConnectionPopover, engineLabel } from "./ConnectionPopover";
 import { tagClass, tintClass } from "./swatch";
-import { TlsIndicator, riskOf, tlsRiskLabel } from "./TlsIndicator";
+import { TlsIndicator, liveSecurity, riskOf, tlsRiskLabel } from "./TlsIndicator";
 import { formatRate, useThroughput } from "./throughput";
 
 const s = strings.statusPill;
@@ -121,15 +121,18 @@ export function StatusPill({ workspace, connectError = null, onEditConnection }:
   useEffect(() => {
     if (!counted) setFocusedRate(null);
   }, [counted]);
-  const risk = riskOf(cfg);
+  // An open session shows what it negotiated; otherwise the saved mode speaks (#612).
+  const risk = riskOf(cfg, liveSecurity(workspace));
   const name = [tagLabel, text, risk ? tlsRiskLabel(risk) : null, nameRate ? s.rateLabel(nameRate) : null]
     .filter(Boolean)
     .join(s.tagSeparator);
 
   return (
-    // The pill takes the free space; the wrapper's padding on its sides stays a drag area of
-    // the title bar (AppToolbar handles presses there).
-    <div data-pill-area="" className="relative flex min-w-0 flex-1 basis-48 justify-center px-4">
+    // The pill takes the free space; the gutters on its sides stay a drag area of the title
+    // bar (AppToolbar handles presses there). They give way first when the window is too
+    // narrow for the whole toolbar (#623): the window buttons never leave the window.
+    <div data-pill-area="" className="relative flex min-w-0 flex-1 basis-48 justify-center">
+      <span aria-hidden data-pill-gutter="" className="w-4 min-w-0 shrink-[1000]" />
       <button
         ref={trigger}
         type="button"
@@ -167,6 +170,7 @@ export function StatusPill({ workspace, connectError = null, onEditConnection }:
           </span>
         )}
       </button>
+      <span aria-hidden data-pill-gutter="" className="w-4 min-w-0 shrink-[1000]" />
       {open && (
         <ConnectionPopover
           workspace={workspace}
