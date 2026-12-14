@@ -56,7 +56,7 @@ import { SecretInput } from "./SecretInput";
 import { SshSection } from "./SshSection";
 import { SslSection } from "./SslSection";
 import { UrlImportDialog } from "./UrlImportDialog";
-import { flowTarget, useConnectFlow } from "./useConnectFlow";
+import { flowTarget, lowersSsl, useConnectFlow } from "./useConnectFlow";
 
 interface Props {
   /** null = new connection. */
@@ -355,6 +355,7 @@ export function ConnectionForm({
         setCfg((c) => withClickHousePort(c, { ...c, ssl: { ...c.ssl, mode } }));
         return { ...config, ssl: { ...config.ssl, mode } };
       },
+      canLower: lowersSsl,
       provideCa: () => setCaFocus((n) => n + 1),
     },
   );

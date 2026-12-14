@@ -259,16 +259,22 @@ export const strings = {
   tls: {
     certificateTitle: "Cannot verify the server's certificate",
     certificateExplain:
-      "The SSL mode of this connection checks the server's certificate. Provide the certificate of the authority (CA) that issued it, or connect without verifying it.",
+      "TableMax cannot confirm this is the real server. A server using its own (self-signed) certificate causes this; so does someone on the network posing as the server. Provide the server's CA certificate if you have it.",
     provideCa: "Provide the CA certificate",
     /** Sets the connection's SSL mode to Require, saves it and connects again. */
-    connectUnverified: "Connect without verifying (Require)",
-    unavailableTitle: "The server does not offer encryption",
-    unavailableExplain: "The SSL mode of this connection asks for an encrypted connection (TLS).",
+    connectUnverified: "Send my password to an unverified server (Require)",
+    /** What Require gives up, said above its button. */
+    unverifiedConsequence: "Without verification, whoever answers receives your password and every query and result.",
+    unavailableTitle: "Encryption refused",
+    unavailableExplain:
+      "This connection requires encryption. Anyone on the network path can cause this answer. Continue only for a server you know has no TLS, on a network you trust.",
     /** The other way to protect the connection, said under the explanation. */
     sshHint: "An SSH tunnel (Over SSH) can encrypt the connection up to the SSH server instead.",
     /** Sets the connection's SSL mode to Disable, saves it and connects again. */
-    connectUnencrypted: "Connect without encryption (Disable)",
+    connectUnencrypted: "Send my password unencrypted (Disable)",
+    /** What Disable gives up, said above its button. */
+    cleartextConsequence:
+      "Without encryption, your password, queries and results can be read and changed by anyone on the network path.",
     cancel: "Cancel",
   },
   /** SQL Server (plan 2026-12-08 SQL Server step 1): each task adds keys to its own part only. */

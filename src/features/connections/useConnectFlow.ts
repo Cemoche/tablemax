@@ -10,6 +10,7 @@ import {
   isTlsUnavailable,
   toAppError,
 } from "../../lib/errors";
+import { sslModesFor } from "../../lib/ssl";
 import { strings } from "../../lib/strings";
 import type { AppError, ConnectionConfig, SshAuth, SslMode } from "../../lib/types";
 
@@ -33,14 +34,33 @@ export type FlowPrompt =
 /** The SSL mode a TLS refusal can be answered with: it no longer checks what failed. */
 const LOWER_TO: Record<TlsProblem, SslMode> = { certificate: "require", unavailable: "disable" };
 
-/** What a flow can do about a TLS refusal (#588); without `lowerSsl`, the refusal is reported. */
+/** The SSL modes, from the weakest. */
+const STRENGTH: SslMode[] = ["disable", "prefer", "require", "verifyCa", "verifyFull"];
+
+/**
+ * `mode` is strictly weaker than `cfg`'s SSL mode and offered by its driver: only then can a
+ * TLS refusal be answered with it (a refusal in Require that Require cannot get past is
+ * reported, never asked about, #588).
+ */
+export function lowersSsl(mode: SslMode, cfg: ConnectionConfig): boolean {
+  return STRENGTH.indexOf(mode) < STRENGTH.indexOf(cfg.ssl.mode) && sslModesFor(cfg.kind).includes(mode);
+}
+
+/**
+ * What a flow can do about a TLS refusal (#588). The question is asked only with `lowerSsl`
+ * and when `canLower` says the mode it offers lowers the connection's; otherwise the
+ * refusal is reported.
+ */
 export interface TlsHandlers<C> {
   /**
-   * "Connect without verifying / encryption": puts `mode` on the connection (saved where the
-   * connection is) and returns the context to connect again with. A rejection is handled like
-   * the connect's own (a secret the save asks for is prompted, then the lowering is retried).
+   * "Send my password to an unverified server / unencrypted": puts `mode` on the connection
+   * (saved where the connection is) and returns the context to connect again with. A
+   * rejection is handled like the connect's own (a secret the save asks for is prompted, then
+   * the lowering is retried).
    */
   lowerSsl?: (mode: SslMode, secrets: FlowSecrets, context: C) => Promise<C>;
+  /** Whether `mode` lowers the context's SSL mode (`lowersSsl` for a ConnectionConfig). */
+  canLower?: (mode: SslMode, context: C) => boolean;
   /** "Provide the CA certificate": the flow ends, the caller shows where the CA file goes. */
   provideCa?: (context: C) => void;
 }
@@ -69,10 +89,16 @@ export function flowTarget(cfg: ConnectionConfig): FlowTarget {
 }
 
 /**
- * The prompt an error asks for, or null when the flow cannot continue. `tls`: a TLS refusal
- * may be asked about (the flow can lower the mode, and has not done it yet).
+ * The prompt an error asks for, or null when the flow cannot continue. `lowerable`: whether
+ * a TLS refusal may be answered with that mode (the flow can lower the connection's mode to
+ * it, and has not lowered it yet).
  */
-function promptFor(err: AppError, secrets: FlowSecrets, target: FlowTarget, tls: boolean): FlowPrompt | null {
+function promptFor(
+  err: AppError,
+  secrets: FlowSecrets,
+  target: FlowTarget,
+  lowerable: (mode: SslMode) => boolean,
+): FlowPrompt | null {
   // A secret that was given (typed, or stored for the SSH one) was rejected: say so.
   const secret = (kind: SecretPromptKind, rejected: boolean): FlowPrompt => ({
     kind,
@@ -87,8 +113,10 @@ function promptFor(err: AppError, secrets: FlowSecrets, target: FlowTarget, tls:
   if (isHostKeyUnknown(err)) {
     return { kind: "hostKey", fingerprint: err.message, host: err.host ?? target.host };
   }
-  if (tls && isCertificateUntrusted(err)) return { kind: "tls", problem: "certificate", message: err.message };
-  if (tls && isTlsUnavailable(err)) return { kind: "tls", problem: "unavailable", message: err.message };
+  const tls = (problem: TlsProblem): FlowPrompt | null =>
+    lowerable(LOWER_TO[problem]) ? { kind: "tls", problem, message: err.message } : null;
+  if (isCertificateUntrusted(err)) return tls("certificate");
+  if (isTlsUnavailable(err)) return tls("unavailable");
   return null;
 }
 
@@ -97,8 +125,9 @@ function promptFor(err: AppError, secrets: FlowSecrets, target: FlowTarget, tls:
  * (a secret to type, a host key to trust, a TLS refusal to answer): a reconnect then runs the
  * flow (#123).
  */
-export function flowPrompts(err: AppError, target: FlowTarget): boolean {
-  return promptFor(err, { password: null, sshSecret: null, acceptFingerprint: null }, target, true) !== null;
+export function flowPrompts(err: AppError, target: FlowTarget, cfg?: ConnectionConfig): boolean {
+  const lowerable = (mode: SslMode) => (cfg ? lowersSsl(mode, cfg) : true);
+  return promptFor(err, { password: null, sshSecret: null, acceptFingerprint: null }, target, lowerable) !== null;
 }
 
 /** `secrets` with the prompt's answer applied. */
@@ -123,11 +152,12 @@ function answered(secrets: FlowSecrets, prompt: FlowPrompt, value: string): Flow
  * cancels a prompt; it rejects with any other error — a changed host key rejects with
  * `strings.ssh.hostKeyChanged`, never prompting.
  *
- * With `tls.lowerSsl`, a TLS refusal (a certificate that failed verification, a server
- * without TLS) asks too (#588): Cancel ends the flow; "Provide the CA certificate" ends it
- * through `tls.provideCa`; "Connect without verifying / encryption" lowers the mode
- * (`require` / `disable`) through `lowerSsl`, then runs once more. Only that choice lowers
- * it, and only once per flow: a TLS refusal after it is reported.
+ * With `tls.lowerSsl`, a TLS refusal (a certificate that failed verification, encryption
+ * refused) asks too (#588), when `tls.canLower` says the mode it offers (`require` /
+ * `disable`) is weaker than the connection's: Cancel ends the flow; "Provide the CA
+ * certificate" ends it through `tls.provideCa`; the lowering button lowers the mode through
+ * `lowerSsl`, then runs once more. Only that choice lowers it, and only once per flow: a TLS
+ * refusal after it is reported.
  *
  * `context` (e.g. the connection) is bound to one `start`: every attempt of that flow
  * gets it, and `context` exposes it while the flow's prompt is open. `target`
@@ -142,7 +172,9 @@ export function useConnectFlow<C, T>(
   run: (secrets: FlowSecrets, context: C) => Promise<T>,
   tls: TlsHandlers<C> = {},
 ) {
-  const [active, setActive] = useState<{ prompt: FlowPrompt; context: C } | null>(null);
+  /** `key`: one per question asked, so a question that replaces another one remounts. */
+  const [active, setActive] = useState<{ prompt: FlowPrompt; context: C; key: number } | null>(null);
+  const askedRef = useRef(0);
   const runRef = useRef(run);
   runRef.current = run;
   const tlsRef = useRef(tls);
@@ -171,7 +203,7 @@ export function useConnectFlow<C, T>(
       const ask = (prompt: FlowPrompt) =>
         new Promise<string | null>((resolve) => {
           answerRef.current = resolve;
-          setActive({ prompt, context });
+          setActive({ prompt, context, key: ++askedRef.current });
         });
       let secrets = initial;
       /** The mode chosen in the TLS prompt, until the lowering went through. */
@@ -195,8 +227,12 @@ export function useConnectFlow<C, T>(
             if (isHostKeyChanged(err)) {
               throw { kind: err.kind, message: strings.ssh.hostKeyChanged(err.message, err.host) };
             }
-            const canLower = !lowered && lowering === null && tlsRef.current.lowerSsl !== undefined;
-            const next = promptFor(err, secrets, tgt, canLower);
+            const lowerable = (mode: SslMode) =>
+              !lowered &&
+              lowering === null &&
+              tlsRef.current.lowerSsl !== undefined &&
+              (tlsRef.current.canLower?.(mode, context) ?? false);
+            const next = promptFor(err, secrets, tgt, lowerable);
             if (!next) throw e;
             const value = await ask(next);
             if (value === null || !current()) return undefined;
@@ -239,6 +275,8 @@ export function useConnectFlow<C, T>(
   return {
     start,
     prompt: active?.prompt ?? null,
+    /** Changes with each question asked: the `key` of the prompt's component. */
+    promptKey: active?.key ?? 0,
     /** The context of the flow whose prompt is open. */
     context: active?.context ?? null,
     submit,

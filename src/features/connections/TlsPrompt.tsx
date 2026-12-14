@@ -48,15 +48,15 @@ export function TlsPrompt({ problem, message, onLower, onProvideCa, onCancel }: 
         <p className="mb-2 font-semibold">{message}</p>
         <p className="mb-3 text-muted">{certificate ? strings.tls.certificateExplain : strings.tls.unavailableExplain}</p>
         {!certificate && <p className="mb-3 text-muted">{strings.tls.sshHint}</p>}
-        {/* What the lowering button does, said before it is pressed. */}
+        {/* What the lowering button gives up, said before it is pressed. */}
         <p role="note" className="mb-3 text-sm text-warning">
-          {certificate ? strings.ssl.unverifiedWarning : strings.ssl.cleartextWarning}
+          {certificate ? strings.tls.unverifiedConsequence : strings.tls.cleartextConsequence}
         </p>
         <div className="flex flex-wrap items-center justify-end gap-2">
           <button
             type="button"
             onClick={onLower}
-            className="mr-auto rounded-sm border border-border px-3 py-1 outline-none focus-visible:focus-ring"
+            className="mr-auto rounded-sm border border-border px-3 py-1 text-danger-text outline-none focus-visible:focus-ring"
           >
             {certificate ? strings.tls.connectUnverified : strings.tls.connectUnencrypted}
           </button>

@@ -382,7 +382,7 @@ test("a changed SSH host key on a restored connection opened from the list is sh
 describe("a connection refused for its TLS, opened from the list (#588)", () => {
   const UNTRUSTED =
     "The server's certificate is not issued by an authority this computer trusts (it may be self-signed).";
-  const NO_TLS = "This server does not offer an encrypted connection (TLS).";
+  const NO_TLS = "The server, or something on the network path, refused an encrypted connection (TLS).";
   const remote = cfg({ host: "db.example.test", passwordMode: "keyring", ssl: { ...cfg().ssl, mode: "verifyFull" } });
 
   /** The connection list on screen (the restored workspace stays behind it). */

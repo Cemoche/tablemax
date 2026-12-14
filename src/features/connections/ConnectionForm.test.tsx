@@ -483,7 +483,7 @@ test("Test shows the changed host key explanation", async () => {
 describe("a TLS refusal on Test (#588)", () => {
   const UNTRUSTED =
     "The server's certificate is not issued by an authority this computer trusts (it may be self-signed).";
-  const NO_TLS = "This server does not offer an encrypted connection (TLS).";
+  const NO_TLS = "The server, or something on the network path, refused an encrypted connection (TLS).";
   const remote: ConnectionConfig = {
     ...saved,
     host: "db.example.test",

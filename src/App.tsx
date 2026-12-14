@@ -10,7 +10,7 @@ import { ConnectionForm } from "./features/connections/ConnectionForm";
 import { ImportDialog } from "./features/connections/ImportDialog";
 import { ConnectionList } from "./features/connections/ConnectionList";
 import { WelcomePane } from "./features/connections/WelcomePane";
-import { flowPrompts, flowTarget, useConnectFlow } from "./features/connections/useConnectFlow";
+import { flowPrompts, flowTarget, lowersSsl, useConnectFlow } from "./features/connections/useConnectFlow";
 import { sqliteFileDraft } from "./features/connections/connectionDraft";
 import { isHostKeyChanged, toAppError } from "./lib/errors";
 import * as ipc from "./lib/ipc";
@@ -172,14 +172,18 @@ function App() {
       return true;
     },
     {
-      // A refused TLS (#588), on the user's click only: the saved connection takes the lower
+      // A refused TLS (#588), on the user's click only: the saved connection, as it is in the
+      // store now (another window may have changed it since the flow started), takes the lower
       // mode through the ordinary save (which asks for its secrets again: a TLS change is part
       // of its identity), then it connects again. Its clean form shows the saved mode.
       lowerSsl: async (mode, s, cfg) => {
-        const saved = await useConnections.getState().save({ ...cfg, ssl: { ...cfg.ssl, mode } }, s.password, s.sshSecret);
+        const current = useConnections.getState().items.find((c) => c.id === cfg.id) ?? cfg;
+        const lowered = { ...current, ssl: { ...current.ssl, mode } };
+        const saved = await useConnections.getState().save(lowered, s.password, s.sshSecret);
         if (!formDirty.current) setForm((f) => (f && f.connection?.id === saved.id ? { ...f, connection: saved } : f));
         return saved;
       },
+      canLower: lowersSsl,
       provideCa: (cfg) => showForm(cfg, true),
     },
   );
@@ -276,7 +280,7 @@ function App() {
     } catch (e) {
       const err = toAppError(e);
       const cfg = useConnections.getState().items.find((c) => c.id === connectionId);
-      if (cfg && flowPrompts(err, flowTarget(cfg))) {
+      if (cfg && flowPrompts(err, flowTarget(cfg), cfg)) {
         void open(cfg);
         return;
       }

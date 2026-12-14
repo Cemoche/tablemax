@@ -6,7 +6,7 @@ import { expectModalFocus } from "../../test/modalFocus";
 import { TlsPrompt } from "./TlsPrompt";
 
 const UNTRUSTED = "The server's certificate is not issued by an authority this computer trusts (it may be self-signed).";
-const NO_TLS = "This server does not offer an encrypted connection (TLS).";
+const NO_TLS = "The server, or something on the network path, refused an encrypted connection (TLS).";
 
 const handlers = () => ({ onLower: vi.fn(), onProvideCa: vi.fn(), onCancel: vi.fn() });
 
@@ -15,9 +15,13 @@ test("a certificate refusal: why, what Require means, and the three choices", ()
   expect(screen.getByRole("dialog", { name: strings.tls.certificateTitle })).toBeInTheDocument();
   expect(screen.getByText(UNTRUSTED)).toBeInTheDocument();
   expect(screen.getByText(strings.tls.certificateExplain)).toBeInTheDocument();
-  expect(screen.getByRole("note")).toHaveTextContent(strings.ssl.unverifiedWarning);
+  expect(screen.getByRole("note")).toHaveTextContent(strings.tls.unverifiedConsequence);
   const names = screen.getAllByRole("button").map((b) => b.textContent);
   expect(names).toEqual([strings.tls.connectUnverified, strings.tls.cancel, strings.tls.provideCa]);
+  // The lowering button reads as a danger, and is not the focused (default) one.
+  const lower = screen.getByRole("button", { name: strings.tls.connectUnverified });
+  expect(lower).toHaveClass("text-danger-text");
+  expect(lower).not.toHaveFocus();
 });
 
 test("a server without TLS: why, the SSH hint, what Disable means, and two choices", () => {
@@ -25,9 +29,10 @@ test("a server without TLS: why, the SSH hint, what Disable means, and two choic
   expect(screen.getByRole("dialog", { name: strings.tls.unavailableTitle })).toBeInTheDocument();
   expect(screen.getByText(NO_TLS)).toBeInTheDocument();
   expect(screen.getByText(strings.tls.sshHint)).toBeInTheDocument();
-  expect(screen.getByRole("note")).toHaveTextContent(strings.ssl.cleartextWarning);
+  expect(screen.getByRole("note")).toHaveTextContent(strings.tls.cleartextConsequence);
   const names = screen.getAllByRole("button").map((b) => b.textContent);
   expect(names).toEqual([strings.tls.connectUnencrypted, strings.tls.cancel]);
+  expect(screen.getByRole("button", { name: strings.tls.connectUnencrypted })).toHaveClass("text-danger-text");
 });
 
 test("each button calls its own handler", async () => {
