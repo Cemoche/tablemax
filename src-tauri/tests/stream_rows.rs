@@ -265,6 +265,42 @@ impl Fx {
         }
     }
 
+    /// After a reader went away. PostgreSQL and SQLite: the session is released and
+    /// usable. MySQL / MariaDB: its connection was closed unread (#646): the session is
+    /// lost and the server no longer has the connection (so no lock, no transaction).
+    async fn assert_after_reader_gone(&self, id: Option<CellValue>) {
+        let k = self.kind;
+        if !matches!(k, DriverKind::MySql | DriverKind::MariaDb) {
+            self.assert_released(id).await;
+            return self.assert_usable().await;
+        }
+        let e = self
+            .s
+            .query(&plain("SELECT 1".into()))
+            .await
+            .expect_err("the session is lost");
+        assert_eq!(e.kind, ErrorKind::ConnectionLost, "{k:?}");
+        let id = sql_int(&id.expect("connection id"));
+        let o = self.other().await;
+        let gone = tokio::time::timeout(DEADLINE, async {
+            loop {
+                let rs = o
+                    .query(&plain(format!(
+                        "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = {id}"
+                    )))
+                    .await
+                    .unwrap();
+                if rs.rows[0][0] == CellValue::Int(0) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        assert!(gone.is_ok(), "{k:?}: the server still has the connection");
+        o.close().await.unwrap();
+    }
+
     /// The session answers a plain query, then streams `big` whole.
     async fn assert_usable(&self) {
         let k = self.kind;
@@ -778,8 +814,7 @@ async fn stream_is_incremental() {
         }
         drop(rx);
         ends_cancelled(k, task, "reader gone").await;
-        fx.assert_released(id).await;
-        fx.assert_usable().await;
+        fx.assert_after_reader_gone(id).await;
     }
 }
 
@@ -921,7 +956,7 @@ async fn cancel_with_params_clears_the_bound_values() {
 // Multi-threaded like the app: a cancel's own connection (TLS, auth) must not starve
 // the driver task that reads up to the server's error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dropped_receiver_stops_and_session_survives() {
+async fn dropped_receiver_stops_the_statement() {
     for fx in all_fixtures().await {
         let k = fx.kind;
         let id = fx.backend_id().await;
@@ -930,8 +965,7 @@ async fn dropped_receiver_stops_and_session_survives() {
         // Gone with 12 GB left to read: the driver stops the statement instead.
         drop(rx);
         ends_cancelled(k, task, "reader gone").await;
-        fx.assert_released(id).await;
-        fx.assert_usable().await;
+        fx.assert_after_reader_gone(id).await;
     }
 }
 
