@@ -136,16 +136,27 @@ pub struct RespLimits {
     pub max_depth: usize,
     /// Bytes of one status or error line.
     pub max_line: u64,
+    /// Bytes of one whole reply (everything from its first byte to its last, nested
+    /// values included), counted afresh for each top-level reply.
+    pub max_reply_bytes: u64,
 }
 
-/// The limits of every Redis connection. A bulk string is at most 512 MiB on a Redis
-/// server (`proto-max-bulk-len`); no command of TableMax nests more than a few levels;
-/// 4 Mi elements is four times the largest console reply the plan tests (Task 7).
+/// Digits of an integer, a bulk length or an array length: an `i64` has at most 19
+/// (`-9223372036854775808`), so 20 leaves room for one leading zero and refuses a line
+/// of digits that never ends.
+pub const MAX_DIGITS: u8 = 20;
+
+/// The limits of the browser's connection. A bulk string is at most 512 MiB on a Redis
+/// server (`proto-max-bulk-len`), but a reply of the browser is never more than 64 MiB
+/// (its strings are read 1 MiB at a time, 16 MiB at most, and its lists a page at a
+/// time); no command of TableMax nests more than a few levels; 4 Mi elements is four
+/// times the largest console reply the plan tests. The console (Task 7) picks its own.
 pub const RESP_LIMITS: RespLimits = RespLimits {
     max_bulk: 512 * 1024 * 1024,
     max_elements: 4 * 1024 * 1024,
     max_depth: 32,
     max_line: 1024 * 1024,
+    max_reply_bytes: 64 * 1024 * 1024,
 };
 
 /// Why [`RespGuard`] cut the connection.
@@ -161,12 +172,12 @@ pub enum Violation {
     TooManyElements,
     TooDeep,
     LineTooLong,
+    ReplyTooLarge,
 }
 
 impl Violation {
-    /// The fixed message of the error the connection ends with.
-    pub fn message(self) -> String {
-        let l = RESP_LIMITS;
+    /// The fixed message of the error the connection ends with, under the limits `l`.
+    pub fn message(self, l: &RespLimits) -> String {
         match self {
             Violation::TlsRecord => CLOSED_ON_PLAIN.into(),
             Violation::NotRedis => {
@@ -193,6 +204,10 @@ impl Violation {
             Violation::LineTooLong => format!(
                 "the server sent a status or error line of more than {} MiB; the connection was closed",
                 l.max_line / (1024 * 1024)
+            ),
+            Violation::ReplyTooLarge => format!(
+                "the server sent a reply of more than {} MiB; the connection was closed",
+                l.max_reply_bytes / (1024 * 1024)
             ),
         }
     }
@@ -242,6 +257,8 @@ struct Scanner {
     open: Vec<u64>,
     /// Elements announced so far in the reply being read.
     elements: u64,
+    /// Bytes read so far of the reply being read.
+    reply_bytes: u64,
 }
 
 impl Scanner {
@@ -254,13 +271,24 @@ impl Scanner {
             at: At::Type,
             open: Vec::new(),
             elements: 0,
+            reply_bytes: 0,
         }
+    }
+
+    /// `n` more bytes of the reply being read.
+    fn count(&mut self, n: u64) -> Result<(), Violation> {
+        self.reply_bytes = self.reply_bytes.saturating_add(n);
+        if self.reply_bytes > self.limits.max_reply_bytes {
+            return Err(Violation::ReplyTooLarge);
+        }
+        Ok(())
     }
 
     fn feed(&mut self, mut bytes: &[u8]) -> Result<(), Violation> {
         while let Some(&b) = bytes.first() {
             if let At::Payload { left } = self.at {
                 let n = left.min(bytes.len() as u64);
+                self.count(n)?;
                 bytes = &bytes[n as usize..];
                 self.at = if n == left {
                     At::PayloadCr
@@ -269,6 +297,7 @@ impl Scanner {
                 };
                 continue;
             }
+            self.count(1)?;
             self.byte(b)?;
             bytes = &bytes[1..];
         }
@@ -345,6 +374,7 @@ impl Scanner {
                         value,
                         cr,
                     },
+                    b'0'..=b'9' if digits >= MAX_DIGITS => return Err(self.broken()),
                     b'0'..=b'9' => {
                         let value = value
                             .checked_mul(10)
@@ -395,6 +425,12 @@ impl Scanner {
             }
             _ if neg => Err(self.broken()),
             b'$' if value > self.limits.max_bulk => Err(Violation::BulkTooLarge),
+            // The string and its `\r\n` cannot fit in the reply: no need to wait for them.
+            b'$' if self.reply_bytes.saturating_add(value).saturating_add(2)
+                > self.limits.max_reply_bytes =>
+            {
+                Err(Violation::ReplyTooLarge)
+            }
             b'$' => {
                 self.at = At::Payload { left: value };
                 Ok(())
@@ -427,18 +463,27 @@ impl Scanner {
             self.open.pop();
         }
         self.elements = 0;
+        self.reply_bytes = 0;
         self.answered = true;
     }
 }
 
 /// What a [`RespGuard`] saw, readable after the connection failed.
-#[derive(Clone, Default, Debug)]
-pub struct GuardReport(Arc<OnceLock<Violation>>);
+#[derive(Clone, Debug)]
+pub struct GuardReport {
+    seen: Arc<OnceLock<Violation>>,
+    limits: RespLimits,
+}
 
 impl GuardReport {
     /// Why the guard cut the connection, if it did.
     pub fn violation(&self) -> Option<Violation> {
-        self.0.get().copied()
+        self.seen.get().copied()
+    }
+
+    /// The message of that violation, under the guard's limits.
+    pub fn message(&self) -> Option<String> {
+        self.violation().map(|v| v.message(&self.limits))
     }
 }
 
@@ -455,7 +500,10 @@ pub struct RespGuard<S> {
 impl<S> RespGuard<S> {
     /// `plain`: the stream has no TLS (a TLS record from the server then means "TLS port").
     pub fn new(inner: S, plain: bool, limits: RespLimits) -> (Self, GuardReport) {
-        let report = GuardReport::default();
+        let report = GuardReport {
+            seen: Arc::default(),
+            limits,
+        };
         let guard = Self {
             inner,
             scan: Scanner::new(limits, plain),
@@ -465,8 +513,9 @@ impl<S> RespGuard<S> {
     }
 }
 
-fn cut(v: Violation) -> io::Error {
-    io::Error::new(io::ErrorKind::ConnectionAborted, v.message())
+fn cut(report: &GuardReport) -> io::Error {
+    let message = report.message().unwrap_or_default();
+    io::Error::new(io::ErrorKind::ConnectionAborted, message)
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for RespGuard<S> {
@@ -476,16 +525,16 @@ impl<S: AsyncRead + Unpin> AsyncRead for RespGuard<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if let Some(v) = this.report.violation() {
-            return Poll::Ready(Err(cut(v)));
+        if this.report.violation().is_some() {
+            return Poll::Ready(Err(cut(&this.report)));
         }
         let before = buf.filled().len();
         ready!(Pin::new(&mut this.inner).poll_read(cx, buf))?;
         if let Err(v) = this.scan.feed(&buf.filled()[before..]) {
             // Nothing of what broke the rules reaches the parser.
             buf.set_filled(before);
-            let _ = this.report.0.set(v);
-            return Poll::Ready(Err(cut(v)));
+            let _ = this.report.seen.set(v);
+            return Poll::Ready(Err(cut(&this.report)));
         }
         Poll::Ready(Ok(()))
     }
@@ -641,10 +690,14 @@ mod tests {
 
     #[test]
     fn announced_sizes_are_bounded_before_any_byte_of_them() {
-        // 512 MiB is a legal string: accepted, and nothing is kept for it.
-        let s = scan(b"$536870912\r\nabc").unwrap();
-        assert_eq!(s.at, At::Payload { left: 536_870_909 });
-        // One byte more, or an absurd length: refused at once.
+        // 64 MiB (less the `\r\n` and the header) is the largest string of a reply:
+        // accepted, and nothing is kept for it.
+        let s = scan(b"$67108851\r\nabc").unwrap();
+        assert_eq!(s.at, At::Payload { left: 67_108_848 });
+        // One byte more cannot fit in the reply: refused at once, before its bytes.
+        assert_eq!(verdict(b"$67108852\r\n"), Err(Violation::ReplyTooLarge));
+        assert_eq!(verdict(b"$536870912\r\n"), Err(Violation::ReplyTooLarge));
+        // Beyond what Redis itself sends, or an absurd length: refused at once.
         assert_eq!(verdict(b"$536870913\r\n"), Err(Violation::BulkTooLarge));
         assert_eq!(
             verdict(b"$9223372036854775807\r\n"),
@@ -677,6 +730,44 @@ mod tests {
         fits.extend(std::iter::repeat_n(b'a', 1024 * 1024 - 1));
         fits.extend_from_slice(b"\r\n");
         assert!(scan(&fits).is_ok());
+        // A number that never ends: 20 digits at most (a leading zero allowed).
+        assert!(scan(b":09223372036854775807\r\n").is_ok());
+        let mut zeros = b":".to_vec();
+        zeros.extend(std::iter::repeat_n(b'0', 1024 * 1024));
+        let mut s = Scanner::new(RESP_LIMITS, true);
+        assert_eq!(s.feed(&zeros), Err(Violation::NotRedis));
+        assert_eq!(
+            verdict(b"+OK\r\n$000000000000000000001\r\n"),
+            Err(Violation::Malformed)
+        );
+        assert_eq!(
+            verdict(b"+OK\r\n*-000000000000000000001\r\n"),
+            Err(Violation::Malformed)
+        );
+    }
+
+    #[test]
+    fn byte_budget_is_per_reply() {
+        let limits = RespLimits {
+            max_reply_bytes: 24,
+            ..RESP_LIMITS
+        };
+        let mut s = Scanner::new(limits, true);
+        // 23 bytes each: two replies, each within its budget.
+        s.feed(b"*2\r\n$4\r\nabcd\r\n$3\r\nxyz\r\n").unwrap();
+        s.feed(b"*2\r\n$4\r\nabcd\r\n$3\r\nxyz\r\n").unwrap();
+        // A status line that goes past it, byte by byte.
+        let mut t = Scanner::new(limits, true);
+        let long = b"+0123456789012345678901234\r\n";
+        assert_eq!(
+            long.iter().try_for_each(|b| t.feed(&[*b])),
+            Err(Violation::ReplyTooLarge)
+        );
+        // A bulk string announced past it, before its bytes.
+        let mut u = Scanner::new(limits, true);
+        assert_eq!(u.feed(b"*2\r\n$14\r\n"), Err(Violation::ReplyTooLarge));
+        let mut v = Scanner::new(limits, true);
+        assert!(v.feed(b"*2\r\n$13\r\n").is_ok());
     }
 
     #[test]
@@ -710,7 +801,11 @@ mod tests {
         let mut buf = Vec::new();
         let e = guard.read_to_end(&mut buf).await.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::ConnectionAborted);
-        assert_eq!(e.to_string(), Violation::TooManyElements.message());
+        assert_eq!(
+            e.to_string(),
+            Violation::TooManyElements.message(&RESP_LIMITS)
+        );
+        assert_eq!(report.message(), Some(e.to_string()));
         assert_eq!(report.violation(), Some(Violation::TooManyElements));
         // Nothing of the read that broke the rules got through, and the stream stays cut.
         assert!(buf.is_empty(), "{buf:?}");

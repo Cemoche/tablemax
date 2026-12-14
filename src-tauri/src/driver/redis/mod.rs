@@ -22,6 +22,7 @@ pub mod key;
 pub mod server;
 pub mod stream;
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -130,9 +131,44 @@ fn closed() -> AppError {
     AppError::new(ErrorKind::ConnectionLost, "the connection is closed")
 }
 
-/// At most 200 characters of a server's text, printable only.
+/// Invisible characters that change how the text around them shows: bidirectional
+/// overrides and isolates, zero-width characters, the soft hyphen, tags (Unicode
+/// format characters, category Cf).
+fn is_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+/// At most 200 characters of a server's text: no control nor format character.
 fn cut_text(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).take(200).collect()
+    s.chars()
+        .filter(|c| !c.is_control() && !is_format(*c))
+        .take(200)
+        .collect()
+}
+
+/// A server's error code and detail as one cut text (the code is the server's too: one
+/// word of any length).
+fn server_words(code: &str, detail: &str) -> String {
+    cut_text(&format!("{code} {detail}")).trim_end().to_string()
 }
 
 /// A refused `AUTH` (spec R14): fixed messages for what Redis says, never the command.
@@ -146,7 +182,7 @@ fn auth_refused(code: &str, detail: &str) -> AppError {
     } else if detail.contains("invalid password") {
         "authentication failed: wrong password".into()
     } else {
-        format!("authentication failed: {code} {}", cut_text(detail))
+        format!("authentication failed: {}", server_words(code, detail))
     };
     AppError::new(ErrorKind::Auth, message)
 }
@@ -158,11 +194,19 @@ fn server_error(e: &ServerError) -> AppError {
     if e.code() == "NOAUTH" {
         return needs_password();
     }
-    let detail = e.details().map(cut_text).unwrap_or_default();
-    AppError::new(
-        ErrorKind::Query,
-        format!("{} {detail}", e.code()).trim_end().to_string(),
-    )
+    let words = server_words(e.code(), e.details().unwrap_or_default());
+    AppError::new(ErrorKind::Query, words)
+}
+
+/// A `SELECT db` the server refused.
+fn select_refused(db: u32, e: &ServerError) -> AppError {
+    if e.details().is_some_and(|d| d.contains("out of range")) {
+        return AppError::new(
+            ErrorKind::Invalid,
+            format!("database {db} does not exist on this server"),
+        );
+    }
+    server_error(e)
 }
 
 /// How a failed connect attempt is told (spec R13, R14). `report`: what the stream guard
@@ -175,8 +219,8 @@ fn connect_error(
     password: Option<&str>,
 ) -> AppError {
     use redis::ErrorKind as K;
-    let err = if let Some(v) = report.violation() {
-        AppError::new(ErrorKind::Connection, v.message())
+    let err = if let Some(v) = report.message() {
+        AppError::new(ErrorKind::Connection, v)
     } else {
         let detail = e.detail().unwrap_or_default();
         match e.kind() {
@@ -197,7 +241,10 @@ fn connect_error(
                     )
                 }
             }
-            K::Parse => AppError::new(ErrorKind::Connection, Violation::NotRedis.message()),
+            K::Parse => AppError::new(
+                ErrorKind::Connection,
+                Violation::NotRedis.message(&RESP_LIMITS),
+            ),
             K::Io if e.is_connection_dropped() && !tls => {
                 AppError::new(ErrorKind::Connection, stream::CLOSED_ON_PLAIN)
             }
@@ -219,11 +266,7 @@ fn connect_error(
 
 /// Opens a Redis session (see the module docs).
 pub async fn connect_redis(p: &ConnectParams) -> AppResult<AnySession> {
-    let db = database_index(p.database.as_deref())?;
-    let creds = Credentials::of(p);
-    let io = stream::open(p).await?;
-    let tls = p.ssl.mode != SslMode::Disable;
-    let session = RedisSession::start(io, db, creds, tls).await?;
+    let session = RedisSession::connect(p).await?;
     Ok(AnySession::KeyValue(Arc::new(session)))
 }
 
@@ -282,6 +325,8 @@ pub struct RedisSession {
     /// The database of the connection settings.
     db: u32,
     report: GuardReport,
+    /// The databases the server took a `SELECT` of, alone ([`Self::check_database`]).
+    checked: Mutex<HashSet<u32>>,
 }
 
 impl std::fmt::Debug for RedisSession {
@@ -311,6 +356,16 @@ fn command(name: &str, args: &[&[u8]]) -> Cmd {
 }
 
 impl RedisSession {
+    /// [`connect_redis`], as the session itself (its [`Self::pipeline`] for the key reads
+    /// and their tests). The experimental flag is the caller's to check.
+    pub async fn connect(p: &ConnectParams) -> AppResult<RedisSession> {
+        let db = database_index(p.database.as_deref())?;
+        let creds = Credentials::of(p);
+        let io = stream::open(p).await?;
+        let tls = p.ssl.mode != SslMode::Disable;
+        RedisSession::start(io, db, creds, tls).await
+    }
+
     /// The handshake on `io`, a stream already open (TLS done when `tls`), within
     /// [`HANDSHAKE_TIMEOUT`]. Dropping the future drops the stream and stops everything.
     async fn start(
@@ -351,8 +406,8 @@ impl RedisSession {
             match tokio::time::timeout(HANDSHAKE_TIMEOUT, opening).await {
                 Ok(opened) => opened?,
                 Err(_) => {
-                    return Err(match report.violation() {
-                        Some(v) => AppError::new(ErrorKind::Connection, v.message()),
+                    return Err(match report.message() {
+                        Some(m) => AppError::new(ErrorKind::Connection, m),
                         None => timed_out(),
                     });
                 }
@@ -371,6 +426,8 @@ impl RedisSession {
             databases,
             db,
             report,
+            // redis-rs checked the `SELECT` of the settings' database (sent when not 0).
+            checked: Mutex::new((db != 0).then_some(db).into_iter().collect()),
         })
     }
 
@@ -400,19 +457,30 @@ impl RedisSession {
 
     /// A failure of the connection while the session is open.
     fn lost(&self, e: &RedisError) -> AppError {
-        let message = match self.report.violation() {
-            Some(v) => v.message(),
-            None if e.kind() == redis::ErrorKind::Parse => Violation::Malformed.message(),
+        let message = match self.report.message() {
+            Some(m) => m,
+            None if e.kind() == redis::ErrorKind::Parse => {
+                Violation::Malformed.message(&RESP_LIMITS)
+            }
             None => "the connection to the Redis server was lost".into(),
         };
         AppError::new(ErrorKind::ConnectionLost, message)
     }
 
     /// `SELECT db` then `cmds` in one round trip on the shared connection (spec R4): the
-    /// replies of `cmds`, a server error being a `Value::ServerError` of its own. A refused
-    /// `SELECT` fails the whole call (`Invalid` for a database that does not exist). For
-    /// the key reads of Tasks 4 and 5.
-    pub(crate) async fn pipeline(&self, db: u32, cmds: &[Cmd]) -> AppResult<Vec<Value>> {
+    /// replies of `cmds`, a server error being a `Value::ServerError` of its own. For the
+    /// key reads and writes of Tasks 4 and 5.
+    ///
+    /// Redis runs every command of a pipeline even when its `SELECT` is refused, on the
+    /// database the connection used last: an `UNLINK` would delete a key of ANOTHER
+    /// database. So the first call on a database sends `SELECT db` on its own and checks
+    /// the reply ([`Self::check_database`]); nothing else is sent to a database the
+    /// server did not take (`Invalid` for one that does not exist, `Query` for an ACL
+    /// refusal). Left open: a `SELECT` that passed once and is refused later (an ACL
+    /// changed meanwhile) still lets that one pipeline run on the previous database; the
+    /// database is then checked again on its own before the next call.
+    pub async fn pipeline(&self, db: u32, cmds: &[Cmd]) -> AppResult<Vec<Value>> {
+        self.check_database(db).await?;
         let mut pipe = redis::pipe();
         pipe.cmd("SELECT").arg(db);
         for c in cmds {
@@ -427,19 +495,49 @@ impl RedisSession {
             self.shared.stop();
             return Err(AppError::new(
                 ErrorKind::ConnectionLost,
-                Violation::Malformed.message(),
+                Violation::Malformed.message(&RESP_LIMITS),
             ));
         }
         match replies.remove(0) {
-            Value::ServerError(e) if e.details().is_some_and(|d| d.contains("out of range")) => {
-                Err(AppError::new(
-                    ErrorKind::Invalid,
-                    format!("database {db} does not exist on this server"),
-                ))
+            Value::ServerError(e) => {
+                self.forget_database(db);
+                Err(select_refused(db, &e))
             }
-            Value::ServerError(e) => Err(server_error(&e)),
             _ => Ok(replies),
         }
+    }
+
+    /// The first time the session uses `db`: `SELECT db` alone, and an error unless the
+    /// server took it. Databases that passed are remembered.
+    async fn check_database(&self, db: u32) -> AppResult<()> {
+        if self.lock_checked().contains(&db) {
+            return Ok(());
+        }
+        let mut conn = self.conn.clone();
+        let select = command("SELECT", &[db.to_string().as_bytes()]);
+        match self
+            .call(async move { conn.send_packed_command(&select).await })
+            .await?
+        {
+            Value::Okay => {
+                self.lock_checked().insert(db);
+                Ok(())
+            }
+            Value::ServerError(e) => Err(select_refused(db, &e)),
+            _ => Err(AppError::new(
+                ErrorKind::Query,
+                format!("unexpected reply to SELECT {db}"),
+            )),
+        }
+    }
+
+    fn forget_database(&self, db: u32) {
+        self.lock_checked().remove(&db);
+    }
+
+    /// Never held across an `.await`.
+    fn lock_checked(&self) -> std::sync::MutexGuard<'_, HashSet<u32>> {
+        self.checked.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The database a schema names (`db3` → 3); none = the connection's.
@@ -777,11 +875,18 @@ mod tests {
             "HELLO answered: {names:?}"
         );
         // Each browser call starts with SELECT of its database; the key is sent as bytes.
-        let tail = &names[names.len() - 4..];
+        // The first call on db 5 checks its SELECT alone, then the pipelines.
+        let tail = &names[names.len() - 5..];
         assert_eq!(tail[0], "SELECT 5");
-        assert_eq!(tail[1], "TYPE a:\u{0}");
-        assert_eq!(tail[2], "SELECT 5");
-        assert_eq!(tail[3], "HLEN a:\u{0}");
+        assert_eq!(tail[1], "SELECT 5");
+        assert_eq!(tail[2], "TYPE a:\u{0}");
+        assert_eq!(tail[3], "SELECT 5");
+        assert_eq!(tail[4], "HLEN a:\u{0}");
+        // The settings' database was checked by the handshake: no SELECT alone for it.
+        let before = names.len();
+        s.count_rows(&obj("db3", "k"), 0).await.unwrap();
+        let names = seen.lock().unwrap().len();
+        assert_eq!(names - before, 4, "SELECT 3 + TYPE, SELECT 3 + HLEN");
         s.close().await.unwrap();
         assert!(s.is_lost());
         let e = s.count_rows(&obj("db5", "k"), 0).await.unwrap_err();
@@ -884,7 +989,9 @@ mod tests {
         let ssh: &[u8] = b"SSH-2.0-OpenSSH_9.6\r\n";
         // Nesting 10,000 deep.
         let deep: &'static [u8] = b"*1\r\n".repeat(10_000).leak();
-        let cases: [(&[u8], Violation); 7] = [
+        let cases: [(&[u8], Violation); 9] = [
+            (b"$536870912\r\nabc", Violation::ReplyTooLarge),
+            (b":000000000000000000000000000000", Violation::NotRedis),
             (ssh, Violation::NotRedis),
             (b"HTTP/1.1 400 Bad Request\r\n\r\n", Violation::NotRedis),
             (b"\x15\x03\x03\x00\x02\x02\x46", Violation::TlsRecord),
@@ -899,7 +1006,7 @@ mod tests {
             let e = start_with(io, false).await;
             assert_eq!(
                 (e.kind, e.message.clone()),
-                (ErrorKind::Connection, violation.message()),
+                (ErrorKind::Connection, violation.message(&RESP_LIMITS)),
                 "{:?}",
                 String::from_utf8_lossy(bytes)
             );
@@ -925,7 +1032,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn silent_or_endless_servers_time_out() {
         let replies: [Option<&'static [u8]>; 3] =
-            [None, Some(b"$536870912\r\nabc"), Some(b"+OK still going")];
+            [None, Some(b"$1000\r\nabc"), Some(b"+OK still going")];
         for reply in replies {
             let (io, _) = fake(move |_| reply.map(<[u8]>::to_vec));
             let start = tokio::time::Instant::now();
@@ -989,7 +1096,7 @@ mod tests {
             (e.kind, e.message),
             (
                 ErrorKind::ConnectionLost,
-                Violation::TooManyElements.message()
+                Violation::TooManyElements.message(&RESP_LIMITS)
             )
         );
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -1043,5 +1150,89 @@ mod tests {
         assert!(s.list_objects(Some("db3")).await.unwrap().is_empty());
         assert!(s.catalog(Some("db3")).await.unwrap().tables.is_empty());
         assert!(!s.is_lost(), "refusals keep the connection");
+    }
+
+    /// A database the server refuses (out of range, or an ACL that refuses `SELECT`):
+    /// the commands of the call are never sent, so they cannot run on the database the
+    /// connection used last.
+    #[tokio::test]
+    async fn a_refused_select_sends_nothing_after_it() {
+        let refusals: [(&'static [u8], ErrorKind); 2] = [
+            (b"-ERR DB index is out of range\r\n", ErrorKind::Invalid),
+            (
+                b"-NOPERM User app has no permissions to run the 'select' command\r\n",
+                ErrorKind::Query,
+            ),
+        ];
+        for (refusal, kind) in refusals {
+            let (io, seen) = fake(move |c| {
+                if c[0] == b"SELECT" && c[1] == b"3" {
+                    Some(refusal.to_vec())
+                } else {
+                    redis7(c)
+                }
+            });
+            let s = RedisSession::start(io, 0, no_creds(), false).await.unwrap();
+            // The connection last used database 0.
+            s.count_rows(&obj("db0", "victim"), 0).await.unwrap();
+            let unlink = command("UNLINK", &[b"victim"]);
+            let e = s
+                .pipeline(3, std::slice::from_ref(&unlink))
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind, kind, "{}", e.message);
+            // Asked again: checked again, still nothing sent.
+            assert_eq!(s.pipeline(3, &[unlink]).await.unwrap_err().kind, kind);
+            let seen = seen.lock().unwrap();
+            assert!(!seen.iter().any(|c| c[0] == b"UNLINK"), "{seen:?}");
+            let selects = seen.iter().filter(|c| c[0] == b"SELECT" && c[1] == b"3");
+            assert_eq!(selects.count(), 2, "SELECT 3 alone, twice");
+            assert!(!s.is_lost());
+        }
+    }
+
+    /// Server error texts reach the interface cut, without control nor format
+    /// characters, the code included (one "word" of any length).
+    #[tokio::test]
+    async fn server_texts_are_cut_and_cleaned() {
+        fn hostile() -> Vec<u8> {
+            let mut e = b"-E".to_vec();
+            e.extend(std::iter::repeat_n(b'x', 300_000));
+            e.extend_from_slice("\x1b[2J\x07\0 detail \u{202E}txet\u{200B}\r\n".as_bytes());
+            e
+        }
+        let (io, _) = fake(|c| {
+            if c[0] == b"TYPE" {
+                Some(hostile())
+            } else {
+                redis7(c)
+            }
+        });
+        let s = RedisSession::start(io, 0, no_creds(), false).await.unwrap();
+        let e = s.count_rows(&obj("db0", "k"), 0).await.unwrap_err();
+        let (io, _) = fake(|c| {
+            if c[0] == b"AUTH" {
+                Some(hostile())
+            } else {
+                redis7(c)
+            }
+        });
+        let auth = start_with(io, false).await;
+        for e in [e, auth] {
+            assert!(
+                e.message.chars().count() <= 230,
+                "{} chars",
+                e.message.len()
+            );
+            assert!(
+                !e.message.chars().any(|c| c.is_control() || is_format(c)),
+                "{:?}",
+                e.message
+            );
+        }
+        assert_eq!(
+            cut_text("a\u{202E}b\u{2066}c\u{FEFF}d\u{E0041}e\u{1b}f"),
+            "abcdef"
+        );
     }
 }

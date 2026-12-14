@@ -12,9 +12,12 @@ use std::time::{Duration, Instant};
 use common::{redis_params, redis_reader_url, redis_tls_url, redis_urls, ssl};
 use redis::aio::MultiplexedConnection;
 use tablemax_lib::driver::keyvalue::KeyValueSession;
-use tablemax_lib::driver::redis::stream::{CLOSED_ON_PLAIN, NO_TLS_ANSWER, Violation};
+use tablemax_lib::driver::redis::RedisSession;
+use tablemax_lib::driver::redis::stream::{CLOSED_ON_PLAIN, NO_TLS_ANSWER, RESP_LIMITS, Violation};
 use tablemax_lib::driver::tls::SslMode;
-use tablemax_lib::driver::{self, AnySession, ConnectParams, DriverKind, ObjectRef, RowCount};
+use tablemax_lib::driver::{
+    self, AnySession, ConnectParams, DriverKind, ObjectRef, RowCount, SessionBase,
+};
 use tablemax_lib::error::{AppResult, ErrorKind};
 use tablemax_lib::flags::AppFlags;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -71,7 +74,11 @@ fn schemas(n: u32) -> Vec<String> {
 async fn connects_and_reports_version() {
     for url in redis_urls() {
         let s = connect(&redis_params(&url)).await.unwrap();
-        assert!(s.server_version().starts_with("Redis 7."), "{}", s.server_version());
+        assert!(
+            s.server_version().starts_with("Redis 7."),
+            "{}",
+            s.server_version()
+        );
         assert!(!s.is_lost());
         s.close().await.unwrap();
         assert!(s.is_lost());
@@ -100,25 +107,52 @@ async fn count_rows_per_type() {
         // In database 2, so the SELECT of each call matters.
         run(&mut con, &[b"SELECT", b"2"]).await;
         run(&mut con, &[b"SET", string.as_bytes(), b"hello"]).await;
-        run(&mut con, &[b"HSET", hash.as_bytes(), b"a", b"1", b"b", b"2", b"c", b"3"]).await;
-        run(&mut con, &[b"RPUSH", list.as_bytes(), b"1", b"2", b"3", b"4"]).await;
+        run(
+            &mut con,
+            &[b"HSET", hash.as_bytes(), b"a", b"1", b"b", b"2", b"c", b"3"],
+        )
+        .await;
+        run(
+            &mut con,
+            &[b"RPUSH", list.as_bytes(), b"1", b"2", b"3", b"4"],
+        )
+        .await;
         run(&mut con, &[b"SADD", set.as_bytes(), b"a", b"b"]).await;
-        run(&mut con, &[b"ZADD", zset.as_bytes(), b"1", b"a", b"2", b"b", b"3", b"c"]).await;
+        run(
+            &mut con,
+            &[b"ZADD", zset.as_bytes(), b"1", b"a", b"2", b"b", b"3", b"c"],
+        )
+        .await;
         run(&mut con, &[b"XADD", stream.as_bytes(), b"*", b"f", b"v"]).await;
         run(&mut con, &[b"XADD", stream.as_bytes(), b"*", b"f", b"w"]).await;
 
         let s = connect(&redis_params(&url)).await.unwrap();
-        for (name, n) in [(&string, 5), (&hash, 3), (&list, 4), (&set, 2), (&zset, 3), (&stream, 2)] {
+        for (name, n) in [
+            (&string, 5),
+            (&hash, 3),
+            (&list, 4),
+            (&set, 2),
+            (&zset, 3),
+            (&stream, 2),
+        ] {
             let count = s.count_rows(&key("db2", name), 0).await.unwrap();
             assert_eq!(count, RowCount::Exact(n), "{name}");
         }
-        let missing = s.count_rows(&key("db2", &k("missing")), 0).await.unwrap_err();
+        let missing = s
+            .count_rows(&key("db2", &k("missing")), 0)
+            .await
+            .unwrap_err();
         assert_eq!(missing.kind, ErrorKind::NotFound);
         // The same key in another database is not there.
         let elsewhere = s.count_rows(&key("db0", &string), 0).await.unwrap_err();
         assert_eq!(elsewhere.kind, ErrorKind::NotFound);
         let out_of_range = s.count_rows(&key("db16", &string), 0).await.unwrap_err();
-        assert_eq!(out_of_range.kind, ErrorKind::Invalid, "{}", out_of_range.message);
+        assert_eq!(
+            out_of_range.kind,
+            ErrorKind::Invalid,
+            "{}",
+            out_of_range.message
+        );
         assert!(!s.is_lost());
         s.close().await.unwrap();
 
@@ -169,9 +203,16 @@ async fn acl_reader_connects_and_degrades() {
     let k = format!("{}r", prefix());
     run(&mut con, &[b"RPUSH", k.as_bytes(), b"a", b"b"]).await;
     let s = connect(&redis_params(&redis_reader_url())).await.unwrap();
-    assert!(s.server_version().starts_with("Redis 7."), "{}", s.server_version());
+    assert!(
+        s.server_version().starts_with("Redis 7."),
+        "{}",
+        s.server_version()
+    );
     assert_eq!(s.list_schemas().await.unwrap(), schemas(16));
-    assert_eq!(s.count_rows(&key("db0", &k), 0).await.unwrap(), RowCount::Exact(2));
+    assert_eq!(
+        s.count_rows(&key("db0", &k), 0).await.unwrap(),
+        RowCount::Exact(2)
+    );
     s.close().await.unwrap();
     run(&mut con, &[b"DEL", k.as_bytes()]).await;
 }
@@ -185,9 +226,13 @@ fn tls_params(host: &str, mode: SslMode, ca: Option<&str>) -> ConnectParams {
 
 #[tokio::test]
 async fn tls_verify_full_with_ca_file() {
-    let s = connect(&tls_params("localhost", SslMode::VerifyFull, Some("ca.pem")))
-        .await
-        .unwrap();
+    let s = connect(&tls_params(
+        "localhost",
+        SslMode::VerifyFull,
+        Some("ca.pem"),
+    ))
+    .await
+    .unwrap();
     assert!(s.server_version().starts_with("Redis 7."));
     assert_eq!(s.list_schemas().await.unwrap().len(), 16);
     s.close().await.unwrap();
@@ -202,10 +247,14 @@ async fn tls_verify_full_without_ca_fails() {
     assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
     assert!(e.message.contains("certificate"), "{}", e.message);
     // A CA that did not sign the server's certificate either.
-    let e = connect(&tls_params("localhost", SslMode::VerifyFull, Some("foreign-ca.pem")))
-        .await
-        .err()
-        .unwrap();
+    let e = connect(&tls_params(
+        "localhost",
+        SslMode::VerifyFull,
+        Some("foreign-ca.pem"),
+    ))
+    .await
+    .err()
+    .unwrap();
     assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
 }
 
@@ -226,15 +275,23 @@ async fn tls_verify_ca_ignores_the_name() {
         .await
         .unwrap();
     s.close().await.unwrap();
-    let e = connect(&tls_params("127.0.0.1", SslMode::VerifyFull, Some("ca.pem")))
-        .await
-        .err()
-        .unwrap();
+    let e = connect(&tls_params(
+        "127.0.0.1",
+        SslMode::VerifyFull,
+        Some("ca.pem"),
+    ))
+    .await
+    .err()
+    .unwrap();
     assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
-    let e = connect(&tls_params("127.0.0.1", SslMode::VerifyCa, Some("foreign-ca.pem")))
-        .await
-        .err()
-        .unwrap();
+    let e = connect(&tls_params(
+        "127.0.0.1",
+        SslMode::VerifyCa,
+        Some("foreign-ca.pem"),
+    ))
+    .await
+    .err()
+    .unwrap();
     assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
 }
 
@@ -245,7 +302,10 @@ async fn tls_client_to_plain_port_is_explained() {
         p.ssl = ssl(SslMode::Require, None);
         let start = Instant::now();
         let e = connect(&p).await.err().unwrap();
-        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Connection, NO_TLS_ANSWER));
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Connection, NO_TLS_ANSWER)
+        );
         assert!(start.elapsed() < Duration::from_secs(12));
     }
 }
@@ -255,7 +315,52 @@ async fn plain_client_to_tls_port_is_explained() {
     let mut p = redis_params(&redis_tls_url());
     p.ssl = ssl(SslMode::Disable, None);
     let e = connect(&p).await.err().unwrap();
-    assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Connection, CLOSED_ON_PLAIN));
+    assert_eq!(
+        (e.kind, e.message.as_str()),
+        (ErrorKind::Connection, CLOSED_ON_PLAIN)
+    );
+}
+
+/// A call on a database the server refuses never runs on the database the connection
+/// used last: the reviewer's repro (`UNLINK` sent after a refused `SELECT 99` deleted the
+/// key of database 0).
+#[tokio::test]
+async fn a_refused_select_never_runs_the_call_elsewhere() {
+    let url = redis_urls().remove(0);
+    let mut con = admin().await;
+    let victim = format!("{}victim", prefix());
+    run(&mut con, &[b"SET", victim.as_bytes(), b"keep me"]).await;
+    let s = RedisSession::connect(&redis_params(&url)).await.unwrap();
+    // The connection is on database 0.
+    let mut exists = redis::cmd("EXISTS");
+    exists.arg(victim.as_bytes());
+    assert_eq!(
+        s.pipeline(0, &[exists]).await.unwrap(),
+        [redis::Value::Int(1)]
+    );
+    let mut unlink = redis::cmd("UNLINK");
+    unlink.arg(victim.as_bytes());
+    for _ in 0..2 {
+        let e = s
+            .pipeline(99, std::slice::from_ref(&unlink))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
+        assert!(
+            e.message.contains("database 99 does not exist"),
+            "{}",
+            e.message
+        );
+    }
+    let still = run(&mut con, &[b"EXISTS", victim.as_bytes()]).await;
+    assert_eq!(
+        still,
+        redis::Value::Int(1),
+        "the key of database 0 is still there"
+    );
+    assert!(!s.is_lost());
+    s.close().await.unwrap();
+    run(&mut con, &[b"DEL", victim.as_bytes()]).await;
 }
 
 #[tokio::test]
@@ -290,7 +395,11 @@ async fn cancel_returns_and_marks_lost() {
     s.canceller().cancel().await.unwrap();
     let e = busy.await.unwrap().unwrap_err();
     assert_eq!(e.kind, ErrorKind::Cancelled, "{}", e.message);
-    assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        start.elapsed()
+    );
     assert!(s.is_lost());
     // After the pause a new session works.
     tokio::time::sleep(Duration::from_millis(3200).saturating_sub(paused.elapsed())).await;
@@ -305,7 +414,12 @@ async fn cancel_returns_and_marks_lost() {
 #[test]
 fn through_ssh_tunnel() {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["through_ssh_tunnel_child", "--exact", "--ignored", "--nocapture"])
+        .args([
+            "through_ssh_tunnel_child",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+        ])
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -357,7 +471,11 @@ async fn through_ssh_tunnel_child() {
     };
     let plain = trusted(6379).await;
     let tls = trusted(6380).await;
-    assert_eq!(common::listening_ports_of(pid), none, "an open tunnel listens nowhere");
+    assert_eq!(
+        common::listening_ports_of(pid),
+        none,
+        "an open tunnel listens nowhere"
+    );
 
     // Plain, through the tunnel.
     let mut p = redis_params(&redis_urls()[0]);
@@ -375,7 +493,10 @@ async fn through_ssh_tunnel_child() {
     let t = connect(&p).await.unwrap();
     assert!(t.server_version().starts_with("Redis 7."));
     assert_eq!(common::listening_ports_of(pid), none, "sessions are up");
-    assert!(plain.traffic().totals().read > 0, "the bytes went through the tunnel");
+    assert!(
+        plain.traffic().totals().read > 0,
+        "the bytes went through the tunnel"
+    );
 
     // A cancel and a new session on the same tunnel.
     s.canceller().cancel().await.unwrap();
@@ -386,7 +507,11 @@ async fn through_ssh_tunnel_child() {
     p.tunnel = Some(plain.clone());
     let again = connect(&p).await.unwrap();
     assert_eq!(again.list_databases().await.unwrap().len(), 16);
-    assert_eq!(common::listening_ports_of(pid), none, "after a cancel and a reconnect");
+    assert_eq!(
+        common::listening_ports_of(pid),
+        none,
+        "after a cancel and a reconnect"
+    );
 
     for session in [again, t] {
         session.close().await.unwrap();
@@ -441,7 +566,9 @@ async fn fake(script: Fake) -> (ConnectParams, tokio::task::JoinHandle<Vec<u8>>)
                     let mut out = Vec::new();
                     // The handshake pipeline (`AUTH`, two `CLIENT SETINFO`) is whole once
                     // the value after `LIB-VER` has arrived.
-                    let ver = text.find("LIB-VER").map(|at| text[at..].matches("\r\n").count());
+                    let ver = text
+                        .find("LIB-VER")
+                        .map(|at| text[at..].matches("\r\n").count());
                     if !handshake && ver.is_some_and(|lines| lines >= 3) {
                         handshake = true;
                         out.extend_from_slice(b"+OK\r\n+OK\r\n+OK\r\n");
@@ -472,22 +599,62 @@ async fn fake(script: Fake) -> (ConnectParams, tokio::task::JoinHandle<Vec<u8>>)
 async fn hostile_servers_end_in_bounded_errors() {
     let deep: &'static [u8] = b"*1\r\n".repeat(10_000).leak();
     let mysql: &'static [u8] = b"\x4a\x00\x00\x00\x0a8.4.0\x00\x08\x00\x00\x00";
-    let immediate: [(Fake, String); 10] = [
-        (Fake::Banner(b"SSH-2.0-OpenSSH_9.6\r\n"), Violation::NotRedis.message()),
-        (Fake::Banner(mysql), Violation::NotRedis.message()),
-        (Fake::Reply(b"HTTP/1.1 400 Bad Request\r\n\r\n"), Violation::NotRedis.message()),
-        (Fake::Reply(b"\x00\xff\xfe garbage"), Violation::NotRedis.message()),
-        (Fake::Reply(b"$-7\r\n"), Violation::NotRedis.message()),
-        (Fake::Reply(b"$9223372036854775807\r\n"), Violation::BulkTooLarge.message()),
-        (Fake::Reply(b"$536870913\r\n"), Violation::BulkTooLarge.message()),
-        (Fake::Reply(b"*2147483648\r\n"), Violation::TooManyElements.message()),
-        (Fake::Reply(deep), Violation::TooDeep.message()),
-        (Fake::Reply(b"\x15\x03\x03\x00\x02\x02\x46"), CLOSED_ON_PLAIN.to_string()),
+    let mut zeros = b":".to_vec();
+    zeros.extend([b'0'; 4096]);
+    let digits: &'static [u8] = zeros.leak();
+    let immediate: [(Fake, String); 12] = [
+        (
+            Fake::Banner(b"SSH-2.0-OpenSSH_9.6\r\n"),
+            Violation::NotRedis.message(&RESP_LIMITS),
+        ),
+        (
+            Fake::Banner(mysql),
+            Violation::NotRedis.message(&RESP_LIMITS),
+        ),
+        (
+            Fake::Reply(b"HTTP/1.1 400 Bad Request\r\n\r\n"),
+            Violation::NotRedis.message(&RESP_LIMITS),
+        ),
+        (
+            Fake::Reply(b"\x00\xff\xfe garbage"),
+            Violation::NotRedis.message(&RESP_LIMITS),
+        ),
+        (
+            Fake::Reply(b"$-7\r\n"),
+            Violation::NotRedis.message(&RESP_LIMITS),
+        ),
+        (
+            Fake::Reply(b"$9223372036854775807\r\n"),
+            Violation::BulkTooLarge.message(&RESP_LIMITS),
+        ),
+        (
+            Fake::Reply(b"$536870913\r\n"),
+            Violation::BulkTooLarge.message(&RESP_LIMITS),
+        ),
+        (
+            Fake::Reply(b"*2147483648\r\n"),
+            Violation::TooManyElements.message(&RESP_LIMITS),
+        ),
+        (Fake::Reply(deep), Violation::TooDeep.message(&RESP_LIMITS)),
+        (
+            Fake::Reply(b"\x15\x03\x03\x00\x02\x02\x46"),
+            CLOSED_ON_PLAIN.to_string(),
+        ),
+        // 512 MiB announced: more than a reply of the browser may hold (64 MiB).
+        (
+            Fake::Reply(b"$536870912\r\nabc"),
+            Violation::ReplyTooLarge.message(&RESP_LIMITS),
+        ),
+        // A number that never ends.
+        (
+            Fake::Reply(digits),
+            Violation::NotRedis.message(&RESP_LIMITS),
+        ),
     ];
     let slow: [Fake; 3] = [
         Fake::Silent,
-        // 512 MiB announced, three bytes sent.
-        Fake::Reply(b"$536870912\r\nabc"),
+        // 1000 bytes announced, three sent.
+        Fake::Reply(b"$1000\r\nabc"),
         // A status line that never ends.
         Fake::Reply(b"+OK and on and on"),
     ];
@@ -512,7 +679,11 @@ async fn hostile_servers_end_in_bounded_errors() {
             let start = Instant::now();
             let e = connect(&p).await.err().unwrap();
             assert_eq!(e.kind, ErrorKind::Connection, "{script:?}: {}", e.message);
-            assert!(e.message.contains("did not answer in time"), "{script:?}: {}", e.message);
+            assert!(
+                e.message.contains("did not answer in time"),
+                "{script:?}: {}",
+                e.message
+            );
             let took = start.elapsed();
             assert!(
                 took >= Duration::from_secs(9) && took < Duration::from_secs(12),
@@ -534,11 +705,17 @@ async fn tls_required_never_sends_auth_in_clear() {
     p.ssl = ssl(SslMode::Require, None);
     p.password = Some("s3cret-tls-only".into());
     let e = connect(&p).await.err().unwrap();
-    assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Connection, NO_TLS_ANSWER));
+    assert_eq!(
+        (e.kind, e.message.as_str()),
+        (ErrorKind::Connection, NO_TLS_ANSWER)
+    );
     let sent = received.await.unwrap();
     assert_eq!(sent.first(), Some(&0x16), "a TLS handshake record first");
     let text = String::from_utf8_lossy(&sent);
-    assert!(!text.contains("s3cret-tls-only") && !text.contains("AUTH"), "{text:?}");
+    assert!(
+        !text.contains("s3cret-tls-only") && !text.contains("AUTH"),
+        "{text:?}"
+    );
 }
 
 /// The mode `HELLO` reports is checked by `connect_redis` itself: a cluster node is
@@ -558,5 +735,8 @@ fn params_need_a_redis_kind() {
     assert_eq!(p.kind, DriverKind::Redis);
     assert_eq!((p.user.as_str(), p.database.as_deref()), ("", Some("2")));
     assert_eq!(p.ssl.mode, SslMode::Disable);
-    assert_eq!(redis_params("rediss://u:x@h:1/0").ssl.mode, SslMode::VerifyFull);
+    assert_eq!(
+        redis_params("rediss://u:x@h:1/0").ssl.mode,
+        SslMode::VerifyFull
+    );
 }
