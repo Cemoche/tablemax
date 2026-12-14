@@ -915,8 +915,24 @@ export const strings = {
     copyFailed: (message: string) => `Could not copy: ${message}`,
     dismiss: "Dismiss",
     dismissText: "×",
-    copyTruncated: (n: number) =>
-      `${n.toLocaleString("en-US")} ${n === 1 ? "value was" : "values were"} truncated in the copy.`,
+    /** #436: a copy loads its truncated values whole first, or is refused (nothing is copied). */
+    copyLoading: (n: number) =>
+      `Loading ${n.toLocaleString("en-US")} truncated ${n === 1 ? "value" : "values"} in full to copy…`,
+    copyLoaded: (n: number) =>
+      `Copied, with ${n.toLocaleString("en-US")} truncated ${n === 1 ? "value" : "values"} loaded in full.`,
+    copyStillTruncated: "the value came back truncated",
+    copyRefused: {
+      binary: (n: number) =>
+        `Nothing was copied: ${n.toLocaleString("en-US")} binary ${n === 1 ? "value is" : "values are"} longer than the grid holds. Export the rows to get the whole bytes.`,
+      notLoadable: (n: number) =>
+        `Nothing was copied: ${n.toLocaleString("en-US")} ${n === 1 ? "value is" : "values are"} truncated in the grid and cannot be loaded in full here. Export the rows to get the whole values.`,
+      tooMany: (n: number, max: number) =>
+        `Nothing was copied: ${n.toLocaleString("en-US")} values are truncated in the grid, more than the ${max.toLocaleString("en-US")} a copy loads in full. Copy fewer rows, or export them.`,
+      tooLarge: (n: number, max: number) =>
+        `Nothing was copied: the ${n.toLocaleString("en-US")} truncated ${n === 1 ? "value holds" : "values hold"} more than ${max.toLocaleString("en-US")} characters, too much to load for a copy. Export the rows instead.`,
+      failed: (message: string) =>
+        `Nothing was copied: a truncated value could not be loaded in full (${message}). Export the rows instead.`,
+    },
     copySkippedInserts: (n: number) =>
       `${n.toLocaleString("en-US")} new ${n === 1 ? "row was" : "rows were"} not copied (not committed yet).`,
     trail: {

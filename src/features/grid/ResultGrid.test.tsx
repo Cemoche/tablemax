@@ -88,14 +88,24 @@ test("without a dialect there is no SQL INSERT copy", () => {
   expect(names()).toContain(strings.grid.copyAs.json);
 });
 
-test("a copy with a cut value says so above the grid; the grid's copy key copies through the same path", async () => {
+test("a copy with a truncated value is refused (a result cannot load it whole): nothing is copied, the notice says why", async () => {
   const clip = stubClipboard();
+  clip.text = "before";
   render(<ResultGrid data={result()} dialect="postgres" />);
   act(() => grid!.onCopyCells!({ rows: [0, 1], cols: [1] }));
-  await waitFor(() => expect(clip.text).toBe("a'b\nlong…"));
-  expect(await screen.findByRole("status")).toHaveTextContent(strings.grid.copyTruncated(1));
+  expect(await screen.findByRole("alert")).toHaveTextContent(strings.grid.copyRefused.notLoadable(1));
+  for (const f of ["tsv", "csv", "json", "markdown", "insert"] as const) {
+    act(() => grid!.onContextMenu!(1, 1, 5, 5, null, [0, 1]));
+    await userEvent.click(screen.getByRole("menuitem", { name: strings.grid.copyAs[f] }));
+    expect(screen.getByRole("alert")).toHaveTextContent(strings.grid.copyRefused.notLoadable(1));
+  }
+  expect(clip.writeText).not.toHaveBeenCalled();
+  expect(clip.text).toBe("before");
   await userEvent.click(screen.getByRole("button", { name: strings.grid.dismiss }));
-  expect(screen.queryByRole("status")).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+  // Rows without a truncated value still copy.
+  act(() => grid!.onCopyCells!({ rows: [0], cols: [1] }));
+  await waitFor(() => expect(clip.text).toBe("a'b"));
 });
 
 test("Quick Look from the menu and from Enter; a cut value says only its start was loaded", async () => {

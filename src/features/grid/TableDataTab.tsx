@@ -242,7 +242,12 @@ function TableDataView({
     if (!onSelectRow || !t.result || !takeJumpSelection(tabId, t.resultKey)) return;
     if (t.result.rows.length === 1) onSelectRow(0);
   }, [onSelectRow, t.result, t.resultKey, tabId]);
-  const copy = useSelectionCopy(e.model, dialect, object);
+  // A truncated cell of a copy is loaded whole by its row key (#436); a row without one cannot be.
+  const copy = useSelectionCopy(e.model, dialect, object, (row, col) => {
+    const key = e.model?.rowKeyAt(row);
+    const name = e.model?.columns[col];
+    return key && name !== undefined ? () => ipc.cellValue(workspaceId, object, key, name) : null;
+  });
   const rows = t.result?.rows.length ?? 0;
   const from = t.offset + 1;
   const columns = (e.info?.columns ?? t.result?.columns ?? []).map((c) => c.name);

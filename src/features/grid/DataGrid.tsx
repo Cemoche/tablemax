@@ -29,6 +29,7 @@ import type { CellValue, ResultSet, SortDir } from "../../lib/types";
 import { useGridViews } from "../../stores/gridViews";
 import { useSettings } from "../../stores/settings";
 import { CellEditorOverlay } from "./CellEditorOverlay";
+import { CopyNotice } from "./CopyNotice";
 import { type CellContent, cellContent } from "./cellContent";
 import {
   type ColumnLayout,
@@ -54,6 +55,9 @@ import { drawFocusInnerBand, markerFontSize, useGridTheme } from "./gridTheme";
 import { drawCenteredHeader } from "./headerLabels";
 import { type RowNumberStyle, gridRenderers, rowNumberWidth } from "./rowNumbers";
 import { QuickLook } from "./QuickLook";
+import { copyRefusal } from "./fullCopy";
+import { isTruncated } from "./editing";
+import { NOTICE_MS } from "./useSelectionCopy";
 
 /** Spec §5.2 at 100 %: rows 26 (they grow with a larger data font), header 30, numbers 46 (wider for long numbers: rowNumberWidth). */
 const MIN_ROW_HEIGHT = 26;
@@ -129,7 +133,11 @@ export interface DataGridProps {
   onQuickLook?: (row: number, col: number) => void;
   /** Delete / grid.deleteRows and grid.duplicateRows on the selected rows. */
   onRowsAction?: (action: RowsAction, rows: number[]) => void;
-  /** grid.copyCells (Ctrl+Shift+C) on the selected cells (the table's columns, as shown). Absent: copied here. */
+  /**
+   * grid.copyCells (Ctrl+Shift+C) on the selected cells (the table's columns, as shown), and
+   * Ctrl+C / Cut when they hold a truncated value (#436: loaded whole or refused there, never
+   * the preview). Absent: copied here, and a truncated value refuses the copy.
+   */
   onCopyCells?: (block: CellBlock) => void;
   /** grid.previousPage / grid.nextPage (Ctrl+← / Ctrl+→): only while the grid has the focus. */
   onPageKey?: (dir: "previous" | "next") => void;
@@ -600,8 +608,32 @@ export function DataGrid({
   /** The rows the row actions act on: selected rows, or the rows of the selected range. */
   const selectedRows = () => [...highlightedRows(selectionRef.current)].sort((a, b) => a - b);
 
+  /** The value the grid holds at (row, data column): pending edits applied on a table grid. */
+  const valueAt = (r: number, c: number): CellValue => {
+    if (model) {
+      const v = model.cell(r, c).value;
+      return v === "default" ? { t: "null" } : v;
+    }
+    return data.rows[r]?.[c] ?? { t: "null" };
+  };
+  /** The truncated values of a block (a preview, not the value). */
+  const cutIn = (block: CellBlock) =>
+    block.rows.flatMap((r) => block.cols.map((c) => valueAt(r, c)).filter((v) => isTruncated(v)));
+  /** Why this grid's own copy is refused (it cannot load whole values), shown above it. */
+  const [refusal, setRefusal] = useState<string | null>(null);
+  useEffect(() => {
+    if (refusal === null) return;
+    const timer = setTimeout(() => setRefusal(null), NOTICE_MS);
+    return () => clearTimeout(timer);
+  }, [refusal]);
+
   const copyCells = (block: CellBlock) => {
     const cols = block.cols.map((c) => names[c]);
+    const cut = cutIn(block);
+    if (cut.length > 0) {
+      setRefusal(copyRefusal(cut.map((value) => ({ at: [0, 0], value, load: null }))));
+      return;
+    }
     const rows = block.rows.map((r) => block.cols.map((c): CellValue => data.rows[r]?.[c] ?? { t: "null" }));
     Promise.resolve()
       .then(() => navigator.clipboard.writeText(toTsv(cols, rows, { header: false })))
@@ -688,6 +720,31 @@ export function DataGrid({
     }
   };
 
+  // Ctrl+C / Cut (Glide copies on the clipboard events, with each cell's copyData: a
+  // truncated value's preview). When the selection holds a truncated value, take the event
+  // first (capture, on window where Glide listens) and copy through onCopyCells, which loads
+  // the whole values or refuses; Glide's copy of complete cells is left as it is.
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const clipRef = useRef<(e: ClipboardEvent) => void>(() => {});
+  clipRef.current = (e: ClipboardEvent) => {
+    if (!wrapRef.current?.contains(document.activeElement)) return;
+    const block = currentBlock();
+    if (!block || cutIn(block).length === 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (onCopyCells) onCopyCells(block);
+    else copyCells(block);
+  };
+  useEffect(() => {
+    const onClip = (e: ClipboardEvent) => clipRef.current(e);
+    window.addEventListener("copy", onClip, true);
+    window.addEventListener("cut", onClip, true);
+    return () => {
+      window.removeEventListener("copy", onClip, true);
+      window.removeEventListener("cut", onClip, true);
+    };
+  }, []);
+
   const keybindings = useMemo(
     () => ({
       // Space shows the row details, Ctrl+Space too (onKeyDown): never select a column.
@@ -751,114 +808,123 @@ export function DataGrid({
 
   return (
     <>
-      <DataEditorCore
-        ref={gridRef}
-        renderers={renderers}
-        headerIcons={sprites}
-        imageWindowLoader={imageWindowLoader}
-        width="100%"
-        height="100%"
-        columns={columns}
-        rows={rowCount}
-        getCellContent={getCellContent}
-        getCellsForSelection={true}
-        theme={theme}
-        rowHeight={rowHeight}
-        headerHeight={HEADER_HEIGHT}
-        rowMarkers={{
-          kind: "number",
-          width: rowNumberWidth(rowCount, markerFontSize(g.fontSize)),
-        }}
-        drawHeader={drawCenteredHeader}
-        getRowThemeOverride={getRowThemeOverride}
-        smoothScrollX
-        smoothScrollY
-        // A header click sorts; it never selects the column (spec §5.4).
-        columnSelect="none"
-        cellActivationBehavior="double-click"
-        keybindings={keybindings}
-        minColumnWidth={RESIZE_MIN}
-        maxColumnWidth={RESIZE_MAX}
-        gridSelection={selection}
-        onGridSelectionChange={(s: GridSelection) => {
-          anchor.current = selectedRowOf(s);
-          select(s);
-        }}
-        onKeyDown={onKeyDown}
-        onHeaderClicked={(col) => {
-          const name = names[dataCol(col)];
-          if (sortable && name !== undefined && onSort) onSort(name);
-        }}
-        onHeaderContextMenu={onHeaderContextMenu}
-        onColumnMoved={(from, to) => updateLayout({ order: moveColumn(layout.order, layout.hidden, from, to) })}
-        onColumnResizeStart={() => {
-          resizing.current = true;
-        }}
-        onColumnResize={(_col, newSize, index) => {
-          const c = dataCol(index);
-          // Outside a drag, Glide fits the column (a double click on its border): fit the page.
-          const w = resizing.current ? newSize : fit(c);
-          updateLayout({ widths: { ...layout.widths, [keys[c]]: w } });
-        }}
-        onColumnResizeEnd={() => {
-          resizing.current = false;
-        }}
-        onCellClicked={([col, row]: Item, e: CellClickedEventArgs) => {
-          if (col < 0) {
-            // A row number (#78): select the row; Shift extends, Ctrl (Cmd on macOS) toggles.
-            const r = rowMarkerClick(selectionRef.current, row, anchor.current, {
-              shift: e.shiftKey,
-              toggle: isModKey(e),
-            });
-            anchor.current = r.anchor;
-            select(r.selection);
-            // Glide prevents the press's default and does not focus for a row number: the
-            // grid keys (Space, Delete, Ctrl+D…) must reach it next.
-            gridRef.current?.focus();
-            return;
-          }
-          const ed = editingRef.current;
-          const c = dataCol(col);
-          if (!isModKey(e) || !ed?.linkAt(row, c)) return;
-          e.preventDefault();
-          ed.onOpenLink(row, c);
-        }}
-        drawCell={drawCell}
-        {...((editing || onContextMenu) && {
-          onCellContextMenu: ([col, row]: Item, e: CellClickedEventArgs) => {
-            e.preventDefault();
-            menuRef.current?.(
-              row,
-              col < 0 ? null : dataCol(col),
-              e.bounds.x + e.localEventX,
-              e.bounds.y + e.localEventY,
-              currentBlock(),
-            );
-          },
-        })}
-        {...(editing && {
-          provideEditor,
-          // Delete would clear the selected cells to "": NULL/empty are explicit menu choices.
-          onDelete: () => false,
-          onCellActivated: ([col, row]: Item) => {
-            activated.current = [col, row];
-            editingRef.current?.onActivate(row, dataCol(col));
-          },
-          onCellEdited: ([col, row]: Item, v: GridCell) => {
-            const ed = editingRef.current;
-            if (!ed || v.kind !== GridCellKind.Text) return;
-            // The editor's edit goes to the record it was opened on, wherever it is now.
-            const target = editorTarget.current;
-            editorTarget.current = null;
-            if (!target) {
-              ed.onEdit(row, dataCol(col), v.data);
+      {refusal && (
+        <div className="pointer-events-none fixed inset-x-0 bottom-10 z-50 flex justify-center">
+          <div className="pointer-events-auto max-w-lg rounded-md border border-border bg-content shadow-lg">
+            <CopyNotice notice={{ error: true, text: refusal }} onDismiss={() => setRefusal(null)} />
+          </div>
+        </div>
+      )}
+      <div ref={wrapRef} className="contents">
+        <DataEditorCore
+          ref={gridRef}
+          renderers={renderers}
+          headerIcons={sprites}
+          imageWindowLoader={imageWindowLoader}
+          width="100%"
+          height="100%"
+          columns={columns}
+          rows={rowCount}
+          getCellContent={getCellContent}
+          getCellsForSelection={true}
+          theme={theme}
+          rowHeight={rowHeight}
+          headerHeight={HEADER_HEIGHT}
+          rowMarkers={{
+            kind: "number",
+            width: rowNumberWidth(rowCount, markerFontSize(g.fontSize)),
+          }}
+          drawHeader={drawCenteredHeader}
+          getRowThemeOverride={getRowThemeOverride}
+          smoothScrollX
+          smoothScrollY
+          // A header click sorts; it never selects the column (spec §5.4).
+          columnSelect="none"
+          cellActivationBehavior="double-click"
+          keybindings={keybindings}
+          minColumnWidth={RESIZE_MIN}
+          maxColumnWidth={RESIZE_MAX}
+          gridSelection={selection}
+          onGridSelectionChange={(s: GridSelection) => {
+            anchor.current = selectedRowOf(s);
+            select(s);
+          }}
+          onKeyDown={onKeyDown}
+          onHeaderClicked={(col) => {
+            const name = names[dataCol(col)];
+            if (sortable && name !== undefined && onSort) onSort(name);
+          }}
+          onHeaderContextMenu={onHeaderContextMenu}
+          onColumnMoved={(from, to) => updateLayout({ order: moveColumn(layout.order, layout.hidden, from, to) })}
+          onColumnResizeStart={() => {
+            resizing.current = true;
+          }}
+          onColumnResize={(_col, newSize, index) => {
+            const c = dataCol(index);
+            // Outside a drag, Glide fits the column (a double click on its border): fit the page.
+            const w = resizing.current ? newSize : fit(c);
+            updateLayout({ widths: { ...layout.widths, [keys[c]]: w } });
+          }}
+          onColumnResizeEnd={() => {
+            resizing.current = false;
+          }}
+          onCellClicked={([col, row]: Item, e: CellClickedEventArgs) => {
+            if (col < 0) {
+              // A row number (#78): select the row; Shift extends, Ctrl (Cmd on macOS) toggles.
+              const r = rowMarkerClick(selectionRef.current, row, anchor.current, {
+                shift: e.shiftKey,
+                toggle: isModKey(e),
+              });
+              anchor.current = r.anchor;
+              select(r.selection);
+              // Glide prevents the press's default and does not focus for a row number: the
+              // grid keys (Space, Delete, Ctrl+D…) must reach it next.
+              gridRef.current?.focus();
               return;
             }
-            const at = target.id === null ? null : ed.rowById(target.id);
-            if (at !== null) ed.onEdit(at, target.col, v.data);
-          },
-        })}
-      />
+            const ed = editingRef.current;
+            const c = dataCol(col);
+            if (!isModKey(e) || !ed?.linkAt(row, c)) return;
+            e.preventDefault();
+            ed.onOpenLink(row, c);
+          }}
+          drawCell={drawCell}
+          {...((editing || onContextMenu) && {
+            onCellContextMenu: ([col, row]: Item, e: CellClickedEventArgs) => {
+              e.preventDefault();
+              menuRef.current?.(
+                row,
+                col < 0 ? null : dataCol(col),
+                e.bounds.x + e.localEventX,
+                e.bounds.y + e.localEventY,
+                currentBlock(),
+              );
+            },
+          })}
+          {...(editing && {
+            provideEditor,
+            // Delete would clear the selected cells to "": NULL/empty are explicit menu choices.
+            onDelete: () => false,
+            onCellActivated: ([col, row]: Item) => {
+              activated.current = [col, row];
+              editingRef.current?.onActivate(row, dataCol(col));
+            },
+            onCellEdited: ([col, row]: Item, v: GridCell) => {
+              const ed = editingRef.current;
+              if (!ed || v.kind !== GridCellKind.Text) return;
+              // The editor's edit goes to the record it was opened on, wherever it is now.
+              const target = editorTarget.current;
+              editorTarget.current = null;
+              if (!target) {
+                ed.onEdit(row, dataCol(col), v.data);
+                return;
+              }
+              const at = target.id === null ? null : ed.rowById(target.id);
+              if (at !== null) ed.onEdit(at, target.col, v.data);
+            },
+          })}
+        />
+      </div>
       {headerMenu && (
         <GridContextMenu
           x={headerMenu.x}

@@ -18,6 +18,7 @@ import { patchColumn, toggleDropColumn } from "../structure/draft";
 import { useNavigationShortcuts } from "../workspace/navigation";
 import { PaneContext } from "../workspace/paneContext";
 import { TableDataTab } from "./TableDataTab";
+import { COPY_LOAD_MAX_CHARS } from "./fullCopy";
 
 vi.mock("../../lib/ipc");
 let grid: DataGridProps | null = null;
@@ -1414,25 +1415,109 @@ test("the structure follows the table shown after a foreign key jump", async () 
   expect(screen.getByRole("tab", { name: strings.grid.view.structure })).toHaveAttribute("aria-selected", "true");
 });
 
-test("TSV / CSV / JSON copies say how many values were truncated; INSERT does not", async () => {
-  const clip = stubClipboard();
+/** A table page whose row 0 holds a truncated note (preview "abc"), the grid ready. */
+async function truncatedTable(len = 20000) {
   const data = lines(2);
-  data.rows[0][3] = { t: "longText", v: { preview: "abc", len: 20000 } };
+  data.rows[0][3] = { t: "longText", v: { preview: "abc", len } };
   vi.mocked(ipc.tablePage).mockResolvedValue(data);
   vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
   render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
   await waitFor(() => expect(grid?.editing?.model.cell(1, 3).editable).toBe(true));
+}
+
+test("every copy format loads a truncated value in full first, never its preview (#436)", async () => {
+  const clip = stubClipboard();
+  const whole = "W".repeat(20000);
+  vi.mocked(ipc.cellValue).mockResolvedValue({ t: "text", v: whole });
+  await truncatedTable();
   const block = { rows: [0, 1], cols: [2, 3] };
-  for (const f of ["tsv", "csv", "json"] as const) {
+  const expected = {
+    tsv: `100\t42\t0\t${whole}\t1.50\t\n101\t42\t1\tnote 1\t1.50\t`,
+    csv: `100,42,0,${whole},1.50,\r\n101,42,1,note 1,1.50,`,
+    json: null,
+    markdown: null,
+    insert: null,
+  } as const;
+  for (const f of ["tsv", "csv", "json", "markdown", "insert"] as const) {
+    clip.text = "";
     act(() => grid!.editing!.onContextMenu(1, 3, 5, 5, block));
     await userEvent.click(screen.getByRole("menuitem", { name: strings.grid.copyAs[f] }));
-    expect(await screen.findByText(strings.grid.copyTruncated(1))).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: strings.grid.dismiss }));
+    await waitFor(() => expect(clip.text).not.toBe(""));
+    expect(clip.text).toContain(whole);
+    expect(clip.text).not.toContain("abc");
+    if (expected[f]) expect(clip.text).toBe(expected[f]);
+    expect(clip.text).not.toContain("-- truncated value");
+    expect(await screen.findByText(strings.grid.copyLoaded(1))).toBeInTheDocument();
   }
-  act(() => grid!.editing!.onContextMenu(1, 3, 5, 5, block));
-  await userEvent.click(screen.getByRole("menuitem", { name: strings.grid.copyAs.insert }));
-  await waitFor(() => expect(clip.text).toContain("-- truncated value"));
-  expect(screen.queryByText(strings.grid.copyTruncated(1))).toBeNull();
+  expect(ipc.cellValue).toHaveBeenCalledWith("w1", obj, expect.anything(), "note");
+  // Copy selected cells (and Ctrl+C, which the grid routes there): the same.
+  clip.text = "";
+  act(() => grid!.onCopyCells!({ rows: [0], cols: [3] }));
+  await waitFor(() => expect(clip.text).toBe(whole));
+});
+
+test("while a truncated value loads the copy says so; then it says it was loaded in full", async () => {
+  const clip = stubClipboard();
+  let resolve!: (v: CellValue) => void;
+  vi.mocked(ipc.cellValue).mockReturnValue(new Promise<CellValue>((r) => (resolve = r)));
+  await truncatedTable();
+  act(() => grid!.onCopyCells!({ rows: [0], cols: [3] }));
+  expect(screen.getByRole("status")).toHaveTextContent(strings.grid.copyLoading(1));
+  expect(clip.writeText).not.toHaveBeenCalled();
+  await act(async () => resolve({ t: "text", v: "whole" }));
+  await waitFor(() => expect(clip.text).toBe("whole"));
+  expect(screen.getByRole("status")).toHaveTextContent(strings.grid.copyLoaded(1));
+});
+
+test("a failed load is refused: nothing copied, the notice says why", async () => {
+  const clip = stubClipboard();
+  clip.text = "before";
+  vi.mocked(ipc.cellValue).mockRejectedValue({ kind: "db", message: "connection lost" });
+  await truncatedTable();
+  act(() => grid!.onCopyCells!({ rows: [0], cols: [3] }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(strings.grid.copyRefused.failed("connection lost"));
+  expect(clip.text).toBe("before");
+  expect(clip.writeText).not.toHaveBeenCalled();
+});
+
+test("a value longer than the copy cap is refused without loading it", async () => {
+  const clip = stubClipboard();
+  await truncatedTable(COPY_LOAD_MAX_CHARS + 1);
+  act(() => grid!.onCopyCells!({ rows: [0, 1], cols: [3] }));
+  expect(screen.getByRole("alert")).toHaveTextContent(strings.grid.copyRefused.tooLarge(1, COPY_LOAD_MAX_CHARS));
+  expect(ipc.cellValue).not.toHaveBeenCalled();
+  expect(clip.writeText).not.toHaveBeenCalled();
+});
+
+test("a copy made while a load is pending wins: the late load never overwrites it", async () => {
+  const clip = stubClipboard();
+  let resolve!: (v: CellValue) => void;
+  vi.mocked(ipc.cellValue).mockReturnValue(new Promise<CellValue>((r) => (resolve = r)));
+  await truncatedTable();
+  act(() => grid!.onCopyCells!({ rows: [0], cols: [3] }));
+  act(() => grid!.onCopyCells!({ rows: [1], cols: [3] }));
+  await waitFor(() => expect(clip.text).toBe("note 1"));
+  await act(async () => resolve({ t: "text", v: "whole" }));
+  await new Promise((r) => setTimeout(r, 0));
+  expect(clip.text).toBe("note 1");
+  expect(clip.writeText).toHaveBeenCalledTimes(1);
+  expect(screen.queryByText(strings.grid.copyLoaded(1))).toBeNull();
+});
+
+test("a copy elsewhere (a clipboard event) or Dismiss cancels a pending load", async () => {
+  const clip = stubClipboard();
+  const resolvers: ((v: CellValue) => void)[] = [];
+  vi.mocked(ipc.cellValue).mockImplementation(() => new Promise<CellValue>((r) => resolvers.push(r)));
+  await truncatedTable();
+  act(() => grid!.onCopyCells!({ rows: [0], cols: [3] }));
+  act(() => void document.dispatchEvent(new Event("copy", { bubbles: true })));
+  expect(screen.queryByRole("status")).toBeNull();
+  await act(async () => resolvers[0]({ t: "text", v: "whole" }));
+  act(() => grid!.onCopyCells!({ rows: [0], cols: [3] }));
+  await userEvent.click(screen.getByRole("button", { name: strings.grid.dismiss }));
+  await act(async () => resolvers[1]({ t: "text", v: "whole" }));
+  await new Promise((r) => setTimeout(r, 0));
+  expect(clip.writeText).not.toHaveBeenCalled();
 });
 
 test("a Duplicate row finishing while a menu is open: the menu still acts on its own record", async () => {
