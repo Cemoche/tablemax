@@ -74,6 +74,8 @@ export const strings = {
     searchPlaceholder: "Search for connection…",
     /** Between the parts of a row's subtitle: `tag : host:port : database`. */
     subtitleSeparator: " : ",
+    /** After the first hosts of a replica set in a subtitle or popover: `a:1, b:2 +3`. */
+    moreHosts: (n: number) => `+${n}`,
     edit: "Edit…",
     menuLabel: "Connection actions",
     welcomeLabel: "Welcome",

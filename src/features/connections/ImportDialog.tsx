@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { connectionEndpoint } from "./connectionDraft";
 import { isImportExpired, isWrongExportPassword, toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
@@ -178,7 +179,7 @@ export function ImportDialog({ onClose }: Props) {
   const nameOf = (id: string) => items.find((c) => c.id === id)?.name ?? id;
   const row = (item: ImportItem, checked: Set<number>, preview: ImportPreview) => {
     const c = item.config;
-    const where = c.kind === "sqlite" ? (c.sqlitePath ?? "") : `${c.host}:${c.port}`;
+    const where = c.kind === "sqlite" ? (c.sqlitePath ?? "") : connectionEndpoint(c);
     const toggle = () => {
       const next = new Set(checked);
       if (!next.delete(item.index)) next.add(item.index);
