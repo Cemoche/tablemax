@@ -50,7 +50,9 @@
 //! **Execution protocol** (Task 10's `apply_ddl`; `DdlPlan` has no field for what runs
 //! outside the transaction, so it is fixed here for every SQLite plan, keyed on `rebuild`):
 //! on ONE connection, under one lock, nothing else running on it:
-//! 1. read `PRAGMA foreign_keys` and `PRAGMA legacy_alter_table` (outside any transaction);
+//! 1. read `PRAGMA foreign_keys` and `PRAGMA legacy_alter_table` (outside any transaction),
+//!    and refuse when `PRAGMA writable_schema` is on (SQLite's RENAME then keeps going past
+//!    schema errors instead of failing);
 //! 2. when `plan.rebuild` and foreign keys are on: `PRAGMA foreign_keys = OFF`, then read it
 //!    back and stop before `BEGIN` unless it reads 0 (inside a transaction this pragma is a
 //!    silent no-op, and then the plan's `DROP TABLE` cascades into child tables);
@@ -183,7 +185,9 @@ pub struct SqliteReference {
 ///   column list); a type change to or from `INTEGER` on the key of a rowid table (it
 ///   changes what the rowid is); on a STRICT table, a type other than the six it takes; a
 ///   change that leaves the column as it is; an index or table name taken in the schema or
-///   reserved (`sqlite_…`); a table of columns named `rowid`, `_rowid_` and `oid` that needs
+///   reserved (`sqlite_…`); on a table with a rowid, a column added or renamed to `rowid`,
+///   `_rowid_` or `oid`, or such a column dropped or renamed (it hides the rowid; SQLite's
+///   ALTER refuses it too); a table of columns named `rowid`, `_rowid_` and `oid` that needs
 ///   its rowids copied; a dependent whose stored SQL cannot be read.
 ///
 /// Notes: `TableRebuild`; `IndexesAffected` (explicit indexes dropped with a dropped column);
@@ -535,7 +539,10 @@ impl<'a> Work<'a> {
     /// Reads change `i`: what it needs, and the refusals that depend on it alone.
     fn take(&mut self, i: usize, op: &'a AlterOp) -> AppResult<()> {
         match op {
-            AlterOp::AddColumn { column } => self.add_column(i, column),
+            AlterOp::AddColumn { column } => {
+                self.rowid_name(i, &column.name, false)?;
+                self.add_column(i, column)
+            }
             AlterOp::AlterColumn { name, patch } => {
                 if let Some(new) = &patch.name {
                     if patch.type_name.is_some()
@@ -544,6 +551,8 @@ impl<'a> Work<'a> {
                     {
                         return Err(rename_first(i));
                     }
+                    self.rowid_name(i, name, true)?;
+                    self.rowid_name(i, new, false)?;
                     self.referenced(i, name, "renamed")?;
                     self.renames.push((i, name.as_str(), new.as_str()));
                     Ok(())
@@ -552,6 +561,7 @@ impl<'a> Work<'a> {
                 }
             }
             AlterOp::DropColumn { name } => {
+                self.rowid_name(i, name, true)?;
                 self.referenced(i, name, "dropped")?;
                 self.target(i)?
                     .remove_column(name)
@@ -617,6 +627,28 @@ impl<'a> Work<'a> {
             ));
         }
         Ok(())
+    }
+
+    /// On a table with a rowid, a column named `rowid`, `_rowid_` or `oid` (ASCII case
+    /// ignored) hides the rowid from every statement, view and trigger that reads it: SQLite
+    /// (3.54) refuses to add, drop or rename such a column (`existing`: the column the change
+    /// drops or renames; else the name it gives), and so does this generator, rebuild or not.
+    fn rowid_name(&self, i: usize, name: &str, existing: bool) -> AppResult<()> {
+        if !self.info.has_rowid || !ROWID_NAMES.iter().any(|r| same(r, name)) {
+            return Ok(());
+        }
+        let n = shown(name);
+        Err(change(
+            i,
+            if existing {
+                format!("column {n} hides the table's rowid: SQLite does not drop or rename it")
+            } else {
+                format!(
+                    "a column cannot be named {n}: the name would hide the table's rowid \
+                     (SQLite keeps rowid, _rowid_ and oid for it)"
+                )
+            },
+        ))
     }
 
     /// Refuses change `i` when a foreign key of another table names the column `name`.
@@ -1761,6 +1793,9 @@ mod tests {
             c.is_autocommit(),
             "the protocol starts outside a transaction"
         );
+        if pragma(c, "writable_schema") != 0 {
+            return Err("writable_schema is on".into());
+        }
         if plan.rebuild && foreign_keys {
             c.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
             assert_eq!(
@@ -3474,16 +3509,56 @@ mod tests {
         assert_eq!(oracle("plain", &[retype("w", "TEXT")]), Outcome::Rebuild);
         // A key that is not the rowid (INTEGER PRIMARY KEY DESC): rowids kept apart.
         assert_eq!(oracle("dpk", &[retype("v", "INTEGER")]), Outcome::Rebuild);
-        // Adding the last free name takes the rowid away: refused.
+        // A new column never takes a rowid name (it would hide the rowid), whatever the case.
+        for name in ["_rowid_", "ROWID", "Oid"] {
+            assert_eq!(
+                refusal(
+                    case("items"),
+                    &[add(name, "INT", true, ColumnDefault::None)]
+                ),
+                format!(
+                    "change 0: a column cannot be named \"{name}\": the name would hide the \
+                     table's rowid (SQLite keeps rowid, _rowid_ and oid for it)"
+                )
+            );
+            assert!(
+                refusal(case("items"), &[rename("note", name)])
+                    .starts_with("change 0: a column cannot be named")
+            );
+        }
+        // A table that already hides all three (another tool made it): its rowids cannot be
+        // copied, so a rebuild is refused.
+        let hidden = adhoc(
+            "CREATE TABLE z (rowid TEXT, _rowid_ TEXT, oid TEXT, v TEXT); INSERT INTO z VALUES ('a', 'b', 'c', 'd');",
+            "main",
+            "z",
+        );
         assert_eq!(
-            refusal(
-                case("plain"),
-                &[
-                    add("_rowid_", "INT", true, ColumnDefault::None),
-                    retype("w", "TEXT")
-                ]
-            ),
+            refusal(&hidden, &[retype("v", "INTEGER")]),
             "change 0: the table has columns named rowid, _rowid_ and oid: its rowids cannot be copied"
+        );
+        assert_eq!(
+            check(&hidden, &[add("w", "TEXT", true, ColumnDefault::None)]),
+            Outcome::Direct
+        );
+        for op in [drop_column("oid"), rename("rowid", "r")] {
+            assert_eq!(
+                refusal(case("plain"), std::slice::from_ref(&op)),
+                format!(
+                    "change 0: column \"{}\" hides the table's rowid: SQLite does not drop or \
+                     rename it",
+                    if matches!(op, AlterOp::DropColumn { .. }) {
+                        "oid"
+                    } else {
+                        "rowid"
+                    }
+                )
+            );
+        }
+        // Without a rowid there is nothing to hide.
+        assert_eq!(
+            check(case("wr"), &[add("oid", "TEXT", true, ColumnDefault::None)]),
+            Outcome::Direct
         );
     }
 
@@ -4728,8 +4803,11 @@ mod tests {
             "CREATE TABLE t (a INTEGER, b TEXT); CREATE TABLE other (x); CREATE TABLE log (x);
              CREATE VIEW v0 AS SELECT a, b FROM t;",
         );
+        // SQLite (3.54) bounds how deep views may nest when one is read: a chain of 50,
+        // then views on its links.
         for k in 1..2000 {
-            script.push_str(&format!("CREATE VIEW v{k} AS SELECT a, b FROM v{};", k - 1));
+            let base = if k < 50 { k - 1 } else { k % 50 };
+            script.push_str(&format!("CREATE VIEW v{k} AS SELECT a, b FROM v{base};"));
             script.push_str(&format!("CREATE VIEW u{k} AS SELECT x FROM other;"));
         }
         script.push_str(
