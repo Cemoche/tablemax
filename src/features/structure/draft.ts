@@ -291,3 +291,23 @@ export function columnNamesAfter(info: TableInfo, d: StructureDraft): string[] {
     ...d.addedColumns.map((a) => a.column.name),
   ];
 }
+
+/**
+ * Two column or index names are the same for the engine (Rust `ddl::same_name`): exact on
+ * PostgreSQL (the backend quotes every name, so case counts) and ClickHouse (case-sensitive
+ * names); case-insensitive on MySQL / MariaDB and SQL Server; ASCII case-insensitive on
+ * SQLite (it folds only A-Z). The Structure and Index views use it to tell a name taken twice.
+ */
+export function sameName(dialect: Dialect, a: string, b: string): boolean {
+  if (a === b) return true;
+  switch (dialect) {
+    case "postgres":
+    case "clickHouse":
+      return false;
+    case "mySql":
+    case "sqlServer":
+      return a.toLowerCase() === b.toLowerCase();
+    case "sqlite":
+      return a.length === b.length && a.replace(/[A-Z]/g, (c) => c.toLowerCase()) === b.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  }
+}

@@ -8,7 +8,7 @@ import { useModalFocus } from "../../lib/useModalFocus";
 import type { Workspace } from "../../stores/workspaces";
 import { useLiveEnv } from "../workspace/useLiveEnv";
 import { KillConfirmDialog } from "./KillConfirmDialog";
-import { type KillLine, type KillRequest, killReport, statementsMatch } from "./processKill";
+import { type KillLine, type KillRequest, killReport, killTarget, statementsMatch } from "./processKill";
 import {
   type ProcessSort,
   databasesOf,
@@ -173,11 +173,8 @@ export function ProcessListDialog({ workspace, onClose }: Props) {
     busyRef.current = true;
     setBusy(true);
     try {
-      const preview = await killSql(
-        targets.map((p) => p.id),
-        action,
-      );
-      // One statement per process, naming it, or what would run cannot be shown: then
+      const preview = await killSql(targets.map(killTarget), action);
+      // One statement per process, with its id, or what would run cannot be shown: then
       // nothing is asked.
       if (!statementsMatch(targets, preview.statements)) throw { kind: "invalid", message: S.kill.previewMismatch };
       // A confirmation opens: the reason an earlier one could not is out of date.

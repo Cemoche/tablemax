@@ -9,11 +9,15 @@ argument-hint: "[version, e.g. 0.2.0 or 0.2.0-beta.1]"
 Argument: `$ARGUMENTS` (optional version, without `v`). This follows README "Cutting a
 release": the version lives in `package.json`, `src-tauri/tauri.conf.json`,
 `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock`; a pushed tag `v<version>` on a `main`
-commit makes `.github/workflows/release.yml` build on Ubuntu 22.04 and on Windows, smoke-test
-the Linux packages on Ubuntu 24.04 and the Windows installer on Windows Server 2022 and 2025,
-and, when every smoke test passed, publish the GitHub Release (`.deb`, AppImage, Windows
-installer, `SHA256SUMS`). The Windows installer is **not signed** (no code-signing
-certificate): the release notes and README "Download" say so. Nothing here needs a secret,
+commit makes `.github/workflows/release.yml` build on Ubuntu 22.04, on Windows and on macOS
+(universal), smoke-test the Linux packages on Ubuntu 24.04, the Windows installer on Windows
+Server 2022 and 2025 and the DMG on an Apple Silicon and an Intel macOS runner, and, when
+every smoke test passed, publish the GitHub Release (`.deb`, AppImage, Windows installer,
+macOS DMG, `SHA256SUMS`). Its text is the install and checksum notes followed by the curated
+notes of the version, `docs/release-notes/<version>.md`, written in the version PR (never a
+generated list of PR titles). The Windows installer is **not signed** (no code-signing
+certificate) and the macOS app is **experimental, signed ad hoc and not notarised** (no Apple
+Developer ID): the release notes and README "Download" say so. Nothing here needs a secret,
 a signing key or an update manifest.
 
 **Hard rules**
@@ -23,19 +27,24 @@ a signing key or an update manifest.
 - **The owner merges** (`CLAUDE.md`): you never merge the version PR on your own initiative.
   Ask the user to merge it, or to tell you to; a "merge it" from the user is the owner merging
   through you.
-- Tag only a commit that is on `origin/main` and whose four files hold the version (step 4).
+- Tag only a commit that is on `origin/main`, whose four files hold the version, that has the
+  version's notes, and whose CI and Portability runs are green (step 4).
+- The release notes announce only what the default build of that version **shows**: never a
+  feature behind an experimental flag or a capability that is off (the rule and the "do not
+  announce" list: `docs/release-notes/README.md`).
 - Never reuse a version that already has a GitHub Release, never delete or edit a published
   release, never force-push. Moving a tag is allowed only when **no** release exists for it
   (step 7).
 - Talk to the user in their language; issue, PR and commit text in English.
 
-Helper used below — the four version files of a commit, extracted to check them without a
-checkout:
+Helper used below — the four version files and the release notes of a commit, extracted to
+check them without a checkout:
 
 ```bash
-tree_at() { # $1 = commit; prints a temp dir holding its four version files
+tree_at() { # $1 = commit; prints a temp dir holding its four version files and docs/release-notes/
   local d; d="$(mktemp -d)"
-  git archive "$1" package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock | tar -x -C "$d"
+  git archive "$1" package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock \
+    docs/release-notes | tar -x -C "$d"
   echo "$d"
 }
 ```
@@ -76,41 +85,64 @@ not internal tooling (`claude`, `ci`, `release`, `scripts`, `test`, `docs`, `dep
 - otherwise (user-visible fixes, perf, security, or nothing user-visible) → next **patch**;
 - a beta / rc on request → `<next>-beta.N` / `-rc.N` (N = 1 + the highest existing one; a
   GitHub prerelease).
+- **Debian ordering**: dpkg reads `X.Y.Z-beta.N` as `X.Y.Z` plus a Debian revision and ranks
+  it **above** `X.Y.Z` (`dpkg --compare-versions 0.2.0-beta.1 gt 0.2.0` is true), so a `X.Y.Z`
+  `.deb` would be a downgrade that apt does not install over the beta. The stable release that
+  follows `X.Y.Z-<suffix>` is therefore `X.Y.(Z+1)` (or a higher minor / major), never `X.Y.Z`:
+  when `git tag -l "vX.Y.Z-*"` lists anything, do not propose `X.Y.Z`, and say why.
+  `release-bump.sh` refuses it too (local tags), and so does the Release workflow on the tag
+  (origin's tags), both through `scripts/release-check-order.sh`.
 
 Show: last release, proposed version and why, the user-visible changes (one line each), and
 how many internal commits are left out — then ask the user to confirm the version.
 
 ## 3. Bump the version (issue → branch → PR)
 
-Skip this step when `origin/main` already holds the version:
-`RELEASE_ROOT="$(tree_at origin/main)" bash scripts/release-check-version.sh v<version>`
-prints the version.
+Skip this step when `origin/main` already holds the version and its notes:
+`d="$(tree_at origin/main)"; RELEASE_ROOT="$d" bash scripts/release-check-version.sh v<version> && RELEASE_ROOT="$d" bash scripts/release-notes.sh check <version>`
+prints the version and the notes file.
 
 1. Issue (form sections, like `/new-issue`), labels `type:chore`, `status:in-progress`,
    `area:infra`, `size:S`, assigned to the user cutting the release: title
    `Release v<version>`; Context = last release and the changes list; To do = bump, tag,
-   publish; Acceptance = release published with the three packages (`.deb`, AppImage, Windows
-   installer) and `SHA256SUMS`, checksums OK.
+   publish; Acceptance = release published with the four packages (`.deb`, AppImage, Windows
+   installer, macOS DMG) and `SHA256SUMS`, checksums OK.
    Put it on the board (Stage "In progress"), as `/new-issue` step 7 does.
 2. Worktree, anchored to the main checkout (not to the current worktree):
    ```bash
    main_dir="$(git worktree list --porcelain | awk 'NR==1 { print $2 }')"
    git -C "$main_dir" worktree add -b "issue-<n>-release-v<version>" "$main_dir/.worktrees/issue-<n>" origin/main
    ```
-3. In that worktree:
+3. In that worktree, the version (`git fetch origin --tags` first: the bump checks the tags):
    ```bash
    bash scripts/release-bump.sh <version>              # exactly 4 lines change
    bash scripts/release-check-version.sh v<version>
-   git diff --stat                                      # the four files only
-   git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock
+   ```
+   Then the release notes, `docs/release-notes/<version>.md`, by hand, following
+   `docs/release-notes/README.md`: `## What's new`, `## Fixed`, `## Security`, and for a
+   pre-release `## Known limits of this beta`; user-facing English, no PR numbers or internal
+   work. Build them from the user-visible changes of step 1, checked against the code, and
+   **leave out every feature the default build does not show** (the README's "do not
+   announce" list, plus anything else behind an experimental flag or an off capability).
+   Show the draft to the user and apply their corrections before committing.
+   ```bash
+   bash scripts/release-notes.sh check <version>       # the file exists and is not blank
+   bash scripts/release-notes.sh body <version>        # the whole release text, as it will be published
+   git diff --stat                                      # the four files and the notes file only
+   git add package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml src-tauri/Cargo.lock \
+     docs/release-notes/<version>.md
    git commit -m "🔥 chore(release): v<version>"       # + the Co-Authored-By trailer
    ```
 4. Ship it as `/ship` does (push, PR with `Closes #<n>`, `status:review`). The PR changes
-   `tauri.conf.json`, so it also runs the Release workflow's builds and smoke tests, Linux
-   and Windows (no publish): wait until **every** check is green (`gh pr checks <pr>`),
+   `tauri.conf.json`, so it also runs the Release workflow's builds and smoke tests, Linux,
+   Windows and macOS (no publish): wait until **every** check is green (`gh pr checks <pr>`),
    "Smoke test on windows-2022" and "Smoke test on windows-2025" included: they install,
-   start, close and uninstall the installer of this exact version. A red check stops the
-   release: report it; it gets fixed through its own issue.
+   start, close and uninstall the installer of this exact version (its uninstall entry must
+   say `DisplayVersion` = `<version>`); so are "Smoke test on macos-latest" and "Smoke test on
+   macos-15-intel" (the app's `CFBundleShortVersionString` must be `<version>`). A red check
+   stops the release: report it; it gets fixed through its own issue. That run's artefacts
+   `tablemax-linux`, `tablemax-windows` and `tablemax-macos` are the first builds that carry the new version: they are the ones to hand to the user to
+   try before the tag (artefacts of earlier PRs still carry the previous version).
 5. Ask the user to merge (hard rules). Once merged: `git fetch origin`, and
    `SHA` = `gh pr view <pr> --json mergeCommit --jq .mergeCommit.oid`.
 
@@ -120,21 +152,44 @@ When step 3 was skipped, `SHA` = `git rev-parse origin/main`.
 
 ```bash
 git merge-base --is-ancestor "$SHA" origin/main && echo on-main                # must print on-main
-RELEASE_ROOT="$(tree_at "$SHA")" bash scripts/release-check-version.sh "v<version>"   # all four files
+d="$(tree_at "$SHA")"
+RELEASE_ROOT="$d" bash scripts/release-check-version.sh "v<version>"            # all four files
+RELEASE_ROOT="$d" bash scripts/release-notes.sh check "<version>"               # its notes
 git ls-remote --tags origin "v<version>"                                       # must print nothing
 gh release view "v<version>" 2>&1 | grep -q 'release not found' && echo no-release   # must print no-release
 ```
 
-The last check must print `no-release`; any other output (a release, or an auth / network
-error) means you cannot tell: stop. `SHA` is normally `origin/main` itself; if other PRs were
-merged after the version PR, say so: tagging `SHA` releases without them.
+The `gh release view` check must print `no-release`; any other output (a release, or an auth
+/ network error) means you cannot tell: stop. `SHA` is normally `origin/main` itself; if other
+PRs were merged after the version PR, say so: tagging `SHA` releases without them.
+
+**Green CI, Portability and Frontend on Windows on `SHA` itself.** The PR's runs tested the PR, not the commit
+`main` got; and a run on `main` is cancelled while still queued when a newer push to `main`
+supersedes it, so the commit to tag may have no finished run. Check the three workflows on `SHA`:
+
+```bash
+for wf in ci.yml portability.yml frontend-windows.yml; do
+  echo "$wf: $(gh run list --commit "$SHA" --workflow "$wf" --json databaseId,status,conclusion \
+    --jq 'if any(.[]; .conclusion == "success") then "green"
+          else "NOT GREEN: \([.[] | "\(.databaseId) \(.status) \(.conclusion)"])" end')"
+done
+```
+
+All three must print `green`. Otherwise (failed, cancelled, still running, or no run at all) do not
+tag: a failure goes to its own issue; for a cancelled or missing run, ask the user (the
+maintainer) to re-run it on that commit (`gh run rerun <id>` of its cancelled run, or, while
+`SHA` is still `origin/main`, Actions → the workflow → "Run workflow" on `main`, then check the
+new run's `headSha` is `SHA`), and wait until it is green. Do not start or re-run a workflow
+yourself.
 
 ## 5. Confirm, then tag
 
-Show: version, tag `v<version>`, commit (short sha + title), prerelease or not, the
-user-visible changes, the files it will publish (`.deb`, AppImage, **unsigned** Windows
-installer, `SHA256SUMS`), and that pushing the tag publishes a public GitHub Release. Ask
-for an explicit yes. After the yes:
+Show: version, tag `v<version>`, commit (short sha + title), prerelease or not, that CI and
+Portability are green on it, the release text it will publish
+(`RELEASE_ROOT="$(tree_at "$SHA")" bash scripts/release-notes.sh body <version>`), the files
+it will publish — four files and `SHA256SUMS`: `.deb`, AppImage, **unsigned** Windows
+installer, macOS DMG (**macOS: experimental, unsigned**: signed ad hoc, not notarised, checked
+by automated tests only) — and that pushing the tag publishes a public GitHub Release. Ask for an explicit yes. After the yes:
 
 ```bash
 git tag -a "v<version>" "$SHA" -m "TableMax <version>"
@@ -147,21 +202,23 @@ The run for the tag can take a few seconds to appear; select it by tag, never "t
 
 ```bash
 gh run list --workflow release.yml --branch "v<version>" --event push --limit 1 --json databaseId,status
-gh run watch <id> --exit-status --interval 60     # about 20 minutes; run it in the background
+gh run watch <id> --exit-status --interval 60     # about 35 minutes; run it in the background
 ```
 
-Tell the user it is running and roughly how long it takes. Its jobs: "Build on Ubuntu 22.04",
+Tell the user it is running and roughly how long it takes. A tag whose version files or notes
+are wrong fails "Build on Ubuntu 22.04" in its first step, within a minute. Its jobs: "Build on Ubuntu 22.04",
 "Smoke test on Ubuntu 24.04", "Build on Windows", "Smoke test on windows-2022", "Smoke test
-on windows-2025", then "Publish the GitHub Release", which starts only when every smoke test
-passed.
+on windows-2025", "Does the macOS app need a build?" (always yes on a tag), "Build on macOS
+(universal)", "Smoke test on macos-latest", "Smoke test on macos-15-intel", then "Publish the
+GitHub Release", which starts only when every smoke test passed.
 
 ## 7. If the run fails
 
 `gh run view <id> --log-failed`, then check whether something was published
 (`gh release view "v<version>"`):
 
-- **"release not found"** (the publish job never ran, for instance because a Linux or
-  Windows build or smoke test failed, or `gh` removed its draft): nothing is public. File
+- **"release not found"** (the publish job never ran, for instance because a Linux, Windows
+  or macOS build or smoke test failed, or `gh` removed its draft): nothing is public. File
   the problem as an issue (`/new-issue`, type bug, with the log excerpt), fix it through the
   normal flow, and once the fix is on `main`, ask the user before moving the tag:
   ```bash
@@ -175,16 +232,18 @@ passed.
 
 ```bash
 d="$(mktemp -d)" && gh release download "v<version>" --dir "$d"
-(cd "$d" && sha256sum -c SHA256SUMS)                                   # three lines, every one OK
-grep -c . "$d/SHA256SUMS"                                              # 3: .deb, AppImage, installer
+(cd "$d" && sha256sum -c SHA256SUMS)                                   # four lines, every one OK
+grep -c . "$d/SHA256SUMS"                                              # 4: .deb, AppImage, installer, DMG
 dpkg-deb -f "$d/TableMax_<version>_amd64.deb" Package Version          # table-max, <version> (Debian/Ubuntu hosts)
 file -b "$d/TableMax_<version>_x64-setup.exe"                          # PE32 executable … Nullsoft Installer self-extracting archive
 gh release view "v<version>" --json url,isPrerelease,assets --jq '.url, .isPrerelease, [.assets[].name]'
 gh release view "v<version>" --json body --jq .body | grep -o -e 'not signed' -e 'Run anyway' -e 'Get-FileHash' | sort -u   # all three
+gh release view "v<version>" --json body --jq .body | grep -o -e 'not notarised' -e 'Open Anyway' -e 'shasum -a 256' | sort -u   # all three
+gh release view "v<version>" --json body --jq .body | grep -c "^## What's new"  # 1: the curated notes, not a PR list
 ```
 
 Expect exactly `TableMax_<version>_amd64.deb`, `TableMax_<version>_amd64.AppImage`,
-`TableMax_<version>_x64-setup.exe` and `SHA256SUMS`.
+`TableMax_<version>_x64-setup.exe`, `TableMax_<version>_universal.dmg` and `SHA256SUMS`.
 
 Windows, without a Windows machine: the installer cannot be run here, and it is unsigned, so
 there is no signature to check. What stands for it is the run of step 6: its two
@@ -197,13 +256,25 @@ gh run view <id> --json jobs --jq '.jobs[] | select(.name | startswith("Smoke te
 gh run download <id> --pattern 'tablemax-windows-screenshot-*' --dir "$d/screenshots"   # look at both: the TableMax window
 ```
 
+macOS, without a Mac: the same. Its two "Smoke test on macos-…" jobs mounted the published
+DMG, checked the app (ad hoc signature, arm64 and x86_64, macOS 13.3, system libraries
+only), started it, captured it and quit it, on Apple Silicon and on Intel.
+
+```bash
+gh run view <id> --json jobs --jq '.jobs[] | select(.name | startswith("Smoke test on macos")) | [.name, .conclusion] | @tsv'   # two lines, success
+gh run download <id> --pattern 'tablemax-macos-screenshot-*' --dir "$d/screenshots"     # look at both: the TableMax window
+```
+
 Then move the issue's board item to "Done" and remove its `status:*` label (the merged PR
 closed the issue).
 
 ## 9. Report
 
 One short message: the release URL, its files and sizes, the checksum result, the result of
-the two Windows smoke tests, and the install instructions from README "Download" ("Windows"
-and "Linux"), ready to send to users. For Windows, always pass on that the installer is not
-signed, with the checksum check before the SmartScreen steps (More info → Run anyway): never
-the SmartScreen steps alone.
+the two Windows and the two macOS smoke tests, and the install instructions from README
+"Download" ("Windows", "macOS" and "Linux"), ready to send to users. For Windows, always pass
+on that the installer is not signed, with the checksum check before the SmartScreen steps
+(More info → Run anyway): never the SmartScreen steps alone. For macOS, always pass on that
+it is experimental, signed ad hoc and not notarised, with the checksum check before the
+Gatekeeper steps (Open Anyway): never the Gatekeeper steps alone, and never the `xattr`
+fallback without its README warning.

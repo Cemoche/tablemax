@@ -39,11 +39,14 @@ test("flush_listens_on_current_window_only: the close request of this window, ne
   // and confirm on the close request of another one.
   expect(globalListen).not.toHaveBeenCalled();
 
-  registered()({ payload: { quitting: false } });
+  registered()({ payload: { quitting: false, systemRequest: false } });
   expect(handler).toHaveBeenCalledTimes(1);
-  expect(handler).toHaveBeenLastCalledWith({ quitting: false });
-  registered()({ payload: { quitting: true } });
-  expect(handler).toHaveBeenLastCalledWith({ quitting: true });
+  expect(handler).toHaveBeenLastCalledWith({ quitting: false, systemRequest: false });
+  registered()({ payload: { quitting: true, systemRequest: false } });
+  expect(handler).toHaveBeenLastCalledWith({ quitting: true, systemRequest: false });
+  // A log out, restart or shut down of macOS (#585).
+  registered()({ payload: { quitting: true, systemRequest: true } });
+  expect(handler).toHaveBeenLastCalledWith({ quitting: true, systemRequest: true });
 
   // Stopping removes that listener, and nothing else.
   expect(unlisten).not.toHaveBeenCalled();
@@ -57,11 +60,17 @@ test("flush_payload_defaults_to_not_quitting: a missing or malformed payload is 
   const malformed = [undefined, null, "", "quitting", 1, true, [], {}, { quitting: "true" }, { quitting: 1 }, { quitting: null }];
   for (const payload of malformed) registered()({ payload });
   expect(seen).toHaveLength(malformed.length);
-  expect(seen.every((request) => request.quitting === false)).toBe(true);
+  expect(seen.every((request) => request.quitting === false && request.systemRequest === false)).toBe(true);
   // Only the boolean `true` says the app is quitting.
-  expect(flushRequestFrom({ quitting: true })).toEqual({ quitting: true });
-  // Nothing of the payload but the flag goes on to the handler.
-  expect(flushRequestFrom({ quitting: true, window: "main", extra: 1 })).toEqual({ quitting: true });
+  expect(flushRequestFrom({ quitting: true })).toEqual({ quitting: true, systemRequest: false });
+  // Nothing of the payload but the flags goes on to the handler.
+  expect(flushRequestFrom({ quitting: true, window: "main", extra: 1 })).toEqual({ quitting: true, systemRequest: false });
+  // The system's request: only the boolean `true`, and only for a quit.
+  expect(flushRequestFrom({ quitting: true, systemRequest: true })).toEqual({ quitting: true, systemRequest: true });
+  for (const systemRequest of ["true", 1, null, undefined]) {
+    expect(flushRequestFrom({ quitting: true, systemRequest }).systemRequest).toBe(false);
+  }
+  expect(flushRequestFrom({ quitting: false, systemRequest: true })).toEqual({ quitting: false, systemRequest: false });
 });
 
 test("outside Tauri nothing is listened to", async () => {

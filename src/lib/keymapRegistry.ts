@@ -2,6 +2,7 @@
 // so the settings store and bounds.ts can use it. React hooks live in ./keymap.
 import { isMac } from "./platform";
 import { strings } from "./strings";
+import type { Capabilities } from "./types";
 
 /**
  * Where a shortcut acts (orchestrator ruling a, controller ruling B-R1):
@@ -59,6 +60,15 @@ type Spec = {
    * the results grid takes.
    */
   alsoIn?: readonly ShortcutScope[];
+  /**
+   * The capability of the feature the action belongs to. While no engine of this build offers
+   * it (`isActionListed`), Settings does not list the action and the README does not document
+   * it: a default build shows no trace of a feature it does not have (release audit of
+   * v0.2.0-beta.1). Its combinations stay reserved all the same (`conflictFor` still finds
+   * them, Settings names their owner as a later feature): a binding made meanwhile would
+   * collide with the action the day its feature ships.
+   */
+  capability?: keyof Capabilities;
 };
 
 const SPECS = {
@@ -176,7 +186,8 @@ const SPECS = {
   // grid, editor or clipboard key uses it (keymap.test.ts). WorkspaceView binds it only on a
   // connected workspace whose connection lists its processes; under a modal it does nothing,
   // so ⌘. never opens it from a dialog a macOS user means to cancel.
-  "processes.open": { scope: "global", defaultShortcut: "Mod+." },
+  // Not listed while no engine offers the Process List (capabilities.processes).
+  "processes.open": { scope: "global", defaultShortcut: "Mod+.", capability: "processes" },
 } as const satisfies Record<keyof typeof strings.keymap, Spec>;
 
 export type KeymapActionId = keyof typeof SPECS;
@@ -196,6 +207,21 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = (Object.keys(SPECS) as Ke
   scope: SPECS[id].scope,
   defaultShortcut: SPECS[id].defaultShortcut,
 }));
+
+/** The capability whose feature action `id` belongs to (`Spec.capability`), or null. */
+export function actionCapability(id: KeymapActionId): keyof Capabilities | null {
+  return (SPECS[id] as Spec).capability ?? null;
+}
+
+/**
+ * Is action `id` shown to the user (Settings' Keymap section, the README's table): it belongs
+ * to no feature behind a capability, or `offered(capability)` says that an engine of this
+ * build offers it (`engineOffers` in stores/workspaces).
+ */
+export function isActionListed(id: KeymapActionId, offered: (capability: keyof Capabilities) => boolean): boolean {
+  const capability = actionCapability(id);
+  return capability === null || offered(capability);
+}
 
 /** The defaults off macOS (Linux, Windows); `defaultShortcut()` gives each platform's. */
 export const DEFAULT_KEYMAP: Record<KeymapActionId, string> = Object.fromEntries(

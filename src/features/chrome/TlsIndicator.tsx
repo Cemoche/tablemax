@@ -1,0 +1,65 @@
+import { LockOpen, ShieldAlert } from "lucide-react";
+import { connectionTlsRisk, type TlsRisk } from "../../lib/ssl";
+import { strings } from "../../lib/strings";
+import { tip } from "../../lib/tooltip";
+import type { ConnectionConfig } from "../../lib/types";
+
+const t = strings.tlsIndicator;
+
+const LABEL: Record<TlsRisk, string> = {
+  cleartext: t.cleartext,
+  maybeCleartext: t.maybeCleartext,
+  unverified: t.unverified,
+};
+
+/** "Not encrypted" / "Encryption not guaranteed" / "Certificate not verified". */
+export const tlsRiskLabel = (risk: TlsRisk): string => LABEL[risk];
+
+/** The state, then what it gives up (PR #596's consequence sentences). */
+export const tlsRiskTip = (risk: TlsRisk): string =>
+  t.tip(
+    tlsRiskLabel(risk),
+    risk === "unverified" ? strings.tls.unverifiedConsequence : strings.tls.cleartextConsequence,
+  );
+
+/** The risk of a saved connection, or null (none, or the connection is gone). */
+export const riskOf = (cfg: ConnectionConfig | undefined): TlsRisk | null => (cfg ? connectionTlsRisk(cfg) : null);
+
+interface Props {
+  risk: TlsRisk;
+  /** Lets a row or a button point its description at the indicator. */
+  id?: string;
+  /** Show the label next to the icon (the list row, the popover); icon only otherwise. */
+  withText?: boolean;
+  /**
+   * Colour the icon with the state's mark token (danger for clear text, warning for an
+   * unverified certificate). Off on a coloured background (the status pill), where the icon
+   * takes the surrounding text colour: the state reads from its shape and name, never colour alone.
+   */
+  tinted?: boolean;
+}
+
+/**
+ * A discreet, permanent mark that a connection is not encrypted or that its server's
+ * certificate is not verified (#602). Informative, not an alarm: a small icon (open lock /
+ * shield), its name as accessible name, the consequence as tooltip. It does nothing when
+ * clicked and never changes a mode.
+ */
+export function TlsIndicator({ risk, id, withText = false, tinted = true }: Props) {
+  const label = tlsRiskLabel(risk);
+  const Icon = risk === "cleartext" ? LockOpen : ShieldAlert;
+  const iconColor = !tinted ? "" : risk === "cleartext" ? "text-danger-text" : "text-warning";
+  return (
+    <span
+      id={id}
+      role="img"
+      aria-label={label}
+      data-tls-risk={risk}
+      {...tip(tlsRiskTip(risk))}
+      className="inline-flex shrink-0 items-center gap-1"
+    >
+      <Icon aria-hidden className={`size-3.5 shrink-0 ${iconColor}`} strokeWidth={2} />
+      {withText && <span className="text-xs whitespace-nowrap">{label}</span>}
+    </span>
+  );
+}

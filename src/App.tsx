@@ -1,14 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import { SettingsDialog } from "./features/settings/SettingsDialog";
 import { useFontShortcuts } from "./features/settings/useFontShortcuts";
+import { installBrowserKeyGuard, installContextMenuGuard } from "./lib/browserDefaults";
 import { useAction } from "./lib/keymap";
+import { isWindows } from "./lib/platform";
 import { useMenuActions } from "./lib/useMenuActions";
 import { ConnectPrompt } from "./features/connections/ConnectPrompt";
 import { ConnectionForm } from "./features/connections/ConnectionForm";
 import { ImportDialog } from "./features/connections/ImportDialog";
 import { ConnectionList } from "./features/connections/ConnectionList";
+import { RepairNotice } from "./features/connections/RepairNotice";
 import { WelcomePane } from "./features/connections/WelcomePane";
-import { flowPrompts, flowTarget, useConnectFlow } from "./features/connections/useConnectFlow";
+import { flowPrompts, flowTarget, lowersSsl, useConnectFlow } from "./features/connections/useConnectFlow";
 import { sqliteFileDraft } from "./features/connections/connectionDraft";
 import { isHostKeyChanged, toAppError } from "./lib/errors";
 import * as ipc from "./lib/ipc";
@@ -24,7 +27,7 @@ import { ReconnectConfirm } from "./features/workspace/ReconnectConfirm";
 import { ConfirmDialog } from "./features/workspace/ConfirmDialog";
 import { WorkspaceView } from "./features/workspace/WorkspaceView";
 import { strings } from "./lib/strings";
-import type { ConnectionConfig } from "./lib/types";
+import type { AppError, ConnectionConfig } from "./lib/types";
 import { tabStops } from "./lib/useModalFocus";
 import { useConnections } from "./stores/connections";
 import { useFlags } from "./stores/flags";
@@ -43,12 +46,14 @@ function App() {
    * The form shown on the connections screen in place of the list: a saved connection,
    * or null for a new one (`draft`: its starting values, Open SQLite file…); no form shows
    * the list. `seq` remounts the form for each new opening (fresh state, focus on its
-   * first field), not after a save.
+   * first field), not after a save. `caFocus` counts the requests to focus its CA… button
+   * ("Provide the CA certificate" after a refused certificate, #588).
    */
   const [form, setForm] = useState<{
     connection: ConnectionConfig | null;
     draft?: ConnectionConfig;
     seq: number;
+    caFocus?: number;
   } | null>(null);
   const formSeq = useRef(0);
   /** The open form holds unsaved edits (ConnectionForm's onDirtyChange). */
@@ -58,6 +63,17 @@ function App() {
     null,
   );
   const [importDialog, setImportDialog] = useState(false);
+  // What the webview would do by itself as a browser (lib/browserDefaults.ts): its context
+  // menu (Reload, Back…) everywhere, and WebView2's browser keys (F5, Ctrl+P, Ctrl+F…) on
+  // Windows. Either could reload the page and drop pending edits.
+  useEffect(() => {
+    const stopMenu = installContextMenuGuard(window);
+    const stopKeys = isWindows() ? installBrowserKeyGuard(window) : () => {};
+    return () => {
+      stopMenu();
+      stopKeys();
+    };
+  }, []);
   /** Experimental features (`TABLEMAX_EXPERIMENTAL`), all off until the backend says otherwise. */
   const flags = useFlags();
   useEffect(() => {
@@ -88,17 +104,23 @@ function App() {
     formDirty.current = false;
     setForm(null);
   };
-  /** A fresh form on the connections screen (null: a new connection); the same connection's form stays. */
-  const showForm = (cfg: ConnectionConfig | null) => {
+  /**
+   * A fresh form on the connections screen (null: a new connection); the same connection's
+   * form stays. `focusCa`: its CA… button takes the focus (#588).
+   */
+  const showForm = (cfg: ConnectionConfig | null, focusCa = false) => {
     if (cfg && form?.connection?.id === cfg.id) {
       setView("connections");
+      if (focusCa) setForm((f) => f && { ...f, caFocus: (f.caFocus ?? 0) + 1 });
       return;
     }
     unlessDirty(() => {
       if (cfg) setSelectedId(cfg.id);
+      // A connect error of the previous form is not about this one (#597).
+      setLoadError(null);
       formDirty.current = false;
       formSeq.current += 1;
-      setForm({ connection: cfg, seq: formSeq.current });
+      setForm({ connection: cfg, seq: formSeq.current, ...(focusCa ? { caFocus: 1 } : {}) });
       setView("connections");
     });
   };
@@ -147,10 +169,29 @@ function App() {
   const shownConnection = useRef<string | null>(null);
   shownConnection.current = showWorkspace ? activeWorkspace.connectionId : null;
   // Each open is bound to its connection; a newer open supersedes a pending one.
-  const openFlow = useConnectFlow(async (s, cfg: ConnectionConfig) => {
-    await openWorkspace(cfg.id, s.password, s.sshSecret, s.acceptFingerprint);
-    return true;
-  });
+  const openFlow = useConnectFlow(
+    async (s, cfg: ConnectionConfig) => {
+      await openWorkspace(cfg.id, s.password, s.sshSecret, s.acceptFingerprint);
+      return true;
+    },
+    {
+      // A refused TLS (#588), on the user's click only: the saved connection, as it is in the
+      // store now (another window may have changed it since the flow started), takes the lower
+      // mode through the ordinary save, then it connects again. A weaker mode does not take
+      // the stored DB password along (#597, `store::secret_follows`): the save asks for it, once,
+      // and the answer goes on to the connect; the SSH secret ignores the database's TLS. Its
+      // clean form shows the saved mode.
+      lowerSsl: async (mode, s, cfg) => {
+        const current = useConnections.getState().items.find((c) => c.id === cfg.id) ?? cfg;
+        const lowered = { ...current, ssl: { ...current.ssl, mode } };
+        const saved = await useConnections.getState().save(lowered, s.password, s.sshSecret);
+        if (!formDirty.current) setForm((f) => (f && f.connection?.id === saved.id ? { ...f, connection: saved } : f));
+        return saved;
+      },
+      canLower: lowersSsl,
+      provideCa: (cfg) => showForm(cfg, true),
+    },
+  );
 
   // Mod+, opens the settings (a modifier combo, so it is fine while typing; not over a modal).
   useAction("settings.open", () => setSettingsOpen(true));
@@ -208,12 +249,13 @@ function App() {
     cfg: ConnectionConfig,
     password: string | null = null,
     sshSecret: string | null = null,
+    after: AppError | null = null,
   ) => {
     setLoadError(null);
     setConnectError(null);
     try {
       const initial = { password, sshSecret, acceptFingerprint: null };
-      if (await openFlow.start(initial, cfg, flowTarget(cfg))) {
+      if (await openFlow.start(initial, cfg, flowTarget(cfg), after)) {
         // A form with unsaved edits (another connection opened from the palette) stays
         // for when the user comes back to the connections screen.
         if (!formDirty.current) setForm(null);
@@ -244,8 +286,9 @@ function App() {
     } catch (e) {
       const err = toAppError(e);
       const cfg = useConnections.getState().items.find((c) => c.id === connectionId);
-      if (cfg && flowPrompts(err, flowTarget(cfg))) {
-        void open(cfg);
+      if (cfg && flowPrompts(err, flowTarget(cfg), cfg)) {
+        // At its prompt: the secrets just refused are not tried again first (#597).
+        void open(cfg, null, null, err);
         return;
       }
       const message = isHostKeyChanged(err) ? strings.ssh.hostKeyChanged(err.message, err.host) : err.message;
@@ -306,6 +349,7 @@ function App() {
             />
             <main className="flex min-w-0 flex-1 flex-col">
               {loadError && <p className="bg-content px-4 py-2 text-danger-text">{loadError}</p>}
+              <RepairNotice />
               <ConnectionList
                 items={items}
                 selectedId={selectedId}
@@ -326,10 +370,12 @@ function App() {
               key={form.seq}
               connection={form.connection}
               draft={form.draft}
+              caFocusRequest={form.caFocus}
               active={!showWorkspace}
               sqlserver={flags.sqlserver}
               mongodb={flags.mongodb}
               redis={flags.redis}
+              clickhouse={flags.clickhouse}
               onDirtyChange={(dirty) => {
                 formDirty.current = dirty;
               }}
@@ -345,6 +391,8 @@ function App() {
                 pendingFocus.current = "search";
               }}
               onConnect={open}
+              // A connect error above the form is about settings the user has now changed (#597).
+              onStale={() => setLoadError(null)}
               onClose={closeForm}
             />
           </main>
@@ -382,7 +430,12 @@ function App() {
         onOpenSqliteFile={openSqliteFile}
         onShowWorkspace={() => setView("workspace")}
       />
-      <ConnectPrompt flow={openFlow} connectionName={openFlow.context?.name ?? ""} />
+      <ConnectPrompt
+        flow={openFlow}
+        connectionName={openFlow.context?.name ?? ""}
+        // Asked after "connect without verifying / encryption": why the saved one is not used (#597).
+        note={openFlow.afterLowering && openFlow.prompt?.kind === "password" ? strings.form.passwordWeakerTls : null}
+      />
       <ResizeHandles />
       {/* Last in the document: the window question stacks above every other root overlay. */}
       <CloseConfirm />

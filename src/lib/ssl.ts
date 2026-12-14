@@ -1,6 +1,6 @@
 // Mirrors is_local_host / default_ssl_mode / default_ssl_mode_for / ssl_modes_for of
 // src-tauri/src/driver/tls.rs.
-import type { DriverKind, SslMode } from "./types";
+import type { ConnectionConfig, DriverKind, SslMode } from "./types";
 
 const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 
@@ -35,6 +35,9 @@ function ipv6(s: string): number[] | null {
   const gap = 8 - head.length - tail.length;
   return gap >= 1 ? [...head, ...Array<number>(gap).fill(0), ...tail] : null;
 }
+
+/** Is `s` an IPv6 address (without brackets)? */
+export const isIpv6 = (s: string): boolean => ipv6(s) !== null;
 
 /** `localhost`, a loopback IP (127.0.0.0/8 or ::1, bracketed or not) or a socket path. */
 export function isLocalHost(host: string): boolean {
@@ -100,8 +103,35 @@ export function sslModesFor(kind: DriverKind): SslMode[] {
  * disable/prefer (traffic may be unencrypted, certificate never checked), "unverified"
  * for require (encrypted, but any certificate is accepted), null otherwise.
  */
-export function tlsRisk(host: string, overSsh: boolean, mode: SslMode): "cleartext" | "unverified" | null {
+export function tlsRisk(host: string, overSsh: boolean, mode: SslMode): TlsRisk | null {
   if (overSsh || isLocalHost(host)) return null;
   if (mode === "disable" || mode === "prefer") return "cleartext";
   return mode === "require" ? "unverified" : null;
+}
+
+export type TlsRisk = "cleartext" | "maybeCleartext" | "unverified";
+
+/**
+ * What a SAVED connection shows wherever it is named outside its form (#602): the list row,
+ * the status pill and its popover, the open-connections tile. `tlsRisk` decides whether
+ * there is a risk at all (local host, SSH tunnel, verify modes: none); this only says which
+ * one a saved mode stands for:
+ * - "cleartext" for disable, and for a prefer the engine does not have (Redis, ClickHouse,
+ *   MongoDB: such a stored prefer is hand-written, the backend refuses it, and the form reads
+ *   it as plain text or a default; the indicator stays on the cautious side);
+ * - "maybeCleartext" for a prefer the engine has: the session may have fallen back to clear
+ *   text and the backend does not report it, so the indicator says encryption is not
+ *   guaranteed (the worst case is clear text);
+ * - "unverified" for require only (encrypted, any certificate accepted).
+ * A mongodb+srv connection is no exception: the backend sets the TLS option from the stored
+ * mode after parsing the URI, so disable stays clear text (driver/mongo/options.rs:247).
+ * Nothing for SQLite (a file, no network). Never throws, whatever the engine or the mode.
+ */
+export function connectionTlsRisk(cfg: Pick<ConnectionConfig, "kind" | "host" | "ssh" | "ssl">): TlsRisk | null {
+  if (cfg.kind === "sqlite") return null;
+  const mode = cfg.ssl?.mode;
+  if (!mode || tlsRisk(cfg.host ?? "", cfg.ssh != null, mode) === null) return null;
+  if (mode === "disable") return "cleartext";
+  if (mode === "prefer" && !sslModesFor(cfg.kind)?.includes("prefer")) return "cleartext";
+  return mode === "prefer" ? "maybeCleartext" : "unverified";
 }
