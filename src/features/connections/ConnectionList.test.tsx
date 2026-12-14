@@ -5,6 +5,7 @@ import { strings } from "../../lib/strings";
 import type { ConnectionConfig } from "../../lib/types";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { ConnectionList } from "./ConnectionList";
+import { blankMongo } from "./connectionDraft";
 
 const make = (
   name: string,
@@ -110,6 +111,27 @@ test("row_shows_tile_tag_and_subtitle", () => {
   // SQLite: the file path.
   expect(within(row("scratch")).getByText("local : /data/scratch.db")).toBeInTheDocument();
   expect(within(row("scratch")).getByText("SL")).toBeInTheDocument();
+});
+
+test("mongodb srv connection omits port in subtitle while standard keeps it", () => {
+  renderList([
+    make("atlas-srv", null, {
+      kind: "mongoDb",
+      host: "cluster0.example.net",
+      port: 27017,
+      database: "shop",
+      mongo: { ...blankMongo(), srv: true },
+    }),
+    make("mongo-std", null, {
+      kind: "mongoDb",
+      host: "mongo.example.net",
+      port: 27017,
+      database: "shop",
+      mongo: { ...blankMongo(), srv: false },
+    }),
+  ]);
+  expect(within(row("atlas-srv")).getByText("local : cluster0.example.net : shop")).toBeInTheDocument();
+  expect(within(row("mongo-std")).getByText("local : mongo.example.net:27017 : shop")).toBeInTheDocument();
 });
 
 test("search_filters_connections by name, group, host or database; collapsed groups open", async () => {

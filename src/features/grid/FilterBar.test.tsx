@@ -8,6 +8,15 @@ import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { TooltipLayer } from "../chrome/TooltipLayer";
 import { FilterBar } from "./FilterBar";
 
+// The Export button is hidden until the export of rows ships (rowExport.ts): these tests
+// describe it as it will be, so they turn the gate on; `export_hidden_until_it_ships` turns it off.
+const rowExport = vi.hoisted(() => ({ shipped: true }));
+vi.mock("./rowExport", () => ({
+  get ROW_EXPORT_SHIPPED() {
+    return rowExport.shipped;
+  },
+}));
+
 const cols = ["status", "total", "id", "notes"];
 const f = strings.filters;
 const none: WherePreview = { sql: "", display: "" };
@@ -16,6 +25,7 @@ let onClose: ReturnType<typeof vi.fn<() => void>>;
 let previewSql: ReturnType<typeof vi.fn<(filters: Filter[], combine: FilterCombine) => Promise<WherePreview>>>;
 
 beforeEach(() => {
+  rowExport.shipped = true;
   onApply = vi.fn<(filters: Filter[], combine: FilterCombine) => boolean>(() => true);
   onClose = vi.fn<() => void>();
   previewSql = vi.fn<(filters: Filter[], combine: FilterCombine) => Promise<WherePreview>>(async () => none);
@@ -366,6 +376,14 @@ test("the operators follow the column: ILIKE on PostgreSQL only, four for Any co
   expect(optionValues(op(1))).toEqual(["=", "contains", "not contains", "LIKE"]);
 });
 
+test("ClickHouse offers ILIKE on a column and applies it as an ilike filter", async () => {
+  setup({ dialect: "clickHouse" });
+  expect(optionValues(op(1))).toContain("ILIKE");
+  await userEvent.selectOptions(op(1), "ILIKE");
+  await userEvent.type(value(1), "%Paris%{Enter}");
+  expect(onApply).toHaveBeenLastCalledWith([{ column: "status", op: "ilike", values: ["%Paris%"] }], "and");
+});
+
 test("value fields per operator: two for BETWEEN, a list for IN, none for IS NULL", async () => {
   setup();
   await userEvent.selectOptions(column(1), "total");
@@ -560,6 +578,19 @@ test("clear_removes_all_filters: Clear applies no filter and leaves one blank ro
   expect(value(1)).toHaveValue("");
   expect(column(1)).toHaveFocus();
   expect(screen.getByRole("button", { name: f.clear })).toHaveAttribute("data-tooltip", f.clearTitle);
+});
+
+test("export_hidden_until_it_ships: a default build shows no Export button in the filter bar", async () => {
+  const actual = await vi.importActual<typeof import("./rowExport")>("./rowExport");
+  expect(actual.ROW_EXPORT_SHIPPED).toBe(false);
+  rowExport.shipped = false;
+  setup();
+  expect(screen.queryByRole("button", { name: f.export })).toBeNull();
+  expect(screen.queryByText(f.exportUnavailable)).toBeNull();
+  const buttons = within(screen.getByRole("group", { name: f.footer }))
+    .getAllByRole("button")
+    .map((b) => b.getAttribute("aria-label") ?? b.textContent);
+  expect(buttons).toEqual([f.options, f.sql, f.clear, f.applyAll, f.combineButton("AND")]);
 });
 
 test("export_is_disabled_with_a_tooltip: focusable, says why, does nothing", async () => {

@@ -77,7 +77,7 @@ beforeEach(() => {
   unhandled.length = 0;
   proc.on("unhandledRejection", onUnhandled);
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
-  useFlags.setState({ mongodb: false, sqlserver: false, redis: false });
+  useFlags.setState({ mongodb: false, sqlserver: false, redis: false, clickhouse: false });
   useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null, connectRequest: null });
   useConnections.setState({ items: [] });
   vi.mocked(ipc.connectionsList).mockResolvedValue([cfg()]);
@@ -177,6 +177,41 @@ test("a connect error is shown in the disconnected workspace", async () => {
   await user.click(reconnect()!);
   expect(await screen.findByText("connection refused")).toBeInTheDocument();
   expect(reconnect()).toBeInTheDocument();
+});
+
+const fire = (target: EventTarget, ev: Event) => {
+  act(() => {
+    target.dispatchEvent(ev);
+  });
+  return ev.defaultPrevented;
+};
+const keyEvent = (init: KeyboardEventInit) => new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+const menuEvent = () => new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+
+test("browser_defaults_linux: WebKitGTK has no browser keys, nothing cancelled; its context menu (Reload) is", async () => {
+  render(<App />);
+  await screen.findByRole("tab", { name: "users" });
+  expect(fire(document.body, keyEvent({ key: "F5", code: "F5" }))).toBe(false);
+  expect(fire(tab("users"), menuEvent())).toBe(true);
+});
+
+test("browser_defaults_windows: WebView2's own keys are cancelled, the app's shortcuts on them still act", async () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByRole("tab", { name: "users" });
+  vi.mocked(ipc.workspaceOpen).mockResolvedValueOnce(info);
+  await user.click(tab("users"));
+  expect(await screen.findByText("table data in w1")).toBeInTheDocument();
+  expect(fire(document.body, keyEvent({ key: "F5", code: "F5" }))).toBe(true);
+  expect(fire(document.body, keyEvent({ key: "j", code: "KeyJ", ctrlKey: true }))).toBe(true);
+  expect(fire(document.body, keyEvent({ key: "c", code: "KeyC", ctrlKey: true }))).toBe(false);
+  expect(fire(tab("users"), menuEvent())).toBe(true);
+  // Ctrl+Shift+R is the app's Reconnect and WebView2's hard reload: the first acts, not the second.
+  vi.mocked(ipc.workspaceReconnect).mockResolvedValueOnce(info);
+  expect(fire(document.body, keyEvent({ key: "R", code: "KeyR", ctrlKey: true, shiftKey: true }))).toBe(true);
+  expect(ipc.workspaceReconnect).toHaveBeenCalledWith("w1");
+  expect(await screen.findByText("table data in w1")).toBeInTheDocument();
 });
 
 test("Ctrl+Shift+R reconnects a connected workspace in place, tabs kept (#123)", async () => {
@@ -490,6 +525,48 @@ test("Redis is offered only when the backend says its experimental flag is on; o
   await openForm();
   await waitFor(() => expect(drivers()).toContain("redis"));
   expect(drivers()).not.toContain("mongoDb");
+});
+
+test("ClickHouse is offered only when the backend says its experimental flag is on; off before it answers and on a failed read", async () => {
+  const user = userEvent.setup();
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(null);
+  const drivers = () =>
+    [...(screen.getByLabelText(strings.form.driver) as HTMLSelectElement).options].map((o) => o.value);
+  const openForm = async () => {
+    const view = render(<App />);
+    await screen.findByRole("option", { name: "Prod PG" });
+    await waitFor(() => expect(ipc.appFlags).toHaveBeenCalled());
+    await user.keyboard("{Control>}n{/Control}");
+    return view;
+  };
+  // No answer yet, an answer without the flag, the other flags alone, a failed read: no ClickHouse anywhere.
+  const off: (() => void)[] = [
+    () => {},
+    () => vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, redis: false, sqlserver: false } as never),
+    () => vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true, sqlserver: true, redis: true, clickhouse: false }),
+    () => vi.mocked(ipc.appFlags).mockRejectedValue({ kind: "io", message: "no flags" }),
+  ];
+  for (const [i, arrange] of off.entries()) {
+    arrange();
+    const { unmount } = await openForm();
+    expect(drivers(), `${i}`).not.toContain("clickHouse");
+    expect(document.body.textContent, `${i}`).not.toMatch(/clickhouse/i);
+    await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
+    const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
+    await user.type(within(dialog).getByLabelText(strings.url.label), "clickhouse://localhost");
+    expect(within(dialog).getByRole("alert"), `${i}`).toHaveTextContent(strings.url.invalid);
+    expect(document.body.textContent, `${i}`).not.toMatch(/clickhouse/i);
+    unmount();
+    vi.mocked(ipc.appFlags).mockClear();
+  }
+  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, sqlserver: false, redis: false, clickhouse: true });
+  await openForm();
+  await waitFor(() => expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "clickHouse"]));
+  await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
+  const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
+  await user.type(within(dialog).getByLabelText(strings.url.label), "clickhouse://analyst@ch.example.com/events");
+  expect(within(dialog).queryByRole("alert")).toBeNull();
+  expect(within(dialog).getByRole("button", { name: strings.url.open })).toBeEnabled();
 });
 
 test("the row menu's Edit… opens the connection's form; Create connection… a new one", async () => {

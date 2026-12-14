@@ -61,6 +61,7 @@ const ws = (over: Partial<Workspace> = {}): Workspace => ({
   color: "swatch-1",
   envTag: "local",
   dialect: "postgres",
+  capabilities: sqlCapabilities("postgres"),
   status: "connected",
   database: null,
   schemas: ["public"],
