@@ -74,6 +74,8 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-chromium-shell
+      - name: TEMPORARY proof source answering 404
+        run: echo "deb [trusted=yes] https://github.com/Cemoche/tablemax-no-such-apt-repo/ ./" | sudo tee /etc/apt/sources.list.d/proof-dummy.list
       - name: Chromium headless shell and its system libraries
         timeout-minutes: 4
         env:
