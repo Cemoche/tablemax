@@ -75,7 +75,7 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 use tokio_postgres::config::SslMode as PgSslMode;
 use tokio_postgres::error::SqlState;
-use tokio_postgres::tls::MakeTlsConnect;
+use tokio_postgres::tls::{MakeTlsConnect, TlsConnect};
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{CancelToken, Client, Config, NoTls, SimpleQueryMessage, Socket};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -90,7 +90,9 @@ use super::meta::{
 use super::cancel::StatementCancel;
 use super::query::{SqlParam, Statement};
 use super::sql::qualified;
-use super::tls::{SslMode, certificate_error, rustls_client_config_async, tls_unavailable};
+use super::tls::{
+    SslMode, TlsState, certificate_error, rustls_client_config_async, tls_unavailable,
+};
 use super::{
     Canceller, ColumnMeta, ConnectParams, DbObject, Dialect, ObjectKind, ObjectRef, ResultSet,
     RowCount, Session, SessionBase, StatementOutcome,
@@ -118,6 +120,8 @@ struct PgSession {
     /// `ddl_context` and `apply_ddl` run (else `ddl::not_available`): the PostgreSQL arm of
     /// `structure_editing_ready`, or a test session ([`connect_postgres_editing_structure`]).
     structure_editing: bool,
+    /// What the handshake negotiated (#612), see [`Watched`].
+    tls_state: TlsState,
 }
 
 struct PgCanceller {
@@ -379,6 +383,72 @@ where
     Ok((client, handle, cancel))
 }
 
+/// The TLS connector handed to tokio-postgres, which records whether the connection's TLS
+/// handshake completed (#612). Under `Prefer`, a server that answers "N" to the SSL request
+/// never reaches the connector (tokio-postgres goes on in clear text), so the flag stays
+/// false. tokio-postgres makes one connector per connection attempt (each resolved
+/// address in turn), which clears the flag: it tells about the attempt that opened.
+#[derive(Clone)]
+struct Watched<M> {
+    inner: M,
+    handshake: Arc<AtomicBool>,
+}
+
+impl<M> Watched<M> {
+    fn new(inner: M) -> Self {
+        Watched {
+            inner,
+            handshake: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+impl<S, M> MakeTlsConnect<S> for Watched<M>
+where
+    M: MakeTlsConnect<S>,
+    WatchedConnect<M::TlsConnect>: TlsConnect<S, Stream = M::Stream>,
+{
+    type Stream = M::Stream;
+    type TlsConnect = WatchedConnect<M::TlsConnect>;
+    type Error = M::Error;
+
+    fn make_tls_connect(&mut self, domain: &str) -> Result<Self::TlsConnect, Self::Error> {
+        self.handshake.store(false, Ordering::SeqCst);
+        Ok(WatchedConnect {
+            inner: self.inner.make_tls_connect(domain)?,
+            handshake: self.handshake.clone(),
+        })
+    }
+}
+
+/// One connection's connector of [`Watched`]: sets the flag once its handshake succeeded.
+struct WatchedConnect<T> {
+    inner: T,
+    handshake: Arc<AtomicBool>,
+}
+
+impl<S, T> TlsConnect<S> for WatchedConnect<T>
+where
+    T: TlsConnect<S>,
+    T::Future: Send + 'static,
+    T::Stream: Send + 'static,
+    T::Error: Send + 'static,
+{
+    type Stream = T::Stream;
+    type Error = T::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<T::Stream, T::Error>> + Send>>;
+
+    fn connect(self, stream: S) -> Self::Future {
+        let handshake = self.handshake;
+        let connecting = self.inner.connect(stream);
+        Box::pin(async move {
+            let stream = connecting.await?;
+            handshake.store(true, Ordering::SeqCst);
+            Ok(stream)
+        })
+    }
+}
+
 fn pg_ssl_mode(mode: SslMode) -> PgSslMode {
     match mode {
         SslMode::Disable => PgSslMode::Disable,
@@ -442,8 +512,9 @@ async fn open_postgres(p: &ConnectParams, structure_editing: bool) -> AppResult<
     cfg.connect_timeout(CONNECT_TIMEOUT);
     let lost = Arc::new(AtomicBool::new(false));
     let route = p.route();
+    let watched = tls.clone().map(Watched::new);
     let opened = tokio::time::timeout(CONNECT_TIMEOUT, async {
-        let (client, handle, cancel_to) = match (&route, &tls) {
+        let (client, handle, cancel_to) = match (&route, &watched) {
             (Some(r), Some(tls)) => {
                 let (c, h, to) = open_routed_client(&cfg, r, tls.clone(), lost.clone()).await?;
                 (c, h, Some(to))
@@ -487,6 +558,7 @@ async fn open_postgres(p: &ConnectParams, structure_editing: bool) -> AppResult<
         },
     };
     let cancel = client.cancel_token();
+    let encrypted = watched.is_some_and(|w| w.handshake.load(Ordering::SeqCst));
     Ok(Arc::new(PgSession {
         client: Mutex::new(Some(Arc::new(client))),
         cancel,
@@ -497,6 +569,7 @@ async fn open_postgres(p: &ConnectParams, structure_editing: bool) -> AppResult<
         version,
         gate: tokio::sync::RwLock::new(()),
         structure_editing,
+        tls_state: TlsState::negotiated(p.ssl.mode, encrypted),
     }))
 }
 
@@ -2134,6 +2207,10 @@ mod ddl_tests {
 impl SessionBase for PgSession {
     fn server_version(&self) -> String {
         self.version.clone()
+    }
+
+    fn tls_state(&self) -> TlsState {
+        self.tls_state
     }
 
     async fn list_schemas(&self) -> AppResult<Vec<String>> {

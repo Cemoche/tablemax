@@ -28,7 +28,7 @@ a signing key or an update manifest.
   Ask the user to merge it, or to tell you to; a "merge it" from the user is the owner merging
   through you.
 - Tag only a commit that is on `origin/main`, whose four files hold the version, that has the
-  version's notes, and whose CI and Portability runs are green (step 4).
+  version's notes, and whose CI, Portability and Frontend on Windows (`frontend-windows.yml`) runs are green (step 4).
 - The release notes announce only what the default build of that version **shows**: never a
   feature behind an experimental flag or a capability that is off (the rule and the "do not
   announce" list: `docs/release-notes/README.md`).

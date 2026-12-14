@@ -124,7 +124,8 @@ use super::meta::{
 use super::query::{SqlParam, Statement, is_binary};
 use super::sql::{qualified, quote_ident};
 use super::tls::{
-    SslConfig, SslMode, certificate_error, load_files, native_roots, off_runtime, tls_unavailable,
+    SslConfig, SslMode, TlsState, certificate_error, load_files, native_roots, off_runtime,
+    tls_unavailable,
 };
 use super::{
     Canceller, ColumnMeta, ConnectParams, DbObject, Dialect, ExecFailure, ObjectKind, ObjectRef,
@@ -214,6 +215,8 @@ struct MySession {
     canceller: Arc<MyCanceller>,
     version: String,
     mariadb: bool,
+    /// What the handshake negotiated (#612), see [`open_session_conn`].
+    tls: TlsState,
 }
 
 struct MyCanceller {
@@ -668,6 +671,11 @@ pub async fn connect_mysql(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
     };
     let built = build_opts(p, ssl);
     let (mut conn, opts) = open_session_conn(built, p.ssl.mode, route.as_ref()).await?;
+    // mysql_async upgrades to TLS whenever the options carry SSL settings, or fails the
+    // connect (`NoClientSslFlagFromServer`, a refused certificate): options that still carry
+    // them on a connection that opened mean its handshake ran TLS. The `Prefer` retry of
+    // `open_session_conn` returns them without: clear text.
+    let tls = TlsState::negotiated(p.ssl.mode, opts.ssl_opts().is_some());
     let version = match query_first_string(&mut conn, "SELECT VERSION()").await {
         Ok(v) => v,
         Err(e) => {
@@ -708,6 +716,7 @@ pub async fn connect_mysql(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
             kill_done: tokio::sync::Notify::new(),
         }),
         version,
+        tls,
     }))
 }
 
@@ -3801,6 +3810,10 @@ mod schema_graph_tests {
 impl SessionBase for MySession {
     fn server_version(&self) -> String {
         self.version.clone()
+    }
+
+    fn tls_state(&self) -> TlsState {
+        self.tls
     }
 
     async fn list_schemas(&self) -> AppResult<Vec<String>> {
