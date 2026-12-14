@@ -13,6 +13,9 @@ if (( $# == 0 )); then
   exit 2
 fi
 
+# Third-party sources of the runner image must not decide the job (see ci-apt-guard.sh).
+bash "$(dirname "$0")/ci-apt-guard.sh"
+
 opts=(-o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
 
 fetch() {
