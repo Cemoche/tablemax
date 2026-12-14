@@ -167,9 +167,12 @@ export function TableBottomBar({ view, onView, tabsRef, panelIds, data, add }: P
     <div
       role="group"
       aria-label={g.bottomBar}
-      className="grid h-10.5 shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 border-t border-sep bg-bottom px-2 text-sm text-text"
+      // One 42 px row while the three groups fit side by side (the two outer ones take the
+      // same width, so the counter stays centred); in a narrow pane they wrap onto rows of
+      // their own instead of lying over each other.
+      className="flex min-h-10.5 shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-t border-sep bg-bottom px-2 py-2 text-sm text-text"
     >
-      <div className="flex min-w-0 items-center gap-2">
+      <div className="flex grow basis-64 items-center gap-2">
         <div ref={tabsRef} role="tablist" aria-label={v.label} className="flex h-6.5 shrink-0 rounded-md border border-pill-border bg-btn p-px">
           {VIEWS.map((k) => (
             <button
@@ -222,7 +225,7 @@ export function TableBottomBar({ view, onView, tabsRef, panelIds, data, add }: P
       </div>
       {data ? (
         // The Stop sits outside the counter's box (absolute): the counter does not move.
-        <div className="relative flex min-w-0 items-center justify-center">
+        <div className="relative mx-auto flex max-w-full min-w-0 items-center justify-center">
           <span
             data-testid="footer-range"
             aria-live="polite"
@@ -245,9 +248,7 @@ export function TableBottomBar({ view, onView, tabsRef, panelIds, data, add }: P
             </button>
           )}
         </div>
-      ) : (
-        <span />
-      )}
+      ) : null}
       {data && <DataControls data={data} shortcut={shortcut} />}
     </div>
   );
@@ -281,7 +282,7 @@ function DataControls({
     </button>
   );
   return (
-    <div className="flex min-w-0 items-center justify-end gap-2">
+    <div className="flex grow basis-64 items-center justify-end gap-2">
       <button
         ref={filters.ref}
         type="button"

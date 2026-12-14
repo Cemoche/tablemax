@@ -254,6 +254,65 @@ export interface CollectionInfo {
   unavailable: Unavailable[];
 }
 
+/**
+ * What running a page's find cost (driver/mongo/explain.rs ExplainSummary); each count is
+ * null when the server gave none that is plausible.
+ */
+export interface ExplainSummary {
+  returned: number | null;
+  docsExamined: number | null;
+  keysExamined: number | null;
+  millis: number | null;
+  /** The indexes the winning plan reads, in plan order; empty: none. */
+  indexes: string[];
+  /** A stage reads the whole collection (COLLSCAN). */
+  collectionScan: boolean;
+  /** A stage sorts in memory (SORT): no index gives the order. */
+  inMemorySort: boolean;
+  /** A winning plan was read; false: the indexes and flags above say nothing. */
+  summarised: boolean;
+}
+
+/** One stage of the winning plan, in plan order; `depth`: stages above it. */
+export interface PlanStage {
+  depth: number;
+  stage: string;
+  index: string | null;
+}
+
+/** The explain of a page (`documentsExplain`). Server texts: shown as text only. */
+export interface ExplainResult {
+  summary: ExplainSummary;
+  plan: PlanStage[];
+  /** The plan has more than what is listed. */
+  planCut: boolean;
+  /** A stage or index name was cut. */
+  textsCut: boolean;
+  /** The server's reply, indented relaxed Extended JSON; null when too large. */
+  rawEjson: string | null;
+  rawCut: boolean;
+  replyBytes: number;
+  /** The server stopped the run (its time limit…): why. The counts are partial. */
+  stopped: string | null;
+}
+
+/** driver/mongo/export.rs ExportScope: every document of the query, or the page shown. */
+export type DocExportScope = { kind: "all" } | { kind: "page"; offset: number; limit: number };
+
+/**
+ * driver/mongo/export.rs DocExportFormat. CSV: the columns, top-level field names in file
+ * order (a sub-document or array is written as JSON in its cell).
+ */
+export type DocExportFormat = { kind: "jsonRelaxed" } | { kind: "jsonCanonical" } | { kind: "csv"; fields: string[] };
+
+/** transfer/documents.rs DocExportRequest (`documentsExport`). No path: Rust opens the save dialog. */
+export interface DocExportRequest {
+  object: ObjectRef;
+  query: DocumentQuery;
+  scope: DocExportScope;
+  format: DocExportFormat;
+}
+
 /** Statistics of a database (driver/mongo/info.rs DbStats); null: not given. */
 export interface DbStats {
   collections: number | null;
@@ -693,6 +752,21 @@ export interface WorkspaceInfo {
   serverVersion: string;
   /** Database the browse connection is on; null when unknown or not applicable. */
   database: string | null;
+  /** What the browse connection really negotiated (#612); refreshed by every (re)connect. */
+  security: SessionSecurity;
+}
+
+/**
+ * What an open session's handshake negotiated (driver/tls.rs `TlsState`, #612): TLS with a
+ * verified certificate (`verifiedCa`: its chain only, not the host name), TLS accepting any certificate, clear text, no network (SQLite), or
+ * not reported by the driver (the configured mode's wording applies then).
+ */
+export type TlsState = "verified" | "verifiedCa" | "unverified" | "off" | "notApplicable" | "unknown";
+
+/** manager.rs `SessionSecurity`: the TLS state, and whether the session went through the SSH tunnel. */
+export interface SessionSecurity {
+  tls: TlsState;
+  sshTunnel: boolean;
 }
 
 /** What a page learns when it loads (commands.rs WindowReady, `windowReady`). */
@@ -992,6 +1066,18 @@ export interface SchemaGraph {
   /** Sorted by table, then name. */
   links: GraphLink[];
   notes: GraphNote[];
+}
+
+/** transfer/image.rs ImageFormat: the format of a diagram image (`diagramExportSave`). */
+export type ImageFormat = "png" | "svg";
+
+/**
+ * transfer/image.rs SavedFile: the file `diagramExportSave` wrote, for display only: its
+ * name (not the folder) and its size in bytes.
+ */
+export interface SavedFile {
+  fileName: string;
+  bytes: number;
 }
 
 // ---- Metrics boards (boards.rs) ----

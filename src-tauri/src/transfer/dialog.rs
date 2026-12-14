@@ -13,6 +13,10 @@ pub type DialogFilter = (&'static str, &'static [&'static str]);
 
 /// Longest file name stem [`suggested_name`] proposes, in characters.
 pub const MAX_NAME_CHARS: usize = 120;
+/// Longest file name stem [`suggested_name`] proposes, in UTF-8 bytes: the hidden part file
+/// (`.<stem>.<ext>.<8 hex>.tablemax-part`, `file::part_path`) still fits the 255-byte name
+/// limit of common file systems.
+pub const MAX_NAME_BYTES: usize = 200;
 
 /// What an export writes, for the save dialog's filter and the suggested extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +26,9 @@ pub enum SaveKind {
     Tsv,
     Json,
     Sql,
+    /// A diagram image (`transfer::image`).
+    Png,
+    Svg,
 }
 
 impl SaveKind {
@@ -31,6 +38,8 @@ impl SaveKind {
             SaveKind::Tsv => "tsv",
             SaveKind::Json => "json",
             SaveKind::Sql => "sql",
+            SaveKind::Png => "png",
+            SaveKind::Svg => "svg",
         }
     }
 }
@@ -41,6 +50,8 @@ pub fn save_filters(kind: SaveKind) -> &'static [DialogFilter] {
         SaveKind::Tsv => &[("TSV files", &["tsv"])],
         SaveKind::Json => &[("JSON files", &["json"])],
         SaveKind::Sql => &[("SQL files", &["sql"])],
+        SaveKind::Png => &[("PNG images", &["png"])],
+        SaveKind::Svg => &[("SVG images", &["svg"])],
     }
 }
 
@@ -51,9 +62,11 @@ pub fn open_filters() -> &'static [DialogFilter] {
 }
 
 /// Names Windows keeps for devices, whatever their extension (`CON.csv` is the console).
-const WINDOWS_DEVICES: [&str; 22] = [
+/// Windows also reserves the superscript forms (`COM¹`, `LPT³`…).
+const WINDOWS_DEVICES: [&str; 28] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "COM¹",
+    "COM²", "COM³", "LPT¹", "LPT²", "LPT³",
 ];
 
 /// The file name the save dialog proposes for `stem` (a table name, …): characters that
@@ -61,8 +74,8 @@ const WINDOWS_DEVICES: [&str; 22] = [
 /// leading dot (a hidden file) become `_`; format characters (bidirectional overrides such
 /// as U+202E, which would show the name in another order, zero-width characters) are left
 /// out; a name Windows keeps for a device (`CON`, `NUL`, `COM1`…, `LPT9`, also before a
-/// dot) gets a leading `_`. At most [`MAX_NAME_CHARS`] characters, then the extension of
-/// `kind`. An empty stem gives `export`.
+/// dot) gets a leading `_`. At most [`MAX_NAME_CHARS`] characters and [`MAX_NAME_BYTES`]
+/// bytes, then the extension of `kind`. An empty stem gives `export`.
 pub fn suggested_name(stem: &str, kind: SaveKind) -> String {
     let mut name: String = stem
         .chars()
@@ -79,6 +92,11 @@ pub fn suggested_name(stem: &str, kind: SaveKind) -> String {
             }
         })
         .collect();
+    // The hidden part file of an export (`file::part_path`) must fit the 255-byte name limit
+    // of common file systems too, and 120 characters can be 480 bytes.
+    while name.len() > MAX_NAME_BYTES {
+        name.pop();
+    }
     if name.starts_with('.') {
         name.replace_range(..1, "_");
     }
@@ -113,7 +131,24 @@ fn into_path(picked: Option<FilePath>) -> AppResult<Option<PathBuf>> {
 /// The native save dialog, run off the async threads, proposing [`suggested_name`]. The
 /// dialog itself asks before replacing an existing file. `None` when cancelled.
 pub async fn pick_save(app: &AppHandle, stem: &str, kind: SaveKind) -> AppResult<Option<PathBuf>> {
-    let mut dialog = file_dialog(app);
+    save_dialog(file_dialog(app), stem, kind).await
+}
+
+/// [`pick_save`] attached to `window`, the window the command was called from (with several
+/// windows, the dialog must not open over another one).
+pub async fn pick_save_over(
+    window: &tauri::Window,
+    stem: &str,
+    kind: SaveKind,
+) -> AppResult<Option<PathBuf>> {
+    save_dialog(window.dialog().file().set_parent(window), stem, kind).await
+}
+
+async fn save_dialog(
+    mut dialog: FileDialogBuilder<tauri::Wry>,
+    stem: &str,
+    kind: SaveKind,
+) -> AppResult<Option<PathBuf>> {
     for (name, extensions) in save_filters(kind) {
         dialog = dialog.add_filter(*name, extensions);
     }
@@ -139,6 +174,8 @@ pub async fn pick_open(app: &AppHandle) -> AppResult<Option<PathBuf>> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     #[test]
@@ -176,7 +213,81 @@ mod tests {
         assert_eq!(suggested_name("COM10", SaveKind::Csv), "COM10.csv");
         let long = "é".repeat(200);
         let name = suggested_name(&long, SaveKind::Json);
-        assert_eq!(name, format!("{}.json", "é".repeat(MAX_NAME_CHARS)));
+        assert_eq!(name, format!("{}.json", "é".repeat(MAX_NAME_BYTES / 2)));
+        let wide = "😀".repeat(100);
+        let name = suggested_name(&wide, SaveKind::Png);
+        assert_eq!(name, format!("{}.png", "😀".repeat(MAX_NAME_BYTES / 4)));
+        let part = crate::transfer::file::part_path(Path::new(&format!("/d/{name}"))).unwrap();
+        assert!(part.file_name().unwrap().len() <= 255, "{}", part.display());
+    }
+
+    #[test]
+    fn suggested_name_is_one_plain_file_name() {
+        // Reserved device names on Windows, whatever the case or the extension.
+        assert_eq!(suggested_name("con", SaveKind::Png), "_con.png");
+        assert_eq!(suggested_name("CON.txt", SaveKind::Svg), "_CON.txt.svg");
+        assert_eq!(suggested_name("Lpt1 ", SaveKind::Png), "_Lpt1.png");
+        assert_eq!(suggested_name("nul.x", SaveKind::Png), "_nul.x.png");
+        assert_eq!(suggested_name("com¹", SaveKind::Png), "_com¹.png");
+        for device in ["COM¹", "com²", "Lpt³", "LPT¹"] {
+            assert_eq!(suggested_name(device, SaveKind::Png), format!("_{device}.png"));
+        }
+        assert_eq!(suggested_name("console", SaveKind::Png), "console.png");
+        assert_eq!(suggested_name("auxiliary", SaveKind::Png), "auxiliary.png");
+        // Invisible formatting: a right-to-left override would show `x\u{202E}gnp.exe`
+        // as another name.
+        assert_eq!(suggested_name("x\u{202E}gnp.exe", SaveKind::Png), "xgnp.exe.png");
+        assert_eq!(suggested_name("a\u{200B}b\u{FEFF}c\u{2066}d", SaveKind::Svg), "abcd.svg");
+        for invisible in [
+            '\u{E0041}', '\u{E0001}', '\u{E007F}',
+            '\u{206A}', '\u{206F}', '\u{2028}', '\u{2029}', '\u{00AD}', '\u{0600}',
+            '\u{13430}', '\u{1D173}',
+        ] {
+            let name = suggested_name(&format!("a{invisible}b"), SaveKind::Png);
+            assert_eq!(name, "ab.png", "U+{:04X}", u32::from(invisible));
+        }
+        // A leading `-` is harmless in a save dialog: kept.
+        assert_eq!(suggested_name("-rf", SaveKind::Png), "-rf.png");
+        assert_eq!(suggested_name("a-b", SaveKind::Svg), "a-b.svg");
+        // The extension of the kind is always added: never `.exe`, `.desktop`, `.html`, nor
+        // an extension that lies about the content.
+        assert_eq!(suggested_name("x.svg", SaveKind::Png), "x.svg.png");
+        assert_eq!(suggested_name("run.exe", SaveKind::Svg), "run.exe.svg");
+        assert_eq!(suggested_name("app.desktop", SaveKind::Png), "app.desktop.png");
+        assert_eq!(suggested_name("page.html", SaveKind::Svg), "page.html.svg");
+        for stem in [
+            "public/../x",
+            "..\\..\\windows\\x",
+            "/etc/passwd",
+            "C:\\x",
+            "\\\\server\\share",
+            "..",
+            ".",
+            "a\0b",
+            "~/x",
+            "-x",
+        ] {
+            for kind in [SaveKind::Png, SaveKind::Svg] {
+                let name = suggested_name(stem, kind);
+                let path = Path::new(&name);
+                assert_eq!(path.components().count(), 1, "{stem:?} -> {name:?}");
+                assert!(
+                    matches!(path.components().next(), Some(std::path::Component::Normal(_))),
+                    "{stem:?} -> {name:?}"
+                );
+                assert!(!name.contains(['/', '\\', '\0', ':']), "{stem:?} -> {name:?}");
+                assert!(!name.starts_with('.'), "{stem:?} -> {name:?}");
+                assert!(name.ends_with(&format!(".{}", kind.extension())), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn save_filters_for_png_and_svg() {
+        assert_eq!(save_filters(SaveKind::Png).to_vec(), vec![("PNG images", &["png"][..])]);
+        assert_eq!(save_filters(SaveKind::Svg).to_vec(), vec![("SVG images", &["svg"][..])]);
+        assert_eq!(suggested_name("shop-diagram", SaveKind::Png), "shop-diagram.png");
+        assert_eq!(suggested_name("orders-neighbours", SaveKind::Svg), "orders-neighbours.svg");
     }
 
     #[test]
@@ -191,7 +302,15 @@ mod tests {
         assert_eq!(exts(SaveKind::Tsv), vec![vec!["tsv"]]);
         assert_eq!(exts(SaveKind::Json), vec![vec!["json"]]);
         assert_eq!(exts(SaveKind::Sql), vec![vec!["sql"]]);
-        for k in [SaveKind::Csv, SaveKind::Tsv, SaveKind::Json, SaveKind::Sql] {
+        let all = [
+            SaveKind::Csv,
+            SaveKind::Tsv,
+            SaveKind::Json,
+            SaveKind::Sql,
+            SaveKind::Png,
+            SaveKind::Svg,
+        ];
+        for k in all {
             // The proposed name matches the dialog's filter.
             assert_eq!(save_filters(k)[0].1[0], k.extension());
         }

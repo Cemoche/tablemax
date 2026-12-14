@@ -9,6 +9,7 @@ import { useCatalog } from "../../stores/catalog";
 import { useChrome } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { useDiagramGraphs } from "../../stores/diagramGraphs";
+import { useDiagramLayouts } from "../../stores/diagramLayouts";
 import { useDiagramViews } from "../../stores/diagramViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
@@ -118,6 +119,7 @@ beforeEach(() => {
   useChrome.setState(useChrome.getInitialState());
   useDiagramGraphs.setState({ tabs: {} });
   useDiagramViews.setState({ views: new Map() });
+  useDiagramLayouts.setState({ layouts: new Map() });
   // jsdom has no canvas: the box sizes are estimated, nothing is drawn.
   const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   onTestFinished(() => canvas.mockRestore());
@@ -359,6 +361,7 @@ test("a database switch closes the diagram tab and cancels its read", async () =
   vi.mocked(ipc.schemaGraph).mockReturnValue(new Promise<SchemaGraph>(() => {}));
   vi.mocked(ipc.workspaceSwitchDatabase).mockResolvedValue({
     workspaceId: "w1",
+    security: { tls: "unknown" as const, sshTunnel: false },
     connectionId: "c1",
     dialect: "postgres",
     serverVersion: "16",
