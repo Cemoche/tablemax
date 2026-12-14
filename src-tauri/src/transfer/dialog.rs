@@ -13,6 +13,10 @@ pub type DialogFilter = (&'static str, &'static [&'static str]);
 
 /// Longest file name stem [`suggested_name`] proposes, in characters.
 pub const MAX_NAME_CHARS: usize = 120;
+/// Longest file name stem [`suggested_name`] proposes, in UTF-8 bytes: the hidden part file
+/// (`.<stem>.<ext>.<8 hex>.tablemax-part`, `file::part_path`) still fits the 255-byte name
+/// limit of common file systems.
+pub const MAX_NAME_BYTES: usize = 200;
 
 /// What an export writes, for the save dialog's filter and the suggested extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,9 +62,11 @@ pub fn open_filters() -> &'static [DialogFilter] {
 }
 
 /// Names Windows keeps for devices, whatever their extension (`CON.csv` is the console).
-const WINDOWS_DEVICES: [&str; 22] = [
+/// Windows also reserves the superscript forms (`COM¹`, `LPT³`…).
+const WINDOWS_DEVICES: [&str; 28] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "COM¹",
+    "COM²", "COM³", "LPT¹", "LPT²", "LPT³",
 ];
 
 /// The file name the save dialog proposes for `stem` (a table name, …): characters that
@@ -68,7 +74,8 @@ const WINDOWS_DEVICES: [&str; 22] = [
 /// leading dot (a hidden file) become `_`; format characters (bidirectional overrides such
 /// as U+202E, which would show the name in another order, zero-width characters) are left
 /// out; a name Windows keeps for a device (`CON`, `NUL`, `COM1`…, `LPT9`, also before a
-/// dot) gets a leading `_`. At most [`MAX_NAME_CHARS`] characters, then the extension of `kind`. An empty stem gives `export`.
+/// dot) gets a leading `_`. At most [`MAX_NAME_CHARS`] characters and [`MAX_NAME_BYTES`]
+/// bytes, then the extension of `kind`. An empty stem gives `export`.
 pub fn suggested_name(stem: &str, kind: SaveKind) -> String {
     let mut name: String = stem
         .chars()
@@ -85,6 +92,11 @@ pub fn suggested_name(stem: &str, kind: SaveKind) -> String {
             }
         })
         .collect();
+    // The hidden part file of an export (`file::part_path`) must fit the 255-byte name limit
+    // of common file systems too, and 120 characters can be 480 bytes.
+    while name.len() > MAX_NAME_BYTES {
+        name.pop();
+    }
     if name.starts_with('.') {
         name.replace_range(..1, "_");
     }
@@ -201,7 +213,12 @@ mod tests {
         assert_eq!(suggested_name("COM10", SaveKind::Csv), "COM10.csv");
         let long = "é".repeat(200);
         let name = suggested_name(&long, SaveKind::Json);
-        assert_eq!(name, format!("{}.json", "é".repeat(MAX_NAME_CHARS)));
+        assert_eq!(name, format!("{}.json", "é".repeat(MAX_NAME_BYTES / 2)));
+        let wide = "😀".repeat(100);
+        let name = suggested_name(&wide, SaveKind::Png);
+        assert_eq!(name, format!("{}.png", "😀".repeat(MAX_NAME_BYTES / 4)));
+        let part = crate::transfer::file::part_path(Path::new(&format!("/d/{name}"))).unwrap();
+        assert!(part.file_name().unwrap().len() <= 255, "{}", part.display());
     }
 
     #[test]
@@ -211,6 +228,10 @@ mod tests {
         assert_eq!(suggested_name("CON.txt", SaveKind::Svg), "_CON.txt.svg");
         assert_eq!(suggested_name("Lpt1 ", SaveKind::Png), "_Lpt1.png");
         assert_eq!(suggested_name("nul.x", SaveKind::Png), "_nul.x.png");
+        assert_eq!(suggested_name("com¹", SaveKind::Png), "_com¹.png");
+        for device in ["COM¹", "com²", "Lpt³", "LPT¹"] {
+            assert_eq!(suggested_name(device, SaveKind::Png), format!("_{device}.png"));
+        }
         assert_eq!(suggested_name("console", SaveKind::Png), "console.png");
         assert_eq!(suggested_name("auxiliary", SaveKind::Png), "auxiliary.png");
         // Invisible formatting: a right-to-left override would show `x\u{202E}gnp.exe`

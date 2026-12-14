@@ -1116,7 +1116,7 @@ mod tests {
             ("page.html", ImageFormat::Svg, "page.html.svg"),
             ("CON", ImageFormat::Png, "_CON.png"),
             ("a%0Ab%09c", ImageFormat::Png, "a_b_c.png"),
-            ("x%E2%80%AEgnp.exe", ImageFormat::Png, "x_gnp.exe.png"),
+            ("x%E2%80%AEgnp.exe", ImageFormat::Png, "xgnp.exe.png"),
             (".bashrc", ImageFormat::Svg, "_bashrc.svg"),
             ("", ImageFormat::Svg, "export.svg"),
         ];
