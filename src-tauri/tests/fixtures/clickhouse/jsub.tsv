@@ -1,0 +1,3 @@
+tags	st	name	obj	sub
+Dynamic	String	Dynamic	Dynamic	JSON
+['it\'s','a\tb']	[\'it\\\'s\',\'a\\tb\']	x\ty	\N	{"k":"v\'"}

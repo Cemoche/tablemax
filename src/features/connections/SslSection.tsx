@@ -42,12 +42,14 @@ function BrowseButton({ file, ssl, onChange }: { file: (typeof FILES)[number]; s
 /**
  * TLS of a network connection (not shown for SQLite), compact (spec §2.4): the mode with
  * CA… / Cert… / Key… on one line; a chosen file gets a line of its own with its path and
- * Clear; the cleartext / unverified warning under them.
+ * Clear; the cleartext / unverified warning under them. ClickHouse's clear-text warning also
+ * says that its password travels in a request header (spec K23).
  */
 export function SslSection({ kind, host, overSsh, ssl, onChange }: Props) {
   const risk = tlsRisk(host, overSsh, ssl.mode);
   const mongo = kind === "mongoDb";
   // MongoDB (spec mongodb §5) and SQL Server (spec sqlserver §3) have no client certificate: CA… only.
+  // ClickHouse has both (spec clickhouse §4); its CA file may hold several certificates (tls.rs).
   const files = takesClientCert(kind) ? FILES : FILES.filter((f) => f.key === "caFile");
   return (
     <>
@@ -92,6 +94,7 @@ export function SslSection({ kind, host, overSsh, ssl, onChange }: Props) {
           <span />
           <p role="note" className="text-sm text-warning">
             {risk === "cleartext" ? strings.ssl.cleartextWarning : strings.ssl.unverifiedWarning}
+            {risk === "cleartext" && kind === "clickHouse" && ` ${strings.clickHouseForm.passwordInClear}`}
           </p>
         </div>
       )}

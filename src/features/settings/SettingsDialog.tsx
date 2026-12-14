@@ -11,6 +11,7 @@ import {
   conflictFor,
   defaultShortcuts,
   effectiveShortcuts,
+  isActionListed,
   isValidShortcut,
   sameCombination,
   sameCombinations,
@@ -21,7 +22,9 @@ import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import { useModalFocus } from "../../lib/useModalFocus";
 import type { Settings, ThemeSetting } from "../../lib/types";
+import { useFlags } from "../../stores/flags";
 import { useSettings } from "../../stores/settings";
+import { engineOffers, useWorkspaces } from "../../stores/workspaces";
 import {
   INTERFACE_SCALE_PERCENTS,
   type NumericSettingKey,
@@ -229,7 +232,16 @@ const BUILTIN_OWNERS: Record<BuiltinKeyOwner, string> = {
  * alternates) is a button that records a new one in its place, the others kept (#156); Reset
  * brings every default back.
  */
-function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
+function KeyboardRow({
+  id,
+  label,
+  ownerName,
+}: {
+  id: KeymapActionId;
+  label: string;
+  /** How a refusal names the action that holds a combination (`KeymapSection`). */
+  ownerName: (other: KeymapActionId) => string;
+}) {
   const keymap = useSettings((s) => s.settings.keymap);
   const update = useSettings((s) => s.update);
   /** The combination being recorded (its index in the row), or null. */
@@ -237,6 +249,9 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
   const [error, setError] = useState<string | null>(null);
   const keymapRef = useRef(keymap);
   keymapRef.current = keymap;
+  // The recording listener lives across renders: it reads the latest naming.
+  const ownerNameRef = useRef(ownerName);
+  ownerNameRef.current = ownerName;
   const combos = effectiveShortcuts(id, keymap);
   const overridden = Object.prototype.hasOwnProperty.call(keymap, id) && !sameCombinations(combos, defaultShortcuts(id));
   // A saved binding another action now uses as well (a default added later, #90), else a
@@ -245,7 +260,7 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
   const owners: ((spec: string) => string | null)[] = [
     (spec) => {
       const other = conflictFor(id, spec, keymap);
-      return other !== null ? strings.keymap[other] : null;
+      return other !== null ? ownerName(other) : null;
     },
     (spec) => {
       const builtin = builtinKeyFor(id, spec);
@@ -293,7 +308,7 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
       const current = keymapRef.current;
       const other = conflictAnywhere(id, spec, current);
       if (other !== null) {
-        setError(S.shortcutConflict(strings.keymap[other]));
+        setError(S.shortcutConflict(ownerNameRef.current(other)));
         return;
       }
       const builtin = builtinKeyAnywhere(id, spec);
@@ -326,7 +341,7 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
         .map((spec) => conflictAnywhere(id, spec, next))
         .find((o) => o !== null) ?? null;
     if (other !== null) {
-      setError(S.shortcutConflict(strings.keymap[other]));
+      setError(S.shortcutConflict(ownerName(other)));
       return;
     }
     setError(null);
@@ -465,20 +480,37 @@ function FontsSection() {
   );
 }
 
-/** Every shortcut, grouped by where it acts; each can be changed or reset (spec §5.3). */
+/**
+ * Every shortcut, grouped by where it acts; each can be changed or reset (spec §5.3). The
+ * actions of a feature no engine of this build offers are left out (`isActionListed`); their
+ * combinations stay taken, and a refusal names their owner as a later feature, not the action.
+ */
 function KeymapSection() {
+  const flags = useFlags();
+  const workspaces = useWorkspaces((s) => s.workspaces);
+  const listed = KEYMAP_ACTIONS.filter((a) => isActionListed(a.id, (cap) => engineOffers(cap, flags, workspaces)));
+  const shown = new Set(listed.map((a) => a.id));
+  const ownerName = (other: KeymapActionId) => (shown.has(other) ? strings.keymap[other] : S.reservedKeysOwner);
   return (
     <>
       {SCOPES.map((scope) => {
-        const actions = KEYMAP_ACTIONS.filter((a) => a.scope === scope);
+        const actions = listed.filter((a) => a.scope === scope);
         if (actions.length === 0) return null;
-        return <KeymapGroup key={scope} title={S.scopes[scope]} actions={actions} />;
+        return <KeymapGroup key={scope} title={S.scopes[scope]} actions={actions} ownerName={ownerName} />;
       })}
     </>
   );
 }
 
-function KeymapGroup({ title, actions }: { title: string; actions: typeof KEYMAP_ACTIONS }) {
+function KeymapGroup({
+  title,
+  actions,
+  ownerName,
+}: {
+  title: string;
+  actions: typeof KEYMAP_ACTIONS;
+  ownerName: (other: KeymapActionId) => string;
+}) {
   const id = useId();
   return (
     <div role="group" aria-labelledby={id} className="flex flex-col">
@@ -487,7 +519,7 @@ function KeymapGroup({ title, actions }: { title: string; actions: typeof KEYMAP
       </h3>
       <ul className="flex flex-col divide-y divide-grid-sep">
         {actions.map((a) => (
-          <KeyboardRow key={a.id} id={a.id} label={a.label} />
+          <KeyboardRow key={a.id} id={a.id} label={a.label} ownerName={ownerName} />
         ))}
       </ul>
     </div>

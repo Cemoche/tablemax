@@ -1,0 +1,3 @@
+t	u	e
+Tuple(`we\\`ird` Int32, `a b` String)	Tuple(`x\\\\y` Int8)	Enum8(\'it\\\\\\\'s\' = 1)
+(1,'x')	(2)	it\\\'s
