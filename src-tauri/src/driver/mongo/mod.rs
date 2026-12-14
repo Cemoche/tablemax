@@ -9,6 +9,7 @@
 //! one tab's query without failing what the rest of the workspace has in flight.
 
 pub mod bson_value;
+pub mod info;
 pub mod input;
 pub mod options;
 pub mod query;
@@ -35,7 +36,7 @@ use crate::ssh::tunnel::SshTunnel;
 /// Lowest wire version the driver speaks: MongoDB 4.4.
 pub const MIN_WIRE_VERSION: i32 = 9;
 /// MongoDB error codes this driver branches on.
-const UNAUTHORIZED: i32 = 13;
+pub(crate) const UNAUTHORIZED: i32 = 13;
 const AUTHENTICATION_FAILED: i32 = 18;
 
 fn too_old(found: Option<i64>) -> AppError {

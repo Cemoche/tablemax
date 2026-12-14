@@ -18,7 +18,7 @@ import {
   unwrapMongoUri,
   withMongoUri,
 } from "./connectionDraft";
-import { buttonClass, fieldClass, iconButtonClass, inlineLabelClass, labelClass, rowClass } from "./formStyles";
+import { buttonClass, fieldBaseClass, fieldClass, iconButtonClass, inlineLabelClass, labelClass, rowClass } from "./formStyles";
 
 // The MongoDB lines of the connection form (plan mongodb-01 Task 6, spec §3 "Connexion"):
 // the URI kept in sync with the fields, other hosts and SRV, authentication, replica set,
@@ -267,7 +267,7 @@ export function MongoSection({ cfg, onPatch }: RowsProps) {
           </label>
           <select
             id="cf-mongo-mechanism"
-            className={`${fieldClass} w-40 shrink-0`}
+            className={`${fieldBaseClass} w-40 shrink-0`}
             value={m.authMechanism}
             onChange={(e) => setMechanism(e.target.value as MongoAuth)}
           >
@@ -303,7 +303,7 @@ export function MongoSection({ cfg, onPatch }: RowsProps) {
           <div className="flex min-w-0 items-center gap-2">
             <select
               aria-label={strings.mongo.optionName(i + 1)}
-              className={`${fieldClass} w-56 shrink-0`}
+              className={`${fieldBaseClass} w-56 shrink-0`}
               value={key}
               onChange={(e) => setOption(i, [e.target.value, value])}
             >

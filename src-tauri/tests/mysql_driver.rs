@@ -10,7 +10,7 @@ use tablemax_lib::driver::query::{
     Filter, FilterCombine, FilterOp, SqlParam, Statement, build_filtered_count, build_page,
     read_count,
 };
-use tablemax_lib::driver::tls::{SslConfig, SslMode};
+use tablemax_lib::driver::tls::{CERT_UNTRUSTED, CERT_WRONG_HOST, SslConfig, SslMode};
 use tablemax_lib::driver::{
     ConnectParams, DbObject, DriverKind, ObjectKind, ObjectRef, PageRequest, ResultSet, RowCount,
     Session, SortDir, StatementOutcome,
@@ -519,8 +519,19 @@ async fn mysql_verify_full_rejects_wrong_name() {
             ssl(SslMode::VerifyFull, Some("ca.pem")),
         );
         let e = connect_mysql(&p).await.err().expect("must fail");
-        assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
-        assert!(e.message.contains("not valid for name"), "{}", e.message);
+        assert_eq!(e.kind, ErrorKind::CertificateUntrusted, "{}", e.message);
+        assert_eq!(e.message, CERT_WRONG_HOST);
+    }
+}
+
+/// Without the stack's CA file, the server's certificate has no trusted issuer (#588).
+#[tokio::test]
+async fn mysql_verify_full_without_the_ca_file_is_untrusted() {
+    for (url, kind) in targets() {
+        let p = my_params(&url, kind, "localhost", ssl(SslMode::VerifyFull, None));
+        let e = connect_mysql(&p).await.err().expect("must fail");
+        assert_eq!(e.kind, ErrorKind::CertificateUntrusted, "{kind:?}: {}", e.message);
+        assert_eq!(e.message, CERT_UNTRUSTED, "{kind:?}");
     }
 }
 
@@ -534,7 +545,8 @@ async fn mysql_verify_full_rejects_foreign_ca() {
             ssl(SslMode::VerifyFull, Some("foreign-ca.pem")),
         );
         let e = connect_mysql(&p).await.err().expect("must fail");
-        assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
+        assert_eq!(e.kind, ErrorKind::CertificateUntrusted, "{}", e.message);
+        assert_eq!(e.message, CERT_UNTRUSTED);
     }
 }
 
@@ -600,6 +612,122 @@ async fn mysql_cancel_over_tls() {
         let s = connect_mysql(&p).await.unwrap();
         assert_encrypted(&ssl_cipher(&s).await);
         assert_sleep_is_cancelled(&s).await;
+        s.close().await.unwrap();
+    }
+}
+
+/// An account created for one test, dropped on drop (even when an assertion fails).
+struct TestUser {
+    root: ConnectParams,
+    name: String,
+}
+
+impl Drop for TestUser {
+    fn drop(&mut self) {
+        let root = self.root.clone();
+        let sql = format!("DROP USER IF EXISTS '{}'@'%'", self.name);
+        let _ = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                if let Ok(s) = connect_mysql(&root).await {
+                    let _ = s.execute(&sql).await;
+                    let _ = s.close().await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
+/// Installs MariaDB's `ed25519` server plugin unless it is active (the image ships
+/// `auth_ed25519.so`). It stays installed: it changes nothing for the other accounts.
+async fn ensure_ed25519(root: &Arc<dyn Session>) {
+    let active = root
+        .execute(
+            "SELECT COUNT(*) FROM information_schema.PLUGINS \
+             WHERE PLUGIN_NAME = 'ed25519' AND PLUGIN_STATUS = 'ACTIVE'",
+        )
+        .await
+        .unwrap();
+    if only(active.result.as_ref().unwrap())[0] == CellValue::Int(1) {
+        return;
+    }
+    // Another run may have installed it meanwhile (ER_PLUGIN_INSTALLED).
+    if let Err(e) = root.execute("INSTALL SONAME 'auth_ed25519'").await {
+        assert!(e.message.contains("already"), "{}", e.message);
+    }
+}
+
+/// #520: the server picks the authentication plugin. An account that takes MariaDB's
+/// ed25519 first (then mysql_native_password) logs in with its ed25519 password; any
+/// other password is an error (the server then switches plugins a second time, which
+/// mysql_async does not follow), never a panic of the driver.
+#[tokio::test]
+async fn mariadb_ed25519_account_logs_in() {
+    for (url, kind) in targets() {
+        if kind != DriverKind::MariaDb {
+            eprintln!("skipped on {kind:?}: ed25519 authentication is MariaDB's");
+            continue;
+        }
+        let root = connect_mysql(&params_from_url(&url, kind)).await.unwrap();
+        ensure_ed25519(&root).await;
+        let user = TestUser {
+            root: params_from_url(&url, kind),
+            name: format!("e_{}", &unique_schema()[2..14]),
+        };
+        root.execute(&format!(
+            "CREATE USER '{}'@'%' IDENTIFIED VIA ed25519 USING PASSWORD('ed-pass-1') \
+             OR mysql_native_password USING PASSWORD('native-pass-1')",
+            user.name
+        ))
+        .await
+        .unwrap();
+        root.close().await.unwrap();
+        let mut p = params_from_url(&url, kind);
+        p.user = user.name.clone();
+        p.database = None;
+        p.password = Some("ed-pass-1".into());
+        let s = connect_mysql(&p).await.unwrap();
+        s.close().await.unwrap();
+        for other in ["native-pass-1", "wrong-pass-1"] {
+            p.password = Some(other.into());
+            let e = connect_mysql(&p).await.err().expect("must fail");
+            assert_eq!(e.kind, ErrorKind::Auth, "{other}: {}", e.message);
+            assert!(!e.message.contains(other), "{}", e.message);
+        }
+    }
+}
+
+/// caching_sha2_password's full authentication without TLS (a new account: the server
+/// has no cached hash for it yet) goes through the server's RSA key and logs in (#520).
+#[tokio::test]
+async fn mysql_caching_sha2_full_auth_without_tls() {
+    for (url, kind) in targets() {
+        if kind != DriverKind::MySql {
+            eprintln!("skipped on {kind:?}: caching_sha2_password is MySQL's default");
+            continue;
+        }
+        let root = connect_mysql(&params_from_url(&url, kind)).await.unwrap();
+        let user = TestUser {
+            root: params_from_url(&url, kind),
+            name: format!("h_{}", &unique_schema()[2..14]),
+        };
+        root.execute(&format!(
+            "CREATE USER '{}'@'%' IDENTIFIED WITH caching_sha2_password BY 'sha2-pass-1'",
+            user.name
+        ))
+        .await
+        .unwrap();
+        root.close().await.unwrap();
+        let mut p = my_params(&url, kind, "127.0.0.1", ssl(SslMode::Disable, None));
+        p.user = user.name.clone();
+        p.database = None;
+        p.password = Some("sha2-pass-1".into());
+        let s = connect_mysql(&p).await.unwrap();
+        assert_eq!(ssl_cipher(&s).await, CellValue::Text(String::new()));
         s.close().await.unwrap();
     }
 }

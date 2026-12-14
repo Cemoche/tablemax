@@ -8,6 +8,11 @@ import { create } from "zustand";
 export interface WindowCloseRequest {
   /** The whole app is quitting (the flush event's payload), not just this window closing. */
   quitting: boolean;
+  /**
+   * The quit is a log out, restart or shut down of the system, which this question stopped
+   * (macOS does not resume it): the question says so.
+   */
+  systemRequest?: boolean;
   /** Pending row and structure changes, in how many tabs (both panes of a split). */
   count: number;
   tabs: number;

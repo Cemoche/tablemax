@@ -25,6 +25,7 @@ import {
 } from "./filterDrafts";
 import { FilterSqlPreview, type SqlPreviewState } from "./FilterSqlPreview";
 import { type MenuEntry, MenuButton } from "./MenuButton";
+import { ROW_EXPORT_SHIPPED } from "./rowExport";
 
 interface Props {
   /** The bar's element id (the Filters button controls it). */
@@ -102,7 +103,8 @@ const without = <T,>(s: Set<T>, v: T) => {
  * The filter bar above the grid (spec §2.3, #103). One row per condition:
  * `[✓] [column] [operator] [value…] [Apply] [−] [+]` (checkbox Ctrl+B, Apply Enter: this
  * condition alone, − Ctrl+Shift+I, + Ctrl+I). Under the rows one footer line:
- * `[⚙] [Export] [SQL]`, the shortcut hints (from the live keymap), `[Clear] [Apply All ⌄]`;
+ * `[⚙] [Export] [SQL]` (Export once it ships, `rowExport.ts`), the shortcut hints (from the
+ * live keymap), `[Clear] [Apply All ⌄]`;
  * the ⌄ menu applies with AND (Ctrl+Enter) or OR (Ctrl+Shift+Enter). Ctrl+↑ / Ctrl+↓ move
  * between rows, the jump keys to the row's column and operator; Escape hides the bar.
  * Applied rows are tinted, with a bar on their left edge. Its keys act only while the
@@ -439,7 +441,7 @@ export function FilterBar({
               aria-label={f.rowLabel(row, isApplied)}
               data-row-id={d.id}
               data-applied={isApplied ? "true" : undefined}
-              className={`relative -mx-1.5 flex h-[38px] items-center gap-1.5 rounded-md px-1.5 ${isApplied ? "bg-filter-applied" : ""}`}
+              className={`relative -mx-1.5 flex min-h-[38px] flex-wrap items-center gap-x-1.5 gap-y-1 rounded-md px-1.5 py-1 ${isApplied ? "bg-filter-applied" : ""}`}
             >
               {/* Applied: a bar on the left edge too, the tint alone being ≈ 1.2:1 on the bar (#155). */}
               {isApplied && (
@@ -449,21 +451,24 @@ export function FilterBar({
                   className="pointer-events-none absolute inset-y-1.5 left-0 w-[3px] rounded-full bg-accent-control"
                 />
               )}
-              <input
-                type="checkbox"
-                data-field="enabled"
-                aria-label={f.enabledLabel(row)}
-                {...hint(f.enabledLabel(row), "filters.toggle")}
-                aria-keyshortcuts={ariaShortcut(shortcut("filters.toggle"))}
-                checked={!off.has(d.id)}
-                onChange={() => toggle(d.id)}
-                className="size-3.5 shrink-0 accent-accent-control outline-none focus-visible:focus-ring"
-              />
+              {/* The label gives the 14 px box a 24 px target (#622). */}
+              <label className="flex size-6 shrink-0 items-center justify-center">
+                <input
+                  type="checkbox"
+                  data-field="enabled"
+                  aria-label={f.enabledLabel(row)}
+                  {...hint(f.enabledLabel(row), "filters.toggle")}
+                  aria-keyshortcuts={ariaShortcut(shortcut("filters.toggle"))}
+                  checked={!off.has(d.id)}
+                  onChange={() => toggle(d.id)}
+                  className="size-3.5 shrink-0 accent-accent-control outline-none focus-visible:focus-ring"
+                />
+              </label>
               <select
                 data-field="column"
                 aria-label={f.columnLabel(row)}
                 aria-keyshortcuts={ariaShortcut(shortcut("filters.column"))}
-                className={`${field} w-44`}
+                className={`${field} w-44 max-w-full`}
                 value={columnValue(d.column)}
                 onChange={(e) => update(d.id, (x) => withColumn(x, columnFromValue(e.target.value)))}
               >
@@ -480,7 +485,7 @@ export function FilterBar({
                   data-field="op"
                   aria-label={f.opLabel(row)}
                   aria-keyshortcuts={ariaShortcut(shortcut("filters.operator"))}
-                  className={`${field} w-32`}
+                  className={`${field} w-32 max-w-full`}
                   value={d.op}
                   onChange={(e) => update(d.id, (x) => withOp(x, e.target.value as FilterOp))}
                 >
@@ -500,7 +505,7 @@ export function FilterBar({
                   placeholder={f.rawPlaceholder}
                   spellCheck={false}
                   autoComplete="off"
-                  className={`${field} flex-1 font-mono`}
+                  className={`${field} min-w-40 flex-1 font-mono`}
                   value={d.values[0] ?? ""}
                   onChange={(e) => setValue(0, e.target.value)}
                 />
@@ -512,7 +517,7 @@ export function FilterBar({
                   placeholder={f.listPlaceholder}
                   spellCheck={false}
                   autoComplete="off"
-                  className={`${field} flex-1`}
+                  className={`${field} min-w-40 flex-1`}
                   value={d.list}
                   onChange={(e) => update(d.id, (x) => ({ ...x, list: e.target.value }))}
                 />
@@ -527,7 +532,7 @@ export function FilterBar({
                     placeholder={f.valuePlaceholder}
                     spellCheck={false}
                     autoComplete="off"
-                    className={`${field} flex-1`}
+                    className={`${field} min-w-40 flex-1`}
                     value={d.values[0] ?? ""}
                     onChange={(e) => setValue(0, e.target.value)}
                   />
@@ -539,7 +544,7 @@ export function FilterBar({
                         aria-label={f.secondValueLabel(row)}
                         spellCheck={false}
                         autoComplete="off"
-                        className={`${field} flex-1`}
+                        className={`${field} min-w-40 flex-1`}
                         value={d.values[1] ?? ""}
                         onChange={(e) => setValue(1, e.target.value)}
                       />
@@ -621,19 +626,24 @@ export function FilterBar({
         >
           <SlidersHorizontal aria-hidden size={14} strokeWidth={1.6} />
         </MenuButton>
-        {/* No export of rows yet: focusable (its tooltip says why), does nothing. */}
-        <button
-          type="button"
-          className={button}
-          {...softDisabled(true)}
-          {...tip(f.exportUnavailable)}
-          aria-describedby={`${uid}-export`}
-        >
-          {f.export}
-        </button>
-        <span id={`${uid}-export`} hidden>
-          {f.exportUnavailable}
-        </span>
+        {/* Not shown until the export of rows ships (rowExport.ts); then focusable, its
+            tooltip says why it is off, it does nothing, until the import-export plan wires it. */}
+        {ROW_EXPORT_SHIPPED && (
+          <>
+            <button
+              type="button"
+              className={button}
+              {...softDisabled(true)}
+              {...tip(f.exportUnavailable)}
+              aria-describedby={`${uid}-export`}
+            >
+              {f.export}
+            </button>
+            <span id={`${uid}-export`} hidden>
+              {f.exportUnavailable}
+            </span>
+          </>
+        )}
         {previewSql && (
           <div className="relative">
             <button
