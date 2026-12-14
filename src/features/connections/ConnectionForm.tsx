@@ -35,6 +35,7 @@ import {
   sameDraft,
   sslChoiceOf,
   tidyHost,
+  tlsWeaker,
   urlPasswordMovesStorage,
   withClickHousePort,
   withUrlImport,
@@ -590,10 +591,13 @@ export function ConnectionForm({
    * that needs the secret again; a Test does too when the settings differ from the saved ones.
    */
   const promptKind = flow.prompt && flow.prompt.kind !== "hostKey" ? flow.prompt.kind : null;
+  const changed = flow.context?.action === "save" || (isExisting && connectionKey(baseline) !== key);
   const promptNote =
-    promptKind !== null && (flow.context?.action === "save" || (isExisting && connectionKey(baseline) !== key))
-      ? CHANGE_NOTES[promptKind]
-      : null;
+    promptKind === null || !changed
+      ? null
+      : promptKind === "password" && isExisting && tlsWeaker(baseline.ssl, cfg.ssl)
+        ? strings.form.passwordWeakerTls
+        : CHANGE_NOTES[promptKind];
 
   return (
     <>

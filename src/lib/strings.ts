@@ -24,6 +24,15 @@ export function questionName(name: string): string {
   return /[^\x20-\x7e]/.test(text) ? `\u2068${text}\u2069` : text;
 }
 
+/** Longest server message a prompt shows (#597): the server's text is data, of any length. */
+const SERVER_TEXT_MAX = 300;
+
+/** A server's message as a prompt shows it: direction controls removed, cut to SERVER_TEXT_MAX. */
+export function serverText(text: string): string {
+  const clean = [...text.slice(0, SERVER_TEXT_MAX * 4).replace(BIDI_CONTROLS, "")];
+  return clean.length > SERVER_TEXT_MAX ? `${clean.slice(0, SERVER_TEXT_MAX - 1).join("")}…` : clean.join("");
+}
+
 /** The first tables of a close question, then how many more (names are data: no markup). */
 function windowCloseTables(tables: readonly string[]): string {
   const shown = [...new Set(tables)];
@@ -150,6 +159,9 @@ export const strings = {
     connect: "Connect",
     testOk: (version: string) => `Connected — server ${version}`,
     passwordRequired: "Re-enter the password to apply this change",
+    /** Under the password prompt when the SSL settings accept more servers than the saved ones (#597). */
+    passwordWeakerTls:
+      "The saved password is only sent with SSL settings at least as strict as when it was saved: enter it to use these settings",
     sshPasswordRequired: "Re-enter the SSH password to apply this change",
     sshPassphraseRequired: "Re-enter the key passphrase to apply this change",
     nameRequired: "A name is required",

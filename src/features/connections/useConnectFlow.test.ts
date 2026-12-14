@@ -425,3 +425,21 @@ test("a stored passphrase that no longer works prompts with the wrong-passphrase
   );
   act(() => result.current.cancel());
 });
+
+test("a flow started after an error begins at its prompt: the refused secrets are not tried again (#597)", async () => {
+  const run = vi.fn().mockResolvedValue("ok");
+  const { result } = renderHook(() => useConnectFlow(run));
+  const refused: AppError = { kind: "auth", message: "Access denied for user 'app'" };
+  let outcome: Promise<unknown> = Promise.resolve();
+  act(() => {
+    outcome = result.current.start(none, "ctx", { dbPassword: true }, refused);
+  });
+  await waitFor(() => expect(result.current.prompt).toEqual({ kind: "password", error: refused.message }));
+  expect(run).not.toHaveBeenCalled();
+  act(() => result.current.submit("new"));
+  await act(async () => {
+    await expect(outcome).resolves.toBe("ok");
+  });
+  expect(run).toHaveBeenCalledTimes(1);
+  expect(run).toHaveBeenLastCalledWith({ ...none, password: "new" }, "ctx");
+});

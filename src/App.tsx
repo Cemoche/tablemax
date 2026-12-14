@@ -26,7 +26,7 @@ import { ReconnectConfirm } from "./features/workspace/ReconnectConfirm";
 import { ConfirmDialog } from "./features/workspace/ConfirmDialog";
 import { WorkspaceView } from "./features/workspace/WorkspaceView";
 import { strings } from "./lib/strings";
-import type { ConnectionConfig } from "./lib/types";
+import type { AppError, ConnectionConfig } from "./lib/types";
 import { tabStops } from "./lib/useModalFocus";
 import { useConnections } from "./stores/connections";
 import { useFlags } from "./stores/flags";
@@ -223,12 +223,13 @@ function App() {
     cfg: ConnectionConfig,
     password: string | null = null,
     sshSecret: string | null = null,
+    after: AppError | null = null,
   ) => {
     setLoadError(null);
     setConnectError(null);
     try {
       const initial = { password, sshSecret, acceptFingerprint: null };
-      if (await openFlow.start(initial, cfg, flowTarget(cfg))) {
+      if (await openFlow.start(initial, cfg, flowTarget(cfg), after)) {
         // A form with unsaved edits (another connection opened from the palette) stays
         // for when the user comes back to the connections screen.
         if (!formDirty.current) setForm(null);
@@ -260,7 +261,8 @@ function App() {
       const err = toAppError(e);
       const cfg = useConnections.getState().items.find((c) => c.id === connectionId);
       if (cfg && flowPrompts(err, flowTarget(cfg))) {
-        void open(cfg);
+        // At its prompt: the secrets just refused are not tried again first (#597).
+        void open(cfg, null, null, err);
         return;
       }
       const message = isHostKeyChanged(err) ? strings.ssh.hostKeyChanged(err.message, err.host) : err.message;

@@ -220,14 +220,18 @@ describe("rule 2: one secrets rule for Test, Save and Connect", () => {
     expect(field(strings.form.password).value).toBe("");
   });
 
-  test("a saved connection whose settings changed: the Test prompt says why it asks again", async () => {
+  const reasons: [string, () => unknown, string][] = [
+    ["a weaker SSL mode", () => change(strings.ssl.mode, "require"), strings.form.passwordWeakerTls],
+    ["another host", () => change(strings.form.host, "db2.example.test"), strings.form.passwordRequired],
+  ];
+  test.each(reasons)("a saved connection with %s: the Test prompt says why it asks again", async (_name, edit, why) => {
     const user = userEvent.setup();
     vi.mocked(ipc.connectionTest).mockRejectedValueOnce(required);
     render(<ConnectionForm connection={saved} onConnect={vi.fn()} />);
-    change(strings.ssl.mode, "require");
+    act(() => void edit());
     await user.click(button(strings.form.test));
     const prompt = await screen.findByRole("dialog", { name: strings.secretPrompt.password.title });
-    expect(within(prompt).getByText(strings.form.passwordRequired)).toBeInTheDocument();
+    expect(within(prompt).getByText(why)).toBeInTheDocument();
   });
 
   test("Connect: the secret a Save asks for goes on to the connect, asked once", async () => {
@@ -343,6 +347,28 @@ describe("rule 6: Import from URL… into an open form", () => {
     ["another user, no password: the typed one goes", "postgresql://bob@db.example.test:5432/app", ""],
     ["a password in the URL replaces it", "postgresql://app:tablemax@db.example.test:5432/app", "tablemax"],
   ];
+  const mongoSaved: ConnectionConfig = {
+    ...saved,
+    kind: "mongoDb",
+    port: 27017,
+    ssl: { ...saved.ssl, mode: "disable" },
+    mongo: { srv: false, extraHosts: [], authSource: null, authMechanism: "default", replicaSet: null, options: [] },
+  };
+  const mongoRows: [string, string, string][] = [
+    ["MongoDB, same hosts and login: the typed one stays", "mongodb://app@db.example.test:27017/other?tls=false", "typed"],
+    ["MongoDB, a host added: the typed one goes", "mongodb://app@db.example.test:27017,evil.example:27017/app?tls=false", ""],
+    ["MongoDB, SRV: the typed one goes", "mongodb+srv://app@db.example.test/app", ""],
+    ["MongoDB, PLAIN: the typed one goes", "mongodb://app@db.example.test:27017/app?tls=false&authMechanism=PLAIN", ""],
+  ];
+  test.each(mongoRows)("%s (security review of #604)", async (_name, url, password) => {
+    const user = userEvent.setup();
+    useConnections.setState({ items: [mongoSaved] });
+    render(<ConnectionForm connection={mongoSaved} mongodb onConnect={vi.fn()} />);
+    change(strings.form.password, "typed");
+    await importUrl(user, url);
+    expect(field(strings.form.password).value).toBe(password);
+  });
+
   test.each(rows)("%s; the previous message goes", async (_name, url, password) => {
     const user = userEvent.setup();
     render(<ConnectionForm connection={saved} onConnect={vi.fn()} />);

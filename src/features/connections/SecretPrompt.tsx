@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { strings } from "../../lib/strings";
+import { serverText, strings } from "../../lib/strings";
 import { useModalFocus } from "../../lib/useModalFocus";
 import type { SecretPromptKind } from "./useConnectFlow";
 import { SecretInput } from "./SecretInput";
@@ -53,7 +53,8 @@ export function SecretPrompt({ kind, connectionName, error, okLabel, onSubmit, o
           onValueChange={setSecret}
           className="w-full rounded-sm border border-border bg-bg px-2 py-1 outline-none focus-visible:focus-ring"
         />
-        {error && <p className="mt-2 text-danger-text">{error}</p>}
+        {/* A server's refusal is its own text, of any length: cut (#597). */}
+        {error && <p className="mt-2 text-danger-text">{serverText(error)}</p>}
         <div className="mt-3 flex justify-end gap-2">
           <button type="button" onClick={onCancel} className="rounded-sm border border-border px-3 py-1 outline-none focus-visible:focus-ring">
             {strings.secretPrompt.cancel}

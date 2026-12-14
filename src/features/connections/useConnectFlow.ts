@@ -119,6 +119,10 @@ const ABORTED = Symbol("aborted");
  * refusal itself when the user cancels the prompt that followed a refused login (DB or SSH
  * password), so that the caller can say why it failed.
  *
+ * `after`: an error an attempt made outside the flow already met (a reconnect, #597): the
+ * flow starts at its prompt instead of trying again with the same secrets first (a stored
+ * password the server just refused would be refused once more, and lock-out policies count).
+ *
  * `context` (e.g. the connection) is bound to one `start`: every attempt of that flow
  * gets it, and `context` exposes it while the flow's prompt is open. `target`
  * (`flowTarget(cfg)`) tells which SSH secret a refusal concerns and labels the host-key
@@ -150,7 +154,12 @@ export function useConnectFlow<C, T>(run: (secrets: FlowSecrets, context: C) => 
   }, []);
 
   const start = useCallback(
-    async (initial: FlowSecrets, context: C, target: Partial<FlowTarget> = {}): Promise<T | undefined> => {
+    async (
+      initial: FlowSecrets,
+      context: C,
+      target: Partial<FlowTarget> = {},
+      after: AppError | null = null,
+    ): Promise<T | undefined> => {
       const tgt: FlowTarget = { ...NO_TARGET, ...target };
       const gen = ++genRef.current;
       const current = () => genRef.current === gen;
@@ -167,10 +176,17 @@ export function useConnectFlow<C, T>(run: (secrets: FlowSecrets, context: C) => 
           setActive({ prompt, context });
         });
       let secrets = initial;
+      /** The error an earlier attempt already met: the flow starts at its prompt. */
+      let met: AppError | null = after;
       try {
         for (;;) {
           let result: T | typeof ABORTED;
           try {
+            if (met !== null) {
+              const e = met;
+              met = null;
+              throw e;
+            }
             result = await Promise.race([runRef.current(secrets, context), aborted]);
           } catch (e) {
             if (!current()) return undefined;
