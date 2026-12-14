@@ -385,3 +385,111 @@ async fn sqlite_filters_combined_with_or() {
         );
     }
 }
+
+/// The SQLite this build runs is the bundled one, at 3.54.0 or later (RUSTSEC-2026-0459:
+/// older versions can return uninitialised memory for a file whose `-wal` has another
+/// page size). The library linked at run time must be the one whose header was compiled
+/// in: a system SQLite linked instead would fail here.
+#[tokio::test]
+async fn runs_the_bundled_sqlite_3_54_or_later() {
+    let (_d, s) = open().await;
+    let rs = s
+        .execute("SELECT sqlite_version(), sqlite_source_id()")
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    let CellValue::Text(version) = &rs.rows[0][0] else {
+        panic!("sqlite_version() is not text: {:?}", rs.rows[0][0]);
+    };
+    let parts: Vec<u32> = version.split('.').map(|p| p.parse().unwrap()).collect();
+    assert!(
+        parts[..2] >= [3, 54][..],
+        "SQLite {version} is older than 3.54.0"
+    );
+    assert_eq!(s.server_version(), *version);
+    assert_eq!(
+        rusqlite::version_number(),
+        rusqlite::ffi::SQLITE_VERSION_NUMBER
+    );
+    let CellValue::Text(source_id) = &rs.rows[0][1] else {
+        panic!("sqlite_source_id() is not text");
+    };
+    let compiled = rusqlite::ffi::SQLITE_SOURCE_ID.to_str().unwrap();
+    assert_eq!(
+        source_id, compiled,
+        "a SQLite other than the bundled one is linked"
+    );
+}
+
+/// Writes a database in WAL mode with page size `page_size` and rows `<tag>-<n>`; returns
+/// the main file once checkpointed (`checkpoint`), or the `-wal` file of later rewrites,
+/// still un-checkpointed.
+fn wal_mode_file(dir: &std::path::Path, tag: &str, page_size: u32, checkpoint: bool) -> Vec<u8> {
+    let path = dir.join(format!("{tag}.db"));
+    let c = rusqlite::Connection::open(&path).unwrap();
+    c.execute_batch(&format!(
+        "PRAGMA page_size = {page_size}; PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+         CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+    ))
+    .unwrap();
+    let tx = c.unchecked_transaction().unwrap();
+    for n in 1..=200 {
+        tx.execute(
+            "INSERT INTO t(id, v) VALUES (?1, ?2)",
+            rusqlite::params![n, format!("{tag}-{n}-{}", "x".repeat(40))],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    if checkpoint {
+        std::fs::read(&path).unwrap()
+    } else {
+        // Same-length rewrites: the log holds table pages only, never page 1, so the
+        // page size in force is the main file's while the log's frames have another.
+        c.execute(
+            "UPDATE t SET v = upper(substr(v, 1, 5)) || substr(v, 6)",
+            [],
+        )
+        .unwrap();
+        // Read while the connection is open: closing would checkpoint and delete it.
+        std::fs::read(dir.join(format!("{tag}.db-wal"))).unwrap()
+    }
+}
+
+/// RUSTSEC-2026-0459: a database opened with a sibling `-wal` whose page size differs.
+/// Opening and reading it gives an error or real rows of one of the two files, never
+/// other bytes (before SQLite 3.54 they could be uninitialised process memory).
+/// Uninitialised memory is not observable on demand: these pairs read the same on 3.53.2
+/// (no stray bytes shown), so this pins the outcome on such files and the version test
+/// above is the proof of the fix.
+#[tokio::test]
+async fn a_wal_with_another_page_size_never_reads_stray_memory() {
+    for (main_size, wal_size) in [(4096, 1024), (1024, 65536), (65536, 512)] {
+        let dir = tempfile::tempdir().unwrap();
+        let main = wal_mode_file(dir.path(), "alpha", main_size, true);
+        let wal = wal_mode_file(dir.path(), "bravo", wal_size, false);
+        let path = dir.path().join("crafted.db");
+        std::fs::write(&path, main).unwrap();
+        std::fs::write(dir.path().join("crafted.db-wal"), wal).unwrap();
+        let Ok(s) = connect_sqlite(&path).await else {
+            continue;
+        };
+        let Ok(out) = s.execute("SELECT id, v FROM t ORDER BY id").await else {
+            continue;
+        };
+        for row in out.result.unwrap().rows {
+            let (CellValue::Int(n), CellValue::Text(v)) = (&row[0], &row[1]) else {
+                panic!("{main_size}/{wal_size}: unexpected row {row:?}");
+            };
+            let tail = format!("-{n}-{}", "x".repeat(40));
+            assert!(
+                ["alpha", "bravo", "BRAVO"]
+                    .iter()
+                    .any(|t| v == &format!("{t}{tail}")),
+                "{main_size}/{wal_size}: row {n} reads stray bytes: {v:?}"
+            );
+        }
+    }
+}
