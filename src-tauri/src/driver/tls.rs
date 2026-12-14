@@ -248,6 +248,12 @@ pub const TLS_UNAVAILABLE: &str =
 pub const TLS_SIGNATURE_INVALID: &str =
     "The server's TLS signature is invalid: someone may be intercepting the connection.";
 
+/// A chain through an authority that was explicitly distrusted (webpki `CertDistrusted`, e.g.
+/// the emSign keys): `ErrorKind::Connection`, never a `CertificateUntrusted` that offers to
+/// lower the verification. No SSL mode gets past a distrusted authority.
+pub const CERT_DISTRUSTED: &str =
+    "The server's certificate chains to an authority that has been distrusted: the connection is refused.";
+
 pub fn tls_unavailable() -> AppError {
     AppError::new(ErrorKind::TlsUnavailable, TLS_UNAVAILABLE)
 }
@@ -267,6 +273,15 @@ fn certificate_refusal(e: &CertificateError) -> AppError {
             ) =>
         {
             return signature_invalid();
+        }
+        // An authority distrusted on purpose: refused like a forged signature, no prompt.
+        CertificateError::Other(other)
+            if matches!(
+                other.0.downcast_ref::<webpki::Error>(),
+                Some(webpki::Error::CertDistrusted)
+            ) =>
+        {
+            return AppError::new(ErrorKind::Connection, CERT_DISTRUSTED);
         }
         cause => certificate_message(cause),
     };
@@ -826,6 +841,20 @@ mod certificate_tests {
             assert_eq!(e.kind, ErrorKind::Connection, "{what}");
             assert_eq!(e.message, TLS_SIGNATURE_INVALID, "{what}");
         }
+    }
+
+    /// A chain through a distrusted authority is refused with its own fixed text and is not
+    /// a `CertificateUntrusted`: the UI offers no lower mode for it.
+    #[test]
+    fn a_distrusted_authority_is_a_connection_error() {
+        let e = mapped(webpki(webpki::Error::CertDistrusted));
+        assert_eq!(e.kind, ErrorKind::Connection);
+        assert_eq!(e.message, CERT_DISTRUSTED);
+        assert!(!e.message.contains("CertDistrusted"), "{}", e.message);
+        assert_eq!(
+            serde_json::to_value(&e).unwrap(),
+            serde_json::json!({"kind": "connection", "message": CERT_DISTRUSTED})
+        );
     }
 
     #[test]

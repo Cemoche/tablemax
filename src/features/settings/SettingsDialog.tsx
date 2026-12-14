@@ -427,7 +427,7 @@ function FontsSection() {
             role="radiogroup"
             aria-labelledby={`${themeId}-label`}
             aria-describedby={`${themeId}-hint`}
-            className="flex h-7 items-center gap-4"
+            className="flex min-h-7 flex-wrap items-center gap-x-4 gap-y-1"
           >
             {THEMES.map((t) => (
               <label key={t.value} className="flex items-center gap-1.5">
