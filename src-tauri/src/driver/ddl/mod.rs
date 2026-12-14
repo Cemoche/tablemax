@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use super::meta::{ColumnInfo, TableInfo};
+use super::meta::{ColumnInfo, IndexOwner, IndexOwnerKind, TableInfo};
 use super::{Dialect, ObjectKind};
 use crate::error::{AppError, AppResult, ErrorKind};
 
@@ -300,7 +300,9 @@ const MYSQL_MAX_COMMENT_CHARS: usize = 1024;
 ///   not) and no other added index takes, at least one column, and only columns of the
 ///   table after the commit's renames, additions and drops, each once;
 /// - a dropped index exists, is not the primary key's, nor on SQLite a
-///   `sqlite_autoindex_…` (it belongs to a constraint), and is dropped once;
+///   `sqlite_autoindex_…` (it belongs to a constraint), nor one a constraint or a parent
+///   index needs (`IndexInfo::owner`: `DROP INDEX` refuses it, and dropping the constraint
+///   is not a change of this editor), and is dropped once;
 /// - one table rename at most, to another name.
 pub fn validate(info: &TableInfo, d: Dialect, ops: &[AlterOp]) -> AppResult<()> {
     let invalid = |message: String| AppError::new(ErrorKind::Invalid, message);
@@ -518,6 +520,9 @@ impl<'a> Commit<'a> {
                         "index {n} belongs to a UNIQUE or PRIMARY KEY constraint of the table"
                     ));
                 }
+                if let Some(owner) = &index.owner {
+                    return Err(owner_refusal(&n, owner));
+                }
                 Ok(())
             }
             AlterOp::RenameTable { name } => {
@@ -618,6 +623,36 @@ fn same_name(d: Dialect, a: &str, b: &str) -> bool {
         // SQL Server (never validated here yet): case-insensitive like its default collations.
         Dialect::MySql | Dialect::SqlServer => a == b || a.to_lowercase() == b.to_lowercase(),
         Dialect::Sqlite => a.eq_ignore_ascii_case(b),
+    }
+}
+
+/// Why index `n` (already [`shown`]) cannot be dropped alone: what needs it (issue #639).
+/// `DROP INDEX` refuses it on the server; dropping the constraint is not a change of this
+/// editor.
+fn owner_refusal(n: &str, owner: &IndexOwner) -> String {
+    let c = shown(&owner.name);
+    let table = |t: &Option<super::ObjectRef>| match t {
+        Some(t) => format!("table {}", shown(&t.name)),
+        None => "this table".to_string(),
+    };
+    match owner.kind {
+        IndexOwnerKind::PrimaryKey => {
+            format!("index {n} belongs to the PRIMARY KEY constraint {c} of the table")
+        }
+        IndexOwnerKind::Unique => {
+            format!("index {n} belongs to the UNIQUE constraint {c} of the table")
+        }
+        IndexOwnerKind::Exclusion => {
+            format!("index {n} belongs to the EXCLUDE constraint {c} of the table")
+        }
+        IndexOwnerKind::ForeignKey => format!(
+            "index {n} is needed by the foreign key {c} of {}",
+            table(&owner.table)
+        ),
+        IndexOwnerKind::ParentIndex => format!(
+            "index {n} is part of index {c} of the partitioned {}",
+            table(&owner.table)
+        ),
     }
 }
 
@@ -948,6 +983,7 @@ mod tests {
             unique: primary,
             primary,
             definition: None,
+            owner: None,
         }
     }
 
@@ -1305,6 +1341,79 @@ mod tests {
              constraint of the table",
         );
         ok(Postgres, &lite, &[drop_index("sqlite_autoindex_t_1")]);
+    }
+
+    /// An index something needs (issue #639) is never dropped alone, on any engine, even
+    /// with a valid change before it: the commit is refused before any SQL is written.
+    #[test]
+    fn index_a_constraint_or_parent_needs_is_not_dropped() {
+        use crate::driver::meta::{IndexOwner, IndexOwnerKind as K};
+        let owned = |name: &str, kind: K, owner: &str, table: Option<&str>| IndexInfo {
+            owner: Some(IndexOwner {
+                kind,
+                name: owner.into(),
+                table: table.map(|t| ObjectRef {
+                    schema: Some("other".into()),
+                    name: t.into(),
+                }),
+            }),
+            ..index(name, &["b"], false)
+        };
+        let t = TableInfo {
+            indexes: vec![
+                owned("t_b_key", K::Unique, "t_b_key", None),
+                owned("t_b_excl", K::Exclusion, "t_b_excl", None),
+                owned("t_b_uidx", K::ForeignKey, "child_b_fkey", Some("child")),
+                owned("t1_b_idx", K::ParentIndex, "t_b_idx", Some("t")),
+                owned("t_b_self", K::ForeignKey, "t_b_fkey", None),
+                index("t_a_idx", &["a"], false),
+            ],
+            ..table()
+        };
+        for d in ALL {
+            for (name, why) in [
+                (
+                    "t_b_key",
+                    "index \"t_b_key\" belongs to the UNIQUE constraint \"t_b_key\" of the table",
+                ),
+                (
+                    "t_b_excl",
+                    "index \"t_b_excl\" belongs to the EXCLUDE constraint \"t_b_excl\" of the \
+                     table",
+                ),
+                (
+                    "t_b_uidx",
+                    "index \"t_b_uidx\" is needed by the foreign key \"child_b_fkey\" of table \
+                     \"child\"",
+                ),
+                (
+                    "t1_b_idx",
+                    "index \"t1_b_idx\" is part of index \"t_b_idx\" of the partitioned table \
+                     \"t\"",
+                ),
+                (
+                    "t_b_self",
+                    "index \"t_b_self\" is needed by the foreign key \"t_b_fkey\" of this table",
+                ),
+            ] {
+                refused(
+                    d,
+                    &t,
+                    &[drop_index("t_a_idx"), drop_index(name)],
+                    &format!("change 1: {why}"),
+                );
+            }
+            ok(d, &t, &[drop_index("t_a_idx")]);
+        }
+        let mut pk = t.clone();
+        pk.indexes[0].owner.as_mut().unwrap().kind = K::PrimaryKey;
+        refused(
+            Postgres,
+            &pk,
+            &[drop_index("t_b_key")],
+            "change 0: index \"t_b_key\" belongs to the PRIMARY KEY constraint \"t_b_key\" of \
+             the table",
+        );
     }
 
     #[test]

@@ -4,8 +4,10 @@
 //! it refuses a transaction block (no `CONCURRENTLY`). Statements come in a fixed order,
 //! whatever the order of the changes:
 //!
-//! 1. dropped indexes: `DROP INDEX "s"."i"`, or `ALTER TABLE … DROP CONSTRAINT "i"` for the
-//!    index of a constraint (`PgContext::constraint_indexes`);
+//! 1. dropped indexes: `DROP INDEX "s"."i"`, never for the index of a constraint
+//!    (`PgContext::constraint_indexes`, `IndexInfo::owner`): the server refuses it, and
+//!    dropping the constraint is not a change of this editor (issue #639), so such a change
+//!    is refused (`Invalid`) before any SQL is written;
 //! 2. dropped columns, in one `ALTER TABLE`, without `CASCADE` (a dependent view makes the
 //!    commit fail with the server's message);
 //! 3. one `ALTER TABLE … RENAME COLUMN` per renamed column (PostgreSQL combines a rename
@@ -34,7 +36,7 @@ use super::{AlterOp, ColumnDefault, ColumnPatch, DdlNote, DdlPlan, NewColumn, Ne
 use crate::driver::meta::{IndexInfo, TableInfo};
 use crate::driver::sql::{qualified, quote_ident, quote_literal};
 use crate::driver::{Dialect, ObjectRef};
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult, ErrorKind};
 
 const PG: Dialect = Dialect::Postgres;
 
@@ -43,7 +45,7 @@ const PG: Dialect = Dialect::Postgres;
 pub struct PgContext {
     /// Indexes owned by a primary key, unique or exclusion constraint of the table
     /// (`pg_constraint.conindid` with `contype` `p`, `u` or `x`): `DROP INDEX` refuses them,
-    /// so dropping one is `ALTER TABLE … DROP CONSTRAINT`.
+    /// so [`plan`] refuses to drop one, and [`statement_refusal`] a `DROP INDEX` of one.
     pub constraint_indexes: Vec<String>,
     /// CHECK constraints of the table (`contype = 'c'`) with the columns each one uses
     /// (`conkey`): `DROP COLUMN` drops every one that uses the column, without `CASCADE`.
@@ -115,18 +117,26 @@ pub fn plan(info: &TableInfo, ctx: &PgContext, ops: &[AlterOp]) -> AppResult<Ddl
     let mut statements = Vec::new();
 
     for name in &dropped_indexes {
-        statements.push(if ctx.constraint_indexes.iter().any(|c| c == name) {
-            format!(
-                "ALTER TABLE {table} DROP CONSTRAINT {}",
-                quote_ident(PG, name)
-            )
-        } else {
-            let index = ObjectRef {
-                schema: info.object.schema.clone(),
-                name: name.to_string(),
-            };
-            format!("DROP INDEX {}", qualified(PG, &index))
-        });
+        // `ddl::validate` refused it already; this holds even for a caller that skips
+        // validation (the context and the table info are read together).
+        let owned = info
+            .indexes
+            .iter()
+            .any(|i| i.name == *name && i.owner.is_some());
+        if owned || ctx.constraint_indexes.iter().any(|c| c == name) {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                format!(
+                    "index {} belongs to a constraint of the table and cannot be dropped alone",
+                    super::shown(name)
+                ),
+            ));
+        }
+        let index = ObjectRef {
+            schema: info.object.schema.clone(),
+            name: name.to_string(),
+        };
+        statements.push(format!("DROP INDEX {}", qualified(PG, &index)));
     }
 
     if !dropped_columns.is_empty() {
@@ -253,9 +263,9 @@ pub fn plan(info: &TableInfo, ctx: &PgContext, ops: &[AlterOp]) -> AppResult<Ddl
 /// sends anything: the last guard between a plan and the server, so it accepts the
 /// generator's shapes only, each naming the table `info.object` exactly (schema and name):
 ///
-/// - `DROP INDEX "<schema>"."<an index of the table>"`;
-/// - `ALTER TABLE <table> DROP CONSTRAINT "<a constraint index of the table>"`,
-///   `… RENAME COLUMN "<a column of the table>" TO "…"`, `… RENAME TO "…"`, or a list of
+/// - `DROP INDEX "<schema>"."<an index of the table>"`, never one a constraint or a parent
+///   index needs (`PgContext::constraint_indexes`, `IndexInfo::owner`: issue #639);
+/// - `ALTER TABLE <table> RENAME COLUMN "<a column of the table>" TO "…"`, `… RENAME TO "…"`, or a list of
 ///   `DROP COLUMN "<a column of the table>"`, `ALTER COLUMN "…" DROP DEFAULT | SET NOT NULL
 ///   | DROP NOT NULL | SET DEFAULT <fragment> | TYPE <fragment>` and `ADD COLUMN "…"
 ///   <fragment>`, separated by commas;
@@ -543,6 +553,14 @@ impl Shape<'_> {
                 info.indexes.iter().map(|i| &i.name),
                 "drops an index of another table",
             )?;
+            let Some(Lexed::Quoted(name)) = self.tokens.get(self.at - 1) else {
+                return Err(NOT_GENERATED);
+            };
+            if ctx.constraint_indexes.contains(name)
+                || info.indexes.iter().any(|i| i.name == *name && i.owner.is_some())
+            {
+                return Err("drops the index of a constraint");
+            }
             return self.end();
         }
         if self.is_word("COMMENT") {
@@ -591,17 +609,6 @@ impl Shape<'_> {
             }
             self.word("TO")?;
             self.quoted()?;
-            return self.end();
-        }
-        if self.is_word("DROP")
-            && matches!(self.tokens.get(self.at + 1), Some(Lexed::Word(w)) if w == "CONSTRAINT")
-        {
-            self.word("DROP")?;
-            self.word("CONSTRAINT")?;
-            self.one_of(
-                ctx.constraint_indexes.iter(),
-                "drops a constraint that is not one of the table's indexes",
-            )?;
             return self.end();
         }
         loop {
@@ -901,6 +908,7 @@ mod tests {
             unique,
             primary: false,
             definition: Some(definition.into()),
+            owner: None,
         }
     }
 
@@ -1354,22 +1362,45 @@ mod tests {
         );
     }
 
+    /// The index of a constraint is never dropped (issue #639): not as `DROP INDEX`, which
+    /// the server refuses, nor as the constraint. The context says so even when the table
+    /// info does not (`owner` unset: a caller that built it by hand, or skipped validation).
     #[test]
-    fn constraint_index_dropped_as_constraint() {
-        let ops = [
-            AlterOp::DropIndex {
-                name: "t_name_idx".into(),
-            },
-            AlterOp::DropIndex {
-                name: "t_email_key".into(),
-            },
-        ];
+    fn constraint_index_is_refused_not_dropped() {
+        for name in ["t_email_key", "t_pkey"] {
+            let mut info = table();
+            for index in &mut info.indexes {
+                index.primary = false;
+            }
+            let ops = [
+                AlterOp::DropIndex {
+                    name: "t_name_idx".into(),
+                },
+                AlterOp::DropIndex { name: name.into() },
+            ];
+            let e = plan(&info, &ctx(), &ops).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid);
+            assert_eq!(
+                e.message,
+                format!(
+                    "index \"{name}\" belongs to a constraint of the table and cannot be \
+                     dropped alone"
+                )
+            );
+        }
+        // Without the context's word, the table info's owner refuses it.
+        let mut info = table();
+        info.indexes[2].owner = Some(crate::driver::meta::IndexOwner {
+            kind: crate::driver::meta::IndexOwnerKind::ForeignKey,
+            name: "child_name_fkey".into(),
+            table: None,
+        });
+        let name = info.indexes[2].name.clone();
+        let e = plan(&info, &PgContext::default(), &[AlterOp::DropIndex { name }]).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
         assert_eq!(
-            statements(&ops),
-            [
-                "ALTER TABLE \"public\".\"t\" DROP CONSTRAINT \"t_email_key\"",
-                "DROP INDEX \"public\".\"t_name_idx\"",
-            ]
+            e.message,
+            "index \"t_name_idx\" belongs to a constraint of the table and cannot be dropped alone"
         );
     }
 
@@ -1437,12 +1468,8 @@ mod tests {
                     ..ColumnPatch::default()
                 },
             ),
-            AlterOp::DropIndex {
-                name: "t_email_key".into(),
-            },
         ];
         let expected = [
-            "ALTER TABLE \"public\".\"t\" DROP CONSTRAINT \"t_email_key\"",
             "ALTER TABLE \"public\".\"t\" DROP COLUMN \"note\"",
             "ALTER TABLE \"public\".\"t\" RENAME COLUMN \"name\" TO \"label\"",
             "ALTER TABLE \"public\".\"t\" ALTER COLUMN \"label\" DROP NOT NULL,\n  \
@@ -1625,7 +1652,7 @@ mod tests {
             notes(&[
                 drop_email.clone(),
                 AlterOp::DropIndex {
-                    name: "t_email_key".into(),
+                    name: "t_lower_email_idx".into(),
                 },
                 AlterOp::DropIndex {
                     name: "t_name_email_idx".into(),
@@ -1633,7 +1660,7 @@ mod tests {
             ]),
             [DdlNote::IndexesAffected {
                 names: vec![
-                    "t_lower_email_idx".into(),
+                    "t_email_key".into(),
                     "t_price_incl_idx".into(),
                     "t_price_partial_idx".into(),
                 ],
@@ -1830,9 +1857,6 @@ mod tests {
                 AlterOp::DropIndex {
                     name: "t_name_idx".into(),
                 },
-                AlterOp::DropIndex {
-                    name: "t_email_key".into(),
-                },
                 AlterOp::DropColumn {
                     name: "note".into(),
                 },
@@ -1938,6 +1962,10 @@ mod tests {
             "ALTER TABLE \"public\".\"t\" DROP COLUMN \"ghost\"",
             "ALTER TABLE \"public\".\"t\" RENAME COLUMN \"ghost\" TO \"g\"",
             "ALTER TABLE \"public\".\"t\" DROP CONSTRAINT \"t_name_idx\"",
+            // The index of a constraint (issue #639), by the context or by the table info.
+            "ALTER TABLE \"public\".\"t\" DROP CONSTRAINT \"t_email_key\"",
+            "DROP INDEX \"public\".\"t_email_key\"",
+            "DROP INDEX \"public\".\"t_pkey\"",
             // Other actions on the table.
             "ALTER TABLE \"public\".\"t\" OWNER TO CURRENT_USER",
             "ALTER TABLE \"public\".\"t\" ENABLE ROW LEVEL SECURITY",
@@ -1993,7 +2021,6 @@ mod tests {
         // The same table, as the generator writes it: accepted.
         for sql in [
             "ALTER TABLE \"public\".\"t\" DROP COLUMN \"name\"",
-            "ALTER TABLE \"public\".\"t\" DROP CONSTRAINT \"t_email_key\"",
             "DROP INDEX \"public\".\"t_name_idx\"",
             "COMMENT ON COLUMN \"public\".\"t\".\"name\" IS E'a\\\\b'",
             "ALTER TABLE \"public\".\"t\" ADD COLUMN \"x\" int DEFAULT pg_catalog.version()",
