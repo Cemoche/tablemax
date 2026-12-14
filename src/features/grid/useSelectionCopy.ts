@@ -137,7 +137,8 @@ export function useSelectionCopy(
     };
   }, []);
 
-  const fail = (e: unknown) => strings.grid.copyFailed(e instanceof Error ? e.message : String(e));
+  const fail = (e: unknown) =>
+    strings.grid.copyFailed(e instanceof Error || e instanceof DOMException ? e.message : String(e));
 
   /** Writes `text` now (inside the gesture), then shows the notes of the copy. */
   const write = (text: string, notes: string[]) => {
@@ -159,11 +160,25 @@ export function useSelectionCopy(
     return isValueTooLarge(err) ? strings.grid.copyRefused.valueTooLarge : strings.grid.copyRefused.failed(err.message);
   };
 
+  // The grid's state now: a Copy anyway click reads it again, never the rows of its refusal.
+  const modelRef = useRef(model);
+  modelRef.current = model;
+  /** Drops a Copy anyway offer (its rows are no longer what the user sees or selected). */
+  const dropOffer = () => setNotice((n) => (n?.action ? null : n));
+  useEffect(dropOffer, [model]);
+
   /**
-   * Copies `v` (from blockValues) as `toText` gives it, loading its truncated values whole
-   * first. `insert`: an INSERT copy (Copy anyway leaves a cut row out with a comment).
+   * Copies the cells `block` of the grid as it is now, in `format` ("cells": Copy selected
+   * cells, TSV without a header), loading its truncated values whole first. `anyway`: the
+   * user chose Copy anyway on a refusal; it re-checks the current cells: previews are written
+   * only if they still cannot be loaded, otherwise the copy is the ordinary one.
    */
-  const start = (v: ReturnType<typeof blockValues>, toText: (rows: CellValue[][]) => string, insert = false) => {
+  const start = (block: CellBlock, format: CopyFormat | "cells", anyway = false) => {
+    const m = modelRef.current;
+    if (!m) return;
+    const v = blockValues(m, block);
+    const toText = (rows: CellValue[][]) =>
+      format === "cells" ? toTsv(v.columns, rows, { header: false }) : formatRows(format, dialect, object, v.columns, rows);
     const notes = v.skipped > 0 ? [strings.grid.copySkippedInserts(v.skipped)] : [];
     if (v.cut.length === 0) {
       write(toText(v.rows), notes);
@@ -175,17 +190,20 @@ export function useSelectionCopy(
     const why = copyRefusal(cells, openTableHint);
     if (why) {
       const n = cells.length;
-      const cutRows = new Set(v.cut.map((c) => c.at[0])).size;
-      // Only an explicit click writes the previews, and the notice then says they are cut.
-      const anyway = () =>
+      if (anyway && why.anyway) {
+        // The explicit choice: the previews, and the notice says they are cut.
+        const cutRows = new Set(v.cut.map((c) => c.at[0])).size;
         write(toText(v.rows), [
-          insert ? strings.grid.copiedInsertWithoutCut(cutRows) : strings.grid.copiedWithCut(n, PREVIEW_CHARS),
+          format === "insert" ? strings.grid.copiedInsertWithoutCut(cutRows) : strings.grid.copiedWithCut(n, PREVIEW_CHARS),
           ...notes,
         ]);
+        return;
+      }
       setNotice({
         error: true,
         text: why.text,
-        ...(why.anyway && { action: { label: strings.grid.copyAnyway(n, PREVIEW_CHARS), run: anyway } }),
+        ...(why.anyway &&
+          !anyway && { action: { label: strings.grid.copyAnyway(n, PREVIEW_CHARS), run: () => start(block, format, true) } }),
       });
       return;
     }
@@ -210,18 +228,10 @@ export function useSelectionCopy(
     );
   };
 
-  const copy = (format: CopyFormat, block: CellBlock) => {
-    if (!model) return;
-    const v = blockValues(model, block);
-    start(v, (rows) => formatRows(format, dialect, object, v.columns, rows), format === "insert");
-  };
+  const copy = (format: CopyFormat, block: CellBlock) => start(block, format);
 
   /** Copy selected cells (grid.copyCells, and the grid's Ctrl+C on truncated cells): tab-separated, no header. */
-  const copyCells = (block: CellBlock) => {
-    if (!model) return;
-    const v = blockValues(model, block);
-    start(v, (rows) => toTsv(v.columns, rows, { header: false }));
-  };
+  const copyCells = (block: CellBlock) => start(block, "cells");
 
   /** `block`: the selected cells; `shownCols`: the columns the grid shows, in order (whole rows). */
   const menuItems = (block: CellBlock, shownCols: number[]): MenuItem[] => {
@@ -256,5 +266,6 @@ export function useSelectionCopy(
     cancel();
     setNotice(null);
   };
-  return { notice, menuItems, copyCells, dismiss };
+  /** For the grid's onSelectionChange: a new selection drops a Copy anyway offer. */
+  return { notice, menuItems, copyCells, dismiss, selectionChanged: dropOffer };
 }

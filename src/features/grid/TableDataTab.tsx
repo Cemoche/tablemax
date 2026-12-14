@@ -606,6 +606,7 @@ function TableDataView({
                     onQuickLook={(row, col) => setQuickLook({ row, col })}
                     onRowsAction={e.rowsAction}
                     onCopyCells={copy.copyCells}
+                    onSelectionChange={copy.selectionChanged}
                     onSelectedRows={setSelectedRows}
                     focusRequest={gridFocus}
                   />

@@ -1508,13 +1508,15 @@ test("the notice never stays on Loading: a clipboard write() that throws or reje
   act(() => grid!.onCopyCells!({ rows: [0], cols: [3] }));
   await waitFor(() => expect(clip.text).toBe("whole"));
   expect(screen.getByRole("status")).toHaveTextContent(strings.grid.copyLoaded(1));
-  // write() and writeText both refused after the load: an error, not "Loading…".
+  // write() refused after the load (WebKit: the clipboard changed meanwhile): an error, not
+  // "Loading…", and no writeText over the newer content.
   vi.stubGlobal("ClipboardItem", class {});
-  withWrite.write = vi.fn(async () => Promise.reject(new Error("NotAllowedError")));
-  clip.writeText.mockRejectedValueOnce(new Error("denied"));
+  withWrite.write = vi.fn(async () => Promise.reject(new DOMException("the clipboard changed", "NotAllowedError")));
+  clip.writeText.mockClear();
   act(() => grid!.onCopyCells!({ rows: [0], cols: [3] }));
-  expect(await screen.findByRole("alert")).toHaveTextContent(strings.grid.copyFailed("denied"));
+  expect(await screen.findByRole("alert")).toHaveTextContent(strings.grid.copyFailed("the clipboard changed"));
   expect(screen.queryByText(strings.grid.copyLoading(1))).toBeNull();
+  expect(clip.writeText).not.toHaveBeenCalled();
 });
 
 test("a value longer than the copy cap is refused without loading it", async () => {

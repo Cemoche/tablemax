@@ -118,6 +118,27 @@ test("a copy with a truncated value is refused (a result cannot load it whole); 
   await waitFor(() => expect(clip.text).toBe("a'b"));
 });
 
+test("a Copy anyway offer is dropped when the selection or the result changes, and writes nothing after unmount", async () => {
+  const clip = stubClipboard();
+  const offer = () => screen.queryByRole("button", { name: strings.grid.copyAnyway(1, PREVIEW_CHARS) });
+  const { rerender, unmount } = render(<ResultGrid data={result()} dialect="postgres" />);
+  act(() => grid!.onCopyCells!({ rows: [1], cols: [1] }));
+  expect(offer()).not.toBeNull();
+  // Another selection: the refused cells are no longer what the user selected.
+  act(() => grid!.onSelectionChange!());
+  expect(offer()).toBeNull();
+  // A new result (a re-run): the offer's rows belong to the old one.
+  act(() => grid!.onCopyCells!({ rows: [1], cols: [1] }));
+  expect(offer()).not.toBeNull();
+  rerender(<ResultGrid data={result("new")} dialect="postgres" />);
+  expect(offer()).toBeNull();
+  act(() => grid!.onCopyCells!({ rows: [1], cols: [1] }));
+  expect(offer()).not.toBeNull();
+  unmount();
+  await new Promise((r) => setTimeout(r, 0));
+  expect(clip.writeText).not.toHaveBeenCalled();
+});
+
 test("Quick Look from the menu and from Enter; a cut value says only its start was loaded", async () => {
   render(<ResultGrid data={result()} dialect="postgres" />);
   act(() => grid!.onContextMenu!(0, 1, 5, 5, null, [0, 1]));

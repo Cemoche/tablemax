@@ -132,3 +132,52 @@ test("a cut binary value is refused with no Copy anyway", () => {
   expect(screen.queryByRole("button", { name: /Copy anyway/ })).toBeNull();
   expect(writeText).not.toHaveBeenCalled();
 });
+
+test("a taken-over Ctrl+C clears a stale DOM text selection, so the default copy cannot copy it", () => {
+  const onCopyCells = vi.fn();
+  render(
+    <>
+      <p data-testid="notice">old notice text</p>
+      <DataGrid data={data} onCopyCells={onCopyCells} />
+    </>,
+  );
+  const selectNotice = () => {
+    const r = document.createRange();
+    r.selectNodeContents(screen.getByTestId("notice"));
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(r);
+  };
+  screen.getByTestId("canvas").focus();
+  // Complete cells: Glide's copy, the page's selection untouched.
+  act(() => editor!.onGridSelectionChange!(range(1, 0)));
+  selectNotice();
+  clip("copy");
+  expect(window.getSelection()!.toString()).toBe("old notice text");
+  // A cut cell: rerouted, and nothing is left for the default copy.
+  act(() => editor!.onGridSelectionChange!(range(1, 1)));
+  selectNotice();
+  screen.getByTestId("canvas").focus();
+  clip("cut");
+  expect(onCopyCells).toHaveBeenCalledTimes(1);
+  expect(window.getSelection()!.rangeCount).toBe(0);
+});
+
+test("this grid's Copy anyway offer is dropped by a new selection or new data", () => {
+  Object.defineProperty(navigator, "clipboard", { value: { writeText: vi.fn(async () => {}) }, configurable: true });
+  const onSelectionChange = vi.fn();
+  const { rerender } = render(<DataGrid data={data} onSelectionChange={onSelectionChange} />);
+  const offer = () => screen.queryByRole("button", { name: strings.grid.copyAnyway(1, PREVIEW_CHARS) });
+  act(() => editor!.onGridSelectionChange!(range(1, 1)));
+  expect(onSelectionChange).toHaveBeenCalled();
+  screen.getByTestId("canvas").focus();
+  clip("copy");
+  expect(offer()).not.toBeNull();
+  act(() => editor!.onGridSelectionChange!(range(0, 1)));
+  expect(offer()).toBeNull();
+  act(() => editor!.onGridSelectionChange!(range(1, 1)));
+  screen.getByTestId("canvas").focus();
+  clip("copy");
+  expect(offer()).not.toBeNull();
+  rerender(<DataGrid data={{ ...data, rows: [...data.rows] }} onSelectionChange={onSelectionChange} />);
+  expect(offer()).toBeNull();
+});

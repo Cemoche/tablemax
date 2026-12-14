@@ -130,6 +130,8 @@ export interface DataGridProps {
    * through `editing.onSelect`.
    */
   onSelectRow?: (row: number | null) => void;
+  /** Any change of the selection (a click, the keys, rows moved or reset by new data). */
+  onSelectionChange?: () => void;
   /** Enter: Quick Look of a cell (the table's column). Absent: the grid shows it itself. */
   onQuickLook?: (row: number, col: number) => void;
   /** Delete / grid.deleteRows and grid.duplicateRows on the selected rows. */
@@ -276,6 +278,7 @@ export function DataGrid({
   onFilterColumn,
   onToggleDetails,
   onSelectRow,
+  onSelectionChange,
   onQuickLook,
   onRowsAction,
   onCopyCells,
@@ -592,6 +595,10 @@ export function DataGrid({
     [dataCol],
   );
 
+  const onSelectionChangeRef = useRef(onSelectionChange);
+  onSelectionChangeRef.current = onSelectionChange;
+  useEffect(() => onSelectionChangeRef.current?.(), [selection]);
+
   const select = (s: GridSelection) => {
     // Read at once by the editor and the keys (before the re-render).
     selectionRef.current = s;
@@ -629,7 +636,15 @@ export function DataGrid({
     return () => clearTimeout(timer);
   }, [refusal]);
 
-  const copyCells = (block: CellBlock) => {
+  // An offer's rows go stale with the selection or the data: drop it (#436).
+  useEffect(() => setRefusal((r) => (r?.action ? null : r)), [selection, data, model]);
+
+  /**
+   * This grid's own copy (no onCopyCells) of `block`, as the grid holds it now. It cannot load
+   * whole values: a truncated one refuses the copy, and only an explicit Copy anyway (`anyway`,
+   * re-checked on the cells of that moment) writes the previews.
+   */
+  const copyCells = (block: CellBlock, anyway = false) => {
     const cols = block.cols.map((c) => names[c]);
     const rows = block.rows.map((r) => block.cols.map((c) => valueAt(r, c)));
     const writeTsv = () =>
@@ -639,25 +654,27 @@ export function DataGrid({
     const cut = cutIn(block);
     const why = cut.length > 0 ? copyRefusal(cut.map((value) => ({ at: [0, 0], value, load: null }))) : null;
     if (why) {
-      // This grid cannot load whole values: only an explicit click copies the previews.
       const n = cut.length;
+      if (anyway && why.anyway) {
+        void writeTsv();
+        setRefusal({ error: false, text: strings.grid.copiedWithCut(n, PREVIEW_CHARS) });
+        return;
+      }
       setRefusal({
         error: true,
         text: why.text,
-        ...(why.anyway && {
-          action: {
-            label: strings.grid.copyAnyway(n, PREVIEW_CHARS),
-            run: () => {
-              void writeTsv();
-              setRefusal({ error: false, text: strings.grid.copiedWithCut(n, PREVIEW_CHARS) });
-            },
-          },
-        }),
+        ...(why.anyway &&
+          !anyway && {
+            action: { label: strings.grid.copyAnyway(n, PREVIEW_CHARS), run: () => copyCellsRef.current(block, true) },
+          }),
       });
       return;
     }
+    setRefusal(null);
     void writeTsv();
   };
+  const copyCellsRef = useRef(copyCells);
+  copyCellsRef.current = copyCells;
 
   // The keys of an action, auto-repeats included (a held key is swallowed, not repeated).
   const isAction = (id: KeymapActionId, e: GridKeyEventArgs) =>
@@ -756,6 +773,11 @@ export function DataGrid({
     const block = b && { ...b, cols: b.cols.map(dataCol) };
     if (!block || cutIn(block).length === 0) return;
     e.stopImmediatePropagation();
+    // The default copy then runs: with a text selection left elsewhere on the page (Glide
+    // prevents the canvas press's default, so a click on the grid keeps it) it would copy that
+    // stale text. With no range it copies nothing (and a Cut removes nothing). The focus is
+    // in the grid here, never in a field, so no field's own selection is touched.
+    window.getSelection()?.removeAllRanges();
     if (onCopyCells) onCopyCells(block);
     else copyCells(block);
   };

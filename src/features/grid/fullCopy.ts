@@ -71,7 +71,7 @@ export async function loadWhole(rows: CellValue[][], cells: CutCell[], alive: ()
  * activation, which a load can outlast: a ClipboardItem given a promise is written by a
  * `clipboard.write` made during the gesture, and the engine waits for the promise. Where
  * ClipboardItem or `write` is missing, throws at once (an engine refusing promise values) or
- * rejects after the load, `writeText` is tried once after the load (Chromium / WebView2
+ * rejects as unsupported (TypeError, NotSupportedError), `writeText` is tried once after the load (Chromium / WebView2
  * accept it while the window has the focus). A rejected `text` writes nothing and rejects
  * with its reason. Never throws: every failure is a rejection.
  */
@@ -89,6 +89,12 @@ export function writeWhenReady(text: Promise<string>): Promise<void> {
   } catch {
     return viaWriteText();
   }
-  // A rejected `text` rejects the fallback with its own reason: nothing is written then.
-  return written.catch(viaWriteText);
+  // Fallback only where the engine cannot take the item (TypeError, NotSupportedError). Not on
+  // NotAllowedError: WebKit raises it when the clipboard changed during the load (its change
+  // count guard), and writeText would then overwrite the newer copy. A rejected `text`
+  // rejects the fallback with its own reason: nothing is written then either.
+  return written.catch((e: unknown) => {
+    const name = e instanceof Error || e instanceof DOMException ? e.name : "";
+    return name === "TypeError" || name === "NotSupportedError" ? viaWriteText() : Promise.reject(e);
+  });
 }

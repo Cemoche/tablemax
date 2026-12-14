@@ -143,14 +143,15 @@ test("write_when_ready: ClipboardItem throwing at once falls back to writeText a
   expect(writeText).toHaveBeenCalledWith("whole");
 });
 
-test("write_when_ready: a write() rejected after the load tries writeText once; a superseded text never does", async () => {
+test("write_when_ready: an unsupported item (TypeError) falls back to writeText once; NotAllowedError writes nothing", async () => {
   class Item {
     constructor(public data: Record<string, Promise<Blob>>) {}
   }
   vi.stubGlobal("ClipboardItem", Item);
+  let failure: unknown = new TypeError("promise values are not supported");
   const write = vi.fn(async (list: Item[]) => {
     await list[0].data["text/plain"];
-    throw new Error("NotAllowedError");
+    throw failure;
   });
   const writeText = vi.fn(async () => {});
   Object.defineProperty(navigator, "clipboard", { value: { write, writeText }, configurable: true });
@@ -158,8 +159,14 @@ test("write_when_ready: a write() rejected after the load tries writeText once; 
   expect(writeText).toHaveBeenCalledTimes(1);
   expect(writeText).toHaveBeenCalledWith("whole");
   writeText.mockClear();
+  // WebKit: the clipboard changed during the load. Never overwrite that newer content.
+  failure = new DOMException("the clipboard changed", "NotAllowedError");
+  await expect(writeWhenReady(Promise.resolve("whole"))).rejects.toBe(failure);
+  expect(writeText).not.toHaveBeenCalled();
+  failure = new DOMException("unsupported", "NotSupportedError");
+  await writeWhenReady(Promise.resolve("whole"));
+  expect(writeText).toHaveBeenCalledTimes(1);
+  writeText.mockClear();
   await expect(writeWhenReady(Promise.reject(SUPERSEDED))).rejects.toBe(SUPERSEDED);
   expect(writeText).not.toHaveBeenCalled();
-  writeText.mockRejectedValueOnce(new Error("denied"));
-  await expect(writeWhenReady(Promise.resolve("whole"))).rejects.toThrow("denied");
 });
