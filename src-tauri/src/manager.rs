@@ -122,6 +122,8 @@ pub const RETRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// `cancel` when the statement still runs at [`CANCEL_TIMEOUT`].
 pub const CANCEL_TIMED_OUT: &str = "cancel timed out: the statement is still running";
+/// A cancel loop whose first send got no answer from the driver before its deadline.
+pub const CANCEL_REQUEST_TIMED_OUT: &str = "cancel request timed out";
 const POLL: Duration = Duration::from_millis(10);
 /// Upper bound on opening an SSH tunnel (config, connect, key exchange, auth), so a
 /// stalled server cannot hold a workspace (and its close) forever.
@@ -360,32 +362,62 @@ impl Drop for EndCount<'_> {
 
 /// Calls `send` (a cancel, when there is something to cancel) every
 /// [`CANCEL_RESEND_INTERVAL`] until `finished`, for at most [`CANCEL_TIMEOUT`]. `Ok` once
-/// finished; at the deadline the work still runs, so it is an error: the last cancel error
-/// if any, else Connection [`CANCEL_TIMED_OUT`].
+/// finished; at the deadline the work still runs, so it is an error (see [`resend_until`]).
 async fn resend_cancel<F, Fut>(finished: &AtomicBool, send: F) -> AppResult<()>
 where
     F: Fn() -> Fut,
     Fut: Future<Output = AppResult<()>>,
 {
+    resend_until(|| finished.load(SeqCst), send).await
+}
+
+/// Records one send of a cancel loop, cut at the loop's deadline, in `last` (the driver's
+/// last answer, `None` until it answered once). A send cut by the deadline is no answer:
+/// it counts, as [`CANCEL_REQUEST_TIMED_OUT`], only when the driver never answered at
+/// all; a re-send in flight at the deadline must not replace a real answer (#645, #646).
+pub(crate) fn record_cancel_answer(
+    last: &mut Option<AppResult<()>>,
+    sent: Result<AppResult<()>, tokio::time::error::Elapsed>,
+) {
+    match sent {
+        Ok(answer) => *last = Some(answer),
+        Err(_) if last.is_none() => {
+            *last = Some(Err(AppError::new(
+                ErrorKind::Connection,
+                CANCEL_REQUEST_TIMED_OUT,
+            )));
+        }
+        Err(_) => {}
+    }
+}
+
+/// The manager's cancel loop: calls `send` every [`CANCEL_RESEND_INTERVAL`] until
+/// `done()`, for at most [`CANCEL_TIMEOUT`]. `Ok` once done; at the deadline the work still
+/// runs, so it is an error: the driver's last refusal if its last answer was one,
+/// [`CANCEL_REQUEST_TIMED_OUT`] if it never answered, else Connection
+/// [`CANCEL_TIMED_OUT`] ([`record_cancel_answer`]).
+async fn resend_until<D, F, Fut>(done: D, send: F) -> AppResult<()>
+where
+    D: Fn() -> bool,
+    F: Fn() -> Fut,
+    Fut: Future<Output = AppResult<()>>,
+{
     let deadline = Instant::now() + CANCEL_TIMEOUT;
-    let mut last_err = None;
-    while !finished.load(SeqCst) {
+    let mut last = None;
+    while !done() {
         let now = Instant::now();
         if now >= deadline {
-            return Err(
-                last_err.unwrap_or_else(|| AppError::new(ErrorKind::Connection, CANCEL_TIMED_OUT))
-            );
+            return Err(match last {
+                Some(Err(e)) => e,
+                _ => AppError::new(ErrorKind::Connection, CANCEL_TIMED_OUT),
+            });
         }
-        last_err = match tokio::time::timeout(deadline - now, send()).await {
-            Ok(Ok(())) => None,
-            Ok(Err(e)) => Some(e),
-            Err(_) => Some(AppError::new(
-                ErrorKind::Connection,
-                "cancel request timed out",
-            )),
-        };
+        record_cancel_answer(
+            &mut last,
+            tokio::time::timeout(deadline - now, send()).await,
+        );
         let next = (now + CANCEL_RESEND_INTERVAL).min(deadline);
-        while !finished.load(SeqCst) && Instant::now() < next {
+        while !done() && Instant::now() < next {
             tokio::time::sleep(POLL).await;
         }
     }
@@ -983,8 +1015,8 @@ fn ssh_of(cfg: &ConnectionConfig) -> Option<&SshSettings> {
 /// even if another cancel loop is already active), then sends the driver cancel and
 /// re-sends it every [`CANCEL_RESEND_INTERVAL`] until the in-flight statement
 /// returns, for at most [`CANCEL_TIMEOUT`]. On timeout the request stays recorded (the
-/// batch stops after the statement) but the statement still runs, so it is an error: the
-/// last canceller error if any, else Connection [`CANCEL_TIMED_OUT`]. Only the re-send
+/// batch stops after the statement) but the statement still runs, so it is an error (as
+/// in [`resend_until`]: a re-send cut by the deadline is no answer). Only the re-send
 /// loop is deduplicated: a cancel made while another one re-sends waits for that loop and
 /// has the same contract (Ok once the statement returned, else Connection
 /// [`CANCEL_TIMED_OUT`]).
@@ -1007,29 +1039,11 @@ async fn request_cancel(entry: &SqlSession) -> AppResult<()> {
     // waits for the loop, so a late re-send cannot hit its first statement.
     entry.resend_loops.fetch_add(1, SeqCst);
     let _end = EndResendLoop(entry, &ctl);
-    let deadline = Instant::now() + CANCEL_TIMEOUT;
-    let mut last_err = None;
-    while ctl.in_statement.load(SeqCst) {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(
-                last_err.unwrap_or_else(|| AppError::new(ErrorKind::Connection, CANCEL_TIMED_OUT))
-            );
-        }
-        last_err = match tokio::time::timeout(deadline - now, entry.canceller.cancel()).await {
-            Ok(Ok(())) => None,
-            Ok(Err(e)) => Some(e),
-            Err(_) => Some(AppError::new(
-                ErrorKind::Connection,
-                "cancel request timed out",
-            )),
-        };
-        let next = (now + CANCEL_RESEND_INTERVAL).min(deadline);
-        while ctl.in_statement.load(SeqCst) && Instant::now() < next {
-            tokio::time::sleep(POLL).await;
-        }
-    }
-    Ok(())
+    resend_until(
+        || !ctl.in_statement.load(SeqCst),
+        || entry.canceller.cancel(),
+    )
+    .await
 }
 
 /// Stops whatever runs on the session, then closes its connection ([`close_bounded`]):
@@ -8429,6 +8443,52 @@ mod tests {
         })
         .await;
         assert!(none.is_ok());
+    }
+
+    /// Every cancel loop of the manager (`resend_cancel`; `request_cancel` runs the same
+    /// [`resend_until`]): a re-send cut by the deadline is no answer of the driver (#646,
+    /// the rule of #645). Each send takes 150 ms, so one is in flight at the 5 s deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_resend_cut_by_the_deadline_keeps_the_accurate_message() {
+        const TAKES: Duration = Duration::from_millis(150);
+        assert!(!CANCEL_TIMEOUT.as_millis().is_multiple_of(TAKES.as_millis()));
+        let sends = AtomicUsize::new(0);
+        let started = Instant::now();
+        let e = resend_cancel(&AtomicBool::new(false), || async {
+            sends.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(TAKES).await;
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(started.elapsed(), CANCEL_TIMEOUT);
+        assert!(sends.load(Ordering::SeqCst) > 1);
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Connection, CANCEL_TIMED_OUT)
+        );
+        // Every send refused, the last one cut: the refusal is what is reported.
+        let e = resend_cancel(&AtomicBool::new(false), || async {
+            tokio::time::sleep(TAKES).await;
+            Err(AppError::new(ErrorKind::Connection, "refused"))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(e.message, "refused");
+        // The first send never answered: the request itself timed out.
+        let sends = AtomicUsize::new(0);
+        let e = resend_cancel(&AtomicBool::new(false), || async {
+            sends.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(2 * CANCEL_TIMEOUT).await;
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Connection, CANCEL_REQUEST_TIMED_OUT)
+        );
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
