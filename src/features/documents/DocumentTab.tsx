@@ -9,6 +9,9 @@ import type { DocumentQuery, ObjectRef, ResultSet, RowCount, SortDir } from "../
 import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useSettings } from "../../stores/settings";
 import { draftOf, EMPTY_DRAFT, EMPTY_QUERY, type QueryDraft } from "../../stores/documentTabs";
+import { DOC_VIEWS, type DocView, useDocumentTabs } from "../../stores/documentTabs";
+import { toAppError } from "../../lib/errors";
+import * as ipc from "../../lib/ipc";
 import { useWorkspaces } from "../../stores/workspaces";
 import { ColumnsPopover } from "../grid/ColumnsPopover";
 import { DataGrid } from "../grid/DataGrid";
@@ -20,7 +23,11 @@ import { CollectionStructure } from "./CollectionStructure";
 import { cutText, isKeyName, visibleName } from "./fieldNames";
 import { QueryBar, toQuery, useHandOffFocus } from "./QueryBar";
 import { QueryHistory } from "./QueryHistory";
-import { nextHeaderSort, shownHeaderSort, sortDocument, useDocumentPage } from "./useDocumentPage";
+import { errorField, nextHeaderSort, shownHeaderSort, sortDocument, useDocumentPage } from "./useDocumentPage";
+import { DocumentJsonView } from "./DocumentJsonView";
+import { DocumentTreeView } from "./DocumentTreeView";
+import { useLoadedDocs } from "./useLoadedDocs";
+import { cellTarget, type MenuRequest, ValueMenu } from "./ValueMenu";
 
 const S = strings.documents;
 const nf = new Intl.NumberFormat("en-US");
@@ -190,6 +197,38 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
     d.setHeaderSort(null);
     runDraft(draft);
   };
+  // Table, JSON or Tree (Task 8), kept per tab and in the session; the value menu of all three.
+  const docView = useDocumentTabs((st) => st.docViews[tabId] ?? "table");
+  const loaded = useLoadedDocs(workspaceId, object, d.page);
+  const [menu, setMenu] = useState<MenuRequest | null>(null);
+  const [valueNotice, setValueNotice] = useState<string | null>(null);
+  // A note of the value menu (copied, a refusal) belongs to the page it was made on.
+  const [noticePage, setNoticePage] = useState(d.page);
+  if (noticePage !== d.page) {
+    setNoticePage(d.page);
+    if (valueNotice !== null) setValueNotice(null);
+  }
+  /**
+   * "Filter by this value": the backend adds the condition to the bar's filter
+   * (`documentsFilterWith`: `$getField` for an odd name, `$and` when the field is already
+   * there), then it runs as a typed filter does (`runDraft`).
+   */
+  const onFilterValue = (path: string[], value: string) => {
+    const draft = d.draft;
+    Promise.resolve(ipc.documentsFilterWith(draft.filter, path, value)).then(
+      (filter) => {
+        setSortNotice(null);
+        setValueNotice(null);
+        d.setDraft({ filter });
+        runDraft({ ...draft, filter });
+      },
+      (e) => {
+        const err = toAppError(e);
+        if (errorField(err) === "filter") d.setFieldErrors({ filter: err.message });
+        else setValueNotice(S.valueMenu.filterFailed(err.message));
+      },
+    );
+  };
   const fieldsRef = useRef<readonly string[]>([]);
   fieldsRef.current = useMemo(() => [...(d.fields ?? []), ...d.columns], [d.fields, d.columns]);
 
@@ -304,12 +343,22 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
           {S.truncated(rows)}
         </div>
       )}
+      {valueNotice && (
+        <div role="status" className="border-b border-border bg-surface px-3 py-1 text-sm break-words text-muted">
+          {valueNotice}
+        </div>
+      )}
       {d.page?.columnsCapped && (
         <div role="status" className="border-b border-border bg-surface px-3 py-1 text-sm text-warning">
           {S.columnsCapped}
         </div>
       )}
       <div className="flex min-h-0 flex-1">
+        {docView === "json" ? (
+          <DocumentJsonView docs={loaded.docs} offset={d.offset} onLoad={loaded.load} onMenu={setMenu} />
+        ) : docView === "tree" ? (
+          <DocumentTreeView docs={loaded.docs} resetKey={d.page} offset={d.offset} onLoad={loaded.load} onMenu={setMenu} />
+        ) : (
         <div className="min-h-0 min-w-0 flex-1">
           {data && (
             <DataGrid
@@ -328,10 +377,28 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
                 else d.next();
               }}
               focusRequest={gridFocus}
+              onContextMenu={(r, col, x, y) => {
+                const doc = loaded.docs[r];
+                const name = col === null ? undefined : d.page?.columns[col];
+                if (!doc) return;
+                const target = name === undefined ? null : cellTarget(doc.text, name);
+                setMenu({ x, y, doc: { id: doc.id, text: doc.text }, target });
+              }}
             />
           )}
         </div>
-        {detail.open && paneFocused && (
+        )}
+        {menu && (
+          <ValueMenu
+            {...menu}
+            workspaceId={workspaceId}
+            object={object}
+            onFilter={onFilterValue}
+            onNotice={setValueNotice}
+            onClose={() => setMenu(null)}
+          />
+        )}
+        {detail.open && paneFocused && docView === "table" && (
           <DocumentDetailPanel
             page={d.page}
             row={row}
@@ -401,6 +468,8 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
         )}
         {!structure && (
         <div className="flex min-w-0 items-center justify-end gap-2">
+          <DocViewSwitch view={docView} onView={(v) => useDocumentTabs.getState().setDocView(tabId, v)} />
+          {docView === "table" && (
           <div className="relative">
             <button
               ref={columnsRef}
@@ -426,6 +495,7 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
               />
             )}
           </div>
+          )}
           <div className="flex items-center gap-px">
             {pageButton(strings.grid.prev, shortcut.prev, d.hasPrev, d.prev, false)}
             {pageButton(strings.grid.next, shortcut.next, d.hasNext, d.next, true)}
@@ -437,3 +507,54 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
   );
 }
 
+const DOC_VIEW_TEXT: Record<DocView, { label: string; hint: string }> = {
+  table: { label: S.viewMode.table, hint: S.viewMode.tableHint },
+  json: { label: S.viewMode.json, hint: S.viewMode.jsonHint },
+  tree: { label: S.viewMode.tree, hint: S.viewMode.treeHint },
+};
+
+/**
+ * Table / JSON / Tree of the Data side (Task 8): a radio group in the bottom bar, one Tab
+ * stop, arrows (wrapping), Home / End. Alt+1 / Alt+2 stay the Data / Structure switch: the
+ * Data side comes back in the view it was left in.
+ */
+function DocViewSwitch({ view, onView }: { view: DocView; onView: (v: DocView) => void }) {
+  const refs = useRef<Partial<Record<DocView, HTMLButtonElement | null>>>({});
+  const onKey = (e: KeyboardEvent<HTMLButtonElement>) => {
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    const at = DOC_VIEWS.indexOf(view);
+    const n = DOC_VIEWS.length;
+    const next =
+      e.key === "ArrowRight" || e.key === "ArrowDown" ? DOC_VIEWS[(at + 1) % n]
+      : e.key === "ArrowLeft" || e.key === "ArrowUp" ? DOC_VIEWS[(at + n - 1) % n]
+      : e.key === "Home" ? DOC_VIEWS[0]
+      : e.key === "End" ? DOC_VIEWS[n - 1]
+      : null;
+    if (next === null) return;
+    e.preventDefault();
+    onView(next);
+    refs.current[next]?.focus();
+  };
+  return (
+    <div role="radiogroup" aria-label={S.viewMode.label} className="flex h-6.5 shrink-0 rounded-md border border-pill-border bg-btn p-px">
+      {DOC_VIEWS.map((k) => (
+        <button
+          key={k}
+          ref={(el) => {
+            refs.current[k] = el;
+          }}
+          type="button"
+          role="radio"
+          aria-checked={view === k}
+          tabIndex={view === k ? 0 : -1}
+          {...tip(DOC_VIEW_TEXT[k].hint)}
+          onClick={() => onView(k)}
+          onKeyDown={onKey}
+          className="rounded-[5px] px-2.5 text-text outline-none aria-checked:bg-accent-strong aria-checked:text-accent-contrast focus-visible:focus-ring-inset"
+        >
+          {DOC_VIEW_TEXT[k].label}
+        </button>
+      ))}
+    </div>
+  );
+}

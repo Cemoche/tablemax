@@ -30,12 +30,25 @@ able to Control-click to override Gatekeeper when opening software that isn't si
 correctly or notarized"; they go to System Settings ▸ Privacy & Security, whose "Open
 Anyway" button stays for about an hour after the refused attempt.
 
-**Steps 1, 3, 4, 5 and 7 block the macOS publication** (Task 10, #194): their results and the
-exact dialog texts go into the README's macOS section. **Ten-minute subset**: 1 to 5 and 7.
+**The DMG is published without these steps** (Task 10, #194, the coordinator's decision for
+`v0.2.0-beta.1`): as "macOS (experimental)", signed ad hoc, not notarised, checked by
+automated tests only. Steps 1, 3, 4, 5 and 7 are still the first human check: their results
+and the exact dialog texts go into the README's macOS section (it gives the dialog texts in
+general terms until then). **Ten-minute subset**: 1 to 5 and 7.
 Note your Mac (Apple Silicon or Intel) and its macOS version first; one pass on macOS 13 or 14
 and one on 15 or later cover both ways of step 5.
 
-Setup: no TableMax in `/Applications` (remove an earlier one as in step 9). Take the DMG
+Setup: no TableMax in `/Applications` (remove an earlier one as in step 9).
+
+- **Once a release with a DMG exists** (`v0.2.0-beta.1` or later), take the published DMG,
+  as a user would: on the [Releases page](https://github.com/Cemoche/tablemax/releases),
+  download `TableMax_<v>_universal.dmg` and `SHA256SUMS` of the same release **in Safari or
+  Chrome** (so that the DMG is marked as downloaded), then `shasum -a 256 -c SHA256SUMS
+  --ignore-missing` in their folder must print `TableMax_<v>_universal.dmg: OK`. This also
+  checks the README's macOS section as written.
+- **Before a release, or to test a pull request's build**: a CI artefact, as below.
+
+CI artefact: take the DMG
 only from a green Release run on a `Cemoche/tablemax` branch or tag, never from a run of a
 fork's pull request (its content is not ours). Downloading an artefact needs a GitHub
 sign-in, and artefacts expire after 14 days. Download it **in Safari or Chrome** (the run's
@@ -127,7 +140,11 @@ Spec distribution decision 9: Dock ▸ Quit, Q in the app switcher, an Apple eve
 out, restart and shut down go through the same close gate as ⌘Q (session saved, the question
 "Quit TableMax?" when changes are pending). CI on macOS only proves the AppKit mechanics
 (`src-tauri/tests/macos_terminate.rs`): `terminate:` asks the method added to tao's
-delegate, "cancel" and "later" work, Tauri's messages run while AppKit waits. That the
+delegate, "cancel" and "later" work, Tauri's messages run while AppKit waits; and (#585) the
+whole chain with a real window that no page answers: its 2 s fallback closes it while AppKit
+waits, the system is answered "terminate", the app exits with status 0, for a `terminate:`
+and for a quit Apple event carrying the log out reason (`kAEReallyLogOut`, sent by the test
+process to itself; the page is then told `systemRequest: true`). That the
 page's own answer (the webview's IPC) gets through while AppKit waits is reasoned, not
 tested: step 3 is its proof. Nobody has clicked the Dock or logged out with it. CI ran on one
 Mac only (arm64, macOS 26.7.2): please run the minimal subset on the **oldest supported macOS
@@ -175,10 +192,13 @@ stderr.
 - [ ] 10. **Log out with a pending edit.** Apple menu ▸ Log Out…, confirm: TableMax comes to
   the front with "Quit TableMax?" and macOS stops the log out (note its exact message, for
   example "TableMax interrupted logout"). **Cancel**: you are still logged in, the edit is
-  still pending. **Discard and Quit** instead: TableMax quits; the log out does not resume by
-  itself (expected): log out again, it goes through.
+  still pending. The question has one more sentence, after what would be lost (#585): "The
+  log out, restart or shut down of macOS was stopped: once you have chosen, start it again."
+  **Discard and Quit** instead: TableMax quits; the log out does NOT resume by itself
+  (expected, as the sentence says): log out again, it goes through. Then Dock ▸ Quit with a
+  pending edit: the question has no such sentence (it is the user's own Quit), nor with ⌘Q.
 - [ ] 11. **Restart and Shut Down with a pending edit.** As step 10: stopped, the question in
-  front, nothing lost. Without a pending edit they go through (this really restarts / shuts
+  front with the same extra sentence, nothing lost. Without a pending edit they go through (this really restarts / shuts
   down the Mac).
 - [ ] 12. **Log out with the window minimised** and a pending edit: the window comes back with
   the question, the log out is stopped.

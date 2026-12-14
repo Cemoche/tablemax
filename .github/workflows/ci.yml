@@ -46,6 +46,59 @@ jobs:
       - name: Type check (the TypeScript half of pnpm lint)
         run: pnpm exec tsc --noEmit && pnpm exec tsc -p tsconfig.node.json --noEmit
 
+  layout:
+    # The built frontend in a real browser engine, with a fake backend (tests/layout/, #590):
+    # geometry only (squeezed, clipped, covered or overlapping controls), no screenshot. Linux
+    # only; Chromium's headless shell (WebKit, the engine of the Linux and macOS webviews,
+    # needs GStreamer and more system packages: not added yet).
+    name: Layout (built frontend in Chromium)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          check-latest: true
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Playwright version (browser cache key)
+        id: playwright
+        run: echo "version=$(pnpm exec playwright --version | awk '{ print $2 }')" >>"$GITHUB_OUTPUT"
+      - name: Browser cache
+        id: browsers
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-chromium-shell
+      - name: Chromium headless shell and its system libraries
+        timeout-minutes: 4
+        env:
+          CACHED: ${{ steps.browsers.outputs.cache-hit }}
+        run: |
+          if [[ "$CACHED" == "true" ]]; then
+            pnpm exec playwright install-deps chromium
+          else
+            pnpm exec playwright install --with-deps --only-shell chromium
+          fi
+      - name: Type check of the suite
+        run: pnpm exec tsc -p tests/layout/tsconfig.json
+      - name: Build and run the layout suite
+        run: pnpm test:layout
+        env:
+          CI: "true"
+      - name: Playwright report and traces
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: layout-report
+          path: target/layout/
+          retention-days: 7
+          if-no-files-found: ignore
+
   backend:
     name: Backend (clippy, cargo test with test databases)
     runs-on: ubuntu-24.04
@@ -183,3 +236,42 @@ jobs:
           tar -xzf "$dir/$tarball" -C "$dir" gitleaks
           "$dir/gitleaks" git --config .gitleaks.toml --log-opts="$RANGE" \
             --redact --no-banner --verbose .
+      # A NEW security advisory in the dependencies. The advisory databases float: an advisory
+      # published tomorrow must not turn every open pull request red, so the check FAILS only
+      # when the pull request changes the dependency files (it may have brought the advisory),
+      # and on a push to main. Any other pull request gets ::warning annotations and passes.
+      # The daily advisories.yml run on main catches the rest. scripts/check-advisories.sh holds
+      # the pinned cargo-deny (version + SHA-256, like gitleaks above), no token, no third-party
+      # action beyond the pnpm/action-setup the other jobs use. Ignored advisories, each with a
+      # reason and a date: deny.toml (Rust) and package.json pnpm.auditConfig (npm; the two
+      # minimatch ids, 2026-12-14: reachable only through @linaria/utils, linaria's build
+      # plugin, which our build never runs, and not in the built frontend).
+      - name: Advisory check mode (hard on dependency changes)
+        id: advisory-mode
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          mode=enforce
+          if [[ "$EVENT" == pull_request ]]; then
+            files="$(git diff --name-only "$BASE_SHA...$HEAD_SHA")"
+            if ! grep -qxE 'src-tauri/Cargo\.lock|src-tauri/Cargo\.toml|pnpm-lock\.yaml|package\.json|deny\.toml|scripts/check-advisories\.sh' <<<"$files"; then
+              mode=warn
+            fi
+          fi
+          echo "advisory check: $mode"
+          echo "mode=$mode" >>"$GITHUB_OUTPUT"
+      - name: Rust advisories (cargo-deny, RustSec)
+        timeout-minutes: 3
+        env:
+          MODE: ${{ steps.advisory-mode.outputs.mode }}
+        run: bash scripts/check-advisories.sh rust
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+      - name: npm advisories (pnpm audit --prod)
+        timeout-minutes: 3
+        env:
+          MODE: ${{ steps.advisory-mode.outputs.mode }}
+        run: bash scripts/check-advisories.sh npm

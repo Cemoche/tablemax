@@ -6,13 +6,17 @@ import type { useConnectFlow } from "./useConnectFlow";
 interface Props {
   flow: Pick<ReturnType<typeof useConnectFlow>, "prompt" | "promptKey" | "submit" | "trust" | "chooseTls" | "cancel">;
   connectionName: string;
+  /** Said in a secret prompt that has no error line of its own (why it asks, #597). */
+  note?: string | null;
+  /** The secret prompt's OK button (default: Connect). */
+  okLabel?: string;
 }
 
 /**
  * The modal a connect flow currently asks for, if any. Each question mounts its own modal
  * (`promptKey`): one that replaces another gets its default focus (Cancel) again.
  */
-export function ConnectPrompt({ flow, connectionName }: Props) {
+export function ConnectPrompt({ flow, connectionName, note, okLabel }: Props) {
   const p = flow.prompt;
   const key = flow.promptKey;
   if (!p) return null;
@@ -38,7 +42,8 @@ export function ConnectPrompt({ flow, connectionName }: Props) {
       key={key}
       kind={p.kind}
       connectionName={connectionName}
-      error={p.error}
+      error={p.error ?? note}
+      okLabel={okLabel}
       onSubmit={flow.submit}
       onCancel={flow.cancel}
     />
