@@ -504,3 +504,18 @@ test("host_extensions_are_added_to_the_editor: after its own, without replacing 
   // Still the editor's region for the keymap.
   expect(focusScopeOf(content)).toBe("editor");
 });
+
+test("current_statement_highlight_clickhouse: the band follows the server's statements", () => {
+  // `#x` is no comment and `$x$…$x$` hides its `;`: the band covers what Run Current sends.
+  const sql = "select 1 # a; b\n;\nselect $x$;\n$x$;\nselect 2 #x;\nselect 3";
+  const { container } = render(<SqlEditor value={sql} onChange={() => {}} dialect="clickHouse" onRun={() => {}} />);
+  const view = EditorView.findFromDOM(container.querySelector(".cm-content") as HTMLElement);
+  if (!view) throw new Error("no editor");
+  const current = () => [...container.querySelectorAll(".cm-line.cm-currentStatement")].map((l) => l.textContent);
+  act(() => view.dispatch({ selection: { anchor: sql.indexOf("$x$;") + 1 } }));
+  expect(current()).toEqual(["select $x$;", "$x$;"]);
+  act(() => view.dispatch({ selection: { anchor: sql.indexOf("2 #x") } }));
+  expect(current()).toEqual(["select 2 #x;"]);
+  act(() => view.dispatch({ selection: { anchor: 3 } }));
+  expect(current()).toEqual(["select 1 # a; b"]);
+});
