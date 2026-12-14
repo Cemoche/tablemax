@@ -8,7 +8,7 @@ import { tip } from "../../lib/tooltip";
 import type { DocumentQuery, ObjectRef, ResultSet, RowCount, SortDir } from "../../lib/types";
 import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useSettings } from "../../stores/settings";
-import { EMPTY_DRAFT, EMPTY_QUERY, type QueryDraft } from "../../stores/documentTabs";
+import { draftOf, EMPTY_DRAFT, EMPTY_QUERY, type QueryDraft } from "../../stores/documentTabs";
 import { useWorkspaces } from "../../stores/workspaces";
 import { ColumnsPopover } from "../grid/ColumnsPopover";
 import { DataGrid } from "../grid/DataGrid";
@@ -19,6 +19,7 @@ import { usePaneFocused } from "../workspace/paneContext";
 import { CollectionStructure } from "./CollectionStructure";
 import { cutText, isKeyName, visibleName } from "./fieldNames";
 import { QueryBar, toQuery, useHandOffFocus } from "./QueryBar";
+import { QueryHistory } from "./QueryHistory";
 import { nextHeaderSort, shownHeaderSort, sortDocument, useDocumentPage } from "./useDocumentPage";
 
 const S = strings.documents;
@@ -177,6 +178,18 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
     d.setHeaderSort(null);
     d.run(EMPTY_QUERY);
   };
+  /**
+   * A query of the History popover: back in the bar exactly as typed, then run as a Find of
+   * those texts is (`runDraft`: the bar's own number checks first, a stored number that is
+   * not a safe integer shows under its input and nothing is sent).
+   */
+  const onRecall = (q: DocumentQuery) => {
+    const draft = draftOf(q);
+    setSortNotice(null);
+    d.setDraft(draft);
+    d.setHeaderSort(null);
+    runDraft(draft);
+  };
   const fieldsRef = useRef<readonly string[]>([]);
   fieldsRef.current = useMemo(() => [...(d.fields ?? []), ...d.columns], [d.fields, d.columns]);
 
@@ -262,6 +275,11 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
         fields={() => fieldsRef.current}
         onNeedFields={d.loadFields}
         focusFilter={focusFilter}
+        history={
+          connectionId ? (
+            <QueryHistory workspaceId={workspaceId} connectionId={connectionId} object={object} onRecall={onRecall} />
+          ) : null
+        }
       />
       {d.error && (
         <ErrorBox

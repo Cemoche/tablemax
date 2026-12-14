@@ -9,6 +9,7 @@ pub mod import;
 pub mod manager;
 pub mod menu;
 pub mod migrate;
+pub mod mongo_queries;
 pub mod peer;
 pub mod private_fs;
 pub mod relay;
@@ -170,6 +171,9 @@ pub fn run() {
             commands::documents_cancel,
             commands::collection_info,
             commands::database_stats,
+            commands::mongo_queries_list,
+            commands::mongo_query_favorite,
+            commands::mongo_queries_clear,
             commands::table_info,
             commands::table_ddl,
             commands::changes_preview,

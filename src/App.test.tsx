@@ -179,6 +179,41 @@ test("a connect error is shown in the disconnected workspace", async () => {
   expect(reconnect()).toBeInTheDocument();
 });
 
+const fire = (target: EventTarget, ev: Event) => {
+  act(() => {
+    target.dispatchEvent(ev);
+  });
+  return ev.defaultPrevented;
+};
+const keyEvent = (init: KeyboardEventInit) => new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+const menuEvent = () => new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+
+test("browser_defaults_linux: WebKitGTK has no browser keys, nothing cancelled; its context menu (Reload) is", async () => {
+  render(<App />);
+  await screen.findByRole("tab", { name: "users" });
+  expect(fire(document.body, keyEvent({ key: "F5", code: "F5" }))).toBe(false);
+  expect(fire(tab("users"), menuEvent())).toBe(true);
+});
+
+test("browser_defaults_windows: WebView2's own keys are cancelled, the app's shortcuts on them still act", async () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByRole("tab", { name: "users" });
+  vi.mocked(ipc.workspaceOpen).mockResolvedValueOnce(info);
+  await user.click(tab("users"));
+  expect(await screen.findByText("table data in w1")).toBeInTheDocument();
+  expect(fire(document.body, keyEvent({ key: "F5", code: "F5" }))).toBe(true);
+  expect(fire(document.body, keyEvent({ key: "j", code: "KeyJ", ctrlKey: true }))).toBe(true);
+  expect(fire(document.body, keyEvent({ key: "c", code: "KeyC", ctrlKey: true }))).toBe(false);
+  expect(fire(tab("users"), menuEvent())).toBe(true);
+  // Ctrl+Shift+R is the app's Reconnect and WebView2's hard reload: the first acts, not the second.
+  vi.mocked(ipc.workspaceReconnect).mockResolvedValueOnce(info);
+  expect(fire(document.body, keyEvent({ key: "R", code: "KeyR", ctrlKey: true, shiftKey: true }))).toBe(true);
+  expect(ipc.workspaceReconnect).toHaveBeenCalledWith("w1");
+  expect(await screen.findByText("table data in w1")).toBeInTheDocument();
+});
+
 test("Ctrl+Shift+R reconnects a connected workspace in place, tabs kept (#123)", async () => {
   const user = userEvent.setup();
   render(<App />);

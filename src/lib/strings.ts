@@ -80,7 +80,6 @@ export const strings = {
     sshPasswordIgnored: "ssh password in the URL was ignored",
     mongoTlsConflict: (option: string) => `tls=false conflicts with ${option}`,
     mongoRefused: (names: string[]) => `MongoDB options not supported: ${names.join(", ")}`,
-    mongoOff: "MongoDB support is experimental and switched off: start TableMax with TABLEMAX_EXPERIMENTAL=mongodb",
     /** Redis URLs (redisUrl.ts, #297). None of these messages repeats a part of the URL. */
     redisDatabase: "The database of a Redis URL is its index: a whole number from 0, as in redis://host:6379/2",
     redisTlsConflict: "rediss:// means TLS: it cannot go with sslmode=disable (redis:// is the URL without TLS)",
@@ -389,6 +388,13 @@ export const strings = {
     noTabsHint: (shortcut: string) => `Pick a table in the sidebar or press ${shortcut} for a new query`,
     tabsLabel: "Open tabs",
     tabContentLabel: "Tab content",
+    /** A tab's content failed to render (TabErrorBoundary): the panel shown in its place. */
+    tabFailed: "This tab could not be shown.",
+    tabFailedHint: "The rest of TableMax still works. Close this tab, then open it again.",
+    tabFailedClose: "Close tab",
+    tabFailedUnknown: "Unknown error",
+    /** The console line logged with the error (not shown in the window). */
+    tabFailedLog: "TableMax: a tab's content failed to render",
     closeTab: (title: string) => `Close ${title}`,
     queryTitle: (n: number) => `Query ${n}`,
     tabList: "Search tabs",
@@ -1409,6 +1415,11 @@ export const strings = {
     editorKeysOwner: "the SQL editor",
     /** Who keeps Ctrl+C / X / V (#41), in `shortcutConflict` / `shortcutCollision`. */
     clipboardKeysOwner: "copy, cut and paste",
+    /**
+     * Who keeps the combination of an action Settings does not list (its feature is not in
+     * this build: `isActionListed`), in `shortcutConflict` / `shortcutCollision`.
+     */
+    reservedKeysOwner: "a feature of a later version",
     about: "About",
     version: "Version",
     versionUnknown: "…",
@@ -1637,6 +1648,49 @@ export const strings = {
     deleteConfirm: "Delete",
     saveFailed: (message: string) => `Could not save the query: ${message}`,
     actionFailed: (message: string) => `Saved queries: ${message}`,
+  },
+  /** Recent and favorite queries of a collection tab (MongoDB query bar, History button). */
+  queryHistory: {
+    button: "History",
+    buttonHint: "Recent and favorite queries of this collection",
+    label: "Query history",
+    favorites: "Favorites",
+    recent: "Recent",
+    loading: "Loading…",
+    loadFailed: "Could not load the query history",
+    empty: "No query run on this collection yet",
+    noRecent: "No recent query",
+    /** The summary of a query whose filter is empty. */
+    emptyFilter: "{}",
+    /** The other inputs of a query, in its one-line summary ("sort {a: 1}"). */
+    parts: {
+      project: "project",
+      sort: "sort",
+      collation: "collation",
+      hint: "hint",
+      skip: "skip",
+      limit: "limit",
+      maxTimeMs: "max time",
+    },
+    part: (label: string, text: string) => `${label} ${text}`,
+    partSeparator: " · ",
+    /** A summary cut for display (the whole query is recalled). */
+    cut: "…",
+    recallHint: "Put this query in the bar and run it",
+    saveFavorite: "Save as favorite",
+    /** The star's hint once the collection holds MAX_FAVORITES favorites. */
+    favoritesFull: "At most 100 favorites per collection: remove one first",
+    rename: "Rename favorite",
+    unfavorite: "Remove from favorites",
+    nameLabel: "Favorite name",
+    save: "Save",
+    cancel: "Cancel",
+    actionFailed: (message: string) => `Could not change the favorite: ${message}`,
+    clear: "Clear history",
+    clearHint: "Delete the recent queries of this collection; favorites stay",
+    clearQuestion: "Delete the recent queries of this collection? They may hold sensitive values. Favorites stay.",
+    clearConfirm: "Clear",
+    clearFailed: "Could not clear the history",
   },
   /** Context menu of a saved query or a history entry (the sidebar's Queries and History). */
   sqlMenu: {
