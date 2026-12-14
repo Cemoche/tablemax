@@ -34,6 +34,7 @@ on:
       - src-tauri/tauri.conf.json
       - src-tauri/tauri.*.conf.json
       - src-tauri/Cargo.toml
+      - src-tauri/Cargo.lock
   workflow_dispatch:
 
 # Adding a label other than ci:macos starts a run whose jobs are all skipped: it has its own
