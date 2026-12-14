@@ -8,7 +8,7 @@ name: Release
 # so, with the SmartScreen steps and how to check the download against SHA256SUMS.
 # macOS app (universal arm64 + x86_64, macOS 13.3+, in a DMG, signed ad hoc: no Apple
 # account, so not notarised): jobs build-macos and smoke-macos. NOT published yet: publish
-# neither needs nor downloads them (plan distribution-01, Task 10; blocked by #526).
+# neither needs nor downloads them (plan distribution-01, Task 10: #194).
 # - tag v<version> (e.g. v0.2.0, v0.2.0-beta.1): build, test, publish a GitHub Release with
 #   the Linux packages, the Windows installer and SHA256SUMS; its text is the install and
 #   checksum notes followed by docs/release-notes/<version>.md (scripts/release-notes.sh),
@@ -319,7 +319,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10
       - uses: actions/setup-node@v7
@@ -327,10 +327,10 @@ jobs:
           node-version: 22
           check-latest: true
           cache: pnpm
-      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0 (branch)
         with:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
           # One cache for both targets of the universal build (target/aarch64-apple-darwin
