@@ -1442,11 +1442,6 @@ export const strings = {
       loading: "Reading the indexes again; wait for it to end",
       locked: "A commit is running or being confirmed; wait for it to end",
       /** Problems under the Name field (names are shown cut and inert). */
-      nameEmpty: "Give the index a name: the database does not choose one",
-      nameHidden: "The name has a control or invisible character",
-      nameEdges: "The name starts or ends with a space",
-      nameTooLongBytes: (n: number) => `The name is longer than ${n} bytes`,
-      nameTooLongChars: (n: number) => `The name is longer than ${n} characters`,
       nameTaken: (name: string) => `An index of this table is already named ${name}`,
       nameDropped: (name: string) => `The index ${name} is being dropped: commit that first, then reuse its name`,
       nameAddedTwice: (name: string) => `Another new index is already named ${name}`,

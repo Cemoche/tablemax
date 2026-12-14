@@ -6,7 +6,7 @@ import { strings } from "../../lib/strings";
 import { tipIfCut } from "../../lib/tooltip";
 import type { TableInfo } from "../../lib/types";
 import { col, tableInfo } from "../../test/tableInfo";
-import { IndexView, formatColumnList, parseColumnList, sameName } from "./IndexView";
+import { IndexView, formatColumnList, parseColumnList } from "./IndexView";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { patchColumn, toggleDropColumn, toggleDropIndex } from "./draft";
@@ -100,6 +100,7 @@ test("a load error shows its message; a stale answer never replaces a newer one"
 
 // ---- structure editing (Task 15) ----
 const e = strings.structureEdit.indexes;
+const pr = strings.structureEdit.columns.problems;
 const pending = () => usePendingChanges.getState();
 const ops = () => pending().structureList("t1").map((x) => x.op);
 
@@ -145,14 +146,6 @@ test("column list: commas, trimmed spaces, quoted names, and what is refused", (
   expect(parseColumnList('a"b').error).toBe("strayQuote");
   const names = ["a", "b,c", 'q"q', " x", "y ", "plain name"];
   expect(parseColumnList(formatColumnList(names))).toEqual({ names, error: null });
-});
-
-test("names compare as the engine does", () => {
-  expect(sameName("postgres", "AbC", "abc")).toBe(false);
-  expect(sameName("clickHouse", "AbC", "abc")).toBe(false);
-  expect(sameName("mySql", "AbC", "abc")).toBe(true);
-  expect(sameName("sqlite", "AbC", "abc")).toBe(true);
-  expect(sameName("sqlite", "AbÉ", "abé")).toBe(false);
 });
 
 test("add_index_with_columns_and_unique: typed fields go into the draft only", async () => {
@@ -242,7 +235,7 @@ test("index names: empty, taken, being dropped, added twice, NUL", async () => {
   await withAdded();
   const { addIndex, updateAddedIndex } = await import("./draft");
   const name = await screen.findByLabelText(e.nameField(1));
-  expect(screen.getByText(e.nameEmpty)).toBeInTheDocument();
+  expect(screen.getByText(pr.nameEmpty)).toBeInTheDocument();
   await userEvent.type(name, "orders_open_idx");
   expect(screen.getByText(e.nameTaken("orders_open_idx"))).toBeInTheDocument();
   edit((d) => toggleDropIndex(d, "orders_open_idx"));
@@ -254,7 +247,7 @@ test("index names: empty, taken, being dropped, added twice, NUL", async () => {
   });
   expect(screen.getByText(e.nameAddedTwice("dup"))).toBeInTheDocument();
   edit((d) => updateAddedIndex(d, d.addedIndexes[0].tempId, { name: "a\u0000b" }, "orders"));
-  expect(screen.getByText(e.nameHidden)).toBeInTheDocument();
+  expect(screen.getByText(pr.nameNul)).toBeInTheDocument();
 });
 
 test("drop_and_restore_an_index: badge, strike, same button keeps the focus", async () => {
@@ -406,7 +399,7 @@ test("a system table stays read-only", async () => {
 test("a name over the engine's limit is flagged", async () => {
   await withAdded();
   await userEvent.type(await screen.findByLabelText(e.nameField(1)), "x".repeat(64));
-  expect(screen.getByText(e.nameTooLongBytes(63))).toBeInTheDocument();
+  expect(screen.getByText(pr.nameTooLongBytes(63))).toBeInTheDocument();
 });
 
 test("a refused change is tied to its control", async () => {
@@ -486,6 +479,9 @@ test.each(["postgres", "mySql", "sqlite"] as const)("capability off: the %s Inde
     indexes: [
       { name: "ix\\dup", columns: ["a,b", " c", 'q"q'], unique: true, primary: false, definition: "CREATE INDEX ix ON t USING btree (b) WHERE (b ~ '\\d+'::text)" },
       info.indexes[0],
+      { name: "ix_long", columns: ["a"], unique: false, primary: false, definition: `CREATE INDEX ix_long ON t USING ${"gist_".repeat(12)} (a)` },
+      { name: "ix_expr", columns: [], unique: false, primary: false, definition: "CREATE INDEX ix_expr ON t USING btree (lower(name), (a + b))" },
+      { name: "ix_nodef", columns: ["a"], unique: false, primary: false, definition: null },
     ],
   };
   vi.mocked(ipc.tableInfo).mockResolvedValue(odd);
@@ -496,6 +492,28 @@ test.each(["postgres", "mySql", "sqlite"] as const)("capability off: the %s Inde
   const b = render(<Reference info={odd} />);
   expect(actual).toBe(b.container.innerHTML);
   expect(actual).toContain("\\d+");
+});
+
+test.each(["postgres", "mySql", "sqlite"] as const)("capability off: the %s Index view with no index is the markup it was", async (dialect) => {
+  setup(false, dialect);
+  const empty: TableInfo = { ...info, indexes: [] };
+  vi.mocked(ipc.tableInfo).mockResolvedValue(empty);
+  const a = render(<IndexView workspaceId="w1" tabId="t1" object={object} />);
+  await a.findByText(s.noIndexes);
+  const actual = a.container.innerHTML;
+  a.unmount();
+  expect(actual).toBe(render(
+      <div className="flex h-full flex-col bg-bg text-fg">
+        <div className="flex items-center justify-end border-b border-border px-2 py-1">
+          <button type="button" aria-busy={false} className="rounded-sm border border-border px-2 py-1 outline-none focus-visible:focus-ring">
+            {s.refresh}
+          </button>
+        </div>
+        <div className="min-h-0 flex-1 overflow-auto">
+          <p className="p-3 text-muted">{s.noIndexes}</p>
+        </div>
+      </div>,
+    ).container.innerHTML);
 });
 
 test("a ClickHouse skip index shows its type as text, cut with a tooltip, never as markup", async () => {

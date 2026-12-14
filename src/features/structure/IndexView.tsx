@@ -14,6 +14,7 @@ import {
   type StructureDraft,
   columnNamesAfter,
   removeAddedIndex,
+  sameName,
   toggleDropIndex,
   updateAddedIndex,
 } from "./draft";
@@ -23,7 +24,8 @@ import { ContextMenu, type MenuAnchor, keyboardMenuAnchor, restoreFocusOnClose }
 import { indexDetails } from "./indexDetails";
 import { visibleText } from "../keys/keyLabel";
 import { shownMessage, shownName } from "./shownText";
-import { Empty, badge, td, th } from "./tableStyles";
+import { isSystemTable, nameProblem } from "./columnChecks";
+import { Empty, badge, pendingDelete, pendingInsert, td, th } from "./tableStyles";
 
 const s = strings.structure;
 const t = strings.structureEdit.indexes;
@@ -102,64 +104,11 @@ export function formatColumnList(names: readonly string[]): string {
 // What is wrong with an added index (names as the dialect compares them).
 // ---------------------------------------------------------------------------------------
 
-/**
- * Two names are the same for the engine (the backend's `same_name`, as the Structure view's
- * `sameColumnName`): exact on PostgreSQL and ClickHouse (every name is quoted), case-insensitive
- * on MySQL / MariaDB, ASCII case-insensitive on SQLite. Copied from the Structure view's rule
- * (PR #557) until that one is on `main`: switch to the shared one then.
- */
-export function sameName(dialect: Dialect, a: string, b: string): boolean {
-  if (a === b) return true;
-  switch (dialect) {
-    case "postgres":
-    case "clickHouse":
-      return false;
-    case "mySql":
-    case "sqlServer":
-      return a.toLowerCase() === b.toLowerCase();
-    case "sqlite": {
-      const fold = (x: string) => x.replace(/[A-Z]/g, (c) => c.toLowerCase());
-      return fold(a) === fold(b);
-    }
-  }
-}
-
-/** Control (NUL included), format, line and paragraph separator characters: the backend's `is_control_or_format`. */
-const HIDDEN_IN_NAME = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
-const encoder = new TextEncoder();
-const charCount = (x: string) => Array.from(x).length;
-
-/** The engines' name limits (`ddl::validate`): 63 bytes on PostgreSQL, 64 characters on MySQL, 255 on SQLite. */
-function lengthProblem(dialect: Dialect, name: string): string | null {
-  if (dialect === "postgres" && encoder.encode(name).length > 63) return t.nameTooLongBytes(63);
-  if (dialect === "mySql" && charCount(name) > 64) return t.nameTooLongChars(64);
-  if (dialect === "sqlite" && charCount(name) > 255) return t.nameTooLongChars(255);
-  return null;
-}
-
-const SYSTEM_SCHEMAS: Record<Dialect, readonly string[]> = {
-  postgres: ["pg_catalog", "information_schema"],
-  mySql: ["mysql", "information_schema", "performance_schema", "sys"],
-  sqlite: [],
-  sqlServer: ["sys", "information_schema"],
-  clickHouse: ["system", "information_schema"],
-};
-
-/** A table of the engine itself (catalogs, `sqlite_…` tables), never altered from here (as the Structure view). */
-function isSystemTable(dialect: Dialect, object: ObjectRef): boolean {
-  const schema = object.schema?.toLowerCase() ?? null;
-  if (schema !== null && SYSTEM_SCHEMAS[dialect].includes(schema)) return true;
-  if (dialect === "postgres" && schema?.startsWith("pg_toast")) return true;
-  return dialect === "sqlite" && object.name.toLowerCase().startsWith("sqlite_");
-}
-
-function nameProblem(info: TableInfo, draft: StructureDraft, dialect: Dialect, added: AddedIndex): string | null {
+/** What is wrong with an added index's name: the shared name rules, then the ones of an index. */
+function indexNameProblem(info: TableInfo, draft: StructureDraft, dialect: Dialect, added: AddedIndex): string | null {
   const name = added.index.name;
-  if (name.trim() === "") return t.nameEmpty;
-  if (HIDDEN_IN_NAME.test(name)) return t.nameHidden;
-  if (name.trim() !== name) return t.nameEdges;
-  const long = lengthProblem(dialect, name);
-  if (long) return long;
+  const own = nameProblem(dialect, name);
+  if (own) return own;
   const existing = info.indexes.find((x) => sameName(dialect, x.name, name));
   if (existing) {
     // The generators run the drops first, but the backend still refuses a reused name.
@@ -210,10 +159,6 @@ const input =
 const rowButton =
   "shrink-0 rounded-sm border border-border px-2 py-0.5 hover:bg-surface-2 outline-none focus-visible:focus-ring-inset aria-disabled:opacity-40 aria-disabled:hover:bg-transparent";
 const pendingBadge = "rounded-sm border border-border px-1 font-mono text-xs font-semibold";
-// The grid's change fills: only --text (or a dropped line's --deleted-text) is drawn on them
-// (the pairs tokens.test.ts checks); a problem is told with an icon and words, never a text colour.
-const pendingInsert = "bg-pending-insert text-fg";
-const pendingDelete = "bg-pending-delete text-deleted-text";
 
 function Problem({ id, message }: { id?: string; message: string }) {
   return (
@@ -450,7 +395,7 @@ export function IndexView({
                   key={row.id}
                   row={row}
                   hintId={hintId}
-                  nameError={nameProblem(info, draft, dialect, row.added)}
+                  nameError={indexNameProblem(info, draft, dialect, row.added)}
                   columnErrors={columnProblems(info, draft, dialect, row.added)}
                   typed={typed[row.added.tempId]}
                   refused={errors?.[`addIndex:${row.added.tempId}`]}
