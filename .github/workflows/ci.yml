@@ -183,33 +183,42 @@ jobs:
           tar -xzf "$dir/$tarball" -C "$dir" gitleaks
           "$dir/gitleaks" git --config .gitleaks.toml --log-opts="$RANGE" \
             --redact --no-banner --verbose .
-      # A NEW security advisory in the dependencies fails the pull request that brings it. Rust:
-      # cargo-deny against the RustSec database (the advisories we cannot fix are listed with
-      # a reason and a date in deny.toml). The release tarball is pinned by version and SHA-256
-      # (from the release's published checksum), like gitleaks above: a moved download fails
-      # here. The rest of the job needs no Rust toolchain beyond the cargo of the runner image.
-      # Needs no token.
-      - name: Rust advisories (cargo-deny, RustSec)
+      # A NEW security advisory in the dependencies. The advisory databases float: an advisory
+      # published tomorrow must not turn every open pull request red, so the check FAILS only
+      # when the pull request changes the dependency files (it may have brought the advisory),
+      # and on a push to main. Any other pull request gets ::warning annotations and passes.
+      # The daily advisories.yml run on main catches the rest. scripts/check-advisories.sh holds
+      # the pinned cargo-deny (version + SHA-256, like gitleaks above), no token, no third-party
+      # action beyond the pnpm/action-setup the other jobs use. Ignored advisories, each with a
+      # reason and a date: deny.toml (Rust) and package.json pnpm.auditConfig (npm; the two
+      # minimatch ids, 2026-12-14: reachable only through @linaria/utils, linaria's build
+      # plugin, which our build never runs, and not in the built frontend).
+      - name: Advisory check mode (hard on dependency changes)
+        id: advisory-mode
         env:
-          CARGO_DENY_VERSION: 0.22.3
-          CARGO_DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          dir="$(mktemp -d)"
-          tarball="cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz"
-          curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 --proto '=https' --proto-redir '=https' \
-            -o "$dir/$tarball" "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/$tarball" \
-            || { echo "::error::cargo-deny download failed (network?): rerun the job"; exit 1; }
-          echo "$CARGO_DENY_SHA256  $dir/$tarball" | sha256sum --check --strict -
-          tar -xzf "$dir/$tarball" -C "$dir" --strip-components=1 "cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny"
-          "$dir/cargo-deny" --manifest-path src-tauri/Cargo.toml check advisories
-      # npm: pnpm audit on the production dependencies (the lockfile alone, nothing is
-      # installed). The two minimatch advisories are ignored in package.json (pnpm.auditConfig),
-      # accepted 2026-12-14: minimatch 9 is only called by @linaria/utils at build time, from
-      # @glideapps/glide-data-grid, and is not in the built frontend (dist/ holds none of it);
-      # the fix is minimatch 11, which linaria 4 is not made for. Drop both ids when
-      # glide-data-grid moves to a linaria that depends on a fixed minimatch.
+          mode=enforce
+          if [[ "$EVENT" == pull_request ]]; then
+            files="$(git diff --name-only "$BASE_SHA...$HEAD_SHA")"
+            if ! grep -qxE 'src-tauri/Cargo\.lock|src-tauri/Cargo\.toml|pnpm-lock\.yaml|package\.json|deny\.toml|scripts/check-advisories\.sh' <<<"$files"; then
+              mode=warn
+            fi
+          fi
+          echo "advisory check: $mode"
+          echo "mode=$mode" >>"$GITHUB_OUTPUT"
+      - name: Rust advisories (cargo-deny, RustSec)
+        timeout-minutes: 3
+        env:
+          MODE: ${{ steps.advisory-mode.outputs.mode }}
+        run: bash scripts/check-advisories.sh rust
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10
       - name: npm advisories (pnpm audit --prod)
-        run: pnpm audit --prod
+        timeout-minutes: 3
+        env:
+          MODE: ${{ steps.advisory-mode.outputs.mode }}
+        run: bash scripts/check-advisories.sh npm

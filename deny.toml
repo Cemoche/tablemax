@@ -12,17 +12,16 @@
 yanked = "warn"
 unsound = "all"
 ignore = [
-    # 2026-12-14. libsqlite3-sys 0.38.2 bundles SQLite 3.53.2; the fix (SQLite 3.54) is in
-    # libsqlite3-sys 0.39 = rusqlite 0.41, a major bump of the SQLite driver (own issue).
-    # Exposure: a hostile `-wal` file with a different page size next to a database file the
-    # user opens; TableMax opens SQLite files the user picks, so this stays on the list of
-    # things to fix, not to forget.
-    { id = "RUSTSEC-2026-0459", reason = "fixed only by rusqlite 0.41 (libsqlite3-sys 0.39), a driver upgrade tracked on its own" },
-    # 2026-12-14. curve25519-dalek 4.1.3 (through mysql_common):
-    # the 4.x line has no fixed release (fix is 5.1.0, which the lock now uses for the
-    # russh path). The bug is in the AVX-512 backend, selected only by a build with
-    # `--cfg curve25519_dalek_backend="avx512"`; TableMax builds use the default backend.
-    { id = "RUSTSEC-2026-0620", reason = "4.x has no fix; the AVX-512 backend is not enabled in our builds" },
+    # 2026-12-14. libsqlite3-sys 0.38.2 bundles SQLite 3.53.2. It applies to us (the app opens
+    # SQLite files the user picks); fixed by the rusqlite 0.41 upgrade (libsqlite3-sys 0.39,
+    # SQLite 3.54) tracked in issue #611: remove this entry in that PR.
+    { id = "RUSTSEC-2026-0459", reason = "applies (user-opened SQLite files); fixed by the rusqlite 0.41 upgrade tracked in issue #611, remove this entry in that PR" },
+    # 2026-12-14. curve25519-dalek 4.1.3 (through mysql_common) has no fixed 4.x release (the
+    # fix is 5.1.0, which the lock uses on the russh path). On 4.1.3 the AVX-512 backend is
+    # selected only by a nightly compiler and our builds use stable; and the MariaDB ed25519
+    # login only signs (basepoint multiplication), it never multiplies a point chosen by the
+    # server. Unreachable either way.
+    { id = "RUSTSEC-2026-0620", reason = "4.1.3: the AVX-512 backend needs a nightly compiler (ours is stable) and the MariaDB ed25519 login only multiplies the basepoint, never a server-chosen point" },
     # 2026-12-14. glib 0.18.5 (GitHub alert 7), Linux only: pulled by GTK 3 and WebKitGTK
     # through Tauri 2.12 (tao, wry, tauri-runtime-wry all pin gtk 0.18); the fix is glib 0.20,
     # another gtk-rs generation that Tauri does not use yet. Nothing in the tree, ours
