@@ -29,7 +29,8 @@
 //!      functions);
 //!    - calls a scalar function listed in [`side_effects`] (`file`, `hasColumnInTable`,
 //!      `catboostEvaluate`, `generateSerialID`), directly or through `APPLY f` /
-//!      `APPLY(f)` (25.8 calls `f` on every column there).
+//!      `APPLY(f)` (25.8 calls `f` on every column there);
+//!    - calls a query parameter (`{f:Identifier}(…)`: the name comes with the request).
 //!
 //! Everything else is a `Write`: `USE`, `SET`, `KILL`, `SYSTEM`, `OPTIMIZE`, `CHECK`,
 //! `WATCH`, every DDL and DCL statement, `EXPLAIN` of anything but a query (also
@@ -51,10 +52,22 @@
 //! - heredocs as strings (25.8), and `$` as punctuation (their content is then code).
 //!
 //! Read the same way by every reading, as 25.8 does: `'…'`, `` `…` `` and `"…"` take
-//! backslash escapes and doubled quotes; `--` needs no space and ends at a line feed
-//! only; `#` starts a comment only before a space or `!`; `{name:Type}` is one query
+//! backslash escapes and doubled quotes; `--` and `//` need no space and end at a line
+//! feed only; `#` starts a comment only before a space or `!`; `{name:Type}` is one query
 //! parameter whose type may hold strings and parentheses (a `}` in a string does not end
 //! it), and is only a parameter outside quotes (`` `{p1:String}` `` is a name).
+//!
+//! # The invariant of the lexer
+//!
+//! For every text, [`lex`] under the first reading either reads exactly what the server
+//! reads (code, comments, strings and quoted names at the same bytes, the same words),
+//! or stops (the text is then a `Write`), or the server refuses the text (a lexical
+//! error: nothing of it runs). The tests hold a port of the server's own lexer
+//! (`clickhouse/server_lexer.rs`, from ClickHouse's `src/Parsers/Lexer.cpp`, branch
+//! 25.8) and check the invariant on generated texts
+//! (`clickhouse_lexer_agrees_with_the_servers`) and on the corpus shared with the
+//! frontend (`tests/fixtures/clickhouse-lexer-cases.json`).
+//! A token class the server has and this reader does not is a stop, never a guess.
 //!
 //! # Where this reader is stricter than the server (on purpose)
 //!
@@ -63,11 +76,12 @@
 //! - a character that is not ASCII outside a string, a quoted name or a comment. 25.8
 //!   reads U+00A0 as a space, `‘…’` as a string and `“…”` as a name, and refuses `é`;
 //! - a control character other than tab, LF, CR, VT and FF outside strings and
-//!   comments, a CR not followed by LF inside a `--` or `#` comment (25.8: the comment
-//!   goes on; a reader that ends it there sees code), a NUL anywhere;
-//! - a number glued to a letter or `_` (`1into`, `1e5x`: 25.8 reads one name);
+//!   comments, a CR not followed by LF inside a `--`, `//` or `#` comment (25.8: the
+//!   comment goes on; a reader that ends it there sees code), a NUL anywhere;
+//! - a number glued to a letter or `_` (`1into`, `1e5x`: 25.8 reads one name), an
+//!   exponent without digits (`1e--5`: 25.8 reads the number `1e-`, then `-5`);
 //! - a heredoc that is not closed (25.8: a name, `SELECT 1 AS $a$` works), `\` outside
-//!   a string, `#` that is not a comment;
+//!   a string (also the `\G` delimiter), `#` that is not a comment;
 //! - a `SETTINGS` clause that names a quoted or compound setting.
 //!
 //! # Table functions
@@ -136,6 +150,9 @@
 use super::StatementClass;
 use super::side_effects;
 use crate::driver::Dialect;
+
+#[cfg(test)]
+mod server_lexer;
 
 /// Where a statement's output format comes from (see [`clickhouse_output`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -519,7 +536,7 @@ fn skip_quoted(b: &[u8], mut i: usize, quote: u8, work: &mut u64) -> Option<usiz
     None
 }
 
-/// Index just past a `--` or `#` comment whose content starts at `i` (to a line feed);
+/// Index just past a `--`, `//` or `#` comment whose content starts at `i` (to a line feed);
 /// `None` for a CR that no LF follows (see the module docs).
 fn skip_line_comment(b: &[u8], mut i: usize, work: &mut u64) -> Option<usize> {
     while i < b.len() && b[i] != b'\n' {
@@ -558,32 +575,68 @@ fn skip_block_comment(b: &[u8], i: usize, nested: bool, work: &mut u64) -> Optio
     None
 }
 
-/// Index just past a number starting at `i` (a digit), or `None` when a letter or `_`
-/// is glued to it.
-fn skip_number(b: &[u8], mut i: usize, work: &mut u64) -> Option<usize> {
-    let digits = |b: &[u8], mut i: usize, ok: fn(u8) -> bool, work: &mut u64| {
-        while i < b.len() && (ok(b[i]) || b[i] == b'_') {
+/// Index just past a number starting at `i`, read as 25.8's lexer reads it: a digit, or
+/// the `.` of `.5` (see [`lex`]); `after_dot`: the token before is a `.` (`t.1.1`: 25.8
+/// reads integers only there). `None` where 25.8 reads something this reader does not
+/// follow: a letter or `_` glued to the number (25.8: one name, two tokens or an error),
+/// an exponent without digits (`1e--5`: the number `1e-`), a hex or binary number with
+/// a fraction (`0x1.8p1`).
+fn skip_number(b: &[u8], mut i: usize, after_dot: bool, work: &mut u64) -> Option<usize> {
+    let n = b.len();
+    let digit = |c: u8, hex: bool| {
+        if hex {
+            c.is_ascii_hexdigit()
+        } else {
+            c.is_ascii_digit()
+        }
+    };
+    // A block of digits; `_` only between two digits (25.8's `isNumberSeparator`).
+    let block = |mut i: usize, hex: bool, work: &mut u64| {
+        let mut start = true;
+        while i < n
+            && (digit(b[i], hex)
+                || (b[i] == b'_' && !start && b.get(i + 1).is_some_and(|&c| digit(c, hex))))
+        {
             *work += 1;
             i += 1;
+            start = false;
         }
         i
     };
+    let exponent = |i: usize, work: &mut u64| {
+        if !matches!(b.get(i), Some(b'e' | b'E')) {
+            return Some(i);
+        }
+        let sign = usize::from(matches!(b.get(i + 1), Some(b'+' | b'-')));
+        b.get(i + 1 + sign)
+            .is_some_and(u8::is_ascii_digit)
+            .then(|| block(i + 1 + sign, false, work))
+    };
     let prefix = b.get(i + 1).map(u8::to_ascii_lowercase);
-    if b[i] == b'0' && prefix == Some(b'x') && b.get(i + 2).is_some_and(u8::is_ascii_hexdigit) {
-        i = digits(b, i + 2, |c| c.is_ascii_hexdigit(), work);
-    } else if b[i] == b'0' && prefix == Some(b'b') && matches!(b.get(i + 2), Some(b'0' | b'1')) {
-        i = digits(b, i + 2, |c| c == b'0' || c == b'1', work);
-    } else {
-        i = digits(b, i, |c| c.is_ascii_digit(), work);
+    if b[i] == b'.' {
+        i = exponent(block(i + 1, false, work), work)?;
+    } else if after_dot {
+        i = block(i, false, work);
+    } else if b[i] == b'0'
+        && prefix == Some(b'x')
+        && b.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+    {
+        i = block(i + 2, true, work);
         if b.get(i) == Some(&b'.') {
-            i = digits(b, i + 1, |c| c.is_ascii_digit(), work);
+            return None;
         }
-        if matches!(b.get(i), Some(b'e' | b'E')) {
-            let sign = usize::from(matches!(b.get(i + 1), Some(b'+' | b'-')));
-            if b.get(i + 1 + sign).is_some_and(u8::is_ascii_digit) {
-                i = digits(b, i + 1 + sign, |c| c.is_ascii_digit(), work);
-            }
+    } else if b[i] == b'0' && prefix == Some(b'b') && matches!(b.get(i + 2), Some(b'0' | b'1')) {
+        // 25.8 takes decimal digits after `0b`.
+        i = block(i + 2, false, work);
+        if b.get(i) == Some(&b'.') {
+            return None;
         }
+    } else {
+        i = block(i, false, work);
+        if b.get(i) == Some(&b'.') {
+            i = block(i + 1, false, work);
+        }
+        i = exponent(i, work)?;
     }
     if b.get(i).copied().is_some_and(is_word_byte) {
         return None;
@@ -616,7 +669,8 @@ fn lex(text: &str, reading: Reading, work: &mut u64) -> Lexed {
                 i += 1;
                 continue;
             }
-            b'-' if next == Some(b'-') => {
+            // `--` and `//` (25.8's lexer: `case '/'`) run to the end of the line.
+            b'-' | b'/' if next == Some(c) => {
                 match skip_line_comment(b, i + 2, work) {
                     Some(end) => i = end,
                     None => stop!(),
@@ -696,7 +750,29 @@ fn lex(text: &str, reading: Reading, work: &mut u64) -> Lexed {
                 Kind::Word(text[start..i].to_string())
             }
             c if c.is_ascii_digit() => {
-                let Some(end) = skip_number(b, i, work) else {
+                let after_dot = toks.last().map(|t: &Tok| &t.kind) == Some(&Kind::Punct(b'.'));
+                let Some(end) = skip_number(b, i, after_dot, work) else {
+                    stop!()
+                };
+                i = end;
+                Kind::Num
+            }
+            // 25.8: a `.` is a dot after an operand or before anything but a digit, and
+            // starts a number (`.5`, `(.5)`, a text's first byte) otherwise.
+            b'.' if i == 0
+                || (next.is_some_and(|c| c.is_ascii_digit())
+                    && !matches!(
+                        toks.last().map(|t: &Tok| &t.kind),
+                        Some(
+                            Kind::Word(_)
+                                | Kind::Name(_)
+                                | Kind::Num
+                                | Kind::Close
+                                | Kind::Punct(b']')
+                        )
+                    )) =>
+            {
+                let Some(end) = skip_number(b, i, false, work) else {
                     stop!()
                 };
                 i = end;
@@ -1003,6 +1079,10 @@ fn is_read(toks: &[Tok], work: &mut u64) -> bool {
                 if call && !call_is_allowed(body, i, frame) {
                     return false;
                 }
+                // `{f:Identifier}(…)`: a function whose name only the server knows.
+                if i > 0 && body[i - 1].kind == Kind::Param {
+                    return false;
+                }
                 if stack.len() > MAX_DEPTH {
                     return false;
                 }
@@ -1167,6 +1247,12 @@ mod tests {
                 "SELECT 1 #! comment with ; DROP TABLE t",
                 "SELECT 1 --; DROP TABLE t",
                 "SELECT 1 --x\r\n",
+                "SELECT 1 // comment with ; DROP TABLE t",
+                "SELECT 1 // it's\n, 2",
+                "SELECT 1 //x\r\n",
+                "SELECT 1 /* // */ , 2",
+                "SELECT 1 // /* \n, 2",
+                "SELECT '//' FROM t",
                 "SELECT 1 /* ; DROP TABLE t */",
                 "SELECT /* /* nested */ */ 1",
                 "SELECT $x$hello$x$",
@@ -1201,6 +1287,21 @@ mod tests {
                 "SELECT 1 #",
                 "SELECT 1 --x\r; DROP TABLE t",
                 "SELECT 1 # x\rINSERT INTO t VALUES (1)",
+                "SELECT 1 // x\r; DROP TABLE t",
+                // A quote in a `//` comment opens no string (#356, second pass).
+                "SELECT 1 // it's\nFROM url('http://169.254.169.254/', 'CSV', 'a String') -- '",
+                "SELECT 1 // '\n, file('a') -- '",
+                "SELECT 1 // `\nINTO OUTFILE 'f' -- `",
+                "SELECT 1 // $$\n; DROP TABLE t -- $$",
+                "SELECT 1 // /*\n; DROP TABLE t -- */",
+                "SELECT 1 // x\n; DROP TABLE t",
+                "SELECT 1 \u{2215}\u{2215} x",
+                "SELECT 1 \\G",
+                "SELECT 1e--5",
+                "SELECT 1e-- '\n, file('a') -- '",
+                "SELECT 1 \u{2212}\u{2212} '\n, file('a') -- '",
+                "SELECT \u{feff}1",
+                "SELECT x'4' '",
                 "SELECT 1\u{a0}FROM t",
                 "SELECT \u{2018}x\u{2019}",
                 "SELECT \u{201c}x\u{201d}",
@@ -1237,6 +1338,8 @@ mod tests {
             ("SELECT 1 -- note", Append { at: 8 }),
             ("SELECT 1 /* note */", Append { at: 8 }),
             ("SELECT 1 # note", Append { at: 8 }),
+            ("SELECT 1 // note", Append { at: 8 }),
+            ("SELECT 1 // FORMAT JSON", Append { at: 8 }),
             ("SELECT 1 FORMAT JSON", Own),
             ("SELECT 1 format JSON;", Own),
             ("SELECT 1 FORMAT `JSON`", Own),
@@ -1686,6 +1789,7 @@ mod tests {
             "\"",
             "`",
             "--",
+            "//",
             "#",
             "# ",
             "#!",
@@ -1752,12 +1856,366 @@ mod tests {
                     "\nSETTINGS readonly = 0",
                     "\n, file('a')",
                     "\nPARALLEL WITH DROP TABLE t",
+                    "// '\n, file('a') -- '",
+                    "-- '\n, file('a') -- '",
+                    "# '\n, file('a') -- '",
                 ] {
                     let longer = format!("{sql}{tail}");
                     assert_eq!(classify(&longer), Write, "{longer:?}");
                 }
             }
         }
+    }
+
+    /// What one byte of a text is, for a lexer.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Class {
+        /// Whitespace or a comment.
+        Ignored,
+        Code,
+        Str,
+        Name,
+    }
+
+    /// How a lexer reads a text: the class of each byte, and the byte range of each word.
+    type View = (Vec<Class>, Vec<(usize, usize)>);
+
+    /// The server's view (the port of its lexer, [`server_lexer`]); `None` when it
+    /// refuses the text (a lexical error: nothing of it runs).
+    fn server_view(sql: &str) -> Option<View> {
+        use server_lexer::T;
+        let b = sql.as_bytes();
+        let mut classes = vec![Class::Ignored; b.len()];
+        let mut words = Vec::new();
+        for t in server_lexer::tokens(b).ok()? {
+            let class = match t.kind {
+                T::Whitespace | T::Comment => Class::Ignored,
+                T::StringLiteral | T::HereDoc => Class::Str,
+                T::QuotedIdentifier => Class::Name,
+                _ => Class::Code,
+            };
+            classes[t.start..t.end].fill(class);
+            match t.kind {
+                // `x'41'`, `b'01'`: this reader reads a word, then the same string.
+                T::StringLiteral if matches!(b[t.start], b'x' | b'X' | b'b' | b'B') => {
+                    classes[t.start] = Class::Code;
+                    words.push((t.start, t.start + 1));
+                }
+                // A word that starts with a digit (`t.1e5`) is a number for this reader:
+                // never a keyword or a function name either way.
+                T::BareWord if !b[t.start].is_ascii_digit() => words.push((t.start, t.end)),
+                _ => {}
+            }
+        }
+        Some((classes, words))
+    }
+
+    /// This reader's view under the server's reading; `None` when it stops (the text is
+    /// then a write and gets no `FORMAT`).
+    fn reader_view(sql: &str) -> Option<View> {
+        let lexed = lex(sql, READINGS[0], &mut 0);
+        if !lexed.complete {
+            return None;
+        }
+        let mut classes = vec![Class::Ignored; sql.len()];
+        let mut words = Vec::new();
+        for t in &lexed.toks {
+            let class = match t.kind {
+                Kind::Str => Class::Str,
+                Kind::Name(_) => Class::Name,
+                _ => Class::Code,
+            };
+            classes[t.start..t.end].fill(class);
+            if matches!(t.kind, Kind::Word(_)) {
+                words.push((t.start, t.end));
+            }
+        }
+        Some((classes, words))
+    }
+
+    /// The invariant of the lexer: for every text, either it reads exactly what the server
+    /// reads (code, comments, strings and quoted names at the same bytes, the same words),
+    /// or it stops (a write), or the server refuses the text.
+    fn agrees_with_the_server(sql: &str) -> Result<(), String> {
+        let (Some(reader), Some(server)) = (reader_view(sql), server_view(sql)) else {
+            return Ok(());
+        };
+        if reader == server {
+            return Ok(());
+        }
+        let at = (0..sql.len())
+            .find(|&i| reader.0.get(i) != server.0.get(i))
+            .unwrap_or(0);
+        Err(format!(
+            "{sql:?}: this reader and the server differ (from byte {at}: reader {:?}, \
+             server {:?}; words reader {:?}, server {:?})",
+            reader.0.get(at),
+            server.0.get(at),
+            reader.1,
+            server.1
+        ))
+    }
+
+    /// Pieces that open, close or look like every token class of the server's lexer.
+    const LEXER_ATOMS: &[&str] = &[
+        "SELECT ", "FROM ", "t", "x", "X", "b", "B", "e", "p", "_", "a$b", "1", "0", "0x", "0b",
+        "1e", "1e-", "1.", ".", ",", ";", "(", ")", "[", "]", "{", "}", ":", "'", "\"", "`", "\\",
+        "\\'", "''", "/", "*", "//", "/*", "*/", "-", "--", "->", ">", "<", "=", "!", "+", "#",
+        "# ", "#!", "$", "$$", "$a$", "$A$", "$a", " ", "\t", "\n", "\r", "\r\n", "\x0b", "\x0c",
+        "\u{a0}", "\u{2018}", "\u{2019}", "\u{201c}", "\u{201d}", "\u{2212}", "\u{3000}",
+        "\u{feff}", "\u{e9}", "\0", "\x01", "\\G", "{p:", "url(",
+    ];
+
+    /// `iters` texts of up to 16 [`LEXER_ATOMS`] (a fixed SplitMix64 generator); the
+    /// first divergences found.
+    fn lexer_differential(seed: u64, iters: u64) -> Vec<String> {
+        let mut state = seed;
+        let mut next = move || {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        let mut found = Vec::new();
+        for _ in 0..iters {
+            let len = 1 + (next() % 16) as usize;
+            let sql: String = (0..len)
+                .map(|_| LEXER_ATOMS[(next() % LEXER_ATOMS.len() as u64) as usize])
+                .collect();
+            if let Err(e) = agrees_with_the_server(&sql) {
+                found.push(e);
+                if found.len() >= 20 {
+                    break;
+                }
+            }
+        }
+        found
+    }
+
+    /// The reader agrees with the server's lexer on a fixed sample.
+    #[test]
+    fn clickhouse_lexer_agrees_with_the_servers() {
+        let found = lexer_differential(0x0356_1E8E, 200_000);
+        assert!(found.is_empty(), "{}", found.join("\n"));
+    }
+
+    /// The long run: `TABLEMAX_LEXER_ITERS` texts (default 20 000 000) from
+    /// `TABLEMAX_LEXER_SEED` (default 1):
+    /// `cargo test --manifest-path src-tauri/Cargo.toml --lib clickhouse_lexer_long --
+    /// --ignored`.
+    #[test]
+    #[ignore = "long differential run of the lexer: see its docs"]
+    fn clickhouse_lexer_long() {
+        let env = |name: &str, default: u64| {
+            std::env::var(name)
+                .ok()
+                .map(|v| v.parse().expect("a number"))
+                .unwrap_or(default)
+        };
+        let found = lexer_differential(
+            env("TABLEMAX_LEXER_SEED", 1),
+            env("TABLEMAX_LEXER_ITERS", 20_000_000),
+        );
+        assert!(found.is_empty(), "{}", found.join("\n"));
+    }
+
+    /// The token kinds of the shared corpus.
+    fn corpus_kind(kind: server_lexer::T) -> &'static str {
+        use server_lexer::T;
+        match kind {
+            T::Whitespace => "whitespace",
+            T::Comment => "comment",
+            T::BareWord => "word",
+            T::Number => "number",
+            T::StringLiteral => "string",
+            T::HereDoc => "heredoc",
+            T::QuotedIdentifier => "quoted_name",
+            T::Semicolon => "semicolon",
+            T::Open | T::Close | T::CloseSquare | T::Dot | T::Punct => "punct",
+        }
+    }
+
+    /// The server's statements of a text: split at its `;` tokens, each trimmed of ASCII
+    /// whitespace, those without a token other than comments dropped.
+    fn corpus_statements(sql: &str, toks: &[server_lexer::Token]) -> Vec<String> {
+        use server_lexer::T;
+        let mut out = Vec::new();
+        let (mut from, mut significant) = (0, false);
+        let mut flush = |from: usize, to: usize, significant: bool| {
+            if significant {
+                out.push(
+                    sql[from..to]
+                        .trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b')
+                        .to_string(),
+                );
+            }
+        };
+        for t in toks {
+            match t.kind {
+                T::Semicolon => {
+                    flush(from, t.start, significant);
+                    (from, significant) = (t.end, false);
+                }
+                T::Whitespace | T::Comment => {}
+                _ => significant = true,
+            }
+        }
+        flush(from, sql.len(), significant);
+        out
+    }
+
+    /// The shared corpus (`tests/fixtures/clickhouse-lexer-cases.json`, also read by the
+    /// frontend's lexer tests): the port of the server's lexer gives its tokens and
+    /// statements, this reader agrees with it or stops, and `classify` gives `safeMode`.
+    #[test]
+    fn clickhouse_shared_lexer_corpus() {
+        let corpus: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/clickhouse-lexer-cases.json"
+        ))
+        .expect("the corpus is JSON");
+        let cases = corpus["cases"].as_array().expect("cases");
+        assert!(cases.len() >= 40);
+        for case in cases {
+            let sql = case["sql"].as_str().expect("sql");
+            let toks = server_lexer::tokens(sql.as_bytes());
+            assert_eq!(
+                toks.is_ok(),
+                case["lexes"].as_bool().expect("lexes"),
+                "{sql:?}: lexes"
+            );
+            if let Some(want) = case.get("tokens") {
+                let got: Vec<serde_json::Value> = toks
+                    .as_ref()
+                    .expect("tokens only for a text that lexes")
+                    .iter()
+                    .filter(|t| t.kind != server_lexer::T::Whitespace)
+                    .map(|t| serde_json::json!([corpus_kind(t.kind), &sql[t.start..t.end]]))
+                    .collect();
+                assert_eq!(&serde_json::Value::from(got), want, "{sql:?}: tokens");
+            }
+            if let Some(want) = case.get("statements") {
+                let got = corpus_statements(sql, toks.as_ref().expect("statements"));
+                assert_eq!(&serde_json::json!(got), want, "{sql:?}: statements");
+            }
+            let want = match case["safeMode"].as_str() {
+                Some("read") => Read,
+                Some("write") => Write,
+                other => panic!("{sql:?}: safeMode {other:?}"),
+            };
+            assert_eq!(classify(sql), want, "{sql:?}: safeMode");
+            agrees_with_the_server(sql).unwrap();
+        }
+    }
+
+    /// Second security pass (#356): every function that reaches outside the server or the
+    /// database is a write in every place and spelling, and so is every statement or
+    /// clause that does.
+    #[test]
+    fn outward_reach_in_every_place_and_spelling() {
+        let functions = [
+            "url",
+            "urlCluster",
+            "s3",
+            "s3Cluster",
+            "file",
+            "remote",
+            "remoteSecure",
+            "mysql",
+            "postgresql",
+            "mongodb",
+            "redis",
+            "hdfs",
+            "azureBlobStorage",
+            "gcs",
+            "jdbc",
+            "odbc",
+            "executable",
+            "cluster",
+            "clusterAllReplicas",
+            "dictionary",
+            "input",
+            "sqlite",
+            "iceberg",
+            "deltaLake",
+        ];
+        let places = [
+            "SELECT * FROM {f}('h', 'x')",
+            "SELECT * FROM db.{f}('h', 'x')",
+            "SELECT {f}('h', 'x')",
+            "SELECT * FROM t WHERE id IN (SELECT 1 FROM {f}('h', 'x'))",
+            "SELECT * FROM t WHERE id GLOBAL IN (SELECT 1 FROM {f}('h', 'x'))",
+            "SELECT * FROM t WHERE id IN {f}('h', 'x')",
+            "WITH c AS (SELECT * FROM {f}('h', 'x')) SELECT * FROM c",
+            "WITH {f}('h', 'x') AS v SELECT v",
+            "SELECT (SELECT count() FROM {f}('h', 'x'))",
+            "SELECT * FROM t AS a JOIN {f}('h', 'x') AS b ON a.id = b.id",
+            "SELECT * FROM t AS a GLOBAL ANY LEFT JOIN {f}('h', 'x') AS b USING (id)",
+            "SELECT * FROM t PASTE JOIN {f}('h', 'x')",
+            "SELECT * FROM t ARRAY JOIN {f}('h', 'x') AS a",
+            "SELECT * FROM t, {f}('h', 'x')",
+            "SELECT * FROM (SELECT * FROM {f}('h', 'x')) UNION ALL SELECT 1",
+            "SELECT * FROM view(SELECT * FROM {f}('h', 'x'))",
+            "SELECT * FROM viewIfPermitted(SELECT 1 ELSE {f}('h', 'x'))",
+            "SELECT * FROM merge({f}('h', 'x'))",
+            "SELECT * APPLY({f}) FROM t",
+            "DESCRIBE {f}('h', 'x')",
+            "DESC TABLE {f}('h', 'x')",
+            "SHOW COLUMNS FROM {f}('h', 'x')",
+            "EXPLAIN SELECT * FROM {f}('h', 'x')",
+            "EXPLAIN PLAN SELECT * FROM {f}('h', 'x')",
+            "EXISTS TABLE {f}('h', 'x')",
+        ];
+        let spellings = |f: &str| {
+            [
+                f.to_string(),
+                f.to_ascii_uppercase(),
+                f.to_ascii_lowercase(),
+                format!("`{f}`"),
+                format!("\"{f}\""),
+                format!("{f}/**/"),
+                format!("{f} /* x */ "),
+                format!("{f}\n-- x\n"),
+                format!("{f} // x\n"),
+                format!("{f} # x\n"),
+            ]
+        };
+        for f in functions {
+            for place in places {
+                // `APPLY` takes a scalar function only.
+                if place.contains("APPLY") && !side_effects::is_listed(Dialect::ClickHouse, f) {
+                    continue;
+                }
+                for spelled in spellings(f) {
+                    let sql = place.replace("{f}", &spelled);
+                    assert_eq!(classify(&sql), Write, "{sql:?}");
+                }
+            }
+        }
+        check(
+            &[
+                "SELECT * FROM t INTO OUTFILE 'f'",
+                "SELECT * FROM t INTO OUTFILE 'f' AND STDOUT",
+                "SELECT * FROM t into /* x */ outfile 'f'",
+                "SELECT * FROM t FORMAT CSV INTO OUTFILE 'f'",
+                "(SELECT 1) INTO OUTFILE 'f'",
+                "INSERT INTO t FROM INFILE 'f' FORMAT CSV",
+                "INSERT INTO FUNCTION url('http://h/', CSV, 'a String') SELECT 1",
+                "CREATE DICTIONARY d (k UInt64, v String) PRIMARY KEY k \
+                 SOURCE(HTTP(URL 'http://h/' FORMAT 'TSV')) LAYOUT(FLAT()) LIFETIME(0)",
+                "SYSTEM RELOAD DICTIONARY d",
+                "SYSTEM FLUSH LOGS",
+                "system drop dns cache",
+                "KILL QUERY WHERE 1",
+                "KILL MUTATION WHERE 1",
+                "SET max_threads = 1",
+                "SET allow_ddl = 1",
+                "SELECT 1 SETTINGS readonly = 0",
+                "SELECT * FROM {f:Identifier}('http://h/', CSV, 'a String')",
+                "SELECT {f:Identifier}('a.txt')",
+            ],
+            Write,
+        );
     }
 
     /// The lists are names (no duplicate between or inside them): a typo would let a

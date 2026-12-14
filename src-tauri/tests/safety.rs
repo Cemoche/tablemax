@@ -432,6 +432,23 @@ fn clickhouse_reads_writes_and_format_clause() {
     );
 }
 
+/// #356, second security pass: ClickHouse's lexer reads `//` as a line comment, like
+/// `--`. A quote inside one must not open a string that hides the code after it.
+#[test]
+fn clickhouse_double_slash_is_a_line_comment() {
+    let ch = |sql: &str| classify(Dialect::ClickHouse, sql);
+    // Without the comment this text is a write (`url()` makes the server connect out).
+    let outward = "SELECT 1\nFROM url('http://169.254.169.254/', 'CSV', 'a String')";
+    assert_eq!(ch(outward), StatementClass::Write);
+    assert_eq!(
+        ch("SELECT 1 // it's\nFROM url('http://169.254.169.254/', 'CSV', 'a String') -- '"),
+        StatementClass::Write
+    );
+    assert_eq!(ch("SELECT 1 // note"), StatementClass::Read);
+    assert_eq!(ch("SELECT 1 // ; DROP TABLE t"), StatementClass::Read);
+    assert_eq!(ch("SELECT 1 // x\n; DROP TABLE t"), StatementClass::Write);
+}
+
 #[tokio::test]
 async fn confirm_all_asks_for_every_statement() {
     let fx = fixture();

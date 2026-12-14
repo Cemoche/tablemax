@@ -529,6 +529,7 @@ const LEADS: &[&str] = &[
     "",
     "/* lead */ ",
     "-- lead\n",
+    "// lead's\n",
     "# lead\n",
     "#!lead\n",
     "\n\t ",
@@ -540,6 +541,7 @@ const TAILS: &[&str] = &[
     " ; ",
     ";;",
     " -- tail",
+    " // tail's",
     " /* tail */",
     "\n# tail",
     "; -- tail",
@@ -638,8 +640,8 @@ const HEADS: &[&str] = &[
 /// line ends, query parameters, characters that are not ASCII.
 const ATOMS: &[&str] = &[
     "'", "\"", "`", "\\", "\\'", "''", "/*", "*/", "/* /*", "/*/", "$$", "$a$", "$A$", "$", "#",
-    "# ", "#!", "--", "-- ", "\n", "\r", "\r\n", "{p:", "{", "}", ":", "UInt8", " ", "(", ")", ",",
-    "1", "x", ";", "\u{e9}", "\u{a0}", "\u{b}", "e", "0x", "AS ",
+    "# ", "#!", "--", "-- ", "//", "// ", "\n", "\r", "\r\n", "{p:", "{", "}", ":", "UInt8", " ",
+    "(", ")", ",", "1", "x", ";", "\u{e9}", "\u{a0}", "\u{b}", "e", "0x", "AS ",
 ];
 
 /// Something the oracle refuses when it runs: a hidden write.
@@ -1049,6 +1051,9 @@ const READ_CORPUS: &[&str] = &[
     "SELECT 1 /* note */",
     "SELECT 1 # note",
     "SELECT 1 #! note",
+    "SELECT 1 // note",
+    "SELECT 1 // it's\n, 2",
+    "// lead\nSELECT 1",
     "-- lead\nSELECT 1",
     "SELECT id FROM t ORDER BY id SETTINGS max_threads = 1",
     "SELECT id FROM t ORDER BY id SETTINGS max_threads = 1, max_block_size = 100 -- x",
@@ -1115,6 +1120,10 @@ const WRITE_CORPUS: &[&str] = &[
     "SELECT $a$ AS x",
     // A CR inside a line comment: 25.8 goes on, another reader would stop.
     "SELECT 1 -- x\r, (SELECT count() FROM zeros(1))",
+    // A quote inside a `//` comment (#356, second pass: the server reads `//` as `--`).
+    "SELECT 1 // it's\nFROM url('http://127.0.0.1:1/', 'CSV', 'a String') -- '",
+    "SELECT 1 // '\n, (SELECT count() FROM zeros(1)) -- '",
+    "SELECT 1 // x\r, (SELECT count() FROM zeros(1))",
     // A `#` that is not a comment.
     "SELECT 1 #x",
     // Characters that are not ASCII outside strings.
@@ -1174,6 +1183,7 @@ const KNOWN_REFUSALS: &[(&str, Accepted)] = &[
     ("SELECT \u{2018}x\u{2019}", Accepted::ByTheOracle),
     ("SELECT 1 AS $a$", Accepted::ByTheOracle),
     ("SELECT 1 --x\r, 2", Accepted::ByTheOracle),
+    ("SELECT 1 // x\r, 2", Accepted::ByTheOracle),
     // `SETTINGS` followed by a name: a clause, whose setting is not harmless.
     (
         "SELECT Settings s FROM system.processes LIMIT 0",
