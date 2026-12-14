@@ -24,6 +24,15 @@ export function questionName(name: string): string {
   return /[^\x20-\x7e]/.test(text) ? `\u2068${text}\u2069` : text;
 }
 
+/** Longest server message a prompt shows (#597): the server's text is data, of any length. */
+const SERVER_TEXT_MAX = 300;
+
+/** A server's message as a prompt shows it: direction controls removed, cut to SERVER_TEXT_MAX. */
+export function serverText(text: string): string {
+  const clean = [...text.slice(0, SERVER_TEXT_MAX * 4).replace(BIDI_CONTROLS, "")];
+  return clean.length > SERVER_TEXT_MAX ? `${clean.slice(0, SERVER_TEXT_MAX - 1).join("")}…` : clean.join("");
+}
+
 /** The first tables of a close question, then how many more (names are data: no markup). */
 function windowCloseTables(tables: readonly string[]): string {
   const shown = [...new Set(tables)];
@@ -180,12 +189,18 @@ export const strings = {
     sqlitePath: "Database file",
     test: "Test",
     testing: "Testing…",
+    /** Ends a running Test (#597): its answer is dropped. */
+    cancelTest: "Cancel",
     save: "Save",
     saving: "Saving…",
+    connecting: "Connecting…",
     delete: "Delete",
     connect: "Connect",
     testOk: (version: string) => `Connected — server ${version}`,
     passwordRequired: "Re-enter the password to apply this change",
+    /** Under the password prompt when the SSL settings accept more servers than the saved ones (#597). */
+    passwordWeakerTls:
+      "The saved password is only sent with SSL settings at least as strict as when it was saved: enter it to use these settings",
     sshPasswordRequired: "Re-enter the SSH password to apply this change",
     sshPassphraseRequired: "Re-enter the key passphrase to apply this change",
     nameRequired: "A name is required",
@@ -241,6 +256,8 @@ export const strings = {
   },
   secretPrompt: {
     ok: "Connect",
+    /** The OK button of a prompt that Save asks (#597): nothing connects. */
+    okSave: "Save",
     cancel: "Cancel",
     password: {
       title: "Password required",
@@ -1835,6 +1852,21 @@ export const strings = {
     rate: (value: string, unit: string) => `${value} ${unit}`,
     /** The throughput in the pill's accessible name. */
     rateLabel: (rate: string) => `network ${rate}`,
+  },
+  /**
+   * The permanent TLS indicator of a saved connection outside its form (#602): the list row,
+   * the status pill and its popover, the open-connections tile. Its tooltip adds the
+   * consequence (`tls.cleartextConsequence` / `tls.unverifiedConsequence`).
+   */
+  tlsIndicator: {
+    /** disable (or a prefer the engine does not have) on a remote host, no SSH tunnel. */
+    cleartext: "Not encrypted",
+    /** prefer on a remote host, no SSH tunnel: the session may have fallen back to clear text. */
+    maybeCleartext: "Encryption not guaranteed",
+    /** require on a remote host, no SSH tunnel. */
+    unverified: "Certificate not verified",
+    /** The tooltip: the state, then what it means. */
+    tip: (label: string, consequence: string) => `${label}. ${consequence}`,
   },
   connectionPopover: {
     label: "Connection details",

@@ -94,6 +94,9 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `readonly::run` with a backstop that cancels and never drops it; answers at once when
   the session is taken away; time limits → `Query` `WIDGET_TIMED_OUT`, read-only refusals
   of the database → `Invalid`; bounded messages, capped cells; no history).
+  Users reads (`users_list`, `user_detail`) on the browse connection, refused by engine
+  before it is used, seen by `driver::accounts` through `AccountReads` (only the statements
+  of its `ALL_SQL`), stopped by `users_cancel` with each statement's own cancel.
 - `store.rs` — `ConnectionStore`: local SQLite `app.db` (connections without secrets).
   Migrations are appended to `MIGRATIONS` (never edited or reordered) and stay additive;
   a `user_version` higher than the build knows is left alone.
