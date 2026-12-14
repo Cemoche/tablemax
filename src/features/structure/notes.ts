@@ -4,10 +4,18 @@ import { strings } from "../../lib/strings";
 import type { DdlNote, StructurePreview } from "../../lib/types";
 import { shownName } from "./shownText";
 
-/** Index names listed by an "indexes affected" note; the rest is counted. */
+/** Names listed by an "indexes affected" or "constraints affected" note; the rest is counted. */
 export const MAX_NOTE_NAMES = 20;
 
 const c = strings.structureEdit.changes;
+
+/** The names of a note, shown, the first `MAX_NOTE_NAMES` listed and the rest counted. */
+function listedNames(names: unknown): string {
+  const all = Array.isArray(names) ? names.filter((n): n is string => typeof n === "string") : [];
+  const listed = all.slice(0, MAX_NOTE_NAMES).map((n) => shownName(n));
+  if (all.length > listed.length) listed.push(c.notes.moreNames(all.length - listed.length));
+  return listed.join(c.notes.nameSeparator);
+}
 
 /** A note in words. A kind this version does not know is said as such, never left out. */
 export function noteText(note: DdlNote): string {
@@ -18,12 +26,16 @@ export function noteText(note: DdlNote): string {
       return c.notes.nonTransactional;
     case "notStrictSqlMode":
       return c.notes.notStrictSqlMode;
-    case "indexesAffected": {
-      const names = Array.isArray(note.names) ? note.names.filter((n) => typeof n === "string") : [];
-      const listed = names.slice(0, MAX_NOTE_NAMES).map((n) => shownName(n));
-      if (names.length > listed.length) listed.push(c.notes.moreNames(names.length - listed.length));
-      return c.notes.indexesAffected(listed.join(c.notes.nameSeparator));
-    }
+    case "indexesAffected":
+      return c.notes.indexesAffected(listedNames(note.names));
+    case "constraintsAffected":
+      return c.notes.constraintsAffected(listedNames(note.names));
+    case "sequenceTypeKept":
+      return c.notes.sequenceTypeKept(
+        shownName(String(note.column)),
+        shownName(String(note.sequence)),
+        shownName(String(note.typeName)),
+      );
     default:
       return c.notes.unknown(shownName(String((note as { kind: unknown }).kind)));
   }
