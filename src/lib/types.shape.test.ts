@@ -78,6 +78,7 @@ import type {
 } from "./types";
 import { RESIZE_DIRECTIONS, type ResizeDirection } from "./types";
 import type { ExportRequest, TransferEvent, TransferStart } from "./types";
+import type { RepairNotice } from "./types";
 import type {
   AlterOp,
   ColumnPatch,
@@ -331,6 +332,12 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
   expect(Object.keys(c)).toContain("envTag");
 });
 
+test("RepairNotice: connection names only (store::RepairNotice, #483)", () => {
+  const n: RepairNotice = JSON.parse('{"repaired":["Prod"],"check":[],"rebuilt":[{"name":"Prod","host":"db.example.com"}]}');
+  expect(Object.keys(n).sort()).toEqual(["check", "rebuilt", "repaired"]);
+  expect(Object.keys(n.rebuilt[0]).sort()).toEqual(["host", "name"]);
+});
+
 // Literal JSON of ConnectionConfig with SSL and SSH, as store.rs serialises it
 // (ssh_settings_serde_shape_is_camel_case).
 test("ConnectionConfig with ssl and ssh settings", () => {
@@ -506,6 +513,16 @@ test("SavedMongoQuery (mongo_queries_list)", () => {
 });
 
 // error.rs open_in_other_window_kind_serde, commands.rs window_wire_shapes.
+// driver/tls.rs certificate_tests (#588): fixed messages, no other field.
+test("certificateUntrusted and tlsUnavailable", () => {
+  const kinds: ErrorKind[] = ["certificateUntrusted", "tlsUnavailable"];
+  for (const kind of kinds) {
+    const e = JSON.parse(`{"kind":"${kind}","message":"x"}`);
+    expect(e.kind).toBe(kind);
+    expect(Object.keys(e)).toEqual(["kind", "message"]);
+  }
+});
+
 test("openInOtherWindow and WindowReady", () => {
   const kind: ErrorKind = "openInOtherWindow";
   const e = JSON.parse('{"kind":"openInOtherWindow","message":"This connection is open in another window."}');

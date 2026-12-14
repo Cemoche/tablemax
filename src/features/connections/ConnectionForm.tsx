@@ -57,7 +57,7 @@ import { SecretInput } from "./SecretInput";
 import { SshSection } from "./SshSection";
 import { SslSection } from "./SslSection";
 import { UrlImportDialog } from "./UrlImportDialog";
-import { flowTarget, useConnectFlow } from "./useConnectFlow";
+import { flowTarget, lowersSsl, useConnectFlow } from "./useConnectFlow";
 
 interface Props {
   /** null = new connection. */
@@ -96,6 +96,11 @@ interface Props {
    * saved ClickHouse connection shows why it cannot be tested, saved or opened.
    */
   clickhouse?: boolean;
+  /**
+   * Counts the requests to focus the CA… button ("Provide the CA certificate" after a refused
+   * certificate on Connect, #588): each new value focuses it.
+   */
+  caFocusRequest?: number;
 }
 
 type Notice = { tone: "ok" | "warn" | "error"; text: string } | null;
@@ -114,8 +119,15 @@ const TAGS = ["local", "dev", "staging", "prod"] as const;
  */
 const PASSWORD_MODES: PasswordMode[] = ["keyring", "ask"];
 const NO_PASSWORD_MODES: PasswordMode[] = ["keyring", "ask", "none"];
-/** What the SSL mode line says itself, under its field: not repeated after a pasted URL. */
-const SSL_LINE_WARNINGS: string[] = [strings.ssl.cleartextWarning, strings.ssl.unverifiedWarning];
+/**
+ * What the SSL mode line says itself, in or under its field: not repeated after a pasted URL
+ * (the verify-full a URL without sslmode gets is the mode on show, #588).
+ */
+const SSL_LINE_WARNINGS: string[] = [
+  strings.ssl.cleartextWarning,
+  strings.ssl.unverifiedWarning,
+  strings.url.sslModeDefault(strings.ssl.modes.verifyFull),
+];
 
 /** A text field with a suggestion list (`list` naming a datalist with options): Group, SSH host. */
 function suggests(el: EventTarget | null): el is HTMLInputElement {
@@ -146,6 +158,7 @@ export function ConnectionForm({
   mongodb = false,
   redis = false,
   clickhouse = false,
+  caFocusRequest,
 }: Props) {
   /** What the form starts from: the connection, else the draft, else a blank one. */
   const initial = () => normalize(connection ?? draft ?? blankConnection());
@@ -167,6 +180,8 @@ export function ConnectionForm({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const firstField = useRef<HTMLElement>(null);
   const hostField = useRef<HTMLInputElement>(null);
+  /** The SSL line's CA… button: "Provide the CA certificate" focuses it (#588). */
+  const caButton = useRef<HTMLButtonElement>(null);
   const deleteButton = useRef<HTMLButtonElement>(null);
   const [busy, setBusy] = useState<"test" | "save" | "connect" | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
@@ -329,9 +344,26 @@ export function ConnectionForm({
     }
   };
 
-  const testFlow = useConnectFlow((s, config: ConnectionConfig) =>
-    ipc.connectionTest(config, s.password, s.sshSecret, s.acceptFingerprint),
+  /** "Provide the CA certificate" after a refused Test (#588): counts the requests. */
+  const [caFocus, setCaFocus] = useState(0);
+  const testFlow = useConnectFlow(
+    (s, config: ConnectionConfig) => ipc.connectionTest(config, s.password, s.sshSecret, s.acceptFingerprint),
+    {
+      // A refused TLS, on the user's click only (#588). Test never saves: the lower mode
+      // goes into the draft (its warning shows under SSL mode), saved by Save or Connect.
+      lowerSsl: async (mode, _s, config) => {
+        setSslChoice(mode);
+        setCfg((c) => withClickHousePort(c, { ...c, ssl: { ...c.ssl, mode } }));
+        return { ...config, ssl: { ...config.ssl, mode } };
+      },
+      canLower: lowersSsl,
+      provideCa: () => setCaFocus((n) => n + 1),
+    },
   );
+  // After the prompt is gone (its focus restore runs first, in its unmount).
+  useEffect(() => {
+    if (caFocus > 0 || (caFocusRequest ?? 0) > 0) caButton.current?.focus();
+  }, [caFocus, caFocusRequest]);
 
   const fail = (e: unknown) => setNotice({ tone: "error", text: errorText(toAppError(e)) });
 
@@ -772,7 +804,14 @@ export function ConnectionForm({
               </div>
             )}
             {isMongo && <MongoSection cfg={cfg} onPatch={patch} />}
-            <SslSection kind={cfg.kind} host={cfg.host} overSsh={ssh !== null} ssl={cfg.ssl} onChange={setSsl} />
+            <SslSection
+              kind={cfg.kind}
+              host={cfg.host}
+              overSsh={ssh !== null}
+              ssl={cfg.ssl}
+              onChange={setSsl}
+              caRef={caButton}
+            />
             <SshSection
               ssh={ssh}
               stored={stored}
