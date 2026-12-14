@@ -219,3 +219,29 @@ test("a workspace with a running commit cannot be closed yet", async () => {
   expect(ipc.workspaceClose).not.toHaveBeenCalled();
   expect(useWorkspaces.getState().workspaces.map((x) => x.id)).toEqual(["w1"]);
 });
+
+test("tls_indicator_on_tile: the tile of an unencrypted remote connection carries the indicator (#602)", () => {
+  const remote = (id: string, mode: ConnectionConfig["ssl"]["mode"], host = "db.example.com") => ({
+    ...saved(id, "swatch-1"),
+    host,
+    ssl: { mode, caFile: null, certFile: null, keyFile: null },
+  });
+  useConnections.setState({
+    items: [remote("c-w1", "disable"), remote("c-w2", "require"), remote("c-w3", "disable", "127.0.0.1")],
+  });
+  renderColumn();
+  const tile = (name: string) => screen.getByRole("button", { name });
+  const clear = within(tile("Local PG")).getByRole("img", { name: strings.tlsIndicator.cleartext });
+  expect(clear).toHaveAttribute(
+    "data-tooltip",
+    strings.tlsIndicator.tip(strings.tlsIndicator.cleartext, strings.tls.cleartextConsequence),
+  );
+  // The tile keeps the workspace's name; the state is its description.
+  expect(tile("Local PG")).toHaveAccessibleDescription(strings.tlsIndicator.cleartext);
+  expect(tile("Staging MySQL")).toHaveAccessibleDescription(strings.tlsIndicator.unverified);
+  // A local host: nothing.
+  expect(within(tile("Prod")).queryByRole("img")).toBeNull();
+  expect(tile("Prod")).not.toHaveAttribute("aria-describedby");
+  // Out of the flow: the badge does not resize the tile.
+  expect(clear.closest("[data-tile-tls]")?.className).toContain("absolute");
+});

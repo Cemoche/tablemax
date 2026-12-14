@@ -401,3 +401,59 @@ test("a press beside the pill closes the popover", async () => {
   await user.click(trigger.parentElement as HTMLElement);
   expect(screen.queryByRole("dialog")).toBeNull();
 });
+
+const remoteCfg = (mode: ConnectionConfig["ssl"]["mode"], over: Partial<ConnectionConfig> = {}) =>
+  cfg({ host: "db.example.com", ssl: { mode, caFile: null, certFile: null, keyFile: null }, ...over });
+
+test("tls_indicator_in_pill: named in the pill, shown as an icon, explained in its tooltip (#602)", () => {
+  const T = strings.tlsIndicator;
+  useConnections.setState({ items: [remoteCfg("disable")] });
+  const { rerender } = render(<StatusPill workspace={ws()} />);
+  const icon = within(pill()).getByRole("img", { name: T.cleartext });
+  expect(icon).toHaveAttribute("data-tooltip", T.tip(T.cleartext, strings.tls.cleartextConsequence));
+  expect(pill()).toHaveAccessibleName(`LOCAL | PostgreSQL 16.4 : Demo : tablemax_demo : public.orders | ${T.cleartext}`);
+  // Right after the tag; no colour of its own on the connection's tint.
+  expect(pillTag()?.nextElementSibling).toBe(icon);
+  expect(icon.querySelector("svg")?.getAttribute("class")).not.toMatch(/text-/);
+  // The pill keeps its width rule.
+  expect(pill().className).toContain("w-full");
+
+  useConnections.setState({ items: [remoteCfg("require")] });
+  rerender(<StatusPill workspace={ws()} />);
+  expect(within(pill()).getByRole("img", { name: T.unverified })).toBeInTheDocument();
+  // Permanent: a disconnected workspace still says it.
+  rerender(<StatusPill workspace={ws({ status: "disconnected" })} />);
+  expect(within(pill()).getByRole("img", { name: T.unverified })).toBeInTheDocument();
+
+  // Nothing through a tunnel, for a verified mode or for a local host.
+  for (const items of [
+    [remoteCfg("disable", { ssh: { host: "bastion", port: null, user: null, auth: "agent", keyFile: null, secretMode: "none" } })],
+    [remoteCfg("verifyFull")],
+    [cfg({ ssl: { mode: "disable", caFile: null, certFile: null, keyFile: null } })],
+  ]) {
+    useConnections.setState({ items });
+    rerender(<StatusPill workspace={ws()} />);
+    expect(within(pill()).queryByRole("img")).toBeNull();
+  }
+});
+
+test("tls_indicator_in_popover: the TLS row names the mode and its consequence (#602)", async () => {
+  const user = userEvent.setup();
+  const T = strings.tlsIndicator;
+  useConnections.setState({ items: [remoteCfg("prefer")] });
+  render(<StatusPill workspace={ws()} />);
+  await user.click(pill());
+  const dialog = screen.getByRole("dialog", { name: p.label });
+  const mark = within(dialog).getByRole("img", { name: T.unverified });
+  expect(mark).toHaveTextContent(T.unverified);
+  expect(mark).toHaveAttribute("data-tooltip", T.tip(T.unverified, strings.tls.unverifiedConsequence));
+  expect(mark.closest("dd")).toHaveTextContent(`${strings.ssl.modes.prefer}${T.unverified}`);
+});
+
+test("tls_indicator_in_popover: nothing for a verified remote connection (#602)", async () => {
+  const user = userEvent.setup();
+  useConnections.setState({ items: [remoteCfg("verifyFull")] });
+  render(<StatusPill workspace={ws()} />);
+  await user.click(pill());
+  expect(within(screen.getByRole("dialog", { name: p.label })).queryByRole("img")).toBeNull();
+});

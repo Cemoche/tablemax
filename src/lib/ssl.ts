@@ -1,6 +1,6 @@
 // Mirrors is_local_host / default_ssl_mode / default_ssl_mode_for / ssl_modes_for of
 // src-tauri/src/driver/tls.rs.
-import type { DriverKind, SslMode } from "./types";
+import type { ConnectionConfig, DriverKind, SslMode } from "./types";
 
 const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 
@@ -103,8 +103,32 @@ export function sslModesFor(kind: DriverKind): SslMode[] {
  * disable/prefer (traffic may be unencrypted, certificate never checked), "unverified"
  * for require (encrypted, but any certificate is accepted), null otherwise.
  */
-export function tlsRisk(host: string, overSsh: boolean, mode: SslMode): "cleartext" | "unverified" | null {
+export function tlsRisk(host: string, overSsh: boolean, mode: SslMode): TlsRisk | null {
   if (overSsh || isLocalHost(host)) return null;
   if (mode === "disable" || mode === "prefer") return "cleartext";
   return mode === "require" ? "unverified" : null;
+}
+
+export type TlsRisk = "cleartext" | "unverified";
+
+/**
+ * What a SAVED connection shows wherever it is named outside its form (#602): the list row,
+ * the status pill and its popover, the open-connections tile. `tlsRisk` decides whether
+ * there is a risk at all (local host, SSH tunnel, verify modes: none); this only says which
+ * one a saved mode stands for:
+ * - "cleartext" for disable, and for a prefer the engine does not have (Redis, ClickHouse,
+ *   MongoDB: such a stored prefer is hand-written, the backend refuses it, and the form reads
+ *   it as plain text or a default; the indicator stays on the cautious side);
+ * - "unverified" for require, and for prefer: the backend does not report whether a prefer
+ *   session fell back to clear text, so the indicator says what is certain (the
+ *   certificate is never checked) and does not guess the rest.
+ * Nothing for SQLite (a file, no network). Never throws, whatever the engine or the mode.
+ */
+export function connectionTlsRisk(cfg: Pick<ConnectionConfig, "kind" | "host" | "ssh" | "ssl">): TlsRisk | null {
+  if (cfg.kind === "sqlite") return null;
+  const mode = cfg.ssl?.mode;
+  if (!mode || tlsRisk(cfg.host ?? "", cfg.ssh != null, mode) === null) return null;
+  if (mode === "disable") return "cleartext";
+  if (mode === "prefer" && !sslModesFor(cfg.kind)?.includes("prefer")) return "cleartext";
+  return "unverified";
 }
