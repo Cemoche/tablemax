@@ -501,9 +501,17 @@ pub fn secret_follows(stored: &ConnectionConfig, next: &ConnectionConfig, kind: 
 }
 
 /// True when both configs designate the same server account through the same SSH target,
-/// whatever their TLS settings.
+/// whatever their TLS settings. For MongoDB the servers are the whole topology (SRV record
+/// or not, the other hosts) and the account includes how the password is sent (SCRAM, or
+/// PLAIN, which sends it in clear inside the connection), #597.
 pub fn same_target(a: &ConnectionConfig, b: &ConnectionConfig) -> bool {
-    a.kind == b.kind
+    let mongo = |c: &ConnectionConfig| {
+        c.mongo
+            .as_ref()
+            .map(|m| (m.srv, m.extra_hosts.clone(), m.auth_mechanism))
+    };
+    mongo(a) == mongo(b)
+        && a.kind == b.kind
         && a.host == b.host
         && a.port == b.port
         && a.user == b.user
@@ -1313,6 +1321,47 @@ mod tests {
     /// verifies certificates trusts other servers, so the DB password is asked again; under
     /// a mode that checks no certificate it changes nothing. A client certificate or key
     /// never matters. Another target never keeps a secret.
+    /// MongoDB: an added host, a switch to or from SRV, or another authentication mechanism
+    /// (PLAIN sends the password in clear) is another target: no stored secret follows it.
+    /// The other Mongo settings (auth source, replica set, options) keep it.
+    #[test]
+    fn secret_follows_mongo_topology_by_rule() {
+        let mut base = cfg("m", PasswordMode::Keyring);
+        base.kind = DriverKind::MongoDb;
+        base.mongo = Some(MongoSettings {
+            srv: false,
+            extra_hosts: vec!["h2:27017".into()],
+            auth_source: None,
+            auth_mechanism: MongoAuth::Default,
+            replica_set: None,
+            options: vec![],
+        });
+        type Edit = fn(&mut MongoSettings);
+        let other_target: [Edit; 4] = [
+            |m| m.srv = true,
+            |m| m.extra_hosts.push("evil.example:27017".into()),
+            |m| m.extra_hosts.clear(),
+            |m| m.auth_mechanism = MongoAuth::Plain,
+        ];
+        for edit in other_target {
+            let mut b = base.clone();
+            edit(b.mongo.as_mut().unwrap());
+            for kind in SecretKind::ALL {
+                assert!(!secret_follows(&base, &b, kind), "{:?} {kind:?}", b.mongo);
+            }
+        }
+        let same_target: [Edit; 3] = [
+            |m| m.auth_source = Some("admin".into()),
+            |m| m.replica_set = Some("rs0".into()),
+            |m| m.options.push(("appName".into(), "tm".into())),
+        ];
+        for edit in same_target {
+            let mut b = base.clone();
+            edit(b.mongo.as_mut().unwrap());
+            assert!(secret_follows(&base, &b, SecretKind::DbPassword), "{:?}", b.mongo);
+        }
+    }
+
     #[test]
     fn secret_follows_tls_files_and_never_another_target() {
         let ca = |mode, ca_file: Option<&str>| SslConfig {
