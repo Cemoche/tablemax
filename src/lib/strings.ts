@@ -36,6 +36,14 @@ function repairNames(names: readonly string[]): string {
   const head = names.slice(0, 5).map(questionName).join(", ");
   return names.length > 5 ? `${head} and ${names.length - 5} more` : head;
 }
+/** Rebuilt connections as the repair notice names them: name (now host), both data, bounded like `repairNames`. */
+function rebuiltNames(items: readonly { name: string; host: string }[]): string {
+  const head = items
+    .slice(0, 5)
+    .map((c) => `${questionName(c.name)} (now host ${questionName(c.host)})`)
+    .join(", ");
+  return items.length > 5 ? `${head} and ${items.length - 5} more` : head;
+}
 /** A raw "@" after a URL's host: what is left of a password cut short by a raw "/", "?" or "#" (#483). */
 const RAW_AT =
   "This URL has an @ after its host: a password holding @, /, ? or # must be percent-encoded (%40, %2F, %3F, %23), and so must an @ in the database";
@@ -127,6 +135,8 @@ export const strings = {
       `A password stored in clear text in the settings of ${repairNames(names)} was moved to the system keyring or removed. Change it on the server: copies of the settings file made before may still hold it.`,
     check: (names: string[]) =>
       `Check ${repairNames(names)}: the settings may hold part of a password, left in a field by a connection URL imported with an earlier version (a connection that may have pointed elsewhere now asks for its password).`,
+    rebuilt: (items: { name: string; host: string }[]) =>
+      `The host, user and database of ${rebuiltNames(items)} were rebuilt from a connection URL imported with an earlier version. Check them in the connection's form and save it: until then it does not connect.`,
     dismiss: "Dismiss",
   },
   import: {

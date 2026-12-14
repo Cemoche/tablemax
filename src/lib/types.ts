@@ -210,6 +210,11 @@ export interface RepairNotice {
   repaired: string[];
   /** Their settings may hold part of a password: to check by hand. */
   check: string[];
+  /**
+   * Host, user and database rebuilt from an earlier cut-short import (also in `repaired`):
+   * not opened until saved again from their form.
+   */
+  rebuilt: { name: string; host: string }[];
 }
 
 export interface ConnectionConfig {

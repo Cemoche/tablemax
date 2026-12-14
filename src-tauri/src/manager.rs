@@ -1635,9 +1635,13 @@ impl SessionManager {
     ) -> AppResult<WorkspaceInfo> {
         let store = self.store.clone();
         let id = connection_id.to_string();
-        let config = blocking(move || store.get(&id)).await?;
+        let (config, rebuilt) = blocking(move || Ok((store.get(&id)?, store.is_rebuilt(&id)?))).await?;
         // A refused connection reads no keyring entry.
         check_connectable(&config, self.flags)?;
+        // Rebuilt by the start-up repair (#483): checked in its form and saved before it connects.
+        if rebuilt {
+            return Err(AppError::new(ErrorKind::Invalid, store::REBUILT_CHECK));
+        }
         let held_password = match config.password_mode {
             PasswordMode::None => None,
             _ if config.kind == DriverKind::Sqlite => None,
@@ -6079,6 +6083,21 @@ mod tests {
         let mut names: Vec<_> = [n1.unwrap(), n2.unwrap()].into_iter().flat_map(|n| n.repaired).collect();
         names.sort();
         assert_eq!(names, ["Prod"], "one window gets it, once");
+    }
+
+    #[tokio::test]
+    async fn a_connection_rebuilt_by_the_repair_is_not_opened_before_it_is_saved() {
+        let fx = fixture();
+        let mut c = sqlite_cfg(&fx);
+        c.kind = DriverKind::Postgres;
+        c.sqlite_path = None;
+        (c.id, c.host, c.port, c.user) = ("old".into(), "app".into(), 1234, String::new());
+        c.database = Some("fixture-db@db.example.com/shop".into());
+        c.password_mode = PasswordMode::Keyring;
+        fx.mgr.store.upsert(&c).unwrap();
+        fx.mgr.list_connections().await.unwrap();
+        let err = fx.mgr.open_workspace("old", None, None, None).await.unwrap_err();
+        assert_eq!((err.kind, err.message.as_str()), (ErrorKind::Invalid, store::REBUILT_CHECK));
     }
 
     #[tokio::test]

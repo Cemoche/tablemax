@@ -16,7 +16,7 @@ export function RepairNotice() {
       .then(() => ipc.connectionsRepairNotice())
       .then(
         (n) => {
-          if (live && n && (n.repaired.length > 0 || n.check.length > 0)) setNotice(n);
+          if (live && n && (n.repaired.length > 0 || n.check.length > 0 || (n.rebuilt ?? []).length > 0)) setNotice(n);
         },
         () => {},
       );
@@ -29,6 +29,7 @@ export function RepairNotice() {
   return (
     <div className="flex items-start gap-2 border-b border-border bg-surface px-4 py-2 text-sm">
       <div role="status" className="min-w-0 flex-1 text-warning">
+        {(notice.rebuilt ?? []).length > 0 && <p>{t.rebuilt(notice.rebuilt)}</p>}
         {notice.repaired.length > 0 && <p>{t.repaired(notice.repaired)}</p>}
         {notice.check.length > 0 && <p>{t.check(notice.check)}</p>}
       </div>

@@ -230,7 +230,8 @@ const MIGRATIONS: &[&str] = &[
          connection_id TEXT PRIMARY KEY,
          repaired INTEGER NOT NULL DEFAULT 0,
          needs_check INTEGER NOT NULL DEFAULT 0,
-         shown INTEGER NOT NULL DEFAULT 0
+         shown INTEGER NOT NULL DEFAULT 0,
+         rebuilt_host TEXT
      );",
 ];
 
@@ -425,7 +426,24 @@ impl ConnectionStore {
     /// Remembers that connection `id` was rewritten without a password (`repaired`: its
     /// notice is due again) and / or may hold part of one (`check`: said once, then quiet).
     pub fn remember_repair(&self, id: &str, repaired: bool, check: bool) -> AppResult<()> {
+        self.remember_rebuilt(id, repaired, check, None)
+    }
+
+    /// [`Self::remember_repair`], and for a connection rebuilt from an earlier cut-short
+    /// import its new host: named apart in the notice, and not opened until saved again
+    /// ([`Self::is_rebuilt`], [`REBUILT_CHECK`]).
+    pub fn remember_rebuilt(&self, id: &str, repaired: bool, check: bool, host: Option<&str>) -> AppResult<()> {
         let conn = self.lock()?;
+        if let Some(host) = host {
+            conn.execute(
+                "INSERT INTO secret_repairs(connection_id, repaired, needs_check, shown, rebuilt_host)
+                 VALUES(?1, 1, 0, 0, ?2)
+                 ON CONFLICT(connection_id) DO UPDATE SET repaired = 1, shown = 0, rebuilt_host = ?2",
+                params![id, host],
+            )
+            .map_err(io_err)?;
+            return Ok(());
+        }
         let sql = if repaired {
             "INSERT INTO secret_repairs(connection_id, repaired, needs_check, shown) VALUES(?1, 1, ?2, 0)
              ON CONFLICT(connection_id) DO UPDATE SET
@@ -437,6 +455,18 @@ impl ConnectionStore {
         Ok(())
     }
 
+    /// Whether connection `id` was rebuilt by the repair and not saved since (then it is not
+    /// opened: [`REBUILT_CHECK`]).
+    pub fn is_rebuilt(&self, id: &str) -> AppResult<bool> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM secret_repairs WHERE connection_id = ?1 AND rebuilt_host IS NOT NULL)",
+            params![id],
+            |r| r.get(0),
+        )
+        .map_err(io_err)
+    }
+
     /// The names of the connections whose repair notice is due, marked shown: one window,
     /// once. Names only, never a value.
     pub fn take_repair_notice(&self) -> AppResult<RepairNotice> {
@@ -446,16 +476,21 @@ impl ConnectionStore {
         {
             let mut stmt = tx
                 .prepare(
-                    "SELECT c.name, r.repaired, r.needs_check FROM secret_repairs r
+                    "SELECT c.name, r.repaired, r.needs_check, r.rebuilt_host FROM secret_repairs r
                      JOIN connections c ON c.id = r.connection_id
                      WHERE r.shown = 0 ORDER BY c.name COLLATE NOCASE, c.id",
                 )
                 .map_err(io_err)?;
             let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?)))
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, Option<String>>(3)?))
+                })
                 .map_err(io_err)?;
             for row in rows {
-                let (name, repaired, check) = row.map_err(io_err)?;
+                let (name, repaired, check, rebuilt_host) = row.map_err(io_err)?;
+                if let Some(host) = rebuilt_host {
+                    notice.rebuilt.push(RebuiltConnection { name: name.clone(), host });
+                }
                 if repaired {
                     notice.repaired.push(name.clone());
                 }
@@ -839,7 +874,7 @@ struct Found {
 fn looks_like_server(host: &str) -> bool {
     !host.is_empty()
         && !not_a_host(host)
-        && (host.contains('.') || host == "localhost" || host.contains(':'))
+        && (host.contains('.') || host.eq_ignore_ascii_case("localhost") || host.contains(':'))
 }
 
 /// The trace an earlier import left of `scheme://user:1234/<rest of password>@host[:port][/db]`
@@ -1012,6 +1047,8 @@ fn db_secret_stored(secrets: &dyn SecretStore, id: &str) -> bool {
 pub struct LeakRepair {
     pub repaired: Vec<String>,
     pub check: Vec<String>,
+    /// Rebuilt from an earlier cut-short import (also in `repaired`).
+    pub rebuilt: Vec<String>,
 }
 
 /// The notice of a repair (`connections_repair_notice`): connection NAMES, never a value.
@@ -1022,7 +1059,21 @@ pub struct RepairNotice {
     pub repaired: Vec<String>,
     /// Their settings may hold part of a password: to check by hand.
     pub check: Vec<String>,
+    /// Their host, user and database were rebuilt from an earlier cut-short import: to check
+    /// before connecting (they are not opened until saved again).
+    pub rebuilt: Vec<RebuiltConnection>,
 }
+
+/// A connection rebuilt by the repair: its name and its new host (never a secret).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RebuiltConnection {
+    pub name: String,
+    pub host: String,
+}
+
+/// Why a connection rebuilt by the repair is not opened before it is saved again: fixed text.
+pub const REBUILT_CHECK: &str = "this connection was rebuilt from a connection URL imported by an earlier version: check its host, user and database in its form and save it before connecting";
 
 /// Repairs the saved connections that hold a password in a saved field (#483: a URL typed
 /// or pasted in a host field by an earlier build, a password cut into a database): each such
@@ -1034,14 +1085,17 @@ pub fn repair_leaked_secrets(store: &ConnectionStore, secrets: &dyn SecretStore)
     let mut out = LeakRepair::default();
     for cfg in store.list()? {
         let (mut fixed, mut found) = scrub(&cfg);
+        let mut rebuilt = None;
         if let Some((restored, password)) = found.cut_short.take() {
-            if db_secret_stored(secrets, &cfg.id) {
-                // A stored password is never sent to a host this repair would only guess.
+            // Only a connection whose password lives in the keyring and is not stored yet: a
+            // stored one, or one typed at each connect, would go to a host this repair rebuilt.
+            if fixed.password_mode != PasswordMode::Keyring || db_secret_stored(secrets, &cfg.id) {
                 found.check = true;
             } else {
                 fixed = restored;
                 found.db = found.db.take().or(Some(password));
                 found.guessed_host = false;
+                rebuilt = Some(fixed.host.clone());
             }
         }
         if found.guessed_host {
@@ -1073,7 +1127,10 @@ pub fn repair_leaked_secrets(store: &ConnectionStore, secrets: &dyn SecretStore)
         // Said only when a password was found (moved or removed), not for a host merely tidied;
         // a row to check is said in the same start, changed or not.
         let repaired = found.db.is_some() || found.ssh.is_some() || found.dropped;
-        if repaired || found.check {
+        if let Some(host) = &rebuilt {
+            store.remember_rebuilt(&fixed.id, true, false, Some(host))?;
+            out.rebuilt.push(fixed.id.clone());
+        } else if repaired || found.check {
             store.remember_repair(&fixed.id, repaired, found.check)?;
         }
         if found.check {
@@ -1198,6 +1255,11 @@ pub fn save_connection(
         }
     }
     store.upsert(&cfg)?;
+    // Saved from its form: a connection the repair rebuilt was checked (#483).
+    store.with_conn(|c| {
+        c.execute("UPDATE secret_repairs SET rebuilt_host = NULL WHERE connection_id = ?1", params![cfg.id])
+            .map_err(io_err)
+    })?;
     Ok(cfg)
 }
 
@@ -2593,7 +2655,7 @@ mod tests {
         let cut = stored_as_before(&store, "cut", cut);
         sec.set(&SecretKey::new("cut", SecretKind::DbPassword), "Tablemax-test-1").unwrap();
         let done = repair_leaked_secrets(&store, &sec).unwrap();
-        assert_eq!(done, LeakRepair { repaired: vec![], check: vec!["cut".into(), "ops".into()] });
+        assert_eq!(done, LeakRepair { check: vec!["cut".into(), "ops".into()], ..Default::default() });
         assert_eq!(store.get("ops").unwrap(), ops);
         assert_eq!(store.get("cut").unwrap(), cut);
         for id in ["ops", "cut"] {
@@ -2651,5 +2713,54 @@ mod tests {
         assert_eq!((c.host.as_str(), c.password_mode), ("db.example.com", PasswordMode::Ask));
         drop(store);
         assert!(!files_hold(dir.path(), "fixture"));
+    }
+
+    #[test]
+    fn a_connection_that_asks_for_its_password_is_never_rebuilt() {
+        // Third pass on #586: under Ask the password typed at the next connect would go to the
+        // rebuilt host. Any host, `LOCALHOST` in capitals too.
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = MemorySecretStore::new();
+        let hosts = ["db", "pg-prod", "intranet", "DB-PROD", "db_1", "LOCALHOST"];
+        let mut before = Vec::new();
+        for (i, host) in hosts.iter().enumerate() {
+            let mut c = imported(DriverKind::Postgres);
+            (c.host, c.user, c.password_mode) = (host.to_string(), String::new(), PasswordMode::Ask);
+            c.database = Some("ops@example.com".into());
+            before.push(stored_as_before(&store, &format!("ask{i}"), c));
+        }
+        let done = repair_leaked_secrets(&store, &sec).unwrap();
+        assert!(done.repaired.is_empty() && done.rebuilt.is_empty());
+        assert_eq!(done.check.len(), hosts.len());
+        for c in before {
+            assert_eq!(store.get(&c.id).unwrap(), c, "{}", c.host);
+            assert!(!store.is_rebuilt(&c.id).unwrap());
+        }
+        assert!(store.take_repair_notice().unwrap().rebuilt.is_empty());
+    }
+
+    #[test]
+    fn a_rebuilt_connection_is_named_with_its_new_host_and_waits_for_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = MemorySecretStore::new();
+        let mut c = imported(DriverKind::Postgres);
+        (c.host, c.port, c.user) = ("app".into(), 1234, String::new());
+        c.database = Some("fixture-db@db.example.com/shop".into());
+        c.name = "Old import".into();
+        stored_as_before(&store, "old", c);
+        let done = repair_leaked_secrets(&store, &sec).unwrap();
+        assert_eq!((done.repaired.as_slice(), done.rebuilt.as_slice()), (&["old".to_string()][..], &["old".to_string()][..]));
+        let fixed = store.get("old").unwrap();
+        assert_eq!((fixed.host.as_str(), fixed.user.as_str()), ("db.example.com", "app"));
+        assert!(store.is_rebuilt("old").unwrap());
+        let notice = store.take_repair_notice().unwrap();
+        assert_eq!(notice.rebuilt, [RebuiltConnection { name: "Old import".into(), host: "db.example.com".into() }]);
+        assert_eq!(notice.repaired, ["Old import"]);
+        assert!(!format!("{notice:?}").contains("fixture"));
+        // Saved from its form: checked, it connects again.
+        save_connection(&store, &sec, fixed, None, None).unwrap();
+        assert!(!store.is_rebuilt("old").unwrap());
     }
 }

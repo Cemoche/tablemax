@@ -273,8 +273,9 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
 });
 
 test("RepairNotice: connection names only (store::RepairNotice, #483)", () => {
-  const n: RepairNotice = JSON.parse('{"repaired":["Prod"],"check":[]}');
-  expect(Object.keys(n).sort()).toEqual(["check", "repaired"]);
+  const n: RepairNotice = JSON.parse('{"repaired":["Prod"],"check":[],"rebuilt":[{"name":"Prod","host":"db.example.com"}]}');
+  expect(Object.keys(n).sort()).toEqual(["check", "rebuilt", "repaired"]);
+  expect(Object.keys(n.rebuilt[0]).sort()).toEqual(["host", "name"]);
 });
 
 // Literal JSON of ConnectionConfig with SSL and SSH, as store.rs serialises it

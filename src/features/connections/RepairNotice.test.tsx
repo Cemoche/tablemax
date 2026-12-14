@@ -13,11 +13,18 @@ beforeEach(() => {
 });
 
 test("names the repaired connections and those to check, says to change the password, then goes on Dismiss", async () => {
-  vi.mocked(ipc.connectionsRepairNotice).mockResolvedValue({ repaired: ["Prod", "Billing"], check: ["Legacy"] });
+  vi.mocked(ipc.connectionsRepairNotice).mockResolvedValue({
+    repaired: ["Prod", "Billing"],
+    check: ["Legacy"],
+    rebuilt: [{ name: "Billing", host: "db.example.com" }],
+  });
   render(<RepairNotice />);
   const status = await screen.findByRole("status");
   expect(status).toHaveTextContent(strings.secretRepair.repaired(["Prod", "Billing"]));
   expect(status).toHaveTextContent(strings.secretRepair.check(["Legacy"]));
+  // A rebuilt one is named apart, with its new host, and says it does not connect until saved.
+  expect(status).toHaveTextContent(strings.secretRepair.rebuilt([{ name: "Billing", host: "db.example.com" }]));
+  expect(strings.secretRepair.rebuilt([{ name: "B", host: "h.example" }])).toMatch(/now host h\.example.*rebuilt.*save it/);
   expect(strings.secretRepair.repaired(["x"])).toMatch(/change it/i);
   await userEvent.click(screen.getByRole("button", { name: strings.secretRepair.dismiss }));
   expect(screen.queryByRole("status")).toBeNull();
@@ -26,7 +33,7 @@ test("names the repaired connections and those to check, says to change the pass
 
 test("many or long names: five at most, each cut, then how many more", async () => {
   const names = Array.from({ length: 8 }, (_, i) => `${i}${"x".repeat(200)}`);
-  vi.mocked(ipc.connectionsRepairNotice).mockResolvedValue({ repaired: names, check: [] });
+  vi.mocked(ipc.connectionsRepairNotice).mockResolvedValue({ repaired: names, check: [], rebuilt: [] });
   render(<RepairNotice />);
   const text = (await screen.findByRole("status")).textContent ?? "";
   expect(text).toContain("and 3 more");
@@ -35,7 +42,7 @@ test("many or long names: five at most, each cut, then how many more", async () 
 });
 
 test("nothing to say: nothing shown, and a failed call shows nothing either", async () => {
-  vi.mocked(ipc.connectionsRepairNotice).mockResolvedValue({ repaired: [], check: [] });
+  vi.mocked(ipc.connectionsRepairNotice).mockResolvedValue({ repaired: [], check: [], rebuilt: [] });
   const { container, unmount } = render(<RepairNotice />);
   await Promise.resolve();
   expect(container.innerHTML).toBe("");
