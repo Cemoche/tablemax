@@ -79,6 +79,7 @@ import type {
   WorkspaceInfo,
   XAxis,
 } from "./types";
+import type { SessionSecurity, TlsState } from "./types";
 import { RESIZE_DIRECTIONS, type ResizeDirection } from "./types";
 import type { ExportRequest, TransferEvent, TransferStart } from "./types";
 import type { RepairNotice } from "./types";
@@ -342,6 +343,7 @@ test("ExportRequest fixtures", () => {
 test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
   const info: WorkspaceInfo = JSON.parse(
     '{"workspaceId":"w","connectionId":"c","dialect":"sqlite","serverVersion":"3","database":null,' +
+      '"security":{"tls":"notApplicable","sshTunnel":false},' +
       '"capabilities":{"keyValue":false,"sqlEditor":true,"gridEditing":true,"routines":true,"ddl":true,"foreignKeys":true,' +
       '"documents":false,"databaseSwitch":false,"throughput":false,"structureEditing":false,"boards":false,"diagrams":false,' +
       '"users":false,"processes":false}}',
@@ -368,6 +370,11 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
   const docs: WorkspaceInfo = { ...info, dialect: null, capabilities: { ...caps, documents: true } };
   expect(docs.dialect).toBeNull();
   expect(info.database).toBeNull();
+  const security: SessionSecurity = info.security;
+  expect(security).toEqual({ tls: "notApplicable", sshTunnel: false });
+  // Every TlsState of driver/tls.rs (its serde test negotiated_state_follows_the_handshake_not_the_mode).
+  const states: TlsState[] = ["verified", "verifiedCa", "unverified", "off", "notApplicable", "unknown"];
+  expect(states).toHaveLength(6);
   const n: RowCount = { t: "estimate", v: 5 };
   expect(n.t).toBe("estimate");
   const c: ConnectionConfig = {
@@ -869,14 +876,29 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
       {"kind":"tableRebuild"},
       {"kind":"nonTransactional"},
       {"kind":"notStrictSqlMode"},
-      {"kind":"indexesAffected","names":["i"]}
+      {"kind":"indexesAffected","names":["i"]},
+      {"kind":"constraintsAffected","names":["t_f_fkey","t_f_check"]},
+      {"kind":"sequenceTypeKept","column":"id","sequence":"t_id_seq","typeName":"integer"}
     ]
   }`);
   expect(preview.statements).toEqual([`ALTER TABLE "t" DROP COLUMN "f"`]);
   const notes: DdlNote[] = preview.notes;
   const affected = notes[3];
   if (affected.kind === "indexesAffected") expect(affected.names).toEqual(["i"]);
-  expect(notes.map((n) => n.kind)).toEqual(["tableRebuild", "nonTransactional", "notStrictSqlMode", "indexesAffected"]);
+  const constraints = notes[4];
+  if (constraints.kind === "constraintsAffected") expect(constraints.names).toEqual(["t_f_fkey", "t_f_check"]);
+  const sequence = notes[5];
+  if (sequence.kind === "sequenceTypeKept") {
+    expect([sequence.column, sequence.sequence, sequence.typeName]).toEqual(["id", "t_id_seq", "integer"]);
+  }
+  expect(notes.map((n) => n.kind)).toEqual([
+    "tableRebuild",
+    "nonTransactional",
+    "notStrictSqlMode",
+    "indexesAffected",
+    "constraintsAffected",
+    "sequenceTypeKept",
+  ]);
   const failed: StructureOutcome = JSON.parse(
     '{"applied":false,"failedIndex":1,"error":{"kind":"query","message":"boom"},"committed":0}',
   );

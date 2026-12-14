@@ -69,6 +69,33 @@ test("quit_wording_when_quitting", async () => {
   expect(screen.getByRole("button", { name: w.cancel })).toBeInTheDocument();
 });
 
+test("system_request_says_the_log_out_was_stopped: one more sentence, only for the system's quit", async () => {
+  // A log out, restart or shut down of macOS that a question interrupted does not resume
+  // after the answer (#585): the question says so, after what would be lost.
+  ask(req({ quitting: true, systemRequest: true }));
+  const { unmount } = render(<CloseConfirm />);
+  const dialog = await screen.findByRole("dialog", { name: "Quit TableMax?" });
+  expect(w.systemStopped).toMatch(/log out, restart or shut down/);
+  expect(dialog).toHaveTextContent(
+    `3 pending changes in 2 tabs (public.orders, public.items) are not committed and will be discarded. ${w.systemStopped}`,
+  );
+  const described = dialog.getAttribute("aria-describedby");
+  expect(described && document.getElementById(described)).toHaveTextContent(w.systemStopped);
+  expect(screen.getByRole("button", { name: "Discard and Quit" })).toBeInTheDocument();
+  act(() => useWindowClose.getState().cancel());
+  unmount();
+
+  // The user's own Quit, or a window close: not a word of it.
+  for (const r of [req({ quitting: true }), req({ quitting: true, systemRequest: false }), req({ systemRequest: true })]) {
+    ask(r);
+    const { unmount: done } = render(<CloseConfirm />);
+    const shown = await screen.findByRole("dialog");
+    expect(shown).not.toHaveTextContent(w.systemStopped);
+    act(() => useWindowClose.getState().cancel());
+    done();
+  }
+});
+
 test("escape_cancels: once, and the question closes", async () => {
   const answered = ask(req());
   render(<CloseConfirm />);

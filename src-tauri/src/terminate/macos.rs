@@ -18,9 +18,16 @@
 //! keep running: Tauri's messages get through (`tests/macos_terminate.rs`), and the pages'
 //! answers should too, by the same run loop (checked by hand, not by CI).
 //!
-//! What the compiler cannot check here is three blocks: the function pointer handed to the
-//! runtime, the `class_addMethod` call, and the run loop block that carries an answer (see
-//! their SAFETY comments). No other Objective-C method, class or object is touched.
+//! Which request it is (#585): the quit Apple event AppKit is handling, if any, read from
+//! `NSAppleEventManager.currentAppleEvent` with its `kAEQuitReason` (log out, restart, shut
+//! down; [`current_apple_event`], decided by `terminate::requested_by_the_system`).
+//! `objc2-foundation` is not a dependency of the app (only of its tests, without those
+//! classes), so these getters are sent with `msg_send!` by their documented selectors.
+//!
+//! What the compiler cannot check here is four blocks: the function pointer handed to the
+//! runtime, the `class_addMethod` call, the run loop block that carries an answer, and the
+//! reads of the current Apple event (see their SAFETY comments). No other Objective-C
+//! method, class or object is touched, and nothing is written to the event.
 
 use std::ffi::CString;
 use std::io::Write;
@@ -28,15 +35,18 @@ use std::sync::OnceLock;
 
 use block2::RcBlock;
 use objc2::encode::Encode;
+use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
-use objc2::{MainThreadMarker, sel};
+use objc2::{MainThreadMarker, msg_send, sel};
 use objc2_app_kit::{NSApplication, NSApplicationTerminateReply};
 use objc2_core_foundation::{CFRunLoop, kCFRunLoopCommonModes};
 
 use crate::close_gate::TerminateReply;
+use crate::terminate::{CurrentAppleEvent, apple_event, requested_by_the_system};
 
-/// What the added method asks: the reply to give AppKit.
-pub type Handler = Box<dyn Fn() -> TerminateReply + Send + Sync>;
+/// What the added method asks: the reply to give AppKit. Its argument: the request is the
+/// system's (log out, restart, shut down), `terminate::requested_by_the_system`.
+pub type Handler = Box<dyn Fn(bool) -> TerminateReply + Send + Sync>;
 
 static HANDLER: OnceLock<Handler> = OnceLock::new();
 
@@ -145,8 +155,10 @@ extern "C" fn should_terminate(
     let reply = match HANDLER.get() {
         // Unreachable: the method is added once the handler is set.
         None => TerminateReply::Now,
-        Some(handler) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(handler))
-            .unwrap_or_else(|_| {
+        Some(handler) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handler(requested_by_the_system(current_apple_event()))
+        }))
+        .unwrap_or_else(|_| {
                 let _ = writeln!(
                     std::io::stderr(),
                     "tablemax: the quit request could not be handled, the app stays open"
@@ -158,6 +170,56 @@ extern "C" fn should_terminate(
         TerminateReply::Now => NSApplicationTerminateReply::TerminateNow,
         TerminateReply::Later(_) => NSApplicationTerminateReply::TerminateLater,
         TerminateReply::Cancel => NSApplicationTerminateReply::TerminateCancel,
+    }
+}
+
+/// The Apple event AppKit is handling, read on the main thread inside
+/// `applicationShouldTerminate:`: none for ⌘Q (our menu calls `terminate:` from Rust) or
+/// when no event is being handled. The quit reason is the attribute `kAEQuitReason`
+/// (loginwindow's), else a parameter of that keyword (`AERegistry.h` documents it as one),
+/// read as an enumeration, a type code or a 32-bit integer, whichever coerces first (0:
+/// none). Every object may be nil and is checked; each is retained for this function only.
+pub fn current_apple_event() -> Option<CurrentAppleEvent> {
+    // Off the main thread AppKit's event state is not ours to read.
+    MainThreadMarker::new()?;
+    let manager_class = AnyClass::get(c"NSAppleEventManager")?;
+    // SAFETY: on the main thread (checked above), where AppKit dispatches Apple events.
+    // Each message is a documented getter with the selector, argument and return types of
+    // Foundation's headers: `+[NSAppleEventManager sharedAppleEventManager]` and
+    // `-currentAppleEvent` (nullable objects), `-[NSAppleEventDescriptor eventClass]` /
+    // `-eventID` (`AEEventClass` / `AEEventID`, FourCharCode = UInt32), `-attributeDescriptor
+    // ForKeyword:` / `-paramDescriptorForKeyword:` (`AEKeyword` = UInt32 in, nullable object
+    // out), `-enumCodeValue` / `-typeCodeValue` (`OSType` = UInt32) and `-int32Value`
+    // (SInt32). Objects come back as `Option<Retained<_>>`: nil is `None`, never
+    // dereferenced, and each is released when this block ends (no cycle, nothing kept).
+    // `currentAppleEvent` is non-nil only while AppKit handles an event, and is an Apple
+    // event then: the getters that require one are only sent to it.
+    unsafe {
+        let manager: Option<Retained<AnyObject>> = msg_send![manager_class, sharedAppleEventManager];
+        let event: Option<Retained<AnyObject>> = msg_send![&*manager?, currentAppleEvent];
+        let event = event?;
+        let class: u32 = msg_send![&*event, eventClass];
+        let id: u32 = msg_send![&*event, eventID];
+        let mut reason = 0;
+        if class == apple_event::CORE_EVENT_CLASS && id == apple_event::QUIT_APPLICATION {
+            let keyword: u32 = apple_event::QUIT_REASON;
+            let attribute: Option<Retained<AnyObject>> =
+                msg_send![&*event, attributeDescriptorForKeyword: keyword];
+            let descriptor: Option<Retained<AnyObject>> = match attribute {
+                Some(attribute) => Some(attribute),
+                None => msg_send![&*event, paramDescriptorForKeyword: keyword],
+            };
+            if let Some(descriptor) = descriptor {
+                let as_enum: u32 = msg_send![&*descriptor, enumCodeValue];
+                let as_type: u32 = msg_send![&*descriptor, typeCodeValue];
+                let as_int: i32 = msg_send![&*descriptor, int32Value];
+                reason = [as_enum, as_type, as_int as u32]
+                    .into_iter()
+                    .find(|&code| code != 0)
+                    .unwrap_or(0);
+            }
+        }
+        Some(CurrentAppleEvent { class, id, reason })
     }
 }
 

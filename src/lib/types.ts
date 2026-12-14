@@ -679,7 +679,11 @@ export type DdlNote =
   /** MySQL / MariaDB without a strict sql_mode: a type change may truncate values silently. */
   | { kind: "notStrictSqlMode" }
   /** Indexes the commit drops along with a dropped column. */
-  | { kind: "indexesAffected"; names: string[] };
+  | { kind: "indexesAffected"; names: string[] }
+  /** Foreign keys and CHECK constraints the commit drops along with a dropped column (PostgreSQL). */
+  | { kind: "constraintsAffected"; names: string[] }
+  /** A serial column changes type; the sequence it owns keeps its own type (PostgreSQL). */
+  | { kind: "sequenceTypeKept"; column: string; sequence: string; typeName: string };
 
 /** The exact SQL a structure commit runs (never executed by the preview). */
 export interface StructurePreview {
@@ -748,6 +752,21 @@ export interface WorkspaceInfo {
   serverVersion: string;
   /** Database the browse connection is on; null when unknown or not applicable. */
   database: string | null;
+  /** What the browse connection really negotiated (#612); refreshed by every (re)connect. */
+  security: SessionSecurity;
+}
+
+/**
+ * What an open session's handshake negotiated (driver/tls.rs `TlsState`, #612): TLS with a
+ * verified certificate (`verifiedCa`: its chain only, not the host name), TLS accepting any certificate, clear text, no network (SQLite), or
+ * not reported by the driver (the configured mode's wording applies then).
+ */
+export type TlsState = "verified" | "verifiedCa" | "unverified" | "off" | "notApplicable" | "unknown";
+
+/** manager.rs `SessionSecurity`: the TLS state, and whether the session went through the SSH tunnel. */
+export interface SessionSecurity {
+  tls: TlsState;
+  sshTunnel: boolean;
 }
 
 /** What a page learns when it loads (commands.rs WindowReady, `windowReady`). */

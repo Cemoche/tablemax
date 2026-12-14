@@ -1284,6 +1284,11 @@ export const strings = {
         notStrictSqlMode:
           "The server's SQL mode is not strict: a type change may cut or change stored values without an error.",
         indexesAffected: (names: string) => `Dropping a column also drops these indexes: ${names}`,
+        constraintsAffected: (names: string) =>
+          `Dropping a column also drops these foreign keys and CHECK constraints: ${names}`,
+        /** A serial column whose type changes keeps its sequence's type (PostgreSQL). */
+        sequenceTypeKept: (column: string, sequence: string, typeName: string) =>
+          `The type of ${column} changes but its sequence ${sequence} stays ${typeName}: new values still stop at the largest ${typeName}.`,
         /** A note of a kind this version cannot explain: said, with its kind, never hidden. */
         unknown: (kind: string) => `The database reports something this version cannot explain (${kind}).`,
         /** The names past the ones listed. */
@@ -1615,6 +1620,11 @@ export const strings = {
       /** The pending state could not be read: nothing is known about what would be lost. */
       unchecked: "TableMax could not check what is pending in this window: closing may lose changes or interrupt work.",
       saveFailed: "The session could not be saved: this window's tabs may not come back at the next start.",
+      /**
+       * #585: macOS asked to quit for a log out, restart or shut down, and this question stopped
+       * it. It does not resume by itself, whatever the answer.
+       */
+      systemStopped: "The log out, restart or shut down of macOS was stopped: once you have chosen, start it again.",
     },
     // Plan 4 review fixes: the restored database could not be selected again.
     databaseFallback: (wanted: string, actual: string | null) =>
@@ -1867,6 +1877,24 @@ export const strings = {
     unverified: "Certificate not verified",
     /** The tooltip: the state, then what it means. */
     tip: (label: string, consequence: string) => `${label}. ${consequence}`,
+    /**
+     * What the open session's handshake negotiated (#612), in the connection popover's TLS
+     * row when no indicator already says it.
+     */
+    session: {
+      verified: "Encrypted, certificate verified",
+      /** verify-ca: the chain is checked, not the name of the host that presents it. */
+      verifiedCa: "Encrypted, certificate issuer checked, host name not checked",
+      unverified: "Encrypted, certificate not verified",
+      /**
+       * prefer that got TLS: true of the browse connection now; a later one (a query tab, a
+       * rebuilt connection) runs its own prefer and may fall back to clear text.
+       */
+      encryptedNowOnly: "This connection is encrypted now; later ones may not be",
+      off: "Not encrypted",
+      /** Through an SSH tunnel: the tunnel encrypts up to the SSH server, not beyond it. */
+      offPastSsh: "Not encrypted past the SSH server",
+    },
   },
   connectionPopover: {
     label: "Connection details",
