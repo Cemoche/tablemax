@@ -13,6 +13,7 @@ import type {
   EnvTag,
   ObjectRef,
   SafeMode,
+  SessionSecurity,
   WorkspaceInfo,
 } from "../lib/types";
 import { useBoardDocs } from "./boardDocs";
@@ -170,6 +171,12 @@ export interface Workspace {
   serverVersion?: string | null;
   /** Database the workspace browses (WorkspaceInfo.database); restored as is. */
   database: string | null;
+  /**
+   * What the browse connection negotiated at its last (re)connect (WorkspaceInfo.security,
+   * #612); null once it disconnects, absent on a restored workspace. Read it through
+   * `liveSecurity`, which only trusts it while connected.
+   */
+  security?: SessionSecurity | null;
   schemas: string[];
   currentSchema: string | null;
   tabs: Tab[];
@@ -1047,6 +1054,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       status: "connected",
       serverVersion: info.serverVersion,
       database: info.database,
+      security: info.security,
       schemas,
       currentSchema: capabilitiesOf({ capabilities: info.capabilities, dialect: info.dialect, kind: cfg.kind }).keyValue
         ? defaultKeyValueSchema(schemas, info.database)
@@ -1138,7 +1146,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     sshSecret: string | null,
     acceptFingerprint: string | null,
   ) => {
-    const status = (st: WorkspaceStatus) => update(placeholderId, (w) => ({ ...w, status: st }));
+    const status = (st: WorkspaceStatus) =>
+      update(placeholderId, (w) => ({ ...w, status: st, ...(st === "disconnected" && { security: null }) }));
     status("connecting");
     let info: WorkspaceInfo;
     let schemas: string[];
@@ -1191,6 +1200,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
               status: "connected",
               serverVersion: info.serverVersion,
               database,
+              security: info.security,
               schemas,
               currentSchema:
                 w.currentSchema !== null && schemas.includes(w.currentSchema)
@@ -1242,7 +1252,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       // Like a failed connect: disconnected, its id a placeholder from now on.
       void ipc.workspaceClose(wsId).catch(() => {});
       forgetSessions(wsId);
-      update(wsId, (w) => ({ ...w, status: "disconnected" }));
+      update(wsId, (w) => ({ ...w, status: "disconnected", security: null }));
       throw e;
     }
     if (!get().workspaces.some((w) => w.id === wsId)) {
@@ -1259,6 +1269,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       status: "connected",
       serverVersion: info.serverVersion,
       database,
+      security: info.security,
       schemas,
       currentSchema:
         w.currentSchema !== null && schemas.includes(w.currentSchema)
@@ -1409,13 +1420,17 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
           schemas = await ipc.schemasList(wsId);
         } catch (e) {
           const notice = strings.workspace.schemasFailedAfterSwitch(db, toAppError(e).message);
-          update(wsId, (w) => normalizeSplit({ ...w, database: db, schemas: [], currentSchema: null, notice }));
+          update(wsId, (w) =>
+            normalizeSplit({ ...w, database: db, security: info.security, schemas: [], currentSchema: null, notice }),
+          );
           return;
         }
         update(wsId, (w) =>
           normalizeSplit({
             ...w,
             database: db,
+            // A new browse connection: its own handshake (#612).
+            security: info.security,
             schemas,
             currentSchema: defaultSchema(w.dialect, schemas, db),
           }),

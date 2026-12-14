@@ -1463,6 +1463,7 @@ test("reconnect_recovers_both_panes (#123): one Reconnect, both panes load their
   expect(screen.queryAllByTestId("grid")).toHaveLength(0);
   const info: WorkspaceInfo = {
     workspaceId: "w1",
+    security: { tls: "unknown" as const, sshTunnel: false },
     connectionId: "c1",
     dialect: "postgres",
     serverVersion: "16",

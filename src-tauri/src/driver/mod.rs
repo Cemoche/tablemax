@@ -359,6 +359,12 @@ pub trait SessionBase: Send + Sync {
     fn is_lost(&self) -> bool {
         false
     }
+    /// What the session's handshake negotiated (#612): TLS with or without a verified
+    /// certificate, or clear text. `Unknown` for a driver that does not report it (the
+    /// interface then keeps the configured mode's wording).
+    fn tls_state(&self) -> tls::TlsState {
+        tls::TlsState::Unknown
+    }
     /// Tables, views and their columns (definition order) of `schema` in one query,
     /// for completion and the palette. `None` = the default schema of the engine.
     async fn catalog(&self, schema: Option<&str>) -> AppResult<Catalog>;
