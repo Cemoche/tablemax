@@ -180,21 +180,27 @@ async fn cancel_job(job: &Job) -> AppResult<()> {
     let _end = EndLoop(job);
     let mut finished = job.finished.subscribe();
     let deadline = Instant::now() + CANCEL_TIMEOUT;
-    let mut last_err = None;
+    // The driver's last answer; `None` until it answered once.
+    let mut last: Option<AppResult<()>> = None;
     while !*finished.borrow() {
         let now = Instant::now();
         if now >= deadline {
-            return last_err.map_or(Ok(()), Err);
+            return last.unwrap_or(Ok(()));
         }
         if let Some(canceller) = job.canceller() {
-            last_err = match tokio::time::timeout(deadline - now, canceller.cancel()).await {
-                Ok(Ok(())) => None,
-                Ok(Err(e)) => Some(e),
-                Err(_) => Some(AppError::new(
-                    ErrorKind::Connection,
-                    "cancel request timed out",
-                )),
-            };
+            match tokio::time::timeout(deadline - now, canceller.cancel()).await {
+                Ok(answer) => last = Some(answer),
+                // Cut by the deadline: a failure only when the driver never answered at
+                // all. A re-send in flight at the deadline is no answer, and must not
+                // turn a delivered cancel into an error (#642).
+                Err(_) if last.is_none() => {
+                    last = Some(Err(AppError::new(
+                        ErrorKind::Connection,
+                        "cancel request timed out",
+                    )));
+                }
+                Err(_) => {}
+            }
         }
         let next = (now + CANCEL_RESEND_INTERVAL).min(deadline);
         let _ = tokio::time::timeout_at(next, finished.wait_for(|done| *done)).await;
@@ -251,7 +257,10 @@ impl Transfers {
     /// Cancels the job: raises its flag, then sends its driver cancel and re-sends it every
     /// [`CANCEL_RESEND_INTERVAL`] until the job ends, for at most [`CANCEL_TIMEOUT`]
     /// (like `changes_cancel`). An unknown or finished job is `Ok`. At the deadline the
-    /// flag stays raised; the last canceller error, if any, is returned.
+    /// flag stays raised (an export then ends `cancelled`, its file abandoned) and the
+    /// driver's last answer is returned: its error, or `Ok` when it accepted the cancel.
+    /// A re-send cut by the deadline is not an answer; a first send that never answered
+    /// is "cancel request timed out".
     pub async fn cancel(&self, job_id: &str) -> AppResult<()> {
         let job = lock(&self.jobs).get(job_id).cloned();
         match job {
@@ -467,6 +476,79 @@ mod tests {
         t.cancel(&job.id).await.unwrap();
         t.cancel("unknown").await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// A driver cancel that answers after `takes` with `answer`, `calls` counting the sends.
+    struct SlowCanceller {
+        takes: Duration,
+        answer: fn() -> AppResult<()>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Canceller for SlowCanceller {
+        async fn cancel(&self) -> AppResult<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.takes).await;
+            (self.answer)()
+        }
+    }
+
+    /// Installs a [`SlowCanceller`] on a job that never ends by itself (its statement goes
+    /// on after the cancel, as a MySQL read does while the client reads what the server
+    /// already sent); returns the job's guard and the call count.
+    fn slow_cancel(
+        t: &Transfers,
+        takes: Duration,
+        answer: fn() -> AppResult<()>,
+    ) -> (JobGuard, Arc<AtomicUsize>) {
+        let guard = t.begin("w", JobKind::Export).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        guard.set_canceller(Arc::new(SlowCanceller {
+            takes,
+            answer,
+            calls: calls.clone(),
+        }));
+        (guard, calls)
+    }
+
+    /// The cancel was delivered, but the job is still ending at the deadline, and the
+    /// re-send in flight then is cut by the deadline itself: that cut is not an answer of
+    /// the driver, so the cancel is not reported as failed (#642: the job ends `cancelled`
+    /// on its own; an error would show "cancel request timed out" for a cancel that worked).
+    #[tokio::test(start_paused = true)]
+    async fn a_resend_cut_by_the_deadline_is_not_a_failure() {
+        let t = Transfers::new();
+        // 150 ms per send: one of them is in flight at the 5 s deadline.
+        let (guard, calls) = slow_cancel(&t, Duration::from_millis(150), || Ok(()));
+        assert!(!CANCEL_TIMEOUT.as_millis().is_multiple_of(150));
+        let started = Instant::now();
+        t.cancel(&guard.id).await.unwrap();
+        assert_eq!(started.elapsed(), CANCEL_TIMEOUT);
+        assert!(calls.load(Ordering::SeqCst) > 1);
+        assert!(guard.is_cancelled() && !guard.is_finished());
+    }
+
+    /// A driver that never answered, or whose last answer was a failure, is reported.
+    #[tokio::test(start_paused = true)]
+    async fn an_undelivered_cancel_is_reported() {
+        let t = Transfers::new();
+        // The first send never answers before the deadline.
+        let (guard, calls) = slow_cancel(&t, 2 * CANCEL_TIMEOUT, || Ok(()));
+        let err = t.cancel(&guard.id).await.unwrap_err();
+        assert_eq!(
+            (err.kind, err.message.as_str()),
+            (ErrorKind::Connection, "cancel request timed out")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(guard.is_cancelled() && !guard.is_finished());
+        // Every send refused, the last one cut by the deadline: the refusal is reported.
+        let (guard, _) = slow_cancel(&t, Duration::from_millis(150), || {
+            Err(AppError::new(ErrorKind::Connection, "refused"))
+        });
+        let err = t.cancel(&guard.id).await.unwrap_err();
+        assert_eq!(err.message, "refused");
+        assert!(guard.is_cancelled() && !guard.is_finished());
     }
 
     #[tokio::test(start_paused = true)]
