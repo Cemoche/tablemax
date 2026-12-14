@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  isDbLoginRefused,
   isHostKeyChanged,
   isHostKeyUnknown,
   isPasswordRequired,
@@ -31,23 +32,43 @@ export interface FlowTarget {
   sshAuth: SshAuth | null;
   /** With no SSH secret typed, the backend uses the one in the keyring. */
   sshSecretStored: boolean;
+  /**
+   * The connection sends a DB password (Keyring or Ask; not SQLite, not "none"): a login the
+   * server refuses asks for it again.
+   */
+  dbPassword: boolean;
 }
 
-const NO_TARGET: FlowTarget = { host: "", sshAuth: null, sshSecretStored: false };
+const NO_TARGET: FlowTarget = { host: "", sshAuth: null, sshSecretStored: false, dbPassword: false };
 
 /** The flow target of `cfg`. */
 export function flowTarget(cfg: ConnectionConfig): FlowTarget {
+  const dbPassword = cfg.kind !== "sqlite" && cfg.passwordMode !== "none";
   const ssh = cfg.ssh;
-  if (!ssh) return NO_TARGET;
+  if (!ssh) return { ...NO_TARGET, dbPassword };
   return {
     host: ssh.port !== null ? `${ssh.host}:${ssh.port}` : ssh.host,
     sshAuth: ssh.auth,
     sshSecretStored: cfg.id !== "" && ssh.auth !== "agent" && ssh.secretMode === "keyring",
+    dbPassword,
   };
 }
 
-/** The prompt an error asks for, or null when the flow cannot continue. */
-function promptFor(err: AppError, secrets: FlowSecrets, target: FlowTarget): FlowPrompt | null {
+/**
+ * The secrets rule of Test, Save and Connect (#597), one place for all three: which prompt
+ * an error asks for, or null when the flow cannot continue.
+ *
+ * The backend decides when a secret is missing, the same way for the three (`manager.rs`
+ * `resolve_password`, `store::secret_follows`): Ask mode always; Keyring mode when nothing
+ * is typed and nothing stored follows the connection (a new one; another server, account or
+ * SSH target; TLS settings weaker than the stored ones); never when it is typed, or stored
+ * and still following. It answers "… required", asked here with no error line, or with the
+ * "not accepted" line when a secret was given. A login the server refused (a wrong or
+ * outdated password) asks again with the server's words; an SSH password refused too. A
+ * changed host key never asks (`start` rejects); an unknown one asks to be trusted.
+ */
+export function promptFor(err: AppError, secrets: FlowSecrets, target: FlowTarget): FlowPrompt | null {
+
   // A secret that was given (typed, or stored for the SSH one) was rejected: say so.
   const secret = (kind: SecretPromptKind, rejected: boolean): FlowPrompt => ({
     kind,
@@ -59,6 +80,7 @@ function promptFor(err: AppError, secrets: FlowSecrets, target: FlowTarget): Flo
   if (isSshPassphraseRequired(err)) return secret("sshPassphrase", sshGiven);
   // The server refused the SSH password (typed or stored): ask for it again.
   if (isSshAuthFailed(err) && target.sshAuth === "password") return secret("sshPassword", true);
+  if (isDbLoginRefused(err) && target.dbPassword) return { kind: "password", error: err.message };
   if (isHostKeyUnknown(err)) {
     return { kind: "hostKey", fingerprint: err.message, host: err.host ?? target.host };
   }
@@ -86,12 +108,16 @@ function answered(secrets: FlowSecrets, prompt: FlowPrompt, value: string): Flow
   }
 }
 
+/** What a flow's wait resolves with once `abort` (or a newer `start`) ended it. */
+const ABORTED = Symbol("aborted");
+
 /**
- * Runs `run` and, on each recognised error (password / SSH password / passphrase
- * required, SSH password refused, unknown host key), shows the matching prompt, keeps
- * the secrets already given and runs again. `start` resolves with run's result, or undefined when the user
- * cancels a prompt; it rejects with any other error — a changed host key rejects with
- * `strings.ssh.hostKeyChanged`, never prompting.
+ * Runs `run` and, on each recognised error (`promptFor`), shows the matching prompt, keeps
+ * the secrets already given and runs again. `start` resolves with run's result, or
+ * undefined when the user cancels a prompt; it rejects with any other error — a changed
+ * host key rejects with `strings.ssh.hostKeyChanged`, never prompting — and with the
+ * refusal itself when the user cancels the prompt that followed a refused login (DB or SSH
+ * password), so that the caller can say why it failed.
  *
  * `context` (e.g. the connection) is bound to one `start`: every attempt of that flow
  * gets it, and `context` exposes it while the flow's prompt is open. `target`
@@ -99,8 +125,10 @@ function answered(secrets: FlowSecrets, prompt: FlowPrompt, value: string): Flow
  * prompt when the backend does not name the server.
  *
  * Single flight: a new `start` supersedes the running flow, which then resolves
- * undefined without prompting, retrying or reporting its result or error, and never
- * touches the new flow's prompt.
+ * undefined at once, without waiting for its run, prompting, retrying or reporting its
+ * result or error, and never touches the new flow's prompt. `abort` does the same with no
+ * new flow (Cancel of a running Test, #597; the backend's attempt ends on its own timeouts
+ * and its answer is dropped), and so does an unmount.
  */
 export function useConnectFlow<C, T>(run: (secrets: FlowSecrets, context: C) => Promise<T>) {
   const [active, setActive] = useState<{ prompt: FlowPrompt; context: C } | null>(null);
@@ -110,6 +138,8 @@ export function useConnectFlow<C, T>(run: (secrets: FlowSecrets, context: C) => 
   const answerRef = useRef<((value: string | null) => void) | null>(null);
   /** Generation of the current flow; older flows are superseded. */
   const genRef = useRef(0);
+  /** Ends the current flow's wait for its run at once (a newer start, abort, unmount). */
+  const abortRef = useRef<() => void>(() => {});
 
   /** Closes the prompt and hands its answer (null = Cancel) to the waiting flow. */
   const settle = useCallback((value: string | null) => {
@@ -124,7 +154,13 @@ export function useConnectFlow<C, T>(run: (secrets: FlowSecrets, context: C) => 
       const tgt: FlowTarget = { ...NO_TARGET, ...target };
       const gen = ++genRef.current;
       const current = () => genRef.current === gen;
+      abortRef.current(); // the previous flow resolves now, not when its run answers
       settle(null); // supersede the previous flow's prompt, if any
+      let abort = () => {};
+      const aborted = new Promise<typeof ABORTED>((resolve) => {
+        abort = () => resolve(ABORTED);
+      });
+      abortRef.current = abort;
       const ask = (prompt: FlowPrompt) =>
         new Promise<string | null>((resolve) => {
           answerRef.current = resolve;
@@ -133,9 +169,9 @@ export function useConnectFlow<C, T>(run: (secrets: FlowSecrets, context: C) => 
       let secrets = initial;
       try {
         for (;;) {
-          let result: T;
+          let result: T | typeof ABORTED;
           try {
-            result = await runRef.current(secrets, context);
+            result = await Promise.race([runRef.current(secrets, context), aborted]);
           } catch (e) {
             if (!current()) return undefined;
             const err = toAppError(e);
@@ -145,11 +181,15 @@ export function useConnectFlow<C, T>(run: (secrets: FlowSecrets, context: C) => 
             const next = promptFor(err, secrets, tgt);
             if (!next) throw e;
             const value = await ask(next);
-            if (value === null || !current()) return undefined;
+            if (!current()) return undefined;
+            if (value === null) {
+              if (isDbLoginRefused(err) || isSshAuthFailed(err)) throw e;
+              return undefined;
+            }
             secrets = answered(secrets, next, value);
             continue;
           }
-          return current() ? result : undefined;
+          return result !== ABORTED && current() ? result : undefined;
         }
       } finally {
         if (current()) {
@@ -164,9 +204,22 @@ export function useConnectFlow<C, T>(run: (secrets: FlowSecrets, context: C) => 
   const submit = useCallback((secret: string) => settle(secret), [settle]);
   const trust = useCallback(() => settle(""), [settle]);
   const cancel = useCallback(() => settle(null), [settle]);
+  /** Ends the running flow, prompt included: it resolves undefined at once. */
+  const abort = useCallback(() => {
+    genRef.current++;
+    abortRef.current();
+    settle(null);
+  }, [settle]);
 
-  // A prompt left open by an unmount ends its flow as cancelled.
-  useEffect(() => () => answerRef.current?.(null), []);
+  // An unmount ends the running flow, its prompt included.
+  useEffect(
+    () => () => {
+      genRef.current++;
+      abortRef.current();
+      answerRef.current?.(null);
+    },
+    [],
+  );
 
   /** `submit` answers a secret prompt, `trust` accepts the host-key prompt's fingerprint. */
   return {
@@ -177,5 +230,6 @@ export function useConnectFlow<C, T>(run: (secrets: FlowSecrets, context: C) => 
     submit,
     trust,
     cancel,
+    abort,
   };
 }

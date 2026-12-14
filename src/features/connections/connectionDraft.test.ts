@@ -3,6 +3,8 @@ import type { ConnectionConfig, SshSettings } from "../../lib/types";
 import { strings } from "../../lib/strings";
 import { defaultSslModeFor, sslModesFor } from "../../lib/ssl";
 import {
+  connectionKey,
+  sameAccount,
   blankConnection,
   clickHousePortFor,
   defaultModeFor,
@@ -751,5 +753,39 @@ describe("ClickHouse drafts (plan ClickHouse step 1, Task 12)", () => {
     const c = ch({ host: "ch.example.com", user: "" });
     expect(forBackend(c, null, null)).toBe(c);
     expect(forBackend(c, null, null).user).toBe("");
+  });
+});
+
+describe("connectionKey and sameAccount (#597)", () => {
+  test("the key leaves out what stays in the app, and holds everything sent", () => {
+    const c = cfg(null);
+    const local: Partial<ConnectionConfig>[] = [
+      { name: "other" },
+      { color: "swatch-5" },
+      { envTag: "prod" },
+      { group: "team" },
+      { safeMode: "confirmAll" },
+      { id: "x" },
+    ];
+    for (const over of local) expect(connectionKey({ ...c, ...over })).toBe(connectionKey(c));
+    const sent: Partial<ConnectionConfig>[] = [
+      { host: "elsewhere" },
+      { port: 1 },
+      { user: "other" },
+      { database: "other" },
+      { kind: "mySql" },
+      { passwordMode: "ask" },
+      { ssl: { ...c.ssl, mode: "disable" } },
+      { ssh: ssh() },
+    ];
+    for (const over of sent) expect(connectionKey({ ...c, ...over })).not.toBe(connectionKey(c));
+  });
+
+  test("the same account: driver, host, port and user", () => {
+    const c = cfg(null);
+    expect(sameAccount(c, { ...c, database: "other", ssl: { ...c.ssl, mode: "disable" } })).toBe(true);
+    for (const over of [{ host: "x" }, { port: 1 }, { user: "x" }, { kind: "mySql" as const }]) {
+      expect(sameAccount(c, { ...c, ...over })).toBe(false);
+    }
   });
 });

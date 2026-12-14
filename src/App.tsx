@@ -109,6 +109,8 @@ function App() {
     }
     unlessDirty(() => {
       if (cfg) setSelectedId(cfg.id);
+      // A connect error of the previous form is not about this one (#597).
+      setLoadError(null);
       formDirty.current = false;
       formSeq.current += 1;
       setForm({ connection: cfg, seq: formSeq.current });
@@ -359,6 +361,8 @@ function App() {
                 pendingFocus.current = "search";
               }}
               onConnect={open}
+              // A connect error above the form is about settings the user has now changed (#597).
+              onStale={() => setLoadError(null)}
               onClose={closeForm}
             />
           </main>

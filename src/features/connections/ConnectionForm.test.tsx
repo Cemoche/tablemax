@@ -88,15 +88,23 @@ test("Test shows server version on success and error message on Auth", async () 
   expect(await screen.findByText("bad credentials")).toBeInTheDocument();
 });
 
-test("identity edit without password shows inline re-enter message", async () => {
+test("identity edit without password: Save asks for it in a prompt, then saves with it (#597)", async () => {
   const user = userEvent.setup();
-  vi.mocked(ipc.connectionSave).mockRejectedValue({ kind: "auth", message: "password required" });
+  vi.mocked(ipc.connectionSave)
+    .mockRejectedValueOnce({ kind: "auth", message: "password required" })
+    .mockResolvedValueOnce({ ...saved, host: "127.0.0.1" });
   render(<ConnectionForm connection={saved} onConnect={vi.fn()} />);
   await user.clear(screen.getByLabelText("Host"));
   await user.type(screen.getByLabelText("Host"), "127.0.0.1");
   await user.click(screen.getByRole("button", { name: "Save" }));
-  expect(await screen.findByText("Re-enter the password to apply this change")).toBeInTheDocument();
+  const dialog = await screen.findByRole("dialog", { name: strings.secretPrompt.password.title });
+  expect(within(dialog).getByText("Re-enter the password to apply this change")).toBeInTheDocument();
+  await user.type(within(dialog).getByLabelText("Password"), "hunter2");
+  await user.click(within(dialog).getByRole("button", { name: strings.secretPrompt.okSave }));
+  await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(2));
+  expect(lastSaved()[1]).toBe("hunter2");
   expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByRole("status")).toBeNull();
 });
 
 test("Connect saves then hands the saved config to onConnect", async () => {
@@ -424,7 +432,7 @@ test("agent auth hides the secret and saves secret mode none", async () => {
   expect(lastSaved()[2]).toBeNull();
 });
 
-test("Save asking for the SSH password again shows an inline message", async () => {
+test("Save asking for the SSH password again asks in a prompt that says why (#597)", async () => {
   const user = userEvent.setup();
   const withSsh: ConnectionConfig = {
     ...saved,
@@ -434,8 +442,11 @@ test("Save asking for the SSH password again shows an inline message", async () 
   render(<ConnectionForm connection={withSsh} onConnect={vi.fn()} />);
   await user.type(screen.getByLabelText("SSH host"), "2");
   await user.click(screen.getByRole("button", { name: "Save" }));
-  expect(await screen.findByText(strings.form.sshPasswordRequired)).toBeInTheDocument();
+  const dialog = await screen.findByRole("dialog", { name: strings.secretPrompt.sshPassword.title });
+  expect(within(dialog).getByText(strings.form.sshPasswordRequired)).toBeInTheDocument();
+  await user.click(within(dialog).getByRole("button", { name: strings.secretPrompt.cancel }));
   expect(screen.queryByRole("dialog")).toBeNull();
+  expect(ipc.connectionSave).toHaveBeenCalledTimes(1);
 });
 
 test("Test asks to trust an unknown host key, then retries accepting it", async () => {
@@ -780,6 +791,10 @@ describe("SQL Server (experimental, plan SQL Server step 1, #327)", () => {
     msForm();
     await user.type(field(strings.form.password), "Sa-s3cret!");
     await user.click(screen.getByRole("button", { name: strings.form.test }));
+    // A refused login asks again with the server's words (#597); Cancel leaves them in the form.
+    const prompt = await screen.findByRole("dialog", { name: strings.secretPrompt.password.title });
+    expect(within(prompt).getByText("Login failed for user 'sa'")).toBeInTheDocument();
+    await user.click(within(prompt).getByRole("button", { name: strings.secretPrompt.cancel }));
     expect(await screen.findByRole("status")).toHaveTextContent("Login failed for user 'sa'");
     expect(document.body.textContent).not.toContain("Sa-s3cret!");
     expect(document.body.innerHTML).not.toContain("Sa-s3cret!");
@@ -2818,6 +2833,8 @@ describe("ClickHouse (experimental, plan ClickHouse step 1, Task 12)", () => {
     chForm();
     await user.type(field(strings.form.password), SECRET);
     await user.click(screen.getByRole("button", { name: strings.form.test }));
+    const prompt = await screen.findByRole("dialog", { name: strings.secretPrompt.password.title });
+    await user.click(within(prompt).getByRole("button", { name: strings.secretPrompt.cancel }));
     expect(await screen.findByRole("status")).toHaveTextContent("Authentication failed");
     expect(document.body.textContent).not.toContain(SECRET);
     expect(document.body.innerHTML).not.toContain(SECRET);

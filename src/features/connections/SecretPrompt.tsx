@@ -8,12 +8,14 @@ interface Props {
   kind: SecretPromptKind;
   connectionName: string;
   error?: string | null;
+  /** The OK button's label: Connect by default; Save when Save asks (#597). */
+  okLabel?: string;
   onSubmit: (secret: string) => void;
   onCancel: () => void;
 }
 
 /** Modal asking for the DB password, the SSH password or the SSH key passphrase. */
-export function SecretPrompt({ kind, connectionName, error, onSubmit, onCancel }: Props) {
+export function SecretPrompt({ kind, connectionName, error, okLabel, onSubmit, onCancel }: Props) {
   const text = strings.secretPrompt[kind];
   const [secret, setSecret] = useState("");
   const ref = useRef<HTMLFormElement>(null);
@@ -57,7 +59,7 @@ export function SecretPrompt({ kind, connectionName, error, onSubmit, onCancel }
             {strings.secretPrompt.cancel}
           </button>
           <button type="submit" className="rounded-sm bg-accent-strong px-3 py-1 text-accent-contrast outline-none focus-visible:focus-ring">
-            {strings.secretPrompt.ok}
+            {okLabel ?? strings.secretPrompt.ok}
           </button>
         </div>
       </form>

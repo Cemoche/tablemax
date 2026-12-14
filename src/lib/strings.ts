@@ -141,8 +141,11 @@ export const strings = {
     sqlitePath: "Database file",
     test: "Test",
     testing: "Testing…",
+    /** Ends a running Test (#597): its answer is dropped. */
+    cancelTest: "Cancel",
     save: "Save",
     saving: "Saving…",
+    connecting: "Connecting…",
     delete: "Delete",
     connect: "Connect",
     testOk: (version: string) => `Connected — server ${version}`,
@@ -202,6 +205,8 @@ export const strings = {
   },
   secretPrompt: {
     ok: "Connect",
+    /** The OK button of a prompt that Save asks (#597): nothing connects. */
+    okSave: "Save",
     cancel: "Cancel",
     password: {
       title: "Password required",

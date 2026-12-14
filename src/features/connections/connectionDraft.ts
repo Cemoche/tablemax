@@ -538,6 +538,25 @@ function canonical(v: unknown): string {
 export const sameDraft = (a: ConnectionConfig, b: ConnectionConfig): boolean => canonical(a) === canonical(b);
 
 /**
+ * What a Test, Save or Connect of `c` is about (#597): every setting that reaches the
+ * server, as a comparable text. Not the ones that stay in the app (id, name, colour, tag,
+ * group, safe mode). A message about an attempt holds the key of the draft it was made
+ * with, and goes when the draft no longer has it.
+ */
+export function connectionKey(c: ConnectionConfig): string {
+  const { id: _id, name: _name, color: _color, envTag: _tag, group: _group, safeMode: _safe, ...sent } = c;
+  return canonical(sent);
+}
+
+/**
+ * The same login on the same server: driver, host, port and user. A password typed for
+ * one is kept by an Import from URL… that leaves them as they are (#597), dropped
+ * otherwise: it must not go unseen to another server.
+ */
+export const sameAccount = (a: ConnectionConfig, b: ConnectionConfig): boolean =>
+  a.kind === b.kind && a.host === b.host && a.port === b.port && a.user === b.user;
+
+/**
  * `draft` moved onto `stored`, the connection as saved now (changed behind the form, the
  * toolbar's safe mode say): each field the user left as it was in `baseline` takes the
  * stored value, each field they edited keeps their value.
