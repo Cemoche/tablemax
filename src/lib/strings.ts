@@ -24,12 +24,38 @@ export function questionName(name: string): string {
   return /[^\x20-\x7e]/.test(text) ? `\u2068${text}\u2069` : text;
 }
 
+/** Longest server message a prompt shows (#597): the server's text is data, of any length. */
+const SERVER_TEXT_MAX = 300;
+
+/** A server's message as a prompt shows it: direction controls removed, cut to SERVER_TEXT_MAX. */
+export function serverText(text: string): string {
+  const clean = [...text.slice(0, SERVER_TEXT_MAX * 4).replace(BIDI_CONTROLS, "")];
+  return clean.length > SERVER_TEXT_MAX ? `${clean.slice(0, SERVER_TEXT_MAX - 1).join("")}…` : clean.join("");
+}
+
 /** The first tables of a close question, then how many more (names are data: no markup). */
 function windowCloseTables(tables: readonly string[]): string {
   const shown = [...new Set(tables)];
   const head = shown.slice(0, 3).map(questionName).join(", ");
   return shown.length > 3 ? `${head} and ${shown.length - 3} more` : head;
 }
+
+/** The connections a repair notice names (#483): the first five, cut and isolated as data, then how many more. */
+function repairNames(names: readonly string[]): string {
+  const head = names.slice(0, 5).map(questionName).join(", ");
+  return names.length > 5 ? `${head} and ${names.length - 5} more` : head;
+}
+/** Rebuilt connections as the repair notice names them: name (now host), both data, bounded like `repairNames`. */
+function rebuiltNames(items: readonly { name: string; host: string }[]): string {
+  const head = items
+    .slice(0, 5)
+    .map((c) => `${questionName(c.name)} (now host ${questionName(c.host)})`)
+    .join(", ");
+  return items.length > 5 ? `${head} and ${items.length - 5} more` : head;
+}
+/** A raw "@" after a URL's host: what is left of a password cut short by a raw "/", "?" or "#" (#483). */
+const RAW_AT =
+  "This URL has an @ after its host: a password holding @, /, ? or # must be percent-encoded (%40, %2F, %3F, %23), and so must an @ in the database";
 
 export const strings = {
   appName: "TableMax",
@@ -73,9 +99,12 @@ export const strings = {
     invalid: "Not a valid connection URL",
     verifyCaMysql: "verify-ca is not supported for MySQL; using verify-full",
     unknownParam: (name: string) => `unknown parameter "${name}"`,
-    invalidSslMode: (value: string) => `invalid sslmode "${value}"`,
-    invalidSshAuth: (value: string) => `invalid ssh-auth "${value}"`,
+    /** Without the value: a password pasted there would be repeated (review of #586). */
+    invalidSslMode: "sslmode was ignored: it is disable, prefer, require, verify-ca or verify-full",
+    invalidSshAuth: "ssh-auth was ignored: it is password, key or agent",
     sslAllowUnsupported: 'sslmode "allow" is not supported; the default mode is used',
+    /** A URL without sslmode whose host is remote: the mode it gets (verify-full, #567, #588). */
+    sslModeDefault: (mode: string) => `SSL mode: ${mode}; the URL names none`,
     sshAuthWithoutSsh: "ssh-auth was ignored: the URL has no ssh parameter",
     sshPasswordIgnored: "ssh password in the URL was ignored",
     mongoTlsConflict: (option: string) => `tls=false conflicts with ${option}`,
@@ -89,6 +118,12 @@ export const strings = {
     redisInsecureOverruled: "#insecure was ignored: sslmode says how the certificate is checked",
     redisFragmentIgnored: "the part after # was ignored",
     unixRefused: "Unix sockets are not supported yet: give a host and a port",
+    /** #483: none of these repeats a part of the URL; a parameter is named, never its value. */
+    rawAt: RAW_AT,
+    secretParamDropped: (name: string) =>
+      `parameter "${name}" holds a secret: it was not kept (a password goes in the Password field, kept in the system keyring)`,
+    misplacedSecret:
+      "This URL has a password parameter in its host, user or database: give the password after the user name (user:password@host), percent-encoded",
     /** After a URL pasted or dropped in Host: what its parser warned about (the dialog lists them itself). */
     pastedWarnings: (warnings: string[]) => `Imported with warnings: ${warnings.join("; ")}`,
     dialogTitle: "Import from URL",
@@ -101,6 +136,19 @@ export const strings = {
     warningsTitle: "Warnings",
     open: "Import",
     cancel: "Cancel",
+  },
+  /**
+   * The one-time notice of the start-up repair of saved connections that held a password in
+   * their settings (#483). Names only, never a value; kept in its own block.
+   */
+  secretRepair: {
+    repaired: (names: string[]) =>
+      `A password stored in clear text in the settings of ${repairNames(names)} was moved to the system keyring or removed. Change it on the server: copies of the settings file made before may still hold it.`,
+    check: (names: string[]) =>
+      `Check ${repairNames(names)}: the settings may hold part of a password, left in a field by a connection URL imported with an earlier version (a connection that may have pointed elsewhere now asks for its password).`,
+    rebuilt: (items: { name: string; host: string }[]) =>
+      `The host, user and database of ${rebuiltNames(items)} were rebuilt from a connection URL imported with an earlier version. Check them in the connection's form and save it: until then it does not connect.`,
+    dismiss: "Dismiss",
   },
   import: {
     title: "Import TablePlus export",
@@ -141,12 +189,18 @@ export const strings = {
     sqlitePath: "Database file",
     test: "Test",
     testing: "Testing…",
+    /** Ends a running Test (#597): its answer is dropped. */
+    cancelTest: "Cancel",
     save: "Save",
     saving: "Saving…",
+    connecting: "Connecting…",
     delete: "Delete",
     connect: "Connect",
     testOk: (version: string) => `Connected — server ${version}`,
     passwordRequired: "Re-enter the password to apply this change",
+    /** Under the password prompt when the SSL settings accept more servers than the saved ones (#597). */
+    passwordWeakerTls:
+      "The saved password is only sent with SSL settings at least as strict as when it was saved: enter it to use these settings",
     sshPasswordRequired: "Re-enter the SSH password to apply this change",
     sshPassphraseRequired: "Re-enter the key passphrase to apply this change",
     nameRequired: "A name is required",
@@ -202,6 +256,8 @@ export const strings = {
   },
   secretPrompt: {
     ok: "Connect",
+    /** The OK button of a prompt that Save asks (#597): nothing connects. */
+    okSave: "Save",
     cancel: "Cancel",
     password: {
       title: "Password required",
@@ -248,6 +304,32 @@ export const strings = {
       "Traffic to this host may be unencrypted and its certificate is not checked: use a verify mode or an SSH tunnel.",
     unverifiedWarning:
       "The certificate of this host is not verified: traffic is encrypted, but anyone on the network path could pose as the server. Use a verify mode or an SSH tunnel.",
+  },
+  /**
+   * The question after a connection refused for its TLS (#588): a certificate that failed
+   * verification (`certificateUntrusted`), or a server without TLS (`tlsUnavailable`). The
+   * backend's message says why; nothing here repeats a host name.
+   */
+  tls: {
+    certificateTitle: "Cannot verify the server's certificate",
+    certificateExplain:
+      "TableMax cannot confirm this is the real server. A server using its own (self-signed) certificate causes this; so does someone on the network posing as the server. Provide the server's CA certificate if you have it.",
+    provideCa: "Provide the CA certificate",
+    /** Sets the connection's SSL mode to Require, saves it and connects again. */
+    connectUnverified: "Send my password to an unverified server (Require)",
+    /** What Require gives up, said above its button. */
+    unverifiedConsequence: "Without verification, whoever answers receives your password and every query and result.",
+    unavailableTitle: "Encryption refused",
+    unavailableExplain:
+      "This connection requires encryption. Anyone on the network path can cause this answer. Continue only for a server you know has no TLS, on a network you trust.",
+    /** The other way to protect the connection, said under the explanation. */
+    sshHint: "An SSH tunnel (Over SSH) can encrypt the connection up to the SSH server instead.",
+    /** Sets the connection's SSL mode to Disable, saves it and connects again. */
+    connectUnencrypted: "Send my password unencrypted (Disable)",
+    /** What Disable gives up, said above its button. */
+    cleartextConsequence:
+      "Without encryption, your password, queries and results can be read and changed by anyone on the network path.",
+    cancel: "Cancel",
   },
   /** SQL Server (plan 2026-12-08 SQL Server step 1): each task adds keys to its own part only. */
   sqlServer: {
@@ -345,8 +427,7 @@ export const strings = {
     urlPort: "The port of this URL must be a number from 1 to 65535",
     urlFragmentIgnored: "the part after # was ignored",
     /** A raw "@" after the host: what is left of a password cut short by a raw "/", "?" or "#". */
-    urlRawAt:
-      "This URL has an @ after its host: a password holding @, /, ? or # must be percent-encoded (%40, %2F, %3F, %23), and so must an @ in the database",
+    urlRawAt: RAW_AT,
     /** A URL whose port is the other TLS mode's default: the request would fail, said before. */
     urlHttpsPortWithoutTls: "Port 8443 is ClickHouse's HTTPS port, but TLS is off for this URL: check the SSL mode, or use 8123",
     urlHttpPortWithTls: "Port 8123 is ClickHouse's HTTP port, but TLS is on for this URL: check the SSL mode, or use 8443",
@@ -1203,6 +1284,11 @@ export const strings = {
         notStrictSqlMode:
           "The server's SQL mode is not strict: a type change may cut or change stored values without an error.",
         indexesAffected: (names: string) => `Dropping a column also drops these indexes: ${names}`,
+        constraintsAffected: (names: string) =>
+          `Dropping a column also drops these foreign keys and CHECK constraints: ${names}`,
+        /** A serial column whose type changes keeps its sequence's type (PostgreSQL). */
+        sequenceTypeKept: (column: string, sequence: string, typeName: string) =>
+          `The type of ${column} changes but its sequence ${sequence} stays ${typeName}: new values still stop at the largest ${typeName}.`,
         /** A note of a kind this version cannot explain: said, with its kind, never hidden. */
         unknown: (kind: string) => `The database reports something this version cannot explain (${kind}).`,
         /** The names past the ones listed. */
@@ -1534,6 +1620,11 @@ export const strings = {
       /** The pending state could not be read: nothing is known about what would be lost. */
       unchecked: "TableMax could not check what is pending in this window: closing may lose changes or interrupt work.",
       saveFailed: "The session could not be saved: this window's tabs may not come back at the next start.",
+      /**
+       * #585: macOS asked to quit for a log out, restart or shut down, and this question stopped
+       * it. It does not resume by itself, whatever the answer.
+       */
+      systemStopped: "The log out, restart or shut down of macOS was stopped: once you have chosen, start it again.",
     },
     // Plan 4 review fixes: the restored database could not be selected again.
     databaseFallback: (wanted: string, actual: string | null) =>
@@ -1771,6 +1862,21 @@ export const strings = {
     rate: (value: string, unit: string) => `${value} ${unit}`,
     /** The throughput in the pill's accessible name. */
     rateLabel: (rate: string) => `network ${rate}`,
+  },
+  /**
+   * The permanent TLS indicator of a saved connection outside its form (#602): the list row,
+   * the status pill and its popover, the open-connections tile. Its tooltip adds the
+   * consequence (`tls.cleartextConsequence` / `tls.unverifiedConsequence`).
+   */
+  tlsIndicator: {
+    /** disable (or a prefer the engine does not have) on a remote host, no SSH tunnel. */
+    cleartext: "Not encrypted",
+    /** prefer on a remote host, no SSH tunnel: the session may have fallen back to clear text. */
+    maybeCleartext: "Encryption not guaranteed",
+    /** require on a remote host, no SSH tunnel. */
+    unverified: "Certificate not verified",
+    /** The tooltip: the state, then what it means. */
+    tip: (label: string, consequence: string) => `${label}. ${consequence}`,
   },
   connectionPopover: {
     label: "Connection details",
@@ -2638,6 +2744,91 @@ export const strings = {
       cut: (chars: number) => ` … [${chars.toLocaleString("en-US")} characters not shown] … `,
     },
   },
+  /** A document collection's Structure view and the sidebar's statistics tooltips (MongoDB). */
+  collectionStructure: {
+    label: "Collection structure",
+    loading: "Loading the structure…",
+    loadFailed: "The structure could not be loaded",
+    /** A part the server refuses to this account: never shown as 0 or as nothing. */
+    refused: "Not available with this account",
+    /** A part the server failed to give, or does not have. */
+    failed: (message: string) => `Not available: ${message}`,
+    /** A single number the server did not give. */
+    unknown: "unknown",
+    cut: "Cut: the server sent more than is shown here",
+    sections: {
+      stats: "Statistics",
+      indexes: "Indexes",
+      validation: "Validation",
+      options: "Options",
+      view: "View definition",
+    },
+    stats: {
+      documents: "Documents",
+      dataSize: "Data size",
+      avgSize: "Average document",
+      storageSize: "Storage size",
+      indexes: "Indexes",
+      indexSize: "Index size",
+      capped: "Capped",
+      yes: "Yes",
+      no: "No",
+    },
+    indexes: {
+      table: "Indexes",
+      name: "Name",
+      keys: "Keys",
+      kind: "Kind",
+      properties: "Properties",
+      size: "Size",
+      usage: "Usage",
+      none: "No indexes",
+      capped: (n: number) => `Only the first ${n} indexes are shown`,
+      idIndex: "_id index",
+      unique: "unique",
+      sparse: "sparse",
+      hidden: "hidden",
+      ttl: (seconds: number) => `TTL ${seconds.toLocaleString("en-US")} s`,
+      partial: "Partial filter",
+      collation: "Collation",
+      /** A server time, already written `YYYY-MM-DD HH:MM`, in UTC. */
+      utc: (time: string) => `${time} UTC`,
+      ops: (ops: number, since: string | null) =>
+        `${ops.toLocaleString("en-US")} ${ops === 1 ? "use" : "uses"}${since ? ` since ${since}` : ""}`,
+      sizesRefused: "Index sizes: not available with this account",
+      usageRefused: "Index usage: not available with this account",
+      sizesFailed: (message: string) => `Index sizes not available: ${message}`,
+      usageFailed: (message: string) => `Index usage not available: ${message}`,
+    },
+    validation: {
+      level: "Level",
+      action: "Action",
+      rules: "Rules",
+      none: "No validation rules",
+    },
+    options: {
+      none: "No options",
+      json: "Collection options",
+    },
+    view: {
+      on: "View on",
+      pipeline: "Pipeline",
+    },
+    /** The sidebar's tooltips: statistics read when the pointer rests on a row. */
+    tip: {
+      loading: "Loading statistics…",
+      database: (name: string) => `Database ${name}`,
+      refused: "Statistics: not available with this account",
+      failed: (message: string) => `Statistics not available: ${message}`,
+      view: (on: string) => `View on ${on}`,
+      documents: (n: string, size: string) => `${n} documents · ${size}`,
+      storage: (avg: string, disk: string) => `Average ${avg} · ${disk} on disk`,
+      indexes: (n: string, size: string) => `${n} indexes · ${size}`,
+      capped: "Capped",
+      collections: (n: string, indexes: string) => `${n} collections · ${indexes} indexes`,
+      dataSize: (data: string, disk: string) => `${data} of data · ${disk} on disk`,
+    },
+  },
   /** The collection tab of a document connection (MongoDB, read only). */
   documents: {
     queryBar: "Query",
@@ -2720,6 +2911,88 @@ export const strings = {
       copy: "Copy document",
       copied: "Document copied",
       copyFailed: (message: string) => `Could not copy the document: ${message}`,
+    },
+    /** How the Data side shows the page (Table / JSON / Tree), kept per tab. */
+    viewMode: {
+      label: "Show documents as",
+      table: "Table",
+      tableHint: "One row per document",
+      json: "JSON",
+      jsonHint: "Each document as Extended JSON (relaxed)",
+      tree: "Tree",
+      treeHint: "Each document field by field, with the BSON type of each value",
+    },
+    /** BSON types as the tree shows them. Relaxed JSON writes Int32 and small Int64 alike. */
+    types: {
+      string: "String",
+      integer: "Int32 / Int64",
+      int32: "Int32",
+      int64: "Int64",
+      double: "Double",
+      decimal128: "Decimal128",
+      boolean: "Boolean",
+      null: "Null",
+      document: "Document",
+      array: "Array",
+      objectId: "ObjectId",
+      date: "Date",
+      binary: "Binary",
+      uuid: "UUID",
+      regex: "Regex",
+      timestamp: "Timestamp",
+      javascript: "JavaScript",
+      symbol: "Symbol",
+      minKey: "MinKey",
+      maxKey: "MaxKey",
+      dbPointer: "DBPointer",
+      undefined: "Undefined",
+    },
+    json: {
+      label: "Documents as JSON",
+      document: (n: number) => `Document ${n.toLocaleString("en-US")}`,
+      /** A deferred document's block before it is loaded. */
+      deferred: (size: string) => `This document is large (${size}): it is loaded on demand.`,
+      copyMenu: "Copy…",
+      copyMenuHint: "Copy this document",
+    },
+    tree: {
+      label: "Documents as a tree",
+      document: (n: number) => `Document ${n.toLocaleString("en-US")}`,
+      fields: (n: number) => `{ ${n.toLocaleString("en-US")} ${n === 1 ? "field" : "fields"} }`,
+      elements: (n: number) => `[ ${n.toLocaleString("en-US")} ${n === 1 ? "element" : "elements"} ]`,
+      /** The row under a node cut at its first children: activating it shows the next ones. */
+      more: (n: number) => `… ${n.toLocaleString("en-US")} more`,
+      noText: "This document cannot be shown.",
+      /** A closed document's row: its `_id`. */
+      idSummary: (id: string) => `_id: ${id}`,
+    },
+    /** A document left out of the page for its size (`ejson: null`). */
+    load: "Load document",
+    docLoading: "Loading the document…",
+    docLoadFailed: (message: string) => `Could not load the document: ${message}`,
+    /** The menu of a value (table cell, tree row) and of a document. */
+    valueMenu: {
+      label: (name: string) => `Value ${name}`,
+      documentLabel: "Document",
+      filter: "Filter by this value",
+      filterOff: (why: string) => `Filter by this value (${why})`,
+      copyValue: "Copy value",
+      copyPath: "Copy field path",
+      copyRelaxed: "Copy document (relaxed Extended JSON)",
+      copyCanonical: "Copy document (canonical Extended JSON)",
+      copyShell: "Copy document (shell syntax)",
+      copied: "Copied",
+      copyFailed: (message: string) => `Could not copy: ${message}`,
+      filterFailed: (message: string) => `Could not filter on this value: ${message}`,
+      /** Why the filter is off. */
+      noField: "a whole document",
+      noValue: "the field is absent",
+      notLoaded: "the document is not loaded",
+      tooLarge: "the value is too large",
+      notFilterable: (type: string) => `a ${type} value cannot be matched`,
+      oddNameInArray: "a name with a dot or a leading $ inside an array",
+      /** A document without `_id` in the page: only the page's own text can be copied. */
+      noId: "no _id in the result",
     },
   },
   selectPrompt: "Select a connection or create a new one",
