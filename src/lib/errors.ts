@@ -37,6 +37,16 @@ export function isHostKeyChanged(e: AppError): boolean {
   return e.kind === "hostKeyChanged";
 }
 
+/** The server's TLS certificate failed verification (#588); message = why, in fixed words. */
+export function isCertificateUntrusted(e: AppError): boolean {
+  return e.kind === "certificateUntrusted";
+}
+
+/** The SSL mode asks for TLS and the server offers none (#588). */
+export function isTlsUnavailable(e: AppError): boolean {
+  return e.kind === "tlsUnavailable";
+}
+
 /** A TablePlus export read with the wrong password (or a damaged file). */
 export function isWrongExportPassword(e: AppError): boolean {
   return e.kind === "invalid" && e.message === "wrong password or corrupted file";

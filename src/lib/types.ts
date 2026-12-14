@@ -37,7 +37,14 @@ export type ErrorKind =
    * Safe mode: nothing of the batch ran; message = the indices of the statements to
    * confirm, comma-separated ("1", "0,2"). Re-run it with `confirmed`.
    */
-  | "confirmationRequired";
+  | "confirmationRequired"
+  /**
+   * The server's TLS certificate failed verification; message = a fixed text per cause
+   * (`CERT_*` in src-tauri/src/driver/tls.rs), never a host name (#588).
+   */
+  | "certificateUntrusted"
+  /** The SSL mode asks for TLS and the server offers none; message = a fixed text (#588). */
+  | "tlsUnavailable";
 
 export interface AppError {
   kind: ErrorKind;
