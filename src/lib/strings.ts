@@ -2043,7 +2043,31 @@ export const strings = {
     // Task 12
     keyboard: {},
     // Task 14
-    export: {},
+    export: {
+      /** The toolbar's menu button and its menu. */
+      button: "Export",
+      hint: "Save the diagram as an image",
+      menu: "Export diagram",
+      png: "PNG Image…",
+      svg: "SVG Image…",
+      /** Why the menu's items are off while an image is made. */
+      busy: "An export is in progress",
+      /** The suggested file name (no extension): the schema's diagram, or a table's neighbours. */
+      fileName: (schema: string) => `${schema}-diagram`,
+      neighboursFileName: (table: string) => `${table}-neighbours`,
+      /** Said once when the image starts. */
+      rendering: "Rendering…",
+      progress: (done: number, total: number) =>
+        `Rendering… ${done.toLocaleString("en-US")} / ${total.toLocaleString("en-US")}`,
+      cancel: "Cancel",
+      cancelHint: "Stop making the image",
+      cancelled: "Export cancelled",
+      saving: "Saving…",
+      saved: (file: string) => `Saved ${file}`,
+      tooLargeForPng: "Too large for PNG; export as SVG.",
+      tooLargeForSvg: (mib: number) => `Too large to export: the image would be over ${mib} MiB.`,
+      failed: "The image could not be made.",
+    },
   },
   /** The SVG charts of metrics board widgets (features/boards/charts). */
   charts: {
