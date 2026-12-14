@@ -1082,8 +1082,10 @@ async fn lost_at_any_moment_never_misreports_the_outcome() {
 // What runs is what the generator writes
 // ---------------------------------------------------------------------------------------
 
-/// Each statement goes through the extended protocol, where the server refuses a text
-/// with two commands: even a plan statement carrying a second one runs nothing of it.
+/// A plan statement carrying a second command is refused before anything is sent, under
+/// either reading of its strings: by the statement guard (`;` outside a quoted text), before
+/// the extended protocol (one command per Parse) would refuse it on the server. Nothing of
+/// it runs, and the session's last statement is still the test's own.
 #[tokio::test]
 async fn a_statement_never_carries_a_second_one() {
     for url in pg_urls() {
@@ -1094,22 +1096,34 @@ async fn a_statement_never_carries_a_second_one() {
             .await;
         let before = db.snapshot("t").await;
         let ctx = db.s.ddl_context(&db.obj("t")).await.unwrap();
-        let plan = DdlPlan {
-            statements: vec![format!(
-                "ALTER TABLE {} ADD COLUMN \"x\" int; DROP TABLE {}",
-                db.q("t"),
-                db.q("victim")
-            )],
-            transactional: true,
-            notes: vec![],
-            rebuild: false,
-        };
-        let o = db.s.apply_ddl(&ctx, &plan).await.unwrap();
-        assert!(!o.applied, "{o:?}");
-        assert_eq!(o.failed_index, Some(0));
-        assert!(db.exists("victim").await);
-        assert_eq!(db.snapshot("t").await, before);
-        assert_clean(&*db.s, "after the refusal").await;
+        let pid = Db::pid(&*db.s).await;
+        let (t, victim) = (db.q("t"), db.q("victim"));
+        for sql in [
+            format!("ALTER TABLE {t} ADD COLUMN \"x\" int; DROP TABLE {victim}"),
+            // One string under standard_conforming_strings = off, a second command under on.
+            format!("ALTER TABLE {t} ADD COLUMN \"x\" text DEFAULT 'a\\'; DROP TABLE {victim}; --'"),
+        ] {
+            let marker = "SELECT 'structure_pg marker'";
+            db.s.execute(marker).await.unwrap();
+            let plan = DdlPlan {
+                statements: vec![sql.clone()],
+                transactional: true,
+                notes: vec![],
+                rebuild: false,
+            };
+            let e = db.s.apply_ddl(&ctx, &plan).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{sql}");
+            assert!(e.message.starts_with("statement 0: "), "{sql}: {}", e.message);
+            let last = text(
+                &*db.raw,
+                &format!("SELECT query FROM pg_stat_activity WHERE pid = {pid}"),
+            )
+            .await;
+            assert_eq!(last, marker, "{sql}: something was sent");
+            assert!(db.exists("victim").await, "{sql}");
+            assert_eq!(db.snapshot("t").await, before, "{sql}");
+        }
+        assert_clean(&*db.s, "after the refusals").await;
     }
 }
 

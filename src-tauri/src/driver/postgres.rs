@@ -1501,9 +1501,12 @@ impl DdlFailure {
             DdlFailure::Lost
         } else if *code == SqlState::QUERY_CANCELED {
             let text = server_text(db.message(), db.detail(), db.hint());
-            DdlFailure::Cancelled(AppError::new(ErrorKind::Cancelled, text))
+            DdlFailure::Cancelled(
+                AppError::new(ErrorKind::Cancelled, text).with_sqlstate(code.code()),
+            )
         } else {
-            DdlFailure::Refused(AppError::new(ErrorKind::Query, refusal_text(db)))
+            let e = AppError::new(ErrorKind::Query, refusal_text(db));
+            DdlFailure::Refused(e.with_sqlstate(code.code()))
         }
     }
 
@@ -1512,7 +1515,10 @@ impl DdlFailure {
         match e.kind {
             ErrorKind::Cancelled => DdlFailure::Cancelled(e),
             ErrorKind::ConnectionLost | ErrorKind::Connection | ErrorKind::Io => DdlFailure::Lost,
-            _ => DdlFailure::Refused(AppError::new(e.kind, bounded_text(&e.message))),
+            _ => DdlFailure::Refused(AppError {
+                message: bounded_text(&e.message),
+                ..e
+            }),
         }
     }
 }
