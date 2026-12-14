@@ -1245,9 +1245,12 @@ impl PgSession {
 // 2026-12-08-tablemax-structure-editing-01, Task 8) ----
 //
 // The context is `table_info` (the same code) plus what `ddl::postgres::plan` needs beyond
-// it: the constraint indexes, the CHECK constraints and the serial sequences (catalog
-// relations, functions, types and operators all qualified with `pg_catalog`, so no schema
-// of the session's `search_path` can stand in for them). A system table (`pg_catalog`,
+// it: the constraint indexes, the CHECK constraints and the serial sequences (the queries
+// added here qualify every catalog relation, function, type and operator with `pg_catalog`,
+// so no schema of the session's `search_path` can stand in for them; `table_info`'s own
+// queries do not yet, and qualifying them is a gate of the activation pull request: the
+// transaction cannot pin `search_path`, since the user's types and defaults resolve through
+// it as in the preview). A system table (`pg_catalog`,
 // `information_schema`, `pg_toast*`) or another session's temporary table is refused
 // ([`DDL_SYSTEM_TABLE`]). It is read on
 // this session, and read again by the commit inside its own transaction: the texts the

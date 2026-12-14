@@ -266,7 +266,8 @@ pub fn plan(info: &TableInfo, ctx: &PgContext, ops: &[AlterOp]) -> AppResult<Ddl
 /// default, checked by `ddl::fragment`) is what is left of its clause, up to a comma outside
 /// parentheses: never empty, parentheses balanced, and never the word `CASCADE` or
 /// `RESTRICT` (nor `USING` in a type: spec D7). Anywhere outside a quoted name or a string:
-/// no comment, no `;` and no NUL. Strings are read under both values of
+/// no comment, no `;` and no NUL; never two string constants in a row (the server continues
+/// one into the other across a line break) nor a name written `U&"…"`. Strings are read under both values of
 /// `standard_conforming_strings` (the session's is not known here), and both readings must
 /// accept the statement. Every other statement is refused: another table, another kind of
 /// `ALTER TABLE` action (`OWNER TO`, `ENABLE …`), a `CASCADE`, `CONCURRENTLY`, transaction
@@ -353,7 +354,7 @@ fn lex(sql: &str, backslash_quotes: bool) -> Result<Vec<Lexed>, &'static str> {
             }
             '\'' => {
                 i = close(i + 1, '\'', backslash_quotes)?;
-                out.push(Lexed::Text);
+                push_text(&mut out)?;
             }
             '$' if next.is_some_and(|d| d.is_ascii_digit()) => {
                 i += 1;
@@ -379,7 +380,7 @@ fn lex(sql: &str, backslash_quotes: bool) -> Result<Vec<Lexed>, &'static str> {
                 let end = (body..=chars.len().saturating_sub(tag.len()))
                     .find(|&k| chars[k..k + tag.len()] == *tag)
                     .ok_or("a quote is not closed")?;
-                out.push(Lexed::Text);
+                push_text(&mut out)?;
                 i = end + tag.len();
             }
             c if c.is_ascii_digit() || (c == '.' && next.is_some_and(|d| d.is_ascii_digit())) => {
@@ -403,23 +404,21 @@ fn lex(sql: &str, backslash_quotes: bool) -> Result<Vec<Lexed>, &'static str> {
                     // `E'…'`: backslashes always escape.
                     ("E", Some('\''), _) => {
                         i = close(i + 1, '\'', true)?;
-                        out.push(Lexed::Text);
+                        push_text(&mut out)?;
                     }
                     // Bit, hexadecimal and national strings: read like a plain one.
                     ("B" | "X" | "N", Some('\''), _) => {
                         i = close(i + 1, '\'', backslash_quotes)?;
-                        out.push(Lexed::Text);
+                        push_text(&mut out)?;
                     }
-                    // `U&'…'` (a backslash starts a code, never escapes the quote), `U&"…"`.
+                    // `U&'…'` (a backslash starts a code, never escapes the quote).
                     ("U", Some('&'), Some('\'')) => {
                         i = close(i + 2, '\'', false)?;
-                        out.push(Lexed::Text);
+                        push_text(&mut out)?;
                     }
+                    // `U&"…"`: the server decodes the name, the guard would compare it raw.
                     ("U", Some('&'), Some('"')) => {
-                        let end = close(i + 2, '"', false)?;
-                        let name: String = chars[i + 2..end - 1].iter().collect();
-                        out.push(Lexed::Quoted(name));
-                        i = end;
+                        return Err("a name written with Unicode escapes");
                     }
                     _ => out.push(Lexed::Word(word)),
                 }
@@ -431,6 +430,19 @@ fn lex(sql: &str, backslash_quotes: bool) -> Result<Vec<Lexed>, &'static str> {
         }
     }
     Ok(out)
+}
+
+/// Pushes a string constant, refused right after another one: PostgreSQL continues a string
+/// with the next one when only whitespace with a line break separates them (and an `E'…'`
+/// keeps its escapes in the continued part), a reading that neither of the guard's two
+/// follows. Two constants in a row are refused whatever separates them: the generator never
+/// writes them, and `ddl::fragment` refuses the line break they need.
+fn push_text(out: &mut Vec<Lexed>) -> Result<(), &'static str> {
+    if out.last() == Some(&Lexed::Text) {
+        return Err("two string constants in a row");
+    }
+    out.push(Lexed::Text);
+    Ok(())
 }
 
 /// Reads tokens against the generator's shapes (see [`statement_refusal`]).
@@ -1957,6 +1969,17 @@ mod tests {
             "DROP TABLE \"public\".\"t\"",
             "COMMENT ON TABLE \"public\".\"t\" IS 'x'",
             "COMMENT ON COLUMN \"public\".\"t\".\"name\" IS 'a' 'b'",
+            // A string continued across a line break: the server reads `E'a'⏎'\' '` as one
+            // escape string, then `'\'`, then a second clause and a comment.
+            "ALTER TABLE \"public\".\"t\" ALTER COLUMN \"note\" SET DEFAULT E'a'\n'\\' ' || \
+             '\\', DROP COLUMN \"id\" CASCADE --'",
+            "ALTER TABLE \"public\".\"t\" ALTER COLUMN \"note\" SET DEFAULT E'a'\n'\\' ' || \
+             '\\', OWNER TO CURRENT_USER --'",
+            "ALTER TABLE \"public\".\"t\" ALTER COLUMN \"note\" SET DEFAULT 'a'\n'b'",
+            "ALTER TABLE \"public\".\"t\" ALTER COLUMN \"note\" SET DEFAULT $$a$$ 'b'",
+            // A name the server decodes and the guard would compare raw.
+            "ALTER TABLE \"public\".U&\"t\" DROP COLUMN \"name\"",
+            "ALTER TABLE \"public\".\"t\" ADD COLUMN U&\"x\" int",
             "alter table \"public\".\"t\" drop column \"name\"",
             "COMMIT",
             "",
