@@ -268,3 +268,28 @@ test("tls_indicator_on_tile: require says the certificate is not verified, a ver
   );
   expect(within(screen.getByRole("button", { name: "Staging MySQL" })).queryByRole("img")).toBeNull();
 });
+
+test("session_tls_on_tile: an open session's negotiated state overrides the configured wording (#612)", () => {
+  const T = strings.tlsIndicator;
+  const remote = (id: string) => ({
+    ...saved(id, "swatch-1"),
+    host: "db.example.com",
+    ssl: { mode: "prefer" as const, caFile: null, certFile: null, keyFile: null },
+  });
+  useConnections.setState({ items: [remote("c-w1"), remote("c-w2"), remote("c-w3")] });
+  useWorkspaces.setState({
+    workspaces: [
+      ws("w1", "Local PG", { security: { tls: "off", sshTunnel: false } }),
+      ws("w2", "Staging MySQL", { security: { tls: "unverified", sshTunnel: false } }),
+      // Disconnected: what its last session negotiated no longer speaks.
+      ws("w3", "Prod", { status: "disconnected", security: { tls: "off", sshTunnel: false } }),
+    ],
+  });
+  renderColumn();
+  const tile = (name: string) => screen.getByRole("button", { name });
+  expect(within(tile("Local PG")).getByRole("img", { name: T.cleartext })).toBeInTheDocument();
+  expect(tile("Local PG")).toHaveAccessibleDescription(T.cleartext);
+  // Prefer that got TLS: not guaranteed still (#612).
+  expect(within(tile("Staging MySQL")).getByRole("img", { name: T.maybeCleartext })).toBeInTheDocument();
+  expect(within(tile("Prod")).getByRole("img", { name: T.maybeCleartext })).toBeInTheDocument();
+});

@@ -7,6 +7,9 @@
 //! confirmed by the save dialog, and the final rename replaces it. One that did not exist
 //! then is never replaced: the part is hard-linked to the chosen name, which fails when
 //! a file appeared there meanwhile (another export of the same table, …).
+//!
+//! [`write_whole`] writes bytes already in memory (a diagram image) the same way, in one
+//! blocking call: same part file, same move.
 
 use std::ffi::OsString;
 use std::fs::{self, File};
@@ -52,14 +55,26 @@ fn cancelled() -> AppError {
     AppError::new(ErrorKind::Cancelled, "export cancelled")
 }
 
-fn appeared(target: &Path) -> AppError {
-    let name = target
+fn shown_name(target: &Path) -> String {
+    target
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn appeared(target: &Path) -> AppError {
+    let name = shown_name(target);
     AppError::new(
         ErrorKind::Io,
         format!("could not save the file: {name} was created meanwhile, it was kept"),
+    )
+}
+
+fn exists(target: &Path) -> AppError {
+    let name = shown_name(target);
+    AppError::new(
+        ErrorKind::Io,
+        format!("could not save the file: {name} already exists, it was kept"),
     )
 }
 
@@ -99,6 +114,63 @@ fn finish(part: &Path, target: &Path, how: Finish) -> AppResult<()> {
         private_fs::sync_dir(dir);
     }
     Ok(())
+}
+
+/// Creates `part` for `target` (exclusive, never through a link, 0600 on Unix) and says how
+/// it will become `target`: a file there now was confirmed by the save dialog (see
+/// [`Finish`]), unless `confirmed` is false (a name the dialog never showed): then a file
+/// there is kept and nothing is created. Blocking.
+fn create_part(part: &Path, target: &Path, confirmed: bool) -> AppResult<(File, Finish)> {
+    let how = match fs::symlink_metadata(target) {
+        Ok(_) if confirmed => Finish::Replace,
+        Ok(_) => return Err(exists(target)),
+        Err(_) => Finish::Keep,
+    };
+    let file = private_fs::create_new_private_file(part)
+        .map_err(|e| io_err("could not create the file", e))?;
+    Ok((file, how))
+}
+
+/// Writes `bytes` to `target` through a part file (created like [`FileSink`]'s, written,
+/// `sync_all`, then moved by the same rule as [`FileSink::commit`]); returns the bytes
+/// written. Blocking: call it through `spawn_blocking`. On any error the part file is
+/// removed, and a file that was at `target` is left as it was.
+pub fn write_whole(target: &Path, bytes: &[u8]) -> AppResult<u64> {
+    write_whole_then(target, bytes, true, || {})
+}
+
+/// [`write_whole`] to a name the save dialog did not show (the chosen name with an
+/// extension added): a file already there is never replaced (`Io`).
+pub fn write_whole_new(target: &Path, bytes: &[u8]) -> AppResult<u64> {
+    write_whole_then(target, bytes, false, || {})
+}
+
+/// [`write_whole`] (`confirmed`) or [`write_whole_new`], running `before_move` once the
+/// part is complete (tests use it to make a file appear meanwhile).
+fn write_whole_then(
+    target: &Path,
+    bytes: &[u8],
+    confirmed: bool,
+    before_move: impl FnOnce(),
+) -> AppResult<u64> {
+    let part = part_path(target)?;
+    let (file, how) = create_part(&part, target, confirmed)?;
+    let moved = write_and_sync(file, bytes).and_then(|()| {
+        before_move();
+        finish(&part, target, how)
+    });
+    if let Err(e) = moved {
+        let _ = fs::remove_file(&part);
+        return Err(e);
+    }
+    Ok(bytes.len() as u64)
+}
+
+/// Writes `bytes`, syncs and closes `file`.
+fn write_and_sync(mut file: File, bytes: &[u8]) -> AppResult<()> {
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| io_err("could not write the file", e))
 }
 
 enum Cmd {
@@ -193,15 +265,10 @@ impl FileSink {
         // Registered first: an app exit while the file is being created still removes it.
         parts.add(part.clone());
         let (open, look) = (part.clone(), target.clone());
-        let opened = tokio::task::spawn_blocking(move || {
-            let replace = fs::symlink_metadata(&look).is_ok();
-            private_fs::create_new_private_file(&open)
-                .map(|file| (file, replace))
-                .map_err(|e| io_err("could not create the file", e))
-        })
-        .await
-        .unwrap_or_else(|e| Err(AppError::new(ErrorKind::Io, e.to_string())));
-        let (file, replace) = match opened {
+        let opened = tokio::task::spawn_blocking(move || create_part(&open, &look, true))
+            .await
+            .unwrap_or_else(|e| Err(AppError::new(ErrorKind::Io, e.to_string())));
+        let (file, how) = match opened {
             Ok(opened) => opened,
             Err(e) => {
                 parts.remove(&part);
@@ -221,7 +288,7 @@ impl FileSink {
         let writer = Writer {
             part,
             target,
-            how: if replace { Finish::Replace } else { Finish::Keep },
+            how,
             parts,
             failure: failure.clone(),
         };
@@ -429,6 +496,134 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), "second");
         assert_eq!(names(dir.path()), vec!["items.csv"], "no part left");
         assert!(job.part_paths().list().is_empty());
+    }
+
+    #[test]
+    fn write_whole_replaces_only_at_rename_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("shop-diagram.png");
+        assert_eq!(write_whole(&target, b"first").unwrap(), 5);
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        assert_eq!(names(dir.path()), vec!["shop-diagram.png"]);
+
+        // A file the dialog confirmed replacing stays as it was until the final move.
+        let mut before_move = None;
+        let written = write_whole_then(&target, b"second", true, || {
+            before_move = Some((fs::read(&target).unwrap(), names(dir.path())));
+        });
+        assert_eq!(written.unwrap(), 6);
+        let (old, listed) = before_move.unwrap();
+        assert_eq!(old, b"first");
+        assert_eq!(listed.len(), 2, "the complete part, next to the old file: {listed:?}");
+        assert!(listed.iter().any(|n| is_part_of(n, "shop-diagram.png")), "{listed:?}");
+        assert_eq!(fs::read(&target).unwrap(), b"second");
+        assert_eq!(names(dir.path()), vec!["shop-diagram.png"]);
+
+        // No file under the chosen name when the dialog closed, one created meanwhile: it is
+        // kept, the part removed.
+        let late = dir.path().join("late.svg");
+        let err = write_whole_then(&late, b"mine", true, || fs::write(&late, "theirs").unwrap())
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Io);
+        assert_eq!(
+            err.message,
+            "could not save the file: late.svg was created meanwhile, it was kept"
+        );
+        assert_eq!(fs::read_to_string(&late).unwrap(), "theirs");
+        assert_eq!(names(dir.path()), vec!["late.svg", "shop-diagram.png"]);
+
+        // The move fails (a folder has that name): the folder and what it holds are intact,
+        // and no part is left.
+        let busy = dir.path().join("busy.png");
+        fs::create_dir(&busy).unwrap();
+        fs::write(busy.join("inside.txt"), "kept").unwrap();
+        let err = write_whole(&busy, b"image").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Io, "{}", err.message);
+        assert!(err.message.starts_with("could not save the file: "), "{}", err.message);
+        assert_eq!(fs::read_to_string(busy.join("inside.txt")).unwrap(), "kept");
+        assert_eq!(names(dir.path()), vec!["busy.png", "late.svg", "shop-diagram.png"]);
+    }
+
+    /// A name the dialog did not show never replaces a file, whether it was there before or
+    /// appeared meanwhile.
+    #[test]
+    fn write_whole_new_never_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("x.html.png");
+        assert_eq!(write_whole_new(&target, b"png").unwrap(), 3);
+        assert_eq!(fs::read(&target).unwrap(), b"png");
+        let err = write_whole_new(&target, b"other").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Io);
+        assert_eq!(err.message, "could not save the file: x.html.png already exists, it was kept");
+        assert_eq!(fs::read(&target).unwrap(), b"png");
+        let late = dir.path().join("y.svg");
+        let err = write_whole_then(&late, b"mine", false, || fs::write(&late, "theirs").unwrap())
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Io);
+        assert_eq!(fs::read_to_string(&late).unwrap(), "theirs");
+        assert_eq!(names(dir.path()), vec!["x.html.png", "y.svg"], "no part left");
+    }
+
+    #[test]
+    fn write_whole_reports_an_unusable_folder_without_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone").join("x.png");
+        let err = write_whole(&gone, b"image").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Io);
+        assert!(err.message.starts_with("could not create the file: "), "{}", err.message);
+        let shown = dir.path().to_string_lossy();
+        assert!(!err.message.contains(shown.as_ref()), "{}", err.message);
+        assert!(err.message.len() < 200, "{}", err.message);
+        assert_eq!(write_whole(Path::new("/"), b"x").unwrap_err().kind, ErrorKind::Invalid);
+        assert!(names(dir.path()).is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro = dir.path().join("read-only");
+            fs::create_dir(&ro).unwrap();
+            fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+            let probe = ro.join("probe");
+            if fs::write(&probe, "").is_ok() {
+                eprintln!("skipped: running as root, mode 555 does not deny writes");
+                let _ = fs::remove_file(&probe);
+            } else {
+                let err = write_whole(&ro.join("x.png"), b"image").unwrap_err();
+                assert_eq!(err.kind, ErrorKind::Io);
+                assert!(err.message.starts_with("could not create the file: "), "{}", err.message);
+                assert!(names(&ro).is_empty());
+            }
+            fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// A link at the chosen name is replaced by the file (the dialog confirmed replacing
+    /// it): what it points to is never written.
+    #[cfg(unix)]
+    #[test]
+    fn write_whole_never_writes_through_a_link() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim.txt");
+        fs::write(&victim, "kept").unwrap();
+        let target = dir.path().join("x.png");
+        symlink(&victim, &target).unwrap();
+        write_whole(&target, b"image").unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "kept");
+        let meta = fs::symlink_metadata(&target).unwrap();
+        assert!(meta.file_type().is_file(), "the link itself was replaced");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&target).unwrap(), b"image");
+
+        let nowhere = outside.path().join("nowhere.png");
+        let dangling = dir.path().join("y.svg");
+        symlink(&nowhere, &dangling).unwrap();
+        write_whole(&dangling, b"<svg/>").unwrap();
+        assert!(fs::symlink_metadata(&nowhere).is_err(), "nothing created through the link");
+        assert_eq!(fs::read(&dangling).unwrap(), b"<svg/>");
+        assert_eq!(names(dir.path()), vec!["x.png", "y.svg"]);
+        assert_eq!(names(outside.path()), vec!["victim.txt"]);
     }
 
     #[tokio::test]
