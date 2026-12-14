@@ -454,3 +454,26 @@ async fn database_switch_reports_the_weakest_state_since_the_open() {
         mgr.close_workspace(&id).await.unwrap();
     }
 }
+
+/// #641: the pin alone (no backstop): the mode a later connection of an encrypted `Prefer`
+/// session is opened under never falls back to clear text against a server without TLS.
+#[tokio::test]
+async fn pinned_mode_alone_never_falls_back_to_clear_text() {
+    let pinned = SslMode::Prefer.pinned(TlsState::Unverified);
+    for url in pg_urls() {
+        for route in [false, true] {
+            let mut p = pg(&url, "127.0.0.1", pinned, None);
+            p.port = no_tls_proxy(upstream(&p), Refuse::Postgres).await.port();
+            let refused = connect_postgres(&routed(p, route)).await.err().unwrap();
+            assert_eq!(refused.kind, ErrorKind::TlsUnavailable, "routed {route}");
+        }
+    }
+    for (i, url) in mysql_urls().into_iter().enumerate() {
+        for route in [false, true] {
+            let mut p = my(&url, i, "127.0.0.1", pinned, None);
+            p.port = no_tls_proxy(upstream(&p), Refuse::MySql).await.port();
+            let refused = connect_mysql(&routed(p, route)).await.err().unwrap();
+            assert_eq!(refused.kind, ErrorKind::TlsUnavailable, "server {i}, routed {route}");
+        }
+    }
+}

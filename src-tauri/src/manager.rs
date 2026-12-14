@@ -725,12 +725,23 @@ async fn connect(
 /// promising more than the workspace has. Closed and refused (`TlsUnavailable`) otherwise.
 /// Opened under [`driver::tls::SslMode::pinned`], none is expected to be weaker: this holds for any
 /// driver that reports its state.
+///
+/// The state is read before connecting: a Reconnect that completes meanwhile may raise it.
+/// Every registration of a later connection therefore checks again, under the state lock
+/// ([`weaker_than_shown`]).
 async fn admit_later(session: AnySession, recorded: TlsState) -> AppResult<AnySession> {
     if session.base().tls_state().is_weaker_than(recorded) {
         let _ = close_bounded(session).await;
         return Err(driver::tls::tls_unavailable());
     }
     Ok(session)
+}
+
+/// Whether `session` is weaker than the state the workspace shows ([`Workspace::tls`]), as
+/// read under the state lock at registration (#641): a query, job or board session whose
+/// connect started before a Reconnect raised that state must not be kept.
+fn weaker_than_shown(ws: &Workspace, session: &dyn Session) -> bool {
+    session.tls_state().is_weaker_than(ws.tls)
 }
 
 /// The checks of the experimental engines (SQL Server, ClickHouse, MongoDB, Redis) on
@@ -2700,6 +2711,9 @@ impl SessionManager {
             Some(ws) if own_database && ws.database.is_some() => {
                 Some(AppError::new(ErrorKind::Invalid, DATABASE_SWITCHED))
             }
+            Some(ws) if weaker_than_shown(ws, session.as_ref()) => {
+                Some(driver::tls::tls_unavailable())
+            }
             Some(_) => None,
         };
         match refused {
@@ -2772,6 +2786,9 @@ impl SessionManager {
                 // It may have gone through the tunnel the reconnect is closing.
                 Some(ws) if ws.reconnecting => {
                     Some(AppError::new(ErrorKind::Invalid, RECONNECT_RUNNING))
+                }
+                Some(ws) if weaker_than_shown(ws, session.as_ref()) => {
+                    Some(driver::tls::tls_unavailable())
                 }
                 Some(ws) => {
                     ws.sql_sessions.push(id.clone());
@@ -4937,6 +4954,96 @@ mod tests {
             .open_workspace(&saved.id, None, None, None)
             .await
             .unwrap()
+    }
+
+    /// #641: a later connection that connected under the state read before a Reconnect
+    /// raised it is refused when it registers, in every registration path (query tab, job,
+    /// board), and nothing of it is kept. Deterministic: the session is connected first,
+    /// then the state shown is raised, as a Reconnect completing in between would.
+    #[tokio::test]
+    async fn later_connection_weaker_than_the_state_shown_is_refused_at_registration() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await;
+        let id = ws.workspace_id.as_str();
+        let set_shown = |tls| fx.mgr.state().workspaces.get_mut(id).unwrap().tls = tls;
+        let database = fx.mgr.state().workspaces[id].database.clone();
+        // A SQLite session is `notApplicable`, which ranks below any TLS.
+        let connected = || driver::sqlite::connect_sqlite(&fx.db_path);
+
+        let (query, job, board) = (
+            connected().await.unwrap(),
+            connected().await.unwrap(),
+            connected().await.unwrap(),
+        );
+        set_shown(TlsState::Unverified);
+        let refused = fx.mgr.register_sql_session(id, query).await.unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::TlsUnavailable);
+        let refused = fx.mgr.keep_job_session(id, job, false).await.err().unwrap();
+        assert_eq!(refused.kind, ErrorKind::TlsUnavailable);
+        let refused = fx
+            .mgr
+            .register_board(id, board, database.clone(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::TlsUnavailable);
+        assert!(fx.mgr.state().workspaces[id].sql_sessions.is_empty());
+
+        // At the state shown, each one is kept.
+        set_shown(TlsState::NotApplicable);
+        fx.mgr
+            .register_sql_session(id, connected().await.unwrap())
+            .await
+            .unwrap();
+        assert!(
+            fx.mgr
+                .keep_job_session(id, connected().await.unwrap(), false)
+                .await
+                .is_ok()
+        );
+        fx.mgr
+            .register_board(id, connected().await.unwrap(), database, false)
+            .await
+            .unwrap();
+        fx.mgr.close_workspace(id).await.unwrap();
+    }
+
+    /// #641: the backstop alone (no pin can help a driver that does not take TLS options):
+    /// a later connection weaker than the recorded state is closed and refused.
+    #[tokio::test]
+    async fn admit_later_refuses_a_session_weaker_than_recorded() {
+        let fx = fixture();
+        let open = || async {
+            AnySession::Sql(driver::sqlite::connect_sqlite(&fx.db_path).await.unwrap())
+        };
+        for recorded in [TlsState::Unverified, TlsState::VerifiedCa, TlsState::Verified] {
+            let refused = admit_later(open().await, recorded).await.err().unwrap();
+            assert_eq!(refused.kind, ErrorKind::TlsUnavailable, "{recorded:?}");
+        }
+        for recorded in [TlsState::NotApplicable, TlsState::Unknown, TlsState::Off] {
+            assert!(admit_later(open().await, recorded).await.is_ok(), "{recorded:?}");
+        }
+    }
+
+    /// #641: the silent browse rebuild goes through the backstop: with a state shown above
+    /// what the new connection has, the rebuild is refused and the lost one stays lost.
+    #[tokio::test]
+    async fn silent_browse_rebuild_weaker_than_shown_is_refused() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await;
+        let id = ws.workspace_id.as_str();
+        {
+            let mut st = fx.mgr.state();
+            let w = st.workspaces.get_mut(id).unwrap();
+            w.tls = TlsState::Unverified;
+            w.browse_lost = true;
+        }
+        let refused = fx.mgr.browse_any(id).await.err().unwrap();
+        assert_eq!(refused.kind, ErrorKind::TlsUnavailable);
+        assert!(fx.mgr.state().workspaces[id].browse_lost);
+        // Back at the state it really has, it rebuilds.
+        fx.mgr.state().workspaces.get_mut(id).unwrap().tls = TlsState::NotApplicable;
+        fx.mgr.browse_any(id).await.unwrap();
+        fx.mgr.close_workspace(id).await.unwrap();
     }
 
     /// Collects events; `rx` yields a copy of each summary as it is emitted.
