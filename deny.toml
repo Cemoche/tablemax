@@ -12,10 +12,6 @@
 yanked = "warn"
 unsound = "all"
 ignore = [
-    # 2026-12-14. libsqlite3-sys 0.38.2 bundles SQLite 3.53.2. It applies to us (the app opens
-    # SQLite files the user picks); fixed by the rusqlite 0.41 upgrade (libsqlite3-sys 0.39,
-    # SQLite 3.54) tracked in issue #611: remove this entry in that PR.
-    { id = "RUSTSEC-2026-0459", reason = "applies (user-opened SQLite files); fixed by the rusqlite 0.41 upgrade tracked in issue #611, remove this entry in that PR" },
     # 2026-12-14. curve25519-dalek 4.1.3 (through mysql_common) has no fixed 4.x release (the
     # fix is 5.1.0, which the lock uses on the russh path). On 4.1.3 the AVX-512 backend is
     # selected only by a nightly compiler and our builds use stable; and the MariaDB ed25519
