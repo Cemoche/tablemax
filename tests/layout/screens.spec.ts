@@ -104,6 +104,9 @@ const tableTab = async (page: Page) => {
   await expect(page.getByRole("tab", { name: /wide_table/ })).toBeVisible();
 };
 
+/** The sections of the settings dialog (`strings.settings.sections`). */
+const SETTINGS_SECTIONS = ["General", "Table", "Editor", "Fonts & Themes", "Keymap"];
+
 interface Screen {
   name: string;
   scenario?: FakeScenario;
@@ -188,6 +191,17 @@ const SCREENS: Screen[] = [
       await expect(page.getByRole("dialog")).toBeVisible();
     },
   },
+  ...SETTINGS_SECTIONS.map(
+    (section): Screen => ({
+      name: `settings dialog: ${section}`,
+      open: async (page) => {
+        await page.getByRole("button", { name: "Settings" }).click();
+        const tab = page.getByRole("dialog").getByRole("tab", { name: section, exact: true });
+        await tab.click();
+        await expect(tab).toHaveAttribute("aria-selected", "true");
+      },
+    }),
+  ),
   {
     name: "secret prompt",
     scenario: { connections: THREE, openErrors: { "c-long": { kind: "auth", message: "password required" } } },
@@ -289,6 +303,12 @@ const KNOWN: (Known & { screens: string[]; what: string })[] = [
     screens: [TABLE, SPLIT],
   },
   {
+    what: "the theme radios do not wrap: Dark goes past the settings dialog (800 × 600 at 130 %, CI fonts)",
+    match: /\] overflow: <input type=radio> "(System|Light|Dark)"/,
+    issue: "follow-up of #590: settings theme row",
+    screens: ["settings dialog: Fonts & Themes"],
+  },
+  {
     what: "the workspace toolbar is wider than 615 px (800 × 600 at 130 %): the page scrolls sideways",
     match: /^\[800×600 @130%\] (page-scroll|clipped: <button type=button> "(Close|Search tabs)")/,
     issue: "follow-up of #590: toolbar width",
@@ -315,19 +335,10 @@ for (const k of KNOWN) {
   }
 }
 
-test("settings dialog, every section", async ({ page }) => {
-  const app = await openApp(page);
+test("the settings dialog has exactly the sections checked above", async ({ page }) => {
+  await openApp(page);
   await page.getByRole("button", { name: "Settings" }).click();
-  const dialog = page.getByRole("dialog");
-  await expect(dialog).toBeVisible();
-  const sections = dialog.getByRole("tab");
-  const count = await sections.count();
-  expect(count, "the settings dialog has sections").toBeGreaterThan(0);
-  for (let i = 0; i < count; i++) {
-    await sections.nth(i).click();
-    await expect(sections.nth(i)).toHaveAttribute("aria-selected", "true");
-    await expectCleanLayout(app);
-  }
+  await expect(page.getByRole("dialog").getByRole("tab")).toHaveText(SETTINGS_SECTIONS);
 });
 
 test("the production bundle holds no part of the layout fake", () => {
