@@ -2,7 +2,7 @@ name: SSH agent
 
 # A real SSH agent found the way a tunnel finds it (plan distribution-01, Task 4), on
 # Windows: the OpenSSH agent service (its named pipe). The macOS half (ssh-agent,
-# SSH_AUTH_SOCK) is in the rust-tests-macos job of portability.yml, so that it takes no
+# SSH_AUTH_SOCK) is in the macos job of portability.yml, so that it takes no
 # macOS runner of its own (5 for the whole account).
 # Pageant is not tested here (no PuTTY on the runners): its place in the order is a unit
 # test, a real try is a manual check.
