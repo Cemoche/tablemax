@@ -79,6 +79,8 @@
 //! `sqlite_create` setters (checked as one type name / one expression, written verbatim),
 //! stored SQL of dependents as stored (one schema qualifier added to its name).
 
+use std::collections::{HashMap, HashSet};
+
 use super::sqlite_create::{self, ColumnDef, ConstraintKind, CreateTable, Item, Kind, Tok};
 use super::{AlterOp, ColumnDefault, ColumnPatch, DdlNote, DdlPlan, NewColumn, NewIndex, shown};
 use crate::driver::meta::TableInfo;
@@ -251,6 +253,19 @@ fn significant(sql: &str) -> Result<Vec<Tok>, String> {
         .into_iter()
         .filter(|t| !t.kind.trivia())
         .collect())
+}
+
+/// Every name `sql` may use, ASCII lower case, as `sqlite_create::mentions_identifier`
+/// counts them (bare words, quoted names, strings); `None` when it cannot be read (then it
+/// names everything).
+fn identifiers(sql: &str) -> Option<HashSet<String>> {
+    let toks = sqlite_create::lex(sql).ok()?;
+    Some(
+        toks.iter()
+            .filter(|t| matches!(t.kind, Kind::Word | Kind::Quoted | Kind::Str))
+            .map(|t| sqlite_create::unquote(sql, *t).to_ascii_lowercase())
+            .collect(),
+    )
 }
 
 fn is_word(sql: &str, t: &Tok, word: &str) -> bool {
@@ -739,36 +754,56 @@ impl<'a> Work<'a> {
     }
 
     /// The views and triggers that name the table, or a view that does (transitively), in
-    /// the order of `ctx`.
+    /// the order of `ctx`. "Name" as `sqlite_create::mentions_identifier` reads it (a bare
+    /// word, a quoted name or a string; ASCII case ignored; a text it cannot read names
+    /// everything), each text read once: a long chain of views stays linear.
     fn dependents(&self) -> AppResult<Vec<Dependent<'a>>> {
         let ctx: &'a SqliteContext = self.ctx;
-        let mut names: Vec<&str> = vec![self.table.name];
+        let mut words: Vec<Option<HashSet<String>>> = Vec::with_capacity(ctx.dependents.len());
+        for d in &ctx.dependents {
+            if d.kind == DependentKind::Index {
+                words.push(Some(HashSet::new()));
+                continue;
+            }
+            let Some(sql) = d.sql.as_deref() else {
+                return Err(invalid(format!(
+                    "the definition of {} cannot be read",
+                    shown(&d.name)
+                )));
+            };
+            words.push(identifiers(sql));
+        }
+        // Name → the dependents that use it; a text that cannot be read uses every name.
+        let mut users: HashMap<String, Vec<usize>> = HashMap::new();
         let mut picked = vec![false; ctx.dependents.len()];
-        loop {
-            let mut more = false;
-            for (k, d) in ctx.dependents.iter().enumerate() {
-                if picked[k] || d.kind == DependentKind::Index {
-                    continue;
+        let mut queue: Vec<String> = vec![self.table.name.to_ascii_lowercase()];
+        for (k, (d, set)) in ctx.dependents.iter().zip(words).enumerate() {
+            if d.kind == DependentKind::Index {
+                continue;
+            }
+            match set {
+                Some(set) => {
+                    for name in set {
+                        users.entry(name).or_default().push(k);
+                    }
                 }
-                let Some(sql) = d.sql.as_deref() else {
-                    return Err(invalid(format!(
-                        "the definition of {} cannot be read",
-                        shown(&d.name)
-                    )));
-                };
-                if names
-                    .iter()
-                    .any(|n| sqlite_create::mentions_identifier(sql, n))
-                {
+                None => {
                     picked[k] = true;
-                    more = true;
                     if d.kind == DependentKind::View {
-                        names.push(&d.name);
+                        queue.push(d.name.to_ascii_lowercase());
                     }
                 }
             }
-            if !more {
-                break;
+        }
+        while let Some(name) = queue.pop() {
+            for &k in users.get(&name).map(Vec::as_slice).unwrap_or_default() {
+                if !picked[k] {
+                    picked[k] = true;
+                    let d = &ctx.dependents[k];
+                    if d.kind == DependentKind::View {
+                        queue.push(d.name.to_ascii_lowercase());
+                    }
+                }
             }
         }
         Ok(ctx
@@ -1195,9 +1230,7 @@ fn add_column_direct(column: &NewColumn, def: &ColumnDef, strict: bool) -> bool 
             Kind::Number => Some(Literal::Real),
             Kind::Str => Some(Literal::Text),
             Kind::Blob => Some(Literal::Blob),
-            Kind::Word if same(text(t), "TRUE") || same(text(t), "FALSE") => {
-                Some(Literal::Integer)
-            }
+            Kind::Word if same(text(t), "TRUE") || same(text(t), "FALSE") => Some(Literal::Integer),
             Kind::Word if same(text(t), "NULL") => Some(Literal::Null),
             _ => None,
         },
@@ -1345,9 +1378,9 @@ fn recreate(sql: &str, kind: DependentKind, name: &str, schema: &str) -> AppResu
 
 /// Why the view or trigger `d` reads the columns of the table (or of a view of `targets`) by
 /// position, if it does: a `SELECT *` (or `t.*`), except a plain view's own top-level one
-/// (no column list, no compound SELECT: it follows the table's columns) and `EXISTS (SELECT
-/// * …)`; an `INSERT` / `REPLACE` into one of `targets` without a column list. Too wide on
-/// purpose (a text it cannot read counts): a false hit only refuses.
+/// (no column list, no compound SELECT: it follows the table's columns) and
+/// `EXISTS (SELECT * …)`; an `INSERT` / `REPLACE` into one of `targets` without a column
+/// list. Too wide on purpose (a text it cannot read counts): a false hit only refuses.
 fn positional(d: &Dependent, targets: &[&str]) -> Option<&'static str> {
     let sql = d.sql;
     let Ok(toks) = significant(sql) else {
@@ -2043,7 +2076,9 @@ mod tests {
             ))
             .unwrap();
         let mut objects: Vec<(String, String, String, String)> = stmt
-            .query_map([table], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .query_map([table], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
@@ -2300,10 +2335,8 @@ mod tests {
                 table = name;
             }
         }
-        let mut out = template.replace(
-            "{t}",
-            &format!("{}.{}", quoted(case.schema), quoted(table)),
-        );
+        let mut out =
+            template.replace("{t}", &format!("{}.{}", quoted(case.schema), quoted(table)));
         while let Some(at) = out.find("{col:") {
             let end = at + out[at..].find('}').unwrap();
             let column = out[at + 5..end].to_string();
@@ -2372,6 +2405,11 @@ mod tests {
         }
         snap(&c, case.schema, &table).objects
     }
+
+    /// A row after the commit: rowid, (column, cell).
+    type GotRow = (Option<i64>, Vec<(String, String)>);
+    /// A row as expected: rowid, (column, cell or `None` when any value goes).
+    type WantRow = (Option<i64>, Vec<(String, Option<String>)>);
 
     fn compare(
         case: &Case,
@@ -2489,7 +2527,7 @@ mod tests {
             .filter(|c| c.hidden >= 2)
             .map(|c| new_name(&c.name))
             .collect();
-        let mut expected: Vec<(Option<i64>, Vec<(String, Option<String>)>)> = Vec::new();
+        let mut expected: Vec<WantRow> = Vec::new();
         for row in &before.rows {
             let mut cells = Vec::new();
             for (name, v) in &row.cells {
@@ -2515,7 +2553,7 @@ mod tests {
             }
             expected.push((row.rowid, cells));
         }
-        let got_rows: Vec<(Option<i64>, Vec<(String, String)>)> = after
+        let got_rows: Vec<GotRow> = after
             .rows
             .iter()
             .map(|r| {
@@ -2528,8 +2566,7 @@ mod tests {
                 )
             })
             .collect();
-        let matches = |g: &(Option<i64>, Vec<(String, String)>),
-                       w: &(Option<i64>, Vec<(String, Option<String>)>)| {
+        let matches = |g: &GotRow, w: &WantRow| {
             g.0 == w.0
                 && g.1.len() == w.1.len()
                 && g.1
@@ -3266,7 +3303,7 @@ mod tests {
         ] {
             let plan = plan_case(case(table), std::slice::from_ref(&op)).unwrap();
             assert!(plan.rebuild, "{table} {op:?}");
-            let outcome = oracle(table, &[op.clone()]);
+            let outcome = oracle(table, std::slice::from_ref(&op));
             assert!(
                 matches!(outcome, Outcome::Rebuild | Outcome::FailedOnData),
                 "{table} {op:?}"
@@ -3297,7 +3334,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                oracle(table, &[op.clone()]),
+                oracle(table, std::slice::from_ref(&op)),
                 Outcome::FailedOnData,
                 "{table} {op:?}"
             );
@@ -4192,7 +4229,6 @@ mod tests {
         for (sql, kind, name) in [
             ("CREATE VIEW v AS SELECT 1", DependentKind::View, "w"),
             ("CREATE TEMP VIEW v AS SELECT 1", DependentKind::View, "v"),
-            
             (
                 "CREATE TRIGGER v AFTER INSERT ON t BEGIN SELECT 1; END",
                 DependentKind::View,
@@ -4681,5 +4717,59 @@ mod tests {
             assert!(plan_case(&u, &ops).unwrap().rebuild, "{script}");
             assert_eq!(check(&u, &ops), Outcome::FailedOnData, "{script}");
         }
+    }
+
+    #[test]
+    fn dependents_are_found_through_chains_of_views() {
+        // A chain of 2,000 views on the table, a trigger at its end, and unrelated views:
+        // the chain is dropped and recreated in order, the others are left alone, and the
+        // closure stays linear in the number of objects.
+        let mut script = String::from(
+            "CREATE TABLE t (a INTEGER, b TEXT); CREATE TABLE other (x); CREATE TABLE log (x);
+             CREATE VIEW v0 AS SELECT a, b FROM t;",
+        );
+        for k in 1..2000 {
+            script.push_str(&format!("CREATE VIEW v{k} AS SELECT a, b FROM v{};", k - 1));
+            script.push_str(&format!("CREATE VIEW u{k} AS SELECT x FROM other;"));
+        }
+        script.push_str(
+            "CREATE TRIGGER at_end INSTEAD OF INSERT ON v1999 BEGIN INSERT INTO log VALUES (new.a); END;
+             INSERT INTO t VALUES (1, 'x');",
+        );
+        let c = open(&script);
+        let ctx = DdlContext {
+            info: info_of(&c, "main", "t"),
+            dialect: DialectContext::Sqlite(context_of(&c, "main", "t")),
+        };
+        let started = std::time::Instant::now();
+        let plan = ddl::plan(&ctx, &[retype("b", "BLOB")]).unwrap();
+        let took = started.elapsed();
+        eprintln!("plan with 4,000 views in the schema: {took:?}");
+        let drops = plan
+            .statements
+            .iter()
+            .filter(|s| s.starts_with("DROP VIEW"))
+            .count();
+        assert_eq!(drops, 2000);
+        assert!(
+            plan.statements
+                .iter()
+                .any(|s| s == "DROP TRIGGER \"main\".\"at_end\"")
+        );
+        assert!(!plan.statements.iter().any(|s| s.contains("\"u1\"")));
+        assert!(took.as_secs() < 10, "{took:?}");
+        execute(&c, "main", &plan).unwrap();
+        let n: i64 = c
+            .query_row("SELECT count(*) FROM v1999", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1);
+        c.execute("INSERT INTO v1999 (a) VALUES (5)", []).unwrap();
+        let logged: i64 = c
+            .query_row("SELECT count(*) FROM log", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            logged, 1,
+            "the INSTEAD OF trigger, recreated after its view, fires"
+        );
     }
 }
