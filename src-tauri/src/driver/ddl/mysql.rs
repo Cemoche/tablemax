@@ -60,8 +60,13 @@ pub struct MyContext {
     /// a typed `"x"` a column name, `PIPES_AS_CONCAT`, MariaDB's `EMPTY_STRING_IS_NULL`…),
     /// so the whole text is compared, not the two flags.
     pub sql_mode: String,
-    /// See `sql_mode`.
+    /// See `sql_mode`; all three are UTF-8 (`utf8mb4`, `utf8mb3`, `utf8`) or the context is
+    /// refused: the catalog text read for the plan would be converted otherwise.
     pub client_charset: String,
+    /// `character_set_connection`, see `client_charset`.
+    pub connection_charset: String,
+    /// `character_set_results` (`None`: NULL, no conversion), see `client_charset`.
+    pub results_charset: Option<String>,
     /// One definition per column of the table, in table order: what a `MODIFY` / `CHANGE`
     /// must restate so that nothing is lost.
     pub columns: Vec<MyColumnDef>,
@@ -77,6 +82,8 @@ impl Default for MyContext {
             strict: true,
             sql_mode: "STRICT_TRANS_TABLES".into(),
             client_charset: "utf8mb4".into(),
+            connection_charset: "utf8mb4".into(),
+            results_charset: Some("utf8mb4".into()),
             columns: Vec::new(),
         }
     }

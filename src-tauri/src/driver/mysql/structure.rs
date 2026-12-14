@@ -2,6 +2,13 @@
 //! (plan `2026-12-08-tablemax-structure-editing-01.md`, Task 9). The SQL is written by
 //! `ddl::mysql`, whose `MyContext` documents what binds this module.
 //!
+//! Refused before anything is read: a table of a system schema (`mysql`,
+//! `information_schema`, `performance_schema`, `sys`), a connection whose character sets
+//! are not UTF-8 (`character_set_client`, `_connection`, `_results`: the catalog text read
+//! and the statement sent would be converted, `漢` coming back as `?`), and the sql_mode
+//! flags under which a restated definition would not mean what the catalog says
+//! ([`refused_sql_mode`]).
+//!
 //! **The context** is the table's `TableInfo` (the code of `table_info`) and a `MyContext`
 //! read under one hold of the connection lock ([`read_dialect`]): the session's sql_mode
 //! and client character set, every column as `information_schema.COLUMNS` reports it
@@ -36,9 +43,15 @@
 //!    refused;
 //! 3. the context is read again and must equal the one the plan was written from: a
 //!    `MODIFY` restates whole definitions, so a stale one would silently undo what another
-//!    connection changed meanwhile. What is left is the time between that read and the
-//!    `ALTER` taking its metadata lock (one round trip): MySQL cannot lock a table's
-//!    definition short of `LOCK TABLES … WRITE`, which commits and blocks every reader;
+//!    connection changed meanwhile. **What is left open**: nothing holds the definition
+//!    between that read and the `ALTER` taking its metadata lock. When another
+//!    connection's DDL is already queued on the table (waiting behind a transaction that
+//!    read it), the read is not blocked by that pending exclusive lock and passes; our
+//!    `ALTER` queues behind the other one and, once that one has run, restates the
+//!    definitions read before it: the other change is reverted, and the outcome says
+//!    applied, with no warning. Closing it needs `LOCK TABLES … WRITE` around the read and
+//!    the `ALTER` (it commits implicitly and blocks every reader of the table for the whole
+//!    `ALTER`): left to the owner, a gate before the capability is turned on;
 //! 4. the statements: one `ALTER TABLE` at step 1 (atomic on InnoDB). A server error is an
 //!    outcome that is not applied; a metadata lock wait past the bound is [`TABLE_IN_USE`];
 //!    a `KILL QUERY` (Cancel) rolls the `ALTER` back, which is checked by reading the table
@@ -73,14 +86,40 @@ use crate::error::{AppError, AppResult, ErrorKind};
 /// it, a long query, a backup). Nothing changed.
 pub const TABLE_IN_USE: &str = "the table is in use by another connection and was not released \
      in time: nothing was changed";
+/// [`TABLE_IN_USE`] for a later statement of a plan of several: the earlier ones stayed.
+const TABLE_IN_USE_PARTIAL: &str = "the table is in use by another connection and was not \
+     released in time: the statements before this one stayed applied";
+/// The table could not be read again right before the `ALTER` (a lock held by another
+/// connection, a privilege): nothing was sent.
+const TABLE_UNREADABLE: &str =
+    "the table could not be read again before the change: nothing was run";
+/// A table of `mysql`, `information_schema`, `performance_schema` or `sys`.
+pub const DDL_SYSTEM_TABLE: &str = "the structure of a system table cannot be changed";
+/// A character set of the connection is not UTF-8: the catalog text read for the plan (a
+/// comment, an enum value, a default) and the statement sent back would be converted, and
+/// `漢` would come back as `?`.
+pub const NOT_UTF8: &str = "the connection's character sets are not UTF-8: structure changes \
+     are not supported (SET NAMES utf8mb4)";
 /// `autocommit = 0` on the session: the `ALTER` would commit the work in progress.
 pub const AUTOCOMMIT_OFF: &str = "autocommit is off on this connection and an ALTER TABLE \
      would commit the work in progress: nothing was run";
 /// MariaDB's `MSSQL` sql_mode reads `[…]` as a name, which the guards do not model.
 pub const MSSQL_MODE: &str = "sql_mode MSSQL: structure changes are not supported in this mode";
+/// MariaDB's `EMPTY_STRING_IS_NULL`: a restated `DEFAULT ''` would become `DEFAULT NULL`.
+pub const EMPTY_STRING_MODE: &str = "sql_mode EMPTY_STRING_IS_NULL: a restated empty default \
+     would become NULL, structure changes are not supported in this mode";
+const TYPE_NAMES_MODE: &str = "sql_mode ORACLE or MAXDB: some type names read differently, \
+     structure changes are not supported in this mode";
+const SHOW_OPTIONS_MODE: &str = "sql_mode NO_FIELD_OPTIONS, NO_KEY_OPTIONS or NO_TABLE_OPTIONS: \
+     table definitions are shown without some attributes, structure changes are not supported \
+     in this mode";
 /// A `KILL QUERY` interrupted the `ALTER` and the table could not be read back.
-const CANCEL_UNCONFIRMED: &str = "the structure change was interrupted and the table could not \
-     be read back: it may or may not have changed";
+const CANCEL_UNREAD: &str = "the structure change was interrupted and the table could not be \
+     read back: it may or may not have changed";
+/// A `KILL QUERY` interrupted the `ALTER` and the table read back is not the one it started
+/// from: the change, or someone else's, went through.
+const CANCEL_CHANGED: &str = "the structure change was interrupted but the table is no longer \
+     as it was: the change may have been applied, reload the table to check";
 const STATE_UNKNOWN: &str = "session state could not be verified: reconnect";
 /// The table changed between the two reads of one `ddl_context` (twice in a row).
 const READ_RACE: &str = "the table changed while it was read: try again";
@@ -104,7 +143,16 @@ const UNREAD_DEFAULT: &str = "a default that could not be read";
 const UNREAD_SRID: &str = "a spatial reference that could not be read";
 
 const STATE_SQL: &str = "SELECT @@SESSION.sql_mode, @@SESSION.character_set_client, \
+     @@SESSION.character_set_connection, @@SESSION.character_set_results, \
      @@SESSION.autocommit, @@SESSION.lock_wait_timeout LIMIT 1";
+
+/// The schemas of the servers themselves (ASCII case-insensitive).
+const SYSTEM_SCHEMAS: [&str; 4] = ["mysql", "information_schema", "performance_schema", "sys"];
+
+/// The character sets a structure commit accepts for `character_set_client` and
+/// `character_set_connection` (and `character_set_results`, which may also be NULL: no
+/// conversion).
+const UTF8_CHARSETS: [&str; 3] = ["utf8mb4", "utf8mb3", "utf8"];
 
 const STATISTICS_SQL: &str = "SELECT CAST(INDEX_NAME AS CHAR), CAST(NON_UNIQUE AS SIGNED), \
      CAST(COLUMN_NAME AS CHAR) FROM information_schema.STATISTICS \
@@ -129,12 +177,30 @@ const GEOMETRY_TYPES: [&str; 8] = [
 struct SessionState {
     sql_mode: String,
     client_charset: String,
+    connection_charset: String,
+    /// `None`: NULL, results sent without conversion.
+    results_charset: Option<String>,
     autocommit: bool,
     /// The session's own value, restored after the commit.
     lock_wait_timeout: u64,
 }
 
 impl SessionState {
+    /// Why a structure change is refused under this state, if it is: a character set that is
+    /// not UTF-8 (the catalog text read and the statement sent would be converted), or a
+    /// sql_mode flag under which a restated definition would not mean what the catalog says
+    /// ([`refused_sql_mode`]).
+    fn refusal(&self) -> Option<&'static str> {
+        let utf8 = |cs: &str| UTF8_CHARSETS.iter().any(|u| cs.trim().eq_ignore_ascii_case(u));
+        if !utf8(&self.client_charset)
+            || !utf8(&self.connection_charset)
+            || !self.results_charset.as_deref().is_none_or(utf8)
+        {
+            return Some(NOT_UTF8);
+        }
+        refused_sql_mode(&self.sql_mode)
+    }
+
     /// What the session guard keeps of it (see `absorb_reread`).
     fn guard_state(&self) -> (Modes, Option<String>) {
         (
@@ -216,6 +282,32 @@ fn is_strict(sql_mode: &str) -> bool {
     sql_mode.split(',').map(str::trim).any(|m| {
         m.eq_ignore_ascii_case("STRICT_TRANS_TABLES") || m.eq_ignore_ascii_case("STRICT_ALL_TABLES")
     })
+}
+
+/// Why a structure change is refused under `sql_mode`, if it is: MariaDB's `MSSQL` (`[…]`
+/// quotes a name, which the guards do not model); `EMPTY_STRING_IS_NULL` (a restated
+/// `DEFAULT ''` would become `DEFAULT NULL`); `ORACLE` and `MAXDB` (they read some type
+/// names differently, so a restated type would change); `NO_FIELD_OPTIONS`,
+/// `NO_KEY_OPTIONS`, `NO_TABLE_OPTIONS` (`SHOW CREATE TABLE` then leaves attributes out, and
+/// the definitions are checked against it).
+fn refused_sql_mode(sql_mode: &str) -> Option<&'static str> {
+    let has = |flag: &str| sql_mode.split(',').any(|m| m.trim().eq_ignore_ascii_case(flag));
+    if has("MSSQL") {
+        Some(MSSQL_MODE)
+    } else if has("EMPTY_STRING_IS_NULL") {
+        Some(EMPTY_STRING_MODE)
+    } else if has("ORACLE") || has("MAXDB") {
+        Some(TYPE_NAMES_MODE)
+    } else if has("NO_FIELD_OPTIONS") || has("NO_KEY_OPTIONS") || has("NO_TABLE_OPTIONS") {
+        Some(SHOW_OPTIONS_MODE)
+    } else {
+        None
+    }
+}
+
+/// A table of a system schema ([`SYSTEM_SCHEMAS`]).
+fn is_system_schema(schema: Option<&str>) -> bool {
+    schema.is_some_and(|s| SYSTEM_SCHEMAS.iter().any(|x| s.eq_ignore_ascii_case(x)))
 }
 
 /// The table with its database (`table_info` always names it).
@@ -1121,8 +1213,16 @@ fn consistent(seen: &Seen, def: &MyColumnDef) -> bool {
 
 // ---- Reads under the connection lock ----
 
-/// `sql_mode`, `character_set_client`, `autocommit`, `lock_wait_timeout`.
-type StateRow = (Option<String>, Option<String>, Option<i64>, Option<u64>);
+/// `sql_mode`, the client, connection and results character sets, `autocommit`,
+/// `lock_wait_timeout`.
+type StateRow = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<u64>,
+);
 
 async fn read_state(conn: &mut Conn) -> AppResult<SessionState> {
     let row: Option<Row> = conn
@@ -1131,14 +1231,21 @@ async fn read_state(conn: &mut Conn) -> AppResult<SessionState> {
         .map_err(|e| map_err(&e, true))?;
     let rows: Vec<StateRow> = from_rows(row.into_iter().collect())?;
     match rows.into_iter().next() {
-        Some((Some(sql_mode), Some(client_charset), Some(autocommit), Some(lock_wait_timeout))) => {
-            Ok(SessionState {
-                sql_mode,
-                client_charset,
-                autocommit: autocommit == 1,
-                lock_wait_timeout,
-            })
-        }
+        Some((
+            Some(sql_mode),
+            Some(client_charset),
+            Some(connection_charset),
+            results_charset,
+            Some(autocommit),
+            Some(lock_wait_timeout),
+        )) => Ok(SessionState {
+            sql_mode,
+            client_charset,
+            connection_charset,
+            results_charset,
+            autocommit: autocommit == 1,
+            lock_wait_timeout,
+        }),
         _ => Err(AppError::new(
             ErrorKind::Query,
             "session state could not be read",
@@ -1203,6 +1310,8 @@ async fn read_dialect(
         strict: is_strict(&state.sql_mode),
         sql_mode: state.sql_mode.clone(),
         client_charset: state.client_charset.clone(),
+        connection_charset: state.connection_charset.clone(),
+        results_charset: state.results_charset.clone(),
         columns: Vec::new(),
     };
     if kind != ObjectKind::Table {
@@ -1387,15 +1496,15 @@ impl MySession {
     }
 
     /// The session state, read under the caller's hold of the lock and kept as the guard's
-    /// state (`absorb_reread`). Refused: an unreadable state (never a fallback) and
-    /// MariaDB's MSSQL mode.
+    /// state (`absorb_reread`). Refused: an unreadable state (never a fallback), a character
+    /// set that is not UTF-8, and the sql_mode flags of [`refused_sql_mode`].
     async fn state_on(&self, inner: &mut Inner) -> AppResult<SessionState> {
         let conn = inner.conn.as_mut().ok_or_else(Self::gone)?;
         match read_state(conn).await {
             Ok(state) => {
                 absorb_reread(inner, Ok(state.guard_state()))?;
-                if inner.modes.bracket_quotes {
-                    return Err(invalid(MSSQL_MODE));
+                if let Some(why) = state.refusal() {
+                    return Err(invalid(why));
                 }
                 Ok(state)
             }
@@ -1419,8 +1528,15 @@ impl MySession {
         if !self.structure_editing {
             return Err(ddl::not_available());
         }
+        if is_system_schema(obj.schema.as_deref()) {
+            return Err(invalid(DDL_SYSTEM_TABLE));
+        }
         for _ in 0..2 {
             let info = self.table_info(obj).await?;
+            // The session's current database when `obj` names none.
+            if is_system_schema(info.object.schema.as_deref()) {
+                return Err(invalid(DDL_SYSTEM_TABLE));
+            }
             let target = target_of(&info)?;
             let read = self.locked_read(&target, info.kind).await?;
             if info.kind != ObjectKind::Table || agrees(&info, &read.my, &read.shape) {
@@ -1492,6 +1608,9 @@ impl MySession {
         if ctx.info.kind != ObjectKind::Table {
             return Err(invalid(NOT_A_TABLE));
         }
+        if is_system_schema(ctx.info.object.schema.as_deref()) {
+            return Err(invalid(DDL_SYSTEM_TABLE));
+        }
         let target = target_of(&ctx.info)?;
         if self.lost.load(Ordering::SeqCst) {
             return Err(Self::gone());
@@ -1535,6 +1654,8 @@ impl MySession {
         // The literals of the plan were written for the context's session state.
         if state.sql_mode != expect.want.sql_mode
             || state.client_charset != expect.want.client_charset
+            || state.connection_charset != expect.want.connection_charset
+            || state.results_charset != expect.want.results_charset
             || inner.modes.backslash_escapes != expect.want.backslash_escapes
         {
             return Err(invalid(STRUCTURE_CHANGED));
@@ -1656,8 +1777,9 @@ struct Expect<'a> {
 }
 
 /// Step 3: the table is still the one of the context (`Invalid` [`STRUCTURE_CHANGED`]
-/// otherwise). A lost link or a cancel keeps its error; any other failure of the read (the
-/// table is gone, renamed…) is a change too.
+/// otherwise). A lost link or a cancel keeps its error; any other failure of the read (a
+/// lock another connection holds, the table gone) is [`TABLE_UNREADABLE`]: not a change
+/// anyone saw.
 async fn unchanged(
     conn: &mut Conn,
     reader: &Reader<'_>,
@@ -1668,7 +1790,7 @@ async fn unchanged(
         Ok(now) if now.my == *expect.want && agrees(expect.info, &now.my, &now.shape) => Ok(()),
         Ok(_) => Err(invalid(STRUCTURE_CHANGED)),
         Err(e) if matches!(e.kind, ErrorKind::ConnectionLost | ErrorKind::Cancelled) => Err(e),
-        Err(_) => Err(invalid(STRUCTURE_CHANGED)),
+        Err(_) => Err(invalid(TABLE_UNREADABLE)),
     }
 }
 
@@ -1694,14 +1816,25 @@ async fn failed(
         ErrorKind::Cancelled if done == 0 => match unchanged(conn, reader, expect, state).await {
             Ok(()) => Err(cancelled()),
             Err(e) if e.kind == ErrorKind::ConnectionLost => Err(e),
-            Err(_) => Err(AppError::new(ErrorKind::Connection, CANCEL_UNCONFIRMED)),
+            // Read back, and not as it was.
+            Err(e) if e.message == STRUCTURE_CHANGED => {
+                Err(AppError::new(ErrorKind::Connection, CANCEL_CHANGED))
+            }
+            Err(_) => Err(AppError::new(ErrorKind::Connection, CANCEL_UNREAD)),
         },
         ErrorKind::Cancelled => Ok(not_applied(k, done, cancelled())),
         // ER_LOCK_WAIT_TIMEOUT: the metadata lock did not come within the bound.
         _ if code == Some(1205) => Ok(not_applied(
             k,
             done,
-            AppError::new(ErrorKind::Query, TABLE_IN_USE),
+            AppError::new(
+                ErrorKind::Query,
+                if done == 0 {
+                    TABLE_IN_USE
+                } else {
+                    TABLE_IN_USE_PARTIAL
+                },
+            ),
         )),
         _ => Ok(not_applied(k, done, bounded(err))),
     }
@@ -2516,6 +2649,67 @@ mod tests {
             shape_refusal(&quote, &info, modes("NO_BACKSLASH_ESCAPES")),
             Some(UNKNOWN_CLAUSE)
         );
+    }
+
+    fn state(sql_mode: &str, client: &str, connection: &str, results: Option<&str>) -> SessionState {
+        SessionState {
+            sql_mode: sql_mode.into(),
+            client_charset: client.into(),
+            connection_charset: connection.into(),
+            results_charset: results.map(String::from),
+            autocommit: true,
+            lock_wait_timeout: 50,
+        }
+    }
+
+    #[test]
+    fn sessions_that_would_change_what_is_restated_are_refused() {
+        let ok = "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION";
+        for (client, connection, results) in [
+            ("utf8mb4", "utf8mb4", Some("utf8mb4")),
+            ("utf8mb3", "utf8", None),
+            ("UTF8MB4", "utf8mb4", Some("utf8mb3")),
+        ] {
+            assert_eq!(state(ok, client, connection, results).refusal(), None);
+        }
+        for (client, connection, results) in [
+            ("latin1", "utf8mb4", Some("utf8mb4")),
+            ("utf8mb4", "latin1", Some("utf8mb4")),
+            ("utf8mb4", "utf8mb4", Some("latin1")),
+            ("utf8mb4", "utf8mb4", Some("binary")),
+            ("gbk", "gbk", Some("gbk")),
+        ] {
+            assert_eq!(
+                state(ok, client, connection, results).refusal(),
+                Some(NOT_UTF8),
+                "{client} {connection} {results:?}"
+            );
+        }
+        for (mode, why) in [
+            ("ANSI_QUOTES,MSSQL,NO_FIELD_OPTIONS", MSSQL_MODE),
+            ("STRICT_TRANS_TABLES,empty_string_is_null", EMPTY_STRING_MODE),
+            ("PIPES_AS_CONCAT,ORACLE,NO_FIELD_OPTIONS", TYPE_NAMES_MODE),
+            ("MAXDB", TYPE_NAMES_MODE),
+            ("NO_FIELD_OPTIONS", SHOW_OPTIONS_MODE),
+            ("NO_KEY_OPTIONS", SHOW_OPTIONS_MODE),
+            ("NO_TABLE_OPTIONS", SHOW_OPTIONS_MODE),
+        ] {
+            assert_eq!(state(mode, "utf8mb4", "utf8mb4", None).refusal(), Some(why), "{mode}");
+        }
+        // Flags that only look alike.
+        assert_eq!(refused_sql_mode("NO_BACKSLASH_ESCAPES,ANSI_QUOTES,PIPES_AS_CONCAT"), None);
+        assert_eq!(refused_sql_mode(""), None);
+    }
+
+    #[test]
+    fn system_schemas() {
+        for s in ["mysql", "MySQL", "information_schema", "PERFORMANCE_SCHEMA", "sys"] {
+            assert!(is_system_schema(Some(s)), "{s}");
+        }
+        for s in ["mysqlx", "sys2", "app", "tablemax_test"] {
+            assert!(!is_system_schema(Some(s)), "{s}");
+        }
+        assert!(!is_system_schema(None));
     }
 
     #[test]

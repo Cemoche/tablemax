@@ -4016,7 +4016,10 @@ impl Session for MySession {
 
 /// Structure editing: `ddl_context` and `apply_ddl` (`mysql/structure.rs`).
 mod structure;
-pub use structure::{AUTOCOMMIT_OFF, MSSQL_MODE, NOT_THIS_TABLE, TABLE_IN_USE};
+pub use structure::{
+    AUTOCOMMIT_OFF, DDL_SYSTEM_TABLE, EMPTY_STRING_MODE, MSSQL_MODE, NOT_THIS_TABLE, NOT_UTF8,
+    TABLE_IN_USE,
+};
 
 /// `Session::stream_rows`: the path of `run_bound` (same one-statement guard, cancel
 /// bookkeeping and session-state re-read; parameters through session variables and

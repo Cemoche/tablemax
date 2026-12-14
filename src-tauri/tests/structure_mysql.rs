@@ -15,8 +15,8 @@ use tablemax_lib::driver::ddl::{
     NewColumn, NewIndex, STRUCTURE_CHANGED, StructureOutcome,
 };
 use tablemax_lib::driver::mysql::{
-    AUTOCOMMIT_OFF, MSSQL_MODE, NOT_THIS_TABLE, TABLE_IN_USE, connect_mysql,
-    connect_mysql_editing_structure,
+    AUTOCOMMIT_OFF, DDL_SYSTEM_TABLE, EMPTY_STRING_MODE, MSSQL_MODE, NOT_THIS_TABLE, NOT_UTF8,
+    TABLE_IN_USE, connect_mysql, connect_mysql_editing_structure,
 };
 use tablemax_lib::driver::query::Statement;
 use tablemax_lib::driver::{
@@ -1177,6 +1177,132 @@ async fn mariadb_mssql_mode_is_refused() {
         let e = fx.s.ddl_context(&fx.obj("t")).await.unwrap_err();
         assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, MSSQL_MODE));
         assert_refused(fx.s.apply_ddl(&ctx, &plan).await, MSSQL_MODE, "apply");
+    }
+}
+
+/// A connection whose character sets are not UTF-8 reads the catalog text converted (`漢`
+/// comes back as `?`) and would write it back so: refused, for the context and the commit.
+#[tokio::test]
+async fn character_sets_that_are_not_utf8_are_refused() {
+    for (url, kind) in targets() {
+        let fx = fixture(&url, kind).await;
+        fx.run(
+            "CREATE TABLE u1 (a int COMMENT '漢字', e enum('漢','x') DEFAULT 'x', \
+             d varchar(5) DEFAULT '漢') CHARSET utf8mb4",
+        )
+        .await;
+        fx.run("INSERT INTO u1 (a, e) VALUES (1, '漢')").await;
+        let show = fx.show("u1").await;
+        let ops = [
+            alter("a", comment("k")),
+            alter("e", comment("k")),
+            alter("d", comment("k")),
+        ];
+        for setting in ["SET SESSION character_set_results = latin1", "SET NAMES latin1"] {
+            let (ctx, plan) = fx.plan("u1", &ops).await;
+            fx.s.execute(setting).await.unwrap();
+            assert_refused(fx.s.apply_ddl(&ctx, &plan).await, NOT_UTF8, setting);
+            let e = fx.s.ddl_context(&fx.obj("u1")).await.unwrap_err();
+            assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, NOT_UTF8), "{setting}");
+            fx.s.execute("SET NAMES utf8mb4").await.unwrap();
+            assert_eq!(fx.show("u1").await, show, "{kind:?} {setting}");
+        }
+        assert_eq!(text(&fx.value("SELECT e FROM u1").await), "漢");
+    }
+}
+
+/// MariaDB's `EMPTY_STRING_IS_NULL` would turn a restated `DEFAULT ''` into `DEFAULT NULL`,
+/// and `ORACLE` reads some type names differently: refused, like `MSSQL`.
+#[tokio::test]
+async fn mariadb_modes_that_change_a_restated_definition_are_refused() {
+    for (url, kind) in targets() {
+        let fx = fixture(&url, kind).await;
+        if !fx.mariadb() {
+            continue;
+        }
+        fx.run("CREATE TABLE o1 (ds varchar(10) DEFAULT '', dn varchar(10) NOT NULL DEFAULT '')")
+            .await;
+        let default = fx.column_info("o1", "ds", "COLUMN_DEFAULT").await;
+        let stock = text(
+            &fx.s
+                .execute("SELECT @@SESSION.sql_mode")
+                .await
+                .unwrap()
+                .result
+                .unwrap()
+                .rows[0][0],
+        );
+        for (flag, why) in [
+            ("EMPTY_STRING_IS_NULL", EMPTY_STRING_MODE),
+            (
+                "ORACLE",
+                "sql_mode ORACLE or MAXDB: some type names read differently, structure \
+                 changes are not supported in this mode",
+            ),
+        ] {
+            let (ctx, plan) = fx.plan("o1", &[alter("ds", comment("k"))]).await;
+            fx.s.execute(&format!("SET SESSION sql_mode = '{stock},{flag}'"))
+                .await
+                .unwrap();
+            assert_refused(fx.s.apply_ddl(&ctx, &plan).await, why, flag);
+            if flag == "EMPTY_STRING_IS_NULL" {
+                let e = fx.s.ddl_context(&fx.obj("o1")).await.unwrap_err();
+                assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, why), "{flag}");
+            }
+            fx.s.execute(&format!("SET SESSION sql_mode = '{stock}'"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(fx.column_info("o1", "ds", "COLUMN_DEFAULT").await, default);
+    }
+}
+
+/// The servers' own tables are never altered, whatever the case of the schema name and
+/// also through the session's current database.
+#[tokio::test]
+async fn system_tables_are_refused() {
+    for (url, kind) in targets() {
+        let fx = fixture(&url, kind).await;
+        let mut tables = vec![
+            ("mysql", "time_zone_name"),
+            ("MySQL", "time_zone_name"),
+            ("sys", "sys_config"),
+            ("performance_schema", "accounts"),
+            ("information_schema", "TABLES"),
+        ];
+        if !fx.mariadb() {
+            tables.push(("mysql", "user"));
+        }
+        for (schema, name) in tables {
+            let obj = ObjectRef {
+                schema: Some(schema.into()),
+                name: name.into(),
+            };
+            let e = fx.s.ddl_context(&obj).await.unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, DDL_SYSTEM_TABLE),
+                "{kind:?} {schema}.{name}"
+            );
+        }
+        // The current database, when the object names none.
+        let mut in_mysql = fx.params.clone();
+        in_mysql.database = Some("mysql".into());
+        let s = connect_mysql_editing_structure(&in_mysql).await.unwrap();
+        let e = s
+            .ddl_context(&ObjectRef {
+                schema: None,
+                name: "time_zone_name".into(),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(e.message, DDL_SYSTEM_TABLE, "{kind:?}");
+        s.close().await.unwrap();
+        // A context that names one is refused by the commit too.
+        fx.run("CREATE TABLE t (a int)").await;
+        let (mut ctx, plan) = fx.plan("t", &[alter("a", comment("k"))]).await;
+        ctx.info.object.schema = Some("MYSQL".into());
+        assert_refused(fx.s.apply_ddl(&ctx, &plan).await, DDL_SYSTEM_TABLE, "apply");
     }
 }
 
