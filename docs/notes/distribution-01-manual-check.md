@@ -127,7 +127,11 @@ Spec distribution decision 9: Dock ▸ Quit, Q in the app switcher, an Apple eve
 out, restart and shut down go through the same close gate as ⌘Q (session saved, the question
 "Quit TableMax?" when changes are pending). CI on macOS only proves the AppKit mechanics
 (`src-tauri/tests/macos_terminate.rs`): `terminate:` asks the method added to tao's
-delegate, "cancel" and "later" work, Tauri's messages run while AppKit waits. That the
+delegate, "cancel" and "later" work, Tauri's messages run while AppKit waits; and (#585) the
+whole chain with a real window that no page answers: its 2 s fallback closes it while AppKit
+waits, the system is answered "terminate", the app exits with status 0, for a `terminate:`
+and for a quit Apple event carrying the log out reason (`kAEReallyLogOut`, sent by the test
+process to itself; the page is then told `systemRequest: true`). That the
 page's own answer (the webview's IPC) gets through while AppKit waits is reasoned, not
 tested: step 3 is its proof. Nobody has clicked the Dock or logged out with it. CI ran on one
 Mac only (arm64, macOS 26.7.2): please run the minimal subset on the **oldest supported macOS
@@ -175,10 +179,13 @@ stderr.
 - [ ] 10. **Log out with a pending edit.** Apple menu ▸ Log Out…, confirm: TableMax comes to
   the front with "Quit TableMax?" and macOS stops the log out (note its exact message, for
   example "TableMax interrupted logout"). **Cancel**: you are still logged in, the edit is
-  still pending. **Discard and Quit** instead: TableMax quits; the log out does not resume by
-  itself (expected): log out again, it goes through.
+  still pending. The question has one more sentence, after what would be lost (#585): "The
+  log out, restart or shut down of macOS was stopped: once you have chosen, start it again."
+  **Discard and Quit** instead: TableMax quits; the log out does NOT resume by itself
+  (expected, as the sentence says): log out again, it goes through. Then Dock ▸ Quit with a
+  pending edit: the question has no such sentence (it is the user's own Quit), nor with ⌘Q.
 - [ ] 11. **Restart and Shut Down with a pending edit.** As step 10: stopped, the question in
-  front, nothing lost. Without a pending edit they go through (this really restarts / shuts
+  front with the same extra sentence, nothing lost. Without a pending edit they go through (this really restarts / shuts
   down the Mac).
 - [ ] 12. **Log out with the window minimised** and a pending edit: the window comes back with
   the question, the log out is stopped.
