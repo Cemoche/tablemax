@@ -40,6 +40,7 @@ use graph::SchemaGraph;
 use keyvalue::KeyValueSession;
 use meta::TableInfo;
 use mongo::bson_value::DocFormat;
+use mongo::info::{CollectionInfo, DbStats};
 use mongo::query::{DocumentPage, DocumentQuery};
 use query::{Filter, FilterCombine, Statement};
 use tls::SslConfig;
@@ -571,6 +572,20 @@ pub trait DocumentSession: SessionBase {
         _id_canonical: &str,
         _f: DocFormat,
     ) -> AppResult<String> {
+        Err(not_supported())
+    }
+    /// The structure of the collection or view `obj`: its indexes with their size and
+    /// usage, its validation rules, its options or view definition, its statistics. Reads
+    /// only. A part the server refuses to the account, or does not have, is left out and
+    /// listed in [`CollectionInfo::unavailable`]; `NotFound` when `obj` does not exist.
+    /// One of the reads above: `reads_canceller(obj)` stops it.
+    async fn collection_info(&self, _obj: &ObjectRef) -> AppResult<CollectionInfo> {
+        Err(not_supported())
+    }
+    /// The statistics of the database `db`; `None` when the server refuses them to the
+    /// account. Stopped by `reads_canceller` of `{schema: db, name: ""}` (no collection
+    /// has an empty name).
+    async fn database_stats(&self, _db: &str) -> AppResult<Option<DbStats>> {
         Err(not_supported())
     }
     /// Cancels the reads above in flight on `obj`, and nothing else where the driver can
