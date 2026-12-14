@@ -247,6 +247,61 @@ export interface CollectionInfo {
   unavailable: Unavailable[];
 }
 
+/**
+ * What running a page's find cost (driver/mongo/explain.rs ExplainSummary); each count is
+ * null when the server gave none that is plausible.
+ */
+export interface ExplainSummary {
+  returned: number | null;
+  docsExamined: number | null;
+  keysExamined: number | null;
+  millis: number | null;
+  /** The indexes the winning plan reads, in plan order; empty: none. */
+  indexes: string[];
+  /** A stage reads the whole collection (COLLSCAN). */
+  collectionScan: boolean;
+  /** A stage sorts in memory (SORT): no index gives the order. */
+  inMemorySort: boolean;
+}
+
+/** One stage of the winning plan, in plan order; `depth`: stages above it. */
+export interface PlanStage {
+  depth: number;
+  stage: string;
+  index: string | null;
+}
+
+/** The explain of a page (`documentsExplain`). Server texts: shown as text only. */
+export interface ExplainResult {
+  summary: ExplainSummary;
+  plan: PlanStage[];
+  /** The plan has more than what is listed. */
+  planCut: boolean;
+  /** A stage or index name was cut. */
+  textsCut: boolean;
+  /** The server's reply, indented relaxed Extended JSON; null when too large. */
+  rawEjson: string | null;
+  rawCut: boolean;
+  replyBytes: number;
+}
+
+/** driver/mongo/export.rs ExportScope: every document of the query, or the page shown. */
+export type DocExportScope = { kind: "all" } | { kind: "page"; offset: number; limit: number };
+
+/**
+ * driver/mongo/export.rs DocExportFormat. CSV: the columns, top-level field names in file
+ * order (a sub-document or array is written as JSON in its cell).
+ */
+export type DocExportFormat = { kind: "jsonRelaxed" } | { kind: "jsonCanonical" } | { kind: "csv"; fields: string[] };
+
+/** transfer/documents.rs DocExportRequest (`documentsExport`). No path: Rust opens the save dialog. */
+export interface DocExportRequest {
+  object: ObjectRef;
+  query: DocumentQuery;
+  scope: DocExportScope;
+  format: DocExportFormat;
+}
+
 /** Statistics of a database (driver/mongo/info.rs DbStats); null: not given. */
 export interface DbStats {
   collections: number | null;

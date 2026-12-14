@@ -60,7 +60,7 @@ import type {
 import type { ResizeDirection } from "./types";
 import type { WindowReady } from "./types";
 import type { AlterOp, StructureOutcome, StructurePreview, TableAction } from "./types";
-import type { ExportRequest, TransferEvent, TransferStart } from "./types";
+import type { DocExportRequest, ExplainResult, ExportRequest, TransferEvent, TransferStart } from "./types";
 import type { RepairNotice } from "./types";
 
 export const connectionsList = () => invoke<ConnectionConfig[]>("connections_list");
@@ -234,6 +234,26 @@ export const documentGet = (
  */
 export const documentsCancel = (workspaceId: string, object: ObjectRef) =>
   invoke<void>("documents_cancel", { workspaceId, object });
+
+/**
+ * How the server runs the page `documentsPage(workspaceId, object, query, offset, limit)`
+ * reads: the explain (executionStats) of that same find. One of the collection's reads:
+ * `documentsCancel(workspaceId, object)` stops it.
+ */
+export const documentsExplain = (workspaceId: string, object: ObjectRef, query: DocumentQuery, offset: number, limit: number) =>
+  invoke<ExplainResult>("documents_explain", { workspaceId, object, query, offset, limit });
+
+/**
+ * Exports the documents of a query (all, or the page shown) as JSON or CSV: the backend
+ * checks the request (rejects before any dialog), opens the native save dialog itself, then
+ * starts the job. Resolves null when the dialog is cancelled, else the started transfer; its
+ * events arrive on `onEvent` (possibly before the promise resolves), `transferCancel` stops it.
+ */
+export const documentsExport = (workspaceId: string, request: DocExportRequest, onEvent: (e: TransferEvent) => void) => {
+  const channel = new Channel<TransferEvent>();
+  channel.onmessage = onEvent;
+  return invoke<TransferStart | null>("documents_export", { workspaceId, request, onEvent: channel });
+};
 
 /**
  * The structure of a collection or view: indexes with their size and usage, validation,
