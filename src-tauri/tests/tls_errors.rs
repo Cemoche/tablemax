@@ -1,6 +1,7 @@
 //! What a connection says when the server's TLS cannot be used (#588), against throwaway
-//! servers: a self-signed certificate with CA:TRUE (as Railway's PostgreSQL presents), and
-//! a server that offers no TLS at all. Each case directly and through a relay route (the
+//! servers: a self-signed certificate with CA:TRUE (as Railway's PostgreSQL presents), a
+//! handshake signed with another key than the certificate's (an interception), and a server
+//! that offers no TLS at all. Each case directly and through a relay route (the
 //! code path of an SSH tunnel: the driver gets a stream of ours, or a one-shot relay).
 //! No database needed; the certificate is generated with `openssl` into a temporary
 //! directory and never kept.
@@ -20,7 +21,8 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tablemax_lib::driver::mysql::connect_mysql;
 use tablemax_lib::driver::postgres::connect_postgres;
 use tablemax_lib::driver::tls::{
-    CERT_UNTRUSTED, SslConfig, SslMode, TLS_UNAVAILABLE, install_crypto_provider,
+    CERT_UNTRUSTED, SslConfig, SslMode, TLS_SIGNATURE_INVALID, TLS_UNAVAILABLE,
+    install_crypto_provider,
 };
 use tablemax_lib::driver::{ConnectParams, DriverKind};
 use tablemax_lib::error::{AppError, ErrorKind};
@@ -46,19 +48,67 @@ fn self_signed_ca(dir: &Path) -> (PathBuf, PathBuf) {
     (cert, key)
 }
 
-fn server_config(cert: &Path, key: &Path) -> Arc<rustls::ServerConfig> {
-    let chain = CertificateDer::pem_file_iter(cert)
+/// A P-256 key that belongs to no certificate (PEM file in `dir`).
+fn stray_key(dir: &Path) -> PathBuf {
+    let key = dir.join("stray.key");
+    let status = std::process::Command::new("openssl")
+        .args(["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:prime256v1"])
+        .arg("-out")
+        .arg(&key)
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("openssl is needed to generate the test key");
+    assert!(status.success(), "openssl genpkey failed");
+    key
+}
+
+fn chain(cert: &Path) -> Vec<CertificateDer<'static>> {
+    CertificateDer::pem_file_iter(cert)
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
-        .unwrap();
+        .unwrap()
+}
+
+fn server_config(cert: &Path, key: &Path) -> Arc<rustls::ServerConfig> {
     let key = PrivateKeyDer::from_pem_file(key).unwrap();
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
-        .with_single_cert(chain, key)
+        .with_single_cert(chain(cert), key)
         .unwrap();
+    Arc::new(config)
+}
+
+/// Always the same certificate and signing key, matched or not (`with_single_cert` would
+/// refuse a key that is not the certificate's).
+#[derive(Debug)]
+struct Fixed(Arc<rustls::sign::CertifiedKey>);
+
+impl rustls::server::ResolvesServerCert for Fixed {
+    fn resolve(
+        &self,
+        _hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.0.clone())
+    }
+}
+
+/// A server that presents `cert` and signs the handshake with `key`, another key: what an
+/// interception without the server's key looks like.
+fn forged_config(cert: &Path, key: &Path) -> Arc<rustls::ServerConfig> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let signer = provider
+        .key_provider
+        .load_private_key(PrivateKeyDer::from_pem_file(key).unwrap())
+        .unwrap();
+    let forged = rustls::sign::CertifiedKey::new(chain(cert), signer);
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(Fixed(Arc::new(forged))));
     Arc::new(config)
 }
 
@@ -236,6 +286,26 @@ async fn require_accepts_the_self_signed_certificate() {
         let e = connect(engine, &p).await.expect_err("the server closes");
         assert_eq!(e.kind, ErrorKind::Connection, "{name}: {}", e.message);
         server.finish();
+    }
+}
+
+/// A handshake signed with another key than the certificate's is refused in every mode,
+/// Require included, as a `Connection` error: never the question that offers a lower mode.
+#[tokio::test]
+async fn a_forged_handshake_signature_is_never_offered_a_lower_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, _key) = self_signed_ca(dir.path());
+    let config = forged_config(&cert, &stray_key(dir.path()));
+    for (engine, name) in ENGINES {
+        for routed in [false, true] {
+            let server = Throwaway::start(engine, Tls::Offered(config.clone()));
+            let p = params(engine, server.addr, ssl(SslMode::Require, None), routed);
+            let e = connect(engine, &p).await.expect_err("must be refused");
+            let what = format!("{name}, routed {routed}: {}", e.message);
+            assert_eq!(e.kind, ErrorKind::Connection, "{what}");
+            assert_eq!(e.message, TLS_SIGNATURE_INVALID, "{what}");
+            server.finish();
+        }
     }
 }
 
