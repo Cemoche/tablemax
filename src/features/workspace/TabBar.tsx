@@ -35,7 +35,8 @@ const S = strings.workspace;
 const focusRing = "outline-none focus-visible:focus-ring";
 /** Tab capsules and the rename field fill the bar's height: the ring goes inside them. */
 const focusRingInset = "outline-none focus-visible:focus-ring-inset";
-const iconButton = `flex size-7 shrink-0 items-center justify-center rounded-md text-icon hover:bg-tab aria-disabled:text-icon-dim aria-disabled:hover:bg-transparent ${focusRing}`;
+// A pane too narrow for the whole bar squeezes these buttons a little (never under 24 px, #623).
+const iconButton = `flex size-7 min-w-6 shrink items-center justify-center rounded-md text-icon hover:bg-tab aria-disabled:text-icon-dim aria-disabled:hover:bg-transparent ${focusRing}`;
 /**
  * The split button while the workspace is split (`aria-pressed`): filled and outlined, so the
  * pressed state is a shape and not only a colour. A border, always there (transparent when
