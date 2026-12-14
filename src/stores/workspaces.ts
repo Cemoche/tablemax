@@ -209,7 +209,7 @@ interface WorkspacesState {
    * itself, or Reconnect). App runs the connect flow (with its prompts) and clears it.
    * `live`: Reconnect on a connected workspace; App runs `reconnectWorkspace` instead.
    */
-  connectRequest: { workspaceId: string; live?: boolean; queryTab?: QueryTabRequest } | null;
+  connectRequest: { workspaceId: string; live?: boolean } | null;
   /**
    * #371: every entry point that asks for a new SQL tab (Ctrl+T / Ctrl+E, the palette, the
    * toolbar, the sidebar footer, the tab menu, Queries and History) goes through here. A
@@ -222,18 +222,25 @@ interface WorkspacesState {
   queryTabAsk: { wsId: string; request: QueryTabRequest } | null;
   /**
    * Accepts the offer: the normal connect of the workspace (`connectRequest`, the same flow
-   * as its Reconnect, prompts and confirmations included), carrying the tab asked for.
-   * Already connected meanwhile: the tab opens at once.
+   * as its Reconnect, prompts and confirmations included); the tab asked for waits for it in
+   * `queryTabPending`. Already connected meanwhile: the tab opens at once.
    */
   confirmQueryTab: () => void;
   /** Dismisses the offer: the request is dropped. */
   cancelQueryTab: () => void;
   /**
-   * After the connect that an accepted offer started succeeded: opens the requested tab in
-   * the connection's workspace (its id is no longer the placeholder). Does nothing unless
-   * that workspace is connected, so a failed or cancelled connect opens nothing.
+   * The tab asked for, waiting for the connect an accepted offer started (by connection: the
+   * workspace's id changes when it connects). Dropped when that workspace is closed.
    */
-  openRequestedQueryTab: (connectionId: string, request: QueryTabRequest) => void;
+  queryTabPending: { connectionId: string; request: QueryTabRequest } | null;
+  /**
+   * The connect of `connectionId` that App ran for a `connectRequest` ended (`ok`: it
+   * connected; false: failed, cancelled or superseded). The pending tab of that connection
+   * is dropped either way; on success it opens in the connection's workspace, and runs only
+   * if that workspace is still the one on screen (else it opens with its text, not run: a
+   * run must not fire whenever the user comes back to it).
+   */
+  settleQueryTab: (connectionId: string, ok: boolean) => void;
   /** Secrets typed by the user; `acceptFingerprint` trusts a confirmed unknown host key. */
   openWorkspace: (
     connectionId: string,
@@ -1135,7 +1142,11 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
           ? (workspaces[Math.min(idx, workspaces.length - 1)]?.id ?? null)
           : s.activeWorkspaceId;
       const connectRequest = s.connectRequest?.workspaceId === id ? null : s.connectRequest;
-      return { workspaces, activeWorkspaceId, connectRequest };
+      // #371: a SQL tab asked for on it is dropped, the offer closed.
+      const queryTabAsk = s.queryTabAsk?.wsId === id ? null : s.queryTabAsk;
+      const queryTabPending =
+        closing && s.queryTabPending?.connectionId === closing.connectionId ? null : s.queryTabPending;
+      return { workspaces, activeWorkspaceId, connectRequest, queryTabAsk, queryTabPending };
     });
     // A placeholder id means nothing to the backend; a workspace still connecting is
     // closed by its open when it arrives.
@@ -1251,6 +1262,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       activeWorkspaceId: s.activeWorkspaceId === placeholderId ? newId : s.activeWorkspaceId,
       connectRequest:
         s.connectRequest?.workspaceId === placeholderId ? null : s.connectRequest,
+      // An offer still open follows the workspace to its new id (accepting it now opens the tab).
+      queryTabAsk: s.queryTabAsk?.wsId === placeholderId ? { ...s.queryTabAsk, wsId: newId } : s.queryTabAsk,
     }));
     if (unavailable !== null) {
       // Like a database switch: they would show the default database's tables under
@@ -1277,12 +1290,17 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
 
   /** Opens the SQL tab `request` asks for (#371) and, with `run`, asks it to run its text. */
   const openRequested = (wsId: string, request: QueryTabRequest) => {
+    const tabsOf = () => get().workspaces.find((x) => x.id === wsId)?.tabs ?? [];
+    const before = new Set(tabsOf().map((t) => t.id));
     if (request.savedName !== undefined) get().openSavedQueryTab(wsId, request.savedName, request.sql ?? "");
     else get().openQueryTab(wsId, request.sql);
     if (!request.run) return;
-    const w = get().workspaces.find((x) => x.id === wsId);
-    const tab = w?.tabs.find((t) => t.id === w.activeTabId);
-    if (tab?.kind === "query") useChrome.getState().requestRun(tab.id);
+    // Only the tab this request opened (or the saved query's linked tab): when none opened
+    // (a refused engine), nothing runs, never another tab that happens to be active.
+    const target = tabsOf().find((t) =>
+      t.kind === "query" && (request.savedName !== undefined ? t.savedName === request.savedName : !before.has(t.id)),
+    );
+    if (target) useChrome.getState().requestRun(target.id);
   };
 
   const doReconnect = async (wsId: string) => {
@@ -1519,15 +1537,27 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       set({ queryTabAsk: null });
       const w = ask && get().workspaces.find((x) => x.id === ask.wsId);
       if (!ask || !w) return;
-      if (w.status === "disconnected") set({ connectRequest: { workspaceId: w.id, queryTab: ask.request } });
-      else openRequested(w.id, ask.request);
+      if (w.status === "disconnected") {
+        set({
+          queryTabPending: { connectionId: w.connectionId, request: ask.request },
+          connectRequest: { workspaceId: w.id },
+        });
+      } else openRequested(w.id, ask.request);
     },
 
     cancelQueryTab: () => set({ queryTabAsk: null }),
 
-    openRequestedQueryTab: (connectionId, request) => {
+    queryTabPending: null,
+
+    settleQueryTab: (connectionId, ok) => {
+      const pending = get().queryTabPending;
+      if (pending?.connectionId !== connectionId) return;
+      set({ queryTabPending: null });
+      if (!ok) return;
       const w = get().workspaces.find((x) => x.connectionId === connectionId && x.status === "connected");
-      if (w) openRequested(w.id, request);
+      if (!w) return;
+      const onScreen = get().activeWorkspaceId === w.id;
+      openRequested(w.id, { ...pending.request, run: pending.request.run === true && onScreen });
     },
 
     openBoardTab: (wsId) => {
@@ -1689,7 +1719,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
         activeTabId: null,
         split: { direction, ratio: SPLIT_RATIO_DEFAULT, focused: 1, otherActiveTabId: x.activeTabId },
       }));
-      if (queryTabKind(w) !== null) get().openQueryTab(wsId);
+      // A disconnected workspace gets an empty pane, not a dead SQL tab (#371).
+      if (queryTabKind(w) !== null && w.status !== "disconnected") get().openQueryTab(wsId);
     },
 
     closeSplit: (wsId) => {

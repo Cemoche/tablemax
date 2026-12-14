@@ -79,7 +79,7 @@ beforeEach(() => {
   proc.on("unhandledRejection", onUnhandled);
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
   useFlags.setState({ mongodb: false, sqlserver: false, redis: false, clickhouse: false });
-  useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null, connectRequest: null, queryTabAsk: null });
+  useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null, connectRequest: null, queryTabAsk: null, queryTabPending: null });
   useConnections.setState({ items: [] });
   vi.mocked(ipc.connectionsList).mockResolvedValue([cfg()]);
   vi.mocked(ipc.sessionLoad).mockResolvedValue(JSON.stringify(session));
@@ -234,6 +234,34 @@ describe("a SQL tab asked for on a disconnected workspace offers to connect firs
     await user.click(reconnect()!);
     expect(await screen.findByText("table data in w1")).toBeInTheDocument();
     expect(wsTabs()).toBe(2);
+  });
+
+  test("a connect superseded by another connect of the workspace drops the request", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("tab", { name: "users" });
+    await user.click(sqlButton());
+    vi.mocked(ipc.workspaceOpen).mockRejectedValueOnce(passwordRequired);
+    await user.click(within(offer()!).getByRole("button", { name: strings.workspace.connectForTabOk }));
+    await screen.findByRole("dialog", { name: strings.secretPrompt.password.title });
+    // Another connect of it (its Reconnect, a tab activated) supersedes the one at its prompt.
+    vi.mocked(ipc.workspaceOpen).mockResolvedValueOnce(info);
+    const id = useWorkspaces.getState().workspaces[0].id;
+    act(() => useWorkspaces.getState().requestConnect(id));
+    expect(await screen.findByText("table data in w1")).toBeInTheDocument();
+    expect(useWorkspaces.getState().queryTabPending).toBeNull();
+    expect(wsTabs()).toBe(2);
+  });
+
+  test("the offer closes when its workspace is closed", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("tab", { name: "users" });
+    await user.click(sqlButton());
+    expect(offer()).not.toBeNull();
+    await act(() => useWorkspaces.getState().closeWorkspace(useWorkspaces.getState().workspaces[0].id));
+    expect(offer()).toBeNull();
+    expect(useWorkspaces.getState().queryTabAsk).toBeNull();
   });
 
   test("a failed connect shows its error in the workspace and opens no tab", async () => {

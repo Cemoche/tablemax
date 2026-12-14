@@ -312,12 +312,9 @@ function App() {
     }
     const cfg = ws && useConnections.getState().items.find((c) => c.id === ws.connectionId);
     // A SQL tab asked for while disconnected (#371) opens once this connect succeeded; a
-    // failed or cancelled connect drops it (the request ends with this connect).
-    const queryTab = connectRequest.queryTab;
-    if (cfg)
-      void open(cfg).then((ok) => {
-        if (ok && queryTab) useWorkspaces.getState().openRequestedQueryTab(cfg.id, queryTab);
-      });
+    // failed, cancelled or superseded connect drops it (the request ends with this connect).
+    if (cfg) void open(cfg).then((ok) => useWorkspaces.getState().settleQueryTab(cfg.id, ok));
+    else if (ws) useWorkspaces.getState().settleQueryTab(ws.connectionId, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- runs once per request
   }, [connectRequest]);
 

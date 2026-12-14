@@ -10,12 +10,13 @@ import { ConfirmDialog } from "./ConfirmDialog";
  */
 export function QueryTabConnectConfirm() {
   const ask = useWorkspaces((s) => s.queryTabAsk);
-  const name = useWorkspaces((s) => s.workspaces.find((w) => w.id === ask?.wsId)?.name ?? "");
-  if (!ask) return null;
-  return <QueryTabConnectDialog name={name} />;
+  // Its workspace closed meanwhile: no offer (closing it also drops the ask).
+  const name = useWorkspaces((s) => s.workspaces.find((w) => w.id === ask?.wsId)?.name);
+  if (!ask || name === undefined) return null;
+  return <QueryTabConnectDialog name={name} run={ask.request.run === true} />;
 }
 
-function QueryTabConnectDialog({ name }: { name: string }) {
+function QueryTabConnectDialog({ name, run }: { name: string; run: boolean }) {
   // Cancel: the focus goes back to what had it (the toolbar button, the editor, the sidebar).
   useRestoreFocus();
   const confirm = useWorkspaces((s) => s.confirmQueryTab);
@@ -23,7 +24,7 @@ function QueryTabConnectDialog({ name }: { name: string }) {
   return (
     <ConfirmDialog
       title={strings.workspace.connectForTabTitle}
-      message={strings.workspace.connectForTabMessage(name)}
+      message={(run ? strings.workspace.connectForTabRunMessage : strings.workspace.connectForTabMessage)(name)}
       confirmLabel={strings.workspace.connectForTabOk}
       cancelLabel={strings.workspace.connectForTabCancel}
       onConfirm={confirm}
