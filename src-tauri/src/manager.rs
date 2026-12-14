@@ -10110,6 +10110,16 @@ mod tests {
             combine: FilterCombine::default(),
         };
         let any = FilterCombine::default();
+        let export = crate::transfer::export::ExportRequest {
+            source: crate::transfer::export::ExportSource::Table {
+                object: key.clone(),
+                columns: Vec::new(),
+                filters: Vec::new(),
+                combine: any,
+                sort: None,
+            },
+            format: crate::transfer::export::ExportFormat::Json {},
+        };
         for (family, config, browse) in families {
             let ws = family;
             fx.mgr.state().workspaces.insert(
@@ -10141,6 +10151,10 @@ mod tests {
                 ("documents_count", m.documents_count(ws, &key, &DocumentQuery::default(), 10).await.unwrap_err()),
                 ("documents_fields", m.documents_fields(ws, &key).await.unwrap_err()),
                 ("document_get", m.document_get(ws, &key, "1", DocFormat::Shell).await.unwrap_err()),
+                ("collection_info", m.collection_info(ws, &key).await.err().unwrap()),
+                ("database_stats", m.database_stats(ws, "db0").await.err().unwrap()),
+                ("board_session_open", m.open_board_session(ws).await.unwrap_err()),
+                ("export_start", crate::transfer::export::check(m, ws, &export, false).await.unwrap_err()),
             ];
             for (what, e) in &refused {
                 assert_eq!(e.kind, ErrorKind::Invalid, "{family} {what}: {}", e.message);
@@ -10166,6 +10180,18 @@ mod tests {
             assert!(m.catalog(ws, Some("db0"), false).await.unwrap().tables.is_empty());
             assert_eq!(m.databases_list(ws).await.unwrap(), ["db0", "db1"]);
             assert_eq!(m.workspace_throughput(ws).unwrap(), None);
+            // The saved MongoDB queries: a document workspace's only.
+            let saved = m.mongo_queries_list(ws, "", "db0", "k").await;
+            let cleared = m.mongo_queries_clear(ws, "", "db0", "k").await;
+            if family == "mongo" {
+                assert!(saved.unwrap().is_empty());
+                cleared.unwrap();
+            } else {
+                let favorite = m.mongo_query_favorite(ws, "", 1, None).await;
+                for e in [saved.unwrap_err(), cleared.unwrap_err(), favorite.unwrap_err()] {
+                    assert_eq!(e.message, "not supported by this connection");
+                }
+            }
             m.table_count_cancel(ws, "c1").await.unwrap();
             m.changes_cancel(ws).await.unwrap();
             m.documents_cancel(ws, &key).await.unwrap();
