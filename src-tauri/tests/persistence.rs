@@ -929,6 +929,31 @@ fn app_db_uses_secure_delete() {
     assert_eq!(on, 1);
 }
 
+/// app.db runs on the bundled SQLite, 3.54.0 or later (RUSTSEC-2026-0459), and stays in
+/// rollback-journal mode: no `-wal` file beside it to hold deleted rows.
+#[test]
+fn app_db_runs_the_bundled_sqlite_in_rollback_journal_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(&dir);
+    let (version, source_id, journal): (String, String, String) = store
+        .with_conn(|c| {
+            Ok(c.query_row(
+                "SELECT sqlite_version(), sqlite_source_id(), journal_mode FROM pragma_journal_mode",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap())
+        })
+        .unwrap();
+    let parts: Vec<u32> = version.split('.').map(|p| p.parse().unwrap()).collect();
+    assert!(
+        parts[..2] >= [3, 54][..],
+        "SQLite {version} is older than 3.54.0"
+    );
+    assert_eq!(source_id, rusqlite::ffi::SQLITE_SOURCE_ID.to_str().unwrap());
+    assert_eq!(journal, "delete");
+}
+
 /// app.db, its folder and the saved queries are readable by their owner only.
 // Unix only: file modes. On Windows the files live in the user's profile, whose ACLs keep
 // them private; the app sets no ACL (spec distribution §5, decision 5).
