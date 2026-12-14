@@ -14,5 +14,12 @@
         "create": false
       }
     ]
+  },
+  "bundle": {
+    "targets": ["app", "dmg"],
+    "macOS": {
+      "signingIdentity": "-",
+      "minimumSystemVersion": "13.3"
+    }
   }
 }

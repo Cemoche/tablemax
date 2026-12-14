@@ -624,7 +624,7 @@ fn same_name(d: Dialect, a: &str, b: &str) -> bool {
 /// How a name appears in a message: quoted, at most [`SHOWN_NAME_CHARS`] characters (`…`
 /// after a longer one), control and format characters escaped (`\u{202e}`). A name that is
 /// only looked up is never length-checked, so a message stays short whatever it holds.
-fn shown(name: &str) -> String {
+pub(crate) fn shown(name: &str) -> String {
     let mut out = String::from("\"");
     for (k, c) in name.chars().enumerate() {
         if k == SHOWN_NAME_CHARS {

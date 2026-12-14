@@ -13,6 +13,8 @@ import { documentCapabilities, useWorkspaces } from "../../stores/workspaces";
 import type { DataGridProps } from "../grid/DataGrid";
 import { DOCUMENT_RENDER_MAX } from "../grid/RowDetailPanel";
 import { DocumentTab, documentTotal } from "./DocumentTab";
+import { within } from "@testing-library/react";
+import type { CollectionInfo } from "../../lib/types";
 
 vi.mock("../../lib/ipc");
 let grid: DataGridProps | null = null;
@@ -220,10 +222,22 @@ test("no_edit_actions_on_documents", async () => {
   const commit = vi.spyOn(usePendingChanges.getState(), "commit");
   await setup();
   // A read-only grid: no editing hooks (no cell editor, no pending change), no row actions,
-  // no cell menu (copy as INSERT, foreign keys), no row adding.
+  // no row adding; its cell menu is the value menu (Task 8): reads and copies only, no copy
+  // as INSERT, no foreign key.
   expect(grid?.editing).toBeUndefined();
   expect(grid?.onRowsAction).toBeUndefined();
-  expect(grid?.onContextMenu).toBeUndefined();
+  act(() => grid!.onContextMenu!(0, 1, 10, 10, null, [0, 1, 2]));
+  const entries = screen.getAllByRole("menuitem").map((m) => m.textContent ?? "");
+  expect(entries).toHaveLength(6);
+  [
+    S.valueMenu.filter,
+    S.valueMenu.copyValue,
+    S.valueMenu.copyPath,
+    S.valueMenu.copyRelaxed,
+    S.valueMenu.copyCanonical,
+    S.valueMenu.copyShell,
+  ].forEach((label, i) => expect(entries[i].startsWith(label)).toBe(true));
+  await userEvent.keyboard("{Escape}");
   expect(grid?.onCopyCells).toBeUndefined();
   expect(screen.queryByRole("button", { name: strings.grid.addRow })).toBeNull();
   // Typing in the grid does nothing: no editor opens, nothing is pending.
@@ -434,4 +448,189 @@ test("hidden and reordering characters of field names are shown as escapes", asy
   expect(grid!.headerText!(name)).toBe("price\\xe2\\x80\\xaesu");
   await userEvent.click(screen.getByRole("button", { name: strings.grid.columns }));
   expect(screen.getByRole("checkbox", { name: "price\\xe2\\x80\\xaesu" })).toBeInTheDocument();
+});
+
+// ---- The Structure view (Task 10) ----
+
+const C = strings.collectionStructure;
+const structureInfo: CollectionInfo = {
+  kind: "table",
+  stats: { count: 2, size: 64, avgObjSize: 32, storageSize: 4096, nindexes: 1, totalIndexSize: 4096, capped: false },
+  indexes: [
+    {
+      name: "_id_",
+      keysEjson: '{"_id": 1}',
+      kind: "regular",
+      unique: false,
+      sparse: false,
+      hidden: false,
+      ttlSeconds: null,
+      partialFilterEjson: null,
+      collationEjson: null,
+      sizeBytes: 4096,
+      ops: null,
+      since: null,
+      idIndex: true,
+      cut: false,
+    },
+  ],
+  indexesCapped: false,
+  validatorEjson: null,
+  validatorCut: false,
+  validationLevel: null,
+  validationAction: null,
+  optionsEjson: "{}",
+  optionsCut: false,
+  viewOn: null,
+  pipelineEjson: null,
+  pipelineCut: false,
+  unavailable: [{ part: "indexUsage", refused: true, message: "not authorized" }],
+};
+
+test("structure_view: Alt+2 shows the structure, Alt+1 the documents again", async () => {
+  useChrome.setState({ tableViews: {} });
+  vi.mocked(ipc.collectionInfo).mockResolvedValue(structureInfo);
+  await setup();
+  const tabs = screen.getByRole("tablist", { name: strings.grid.view.label });
+  const [data, structure] = within(tabs).getAllByRole("tab");
+  expect(data).toHaveAttribute("aria-selected", "true");
+  expect(structure).toHaveAttribute("aria-keyshortcuts", "Alt+2");
+  press({ code: "Digit2", key: "2", altKey: true });
+  const table = await screen.findByRole("table", { name: C.indexes.table });
+  expect(ipc.collectionInfo).toHaveBeenCalledExactlyOnceWith("w1", orders);
+  expect(table).toHaveTextContent("_id_");
+  expect(screen.getByText(C.indexes.usageRefused)).toBeInTheDocument();
+  expect(structure).toHaveAttribute("aria-selected", "true");
+  // Read only: no query bar, no grid, no page controls, no edit button.
+  expect(screen.queryByTestId("grid")).toBeNull();
+  expect(screen.queryByTestId("footer-range")).toBeNull();
+  expect(screen.queryByRole("button", { name: strings.grid.next })).toBeNull();
+  // The toolbar's Reload reads the structure again, not the page.
+  const pages = vi.mocked(ipc.documentsPage).mock.calls.length;
+  act(() => useChrome.getState().requestReload("t1"));
+  await waitFor(() => expect(ipc.collectionInfo).toHaveBeenCalledTimes(2));
+  expect(ipc.documentsPage).toHaveBeenCalledTimes(pages);
+  // Back to the documents: the page is still there, nothing was cancelled.
+  press({ code: "Digit1", key: "1", altKey: true });
+  await waitFor(() => expect(grid?.data.rows).toBe(two.rows));
+  expect(ipc.documentsCancel).not.toHaveBeenCalled();
+  useChrome.setState({ tableViews: {} });
+});
+
+test("the sidebar's Open structure shows the structure of the tab", async () => {
+  useChrome.setState({ tableViews: {} });
+  vi.mocked(ipc.collectionInfo).mockResolvedValue(structureInfo);
+  await setup();
+  act(() => useChrome.getState().setTableView("t1", "structure"));
+  await screen.findByRole("table", { name: C.indexes.table });
+  // Alt+3 (a table's Index view) shows the structure too: the indexes are there.
+  act(() => useChrome.getState().setTableView("t1", "index"));
+  expect(screen.getByRole("table", { name: C.indexes.table })).toBeInTheDocument();
+  // Arrows move along the switch.
+  const [data, structure] = within(screen.getByRole("tablist", { name: strings.grid.view.label })).getAllByRole("tab");
+  structure.focus();
+  await userEvent.keyboard("{ArrowLeft}");
+  expect(data).toHaveAttribute("aria-selected", "true");
+  expect(data).toHaveFocus();
+  useChrome.setState({ tableViews: {} });
+});
+
+// ---- JSON and tree views, value menu (Task 8) ----
+
+const M = S.valueMenu;
+const paidDocs = page(
+  ["_id", "status", "total"],
+  [
+    [{ t: "int", v: 1 }, { t: "text", v: "paid" }, { t: "text", v: "9007199254740993" }],
+    [{ t: "int", v: 2 }, { t: "absent" }, { t: "int", v: 20 }],
+  ],
+  {
+    docs: [
+      { ejson: '{\n  "_id": 1,\n  "status": "paid",\n  "total": 9007199254740993\n}', size: 60 },
+      { ejson: '{\n  "_id": 2,\n  "total": 20\n}', size: 30 },
+    ],
+  },
+);
+
+test("switching_views_keeps_page_and_query: Table / JSON / Tree, kept per tab, beside Data / Structure", async () => {
+  useChrome.setState({ tableViews: {} });
+  useDocumentTabs.setState({ docViews: {} });
+  vi.mocked(ipc.collectionInfo).mockResolvedValue(structureInfo);
+  await setup(paidDocs);
+  const user = userEvent.setup();
+  const views = screen.getByRole("radiogroup", { name: S.viewMode.label });
+  const [table, json, tree] = within(views).getAllByRole("radio");
+  expect(table).toHaveAttribute("aria-checked", "true");
+  expect(screen.getByRole("button", { name: strings.grid.columns })).toBeInTheDocument();
+  await user.click(json);
+  expect(screen.getByRole("region", { name: S.json.label })).toBeInTheDocument();
+  expect(screen.queryByTestId("grid")).toBeNull();
+  // The Columns popover is the grid's: not in the other views.
+  expect(screen.queryByRole("button", { name: strings.grid.columns })).toBeNull();
+  // Arrow keys move along the group.
+  await user.keyboard("{ArrowRight}");
+  expect(tree).toHaveAttribute("aria-checked", "true");
+  expect(tree).toHaveFocus();
+  expect(screen.getByRole("tree", { name: S.tree.label })).toBeInTheDocument();
+  expect(useDocumentTabs.getState().docViews.t1).toBe("tree");
+  // Alt+2, Alt+1: back in the tree.
+  press({ code: "Digit2", key: "2", altKey: true });
+  await screen.findByRole("table", { name: C.indexes.table });
+  expect(screen.queryByRole("radiogroup", { name: S.viewMode.label })).toBeNull();
+  press({ code: "Digit1", key: "1", altKey: true });
+  expect(await screen.findByRole("tree", { name: S.tree.label })).toBeInTheDocument();
+  // The same page throughout: no query was run again.
+  expect(ipc.documentsPage).toHaveBeenCalledTimes(1);
+  await user.keyboard("{Home}");
+  useChrome.setState({ tableViews: {} });
+  useDocumentTabs.setState({ docViews: {} });
+});
+
+test("filter_by_value_appends_condition_and_runs: from a table cell's menu, through the bar's Find", async () => {
+  useDocumentTabs.setState({ docViews: {} });
+  await setup(paidDocs);
+  const user = userEvent.setup();
+  typeIn(inputView(S.fields.filter), "{total: {$gt: 5}}");
+  vi.mocked(ipc.documentsFilterWith).mockResolvedValue('{"total": {"$gt": 5}, "status": "paid"}');
+  vi.mocked(ipc.documentsPage).mockResolvedValueOnce(paidDocs);
+  act(() => grid!.onContextMenu!(0, 1, 10, 10, null, [0, 1, 2]));
+  expect(screen.getByRole("menu", { name: M.label("status") })).toBeInTheDocument();
+  await user.click(screen.getByRole("menuitem", { name: M.filter }));
+  // The bar's filter as typed, the path, the value's Extended JSON: the backend writes the filter.
+  expect(ipc.documentsFilterWith).toHaveBeenCalledWith("{total: {$gt: 5}}", ["status"], '"paid"');
+  await waitFor(() => expect(ipc.documentsPage).toHaveBeenCalledTimes(2));
+  const sent = vi.mocked(ipc.documentsPage).mock.calls[1][2] as DocumentQuery;
+  expect(sent.filter).toBe('{"total": {"$gt": 5}, "status": "paid"}');
+  await waitFor(() => expect(inputView(S.fields.filter).state.doc.toString()).toBe('{"total": {"$gt": 5}, "status": "paid"}'));
+  // An Int64 past 2^53 goes with its digits.
+  vi.mocked(ipc.documentsPage).mockResolvedValueOnce(paidDocs);
+  act(() => grid!.onContextMenu!(0, 2, 10, 10, null, [0, 1, 2]));
+  await user.click(screen.getByRole("menuitem", { name: M.filter }));
+  expect(ipc.documentsFilterWith).toHaveBeenLastCalledWith(expect.any(String), ["total"], "9007199254740993");
+  // A refusal of the backend shows under the filter, nothing runs.
+  await waitFor(() => expect(ipc.documentsPage).toHaveBeenCalledTimes(3));
+  vi.mocked(ipc.documentsFilterWith).mockRejectedValueOnce({ kind: "invalid", message: "filter: cannot filter on this value: too deep" });
+  act(() => grid!.onContextMenu!(0, 1, 10, 10, null, [0, 1, 2]));
+  await user.click(screen.getByRole("menuitem", { name: M.filter }));
+  expect(await screen.findByText("filter: cannot filter on this value: too deep")).toBeInTheDocument();
+  expect(ipc.documentsPage).toHaveBeenCalledTimes(3);
+  // An absent field: off, and why.
+  act(() => grid!.onContextMenu!(1, 1, 10, 10, null, [0, 1, 2]));
+  expect(screen.getByRole("menuitem", { name: M.filterOff(M.noValue) })).toHaveAttribute("aria-disabled", "true");
+});
+
+test("the tree's value menu filters too, and copies the raw value", async () => {
+  useDocumentTabs.setState({ docViews: { t1: "tree" } });
+  await setup(paidDocs).catch(() => undefined);
+  const user = userEvent.setup();
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  await user.click(await screen.findByRole("treeitem", { name: new RegExp(`^${S.tree.document(1)} `) }));
+  const total = screen.getByRole("treeitem", { name: /^total 9007199254740993 Int64$/ });
+  total.focus();
+  await user.keyboard("{Shift>}{F10}{/Shift}");
+  await user.click(screen.getByRole("menuitem", { name: M.copyValue }));
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith("9007199254740993"));
+  expect(await screen.findByText(M.copied)).toBeInTheDocument();
+  useDocumentTabs.setState({ docViews: {} });
 });

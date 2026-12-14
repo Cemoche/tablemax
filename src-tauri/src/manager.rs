@@ -62,6 +62,7 @@ use crate::driver::processes::{
 };
 use crate::driver::meta::TableInfo;
 use crate::driver::mongo::bson_value::DocFormat;
+use crate::driver::mongo::info::{CollectionInfo, DbStats};
 use crate::driver::mongo::query::{DocumentPage, DocumentQuery};
 use crate::driver::query::{
     Filter, FilterCombine, Statement, TablePage, WherePreview, build_filtered_count, build_page,
@@ -86,7 +87,7 @@ use crate::ssh::known_hosts::KnownHosts;
 use crate::ssh::target::{home_dir, non_empty, resolve_ssh_target};
 use crate::ssh::tunnel::{self, HostKeyPolicy, SshTunnel};
 use crate::store::{
-    self, ConnectionConfig, ConnectionStore, PasswordMode, SshSettings, same_identity,
+    self, ConnectionConfig, ConnectionStore, PasswordMode, SshSettings, secret_follows,
 };
 use crate::traffic::{RateWindow, Throughput, Traffic};
 use crate::transfer::jobs::Transfers;
@@ -628,11 +629,16 @@ pub struct SessionManager {
     transfers: Arc<Transfers>,
     /// Document reads in flight, for [`Self::documents_cancel`].
     doc_reads: DocReads,
+    /// Users reads in flight, for [`Self::users_cancel`].
+    users_reads: UsersReads,
     /// Held (inside the blocking work, never across an `.await`) by a save or a delete of
     /// a connection, which writes the keyring then the row, and by each keyring read with
     /// its identity check ([`Self::bound_secret`]): a read never sees a connection half
     /// saved, its old identity with its new secret.
     identity: Arc<Mutex<()>>,
+    /// Set once the saved connections were checked for a password in a saved field
+    /// ([`Self::list_connections`]).
+    leaks_repaired: Arc<Mutex<bool>>,
     /// Server-side time limit of a board query (`readonly::WIDGET_TIMEOUT`; tests shorten
     /// it, see `board_sessions.rs`).
     widget_timeout: Duration,
@@ -689,7 +695,13 @@ fn check_config(cfg: &ConnectionConfig, flags: flags::AppFlags) -> AppResult<()>
     check_sqlserver_config_with(cfg, flags.sqlserver)?;
     check_clickhouse_config_with(cfg, flags.clickhouse)?;
     check_mongo_config_with(cfg, flags.mongodb)?;
-    check_redis_config_with(cfg, flags.redis)
+    check_redis_config_with(cfg, flags.redis)?;
+    // Every engine: a host that is not one (a typed URL with its password, #483) is never
+    // saved, tested nor dialed. After the engines' own checks, which say more (`srv\INSTANCE`).
+    match store::host_problem(cfg) {
+        Some(message) => Err(AppError::new(ErrorKind::Invalid, message)),
+        None => Ok(()),
+    }
 }
 
 /// [`check_config`] before anything is read or contacted to connect with `cfg` (the
@@ -1107,7 +1119,9 @@ impl SessionManager {
             catalogs: CatalogCache::new(CATALOG_TTL),
             transfers: Arc::new(Transfers::new()),
             doc_reads: DocReads::default(),
+            users_reads: UsersReads::default(),
             identity: Arc::default(),
+            leaks_repaired: Default::default(),
             widget_timeout: driver::readonly::WIDGET_TIMEOUT,
         }
     }
@@ -1178,9 +1192,41 @@ impl SessionManager {
             .ok_or_else(|| session_not_found(session_id))
     }
 
+    /// Runs `f` on the store once the saved connections were repaired of any password found
+    /// in a saved field (`store::repair_leaked_secrets`, #483; once per process, best effort:
+    /// a failure leaves them as they were, for the next call). The flag is taken inside the
+    /// blocking work, so a second window listing at the same time waits for the repair.
+    async fn after_leak_repair<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&ConnectionStore) -> AppResult<T> + Send + 'static,
+    ) -> AppResult<T> {
+        let (store, secrets, identity, done) = (
+            self.store.clone(),
+            self.secrets.clone(),
+            self.identity.clone(),
+            self.leaks_repaired.clone(),
+        );
+        blocking(move || {
+            {
+                let mut done = done.lock().unwrap_or_else(|e| e.into_inner());
+                if !*done {
+                    let _identity = lock_identity(&identity);
+                    *done = store::repair_leaked_secrets(&store, secrets.as_ref()).is_ok();
+                }
+            }
+            f(&store)
+        })
+        .await
+    }
+
+    /// The saved connections, repaired first ([`Self::after_leak_repair`]).
     pub async fn list_connections(&self) -> AppResult<Vec<ConnectionConfig>> {
-        let store = self.store.clone();
-        blocking(move || store.list()).await
+        self.after_leak_repair(|store| store.list()).await
+    }
+
+    /// The notice of the start-up repair, due once (the first window that asks gets it).
+    pub async fn repair_notice(&self) -> AppResult<store::RepairNotice> {
+        self.after_leak_repair(|store| store.take_repair_notice()).await
     }
 
     pub async fn save_connection(
@@ -1311,10 +1357,11 @@ impl SessionManager {
     /// Password for connecting with `cfg`: SQLite → always none (the keyring is never
     /// touched); `None` mode → none; `Ask` → the argument or an Auth error (before any
     /// network I/O); `Keyring` → the argument if given, else the stored secret (only for
-    /// saved configs, i.e. non-empty id, still having `cfg`'s identity: see
-    /// [`Self::bound_secret`]; otherwise Auth "password required").
+    /// saved configs, i.e. non-empty id, that it still follows: see
+    /// [`Self::bound_secret`]; otherwise Auth "password required", an unsaved config
+    /// included: a Test asks for the password exactly when a Connect would, #597).
     ///
-    /// Callers holding a frontend-supplied config check `same_identity` first, to fail
+    /// Callers holding a frontend-supplied config check `secret_follows` first, to fail
     /// before any I/O; the keyring read checks it again.
     async fn resolve_password(
         &self,
@@ -1324,18 +1371,20 @@ impl SessionManager {
         if cfg.kind == DriverKind::Sqlite {
             return Ok(None);
         }
+        let required = || AppError::new(ErrorKind::Auth, "password required");
         match cfg.password_mode {
             PasswordMode::None => Ok(None),
-            PasswordMode::Ask => password
-                .map(Some)
-                .ok_or_else(|| AppError::new(ErrorKind::Auth, "password required")),
+            PasswordMode::Ask => password.map(Some).ok_or_else(required),
             PasswordMode::Keyring => {
-                if password.is_some() || cfg.id.is_empty() {
+                if password.is_some() {
                     return Ok(password);
+                }
+                if cfg.id.is_empty() {
+                    return Err(required());
                 }
                 self.bound_secret(cfg, SecretKind::DbPassword)
                     .await?
-                    .ok_or_else(|| AppError::new(ErrorKind::Auth, "password required"))
+                    .ok_or_else(required)
             }
         }
     }
@@ -1359,9 +1408,10 @@ impl SessionManager {
         Ok(self.bound_secret(cfg, kind).await?.flatten())
     }
 
-    /// The keyring secret `kind` of the saved connection `cfg.id`, read only while that
-    /// connection still has `cfg`'s identity (`same_identity`); `None` when it does not
-    /// (edited to another target, or deleted), and then nothing is read. The check and
+    /// The keyring secret `kind` of the saved connection `cfg.id`, read only while it
+    /// follows `cfg` (`secret_follows`: same target, and for the DB password TLS settings
+    /// that accept no server the stored ones refused); `None` when it does not (edited to
+    /// another target, or deleted), and then nothing is read. The check and
     /// the read run in one blocking call right before connecting, under the identity lock
     /// a save or a delete holds: a reconnect checks the identity earlier
     /// ([`Self::unbind_stale_keyring`]), then may wait for the reconnect lock and a tunnel
@@ -1377,7 +1427,7 @@ impl SessionManager {
         blocking(move || {
             let _identity = lock_identity(&identity);
             match store.get(&cfg.id) {
-                Ok(saved) if same_identity(&saved, &cfg) => {}
+                Ok(saved) if secret_follows(&saved, &cfg, kind) => {}
                 Ok(_) => return Ok(None),
                 Err(e) if e.kind == ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(e),
@@ -1470,11 +1520,12 @@ impl SessionManager {
     /// (and closes the tunnel when `cfg` goes through SSH).
     ///
     /// `cfg` comes from the frontend and may differ from what is stored under
-    /// `cfg.id`: keyring secrets (DB password, SSH secret) are only reused when the
-    /// connection identity (`same_identity`: server, account and SSH target) matches
-    /// the stored config, so an edited config can never send a stored secret
-    /// elsewhere. Otherwise the DB password must be given (Auth "password required",
-    /// before any I/O) and the SSH secret is treated as not stored.
+    /// `cfg.id`: keyring secrets (DB password, SSH secret) are only reused when they
+    /// follow the edit (`secret_follows`: same server, account and SSH target, and for
+    /// the DB password TLS settings that accept no server the stored ones refused), so an edited config
+    /// can never send a stored secret elsewhere. Otherwise the DB password must be given
+    /// (Auth "password required", before any I/O) and the SSH secret is treated as not
+    /// stored.
     pub async fn test_connection(
         &self,
         cfg: &ConnectionConfig,
@@ -1501,12 +1552,16 @@ impl SessionManager {
             let store = self.store.clone();
             let id = cfg.id.clone();
             match blocking(move || store.get(&id)).await {
-                Ok(stored) if same_identity(&stored, &cfg) => {}
-                Ok(_) if db_from_keyring => {
-                    return Err(AppError::new(ErrorKind::Auth, "password required"));
+                Ok(stored) => {
+                    let follows = |kind| secret_follows(&stored, &cfg, kind);
+                    if db_from_keyring && !follows(SecretKind::DbPassword) {
+                        return Err(AppError::new(ErrorKind::Auth, "password required"));
+                    }
+                    // Another target: no stored secret may be read for it.
+                    if ssh_from_keyring && !follows(SecretKind::SshPassword) {
+                        cfg.id.clear();
+                    }
                 }
-                // Another target: no stored secret may be read for it.
-                Ok(_) => cfg.id.clear(),
                 // Not saved: there is no stored identity to bind a secret to.
                 Err(e) if e.kind == ErrorKind::NotFound => cfg.id.clear(),
                 Err(e) => return Err(e),
@@ -1593,9 +1648,13 @@ impl SessionManager {
     ) -> AppResult<WorkspaceInfo> {
         let store = self.store.clone();
         let id = connection_id.to_string();
-        let config = blocking(move || store.get(&id)).await?;
+        let (config, rebuilt) = blocking(move || Ok((store.get(&id)?, store.is_rebuilt(&id)?))).await?;
         // A refused connection reads no keyring entry.
         check_connectable(&config, self.flags)?;
+        // Rebuilt by the start-up repair (#483): checked in its form and saved before it connects.
+        if rebuilt {
+            return Err(AppError::new(ErrorKind::Invalid, store::REBUILT_CHECK));
+        }
         let held_password = match config.password_mode {
             PasswordMode::None => None,
             _ if config.kind == DriverKind::Sqlite => None,
@@ -1861,7 +1920,7 @@ impl SessionManager {
 
     /// Guards the keyring on reconnect paths. A workspace keeps the config it was
     /// opened with, but the keyring follows the saved connection: once that was edited
-    /// to another identity (`same_identity`) or deleted, the stored secrets belong to
+    /// to another target (`secret_follows`) or deleted, the stored secrets belong to
     /// another target and must never be read for this one. Then only the secrets held
     /// by the workspace are used: no DB password held in Keyring mode is Auth "password
     /// required", and the SSH secret is treated as not stored (Auth "ssh password
@@ -1882,13 +1941,16 @@ impl SessionManager {
         }
         let store = self.store.clone();
         let id = cfg.id.clone();
-        match blocking(move || store.get(&id)).await {
-            Ok(stored) if same_identity(&stored, cfg) => return Ok(()),
-            Ok(_) => {}
-            Err(e) if e.kind == ErrorKind::NotFound => {}
+        let follows = match blocking(move || store.get(&id)).await {
+            Ok(stored) => [SecretKind::DbPassword, SecretKind::SshPassword]
+                .map(|kind| secret_follows(&stored, cfg, kind)),
+            Err(e) if e.kind == ErrorKind::NotFound => [false, false],
             Err(e) => return Err(e),
+        };
+        if (!db_from_keyring || follows[0]) && (!ssh_from_keyring || follows[1]) {
+            return Ok(());
         }
-        if db_from_keyring {
+        if db_from_keyring && !follows[0] {
             return Err(AppError::new(ErrorKind::Auth, "password required"));
         }
         // No id: resolve_password / resolve_ssh_secret never read the keyring.
@@ -3159,6 +3221,15 @@ impl Drop for EndDocRead<'_> {
     }
 }
 
+/// The cancel scope of a database's own reads ([`SessionManager::database_stats`]): the
+/// database with an empty name, which no collection has.
+pub fn database_scope(database: &str) -> ObjectRef {
+    ObjectRef {
+        schema: Some(database.to_string()),
+        name: String::new(),
+    }
+}
+
 /// Ends a cancel loop of [`SessionManager::documents_cancel`].
 struct EndDocCancel<'a> {
     reads: &'a DocReads,
@@ -3302,8 +3373,37 @@ impl SessionManager {
         .await
     }
 
+    /// The structure of the collection or view `obj` (indexes, validation, options or view
+    /// definition, statistics; see [`DocumentSession::collection_info`]). One of the
+    /// collection's reads: [`Self::documents_cancel`] of `obj` stops it, so does closing
+    /// the workspace (its session is closed).
+    pub async fn collection_info(
+        &self,
+        workspace_id: &str,
+        obj: &ObjectRef,
+    ) -> AppResult<CollectionInfo> {
+        self.document_read(workspace_id, obj, |docs| async move {
+            docs.collection_info(obj).await
+        })
+        .await
+    }
+
+    /// The statistics of `database`; `None` when the server refuses them to the account.
+    /// [`Self::documents_cancel`] of [`database_scope`] stops it.
+    pub async fn database_stats(
+        &self,
+        workspace_id: &str,
+        database: &str,
+    ) -> AppResult<Option<DbStats>> {
+        let scope = database_scope(database);
+        self.document_read(workspace_id, &scope, |docs| async move {
+            docs.database_stats(database).await
+        })
+        .await
+    }
+
     /// Cancels the document reads in flight on `obj` (pages, counts, samples, document
-    /// loads): they reject with `Cancelled`. No-op when there is none. Same contract as
+    /// loads, the structure): they reject with `Cancelled`. No-op when there is none. Same contract as
     /// [`Self::cancel`]: the reads are marked first (one that has not started will not),
     /// then the driver cancel is sent and re-sent until they returned ([`resend_cancel`]):
     /// `Ok(())` once they did; when one still runs at [`CANCEL_TIMEOUT`], the last
@@ -3522,6 +3622,426 @@ impl SessionManager {
         })
     }
 }
+
+// ---- Users and privileges (plan 2026-12-08-tablemax-user-management-01, Task 4): the reads
+// of `driver::accounts` on the browse connection, beside the catalog reads above.
+
+use crate::driver::accounts::{self, AccountDetail, AccountList, AccountRef};
+
+/// `users_list` / `user_detail` on an engine whose accounts are not read: every one but
+/// PostgreSQL, MySQL and MariaDB (SQLite has its own text, [`accounts::NO_USERS`]).
+pub const USERS_NOT_SUPPORTED: &str = "users and privileges are not available on this connection";
+/// `user_detail` for an account name or host with a NUL character, which no engine allows.
+pub const ACCOUNT_NUL: &str = "an account name or host cannot contain a NUL character";
+/// `user_detail` for an account name or host longer than [`MAX_ACCOUNT_CHARS`].
+pub const ACCOUNT_TOO_LONG: &str = "an account name or host is too long";
+/// The longest account name or host `user_detail` passes on, in characters: above every
+/// engine's own limit (PostgreSQL 63 bytes; MySQL 32 and 255; MariaDB 128 and 255).
+pub const MAX_ACCOUNT_CHARS: usize = 1024;
+/// `ConnectionLost`: the browse connection a users read ran on stopped being the
+/// workspace's while it ran (the workspace was closed, reconnected in place or switched to
+/// another database, or another call rebuilt its lost connection). The answer read on it
+/// is dropped, and the read is not run again on the connection that took its place.
+pub const USERS_CONNECTION_CHANGED: &str =
+    "the connection changed while the accounts were read: read them again";
+
+/// The engines whose accounts the backend reads (spec C1: decided by the workspace's
+/// engine, not by `Capabilities::users`, which stays off until the dialog ships). An
+/// allowlist: any other engine, and any engine added later, is refused until listed here.
+fn users_readable(kind: DriverKind) -> AppResult<()> {
+    match kind {
+        DriverKind::Postgres | DriverKind::MySql | DriverKind::MariaDb => Ok(()),
+        DriverKind::Sqlite => Err(AppError::new(ErrorKind::Invalid, accounts::NO_USERS)),
+        _ => Err(AppError::new(ErrorKind::Invalid, USERS_NOT_SUPPORTED)),
+    }
+}
+
+/// What `user_detail` sends on must be a name some engine could hold: no NUL, at most
+/// [`MAX_ACCOUNT_CHARS`] characters for the name and for the host. The refusals never
+/// repeat the name. Anything else (quotes, `%`, spaces, newlines, any script) is passed to
+/// the driver, which only ever binds it as a parameter.
+fn check_account(a: &AccountRef) -> AppResult<()> {
+    let parts = || std::iter::once(a.name.as_str()).chain(a.host.as_deref());
+    if parts().any(|p| p.contains('\0')) {
+        return Err(AppError::new(ErrorKind::Invalid, ACCOUNT_NUL));
+    }
+    if parts().any(|p| p.chars().nth(MAX_ACCOUNT_CHARS).is_some()) {
+        return Err(AppError::new(ErrorKind::Invalid, ACCOUNT_TOO_LONG));
+    }
+    Ok(())
+}
+
+/// One `users_list` or `user_detail` in flight, for [`SessionManager::users_cancel`].
+#[derive(Default)]
+struct UsersRead {
+    slot: Mutex<UsersReadSlot>,
+    /// The read returned.
+    finished: AtomicBool,
+}
+
+#[derive(Default)]
+struct UsersReadSlot {
+    cancel_requested: bool,
+    /// The cancel of the statement the read runs or waits to run: the driver's own
+    /// (`Session::query_cancellable`), armed only while that statement holds the connection
+    /// alone. The statements of a read run one after the other.
+    statement: Option<StatementCancel>,
+}
+
+impl UsersRead {
+    fn slot(&self) -> MutexGuard<'_, UsersReadSlot> {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Before a statement: it becomes the one a cancel reaches, and it does not start when
+    /// the read was cancelled already (the driver refuses to arm a requested cancel).
+    fn enter(&self, cancel: &StatementCancel) {
+        let mut slot = self.slot();
+        if slot.cancel_requested {
+            cancel.request();
+        }
+        slot.statement = Some(cancel.clone());
+    }
+
+    /// From now on no statement of the read starts, and the one waiting for the connection
+    /// will not.
+    fn request_cancel(&self) {
+        let mut slot = self.slot();
+        slot.cancel_requested = true;
+        if let Some(statement) = &slot.statement {
+            statement.request();
+        }
+    }
+
+    /// Interrupts the statement of the read while it holds the connection; nothing is sent
+    /// otherwise, so nothing else on the connection is ever hit.
+    async fn send_cancel(&self) -> AppResult<()> {
+        let statement = self.slot().statement.clone();
+        match statement {
+            Some(statement) => statement.send().await.map(|_| ()),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The read's own statements only: what [`AccountReads::canceller`] hands out.
+#[async_trait::async_trait]
+impl Canceller for UsersRead {
+    async fn cancel(&self) -> AppResult<()> {
+        self.request_cancel();
+        self.send_cancel().await
+    }
+}
+
+/// Forgets the statement of a read once it returned (or was dropped).
+struct LeaveStatement<'a>(&'a UsersRead);
+
+impl Drop for LeaveStatement<'_> {
+    fn drop(&mut self) {
+        self.0.slot().statement = None;
+    }
+}
+
+/// The users reads in flight, by workspace.
+#[derive(Default)]
+struct UsersReads(Mutex<HashMap<String, Vec<Arc<UsersRead>>>>);
+
+impl UsersReads {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Vec<Arc<UsersRead>>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn of(&self, workspace_id: &str) -> Vec<Arc<UsersRead>> {
+        self.lock().get(workspace_id).cloned().unwrap_or_default()
+    }
+}
+
+/// Installs a users read in its workspace while it runs; marks it finished and removes it
+/// when it ends (returned, failed, panicked or dropped).
+struct EndUsersRead<'a> {
+    reads: &'a UsersReads,
+    workspace_id: &'a str,
+    read: Arc<UsersRead>,
+}
+
+impl<'a> EndUsersRead<'a> {
+    fn begin(reads: &'a UsersReads, workspace_id: &'a str) -> Self {
+        let read = Arc::new(UsersRead::default());
+        reads
+            .lock()
+            .entry(workspace_id.to_string())
+            .or_default()
+            .push(read.clone());
+        EndUsersRead {
+            reads,
+            workspace_id,
+            read,
+        }
+    }
+}
+
+impl Drop for EndUsersRead<'_> {
+    fn drop(&mut self) {
+        self.read.finished.store(true, SeqCst);
+        let mut map = self.reads.lock();
+        if let Some(list) = map.get_mut(self.workspace_id) {
+            list.retain(|r| !Arc::ptr_eq(r, &self.read));
+            if list.is_empty() {
+                map.remove(self.workspace_id);
+            }
+        }
+    }
+}
+
+fn not_an_account_read() -> AppError {
+    AppError::new(ErrorKind::Invalid, "not a read of the account catalogs")
+}
+
+/// The browse connection as `driver::accounts` sees it during one users read. It passes on
+/// only the statements of the engine's `ALL_SQL` (each one a read that names no password
+/// or hash, tested in `accounts`), always through `query_cancellable` with the cancel the
+/// read's [`UsersRead`] reaches, plus the dialect and the server version. Everything else
+/// (writes, other reads, the session's canceller, closing) is refused or kept to the read,
+/// before it reaches the connection: whatever a driver of `accounts` does, these commands
+/// can send nothing else.
+struct AccountReads {
+    browse: Arc<dyn Session>,
+    read: Arc<UsersRead>,
+}
+
+impl AccountReads {
+    fn listed(&self, sql: &str) -> bool {
+        let all: &[&str] = match self.browse.dialect() {
+            Dialect::Postgres => accounts::postgres::ALL_SQL,
+            Dialect::MySql => accounts::mysql::ALL_SQL,
+            _ => &[],
+        };
+        all.contains(&sql)
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionBase for AccountReads {
+    fn server_version(&self) -> String {
+        self.browse.server_version()
+    }
+    async fn list_schemas(&self) -> AppResult<Vec<String>> {
+        Err(not_an_account_read())
+    }
+    async fn list_objects(&self, _schema: Option<&str>) -> AppResult<Vec<driver::DbObject>> {
+        Err(not_an_account_read())
+    }
+    async fn count_rows(&self, _obj: &ObjectRef, _exact_threshold: u64) -> AppResult<RowCount> {
+        Err(not_an_account_read())
+    }
+    /// This read's statements, never the connection's other work.
+    fn canceller(&self) -> Arc<dyn Canceller> {
+        self.read.clone()
+    }
+    async fn close(&self) -> AppResult<()> {
+        Err(not_an_account_read())
+    }
+    fn is_lost(&self) -> bool {
+        self.browse.is_lost()
+    }
+    async fn catalog(&self, _schema: Option<&str>) -> AppResult<Catalog> {
+        Err(not_an_account_read())
+    }
+    async fn list_databases(&self) -> AppResult<Vec<String>> {
+        Err(not_an_account_read())
+    }
+}
+
+#[async_trait::async_trait]
+impl Session for AccountReads {
+    fn dialect(&self) -> Dialect {
+        self.browse.dialect()
+    }
+    /// Cancellable as well.
+    async fn query(&self, stmt: &Statement) -> AppResult<ResultSet> {
+        self.query_cancellable(stmt, &StatementCancel::default())
+            .await
+    }
+    async fn query_full(&self, _stmt: &Statement) -> AppResult<ResultSet> {
+        Err(not_an_account_read())
+    }
+    async fn query_cancellable(
+        &self,
+        stmt: &Statement,
+        cancel: &StatementCancel,
+    ) -> AppResult<ResultSet> {
+        if !self.listed(&stmt.sql) {
+            return Err(not_an_account_read());
+        }
+        self.read.enter(cancel);
+        let _leave = LeaveStatement(&self.read);
+        self.browse.query_cancellable(stmt, cancel).await
+    }
+    async fn apply(&self, _stmts: &[Statement], _expect_one: &[bool]) -> AppResult<ApplyOutcome> {
+        Err(not_an_account_read())
+    }
+    async fn table_info(&self, _obj: &ObjectRef) -> AppResult<TableInfo> {
+        Err(not_an_account_read())
+    }
+    async fn table_ddl(&self, _obj: &ObjectRef) -> AppResult<String> {
+        Err(not_an_account_read())
+    }
+    async fn execute(&self, _sql: &str) -> AppResult<StatementOutcome> {
+        Err(not_an_account_read())
+    }
+    async fn list_routines(&self, _schema: Option<&str>) -> AppResult<Vec<DbRoutine>> {
+        Err(not_an_account_read())
+    }
+    async fn backslash_escapes(&self) -> bool {
+        self.browse.backslash_escapes().await
+    }
+}
+
+/// Users and privileges (spec part B, U5): reads of the server's accounts on the workspace's
+/// browse connection, like the metadata, without a connection of their own.
+///
+/// - Refused with `Invalid` by the workspace's engine before the connection is used at all
+///   ([`users_readable`]): SQLite ([`accounts::NO_USERS`]), and every engine but PostgreSQL,
+///   MySQL and MariaDB ([`USERS_NOT_SUPPORTED`]), documents and keys included.
+/// - Read only: the driver sees the connection through [`AccountReads`], which sends the
+///   statements of its engine's `ALL_SQL` and nothing else. An account reaches SQL only as
+///   bound parameters (inside the driver); an impossible one is refused first
+///   ([`check_account`]).
+/// - Bounded: each call of the driver has its time limit (30 s for all its statements, then
+///   the statement running is interrupted). Each statement takes the connection alone while
+///   it runs (a commit, a page or a count in progress ends first), and is interrupted only
+///   by its own cancel ([`Self::users_cancel`], the driver's limit): never by the session's
+///   canceller, which would hit whatever else runs on the connection.
+/// - Like [`Self::on_browse`], a read that fails because its connection is lost marks it
+///   lost and runs once more on the rebuilt connection; after a real loss nothing of a
+///   commit on that connection is left to break. A read whose connection stopped being the
+///   workspace's while it ran (closed with the workspace, reconnected in place, switched to
+///   another database, rebuilt by another call) ends with `ConnectionLost`
+///   ([`USERS_CONNECTION_CHANGED`]), or `Cancelled` when that is how it ended: its answer
+///   belongs to a connection that is gone, and the read is not moved to the new one.
+impl SessionManager {
+    /// The accounts and roles of the server (`accounts::list_accounts`).
+    pub async fn users_list(&self, workspace_id: &str) -> AppResult<AccountList> {
+        self.users_engine(workspace_id)?;
+        self.on_browse_accounts(workspace_id, |s| async move {
+            accounts::list_accounts(&s).await
+        })
+        .await
+    }
+
+    /// Attributes, role memberships and privileges of `account`
+    /// (`accounts::account_detail`); `NotFound` when the server does not show it.
+    pub async fn user_detail(
+        &self,
+        workspace_id: &str,
+        account: &AccountRef,
+    ) -> AppResult<AccountDetail> {
+        self.users_engine(workspace_id)?;
+        check_account(account)?;
+        self.on_browse_accounts(workspace_id, |s| async move {
+            accounts::account_detail(&s, account).await
+        })
+        .await
+    }
+
+    /// Stops the users reads of the workspace in flight: they end with `Cancelled`. The
+    /// statement a read runs is interrupted by its own cancel, armed by the driver only
+    /// while it holds the browse connection alone, so a page, count or commit of the same
+    /// connection is never hit; one still waiting behind them does not start. Re-sent every
+    /// [`CANCEL_RESEND_INTERVAL`] until the reads return, for at most [`CANCEL_TIMEOUT`]: an
+    /// error when one still runs then (e.g. still queued behind a commit; it stops once it
+    /// gets the connection). `Ok` when none runs: a read that starts afterwards is not
+    /// stopped. `NotFound` for a workspace that is not open.
+    pub async fn users_cancel(&self, workspace_id: &str) -> AppResult<()> {
+        if !self.state().workspaces.contains_key(workspace_id) {
+            return Err(workspace_not_found(workspace_id));
+        }
+        let reads = self.users_reads.of(workspace_id);
+        for read in &reads {
+            read.request_cancel();
+        }
+        let loops = reads.iter().map(|read| {
+            resend_cancel(
+                &read.finished,
+                move || async move { read.send_cancel().await },
+            )
+        });
+        futures_util::future::join_all(loops)
+            .await
+            .into_iter()
+            .collect::<AppResult<Vec<()>>>()
+            .map(|_| ())
+    }
+
+    /// Users reads of the workspace in flight (tests).
+    #[doc(hidden)]
+    pub fn users_reads_running(&self, workspace_id: &str) -> usize {
+        self.users_reads.of(workspace_id).len()
+    }
+
+    /// `Invalid` unless the workspace's engine is one whose accounts are read; from the
+    /// workspace's config, without touching its connection.
+    fn users_engine(&self, workspace_id: &str) -> AppResult<()> {
+        let kind = self
+            .state()
+            .workspaces
+            .get(workspace_id)
+            .ok_or_else(|| workspace_not_found(workspace_id))?
+            .config
+            .kind;
+        users_readable(kind)
+    }
+
+    /// Whether `browse` is still the workspace's browse connection, with no reconnect in
+    /// progress.
+    fn still_browse(&self, workspace_id: &str, browse: &dyn Session) -> bool {
+        let browse: &dyn SessionBase = browse;
+        self.state()
+            .workspaces
+            .get(workspace_id)
+            .is_some_and(|ws| !ws.reconnecting && std::ptr::addr_eq(ws.browse.base(), browse))
+    }
+
+    /// Runs `read` (a function of `driver::accounts`) on the browse connection seen through
+    /// [`AccountReads`], with the rules of the block's docs.
+    async fn on_browse_accounts<T, F, Fut>(&self, workspace_id: &str, read: F) -> AppResult<T>
+    where
+        F: Fn(AccountReads) -> Fut,
+        Fut: Future<Output = AppResult<T>>,
+    {
+        let end = EndUsersRead::begin(&self.users_reads, workspace_id);
+        let mut again = false;
+        loop {
+            let browse = self.browse(workspace_id).await?;
+            let out = read(AccountReads {
+                browse: browse.clone(),
+                read: end.read.clone(),
+            })
+            .await;
+            if !self.still_browse(workspace_id, browse.as_ref()) {
+                return match out {
+                    Err(e) if e.kind == ErrorKind::Cancelled => Err(e),
+                    _ => Err(AppError::new(
+                        ErrorKind::ConnectionLost,
+                        USERS_CONNECTION_CHANGED,
+                    )),
+                };
+            }
+            match out {
+                Err(e) if e.kind == ErrorKind::ConnectionLost => {
+                    self.mark_browse_lost(workspace_id, browse.as_ref());
+                    if again {
+                        return Err(e);
+                    }
+                    again = true;
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+// ---- end of users and privileges ----
 
 /// Windows own their workspaces (see the module note).
 impl SessionManager {
@@ -4159,6 +4679,8 @@ impl SessionManager {
 mod tests {
     /// Windows own their workspaces: `manager/tests/window_owners.rs`.
     mod window_owners;
+    /// Users and privileges: `manager/tests/users.rs`.
+    mod users;
 
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -5993,6 +6515,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_host_holding_a_url_is_never_tested_saved_or_listed_with_its_password() {
+        let fx = fixture();
+        let mut c = sqlite_cfg(&fx);
+        c.kind = DriverKind::Postgres;
+        c.sqlite_path = None;
+        c.host = "postgres://app:fixture-pass@db.example.com/shop".into();
+        c.password_mode = PasswordMode::Keyring;
+        for err in [
+            fx.mgr.test_connection(&c, None, None, None).await.unwrap_err(),
+            fx.mgr.save_connection(c.clone(), None, None).await.unwrap_err(),
+        ] {
+            assert_eq!(err.kind, ErrorKind::Invalid);
+            assert!(!err.message.contains("fixture") && !err.message.contains("example"));
+        }
+        // One saved by an earlier build is repaired by the first listing (#483).
+        c.id = "old".into();
+        fx.mgr.store.upsert(&c).unwrap();
+        let listed = fx.mgr.list_connections().await.unwrap();
+        assert_eq!(listed[0].host, "db.example.com");
+        assert!(!format!("{listed:?}").contains("fixture"));
+        let key = SecretKey::new("old", SecretKind::DbPassword);
+        assert_eq!(fx.secrets.get(&key).unwrap().as_deref(), Some("fixture-pass"));
+    }
+
+    #[tokio::test]
+    async fn two_windows_listing_at_once_both_get_repaired_connections_and_one_notice() {
+        let fx = fixture();
+        let mut c = sqlite_cfg(&fx);
+        c.kind = DriverKind::Postgres;
+        c.sqlite_path = None;
+        c.id = "old".into();
+        c.name = "Prod".into();
+        c.host = "app:fixture-pass@db.example.com".into();
+        c.password_mode = PasswordMode::Keyring;
+        fx.mgr.store.upsert(&c).unwrap();
+        let (a, b) = tokio::join!(fx.mgr.list_connections(), fx.mgr.list_connections());
+        for listed in [a.unwrap(), b.unwrap()] {
+            assert_eq!(listed[0].host, "db.example.com");
+            assert!(!format!("{listed:?}").contains("fixture"));
+        }
+        let (n1, n2) = tokio::join!(fx.mgr.repair_notice(), fx.mgr.repair_notice());
+        let mut names: Vec<_> = [n1.unwrap(), n2.unwrap()].into_iter().flat_map(|n| n.repaired).collect();
+        names.sort();
+        assert_eq!(names, ["Prod"], "one window gets it, once");
+    }
+
+    #[tokio::test]
+    async fn a_connection_rebuilt_by_the_repair_is_not_opened_before_it_is_saved() {
+        let fx = fixture();
+        let mut c = sqlite_cfg(&fx);
+        c.kind = DriverKind::Postgres;
+        c.sqlite_path = None;
+        (c.id, c.host, c.port, c.user) = ("old".into(), "app".into(), 1234, String::new());
+        c.database = Some("fixture-db@db.example.com/shop".into());
+        c.password_mode = PasswordMode::Keyring;
+        fx.mgr.store.upsert(&c).unwrap();
+        fx.mgr.list_connections().await.unwrap();
+        let err = fx.mgr.open_workspace("old", None, None, None).await.unwrap_err();
+        assert_eq!((err.kind, err.message.as_str()), (ErrorKind::Invalid, store::REBUILT_CHECK));
+    }
+
+    #[tokio::test]
     async fn test_connection_works_for_unsaved_config() {
         let fx = fixture();
         let c = sqlite_cfg(&fx);
@@ -6047,9 +6631,13 @@ mod tests {
             r(k.clone(), Some("arg")).await.unwrap().as_deref(),
             Some("arg")
         );
+        // An unsaved config owns no stored password: it is required, as on Connect (#597).
         let mut unsaved = k.clone();
         unsaved.id = String::new();
-        assert_eq!(r(unsaved, None).await.unwrap(), None);
+        assert_eq!(
+            r(unsaved, None).await.unwrap_err().message,
+            "password required"
+        );
         // An id the store does not know (deleted connection) owns no stored password.
         let mut gone = k.clone();
         gone.id = "c-deleted".into();
@@ -6280,7 +6868,7 @@ mod tests {
                 self.signals
                     .lock()
                     .unwrap()
-                    .entry(obj.name.clone())
+                    .entry(format!("{:?}/{}", obj.schema, obj.name))
                     .or_default()
                     .clone()
             }
@@ -6355,6 +6943,26 @@ mod tests {
                     // Not `Cancelled`: the manager is the one that says so.
                     _ = interrupted => Err(AppError::new(ErrorKind::Query, "operation was interrupted")),
                     _ = tokio::time::sleep(self.hold) => Ok(empty_page()),
+                }
+            }
+
+            async fn collection_info(&self, obj: &ObjectRef) -> AppResult<CollectionInfo> {
+                let signal = self.signal(obj);
+                let interrupted = signal.notified();
+                self.started.fetch_add(1, Ordering::SeqCst);
+                tokio::select! {
+                    _ = interrupted => Err(AppError::new(ErrorKind::Query, "operation was interrupted")),
+                    _ = tokio::time::sleep(self.hold) => Err(AppError::new(ErrorKind::NotFound, "done")),
+                }
+            }
+
+            async fn database_stats(&self, db: &str) -> AppResult<Option<DbStats>> {
+                let signal = self.signal(&database_scope(db));
+                let interrupted = signal.notified();
+                self.started.fetch_add(1, Ordering::SeqCst);
+                tokio::select! {
+                    _ = interrupted => Err(AppError::new(ErrorKind::Query, "operation was interrupted")),
+                    _ = tokio::time::sleep(self.hold) => Ok(None),
                 }
             }
 
@@ -6518,6 +7126,43 @@ mod tests {
             assert_eq!(first.await.unwrap().unwrap(), empty_page());
         }
 
+        /// The structure of a collection is one of its reads (closing its tab cancels it);
+        /// a database's statistics have their own scope, apart from every collection.
+        #[tokio::test(start_paused = true)]
+        async fn structure_reads_stop_with_their_collection_or_database() {
+            let fx = fixture();
+            let stub = insert(&fx, "w", Duration::from_secs(600), true);
+            let mgr = fx.mgr.clone();
+            let info = tokio::spawn(async move { mgr.collection_info("w", &coll("a")).await });
+            let mgr = fx.mgr.clone();
+            let stats = tokio::spawn(async move { mgr.database_stats("w", "db").await });
+            let page = page_of(&fx, "w", "b");
+            wait_started(&stub, 3).await;
+            fx.mgr.documents_cancel("w", &coll("a")).await.unwrap();
+            let e = info.await.unwrap().unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Cancelled, "query cancelled")
+            );
+            assert!(!stats.is_finished() && !page.is_finished());
+            fx.mgr
+                .documents_cancel("w", &database_scope("db"))
+                .await
+                .unwrap();
+            assert_eq!(
+                stats.await.unwrap().unwrap_err().kind,
+                ErrorKind::Cancelled
+            );
+            assert!(
+                !page.is_finished(),
+                "a collection's reads are not the database's"
+            );
+            fx.mgr.documents_cancel("w", &coll("b")).await.unwrap();
+            assert_eq!(page.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+            assert!(fx.mgr.doc_reads.lock().is_empty());
+            assert_eq!(database_scope("db").name, "", "no collection has this name");
+        }
+
         #[tokio::test]
         async fn document_reads_need_a_document_session() {
             let fx = fixture();
@@ -6532,6 +7177,8 @@ mod tests {
                     .document_get(ws, &obj, "1", DocFormat::Shell)
                     .await
                     .err(),
+                fx.mgr.collection_info(ws, &obj).await.err(),
+                fx.mgr.database_stats(ws, "db").await.err(),
             ];
             for e in errors {
                 let e = e.expect("refused");
@@ -8514,6 +9161,55 @@ mod tests {
             (ErrorKind::Auth, "password required")
         );
         assert_eq!(secrets.gets.load(Ordering::SeqCst), 0, "keyring never read");
+    }
+
+    /// #597: the stored password follows a stronger TLS mode, never a weaker one; an
+    /// unsaved Keyring config with nothing typed needs the password, as a Connect would (a
+    /// Test never runs with no password in its place).
+    #[tokio::test]
+    async fn password_resolution_follows_tls_by_rule() {
+        use crate::driver::tls::SslMode;
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(&dir, Arc::new(MemorySecretStore::new()));
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::Keyring);
+        c.host = "db.example.com".into();
+        c.ssl.mode = SslMode::Require;
+        let saved = mgr.save_connection(c, Some("pw".into()), None).await.unwrap();
+        let with = |mode| ConnectionConfig {
+            ssl: crate::driver::tls::SslConfig { mode, ..saved.ssl.clone() },
+            ..saved.clone()
+        };
+        let required = |r: AppResult<Option<String>>| {
+            let e = r.unwrap_err();
+            assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Auth, "password required"));
+        };
+        for (mode, stored) in [
+            (SslMode::Require, true),
+            (SslMode::VerifyCa, true),
+            (SslMode::VerifyFull, true),
+            (SslMode::Prefer, false),
+            (SslMode::Disable, false),
+        ] {
+            let r = mgr.resolve_password(&with(mode), None).await;
+            if stored {
+                assert_eq!(r.unwrap().as_deref(), Some("pw"), "{mode:?}");
+            } else {
+                required(r);
+            }
+        }
+        let mut unsaved = saved.clone();
+        unsaved.id.clear();
+        required(mgr.resolve_password(&unsaved, None).await);
+        assert_eq!(
+            mgr.resolve_password(&unsaved, Some(String::new())).await.unwrap(),
+            Some(String::new()),
+            "an empty password answered in the prompt is used as given"
+        );
+        let err = mgr
+            .test_connection(&unsaved, None, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!((err.kind, err.message.as_str()), (ErrorKind::Auth, "password required"));
     }
 
     fn counting_secrets() -> Arc<CountingSecrets> {

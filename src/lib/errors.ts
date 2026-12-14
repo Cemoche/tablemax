@@ -27,6 +27,22 @@ export function isSshAuthFailed(e: AppError): boolean {
   return e.kind === "auth" && e.message === "ssh authentication failed";
 }
 
+/**
+ * The database server refused the login (#597): an `auth` error that is neither a secret the
+ * backend asks for ("… required") nor about SSH (every SSH and agent refusal starts with
+ * "ssh "). Its message is the server's own words ("password authentication failed for user
+ * …", "Access denied for user …", an authentication method TableMax does not support).
+ */
+export function isDbLoginRefused(e: AppError): boolean {
+  return (
+    e.kind === "auth" &&
+    !isPasswordRequired(e) &&
+    !isSshPasswordRequired(e) &&
+    !isSshPassphraseRequired(e) &&
+    !e.message.startsWith("ssh ")
+  );
+}
+
 /** Message = the server key's "SHA256:…" fingerprint; `host` = the server checked. */
 export function isHostKeyUnknown(e: AppError): boolean {
   return e.kind === "hostKeyUnknown";
@@ -35,6 +51,16 @@ export function isHostKeyUnknown(e: AppError): boolean {
 /** Message = the received key's fingerprint, `host` = the server; the connection is blocked. */
 export function isHostKeyChanged(e: AppError): boolean {
   return e.kind === "hostKeyChanged";
+}
+
+/** The server's TLS certificate failed verification (#588); message = why, in fixed words. */
+export function isCertificateUntrusted(e: AppError): boolean {
+  return e.kind === "certificateUntrusted";
+}
+
+/** The SSL mode asks for TLS and the server offers none (#588). */
+export function isTlsUnavailable(e: AppError): boolean {
+  return e.kind === "tlsUnavailable";
 }
 
 /** A TablePlus export read with the wrong password (or a damaged file). */

@@ -3,6 +3,9 @@ import type { ConnectionConfig, SshSettings } from "../../lib/types";
 import { strings } from "../../lib/strings";
 import { defaultSslModeFor, sslModesFor } from "../../lib/ssl";
 import {
+  connectionKey,
+  sameAccount,
+  tlsWeaker,
   blankConnection,
   clickHousePortFor,
   defaultModeFor,
@@ -167,12 +170,34 @@ describe("hostProblem: a Host that cannot be used, with fixed text (#327)", () =
     }
   });
 
-  test("only SQL Server and Redis (#297) are checked for now (#483); SQLite has no host", () => {
-    for (const kind of ["postgres", "mySql", "mariaDb", "mongoDb", "sqlite"] as const) {
-      for (const host of ["srv\\SQLEXPRESS", "/var/run/postgresql", "u:PW@h", "(local)", "h,1433"]) {
+  test("every engine's Host is a server name or an IP address (#483); SQLite has no host", () => {
+    for (const kind of ["postgres", "mySql", "mariaDb", "mongoDb", "clickHouse", "redis", "sqlServer"] as const) {
+      for (const host of [
+        "postgres://app:fixture-pass@db.example.com/shop",
+        "app:fixture-pass@db.example.com",
+        ":fixture-pass@db.example.com",
+        "db.example.com;password=fixture-pass",
+        "Server=db.example.com;Pwd=fixture-pass",
+        "db.example.com?password=fixture-pass",
+        "db.example.com/shop",
+        "db example.com",
+        "db.example.com\u0000",
+      ]) {
+        expect(hostProblem({ ...ms, kind, host }), `${kind} ${host}`).toBe(strings.form.hostOnly);
+      }
+      for (const host of ["db.example.com", "10.0.0.5", "::1", "[fe80::1]", "db_1", " db.example.com "]) {
         expect(hostProblem({ ...ms, kind, host }), `${kind} ${host}`).toBeNull();
       }
     }
+    // PostgreSQL's Host may be the directory of its Unix socket, never a user info.
+    expect(hostProblem({ ...ms, kind: "postgres", host: "/var/run/postgresql" })).toBeNull();
+    expect(hostProblem({ ...ms, kind: "postgres", host: "/tmp/app:fixture-pass@x" })).toBe(strings.form.hostOnly);
+    for (const kind of ["mySql", "mariaDb", "mongoDb", "redis"] as const) {
+      expect(hostProblem({ ...ms, kind, host: "/var/run/mysqld" }), kind).toBe(strings.form.hostOnly);
+    }
+    // The other engines take no SQL Server syntax, and SQLite has no host.
+    for (const host of ["(local)", "h,1433", "tcp:h"]) expect(hostProblem({ ...ms, kind: "postgres", host }), host).toBeNull();
+    expect(hostProblem({ ...ms, kind: "sqlite", host: "u:PW@h" })).toBeNull();
   });
 });
 
@@ -487,7 +512,7 @@ describe("Redis drafts (#297)", () => {
   });
 
   test("a Redis host with @, / or a space inside is not a host: a URL typed there carries its password (review of #479)", () => {
-    for (const ok of ["localhost", "cache.example.com", "10.0.0.5", "::1", "[::1]", "2001:db8::7", "", " h ", "srv\\x"]) {
+    for (const ok of ["localhost", "cache.example.com", "10.0.0.5", "::1", "[::1]", "2001:db8::7", "", " h "]) {
       expect(hostProblem(redis({ host: ok })), ok).toBeNull();
     }
     for (const bad of [
@@ -498,6 +523,8 @@ describe("Redis drafts (#297)", () => {
       "h/2",
       "/run/redis.sock",
       "h :6379",
+      // No engine's Host holds a backslash (#483).
+      "srv\\x",
     ]) {
       expect(hostProblem(redis({ host: bad })), bad).toBe(strings.form.hostOnly);
       expect(hostProblem(redis({ host: bad, ssh: ssh() })), bad).toBe(strings.form.hostOnly);
@@ -751,5 +778,69 @@ describe("ClickHouse drafts (plan ClickHouse step 1, Task 12)", () => {
     const c = ch({ host: "ch.example.com", user: "" });
     expect(forBackend(c, null, null)).toBe(c);
     expect(forBackend(c, null, null).user).toBe("");
+  });
+});
+
+describe("connectionKey and sameAccount (#597)", () => {
+  test("the key leaves out what stays in the app, and holds everything sent", () => {
+    const c = cfg(null);
+    const local: Partial<ConnectionConfig>[] = [
+      { name: "other" },
+      { color: "swatch-5" },
+      { envTag: "prod" },
+      { group: "team" },
+      { safeMode: "confirmAll" },
+      { id: "x" },
+    ];
+    for (const over of local) expect(connectionKey({ ...c, ...over })).toBe(connectionKey(c));
+    const sent: Partial<ConnectionConfig>[] = [
+      { host: "elsewhere" },
+      { port: 1 },
+      { user: "other" },
+      { database: "other" },
+      { kind: "mySql" },
+      { passwordMode: "ask" },
+      { ssl: { ...c.ssl, mode: "disable" } },
+      { ssh: ssh() },
+    ];
+    for (const over of sent) expect(connectionKey({ ...c, ...over })).not.toBe(connectionKey(c));
+  });
+
+  test("the same account: driver, host, port and user", () => {
+    const c = cfg(null);
+    expect(sameAccount(c, { ...c, database: "other", ssl: { ...c.ssl, mode: "disable" } })).toBe(true);
+    for (const over of [{ host: "x" }, { port: 1 }, { user: "x" }, { kind: "mySql" as const }]) {
+      expect(sameAccount(c, { ...c, ...over })).toBe(false);
+    }
+  });
+});
+
+describe("sameAccount covers the MongoDB topology; tlsWeaker mirrors store.rs (#597)", () => {
+  const mongo = (over: Partial<NonNullable<ConnectionConfig["mongo"]>> = {}): ConnectionConfig => ({
+    ...cfg(null, { kind: "mongoDb", port: 27017 }),
+    mongo: { srv: false, extraHosts: [], authSource: null, authMechanism: "default", replicaSet: null, options: [], ...over },
+  });
+  test("an added host, SRV or another mechanism is another account; auth source and options are not", () => {
+    const m = mongo();
+    expect(sameAccount(m, mongo({ extraHosts: ["evil.example:27017"] }))).toBe(false);
+    expect(sameAccount(m, mongo({ srv: true }))).toBe(false);
+    expect(sameAccount(m, mongo({ authMechanism: "plain" }))).toBe(false);
+    expect(sameAccount(m, mongo({ authSource: "admin", replicaSet: "rs0", options: [["appName", "tm"]] }))).toBe(true);
+  });
+
+  const MODES = ["disable", "prefer", "require", "verifyCa", "verifyFull"] as const;
+  test.each(MODES.flatMap((from, i) => MODES.map((to, j) => [from, to, j < i] as const)))(
+    "%s -> %s weaker: %s",
+    (from, to, weaker) => {
+      const ssl = (mode: (typeof MODES)[number]) => ({ mode, caFile: null, certFile: null, keyFile: null });
+      expect(tlsWeaker(ssl(from), ssl(to))).toBe(weaker);
+    },
+  );
+  test("another CA file is weaker only under a verify mode", () => {
+    const ssl = (mode: (typeof MODES)[number], caFile: string | null) => ({ mode, caFile, certFile: null, keyFile: null });
+    expect(tlsWeaker(ssl("verifyFull", "/x.pem"), ssl("verifyFull", "/y.pem"))).toBe(true);
+    expect(tlsWeaker(ssl("verifyCa", null), ssl("verifyFull", "/x.pem"))).toBe(true);
+    expect(tlsWeaker(ssl("require", "/x.pem"), ssl("verifyFull", "/y.pem"))).toBe(false);
+    expect(tlsWeaker(ssl("verifyFull", "/x.pem"), { ...ssl("verifyFull", "/x.pem"), certFile: "/c.pem" })).toBe(false);
   });
 });
