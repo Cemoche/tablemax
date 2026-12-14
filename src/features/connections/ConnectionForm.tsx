@@ -60,7 +60,7 @@ import { SecretInput } from "./SecretInput";
 import { SshSection } from "./SshSection";
 import { SslSection } from "./SslSection";
 import { UrlImportDialog } from "./UrlImportDialog";
-import { flowTarget, useConnectFlow, type FlowSecrets, type SecretPromptKind } from "./useConnectFlow";
+import { flowTarget, lowersSsl, useConnectFlow, type FlowSecrets, type SecretPromptKind } from "./useConnectFlow";
 
 interface Props {
   /** null = new connection. */
@@ -109,6 +109,11 @@ interface Props {
    * saved ClickHouse connection shows why it cannot be tested, saved or opened.
    */
   clickhouse?: boolean;
+  /**
+   * Counts the requests to focus the CA… button ("Provide the CA certificate" after a refused
+   * certificate on Connect, #588): each new value focuses it.
+   */
+  caFocusRequest?: number;
 }
 
 /**
@@ -144,8 +149,15 @@ const TAGS = ["local", "dev", "staging", "prod"] as const;
  */
 const PASSWORD_MODES: PasswordMode[] = ["keyring", "ask"];
 const NO_PASSWORD_MODES: PasswordMode[] = ["keyring", "ask", "none"];
-/** What the SSL mode line says itself, under its field: not repeated after a pasted URL. */
-const SSL_LINE_WARNINGS: string[] = [strings.ssl.cleartextWarning, strings.ssl.unverifiedWarning];
+/**
+ * What the SSL mode line says itself, in or under its field: not repeated after a pasted URL
+ * (the verify-full a URL without sslmode gets is the mode on show, #588).
+ */
+const SSL_LINE_WARNINGS: string[] = [
+  strings.ssl.cleartextWarning,
+  strings.ssl.unverifiedWarning,
+  strings.url.sslModeDefault(strings.ssl.modes.verifyFull),
+];
 
 /** A text field with a suggestion list (`list` naming a datalist with options): Group, SSH host. */
 function suggests(el: EventTarget | null): el is HTMLInputElement {
@@ -177,6 +189,7 @@ export function ConnectionForm({
   mongodb = false,
   redis = false,
   clickhouse = false,
+  caFocusRequest,
 }: Props) {
   /** What the form starts from: the connection, else the draft, else a blank one. */
   const initial = () => normalize(connection ?? draft ?? blankConnection());
@@ -198,6 +211,8 @@ export function ConnectionForm({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const firstField = useRef<HTMLElement>(null);
   const hostField = useRef<HTMLInputElement>(null);
+  /** The SSL line's CA… button: "Provide the CA certificate" focuses it (#588). */
+  const caButton = useRef<HTMLButtonElement>(null);
   const deleteButton = useRef<HTMLButtonElement>(null);
   const [busy, setBusy] = useState<"test" | "save" | "connect" | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
@@ -378,14 +393,40 @@ export function ConnectionForm({
     }
   };
 
+  /** "Provide the CA certificate" after a refused Test (#588): counts the requests. */
+  const [caFocus, setCaFocus] = useState(0);
   /** The secrets the form's last flow attempt used: typed, or answered in its prompts. */
   const usedSecrets = useRef<FlowSecrets | null>(null);
-  const flow = useConnectFlow((s, job: FormJob): Promise<string | ConnectionConfig> => {
-    usedSecrets.current = s;
-    return job.action === "test"
-      ? ipc.connectionTest(job.config, s.password, s.sshSecret, s.acceptFingerprint)
-      : save(job.config, s.password, s.sshSecret);
-  });
+  const flow = useConnectFlow(
+    (s, job: FormJob): Promise<string | ConnectionConfig> => {
+      usedSecrets.current = s;
+      return job.action === "test"
+        ? ipc.connectionTest(job.config, s.password, s.sshSecret, s.acceptFingerprint)
+        : save(job.config, s.password, s.sshSecret);
+    },
+    {
+      // A refused TLS on Test, on the user's click only (#588). Test never saves: the lower
+      // mode goes into the draft (its warning shows under SSL mode), saved by Save or Connect.
+      // The lowered draft is the one under test from now on: `testKey` moves to it BEFORE the
+      // draft changes, or the edit would end this very Test (#597). A weaker mode does not take
+      // the stored password along: the retried Test asks for it once, a typed one follows.
+      lowerSsl: async (mode, _s, job) => {
+        const lower = (c: ConnectionConfig) => withClickHousePort(c, { ...c, ssl: { ...c.ssl, mode } });
+        const next = lower(cfg);
+        testKey.current = connectionKey(next);
+        setSslChoice(mode);
+        setCfg(next);
+        staleRef.current?.();
+        return { ...job, config: lower(job.config) };
+      },
+      canLower: (mode, job) => job.action === "test" && lowersSsl(mode, job.config),
+      provideCa: () => setCaFocus((n) => n + 1),
+    },
+  );
+  // After the prompt is gone (its focus restore runs first, in its unmount).
+  useEffect(() => {
+    if (caFocus > 0 || (caFocusRequest ?? 0) > 0) caButton.current?.focus();
+  }, [caFocus, caFocusRequest]);
 
   /** A message about the draft of `key` (default: the draft on screen). */
   const say = (tone: "ok" | "warn" | "error", text: string, about: string = key) =>
@@ -448,10 +489,15 @@ export function ConnectionForm({
     testKey.current = about;
     return run("test", about, async () => {
       const initial = { password: typed, sshSecret: typedSsh, acceptFingerprint: null };
-      const version = await flow.start(initial, { action: "test", config: outgoing() }, flowTarget(cfg));
-      if (version === undefined) return;
-      keepAnswers(usedSecrets.current);
-      say("ok", strings.form.testOk(version as string), about);
+      // The answer is about the draft under test: a TLS prompt may have lowered it (#588).
+      try {
+        const version = await flow.start(initial, { action: "test", config: outgoing() }, flowTarget(cfg));
+        if (version === undefined) return;
+        keepAnswers(usedSecrets.current);
+        say("ok", strings.form.testOk(version as string), testKey.current ?? about);
+      } catch (e) {
+        fail(e, testKey.current ?? about);
+      }
     });
   };
 
@@ -590,7 +636,8 @@ export function ConnectionForm({
    * Why a secret prompt asks, when its own line says nothing: Save asks only for a change
    * that needs the secret again; a Test does too when the settings differ from the saved ones.
    */
-  const promptKind = flow.prompt && flow.prompt.kind !== "hostKey" ? flow.prompt.kind : null;
+  const p = flow.prompt;
+  const promptKind = p && p.kind !== "hostKey" && p.kind !== "tls" ? p.kind : null;
   const changed = flow.context?.action === "save" || (isExisting && connectionKey(baseline) !== key);
   const promptNote =
     promptKind === null || !changed
@@ -914,7 +961,14 @@ export function ConnectionForm({
               </div>
             )}
             {isMongo && <MongoSection cfg={cfg} onPatch={patch} />}
-            <SslSection kind={cfg.kind} host={cfg.host} overSsh={ssh !== null} ssl={cfg.ssl} onChange={setSsl} />
+            <SslSection
+              kind={cfg.kind}
+              host={cfg.host}
+              overSsh={ssh !== null}
+              ssl={cfg.ssl}
+              onChange={setSsl}
+              caRef={caButton}
+            />
             <SshSection
               ssh={ssh}
               stored={stored}

@@ -249,6 +249,49 @@ describe("rule 2: one secrets rule for Test, Save and Connect", () => {
   });
 });
 
+describe("rule 3: lowering the TLS mode from the prompt of #588 never releases the stored password", () => {
+  const UNTRUSTED = "The server's certificate is not issued by an authority this computer trusts.";
+
+  test("nothing typed: the retried Test asks once, saying why; the answer is kept for Save", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionTest)
+      .mockRejectedValueOnce({ kind: "certificateUntrusted", message: UNTRUSTED })
+      .mockRejectedValueOnce({ kind: "auth", message: "password required" })
+      .mockResolvedValueOnce("16.4");
+    render(<ConnectionForm connection={saved} onConnect={vi.fn()} />);
+    await user.click(button(strings.form.test));
+    const tls = await screen.findByRole("dialog", { name: strings.tls.certificateTitle });
+    await user.click(within(tls).getByRole("button", { name: strings.tls.connectUnverified }));
+    const prompt = await screen.findByRole("dialog", { name: strings.secretPrompt.password.title });
+    expect(within(prompt).getByText(strings.form.passwordWeakerTls)).toBeInTheDocument();
+    await user.type(within(prompt).getByLabelText("Password"), "tablemax{Enter}");
+    await waitFor(() => expect(status()).toBe(strings.form.testOk("16.4")));
+    const calls = vi.mocked(ipc.connectionTest).mock.calls;
+    expect(calls.map((c) => [c[0].ssl.mode, c[1]])).toEqual([
+      ["verifyFull", null],
+      ["require", null],
+      ["require", "tablemax"],
+    ]);
+    expect(field(strings.form.password).value).toBe("tablemax");
+    expect(ipc.connectionSave).not.toHaveBeenCalled();
+  });
+
+  test("a typed password follows the lowering in the same Test: no prompt", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionTest)
+      .mockRejectedValueOnce({ kind: "certificateUntrusted", message: UNTRUSTED })
+      .mockResolvedValueOnce("16.4");
+    render(<ConnectionForm connection={saved} onConnect={vi.fn()} />);
+    change(strings.form.password, "typed");
+    await user.click(button(strings.form.test));
+    const tls = await screen.findByRole("dialog", { name: strings.tls.certificateTitle });
+    await user.click(within(tls).getByRole("button", { name: strings.tls.connectUnverified }));
+    await waitFor(() => expect(status()).toBe(strings.form.testOk("16.4")));
+    expect(vi.mocked(ipc.connectionTest).mock.calls[1][1]).toBe("typed");
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+});
+
 describe("rule 4: a typed password survives every edit but the ones that say otherwise", () => {
   const rows: [string, () => unknown, boolean][] = [
     ["name", () => change(strings.form.name, "Renamed"), true],

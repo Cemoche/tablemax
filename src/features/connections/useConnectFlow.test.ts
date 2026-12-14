@@ -3,7 +3,9 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { strings } from "../../lib/strings";
 import type { AppError, ConnectionConfig } from "../../lib/types";
 import {
+  flowPrompts,
   flowTarget,
+  lowersSsl,
   promptFor,
   useConnectFlow,
   type FlowPrompt,
@@ -442,4 +444,231 @@ test("a flow started after an error begins at its prompt: the refused secrets ar
   });
   expect(run).toHaveBeenCalledTimes(1);
   expect(run).toHaveBeenLastCalledWith({ ...none, password: "new" }, "ctx");
+});
+
+// ---- TLS refusals (#588): a certificate that failed verification, a server without TLS ----
+
+const UNTRUSTED = "The server's certificate is not issued by an authority this computer trusts (it may be self-signed).";
+const NO_TLS = "The server, or something on the network path, refused an encrypted connection (TLS).";
+/** The flows below run on string contexts: every mode lowers them. */
+const canLower = () => true;
+
+test("a certificate refusal asks; Connect without verifying lowers to require and retries once", async () => {
+  const run = vi
+    .fn()
+    .mockRejectedValueOnce({ kind: "certificateUntrusted", message: UNTRUSTED })
+    .mockResolvedValueOnce("ok");
+  const lowerSsl = vi.fn(async (mode: string, _s: FlowSecrets, ctx: string) => `${ctx}+${mode}`);
+  const { result } = renderHook(() => useConnectFlow(run, { lowerSsl, canLower }));
+  let outcome: Promise<unknown> = Promise.resolve();
+  act(() => {
+    outcome = result.current.start({ ...none, password: "pw" }, "ctx");
+  });
+  await waitFor(() =>
+    expect(result.current.prompt).toEqual({ kind: "tls", problem: "certificate", message: UNTRUSTED }),
+  );
+  // Nothing is lowered before the choice.
+  expect(lowerSsl).not.toHaveBeenCalled();
+  act(() => result.current.chooseTls("lower"));
+  await act(async () => {
+    await expect(outcome).resolves.toBe("ok");
+  });
+  expect(lowerSsl).toHaveBeenCalledExactlyOnceWith("require", { ...none, password: "pw" }, "ctx");
+  expect(run).toHaveBeenNthCalledWith(2, { ...none, password: "pw" }, "ctx+require");
+  expect(run).toHaveBeenCalledTimes(2);
+});
+
+test("a server without TLS asks; Connect without encryption lowers to disable", async () => {
+  const run = vi.fn().mockRejectedValueOnce({ kind: "tlsUnavailable", message: NO_TLS }).mockResolvedValueOnce("ok");
+  const lowerSsl = vi.fn(async (mode: string, _s: FlowSecrets, ctx: string) => `${ctx}+${mode}`);
+  const { result } = renderHook(() => useConnectFlow(run, { lowerSsl, canLower }));
+  let outcome: Promise<unknown> = Promise.resolve();
+  act(() => {
+    outcome = result.current.start(none, "ctx");
+  });
+  await waitFor(() =>
+    expect(result.current.prompt).toEqual({ kind: "tls", problem: "unavailable", message: NO_TLS }),
+  );
+  act(() => result.current.chooseTls("lower"));
+  await act(async () => {
+    await expect(outcome).resolves.toBe("ok");
+  });
+  expect(lowerSsl).toHaveBeenCalledExactlyOnceWith("disable", none, "ctx");
+  expect(run).toHaveBeenLastCalledWith(none, "ctx+disable");
+});
+
+test("Provide the CA certificate ends the flow and hands the context over; Cancel lowers nothing", async () => {
+  for (const choice of ["ca", "cancel"] as const) {
+    const run = vi.fn().mockRejectedValue({ kind: "certificateUntrusted", message: UNTRUSTED });
+    const lowerSsl = vi.fn();
+    const provideCa = vi.fn();
+    const { result } = renderHook(() => useConnectFlow(run, { lowerSsl, canLower, provideCa }));
+    let outcome: Promise<unknown> = Promise.resolve();
+    act(() => {
+      outcome = result.current.start(none, "ctx");
+    });
+    await waitFor(() => expect(result.current.prompt?.kind).toBe("tls"));
+    act(() => (choice === "ca" ? result.current.chooseTls("ca") : result.current.cancel()));
+    await act(async () => {
+      await expect(outcome).resolves.toBeUndefined();
+    });
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(lowerSsl).not.toHaveBeenCalled();
+    if (choice === "ca") expect(provideCa).toHaveBeenCalledExactlyOnceWith("ctx");
+    else expect(provideCa).not.toHaveBeenCalled();
+    expect(result.current.prompt).toBeNull();
+  }
+});
+
+test("after one lowering a TLS refusal is reported, never asked again", async () => {
+  const again = { kind: "tlsUnavailable", message: NO_TLS };
+  const run = vi
+    .fn()
+    .mockRejectedValueOnce({ kind: "certificateUntrusted", message: UNTRUSTED })
+    .mockRejectedValueOnce(again);
+  const lowerSsl = vi.fn(async (_mode: string, _s: FlowSecrets, ctx: string) => ctx);
+  const { result } = renderHook(() => useConnectFlow(run, { lowerSsl, canLower }));
+  let outcome: Promise<unknown> = Promise.resolve();
+  act(() => {
+    outcome = result.current.start(none, "ctx");
+  });
+  await waitFor(() => expect(result.current.prompt?.kind).toBe("tls"));
+  act(() => result.current.chooseTls("lower"));
+  await act(async () => {
+    await expect(outcome).rejects.toEqual(again);
+  });
+  expect(lowerSsl).toHaveBeenCalledTimes(1);
+  expect(result.current.prompt).toBeNull();
+});
+
+test("without a way to lower the mode, a TLS refusal is reported as it is", async () => {
+  const err = { kind: "certificateUntrusted", message: UNTRUSTED };
+  const run = vi.fn().mockRejectedValue(err);
+  const { result } = renderHook(() => useConnectFlow(run));
+  await act(async () => {
+    await expect(result.current.start(none, "ctx")).rejects.toEqual(err);
+  });
+  expect(result.current.prompt).toBeNull();
+});
+
+test("a lowering the backend saves only with the password asks for it, then lowers and connects", async () => {
+  const run = vi
+    .fn()
+    .mockRejectedValueOnce({ kind: "certificateUntrusted", message: UNTRUSTED })
+    .mockResolvedValueOnce("ok");
+  // A TLS change is part of the connection's identity: the save wants the secret again.
+  const lowerSsl = vi
+    .fn()
+    .mockRejectedValueOnce({ kind: "auth", message: "password required" })
+    .mockImplementationOnce(async (mode: string, _s: FlowSecrets, ctx: string) => `${ctx}+${mode}`);
+  const { result } = renderHook(() => useConnectFlow(run, { lowerSsl, canLower }));
+  let outcome: Promise<unknown> = Promise.resolve();
+  act(() => {
+    outcome = result.current.start(none, "ctx");
+  });
+  await waitFor(() => expect(result.current.prompt?.kind).toBe("tls"));
+  act(() => result.current.chooseTls("lower"));
+  await waitFor(() => expect(result.current.prompt).toEqual({ kind: "password", error: null }));
+  act(() => result.current.submit("pw"));
+  await act(async () => {
+    await expect(outcome).resolves.toBe("ok");
+  });
+  expect(lowerSsl).toHaveBeenLastCalledWith("require", { ...none, password: "pw" }, "ctx");
+  expect(run).toHaveBeenLastCalledWith({ ...none, password: "pw" }, "ctx+require");
+});
+
+test("a TLS refusal is a prompt for a reconnect (it runs the flow)", () => {
+  expect(flowPrompts({ kind: "certificateUntrusted", message: UNTRUSTED }, flowTarget(sshCfg({})))).toBe(true);
+  expect(flowPrompts({ kind: "tlsUnavailable", message: NO_TLS }, flowTarget(sshCfg({})))).toBe(true);
+  expect(flowPrompts({ kind: "connection", message: "refused" }, flowTarget(sshCfg({})))).toBe(false);
+});
+
+test("a TLS refusal the offered mode would not lower is reported, never asked about", async () => {
+  // A malformed certificate in Require: lowering to Require changes nothing.
+  const err = { kind: "certificateUntrusted", message: UNTRUSTED };
+  const run = vi.fn().mockRejectedValue(err);
+  const lowerSsl = vi.fn();
+  const canLowerNot = vi.fn(() => false);
+  const { result } = renderHook(() => useConnectFlow(run, { lowerSsl, canLower: canLowerNot }));
+  await act(async () => {
+    await expect(result.current.start(none, "ctx")).rejects.toEqual(err);
+  });
+  expect(canLowerNot).toHaveBeenCalledWith("require", "ctx");
+  expect(lowerSsl).not.toHaveBeenCalled();
+  expect(result.current.prompt).toBeNull();
+});
+
+test("lowersSsl: only a strictly weaker mode the driver offers", () => {
+  const with_ = (mode: ConnectionConfig["ssl"]["mode"], kind: ConnectionConfig["kind"] = "postgres") => ({
+    ...sshCfg({}),
+    ssh: null,
+    kind,
+    ssl: { mode, caFile: null, certFile: null, keyFile: null },
+  });
+  expect(lowersSsl("require", with_("verifyFull"))).toBe(true);
+  expect(lowersSsl("require", with_("verifyCa"))).toBe(true);
+  expect(lowersSsl("require", with_("require"))).toBe(false);
+  expect(lowersSsl("require", with_("prefer"))).toBe(false);
+  expect(lowersSsl("disable", with_("require"))).toBe(true);
+  expect(lowersSsl("disable", with_("verifyFull", "mySql"))).toBe(true);
+  expect(lowersSsl("disable", with_("disable"))).toBe(false);
+  expect(lowersSsl("require", with_("verifyFull", "mongoDb"))).toBe(true);
+});
+
+test("a superseded flow whose lowering ends later neither connects nor touches the new flow", async () => {
+  let finishLowering: (ctx: string) => void = () => {};
+  const lowerSsl = vi.fn(() => new Promise<string>((resolve) => (finishLowering = resolve)));
+  const run = vi
+    .fn()
+    .mockRejectedValueOnce({ kind: "certificateUntrusted", message: UNTRUSTED })
+    .mockRejectedValueOnce({ kind: "auth", message: "password required" });
+  const { result } = renderHook(() => useConnectFlow(run, { lowerSsl, canLower }));
+  let first: Promise<unknown> = Promise.resolve();
+  act(() => {
+    first = result.current.start(none, "first");
+  });
+  await waitFor(() => expect(result.current.prompt?.kind).toBe("tls"));
+  act(() => result.current.chooseTls("lower"));
+  await waitFor(() => expect(lowerSsl).toHaveBeenCalledOnce());
+  // A new open while the first one saves its lower mode.
+  let second: Promise<unknown> = Promise.resolve();
+  act(() => {
+    second = result.current.start(none, "second");
+  });
+  await waitFor(() => expect(result.current.prompt).toEqual({ kind: "password", error: null }));
+  await act(async () => {
+    finishLowering("first+require");
+    await expect(first).resolves.toBeUndefined();
+  });
+  // The first flow did not connect again, and the second one's question is still there.
+  expect(run).toHaveBeenCalledTimes(2);
+  expect(run).toHaveBeenLastCalledWith(none, "second");
+  expect(result.current.prompt).toEqual({ kind: "password", error: null });
+  expect(result.current.context).toBe("second");
+  act(() => result.current.cancel());
+  await act(async () => {
+    await expect(second).resolves.toBeUndefined();
+  });
+});
+
+test("each question asked has its own key", async () => {
+  const run = vi
+    .fn()
+    .mockRejectedValueOnce({ kind: "auth", message: "password required" })
+    .mockRejectedValueOnce({ kind: "auth", message: "password required" })
+    .mockResolvedValueOnce("ok");
+  const { result } = renderHook(() => useConnectFlow(run));
+  let outcome: Promise<unknown> = Promise.resolve();
+  act(() => {
+    outcome = result.current.start(none, "ctx");
+  });
+  await waitFor(() => expect(result.current.prompt?.kind).toBe("password"));
+  const firstKey = result.current.promptKey;
+  act(() => result.current.submit("wrong"));
+  await waitFor(() => expect(result.current.prompt?.kind === "password" && result.current.prompt.error).toBeTruthy());
+  expect(result.current.promptKey).not.toBe(firstKey);
+  act(() => result.current.submit("right"));
+  await act(async () => {
+    await expect(outcome).resolves.toBe("ok");
+  });
 });
