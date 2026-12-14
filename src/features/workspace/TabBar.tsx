@@ -283,7 +283,7 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
                     {...tip(busy ? strings.grid.closeWhileCommitting : S.closeTab(tabTitle(t, workspace)))}
                     // Still hovered for its reason while a commit runs; does nothing (review #109).
                     {...softDisabled(busy, () => closeTab(id, t.id))}
-                    className={`absolute left-1.5 z-10 flex size-5 items-center justify-center rounded-full text-icon aria-disabled:opacity-40 ${
+                    className={`absolute left-1 z-10 flex size-6 items-center justify-center rounded-full text-icon aria-disabled:opacity-40 ${
                       active
                         ? // A lone tab spans the bar, its × on hover or focus only (#103, #104).
                           `${tabs.length > 1 ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-has-[:focus-visible]:opacity-100"} hover:bg-tab`
