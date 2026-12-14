@@ -282,17 +282,7 @@ const SCREENS: Screen[] = [
  * up (another size, another element) the screen's test or the count fails. `match` starts
  * with the exact size(s) of the defect.
  */
-const TABLE = "workspace: table tab with the filter bar open";
-const SQL = "workspace: SQL editor tab with a result";
-const SPLIT = "workspace: split view, table and SQL editor";
-const KNOWN: (Known & { counts: Record<string, number>; what: string })[] = [
-  {
-    what: "the workspace toolbar is wider than 615 px (800 × 600 at 130 %): the page scrolls sideways",
-    match: /^\[800×600 @130%\] (page-scroll|clipped: <button type=button> "(Close|Search tabs)")/,
-    issue: "#623",
-    counts: { [TABLE]: 2, [SQL]: 2, [SPLIT]: 3 },
-  },
-];
+const KNOWN: (Known & { counts: Record<string, number>; what: string })[] = [];
 
 for (const screen of SCREENS) {
   test(screen.name, async ({ page }) => {
