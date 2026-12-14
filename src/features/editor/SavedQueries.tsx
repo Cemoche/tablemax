@@ -1,5 +1,5 @@
 import { FileCode } from "lucide-react";
-import { type MouseEvent, useEffect, useMemo, useState } from "react";
+import { type MouseEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
@@ -30,6 +30,10 @@ export function SavedQueries({ workspace }: { workspace: Workspace }) {
   /** A rename in flight: the dialog's button is off, another press is dropped. */
   const [renameBusy, setRenameBusy] = useState(false);
   const [deleting, setDeleting] = useState<string | null>(null);
+  /** After a delete: the row to focus ("" = the list itself, when no row is left to take it). */
+  const [handoff, setHandoff] = useState<string | null>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const rows = useRef(new Map<string, HTMLButtonElement>());
   /** The open menu and its row's button (the focus goes back there on close). */
   const [menu, setMenu] = useState<{ name: string; anchor: MenuAnchor; trigger: HTMLElement } | null>(null);
 
@@ -51,6 +55,13 @@ export function SavedQueries({ workspace }: { workspace: Workspace }) {
     const q = search.trim().toLowerCase();
     return (list ?? []).filter((x) => !q || x.name.toLowerCase().includes(q));
   }, [list, search]);
+
+  // The row that was deleted took the focus with it: it goes to the row now in its place.
+  useLayoutEffect(() => {
+    if (handoff === null) return;
+    (rows.current.get(handoff) ?? listRef.current)?.focus();
+    setHandoff(null);
+  }, [handoff, shown]);
 
   const fail = (e: unknown) => setNotice(S.actionFailed(toAppError(e).message));
   const read = (name: string) => ipc.savedQueryRead(connectionId, name);
@@ -82,6 +93,8 @@ export function SavedQueries({ workspace }: { workspace: Workspace }) {
     if (!name) return;
     try {
       await useSavedQueries.getState().remove(connectionId, name);
+      const at = shown.findIndex((x) => x.name === name);
+      setHandoff((shown[at + 1] ?? shown[at - 1])?.name ?? "");
     } catch (e) {
       fail(e);
     }
@@ -113,7 +126,7 @@ export function SavedQueries({ workspace }: { workspace: Workspace }) {
   return (
     <section aria-label={S.label} className="flex min-h-0 flex-1 flex-col">
       <SidebarSearch label={S.search} placeholder={S.searchPlaceholder} value={search} onChange={setSearch} />
-      <div className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-1">
+      <div ref={listRef} tabIndex={-1} className="min-h-0 flex-1 overflow-y-auto px-1.5 pb-1 outline-none">
         {loadError && <p className="px-1.5 py-1 text-danger-text">{S.loadFailed}</p>}
         {notice && (
           <p role="alert" className="px-1.5 py-1 text-danger-text">
@@ -128,6 +141,10 @@ export function SavedQueries({ workspace }: { workspace: Workspace }) {
               <li key={q.name}>
                 <button
                   type="button"
+                  ref={(el) => {
+                    if (el) rows.current.set(q.name, el);
+                    else rows.current.delete(q.name);
+                  }}
                   aria-label={S.open(q.name)}
                   {...tip(q.name)}
                   onClick={() => void open(q.name)}
