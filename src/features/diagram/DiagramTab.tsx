@@ -11,6 +11,9 @@ import { type Tab, type Workspace, capabilitiesOf, useWorkspaces } from "../../s
 import { focusActiveTab } from "../workspace/focusActiveTab";
 import { usePaneFocused } from "../workspace/paneContext";
 import { DiagramCanvas, type DiagramCanvasHandle } from "./DiagramCanvas";
+import { DiagramPanel, nodeLabel, PanelToggle } from "./DiagramPanel";
+import { matchesOf, neighbourModel } from "./find";
+import { FindField, NeighboursControls } from "./FindField";
 import { useDiagramTheme } from "./diagramTheme";
 import { DiagramToolbar } from "./DiagramToolbar";
 import { type DrawState, IDLE_STATE, safeLabel } from "./draw";
@@ -23,6 +26,7 @@ import { useSchemaGraph } from "./useSchemaGraph";
 const S = strings.diagram.tab;
 const C = strings.diagram.canvas;
 const L = strings.diagram.layout;
+const P = strings.diagram.panel;
 
 export type DiagramTabData = Extract<Tab, { kind: "diagram" }>;
 
@@ -80,6 +84,12 @@ export function modelOf(graph: SchemaGraph, keysOnly: boolean): DiagramModel {
   return (entry.all ??= buildModel(graph, { keysOnly: false }));
 }
 
+/** A table of `m` by id, as the panel names it. */
+function nodeLabelOf(m: DiagramModel, id: string): string {
+  const n = m.nodes.find((x) => x.id === id);
+  return n ? nodeLabel(n) : safeLabel(id);
+}
+
 /** What the tab shows: one of these at a time, the canvas only when it is `ready`. */
 type Phase = "reading" | "failed" | "cancelled" | "empty" | "laying" | "layoutFailed" | "layoutCancelled" | "ready";
 
@@ -118,7 +128,8 @@ function SchemaDiagram({
   const reloadKey = useChrome((s) => s.reloads[tabId] ?? 0);
   const read = useSchemaGraph(workspaceId, schema, reloadKey, tabId);
   const view = useDiagramViews((s) => s.views.get(tabId)) ?? DEFAULT_DIAGRAM_VIEW;
-  const { keysOnly, selected } = view;
+  const { keysOnly, selected, mode, depth, focus, query, center } = view;
+  const panelShown = useDiagramViews((s) => s.panel.shown);
   const paneFocused = usePaneFocused();
   const reloadShortcut = formatShortcut(useEffectiveShortcut("workspace.reload"));
   const theme = useDiagramTheme();
@@ -126,7 +137,17 @@ function SchemaDiagram({
 
   const graph = !read.loading && !read.error && !read.cancelled ? read.graph : null;
   const empty = graph !== null && graph.tables.length === 0;
-  const model = useMemo(() => (graph && !empty ? modelOf(graph, keysOnly) : null), [graph, empty, keysOnly]);
+  const fullModel = useMemo(() => (graph && !empty ? modelOf(graph, keysOnly) : null), [graph, empty, keysOnly]);
+  // The neighbours view (Task 11): its own model, kept per model, focus and depth (so its layout
+  // is found again), laid out by itself and never saved. A focus the model does not have
+  // (a table dropped since) shows every table.
+  const neighbours = useMemo(
+    () => (fullModel && mode === "neighbours" && focus !== null ? neighbourModel(fullModel, focus, depth) : null),
+    [fullModel, mode, focus, depth],
+  );
+  const model = neighbours ?? fullModel;
+  const slot = neighbours ? "neighbours" : "all";
+  const slotViewport = slot === "all" ? view.viewport : view.neighbourViewport;
   // One saved layout per connection, database and schema, shared by the tabs that show it
   // (Task 11's "Neighbours" view passes a variant to `diagramLayoutKey`).
   const layoutKey = diagramLayoutKey(connectionId, database, schema);
@@ -135,7 +156,7 @@ function SchemaDiagram({
     const positions = pointsOf(saved);
     return saved && positions ? { positions, viewport: saved.viewport, sizes: sizesOfLayout(saved) } : null;
   }, [layoutKey]);
-  const layout = useDiagramLayout(model, tabId, fonts, undefined, savedAt);
+  const layout = useDiagramLayout(model, tabId, fonts, undefined, slot === "all" ? savedAt : undefined, slot);
   const { sizes, positions } = layout;
   const scene = useMemo(
     () => (model && positions ? buildScene(model, sizes, positions) : null),
@@ -168,16 +189,26 @@ function SchemaDiagram({
   /** The table being dragged and where it is (no React update while it moves). */
   const moving = useRef<{ id: string; p: Point } | null>(null);
 
-  const state: DrawState = useMemo(() => ({ ...IDLE_STATE, selected }), [selected]);
+  // The find field's matches: memoised on the model (a keystroke builds no model or scene).
+  const matches = useMemo(() => (model ? matchesOf(model, query) : null), [model, query]);
+  const state: DrawState = useMemo(
+    () => ({ ...IDLE_STATE, selected, matches: matches?.set ?? IDLE_STATE.matches }),
+    [selected, matches],
+  );
   const onSelect = useCallback((id: string | null) => patchView(tabId, { selected: id }), [patchView, tabId]);
   const onViewport = useCallback(
     (v: Viewport) => {
+      // The neighbours view's is its own, in memory only.
+      if (slot === "neighbours") {
+        patchView(tabId, { neighbourViewport: v });
+        return;
+      }
       patchView(tabId, { viewport: v });
       // A closed tab's canvas reports its view as it unmounts: only a tab that still has its
       // view writes to the saved layout (and a diagram never moved saves nothing).
       if (useDiagramViews.getState().views.has(tabId)) useDiagramLayouts.getState().setViewport(layoutKey, v);
     },
-    [patchView, tabId, layoutKey],
+    [patchView, tabId, layoutKey, slot],
   );
   /** What a saved layout could not place by itself, said once (cleared by the next change). */
   const [notice, setNotice] = useState("");
@@ -188,11 +219,17 @@ function SchemaDiagram({
     (id: string) => {
       const move = moving.current;
       moving.current = null;
-      const entry = useDiagramViews.getState().getView(tabId).layout;
+      const now = useDiagramViews.getState().getView(tabId);
+      const entry = slot === "all" ? now.layout : now.neighbourLayout;
       if (!move || move.id !== id || !entry || entry.model !== model) return;
       // A copy without a prototype (a table may be called `__proto__`), this table moved.
       const next = Object.assign(Object.create(null) as Record<string, Point>, entry.positions);
       next[id] = move.p;
+      if (slot === "neighbours") {
+        // Moved in this view only: nothing is saved.
+        patchView(tabId, { neighbourLayout: { ...entry, positions: next } });
+        return;
+      }
       patchView(tabId, { layout: { ...entry, positions: next } });
       setNotice("");
       // The first move saves the layout (all the positions as they are now); later ones update it.
@@ -204,7 +241,7 @@ function SchemaDiagram({
           sizes: entry.sizes,
         });
     },
-    [model, patchView, tabId, layoutKey, keysOnly],
+    [model, patchView, tabId, layoutKey, keysOnly, slot],
   );
   // The run that used a saved layout says what it placed itself, once.
   const layoutEntry = view.layout;
@@ -217,8 +254,8 @@ function SchemaDiagram({
   const onResetLayout = useCallback(() => {
     useDiagramLayouts.getState().reset(layoutKey);
     setNotice("");
-    // No layout kept: the tab lays out in full and fits the view.
-    patchView(tabId, { layout: null, viewport: null });
+    // No layout kept: the tab lays out in full and fits the view (the neighbours view too).
+    patchView(tabId, { layout: null, viewport: null, neighbourLayout: null, neighbourViewport: null });
   }, [layoutKey, patchView, tabId]);
   const onOpen = useCallback(
     (id: string) => {
@@ -236,11 +273,40 @@ function SchemaDiagram({
     [scene, openTableTab, workspaceId],
   );
 
+  /** Selects a table and brings it to the middle of the view (the find field, the panel). */
+  const onPick = useCallback((id: string) => useDiagramViews.getState().focusTable(tabId, id, false), [tabId]);
+  const onOpenStructure = useCallback(
+    (id: string) => {
+      const node = scene?.byId.get(id)?.node;
+      if (!openable(node)) return;
+      // As the sidebar's "Open structure": the table's tab, on its Structure view.
+      openTableTab(workspaceId, { schema: node.schema, name: node.name });
+      const ws = useWorkspaces.getState().workspaces.find((w) => w.id === workspaceId);
+      const opened = ws?.tabs.find((t) => t.id === ws.activeTabId);
+      if (opened?.kind === "table") useChrome.getState().setTableView(opened.id, "structure");
+    },
+    [scene, openTableTab, workspaceId],
+  );
+  const onNeighbours = useCallback((id: string) => useDiagramViews.getState().focusTable(tabId, id, true), [tabId]);
+  const onToggleNeighbours = useCallback(() => {
+    const v = useDiagramViews.getState().getView(tabId);
+    if (v.mode === "neighbours") patchView(tabId, { mode: "all", center: v.selected });
+    else if (v.selected !== null) useDiagramViews.getState().focusTable(tabId, v.selected, true);
+  }, [patchView, tabId]);
+
+  // A table to centre (Show in Diagram, the find field, the panel): once the canvas shows it.
+  const shownNow = phase === "ready";
+  useEffect(() => {
+    if (center === null || !shownNow) return;
+    canvas.current?.centerOn(center, { animate: true });
+    patchView(tabId, { center: null });
+  }, [center, shownNow, patchView, tabId]);
+
   const selectedNode = selected !== null ? scene?.byId.get(selected)?.node : undefined;
   const openName = openable(selectedNode) ? spokenName(selectedNode) : null;
 
   // The zoom level, said politely once it settles (the first fit is not said).
-  const zoom = view.viewport?.zoom ?? null;
+  const zoom = slotViewport?.zoom ?? null;
   const [announce, setAnnounce] = useState("");
   const seenZoom = useRef(zoom);
   useEffect(() => {
@@ -252,6 +318,13 @@ function SchemaDiagram({
     const timer = setTimeout(() => setAnnounce(C.zoomAnnounce(C.zoomPercent(zoom))), ANNOUNCE_MS);
     return () => clearTimeout(timer);
   }, [zoom]);
+  // How many tables the find field found, said the same way once the typing settles.
+  const found = query.trim() && matches ? matches.ids.length : null;
+  useEffect(() => {
+    if (found === null) return;
+    const timer = setTimeout(() => setAnnounce(P.found(found)), ANNOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [found, query]);
 
   // ---- The focus across states ----
   const root = useRef<HTMLDivElement>(null);
@@ -296,7 +369,14 @@ function SchemaDiagram({
             : phase === "layoutCancelled"
               ? C.layoutCancelled
               : phase === "ready"
-                ? notice ? `${counts} · ${notice}` : counts
+                ? neighbours && focus !== null
+                  ? `${P.neighboursOf(nodeLabelOf(neighbours, focus))} · ${S.counts(
+                      neighbours.nodes.filter((n) => n.kind === "table").length,
+                      neighbours.edges.length,
+                    )} · ${P.notSaved}`
+                  : notice
+                    ? `${counts} · ${notice}`
+                    : counts
                 : "";
 
   // The one button of the states before the canvas.
@@ -339,6 +419,27 @@ function SchemaDiagram({
             onOpen={() => {
               if (selected !== null) onOpen(selected);
             }}
+            find={
+              <div role="group" aria-label={P.findGroup} className="flex min-w-0 shrink items-center gap-1">
+                <FindField
+                  tabId={tabId}
+                  query={query}
+                  onQuery={(q) => patchView(tabId, { query: q })}
+                  onEnter={() => {
+                    const first = matches?.ids[0];
+                    if (query.trim() && first !== undefined) onPick(first);
+                  }}
+                />
+                <NeighboursControls
+                  on={slot === "neighbours"}
+                  depth={depth}
+                  canShow={selected !== null && scene?.byId.has(selected) === true}
+                  onToggle={onToggleNeighbours}
+                  onDepth={(d) => patchView(tabId, { depth: d })}
+                />
+              </div>
+            }
+            side={<PanelToggle />}
           />
         )}
         {/* Always there (the same element in every state), so a change of its text is announced. */}
@@ -356,20 +457,36 @@ function SchemaDiagram({
         )}
       </div>
       {ready && scene ? (
-        <div className="min-h-0 flex-1">
+        <div className="flex min-h-0 flex-1">
+         <div className="min-h-0 min-w-0 flex-1">
           <DiagramCanvas
+            // The neighbours view and every table's have their own view: a new canvas each.
+            key={slot === "all" ? "all" : `n:${depth}:${focus}`}
             ref={canvas}
             scene={scene}
             theme={theme}
             state={state}
             label={label}
-            initialViewport={view.viewport}
+            initialViewport={slotViewport}
             onSelect={onSelect}
             onOpen={onOpen}
             onMove={onMove}
             onMoveEnd={onMoveEnd}
             onViewport={onViewport}
           />
+         </div>
+          {panelShown && (
+            <DiagramPanel
+              scene={scene}
+              ids={matches?.ids ?? []}
+              selected={selected}
+              notes={graph?.notes ?? []}
+              onPick={onPick}
+              onOpenData={onOpen}
+              onOpenStructure={onOpenStructure}
+              onNeighbours={onNeighbours}
+            />
+          )}
         </div>
       ) : (
         <div className="flex min-w-0 flex-col items-start gap-2 px-5 pt-2 pb-5">

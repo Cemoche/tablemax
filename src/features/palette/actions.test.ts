@@ -4,6 +4,7 @@ import { formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
 import type { Capabilities } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
+import { useDiagramViews } from "../../stores/diagramViews";
 import { useFlags } from "../../stores/flags";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
@@ -624,4 +625,37 @@ test("open_diagram_needs_the_capability_and_a_schema", () => {
   expect(now().activeTabId).toBe(tab.id);
   run();
   expect(now().tabs).toHaveLength(3);
+});
+
+test("show_table_in_diagram_on_a_table_tab", () => {
+  const t = strings.palette.action;
+  expect(t.showTableInDiagram).toBe("Show Table in Diagram");
+  const DIAGRAMS: Capabilities = { ...sqlCapabilities("postgres"), diagrams: true };
+  const table = {
+    id: "t1",
+    kind: "table" as const,
+    title: "orders",
+    object: { schema: "audit", name: "orders" },
+    preview: false,
+  } as unknown as Workspace["tabs"][number];
+  const withTable = (over: Partial<Workspace> = {}) =>
+    ws({ tabs: [table], activeTabId: "t1", mru: ["t1"], capabilities: DIAGRAMS, ...over });
+  const offered = (w: Workspace) => visibleActions(ctx(w)).some((a) => a.id === "diagram.showTable");
+  // A table tab, on a connection that draws diagrams; not a query tab, not without the capability.
+  expect(offered(withTable())).toBe(true);
+  expect(offered(withTable({ capabilities: sqlCapabilities("postgres") }))).toBe(false);
+  expect(offered(ws({ capabilities: DIAGRAMS }))).toBe(false);
+  expect(offered(withTable({ status: "disconnected" }))).toBe(false);
+  expect(isKeymapActionId("diagram.showTable")).toBe(false);
+
+  // It opens the diagram of the table's own schema, on that table and its neighbours.
+  useDiagramViews.setState({ views: new Map() });
+  useWorkspaces.setState({ workspaces: [withTable()], activeWorkspaceId: "w1" });
+  const c = ctx(useWorkspaces.getState().workspaces[0]);
+  visibleActions(c).find((a) => a.id === "diagram.showTable")?.run(c);
+  const now = useWorkspaces.getState().workspaces[0];
+  const diagram = now.tabs.find((x) => x.kind === "diagram")!;
+  expect(diagram).toMatchObject({ schema: "audit" });
+  expect(now.activeTabId).toBe(diagram.id);
+  expect(useDiagramViews.getState().getView(diagram.id)).toMatchObject({ mode: "neighbours", focus: "orders" });
 });
