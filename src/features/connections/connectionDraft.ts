@@ -19,6 +19,7 @@ import {
   type PasswordMode,
   type RedisSettings,
   type SshSettings,
+  type SslConfig,
   type SslMode,
 } from "../../lib/types";
 
@@ -290,26 +291,6 @@ export function sslModePicked(c: ConnectionConfig | null, sslExplicit: boolean):
 export const sslChoiceOf = (c: ConnectionConfig | null, sslExplicit: boolean): SslMode | null =>
   c && sslModePicked(c, sslExplicit) ? storedClickHouse(c).ssl.mode : null;
 
-/**
- * The engines whose Host is checked as text: a server name or an IP address, nothing else.
- * SQL Server, Redis (#297: no Unix socket yet, so no "/" either) and ClickHouse; the other engines
- * join here (#483: PostgreSQL's Host may be a socket path, which starts with "/").
- */
-const hostIsCheckedAsText = (kind: DriverKind): boolean => {
-  switch (kind) {
-    case "sqlServer":
-    case "redis":
-    case "clickHouse": // HTTP to a host and a port: no socket path either
-      return true;
-    case "postgres":
-    case "mySql":
-    case "mariaDb":
-    case "sqlite":
-    case "mongoDb":
-      return false;
-  }
-};
-
 /** `server,` with no port after the comma (yet). */
 const TRAILING_COMMA = /\s*,\s*$/;
 
@@ -340,10 +321,13 @@ function sqlServerHostProblem(host: string): string | null {
 export function hostProblem(c: ConnectionConfig): string | null {
   if (c.kind === "sqlite") return null;
   const host = c.host.trim();
-  if (hostIsCheckedAsText(c.kind) && /[@/\s]/.test(host)) return strings.form.hostOnly;
-  // ClickHouse also: a backslash, ";", "?", "#" or a control character (the field is saved).
-  if (c.kind === "clickHouse" && HOST_REFUSED.test(host)) return strings.form.hostOnly;
-  return c.kind === "sqlServer" ? sqlServerHostProblem(host) : null;
+  // PostgreSQL's Host may be the directory of its Unix socket: a path, never a user info.
+  if (c.kind === "postgres" && host.startsWith("/")) return /[@\p{Cc}]/u.test(host) ? strings.form.hostOnly : null;
+  if (/[@/\s]/.test(host)) return strings.form.hostOnly;
+  // SQL Server's own syntaxes first (`srv\INSTANCE` says to give the port), then what no
+  // engine's Host holds: a backslash, ";", "?", "#", "=", "&" or a control character (#483).
+  const sqlServer = c.kind === "sqlServer" ? sqlServerHostProblem(host) : null;
+  return sqlServer ?? (HOST_REFUSED.test(host) ? strings.form.hostOnly : null);
 }
 
 /**
@@ -536,6 +520,42 @@ function canonical(v: unknown): string {
 
 /** Do two drafts hold the same settings (key order and null / absent fields aside)? */
 export const sameDraft = (a: ConnectionConfig, b: ConnectionConfig): boolean => canonical(a) === canonical(b);
+
+/**
+ * What a Test, Save or Connect of `c` is about (#597): every setting that reaches the
+ * server, as a comparable text. Not the ones that stay in the app (id, name, colour, tag,
+ * group, safe mode). A message about an attempt holds the key of the draft it was made
+ * with, and goes when the draft no longer has it.
+ */
+export function connectionKey(c: ConnectionConfig): string {
+  const { id: _id, name: _name, color: _color, envTag: _tag, group: _group, safeMode: _safe, ...sent } = c;
+  return canonical(sent);
+}
+
+/** TLS modes, weakest first (`store.rs` `tls_rank`). */
+const TLS_RANK: Record<SslMode, number> = { disable: 0, prefer: 1, require: 2, verifyCa: 3, verifyFull: 4 };
+
+/**
+ * Whether `next` accepts a server that `stored` refused: a weaker mode, or another CA file
+ * while `stored` verifies certificates. Mirror of `store.rs` `tls_weaker`, which decides;
+ * the form only uses it to say why the password is asked again (#597).
+ */
+export const tlsWeaker = (stored: SslConfig, next: SslConfig): boolean =>
+  TLS_RANK[next.mode] < TLS_RANK[stored.mode] ||
+  (TLS_RANK[stored.mode] >= TLS_RANK.verifyCa && (next.caFile ?? null) !== (stored.caFile ?? null));
+
+/**
+ * The same login on the same servers: driver, host, port and user, and for MongoDB the
+ * whole topology and the way the password is sent (SRV or not, the other hosts, the
+ * authentication mechanism: PLAIN sends it in clear). A password typed for one is kept by
+ * an Import from URL… that leaves them as they are (#597), dropped otherwise: it must not
+ * go unseen to another server, nor in another way.
+ */
+export function sameAccount(a: ConnectionConfig, b: ConnectionConfig): boolean {
+  const mongo = (c: ConnectionConfig) =>
+    c.mongo ? canonical([c.mongo.srv, c.mongo.extraHosts, c.mongo.authMechanism]) : "null";
+  return a.kind === b.kind && a.host === b.host && a.port === b.port && a.user === b.user && mongo(a) === mongo(b);
+}
 
 /**
  * `draft` moved onto `stored`, the connection as saved now (changed behind the form, the

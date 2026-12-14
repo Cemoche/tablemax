@@ -6,17 +6,26 @@ name: Release
 # Windows installer (NSIS, x64, per user): jobs build-windows and smoke-windows. It is NOT
 # signed (the project has no code-signing certificate): the release notes and the README say
 # so, with the SmartScreen steps and how to check the download against SHA256SUMS.
+# macOS app (universal arm64 + x86_64, macOS 13.3+, in a DMG, signed ad hoc: no Apple
+# account, so not notarised): jobs build-macos and smoke-macos. Published as experimental:
+# the release notes and the README say so, with the Gatekeeper steps (Open Anyway) and how to
+# check the download against SHA256SUMS.
 # - tag v<version> (e.g. v0.2.0, v0.2.0-beta.1): build, test, publish a GitHub Release with
-#   the Linux packages, the Windows installer and SHA256SUMS; its text is the install and
+#   the Linux packages, the Windows installer, the macOS DMG and SHA256SUMS; its text is the install and
 #   checksum notes followed by docs/release-notes/<version>.md (scripts/release-notes.sh),
 #   which must exist before the tag is pushed;
 # - pull request touching the packaging, or a manual run: build and test only, the
-#   packages are kept as workflow artifacts for 14 days.
+#   packages are kept as workflow artifacts for 14 days. On a pull request the macOS jobs
+#   (about 30 minutes of runner time) run only when the diff touches what can change the
+#   macOS app (scripts/release-macos-needed.sh) or the pull request has the label ci:macos;
+#   tags and manual runs always run them.
 on:
   push:
     tags: ["v*"]
   pull_request:
     branches: [main]
+    # `labeled`: adding the label ci:macos starts a run that builds and tests the macOS app.
+    types: [opened, synchronize, reopened, labeled]
     paths:
       - .github/workflows/release.yml
       - scripts/release-*
@@ -25,10 +34,13 @@ on:
       - src-tauri/tauri.conf.json
       - src-tauri/tauri.*.conf.json
       - src-tauri/Cargo.toml
+      - src-tauri/Cargo.lock
   workflow_dispatch:
 
+# Adding a label other than ci:macos starts a run whose jobs are all skipped: it has its own
+# group, so that it cannot cancel the pull request's real run.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.ref }}-${{ github.event.action == 'labeled' && 'label' || 'run' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -40,6 +52,7 @@ env:
 jobs:
   build:
     name: Build on Ubuntu 22.04
+    if: ${{ github.event.action != 'labeled' }} # a label event only concerns the macOS jobs
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
@@ -123,6 +136,7 @@ jobs:
   # makes an NSIS installer only (per user, x64, WebView2 by the downloaded bootstrapper).
   build-windows:
     name: Build on Windows
+    if: ${{ github.event.action != 'labeled' }}
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -306,11 +320,225 @@ jobs:
           }
           Write-Output 'ok   the README checksum check says True for the installer, False for a changed copy'
 
+  # Does this run need the macOS jobs? Always, except on a pull request: then only when its
+  # diff touches a file that can change the macOS app or its checks (the list is in
+  # scripts/release-macos-needed.sh), or when it has the label ci:macos (see build-macos).
+  changes:
+    name: Does the macOS app need a build?
+    # A label event other than ci:macos runs nothing (see the concurrency group above).
+    if: ${{ github.event.action != 'labeled' || github.event.label.name == 'ci:macos' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      macos: ${{ steps.diff.outputs.macos }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Files of the pull request that can change the macOS app
+        id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT" != pull_request ]; then
+            echo "not a pull request: the macOS jobs always run"
+            echo "macos=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git diff --name-only "$BASE...$HEAD" | tee "$RUNNER_TEMP/changed.txt"
+          macos="$(bash scripts/release-macos-needed.sh < "$RUNNER_TEMP/changed.txt")"
+          echo "the macOS app needs a build: $macos"
+          echo "macos=$macos" >> "$GITHUB_OUTPUT"
+
+  # macOS: src-tauri/tauri.macos.conf.json, merged into tauri.conf.json by the Tauri CLI, makes
+  # the app and a DMG, signed ad hoc (signingIdentity "-": no certificate, no secret), for
+  # macOS 13.3 and later. One universal executable: cargo builds both Rust targets, the CLI
+  # joins them with lipo. Published by the publish job, after smoke-macos.
+  build-macos:
+    name: Build on macOS (universal)
+    needs: changes
+    if: ${{ needs.changes.outputs.macos == 'true' || contains(github.event.pull_request.labels.*.name, 'ci:macos') }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          check-latest: true
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0 (branch)
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+          # One cache for both targets of the universal build (target/aarch64-apple-darwin
+          # and target/x86_64-apple-darwin), apart from the Portability jobs' native ones.
+          key: universal-apple-darwin
+          # A pull request's cache is scoped to it and no other run can use it: save only
+          # from tags and manual runs, against the 10 GB repository limit.
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - run: pnpm install --frozen-lockfile
+      # `-- --locked`: passed to both cargo builds, which fail rather than change Cargo.lock.
+      - name: Build the app and the DMG
+        run: pnpm tauri build --target universal-apple-darwin -- --locked
+      - name: Collect the DMG
+        run: |
+          version="$(jq -r .version src-tauri/tauri.conf.json)"
+          mkdir -p packages
+          cp "src-tauri/target/universal-apple-darwin/release/bundle/dmg/TableMax_${version}_universal.dmg" packages/
+          ls -l packages
+          echo "$(command -v bash): $(bash --version | head -1)"
+          bash scripts/release-files.sh --platform macos --version "$version" packages
+      # Provenance: this checksum is what a tester compares the downloaded DMG with.
+      - name: Checksum of the DMG
+        run: |
+          sum="$(cd packages && shasum -a 256 -- *.dmg)"
+          echo "$sum"
+          {
+            echo "### SHA-256 of the DMG"
+            echo
+            echo '```text'
+            echo "$sum"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tablemax-macos
+          path: packages/
+          retention-days: 14
+          if-no-files-found: error
+
+  # Spec distribution §3 C: the DMG mounted, the app copied out and checked (ad hoc signature,
+  # two architectures, macOS 13.3, system libraries only), started, shown, captured and quit
+  # on Apple Silicon (macos-latest) and on an Intel Mac (macos-15-intel, so the x86_64 slice
+  # runs natively, not under Rosetta) by scripts/release-smoke-macos.sh, which must also
+  # fail on a wrong version, on a fake DMG and on an app changed after it was signed.
+  smoke-macos:
+    name: Smoke test on ${{ matrix.os }}
+    needs: build-macos
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: tablemax-macos
+          path: packages
+      - name: The DMG mounts; the app is signed ad hoc, universal, for macOS 13.3, starts, shows its window and quits
+        run: |
+          set -o pipefail
+          arch="$(uname -m)"
+          translated="$(sysctl -in sysctl.proc_translated || true)"
+          echo "runner: $(sw_vers -productName) $(sw_vers -productVersion), $arch, translated=${translated:-0}"
+          if [ "$arch" != "${{ matrix.arch }}" ] || [ "${translated:-0}" = 1 ]; then
+            echo "::error::expected a native ${{ matrix.arch }} runner"
+            exit 1
+          fi
+          version="$(jq -r .version src-tauri/tauri.conf.json)"
+          bash scripts/release-smoke-macos.sh "packages/TableMax_${version}_universal.dmg" "$version" 20 \
+            "screenshots/${{ matrix.os }}.png" | tee "$RUNNER_TEMP/smoke.log"
+      - name: Smoke test lines in the job summary
+        if: ${{ !cancelled() }}
+        run: |
+          {
+            echo "### ${{ matrix.os }} (${{ matrix.arch }})"
+            echo
+            echo '```text'
+            grep -E '^(ok   |FAIL |info )' "$RUNNER_TEMP/smoke.log" || echo '(no output: the smoke test did not run)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: tablemax-macos-screenshot-${{ matrix.os }}
+          path: screenshots/
+          retention-days: 14
+          if-no-files-found: warn
+      # The smoke test can fail. Each run below must fail, and for its own reason (the
+      # expected FAIL line), so that a broken setup cannot pass for a refusal.
+      - name: The smoke test fails on the real DMG with a wrong version
+        id: wrong_version
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          version="$(jq -r .version src-tauri/tauri.conf.json)"
+          bash scripts/release-smoke-macos.sh "packages/TableMax_${version}_universal.dmg" 0.0.0 5 |
+            tee "$RUNNER_TEMP/wrong-version.log"
+      - name: The smoke test fails on a fake DMG (an empty file)
+        id: fake
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          fake="$RUNNER_TEMP/TableMax_0.0.0_universal.dmg"
+          : > "$fake"
+          bash scripts/release-smoke-macos.sh "$fake" 0.0.0 5 | tee "$RUNNER_TEMP/fake.log"
+      # The real app with one file added after it was signed, in a DMG of the same layout:
+      # everything else passes, the signature check must not.
+      - name: The smoke test fails on a DMG whose app was changed after signing
+        id: tampered
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          version="$(jq -r .version src-tauri/tauri.conf.json)"
+          work="$RUNNER_TEMP/tampered"
+          mkdir -p "$work/mnt" "$work/root"
+          hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$work/mnt" "packages/TableMax_${version}_universal.dmg"
+          ditto "$work/mnt/TableMax.app" "$work/root/TableMax.app"
+          hdiutil detach "$work/mnt" || { sleep 2; hdiutil detach -force "$work/mnt"; }
+          ln -s /Applications "$work/root/Applications"
+          echo 'added after signing' > "$work/root/TableMax.app/Contents/Resources/added-after-signing.txt"
+          hdiutil create -quiet -volname TableMax -srcfolder "$work/root" -format UDZO "$work/TableMax_${version}_universal.dmg"
+          bash scripts/release-smoke-macos.sh "$work/TableMax_${version}_universal.dmg" "$version" 5 |
+            tee "$RUNNER_TEMP/tampered.log"
+      - name: Each of the three was refused, for its own reason
+        if: ${{ !cancelled() }}
+        run: |
+          version="$(jq -r .version src-tauri/tauri.conf.json)"
+          status=0
+          # refused <step outcome> <log> <expected line prefix> <what>
+          refused() {
+            if [ "$1" != failure ]; then
+              echo "::error::release-smoke-macos.sh passed on $4"; status=1
+            elif ! grep -qF -- "$3" "$RUNNER_TEMP/$2"; then
+              echo "::error::release-smoke-macos.sh failed on $4, but not with: $3"; status=1
+            else
+              echo "ok   $4 refused: $(grep -F -- "$3" "$RUNNER_TEMP/$2" | head -1)"
+            fi
+          }
+          refused '${{ steps.wrong_version.outcome }}' wrong-version.log \
+            "FAIL CFBundleShortVersionString is '$version', expected '0.0.0'" "a wrong version"
+          refused '${{ steps.fake.outcome }}' fake.log "FAIL hdiutil attach" "an empty file named like the DMG"
+          refused '${{ steps.tampered.outcome }}' tampered.log "FAIL codesign --verify --deep --strict" \
+            "an app changed after signing"
+          exit "$status"
+
   # Runs on a tag push only (not on a manual run, even one started on a tag ref), after every smoke test. It needs no secret besides the job token:
-  # nothing is signed here (no Windows code-signing certificate, no updater signature).
+  # nothing is signed here (no Windows code-signing certificate, no Apple Developer ID, no
+  # updater signature; the DMG was signed ad hoc by build-macos).
+  # On a tag the macOS jobs always run (the changes job says true for every event but a pull
+  # request), and a job whose needs were skipped is skipped too: publish cannot run without a
+  # tested DMG. The DMG is still checked by name below, with a readable error.
   publish:
     name: Publish the GitHub Release
-    needs: [smoke, smoke-windows]
+    needs: [smoke, smoke-windows, smoke-macos]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -329,10 +557,24 @@ jobs:
         with:
           name: tablemax-windows
           path: packages
+      - uses: actions/download-artifact@v8
+        with:
+          name: tablemax-macos
+          path: packages
+      - name: The macOS DMG is there
+        run: |
+          version="$(bash scripts/release-check-version.sh "$GITHUB_REF_NAME")"
+          dmg="packages/TableMax_${version}_universal.dmg"
+          if [ ! -f "$dmg" ] || [ ! -s "$dmg" ]; then
+            echo "::error::$dmg is missing or empty: the macOS build (artifact tablemax-macos) did not reach publish; nothing is published"
+            ls -l packages
+            exit 1
+          fi
+          echo "ok   $dmg ($(stat -c %s "$dmg") bytes)"
       - name: Checksums
         run: |
-          # The .deb, the AppImage and the Windows installer, named for the tag's version, and
-          # nothing else in packages/.
+          # The .deb, the AppImage, the Windows installer and the macOS DMG, named for the
+          # tag's version, and nothing else in packages/.
           version="$(bash scripts/release-check-version.sh "$GITHUB_REF_NAME")"
           list="$(bash scripts/release-files.sh --version "$version" packages)"
           mapfile -t files <<<"$list"
@@ -351,7 +593,7 @@ jobs:
           # last release, features hidden in this build included.
           notes="$RUNNER_TEMP/release-notes.md"
           bash scripts/release-notes.sh body "$version" >"$notes"
-          # Checked again with SHA256SUMS in place: it must list the three packages and match
+          # Checked again with SHA256SUMS in place: it must list the four packages and match
           # them. A failure stops here, before anything is public.
           list="$(bash scripts/release-files.sh --version "$version" packages)"
           mapfile -t files <<<"$list"

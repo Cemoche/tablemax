@@ -1,0 +1,65 @@
+name: Frontend on Windows
+
+# vitest and tsc on Windows (spec distribution §3 A). It used to be a job of portability.yml,
+# whose pull_request paths are the Rust side's: a frontend-only pull request never ran it,
+# and a test that failed only on Windows reached main (#626). Its own workflow runs on the
+# pull requests that change the frontend without starting the Rust and macOS jobs (macOS
+# runners are the scarce ones).
+#  - on a pull request that touches the frontend, its build config or its dependencies;
+#  - on every push to main that Portability runs on (the same paths): a release checks
+#    both workflows on the commit it tags;
+#  - by hand (workflow_dispatch) on any branch.
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/frontend-windows.yml"
+      - ".gitattributes"
+      - "src/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "vite.config.ts"
+      - "vitest.config.ts"
+      - "tsconfig*.json"
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "src-tauri/**"
+      - "scripts/**"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "vite.config.ts"
+      - "vitest.config.ts"
+      - "tsconfig*.json"
+      - ".gitattributes"
+      - ".github/workflows/frontend-windows.yml"
+  workflow_dispatch:
+
+# One run per event and ref: a new push cancels the previous run of the same pull request.
+concurrency:
+  group: frontend-windows-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+permissions:
+  contents: read
+
+jobs:
+  frontend-windows:
+    name: Frontend on Windows (vitest, tsc)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          check-latest: true # jsdom needs Node >= 22.22; a cached older 22.x would fail
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test
+      - name: Type check (the TypeScript half of pnpm lint)
+        run: pnpm exec tsc --noEmit && pnpm exec tsc -p tsconfig.node.json --noEmit

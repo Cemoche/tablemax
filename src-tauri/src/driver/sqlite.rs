@@ -219,7 +219,6 @@ fn read_rows(
 ) -> AppResult<ResultSet> {
     let columns: Vec<ColumnMeta> = stmt
         .columns()
-        .iter()
         .map(|c| ColumnMeta {
             name: c.name().to_string(),
             type_name: c.decl_type().unwrap_or("").to_string(),
@@ -1365,7 +1364,6 @@ mod stream {
         }
         let columns: Vec<ColumnMeta> = prepared
             .columns()
-            .iter()
             .map(|c| ColumnMeta {
                 name: c.name().to_string(),
                 type_name: c.decl_type().unwrap_or("").to_string(),

@@ -222,7 +222,7 @@ test("tls_from_scheme_fragment_and_sslmode", () => {
   // An sslmode that is not one: a warning, the scheme decides.
   const odd = parseRedisUrl("rediss://h.example?sslmode=strict");
   expect(odd.patch.ssl?.mode).toBe("verifyFull");
-  expect(odd.warnings).toEqual([strings.url.invalidSslMode("strict")]);
+  expect(odd.warnings).toEqual([strings.url.invalidSslMode]);
 });
 
 test("conflicting_tls_is_refused", () => {
@@ -261,7 +261,7 @@ test("unknown_params_warned", () => {
   expect(leaky.password).toBeNull();
   expect(leaky.patch.database).toBeNull();
   expect(JSON.stringify(leaky)).not.toContain("s3cret");
-  expect(leaky.warnings).toEqual([strings.url.unknownParam("password"), strings.url.unknownParam("db")]);
+  expect(leaky.warnings).toEqual([strings.url.secretParamDropped("password"), strings.url.unknownParam("db")]);
 });
 
 test("ssh= and ssh-auth= as the other connection URLs", () => {
@@ -284,7 +284,7 @@ test("ssh= and ssh-auth= as the other connection URLs", () => {
   expect(withPassword.warnings).toEqual([strings.url.sshPasswordIgnored]);
   expect(JSON.stringify(withPassword)).not.toContain("tunnel-pass");
   expect(parseRedisUrl("redis://localhost?ssh-auth=key").warnings).toEqual([strings.url.sshAuthWithoutSsh]);
-  expect(parseRedisUrl("redis://localhost?ssh=b&ssh-auth=cert").warnings).toEqual([strings.url.invalidSshAuth("cert")]);
+  expect(parseRedisUrl("redis://localhost?ssh=b&ssh-auth=cert").warnings).toEqual([strings.url.invalidSshAuth]);
   expect(refusal("redis://h?ssh=")).toBe(strings.url.invalid);
 });
 

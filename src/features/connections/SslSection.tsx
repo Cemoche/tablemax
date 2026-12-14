@@ -1,3 +1,4 @@
+import type { Ref } from "react";
 import { sslModesFor, tlsRisk } from "../../lib/ssl";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
@@ -13,6 +14,8 @@ interface Props {
   overSsh: boolean;
   ssl: SslConfig;
   onChange: (ssl: SslConfig) => void;
+  /** The CA… button ("Provide the CA certificate" focuses it, #588). */
+  caRef?: Ref<HTMLButtonElement>;
 }
 
 type FileKey = "caFile" | "certFile" | "keyFile";
@@ -24,10 +27,21 @@ const FILES: { key: FileKey; purpose: FilePurpose; label: string; short: string;
 ];
 
 /** CA… / Cert… / Key… on the SSL mode line: each opens the native picker for its file. */
-function BrowseButton({ file, ssl, onChange }: { file: (typeof FILES)[number]; ssl: SslConfig; onChange: (ssl: SslConfig) => void }) {
+function BrowseButton({
+  file,
+  ssl,
+  onChange,
+  buttonRef,
+}: {
+  file: (typeof FILES)[number];
+  ssl: SslConfig;
+  onChange: (ssl: SslConfig) => void;
+  buttonRef?: Ref<HTMLButtonElement>;
+}) {
   const { browse, error } = useFilePick(file.purpose, (path) => onChange({ ...ssl, [file.key]: path }));
   return (
     <button
+      ref={buttonRef}
       type="button"
       className={`${buttonBaseClass} px-2 ${ssl[file.key] !== null ? "font-medium" : ""} ${error ? "text-danger-text" : "text-text"}`}
       aria-label={strings.ssl.browseFor(file.label)}
@@ -45,7 +59,7 @@ function BrowseButton({ file, ssl, onChange }: { file: (typeof FILES)[number]; s
  * Clear; the cleartext / unverified warning under them. ClickHouse's clear-text warning also
  * says that its password travels in a request header (spec K23).
  */
-export function SslSection({ kind, host, overSsh, ssl, onChange }: Props) {
+export function SslSection({ kind, host, overSsh, ssl, onChange, caRef }: Props) {
   const risk = tlsRisk(host, overSsh, ssl.mode);
   const mongo = kind === "mongoDb";
   // MongoDB (spec mongodb §5) and SQL Server (spec sqlserver §3) have no client certificate: CA… only.
@@ -72,7 +86,13 @@ export function SslSection({ kind, host, overSsh, ssl, onChange }: Props) {
             ))}
           </select>
           {files.map((f) => (
-            <BrowseButton key={f.key} file={f} ssl={ssl} onChange={onChange} />
+            <BrowseButton
+              key={f.key}
+              file={f}
+              ssl={ssl}
+              onChange={onChange}
+              buttonRef={f.key === "caFile" ? caRef : undefined}
+            />
           ))}
         </div>
       </div>

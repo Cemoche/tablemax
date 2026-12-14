@@ -34,11 +34,34 @@ pub const FLUSH_EVENT: &str = "session-flush-requested";
 /// How long the frontend has to confirm (or hold) before the window closes anyway.
 pub const CLOSE_FALLBACK: Duration = Duration::from_secs(2);
 
-/// Payload of [`FLUSH_EVENT`]. `quitting`: the whole app is quitting, not only this window.
+/// Payload of [`FLUSH_EVENT`] (mirrored by `FlushRequest` in `src/lib/windowClose.ts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FlushPayload {
+    /// The whole app is quitting, not only this window.
     pub quitting: bool,
+    /// The quit is the system's: a log out, restart or shut down (macOS, `terminate.rs`).
+    /// If the page asks its user, that log out is cancelled and does not resume by itself,
+    /// so the question says so (#585). Always false on other systems.
+    pub system_request: bool,
+}
+
+impl FlushPayload {
+    /// A window closes, the app goes on.
+    pub const CLOSE: Self = Self {
+        quitting: false,
+        system_request: false,
+    };
+    /// The app quits: ⌘Q, the Dock's Quit, an Apple event.
+    pub const QUIT: Self = Self {
+        quitting: true,
+        system_request: false,
+    };
+    /// The app quits for a log out, restart or shut down.
+    pub const SYSTEM_QUIT: Self = Self {
+        quitting: true,
+        system_request: true,
+    };
 }
 
 /// The stderr line written when the fallback, not the page, closed the window `label`.
@@ -241,9 +264,9 @@ pub trait CloseTarget: Clone + Send + 'static {
     /// The window's label, as Tauri knows it: the key of its gate. Everything below acts on
     /// the gate of the target it is given, so no window acts on another.
     fn label(&self) -> &str;
-    /// Sends [`FLUSH_EVENT`] to this window's page, and to no other window. `quitting`: the
-    /// whole app is quitting, not only this window (the page words its question for it).
-    fn request_flush(&self, quitting: bool);
+    /// Sends [`FLUSH_EVENT`] to this window's page, and to no other window. `payload` says
+    /// whether the whole app is quitting, and for whom (the page words its question for it).
+    fn request_flush(&self, payload: FlushPayload);
     /// Closes the window for real (its close request comes back, now allowed).
     fn close(&self);
     /// Puts the window in front of its user: unminimised, shown, focused (and the app shown,
@@ -263,7 +286,7 @@ pub trait CloseTarget: Clone + Send + 'static {
 /// A close request of a window. True when it must be prevented; a new round asks that
 /// window's page to flush and arms that round's fallback.
 pub fn on_close_requested<T: CloseTarget>(target: &T) -> bool {
-    request_close(target, false)
+    request_close(target, FlushPayload::CLOSE)
 }
 
 /// The app is quitting ([`exit_requested`]) and `target` is one of its open windows: the
@@ -273,15 +296,15 @@ pub fn on_close_requested<T: CloseTarget>(target: &T) -> bool {
 /// waits for the page's first answer starts no round (the page was asked a moment ago): if
 /// the page then asks its user, it asks about a close, not a quit.
 pub fn on_quit_requested<T: CloseTarget>(target: &T) -> bool {
-    request_close(target, true)
+    request_close(target, FlushPayload::QUIT)
 }
 
-fn request_close<T: CloseTarget>(target: &T, quitting: bool) -> bool {
+fn request_close<T: CloseTarget>(target: &T, payload: FlushPayload) -> bool {
     match target.gate().on_close_requested(target.label()) {
         CloseDecision::Allow => false,
         CloseDecision::Defer { arm } => {
             if let Some(round) = arm {
-                target.request_flush(quitting);
+                target.request_flush(payload);
                 let t = target.clone();
                 target.after_fallback(Box::new(move || fallback_close(&t, round)));
             }
@@ -373,17 +396,17 @@ pub fn on_exit_requested(code: Option<i32>, windows_open: usize) -> ExitDecision
 pub fn exit_requested<T: CloseTarget>(code: Option<i32>, windows: &[T]) -> bool {
     match on_exit_requested(code, windows.len()) {
         ExitDecision::Allow => false,
-        ExitDecision::CloseWindowFirst => quit_windows(windows),
+        ExitDecision::CloseWindowFirst => quit_windows(windows, FlushPayload::QUIT),
     }
 }
 
-/// Hands every window to its gate for a quit ([`on_quit_requested`]): true while at least
-/// one close is held.
-fn quit_windows<T: CloseTarget>(windows: &[T]) -> bool {
+/// Hands every window to its gate for a quit ([`on_quit_requested`], its page told
+/// `payload`): true while at least one close is held.
+fn quit_windows<T: CloseTarget>(windows: &[T], payload: FlushPayload) -> bool {
     let mut held = false;
     for window in windows {
         // Every window is asked, also after one already holds the exit.
-        held |= on_quit_requested(window);
+        held |= request_close(window, payload);
     }
     held
 }
@@ -416,7 +439,8 @@ pub const TERMINATE_DEADLINE: Duration = Duration::from_secs(5);
 
 /// The system asks the app to terminate, with its open windows: the same handshake as a Quit
 /// ([`exit_requested`]), every window handed to its gate with its page told that the app
-/// quits. With nothing to wait for (no window, or every close already let through):
+/// quits, and whether for a log out, restart or shut down (`system_request`: the page's
+/// question then says that it stopped it, [`FlushPayload::system_request`]). With nothing to wait for (no window, or every close already let through):
 /// [`TerminateReply::Now`]. Otherwise [`TerminateReply::Later`], and `answer` is called once:
 /// true once the last window is gone ([`exit_through_pending_terminate`]), false as soon as a
 /// page asks its user ([`hold_close`]) or at the deadline ([`terminate_deadline`]). A request
@@ -424,13 +448,19 @@ pub const TERMINATE_DEADLINE: Duration = Duration::from_secs(5);
 pub fn terminate_requested<T: CloseTarget>(
     gate: &CloseGate,
     windows: &[T],
+    system_request: bool,
     answer: TerminateAnswer,
 ) -> TerminateReply {
     // Recorded before any page is asked: whatever a page answers finds the request.
     let Some(id) = gate.begin_terminate(answer) else {
         return TerminateReply::Cancel;
     };
-    if quit_windows(windows) {
+    let payload = if system_request {
+        FlushPayload::SYSTEM_QUIT
+    } else {
+        FlushPayload::QUIT
+    };
+    if quit_windows(windows, payload) {
         TerminateReply::Later(id)
     } else {
         // Nothing to wait for: answered by the reply itself.
@@ -483,13 +513,13 @@ impl<R: tauri::Runtime> CloseTarget for tauri::Window<R> {
     fn label(&self) -> &str {
         tauri::Window::label(self)
     }
-    fn request_flush(&self, quitting: bool) {
+    fn request_flush(&self, payload: FlushPayload) {
         use tauri::{Emitter, EventTarget};
         // To the page of this window only (`emit` reaches the listeners of every window).
         let _ = self.emit_to(
             EventTarget::webview_window(tauri::Window::label(self)),
             FLUSH_EVENT,
-            FlushPayload { quitting },
+            payload,
         );
     }
     fn close(&self) {
@@ -648,8 +678,8 @@ mod tests {
         notices: Arc<AtomicUsize>,
         /// The fallback notice panics, as `eprintln!` does on a closed stderr.
         notice_panics: bool,
-        /// What each flush request said: true when the app was quitting.
-        quitting: Arc<Mutex<Vec<bool>>>,
+        /// What each flush request said.
+        payloads: Arc<Mutex<Vec<FlushPayload>>>,
         /// How many times the window was brought to the front.
         fronts: Arc<AtomicUsize>,
     }
@@ -667,9 +697,9 @@ mod tests {
         fn label(&self) -> &str {
             self.label
         }
-        fn request_flush(&self, quitting: bool) {
+        fn request_flush(&self, payload: FlushPayload) {
             self.flushes.fetch_add(1, Ordering::SeqCst);
-            self.quitting.lock().unwrap().push(quitting);
+            self.payloads.lock().unwrap().push(payload);
         }
         fn close(&self) {
             self.closes.fetch_add(1, Ordering::SeqCst);
@@ -698,7 +728,7 @@ mod tests {
                 fallbacks: Arc::default(),
                 notices: Arc::default(),
                 notice_panics: false,
-                quitting: Arc::default(),
+                payloads: Arc::default(),
                 fronts: Arc::default(),
             }
         }
@@ -715,7 +745,12 @@ mod tests {
         }
         /// What each flush request of this window said, in order (true: the app quits).
         fn said_quitting(&self) -> Vec<bool> {
-            self.quitting.lock().unwrap().clone()
+            self.payloads.lock().unwrap().iter().map(|p| p.quitting).collect()
+        }
+        /// What each flush request of this window said, in order (true: a log out, restart
+        /// or shut down of the system).
+        fn said_system(&self) -> Vec<bool> {
+            self.payloads.lock().unwrap().iter().map(|p| p.system_request).collect()
         }
         /// How many times this window was brought to the front.
         fn fronted(&self) -> usize {
@@ -927,13 +962,18 @@ mod tests {
 
     #[test]
     fn flush_payload_is_camel_case_json() {
+        // The shape `flushRequestFrom` (src/lib/windowClose.ts) reads.
         assert_eq!(
-            serde_json::to_value(FlushPayload { quitting: false }).unwrap(),
-            serde_json::json!({ "quitting": false })
+            serde_json::to_value(FlushPayload::CLOSE).unwrap(),
+            serde_json::json!({ "quitting": false, "systemRequest": false })
         );
         assert_eq!(
-            serde_json::to_value(FlushPayload { quitting: true }).unwrap(),
-            serde_json::json!({ "quitting": true })
+            serde_json::to_value(FlushPayload::QUIT).unwrap(),
+            serde_json::json!({ "quitting": true, "systemRequest": false })
+        );
+        assert_eq!(
+            serde_json::to_value(FlushPayload::SYSTEM_QUIT).unwrap(),
+            serde_json::json!({ "quitting": true, "systemRequest": true })
         );
     }
 
@@ -1209,10 +1249,12 @@ mod tests {
         assert!(main.said_quitting().is_empty() && other.said_quitting().is_empty());
         assert!(exit_requested(Some(0), &[main.clone(), other.clone()]));
         assert_eq!((main.said_quitting(), other.said_quitting()), (vec![true], vec![true]));
-        // The real window sends the flag it is given, in the event's payload.
+        // Neither is the system's log out.
+        assert!(w.said_system().iter().chain(&main.said_system()).all(|s| !s));
+        // The real window sends the payload it is given, as the event's payload.
         let body = real_window_method("request_flush");
-        assert!(body.contains("fn request_flush(&self, quitting: bool)"), "{body}");
-        assert!(body.contains("FlushPayload { quitting },"), "{body}");
+        assert!(body.contains("fn request_flush(&self, payload: FlushPayload)"), "{body}");
+        assert!(body.contains("FLUSH_EVENT,\n            payload,\n"), "{body}");
     }
 
     #[test]
@@ -1356,7 +1398,7 @@ mod tests {
             }
         }
         fn system_terminate(&mut self) -> TerminateReply {
-            let reply = terminate_requested(&self.gate, &self.windows, self.answer());
+            let reply = terminate_requested(&self.gate, &self.windows, false, self.answer());
             if reply == TerminateReply::Now && self.ended.is_none() {
                 self.ended = Some(Ended::BySystem);
             }
@@ -1590,7 +1632,7 @@ mod tests {
         };
         let w = FakeWindow::labelled(MAIN, gate.clone());
         assert!(matches!(
-            terminate_requested(&gate, std::slice::from_ref(&w), answer),
+            terminate_requested(&gate, std::slice::from_ref(&w), false, answer),
             TerminateReply::Later(_)
         ));
         assert!(!exit_through_pending_terminate(&gate, Some(tauri::RESTART_EXIT_CODE)));
@@ -1600,6 +1642,34 @@ mod tests {
         assert_eq!(*answers.lock().unwrap(), [true]);
         // Without a waiting termination, nothing is answered and Tauri's exit goes on.
         assert!(!exit_through_pending_terminate(&CloseGate::default(), None));
+    }
+
+    #[test]
+    fn a_system_termination_tells_every_page_it_is_the_systems() {
+        // A log out, restart or shut down (#585): every window's page is told, so its
+        // question can say that the log out was stopped; a Dock Quit tells none.
+        let gate = Arc::new(CloseGate::default());
+        let main = FakeWindow::labelled(MAIN, gate.clone());
+        let other = main.sibling(OTHER);
+        let both = [main.clone(), other.clone()];
+        assert!(matches!(
+            terminate_requested(&gate, &both, true, Box::new(|_| {})),
+            TerminateReply::Later(_)
+        ));
+        assert_eq!((main.said_quitting(), other.said_quitting()), (vec![true], vec![true]));
+        assert_eq!((main.said_system(), other.said_system()), (vec![true], vec![true]));
+        // The page asks its user: the system is answered "cancel" as for any termination.
+        assert!(hold_close(&main));
+        assert!(!gate.terminate_pending());
+        assert!(cancel_close(&main));
+        // The main window's close button afterwards: a plain close again.
+        assert!(on_close_requested(&main));
+        assert_eq!(main.said_system(), [true, false]);
+        // A Dock Quit (no quit reason) is not the system's.
+        let gate = Arc::new(CloseGate::default());
+        let w = FakeWindow::labelled(MAIN, gate.clone());
+        terminate_requested(&gate, std::slice::from_ref(&w), false, Box::new(|_| {}));
+        assert_eq!((w.said_quitting(), w.said_system()), (vec![true], vec![false]));
     }
 
     #[test]
@@ -1613,7 +1683,7 @@ mod tests {
         assert!(!terminate_deadline(&gate, 1, &no_windows()));
         let w = FakeWindow::labelled(MAIN, gate.clone());
         let TerminateReply::Later(id) =
-            terminate_requested(&gate, std::slice::from_ref(&w), Box::new(|_| {}))
+            terminate_requested(&gate, std::slice::from_ref(&w), false, Box::new(|_| {}))
         else {
             panic!("a window is open: the termination waits");
         };

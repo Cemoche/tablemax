@@ -97,7 +97,8 @@ async fn serve(mut sock: TcpStream, script: Vec<Step>) -> Received {
     got
 }
 
-fn frame(seq: u8, payload: &[u8]) -> Vec<u8> {
+/// `payload` as one packet with sequence id `seq`.
+pub fn frame(seq: u8, payload: &[u8]) -> Vec<u8> {
     let len = u32::try_from(payload.len()).unwrap().to_le_bytes();
     let mut out = vec![len[0], len[1], len[2], seq];
     out.extend_from_slice(payload);
@@ -125,9 +126,17 @@ async fn read_packet(sock: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
 const CAPABILITIES: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x200 | 0x2000 | 0x8000 // lower half
     | 0x1_0000 | 0x2_0000 | 0x8_0000 | 0x20_0000 | 0x100_0000;
 
+/// The capability flag of a server that offers TLS (`CLIENT_SSL`).
+pub const CLIENT_SSL: u32 = 0x800;
+
 /// The initial handshake (v10) of a MySQL 8.0 server asking for mysql_native_password.
 fn greeting() -> Vec<u8> {
-    let caps = CAPABILITIES.to_le_bytes();
+    greeting_with(0)
+}
+
+/// [`greeting`] with `extra` capability flags ([`CLIENT_SSL`]: the server offers TLS).
+pub fn greeting_with(extra: u32) -> Vec<u8> {
+    let caps = (CAPABILITIES | extra).to_le_bytes();
     let mut p = vec![10u8];
     p.extend_from_slice(b"8.0.40-fake\0");
     p.extend_from_slice(&7u32.to_le_bytes());

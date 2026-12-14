@@ -57,7 +57,12 @@ cat <<EOF
 - **Other distributions**: download the \`.AppImage\`, \`chmod +x\` it and run it (needs FUSE: \`fusermount3\` or \`fusermount\`; otherwise \`APPIMAGE_EXTRACT_AND_RUN=1\`).
 - Check the download: \`sha256sum -c SHA256SUMS --ignore-missing\`.
 
-macOS: not available yet (#20).
+**macOS** 13.3 or later, Apple Silicon and Intel (one universal app), **experimental**: download \`TableMax_${version}_universal.dmg\`, open it and drag TableMax to Applications **first**, then start it from Applications.
+
+- The app is **signed ad hoc and not notarised**: TableMax has no Apple Developer ID, so macOS cannot check who made it and refuses the first launch with a message that Apple could not check it for malware. Check the download first (last line), close that message (never **Move to Trash**), then:
+  - **macOS 13 and 14**: in Finder ▸ Applications, Control-click TableMax ▸ **Open**, then **Open**; or System Settings ▸ Privacy & Security ▸ **Open Anyway**.
+  - **macOS 15 and later**: only System Settings ▸ Privacy & Security ▸ **Open Anyway**, after one refused launch; enter your login password, then choose **Open**. A Mac managed by an organisation may hide this button.
+- Check the download: in Terminal, in the folder of the DMG and \`SHA256SUMS\`, \`shasum -a 256 -c SHA256SUMS --ignore-missing\` (macOS has no \`sha256sum\`).
 
 EOF
 cat -- "$file"

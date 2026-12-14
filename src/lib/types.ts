@@ -37,7 +37,14 @@ export type ErrorKind =
    * Safe mode: nothing of the batch ran; message = the indices of the statements to
    * confirm, comma-separated ("1", "0,2"). Re-run it with `confirmed`.
    */
-  | "confirmationRequired";
+  | "confirmationRequired"
+  /**
+   * The server's TLS certificate failed verification; message = a fixed text per cause
+   * (`CERT_*` in src-tauri/src/driver/tls.rs), never a host name (#588).
+   */
+  | "certificateUntrusted"
+  /** The SSL mode asks for TLS and the server offers none; message = a fixed text (#588). */
+  | "tlsUnavailable";
 
 export interface AppError {
   kind: ErrorKind;
@@ -169,6 +176,93 @@ export interface DocumentPage {
 }
 
 /**
+ * One index of a collection (driver/mongo/info.rs IndexInfoDoc). Texts come from the
+ * server: show them as text, cut ones flagged by `cut`.
+ */
+export interface IndexInfoDoc {
+  name: string;
+  /** The key document on one line, keys in their order. */
+  keysEjson: string;
+  /** "regular", "text", "2dsphere", "2d", "hashed", "wildcard", another server word, or
+   * "compound (<kinds>)". */
+  kind: string;
+  unique: boolean;
+  sparse: boolean;
+  hidden: boolean;
+  /** TTL index: `expireAfterSeconds`. */
+  ttlSeconds: number | null;
+  partialFilterEjson: string | null;
+  collationEjson: string | null;
+  /** Bytes on disk; null without statistics (see `CollectionInfo.unavailable`). */
+  sizeBytes: number | null;
+  /** Accesses since `since`; null without usage statistics (never read it as 0). */
+  ops: number | null;
+  /** ISO 8601 (UTC). */
+  since: string | null;
+  /** The `_id_` index. */
+  idIndex: boolean;
+  /** A text of it (name, keys, filter, collation) was cut. */
+  cut: boolean;
+}
+
+/** Statistics of a collection (driver/mongo/info.rs CollStats); null: not given. */
+export interface CollStats {
+  count: number | null;
+  /** Bytes of uncompressed data. */
+  size: number | null;
+  avgObjSize: number | null;
+  /** Bytes on disk. */
+  storageSize: number | null;
+  nindexes: number | null;
+  totalIndexSize: number | null;
+  capped: boolean;
+}
+
+/** A part of `CollectionInfo` that can be missing (driver/mongo/info.rs InfoPart). */
+export type InfoPart = "options" | "indexes" | "stats" | "indexUsage";
+
+/** Why a part is missing: refused to this account, or failed / not on this server. */
+export interface Unavailable {
+  part: InfoPart;
+  refused: boolean;
+  /** The server's reason, short. */
+  message: string;
+}
+
+/** The structure of a collection or view (driver/mongo/info.rs CollectionInfo). */
+export interface CollectionInfo {
+  kind: ObjectKind;
+  /** null for a view, or when missing (`unavailable`). */
+  stats: CollStats | null;
+  /** In the server's order; empty for a view. */
+  indexes: IndexInfoDoc[];
+  /** The server listed more than 64 indexes: the rest are not here. */
+  indexesCapped: boolean;
+  /** Indented JSON; null without a validator. */
+  validatorEjson: string | null;
+  validatorCut: boolean;
+  validationLevel: string | null;
+  validationAction: string | null;
+  /** The other options, indented JSON; "{}" without any, "" when the options are missing. */
+  optionsEjson: string;
+  optionsCut: boolean;
+  /** A view: what it reads. */
+  viewOn: string | null;
+  /** A view: its pipeline, indented JSON. */
+  pipelineEjson: string | null;
+  pipelineCut: boolean;
+  unavailable: Unavailable[];
+}
+
+/** Statistics of a database (driver/mongo/info.rs DbStats); null: not given. */
+export interface DbStats {
+  collections: number | null;
+  dataSize: number | null;
+  storageSize: number | null;
+  indexes: number | null;
+}
+
+/**
  * A recent or favorite query of a collection (mongo_queries.rs SavedMongoQuery), kept in
  * the local app.db per connection + database + collection.
  */
@@ -201,6 +295,22 @@ export interface AppFlags {
  * `color` stores a swatch id "swatch-1".."swatch-6" (see SWATCHES), which maps to the
  * CSS variable `--swatch-N` in styles/tokens.css. `id` is "" for a not-yet-saved connection.
  */
+/**
+ * The one-time notice of the start-up repair of saved connections that held a password in a
+ * saved field (#483, `store::RepairNotice`): connection names only, never a value.
+ */
+export interface RepairNotice {
+  /** A password stored in clear in their settings was moved to the keyring or removed. */
+  repaired: string[];
+  /** Their settings may hold part of a password: to check by hand. */
+  check: string[];
+  /**
+   * Host, user and database rebuilt from an earlier cut-short import (also in `repaired`):
+   * not opened until saved again from their form.
+   */
+  rebuilt: { name: string; host: string }[];
+}
+
 export interface ConnectionConfig {
   id: string;
   name: string;
@@ -510,7 +620,11 @@ export type DdlNote =
   /** MySQL / MariaDB without a strict sql_mode: a type change may truncate values silently. */
   | { kind: "notStrictSqlMode" }
   /** Indexes the commit drops along with a dropped column. */
-  | { kind: "indexesAffected"; names: string[] };
+  | { kind: "indexesAffected"; names: string[] }
+  /** Foreign keys and CHECK constraints the commit drops along with a dropped column (PostgreSQL). */
+  | { kind: "constraintsAffected"; names: string[] }
+  /** A serial column changes type; the sequence it owns keeps its own type (PostgreSQL). */
+  | { kind: "sequenceTypeKept"; column: string; sequence: string; typeName: string };
 
 /** The exact SQL a structure commit runs (never executed by the preview). */
 export interface StructurePreview {

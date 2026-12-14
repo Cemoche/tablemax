@@ -2,7 +2,7 @@ import { autocompletion, closeCompletion, startCompletion } from "@codemirror/au
 import { json } from "@codemirror/lang-json";
 import { Prec } from "@codemirror/state";
 import { EditorView, keymap, placeholder } from "@codemirror/view";
-import CodeMirror from "@uiw/react-codemirror";
+import CodeMirror, { ExternalChange } from "@uiw/react-codemirror";
 import { ChevronDown, ChevronRight, CircleStop, Play, RotateCcw } from "lucide-react";
 import { type FormEvent, type ReactNode, useEffect, useId, useLayoutEffect, useMemo, useRef } from "react";
 import { useEffectiveShortcuts } from "../../lib/keymap";
@@ -116,6 +116,20 @@ function JsonInput({ field, labelId, errorId, value, onChange, onRun, completion
   const completionRef = useRef(completion);
   completionRef.current = completion;
   const viewRef = useRef<EditorView | null>(null);
+  // A text set from outside (Filter by this value, a recall, a header sort, Reset) shows at
+  // once. The CodeMirror wrapper parks a new `value` while the user typed in the last 200
+  // ticks of a 1 ms interval (seconds on Windows), then writes it without `onChange`: the bar
+  // lagged behind the draft, and a key pressed meanwhile left them apart (#626). So any
+  // value this input did not emit itself is written here, before the wrapper's own effect
+  // looks; its own echoes still go through the wrapper untouched.
+  const emitted = useRef(value);
+  useLayoutEffect(() => {
+    const view = viewRef.current;
+    if (view && value !== emitted.current && value !== view.state.doc.toString()) {
+      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: value }, annotations: ExternalChange.of(true) });
+    }
+    emitted.current = value;
+  }, [value]);
   const keys = { run: useEffectiveShortcuts("editor.run"), complete: useEffectiveShortcuts("editor.complete") };
   const keysRef = useRef(keys);
   keysRef.current = keys;
@@ -211,7 +225,10 @@ function JsonInput({ field, labelId, errorId, value, onChange, onRun, completion
         searchKeymap: false,
         lintKeymap: false,
       }}
-      onChange={onChange}
+      onChange={(text) => {
+        emitted.current = text;
+        onChange(text);
+      }}
       onCreateEditor={(view) => {
         viewRef.current = view;
         onViewRef.current?.(view);

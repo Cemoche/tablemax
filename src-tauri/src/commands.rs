@@ -10,12 +10,14 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::boards::{Board, BoardSaveOutcome, BoardSummary};
+use crate::driver::accounts::{AccountDetail, AccountList, AccountRef};
 use crate::driver::catalog::{Catalog, DbRoutine};
 use crate::driver::ddl::{AlterOp, StructureOutcome, StructurePreview};
 use crate::driver::dml::{ApplyOutcome, RowChange, RowKey};
 use crate::driver::graph::SchemaGraph;
 use crate::driver::meta::TableInfo;
 use crate::driver::mongo::bson_value::DocFormat;
+use crate::driver::mongo::info::{CollectionInfo, DbStats};
 use crate::driver::mongo::query::{DocumentPage, DocumentQuery};
 use crate::driver::processes::{KillAction, KillOutcome, KillStatement, KillTarget, ProcessList};
 use crate::driver::query::{Filter, FilterCombine, TablePage, WherePreview};
@@ -38,6 +40,14 @@ pub async fn connections_list(
     state: State<'_, SessionManager>,
 ) -> AppResult<Vec<ConnectionConfig>> {
     state.list_connections().await
+}
+
+/// The one-time notice of the start-up repair of saved connections holding a password (#483).
+#[tauri::command]
+pub async fn connections_repair_notice(
+    state: State<'_, SessionManager>,
+) -> AppResult<crate::store::RepairNotice> {
+    state.repair_notice().await
 }
 
 #[tauri::command]
@@ -426,6 +436,29 @@ pub async fn document_get(
     state
         .document_get(&workspace_id, &object, &id, format)
         .await
+}
+
+/// The structure of a collection or view: indexes with their size and usage, validation
+/// rules, options or view definition, statistics. Reads only; a part the account may not
+/// read is listed in `unavailable`. Stopped by `documents_cancel` of `object`.
+#[tauri::command]
+pub async fn collection_info(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    object: ObjectRef,
+) -> AppResult<CollectionInfo> {
+    state.collection_info(&workspace_id, &object).await
+}
+
+/// The statistics of a database; `null` when the account may not read them. Stopped by
+/// `documents_cancel` of `{schema: database, name: ""}`.
+#[tauri::command]
+pub async fn database_stats(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    database: String,
+) -> AppResult<Option<DbStats>> {
+    state.database_stats(&workspace_id, &database).await
 }
 
 /// Cancels the document reads in flight on `object` (they reject with `cancelled`); a
@@ -1850,6 +1883,39 @@ pub async fn databases_list(
     workspace_id: String,
 ) -> AppResult<Vec<String>> {
     state.databases_list(&workspace_id).await
+}
+
+// ---- Users and privileges (read only) ----
+
+/// The server's accounts and roles, read on the workspace's browse connection. `Invalid`
+/// on an engine without them (SQLite, documents, keys…), before the connection is used.
+#[tauri::command]
+pub async fn users_list(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+) -> AppResult<AccountList> {
+    state.users_list(&workspace_id).await
+}
+
+/// Attributes, role memberships and privileges of `account` (`NotFound` when the server
+/// does not show it). The account is only ever a bound parameter.
+#[tauri::command]
+pub async fn user_detail(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    account: AccountRef,
+) -> AppResult<AccountDetail> {
+    state.user_detail(&workspace_id, &account).await
+}
+
+/// Stops the workspace's `users_list` / `user_detail` in flight (`Cancelled`); nothing else
+/// on the browse connection is interrupted. `Ok` when none runs.
+#[tauri::command]
+pub async fn users_cancel(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+) -> AppResult<()> {
+    state.users_cancel(&workspace_id).await
 }
 
 /// PostgreSQL only: reconnects the workspace's browse connection to `database`; new SQL
