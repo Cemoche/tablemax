@@ -63,7 +63,7 @@ pub const MAX_NULL_TEXT_CHARS: usize = 64;
 /// Longest error message an export reports: a database error may quote a value.
 const MAX_MESSAGE_CHARS: usize = 1000;
 /// How often a job waiting on its stream or on its file looks at its cancel flag.
-const CANCEL_POLL: Duration = CANCEL_RESEND_INTERVAL;
+pub(super) const CANCEL_POLL: Duration = CANCEL_RESEND_INTERVAL;
 /// What a failed job whose task panicked or was dropped reports.
 pub const STOPPED_UNEXPECTEDLY: &str = "the export stopped unexpectedly";
 /// SQL with DROP TABLE or CREATE TABLE of a view: replayed, its INSERTs would write into the
@@ -170,7 +170,7 @@ pub enum ExportFormat {
 
 /// The shared grid types a request holds, read with unknown fields refused (they accept
 /// them elsewhere, for older frontends).
-mod strict {
+pub(super) mod strict {
     use serde::{Deserialize, Deserializer};
 
     use crate::driver::query::{Filter, FilterCombine, FilterOp};
@@ -262,7 +262,7 @@ fn invalid(message: impl Into<String>) -> AppError {
     AppError::new(ErrorKind::Invalid, message)
 }
 
-fn cancelled() -> AppError {
+pub(super) fn cancelled() -> AppError {
     AppError::new(ErrorKind::Cancelled, "export cancelled")
 }
 
@@ -719,18 +719,27 @@ fn launch(
 /// ([`STOPPED_UNEXPECTEDLY`]) when dropped without it (the task panicked, or was dropped
 /// at exit), so the frontend never shows a job running forever. Either way the job leaves
 /// the registry first.
-struct FinalEvent {
+pub(super) struct FinalEvent {
     job: Option<JobGuard>,
     sink: Option<EventSink>,
     rows: Arc<AtomicU64>,
 }
 
 impl FinalEvent {
-    fn job(&self) -> &Job {
+    /// Holds `job` until [`Self::send`]; `rows` is what a failure reports.
+    pub(super) fn new(job: JobGuard, sink: EventSink, rows: Arc<AtomicU64>) -> Self {
+        Self {
+            job: Some(job),
+            sink: Some(sink),
+            rows,
+        }
+    }
+
+    pub(super) fn job(&self) -> &Job {
         self.job.as_ref().map(|guard| &***guard).expect("held until sent")
     }
 
-    fn send(mut self, event: TransferEvent) {
+    pub(super) fn send(mut self, event: TransferEvent) {
         self.job.take();
         if let Some(sink) = self.sink.take() {
             sink(event);
@@ -770,7 +779,7 @@ fn bounded(mut e: AppError) -> AppError {
     e
 }
 
-fn failed(rows: u64, error: AppError) -> TransferEvent {
+pub(super) fn failed(rows: u64, error: AppError) -> TransferEvent {
     TransferEvent::Failed {
         rows,
         line: None,
@@ -821,7 +830,7 @@ async fn run_job(
 
 /// Removes the part file. Bounded: a writer thread stuck on a hung disk removes it on its
 /// own once the disk answers (and app exit removes it too).
-async fn abandon(file: FileSink) {
+pub(super) async fn abandon(file: FileSink) {
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, file.abort()).await;
 }
 
@@ -1095,7 +1104,7 @@ fn row_error(e: AppError, row: u64, column: Option<&str>) -> AppError {
 
 /// Writes `chunk`, unless the job is cancelled meanwhile (a full disk queue or a slow
 /// disk must not hold a cancel).
-async fn write_unless_cancelled(job: &Job, file: &FileSink, chunk: Vec<u8>) -> AppResult<()> {
+pub(super) async fn write_unless_cancelled(job: &Job, file: &FileSink, chunk: Vec<u8>) -> AppResult<()> {
     let write = file.write(chunk);
     let mut write = std::pin::pin!(write);
     loop {

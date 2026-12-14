@@ -1413,6 +1413,50 @@ export const strings = {
     indexes: {
       add: "+ Index",
       addHint: "Add an index",
+      actionsHeader: "Actions",
+      drop: "Drop",
+      restore: "Restore",
+      remove: "Remove",
+      dropLabel: (name: string) => `Drop index ${name}`,
+      restoreLabel: (name: string) => `Restore index ${name}`,
+      removeLabel: (n: number) => `Remove new index ${n.toLocaleString("en-US")}`,
+      menuLabel: "Index actions",
+      dropItem: "Drop index",
+      restoreItem: "Restore index",
+      removeItem: "Remove new index",
+      /** The badges that say a row is pending, besides its colour. */
+      badgeNew: "New",
+      badgeDropped: "Dropped",
+      /** `n`: the position of the new index among the new ones, 1-based. */
+      nameField: (n: number) => `Name of new index ${n.toLocaleString("en-US")}`,
+      columnsField: (n: number) => `Columns of new index ${n.toLocaleString("en-US")}`,
+      uniqueField: (n: number) => `Unique, new index ${n.toLocaleString("en-US")}`,
+      namePlaceholder: "Index name",
+      columnsPlaceholder: "column, other_column",
+      /** What the Columns field accepts: a name with a comma or a quote is written in quotes. */
+      columnsSyntax:
+        'Columns: separated by commas. A name with a comma, a double quote, or spaces at its ends goes in double quotes, with a double quote inside written twice: "a,b", "say ""hi""".',
+      /** Reasons an index cannot be dropped (shown as the tooltip of its off button). */
+      primaryKeyCannotBeDropped: "The primary key cannot be dropped here",
+      constraintCannotBeDropped: "This index belongs to a UNIQUE or PRIMARY KEY constraint of the table and cannot be dropped alone",
+      loading: "Reading the indexes again; wait for it to end",
+      locked: "A commit is running or being confirmed; wait for it to end",
+      /** Problems under the Name field (names are shown cut and inert). */
+      nameTaken: (name: string) => `An index of this table is already named ${name}`,
+      nameDropped: (name: string) => `The index ${name} is being dropped: commit that first, then reuse its name`,
+      nameAddedTwice: (name: string) => `Another new index is already named ${name}`,
+      /** Problems under the Columns field. */
+      columnsEmpty: "An index needs at least one column",
+      columnTwice: (name: string) => `The column ${name} is listed twice`,
+      columnUnknown: (name: string) => `${name} is not a column of this table`,
+      columnDropped: (name: string) => `The column ${name} is dropped by a pending change`,
+      columnRenamed: (name: string, to: string) => `The column ${name} is renamed to ${to} by a pending change: use the new name`,
+      syntaxEmptyItem: "A name is missing between two commas",
+      syntaxOpenQuote: "A double quote is not closed",
+      syntaxAfterQuote: "Only a comma may follow a quoted name",
+      syntaxStrayQuote: "A name with a double quote goes entirely in double quotes",
+      /** A commit refused this index (the backend's reason, cut). */
+      refused: (reason: string) => `Refused: ${reason}`,
     },
   },
   settings: {
@@ -1877,6 +1921,24 @@ export const strings = {
     unverified: "Certificate not verified",
     /** The tooltip: the state, then what it means. */
     tip: (label: string, consequence: string) => `${label}. ${consequence}`,
+    /**
+     * What the open session's handshake negotiated (#612), in the connection popover's TLS
+     * row when no indicator already says it.
+     */
+    session: {
+      verified: "Encrypted, certificate verified",
+      /** verify-ca: the chain is checked, not the name of the host that presents it. */
+      verifiedCa: "Encrypted, certificate issuer checked, host name not checked",
+      unverified: "Encrypted, certificate not verified",
+      /**
+       * prefer that got TLS: true of the browse connection now; a later one (a query tab, a
+       * rebuilt connection) runs its own prefer and may fall back to clear text.
+       */
+      encryptedNowOnly: "This connection is encrypted now; later ones may not be",
+      off: "Not encrypted",
+      /** Through an SSH tunnel: the tunnel encrypts up to the SSH server, not beyond it. */
+      offPastSsh: "Not encrypted past the SSH server",
+    },
   },
   connectionPopover: {
     label: "Connection details",
@@ -1966,7 +2028,16 @@ export const strings = {
       empty: "This schema has no tables.",
     },
     // Task 10
-    layout: {},
+    layout: {
+      reset: "Reset Layout",
+      resetHint: "Forget the saved positions and arrange the tables again",
+      /** New tables of a saved layout, placed beside it (said once). */
+      placed: (n: number) =>
+        `${n.toLocaleString("en-US")} new ${n === 1 ? "table" : "tables"} placed on the right. Reset Layout to rearrange.`,
+      /** Saved tables that overlapped with the boxes of the other "Keys only" mode (said once). */
+      separated: (n: number) =>
+        `${n.toLocaleString("en-US")} ${n === 1 ? "table" : "tables"} moved to the right to avoid overlap. Reset Layout to rearrange.`,
+    },
     // Task 11
     panel: {},
     // Task 12
@@ -2832,6 +2903,67 @@ export const strings = {
   /** The collection tab of a document connection (MongoDB, read only). */
   documents: {
     queryBar: "Query",
+    /** Explain of the page shown (MongoDB, Task 11). Server texts are shown as text. */
+    explain: {
+      button: "Explain",
+      buttonHint: "How the server runs the query of this page",
+      title: "Explain",
+      region: "Query plan",
+      refresh: "Explain again",
+      close: "Close",
+      closeHint: "Close the query plan",
+      cancel: "Cancel",
+      running: "Explaining…",
+      failed: "The explain failed",
+      cancelled: "Explain cancelled.",
+      returned: "Returned",
+      docsExamined: "Documents examined",
+      keysExamined: "Index keys examined",
+      time: "Time",
+      millis: (n: string) => `${n} ms`,
+      unknown: "—",
+      indexUsed: "Index used",
+      indexesUsed: "Indexes used",
+      noIndex: "None",
+      notSummarised: "Plan not summarised: this reply's form is not read here. See the server reply below.",
+      stopped: (why: string) => `The run did not finish: ${why}. The counts are those reached until then.`,
+      collectionScan: "Full collection scan: every document was read. An index on the filtered or sorted fields would avoid it.",
+      inMemorySort: "Sorted in memory: no index gives this order.",
+      examinedRatio: (examined: string, returned: string) => `${examined} documents examined for ${returned} returned`,
+      plan: "Winning plan",
+      planCut: "The plan is longer than what is listed.",
+      textsCut: "Some names were cut.",
+      stageIndex: (stage: string, index: string) => `${stage} (${index})`,
+      raw: "Server reply",
+      rawCut: "The reply is cut.",
+      rawTooLarge: (size: string) => `The reply is too large to show (${size}).`,
+    },
+    /** Export of the query's documents to a file (MongoDB, Task 11). */
+    export: {
+      button: "Export…",
+      buttonHint: "Export the documents of this query to a JSON or CSV file",
+      title: "Export documents",
+      scope: "Documents",
+      scopeAll: "Every document of the query",
+      scopePage: (n: string) => `This page (${n})`,
+      format: "Format",
+      jsonRelaxed: "JSON (relaxed Extended JSON: numbers lose their exact type, Int32, Int64, Double and Decimal128 read back as plain numbers)",
+      jsonCanonical: "JSON (canonical Extended JSON, keeps every type)",
+      csv: "CSV",
+      csvRule: "Cells are written as stored, including text that a spreadsheet may read as a formula (=, +, -, @).",
+      fields: "Columns",
+      fieldsHint: "Top-level fields; sub-documents and arrays are written as JSON in their cell. Other fields are left out.",
+      selectAll: "All",
+      selectNone: "None",
+      noFields: "Choose at least one column.",
+      noColumns: "No column known yet: run the query first.",
+      export: "Export…",
+      exportHint: "Choose the file, then export",
+      starting: "Choosing the file…",
+      cancel: "Cancel",
+      failed: "The export could not start",
+      transferTitle: (collection: string) => `Export of ${collection}`,
+    },
     /** The labels of the query bar's inputs (their names in the backend's errors: filter, project…). */
     fields: {
       filter: "Filter",

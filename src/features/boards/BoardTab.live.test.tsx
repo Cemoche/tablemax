@@ -432,6 +432,7 @@ test("a failed query shows its error and is retried after its backoff; its last 
 test("the widgets only ever use the board commands: an inventory of the backend calls over a whole board lifecycle", async () => {
   const other = {
     workspaceId: "w1",
+    security: { tls: "unknown" as const, sshTunnel: false },
     connectionId: "c1",
     dialect: "postgres" as const,
     serverVersion: "16",
@@ -685,6 +686,7 @@ test("a board deleted elsewhere while the tab was in the background is noticed o
 test("a database switch asks for the confirmation again: a text confirmed on one database is not confirmed on another", async () => {
   vi.mocked(ipc.workspaceSwitchDatabase).mockResolvedValue({
     workspaceId: "w1",
+    security: { tls: "unknown" as const, sshTunnel: false },
     connectionId: "c1",
     dialect: "postgres",
     serverVersion: "16",
@@ -754,6 +756,7 @@ test("a save in flight survives leaving the tab and coming back: no read, and th
 test("a database switch while the board tab is in the background closes its session at once: cancel, then close", async () => {
   vi.mocked(ipc.workspaceSwitchDatabase).mockResolvedValue({
     workspaceId: "w1",
+    security: { tls: "unknown" as const, sshTunnel: false },
     connectionId: "c1",
     dialect: "postgres",
     serverVersion: "16",
