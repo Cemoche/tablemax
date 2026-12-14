@@ -62,6 +62,7 @@ use crate::driver::processes::{
 };
 use crate::driver::meta::TableInfo;
 use crate::driver::mongo::bson_value::DocFormat;
+use crate::driver::mongo::explain::ExplainResult;
 use crate::driver::mongo::info::{CollectionInfo, DbStats};
 use crate::driver::mongo::query::{DocumentPage, DocumentQuery};
 use crate::driver::query::{
@@ -149,6 +150,28 @@ pub struct WorkspaceInfo {
     /// [`SessionManager::switch_database`]. `None` when the engine has no such notion
     /// or none is configured.
     pub database: Option<String>,
+    /// What the browse connection really negotiated (#612), refreshed by every open,
+    /// reconnect and database switch.
+    pub security: SessionSecurity,
+}
+
+/// The transport of a workspace's browse connection as it was opened (#612): what its
+/// driver's handshake negotiated, and whether it went through the workspace's SSH tunnel
+/// (database TLS off through a tunnel is clear text past the SSH server).
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSecurity {
+    pub tls: crate::driver::tls::TlsState,
+    pub ssh_tunnel: bool,
+}
+
+impl SessionSecurity {
+    fn of(browse: &AnySession, ssh_tunnel: bool) -> Self {
+        SessionSecurity {
+            tls: browse.base().tls_state(),
+            ssh_tunnel,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -1694,6 +1717,7 @@ impl SessionManager {
             capabilities: workspace_capabilities(&config),
             server_version: browse.base().server_version(),
             database,
+            security: SessionSecurity::of(&browse, tunnel.is_some()),
         };
         let unclaimed = opening.settle(
             &info.workspace_id,
@@ -1845,13 +1869,17 @@ impl SessionManager {
             }
         }
         let browse = self.browse_any(workspace_id).await?;
-        let (config, switched) = {
+        let (config, switched, tunneled) = {
             let st = self.state();
             let ws = st
                 .workspaces
                 .get(workspace_id)
                 .ok_or_else(|| workspace_not_found(workspace_id))?;
-            (ws.config.clone(), ws.database.clone())
+            (
+                ws.config.clone(),
+                ws.database.clone(),
+                ws.browse_tunnel.is_some(),
+            )
         };
         let database = match switched {
             Some(db) => Some(db),
@@ -1863,6 +1891,7 @@ impl SessionManager {
             dialect: browse.sql().ok().map(|s| s.dialect()),
             capabilities: workspace_capabilities(&config),
             server_version: browse.base().server_version(),
+            security: SessionSecurity::of(&browse, tunneled),
             database,
         })
     }
@@ -3388,6 +3417,24 @@ impl SessionManager {
         .await
     }
 
+    /// How the server runs the page `documents_page(obj, q, offset, limit)` reads: the
+    /// explain of that same `find` (see [`DocumentSession::explain`]). One of the
+    /// collection's reads: [`Self::documents_cancel`] of `obj` stops it. Not recorded in the
+    /// recent queries.
+    pub async fn documents_explain(
+        &self,
+        workspace_id: &str,
+        obj: &ObjectRef,
+        q: &DocumentQuery,
+        offset: u64,
+        limit: u32,
+    ) -> AppResult<ExplainResult> {
+        self.document_read(workspace_id, obj, |docs| async move {
+            docs.explain(obj, q, offset, limit).await
+        })
+        .await
+    }
+
     /// The statistics of `database`; `None` when the server refuses them to the account.
     /// [`Self::documents_cancel`] of [`database_scope`] stops it.
     pub async fn database_stats(
@@ -3575,6 +3622,7 @@ impl SessionManager {
         // A commit that started while this one connected keeps its connection: checked
         // under the state lock the commit takes its slot under, in the same step as the
         // swap, so none can start in between.
+        let tunnel_used = tunnel.is_some();
         let mut during_commit = false;
         let swapped = {
             let mut st = self.state();
@@ -3608,6 +3656,7 @@ impl SessionManager {
         };
         // Board sessions follow the workspace's database (spec M3): closed, reopened by
         // the board on the new one.
+        let security = SessionSecurity::of(&fresh, tunnel_used);
         let boards = board_sessions::take(&mut self.state(), workspace_id);
         self.catalogs.invalidate(workspace_id);
         let _ = close_bounded(old).await;
@@ -3619,6 +3668,7 @@ impl SessionManager {
             capabilities: workspace_capabilities(&r.config),
             server_version: fresh.base().server_version(),
             database: Some(database.to_string()),
+            security,
         })
     }
 }
@@ -6192,6 +6242,21 @@ mod tests {
         );
     }
 
+    /// The session's transport comes from its driver (#612), at the open and again at a
+    /// reconnect: a SQLite file has none.
+    #[tokio::test]
+    async fn open_and_reconnect_report_the_session_security() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await;
+        let none = SessionSecurity {
+            tls: crate::driver::tls::TlsState::NotApplicable,
+            ssh_tunnel: false,
+        };
+        assert_eq!(ws.security, none);
+        let again = fx.mgr.reconnect_workspace(&ws.workspace_id).await.unwrap();
+        assert_eq!(again.security, none);
+    }
+
     /// A batch running when the workspace reconnects is cancelled first, not left behind.
     #[tokio::test]
     async fn reconnect_workspace_cancels_a_running_batch_first() {
@@ -6722,11 +6787,16 @@ mod tests {
             capabilities: driver::capabilities(DriverKind::Sqlite),
             server_version: "3".into(),
             database: None,
+            security: SessionSecurity {
+                tls: crate::driver::tls::TlsState::NotApplicable,
+                ssh_tunnel: false,
+            },
         })
         .unwrap();
         assert_eq!(
             info,
             serde_json::json!({"workspaceId": "w", "connectionId": "c", "dialect": "sqlite", "serverVersion": "3", "database": null,
+                "security": {"tls": "notApplicable", "sshTunnel": false},
                 "capabilities": {"keyValue": false, "sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
                     "foreignKeys": true, "documents": false, "databaseSwitch": false,
                     "throughput": false, "boards": false, "diagrams": true,
@@ -10422,7 +10492,12 @@ mod tests {
             if self.reads.fetch_add(1, Ordering::SeqCst) == 0 {
                 return Err(self.interrupted().await);
             }
-            Ok(crate::driver::graph::GraphBuilder::new(schema.unwrap_or("main"), true).finish())
+            Ok(SchemaGraph {
+                schema: schema.unwrap_or("main").into(),
+                tables: Vec::new(),
+                links: Vec::new(),
+                notes: Vec::new(),
+            })
         }
     }
 

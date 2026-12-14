@@ -20,6 +20,8 @@ import { useTableView } from "../grid/TableBottomBar";
 import { useRowDetail } from "../grid/useRowDetail";
 import { usePaneFocused } from "../workspace/paneContext";
 import { CollectionStructure } from "./CollectionStructure";
+import { ExplainPanel } from "./ExplainPanel";
+import { ExportDialog } from "./ExportDialog";
 import { cutText, isKeyName, visibleName } from "./fieldNames";
 import { QueryBar, toQuery, useHandOffFocus } from "./QueryBar";
 import { QueryHistory } from "./QueryHistory";
@@ -131,6 +133,9 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
     stopPropagation: true,
   });
   const [gridFocus, setGridFocus] = useState(0);
+  // Explain of the page shown (a panel under the query bar) and export of the query (a dialog).
+  const [explainOpen, setExplainOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
   // The selected document, of the page it was selected on (a new page selects nothing).
   const pageRef = useRef(d.page);
   pageRef.current = d.page;
@@ -320,6 +325,16 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
           ) : null
         }
       />
+      {explainOpen && (
+        <ExplainPanel
+          workspaceId={workspaceId}
+          object={object}
+          query={d.applied}
+          offset={d.offset}
+          limit={d.pageSize}
+          onClose={() => setExplainOpen(false)}
+        />
+      )}
       {d.error && (
         <ErrorBox
           message={d.error.message}
@@ -468,6 +483,18 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
         )}
         {!structure && (
         <div className="flex min-w-0 items-center justify-end gap-2">
+          <button
+            type="button"
+            className={control}
+            aria-expanded={explainOpen}
+            {...tip(S.explain.buttonHint)}
+            onClick={() => setExplainOpen((o) => !o)}
+          >
+            {S.explain.button}
+          </button>
+          <button type="button" className={control} aria-haspopup="dialog" {...tip(S.export.buttonHint)} onClick={() => setExportOpen(true)}>
+            {S.export.button}
+          </button>
           <DocViewSwitch view={docView} onView={(v) => useDocumentTabs.getState().setDocView(tabId, v)} />
           {docView === "table" && (
           <div className="relative">
@@ -503,6 +530,17 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
         </div>
         )}
       </div>
+      {exportOpen && (
+        <ExportDialog
+          workspaceId={workspaceId}
+          object={object}
+          query={d.applied}
+          offset={d.offset}
+          pageRows={rows}
+          columns={d.page?.columns ?? []}
+          onClose={() => setExportOpen(false)}
+        />
+      )}
     </div>
   );
 }

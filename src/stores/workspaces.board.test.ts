@@ -46,6 +46,7 @@ const BOARD_CAPS: Capabilities = { ...sqlCapabilities("postgres"), boards: true 
 
 const info = (over: Partial<WorkspaceInfo> = {}): WorkspaceInfo => ({
   workspaceId: "w1",
+  security: { tls: "unknown" as const, sshTunnel: false },
   connectionId: "c1",
   dialect: "postgres",
   serverVersion: "16",
