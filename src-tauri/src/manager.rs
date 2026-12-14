@@ -62,6 +62,7 @@ use crate::driver::processes::{
 };
 use crate::driver::meta::TableInfo;
 use crate::driver::mongo::bson_value::DocFormat;
+use crate::driver::mongo::info::{CollectionInfo, DbStats};
 use crate::driver::mongo::query::{DocumentPage, DocumentQuery};
 use crate::driver::query::{
     Filter, FilterCombine, Statement, TablePage, WherePreview, build_filtered_count, build_page,
@@ -633,6 +634,9 @@ pub struct SessionManager {
     /// its identity check ([`Self::bound_secret`]): a read never sees a connection half
     /// saved, its old identity with its new secret.
     identity: Arc<Mutex<()>>,
+    /// Set once the saved connections were checked for a password in a saved field
+    /// ([`Self::list_connections`]).
+    leaks_repaired: Arc<Mutex<bool>>,
     /// Server-side time limit of a board query (`readonly::WIDGET_TIMEOUT`; tests shorten
     /// it, see `board_sessions.rs`).
     widget_timeout: Duration,
@@ -689,7 +693,13 @@ fn check_config(cfg: &ConnectionConfig, flags: flags::AppFlags) -> AppResult<()>
     check_sqlserver_config_with(cfg, flags.sqlserver)?;
     check_clickhouse_config_with(cfg, flags.clickhouse)?;
     check_mongo_config_with(cfg, flags.mongodb)?;
-    check_redis_config_with(cfg, flags.redis)
+    check_redis_config_with(cfg, flags.redis)?;
+    // Every engine: a host that is not one (a typed URL with its password, #483) is never
+    // saved, tested nor dialed. After the engines' own checks, which say more (`srv\INSTANCE`).
+    match store::host_problem(cfg) {
+        Some(message) => Err(AppError::new(ErrorKind::Invalid, message)),
+        None => Ok(()),
+    }
 }
 
 /// [`check_config`] before anything is read or contacted to connect with `cfg` (the
@@ -1108,6 +1118,7 @@ impl SessionManager {
             transfers: Arc::new(Transfers::new()),
             doc_reads: DocReads::default(),
             identity: Arc::default(),
+            leaks_repaired: Default::default(),
             widget_timeout: driver::readonly::WIDGET_TIMEOUT,
         }
     }
@@ -1178,9 +1189,41 @@ impl SessionManager {
             .ok_or_else(|| session_not_found(session_id))
     }
 
+    /// Runs `f` on the store once the saved connections were repaired of any password found
+    /// in a saved field (`store::repair_leaked_secrets`, #483; once per process, best effort:
+    /// a failure leaves them as they were, for the next call). The flag is taken inside the
+    /// blocking work, so a second window listing at the same time waits for the repair.
+    async fn after_leak_repair<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&ConnectionStore) -> AppResult<T> + Send + 'static,
+    ) -> AppResult<T> {
+        let (store, secrets, identity, done) = (
+            self.store.clone(),
+            self.secrets.clone(),
+            self.identity.clone(),
+            self.leaks_repaired.clone(),
+        );
+        blocking(move || {
+            {
+                let mut done = done.lock().unwrap_or_else(|e| e.into_inner());
+                if !*done {
+                    let _identity = lock_identity(&identity);
+                    *done = store::repair_leaked_secrets(&store, secrets.as_ref()).is_ok();
+                }
+            }
+            f(&store)
+        })
+        .await
+    }
+
+    /// The saved connections, repaired first ([`Self::after_leak_repair`]).
     pub async fn list_connections(&self) -> AppResult<Vec<ConnectionConfig>> {
-        let store = self.store.clone();
-        blocking(move || store.list()).await
+        self.after_leak_repair(|store| store.list()).await
+    }
+
+    /// The notice of the start-up repair, due once (the first window that asks gets it).
+    pub async fn repair_notice(&self) -> AppResult<store::RepairNotice> {
+        self.after_leak_repair(|store| store.take_repair_notice()).await
     }
 
     pub async fn save_connection(
@@ -1593,9 +1636,13 @@ impl SessionManager {
     ) -> AppResult<WorkspaceInfo> {
         let store = self.store.clone();
         let id = connection_id.to_string();
-        let config = blocking(move || store.get(&id)).await?;
+        let (config, rebuilt) = blocking(move || Ok((store.get(&id)?, store.is_rebuilt(&id)?))).await?;
         // A refused connection reads no keyring entry.
         check_connectable(&config, self.flags)?;
+        // Rebuilt by the start-up repair (#483): checked in its form and saved before it connects.
+        if rebuilt {
+            return Err(AppError::new(ErrorKind::Invalid, store::REBUILT_CHECK));
+        }
         let held_password = match config.password_mode {
             PasswordMode::None => None,
             _ if config.kind == DriverKind::Sqlite => None,
@@ -3159,6 +3206,15 @@ impl Drop for EndDocRead<'_> {
     }
 }
 
+/// The cancel scope of a database's own reads ([`SessionManager::database_stats`]): the
+/// database with an empty name, which no collection has.
+pub fn database_scope(database: &str) -> ObjectRef {
+    ObjectRef {
+        schema: Some(database.to_string()),
+        name: String::new(),
+    }
+}
+
 /// Ends a cancel loop of [`SessionManager::documents_cancel`].
 struct EndDocCancel<'a> {
     reads: &'a DocReads,
@@ -3302,8 +3358,37 @@ impl SessionManager {
         .await
     }
 
+    /// The structure of the collection or view `obj` (indexes, validation, options or view
+    /// definition, statistics; see [`DocumentSession::collection_info`]). One of the
+    /// collection's reads: [`Self::documents_cancel`] of `obj` stops it, so does closing
+    /// the workspace (its session is closed).
+    pub async fn collection_info(
+        &self,
+        workspace_id: &str,
+        obj: &ObjectRef,
+    ) -> AppResult<CollectionInfo> {
+        self.document_read(workspace_id, obj, |docs| async move {
+            docs.collection_info(obj).await
+        })
+        .await
+    }
+
+    /// The statistics of `database`; `None` when the server refuses them to the account.
+    /// [`Self::documents_cancel`] of [`database_scope`] stops it.
+    pub async fn database_stats(
+        &self,
+        workspace_id: &str,
+        database: &str,
+    ) -> AppResult<Option<DbStats>> {
+        let scope = database_scope(database);
+        self.document_read(workspace_id, &scope, |docs| async move {
+            docs.database_stats(database).await
+        })
+        .await
+    }
+
     /// Cancels the document reads in flight on `obj` (pages, counts, samples, document
-    /// loads): they reject with `Cancelled`. No-op when there is none. Same contract as
+    /// loads, the structure): they reject with `Cancelled`. No-op when there is none. Same contract as
     /// [`Self::cancel`]: the reads are marked first (one that has not started will not),
     /// then the driver cancel is sent and re-sent until they returned ([`resend_cancel`]):
     /// `Ok(())` once they did; when one still runs at [`CANCEL_TIMEOUT`], the last
@@ -5993,6 +6078,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_host_holding_a_url_is_never_tested_saved_or_listed_with_its_password() {
+        let fx = fixture();
+        let mut c = sqlite_cfg(&fx);
+        c.kind = DriverKind::Postgres;
+        c.sqlite_path = None;
+        c.host = "postgres://app:fixture-pass@db.example.com/shop".into();
+        c.password_mode = PasswordMode::Keyring;
+        for err in [
+            fx.mgr.test_connection(&c, None, None, None).await.unwrap_err(),
+            fx.mgr.save_connection(c.clone(), None, None).await.unwrap_err(),
+        ] {
+            assert_eq!(err.kind, ErrorKind::Invalid);
+            assert!(!err.message.contains("fixture") && !err.message.contains("example"));
+        }
+        // One saved by an earlier build is repaired by the first listing (#483).
+        c.id = "old".into();
+        fx.mgr.store.upsert(&c).unwrap();
+        let listed = fx.mgr.list_connections().await.unwrap();
+        assert_eq!(listed[0].host, "db.example.com");
+        assert!(!format!("{listed:?}").contains("fixture"));
+        let key = SecretKey::new("old", SecretKind::DbPassword);
+        assert_eq!(fx.secrets.get(&key).unwrap().as_deref(), Some("fixture-pass"));
+    }
+
+    #[tokio::test]
+    async fn two_windows_listing_at_once_both_get_repaired_connections_and_one_notice() {
+        let fx = fixture();
+        let mut c = sqlite_cfg(&fx);
+        c.kind = DriverKind::Postgres;
+        c.sqlite_path = None;
+        c.id = "old".into();
+        c.name = "Prod".into();
+        c.host = "app:fixture-pass@db.example.com".into();
+        c.password_mode = PasswordMode::Keyring;
+        fx.mgr.store.upsert(&c).unwrap();
+        let (a, b) = tokio::join!(fx.mgr.list_connections(), fx.mgr.list_connections());
+        for listed in [a.unwrap(), b.unwrap()] {
+            assert_eq!(listed[0].host, "db.example.com");
+            assert!(!format!("{listed:?}").contains("fixture"));
+        }
+        let (n1, n2) = tokio::join!(fx.mgr.repair_notice(), fx.mgr.repair_notice());
+        let mut names: Vec<_> = [n1.unwrap(), n2.unwrap()].into_iter().flat_map(|n| n.repaired).collect();
+        names.sort();
+        assert_eq!(names, ["Prod"], "one window gets it, once");
+    }
+
+    #[tokio::test]
+    async fn a_connection_rebuilt_by_the_repair_is_not_opened_before_it_is_saved() {
+        let fx = fixture();
+        let mut c = sqlite_cfg(&fx);
+        c.kind = DriverKind::Postgres;
+        c.sqlite_path = None;
+        (c.id, c.host, c.port, c.user) = ("old".into(), "app".into(), 1234, String::new());
+        c.database = Some("fixture-db@db.example.com/shop".into());
+        c.password_mode = PasswordMode::Keyring;
+        fx.mgr.store.upsert(&c).unwrap();
+        fx.mgr.list_connections().await.unwrap();
+        let err = fx.mgr.open_workspace("old", None, None, None).await.unwrap_err();
+        assert_eq!((err.kind, err.message.as_str()), (ErrorKind::Invalid, store::REBUILT_CHECK));
+    }
+
+    #[tokio::test]
     async fn test_connection_works_for_unsaved_config() {
         let fx = fixture();
         let c = sqlite_cfg(&fx);
@@ -6280,7 +6427,7 @@ mod tests {
                 self.signals
                     .lock()
                     .unwrap()
-                    .entry(obj.name.clone())
+                    .entry(format!("{:?}/{}", obj.schema, obj.name))
                     .or_default()
                     .clone()
             }
@@ -6355,6 +6502,26 @@ mod tests {
                     // Not `Cancelled`: the manager is the one that says so.
                     _ = interrupted => Err(AppError::new(ErrorKind::Query, "operation was interrupted")),
                     _ = tokio::time::sleep(self.hold) => Ok(empty_page()),
+                }
+            }
+
+            async fn collection_info(&self, obj: &ObjectRef) -> AppResult<CollectionInfo> {
+                let signal = self.signal(obj);
+                let interrupted = signal.notified();
+                self.started.fetch_add(1, Ordering::SeqCst);
+                tokio::select! {
+                    _ = interrupted => Err(AppError::new(ErrorKind::Query, "operation was interrupted")),
+                    _ = tokio::time::sleep(self.hold) => Err(AppError::new(ErrorKind::NotFound, "done")),
+                }
+            }
+
+            async fn database_stats(&self, db: &str) -> AppResult<Option<DbStats>> {
+                let signal = self.signal(&database_scope(db));
+                let interrupted = signal.notified();
+                self.started.fetch_add(1, Ordering::SeqCst);
+                tokio::select! {
+                    _ = interrupted => Err(AppError::new(ErrorKind::Query, "operation was interrupted")),
+                    _ = tokio::time::sleep(self.hold) => Ok(None),
                 }
             }
 
@@ -6518,6 +6685,43 @@ mod tests {
             assert_eq!(first.await.unwrap().unwrap(), empty_page());
         }
 
+        /// The structure of a collection is one of its reads (closing its tab cancels it);
+        /// a database's statistics have their own scope, apart from every collection.
+        #[tokio::test(start_paused = true)]
+        async fn structure_reads_stop_with_their_collection_or_database() {
+            let fx = fixture();
+            let stub = insert(&fx, "w", Duration::from_secs(600), true);
+            let mgr = fx.mgr.clone();
+            let info = tokio::spawn(async move { mgr.collection_info("w", &coll("a")).await });
+            let mgr = fx.mgr.clone();
+            let stats = tokio::spawn(async move { mgr.database_stats("w", "db").await });
+            let page = page_of(&fx, "w", "b");
+            wait_started(&stub, 3).await;
+            fx.mgr.documents_cancel("w", &coll("a")).await.unwrap();
+            let e = info.await.unwrap().unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Cancelled, "query cancelled")
+            );
+            assert!(!stats.is_finished() && !page.is_finished());
+            fx.mgr
+                .documents_cancel("w", &database_scope("db"))
+                .await
+                .unwrap();
+            assert_eq!(
+                stats.await.unwrap().unwrap_err().kind,
+                ErrorKind::Cancelled
+            );
+            assert!(
+                !page.is_finished(),
+                "a collection's reads are not the database's"
+            );
+            fx.mgr.documents_cancel("w", &coll("b")).await.unwrap();
+            assert_eq!(page.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+            assert!(fx.mgr.doc_reads.lock().is_empty());
+            assert_eq!(database_scope("db").name, "", "no collection has this name");
+        }
+
         #[tokio::test]
         async fn document_reads_need_a_document_session() {
             let fx = fixture();
@@ -6532,6 +6736,8 @@ mod tests {
                     .document_get(ws, &obj, "1", DocFormat::Shell)
                     .await
                     .err(),
+                fx.mgr.collection_info(ws, &obj).await.err(),
+                fx.mgr.database_stats(ws, "db").await.err(),
             ];
             for e in errors {
                 let e = e.expect("refused");

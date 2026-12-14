@@ -14,11 +14,13 @@ import type {
   Catalog,
   Capabilities,
   CellValue,
+  CollectionInfo,
   CommandCheck,
   CommandClass,
   ConnectionConfig,
   ConsoleEvent,
   DbKeyspace,
+  DbStats,
   DocFormat,
   DocumentPage,
   DocumentQuery,
@@ -76,6 +78,7 @@ import type {
 } from "./types";
 import { RESIZE_DIRECTIONS, type ResizeDirection } from "./types";
 import type { ExportRequest, TransferEvent, TransferStart } from "./types";
+import type { RepairNotice } from "./types";
 import type {
   AlterOp,
   ColumnPatch,
@@ -139,6 +142,64 @@ test("DocumentQuery and DocumentPage fixtures", () => {
     columnsCapped: false,
   } satisfies DocumentPage);
   expect(page.rows[0]).toHaveLength(page.columns.length);
+});
+
+// Literal JSON from the Rust serde test collection_info_wire_names (driver/mongo/info.rs).
+test("CollectionInfo and DbStats fixtures", () => {
+  const info: CollectionInfo = JSON.parse(
+    String.raw`{"kind":"table","stats":{"count":4,"size":400,"avgObjSize":100,"storageSize":4096,"nindexes":2,"totalIndexSize":8192,"capped":false},"indexes":[{"name":"a_1","keysEjson":"{\"a\": 1}","kind":"regular","unique":true,"sparse":false,"hidden":false,"ttlSeconds":60,"partialFilterEjson":null,"collationEjson":null,"sizeBytes":4096,"ops":null,"since":null,"idIndex":false,"cut":false}],"indexesCapped":false,"validatorEjson":null,"validatorCut":false,"validationLevel":"strict","validationAction":null,"optionsEjson":"{}","optionsCut":false,"viewOn":null,"pipelineEjson":null,"pipelineCut":false,"unavailable":[{"part":"indexUsage","refused":true,"message":"no"}]}`,
+  );
+  expect(info).toEqual({
+    kind: "table",
+    stats: {
+      count: 4,
+      size: 400,
+      avgObjSize: 100,
+      storageSize: 4096,
+      nindexes: 2,
+      totalIndexSize: 8192,
+      capped: false,
+    },
+    indexes: [
+      {
+        name: "a_1",
+        keysEjson: '{"a": 1}',
+        kind: "regular",
+        unique: true,
+        sparse: false,
+        hidden: false,
+        ttlSeconds: 60,
+        partialFilterEjson: null,
+        collationEjson: null,
+        sizeBytes: 4096,
+        ops: null,
+        since: null,
+        idIndex: false,
+        cut: false,
+      },
+    ],
+    indexesCapped: false,
+    validatorEjson: null,
+    validatorCut: false,
+    validationLevel: "strict",
+    validationAction: null,
+    optionsEjson: "{}",
+    optionsCut: false,
+    viewOn: null,
+    pipelineEjson: null,
+    pipelineCut: false,
+    unavailable: [{ part: "indexUsage", refused: true, message: "no" }],
+  } satisfies CollectionInfo);
+
+  const stats: DbStats = JSON.parse(
+    `{"collections":3,"dataSize":10,"storageSize":null,"indexes":4}`,
+  );
+  expect(stats).toEqual({
+    collections: 3,
+    dataSize: 10,
+    storageSize: null,
+    indexes: 4,
+  } satisfies DbStats);
 });
 
 test("ExecEvent fixtures", () => {
@@ -269,6 +330,12 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
     ssh: null,
   };
   expect(Object.keys(c)).toContain("envTag");
+});
+
+test("RepairNotice: connection names only (store::RepairNotice, #483)", () => {
+  const n: RepairNotice = JSON.parse('{"repaired":["Prod"],"check":[],"rebuilt":[{"name":"Prod","host":"db.example.com"}]}');
+  expect(Object.keys(n).sort()).toEqual(["check", "rebuilt", "repaired"]);
+  expect(Object.keys(n.rebuilt[0]).sort()).toEqual(["host", "name"]);
 });
 
 // Literal JSON of ConnectionConfig with SSL and SSH, as store.rs serialises it

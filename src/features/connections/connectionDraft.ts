@@ -290,26 +290,6 @@ export function sslModePicked(c: ConnectionConfig | null, sslExplicit: boolean):
 export const sslChoiceOf = (c: ConnectionConfig | null, sslExplicit: boolean): SslMode | null =>
   c && sslModePicked(c, sslExplicit) ? storedClickHouse(c).ssl.mode : null;
 
-/**
- * The engines whose Host is checked as text: a server name or an IP address, nothing else.
- * SQL Server, Redis (#297: no Unix socket yet, so no "/" either) and ClickHouse; the other engines
- * join here (#483: PostgreSQL's Host may be a socket path, which starts with "/").
- */
-const hostIsCheckedAsText = (kind: DriverKind): boolean => {
-  switch (kind) {
-    case "sqlServer":
-    case "redis":
-    case "clickHouse": // HTTP to a host and a port: no socket path either
-      return true;
-    case "postgres":
-    case "mySql":
-    case "mariaDb":
-    case "sqlite":
-    case "mongoDb":
-      return false;
-  }
-};
-
 /** `server,` with no port after the comma (yet). */
 const TRAILING_COMMA = /\s*,\s*$/;
 
@@ -340,10 +320,13 @@ function sqlServerHostProblem(host: string): string | null {
 export function hostProblem(c: ConnectionConfig): string | null {
   if (c.kind === "sqlite") return null;
   const host = c.host.trim();
-  if (hostIsCheckedAsText(c.kind) && /[@/\s]/.test(host)) return strings.form.hostOnly;
-  // ClickHouse also: a backslash, ";", "?", "#" or a control character (the field is saved).
-  if (c.kind === "clickHouse" && HOST_REFUSED.test(host)) return strings.form.hostOnly;
-  return c.kind === "sqlServer" ? sqlServerHostProblem(host) : null;
+  // PostgreSQL's Host may be the directory of its Unix socket: a path, never a user info.
+  if (c.kind === "postgres" && host.startsWith("/")) return /[@\p{Cc}]/u.test(host) ? strings.form.hostOnly : null;
+  if (/[@/\s]/.test(host)) return strings.form.hostOnly;
+  // SQL Server's own syntaxes first (`srv\INSTANCE` says to give the port), then what no
+  // engine's Host holds: a backslash, ";", "?", "#", "=", "&" or a control character (#483).
+  const sqlServer = c.kind === "sqlServer" ? sqlServerHostProblem(host) : null;
+  return sqlServer ?? (HOST_REFUSED.test(host) ? strings.form.hostOnly : null);
 }
 
 /**

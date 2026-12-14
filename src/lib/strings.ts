@@ -31,6 +31,23 @@ function windowCloseTables(tables: readonly string[]): string {
   return shown.length > 3 ? `${head} and ${shown.length - 3} more` : head;
 }
 
+/** The connections a repair notice names (#483): the first five, cut and isolated as data, then how many more. */
+function repairNames(names: readonly string[]): string {
+  const head = names.slice(0, 5).map(questionName).join(", ");
+  return names.length > 5 ? `${head} and ${names.length - 5} more` : head;
+}
+/** Rebuilt connections as the repair notice names them: name (now host), both data, bounded like `repairNames`. */
+function rebuiltNames(items: readonly { name: string; host: string }[]): string {
+  const head = items
+    .slice(0, 5)
+    .map((c) => `${questionName(c.name)} (now host ${questionName(c.host)})`)
+    .join(", ");
+  return items.length > 5 ? `${head} and ${items.length - 5} more` : head;
+}
+/** A raw "@" after a URL's host: what is left of a password cut short by a raw "/", "?" or "#" (#483). */
+const RAW_AT =
+  "This URL has an @ after its host: a password holding @, /, ? or # must be percent-encoded (%40, %2F, %3F, %23), and so must an @ in the database";
+
 export const strings = {
   appName: "TableMax",
   tagline: "A free, fast database client",
@@ -73,8 +90,9 @@ export const strings = {
     invalid: "Not a valid connection URL",
     verifyCaMysql: "verify-ca is not supported for MySQL; using verify-full",
     unknownParam: (name: string) => `unknown parameter "${name}"`,
-    invalidSslMode: (value: string) => `invalid sslmode "${value}"`,
-    invalidSshAuth: (value: string) => `invalid ssh-auth "${value}"`,
+    /** Without the value: a password pasted there would be repeated (review of #586). */
+    invalidSslMode: "sslmode was ignored: it is disable, prefer, require, verify-ca or verify-full",
+    invalidSshAuth: "ssh-auth was ignored: it is password, key or agent",
     sslAllowUnsupported: 'sslmode "allow" is not supported; the default mode is used',
     /** A URL without sslmode whose host is remote: the mode it gets (verify-full, #567, #588). */
     sslModeDefault: (mode: string) => `SSL mode: ${mode}; the URL names none`,
@@ -91,6 +109,12 @@ export const strings = {
     redisInsecureOverruled: "#insecure was ignored: sslmode says how the certificate is checked",
     redisFragmentIgnored: "the part after # was ignored",
     unixRefused: "Unix sockets are not supported yet: give a host and a port",
+    /** #483: none of these repeats a part of the URL; a parameter is named, never its value. */
+    rawAt: RAW_AT,
+    secretParamDropped: (name: string) =>
+      `parameter "${name}" holds a secret: it was not kept (a password goes in the Password field, kept in the system keyring)`,
+    misplacedSecret:
+      "This URL has a password parameter in its host, user or database: give the password after the user name (user:password@host), percent-encoded",
     /** After a URL pasted or dropped in Host: what its parser warned about (the dialog lists them itself). */
     pastedWarnings: (warnings: string[]) => `Imported with warnings: ${warnings.join("; ")}`,
     dialogTitle: "Import from URL",
@@ -103,6 +127,19 @@ export const strings = {
     warningsTitle: "Warnings",
     open: "Import",
     cancel: "Cancel",
+  },
+  /**
+   * The one-time notice of the start-up repair of saved connections that held a password in
+   * their settings (#483). Names only, never a value; kept in its own block.
+   */
+  secretRepair: {
+    repaired: (names: string[]) =>
+      `A password stored in clear text in the settings of ${repairNames(names)} was moved to the system keyring or removed. Change it on the server: copies of the settings file made before may still hold it.`,
+    check: (names: string[]) =>
+      `Check ${repairNames(names)}: the settings may hold part of a password, left in a field by a connection URL imported with an earlier version (a connection that may have pointed elsewhere now asks for its password).`,
+    rebuilt: (items: { name: string; host: string }[]) =>
+      `The host, user and database of ${rebuiltNames(items)} were rebuilt from a connection URL imported with an earlier version. Check them in the connection's form and save it: until then it does not connect.`,
+    dismiss: "Dismiss",
   },
   import: {
     title: "Import TablePlus export",
@@ -373,8 +410,7 @@ export const strings = {
     urlPort: "The port of this URL must be a number from 1 to 65535",
     urlFragmentIgnored: "the part after # was ignored",
     /** A raw "@" after the host: what is left of a password cut short by a raw "/", "?" or "#". */
-    urlRawAt:
-      "This URL has an @ after its host: a password holding @, /, ? or # must be percent-encoded (%40, %2F, %3F, %23), and so must an @ in the database",
+    urlRawAt: RAW_AT,
     /** A URL whose port is the other TLS mode's default: the request would fail, said before. */
     urlHttpsPortWithoutTls: "Port 8443 is ClickHouse's HTTPS port, but TLS is off for this URL: check the SSL mode, or use 8123",
     urlHttpPortWithTls: "Port 8123 is ClickHouse's HTTP port, but TLS is on for this URL: check the SSL mode, or use 8443",
@@ -2664,6 +2700,91 @@ export const strings = {
         `Only the ${shown.toLocaleString("en-US")} ${shown === 1 ? "line" : "lines"} to confirm ${shown === 1 ? "is" : "are"} listed; ${total.toLocaleString("en-US")} lines would be sent in all.`,
       /** In a long line that needs no confirmation: what its middle leaves out. */
       cut: (chars: number) => ` … [${chars.toLocaleString("en-US")} characters not shown] … `,
+    },
+  },
+  /** A document collection's Structure view and the sidebar's statistics tooltips (MongoDB). */
+  collectionStructure: {
+    label: "Collection structure",
+    loading: "Loading the structure…",
+    loadFailed: "The structure could not be loaded",
+    /** A part the server refuses to this account: never shown as 0 or as nothing. */
+    refused: "Not available with this account",
+    /** A part the server failed to give, or does not have. */
+    failed: (message: string) => `Not available: ${message}`,
+    /** A single number the server did not give. */
+    unknown: "unknown",
+    cut: "Cut: the server sent more than is shown here",
+    sections: {
+      stats: "Statistics",
+      indexes: "Indexes",
+      validation: "Validation",
+      options: "Options",
+      view: "View definition",
+    },
+    stats: {
+      documents: "Documents",
+      dataSize: "Data size",
+      avgSize: "Average document",
+      storageSize: "Storage size",
+      indexes: "Indexes",
+      indexSize: "Index size",
+      capped: "Capped",
+      yes: "Yes",
+      no: "No",
+    },
+    indexes: {
+      table: "Indexes",
+      name: "Name",
+      keys: "Keys",
+      kind: "Kind",
+      properties: "Properties",
+      size: "Size",
+      usage: "Usage",
+      none: "No indexes",
+      capped: (n: number) => `Only the first ${n} indexes are shown`,
+      idIndex: "_id index",
+      unique: "unique",
+      sparse: "sparse",
+      hidden: "hidden",
+      ttl: (seconds: number) => `TTL ${seconds.toLocaleString("en-US")} s`,
+      partial: "Partial filter",
+      collation: "Collation",
+      /** A server time, already written `YYYY-MM-DD HH:MM`, in UTC. */
+      utc: (time: string) => `${time} UTC`,
+      ops: (ops: number, since: string | null) =>
+        `${ops.toLocaleString("en-US")} ${ops === 1 ? "use" : "uses"}${since ? ` since ${since}` : ""}`,
+      sizesRefused: "Index sizes: not available with this account",
+      usageRefused: "Index usage: not available with this account",
+      sizesFailed: (message: string) => `Index sizes not available: ${message}`,
+      usageFailed: (message: string) => `Index usage not available: ${message}`,
+    },
+    validation: {
+      level: "Level",
+      action: "Action",
+      rules: "Rules",
+      none: "No validation rules",
+    },
+    options: {
+      none: "No options",
+      json: "Collection options",
+    },
+    view: {
+      on: "View on",
+      pipeline: "Pipeline",
+    },
+    /** The sidebar's tooltips: statistics read when the pointer rests on a row. */
+    tip: {
+      loading: "Loading statistics…",
+      database: (name: string) => `Database ${name}`,
+      refused: "Statistics: not available with this account",
+      failed: (message: string) => `Statistics not available: ${message}`,
+      view: (on: string) => `View on ${on}`,
+      documents: (n: string, size: string) => `${n} documents · ${size}`,
+      storage: (avg: string, disk: string) => `Average ${avg} · ${disk} on disk`,
+      indexes: (n: string, size: string) => `${n} indexes · ${size}`,
+      capped: "Capped",
+      collections: (n: string, indexes: string) => `${n} collections · ${indexes} indexes`,
+      dataSize: (data: string, disk: string) => `${data} of data · ${disk} on disk`,
     },
   },
   /** The collection tab of a document connection (MongoDB, read only). */

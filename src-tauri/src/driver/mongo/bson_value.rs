@@ -63,7 +63,7 @@ fn uuid_of(b: &Binary) -> Option<String> {
 
 /// `YYYY-MM-DDTHH:MM:SS.mmmZ` of a BSON date (milliseconds since the epoch, UTC); `None`
 /// outside years 0 to 9999, which ISO 8601 writes only with an expanded year.
-fn iso_millis(ms: i64) -> Option<String> {
+pub(crate) fn iso_millis(ms: i64) -> Option<String> {
     const DAY: i64 = 86_400_000;
     let (days, rem) = (ms.div_euclid(DAY), ms.rem_euclid(DAY));
     // Civil date from days since 1970-01-01 (H. Hinnant, "chrono-Compatible Low-Level
@@ -111,6 +111,69 @@ pub(crate) fn one_line(v: &serde_json::Value) -> String {
     // Writing a `Value` to a Vec cannot fail, and serde_json writes UTF-8.
     let _ = v.serialize(&mut ser);
     String::from_utf8(out).unwrap_or_default()
+}
+
+/// How [`relaxed_bounded`] lays its JSON out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layout {
+    /// Indented by 2 spaces, as [`format_document`] writes a document.
+    Indented,
+    /// On one line, as [`one_line`] writes it.
+    OneLine,
+}
+
+/// `v` in relaxed Extended JSON (keys in their BSON order), cut on a character boundary
+/// once it would pass `max_bytes`: the text, and whether it was cut. Writing stops there,
+/// so a 16 MiB value never becomes a 16 MiB string.
+pub(crate) fn relaxed_bounded(v: Bson, max_bytes: usize, layout: Layout) -> (String, bool) {
+    let json = v.into_relaxed_extjson();
+    let mut out = Capped {
+        bytes: Vec::new(),
+        max: max_bytes,
+        full: false,
+    };
+    // The only error is `Capped` refusing more: what was written so far is kept.
+    let _ = match layout {
+        Layout::Indented => serde_json::to_writer_pretty(&mut out, &json),
+        Layout::OneLine => json.serialize(&mut serde_json::Serializer::with_formatter(
+            &mut out, OneLine,
+        )),
+    };
+    let text = match String::from_utf8(out.bytes) {
+        Ok(text) => text,
+        // Cut inside a character: up to the last whole one.
+        Err(e) => {
+            let valid = e.utf8_error().valid_up_to();
+            let mut bytes = e.into_bytes();
+            bytes.truncate(valid);
+            String::from_utf8(bytes).unwrap_or_default()
+        }
+    };
+    (text, out.full)
+}
+
+/// A writer that keeps at most `max` bytes and refuses the rest.
+struct Capped {
+    bytes: Vec<u8>,
+    max: usize,
+    full: bool,
+}
+
+impl io::Write for Capped {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let room = self.max.saturating_sub(self.bytes.len());
+        if buf.len() > room {
+            self.bytes.extend_from_slice(&buf[..room]);
+            self.full = true;
+            return Err(io::Error::other("full"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// serde_json's compact output plus a space after `:` and `,`.
@@ -765,6 +828,51 @@ mod tests {
         assert_eq!(
             one_line(&json!({"a": [1, {"b": null}], "c": {}, "d": []})),
             r#"{"a": [1, {"b": null}], "c": {}, "d": []}"#
+        );
+    }
+
+    #[test]
+    fn bounded_json_keeps_key_order_and_cuts_on_a_character() {
+        // Key order is the BSON order (an index's compound keys), not sorted.
+        let keys = Bson::Document(doc! {"z": 1, "a": -1, "m": "2dsphere"});
+        assert_eq!(
+            relaxed_bounded(keys.clone(), 1024, Layout::OneLine),
+            (r#"{"z": 1, "a": -1, "m": "2dsphere"}"#.to_string(), false)
+        );
+        let indented = relaxed_bounded(keys.clone(), 1024, Layout::Indented);
+        assert_eq!(
+            indented.0,
+            "{\n  \"z\": 1,\n  \"a\": -1,\n  \"m\": \"2dsphere\"\n}"
+        );
+        assert!(!indented.1);
+        assert_eq!(
+            indented.0,
+            format_document(
+                &doc! {"z": 1, "a": -1, "m": "2dsphere"},
+                DocFormat::RelaxedJson
+            )
+        );
+        // Exactly the bound: whole. One byte less: cut, flagged.
+        let n = indented.0.len();
+        assert_eq!(
+            relaxed_bounded(keys.clone(), n, Layout::Indented),
+            (indented.0.clone(), false)
+        );
+        let (cut, flagged) = relaxed_bounded(keys, n - 1, Layout::Indented);
+        assert!(flagged);
+        assert_eq!(cut, indented.0[..n - 1]);
+        // A cut inside a multi-byte character keeps only whole characters.
+        let (cut, flagged) = relaxed_bounded(Bson::String("ééé".into()), 4, Layout::OneLine);
+        assert!(flagged);
+        assert_eq!(cut, "\"é");
+        // A large value is never written out whole.
+        let big = Bson::String("x".repeat(4 * 1024 * 1024));
+        let (cut, flagged) = relaxed_bounded(big, 1000, Layout::Indented);
+        assert!(flagged);
+        assert_eq!(cut.len(), 1000);
+        assert_eq!(
+            relaxed_bounded(Bson::Array(vec![]), 0, Layout::OneLine),
+            (String::new(), true)
         );
     }
 }
