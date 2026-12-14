@@ -155,6 +155,10 @@ export function initialTabState(workspaceId: string, object: ObjectRef, applied:
 }
 
 /** A read of the tab is in flight (page, count, sampled fields or the detail's document). */
+/** How the Data side of a collection tab shows its page (Task 8): the grid, JSON or a tree. */
+export type DocView = "table" | "json" | "tree";
+export const DOC_VIEWS: readonly DocView[] = ["table", "json", "tree"];
+
 export const readsInFlight = (s: DocumentTabState) =>
   s.requestId !== 0 || s.countId !== 0 || s.fieldsId !== 0 || s.detailId !== 0;
 
@@ -167,6 +171,10 @@ interface DocumentTabsState {
    * autosave does not wake up for every page.
    */
   queries: Record<string, DocumentQuery>;
+  /** The view each tab shows its documents in, by tab id; absent: the table. Kept in the session. */
+  docViews: Record<string, DocView>;
+  /** Sets (or restores) a tab's view. */
+  setDocView: (tabId: string, view: DocView) => void;
   /** The tab's state, created from its restored query (else EMPTY_QUERY) the first time. */
   ensure: (tabId: string, workspaceId: string, object: ObjectRef) => DocumentTabState;
   update: (tabId: string, fn: (s: DocumentTabState) => Partial<DocumentTabState>) => void;
@@ -192,6 +200,13 @@ const without = <T>(rec: Record<string, T>, key: string): Record<string, T> => {
 export const useDocumentTabs = create<DocumentTabsState>((set, get) => ({
   tabs: {},
   queries: {},
+  docViews: {},
+  setDocView: (tabId, view) =>
+    set((s) => {
+      if ((s.docViews[tabId] ?? "table") === view) return s;
+      if (view === "table") return { docViews: without(s.docViews, tabId) };
+      return { docViews: { ...s.docViews, [tabId]: view } };
+    }),
   ensure: (tabId, workspaceId, object) => {
     const cur = get().tabs[tabId];
     if (cur) {
@@ -222,8 +237,8 @@ export const useDocumentTabs = create<DocumentTabsState>((set, get) => ({
       Promise.resolve(ipc.documentsCancel(cur.workspaceId, cur.object)).catch(() => {});
     }
     set((s) =>
-      tabId in s.tabs || tabId in s.queries
-        ? { tabs: without(s.tabs, tabId), queries: without(s.queries, tabId) }
+      tabId in s.tabs || tabId in s.queries || tabId in s.docViews
+        ? { tabs: without(s.tabs, tabId), queries: without(s.queries, tabId), docViews: without(s.docViews, tabId) }
         : s,
     );
   },
