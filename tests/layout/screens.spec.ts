@@ -8,15 +8,15 @@
  * (so a screen that did not open fails as such). Put one very long name or message on it:
  * long texts are what breaks layouts. A defect found on `main` that is not fixed in the same
  * pull request goes into `KNOWN` with its issue: its findings are then left out of the
- * screen's test and kept as a `test.fixme`.
+ * screen's test and kept as a test that expects it to be still there.
  */
 import { expect, test, type Page } from "@playwright/test";
 import { readFileSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FAKE_MARKER } from "./fakeBackend";
 import type { FakeScenario } from "./fakeBackend";
-import { expectCleanLayout, layoutFindings, openApp, type Known } from "./harness";
+import { expectCleanLayout, FONT_FAMILY, FONT_FILE, layoutFindings, openApp, type Known } from "./harness";
 
 const LONG_NAME =
   "Production analytics replica in the eu-west region behind the corporate bastion (read only)";
@@ -276,43 +276,53 @@ const SCREENS: Screen[] = [
 
 /**
  * Defects the suite found on `main` (#590), each tracked by its own issue. Their findings
- * are left out of the screens' tests and kept here as a `test.fixme` per defect: drop the
- * entry with the fix, and the screen's test checks it again.
+ * are left out of the screens' tests. Each one has a test of its own that runs the same
+ * check and asserts that EXACTLY `counts[screen]` matching findings are still there: when the
+ * defect is fixed that test fails ("fixed: delete this entry"), and when a new instance shows
+ * up (another size, another element) the screen's test or the count fails. `match` starts
+ * with the exact size(s) of the defect.
  */
 const TABLE = "workspace: table tab with the filter bar open";
 const SQL = "workspace: SQL editor tab with a result";
 const SPLIT = "workspace: split view, table and SQL editor";
-const KNOWN: (Known & { screens: string[]; what: string })[] = [
+const ALL_SIZES = "(1280×800|1024×700|800×600) @(90|130)%";
+const KNOWN: (Known & { counts: Record<string, number>; what: string })[] = [
   {
-    what: "the table tab's bottom bar overlaps itself in a narrow pane",
+    what: "the table tab's bottom bar overlaps itself in a narrow pane (table tab)",
     // Data / Structure / Index sit under + Row, Filters, Columns and the row count.
-    match: /\] covered: <button type=button( role=tab)?> "(Data|Structure|Index|\+ Row|Filters|Columns)"/,
-    issue: "follow-up of #590: bottom bar",
-    screens: [TABLE, SPLIT],
+    match: /^\[(1024×700 @130%|800×600 @130%)\] covered: <button type=button( role=tab)?> "(Data|Structure|Index|\+ Row|Filters|Columns)"/,
+    issue: "#622",
+    counts: { [TABLE]: 6 },
+  },
+  {
+    what: "the table tab's bottom bar overlaps itself in a narrow pane (split view)",
+    match: /^\[(1024×700 @90%|800×600 @90%|1280×800 @130%|1024×700 @130%|800×600 @130%)\] covered: <button type=button( role=tab)?> "(Data|Structure|Index|\+ Row|Filters|Columns)"/,
+    issue: "#622",
+    counts: { [SPLIT]: 15 },
   },
   {
     what: "the filter row's column, operator and value fields shrink under 80 px",
-    match: /\] small: <(select|input type=text)> "(Column|Operator|Value) \d+"/,
-    issue: "follow-up of #590: filter row",
-    screens: [TABLE],
+    match: /^\[(800×600 @90%|1024×700 @130%|800×600 @130%)\] small: <(select|input type=text)> "(Column|Operator|Value) \d+"/,
+    issue: "#622",
+    counts: { [TABLE]: 5 },
   },
   {
-    what: "click targets under 24 px: a filter row's checkbox, a tab's close button",
-    match: /\] small: <(input type=checkbox> "Use condition \d+"|button type=button> "Close [^"]+" \[[^\]]*, 20 × 20\])/,
-    issue: "follow-up of #590: small targets",
-    screens: [TABLE, SPLIT],
+    what: "click target under 24 px: the filter row's checkbox is 14 × 14",
+    match: new RegExp(`^\\[${ALL_SIZES}\\] small: <input type=checkbox> "Use condition \\d+"`),
+    issue: "#622",
+    counts: { [TABLE]: 6 },
   },
   {
-    what: "the theme radios do not wrap: Dark goes past the settings dialog (800 × 600 at 130 %, CI fonts)",
-    match: /\] overflow: <input type=radio> "(System|Light|Dark)"/,
-    issue: "follow-up of #590: settings theme row",
-    screens: ["settings dialog: Fonts & Themes"],
+    what: "click target under 24 px: a tab's close button is 20 × 20",
+    match: new RegExp(`^\\[${ALL_SIZES}\\] small: <button type=button> "Close [^"]+" \\[[^\\]]*, 20 × 20\\]`),
+    issue: "#622",
+    counts: { [SPLIT]: 6 },
   },
   {
     what: "the workspace toolbar is wider than 615 px (800 × 600 at 130 %): the page scrolls sideways",
     match: /^\[800×600 @130%\] (page-scroll|clipped: <button type=button> "(Close|Search tabs)")/,
-    issue: "follow-up of #590: toolbar width",
-    screens: [TABLE, SQL, SPLIT],
+    issue: "#623",
+    counts: { [TABLE]: 2, [SQL]: 2, [SPLIT]: 3 },
   },
 ];
 
@@ -320,17 +330,20 @@ for (const screen of SCREENS) {
   test(screen.name, async ({ page }) => {
     const app = await openApp(page, screen.scenario);
     await screen.open(page);
-    await expectCleanLayout(app, KNOWN.filter((k) => k.screens.includes(screen.name)));
+    await expectCleanLayout(app, KNOWN.filter((k) => screen.name in k.counts));
   });
 }
 
 for (const k of KNOWN) {
-  for (const name of k.screens) {
-    test.fixme(`known defect (${k.issue}): ${k.what} — ${name}`, async ({ page }) => {
+  for (const [name, count] of Object.entries(k.counts)) {
+    test(`known defect still present (${k.issue}): ${k.what} — ${name} — delete this entry from KNOWN when it is fixed`, async ({
+      page,
+    }) => {
       const screen = SCREENS.find((s) => s.name === name)!;
       const app = await openApp(page, screen.scenario);
       await screen.open(page);
-      expect((await layoutFindings(app)).filter((f) => k.match.test(f))).toEqual([]);
+      const found = (await layoutFindings(app)).filter((f) => k.match.test(f));
+      expect(found.length, `expected ${count} findings, got ${found.length}:\n${found.join("\n")}\n`).toBe(count);
     });
   }
 }
@@ -341,11 +354,21 @@ test("the settings dialog has exactly the sections checked above", async ({ page
   await expect(page.getByRole("dialog").getByRole("tab")).toHaveText(SETTINGS_SECTIONS);
 });
 
-test("the production bundle holds no part of the layout fake", () => {
-  const dir = fileURLToPath(new URL("../../dist/assets", import.meta.url));
-  const files = readdirSync(dir).filter((f) => f.endsWith(".js"));
+test("the production build holds no part of the layout fake or of its pinned font", () => {
+  const dir = fileURLToPath(new URL("../../dist", import.meta.url));
+  const files: string[] = [];
+  const walk = (d: string) => {
+    for (const e of readdirSync(d, { withFileTypes: true })) {
+      if (e.isDirectory()) walk(join(d, e.name));
+      else files.push(join(d, e.name));
+    }
+  };
+  walk(dir);
   expect(files.length).toBeGreaterThan(0);
+  const needles = [FAKE_MARKER, FONT_FILE, FONT_FAMILY];
   for (const f of files) {
-    expect(readFileSync(join(dir, f), "utf8").includes(FAKE_MARKER), `${f} holds the fake's marker`).toBe(false);
+    expect(basename(f), `${f} is the test font`).not.toBe(FONT_FILE);
+    const text = readFileSync(f).toString("latin1");
+    for (const n of needles) expect(text.includes(n), `${f} holds "${n}"`).toBe(false);
   }
 });

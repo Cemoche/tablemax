@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 import process from "node:process";
+import { readFileSync } from "node:fs";
 import { installFakeBackend, type FakeScenario } from "./fakeBackend";
 import { checkLayout, type LayoutReport } from "./geometry";
 
@@ -20,6 +21,19 @@ export const SCALES: readonly number[] = [0.9, 1.3];
 /** A fixed clock for any screen that shows a time. */
 const NOW = new Date("2026-01-15T10:00:00Z");
 
+/**
+ * The one font of the test page (Inter, SIL OFL 1.1, see `fonts/README.md`): the layout does
+ * not depend on the fonts of the machine that runs the suite. The app takes its UI font from
+ * `--font-ui`; its monospace font (JetBrains Mono) is bundled by the app itself.
+ */
+export const FONT_FILE = "Inter-latin-variable.woff2";
+export const FONT_FAMILY = "Layout Pinned Inter";
+const FONT_CSS = `@font-face{font-family:"${FONT_FAMILY}";font-weight:100 900;font-style:normal;src:url(data:font/woff2;base64,${readFileSync(
+  new URL(`./fonts/${FONT_FILE}`, import.meta.url),
+).toString("base64")}) format("woff2")}
+:root{--font-ui:"${FONT_FAMILY}",sans-serif !important}
+html,body,button,input,select,textarea{font-family:"${FONT_FAMILY}",sans-serif}`;
+
 export interface App {
   page: Page;
   /** Page errors and unhandled fake commands seen so far. */
@@ -38,20 +52,24 @@ export async function openApp(page: Page, scenario: FakeScenario = {}): Promise<
   await page.setViewportSize({ width: WINDOWS[0][0], height: WINDOWS[0][1] });
   await page.goto("/");
   await expect(page.locator("#root > *").first()).toBeVisible();
+  await page.addStyleTag({ content: FONT_CSS });
+  await page.evaluate((family) => document.fonts.load(`400 14px "${family}"`), FONT_FAMILY);
   return { page, problems };
 }
 
 const settle = (page: Page) =>
-  page.evaluate(
-    () => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))),
-  );
+  page.evaluate(async () => {
+    await document.fonts.ready;
+    await new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())));
+  });
 
 /**
  * A defect the suite found on `main` and that has its own issue: its findings are left out
- * of the screen's test and checked by a `test.fixme` of their own (screens.spec.ts, `KNOWN`).
+ * of the screen's test and checked by a test of their own that expects them to be still
+ * there (screens.spec.ts, `KNOWN`).
  */
 export interface Known {
-  /** Matches the finding line: `[<size>] <rule>: <element> <detail>`. */
+  /** Matches the finding line `[<size>] <rule>: <element> <detail>`; starts with the size(s). */
   match: RegExp;
   /** The issue that tracks it. */
   issue: string;
