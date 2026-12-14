@@ -9,7 +9,19 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
-/// Reads the text file `path` (a private key, a `known_hosts`) through one handle, at most
+/// Reads the text file `path` (a private key) through one handle, at most `max` bytes, as
+/// [`read_bounded`] does; content that is not UTF-8 is an error.
+pub(crate) fn read_text_file(path: &Path, max: u64) -> io::Result<String> {
+    // The same error as `std::fs::read_to_string`.
+    String::from_utf8(read_bounded(path, max)?).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "stream did not contain valid UTF-8",
+        )
+    })
+}
+
+/// Reads the file `path` (a `known_hosts`, an ssh config) through one handle, at most
 /// `max` bytes. Blocking: callers on the async runtime go through `spawn_blocking`.
 ///
 /// The file is opened without blocking (Unix), so a FIFO put in its place is refused at
@@ -17,7 +29,7 @@ use std::path::Path;
 /// (not a FIFO, a directory or a device); a larger file is refused without being read
 /// whole. Symbolic links are followed: `~/.ssh` is often a set of links. A missing file is
 /// the open's `NotFound` error, for the caller to read as "nothing recorded" or not.
-pub(crate) fn read_text_file(path: &Path, max: u64) -> io::Result<String> {
+pub(crate) fn read_bounded(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     let mut file = open_nonblocking(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
@@ -33,13 +45,7 @@ pub(crate) fn read_text_file(path: &Path, max: u64) -> io::Result<String> {
             format!("larger than {}", size_label(max)),
         ));
     }
-    // The same error as `std::fs::read_to_string`.
-    String::from_utf8(bytes).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "stream did not contain valid UTF-8",
-        )
-    })
+    Ok(bytes)
 }
 
 /// `max` as an error says it: whole MiB when it is one, bytes otherwise.
