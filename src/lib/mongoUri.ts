@@ -98,11 +98,19 @@ function atEndsPassword(after: string): boolean {
 }
 
 /**
- * Where a MongoDB URI's user info ends (`userInfoEnd`): a host list followed by an "@" that
- * belongs to a kept option's value has none (#483).
+ * Where the password of a URI typed in the URI field ends (`mongoUriPassword`), as the Node.js
+ * driver reads it: a host list followed by an "@" that belongs to a kept option's value has
+ * none (#483); any other "@" after it ends a password cut short, which then leaves the field.
  */
-const mongoUserInfoEnd = (rest: string): number =>
+const typedUserInfoEnd = (rest: string): number =>
   userInfoEnd(rest, (authority) => hostList(authority) !== null && !atEndsPassword(rest.slice(authority.length)));
+
+/**
+ * Where a MongoDB URI's user info ends when it is imported: as every other reader and the
+ * start-up repair of saved connections (`store::user_info_end`, `user-info-cases.json`), a
+ * host list has none; an "@" after it is refused (`rawAtAfterHost`), never guessed.
+ */
+const importUserInfoEnd = (rest: string): number => userInfoEnd(rest, (authority) => hostList(authority) !== null);
 
 const isTrue = (v: string) => v.toLowerCase() === "true";
 
@@ -117,7 +125,7 @@ export function mongoUriPassword(text: string): { start: number; end: number } |
   if (!scheme) return null;
   const from = scheme.index + scheme[0].length;
   const rest = text.slice(from);
-  const at = mongoUserInfoEnd(rest);
+  const at = typedUserInfoEnd(rest);
   const colon = at < 0 ? -1 : rest.slice(0, at).indexOf(":");
   return colon < 0 ? null : { start: from + colon, end: from + at };
 }
@@ -136,7 +144,7 @@ export function parseMongoUri(uri: string): {
   if (!scheme || scheme.index !== 0) throw invalid();
   const srv = scheme[1] !== undefined;
   const afterScheme = text.slice(scheme[0].length);
-  const at = mongoUserInfoEnd(afterScheme);
+  const at = importUserInfoEnd(afterScheme);
   const userinfo = at >= 0 ? afterScheme.slice(0, at) : "";
   // MongoDB's connection string needs the "/" before "?" (`mongodb://h/?appName=x`): without it,
   // `app:12?appName=x@host` would read as host `app`, port 12 (a password cut short, #483).

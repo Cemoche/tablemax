@@ -24,6 +24,16 @@ test("names the repaired connections and those to check, says to change the pass
   expect(ipc.connectionsRepairNotice).toHaveBeenCalledTimes(1);
 });
 
+test("many or long names: five at most, each cut, then how many more", async () => {
+  const names = Array.from({ length: 8 }, (_, i) => `${i}${"x".repeat(200)}`);
+  vi.mocked(ipc.connectionsRepairNotice).mockResolvedValue({ repaired: names, check: [] });
+  render(<RepairNotice />);
+  const text = (await screen.findByRole("status")).textContent ?? "";
+  expect(text).toContain("and 3 more");
+  expect(text).not.toContain("x".repeat(61));
+  expect(text).not.toContain("5xx");
+});
+
 test("nothing to say: nothing shown, and a failed call shows nothing either", async () => {
   vi.mocked(ipc.connectionsRepairNotice).mockResolvedValue({ repaired: [], check: [] });
   const { container, unmount } = render(<RepairNotice />);

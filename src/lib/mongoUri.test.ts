@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import { parseConnectionUrl, toConnectionUrl } from "./connectionUrl";
-import { MONGO_ALLOWED_OPTIONS, MONGO_REFUSED_OPTIONS, parseMongoUri, toMongoUri } from "./mongoUri";
+import { MONGO_ALLOWED_OPTIONS, MONGO_REFUSED_OPTIONS, mongoUriPassword, parseMongoUri, toMongoUri } from "./mongoUri";
 import { sslModesFor } from "./ssl";
 import { strings } from "./strings";
 import type { ConnectionConfig } from "./types";
@@ -146,11 +146,8 @@ test("mongo_ssl_modes", () => {
 
 test("a password with a raw /, ? or # ends at its @, like the Node.js driver: no part of it in another field (#70)", () => {
   for (const [uri, password, host] of [
-    ["mongodb://alice:12/cret@db.example.com/shop", "12/cret", "db.example.com"],
-    ["mongodb://alice:12/cret@mongo7/shop", "12/cret", "mongo7"],
     ["mongodb://alice:pa?ss@db.example.com/shop", "pa?ss", "db.example.com"],
     ["mongodb://alice:pa#ss@db.example.com/shop", "pa#ss", "db.example.com"],
-    ["mongodb://alice:12?x=1@db.example.com/shop", "12?x=1", "db.example.com"],
     ["mongodb://alice:p@ss@db.example.com/shop", "p@ss", "db.example.com"],
   ]) {
     const r = parseMongoUri(uri);
@@ -158,6 +155,13 @@ test("a password with a raw /, ? or # ends at its @, like the Node.js driver: no
     expect(r.patch, uri).toMatchObject({ host, port: 27017, user: "alice", database: "shop" });
     expect(r.ignored, uri).toEqual([]);
   }
+  // After `user:digits` (a host:port), an "@" is refused, never read as a password's end: the
+  // start-up repair of saved connections reads that text the same way (#483).
+  for (const uri of ["mongodb://alice:12/cret@db.example.com/shop", "mongodb://alice:12?x=1@db.example.com/shop"]) {
+    expect(() => parseMongoUri(uri), uri).toThrow();
+  }
+  // Typed in the URI field, such a password still leaves the field (`takeUriPassword`).
+  expect(mongoUriPassword("mongodb://alice:12/cret@db.example.com/shop")).not.toBeNull();
 });
 
 test("a database name MongoDB cannot have is refused, not guessed (#70)", () => {
