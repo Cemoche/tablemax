@@ -186,7 +186,7 @@ test("error_and_retry", async () => {
 
 test("too_many_tables_message", async () => {
   // The cap is the backend's, checked before it reads the columns: its message is shown as it is.
-  const message = "schema big has 2001 tables; diagrams show up to 2000";
+  const message = "schema big has more than 2000 tables; diagrams show up to 2000";
   vi.mocked(ipc.schemaGraph).mockRejectedValue({ kind: "invalid", message });
   render(<DiagramTab workspace={ws()} tab={{ ...TAB, schema: "big" }} />);
   expect(await screen.findByRole("alert")).toHaveTextContent(message);

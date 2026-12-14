@@ -835,6 +835,70 @@ async fn reads_three_hundred_tables() {
     }
 }
 
+/// The server's own time limit stops the read: the error is the shared timeout one, the
+/// session's limit is left as it was, and a full read works once the limit is lifted.
+#[tokio::test]
+async fn server_side_time_limit_stops_the_read() {
+    const ROUNDS: usize = 15;
+    for t in targets().await {
+        for i in 0..150 {
+            let columns: Vec<String> = (1..40).map(|c| format!("c{c} VARCHAR(40) NULL")).collect();
+            t.run(&format!(
+                "CREATE TABLE t{i:03} (id INT PRIMARY KEY, {})",
+                columns.join(", ")
+            ))
+            .await;
+        }
+        let (variable, limit, off) = if t.mariadb {
+            ("max_statement_time", "0.001", "0")
+        } else {
+            ("max_execution_time", "1", "0")
+        };
+        // The session variable as the server prints it.
+        let value = |t: &Target| {
+            let sql = format!("SELECT CAST(@@session.{variable} AS CHAR)");
+            let session = t.session.clone();
+            async move {
+                let rs = session.execute(&sql).await.unwrap().result.unwrap();
+                match &rs.rows[0][0] {
+                    CellValue::Text(s) => s.clone(),
+                    other => format!("{other:?}"),
+                }
+            }
+        };
+        t.run(&format!("SET SESSION {variable}={limit}")).await;
+        let set = value(&t).await;
+        let mut timed_out = 0;
+        for round in 0..ROUNDS {
+            match t.graph_within(GraphLimits::DEFAULT).await {
+                Ok(_) => {}
+                Err(e) => {
+                    assert_eq!(e.kind, ErrorKind::Query, "{}: {e:?}", t.label);
+                    assert_eq!(
+                        e.message,
+                        format!("reading schema {} timed out", t.db),
+                        "{}: round {round}",
+                        t.label
+                    );
+                    timed_out += 1;
+                }
+            }
+            assert_eq!(
+                value(&t).await,
+                set,
+                "{}: the session limit changed in round {round}",
+                t.label
+            );
+        }
+        eprintln!("{}: {timed_out}/{ROUNDS} reads timed out", t.label);
+        assert!(timed_out >= 1, "{}: no read timed out", t.label);
+        t.run(&format!("SET SESSION {variable}={off}")).await;
+        let g = t.graph().await;
+        assert_eq!(g.tables.len(), 150, "{}", t.label);
+        assert!(g.tables.iter().all(|t| t.columns.len() == 40));
+    }
+}
+
 /// A type longer than the diagram shows is cut on the server, and says so.
 #[tokio::test]
 async fn long_type_is_cut() {

@@ -79,6 +79,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy, tests included (the Rust half of pnpm lint)
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - name: Clippy, the shipped configuration (no test-hooks feature)
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --lib --bins -- -D warnings
       - name: Start the test databases and sshd
         run: bash scripts/test-dbs.sh up
       - name: cargo test (same as pnpm test:rust)
