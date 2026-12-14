@@ -160,19 +160,19 @@ The `gh release view` check must print `no-release`; any other output (a release
 / network error) means you cannot tell: stop. `SHA` is normally `origin/main` itself; if other
 PRs were merged after the version PR, say so: tagging `SHA` releases without them.
 
-**Green CI and Portability on `SHA` itself.** The PR's runs tested the PR, not the commit
+**Green CI, Portability and Frontend on Windows on `SHA` itself.** The PR's runs tested the PR, not the commit
 `main` got; and a run on `main` is cancelled while still queued when a newer push to `main`
-supersedes it, so the commit to tag may have no finished run. Check both workflows on `SHA`:
+supersedes it, so the commit to tag may have no finished run. Check the three workflows on `SHA`:
 
 ```bash
-for wf in ci.yml portability.yml; do
+for wf in ci.yml portability.yml frontend-windows.yml; do
   echo "$wf: $(gh run list --commit "$SHA" --workflow "$wf" --json databaseId,status,conclusion \
     --jq 'if any(.[]; .conclusion == "success") then "green"
           else "NOT GREEN: \([.[] | "\(.databaseId) \(.status) \(.conclusion)"])" end')"
 done
 ```
 
-Both must print `green`. Otherwise (failed, cancelled, still running, or no run at all) do not
+All three must print `green`. Otherwise (failed, cancelled, still running, or no run at all) do not
 tag: a failure goes to its own issue; for a cancelled or missing run, ask the user (the
 maintainer) to re-run it on that commit (`gh run rerun <id>` of its cancelled run, or, while
 `SHA` is still `origin/main`, Actions → the workflow → "Run workflow" on `main`, then check the

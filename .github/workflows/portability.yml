@@ -1,7 +1,8 @@
 name: Portability
 
-# The code on Windows and macOS (spec distribution §3 A): clippy on both, vitest and tsc on
-# Windows. The Linux checks stay in ci.yml. Rust tests on Windows and macOS: jobs
+# The code on Windows and macOS (spec distribution §3 A): clippy on both. vitest and tsc on
+# Windows are frontend-windows.yml (#626), which also runs on frontend pull requests. The
+# Linux checks stay in ci.yml. Rust tests on Windows and macOS: jobs
 # rust-tests-windows and rust-tests-macos (plan distribution-01, Tasks 2 and 3).
 #
 # When it runs: the account gets about 20 concurrent jobs (5 on macOS), and with ~30 pull
@@ -70,25 +71,6 @@ permissions:
   contents: read
 
 jobs:
-  frontend-windows:
-    name: Frontend on Windows (vitest, tsc)
-    runs-on: windows-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          version: 10
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          check-latest: true # jsdom needs Node >= 22.22; a cached older 22.x would fail
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm test
-      - name: Type check (the TypeScript half of pnpm lint)
-        run: pnpm exec tsc --noEmit && pnpm exec tsc -p tsconfig.node.json --noEmit
-
   clippy:
     name: Clippy (${{ matrix.os }})
     strategy:
