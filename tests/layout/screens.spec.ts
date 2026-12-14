@@ -282,49 +282,7 @@ const SCREENS: Screen[] = [
  * up (another size, another element) the screen's test or the count fails. `match` starts
  * with the exact size(s) of the defect.
  */
-const TABLE = "workspace: table tab with the filter bar open";
-const SQL = "workspace: SQL editor tab with a result";
-const SPLIT = "workspace: split view, table and SQL editor";
-const ALL_SIZES = "(1280×800|1024×700|800×600) @(90|130)%";
-const KNOWN: (Known & { counts: Record<string, number>; what: string })[] = [
-  {
-    what: "the table tab's bottom bar overlaps itself in a narrow pane (table tab)",
-    // Data / Structure / Index sit under + Row, Filters, Columns and the row count.
-    match: /^\[(1024×700 @130%|800×600 @130%)\] covered: <button type=button( role=tab)?> "(Data|Structure|Index|\+ Row|Filters|Columns)"/,
-    issue: "#622",
-    counts: { [TABLE]: 6 },
-  },
-  {
-    what: "the table tab's bottom bar overlaps itself in a narrow pane (split view)",
-    match: /^\[(1024×700 @90%|800×600 @90%|1280×800 @130%|1024×700 @130%|800×600 @130%)\] covered: <button type=button( role=tab)?> "(Data|Structure|Index|\+ Row|Filters|Columns)"/,
-    issue: "#622",
-    counts: { [SPLIT]: 15 },
-  },
-  {
-    what: "the filter row's column, operator and value fields shrink under 80 px",
-    match: /^\[(800×600 @90%|1024×700 @130%|800×600 @130%)\] small: <(select|input type=text)> "(Column|Operator|Value) \d+"/,
-    issue: "#622",
-    counts: { [TABLE]: 5 },
-  },
-  {
-    what: "click target under 24 px: the filter row's checkbox is 14 × 14",
-    match: new RegExp(`^\\[${ALL_SIZES}\\] small: <input type=checkbox> "Use condition \\d+"`),
-    issue: "#622",
-    counts: { [TABLE]: 6 },
-  },
-  {
-    what: "click target under 24 px: a tab's close button is 20 × 20",
-    match: new RegExp(`^\\[${ALL_SIZES}\\] small: <button type=button> "Close [^"]+" \\[[^\\]]*, 20 × 20\\]`),
-    issue: "#622",
-    counts: { [SPLIT]: 6 },
-  },
-  {
-    what: "the workspace toolbar is wider than 615 px (800 × 600 at 130 %): the page scrolls sideways",
-    match: /^\[800×600 @130%\] (page-scroll|clipped: <button type=button> "(Close|Search tabs)")/,
-    issue: "#623",
-    counts: { [TABLE]: 2, [SQL]: 2, [SPLIT]: 3 },
-  },
-];
+const KNOWN: (Known & { counts: Record<string, number>; what: string })[] = [];
 
 for (const screen of SCREENS) {
   test(screen.name, async ({ page }) => {
