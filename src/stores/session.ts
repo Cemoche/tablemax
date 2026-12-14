@@ -815,7 +815,7 @@ export async function restoreSession(): Promise<void> {
  * whose query (or console batch, on a key-value workspace) is still running, and the imports
  * and exports in flight of those workspaces.
  */
-export function windowCloseTotals(): Omit<WindowCloseRequest, "quitting" | "saveFailed"> {
+export function windowCloseTotals(): Omit<WindowCloseRequest, "quitting" | "systemRequest" | "saveFailed"> {
   const pending = usePendingChanges.getState();
   const runs = useQueryRuns.getState().runs;
   // A console (key-value workspace) is a query tab too: its running batch is interrupted alike.
@@ -943,7 +943,11 @@ export function startSessionAutosave(): () => void {
     if (store.request) {
       // A question is open: hold again, open nothing and confirm nothing. A quit that arrives
       // meanwhile turns the question into the quit one.
-      if (request.quitting && !store.request.quitting) useWindowClose.setState({ request: { ...store.request, quitting: true } });
+      if (request.quitting && (!store.request.quitting || (request.systemRequest && !store.request.systemRequest))) {
+        useWindowClose.setState({
+          request: { ...store.request, quitting: true, systemRequest: request.systemRequest === true },
+        });
+      }
       try {
         await ipc.windowCloseHold();
       } catch {
@@ -967,7 +971,12 @@ export function startSessionAutosave(): () => void {
     }
     if (!held) return "unheld";
     const asked = totals ?? { count: 0, tabs: 0, unsure: true, tables: [], queries: 0, transfers: 0, unchecked: true };
-    const discard = await useWindowClose.getState().ask({ ...asked, quitting: request.quitting, saveFailed: false });
+    const discard = await useWindowClose.getState().ask({
+      ...asked,
+      quitting: request.quitting,
+      systemRequest: request.systemRequest === true,
+      saveFailed: false,
+    });
     if (discard) {
       discarded = true;
       return "quit";
@@ -1016,6 +1025,7 @@ export function startSessionAutosave(): () => void {
       const again = await useWindowClose.getState().ask({
         ...(totals ?? { count: 0, tabs: 0, unsure: true, tables: [], queries: 0, transfers: 0, unchecked: true }),
         quitting: request.quitting,
+        systemRequest: request.systemRequest === true,
         saveFailed: true,
       });
       if (!again) {

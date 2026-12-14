@@ -1615,6 +1615,11 @@ export const strings = {
       /** The pending state could not be read: nothing is known about what would be lost. */
       unchecked: "TableMax could not check what is pending in this window: closing may lose changes or interrupt work.",
       saveFailed: "The session could not be saved: this window's tabs may not come back at the next start.",
+      /**
+       * #585: macOS asked to quit for a log out, restart or shut down, and this question stopped
+       * it. It does not resume by itself, whatever the answer.
+       */
+      systemStopped: "The log out, restart or shut down of macOS was stopped: once you have chosen, start it again.",
     },
     // Plan 4 review fixes: the restored database could not be selected again.
     databaseFallback: (wanted: string, actual: string | null) =>
