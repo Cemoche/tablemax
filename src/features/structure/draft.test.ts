@@ -15,6 +15,7 @@ import {
   removeAddedColumn,
   renameTable,
   revertEntry,
+  sameName,
   toggleDropColumn,
   toggleDropIndex,
   updateAddedColumn,
@@ -187,4 +188,16 @@ test("renaming the table back to its name clears the rename", () => {
   d = renameTable(d, info, "order_lines");
   expect(d.rename).toBeNull();
   expect(renameTable(EMPTY_DRAFT, info, "").rename).toBeNull();
+});
+
+test("same name: exact on PostgreSQL and ClickHouse, case-insensitive on MySQL and SQL Server, ASCII on SQLite", () => {
+  expect(sameName("postgres", "note", "note")).toBe(true);
+  expect(sameName("postgres", "note", "Note")).toBe(false);
+  expect(sameName("clickHouse", "note", "Note")).toBe(false);
+  expect(sameName("mySql", "note", "NOTE")).toBe(true);
+  expect(sameName("mySql", "été", "ÉTÉ")).toBe(true);
+  expect(sameName("sqlServer", "note", "NOTE")).toBe(true);
+  expect(sameName("sqlite", "note", "NOTE")).toBe(true);
+  // SQLite folds A-Z only.
+  expect(sameName("sqlite", "été", "ÉTÉ")).toBe(false);
 });

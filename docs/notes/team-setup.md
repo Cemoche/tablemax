@@ -12,7 +12,9 @@ Plan: `docs/superpowers/plans/2026-10-17-tablemax-team-setup.md`. Branch `feat/t
 | Skills `/pick-issue`, `/work-issue`, `/ship`, `/issue-comment`, `/plan-to-issues`, `/new-issue` (free-text description → issue in the form's sections, on the board) | `.claude/skills/*/SKILL.md` | `gh` flags checked against `gh <cmd> --help` (gh 2.94) |
 | Plan → issues script | `scripts/plan-to-issues.mjs` | `scripts/plan-to-issues.test.mjs` (in `pnpm test`) |
 | CI: frontend, backend (clippy `--all-targets` + cargo test on the test databases), hygiene | `.github/workflows/ci.yml` | actionlint 1.7.7, YAML parse; **not run on GitHub yet** |
-| Secret scan of tracked files | `scripts/check-no-secrets.sh` (+ `.allow`) | run on the repo and on a throwaway repo with planted tokens |
+| Secret and personal-data check: tracked files, uncommitted content, every commit of a range | `scripts/check-no-secrets.sh` (+ `.allow`, `.files`: fake fixtures pinned by SHA-256) | `bash scripts/test-check-no-secrets.sh` (samples built at run time) |
+| Hook blocking a `git commit` / `git push` that would record or publish a secret | `.claude/hooks/check-secrets.sh` | `bash scripts/test-claude-hooks.sh` |
+| History scan of each PR / push to `main`: the check above + gitleaks 8.30.1 (SHA-256 pinned) | `.github/workflows/ci.yml` (Hygiene), `.gitleaks.toml` | local gitleaks run on a commit added then removed (#578) |
 | GitHub bootstrap | `scripts/github-bootstrap.sh` | `bash scripts/test-github-bootstrap.sh` (fake `gh`), `--dry-run` against the real repo |
 | Default labels in the issue forms (`type:task` + `status:ready`, `type:bug` + `status:triage`) | `.github/ISSUE_TEMPLATE/*.yml` | YAML parse |
 
@@ -73,7 +75,8 @@ source of truth (the skills set them); the Stage field is not synced automatical
 
 ## Known limits and open points
 
-- Private repo on a free plan: no branch protection, no required checks. The hooks, the
+- Public repo (since December 2026): a ruleset on `main` (pull requests only, squash merge,
+  no force push, no deletion) but no required approval and no required check. The hooks, the
   permission rules and the skills carry the discipline; CI is informative.
 - **Known cost, kept on purpose:** CI runs on every push to a non-`main` branch **and** on
   pull requests to `main`, so a push to a branch with an open PR runs the workflow twice (once

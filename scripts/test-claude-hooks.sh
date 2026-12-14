@@ -6,6 +6,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BLOCK="$ROOT/.claude/hooks/block-main-edits.sh"
 CONTEXT="$ROOT/.claude/hooks/session-context.sh"
+SECRETS="$ROOT/.claude/hooks/check-secrets.sh"
 BASH_BIN="$(command -v bash)"
 
 TMP="$(mktemp -d)"
@@ -135,6 +136,161 @@ else fail "block: git commit on issue branch (code=$code err=$err)"; fi
 run_hook "$BLOCK" "$(bash_input 'git status && git log --oneline -3 && git pull' "$REPO")"
 if [[ $code -eq 0 ]]; then ok "block: read-only git and pull on main are allowed"
 else fail "block: git status on main (code=$code err=$err)"; fi
+
+# ---------------------------------------------------------------- check-secrets.sh
+
+# A repository with its own copy of the hook and of the check (as in a real checkout), a bare
+# "origin" and an issue branch pushed once. Secret-shaped values are built at run time.
+SREPO="$TMP/secrets-repo"
+git init -q -b main "$SREPO"
+git -C "$SREPO" config user.email test@example.com
+git -C "$SREPO" config user.name test
+mkdir -p "$SREPO/.claude/hooks" "$SREPO/scripts" "$SREPO/src"
+cp "$SECRETS" "$SREPO/.claude/hooks/check-secrets.sh"
+cp "$ROOT/scripts/check-no-secrets.sh" "$SREPO/scripts/check-no-secrets.sh"
+echo "export const a = 1;" >"$SREPO/src/a.ts"
+git -C "$SREPO" add .claude scripts src
+git -C "$SREPO" commit -q -m init
+git init -q --bare "$TMP/secrets-origin.git"
+git -C "$SREPO" remote add origin "$TMP/secrets-origin.git"
+git -C "$SREPO" push -q origin main 2>/dev/null
+git -C "$SREPO" checkout -q -b issue-1-demo
+git -C "$SREPO" push -q -u origin issue-1-demo 2>/dev/null
+SHOOK="$SREPO/.claude/hooks/check-secrets.sh"
+MIX='aB3dE5gH7jK9mN1pQ2rS4tU6vW8xY0zA1bC2dE3fG4hJ5kL6'
+TOKEN="gh""p_${MIX:0:36}"
+
+run_hook "$SHOOK" "$(bash_input 'git status && ls' "$SREPO")"
+if [[ $code -eq 0 && -z $err ]]; then ok "secrets: commands other than commit and push pass silently"
+else fail "secrets: other command (code=$code err=$err)"; fi
+
+echo "export const t = \"$TOKEN\";" >"$SREPO/src/token.ts"
+run_hook "$SHOOK" "$(bash_input 'git add src/token.ts && git commit -m "feat: x"' "$SREPO")"
+if [[ $code -eq 2 && $err == *"src/token.ts:1 (untracked)  github-token"* && $err == *"rotate"* \
+   && $err != *"$TOKEN"* ]]; then ok "secrets: git add && git commit of a token is blocked, rule and path:line, no value"
+else fail "secrets: commit of a token (code=$code err=$err)"; fi
+
+git -C "$SREPO" add src/token.ts
+run_hook "$SHOOK" "$(bash_input "git -C '$SREPO' commit -m x" "$TMP")"
+if [[ $code -eq 2 && $err == *"src/token.ts:1 (staged)  github-token"* ]]; then
+  ok "secrets: git -C <dir> commit checks that directory's staged content"
+else fail "secrets: git -C commit (code=$code err=$err)"; fi
+git -C "$SREPO" rm -q --cached src/token.ts
+rm "$SREPO/src/token.ts"
+
+echo "export const b = 2;" >"$SREPO/src/b.ts"
+run_hook "$SHOOK" "$(bash_input 'git add src/b.ts && git commit -m "feat: b"' "$SREPO")"
+if [[ $code -eq 0 ]]; then ok "secrets: a clean commit passes"
+else fail "secrets: clean commit (code=$code err=$err)"; fi
+git -C "$SREPO" add src/b.ts
+git -C "$SREPO" commit -q -m "feat: b"
+
+# Added in one commit, removed in the next: the push still carries it in history.
+echo "export const t = \"$TOKEN\";" >"$SREPO/src/b.ts"
+git -C "$SREPO" commit -q -am "add a token"
+echo "export const b = 2;" >"$SREPO/src/b.ts"
+git -C "$SREPO" commit -q -am "remove it"
+run_hook "$SHOOK" "$(bash_input 'git push' "$SREPO")"
+if [[ $code -eq 2 && $err == *"src/b.ts:1 (commit "*")  github-token"* && $err != *"$TOKEN"* ]]; then
+  ok "secrets: git push of a token added then removed in unpushed commits is blocked"
+else fail "secrets: push history (code=$code err=$err)"; fi
+git -C "$SREPO" reset -q --hard origin/issue-1-demo
+
+echo "export const c = 3;" >"$SREPO/src/c.ts"
+git -C "$SREPO" add src/c.ts
+git -C "$SREPO" commit -q -m "clean"
+start=$(date +%s%N)
+run_hook "$SHOOK" "$(bash_input 'git push -u origin issue-1-demo' "$SREPO")"
+ms=$(( ($(date +%s%N) - start) / 1000000 ))
+if [[ $code -eq 0 ]]; then ok "secrets: git push of clean commits passes (${ms} ms)"
+else fail "secrets: clean push (code=$code err=$err)"; fi
+
+git -C "$SREPO" branch -q other
+git -C "$SREPO" checkout -q other
+name='al''ice'
+echo "/home/$name/x" >"$SREPO/src/c.ts"
+git -C "$SREPO" commit -q -am "personal path"
+git -C "$SREPO" checkout -q issue-1-demo
+run_hook "$SHOOK" "$(bash_input 'git push origin other:other' "$SREPO")"
+if [[ $code -eq 2 && $err == *"src/c.ts:1 (commit "*")  home-path"* ]]; then
+  ok "secrets: git push of another branch checks that branch, not HEAD"
+else fail "secrets: push refspec (code=$code err=$err)"; fi
+
+run_hook "$SHOOK" "$(bash_input 'git commit -m x' "$TMP/other-repo")"
+if [[ $code -eq 0 ]]; then ok "secrets: another repository is not checked"
+else fail "secrets: other repo (code=$code err=$err)"; fi
+
+cp "$SREPO/scripts/check-no-secrets.sh" "$TMP/check.bak"
+printf '#!/usr/bin/env bash\necho "check-no-secrets: git grep failed (exit 128)" >&2\nexit 2\n' \
+  >"$SREPO/scripts/check-no-secrets.sh"
+echo "x" >"$SREPO/src/d.ts"
+run_hook "$SHOOK" "$(bash_input 'git add src/d.ts && git commit -m d' "$SREPO")"
+if [[ $code -eq 0 && $err == *"could not run"* && $err == *"git grep failed"* ]]; then
+  ok "secrets: a failure of the check allows the command and says why"
+else fail "secrets: check failure (code=$code err=$err)"; fi
+cp "$TMP/check.bak" "$SREPO/scripts/check-no-secrets.sh"
+rm "$SREPO/src/d.ts"
+
+run_hook "$SHOOK" "$(bash_input 'git commit -m x' "$SREPO")" "$TMP/bin-nojq"
+if [[ $code -eq 0 && $err == *"jq"* ]]; then ok "secrets: without jq it allows and warns"
+else fail "secrets: without jq (code=$code err=$err)"; fi
+
+# How agents really call git: from another directory with `cd W &&`, with global options,
+# through a path or a nested shell. The session's cwd is the main checkout; W is a worktree.
+W="$TMP/secrets-wt"
+git -C "$SREPO" worktree add -q -b issue-2-wt "$W" origin/issue-1-demo 2>/dev/null
+echo "export const t = \"$TOKEN\";" >"$W/src/leak.ts"
+git -C "$W" add src/leak.ts
+forms=(
+  "cd '$W' && git commit -m x"
+  "cd $W; git add src/leak.ts && git commit -m x"
+  "git -c core.pager=cat commit -m x"
+  "git --no-pager commit -m x"
+  "git --git-dir=.git commit -m x"
+  "/usr/bin/git commit -m x"
+  "sg docker -c 'git commit -m x'"
+  "bash -c \"git commit -m x\""
+)
+for form in "${forms[@]}"; do
+  case $form in cd*) at="$SREPO" ;; *) at="$W" ;; esac
+  run_hook "$SHOOK" "$(bash_input "$form" "$at")"
+  if [[ $code -eq 2 && $err == *"src/leak.ts:1 (staged)  github-token"* ]]; then ok "secrets: blocked: $form"
+  else fail "secrets: not blocked: $form (code=$code err=$err)"; fi
+done
+run_hook "$SHOOK" "$(bash_input 'cd "$WORKTREE" && git commit -m x' "$SREPO")"
+if [[ $code -eq 2 && $err == *"cannot tell which repository"* && $err == *"git -C"* ]]; then
+  ok "secrets: a cd that cannot be resolved blocks with 'use git -C'"
+else fail "secrets: unresolved cd (code=$code err=$err)"; fi
+git -C "$W" rm -q --cached src/leak.ts
+rm "$W/src/leak.ts"
+
+run_hook "$SHOOK" "$(bash_input "git commit -m 'docs: see /home/$name/notes'" "$W")"
+if [[ $code -eq 2 && $err == *"commit message:1  home-path"* ]]; then ok "secrets: a -m message is checked"
+else fail "secrets: -m message (code=$code err=$err)"; fi
+run_hook "$SHOOK" "$(bash_input "$(printf "git commit -F - <<'EOF'\ndocs: x\n\nwrite to %s@%s\nEOF" "$name" "acme-corp.io")" "$W")"
+if [[ $code -eq 2 && $err == *"commit message:3  personal-email"* ]]; then ok "secrets: a heredoc message is checked"
+else fail "secrets: heredoc message (code=$code err=$err)"; fi
+
+corp='acme-corp''.io'
+git -C "$W" config user.email "$name@$corp"
+run_hook "$SHOOK" "$(bash_input 'git commit -m x' "$W")"
+if [[ $code -eq 2 && $err == *"commit author: the mail is not a no-reply"* && $err != *"acme-corp"* ]]; then
+  ok "secrets: a commit with a personal identity is blocked, without printing it"
+else fail "secrets: commit identity (code=$code err=$err)"; fi
+echo x >"$W/src/e.ts"
+git -C "$W" add src/e.ts
+git -C "$W" commit -q -m "personal identity"
+git -C "$W" config user.email test@example.com
+run_hook "$SHOOK" "$(bash_input "cd '$W' && git push -u origin HEAD" "$SREPO")"
+if [[ $code -eq 2 && $err == *"author: the mail is not a no-reply"* ]]; then ok "secrets: cd W && git push of a commit with a personal identity is blocked"
+else fail "secrets: push identity (code=$code err=$err)"; fi
+
+echo "export const t = \"$TOKEN\";" >"$W/src/untracked.ts"
+run_hook "$SHOOK" "$(bash_input 'git status && git commit -m x' "$W")"
+if [[ $code -eq 2 && $err == *"src/untracked.ts:1 (untracked)"* && $err == *"UNTRACKED file"* ]]; then
+  ok "secrets: an untracked file is reported as such"
+else fail "secrets: untracked message (code=$code err=$err)"; fi
+rm "$W/src/untracked.ts"
 
 # ---------------------------------------------------------------- session-context.sh
 

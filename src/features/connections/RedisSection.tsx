@@ -3,7 +3,7 @@ import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import type { ConnectionConfig } from "../../lib/types";
 import { blankRedis, redisDatabaseError, redisSeparatorError } from "./connectionDraft";
-import { fieldClass, inlineLabelClass, labelClass, rowClass } from "./formStyles";
+import { fieldBaseClass, fieldClass, inlineLabelClass, labelClass, rowClass } from "./formStyles";
 
 // The Redis line of the connection form (plan redis-01 Task 2, spec §4 "Connexion"): the
 // database, which is an index, and the key separator of the sidebar's tree (spec R7). It
@@ -59,7 +59,7 @@ export function RedisSection({ cfg, onPatch }: Props) {
           </label>
           <input
             id="cf-redis-separator"
-            className={`${fieldClass} w-24 shrink-0 font-mono`}
+            className={`${fieldBaseClass} w-24 shrink-0 font-mono`}
             value={settings.separator}
             placeholder={strings.redisForm.separatorPlaceholder}
             aria-invalid={separatorError ? true : undefined}

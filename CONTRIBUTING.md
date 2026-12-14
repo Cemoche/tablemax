@@ -81,11 +81,61 @@ acceptée sous cette même licence.
   (c'est le propriétaire qui merge).
 - Committer un secret (jeton, mot de passe réel, clé privée).
 
-Aucune protection de branche n'est configurée sur GitHub pour l'instant. Les
-garde-fous sont côté Claude Code (hook qui refuse l'édition et les commits sur `main`,
-permissions qui demandent avant `git push` et les écritures GitHub, et refusent `--force` et
-les pushs sur `main`) et la CI, qui
-signale mais ne bloque pas. Sans Claude, ces règles tiennent par convention.
+Côté GitHub : un ruleset sur `main` (modifications seulement par pull request, squash merge
+seulement, ni force push ni suppression ; aucune approbation ni check obligatoire), le secret
+scanning avec push protection, les alertes Dependabot, le signalement privé de vulnérabilités
+([`SECURITY.md`](SECURITY.md)) et l'approbation par un mainteneur de chaque exécution de
+workflow d'un contributeur extérieur. Côté Claude Code : un hook qui refuse l'édition et les
+commits sur `main`, un hook qui bloque un commit ou un push contenant un secret, des
+permissions qui demandent avant `git push` et les écritures GitHub et refusent `--force` et
+les pushs sur `main`. La CI signale (les checks ne sont pas obligatoires) : le propriétaire
+ne merge qu'une PR verte.
+
+### Secrets
+
+Ce qui est vérifié, avec les mêmes règles à chaque étape (`scripts/check-no-secrets.sh`) :
+clés privées (PEM, OpenSSH, PGP, PuTTY), jetons GitHub, Anthropic, OpenAI, AWS, Google,
+Slack, Stripe, npm, JWT, URL ou `NOM=valeur` (`DB_PASSWORD=…`) avec un mot de passe qui n'est
+pas une valeur de test documentée, chemins de dossier personnel (`/home/<nom>`, `/Users/<nom>`, `C:\Users\<nom>`,
+sauf `/home/demo/` et autres noms génériques) et adresses e-mail (sauf `example.com`, `.test`,
+no-reply). Dans le contenu des fichiers (binaires compris ; seuls les deux fichiers de lock
+sont ignorés), les noms de fichiers, les cibles de liens symboliques et les messages de
+commit ; l'adresse de l'auteur d'un commit doit être une adresse no-reply (bloquant dans le
+hook, simple avertissement en CI).
+
+Ce que la garde ne voit PAS : le texte des issues, PR et commentaires (seul le secret
+scanning de GitHub y cherche les jetons des fournisseurs) ; le contenu d'un fichier listé
+ou d'une ligne autorisée ; les fichiers UTF-16 ; une valeur encodée en base64 ou découpée ;
+un secret d'une forme qu'aucune règle ne connaît. Les exceptions sont bornées : fichiers
+listés seulement sous `src-tauri/tests/fixtures/` ou `tests/`, textes autorisés d'au moins
+20 caractères ; une PR qui modifie la garde demande l'accord explicite du propriétaire.
+
+- **Avant un commit ou un push** (agents Claude) : le hook `.claude/hooks/check-secrets.sh`
+  vérifie ce qui va être commité (indexé, modifié, non suivi) ou poussé (chaque commit pas
+  encore sur le serveur) et bloque en nommant la règle et `fichier:ligne`, jamais la valeur.
+  À la main : `bash scripts/check-no-secrets.sh --uncommitted` puis
+  `bash scripts/check-no-secrets.sh --commits HEAD --not --remotes`.
+- **En CI** (job Hygiene) : l'arbre, puis chaque commit de la PR (ou du push sur `main`)
+  avec ces règles et avec [gitleaks](https://github.com/gitleaks/gitleaks) (version et
+  SHA-256 épinglés, `.gitleaks.toml`). Une valeur ajoutée puis retirée dans la même PR fait
+  échouer la PR : elle reste dans l'historique public.
+- **Sur GitHub** : la push protection refuse un push contenant un jeton d'un fournisseur connu.
+
+Ajouter un fichier de test faux par construction (clé générée pour un test, export
+chiffré d'une connexion fictive) : d'abord, le générer à l'exécution si possible
+(`scripts/test-secrets.sh` → `.test-secrets/`). Sinon, l'ajouter avec sa ligne
+`<sha256>  <chemin>` (`sha256sum <chemin>`) et un commentaire qui dit pourquoi il est faux
+dans `scripts/check-no-secrets.files`, dans le même commit ; s'il est en texte et que
+gitleaks le signale, une entrée dans `.gitleaks.toml` (une règle, le chemin exact, la valeur
+exacte). Une seule ligne fausse : `scripts/check-no-secrets.allow`. Toute exception se relit
+dans la PR.
+
+Si le hook, la CI ou la push protection refuse : retirer la valeur ; si elle était réelle,
+la révoquer et la remplacer tout de suite (elle est compromise). Un commit pas encore poussé
+se corrige localement (amend, ou `git reset --soft <dernier commit poussé>` puis un nouveau
+commit). Un commit déjà poussé ne se répare pas par un nouveau commit : prévenir le
+propriétaire. Ne jamais contourner (pas de bypass de la push protection, pas de chaîne
+découpée, pas d'exception pour passer).
 
 ### Ajouter une issue
 
@@ -176,10 +226,56 @@ accepted under the same license.
   `git merge origin/main`, not a rebase; merge a PR (the owner merges).
 - Commit a secret (token, real password, private key).
 
-No branch protection is configured on GitHub yet. The guards
-live in Claude Code (a hook refusing edits and commits on `main`, permissions that ask before
-`git push` and GitHub writes and deny `--force` and pushes to `main`) and in CI, which reports but does not block.
-Without Claude, these rules hold by convention.
+On GitHub: a ruleset on `main` (changes only through a pull request, squash merge only, no
+force push, no deletion; no required approval and no required check), secret scanning with
+push protection, Dependabot alerts, private vulnerability reporting ([`SECURITY.md`](SECURITY.md))
+and a maintainer's approval of every workflow run of an outside contributor. In Claude Code:
+a hook refusing edits and commits on `main`, a hook blocking a commit or push that holds a
+secret, permissions that ask before `git push` and GitHub writes and deny `--force` and
+pushes to `main`. CI reports (its checks are not required): the owner merges green PRs only.
+
+### Secrets
+
+What is checked, with the same rules at every step (`scripts/check-no-secrets.sh`): private
+keys (PEM, OpenSSH, PGP, PuTTY), GitHub, Anthropic, OpenAI, AWS, Google, Slack, Stripe and npm
+tokens, JWTs, URLs or `NAME=value` (`DB_PASSWORD=…`) with a password that is not a documented
+test value, home directory paths
+(`/home/<name>`, `/Users/<name>`, `C:\Users\<name>`, except `/home/demo/` and other generic
+names) and mail addresses (except `example.com`, `.test`, no-reply). In file contents (binary
+files too; only the two lock files are skipped), file names, symbolic link targets and commit
+messages; a commit's author mail must be a no-reply address (blocking in the hook, a warning
+in CI).
+
+What the guard does NOT see: issue, PR and comment text (only GitHub's secret scanning looks
+there, for provider tokens); the content of a listed file or of an allowed line; UTF-16
+files; a base64-encoded or split value; a secret in a shape no rule knows. Exceptions are
+bounded: listed files only under `src-tauri/tests/fixtures/` or `tests/`, allowed texts of at
+least 20 characters; a PR that changes the guard needs the owner's explicit OK.
+
+- **Before a commit or push** (Claude agents): the `.claude/hooks/check-secrets.sh` hook checks
+  what is about to be committed (staged, modified, untracked) or pushed (every commit not on
+  the server yet) and blocks, naming the rule and `file:line`, never the value. By hand:
+  `bash scripts/check-no-secrets.sh --uncommitted`, then
+  `bash scripts/check-no-secrets.sh --commits HEAD --not --remotes`.
+- **In CI** (Hygiene job): the tree, then every commit of the PR (or of the push to `main`)
+  with these rules and with [gitleaks](https://github.com/gitleaks/gitleaks) (version and
+  SHA-256 pinned, `.gitleaks.toml`). A value added then removed in the same PR fails the PR:
+  it stays in the public history.
+- **On GitHub**: push protection refuses a push holding a known provider's token.
+
+Adding a test file that is fake by construction (a key generated for a test, an encrypted
+export of a made-up connection): first, generate it at run time if you can
+(`scripts/test-secrets.sh` → `.test-secrets/`). Otherwise add it with its `<sha256>  <path>`
+line (`sha256sum <path>`) and a comment saying why it is fake in
+`scripts/check-no-secrets.files`, in the same commit; if it is text and gitleaks flags it,
+an entry in `.gitleaks.toml` (one rule, the exact path, the exact value). A single fake line:
+`scripts/check-no-secrets.allow`. Every exception is reviewed in the PR.
+
+When the hook, CI or push protection refuses: remove the value; if it was real, revoke and
+replace it at once (it is compromised). A commit not pushed yet can be fixed locally (amend,
+or `git reset --soft <last pushed commit>` and commit again). A commit already pushed is not
+fixed by a new commit: tell the owner. Never work around it (no push protection bypass, no
+split string, no exception just to get through).
 
 ### Adding an issue
 

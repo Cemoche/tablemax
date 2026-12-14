@@ -327,7 +327,9 @@ fn map_err(e: &MyError, live: bool) -> AppError {
                 2002 | 2003 | 2013 | 2006 | 1053 | 1927 | 4031 => ErrorKind::ConnectionLost,
                 _ => ErrorKind::Query,
             };
-            AppError::new(kind, se.message.clone()).with_code(se.code)
+            AppError::new(kind, se.message.clone())
+                .with_code(se.code)
+                .with_sqlstate(se.state.clone())
         }
         MyError::Io(_) | MyError::Driver(mysql_async::DriverError::ConnectionClosed) => {
             AppError::new(
@@ -538,11 +540,23 @@ fn build_opts(p: &ConnectParams, ssl: Option<SslOpts>) -> Opts {
 /// Routed (`route`): mysql_async dials TCP itself, so the connection goes through a
 /// one-shot relay opened for it alone (`relay::OneShot`), which forwards one connection,
 /// and only one that comes from this process.
+///
+/// The server picks the authentication plugin (#520). The ones mysql_async refuses are
+/// outer errors in TableMax's words (`login_refusal`), and so is a panic of the driver on
+/// what a server sends while logging in (mysql_common panics on a parsec exchange, a
+/// malformed RSA key, a second switch after parsec…): it never reaches the caller, and
+/// the error carries none of its text.
 async fn try_conn(opts: &Opts, route: Option<&Route>) -> AppResult<Result<Conn, MyError>> {
     let timed = |opts: Opts| async move {
-        tokio::time::timeout(CONNECT_TIMEOUT, Conn::new(opts))
-            .await
-            .map_err(|_| AppError::new(ErrorKind::Connection, "connection timed out"))
+        // Nothing of the panicked future is used again: it is dropped as it is.
+        let connecting =
+            futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(Conn::new(opts)));
+        match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
+            Err(_) => Err(AppError::new(ErrorKind::Connection, "connection timed out")),
+            Ok(Err(_panic)) => Err(AppError::new(ErrorKind::Connection, LOGIN_FAILED)),
+            Ok(Ok(Err(e))) => login_refusal(&e).map_or(Ok(Err(e)), Err),
+            Ok(Ok(Ok(conn))) => Ok(Ok(conn)),
+        }
     };
     let Some(route) = route else {
         return timed(opts.clone()).await;
@@ -560,6 +574,55 @@ async fn try_conn(opts: &Opts, route: Option<&Route>) -> AppResult<Result<Conn, 
         return Err(dropped);
     }
     Ok(res)
+}
+
+/// A panic of the driver while connecting (see `try_conn`).
+const LOGIN_FAILED: &str = "this server's login exchange is one TableMax cannot complete \
+                            (an authentication method it does not support, such as parsec, \
+                            or a malformed reply)";
+
+/// The authentication plugins mysql_async refuses, said in TableMax's words: of the
+/// server's text, only a plugin name made of plain characters is shown.
+fn login_refusal(e: &MyError) -> Option<AppError> {
+    let message = match e {
+        // Never answered, even over TLS: nothing is sent once the server asks for it.
+        MyError::Driver(DriverError::CleartextPluginDisabled) => {
+            "this server asks for mysql_clear_password authentication, which sends the \
+             password as is: TableMax refuses it"
+                .to_string()
+        }
+        MyError::Driver(DriverError::MysqlOldPasswordDisabled) => {
+            "this server asks for mysql_old_password authentication, which is insecure: \
+             TableMax refuses it"
+                .to_string()
+        }
+        MyError::Driver(DriverError::UnknownAuthPlugin { name }) if plain_plugin_name(name) => {
+            format!(
+                "this server asks for {name} authentication, which TableMax does not support yet"
+            )
+        }
+        MyError::Driver(DriverError::UnknownAuthPlugin { .. }) => {
+            "this server asks for an unknown authentication method, which TableMax does not \
+             support"
+                .to_string()
+        }
+        // Only the authentication steps raise it (e.g. a second change of plugin).
+        MyError::Driver(DriverError::UnexpectedPacket { .. }) => {
+            "unexpected reply from the server during authentication (TableMax follows one \
+             change of authentication method, not more)"
+                .to_string()
+        }
+        _ => return None,
+    };
+    Some(AppError::new(ErrorKind::Auth, message))
+}
+
+/// A plugin name as the servers name them (`dialog`, `auth_gssapi_client`).
+fn plain_plugin_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 async fn open_conn(opts: &Opts, route: Option<&Route>) -> AppResult<Conn> {
@@ -2312,13 +2375,20 @@ impl MySession {
     ) -> AppResult<ApplyOutcome> {
         let live = |e: MyError| map_err(&e, true);
         // Bounded lock waits for this transaction only: the session's value is restored.
-        conn.query_drop(format!(
-            "SET {LOCK_WAIT_VAR} = @@SESSION.innodb_lock_wait_timeout, \
-             SESSION innodb_lock_wait_timeout = {}",
-            dml::apply_lock_timeout_secs()
-        ))
-        .await
-        .map_err(live)?;
+        let bound = conn
+            .query_drop(format!(
+                "SET {LOCK_WAIT_VAR} = @@SESSION.innodb_lock_wait_timeout, \
+                 SESSION innodb_lock_wait_timeout = {}",
+                dml::apply_lock_timeout_secs()
+            ))
+            .await;
+        if let Err(e) = bound {
+            // No change was sent yet: a connection the server closed while it was idle is
+            // only found out by this first statement.
+            let e = live(e);
+            self.note_loss(&e);
+            return dml::lost_before_sending(e);
+        }
         let out = self
             .apply_tx(conn, json_cache, stmts, expect_one, my_seq)
             .await;
@@ -2348,7 +2418,12 @@ impl MySession {
         my_seq: u64,
     ) -> AppResult<ApplyOutcome> {
         let live = |e: MyError| map_err(&e, true);
-        conn.query_drop("START TRANSACTION").await.map_err(live)?;
+        if let Err(e) = conn.query_drop("START TRANSACTION").await {
+            // No change was sent yet.
+            let e = live(e);
+            self.note_loss(&e);
+            return dml::lost_before_sending(e);
+        }
         let mut affected = Vec::with_capacity(stmts.len());
         for (i, stmt) in stmts.iter().enumerate() {
             let mut result = if stmt.params.is_empty() {
@@ -3815,7 +3890,7 @@ impl Session for MySession {
     async fn apply(&self, stmts: &[Statement], expect_one: &[bool]) -> AppResult<ApplyOutcome> {
         dml::check_apply_args(stmts, expect_one)?;
         if self.lost.load(Ordering::SeqCst) {
-            return Err(Self::gone());
+            return dml::lost_before_sending(Self::gone());
         }
         let mut guard = self.inner.lock().await;
         let inner = &mut *guard;
@@ -5649,6 +5724,48 @@ mod tests {
     }
 
     #[test]
+    fn login_refusals_name_only_plain_plugins() {
+        let refusal = |e: DriverError| login_refusal(&MyError::Driver(e)).unwrap();
+        let named = refusal(DriverError::UnknownAuthPlugin {
+            name: "auth_gssapi_client".into(),
+        });
+        assert_eq!(named.kind, ErrorKind::Auth);
+        assert!(
+            named.message.contains("asks for auth_gssapi_client authentication"),
+            "{}",
+            named.message
+        );
+        let long = "a".repeat(65);
+        for name in ["", "Dialog", "two words", "<b>re-enter</b>", long.as_str()] {
+            let e = refusal(DriverError::UnknownAuthPlugin { name: name.into() });
+            assert!(e.message.contains("an unknown authentication method"), "{name:?}");
+            assert!(name.is_empty() || !e.message.contains(name), "{name:?}");
+        }
+        assert_eq!(refusal(DriverError::CleartextPluginDisabled).kind, ErrorKind::Auth);
+        assert!(login_refusal(&MyError::Driver(DriverError::ConnectionClosed)).is_none());
+    }
+
+    #[test]
+    fn sessions_never_answer_clear_or_old_passwords() {
+        let p = ConnectParams {
+            kind: crate::driver::DriverKind::MySql,
+            host: "h".into(),
+            port: 3306,
+            user: "u".into(),
+            password: Some("pw".into()),
+            database: None,
+            sqlite_path: None,
+            ssl: SslConfig::default(),
+            tunnel: None,
+            mongo: None,
+            traffic: None,
+        };
+        let opts = build_opts(&p, None);
+        assert!(!opts.enable_cleartext_plugin());
+        assert!(opts.secure_auth());
+    }
+
+    #[test]
     fn unsigned_type_name_and_error_codes() {
         let e = MyError::Server(mysql_async::ServerError {
             code: 1317,
@@ -5690,6 +5807,16 @@ mod tests {
             state: "HY000".into(),
         });
         assert_eq!(map_err(&e, true).kind, ErrorKind::Query);
+        // Its code is kept for the backend (a kill refused for lack of privilege).
+        assert_eq!(map_err(&e, true).code, Some(1095));
+        assert_eq!(map_err(&e, true).sqlstate.as_deref(), Some("HY000"));
+        // Both stay in the backend.
+        assert_eq!(
+            serde_json::to_string(&map_err(&e, true)).unwrap(),
+            r#"{"kind":"query","message":"You are not owner of thread 7"}"#
+        );
+        let closed = map_err(&MyError::Driver(mysql_async::DriverError::ConnectionClosed), true);
+        assert_eq!((closed.code, closed.sqlstate), (None, None));
     }
 
     /// The target of a bulk insert is refused unless a ROLLBACK takes its rows back for

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
+import { tipIfCut } from "../../lib/tooltip";
 import type { AppError, ObjectRef, TableInfo } from "../../lib/types";
 import { indexDetails } from "./indexDetails";
 import { Empty, badge, td, th } from "./tableStyles";
@@ -69,7 +70,12 @@ export function IndexView({ workspaceId, object }: { workspaceId: string; object
                 </td>
                 <td className={td}>{i.columns.join(", ")}</td>
                 <td className={td}>{i.unique ? s.yes : s.no}</td>
-                <td className={`${td} font-mono`}>{d.type}</td>
+                <td className={`${td} font-mono`}>
+                  {/* Server data (a skip index's type may be long): a text node, cut, in full on hover. */}
+                  <span className="block max-w-[28ch] truncate" {...tipIfCut(d.type)}>
+                    {d.type}
+                  </span>
+                </td>
                 <td className={`${td} font-mono`}>{d.condition}</td>
               </tr>
             );

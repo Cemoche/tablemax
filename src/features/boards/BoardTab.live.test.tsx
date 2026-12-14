@@ -1,5 +1,6 @@
 // The live board (metrics boards étape 1, Task 10): the board tab with its runner mounted.
 // The backend is mocked under its wire names (`boardSessionOpen`, `boardQuery`); time is fake.
+import { EditorView } from "@codemirror/view";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import limits from "../../lib/board-limits.json";
@@ -17,6 +18,12 @@ import { MAX_WIDGETS } from "./limits";
 import { RESUME_STAGGER_MS } from "./scheduler";
 
 vi.mock("../../lib/ipc");
+
+// CodeMirror (the widget editor's query field) measures text ranges, which jsdom does not lay out.
+if (!Range.prototype.getClientRects) {
+  Range.prototype.getClientRects = () => [] as unknown as DOMRectList;
+  Range.prototype.getBoundingClientRect = () => new DOMRect();
+}
 
 const S = strings.boards;
 const F = S.frame;
@@ -454,6 +461,63 @@ test("the widgets only ever use the board commands: an inventory of the backend 
   await settle();
   fireEvent.keyDown(button(strings.boardLayout.resize("Widget a")), { key: "ArrowDown" });
   await settle();
+  // Widgets added (after a preview), edited, duplicated and deleted (Task 12). Editing or
+  // deleting a widget whose query is on the wire cancels that query; its late answer is
+  // written nowhere.
+  vi.mocked(ipc.catalogGet).mockResolvedValue({ schema: "public", tables: [] });
+  const E = S.edit;
+  const form = () => document.querySelector<HTMLFormElement>('form[role="dialog"]') as HTMLFormElement;
+  const setSql = (text: string) =>
+    act(() => {
+      const v = EditorView.findFromDOM(form().querySelector(".cm-content") as HTMLElement) as EditorView;
+      v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: text } });
+    });
+  const save = async () => {
+    fireEvent.click(within(form()).getByRole("button", { name: strings.widgetEditor.save }));
+    await settle();
+  };
+  const choose = (title: string, item: string) => {
+    fireEvent.click(within(screen.getByRole("region", { name: title })).getByRole("button", { name: F.actions }));
+    fireEvent.click(screen.getByRole("menuitem", { name: item }));
+  };
+  fireEvent.click(button(E.addWidget));
+  setSql("select c");
+  fireEvent.click(
+    within(form())
+      .getAllByRole("button")
+      .find((b) => b.textContent === strings.widgetEditor.run) as HTMLElement,
+  );
+  await settle();
+  await save();
+  expect(frame("1")).toBeInTheDocument();
+  let late!: (outcome: StatementOutcome) => void;
+  answers["select b"] = () => new Promise((resolve) => (late = resolve));
+  choose("Widget b", F.refresh);
+  await settle();
+  expect(runState().widgets.b.status).toBe("running");
+  const cancelCount = () => vi.mocked(ipc.sqlCancel).mock.calls.length;
+  let cancelsBefore = cancelCount();
+  choose("Widget b", E.edit);
+  setSql("select b2");
+  await save();
+  expect(cancelCount()).toBe(cancelsBefore + 1);
+  await act(async () => late(rows(999)));
+  await settle();
+  delete answers["select b"];
+  answers["select c"] = () => new Promise((resolve) => (late = resolve));
+  choose("Widget 1", E.duplicate);
+  await settle();
+  cancelsBefore = cancelCount();
+  choose("Widget 1 copy", E.delete);
+  fireEvent.click(within(screen.getByRole("dialog")).getByRole("button", { name: E.deleteConfirm }));
+  await settle();
+  expect(cancelCount()).toBe(cancelsBefore + 1);
+  await act(async () => late(rows(999)));
+  await settle();
+  delete answers["select c"];
+  expect(screen.queryByText("999")).toBeNull();
+  expect(Object.keys(runState().widgets).sort()).toEqual(["a", "b", "n", stored.get("b1")?.widgets[3].id].sort());
+  expect(count("select b2")).toBe(1);
   // Another tab, and back; hidden, and shown.
   patch({ activeTabId: "q1" });
   await advance(10 * SEC);
@@ -510,8 +574,9 @@ test("the widgets only ever use the board commands: an inventory of the backend 
 
   const widgetCommands = ["boardQuery", "boardSessionOpen", "sqlCancel", "sqlSessionClose"];
   const documentCommands = ["boardGet", "boardSave", "boardsList"];
-  // The workspace's own: the database switch, the reconnect, the close.
-  const others = ["schemasList", "workspaceClose", "workspaceReconnect", "workspaceSwitchDatabase"];
+  // The workspace's own: the database switch, the reconnect, the close; and the widget
+  // editor's completion, which reads the schema's catalog as the SQL tabs do (no query).
+  const others = ["catalogGet", "schemasList", "workspaceClose", "workspaceReconnect", "workspaceSwitchDatabase"];
   expect(called()).toEqual([...widgetCommands, ...documentCommands, ...others].sort());
   // Named, because it is the promise: never the SQL tabs' run path, never a write path.
   expect(ipc.sqlExecute).not.toHaveBeenCalled();

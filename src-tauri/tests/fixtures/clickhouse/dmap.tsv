@@ -1,0 +1,3 @@
+d	sd	t	st
+Dynamic	String	Dynamic	String
+{'k\t':'v\''}	{\'k\\t\':\'v\\\'\'}	(\'x\\ty\', 1)	(\'x\\ty\', 1)
