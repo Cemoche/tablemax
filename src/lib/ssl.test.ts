@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
-import { connectionTlsRisk, defaultSslMode, defaultSslModeFor, isLocalHost, sslModesFor, tlsRisk } from "./ssl";
-import type { DriverKind, SslMode } from "./types";
+import { connectionTlsRisk, defaultSslMode, defaultSslModeFor, isLocalHost, sessionTlsRisk, sslModesFor, tlsRisk } from "./ssl";
+import type { DriverKind, SessionSecurity, SslMode, TlsState } from "./types";
 
 // Same cases as default_ssl_mode_verifies_remote_direct_hosts_only (driver/tls.rs).
 test("remote hosts reached directly default to verifyFull, over SSH to prefer", () => {
@@ -163,4 +163,62 @@ test("connectionTlsRisk: mongodb+srv with disable is clear text, with require it
   expect(connectionTlsRisk(cfg("disable"))).toBe("cleartext");
   expect(connectionTlsRisk(cfg("require"))).toBe("unverified");
   expect(connectionTlsRisk(cfg("verifyFull"))).toBeNull();
+});
+
+// #612: an OPEN session shows what its driver's handshake negotiated, not the mode's guess.
+const sec = (tls: TlsState, sshTunnel = false): SessionSecurity => ({ tls, sshTunnel });
+const remote = (kind: DriverKind, mode: SslMode, host = "db.example.com", over = false) => ({
+  kind,
+  host,
+  ssh: over ? ssh : null,
+  ssl: { mode, caFile: null, certFile: null, keyFile: null },
+});
+
+test("sessionTlsRisk: a prefer session in clear text says so, one with TLS says its certificate is unchecked", () => {
+  for (const kind of ["postgres", "mySql", "mariaDb"] as DriverKind[]) {
+    const cfg = remote(kind, "prefer");
+    expect(connectionTlsRisk(cfg), kind).toBe("maybeCleartext");
+    expect(sessionTlsRisk(cfg, sec("off")), kind).toBe("cleartext");
+    expect(sessionTlsRisk(cfg, sec("unverified")), kind).toBe("unverified");
+  }
+});
+
+test("sessionTlsRisk: each reported state on a remote direct host", () => {
+  expect(sessionTlsRisk(remote("postgres", "disable"), sec("off"))).toBe("cleartext");
+  expect(sessionTlsRisk(remote("postgres", "require"), sec("unverified"))).toBe("unverified");
+  expect(sessionTlsRisk(remote("postgres", "verifyFull"), sec("verified"))).toBeNull();
+  expect(sessionTlsRisk(remote("postgres", "verifyCa"), sec("verified"))).toBeNull();
+});
+
+test("sessionTlsRisk: unknown, not applicable or no session keeps the configured wording", () => {
+  for (const kind of NETWORK) {
+    for (const mode of MODES) {
+      const cfg = remote(kind, mode);
+      const configured = connectionTlsRisk(cfg);
+      expect(sessionTlsRisk(cfg, null), `${kind} ${mode}`).toBe(configured);
+      expect(sessionTlsRisk(cfg, undefined), `${kind} ${mode}`).toBe(configured);
+      expect(sessionTlsRisk(cfg, sec("unknown")), `${kind} ${mode}`).toBe(configured);
+      expect(sessionTlsRisk(cfg, sec("notApplicable")), `${kind} ${mode}`).toBe(configured);
+    }
+  }
+});
+
+test("sessionTlsRisk: local hosts, SSH tunnels and SQLite show nothing, whatever the session reports", () => {
+  const states: TlsState[] = ["verified", "unverified", "off"];
+  for (const tls of states) {
+    for (const host of ["localhost", "127.0.0.1", "[::1]", "/var/run/postgresql"]) {
+      expect(sessionTlsRisk(remote("postgres", "prefer", host), sec(tls)), `${host} ${tls}`).toBeNull();
+    }
+    expect(sessionTlsRisk(remote("postgres", "disable", "db.example.com", true), sec(tls, true))).toBeNull();
+    // The backend's own word that the session went through a tunnel is enough.
+    expect(sessionTlsRisk(remote("postgres", "disable"), sec(tls, true))).toBeNull();
+    expect(sessionTlsRisk(remote("sqlite", "disable"), sec(tls))).toBeNull();
+  }
+});
+
+test("sessionTlsRisk: verified is only taken from the driver, never from a verify mode alone", () => {
+  // A verify mode with an unknown state stays as configured (no indicator either way)...
+  expect(sessionTlsRisk(remote("sqlServer", "verifyFull"), sec("unknown"))).toBeNull();
+  // ...and an unknown state on prefer never turns into "encrypted".
+  expect(sessionTlsRisk(remote("sqlServer", "prefer"), sec("unknown"))).toBe("maybeCleartext");
 });

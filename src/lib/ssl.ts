@@ -1,6 +1,6 @@
 // Mirrors is_local_host / default_ssl_mode / default_ssl_mode_for / ssl_modes_for of
 // src-tauri/src/driver/tls.rs.
-import type { ConnectionConfig, DriverKind, SslMode } from "./types";
+import type { ConnectionConfig, DriverKind, SessionSecurity, SslMode } from "./types";
 
 const IPV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 
@@ -134,4 +134,24 @@ export function connectionTlsRisk(cfg: Pick<ConnectionConfig, "kind" | "host" | 
   if (mode === "disable") return "cleartext";
   if (mode === "prefer" && !sslModesFor(cfg.kind)?.includes("prefer")) return "cleartext";
   return mode === "prefer" ? "maybeCleartext" : "unverified";
+}
+
+/**
+ * What an OPEN session shows (#612): the state its driver's handshake reported
+ * (`WorkspaceInfo.security`) replaces the configured mode's guess. Same gate as
+ * `connectionTlsRisk` (SQLite, local host, SSH tunnel: none); then clear text is
+ * "cleartext", TLS without a checked certificate "unverified", a verified one nothing.
+ * A state the driver does not report (`unknown`, no security at all: a connection that is
+ * not open) keeps the configured mode's wording. Never says less than the driver proved.
+ */
+export function sessionTlsRisk(
+  cfg: Pick<ConnectionConfig, "kind" | "host" | "ssh" | "ssl">,
+  security: SessionSecurity | null | undefined,
+): TlsRisk | null {
+  const tls = security?.tls;
+  if (!tls || tls === "unknown" || tls === "notApplicable") return connectionTlsRisk(cfg);
+  if (cfg.kind === "sqlite") return null;
+  if (tlsRisk(cfg.host ?? "", cfg.ssh != null || security.sshTunnel, "disable") === null) return null;
+  if (tls === "off") return "cleartext";
+  return tls === "unverified" ? "unverified" : null;
 }

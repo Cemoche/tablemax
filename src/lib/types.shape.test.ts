@@ -76,6 +76,7 @@ import type {
   WorkspaceInfo,
   XAxis,
 } from "./types";
+import type { SessionSecurity, TlsState } from "./types";
 import { RESIZE_DIRECTIONS, type ResizeDirection } from "./types";
 import type { ExportRequest, TransferEvent, TransferStart } from "./types";
 import type { RepairNotice } from "./types";
@@ -285,6 +286,7 @@ test("ExportRequest fixtures", () => {
 test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
   const info: WorkspaceInfo = JSON.parse(
     '{"workspaceId":"w","connectionId":"c","dialect":"sqlite","serverVersion":"3","database":null,' +
+      '"security":{"tls":"notApplicable","sshTunnel":false},' +
       '"capabilities":{"keyValue":false,"sqlEditor":true,"gridEditing":true,"routines":true,"ddl":true,"foreignKeys":true,' +
       '"documents":false,"databaseSwitch":false,"throughput":false,"structureEditing":false,"boards":false,"diagrams":false,' +
       '"users":false,"processes":false}}',
@@ -311,6 +313,11 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
   const docs: WorkspaceInfo = { ...info, dialect: null, capabilities: { ...caps, documents: true } };
   expect(docs.dialect).toBeNull();
   expect(info.database).toBeNull();
+  const security: SessionSecurity = info.security;
+  expect(security).toEqual({ tls: "notApplicable", sshTunnel: false });
+  // Every TlsState of driver/tls.rs (its serde test negotiated_state_follows_the_handshake_not_the_mode).
+  const states: TlsState[] = ["verified", "unverified", "off", "notApplicable", "unknown"];
+  expect(states).toHaveLength(5);
   const n: RowCount = { t: "estimate", v: 5 };
   expect(n.t).toBe("estimate");
   const c: ConnectionConfig = {

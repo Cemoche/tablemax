@@ -1877,6 +1877,17 @@ export const strings = {
     unverified: "Certificate not verified",
     /** The tooltip: the state, then what it means. */
     tip: (label: string, consequence: string) => `${label}. ${consequence}`,
+    /**
+     * What the open session's handshake negotiated (#612), in the connection popover's TLS
+     * row when no indicator already says it.
+     */
+    session: {
+      verified: "Encrypted, certificate verified",
+      unverified: "Encrypted, certificate not verified",
+      off: "Not encrypted",
+      /** Through an SSH tunnel: the tunnel encrypts up to the SSH server, not beyond it. */
+      offPastSsh: "Not encrypted past the SSH server",
+    },
   },
   connectionPopover: {
     label: "Connection details",

@@ -2,7 +2,7 @@ import { type ReactNode, useEffect, useRef } from "react";
 import { strings } from "../../lib/strings";
 import type { ConnectionConfig, Dialect } from "../../lib/types";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
-import { TlsIndicator, riskOf } from "./TlsIndicator";
+import { TlsIndicator, liveSecurity, riskOf, sessionStateLabel } from "./TlsIndicator";
 
 const p = strings.connectionPopover;
 
@@ -75,16 +75,19 @@ export function ConnectionPopover({ workspace, cfg, align, onClose, onEditConnec
     }
     rows.push([p.database, workspace.database ?? cfg?.database ?? p.none]);
     if (cfg) {
-      // The mode, then what it leaves exposed on a remote host (#602).
-      const risk = riskOf(cfg);
+      // The mode, then what it leaves exposed on a remote host (#602): for an open session,
+      // what its handshake negotiated (#612), in words even where no indicator is due.
+      const security = liveSecurity(workspace);
+      const risk = riskOf(cfg, security);
+      const state = risk ? null : sessionStateLabel(security);
       const mode = strings.ssl.modes[cfg.ssl.mode] ?? cfg.ssl.mode;
       rows.push([
         p.tls,
-        risk ? (
+        risk || state ? (
           <span className="inline-flex flex-wrap items-center gap-x-2">
             {mode}
-            <span className="font-sans">
-              <TlsIndicator risk={risk} withText />
+            <span className="font-sans" data-tls-session={state ? "" : undefined}>
+              {risk ? <TlsIndicator risk={risk} withText /> : state}
             </span>
           </span>
         ) : (

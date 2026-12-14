@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { strings } from "../../lib/strings";
 import type { ConnectionConfig } from "../../lib/types";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
+import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { ConnectionList } from "./ConnectionList";
 import { blankMongo } from "./connectionDraft";
 
@@ -53,6 +54,7 @@ const groupButton = (name: string) => screen.getByRole("button", { name: strings
 
 beforeEach(() => {
   useSettings.setState({ settings: DEFAULT_SETTINGS });
+  useWorkspaces.setState({ workspaces: [] });
   try {
     localStorage.clear();
   } catch {
@@ -269,4 +271,42 @@ test("tls_indicator_in_row: a remote connection without TLS or without verificat
   expect(clear.parentElement?.querySelector("[data-color-dot]")).not.toBeNull();
   expect(clear.querySelector("svg")?.getAttribute("class")).toContain("text-danger-text");
   expect(unverified.querySelector("svg")?.getAttribute("class")).toContain("text-warning");
+});
+
+test("session_tls_in_row: an open connection shows what its session negotiated, a closed one its configured mode (#612)", () => {
+  const ssl = { mode: "prefer" as const, caFile: null, certFile: null, keyFile: null };
+  const open = (connectionId: string, over: Partial<Workspace>): Workspace => ({
+    id: `w-${connectionId}`,
+    connectionId,
+    name: connectionId,
+    color: "swatch-1",
+    envTag: "local",
+    dialect: "postgres",
+    status: "connected",
+    database: null,
+    schemas: [],
+    currentSchema: null,
+    tabs: [],
+    activeTabId: null,
+    mru: [],
+    ...over,
+  });
+  useWorkspaces.setState({
+    workspaces: [
+      open("clear", { security: { tls: "off", sshTunnel: false } }),
+      open("tls", { security: { tls: "unverified", sshTunnel: false } }),
+      open("gone", { status: "disconnected", security: { tls: "off", sshTunnel: false } }),
+      open("unknown", { security: { tls: "unknown", sshTunnel: false } }),
+    ],
+  });
+  renderList(
+    ["clear", "tls", "gone", "unknown", "closed"].map((n) => make(n, null, { host: "db.example.com", ssl })),
+  );
+  expect(within(row("clear")).getByRole("img", { name: T.cleartext })).toHaveTextContent(T.cleartext);
+  expect(row("clear")).toHaveAccessibleDescription(`local : db.example.com:5432 ${T.cleartext}`);
+  expect(within(row("tls")).getByRole("img", { name: T.unverified })).toBeInTheDocument();
+  for (const name of ["gone", "unknown", "closed"]) {
+    expect(within(row(name)).getByRole("img", { name: T.maybeCleartext }), name).toBeInTheDocument();
+  }
+  expect(row("clear").className).toContain("h-13");
 });
