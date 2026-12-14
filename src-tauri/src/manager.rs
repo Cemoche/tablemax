@@ -76,6 +76,7 @@ use crate::error::{AppError, AppResult, ErrorKind};
 use crate::flags;
 use crate::history::{self, HistoryEntry, NewHistoryEntry};
 use crate::import::{self, IMPORT_TTL, ImportPreview, ImportResult, LastPick, PendingImports};
+use crate::mongo_queries::{self, SavedMongoQuery};
 use crate::safety::{self, SafeMode};
 use crate::saved_queries::{self, SavedQuery};
 use crate::secrets::{SecretKey, SecretKind, SecretStore};
@@ -3234,7 +3235,9 @@ impl SessionManager {
     }
 
     /// One page of the documents `q` selects in the collection or view `obj`: `limit`
-    /// documents from `offset` (see [`DocumentSession::find_page`]).
+    /// documents from `offset` (see [`DocumentSession::find_page`]). A first page (offset
+    /// 0) that succeeded records `q` in the collection's recent queries
+    /// ([`Self::record_document_query`]); a failed or cancelled one records nothing.
     pub async fn documents_page(
         &self,
         workspace_id: &str,
@@ -3244,10 +3247,15 @@ impl SessionManager {
         limit: u32,
         known_columns: &[String],
     ) -> AppResult<DocumentPage> {
-        self.document_read(workspace_id, obj, |docs| async move {
-            docs.find_page(obj, q, offset, limit, known_columns).await
-        })
-        .await
+        let page = self
+            .document_read(workspace_id, obj, |docs| async move {
+                docs.find_page(obj, q, offset, limit, known_columns).await
+            })
+            .await?;
+        if offset == 0 {
+            self.record_document_query(workspace_id, obj, q);
+        }
+        Ok(page)
     }
 
     /// How many documents `q` selects in `obj`, `exact_threshold` being the user's exact
@@ -4010,6 +4018,107 @@ impl SessionManager {
             saved_queries::delete(b, id, &name)
         })
         .await
+    }
+}
+
+// ---- Recent and favorite queries of document collections (mongo_queries.rs) ----
+
+/// A workspace asked for the queries of a connection it is not open on.
+pub const NOT_THIS_CONNECTION: &str = "this workspace is not open on that connection";
+
+impl SessionManager {
+    /// Records `q`, whose first page of `obj` just succeeded, as the collection's most
+    /// recent query. Best effort and off the response path: one detached blocking task,
+    /// so it never delays nor fails the page; an error there is only counted
+    /// ([`mongo_queries::note_failure`]), never logged nor shown (the query may hold
+    /// values). It writes to the local `app.db` only, never to the server: a read on any
+    /// connection records, `prod`-tagged ones included. Not recorded: a read without a
+    /// database (`obj.schema`, which every collection of the sidebar has), a workspace
+    /// closed meanwhile, and what [`mongo_queries::record`] skips.
+    fn record_document_query(&self, workspace_id: &str, obj: &ObjectRef, q: &DocumentQuery) {
+        let Some(database) = obj.schema.clone() else {
+            return;
+        };
+        if !mongo_queries::worth_recording(q) {
+            return;
+        }
+        let Some(connection_id) = self
+            .state()
+            .workspaces
+            .get(workspace_id)
+            .map(|ws| ws.config.id.clone())
+        else {
+            return;
+        };
+        let (store, collection, q) = (self.store.clone(), obj.name.clone(), q.clone());
+        drop(tokio::task::spawn_blocking(move || {
+            if mongo_queries::record(&store, &connection_id, &database, &collection, &q).is_err()
+            {
+                mongo_queries::note_failure();
+            }
+        }));
+    }
+
+    /// `Ok` when workspace `workspace_id` is open on connection `connection_id` and reads
+    /// documents: a workspace (and so a window, through the command guard) reaches the saved
+    /// document queries of its own connection only, and only where documents exist (a
+    /// default build opens no MongoDB workspace, so these commands answer nothing there).
+    /// `NotFound` for an unknown workspace, `Invalid` ([`NOT_THIS_CONNECTION`]) for another
+    /// connection, `Invalid` "not supported by this connection" without documents.
+    fn check_workspace_connection(&self, workspace_id: &str, connection_id: &str) -> AppResult<()> {
+        let st = self.state();
+        let ws = st
+            .workspaces
+            .get(workspace_id)
+            .ok_or_else(|| workspace_not_found(workspace_id))?;
+        if ws.config.id != connection_id {
+            return Err(AppError::new(ErrorKind::Invalid, NOT_THIS_CONNECTION));
+        }
+        ws.browse.documents()?;
+        Ok(())
+    }
+
+    /// The recent and favorite queries of `collection` in `database`, most recently used
+    /// first (see [`mongo_queries::list`]).
+    pub async fn mongo_queries_list(
+        &self,
+        workspace_id: &str,
+        connection_id: &str,
+        database: &str,
+        collection: &str,
+    ) -> AppResult<Vec<SavedMongoQuery>> {
+        self.check_workspace_connection(workspace_id, connection_id)?;
+        let (st, id) = (self.store.clone(), connection_id.to_string());
+        let (database, collection) = (database.to_string(), collection.to_string());
+        blocking(move || mongo_queries::list(&st, &id, &database, &collection)).await
+    }
+
+    /// Saves or renames a favorite, or makes it a recent query again with `None` (see
+    /// [`mongo_queries::set_favorite`]).
+    pub async fn mongo_query_favorite(
+        &self,
+        workspace_id: &str,
+        connection_id: &str,
+        id: i64,
+        name: Option<String>,
+    ) -> AppResult<()> {
+        self.check_workspace_connection(workspace_id, connection_id)?;
+        let (st, conn) = (self.store.clone(), connection_id.to_string());
+        blocking(move || mongo_queries::set_favorite(&st, &conn, id, name.as_deref())).await
+    }
+
+    /// Deletes the recent queries of `collection` in `database`; favorites stay.
+    pub async fn mongo_queries_clear(
+        &self,
+        workspace_id: &str,
+        connection_id: &str,
+        database: &str,
+        collection: &str,
+    ) -> AppResult<()> {
+        self.check_workspace_connection(workspace_id, connection_id)?;
+        let (st, id) = (self.store.clone(), connection_id.to_string());
+        let (database, collection) = (database.to_string(), collection.to_string());
+        blocking(move || mongo_queries::clear(&st, &id, &database, &collection)).await
     }
 }
 
@@ -6443,6 +6552,248 @@ mod tests {
             let e = fx.mgr.documents_fields("w", &coll("a")).await.unwrap_err();
             assert_eq!(e.kind, ErrorKind::Invalid);
             assert_eq!(stub.started.load(Ordering::SeqCst), 0);
+        }
+
+        // ---- Recent and favorite queries (mongo_queries.rs) ----
+
+        /// [`insert`] on the saved, `prod`-tagged connection `connection_id`.
+        fn insert_on(fx: &Fx, ws: &str, connection_id: &str, hold: Duration) -> Stub {
+            let stub = insert(fx, ws, hold, true);
+            let mut c = cfg(DriverKind::MongoDb, PasswordMode::None);
+            c.id = connection_id.into();
+            c.env_tag = EnvTag::Prod;
+            fx.mgr.store.upsert(&c).unwrap();
+            fx.mgr.state().workspaces.get_mut(ws).unwrap().config = c;
+            stub
+        }
+
+        fn query(filter: &str) -> DocumentQuery {
+            DocumentQuery {
+                filter: filter.into(),
+                ..Default::default()
+            }
+        }
+
+        /// The queries stored for `collection` of `db` once there are `n` (recording is
+        /// detached from the page).
+        async fn recorded(fx: &Fx, conn: &str, collection: &str, n: usize) -> Vec<SavedMongoQuery> {
+            for _ in 0..1000 {
+                let all = mongo_queries::list(&fx.mgr.store, conn, "db", collection).unwrap();
+                if all.len() >= n {
+                    return all;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("{n} queries not recorded");
+        }
+
+        #[tokio::test]
+        async fn a_first_page_that_succeeds_records_its_query() {
+            let fx = fixture();
+            insert_on(&fx, "w", "c1", Duration::ZERO);
+            let page = |q: DocumentQuery, offset: u64, obj: ObjectRef| {
+                let mgr = fx.mgr.clone();
+                async move { mgr.documents_page("w", &obj, &q, offset, 10, &[]).await }
+            };
+            // A later page, the empty bar (a new tab, Reset), a read without a database:
+            // nothing.
+            page(query("{later: 1}"), 10, coll("a")).await.unwrap();
+            page(DocumentQuery::default(), 0, coll("a")).await.unwrap();
+            let no_db = ObjectRef {
+                schema: None,
+                name: "a".into(),
+            };
+            page(query("{no_db: 1}"), 0, no_db).await.unwrap();
+            // The first page of a query typed by the user, on a prod-tagged connection: the
+            // query as typed, in the local app.db only.
+            let typed = DocumentQuery {
+                filter: " {email: 'ann@example.com'} ".into(),
+                sort: "{at: -1}".into(),
+                limit: Some(5),
+                ..Default::default()
+            };
+            page(typed.clone(), 0, coll("a")).await.unwrap();
+            let all = recorded(&fx, "c1", "a", 1).await;
+            assert_eq!(all.len(), 1);
+            assert_eq!(all[0].query, typed);
+            assert_eq!(all[0].favorite_name, None);
+            assert_eq!(
+                fx.mgr.mongo_queries_list("w", "c1", "db", "a").await.unwrap(),
+                all
+            );
+            // Run again: moved up, not added.
+            page(query("{n: 1}"), 0, coll("a")).await.unwrap();
+            recorded(&fx, "c1", "a", 2).await;
+            page(typed.clone(), 0, coll("a")).await.unwrap();
+            for _ in 0..1000 {
+                let all = mongo_queries::list(&fx.mgr.store, "c1", "db", "a").unwrap();
+                if all[0].query == typed {
+                    assert_eq!(all.len(), 2);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("not moved up");
+        }
+
+        #[tokio::test]
+        async fn a_failed_or_cancelled_page_records_nothing() {
+            let fx = fixture();
+            // Cancelled.
+            let slow = insert_on(&fx, "slow", "c1", Duration::from_secs(600));
+            let mgr = fx.mgr.clone();
+            let read = tokio::spawn(async move {
+                mgr.documents_page("slow", &coll("a"), &query("{cancelled: 1}"), 0, 10, &[])
+                    .await
+            });
+            wait_started(&slow, 1).await;
+            fx.mgr.documents_cancel("slow", &coll("a")).await.unwrap();
+            assert_eq!(read.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+            // Failed (a connection without document reads).
+            insert_catalog_workspace(&fx, "sql");
+            fx.mgr.state().workspaces.get_mut("sql").unwrap().config.id = "c1".into();
+            let e = fx
+                .mgr
+                .documents_page("sql", &coll("a"), &query("{failed: 1}"), 0, 10, &[])
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid);
+            // A page that succeeds afterwards is the only one recorded.
+            insert_on(&fx, "fast", "c1", Duration::ZERO);
+            fx.mgr
+                .documents_page("fast", &coll("a"), &query("{ok: 1}"), 0, 10, &[])
+                .await
+                .unwrap();
+            let all = recorded(&fx, "c1", "a", 1).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let all_later = mongo_queries::list(&fx.mgr.store, "c1", "db", "a").unwrap();
+            assert_eq!(all, all_later);
+            assert_eq!(all.len(), 1);
+            assert_eq!(all[0].query.filter, "{ok: 1}");
+        }
+
+        #[tokio::test]
+        async fn recording_never_delays_or_fails_the_page() {
+            let fx = fixture();
+            insert_on(&fx, "w", "c1", Duration::ZERO);
+            // app.db busy (held by another thread): the page answers anyway.
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let store = fx.mgr.store.clone();
+            let holder = std::thread::spawn(move || {
+                store.with_conn(|_| {
+                    locked_tx.send(()).unwrap();
+                    let _ = release_rx.recv();
+                    Ok(())
+                })
+            });
+            locked_rx.recv().unwrap();
+            let page = tokio::time::timeout(
+                Duration::from_secs(10),
+                fx.mgr
+                    .documents_page("w", &coll("a"), &query("{busy: 1}"), 0, 10, &[]),
+            )
+            .await
+            .expect("the page does not wait for app.db");
+            assert_eq!(page.unwrap(), empty_page());
+            release_tx.send(()).unwrap();
+            holder.join().unwrap().unwrap();
+            assert_eq!(recorded(&fx, "c1", "a", 1).await[0].query.filter, "{busy: 1}");
+            // Recording fails (the table is gone): the page still succeeds, the failure is
+            // only counted.
+            let before = mongo_queries::record_failures();
+            fx.mgr
+                .store
+                .with_conn(|c| {
+                    c.execute_batch("DROP TABLE mongo_queries")
+                        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))
+                })
+                .unwrap();
+            let page = fx
+                .mgr
+                .documents_page("w", &coll("a"), &query("{lost: 1}"), 0, 10, &[])
+                .await;
+            assert_eq!(page.unwrap(), empty_page());
+            for _ in 0..1000 {
+                if mongo_queries::record_failures() > before {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the failure was not counted");
+        }
+
+        #[tokio::test]
+        async fn a_workspace_reaches_only_its_connection_queries() {
+            let fx = fixture();
+            insert_on(&fx, "wa", "ca", Duration::ZERO);
+            insert_on(&fx, "wb", "cb", Duration::ZERO);
+            let store = &fx.mgr.store;
+            mongo_queries::record(store, "ca", "db", "coll", &query("{a: 1}")).unwrap();
+            mongo_queries::record(store, "cb", "db", "coll", &query("{b: 'secret'}")).unwrap();
+            let b_id = mongo_queries::list(store, "cb", "db", "coll").unwrap()[0].id;
+            let m = &fx.mgr;
+            // The workspace of A asking for B's queries, by B's id: refused.
+            let refusals = [
+                m.mongo_queries_list("wa", "cb", "db", "coll").await.err(),
+                m.mongo_query_favorite("wa", "cb", b_id, Some("Mine".into()))
+                    .await
+                    .err(),
+                m.mongo_queries_clear("wa", "cb", "db", "coll").await.err(),
+            ];
+            for e in refusals {
+                let e = e.expect("refused");
+                assert_eq!(
+                    (e.kind, e.message.as_str()),
+                    (ErrorKind::Invalid, NOT_THIS_CONNECTION)
+                );
+            }
+            // Through its own connection, a query id of B: not found.
+            let e = m
+                .mongo_query_favorite("wa", "ca", b_id, Some("Mine".into()))
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind, ErrorKind::NotFound);
+            // An unknown workspace.
+            let e = m
+                .mongo_queries_list("nope", "ca", "db", "coll")
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind, ErrorKind::NotFound);
+            // A workspace without documents (SQL), even on that connection: refused.
+            insert_catalog_workspace(&fx, "sql");
+            fx.mgr.state().workspaces.get_mut("sql").unwrap().config.id = "ca".into();
+            let a_id = mongo_queries::list(store, "ca", "db", "coll").unwrap()[0].id;
+            let refusals = [
+                m.mongo_queries_list("sql", "ca", "db", "coll").await.err(),
+                m.mongo_query_favorite("sql", "ca", a_id, Some("A".into()))
+                    .await
+                    .err(),
+                m.mongo_queries_clear("sql", "ca", "db", "coll").await.err(),
+            ];
+            for e in refusals {
+                let e = e.expect("refused");
+                assert_eq!(
+                    (e.kind, e.message.as_str()),
+                    (ErrorKind::Invalid, "not supported by this connection")
+                );
+            }
+            // Its own: listed, favorite, cleared; B's are untouched.
+            let mine = m.mongo_queries_list("wa", "ca", "db", "coll").await.unwrap();
+            assert_eq!(mine.len(), 1);
+            assert_eq!(mine[0].query.filter, "{a: 1}");
+            m.mongo_query_favorite("wa", "ca", mine[0].id, Some("A".into()))
+                .await
+                .unwrap();
+            m.mongo_queries_clear("wa", "ca", "db", "coll").await.unwrap();
+            let mine = m.mongo_queries_list("wa", "ca", "db", "coll").await.unwrap();
+            assert_eq!(mine[0].favorite_name.as_deref(), Some("A"));
+            let theirs = m.mongo_queries_list("wb", "cb", "db", "coll").await.unwrap();
+            assert_eq!(theirs.len(), 1);
+            assert_eq!(
+                (theirs[0].query.filter.as_str(), theirs[0].favorite_name.clone()),
+                ("{b: 'secret'}", None)
+            );
         }
     }
 

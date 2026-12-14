@@ -115,7 +115,9 @@ test("danger_text_guard: no --danger text colour in src/, text uses --danger-tex
 // `btn` holding `text-text`, `.text-text` comes later in the CSS and wins, so the red never
 // shows (#129). One class string holds at most one base (unvariant) text colour. The scan
 // resolves `${name}` to a string constant of the file or one it imports, and checks each
-// branch of a `${cond ? "a" : "b"}` on its own.
+// branch of a `${cond ? "a" : "b"}` on its own. The same holds for widths (#589): `.w-full`
+// comes after `.w-24`…`.w-56`, so `${fieldClass} w-40` with a `fieldClass` holding `w-full` was
+// full width, and the field beside it was squeezed to its padding.
 
 /** The colour names of src/index.css (`--color-text` → `text`), so `text-sm` is not one. */
 const COLOURS = new Set(
@@ -134,8 +136,23 @@ function constants(text: string): Record<string, string> {
   return out;
 }
 
+/** The base width utilities of a class string (`w-40`, `w-full`; not `max-w-full`, `md:w-1/2`). */
+const baseWidths = (classes: string) => classes.split(/[\s"'`{}$,()]+/).filter((t) => t.startsWith("w-"));
+
 /** The class strings of `text` (in file `file`, to resolve its imports) holding two base text colours. */
-function colourConflicts(text: string, file: string, read = (f: string) => readFileSync(f, "utf8")): string[] {
+const colourConflicts = (text: string, file: string, read?: (f: string) => string) =>
+  classConflicts(text, file, baseTextColours, read);
+/** The class strings of `text` holding two base widths (#589). */
+const widthConflicts = (text: string, file: string, read?: (f: string) => string) =>
+  classConflicts(text, file, baseWidths, read);
+
+/** The class strings of `text` (in file `file`, to resolve its imports) holding two of `pick`'s utilities. */
+function classConflicts(
+  text: string,
+  file: string,
+  pick: (classes: string) => string[],
+  read = (f: string) => readFileSync(f, "utf8"),
+): string[] {
   const scope = constants(text);
   for (const im of text.matchAll(/import\s*\{([^}]*)\}\s*from\s*"(\.[^"]+)"/g)) {
     const from = [".ts", ".tsx"].map((x) => join(dirname(file), im[2]) + x).find(existsSync);
@@ -145,19 +162,19 @@ function colourConflicts(text: string, file: string, read = (f: string) => readF
       if (exported[name] !== undefined) scope[name] ??= exported[name];
   }
   const out: string[] = [];
-  const check = (colours: Set<string>, what: string) => {
-    if (colours.size > 1) out.push(`${[...colours].join(" + ")} in ${what.trim().slice(0, 80)}`);
+  const check = (found: Set<string>, what: string) => {
+    if (found.size > 1) out.push(`${[...found].join(" + ")} in ${what.trim().slice(0, 80)}`);
   };
   for (const m of text.matchAll(/`((?:[^`\\]|\\.)*)`/g)) {
     const t = m[1];
     const exprs = [...t.matchAll(/\$\{([^}]*)\}/g)].map((e) => e[1].trim());
-    const base = new Set(baseTextColours(t.replace(/\$\{[^}]*\}/g, " ")));
-    for (const e of exprs) if (/^\w+$/.test(e) && scope[e] !== undefined) for (const c of baseTextColours(scope[e])) base.add(c);
+    const base = new Set(pick(t.replace(/\$\{[^}]*\}/g, " ")));
+    for (const e of exprs) if (/^\w+$/.test(e) && scope[e] !== undefined) for (const c of pick(scope[e])) base.add(c);
     check(base, t);
     for (const e of exprs.filter((x) => x.includes("?")))
-      for (const branch of e.matchAll(/"([^"]*)"/g)) check(new Set([...base, ...baseTextColours(branch[1])]), t);
+      for (const branch of e.matchAll(/"([^"]*)"/g)) check(new Set([...base, ...pick(branch[1])]), t);
   }
-  for (const m of text.matchAll(/"((?:[^"\\\n]|\\.)*)"/g)) check(new Set(baseTextColours(m[1])), m[1]);
+  for (const m of text.matchAll(/"((?:[^"\\\n]|\\.)*)"/g)) check(new Set(pick(m[1])), m[1]);
   return out;
 }
 
@@ -181,5 +198,23 @@ test("text_colour_conflict_guard: no class string in src/ holds two base text co
   expect(COLOURS.has("danger-text")).toBe(true);
   expect(files).toContain(join("src", "features", "connections", "formStyles.ts"));
   const bad = files.flatMap((f) => colourConflicts(readFileSync(f, "utf8"), f).map((m) => `${f}: ${m}`));
+  expect(bad).toEqual([]);
+});
+
+test("widthConflicts finds two base widths in one class string, through constants and branches (#589)", () => {
+  const consts = 'const field = "h-7 w-full min-w-0 px-2";\nconst fieldBase = "h-7 min-w-0 px-2";\n';
+  expect(widthConflicts(`${consts}const a = <i className={\`\${field} w-40 shrink-0\`} />;`, "src/x.tsx")).toHaveLength(1);
+  expect(widthConflicts(`${consts}const a = <i className={\`\${field} \${on ? "w-44" : ""}\`} />;`, "src/x.tsx")).toHaveLength(1);
+  expect(widthConflicts('const a = "w-full px-2 w-24";', "src/x.tsx")).toHaveLength(1);
+  // One width per string or per branch; min / max widths and variants are other properties.
+  expect(widthConflicts(`${consts}const a = <i className={\`\${fieldBase} w-40 shrink-0\`} />;`, "src/x.tsx")).toEqual([]);
+  expect(widthConflicts(`${consts}const a = \`\${fieldBase} \${on ? "w-44" : "w-full"}\`;`, "src/x.tsx")).toEqual([]);
+  expect(widthConflicts('const a = "w-full min-w-0 max-w-64 md:w-40";', "src/x.tsx")).toEqual([]);
+});
+
+test("width_conflict_guard: no class string in src/ holds two base widths (#589)", () => {
+  const files = sources("src").filter((f) => /\.tsx?$/.test(f));
+  expect(files).toContain(join("src", "features", "connections", "ConnectionForm.tsx"));
+  const bad = files.flatMap((f) => widthConflicts(readFileSync(f, "utf8"), f).map((m) => `${f}: ${m}`));
   expect(bad).toEqual([]);
 });

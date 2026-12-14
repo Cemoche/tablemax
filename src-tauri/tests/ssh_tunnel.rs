@@ -308,6 +308,65 @@ async fn unverifiable_known_hosts_blocks_without_trusting() {
     }
 }
 
+/// `|1|salt|hash` naming `name`, as `ssh-keygen -H` writes it.
+fn hashed_name(name: &str) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    let salt = [42u8; 20];
+    let mac = <Hmac<sha1::Sha1> as KeyInit>::new_from_slice(&salt)
+        .unwrap()
+        .chain_update(name)
+        .finalize()
+        .into_bytes();
+    let b64 = data_encoding::BASE64;
+    format!("|1|{}|{}", b64.encode(&salt), b64.encode(&mac))
+}
+
+/// A key recorded under another letter case, a wildcard or a hashed name is the server's
+/// record, as for OpenSSH (#548): another key there refuses the connection as changed,
+/// even with the presented fingerprint "accepted"; the server's own key there connects.
+#[tokio::test]
+async fn host_key_recorded_under_a_pattern_is_checked() {
+    let real = server_fingerprint().await;
+    let (host, port) = ssh_addr();
+    let real_key = sshd_host_key_line("ssh_host_ed25519_key");
+    let real_key = real_key.split_once(' ').unwrap().1.trim_end().to_string();
+    let other = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    let other = other.public_key().to_openssh().unwrap();
+    // The test sshd's address with its last character as a wildcard, `127.0.0.?`.
+    let wildcard = format!("[{}?]:{port}", &host[..host.len() - 1]);
+    let names = [
+        ("localhost", format!("[LOCALHOST]:{port}")),
+        (host.as_str(), wildcard),
+        (host.as_str(), hashed_name(&format!("[{host}]:{port}"))),
+    ];
+    for (connect_to, recorded) in &names {
+        let dir = tempfile::tempdir().unwrap();
+        let path = app_known_hosts(&dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let t = SshTarget {
+            host: connect_to.to_string(),
+            ..target(password())
+        };
+        let changed = format!("{recorded} {other}\n");
+        std::fs::write(&path, &changed).unwrap();
+        let e = open_tunnel(&t, "pg16", 5432, &policy(&dir, Some(real.clone())))
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{recorded}: another key must block the connection"));
+        assert_eq!(e.kind, ErrorKind::HostKeyChanged, "{recorded}: {}", e.message);
+        assert_eq!(e.message, real);
+        assert_eq!(read(&path).unwrap(), changed, "{recorded}: known_hosts untouched");
+
+        let known = format!("{recorded} {real_key}\n");
+        std::fs::write(&path, &known).unwrap();
+        let tunnel = open_tunnel(&t, "pg16", 5432, &policy(&dir, None))
+            .await
+            .unwrap_or_else(|e| panic!("{recorded}: the recorded key must connect: {e:?}"));
+        tunnel.close().await;
+        assert_eq!(read(&path).unwrap(), known, "{recorded}: nothing new trusted");
+    }
+}
+
 #[tokio::test]
 async fn password_auth_reaches_postgres() {
     let (_dir, tunnel) = open_trusted(password(), "pg16", 5432).await;
