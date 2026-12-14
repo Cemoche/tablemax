@@ -139,7 +139,8 @@ async fn pg_reports_what_the_handshake_negotiated() {
         (SslMode::Disable, "127.0.0.1", None, TlsState::Off),
         (SslMode::Prefer, "127.0.0.1", None, TlsState::Unverified),
         (SslMode::Require, "127.0.0.1", None, TlsState::Unverified),
-        (SslMode::VerifyCa, "127.0.0.1", Some("ca.pem"), TlsState::Verified),
+        // The chain only: the host name is not checked (127.0.0.1 is not in the certificate).
+        (SslMode::VerifyCa, "127.0.0.1", Some("ca.pem"), TlsState::VerifiedCa),
         (SslMode::VerifyFull, "localhost", Some("ca.pem"), TlsState::Verified),
     ];
     for url in pg_urls() {

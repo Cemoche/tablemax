@@ -434,9 +434,16 @@ test("tls_indicator_in_pill: named in the pill, shown as an icon, explained in i
   rerender(<StatusPill workspace={ws({ status: "disconnected" })} />);
   expect(within(pill()).getByRole("img", { name: T.unverified })).toBeInTheDocument();
 
-  // Nothing through a tunnel, for a verified mode or for a local host.
+  // Through a tunnel to a database on another host: clear text past the SSH server (#612).
+  const bastion = { host: "bastion", port: null, user: null, auth: "agent" as const, keyFile: null, secretMode: "none" as const };
+  useConnections.setState({ items: [remoteCfg("disable", { ssh: bastion })] });
+  rerender(<StatusPill workspace={ws()} />);
+  expect(within(pill()).getByRole("img", { name: T.session.offPastSsh })).toBeInTheDocument();
+  expect(pill()).toHaveAccessibleName(expect.stringContaining(T.session.offPastSsh));
+
+  // Nothing for a database on the SSH server itself, a verified mode or a local host.
   for (const items of [
-    [remoteCfg("disable", { ssh: { host: "bastion", port: null, user: null, auth: "agent", keyFile: null, secretMode: "none" } })],
+    [cfg({ ssl: { mode: "disable", caFile: null, certFile: null, keyFile: null }, ssh: bastion })],
     [remoteCfg("verifyFull")],
     [cfg({ ssl: { mode: "disable", caFile: null, certFile: null, keyFile: null } })],
   ]) {
@@ -477,9 +484,14 @@ test("session_tls_in_pill: an open session overrides the configured wording, a c
   expect(within(pill()).getByRole("img", { name: T.cleartext })).toBeInTheDocument();
   expect(pill()).toHaveAccessibleName(expect.stringContaining(T.cleartext));
   expect(within(pill()).queryByRole("img", { name: T.maybeCleartext })).toBeNull();
-  // It got TLS: encrypted, certificate not checked.
+  // It got TLS: still "not guaranteed" (the next connection runs its own prefer).
+  rerender(<StatusPill workspace={ws({ security: security("unverified") })} />);
+  expect(within(pill()).getByRole("img", { name: T.maybeCleartext })).toBeInTheDocument();
+  // Require that got TLS: certificate not checked.
+  useConnections.setState({ items: [remoteCfg("require")] });
   rerender(<StatusPill workspace={ws({ security: security("unverified") })} />);
   expect(within(pill()).getByRole("img", { name: T.unverified })).toBeInTheDocument();
+  useConnections.setState({ items: [remoteCfg("prefer")] });
   // Unknown (a driver that does not report it): the configured wording.
   rerender(<StatusPill workspace={ws({ security: security("unknown") })} />);
   expect(within(pill()).getByRole("img", { name: T.maybeCleartext })).toBeInTheDocument();
@@ -491,6 +503,10 @@ test("session_tls_in_pill: an open session overrides the configured wording, a c
   // Verified by the driver: nothing.
   useConnections.setState({ items: [remoteCfg("verifyFull")] });
   rerender(<StatusPill workspace={ws({ security: security("verified") })} />);
+  expect(within(pill()).queryByRole("img")).toBeNull();
+  // verify-ca: no pill indicator either (#610), its limit is said in the popover.
+  useConnections.setState({ items: [remoteCfg("verifyCa")] });
+  rerender(<StatusPill workspace={ws({ security: security("verifiedCa") })} />);
   expect(within(pill()).queryByRole("img")).toBeNull();
 });
 
@@ -512,10 +528,22 @@ test("session_tls_in_popover: the TLS row says what the open session negotiated 
     text: `${strings.ssl.modes.prefer}${T.cleartext}`,
     img: T.cleartext,
   });
+  // Prefer that got TLS: never a plain "Encrypted": this connection, now.
   expect(await row(ws({ security: security("unverified") }))).toEqual({
-    text: `${strings.ssl.modes.prefer}${T.unverified}`,
+    text: `${strings.ssl.modes.prefer}${T.maybeCleartext}${T.session.encryptedNowOnly}`,
+    img: T.maybeCleartext,
+  });
+  useConnections.setState({ items: [remoteCfg("require")] });
+  expect(await row(ws({ security: security("unverified") }))).toEqual({
+    text: `${strings.ssl.modes.require}${T.unverified}`,
     img: T.unverified,
   });
+  useConnections.setState({ items: [remoteCfg("verifyCa")] });
+  expect(await row(ws({ security: security("verifiedCa") }))).toEqual({
+    text: `${strings.ssl.modes.verifyCa}${T.session.verifiedCa}`,
+    img: null,
+  });
+  useConnections.setState({ items: [remoteCfg("prefer")] });
   // A closed connection keeps the configured wording.
   expect(await row(ws({ status: "disconnected", security: null }))).toEqual({
     text: `${strings.ssl.modes.prefer}${T.maybeCleartext}`,
@@ -528,9 +556,22 @@ test("session_tls_in_popover: the TLS row says what the open session negotiated 
     img: null,
   });
   const ssh = { host: "bastion", port: null, user: null, auth: "agent" as const, keyFile: null, secretMode: "none" as const };
+  // A database behind the SSH server: the indicator says it.
   useConnections.setState({ items: [remoteCfg("prefer", { ssh })] });
   expect(await row(ws({ security: security("off", true) }))).toEqual({
     text: `${strings.ssl.modes.prefer}${T.session.offPastSsh}`,
+    img: T.session.offPastSsh,
+  });
+  // The database on the SSH server itself: in words, no indicator.
+  useConnections.setState({ items: [cfg({ ssh })] });
+  expect(await row(ws({ security: security("off", true) }))).toEqual({
+    text: `${strings.ssl.modes.prefer}${T.session.offPastSsh}`,
+    img: null,
+  });
+  // Prefer that got TLS on a local host: no indicator, still not a plain "Encrypted".
+  useConnections.setState({ items: [cfg()] });
+  expect(await row(ws({ security: security("unverified") }))).toEqual({
+    text: `${strings.ssl.modes.prefer}${T.session.encryptedNowOnly}`,
     img: null,
   });
   // A local session in clear text: said, never "encrypted".

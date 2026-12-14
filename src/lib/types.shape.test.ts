@@ -316,8 +316,8 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
   const security: SessionSecurity = info.security;
   expect(security).toEqual({ tls: "notApplicable", sshTunnel: false });
   // Every TlsState of driver/tls.rs (its serde test negotiated_state_follows_the_handshake_not_the_mode).
-  const states: TlsState[] = ["verified", "unverified", "off", "notApplicable", "unknown"];
-  expect(states).toHaveLength(5);
+  const states: TlsState[] = ["verified", "verifiedCa", "unverified", "off", "notApplicable", "unknown"];
+  expect(states).toHaveLength(6);
   const n: RowCount = { t: "estimate", v: 5 };
   expect(n.t).toBe("estimate");
   const c: ConnectionConfig = {

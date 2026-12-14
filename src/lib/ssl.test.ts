@@ -111,6 +111,7 @@ const remoteExpected = (kind: DriverKind, mode: SslMode) => {
   if (mode === "prefer") return kind === "redis" || kind === "clickHouse" || kind === "mongoDb" ? "cleartext" : "maybeCleartext";
   return mode === "require" ? "unverified" : null;
 };
+const pastSsh = (risk: string | null) => (risk === "cleartext" ? "cleartextPastSsh" : risk);
 const table = NETWORK.flatMap((kind) =>
   MODES.flatMap((mode) => [
     { kind, mode, where: "remote", host: "db.example.com", over: false, want: remoteExpected(kind, mode) },
@@ -119,15 +120,19 @@ const table = NETWORK.flatMap((kind) =>
     { kind, mode, where: "loopback v4", host: "127.0.0.1", over: false, want: null },
     { kind, mode, where: "loopback v6", host: "[::1]", over: false, want: null },
     { kind, mode, where: "socket", host: "/var/run/postgresql", over: false, want: null },
-    { kind, mode, where: "remote through SSH", host: "db.example.com", over: true, want: null },
+    // #612: the tunnel ends at the SSH server; a database on another host is past it.
+    { kind, mode, where: "remote through SSH", host: "db.example.com", over: true, want: pastSsh(remoteExpected(kind, mode)) },
+    { kind, mode, where: "on the SSH server", host: "127.0.0.1", over: true, want: null },
+    { kind, mode, where: "localhost on the SSH server", host: "localhost", over: true, want: null },
   ]),
 );
 
 test.each(table)("connectionTlsRisk $kind $mode $where → $want", ({ kind, mode, host, over, want }) => {
   const ssl = { mode, caFile: null, certFile: null, keyFile: null };
   expect(connectionTlsRisk({ kind, host, ssh: over ? ssh : null, ssl })).toBe(want);
-  // It never contradicts the form's rule: a risk only where tlsRisk sees one.
-  if (tlsRisk(host, over, mode) === null) expect(want).toBeNull();
+  // It never contradicts the form's rule: a risk only where tlsRisk sees one, except past
+  // an SSH tunnel, which the form treats as safe (#612).
+  if (tlsRisk(host, over, mode) === null && !over) expect(want).toBeNull();
 });
 
 test("connectionTlsRisk: SQLite never, whatever its stored mode; a broken config never throws", () => {
@@ -174,12 +179,13 @@ const remote = (kind: DriverKind, mode: SslMode, host = "db.example.com", over =
   ssl: { mode, caFile: null, certFile: null, keyFile: null },
 });
 
-test("sessionTlsRisk: a prefer session in clear text says so, one with TLS says its certificate is unchecked", () => {
+test("sessionTlsRisk: prefer may only make it worse: clear text says so, TLS keeps 'not guaranteed'", () => {
   for (const kind of ["postgres", "mySql", "mariaDb"] as DriverKind[]) {
     const cfg = remote(kind, "prefer");
     expect(connectionTlsRisk(cfg), kind).toBe("maybeCleartext");
     expect(sessionTlsRisk(cfg, sec("off")), kind).toBe("cleartext");
-    expect(sessionTlsRisk(cfg, sec("unverified")), kind).toBe("unverified");
+    // One browse connection, now: other connections of the workspace run their own prefer.
+    expect(sessionTlsRisk(cfg, sec("unverified")), kind).toBe("maybeCleartext");
   }
 });
 
@@ -187,7 +193,19 @@ test("sessionTlsRisk: each reported state on a remote direct host", () => {
   expect(sessionTlsRisk(remote("postgres", "disable"), sec("off"))).toBe("cleartext");
   expect(sessionTlsRisk(remote("postgres", "require"), sec("unverified"))).toBe("unverified");
   expect(sessionTlsRisk(remote("postgres", "verifyFull"), sec("verified"))).toBeNull();
-  expect(sessionTlsRisk(remote("postgres", "verifyCa"), sec("verified"))).toBeNull();
+  expect(sessionTlsRisk(remote("postgres", "verifyCa"), sec("verifiedCa"))).toBeNull();
+});
+
+test("sessionTlsRisk: only the known values are read; anything else keeps the configured wording", () => {
+  for (const mode of MODES) {
+    const cfg = remote("postgres", mode);
+    for (const odd of ["", "VERIFIED", "encrypted", 1, null, {}] as unknown[]) {
+      expect(sessionTlsRisk(cfg, { tls: odd, sshTunnel: false } as never), `${mode} ${String(odd)}`).toBe(
+        connectionTlsRisk(cfg),
+      );
+    }
+  }
+  expect(sessionTlsRisk(remote("postgres", "disable"), "garbage" as never)).toBe("cleartext");
 });
 
 test("sessionTlsRisk: unknown, not applicable or no session keeps the configured wording", () => {
@@ -203,17 +221,29 @@ test("sessionTlsRisk: unknown, not applicable or no session keeps the configured
   }
 });
 
-test("sessionTlsRisk: local hosts, SSH tunnels and SQLite show nothing, whatever the session reports", () => {
-  const states: TlsState[] = ["verified", "unverified", "off"];
+test("sessionTlsRisk: local hosts (the SSH server itself included) and SQLite show nothing", () => {
+  const states: TlsState[] = ["verified", "verifiedCa", "unverified", "off"];
   for (const tls of states) {
     for (const host of ["localhost", "127.0.0.1", "[::1]", "/var/run/postgresql"]) {
       expect(sessionTlsRisk(remote("postgres", "prefer", host), sec(tls)), `${host} ${tls}`).toBeNull();
+      expect(sessionTlsRisk(remote("postgres", "disable", host, true), sec(tls, true)), `ssh ${host} ${tls}`).toBeNull();
     }
-    expect(sessionTlsRisk(remote("postgres", "disable", "db.example.com", true), sec(tls, true))).toBeNull();
-    // The backend's own word that the session went through a tunnel is enough.
-    expect(sessionTlsRisk(remote("postgres", "disable"), sec(tls, true))).toBeNull();
     expect(sessionTlsRisk(remote("sqlite", "disable"), sec(tls))).toBeNull();
   }
+});
+
+test("sessionTlsRisk: a database behind the SSH server without TLS is clear text past it, open or closed", () => {
+  const behind = remote("postgres", "disable", "db.internal", true);
+  expect(connectionTlsRisk(behind)).toBe("cleartextPastSsh");
+  expect(sessionTlsRisk(behind, sec("off", true))).toBe("cleartextPastSsh");
+  // The backend's word that the session went through a tunnel is enough.
+  expect(sessionTlsRisk(remote("postgres", "disable"), sec("off", true))).toBe("cleartextPastSsh");
+  const preferBehind = remote("postgres", "prefer", "db.internal", true);
+  expect(connectionTlsRisk(preferBehind)).toBe("maybeCleartext");
+  expect(sessionTlsRisk(preferBehind, sec("off", true))).toBe("cleartextPastSsh");
+  expect(sessionTlsRisk(preferBehind, sec("unverified", true))).toBe("maybeCleartext");
+  expect(sessionTlsRisk(remote("postgres", "require", "db.internal", true), sec("unverified", true))).toBe("unverified");
+  expect(sessionTlsRisk(remote("postgres", "verifyFull", "db.internal", true), sec("verified", true))).toBeNull();
 });
 
 test("sessionTlsRisk: verified is only taken from the driver, never from a verify mode alone", () => {

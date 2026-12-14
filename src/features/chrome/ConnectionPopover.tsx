@@ -79,16 +79,26 @@ export function ConnectionPopover({ workspace, cfg, align, onClose, onEditConnec
       // what its handshake negotiated (#612), in words even where no indicator is due.
       const security = liveSecurity(workspace);
       const risk = riskOf(cfg, security);
-      const state = risk ? null : sessionStateLabel(security);
+      // In words where no indicator is due, and beside "Encryption not guaranteed" (a prefer
+      // session that got TLS: this connection now, not later ones).
+      const label = sessionStateLabel(security, cfg.ssl.mode);
+      const state = !risk || risk === "maybeCleartext" ? label : null;
       const mode = strings.ssl.modes[cfg.ssl.mode] ?? cfg.ssl.mode;
       rows.push([
         p.tls,
         risk || state ? (
           <span className="inline-flex flex-wrap items-center gap-x-2">
             {mode}
-            <span className="font-sans" data-tls-session={state ? "" : undefined}>
-              {risk ? <TlsIndicator risk={risk} withText /> : state}
-            </span>
+            {risk && (
+              <span className="font-sans">
+                <TlsIndicator risk={risk} withText />
+              </span>
+            )}
+            {state && (
+              <span className="font-sans" data-tls-session="">
+                {state}
+              </span>
+            )}
           </span>
         ) : (
           mode

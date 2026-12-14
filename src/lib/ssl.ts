@@ -109,49 +109,60 @@ export function tlsRisk(host: string, overSsh: boolean, mode: SslMode): TlsRisk 
   return mode === "require" ? "unverified" : null;
 }
 
-export type TlsRisk = "cleartext" | "maybeCleartext" | "unverified";
+/**
+ * "cleartextPastSsh": through an SSH tunnel to a database on ANOTHER host than the SSH
+ * server, without TLS: the tunnel ends at the SSH server, the rest of the path is clear text.
+ */
+export type TlsRisk = "cleartext" | "cleartextPastSsh" | "maybeCleartext" | "unverified";
 
 /**
  * What a SAVED connection shows wherever it is named outside its form (#602): the list row,
- * the status pill and its popover, the open-connections tile. `tlsRisk` decides whether
- * there is a risk at all (local host, SSH tunnel, verify modes: none); this only says which
- * one a saved mode stands for:
+ * the status pill and its popover, the open-connections tile. Nothing for SQLite (a file)
+ * and for a local host (127/8, ::1, localhost, a socket: through SSH, the database on the
+ * SSH server itself). Otherwise, what the saved mode implies for the path to the database:
  * - "cleartext" for disable, and for a prefer the engine does not have (Redis, ClickHouse,
  *   MongoDB: such a stored prefer is hand-written, the backend refuses it, and the form reads
  *   it as plain text or a default; the indicator stays on the cautious side);
- * - "maybeCleartext" for a prefer the engine has: the session may have fallen back to clear
- *   text and the backend does not report it, so the indicator says encryption is not
- *   guaranteed (the worst case is clear text);
- * - "unverified" for require only (encrypted, any certificate accepted).
+ *   "cleartextPastSsh" instead through an SSH tunnel (#612: the tunnel stops at the SSH
+ *   server, the database is further on);
+ * - "maybeCleartext" for a prefer the engine has: the session may fall back to clear text;
+ * - "unverified" for require (encrypted, any certificate accepted);
+ * - nothing for verify-ca / verify-full.
  * A mongodb+srv connection is no exception: the backend sets the TLS option from the stored
  * mode after parsing the URI, so disable stays clear text (driver/mongo/options.rs:247).
- * Nothing for SQLite (a file, no network). Never throws, whatever the engine or the mode.
+ * Never throws, whatever the engine or the mode.
  */
 export function connectionTlsRisk(cfg: Pick<ConnectionConfig, "kind" | "host" | "ssh" | "ssl">): TlsRisk | null {
   if (cfg.kind === "sqlite") return null;
   const mode = cfg.ssl?.mode;
-  if (!mode || tlsRisk(cfg.host ?? "", cfg.ssh != null, mode) === null) return null;
-  if (mode === "disable") return "cleartext";
-  if (mode === "prefer" && !sslModesFor(cfg.kind)?.includes("prefer")) return "cleartext";
-  return mode === "prefer" ? "maybeCleartext" : "unverified";
+  if (!mode || isLocalHost(cfg.host ?? "")) return null;
+  const clear: TlsRisk = cfg.ssh != null ? "cleartextPastSsh" : "cleartext";
+  if (mode === "disable") return clear;
+  if (mode === "prefer") return sslModesFor(cfg.kind)?.includes("prefer") ? "maybeCleartext" : clear;
+  return mode === "require" ? "unverified" : null;
 }
 
 /**
  * What an OPEN session shows (#612): the state its driver's handshake reported
- * (`WorkspaceInfo.security`) replaces the configured mode's guess. Same gate as
- * `connectionTlsRisk` (SQLite, local host, SSH tunnel: none); then clear text is
- * "cleartext", TLS without a checked certificate "unverified", a verified one nothing.
- * A state the driver does not report (`unknown`, no security at all: a connection that is
- * not open) keeps the configured mode's wording. Never says less than the driver proved.
+ * (`WorkspaceInfo.security`), never safer than the saved mode implies. Only the values
+ * below are read; any other one (unknown, not applicable, malformed, no session) keeps the
+ * configured wording. SQLite and a local host: nothing. Then:
+ * - verified / verifiedCa: nothing (verify-ca's limit is said in the popover);
+ * - off: "cleartext", or "cleartextPastSsh" through a tunnel;
+ * - unverified: "unverified", except under prefer, which may only make things worse: the
+ *   proof covers this one browse connection now, not the query, board or job connections
+ *   that run their own prefer, nor a rebuilt one; the configured "maybeCleartext" stays.
  */
 export function sessionTlsRisk(
   cfg: Pick<ConnectionConfig, "kind" | "host" | "ssh" | "ssl">,
   security: SessionSecurity | null | undefined,
 ): TlsRisk | null {
-  const tls = security?.tls;
-  if (!tls || tls === "unknown" || tls === "notApplicable") return connectionTlsRisk(cfg);
-  if (cfg.kind === "sqlite") return null;
-  if (tlsRisk(cfg.host ?? "", cfg.ssh != null || security.sshTunnel, "disable") === null) return null;
-  if (tls === "off") return "cleartext";
-  return tls === "unverified" ? "unverified" : null;
+  const configured = connectionTlsRisk(cfg);
+  const tls: unknown = security?.tls;
+  if (tls !== "verified" && tls !== "verifiedCa" && tls !== "off" && tls !== "unverified") return configured;
+  if (cfg.kind === "sqlite" || isLocalHost(cfg.host ?? "")) return null;
+  const pastSsh = cfg.ssh != null || security?.sshTunnel === true;
+  if (tls === "off") return pastSsh ? "cleartextPastSsh" : "cleartext";
+  if (tls === "unverified") return cfg.ssl?.mode === "prefer" ? configured : "unverified";
+  return null;
 }

@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use common::{CountingSecrets, mysql_urls, params_from_url, pg_urls, ssh_addr, ssh_file};
 use tablemax_lib::driver::DriverKind;
-use tablemax_lib::driver::tls::SslConfig;
+use tablemax_lib::driver::tls::{SslConfig, TlsState};
 use tablemax_lib::error::{AppResult, ErrorKind};
-use tablemax_lib::manager::{ExecEvent, SessionManager, WorkspaceInfo};
+use tablemax_lib::manager::{ExecEvent, SessionManager, SessionSecurity, WorkspaceInfo};
 use tablemax_lib::secrets::{MemorySecretStore, SecretKey, SecretKind, SecretStore};
 use tablemax_lib::ssh::config::SshConfigFile;
 use tablemax_lib::ssh::known_hosts::KnownHosts;
@@ -346,6 +346,15 @@ async fn mysql_and_mariadb_over_ssh_with_key_auth() {
                 .unwrap(),
             other => other.unwrap(),
         };
+        // #612: through the tunnel, and the server's TLS negotiated under the default prefer.
+        assert_eq!(
+            ws.security,
+            SessionSecurity {
+                tls: TlsState::Unverified,
+                ssh_tunnel: true
+            },
+            "{host}"
+        );
         let sid = fx.mgr.open_sql_session(&ws.workspace_id).await.unwrap();
         assert_sleep_is_cancelled(&fx.mgr, &sid, "select sleep(30)").await;
         assert_select_one(&fx.mgr, &sid).await.unwrap();
@@ -439,6 +448,11 @@ async fn reconnect_workspace_rebuilds_the_tunnel() {
     let (cfg, pw) = pg_over_ssh(ssh_settings(SshAuth::Password, PasswordMode::Ask));
     let saved = fx.mgr.save_connection(cfg, pw, None).await.unwrap();
     let ws = open_confirming(&fx, &saved.id, None, Some(SSH_PASSWORD)).await;
+    let tunneled = SessionSecurity {
+        tls: TlsState::Unverified,
+        ssh_tunnel: true,
+    };
+    assert_eq!(ws.security, tunneled, "#612");
     let id = ws.workspace_id.as_str();
     let old = fx.mgr.workspace_tunnel(id).await.unwrap();
     let before = fx.mgr.browse(id).await.unwrap();
@@ -464,6 +478,8 @@ async fn reconnect_workspace_rebuilds_the_tunnel() {
         .expect("reconnect must not wait for the query")
         .unwrap();
     assert_eq!(info.workspace_id, ws.workspace_id);
+    // #612: the reconnected session reports its own handshake, through the new tunnel.
+    assert_eq!(info.security, tunneled);
     tokio::time::timeout(WAIT, batch)
         .await
         .expect("the running query was cancelled")

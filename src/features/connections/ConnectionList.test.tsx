@@ -262,7 +262,9 @@ test("tls_indicator_in_row: a remote connection without TLS or without verificat
   expect(maybe).toHaveTextContent(T.maybeCleartext);
   expect(maybe).toHaveAttribute("data-tooltip", T.tip(T.maybeCleartext, strings.tls.cleartextConsequence));
   expect(row("prefer")).toHaveAccessibleDescription(`local : db.example.com:5432 ${T.maybeCleartext}`);
-  for (const name of ["verified", "local", "tunnel", "file"]) {
+  // #612: a database behind the SSH server, without TLS, is clear text past it.
+  expect(within(row("tunnel")).getByRole("img", { name: T.session.offPastSsh })).toHaveTextContent(T.session.offPastSsh);
+  for (const name of ["verified", "local", "file"]) {
     expect(within(row(name)).queryByRole("img")).toBeNull();
     expect(row(name)).toHaveAccessibleDescription(expect.not.stringContaining(T.cleartext));
   }
@@ -304,8 +306,8 @@ test("session_tls_in_row: an open connection shows what its session negotiated, 
   );
   expect(within(row("clear")).getByRole("img", { name: T.cleartext })).toHaveTextContent(T.cleartext);
   expect(row("clear")).toHaveAccessibleDescription(`local : db.example.com:5432 ${T.cleartext}`);
-  expect(within(row("tls")).getByRole("img", { name: T.unverified })).toBeInTheDocument();
-  for (const name of ["gone", "unknown", "closed"]) {
+  // Prefer that got TLS only proves this connection, now: still "not guaranteed".
+  for (const name of ["tls", "gone", "unknown", "closed"]) {
     expect(within(row(name)).getByRole("img", { name: T.maybeCleartext }), name).toBeInTheDocument();
   }
   expect(row("clear").className).toContain("h-13");

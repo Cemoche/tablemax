@@ -106,8 +106,11 @@ pub fn ssl_modes_for(kind: DriverKind) -> &'static [SslMode] {
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum TlsState {
-    /// TLS, and the server certificate passed the verifying check (`VerifyCa`, `VerifyFull`).
+    /// TLS, the server certificate's chain and host name checked (`VerifyFull`).
     Verified,
+    /// TLS, the chain checked but not the host name (`VerifyCa`): without a CA file the
+    /// roots are the system's, so any publicly trusted certificate for any host passes.
+    VerifiedCa,
     /// TLS, any certificate accepted (`Prefer`, `Require`).
     Unverified,
     /// Clear text.
@@ -121,12 +124,14 @@ pub enum TlsState {
 
 impl TlsState {
     /// The state of a session whose handshake did (`encrypted`) or did not run TLS, with the
-    /// verifier `mode` built ([`rustls_client_config`]: only `VerifyCa` / `VerifyFull` check
-    /// the certificate, and a refused one fails the handshake).
+    /// verifier `mode` built ([`rustls_client_config`]: only `VerifyCa` (chain) and
+    /// `VerifyFull` (chain and host name) check the certificate, and a refused one fails the
+    /// handshake).
     pub fn negotiated(mode: SslMode, encrypted: bool) -> Self {
         match (encrypted, mode) {
             (false, _) => TlsState::Off,
-            (true, SslMode::VerifyCa | SslMode::VerifyFull) => TlsState::Verified,
+            (true, SslMode::VerifyFull) => TlsState::Verified,
+            (true, SslMode::VerifyCa) => TlsState::VerifiedCa,
             (true, SslMode::Disable | SslMode::Prefer | SslMode::Require) => TlsState::Unverified,
         }
     }
@@ -554,11 +559,12 @@ mod tests {
         }
         assert_eq!(TlsState::negotiated(Prefer, true), TlsState::Unverified);
         assert_eq!(TlsState::negotiated(Require, true), TlsState::Unverified);
-        assert_eq!(TlsState::negotiated(VerifyCa, true), TlsState::Verified);
+        assert_eq!(TlsState::negotiated(VerifyCa, true), TlsState::VerifiedCa);
         assert_eq!(TlsState::negotiated(VerifyFull, true), TlsState::Verified);
         assert_eq!(TlsState::default(), TlsState::Unknown);
         let wire: Vec<_> = [
             TlsState::Verified,
+            TlsState::VerifiedCa,
             TlsState::Unverified,
             TlsState::Off,
             TlsState::NotApplicable,
@@ -569,7 +575,14 @@ mod tests {
         .collect();
         assert_eq!(
             wire,
-            ["verified", "unverified", "off", "notApplicable", "unknown"]
+            [
+                "verified",
+                "verifiedCa",
+                "unverified",
+                "off",
+                "notApplicable",
+                "unknown"
+            ]
                 .map(serde_json::Value::from)
                 .to_vec()
         );

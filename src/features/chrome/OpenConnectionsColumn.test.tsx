@@ -289,6 +289,7 @@ test("session_tls_on_tile: an open session's negotiated state overrides the conf
   const tile = (name: string) => screen.getByRole("button", { name });
   expect(within(tile("Local PG")).getByRole("img", { name: T.cleartext })).toBeInTheDocument();
   expect(tile("Local PG")).toHaveAccessibleDescription(T.cleartext);
-  expect(within(tile("Staging MySQL")).getByRole("img", { name: T.unverified })).toBeInTheDocument();
+  // Prefer that got TLS: not guaranteed still (#612).
+  expect(within(tile("Staging MySQL")).getByRole("img", { name: T.maybeCleartext })).toBeInTheDocument();
   expect(within(tile("Prod")).getByRole("img", { name: T.maybeCleartext })).toBeInTheDocument();
 });
