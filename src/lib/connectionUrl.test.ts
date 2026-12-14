@@ -678,3 +678,28 @@ test("importConnectionUrl: a ClickHouse URL only with its flag; nothing else bec
   const refused = importConnectionUrl("clickhouse://analyst:s3cret%00@ch.example.com", { clickhouse: true });
   expect(refused).toEqual({ error: strings.clickHouseForm.urlControl });
 });
+
+// #588: a remote URL without sslmode gets verify-full (#567), and the import says so.
+test("importConnectionUrl notes the verify-full a remote URL without sslmode gets", () => {
+  const note = strings.url.sslModeDefault(strings.ssl.modes.verifyFull);
+  expect(note).toBe("SSL mode: Verify CA and host name; the URL names none");
+  for (const url of ["postgresql://u@db.example.test/app", "mysql://u@10.0.0.5/app", "mariadb://u@10.0.0.5:3307"]) {
+    const answer = importConnectionUrl(url, {});
+    if (!("ok" in answer)) throw new Error(url);
+    expect(answer.ok.config.ssl?.mode, url).toBe("verifyFull");
+    expect(answer.ok.warnings, url).toEqual([note]);
+  }
+  // Not said when the URL names the mode, when the host is local, through SSH, or for SQLite.
+  for (const url of [
+    "postgresql://u@db.example.test/app?sslmode=verify-full",
+    "postgresql://u@db.example.test/app?sslmode=require",
+    "postgresql://u@localhost/app",
+    "mysql://u@127.0.0.1/app",
+    "postgresql://u@db.example.test/app?ssh=me@bastion.example.test",
+    "sqlite:///tmp/app.db",
+  ]) {
+    const answer = importConnectionUrl(url, {});
+    if (!("ok" in answer)) throw new Error(url);
+    expect(answer.ok.warnings, url).not.toContain(note);
+  }
+});

@@ -10,7 +10,7 @@ use tablemax_lib::driver::query::{
     Filter, FilterCombine, FilterOp, SqlParam, Statement, build_filtered_count, build_page,
     read_count,
 };
-use tablemax_lib::driver::tls::{SslConfig, SslMode};
+use tablemax_lib::driver::tls::{CERT_UNTRUSTED, CERT_WRONG_HOST, SslConfig, SslMode};
 use tablemax_lib::driver::{
     ConnectParams, DbObject, DriverKind, ObjectKind, ObjectRef, PageRequest, ResultSet, RowCount,
     Session, SortDir, StatementOutcome,
@@ -519,8 +519,19 @@ async fn mysql_verify_full_rejects_wrong_name() {
             ssl(SslMode::VerifyFull, Some("ca.pem")),
         );
         let e = connect_mysql(&p).await.err().expect("must fail");
-        assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
-        assert!(e.message.contains("not valid for name"), "{}", e.message);
+        assert_eq!(e.kind, ErrorKind::CertificateUntrusted, "{}", e.message);
+        assert_eq!(e.message, CERT_WRONG_HOST);
+    }
+}
+
+/// Without the stack's CA file, the server's certificate has no trusted issuer (#588).
+#[tokio::test]
+async fn mysql_verify_full_without_the_ca_file_is_untrusted() {
+    for (url, kind) in targets() {
+        let p = my_params(&url, kind, "localhost", ssl(SslMode::VerifyFull, None));
+        let e = connect_mysql(&p).await.err().expect("must fail");
+        assert_eq!(e.kind, ErrorKind::CertificateUntrusted, "{kind:?}: {}", e.message);
+        assert_eq!(e.message, CERT_UNTRUSTED, "{kind:?}");
     }
 }
 
@@ -534,7 +545,8 @@ async fn mysql_verify_full_rejects_foreign_ca() {
             ssl(SslMode::VerifyFull, Some("foreign-ca.pem")),
         );
         let e = connect_mysql(&p).await.err().expect("must fail");
-        assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
+        assert_eq!(e.kind, ErrorKind::CertificateUntrusted, "{}", e.message);
+        assert_eq!(e.message, CERT_UNTRUSTED);
     }
 }
 
