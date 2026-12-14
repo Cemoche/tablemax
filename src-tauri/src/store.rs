@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::driver::DriverKind;
-use crate::driver::tls::{SslConfig, default_ssl_mode_for};
+use crate::driver::tls::{SslConfig, SslMode, default_ssl_mode_for};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::secrets::{SecretKey, SecretKind, SecretStore};
 
@@ -456,12 +456,54 @@ impl ConnectionStore {
 }
 
 /// True when both configs designate the same server account, reached through the same
-/// SSH target with the same TLS settings: a stored keyring secret may only be used for
-/// a config whose identity matches the stored one (so weakening TLS verification or
-/// changing the CA also requires the secrets again).
+/// SSH target with the same TLS settings (the import's duplicate check). Whether a stored
+/// keyring secret may be used for an edited config is `secret_follows`.
 pub fn same_identity(a: &ConnectionConfig, b: &ConnectionConfig) -> bool {
+    same_target(a, b) && a.ssl == b.ssl
+}
+
+/// The strength of a TLS mode, weakest first (libpq's order): `disable` sends in clear,
+/// `prefer` may fall back to clear, `require` encrypts without checking the certificate,
+/// `verify-ca` checks the chain, `verify-full` the chain and the host name.
+fn tls_rank(mode: SslMode) -> u8 {
+    match mode {
+        SslMode::Disable => 0,
+        SslMode::Prefer => 1,
+        SslMode::Require => 2,
+        SslMode::VerifyCa => 3,
+        SslMode::VerifyFull => 4,
+    }
+}
+
+/// Whether `next`'s TLS settings may accept a server that `stored`'s refused (#597): a
+/// weaker mode, or another CA file while `stored` verifies certificates (a CA file
+/// replaces the system roots, `tls::root_store`: changing it, or going back to the system
+/// roots, trusts other servers). A stronger mode or another client certificate or key
+/// accepts no server the stored settings refused.
+fn tls_weaker(stored: &SslConfig, next: &SslConfig) -> bool {
+    tls_rank(next.mode) < tls_rank(stored.mode)
+        || (tls_rank(stored.mode) >= tls_rank(SslMode::VerifyCa) && next.ca_file != stored.ca_file)
+}
+
+/// Whether the stored keyring secret `kind` of `stored` may be used for (and kept by) the
+/// config `next` (#597). Always the same server account through the same SSH target
+/// (`same_target`); then:
+/// - an SSH secret goes to the SSH server, which the database's TLS does not protect: TLS
+///   is not part of its rule;
+/// - the DB password follows TLS settings that accept no server the stored ones refused
+///   (`tls_weaker`). Otherwise it is released only by the user typing it again (a typed
+///   password is the user's own, sent where the form says): a mode lowered by a URL, an
+///   import or a prompt never sends the stored password to a server it was not stored
+///   for (#567).
+pub fn secret_follows(stored: &ConnectionConfig, next: &ConnectionConfig, kind: SecretKind) -> bool {
+    same_target(stored, next)
+        && (kind != SecretKind::DbPassword || !tls_weaker(&stored.ssl, &next.ssl))
+}
+
+/// True when both configs designate the same server account through the same SSH target,
+/// whatever their TLS settings.
+pub fn same_target(a: &ConnectionConfig, b: &ConnectionConfig) -> bool {
     a.kind == b.kind
-        && a.ssl == b.ssl
         && a.host == b.host
         && a.port == b.port
         && a.user == b.user
@@ -485,11 +527,11 @@ pub fn same_identity(a: &ConnectionConfig, b: &ConnectionConfig) -> bool {
 /// `SshPassphrase` for key auth; the other kind is removed, and both are removed
 /// without SSH or with the agent).
 ///
-/// Keyring mode without a new secret keeps the stored one, but only when the
-/// connection identity (`same_identity`) is unchanged; changing it requires the secret
-/// again (Auth "password required", then "ssh password required" / "ssh passphrase
-/// required"; nothing is modified), so a secret never follows an edit to another host,
-/// account or SSH server.
+/// Keyring mode without a new secret keeps the stored one, but only when it follows the
+/// edit (`secret_follows`); otherwise the secret is required again (Auth "password
+/// required", then "ssh password required" / "ssh passphrase required"; nothing is
+/// modified), so a secret never follows an edit to another host, account or SSH server,
+/// nor the DB password TLS settings that accept a server the stored ones refused.
 ///
 /// SQLite has no password nor tunnel: the mode is forced to `None`, `ssh` is dropped,
 /// any secret is ignored and the keyring is never required (stale secrets are removed
@@ -532,13 +574,19 @@ pub fn save_connection(
         cfg.id = uuid::Uuid::new_v4().to_string();
     } else if keeps_db || keeps_ssh {
         match store.get(&cfg.id) {
-            Ok(stored) if !same_identity(&stored, &cfg) => {
-                return Err(match &cfg.ssh {
-                    Some(ssh) if !keeps_db => ssh.secret_required(),
-                    _ => AppError::new(ErrorKind::Auth, "password required"),
-                });
+            Ok(stored) => {
+                let follows = |kind| secret_follows(&stored, &cfg, kind);
+                if keeps_db && !follows(SecretKind::DbPassword) {
+                    return Err(AppError::new(ErrorKind::Auth, "password required"));
+                }
+                // An SSH secret follows the same target whatever the TLS mode.
+                if let Some(ssh) = &cfg.ssh
+                    && keeps_ssh
+                    && !follows(SecretKind::SshPassword)
+                {
+                    return Err(ssh.secret_required());
+                }
             }
-            Ok(_) => {}
             Err(e) if e.kind == ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
@@ -734,18 +782,15 @@ mod tests {
         .unwrap();
         let key = SecretKey::new(saved.id.clone(), SecretKind::DbPassword);
         type Edit = fn(&mut ConnectionConfig);
-        let edits: [Edit; 10] = [
+        let edits: [Edit; 7] = [
             |c| c.host = "127.0.0.2".into(),
             |c| c.port = 5433,
             |c| c.user = "other".into(),
             |c| c.database = Some("other".into()),
             |c| c.kind = DriverKind::MySql,
             |c| c.sqlite_path = Some("/tmp/x.db".into()),
-            // Weaker or different TLS verification must not reuse the stored password.
+            // A weaker TLS mode not lowered by the user must not reuse the stored password.
             |c| c.ssl.mode = SslMode::Disable,
-            |c| c.ssl.ca_file = Some("/other/ca.pem".into()),
-            |c| c.ssl.cert_file = Some("/other/client.pem".into()),
-            |c| c.ssl.key_file = Some("/other/client.key".into()),
         ];
         for edit in edits {
             let mut changed = saved.clone();
@@ -1235,6 +1280,114 @@ mod tests {
         let mut d = a.clone();
         d.ssh = None;
         assert!(!same_identity(&a, &d));
+    }
+
+    const MODES: [SslMode; 5] = [
+        SslMode::Disable,
+        SslMode::Prefer,
+        SslMode::Require,
+        SslMode::VerifyCa,
+        SslMode::VerifyFull,
+    ];
+
+    /// #597: every pair of TLS modes (stored → edited). The DB password follows an equal
+    /// or stronger mode, never a weaker one; an SSH secret follows whatever the TLS mode.
+    #[test]
+    fn secret_follows_every_pair_of_tls_modes() {
+        for (i, from) in MODES.iter().enumerate() {
+            for (j, to) in MODES.iter().enumerate() {
+                let stored = SslConfig { mode: *from, ..SslConfig::default() };
+                let edited = SslConfig { mode: *to, ..SslConfig::default() };
+                let a = ConnectionConfig { ssl: stored, ..ssh_cfg(SshAuth::Password) };
+                let b = ConnectionConfig { ssl: edited, ..a.clone() };
+                let pair = format!("{from:?} -> {to:?}");
+                assert_eq!(secret_follows(&a, &b, SecretKind::DbPassword), j >= i, "{pair}");
+                for kind in [SecretKind::SshPassword, SecretKind::SshPassphrase] {
+                    assert!(secret_follows(&a, &b, kind), "{pair} {kind:?}");
+                }
+            }
+        }
+    }
+
+    /// The CA file: another one (or the system roots instead of one) while the stored mode
+    /// verifies certificates trusts other servers, so the DB password is asked again; under
+    /// a mode that checks no certificate it changes nothing. A client certificate or key
+    /// never matters. Another target never keeps a secret.
+    #[test]
+    fn secret_follows_tls_files_and_never_another_target() {
+        let ca = |mode, ca_file: Option<&str>| SslConfig {
+            mode,
+            ca_file: ca_file.map(Into::into),
+            ..SslConfig::default()
+        };
+        let base = ssh_cfg(SshAuth::Password);
+        let follows = |from: SslConfig, to: SslConfig| {
+            let a = ConnectionConfig { ssl: from, ..base.clone() };
+            let b = ConnectionConfig { ssl: to, ..base.clone() };
+            assert!(secret_follows(&a, &b, SecretKind::SshPassword));
+            secret_follows(&a, &b, SecretKind::DbPassword)
+        };
+        use SslMode::{Prefer, Require, VerifyCa, VerifyFull};
+        let x = Some("/ca/x.pem");
+        let y = Some("/ca/y.pem");
+        for verify in [VerifyCa, VerifyFull] {
+            assert!(!follows(ca(verify, x), ca(VerifyFull, y)), "{verify:?}: another CA");
+            assert!(!follows(ca(verify, None), ca(VerifyFull, x)), "{verify:?}: a CA instead of the system roots");
+            assert!(!follows(ca(verify, x), ca(VerifyFull, None)), "{verify:?}: the system roots instead of a CA");
+            assert!(follows(ca(verify, x), ca(VerifyFull, x)), "{verify:?}: same CA, stronger or equal");
+        }
+        for unverified in [Prefer, Require] {
+            assert!(follows(ca(unverified, x), ca(VerifyFull, y)), "{unverified:?} checked no certificate");
+            assert!(follows(ca(unverified, None), ca(unverified, x)), "{unverified:?}");
+        }
+        let mut client = ca(VerifyFull, x);
+        client.cert_file = Some("/other/client.pem".into());
+        client.key_file = Some("/other/client.key".into());
+        assert!(follows(ca(VerifyFull, x), client));
+        type Edit = fn(&mut ConnectionConfig);
+        let targets: [Edit; 5] = [
+            |c| c.host = "elsewhere".into(),
+            |c| c.user = "other".into(),
+            |c| c.database = Some("other".into()),
+            |c| c.ssh.as_mut().unwrap().host = "other-bastion".into(),
+            |c| c.ssh = None,
+        ];
+        for edit in targets {
+            let mut b = base.clone();
+            edit(&mut b);
+            for kind in SecretKind::ALL {
+                assert!(!secret_follows(&base, &b, kind), "{kind:?}");
+            }
+        }
+    }
+
+    /// Save keeps the stored password through a stronger mode and a new client certificate;
+    /// a weaker mode needs it again (nothing changed), then takes the one typed.
+    #[test]
+    fn save_keeps_password_through_tls_changes_by_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = MemorySecretStore::new();
+        let mut c = cfg("x", PasswordMode::Keyring);
+        c.ssl.mode = SslMode::Require;
+        let saved = save_connection(&store, &sec, c, Some("pw".into()), None).unwrap();
+        let key = SecretKey::new(saved.id.clone(), SecretKind::DbPassword);
+        let with = |mode| ConnectionConfig {
+            ssl: SslConfig { mode, ..saved.ssl.clone() },
+            ..saved.clone()
+        };
+        let err = save_connection(&store, &sec, with(SslMode::Disable), None, None).unwrap_err();
+        assert_eq!((err.kind, err.message.as_str()), (ErrorKind::Auth, "password required"));
+        assert_eq!(store.get(&saved.id).unwrap(), saved, "row must be unchanged");
+        let mut stricter = with(SslMode::VerifyFull);
+        stricter.ssl.cert_file = Some("/c/client.pem".into());
+        let stricter = save_connection(&store, &sec, stricter, None, None).unwrap();
+        assert_eq!(store.get(&saved.id).unwrap(), stricter);
+        assert_eq!(sec.get(&key).unwrap().as_deref(), Some("pw"));
+        let lowered = with(SslMode::Disable);
+        save_connection(&store, &sec, lowered.clone(), Some("pw2".into()), None).unwrap();
+        assert_eq!(store.get(&saved.id).unwrap(), lowered);
+        assert_eq!(sec.get(&key).unwrap().as_deref(), Some("pw2"));
     }
 
     #[test]
