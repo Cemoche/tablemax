@@ -693,6 +693,9 @@ for a; do
         echo "TeamIdentifier=not set"
       } >&2
       exit 0 ;;
+    --entitlements)
+      [ "${STUB_ENTITLEMENTS:-0}" = 1 ] && echo '<?xml version="1.0"?><plist><dict><key>com.apple.security.get-task-allow</key><true/></dict></plist>'
+      exit 0 ;;
     -r-) echo '# designated => cdhash H"0123456789abcdef0123456789abcdef01234567"'; exit 0 ;;
   esac
 done
@@ -795,6 +798,11 @@ mkdir -p "$HOME/Library/Application Support/io.github.cemoche.tablemax"
 echo db >"$HOME/Library/Application Support/io.github.cemoche.tablemax/app.db"
 [ "${STUB_APP_PANIC:-0}" = 1 ] && echo "thread 'main' panicked at src/lib.rs:1:1:" >&2
 trap 'exit 0' TERM
+# Falls back on its first launch only (a slow page, once).
+if [ "${STUB_APP_FALLBACK_ONCE:-0}" = 1 ] && [ ! -e "$STUB_STATE/fell" ]; then
+  : >"$STUB_STATE/fell"
+  STUB_APP_FALLBACK=1
+fi
 if [ "${STUB_APP_FALLBACK:-0}" = 1 ]; then
   trap 'echo "tablemax: window \"main\" did not answer its close request within 2s, closed by the fallback" >&2; exit 0' TERM
 fi
@@ -1007,6 +1015,25 @@ mac_expect "macOS smoke: a window closed by close_gate's fallback fails" 1 \
   STUB_APP_FALLBACK=1 -- "$DMG" 1.2.3 1
 mac_expect "macOS smoke: a menu Quit that waits for close_gate's fallback fails" 1 \
   "at or past close_gate's 2s fallback" STUB_MENU_QUIT_DELAY=2.3 -- "$DMG" 1.2.3 1
+
+mac_expect "macOS smoke: a retry after the fallback passes, and says so" 0 \
+  "info first launch: closed by close_gate's fallback on the first attempt" STUB_APP_FALLBACK_ONCE=1 -- "$DMG" 1.2.3 1
+mac_expect "macOS smoke: a fallback on the retry too fails" 1 \
+  "FAIL first launch: closed by close_gate's fallback again on the retry" STUB_APP_FALLBACK=1 -- "$DMG" 1.2.3 1
+mac_expect "macOS smoke: an entitlement in the signature fails" 1 \
+  "FAIL the signature carries entitlements" STUB_ENTITLEMENTS=1 -- "$DMG" 1.2.3 1
+mac_expect "macOS smoke: no entitlement passes" 0 \
+  "ok   the signature carries no entitlement" -- "$DMG" 1.2.3 1
+
+# release-macos-needed.sh: which pull requests build the macOS app.
+NEEDED="$ROOT/scripts/release-macos-needed.sh"
+needed() { printf '%s' "$1" | bash "$NEEDED"; }
+expect "macOS needed: only scripts/release-notes.sh -> false" 0 "false" needed $'scripts/release-notes.sh\n'
+expect "macOS needed: src-tauri/Cargo.toml -> true" 0 "true" needed $'src/App.tsx\nsrc-tauri/Cargo.toml\n'
+expect "macOS needed: src-tauri/icons/x.png -> true" 0 "true" needed $'src-tauri/icons/x.png\n'
+expect "macOS needed: vite.config.ts -> false" 0 "false" needed $'vite.config.ts\n'
+expect "macOS needed: an empty list -> false" 0 "false" needed ''
+expect "macOS needed: a look-alike path -> false" 0 "false" needed $'docs/src-tauri/Cargo.toml\nsrc-tauri/src/lib.rs\n'
 
 # Version comparison (minimum macOS): dotted numbers, missing parts are 0.
 veq() { (source "$MAC" && version_eq "$1" "$2"); }

@@ -35,10 +35,15 @@ exact dialog texts go into the README's macOS section. **Ten-minute subset**: 1 
 Note your Mac (Apple Silicon or Intel) and its macOS version first; one pass on macOS 13 or 14
 and one on 15 or later cover both ways of step 5.
 
-Setup: no TableMax in `/Applications` (remove an earlier one as in step 9). Download the DMG
-from a green Release run **in Safari or Chrome** (the run's Summary ▸ Artifacts ▸
-`tablemax-macos`) and unzip it with a double-click: a browser download is marked as downloaded,
-as a user's would be. `gh run download` does not mark it: then add the mark the way the smoke
+Setup: no TableMax in `/Applications` (remove an earlier one as in step 9). Take the DMG
+only from a green Release run on a `Cemoche/tablemax` branch or tag, never from a run of a
+fork's pull request (its content is not ours). Downloading an artefact needs a GitHub
+sign-in, and artefacts expire after 14 days. Download it **in Safari or Chrome** (the run's
+Summary ▸ Artifacts ▸ `tablemax-macos`) and unzip it with a double-click: a browser download
+is marked as downloaded, as a user's would be. Then compare the DMG with the SHA-256 printed
+in the run's summary ("SHA-256 of the DMG"): `shasum -a 256 TableMax_<v>_universal.dmg`. A
+managed or company Mac may hide "Open Anyway" (an administrator's policy): note it and use
+another Mac. `gh run download` does not mark it: then add the mark the way the smoke
 test does, `xattr -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Safari;" TableMax_<v>_universal.dmg`.
 
 - [ ] 1. **The download is marked.** `xattr -p com.apple.quarantine TableMax_<v>_universal.dmg`
@@ -56,11 +61,12 @@ test does, `xattr -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Safar
   - `spctl --assess --type execute -v /Applications/TableMax.app` says `rejected` (expected:
     not notarised).
 - [ ] 4. **First open: Gatekeeper refuses.** Double-click TableMax in Applications: a dialog,
-  no TableMax window. **Copy its title, text and buttons exactly** (for the README). Expected,
-  to confirm: on macOS 15 and later "“TableMax” Not Opened" / "Apple could not verify
-  “TableMax” is free of malware…" with Done and Move to Trash; on macOS 13 and 14 "“TableMax”
-  can't be opened because Apple cannot check it for malicious software." Click Done or OK,
-  never Move to Trash.
+  no TableMax window. **Copy its title, text and buttons exactly** (for the README). On macOS 15
+  and later the text is confirmed by the CI screenshots: title "“TableMax” Not Opened", "Apple
+  could not verify…", buttons Done and Move to Trash. On macOS 13 and 14, expected, to
+  confirm: "“TableMax” can't be opened because Apple cannot check it for malicious software."
+  Click Done or OK, never Move to Trash. A possible variant: "“TableMax” is damaged and can’t
+  be opened": note it, never Move to Trash, and go to step 6.
 - [ ] 5. **Open it anyway, within the hour after step 4.**
   - **macOS 13 Ventura and 14 Sonoma.** In Finder ▸ Applications (not Launchpad: it has no
     shortcut menu), Control-click TableMax ▸ Open: the dialog now has an **Open** button;
@@ -75,9 +81,12 @@ test does, `xattr -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Safar
   - Every version: from now on a double-click opens it without a question (saved as an
     exception). Note whether `xattr -p com.apple.quarantine /Applications/TableMax.app` still
     prints a value, and which.
-- [ ] 6. **The README's shortcut.** On a fresh install (step 9, then 1–3), before opening it:
-  `xattr -dr com.apple.quarantine /Applications/TableMax.app`, then double-click: TableMax
-  starts at once, no dialog, nothing about it in Privacy & Security.
+- [ ] 6. **The README's shortcut** (a fallback only, scoped to the app, never `-r` on
+  `/Applications`). Only for a DMG you downloaded from the project's Releases page (or a run of
+  the project's own repository) and checked against its checksum: this skips Apple's malware
+  check for TableMax only. Prefer Open Anyway. On a fresh install (step 9, then 1–3), before
+  opening it: `xattr -dr com.apple.quarantine /Applications/TableMax.app`, then double-click:
+  TableMax starts at once, no dialog, nothing about it in Privacy & Security.
 - [ ] 7. **First launch.** The window shows within a few seconds, native traffic lights, the
   interface drawn (compare the CI screenshots, artefacts `tablemax-macos-screenshot-*`). On
   Apple Silicon, Activity Monitor's Kind column says **Apple** for TableMax (Intel would mean
@@ -89,6 +98,11 @@ test does, `xattr -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Safar
   5. Note what happens and where it runs (`ps -axo command | grep -i '[t]ablemax'`): CI saw
   macOS run such a copy from an `AppTranslocation` folder, a read-only random path, where an
   update (Task 12) cannot replace it.
+- [ ] 9a. **Update test (the Keychain).** Install build A, open a PostgreSQL connection and
+  save its password. Quit, then install build B over it (another CI run, or the same version
+  rebuilt: any new build). Connect: macOS must ASK again for access to the stored password
+  (Keychain dialog; "Always Allow" works), and the password must not be lost (no new password
+  prompt from TableMax itself). Note the dialog text.
 - [ ] 9. **Uninstall.** Quit TableMax, drag `/Applications/TableMax.app` to the Bin. As on Linux
   and Windows, user data stays: note which of these exist afterwards (for the README):
   `~/Library/Application Support/io.github.cemoche.tablemax/`,
@@ -100,8 +114,12 @@ test does, `xattr -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Safar
   pass. On an older macOS, a double-click refuses with a message about the macOS version
   (note it) and nothing starts.
 
+Keychain note: with ad hoc signing every new build is "another app" for the Keychain (its
+designated requirement is the hash of that build), so macOS asks once per saved password
+after each update. The passwords are kept (step 9a).
+
 Not covered here: notarisation and a Developer ID signature (the project has no Apple
-account), the keychain question after an update (Task 16).
+account), the keychain question after an update beyond step 9a (Task 16).
 
 ## For a human with a Mac: every way of quitting asks first (#526)
 

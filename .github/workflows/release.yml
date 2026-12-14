@@ -14,12 +14,17 @@ name: Release
 #   checksum notes followed by docs/release-notes/<version>.md (scripts/release-notes.sh),
 #   which must exist before the tag is pushed;
 # - pull request touching the packaging, or a manual run: build and test only, the
-#   packages are kept as workflow artifacts for 14 days.
+#   packages are kept as workflow artifacts for 14 days. On a pull request the macOS jobs
+#   (about 30 minutes of runner time) run only when the diff touches what can change the
+#   macOS app (scripts/release-macos-needed.sh) or the pull request has the label ci:macos;
+#   tags and manual runs always run them.
 on:
   push:
     tags: ["v*"]
   pull_request:
     branches: [main]
+    # `labeled`: adding the label ci:macos starts a run that builds and tests the macOS app.
+    types: [opened, synchronize, reopened, labeled]
     paths:
       - .github/workflows/release.yml
       - scripts/release-*
@@ -30,8 +35,10 @@ on:
       - src-tauri/Cargo.toml
   workflow_dispatch:
 
+# Adding a label other than ci:macos starts a run whose jobs are all skipped: it has its own
+# group, so that it cannot cancel the pull request's real run.
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.ref }}-${{ github.event.action == 'labeled' && 'label' || 'run' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -43,6 +50,7 @@ env:
 jobs:
   build:
     name: Build on Ubuntu 22.04
+    if: ${{ github.event.action != 'labeled' }} # a label event only concerns the macOS jobs
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
@@ -126,6 +134,7 @@ jobs:
   # makes an NSIS installer only (per user, x64, WebView2 by the downloaded bootstrapper).
   build-windows:
     name: Build on Windows
+    if: ${{ github.event.action != 'labeled' }}
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -309,12 +318,46 @@ jobs:
           }
           Write-Output 'ok   the README checksum check says True for the installer, False for a changed copy'
 
+  # Does this run need the macOS jobs? Always, except on a pull request: then only when its
+  # diff touches a file that can change the macOS app or its checks (the list is in
+  # scripts/release-macos-needed.sh), or when it has the label ci:macos (see build-macos).
+  changes:
+    name: Does the macOS app need a build?
+    # A label event other than ci:macos runs nothing (see the concurrency group above).
+    if: ${{ github.event.action != 'labeled' || github.event.label.name == 'ci:macos' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      macos: ${{ steps.diff.outputs.macos }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Files of the pull request that can change the macOS app
+        id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ "$EVENT" != pull_request ]; then
+            echo "not a pull request: the macOS jobs always run"
+            echo "macos=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git diff --name-only "$BASE...$HEAD" | tee "$RUNNER_TEMP/changed.txt"
+          macos="$(bash scripts/release-macos-needed.sh < "$RUNNER_TEMP/changed.txt")"
+          echo "the macOS app needs a build: $macos"
+          echo "macos=$macos" >> "$GITHUB_OUTPUT"
+
   # macOS: src-tauri/tauri.macos.conf.json, merged into tauri.conf.json by the Tauri CLI, makes
   # the app and a DMG, signed ad hoc (signingIdentity "-": no certificate, no secret), for
   # macOS 13.3 and later. One universal executable: cargo builds both Rust targets, the CLI
   # joins them with lipo. Not published yet (see the top of this file).
   build-macos:
     name: Build on macOS (universal)
+    needs: changes
+    if: ${{ needs.changes.outputs.macos == 'true' || contains(github.event.pull_request.labels.*.name, 'ci:macos') }}
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -349,6 +392,18 @@ jobs:
           mkdir -p packages
           cp "src-tauri/target/universal-apple-darwin/release/bundle/dmg/TableMax_${version}_universal.dmg" packages/
           ls -l packages
+      # Provenance: this checksum is what a tester compares the downloaded DMG with.
+      - name: Checksum of the DMG
+        run: |
+          sum="$(cd packages && shasum -a 256 -- *.dmg)"
+          echo "$sum"
+          {
+            echo "### SHA-256 of the DMG"
+            echo
+            echo '```text'
+            echo "$sum"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         with:
           name: tablemax-macos

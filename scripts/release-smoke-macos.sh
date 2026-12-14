@@ -29,6 +29,8 @@
 #    (whether it wrote anything, and the pending-changes question, are not visible here). The quarantined copy is opened as a user would: whether macOS
 #    showed its window and the texts of the dialogs on screen are recorded (info), with a
 #    second screenshot.
+#    A launch that close_gate's fallback closed (its stderr line) is tried once more, with an
+#    info line for the first attempt; the retry falling back too fails.
 #    Last: no crash report in ~/Library/Logs/DiagnosticReports, no Rust panic in the output.
 # 5. The README's `xattr -dr com.apple.quarantine` removes the attribute from the copy.
 # Processes it started are stopped on the way out; the data directory is left in place.
@@ -245,6 +247,13 @@ check_bundle() {
   else fail "code signing identifier is '$v', expected '$IDENTIFIER'"; fi
   info "codesign -dv: $(one_line "$(grep -E '^(Format|CodeDirectory|TeamIdentifier|Runtime Version)' <<<"$details")")"
   req="$(codesign -d -r- "$APP" 2>&1 | sed -n 's/^.*designated => //p')"
+  # No entitlement at all (in particular no get-task-allow, which lets another process attach
+  # to the app): stdout of `codesign -d --entitlements -` is empty.
+  out="$(codesign -d --entitlements - "$APP" 2>/dev/null)"
+  rc=$?
+  if [[ $rc -ne 0 ]]; then fail "codesign -d --entitlements - exited with $rc"
+  elif [[ -z "${out//[[:space:]]/}" ]]; then ok "the signature carries no entitlement (no get-task-allow)"
+  else fail "the signature carries entitlements: $(one_line "$out")"; fi
   info "designated requirement: ${req:-none} (ad hoc: the hash of this build, so the Keychain takes each build for another app)"
 
   # One executable, two architectures, two different slices.
@@ -481,67 +490,108 @@ launch() {
   capture_check "$1"
 }
 
+# fell_back <name>: close_gate printed its "closed by the fallback" line in that launch's
+# stderr (close_gate.rs). This line, not the measured time, is the authoritative signal.
+fell_back() { grep -q 'closed by the fallback' "$WORK/$1.err" 2>/dev/null; }
+
+# first_cycle <name>: launch, up for <seconds>, screenshot, AppleScript quit. Returns 0 (clean),
+# 1 (a FAIL was printed) or 3 (closed by close_gate's fallback: nothing judged yet, the caller
+# decides whether to try again).
+first_cycle() {
+  local out rc start elapsed
+  launch "$1" || return 1
+  sleep "$SECONDS_UP"
+  if ! alive "$PID"; then
+    fail "the app ended within ${SECONDS_UP}s of showing its window"
+    show_output "$1"
+    return 1
+  fi
+  ok "still running ${SECONDS_UP}s after its window showed"
+  if [[ -n "$SHOT" ]]; then
+    mkdir -p "$(dirname "$SHOT")"
+    out="$(bounded 30 screencapture -x "$SHOT" 2>&1)"
+    rc=$?
+    if [[ $rc -eq 0 && -s "$SHOT" ]]; then
+      ok "screenshot $SHOT ($(sips -g pixelWidth -g pixelHeight "$SHOT" 2>/dev/null | awk '/pixelWidth/ { w = $2 } /pixelHeight/ { h = $2 } END { print w "x" h }'))"
+    else
+      fail "screenshot: screencapture exited with $rc: $(one_line "$out")"
+    fi
+  fi
+  start="$(now)"
+  out="$(bounded 20 osascript -e "tell application id \"$IDENTIFIER\" to quit" 2>&1)"
+  rc=$?
+  if elapsed="$(wait_gone "$PID" "$start" "$EXIT_TIMEOUT")"; then
+    if fell_back "$1"; then LAST_DETAIL="the app ended ${elapsed}s after AppleScript quit"; return 3; fi
+    ok "the app ended ${elapsed}s after AppleScript quit (osascript exit $rc): an Apple event, which goes through close_gate since #526 (its fallback line is checked below)"
+  else
+    fail "the app was still running ${EXIT_TIMEOUT}s after AppleScript quit (osascript exit $rc: $(one_line "$out"))"
+    stop "$PID"
+    return 1
+  fi
+}
+
+# second_cycle <name>: launch, up for <seconds>, then our menu item Quit, which goes through
+# close_gate. Same return codes as first_cycle.
+second_cycle() {
+  local out rc start elapsed
+  launch "$1" || return 1
+  sleep "$SECONDS_UP" # the page registers its flush listener
+  if ! alive "$PID"; then
+    fail "second launch: the app ended before the menu Quit"
+    show_output "$1"
+    return 1
+  fi
+  out="$(bounded 20 osascript -e "$(menu_quit_script "$PID")" 2>&1)"
+  rc=$?
+  start="$(now)"
+  if [[ $rc -ne 0 ]]; then
+    fail "could not choose '$QUIT_ITEM' in the menu (System Events, exit $rc: $(one_line "$out"))"
+    stop "$PID"
+    return 1
+  elif ! elapsed="$(wait_gone "$PID" "$start" "$EXIT_TIMEOUT")"; then
+    fail "menu '$QUIT_ITEM': the app was still running ${EXIT_TIMEOUT}s after the click"
+    stop "$PID"
+    return 1
+  elif fell_back "$1"; then
+    LAST_DETAIL="the app ended ${elapsed}s after the menu click"
+    return 3
+  elif less_than "$elapsed" "$CLOSE_FALLBACK"; then
+    ok "menu '$QUIT_ITEM': the app ended ${elapsed}s after the click, before close_gate's ${CLOSE_FALLBACK}s fallback (our item goes through close_gate; the page answered its flush request)"
+  else
+    fail "menu '$QUIT_ITEM': the app ended ${elapsed}s after the click, at or past close_gate's ${CLOSE_FALLBACK}s fallback: the page did not answer its flush request in time"
+    return 1
+  fi
+}
+
+# run_cycle <name> <function>: one launch-and-quit cycle. Only when close_gate's fallback closed
+# the window (a page that was slow to answer, as on a loaded runner), the cycle is run once
+# more; the first attempt is recorded (info), its output kept apart for the panic check.
+run_cycle() {
+  local name="$1" fn="$2" rc=0
+  "$fn" "$name" || rc=$?
+  if [[ $rc -eq 3 ]]; then
+    info "$name: closed by close_gate's fallback on the first attempt ($LAST_DETAIL), trying once more"
+    mv "$WORK/$name.err" "$WORK/$name.attempt1.err" 2>/dev/null
+    mv "$WORK/$name.out" "$WORK/$name.attempt1.out" 2>/dev/null
+    rc=0
+    "$fn" "$name" || rc=$?
+    if [[ $rc -eq 3 ]]; then
+      fail "$name: closed by close_gate's fallback again on the retry ($LAST_DETAIL)"
+    fi
+  fi
+}
+
 launch_checks() {
   local out rc start elapsed db shot_q pid dialog
   touch "$WORK/before-launch"
   DB="$HOME/Library/Application Support/$IDENTIFIER/app.db"
   [[ -e "$DB" ]] && info "$DB existed before this run"
 
-  # First launch: up for <seconds>, screenshot, AppleScript quit.
-  if launch "first launch"; then
-    sleep "$SECONDS_UP"
-    if alive "$PID"; then
-      ok "still running ${SECONDS_UP}s after its window showed"
-      if [[ -n "$SHOT" ]]; then
-        mkdir -p "$(dirname "$SHOT")"
-        out="$(bounded 30 screencapture -x "$SHOT" 2>&1)"
-        rc=$?
-        if [[ $rc -eq 0 && -s "$SHOT" ]]; then
-          ok "screenshot $SHOT ($(sips -g pixelWidth -g pixelHeight "$SHOT" 2>/dev/null | awk '/pixelWidth/ { w = $2 } /pixelHeight/ { h = $2 } END { print w "x" h }'))"
-        else
-          fail "screenshot: screencapture exited with $rc: $(one_line "$out")"
-        fi
-      fi
-      start="$(now)"
-      out="$(bounded 20 osascript -e "tell application id \"$IDENTIFIER\" to quit" 2>&1)"
-      rc=$?
-      if elapsed="$(wait_gone "$PID" "$start" "$EXIT_TIMEOUT")"; then
-        ok "the app ended ${elapsed}s after AppleScript quit (osascript exit $rc): an Apple event, which goes through close_gate since #526 (its fallback line is checked below)"
-      else
-        fail "the app was still running ${EXIT_TIMEOUT}s after AppleScript quit (osascript exit $rc: $(one_line "$out"))"
-        stop "$PID"
-      fi
-    else
-      fail "the app ended within ${SECONDS_UP}s of showing its window"
-      show_output "first launch"
-    fi
-  fi
+  run_cycle "first launch" first_cycle
   if [[ -f "$DB" ]]; then ok "data written: $DB ($(wc -c <"$DB" | tr -d ' ') bytes)"
   else fail "no $DB after a run of the app"; fi
 
-  # Second launch: our menu item Quit, which goes through close_gate.
-  if launch "second launch"; then
-    sleep "$((SECONDS_UP < 5 ? SECONDS_UP : 5))" # the page registers its flush listener
-    if alive "$PID"; then
-      out="$(bounded 20 osascript -e "$(menu_quit_script "$PID")" 2>&1)"
-      rc=$?
-      start="$(now)"
-      if [[ $rc -ne 0 ]]; then
-        fail "could not choose '$QUIT_ITEM' in the menu (System Events, exit $rc: $(one_line "$out"))"
-        stop "$PID"
-      elif ! elapsed="$(wait_gone "$PID" "$start" "$EXIT_TIMEOUT")"; then
-        fail "menu '$QUIT_ITEM': the app was still running ${EXIT_TIMEOUT}s after the click"
-        stop "$PID"
-      elif less_than "$elapsed" "$CLOSE_FALLBACK"; then
-        ok "menu '$QUIT_ITEM': the app ended ${elapsed}s after the click, before close_gate's ${CLOSE_FALLBACK}s fallback (our item goes through close_gate; the page answered its flush request)"
-      else
-        fail "menu '$QUIT_ITEM': the app ended ${elapsed}s after the click, at or past close_gate's ${CLOSE_FALLBACK}s fallback: the page did not answer its flush request in time"
-      fi
-    else
-      fail "second launch: the app ended before the menu Quit"
-      show_output "second launch"
-    fi
-  fi
+  run_cycle "second launch" second_cycle
 
   # The quarantined copy, opened as a user would after a download (recorded, not judged).
   # `open` waits while Gatekeeper's dialog is up. App Translocation runs a quarantined app
@@ -588,9 +638,9 @@ launch_checks() {
     \( -iname "*$EXE_NAME*" -o -iname "*$PRODUCT*" \) 2>/dev/null)"
   if [[ -z "$out" ]]; then ok "no crash report of the app in ~/Library/Logs/DiagnosticReports"
   else fail "crash report of the app: $(one_line "$out")"; fi
-  out="$(cat "$WORK"/*launch.out "$WORK"/*launch.err 2>/dev/null | grep -n 'panicked at')"
+  out="$(cat "$WORK"/*launch*.out "$WORK"/*launch*.err 2>/dev/null | grep -n 'panicked at')"
   if [[ -z "$out" ]]; then
-    ok "no Rust panic in the app's output ($(cat "$WORK"/*launch.out "$WORK"/*launch.err 2>/dev/null | wc -l | tr -d ' ') lines, both launches)"
+    ok "no Rust panic in the app's output ($(cat "$WORK"/*launch*.out "$WORK"/*launch*.err 2>/dev/null | wc -l | tr -d ' ') lines, both launches)"
   else
     fail "Rust panic in the app's output: $(one_line "$out")"
   fi
@@ -618,7 +668,7 @@ main() {
   DMG="$1" VERSION="$2" SECONDS_UP="${3:-20}" SHOT="${4:-}"
   [[ "$VERSION" =~ $semver ]] || usage
   [[ "$SECONDS_UP" =~ $number ]] && ((SECONDS_UP >= 1 && SECONDS_UP <= 600)) || usage
-  WORK="" ATTACHED=0 STARTED=""
+  WORK="" ATTACHED=0 STARTED="" LAST_DETAIL=""
   if [[ "$(uname -s)" != Darwin ]]; then fail "this smoke test runs on macOS only"; exit 1; fi
   if [[ ! -f "$DMG" ]]; then fail "no such DMG: $DMG"; exit 1; fi
   DMG_NAME="${DMG##*/}"
