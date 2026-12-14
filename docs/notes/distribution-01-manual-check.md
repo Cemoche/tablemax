@@ -30,12 +30,25 @@ able to Control-click to override Gatekeeper when opening software that isn't si
 correctly or notarized"; they go to System Settings ▸ Privacy & Security, whose "Open
 Anyway" button stays for about an hour after the refused attempt.
 
-**Steps 1, 3, 4, 5 and 7 block the macOS publication** (Task 10, #194): their results and the
-exact dialog texts go into the README's macOS section. **Ten-minute subset**: 1 to 5 and 7.
+**The DMG is published without these steps** (Task 10, #194, the coordinator's decision for
+`v0.2.0-beta.1`): as "macOS (experimental)", signed ad hoc, not notarised, checked by
+automated tests only. Steps 1, 3, 4, 5 and 7 are still the first human check: their results
+and the exact dialog texts go into the README's macOS section (it gives the dialog texts in
+general terms until then). **Ten-minute subset**: 1 to 5 and 7.
 Note your Mac (Apple Silicon or Intel) and its macOS version first; one pass on macOS 13 or 14
 and one on 15 or later cover both ways of step 5.
 
-Setup: no TableMax in `/Applications` (remove an earlier one as in step 9). Take the DMG
+Setup: no TableMax in `/Applications` (remove an earlier one as in step 9).
+
+- **Once a release with a DMG exists** (`v0.2.0-beta.1` or later), take the published DMG,
+  as a user would: on the [Releases page](https://github.com/Cemoche/tablemax/releases),
+  download `TableMax_<v>_universal.dmg` and `SHA256SUMS` of the same release **in Safari or
+  Chrome** (so that the DMG is marked as downloaded), then `shasum -a 256 -c SHA256SUMS
+  --ignore-missing` in their folder must print `TableMax_<v>_universal.dmg: OK`. This also
+  checks the README's macOS section as written.
+- **Before a release, or to test a pull request's build**: a CI artefact, as below.
+
+CI artefact: take the DMG
 only from a green Release run on a `Cemoche/tablemax` branch or tag, never from a run of a
 fork's pull request (its content is not ours). Downloading an artefact needs a GitHub
 sign-in, and artefacts expire after 14 days. Download it **in Safari or Chrome** (the run's
