@@ -1,11 +1,107 @@
 # Distribution 01 manual check (for a human)
 
 Plan: `docs/superpowers/plans/2026-12-08-tablemax-distribution-01.md`. Task 16 completes this
-file (Linux updates, Gatekeeper, the keychain, the Windows part); the sections below come from
-the pull requests that could not be checked without the hardware.
+file (Linux updates, the keychain after an update, the Windows part); the sections below come
+from the pull requests that could not be checked without the hardware.
 
 **Nothing in this file has been verified on real hardware yet.** Tick the boxes as you go
 and note what you saw.
+
+## For a human with a Mac: install from the DMG, Gatekeeper, first launch, uninstall (#193)
+
+Plan Task 9. CI builds the universal DMG (`.github/workflows/release.yml`, job `build-macos`,
+artefact `tablemax-macos`) and runs `scripts/release-smoke-macos.sh` on two Macs: Apple
+Silicon (`macos-latest`, macOS 26) and Intel (`macos-15-intel`, macOS 15). There the app is
+checked (ad hoc signature, `lipo`, macOS 13.3 minimum, system libraries only), opened, shown,
+captured and quit twice through close_gate (an AppleScript `quit`, the menu item): #526
+step 6 below, with nothing pending, passes there on both. What CI cannot show: Gatekeeper's
+dialogs for a download (a CI build carries no quarantine attribute; for a copy marked as
+downloaded the runner only records that `spctl` rejects it and that macOS holds it without a
+window, with nobody to click), macOS 13 and 14, a Finder drag, the uninstall.
+
+The app is signed ad hoc (no Apple Developer ID) and not notarised, so Gatekeeper refuses
+its first open after a download: expected; steps 4 and 5 are how a user gets past it on each
+macOS version. Sources (checked on 2026-12-14 on Apple's pages; Context7 has no Apple
+Gatekeeper documentation): the Mac User Guide "Open a Mac app from an unknown developer"
+(`support.apple.com/guide/mac-help/mh40616`) for macOS 13, 14 and 15, Apple Support "Safely
+open apps on your Mac" (`support.apple.com/102445`) and Apple's developer news "Updates to
+runtime protection in macOS Sequoia" (2024-08-06): from macOS 15, "users will no longer be
+able to Control-click to override Gatekeeper when opening software that isn't signed
+correctly or notarized"; they go to System Settings ▸ Privacy & Security, whose "Open
+Anyway" button stays for about an hour after the refused attempt.
+
+**Steps 1, 3, 4, 5 and 7 block the macOS publication** (Task 10, #194): their results and the
+exact dialog texts go into the README's macOS section. **Ten-minute subset**: 1 to 5 and 7.
+Note your Mac (Apple Silicon or Intel) and its macOS version first; one pass on macOS 13 or 14
+and one on 15 or later cover both ways of step 5.
+
+Setup: no TableMax in `/Applications` (remove an earlier one as in step 9). Download the DMG
+from a green Release run **in Safari or Chrome** (the run's Summary ▸ Artifacts ▸
+`tablemax-macos`) and unzip it with a double-click: a browser download is marked as downloaded,
+as a user's would be. `gh run download` does not mark it: then add the mark the way the smoke
+test does, `xattr -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Safari;" TableMax_<v>_universal.dmg`.
+
+- [ ] 1. **The download is marked.** `xattr -p com.apple.quarantine TableMax_<v>_universal.dmg`
+  prints a value (`0083;…`). Without it Gatekeeper never asks and steps 4–5 prove nothing.
+- [ ] 2. **The DMG opens.** Double-click it: a Finder window with TableMax and an Applications
+  link, nothing else. Note any warning shown while it mounts (none expected).
+- [ ] 3. **Install and check the copy.** Drag TableMax onto Applications, eject the DMG. In
+  Terminal:
+  - `xattr -p com.apple.quarantine /Applications/TableMax.app` prints a value (the copy kept
+    the mark; if not, note it: step 4 will not happen);
+  - `lipo -archs /Applications/TableMax.app/Contents/MacOS/tablemax` prints `x86_64 arm64`;
+  - `codesign --verify --deep --strict /Applications/TableMax.app && echo valid` prints `valid`;
+  - `codesign -dv /Applications/TableMax.app 2>&1 | grep -E 'Signature|TeamIdentifier'` prints
+    `Signature=adhoc` and `TeamIdentifier=not set`;
+  - `spctl --assess --type execute -v /Applications/TableMax.app` says `rejected` (expected:
+    not notarised).
+- [ ] 4. **First open: Gatekeeper refuses.** Double-click TableMax in Applications: a dialog,
+  no TableMax window. **Copy its title, text and buttons exactly** (for the README). Expected,
+  to confirm: on macOS 15 and later "“TableMax” Not Opened" / "Apple could not verify
+  “TableMax” is free of malware…" with Done and Move to Trash; on macOS 13 and 14 "“TableMax”
+  can't be opened because Apple cannot check it for malicious software." Click Done or OK,
+  never Move to Trash.
+- [ ] 5. **Open it anyway, within the hour after step 4.**
+  - **macOS 13 Ventura and 14 Sonoma.** In Finder ▸ Applications (not Launchpad: it has no
+    shortcut menu), Control-click TableMax ▸ Open: the dialog now has an **Open** button;
+    click it: TableMax starts. Check the other way too, on a fresh install (step 9, then 1–4):
+    System Settings ▸ Privacy & Security, Security section, **Open Anyway**, then **Open** in
+    the dialog that comes back (note whether a password was asked).
+  - **macOS 15 Sequoia and later.** First check the old way is gone: Control-click TableMax ▸
+    Open shows the step 4 refusal again, with no Open button (note what it shows). Then System
+    Settings ▸ Privacy & Security, Security section: a line saying TableMax was blocked (copy
+    it) and **Open Anyway**; your login password (or Touch ID); the dialog comes back with
+    **Open**: click it, TableMax starts.
+  - Every version: from now on a double-click opens it without a question (saved as an
+    exception). Note whether `xattr -p com.apple.quarantine /Applications/TableMax.app` still
+    prints a value, and which.
+- [ ] 6. **The README's shortcut.** On a fresh install (step 9, then 1–3), before opening it:
+  `xattr -dr com.apple.quarantine /Applications/TableMax.app`, then double-click: TableMax
+  starts at once, no dialog, nothing about it in Privacy & Security.
+- [ ] 7. **First launch.** The window shows within a few seconds, native traffic lights, the
+  interface drawn (compare the CI screenshots, artefacts `tablemax-macos-screenshot-*`). On
+  Apple Silicon, Activity Monitor's Kind column says **Apple** for TableMax (Intel would mean
+  Rosetta, i.e. a missing arm64 slice). ⌘Q, then `ls ~/Library/Application\ Support/io.github.cemoche.tablemax/`
+  lists `app.db`; start it again: the window comes back. Then run the #526 subset below on
+  this install.
+- [ ] 8. **Opened without moving it** (optional; what the README warns against). From a fresh
+  marked DMG, double-click TableMax inside the DMG window and get past Gatekeeper as in step
+  5. Note what happens and where it runs (`ps -axo command | grep -i '[t]ablemax'`): CI saw
+  macOS run such a copy from an `AppTranslocation` folder, a read-only random path, where an
+  update (Task 12) cannot replace it.
+- [ ] 9. **Uninstall.** Quit TableMax, drag `/Applications/TableMax.app` to the Bin. As on Linux
+  and Windows, user data stays: note which of these exist afterwards (for the README):
+  `~/Library/Application Support/io.github.cemoche.tablemax/`,
+  `~/Library/Caches/io.github.cemoche.tablemax/`, `~/Library/WebKit/io.github.cemoche.tablemax/`,
+  `~/Library/Saved Application State/io.github.cemoche.tablemax.savedState/`, and in Keychain
+  Access the passwords of the service `dev.tablemax.app` (if you saved one). Deleting them all
+  is a full uninstall; without that, a reinstall finds its connections and session again.
+- [ ] 10. **The oldest supported macOS** (if you have one). On macOS 13.3 to 13.7, steps 1–7
+  pass. On an older macOS, a double-click refuses with a message about the macOS version
+  (note it) and nothing starts.
+
+Not covered here: notarisation and a Developer ID signature (the project has no Apple
+account), the keychain question after an update (Task 16).
 
 ## For a human with a Mac: every way of quitting asks first (#526)
 
