@@ -27,6 +27,7 @@ import type {
   FilePurpose,
   Filter,
   FilterCombine,
+  ImageFormat,
   ImportPreview,
   ImportResult,
   KeyInfo,
@@ -38,6 +39,7 @@ import type {
   RowChange,
   RowCount,
   RowKey,
+  SavedFile,
   SchemaGraph,
   Settings,
   StringValue,
@@ -60,7 +62,7 @@ import type {
 import type { ResizeDirection } from "./types";
 import type { WindowReady } from "./types";
 import type { AlterOp, StructureOutcome, StructurePreview, TableAction } from "./types";
-import type { ExportRequest, TransferEvent, TransferStart } from "./types";
+import type { DocExportRequest, ExplainResult, ExportRequest, TransferEvent, TransferStart } from "./types";
 import type { RepairNotice } from "./types";
 
 export const connectionsList = () => invoke<ConnectionConfig[]>("connections_list");
@@ -234,6 +236,26 @@ export const documentGet = (
  */
 export const documentsCancel = (workspaceId: string, object: ObjectRef) =>
   invoke<void>("documents_cancel", { workspaceId, object });
+
+/**
+ * How the server runs the page `documentsPage(workspaceId, object, query, offset, limit)`
+ * reads: the explain (executionStats) of that same find. One of the collection's reads:
+ * `documentsCancel(workspaceId, object)` stops it.
+ */
+export const documentsExplain = (workspaceId: string, object: ObjectRef, query: DocumentQuery, offset: number, limit: number) =>
+  invoke<ExplainResult>("documents_explain", { workspaceId, object, query, offset, limit });
+
+/**
+ * Exports the documents of a query (all, or the page shown) as JSON or CSV: the backend
+ * checks the request (rejects before any dialog), opens the native save dialog itself, then
+ * starts the job. Resolves null when the dialog is cancelled, else the started transfer; its
+ * events arrive on `onEvent` (possibly before the promise resolves), `transferCancel` stops it.
+ */
+export const documentsExport = (workspaceId: string, request: DocExportRequest, onEvent: (e: TransferEvent) => void) => {
+  const channel = new Channel<TransferEvent>();
+  channel.onmessage = onEvent;
+  return invoke<TransferStart | null>("documents_export", { workspaceId, request, onEvent: channel });
+};
 
 /**
  * The structure of a collection or view: indexes with their size and usage, validation,
@@ -433,6 +455,26 @@ export const exportStart = (
  */
 export const schemaGraph = (sessionId: string, schema: string | null) =>
   invoke<SchemaGraph>("schema_graph", { sessionId, schema });
+
+/** Longest suggested name `diagramExportSave` sends, in characters (the backend keeps as many). */
+export const DIAGRAM_EXPORT_NAME_MAX_CHARS = 120;
+
+/**
+ * Saves a rendered diagram image: `bytes` (a PNG or an SVG, 256 MiB at most) go as the raw
+ * body, the format and the suggested file name (no extension, no path: the backend makes it
+ * a plain file name ending in `.png` / `.svg`) as headers. The backend checks the image
+ * before anything else (rejects with `invalid`), then opens the native save dialog over this
+ * window. Resolves `null` when the dialog is cancelled, else the saved file's name and size.
+ * Rejects with `invalid` while a save dialog of this command is open in the window, or while
+ * the `diagrams` experimental flag is off.
+ */
+export const diagramExportSave = (format: ImageFormat, name: string, bytes: Uint8Array) =>
+  invoke<SavedFile | null>("diagram_export_save", bytes, {
+    headers: {
+      "x-tablemax-format": format,
+      "x-tablemax-name": encodeURIComponent(Array.from(name).slice(0, DIAGRAM_EXPORT_NAME_MAX_CHARS).join("")),
+    },
+  });
 
 /** Sets the calling window's title (no JS permission needed: done in Rust). */
 export const windowSetTitle = (title: string) => invoke<void>("window_set_title", { title });

@@ -17,6 +17,7 @@ import {
   centerOn as centerView,
   clampPan,
   fit as fitBounds,
+  intersects,
   panBy,
   saneViewport,
   toWorld,
@@ -80,6 +81,8 @@ interface Live {
   scene: Scene;
   theme: DiagramTheme;
   state: DrawState;
+  /** A viewport that was given (restored), to check against the first size. */
+  restored: boolean;
   /** Null until the first frame fits the diagram. */
   viewport: Viewport | null;
   /** The last view reported to `onViewport`. */
@@ -124,6 +127,7 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
     scene: props.scene,
     theme: props.theme,
     state: props.state,
+    restored: props.initialViewport != null,
     viewport: props.initialViewport ? saneViewport(props.initialViewport) : null,
     reported: props.initialViewport ?? null,
     hovered: null,
@@ -366,6 +370,13 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
     const canvas = canvasRef.current;
     if (!host || !canvas) return;
     const surface = attachCanvasSurface(canvas, host, (ctx, s, pixelRatio) => {
+      if (live.restored && live.viewport) {
+        // A view given by the caller (saved in another window size, or for other boxes): when
+        // no box is in it, it is an empty canvas: the whole diagram instead.
+        live.restored = false;
+        const seen = visibleRect(live.viewport, s);
+        if (!live.scene.nodes.some((n) => intersects(seen, n.rect))) live.viewport = null;
+      }
       if (!live.viewport) {
         // The first frame with a size: the whole diagram.
         live.viewport = fitBounds(live.scene.bounds, s);

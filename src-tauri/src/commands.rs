@@ -17,6 +17,7 @@ use crate::driver::dml::{ApplyOutcome, RowChange, RowKey};
 use crate::driver::graph::SchemaGraph;
 use crate::driver::meta::TableInfo;
 use crate::driver::mongo::bson_value::DocFormat;
+use crate::driver::mongo::explain::ExplainResult;
 use crate::driver::mongo::info::{CollectionInfo, DbStats};
 use crate::driver::mongo::query::{DocumentPage, DocumentQuery};
 use crate::driver::processes::{KillAction, KillOutcome, KillStatement, KillTarget, ProcessList};
@@ -31,6 +32,7 @@ use crate::saved_queries::SavedQuery;
 use crate::settings::{self, Settings};
 use crate::store::ConnectionConfig;
 use crate::traffic::Throughput;
+use crate::transfer::documents::{self, DocExportRequest};
 use crate::transfer::export::{self, ExportRequest};
 use crate::transfer::{EventSink, TransferEvent, TransferStart, dialog};
 use crate::value::CellValue;
@@ -461,6 +463,51 @@ pub async fn database_stats(
     state.database_stats(&workspace_id, &database).await
 }
 
+/// How the server runs the page `documents_page(object, query, offset, limit)` reads: the
+/// `explain` (executionStats) of that same `find`, summarised (index used or full scan,
+/// in-memory sort, documents examined and returned) with its plan and its reply. Reads
+/// only; stopped by `documents_cancel` of `object`.
+#[tauri::command]
+pub async fn documents_explain(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    object: ObjectRef,
+    query: DocumentQuery,
+    offset: u64,
+    limit: u32,
+) -> AppResult<ExplainResult> {
+    state
+        .documents_explain(&workspace_id, &object, &query, offset, limit)
+        .await
+}
+
+/// Exports the documents of a query (all, or the page shown) as JSON or CSV to a file
+/// chosen in the native save dialog, which this command opens (no path ever comes from the
+/// webview). Refused before the dialog when the export would refuse it
+/// (`transfer::documents::check`); `None` when the dialog is cancelled. Otherwise the job
+/// has started: its events arrive on `on_event`, and `transfer_cancel(jobId)` stops it.
+#[tauri::command]
+pub async fn documents_export(
+    app: AppHandle,
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    request: DocExportRequest,
+    on_event: Channel<TransferEvent>,
+) -> AppResult<Option<TransferStart>> {
+    documents::check(&state, &workspace_id, &request).await?;
+    let (stem, kind) = documents::suggested(&request);
+    let Some(target) = dialog::pick_save(&app, &stem, kind).await? else {
+        return Ok(None);
+    };
+    let sink: EventSink = Arc::new(move |event| {
+        // A closed webview just drops the event; the job still ends and cleans up.
+        let _ = on_event.send(event);
+    });
+    documents::start_export(&state, &workspace_id, request, target, sink)
+        .await
+        .map(Some)
+}
+
 /// Cancels the document reads in flight on `object` (they reject with `cancelled`); a
 /// no-op when there is none. An error when a read still runs after 5 s.
 #[tauri::command]
@@ -749,6 +796,33 @@ pub async fn schema_graph(
 ) -> AppResult<SchemaGraph> {
     ensure_diagrams_enabled(crate::flags::experimental("diagrams"))?;
     state.schema_graph(&session_id, schema.as_deref()).await
+}
+
+/// Saves a diagram image the webview rendered (PNG or SVG bytes) to a file chosen in the
+/// native save dialog, which this command opens over the calling window: the webview
+/// sends the bytes as the raw body and, in headers, the format (`x-tablemax-format`:
+/// `png` | `svg`) and a suggested name (`x-tablemax-name`, percent-encoded), never a path.
+/// The image is checked before the dialog opens (`transfer::image::check_image`); `None`
+/// when the dialog is cancelled; one dialog at a time per window. `Invalid` while
+/// `TABLEMAX_EXPERIMENTAL` does not name `diagrams`.
+#[tauri::command]
+pub async fn diagram_export_save(
+    window: tauri::Window,
+    request: tauri::ipc::Request<'_>,
+) -> AppResult<Option<crate::transfer::image::SavedFile>> {
+    use crate::transfer::{dialog, image};
+    ensure_diagrams_enabled(crate::flags::experimental("diagrams"))?;
+    let bytes = image::raw_body(request.body())?;
+    let (format, name) = image::parse_headers(request.headers())?;
+    // Before the body is copied: a call while this window's dialog is open, or a body out
+    // of bounds, costs nothing. `save_image` then checks the content, once.
+    let open = image::SAVE_DIALOGS.open(window.label())?;
+    image::check_size(bytes)?;
+    let pick = move |kind, stem: String| async move {
+        let _open = open;
+        dialog::pick_save_over(&window, &stem, kind).await
+    };
+    image::save_image(format, &name, bytes.to_vec(), pick).await
 }
 
 // ---- Process List: on a dedicated SQL session (`sql_session_open`), never the browse one.
@@ -1233,6 +1307,33 @@ pub fn apply_window_zoom(window: &tauri::WebviewWindow, settings: &Settings) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The webview chooses the bytes, never the place: the command takes the calling
+    /// window (Tauri resolves it, a page cannot name another) and the raw request, no
+    /// path and no other argument; it is behind the diagrams flag and opens its dialog
+    /// over that window, one at a time.
+    #[test]
+    fn diagram_export_save_takes_no_path() {
+        let source = include_str!("commands.rs");
+        let from = source
+            .find("pub async fn diagram_export_save(")
+            .expect("diagram_export_save");
+        let command = &source[from..from + source[from..].find("\n}\n").unwrap()];
+        let params = &command[command.find('(').unwrap() + 1..command.find(") ->").unwrap()];
+        let params: Vec<&str> = params.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
+        assert_eq!(params, ["window: tauri::Window", "request: tauri::ipc::Request<'_>"]);
+        for call in [
+            "ensure_diagrams_enabled(crate::flags::experimental(\"diagrams\"))?",
+            "image::SAVE_DIALOGS.open(window.label())?",
+            "dialog::pick_save_over(&window, &stem, kind)",
+        ] {
+            assert!(command.contains(call), "diagram_export_save must call {call}");
+        }
+        // The slot is taken and the size checked before the body is copied.
+        let at = |what: &str| command.find(what).unwrap_or_else(|| panic!("{what}"));
+        assert!(at("SAVE_DIALOGS.open(") < at("check_size(bytes)?"));
+        assert!(at("check_size(bytes)?") < at("bytes.to_vec()"));
+    }
 
     #[test]
     fn schema_graph_needs_the_diagrams_flag() {
