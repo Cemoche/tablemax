@@ -4,11 +4,12 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
-import type { CellValue, DocumentPage, ObjectRef } from "../../lib/types";
+import type { CellValue, DocumentPage, DocumentQuery, ObjectRef } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
 import { EMPTY_QUERY, useDocumentTabs } from "../../stores/documentTabs";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
+import { documentCapabilities, useWorkspaces } from "../../stores/workspaces";
 import type { DataGridProps } from "../grid/DataGrid";
 import { DOCUMENT_RENDER_MAX } from "../grid/RowDetailPanel";
 import { DocumentTab, documentTotal } from "./DocumentTab";
@@ -94,6 +95,7 @@ beforeEach(() => {
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
   grid = null;
   useDocumentTabs.setState({ tabs: {}, queries: {} });
+  useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null });
   useSettings.setState({ settings: { ...DEFAULT_SETTINGS, pageSize: 300 } });
   useChrome.setState({ rowDetailsOpen: false });
   vi.mocked(ipc.documentsCount).mockResolvedValue({ t: "exact", v: 2 });
@@ -103,6 +105,59 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+});
+
+test("history_popover_recalls_and_runs", async () => {
+  useWorkspaces.setState({
+    workspaces: [
+      {
+        id: "w1",
+        connectionId: "c1",
+        name: "Mongo",
+        color: "swatch-1",
+        envTag: "prod",
+        dialect: null,
+        kind: "mongoDb",
+        capabilities: documentCapabilities,
+        status: "connected",
+        database: null,
+        schemas: ["shop"],
+        currentSchema: "shop",
+        tabs: [],
+        activeTabId: null,
+        mru: [],
+      },
+    ],
+    activeWorkspaceId: "w1",
+  });
+  await setup();
+  // A query as the user typed it (spaces, quotes, numbers), as the backend stored it.
+  const stored: DocumentQuery = { ...EMPTY_QUERY, filter: " {email: 'ann@example.com'} ", sort: "{ total: -1 }", limit: 5 };
+  vi.mocked(ipc.mongoQueriesList).mockResolvedValue([{ id: 1, query: stored, favoriteName: null, usedAt: 1 }]);
+  const again = page(["_id", "status", "total"], [[{ t: "text", v: "a" }, { t: "text", v: "paid" }, { t: "int", v: 10 }]]);
+  vi.mocked(ipc.documentsPage).mockResolvedValueOnce(again);
+  const history = screen.getByRole("button", { name: strings.queryHistory.button });
+  await userEvent.click(history);
+  expect(ipc.mongoQueriesList).toHaveBeenCalledWith("w1", "c1", "shop", "orders");
+  await userEvent.click(await screen.findByRole("button", { name: /ann@example\.com/ }));
+  // Run exactly as stored, and the bar shows exactly its texts.
+  await waitFor(() => expect(grid?.data.rows).toBe(again.rows));
+  expect(vi.mocked(ipc.documentsPage).mock.lastCall?.slice(0, 4)).toEqual(["w1", orders, stored, 0]);
+  expect(inputView(S.fields.filter).state.doc.toString()).toBe(stored.filter);
+  expect(inputView(S.fields.sort).state.doc.toString()).toBe(stored.sort);
+  expect(screen.getByLabelText(S.fields.limit)).toHaveValue("5");
+  expect(history).toHaveFocus();
+  // Recalled as a Find of its texts: a stored number that is not a safe integer is the
+  // bar's own error under its input, and nothing is sent.
+  const calls = vi.mocked(ipc.documentsPage).mock.calls.length;
+  vi.mocked(ipc.mongoQueriesList).mockResolvedValue([
+    { id: 2, query: { ...EMPTY_QUERY, filter: "{a: 1}", skip: 2 ** 60 }, favoriteName: null, usedAt: 2 },
+  ]);
+  await userEvent.click(history);
+  await userEvent.click(await screen.findByRole("button", { name: /\{a: 1\}/ }));
+  expect(await screen.findByText(S.notCount("skip"))).toBeInTheDocument();
+  expect(vi.mocked(ipc.documentsPage).mock.calls.length).toBe(calls);
+  expect(inputView(S.fields.filter).state.doc.toString()).toBe("{a: 1}");
 });
 
 test("runs_query_on_enter_and_shows_page", async () => {
