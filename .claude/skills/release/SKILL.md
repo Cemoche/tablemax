@@ -179,8 +179,11 @@ All three must print `green`. Otherwise (failed, cancelled, still running, or no
 tag: a failure goes to its own issue; for a cancelled or missing run, ask the user (the
 maintainer) to re-run it on that commit (`gh run rerun <id>` of its cancelled run, or, while
 `SHA` is still `origin/main`, Actions → the workflow → "Run workflow" on `main`, then check the
-new run's `headSha` is `SHA`), and wait until it is green. Do not start or re-run a workflow
-yourself.
+new run's `headSha` is `SHA`), and wait until it is green. Prefer that "Run workflow" on `main` to a
+re-run: a re-run of a run on `main` may be replaced by the next push (concurrency group of
+`portability.yml`), a manual run has a group of its own. A Portability run whose macOS job
+"Clippy and Rust tests (macos-latest)" is cancelled with no runner is GitHub's macOS capacity (#653), not
+the commit. Do not start or re-run a workflow yourself.
 
 ## 5. Confirm, then tag
 
