@@ -4,6 +4,7 @@ import { beforeEach, expect, test, vi } from "vitest";
 import { strings } from "../../lib/strings";
 import type { ResultSet } from "../../lib/types";
 import type { DataGridProps } from "./DataGrid";
+import { PREVIEW_CHARS } from "./fullCopy";
 import { ResultGrid } from "./ResultGrid";
 
 let grid: DataGridProps | null = null;
@@ -88,22 +89,31 @@ test("without a dialect there is no SQL INSERT copy", () => {
   expect(names()).toContain(strings.grid.copyAs.json);
 });
 
-test("a copy with a truncated value is refused (a result cannot load it whole): nothing is copied, the notice says why", async () => {
+test("a copy with a truncated value is refused (a result cannot load it whole); Copy anyway writes the previews, said as such", async () => {
   const clip = stubClipboard();
   clip.text = "before";
   render(<ResultGrid data={result()} dialect="postgres" />);
+  const refused = `${strings.grid.copyRefused.notLoadable(1, PREVIEW_CHARS)} ${strings.grid.copyRefused.openTableHint}`;
   act(() => grid!.onCopyCells!({ rows: [0, 1], cols: [1] }));
-  expect(await screen.findByRole("alert")).toHaveTextContent(strings.grid.copyRefused.notLoadable(1));
+  expect(await screen.findByRole("alert")).toHaveTextContent(refused);
   for (const f of ["tsv", "csv", "json", "markdown", "insert"] as const) {
     act(() => grid!.onContextMenu!(1, 1, 5, 5, null, [0, 1]));
     await userEvent.click(screen.getByRole("menuitem", { name: strings.grid.copyAs[f] }));
-    expect(screen.getByRole("alert")).toHaveTextContent(strings.grid.copyRefused.notLoadable(1));
+    expect(screen.getByRole("alert")).toHaveTextContent(refused);
   }
   expect(clip.writeText).not.toHaveBeenCalled();
   expect(clip.text).toBe("before");
+  // The explicit choice: only this click writes the cut value, and the notice says it is cut.
+  await userEvent.click(screen.getByRole("button", { name: strings.grid.copyAnyway(1, PREVIEW_CHARS) }));
+  await waitFor(() => expect(clip.text).toBe('-- truncated value in column "note": row 1 skipped'));
+  expect(await screen.findByRole("status")).toHaveTextContent(strings.grid.copiedInsertWithoutCut(1));
+  act(() => grid!.onCopyCells!({ rows: [0, 1], cols: [1] }));
+  await userEvent.click(screen.getByRole("button", { name: strings.grid.copyAnyway(1, PREVIEW_CHARS) }));
+  await waitFor(() => expect(clip.text).toBe("a'b\nlong…"));
+  expect(screen.getByRole("status")).toHaveTextContent(strings.grid.copiedWithCut(1, PREVIEW_CHARS));
   await userEvent.click(screen.getByRole("button", { name: strings.grid.dismiss }));
-  expect(screen.queryByRole("alert")).toBeNull();
-  // Rows without a truncated value still copy.
+  expect(screen.queryByRole("status")).toBeNull();
+  // Rows without a truncated value copy as before.
   act(() => grid!.onCopyCells!({ rows: [0], cols: [1] }));
   await waitFor(() => expect(clip.text).toBe("a'b"));
 });

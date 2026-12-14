@@ -5,6 +5,7 @@ import {
   COPY_LOAD_MAX_CELLS,
   COPY_LOAD_MAX_CHARS,
   type CutCell,
+  PREVIEW_CHARS,
   SUPERSEDED,
   copyRefusal,
   loadWhole,
@@ -19,15 +20,31 @@ const cut = (value: CellValue, load: CutCell["load"] = async () => ({ t: "text",
 });
 const R = strings.grid.copyRefused;
 
-test("copy_refusal: binary, not loadable, too many cells, too many characters; else none", () => {
+test("copy_refusal: binary, not loadable (Copy anyway offered), too many cells, too many characters; else none", () => {
   expect(copyRefusal([])).toBeNull();
   expect(copyRefusal([cut(long(20_000))])).toBeNull();
-  expect(copyRefusal([cut(long(20_000)), cut({ t: "bytes", v: { len: 100, hexPreview: "00" } })])).toBe(R.binary(1));
-  expect(copyRefusal([cut(long(20_000)), cut(long(20_000), null)])).toBe(R.notLoadable(2));
+  // Binary: refused, and never offered as "Copy anyway" (a cut hex string is not the value).
+  const bin = cut({ t: "bytes", v: { len: 100, hexPreview: "00" } }, null);
+  expect(copyRefusal([cut(long(20_000), null), bin])).toEqual({ text: R.binary(1), anyway: false });
+  expect(copyRefusal([cut(long(20_000)), cut(long(20_000), null)])).toEqual({
+    text: R.notLoadable(2, PREVIEW_CHARS),
+    anyway: true,
+  });
+  expect(copyRefusal([cut(long(20_000), null)], true)).toEqual({
+    text: `${R.notLoadable(1, PREVIEW_CHARS)} ${R.openTableHint}`,
+    anyway: true,
+  });
   const many = Array.from({ length: COPY_LOAD_MAX_CELLS + 1 }, () => cut(long(20_000)));
-  expect(copyRefusal(many)).toBe(R.tooMany(COPY_LOAD_MAX_CELLS + 1, COPY_LOAD_MAX_CELLS));
+  expect(copyRefusal(many)).toEqual({ text: R.tooMany(COPY_LOAD_MAX_CELLS + 1, COPY_LOAD_MAX_CELLS), anyway: false });
   expect(copyRefusal([cut(long(COPY_LOAD_MAX_CHARS))])).toBeNull();
-  expect(copyRefusal([cut(long(COPY_LOAD_MAX_CHARS)), cut(long(1))])).toBe(R.tooLarge(2, COPY_LOAD_MAX_CHARS));
+  expect(copyRefusal([cut(long(COPY_LOAD_MAX_CHARS)), cut(long(1))])).toEqual({
+    text: R.tooLarge(2, COPY_LOAD_MAX_CHARS),
+    anyway: false,
+  });
+  // No message points to an export (no export UI yet).
+  for (const t of [R.binary(1), R.notLoadable(1, 1), R.tooMany(2, 1), R.tooLarge(1, 1), R.valueTooLarge, R.failed("x")]) {
+    expect(t.toLowerCase()).not.toContain("export");
+  }
 });
 
 test("load_whole: replaces each cut cell by its whole value, one read at a time", async () => {
@@ -107,4 +124,42 @@ test("write_when_ready: writeText after the load without ClipboardItem; a reject
   writeText.mockClear();
   await expect(writeWhenReady(Promise.reject(SUPERSEDED))).rejects.toBe(SUPERSEDED);
   expect(writeText).not.toHaveBeenCalled();
+});
+
+test("write_when_ready: ClipboardItem throwing at once falls back to writeText after the load", async () => {
+  vi.stubGlobal(
+    "ClipboardItem",
+    class {
+      constructor() {
+        throw new TypeError("promise values are not supported");
+      }
+    },
+  );
+  const write = vi.fn();
+  const writeText = vi.fn(async () => {});
+  Object.defineProperty(navigator, "clipboard", { value: { write, writeText }, configurable: true });
+  await writeWhenReady(Promise.resolve("whole"));
+  expect(write).not.toHaveBeenCalled();
+  expect(writeText).toHaveBeenCalledWith("whole");
+});
+
+test("write_when_ready: a write() rejected after the load tries writeText once; a superseded text never does", async () => {
+  class Item {
+    constructor(public data: Record<string, Promise<Blob>>) {}
+  }
+  vi.stubGlobal("ClipboardItem", Item);
+  const write = vi.fn(async (list: Item[]) => {
+    await list[0].data["text/plain"];
+    throw new Error("NotAllowedError");
+  });
+  const writeText = vi.fn(async () => {});
+  Object.defineProperty(navigator, "clipboard", { value: { write, writeText }, configurable: true });
+  await writeWhenReady(Promise.resolve("whole"));
+  expect(writeText).toHaveBeenCalledTimes(1);
+  expect(writeText).toHaveBeenCalledWith("whole");
+  writeText.mockClear();
+  await expect(writeWhenReady(Promise.reject(SUPERSEDED))).rejects.toBe(SUPERSEDED);
+  expect(writeText).not.toHaveBeenCalled();
+  writeText.mockRejectedValueOnce(new Error("denied"));
+  await expect(writeWhenReady(Promise.resolve("whole"))).rejects.toThrow("denied");
 });

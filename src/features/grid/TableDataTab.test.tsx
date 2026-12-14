@@ -1480,6 +1480,43 @@ test("a failed load is refused: nothing copied, the notice says why", async () =
   expect(clip.writeText).not.toHaveBeenCalled();
 });
 
+test("the backend's size refusal reads as a copy refusal; no Copy anyway where the value can be loaded", async () => {
+  const clip = stubClipboard();
+  vi.mocked(ipc.cellValue).mockRejectedValue({ kind: "invalid", message: "value too large to edit (20 MB)" });
+  await truncatedTable();
+  act(() => grid!.onCopyCells!({ rows: [0], cols: [3] }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(strings.grid.copyRefused.valueTooLarge);
+  expect(screen.queryByRole("button", { name: /Copy anyway/ })).toBeNull();
+  expect(clip.writeText).not.toHaveBeenCalled();
+});
+
+test("the notice never stays on Loading: a clipboard write() that throws or rejects ends with a final message", async () => {
+  const clip = stubClipboard();
+  vi.mocked(ipc.cellValue).mockResolvedValue({ t: "text", v: "whole" });
+  // An engine that refuses promise values in ClipboardItem: writeText after the load.
+  vi.stubGlobal(
+    "ClipboardItem",
+    class {
+      constructor() {
+        throw new TypeError("unsupported");
+      }
+    },
+  );
+  onTestFinished(() => void vi.unstubAllGlobals());
+  const withWrite = Object.assign(clip, { write: vi.fn() });
+  await truncatedTable();
+  act(() => grid!.onCopyCells!({ rows: [0], cols: [3] }));
+  await waitFor(() => expect(clip.text).toBe("whole"));
+  expect(screen.getByRole("status")).toHaveTextContent(strings.grid.copyLoaded(1));
+  // write() and writeText both refused after the load: an error, not "Loading…".
+  vi.stubGlobal("ClipboardItem", class {});
+  withWrite.write = vi.fn(async () => Promise.reject(new Error("NotAllowedError")));
+  clip.writeText.mockRejectedValueOnce(new Error("denied"));
+  act(() => grid!.onCopyCells!({ rows: [0], cols: [3] }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(strings.grid.copyFailed("denied"));
+  expect(screen.queryByText(strings.grid.copyLoading(1))).toBeNull();
+});
+
 test("a value longer than the copy cap is refused without loading it", async () => {
   const clip = stubClipboard();
   await truncatedTable(COPY_LOAD_MAX_CHARS + 1);

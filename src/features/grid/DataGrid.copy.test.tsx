@@ -1,12 +1,14 @@
 import type { DataEditorCoreProps as DataEditorProps, GridSelection } from "@glideapps/glide-data-grid";
 import { CompactSelection } from "@glideapps/glide-data-grid";
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, test, vi } from "vitest";
 import { strings } from "../../lib/strings";
 import type { ResultSet } from "../../lib/types";
 import { useGridViews } from "../../stores/gridViews";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { DataGrid } from "./DataGrid";
+import { PREVIEW_CHARS } from "./fullCopy";
 
 // The canvas grid does not run in jsdom: a focusable stand-in for its canvas, and its props.
 let editor: DataEditorProps | null = null;
@@ -60,8 +62,8 @@ test("ctrl_c_on_truncated_cell: the grid's copy event goes to onCopyCells, not t
   act(() => editor!.onGridSelectionChange!(range(1, 1)));
   screen.getByTestId("canvas").focus();
   for (const type of ["copy", "cut"] as const) {
-    const e = clip(type);
-    expect(e.defaultPrevented).toBe(true);
+    // Never preventDefault: in WebView2 an empty, committed DataTransfer clears the clipboard.
+    expect(clip(type).defaultPrevented).toBe(false);
   }
   expect(onCopyCells).toHaveBeenCalledTimes(2);
   expect(onCopyCells).toHaveBeenCalledWith({ rows: [1], cols: [1] });
@@ -90,13 +92,43 @@ test("complete cells, or the focus outside the grid: Glide copies as before", ()
   window.removeEventListener("copy", glide);
 });
 
-test("a grid without onCopyCells (boards, documents) refuses a truncated copy and says why", () => {
+test("Glide's copy order decides what is checked: a current range wins over selected rows", () => {
+  const onCopyCells = vi.fn();
+  render(<DataGrid data={data} onCopyCells={onCopyCells} />);
+  // Row 1 (truncated) selected by its number, and a current range on row 0's note: Glide copies the range.
+  act(() => editor!.onGridSelectionChange!({ ...range(1, 0), rows: CompactSelection.fromSingleSelection(1) }));
+  screen.getByTestId("canvas").focus();
+  clip("copy");
+  expect(onCopyCells).not.toHaveBeenCalled();
+});
+
+test("a grid without onCopyCells (boards, documents) refuses a truncated copy; Copy anyway is the explicit way out", async () => {
   const writeText = vi.fn(async () => {});
   Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  const glide = vi.fn();
+  window.addEventListener("copy", glide);
   render(<DataGrid data={data} />);
   act(() => editor!.onGridSelectionChange!(range(1, 1)));
   screen.getByTestId("canvas").focus();
-  expect(clip("copy").defaultPrevented).toBe(true);
-  expect(screen.getByRole("alert")).toHaveTextContent(strings.grid.copyRefused.notLoadable(1));
+  expect(clip("copy").defaultPrevented).toBe(false);
+  expect(glide).not.toHaveBeenCalled();
+  window.removeEventListener("copy", glide);
+  expect(screen.getByRole("alert")).toHaveTextContent(strings.grid.copyRefused.notLoadable(1, PREVIEW_CHARS));
+  expect(writeText).not.toHaveBeenCalled();
+  await userEvent.click(screen.getByRole("button", { name: strings.grid.copyAnyway(1, PREVIEW_CHARS) }));
+  await waitFor(() => expect(writeText).toHaveBeenCalledWith("abc"));
+  expect(screen.getByRole("status")).toHaveTextContent(strings.grid.copiedWithCut(1, PREVIEW_CHARS));
+});
+
+test("a cut binary value is refused with no Copy anyway", () => {
+  const writeText = vi.fn(async () => {});
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  const bin: ResultSet = { ...data, rows: [[{ t: "int", v: 1 }, { t: "bytes", v: { len: 1000, hexPreview: "00ff" } }]] };
+  render(<DataGrid data={bin} />);
+  act(() => editor!.onGridSelectionChange!(range(1, 0)));
+  screen.getByTestId("canvas").focus();
+  clip("copy");
+  expect(screen.getByRole("alert")).toHaveTextContent(strings.grid.copyRefused.binary(1));
+  expect(screen.queryByRole("button", { name: /Copy anyway/ })).toBeNull();
   expect(writeText).not.toHaveBeenCalled();
 });

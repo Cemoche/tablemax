@@ -923,16 +923,26 @@ export const strings = {
     copyStillTruncated: "the value came back truncated",
     copyRefused: {
       binary: (n: number) =>
-        `Nothing was copied: ${n.toLocaleString("en-US")} binary ${n === 1 ? "value is" : "values are"} longer than the grid holds. Export the rows to get the whole bytes.`,
-      notLoadable: (n: number) =>
-        `Nothing was copied: ${n.toLocaleString("en-US")} ${n === 1 ? "value is" : "values are"} truncated in the grid and cannot be loaded in full here. Export the rows to get the whole values.`,
+        `Nothing was copied: ${n.toLocaleString("en-US")} binary ${n === 1 ? "value is" : "values are"} longer than the 64 bytes the grid holds, and the whole bytes cannot be copied from here.`,
+      notLoadable: (n: number, chars: number) =>
+        `Nothing was copied: ${n.toLocaleString("en-US")} ${n === 1 ? "value is" : "values are"} cut at ${chars.toLocaleString("en-US")} characters here and cannot be loaded in full.`,
+      /** After notLoadable in a SQL tab's results: the table grid can load the whole value. */
+      openTableHint: "To copy them whole, open the table and copy from there.",
       tooMany: (n: number, max: number) =>
-        `Nothing was copied: ${n.toLocaleString("en-US")} values are truncated in the grid, more than the ${max.toLocaleString("en-US")} a copy loads in full. Copy fewer rows, or export them.`,
+        `Nothing was copied: ${n.toLocaleString("en-US")} values are cut in the grid, more than the ${max.toLocaleString("en-US")} a copy loads in full. Copy fewer rows.`,
       tooLarge: (n: number, max: number) =>
-        `Nothing was copied: the ${n.toLocaleString("en-US")} truncated ${n === 1 ? "value holds" : "values hold"} more than ${max.toLocaleString("en-US")} characters, too much to load for a copy. Export the rows instead.`,
-      failed: (message: string) =>
-        `Nothing was copied: a truncated value could not be loaded in full (${message}). Export the rows instead.`,
+        `Nothing was copied: the ${n.toLocaleString("en-US")} cut ${n === 1 ? "value holds" : "values hold"} more than ${max.toLocaleString("en-US")} characters, too much to load for a copy. Copy fewer rows.`,
+      /** The backend refuses to load a value over its 16 MB limit (MAX_EDIT_BYTES). */
+      valueTooLarge: "Nothing was copied: a cut value is larger than the 16 MB TableMax loads for one value.",
+      failed: (message: string) => `Nothing was copied: a cut value could not be loaded in full (${message}).`,
     },
+    /** The explicit way out where a value cannot be loaded: copy the previews, said as such. */
+    copyAnyway: (n: number, chars: number) =>
+      `Copy anyway: ${n.toLocaleString("en-US")} ${n === 1 ? "value" : "values"} cut at ${chars.toLocaleString("en-US")} characters`,
+    copiedWithCut: (n: number, chars: number) =>
+      `Copied with ${n.toLocaleString("en-US")} cut ${n === 1 ? "value" : "values"}: only the first ${chars.toLocaleString("en-US")} characters of each.`,
+    copiedInsertWithoutCut: (n: number) =>
+      `Copied: ${n.toLocaleString("en-US")} ${n === 1 ? "row holds a cut value and was" : "rows hold a cut value and were"} left out (a comment marks each).`,
     copySkippedInserts: (n: number) =>
       `${n.toLocaleString("en-US")} new ${n === 1 ? "row was" : "rows were"} not copied (not committed yet).`,
     trail: {

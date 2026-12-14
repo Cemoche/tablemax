@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { toAppError } from "../../lib/errors";
+import { isValueTooLarge, toAppError } from "../../lib/errors";
 import { toCsv, toInsert, toJson, toMarkdown, toTsv } from "../../lib/copyFormats";
 import { effectiveShortcut } from "../../lib/keymap";
 import { strings } from "../../lib/strings";
@@ -8,7 +8,8 @@ import type { CellValue, Dialect, ObjectRef } from "../../lib/types";
 import type { GridModel } from "./editModel";
 import { isTruncated } from "./editing";
 import type { MenuItem } from "./GridContextMenu";
-import { type CutCell, SUPERSEDED, copyRefusal, loadWhole, writeWhenReady } from "./fullCopy";
+import type { CopyNoticeState } from "./CopyNotice";
+import { type CutCell, PREVIEW_CHARS, SUPERSEDED, copyRefusal, loadWhole, writeWhenReady } from "./fullCopy";
 import type { CellBlock } from "./gridSelection";
 
 /** How to load the whole value of the cell at (row, col) of the model; null: it cannot be. */
@@ -97,15 +98,19 @@ export function useSelectionCopy(
   dialect: Dialect | null,
   object: ObjectRef,
   wholeLoader?: WholeLoader,
+  /** A SQL tab's results: a refusal says the table's grid can copy the whole values. */
+  { openTableHint = false }: { openTableHint?: boolean } = {},
 ) {
-  const [notice, setNotice] = useState<{ error: boolean; text: string; loading?: boolean } | null>(null);
+  const [notice, setNotice] = useState<CopyNoticeState | null>(null);
   const copyCellsKey = useSettings((s) => effectiveShortcut("grid.copyCells", s.settings.keymap));
   /** The current copy; a pending load writes only while it is still the current one. */
   const seq = useRef(0);
   const loading = useRef<number | null>(null);
 
   useEffect(() => {
-    if (!notice || notice.loading) return;
+    // "Loading…" stays until the copy ends; a notice with an action stays until it is used
+    // or dismissed (no time limit on a choice).
+    if (!notice || notice.loading || notice.action) return;
     const timer = setTimeout(() => setNotice(null), NOTICE_MS);
     return () => clearTimeout(timer);
   }, [notice]);
@@ -118,9 +123,10 @@ export function useSelectionCopy(
   };
   useEffect(() => {
     // Any other copy or cut (the editor, a field, Glide's own copy) makes a pending load stale.
-    // The grid's Ctrl+C on truncated cells prevents the event's default and starts its own copy.
-    const onClip = (e: Event) => {
-      if (!e.defaultPrevented && cancel()) setNotice(null);
+    // The grid's own Ctrl+C on truncated cells stops the event before it gets here, or starts
+    // its copy after this listener cancelled the older one.
+    const onClip = () => {
+      if (cancel()) setNotice(null);
     };
     window.addEventListener("copy", onClip, true);
     window.addEventListener("cut", onClip, true);
@@ -133,7 +139,7 @@ export function useSelectionCopy(
 
   const fail = (e: unknown) => strings.grid.copyFailed(e instanceof Error ? e.message : String(e));
 
-  /** Writes `text` (no truncated value in it) now, then shows the notes of the copy. */
+  /** Writes `text` now (inside the gesture), then shows the notes of the copy. */
   const write = (text: string, notes: string[]) => {
     seq.current++;
     loading.current = null;
@@ -147,8 +153,17 @@ export function useSelectionCopy(
       );
   };
 
-  /** Copies `v` (from blockValues) as `toText` gives it, loading its truncated values whole first. */
-  const start = (v: ReturnType<typeof blockValues>, toText: (rows: CellValue[][]) => string) => {
+  /** Why a load failed, for a copy (the backend's size refusal is worded for editing). */
+  const loadFailed = (e: unknown) => {
+    const err = toAppError(e);
+    return isValueTooLarge(err) ? strings.grid.copyRefused.valueTooLarge : strings.grid.copyRefused.failed(err.message);
+  };
+
+  /**
+   * Copies `v` (from blockValues) as `toText` gives it, loading its truncated values whole
+   * first. `insert`: an INSERT copy (Copy anyway leaves a cut row out with a comment).
+   */
+  const start = (v: ReturnType<typeof blockValues>, toText: (rows: CellValue[][]) => string, insert = false) => {
     const notes = v.skipped > 0 ? [strings.grid.copySkippedInserts(v.skipped)] : [];
     if (v.cut.length === 0) {
       write(toText(v.rows), notes);
@@ -156,42 +171,49 @@ export function useSelectionCopy(
     }
     const cells: CutCell[] = v.cut.map((c) => ({ at: c.at, value: c.value, load: wholeLoader?.(c.row, c.col) ?? null }));
     const my = ++seq.current;
-    const why = copyRefusal(cells);
+    loading.current = null;
+    const why = copyRefusal(cells, openTableHint);
     if (why) {
-      loading.current = null;
-      setNotice({ error: true, text: why });
+      const n = cells.length;
+      const cutRows = new Set(v.cut.map((c) => c.at[0])).size;
+      // Only an explicit click writes the previews, and the notice then says they are cut.
+      const anyway = () =>
+        write(toText(v.rows), [
+          insert ? strings.grid.copiedInsertWithoutCut(cutRows) : strings.grid.copiedWithCut(n, PREVIEW_CHARS),
+          ...notes,
+        ]);
+      setNotice({
+        error: true,
+        text: why.text,
+        ...(why.anyway && { action: { label: strings.grid.copyAnyway(n, PREVIEW_CHARS), run: anyway } }),
+      });
       return;
     }
     loading.current = my;
     setNotice({ error: false, text: strings.grid.copyLoading(cells.length), loading: true });
     const alive = () => seq.current === my;
+    /** Every end of this copy: the loading state goes, a final message replaces "Loading…". */
+    const end = (final: CopyNoticeState) => {
+      if (!alive()) return; // a newer copy or a cancel owns the notice
+      loading.current = null;
+      setNotice(final);
+    };
     let loadError: unknown = null;
     const text = loadWhole(v.rows, cells, alive).then(toText, (e: unknown) => {
       if (e !== SUPERSEDED) loadError = e;
       throw e;
     });
-    // Called now, inside the user's gesture (see writeWhenReady).
+    // Called now, inside the user's gesture (see writeWhenReady, which never throws).
     writeWhenReady(text).then(
-      () => {
-        if (!alive()) return;
-        loading.current = null;
-        setNotice({ error: false, text: [strings.grid.copyLoaded(cells.length), ...notes].join(" ") });
-      },
-      (e: unknown) => {
-        if (!alive()) return;
-        loading.current = null;
-        setNotice({
-          error: true,
-          text: loadError !== null ? strings.grid.copyRefused.failed(toAppError(loadError).message) : fail(e),
-        });
-      },
+      () => end({ error: false, text: [strings.grid.copyLoaded(cells.length), ...notes].join(" ") }),
+      (e: unknown) => end({ error: true, text: loadError !== null ? loadFailed(loadError) : fail(e) }),
     );
   };
 
   const copy = (format: CopyFormat, block: CellBlock) => {
     if (!model) return;
     const v = blockValues(model, block);
-    start(v, (rows) => formatRows(format, dialect, object, v.columns, rows));
+    start(v, (rows) => formatRows(format, dialect, object, v.columns, rows), format === "insert");
   };
 
   /** Copy selected cells (grid.copyCells, and the grid's Ctrl+C on truncated cells): tab-separated, no header. */

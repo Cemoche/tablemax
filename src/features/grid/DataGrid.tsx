@@ -29,7 +29,7 @@ import type { CellValue, ResultSet, SortDir } from "../../lib/types";
 import { useGridViews } from "../../stores/gridViews";
 import { useSettings } from "../../stores/settings";
 import { CellEditorOverlay } from "./CellEditorOverlay";
-import { CopyNotice } from "./CopyNotice";
+import { CopyNotice, type CopyNoticeState } from "./CopyNotice";
 import { type CellContent, cellContent } from "./cellContent";
 import {
   type ColumnLayout,
@@ -45,6 +45,7 @@ import type { GridModel } from "./editModel";
 import { GridContextMenu, type MenuItem } from "./GridContextMenu";
 import {
   type CellBlock,
+  copyBlock,
   highlightedRows,
   rowMarkerClick,
   selectedRowOf,
@@ -55,7 +56,7 @@ import { drawFocusInnerBand, markerFontSize, useGridTheme } from "./gridTheme";
 import { drawCenteredHeader } from "./headerLabels";
 import { type RowNumberStyle, gridRenderers, rowNumberWidth } from "./rowNumbers";
 import { QuickLook } from "./QuickLook";
-import { copyRefusal } from "./fullCopy";
+import { PREVIEW_CHARS, copyRefusal } from "./fullCopy";
 import { isTruncated } from "./editing";
 import { NOTICE_MS } from "./useSelectionCopy";
 
@@ -620,24 +621,42 @@ export function DataGrid({
   const cutIn = (block: CellBlock) =>
     block.rows.flatMap((r) => block.cols.map((c) => valueAt(r, c)).filter((v) => isTruncated(v)));
   /** Why this grid's own copy is refused (it cannot load whole values), shown above it. */
-  const [refusal, setRefusal] = useState<string | null>(null);
+  const [refusal, setRefusal] = useState<CopyNoticeState | null>(null);
   useEffect(() => {
-    if (refusal === null) return;
+    // A choice (Copy anyway) has no time limit.
+    if (refusal === null || refusal.action) return;
     const timer = setTimeout(() => setRefusal(null), NOTICE_MS);
     return () => clearTimeout(timer);
   }, [refusal]);
 
   const copyCells = (block: CellBlock) => {
     const cols = block.cols.map((c) => names[c]);
+    const rows = block.rows.map((r) => block.cols.map((c) => valueAt(r, c)));
+    const writeTsv = () =>
+      Promise.resolve()
+        .then(() => navigator.clipboard.writeText(toTsv(cols, rows, { header: false })))
+        .catch(() => {});
     const cut = cutIn(block);
-    if (cut.length > 0) {
-      setRefusal(copyRefusal(cut.map((value) => ({ at: [0, 0], value, load: null }))));
+    const why = cut.length > 0 ? copyRefusal(cut.map((value) => ({ at: [0, 0], value, load: null }))) : null;
+    if (why) {
+      // This grid cannot load whole values: only an explicit click copies the previews.
+      const n = cut.length;
+      setRefusal({
+        error: true,
+        text: why.text,
+        ...(why.anyway && {
+          action: {
+            label: strings.grid.copyAnyway(n, PREVIEW_CHARS),
+            run: () => {
+              void writeTsv();
+              setRefusal({ error: false, text: strings.grid.copiedWithCut(n, PREVIEW_CHARS) });
+            },
+          },
+        }),
+      });
       return;
     }
-    const rows = block.rows.map((r) => block.cols.map((c): CellValue => data.rows[r]?.[c] ?? { t: "null" }));
-    Promise.resolve()
-      .then(() => navigator.clipboard.writeText(toTsv(cols, rows, { header: false })))
-      .catch(() => {});
+    void writeTsv();
   };
 
   // The keys of an action, auto-repeats included (a held key is swallowed, not repeated).
@@ -721,17 +740,22 @@ export function DataGrid({
   };
 
   // Ctrl+C / Cut (Glide copies on the clipboard events, with each cell's copyData: a
-  // truncated value's preview). When the selection holds a truncated value, take the event
-  // first (capture, on window where Glide listens) and copy through onCopyCells, which loads
-  // the whole values or refuses; Glide's copy of complete cells is left as it is.
+  // truncated value's preview). When the cells Glide would copy (copyBlock: Glide's order)
+  // hold a truncated value, take the event first (capture, on window, where Glide listens in
+  // the bubble phase) and copy through onCopyCells, which loads the whole values or refuses;
+  // Glide's copy of complete cells is left as it is. stopImmediatePropagation ends the event
+  // before Glide's listener; NO preventDefault: Chromium (WebView2) would then commit the
+  // event's empty DataTransfer and clear the clipboard, while the default copy of the canvas
+  // (no DOM text selected) writes nothing. The copy, if any, is written by onCopyCells.
   const wrapRef = useRef<HTMLDivElement>(null);
   const clipRef = useRef<(e: ClipboardEvent) => void>(() => {});
   clipRef.current = (e: ClipboardEvent) => {
     if (!wrapRef.current?.contains(document.activeElement)) return;
-    const block = currentBlock();
+    const rowCount = model ? model.rows.length : data.rows.length;
+    const b = copyBlock(selectionRef.current, rowCount, shownRef.current.length);
+    const block = b && { ...b, cols: b.cols.map(dataCol) };
     if (!block || cutIn(block).length === 0) return;
-    e.preventDefault();
-    e.stopPropagation();
+    e.stopImmediatePropagation();
     if (onCopyCells) onCopyCells(block);
     else copyCells(block);
   };
@@ -811,7 +835,7 @@ export function DataGrid({
       {refusal && (
         <div className="pointer-events-none fixed inset-x-0 bottom-10 z-50 flex justify-center">
           <div className="pointer-events-auto max-w-lg rounded-md border border-border bg-content shadow-lg">
-            <CopyNotice notice={{ error: true, text: refusal }} onDismiss={() => setRefusal(null)} />
+            <CopyNotice notice={refusal} onDismiss={() => setRefusal(null)} />
           </div>
         </div>
       )}

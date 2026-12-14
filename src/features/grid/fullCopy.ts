@@ -8,8 +8,13 @@ import { isTruncated } from "./editing";
 
 /** At most this many truncated cells are loaded whole for one copy (one cell_value read each). */
 export const COPY_LOAD_MAX_CELLS = 100;
-/** At most this many characters in all over the truncated values one copy loads whole. */
+/**
+ * At most this many characters (code points: a preview's `len`) in all over the truncated
+ * values one copy loads whole. The backend refuses one value over 16 MB itself (MAX_EDIT_BYTES).
+ */
 export const COPY_LOAD_MAX_CHARS = 10_000_000;
+/** Where the backend cuts a long text or JSON value (TEXT_PREVIEW_CHARS, value.rs). */
+export const PREVIEW_CHARS = 10_000;
 
 /** A truncated cell of a copy: its place in the copied rows, its preview, how to load it whole (null: it cannot be). */
 export interface CutCell {
@@ -20,17 +25,23 @@ export interface CutCell {
 
 /**
  * Why a copy holding the truncated cells `cells` is refused before anything is loaded, else
- * null. Binary values: cell_value keeps bytes a preview, so a cut one can never be copied whole.
+ * null. `anyway`: the values cannot be loaded at all (no loader), so the notice offers "Copy
+ * anyway" (the previews, said as such); never where they could be loaded, and never for a
+ * binary value (cell_value keeps bytes a 64-byte preview: a cut hex string is not a value).
+ * `openTableHint`: the grid shows a query's results (the table's grid can load the values).
  */
-export function copyRefusal(cells: CutCell[]): string | null {
+export function copyRefusal(cells: CutCell[], openTableHint = false): { text: string; anyway: boolean } | null {
   const r = strings.grid.copyRefused;
   const binary = cells.filter((c) => c.value.t === "bytes").length;
-  if (binary > 0) return r.binary(binary);
+  if (binary > 0) return { text: r.binary(binary), anyway: false };
   const n = cells.length;
-  if (cells.some((c) => c.load === null)) return r.notLoadable(n);
-  if (n > COPY_LOAD_MAX_CELLS) return r.tooMany(n, COPY_LOAD_MAX_CELLS);
+  if (cells.some((c) => c.load === null)) {
+    const text = r.notLoadable(n, PREVIEW_CHARS);
+    return { text: openTableHint ? `${text} ${r.openTableHint}` : text, anyway: true };
+  }
+  if (n > COPY_LOAD_MAX_CELLS) return { text: r.tooMany(n, COPY_LOAD_MAX_CELLS), anyway: false };
   const chars = cells.reduce((sum, c) => sum + (c.value.t === "longText" ? c.value.v.len : 0), 0);
-  if (chars > COPY_LOAD_MAX_CHARS) return r.tooLarge(n, COPY_LOAD_MAX_CHARS);
+  if (chars > COPY_LOAD_MAX_CHARS) return { text: r.tooLarge(n, COPY_LOAD_MAX_CHARS), anyway: false };
   return null;
 }
 
@@ -59,17 +70,25 @@ export async function loadWhole(rows: CellValue[][], cells: CutCell[], alive: ()
  * WebKit (WKWebView, WebKitGTK) lets a page write the clipboard only with transient user
  * activation, which a load can outlast: a ClipboardItem given a promise is written by a
  * `clipboard.write` made during the gesture, and the engine waits for the promise. Where
- * ClipboardItem or `write` is missing, `writeText` runs after the load (Chromium / WebView2
- * accept it while the window has the focus). A rejected `text` writes nothing.
+ * ClipboardItem or `write` is missing, throws at once (an engine refusing promise values) or
+ * rejects after the load, `writeText` is tried once after the load (Chromium / WebView2
+ * accept it while the window has the focus). A rejected `text` writes nothing and rejects
+ * with its reason. Never throws: every failure is a rejection.
  */
 export function writeWhenReady(text: Promise<string>): Promise<void> {
   const clip = navigator.clipboard as Clipboard | undefined;
   if (!clip) return text.then(() => Promise.reject(new Error(strings.sidebar.clipboardUnavailable)));
-  if (typeof ClipboardItem === "function" && typeof clip.write === "function") {
+  const viaWriteText = () => text.then((t) => clip.writeText(t));
+  if (typeof ClipboardItem !== "function" || typeof clip.write !== "function") return viaWriteText();
+  let written: Promise<void>;
+  try {
     const blob = text.then((t) => new Blob([t], { type: "text/plain" }));
-    // The rejection of `blob` reaches the caller through write(); do not report it twice.
+    // The rejection of `blob` reaches the caller through write() or the fallback.
     blob.catch(() => {});
-    return clip.write([new ClipboardItem({ "text/plain": blob })]);
+    written = clip.write([new ClipboardItem({ "text/plain": blob })]);
+  } catch {
+    return viaWriteText();
   }
-  return text.then((t) => clip.writeText(t));
+  // A rejected `text` rejects the fallback with its own reason: nothing is written then.
+  return written.catch(viaWriteText);
 }
