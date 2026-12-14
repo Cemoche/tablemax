@@ -23,15 +23,15 @@ describe.skipIf(onWindows)("scripts/test-secrets.sh server certificate", () => {
   cpSync(join(import.meta.dirname, "test-secrets.sh"), join(root, "scripts/test-secrets.sh"));
 
   const run = () => execFileSync("bash", [join(root, "scripts/test-secrets.sh")], { cwd: tmp, encoding: "utf8" });
-  const openssl = (...args) => execFileSync("openssl", args, { cwd: tmp, encoding: "utf8", stdio: "pipe" });
-  const file = (name) => readFileSync(join(tls, name), "utf8");
+  const openssl = (/** @type {string[]} */ ...args) => execFileSync("openssl", args, { cwd: tmp, encoding: "utf8", stdio: "pipe" });
+  const file = (/** @type {string} */ name) => readFileSync(join(tls, name), "utf8");
   // The DNS names of server.pem, in the order of the certificate.
   const names = () =>
     [...openssl("x509", "-noout", "-ext", "subjectAltName", "-in", join(tls, "server.pem")).matchAll(/DNS:([^,\s]+)/g)]
       .map((match) => match[1]);
   // Replaces server.pem and server.key by a certificate of the same CA for `dnsNames` only,
   // as an older version of the script would have written it.
-  const olderServer = (dnsNames) => {
+  const olderServer = (/** @type {string[]} */ dnsNames) => {
     const ext = join(tmp, "older.ext");
     writeFileSync(ext, `subjectAltName=${dnsNames.map((name) => `DNS:${name}`).join(",")}\n`);
     openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", join(tls, "server.key"));
