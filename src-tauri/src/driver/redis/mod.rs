@@ -22,7 +22,6 @@ pub mod key;
 pub mod server;
 pub mod stream;
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -198,6 +197,11 @@ fn server_error(e: &ServerError) -> AppError {
     AppError::new(ErrorKind::Query, words)
 }
 
+/// Whether `c` is a `SELECT` (it would move the connection to another database).
+fn is_select(c: &Cmd) -> bool {
+    matches!(c.args_iter().next(), Some(redis::Arg::Simple(name)) if name.eq_ignore_ascii_case(b"SELECT"))
+}
+
 /// A `SELECT db` the server refused.
 fn select_refused(db: u32, e: &ServerError) -> AppError {
     if e.details().is_some_and(|d| d.contains("out of range")) {
@@ -325,8 +329,10 @@ pub struct RedisSession {
     /// The database of the connection settings.
     db: u32,
     report: GuardReport,
-    /// The databases the server took a `SELECT` of, alone ([`Self::check_database`]).
-    checked: Mutex<HashSet<u32>>,
+    /// The database the connection is on, as far as a checked `SELECT` reply says; `None`
+    /// when unknown. Held by a call for all its rounds: the calls take turns
+    /// ([`Self::pipeline`]).
+    selected: tokio::sync::Mutex<Option<u32>>,
 }
 
 impl std::fmt::Debug for RedisSession {
@@ -426,8 +432,8 @@ impl RedisSession {
             databases,
             db,
             report,
-            // redis-rs checked the `SELECT` of the settings' database (sent when not 0).
-            checked: Mutex::new((db != 0).then_some(db).into_iter().collect()),
+            // Unknown: the first call selects its database (alone) and checks the reply.
+            selected: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -467,77 +473,90 @@ impl RedisSession {
         AppError::new(ErrorKind::ConnectionLost, message)
     }
 
-    /// `SELECT db` then `cmds` in one round trip on the shared connection (spec R4): the
-    /// replies of `cmds`, a server error being a `Value::ServerError` of its own. For the
-    /// key reads and writes of Tasks 4 and 5.
+    /// `cmds` on database `db`, in one round trip on the shared connection (spec R4): their
+    /// replies, a server error being a `Value::ServerError` of its own. For the key reads
+    /// and writes of Tasks 4 and 5.
     ///
-    /// Redis runs every command of a pipeline even when its `SELECT` is refused, on the
-    /// database the connection used last: an `UNLINK` would delete a key of ANOTHER
-    /// database. So the first call on a database sends `SELECT db` on its own and checks
-    /// the reply ([`Self::check_database`]); nothing else is sent to a database the
-    /// server did not take (`Invalid` for one that does not exist, `Query` for an ACL
-    /// refusal). Left open: a `SELECT` that passed once and is refused later (an ACL
-    /// changed meanwhile) still lets that one pipeline run on the previous database; the
-    /// database is then checked again on its own before the next call.
+    /// Redis runs every command that follows a refused `SELECT`, on the database the
+    /// connection was on: an `UNLINK` after a refused `SELECT 99` would delete a key of
+    /// database 0. So the driver never sends a command in the same round as a `SELECT`.
+    /// The session tracks the database its connection is on (`selected`), set only by a
+    /// `SELECT` whose reply said OK and forgotten after any failure of the connection; a
+    /// call on another database first sends `SELECT db` ALONE and checks its reply (refused:
+    /// `Invalid` for a database that does not exist, `Query` for an ACL refusal, and
+    /// nothing else is sent); a call on the tracked database sends no `SELECT` at all. The
+    /// calls of a session take turns (`selected` is held from the `SELECT` to the last
+    /// reply), so no other call can move the connection in between. `cmds` must not
+    /// change the database themselves (`SELECT` is refused here).
     pub async fn pipeline(&self, db: u32, cmds: &[Cmd]) -> AppResult<Vec<Value>> {
-        self.check_database(db).await?;
+        if cmds.iter().any(is_select) {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                "SELECT is sent by the driver itself, never in a call's commands",
+            ));
+        }
+        let mut stopped = self.shared.stopped.subscribe();
+        if *stopped.borrow_and_update() || self.shared.ended.load(Ordering::SeqCst) {
+            return Err(closed());
+        }
+        // Waiting for its turn: a cancel meanwhile ends it.
+        let mut selected = tokio::select! {
+            biased;
+            _ = stopped.wait_for(|s| *s) => return Err(cancelled()),
+            held = self.selected.lock() => held,
+        };
+        if *selected != Some(db) {
+            // Unknown until the reply says otherwise.
+            let previous = selected.take();
+            let mut conn = self.conn.clone();
+            let select = command("SELECT", &[db.to_string().as_bytes()]);
+            match self
+                .call(async move { conn.send_packed_command(&select).await })
+                .await?
+            {
+                Value::Okay => *selected = Some(db),
+                Value::ServerError(e) => {
+                    // A refused SELECT leaves the connection where it was.
+                    *selected = previous;
+                    return Err(select_refused(db, &e));
+                }
+                _ => {
+                    self.shared.stop();
+                    return Err(AppError::new(
+                        ErrorKind::ConnectionLost,
+                        format!("unexpected reply to SELECT {db}; the connection was closed"),
+                    ));
+                }
+            }
+        }
+        if cmds.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut pipe = redis::pipe();
-        pipe.cmd("SELECT").arg(db);
         for c in cmds {
             pipe.add_command(c.clone());
         }
-        let count = cmds.len() + 1;
+        let count = cmds.len();
         let mut conn = self.conn.clone();
-        let mut replies = self
+        let replies = match self
             .call(async move { conn.send_packed_commands(&pipe, 0, count).await })
-            .await?;
+            .await
+        {
+            Ok(replies) => replies,
+            Err(e) => {
+                *selected = None;
+                return Err(e);
+            }
+        };
         if replies.len() != count {
+            *selected = None;
             self.shared.stop();
             return Err(AppError::new(
                 ErrorKind::ConnectionLost,
                 Violation::Malformed.message(&RESP_LIMITS),
             ));
         }
-        match replies.remove(0) {
-            Value::ServerError(e) => {
-                self.forget_database(db);
-                Err(select_refused(db, &e))
-            }
-            _ => Ok(replies),
-        }
-    }
-
-    /// The first time the session uses `db`: `SELECT db` alone, and an error unless the
-    /// server took it. Databases that passed are remembered.
-    async fn check_database(&self, db: u32) -> AppResult<()> {
-        if self.lock_checked().contains(&db) {
-            return Ok(());
-        }
-        let mut conn = self.conn.clone();
-        let select = command("SELECT", &[db.to_string().as_bytes()]);
-        match self
-            .call(async move { conn.send_packed_command(&select).await })
-            .await?
-        {
-            Value::Okay => {
-                self.lock_checked().insert(db);
-                Ok(())
-            }
-            Value::ServerError(e) => Err(select_refused(db, &e)),
-            _ => Err(AppError::new(
-                ErrorKind::Query,
-                format!("unexpected reply to SELECT {db}"),
-            )),
-        }
-    }
-
-    fn forget_database(&self, db: u32) {
-        self.lock_checked().remove(&db);
-    }
-
-    /// Never held across an `.await`.
-    fn lock_checked(&self) -> std::sync::MutexGuard<'_, HashSet<u32>> {
-        self.checked.lock().unwrap_or_else(|e| e.into_inner())
+        Ok(replies)
     }
 
     /// The database a schema names (`db3` → 3); none = the connection's.
@@ -875,18 +894,14 @@ mod tests {
             "HELLO answered: {names:?}"
         );
         // Each browser call starts with SELECT of its database; the key is sent as bytes.
-        // The first call on db 5 checks its SELECT alone, then the pipelines.
-        let tail = &names[names.len() - 5..];
-        assert_eq!(tail[0], "SELECT 5");
-        assert_eq!(tail[1], "SELECT 5");
-        assert_eq!(tail[2], "TYPE a:\u{0}");
-        assert_eq!(tail[3], "SELECT 5");
-        assert_eq!(tail[4], "HLEN a:\u{0}");
-        // The settings' database was checked by the handshake: no SELECT alone for it.
+        // The first call on db 5 selects it alone; the next one is already there.
+        let tail = &names[names.len() - 3..];
+        assert_eq!(tail, ["SELECT 5", "TYPE a:\u{0}", "HLEN a:\u{0}"]);
+        // Database 3 (the settings', selected by the handshake) is selected again, alone.
         let before = names.len();
         s.count_rows(&obj("db3", "k"), 0).await.unwrap();
         let names = seen.lock().unwrap().len();
-        assert_eq!(names - before, 4, "SELECT 3 + TYPE, SELECT 3 + HLEN");
+        assert_eq!(names - before, 3, "SELECT 3, TYPE, HLEN");
         s.close().await.unwrap();
         assert!(s.is_lost());
         let e = s.count_rows(&obj("db5", "k"), 0).await.unwrap_err();
@@ -1188,6 +1203,118 @@ mod tests {
             let selects = seen.iter().filter(|c| c[0] == b"SELECT" && c[1] == b"3");
             assert_eq!(selects.count(), 2, "SELECT 3 alone, twice");
             assert!(!s.is_lost());
+        }
+    }
+
+    /// The names of the commands a fake received, with their arguments.
+    fn names(seen: &Received) -> Vec<String> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                c.iter()
+                    .map(|a| String::from_utf8_lossy(a).into_owned())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    }
+
+    fn get(key: &str) -> Cmd {
+        command("GET", &[key.as_bytes()])
+    }
+
+    /// A `SELECT` that passed once and is refused later, after another database was used
+    /// in between: the call fails and its write never reaches the server; the session
+    /// still knows where its connection is.
+    #[tokio::test]
+    async fn a_select_refused_later_sends_nothing_either() {
+        let selects_of_3 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = selects_of_3.clone();
+        let (io, seen) = fake(move |c| {
+            if c[0] == b"SELECT" && c[1] == b"3" && count.fetch_add(1, Ordering::SeqCst) > 0 {
+                return Some(
+                    b"-NOPERM User app has no permissions to run the 'select' command\r\n".to_vec(),
+                );
+            }
+            redis7(c)
+        });
+        let s = RedisSession::start(io, 0, no_creds(), false).await.unwrap();
+        s.pipeline(3, &[get("a")]).await.unwrap();
+        s.pipeline(0, &[get("b")]).await.unwrap();
+        let unlink = command("UNLINK", &[b"a"]);
+        let e = s.pipeline(3, &[unlink]).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Query, "{}", e.message);
+        // Still on database 0: no SELECT for it.
+        s.pipeline(0, &[get("c")]).await.unwrap();
+        // After the handshake (two CLIENT SETINFO, HELLO, CONFIG GET).
+        assert_eq!(
+            names(&seen)[4..],
+            [
+                "SELECT 3", "GET a", "SELECT 0", "GET b", "SELECT 3", "GET c"
+            ]
+        );
+        assert!(!s.is_lost());
+    }
+
+    /// Two calls on the same database: one `SELECT`, alone, and never a `SELECT` in a
+    /// call's commands.
+    #[tokio::test]
+    async fn calls_on_the_same_database_select_it_once() {
+        let (io, seen) = fake(redis7);
+        let s = RedisSession::start(io, 0, no_creds(), false).await.unwrap();
+        s.pipeline(5, &[get("a")]).await.unwrap();
+        s.pipeline(5, &[get("b"), get("c")]).await.unwrap();
+        assert_eq!(names(&seen)[4..], ["SELECT 5", "GET a", "GET b", "GET c"]);
+        let select = command("SELECT", &[b"1"]);
+        let e = s.pipeline(5, &[get("d"), select]).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+        assert_eq!(names(&seen).len(), 8, "nothing sent");
+    }
+
+    /// A new connection (a reconnect opens a new session) knows nothing of where it is:
+    /// its first call selects, even the database of the settings.
+    #[tokio::test]
+    async fn a_new_connection_selects_again() {
+        for _ in 0..2 {
+            let (io, seen) = fake(redis7);
+            let s = RedisSession::start(io, 3, no_creds(), false).await.unwrap();
+            s.pipeline(3, &[get("a")]).await.unwrap();
+            let names = names(&seen);
+            assert_eq!(names[0], "SELECT 3", "the handshake's");
+            assert_eq!(names[names.len() - 2..], ["SELECT 3", "GET a"]);
+        }
+    }
+
+    /// Calls on two databases at once take turns: each runs on its own database (the fake
+    /// answers `GET` with the database its connection is on).
+    #[tokio::test]
+    async fn concurrent_calls_run_on_their_own_database() {
+        let current = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let on = current.clone();
+        let (io, _) = fake(move |c| {
+            if c[0] == b"SELECT" {
+                let db = String::from_utf8_lossy(&c[1]).parse().unwrap();
+                on.store(db, Ordering::SeqCst);
+                return Some(b"+OK\r\n".to_vec());
+            }
+            if c[0] == b"GET" {
+                return Some(format!(":{}\r\n", on.load(Ordering::SeqCst)).into_bytes());
+            }
+            redis7(c)
+        });
+        let s = Arc::new(RedisSession::start(io, 0, no_creds(), false).await.unwrap());
+        let mut calls = Vec::new();
+        for i in 0..40u32 {
+            let s = s.clone();
+            calls.push(tokio::spawn(async move {
+                let db = 1 + i % 2;
+                let got = s.pipeline(db, &[get("k"), get("k")]).await.unwrap();
+                assert_eq!(got, [Value::Int(db.into()), Value::Int(db.into())]);
+            }));
+        }
+        for call in calls {
+            call.await.unwrap();
         }
     }
 
