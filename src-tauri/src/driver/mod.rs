@@ -1063,17 +1063,12 @@ mod tests {
         }
     }
 
-    /// With the flag on and no session yet (until Task 7 of the plan), connecting is
-    /// refused with an explanation: no panic, nothing dialed.
+    /// With the flag on, connecting reaches the driver, which dials: nothing listens on
+    /// port 1, so a `Connection` error, no panic, no secret in the message.
     #[tokio::test]
-    async fn connect_clickhouse_is_explained_until_complete() {
+    async fn connect_clickhouse_dials_with_the_flag() {
+        crate::driver::tls::install_crypto_provider();
         let params = clickhouse_params();
-        let err = clickhouse::connect_clickhouse(&params)
-            .await
-            .err()
-            .expect("no ClickHouse session yet");
-        assert_eq!(err.kind, ErrorKind::Invalid);
-        assert_eq!(err.message, "the ClickHouse driver is not complete yet");
         let on = crate::flags::AppFlags {
             clickhouse: true,
             ..Default::default()
@@ -1081,9 +1076,8 @@ mod tests {
         let err = connect_with(&params, on)
             .await
             .err()
-            .expect("no ClickHouse session yet");
-        assert_eq!(err.kind, ErrorKind::Invalid);
-        assert_eq!(err.message, "the ClickHouse driver is not complete yet");
+            .expect("nothing listens on port 1");
+        assert_eq!(err.kind, ErrorKind::Connection, "{}", err.message);
         assert!(!err.message.contains("s3cret-value"));
     }
 
