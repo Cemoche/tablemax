@@ -3,7 +3,7 @@ import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import type { PasswordMode, SshAuth, SshSettings } from "../../lib/types";
 import { FileField } from "./FileField";
-import { boxRowClass, fieldClass, inlineLabelClass, labelClass } from "./formStyles";
+import { boxRowClass, fieldBaseClass, fieldClass, inlineLabelClass, labelClass } from "./formStyles";
 import { SecretInput } from "./SecretInput";
 
 interface Props {
@@ -110,7 +110,7 @@ export function SshSection({ ssh, stored, onChange, secret, onSecretChange, unav
                 id="cf-ssh-port"
                 type="number"
                 aria-label={strings.ssh.port}
-                className={`${fieldClass} w-24 shrink-0`}
+                className={`${fieldBaseClass} w-24 shrink-0`}
                 placeholder={fromConfig ?? strings.ssh.defaultPort}
                 value={ssh.port ?? ""}
                 onChange={(e) => patch({ port: e.target.value === "" ? null : Number(e.target.value) })}
@@ -184,7 +184,7 @@ export function SshSection({ ssh, stored, onChange, secret, onSecretChange, unav
                 <select
                   id="cf-ssh-secret-mode"
                   aria-label={strings.ssh.secretMode}
-                  className={`${fieldClass} ${ssh.secretMode === "keyring" ? "w-44 shrink-0" : ""}`}
+                  className={`${fieldBaseClass} ${ssh.secretMode === "keyring" ? "w-44 shrink-0" : "w-full"}`}
                   value={ssh.secretMode}
                   onChange={(e) => patch({ secretMode: e.target.value as PasswordMode })}
                 >

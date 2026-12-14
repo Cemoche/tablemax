@@ -40,6 +40,7 @@ use graph::SchemaGraph;
 use keyvalue::KeyValueSession;
 use meta::TableInfo;
 use mongo::bson_value::DocFormat;
+use mongo::info::{CollectionInfo, DbStats};
 use mongo::query::{DocumentPage, DocumentQuery};
 use query::{Filter, FilterCombine, Statement};
 use tls::SslConfig;
@@ -397,6 +398,21 @@ pub trait Session: SessionBase {
     /// error, or `dml::STALE_ROW`). A lost connection or a cancel (through `canceller()`)
     /// rolls back too and is returned as `Err`. Nothing else runs on the session meanwhile.
     async fn apply(&self, stmts: &[Statement], expect_one: &[bool]) -> AppResult<ApplyOutcome>;
+    /// [`Self::apply`], given for each statement the one that finds its row
+    /// (`dml::build_probe`; `None` for an INSERT, and past the end of `probes`): an
+    /// UPDATE / DELETE that touched no row is probed in the same transaction, and a row
+    /// still there was skipped by the database (a trigger or a rule: `dml::SKIPPED_ROW`),
+    /// not deleted or re-keyed meanwhile (`dml::STALE_ROW`). Engines that never skip a
+    /// matched row keep this default.
+    async fn apply_probed(
+        &self,
+        stmts: &[Statement],
+        expect_one: &[bool],
+        probes: &[Option<Statement>],
+    ) -> AppResult<ApplyOutcome> {
+        let _ = probes;
+        self.apply(stmts, expect_one).await
+    }
     /// Columns, keys, indexes and foreign keys of a table or view (`NotFound` if absent).
     async fn table_info(&self, obj: &ObjectRef) -> AppResult<TableInfo>;
     /// The `CREATE` statement(s) of a table or view (`NotFound` if absent).
@@ -556,6 +572,20 @@ pub trait DocumentSession: SessionBase {
         _id_canonical: &str,
         _f: DocFormat,
     ) -> AppResult<String> {
+        Err(not_supported())
+    }
+    /// The structure of the collection or view `obj`: its indexes with their size and
+    /// usage, its validation rules, its options or view definition, its statistics. Reads
+    /// only. A part the server refuses to the account, or does not have, is left out and
+    /// listed in [`CollectionInfo::unavailable`]; `NotFound` when `obj` does not exist.
+    /// One of the reads above: `reads_canceller(obj)` stops it.
+    async fn collection_info(&self, _obj: &ObjectRef) -> AppResult<CollectionInfo> {
+        Err(not_supported())
+    }
+    /// The statistics of the database `db`; `None` when the server refuses them to the
+    /// account. Stopped by `reads_canceller` of `{schema: db, name: ""}` (no collection
+    /// has an empty name).
+    async fn database_stats(&self, _db: &str) -> AppResult<Option<DbStats>> {
         Err(not_supported())
     }
     /// Cancels the reads above in flight on `obj`, and nothing else where the driver can

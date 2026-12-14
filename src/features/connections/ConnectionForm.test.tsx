@@ -480,6 +480,75 @@ test("Test shows the changed host key explanation", async () => {
   expect(screen.queryByRole("dialog")).toBeNull();
 });
 
+describe("a TLS refusal on Test (#588)", () => {
+  const UNTRUSTED =
+    "The server's certificate is not issued by an authority this computer trusts (it may be self-signed).";
+  const NO_TLS = "The server, or something on the network path, refused an encrypted connection (TLS).";
+  const remote: ConnectionConfig = {
+    ...saved,
+    host: "db.example.test",
+    ssl: { ...saved.ssl, mode: "verifyFull" },
+  };
+
+  test("Connect without verifying sets Require in the draft, shows its warning and tests once more", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionTest)
+      .mockRejectedValueOnce({ kind: "certificateUntrusted", message: UNTRUSTED })
+      .mockResolvedValueOnce("16.4");
+    render(<ConnectionForm connection={remote} onConnect={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "Test" }));
+    const dialog = await screen.findByRole("dialog", { name: strings.tls.certificateTitle });
+    expect(within(dialog).getByText(UNTRUSTED)).toBeInTheDocument();
+    // Nothing changes before the click.
+    expect(sslMode()).toBe("verifyFull");
+    await user.click(within(dialog).getByRole("button", { name: strings.tls.connectUnverified }));
+    expect(await screen.findByText(/16\.4/)).toBeInTheDocument();
+    expect(sslMode()).toBe("require");
+    expect(screen.getByText(strings.ssl.unverifiedWarning)).toBeInTheDocument();
+    const calls = vi.mocked(ipc.connectionTest).mock.calls;
+    expect(calls).toHaveLength(2);
+    expect(calls[0][0].ssl.mode).toBe("verifyFull");
+    expect(calls[1][0].ssl.mode).toBe("require");
+    // Test never saves: Save does.
+    expect(ipc.connectionSave).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  test("Connect without encryption sets Disable and tests once more", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionTest)
+      .mockRejectedValueOnce({ kind: "tlsUnavailable", message: NO_TLS })
+      .mockResolvedValueOnce("8.0.40");
+    render(<ConnectionForm connection={remote} onConnect={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "Test" }));
+    const dialog = await screen.findByRole("dialog", { name: strings.tls.unavailableTitle });
+    await user.click(within(dialog).getByRole("button", { name: strings.tls.connectUnencrypted }));
+    expect(await screen.findByText(/8\.0\.40/)).toBeInTheDocument();
+    expect(sslMode()).toBe("disable");
+    expect(screen.getByText(strings.ssl.cleartextWarning)).toBeInTheDocument();
+    expect(vi.mocked(ipc.connectionTest).mock.calls[1][0].ssl.mode).toBe("disable");
+  });
+
+  test("Provide the CA certificate focuses CA…; Cancel and Enter change nothing", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionTest).mockRejectedValue({ kind: "certificateUntrusted", message: UNTRUSTED });
+    render(<ConnectionForm connection={remote} onConnect={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: "Test" }));
+    let dialog = await screen.findByRole("dialog", { name: strings.tls.certificateTitle });
+    await user.click(within(dialog).getByRole("button", { name: strings.tls.provideCa }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: strings.ssl.browseFor(strings.ssl.caFile) })).toHaveFocus(),
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Test" }));
+    dialog = await screen.findByRole("dialog", { name: strings.tls.certificateTitle });
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(sslMode()).toBe("verifyFull");
+    expect(ipc.connectionTest).toHaveBeenCalledTimes(2);
+  });
+});
+
 test("a stored MySQL connection in verify-ca mode shows verify-full", () => {
   const my: ConnectionConfig = {
     ...saved,
@@ -1269,6 +1338,77 @@ test("form_fits_without_scroll: PostgreSQL and MySQL without SSH fit a 900 px wi
   const lines = box.children.length;
   expect(box.className).toMatch(/\bgap-2\b.*\bpy-1\.5\b/);
   expect(closed - 36 + lines * 28 + (lines - 1) * 8 + 2 * 6 + 2).toBeLessThanOrEqual(room);
+});
+
+/** The width utilities of an element's classes (`w-40`, `w-full`; not `min-w-0`, `max-w-full`). */
+const widths = (el: Element) => (el.getAttribute("class") ?? "").split(/\s+/).filter((c) => c.startsWith("w-"));
+
+test("field_widths_do_not_clash: a fixed-width field beside another keeps its width (#589)", () => {
+  // Tailwind 4 writes `.w-full` after `.w-24`/`.w-40`/`.w-44`/`.w-56` in the stylesheet: in one
+  // class list `w-full` wins whatever the order, and the shrinkable field beside it (Name,
+  // Host, Password…) was squeezed to its 18 px of padding. jsdom has no layout: the classes
+  // are the guard, the proof is a Chromium run (issue #589).
+  const clashes = () =>
+    [...formOf().querySelectorAll("[class]")]
+      .filter((el) => widths(el).length > 1)
+      .map((el) => `${el.id || el.getAttribute("aria-label") || el.tagName}: ${widths(el).join(" + ")}`);
+  const seen: string[] = [];
+  const fixed = () => {
+    for (const el of formOf().querySelectorAll("[class]")) if (widths(el).some((w) => w !== "w-full")) seen.push(el.id);
+  };
+
+  // PostgreSQL with the tunnel open (SSH port, SSH password storage).
+  const pg = render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
+  fireEvent.click(screen.getByLabelText(strings.ssh.enable));
+  expect(clashes()).toEqual([]);
+  const byId = (id: string) => document.getElementById(id) as HTMLElement;
+  expect(widths(byId("cf-name"))).toEqual(["w-full"]);
+  expect(widths(byId("cf-group"))).toEqual(["w-40"]);
+  expect(widths(byId("cf-host"))).toEqual(["w-full"]);
+  expect(widths(byId("cf-port"))).toEqual(["w-24"]);
+  expect(widths(byId("cf-password"))).toEqual(["w-full"]);
+  expect(widths(byId("cf-password-mode"))).toEqual(["w-44"]);
+  fixed();
+  pg.unmount();
+
+  // MongoDB with an option line, Redis with its separator.
+  const mongo = render(
+    <ConnectionForm
+      connection={{
+        ...saved,
+        kind: "mongoDb",
+        mongo: {
+          srv: false,
+          extraHosts: [],
+          authSource: "admin",
+          authMechanism: "default",
+          replicaSet: null,
+          options: [["readPreference", "secondary"]],
+        },
+      }}
+      onConnect={vi.fn()}
+    />,
+  );
+  expect(clashes()).toEqual([]);
+  fixed();
+  mongo.unmount();
+  render(<ConnectionForm connection={{ ...saved, kind: "redis", redis: { separator: ":" } }} onConnect={vi.fn()} />);
+  expect(clashes()).toEqual([]);
+  fixed();
+
+  // Every fixed-width field of the forms was looked at (the Mongo option name has no id).
+  for (const id of [
+    "cf-group",
+    "cf-tag",
+    "cf-port",
+    "cf-password-mode",
+    "cf-ssh-port",
+    "cf-ssh-secret-mode",
+    "cf-mongo-mechanism",
+    "cf-redis-separator",
+  ])
+    expect(seen).toContain(id);
+  expect(seen).toContain("");
 });
 
 test("form_fields_in_mockup_order", () => {
@@ -2367,7 +2507,7 @@ describe("Redis (experimental, #297)", () => {
     expect(field("Port")).toHaveValue(6380);
     const status = screen.getByRole("status");
     expect(status).toHaveTextContent(strings.url.unknownParam("timeout"));
-    expect(status).toHaveTextContent(strings.url.unknownParam("password"));
+    expect(status).toHaveTextContent(strings.url.secretParamDropped("password"));
     expect(status).toHaveTextContent(strings.url.redisFragmentIgnored);
     expect(status.textContent).not.toContain("s3cretPW");
     // With a password: both are said.
@@ -2433,5 +2573,467 @@ describe("Redis (experimental, #297)", () => {
     fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "redis" } });
     expect(formHeight(formOf())).toBe(sql);
     expect(formHeight(formOf())).toBeLessThanOrEqual(900 - 52);
+  });
+});
+
+describe("ClickHouse (experimental, plan ClickHouse step 1, Task 12)", () => {
+  const savedCh: ConnectionConfig = {
+    ...saved,
+    id: "ch1",
+    name: "Events",
+    kind: "clickHouse",
+    host: "ch.example.com",
+    port: 8443,
+    user: "analyst",
+    database: "events",
+    passwordMode: "keyring",
+    ssl: { mode: "verifyFull", caFile: null, certFile: null, keyFile: null },
+  };
+  const SECRET = "ch-s3cret-Pw";
+  const driverOptions = () =>
+    [...(screen.getByLabelText(strings.form.driver) as HTMLSelectElement).options].map((o) => o.value);
+  const field = (label: string) => screen.getByLabelText(label) as HTMLInputElement;
+  /** The database's Port (the Over SSH box has a Port of its own). */
+  const dbPort = () => document.getElementById("cf-port") as HTMLInputElement;
+  const storage = () => (screen.getByLabelText(strings.form.passwordMode) as HTMLSelectElement).value;
+  const headerTile = () => document.querySelector("form[data-connection-form] span[aria-hidden='true']");
+  const sslNote = () => screen.queryByText(strings.ssl.cleartextWarning, { exact: false });
+  /** A new connection's form on ClickHouse, the experimental flag on. */
+  const chForm = () => {
+    const view = render(<ConnectionForm connection={null} clickhouse onConnect={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "clickHouse" } });
+    return view;
+  };
+  const paste = (el: HTMLElement, text: string) =>
+    fireEvent.paste(el, { clipboardData: { getData: (type: string) => (type === "text" ? text : "") } });
+  const anyCall = () =>
+    vi.mocked(ipc.connectionSave).mock.calls.length + vi.mocked(ipc.connectionTest).mock.calls.length;
+
+  test("clickhouse_hidden_without_flag: not offered, nothing names it, its URLs are not valid ones", async () => {
+    // Even with every other experimental engine on.
+    const { unmount } = render(<ConnectionForm connection={null} sqlserver mongodb redis onConnect={vi.fn()} />);
+    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer", "mongoDb", "redis"]);
+    expect(document.body.textContent).not.toMatch(/clickhouse/i);
+    await importUrl("clickhouse://analyst@ch.example.com:8443/events");
+    const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
+    expect(within(dialog).getByRole("alert")).toHaveTextContent(strings.url.invalid);
+    expect(within(dialog).getByRole("button", { name: strings.url.open })).toBeDisabled();
+    expect(document.body.textContent).not.toMatch(/clickhouse/i);
+    fireEvent.click(within(dialog).getByRole("button", { name: strings.url.cancel }));
+    // Pasted in Host: refused like any unknown scheme, never inserted, never read as another engine.
+    for (const url of [`clickhouse://analyst:${SECRET}@ch.example.com/events`, `http://analyst:${SECRET}@ch.example.com:8123`]) {
+      expect(paste(field("Host"), url), url).toBe(false);
+      expect(screen.getByRole("status").textContent, url).toBe(strings.url.invalid);
+      expect(screen.getByLabelText(strings.form.driver)).toHaveValue("postgres");
+      expect(field("Host")).toHaveValue("localhost");
+    }
+    expect(document.body.textContent).not.toMatch(new RegExp(`clickhouse|${SECRET}`, "i"));
+    expect(document.body.innerHTML).not.toContain(SECRET);
+    unmount();
+  });
+
+  test("flags load after the form: closed until they say ClickHouse is on", () => {
+    // App renders the form before `ipc.appFlags` answers: every flag is off until then.
+    const { rerender } = render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
+    expect(driverOptions()).not.toContain("clickHouse");
+    rerender(<ConnectionForm connection={null} clickhouse onConnect={vi.fn()} />);
+    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "clickHouse"]);
+    // Offered, not chosen.
+    expect(screen.getByLabelText(strings.form.driver)).toHaveValue("postgres");
+    cleanup();
+    // A saved ClickHouse connection opened before the flags arrive: shown as disabled, then usable.
+    const saved = render(<ConnectionForm connection={savedCh} onConnect={vi.fn()} />);
+    expect(screen.getByText(strings.clickHouseForm.flagOff)).toBeInTheDocument();
+    saved.rerender(<ConnectionForm connection={savedCh} clickhouse onConnect={vi.fn()} />);
+    expect(screen.queryByText(strings.clickHouseForm.flagOff)).toBeNull();
+    expect(screen.getByLabelText(strings.form.driver)).not.toHaveAttribute("aria-describedby");
+  });
+
+  test("a saved ClickHouse connection without the flag: shown, said to be off, never tested, saved or opened", async () => {
+    const user = userEvent.setup();
+    const onConnect = vi.fn();
+    render(<ConnectionForm connection={savedCh} onConnect={onConnect} />);
+    expect(screen.getByLabelText(strings.form.driver)).toHaveValue("clickHouse");
+    expect(driverOptions()).toContain("clickHouse");
+    expect(field("Host")).toHaveValue("ch.example.com");
+    const note = screen.getByText(strings.clickHouseForm.flagOff);
+    expect(note).toHaveAttribute("role", "note");
+    expect(screen.getByLabelText(strings.form.driver)).toHaveAttribute("aria-describedby", note.id);
+    for (const name of [strings.form.test, strings.form.save, strings.form.connect]) {
+      await user.click(screen.getByRole("button", { name }));
+      expect(screen.getByRole("status")).toHaveTextContent(strings.clickHouseForm.flagOff);
+    }
+    expect(anyCall()).toBe(0);
+    expect(onConnect).not.toHaveBeenCalled();
+    // Copy URL still works: it holds no password, and nothing is sent anywhere.
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    try {
+      await user.click(screen.getByRole("button", { name: strings.form.copyUrl }));
+      expect(writeText).toHaveBeenCalledWith("clickhouse://analyst@ch.example.com:8443/events?sslmode=verify-full");
+    } finally {
+      if (original) Object.defineProperty(navigator, "clipboard", original);
+      else delete (navigator as unknown as Record<string, unknown>).clipboard;
+    }
+    // Switched to another engine by the user, it can be saved as that engine; the switch can be undone.
+    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "postgres" } });
+    expect(screen.queryByText(strings.clickHouseForm.flagOff)).toBeNull();
+    expect(driverOptions()).toContain("clickHouse");
+    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "clickHouse" } });
+    expect(screen.getByText(strings.clickHouseForm.flagOff)).toBeInTheDocument();
+  });
+
+  test("clickhouse_shown_with_flag: after the other SQL engines; its fields, storages, modes and tile", () => {
+    render(<ConnectionForm connection={null} sqlserver clickhouse mongodb redis onConnect={vi.fn()} />);
+    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer", "clickHouse", "mongoDb", "redis"]);
+    const option = [...(screen.getByLabelText(strings.form.driver) as HTMLSelectElement).options].find((o) => o.value === "clickHouse");
+    expect(option?.textContent).toBe(strings.driver.clickHouse);
+    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "clickHouse" } });
+    expect(headerTile()).toHaveTextContent("CH");
+    expect(field("Host")).toHaveValue("localhost");
+    expect(dbPort().value).toBe("8123");
+    // The user's hint is a placeholder: the field stays empty and is sent empty.
+    expect(field(strings.form.user)).toHaveValue("");
+    expect(field(strings.form.user)).toHaveAttribute("placeholder", strings.clickHouseForm.userPlaceholder);
+    expect(field(strings.form.database)).toHaveValue("");
+    expect(field(strings.form.database)).toHaveAttribute("placeholder", strings.clickHouseForm.databasePlaceholder);
+    expect(storage()).toBe("keyring");
+    expect([...(screen.getByLabelText(strings.form.passwordMode) as HTMLSelectElement).options].map((o) => o.value)).toEqual([
+      "keyring",
+      "ask",
+      "none",
+    ]);
+    expect(sslModes()).toEqual(["disable", "require", "verifyCa", "verifyFull"]);
+    expect(sslMode()).toBe("disable");
+    // CA, client certificate and key: ClickHouse's TLS is the shared one (tls.rs).
+    for (const what of [strings.ssl.caFile, strings.ssl.certFile, strings.ssl.keyFile]) {
+      expect(screen.getByRole("button", { name: strings.ssl.browseFor(what) })).toBeInTheDocument();
+    }
+    // Leaving ClickHouse: the other engine's port, its two storages, no hints.
+    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "mySql" } });
+    expect(dbPort().value).toBe("3306");
+    expect(field(strings.form.user)).not.toHaveAttribute("placeholder");
+    expect([...(screen.getByLabelText(strings.form.passwordMode) as HTMLSelectElement).options].map((o) => o.value)).toEqual([
+      "keyring",
+      "ask",
+    ]);
+  });
+
+  test("default_port_follows_tls_until_edited (in the form)", () => {
+    chForm();
+    const port = () => dbPort().value;
+    expect([sslMode(), port()]).toEqual(["disable", "8123"]);
+    fireEvent.change(screen.getByLabelText("SSL mode"), { target: { value: "verifyFull" } });
+    expect(port()).toBe("8443");
+    fireEvent.change(screen.getByLabelText("SSL mode"), { target: { value: "disable" } });
+    expect(port()).toBe("8123");
+    cleanup();
+    chForm();
+    // The default following the host and the tunnel moves it too.
+    fireEvent.change(field("Host"), { target: { value: "ch.example.com" } });
+    expect([sslMode(), port()]).toEqual(["verifyFull", "8443"]);
+    fireEvent.click(screen.getByLabelText(strings.ssh.enable));
+    expect([sslMode(), port()]).toEqual(["disable", "8123"]);
+    fireEvent.click(screen.getByLabelText(strings.ssh.enable));
+    expect([sslMode(), port()]).toEqual(["verifyFull", "8443"]);
+    // A typed port is the user's: TLS changes never move it, and it never moves TLS.
+    fireEvent.change(dbPort(), { target: { value: "18443" } });
+    expect(sslMode()).toBe("verifyFull");
+    fireEvent.change(screen.getByLabelText("SSL mode"), { target: { value: "disable" } });
+    expect(port()).toBe("18443");
+    fireEvent.change(field("Host"), { target: { value: "localhost" } });
+    fireEvent.change(screen.getByLabelText("SSL mode"), { target: { value: "require" } });
+    expect(port()).toBe("18443");
+  });
+
+  test("native_port_warns: 9000 and 9440 are said under Port, without holding Save", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
+    chForm();
+    expect(screen.queryByText(strings.clickHouseForm.nativePort)).toBeNull();
+    for (const p of ["9000", "9440"]) {
+      fireEvent.change(dbPort(), { target: { value: p } });
+      const note = screen.getByText(strings.clickHouseForm.nativePort);
+      expect(note).toHaveAttribute("role", "note");
+      expect(dbPort()).toHaveAttribute("aria-describedby", note.id);
+    }
+    await user.type(field(strings.form.name), "native");
+    await user.click(screen.getByRole("button", { name: strings.form.save }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(lastSaved()[0]).toMatchObject({ kind: "clickHouse", port: 9440 });
+    fireEvent.change(dbPort(), { target: { value: "8123" } });
+    expect(screen.queryByText(strings.clickHouseForm.nativePort)).toBeNull();
+    expect(dbPort()).not.toHaveAttribute("aria-describedby");
+    // Another engine on 9000 is not ClickHouse's to warn about.
+    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "postgres" } });
+    fireEvent.change(dbPort(), { target: { value: "9000" } });
+    expect(screen.queryByText(strings.clickHouseForm.nativePort)).toBeNull();
+  });
+
+  test("tls_risk_warning_for_remote_http: HTTP to a remote host warns that the password travels in clear", () => {
+    chForm();
+    fireEvent.change(field("Host"), { target: { value: "ch.example.com" } });
+    expect(sslNote()).toBeNull();
+    fireEvent.change(screen.getByLabelText("SSL mode"), { target: { value: "disable" } });
+    const note = sslNote();
+    expect(note).toHaveAttribute("role", "note");
+    expect(note?.textContent).toBe(`${strings.ssl.cleartextWarning} ${strings.clickHouseForm.passwordInClear}`);
+    // Through SSH the tunnel encrypts the way: no warning.
+    fireEvent.click(screen.getByLabelText(strings.ssh.enable));
+    expect(sslNote()).toBeNull();
+    fireEvent.click(screen.getByLabelText(strings.ssh.enable));
+    // A local host: none either; require on a remote host: the unverified one.
+    fireEvent.change(screen.getByLabelText("SSL mode"), { target: { value: "require" } });
+    expect(screen.getByText(strings.ssl.unverifiedWarning)).toBeInTheDocument();
+    fireEvent.change(field("Host"), { target: { value: "localhost" } });
+    expect(screen.queryByText(strings.ssl.unverifiedWarning)).toBeNull();
+    // The other engines' clear-text warning is unchanged.
+    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "postgres" } });
+    fireEvent.change(field("Host"), { target: { value: "db.example.com" } });
+    fireEvent.change(screen.getByLabelText("SSL mode"), { target: { value: "prefer" } });
+    expect(sslNote()?.textContent).toBe(strings.ssl.cleartextWarning);
+  });
+
+  test("prefer_becomes_disable: a stored prefer loads as disable, warned about on a remote host; its port is kept", () => {
+    const onDirtyChange = vi.fn();
+    render(
+      <ConnectionForm
+        connection={{ ...savedCh, ssl: { ...savedCh.ssl, mode: "prefer" } }}
+        clickhouse
+        onDirtyChange={onDirtyChange}
+        onConnect={vi.fn()}
+      />,
+    );
+    expect(sslMode()).toBe("disable");
+    expect(sslModes()).not.toContain("prefer");
+    expect(dbPort().value).toBe("8443");
+    expect(sslNote()?.textContent).toContain(strings.clickHouseForm.passwordInClear);
+    // It is the form's choice now: another edit does not move it, nor dirties the TLS line.
+    fireEvent.change(field(strings.form.name), { target: { value: "Events 2" } });
+    expect(sslMode()).toBe("disable");
+    expect(dbPort().value).toBe("8443");
+    cleanup();
+    // A local one: disable, nothing to warn about.
+    render(<ConnectionForm connection={{ ...savedCh, host: "localhost", ssl: { ...savedCh.ssl, mode: "prefer" } }} clickhouse onConnect={vi.fn()} />);
+    expect(sslMode()).toBe("disable");
+    expect(sslNote()).toBeNull();
+  });
+
+  test("a prefer carried over from another driver is the ClickHouse default for the host, never plain HTTP (review of #558)", () => {
+    const pg: ConnectionConfig = { ...saved, host: "ch.example.com", ssl: { mode: "prefer", caFile: null, certFile: null, keyFile: null } };
+    render(<ConnectionForm connection={pg} clickhouse onConnect={vi.fn()} />);
+    expect(sslMode()).toBe("prefer");
+    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "clickHouse" } });
+    expect([sslMode(), dbPort().value]).toEqual(["verifyFull", "8443"]);
+    expect(sslNote()).toBeNull();
+    // The choice outlives the switch: back on PostgreSQL it is prefer again.
+    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "postgres" } });
+    expect(sslMode()).toBe("prefer");
+  });
+
+  test("through SSH: the shared tunnel lines, disable by default, verify-full still offered and the host kept", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
+    chForm();
+    fireEvent.change(field("Host"), { target: { value: "ch.internal" } });
+    fireEvent.click(screen.getByLabelText(strings.ssh.enable));
+    expect(sslMode()).toBe("disable");
+    const verifyFull = [...(screen.getByLabelText("SSL mode") as HTMLSelectElement).options].find((o) => o.value === "verifyFull");
+    expect(verifyFull?.disabled).toBe(false);
+    fireEvent.change(screen.getByLabelText("SSL mode"), { target: { value: "verifyFull" } });
+    expect(dbPort().value).toBe("8443");
+    fireEvent.change(screen.getByLabelText(strings.ssh.host), { target: { value: "bastion.example.com" } });
+    await user.type(field(strings.form.name), "tunnelled");
+    await user.click(screen.getByRole("button", { name: strings.form.save }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(lastSaved()[0]).toMatchObject({
+      kind: "clickHouse",
+      host: "ch.internal",
+      port: 8443,
+      ssl: { mode: "verifyFull" },
+      ssh: { host: "bastion.example.com" },
+    });
+  });
+
+  test("the password is a SecretInput, sent once to the keyring call; Ask and No password send none", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
+    chForm();
+    await user.type(field(strings.form.name), "ch");
+    const password = field(strings.form.password);
+    expect(password).toHaveAttribute("data-secret");
+    await user.type(password, SECRET);
+    expect(password.hasAttribute("value")).toBe(false);
+    expect(document.body.innerHTML).not.toContain(SECRET);
+    await user.click(screen.getByRole("button", { name: strings.form.save }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(lastSaved()[0]).toMatchObject({ kind: "clickHouse", user: "", passwordMode: "keyring", database: null });
+    expect(JSON.stringify(lastSaved()[0])).not.toContain(SECRET);
+    expect(lastSaved()[1]).toBe(SECRET);
+    await waitFor(() => expect(password.value).toBe(""));
+    for (const mode of ["ask", "none"] as const) {
+      fireEvent.change(screen.getByLabelText(strings.form.passwordMode), { target: { value: mode } });
+      expect(document.querySelector("#cf-password")).toBeNull();
+      await user.click(screen.getByRole("button", { name: strings.form.save }));
+      await waitFor(() => expect(lastSaved()[0].passwordMode).toBe(mode));
+      expect(lastSaved()[1]).toBeNull();
+    }
+  });
+
+  test("a failed Test shows the backend's message and nothing of the typed password", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionTest).mockRejectedValue({ kind: "auth", message: "Authentication failed" });
+    chForm();
+    await user.type(field(strings.form.password), SECRET);
+    await user.click(screen.getByRole("button", { name: strings.form.test }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Authentication failed");
+    expect(document.body.textContent).not.toContain(SECRET);
+    expect(document.body.innerHTML).not.toContain(SECRET);
+    expect(vi.mocked(ipc.connectionTest).mock.calls[0][1]).toBe(SECRET);
+    expect(JSON.stringify(vi.mocked(ipc.connectionTest).mock.calls[0][0])).not.toContain(SECRET);
+  });
+
+  test("Import from URL… with the flag: the fields to save shown, the password masked in its field only", async () => {
+    const user = userEvent.setup();
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
+    render(<ConnectionForm connection={null} clickhouse onConnect={vi.fn()} />);
+    await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
+    const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
+    await user.click(within(dialog).getByLabelText(strings.url.label));
+    await user.paste(`clickhouse://analyst:${SECRET}@ch.example.com/events?readonly=0&max_threads=64`);
+    // The dialog names what it drops (no value), says the password will be pre-filled, shows none of it.
+    expect(within(dialog).getByText(strings.url.unknownParam("readonly"))).toBeInTheDocument();
+    expect(within(dialog).getByText(strings.url.unknownParam("max_threads"))).toBeInTheDocument();
+    expect(within(dialog).getByText(strings.url.passwordNote)).toBeInTheDocument();
+    expect(document.body.innerHTML).not.toContain(SECRET);
+    await user.click(within(dialog).getByRole("button", { name: strings.url.open }));
+    expect(screen.getByLabelText(strings.form.driver)).toHaveValue("clickHouse");
+    expect(field("Host")).toHaveValue("ch.example.com");
+    expect(dbPort().value).toBe("8443");
+    expect(field(strings.form.user)).toHaveValue("analyst");
+    expect(field(strings.form.database)).toHaveValue("events");
+    expect(sslMode()).toBe("verifyFull");
+    expect(field(strings.form.name)).toHaveValue("events");
+    const password = field(strings.form.password);
+    expect(password.value).toBe(SECRET);
+    expect(password.hasAttribute("value")).toBe(false);
+    expect(document.body.innerHTML).not.toContain(SECRET);
+    const others = [...document.querySelectorAll("input, select, textarea")].filter((el) => el !== password);
+    for (const el of others) expect((el as HTMLInputElement).value).not.toContain(SECRET);
+    expect(ipc.connectionSave).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: strings.form.save }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    const [config, sent] = lastSaved();
+    expect(JSON.stringify(config)).not.toMatch(new RegExp(`${SECRET}|readonly|max_threads`));
+    expect(sent).toBe(SECRET);
+  });
+
+  test("a ClickHouse URL pasted in Host is an import; one typed there holds Save, Test, Connect and Copy URL", async () => {
+    const user = userEvent.setup();
+    render(<ConnectionForm connection={savedCh} clickhouse onConnect={vi.fn()} />);
+    // Pasted (on any driver): taken as an import, never inserted.
+    expect(paste(field("Host"), `clickhouse://reader:${SECRET}@ch2.example.com:8123/logs?sslmode=disable`)).toBe(false);
+    expect(field("Host")).toHaveValue("ch2.example.com");
+    expect(dbPort().value).toBe("8123");
+    expect(sslMode()).toBe("disable");
+    expect(field(strings.form.password).value).toBe(SECRET);
+    // The clear-text warning is under the SSL line; the paste's notice does not repeat it.
+    expect(sslNote()).not.toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(document.body.innerHTML).not.toContain(SECRET);
+    // Typed (not pasted): not a host. Held, with the fixed text under Host.
+    fireEvent.change(field("Host"), { target: { value: `reader:${SECRET}@ch2.example.com` } });
+    expect(screen.getByRole("alert")).toHaveTextContent(strings.form.hostOnly);
+    expect(field("Host")).toHaveAttribute("aria-invalid", "true");
+    for (const name of [strings.form.test, strings.form.save, strings.form.connect, strings.form.copyUrl]) {
+      await user.click(screen.getByRole("button", { name }));
+      expect(field("Host")).toHaveFocus();
+    }
+    expect(anyCall()).toBe(0);
+    expect(document.body.innerHTML).not.toContain(SECRET);
+  });
+
+  test("copy_url_has_no_password: Copy URL writes clickhouse:// without the typed password", async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    try {
+      render(<ConnectionForm connection={savedCh} clickhouse onConnect={vi.fn()} />);
+      await user.type(field(strings.form.password), SECRET);
+      await user.click(screen.getByRole("button", { name: strings.form.copyUrl }));
+      expect(writeText).toHaveBeenCalledWith("clickhouse://analyst@ch.example.com:8443/events?sslmode=verify-full");
+    } finally {
+      if (original) Object.defineProperty(navigator, "clipboard", original);
+      else delete (navigator as unknown as Record<string, unknown>).clipboard;
+    }
+  });
+});
+
+describe("a URL's password never reaches what is saved, whatever the engine (#483)", () => {
+  const PW = "fixture@pass/x";
+  const ENC = encodeURIComponent(PW);
+  const urls: [string, string][] = [
+    ["postgres", `postgresql://app:${ENC}@db.example.com:5433/shop`],
+    ["mySql", `mysql://app:${ENC}@db.example.com/shop`],
+    ["mariaDb", `mariadb://app:${ENC}@db.example.com/shop`],
+    ["sqlServer", `sqlserver://app:${ENC}@db.example.com,1444/shop`],
+    ["clickHouse", `clickhouse://app:${ENC}@db.example.com/shop`],
+    ["mongoDb", `mongodb+srv://app:${ENC}@db.example.com/shop`],
+    ["redis", `rediss://app:${ENC}@db.example.com/2`],
+  ];
+  const leaks = (text: string) => text.includes(PW) || text.includes(ENC) || text.includes("fixture");
+  const field = (label: string) => screen.getByLabelText(label) as HTMLInputElement;
+
+  test.each(urls)("%s: pasted in Host, then saved: the password goes apart, once", async (kind, url) => {
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
+    const { container } = render(<ConnectionForm connection={null} sqlserver mongodb redis clickhouse onConnect={vi.fn()} />);
+    fireEvent.paste(field("Host"), { clipboardData: { getData: (t: string) => (t === "text" ? url : "") } });
+    expect(screen.getByLabelText(strings.form.driver)).toHaveValue(kind);
+    expect(field("Host")).toHaveValue("db.example.com");
+    expect(field(strings.form.password).value).toBe(PW);
+    expect(screen.queryByRole("alert")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: strings.form.save }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    const [config, password] = lastSaved();
+    expect(password).toBe(PW);
+    expect(leaks(JSON.stringify(config)), JSON.stringify(config)).toBe(false);
+    expect(leaks(JSON.stringify(useConnections.getState().items))).toBe(false);
+    expect(leaks(container.innerHTML)).toBe(false);
+    expect(leaks(JSON.stringify({ ...localStorage }))).toBe(false);
+  });
+
+  test.each(urls)("%s: Import from URL… keeps no copy of the pasted text", async (_kind, url) => {
+    render(<ConnectionForm connection={null} sqlserver mongodb redis clickhouse onConnect={vi.fn()} />);
+    await importUrl(url);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(field(strings.form.password).value).toBe(PW);
+    // Opened again, the dialog starts empty: the URL lived only in the closed one.
+    await userEvent.click(screen.getByRole("button", { name: strings.form.importUrl }));
+    const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
+    expect((within(dialog).getByLabelText(strings.url.label) as HTMLInputElement).value).toBe("");
+    expect(leaks(JSON.stringify({ ...localStorage }))).toBe(false);
+  });
+
+  test.each([
+    ["postgres", "postgres://app:fixture-pass@db.example.com/shop"],
+    ["mySql", "app:fixture-pass@db.example.com"],
+    ["mariaDb", "db.example.com;password=fixture-pass"],
+    ["mongoDb", "mongodb://app:fixture-pass@db.example.com"],
+  ] as const)("%s: a URL typed in Host is held, never saved nor tested", async (kind, typed) => {
+    const user = userEvent.setup();
+    render(<ConnectionForm connection={null} mongodb onConnect={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: kind } });
+    await user.type(field(strings.form.name), "typed");
+    await user.clear(field("Host"));
+    await user.type(field("Host"), typed);
+    expect(screen.getByRole("alert").textContent).toBe(strings.form.hostOnly);
+    for (const name of [strings.form.test, strings.form.save, strings.form.connect]) {
+      await user.click(screen.getByRole("button", { name }));
+    }
+    expect(ipc.connectionSave).not.toHaveBeenCalled();
+    expect(ipc.connectionTest).not.toHaveBeenCalled();
+    expect(document.body.innerHTML).not.toContain("fixture-pass");
   });
 });

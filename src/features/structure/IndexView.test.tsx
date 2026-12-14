@@ -90,3 +90,34 @@ test("a load error shows its message; a stale answer never replaces a newer one"
   await act(async () => resolveFirst(info));
   expect(screen.queryByRole("table")).toBeNull();
 });
+
+test("a ClickHouse skip index shows its type as text, cut with a tooltip, never as markup", async () => {
+  const evil = "<img src=x onerror=alert(1)>";
+  vi.mocked(ipc.tableInfo).mockResolvedValue({
+    ...tableInfo(),
+    indexes: [
+      { name: "primary key", columns: ["a"], unique: false, primary: true, definition: "PRIMARY KEY (a)" },
+      {
+        name: "idx_url",
+        columns: ["url"],
+        unique: false,
+        primary: false,
+        definition: "INDEX idx_url url TYPE bloom_filter(0.01) GRANULARITY 4",
+      },
+      {
+        name: "evil",
+        columns: ["x"],
+        unique: false,
+        primary: false,
+        definition: `INDEX evil x TYPE ${evil.replace(/[<>]/g, "")}(1) GRANULARITY 1`,
+      },
+    ],
+  });
+  const { container } = render(<IndexView workspaceId="w1" object={object} />);
+  const table = await screen.findByRole("table", { name: s.indexView.label });
+  const bloom = row(table, "idx_url").getByText("bloom_filter(0.01)");
+  expect(bloom).toHaveAttribute("data-tooltip", "bloom_filter(0.01)");
+  expect(bloom).toHaveAttribute("data-tooltip-overflow");
+  expect(row(table, "primary key").queryByText(/bloom|minmax/)).toBeNull();
+  expect(container.querySelector("img")).toBeNull();
+});
