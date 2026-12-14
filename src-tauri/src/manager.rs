@@ -87,7 +87,7 @@ use crate::ssh::known_hosts::KnownHosts;
 use crate::ssh::target::{home_dir, non_empty, resolve_ssh_target};
 use crate::ssh::tunnel::{self, HostKeyPolicy, SshTunnel};
 use crate::store::{
-    self, ConnectionConfig, ConnectionStore, PasswordMode, SshSettings, same_identity,
+    self, ConnectionConfig, ConnectionStore, PasswordMode, SshSettings, secret_follows,
 };
 use crate::traffic::{RateWindow, Throughput, Traffic};
 use crate::transfer::jobs::Transfers;
@@ -1357,10 +1357,11 @@ impl SessionManager {
     /// Password for connecting with `cfg`: SQLite → always none (the keyring is never
     /// touched); `None` mode → none; `Ask` → the argument or an Auth error (before any
     /// network I/O); `Keyring` → the argument if given, else the stored secret (only for
-    /// saved configs, i.e. non-empty id, still having `cfg`'s identity: see
-    /// [`Self::bound_secret`]; otherwise Auth "password required").
+    /// saved configs, i.e. non-empty id, that it still follows: see
+    /// [`Self::bound_secret`]; otherwise Auth "password required", an unsaved config
+    /// included: a Test asks for the password exactly when a Connect would, #597).
     ///
-    /// Callers holding a frontend-supplied config check `same_identity` first, to fail
+    /// Callers holding a frontend-supplied config check `secret_follows` first, to fail
     /// before any I/O; the keyring read checks it again.
     async fn resolve_password(
         &self,
@@ -1370,18 +1371,20 @@ impl SessionManager {
         if cfg.kind == DriverKind::Sqlite {
             return Ok(None);
         }
+        let required = || AppError::new(ErrorKind::Auth, "password required");
         match cfg.password_mode {
             PasswordMode::None => Ok(None),
-            PasswordMode::Ask => password
-                .map(Some)
-                .ok_or_else(|| AppError::new(ErrorKind::Auth, "password required")),
+            PasswordMode::Ask => password.map(Some).ok_or_else(required),
             PasswordMode::Keyring => {
-                if password.is_some() || cfg.id.is_empty() {
+                if password.is_some() {
                     return Ok(password);
+                }
+                if cfg.id.is_empty() {
+                    return Err(required());
                 }
                 self.bound_secret(cfg, SecretKind::DbPassword)
                     .await?
-                    .ok_or_else(|| AppError::new(ErrorKind::Auth, "password required"))
+                    .ok_or_else(required)
             }
         }
     }
@@ -1405,9 +1408,10 @@ impl SessionManager {
         Ok(self.bound_secret(cfg, kind).await?.flatten())
     }
 
-    /// The keyring secret `kind` of the saved connection `cfg.id`, read only while that
-    /// connection still has `cfg`'s identity (`same_identity`); `None` when it does not
-    /// (edited to another target, or deleted), and then nothing is read. The check and
+    /// The keyring secret `kind` of the saved connection `cfg.id`, read only while it
+    /// follows `cfg` (`secret_follows`: same target, and for the DB password TLS settings
+    /// that accept no server the stored ones refused); `None` when it does not (edited to
+    /// another target, or deleted), and then nothing is read. The check and
     /// the read run in one blocking call right before connecting, under the identity lock
     /// a save or a delete holds: a reconnect checks the identity earlier
     /// ([`Self::unbind_stale_keyring`]), then may wait for the reconnect lock and a tunnel
@@ -1423,7 +1427,7 @@ impl SessionManager {
         blocking(move || {
             let _identity = lock_identity(&identity);
             match store.get(&cfg.id) {
-                Ok(saved) if same_identity(&saved, &cfg) => {}
+                Ok(saved) if secret_follows(&saved, &cfg, kind) => {}
                 Ok(_) => return Ok(None),
                 Err(e) if e.kind == ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(e),
@@ -1516,11 +1520,12 @@ impl SessionManager {
     /// (and closes the tunnel when `cfg` goes through SSH).
     ///
     /// `cfg` comes from the frontend and may differ from what is stored under
-    /// `cfg.id`: keyring secrets (DB password, SSH secret) are only reused when the
-    /// connection identity (`same_identity`: server, account and SSH target) matches
-    /// the stored config, so an edited config can never send a stored secret
-    /// elsewhere. Otherwise the DB password must be given (Auth "password required",
-    /// before any I/O) and the SSH secret is treated as not stored.
+    /// `cfg.id`: keyring secrets (DB password, SSH secret) are only reused when they
+    /// follow the edit (`secret_follows`: same server, account and SSH target, and for
+    /// the DB password TLS settings that accept no server the stored ones refused), so an edited config
+    /// can never send a stored secret elsewhere. Otherwise the DB password must be given
+    /// (Auth "password required", before any I/O) and the SSH secret is treated as not
+    /// stored.
     pub async fn test_connection(
         &self,
         cfg: &ConnectionConfig,
@@ -1547,12 +1552,16 @@ impl SessionManager {
             let store = self.store.clone();
             let id = cfg.id.clone();
             match blocking(move || store.get(&id)).await {
-                Ok(stored) if same_identity(&stored, &cfg) => {}
-                Ok(_) if db_from_keyring => {
-                    return Err(AppError::new(ErrorKind::Auth, "password required"));
+                Ok(stored) => {
+                    let follows = |kind| secret_follows(&stored, &cfg, kind);
+                    if db_from_keyring && !follows(SecretKind::DbPassword) {
+                        return Err(AppError::new(ErrorKind::Auth, "password required"));
+                    }
+                    // Another target: no stored secret may be read for it.
+                    if ssh_from_keyring && !follows(SecretKind::SshPassword) {
+                        cfg.id.clear();
+                    }
                 }
-                // Another target: no stored secret may be read for it.
-                Ok(_) => cfg.id.clear(),
                 // Not saved: there is no stored identity to bind a secret to.
                 Err(e) if e.kind == ErrorKind::NotFound => cfg.id.clear(),
                 Err(e) => return Err(e),
@@ -1911,7 +1920,7 @@ impl SessionManager {
 
     /// Guards the keyring on reconnect paths. A workspace keeps the config it was
     /// opened with, but the keyring follows the saved connection: once that was edited
-    /// to another identity (`same_identity`) or deleted, the stored secrets belong to
+    /// to another target (`secret_follows`) or deleted, the stored secrets belong to
     /// another target and must never be read for this one. Then only the secrets held
     /// by the workspace are used: no DB password held in Keyring mode is Auth "password
     /// required", and the SSH secret is treated as not stored (Auth "ssh password
@@ -1932,13 +1941,16 @@ impl SessionManager {
         }
         let store = self.store.clone();
         let id = cfg.id.clone();
-        match blocking(move || store.get(&id)).await {
-            Ok(stored) if same_identity(&stored, cfg) => return Ok(()),
-            Ok(_) => {}
-            Err(e) if e.kind == ErrorKind::NotFound => {}
+        let follows = match blocking(move || store.get(&id)).await {
+            Ok(stored) => [SecretKind::DbPassword, SecretKind::SshPassword]
+                .map(|kind| secret_follows(&stored, cfg, kind)),
+            Err(e) if e.kind == ErrorKind::NotFound => [false, false],
             Err(e) => return Err(e),
+        };
+        if (!db_from_keyring || follows[0]) && (!ssh_from_keyring || follows[1]) {
+            return Ok(());
         }
-        if db_from_keyring {
+        if db_from_keyring && !follows[0] {
             return Err(AppError::new(ErrorKind::Auth, "password required"));
         }
         // No id: resolve_password / resolve_ssh_secret never read the keyring.
@@ -6619,9 +6631,13 @@ mod tests {
             r(k.clone(), Some("arg")).await.unwrap().as_deref(),
             Some("arg")
         );
+        // An unsaved config owns no stored password: it is required, as on Connect (#597).
         let mut unsaved = k.clone();
         unsaved.id = String::new();
-        assert_eq!(r(unsaved, None).await.unwrap(), None);
+        assert_eq!(
+            r(unsaved, None).await.unwrap_err().message,
+            "password required"
+        );
         // An id the store does not know (deleted connection) owns no stored password.
         let mut gone = k.clone();
         gone.id = "c-deleted".into();
@@ -9145,6 +9161,55 @@ mod tests {
             (ErrorKind::Auth, "password required")
         );
         assert_eq!(secrets.gets.load(Ordering::SeqCst), 0, "keyring never read");
+    }
+
+    /// #597: the stored password follows a stronger TLS mode, never a weaker one; an
+    /// unsaved Keyring config with nothing typed needs the password, as a Connect would (a
+    /// Test never runs with no password in its place).
+    #[tokio::test]
+    async fn password_resolution_follows_tls_by_rule() {
+        use crate::driver::tls::SslMode;
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(&dir, Arc::new(MemorySecretStore::new()));
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::Keyring);
+        c.host = "db.example.com".into();
+        c.ssl.mode = SslMode::Require;
+        let saved = mgr.save_connection(c, Some("pw".into()), None).await.unwrap();
+        let with = |mode| ConnectionConfig {
+            ssl: crate::driver::tls::SslConfig { mode, ..saved.ssl.clone() },
+            ..saved.clone()
+        };
+        let required = |r: AppResult<Option<String>>| {
+            let e = r.unwrap_err();
+            assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Auth, "password required"));
+        };
+        for (mode, stored) in [
+            (SslMode::Require, true),
+            (SslMode::VerifyCa, true),
+            (SslMode::VerifyFull, true),
+            (SslMode::Prefer, false),
+            (SslMode::Disable, false),
+        ] {
+            let r = mgr.resolve_password(&with(mode), None).await;
+            if stored {
+                assert_eq!(r.unwrap().as_deref(), Some("pw"), "{mode:?}");
+            } else {
+                required(r);
+            }
+        }
+        let mut unsaved = saved.clone();
+        unsaved.id.clear();
+        required(mgr.resolve_password(&unsaved, None).await);
+        assert_eq!(
+            mgr.resolve_password(&unsaved, Some(String::new())).await.unwrap(),
+            Some(String::new()),
+            "an empty password answered in the prompt is used as given"
+        );
+        let err = mgr
+            .test_connection(&unsaved, None, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!((err.kind, err.message.as_str()), (ErrorKind::Auth, "password required"));
     }
 
     fn counting_secrets() -> Arc<CountingSecrets> {
