@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
+import { tipIfCut } from "../../lib/tooltip";
 import type { TableInfo } from "../../lib/types";
 import { col, tableInfo } from "../../test/tableInfo";
 import { IndexView, formatColumnList, parseColumnList, sameName } from "./IndexView";
@@ -463,7 +464,11 @@ function Reference({ info }: { info: TableInfo }) {
                 </td>
                 <td className="border-b border-border px-2 py-1 align-top">{i.columns.join(", ")}</td>
                 <td className="border-b border-border px-2 py-1 align-top">{i.unique ? s.yes : s.no}</td>
-                <td className="border-b border-border px-2 py-1 align-top font-mono">{indexDetails(i.definition).type}</td>
+                <td className="border-b border-border px-2 py-1 align-top font-mono">
+                  <span className="block max-w-[28ch] truncate" {...tipIfCut(indexDetails(i.definition).type)}>
+                    {indexDetails(i.definition).type}
+                  </span>
+                </td>
                 <td className="border-b border-border px-2 py-1 align-top font-mono">{indexDetails(i.definition).condition}</td>
               </tr>
             ))}
@@ -491,4 +496,35 @@ test.each(["postgres", "mySql", "sqlite"] as const)("capability off: the %s Inde
   const b = render(<Reference info={odd} />);
   expect(actual).toBe(b.container.innerHTML);
   expect(actual).toContain("\\d+");
+});
+
+test("a ClickHouse skip index shows its type as text, cut with a tooltip, never as markup", async () => {
+  const evil = "<img src=x onerror=alert(1)>";
+  vi.mocked(ipc.tableInfo).mockResolvedValue({
+    ...tableInfo(),
+    indexes: [
+      { name: "primary key", columns: ["a"], unique: false, primary: true, definition: "PRIMARY KEY (a)" },
+      {
+        name: "idx_url",
+        columns: ["url"],
+        unique: false,
+        primary: false,
+        definition: "INDEX idx_url url TYPE bloom_filter(0.01) GRANULARITY 4",
+      },
+      {
+        name: "evil",
+        columns: ["x"],
+        unique: false,
+        primary: false,
+        definition: `INDEX evil x TYPE ${evil.replace(/[<>]/g, "")}(1) GRANULARITY 1`,
+      },
+    ],
+  });
+  const { container } = render(<IndexView workspaceId="w1" object={object} />);
+  const table = await screen.findByRole("table", { name: s.indexView.label });
+  const bloom = row(table, "idx_url").getByText("bloom_filter(0.01)");
+  expect(bloom).toHaveAttribute("data-tooltip", "bloom_filter(0.01)");
+  expect(bloom).toHaveAttribute("data-tooltip-overflow");
+  expect(row(table, "primary key").queryByText(/bloom|minmax/)).toBeNull();
+  expect(container.querySelector("img")).toBeNull();
 });

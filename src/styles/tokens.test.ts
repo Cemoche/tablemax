@@ -569,7 +569,10 @@ function simulate(hex: string, kind: string): Rgb {
  * placeholders and FK indicator on an inserted row (--cell-text) or a deleted row
  * (--deleted-text, struck through), the text that reads best on an edited cell (--cell-text
  * or white, gridTheme.ts), and --text in the pending changes panel's badges and the row
- * detail panel's edited field.
+ * detail panel's edited field. The editable Structure view (Task 14 of structure editing,
+ * `tableStyles.tsx` pendingEdit / pendingInsert / pendingDelete) draws --text on the three
+ * fills (values, the New / Changed words, the problems told in place, its icons) and
+ * --deleted-text on a dropped column's line, the pending table name's --text on --modified.
  */
 const CHANGE_FILL_TEXTS: Record<string, string[]> = {
   "--inserted": ["--cell-text", "--text"],

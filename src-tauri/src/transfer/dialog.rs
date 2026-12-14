@@ -50,12 +50,24 @@ pub fn open_filters() -> &'static [DialogFilter] {
     &[("CSV files", &["csv", "tsv", "txt"]), ("All files", &["*"])]
 }
 
+/// Names Windows keeps for devices, whatever their extension (`CON.csv` is the console).
+const WINDOWS_DEVICES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
 /// The file name the save dialog proposes for `stem` (a table name, …): characters that
 /// are not allowed in a file name on some system (`/ \ : * ? " < > |`, controls) and a
-/// leading dot (a hidden file) become `_`, at most [`MAX_NAME_CHARS`] characters, then the
-/// extension of `kind`. An empty stem gives `export`.
+/// leading dot (a hidden file) become `_`; format characters (bidirectional overrides such
+/// as U+202E, which would show the name in another order, zero-width characters) are left
+/// out; a name Windows keeps for a device (`CON`, `NUL`, `COM1`…, `LPT9`, also before a
+/// dot) gets a leading `_`. At most [`MAX_NAME_CHARS`] characters, then the extension of
+/// `kind`. An empty stem gives `export`.
 pub fn suggested_name(stem: &str, kind: SaveKind) -> String {
     let mut name: String = stem
+        .chars()
+        .filter(|&c| c.is_control() || !crate::driver::ddl::fragment::is_control_or_format(c))
+        .collect::<String>()
         .trim()
         .chars()
         .take(MAX_NAME_CHARS)
@@ -72,6 +84,10 @@ pub fn suggested_name(stem: &str, kind: SaveKind) -> String {
     }
     if name.is_empty() {
         name.push_str("export");
+    }
+    let device = name.split('.').next().unwrap_or("").trim_end();
+    if WINDOWS_DEVICES.iter().any(|d| d.eq_ignore_ascii_case(device)) {
+        name.insert(0, '_');
     }
     format!("{name}.{}", kind.extension())
 }
@@ -138,6 +154,26 @@ mod tests {
         assert_eq!(suggested_name("", SaveKind::Csv), "export.csv");
         assert_eq!(suggested_name("  ", SaveKind::Csv), "export.csv");
         assert_eq!(suggested_name("Café été", SaveKind::Csv), "Café été.csv");
+        // Format characters are left out: the name shows in the order it is written.
+        assert_eq!(
+            suggested_name("invoice\u{202E}vsc.exe", SaveKind::Csv),
+            "invoicevsc.exe.csv"
+        );
+        assert_eq!(suggested_name("a\u{200B}b\u{FEFF}\u{2066}c", SaveKind::Json), "abc.json");
+        assert_eq!(suggested_name("\u{202E}", SaveKind::Csv), "export.csv");
+        // Windows device names, with or without an extension, in any case.
+        for device in ["CON", "con", "Nul", "PRN", "AUX", "COM1", "com9", "LPT1", "lpt9"] {
+            assert_eq!(
+                suggested_name(device, SaveKind::Csv),
+                format!("_{device}.csv")
+            );
+            assert_eq!(
+                suggested_name(&format!("{device}.backup"), SaveKind::Sql),
+                format!("_{device}.backup.sql")
+            );
+        }
+        assert_eq!(suggested_name("CONSOLE", SaveKind::Csv), "CONSOLE.csv");
+        assert_eq!(suggested_name("COM10", SaveKind::Csv), "COM10.csv");
         let long = "é".repeat(200);
         let name = suggested_name(&long, SaveKind::Json);
         assert_eq!(name, format!("{}.json", "é".repeat(MAX_NAME_CHARS)));

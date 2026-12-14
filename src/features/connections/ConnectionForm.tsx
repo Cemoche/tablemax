@@ -1,5 +1,5 @@
 import { ArrowLeft, Link, Trash2 } from "lucide-react";
-import { useEffect, useId, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
 import { importConnectionUrl, looksLikeUrl, toConnectionUrl } from "../../lib/connectionUrl";
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
@@ -21,24 +21,30 @@ import { ConfirmDialog } from "../workspace/ConfirmDialog";
 import { ConnectPrompt } from "./ConnectPrompt";
 import {
   blankConnection,
+  connectionKey,
   driverPatch,
+  editDraft,
   forBackend,
   hostProblem as hostProblemOf,
+  isNativeClickHousePort,
   normalize,
   errorText,
   rebaseDraft,
   redisProblem,
+  sameAccount,
   sameDraft,
   sslChoiceOf,
   tidyHost,
+  tlsWeaker,
   urlPasswordMovesStorage,
-  withSslChoice,
+  withClickHousePort,
   withUrlImport,
 } from "./connectionDraft";
 import { DriverTile } from "./DriverTile";
 import { MongoHostsRow, MongoSection, MongoSshNote, MongoUriRow, mongoSshBlocked, useMongoUri } from "./MongoSection";
 import {
   buttonClass,
+  fieldBaseClass,
   fieldClass,
   formClass,
   iconButtonBaseClass,
@@ -54,7 +60,7 @@ import { SecretInput } from "./SecretInput";
 import { SshSection } from "./SshSection";
 import { SslSection } from "./SslSection";
 import { UrlImportDialog } from "./UrlImportDialog";
-import { flowTarget, useConnectFlow } from "./useConnectFlow";
+import { flowTarget, lowersSsl, useConnectFlow, type FlowSecrets, type SecretPromptKind } from "./useConnectFlow";
 
 interface Props {
   /** null = new connection. */
@@ -64,8 +70,18 @@ interface Props {
    * over a blank form: nothing is stored before Save or Connect. Ignored with `connection`.
    */
   draft?: ConnectionConfig;
-  /** Called with the saved config and the typed DB / SSH secrets (null when untouched). */
-  onConnect: (cfg: ConnectionConfig, password: string | null, sshSecret: string | null) => void;
+  /**
+   * Called with the saved config and the DB / SSH secrets typed in the form or answered in
+   * the Save's prompt (null when none). The form stays busy until the promise it returns
+   * settles (the workspace opened, or the attempt reported).
+   */
+  onConnect: (cfg: ConnectionConfig, password: string | null, sshSecret: string | null) => void | Promise<void>;
+  /**
+   * The form's connection settings or typed secrets changed, or a Test / Save / Connect
+   * started: a message about an earlier attempt that the form does not own (the app's
+   * connect error above it) is stale (#597).
+   */
+  onStale?: () => void;
   onSaved?: (cfg: ConnectionConfig) => void;
   onDeleted?: (id: string) => void;
   /** The header's back button, and Escape: the connection list. */
@@ -87,23 +103,61 @@ interface Props {
   mongodb?: boolean;
   /** Redis is offered for a new connection (experimental: `TABLEMAX_EXPERIMENTAL=redis`, #297). */
   redis?: boolean;
+  /**
+   * ClickHouse is offered for a new connection (experimental: `TABLEMAX_EXPERIMENTAL=clickhouse`,
+   * plan ClickHouse step 1 Task 12). Off (also while the app has not read its flags yet), a
+   * saved ClickHouse connection shows why it cannot be tested, saved or opened.
+   */
+  clickhouse?: boolean;
+  /**
+   * Counts the requests to focus the CA… button ("Provide the CA certificate" after a refused
+   * certificate on Connect, #588): each new value focuses it.
+   */
+  caFocusRequest?: number;
 }
 
-type Notice = { tone: "ok" | "warn" | "error"; text: string } | null;
+/**
+ * The form's one message line (#597). `key`: what it is about, a `connectionKey` (a Test,
+ * Save or Connect result, a URL import's note), or `nameKey` of the name it was said for;
+ * "" for a note set together with a draft change, which takes the key of the draft it
+ * produced. It goes as soon as the form no longer has that key.
+ */
+type Notice = { tone: "ok" | "warn" | "error"; text: string; key: string } | null;
+const nameKey = (name: string) => `name:${name}`;
+/** The draft's fields that never reach the server (`connectionKey` leaves them out). */
+const LOCAL_FIELDS = new Set<string>(["id", "name", "color", "envTag", "group", "safeMode"]);
+/** A Test or a Save, run through the form's prompt flow (#597): the same secrets rule. */
+type FormJob = { action: "test" | "save"; config: ConnectionConfig };
+/** Under a secret prompt of a saved connection whose settings changed: why it asks again. */
+const CHANGE_NOTES: Record<SecretPromptKind, string> = {
+  password: strings.form.passwordRequired,
+  sshPassword: strings.form.sshPasswordRequired,
+  sshPassphrase: strings.form.sshPassphraseRequired,
+};
 /** One text colour per tone (a literal each: Tailwind reads the class names). */
 const NOTICE_TONE = { ok: "text-success", warn: "text-warning", error: "text-danger-text" } as const;
 
 /**
- * The engines the form offers; MongoDB (#70) and Redis (#297) too, each while its
- * experimental flag is on.
+ * The engines the form offers; SQL Server (#327), ClickHouse, MongoDB (#70) and Redis (#297)
+ * too, each while its experimental flag is on.
  */
 const DRIVERS: DriverKind[] = ["postgres", "mySql", "mariaDb", "sqlite"];
 const TAGS = ["local", "dev", "staging", "prod"] as const;
-/** Password storages: a Redis server often has no password, so "none" is one of its. */
+/**
+ * Password storages: a Redis server often has no password, and so does ClickHouse's
+ * `default` user, so "none" is one of theirs.
+ */
 const PASSWORD_MODES: PasswordMode[] = ["keyring", "ask"];
-const REDIS_PASSWORD_MODES: PasswordMode[] = ["keyring", "ask", "none"];
-/** What the SSL mode line says itself, under its field: not repeated after a pasted URL. */
-const SSL_LINE_WARNINGS: string[] = [strings.ssl.cleartextWarning, strings.ssl.unverifiedWarning];
+const NO_PASSWORD_MODES: PasswordMode[] = ["keyring", "ask", "none"];
+/**
+ * What the SSL mode line says itself, in or under its field: not repeated after a pasted URL
+ * (the verify-full a URL without sslmode gets is the mode on show, #588).
+ */
+const SSL_LINE_WARNINGS: string[] = [
+  strings.ssl.cleartextWarning,
+  strings.ssl.unverifiedWarning,
+  strings.url.sslModeDefault(strings.ssl.modes.verifyFull),
+];
 
 /** A text field with a suggestion list (`list` naming a datalist with options): Group, SSH host. */
 function suggests(el: EventTarget | null): el is HTMLInputElement {
@@ -129,10 +183,13 @@ export function ConnectionForm({
   onDeleted,
   onClose,
   onDirtyChange,
+  onStale,
   active = true,
   sqlserver = false,
   mongodb = false,
   redis = false,
+  clickhouse = false,
+  caFocusRequest,
 }: Props) {
   /** What the form starts from: the connection, else the draft, else a blank one. */
   const initial = () => normalize(connection ?? draft ?? blankConnection());
@@ -154,6 +211,8 @@ export function ConnectionForm({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const firstField = useRef<HTMLElement>(null);
   const hostField = useRef<HTMLInputElement>(null);
+  /** The SSL line's CA… button: "Provide the CA certificate" focuses it (#588). */
+  const caButton = useRef<HTMLButtonElement>(null);
   const deleteButton = useRef<HTMLButtonElement>(null);
   const [busy, setBusy] = useState<"test" | "save" | "connect" | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
@@ -234,21 +293,39 @@ export function ConnectionForm({
   dirtyChange.current = onDirtyChange;
   useEffect(() => dirtyChange.current?.(dirty), [dirty]);
 
-  const patch = (p: Partial<ConnectionConfig>) => setCfg((c) => withSslChoice({ ...c, ...p }, sslChoice));
+  /** What a Test, Save or Connect of the draft is about (#597): its messages go when it changes. */
+  const key = connectionKey(cfg);
+  const staleRef = useRef(onStale);
+  staleRef.current = onStale;
+  /** A note set with a draft change takes the key of the draft it produced (`Notice`). */
+  const adopt = useRef(false);
+  const noteWithDraft = (tone: "ok" | "warn" | "error", text: string) => {
+    adopt.current = true;
+    setNotice({ tone, text, key: "" });
+  };
+
+  // A ClickHouse port follows the TLS mode while it is that mode's default (editDraft).
+  const patch = (p: Partial<ConnectionConfig>) => {
+    setCfg((c) => editDraft(c, p, sslChoice));
+    // Name, colour, tag, group and safe mode stay in the app: no attempt is about them.
+    if (Object.keys(p).some((k) => !LOCAL_FIELDS.has(k))) staleRef.current?.();
+  };
   const setSsl = (ssl: SslConfig) => {
     if (ssl.mode !== cfg.ssl.mode) setSslChoice(ssl.mode);
-    setCfg((c) => ({ ...c, ssl }));
+    setCfg((c) => withClickHousePort(c, { ...c, ssl }));
+    staleRef.current?.();
   };
   const isSqlServer = cfg.kind === "sqlServer";
   const isSqlite = cfg.kind === "sqlite";
   const isMongo = cfg.kind === "mongoDb";
   const isRedis = cfg.kind === "redis";
-  // A saved MongoDB or Redis connection keeps its driver in the list without the flag.
-  const drivers: DriverKind[] = [
-    ...DRIVERS,
-    ...(mongodb || isMongo ? (["mongoDb"] as const) : []),
-    ...(redis || isRedis ? (["redis"] as const) : []),
-  ];
+  const isClickHouse = cfg.kind === "clickHouse";
+  /**
+   * A ClickHouse connection while its experimental flag is off (or not read yet): said under
+   * the driver, and it holds Test, Save and Connect (the backend would refuse them), so the
+   * connection is never saved as another engine behind the user's back.
+   */
+  const clickHouseOff = isClickHouse && !clickhouse;
   // The URI field states the TLS mode, as a URL import does; a password typed in it is
   // offered for the keyring (spec mongodb §3), so "Ask each time" switches to the keyring.
   const mongoUri = useMongoUri(
@@ -256,36 +333,46 @@ export function ConnectionForm({
     (next, choice) => {
       setCfg(next);
       setSslChoice(choice);
+      staleRef.current?.();
     },
     (pw, append) => {
       setPassword((p) => (append ? p + pw : pw));
+      secretTyped();
       if (cfg.passwordMode === "keyring") return;
       setCfg((c) => ({ ...c, passwordMode: "keyring" }));
-      setNotice({ tone: "ok", text: strings.mongo.passwordToKeyring });
+      noteWithDraft("ok", strings.mongo.passwordToKeyring);
     },
   );
   /**
-   * What holds Save, Test and Connect: a typed MongoDB URI that cannot be used (refused
-   * options, not valid), a Redis database or key separator the backend would refuse.
+   * What holds Save, Test and Connect: a ClickHouse connection with its flag off, a typed
+   * MongoDB URI that cannot be used (refused options, not valid), a Redis database or key
+   * separator the backend would refuse.
    */
-  const blocked = isMongo ? mongoUri.error : redisProblem(cfg);
+  const blocked = clickHouseOff ? strings.clickHouseForm.flagOff : isMongo ? mongoUri.error : redisProblem(cfg);
   const typed = !isSqlite && cfg.passwordMode === "keyring" && password !== "" ? password : null;
   const ssh = isSqlite ? null : cfg.ssh;
   const typedSsh =
     ssh && ssh.auth !== "agent" && ssh.secretMode === "keyring" && sshSecret !== "" ? sshSecret : null;
   const isExisting = cfg.id !== "";
-  // SQL Server (experimental, #327) comes after the other SQL engines while its flag is on;
-  // a saved SQL Server connection keeps its driver in the list without the flag.
-  const offered: DriverKind[] =
-    sqlserver || isSqlServer
-      ? [...drivers.slice(0, DRIVERS.length), "sqlServer", ...drivers.slice(DRIVERS.length)]
-      : drivers;
+  // The experimental engines, each while its flag is on: SQL Server (#327) and ClickHouse after
+  // the other SQL engines, then MongoDB and Redis. A saved connection of one of them keeps its
+  // driver in the list without the flag; a saved ClickHouse one keeps it even once switched to
+  // another driver, so that the switch can be undone.
+  const offered: DriverKind[] = [
+    ...DRIVERS,
+    ...(sqlserver || isSqlServer ? (["sqlServer"] as const) : []),
+    ...(clickhouse || isClickHouse || baseline.kind === "clickHouse" ? (["clickHouse"] as const) : []),
+    ...(mongodb || isMongo ? (["mongoDb"] as const) : []),
+    ...(redis || isRedis ? (["redis"] as const) : []),
+  ];
   /**
    * A Host that cannot be used (a URL or `user:password@host` typed in it, a SQL Server
    * syntax the driver does not take): said under Host, and it holds Save, Test and Connect,
    * which send the focus back to the field (its error is read with it).
    */
   const hostProblem = hostProblemOf(cfg);
+  /** A ClickHouse port of the native protocol (9000, 9440): said under Port, not refused. */
+  const nativePort = isClickHouse && isNativeClickHousePort(cfg.port);
 
   /** The saved SSH settings (to tell a stored secret), as saved now. */
   const stored = storedCfg ? storedCfg.ssh : connection?.id ? connection.ssh : null;
@@ -300,72 +387,177 @@ export function ConnectionForm({
     if (hostProblem) return hostField.current?.focus();
     try {
       await navigator.clipboard.writeText(toConnectionUrl(cfg));
-      setNotice({ tone: "ok", text: strings.form.urlCopied });
+      say("ok", strings.form.urlCopied);
     } catch {
-      setNotice({ tone: "error", text: strings.form.urlCopyFailed });
+      say("error", strings.form.urlCopyFailed);
     }
   };
 
-  const testFlow = useConnectFlow((s, config: ConnectionConfig) =>
-    ipc.connectionTest(config, s.password, s.sshSecret, s.acceptFingerprint),
+  /** "Provide the CA certificate" after a refused Test (#588): counts the requests. */
+  const [caFocus, setCaFocus] = useState(0);
+  /** The secrets the form's last flow attempt used: typed, or answered in its prompts. */
+  const usedSecrets = useRef<FlowSecrets | null>(null);
+  const flow = useConnectFlow(
+    (s, job: FormJob): Promise<string | ConnectionConfig> => {
+      usedSecrets.current = s;
+      return job.action === "test"
+        ? ipc.connectionTest(job.config, s.password, s.sshSecret, s.acceptFingerprint)
+        : save(job.config, s.password, s.sshSecret);
+    },
+    {
+      // A refused TLS on Test, on the user's click only (#588). Test never saves: the lower
+      // mode goes into the draft (its warning shows under SSL mode), saved by Save or Connect.
+      // The lowered draft is the one under test from now on: `testKey` moves to it BEFORE the
+      // draft changes, or the edit would end this very Test (#597). A weaker mode does not take
+      // the stored password along: the retried Test asks for it once, a typed one follows.
+      lowerSsl: async (mode, _s, job) => {
+        const lower = (c: ConnectionConfig) => withClickHousePort(c, { ...c, ssl: { ...c.ssl, mode } });
+        const next = lower(cfg);
+        testKey.current = connectionKey(next);
+        setSslChoice(mode);
+        setCfg(next);
+        staleRef.current?.();
+        return { ...job, config: lower(job.config) };
+      },
+      canLower: (mode, job) => job.action === "test" && lowersSsl(mode, job.config),
+      provideCa: () => setCaFocus((n) => n + 1),
+    },
   );
+  // After the prompt is gone (its focus restore runs first, in its unmount).
+  useEffect(() => {
+    if (caFocus > 0 || (caFocusRequest ?? 0) > 0) caButton.current?.focus();
+  }, [caFocus, caFocusRequest]);
 
-  const fail = (e: unknown) => setNotice({ tone: "error", text: errorText(toAppError(e)) });
+  /** A message about the draft of `key` (default: the draft on screen). */
+  const say = (tone: "ok" | "warn" | "error", text: string, about: string = key) =>
+    setNotice({ tone, text, key: about });
+  const fail = (e: unknown, about: string) => say("error", errorText(toAppError(e)), about);
 
-  const run = async <T,>(kind: "test" | "save" | "connect", fn: () => Promise<T>) => {
+  const busyRef = useRef(busy);
+  /** The draft a running Test is about: an edit of it ends the Test (its answer would be stale). */
+  const testKey = useRef<string | null>(null);
+  const run = async <T,>(kind: "test" | "save" | "connect", about: string, fn: () => Promise<T>) => {
+    busyRef.current = kind;
     setBusy(kind);
     setNotice(null);
+    staleRef.current?.();
     try {
       return await fn();
     } catch (e) {
-      fail(e);
+      fail(e, about);
       return undefined;
     } finally {
+      busyRef.current = null;
       setBusy(null);
     }
   };
 
-  const doSave = async () => {
-    const saved = await save(outgoing(), typed, typedSsh);
-    setCfg(normalize(saved));
-    setBaseline(normalize(saved));
+  /** The prompt answers of a Test that worked go into the form's Keyring fields, so Save and Connect use them. */
+  const keepAnswers = (used: FlowSecrets | null) => {
+    if (!used) return;
+    if (!isSqlite && cfg.passwordMode === "keyring" && used.password !== null && used.password !== typed) {
+      setPassword(used.password);
+    }
+    if (ssh && ssh.auth !== "agent" && ssh.secretMode === "keyring" && used.sshSecret !== null && used.sshSecret !== typedSsh) {
+      setSshSecret(used.sshSecret);
+    }
+  };
+
+  /**
+   * Saves through the prompt flow: a secret the change needs again (another server or account,
+   * weaker TLS settings) is asked, as Test and Connect ask it. Resolves with the saved config
+   * and the secrets it went with, or undefined when a prompt was cancelled.
+   */
+  const saveFlow = async () => {
+    const initial = { password: typed, sshSecret: typedSsh, acceptFingerprint: null };
+    const saved = await flow.start(initial, { action: "save", config: outgoing() }, flowTarget(cfg));
+    if (saved === undefined) return undefined;
+    const used = usedSecrets.current;
+    const cfgSaved = saved as ConnectionConfig;
+    setCfg(normalize(cfgSaved));
+    setBaseline(normalize(cfgSaved));
     setPassword("");
     setSshSecret("");
-    onSaved?.(saved);
-    return saved;
+    onSaved?.(cfgSaved);
+    return { saved: cfgSaved, password: used?.password ?? null, sshSecret: used?.sshSecret ?? null };
   };
 
   const onTest = () => {
-    if (blocked) return setNotice({ tone: "error", text: blocked });
+    if (blocked) return say("error", blocked);
     if (hostProblem) return hostField.current?.focus();
-    return run("test", async () => {
+    const about = key;
+    testKey.current = about;
+    return run("test", about, async () => {
       const initial = { password: typed, sshSecret: typedSsh, acceptFingerprint: null };
-      const version = await testFlow.start(initial, outgoing(), flowTarget(cfg));
-      if (version !== undefined) setNotice({ tone: "ok", text: strings.form.testOk(version) });
+      // The answer is about the draft under test: a TLS prompt may have lowered it (#588).
+      try {
+        const version = await flow.start(initial, { action: "test", config: outgoing() }, flowTarget(cfg));
+        if (version === undefined) return;
+        keepAnswers(usedSecrets.current);
+        say("ok", strings.form.testOk(version as string), testKey.current ?? about);
+      } catch (e) {
+        fail(e, testKey.current ?? about);
+      }
     });
   };
 
   const onSave = () => {
-    if (blocked) return setNotice({ tone: "error", text: blocked });
+    if (blocked) return say("error", blocked);
     if (hostProblem) return hostField.current?.focus();
-    if (!cfg.name.trim()) return setNotice({ tone: "error", text: strings.form.nameRequired });
-    return run("save", doSave);
+    if (!cfg.name.trim()) return say("error", strings.form.nameRequired, nameKey(cfg.name));
+    return run("save", key, saveFlow);
   };
 
   const onConnectClick = async () => {
-    if (blocked) return setNotice({ tone: "error", text: blocked });
+    if (blocked) return say("error", blocked);
     if (hostProblem) return hostField.current?.focus();
-    if (!cfg.name.trim()) return setNotice({ tone: "error", text: strings.form.nameRequired });
-    const saved = await run("connect", doSave);
-    if (saved) onConnect(saved, typed, typedSsh);
+    if (!cfg.name.trim()) return say("error", strings.form.nameRequired, nameKey(cfg.name));
+    await run("connect", key, async () => {
+      const done = await saveFlow();
+      if (done) await onConnect(done.saved, done.password, done.sshSecret);
+    });
   };
 
   const onDelete = () =>
-    run("save", async () => {
+    run("save", key, async () => {
       setConfirmDelete(false);
       await remove(cfg.id);
       onDeleted?.(cfg.id);
     });
+
+  // A message goes once the draft it is about is gone (#597): another connection setting, a
+  // driver switch, a URL import; a "name required" once the name is typed. A note set with
+  // a draft change takes that draft's key. A running Test of an earlier draft ends: its
+  // answer would be about settings no longer on screen.
+  useLayoutEffect(() => {
+    // Read now: the updater runs later, after the reset below.
+    const adopting = adopt.current;
+    const name = nameKey(cfg.name);
+    setNotice((n) => {
+      if (n === null) return n;
+      if (n.key === "" && adopting) return { ...n, key };
+      return n.key === key || n.key === name ? n : null;
+    });
+    if (busyRef.current === "test" && testKey.current !== key) flow.abort();
+  }, [key, cfg.name, flow.abort]);
+  useLayoutEffect(() => {
+    adopt.current = false;
+  });
+
+  /** A password or SSH secret typed: a result obtained with the previous one is stale. */
+  const secretTyped = () => {
+    setNotice((n) => (n && n.key.startsWith("name:") ? n : null));
+    if (busyRef.current === "test") flow.abort();
+    staleRef.current?.();
+  };
+  const typePassword = (value: string) => {
+    setPassword(value);
+    secretTyped();
+  };
+  const typeSshSecret = (value: string) => {
+    setSshSecret(value);
+    secretTyped();
+  };
 
   const setKind = (kind: DriverKind) => {
     if (kind === "sqlite") {
@@ -393,9 +585,14 @@ export function ConnectionForm({
   ) => {
     const next = normalize(withUrlImport(cfg, imported, urlPassword));
     setCfg(next);
-    setPassword(urlPassword ?? "");
-    setSshSecret("");
+    // The URL's password, else the one typed while the login stays the same (#597): a
+    // password typed for another server or user is not sent to the URL's. The SSH settings
+    // are not in a URL: their secret stays (none for SQLite).
+    setPassword(urlPassword ?? (sameAccount(cfg, next) ? password : ""));
+    if (next.kind === "sqlite") setSshSecret("");
     setSslChoice(sslChoiceOf(next, explicit));
+    if (busyRef.current === "test") flow.abort();
+    staleRef.current?.();
     // The URL's password moved the storage to the keyring, where its field is: said.
     const toKeyring = urlPasswordMovesStorage(cfg, imported, urlPassword);
     const said = warnings.filter((w) => !SSL_LINE_WARNINGS.includes(w));
@@ -403,7 +600,8 @@ export function ConnectionForm({
       ...(toKeyring ? [strings.url.passwordToKeyring] : []),
       ...(said.length > 0 ? [strings.url.pastedWarnings(said)] : []),
     ];
-    setNotice(lines.length > 0 ? { tone: said.length > 0 ? "warn" : "ok", text: lines.join(" ") } : null);
+    if (lines.length > 0) noteWithDraft(said.length > 0 ? "warn" : "ok", lines.join(" "));
+    else setNotice(null);
   };
   const onUrlResult = (imported: Partial<ConnectionConfig>, urlPassword: string | null, explicit: boolean) => {
     applyUrl(imported, urlPassword, explicit);
@@ -417,9 +615,9 @@ export function ConnectionForm({
   // `text` was a URL (the event's own insertion is then prevented).
   const takeUrl = (text: string): boolean => {
     if (!looksLikeUrl(text)) return false;
-    const parsed = importConnectionUrl(text, { mongodb, sqlserver, redis });
+    const parsed = importConnectionUrl(text, { mongodb, sqlserver, redis, clickhouse });
     if ("ok" in parsed) applyUrl(parsed.ok.config, parsed.ok.password, parsed.ok.sslExplicit, parsed.ok.warnings);
-    else setNotice({ tone: "error", text: parsed.error });
+    else say("error", parsed.error);
     return true;
   };
   const onHostPaste = (e: ClipboardEvent<HTMLInputElement>) => {
@@ -433,6 +631,20 @@ export function ConnectionForm({
     const tidy = tidyHost(cfg);
     if (tidy !== cfg) patch({ host: tidy.host, port: tidy.port });
   };
+
+  /**
+   * Why a secret prompt asks, when its own line says nothing: Save asks only for a change
+   * that needs the secret again; a Test does too when the settings differ from the saved ones.
+   */
+  const p = flow.prompt;
+  const promptKind = p && p.kind !== "hostKey" && p.kind !== "tls" ? p.kind : null;
+  const changed = flow.context?.action === "save" || (isExisting && connectionKey(baseline) !== key);
+  const promptNote =
+    promptKind === null || !changed
+      ? null
+      : promptKind === "password" && isExisting && tlsWeaker(baseline.ssl, cfg.ssl)
+        ? strings.form.passwordWeakerTls
+        : CHANGE_NOTES[promptKind];
 
   return (
     <>
@@ -508,6 +720,7 @@ export function ConnectionForm({
             ref={isExisting ? undefined : (el) => void (firstField.current = el)}
             className={fieldClass}
             value={cfg.kind}
+            aria-describedby={clickHouseOff ? "cf-driver-off" : undefined}
             onChange={(e) => setKind(e.target.value as DriverKind)}
           >
             {offered.map((k) => (
@@ -517,6 +730,14 @@ export function ConnectionForm({
             ))}
           </select>
         </div>
+        {clickHouseOff && (
+          <div data-form-row="" className="grid min-h-7 grid-cols-[104px_minmax(0,1fr)] items-center gap-x-3">
+            <span />
+            <p id="cf-driver-off" role="note" className="text-sm text-warning">
+              {strings.clickHouseForm.flagOff}
+            </p>
+          </div>
+        )}
 
         <div data-form-row="" className={rowClass}>
           <label htmlFor="cf-name" className={labelClass}>
@@ -535,7 +756,7 @@ export function ConnectionForm({
             </label>
             <input
               id="cf-group"
-              className={`${fieldClass} w-40 shrink-0`}
+              className={`${fieldBaseClass} w-40 shrink-0`}
               list="cf-groups"
               value={cfg.group ?? ""}
               placeholder={strings.form.groupPlaceholder}
@@ -586,7 +807,7 @@ export function ConnectionForm({
             </label>
             <select
               id="cf-tag"
-              className={`${fieldClass} w-40 shrink-0`}
+              className={`${fieldBaseClass} w-40 shrink-0`}
               value={cfg.envTag}
               onChange={(e) => patch({ envTag: e.target.value as EnvTag })}
             >
@@ -643,8 +864,9 @@ export function ConnectionForm({
                 <input
                   id="cf-port"
                   type="number"
-                  className={`${fieldClass} w-24 shrink-0`}
+                  className={`${fieldBaseClass} w-24 shrink-0`}
                   disabled={isMongo && cfg.mongo?.srv === true}
+                  aria-describedby={nativePort ? "cf-port-note" : undefined}
                   value={cfg.port}
                   onChange={(e) => patch({ port: Number(e.target.value) })}
                 />
@@ -658,6 +880,14 @@ export function ConnectionForm({
                 </p>
               </div>
             )}
+            {nativePort && (
+              <div data-form-row="" className="grid min-h-7 grid-cols-[104px_minmax(0,1fr)] items-center gap-x-3">
+                <span />
+                <p id="cf-port-note" role="note" className="text-sm text-warning">
+                  {strings.clickHouseForm.nativePort}
+                </p>
+              </div>
+            )}
             {isMongo && <MongoHostsRow cfg={cfg} onPatch={patch} />}
             <div data-form-row="" className={rowClass}>
               <label htmlFor="cf-user" className={labelClass}>
@@ -667,8 +897,14 @@ export function ConnectionForm({
                 id="cf-user"
                 className={fieldClass}
                 value={cfg.user}
-                // Redis: no user is the ACL user "default".
-                placeholder={isRedis ? strings.redisForm.userPlaceholder : undefined}
+                // Redis: no user is the ACL user "default"; ClickHouse: the server's `default` user.
+                placeholder={
+                  isRedis
+                    ? strings.redisForm.userPlaceholder
+                    : isClickHouse
+                      ? strings.clickHouseForm.userPlaceholder
+                      : undefined
+                }
                 onChange={(e) => patch({ user: e.target.value })}
               />
             </div>
@@ -683,17 +919,17 @@ export function ConnectionForm({
                     className={fieldClass}
                     value={password}
                     placeholder={isExisting ? strings.form.passwordStored : ""}
-                    onValueChange={setPassword}
+                    onValueChange={typePassword}
                   />
                 )}
                 <select
                   id="cf-password-mode"
                   aria-label={strings.form.passwordMode}
-                  className={`${fieldClass} ${cfg.passwordMode === "keyring" ? "w-44 shrink-0" : ""}`}
+                  className={`${fieldBaseClass} ${cfg.passwordMode === "keyring" ? "w-44 shrink-0" : "w-full"}`}
                   value={cfg.passwordMode}
                   onChange={(e) => patch({ passwordMode: e.target.value as PasswordMode })}
                 >
-                  {(isRedis ? REDIS_PASSWORD_MODES : PASSWORD_MODES).map((m) => (
+                  {(isRedis || isClickHouse ? NO_PASSWORD_MODES : PASSWORD_MODES).map((m) => (
                     <option key={m} value={m}>
                       {strings.passwordMode[m]}
                     </option>
@@ -711,21 +947,34 @@ export function ConnectionForm({
                 <input
                   id="cf-database"
                   className={fieldClass}
-                  // SQL Server: no database is the login's default one.
-                  placeholder={isSqlServer ? strings.sqlServer.form.databasePlaceholder : undefined}
+                  // SQL Server: no database is the login's default one; ClickHouse: the user's.
+                  placeholder={
+                    isSqlServer
+                      ? strings.sqlServer.form.databasePlaceholder
+                      : isClickHouse
+                        ? strings.clickHouseForm.databasePlaceholder
+                        : undefined
+                  }
                   value={cfg.database ?? ""}
                   onChange={(e) => patch({ database: e.target.value || null })}
                 />
               </div>
             )}
             {isMongo && <MongoSection cfg={cfg} onPatch={patch} />}
-            <SslSection kind={cfg.kind} host={cfg.host} overSsh={ssh !== null} ssl={cfg.ssl} onChange={setSsl} />
+            <SslSection
+              kind={cfg.kind}
+              host={cfg.host}
+              overSsh={ssh !== null}
+              ssl={cfg.ssl}
+              onChange={setSsl}
+              caRef={caButton}
+            />
             <SshSection
               ssh={ssh}
               stored={stored}
               onChange={(next) => patch({ ssh: next })}
               secret={sshSecret}
-              onSecretChange={setSshSecret}
+              onSecretChange={typeSshSecret}
               unavailable={isMongo && mongoSshBlocked(cfg)}
             />
             {isMongo && <MongoSshNote cfg={cfg} />}
@@ -746,18 +995,33 @@ export function ConnectionForm({
             {strings.form.importUrl}
           </button>
           <span className="flex-1" />
+          {/* Left of Test, so that a second click on Test lands on the disabled Test (#597). */}
+          {busy === "test" && (
+            <button type="button" className={buttonClass} onClick={flow.abort}>
+              {strings.form.cancelTest}
+            </button>
+          )}
           <button type="button" className={buttonClass} disabled={busy !== null} onClick={onTest}>
             {busy === "test" ? strings.form.testing : strings.form.test}
           </button>
           <button type="button" className={buttonClass} disabled={busy !== null} onClick={onSave}>
-            {strings.form.save}
+            {busy === "save" ? strings.form.saving : strings.form.save}
           </button>
           <button type="button" className={primaryButtonClass} disabled={busy !== null} onClick={onConnectClick}>
-            {strings.form.connect}
+            {busy === "connect" ? strings.form.connecting : strings.form.connect}
           </button>
         </div>
       </form>
-      {active && urlDialog && <UrlImportDialog mongodb={mongodb} sqlserver={sqlserver} redis={redis} onCancel={closeUrlDialog} onResult={onUrlResult} />}
+      {active && urlDialog && (
+        <UrlImportDialog
+          mongodb={mongodb}
+          sqlserver={sqlserver}
+          redis={redis}
+          clickhouse={clickhouse}
+          onCancel={closeUrlDialog}
+          onResult={onUrlResult}
+        />
+      )}
       {active && confirmDelete && (
         <ConfirmDialog
           title={strings.connections.deleteTitle(cfg.name)}
@@ -771,7 +1035,14 @@ export function ConnectionForm({
           }}
         />
       )}
-      {active && <ConnectPrompt flow={testFlow} connectionName={testFlow.context?.name || strings.form.newTitle} />}
+      {active && (
+        <ConnectPrompt
+          flow={flow}
+          connectionName={flow.context?.config.name || strings.form.newTitle}
+          note={promptNote}
+          okLabel={flow.context?.action === "save" ? strings.secretPrompt.okSave : undefined}
+        />
+      )}
     </>
   );
 }

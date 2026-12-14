@@ -568,7 +568,12 @@ function ExistingRow({
         </td>
         <td className={td}>{i.columns.join(", ")}</td>
         <td className={td}>{i.unique ? s.yes : s.no}</td>
-        <td className={`${td} font-mono`}>{d.type}</td>
+        <td className={`${td} font-mono`}>
+          {/* Server data (a skip index's type may be long): a text node, cut, in full on hover. */}
+          <span className="block max-w-[28ch] truncate" {...tipIfCut(d.type)}>
+            {d.type}
+          </span>
+        </td>
         <td className={`${td} font-mono`}>{d.condition}</td>
       </tr>
     );
@@ -602,7 +607,7 @@ function ExistingRow({
       </td>
       <td className={td}>{i.unique ? s.yes : s.no}</td>
       <td className={`${td} max-w-[24rem] font-mono`}>
-        <span className="block min-w-0 truncate" {...tipIfCut(type)}>
+        <span className="block max-w-[28ch] min-w-0 truncate" {...tipIfCut(type)}>
           {type}
         </span>
       </td>

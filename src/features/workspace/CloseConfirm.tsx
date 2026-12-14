@@ -34,6 +34,8 @@ export function windowCloseMessage(req: WindowCloseRequest): string {
   if (req.queries > 0) parts.push(w.queries(req.queries));
   if (req.transfers > 0) parts.push(w.transfers(req.transfers));
   if (req.saveFailed) parts.push(w.saveFailed);
+  // Last: what to do once answered, whatever the answer.
+  if (req.quitting && req.systemRequest) parts.push(w.systemStopped);
   return parts.join(" ");
 }
 
