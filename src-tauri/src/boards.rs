@@ -16,7 +16,7 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use crate::driver::Dialect;
+use crate::driver::{Dialect, readonly};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::history::now_ms;
 use crate::safety::{self, StatementClass};
@@ -188,14 +188,8 @@ fn widget_problem(w: &Widget, dialect: Dialect) -> Option<String> {
     if let Some(p) = name_problem(&w.title, "title") {
         return Some(p);
     }
-    if w.sql.trim().is_empty() {
-        return Some("the query is empty".into());
-    }
-    if w.sql.len() > MAX_SQL_BYTES {
-        return Some(format!("the query is longer than {MAX_SQL_BYTES} bytes"));
-    }
-    if safety::classify(dialect, &w.sql) != StatementClass::Read {
-        return Some(NOT_A_READ.into());
+    if let Some(p) = widget_sql_problem(dialect, &w.sql) {
+        return Some(p);
     }
     if let Some(secs) = w.refresh_secs
         && !REFRESH_CHOICES.contains(&secs)
@@ -237,6 +231,47 @@ fn widget_problem(w: &Widget, dialect: Dialect) -> Option<String> {
     None
 }
 
+/// The problem with a widget query in `dialect`, if any. The one check of a widget's SQL,
+/// shared by a save ([`validate`], each widget; also every board loaded) and by every run
+/// (`board_query`, whatever text the interface sends: a saved widget's or the editor's
+/// preview), so a text is never accepted by one and refused by the other:
+/// - not empty, at most [`MAX_SQL_BYTES`];
+/// - one read statement for `safety::classify`: no write, lock, `SET` or second statement,
+///   and no call of a built-in function with side effects (`safety/side_effects.rs`:
+///   `pg_terminate_backend`, `pg_advisory_lock`, `nextval`, `GET_LOCK`, `pg_reload_conf`…,
+///   the locks and server actions a read-only transaction does not stop);
+/// - the read-only layer's own statement check (`readonly::run` repeats it before sending):
+///   the first word on its engine's allow-list, and on MySQL / MariaDB no executable
+///   comment or optimizer hint (`/*!`, `/*+ SET_VAR(max_execution_time = 0) */`) and no
+///   `INTO OUTFILE`.
+pub fn widget_sql_problem(dialect: Dialect, sql: &str) -> Option<String> {
+    if sql.trim().is_empty() {
+        return Some("the query is empty".into());
+    }
+    if sql.len() > MAX_SQL_BYTES {
+        return Some(format!("the query is longer than {MAX_SQL_BYTES} bytes"));
+    }
+    if safety::classify(dialect, sql) != StatementClass::Read {
+        return Some(NOT_A_READ.into());
+    }
+    readonly::check_statement(dialect, sql).err().map(|e| e.message)
+}
+
+/// [`widget_sql_problem`] as an error: `Invalid` with the problem.
+pub fn check_widget_sql(dialect: Dialect, sql: &str) -> AppResult<()> {
+    widget_sql_problem(dialect, sql).map_or(Ok(()), |p| Err(invalid(p)))
+}
+
+/// The id a refusal about `w` carries (`AppError::widget_id`), unless the id itself is
+/// what is wrong with it.
+fn refused_widget(error: AppError, w: &Widget) -> AppError {
+    if w.id.is_empty() || w.id.chars().count() > MAX_ID_CHARS {
+        error
+    } else {
+        error.with_widget(w.id.clone())
+    }
+}
+
 fn overlap(a: WidgetLayout, b: WidgetLayout) -> bool {
     a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
 }
@@ -244,7 +279,8 @@ fn overlap(a: WidgetLayout, b: WidgetLayout) -> bool {
 /// Checks a whole board before it is stored: its version and name, the number of
 /// widgets, then each widget (id, title, one read statement in `dialect`, refresh
 /// choice, cells inside the grid, options), then that no two widgets share an id or
-/// overlap. `Invalid` names the widget at fault (`widget "Sales": …`).
+/// overlap. `Invalid` names the widget at fault (`widget "Sales": …`) and carries its id
+/// ([`AppError::widget_id`]; for two widgets that overlap, the later one's).
 pub fn validate(board: &Board, dialect: Dialect) -> AppResult<()> {
     match dialect {
         Dialect::Postgres | Dialect::MySql | Dialect::Sqlite => {}
@@ -271,13 +307,19 @@ pub fn validate(board: &Board, dialect: Dialect) -> AppResult<()> {
     }
     for (i, w) in board.widgets.iter().enumerate() {
         if let Some(p) = widget_problem(w, dialect) {
-            return Err(invalid(format!("{}: {p}", widget_label(i, w))));
+            return Err(refused_widget(
+                invalid(format!("{}: {p}", widget_label(i, w))),
+                w,
+            ));
         }
         if board.widgets[..i].iter().any(|o| o.id == w.id) {
-            return Err(invalid(format!(
-                "{}: another widget has the same id",
-                widget_label(i, w)
-            )));
+            return Err(refused_widget(
+                invalid(format!(
+                    "{}: another widget has the same id",
+                    widget_label(i, w)
+                )),
+                w,
+            ));
         }
     }
     // Every title is valid by now.
@@ -286,11 +328,14 @@ pub fn validate(board: &Board, dialect: Dialect) -> AppResult<()> {
             .iter()
             .find(|b| overlap(a.layout, b.layout))
         {
-            return Err(invalid(format!(
-                "widgets \"{}\" and \"{}\" overlap",
-                a.title.trim(),
-                b.title.trim()
-            )));
+            return Err(refused_widget(
+                invalid(format!(
+                    "widgets \"{}\" and \"{}\" overlap",
+                    a.title.trim(),
+                    b.title.trim()
+                )),
+                b,
+            ));
         }
     }
     Ok(())
@@ -377,7 +422,10 @@ fn read(conn: &Connection, board_id: &str) -> AppResult<Option<Board>> {
 
 /// `board` as loaded, once it passes the same validation as a save in `dialect`.
 fn checked(board: Board, dialect: Dialect) -> AppResult<Board> {
-    validate(&board, dialect).map_err(|e| stored_invalid(e.message))?;
+    validate(&board, dialect).map_err(|e| AppError {
+        widget_id: e.widget_id,
+        ..stored_invalid(e.message)
+    })?;
     Ok(board)
 }
 
@@ -823,11 +871,119 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{dialect:?} {sql}: {}", e.message))
         };
         read("SHOW GLOBAL STATUS LIKE 'Threads%'", Dialect::MySql);
-        for dialect in [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite] {
+        // Not on SQLite: `readonly::run` does not send `EXPLAIN` there (see below).
+        for dialect in [Dialect::Postgres, Dialect::MySql] {
             read("EXPLAIN SELECT 1", dialect);
+        }
+        for dialect in [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite] {
             read("WITH a AS (SELECT 1) SELECT * FROM a", dialect);
             read("SELECT count(*) FROM t WHERE state = 'pending'", dialect);
         }
+        // Known limit (spec M4, PR #423): reading server files is a read, with the rights
+        // to do it; a board runs what its author could run in the SQL editor.
+        read("SELECT pg_read_file('postgresql.conf')", Dialect::Postgres);
+    }
+
+    /// What a read-only transaction does not stop (#422's review, issue #253; the known
+    /// limits of `readonly::run`, PR #423) is refused on save, with the same list as safe
+    /// mode (`safety/side_effects.rs`), and so is what the read-only layer refuses before
+    /// sending: a text saved is a text that runs.
+    #[test]
+    fn validate_refuses_side_effects_and_what_run_would_refuse() {
+        use crate::driver::readonly::NO_EXECUTABLE_COMMENTS;
+        let pg = Dialect::Postgres;
+        let my = Dialect::MySql;
+        for (dialect, sql, why) in [
+            // The three cases of #422's review.
+            (pg, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity", NOT_A_READ),
+            (my, "SELECT GET_LOCK('board', 10)", NOT_A_READ),
+            (pg, "SELECT nextval('orders_id_seq')", NOT_A_READ),
+            // Locks that outlive ROLLBACK, actions outside the transaction.
+            (pg, "SELECT pg_advisory_lock(42)", NOT_A_READ),
+            (pg, "SELECT pg_try_advisory_lock_shared(42)", NOT_A_READ),
+            (my, "SELECT RELEASE_ALL_LOCKS()", NOT_A_READ),
+            (pg, "SELECT pg_logical_emit_message(false, 'p', 'x')", NOT_A_READ),
+            (pg, "SELECT pg_reload_conf()", NOT_A_READ),
+            (pg, "SELECT pg_stat_reset()", NOT_A_READ),
+            (pg, "SELECT pg_cancel_backend(1)", NOT_A_READ),
+            (pg, "SELECT set_config('statement_timeout', '0', false)", NOT_A_READ),
+            // Lifting the server time limit, and code a server may run or skip.
+            (
+                my,
+                "SELECT /*+ SET_VAR(max_execution_time = 0) */ count(*) FROM t",
+                NO_EXECUTABLE_COMMENTS,
+            ),
+            (my, "SELECT /*+ MAX_EXECUTION_TIME(0) */ 1", NO_EXECUTABLE_COMMENTS),
+            (my, "SELECT 1 /*!50000 , 2 */", NO_EXECUTABLE_COMMENTS),
+            (my, "SELECT * FROM t INTO OUTFILE '/tmp/x'", NOT_A_READ),
+            // SQLite: only SELECT, WITH and VALUES are sent.
+            (Dialect::Sqlite, "EXPLAIN SELECT 1", NOT_A_READ),
+            (Dialect::Sqlite, "PRAGMA table_info(t)", NOT_A_READ),
+        ] {
+            let b = board(vec![
+                widget("a", "Fine", 0, 0, 2, 2),
+                Widget {
+                    sql: sql.into(),
+                    ..widget("b", "Sales", 2, 0, 2, 2)
+                },
+            ]);
+            assert_eq!(
+                refusal(&b, dialect),
+                format!("widget \"Sales\": {why}"),
+                "{dialect:?} {sql}"
+            );
+            assert_eq!(check_widget_sql(dialect, sql).unwrap_err().message, why);
+        }
+        // No read-only path on SQL Server yet: no widget query passes.
+        assert_eq!(
+            check_widget_sql(Dialect::SqlServer, "SELECT 1").unwrap_err().message,
+            NOT_A_READ
+        );
+    }
+
+    /// A save refusal says which widget it is about (`widgetId`), unless its id is the
+    /// problem; a refusal of the board itself names none.
+    #[test]
+    fn refusals_carry_the_widget_id() {
+        let id_of = |b: &Board| {
+            validate(b, Dialect::Postgres)
+                .unwrap_err()
+                .widget_id
+        };
+        let nextval = board(vec![
+            widget("a", "Fine", 0, 0, 2, 2),
+            Widget {
+                sql: "SELECT nextval('s')".into(),
+                ..widget("b", "Sales", 2, 0, 2, 2)
+            },
+        ]);
+        assert_eq!(id_of(&nextval).as_deref(), Some("b"));
+        assert_eq!(id_of(&one(|w| w.layout.w = 13)).as_deref(), Some("w1"));
+        assert_eq!(id_of(&one(|w| w.title = String::new())).as_deref(), Some("w1"));
+        let overlap = board(vec![
+            widget("a", "A", 0, 0, 4, 4),
+            widget("b", "B", 3, 3, 2, 2),
+        ]);
+        assert_eq!(id_of(&overlap).as_deref(), Some("b"));
+        let twins = board(vec![
+            widget("x", "A", 0, 0, 2, 2),
+            widget("x", "B", 2, 0, 2, 2),
+        ]);
+        assert_eq!(id_of(&twins).as_deref(), Some("x"));
+        assert_eq!(id_of(&one(|w| w.id = String::new())), None);
+        assert_eq!(id_of(&one(|w| w.id = "i".repeat(65))), None);
+        let unnamed = Board {
+            name: String::new(),
+            ..board(vec![])
+        };
+        assert_eq!(id_of(&unnamed), None);
+        // The shared check knows no widget.
+        assert_eq!(
+            check_widget_sql(Dialect::Postgres, "SELECT nextval('s')")
+                .unwrap_err()
+                .widget_id,
+            None
+        );
     }
 
     #[test]

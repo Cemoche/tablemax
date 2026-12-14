@@ -1,12 +1,14 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import type { TableInfo } from "../../lib/types";
+import { tableKey, usePendingChanges } from "../../stores/pendingChanges";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
-import { type Workspace, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { buildEditorTheme } from "../editor/SqlEditor";
+import { addColumn } from "./draft";
 import { StructureTab } from "./StructureTab";
 
 vi.mock("../../lib/ipc");
@@ -226,4 +228,187 @@ test("a rejected clipboard write shows the copy failure", async () => {
   await waitFor(() => expect(screen.getByLabelText(s.ddlLabel)).toHaveTextContent(DDL));
   await user.click(screen.getByRole("button", { name: s.copy }));
   expect(await screen.findByText(s.copyFailed)).toBeInTheDocument();
+});
+
+// ---- Structure editing (plan 2026-12-08, Task 14). The capability is off on every driver
+// until the activation: these tests turn it on through the workspace's capabilities.
+
+const ce = strings.structureEdit.columns;
+const pendingStore = () => usePendingChanges.getState();
+const resetPending = () =>
+  usePendingChanges.setState({
+    tabs: {},
+    blocked: {},
+    committing: {},
+    committingIn: {},
+    confirming: {},
+    applied: {},
+    editorOpen: {},
+    awaitingReload: {},
+    epoch: {},
+    revisions: {},
+    structureCommits: {},
+    structureReviews: {},
+  });
+const withEditing = (on = true, w: Workspace = workspace) =>
+  useWorkspaces.setState({
+    workspaces: [{ ...w, capabilities: { ...sqlCapabilities(w.dialect ?? "postgres"), structureEditing: on } }],
+    activeWorkspaceId: "w1",
+  });
+const renderEditable = (dialect: "postgres" | "sqlite" = "postgres") =>
+  render(<StructureTab workspaceId="w1" tabId="t1" object={object} dialect={dialect} />);
+const columnsGrid = () => screen.findByRole("grid", { name: s.tabs.columns });
+
+test("view_and_missing_capability_stay_read_only", async () => {
+  resetPending();
+  // The capability off (every driver today): the table as before, no field, no line.
+  withEditing(false);
+  const { unmount } = renderEditable();
+  await screen.findByRole("table", { name: s.tabs.columns });
+  expect(screen.queryByRole("grid")).toBeNull();
+  expect(screen.queryByLabelText(ce.tableName)).toBeNull();
+  expect(screen.queryByRole("note")).toBeNull();
+  unmount();
+  // On: a view stays read-only and says so.
+  withEditing(true);
+  vi.mocked(ipc.tableInfo).mockResolvedValue({ ...info, kind: "view" });
+  const view = renderEditable();
+  await screen.findByRole("table", { name: s.tabs.columns });
+  expect(screen.getByRole("note")).toHaveTextContent(ce.readOnly.view);
+  expect(screen.queryByRole("grid")).toBeNull();
+  expect(screen.queryByLabelText(ce.tableName)).toBeNull();
+  view.unmount();
+  // A table without a usable key is altered like any other (spec §3).
+  vi.mocked(ipc.tableInfo).mockResolvedValue({ ...info, rowKey: null, primaryKey: [] });
+  const keyless = renderEditable();
+  expect(await columnsGrid()).toBeInTheDocument();
+  expect(screen.queryByRole("note")).toBeNull();
+  keyless.unmount();
+  // A system table: read-only, said.
+  vi.mocked(ipc.tableInfo).mockResolvedValue({ ...info, object: { schema: "pg_catalog", name: "pg_class" } });
+  render(<StructureTab workspaceId="w1" tabId="t1" object={{ schema: "pg_catalog", name: "pg_class" }} dialect="postgres" />);
+  expect(await screen.findByRole("note")).toHaveTextContent(ce.readOnly.system);
+  expect(screen.queryByRole("grid")).toBeNull();
+});
+
+test("without a tab (or a document workspace) the structure stays read-only", async () => {
+  resetPending();
+  withEditing(true);
+  renderTab();
+  await screen.findByRole("table", { name: s.tabs.columns });
+  expect(screen.queryByRole("grid")).toBeNull();
+});
+
+test("an editable table shows the editor and the table name field", async () => {
+  resetPending();
+  withEditing(true);
+  renderEditable();
+  const grid = await columnsGrid();
+  expect(within(grid).getAllByRole("row")).toHaveLength(info.columns.length + 1);
+  expect(screen.getByLabelText(ce.tableName)).toHaveValue("orders");
+});
+
+test("added_column_opens_its_name", async () => {
+  resetPending();
+  withEditing(true);
+  const user = userEvent.setup();
+  renderEditable();
+  await columnsGrid();
+  // Elsewhere in the structure (the DDL section): + Column brings the columns back.
+  await user.click(screen.getByRole("tab", { name: s.tabs.ddl }));
+  act(() => {
+    pendingStore().editStructure("t1", object, [], (d) => addColumn(d, "postgres", info.columns.map((x) => x.name)).draft);
+  });
+  const input = await screen.findByRole("textbox", { name: ce.editLabel.name("column_1") });
+  expect(screen.getByRole("tab", { name: s.tabs.columns })).toHaveAttribute("aria-selected", "true");
+  expect(input).toHaveFocus();
+  expect(input).toHaveValue("column_1");
+  await user.keyboard("note2{Enter}");
+  expect(pendingStore().structureList("t1").map((e) => e.op)).toEqual([
+    { kind: "addColumn", column: { name: "note2", typeName: "text", nullable: true, default: { t: "none" } } },
+  ]);
+});
+
+test("table_name_field_records_a_rename", async () => {
+  resetPending();
+  withEditing(true);
+  const user = userEvent.setup();
+  useWorkspaces.setState((st) => ({
+    workspaces: st.workspaces.map((w) => ({ ...w, tabs: [{ id: "t1", kind: "table", title: "orders", object } as never] })),
+  }));
+  renderEditable();
+  const field = await screen.findByLabelText(ce.tableName);
+  await user.clear(field);
+  await user.type(field, "orders ");
+  // Told in place before it is recorded.
+  expect(field).toHaveAttribute("aria-invalid", "true");
+  expect(field).toHaveAccessibleDescription(ce.problems.nameEdges);
+  // Mod+S waits while a name is being typed.
+  expect(pendingStore().editorOpen.t1).toBe(true);
+  await user.keyboard("{Backspace}2{Enter}");
+  expect(pendingStore().structureList("t1").map((e) => e.op)).toEqual([{ kind: "renameTable", name: "orders2" }]);
+  expect(field).toHaveValue("orders2");
+  expect(field).toHaveClass("bg-pending-edit");
+  expect(screen.getByText(ce.tableRenamed("orders"))).toBeInTheDocument();
+  // Nothing renamed before the commit: the tab keeps its title and its table.
+  const tab = useWorkspaces.getState().workspaces[0].tabs[0] as unknown as { title: string; object: typeof object };
+  expect(tab.title).toBe("orders");
+  expect(tab.object).toEqual(object);
+  // Escape puts the table's own name back (the rename goes).
+  await user.click(field);
+  await user.keyboard("{Escape}");
+  expect(pendingStore().structureList("t1")).toEqual([]);
+  expect(field).toHaveValue("orders");
+  // Leaving the field records too.
+  await user.clear(field);
+  await user.type(field, "orders3");
+  await user.tab();
+  expect(pendingStore().structureList("t1").map((e) => e.op)).toEqual([{ kind: "renameTable", name: "orders3" }]);
+  // The panel's Undo (the store) shows in the field at once.
+  act(() => {
+    pendingStore().revertChange("t1", "renameTable");
+  });
+  expect(field).toHaveValue("orders");
+});
+
+test("the table name field is off with the reason while row changes are pending", async () => {
+  resetPending();
+  withEditing(true);
+  act(() => {
+    pendingStore().toggleDelete("t1", object, [["id", { t: "int", v: 1 }]]);
+  });
+  const user = userEvent.setup();
+  renderEditable();
+  const field = await screen.findByLabelText(ce.tableName);
+  expect(field).toHaveAttribute("aria-disabled", "true");
+  expect(field).toHaveAttribute("readonly");
+  expect(field).toHaveAttribute("data-tooltip", strings.structureEdit.store.rowChangesFirst);
+  await user.type(field, "x{Enter}");
+  expect(pendingStore().structureList("t1")).toEqual([]);
+});
+
+test("reloads_on_revision", async () => {
+  resetPending();
+  withEditing(true);
+  const user = userEvent.setup();
+  renderEditable();
+  await columnsGrid();
+  expect(ipc.tableInfo).toHaveBeenLastCalledWith("w1", object, false);
+  // An editor open against the old structure.
+  await user.dblClick(within(await columnsGrid()).getAllByRole("row")[3].querySelector('[data-cell="2:type"]')!);
+  const cellEditor = { name: ce.editLabel.type("note") };
+  expect(screen.getByRole("textbox", cellEditor)).toBeInTheDocument();
+  const added = { ...info, columns: [...info.columns, col("fresh_col", { typeName: "text", nullable: true })] };
+  vi.mocked(ipc.tableInfo).mockResolvedValue(added);
+  vi.mocked(ipc.tableDdl).mockResolvedValue("CREATE TABLE orders (fresh_col text)");
+  // A structure commit (any tab or pane): the revision of the table moves.
+  act(() => usePendingChanges.setState({ revisions: { [tableKey("w1", object)]: 1 } }));
+  // Read again, never from a cache; the view stays while it loads, then shows the new column.
+  expect(ipc.tableInfo).toHaveBeenLastCalledWith("w1", object, true);
+  expect(ipc.tableDdl).toHaveBeenCalledTimes(2);
+  await screen.findByText("fresh_col");
+  // What was being edited against the old structure is gone.
+  expect(screen.queryByRole("textbox", cellEditor)).toBeNull();
+  await user.click(screen.getByRole("tab", { name: s.tabs.ddl }));
+  await waitFor(() => expect(screen.getByLabelText(s.ddlLabel)).toHaveTextContent("fresh_col"));
 });

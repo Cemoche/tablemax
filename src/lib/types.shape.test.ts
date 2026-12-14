@@ -14,11 +14,13 @@ import type {
   Catalog,
   Capabilities,
   CellValue,
+  CollectionInfo,
   CommandCheck,
   CommandClass,
   ConnectionConfig,
   ConsoleEvent,
   DbKeyspace,
+  DbStats,
   DocFormat,
   DocumentPage,
   DocumentQuery,
@@ -46,10 +48,14 @@ import type {
   RespReply,
   KillAction,
   KillOutcome,
+  KillOutcomeKind,
+  KillStatement,
+  KillTarget,
   ProcessInfo,
   ProcessList,
   ResultSet,
   RowChange,
+  SavedMongoQuery,
   SavedQuery,
   Settings,
   RowCount,
@@ -72,7 +78,8 @@ import type {
   XAxis,
 } from "./types";
 import { RESIZE_DIRECTIONS, type ResizeDirection } from "./types";
-import type { TransferEvent, TransferStart } from "./types";
+import type { ExportRequest, TransferEvent, TransferStart } from "./types";
+import type { RepairNotice } from "./types";
 import type {
   AlterOp,
   ColumnPatch,
@@ -138,6 +145,64 @@ test("DocumentQuery and DocumentPage fixtures", () => {
   expect(page.rows[0]).toHaveLength(page.columns.length);
 });
 
+// Literal JSON from the Rust serde test collection_info_wire_names (driver/mongo/info.rs).
+test("CollectionInfo and DbStats fixtures", () => {
+  const info: CollectionInfo = JSON.parse(
+    String.raw`{"kind":"table","stats":{"count":4,"size":400,"avgObjSize":100,"storageSize":4096,"nindexes":2,"totalIndexSize":8192,"capped":false},"indexes":[{"name":"a_1","keysEjson":"{\"a\": 1}","kind":"regular","unique":true,"sparse":false,"hidden":false,"ttlSeconds":60,"partialFilterEjson":null,"collationEjson":null,"sizeBytes":4096,"ops":null,"since":null,"idIndex":false,"cut":false}],"indexesCapped":false,"validatorEjson":null,"validatorCut":false,"validationLevel":"strict","validationAction":null,"optionsEjson":"{}","optionsCut":false,"viewOn":null,"pipelineEjson":null,"pipelineCut":false,"unavailable":[{"part":"indexUsage","refused":true,"message":"no"}]}`,
+  );
+  expect(info).toEqual({
+    kind: "table",
+    stats: {
+      count: 4,
+      size: 400,
+      avgObjSize: 100,
+      storageSize: 4096,
+      nindexes: 2,
+      totalIndexSize: 8192,
+      capped: false,
+    },
+    indexes: [
+      {
+        name: "a_1",
+        keysEjson: '{"a": 1}',
+        kind: "regular",
+        unique: true,
+        sparse: false,
+        hidden: false,
+        ttlSeconds: 60,
+        partialFilterEjson: null,
+        collationEjson: null,
+        sizeBytes: 4096,
+        ops: null,
+        since: null,
+        idIndex: false,
+        cut: false,
+      },
+    ],
+    indexesCapped: false,
+    validatorEjson: null,
+    validatorCut: false,
+    validationLevel: "strict",
+    validationAction: null,
+    optionsEjson: "{}",
+    optionsCut: false,
+    viewOn: null,
+    pipelineEjson: null,
+    pipelineCut: false,
+    unavailable: [{ part: "indexUsage", refused: true, message: "no" }],
+  } satisfies CollectionInfo);
+
+  const stats: DbStats = JSON.parse(
+    `{"collections":3,"dataSize":10,"storageSize":null,"indexes":4}`,
+  );
+  expect(stats).toEqual({
+    collections: 3,
+    dataSize: 10,
+    storageSize: null,
+    indexes: 4,
+  } satisfies DbStats);
+});
+
 test("ExecEvent fixtures", () => {
   const events: ExecEvent[] = [
     { event: "statementStarted", data: { index: 2 } },
@@ -192,6 +257,32 @@ test("TransferEvent and TransferStart fixtures", () => {
   expect(Object.keys(start)).toEqual(["jobId", "fileName", "path"]);
 });
 
+// transfer/export.rs ExportRequest: the same JSON as its Rust test request_shapes.
+test("ExportRequest fixtures", () => {
+  const requests: ExportRequest[] = [
+    JSON.parse(
+      '{"source":{"kind":"table","object":{"schema":"public","name":"items"},"columns":["id","name"],"filters":[{"column":"id","op":"gt","values":["5"]}],"combine":"or","sort":["name","desc"]},"format":{"kind":"csv","delimiter":";","header":true,"nullText":"\\\\N","lineBreak":"lf","bom":true}}',
+    ),
+    JSON.parse(
+      '{"source":{"kind":"page","request":{"object":{"schema":null,"name":"items"},"limit":300,"offset":600,"sort":null,"filters":[],"combine":"and"},"columns":[]},"format":{"kind":"json"}}',
+    ),
+    JSON.parse(
+      '{"source":{"kind":"rows","object":{"schema":"app","name":"items"},"columns":["id"],"keys":[[["id",{"t":"int","v":1}]],[["id",{"t":"int","v":2}]]]},"format":{"kind":"sql","table":null,"rowsPerStatement":100,"dropTable":true,"createTable":true}}',
+    ),
+  ];
+  const [table, page, rows] = requests;
+  if (table.source.kind === "table") expect(table.source.sort).toEqual(["name", "desc"]);
+  if (table.format.kind === "csv") expect([table.format.delimiter, table.format.nullText]).toEqual([";", "\\N"]);
+  if (page.source.kind === "page") expect(page.source.request.offset).toBe(600);
+  if (rows.source.kind === "rows") expect(rows.source.keys[1]).toEqual([["id", { t: "int", v: 2 }]]);
+  if (rows.format.kind === "sql") expect(rows.format.rowsPerStatement).toBe(100);
+  expect(requests.map((r) => [r.source.kind, r.format.kind])).toEqual([
+    ["table", "csv"],
+    ["page", "json"],
+    ["rows", "sql"],
+  ]);
+});
+
 test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
   const info: WorkspaceInfo = JSON.parse(
     '{"workspaceId":"w","connectionId":"c","dialect":"sqlite","serverVersion":"3","database":null,' +
@@ -240,6 +331,12 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
     ssh: null,
   };
   expect(Object.keys(c)).toContain("envTag");
+});
+
+test("RepairNotice: connection names only (store::RepairNotice, #483)", () => {
+  const n: RepairNotice = JSON.parse('{"repaired":["Prod"],"check":[],"rebuilt":[{"name":"Prod","host":"db.example.com"}]}');
+  expect(Object.keys(n).sort()).toEqual(["check", "rebuilt", "repaired"]);
+  expect(Object.keys(n.rebuilt[0]).sort()).toEqual(["host", "name"]);
 });
 
 // Literal JSON of ConnectionConfig with SSL and SSH, as store.rs serialises it
@@ -401,7 +498,32 @@ test("Safe mode", () => {
   expect(e.kind).toBe(kind);
 });
 
+// Literal JSON from the Rust serde test saved_mongo_query_wire_shape (mongo_queries.rs).
+test("SavedMongoQuery (mongo_queries_list)", () => {
+  const entry: SavedMongoQuery = JSON.parse(
+    '{"id":3,"query":{"filter":"{a: 1}","project":"","sort":"","collation":"","hint":"","skip":null,"limit":null,"maxTimeMs":null},"favoriteName":"Été","usedAt":1760000000000}',
+  );
+  expect(entry).toEqual({
+    id: 3,
+    query: { filter: "{a: 1}", project: "", sort: "", collation: "", hint: "", skip: null, limit: null, maxTimeMs: null },
+    favoriteName: "Été",
+    usedAt: 1760000000000,
+  } satisfies SavedMongoQuery);
+  const recent: SavedMongoQuery = { ...entry, favoriteName: null };
+  expect(recent.favoriteName).toBeNull();
+});
+
 // error.rs open_in_other_window_kind_serde, commands.rs window_wire_shapes.
+// driver/tls.rs certificate_tests (#588): fixed messages, no other field.
+test("certificateUntrusted and tlsUnavailable", () => {
+  const kinds: ErrorKind[] = ["certificateUntrusted", "tlsUnavailable"];
+  for (const kind of kinds) {
+    const e = JSON.parse(`{"kind":"${kind}","message":"x"}`);
+    expect(e.kind).toBe(kind);
+    expect(Object.keys(e)).toEqual(["kind", "message"]);
+  }
+});
+
 test("openInOtherWindow and WindowReady", () => {
   const kind: ErrorKind = "openInOtherWindow";
   const e = JSON.parse('{"kind":"openInOtherWindow","message":"This connection is open in another window."}');
@@ -698,14 +820,29 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
       {"kind":"tableRebuild"},
       {"kind":"nonTransactional"},
       {"kind":"notStrictSqlMode"},
-      {"kind":"indexesAffected","names":["i"]}
+      {"kind":"indexesAffected","names":["i"]},
+      {"kind":"constraintsAffected","names":["t_f_fkey","t_f_check"]},
+      {"kind":"sequenceTypeKept","column":"id","sequence":"t_id_seq","typeName":"integer"}
     ]
   }`);
   expect(preview.statements).toEqual([`ALTER TABLE "t" DROP COLUMN "f"`]);
   const notes: DdlNote[] = preview.notes;
   const affected = notes[3];
   if (affected.kind === "indexesAffected") expect(affected.names).toEqual(["i"]);
-  expect(notes.map((n) => n.kind)).toEqual(["tableRebuild", "nonTransactional", "notStrictSqlMode", "indexesAffected"]);
+  const constraints = notes[4];
+  if (constraints.kind === "constraintsAffected") expect(constraints.names).toEqual(["t_f_fkey", "t_f_check"]);
+  const sequence = notes[5];
+  if (sequence.kind === "sequenceTypeKept") {
+    expect([sequence.column, sequence.sequence, sequence.typeName]).toEqual(["id", "t_id_seq", "integer"]);
+  }
+  expect(notes.map((n) => n.kind)).toEqual([
+    "tableRebuild",
+    "nonTransactional",
+    "notStrictSqlMode",
+    "indexesAffected",
+    "constraintsAffected",
+    "sequenceTypeKept",
+  ]);
   const failed: StructureOutcome = JSON.parse(
     '{"applied":false,"failedIndex":1,"error":{"kind":"query","message":"boom"},"committed":0}',
   );
@@ -767,6 +904,10 @@ test("Metrics boards", () => {
   expect(saved.v.widgets).toHaveLength(2);
   const summary: BoardSummary = JSON.parse('{"id":"7f0c","name":"Magento","widgetCount":2,"updatedAt":1765190000000}');
   expect(summary.widgetCount).toBe(2);
+  // error.rs widget_id_is_serialized_only_when_set (the same literal JSON).
+  const refused: AppError = JSON.parse('{"kind":"invalid","message":"widget \\"Sales\\": not a read","widgetId":"a1"}');
+  expect(refused.widgetId).toBe("a1");
+  expect(refused.message).toBe('widget "Sales": not a read');
 });
 
 // driver/accounts/mod.rs account_types_wire_shape (literal JSON as serialised).
@@ -834,21 +975,26 @@ test("Users and privileges: AccountList, AccountDetail and AccountRef", () => {
 });
 
 // driver/processes.rs process_types_wire_shape (literal JSON as serialised).
-test("ProcessList, ProcessInfo, KillAction and KillOutcome (Process List)", () => {
+test("ProcessList, ProcessInfo, KillAction, KillTarget, KillStatement and KillOutcome (Process List)", () => {
   const list: ProcessList = JSON.parse(
-    '{"processes":[{"id":1234,"user":"app","host":"10.0.0.5:51234","database":"shop",' +
-      '"application":"TableMax","state":"active","wait":"Lock: relation","seconds":12,' +
-      '"transactionSeconds":30,"query":"select pg_sleep(30)","idle":false,"background":false}],' +
-      '"truncated":true}',
+    '{"processes":[{"id":1234,"started":1765200000123456,"user":"app","host":"10.0.0.5:51234",' +
+      '"database":"shop","application":"TableMax","state":"active","wait":"Lock: relation",' +
+      '"seconds":12,"transactionSeconds":30,"query":"select pg_sleep(30)","idle":false,' +
+      '"running":true,"background":false}],"truncated":true}',
   );
   expect(list.truncated).toBe(true);
   expect(list.processes[0].transactionSeconds).toBe(30);
+  // Microseconds since the epoch stay exact in a number until the year 2255.
+  expect(list.processes[0].started).toBe(1765200000123456);
+  expect(list.processes[0].running).toBe(true);
   const bare: ProcessInfo = JSON.parse(
-    '{"id":7,"user":null,"host":null,"database":null,"application":null,"state":null,' +
-      '"wait":null,"seconds":null,"transactionSeconds":null,"query":null,"idle":true,"background":true}',
+    '{"id":7,"started":null,"user":null,"host":null,"database":null,"application":null,' +
+      '"state":null,"wait":null,"seconds":null,"transactionSeconds":null,"query":null,' +
+      '"idle":true,"running":false,"background":true}',
   );
   const keys: (keyof ProcessInfo)[] = [
     "id",
+    "started",
     "user",
     "host",
     "database",
@@ -859,16 +1005,28 @@ test("ProcessList, ProcessInfo, KillAction and KillOutcome (Process List)", () =
     "transactionSeconds",
     "query",
     "idle",
+    "running",
     "background",
   ];
   expect(Object.keys(bare)).toEqual(keys);
   expect(bare.query).toBeNull();
   const actions: KillAction[] = JSON.parse('["query","connection"]');
   expect(actions).toEqual(["query", "connection"]);
+  // What `processesKillSql` / `processesKill` send: the two numbers, nothing else.
+  const target: KillTarget = { id: 1234, started: 1765200000123456 };
+  expect(JSON.stringify(target)).toBe('{"id":1234,"started":1765200000123456}');
+  const mysqlTarget: KillTarget = { id: 9, started: null };
+  expect(JSON.stringify(mysqlTarget)).toBe('{"id":9,"started":null}');
+  const statement: KillStatement = JSON.parse('{"id":9,"sql":"KILL QUERY 9","background":true}');
+  expect(Object.keys(statement)).toEqual(["id", "sql", "background"]);
   const outcome: KillOutcome = JSON.parse(
-    '{"id":1234,"sql":"KILL QUERY 1234","error":"no such process (it may have ended)"}',
+    '{"id":1234,"sql":"KILL QUERY 1234","kind":"notFound","error":"no such process (it may have ended)"}',
   );
-  expect(Object.keys(outcome)).toEqual(["id", "sql", "error"]);
-  const sent: KillOutcome = { id: 5, sql: "SELECT pg_cancel_backend(5)", error: null };
+  expect(Object.keys(outcome)).toEqual(["id", "sql", "kind", "error"]);
+  const kinds: KillOutcomeKind[] = JSON.parse(
+    '["killed","notFound","notPermitted","notAClient","lost","notSent","failed"]',
+  );
+  expect(kinds).toHaveLength(7);
+  const sent: KillOutcome = { id: 5, sql: "SELECT pg_cancel_backend(5)", kind: "killed", error: null };
   expect(sent.error).toBeNull();
 });

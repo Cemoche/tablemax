@@ -5,6 +5,7 @@ import { strings } from "../../lib/strings";
 import type { ConnectionConfig } from "../../lib/types";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { ConnectionList } from "./ConnectionList";
+import { blankMongo } from "./connectionDraft";
 
 const make = (
   name: string,
@@ -112,6 +113,27 @@ test("row_shows_tile_tag_and_subtitle", () => {
   expect(within(row("scratch")).getByText("SL")).toBeInTheDocument();
 });
 
+test("mongodb srv connection omits port in subtitle while standard keeps it", () => {
+  renderList([
+    make("atlas-srv", null, {
+      kind: "mongoDb",
+      host: "cluster0.example.net",
+      port: 27017,
+      database: "shop",
+      mongo: { ...blankMongo(), srv: true },
+    }),
+    make("mongo-std", null, {
+      kind: "mongoDb",
+      host: "mongo.example.net",
+      port: 27017,
+      database: "shop",
+      mongo: { ...blankMongo(), srv: false },
+    }),
+  ]);
+  expect(within(row("atlas-srv")).getByText("local : cluster0.example.net : shop")).toBeInTheDocument();
+  expect(within(row("mongo-std")).getByText("local : mongo.example.net:27017 : shop")).toBeInTheDocument();
+});
+
 test("search_filters_connections by name, group, host or database; collapsed groups open", async () => {
   const user = userEvent.setup();
   renderList();
@@ -205,4 +227,46 @@ test("a group name with spaces still names and controls its listbox", () => {
   const box = document.getElementById(button.getAttribute("aria-controls") ?? "");
   expect(box).toHaveAttribute("role", "listbox");
   expect(box).toHaveAccessibleName("My Work");
+});
+
+const T = strings.tlsIndicator;
+
+test("tls_indicator_in_row: a remote connection without TLS or without verification says so (#602)", () => {
+  const ssl = (mode: ConnectionConfig["ssl"]["mode"]) => ({ mode, caFile: null, certFile: null, keyFile: null });
+  renderList([
+    make("clear", null, { host: "db.example.com", ssl: ssl("disable") }),
+    make("unverified", null, { host: "db.example.com", ssl: ssl("require") }),
+    make("prefer", null, { host: "db.example.com", ssl: ssl("prefer") }),
+    make("verified", null, { host: "db.example.com", ssl: ssl("verifyFull") }),
+    make("local", null, { host: "localhost", ssl: ssl("disable") }),
+    make("tunnel", null, {
+      host: "db.example.com",
+      ssl: ssl("disable"),
+      ssh: { host: "bastion", port: null, user: null, auth: "agent", keyFile: null, secretMode: "none" },
+    }),
+    make("file", null, { kind: "sqlite", host: "", port: 0, sqlitePath: "/data/x.db", ssl: ssl("disable") }),
+  ]);
+  const clear = within(row("clear")).getByRole("img", { name: T.cleartext });
+  // Text and icon, not colour alone; the consequence as tooltip, from PR #596's sentences.
+  expect(clear).toHaveTextContent(T.cleartext);
+  expect(clear.querySelector("svg")).not.toBeNull();
+  expect(clear).toHaveAttribute("data-tooltip", T.tip(T.cleartext, strings.tls.cleartextConsequence));
+  // The row (an option, named after the connection) reads it in its description.
+  expect(row("clear")).toHaveAccessibleDescription(`local : db.example.com:5432 ${T.cleartext}`);
+  const unverified = within(row("unverified")).getByRole("img", { name: T.unverified });
+  expect(unverified).toHaveAttribute("data-tooltip", T.tip(T.unverified, strings.tls.unverifiedConsequence));
+  // prefer: the session may have fallen back to clear text; its own wording, same tooltip as clear text.
+  const maybe = within(row("prefer")).getByRole("img", { name: T.maybeCleartext });
+  expect(maybe).toHaveTextContent(T.maybeCleartext);
+  expect(maybe).toHaveAttribute("data-tooltip", T.tip(T.maybeCleartext, strings.tls.cleartextConsequence));
+  expect(row("prefer")).toHaveAccessibleDescription(`local : db.example.com:5432 ${T.maybeCleartext}`);
+  for (const name of ["verified", "local", "tunnel", "file"]) {
+    expect(within(row(name)).queryByRole("img")).toBeNull();
+    expect(row(name)).toHaveAccessibleDescription(expect.not.stringContaining(T.cleartext));
+  }
+  // It sits on the name line: the row keeps its 52 px, and the icon has a single colour.
+  expect(row("clear").className).toContain("h-13");
+  expect(clear.parentElement?.querySelector("[data-color-dot]")).not.toBeNull();
+  expect(clear.querySelector("svg")?.getAttribute("class")).toContain("text-danger-text");
+  expect(unverified.querySelector("svg")?.getAttribute("class")).toContain("text-warning");
 });

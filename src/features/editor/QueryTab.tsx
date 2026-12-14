@@ -392,7 +392,7 @@ export function QueryTab({ workspace, tab }: Props) {
   const [shownRow, setShownRow] = useState<ShownRow | null>(null);
   const detailsData = shownRow?.data ?? null;
   const detailsModel = useMemo(
-    () => (detailsData ? buildGridModel(detailsData, null, undefined, false) : null),
+    () => (detailsData ? buildGridModel(detailsData, null, undefined, false, null) : null),
     [detailsData],
   );
   /** Bumped to put the focus back in the results grid (Escape in the row details). */

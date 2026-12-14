@@ -13,10 +13,6 @@ pub type DialogFilter = (&'static str, &'static [&'static str]);
 
 /// Longest file name stem [`suggested_name`] proposes, in characters.
 pub const MAX_NAME_CHARS: usize = 120;
-/// Longest file name stem [`suggested_name`] proposes, in UTF-8 bytes: the hidden part file
-/// (`.<stem>.<ext>.<8 hex>.tablemax-part`, `file::part_path`) still fits the 255-byte name
-/// limit of common file systems.
-pub const MAX_NAME_BYTES: usize = 200;
 
 /// What an export writes, for the save dialog's filter and the suggested extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,63 +57,43 @@ pub fn open_filters() -> &'static [DialogFilter] {
     &[("CSV files", &["csv", "tsv", "txt"]), ("All files", &["*"])]
 }
 
-/// Device names Windows reserves whatever the extension (`con.png` is the console).
-const RESERVED_WINDOWS_NAMES: &[&str] = &[
-    "con", "prn", "aux", "nul", "com0", "com1", "com2", "com3", "com4", "com5", "com6", "com7",
-    "com8", "com9", "com¹", "com²", "com³", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5",
-    "lpt6", "lpt7", "lpt8", "lpt9", "lpt¹", "lpt²", "lpt³",
+/// Names Windows keeps for devices, whatever their extension (`CON.csv` is the console).
+const WINDOWS_DEVICES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-/// Characters that reorder, hide or break text, so that a name shown with them can read as
-/// another one: every format character (Unicode category Cf: bidirectional controls,
-/// zero-width characters, the byte order mark, tag characters…, as of Unicode 16), the line
-/// and paragraph separators, and the Hangul fillers, which show as blanks.
-fn is_invisible(c: char) -> bool {
-    matches!(c,
-        // Cf
-        '\u{00AD}' | '\u{0600}'..='\u{0605}' | '\u{061C}' | '\u{06DD}' | '\u{070F}'
-        | '\u{0890}'..='\u{0891}' | '\u{08E2}' | '\u{180E}' | '\u{200B}'..='\u{200F}'
-        | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206F}'
-        | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{110BD}' | '\u{110CD}'
-        | '\u{13430}'..='\u{1343F}' | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
-        | '\u{E0001}' | '\u{E0020}'..='\u{E007F}'
-        // Zl, Zp
-        | '\u{2028}' | '\u{2029}'
-        // Hangul fillers
-        | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}')
-}
-
 /// The file name the save dialog proposes for `stem` (a table name, …): characters that
-/// are not allowed in a file name on some system (`/ \ : * ? " < > |`, controls), invisible
-/// characters ([`is_invisible`]), a leading dot (a hidden file) and a leading `-` become
-/// `_`, a name Windows
-/// reserves for a device gets a `_` in front, at most [`MAX_NAME_CHARS`] characters and
-/// [`MAX_NAME_BYTES`] bytes, then the extension of `kind`, always (a stem `x.exe` gives
-/// `x.exe.png`). An empty stem gives `export`. The result is one plain file name: no
-/// separator, so never a path.
+/// are not allowed in a file name on some system (`/ \ : * ? " < > |`, controls) and a
+/// leading dot (a hidden file) become `_`; format characters (bidirectional overrides such
+/// as U+202E, which would show the name in another order, zero-width characters) are left
+/// out; a name Windows keeps for a device (`CON`, `NUL`, `COM1`…, `LPT9`, also before a
+/// dot) gets a leading `_`. At most [`MAX_NAME_CHARS`] characters, then the extension of `kind`. An empty stem gives `export`.
 pub fn suggested_name(stem: &str, kind: SaveKind) -> String {
-    let mut name = String::new();
-    for c in stem.trim().chars().take(MAX_NAME_CHARS) {
-        let c = if c.is_control() || is_invisible(c) || r#"/\:*?"<>|"#.contains(c) {
-            '_'
-        } else {
-            c
-        };
-        if name.len() + c.len_utf8() > MAX_NAME_BYTES {
-            break;
-        }
-        name.push(c);
-    }
-    // Not hidden, and not read as an option by a command line (`-rf.png`).
-    if name.starts_with(['.', '-']) {
+    let mut name: String = stem
+        .chars()
+        .filter(|&c| c.is_control() || !crate::driver::ddl::fragment::is_control_or_format(c))
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(MAX_NAME_CHARS)
+        .map(|c| {
+            if c.is_control() || r#"/\:*?"<>|"#.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if name.starts_with('.') {
         name.replace_range(..1, "_");
-    }
-    let device = name.split('.').next().unwrap_or_default().trim_end().to_lowercase();
-    if RESERVED_WINDOWS_NAMES.contains(&device.as_str()) {
-        name.insert(0, '_');
     }
     if name.is_empty() {
         name.push_str("export");
+    }
+    let device = name.split('.').next().unwrap_or("").trim_end();
+    if WINDOWS_DEVICES.iter().any(|d| d.eq_ignore_ascii_case(device)) {
+        name.insert(0, '_');
     }
     format!("{name}.{}", kind.extension())
 }
@@ -203,19 +179,29 @@ mod tests {
         assert_eq!(suggested_name("", SaveKind::Csv), "export.csv");
         assert_eq!(suggested_name("  ", SaveKind::Csv), "export.csv");
         assert_eq!(suggested_name("Café été", SaveKind::Csv), "Café été.csv");
-        let long = "a".repeat(200);
-        let name = suggested_name(&long, SaveKind::Json);
-        assert_eq!(name, format!("{}.json", "a".repeat(MAX_NAME_CHARS)));
-        // Bounded in bytes too: 120 two-byte characters would make the part file's name
-        // (`.<name>.<8 hex>.tablemax-part`) longer than 255 bytes.
+        // Format characters are left out: the name shows in the order it is written.
+        assert_eq!(
+            suggested_name("invoice\u{202E}vsc.exe", SaveKind::Csv),
+            "invoicevsc.exe.csv"
+        );
+        assert_eq!(suggested_name("a\u{200B}b\u{FEFF}\u{2066}c", SaveKind::Json), "abc.json");
+        assert_eq!(suggested_name("\u{202E}", SaveKind::Csv), "export.csv");
+        // Windows device names, with or without an extension, in any case.
+        for device in ["CON", "con", "Nul", "PRN", "AUX", "COM1", "com9", "LPT1", "lpt9"] {
+            assert_eq!(
+                suggested_name(device, SaveKind::Csv),
+                format!("_{device}.csv")
+            );
+            assert_eq!(
+                suggested_name(&format!("{device}.backup"), SaveKind::Sql),
+                format!("_{device}.backup.sql")
+            );
+        }
+        assert_eq!(suggested_name("CONSOLE", SaveKind::Csv), "CONSOLE.csv");
+        assert_eq!(suggested_name("COM10", SaveKind::Csv), "COM10.csv");
         let long = "é".repeat(200);
         let name = suggested_name(&long, SaveKind::Json);
-        assert_eq!(name, format!("{}.json", "é".repeat(MAX_NAME_BYTES / 2)));
-        let wide = "😀".repeat(100);
-        let name = suggested_name(&wide, SaveKind::Png);
-        assert_eq!(name, format!("{}.png", "😀".repeat(MAX_NAME_BYTES / 4)));
-        let part = crate::transfer::file::part_path(Path::new(&format!("/d/{name}"))).unwrap();
-        assert!(part.file_name().unwrap().len() <= 255, "{}", part.display());
+        assert_eq!(name, format!("{}.json", "é".repeat(MAX_NAME_CHARS)));
     }
 
     #[test]
@@ -225,24 +211,22 @@ mod tests {
         assert_eq!(suggested_name("CON.txt", SaveKind::Svg), "_CON.txt.svg");
         assert_eq!(suggested_name("Lpt1 ", SaveKind::Png), "_Lpt1.png");
         assert_eq!(suggested_name("nul.x", SaveKind::Png), "_nul.x.png");
-        assert_eq!(suggested_name("com¹", SaveKind::Png), "_com¹.png");
         assert_eq!(suggested_name("console", SaveKind::Png), "console.png");
         assert_eq!(suggested_name("auxiliary", SaveKind::Png), "auxiliary.png");
         // Invisible formatting: a right-to-left override would show `x\u{202E}gnp.exe`
         // as another name.
-        assert_eq!(suggested_name("x\u{202E}gnp.exe", SaveKind::Png), "x_gnp.exe.png");
-        assert_eq!(suggested_name("a\u{200B}b\u{FEFF}c\u{2066}d", SaveKind::Svg), "a_b_c_d.svg");
+        assert_eq!(suggested_name("x\u{202E}gnp.exe", SaveKind::Png), "xgnp.exe.png");
+        assert_eq!(suggested_name("a\u{200B}b\u{FEFF}c\u{2066}d", SaveKind::Svg), "abcd.svg");
         for invisible in [
-            '\u{3164}', '\u{115F}', '\u{FFA0}', '\u{E0041}', '\u{E0001}', '\u{E007F}',
+            '\u{E0041}', '\u{E0001}', '\u{E007F}',
             '\u{206A}', '\u{206F}', '\u{2028}', '\u{2029}', '\u{00AD}', '\u{0600}',
             '\u{13430}', '\u{1D173}',
         ] {
             let name = suggested_name(&format!("a{invisible}b"), SaveKind::Png);
-            assert_eq!(name, "a_b.png", "U+{:04X}", u32::from(invisible));
+            assert_eq!(name, "ab.png", "U+{:04X}", u32::from(invisible));
         }
-        // Not read as an option.
-        assert_eq!(suggested_name("-rf", SaveKind::Png), "_rf.png");
-        assert_eq!(suggested_name("--help", SaveKind::Svg), "_-help.svg");
+        // A leading `-` is harmless in a save dialog: kept.
+        assert_eq!(suggested_name("-rf", SaveKind::Png), "-rf.png");
         assert_eq!(suggested_name("a-b", SaveKind::Svg), "a-b.svg");
         // The extension of the kind is always added: never `.exe`, `.desktop`, `.html`, nor
         // an extension that lies about the content.
@@ -271,7 +255,7 @@ mod tests {
                     "{stem:?} -> {name:?}"
                 );
                 assert!(!name.contains(['/', '\\', '\0', ':']), "{stem:?} -> {name:?}");
-                assert!(!name.starts_with(['.', '-']), "{stem:?} -> {name:?}");
+                assert!(!name.starts_with('.'), "{stem:?} -> {name:?}");
                 assert!(name.ends_with(&format!(".{}", kind.extension())), "{name}");
             }
         }

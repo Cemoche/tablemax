@@ -37,7 +37,14 @@ export type ErrorKind =
    * Safe mode: nothing of the batch ran; message = the indices of the statements to
    * confirm, comma-separated ("1", "0,2"). Re-run it with `confirmed`.
    */
-  | "confirmationRequired";
+  | "confirmationRequired"
+  /**
+   * The server's TLS certificate failed verification; message = a fixed text per cause
+   * (`CERT_*` in src-tauri/src/driver/tls.rs), never a host name (#588).
+   */
+  | "certificateUntrusted"
+  /** The SSL mode asks for TLS and the server offers none; message = a fixed text (#588). */
+  | "tlsUnavailable";
 
 export interface AppError {
   kind: ErrorKind;
@@ -47,6 +54,11 @@ export interface AppError {
    * ~/.ssh/config) whose key was checked. Absent on every other error.
    */
   host?: string;
+  /**
+   * An `invalid` board save (`boardSave`) only: the id of the widget the message is
+   * about (for two widgets that overlap, the later one). Absent on every other error.
+   */
+  widgetId?: string;
 }
 
 export type CellValue =
@@ -163,6 +175,107 @@ export interface DocumentPage {
   columnsCapped: boolean;
 }
 
+/**
+ * One index of a collection (driver/mongo/info.rs IndexInfoDoc). Texts come from the
+ * server: show them as text, cut ones flagged by `cut`.
+ */
+export interface IndexInfoDoc {
+  name: string;
+  /** The key document on one line, keys in their order. */
+  keysEjson: string;
+  /** "regular", "text", "2dsphere", "2d", "hashed", "wildcard", another server word, or
+   * "compound (<kinds>)". */
+  kind: string;
+  unique: boolean;
+  sparse: boolean;
+  hidden: boolean;
+  /** TTL index: `expireAfterSeconds`. */
+  ttlSeconds: number | null;
+  partialFilterEjson: string | null;
+  collationEjson: string | null;
+  /** Bytes on disk; null without statistics (see `CollectionInfo.unavailable`). */
+  sizeBytes: number | null;
+  /** Accesses since `since`; null without usage statistics (never read it as 0). */
+  ops: number | null;
+  /** ISO 8601 (UTC). */
+  since: string | null;
+  /** The `_id_` index. */
+  idIndex: boolean;
+  /** A text of it (name, keys, filter, collation) was cut. */
+  cut: boolean;
+}
+
+/** Statistics of a collection (driver/mongo/info.rs CollStats); null: not given. */
+export interface CollStats {
+  count: number | null;
+  /** Bytes of uncompressed data. */
+  size: number | null;
+  avgObjSize: number | null;
+  /** Bytes on disk. */
+  storageSize: number | null;
+  nindexes: number | null;
+  totalIndexSize: number | null;
+  capped: boolean;
+}
+
+/** A part of `CollectionInfo` that can be missing (driver/mongo/info.rs InfoPart). */
+export type InfoPart = "options" | "indexes" | "stats" | "indexUsage";
+
+/** Why a part is missing: refused to this account, or failed / not on this server. */
+export interface Unavailable {
+  part: InfoPart;
+  refused: boolean;
+  /** The server's reason, short. */
+  message: string;
+}
+
+/** The structure of a collection or view (driver/mongo/info.rs CollectionInfo). */
+export interface CollectionInfo {
+  kind: ObjectKind;
+  /** null for a view, or when missing (`unavailable`). */
+  stats: CollStats | null;
+  /** In the server's order; empty for a view. */
+  indexes: IndexInfoDoc[];
+  /** The server listed more than 64 indexes: the rest are not here. */
+  indexesCapped: boolean;
+  /** Indented JSON; null without a validator. */
+  validatorEjson: string | null;
+  validatorCut: boolean;
+  validationLevel: string | null;
+  validationAction: string | null;
+  /** The other options, indented JSON; "{}" without any, "" when the options are missing. */
+  optionsEjson: string;
+  optionsCut: boolean;
+  /** A view: what it reads. */
+  viewOn: string | null;
+  /** A view: its pipeline, indented JSON. */
+  pipelineEjson: string | null;
+  pipelineCut: boolean;
+  unavailable: Unavailable[];
+}
+
+/** Statistics of a database (driver/mongo/info.rs DbStats); null: not given. */
+export interface DbStats {
+  collections: number | null;
+  dataSize: number | null;
+  storageSize: number | null;
+  indexes: number | null;
+}
+
+/**
+ * A recent or favorite query of a collection (mongo_queries.rs SavedMongoQuery), kept in
+ * the local app.db per connection + database + collection.
+ */
+export interface SavedMongoQuery {
+  id: number;
+  /** The query bar as the user typed it; run as typed text (the backend checks it again). */
+  query: DocumentQuery;
+  /** null: a recent query. */
+  favoriteName: string | null;
+  /** Milliseconds since the Unix epoch of its last run; the last one run is the highest. */
+  usedAt: number;
+}
+
 /** Redis-only connection settings (store.rs RedisSettings); no secret fields. */
 export interface RedisSettings {
   /** Splits key names into the sidebar's namespace tree; "" = a flat list. Default ":". */
@@ -182,6 +295,22 @@ export interface AppFlags {
  * `color` stores a swatch id "swatch-1".."swatch-6" (see SWATCHES), which maps to the
  * CSS variable `--swatch-N` in styles/tokens.css. `id` is "" for a not-yet-saved connection.
  */
+/**
+ * The one-time notice of the start-up repair of saved connections that held a password in a
+ * saved field (#483, `store::RepairNotice`): connection names only, never a value.
+ */
+export interface RepairNotice {
+  /** A password stored in clear in their settings was moved to the keyring or removed. */
+  repaired: string[];
+  /** Their settings may hold part of a password: to check by hand. */
+  check: string[];
+  /**
+   * Host, user and database rebuilt from an earlier cut-short import (also in `repaired`):
+   * not opened until saved again from their form.
+   */
+  rebuilt: { name: string; host: string }[];
+}
+
 export interface ConnectionConfig {
   id: string;
   name: string;
@@ -274,6 +403,18 @@ export interface ResultSet {
   rows: CellValue[][];
   /** The statement produced more than MAX_RESULT_ROWS rows; only the first ones are here. */
   truncated: boolean;
+  /** Table pages only (`table_page`), when some rows may need it: see RowIds. */
+  rowIds?: RowIds;
+}
+
+/**
+ * The rowid of each row of a table page, apart from its columns: a SQLite table whose row
+ * key may hold NULL (a primary key that is not an INTEGER PRIMARY KEY can). A row with a
+ * NULL key value is found by it: its RowKey ends with `[column, value]`.
+ */
+export interface RowIds {
+  column: string;
+  values: CellValue[];
 }
 
 export interface StatementOutcome {
@@ -479,7 +620,11 @@ export type DdlNote =
   /** MySQL / MariaDB without a strict sql_mode: a type change may truncate values silently. */
   | { kind: "notStrictSqlMode" }
   /** Indexes the commit drops along with a dropped column. */
-  | { kind: "indexesAffected"; names: string[] };
+  | { kind: "indexesAffected"; names: string[] }
+  /** Foreign keys and CHECK constraints the commit drops along with a dropped column (PostgreSQL). */
+  | { kind: "constraintsAffected"; names: string[] }
+  /** A serial column changes type; the sequence it owns keeps its own type (PostgreSQL). */
+  | { kind: "sequenceTypeKept"; column: string; sequence: string; typeName: string };
 
 /** The exact SQL a structure commit runs (never executed by the preview). */
 export interface StructurePreview {
@@ -584,6 +729,44 @@ export interface TransferStart {
   jobId: string;
   fileName: string;
   path: string;
+}
+
+/** transfer/formats.rs LineBreak: the line break after each CSV record. */
+export type LineBreak = "crlf" | "lf";
+
+/**
+ * transfer/export.rs ExportSource: what an export reads. `columns`: the exported columns by
+ * name, in the file's order; empty = every column, in definition order. `table`: every row
+ * through the grid's filters and order; `page`: exactly the page the grid shows; `rows`: the
+ * selected rows, read again by their row key (1,000 at most).
+ */
+export type ExportSource =
+  | {
+      kind: "table";
+      object: ObjectRef;
+      columns: string[];
+      filters: Filter[];
+      combine: FilterCombine;
+      sort: [string, SortDir] | null;
+    }
+  | { kind: "page"; request: PageRequest; columns: string[] }
+  | { kind: "rows"; object: ObjectRef; columns: string[]; keys: RowKey[] };
+
+/**
+ * transfer/export.rs ExportFormat. CSV: `delimiter` one character (`,` `;` tab `|`…),
+ * `nullText` what NULL is written as (64 characters at most). SQL: `table` the table the
+ * INSERTs name when not the exported one, `rowsPerStatement` 1–1000, `createTable` the
+ * exported object's own DDL first (not with another `table`).
+ */
+export type ExportFormat =
+  | { kind: "csv"; delimiter: string; header: boolean; nullText: string; lineBreak: LineBreak; bom: boolean }
+  | { kind: "json" }
+  | { kind: "sql"; table: ObjectRef | null; rowsPerStatement: number; dropTable: boolean; createTable: boolean };
+
+/** transfer/export.rs ExportRequest (`exportStart`). No path: Rust opens the save dialog. */
+export interface ExportRequest {
+  source: ExportSource;
+  format: ExportFormat;
 }
 
 // ---- Key-value family (driver/keyvalue.rs): Redis keys, values and console ----
@@ -980,6 +1163,12 @@ export type ResizeDirection = (typeof RESIZE_DIRECTIONS)[number];
 export interface ProcessInfo {
   /** PostgreSQL pid, MySQL / MariaDB thread id (at most 2^53 − 1). */
   id: number;
+  /**
+   * PostgreSQL: when the session started (µs since the epoch), the identity a kill checks;
+   * null when the account may not read it (that process cannot be killed). Always null on
+   * MySQL / MariaDB, which give no start time.
+   */
+  started: number | null;
   user: string | null;
   /** `address:port` of the client; null for a local socket or a background process. */
   host: string | null;
@@ -997,6 +1186,8 @@ export interface ProcessInfo {
   /** The statement text, cut like a cell. */
   query: string | null;
   idle: boolean;
+  /** A statement is executing now (what Kill Query can stop); false when idle in a transaction. */
+  running: boolean;
   /** Not a client session (PostgreSQL background worker, MySQL system thread). */
   background: boolean;
 }
@@ -1011,9 +1202,31 @@ export interface ProcessList {
 /** Stop the running statement (the session stays) or the whole connection. */
 export type KillAction = "query" | "connection";
 
-/** One kill: the exact statement sent and its error (null: signal sent / thread killed). */
+/** One process to kill, as the list showed it: its id and its start (`ProcessInfo.started`). */
+export interface KillTarget {
+  id: number;
+  started: number | null;
+}
+
+/** The statement a kill would send for one target, for the confirmation (`processesKillSql`). */
+export interface KillStatement {
+  id: number;
+  sql: string;
+  /** Not a client session (replication, autovacuum, the event scheduler…): worth a warning. */
+  background: boolean;
+}
+
+/**
+ * What came of one kill. `notSent`: nothing left for it (the list's own session, not in the
+ * last list read on this session, or the run stopped before it); `lost`: in flight when the
+ * session was cancelled or lost, it may have reached the server.
+ */
+export type KillOutcomeKind = "killed" | "notFound" | "notPermitted" | "notAClient" | "lost" | "notSent" | "failed";
+
+/** One kill: the exact statement sent and what came of it (`error` null exactly when killed). */
 export interface KillOutcome {
   id: number;
   sql: string;
+  kind: KillOutcomeKind;
   error: string | null;
 }

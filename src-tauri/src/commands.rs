@@ -10,23 +10,29 @@ use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::boards::{Board, BoardSaveOutcome, BoardSummary};
+use crate::driver::accounts::{AccountDetail, AccountList, AccountRef};
 use crate::driver::catalog::{Catalog, DbRoutine};
 use crate::driver::ddl::{AlterOp, StructureOutcome, StructurePreview};
 use crate::driver::dml::{ApplyOutcome, RowChange, RowKey};
 use crate::driver::graph::SchemaGraph;
 use crate::driver::meta::TableInfo;
 use crate::driver::mongo::bson_value::DocFormat;
+use crate::driver::mongo::info::{CollectionInfo, DbStats};
 use crate::driver::mongo::query::{DocumentPage, DocumentQuery};
-use crate::driver::query::{Filter, FilterCombine, WherePreview};
-use crate::driver::{DbObject, ObjectRef, PageRequest, ResultSet, RowCount};
+use crate::driver::processes::{KillAction, KillOutcome, KillStatement, KillTarget, ProcessList};
+use crate::driver::query::{Filter, FilterCombine, TablePage, WherePreview};
+use crate::driver::{DbObject, ObjectRef, PageRequest, RowCount};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::history::HistoryEntry;
 use crate::import::{ImportPreview, ImportResult};
 use crate::manager::{ExecEvent, SessionManager, WorkspaceInfo};
+use crate::mongo_queries::SavedMongoQuery;
 use crate::saved_queries::SavedQuery;
 use crate::settings::{self, Settings};
 use crate::store::ConnectionConfig;
 use crate::traffic::Throughput;
+use crate::transfer::export::{self, ExportRequest};
+use crate::transfer::{EventSink, TransferEvent, TransferStart, dialog};
 use crate::value::CellValue;
 
 #[tauri::command]
@@ -34,6 +40,14 @@ pub async fn connections_list(
     state: State<'_, SessionManager>,
 ) -> AppResult<Vec<ConnectionConfig>> {
     state.list_connections().await
+}
+
+/// The one-time notice of the start-up repair of saved connections holding a password (#483).
+#[tauri::command]
+pub async fn connections_repair_notice(
+    state: State<'_, SessionManager>,
+) -> AppResult<crate::store::RepairNotice> {
+    state.repair_notice().await
 }
 
 #[tauri::command]
@@ -269,8 +283,8 @@ pub async fn table_page(
     state: State<'_, SessionManager>,
     workspace_id: String,
     request: PageRequest,
-) -> AppResult<ResultSet> {
-    state.table_page(&workspace_id, &request).await
+) -> AppResult<TablePage> {
+    state.table_page_keyed(&workspace_id, &request).await
 }
 
 /// `filters` may be omitted (no filter), `combine` too (AND). The exact count threshold
@@ -424,6 +438,29 @@ pub async fn document_get(
         .await
 }
 
+/// The structure of a collection or view: indexes with their size and usage, validation
+/// rules, options or view definition, statistics. Reads only; a part the account may not
+/// read is listed in `unavailable`. Stopped by `documents_cancel` of `object`.
+#[tauri::command]
+pub async fn collection_info(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    object: ObjectRef,
+) -> AppResult<CollectionInfo> {
+    state.collection_info(&workspace_id, &object).await
+}
+
+/// The statistics of a database; `null` when the account may not read them. Stopped by
+/// `documents_cancel` of `{schema: database, name: ""}`.
+#[tauri::command]
+pub async fn database_stats(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    database: String,
+) -> AppResult<Option<DbStats>> {
+    state.database_stats(&workspace_id, &database).await
+}
+
 /// Cancels the document reads in flight on `object` (they reject with `cancelled`); a
 /// no-op when there is none. An error when a read still runs after 5 s.
 #[tauri::command]
@@ -433,6 +470,52 @@ pub async fn documents_cancel(
     object: ObjectRef,
 ) -> AppResult<()> {
     state.documents_cancel(&workspace_id, &object).await
+}
+
+/// The recent and favorite queries of `collection` in `database`, most recently used
+/// first. `workspace_id` must be open on `connection_id` (else `Invalid`): a workspace
+/// reaches the queries of its own connection only.
+#[tauri::command]
+pub async fn mongo_queries_list(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    connection_id: String,
+    database: String,
+    collection: String,
+) -> AppResult<Vec<SavedMongoQuery>> {
+    state
+        .mongo_queries_list(&workspace_id, &connection_id, &database, &collection)
+        .await
+}
+
+/// Names saved query `id` as a favorite (saved or renamed), or makes it a recent query
+/// again with no name. Same workspace rule as `mongo_queries_list`.
+#[tauri::command]
+pub async fn mongo_query_favorite(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    connection_id: String,
+    id: i64,
+    name: Option<String>,
+) -> AppResult<()> {
+    state
+        .mongo_query_favorite(&workspace_id, &connection_id, id, name)
+        .await
+}
+
+/// Deletes the recent queries of `collection` in `database`; favorites stay. Same
+/// workspace rule as `mongo_queries_list`.
+#[tauri::command]
+pub async fn mongo_queries_clear(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    connection_id: String,
+    database: String,
+    collection: String,
+) -> AppResult<()> {
+    state
+        .mongo_queries_clear(&workspace_id, &connection_id, &database, &collection)
+        .await
 }
 
 /// Cached per workspace; `refresh` re-reads it from the database.
@@ -607,6 +690,38 @@ pub async fn transfer_cancel(state: State<'_, SessionManager>, job_id: String) -
     state.transfers().cancel(&job_id).await
 }
 
+/// Exports rows to a file chosen in the native save dialog, which this command opens (no
+/// path ever comes from the webview). The request is refused before the dialog when the
+/// export would refuse it (`transfer::export::check`); `None` when the dialog is
+/// cancelled. Otherwise the job has started: its events arrive on `on_event`, and
+/// `transfer_cancel(jobId)` stops it. `confirmed`: for the export of a SQL result (a table
+/// export is a read and never needs one).
+#[tauri::command]
+pub async fn export_start(
+    app: AppHandle,
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    request: ExportRequest,
+    confirmed: bool,
+    on_event: Channel<TransferEvent>,
+) -> AppResult<Option<TransferStart>> {
+    // The database the export is asked on: a switch while the dialog is open (#542) does
+    // not change what is exported.
+    let database = state.workspace_database(&workspace_id)?;
+    export::check(&state, &workspace_id, &request, confirmed).await?;
+    let (stem, kind) = export::suggested(&request);
+    let Some(target) = dialog::pick_save(&app, &stem, kind).await? else {
+        return Ok(None);
+    };
+    let sink: EventSink = Arc::new(move |event| {
+        // A closed webview just drops the event; the job still ends and cleans up.
+        let _ = on_event.send(event);
+    });
+    export::start_export(&state, &workspace_id, request, database, target, sink)
+        .await
+        .map(Some)
+}
+
 /// Refuses diagram commands while they are experimental (`enabled` is
 /// `experimental("diagrams")`); the plan's Task 15 removes this guard.
 fn ensure_diagrams_enabled(enabled: bool) -> AppResult<()> {
@@ -661,6 +776,47 @@ pub async fn diagram_export_save(
         dialog::pick_save_over(&window, &stem, kind).await
     };
     image::save_image(format, &name, bytes.to_vec(), pick).await
+}
+
+// ---- Process List: on a dedicated SQL session (`sql_session_open`), never the browse one.
+
+/// The server's processes, without the list's own session (`Invalid` on SQLite).
+#[tauri::command]
+pub async fn processes_list(
+    state: State<'_, SessionManager>,
+    session_id: String,
+) -> AppResult<ProcessList> {
+    state.processes_list(&session_id).await
+}
+
+/// The exact statements `processes_kill` would send for `targets`, for the confirmation
+/// (nothing is sent).
+#[tauri::command]
+pub async fn processes_kill_sql(
+    state: State<'_, SessionManager>,
+    session_id: String,
+    targets: Vec<KillTarget>,
+    action: KillAction,
+) -> AppResult<Vec<KillStatement>> {
+    state
+        .processes_kill_sql(&session_id, &targets, action)
+        .await
+}
+
+/// Kills `targets`, each independently, behind the safe mode guard; `approved` is the
+/// statements the confirmation showed (`processes_kill_sql`'s `sql`, in order).
+#[tauri::command]
+pub async fn processes_kill(
+    state: State<'_, SessionManager>,
+    session_id: String,
+    targets: Vec<KillTarget>,
+    action: KillAction,
+    confirmed: bool,
+    approved: Option<Vec<String>>,
+) -> AppResult<Vec<KillOutcome>> {
+    state
+        .processes_kill(&session_id, &targets, action, confirmed, approved.as_deref())
+        .await
 }
 
 fn settings_path(app: &AppHandle) -> AppResult<PathBuf> {
@@ -1728,6 +1884,30 @@ pub async fn board_delete(state: State<'_, SessionManager>, board_id: String) ->
     state.board_delete(&board_id).await
 }
 
+/// Opens the dedicated read-only session of a board tab, on the workspace's current
+/// database. Closed by `sql_session_close`, stopped by `sql_cancel`; nothing else runs on it.
+#[tauri::command]
+pub async fn board_session_open(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+) -> AppResult<String> {
+    state.open_board_session(&workspace_id).await
+}
+
+/// Runs one widget query on a board session: the text is checked like a saved widget's
+/// (one read, no side-effect function) and run in a read-only transaction with the
+/// widget time limit. `invalid`: it will not run as it is; `confirmationRequired`: the
+/// connection confirms every query and `confirmed` is false.
+#[tauri::command]
+pub async fn board_query(
+    state: State<'_, SessionManager>,
+    session_id: String,
+    sql: String,
+    confirmed: bool,
+) -> AppResult<crate::driver::StatementOutcome> {
+    state.board_query(&session_id, &sql, confirmed).await
+}
+
 // ---- Completion catalog, routines and database switching ----
 
 #[tauri::command]
@@ -1757,6 +1937,39 @@ pub async fn databases_list(
     workspace_id: String,
 ) -> AppResult<Vec<String>> {
     state.databases_list(&workspace_id).await
+}
+
+// ---- Users and privileges (read only) ----
+
+/// The server's accounts and roles, read on the workspace's browse connection. `Invalid`
+/// on an engine without them (SQLite, documents, keys…), before the connection is used.
+#[tauri::command]
+pub async fn users_list(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+) -> AppResult<AccountList> {
+    state.users_list(&workspace_id).await
+}
+
+/// Attributes, role memberships and privileges of `account` (`NotFound` when the server
+/// does not show it). The account is only ever a bound parameter.
+#[tauri::command]
+pub async fn user_detail(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    account: AccountRef,
+) -> AppResult<AccountDetail> {
+    state.user_detail(&workspace_id, &account).await
+}
+
+/// Stops the workspace's `users_list` / `user_detail` in flight (`Cancelled`); nothing else
+/// on the browse connection is interrupted. `Ok` when none runs.
+#[tauri::command]
+pub async fn users_cancel(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+) -> AppResult<()> {
+    state.users_cancel(&workspace_id).await
 }
 
 /// PostgreSQL only: reconnects the workspace's browse connection to `database`; new SQL

@@ -14,9 +14,11 @@ built and smoke-tested by `.github/workflows/release.yml`:
 | [Windows](#windows) 10 (version 1809 or later) and 11, x64 | `TableMax_<version>_x64-setup.exe` (releases after 0.1.0) |
 | [Linux](#linux) x86_64: Ubuntu 22.04, Debian 12 and newer | `TableMax_<version>_amd64.deb` |
 | [Linux](#linux) x86_64: other distributions | `TableMax_<version>_amd64.AppImage` |
-| macOS | not available yet ([#20](https://github.com/Cemoche/tablemax/issues/20)) |
+| [macOS](#macos) 13.3 or later, Apple Silicon and Intel (experimental) | `TableMax_<version>_universal.dmg` (releases after 0.1.0) |
 
-Each release also has `SHA256SUMS`, the SHA-256 of every package, to check a download.
+Each release also has `SHA256SUMS`, the SHA-256 of every package, to check a download:
+`sha256sum -c SHA256SUMS --ignore-missing` on Linux, `shasum -a 256 -c SHA256SUMS --ignore-missing`
+on macOS, `Get-FileHash` on Windows (below).
 
 ### Windows
 
@@ -67,6 +69,61 @@ TableMax → Uninstall. What stays behind:
   connections in TableMax before uninstalling, or remove the entries ending in
   `.dev.tablemax.app` by hand in the Credential Manager.
 
+### macOS
+
+**Experimental.** `TableMax_<version>_universal.dmg` holds one app for Apple Silicon and Intel
+Macs, for **macOS 13.3 or later**. It has been checked by automated tests only (on macOS 15
+and 26 runners), not yet by a person on a real Mac.
+
+**The app is signed ad hoc and not notarised.** TableMax has no Apple Developer ID, so macOS
+cannot check who made it, and refuses its first launch. Check the file first, then get past
+that refusal once.
+
+1. Download the DMG and `SHA256SUMS` from the same release.
+2. Check the download. In Terminal, in the folder of the two files (`cd ~/Downloads`):
+
+   ```bash
+   shasum -a 256 -c SHA256SUMS --ignore-missing
+   ```
+
+   It must print `TableMax_<version>_universal.dmg: OK` (macOS has no `sha256sum`). `FAILED`
+   or an error: delete the file and download it again, from the Releases page only. `OK`
+   means that the file is the one published on that page, complete and unchanged; it is not
+   a signature and does not say who built it.
+3. Open the DMG and drag TableMax onto Applications **first**, then eject the DMG and start
+   TableMax from Applications. Started from the DMG window or from Downloads, macOS runs it
+   from a read-only temporary copy.
+4. macOS refuses the first launch with a message that Apple could not check TableMax for
+   malware. Close the message (**Done** or **OK**); never choose **Move to Trash**. Then:
+   - **macOS 13 Ventura and 14 Sonoma**: in Finder ▸ Applications, Control-click TableMax ▸
+     **Open**, then **Open** in the dialog. Or System Settings ▸ Privacy & Security ▸
+     **Open Anyway**.
+   - **macOS 15 Sequoia and later**: Control-click no longer helps. After that one refused
+     launch, open System Settings ▸ Privacy & Security; in its Security section, next to the
+     line about TableMax, choose **Open Anyway**, enter your login password, then **Open**.
+
+   From then on TableMax opens without a question. A Mac managed by an organisation may hide
+   **Open Anyway**: ask its administrator.
+
+   A fallback, when Open Anyway is not available: in Terminal,
+   `xattr -dr com.apple.quarantine /Applications/TableMax.app`, then open TableMax. Only for a
+   DMG you downloaded from the Releases page and checked against SHA256SUMS: this skips
+   Apple's malware check for TableMax only. Prefer Open Anyway.
+
+Where things are:
+
+- App data (connections, `settings.json`, the app's `known_hosts`, saved queries):
+  `~/Library/Application Support/io.github.cemoche.tablemax/`.
+- Saved passwords: the login Keychain, service `dev.tablemax.app` (search for it in Keychain
+  Access). Deleting a connection in TableMax deletes its passwords.
+- **After each update, macOS asks again** whether TableMax may use each saved password:
+  enter your login password and choose **Always Allow**. The passwords are kept, not lost:
+  with an ad hoc signature every new build is another app for the Keychain.
+
+Uninstall: quit TableMax and drag it from Applications to the Bin. Your data and your saved
+passwords stay, so that a reinstall finds your connections; to remove them too, delete the
+folder above and the `dev.tablemax.app` entries in Keychain Access.
+
 ### Linux
 
 The Linux packages are built on Ubuntu 22.04, so they run on **Ubuntu 22.04, Debian 12 and
@@ -116,23 +173,51 @@ against the new CLI and that line is updated.
 With Claude Code: **`/release [version]`** (or "make a release") runs the steps below, proposes
 the version from the commits since the last tag, and asks before pushing the tag. By hand:
 
-1. `bash scripts/release-bump.sh <version>` sets the version in `package.json`,
-   `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock`; commit it
-   through a normal issue and PR (that PR also runs the Release build and smoke tests).
-2. Once it is merged: `git tag -a v<version> origin/main -m "TableMax <version>" && git push origin v<version>`
+1. Choose the version. After a pre-release `X.Y.Z-beta.N`, the stable release is `X.Y.(Z+1)`
+   (or higher), never `X.Y.Z`: dpkg ranks `0.2.0-beta.1` above `0.2.0`
+   (`dpkg --compare-versions 0.2.0-beta.1 gt 0.2.0` is true), so apt would not upgrade a beta
+   install to a `0.2.0` `.deb`. `release-bump.sh` refuses a stable `X.Y.Z` once a `vX.Y.Z-*`
+   tag exists (run `git fetch origin --tags` first), and so does the Release workflow on the
+   tag (`scripts/release-check-order.sh`).
+2. `bash scripts/release-bump.sh <version>` sets the version in `package.json`,
+   `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock`. In the same
+   change, write the release notes `docs/release-notes/<version>.md`: what users get, in
+   English, and only what the default build **shows**; never a feature behind an
+   experimental flag or a switched-off capability (the rule and the "do not announce" list:
+   [docs/release-notes/README.md](docs/release-notes/README.md)).
+   `bash scripts/release-notes.sh body <version>` prints the release text as it will be
+   published. Commit both through a normal issue and PR (that PR also runs the Release build
+   and smoke tests).
+3. Once it is merged, before tagging: the exact commit to tag needs a green **CI** run, a
+   green **Portability** run and a green **Frontend on Windows** run. A run on `main` is
+   cancelled while queued when a newer push supersedes it, so check that commit's own runs,
+   not the PR's: `gh run list --commit <sha> --workflow ci.yml` (and `--workflow
+   portability.yml`, `--workflow frontend-windows.yml`) must show a `success`. Cancelled or missing: re-run it on that commit (`gh run rerun <run id>`) and
+   wait for green.
+4. Before the tag, list what it will publish: the four files (`.deb`, AppImage, the
+   **unsigned** Windows installer, the macOS DMG: **macOS experimental, unsigned**, i.e. signed
+   ad hoc and not notarised) and `SHA256SUMS`. Then
+   `git tag -a v<version> <sha> -m "TableMax <version>" && git push origin v<version>`
    (`v<version>-beta.1` and the like make a prerelease).
-3. The Release workflow checks that the tag matches the three versions, builds on Ubuntu
-   22.04 and on Windows, smoke-tests the packages (Ubuntu 24.04; the installer on Windows
-   Server 2022 and 2025: install, start, close, uninstall) and, when every smoke test passed,
-   publishes the GitHub Release with the `.deb`, the AppImage, the Windows installer,
-   `SHA256SUMS` (the three of them) and generated notes. It takes about 20 minutes.
-   A failed run publishes nothing: fix, delete the tag, tag again. Then check the published
-   files: `gh release download v<version>` and `sha256sum -c SHA256SUMS` (three `OK` lines).
+5. The Release workflow checks, in its first minute, that the tag matches the four version
+   files, that the version has release notes and that no pre-release of it was tagged if it is
+   a stable version; builds on Ubuntu 22.04, on Windows and on macOS (universal),
+   smoke-tests the packages (Ubuntu 24.04; the installer on Windows Server 2022 and 2025:
+   install, start, close, uninstall; the DMG on an Apple Silicon and an Intel macOS runner:
+   mount, signature and architectures checked, start, quit) and, when every smoke test
+   passed, publishes the GitHub Release with the `.deb`, the AppImage, the Windows installer,
+   the DMG, `SHA256SUMS` (the four of them) and, as its text, the install and checksum notes
+   followed by `docs/release-notes/<version>.md` (no generated list of PR titles). It takes
+   about 35 minutes (the macOS build is the longest). A failed run publishes nothing: fix,
+   delete the tag, tag again. Then check the published files: `gh release download
+   v<version>` and `sha256sum -c SHA256SUMS` (four `OK` lines, the DMG included).
 
-The Windows installer is published **unsigned**: there is no code-signing certificate, the
-workflow uses no secret besides its job token, and no update signature or update manifest
-is made yet. The release notes say so and give the SmartScreen steps and the checksum check
-of [Download › Windows](#windows); read them on the published release.
+The Windows installer is published **unsigned** and the macOS app **signed ad hoc, not
+notarised**: there is no code-signing certificate and no Apple Developer ID, the workflow
+uses no secret besides its job token, and no update signature or update manifest is made
+yet. The release notes say so and give the SmartScreen and Gatekeeper steps and the checksum
+checks of [Download › Windows](#windows) and [Download › macOS](#macos); read them on the
+published release.
 
 Runtime notes (Linux; for Windows see [Download › Windows](#windows)): saving passwords in
 the keyring needs a Secret Service provider
@@ -158,6 +243,13 @@ pnpm test         # frontend tests (vitest)
 pnpm test:rust    # starts test databases, runs cargo tests
 pnpm lint         # tsc (src + configs) + clippy --all-targets
 ```
+
+### Experimental (developers)
+
+Engines and features still in development are switched off in released builds.
+`TABLEMAX_EXPERIMENTAL=<name>[,<name>…]` turns one on for the contributors working on it
+(`src-tauri/src/flags.rs` lists the names). They are unfinished and may break: never use them
+with data you care about.
 
 ## Contributing
 
@@ -193,18 +285,12 @@ open connection, `Ctrl+Shift+K` shows the list again.
   not open a forwarding port on your machine for anyone to use: TableMax lets only its
   own connections through it, so that other programs and other users of the machine
   do not get to the database host that way. PostgreSQL uses no local port at all.
-  MySQL and MariaDB use one for the instant each connection is made, and MongoDB keeps
-  one for as long as the connection is open, protected by a secret: on both, a
-  connection is only served when it comes from TableMax's own process. That check is
+  MySQL and MariaDB use one for the instant each connection is made, protected by a
+  secret: a connection is only served when it comes from TableMax's own process. That check is
   tested on Linux, macOS and Windows; through a real SSH server, on Linux only. It
   stops other users of the machine; a program running as you could in theory still get
   one of its own connections accepted (on Linux, by handing TableMax a socket over the
   session bus), and any local program can slow these connections down.
-- **MongoDB** (experimental, shown only with `TABLEMAX_EXPERIMENTAL=mongodb`): MongoDB
-  4.4 or newer (older servers are refused with an explanation). TLS modes `disable`,
-  `require` and `verify-full`, checked against the bundled Mozilla roots or the CA file
-  (not the system store: a server signed by a company CA needs its CA file). Through an
-  SSH tunnel only one host, without `mongodb+srv://`, `replicaSet` or `verify-full`.
 - **Groups**: connections can be filed under a group; groups fold in the connection list.
 - **URLs**: "Copy URL" in the form (never includes the password) and "Import from URL…" in the form
   (`postgresql://`, `mysql://`, `mariadb://`, `sqlite://`; `sslmode`, `ssh`, `ssh-auth`
@@ -481,7 +567,6 @@ differences are in the last column.
 | | `Ctrl+Shift+H` | Show the query history | |
 | | `Ctrl+R` | Reload the sidebar and the table data | |
 | | `Ctrl+Shift+R` | Reconnect the connection shown (connects a disconnected one) | |
-| | `Ctrl+.` | Process list of the connection's server (where available) | |
 | | `Ctrl+=` (`Ctrl+Shift+=`, `Ctrl+Num +`) / `Ctrl+-` (`Ctrl+Num −`) | Larger / smaller data and editor fonts | |
 | Workspace | `Ctrl+Shift+D` | Split the workspace into two panes, or close the split | |
 | | `F6` | Next pane | |
