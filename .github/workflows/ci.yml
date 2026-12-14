@@ -46,6 +46,59 @@ jobs:
       - name: Type check (the TypeScript half of pnpm lint)
         run: pnpm exec tsc --noEmit && pnpm exec tsc -p tsconfig.node.json --noEmit
 
+  layout:
+    # The built frontend in a real browser engine, with a fake backend (tests/layout/, #590):
+    # geometry only (squeezed, clipped, covered or overlapping controls), no screenshot. Linux
+    # only; Chromium's headless shell (WebKit, the engine of the Linux and macOS webviews,
+    # needs GStreamer and more system packages: not added yet).
+    name: Layout (built frontend in Chromium)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          check-latest: true
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Playwright version (browser cache key)
+        id: playwright
+        run: echo "version=$(pnpm exec playwright --version | awk '{ print $2 }')" >>"$GITHUB_OUTPUT"
+      - name: Browser cache
+        id: browsers
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-chromium-shell
+      - name: Chromium headless shell and its system libraries
+        timeout-minutes: 4
+        env:
+          CACHED: ${{ steps.browsers.outputs.cache-hit }}
+        run: |
+          if [[ "$CACHED" == "true" ]]; then
+            pnpm exec playwright install-deps chromium
+          else
+            pnpm exec playwright install --with-deps --only-shell chromium
+          fi
+      - name: Type check of the suite
+        run: pnpm exec tsc -p tests/layout/tsconfig.json
+      - name: Build and run the layout suite
+        run: pnpm test:layout
+        env:
+          CI: "true"
+      - name: Playwright report and traces
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: layout-report
+          path: target/layout/
+          retention-days: 7
+          if-no-files-found: ignore
+
   backend:
     name: Backend (clippy, cargo test with test databases)
     runs-on: ubuntu-24.04
