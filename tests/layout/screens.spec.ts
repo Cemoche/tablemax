@@ -59,6 +59,8 @@ const THREE = [
     host: "db-replica-07.analytics.eu-west.internal.example.test",
     group: "Analytics and reporting databases of the data platform team",
     ssh: { host: "bastion", port: 2222, user: "deploy", auth: "agent", keyFile: null, secretMode: "none" },
+    // Behind the bastion without TLS: the longest indicator text, "Not encrypted past the SSH server" (#612).
+    ssl: { mode: "disable", caFile: null, certFile: null, keyFile: null },
   }),
   // Remote, direct, TLS disabled: the "Not encrypted" indicator of PR #610 once it is on main.
   connection({

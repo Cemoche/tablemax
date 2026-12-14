@@ -6,7 +6,7 @@ import { useConnections } from "../../stores/connections";
 import { type Workspace, capabilitiesOf } from "../../stores/workspaces";
 import { ConnectionPopover, engineLabel } from "./ConnectionPopover";
 import { tagClass, tintClass } from "./swatch";
-import { TlsIndicator, riskOf, tlsRiskLabel } from "./TlsIndicator";
+import { TlsIndicator, liveSecurity, riskOf, tlsRiskLabel } from "./TlsIndicator";
 import { formatRate, useThroughput } from "./throughput";
 
 const s = strings.statusPill;
@@ -121,7 +121,8 @@ export function StatusPill({ workspace, connectError = null, onEditConnection }:
   useEffect(() => {
     if (!counted) setFocusedRate(null);
   }, [counted]);
-  const risk = riskOf(cfg);
+  // An open session shows what it negotiated; otherwise the saved mode speaks (#612).
+  const risk = riskOf(cfg, liveSecurity(workspace));
   const name = [tagLabel, text, risk ? tlsRiskLabel(risk) : null, nameRate ? s.rateLabel(nameRate) : null]
     .filter(Boolean)
     .join(s.tagSeparator);

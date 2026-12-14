@@ -65,6 +65,7 @@ const cfg = (kind: DriverKind): ConnectionConfig => ({
 });
 const info = (kind: DriverKind, id: string, database: string | null = "app"): WorkspaceInfo => ({
   workspaceId: id,
+  security: { tls: "unknown" as const, sshTunnel: false },
   connectionId: "c1",
   dialect: dialectOf[kind],
   capabilities: rustCaps(kind),

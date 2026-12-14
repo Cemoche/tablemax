@@ -10,11 +10,11 @@ use tablemax_lib::driver::catalog::{Catalog, DbRoutine, RoutineKind};
 use tablemax_lib::driver::mysql::connect_mysql;
 use tablemax_lib::driver::postgres::connect_postgres;
 use tablemax_lib::driver::sqlite::connect_sqlite;
-use tablemax_lib::driver::tls::SslConfig;
+use tablemax_lib::driver::tls::{SslConfig, TlsState};
 use tablemax_lib::driver::query::Statement;
 use tablemax_lib::driver::{ConnectParams, DriverKind, ObjectKind, ObjectRef, Session};
 use tablemax_lib::error::ErrorKind;
-use tablemax_lib::manager::SessionManager;
+use tablemax_lib::manager::{SessionManager, SessionSecurity};
 use tablemax_lib::secrets::MemorySecretStore;
 use tablemax_lib::ssh::known_hosts::KnownHosts;
 use tablemax_lib::store::{ConnectionConfig, ConnectionStore, EnvTag, PasswordMode};
@@ -509,6 +509,12 @@ async fn pg_switch_database() {
         let id = save(&m, &url, DriverKind::Postgres).await;
         let ws = m.mgr.open_workspace(&id, None, None, None).await.unwrap();
         assert_eq!(ws.database.as_deref(), Some(original_db.as_str()));
+        // #612: the test server offers TLS, the saved mode is prefer, no tunnel.
+        let direct = SessionSecurity {
+            tls: TlsState::Unverified,
+            ssh_tunnel: false,
+        };
+        assert_eq!(ws.security, direct);
         let old_sql = m.mgr.open_sql_session(&ws.workspace_id).await.unwrap();
         assert!(
             m.mgr
@@ -552,6 +558,8 @@ async fn pg_switch_database() {
         assert_eq!(info.workspace_id, ws.workspace_id);
         assert_eq!(info.connection_id, ws.connection_id);
         assert_eq!(info.database.as_deref(), Some(other));
+        // A new browse connection: its own handshake, reported (#612).
+        assert_eq!(info.security, direct);
 
         // Browsing reads the new database.
         let schemas = m
@@ -609,6 +617,7 @@ async fn pg_switch_database() {
         let info = m.mgr.reconnect_workspace(&ws.workspace_id).await.unwrap();
         assert_eq!(info.workspace_id, ws.workspace_id);
         assert_eq!(info.database.as_deref(), Some(other));
+        assert_eq!(info.security, direct);
         let schemas = m
             .mgr
             .browse(&ws.workspace_id)

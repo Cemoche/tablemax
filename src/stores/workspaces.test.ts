@@ -54,6 +54,7 @@ const PG_CAPS: Capabilities = { ...sqlCapabilities("postgres") };
 /** The backend's WorkspaceInfo; capabilities follow the dialect unless given. */
 const info = (over: Partial<WorkspaceInfo> = {}): WorkspaceInfo => ({
   workspaceId: "w1",
+  security: { tls: "unknown" as const, sshTunnel: false },
   connectionId: "c1",
   dialect: "postgres",
   serverVersion: "16",
@@ -1782,4 +1783,22 @@ test("engine_offers: what the engines this build connects to offer, experimental
   const reported = { dialect: "postgres" as const, kind: "postgres" as const, capabilities: { ...PG_CAPS, processes: true } };
   expect(engineOffers("processes", off, [reported])).toBe(true);
   expect(engineOffers("processes", off, [{ ...reported, capabilities: PG_CAPS }])).toBe(false);
+});
+
+test("the session's negotiated TLS state is kept on open, refreshed by a reconnect and a database switch, dropped on a failed one (#612)", async () => {
+  const off = { tls: "off" as const, sshTunnel: false };
+  const tls = { tls: "unverified" as const, sshTunnel: false };
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue(info({ security: off }));
+  vi.mocked(ipc.schemasList).mockResolvedValue(["public"]);
+  const id = await open();
+  expect(ws().security).toEqual(off);
+  vi.mocked(ipc.workspaceReconnect).mockResolvedValue(info({ security: tls }));
+  await useWorkspaces.getState().reconnectWorkspace(id);
+  expect(ws().security).toEqual(tls);
+  vi.mocked(ipc.workspaceSwitchDatabase).mockResolvedValue(info({ database: "other", security: off }));
+  await useWorkspaces.getState().switchDatabase(id, "other");
+  expect(ws().security).toEqual(off);
+  vi.mocked(ipc.workspaceReconnect).mockRejectedValue({ kind: "connection", message: "refused" });
+  await expect(useWorkspaces.getState().reconnectWorkspace(id)).rejects.toMatchObject({ message: "refused" });
+  expect(ws()).toMatchObject({ status: "disconnected", security: null });
 });
