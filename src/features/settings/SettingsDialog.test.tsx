@@ -2,8 +2,11 @@ import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
-import { KEYMAP_ACTIONS, useAction } from "../../lib/keymap";
+import { KEYMAP_ACTIONS, actionCapability, useAction } from "../../lib/keymap";
 import { strings } from "../../lib/strings";
+import type { Workspace } from "../../stores/workspaces";
+import { sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
+import { useFlags } from "../../stores/flags";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { SettingsDialog } from "./SettingsDialog";
 
@@ -20,6 +23,8 @@ beforeEach(() => {
   platform.mac = false;
   delete document.documentElement.dataset.theme;
   useSettings.setState({ settings: DEFAULT_SETTINGS, confirmed: DEFAULT_SETTINGS, loaded: true, error: null });
+  useFlags.setState({ mongodb: false, sqlserver: false, redis: false, clickhouse: false });
+  useWorkspaces.setState({ workspaces: [] });
   vi.mocked(ipc.settingsSet).mockImplementation(async (s) => s);
   vi.mocked(ipc.appVersion).mockResolvedValue("1.2.3");
 });
@@ -398,13 +403,37 @@ const shortcutOf = (label: string) => screen.getByText(label).closest("li")?.que
 test("lists every keymap action with the platform's modifier names", async () => {
   setup();
   await openSection(SEC.keymap);
-  for (const a of KEYMAP_ACTIONS) expect(screen.getByText(a.label)).toBeInTheDocument();
+  // Every action but those of a feature no engine of this build offers (hidden_actions_not_listed).
+  for (const a of KEYMAP_ACTIONS) if (actionCapability(a.id) === null) expect(screen.getByText(a.label)).toBeInTheDocument();
   // jsdom is not macOS: Mod reads Ctrl.
   expect(shortcutOf(strings.keymap["editor.run"])).toBe("Ctrl+Enter");
   expect(shortcutOf(strings.keymap["editor.runAll"])).toBe("Ctrl+Shift+Enter");
   expect(shortcutOf(strings.keymap["settings.open"])).toBe("Ctrl+,");
   expect(shortcutOf(strings.keymap["query.new"])).toBe("Ctrl+T");
   expect(screen.getByRole("dialog").textContent).not.toMatch(/Mod/);
+});
+
+test("hidden_actions_not_listed: the Keymap section leaves out the actions of a feature no engine offers, until one does", async () => {
+  const label = strings.keymap["processes.open"];
+  const { unmount } = render(<SettingsDialog onClose={vi.fn()} />);
+  await openSection(SEC.keymap);
+  expect(screen.queryByText(label)).toBeNull();
+  expect(screen.getByRole("dialog").textContent).not.toContain("Ctrl+.");
+  unmount();
+  // A connection that reports the capability (a later build) brings the action back.
+  const ws = { id: "w1", dialect: "postgres", kind: "postgres", capabilities: { ...sqlCapabilities("postgres"), processes: true } };
+  useWorkspaces.setState({ workspaces: [ws as unknown as Workspace] });
+  await setupKeymap();
+  expect(shortcutOf(label)).toBe("Ctrl+.");
+});
+
+test("hidden_action_keeps_its_key: its combination is refused to another action without naming the hidden action", async () => {
+  await setupKeymap();
+  await userEvent.click(changeButton(paletteLabel));
+  await userEvent.keyboard("{Control>}.{/Control}");
+  expect(screen.getByText(strings.settings.shortcutConflict(strings.settings.reservedKeysOwner))).toBeInTheDocument();
+  expect(screen.getByRole("dialog").textContent).not.toContain(strings.keymap["processes.open"]);
+  expect(ipc.settingsSet).not.toHaveBeenCalled();
 });
 
 test("the keyboard list shows a custom combination, and the default for an invalid entry", async () => {

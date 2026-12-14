@@ -258,3 +258,55 @@ test("a widget without a title is still a named region", () => {
   render(<WidgetFrame widget={widget({ title: "" })} run={run()} onRefresh={refresh} />);
   expect(screen.getByRole("region", { name: F.untitled })).toBeInTheDocument();
 });
+
+test("menu_offers_edit_duplicate_delete_refresh", async () => {
+  vi.useRealTimers();
+  const user = userEvent.setup();
+  const E = strings.boards.edit;
+  const onEdit = vi.fn();
+  const onDuplicate = vi.fn();
+  const onDelete = vi.fn();
+  const view = show(ok(42), { onEdit, onDuplicate, onDelete });
+  const menuButton = within(frame()).getByRole("button", { name: F.actions });
+  await user.click(menuButton);
+  // Refresh first (where it was), the destructive entry last.
+  expect(screen.getAllByRole("menuitem").map((i) => i.textContent)).toEqual([F.refresh, E.edit, E.duplicate, E.delete]);
+  // By keyboard: the arrows reach every entry, Enter chooses; the focus is back on the menu
+  // button before the action runs (a dialog it opens returns the focus there).
+  await user.keyboard("{ArrowDown}");
+  expect(screen.getByRole("menuitem", { name: E.edit })).toHaveFocus();
+  onEdit.mockImplementation(() => expect(menuButton).toHaveFocus());
+  await user.keyboard("{Enter}");
+  expect(onEdit).toHaveBeenCalledExactlyOnceWith("w1");
+  expect(screen.queryByRole("menu")).toBeNull();
+  await user.click(menuButton);
+  await user.keyboard("{ArrowDown}{ArrowDown}{Enter}");
+  expect(onDuplicate).toHaveBeenCalledExactlyOnceWith("w1");
+  await user.click(menuButton);
+  await user.keyboard("{End}{Enter}");
+  expect(onDelete).toHaveBeenCalledExactlyOnceWith("w1");
+  expect(refresh).not.toHaveBeenCalled();
+  view.unmount();
+
+  // Off, with the reason: in the menu, focusable, and choosing them does nothing.
+  show(ok(42), { onEdit, onDuplicate, onDelete, duplicateOff: E.full(50), deleteOff: E.locked });
+  await user.click(within(frame()).getByRole("button", { name: F.actions }));
+  const duplicate = screen.getByRole("menuitem", { name: E.duplicate });
+  const remove = screen.getByRole("menuitem", { name: E.delete });
+  expect(duplicate).toHaveAttribute("aria-disabled", "true");
+  expect(duplicate).toHaveAttribute(TIP_ATTR, E.full(50));
+  expect(remove).toHaveAttribute(TIP_ATTR, E.locked);
+  expect(screen.getByRole("menuitem", { name: E.edit })).not.toHaveAttribute("aria-disabled");
+  await user.click(duplicate);
+  await user.click(remove);
+  expect(onDuplicate).toHaveBeenCalledTimes(1);
+  expect(onDelete).toHaveBeenCalledTimes(1);
+});
+
+test("a frame given no edit actions offers Refresh only", async () => {
+  vi.useRealTimers();
+  const user = userEvent.setup();
+  show(ok(42));
+  await user.click(within(frame()).getByRole("button", { name: F.actions }));
+  expect(screen.getAllByRole("menuitem").map((i) => i.textContent)).toEqual([F.refresh]);
+});

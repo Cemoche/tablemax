@@ -11,8 +11,14 @@ export const boxRowClass = "grid h-7 grid-cols-[calc(104px-0.5rem-1px)_minmax(0,
 export const labelClass = "truncate text-right text-text-2";
 /** A label inside the field column (Port next to Host, Tag next to the colours). */
 export const inlineLabelClass = "shrink-0 text-text-2";
-export const fieldClass =
-  "h-7 w-full min-w-0 rounded-md border border-pill-border bg-search px-2 text-text outline-none placeholder:text-text-2 focus-visible:focus-ring read-only:text-text-2 disabled:opacity-50";
+/**
+ * A field without its width, for a fixed-width one (`w-40 shrink-0`) beside another field:
+ * Tailwind 4 writes `.w-full` after `.w-24`…`.w-56`, so `w-full` would win whatever the class
+ * order and squeeze the field beside it to its padding (#589).
+ */
+export const fieldBaseClass =
+  "h-7 min-w-0 rounded-md border border-pill-border bg-search px-2 text-text outline-none placeholder:text-text-2 focus-visible:focus-ring read-only:text-text-2 disabled:opacity-50";
+export const fieldClass = `${fieldBaseClass} w-full`;
 /**
  * A button without its text colour, for a coloured variant (`text-danger-text`): Tailwind
  * orders `.text-text` / `.text-icon` after `.text-danger-text`, so one colour per button (#129).

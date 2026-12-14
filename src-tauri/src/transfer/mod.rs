@@ -13,6 +13,7 @@
 
 pub mod csv_in;
 pub mod dialog;
+pub mod export;
 pub mod file;
 pub mod formats;
 pub mod jobs;

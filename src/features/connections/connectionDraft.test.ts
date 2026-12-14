@@ -1,8 +1,15 @@
 import { describe, expect, test } from "vitest";
 import type { ConnectionConfig, SshSettings } from "../../lib/types";
 import { strings } from "../../lib/strings";
+import { defaultSslModeFor, sslModesFor } from "../../lib/ssl";
 import {
   blankConnection,
+  clickHousePortFor,
+  defaultModeFor,
+  editDraft,
+  isNativeClickHousePort,
+  takesClientCert,
+  withClickHousePort,
   blankMongo,
   blankRedis,
   connectionSubtitle,
@@ -18,6 +25,7 @@ import {
   redisSeparatorError,
   sameDraft,
   sqliteFileDraft,
+  sslChoiceOf,
   sslModePicked,
   takeUriPassword,
   tidyHost,
@@ -553,5 +561,195 @@ describe("Redis drafts (#297)", () => {
   test("forBackend sends a Redis connection as the form holds it", () => {
     const r = redis({ database: "3", redis: { separator: "" } });
     expect(forBackend(r, null, null)).toBe(r);
+  });
+});
+
+describe("ClickHouse drafts (plan ClickHouse step 1, Task 12)", () => {
+  const ssl = (mode: ConnectionConfig["ssl"]["mode"]) => ({ ...blankConnection().ssl, mode });
+  /** A new connection switched to ClickHouse the way the form does it (`editDraft`), then edited. */
+  const ch = (over: Partial<ConnectionConfig> = {}): ConnectionConfig => {
+    const blank = blankConnection();
+    return editDraft(editDraft(blank, driverPatch(blank, "clickHouse"), null), over, null);
+  };
+
+  test("clickhouse_ssl_defaults_mirror_rust", () => {
+    // `tls::default_ssl_mode_for(ClickHouse, host, over_ssh)` and `is_local_host` (tls.rs):
+    // disable for a local host or through SSH, verify-full for a remote host reached
+    // directly. The rows of `default_ssl_mode_for_clickhouse` come first. "Local" is the
+    // shared `isLocalHost` (ssl.ts), never a look-alike name.
+    const local = ["localhost", "LocalHost", "127.0.0.1", "127.1.2.3", "::1", "[::1]", "0:0:0:0:0:0:0:1", "/var/run/ch"];
+    const remote = [
+      "ch.example.com",
+      "10.0.0.5",
+      "0.0.0.0",
+      "192.168.1.10",
+      "::2",
+      "[fe80::1]",
+      "localhost.evil.com",
+      "localhost.",
+      "127.0.0.1.nip.io",
+      "127.0.0.256",
+      "evil-localhost",
+      "128.0.0.1",
+    ];
+    const rows: [string, boolean, "disable" | "verifyFull"][] = [
+      ["ch.example.com", false, "verifyFull"],
+      ["ch.example.com", true, "disable"],
+      ["localhost", false, "disable"],
+      ["127.0.0.1", true, "disable"],
+      ...local.flatMap((h): [string, boolean, "disable"][] => [[h, false, "disable"], [h, true, "disable"]]),
+      ...remote.flatMap((h): [string, boolean, "disable" | "verifyFull"][] => [[h, false, "verifyFull"], [h, true, "disable"]]),
+    ];
+    for (const [host, overSsh, expected] of rows) {
+      const why = `${host} ssh=${overSsh}`;
+      expect(defaultSslModeFor("clickHouse", host, overSsh), why).toBe(expected);
+      // What a new ClickHouse connection starts with in the form, and its port.
+      const draft = ch({ host, ssh: overSsh ? ssh() : null });
+      expect(draft.ssl.mode, why).toBe(expected);
+      expect(defaultModeFor(draft), why).toBe(expected);
+      expect(sslModePicked(draft, false), why).toBe(false);
+      expect(draft.port, why).toBe(expected === "disable" ? 8123 : 8443);
+      expect(sslModesFor("clickHouse"), why).toContain(draft.ssl.mode);
+    }
+  });
+
+  test("ssl_modes_without_prefer: the four ClickHouse modes are kept as picked", () => {
+    expect(sslModesFor("clickHouse")).toEqual(["disable", "require", "verifyCa", "verifyFull"]);
+    const remote = ch({ host: "ch.example.com" });
+    for (const mode of ["disable", "require", "verifyCa", "verifyFull"] as const) {
+      expect(withSslChoice(remote, mode).ssl.mode, mode).toBe(mode);
+      expect(normalize({ ...remote, ssl: ssl(mode) }).ssl.mode, mode).toBe(mode);
+    }
+  });
+
+  test("prefer_becomes_disable when stored; carried over from another driver it is the host's default", () => {
+    const remote = ch({ host: "ch.example.com" });
+    const local = ch({ host: "localhost" });
+    // As the plan says: a STORED prefer is disable, for a local host and a remote one alike
+    // (the form then shows the clear-text warning for the remote one: ConnectionForm.test.tsx).
+    expect(normalize({ ...remote, ssl: ssl("prefer") }).ssl.mode).toBe("disable");
+    expect(normalize({ ...local, ssl: ssl("prefer") }).ssl.mode).toBe("disable");
+    // ...and it stays the form's choice: another edit does not move it.
+    const stored = { ...remote, ssl: ssl("prefer") };
+    expect(sslModePicked(stored, false)).toBe(true);
+    expect(sslChoiceOf(stored, false)).toBe("disable");
+    expect(editDraft(normalize(stored), { name: "x" }, sslChoiceOf(stored, false)).ssl.mode).toBe("disable");
+    expect(sslChoiceOf({ ...local, ssl: ssl("prefer") }, false)).toBeNull();
+    // Loading never moves the port: a stored 8443 with prefer stays 8443 (an HTTP request to
+    // an HTTPS port fails; a silent 8123 would send everything in clear text).
+    expect(normalize({ ...remote, port: 8443, ssl: ssl("prefer") }).port).toBe(8443);
+    // A prefer chosen on another driver and carried over by a switch (review of #558): the
+    // ClickHouse default for the host, never plain HTTP to a remote host.
+    expect(withSslChoice(remote, "prefer").ssl.mode).toBe("verifyFull");
+    expect(withSslChoice(local, "prefer").ssl.mode).toBe("disable");
+    const pg = { ...blankConnection(), host: "ch.example.com", ssl: ssl("prefer") };
+    const choice = sslChoiceOf(pg, false);
+    expect(choice).toBe("prefer");
+    expect(editDraft(pg, driverPatch(pg, "clickHouse"), choice)).toMatchObject({ ssl: { mode: "verifyFull" }, port: 8443 });
+    const pgSsh = { ...pg, ssh: ssh() };
+    expect(editDraft(pgSsh, driverPatch(pgSsh, "clickHouse"), "prefer")).toMatchObject({ ssl: { mode: "disable" }, port: 8123 });
+    // Redis does the same.
+    expect(editDraft(pg, driverPatch(pg, "redis"), choice).ssl.mode).toBe("verifyFull");
+    // A value written by hand that is no mode: the default for the host, not the first mode.
+    const bogus = "verify-everything" as ConnectionConfig["ssl"]["mode"];
+    expect(normalize({ ...remote, ssl: ssl(bogus) }).ssl.mode).toBe("verifyFull");
+    expect(normalize({ ...remote, ssl: ssl(bogus), ssh: ssh() }).ssl.mode).toBe("disable");
+    expect(normalize({ ...local, ssl: ssl(bogus) }).ssl.mode).toBe("disable");
+  });
+
+  test("default_port_follows_tls_until_edited", () => {
+    expect(clickHousePortFor("disable")).toBe(8123);
+    for (const mode of ["require", "verifyCa", "verifyFull"] as const) expect(clickHousePortFor(mode)).toBe(8443);
+    // A new local connection: HTTP on 8123; a TLS mode picked: 8443; back to disable: 8123.
+    let c = ch();
+    expect(c).toMatchObject({ host: "localhost", port: 8123, ssl: { mode: "disable" } });
+    c = withClickHousePort(c, { ...c, ssl: ssl("verifyFull") });
+    expect(c.port).toBe(8443);
+    c = withClickHousePort(c, { ...c, ssl: ssl("require") });
+    expect(c.port).toBe(8443);
+    c = withClickHousePort(c, { ...c, ssl: ssl("disable") });
+    expect(c.port).toBe(8123);
+    // The default following the host moves the port too, while it is a default.
+    c = editDraft(c, { host: "ch.example.com" }, null);
+    expect(c).toMatchObject({ port: 8443, ssl: { mode: "verifyFull" } });
+    c = editDraft(c, { ssh: ssh() }, null);
+    expect(c).toMatchObject({ port: 8123, ssl: { mode: "disable" } });
+    // A typed port is the user's: no TLS change moves it, whatever it is.
+    for (const typed of [18123, 9000, 443, 80, 8124]) {
+      let t = editDraft(ch(), { port: typed }, null);
+      expect(t.port).toBe(typed);
+      t = withClickHousePort(t, { ...t, ssl: ssl("verifyFull") });
+      expect(t.port, `${typed}`).toBe(typed);
+      t = editDraft(t, { host: "ch.example.com" }, null);
+      expect(t.port, `${typed}`).toBe(typed);
+    }
+    // 8443 typed while on disable is not 8123's default: it stays when TLS is turned on and off.
+    let https = editDraft(ch(), { port: 8443 }, null);
+    https = withClickHousePort(https, { ...https, ssl: ssl("verifyFull") });
+    expect(https.port).toBe(8443);
+    // The port never changes the TLS mode.
+    expect(editDraft(ch(), { port: 8443 }, null).ssl.mode).toBe("disable");
+    expect(editDraft(ch({ host: "ch.example.com" }), { port: 8123 }, null).ssl.mode).toBe("verifyFull");
+    // Other drivers: the port is never touched by a TLS change.
+    const pg = blankConnection();
+    expect(withClickHousePort(pg, { ...pg, ssl: ssl("verifyFull") }).port).toBe(5432);
+    // Leaving ClickHouse gives the other engine its port.
+    expect(editDraft(c, driverPatch(c, "postgres"), null).port).toBe(5432);
+  });
+
+  test("native_port_warns: 9000 and 9440 are the native protocol's", () => {
+    expect(isNativeClickHousePort(9000)).toBe(true);
+    expect(isNativeClickHousePort(9440)).toBe(true);
+    for (const p of [8123, 8443, 18123, 9001, 0]) expect(isNativeClickHousePort(p), `${p}`).toBe(false);
+  });
+
+  test("the Host is a server name or an IP address: a URL or user:password@host typed there is held", () => {
+    for (const host of ["ch.example.com", "10.0.0.5", "::1", "[fe80::1]", " ch.example.com "]) {
+      expect(hostProblem(ch({ host })), host).toBeNull();
+    }
+    for (const host of [
+      "clickhouse://u:PW@ch.example.com",
+      "u:PW@ch.example.com",
+      "u@ch",
+      "ch/db",
+      "ch db",
+      "/var/run/ch",
+      // Review of #558: nothing a host name holds, and the field is saved.
+      "ch\\db",
+      "ch;readonly=0",
+      "ch?x",
+      "ch#x",
+      "ch\u0001x",
+      "ch\u007f",
+    ]) {
+      expect(hostProblem(ch({ host })), host).toBe(strings.form.hostOnly);
+      expect(hostProblem(ch({ host, ssh: ssh() })), host).toBe(strings.form.hostOnly);
+    }
+  });
+
+  test("password storages: keyring, ask or none; none goes back to the keyring on another SQL engine", () => {
+    const c = ch();
+    expect(c).toMatchObject({ kind: "clickHouse", passwordMode: "keyring", database: null, mongo: null, redis: null });
+    const none = { ...c, passwordMode: "none" as const };
+    expect(driverPatch(none, "clickHouse").passwordMode).toBe("none");
+    expect(driverPatch(none, "postgres").passwordMode).toBe("keyring");
+    expect(driverPatch(none, "redis").passwordMode).toBe("none");
+    expect(driverPatch({ ...c, passwordMode: "ask" }, "mySql").passwordMode).toBe("ask");
+    // A PostgreSQL URL imported over a ClickHouse draft without a password.
+    expect(withUrlImport(none, { kind: "postgres", host: "db" }).passwordMode).toBe("keyring");
+    expect(withUrlImport(none, { kind: "clickHouse", host: "ch" }).passwordMode).toBe("none");
+    expect(withUrlImport(none, { kind: "clickHouse", host: "ch" }, "pw").passwordMode).toBe("keyring");
+  });
+
+  test("a client certificate and key are kept: ClickHouse takes them (spec §4, shared tls.rs)", () => {
+    expect(takesClientCert("clickHouse")).toBe(true);
+    const withCert = { ...blankConnection(), ssl: { mode: "verifyFull" as const, caFile: "/ca", certFile: "/c", keyFile: "/k" } };
+    expect(driverPatch(withCert, "clickHouse").ssl).toBeUndefined();
+  });
+
+  test("forBackend sends the user as typed: empty is the server's default user", () => {
+    const c = ch({ host: "ch.example.com", user: "" });
+    expect(forBackend(c, null, null)).toBe(c);
+    expect(forBackend(c, null, null).user).toBe("");
   });
 });

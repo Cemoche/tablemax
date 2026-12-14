@@ -5,10 +5,11 @@ import { strings } from "../../lib/strings";
 import { tip, tipIfCut } from "../../lib/tooltip";
 import type { Widget } from "../../lib/types";
 import type { WidgetRun } from "../../stores/boardRuns";
-import { MenuButton } from "../grid/MenuButton";
+import { type MenuEntry, MenuButton } from "../grid/MenuButton";
 import { WidgetBody } from "./widgets/WidgetBody";
 
 const F = strings.boards.frame;
+const E = strings.boards.edit;
 
 /** An error message is database text of any length: this much of it is shown. */
 export const MAX_MESSAGE_CHARS = 300;
@@ -78,6 +79,16 @@ export interface WidgetFrameProps {
   refreshOff?: string | null;
   /** Outside the viewport: the frame and its title only, nothing of the result is drawn. */
   offscreen?: boolean;
+  /** Opens the widget editor on this widget ("Edit" in the menu; none: no such entry). */
+  onEdit?: (widgetId: string) => void;
+  /** Adds a copy of this widget below it ("Duplicate"; none: no such entry). */
+  onDuplicate?: (widgetId: string) => void;
+  /** Asks to delete this widget ("Delete"; none: no such entry). */
+  onDelete?: (widgetId: string) => void;
+  /** Why Duplicate cannot act now (the board is full, its layout locked); none: it can. */
+  duplicateOff?: string | null;
+  /** Why Delete cannot act now (the layout is locked); none: it can. */
+  deleteOff?: string | null;
 }
 
 /**
@@ -103,6 +114,11 @@ export const WidgetFrame = memo(function WidgetFrame({
   dragHandleProps,
   refreshOff = null,
   offscreen = false,
+  onEdit,
+  onDuplicate,
+  onDelete,
+  duplicateOff = null,
+  deleteOff = null,
 }: WidgetFrameProps) {
   const titleId = useId();
   const errorId = useId();
@@ -117,6 +133,12 @@ export const WidgetFrame = memo(function WidgetFrame({
   const off = refused ? strings.boards.off.refused : refreshOff;
   const refresh = () => onRefresh(widget.id);
   const message = error ? boundedMessage(error.message) : "";
+  // Refresh first, as it always was; the destructive entry last. Off entries stay in the
+  // menu with their reason (they would look dead otherwise).
+  const items: MenuEntry[] = [{ label: F.refresh, off, onSelect: refresh }];
+  if (onEdit) items.push({ label: E.edit, onSelect: () => onEdit(widget.id) });
+  if (onDuplicate) items.push({ label: E.duplicate, off: duplicateOff, onSelect: () => onDuplicate(widget.id) });
+  if (onDelete) items.push({ label: E.delete, off: deleteOff, onSelect: () => onDelete(widget.id) });
 
   return (
     <section
@@ -137,8 +159,7 @@ export const WidgetFrame = memo(function WidgetFrame({
           menuLabel={F.actions}
           align="end"
           className={menuButton}
-          // Off, Refresh stays in the menu with the reason (it would wait and look dead).
-          items={[{ label: F.refresh, off, onSelect: refresh }]}
+          items={items}
         >
           <MoreHorizontal size={14} aria-hidden="true" />
         </MenuButton>

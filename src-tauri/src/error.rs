@@ -27,6 +27,10 @@ pub enum ErrorKind {
 pub struct AppError {
     pub kind: ErrorKind,
     pub message: String,
+    /// The widget an `Invalid` board save is about (`boards::validate`): its id, as the
+    /// interface sent it. Serialized as `widgetId` only when set.
+    #[serde(rename = "widgetId", skip_serializing_if = "Option::is_none")]
+    pub widget_id: Option<String>,
     /// The SSH server (`host:port`, after `~/.ssh/config`) a `HostKeyUnknown` /
     /// `HostKeyChanged` error is about: the name its key is checked and stored under.
     /// Serialized only when set, so every other error keeps the `{kind, message}` shape.
@@ -37,6 +41,10 @@ pub struct AppError {
     /// (`lc_messages`), the number is not. Never serialized.
     #[serde(skip)]
     pub code: Option<u16>,
+    /// The server's SQLSTATE for this error (PostgreSQL, MySQL, MariaDB), when it sent one.
+    /// Never serialized: the frontend branches on `kind`.
+    #[serde(skip)]
+    pub sqlstate: Option<String>,
 }
 
 impl AppError {
@@ -44,8 +52,10 @@ impl AppError {
         Self {
             kind,
             message: message.into(),
+            widget_id: None,
             host: None,
             code: None,
+            sqlstate: None,
         }
     }
 
@@ -54,8 +64,19 @@ impl AppError {
         self
     }
 
+    /// The same error carrying the server's SQLSTATE.
+    pub fn with_sqlstate(mut self, sqlstate: impl Into<String>) -> Self {
+        self.sqlstate = Some(sqlstate.into());
+        self
+    }
+
     pub fn with_host(mut self, host: impl Into<String>) -> Self {
         self.host = Some(host.into());
+        self
+    }
+
+    pub fn with_widget(mut self, widget_id: impl Into<String>) -> Self {
+        self.widget_id = Some(widget_id.into());
         self
     }
 }
@@ -88,6 +109,18 @@ mod tests {
     }
 
     #[test]
+    fn sqlstate_is_never_serialized() {
+        let e = AppError::new(ErrorKind::Query, "x")
+            .with_code(1054)
+            .with_sqlstate("42S22");
+        assert_eq!((e.code, e.sqlstate.as_deref()), (Some(1054), Some("42S22")));
+        assert_eq!(
+            serde_json::to_string(&e).unwrap(),
+            r#"{"kind":"query","message":"x"}"#
+        );
+    }
+
+    #[test]
     fn open_in_other_window_kind_serde() {
         assert_eq!(
             serde_json::to_value(ErrorKind::OpenInOtherWindow).unwrap(),
@@ -112,6 +145,20 @@ mod tests {
         assert_eq!(
             crate::manager::NOT_THIS_WINDOW,
             "This workspace is open in another window."
+        );
+    }
+
+    #[test]
+    fn widget_id_is_serialized_only_when_set() {
+        let e = AppError::new(ErrorKind::Invalid, "widget \"Sales\": not a read")
+            .with_widget("a1")
+            .with_code(1792)
+            .with_sqlstate("25006");
+        assert_eq!(e.widget_id.as_deref(), Some("a1"));
+        assert_eq!(e.sqlstate.as_deref(), Some("25006"));
+        assert_eq!(
+            serde_json::to_string(&e).unwrap(),
+            r#"{"kind":"invalid","message":"widget \"Sales\": not a read","widgetId":"a1"}"#
         );
     }
 }
