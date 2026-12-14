@@ -6,10 +6,12 @@
 # Every entry of `ignore` is an advisory we could not fix, with the date it was accepted and
 # why it does not matter. Narrow entries only (one id each); remove the entry as soon as a
 # fixed version can be used (cargo-deny warns about an ignore that no longer matches).
-# A yanked crate is a warning, not a failure: `cargo update -p <crate>` when it shows up.
+# A yanked crate is a finding (#614): `cargo update -p <crate>` to a version that is not
+# yanked. scripts/check-advisories.sh downgrades findings to warnings for pull requests that
+# do not touch the dependency files, so only a lockfile change or the daily run fails on it.
 
 [advisories]
-yanked = "warn"
+yanked = "deny"
 unsound = "all"
 ignore = [
     # 2026-12-14. curve25519-dalek 4.1.3 (through mysql_common) has no fixed 4.x release (the

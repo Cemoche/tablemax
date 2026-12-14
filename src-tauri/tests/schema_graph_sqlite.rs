@@ -6,12 +6,12 @@ use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::time::Duration;
 
 use tablemax_lib::driver::graph::{
-    GraphLink, GraphTable, MAX_GRAPH_TABLES, SchemaGraph, set_max_graph_tables_for_this_thread,
+    GraphLimits, GraphLink, GraphTable, MAX_GRAPH_TABLES, SchemaGraph,
 };
 use tablemax_lib::driver::sqlite::connect_sqlite;
 use tablemax_lib::driver::tls::SslConfig;
 use tablemax_lib::driver::{DriverKind, Session};
-use tablemax_lib::error::ErrorKind;
+use tablemax_lib::error::{AppError, ErrorKind};
 use tablemax_lib::manager::SessionManager;
 use tablemax_lib::secrets::MemorySecretStore;
 use tablemax_lib::ssh::config::SshConfigFile;
@@ -76,20 +76,14 @@ fn v(names: &[&str]) -> Vec<String> {
     names.iter().map(|s| s.to_string()).collect()
 }
 
-/// The table cap of this thread for the length of a test.
-struct Cap;
-
-impl Cap {
-    fn set(n: usize) -> Self {
-        set_max_graph_tables_for_this_thread(Some(n));
-        Cap
-    }
-}
-
-impl Drop for Cap {
-    fn drop(&mut self) {
-        set_max_graph_tables_for_this_thread(None);
-    }
+/// The read of `db` with a table cap of `n` (`Session::schema_graph_limited`, a test-only
+/// path).
+async fn graph_with_cap(db: &Db, n: usize) -> Result<SchemaGraph, AppError> {
+    let limits = GraphLimits {
+        tables: n,
+        ..GraphLimits::DEFAULT
+    };
+    db.session.schema_graph_limited(None, limits).await.0
 }
 
 const SHOP: &str = "
@@ -590,21 +584,19 @@ async fn cap_is_checked_before_reading_columns() {
           ('table', 'vt', 'vt', 0, 'CREATE VIRTUAL TABLE vt USING nosuchmodule()');
         PRAGMA writable_schema = OFF;")
     .await;
-    {
-        let _cap = Cap::set(3);
-        let e = db.session.schema_graph(None).await.unwrap_err();
-        assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
-        assert_eq!(e.message, "schema main has 4 tables; diagrams show up to 3");
-    }
-    {
-        let _cap = Cap::set(4);
-        assert_eq!(names(&db.graph().await), ["a", "b", "c", "vt"]);
-    }
+    let e = graph_with_cap(&db, 3).await.unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
+    assert_eq!(
+        e.message,
+        "schema main has more than 3 tables; diagrams show up to 3"
+    );
+    let g = graph_with_cap(&db, 4).await.unwrap();
+    assert_eq!(names(&g), ["a", "b", "c", "vt"]);
 }
 
 /// The real cap: exactly [`MAX_GRAPH_TABLES`] tables are read (in a fixed number of
 /// statements: nothing here could afford one round of pragmas per table and per test
-/// run otherwise), one more is refused with the true count.
+/// run otherwise), one more is refused.
 #[tokio::test]
 async fn two_thousand_tables_are_read_and_one_more_is_refused() {
     let mut setup = String::from("BEGIN; CREATE TABLE t0 (id INTEGER PRIMARY KEY, u INT UNIQUE);");
@@ -636,7 +628,7 @@ async fn two_thousand_tables_are_read_and_one_more_is_refused() {
     assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
     assert_eq!(
         e.message,
-        "schema main has 2001 tables; diagrams show up to 2000"
+        "schema main has more than 2000 tables; diagrams show up to 2000"
     );
 }
 
@@ -655,7 +647,7 @@ async fn too_many_columns_are_refused_not_truncated() {
     assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
     assert_eq!(
         e.message,
-        "schema main has more than 200000 columns; diagrams cannot show it"
+        "schema main has more than 200000 columns; diagrams show up to 200000"
     );
     // One table less fits (200,000 columns exactly): nothing is missing.
     db.session.execute("DROP TABLE wide100").await.unwrap();
@@ -766,7 +758,7 @@ async fn a_long_name_repeated_by_many_links_is_refused() {
     assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
     assert_eq!(
         e.message,
-        "schema main has more than 33554432 bytes of names; diagrams cannot show it"
+        "schema main has more than 33554432 bytes of names; diagrams show up to 33554432"
     );
     // The same thousand links on a name of 1 KiB fit, and are all there.
     let db = self::db(&schema(1 << 10)).await;

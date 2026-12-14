@@ -10,6 +10,8 @@ export interface DiagramLayoutEntry {
   sizes: Map<string, Size>;
   /** By table id; no prototype, since a table may be called `__proto__` (#487). */
   positions: Record<string, Point>;
+  /** What a run took from a saved layout and placed itself, to say once (the tab clears it). */
+  notice?: { placed: number; separated: number } | null;
 }
 
 /** What a diagram tab shows besides its graph (`useDiagramGraphs`), kept across tab switches. */

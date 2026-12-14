@@ -6,7 +6,10 @@ import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import type { ConnectionConfig } from "../../lib/types";
 import { dotClass, tagClass } from "../chrome/swatch";
-import { TlsIndicator, riskOf } from "../chrome/TlsIndicator";
+import { TlsIndicator, liveSecurity, riskOf } from "../chrome/TlsIndicator";
+import { useShallow } from "zustand/react/shallow";
+import { hasKey } from "../../lib/records";
+import { useWorkspaces } from "../../stores/workspaces";
 import { ContextMenu, type MenuAnchor, keyboardMenuAnchor, restoreFocusOnClose } from "../sidebar/ContextMenu";
 import { connectionSubtitle } from "./connectionDraft";
 import { DriverTile } from "./DriverTile";
@@ -60,6 +63,10 @@ const matches = (c: ConnectionConfig, q: string) =>
  */
 export function ConnectionList({ items, selectedId, onSelect, onOpen, onEdit, onNew, searchRef: outerSearch }: Props) {
   const [query, setQuery] = useState("");
+  // Only what the rows read: each open connection's live session state (#612).
+  const live = useWorkspaces(
+    useShallow((s) => Object.fromEntries(s.workspaces.map((w) => [w.connectionId, liveSecurity(w)]))),
+  );
   const [collapsed, setCollapsed] = useState(loadCollapsed);
   const [menu, setMenu] = useState<{ cfg: ConnectionConfig; anchor: MenuAnchor } | null>(null);
   const ownSearch = useRef<HTMLInputElement>(null);
@@ -133,7 +140,8 @@ export function ConnectionList({ items, selectedId, onSelect, onOpen, onEdit, on
   const row = (c: ConnectionConfig) => {
     const selected = c.id === selectedId;
     const subtitle = connectionSubtitle(c);
-    const risk = riskOf(c);
+    // Open in this window: what its session negotiated; else the saved mode (#612).
+    const risk = riskOf(c, hasKey(live, c.id) ? live[c.id] : null);
     const riskId = `${optionId(c.id)}-tls`;
     return (
       <div
