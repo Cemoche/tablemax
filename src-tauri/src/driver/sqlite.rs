@@ -1100,6 +1100,11 @@ impl SessionBase for SqliteSession {
         self.version.clone()
     }
 
+    /// A local file: no network, nothing to encrypt.
+    fn tls_state(&self) -> super::tls::TlsState {
+        super::tls::TlsState::NotApplicable
+    }
+
     async fn list_schemas(&self) -> AppResult<Vec<String>> {
         self.with_conn(|c| {
             let mut stmt = c.prepare("PRAGMA database_list").map_err(map_err)?;

@@ -99,6 +99,39 @@ pub fn ssl_modes_for(kind: DriverKind) -> &'static [SslMode] {
     }
 }
 
+/// What an open session really negotiated (#612), as its driver's handshake left it: never
+/// read from the configured mode alone (a `Prefer` session may have fallen back to clear
+/// text). The frontend shows it for an open connection and falls back on the configured
+/// mode's wording for `Unknown`.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum TlsState {
+    /// TLS, and the server certificate passed the verifying check (`VerifyCa`, `VerifyFull`).
+    Verified,
+    /// TLS, any certificate accepted (`Prefer`, `Require`).
+    Unverified,
+    /// Clear text.
+    Off,
+    /// No network connection (a SQLite file).
+    NotApplicable,
+    /// The driver does not report it.
+    #[default]
+    Unknown,
+}
+
+impl TlsState {
+    /// The state of a session whose handshake did (`encrypted`) or did not run TLS, with the
+    /// verifier `mode` built ([`rustls_client_config`]: only `VerifyCa` / `VerifyFull` check
+    /// the certificate, and a refused one fails the handshake).
+    pub fn negotiated(mode: SslMode, encrypted: bool) -> Self {
+        match (encrypted, mode) {
+            (false, _) => TlsState::Off,
+            (true, SslMode::VerifyCa | SslMode::VerifyFull) => TlsState::Verified,
+            (true, SslMode::Disable | SslMode::Prefer | SslMode::Require) => TlsState::Unverified,
+        }
+    }
+}
+
 /// Installs ring as the process-wide rustls provider (mysql_async builds its
 /// `ClientConfig` from the process default). Idempotent.
 pub fn install_crypto_provider() {
@@ -512,6 +545,35 @@ pub fn rustls_client_config(ssl: &SslConfig) -> AppResult<Option<Arc<ClientConfi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negotiated_state_follows_the_handshake_not_the_mode() {
+        use SslMode::*;
+        for mode in [Disable, Prefer, Require, VerifyCa, VerifyFull] {
+            assert_eq!(TlsState::negotiated(mode, false), TlsState::Off, "{mode:?}");
+        }
+        assert_eq!(TlsState::negotiated(Prefer, true), TlsState::Unverified);
+        assert_eq!(TlsState::negotiated(Require, true), TlsState::Unverified);
+        assert_eq!(TlsState::negotiated(VerifyCa, true), TlsState::Verified);
+        assert_eq!(TlsState::negotiated(VerifyFull, true), TlsState::Verified);
+        assert_eq!(TlsState::default(), TlsState::Unknown);
+        let wire: Vec<_> = [
+            TlsState::Verified,
+            TlsState::Unverified,
+            TlsState::Off,
+            TlsState::NotApplicable,
+            TlsState::Unknown,
+        ]
+        .iter()
+        .map(|s| serde_json::to_value(s).unwrap())
+        .collect();
+        assert_eq!(
+            wire,
+            ["verified", "unverified", "off", "notApplicable", "unknown"]
+                .map(serde_json::Value::from)
+                .to_vec()
+        );
+    }
 
     #[test]
     fn disable_has_no_config() {
