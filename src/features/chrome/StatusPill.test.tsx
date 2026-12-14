@@ -420,7 +420,16 @@ test("tls_indicator_in_pill: named in the pill, shown as an icon, explained in i
 
   useConnections.setState({ items: [remoteCfg("require")] });
   rerender(<StatusPill workspace={ws()} />);
-  expect(within(pill()).getByRole("img", { name: T.unverified })).toBeInTheDocument();
+  const unverified = within(pill()).getByRole("img", { name: T.unverified });
+  expect(unverified).toHaveAttribute("data-tooltip", T.tip(T.unverified, strings.tls.unverifiedConsequence));
+  expect(pill()).toHaveAccessibleName(expect.stringContaining(T.unverified));
+  useConnections.setState({ items: [remoteCfg("prefer")] });
+  rerender(<StatusPill workspace={ws()} />);
+  const maybe = within(pill()).getByRole("img", { name: T.maybeCleartext });
+  expect(maybe).toHaveAttribute("data-tooltip", T.tip(T.maybeCleartext, strings.tls.cleartextConsequence));
+  expect(pill()).toHaveAccessibleName(expect.stringContaining(T.maybeCleartext));
+  useConnections.setState({ items: [remoteCfg("require")] });
+  rerender(<StatusPill workspace={ws()} />);
   // Permanent: a disconnected workspace still says it.
   rerender(<StatusPill workspace={ws({ status: "disconnected" })} />);
   expect(within(pill()).getByRole("img", { name: T.unverified })).toBeInTheDocument();
@@ -444,10 +453,10 @@ test("tls_indicator_in_popover: the TLS row names the mode and its consequence (
   render(<StatusPill workspace={ws()} />);
   await user.click(pill());
   const dialog = screen.getByRole("dialog", { name: p.label });
-  const mark = within(dialog).getByRole("img", { name: T.unverified });
-  expect(mark).toHaveTextContent(T.unverified);
-  expect(mark).toHaveAttribute("data-tooltip", T.tip(T.unverified, strings.tls.unverifiedConsequence));
-  expect(mark.closest("dd")).toHaveTextContent(`${strings.ssl.modes.prefer}${T.unverified}`);
+  const mark = within(dialog).getByRole("img", { name: T.maybeCleartext });
+  expect(mark).toHaveTextContent(T.maybeCleartext);
+  expect(mark).toHaveAttribute("data-tooltip", T.tip(T.maybeCleartext, strings.tls.cleartextConsequence));
+  expect(mark.closest("dd")).toHaveTextContent(`${strings.ssl.modes.prefer}${T.maybeCleartext}`);
 });
 
 test("tls_indicator_in_popover: nothing for a verified remote connection (#602)", async () => {

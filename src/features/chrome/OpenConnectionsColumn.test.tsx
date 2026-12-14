@@ -227,7 +227,7 @@ test("tls_indicator_on_tile: the tile of an unencrypted remote connection carrie
     ssl: { mode, caFile: null, certFile: null, keyFile: null },
   });
   useConnections.setState({
-    items: [remote("c-w1", "disable"), remote("c-w2", "require"), remote("c-w3", "disable", "127.0.0.1")],
+    items: [remote("c-w1", "disable"), remote("c-w2", "prefer"), remote("c-w3", "disable", "127.0.0.1")],
   });
   renderColumn();
   const tile = (name: string) => screen.getByRole("button", { name });
@@ -238,10 +238,33 @@ test("tls_indicator_on_tile: the tile of an unencrypted remote connection carrie
   );
   // The tile keeps the workspace's name; the state is its description.
   expect(tile("Local PG")).toHaveAccessibleDescription(strings.tlsIndicator.cleartext);
-  expect(tile("Staging MySQL")).toHaveAccessibleDescription(strings.tlsIndicator.unverified);
+  const maybe = within(tile("Staging MySQL")).getByRole("img", { name: strings.tlsIndicator.maybeCleartext });
+  expect(maybe).toHaveAttribute(
+    "data-tooltip",
+    strings.tlsIndicator.tip(strings.tlsIndicator.maybeCleartext, strings.tls.cleartextConsequence),
+  );
+  expect(tile("Staging MySQL")).toHaveAccessibleDescription(strings.tlsIndicator.maybeCleartext);
   // A local host: nothing.
   expect(within(tile("Prod")).queryByRole("img")).toBeNull();
   expect(tile("Prod")).not.toHaveAttribute("aria-describedby");
   // Out of the flow: the badge does not resize the tile.
   expect(clear.closest("[data-tile-tls]")?.className).toContain("absolute");
+});
+
+test("tls_indicator_on_tile: require says the certificate is not verified, a verified remote connection says nothing (#602)", () => {
+  const remote = (id: string, mode: ConnectionConfig["ssl"]["mode"]) => ({
+    ...saved(id, "swatch-1"),
+    host: "db.example.com",
+    ssl: { mode, caFile: null, certFile: null, keyFile: null },
+  });
+  useConnections.setState({ items: [remote("c-w1", "require"), remote("c-w2", "verifyFull")] });
+  renderColumn();
+  const unverified = within(screen.getByRole("button", { name: "Local PG" })).getByRole("img", {
+    name: strings.tlsIndicator.unverified,
+  });
+  expect(unverified).toHaveAttribute(
+    "data-tooltip",
+    strings.tlsIndicator.tip(strings.tlsIndicator.unverified, strings.tls.unverifiedConsequence),
+  );
+  expect(within(screen.getByRole("button", { name: "Staging MySQL" })).queryByRole("img")).toBeNull();
 });

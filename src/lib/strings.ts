@@ -1844,7 +1844,9 @@ export const strings = {
   tlsIndicator: {
     /** disable (or a prefer the engine does not have) on a remote host, no SSH tunnel. */
     cleartext: "Not encrypted",
-    /** prefer / require on a remote host, no SSH tunnel. */
+    /** prefer on a remote host, no SSH tunnel: the session may have fallen back to clear text. */
+    maybeCleartext: "Encryption not guaranteed",
+    /** require on a remote host, no SSH tunnel. */
     unverified: "Certificate not verified",
     /** The tooltip: the state, then what it means. */
     tip: (label: string, consequence: string) => `${label}. ${consequence}`,

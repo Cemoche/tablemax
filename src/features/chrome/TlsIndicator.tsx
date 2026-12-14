@@ -6,14 +6,20 @@ import type { ConnectionConfig } from "../../lib/types";
 
 const t = strings.tlsIndicator;
 
-/** "Not encrypted" / "Certificate not verified". */
-export const tlsRiskLabel = (risk: TlsRisk): string => (risk === "cleartext" ? t.cleartext : t.unverified);
+const LABEL: Record<TlsRisk, string> = {
+  cleartext: t.cleartext,
+  maybeCleartext: t.maybeCleartext,
+  unverified: t.unverified,
+};
+
+/** "Not encrypted" / "Encryption not guaranteed" / "Certificate not verified". */
+export const tlsRiskLabel = (risk: TlsRisk): string => LABEL[risk];
 
 /** The state, then what it gives up (PR #596's consequence sentences). */
 export const tlsRiskTip = (risk: TlsRisk): string =>
   t.tip(
     tlsRiskLabel(risk),
-    risk === "cleartext" ? strings.tls.cleartextConsequence : strings.tls.unverifiedConsequence,
+    risk === "unverified" ? strings.tls.unverifiedConsequence : strings.tls.cleartextConsequence,
   );
 
 /** The risk of a saved connection, or null (none, or the connection is gone). */

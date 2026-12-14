@@ -109,7 +109,7 @@ export function tlsRisk(host: string, overSsh: boolean, mode: SslMode): TlsRisk 
   return mode === "require" ? "unverified" : null;
 }
 
-export type TlsRisk = "cleartext" | "unverified";
+export type TlsRisk = "cleartext" | "maybeCleartext" | "unverified";
 
 /**
  * What a SAVED connection shows wherever it is named outside its form (#602): the list row,
@@ -119,9 +119,12 @@ export type TlsRisk = "cleartext" | "unverified";
  * - "cleartext" for disable, and for a prefer the engine does not have (Redis, ClickHouse,
  *   MongoDB: such a stored prefer is hand-written, the backend refuses it, and the form reads
  *   it as plain text or a default; the indicator stays on the cautious side);
- * - "unverified" for require, and for prefer: the backend does not report whether a prefer
- *   session fell back to clear text, so the indicator says what is certain (the
- *   certificate is never checked) and does not guess the rest.
+ * - "maybeCleartext" for a prefer the engine has: the session may have fallen back to clear
+ *   text and the backend does not report it, so the indicator says encryption is not
+ *   guaranteed (the worst case is clear text);
+ * - "unverified" for require only (encrypted, any certificate accepted).
+ * A mongodb+srv connection is no exception: the backend sets the TLS option from the stored
+ * mode after parsing the URI, so disable stays clear text (driver/mongo/options.rs:247).
  * Nothing for SQLite (a file, no network). Never throws, whatever the engine or the mode.
  */
 export function connectionTlsRisk(cfg: Pick<ConnectionConfig, "kind" | "host" | "ssh" | "ssl">): TlsRisk | null {
@@ -130,5 +133,5 @@ export function connectionTlsRisk(cfg: Pick<ConnectionConfig, "kind" | "host" | 
   if (!mode || tlsRisk(cfg.host ?? "", cfg.ssh != null, mode) === null) return null;
   if (mode === "disable") return "cleartext";
   if (mode === "prefer" && !sslModesFor(cfg.kind)?.includes("prefer")) return "cleartext";
-  return "unverified";
+  return mode === "prefer" ? "maybeCleartext" : "unverified";
 }

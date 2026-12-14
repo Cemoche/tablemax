@@ -255,8 +255,11 @@ test("tls_indicator_in_row: a remote connection without TLS or without verificat
   expect(row("clear")).toHaveAccessibleDescription(`local : db.example.com:5432 ${T.cleartext}`);
   const unverified = within(row("unverified")).getByRole("img", { name: T.unverified });
   expect(unverified).toHaveAttribute("data-tooltip", T.tip(T.unverified, strings.tls.unverifiedConsequence));
-  // prefer: the certificate is never checked; whether the session fell back is not known.
-  within(row("prefer")).getByRole("img", { name: T.unverified });
+  // prefer: the session may have fallen back to clear text; its own wording, same tooltip as clear text.
+  const maybe = within(row("prefer")).getByRole("img", { name: T.maybeCleartext });
+  expect(maybe).toHaveTextContent(T.maybeCleartext);
+  expect(maybe).toHaveAttribute("data-tooltip", T.tip(T.maybeCleartext, strings.tls.cleartextConsequence));
+  expect(row("prefer")).toHaveAccessibleDescription(`local : db.example.com:5432 ${T.maybeCleartext}`);
   for (const name of ["verified", "local", "tunnel", "file"]) {
     expect(within(row(name)).queryByRole("img")).toBeNull();
     expect(row(name)).toHaveAccessibleDescription(expect.not.stringContaining(T.cleartext));
