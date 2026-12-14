@@ -584,7 +584,7 @@ test("the space around the status pill moves and maximizes the window", async ()
   const area = pill.parentElement as HTMLElement;
   expect(area).toHaveAttribute("data-pill-area");
   expect(area.className).toContain("flex-1");
-  expect(area.className).toMatch(/\bpx-\d/);
+  expect(area.querySelectorAll("[data-pill-gutter]")).toHaveLength(2);
   await user.dblClick(area);
   expect(ipc.windowStartDrag).toHaveBeenCalledTimes(1);
   expect(ipc.windowToggleMaximize).toHaveBeenCalledTimes(1);
