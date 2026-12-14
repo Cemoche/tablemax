@@ -222,8 +222,8 @@ async fn postgres_verify_full_on_the_counted_stream() {
             .open_workspace(&saved.id, None, None, None)
             .await
             .expect_err("wrong name");
-        assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
-        assert!(e.message.contains("not valid for name"), "{}", e.message);
+        assert_eq!(e.kind, ErrorKind::CertificateUntrusted, "{}", e.message);
+        assert_eq!(e.message, tablemax_lib::driver::tls::CERT_WRONG_HOST);
     }
 }
 
@@ -254,6 +254,6 @@ async fn mysql_verify_full_through_the_relay() {
         .open_workspace(&saved.id, None, None, None)
         .await
         .expect_err("wrong name");
-    assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
-    assert!(e.message.contains("not valid for name"), "{}", e.message);
+    assert_eq!(e.kind, ErrorKind::CertificateUntrusted, "{}", e.message);
+    assert_eq!(e.message, tablemax_lib::driver::tls::CERT_WRONG_HOST);
 }

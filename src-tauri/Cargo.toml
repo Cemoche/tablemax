@@ -33,6 +33,10 @@ tokio-postgres = "0.7"
 tokio-postgres-rustls = { version = "0.14.0", features = ["ring"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-native-certs = "0.8.5"
+# The certificate checks rustls runs: its `Error` is the typed cause of a
+# `CertificateError::Other` (a self-signed server certificate is `CaUsedAsEndEntity`, #588).
+# The version rustls uses, with features it already enables: nothing new is built.
+rustls-webpki = { version = "0.103.15", default-features = false, features = ["std"] }
 webpki-roots = "1.0.9"
 # `std`: `catch_unwind` around the MySQL connect (#520).
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
