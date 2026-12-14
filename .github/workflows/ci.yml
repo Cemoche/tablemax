@@ -75,14 +75,18 @@ jobs:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-chromium-shell
       - name: Chromium headless shell and its system libraries
-        timeout-minutes: 4
+        # Long enough for the guard's 3 tries on a slow package mirror (a 4-minute limit cut the
+        # first try while it was still downloading fonts).
+        timeout-minutes: 12
         env:
           CACHED: ${{ steps.browsers.outputs.cache-hit }}
         run: |
+          # Playwright's dependency install starts with an apt update of EVERY source of the
+          # image: disable the third-party ones first and retry (scripts/ci-apt-guard.sh).
           if [[ "$CACHED" == "true" ]]; then
-            pnpm exec playwright install-deps chromium
+            bash scripts/ci-apt-guard.sh -- pnpm exec playwright install-deps chromium
           else
-            pnpm exec playwright install --with-deps --only-shell chromium
+            bash scripts/ci-apt-guard.sh -- pnpm exec playwright install --with-deps --only-shell chromium
           fi
       - name: Type check of the suite
         run: pnpm exec tsc -p tests/layout/tsconfig.json
@@ -166,6 +170,8 @@ jobs:
         run: bash scripts/test-github-bootstrap.sh
       - name: Release scripts (version check, glibc floor)
         run: bash scripts/test-release-scripts.sh
+      - name: apt guard script test
+        run: bash scripts/test-ci-apt-guard.sh
       - name: Secret check tests
         run: bash scripts/test-check-no-secrets.sh
       - name: No secrets in tracked files
