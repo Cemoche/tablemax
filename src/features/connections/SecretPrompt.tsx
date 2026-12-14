@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { strings } from "../../lib/strings";
+import { serverText, strings } from "../../lib/strings";
 import { useModalFocus } from "../../lib/useModalFocus";
 import type { SecretPromptKind } from "./useConnectFlow";
 import { SecretInput } from "./SecretInput";
@@ -8,12 +8,14 @@ interface Props {
   kind: SecretPromptKind;
   connectionName: string;
   error?: string | null;
+  /** The OK button's label: Connect by default; Save when Save asks (#597). */
+  okLabel?: string;
   onSubmit: (secret: string) => void;
   onCancel: () => void;
 }
 
 /** Modal asking for the DB password, the SSH password or the SSH key passphrase. */
-export function SecretPrompt({ kind, connectionName, error, onSubmit, onCancel }: Props) {
+export function SecretPrompt({ kind, connectionName, error, okLabel, onSubmit, onCancel }: Props) {
   const text = strings.secretPrompt[kind];
   const [secret, setSecret] = useState("");
   const ref = useRef<HTMLFormElement>(null);
@@ -51,13 +53,14 @@ export function SecretPrompt({ kind, connectionName, error, onSubmit, onCancel }
           onValueChange={setSecret}
           className="w-full rounded-sm border border-border bg-bg px-2 py-1 outline-none focus-visible:focus-ring"
         />
-        {error && <p className="mt-2 text-danger-text">{error}</p>}
+        {/* A server's refusal is its own text, of any length: cut (#597). */}
+        {error && <p className="mt-2 text-danger-text">{serverText(error)}</p>}
         <div className="mt-3 flex justify-end gap-2">
           <button type="button" onClick={onCancel} className="rounded-sm border border-border px-3 py-1 outline-none focus-visible:focus-ring">
             {strings.secretPrompt.cancel}
           </button>
           <button type="submit" className="rounded-sm bg-accent-strong px-3 py-1 text-accent-contrast outline-none focus-visible:focus-ring">
-            {strings.secretPrompt.ok}
+            {okLabel ?? strings.secretPrompt.ok}
           </button>
         </div>
       </form>

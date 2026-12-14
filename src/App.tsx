@@ -27,7 +27,7 @@ import { ReconnectConfirm } from "./features/workspace/ReconnectConfirm";
 import { ConfirmDialog } from "./features/workspace/ConfirmDialog";
 import { WorkspaceView } from "./features/workspace/WorkspaceView";
 import { strings } from "./lib/strings";
-import type { ConnectionConfig } from "./lib/types";
+import type { AppError, ConnectionConfig } from "./lib/types";
 import { tabStops } from "./lib/useModalFocus";
 import { useConnections } from "./stores/connections";
 import { useFlags } from "./stores/flags";
@@ -116,6 +116,8 @@ function App() {
     }
     unlessDirty(() => {
       if (cfg) setSelectedId(cfg.id);
+      // A connect error of the previous form is not about this one (#597).
+      setLoadError(null);
       formDirty.current = false;
       formSeq.current += 1;
       setForm({ connection: cfg, seq: formSeq.current, ...(focusCa ? { caFocus: 1 } : {}) });
@@ -175,8 +177,10 @@ function App() {
     {
       // A refused TLS (#588), on the user's click only: the saved connection, as it is in the
       // store now (another window may have changed it since the flow started), takes the lower
-      // mode through the ordinary save (which asks for its secrets again: a TLS change is part
-      // of its identity), then it connects again. Its clean form shows the saved mode.
+      // mode through the ordinary save, then it connects again. A weaker mode does not take
+      // the stored DB password along (#597, `store::secret_follows`): the save asks for it, once,
+      // and the answer goes on to the connect; the SSH secret ignores the database's TLS. Its
+      // clean form shows the saved mode.
       lowerSsl: async (mode, s, cfg) => {
         const current = useConnections.getState().items.find((c) => c.id === cfg.id) ?? cfg;
         const lowered = { ...current, ssl: { ...current.ssl, mode } };
@@ -245,12 +249,13 @@ function App() {
     cfg: ConnectionConfig,
     password: string | null = null,
     sshSecret: string | null = null,
+    after: AppError | null = null,
   ) => {
     setLoadError(null);
     setConnectError(null);
     try {
       const initial = { password, sshSecret, acceptFingerprint: null };
-      if (await openFlow.start(initial, cfg, flowTarget(cfg))) {
+      if (await openFlow.start(initial, cfg, flowTarget(cfg), after)) {
         // A form with unsaved edits (another connection opened from the palette) stays
         // for when the user comes back to the connections screen.
         if (!formDirty.current) setForm(null);
@@ -282,7 +287,8 @@ function App() {
       const err = toAppError(e);
       const cfg = useConnections.getState().items.find((c) => c.id === connectionId);
       if (cfg && flowPrompts(err, flowTarget(cfg), cfg)) {
-        void open(cfg);
+        // At its prompt: the secrets just refused are not tried again first (#597).
+        void open(cfg, null, null, err);
         return;
       }
       const message = isHostKeyChanged(err) ? strings.ssh.hostKeyChanged(err.message, err.host) : err.message;
@@ -385,6 +391,8 @@ function App() {
                 pendingFocus.current = "search";
               }}
               onConnect={open}
+              // A connect error above the form is about settings the user has now changed (#597).
+              onStale={() => setLoadError(null)}
               onClose={closeForm}
             />
           </main>
@@ -422,7 +430,12 @@ function App() {
         onOpenSqliteFile={openSqliteFile}
         onShowWorkspace={() => setView("workspace")}
       />
-      <ConnectPrompt flow={openFlow} connectionName={openFlow.context?.name ?? ""} />
+      <ConnectPrompt
+        flow={openFlow}
+        connectionName={openFlow.context?.name ?? ""}
+        // Asked after "connect without verifying / encryption": why the saved one is not used (#597).
+        note={openFlow.afterLowering && openFlow.prompt?.kind === "password" ? strings.form.passwordWeakerTls : null}
+      />
       <ResizeHandles />
       {/* Last in the document: the window question stacks above every other root overlay. */}
       <CloseConfirm />
