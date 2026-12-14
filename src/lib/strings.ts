@@ -1439,6 +1439,19 @@ export const strings = {
       /** Reasons an index cannot be dropped (shown as the tooltip of its off button). */
       primaryKeyCannotBeDropped: "The primary key cannot be dropped here",
       constraintCannotBeDropped: "This index belongs to a UNIQUE or PRIMARY KEY constraint of the table and cannot be dropped alone",
+      /** The same, naming what needs the index (PostgreSQL; names shown cut and inert). */
+      ownedCannotBeDropped: {
+        primaryKey: (name: string) =>
+          `This index belongs to the PRIMARY KEY constraint ${name} of the table and cannot be dropped alone`,
+        unique: (name: string) => `This index belongs to the UNIQUE constraint ${name} of the table and cannot be dropped alone`,
+        exclusion: (name: string) =>
+          `This index belongs to the EXCLUDE constraint ${name} of the table and cannot be dropped alone`,
+        /** `table`: null for a foreign key of this same table. */
+        foreignKey: (name: string, table: string | null) =>
+          `The foreign key ${name} of ${table === null ? "this table" : `the table ${table}`} needs this index: it cannot be dropped alone`,
+        parentIndex: (name: string, table: string | null) =>
+          `This index belongs to the index ${name} of the partitioned table${table === null ? "" : ` ${table}`} and cannot be dropped alone`,
+      },
       loading: "Reading the indexes again; wait for it to end",
       locked: "A commit is running or being confirmed; wait for it to end",
       /** Problems under the Name field (names are shown cut and inert). */

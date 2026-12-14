@@ -577,6 +577,26 @@ export interface IndexInfo {
    * ADD PRIMARY KEY` for the primary key), INVISIBLE / IGNORED kept, COMMENT and WITH PARSER left out.
    */
   definition: string | null;
+  /**
+   * What needs the index, so that `DROP INDEX` alone is refused (driver/meta.rs IndexOwner);
+   * null: nothing does, or the engine does not say (read on PostgreSQL only).
+   */
+  owner: IndexOwner | null;
+}
+
+/**
+ * Why the server refuses `DROP INDEX` of an index: its own PRIMARY KEY, UNIQUE or EXCLUDE
+ * constraint; a foreign key (of any table) that references it; or, on a partition, the
+ * index of the partitioned table it is attached to (`parentIndex`).
+ */
+export type IndexOwnerKind = "primaryKey" | "unique" | "exclusion" | "foreignKey" | "parentIndex";
+
+export interface IndexOwner {
+  kind: IndexOwnerKind;
+  /** The constraint's name, or the parent index's. */
+  name: string;
+  /** The table of the foreign key or of the parent index; null: the index's own table. */
+  table: ObjectRef | null;
 }
 
 export interface ForeignKeyInfo {

@@ -147,6 +147,26 @@ const SYNTAX: Record<ColumnListError, string> = {
 function undroppable(dialect: Dialect, index: TableInfo["indexes"][number]): string | null {
   if (index.primary) return t.primaryKeyCannotBeDropped;
   if (dialect === "sqlite" && index.name.toLowerCase().startsWith("sqlite_autoindex_")) return t.constraintCannotBeDropped;
+  // What the backend says needs it (#639): `DROP INDEX` would be refused by the server.
+  const owner = index.owner;
+  if (owner) {
+    const name = shownName(owner.name);
+    const table = owner.table ? shownName(owner.table.name) : null;
+    const says = t.ownedCannotBeDropped;
+    switch (owner.kind) {
+      case "foreignKey":
+        return says.foreignKey(name, table);
+      case "parentIndex":
+        return says.parentIndex(name, table);
+      case "primaryKey":
+      case "unique":
+      case "exclusion":
+        return says[owner.kind](name);
+      default:
+        // A kind this build does not know: still not droppable here.
+        return t.constraintCannotBeDropped;
+    }
+  }
   return null;
 }
 

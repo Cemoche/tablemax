@@ -27,6 +27,7 @@ const info: TableInfo = {
       unique: true,
       primary: true,
       definition: "CREATE UNIQUE INDEX orders_pkey ON public.orders USING btree (id)",
+      owner: null,
     },
     {
       name: "orders_open_idx",
@@ -34,8 +35,9 @@ const info: TableInfo = {
       unique: false,
       primary: false,
       definition: "CREATE INDEX orders_open_idx ON public.orders USING hash (status) WHERE (status <> 'closed'::text)",
+      owner: null,
     },
-    { name: "orders_user_uq", columns: ["user_id"], unique: true, primary: false, definition: null },
+    { name: "orders_user_uq", columns: ["user_id"], unique: true, primary: false, definition: null, owner: null },
   ],
 };
 
@@ -285,7 +287,7 @@ test("primary_and_autoindex_cannot_be_dropped, with the reason as tooltip", asyn
   setup(true, "sqlite");
   vi.mocked(ipc.tableInfo).mockResolvedValue({
     ...info,
-    indexes: [...info.indexes, { name: "sqlite_autoindex_orders_1", columns: ["x"], unique: true, primary: false, definition: null }],
+    indexes: [...info.indexes, { name: "sqlite_autoindex_orders_1", columns: ["x"], unique: true, primary: false, definition: null, owner: null }],
   });
   view();
   const table = await screen.findByRole("table", { name: s.indexView.label });
@@ -297,6 +299,56 @@ test("primary_and_autoindex_cannot_be_dropped, with the reason as tooltip", asyn
   await userEvent.click(pk);
   await userEvent.click(auto);
   expect(ops()).toEqual([]);
+});
+
+// #639: on PostgreSQL `DROP INDEX` refuses an index a constraint or a parent index needs.
+test("an index a constraint needs cannot be dropped, the reason naming the constraint", async () => {
+  setup(true, "postgres");
+  const owned = (name: string, owner: TableInfo["indexes"][number]["owner"]) => ({
+    name,
+    columns: ["status"],
+    unique: true,
+    primary: false,
+    definition: null,
+    owner,
+  });
+  vi.mocked(ipc.tableInfo).mockResolvedValue({
+    ...info,
+    indexes: [
+      ...info.indexes,
+      owned("orders_status_key", { kind: "unique", name: "orders_status_key", table: null }),
+      owned("orders_status_excl", { kind: "exclusion", name: "orders_status_excl", table: null }),
+      owned("orders_status_uidx", { kind: "foreignKey", name: "line_status_fkey", table: { schema: "public", name: "line" } }),
+      owned("orders_status_self", { kind: "foreignKey", name: "orders_parent_fkey", table: null }),
+      owned("orders_1_status_idx", { kind: "parentIndex", name: "orders_status_idx", table: { schema: "public", name: "orders_all" } }),
+      owned("orders_1_pkey", { kind: "primaryKey", name: "orders_1_pkey", table: null }),
+    ],
+  });
+  view();
+  const table = await screen.findByRole("table", { name: s.indexView.label });
+  const o = e.ownedCannotBeDropped;
+  const cases: [string, string][] = [
+    ["orders_status_key", o.unique("orders_status_key")],
+    ["orders_status_excl", o.exclusion("orders_status_excl")],
+    ["orders_status_uidx", o.foreignKey("line_status_fkey", "line")],
+    ["orders_status_self", o.foreignKey("orders_parent_fkey", null)],
+    ["orders_1_status_idx", o.parentIndex("orders_status_idx", "orders_all")],
+    ["orders_1_pkey", o.primaryKey("orders_1_pkey")],
+  ];
+  for (const [name, why] of cases) {
+    const button = within(table).getByRole("button", { name: e.dropLabel(name) });
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(button).toHaveAttribute("data-tooltip", why);
+    await userEvent.click(button);
+    // The delete action and the menu refuse it too.
+    button.focus();
+    await userEvent.keyboard("{Control>}{Backspace}{/Control}");
+  }
+  expect(ops()).toEqual([]);
+  expect(o.unique("orders_status_key")).toContain("orders_status_key");
+  // A plain unique index beside them is still dropped.
+  await userEvent.click(within(table).getByRole("button", { name: e.dropLabel("orders_user_uq") }));
+  expect(ops()).toEqual([{ kind: "dropIndex", name: "orders_user_uq" }]);
 });
 
 test("read_only_without_capability, and on a view", async () => {
@@ -477,11 +529,11 @@ test.each(["postgres", "mySql", "sqlite"] as const)("capability off: the %s Inde
   const odd: TableInfo = {
     ...info,
     indexes: [
-      { name: "ix\\dup", columns: ["a,b", " c", 'q"q'], unique: true, primary: false, definition: "CREATE INDEX ix ON t USING btree (b) WHERE (b ~ '\\d+'::text)" },
+      { name: "ix\\dup", columns: ["a,b", " c", 'q"q'], unique: true, primary: false, definition: "CREATE INDEX ix ON t USING btree (b) WHERE (b ~ '\\d+'::text)", owner: null },
       info.indexes[0],
-      { name: "ix_long", columns: ["a"], unique: false, primary: false, definition: `CREATE INDEX ix_long ON t USING ${"gist_".repeat(12)} (a)` },
-      { name: "ix_expr", columns: [], unique: false, primary: false, definition: "CREATE INDEX ix_expr ON t USING btree (lower(name), (a + b))" },
-      { name: "ix_nodef", columns: ["a"], unique: false, primary: false, definition: null },
+      { name: "ix_long", columns: ["a"], unique: false, primary: false, definition: `CREATE INDEX ix_long ON t USING ${"gist_".repeat(12)} (a)`, owner: null },
+      { name: "ix_expr", columns: [], unique: false, primary: false, definition: "CREATE INDEX ix_expr ON t USING btree (lower(name), (a + b))", owner: null },
+      { name: "ix_nodef", columns: ["a"], unique: false, primary: false, definition: null, owner: null },
     ],
   };
   vi.mocked(ipc.tableInfo).mockResolvedValue(odd);
@@ -521,13 +573,14 @@ test("a ClickHouse skip index shows its type as text, cut with a tooltip, never 
   vi.mocked(ipc.tableInfo).mockResolvedValue({
     ...tableInfo(),
     indexes: [
-      { name: "primary key", columns: ["a"], unique: false, primary: true, definition: "PRIMARY KEY (a)" },
+      { name: "primary key", columns: ["a"], unique: false, primary: true, definition: "PRIMARY KEY (a)", owner: null },
       {
         name: "idx_url",
         columns: ["url"],
         unique: false,
         primary: false,
         definition: "INDEX idx_url url TYPE bloom_filter(0.01) GRANULARITY 4",
+        owner: null,
       },
       {
         name: "evil",
@@ -535,6 +588,7 @@ test("a ClickHouse skip index shows its type as text, cut with a tooltip, never 
         unique: false,
         primary: false,
         definition: `INDEX evil x TYPE ${evil.replace(/[<>]/g, "")}(1) GRANULARITY 1`,
+        owner: null,
       },
     ],
   });
