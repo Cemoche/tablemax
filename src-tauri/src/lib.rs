@@ -164,6 +164,7 @@ pub fn run() {
             commands::sql_execute,
             commands::sql_cancel,
             commands::schema_graph,
+            commands::diagram_export_save,
             commands::processes_list,
             commands::processes_kill_sql,
             commands::processes_kill,
