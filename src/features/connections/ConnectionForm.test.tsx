@@ -1271,6 +1271,77 @@ test("form_fits_without_scroll: PostgreSQL and MySQL without SSH fit a 900 px wi
   expect(closed - 36 + lines * 28 + (lines - 1) * 8 + 2 * 6 + 2).toBeLessThanOrEqual(room);
 });
 
+/** The width utilities of an element's classes (`w-40`, `w-full`; not `min-w-0`, `max-w-full`). */
+const widths = (el: Element) => (el.getAttribute("class") ?? "").split(/\s+/).filter((c) => c.startsWith("w-"));
+
+test("field_widths_do_not_clash: a fixed-width field beside another keeps its width (#589)", () => {
+  // Tailwind 4 writes `.w-full` after `.w-24`/`.w-40`/`.w-44`/`.w-56` in the stylesheet: in one
+  // class list `w-full` wins whatever the order, and the shrinkable field beside it (Name,
+  // Host, Password…) was squeezed to its 18 px of padding. jsdom has no layout: the classes
+  // are the guard, the proof is a Chromium run (issue #589).
+  const clashes = () =>
+    [...formOf().querySelectorAll("[class]")]
+      .filter((el) => widths(el).length > 1)
+      .map((el) => `${el.id || el.getAttribute("aria-label") || el.tagName}: ${widths(el).join(" + ")}`);
+  const seen: string[] = [];
+  const fixed = () => {
+    for (const el of formOf().querySelectorAll("[class]")) if (widths(el).some((w) => w !== "w-full")) seen.push(el.id);
+  };
+
+  // PostgreSQL with the tunnel open (SSH port, SSH password storage).
+  const pg = render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
+  fireEvent.click(screen.getByLabelText(strings.ssh.enable));
+  expect(clashes()).toEqual([]);
+  const byId = (id: string) => document.getElementById(id) as HTMLElement;
+  expect(widths(byId("cf-name"))).toEqual(["w-full"]);
+  expect(widths(byId("cf-group"))).toEqual(["w-40"]);
+  expect(widths(byId("cf-host"))).toEqual(["w-full"]);
+  expect(widths(byId("cf-port"))).toEqual(["w-24"]);
+  expect(widths(byId("cf-password"))).toEqual(["w-full"]);
+  expect(widths(byId("cf-password-mode"))).toEqual(["w-44"]);
+  fixed();
+  pg.unmount();
+
+  // MongoDB with an option line, Redis with its separator.
+  const mongo = render(
+    <ConnectionForm
+      connection={{
+        ...saved,
+        kind: "mongoDb",
+        mongo: {
+          srv: false,
+          extraHosts: [],
+          authSource: "admin",
+          authMechanism: "default",
+          replicaSet: null,
+          options: [["readPreference", "secondary"]],
+        },
+      }}
+      onConnect={vi.fn()}
+    />,
+  );
+  expect(clashes()).toEqual([]);
+  fixed();
+  mongo.unmount();
+  render(<ConnectionForm connection={{ ...saved, kind: "redis", redis: { separator: ":" } }} onConnect={vi.fn()} />);
+  expect(clashes()).toEqual([]);
+  fixed();
+
+  // Every fixed-width field of the forms was looked at (the Mongo option name has no id).
+  for (const id of [
+    "cf-group",
+    "cf-tag",
+    "cf-port",
+    "cf-password-mode",
+    "cf-ssh-port",
+    "cf-ssh-secret-mode",
+    "cf-mongo-mechanism",
+    "cf-redis-separator",
+  ])
+    expect(seen).toContain(id);
+  expect(seen).toContain("");
+});
+
 test("form_fields_in_mockup_order", () => {
   render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
   const order = [

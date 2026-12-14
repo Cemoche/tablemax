@@ -347,6 +347,27 @@ async fn ecdsa_key_auth() {
     tunnel.close().await;
 }
 
+/// #516: a P-256 key whose private scalar ssh-keygen wrote on 31 bytes (about 1 key in 512)
+/// loads, signs and is accepted by OpenSSH, plain and encrypted. Fake committed fixture
+/// (`tests/fixtures/ssh-keys/`), authorized by `scripts/test-secrets.sh`.
+#[tokio::test]
+async fn ecdsa_short_scalar_key_auth() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ssh-keys");
+    for (name, passphrase) in [
+        ("ecdsa-p256-short-scalar", None),
+        ("ecdsa-p256-short-scalar-enc", Some("fixture-pass")),
+    ] {
+        let auth = SshAuthMaterial::Key {
+            path: fixtures.join(name),
+            passphrase: passphrase.map(String::from),
+        };
+        let (_dir, tunnel) = open_trusted(auth, "pg16", 5432).await;
+        let tunnel = tunnel.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_pg_reachable(&tunnel).await;
+        tunnel.close().await;
+    }
+}
+
 #[tokio::test]
 async fn encrypted_legacy_pem_key_auth() {
     let pem = std::fs::read_to_string(ssh_file("id_rsa_pem_enc")).unwrap();

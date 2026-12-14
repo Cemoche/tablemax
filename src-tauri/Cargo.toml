@@ -41,7 +41,23 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12", "client_ed25519"] }
 keyring = "4.2"
 uuid = { version = "1", features = ["v4"] }
-russh = { version = "0.64.1", default-features = false, features = ["ring", "rsa", "flate2"] }
+# russh >= 0.66 (ssh-key 0.7.0-rc.13) loads every ECDSA key ssh-keygen writes (#516). Its
+# algorithms are features: the set 0.64 had (its defaults without the new ML-DSA keys and
+# NIST-curve ML-KEM exchanges), with `ring` instead of `aws-lc-rs`.
+russh = { version = "0.66.1", default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "kex-mlkem",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
 aes = "0.9.3"
 cbc = { version = "0.2.1", features = ["alloc"] }
 hmac = "0.13.0"
@@ -62,6 +78,21 @@ libc = "0.2"
 # Asks a descriptor of this process for its socket addresses (peer.rs); already in the tree.
 socket2 = "0.6"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# `applicationShouldTerminate:` on tao's application delegate (terminate/macos.rs, #526): the
+# Objective-C runtime, AppKit's NSApplication, blocks and the main run loop. All four are
+# already in the tree through tao, with the same versions: no new crate.
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSResponder"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFRunLoop", "CFString", "block2"] }
+block2 = "0.6"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# tests/macos_terminate.rs sends `terminate:` from a run loop timer and from the main dispatch
+# queue. Already in the tree through tao.
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSDate", "NSTimer", "block2"] }
+dispatch2 = "0.3"
+
 [dev-dependencies]
 # Tauri's mock runtime: the app `menu::install` builds off macOS has no menu (menu.rs tests).
 tauri = { version = "2", features = ["test"] }
@@ -80,6 +111,12 @@ csv-core = "0.1"
 # Windows, where a test binary that builds a Tauri app does not start (see that module).
 [target.'cfg(not(windows))'.dev-dependencies]
 tauri = { version = "=2.12.4", features = ["test"] }
+
+# A real AppKit application on the main thread (macOS only, empty elsewhere): no libtest
+# harness, which keeps the main thread for itself.
+[[test]]
+name = "macos_terminate"
+harness = false
 
 # Small, fast release binary (https://tauri.app/concept/size/#cargo-configuration).
 [profile.release]

@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { SettingsDialog } from "./features/settings/SettingsDialog";
 import { useFontShortcuts } from "./features/settings/useFontShortcuts";
+import { installBrowserKeyGuard, installContextMenuGuard } from "./lib/browserDefaults";
 import { useAction } from "./lib/keymap";
+import { isWindows } from "./lib/platform";
 import { useMenuActions } from "./lib/useMenuActions";
 import { ConnectPrompt } from "./features/connections/ConnectPrompt";
 import { ConnectionForm } from "./features/connections/ConnectionForm";
@@ -58,6 +60,17 @@ function App() {
     null,
   );
   const [importDialog, setImportDialog] = useState(false);
+  // What the webview would do by itself as a browser (lib/browserDefaults.ts): its context
+  // menu (Reload, Back…) everywhere, and WebView2's browser keys (F5, Ctrl+P, Ctrl+F…) on
+  // Windows. Either could reload the page and drop pending edits.
+  useEffect(() => {
+    const stopMenu = installContextMenuGuard(window);
+    const stopKeys = isWindows() ? installBrowserKeyGuard(window) : () => {};
+    return () => {
+      stopMenu();
+      stopKeys();
+    };
+  }, []);
   /** Experimental features (`TABLEMAX_EXPERIMENTAL`), all off until the backend says otherwise. */
   const flags = useFlags();
   useEffect(() => {

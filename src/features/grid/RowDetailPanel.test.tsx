@@ -13,6 +13,7 @@ import {
 } from "../../stores/chrome";
 import type { PendingTab } from "../../stores/pendingChanges";
 import { col, tableInfo } from "../../test/tableInfo";
+import { sqlCapabilities } from "../../stores/workspaces";
 import { buildGridModel } from "./editModel";
 import { RowDetailPanel } from "./RowDetailPanel";
 
@@ -63,7 +64,7 @@ function renderPanel(
       object={obj}
       data={d}
       info={i}
-      model={buildGridModel(d, i, o.pending, o.locked ?? false)}
+      model={buildGridModel(d, i, o.pending, o.locked ?? false, sqlCapabilities("postgres"))}
       row={o.row === undefined ? 0 : o.row}
       onChange={onChange}
       onAction={onAction}
@@ -459,7 +460,7 @@ test("sql_result_row_read_only (#115): a SQL result row shows read-only fields, 
       object={null}
       data={result}
       info={null}
-      model={buildGridModel(result, null, undefined, false)}
+      model={buildGridModel(result, null, undefined, false, null)}
       row={0}
       onClose={() => {}}
       onEscape={onEscape}
@@ -491,7 +492,7 @@ test("sql_result_row_read_only (#115): a SQL result row shows read-only fields, 
       object={null}
       data={result}
       info={null}
-      model={buildGridModel(result, null, undefined, false)}
+      model={buildGridModel(result, null, undefined, false, null)}
       row={1}
       onClose={() => {}}
       onEscape={onEscape}
