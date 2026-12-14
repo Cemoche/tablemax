@@ -10,7 +10,7 @@ import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { iconColorClass } from "./swatch";
-import { TlsIndicator, riskOf, tlsRiskLabel } from "./TlsIndicator";
+import { TlsIndicator, liveSecurity, riskOf, tlsRiskLabel } from "./TlsIndicator";
 
 const C = strings.connectionsColumn;
 
@@ -42,7 +42,7 @@ function Tile({ workspace: w, current, busy, onSelect }: TileProps) {
   const riskId = useId();
   const cfg = useConnections((s) => s.items.find((c) => c.id === w.connectionId));
   const color = cfg?.color ?? w.color;
-  const risk = riskOf(cfg);
+  const risk = riskOf(cfg, liveSecurity(w));
   const closeWorkspace = useWorkspaces((s) => s.closeWorkspace);
   return (
     <li className="group relative">
