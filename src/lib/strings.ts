@@ -1731,6 +1731,7 @@ export const strings = {
   // Plan 4 Task 8: query history panel (right side of the SQL tab).
   history: {
     label: "Query history",
+    list: "History entries",
     search: "Search history",
     searchPlaceholder: "Search for query…",
     empty: "No history yet",
