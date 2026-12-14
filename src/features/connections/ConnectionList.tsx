@@ -6,6 +6,7 @@ import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import type { ConnectionConfig } from "../../lib/types";
 import { dotClass, tagClass } from "../chrome/swatch";
+import { TlsIndicator, riskOf } from "../chrome/TlsIndicator";
 import { ContextMenu, type MenuAnchor, keyboardMenuAnchor, restoreFocusOnClose } from "../sidebar/ContextMenu";
 import { connectionSubtitle } from "./connectionDraft";
 import { DriverTile } from "./DriverTile";
@@ -52,7 +53,8 @@ const matches = (c: ConnectionConfig, q: string) =>
 /**
  * The right pane of the connections screen (spec §2.4): `+` and the search on top, then
  * the connections in collapsible groups (state kept in localStorage), 52 px rows with the
- * engine tile, the colour dot, the name, the tag badge and `tag : host:port : database`.
+ * engine tile, the colour dot, the name, the tag badge, the TLS indicator of an unencrypted or
+ * unverified remote connection (#602), and `tag : host:port : database`.
  * Each group is a listbox under its disclosure button; the rows share one tab stop and
  * the arrow keys move across the open groups.
  */
@@ -131,6 +133,8 @@ export function ConnectionList({ items, selectedId, onSelect, onOpen, onEdit, on
   const row = (c: ConnectionConfig) => {
     const selected = c.id === selectedId;
     const subtitle = connectionSubtitle(c);
+    const risk = riskOf(c);
+    const riskId = `${optionId(c.id)}-tls`;
     return (
       <div
         key={c.id}
@@ -138,7 +142,7 @@ export function ConnectionList({ items, selectedId, onSelect, onOpen, onEdit, on
         role="option"
         aria-selected={selected}
         aria-label={c.name}
-        aria-describedby={`${optionId(c.id)}-sub`}
+        aria-describedby={risk ? `${optionId(c.id)}-sub ${riskId}` : `${optionId(c.id)}-sub`}
         tabIndex={c === tabStop ? 0 : -1}
         onClick={() => onSelect(c)}
         onDoubleClick={() => onOpen(c)}
@@ -163,6 +167,8 @@ export function ConnectionList({ items, selectedId, onSelect, onOpen, onEdit, on
             >
               {strings.statusPill.tags[c.envTag] ?? strings.statusPill.tags.local}
             </span>
+            {/* On the name line, after the tag: the row keeps its 52 px (#602). */}
+            {risk && <TlsIndicator risk={risk} id={riskId} withText />}
           </div>
           <span
             id={`${optionId(c.id)}-sub`}

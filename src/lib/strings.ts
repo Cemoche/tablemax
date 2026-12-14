@@ -1853,6 +1853,21 @@ export const strings = {
     /** The throughput in the pill's accessible name. */
     rateLabel: (rate: string) => `network ${rate}`,
   },
+  /**
+   * The permanent TLS indicator of a saved connection outside its form (#602): the list row,
+   * the status pill and its popover, the open-connections tile. Its tooltip adds the
+   * consequence (`tls.cleartextConsequence` / `tls.unverifiedConsequence`).
+   */
+  tlsIndicator: {
+    /** disable (or a prefer the engine does not have) on a remote host, no SSH tunnel. */
+    cleartext: "Not encrypted",
+    /** prefer on a remote host, no SSH tunnel: the session may have fallen back to clear text. */
+    maybeCleartext: "Encryption not guaranteed",
+    /** require on a remote host, no SSH tunnel. */
+    unverified: "Certificate not verified",
+    /** The tooltip: the state, then what it means. */
+    tip: (label: string, consequence: string) => `${label}. ${consequence}`,
+  },
   connectionPopover: {
     label: "Connection details",
     engine: "Engine",
