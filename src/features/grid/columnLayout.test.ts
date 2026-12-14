@@ -79,3 +79,22 @@ test("moveColumn moves a name of the visible order, hidden columns keep their pl
   expect(moveColumn(order, [], 1, 1)).toBe(order);
   expect(moveColumn(order, [], 7, 0)).toBe(order);
 });
+
+test("column names that are object members (a document's __proto__, constructor) size and keep their widths", () => {
+  const names = ["__proto__", "constructor", "toString", "hasOwnProperty"];
+  const measure = { text: (s: string) => s.length * 8, header: (s: string) => s.length * 8 };
+  const auto = autoSizeColumns(names, 1, () => "x".repeat(20), measure);
+  for (const n of names) {
+    expect(typeof auto[n]).toBe("number");
+    expect(Object.prototype.hasOwnProperty.call(auto, n)).toBe(true);
+  }
+  // A column without a stored width reads none, not an inherited member.
+  const fresh = reconcileLayout(undefined, names);
+  for (const n of names) expect(fresh.widths[n]).toBeUndefined();
+  // Stored widths of such names (a layout read back from JSON) come back.
+  const stored = JSON.parse('{"order":[],"hidden":[],"widths":{"__proto__":120,"constructor":90}}');
+  const back = reconcileLayout(stored, names);
+  expect(back.widths.__proto__).toBe(120);
+  expect(back.widths.constructor).toBe(90);
+  expect(back.widths.toString).toBeUndefined();
+});

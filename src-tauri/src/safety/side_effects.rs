@@ -45,7 +45,8 @@
 //!   19 (`pg_proc.dat`) was reviewed, with the names older versions gave some of them;
 //!   the native functions of MySQL 5.7 and 8.4 and of MariaDB 11.4 and 11.8
 //!   (`sql/item_create.cc`) and MySQL 8.4's loadable function reference; the function
-//!   and pragma lists of SQLite 3.46. A function added by a later version is a read
+//!   and pragma lists of SQLite 3.46 (its `SQLITE_DIRECTONLY` functions rechecked on
+//!   3.54). A function added by a later version is a read
 //!   until it is added here.
 //!   Tests fail when a tested PostgreSQL server has a volatile `pg_catalog` function
 //!   that is neither listed nor reviewed as harmless (`tests/safety_functions.rs`), and
@@ -326,6 +327,10 @@ const SQLITE: Names = Names {
         //    and the shell, `edit` with the shell. Listed in case they are loaded.
         "edit",
         "writefile",
+        // 6. `sqlite_log(code, message)`: a wrapper around `sqlite3_log`, called only for
+        //    that side effect (the application's error log). In the bundled 3.54 build,
+        //    marked `SQLITE_DIRECTONLY`.
+        "sqlite_log",
     ],
     prefixes: &[],
 };

@@ -222,6 +222,134 @@ fn tls_err(e: rustls::Error) -> AppError {
     AppError::new(ErrorKind::Invalid, format!("TLS configuration error: {e}"))
 }
 
+// The messages of `ErrorKind::CertificateUntrusted`, one per cause (#588). Fixed texts: no
+// certificate content, no host name, nothing of the TLS library's own text.
+pub const CERT_UNTRUSTED: &str =
+    "The server's certificate is not issued by an authority this computer trusts (it may be self-signed).";
+pub const CERT_WRONG_HOST: &str = "The server's certificate is valid for another host name.";
+pub const CERT_EXPIRED: &str = "The server's certificate has expired.";
+pub const CERT_NOT_YET_VALID: &str =
+    "The server's certificate is not valid yet (check this computer's date and time).";
+pub const CERT_REVOKED: &str = "The server's certificate has been revoked.";
+pub const CERT_MALFORMED: &str =
+    "The server's certificate is malformed or uses a format TableMax does not support.";
+pub const CERT_WRONG_PURPOSE: &str = "The server's certificate is not meant for a server.";
+pub const CERT_NOT_VERIFIED: &str = "The server's certificate could not be verified.";
+
+/// The message of `ErrorKind::TlsUnavailable`: the SSL mode asks for TLS and the answer
+/// refused it. Anyone on the network path can give that answer (a PostgreSQL "N", a MySQL
+/// greeting without `CLIENT_SSL`): the text does not blame the server alone.
+pub const TLS_UNAVAILABLE: &str =
+    "The server, or something on the network path, refused an encrypted connection (TLS).";
+
+/// A signature that does not verify: the handshake's (CertificateVerify, checked in every mode,
+/// Require included) or a certificate's by its issuer. `ErrorKind::Connection`, never a
+/// `CertificateUntrusted` that a lower mode could get past: no lower mode skips it.
+pub const TLS_SIGNATURE_INVALID: &str =
+    "The server's TLS signature is invalid: someone may be intercepting the connection.";
+
+pub fn tls_unavailable() -> AppError {
+    AppError::new(ErrorKind::TlsUnavailable, TLS_UNAVAILABLE)
+}
+
+/// A rustls certificate verification failure as an error: `CertificateUntrusted` with its
+/// text, or `Connection` for a signature that does not verify (`TLS_SIGNATURE_INVALID`).
+fn certificate_refusal(e: &CertificateError) -> AppError {
+    let signature_invalid = || AppError::new(ErrorKind::Connection, TLS_SIGNATURE_INVALID);
+    let text = match e {
+        // rustls maps webpki's `InvalidSignatureForPublicKey` (a bad handshake signature
+        // too) to `BadSignature`.
+        CertificateError::BadSignature => return signature_invalid(),
+        CertificateError::Other(other)
+            if matches!(
+                other.0.downcast_ref::<webpki::Error>(),
+                Some(webpki::Error::InvalidSignatureForPublicKey)
+            ) =>
+        {
+            return signature_invalid();
+        }
+        cause => certificate_message(cause),
+    };
+    AppError::new(ErrorKind::CertificateUntrusted, text)
+}
+
+/// The text of a rustls certificate verification failure other than a bad signature.
+fn certificate_message(e: &CertificateError) -> &'static str {
+    use CertificateError as C;
+    #[allow(deprecated)]
+    match e {
+        C::UnknownIssuer => CERT_UNTRUSTED,
+        C::NotValidForName | C::NotValidForNameContext { .. } => CERT_WRONG_HOST,
+        C::Expired | C::ExpiredContext { .. } => CERT_EXPIRED,
+        C::NotValidYet | C::NotValidYetContext { .. } => CERT_NOT_YET_VALID,
+        C::Revoked => CERT_REVOKED,
+        C::BadEncoding
+        | C::UnhandledCriticalExtension
+        | C::UnsupportedSignatureAlgorithm
+        | C::UnsupportedSignatureAlgorithmContext { .. }
+        | C::UnsupportedSignatureAlgorithmForPublicKeyContext { .. } => CERT_MALFORMED,
+        C::InvalidPurpose | C::InvalidPurposeContext { .. } => CERT_WRONG_PURPOSE,
+        // What rustls's verifier does not name itself is webpki's own error (rustls
+        // `webpki::pki_error`): typed, through the crate rustls uses.
+        C::Other(other) => other
+            .0
+            .downcast_ref::<webpki::Error>()
+            .map_or(CERT_NOT_VERIFIED, webpki_message),
+        _ => CERT_NOT_VERIFIED,
+    }
+}
+
+/// The text of a webpki error that rustls passes on as `CertificateError::Other`.
+fn webpki_message(e: &webpki::Error) -> &'static str {
+    use webpki::Error as W;
+    match e {
+        // A self-signed server certificate with CA:TRUE (Railway's PostgreSQL, many Docker
+        // images): webpki ranks the basic constraints before the unknown issuer.
+        W::CaUsedAsEndEntity | W::UnknownIssuer => CERT_UNTRUSTED,
+        W::BadDer
+        | W::BadDerTime
+        | W::TrailingData(_)
+        | W::EmptyEkuExtension
+        | W::ExtensionValueInvalid
+        | W::InvalidSerialNumber
+        | W::MalformedDnsIdentifier
+        | W::MalformedExtensions
+        | W::MalformedNameConstraint
+        | W::InvalidNetworkMaskConstraint
+        | W::SignatureAlgorithmMismatch
+        | W::UnsupportedCertVersion
+        | W::UnsupportedCriticalExtension
+        | W::UnsupportedNameType => CERT_MALFORMED,
+        // A chain that breaks a constraint or a limit, revocation data: not verified.
+        _ => CERT_NOT_VERIFIED,
+    }
+}
+
+/// The server certificate verification failure in `e` or one of its sources, as a
+/// `CertificateUntrusted` error with a fixed text (`Connection` for a signature that does not
+/// verify, see [`TLS_SIGNATURE_INVALID`]); `None` when `e` is no such failure.
+///
+/// The drivers wrap the typed rustls error: tokio-postgres in its TLS error, mysql_async in
+/// its I/O error, both over the `io::Error` tokio-rustls builds around it. An `io::Error`
+/// does not list the error it holds among its sources (its `source` is that error's own),
+/// so each `io::Error` of the chain is opened with `get_ref`.
+pub fn certificate_error(e: &(dyn std::error::Error + 'static)) -> Option<AppError> {
+    let mut next = Some(e);
+    while let Some(err) = next {
+        let held = err
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+            .and_then(|inner| inner.downcast_ref::<rustls::Error>());
+        if let Some(rustls::Error::InvalidCertificate(cause)) =
+            held.or_else(|| err.downcast_ref::<rustls::Error>())
+        {
+            return Some(certificate_refusal(cause));
+        }
+        next = err.source();
+    }
+    None
+}
+
 /// `Prefer` / `Require`: accept any certificate, but still verify the handshake signature.
 #[derive(Debug)]
 struct NoVerify(Arc<CryptoProvider>);
@@ -545,6 +673,208 @@ mod tests {
             assert_eq!(default_ssl_mode(h, false), SslMode::Prefer, "{h}");
             assert_eq!(default_ssl_mode(h, true), SslMode::Prefer, "{h} over ssh");
         }
+    }
+}
+
+/// The mapping of certificate verification failures (#588): typed causes in, fixed texts
+/// out, whatever wraps the rustls error.
+#[cfg(test)]
+mod certificate_tests {
+    use super::*;
+    use rustls::OtherError;
+    use rustls::pki_types::UnixTime;
+    use std::time::Duration;
+
+    fn invalid(e: CertificateError) -> rustls::Error {
+        rustls::Error::InvalidCertificate(e)
+    }
+
+    fn webpki(e: webpki::Error) -> rustls::Error {
+        invalid(CertificateError::Other(OtherError(Arc::new(e))))
+    }
+
+    /// How tokio-rustls hands a handshake failure over: an `io::Error` holding it.
+    fn as_io(e: rustls::Error) -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, e)
+    }
+
+    /// A driver error over an `io::Error` (tokio-postgres' `Error::tls`, mysql_async's
+    /// `Error::Io(IoError::Io(_))`): its text says nothing, its source holds the cause.
+    #[derive(Debug)]
+    struct Wrapper(Box<dyn std::error::Error + Send + Sync>);
+
+    impl std::fmt::Display for Wrapper {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("error performing TLS handshake")
+        }
+    }
+
+    impl std::error::Error for Wrapper {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(self.0.as_ref())
+        }
+    }
+
+    fn mapped(e: rustls::Error) -> AppError {
+        let wrapped = Wrapper(Box::new(as_io(e)));
+        certificate_error(&wrapped).expect("a certificate failure")
+    }
+
+    #[test]
+    fn self_signed_ca_certificate_is_untrusted_without_debug_text() {
+        // Railway's PostgreSQL: a self-signed certificate with CA:TRUE.
+        let e = mapped(webpki(webpki::Error::CaUsedAsEndEntity));
+        assert_eq!(e.kind, ErrorKind::CertificateUntrusted);
+        assert_eq!(e.message, CERT_UNTRUSTED);
+        assert!(!e.message.contains("CaUsedAsEndEntity"), "{}", e.message);
+        assert!(!e.message.contains("Other"), "{}", e.message);
+        assert_eq!(
+            serde_json::to_value(&e).unwrap(),
+            serde_json::json!({"kind": "certificateUntrusted", "message": CERT_UNTRUSTED})
+        );
+    }
+
+    #[test]
+    fn each_cause_has_its_fixed_text() {
+        let t = UnixTime::since_unix_epoch(Duration::from_secs(1_700_000_000));
+        let wrong_host = CertificateError::NotValidForNameContext {
+            expected: ServerName::try_from("db.example.com").unwrap(),
+            presented: vec!["<evil>\u{202e}.example".into()],
+        };
+        #[allow(deprecated)]
+        let cases = [
+            (invalid(CertificateError::UnknownIssuer), CERT_UNTRUSTED),
+            (webpki(webpki::Error::UnknownIssuer), CERT_UNTRUSTED),
+            (invalid(CertificateError::NotValidForName), CERT_WRONG_HOST),
+            (invalid(wrong_host), CERT_WRONG_HOST),
+            (invalid(CertificateError::Expired), CERT_EXPIRED),
+            (
+                invalid(CertificateError::ExpiredContext {
+                    time: t,
+                    not_after: t,
+                }),
+                CERT_EXPIRED,
+            ),
+            (invalid(CertificateError::NotValidYet), CERT_NOT_YET_VALID),
+            (
+                invalid(CertificateError::NotValidYetContext {
+                    time: t,
+                    not_before: t,
+                }),
+                CERT_NOT_YET_VALID,
+            ),
+            (invalid(CertificateError::Revoked), CERT_REVOKED),
+            (invalid(CertificateError::BadEncoding), CERT_MALFORMED),
+            (
+                invalid(CertificateError::UnhandledCriticalExtension),
+                CERT_MALFORMED,
+            ),
+            (
+                invalid(CertificateError::UnsupportedSignatureAlgorithm),
+                CERT_MALFORMED,
+            ),
+            (
+                invalid(CertificateError::UnsupportedSignatureAlgorithmContext {
+                    signature_algorithm_id: vec![1, 2, 3],
+                    supported_algorithms: Vec::new(),
+                }),
+                CERT_MALFORMED,
+            ),
+            (webpki(webpki::Error::ExtensionValueInvalid), CERT_MALFORMED),
+            (
+                webpki(webpki::Error::UnsupportedCriticalExtension),
+                CERT_MALFORMED,
+            ),
+            (invalid(CertificateError::InvalidPurpose), CERT_WRONG_PURPOSE),
+            (
+                invalid(CertificateError::UnknownRevocationStatus),
+                CERT_NOT_VERIFIED,
+            ),
+            (
+                invalid(CertificateError::ApplicationVerificationFailure),
+                CERT_NOT_VERIFIED,
+            ),
+            (webpki(webpki::Error::EndEntityUsedAsCa), CERT_NOT_VERIFIED),
+            (
+                webpki(webpki::Error::PathLenConstraintViolated),
+                CERT_NOT_VERIFIED,
+            ),
+        ];
+        for (error, text) in cases {
+            let what = format!("{error:?}");
+            let e = mapped(error);
+            assert_eq!(e.kind, ErrorKind::CertificateUntrusted, "{what}");
+            assert_eq!(e.message, text, "{what}");
+        }
+        // An `Other` that is not webpki's: the generic text, never its own.
+        let foreign = invalid(CertificateError::Other(OtherError(Arc::new(
+            std::io::Error::other("Debug(Text)"),
+        ))));
+        assert_eq!(mapped(foreign).message, CERT_NOT_VERIFIED);
+    }
+
+    /// A forged signature (the handshake's CertificateVerify, or a certificate's) is never
+    /// offered a lower mode: it is a `Connection` error, whatever the SSL mode.
+    #[test]
+    fn a_bad_signature_is_a_connection_error() {
+        for error in [
+            invalid(CertificateError::BadSignature),
+            webpki(webpki::Error::InvalidSignatureForPublicKey),
+        ] {
+            let what = format!("{error:?}");
+            let e = mapped(error);
+            assert_eq!(e.kind, ErrorKind::Connection, "{what}");
+            assert_eq!(e.message, TLS_SIGNATURE_INVALID, "{what}");
+        }
+    }
+
+    #[test]
+    fn host_names_stay_out_of_the_message() {
+        let e = mapped(invalid(CertificateError::NotValidForNameContext {
+            expected: ServerName::try_from("db.example.com").unwrap(),
+            presented: vec!["other.example".into()],
+        }));
+        assert!(!e.message.contains("example"), "{}", e.message);
+    }
+
+    #[test]
+    fn found_directly_or_through_any_wrapper() {
+        let direct = invalid(CertificateError::UnknownIssuer);
+        assert_eq!(
+            certificate_error(&direct).map(|e| e.message),
+            Some(CERT_UNTRUSTED.to_string())
+        );
+        let io = as_io(invalid(CertificateError::Expired));
+        assert_eq!(
+            certificate_error(&io).map(|e| e.message),
+            Some(CERT_EXPIRED.to_string())
+        );
+        let twice = Wrapper(Box::new(Wrapper(Box::new(as_io(invalid(
+            CertificateError::Revoked,
+        ))))));
+        assert_eq!(
+            certificate_error(&twice).map(|e| e.message),
+            Some(CERT_REVOKED.to_string())
+        );
+    }
+
+    #[test]
+    fn tls_unavailable_is_its_own_kind() {
+        assert_eq!(
+            serde_json::to_value(tls_unavailable()).unwrap(),
+            serde_json::json!({"kind": "tlsUnavailable", "message": TLS_UNAVAILABLE})
+        );
+    }
+
+    #[test]
+    fn other_errors_are_not_certificate_failures() {
+        let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused");
+        assert!(certificate_error(&refused).is_none());
+        // The server refused our client certificate: not about the server's.
+        let alert = rustls::Error::AlertReceived(rustls::AlertDescription::BadCertificate);
+        assert!(certificate_error(&Wrapper(Box::new(as_io(alert)))).is_none());
+        let plain = Wrapper(Box::new(std::io::Error::other("tls handshake eof")));
+        assert!(certificate_error(&plain).is_none());
     }
 }
 

@@ -1,24 +1,29 @@
 #!/usr/bin/env bash
 # Prints the files a release publishes from <dir>, one path per line: exactly one .deb, one
-# .AppImage, one Windows installer (*_x64-setup.exe) and, when present, SHA256SUMS. Exits 1
+# .AppImage, one Windows installer (*_x64-setup.exe), one macOS DMG (*_universal.dmg) and,
+# when present, SHA256SUMS. Exits 1
 # (with the reason) when <dir> holds anything else, so a stray file or directory can never be
 # uploaded by accident.
 # - A package is a regular file (no symbolic link) whose name is made of letters, digits and
 #   . _ + - only: GitHub renames an asset that has other characters, and its SHA256SUMS line
 #   would no longer match. Names are data here: never run, split or expanded.
 # - SHA256SUMS must list every package once, nothing else, and match them.
-# - --platform linux|windows checks one build's artifact instead: the .deb and the AppImage,
-#   or the installer alone (no SHA256SUMS: the publish job writes it over all of them).
+# - --platform linux|windows|macos checks one build's artifact instead: the .deb and the
+#   AppImage, the installer alone or the DMG alone (no SHA256SUMS: the publish job writes it
+#   over all of them).
 # - With <dist-dir> (the frontend build embedded in the app, dist/), it also requires the font
 #   licence licenses/JetBrainsMono-OFL.txt in it (non-empty): the OFL must ship with the font.
 # - --version <version> requires the exact names TableMax_<version>_amd64.deb,
-#   TableMax_<version>_amd64.AppImage and TableMax_<version>_x64-setup.exe, not just their
-#   endings (the publish job passes the version of the tag).
-# Usage: bash scripts/release-files.sh [--platform linux|windows] [--version <version>] <dir> [<dist-dir>]
+#   TableMax_<version>_amd64.AppImage, TableMax_<version>_x64-setup.exe and
+#   TableMax_<version>_universal.dmg, not just their endings (the publish job passes the
+#   version of the tag).
+# Runs with macOS's bash 3.2 too (build-macos): an empty array is expanded as
+# ${a[@]+"${a[@]}"}, which set -u accepts there.
+# Usage: bash scripts/release-files.sh [--platform linux|windows|macos] [--version <version>] <dir> [<dist-dir>]
 set -euo pipefail
 
 usage() {
-  echo "Usage: bash scripts/release-files.sh [--platform linux|windows] [--version <version>] <dir> [<dist-dir>]" >&2
+  echo "Usage: bash scripts/release-files.sh [--platform linux|windows|macos] [--version <version>] <dir> [<dist-dir>]" >&2
   exit 2
 }
 
@@ -28,7 +33,7 @@ while [[ "${1:-}" == --* ]]; do
   case "$1" in
     --platform)
       platform="${2:-}"
-      case "$platform" in linux | windows) shift 2 ;; *) usage ;; esac
+      case "$platform" in linux | windows | macos) shift 2 ;; *) usage ;; esac
       ;;
     --version)
       version="${2:-}"
@@ -44,13 +49,13 @@ dist="${2:-}"
 
 wanted() { # $1 = kind of file; is it part of what this platform publishes?
   case "$platform:$1" in
-    all:* | linux:deb | linux:appimage | windows:installer) return 0 ;;
+    all:* | linux:deb | linux:appimage | windows:installer | macos:dmg) return 0 ;;
     *) return 1 ;;
   esac
 }
 
 safe_name='^[A-Za-z0-9][A-Za-z0-9._+-]*$'
-debs=() appimages=() installers=() sums=() others=()
+debs=() appimages=() installers=() dmgs=() sums=() others=()
 for path in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
   [[ -e "$path" || -L "$path" ]] || continue
   name="${path##*/}"
@@ -60,6 +65,7 @@ for path in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
       *.deb) kind=deb ;;
       *.AppImage) kind=appimage ;;
       *_x64-setup.exe) kind=installer ;;
+      *_universal.dmg) kind=dmg ;;
       SHA256SUMS) kind=sums ;;
     esac
   fi
@@ -68,6 +74,7 @@ for path in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
     deb) debs+=("$path") ;;
     appimage) appimages+=("$path") ;;
     installer) installers+=("$path") ;;
+    dmg) dmgs+=("$path") ;;
     sums) sums+=("$path") ;;
     *) others+=("$(printf '%q' "$name")") ;; # quoted: a name cannot forge a line of output
   esac
@@ -78,14 +85,21 @@ packages=()
 if wanted deb; then
   [[ ${#debs[@]} -eq 1 ]] || { echo "error: expected 1 .deb in $dir, found ${#debs[@]}" >&2; status=1; }
   [[ ${#appimages[@]} -eq 1 ]] || { echo "error: expected 1 .AppImage in $dir, found ${#appimages[@]}" >&2; status=1; }
-  packages+=("${debs[@]}" "${appimages[@]}")
+  packages+=(${debs[@]+"${debs[@]}"} ${appimages[@]+"${appimages[@]}"})
 fi
 if wanted installer; then
   [[ ${#installers[@]} -eq 1 ]] || {
     echo "error: expected 1 Windows installer (*_x64-setup.exe) in $dir, found ${#installers[@]}" >&2
     status=1
   }
-  packages+=("${installers[@]}")
+  packages+=(${installers[@]+"${installers[@]}"})
+fi
+if wanted dmg; then
+  [[ ${#dmgs[@]} -eq 1 ]] || {
+    echo "error: expected 1 macOS DMG (*_universal.dmg) in $dir, found ${#dmgs[@]}" >&2
+    status=1
+  }
+  packages+=(${dmgs[@]+"${dmgs[@]}"})
 fi
 [[ ${#others[@]} -eq 0 ]] || { echo "error: unexpected entries in $dir: ${others[*]}" >&2; status=1; }
 if [[ -n "$dist" && ! -s "$dist/licenses/JetBrainsMono-OFL.txt" ]]; then
@@ -94,10 +108,10 @@ if [[ -n "$dist" && ! -s "$dist/licenses/JetBrainsMono-OFL.txt" ]]; then
 fi
 if [[ -n "$version" ]]; then
   for want in "TableMax_${version}_amd64.deb:deb" "TableMax_${version}_amd64.AppImage:appimage" \
-    "TableMax_${version}_x64-setup.exe:installer"; do
+    "TableMax_${version}_x64-setup.exe:installer" "TableMax_${version}_universal.dmg:dmg"; do
     wanted "${want##*:}" || continue
     found=0
-    for p in "${packages[@]}"; do [[ "${p##*/}" == "${want%:*}" ]] && found=1; done
+    for p in ${packages[@]+"${packages[@]}"}; do [[ "${p##*/}" == "${want%:*}" ]] && found=1; done
     [[ $found -eq 1 ]] || { echo "error: $dir has no ${want%:*} (the name must carry the version $version)" >&2; status=1; }
   done
 fi
