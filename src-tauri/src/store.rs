@@ -228,7 +228,8 @@ const MIGRATIONS: &[&str] = &[
     // (`repair_leaked_secrets`, #483), or left to be checked, until their notice is shown.
     "CREATE TABLE IF NOT EXISTS secret_repairs(
          connection_id TEXT PRIMARY KEY,
-         needs_check INTEGER NOT NULL,
+         repaired INTEGER NOT NULL DEFAULT 0,
+         needs_check INTEGER NOT NULL DEFAULT 0,
          shown INTEGER NOT NULL DEFAULT 0
      );",
 ];
@@ -421,17 +422,18 @@ impl ConnectionStore {
         Ok(())
     }
 
-    /// Remembers that connection `id` was rewritten without a password (`check` false: its
-    /// notice is due again) or may hold part of one (`check` true: said once, then quiet).
-    pub fn remember_repair(&self, id: &str, check: bool) -> AppResult<()> {
+    /// Remembers that connection `id` was rewritten without a password (`repaired`: its
+    /// notice is due again) and / or may hold part of one (`check`: said once, then quiet).
+    pub fn remember_repair(&self, id: &str, repaired: bool, check: bool) -> AppResult<()> {
         let conn = self.lock()?;
-        let sql = if check {
-            "INSERT OR IGNORE INTO secret_repairs(connection_id, needs_check, shown) VALUES(?1, 1, 0)"
+        let sql = if repaired {
+            "INSERT INTO secret_repairs(connection_id, repaired, needs_check, shown) VALUES(?1, 1, ?2, 0)
+             ON CONFLICT(connection_id) DO UPDATE SET
+                 repaired = 1, needs_check = MAX(needs_check, excluded.needs_check), shown = 0"
         } else {
-            "INSERT INTO secret_repairs(connection_id, needs_check, shown) VALUES(?1, 0, 0)
-             ON CONFLICT(connection_id) DO UPDATE SET needs_check = 0, shown = 0"
+            "INSERT OR IGNORE INTO secret_repairs(connection_id, repaired, needs_check, shown) VALUES(?1, 0, ?2, 0)"
         };
-        conn.execute(sql, params![id]).map_err(io_err)?;
+        conn.execute(sql, params![id, check]).map_err(io_err)?;
         Ok(())
     }
 
@@ -444,17 +446,22 @@ impl ConnectionStore {
         {
             let mut stmt = tx
                 .prepare(
-                    "SELECT c.name, r.needs_check FROM secret_repairs r
+                    "SELECT c.name, r.repaired, r.needs_check FROM secret_repairs r
                      JOIN connections c ON c.id = r.connection_id
                      WHERE r.shown = 0 ORDER BY c.name COLLATE NOCASE, c.id",
                 )
                 .map_err(io_err)?;
             let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?)))
                 .map_err(io_err)?;
             for row in rows {
-                let (name, check) = row.map_err(io_err)?;
-                if check { &mut notice.check } else { &mut notice.repaired }.push(name);
+                let (name, repaired, check) = row.map_err(io_err)?;
+                if repaired {
+                    notice.repaired.push(name.clone());
+                }
+                if check {
+                    notice.check.push(name);
+                }
             }
         }
         tx.execute("UPDATE secret_repairs SET shown = 1 WHERE shown = 0", [])
@@ -576,6 +583,10 @@ struct HostText {
     user: Option<String>,
     password: Option<String>,
     database: Option<String>,
+    /// No user info was found, yet a raw "@" follows the host outside a parameter's value (in
+    /// the path, the fragment or a parameter's name): what is left of a password cut short.
+    /// The host read is then a guess.
+    stray: bool,
 }
 
 /// `text` without a leading `scheme://`.
@@ -653,9 +664,9 @@ fn host_text(text: &str) -> Option<HostText> {
     if !rest.contains('@') {
         return None;
     }
-    let (userinfo, after) = match user_info_end(rest) {
-        Some(at) => (&rest[..at], &rest[at + 1..]),
-        None => ("", rest),
+    let (userinfo, after, stray) = match user_info_end(rest) {
+        Some(at) => (&rest[..at], &rest[at + 1..], false),
+        None => ("", rest, stray_at(rest)),
     };
     let end = after.find(['/', '?', '#', ';']).unwrap_or(after.len());
     let (host, port) = split_port(&after[..end]);
@@ -674,7 +685,20 @@ fn host_text(text: &str) -> Option<HostText> {
         user: (!user.is_empty()).then(|| percent_decode(user)),
         password: password.filter(|p| !p.is_empty()).map(percent_decode),
         database,
+        stray,
     })
+}
+
+/// Whether `rest` (a text without user info) has a raw "@" after its host outside a
+/// parameter's value: in the path, the fragment, a parameter's name or a pair without "="
+/// (`rawAtAfterHost` of `urlParts.ts`, every value free).
+fn stray_at(rest: &str) -> bool {
+    let tail = &rest[rest.find(['/', '?', '#']).unwrap_or(rest.len())..];
+    let (before_fragment, fragment) = tail.split_once('#').unwrap_or((tail, ""));
+    let (path, query) = before_fragment.split_once('?').unwrap_or((before_fragment, ""));
+    path.contains('@')
+        || fragment.contains('@')
+        || query.split('&').any(|pair| pair.split('=').next().is_some_and(|name| name.contains('@')))
 }
 
 /// The words of a parameter name: split at `_ - .` and where a lower-case letter or a digit
@@ -803,6 +827,11 @@ struct Found {
     dropped: bool,
     /// A field may hold part of a password and was left as it is: said in the notice.
     check: bool,
+    /// The host was read from a text whose user info could not be told apart (`HostText::stray`).
+    guessed_host: bool,
+    /// The connection as an earlier cut-short import meant it, and the password
+    /// ([`cut_short_import`]): applied only when no password is stored for it yet.
+    cut_short: Option<(ConnectionConfig, String)>,
 }
 
 /// Whether `host` (the rest of a database written by an earlier import) is a server name a
@@ -817,9 +846,19 @@ fn looks_like_server(host: &str) -> bool {
 /// (review of #558): host = the user, port = the password's digits, no user, database =
 /// `<rest>@host[:port][/db]`. `c` with its host, port, user and database restored, and the
 /// password; `None` for any other connection.
+///
+/// Only when the old host cannot be a server (it was the user name: no dot, not `localhost`,
+/// not an IP literal), so that a working connection to a database named like `ops@example.com`
+/// is never moved (review of #586); the caller applies it only when no password is stored yet.
 fn cut_short_import(c: &ConnectionConfig) -> Option<(ConnectionConfig, String)> {
     let database = c.database.as_deref()?;
-    if c.kind == DriverKind::Sqlite || !c.user.is_empty() || c.host.is_empty() || not_a_host(&c.host) {
+    if c.kind == DriverKind::Sqlite
+        || !c.user.is_empty()
+        || c.host.is_empty()
+        || not_a_host(&c.host)
+        || looks_like_server(&c.host)
+        || c.host.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
         return None;
     }
     let at = database.rfind('@')?;
@@ -883,14 +922,17 @@ fn scrub(cfg: &ConnectionConfig) -> (ConnectionConfig, Found) {
             c.database = h.database;
         }
         found.db = h.password;
+        found.guessed_host = h.stray;
     }
     for text in [Some(&mut c.host), Some(&mut c.user), c.database.as_mut()].into_iter().flatten() {
         scrub_text(text, &mut found.db);
     }
-    if let Some((fixed, password)) = cut_short_import(&c) {
-        c = fixed;
-        found.db = found.db.take().or(Some(password));
-    } else if c.kind != DriverKind::Sqlite && c.user.is_empty() && c.database.as_deref().is_some_and(|d| d.contains('@')) {
+    found.cut_short = cut_short_import(&c);
+    if found.cut_short.is_none()
+        && c.kind != DriverKind::Sqlite
+        && c.user.is_empty()
+        && c.database.as_deref().is_some_and(|d| d.contains('@'))
+    {
         found.check = true;
     }
     for text in [Some(&mut c.name), c.group.as_mut()].into_iter().flatten() {
@@ -949,9 +991,19 @@ fn keep_found(secrets: &dyn SecretStore, key: &SecretKey, mode: PasswordMode, fo
     }
     match secrets.get(key) {
         Ok(Some(_)) => PasswordMode::Keyring,
-        Ok(None) if secrets.set(key, found).is_ok() => PasswordMode::Keyring,
+        // Read back before the row loses its copy: a locked or refusing keyring that says yes
+        // without keeping it means the password is gone, and the connection asks for it.
+        Ok(None) if secrets.set(key, found).is_ok() && secrets.get(key).ok().flatten().as_deref() == Some(found) => {
+            PasswordMode::Keyring
+        }
         _ => PasswordMode::Ask,
     }
+}
+
+/// Whether a database password is stored for connection `id`, or cannot be known (no
+/// keyring, an error): then it counts as stored.
+fn db_secret_stored(secrets: &dyn SecretStore, id: &str) -> bool {
+    !secrets.available() || !matches!(secrets.get(&SecretKey::new(id, SecretKind::DbPassword)), Ok(None))
 }
 
 /// What [`repair_leaked_secrets`] did: the ids of the connections rewritten without a
@@ -981,10 +1033,26 @@ pub struct RepairNotice {
 pub fn repair_leaked_secrets(store: &ConnectionStore, secrets: &dyn SecretStore) -> AppResult<LeakRepair> {
     let mut out = LeakRepair::default();
     for cfg in store.list()? {
-        let (mut fixed, found) = scrub(&cfg);
+        let (mut fixed, mut found) = scrub(&cfg);
+        if let Some((restored, password)) = found.cut_short.take() {
+            if db_secret_stored(secrets, &cfg.id) {
+                // A stored password is never sent to a host this repair would only guess.
+                found.check = true;
+            } else {
+                fixed = restored;
+                found.db = found.db.take().or(Some(password));
+                found.guessed_host = false;
+            }
+        }
+        if found.guessed_host {
+            found.check = true;
+            if fixed.password_mode == PasswordMode::Keyring {
+                fixed.password_mode = PasswordMode::Ask;
+            }
+        }
         if fixed == cfg {
             if found.check {
-                store.remember_repair(&cfg.id, true)?;
+                store.remember_repair(&cfg.id, false, true)?;
                 out.check.push(cfg.id);
             }
             continue;
@@ -1002,9 +1070,16 @@ pub fn repair_leaked_secrets(store: &ConnectionStore, secrets: &dyn SecretStore)
             }
         }
         store.upsert(&fixed)?;
-        // Said only when a password was found (moved or removed), not for a host merely tidied.
-        if found.db.is_some() || found.ssh.is_some() || found.dropped {
-            store.remember_repair(&fixed.id, false)?;
+        // Said only when a password was found (moved or removed), not for a host merely tidied;
+        // a row to check is said in the same start, changed or not.
+        let repaired = found.db.is_some() || found.ssh.is_some() || found.dropped;
+        if repaired || found.check {
+            store.remember_repair(&fixed.id, repaired, found.check)?;
+        }
+        if found.check {
+            out.check.push(fixed.id.clone());
+        }
+        if repaired {
             out.repaired.push(fixed.id);
         }
     }
@@ -2495,6 +2570,85 @@ mod tests {
             .with_conn(|c| c.query_row("SELECT COUNT(*) FROM secret_repairs WHERE connection_id = 'team'", [], |r| r.get(0)).map_err(io_err))
             .unwrap();
         assert_eq!(left, 0);
+        drop(store);
+        assert!(!files_hold(dir.path(), "fixture"));
+    }
+
+    #[test]
+    fn a_working_connection_with_an_at_in_its_database_is_never_moved() {
+        // Second pass on #586: host localhost, no user, database ops@example.com, a stored
+        // password. Moving it would send that password to example.com.
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = MemorySecretStore::new();
+        let mut ops = imported(DriverKind::Postgres);
+        (ops.host, ops.user) = ("localhost".into(), String::new());
+        ops.database = Some("ops@example.com".into());
+        let ops = stored_as_before(&store, "ops", ops);
+        sec.set(&SecretKey::new("ops", SecretKind::DbPassword), "Tablemax-test-1").unwrap();
+        // The shape of an earlier cut-short import, but a password is stored: only named.
+        let mut cut = imported(DriverKind::Postgres);
+        (cut.host, cut.port, cut.user) = ("app".into(), 1234, String::new());
+        cut.database = Some(format!("{PW}@db.example.com/shop"));
+        let cut = stored_as_before(&store, "cut", cut);
+        sec.set(&SecretKey::new("cut", SecretKind::DbPassword), "Tablemax-test-1").unwrap();
+        let done = repair_leaked_secrets(&store, &sec).unwrap();
+        assert_eq!(done, LeakRepair { repaired: vec![], check: vec!["cut".into(), "ops".into()] });
+        assert_eq!(store.get("ops").unwrap(), ops);
+        assert_eq!(store.get("cut").unwrap(), cut);
+        for id in ["ops", "cut"] {
+            let key = SecretKey::new(id, SecretKind::DbPassword);
+            assert_eq!(sec.get(&key).unwrap().as_deref(), Some("Tablemax-test-1"), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_host_read_from_a_text_cut_short_is_named_at_once_and_no_longer_uses_the_stored_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = MemorySecretStore::new();
+        let mut m = imported(DriverKind::MongoDb);
+        m.host = "mongodb://alice:12/cretz@dbhost".into();
+        (m.user, m.database) = (String::new(), None);
+        stored_as_before(&store, "m", m);
+        sec.set(&SecretKey::new("m", SecretKind::DbPassword), "Tablemax-test-1").unwrap();
+        let done = repair_leaked_secrets(&store, &sec).unwrap();
+        assert_eq!(done.check, ["m"], "named in the same start");
+        let m = store.get("m").unwrap();
+        assert!(!m.host.contains('@') && host_problem(&m).is_none());
+        // The host is a guess: the stored password is not sent there without asking.
+        assert_eq!(m.password_mode, PasswordMode::Ask);
+        assert_eq!(store.take_repair_notice().unwrap().check.len(), 1);
+    }
+
+    /// A keyring that says yes to a write and keeps nothing (locked, cancelled unlock prompt).
+    struct ForgetfulSecrets;
+
+    impl SecretStore for ForgetfulSecrets {
+        fn available(&self) -> bool {
+            true
+        }
+        fn set(&self, _: &SecretKey, _: &str) -> AppResult<()> {
+            Ok(())
+        }
+        fn get(&self, _: &SecretKey) -> AppResult<Option<String>> {
+            Ok(None)
+        }
+        fn delete(&self, _: &SecretKey) -> AppResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_keyring_that_does_not_keep_the_password_leaves_the_connection_asking() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let mut c = imported(DriverKind::Postgres);
+        c.host = format!("app:{PW}@db.example.com");
+        stored_as_before(&store, "a", c);
+        assert_eq!(repair_leaked_secrets(&store, &ForgetfulSecrets).unwrap().repaired, ["a"]);
+        let c = store.get("a").unwrap();
+        assert_eq!((c.host.as_str(), c.password_mode), ("db.example.com", PasswordMode::Ask));
         drop(store);
         assert!(!files_hold(dir.path(), "fixture"));
     }
