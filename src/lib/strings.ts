@@ -518,6 +518,12 @@ export const strings = {
       }: an uncommitted transaction is rolled back, and temporary tables and session settings (search path, variables, USE) are lost.`,
     reconnectOk: "Reconnect",
     reconnectCancel: "Cancel",
+    // #371: a new SQL tab (or console) asked for on a disconnected workspace.
+    connectForTabTitle: "Connect?",
+    connectForTabMessage: (name: string) =>
+      `${name} is not connected. A new query tab needs its connection: connect now, and the tab opens once connected.`,
+    connectForTabOk: "Connect",
+    connectForTabCancel: "Cancel",
     /** #44: the filter mark beside a filtered table tab's title (its tooltip and name). */
     tabFiltered: (summary: string) => `Filtered: ${summary}`,
     // Task 4: capsule tab bar.

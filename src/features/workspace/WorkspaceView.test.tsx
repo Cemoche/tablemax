@@ -240,6 +240,19 @@ test("with the SQL capabilities the sidebar's new SQL tab button and Mod+T stay"
   expect(tabs()).toHaveLength(2);
 });
 
+test("Mod+T and Mod+E on a disconnected workspace open no tab and offer to connect (#371)", () => {
+  for (const code of ["KeyT", "KeyE"]) {
+    renderLive({ status: "disconnected" });
+    const before = tabs().length;
+    useWorkspaces.setState({ queryTabAsk: null, connectRequest: null });
+    press({ code });
+    expect(tabs()).toHaveLength(before);
+    expect(useWorkspaces.getState().queryTabAsk).toEqual({ wsId: "w1", request: {} });
+    expect(useWorkspaces.getState().connectRequest).toBeNull();
+  }
+  useWorkspaces.setState({ queryTabAsk: null });
+});
+
 test("Mod+E opens the SQL editor in a new SQL tab", () => {
   press({ code: "KeyE" });
   expect(tabs()).toHaveLength(2);

@@ -23,6 +23,7 @@ import { useWindowTitle } from "./features/workspace/useWindowTitle";
 import { OpenConnectionsColumn } from "./features/chrome/OpenConnectionsColumn";
 import { useChrome, useOnRequest } from "./stores/chrome";
 import { CloseConfirm } from "./features/workspace/CloseConfirm";
+import { QueryTabConnectConfirm } from "./features/workspace/QueryTabConnectConfirm";
 import { ReconnectConfirm } from "./features/workspace/ReconnectConfirm";
 import { ConfirmDialog } from "./features/workspace/ConfirmDialog";
 import { WorkspaceView } from "./features/workspace/WorkspaceView";
@@ -260,7 +261,9 @@ function App() {
         // for when the user comes back to the connections screen.
         if (!formDirty.current) setForm(null);
         setView("workspace");
+        return true;
       }
+      return false;
     } catch (e) {
       const message = toAppError(e).message;
       // A restored workspace stays in place, disconnected: its view shows the error.
@@ -269,6 +272,7 @@ function App() {
       const disconnected = ws !== undefined && ws.status !== "connected";
       if (disconnected) setConnectError({ connectionId: cfg.id, message });
       if (!disconnected || shownConnection.current !== cfg.id) setLoadError(message);
+      return false;
     }
   };
 
@@ -307,7 +311,13 @@ function App() {
       return;
     }
     const cfg = ws && useConnections.getState().items.find((c) => c.id === ws.connectionId);
-    if (cfg) void open(cfg);
+    // A SQL tab asked for while disconnected (#371) opens once this connect succeeded; a
+    // failed or cancelled connect drops it (the request ends with this connect).
+    const queryTab = connectRequest.queryTab;
+    if (cfg)
+      void open(cfg).then((ok) => {
+        if (ok && queryTab) useWorkspaces.getState().openRequestedQueryTab(cfg.id, queryTab);
+      });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- runs once per request
   }, [connectRequest]);
 
@@ -390,7 +400,9 @@ function App() {
                 dropForm();
                 pendingFocus.current = "search";
               }}
-              onConnect={open}
+              onConnect={async (c, password, sshSecret) => {
+                await open(c, password, sshSecret);
+              }}
               // A connect error above the form is about settings the user has now changed (#597).
               onStale={() => setLoadError(null)}
               onClose={closeForm}
@@ -401,6 +413,7 @@ function App() {
       {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
       {importDialog && <ImportDialog onClose={() => setImportDialog(false)} />}
       <ReconnectConfirm />
+      <QueryTabConnectConfirm />
       {discardAsk && (
         <ConfirmDialog
           title={strings.connections.discardTitle}

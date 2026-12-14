@@ -152,7 +152,7 @@ const PANE_MIN_WIDTH = "min(280px, calc(50% - 1px))";
 const PANE_MIN_HEIGHT = "min(160px, calc(50% - 1px))";
 
 export function WorkspaceView({ workspace, connectError = null }: Props) {
-  const openQueryTab = useWorkspaces((s) => s.openQueryTab);
+  const requestQueryTab = useWorkspaces((s) => s.requestQueryTab);
   const closeTab = useWorkspaces((s) => s.closeTab);
   const sidebarVisible = useWorkspaces((s) => s.sidebarVisible);
   const dismissNotice = useWorkspaces((s) => s.dismissNotice);
@@ -175,11 +175,11 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
   useTabShortcuts(id);
   useNavigationShortcuts(id, true);
   useAction("query.new", () => {
-    if (queryTabs) openQueryTab(id);
+    if (queryTabs) requestQueryTab(id);
   });
   // Ctrl+E (TablePlus ⌘E): the SQL editor, in a new SQL tab like the toolbar's SQL button.
   useAction("editor.open", () => {
-    if (queryTabs) openQueryTab(id);
+    if (queryTabs) requestQueryTab(id);
   });
   useAction("tab.close", () => {
     if (activeTabId) closeTab(id, activeTabId);

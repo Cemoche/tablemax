@@ -143,6 +143,16 @@ export interface NavHistory {
  */
 export type WorkspaceStatus = "connected" | "disconnected" | "connecting";
 
+/**
+ * A SQL tab (or a key-value workspace's console) the user asked for (#371): `sql` its text,
+ * `savedName` the saved query it opens (linked to it), `run` runs it once open.
+ */
+export interface QueryTabRequest {
+  sql?: string;
+  savedName?: string;
+  run?: boolean;
+}
+
 export interface Workspace {
   id: string;
   connectionId: string;
@@ -199,7 +209,31 @@ interface WorkspacesState {
    * itself, or Reconnect). App runs the connect flow (with its prompts) and clears it.
    * `live`: Reconnect on a connected workspace; App runs `reconnectWorkspace` instead.
    */
-  connectRequest: { workspaceId: string; live?: boolean } | null;
+  connectRequest: { workspaceId: string; live?: boolean; queryTab?: QueryTabRequest } | null;
+  /**
+   * #371: every entry point that asks for a new SQL tab (Ctrl+T / Ctrl+E, the palette, the
+   * toolbar, the sidebar footer, the tab menu, Queries and History) goes through here. A
+   * connected (or connecting) workspace opens it at once. A disconnected one opens no dead
+   * tab: it offers to connect first (`queryTabAsk`), and nothing connects until the user
+   * accepts (connecting may prompt for a password, a host key or a TLS choice).
+   */
+  requestQueryTab: (wsId: string, request?: QueryTabRequest) => void;
+  /** The offer to connect for a SQL tab on a disconnected workspace, while it is shown. */
+  queryTabAsk: { wsId: string; request: QueryTabRequest } | null;
+  /**
+   * Accepts the offer: the normal connect of the workspace (`connectRequest`, the same flow
+   * as its Reconnect, prompts and confirmations included), carrying the tab asked for.
+   * Already connected meanwhile: the tab opens at once.
+   */
+  confirmQueryTab: () => void;
+  /** Dismisses the offer: the request is dropped. */
+  cancelQueryTab: () => void;
+  /**
+   * After the connect that an accepted offer started succeeded: opens the requested tab in
+   * the connection's workspace (its id is no longer the placeholder). Does nothing unless
+   * that workspace is connected, so a failed or cancelled connect opens nothing.
+   */
+  openRequestedQueryTab: (connectionId: string, request: QueryTabRequest) => void;
   /** Secrets typed by the user; `acceptFingerprint` trusts a confirmed unknown host key. */
   openWorkspace: (
     connectionId: string,
@@ -1241,6 +1275,16 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       tabs: w.tabs.map((t) => (t.kind === "query" && t.sqlSessionId ? { ...t, sqlSessionId: null } : t)),
     }));
 
+  /** Opens the SQL tab `request` asks for (#371) and, with `run`, asks it to run its text. */
+  const openRequested = (wsId: string, request: QueryTabRequest) => {
+    if (request.savedName !== undefined) get().openSavedQueryTab(wsId, request.savedName, request.sql ?? "");
+    else get().openQueryTab(wsId, request.sql);
+    if (!request.run) return;
+    const w = get().workspaces.find((x) => x.id === wsId);
+    const tab = w?.tabs.find((t) => t.id === w.activeTabId);
+    if (tab?.kind === "query") useChrome.getState().requestRun(tab.id);
+  };
+
   const doReconnect = async (wsId: string) => {
     update(wsId, (w) => ({ ...w, status: "connecting" }));
     let info: WorkspaceInfo;
@@ -1459,6 +1503,31 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
         return visit({ ...w, tabs: [...w.tabs, tab] }, tab.id);
       });
       if (get().workspaces.some((w) => w.tabs.some((t) => t.id === tabId))) set({ focusTabId: tabId });
+    },
+
+    requestQueryTab: (wsId, request = {}) => {
+      const w = get().workspaces.find((x) => x.id === wsId);
+      if (!w) return;
+      if (w.status === "disconnected") set({ queryTabAsk: { wsId, request } });
+      else openRequested(wsId, request);
+    },
+
+    queryTabAsk: null,
+
+    confirmQueryTab: () => {
+      const ask = get().queryTabAsk;
+      set({ queryTabAsk: null });
+      const w = ask && get().workspaces.find((x) => x.id === ask.wsId);
+      if (!ask || !w) return;
+      if (w.status === "disconnected") set({ connectRequest: { workspaceId: w.id, queryTab: ask.request } });
+      else openRequested(w.id, ask.request);
+    },
+
+    cancelQueryTab: () => set({ queryTabAsk: null }),
+
+    openRequestedQueryTab: (connectionId, request) => {
+      const w = get().workspaces.find((x) => x.connectionId === connectionId && x.status === "connected");
+      if (w) openRequested(w.id, request);
     },
 
     openBoardTab: (wsId) => {
