@@ -151,7 +151,7 @@ function Result({ result }: { result: ExplainResult }) {
     [S.time, summary.millis === null ? S.unknown : S.millis(nf.format(summary.millis))],
     [
       summary.indexes.length > 1 ? S.indexesUsed : S.indexUsed,
-      summary.indexes.length === 0 ? S.noIndex : summary.indexes.map(visibleName).join(", "),
+      !summary.summarised ? S.unknown : summary.indexes.length === 0 ? S.noIndex : summary.indexes.map(visibleName).join(", "),
     ],
   ];
   return (
@@ -164,6 +164,8 @@ function Result({ result }: { result: ExplainResult }) {
           </div>
         ))}
       </dl>
+      {!summary.summarised && <Flag>{S.notSummarised}</Flag>}
+      {result.stopped !== null && <Flag>{S.stopped(result.stopped)}</Flag>}
       {summary.collectionScan && <Flag>{S.collectionScan}</Flag>}
       {summary.inMemorySort && <Flag>{S.inMemorySort}</Flag>}
       {result.plan.length > 0 && (

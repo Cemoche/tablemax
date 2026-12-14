@@ -31,6 +31,7 @@ function result(over: Partial<ExplainResult["summary"]> = {}, rest: Partial<Expl
       indexes: [],
       collectionScan: true,
       inMemorySort: true,
+      summarised: true,
       ...over,
     },
     plan: [
@@ -42,6 +43,7 @@ function result(over: Partial<ExplainResult["summary"]> = {}, rest: Partial<Expl
     rawEjson: '{\n  "queryPlanner": {"namespace": "shop.orders‮"}\n}',
     rawCut: false,
     replyBytes: 900,
+    stopped: null,
     ...rest,
   };
 }
@@ -90,6 +92,19 @@ test("an index scan shows the index and no warning", async () => {
   expect(screen.queryByText(S.inMemorySort)).not.toBeInTheDocument();
   expect(screen.getByText(S.stageIndex("IXSCAN", "status\\xe2\\x80\\x8b_1"))).toBeInTheDocument();
   expect(screen.getByText(/too large to show/)).toBeInTheDocument();
+});
+
+test("a reply that could not be summarised says so, not 'no index'; a stopped run is said", async () => {
+  vi.mocked(ipc.documentsExplain).mockResolvedValue(
+    result(
+      { indexes: [], collectionScan: false, inMemorySort: false, summarised: false, returned: null, docsExamined: null },
+      { plan: [], stopped: "the server stopped the query at its time limit (maxTimeMS)" },
+    ),
+  );
+  render(<ExplainPanel workspaceId="w" object={orders} query={query} offset={0} limit={50} onClose={() => {}} />);
+  expect(await screen.findByText(S.notSummarised)).toBeInTheDocument();
+  expect(screen.queryByText(S.noIndex)).not.toBeInTheDocument();
+  expect(screen.getByText(S.stopped("the server stopped the query at its time limit (maxTimeMS)"))).toBeInTheDocument();
 });
 
 test("cancel, failure and explain again", async () => {

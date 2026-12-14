@@ -6,7 +6,10 @@
 //! page and its explain use (`query::read_window`, `explain::explain_command`), so the file
 //! holds what the query selects in the order the grid shows. No aggregation, so no `$out` /
 //! `$merge`; the query bar's text is parsed as data (`$where`, `$function`, `$accumulator`
-//! refused). `tests::sends_only_the_find` pins the driver calls of this file.
+//! refused). Before it, like a page, the session asks once per collection whether the
+//! object is a plain collection (`MongoSession::plain_collection`: a `listCollections` of that
+//! one name, kept for the session), which decides the `{_id: 1}` sort.
+//! `tests::sends_only_the_find` pins every method this file calls (an allow-list).
 //!
 //! Streamed and bounded in bytes, never in documents: one cursor read in batches of at most
 //! [`EXPORT_BATCH_DOCS`] documents (and the server's 16 MiB per batch), each document handed
@@ -498,36 +501,81 @@ mod tests {
         }
     }
 
+    /// Every method `export.rs` calls. The driver's: `collection`, `find`, `with_options`,
+    /// `advance`, `current` (the cursor); the session's `plain_collection` (a cached
+    /// `listCollections`), `run`, `db_of`. The rest are std / bson / tokio accessors.
+    const ALLOWED_METHODS: &[&str] = &[
+        "acquire_many_owned",
+        "advance",
+        "all",
+        "any",
+        "as_bytes",
+        "as_str",
+        "blocking_recv",
+        "blocking_send",
+        "clamp",
+        "clone",
+        "cloned",
+        "collect",
+        "collection",
+        "contains",
+        "current",
+        "db_of",
+        "document",
+        "end",
+        "extend_from_slice",
+        "find",
+        "find_options",
+        "flush",
+        "get",
+        "header",
+        "insert",
+        "into",
+        "into_canonical_extjson",
+        "into_relaxed_extjson",
+        "is_empty",
+        "is_err",
+        "is_none",
+        "iter",
+        "keys",
+        "len",
+        "map",
+        "map_err",
+        "min",
+        "name",
+        "plain_collection",
+        "push",
+        "push_str",
+        "run",
+        "saturating_add",
+        "send",
+        "spawn",
+        "stack_size",
+        "start",
+        "store",
+        "timestamp_millis",
+        "to_hex",
+        "to_raw_document_buf",
+        "to_string",
+        "to_uuid",
+        "unwrap_or",
+        "with_options",
+        "write_all",
+        "write_record",
+    ];
+
     #[test]
     fn sends_only_the_find() {
         let source = include_str!("export.rs");
         let code = &source[..source.find("#[cfg(test)]").unwrap()];
-        for (api, n) in [
-            (".find(", 1),
-            (".find(spec.filter.clone())", 1),
-            (".with_options(spec.find_options(EXPORT_BATCH_DOCS))", 1),
-            (".run_command(", 0),
-            ("run_raw_command", 0),
-            ("run_cursor_command", 0),
-            (".find_one(", 0),
-            (".aggregate(", 0),
-            (".count_documents(", 0),
-            (".distinct(", 0),
-            (".insert_", 0),
-            (".update_", 0),
-            (".delete_", 0),
-            (".replace_one(", 0),
-            (".find_one_and_", 0),
-            (".bulk_write(", 0),
-            (".drop(", 0),
-            (".create_", 0),
-            (".watch(", 0),
-            ("no_cursor_timeout", 0),
-            ("\"$out\"", 0),
-            ("\"$merge\"", 0),
-        ] {
-            assert_eq!(code.matches(api).count(), n, "{api}");
-        }
+        assert_eq!(code.matches(".find(").count(), 1);
+        assert_eq!(code.matches(".find(spec.filter.clone())").count(), 1);
+        assert_eq!(code.matches(".with_options(spec.find_options(EXPORT_BATCH_DOCS))").count(), 1);
+        // Every method the file calls is on this list: a new driver call fails here first.
+        let called = crate::driver::mongo::explain::tests::method_calls(code);
+        let allowed: std::collections::BTreeSet<String> =
+            ALLOWED_METHODS.iter().map(|m| m.to_string()).collect();
+        assert_eq!(called, allowed, "methods called by export.rs");
         // The export's options are the page's: only the batch size differs.
         let q = DocumentQuery {
             filter: "{a: 1}".into(),

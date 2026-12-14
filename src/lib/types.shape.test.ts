@@ -262,7 +262,7 @@ test("TransferEvent and TransferStart fixtures", () => {
 // Literal JSON of the Rust serde test explain_wire_names (driver/mongo/explain.rs).
 test("ExplainResult fixture", () => {
   const r: ExplainResult = JSON.parse(
-    '{"summary":{"returned":1,"docsExamined":2,"keysExamined":null,"millis":3,"indexes":["a_1"],"collectionScan":false,"inMemorySort":true},"plan":[{"depth":0,"stage":"IXSCAN","index":"a_1"}],"planCut":false,"textsCut":false,"rawEjson":"{}","rawCut":false,"replyBytes":5}',
+    '{"summary":{"returned":1,"docsExamined":2,"keysExamined":null,"millis":3,"indexes":["a_1"],"collectionScan":false,"inMemorySort":true,"summarised":true},"plan":[{"depth":0,"stage":"IXSCAN","index":"a_1"}],"planCut":false,"textsCut":false,"rawEjson":"{}","rawCut":false,"replyBytes":5,"stopped":null}',
   );
   expect(r).toEqual({
     summary: {
@@ -273,6 +273,7 @@ test("ExplainResult fixture", () => {
       indexes: ["a_1"],
       collectionScan: false,
       inMemorySort: true,
+      summarised: true,
     },
     plan: [{ depth: 0, stage: "IXSCAN", index: "a_1" }],
     planCut: false,
@@ -280,6 +281,7 @@ test("ExplainResult fixture", () => {
     rawEjson: "{}",
     rawCut: false,
     replyBytes: 5,
+    stopped: null,
   } satisfies ExplainResult);
 });
 

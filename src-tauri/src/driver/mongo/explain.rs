@@ -10,11 +10,21 @@
 //! for a `find` is a read; it never explains an `aggregate`, so no `$out` or `$merge` can
 //! run, and nothing the user types becomes a command (the query bar's text is parsed as
 //! data, `$where` / `$function` / `$accumulator` refused, as for a page). `tests::
-//! sends_only_the_explain_of_the_find` pins the command and the driver calls of this file.
+//! sends_only_the_explain_of_the_find` pins the command and every method this file calls
+//! (an allow-list).
 //!
-//! Bounded: the command carries the page's `maxTimeMS`, the client waits at most that plus
-//! [`ANSWER_GRACE`], and it races the collection's cancel signal (`documents_cancel`). The
-//! reply is the server's (a sharded cluster's is large): its plan is walked without
+//! Before it, like a page, the session asks once per collection whether `obj` is a plain
+//! collection (`MongoSession::plain_collection`: a `listCollections` of that one name, kept
+//! for the session), which decides the `{_id: 1}` sort.
+//!
+//! Bounded: `maxTimeMS` is sent at the top level of the `explain` (where the server enforces
+//! it on the explain itself) and inside the explained `find` (the page's own); the client
+//! waits at most that plus [`ANSWER_GRACE`], and the call races the collection's cancel
+//! signal (`documents_cancel`). The command, and the driver's decoding of its reply (which
+//! recurses once per level), run on a thread of their own with an [`EXPLAIN_STACK_BYTES`]
+//! stack; a reply nested deeper than [`MAX_DOC_DEPTH`] is refused there, before anything
+//! else reads it. The reply is the server's (a sharded cluster's is large): its plan is
+//! walked without
 //! recursion, at most [`MAX_PLAN_NODES`] documents and [`MAX_DOC_DEPTH`] levels, keeping at
 //! most [`MAX_PLAN_STAGES`] stages and [`MAX_INDEXES`] index names, each text cut at
 //! [`MAX_TEXT_CHARS`] and the cut flagged; counts that are missing, negative, not a number
@@ -23,19 +33,22 @@
 
 use std::time::Duration;
 
+use mongodb::Database;
 use mongodb::bson::{Bson, Document, RawDocumentBuf, doc};
-use mongodb::options::Hint;
+use mongodb::options::{Hint, SelectionCriteria};
 use serde::Serialize;
 
 use super::MongoSession;
 use super::bson_value::{Layout, relaxed_bounded};
 use super::info::{count_of, cut_chars};
 use super::query::{
-    DocumentQuery, FindSpec, MAX_DOC_DEPTH, collection_name, compile, deep, read_error, window,
+    DocumentQuery, FindSpec, MAX_DOC_DEPTH, collection_name, compile, read_error, window,
 };
 use crate::driver::ObjectRef;
 use crate::error::{AppError, AppResult, ErrorKind};
 
+/// MongoDB error code of a run stopped at its `maxTimeMS`.
+const MAX_TIME_MS_EXPIRED: i32 = 50;
 /// How much the server says: the winning plan and what running it examined.
 pub const VERBOSITY: &str = "executionStats";
 /// How long past its `maxTimeMS` the client still waits for the reply.
@@ -53,6 +66,10 @@ pub const MAX_PLAN_STAGES: usize = 200;
 pub const MAX_INDEXES: usize = 16;
 /// Longest stage or index name sent.
 pub const MAX_TEXT_CHARS: usize = 1024;
+/// Stack of the thread that runs the explain and decodes its reply: the driver decodes a
+/// reply recursively, one frame per level, before any check of ours can run. Address space
+/// only; what a normal reply uses is committed.
+pub const EXPLAIN_STACK_BYTES: usize = 512 * 1024 * 1024;
 /// Longest error message of an explain or an export: a server may quote the query.
 pub const MAX_MESSAGE_CHARS: usize = 1000;
 /// Fields of the reply that say nothing about the plan (cluster clock, server build and
@@ -85,6 +102,10 @@ pub struct ExplainSummary {
     pub collection_scan: bool,
     /// A stage sorts in memory (`SORT`): no index gives the order.
     pub in_memory_sort: bool,
+    /// The reply had a winning plan this summary was read from (a find's reply, or the
+    /// aggregate form a view or a time series gets: `stages[0].$cursor`). False: the
+    /// indexes and flags above say nothing.
+    pub summarised: bool,
 }
 
 /// One stage of the winning plan, in plan order (a stage before the stages it reads).
@@ -116,6 +137,9 @@ pub struct ExplainResult {
     pub raw_cut: bool,
     /// The BSON size of the reply shown (bookkeeping fields left out).
     pub reply_bytes: u64,
+    /// The server stopped running the plan (`executionSuccess: false`), why: its time limit,
+    /// or its message (one line, bounded). The counts are those reached until then.
+    pub stopped: Option<String>,
 }
 
 fn millis(d: Duration) -> i64 {
@@ -149,8 +173,10 @@ pub(crate) fn explain_command(name: &str, spec: &FindSpec) -> AppResult<Document
     if let Some(limit) = spec.limit {
         find.insert("limit", i64::try_from(limit).unwrap_or(i64::MAX));
     }
-    find.insert("maxTimeMS", millis(spec.max_time));
-    Ok(doc! { "explain": find, "verbosity": VERBOSITY })
+    let max_time = millis(spec.max_time);
+    find.insert("maxTimeMS", max_time);
+    // At the top level too: the server enforces it there, not inside the explained command.
+    Ok(doc! { "explain": find, "verbosity": VERBOSITY, "maxTimeMS": max_time })
 }
 
 /// An error of an explain or an export as the interface shows it: control and format
@@ -276,20 +302,66 @@ impl Walk {
     }
 }
 
-/// The explain of `reply`, the server's answer to [`explain_command`].
+/// Whether `doc` nests deeper than `max` levels, walked without recursion.
+pub(crate) fn nested_deeper_than(doc: &Document, max: usize) -> bool {
+    let mut stack: Vec<(&Bson, usize)> = doc.values().map(|v| (v, 1)).collect();
+    while let Some((value, depth)) = stack.pop() {
+        let children: Box<dyn Iterator<Item = &Bson>> = match value {
+            Bson::Document(d) => Box::new(d.values()),
+            Bson::Array(a) => Box::new(a.iter()),
+            Bson::JavaScriptCodeWithScope(c) => Box::new(c.scope.values()),
+            _ => continue,
+        };
+        if depth >= max {
+            return true;
+        }
+        stack.extend(children.map(|v| (v, depth + 1)));
+    }
+    false
+}
+
+/// Where the reply keeps `field` (`queryPlanner`, `executionStats`): at the top for a find,
+/// under `stages[0].$cursor` in the aggregate form the classic engine gives a view or a time
+/// series.
+fn part<'a>(reply: &'a Document, field: &str) -> Option<&'a Document> {
+    reply.get_document(field).ok().or_else(|| {
+        reply
+            .get_array("stages")
+            .ok()?
+            .first()?
+            .as_document()?
+            .get_document("$cursor")
+            .ok()?
+            .get_document(field)
+            .ok()
+    })
+}
+
+/// The explain of `reply`, the server's answer to [`explain_command`] (nested at most
+/// [`MAX_DOC_DEPTH`] levels: see [`nested_deeper_than`]).
 pub(crate) fn read_reply(mut reply: Document) -> ExplainResult {
     let mut walk = Walk::default();
-    if let Ok(stats) = reply.get_document("executionStats") {
+    let mut stopped = None;
+    if let Some(stats) = part(&reply, "executionStats") {
+        if matches!(stats.get("executionSuccess"), Some(Bson::Boolean(false))) {
+            stopped = Some(match (stats.get("errorCode"), stats.get("errorMessage")) {
+                (Some(Bson::Int32(MAX_TIME_MS_EXPIRED)), _) => {
+                    "the server stopped the query at its time limit (maxTimeMS)".to_string()
+                }
+                (_, Some(Bson::String(m))) => {
+                    clean_error(AppError::new(ErrorKind::Query, m.clone())).message
+                }
+                _ => "the server stopped the query".to_string(),
+            });
+        }
         walk.summary.returned = count_of(stats.get("nReturned"));
         walk.summary.docs_examined = count_of(stats.get("totalDocsExamined"));
         walk.summary.keys_examined = count_of(stats.get("totalKeysExamined"));
         walk.summary.millis = count_of(stats.get("executionTimeMillis"));
     }
-    if let Ok(plan) = reply
-        .get_document("queryPlanner")
-        .and_then(|p| p.get_document("winningPlan"))
-    {
+    if let Some(plan) = part(&reply, "queryPlanner").and_then(|p| p.get_document("winningPlan").ok()) {
         walk.plan(plan);
+        walk.summary.summarised = !walk.plan.is_empty();
     }
     for field in BOOKKEEPING {
         reply.remove(field);
@@ -313,7 +385,55 @@ pub(crate) fn read_reply(mut reply: Document) -> ExplainResult {
         raw_ejson,
         raw_cut,
         reply_bytes: u64::try_from(reply_bytes).unwrap_or(u64::MAX),
+        stopped,
     }
+}
+
+/// Runs the explain `command` on `db` on a thread of its own with an
+/// [`EXPLAIN_STACK_BYTES`] stack (polled through the runtime's handle, so the driver's
+/// connections are the session's): the driver's recursive decoding of the reply, the depth
+/// check, the summary and the drop of the reply all happen there. Bounded by `max_time` plus
+/// [`ANSWER_GRACE`]; a caller that stops waiting leaves it to that bound.
+async fn explain_on_deep_stack(
+    db: Database,
+    command: Document,
+    criteria: Option<SelectionCriteria>,
+    max_time: Duration,
+) -> AppResult<ExplainResult> {
+    let handle = tokio::runtime::Handle::current();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("mongo-explain".into())
+        .stack_size(EXPLAIN_STACK_BYTES)
+        .spawn(move || {
+            let answer = handle.block_on(async move {
+                let mut run = db.run_command(command);
+                if let Some(criteria) = criteria {
+                    run = run.selection_criteria(criteria);
+                }
+                tokio::time::timeout(max_time + ANSWER_GRACE, async { run.await }).await
+            });
+            let result = match answer {
+                Ok(Ok(reply)) if nested_deeper_than(&reply, MAX_DOC_DEPTH) => Err(AppError::new(
+                    ErrorKind::Query,
+                    format!("the server's explain is nested deeper than {MAX_DOC_DEPTH} levels"),
+                )),
+                Ok(Ok(reply)) => Ok(read_reply(reply)),
+                Ok(Err(e)) => Err(read_error(&e, max_time)),
+                Err(_) => Err(AppError::new(
+                    ErrorKind::Query,
+                    format!(
+                        "the server did not answer within {} s",
+                        (max_time + ANSWER_GRACE).as_secs()
+                    ),
+                )),
+            };
+            // The receiver is gone when the explain was cancelled meanwhile.
+            let _ = tx.send(result);
+        })
+        .map_err(|e| AppError::new(ErrorKind::Io, format!("cannot run the explain: {e}")))?;
+    rx.await
+        .map_err(|_| AppError::new(ErrorKind::Io, "the explain stopped unexpectedly"))?
 }
 
 impl MongoSession {
@@ -337,28 +457,9 @@ impl MongoSession {
             };
             let by_id = self.plain_collection(&db, obj).await?;
             let spec = FindSpec::new(&c, by_id, skip, Some(u64::from(n)));
-            let mut command = db.run_command(explain_command(&name, &spec)?);
-            if let Some(criteria) = self.client.selection_criteria() {
-                command = command.selection_criteria(criteria.clone());
-            }
-            let reply = match tokio::time::timeout(c.max_time + ANSWER_GRACE, async {
-                command.await
-            })
-            .await
-            {
-                Ok(Ok(reply)) => reply,
-                Ok(Err(e)) => return Err(read_error(&e, c.max_time)),
-                Err(_) => {
-                    return Err(AppError::new(
-                        ErrorKind::Query,
-                        format!(
-                            "the server did not answer within {} s",
-                            (c.max_time + ANSWER_GRACE).as_secs()
-                        ),
-                    ));
-                }
-            };
-            deep(move || Ok(read_reply(reply))).await
+            let command = explain_command(&name, &spec)?;
+            let criteria = self.client.selection_criteria().cloned();
+            explain_on_deep_stack(db.clone(), command, criteria, c.max_time).await
         })
         .await
         .map_err(clean_error)
@@ -366,7 +467,7 @@ impl MongoSession {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use mongodb::bson::{Decimal128, doc};
 
     use super::*;
@@ -406,6 +507,7 @@ mod tests {
                     "maxTimeMS": 2000_i64,
                 },
                 "verbosity": "executionStats",
+                "maxTimeMS": 2000_i64,
             }
         );
         // The same values as the page's find options.
@@ -438,34 +540,96 @@ mod tests {
             assert_eq!(q.compile().unwrap_err().kind, ErrorKind::Invalid);
         }
 
-        // This file sends that command and nothing else.
+        // This file sends that command and nothing else: every method it calls is on this
+        // list, so a new driver call (`.list_indexes(`, `.aggregate(`…) fails here first.
         let source = include_str!("explain.rs");
         let code = &source[..source.find("#[cfg(test)]").unwrap()];
-        for (api, n) in [
-            (".run_command(", 1),
-            (".run_command(explain_command(", 1),
-            ("run_raw_command", 0),
-            ("run_cursor_command", 0),
-            (".find(", 0),
-            (".find_one(", 0),
-            (".aggregate(", 0),
-            (".count_documents(", 0),
-            (".distinct(", 0),
-            (".insert_", 0),
-            (".update_", 0),
-            (".delete_", 0),
-            (".replace_one(", 0),
-            (".find_one_and_", 0),
-            (".bulk_write(", 0),
-            (".drop(", 0),
-            (".create_", 0),
-            (".watch(", 0),
-            ("\"$out\"", 0),
-            ("\"$merge\"", 0),
-        ] {
-            assert_eq!(code.matches(api).count(), n, "{api}");
-        }
+        assert_eq!(code.matches(".run_command(").count(), 1);
+        assert_eq!(code.matches("explain_command(&name, &spec)").count(), 1);
+        let allowed: std::collections::BTreeSet<&str> = ALLOWED_METHODS.iter().copied().collect();
+        let called = method_calls(code);
+        assert_eq!(
+            called.iter().map(String::as_str).collect::<std::collections::BTreeSet<_>>(),
+            allowed,
+            "methods called by explain.rs"
+        );
     }
+
+    /// Every `.name(` call of `code`.
+    pub(crate) fn method_calls(code: &str) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        let bytes = code.as_bytes();
+        for (i, _) in code.match_indices('.') {
+            let name: String = code[i + 1..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            let after = i + 1 + name.len();
+            let generic = bytes.get(after) == Some(&b':');
+            if !name.is_empty()
+                && !name.starts_with(|c: char| c.is_ascii_digit())
+                && (bytes.get(after) == Some(&b'(') || generic)
+            {
+                out.insert(name);
+            }
+        }
+        out
+    }
+
+    /// Every method `explain.rs` calls. The driver's: `run_command` (once, the explain),
+    /// `selection_criteria`; the session's `plain_collection` (a cached `listCollections`),
+    /// `run_read`, `db_of`. The rest are std / bson accessors and builders.
+    const ALLOWED_METHODS: &[&str] = &[
+        "and_then",
+        "any",
+        "as_bytes",
+        "as_document",
+        "as_millis",
+        "as_secs",
+        "block_on",
+        "chars",
+        "clone",
+        "cloned",
+        "collect",
+        "contains",
+        "db_of",
+        "extend",
+        "filter_map",
+        "first",
+        "get",
+        "get_array",
+        "get_document",
+        "index",
+        "insert",
+        "into",
+        "into_iter",
+        "is_empty",
+        "iter",
+        "len",
+        "map",
+        "map_err",
+        "name",
+        "ok",
+        "or_else",
+        "plain_collection",
+        "plan",
+        "pop",
+        "push",
+        "remove",
+        "rev",
+        "run_command",
+        "run_read",
+        "saturating_add",
+        "selection_criteria",
+        "send",
+        "spawn",
+        "stack_size",
+        "stage",
+        "to_string",
+        "trim",
+        "unwrap_or",
+        "values",
+    ];
 
     /// A 7.0 reply: the plan under `queryPlan`, the SBE plan beside it.
     fn reply_7(plan: Document, stats: Document) -> Document {
@@ -507,6 +671,7 @@ mod tests {
                 indexes: vec!["a_1".into()],
                 collection_scan: false,
                 in_memory_sort: false,
+                summarised: true,
             }
         );
         let stages: Vec<(u32, &str, Option<&str>)> = r
@@ -691,6 +856,92 @@ mod tests {
     }
 
     #[test]
+    fn a_run_stopped_by_the_server_is_said() {
+        let mut timed = stats(0, 870, 0.0, 36);
+        timed.insert("executionSuccess", false);
+        timed.insert("errorCode", 50);
+        timed.insert("errorMessage", "operation exceeded time limit");
+        let r = read_reply(reply_7(doc! {"stage": "COLLSCAN"}, timed));
+        assert_eq!(r.stopped.as_deref(), Some("the server stopped the query at its time limit (maxTimeMS)"));
+        assert_eq!(r.summary.docs_examined, Some(870));
+        let mut other = stats(0, 1, 0.0, 0);
+        other.insert("executionSuccess", false);
+        other.insert("errorMessage", "bad\n\u{202E}thing");
+        let r = read_reply(reply_7(doc! {"stage": "COLLSCAN"}, other));
+        assert_eq!(r.stopped.as_deref(), Some("bad  thing"));
+        assert_eq!(read_reply(reply_7(doc! {"stage": "COLLSCAN"}, stats(1, 1, 0.0, 0))).stopped, None);
+    }
+
+    #[test]
+    fn views_answer_in_the_aggregate_form() {
+        // The classic engine's reply for a view: the find's parts under stages[0].$cursor.
+        let reply = doc! {
+            "explainVersion": "1",
+            "stages": [
+                {"$cursor": {
+                    "queryPlanner": {"winningPlan": {"stage": "PROJECTION_SIMPLE", "inputStage": {"stage": "COLLSCAN"}}},
+                    "executionStats": stats(2, 4, 0.0, 0),
+                }},
+                {"$match": {"status": "paid"}},
+            ],
+        };
+        let r = read_reply(reply);
+        assert!(r.summary.summarised);
+        assert!(r.summary.collection_scan);
+        assert_eq!(r.summary.returned, Some(2));
+        assert_eq!(r.summary.docs_examined, Some(4));
+        // A reply this reader does not know: said, not shown as "no index".
+        for reply in [
+            doc! {"stages": [{"$cursor": {"queryPlanner": {"namespace": "db.v"}}}]},
+            doc! {"queryPlanner": {"winningPlan": {"queryPlan": "opaque"}}},
+            doc! {"shards": {"s0": {"queryPlanner": {}}}},
+        ] {
+            let r = read_reply(reply);
+            assert!(!r.summary.summarised, "{:?}", r.summary);
+            assert!(r.summary.indexes.is_empty());
+        }
+    }
+
+    /// `{a: {a: … {}}}` with `levels` documents inside one another, written as bytes (no
+    /// recursion to build it).
+    fn nested_raw(levels: usize) -> RawDocumentBuf {
+        let mut bytes = Vec::with_capacity(5 + 8 * levels);
+        for i in (1..levels).rev() {
+            bytes.extend_from_slice(&((5 + 8 * i) as i32).to_le_bytes());
+            bytes.extend_from_slice(&[0x03, b'a', 0]);
+        }
+        bytes.extend_from_slice(&[5, 0, 0, 0, 0]);
+        bytes.extend(std::iter::repeat_n(0_u8, levels - 1));
+        RawDocumentBuf::from_bytes(bytes).unwrap()
+    }
+
+    /// The driver decodes a reply recursively (mongodb 3.9 has no raw `run_command`): on the
+    /// explain's own stack, a reply 50,000 levels deep decodes, is refused by the walk that
+    /// does not recurse, and drops, even in a debug build. Deeper still overflows that stack:
+    /// the limit this mitigation has, shared with every non-cursor command of the driver.
+    #[test]
+    fn deep_replies_are_refused_without_recursing() {
+        let raw = nested_raw(50_000);
+        let refused = std::thread::Builder::new()
+            .stack_size(EXPLAIN_STACK_BYTES)
+            .spawn(move || {
+                let decoded = Document::try_from(raw.as_ref()).unwrap();
+                nested_deeper_than(&decoded, MAX_DOC_DEPTH)
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(refused);
+        let mut ok = doc! {"a": 1};
+        for _ in 0..(MAX_DOC_DEPTH - 2) {
+            ok = doc! {"a": ok};
+        }
+        assert!(!nested_deeper_than(&ok, MAX_DOC_DEPTH));
+        assert!(nested_deeper_than(&doc! {"a": [[[1]]]}, 3));
+        assert!(!nested_deeper_than(&doc! {"a": [[1]]}, 3));
+    }
+
+    #[test]
     fn explain_wire_names() {
         let r = ExplainResult {
             summary: ExplainSummary {
@@ -701,6 +952,7 @@ mod tests {
                 indexes: vec!["a_1".into()],
                 collection_scan: false,
                 in_memory_sort: true,
+                summarised: true,
             },
             plan: vec![PlanStage {
                 depth: 0,
@@ -712,15 +964,16 @@ mod tests {
             raw_ejson: Some("{}".into()),
             raw_cut: false,
             reply_bytes: 5,
+            stopped: None,
         };
         // Mirrored by the ExplainResult fixture of src/lib/types.shape.test.ts.
         assert_eq!(
             serde_json::to_value(r).unwrap(),
             serde_json::json!({
                 "summary": {"returned": 1, "docsExamined": 2, "keysExamined": null, "millis": 3,
-                    "indexes": ["a_1"], "collectionScan": false, "inMemorySort": true},
+                    "indexes": ["a_1"], "collectionScan": false, "inMemorySort": true, "summarised": true},
                 "plan": [{"depth": 0, "stage": "IXSCAN", "index": "a_1"}],
-                "planCut": false, "textsCut": false, "rawEjson": "{}", "rawCut": false, "replyBytes": 5,
+                "planCut": false, "textsCut": false, "rawEjson": "{}", "rawCut": false, "replyBytes": 5, "stopped": null,
             })
         );
     }

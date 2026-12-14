@@ -32,9 +32,11 @@ interface Props {
   object: ObjectRef;
   /** The query of the page shown (as last run): what is exported. */
   query: DocumentQuery;
-  /** The page shown: its offset, the page size asked for, and how many documents it holds. */
+  /**
+   * The page shown: its offset and how many documents it holds (fewer than the page size
+   * when the page was cut at its byte cap): "This page" exports exactly those.
+   */
   offset: number;
-  pageSize: number;
   pageRows: number;
   /** The table view's columns: the CSV columns, all checked to start with. */
   columns: string[];
@@ -49,7 +51,7 @@ interface Props {
  * transfer center keeps it after the dialog closes: Run in Background). Field names are
  * server data: text, hidden characters written as escapes.
  */
-export function ExportDialog({ workspaceId, object, query, offset, pageSize, pageRows, columns, onClose }: Props) {
+export function ExportDialog({ workspaceId, object, query, offset, pageRows, columns, onClose }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   useModalFocus(ref);
   const titleId = useId();
@@ -92,7 +94,7 @@ export function ExportDialog({ workspaceId, object, query, offset, pageSize, pag
     busy.current = true;
     setStarting(true);
     setError(null);
-    const exportScope: DocExportScope = scope === "all" ? { kind: "all" } : { kind: "page", offset, limit: pageSize };
+    const exportScope: DocExportScope = scope === "all" ? { kind: "all" } : { kind: "page", offset, limit: pageRows };
     const exportFormat: DocExportFormat = csv ? { kind: "csv", fields: chosen } : { kind: format as "jsonRelaxed" | "jsonCanonical" };
     const listener = transferListener();
     ipc
@@ -169,6 +171,7 @@ export function ExportDialog({ workspaceId, object, query, offset, pageSize, pag
               <fieldset className="flex min-h-0 flex-col gap-1">
                 <legend className="mb-1 font-medium">{S.fields}</legend>
                 <p className="text-text-2">{S.fieldsHint}</p>
+                <p className="text-text-2">{S.csvRule}</p>
                 {columns.length === 0 ? (
                   <p className="text-text-2">{S.noColumns}</p>
                 ) : (

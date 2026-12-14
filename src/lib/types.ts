@@ -269,6 +269,8 @@ export interface ExplainSummary {
   collectionScan: boolean;
   /** A stage sorts in memory (SORT): no index gives the order. */
   inMemorySort: boolean;
+  /** A winning plan was read; false: the indexes and flags above say nothing. */
+  summarised: boolean;
 }
 
 /** One stage of the winning plan, in plan order; `depth`: stages above it. */
@@ -290,6 +292,8 @@ export interface ExplainResult {
   rawEjson: string | null;
   rawCut: boolean;
   replyBytes: number;
+  /** The server stopped the run (its time limit…): why. The counts are partial. */
+  stopped: string | null;
 }
 
 /** driver/mongo/export.rs ExportScope: every document of the query, or the page shown. */

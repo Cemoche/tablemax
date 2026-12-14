@@ -466,7 +466,6 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
           object={object}
           query={d.applied}
           offset={d.offset}
-          pageSize={d.pageSize}
           pageRows={rows}
           columns={d.page?.columns ?? []}
           onClose={() => setExportOpen(false)}

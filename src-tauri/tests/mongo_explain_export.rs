@@ -226,6 +226,73 @@ async fn explain_is_the_sent_query() {
     scratch.remove().await;
 }
 
+/// The heavy filter of the cancel test: every document costs the server some work.
+fn heavy_filter() -> String {
+    "{$expr: {$gte: [{$reduce: {input: {$range: [0, 300]}, initialValue: '$a', \
+     in: {$add: ['$$value', '$$this']}}}, 0]}}"
+        .into()
+}
+
+/// The explain's own `maxTimeMS` is enforced by the server: a slow explain stops at it,
+/// well before the client's deadline, and leaves no operation running.
+#[tokio::test]
+async fn explain_stops_at_its_time_limit() {
+    let scratch = Scratch::new("explain_time").await;
+    scratch.fill(200_000).await;
+    let s = reader().await;
+    let slow = DocumentQuery {
+        filter: heavy_filter(),
+        sort: "{b: 1}".into(),
+        max_time_ms: Some(30),
+        ..Default::default()
+    };
+    let started = Instant::now();
+    let e = s.explain(&scratch.obj(), &slow, 0, 50).await.unwrap();
+    let took = started.elapsed();
+    // The server stopped the run at its limit and says so; the plan is still there.
+    let stopped = e.stopped.as_deref().unwrap_or_default();
+    assert!(stopped.contains("time limit"), "{stopped:?}");
+    assert!(e.summary.collection_scan && e.summary.in_memory_sort);
+    assert!(took < Duration::from_secs(3), "the explain took {took:?}");
+    // No explain of this collection left running on the server.
+    let ns = format!("{DB}.{}", scratch.name);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut ops = scratch
+            .client
+            .database("admin")
+            .aggregate([
+                doc! {"$currentOp": {"allUsers": true}},
+                doc! {"$match": {"ns": ns.as_str(), "command.explain": {"$exists": true}}},
+            ])
+            .await
+            .unwrap();
+        let mut running = 0;
+        while ops.advance().await.unwrap() {
+            running += 1;
+        }
+        if running == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{running} explain(s) still running");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    s.close().await.unwrap();
+    scratch.remove().await;
+}
+
+/// A view: the server may answer in the aggregate form; the summary is read from it, or
+/// the reply says it could not be.
+#[tokio::test]
+async fn explain_of_a_view() {
+    let s = reader().await;
+    let e = s.explain(&obj("paid_orders"), &q("", ""), 0, 50).await.unwrap();
+    assert!(e.summary.summarised, "{:?}", e.raw_ejson);
+    assert_eq!(e.summary.returned, Some(2));
+    assert!(e.summary.collection_scan || !e.summary.indexes.is_empty(), "{:?}", e.plan);
+    s.close().await.unwrap();
+}
+
 /// A user whose only right is `find` on `orders`: explain and export work there, and are
 /// refused elsewhere in one short sentence.
 #[tokio::test]

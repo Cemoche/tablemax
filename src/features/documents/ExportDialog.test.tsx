@@ -30,7 +30,6 @@ function dialog(onClose = vi.fn()) {
       object={orders}
       query={query}
       offset={300}
-      pageSize={300}
       pageRows={120}
       columns={["_id", "status", "odd‮name"]}
       onClose={onClose}
@@ -86,7 +85,7 @@ test("CSV columns start checked, the page scope is the page shown", async () => 
     {
       object: orders,
       query,
-      scope: { kind: "page", offset: 300, limit: 300 },
+      scope: { kind: "page", offset: 300, limit: 120 },
       format: { kind: "csv", fields: ["_id", "odd‮name"] },
     },
     expect.any(Function),
