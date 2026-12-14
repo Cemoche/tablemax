@@ -1,5 +1,6 @@
 import { expect, test } from "vitest";
-import { defaultSslMode, defaultSslModeFor, isLocalHost, sslModesFor, tlsRisk } from "./ssl";
+import { connectionTlsRisk, defaultSslMode, defaultSslModeFor, isLocalHost, sslModesFor, tlsRisk } from "./ssl";
+import type { DriverKind, SslMode } from "./types";
 
 // Same cases as default_ssl_mode_verifies_remote_direct_hosts_only (driver/tls.rs).
 test("remote hosts reached directly default to verifyFull, over SSH to prefer", () => {
@@ -96,4 +97,70 @@ test("clickhouse_modes_and_defaults_have_no_prefer", () => {
   expect(defaultSslModeFor("clickHouse", "ch.example.com", false)).toBe("verifyFull");
   expect(defaultSslModeFor("clickHouse", "ch.example.com", true)).toBe("disable");
   expect(defaultSslModeFor("clickHouse", "localhost", false)).toBe("disable");
+});
+
+// #602: what a saved connection shows outside its form, every mode × local / remote /
+// through SSH × engine. Engines without prefer (Redis, ClickHouse, MongoDB): a stored prefer
+// (hand-written; the backend refuses it) is shown as the plain text the form reads it as; a
+// prefer on an engine that has it may have fallen back to clear text: "maybeCleartext".
+const MODES: SslMode[] = ["disable", "prefer", "require", "verifyCa", "verifyFull"];
+const NETWORK: DriverKind[] = ["postgres", "mySql", "mariaDb", "sqlServer", "clickHouse", "mongoDb", "redis"];
+const ssh = { host: "bastion.example.com", port: 22, user: "u", auth: "agent", keyFile: null } as never;
+const remoteExpected = (kind: DriverKind, mode: SslMode) => {
+  if (mode === "disable") return "cleartext";
+  if (mode === "prefer") return kind === "redis" || kind === "clickHouse" || kind === "mongoDb" ? "cleartext" : "maybeCleartext";
+  return mode === "require" ? "unverified" : null;
+};
+const table = NETWORK.flatMap((kind) =>
+  MODES.flatMap((mode) => [
+    { kind, mode, where: "remote", host: "db.example.com", over: false, want: remoteExpected(kind, mode) },
+    { kind, mode, where: "remote ip", host: "203.0.113.7", over: false, want: remoteExpected(kind, mode) },
+    { kind, mode, where: "localhost", host: "localhost", over: false, want: null },
+    { kind, mode, where: "loopback v4", host: "127.0.0.1", over: false, want: null },
+    { kind, mode, where: "loopback v6", host: "[::1]", over: false, want: null },
+    { kind, mode, where: "socket", host: "/var/run/postgresql", over: false, want: null },
+    { kind, mode, where: "remote through SSH", host: "db.example.com", over: true, want: null },
+  ]),
+);
+
+test.each(table)("connectionTlsRisk $kind $mode $where → $want", ({ kind, mode, host, over, want }) => {
+  const ssl = { mode, caFile: null, certFile: null, keyFile: null };
+  expect(connectionTlsRisk({ kind, host, ssh: over ? ssh : null, ssl })).toBe(want);
+  // It never contradicts the form's rule: a risk only where tlsRisk sees one.
+  if (tlsRisk(host, over, mode) === null) expect(want).toBeNull();
+});
+
+test("connectionTlsRisk: SQLite never, whatever its stored mode; a broken config never throws", () => {
+  for (const mode of MODES) {
+    const ssl = { mode, caFile: null, certFile: null, keyFile: null };
+    expect(connectionTlsRisk({ kind: "sqlite", host: "", ssh: null, ssl })).toBeNull();
+  }
+  expect(() => connectionTlsRisk({ kind: "future" as DriverKind, host: "db.example.com", ssh: null, ssl: { mode: "prefer" } as never })).not.toThrow();
+  expect(connectionTlsRisk({ kind: "postgres", host: "db.example.com", ssh: null, ssl: undefined as never })).toBeNull();
+});
+
+test("connectionTlsRisk: an empty or malformed host is remote, so an indicator is shown and nothing throws", () => {
+  const ssl = (mode: SslMode) => ({ mode, caFile: null, certFile: null, keyFile: null });
+  for (const host of ["", "   ", "not a host!!", "999.1.1.1", "::::", "db..example.com"]) {
+    expect(connectionTlsRisk({ kind: "postgres", host, ssh: null, ssl: ssl("disable") })).toBe("cleartext");
+    expect(connectionTlsRisk({ kind: "postgres", host, ssh: null, ssl: ssl("prefer") })).toBe("maybeCleartext");
+    expect(connectionTlsRisk({ kind: "postgres", host, ssh: null, ssl: ssl("require") })).toBe("unverified");
+    expect(connectionTlsRisk({ kind: "postgres", host, ssh: null, ssl: ssl("verifyFull") })).toBeNull();
+  }
+  expect(connectionTlsRisk({ kind: "postgres", host: undefined as never, ssh: null, ssl: ssl("disable") })).toBe("cleartext");
+});
+
+// driver/mongo/options.rs:247 sets the TLS option from the stored mode after the URI is
+// parsed, so mongodb+srv:// (TLS by default in the URI) does not force TLS over a stored disable.
+test("connectionTlsRisk: mongodb+srv with disable is clear text, with require it is unverified", () => {
+  const cfg = (mode: SslMode) => ({
+    kind: "mongoDb" as const,
+    host: "cluster0.example.mongodb.net",
+    ssh: null,
+    ssl: { mode, caFile: null, certFile: null, keyFile: null },
+    mongo: { srv: true },
+  });
+  expect(connectionTlsRisk(cfg("disable"))).toBe("cleartext");
+  expect(connectionTlsRisk(cfg("require"))).toBe("unverified");
+  expect(connectionTlsRisk(cfg("verifyFull"))).toBeNull();
 });

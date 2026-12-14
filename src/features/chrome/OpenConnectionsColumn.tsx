@@ -10,6 +10,7 @@ import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { iconColorClass } from "./swatch";
+import { TlsIndicator, riskOf, tlsRiskLabel } from "./TlsIndicator";
 
 const C = strings.connectionsColumn;
 
@@ -33,11 +34,15 @@ interface TileProps {
 /**
  * One open workspace (#104): an outlined database icon in the connection's live color on a
  * neutral tile, its name in small text below on two lines at most; the current one has a
- * light panel behind it.
+ * light panel behind it. An unencrypted or unverified remote connection gets the TLS
+ * indicator on the icon's corner (#602).
  */
 function Tile({ workspace: w, current, busy, onSelect }: TileProps) {
   const reasonId = useId();
-  const color = useConnections((s) => s.items.find((c) => c.id === w.connectionId)?.color) ?? w.color;
+  const riskId = useId();
+  const cfg = useConnections((s) => s.items.find((c) => c.id === w.connectionId));
+  const color = cfg?.color ?? w.color;
+  const risk = riskOf(cfg);
   const closeWorkspace = useWorkspaces((s) => s.closeWorkspace);
   return (
     <li className="group relative">
@@ -46,6 +51,7 @@ function Tile({ workspace: w, current, busy, onSelect }: TileProps) {
         data-workspace-tile=""
         aria-label={w.name}
         aria-current={current ? "true" : undefined}
+        aria-describedby={risk ? riskId : undefined}
         {...tipIfCut(w.name)}
         onClick={onSelect}
         className={`flex w-full flex-col items-center gap-1 rounded-lg px-1 pt-2 pb-1.5 ${focusRing} ${
@@ -55,10 +61,16 @@ function Tile({ workspace: w, current, busy, onSelect }: TileProps) {
         <span
           data-tile-icon=""
           aria-hidden
-          className={`flex size-9 items-center justify-center rounded-lg border border-pill-border bg-pill ${iconColorClass(color)}`}
+          className={`relative flex size-9 items-center justify-center rounded-lg border border-pill-border bg-pill ${iconColorClass(color)}`}
         >
           <Database size={20} strokeWidth={1.6} />
         </span>
+        {risk && (
+          // On the icon's corner, out of the flow: the tile keeps its size (#602).
+          <span data-tile-tls="" className="absolute top-8 left-1/2 ml-2 flex rounded-full bg-pill p-px">
+            <TlsIndicator risk={risk} />
+          </span>
+        )}
         <span className="line-clamp-2 w-full text-center text-xs leading-tight break-words text-text">
           {w.name}
         </span>
@@ -78,6 +90,12 @@ function Tile({ workspace: w, current, busy, onSelect }: TileProps) {
       >
         <X aria-hidden size={11} strokeWidth={2} />
       </button>
+      {risk && (
+        // The tile's description (its name stays the workspace's).
+        <span id={riskId} hidden>
+          {tlsRiskLabel(risk)}
+        </span>
+      )}
       {busy && (
         <span id={reasonId} hidden>
           {strings.grid.closeWhileCommitting}
