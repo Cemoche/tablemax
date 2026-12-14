@@ -19,7 +19,10 @@ use tablemax_lib::driver::clickhouse::http::{
     abort_pair,
 };
 use tablemax_lib::driver::query::SqlParam;
-use tablemax_lib::driver::tls::{SslMode, install_crypto_provider, rustls_client_config};
+use tablemax_lib::driver::tls::{
+    CERT_EXPIRED, CERT_UNTRUSTED, CERT_WRONG_HOST, SslMode, TLS_UNAVAILABLE,
+    install_crypto_provider, rustls_client_config,
+};
 use tablemax_lib::error::{AppError, ErrorKind};
 use tablemax_lib::relay::Route;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -442,16 +445,16 @@ async fn tls_modes_against_the_https_port() {
     let c = tls_client(&s.host, SslMode::VerifyCa, Some("ca.pem"));
     assert_eq!(sql(&c, "SELECT 1").await, "1\n");
     let e = send_err(&tls_client(&s.host, SslMode::VerifyCa, Some("foreign-ca.pem")), &req("SELECT 1")).await;
-    assert_eq!(e.kind, ErrorKind::Connection);
-    assert!(e.message.contains("not signed by a trusted certificate authority"), "{}", e.message);
+    // The drivers' shared mapping (`tls::certificate_error`): a kind the UI asks about, a
+    // fixed text.
+    assert_eq!((e.kind, e.message.as_str()), (ErrorKind::CertificateUntrusted, CERT_UNTRUSTED));
     // `verifyFull`: the name too (the test certificate has no IP address).
     let c = tls_client("localhost", SslMode::VerifyFull, Some("ca.pem"));
     assert_eq!(sql(&c, "SELECT 1").await, "1\n");
     let e = send_err(&tls_client(&s.host, SslMode::VerifyFull, Some("ca.pem")), &req("SELECT 1")).await;
-    assert_eq!(e.kind, ErrorKind::Connection);
-    assert!(e.message.contains(&format!("not valid for the name {}", s.host)), "{}", e.message);
+    assert_eq!((e.kind, e.message.as_str()), (ErrorKind::CertificateUntrusted, CERT_WRONG_HOST));
     let e = send_err(&tls_client("localhost", SslMode::VerifyFull, Some("foreign-ca.pem")), &req("SELECT 1")).await;
-    assert!(e.message.contains("not signed by a trusted"), "{}", e.message);
+    assert_eq!((e.kind, e.message.as_str()), (ErrorKind::CertificateUntrusted, CERT_UNTRUSTED));
 }
 
 /// TLS to the HTTP port, plain HTTP to the HTTPS port: the fixed texts that say what to
@@ -462,8 +465,7 @@ async fn wrong_port_for_the_tls_mode_says_so() {
     let mut t = target(&s);
     t.tls = rustls_client_config(&ssl(SslMode::Require, None)).unwrap();
     let e = send_err(&HttpClient::new(t).unwrap(), &req("SELECT 1")).await;
-    assert_eq!(e.kind, ErrorKind::Connection);
-    assert!(e.message.contains("did not answer with TLS: it may be an HTTP port"), "{}", e.message);
+    assert_eq!((e.kind, e.message.as_str()), (ErrorKind::TlsUnavailable, TLS_UNAVAILABLE));
     let mut t = target(&s);
     t.route = direct(&s.host, clickhouse_tls_port());
     t.port = clickhouse_tls_port();
@@ -724,7 +726,10 @@ async fn ssh_child() {
             t.port = remote_port;
             t.tls = rustls_client_config(&ssl(mode, Some("foreign-ca.pem"))).unwrap();
             let e = send_err(&HttpClient::new(t).unwrap(), &req("SELECT 1")).await;
-            assert!(e.message.contains("not signed by a trusted"), "{}", e.message);
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::CertificateUntrusted, CERT_UNTRUSTED)
+            );
         }
         tunnel.close().await;
     }
@@ -1264,7 +1269,7 @@ async fn credentials_travel_in_headers_and_never_in_clear_with_tls() {
     let mut t = fake_target(port);
     t.tls = rustls_client_config(&ssl(SslMode::Require, None)).unwrap();
     let e = send_err(&HttpClient::new(t).unwrap(), &req("SELECT 1")).await;
-    assert!(e.message.contains("did not answer with TLS"), "{}", e.message);
+    assert_eq!((e.kind, e.message.as_str()), (ErrorKind::TlsUnavailable, TLS_UNAVAILABLE));
     let seen = seen.lock().unwrap();
     let plain = String::from_utf8_lossy(&seen[0]);
     let request_line = plain.lines().next().unwrap();
@@ -1305,6 +1310,28 @@ async fn an_echoed_password_is_redacted() {
     assert!(e.message.contains("you sent: POST"), "{}", e.message);
     assert!(!e.message.contains("fake-secret-358"), "{}", e.message);
     assert!(e.message.contains("<redacted>"), "{}", e.message);
+}
+
+/// A password echoed where the message is cut (character 1,990 of 2,000) leaves no prefix:
+/// it is taken out of the raw body first. Also beyond the cut, and twice.
+#[tokio::test]
+async fn an_echoed_password_at_the_cut_leaves_nothing() {
+    for at in [1_985, 1_990, 1_995, 60_000, 65_530] {
+        let body = format!(
+            "Code: 1. DB::Exception: {}fake-secret-358 and again fake-secret-358 {}",
+            "x".repeat(at),
+            "y".repeat(100)
+        );
+        let answer = format!(
+            "HTTP/1.1 500 Internal Server Error\r\nX-ClickHouse-Exception-Code: 1\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (e, _) = fake_err(answer.as_bytes(), false).await;
+        for prefix in ["fake-s", "fake-secret", "fake-secret-35"] {
+            assert!(!e.message.contains(prefix), "at {at}: {prefix} in {}", e.message);
+        }
+    }
 }
 
 /// A connection the server dropped while it was idle in the pool: a read is sent again on
@@ -1455,8 +1482,11 @@ async fn expired_certificate_is_refused() {
     let expired = tls_fake(&cert, &key).await;
     for mode in [SslMode::VerifyFull, SslMode::VerifyCa] {
         let e = send_err(&client_for(expired, mode), &req("SELECT 1")).await;
-        assert_eq!(e.kind, ErrorKind::Connection);
-        assert!(e.message.contains("has expired"), "{mode:?}: {}", e.message);
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::CertificateUntrusted, CERT_EXPIRED),
+            "{mode:?}"
+        );
     }
     // `require` does not check the certificate (libpq's meaning, spec §4).
     assert_eq!(text(&client_for(expired, SslMode::Require), &req("SELECT 1")).await, "1\n");

@@ -84,14 +84,15 @@ use hyper::header::{self, HeaderMap, HeaderValue};
 use hyper::{Method, Request, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_encode};
-use rustls::CertificateError;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, watch};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
+use crate::driver::ddl::fragment::is_control_or_format;
 use crate::driver::query::SqlParam;
+use crate::driver::tls;
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::relay::{CONNECT_TIMEOUT, Route, ServerStream};
 
@@ -590,10 +591,12 @@ fn code_in_body(body: &[u8]) -> Option<u32> {
     }
 }
 
-/// Controls (newlines aside) as spaces.
+/// Control and format characters (U+202E and the other bidirectional controls, zero-width
+/// characters, line separators…) as spaces, newlines aside: server text never reorders or
+/// hides what the UI shows.
 fn printable(text: &str) -> String {
     text.chars()
-        .map(|c| if c.is_control() && c != '\n' { ' ' } else { c })
+        .map(|c| if c != '\n' && is_control_or_format(c) { ' ' } else { c })
         .collect()
 }
 
@@ -1159,7 +1162,7 @@ impl HttpClient {
                 let handshake = connector.connect(name.clone(), stream);
                 match tokio::time::timeout(t.tls, handshake).await {
                     Ok(Ok(tls)) => Stream::Tls(Box::new(tls)),
-                    Ok(Err(e)) => return Err(tls_failed(&e, &inner.label, name)),
+                    Ok(Err(e)) => return Err(tls_failed(&e, &inner.label)),
                     Err(_) => {
                         return Err(AppError::new(
                             ErrorKind::Connection,
@@ -1235,9 +1238,15 @@ impl HttpClient {
         }
         if parts.status != StatusCode::OK {
             let code = header_text(&parts.headers, "x-clickhouse-exception-code");
-            let text = read_error_body(&mut body, t.idle).await;
+            // The password out of the RAW body, before anything cuts or squeezes it: read a
+            // little more than kept, so that an occurrence across the bound goes whole.
+            let password = self.inner.password.as_deref().unwrap_or_default();
+            let mut text =
+                read_error_body(&mut body, t.idle, MAX_ERROR_BODY + password.len()).await;
+            redact_bytes(&mut text, password);
+            text.truncate(MAX_ERROR_BODY);
             let e = server_error(parts.status.as_u16(), code.as_deref(), &text);
-            return Err(Failure::Late(self.scrub(e)));
+            return Err(Failure::Late(self.redact_password(e)));
         }
         let framed = parts.headers.contains_key(header::CONTENT_LENGTH)
             || is_chunked(&parts.headers);
@@ -1333,8 +1342,10 @@ impl HttpClient {
         Failure::Late(self.lost_in_answer())
     }
 
-    /// The password out of a text the server sent back.
-    fn scrub(&self, mut e: AppError) -> AppError {
+    /// The password out of an error built from what the server sent back. The transport
+    /// does it for non-200 answers (on the raw body first); the decoder of a 200 body
+    /// (Task 7) passes the exception it finds there through this too.
+    pub fn redact_password(&self, mut e: AppError) -> AppError {
         if let Some(p) = self.inner.password.as_deref().filter(|p| !p.is_empty())
             && e.message.contains(p)
         {
@@ -1423,39 +1434,26 @@ fn answered_with_tls(label: &str) -> AppError {
     )
 }
 
-/// A failed TLS handshake (always `Connection`).
-fn tls_failed(e: &io::Error, label: &str, name: &ServerName<'_>) -> AppError {
-    let name = name.to_str();
+/// A failed TLS handshake, through the drivers' shared mapping and with fixed texts only
+/// (never the TLS library's own words): a certificate refusal is `tls::certificate_error`
+/// (`CertificateUntrusted`, one text per cause; `Connection` with `TLS_SIGNATURE_INVALID` for
+/// a signature that does not verify), an answer that is not TLS (a TLS mode pointed at a plain
+/// HTTP port: ClickHouse answers `HTTP/1.1 400`) is `tls::tls_unavailable()`, the rest a
+/// `Connection` error.
+fn tls_failed(e: &io::Error, label: &str) -> AppError {
+    if let Some(refusal) = tls::certificate_error(e) {
+        return refusal;
+    }
     let rustls = e.get_ref().and_then(|i| i.downcast_ref::<rustls::Error>());
     let message = match rustls {
-        Some(rustls::Error::InvalidCertificate(c)) => match c {
-            CertificateError::Expired | CertificateError::ExpiredContext { .. } => {
-                format!("the TLS certificate of {label} has expired")
-            }
-            CertificateError::NotValidYet | CertificateError::NotValidYetContext { .. } => {
-                format!("the TLS certificate of {label} is not valid yet")
-            }
-            CertificateError::NotValidForName
-            | CertificateError::NotValidForNameContext { .. } => {
-                format!("the TLS certificate of {label} is not valid for the name {name}")
-            }
-            CertificateError::UnknownIssuer => format!(
-                "the TLS certificate of {label} is not signed by a trusted certificate authority"
-            ),
-            other => format!("the TLS certificate of {label} was refused ({other:?})"),
-        },
-        Some(rustls::Error::InvalidMessage(_)) => format!(
-            "the server at {label} did not answer with TLS: it may be an HTTP port; use its \
-             HTTPS port (8443 by default), or turn TLS off for this one"
-        ),
-        Some(rustls::Error::AlertReceived(alert)) => {
-            format!("the server at {label} refused the TLS handshake ({alert:?})")
+        Some(rustls::Error::InvalidMessage(_)) => return tls::tls_unavailable(),
+        Some(rustls::Error::AlertReceived(_)) => {
+            format!("the server at {label} refused the TLS handshake")
         }
-        Some(other) => format!("the TLS handshake with {label} failed: {other}"),
-        None if e.kind() == io::ErrorKind::UnexpectedEof => format!(
-            "the server at {label} closed the connection during the TLS handshake"
-        ),
-        None => format!("the TLS handshake with {label} failed: {}", e.kind()),
+        None if e.kind() == io::ErrorKind::UnexpectedEof => {
+            format!("the server at {label} closed the connection during the TLS handshake")
+        }
+        _ => format!("the TLS handshake with {label} failed"),
     };
     AppError::new(ErrorKind::Connection, message)
 }
@@ -1507,9 +1505,29 @@ fn refused_encoding(headers: &HeaderMap, label: &str) -> Option<AppError> {
     None
 }
 
-/// At most [`MAX_ERROR_BODY`] bytes of a non-200 body, within [`ERROR_BODY_TIMEOUT`] and
-/// the idle deadline; what came is enough when the body fails or stalls.
-async fn read_error_body(body: &mut Incoming, idle: Option<Duration>) -> Vec<u8> {
+/// Every occurrence of `secret` in `bytes` as `<redacted>` (nothing for an empty secret).
+fn redact_bytes(bytes: &mut Vec<u8>, secret: &str) {
+    let secret = secret.as_bytes();
+    if secret.is_empty() || bytes.len() < secret.len() {
+        return;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(secret) {
+            out.extend_from_slice(b"<redacted>");
+            i += secret.len();
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    *bytes = out;
+}
+
+/// At most `limit` bytes of a non-200 body, within [`ERROR_BODY_TIMEOUT`] and the idle
+/// deadline; what came is enough when the body fails or stalls.
+async fn read_error_body(body: &mut Incoming, idle: Option<Duration>, limit: usize) -> Vec<u8> {
     let mut out = Vec::new();
     let deadline = tokio::time::Instant::now() + ERROR_BODY_TIMEOUT;
     loop {
@@ -1522,9 +1540,9 @@ async fn read_error_body(body: &mut Incoming, idle: Option<Duration>) -> Vec<u8>
         match next.await {
             Ok(Some(Ok(frame))) => {
                 if let Ok(data) = frame.into_data() {
-                    let room = MAX_ERROR_BODY - out.len();
+                    let room = limit - out.len();
                     out.extend_from_slice(&data[..data.len().min(room)]);
-                    if out.len() >= MAX_ERROR_BODY {
+                    if out.len() >= limit {
                         return out;
                     }
                 }
@@ -1975,6 +1993,32 @@ mod tests {
     }
 
     #[test]
+    fn format_characters_never_reach_the_message() {
+        for body in [
+            "Code: 1. DB::Exception: evil\u{202E}txt.exe",
+            "Code: 1. DB::Exception: a\u{200B}b\u{2066}c\u{2028}d\u{FEFF}",
+        ] {
+            let m = server_error(500, None, body.as_bytes()).message;
+            assert!(!m.chars().any(|c| c != '\n' && is_control_or_format(c)), "{m:?}");
+        }
+        let m = server_error(502, None, "<p>x\u{202E}y</p>".as_bytes()).message;
+        assert!(!m.contains('\u{202E}'), "{m:?}");
+        // Newlines of a ClickHouse message stay.
+        let m = server_error(400, Some("62"), b"Code: 62. DB::Exception: a\nb").message;
+        assert!(m.contains("a\nb"), "{m:?}");
+    }
+
+    #[test]
+    fn redact_bytes_replaces_every_occurrence() {
+        let mut b = b"xx hunter2 yy hunter2hunter2".to_vec();
+        redact_bytes(&mut b, "hunter2");
+        assert_eq!(b, b"xx <redacted> yy <redacted><redacted>");
+        let mut b = b"no secret".to_vec();
+        redact_bytes(&mut b, "");
+        assert_eq!(b, b"no secret");
+    }
+
+    #[test]
     fn summary_parses() {
         let s = Summary::parse(
             r#"{"read_rows":"10","read_bytes":"80","written_rows":"3","written_bytes":"24","total_rows_to_read":"10","result_rows":"3","result_bytes":"24","elapsed_ns":"4768735"}"#,
@@ -2053,7 +2097,7 @@ mod tests {
     #[test]
     fn the_password_is_taken_out_of_server_texts() {
         let client = HttpClient::new(target("bob", Some("hunter2"))).unwrap();
-        let e = client.scrub(server_error(500, Some("1"), b"Code: 1. echo hunter2 back"));
+        let e = client.redact_password(server_error(500, Some("1"), b"Code: 1. echo hunter2 back"));
         assert!(!e.message.contains("hunter2"), "{}", e.message);
         assert!(e.message.contains("<redacted>"));
     }
