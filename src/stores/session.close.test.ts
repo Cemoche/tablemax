@@ -49,7 +49,7 @@ const workspace = (): Workspace => ({
   mru: ["t1"],
 });
 
-let requestFlush: (request: { quitting: boolean }) => void;
+let requestFlush: (request: { quitting: boolean; systemRequest?: boolean }) => void;
 let calls: string[];
 
 beforeEach(() => {
@@ -77,7 +77,8 @@ beforeEach(() => {
   useQueryRuns.setState({ runs: {} });
   useTransfers.setState({ transfers: [] });
   vi.mocked(onFlushRequested).mockImplementation(async (h) => {
-    requestFlush = h;
+    // As `flushRequestFrom` reads a payload: no `systemRequest` is false.
+    requestFlush = (request) => h({ systemRequest: false, ...request });
     return () => {};
   });
 });
@@ -409,6 +410,23 @@ test("quitting: the question carries it, and the answers go the same way", async
   stop();
 });
 
+test("a log out of the system: the question carries it (#585), a plain quit does not", async () => {
+  const stop = await open();
+  pendingEdits();
+  requestFlush({ quitting: true, systemRequest: true });
+  await idle();
+  expect(asked()).toMatchObject({ ...ASKED, quitting: true, systemRequest: true });
+  useWindowClose.getState().cancel();
+  await idle();
+  requestFlush({ quitting: true, systemRequest: false });
+  await idle();
+  expect(asked()).toMatchObject({ quitting: true, systemRequest: false });
+  useWindowClose.getState().discard();
+  await idle();
+  expect(hasLifecycle(calls)).toEqual(["cancel", "close"]);
+  stop();
+});
+
 test("names the tables with pending changes, in both panes of a split", async () => {
   const w: Workspace = {
     ...withTables(),
@@ -617,6 +635,11 @@ test("a quit request while the close question is open turns it into the quit que
   requestFlush({ quitting: true });
   await idle();
   expect(asked()?.quitting).toBe(true);
+  expect(asked()?.systemRequest).toBe(false);
+  // Then a log out of the system: the question says it stopped it.
+  requestFlush({ quitting: true, systemRequest: true });
+  await idle();
+  expect(asked()).toMatchObject({ quitting: true, systemRequest: true });
   expect(ipc.windowCloseConfirmed).not.toHaveBeenCalled();
   useWindowClose.getState().cancel();
   await idle();
