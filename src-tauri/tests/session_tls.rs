@@ -10,19 +10,26 @@
 mod common;
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::{mysql_urls, params_from_url, pg_urls, ssl};
 use tablemax_lib::driver::mysql::connect_mysql;
 use tablemax_lib::driver::postgres::connect_postgres;
 use tablemax_lib::driver::tls::{SslMode, TlsState};
 use tablemax_lib::driver::{ConnectParams, DriverKind, Session};
+use tablemax_lib::error::ErrorKind;
+use tablemax_lib::manager::SessionManager;
+use tablemax_lib::secrets::MemorySecretStore;
+use tablemax_lib::ssh::known_hosts::KnownHosts;
+use tablemax_lib::store::{ConnectionConfig, ConnectionStore, EnvTag, PasswordMode};
 use tablemax_lib::traffic::Traffic;
 use tablemax_lib::value::CellValue;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Refuse {
     Postgres,
     MySql,
@@ -211,5 +218,239 @@ async fn mysql_prefer_without_tls_reports_clear_text() {
             assert!(!my_server_sees_tls(&s).await, "{what}");
             s.close().await.unwrap();
         }
+    }
+}
+
+// ---- #641: the connections a workspace opens after its first one ----
+
+/// A proxy whose TLS offer can be withdrawn while it runs, and whose relayed connections
+/// can be cut: the server "changes" between the first connection and the next ones.
+struct Switchable {
+    addr: SocketAddr,
+    refuse: Arc<AtomicBool>,
+    live: Arc<Mutex<Vec<tokio::task::AbortHandle>>>,
+}
+
+impl Switchable {
+    async fn start(upstream: SocketAddr, kind: Refuse) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let refuse = Arc::new(AtomicBool::new(false));
+        let live: Arc<Mutex<Vec<tokio::task::AbortHandle>>> = Arc::default();
+        let (r, l) = (refuse.clone(), live.clone());
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let refusing = r.load(Ordering::SeqCst);
+                let task = tokio::spawn(async move {
+                    if refusing {
+                        relay_without_tls(client, upstream, kind).await;
+                    } else if let Ok(mut server) = TcpStream::connect(upstream).await {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    }
+                });
+                l.lock().unwrap().push(task.abort_handle());
+            }
+        });
+        Switchable { addr, refuse, live }
+    }
+
+    /// From now on, every new connection is told the server has no TLS.
+    fn refuse_tls(&self, on: bool) {
+        self.refuse.store(on, Ordering::SeqCst);
+    }
+
+    /// Drops every connection relayed so far (a network cut).
+    fn cut(&self) {
+        for task in self.live.lock().unwrap().drain(..) {
+            task.abort();
+        }
+    }
+}
+
+/// A manager with one saved connection to `p` through `proxy` (password in the memory
+/// keyring), and the open workspace's id and reported state.
+async fn workspace_through(
+    p: &ConnectParams,
+    proxy: &Switchable,
+    dir: &tempfile::TempDir,
+) -> (SessionManager, String, TlsState) {
+    let store = ConnectionStore::open(&dir.path().join("app.db")).unwrap();
+    let mgr = SessionManager::new(
+        Arc::new(store),
+        Arc::new(MemorySecretStore::new()),
+        KnownHosts {
+            system: None,
+            app: dir.path().join("known_hosts"),
+        },
+    );
+    let cfg = ConnectionConfig {
+        id: String::new(),
+        name: "tls".into(),
+        color: "#888".into(),
+        env_tag: EnvTag::Local,
+        kind: p.kind,
+        host: p.host.clone(),
+        port: proxy.addr.port(),
+        user: p.user.clone(),
+        database: p.database.clone(),
+        sqlite_path: None,
+        password_mode: PasswordMode::Keyring,
+        group: None,
+        ssl: p.ssl.clone(),
+        ssh: None,
+        safe_mode: None,
+        mongo: None,
+        redis: None,
+    };
+    let saved = mgr
+        .save_connection(cfg, p.password.clone(), None)
+        .await
+        .unwrap();
+    let ws = mgr
+        .open_workspace(&saved.id, None, None, None)
+        .await
+        .unwrap_or_else(|e| panic!("open: {}", e.message));
+    (mgr, ws.workspace_id, ws.security.tls)
+}
+
+/// Cuts the browse connection and waits until its session knows it is gone.
+async fn lose_browse(mgr: &SessionManager, id: &str, proxy: &Switchable) {
+    let old = mgr.browse(id).await.unwrap();
+    proxy.cut();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !old.is_lost() {
+        assert!(tokio::time::Instant::now() < deadline, "browse never lost");
+        let _ = old.execute("SELECT 1").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn refusal_kind<T>(r: Result<T, tablemax_lib::error::AppError>) -> ErrorKind {
+    match r {
+        Ok(_) => panic!("a weaker connection was opened"),
+        Err(e) => e.kind,
+    }
+}
+
+/// Every server of the matrix with `mode`, behind a switchable proxy.
+fn servers(mode: SslMode, host: &str, ca: Option<&str>) -> Vec<(String, ConnectParams, Refuse)> {
+    let mut all = Vec::new();
+    for url in pg_urls() {
+        all.push((url.clone(), pg(&url, host, mode, ca), Refuse::Postgres));
+    }
+    for (i, url) in mysql_urls().into_iter().enumerate() {
+        all.push((url.clone(), my(&url, i, host, mode, ca), Refuse::MySql));
+    }
+    all
+}
+
+/// A `Prefer` session that got TLS, whose server stops offering it: the silent rebuild of the
+/// browse connection and a new query session are refused (never opened in clear text, so
+/// the recorded `unverified` stays true); Reconnect renegotiates and reports `off`, which
+/// the server confirms.
+#[tokio::test]
+async fn prefer_session_never_goes_on_in_clear_text_silently() {
+    for (url, p, kind) in servers(SslMode::Prefer, "127.0.0.1", None) {
+        let what = format!("{kind:?} {}", url.split('@').next_back().unwrap_or_default());
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = Switchable::start(upstream(&p), kind).await;
+        let (mgr, id, opened) = workspace_through(&p, &proxy, &dir).await;
+        assert_eq!(opened, TlsState::Unverified, "{what}");
+        // Later connections still work while the server offers TLS.
+        mgr.open_sql_session(&id).await.unwrap();
+
+        proxy.refuse_tls(true);
+        lose_browse(&mgr, &id, &proxy).await;
+        assert_eq!(refusal_kind(mgr.browse(&id).await), ErrorKind::TlsUnavailable, "{what}");
+        assert_eq!(
+            refusal_kind(mgr.open_sql_session(&id).await),
+            ErrorKind::TlsUnavailable,
+            "{what}"
+        );
+
+        let info = mgr
+            .reconnect_workspace(&id)
+            .await
+            .unwrap_or_else(|e| panic!("{what}: {}", e.message));
+        assert_eq!(info.security.tls, TlsState::Off, "{what}");
+        let browse = mgr.browse(&id).await.unwrap();
+        let tls = match kind {
+            Refuse::Postgres => pg_server_sees_tls(&browse).await,
+            Refuse::MySql => my_server_sees_tls(&browse).await,
+        };
+        assert!(!tls, "{what}");
+        // Now recorded as clear text: later connections may be what they get.
+        mgr.open_sql_session(&id).await.unwrap();
+        mgr.close_workspace(&id).await.unwrap();
+    }
+}
+
+/// The other way round: a `Prefer` session recorded in clear text whose server starts
+/// offering TLS rebuilds silently (a stronger connection promises nothing false).
+#[tokio::test]
+async fn prefer_session_recorded_clear_text_may_rebuild_encrypted() {
+    for (url, p, kind) in servers(SslMode::Prefer, "127.0.0.1", None) {
+        let what = format!("{kind:?} {}", url.split('@').next_back().unwrap_or_default());
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = Switchable::start(upstream(&p), kind).await;
+        proxy.refuse_tls(true);
+        let (mgr, id, opened) = workspace_through(&p, &proxy, &dir).await;
+        assert_eq!(opened, TlsState::Off, "{what}");
+        proxy.refuse_tls(false);
+        lose_browse(&mgr, &id, &proxy).await;
+        let browse = mgr
+            .browse(&id)
+            .await
+            .unwrap_or_else(|e| panic!("{what}: {}", e.message));
+        assert_eq!(browse.tls_state(), TlsState::Unverified, "{what}");
+        mgr.open_sql_session(&id).await.unwrap();
+        mgr.close_workspace(&id).await.unwrap();
+    }
+}
+
+/// `verify-full`: a server that stops offering TLS fails the silent rebuild, and Reconnect
+/// fails too (the frontend then drops the state): the indicator never stays "verified" on
+/// a connection that is not.
+#[tokio::test]
+async fn verified_session_never_stays_verified_without_tls() {
+    for url in pg_urls() {
+        let p = pg(&url, "localhost", SslMode::VerifyFull, Some("ca.pem"));
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = Switchable::start(upstream(&p), Refuse::Postgres).await;
+        let (mgr, id, opened) = workspace_through(&p, &proxy, &dir).await;
+        assert_eq!(opened, TlsState::Verified, "{url}");
+        proxy.refuse_tls(true);
+        lose_browse(&mgr, &id, &proxy).await;
+        assert_eq!(refusal_kind(mgr.browse(&id).await), ErrorKind::TlsUnavailable);
+        assert_eq!(
+            refusal_kind(mgr.reconnect_workspace(&id).await),
+            ErrorKind::TlsUnavailable
+        );
+        mgr.close_workspace(&id).await.unwrap();
+    }
+}
+
+/// A database switch reports the weakest state since the open or the last Reconnect: the
+/// query sessions opened before it stay.
+#[tokio::test]
+async fn database_switch_reports_the_weakest_state_since_the_open() {
+    for url in pg_urls() {
+        let p = pg(&url, "127.0.0.1", SslMode::Prefer, None);
+        let db = p.database.clone().expect("test database");
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = Switchable::start(upstream(&p), Refuse::Postgres).await;
+        let (mgr, id, opened) = workspace_through(&p, &proxy, &dir).await;
+        assert_eq!(opened, TlsState::Unverified);
+        proxy.refuse_tls(true);
+        let switched = mgr.switch_database(&id, &db).await.unwrap();
+        assert_eq!(switched.security.tls, TlsState::Off, "{url}");
+        // TLS is back, but a clear-text connection was opened since the open.
+        proxy.refuse_tls(false);
+        mgr.open_sql_session(&id).await.unwrap();
+        let again = mgr.switch_database(&id, &db).await.unwrap();
+        assert_eq!(again.security.tls, TlsState::Off, "{url}");
+        let info = mgr.reconnect_workspace(&id).await.unwrap();
+        assert_eq!(info.security.tls, TlsState::Unverified, "{url}");
+        mgr.close_workspace(&id).await.unwrap();
     }
 }

@@ -56,6 +56,7 @@ use crate::driver::dml::{
     build_probe, nothing_sent, render_preview, suggests_schema_change,
 };
 use crate::driver::cancel::StatementCancel;
+use crate::driver::tls::TlsState;
 use crate::driver::graph::SchemaGraph;
 use crate::driver::processes::{
     self, KillAction, KillOutcome, KillOutcomeKind, KillStatement, KillTarget, ProcessList,
@@ -249,6 +250,11 @@ struct Workspace {
     /// The workspace's traffic is counted (see [`counted`]).
     measured: bool,
     rate: RateWindow,
+    /// The TLS state the frontend was last given (#641): the weakest of the connections
+    /// opened since the workspace's open or its last Reconnect. Later connections are opened
+    /// under [`driver::tls::SslMode::pinned`] and refused when weaker ([`admit_later`]), so it never
+    /// promises more than a live connection of the workspace has.
+    tls: TlsState,
 }
 
 /// Control flags of one `changes_apply`, installed in its workspace while it runs.
@@ -401,6 +407,8 @@ struct Reconnect {
     /// The workspace's switched-to database; see [`Workspace::database`].
     database: Option<String>,
     traffic: Arc<Traffic>,
+    /// See [`Workspace::tls`].
+    tls: TlsState,
 }
 
 impl Reconnect {
@@ -709,6 +717,20 @@ async fn connect(
         params.traffic = traffic.cloned();
     }
     driver::connect_with(&params, flags).await
+}
+
+/// A later connection of a workspace (browse rebuild, query, job or board session; #641),
+/// kept only when it is not weaker than the state the frontend was given (`recorded`,
+/// [`Workspace::tls`]): nothing reports it, so a weaker one would leave the indicator
+/// promising more than the workspace has. Closed and refused (`TlsUnavailable`) otherwise.
+/// Opened under [`driver::tls::SslMode::pinned`], none is expected to be weaker: this holds for any
+/// driver that reports its state.
+async fn admit_later(session: AnySession, recorded: TlsState) -> AppResult<AnySession> {
+    if session.base().tls_state().is_weaker_than(recorded) {
+        let _ = close_bounded(session).await;
+        return Err(driver::tls::tls_unavailable());
+    }
+    Ok(session)
 }
 
 /// The checks of the experimental engines (SQL Server, ClickHouse, MongoDB, Redis) on
@@ -1719,6 +1741,7 @@ impl SessionManager {
             database,
             security: SessionSecurity::of(&browse, tunnel.is_some()),
         };
+        let tls = info.security.tls;
         let unclaimed = opening.settle(
             &info.workspace_id,
             Workspace {
@@ -1739,6 +1762,7 @@ impl SessionManager {
                 traffic,
                 measured,
                 rate: RateWindow::default(),
+                tls,
             },
         );
         if let Some(ws) = unclaimed {
@@ -1869,7 +1893,7 @@ impl SessionManager {
             }
         }
         let browse = self.browse_any(workspace_id).await?;
-        let (config, switched, tunneled) = {
+        let (config, switched, security) = {
             let st = self.state();
             let ws = st
                 .workspaces
@@ -1878,7 +1902,10 @@ impl SessionManager {
             (
                 ws.config.clone(),
                 ws.database.clone(),
-                ws.browse_tunnel.is_some(),
+                SessionSecurity {
+                    tls: ws.tls,
+                    ssh_tunnel: ws.browse_tunnel.is_some(),
+                },
             )
         };
         let database = match switched {
@@ -1891,7 +1918,7 @@ impl SessionManager {
             dialect: browse.sql().ok().map(|s| s.dialect()),
             capabilities: workspace_capabilities(&config),
             server_version: browse.base().server_version(),
-            security: SessionSecurity::of(&browse, tunneled),
+            security,
             database,
         })
     }
@@ -1944,6 +1971,7 @@ impl SessionManager {
             slot: ws.tunnel.clone(),
             database: ws.database.clone(),
             traffic: ws.traffic.clone(),
+            tls: ws.tls,
         })
     }
 
@@ -2040,9 +2068,23 @@ impl SessionManager {
         // too, so a switch that ran while we waited is seen, and none can run until the
         // swap below.
         let database = self.workspace_database(workspace_id)?;
+        // A Reconnect (#123) renegotiates and reports the new state; any other rebuild is
+        // silent: pinned, and refused when weaker (#641). Read under the slot lock, which a
+        // Reconnect's own rebuild holds too.
+        let (recorded, reported) = {
+            let st = self.state();
+            let ws = st
+                .workspaces
+                .get(workspace_id)
+                .ok_or_else(|| workspace_not_found(workspace_id))?;
+            (ws.tls, ws.reconnecting)
+        };
         let mut cfg = r.config.clone();
         if let Some(db) = &database {
             cfg.database = Some(db.clone());
+        }
+        if !reported {
+            cfg.ssl.mode = cfg.ssl.mode.pinned(recorded);
         }
         let tunnel = match ssh_of(&r.config) {
             Some(_) => Some(
@@ -2066,9 +2108,17 @@ impl SessionManager {
             Some(&r.traffic),
         )
         .await?;
+        let fresh = if reported {
+            fresh
+        } else {
+            admit_later(fresh, recorded).await?
+        };
         let old = {
             let mut st = self.state();
             st.workspaces.get_mut(workspace_id).map(|ws| {
+                if reported {
+                    ws.tls = fresh.base().tls_state();
+                }
                 ws.browse_tunnel = tunnel;
                 ws.browse_lost = false;
                 if ws.database != database {
@@ -2692,6 +2742,8 @@ impl SessionManager {
         if let Some(db) = database {
             r.config.database = Some(db.to_string());
         }
+        // Silent: nothing reports this connection's state (#641).
+        r.config.ssl.mode = r.config.ssl.mode.pinned(r.tls);
         let password = self.resolve_password(&opened, r.password).await?;
         let tunnel = self
             .live_tunnel(workspace_id, &opened, &r.slot, r.ssh_secret, &r.traffic)
@@ -2704,7 +2756,7 @@ impl SessionManager {
             Some(&r.traffic),
         )
         .await?;
-        sql_only(session).await
+        sql_only(admit_later(session, r.tls).await?).await
     }
 
     async fn register_sql_session(
@@ -3624,6 +3676,7 @@ impl SessionManager {
         // swap, so none can start in between.
         let tunnel_used = tunnel.is_some();
         let mut during_commit = false;
+        let mut recorded = fresh.base().tls_state();
         let swapped = {
             let mut st = self.state();
             st.workspaces.get_mut(workspace_id).and_then(|ws| {
@@ -3633,6 +3686,10 @@ impl SessionManager {
                 }
                 ws.browse_tunnel = tunnel;
                 ws.browse_lost = false;
+                // The query sessions opened before the switch stay (#641): the state shown
+                // is the weakest since the open or the last Reconnect.
+                ws.tls = ws.tls.weakest(recorded);
+                recorded = ws.tls;
                 ws.database = Some(database.to_string());
                 // Table metadata is keyed by (schema, name) only: another database's
                 // `public.users` must not reuse this one's columns and row key.
@@ -3656,7 +3713,10 @@ impl SessionManager {
         };
         // Board sessions follow the workspace's database (spec M3): closed, reopened by
         // the board on the new one.
-        let security = SessionSecurity::of(&fresh, tunnel_used);
+        let security = SessionSecurity {
+            tls: recorded,
+            ssh_tunnel: tunnel_used,
+        };
         let boards = board_sessions::take(&mut self.state(), workspace_id);
         self.catalogs.invalidate(workspace_id);
         let _ = close_bounded(old).await;
@@ -7605,6 +7665,7 @@ mod tests {
                 traffic: Default::default(),
                 measured: false,
                 rate: Default::default(),
+                tls: Default::default(),
             },
         );
         calls
@@ -7857,6 +7918,7 @@ mod tests {
                 traffic: Default::default(),
                 measured: false,
                 rate: Default::default(),
+                tls: Default::default(),
             },
         );
     }
@@ -8057,6 +8119,7 @@ mod tests {
                 traffic: Default::default(),
                 measured: false,
                 rate: Default::default(),
+                tls: Default::default(),
             },
         );
         let err = fx.mgr.open_job_session("w-docs").await.err().unwrap();
@@ -8229,6 +8292,7 @@ mod tests {
                 traffic: Default::default(),
                 measured: false,
                 rate: Default::default(),
+                tls: Default::default(),
             },
         );
         calls
@@ -10258,6 +10322,7 @@ mod tests {
             traffic,
             measured,
             rate: RateWindow::default(),
+            tls: Default::default(),
         }
     }
 
