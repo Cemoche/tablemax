@@ -75,7 +75,9 @@ jobs:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-chromium-shell
       - name: Chromium headless shell and its system libraries
-        timeout-minutes: 4
+        # Long enough for the guard's 3 tries on a slow package mirror (a 4-minute limit cut the
+        # first try while it was still downloading fonts).
+        timeout-minutes: 12
         env:
           CACHED: ${{ steps.browsers.outputs.cache-hit }}
         run: |
