@@ -33,6 +33,8 @@ use tokio::task::JoinHandle;
 const ROWS: usize = 25_000;
 /// Long enough for a slow CI runner, far too short to read 625 million rows.
 const DEADLINE: Duration = Duration::from_secs(30);
+/// How soon a statement whose reader went away must be gone from the server.
+const STATEMENT_STOPS: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------------------
 // Fixtures
@@ -282,6 +284,25 @@ impl Fx {
         assert_eq!(e.kind, ErrorKind::ConnectionLost, "{k:?}");
         let id = sql_int(&id.expect("connection id"));
         let o = self.other().await;
+        // The statement stops within a few seconds of the reader leaving (the close stops
+        // it at its next write, the KILL in any phase), not when the result would end.
+        let stopped = tokio::time::timeout(STATEMENT_STOPS, async {
+            loop {
+                let rs = o
+                    .query(&plain(format!(
+                        "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
+                         WHERE ID = {id} AND INFO IS NOT NULL"
+                    )))
+                    .await
+                    .unwrap();
+                if rs.rows[0][0] == CellValue::Int(0) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        assert!(stopped.is_ok(), "{k:?}: the statement still runs on the server");
         let gone = tokio::time::timeout(DEADLINE, async {
             loop {
                 let rs = o
