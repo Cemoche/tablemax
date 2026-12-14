@@ -18,6 +18,7 @@ import { focusActiveTab, inUnfocusedPane, restoreFocus } from "../workspace/focu
 import { tabKindLabel, tabTitle } from "../workspace/tabInfo";
 import { type ActionCtx, visibleActions } from "./actions";
 import { rank } from "./fuzzy";
+import { StatusText } from "../chrome/StatusText";
 
 /** At most this many items are rendered per group (a 5 000-table schema stays fluid). */
 export const MAX_PER_GROUP = 200;
@@ -343,7 +344,7 @@ function PaletteBody({
           {`${strings.palette.loadFailed}: ${catalogError}`}
         </p>
       )}
-      {catalogLoading && !tables && <p className="px-2 py-1 text-muted">{strings.palette.loading}</p>}
+      <StatusText text={catalogLoading && !tables ? strings.palette.loading : null} className="px-2 py-1 text-muted" />
     </Command.Group>
   );
 
@@ -377,9 +378,10 @@ function PaletteBody({
             {name === current && <span aria-hidden="true">✓</span>}
           </Command.Item>
         ))}
-        {sub === "database" && databases === null && !subError && (
-          <p className="px-2 py-1 text-muted">{strings.palette.loading}</p>
-        )}
+        <StatusText
+          text={sub === "database" && databases === null && !subError ? strings.palette.loading : null}
+          className="px-2 py-1 text-muted"
+        />
       </Command.Group>
     );
   } else {
@@ -497,7 +499,7 @@ function PaletteBody({
           />
           <Command.List className="max-h-[50vh] overflow-y-auto p-1">
             {body}
-            {empty && !subError && <p className="px-2 py-3 text-muted">{strings.palette.empty}</p>}
+            <StatusText text={empty && !subError ? strings.palette.empty : null} className="px-2 py-3 text-muted" />
             {subError && (
               <p role="alert" className="px-2 py-1 text-danger-text">
                 {subError}
