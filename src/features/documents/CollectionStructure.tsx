@@ -41,9 +41,9 @@ const jsonLanguage = StreamLanguage.define<null>({
 /**
  * Read-only JSON from the server (a validator, options, a pipeline), highlighted: CodeMirror
  * writes it as text nodes and draws only the lines on screen. A tab stop, with Mod+A and the
- * native copy; never editable.
+ * native copy; never editable. Also the collection tab's JSON view (one per document).
  */
-function ReadOnlyJson({ text, label }: { text: string; label: string }) {
+export function ReadOnlyJson({ text, label, height }: { text: string; label: string; height?: number }) {
   const dark = useResolvedDark();
   const fontFamily = useSettings((s) => s.settings.editorFontFamily);
   const fontSize = useSettings((s) => s.settings.dataFontSize);
@@ -65,8 +65,9 @@ function ReadOnlyJson({ text, label }: { text: string; label: string }) {
     <div className="overflow-hidden rounded-md border border-sep has-[:focus-visible]:focus-ring-inset">
       <CodeMirror
         value={text}
-        maxHeight="20rem"
-        style={{ ...editorFontStyle(fontFamily, fontSize), height: "auto" }}
+        // A fixed height (the JSON view's virtualised blocks), else up to 20rem.
+        {...(height === undefined ? { maxHeight: "20rem" } : { height: `${height}px` })}
+        style={{ ...editorFontStyle(fontFamily, fontSize), height: height === undefined ? "auto" : `${height}px` }}
         theme="none"
         editable={false}
         readOnly

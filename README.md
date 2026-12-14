@@ -188,11 +188,11 @@ the version from the commits since the last tag, and asks before pushing the tag
    `bash scripts/release-notes.sh body <version>` prints the release text as it will be
    published. Commit both through a normal issue and PR (that PR also runs the Release build
    and smoke tests).
-3. Once it is merged, before tagging: the exact commit to tag needs a green **CI** run and a
-   green **Portability** run. A run on `main` is cancelled while queued when a newer push
-   supersedes it, so check that commit's own runs, not the PR's:
-   `gh run list --commit <sha> --workflow ci.yml` (and `--workflow portability.yml`) must show
-   a `success`. Cancelled or missing: re-run it on that commit (`gh run rerun <run id>`) and
+3. Once it is merged, before tagging: the exact commit to tag needs a green **CI** run, a
+   green **Portability** run and a green **Frontend on Windows** run. A run on `main` is
+   cancelled while queued when a newer push supersedes it, so check that commit's own runs,
+   not the PR's: `gh run list --commit <sha> --workflow ci.yml` (and `--workflow
+   portability.yml`, `--workflow frontend-windows.yml`) must show a `success`. Cancelled or missing: re-run it on that commit (`gh run rerun <run id>`) and
    wait for green.
 4. Before the tag, list what it will publish: the four files (`.deb`, AppImage, the
    **unsigned** Windows installer, the macOS DMG: **macOS experimental, unsigned**, i.e. signed

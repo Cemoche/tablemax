@@ -1,7 +1,8 @@
-import { useEffect, useRef } from "react";
+import { type ReactNode, useEffect, useRef } from "react";
 import { strings } from "../../lib/strings";
 import type { ConnectionConfig, Dialect } from "../../lib/types";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
+import { TlsIndicator, riskOf } from "./TlsIndicator";
 
 const p = strings.connectionPopover;
 
@@ -26,7 +27,8 @@ interface Props {
 }
 
 /**
- * What the workspace is connected to (engine, server, host, user, database, TLS) with
+ * What the workspace is connected to (engine, server, host, user, database, TLS with its
+ * indicator when the connection is unencrypted or unverified, #602) with
  * Edit, Reconnect and Disconnect. Not modal: shortcuts keep working; Escape or a click
  * outside closes it.
  */
@@ -59,7 +61,7 @@ export function ConnectionPopover({ workspace, cfg, align, onClose, onEditConnec
   }, []);
 
   const sqlite = cfg?.kind === "sqlite" || (!cfg && workspace.dialect === "sqlite");
-  const rows: [string, string][] = [
+  const rows: [string, ReactNode][] = [
     [p.engine, engineLabel(cfg, workspace.dialect) || p.none],
     [p.server, workspace.serverVersion || p.none],
   ];
@@ -72,7 +74,24 @@ export function ConnectionPopover({ workspace, cfg, align, onClose, onEditConnec
       rows.push([p.user, cfg.user || p.none]);
     }
     rows.push([p.database, workspace.database ?? cfg?.database ?? p.none]);
-    if (cfg) rows.push([p.tls, strings.ssl.modes[cfg.ssl.mode]]);
+    if (cfg) {
+      // The mode, then what it leaves exposed on a remote host (#602).
+      const risk = riskOf(cfg);
+      const mode = strings.ssl.modes[cfg.ssl.mode] ?? cfg.ssl.mode;
+      rows.push([
+        p.tls,
+        risk ? (
+          <span className="inline-flex flex-wrap items-center gap-x-2">
+            {mode}
+            <span className="font-sans">
+              <TlsIndicator risk={risk} withText />
+            </span>
+          </span>
+        ) : (
+          mode
+        ),
+      ]);
+    }
   }
 
   const act = (fn: () => void) => () => {
