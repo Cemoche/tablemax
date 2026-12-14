@@ -39,6 +39,7 @@ export function ConfirmDialog({
   aboveDialogs = false,
 }: Props) {
   const ref = useRef<HTMLDivElement>(null);
+  const titleId = useId();
   const messageId = useId();
   useModalFocus(ref, fallbackFocus);
   useEffect(() => {
@@ -59,7 +60,7 @@ export function ConfirmDialog({
         ref={ref}
         role="dialog"
         aria-modal="true"
-        aria-label={title}
+        aria-labelledby={titleId}
         aria-describedby={messageId}
         // A held Enter (it started before the dialog opened, or on a button) never presses one.
         onKeyDown={(e) => {
@@ -67,7 +68,7 @@ export function ConfirmDialog({
         }}
         className="w-80 rounded-md border border-border bg-surface p-4 shadow-lg"
       >
-        <h2 className="mb-1 text-lg font-semibold">{title}</h2>
+        <h2 id={titleId} className="mb-1 text-lg font-semibold">{title}</h2>
         <p id={messageId} className="mb-3 break-words text-muted">
           {message}
         </p>

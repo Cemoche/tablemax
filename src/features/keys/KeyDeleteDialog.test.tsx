@@ -235,3 +235,13 @@ test("bidi_and_invisible_characters_are_drawn_as_bytes in the key and the comman
   await waitFor(() => expect(tabIds()).toEqual(["t2"]));
   expect(vi.mocked(ipc.keyDelete).mock.calls[0][1]).toEqual(spoofed);
 });
+
+test("is named by its title and described by the target sentence, not the command", () => {
+  mount();
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).toHaveAccessibleName(d.title);
+  const description = dialog.getAttribute("aria-describedby");
+  expect(description).toBeTruthy();
+  expect(dialog).toHaveAccessibleDescription(expect.stringContaining("db3"));
+  expect(dialog).not.toHaveAccessibleDescription(expect.stringContaining("UNLINK"));
+});
