@@ -24,6 +24,15 @@ export function questionName(name: string): string {
   return /[^\x20-\x7e]/.test(text) ? `\u2068${text}\u2069` : text;
 }
 
+/** Longest server message a prompt shows (#597): the server's text is data, of any length. */
+const SERVER_TEXT_MAX = 300;
+
+/** A server's message as a prompt shows it: direction controls removed, cut to SERVER_TEXT_MAX. */
+export function serverText(text: string): string {
+  const clean = [...text.slice(0, SERVER_TEXT_MAX * 4).replace(BIDI_CONTROLS, "")];
+  return clean.length > SERVER_TEXT_MAX ? `${clean.slice(0, SERVER_TEXT_MAX - 1).join("")}…` : clean.join("");
+}
+
 /** The first tables of a close question, then how many more (names are data: no markup). */
 function windowCloseTables(tables: readonly string[]): string {
   const shown = [...new Set(tables)];
@@ -180,12 +189,18 @@ export const strings = {
     sqlitePath: "Database file",
     test: "Test",
     testing: "Testing…",
+    /** Ends a running Test (#597): its answer is dropped. */
+    cancelTest: "Cancel",
     save: "Save",
     saving: "Saving…",
+    connecting: "Connecting…",
     delete: "Delete",
     connect: "Connect",
     testOk: (version: string) => `Connected — server ${version}`,
     passwordRequired: "Re-enter the password to apply this change",
+    /** Under the password prompt when the SSL settings accept more servers than the saved ones (#597). */
+    passwordWeakerTls:
+      "The saved password is only sent with SSL settings at least as strict as when it was saved: enter it to use these settings",
     sshPasswordRequired: "Re-enter the SSH password to apply this change",
     sshPassphraseRequired: "Re-enter the key passphrase to apply this change",
     nameRequired: "A name is required",
@@ -241,6 +256,8 @@ export const strings = {
   },
   secretPrompt: {
     ok: "Connect",
+    /** The OK button of a prompt that Save asks (#597): nothing connects. */
+    okSave: "Save",
     cancel: "Cancel",
     password: {
       title: "Password required",
@@ -1841,6 +1858,21 @@ export const strings = {
     /** The throughput in the pill's accessible name. */
     rateLabel: (rate: string) => `network ${rate}`,
   },
+  /**
+   * The permanent TLS indicator of a saved connection outside its form (#602): the list row,
+   * the status pill and its popover, the open-connections tile. Its tooltip adds the
+   * consequence (`tls.cleartextConsequence` / `tls.unverifiedConsequence`).
+   */
+  tlsIndicator: {
+    /** disable (or a prefer the engine does not have) on a remote host, no SSH tunnel. */
+    cleartext: "Not encrypted",
+    /** prefer on a remote host, no SSH tunnel: the session may have fallen back to clear text. */
+    maybeCleartext: "Encryption not guaranteed",
+    /** require on a remote host, no SSH tunnel. */
+    unverified: "Certificate not verified",
+    /** The tooltip: the state, then what it means. */
+    tip: (label: string, consequence: string) => `${label}. ${consequence}`,
+  },
   connectionPopover: {
     label: "Connection details",
     engine: "Engine",
@@ -2874,6 +2906,88 @@ export const strings = {
       copy: "Copy document",
       copied: "Document copied",
       copyFailed: (message: string) => `Could not copy the document: ${message}`,
+    },
+    /** How the Data side shows the page (Table / JSON / Tree), kept per tab. */
+    viewMode: {
+      label: "Show documents as",
+      table: "Table",
+      tableHint: "One row per document",
+      json: "JSON",
+      jsonHint: "Each document as Extended JSON (relaxed)",
+      tree: "Tree",
+      treeHint: "Each document field by field, with the BSON type of each value",
+    },
+    /** BSON types as the tree shows them. Relaxed JSON writes Int32 and small Int64 alike. */
+    types: {
+      string: "String",
+      integer: "Int32 / Int64",
+      int32: "Int32",
+      int64: "Int64",
+      double: "Double",
+      decimal128: "Decimal128",
+      boolean: "Boolean",
+      null: "Null",
+      document: "Document",
+      array: "Array",
+      objectId: "ObjectId",
+      date: "Date",
+      binary: "Binary",
+      uuid: "UUID",
+      regex: "Regex",
+      timestamp: "Timestamp",
+      javascript: "JavaScript",
+      symbol: "Symbol",
+      minKey: "MinKey",
+      maxKey: "MaxKey",
+      dbPointer: "DBPointer",
+      undefined: "Undefined",
+    },
+    json: {
+      label: "Documents as JSON",
+      document: (n: number) => `Document ${n.toLocaleString("en-US")}`,
+      /** A deferred document's block before it is loaded. */
+      deferred: (size: string) => `This document is large (${size}): it is loaded on demand.`,
+      copyMenu: "Copy…",
+      copyMenuHint: "Copy this document",
+    },
+    tree: {
+      label: "Documents as a tree",
+      document: (n: number) => `Document ${n.toLocaleString("en-US")}`,
+      fields: (n: number) => `{ ${n.toLocaleString("en-US")} ${n === 1 ? "field" : "fields"} }`,
+      elements: (n: number) => `[ ${n.toLocaleString("en-US")} ${n === 1 ? "element" : "elements"} ]`,
+      /** The row under a node cut at its first children: activating it shows the next ones. */
+      more: (n: number) => `… ${n.toLocaleString("en-US")} more`,
+      noText: "This document cannot be shown.",
+      /** A closed document's row: its `_id`. */
+      idSummary: (id: string) => `_id: ${id}`,
+    },
+    /** A document left out of the page for its size (`ejson: null`). */
+    load: "Load document",
+    docLoading: "Loading the document…",
+    docLoadFailed: (message: string) => `Could not load the document: ${message}`,
+    /** The menu of a value (table cell, tree row) and of a document. */
+    valueMenu: {
+      label: (name: string) => `Value ${name}`,
+      documentLabel: "Document",
+      filter: "Filter by this value",
+      filterOff: (why: string) => `Filter by this value (${why})`,
+      copyValue: "Copy value",
+      copyPath: "Copy field path",
+      copyRelaxed: "Copy document (relaxed Extended JSON)",
+      copyCanonical: "Copy document (canonical Extended JSON)",
+      copyShell: "Copy document (shell syntax)",
+      copied: "Copied",
+      copyFailed: (message: string) => `Could not copy: ${message}`,
+      filterFailed: (message: string) => `Could not filter on this value: ${message}`,
+      /** Why the filter is off. */
+      noField: "a whole document",
+      noValue: "the field is absent",
+      notLoaded: "the document is not loaded",
+      tooLarge: "the value is too large",
+      notFilterable: (type: string) => `a ${type} value cannot be matched`,
+      oddNameInArray: "a name with a dot or a leading $ inside an array",
+      /** A document without `_id` in the page: only the page's own text can be copied. */
+      noId: "no _id in the result",
     },
   },
   selectPrompt: "Select a connection or create a new one",

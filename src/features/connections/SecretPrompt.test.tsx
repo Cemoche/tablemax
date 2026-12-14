@@ -59,3 +59,12 @@ test("focus: Tab and Shift+Tab stay inside, even from the body, and closing give
     <SecretPrompt kind="password" connectionName="Prod" onSubmit={vi.fn()} onCancel={vi.fn()} />,
   );
 });
+
+test("a server's refusal is shown cut to 300 characters, without direction controls (#597)", () => {
+  const long = `password authentication failed ‮${"x".repeat(500)}`;
+  render(<SecretPrompt kind="password" connectionName="Prod" error={long} onSubmit={vi.fn()} onCancel={vi.fn()} />);
+  const line = screen.getByText(/^password authentication failed/);
+  expect([...line.textContent!]).toHaveLength(300);
+  expect(line.textContent!.endsWith("…")).toBe(true);
+  expect(line.textContent).not.toContain("‮");
+});
