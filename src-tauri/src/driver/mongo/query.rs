@@ -17,16 +17,19 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use mongodb::Database;
 use mongodb::bson::{Bson, Document, RawBsonRef, RawDocument, RawDocumentBuf, doc};
-use mongodb::options::{Collation, Hint};
+use mongodb::options::{Collation, FindOptions, Hint};
 use mongodb::results::CollectionType;
 use serde::{Deserialize, Serialize};
 
 use super::bson_value::{DocFormat, cell, format_document, one_line};
+use super::explain::ExplainResult;
+use super::export::{ChunkSender, DocExportFormat, ExportScope, ExportSummary};
 use super::info::{CollectionInfo, DbStats};
 use super::input::{parse_hint, parse_object, parse_value};
 use super::{MongoCanceller, MongoSession, is_unauthorized, map_error};
@@ -66,7 +69,7 @@ pub const SAMPLE_DOCS: u32 = 100;
 pub const MAX_DOC_DEPTH: usize = 200;
 /// Stack of the thread that decodes and writes out documents: `MAX_DOC_DEPTH` levels of
 /// recursion fit many times over, even in a debug build.
-const DECODE_STACK_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const DECODE_STACK_BYTES: usize = 32 * 1024 * 1024;
 /// The server reads `skip` and `limit` as signed 64-bit integers.
 const MAX_SKIP: u64 = i64::MAX as u64;
 /// MongoDB error code of a read stopped at its `maxTimeMS`.
@@ -187,7 +190,7 @@ impl DocumentQuery {
 }
 
 /// [`DocumentQuery::compile`] off the async runtime: each input may be 1 MiB of text.
-async fn compile(q: &DocumentQuery) -> AppResult<Compiled> {
+pub(super) async fn compile(q: &DocumentQuery) -> AppResult<Compiled> {
     let q = q.clone();
     tokio::task::spawn_blocking(move || q.compile())
         .await
@@ -196,7 +199,7 @@ async fn compile(q: &DocumentQuery) -> AppResult<Compiled> {
 
 /// The name of the collection or view `obj`: never empty, and without the characters no
 /// collection name has (`$` would address a pseudo-collection such as `$cmd`).
-pub(super) fn collection_name(obj: &ObjectRef) -> AppResult<&str> {
+pub(crate) fn collection_name(obj: &ObjectRef) -> AppResult<&str> {
     let name = obj.name.as_str();
     if name.is_empty() || name.contains(['\0', '$']) {
         return Err(AppError::new(
@@ -207,10 +210,59 @@ pub(super) fn collection_name(obj: &ObjectRef) -> AppResult<&str> {
     Ok(name)
 }
 
+/// The one `find` a read sends, built from a [`Compiled`] query: the page of the table view
+/// (`read_window`), its explain (`explain::explain_command`) and the export of the query
+/// (`export`) all go through it, so the three are the same query. No other code turns a
+/// [`Compiled`] into what a `find` sends.
+#[derive(Debug, Clone)]
+pub(crate) struct FindSpec {
+    pub filter: Document,
+    /// The user's sort, else `{_id: 1}` on a plain collection, else none (natural order).
+    pub sort: Option<Document>,
+    pub projection: Option<Document>,
+    pub collation: Option<Collation>,
+    pub hint: Option<Hint>,
+    pub skip: u64,
+    /// `None`: every document from `skip` on.
+    pub limit: Option<u64>,
+    pub max_time: Duration,
+}
+
+impl FindSpec {
+    /// The find of `c` from `skip`, at most `limit` documents. `by_id`: `obj` is a plain
+    /// collection (`MongoSession::plain_collection`), sorted by `_id` without a user sort.
+    pub(crate) fn new(c: &Compiled, by_id: bool, skip: u64, limit: Option<u64>) -> Self {
+        Self {
+            filter: c.filter.clone(),
+            sort: c.sort.clone().or_else(|| by_id.then(|| doc! { "_id": 1 })),
+            projection: c.projection.clone(),
+            collation: c.collation.clone(),
+            hint: c.hint.clone(),
+            skip,
+            limit,
+            max_time: c.max_time,
+        }
+    }
+
+    /// The options of the driver's `find` (the filter is its argument), with `batch_size`.
+    pub(crate) fn find_options(&self, batch_size: u32) -> FindOptions {
+        FindOptions::builder()
+            .sort(self.sort.clone())
+            .projection(self.projection.clone())
+            .collation(self.collation.clone())
+            .hint(self.hint.clone())
+            .skip(self.skip)
+            .limit(self.limit.map(|l| i64::try_from(l).unwrap_or(i64::MAX)))
+            .batch_size(batch_size)
+            .max_time(self.max_time)
+            .build()
+    }
+}
+
 /// What the server skips and how many documents it returns for the page at `offset` of
 /// `limit` documents inside the query's own skip and limit; `None` when the page is past
 /// the query's limit (or asks for nothing).
-fn window(c: &Compiled, offset: u64, limit: u32) -> AppResult<Option<(u64, u32)>> {
+pub(super) fn window(c: &Compiled, offset: u64, limit: u32) -> AppResult<Option<(u64, u32)>> {
     let mut n = limit.min(MAX_PAGE_DOCS);
     if let Some(total) = c.limit {
         if offset >= total {
@@ -615,29 +667,14 @@ impl MongoSession {
         n: u32,
     ) -> AppResult<(Vec<RawDocumentBuf>, bool)> {
         let by_id = self.plain_collection(db, obj).await?;
-        let sort = c.sort.clone().or_else(|| by_id.then(|| doc! { "_id": 1 }));
+        let spec = FindSpec::new(c, by_id, skip, Some(u64::from(n)));
         let failed = |e: mongodb::error::Error| read_error(&e, c.max_time);
         let coll = db.collection::<RawDocumentBuf>(collection_name(obj)?);
-        let mut find = coll
-            .find(c.filter.clone())
-            .skip(skip)
-            .limit(i64::from(n))
-            // One more than the limit: the server sees the end in the first batch and
-            // closes the cursor itself.
-            .batch_size(n.saturating_add(1))
-            .max_time(c.max_time);
-        if let Some(sort) = sort {
-            find = find.sort(sort);
-        }
-        if let Some(projection) = &c.projection {
-            find = find.projection(projection.clone());
-        }
-        if let Some(collation) = &c.collation {
-            find = find.collation(collation.clone());
-        }
-        if let Some(hint) = &c.hint {
-            find = find.hint(hint.clone());
-        }
+        // One more than the limit per batch: the server sees the end in the first batch and
+        // closes the cursor itself.
+        let find = coll
+            .find(spec.filter.clone())
+            .with_options(spec.find_options(n.saturating_add(1)));
         let mut cursor = find.await.map_err(failed)?;
         let mut raws: Vec<RawDocumentBuf> = Vec::new();
         let mut bytes = 0_u64;
@@ -819,6 +856,31 @@ impl DocumentSession for MongoSession {
     /// See `info`: `dbStats`.
     async fn database_stats(&self, db: &str) -> AppResult<Option<DbStats>> {
         self.read_database_stats(db).await
+    }
+
+    /// See `explain`: the `explain` of the page's `find`.
+    async fn explain(
+        &self,
+        obj: &ObjectRef,
+        q: &DocumentQuery,
+        offset: u64,
+        limit: u32,
+    ) -> AppResult<ExplainResult> {
+        self.read_explain(obj, q, offset, limit).await
+    }
+
+    /// See `export`: one `find` read through its cursor.
+    async fn export(
+        &self,
+        obj: &ObjectRef,
+        q: &DocumentQuery,
+        scope: ExportScope,
+        format: &DocExportFormat,
+        out: ChunkSender,
+        written: Arc<AtomicU64>,
+    ) -> AppResult<ExportSummary> {
+        self.export_documents(obj, q, scope, format, out, written)
+            .await
     }
 
     fn reads_canceller(&self, obj: &ObjectRef) -> Arc<dyn Canceller> {

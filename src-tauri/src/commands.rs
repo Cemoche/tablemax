@@ -16,6 +16,7 @@ use crate::driver::dml::{ApplyOutcome, RowChange, RowKey};
 use crate::driver::graph::SchemaGraph;
 use crate::driver::meta::TableInfo;
 use crate::driver::mongo::bson_value::DocFormat;
+use crate::driver::mongo::explain::ExplainResult;
 use crate::driver::mongo::info::{CollectionInfo, DbStats};
 use crate::driver::mongo::query::{DocumentPage, DocumentQuery};
 use crate::driver::processes::{KillAction, KillOutcome, KillStatement, KillTarget, ProcessList};
@@ -30,6 +31,7 @@ use crate::saved_queries::SavedQuery;
 use crate::settings::{self, Settings};
 use crate::store::ConnectionConfig;
 use crate::traffic::Throughput;
+use crate::transfer::documents::{self, DocExportRequest};
 use crate::transfer::export::{self, ExportRequest};
 use crate::transfer::{EventSink, TransferEvent, TransferStart, dialog};
 use crate::value::CellValue;
@@ -458,6 +460,51 @@ pub async fn database_stats(
     database: String,
 ) -> AppResult<Option<DbStats>> {
     state.database_stats(&workspace_id, &database).await
+}
+
+/// How the server runs the page `documents_page(object, query, offset, limit)` reads: the
+/// `explain` (executionStats) of that same `find`, summarised (index used or full scan,
+/// in-memory sort, documents examined and returned) with its plan and its reply. Reads
+/// only; stopped by `documents_cancel` of `object`.
+#[tauri::command]
+pub async fn documents_explain(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    object: ObjectRef,
+    query: DocumentQuery,
+    offset: u64,
+    limit: u32,
+) -> AppResult<ExplainResult> {
+    state
+        .documents_explain(&workspace_id, &object, &query, offset, limit)
+        .await
+}
+
+/// Exports the documents of a query (all, or the page shown) as JSON or CSV to a file
+/// chosen in the native save dialog, which this command opens (no path ever comes from the
+/// webview). Refused before the dialog when the export would refuse it
+/// (`transfer::documents::check`); `None` when the dialog is cancelled. Otherwise the job
+/// has started: its events arrive on `on_event`, and `transfer_cancel(jobId)` stops it.
+#[tauri::command]
+pub async fn documents_export(
+    app: AppHandle,
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    request: DocExportRequest,
+    on_event: Channel<TransferEvent>,
+) -> AppResult<Option<TransferStart>> {
+    documents::check(&state, &workspace_id, &request).await?;
+    let (stem, kind) = documents::suggested(&request);
+    let Some(target) = dialog::pick_save(&app, &stem, kind).await? else {
+        return Ok(None);
+    };
+    let sink: EventSink = Arc::new(move |event| {
+        // A closed webview just drops the event; the job still ends and cleans up.
+        let _ = on_event.send(event);
+    });
+    documents::start_export(&state, &workspace_id, request, target, sink)
+        .await
+        .map(Some)
 }
 
 /// Cancels the document reads in flight on `object` (they reject with `cancelled`); a
