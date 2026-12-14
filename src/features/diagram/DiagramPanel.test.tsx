@@ -53,7 +53,8 @@ function sceneOf(g: SchemaGraph) {
 function setup(g: SchemaGraph, over: Partial<DiagramPanelProps> = {}) {
   const scene = sceneOf(g);
   const props: DiagramPanelProps = {
-    scene,
+    model: scene.model,
+    graph: g,
     ids: matchesOf(scene.model, "").ids,
     selected: null,
     notes: g.notes,
@@ -98,8 +99,10 @@ test("lists_every_table_virtualized_with_setsize", () => {
   expect(options[0]).toHaveTextContent("t0000");
   // Scrolled to the end: the last rows are there, with their place in the set.
   fireEvent.scroll(list(), { target: { scrollTop: 1000 * ROW_PX - 600 } });
-  const opts = within(list()).getAllByRole("option");
-  const last = opts[opts.length - 1];
+  // The last of the set (the active first row stays mounted too, out of view).
+  const last = within(list())
+    .getAllByRole("option")
+    .reduce((a, b) => (Number(b.getAttribute("aria-posinset")) > Number(a.getAttribute("aria-posinset")) ? b : a));
   expect(last).toHaveTextContent("t0999");
   expect(last).toHaveAttribute("aria-posinset", "1000");
 });
@@ -140,7 +143,8 @@ test("find_filters_the_list_and_enter_centers_the_first", async () => {
           onEnter={() => ids[0] !== undefined && onPick(ids[0])}
         />
         <DiagramPanel
-          scene={scene}
+          model={scene.model}
+          graph={g}
           ids={ids}
           selected={null}
           notes={[]}
@@ -210,9 +214,9 @@ test("relation_button_selects_and_centers_the_other_table", async () => {
 test("open_data_and_structure", async () => {
   const { props } = setup(graphOf(["orders", "users"], [["fk_user", "orders", "users"]]), { selected: "orders" });
   const user = userEvent.setup();
-  await user.click(screen.getByRole("button", { name: P.openData }));
+  await user.click(screen.getByRole("button", { name: `${P.openData}${P.of("orders")}` }));
   expect(props.onOpenData).toHaveBeenLastCalledWith("orders");
-  await user.click(screen.getByRole("button", { name: P.openStructure }));
+  await user.click(screen.getByRole("button", { name: `${P.openStructure}${P.of("orders")}` }));
   expect(props.onOpenStructure).toHaveBeenLastCalledWith("orders");
   await user.click(screen.getByRole("button", { name: P.showNeighbours }));
   expect(props.onNeighbours).toHaveBeenLastCalledWith("orders");
@@ -221,7 +225,7 @@ test("open_data_and_structure", async () => {
 test("a_missing_table_opens_nothing", async () => {
   const { props } = setup(graphOf(["orders"], [["fk_gone", "orders", "gone"]]), { selected: `missing:${JSON.stringify("gone")}` });
   const user = userEvent.setup();
-  const open = screen.getByRole("button", { name: P.openData });
+  const open = screen.getByRole("button", { name: new RegExp(`^${P.openData}`) });
   expect(open).toHaveAttribute("aria-disabled", "true");
   await user.click(open);
   expect(props.onOpenData).not.toHaveBeenCalled();
@@ -252,4 +256,47 @@ test("the_panel_resizes_from_its_left_edge", () => {
   fireEvent.keyDown(edge, { key: "ArrowLeft" });
   fireEvent.keyUp(edge, { key: "ArrowLeft" });
   expect(useDiagramViews.getState().panel.width).toBe(290);
+});
+
+test("the_active_row_is_always_rendered_and_follows_its_table", () => {
+  const names = Array.from({ length: 500 }, (_, i) => `t${String(i).padStart(3, "0")}`);
+  const { scene, rerender } = setup(graphOf(names));
+  const box = list();
+  box.focus();
+  // The first row is active; the list scrolled far away keeps it mounted.
+  fireEvent.scroll(box, { target: { scrollTop: 400 * ROW_PX } });
+  const active = () => document.getElementById(box.getAttribute("aria-activedescendant") ?? "");
+  expect(active()).not.toBeNull();
+  expect(active()).toHaveTextContent("t000");
+  // Another filter: the active table is the same table where it now is, or the first row.
+  fireEvent.keyDown(box, { key: "Home" });
+  for (let i = 0; i < 5; i++) fireEvent.keyDown(box, { key: "ArrowDown" });
+  expect(active()).toHaveTextContent("t005");
+  rerender({ ids: ["t004", "t005", "t006"] });
+  expect(active()).toHaveTextContent("t005");
+  expect(active()).toHaveAttribute("aria-posinset", "2");
+  rerender({ ids: ["t100", "t200"] });
+  expect(active()).toHaveTextContent("t100");
+  void scene;
+});
+
+test("details_take_every_column_from_the_graph", () => {
+  const cols = Array.from({ length: 60 }, (_, i) => `c${i}`);
+  const g: SchemaGraph = {
+    schema: "public",
+    tables: [
+      {
+        name: "wide",
+        columns: cols.map((name) => ({ name, typeName: "text", nullable: true })),
+        primaryKey: ["c0"],
+        uniqueKeys: [],
+      },
+    ],
+    links: [],
+    notes: [],
+  };
+  setup(g, { selected: "wide", graph: g });
+  const table = screen.getByRole("table", { name: P.columns });
+  expect(within(table).getAllByRole("row")).toHaveLength(61);
+  expect(screen.queryByText(P.moreColumns(20))).toBeNull();
 });

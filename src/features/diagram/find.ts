@@ -4,7 +4,8 @@
 // the links are indexed once per model; a neighbours view is built once per focus and depth.
 
 import { searchNodes, subModel } from "./model";
-import type { DiagramEdge, DiagramModel } from "./types";
+import type { GraphTable, SchemaGraph } from "../../lib/types";
+import type { DiagramEdge, DiagramModel, DiagramNode } from "./types";
 
 export interface Matches {
   /** Ids in the find order (every node for an empty query). */
@@ -94,4 +95,47 @@ export function neighbourModel(model: DiagramModel, focus: string, depth: 1 | 2)
   if (kept.size >= MAX_KEPT) kept.delete(kept.keys().next().value as string);
   kept.set(key, sub);
   return sub;
+}
+
+const nodeMaps = new WeakMap<DiagramModel, Map<string, DiagramNode>>();
+
+/** The model's nodes by id (made once per model). */
+export function nodesById(model: DiagramModel): Map<string, DiagramNode> {
+  let map = nodeMaps.get(model);
+  if (!map) {
+    map = new Map(model.nodes.map((n) => [n.id, n]));
+    nodeMaps.set(model, map);
+  }
+  return map;
+}
+
+export interface TableColumns {
+  table: GraphTable;
+  /** Columns of the primary key, and of a foreign key. */
+  pk: ReadonlySet<string>;
+  fk: ReadonlySet<string>;
+}
+
+const graphTables = new WeakMap<SchemaGraph, Map<string, TableColumns>>();
+
+/**
+ * A table of the read as the graph has it: every column (not only those a box draws: no cap,
+ * whatever "Keys only" says), with its key columns. Undefined for a table the read does not have.
+ */
+export function tableColumns(graph: SchemaGraph, name: string): TableColumns | undefined {
+  let map = graphTables.get(graph);
+  if (!map) {
+    map = new Map();
+    const fks = new Map<string, Set<string>>();
+    for (const l of graph.links) {
+      let set = fks.get(l.table);
+      if (!set) fks.set(l.table, (set = new Set()));
+      for (const c of l.columns) set.add(c);
+    }
+    for (const t of graph.tables) {
+      if (!map.has(t.name)) map.set(t.name, { table: t, pk: new Set(t.primaryKey), fk: fks.get(t.name) ?? new Set() });
+    }
+    graphTables.set(graph, map);
+  }
+  return map.get(name);
 }

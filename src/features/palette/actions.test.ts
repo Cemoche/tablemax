@@ -3,6 +3,7 @@ import { isKeymapActionId } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
 import type { Capabilities } from "../../lib/types";
+import { useCatalog } from "../../stores/catalog";
 import { useChrome } from "../../stores/chrome";
 import { useDiagramViews } from "../../stores/diagramViews";
 import { useFlags } from "../../stores/flags";
@@ -647,6 +648,20 @@ test("show_table_in_diagram_on_a_table_tab", () => {
   expect(offered(ws({ capabilities: DIAGRAMS }))).toBe(false);
   expect(offered(withTable({ status: "disconnected" }))).toBe(false);
   expect(isKeymapActionId("diagram.showTable")).toBe(false);
+  // Not on a view's tab (the catalog says what it is): diagrams have tables only.
+  useCatalog.setState({
+    catalogs: {
+      w1: { audit: { catalog: { schema: "audit", tables: [{ name: "orders", kind: "view", columns: [] }] }, loadedAt: 1 } },
+    },
+  });
+  expect(offered(withTable())).toBe(false);
+  useCatalog.setState({
+    catalogs: {
+      w1: { audit: { catalog: { schema: "audit", tables: [{ name: "orders", kind: "table", columns: [] }] }, loadedAt: 1 } },
+    },
+  });
+  expect(offered(withTable())).toBe(true);
+  useCatalog.setState({ catalogs: {} });
 
   // It opens the diagram of the table's own schema, on that table and its neighbours.
   useDiagramViews.setState({ views: new Map() });

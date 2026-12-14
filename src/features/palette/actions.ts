@@ -310,7 +310,16 @@ export const ACTIONS: Action[] = [
   {
     id: "diagram.showTable",
     title: t.showTableInDiagram,
-    when: (c) => tableTab(c) !== null && c.workspace !== null && capabilitiesOf(c.workspace).diagrams,
+    when: (c) => {
+      const tab = tableTab(c);
+      if (!tab || !c.workspace || !capabilitiesOf(c.workspace).diagrams) return false;
+      // Diagrams have tables only: not on a view's tab (when the catalog says what it is; a
+      // table the diagram does not have is said there anyway).
+      const schema = tab.object.schema ?? c.workspace.currentSchema;
+      const known = useCatalog.getState().catalogs[c.workspace.id]?.[schema ?? ""]?.catalog.tables;
+      const kind = known?.find((t) => t.name === tab.object.name)?.kind;
+      return kind === undefined || kind === "table";
+    },
     run: (c) => {
       const tab = tableTab(c);
       const schema = tab?.object.schema ?? c.workspace?.currentSchema ?? null;

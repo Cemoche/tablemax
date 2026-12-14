@@ -2058,7 +2058,8 @@ export const strings = {
       /** Said in the status line while the neighbours view is shown. */
       neighboursOf: (table: string) => `Neighbours of ${table}`,
       notSaved: "Positions in this view are not saved",
-      allTables: "All Tables",
+      /** The neighbours of a table the diagram does not have (dropped since, a view): every table is shown. */
+      notInDiagram: (table: string) => `${table} is not in this diagram; showing all tables`,
       allTablesHint: "Show every table of the schema again",
       /** The button that shows or hides the panel, and the panel itself. */
       toggle: "Tables Panel",
@@ -2090,6 +2091,8 @@ export const strings = {
       openData: "Open Data",
       openStructure: "Open Structure",
       showNeighbours: "Show Neighbours",
+      /** After Open Data / Open Structure in their names, for a screen reader: the table. */
+      of: (table: string) => `: ${table}`,
       notes: "Notes",
     },
     // Task 12

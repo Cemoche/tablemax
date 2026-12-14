@@ -3,14 +3,13 @@ import { type KeyboardEvent, useId, useLayoutEffect, useMemo, useRef, useState }
 import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
 import { tip, tipIfCut } from "../../lib/tooltip";
-import type { GraphNote } from "../../lib/types";
+import type { GraphNote, SchemaGraph } from "../../lib/types";
 import { DIAGRAM_PANEL_MAX, DIAGRAM_PANEL_MIN, useDiagramViews } from "../../stores/diagramViews";
 import { ResizeEdge } from "../chrome/ResizeEdge";
 import { TOOLBAR_BUTTON } from "./DiagramToolbar";
 import { safeLabel } from "./draw";
-import { relationsOf } from "./find";
-import type { Scene } from "./scene";
-import type { DiagramEdge, DiagramNode } from "./types";
+import { nodesById, relationsOf, tableColumns } from "./find";
+import type { DiagramEdge, DiagramModel, DiagramNode } from "./types";
 
 const P = strings.diagram.panel;
 
@@ -28,8 +27,13 @@ export function nodeLabel(n: DiagramNode): string {
 }
 
 export interface DiagramPanelProps {
-  /** The scene shown: its model's tables are listed, its `byId` gives a table by id. */
-  scene: Scene;
+  /**
+   * The model of every table (not only those the neighbours view draws): the list, the
+   * relationships and the details are complete in every view.
+   */
+  model: DiagramModel;
+  /** The read: the details list every column from it (not the boxes' capped or keys-only rows). */
+  graph: SchemaGraph | null;
   /** The ids the list shows, in order (the find field's matches, or every table). */
   ids: readonly string[];
   selected: string | null;
@@ -50,9 +54,9 @@ export interface DiagramPanelProps {
  * the notes of the read. Its width is the user's (the left edge), kept on the machine.
  */
 export function DiagramPanel(props: DiagramPanelProps) {
-  const { scene, selected } = props;
+  const { model, selected } = props;
   const width = useDiagramViews((s) => s.panel.width);
-  const node = selected !== null ? scene.byId.get(selected)?.node : undefined;
+  const node = selected !== null ? nodesById(model).get(selected) : undefined;
   return (
     <aside
       aria-label={P.label}
@@ -89,12 +93,13 @@ export function DiagramPanel(props: DiagramPanelProps) {
   );
 }
 
-function TableList({ scene, ids, selected, onPick }: DiagramPanelProps) {
+function TableList({ model, ids, selected, onPick }: DiagramPanelProps) {
   const box = useRef<HTMLDivElement>(null);
   const base = useId();
   const [scrollTop, setScrollTop] = useState(0);
   const [height, setHeight] = useState(FALLBACK_PX);
-  const [active, setActive] = useState(0);
+  /** The active row's table: by id, so a new filter keeps it where it now is. */
+  const [activeId, setActiveId] = useState<string | null>(null);
   useLayoutEffect(() => {
     const el = box.current;
     if (!el) return;
@@ -108,13 +113,13 @@ function TableList({ scene, ids, selected, onPick }: DiagramPanelProps) {
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
-  // The active row follows the selection when the selection is in the list.
-  const selectedAt = useMemo(() => (selected === null ? -1 : ids.indexOf(selected)), [ids, selected]);
+  // The active row follows the selection; a table the list no longer has gives the first row.
   useLayoutEffect(() => {
-    if (selectedAt >= 0) setActive(selectedAt);
-  }, [selectedAt]);
+    if (selected !== null) setActiveId(selected);
+  }, [selected]);
   const count = ids.length;
-  const at = Math.min(active, Math.max(0, count - 1));
+  const activeAt = useMemo(() => (activeId === null ? -1 : ids.indexOf(activeId)), [ids, activeId]);
+  const at = activeAt >= 0 ? activeAt : 0;
 
   const first = Math.max(0, Math.floor(scrollTop / ROW_PX) - OVERSCAN);
   const last = Math.min(count, Math.ceil((scrollTop + height) / ROW_PX) + OVERSCAN);
@@ -122,7 +127,7 @@ function TableList({ scene, ids, selected, onPick }: DiagramPanelProps) {
 
   const moveTo = (i: number) => {
     const next = Math.max(0, Math.min(count - 1, i));
-    setActive(next);
+    setActiveId(ids[next]);
     const el = box.current;
     if (!el) return;
     // Keep the active row in view.
@@ -157,10 +162,15 @@ function TableList({ scene, ids, selected, onPick }: DiagramPanelProps) {
     }
   };
 
+  const byId = nodesById(model);
   const rows = [];
-  for (let i = first; i < last; i++) {
+  // The rows in view, and the active row wherever it is (its id is the listbox's active descendant).
+  const shown = [];
+  for (let i = first; i < last; i++) shown.push(i);
+  if (count > 0 && (at < first || at >= last)) shown.push(at);
+  for (const i of shown) {
     const id = ids[i];
-    const n = scene.byId.get(id)?.node;
+    const n = byId.get(id);
     if (!n) continue;
     const label = nodeLabel(n);
     const kind = n.kind === "external" ? P.external : n.kind === "missing" ? P.missing : null;
@@ -173,7 +183,7 @@ function TableList({ scene, ids, selected, onPick }: DiagramPanelProps) {
         aria-setsize={count}
         aria-posinset={i + 1}
         onClick={() => {
-          setActive(i);
+          setActiveId(id);
           onPick(id);
         }}
         style={{ top: i * ROW_PX, height: ROW_PX }}
@@ -216,15 +226,36 @@ const keyOf = (r: { pk: boolean; fk: boolean }) => [r.pk ? P.pk : "", r.fk ? P.f
 const smallButton =
   "rounded-sm px-1 text-left text-accent-text hover:underline outline-none focus-visible:focus-ring break-words";
 
-function Details({ scene, node, onPick, onOpenData, onOpenStructure, onNeighbours }: DiagramPanelProps & { node: DiagramNode }) {
+function Details({
+  model,
+  graph,
+  node,
+  onPick,
+  onOpenData,
+  onOpenStructure,
+  onNeighbours,
+}: DiagramPanelProps & { node: DiagramNode }) {
   const label = nodeLabel(node);
-  const relations = relationsOf(scene.model, node.id);
+  const relations = relationsOf(model, node.id);
+  const byId = nodesById(model);
+  // Every column of a table of the schema, from the read; the box's rows otherwise.
+  const full = node.kind === "table" && graph ? tableColumns(graph, node.name) : undefined;
+  const rows = full
+    ? full.table.columns.map((c) => ({
+        name: c.name,
+        type: c.typeName,
+        pk: full.pk.has(c.name),
+        fk: full.fk.has(c.name),
+        nullable: c.nullable,
+      }))
+    : node.rows;
+  const more = full ? 0 : node.moreRows;
   const relation = (e: DiagramEdge, other: string) => {
-    const n = scene.byId.get(other)?.node;
+    const n = byId.get(other);
     const text = P.relation(n ? nodeLabel(n) : safeLabel(other), safeLabel(e.name), e.columns.map((c) => safeLabel(c)).join(", "));
     return (
       <li key={`${e.id}:${other}`}>
-        <button type="button" className={smallButton} onClick={() => onPick(other)}>
+        <button type="button" data-focus-key="panel-relation" className={smallButton} onClick={() => onPick(other)}>
           {text}
         </button>
       </li>
@@ -237,17 +268,35 @@ function Details({ scene, node, onPick, onOpenData, onOpenStructure, onNeighbour
         {label}
       </h3>
       <div className="flex flex-wrap gap-1">
-        <button type="button" className={TOOLBAR_BUTTON} {...softDisabled(!openable, () => onOpenData(node.id))}>
+        <button
+          type="button"
+          data-focus-key="panel-openData"
+          className={TOOLBAR_BUTTON}
+          {...softDisabled(!openable, () => onOpenData(node.id))}
+        >
           {P.openData}
+          {/* A text node: a name never becomes markup. */}
+          <span className="sr-only">{P.of(label)}</span>
         </button>
-        <button type="button" className={TOOLBAR_BUTTON} {...softDisabled(!openable, () => onOpenStructure(node.id))}>
+        <button
+          type="button"
+          data-focus-key="panel-openStructure"
+          className={TOOLBAR_BUTTON}
+          {...softDisabled(!openable, () => onOpenStructure(node.id))}
+        >
           {P.openStructure}
+          <span className="sr-only">{P.of(label)}</span>
         </button>
-        <button type="button" className={TOOLBAR_BUTTON} onClick={() => onNeighbours(node.id)}>
+        <button
+          type="button"
+          data-focus-key="panel-neighbours"
+          className={TOOLBAR_BUTTON}
+          onClick={() => onNeighbours(node.id)}
+        >
           {P.showNeighbours}
         </button>
       </div>
-      {node.rows.length > 0 && (
+      {rows.length > 0 && (
         <table aria-label={P.columns} className="w-full table-fixed border-collapse">
           <thead>
             <tr className="text-left text-text-2">
@@ -266,7 +315,7 @@ function Details({ scene, node, onPick, onOpenData, onOpenStructure, onNeighbour
             </tr>
           </thead>
           <tbody>
-            {node.rows.map((r, i) => (
+            {rows.map((r, i) => (
               <tr key={i}>
                 <td className="truncate" {...tipIfCut(r.name)}>
                   {safeLabel(r.name)}
@@ -281,7 +330,7 @@ function Details({ scene, node, onPick, onOpenData, onOpenStructure, onNeighbour
           </tbody>
         </table>
       )}
-      {node.moreRows > 0 && <p className="text-text-2">{P.moreColumns(node.moreRows)}</p>}
+      {more > 0 && <p className="text-text-2">{P.moreColumns(more)}</p>}
       <h4 className="font-semibold">{P.references}</h4>
       {relations.references.length > 0 ? (
         <ul aria-label={P.references}>{relations.references.map((e) => relation(e, e.to))}</ul>

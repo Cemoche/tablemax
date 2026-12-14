@@ -12,7 +12,7 @@ import { focusActiveTab } from "../workspace/focusActiveTab";
 import { usePaneFocused } from "../workspace/paneContext";
 import { DiagramCanvas, type DiagramCanvasHandle } from "./DiagramCanvas";
 import { DiagramPanel, nodeLabel, PanelToggle } from "./DiagramPanel";
-import { matchesOf, neighbourModel } from "./find";
+import { matchesOf, neighbourModel, nodesById, relationsOf } from "./find";
 import { FindField, NeighboursControls } from "./FindField";
 import { useDiagramTheme } from "./diagramTheme";
 import { DiagramToolbar } from "./DiagramToolbar";
@@ -189,8 +189,9 @@ function SchemaDiagram({
   /** The table being dragged and where it is (no React update while it moves). */
   const moving = useRef<{ id: string; p: Point } | null>(null);
 
-  // The find field's matches: memoised on the model (a keystroke builds no model or scene).
-  const matches = useMemo(() => (model ? matchesOf(model, query) : null), [model, query]);
+  // The find field's matches, among every table (the neighbours view's too): memoised on the
+  // model, so a keystroke builds no model or scene.
+  const matches = useMemo(() => (fullModel ? matchesOf(fullModel, query) : null), [fullModel, query]);
   const state: DrawState = useMemo(
     () => ({ ...IDLE_STATE, selected, matches: matches?.set ?? IDLE_STATE.matches }),
     [selected, matches],
@@ -252,14 +253,19 @@ function SchemaDiagram({
     patchView(tabId, { layout: { ...layoutEntry, notice: null } });
   }, [layoutEntry, patchView, tabId]);
   const onResetLayout = useCallback(() => {
+    if (slot === "neighbours") {
+      // Only the neighbours view is arranged again: every table's saved layout is not touched.
+      patchView(tabId, { neighbourLayout: null, neighbourViewport: null });
+      return;
+    }
     useDiagramLayouts.getState().reset(layoutKey);
     setNotice("");
     // No layout kept: the tab lays out in full and fits the view (the neighbours view too).
     patchView(tabId, { layout: null, viewport: null, neighbourLayout: null, neighbourViewport: null });
-  }, [layoutKey, patchView, tabId]);
+  }, [layoutKey, patchView, tabId, slot]);
   const onOpen = useCallback(
     (id: string) => {
-      const node = scene?.byId.get(id)?.node;
+      const node = fullModel ? nodesById(fullModel).get(id) : undefined;
       if (!openable(node)) return;
       // Pinned, in the focused pane: the one that holds the diagram (the canvas or the
       // toolbar had the focus, so PaneView focused it).
@@ -270,14 +276,30 @@ function SchemaDiagram({
         if (!el || el === document.body) focusActiveTab();
       }, 0);
     },
-    [scene, openTableTab, workspaceId],
+    [fullModel, openTableTab, workspaceId],
   );
 
   /** Selects a table and brings it to the middle of the view (the find field, the panel). */
-  const onPick = useCallback((id: string) => useDiagramViews.getState().focusTable(tabId, id, false), [tabId]);
+  const onPick = useCallback(
+    (id: string) => {
+      // A table outside the neighbours view (the find field, a link of the panel): back to
+      // every table, on it.
+      if (neighbours && !nodesById(neighbours).has(id)) patchView(tabId, { mode: "all", selected: id, center: id });
+      else useDiagramViews.getState().focusTable(tabId, id, false);
+    },
+    [neighbours, patchView, tabId],
+  );
+  // The neighbours of a table the diagram does not have (dropped by a refresh, "Show in
+  // Diagram" on a view): every table, the toggle off (one source of truth: the stored mode),
+  // and a word about it.
+  useEffect(() => {
+    if (!fullModel || mode !== "neighbours" || neighbours !== null) return;
+    patchView(tabId, { mode: "all", focus: null });
+    if (focus !== null) setNotice(P.notInDiagram(safeLabel(focus)));
+  }, [fullModel, mode, neighbours, focus, patchView, tabId]);
   const onOpenStructure = useCallback(
     (id: string) => {
-      const node = scene?.byId.get(id)?.node;
+      const node = fullModel ? nodesById(fullModel).get(id) : undefined;
       if (!openable(node)) return;
       // As the sidebar's "Open structure": the table's tab, on its Structure view.
       openTableTab(workspaceId, { schema: node.schema, name: node.name });
@@ -285,7 +307,7 @@ function SchemaDiagram({
       const opened = ws?.tabs.find((t) => t.id === ws.activeTabId);
       if (opened?.kind === "table") useChrome.getState().setTableView(opened.id, "structure");
     },
-    [scene, openTableTab, workspaceId],
+    [fullModel, openTableTab, workspaceId],
   );
   const onNeighbours = useCallback((id: string) => useDiagramViews.getState().focusTable(tabId, id, true), [tabId]);
   const onToggleNeighbours = useCallback(() => {
@@ -296,6 +318,18 @@ function SchemaDiagram({
 
   // A table to centre (Show in Diagram, the find field, the panel): once the canvas shows it.
   const shownNow = phase === "ready";
+  // The links' index (the panel's relationships, the neighbours view) is made while idle once
+  // the diagram is shown, not on the first click.
+  useEffect(() => {
+    if (!shownNow || !fullModel) return;
+    const warm = () => void relationsOf(fullModel, "");
+    if (typeof window.requestIdleCallback === "function") {
+      const handle = window.requestIdleCallback(warm);
+      return () => window.cancelIdleCallback(handle);
+    }
+    const timer = setTimeout(warm, 0);
+    return () => clearTimeout(timer);
+  }, [shownNow, fullModel]);
   useEffect(() => {
     if (center === null || !shownNow) return;
     canvas.current?.centerOn(center, { animate: true });
@@ -433,7 +467,7 @@ function SchemaDiagram({
                 <NeighboursControls
                   on={slot === "neighbours"}
                   depth={depth}
-                  canShow={selected !== null && scene?.byId.has(selected) === true}
+                  canShow={selected !== null && fullModel !== null && nodesById(fullModel).has(selected)}
                   onToggle={onToggleNeighbours}
                   onDepth={(d) => patchView(tabId, { depth: d })}
                 />
@@ -477,7 +511,8 @@ function SchemaDiagram({
          </div>
           {panelShown && (
             <DiagramPanel
-              scene={scene}
+              model={fullModel ?? scene.model}
+              graph={graph}
               ids={matches?.ids ?? []}
               selected={selected}
               notes={graph?.notes ?? []}
