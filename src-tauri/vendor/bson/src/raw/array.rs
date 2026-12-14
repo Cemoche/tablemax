@@ -235,12 +235,8 @@ impl TryFrom<&RawArray> for Vec<Bson> {
     type Error = Error;
 
     fn try_from(arr: &RawArray) -> Result<Vec<Bson>> {
-        arr.into_iter()
-            .map(|result| {
-                let rawbson = result?;
-                Bson::try_from(rawbson)
-            })
-            .collect()
+        // TableMax (#619): bounded nesting, see `crate::nesting`.
+        crate::nesting::array(arr, 0)
     }
 }
 

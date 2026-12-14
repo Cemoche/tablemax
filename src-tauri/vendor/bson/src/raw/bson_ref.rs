@@ -368,7 +368,8 @@ impl<'a> TryFrom<RawBsonRef<'a>> for Bson {
     type Error = Error;
 
     fn try_from(rawbson: RawBsonRef<'a>) -> Result<Bson> {
-        rawbson.to_raw_bson().try_into()
+        // TableMax (#619): bounded nesting, and no copy of each level, see `crate::nesting`.
+        crate::nesting::value(rawbson, 0)
     }
 }
 

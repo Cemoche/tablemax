@@ -47,6 +47,9 @@ pub(crate) struct Deserializer<'de> {
 struct DeserializerOptions {
     utf8_lossy: bool,
     human_readable: bool,
+    /// TableMax (#619): documents and arrays entered so far, at most
+    /// `crate::nesting::MAX_NESTING` (see `DocumentAccess::new`).
+    depth: usize,
 }
 
 impl<'de> Deserializer<'de> {
@@ -56,6 +59,7 @@ impl<'de> Deserializer<'de> {
             options: DeserializerOptions {
                 utf8_lossy,
                 human_readable: false,
+                depth: 0,
             },
         })
     }
@@ -66,6 +70,10 @@ impl<'de> Deserializer<'de> {
 
     /// Deserialize the element, using the type of the element along with the
     /// provided hint to determine how to visit the data.
+    ///
+    /// TableMax (#619): only documents, arrays and scopes recurse; every other value is
+    /// visited by a helper that is never inlined, so that each level of a nested value costs
+    /// as little stack as possible (the same split as upstream's RUST-2472).
     fn deserialize_hint<V>(&self, visitor: V, hint: DeserializerHint) -> Result<V::Value>
     where
         V: serde::de::Visitor<'de>,
@@ -73,41 +81,14 @@ impl<'de> Deserializer<'de> {
         if self.options.utf8_lossy {
             if let Some(lossy) = self.element.value_utf8_lossy()? {
                 return match lossy {
-                    Utf8LossyBson::String(s) => visitor.visit_string(s),
-                    Utf8LossyBson::RegularExpression(re) => {
-                        visitor.visit_map(RegexAccess::new(BsonCow::Owned(re)))
+                    Utf8LossyBson::JavaScriptCodeWithScope(jsc) => {
+                        self.deserialize_code_with_scope(visitor, BsonCow::Owned(jsc), hint)
                     }
-                    Utf8LossyBson::JavaScriptCode(code) => visitor.visit_map(MapDeserializer::new(
-                        doc! { "$code": code },
-                        #[allow(deprecated)]
-                        crate::DeserializerOptions::builder()
-                            .human_readable(false)
-                            .build(),
-                    )),
-                    Utf8LossyBson::JavaScriptCodeWithScope(jsc) => visitor.visit_map(
-                        CodeWithScopeAccess::new(BsonCow::Owned(jsc), hint, self.options.clone()),
-                    ),
-                    Utf8LossyBson::DbPointer(dbp) => {
-                        visitor.visit_map(DbPointerAccess::new(BsonCow::Owned(dbp), hint))
-                    }
-                    Utf8LossyBson::Symbol(s) => visitor.visit_map(MapDeserializer::new(
-                        doc! { "$symbol": s },
-                        #[allow(deprecated)]
-                        crate::DeserializerOptions::builder()
-                            .human_readable(false)
-                            .build(),
-                    )),
+                    leaf => self.deserialize_utf8_lossy_leaf(visitor, leaf, hint),
                 };
             }
         }
         match self.value()? {
-            RawBsonRef::Int32(i) => visitor.visit_i32(i),
-            RawBsonRef::Int64(i) => visitor.visit_i64(i),
-            RawBsonRef::Double(d) => visitor.visit_f64(d),
-            RawBsonRef::String(s) => visitor.visit_borrowed_str(s),
-            RawBsonRef::Boolean(b) => visitor.visit_bool(b),
-            RawBsonRef::Null => visitor.visit_unit(),
-            RawBsonRef::ObjectId(oid) => visitor.visit_map(ObjectIdAccess::new(oid, hint)),
             RawBsonRef::Document(doc) => match hint {
                 DeserializerHint::RawBson => visitor.visit_map(RawDocumentAccess::new(doc)),
                 _ => visitor.visit_map(DocumentAccess::new(doc, self.options.clone())?),
@@ -118,6 +99,37 @@ impl<'de> Deserializer<'de> {
                 }
                 _ => visitor.visit_seq(DocumentAccess::new(arr.as_doc(), self.options.clone())?),
             },
+            RawBsonRef::JavaScriptCodeWithScope(jsc) => {
+                self.deserialize_code_with_scope(visitor, BsonCow::Borrowed(jsc), hint)
+            }
+            leaf => self.deserialize_leaf(visitor, leaf, hint),
+        }
+    }
+
+    /// A value that does not recurse into another document.
+    #[inline(never)]
+    fn deserialize_leaf<V>(
+        &self,
+        visitor: V,
+        value: RawBsonRef<'de>,
+        hint: DeserializerHint,
+    ) -> Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        match value {
+            RawBsonRef::Document(_)
+            | RawBsonRef::Array(_)
+            | RawBsonRef::JavaScriptCodeWithScope(_) => Err(Error::deserialization(
+                "internal error: recursive value passed to leaf handler",
+            )),
+            RawBsonRef::Int32(i) => visitor.visit_i32(i),
+            RawBsonRef::Int64(i) => visitor.visit_i64(i),
+            RawBsonRef::Double(d) => visitor.visit_f64(d),
+            RawBsonRef::String(s) => visitor.visit_borrowed_str(s),
+            RawBsonRef::Boolean(b) => visitor.visit_bool(b),
+            RawBsonRef::Null => visitor.visit_unit(),
+            RawBsonRef::ObjectId(oid) => visitor.visit_map(ObjectIdAccess::new(oid, hint)),
             RawBsonRef::Binary(bin) => {
                 if let DeserializerHint::BinarySubtype(expected_subtype) = hint {
                     if bin.subtype != expected_subtype {
@@ -156,9 +168,6 @@ impl<'de> Deserializer<'de> {
             RawBsonRef::JavaScriptCode(s) => {
                 visitor.visit_map(RawBsonAccess::new("$code", BsonContent::Str(s)))
             }
-            RawBsonRef::JavaScriptCodeWithScope(jsc) => visitor.visit_map(
-                CodeWithScopeAccess::new(BsonCow::Borrowed(jsc), hint, self.options.clone()),
-            ),
             RawBsonRef::Symbol(s) => {
                 visitor.visit_map(RawBsonAccess::new("$symbol", BsonContent::Str(s)))
             }
@@ -176,6 +185,60 @@ impl<'de> Deserializer<'de> {
                 visitor.visit_map(RawBsonAccess::new("$minKey", BsonContent::Int32(1)))
             }
         }
+    }
+
+    /// A utf8-lossy value that does not recurse into another document.
+    #[inline(never)]
+    fn deserialize_utf8_lossy_leaf<V>(
+        &self,
+        visitor: V,
+        value: Utf8LossyBson<'de>,
+        hint: DeserializerHint,
+    ) -> Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        match value {
+            Utf8LossyBson::JavaScriptCodeWithScope(_) => Err(Error::deserialization(
+                "internal error: recursive value passed to leaf handler",
+            )),
+            Utf8LossyBson::String(s) => visitor.visit_string(s),
+            Utf8LossyBson::RegularExpression(re) => {
+                visitor.visit_map(RegexAccess::new(BsonCow::Owned(re)))
+            }
+            Utf8LossyBson::JavaScriptCode(code) => visitor.visit_map(MapDeserializer::new(
+                doc! { "$code": code },
+                #[allow(deprecated)]
+                crate::DeserializerOptions::builder()
+                    .human_readable(false)
+                    .build(),
+            )),
+            Utf8LossyBson::DbPointer(dbp) => {
+                visitor.visit_map(DbPointerAccess::new(BsonCow::Owned(dbp), hint))
+            }
+            Utf8LossyBson::Symbol(s) => visitor.visit_map(MapDeserializer::new(
+                doc! { "$symbol": s },
+                #[allow(deprecated)]
+                crate::DeserializerOptions::builder()
+                    .human_readable(false)
+                    .build(),
+            )),
+        }
+    }
+
+    /// A scope is recursive, but `CodeWithScopeAccess` is large: kept apart from the common
+    /// recursive path.
+    #[inline(never)]
+    fn deserialize_code_with_scope<V>(
+        &self,
+        visitor: V,
+        jsc: BsonCow<RawJavaScriptCodeWithScopeRef<'de>, Utf8LossyJavaScriptCodeWithScope<'de>>,
+        hint: DeserializerHint,
+    ) -> Result<V::Value>
+    where
+        V: serde::de::Visitor<'de>,
+    {
+        visitor.visit_map(CodeWithScopeAccess::new(jsc, hint, self.options.clone()))
     }
 
     fn get_string(&self) -> Result<Cow<'de, str>> {
@@ -325,7 +388,11 @@ struct DocumentAccess<'de> {
 }
 
 impl<'de> DocumentAccess<'de> {
-    fn new(doc: &'de RawDocument, options: DeserializerOptions) -> Result<Self> {
+    fn new(doc: &'de RawDocument, mut options: DeserializerOptions) -> Result<Self> {
+        // TableMax (#619): every document, array and scope is entered here; its elements'
+        // deserializers carry the new depth.
+        options.depth = crate::nesting::deeper(options.depth)
+            .ok_or_else(|| Error::deserialization(crate::nesting::NESTING_ERROR))?;
         Ok(Self {
             iter: doc.iter_elements(),
             elem: None,

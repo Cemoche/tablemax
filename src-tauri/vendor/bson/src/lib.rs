@@ -281,6 +281,10 @@
 //! is, it will only happen in a minor or major version release.
 
 #![allow(clippy::cognitive_complexity, clippy::derive_partial_eq_without_eq)]
+// TableMax (#619): a path dependency's warnings are not capped as a crates.io one's are; this
+// copy stays as published apart from its nesting limit (`nesting.rs`), so its warnings are
+// left alone.
+#![allow(warnings)]
 #![doc(html_root_url = "https://docs.rs/bson/2.6.0")]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
@@ -339,6 +343,7 @@ pub mod de;
 pub mod decimal128;
 pub mod document;
 pub mod extjson;
+pub mod nesting;
 pub mod oid;
 pub mod raw;
 pub mod ser;

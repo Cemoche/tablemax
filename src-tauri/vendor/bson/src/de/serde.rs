@@ -257,247 +257,21 @@ impl<'de> Visitor<'de> for BsonVisitor {
         Ok(Bson::Array(values))
     }
 
+    // TableMax (#619): a document's own fields recurse; the extended JSON forms (`$oid`,
+    // `$date`…) are read by a helper that is never inlined, so that each level of a nested
+    // document costs as little stack as possible.
     fn visit_map<V>(self, mut visitor: V) -> Result<Bson, V::Error>
     where
         V: MapAccess<'de>,
     {
-        use crate::extjson;
-
         let mut doc = Document::new();
 
         while let Some(k) = visitor.next_key::<String>()? {
-            match k.as_str() {
-                "$oid" => {
-                    enum BytesOrHex<'a> {
-                        Bytes([u8; 12]),
-                        Hex(Cow<'a, str>),
-                    }
-
-                    impl<'a, 'de: 'a> Deserialize<'de> for BytesOrHex<'a> {
-                        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-                        where
-                            D: serde::Deserializer<'de>,
-                        {
-                            struct BytesOrHexVisitor;
-
-                            impl<'de> Visitor<'de> for BytesOrHexVisitor {
-                                type Value = BytesOrHex<'de>;
-
-                                fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                                    write!(formatter, "hexstring or byte array")
-                                }
-
-                                fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
-                                where
-                                    E: Error,
-                                {
-                                    Ok(BytesOrHex::Hex(Cow::Owned(v.to_string())))
-                                }
-
-                                fn visit_borrowed_str<E>(
-                                    self,
-                                    v: &'de str,
-                                ) -> Result<Self::Value, E>
-                                where
-                                    E: Error,
-                                {
-                                    Ok(BytesOrHex::Hex(Cow::Borrowed(v)))
-                                }
-
-                                fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
-                                where
-                                    E: Error,
-                                {
-                                    Ok(BytesOrHex::Bytes(v.try_into().map_err(Error::custom)?))
-                                }
-                            }
-
-                            deserializer.deserialize_any(BytesOrHexVisitor)
-                        }
-                    }
-
-                    let bytes_or_hex: BytesOrHex = visitor.next_value()?;
-                    match bytes_or_hex {
-                        BytesOrHex::Bytes(b) => return Ok(Bson::ObjectId(ObjectId::from_bytes(b))),
-                        BytesOrHex::Hex(hex) => {
-                            return Ok(Bson::ObjectId(ObjectId::parse_str(&hex).map_err(
-                                |_| {
-                                    V::Error::invalid_value(
-                                        Unexpected::Str(&hex),
-                                        &"24-character, big-endian hex string",
-                                    )
-                                },
-                            )?));
-                        }
-                    }
-                }
-                "$symbol" => {
-                    let string: String = visitor.next_value()?;
-                    return Ok(Bson::Symbol(string));
-                }
-
-                "$numberInt" => {
-                    let string: String = visitor.next_value()?;
-                    return Ok(Bson::Int32(string.parse().map_err(|_| {
-                        V::Error::invalid_value(
-                            Unexpected::Str(&string),
-                            &"32-bit signed integer as a string",
-                        )
-                    })?));
-                }
-
-                "$numberLong" => {
-                    let string: String = visitor.next_value()?;
-                    return Ok(Bson::Int64(string.parse().map_err(|_| {
-                        V::Error::invalid_value(
-                            Unexpected::Str(&string),
-                            &"64-bit signed integer as a string",
-                        )
-                    })?));
-                }
-
-                "$numberDouble" => {
-                    let string: String = visitor.next_value()?;
-                    let val = match string.as_str() {
-                        "Infinity" => Bson::Double(f64::INFINITY),
-                        "-Infinity" => Bson::Double(f64::NEG_INFINITY),
-                        "NaN" => Bson::Double(f64::NAN),
-                        _ => Bson::Double(string.parse().map_err(|_| {
-                            V::Error::invalid_value(
-                                Unexpected::Str(&string),
-                                &"64-bit signed integer as a string",
-                            )
-                        })?),
-                    };
-                    return Ok(val);
-                }
-
-                "$binary" => {
-                    let v = visitor.next_value::<extjson::models::BinaryBody>()?;
-                    return Ok(Bson::Binary(
-                        extjson::models::Binary { body: v }
-                            .parse()
-                            .map_err(Error::custom)?,
-                    ));
-                }
-
-                "$uuid" => {
-                    let v: String = visitor.next_value()?;
-                    let uuid = extjson::models::Uuid { value: v }
-                        .parse()
-                        .map_err(Error::custom)?;
-                    return Ok(Bson::Binary(uuid));
-                }
-
-                "$code" => {
-                    let code = visitor.next_value::<String>()?;
-                    if let Some(key) = visitor.next_key::<String>()? {
-                        if key.as_str() == "$scope" {
-                            let scope = visitor.next_value::<Document>()?;
-                            return Ok(Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope {
-                                code,
-                                scope,
-                            }));
-                        } else {
-                            return Err(Error::unknown_field(key.as_str(), &["$scope"]));
-                        }
-                    } else {
-                        return Ok(Bson::JavaScriptCode(code));
-                    }
-                }
-
-                "$scope" => {
-                    let scope = visitor.next_value::<Document>()?;
-                    if let Some(key) = visitor.next_key::<String>()? {
-                        if key.as_str() == "$code" {
-                            let code = visitor.next_value::<String>()?;
-                            return Ok(Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope {
-                                code,
-                                scope,
-                            }));
-                        } else {
-                            return Err(Error::unknown_field(key.as_str(), &["$code"]));
-                        }
-                    } else {
-                        return Err(Error::missing_field("$code"));
-                    }
-                }
-
-                "$timestamp" => {
-                    let ts = visitor.next_value::<extjson::models::TimestampBody>()?;
-                    return Ok(Bson::Timestamp(Timestamp {
-                        time: ts.t,
-                        increment: ts.i,
-                    }));
-                }
-
-                "$regularExpression" => {
-                    let re = visitor.next_value::<extjson::models::RegexBody>()?;
-                    return Ok(Bson::RegularExpression(Regex::new(re.pattern, re.options)));
-                }
-
-                "$dbPointer" => {
-                    let dbp = visitor.next_value::<extjson::models::DbPointerBody>()?;
-                    return Ok(Bson::DbPointer(DbPointer {
-                        id: dbp.id.parse().map_err(Error::custom)?,
-                        namespace: dbp.ref_ns,
-                    }));
-                }
-
-                "$date" => {
-                    let dt = visitor.next_value::<extjson::models::DateTimeBody>()?;
-                    return Ok(Bson::DateTime(
-                        extjson::models::DateTime { body: dt }
-                            .parse()
-                            .map_err(Error::custom)?,
-                    ));
-                }
-
-                "$maxKey" => {
-                    let i = visitor.next_value::<u8>()?;
-                    return extjson::models::MaxKey { value: i }
-                        .parse()
-                        .map_err(Error::custom);
-                }
-
-                "$minKey" => {
-                    let i = visitor.next_value::<u8>()?;
-                    return extjson::models::MinKey { value: i }
-                        .parse()
-                        .map_err(Error::custom);
-                }
-
-                "$undefined" => {
-                    let b = visitor.next_value::<bool>()?;
-                    return extjson::models::Undefined { value: b }
-                        .parse()
-                        .map_err(Error::custom);
-                }
-
-                "$numberDecimal" => {
-                    let string: String = visitor.next_value()?;
-                    return Ok(Bson::Decimal128(string.parse::<Decimal128>().map_err(
-                        |_| {
-                            V::Error::invalid_value(
-                                Unexpected::Str(&string),
-                                &"decimal128 as a string",
-                            )
-                        },
-                    )?));
-                }
-
-                "$numberDecimalBytes" => {
-                    let bytes = visitor.next_value::<ByteBuf>()?;
-                    return Ok(Bson::Decimal128(Decimal128::deserialize_from_slice(
-                        &bytes,
-                    )?));
-                }
-
-                k => {
-                    let v = visitor.next_value::<Bson>()?;
-                    doc.insert(k, v);
-                }
+            if EXTENDED_JSON_KEYS.contains(&k.as_str()) {
+                return extended_json_value(&k, visitor);
             }
+            let v = visitor.next_value::<Bson>()?;
+            doc.insert(k, v);
         }
 
         Ok(Bson::Document(doc))
@@ -531,6 +305,249 @@ impl<'de> Visitor<'de> for BsonVisitor {
         D: serde::Deserializer<'de>,
     {
         deserializer.deserialize_any(self)
+    }
+}
+
+/// TableMax (#619): the keys [`extended_json_value`] reads.
+const EXTENDED_JSON_KEYS: &[&str] = &["$oid", "$symbol", "$numberInt", "$numberLong", "$numberDouble", "$binary", "$uuid", "$code", "$scope", "$timestamp", "$regularExpression", "$dbPointer", "$date", "$maxKey", "$minKey", "$undefined", "$numberDecimal", "$numberDecimalBytes"];
+
+/// The value of the extended JSON form whose key, `k` (one of [`EXTENDED_JSON_KEYS`]), was
+/// just read from `visitor`: moved out of `BsonVisitor::visit_map` as is (#619).
+#[inline(never)]
+fn extended_json_value<'de, V>(k: &str, mut visitor: V) -> Result<Bson, V::Error>
+where
+    V: MapAccess<'de>,
+{
+    use crate::extjson;
+
+    match k {
+        "$oid" => {
+            enum BytesOrHex<'a> {
+                Bytes([u8; 12]),
+                Hex(Cow<'a, str>),
+            }
+
+            impl<'a, 'de: 'a> Deserialize<'de> for BytesOrHex<'a> {
+                fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+                where
+                    D: serde::Deserializer<'de>,
+                {
+                    struct BytesOrHexVisitor;
+
+                    impl<'de> Visitor<'de> for BytesOrHexVisitor {
+                        type Value = BytesOrHex<'de>;
+
+                        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                            write!(formatter, "hexstring or byte array")
+                        }
+
+                        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+                        where
+                            E: Error,
+                        {
+                            Ok(BytesOrHex::Hex(Cow::Owned(v.to_string())))
+                        }
+
+                        fn visit_borrowed_str<E>(
+                            self,
+                            v: &'de str,
+                        ) -> Result<Self::Value, E>
+                        where
+                            E: Error,
+                        {
+                            Ok(BytesOrHex::Hex(Cow::Borrowed(v)))
+                        }
+
+                        fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
+                        where
+                            E: Error,
+                        {
+                            Ok(BytesOrHex::Bytes(v.try_into().map_err(Error::custom)?))
+                        }
+                    }
+
+                    deserializer.deserialize_any(BytesOrHexVisitor)
+                }
+            }
+
+            let bytes_or_hex: BytesOrHex = visitor.next_value()?;
+            match bytes_or_hex {
+                BytesOrHex::Bytes(b) => return Ok(Bson::ObjectId(ObjectId::from_bytes(b))),
+                BytesOrHex::Hex(hex) => {
+                    return Ok(Bson::ObjectId(ObjectId::parse_str(&hex).map_err(
+                        |_| {
+                            V::Error::invalid_value(
+                                Unexpected::Str(&hex),
+                                &"24-character, big-endian hex string",
+                            )
+                        },
+                    )?));
+                }
+            }
+        }
+        "$symbol" => {
+            let string: String = visitor.next_value()?;
+            return Ok(Bson::Symbol(string));
+        }
+
+        "$numberInt" => {
+            let string: String = visitor.next_value()?;
+            return Ok(Bson::Int32(string.parse().map_err(|_| {
+                V::Error::invalid_value(
+                    Unexpected::Str(&string),
+                    &"32-bit signed integer as a string",
+                )
+            })?));
+        }
+
+        "$numberLong" => {
+            let string: String = visitor.next_value()?;
+            return Ok(Bson::Int64(string.parse().map_err(|_| {
+                V::Error::invalid_value(
+                    Unexpected::Str(&string),
+                    &"64-bit signed integer as a string",
+                )
+            })?));
+        }
+
+        "$numberDouble" => {
+            let string: String = visitor.next_value()?;
+            let val = match string.as_str() {
+                "Infinity" => Bson::Double(f64::INFINITY),
+                "-Infinity" => Bson::Double(f64::NEG_INFINITY),
+                "NaN" => Bson::Double(f64::NAN),
+                _ => Bson::Double(string.parse().map_err(|_| {
+                    V::Error::invalid_value(
+                        Unexpected::Str(&string),
+                        &"64-bit signed integer as a string",
+                    )
+                })?),
+            };
+            return Ok(val);
+        }
+
+        "$binary" => {
+            let v = visitor.next_value::<extjson::models::BinaryBody>()?;
+            return Ok(Bson::Binary(
+                extjson::models::Binary { body: v }
+                    .parse()
+                    .map_err(Error::custom)?,
+            ));
+        }
+
+        "$uuid" => {
+            let v: String = visitor.next_value()?;
+            let uuid = extjson::models::Uuid { value: v }
+                .parse()
+                .map_err(Error::custom)?;
+            return Ok(Bson::Binary(uuid));
+        }
+
+        "$code" => {
+            let code = visitor.next_value::<String>()?;
+            if let Some(key) = visitor.next_key::<String>()? {
+                if key.as_str() == "$scope" {
+                    let scope = visitor.next_value::<Document>()?;
+                    return Ok(Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope {
+                        code,
+                        scope,
+                    }));
+                } else {
+                    return Err(Error::unknown_field(key.as_str(), &["$scope"]));
+                }
+            } else {
+                return Ok(Bson::JavaScriptCode(code));
+            }
+        }
+
+        "$scope" => {
+            let scope = visitor.next_value::<Document>()?;
+            if let Some(key) = visitor.next_key::<String>()? {
+                if key.as_str() == "$code" {
+                    let code = visitor.next_value::<String>()?;
+                    return Ok(Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope {
+                        code,
+                        scope,
+                    }));
+                } else {
+                    return Err(Error::unknown_field(key.as_str(), &["$code"]));
+                }
+            } else {
+                return Err(Error::missing_field("$code"));
+            }
+        }
+
+        "$timestamp" => {
+            let ts = visitor.next_value::<extjson::models::TimestampBody>()?;
+            return Ok(Bson::Timestamp(Timestamp {
+                time: ts.t,
+                increment: ts.i,
+            }));
+        }
+
+        "$regularExpression" => {
+            let re = visitor.next_value::<extjson::models::RegexBody>()?;
+            return Ok(Bson::RegularExpression(Regex::new(re.pattern, re.options)));
+        }
+
+        "$dbPointer" => {
+            let dbp = visitor.next_value::<extjson::models::DbPointerBody>()?;
+            return Ok(Bson::DbPointer(DbPointer {
+                id: dbp.id.parse().map_err(Error::custom)?,
+                namespace: dbp.ref_ns,
+            }));
+        }
+
+        "$date" => {
+            let dt = visitor.next_value::<extjson::models::DateTimeBody>()?;
+            return Ok(Bson::DateTime(
+                extjson::models::DateTime { body: dt }
+                    .parse()
+                    .map_err(Error::custom)?,
+            ));
+        }
+
+        "$maxKey" => {
+            let i = visitor.next_value::<u8>()?;
+            return extjson::models::MaxKey { value: i }
+                .parse()
+                .map_err(Error::custom);
+        }
+
+        "$minKey" => {
+            let i = visitor.next_value::<u8>()?;
+            return extjson::models::MinKey { value: i }
+                .parse()
+                .map_err(Error::custom);
+        }
+
+        "$undefined" => {
+            let b = visitor.next_value::<bool>()?;
+            return extjson::models::Undefined { value: b }
+                .parse()
+                .map_err(Error::custom);
+        }
+
+        "$numberDecimal" => {
+            let string: String = visitor.next_value()?;
+            return Ok(Bson::Decimal128(string.parse::<Decimal128>().map_err(
+                |_| {
+                    V::Error::invalid_value(
+                        Unexpected::Str(&string),
+                        &"decimal128 as a string",
+                    )
+                },
+            )?));
+        }
+
+        "$numberDecimalBytes" => {
+            let bytes = visitor.next_value::<ByteBuf>()?;
+            return Ok(Bson::Decimal128(Decimal128::deserialize_from_slice(
+                &bytes,
+            )?));
+        }
+
+        _ => Err(V::Error::custom("internal error: not an extended JSON key")),
     }
 }
 

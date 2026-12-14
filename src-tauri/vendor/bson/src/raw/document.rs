@@ -608,10 +608,8 @@ impl TryFrom<&RawDocument> for crate::Document {
     type Error = Error;
 
     fn try_from(rawdoc: &RawDocument) -> Result<Document> {
-        rawdoc
-            .into_iter()
-            .map(|res| res.and_then(|(k, v)| Ok((k.to_owned(), v.try_into()?))))
-            .collect()
+        // TableMax (#619): bounded nesting, see `crate::nesting`.
+        crate::nesting::document(rawdoc, 0)
     }
 }
 

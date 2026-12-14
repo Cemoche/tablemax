@@ -113,19 +113,38 @@ fn is_too_old(message: &str) -> bool {
     message.contains("driver requires at least")
 }
 
+/// The message of a reply refused for its nesting (#619): the `bson` crate (our copy,
+/// `vendor/bson`) decodes at most `MAX_NESTING` levels, in the driver's own reads (handshake,
+/// heartbeats, `$clusterTime`, errors) as in ours.
+pub(crate) fn too_deep_message() -> String {
+    format!(
+        "the server's reply is nested too deeply (more than {} levels)",
+        mongodb::bson::nesting::MAX_NESTING
+    )
+}
+
 /// A driver error as an `AppError`. `connected`: the session was open, so a network
 /// failure means the connection was lost (the manager then rebuilds it).
 fn map_error(e: &mongodb::error::Error, connected: bool) -> AppError {
     use mongodb::error::ErrorKind as K;
-    let message = describe(e);
-    if is_too_old(&message) {
-        return too_old(None);
-    }
     let network = if connected {
         ErrorKind::ConnectionLost
     } else {
         ErrorKind::Connection
     };
+    // Anywhere in the error: a handshake refused for it comes back as a server selection
+    // failure, with the cause inside the topology's description.
+    if e.to_string().contains(mongodb::bson::nesting::NESTING_ERROR) {
+        let kind = match e.kind.as_ref() {
+            K::ServerSelection { .. } => network,
+            _ => ErrorKind::Query,
+        };
+        return AppError::new(kind, too_deep_message());
+    }
+    let message = describe(e);
+    if is_too_old(&message) {
+        return too_old(None);
+    }
     let kind = match e.kind.as_ref() {
         K::Authentication { .. } => ErrorKind::Auth,
         K::Command(c) if c.code == AUTHENTICATION_FAILED => ErrorKind::Auth,
@@ -556,6 +575,88 @@ mod tests {
             let out = withhold_if_password(err, pw);
             assert_eq!(out.message, "cannot reach the server: refused", "{pw:?}");
         }
+    }
+
+    /// `{a: {a: … {}}}` (or arrays, `kind` 0x04), `levels` containers deep, built as bytes.
+    fn nested(levels: usize, kind: u8) -> mongodb::bson::RawDocumentBuf {
+        let mut bytes = Vec::with_capacity(8 * levels);
+        for i in (1..levels).rev() {
+            bytes.extend_from_slice(&((5 + 8 * i) as i32).to_le_bytes());
+            bytes.extend_from_slice(&[kind, if kind == 0x04 { b'0' } else { b'a' }, 0]);
+        }
+        bytes.extend_from_slice(&[5, 0, 0, 0, 0]);
+        bytes.extend(std::iter::repeat_n(0_u8, levels - 1));
+        mongodb::bson::RawDocumentBuf::from_bytes(bytes).unwrap()
+    }
+
+    /// Every way the `bson` crate decodes (ours, and the driver's for each reply, fields it
+    /// ignores included) stops at `MAX_NESTING` levels with an error (#619): our copy of
+    /// the crate is the one built (`[patch.crates-io]`). On the 2 MiB stack of a test thread.
+    #[test]
+    fn bson_decoding_is_bounded_on_every_path() {
+        use mongodb::bson::nesting::{MAX_NESTING, NESTING_ERROR};
+        use mongodb::bson::{Bson, RawBsonRef, RawDocument};
+
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct Reply {
+            ok: f64,
+        }
+        type Decode = fn(&RawDocument) -> Result<(), String>;
+        let paths: [(&str, Decode); 6] = [
+            ("Document::try_from", |r| {
+                Document::try_from(r).map(drop).map_err(|e| e.to_string())
+            }),
+            ("Bson::try_from", |r| {
+                Bson::try_from(RawBsonRef::Document(r)).map(drop).map_err(|e| e.to_string())
+            }),
+            ("from_slice::<Document>", |r| {
+                mongodb::bson::from_slice::<Document>(r.as_bytes())
+                    .map(drop)
+                    .map_err(|e| e.to_string())
+            }),
+            ("from_slice::<Bson>", |r| {
+                mongodb::bson::from_slice::<Bson>(r.as_bytes())
+                    .map(drop)
+                    .map_err(|e| e.to_string())
+            }),
+            ("Document::from_reader", |r| {
+                Document::from_reader(r.as_bytes()).map(drop).map_err(|e| e.to_string())
+            }),
+            // An ignored field is skipped through serde, which recurses as well.
+            ("from_slice::<Reply>", |r| {
+                let mut with_ok = r.to_owned();
+                with_ok.append("ok", 1.0);
+                mongodb::bson::from_slice::<Reply>(with_ok.as_bytes())
+                    .map(drop)
+                    .map_err(|e| e.to_string())
+            }),
+        ];
+        for kind in [0x03, 0x04] {
+            for (name, decode) in paths {
+                let deep = decode(&nested(1_000_000, kind)).unwrap_err();
+                assert!(deep.contains(NESTING_ERROR), "{name} {kind}: {deep}");
+                let over = decode(&nested(MAX_NESTING + 1, kind)).unwrap_err();
+                assert!(over.contains(NESTING_ERROR), "{name} {kind}: {over}");
+                decode(&nested(MAX_NESTING, kind)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            }
+        }
+        let arrays = nested(1_000_000, 0x04);
+        let Some(Ok((_, RawBsonRef::Array(inner)))) = arrays.iter().next() else {
+            panic!("an array");
+        };
+        assert!(Vec::<Bson>::try_from(inner).unwrap_err().to_string().contains(NESTING_ERROR));
+    }
+
+    #[test]
+    fn deep_replies_have_their_own_message() {
+        let e = mongodb::error::Error::from(
+            Document::try_from(nested(1_000, 0x03).as_ref()).unwrap_err(),
+        );
+        let out = map_error(&e, true);
+        assert_eq!(out.kind, ErrorKind::Query);
+        assert_eq!(out.message, too_deep_message());
+        assert!(out.message.contains("nested too deeply"), "{}", out.message);
     }
 
     #[tokio::test]
