@@ -8,15 +8,14 @@ import type { ImageFormat } from "../../lib/types";
 import { MenuButton } from "../grid/MenuButton";
 import type { DiagramTheme } from "./diagramTheme";
 import { safeLabel } from "./draw";
+import { MAX_EXPORT_BYTES } from "./exportSteps";
 import { PngTooLargeError, renderPng } from "./png";
 import type { Scene } from "./scene";
-import { toSvg } from "./svg";
+import { ExportTooLargeError, renderSvg } from "./svg";
 import { boundedMessage } from "./useSchemaGraph";
 
 const E = strings.diagram.export;
 
-/** Largest image the backend takes (`MAX_IMAGE_BYTES`, src-tauri/src/transfer/image.rs). */
-export const MAX_EXPORT_BYTES = 256 * 1024 * 1024;
 /** Characters of a suggested file name kept from a schema or table name. */
 const NAME_CHARS = 100;
 
@@ -47,8 +46,8 @@ const isAppError = (e: unknown) => !!e && typeof e === "object" && "kind" in e &
 /**
  * The diagram's Export button (plan Task 14): a menu of "PNG Image…" and "SVG Image…". The
  * image is the whole diagram as shown (not the part in the view), at the most detailed level,
- * without selection, hover, search or focus marks. A PNG is drawn by chunks with its progress
- * and a Cancel button; the backend then checks the image and asks where to save it. A
+ * without selection, hover, search or focus marks. Both are made by steps (a frame between
+ * two) with their progress and a Cancel button; the backend then checks the image and asks where to save it. A
  * cancelled dialog says nothing; a saved file is announced by its name (a polite live region), an
  * error in `role="alert"`; a PNG too large is refused before the backend is called.
  */
@@ -86,22 +85,19 @@ export function ExportMenu({ scene, theme, fileName, title }: ExportMenuProps) {
       setError(message);
     };
     try {
+      const steps = {
+        signal: controller.signal,
+        onProgress: (done: number, total: number) => {
+          if (alive.current) setProgress(E.progress(done, total));
+        },
+      };
       let bytes: Uint8Array;
-      if (format === "svg") {
-        bytes = new TextEncoder().encode(toSvg(scene, theme, title));
-        if (bytes.length > MAX_EXPORT_BYTES) return fail(E.tooLargeForSvg(MAX_EXPORT_BYTES / (1024 * 1024)));
-      } else {
-        try {
-          bytes = await renderPng(scene, theme, {
-            signal: controller.signal,
-            onProgress: (done, total) => {
-              if (alive.current) setProgress(E.progress(done, total));
-            },
-          });
-        } catch (e) {
-          if (e instanceof PngTooLargeError) return fail(E.tooLargeForPng);
-          throw e;
-        }
+      try {
+        bytes = format === "svg" ? await renderSvg(scene, theme, title, steps) : await renderPng(scene, theme, steps);
+      } catch (e) {
+        if (e instanceof PngTooLargeError) return fail(E.tooLargeForPng);
+        if (e instanceof ExportTooLargeError) return fail(E.tooLarge(MAX_EXPORT_BYTES / (1024 * 1024)));
+        throw e;
       }
       if (!alive.current) return;
       if (controller.signal.aborted) throw new DOMException("cancelled", "AbortError");

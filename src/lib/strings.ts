@@ -2065,7 +2065,7 @@ export const strings = {
       saving: "Saving…",
       saved: (file: string) => `Saved ${file}`,
       tooLargeForPng: "Too large for PNG; export as SVG.",
-      tooLargeForSvg: (mib: number) => `Too large to export: the image would be over ${mib} MiB.`,
+      tooLarge: (mib: number) => `Too large to export: the image would be over ${mib} MiB.`,
       failed: "The image could not be made.",
     },
   },

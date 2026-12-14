@@ -1,8 +1,11 @@
-import { expect, test } from "vitest";
+/// <reference types="node" />
+import { readFileSync } from "node:fs";
+import { expect, test, vi } from "vitest";
 import type { DiagramTheme } from "./diagramTheme";
-import { MAX_LABEL_CHARS } from "./draw";
+import { type DrawContext, MAX_LABEL_CHARS } from "./draw";
+import { LINK_CHUNK, TABLE_CHUNK } from "./exportSteps";
 import { buildScene, type Scene } from "./scene";
-import { exportFrame, svgAttr, svgText, toSvg } from "./svg";
+import { ExportTooLargeError, exportFrame, renderSvg, svgAttr, svgText, toSvg } from "./svg";
 import type { DiagramEdge, DiagramModel, DiagramNode, Point } from "./types";
 
 // ---- A mirror of the backend's check (`check_svg`, src-tauri/src/transfer/image.rs) ----
@@ -49,6 +52,43 @@ const ACTIVE_VALUE_PARTS = [
 const MAX_SVG_DEPTH = 64;
 const isSpace = (c: string | undefined) => c === " " || c === "\t" || c === "\n" || c === "\r";
 
+/**
+ * `SvgScan::declaration`: `<?xml …?>` at byte 0, closed within the first 256 bytes; only
+ * `version`, `encoding` (UTF-8) and `standalone`, each at most once, each with a quoted value.
+ * The index after `?>`, or why it is refused.
+ */
+function declaration(svg: string): number | string {
+  const head = svg.slice(0, 256);
+  const end = head.indexOf("?>");
+  if (end < 0) return "the XML declaration is not closed";
+  const inner = head.slice(5, end);
+  if (!/^[A-Za-z0-9 \t\n\r="'.\-_]*$/.test(inner)) return "unexpected characters in the XML declaration";
+  const bad = "the XML declaration is malformed";
+  const seen: string[] = [];
+  let i = 0;
+  for (;;) {
+    while (isSpace(inner[i])) i++;
+    if (i === inner.length) break;
+    const name = /^[A-Za-z]*/.exec(inner.slice(i))?.[0] ?? "";
+    i += name.length;
+    while (isSpace(inner[i])) i++;
+    if (inner[i] !== "=") return bad;
+    i++;
+    while (isSpace(inner[i])) i++;
+    const quote = inner[i];
+    if (quote !== '"' && quote !== "'") return bad;
+    const close = inner.indexOf(quote, i + 1);
+    if (close < 0) return bad;
+    const value = inner.slice(i + 1, close);
+    i = close + 1;
+    if (!["version", "encoding", "standalone"].includes(name)) return bad;
+    if (seen.includes(name)) return "the XML declaration repeats an attribute";
+    seen.push(name);
+    if (name === "encoding" && value.toLowerCase() !== "utf-8") return "an encoding other than UTF-8";
+  }
+  return end + 2;
+}
+
 /** Null when the backend would accept `svg`, else why it would refuse it. */
 export function checkSvg(svg: string): string | null {
   // UTF-8 is a given for a JS string; the backend's check on bytes < 0x20.
@@ -81,10 +121,9 @@ export function checkSvg(svg: string): string | null {
     return n;
   };
   if (svg.startsWith("<?xml") && isSpace(svg[5])) {
-    const end = svg.indexOf("?>");
-    if (end < 0 || end > 256) return "declaration";
-    if (!/^[A-Za-z0-9\s="'.\-_]*$/.test(svg.slice(5, end))) return "declaration characters";
-    at = end + 2;
+    const bad = declaration(svg);
+    if (typeof bad === "string") return bad;
+    at = bad;
   }
   while (at < svg.length) {
     const lt = svg.indexOf("<", at);
@@ -177,6 +216,9 @@ test("the_mirror_refuses_what_the_backend_refuses", () => {
   const ok = `<svg xmlns="${SVG_NAMESPACE}" width="10"><title>a &amp; b</title><rect width="1"/></svg>`;
   expect(checkSvg(ok)).toBeNull();
   expect(checkSvg(`<?xml version="1.0" encoding="UTF-8"?>\n${ok}`)).toBeNull();
+  expect(checkSvg(`<?xml version='1.0' encoding='utf-8' standalone='no' ?>${ok}`)).toBeNull();
+  // "?>" ending exactly at byte 256 is accepted; one byte later is not (above).
+  expect(checkSvg(`<?xml version="1.0"${" ".repeat(254 - 19)}?>${ok}`)).toBeNull();
   const refused = [
     `<svg><script>alert(1)</script></svg>`,
     `<svg><foreignObject/></svg>`,
@@ -190,6 +232,12 @@ test("the_mirror_refuses_what_the_backend_refuses", () => {
     `<svg><text><![CDATA[x]]></text></svg>`,
     `<svg></svg><svg></svg>`,
     `<svg><g></svg>`,
+    // The XML declaration, parsed like the backend's.
+    `<?xml version="1.0" encoding="latin1"?>${ok}`,
+    `<?xml version="1.0" foo="1"?>${ok}`,
+    `<?xml version="1.0" version="1.0"?>${ok}`,
+    `<?xml version?>${ok}`,
+    `<?xml version="1.0"${" ".repeat(250)}?>${ok}`,
   ];
   for (const s of refused) expect(checkSvg(s), s).not.toBeNull();
 });
@@ -407,4 +455,131 @@ test("empty_scene_is_still_an_image", () => {
   const svg = toSvg(sceneOf([], []), THEME, "t");
   expect(checkSvg(svg)).toBeNull();
   expect(parse(svg).querySelector("parsererror")).toBeNull();
+});
+
+// ---- The mirror and the backend share their lists ----
+
+const IMAGE_RS = "src-tauri/src/transfer/image.rs";
+
+/** The string items of a `const NAME: &[&str] = &[ … ];` of image.rs. */
+function rustList(source: string, name: string): string[] {
+  const m = new RegExp(`const ${name}: &\\[&str\\] = &\\[([\\s\\S]*?)\\];`).exec(source);
+  if (!m) throw new Error(`${name} not found in ${IMAGE_RS}`);
+  return Array.from(m[1].matchAll(/"((?:[^"\\]|\\.)*)"/g), (x) => x[1].replace(/\\\\/g, "\\"));
+}
+
+test("the_mirror_has_the_backend_lists", () => {
+  const rs = readFileSync(IMAGE_RS, "utf8");
+  expect(rustList(rs, "SVG_ELEMENTS")).toEqual(SVG_ELEMENTS);
+  expect(rustList(rs, "PREFIXED_ATTRIBUTES")).toEqual(PREFIXED_ATTRIBUTES);
+  expect(rustList(rs, "ENTITIES")).toEqual(ENTITIES);
+  expect(rustList(rs, "ACTIVE_VALUE_PARTS")).toEqual(ACTIVE_VALUE_PARTS);
+  expect(rs).toContain(`pub const SVG_NAMESPACE: &str = "${SVG_NAMESPACE}";`);
+  expect(rs).toContain(`pub const MAX_SVG_DEPTH: usize = ${MAX_SVG_DEPTH};`);
+  expect(rs).toContain("const MAX_XML_DECLARATION: usize = 256;");
+});
+
+// ---- The drawing uses nothing the SVG context does not handle ----
+
+/** The context, refusing any property or method it does not have (a drift made loud). */
+function strict(ctx: DrawContext): DrawContext {
+  return new Proxy(ctx, {
+    get(target, key) {
+      if (typeof key !== "string" || !(key in target)) throw new Error(`the SVG context has no ${String(key)}`);
+      return Reflect.get(target, key);
+    },
+    set(target, key, value) {
+      if (typeof key !== "string" || !(key in target)) throw new Error(`the SVG context has no ${String(key)}`);
+      return Reflect.set(target, key, value);
+    },
+  });
+}
+
+test("the_drawing_uses_only_what_the_svg_context_has", () => {
+  // Every kind of table and link: keys, a ghost of another schema, a missing table with its
+  // note, more columns, 1:1, optional (its circle), a self-link.
+  const nodes = [
+    table("users", ["id", "name", "org_id"], { moreRows: 3 }),
+    table("orgs", ["id"], { kind: "external", schema: "other" }),
+    table("gone", ["id"], { kind: "missing" }),
+  ];
+  const scene = buildScene(
+    { schema: "public", nodes, edges: [link("users", "orgs", { fromRow: "org_id", optional: true }), link("users", "gone", { childOne: true }), link("users", "users", { fromRow: "id" })] },
+    new Map([["gone", { w: 360, h: 48 }]]),
+    { users: { x: 0, y: 0 }, orgs: { x: 400, y: 0 }, gone: { x: 0, y: 300 } },
+  );
+  const wrap = vi.fn(strict);
+  const svg = toSvg(scene, THEME, "t", { wrapContext: wrap });
+  expect(wrap).toHaveBeenCalledOnce();
+  expect(checkSvg(svg)).toBeNull();
+  // A gradient is refused, not drawn as something else.
+  const gradient = {} as CanvasGradient;
+  expect(() =>
+    toSvg(scene, THEME, "t", {
+      wrapContext: (ctx) => {
+        ctx.fillStyle = gradient;
+        return ctx;
+      },
+    }),
+  ).toThrow(TypeError);
+});
+
+// ---- Made by steps ----
+
+function bigScene(tables: number, links: number): Scene {
+  const nodes = Array.from({ length: tables }, (_, i) => table(`t${i}`, ["id", "t0_id"]));
+  const edges = Array.from({ length: links }, (_, i) => ({ ...link(`t${(i % (tables - 1)) + 1}`, "t0"), id: `e${i}` }));
+  return sceneOf(nodes, edges);
+}
+
+test("svg_is_made_by_steps_with_progress_and_the_same_image", async () => {
+  const scene = bigScene(250, 2500);
+  const progress: [number, number][] = [];
+  const frames = vi.fn(() => Promise.resolve());
+  const bytes = await renderSvg(scene, THEME, "t", {
+    signal: new AbortController().signal,
+    onProgress: (done, total) => progress.push([done, total]),
+    nextFrame: frames,
+  });
+  // 3 steps of links (1,000 each at most), then 3 of tables (100 each at most).
+  expect(LINK_CHUNK).toBe(1000);
+  expect(TABLE_CHUNK).toBe(100);
+  expect(progress.map(([d]) => d)).toEqual([1000, 2000, 2500, 2600, 2700, 2750]);
+  expect(progress.every(([, t]) => t === 2750)).toBe(true);
+  expect(frames).toHaveBeenCalledTimes(5);
+  const text = new TextDecoder().decode(bytes);
+  expect(text).toBe(toSvg(scene, THEME, "t"));
+  expect(checkSvg(text)).toBeNull();
+});
+
+test("svg_abort_stops_between_steps", async () => {
+  const controller = new AbortController();
+  const progress: number[] = [];
+  await expect(
+    renderSvg(bigScene(250, 0), THEME, "t", {
+      signal: controller.signal,
+      onProgress: (done) => {
+        progress.push(done);
+        controller.abort();
+      },
+      nextFrame: () => Promise.resolve(),
+    }),
+  ).rejects.toMatchObject({ name: "AbortError" });
+  expect(progress).toEqual([100]);
+});
+
+test("svg_over_the_limit_is_refused_before_it_is_all_made", async () => {
+  const progress: number[] = [];
+  const scene = bigScene(300, 0);
+  const whole = new TextEncoder().encode(toSvg(scene, THEME, "t")).length;
+  await expect(
+    renderSvg(scene, THEME, "t", {
+      signal: new AbortController().signal,
+      onProgress: (done) => progress.push(done),
+      nextFrame: () => Promise.resolve(),
+      maxBytes: Math.floor(whole / 2),
+    }),
+  ).rejects.toBeInstanceOf(ExportTooLargeError);
+  // Refused at the step that passed the limit: the rest was never made.
+  expect(progress.length).toBeLessThan(3);
 });

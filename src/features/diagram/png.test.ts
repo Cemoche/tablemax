@@ -151,3 +151,62 @@ test("a_canvas_that_cannot_be_made_is_an_error", async () => {
     renderPng(sceneOf(2), THEME, { signal: new AbortController().signal, onProgress: () => {}, createCanvas }),
   ).rejects.toBeInstanceOf(Error);
 });
+
+test("a_png_that_cannot_be_encoded_is_an_error", async () => {
+  const ctx = recordingContext();
+  const createCanvas = () =>
+    ({
+      width: 1,
+      height: 1,
+      getContext: () => ctx,
+      toBlob: (done: (b: Blob | null) => void) => done(null),
+    }) as unknown as HTMLCanvasElement;
+  await expect(
+    renderPng(sceneOf(2), THEME, { signal: new AbortController().signal, onProgress: () => {}, createCanvas }),
+  ).rejects.toThrow("the image could not be encoded");
+});
+
+test("a_lost_context_is_an_error_not_a_blank_image", async () => {
+  const ctx = recordingContext();
+  const toBlob = vi.fn();
+  const lost = new Proxy(ctx, {
+    get: (target, key) => (key === "isContextLost" ? () => true : Reflect.get(target, key)),
+  });
+  const createCanvas = () => ({ width: 1, height: 1, getContext: () => lost, toBlob }) as unknown as HTMLCanvasElement;
+  await expect(
+    renderPng(sceneOf(2), THEME, { signal: new AbortController().signal, onProgress: () => {}, createCanvas }),
+  ).rejects.toThrow("the image's canvas was lost");
+  expect(toBlob).not.toHaveBeenCalled();
+});
+
+test("links_are_drawn_by_chunks_too", async () => {
+  const base = sceneOf(30);
+  const edges = Array.from({ length: 2500 }, (_, i) => ({
+    id: `e${i}`,
+    name: `fk${i}`,
+    from: `t${(i % 29) + 1}`,
+    fromRow: "id",
+    to: "t0",
+    toRow: "id",
+    columns: ["id"],
+    refColumns: ["id"],
+    childOne: false,
+    optional: false,
+    self: false,
+    onUpdate: "NO ACTION",
+    onDelete: "NO ACTION",
+  }));
+  const positions = Object.fromEntries(base.nodes.map((n) => [n.node.id, { x: n.rect.x, y: n.rect.y }]));
+  const scene = buildScene({ ...base.model, edges }, new Map(), positions);
+  const canvas = fakeCanvas();
+  const progress: number[] = [];
+  await renderPng(scene, THEME, {
+    signal: new AbortController().signal,
+    onProgress: (done) => progress.push(done),
+    createCanvas: canvas.createCanvas,
+    nextFrame: () => Promise.resolve(),
+  });
+  // Links 1,000 at a time (one stroke each), then the tables.
+  expect(progress).toEqual([1000, 2000, 2500, 2530]);
+  expect(canvas.made[0].ctx.recording.ops("bezierCurveTo")).toHaveLength(2500);
+});

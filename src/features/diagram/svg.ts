@@ -13,7 +13,17 @@
 //   character and U+FFFE / U+FFFF / lone surrogates replaced by U+FFFD; no character reference).
 
 import type { DiagramTheme } from "./diagramTheme";
-import { type Ctx2D, drawEdges, drawNodes, safeLabel } from "./draw";
+import { type DrawContext, drawEdges, drawNodes, safeLabel } from "./draw";
+import {
+  aborted,
+  animationFrame,
+  type ExportOptions,
+  type ExportStep,
+  exportItems,
+  exportSteps,
+  MAX_EXPORT_BYTES,
+  stepItems,
+} from "./exportSteps";
 import { measure } from "./measureText";
 import { edgeBounds, edgeGeometry, type Lod, type Scene } from "./scene";
 import type { Rect } from "./types";
@@ -129,19 +139,32 @@ interface State {
   lineWidth: number;
   font: string;
   globalAlpha: number;
-  textAlign: string;
-  textBaseline: string;
-  direction: string;
+  textAlign: CanvasTextAlign;
+  textBaseline: CanvasTextBaseline;
+  direction: CanvasDirection;
   dash: number[];
   m: Matrix;
 }
 
+/** A colour set on the context: only a CSS colour text draws in SVG (no gradient, no pattern). */
+function styleText(v: string | CanvasGradient | CanvasPattern): string {
+  if (typeof v !== "string") throw new TypeError("the SVG export draws plain colours only");
+  return v;
+}
+
+const finite = (n: number) => (Number.isFinite(n) ? n : 0);
+
 /**
- * The part of a 2D context that `drawEdges` and `drawNodes` use, writing SVG elements into
- * `out`. A clip is ignored (texts are already cut to their box by the drawing); `measureText`
- * is the app's measure, so texts are cut as on screen.
+ * The drawing context of the SVG export (`DrawContext`: what `drawEdges` and `drawNodes` use),
+ * writing SVG elements into `out`. A clip is ignored (texts are already cut to their box by
+ * the drawing); `measureText` is the app's measure, so texts are cut as on screen.
  */
-function svgContext(out: string[], theme: DiagramTheme, origin: { x: number; y: number }, family: string): Ctx2D {
+export function svgContext(
+  out: string[],
+  theme: DiagramTheme,
+  origin: { x: number; y: number },
+  family: string,
+): DrawContext {
   let s: State = {
     fillStyle: "#000000",
     strokeStyle: "#000000",
@@ -176,24 +199,73 @@ function svgContext(out: string[], theme: DiagramTheme, origin: { x: number; y: 
   const rectPath = (x: number, y: number, w: number, h: number) =>
     `M ${px(x, y)} L ${px(x + w, y)} L ${px(x + w, y + h)} L ${px(x, y + h)} Z`;
 
-  const ctx = {
-    save: () => stack.push({ ...s, dash: [...s.dash], m: [...s.m] as Matrix }),
+  return {
+    get fillStyle() {
+      return s.fillStyle;
+    },
+    set fillStyle(v) {
+      s.fillStyle = styleText(v);
+    },
+    get strokeStyle() {
+      return s.strokeStyle;
+    },
+    set strokeStyle(v) {
+      s.strokeStyle = styleText(v);
+    },
+    get lineWidth() {
+      return s.lineWidth;
+    },
+    set lineWidth(v) {
+      if (Number.isFinite(v) && v > 0) s.lineWidth = v;
+    },
+    get font() {
+      return s.font;
+    },
+    set font(v) {
+      s.font = v;
+    },
+    get globalAlpha() {
+      return s.globalAlpha;
+    },
+    set globalAlpha(v) {
+      if (Number.isFinite(v) && v >= 0 && v <= 1) s.globalAlpha = v;
+    },
+    get textAlign() {
+      return s.textAlign;
+    },
+    set textAlign(v) {
+      s.textAlign = v;
+    },
+    get textBaseline() {
+      return s.textBaseline;
+    },
+    set textBaseline(v) {
+      s.textBaseline = v;
+    },
+    get direction() {
+      return s.direction;
+    },
+    set direction(v) {
+      s.direction = v;
+    },
+    save: () => {
+      stack.push({ ...s, dash: [...s.dash], m: [...s.m] as Matrix });
+    },
     restore: () => {
       const previous = stack.pop();
       if (previous) s = previous;
     },
-    translate: (x: number, y: number) => {
+    translate: (x, y) => {
       s.m = [s.m[0], s.m[1], s.m[2], s.m[3], s.m[0] * x + s.m[2] * y + s.m[4], s.m[1] * x + s.m[3] * y + s.m[5]];
     },
-    scale: (x: number, y: number) => {
+    scale: (x, y) => {
       s.m = [s.m[0] * x, s.m[1] * x, s.m[2] * y, s.m[3] * y, s.m[4], s.m[5]];
     },
-    setLineDash: (d: number[]) => {
+    setLineDash: (d) => {
       s.dash = d.filter((n) => Number.isFinite(n) && n >= 0);
     },
-    getLineDash: () => [...s.dash],
-    measureText: (text: string) => ({ width: measure(text, s.font) }),
-    fillRect: (x: number, y: number, w: number, h: number) => {
+    measureText: (text) => ({ width: measure(text, s.font) }),
+    fillRect: (x, y, w, h) => {
       if (!(w > 0 && h > 0)) return;
       const k = scale();
       const p = px(x, y).split(" ");
@@ -201,45 +273,49 @@ function svgContext(out: string[], theme: DiagramTheme, origin: { x: number; y: 
         `<rect x="${p[0]}" y="${p[1]}" width="${num(w * k)}" height="${num(h * k)}" fill="${colour(s.fillStyle)}"${alpha("fill")}/>`,
       );
     },
-    strokeRect: (x: number, y: number, w: number, h: number) => {
+    strokeRect: (x, y, w, h) => {
       out.push(`<path d="${rectPath(x, y, w, h)}"${strokeAttrs()}/>`);
     },
-    fillText: (text: string, x: number, y: number) => {
+    fillText: (text, x, y) => {
       const f = fontOf(s.font);
       const anchor =
-        s.textAlign === "center" ? ' text-anchor="middle"' : s.textAlign === "right" || s.textAlign === "end" ? ' text-anchor="end"' : "";
+        s.textAlign === "center"
+          ? ' text-anchor="middle"'
+          : s.textAlign === "right" || s.textAlign === "end"
+            ? ' text-anchor="end"'
+            : "";
       const baseline = s.textBaseline === "middle" ? ' dominant-baseline="central"' : "";
       const p = px(x, y).split(" ");
       out.push(
-        `<text x="${p[0]}" y="${p[1]}"${f.family !== family ? ` font-family="${f.family}"` : ""} font-size="${num(f.size * scale())}"${f.weight ? ` font-weight="${f.weight}"` : ""}` +
+        `<text x="${p[0]}" y="${p[1]}"${f.family !== family ? ` font-family="${f.family}"` : ""}` +
+          ` font-size="${num(f.size * scale())}"${f.weight ? ` font-weight="${f.weight}"` : ""}` +
           `${anchor}${baseline} fill="${colour(s.fillStyle)}"${alpha("fill")}>${svgText(text)}</text>`,
       );
     },
     beginPath: () => {
       path = [];
     },
-    moveTo: (x: number, y: number) => {
+    moveTo: (x, y) => {
       path.push(`M ${px(x, y)}`);
     },
-    lineTo: (x: number, y: number) => {
+    lineTo: (x, y) => {
       path.push(`L ${px(x, y)}`);
     },
-    bezierCurveTo: (ax: number, ay: number, bx: number, by: number, x: number, y: number) => {
+    bezierCurveTo: (ax, ay, bx, by, x, y) => {
       path.push(`C ${px(ax, ay)} ${px(bx, by)} ${px(x, y)}`);
     },
-    rect: (x: number, y: number, w: number, h: number) => {
+    rect: (x, y, w, h) => {
       path.push(rectPath(x, y, w, h));
     },
-    closePath: () => path.push("Z"),
-    arc: (cx: number, cy: number, r: number, from: number, to: number) => {
-      // Whole circles only in the drawing (the "zero or one" mark): two half arcs.
+    arc: (cx, cy, r, from, to) => {
+      // Clockwise (the drawing's only use is a whole circle): two arcs of half the sweep each.
       const k = scale();
       const at = (a: number) => px(cx + r * Math.cos(a), cy + r * Math.sin(a));
-      const sweep = Math.min(Math.abs(to - from), 2 * Math.PI);
-      const mid = from + sweep / 2;
-      path.push(`${path.length === 0 ? "M" : "L"} ${at(from)}`);
-      path.push(`A ${num(r * k)} ${num(r * k)} 0 0 1 ${at(mid)}`);
-      path.push(`A ${num(r * k)} ${num(r * k)} 0 0 1 ${at(from + sweep)}`);
+      const sweep = Math.min(Math.abs(finite(to) - finite(from)), 2 * Math.PI);
+      const start = finite(from);
+      path.push(`${path.length === 0 ? "M" : "L"} ${at(start)}`);
+      path.push(`A ${num(r * k)} ${num(r * k)} 0 0 1 ${at(start + sweep / 2)}`);
+      path.push(`A ${num(r * k)} ${num(r * k)} 0 0 1 ${at(start + sweep)}`);
     },
     stroke: () => {
       if (path.length > 0) out.push(`<path d="${path.join(" ")}"${strokeAttrs()}/>`);
@@ -249,39 +325,107 @@ function svgContext(out: string[], theme: DiagramTheme, origin: { x: number; y: 
     },
     clip: () => {},
   };
-  const keys = ["fillStyle", "strokeStyle", "lineWidth", "font", "globalAlpha", "textAlign", "textBaseline", "direction"];
-  for (const key of keys) {
-    Object.defineProperty(ctx, key, {
-      get: () => s[key as keyof State],
-      set: (v: unknown) => {
-        (s as unknown as Record<string, unknown>)[key] = key === "lineWidth" || key === "globalAlpha" ? Number(v) : String(v);
-      },
-    });
+}
+
+/** The image is over what the backend takes (`MAX_EXPORT_BYTES`). */
+export class ExportTooLargeError extends Error {
+  constructor() {
+    super("the image is too large");
+    this.name = "ExportTooLargeError";
   }
-  return ctx as unknown as Ctx2D;
+}
+
+export interface SvgOptions {
+  /** Most bytes of the image (`MAX_EXPORT_BYTES` by default). */
+  maxBytes?: number;
+  /** Tests: wraps the drawing context (a strict proxy that refuses what it does not know). */
+  wrapContext?: (ctx: DrawContext) => DrawContext;
+}
+
+/** The parts of an SVG image: its head, the SVG of each step, its tail. */
+function svgWriter(scene: Scene, theme: DiagramTheme, title: string, opts: SvgOptions) {
+  const frame = exportFrame(scene);
+  const family = parseFont(theme.fontRow).family;
+  const out: string[] = [];
+  const own = svgContext(out, theme, frame, family);
+  const ctx = opts.wrapContext ? opts.wrapContext(own) : own;
+  const w = num(frame.w);
+  const h = num(frame.h);
+  return {
+    head:
+      `<?xml version="1.0" encoding="UTF-8"?>\n` +
+      `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">` +
+      `<title>${svgText(safeLabel(title, MAX_TITLE_CHARS))}</title>` +
+      `<rect width="${w}" height="${h}" fill="${svgAttr(theme.bg, "white")}"/>` +
+      `<g font-family="${family}" direction="ltr" xml:space="preserve">\n`,
+    step(step: ExportStep): string {
+      out.length = 0;
+      if ("links" in step) drawEdges(ctx, scene, step.links, theme, EXPORT_LOD);
+      else drawNodes(ctx, scene, step.tables, theme, EXPORT_LOD);
+      return out.length > 0 ? `${out.join("\n")}\n` : "";
+    },
+    tail: `</g></svg>\n`,
+  };
 }
 
 /**
- * The scene as an SVG image (UTF-8 text): every table and link it has, at the most detailed
- * level, in the neutral state (no selection, hover, search or focus), in the theme's colours
- * and fonts, `title` (cut and cleaned like a name) as its `<title>`.
+ * The scene as an SVG image (UTF-8 text) in one call (tests, small scenes): every table and
+ * link it has, at the most detailed level, in the neutral state (no selection, hover, search
+ * or focus), in the theme's colours and fonts, `title` (cut and cleaned like a name) as its
+ * `<title>`. The export uses `renderSvg`.
  */
-export function toSvg(scene: Scene, theme: DiagramTheme, title: string): string {
-  const frame = exportFrame(scene);
-  const body: string[] = [];
-  const family = parseFont(theme.fontRow).family;
-  const ctx = svgContext(body, theme, frame, family);
-  drawEdges(ctx, scene, scene.model.edges, theme, EXPORT_LOD);
-  drawNodes(ctx, scene, scene.nodes, theme, EXPORT_LOD);
-  const w = num(frame.w);
-  const h = num(frame.h);
-  return (
-    `<?xml version="1.0" encoding="UTF-8"?>\n` +
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">` +
-    `<title>${svgText(safeLabel(title, MAX_TITLE_CHARS))}</title>` +
-    `<rect width="${w}" height="${h}" fill="${svgAttr(theme.bg, "white")}"/>` +
-    `<g font-family="${family}" direction="ltr" xml:space="preserve">\n` +
-    body.join("\n") +
-    `\n</g></svg>\n`
-  );
+export function toSvg(scene: Scene, theme: DiagramTheme, title: string, opts: SvgOptions = {}): string {
+  const writer = svgWriter(scene, theme, title, opts);
+  return writer.head + exportSteps(scene).map((s) => writer.step(s)).join("") + writer.tail;
+}
+
+/**
+ * `toSvg`'s image as UTF-8 bytes, made step by step (`exportSteps`, a frame between two
+ * steps, the progress after each one). Rejects with an `AbortError` once `signal` is
+ * aborted, and with `ExportTooLargeError` as soon as the bytes made so far pass `maxBytes`
+ * (before the rest is made or the whole is put together).
+ */
+export async function renderSvg(
+  scene: Scene,
+  theme: DiagramTheme,
+  title: string,
+  opts: ExportOptions & SvgOptions,
+): Promise<Uint8Array> {
+  const max = opts.maxBytes ?? MAX_EXPORT_BYTES;
+  const nextFrame = opts.nextFrame ?? animationFrame;
+  const encoder = new TextEncoder();
+  const pieces: Uint8Array[] = [];
+  let bytes = 0;
+  const add = (text: string) => {
+    if (text === "") return;
+    // A UTF-8 byte per UTF-16 unit at least, 3 at most: refused before encoding when sure.
+    if (bytes + text.length > max) throw new ExportTooLargeError();
+    const piece = encoder.encode(text);
+    bytes += piece.length;
+    if (bytes > max) throw new ExportTooLargeError();
+    pieces.push(piece);
+  };
+  if (opts.signal.aborted) throw aborted();
+  const writer = svgWriter(scene, theme, title, opts);
+  add(writer.head);
+  const steps = exportSteps(scene);
+  const total = exportItems(scene);
+  let done = 0;
+  for (let i = 0; i < steps.length; i++) {
+    if (opts.signal.aborted) throw aborted();
+    add(writer.step(steps[i]));
+    done += stepItems(steps[i]);
+    opts.onProgress(done, total);
+    if (opts.signal.aborted) throw aborted();
+    if (i < steps.length - 1) await nextFrame();
+  }
+  if (opts.signal.aborted) throw aborted();
+  add(writer.tail);
+  const image = new Uint8Array(bytes);
+  let at = 0;
+  for (const piece of pieces) {
+    image.set(piece, at);
+    at += piece.length;
+  }
+  return image;
 }

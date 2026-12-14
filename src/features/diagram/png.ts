@@ -1,6 +1,7 @@
 // The PNG export (plan Task 14): the scene drawn on a canvas of its own by the screen's
-// functions (`drawEdges`, then `drawNodes` by chunks of 100 tables, one animation frame
-// between two chunks so the window never freezes), then encoded by `toBlob`.
+// functions (`drawEdges` by chunks of 1,000 links, then `drawNodes` by chunks of 100 tables,
+// one animation frame between two chunks so the window never freezes), then encoded by
+// `toBlob`.
 //
 // Scale: `PNG_SCALE` (2) image pixels per world unit, whatever the screen's device pixel ratio
 // (the same file on a HiDPI or a standard screen). A large diagram gets a smaller scale, so
@@ -10,8 +11,18 @@
 
 import type { DiagramTheme } from "./diagramTheme";
 import { drawEdges, drawNodes } from "./draw";
+import {
+  aborted,
+  animationFrame,
+  type ExportOptions,
+  exportItems,
+  exportSteps,
+  MAX_EXPORT_BYTES,
+  stepItems,
+  TABLE_CHUNK,
+} from "./exportSteps";
 import type { Scene } from "./scene";
-import { EXPORT_LOD, exportFrame } from "./svg";
+import { EXPORT_LOD, ExportTooLargeError, exportFrame } from "./svg";
 import type { Size } from "./types";
 
 /** Longest side of the image, in pixels. */
@@ -22,8 +33,8 @@ export const MAX_PNG_PIXELS = 64_000_000;
 export const PNG_SCALE = 2;
 /** The smallest scale worth an image: under it, refused. */
 export const MIN_PNG_SCALE = 0.5;
-/** Tables drawn between two animation frames. */
-export const PNG_CHUNK = 100;
+/** Tables drawn between two animation frames (links: `LINK_CHUNK`). */
+export const PNG_CHUNK = TABLE_CHUNK;
 
 /** The diagram is too large for a PNG at a readable scale. */
 export class PngTooLargeError extends Error {
@@ -45,36 +56,18 @@ export function pngScale(bounds: Size): number | null {
   return s >= MIN_PNG_SCALE ? s : null;
 }
 
-export interface RenderPngOptions {
-  signal: AbortSignal;
-  /** Tables drawn so far, of `total`. */
-  onProgress(done: number, total: number): void;
+export interface RenderPngOptions extends ExportOptions {
   /** A canvas of `w × h` pixels (a canvas element by default). */
   createCanvas?: (w: number, h: number) => HTMLCanvasElement;
-  /** Resolves at the next frame (an animation frame, or 50 ms in a hidden window). */
-  nextFrame?: () => Promise<void>;
+  /** Most bytes of the image (`MAX_EXPORT_BYTES` by default). */
+  maxBytes?: number;
 }
-
-const aborted = () => new DOMException("The export was cancelled.", "AbortError");
 
 function defaultCanvas(w: number, h: number): HTMLCanvasElement {
   const canvas = document.createElement("canvas");
   canvas.width = w;
   canvas.height = h;
   return canvas;
-}
-
-/** An animation frame; a hidden window has none, so 50 ms at most. */
-function animationFrame(): Promise<void> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => resolve(), 50);
-    if (typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(() => {
-        clearTimeout(timer);
-        resolve();
-      });
-    }
-  });
 }
 
 /**
@@ -101,20 +94,27 @@ export async function renderPng(scene: Scene, theme: DiagramTheme, opts: RenderP
     ctx.fillStyle = theme.bg;
     ctx.fillRect(frame.x, frame.y, frame.w, frame.h);
     const draw = { pixelRatio: scale };
-    drawEdges(ctx, scene, scene.model.edges, theme, EXPORT_LOD, draw);
-    const total = scene.nodes.length;
-    for (let from = 0; from < total; from += PNG_CHUNK) {
+    // Links (under), then tables, a bounded number per step, a frame between two steps.
+    const steps = exportSteps(scene);
+    const total = exportItems(scene);
+    let done = 0;
+    for (let i = 0; i < steps.length; i++) {
       if (opts.signal.aborted) throw aborted();
-      const to = Math.min(total, from + PNG_CHUNK);
-      drawNodes(ctx, scene, scene.nodes.slice(from, to), theme, EXPORT_LOD, draw);
-      opts.onProgress(to, total);
+      const step = steps[i];
+      if ("links" in step) drawEdges(ctx, scene, step.links, theme, EXPORT_LOD, draw);
+      else drawNodes(ctx, scene, step.tables, theme, EXPORT_LOD, draw);
+      done += stepItems(step);
+      opts.onProgress(done, total);
       if (opts.signal.aborted) throw aborted();
-      if (to < total) await nextFrame();
+      if (i < steps.length - 1) await nextFrame();
     }
     if (opts.signal.aborted) throw aborted();
+    // A context lost while drawing (GPU reset, memory pressure) would encode a blank image.
+    if ((ctx as { isContextLost?: () => boolean }).isContextLost?.()) throw new Error("the image's canvas was lost");
     const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
     if (opts.signal.aborted) throw aborted();
     if (!blob) throw new Error("the image could not be encoded");
+    if (blob.size > (opts.maxBytes ?? MAX_EXPORT_BYTES)) throw new ExportTooLargeError();
     return new Uint8Array(await blob.arrayBuffer());
   } finally {
     // Gives the canvas's memory back at once (up to 256 MB).
