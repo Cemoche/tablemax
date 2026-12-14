@@ -31,6 +31,23 @@ function windowCloseTables(tables: readonly string[]): string {
   return shown.length > 3 ? `${head} and ${shown.length - 3} more` : head;
 }
 
+/** The connections a repair notice names (#483): the first five, cut and isolated as data, then how many more. */
+function repairNames(names: readonly string[]): string {
+  const head = names.slice(0, 5).map(questionName).join(", ");
+  return names.length > 5 ? `${head} and ${names.length - 5} more` : head;
+}
+/** Rebuilt connections as the repair notice names them: name (now host), both data, bounded like `repairNames`. */
+function rebuiltNames(items: readonly { name: string; host: string }[]): string {
+  const head = items
+    .slice(0, 5)
+    .map((c) => `${questionName(c.name)} (now host ${questionName(c.host)})`)
+    .join(", ");
+  return items.length > 5 ? `${head} and ${items.length - 5} more` : head;
+}
+/** A raw "@" after a URL's host: what is left of a password cut short by a raw "/", "?" or "#" (#483). */
+const RAW_AT =
+  "This URL has an @ after its host: a password holding @, /, ? or # must be percent-encoded (%40, %2F, %3F, %23), and so must an @ in the database";
+
 export const strings = {
   appName: "TableMax",
   tagline: "A free, fast database client",
@@ -73,8 +90,9 @@ export const strings = {
     invalid: "Not a valid connection URL",
     verifyCaMysql: "verify-ca is not supported for MySQL; using verify-full",
     unknownParam: (name: string) => `unknown parameter "${name}"`,
-    invalidSslMode: (value: string) => `invalid sslmode "${value}"`,
-    invalidSshAuth: (value: string) => `invalid ssh-auth "${value}"`,
+    /** Without the value: a password pasted there would be repeated (review of #586). */
+    invalidSslMode: "sslmode was ignored: it is disable, prefer, require, verify-ca or verify-full",
+    invalidSshAuth: "ssh-auth was ignored: it is password, key or agent",
     sslAllowUnsupported: 'sslmode "allow" is not supported; the default mode is used',
     sshAuthWithoutSsh: "ssh-auth was ignored: the URL has no ssh parameter",
     sshPasswordIgnored: "ssh password in the URL was ignored",
@@ -89,6 +107,12 @@ export const strings = {
     redisInsecureOverruled: "#insecure was ignored: sslmode says how the certificate is checked",
     redisFragmentIgnored: "the part after # was ignored",
     unixRefused: "Unix sockets are not supported yet: give a host and a port",
+    /** #483: none of these repeats a part of the URL; a parameter is named, never its value. */
+    rawAt: RAW_AT,
+    secretParamDropped: (name: string) =>
+      `parameter "${name}" holds a secret: it was not kept (a password goes in the Password field, kept in the system keyring)`,
+    misplacedSecret:
+      "This URL has a password parameter in its host, user or database: give the password after the user name (user:password@host), percent-encoded",
     /** After a URL pasted or dropped in Host: what its parser warned about (the dialog lists them itself). */
     pastedWarnings: (warnings: string[]) => `Imported with warnings: ${warnings.join("; ")}`,
     dialogTitle: "Import from URL",
@@ -101,6 +125,19 @@ export const strings = {
     warningsTitle: "Warnings",
     open: "Import",
     cancel: "Cancel",
+  },
+  /**
+   * The one-time notice of the start-up repair of saved connections that held a password in
+   * their settings (#483). Names only, never a value; kept in its own block.
+   */
+  secretRepair: {
+    repaired: (names: string[]) =>
+      `A password stored in clear text in the settings of ${repairNames(names)} was moved to the system keyring or removed. Change it on the server: copies of the settings file made before may still hold it.`,
+    check: (names: string[]) =>
+      `Check ${repairNames(names)}: the settings may hold part of a password, left in a field by a connection URL imported with an earlier version (a connection that may have pointed elsewhere now asks for its password).`,
+    rebuilt: (items: { name: string; host: string }[]) =>
+      `The host, user and database of ${rebuiltNames(items)} were rebuilt from a connection URL imported with an earlier version. Check them in the connection's form and save it: until then it does not connect.`,
+    dismiss: "Dismiss",
   },
   import: {
     title: "Import TablePlus export",
@@ -345,8 +382,7 @@ export const strings = {
     urlPort: "The port of this URL must be a number from 1 to 65535",
     urlFragmentIgnored: "the part after # was ignored",
     /** A raw "@" after the host: what is left of a password cut short by a raw "/", "?" or "#". */
-    urlRawAt:
-      "This URL has an @ after its host: a password holding @, /, ? or # must be percent-encoded (%40, %2F, %3F, %23), and so must an @ in the database",
+    urlRawAt: RAW_AT,
     /** A URL whose port is the other TLS mode's default: the request would fail, said before. */
     urlHttpsPortWithoutTls: "Port 8443 is ClickHouse's HTTPS port, but TLS is off for this URL: check the SSL mode, or use 8123",
     urlHttpPortWithTls: "Port 8123 is ClickHouse's HTTP port, but TLS is on for this URL: check the SSL mode, or use 8443",

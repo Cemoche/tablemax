@@ -288,6 +288,22 @@ export interface AppFlags {
  * `color` stores a swatch id "swatch-1".."swatch-6" (see SWATCHES), which maps to the
  * CSS variable `--swatch-N` in styles/tokens.css. `id` is "" for a not-yet-saved connection.
  */
+/**
+ * The one-time notice of the start-up repair of saved connections that held a password in a
+ * saved field (#483, `store::RepairNotice`): connection names only, never a value.
+ */
+export interface RepairNotice {
+  /** A password stored in clear in their settings was moved to the keyring or removed. */
+  repaired: string[];
+  /** Their settings may hold part of a password: to check by hand. */
+  check: string[];
+  /**
+   * Host, user and database rebuilt from an earlier cut-short import (also in `repaired`):
+   * not opened until saved again from their form.
+   */
+  rebuilt: { name: string; host: string }[];
+}
+
 export interface ConnectionConfig {
   id: string;
   name: string;
