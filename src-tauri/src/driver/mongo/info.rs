@@ -228,7 +228,7 @@ fn database_name(name: &str) -> AppResult<&str> {
 }
 
 /// `s` cut to `max` characters, with `…` when cut: the text, and whether it was cut.
-fn cut_chars(s: &str, max: usize) -> (String, bool) {
+pub(super) fn cut_chars(s: &str, max: usize) -> (String, bool) {
     match s.char_indices().nth(max) {
         Some((at, _)) => (format!("{}…", &s[..at]), true),
         None => (s.to_string(), false),
@@ -241,7 +241,7 @@ fn short(s: &str) -> String {
 }
 
 /// A count or a size: a non-negative whole number a JavaScript number holds exactly.
-fn count_of(v: Option<&Bson>) -> Option<u64> {
+pub(super) fn count_of(v: Option<&Bson>) -> Option<u64> {
     let n = match v? {
         Bson::Int32(i) => u64::try_from(*i).ok()?,
         Bson::Int64(i) => u64::try_from(*i).ok()?,

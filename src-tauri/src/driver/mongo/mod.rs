@@ -9,6 +9,8 @@
 //! one tab's query without failing what the rest of the workspace has in flight.
 
 pub mod bson_value;
+pub mod explain;
+pub mod export;
 pub mod info;
 pub mod input;
 pub mod options;

@@ -21,6 +21,8 @@ import type {
   ConsoleEvent,
   DbKeyspace,
   DbStats,
+  DocExportFormat,
+  DocExportRequest,
   DocFormat,
   DocumentPage,
   DocumentQuery,
@@ -28,6 +30,7 @@ import type {
   Dialect,
   DriverKind,
   ErrorKind,
+  ExplainResult,
   ExecEvent,
   FilePurpose,
   HistoryEntry,
@@ -255,6 +258,60 @@ test("TransferEvent and TransferStart fixtures", () => {
   expect(events.map((e) => e.data.rows)).toEqual([256, 2, 3, 0]);
   const start: TransferStart = JSON.parse('{"jobId":"j","fileName":"items.csv","path":"/home/u/items.csv"}');
   expect(Object.keys(start)).toEqual(["jobId", "fileName", "path"]);
+});
+
+// Literal JSON of the Rust serde test explain_wire_names (driver/mongo/explain.rs).
+test("ExplainResult fixture", () => {
+  const r: ExplainResult = JSON.parse(
+    '{"summary":{"returned":1,"docsExamined":2,"keysExamined":null,"millis":3,"indexes":["a_1"],"collectionScan":false,"inMemorySort":true,"summarised":true},"plan":[{"depth":0,"stage":"IXSCAN","index":"a_1"}],"planCut":false,"textsCut":false,"rawEjson":"{}","rawCut":false,"replyBytes":5,"stopped":null}',
+  );
+  expect(r).toEqual({
+    summary: {
+      returned: 1,
+      docsExamined: 2,
+      keysExamined: null,
+      millis: 3,
+      indexes: ["a_1"],
+      collectionScan: false,
+      inMemorySort: true,
+      summarised: true,
+    },
+    plan: [{ depth: 0, stage: "IXSCAN", index: "a_1" }],
+    planCut: false,
+    textsCut: false,
+    rawEjson: "{}",
+    rawCut: false,
+    replyBytes: 5,
+    stopped: null,
+  } satisfies ExplainResult);
+});
+
+// The JSON the Rust tests export_wire_names (driver/mongo/export.rs) and
+// requests_take_no_path_and_are_checked (transfer/documents.rs) read.
+test("DocExportRequest fixtures", () => {
+  const requests: DocExportRequest[] = [
+    {
+      object: { schema: "db", name: "orders" },
+      query: { filter: "{a: 1}", project: "", sort: "", collation: "", hint: "", skip: null, limit: null, maxTimeMs: null },
+      scope: { kind: "all" },
+      format: { kind: "csv", fields: ["_id", "a"] },
+    },
+    {
+      object: { schema: null, name: "orders" },
+      query: { filter: "", project: "", sort: "", collation: "", hint: "", skip: null, limit: null, maxTimeMs: null },
+      scope: { kind: "page", offset: 50, limit: 25 },
+      format: { kind: "jsonCanonical" },
+    },
+  ];
+  expect(JSON.parse(JSON.stringify(requests[0]))).toEqual({
+    object: { schema: "db", name: "orders" },
+    query: { filter: "{a: 1}", project: "", sort: "", collation: "", hint: "", skip: null, limit: null, maxTimeMs: null },
+    scope: { kind: "all" },
+    format: { kind: "csv", fields: ["_id", "a"] },
+  });
+  expect(requests[1].scope).toEqual({ kind: "page", offset: 50, limit: 25 });
+  const formats: DocExportFormat[] = [{ kind: "jsonRelaxed" }, { kind: "jsonCanonical" }, { kind: "csv", fields: [] }];
+  expect(formats.map((f) => f.kind)).toEqual(["jsonRelaxed", "jsonCanonical", "csv"]);
 });
 
 // transfer/export.rs ExportRequest: the same JSON as its Rust test request_shapes.

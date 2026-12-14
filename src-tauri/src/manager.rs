@@ -62,6 +62,7 @@ use crate::driver::processes::{
 };
 use crate::driver::meta::TableInfo;
 use crate::driver::mongo::bson_value::DocFormat;
+use crate::driver::mongo::explain::ExplainResult;
 use crate::driver::mongo::info::{CollectionInfo, DbStats};
 use crate::driver::mongo::query::{DocumentPage, DocumentQuery};
 use crate::driver::query::{
@@ -3412,6 +3413,24 @@ impl SessionManager {
     ) -> AppResult<CollectionInfo> {
         self.document_read(workspace_id, obj, |docs| async move {
             docs.collection_info(obj).await
+        })
+        .await
+    }
+
+    /// How the server runs the page `documents_page(obj, q, offset, limit)` reads: the
+    /// explain of that same `find` (see [`DocumentSession::explain`]). One of the
+    /// collection's reads: [`Self::documents_cancel`] of `obj` stops it. Not recorded in the
+    /// recent queries.
+    pub async fn documents_explain(
+        &self,
+        workspace_id: &str,
+        obj: &ObjectRef,
+        q: &DocumentQuery,
+        offset: u64,
+        limit: u32,
+    ) -> AppResult<ExplainResult> {
+        self.document_read(workspace_id, obj, |docs| async move {
+            docs.explain(obj, q, offset, limit).await
         })
         .await
     }
