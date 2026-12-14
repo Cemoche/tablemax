@@ -31,7 +31,9 @@ pub fn resolve_ssh_target(
     if ssh.host.trim().is_empty() {
         return Err(AppError::new(ErrorKind::Invalid, "ssh host required"));
     }
-    let resolved = config.resolve(&ssh.host)?;
+    // The form's port and user go in first, so `%p` / `%r` of an `IdentityFile` expand to
+    // the values actually used, as `ssh -p … -l …` does.
+    let resolved = config.resolve_with(&ssh.host, ssh.port, non_empty(ssh.user.as_deref()))?;
     let user = non_empty(ssh.user.as_deref())
         .or(non_empty(resolved.user.as_deref()))
         .ok_or_else(|| AppError::new(ErrorKind::Invalid, "ssh user required"))?
@@ -190,6 +192,29 @@ mod tests {
             key_of(&s, &config).unwrap(),
             PathBuf::from("/elsewhere/key")
         );
+    }
+
+    /// `%p` and `%r` in an `IdentityFile` follow the form's port and user, as `ssh -p
+    /// 2222 -l al` expands them (#375).
+    #[test]
+    fn identity_file_tokens_follow_the_form_overrides() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        touch(&h.join("keys/k_2222_al"));
+        touch(&h.join("keys/k_2200_cfg"));
+        let config = SshConfigFile::parse(
+            "Host bastion\n  Port 2200\n  User cfg\n  IdentityFile ~/keys/k_%p_%r\n",
+            h,
+        );
+        let mut s = ssh(SshAuth::Key);
+        let key = |s: &SshSettings| match resolve_ssh_target(s, &config, Some(h), None).unwrap() {
+            SshTarget { auth: SshAuthMaterial::Key { path, .. }, port, .. } => (path, port),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(key(&s), (h.join("keys/k_2200_cfg"), 2200));
+        s.port = Some(2222);
+        s.user = Some("al".into());
+        assert_eq!(key(&s), (h.join("keys/k_2222_al"), 2222));
     }
 
     #[test]

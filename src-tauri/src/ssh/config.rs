@@ -1,5 +1,11 @@
 //! Minimal `~/.ssh/config` resolver: Host/Match blocks, Include, first value wins.
 //!
+//! Follows OpenSSH (checked with `ssh -G`): `Host` patterns match the alias as typed,
+//! case-sensitively; the resolved host name is lower-cased; `HostName` takes `%%` / `%h`
+//! only and `IdentityFile` the tokens ssh_config(5) lists, expanded with the effective port
+//! and user (form overrides included). A token this reader cannot expand is an error, never
+//! left in the path. `Match` blocks are skipped: their settings apply to no host.
+//!
 //! The config and the files it includes are read through one handle each, regular files
 //! only, bounded in size ([`SSH_CONFIG_MAX`] each, [`SSH_CONFIG_TOTAL_MAX`] together), in
 //! number and in depth (`ssh::read_bounded`): a FIFO, a device or a huge file is reported
@@ -85,9 +91,11 @@ fn split_line(line: &str) -> Option<(String, Vec<String>)> {
     Some((key, args))
 }
 
+/// `*` / `?` matching, case-sensitive like OpenSSH's `match_pattern` (`Host` lines) and
+/// glob(3) (`Include`).
 fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.to_lowercase().chars().collect();
-    let t: Vec<char> = text.to_lowercase().chars().collect();
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
     // Iterative matching: remember only the last `*` and retry from there (O(n*m) worst case).
     let (mut pi, mut ti) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
@@ -141,7 +149,7 @@ fn include_paths(arg: &str, home: &Path) -> Vec<PathBuf> {
     let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
         return Vec::new();
     };
-    if !name.contains('*') {
+    if !name.contains(['*', '?']) {
         return vec![path];
     }
     let Some(dir) = path.parent() else { return Vec::new() };
@@ -307,18 +315,24 @@ impl SshConfigFile {
     /// Fails with `ErrorKind::Invalid` when a `Port` of an applying block is not 1..=65535
     /// (OpenSSH refuses to connect then), with `ErrorKind::Io` when a file of the config
     /// could not be read.
+    /// [`Self::resolve_with`] without overrides.
     pub fn resolve(&self, alias: &str) -> AppResult<ResolvedHost> {
+        self.resolve_with(alias, None, None)
+    }
+
+    /// The host `alias` resolves to, as `ssh -p <port> -l <user> <alias>` would: `port` and
+    /// `user` (the form's) win over the config, and `IdentityFile` tokens are expanded with
+    /// the effective values. The returned `host_name` is lower-cased, as by `ssh`.
+    pub fn resolve_with(&self, alias: &str, port_override: Option<u16>, user_override: Option<&str>) -> AppResult<ResolvedHost> {
         if let Some(problem) = &self.problem {
             return Err(AppError::new(ErrorKind::Io, format!("cannot read the ssh config: {problem}")));
         }
         let (mut host_name, mut port, mut user) = (None, None, None);
-        let mut identities: Vec<String> = Vec::new();
+        let mut identities: Vec<(&String, &Origin)> = Vec::new();
         for block in self.blocks.iter().filter(|b| Self::block_applies(b, alias)) {
             for (key, value, origin) in &block.options {
                 match key.as_str() {
-                    "hostname" if host_name.is_none() => {
-                        host_name = Some(value.replace("%h", alias))
-                    }
+                    "hostname" if host_name.is_none() => host_name = Some((value, origin)),
                     "port" => {
                         let parsed = value.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(|| {
                             AppError::new(
@@ -329,20 +343,42 @@ impl SshConfigFile {
                         port.get_or_insert(parsed);
                     }
                     "user" if user.is_none() => user = Some(value.clone()),
-                    "identityfile" => identities.push(value.clone()),
+                    "identityfile" => identities.push((value, origin)),
                     _ => {}
                 }
             }
         }
-        let host_name = host_name.unwrap_or_else(|| alias.to_string());
-        let port = port.unwrap_or(22);
+        // ssh(1): HostName accepts `%%` and `%h` (the alias as typed); the result, or the
+        // alias itself, is then lower-cased.
+        let host_name = match host_name {
+            Some((raw, origin)) => expand_tokens(raw, &[('h', alias)])
+                .map_err(|e| token_error(origin, "HostName", &e))?,
+            None => alias.to_string(),
+        }
+        .to_ascii_lowercase();
+        let port = port_override.or(port).unwrap_or(22);
+        let user = user_override.map(str::to_owned).or(user);
+        let remote = user.clone().unwrap_or_else(local_user);
+        let (port_text, home_text, local) = (port.to_string(), self.home.to_string_lossy(), local_user());
+        let values: [(char, &str); 6] = [
+            ('h', &host_name),
+            ('n', alias),
+            ('p', &port_text),
+            ('r', &remote),
+            ('u', &local),
+            ('d', &home_text),
+        ];
         let identity_files = identities
-            .iter()
-            .map(|raw| {
-                let remote = user.clone().unwrap_or_else(local_user);
-                expand_tilde(&expand_tokens(raw, &host_name, port, &remote), &self.home)
+            .into_iter()
+            .map(|(raw, origin)| {
+                // `~` first, then the tokens, as ssh.c does (`tilde_expand_filename`, then
+                // `default_client_percent_dollar_expand`).
+                let tilde = expand_tilde(raw, &self.home);
+                expand_tokens(&tilde.to_string_lossy(), &values)
+                    .map(PathBuf::from)
+                    .map_err(|e| token_error(origin, "IdentityFile", &e))
             })
-            .collect();
+            .collect::<AppResult<_>>()?;
         Ok(ResolvedHost { host_name, port, user, identity_files })
     }
 
@@ -358,7 +394,9 @@ impl SshConfigFile {
     }
 }
 
-fn expand_tokens(raw: &str, host: &str, port: u16, remote_user: &str) -> String {
+/// Expands `%%` and the tokens of `values`; any other token (or a lone `%` at the end) is
+/// an error naming it, as OpenSSH's `percent_expand` fails on it.
+fn expand_tokens(raw: &str, values: &[(char, &str)]) -> Result<String, String> {
     let mut out = String::new();
     let mut chars = raw.chars();
     while let Some(c) = chars.next() {
@@ -367,19 +405,20 @@ fn expand_tokens(raw: &str, host: &str, port: u16, remote_user: &str) -> String 
             continue;
         }
         match chars.next() {
-            Some('h') => out.push_str(host),
-            Some('p') => out.push_str(&port.to_string()),
-            Some('r') => out.push_str(remote_user),
-            Some('u') => out.push_str(&local_user()),
             Some('%') => out.push('%'),
-            Some(other) => {
-                out.push('%');
-                out.push(other);
-            }
-            None => out.push('%'),
+            Some(t) => match values.iter().find(|(k, _)| *k == t) {
+                Some((_, v)) => out.push_str(v),
+                None if "CijkLl".contains(t) => return Err(format!("token %{t} is not supported")),
+                None => return Err(format!("unknown token %{t}")),
+            },
+            None => return Err("a lone % at the end".into()),
         }
     }
-    out
+    Ok(out)
+}
+
+fn token_error(origin: &Origin, keyword: &str, problem: &str) -> AppError {
+    AppError::new(ErrorKind::Invalid, format!("{} line {}: {keyword}: {problem}", origin.label, origin.line))
 }
 
 /// `~/.ssh/config`; a missing file yields an empty config, an unreadable one a config whose
@@ -547,7 +586,8 @@ mod tests {
         let start = std::time::Instant::now();
         assert!(!glob_match(&pat, &text));
         assert!(glob_match("*a*a*a", &text));
-        assert!(glob_match("a*?c", "ABXc"));
+        assert!(glob_match("a*?c", "aBXc"));
+        assert!(!glob_match("a*?c", "ABXc"));
         assert!(!glob_match("a?", "a"));
         assert!(glob_match("**", ""));
         assert!(start.elapsed() < std::time::Duration::from_secs(1));
@@ -656,6 +696,110 @@ mod tests {
         let dir = home_with_config(b"Include adir\nHost h\n  Port 2200\n");
         std::fs::create_dir(dir.path().join(".ssh").join("adir")).unwrap();
         assert_eq!(load_home(dir.path()).resolve("h").unwrap().port, 2200);
+    }
+
+    /// `Host` patterns against the alias, each row checked with `ssh -G -F <config> <alias>`
+    /// (OpenSSH 10.0p2): `readconf.c` matches with `match_pattern`, case-sensitive on both
+    /// sides (the alias is lower-cased only AFTER the config is read), one pattern per
+    /// whitespace-separated word (a comma is not a separator on a `Host` line), and a
+    /// negated pattern that matches rejects the whole line.
+    #[test]
+    fn host_patterns_match_like_openssh() {
+        // (config, alias, user that `ssh -G` prints: Some = the block applied)
+        let table: &[(&str, &str, Option<&str>)] = &[
+            ("Host Prod-*\n  User up\n", "prod-db", None),
+            ("Host Prod-*\n  User up\n", "Prod-db", Some("up")),
+            ("Host Prod-*\n  User up\n", "PROD-db", None),
+            ("Host prod-*\n  User low\n", "PROD-DB", None),
+            ("Host H\n  User up\n", "h", None),
+            ("Host H\n  User up\n", "H", Some("up")),
+            ("Host a?c\n  User q\n", "abc", Some("q")),
+            ("Host a?c\n  User q\n", "ac", None),
+            ("Host *.prod !db.prod\n  User ops\n", "api.prod", Some("ops")),
+            ("Host *.prod !db.prod\n  User ops\n", "db.prod", None),
+            // `DB.PROD` matches neither `*.prod` nor `!db.prod` (case), so no block.
+            ("Host *.prod !db.prod\n  User ops\n", "DB.PROD", None),
+            ("Host *.prod !DB.prod\n  User ops\n", "db.prod", Some("ops")),
+            ("Host !x\n  User neg\n", "y", None),
+            ("Host a,b c\n  User lst\n", "a", None),
+            ("Host a,b c\n  User lst\n", "c", Some("lst")),
+            ("Host a,b c\n  User lst\n", "a,b", Some("lst")),
+        ];
+        for (config, alias, user) in table {
+            let got = SshConfigFile::parse(config, home()).resolve(alias).unwrap().user;
+            assert_eq!(got.as_deref(), *user, "{config:?} with alias {alias:?}");
+        }
+    }
+
+    /// `HostName` accepts `%%` and `%h` only (ssh_config(5), TOKENS); `%h` is the alias as
+    /// typed, and the result is lower-cased (`ssh.c` main: `lowercase(host)`). Another
+    /// token makes `ssh` fail ("percent_expand: unknown key %p"), so it is refused here.
+    #[test]
+    fn host_name_tokens_and_case_follow_openssh() {
+        let table: &[(&str, &str, &str)] = &[
+            ("Host H\n  HostName %h.Int\n", "H", "h.int"),
+            ("Host h\n  HostName x%%y\n", "h", "x%y"),
+            ("Host h\n  HostName x%%h\n", "h", "x%h"),
+            ("Host h\n  HostName Real.Example\n", "h", "real.example"),
+            ("", "Mixed.Example", "mixed.example"),
+        ];
+        for (config, alias, want) in table {
+            let got = SshConfigFile::parse(config, home()).resolve(alias).unwrap().host_name;
+            assert_eq!(got, *want, "{config:?} with alias {alias:?}");
+        }
+        for token in ["%p", "%r", "%n", "%d", "%q", "%"] {
+            let c = SshConfigFile::parse(&format!("Host h\n  HostName a{token}\n"), home());
+            let e = c.resolve("h").unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{token}");
+            assert!(e.message.starts_with("ssh config line 2: HostName: "), "{}", e.message);
+        }
+        // Only the HostName that is kept (first value wins) is expanded.
+        let c = SshConfigFile::parse("Host h\n  HostName ok\nHost *\n  HostName bad%p\n", home());
+        assert_eq!(c.resolve("h").unwrap().host_name, "ok");
+    }
+
+    /// `IdentityFile` tokens, expanded after every override, as `ssh -v` shows them
+    /// (`identity file …` lines; ProxyCommand `false`, nothing contacted): `%p` is the
+    /// effective port (`-p`, else `Port`, else 22), `%r` the effective user, `%h` the
+    /// lower-cased HostName, `%n` the alias as typed, `%d` the home directory.
+    #[test]
+    fn identity_file_tokens_use_the_effective_values() {
+        let config = "Host h\n  HostName Real.Example\n  Port 2200\n  User bob\n  IdentityFile ~/k_%p_%h_%r_%n_%%\n  IdentityFile %d/x\n";
+        let c = SshConfigFile::parse(config, home());
+        let ids = |port, user| c.resolve_with("h", port, user).unwrap().identity_files;
+        assert_eq!(ids(None, None)[0], PathBuf::from("/home/u/k_2200_real.example_bob_h_%"));
+        assert_eq!(ids(Some(2222), Some("al"))[0], PathBuf::from("/home/u/k_2222_real.example_al_h_%"));
+        assert_eq!(ids(Some(22), None)[0], PathBuf::from("/home/u/k_22_real.example_bob_h_%"));
+        assert_eq!(ids(None, None)[1], PathBuf::from("/home/u/x"));
+        let r = c.resolve_with("h", Some(2222), Some("al")).unwrap();
+        assert_eq!((r.port, r.user.as_deref()), (2222, Some("al")));
+        // Without any Port the default 22.
+        let c = SshConfigFile::parse("Host h\n  IdentityFile ~/k_%p\n", home());
+        assert_eq!(c.resolve("h").unwrap().identity_files, vec![PathBuf::from("/home/u/k_22")]);
+    }
+
+    /// A token OpenSSH does not know makes `ssh` fail ("unknown key %q"); one it knows but
+    /// this reader cannot compute (`%C`, `%i`, `%j`, `%k`, `%L`, `%l`) is refused too: a
+    /// literal path would make the app pick another key than `ssh` does.
+    #[test]
+    fn identity_file_with_an_unknown_or_unsupported_token_is_refused() {
+        for token in ["%q", "%C", "%i", "%j", "%k", "%L", "%l", "%"] {
+            let c = SshConfigFile::parse(&format!("Host h\n  IdentityFile ~/k_{token}\n"), home());
+            let e = c.resolve("h").unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{token}");
+            assert!(e.message.starts_with("ssh config line 2: IdentityFile: "), "{}", e.message);
+        }
+    }
+
+    /// `Include` globs like glob(3): `?` too, case-sensitive (checked with `ssh -G`).
+    #[test]
+    fn include_globs_question_mark_and_case() {
+        let dir = home_with_config(b"Include conf?\nInclude Other*\n");
+        std::fs::write(dir.path().join(".ssh").join("conf1"), "Host h\n  User inc\n").unwrap();
+        std::fs::write(dir.path().join(".ssh").join("other"), "Host k\n  User kk\n").unwrap();
+        let c = load_home(dir.path());
+        assert_eq!(c.resolve("h").unwrap().user.as_deref(), Some("inc"));
+        assert_eq!(c.resolve("k").unwrap().user, None);
     }
 
     /// An `Include` naming a file that does not exist is ignored, as OpenSSH does.
