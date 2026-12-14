@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import { TIP_ATTR, TIP_OVERFLOW_ATTR } from "../../lib/tooltip";
-import type { KillAction, KillOutcome, ProcessInfo, ProcessList } from "../../lib/types";
+import type { KillAction, KillOutcome, KillStatement, KillTarget, ProcessInfo, ProcessList } from "../../lib/types";
 import { useConnections } from "../../stores/connections";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { expectModalFocus } from "../../test/modalFocus";
@@ -34,6 +34,7 @@ const workspace = (over: Partial<Workspace> = {}): Workspace => ({
 
 const proc = (id: number, over: Partial<ProcessInfo> = {}): ProcessInfo => ({
   id,
+  started: 1_765_200_000_000_000 + id,
   user: "app",
   host: "10.0.0.5:51000",
   database: "shop",
@@ -44,6 +45,7 @@ const proc = (id: number, over: Partial<ProcessInfo> = {}): ProcessInfo => ({
   transactionSeconds: null,
   query: `SELECT ${id}`,
   idle: false,
+  running: true,
   background: false,
   ...over,
 });
@@ -52,7 +54,7 @@ const listOf = (processes: ProcessInfo[], truncated = false): ProcessList => ({ 
 
 const sample = [
   proc(11, { seconds: 40, query: "UPDATE orders SET paid = true", user: "billing" }),
-  proc(12, { seconds: 900, idle: true, state: "idle", query: "COMMIT" }),
+  proc(12, { seconds: 900, idle: true, running: false, state: "idle", query: "COMMIT" }),
   proc(13, { seconds: null, background: true, user: null, host: null, database: null, state: null, query: null }),
   proc(14, { seconds: 5, database: "audit", user: "reporting", wait: "Lock: transactionid" }),
   proc(15, { seconds: 12 }),
@@ -487,16 +489,25 @@ const K = S.kill;
 /** What the backend answers: marked, so a statement written by the interface would not match. */
 const sql = (action: KillAction, id: number) =>
   `/* backend */ SELECT ${action === "query" ? "pg_cancel_backend" : "pg_terminate_backend"}(${id})`;
+const stmt = (action: KillAction, id: number): KillStatement => ({ id, sql: sql(action, id), background: false });
 const done = (action: KillAction, id: number, error: string | null = null): KillOutcome => ({
   id,
   sql: sql(action, id),
+  kind: error === null ? "killed" : "failed",
   error,
 });
+/** The targets the backend is sent for `ids`: each with the start the list showed. */
+const tg = (...ids: number[]): KillTarget[] => ids.map((id) => ({ id, started: 1_765_200_000_000_000 + id }));
+/** The arguments of a confirmed kill of `ids`: their targets and the statements confirmed. */
+const killCall = (action: KillAction, ...ids: number[]) =>
+  ["s1", tg(...ids), action, true, ids.map((id) => sql(action, id))] as const;
 
 /** A backend that previews and kills whatever it is asked. */
 function killingBackend() {
-  vi.mocked(ipc.processesKillSql).mockImplementation(async (_s, ids, action) => ids.map((id) => sql(action, id)));
-  vi.mocked(ipc.processesKill).mockImplementation(async (_s, ids, action) => ids.map((id) => done(action, id)));
+  vi.mocked(ipc.processesKillSql).mockImplementation(async (_s, targets, action) =>
+    targets.map((t) => stmt(action, t.id)),
+  );
+  vi.mocked(ipc.processesKill).mockImplementation(async (_s, targets, action) => targets.map((t) => done(action, t.id)));
 }
 
 const listDialog = () => screen.getByRole("dialog", { name: S.title });
@@ -549,7 +560,7 @@ test("confirm_shows_backend_statements", async () => {
   await userEvent.click(killButton("query"));
   // Asked from the backend for the ids selected, on the list's session: display only.
   expect(ipc.processesKillSql).toHaveBeenCalledTimes(1);
-  expect(ipc.processesKillSql).toHaveBeenCalledWith("s1", [11, 15], "query");
+  expect(ipc.processesKillSql).toHaveBeenCalledWith("s1", tg(11, 15), "query");
   const box = confirmation("query", 2);
   expect(linesOf(box)).toEqual([
     expect.stringContaining(sql("query", 11)),
@@ -567,7 +578,7 @@ test("confirm_kills_with_confirmed_and_refreshes", async () => {
   await open();
   select(11, 15);
   await userEvent.click(killButton("connection"));
-  expect(ipc.processesKillSql).toHaveBeenCalledWith("s1", [11, 15], "connection");
+  expect(ipc.processesKillSql).toHaveBeenCalledWith("s1", tg(11, 15), "connection");
   // Read for the check: both are still there. Read after the kill: both are gone.
   vi.mocked(ipc.processesList)
     .mockResolvedValueOnce(listOf(sample))
@@ -575,7 +586,7 @@ test("confirm_kills_with_confirmed_and_refreshes", async () => {
   await userEvent.click(within(confirmation("connection", 2)).getByRole("button", { name: K.confirm.connection(2) }));
 
   expect(ipc.processesKill).toHaveBeenCalledTimes(1);
-  expect(ipc.processesKill).toHaveBeenCalledWith("s1", [11, 15], "connection", true);
+  expect(ipc.processesKill).toHaveBeenCalledWith(...killCall("connection", 11, 15));
   // Checked right before, on the list's session, and refreshed once after.
   expect(serverCalls()).toEqual(["list", "list", "kill", "list"]);
   noConfirmation();
@@ -656,7 +667,7 @@ test("selection_follows_ids_across_refresh", async () => {
   expect(shownIds()).toEqual([15, 20, 11]);
   expect(selectedIds()).toEqual([15]);
   await userEvent.click(killButton("query"));
-  expect(ipc.processesKillSql).toHaveBeenCalledWith("s1", [15], "query");
+  expect(ipc.processesKillSql).toHaveBeenCalledWith("s1", tg(15), "query");
   expect(linesOf(confirmation("query", 1))).toEqual([expect.stringContaining(sql("query", 15))]);
 });
 
@@ -691,7 +702,7 @@ test("the targets are frozen while the confirmation is open: the list changing u
   fireEvent.click(within(box).getByRole("button", { name: K.confirm.connection(2) }));
   await act(async () => {});
   expect(ipc.processesKill).toHaveBeenCalledTimes(1);
-  expect(ipc.processesKill).toHaveBeenCalledWith("s1", [11, 15], "connection", true);
+  expect(ipc.processesKill).toHaveBeenCalledWith(...killCall("connection", 11, 15));
   expect(linesOf(within(results()).getByRole("status"))).toEqual([
     K.killedLine.connection(11),
     K.killedLine.connection(15),
@@ -706,7 +717,7 @@ test("a process that ended while the confirmation was open is not sent, and says
   vi.mocked(ipc.processesList).mockResolvedValue(listOf([proc(15, { seconds: 14 }), proc(14, { seconds: 60 })]));
   await userEvent.click(within(confirmation("connection", 2)).getByRole("button", { name: K.confirm.connection(2) }));
   expect(ipc.processesKill).toHaveBeenCalledTimes(1);
-  expect(ipc.processesKill).toHaveBeenCalledWith("s1", [15], "connection", true);
+  expect(ipc.processesKill).toHaveBeenCalledWith(...killCall("connection", 15));
   const alert = within(results()).getByRole("alert");
   expect(alert).toHaveTextContent(K.summary(1, 1));
   expect(linesOf(alert)).toEqual([K.failedLine(11, K.gone)]);
@@ -742,7 +753,7 @@ test("the targets are read again before the kill: a list minutes old is never tr
 
   // A read between the confirmation and the kill, then only the session confirmed is sent.
   expect(serverCalls()).toEqual(["list", "list", "kill", "list"]);
-  expect(ipc.processesKill).toHaveBeenCalledWith("s1", [11], "connection", true);
+  expect(ipc.processesKill).toHaveBeenCalledWith(...killCall("connection", 11));
   const alert = within(results()).getByRole("alert");
   expect(alert).toHaveTextContent(K.summary(1, 1));
   expect(linesOf(alert)).toEqual([K.failedLine(15, K.otherSession)]);
@@ -771,7 +782,7 @@ test("Kill Query on a session that went idle, or runs another statement, sends n
   // Both statements ended meanwhile: 11 is idle, 15 runs something else.
   vi.mocked(ipc.processesList).mockResolvedValue(
     listOf([
-      proc(11, { seconds: 2, user: "billing", query: "UPDATE orders SET paid = true", state: "idle", idle: true }),
+      proc(11, { seconds: 2, user: "billing", query: "UPDATE orders SET paid = true", state: "idle", idle: true, running: false }),
       proc(15, { seconds: 1, query: "SELECT now()" }),
     ]),
   );
@@ -788,7 +799,7 @@ test("Kill Query on a session that went idle, or runs another statement, sends n
   await userEvent.click(killButton("connection"));
   await userEvent.click(within(confirmation("connection", 2)).getByRole("button", { name: K.confirm.connection(2) }));
   expect(ipc.processesKill).toHaveBeenCalledTimes(1);
-  expect(ipc.processesKill).toHaveBeenCalledWith("s1", [11, 15], "connection", true);
+  expect(ipc.processesKill).toHaveBeenCalledWith(...killCall("connection", 11, 15));
 });
 
 test("after the list reconnected, the ids frozen on the old session are not sent to the new one", async () => {
@@ -845,7 +856,7 @@ test("on a prod connection under safe mode the kill goes through the confirmatio
 
   await userEvent.click(within(box).getByRole("button", { name: K.confirm.query(1) }));
   // Confirmed by the user: the backend's guard lets it through.
-  expect(ipc.processesKill).toHaveBeenCalledWith("s1", [11], "query", true);
+  expect(ipc.processesKill).toHaveBeenCalledWith(...killCall("query", 11));
 });
 
 test("the mode shown is the one enforced now: a saved connection made stricter since the workspace opened", async () => {
@@ -972,12 +983,12 @@ test("a preview that fails or does not match the selection opens no confirmation
   expect(within(results()).getByRole("alert")).toHaveTextContent(K.previewFailed("process id out of range"));
 
   // One statement for two processes: what would run cannot be shown, so nothing is asked.
-  vi.mocked(ipc.processesKillSql).mockResolvedValueOnce([sql("query", 11)]);
+  vi.mocked(ipc.processesKillSql).mockResolvedValueOnce([stmt("query", 11)]);
   await userEvent.click(killButton("query"));
   noConfirmation();
   expect(within(results()).getByRole("alert")).toHaveTextContent(K.previewFailed(K.previewMismatch));
   // Two statements, but for the wrong processes: the same.
-  vi.mocked(ipc.processesKillSql).mockResolvedValueOnce([sql("query", 15), sql("query", 11)]);
+  vi.mocked(ipc.processesKillSql).mockResolvedValueOnce([stmt("query", 15), stmt("query", 11)]);
   await userEvent.click(killButton("query"));
   noConfirmation();
   expect(within(results()).getByRole("alert")).toHaveTextContent(K.previewFailed(K.previewMismatch));

@@ -53,16 +53,20 @@ use crate::driver::catalog::{CATALOG_TTL, Catalog, CatalogCache, DbRoutine};
 use crate::driver::ddl::{self, AlterOp, DdlContext, DdlPlan, StructureOutcome, StructurePreview};
 use crate::driver::dml::{
     ApplyOutcome, RowChange, RowKey, STALE_ROW, build_cell_size, build_cell_value, build_change,
-    render_preview, suggests_schema_change,
+    build_probe, nothing_sent, render_preview, suggests_schema_change,
 };
 use crate::driver::cancel::StatementCancel;
 use crate::driver::graph::SchemaGraph;
+use crate::driver::processes::{
+    self, KillAction, KillOutcome, KillOutcomeKind, KillStatement, KillTarget, ProcessList,
+};
 use crate::driver::meta::TableInfo;
 use crate::driver::mongo::bson_value::DocFormat;
+use crate::driver::mongo::info::{CollectionInfo, DbStats};
 use crate::driver::mongo::query::{DocumentPage, DocumentQuery};
 use crate::driver::query::{
-    Filter, FilterCombine, Statement, WherePreview, build_filtered_count, build_page, read_count,
-    where_preview,
+    Filter, FilterCombine, Statement, TablePage, WherePreview, build_filtered_count, build_page,
+    read_count, split_row_ids, where_preview,
 };
 use crate::driver::{
     self, AnySession, Canceller, Capabilities, ConnectParams, Dialect, DocumentSession, DriverKind,
@@ -73,6 +77,7 @@ use crate::error::{AppError, AppResult, ErrorKind};
 use crate::flags;
 use crate::history::{self, HistoryEntry, NewHistoryEntry};
 use crate::import::{self, IMPORT_TTL, ImportPreview, ImportResult, LastPick, PendingImports};
+use crate::mongo_queries::{self, SavedMongoQuery};
 use crate::safety::{self, SafeMode};
 use crate::saved_queries::{self, SavedQuery};
 use crate::secrets::{SecretKey, SecretKind, SecretStore};
@@ -88,17 +93,27 @@ use crate::traffic::{RateWindow, Throughput, Traffic};
 use crate::transfer::jobs::Transfers;
 use crate::value::{CellValue, MAX_EDIT_BYTES, filtered_count_cap};
 
+mod board_sessions;
+pub use board_sessions::{BOARD_QUERY_RUNNING, BOARD_SESSION_CLOSED, MAX_BOARD_SESSIONS};
+
 /// `changes_apply` while another commit of the same workspace is running.
 pub const COMMIT_ALREADY_RUNNING: &str = "a commit is already running in this workspace";
 /// `reconnect_workspace` while a grid commit of the workspace is running.
 pub const RECONNECT_DURING_COMMIT: &str = "a commit is running in this workspace";
 /// A grid commit, a second reconnect or a new SQL session while the workspace reconnects.
 pub const RECONNECT_RUNNING: &str = "the workspace is reconnecting";
+/// A transfer job asked for on one database while the workspace switched to another, and
+/// the first one cannot be reconnected to by name (`SessionManager::open_job_session_on`).
+pub const DATABASE_SWITCHED: &str =
+    "the workspace switched to another database meanwhile: start the transfer again";
 
 /// How often a pending cancel is re-sent while the statement is still running.
 pub const CANCEL_RESEND_INTERVAL: Duration = Duration::from_millis(100);
 /// Upper bound on how long `cancel` keeps re-sending.
 pub const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a commit that sent nothing waits for a fresh browse connection to send its
+/// statements once more (`changes_apply`); past it, the outcome says nothing was written.
+pub const RETRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Upper bound on waiting for a connection to close: a driver's close may wait for the
 /// statement in flight (MySQL takes the connection lock), which may ignore its cancel.
 /// Closing a busy session first cancels (up to [`CANCEL_TIMEOUT`]), so it takes up to
@@ -397,6 +412,12 @@ struct SqlSession {
     /// Cancel loops still alive on this session (they may outlive their batch while a
     /// re-sent cancel is in flight); a new batch waits for them before its first statement.
     resend_loops: AtomicUsize,
+    /// A metrics board session (`board_sessions.rs`): it only runs `board_query`, and
+    /// nothing but `board_query`, `cancel` and `close_sql_session` reaches it.
+    board: Option<board_sessions::BoardSession>,
+    /// Process List: what the last `processes_list` on this session read, the only
+    /// processes a kill through it may target. Short lock, never held across `.await`.
+    listed: Mutex<processes::Listed>,
 }
 
 impl SqlSession {
@@ -407,11 +428,17 @@ impl SqlSession {
             session,
             current: Mutex::new(None),
             resend_loops: AtomicUsize::new(0),
+            board: None,
+            listed: Mutex::new(processes::Listed::default()),
         }
     }
 
     fn current(&self) -> MutexGuard<'_, Option<Arc<BatchCtl>>> {
         self.current.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn listed(&self) -> MutexGuard<'_, processes::Listed> {
+        self.listed.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -467,6 +494,9 @@ impl Drop for EndResendLoop<'_> {
 struct State {
     workspaces: HashMap<String, Workspace>,
     sessions: HashMap<String, Arc<SqlSession>>,
+    /// Board sessions being opened, by workspace id: each holds a slot of
+    /// `MAX_BOARD_SESSIONS` from before it connects (`board_sessions.rs`).
+    board_reservations: HashMap<String, usize>,
     /// The window (label) each open workspace belongs to, by workspace id: written with
     /// the workspace ([`Opening::settle`], the only place a workspace is inserted) and
     /// removed with it ([`State::take_workspace`]). A workspace without an entry cannot
@@ -599,11 +629,19 @@ pub struct SessionManager {
     transfers: Arc<Transfers>,
     /// Document reads in flight, for [`Self::documents_cancel`].
     doc_reads: DocReads,
+    /// Users reads in flight, for [`Self::users_cancel`].
+    users_reads: UsersReads,
     /// Held (inside the blocking work, never across an `.await`) by a save or a delete of
     /// a connection, which writes the keyring then the row, and by each keyring read with
     /// its identity check ([`Self::bound_secret`]): a read never sees a connection half
     /// saved, its old identity with its new secret.
     identity: Arc<Mutex<()>>,
+    /// Set once the saved connections were checked for a password in a saved field
+    /// ([`Self::list_connections`]).
+    leaks_repaired: Arc<Mutex<bool>>,
+    /// Server-side time limit of a board query (`readonly::WIDGET_TIMEOUT`; tests shorten
+    /// it, see `board_sessions.rs`).
+    widget_timeout: Duration,
 }
 
 /// Takes the connection identity lock ([`SessionManager::identity`]).
@@ -657,7 +695,13 @@ fn check_config(cfg: &ConnectionConfig, flags: flags::AppFlags) -> AppResult<()>
     check_sqlserver_config_with(cfg, flags.sqlserver)?;
     check_clickhouse_config_with(cfg, flags.clickhouse)?;
     check_mongo_config_with(cfg, flags.mongodb)?;
-    check_redis_config_with(cfg, flags.redis)
+    check_redis_config_with(cfg, flags.redis)?;
+    // Every engine: a host that is not one (a typed URL with its password, #483) is never
+    // saved, tested nor dialed. After the engines' own checks, which say more (`srv\INSTANCE`).
+    match store::host_problem(cfg) {
+        Some(message) => Err(AppError::new(ErrorKind::Invalid, message)),
+        None => Ok(()),
+    }
 }
 
 /// [`check_config`] before anything is read or contacted to connect with `cfg` (the
@@ -1075,7 +1119,10 @@ impl SessionManager {
             catalogs: CatalogCache::new(CATALOG_TTL),
             transfers: Arc::new(Transfers::new()),
             doc_reads: DocReads::default(),
+            users_reads: UsersReads::default(),
             identity: Arc::default(),
+            leaks_repaired: Default::default(),
+            widget_timeout: driver::readonly::WIDGET_TIMEOUT,
         }
     }
 
@@ -1121,7 +1168,23 @@ impl SessionManager {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// A SQL session for statements of any kind: a board session is refused
+    /// (`boards::BOARD_SESSION_ONLY`) before anything is sent, so a command added later
+    /// cannot reuse one by mistake (its session default is read-only; see
+    /// `board_sessions.rs`).
     fn sql_entry(&self, session_id: &str) -> AppResult<Arc<SqlSession>> {
+        let entry = self.any_entry(session_id)?;
+        if entry.board.is_some() {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                boards::BOARD_SESSION_ONLY,
+            ));
+        }
+        Ok(entry)
+    }
+
+    /// A SQL session of either kind (query or board): for cancel and close only.
+    fn any_entry(&self, session_id: &str) -> AppResult<Arc<SqlSession>> {
         self.state()
             .sessions
             .get(session_id)
@@ -1129,9 +1192,41 @@ impl SessionManager {
             .ok_or_else(|| session_not_found(session_id))
     }
 
+    /// Runs `f` on the store once the saved connections were repaired of any password found
+    /// in a saved field (`store::repair_leaked_secrets`, #483; once per process, best effort:
+    /// a failure leaves them as they were, for the next call). The flag is taken inside the
+    /// blocking work, so a second window listing at the same time waits for the repair.
+    async fn after_leak_repair<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&ConnectionStore) -> AppResult<T> + Send + 'static,
+    ) -> AppResult<T> {
+        let (store, secrets, identity, done) = (
+            self.store.clone(),
+            self.secrets.clone(),
+            self.identity.clone(),
+            self.leaks_repaired.clone(),
+        );
+        blocking(move || {
+            {
+                let mut done = done.lock().unwrap_or_else(|e| e.into_inner());
+                if !*done {
+                    let _identity = lock_identity(&identity);
+                    *done = store::repair_leaked_secrets(&store, secrets.as_ref()).is_ok();
+                }
+            }
+            f(&store)
+        })
+        .await
+    }
+
+    /// The saved connections, repaired first ([`Self::after_leak_repair`]).
     pub async fn list_connections(&self) -> AppResult<Vec<ConnectionConfig>> {
-        let store = self.store.clone();
-        blocking(move || store.list()).await
+        self.after_leak_repair(|store| store.list()).await
+    }
+
+    /// The notice of the start-up repair, due once (the first window that asks gets it).
+    pub async fn repair_notice(&self) -> AppResult<store::RepairNotice> {
+        self.after_leak_repair(|store| store.take_repair_notice()).await
     }
 
     pub async fn save_connection(
@@ -1544,9 +1639,13 @@ impl SessionManager {
     ) -> AppResult<WorkspaceInfo> {
         let store = self.store.clone();
         let id = connection_id.to_string();
-        let config = blocking(move || store.get(&id)).await?;
+        let (config, rebuilt) = blocking(move || Ok((store.get(&id)?, store.is_rebuilt(&id)?))).await?;
         // A refused connection reads no keyring entry.
         check_connectable(&config, self.flags)?;
+        // Rebuilt by the start-up repair (#483): checked in its form and saved before it connects.
+        if rebuilt {
+            return Err(AppError::new(ErrorKind::Invalid, store::REBUILT_CHECK));
+        }
         let held_password = match config.password_mode {
             PasswordMode::None => None,
             _ if config.kind == DriverKind::Sqlite => None,
@@ -1784,7 +1883,7 @@ impl SessionManager {
     }
 
     /// The workspace's switched-to database (`None`: the connection's own).
-    fn workspace_database(&self, workspace_id: &str) -> AppResult<Option<String>> {
+    pub fn workspace_database(&self, workspace_id: &str) -> AppResult<Option<String>> {
         let st = self.state();
         let ws = st
             .workspaces
@@ -2026,7 +2125,7 @@ impl SessionManager {
         workspace_id: &str,
         obj: &ObjectRef,
         changes: &[RowChange],
-    ) -> AppResult<(Arc<dyn Session>, Vec<Statement>)> {
+    ) -> AppResult<(Arc<dyn Session>, Arc<TableInfo>, Vec<Statement>)> {
         let info = self.table_info(workspace_id, obj).await?;
         let browse = self.browse(workspace_id).await?;
         let d = browse.dialect();
@@ -2038,7 +2137,7 @@ impl SessionManager {
                     .map_err(|e| AppError::new(e.kind, format!("change {i}: {}", e.message)))
             })
             .collect::<AppResult<Vec<_>>>()?;
-        Ok((browse, stmts))
+        Ok((browse, info, stmts))
     }
 
     /// The SQL of each change with its values as literals, for display only.
@@ -2048,7 +2147,7 @@ impl SessionManager {
         obj: &ObjectRef,
         changes: &[RowChange],
     ) -> AppResult<Vec<String>> {
-        let (browse, stmts) = self.build_changes(workspace_id, obj, changes).await?;
+        let (browse, _, stmts) = self.build_changes(workspace_id, obj, changes).await?;
         let d = browse.dialect();
         // MySQL / MariaDB under a known NO_BACKSLASH_ESCAPES: `\` is shown single (#44).
         let escapes = d != Dialect::MySql || browse.backslash_escapes().await;
@@ -2064,8 +2163,14 @@ impl SessionManager {
     /// change drops the table's cached metadata. [`Self::changes_cancel`] interrupts it:
     /// everything is rolled back and the result is `Cancelled`. A lost connection is
     /// returned as `ConnectionLost`, an interrupted COMMIT as `Connection` (outcome
-    /// unknown either way) and the browse connection is rebuilt by the next call; a write
-    /// is never retried.
+    /// unknown either way) and the browse connection is rebuilt by the next call. A write
+    /// is never retried once a change may have reached the server; a connection found lost
+    /// before any change was sent (a server that closed it while it was idle: MySQL /
+    /// MariaDB only learn it then) is rebuilt and the same statements run once more on the
+    /// new one, under the confirmation already given, the commit slot still held, unless
+    /// the commit was cancelled meanwhile. If that is not possible either, the outcome says
+    /// nothing was written (`dml::NOTHING_SENT`). An UPDATE / DELETE that touched no row
+    /// although its row is there was skipped by the database (`dml::SKIPPED_ROW`).
     ///
     /// Safe mode: every change is a write. Unless `confirmed`, a non-empty commit the
     /// workspace's effective mode wants confirmed is refused with `ConfirmationRequired`
@@ -2099,25 +2204,96 @@ impl SessionManager {
             workspace_id,
             ctl: ctl.clone(),
         };
-        let (browse, stmts) = self.build_changes(workspace_id, obj, changes).await?;
-        *ctl.canceller.lock().unwrap_or_else(|e| e.into_inner()) = Some(browse.canceller());
-        if ctl.cancel_requested.load(SeqCst) {
-            return Err(AppError::new(ErrorKind::Cancelled, "commit cancelled"));
-        }
+        let (browse, info, stmts) = self.build_changes(workspace_id, obj, changes).await?;
+        let d = browse.dialect();
+        let probes = changes
+            .iter()
+            .map(|c| build_probe(d, &info, c))
+            .collect::<AppResult<Vec<_>>>()?;
         let expect_one: Vec<bool> = changes.iter().map(RowChange::expects_one_row).collect();
-        let outcome = match browse.apply(&stmts, &expect_one).await {
-            Ok(outcome) => outcome,
-            Err(e) => {
-                if e.kind == ErrorKind::ConnectionLost {
-                    self.mark_browse_lost(workspace_id, browse.as_ref());
-                }
-                return Err(e);
-            }
-        };
+        // The database the statements were built for, while `browse` is the workspace's.
+        let built_for = self.browse_database(workspace_id, browse.as_ref());
+        let mut outcome = self
+            .apply_on(workspace_id, &ctl, &browse, &stmts, &expect_one, &probes)
+            .await?;
+        // Nothing reached the server: the same statements, once, on a fresh connection to
+        // the same database, and only while the lost connection is still the workspace's
+        // (a connection replaced meanwhile may point elsewhere: no retry then).
+        if nothing_sent(&outcome)
+            && let Some(database) = built_for
+            && self.browse_database(workspace_id, browse.as_ref()).as_ref() == Some(&database)
+            && let Some(fresh) = self.retry_browse(workspace_id, &ctl).await?
+            && fresh.dialect() == d
+            && self.browse_database(workspace_id, fresh.as_ref()) == Some(database)
+        {
+            outcome = self
+                .apply_on(workspace_id, &ctl, &fresh, &stmts, &expect_one, &probes)
+                .await?;
+        }
         if outcome.error.as_ref().is_some_and(suggests_schema_change) {
             self.invalidate_table_info(workspace_id, obj);
         }
         Ok(outcome)
+    }
+
+    /// One attempt of [`Self::changes_apply`] on `browse`: the commit's cancel goes to it
+    /// from now on, and a lost connection marks it for the next call to rebuild.
+    async fn apply_on(
+        &self,
+        workspace_id: &str,
+        ctl: &ApplyCtl,
+        browse: &Arc<dyn Session>,
+        stmts: &[Statement],
+        expect_one: &[bool],
+        probes: &[Option<Statement>],
+    ) -> AppResult<ApplyOutcome> {
+        *ctl.canceller.lock().unwrap_or_else(|e| e.into_inner()) = Some(browse.canceller());
+        if ctl.cancel_requested.load(SeqCst) {
+            return Err(AppError::new(ErrorKind::Cancelled, "commit cancelled"));
+        }
+        let out = browse.apply_probed(stmts, expect_one, probes).await;
+        let lost = match &out {
+            Ok(o) => nothing_sent(o),
+            Err(e) => e.kind == ErrorKind::ConnectionLost,
+        };
+        if lost {
+            self.mark_browse_lost(workspace_id, browse.as_ref());
+        }
+        out
+    }
+
+    /// The workspace's database (`switch_database`; `None` inside: the configured one)
+    /// while `session` is still its browse connection; `None` once it was replaced or the
+    /// workspace closed.
+    fn browse_database(
+        &self,
+        workspace_id: &str,
+        session: &dyn SessionBase,
+    ) -> Option<Option<String>> {
+        let st = self.state();
+        let ws = st.workspaces.get(workspace_id)?;
+        std::ptr::addr_eq(ws.browse.base(), session).then(|| ws.database.clone())
+    }
+
+    /// The browse connection rebuilt for a commit's retry ([`Self::browse`]), or `None`
+    /// when it cannot be had within [`RETRY_CONNECT_TIMEOUT`]. A cancel of the commit
+    /// drops the connect at once (`Cancelled`: nothing was sent).
+    async fn retry_browse(
+        &self,
+        workspace_id: &str,
+        ctl: &ApplyCtl,
+    ) -> AppResult<Option<Arc<dyn Session>>> {
+        let cancelled = async {
+            while !ctl.cancel_requested.load(SeqCst) {
+                tokio::time::sleep(CANCEL_RESEND_INTERVAL).await;
+            }
+        };
+        tokio::select! {
+            fresh = tokio::time::timeout(RETRY_CONNECT_TIMEOUT, self.browse(workspace_id)) => {
+                Ok(fresh.ok().and_then(Result::ok))
+            }
+            () = cancelled => Err(AppError::new(ErrorKind::Cancelled, "commit cancelled")),
+        }
     }
 
     /// Cancels the workspace's commit in flight, of rows or of structure
@@ -2172,12 +2348,24 @@ impl SessionManager {
     /// One page of a table or view (filters, order, limit) through the browse connection,
     /// built from the cached metadata.
     pub async fn table_page(&self, workspace_id: &str, req: &PageRequest) -> AppResult<ResultSet> {
+        Ok(self.table_page_keyed(workspace_id, req).await?.result)
+    }
+
+    /// [`Self::table_page`] with the rows' rowids apart from the columns, for a SQLite
+    /// table whose row key may hold NULL (`query::rowid_fallback`): what the grid edits
+    /// such a row by.
+    pub async fn table_page_keyed(
+        &self,
+        workspace_id: &str,
+        req: &PageRequest,
+    ) -> AppResult<TablePage> {
         let info = self.table_info(workspace_id, &req.object).await?;
         self.on_browse(workspace_id, |browse| {
             let info = info.clone();
             async move {
-                let stmt = build_page(browse.dialect(), &info, req)?;
-                browse.query(&stmt).await
+                let d = browse.dialect();
+                let stmt = build_page(d, &info, req)?;
+                Ok(split_row_ids(d, &info, browse.query(&stmt).await?))
             }
         })
         .await
@@ -2364,12 +2552,62 @@ impl SessionManager {
     /// close after this check cancels the job.
     pub async fn open_job_session(&self, workspace_id: &str) -> AppResult<Arc<dyn Session>> {
         let session = self.connect_sql(workspace_id, None).await?;
+        self.keep_job_session(workspace_id, session, false).await
+    }
+
+    /// [`Self::open_job_session`] on the database the workspace was on when the job was
+    /// asked for (`database`, read with [`Self::workspace_database`] before the file dialog
+    /// opened): a database switch meanwhile does not move the job. `None` is the
+    /// connection's own database: named from its config when the workspace has switched
+    /// since; `Invalid` ([`DATABASE_SWITCHED`]) when that database has no name to reconnect
+    /// to, or the workspace switches while the job's connection opens.
+    pub async fn open_job_session_on(
+        &self,
+        workspace_id: &str,
+        database: Option<&str>,
+    ) -> AppResult<Arc<dyn Session>> {
+        let named = match database {
+            Some(db) => Some(db.to_string()),
+            None => {
+                let st = self.state();
+                let ws = st
+                    .workspaces
+                    .get(workspace_id)
+                    .ok_or_else(|| workspace_not_found(workspace_id))?;
+                match (&ws.database, &ws.config.database) {
+                    (None, _) => None,
+                    (Some(_), Some(own)) if !own.trim().is_empty() => Some(own.clone()),
+                    (Some(_), _) => {
+                        return Err(AppError::new(ErrorKind::Invalid, DATABASE_SWITCHED));
+                    }
+                }
+            }
+        };
+        let session = self.connect_sql(workspace_id, named.as_deref()).await?;
+        self.keep_job_session(workspace_id, session, named.is_none())
+            .await
+    }
+
+    /// The job's connection, unless the workspace was closed or began to reconnect while it
+    /// opened (it may have gone through the tunnel the reconnect closes), or, for a job on
+    /// the connection's own database (`own_database`), switched database meanwhile: then
+    /// the connection is closed and refused.
+    async fn keep_job_session(
+        &self,
+        workspace_id: &str,
+        session: Arc<dyn Session>,
+        own_database: bool,
+    ) -> AppResult<Arc<dyn Session>> {
         let refused = match self.state().workspaces.get(workspace_id) {
             // Closed while we were connecting: the job must not get a live connection.
             None => Some(workspace_not_found(workspace_id)),
             // It may have gone through the tunnel the reconnect is closing.
             Some(ws) if ws.reconnecting => {
                 Some(AppError::new(ErrorKind::Invalid, RECONNECT_RUNNING))
+            }
+            // It may have opened on the database the workspace switched to.
+            Some(ws) if own_database && ws.database.is_some() => {
+                Some(AppError::new(ErrorKind::Invalid, DATABASE_SWITCHED))
             }
             Some(_) => None,
         };
@@ -2594,7 +2832,7 @@ impl SessionManager {
     /// statement returned, an error when it still runs at [`CANCEL_TIMEOUT`] (the batch
     /// still stops after it).
     pub async fn cancel(&self, session_id: &str) -> AppResult<()> {
-        let entry = self.sql_entry(session_id)?;
+        let entry = self.any_entry(session_id)?;
         request_cancel(&entry).await
     }
 
@@ -2632,6 +2870,239 @@ impl SessionManager {
     ) -> AppResult<SchemaGraph> {
         self.read_on_session(session_id, |s| async move { s.schema_graph(schema).await })
             .await
+    }
+}
+
+/// `processes_list` that the server did not answer within its limit
+/// ([`PROCESS_LIST_TIMEOUT`]): it was cancelled.
+pub const PROCESS_LIST_TIMED_OUT: &str =
+    "the server did not list its processes in time: the read was cancelled";
+/// A confirmed `processes_kill` that does not say which statements were confirmed.
+pub const KILL_APPROVAL_MISSING: &str =
+    "a confirmed kill must carry the statements that were confirmed";
+/// `processes_kill` whose statements are not the ones the call says were confirmed: other
+/// targets, another order, another action. Nothing was sent.
+pub const KILL_NOT_CONFIRMED: &str =
+    "the processes to kill are not the ones that were confirmed: nothing was sent";
+/// `processes_kill_sql` for a target the last list read on the session did not show.
+pub const KILL_TARGET_NOT_LISTED: &str =
+    "a selected process is not in the last process list read on this connection: refresh the list";
+/// A process list read gets this long before it is cancelled (a `pg_stat_activity` read can
+/// wait behind a lock on a catalog).
+pub const PROCESS_LIST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The Process List (spec part A): commands on a dedicated SQL session the dialog opens
+/// with `sql_session_open` and closes with `sql_session_close`, never the browse
+/// connection. Nothing here reopens a session: after a lost connection or a workspace
+/// reconnect the dialog opens a new one, and a target is killable only through the
+/// session whose last list showed it ([`processes::Listed`]).
+impl SessionManager {
+    /// The server's processes, read on the dedicated SQL session `session_id` as its batch
+    /// (refused with `Invalid` while a call runs there, and a batch is refused meanwhile;
+    /// [`Self::cancel`] interrupts it). Cancelled past [`PROCESS_LIST_TIMEOUT`]
+    /// (`Query`, [`PROCESS_LIST_TIMED_OUT`]). No history, no safe mode (a read). What it
+    /// read is what a kill on this session may target. Server errors are cut to
+    /// `processes::MAX_ERROR_CHARS`.
+    pub async fn processes_list(&self, session_id: &str) -> AppResult<ProcessList> {
+        self.processes_list_within(session_id, PROCESS_LIST_TIMEOUT)
+            .await
+    }
+
+    async fn processes_list_within(
+        &self,
+        session_id: &str,
+        limit: Duration,
+    ) -> AppResult<ProcessList> {
+        let entry = self.sql_entry(session_id)?;
+        let (ctl, _end) = begin_batch(&entry).await?;
+        let cancelled = || AppError::new(ErrorKind::Cancelled, "query cancelled");
+        // In flight before the flag is read, as in `execute_batch`.
+        ctl.in_statement.store(true, SeqCst);
+        if ctl.cancel_requested.load(SeqCst) {
+            return Err(cancelled());
+        }
+        let timed_out = AtomicBool::new(false);
+        let read = async {
+            let read = processes::list(entry.session.as_ref()).await;
+            ctl.in_statement.store(false, SeqCst);
+            read
+        };
+        tokio::pin!(read);
+        let result = tokio::select! {
+            biased;
+            read = &mut read => read,
+            () = tokio::time::sleep(limit) => {
+                timed_out.store(true, SeqCst);
+                // Past the limit, the session's cancel, re-sent until the read returns: the
+                // read ends with an error and the session stays usable. The cancel loop is
+                // awaited to its end (it stops once the read returned, each cancel sent
+                // having completed), so none of it can land on the session's next call.
+                let (read, _) = tokio::join!(&mut read, request_cancel(&entry));
+                read
+            }
+        };
+        ctl.in_statement.store(false, SeqCst);
+        match result {
+            Ok(list) => {
+                *entry.listed() = processes::Listed::of(&list);
+                Ok(list)
+            }
+            Err(_) if timed_out.load(SeqCst) => {
+                Err(AppError::new(ErrorKind::Query, PROCESS_LIST_TIMED_OUT))
+            }
+            Err(_) if ctl.cancel_requested.load(SeqCst) => Err(cancelled()),
+            Err(e) => Err(AppError::new(e.kind, processes::bounded(&e.message))),
+        }
+    }
+
+    /// The exact statements [`Self::processes_kill`] would send for `targets` (one per
+    /// target, duplicates removed, in order) with what the confirmation shows about each
+    /// (`background`). Display only: nothing is sent, and it runs outside the session's
+    /// batch control (it answers while a list read is in flight). `Invalid` for the whole
+    /// call: a dialect without processes, no target, more than
+    /// `processes::MAX_KILL_TARGETS`, a target the statement cannot name, or one the last
+    /// list read on this session did not show ([`KILL_TARGET_NOT_LISTED`]).
+    pub async fn processes_kill_sql(
+        &self,
+        session_id: &str,
+        targets: &[KillTarget],
+        action: KillAction,
+    ) -> AppResult<Vec<KillStatement>> {
+        let entry = self.sql_entry(session_id)?;
+        let plan = processes::kill_plan(entry.session.dialect(), targets, action)?;
+        let listed = entry.listed();
+        plan.into_iter()
+            .map(|(target, sql)| {
+                let background = listed
+                    .background(&target)
+                    .ok_or_else(|| AppError::new(ErrorKind::Invalid, KILL_TARGET_NOT_LISTED))?;
+                Ok(KillStatement {
+                    id: target.id,
+                    sql,
+                    background,
+                })
+            })
+            .collect()
+    }
+
+    /// Kills `targets` on the dedicated SQL session `session_id`, each independently
+    /// (`processes::kill`: one outcome per target, duplicates removed). Before anything is
+    /// sent, in this order:
+    ///
+    /// - the request is checked (`processes::kill_plan`): `Invalid` for a dialect without
+    ///   processes, no target, too many, a target the statement cannot name;
+    /// - what runs is what was confirmed: `approved` holds the statements the user was
+    ///   shown (`processes_kill_sql`'s `sql`, in the same order, for exactly these
+    ///   targets). When it is given and the statements planned now differ, `Invalid`
+    ///   ([`KILL_NOT_CONFIRMED`]); a `confirmed` call must give it
+    ///   ([`KILL_APPROVAL_MISSING`]);
+    /// - safe mode: each target is a write (never `safety::classify`). Unless `confirmed`,
+    ///   a call the workspace's effective mode wants confirmed is refused with
+    ///   `ConfirmationRequired` (message: the target indices, `"0,1"`);
+    /// - the session's batch slot is taken (`Invalid` while a list read runs there);
+    ///   [`Self::cancel`] stops the run before the next kill.
+    ///
+    /// A target the last list read on this session did not show (same id and start) is
+    /// not sent (`NotSent`, `processes::NOT_LISTED`). One history entry per statement
+    /// sent (every outcome but `NotSent`, the "lost" ones included): the kill statement
+    /// and its error, never another session's text.
+    pub async fn processes_kill(
+        &self,
+        session_id: &str,
+        targets: &[KillTarget],
+        action: KillAction,
+        confirmed: bool,
+        approved: Option<&[String]>,
+    ) -> AppResult<Vec<KillOutcome>> {
+        let entry = self.sql_entry(session_id)?;
+        let plan = processes::kill_plan(entry.session.dialect(), targets, action)?;
+        let planned: Vec<&str> = plan.iter().map(|(_, sql)| sql.as_str()).collect();
+        if approved.is_some_and(|seen| seen != planned.as_slice()) {
+            return Err(AppError::new(ErrorKind::Invalid, KILL_NOT_CONFIRMED));
+        }
+        if confirmed {
+            if approved.is_none() {
+                return Err(AppError::new(ErrorKind::Invalid, KILL_APPROVAL_MISSING));
+            }
+        } else {
+            let mode = self.workspace_safe_mode(&entry.workspace_id).await?;
+            let classes = vec![safety::StatementClass::Write; plan.len()];
+            let pending = safety::needs_confirmation(mode, &classes);
+            if !pending.is_empty() {
+                let indices: Vec<String> = pending.iter().map(usize::to_string).collect();
+                return Err(AppError::new(
+                    ErrorKind::ConfirmationRequired,
+                    indices.join(","),
+                ));
+            }
+        }
+        let (ctl, _end) = begin_batch(&entry).await?;
+        ctl.in_statement.store(true, SeqCst);
+        if ctl.cancel_requested.load(SeqCst) {
+            ctl.in_statement.store(false, SeqCst);
+            return Err(AppError::new(ErrorKind::Cancelled, "query cancelled"));
+        }
+        // Read under the batch slot: no list read changes it meanwhile.
+        let shown: Vec<bool> = {
+            let listed = entry.listed();
+            plan.iter()
+                .map(|(t, _)| listed.background(t).is_some())
+                .collect()
+        };
+        let send: Vec<KillTarget> = plan
+            .iter()
+            .zip(&shown)
+            .filter(|(_, shown)| **shown)
+            .map(|((t, _), _)| *t)
+            .collect();
+        let result = if send.is_empty() {
+            Ok(Vec::new())
+        } else {
+            processes::kill(entry.session.as_ref(), &send, action, &ctl.cancel_requested).await
+        };
+        ctl.in_statement.store(false, SeqCst);
+        let mut sent: HashMap<u64, KillOutcome> = match result {
+            Ok(outcomes) => outcomes.into_iter().map(|o| (o.id, o)).collect(),
+            // Nothing was sent (`processes::kill` fails only before its first kill).
+            Err(_) if ctl.cancel_requested.load(SeqCst) => {
+                return Err(AppError::new(ErrorKind::Cancelled, "query cancelled"));
+            }
+            Err(e) => return Err(AppError::new(e.kind, processes::bounded(&e.message))),
+        };
+        let outcomes: Vec<KillOutcome> = plan
+            .into_iter()
+            .map(|(target, sql)| {
+                sent.remove(&target.id).unwrap_or(KillOutcome {
+                    id: target.id,
+                    sql,
+                    kind: KillOutcomeKind::NotSent,
+                    error: Some(processes::NOT_LISTED.to_string()),
+                })
+            })
+            .collect();
+        let history_conn = self
+            .state()
+            .workspaces
+            .get(&entry.workspace_id)
+            .map(|ws| ws.config.id.clone());
+        if let Some(conn_id) = history_conn {
+            let executed_at = history::now_ms();
+            self.flush_history(
+                outcomes
+                    .iter()
+                    .filter(|o| o.kind != KillOutcomeKind::NotSent)
+                    .map(|o| NewHistoryEntry {
+                        connection_id: conn_id.clone(),
+                        sql: o.sql.clone(),
+                        executed_at,
+                        elapsed_ms: None,
+                        rows: None,
+                        error: o.error.clone(),
+                    })
+                    .collect(),
+            );
+        }
+        Ok(outcomes)
     }
 }
 
@@ -2738,6 +3209,15 @@ impl Drop for EndDocRead<'_> {
     }
 }
 
+/// The cancel scope of a database's own reads ([`SessionManager::database_stats`]): the
+/// database with an empty name, which no collection has.
+pub fn database_scope(database: &str) -> ObjectRef {
+    ObjectRef {
+        schema: Some(database.to_string()),
+        name: String::new(),
+    }
+}
+
 /// Ends a cancel loop of [`SessionManager::documents_cancel`].
 struct EndDocCancel<'a> {
     reads: &'a DocReads,
@@ -2814,7 +3294,9 @@ impl SessionManager {
     }
 
     /// One page of the documents `q` selects in the collection or view `obj`: `limit`
-    /// documents from `offset` (see [`DocumentSession::find_page`]).
+    /// documents from `offset` (see [`DocumentSession::find_page`]). A first page (offset
+    /// 0) that succeeded records `q` in the collection's recent queries
+    /// ([`Self::record_document_query`]); a failed or cancelled one records nothing.
     pub async fn documents_page(
         &self,
         workspace_id: &str,
@@ -2824,10 +3306,15 @@ impl SessionManager {
         limit: u32,
         known_columns: &[String],
     ) -> AppResult<DocumentPage> {
-        self.document_read(workspace_id, obj, |docs| async move {
-            docs.find_page(obj, q, offset, limit, known_columns).await
-        })
-        .await
+        let page = self
+            .document_read(workspace_id, obj, |docs| async move {
+                docs.find_page(obj, q, offset, limit, known_columns).await
+            })
+            .await?;
+        if offset == 0 {
+            self.record_document_query(workspace_id, obj, q);
+        }
+        Ok(page)
     }
 
     /// How many documents `q` selects in `obj`, `exact_threshold` being the user's exact
@@ -2874,8 +3361,37 @@ impl SessionManager {
         .await
     }
 
+    /// The structure of the collection or view `obj` (indexes, validation, options or view
+    /// definition, statistics; see [`DocumentSession::collection_info`]). One of the
+    /// collection's reads: [`Self::documents_cancel`] of `obj` stops it, so does closing
+    /// the workspace (its session is closed).
+    pub async fn collection_info(
+        &self,
+        workspace_id: &str,
+        obj: &ObjectRef,
+    ) -> AppResult<CollectionInfo> {
+        self.document_read(workspace_id, obj, |docs| async move {
+            docs.collection_info(obj).await
+        })
+        .await
+    }
+
+    /// The statistics of `database`; `None` when the server refuses them to the account.
+    /// [`Self::documents_cancel`] of [`database_scope`] stops it.
+    pub async fn database_stats(
+        &self,
+        workspace_id: &str,
+        database: &str,
+    ) -> AppResult<Option<DbStats>> {
+        let scope = database_scope(database);
+        self.document_read(workspace_id, &scope, |docs| async move {
+            docs.database_stats(database).await
+        })
+        .await
+    }
+
     /// Cancels the document reads in flight on `obj` (pages, counts, samples, document
-    /// loads): they reject with `Cancelled`. No-op when there is none. Same contract as
+    /// loads, the structure): they reject with `Cancelled`. No-op when there is none. Same contract as
     /// [`Self::cancel`]: the reads are marked first (one that has not started will not),
     /// then the driver cancel is sent and re-sent until they returned ([`resend_cancel`]):
     /// `Ok(())` once they did; when one still runs at [`CANCEL_TIMEOUT`], the last
@@ -2956,6 +3472,20 @@ impl SessionManager {
         Ok(fresh)
     }
 
+    /// `Invalid` ([`RECONNECT_DURING_COMMIT`]) while a commit (rows or structure) runs in
+    /// the workspace: its browse connection must not be replaced under it.
+    fn refuse_during_commit(&self, workspace_id: &str) -> AppResult<()> {
+        let st = self.state();
+        let ws = st
+            .workspaces
+            .get(workspace_id)
+            .ok_or_else(|| workspace_not_found(workspace_id))?;
+        if ws.applying.is_some() {
+            return Err(AppError::new(ErrorKind::Invalid, RECONNECT_DURING_COMMIT));
+        }
+        Ok(())
+    }
+
     /// Functions and procedures of `schema` (every user schema when `None` on PostgreSQL).
     pub async fn routines_list(
         &self,
@@ -2978,10 +3508,14 @@ impl SessionManager {
     /// workspace's browse connection to `database` (same host, user, TLS, secrets
     /// already held by the workspace, same SSH tunnel). SQL
     /// sessions opened from now on use it too; the ones already open keep their
-    /// connection and database. The workspace's cached catalogs are dropped.
+    /// connection and database, except board sessions, which are closed (a board follows
+    /// the workspace's database). The workspace's cached catalogs are dropped.
     ///
     /// MySQL / MariaDB / SQLite have no such switch (they change schema, as before):
-    /// Invalid. A database that does not exist is NotFound and nothing changes.
+    /// Invalid. A database that does not exist is NotFound and nothing changes. Refused
+    /// with `Invalid` ([`RECONNECT_DURING_COMMIT`]) while a commit runs in the workspace,
+    /// before connecting and again when swapping: the commit's statements stay on the
+    /// database they were built for.
     pub async fn switch_database(
         &self,
         workspace_id: &str,
@@ -2997,6 +3531,7 @@ impl SessionManager {
         if database.trim().is_empty() {
             return Err(AppError::new(ErrorKind::Invalid, "database name is empty"));
         }
+        self.refuse_during_commit(workspace_id)?;
         self.unbind_stale_keyring(&mut r).await?;
         // The slot lock also serializes concurrent switches and browse reconnects.
         let mut current = r.slot.lock().await;
@@ -3025,9 +3560,17 @@ impl SessionManager {
             Some(&r.traffic),
         )
         .await?;
+        // A commit that started while this one connected keeps its connection: checked
+        // under the state lock the commit takes its slot under, in the same step as the
+        // swap, so none can start in between.
+        let mut during_commit = false;
         let swapped = {
             let mut st = self.state();
-            st.workspaces.get_mut(workspace_id).map(|ws| {
+            st.workspaces.get_mut(workspace_id).and_then(|ws| {
+                if ws.applying.is_some() {
+                    during_commit = true;
+                    return None;
+                }
                 ws.browse_tunnel = tunnel;
                 ws.browse_lost = false;
                 ws.database = Some(database.to_string());
@@ -3035,20 +3578,28 @@ impl SessionManager {
                 // `public.users` must not reuse this one's columns and row key.
                 ws.table_info.clear();
                 ws.table_info_gen += 1;
-                (
+                Some((
                     std::mem::replace(&mut ws.browse, fresh.clone()),
                     ws.config.id.clone(),
-                )
+                ))
             })
         };
         drop(current);
+        if during_commit {
+            let _ = close_bounded(fresh).await;
+            return Err(AppError::new(ErrorKind::Invalid, RECONNECT_DURING_COMMIT));
+        }
         let Some((old, connection_id)) = swapped else {
             // The workspace was closed while we were connecting.
             let _ = close_bounded(fresh).await;
             return Err(workspace_not_found(workspace_id));
         };
+        // Board sessions follow the workspace's database (spec M3): closed, reopened by
+        // the board on the new one.
+        let boards = board_sessions::take(&mut self.state(), workspace_id);
         self.catalogs.invalidate(workspace_id);
         let _ = close_bounded(old).await;
+        board_sessions::shut_down(boards).await;
         Ok(WorkspaceInfo {
             workspace_id: workspace_id.to_string(),
             connection_id,
@@ -3059,6 +3610,426 @@ impl SessionManager {
         })
     }
 }
+
+// ---- Users and privileges (plan 2026-12-08-tablemax-user-management-01, Task 4): the reads
+// of `driver::accounts` on the browse connection, beside the catalog reads above.
+
+use crate::driver::accounts::{self, AccountDetail, AccountList, AccountRef};
+
+/// `users_list` / `user_detail` on an engine whose accounts are not read: every one but
+/// PostgreSQL, MySQL and MariaDB (SQLite has its own text, [`accounts::NO_USERS`]).
+pub const USERS_NOT_SUPPORTED: &str = "users and privileges are not available on this connection";
+/// `user_detail` for an account name or host with a NUL character, which no engine allows.
+pub const ACCOUNT_NUL: &str = "an account name or host cannot contain a NUL character";
+/// `user_detail` for an account name or host longer than [`MAX_ACCOUNT_CHARS`].
+pub const ACCOUNT_TOO_LONG: &str = "an account name or host is too long";
+/// The longest account name or host `user_detail` passes on, in characters: above every
+/// engine's own limit (PostgreSQL 63 bytes; MySQL 32 and 255; MariaDB 128 and 255).
+pub const MAX_ACCOUNT_CHARS: usize = 1024;
+/// `ConnectionLost`: the browse connection a users read ran on stopped being the
+/// workspace's while it ran (the workspace was closed, reconnected in place or switched to
+/// another database, or another call rebuilt its lost connection). The answer read on it
+/// is dropped, and the read is not run again on the connection that took its place.
+pub const USERS_CONNECTION_CHANGED: &str =
+    "the connection changed while the accounts were read: read them again";
+
+/// The engines whose accounts the backend reads (spec C1: decided by the workspace's
+/// engine, not by `Capabilities::users`, which stays off until the dialog ships). An
+/// allowlist: any other engine, and any engine added later, is refused until listed here.
+fn users_readable(kind: DriverKind) -> AppResult<()> {
+    match kind {
+        DriverKind::Postgres | DriverKind::MySql | DriverKind::MariaDb => Ok(()),
+        DriverKind::Sqlite => Err(AppError::new(ErrorKind::Invalid, accounts::NO_USERS)),
+        _ => Err(AppError::new(ErrorKind::Invalid, USERS_NOT_SUPPORTED)),
+    }
+}
+
+/// What `user_detail` sends on must be a name some engine could hold: no NUL, at most
+/// [`MAX_ACCOUNT_CHARS`] characters for the name and for the host. The refusals never
+/// repeat the name. Anything else (quotes, `%`, spaces, newlines, any script) is passed to
+/// the driver, which only ever binds it as a parameter.
+fn check_account(a: &AccountRef) -> AppResult<()> {
+    let parts = || std::iter::once(a.name.as_str()).chain(a.host.as_deref());
+    if parts().any(|p| p.contains('\0')) {
+        return Err(AppError::new(ErrorKind::Invalid, ACCOUNT_NUL));
+    }
+    if parts().any(|p| p.chars().nth(MAX_ACCOUNT_CHARS).is_some()) {
+        return Err(AppError::new(ErrorKind::Invalid, ACCOUNT_TOO_LONG));
+    }
+    Ok(())
+}
+
+/// One `users_list` or `user_detail` in flight, for [`SessionManager::users_cancel`].
+#[derive(Default)]
+struct UsersRead {
+    slot: Mutex<UsersReadSlot>,
+    /// The read returned.
+    finished: AtomicBool,
+}
+
+#[derive(Default)]
+struct UsersReadSlot {
+    cancel_requested: bool,
+    /// The cancel of the statement the read runs or waits to run: the driver's own
+    /// (`Session::query_cancellable`), armed only while that statement holds the connection
+    /// alone. The statements of a read run one after the other.
+    statement: Option<StatementCancel>,
+}
+
+impl UsersRead {
+    fn slot(&self) -> MutexGuard<'_, UsersReadSlot> {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Before a statement: it becomes the one a cancel reaches, and it does not start when
+    /// the read was cancelled already (the driver refuses to arm a requested cancel).
+    fn enter(&self, cancel: &StatementCancel) {
+        let mut slot = self.slot();
+        if slot.cancel_requested {
+            cancel.request();
+        }
+        slot.statement = Some(cancel.clone());
+    }
+
+    /// From now on no statement of the read starts, and the one waiting for the connection
+    /// will not.
+    fn request_cancel(&self) {
+        let mut slot = self.slot();
+        slot.cancel_requested = true;
+        if let Some(statement) = &slot.statement {
+            statement.request();
+        }
+    }
+
+    /// Interrupts the statement of the read while it holds the connection; nothing is sent
+    /// otherwise, so nothing else on the connection is ever hit.
+    async fn send_cancel(&self) -> AppResult<()> {
+        let statement = self.slot().statement.clone();
+        match statement {
+            Some(statement) => statement.send().await.map(|_| ()),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The read's own statements only: what [`AccountReads::canceller`] hands out.
+#[async_trait::async_trait]
+impl Canceller for UsersRead {
+    async fn cancel(&self) -> AppResult<()> {
+        self.request_cancel();
+        self.send_cancel().await
+    }
+}
+
+/// Forgets the statement of a read once it returned (or was dropped).
+struct LeaveStatement<'a>(&'a UsersRead);
+
+impl Drop for LeaveStatement<'_> {
+    fn drop(&mut self) {
+        self.0.slot().statement = None;
+    }
+}
+
+/// The users reads in flight, by workspace.
+#[derive(Default)]
+struct UsersReads(Mutex<HashMap<String, Vec<Arc<UsersRead>>>>);
+
+impl UsersReads {
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Vec<Arc<UsersRead>>>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn of(&self, workspace_id: &str) -> Vec<Arc<UsersRead>> {
+        self.lock().get(workspace_id).cloned().unwrap_or_default()
+    }
+}
+
+/// Installs a users read in its workspace while it runs; marks it finished and removes it
+/// when it ends (returned, failed, panicked or dropped).
+struct EndUsersRead<'a> {
+    reads: &'a UsersReads,
+    workspace_id: &'a str,
+    read: Arc<UsersRead>,
+}
+
+impl<'a> EndUsersRead<'a> {
+    fn begin(reads: &'a UsersReads, workspace_id: &'a str) -> Self {
+        let read = Arc::new(UsersRead::default());
+        reads
+            .lock()
+            .entry(workspace_id.to_string())
+            .or_default()
+            .push(read.clone());
+        EndUsersRead {
+            reads,
+            workspace_id,
+            read,
+        }
+    }
+}
+
+impl Drop for EndUsersRead<'_> {
+    fn drop(&mut self) {
+        self.read.finished.store(true, SeqCst);
+        let mut map = self.reads.lock();
+        if let Some(list) = map.get_mut(self.workspace_id) {
+            list.retain(|r| !Arc::ptr_eq(r, &self.read));
+            if list.is_empty() {
+                map.remove(self.workspace_id);
+            }
+        }
+    }
+}
+
+fn not_an_account_read() -> AppError {
+    AppError::new(ErrorKind::Invalid, "not a read of the account catalogs")
+}
+
+/// The browse connection as `driver::accounts` sees it during one users read. It passes on
+/// only the statements of the engine's `ALL_SQL` (each one a read that names no password
+/// or hash, tested in `accounts`), always through `query_cancellable` with the cancel the
+/// read's [`UsersRead`] reaches, plus the dialect and the server version. Everything else
+/// (writes, other reads, the session's canceller, closing) is refused or kept to the read,
+/// before it reaches the connection: whatever a driver of `accounts` does, these commands
+/// can send nothing else.
+struct AccountReads {
+    browse: Arc<dyn Session>,
+    read: Arc<UsersRead>,
+}
+
+impl AccountReads {
+    fn listed(&self, sql: &str) -> bool {
+        let all: &[&str] = match self.browse.dialect() {
+            Dialect::Postgres => accounts::postgres::ALL_SQL,
+            Dialect::MySql => accounts::mysql::ALL_SQL,
+            _ => &[],
+        };
+        all.contains(&sql)
+    }
+}
+
+#[async_trait::async_trait]
+impl SessionBase for AccountReads {
+    fn server_version(&self) -> String {
+        self.browse.server_version()
+    }
+    async fn list_schemas(&self) -> AppResult<Vec<String>> {
+        Err(not_an_account_read())
+    }
+    async fn list_objects(&self, _schema: Option<&str>) -> AppResult<Vec<driver::DbObject>> {
+        Err(not_an_account_read())
+    }
+    async fn count_rows(&self, _obj: &ObjectRef, _exact_threshold: u64) -> AppResult<RowCount> {
+        Err(not_an_account_read())
+    }
+    /// This read's statements, never the connection's other work.
+    fn canceller(&self) -> Arc<dyn Canceller> {
+        self.read.clone()
+    }
+    async fn close(&self) -> AppResult<()> {
+        Err(not_an_account_read())
+    }
+    fn is_lost(&self) -> bool {
+        self.browse.is_lost()
+    }
+    async fn catalog(&self, _schema: Option<&str>) -> AppResult<Catalog> {
+        Err(not_an_account_read())
+    }
+    async fn list_databases(&self) -> AppResult<Vec<String>> {
+        Err(not_an_account_read())
+    }
+}
+
+#[async_trait::async_trait]
+impl Session for AccountReads {
+    fn dialect(&self) -> Dialect {
+        self.browse.dialect()
+    }
+    /// Cancellable as well.
+    async fn query(&self, stmt: &Statement) -> AppResult<ResultSet> {
+        self.query_cancellable(stmt, &StatementCancel::default())
+            .await
+    }
+    async fn query_full(&self, _stmt: &Statement) -> AppResult<ResultSet> {
+        Err(not_an_account_read())
+    }
+    async fn query_cancellable(
+        &self,
+        stmt: &Statement,
+        cancel: &StatementCancel,
+    ) -> AppResult<ResultSet> {
+        if !self.listed(&stmt.sql) {
+            return Err(not_an_account_read());
+        }
+        self.read.enter(cancel);
+        let _leave = LeaveStatement(&self.read);
+        self.browse.query_cancellable(stmt, cancel).await
+    }
+    async fn apply(&self, _stmts: &[Statement], _expect_one: &[bool]) -> AppResult<ApplyOutcome> {
+        Err(not_an_account_read())
+    }
+    async fn table_info(&self, _obj: &ObjectRef) -> AppResult<TableInfo> {
+        Err(not_an_account_read())
+    }
+    async fn table_ddl(&self, _obj: &ObjectRef) -> AppResult<String> {
+        Err(not_an_account_read())
+    }
+    async fn execute(&self, _sql: &str) -> AppResult<StatementOutcome> {
+        Err(not_an_account_read())
+    }
+    async fn list_routines(&self, _schema: Option<&str>) -> AppResult<Vec<DbRoutine>> {
+        Err(not_an_account_read())
+    }
+    async fn backslash_escapes(&self) -> bool {
+        self.browse.backslash_escapes().await
+    }
+}
+
+/// Users and privileges (spec part B, U5): reads of the server's accounts on the workspace's
+/// browse connection, like the metadata, without a connection of their own.
+///
+/// - Refused with `Invalid` by the workspace's engine before the connection is used at all
+///   ([`users_readable`]): SQLite ([`accounts::NO_USERS`]), and every engine but PostgreSQL,
+///   MySQL and MariaDB ([`USERS_NOT_SUPPORTED`]), documents and keys included.
+/// - Read only: the driver sees the connection through [`AccountReads`], which sends the
+///   statements of its engine's `ALL_SQL` and nothing else. An account reaches SQL only as
+///   bound parameters (inside the driver); an impossible one is refused first
+///   ([`check_account`]).
+/// - Bounded: each call of the driver has its time limit (30 s for all its statements, then
+///   the statement running is interrupted). Each statement takes the connection alone while
+///   it runs (a commit, a page or a count in progress ends first), and is interrupted only
+///   by its own cancel ([`Self::users_cancel`], the driver's limit): never by the session's
+///   canceller, which would hit whatever else runs on the connection.
+/// - Like [`Self::on_browse`], a read that fails because its connection is lost marks it
+///   lost and runs once more on the rebuilt connection; after a real loss nothing of a
+///   commit on that connection is left to break. A read whose connection stopped being the
+///   workspace's while it ran (closed with the workspace, reconnected in place, switched to
+///   another database, rebuilt by another call) ends with `ConnectionLost`
+///   ([`USERS_CONNECTION_CHANGED`]), or `Cancelled` when that is how it ended: its answer
+///   belongs to a connection that is gone, and the read is not moved to the new one.
+impl SessionManager {
+    /// The accounts and roles of the server (`accounts::list_accounts`).
+    pub async fn users_list(&self, workspace_id: &str) -> AppResult<AccountList> {
+        self.users_engine(workspace_id)?;
+        self.on_browse_accounts(workspace_id, |s| async move {
+            accounts::list_accounts(&s).await
+        })
+        .await
+    }
+
+    /// Attributes, role memberships and privileges of `account`
+    /// (`accounts::account_detail`); `NotFound` when the server does not show it.
+    pub async fn user_detail(
+        &self,
+        workspace_id: &str,
+        account: &AccountRef,
+    ) -> AppResult<AccountDetail> {
+        self.users_engine(workspace_id)?;
+        check_account(account)?;
+        self.on_browse_accounts(workspace_id, |s| async move {
+            accounts::account_detail(&s, account).await
+        })
+        .await
+    }
+
+    /// Stops the users reads of the workspace in flight: they end with `Cancelled`. The
+    /// statement a read runs is interrupted by its own cancel, armed by the driver only
+    /// while it holds the browse connection alone, so a page, count or commit of the same
+    /// connection is never hit; one still waiting behind them does not start. Re-sent every
+    /// [`CANCEL_RESEND_INTERVAL`] until the reads return, for at most [`CANCEL_TIMEOUT`]: an
+    /// error when one still runs then (e.g. still queued behind a commit; it stops once it
+    /// gets the connection). `Ok` when none runs: a read that starts afterwards is not
+    /// stopped. `NotFound` for a workspace that is not open.
+    pub async fn users_cancel(&self, workspace_id: &str) -> AppResult<()> {
+        if !self.state().workspaces.contains_key(workspace_id) {
+            return Err(workspace_not_found(workspace_id));
+        }
+        let reads = self.users_reads.of(workspace_id);
+        for read in &reads {
+            read.request_cancel();
+        }
+        let loops = reads.iter().map(|read| {
+            resend_cancel(
+                &read.finished,
+                move || async move { read.send_cancel().await },
+            )
+        });
+        futures_util::future::join_all(loops)
+            .await
+            .into_iter()
+            .collect::<AppResult<Vec<()>>>()
+            .map(|_| ())
+    }
+
+    /// Users reads of the workspace in flight (tests).
+    #[doc(hidden)]
+    pub fn users_reads_running(&self, workspace_id: &str) -> usize {
+        self.users_reads.of(workspace_id).len()
+    }
+
+    /// `Invalid` unless the workspace's engine is one whose accounts are read; from the
+    /// workspace's config, without touching its connection.
+    fn users_engine(&self, workspace_id: &str) -> AppResult<()> {
+        let kind = self
+            .state()
+            .workspaces
+            .get(workspace_id)
+            .ok_or_else(|| workspace_not_found(workspace_id))?
+            .config
+            .kind;
+        users_readable(kind)
+    }
+
+    /// Whether `browse` is still the workspace's browse connection, with no reconnect in
+    /// progress.
+    fn still_browse(&self, workspace_id: &str, browse: &dyn Session) -> bool {
+        let browse: &dyn SessionBase = browse;
+        self.state()
+            .workspaces
+            .get(workspace_id)
+            .is_some_and(|ws| !ws.reconnecting && std::ptr::addr_eq(ws.browse.base(), browse))
+    }
+
+    /// Runs `read` (a function of `driver::accounts`) on the browse connection seen through
+    /// [`AccountReads`], with the rules of the block's docs.
+    async fn on_browse_accounts<T, F, Fut>(&self, workspace_id: &str, read: F) -> AppResult<T>
+    where
+        F: Fn(AccountReads) -> Fut,
+        Fut: Future<Output = AppResult<T>>,
+    {
+        let end = EndUsersRead::begin(&self.users_reads, workspace_id);
+        let mut again = false;
+        loop {
+            let browse = self.browse(workspace_id).await?;
+            let out = read(AccountReads {
+                browse: browse.clone(),
+                read: end.read.clone(),
+            })
+            .await;
+            if !self.still_browse(workspace_id, browse.as_ref()) {
+                return match out {
+                    Err(e) if e.kind == ErrorKind::Cancelled => Err(e),
+                    _ => Err(AppError::new(
+                        ErrorKind::ConnectionLost,
+                        USERS_CONNECTION_CHANGED,
+                    )),
+                };
+            }
+            match out {
+                Err(e) if e.kind == ErrorKind::ConnectionLost => {
+                    self.mark_browse_lost(workspace_id, browse.as_ref());
+                    if again {
+                        return Err(e);
+                    }
+                    again = true;
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+// ---- end of users and privileges ----
 
 /// Windows own their workspaces (see the module note).
 impl SessionManager {
@@ -3558,6 +4529,107 @@ impl SessionManager {
     }
 }
 
+// ---- Recent and favorite queries of document collections (mongo_queries.rs) ----
+
+/// A workspace asked for the queries of a connection it is not open on.
+pub const NOT_THIS_CONNECTION: &str = "this workspace is not open on that connection";
+
+impl SessionManager {
+    /// Records `q`, whose first page of `obj` just succeeded, as the collection's most
+    /// recent query. Best effort and off the response path: one detached blocking task,
+    /// so it never delays nor fails the page; an error there is only counted
+    /// ([`mongo_queries::note_failure`]), never logged nor shown (the query may hold
+    /// values). It writes to the local `app.db` only, never to the server: a read on any
+    /// connection records, `prod`-tagged ones included. Not recorded: a read without a
+    /// database (`obj.schema`, which every collection of the sidebar has), a workspace
+    /// closed meanwhile, and what [`mongo_queries::record`] skips.
+    fn record_document_query(&self, workspace_id: &str, obj: &ObjectRef, q: &DocumentQuery) {
+        let Some(database) = obj.schema.clone() else {
+            return;
+        };
+        if !mongo_queries::worth_recording(q) {
+            return;
+        }
+        let Some(connection_id) = self
+            .state()
+            .workspaces
+            .get(workspace_id)
+            .map(|ws| ws.config.id.clone())
+        else {
+            return;
+        };
+        let (store, collection, q) = (self.store.clone(), obj.name.clone(), q.clone());
+        drop(tokio::task::spawn_blocking(move || {
+            if mongo_queries::record(&store, &connection_id, &database, &collection, &q).is_err()
+            {
+                mongo_queries::note_failure();
+            }
+        }));
+    }
+
+    /// `Ok` when workspace `workspace_id` is open on connection `connection_id` and reads
+    /// documents: a workspace (and so a window, through the command guard) reaches the saved
+    /// document queries of its own connection only, and only where documents exist (a
+    /// default build opens no MongoDB workspace, so these commands answer nothing there).
+    /// `NotFound` for an unknown workspace, `Invalid` ([`NOT_THIS_CONNECTION`]) for another
+    /// connection, `Invalid` "not supported by this connection" without documents.
+    fn check_workspace_connection(&self, workspace_id: &str, connection_id: &str) -> AppResult<()> {
+        let st = self.state();
+        let ws = st
+            .workspaces
+            .get(workspace_id)
+            .ok_or_else(|| workspace_not_found(workspace_id))?;
+        if ws.config.id != connection_id {
+            return Err(AppError::new(ErrorKind::Invalid, NOT_THIS_CONNECTION));
+        }
+        ws.browse.documents()?;
+        Ok(())
+    }
+
+    /// The recent and favorite queries of `collection` in `database`, most recently used
+    /// first (see [`mongo_queries::list`]).
+    pub async fn mongo_queries_list(
+        &self,
+        workspace_id: &str,
+        connection_id: &str,
+        database: &str,
+        collection: &str,
+    ) -> AppResult<Vec<SavedMongoQuery>> {
+        self.check_workspace_connection(workspace_id, connection_id)?;
+        let (st, id) = (self.store.clone(), connection_id.to_string());
+        let (database, collection) = (database.to_string(), collection.to_string());
+        blocking(move || mongo_queries::list(&st, &id, &database, &collection)).await
+    }
+
+    /// Saves or renames a favorite, or makes it a recent query again with `None` (see
+    /// [`mongo_queries::set_favorite`]).
+    pub async fn mongo_query_favorite(
+        &self,
+        workspace_id: &str,
+        connection_id: &str,
+        id: i64,
+        name: Option<String>,
+    ) -> AppResult<()> {
+        self.check_workspace_connection(workspace_id, connection_id)?;
+        let (st, conn) = (self.store.clone(), connection_id.to_string());
+        blocking(move || mongo_queries::set_favorite(&st, &conn, id, name.as_deref())).await
+    }
+
+    /// Deletes the recent queries of `collection` in `database`; favorites stay.
+    pub async fn mongo_queries_clear(
+        &self,
+        workspace_id: &str,
+        connection_id: &str,
+        database: &str,
+        collection: &str,
+    ) -> AppResult<()> {
+        self.check_workspace_connection(workspace_id, connection_id)?;
+        let (st, id) = (self.store.clone(), connection_id.to_string());
+        let (database, collection) = (database.to_string(), collection.to_string());
+        blocking(move || mongo_queries::clear(&st, &id, &database, &collection)).await
+    }
+}
+
 // ---- Metrics boards (storage in boards.rs) ----
 
 impl SessionManager {
@@ -3596,6 +4668,8 @@ impl SessionManager {
 mod tests {
     /// Windows own their workspaces: `manager/tests/window_owners.rs`.
     mod window_owners;
+    /// Users and privileges: `manager/tests/users.rs`.
+    mod users;
 
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -3614,6 +4688,10 @@ mod tests {
         EnvTag, MongoAuth, MongoSettings, PasswordMode, RedisSettings, SshAuth, SshSettings,
     };
     use crate::value::{CellValue, EXACT_COUNT_THRESHOLD};
+
+    mod board_sessions;
+    /// Process List commands, on fake sessions.
+    mod process_list;
 
     const WAIT: Duration = Duration::from_secs(10);
     const INFINITE_CTE: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) \
@@ -5425,6 +6503,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_host_holding_a_url_is_never_tested_saved_or_listed_with_its_password() {
+        let fx = fixture();
+        let mut c = sqlite_cfg(&fx);
+        c.kind = DriverKind::Postgres;
+        c.sqlite_path = None;
+        c.host = "postgres://app:fixture-pass@db.example.com/shop".into();
+        c.password_mode = PasswordMode::Keyring;
+        for err in [
+            fx.mgr.test_connection(&c, None, None, None).await.unwrap_err(),
+            fx.mgr.save_connection(c.clone(), None, None).await.unwrap_err(),
+        ] {
+            assert_eq!(err.kind, ErrorKind::Invalid);
+            assert!(!err.message.contains("fixture") && !err.message.contains("example"));
+        }
+        // One saved by an earlier build is repaired by the first listing (#483).
+        c.id = "old".into();
+        fx.mgr.store.upsert(&c).unwrap();
+        let listed = fx.mgr.list_connections().await.unwrap();
+        assert_eq!(listed[0].host, "db.example.com");
+        assert!(!format!("{listed:?}").contains("fixture"));
+        let key = SecretKey::new("old", SecretKind::DbPassword);
+        assert_eq!(fx.secrets.get(&key).unwrap().as_deref(), Some("fixture-pass"));
+    }
+
+    #[tokio::test]
+    async fn two_windows_listing_at_once_both_get_repaired_connections_and_one_notice() {
+        let fx = fixture();
+        let mut c = sqlite_cfg(&fx);
+        c.kind = DriverKind::Postgres;
+        c.sqlite_path = None;
+        c.id = "old".into();
+        c.name = "Prod".into();
+        c.host = "app:fixture-pass@db.example.com".into();
+        c.password_mode = PasswordMode::Keyring;
+        fx.mgr.store.upsert(&c).unwrap();
+        let (a, b) = tokio::join!(fx.mgr.list_connections(), fx.mgr.list_connections());
+        for listed in [a.unwrap(), b.unwrap()] {
+            assert_eq!(listed[0].host, "db.example.com");
+            assert!(!format!("{listed:?}").contains("fixture"));
+        }
+        let (n1, n2) = tokio::join!(fx.mgr.repair_notice(), fx.mgr.repair_notice());
+        let mut names: Vec<_> = [n1.unwrap(), n2.unwrap()].into_iter().flat_map(|n| n.repaired).collect();
+        names.sort();
+        assert_eq!(names, ["Prod"], "one window gets it, once");
+    }
+
+    #[tokio::test]
+    async fn a_connection_rebuilt_by_the_repair_is_not_opened_before_it_is_saved() {
+        let fx = fixture();
+        let mut c = sqlite_cfg(&fx);
+        c.kind = DriverKind::Postgres;
+        c.sqlite_path = None;
+        (c.id, c.host, c.port, c.user) = ("old".into(), "app".into(), 1234, String::new());
+        c.database = Some("fixture-db@db.example.com/shop".into());
+        c.password_mode = PasswordMode::Keyring;
+        fx.mgr.store.upsert(&c).unwrap();
+        fx.mgr.list_connections().await.unwrap();
+        let err = fx.mgr.open_workspace("old", None, None, None).await.unwrap_err();
+        assert_eq!((err.kind, err.message.as_str()), (ErrorKind::Invalid, store::REBUILT_CHECK));
+    }
+
+    #[tokio::test]
     async fn test_connection_works_for_unsaved_config() {
         let fx = fixture();
         let c = sqlite_cfg(&fx);
@@ -5712,7 +6852,7 @@ mod tests {
                 self.signals
                     .lock()
                     .unwrap()
-                    .entry(obj.name.clone())
+                    .entry(format!("{:?}/{}", obj.schema, obj.name))
                     .or_default()
                     .clone()
             }
@@ -5787,6 +6927,26 @@ mod tests {
                     // Not `Cancelled`: the manager is the one that says so.
                     _ = interrupted => Err(AppError::new(ErrorKind::Query, "operation was interrupted")),
                     _ = tokio::time::sleep(self.hold) => Ok(empty_page()),
+                }
+            }
+
+            async fn collection_info(&self, obj: &ObjectRef) -> AppResult<CollectionInfo> {
+                let signal = self.signal(obj);
+                let interrupted = signal.notified();
+                self.started.fetch_add(1, Ordering::SeqCst);
+                tokio::select! {
+                    _ = interrupted => Err(AppError::new(ErrorKind::Query, "operation was interrupted")),
+                    _ = tokio::time::sleep(self.hold) => Err(AppError::new(ErrorKind::NotFound, "done")),
+                }
+            }
+
+            async fn database_stats(&self, db: &str) -> AppResult<Option<DbStats>> {
+                let signal = self.signal(&database_scope(db));
+                let interrupted = signal.notified();
+                self.started.fetch_add(1, Ordering::SeqCst);
+                tokio::select! {
+                    _ = interrupted => Err(AppError::new(ErrorKind::Query, "operation was interrupted")),
+                    _ = tokio::time::sleep(self.hold) => Ok(None),
                 }
             }
 
@@ -5950,6 +7110,43 @@ mod tests {
             assert_eq!(first.await.unwrap().unwrap(), empty_page());
         }
 
+        /// The structure of a collection is one of its reads (closing its tab cancels it);
+        /// a database's statistics have their own scope, apart from every collection.
+        #[tokio::test(start_paused = true)]
+        async fn structure_reads_stop_with_their_collection_or_database() {
+            let fx = fixture();
+            let stub = insert(&fx, "w", Duration::from_secs(600), true);
+            let mgr = fx.mgr.clone();
+            let info = tokio::spawn(async move { mgr.collection_info("w", &coll("a")).await });
+            let mgr = fx.mgr.clone();
+            let stats = tokio::spawn(async move { mgr.database_stats("w", "db").await });
+            let page = page_of(&fx, "w", "b");
+            wait_started(&stub, 3).await;
+            fx.mgr.documents_cancel("w", &coll("a")).await.unwrap();
+            let e = info.await.unwrap().unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Cancelled, "query cancelled")
+            );
+            assert!(!stats.is_finished() && !page.is_finished());
+            fx.mgr
+                .documents_cancel("w", &database_scope("db"))
+                .await
+                .unwrap();
+            assert_eq!(
+                stats.await.unwrap().unwrap_err().kind,
+                ErrorKind::Cancelled
+            );
+            assert!(
+                !page.is_finished(),
+                "a collection's reads are not the database's"
+            );
+            fx.mgr.documents_cancel("w", &coll("b")).await.unwrap();
+            assert_eq!(page.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+            assert!(fx.mgr.doc_reads.lock().is_empty());
+            assert_eq!(database_scope("db").name, "", "no collection has this name");
+        }
+
         #[tokio::test]
         async fn document_reads_need_a_document_session() {
             let fx = fixture();
@@ -5964,6 +7161,8 @@ mod tests {
                     .document_get(ws, &obj, "1", DocFormat::Shell)
                     .await
                     .err(),
+                fx.mgr.collection_info(ws, &obj).await.err(),
+                fx.mgr.database_stats(ws, "db").await.err(),
             ];
             for e in errors {
                 let e = e.expect("refused");
@@ -5984,6 +7183,248 @@ mod tests {
             let e = fx.mgr.documents_fields("w", &coll("a")).await.unwrap_err();
             assert_eq!(e.kind, ErrorKind::Invalid);
             assert_eq!(stub.started.load(Ordering::SeqCst), 0);
+        }
+
+        // ---- Recent and favorite queries (mongo_queries.rs) ----
+
+        /// [`insert`] on the saved, `prod`-tagged connection `connection_id`.
+        fn insert_on(fx: &Fx, ws: &str, connection_id: &str, hold: Duration) -> Stub {
+            let stub = insert(fx, ws, hold, true);
+            let mut c = cfg(DriverKind::MongoDb, PasswordMode::None);
+            c.id = connection_id.into();
+            c.env_tag = EnvTag::Prod;
+            fx.mgr.store.upsert(&c).unwrap();
+            fx.mgr.state().workspaces.get_mut(ws).unwrap().config = c;
+            stub
+        }
+
+        fn query(filter: &str) -> DocumentQuery {
+            DocumentQuery {
+                filter: filter.into(),
+                ..Default::default()
+            }
+        }
+
+        /// The queries stored for `collection` of `db` once there are `n` (recording is
+        /// detached from the page).
+        async fn recorded(fx: &Fx, conn: &str, collection: &str, n: usize) -> Vec<SavedMongoQuery> {
+            for _ in 0..1000 {
+                let all = mongo_queries::list(&fx.mgr.store, conn, "db", collection).unwrap();
+                if all.len() >= n {
+                    return all;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("{n} queries not recorded");
+        }
+
+        #[tokio::test]
+        async fn a_first_page_that_succeeds_records_its_query() {
+            let fx = fixture();
+            insert_on(&fx, "w", "c1", Duration::ZERO);
+            let page = |q: DocumentQuery, offset: u64, obj: ObjectRef| {
+                let mgr = fx.mgr.clone();
+                async move { mgr.documents_page("w", &obj, &q, offset, 10, &[]).await }
+            };
+            // A later page, the empty bar (a new tab, Reset), a read without a database:
+            // nothing.
+            page(query("{later: 1}"), 10, coll("a")).await.unwrap();
+            page(DocumentQuery::default(), 0, coll("a")).await.unwrap();
+            let no_db = ObjectRef {
+                schema: None,
+                name: "a".into(),
+            };
+            page(query("{no_db: 1}"), 0, no_db).await.unwrap();
+            // The first page of a query typed by the user, on a prod-tagged connection: the
+            // query as typed, in the local app.db only.
+            let typed = DocumentQuery {
+                filter: " {email: 'ann@example.com'} ".into(),
+                sort: "{at: -1}".into(),
+                limit: Some(5),
+                ..Default::default()
+            };
+            page(typed.clone(), 0, coll("a")).await.unwrap();
+            let all = recorded(&fx, "c1", "a", 1).await;
+            assert_eq!(all.len(), 1);
+            assert_eq!(all[0].query, typed);
+            assert_eq!(all[0].favorite_name, None);
+            assert_eq!(
+                fx.mgr.mongo_queries_list("w", "c1", "db", "a").await.unwrap(),
+                all
+            );
+            // Run again: moved up, not added.
+            page(query("{n: 1}"), 0, coll("a")).await.unwrap();
+            recorded(&fx, "c1", "a", 2).await;
+            page(typed.clone(), 0, coll("a")).await.unwrap();
+            for _ in 0..1000 {
+                let all = mongo_queries::list(&fx.mgr.store, "c1", "db", "a").unwrap();
+                if all[0].query == typed {
+                    assert_eq!(all.len(), 2);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("not moved up");
+        }
+
+        #[tokio::test]
+        async fn a_failed_or_cancelled_page_records_nothing() {
+            let fx = fixture();
+            // Cancelled.
+            let slow = insert_on(&fx, "slow", "c1", Duration::from_secs(600));
+            let mgr = fx.mgr.clone();
+            let read = tokio::spawn(async move {
+                mgr.documents_page("slow", &coll("a"), &query("{cancelled: 1}"), 0, 10, &[])
+                    .await
+            });
+            wait_started(&slow, 1).await;
+            fx.mgr.documents_cancel("slow", &coll("a")).await.unwrap();
+            assert_eq!(read.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+            // Failed (a connection without document reads).
+            insert_catalog_workspace(&fx, "sql");
+            fx.mgr.state().workspaces.get_mut("sql").unwrap().config.id = "c1".into();
+            let e = fx
+                .mgr
+                .documents_page("sql", &coll("a"), &query("{failed: 1}"), 0, 10, &[])
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid);
+            // A page that succeeds afterwards is the only one recorded.
+            insert_on(&fx, "fast", "c1", Duration::ZERO);
+            fx.mgr
+                .documents_page("fast", &coll("a"), &query("{ok: 1}"), 0, 10, &[])
+                .await
+                .unwrap();
+            let all = recorded(&fx, "c1", "a", 1).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let all_later = mongo_queries::list(&fx.mgr.store, "c1", "db", "a").unwrap();
+            assert_eq!(all, all_later);
+            assert_eq!(all.len(), 1);
+            assert_eq!(all[0].query.filter, "{ok: 1}");
+        }
+
+        #[tokio::test]
+        async fn recording_never_delays_or_fails_the_page() {
+            let fx = fixture();
+            insert_on(&fx, "w", "c1", Duration::ZERO);
+            // app.db busy (held by another thread): the page answers anyway.
+            let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let store = fx.mgr.store.clone();
+            let holder = std::thread::spawn(move || {
+                store.with_conn(|_| {
+                    locked_tx.send(()).unwrap();
+                    let _ = release_rx.recv();
+                    Ok(())
+                })
+            });
+            locked_rx.recv().unwrap();
+            let page = tokio::time::timeout(
+                Duration::from_secs(10),
+                fx.mgr
+                    .documents_page("w", &coll("a"), &query("{busy: 1}"), 0, 10, &[]),
+            )
+            .await
+            .expect("the page does not wait for app.db");
+            assert_eq!(page.unwrap(), empty_page());
+            release_tx.send(()).unwrap();
+            holder.join().unwrap().unwrap();
+            assert_eq!(recorded(&fx, "c1", "a", 1).await[0].query.filter, "{busy: 1}");
+            // Recording fails (the table is gone): the page still succeeds, the failure is
+            // only counted.
+            let before = mongo_queries::record_failures();
+            fx.mgr
+                .store
+                .with_conn(|c| {
+                    c.execute_batch("DROP TABLE mongo_queries")
+                        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))
+                })
+                .unwrap();
+            let page = fx
+                .mgr
+                .documents_page("w", &coll("a"), &query("{lost: 1}"), 0, 10, &[])
+                .await;
+            assert_eq!(page.unwrap(), empty_page());
+            for _ in 0..1000 {
+                if mongo_queries::record_failures() > before {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the failure was not counted");
+        }
+
+        #[tokio::test]
+        async fn a_workspace_reaches_only_its_connection_queries() {
+            let fx = fixture();
+            insert_on(&fx, "wa", "ca", Duration::ZERO);
+            insert_on(&fx, "wb", "cb", Duration::ZERO);
+            let store = &fx.mgr.store;
+            mongo_queries::record(store, "ca", "db", "coll", &query("{a: 1}")).unwrap();
+            mongo_queries::record(store, "cb", "db", "coll", &query("{b: 'secret'}")).unwrap();
+            let b_id = mongo_queries::list(store, "cb", "db", "coll").unwrap()[0].id;
+            let m = &fx.mgr;
+            // The workspace of A asking for B's queries, by B's id: refused.
+            let refusals = [
+                m.mongo_queries_list("wa", "cb", "db", "coll").await.err(),
+                m.mongo_query_favorite("wa", "cb", b_id, Some("Mine".into()))
+                    .await
+                    .err(),
+                m.mongo_queries_clear("wa", "cb", "db", "coll").await.err(),
+            ];
+            for e in refusals {
+                let e = e.expect("refused");
+                assert_eq!(
+                    (e.kind, e.message.as_str()),
+                    (ErrorKind::Invalid, NOT_THIS_CONNECTION)
+                );
+            }
+            // Through its own connection, a query id of B: not found.
+            let e = m
+                .mongo_query_favorite("wa", "ca", b_id, Some("Mine".into()))
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind, ErrorKind::NotFound);
+            // An unknown workspace.
+            let e = m
+                .mongo_queries_list("nope", "ca", "db", "coll")
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind, ErrorKind::NotFound);
+            // A workspace without documents (SQL), even on that connection: refused.
+            insert_catalog_workspace(&fx, "sql");
+            fx.mgr.state().workspaces.get_mut("sql").unwrap().config.id = "ca".into();
+            let a_id = mongo_queries::list(store, "ca", "db", "coll").unwrap()[0].id;
+            let refusals = [
+                m.mongo_queries_list("sql", "ca", "db", "coll").await.err(),
+                m.mongo_query_favorite("sql", "ca", a_id, Some("A".into()))
+                    .await
+                    .err(),
+                m.mongo_queries_clear("sql", "ca", "db", "coll").await.err(),
+            ];
+            for e in refusals {
+                let e = e.expect("refused");
+                assert_eq!(
+                    (e.kind, e.message.as_str()),
+                    (ErrorKind::Invalid, "not supported by this connection")
+                );
+            }
+            // Its own: listed, favorite, cleared; B's are untouched.
+            let mine = m.mongo_queries_list("wa", "ca", "db", "coll").await.unwrap();
+            assert_eq!(mine.len(), 1);
+            assert_eq!(mine[0].query.filter, "{a: 1}");
+            m.mongo_query_favorite("wa", "ca", mine[0].id, Some("A".into()))
+                .await
+                .unwrap();
+            m.mongo_queries_clear("wa", "ca", "db", "coll").await.unwrap();
+            let mine = m.mongo_queries_list("wa", "ca", "db", "coll").await.unwrap();
+            assert_eq!(mine[0].favorite_name.as_deref(), Some("A"));
+            let theirs = m.mongo_queries_list("wb", "cb", "db", "coll").await.unwrap();
+            assert_eq!(theirs.len(), 1);
+            assert_eq!(
+                (theirs[0].query.filter.as_str(), theirs[0].favorite_name.clone()),
+                ("{b: 'secret'}", None)
+            );
         }
     }
 

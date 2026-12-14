@@ -2,9 +2,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
-import type { AppError, KillAction, KillOutcome, ProcessList } from "../../lib/types";
+import type { AppError, KillAction, KillOutcome, KillStatement, KillTarget, ProcessList } from "../../lib/types";
 import { useWorkspaces } from "../../stores/workspaces";
-import { type KillRequest, heldBack } from "./processKill";
+import { type KillRequest, heldBack, killTarget, statementOf } from "./processKill";
 import { DEFAULT_PROCESS_SORT, type ProcessSort } from "./processRows";
 
 /** Seconds between two automatic reads; 0 = off. */
@@ -220,14 +220,14 @@ export function useProcessList(workspaceId: string) {
   );
 
   /**
-   * The exact statements `kill` would send for `ids`, from the backend (nothing is sent),
+   * The exact statements `kill` would send for `targets`, from the backend (nothing is sent),
    * with the session that gave them: the one the targets are frozen on.
    */
   const killSql = useCallback(
-    async (ids: number[], action: KillAction): Promise<{ sessionId: string; statements: string[] }> => {
+    async (targets: KillTarget[], action: KillAction): Promise<{ sessionId: string; statements: KillStatement[] }> => {
       const sessionId = runRef.current?.live ? runRef.current.sessionId : null;
       if (!sessionId) throw notConnected();
-      return { sessionId, statements: await ipc.processesKillSql(sessionId, ids, action) };
+      return { sessionId, statements: await ipc.processesKillSql(sessionId, targets, action) };
     },
     [],
   );
@@ -238,8 +238,9 @@ export function useProcessList(workspaceId: string) {
    * The list on screen may be minutes old (auto refresh is off by default) and a server
    * gives an ended session's id to a new one. So, holding the session: the list is read
    * once, every target that is not the session confirmed any more is held back (`heldBack`),
-   * and only the others are sent. A list that reconnected since the targets were frozen may
-   * be on another server: then nothing is sent at all.
+   * and only the others are sent, with the statements confirmed for them (the backend runs
+   * nothing else). A list that reconnected since the targets were frozen may be on another
+   * server: then nothing is sent at all.
    *
    * Rejects with a `KillFailure` when the request failed as a whole. One kill at a time: a
    * second one while the first waits or runs is refused.
@@ -274,12 +275,14 @@ export function useProcessList(workspaceId: string) {
           if (!run.live) throw failure(notConnected(), false);
           setState((s) => ({ ...s, list: fresh, error: null, updatedAt: Date.now() }));
           const held = heldBack(request, fresh.processes);
-          const ids = request.targets.map((t) => t.id).filter((id) => !held.has(id));
-          if (ids.length === 0) return { held, outcomes: [] };
+          const sent = request.targets.filter((t) => !held.has(t.id));
+          if (sent.length === 0) return { held, outcomes: [] };
+          const approved = sent.map((t) => statementOf(request, t.id) ?? "");
           readAfter = true;
           run.sending = true;
           try {
-            return { held, outcomes: await ipc.processesKill(sessionId, ids, request.action, true) };
+            const outcomes = await ipc.processesKill(sessionId, sent.map(killTarget), request.action, true, approved);
+            return { held, outcomes };
           } catch (e) {
             throw failure(e, true);
           } finally {
