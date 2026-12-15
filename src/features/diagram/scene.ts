@@ -84,6 +84,8 @@ export function moveNode(scene: Scene, id: string, p: Point): Scene {
   const nodes = scene.nodes.map((n) => (n === old ? moved : n));
   const byId = new Map(scene.byId);
   byId.set(id, moved);
+  // The links' index of `scene` stays good for every link but this table's (see `edgeIndexOf`).
+  movedFrom.set(byId, { base: scene, id });
   return { model: scene.model, nodes, byId, bounds: boundsOf(nodes) };
 }
 
@@ -243,6 +245,138 @@ export function edgeReach(scene: Scene, e: DiagramEdge): Rect | null {
   return { x: left - MAX_PULL, y: top, w: right - left + 2 * MAX_PULL, h: bottom - top };
 }
 
+/**
+ * Links looked at by `visibleEdges` since the program started: the work a frame does, counted
+ * so that tests can check it without a clock. Never read by the app.
+ */
+export const edgeWork = { visited: 0 };
+
+/**
+ * A grid over the links' reaches (`edgeReach`), so that a frame looks only at the links near
+ * the view instead of all of them (#535). Built once per scene; a scene made by `moveNode`
+ * reuses its base's grid, with the moved table's links looked at on every query (`loose`).
+ */
+interface EdgeIndex {
+  /** Top left corner of cell (0, 0), and the side of a cell (world units). */
+  x: number;
+  y: number;
+  cell: number;
+  cols: number;
+  rows: number;
+  /** Per cell (row by row), the positions in `model.edges` of the links whose reach touches it. */
+  cells: number[][];
+  /** Links whose reach covers too many cells to be listed in each: looked at on every query. */
+  wide: number[];
+  /** Links whose ends moved since the grid was built: looked at on every query. */
+  loose: number[];
+  /** One mark per link, to take each candidate once per query. */
+  marks: Uint32Array;
+  stamp: { n: number };
+}
+
+/** At most this many cells across the larger side of the diagram, and never smaller cells. */
+const GRID_CELLS = 64;
+const MIN_CELL = 256;
+/** A link over more cells than this is a `wide` one. */
+const WIDE_CELLS = 64;
+
+/** Per `byId` (shared by a scene and its copies with other nodes, as `hitAt` makes): the index. */
+const edgeIndexes = new WeakMap<Map<string, SceneNode>, EdgeIndex>();
+/** Per `byId` made by `moveNode`: the scene it was made from and the table it moved. */
+const movedFrom = new WeakMap<Map<string, SceneNode>, { base: Scene; id: string }>();
+/** Per model: the positions in `edges` of the links of each table. */
+const edgesByNode = new WeakMap<DiagramModel, Map<string, number[]>>();
+
+function linksOf(model: DiagramModel, id: string): number[] {
+  let byNode = edgesByNode.get(model);
+  if (!byNode) {
+    byNode = new Map();
+    const add = (node: string, i: number) => {
+      const list = byNode!.get(node);
+      if (list) list.push(i);
+      else byNode!.set(node, [i]);
+    };
+    model.edges.forEach((e, i) => {
+      add(e.from, i);
+      if (e.to !== e.from) add(e.to, i);
+    });
+    edgesByNode.set(model, byNode);
+  }
+  return byNode.get(id) ?? [];
+}
+
+function buildEdgeIndex(scene: Scene): EdgeIndex {
+  const edges = scene.model.edges;
+  const b = scene.bounds;
+  // Every reach is within the tables' bounds, widened by the pull on both sides.
+  const x = b.x - MAX_PULL;
+  const y = b.y;
+  const cell = Math.max(MIN_CELL, Math.ceil(Math.max(b.w + 2 * MAX_PULL, b.h) / GRID_CELLS));
+  const cols = Math.max(1, Math.ceil((b.w + 2 * MAX_PULL) / cell) + 1);
+  const rows = Math.max(1, Math.ceil(b.h / cell) + 1);
+  const cells: number[][] = Array.from({ length: cols * rows }, () => []);
+  const wide: number[] = [];
+  for (let i = 0; i < edges.length; i++) {
+    const reach = edgeReach(scene, edges[i]);
+    if (!reach) continue;
+    const c0 = clampCell(Math.floor((reach.x - x) / cell), cols);
+    const c1 = clampCell(Math.floor((reach.x + reach.w - x) / cell), cols);
+    const r0 = clampCell(Math.floor((reach.y - y) / cell), rows);
+    const r1 = clampCell(Math.floor((reach.y + reach.h - y) / cell), rows);
+    if ((c1 - c0 + 1) * (r1 - r0 + 1) > WIDE_CELLS) {
+      wide.push(i);
+      continue;
+    }
+    for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) cells[r * cols + c].push(i);
+  }
+  return { x, y, cell, cols, rows, cells, wide, loose: [], marks: new Uint32Array(edges.length), stamp: { n: 0 } };
+}
+
+function clampCell(i: number, n: number): number {
+  return i < 0 ? 0 : i >= n ? n - 1 : i;
+}
+
+/**
+ * The index of a scene's links: built once per scene; for a scene made by `moveNode`, the
+ * index of the scene it was made from, with the moved table's links loose (their reach is the
+ * only one that changed). Rebuilt when a quarter of the links are loose.
+ */
+function edgeIndexOf(scene: Scene): EdgeIndex {
+  const known = edgeIndexes.get(scene.byId);
+  if (known) return known;
+  let index: EdgeIndex;
+  const from = movedFrom.get(scene.byId);
+  const base = from && from.base.model === scene.model ? edgeIndexOf(from.base) : null;
+  if (from && base && base.loose.length < scene.model.edges.length / 4) {
+    const loose = new Set(base.loose);
+    for (const i of linksOf(scene.model, from.id)) loose.add(i);
+    index = { ...base, loose: [...loose] };
+  } else index = buildEdgeIndex(scene);
+  edgeIndexes.set(scene.byId, index);
+  return index;
+}
+
+/** The positions in `model.edges` of the links whose reach may touch `view`, in model order. */
+function candidates(index: EdgeIndex, view: Rect): number[] {
+  const out: number[] = [];
+  const stamp = ++index.stamp.n;
+  const take = (i: number) => {
+    if (index.marks[i] === stamp) return;
+    index.marks[i] = stamp;
+    out.push(i);
+  };
+  // A view past the grid on one side touches no listed link (the clamps would pick the border
+  // cells: a superset, never fewer).
+  const c0 = clampCell(Math.floor((view.x - index.x) / index.cell), index.cols);
+  const c1 = clampCell(Math.floor((view.x + view.w - index.x) / index.cell), index.cols);
+  const r0 = clampCell(Math.floor((view.y - index.y) / index.cell), index.rows);
+  const r1 = clampCell(Math.floor((view.y + view.h - index.y) / index.cell), index.rows);
+  for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) for (const i of index.cells[r * index.cols + c]) take(i);
+  for (const i of index.wide) take(i);
+  for (const i of index.loose) take(i);
+  return out.sort((a, b) => a - b);
+}
+
 /** The links whose curve may touch `r` (`margin` world units around it), with their curve. */
 export function visibleEdges(
   scene: Scene,
@@ -252,14 +386,27 @@ export function visibleEdges(
 ): { edge: DiagramEdge; geometry: EdgeGeometry }[] {
   const out: { edge: DiagramEdge; geometry: EdgeGeometry }[] = [];
   const view = inflate(r, margin);
-  for (const edge of scene.model.edges) {
+  const edges = scene.model.edges;
+  const look = (edge: DiagramEdge) => {
     const reach = edgeReach(scene, edge);
-    if (!reach || !intersects(reach, view)) continue;
+    if (!reach || !intersects(reach, view)) return;
     const geometry = edgeGeometry(scene, edge, lod);
     if (geometry && intersects(edgeBounds(geometry), view)) out.push({ edge, geometry });
+  };
+  // `inflate` makes any rectangle finite; the grid is for scenes with enough links to pay for it.
+  if (edges.length < MIN_INDEXED_EDGES) {
+    edgeWork.visited += edges.length;
+    for (const edge of edges) look(edge);
+    return out;
   }
+  const near = candidates(edgeIndexOf(scene), view);
+  edgeWork.visited += near.length;
+  for (const i of near) look(edges[i]);
   return out;
 }
+
+/** Under this many links, a frame looks at them all: cheaper than building a grid. */
+const MIN_INDEXED_EDGES = 256;
 
 /** The point of a curve at `t`, kept in [0, 1] (the start for a `t` that is not a number). */
 export function edgePoint(g: EdgeGeometry, at: number): Point {
