@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "./ipc";
-import { RELOAD_CLOSE_WAIT_MS, reloadWindow } from "./reloadWindow";
+import { RELOAD_CLOSE_WAIT_MS, reloadWindow, reloadWindowWithoutSession } from "./reloadWindow";
+import { takeSessionSkip } from "./skipSession";
 
 vi.mock("./ipc");
 
 beforeEach(() => {
   vi.resetAllMocks();
+  sessionStorage.clear();
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -38,4 +40,20 @@ test("reload_bounded_wait: a close that does not answer is not waited for past t
   await vi.advanceTimersByTimeAsync(1);
   await done;
   expect(reload).toHaveBeenCalledTimes(1);
+});
+
+test("reload_without_session: the one-shot flag is set before the reload, and read once at the next start", async () => {
+  vi.mocked(ipc.windowReady).mockResolvedValue({ label: "main", openConnection: null });
+  let flagAtReload: boolean | null = null;
+  await reloadWindowWithoutSession(() => {
+    flagAtReload = takeSessionSkip();
+  });
+  expect(flagAtReload).toBe(true);
+  expect(takeSessionSkip()).toBe(false);
+});
+
+test("plain_reload_leaves_no_flag", async () => {
+  vi.mocked(ipc.windowReady).mockResolvedValue({ label: "main", openConnection: null });
+  await reloadWindow(() => {});
+  expect(takeSessionSkip()).toBe(false);
 });
