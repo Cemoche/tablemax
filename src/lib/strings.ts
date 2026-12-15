@@ -635,6 +635,18 @@ export const strings = {
     /** A statement's SQL in Message, cut after its first characters (#156). */
     sqlCut: (head: string) => `${head}…`,
     connectionLostHint: "Connection lost — run again to reconnect",
+    /** Message (#434): the whole list as plain text, every entry, whatever is drawn. */
+    copyAllMessages: "Copy all messages",
+    /** `running`: the run is still going, the copy holds the entries so far. */
+    messagesCopied: (copied: number, total: number, running = false) =>
+      (copied === total
+        ? `Copied ${total.toLocaleString("en-US")} ${total === 1 ? "message" : "messages"}`
+        : `Copied ${copied.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} messages (1 MiB at most)`) +
+      (running ? " so far" : ""),
+    messagesCopyFailed: "Could not copy to the clipboard",
+    /** The last line of a copy cut at 1 MiB. */
+    messagesCopyCut: (left: number) =>
+      `[${left.toLocaleString("en-US")} ${left === 1 ? "entry" : "entries"} left out: a copy stops at 1 MiB]`,
     empty: (shortcut: string) => `Write a query and press ${shortcut} to run it`,
     autoLimitHint: (rows: number) => `Run adds LIMIT ${rows} to SELECT statements that have none`,
     formatFailed: "Could not format: the SQL could not be parsed",
