@@ -375,6 +375,8 @@ export const strings = {
   mongo: {
     uri: "URI",
     uriPlaceholder: "mongodb://host:27017/database",
+    /** Under the URI while a password typed there waits for its "@" (#651): it is shown as dots. */
+    passwordHidden: "The password is hidden: undo, redo, drag and drop and typing \"•\" do nothing here, and after its \"@\" it moves to the Password field.",
     ignored: (names: string[]) => `Not kept (unsupported here): ${names.join(", ")}`,
     otherHosts: "Other hosts",
     otherHostsPlaceholder: "host:27017, host:27017",
@@ -400,8 +402,12 @@ export const strings = {
     optionName: (n: number) => `Option ${n}`,
     optionValue: (n: number) => `Value of option ${n}`,
     removeOption: (name: string) => `Remove ${name}`,
-    ldapCleartext:
-      "LDAP sends the password in clear text without TLS: use Require or Verify unless the network is trusted.",
+    /** LDAP (PLAIN) sends the password as is: shown for every mode that does not verify the certificate and host name (#760). */
+    ldapUnverified:
+      "The server is not verified: LDAP sends the password as is, so it can be read by someone between this computer and the server. Use Verify-full (with a CA certificate if the server uses a private one).",
+    /** The same, through an SSH tunnel, where Verify-full is not available. */
+    ldapUnverifiedSsh:
+      "The server is not verified: LDAP sends the password as is. The SSH tunnel protects it only up to the SSH server; past it, someone between the SSH server and MongoDB can read it. Connect directly with Verify-full if you can.",
     sshLimits:
       "Through an SSH tunnel: one host only (no SRV record, other hosts or replica set) and TLS Disable or Require; the tunnel already encrypts the way to the SSH server.",
     sshUnavailable:
@@ -508,6 +514,10 @@ export const strings = {
       `Commit or discard the ${n} pending change${n === 1 ? "" : "s"} first: switching the database closes the table tabs`,
     // #40: a second switch while one runs; the schemas of the new database failed.
     switchDatabaseRunning: "A database switch is already running",
+    // #725: a table tab while its workspace switches database, and one left open on the old one.
+    switchingDatabaseTab: "The workspace is switching database: edits wait until it ends.",
+    tabOnOtherDatabase: (database: string | null) =>
+      `This tab was opened on ${database === null ? "another database" : `database ${database}`}, not the one the workspace shows now: nothing can be edited or committed here. Close the tab.`,
     schemasFailedAfterSwitch: (database: string, message: string) =>
       `Switched to database ${database}, but its schemas could not be listed: ${message}`,
     // Plan 4 review fixes: a query tab keeps the database of its session.
