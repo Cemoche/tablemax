@@ -4,9 +4,10 @@ import { strings } from "../../lib/strings";
 import type { DataFolderNotice as Notice } from "../../lib/types";
 
 /**
- * The one-time notice of a data folder that could not be written at start (#593): the app
- * runs with what it could read and saves nothing this session; the folder is named. The
- * backend gives it once, to the first window that asks; Dismiss hides it.
+ * The notice of a data folder that could not be written at start (#593): the app runs with
+ * what it could read and saves nothing this session; the folder is named. The backend
+ * answers it every time it is asked (a StrictMode double effect, a reload and a second
+ * window all get it); Dismiss hides it in this window until it is loaded again.
  */
 export function DataFolderNotice() {
   const [notice, setNotice] = useState<Notice | null>(null);

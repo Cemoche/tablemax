@@ -2,7 +2,6 @@ pub mod data_folder;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -177,8 +176,6 @@ pub struct ConnectionStore {
     problem: Option<StoreProblem>,
     /// The folder of `app.db`, for the notice.
     folder: PathBuf,
-    /// The notice of `problem` was handed out (once per process).
-    notice_taken: AtomicBool,
 }
 
 /// Why [`ConnectionStore`] could not be opened for writing: the error, and its cause when it
@@ -339,7 +336,7 @@ impl ConnectionStore {
     /// or file, a full disk, a store locked by another program) the store opened read-only,
     /// pending migrations not applied, every change refused; when it cannot be read either,
     /// an empty store in memory that refuses every change. The file is then never written.
-    /// Why is [`Self::problem`], told once by [`Self::take_notice`]. Fails only when not
+    /// Why is [`Self::problem`], told by [`Self::notice`]. Fails only when not
     /// even an empty store can be made.
     pub fn open_or_degraded(path: &Path) -> AppResult<Self> {
         Self::open_or_degraded_inner(path, None)
@@ -350,14 +347,30 @@ impl ConnectionStore {
             Ok(store) => return Ok(store),
             Err(f) => f,
         };
+        // A write that failed for no cause SQLite or the OS names is still a write TableMax
+        // cannot do: with the file read, that is a read-only store, which is true whatever
+        // the cause (the banner says the file or its folder is not writable, and the
+        // cause is logged). Never "unreadable": the file was not what failed.
+        if failure.problem.is_none() {
+            eprintln!("tablemax: app.db could not be written: {}", failure.error.message);
+        }
         let cause = failure.problem.unwrap_or(StoreProblem::ReadOnly);
+        // One bounded wait: when the write already waited out a busy timeout, the read does
+        // not wait the same again.
+        let wait = if cause == StoreProblem::Locked {
+            data_folder::LOCKED_READ_WAIT
+        } else {
+            data_folder::READ_WAIT
+        };
         let (conn, problem) = if !path.exists() {
             // Nothing to read: the folder or the file could not be created.
             (data_folder::open_empty().map_err(io_err)?, cause)
         } else {
-            match data_folder::open_read_only(path) {
+            match data_folder::open_read_only(path, wait) {
                 Ok(conn) => (conn, cause),
-                Err(_) => (data_folder::open_empty().map_err(io_err)?, StoreProblem::Unreadable),
+                // Busy or locked: in use by another program, not unreadable. Its rows are
+                // not shown (they could not be read), and a restart brings them back.
+                Err(e) => (data_folder::open_empty().map_err(io_err)?, data_folder::read_failure(&e)),
             }
         };
         Ok(Self::from_conn(conn, Some(problem), path))
@@ -368,7 +381,6 @@ impl ConnectionStore {
             conn: Mutex::new(conn),
             problem,
             folder: path.parent().map(Path::to_path_buf).unwrap_or_default(),
-            notice_taken: AtomicBool::new(false),
         }
     }
 
@@ -437,12 +449,10 @@ impl ConnectionStore {
         }
     }
 
-    /// The notice of a store that could not be written at start: the first call only.
-    pub fn take_notice(&self) -> Option<DataFolderNotice> {
+    /// The notice of a store that could not be written at start. A state, not an event: every
+    /// call (every window, a reload, a StrictMode double effect) gets the same answer.
+    pub fn notice(&self) -> Option<DataFolderNotice> {
         let problem = self.problem?;
-        if self.notice_taken.swap(true, Ordering::SeqCst) {
-            return None;
-        }
         Some(DataFolderNotice {
             problem,
             folder: self.folder.display().to_string(),

@@ -4,7 +4,7 @@
 //! The app still starts. [`ConnectionStore::open_or_degraded`] opens `app.db` read-only when
 //! it cannot be written (or an empty store in memory when it cannot be read either), refuses
 //! every change with a plain message, never writes, truncates or migrates the file, and keeps
-//! a one-time notice for the first window ([`DataFolderNotice`]).
+//! a notice any window can ask for ([`DataFolderNotice`]).
 //!
 //! How the refusals work: the file is opened with `SQLITE_OPEN_READONLY`, so SQLite itself
 //! refuses any write to it with `SQLITE_READONLY`. Tables a pending migration would have added
@@ -16,6 +16,7 @@
 use std::any::Any;
 use std::fmt::Display;
 use std::path::Path;
+use std::time::Duration;
 
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde::Serialize;
@@ -72,6 +73,20 @@ pub fn sqlite_cause(e: &rusqlite::Error) -> Option<StoreProblem> {
     }
 }
 
+/// Why the file could not be read at start: held by another program (SQLite says busy or
+/// locked) or, whatever else SQLite or the OS says, not readable.
+pub fn read_failure(e: &rusqlite::Error) -> StoreProblem {
+    match sqlite_cause(e) {
+        Some(StoreProblem::Locked) => StoreProblem::Locked,
+        _ => StoreProblem::Unreadable,
+    }
+}
+
+/// How long the read of `app.db` waits for another program's lock (SQLite's own default).
+pub const READ_WAIT: Duration = Duration::from_secs(5);
+/// The same after the write already waited a full busy timeout on that lock: a short last try.
+pub const LOCKED_READ_WAIT: Duration = Duration::from_millis(250);
+
 /// The cause of a failed file operation on the data folder, when it is one of
 /// [`StoreProblem`]'s.
 pub fn io_cause(e: &std::io::Error) -> Option<StoreProblem> {
@@ -100,11 +115,12 @@ pub fn store_error<E: Display + 'static>(area: &str, e: E) -> AppError {
 /// Opens an existing `app.db` without ever writing it: read-only, temporary objects in
 /// memory, the tables of pending migrations as empty TEMP tables, then `query_only`. Fails
 /// when the file cannot be read (missing, not a database, no permission).
-pub fn open_read_only(path: &Path) -> rusqlite::Result<Connection> {
+pub fn open_read_only(path: &Path, wait: Duration) -> rusqlite::Result<Connection> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    conn.busy_timeout(wait)?;
     conn.execute_batch("PRAGMA temp_store = MEMORY;")?;
     add_missing_tables(&conn)?;
     conn.execute_batch("PRAGMA query_only = ON;")?;
@@ -477,20 +493,117 @@ mod tests {
         assert_eq!(sec.get(&key).unwrap().as_deref(), Some("tablemax"));
     }
 
+    /// The notice is a state, not an event: asked twice (a StrictMode double effect, a reload,
+    /// a second window) it is the same both times.
     #[test]
-    fn the_notice_is_given_once_and_only_when_degraded() {
+    fn the_notice_can_be_asked_any_number_of_times() {
         let tmp = tempfile::tempdir().unwrap();
         let ok = ConnectionStore::open_or_degraded(&tmp.path().join("ok.db")).unwrap();
         assert_eq!(ok.problem(), None);
-        assert_eq!(ok.take_notice(), None);
+        assert_eq!(ok.notice(), None);
         let path = tmp.path().join("bad").join("app.db");
         std::fs::create_dir(tmp.path().join("bad")).unwrap();
         std::fs::write(&path, b"not a database at all, and long enough to be read as one").unwrap();
         let bad = ConnectionStore::open_or_degraded(&path).unwrap();
-        let notice = bad.take_notice().unwrap();
+        let notice = bad.notice().unwrap();
         assert_eq!(notice.problem, StoreProblem::Unreadable);
         assert_eq!(notice.folder, tmp.path().join("bad").display().to_string());
-        assert_eq!(bad.take_notice(), None);
+        assert_eq!(bad.notice(), Some(notice.clone()), "asked again: still there");
+        assert_eq!(bad.notice(), Some(notice));
+    }
+
+    /// Another connection holding the file (`BEGIN EXCLUSIVE`): reading it fails with BUSY.
+    /// That is "in use", not "unreadable" (it said so, with an empty list, for the whole
+    /// session). One bounded wait, not two busy timeouts (about 10 s before). The file is
+    /// never written.
+    #[test]
+    fn a_store_held_by_another_connection_is_locked_not_unreadable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("app.db");
+        store_at(&path, MIGRATIONS.len());
+        let before = bytes(&path);
+        let entries = files_in(tmp.path());
+        let other = Connection::open(&path).unwrap();
+        other.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let started = std::time::Instant::now();
+        let store = ConnectionStore::open_or_degraded(&path).unwrap();
+        let waited = started.elapsed();
+        assert_eq!(store.problem(), Some(StoreProblem::Locked));
+        assert!(waited < std::time::Duration::from_secs(8), "one bounded wait, not two: {waited:?}");
+        assert_eq!(store.upsert(&ConnectionConfig { id: "x".into(), ..cfg("X") }).unwrap_err().message, NOT_SAVED_READ_ONLY);
+        drop(store);
+        other.execute_batch("ROLLBACK").unwrap();
+        drop(other);
+        assert_eq!(bytes(&path), before, "the store file is unchanged");
+        assert_eq!(files_in(tmp.path()), entries);
+    }
+
+    /// A failed read is `Locked` only when SQLite says the file is busy or locked; every
+    /// other failure is `Unreadable` (never a cause nobody measured).
+    #[test]
+    fn a_failed_read_is_classified_by_sqlite() {
+        let fail = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+        assert_eq!(read_failure(&fail(rusqlite::ffi::SQLITE_BUSY)), StoreProblem::Locked);
+        assert_eq!(read_failure(&fail(rusqlite::ffi::SQLITE_LOCKED)), StoreProblem::Locked);
+        assert_eq!(read_failure(&fail(rusqlite::ffi::SQLITE_NOTADB)), StoreProblem::Unreadable);
+        assert_eq!(read_failure(&fail(rusqlite::ffi::SQLITE_CORRUPT)), StoreProblem::Unreadable);
+        // Even a code that means "read-only" on a write is not "unreadable-because-read-only".
+        assert_eq!(read_failure(&fail(rusqlite::ffi::SQLITE_CANTOPEN)), StoreProblem::Unreadable);
+        assert_eq!(read_failure(&rusqlite::Error::InvalidQuery), StoreProblem::Unreadable);
+    }
+
+    /// The rule of `add_missing_tables`: it adds whole tables to the in-memory copy, nothing
+    /// else. A migration that adds a COLUMN (or anything but a new table) to a table an older
+    /// file already has would make degraded reads fail with "no such column".
+    #[test]
+    fn every_older_store_read_only_has_the_columns_of_the_latest_schema() {
+        let latest = Connection::open_in_memory().unwrap();
+        for sql in MIGRATIONS {
+            latest.execute_batch(sql).unwrap();
+        }
+        // Every table of `schema` ("main" or "temp") with its columns, as text.
+        let shape = |c: &Connection, schema: &str| -> Vec<(String, Vec<String>)> {
+            let list = format!(
+                "SELECT name FROM {schema}.sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            );
+            let tables: Vec<String> = c
+                .prepare(&list)
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            tables
+                .into_iter()
+                .map(|t| {
+                    let cols = c
+                        .prepare("SELECT name || ' ' || type || ' ' || \"notnull\" || ' ' || ifnull(dflt_value, '') || ' ' || pk FROM pragma_table_info(?1) ORDER BY cid")
+                        .unwrap()
+                        .query_map([&t], |r| r.get(0))
+                        .unwrap()
+                        .collect::<Result<_, _>>()
+                        .unwrap();
+                    (t, cols)
+                })
+                .collect()
+        };
+        let want = shape(&latest, "main");
+        for k in 1..=MIGRATIONS.len() {
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("app.db");
+            store_at(&path, k);
+            let conn = open_read_only(&path, READ_WAIT).unwrap();
+            let mut got = shape(&conn, "main");
+            got.extend(shape(&conn, "temp"));
+            got.sort();
+            assert_eq!(
+                got, want,
+                "a store at schema version {k}, opened read-only, differs from the latest schema. \
+                 `add_missing_tables` only adds whole NEW tables (as TEMP tables): a migration must \
+                 only create tables and indexes. If one adds a column, make `add_missing_tables` \
+                 handle it, or the degraded start fails with \"no such column\"."
+            );
+        }
     }
 
     #[test]

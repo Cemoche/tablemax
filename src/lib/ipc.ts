@@ -71,8 +71,8 @@ export const connectionsList = () => invoke<ConnectionConfig[]>("connections_lis
 export const connectionsRepairNotice = () => invoke<RepairNotice>("connections_repair_notice");
 
 /**
- * The notice of a data folder that could not be written at start (#593): due once, to the
- * first window that asks; `null` when the folder is writable or the notice was given.
+ * The notice of a data folder that could not be written at start (#593): the same answer
+ * every time it is asked; `null` when the folder is writable.
  */
 export const dataFolderNotice = () => invoke<DataFolderNotice | null>("data_folder_notice");
 
