@@ -113,6 +113,11 @@ pub const SWITCH_RUNNING: &str = "the workspace is switching database";
 /// on the new database (#542).
 pub const DATABASE_CHANGED_DURING_READ: &str =
     "the workspace switched to another database while this was read";
+/// A table tab's commit or preview (`changes_*_on`, `structure_*_on`) that names another
+/// database than the workspace's current one: the tab was opened before a switch, and its
+/// changes were made for the table of that database (#725). Nothing is built or run.
+pub const TAB_ON_OTHER_DATABASE: &str =
+    "the workspace switched to another database since this tab was opened";
 /// A transfer job asked for on one database while the workspace switched to another, and
 /// the first one cannot be reconnected to by name (`SessionManager::open_job_session_on`).
 pub const DATABASE_SWITCHED: &str =
@@ -264,6 +269,9 @@ struct Workspace {
     /// (the saved connection's identity, which guards the keyring on reconnect) and
     /// applied to the browse connection and to every SQL session opened afterwards.
     database: Option<String>,
+    /// The database the workspace reported when it opened (`WorkspaceInfo.database`, read
+    /// again by a reconnect): with `database`, what [`Workspace::current_database`] gives.
+    opened_database: Option<String>,
     /// Bytes moved by every network connection of the workspace (tunnel or drivers).
     traffic: Arc<Traffic>,
     /// The workspace's traffic is counted (see [`counted`]).
@@ -328,6 +336,32 @@ impl Drop for EndReconnect<'_> {
         if let Some(ws) = self.mgr.state().workspaces.get_mut(self.workspace_id) {
             ws.reconnecting = false;
         }
+    }
+}
+
+impl Workspace {
+    /// The database the browse connection is on, as `WorkspaceInfo.database` reports it:
+    /// the one switched to, else the one the workspace opened on (`None`: never switched,
+    /// and the name could not be read).
+    fn current_database(&self) -> Option<&str> {
+        self.database
+            .as_deref()
+            .or(self.opened_database.as_deref())
+    }
+
+    /// `Invalid` ([`TAB_ON_OTHER_DATABASE`]) when a table tab's commit or preview names
+    /// another database than [`Self::current_database`] (#725). `database` is the one the
+    /// tab was opened on; `None` only matches a workspace whose database has no name, so a
+    /// caller that names none is refused once the workspace knows its database. Only where
+    /// the connection switches database (`Capabilities::database_switch`): elsewhere the
+    /// browse connection never leaves the database it opened on.
+    fn check_tab_database(&self, database: Option<&str>) -> AppResult<()> {
+        if driver::capabilities(self.config.kind).database_switch
+            && database != self.current_database()
+        {
+            return Err(AppError::new(ErrorKind::Invalid, TAB_ON_OTHER_DATABASE));
+        }
+        Ok(())
     }
 }
 
@@ -1845,6 +1879,7 @@ impl SessionManager {
                 database_epoch: 0,
                 counts: Counts::default(),
                 database: None,
+                opened_database: info.database.clone(),
                 traffic,
                 measured,
                 rate: RateWindow::default(),
@@ -2000,7 +2035,14 @@ impl SessionManager {
         };
         let database = match switched {
             Some(db) => Some(db),
-            None => opened_database(&config, &browse).await,
+            None => {
+                let opened = opened_database(&config, &browse).await;
+                // What the frontend shows from now on: the tabs it opens name it (#725).
+                if let Some(ws) = self.state().workspaces.get_mut(workspace_id) {
+                    ws.opened_database = opened.clone();
+                }
+                opened
+            }
         };
         Ok(WorkspaceInfo {
             workspace_id: workspace_id.to_string(),
@@ -2237,6 +2279,20 @@ impl SessionManager {
         Ok(ws.database_epoch)
     }
 
+    /// [`Self::database_epoch`] for a table tab's read that builds or previews a write: in
+    /// the same state-lock step, `Invalid` ([`TAB_ON_OTHER_DATABASE`]) when `database` (the
+    /// one the tab was opened on) is not the workspace's (#725). The epoch then keeps the
+    /// read on that database ([`Self::browse_any_at`]).
+    fn epoch_on(&self, workspace_id: &str, database: Option<&str>) -> AppResult<u64> {
+        let st = self.state();
+        let ws = st
+            .workspaces
+            .get(workspace_id)
+            .ok_or_else(|| workspace_not_found(workspace_id))?;
+        ws.check_tab_database(database)?;
+        Ok(ws.database_epoch)
+    }
+
     /// `Cancelled` ([`DATABASE_CHANGED_DURING_READ`]) once the workspace's browse
     /// connection moved to another database since `epoch`. A closed workspace passes: its
     /// reads end as they did before.
@@ -2386,15 +2442,18 @@ impl SessionManager {
     }
 
     /// The statements of `changes`, built from the cached metadata, with the browse
-    /// connection. `Invalid` "change <index>: …" (0-based) for the first one refused.
+    /// connection. `Invalid` "change <index>: …" (0-based) for the first one refused, and
+    /// ([`TAB_ON_OTHER_DATABASE`]) when `database`, the one the tab was opened on, is not
+    /// the workspace's.
     async fn build_changes(
         &self,
         workspace_id: &str,
+        database: Option<&str>,
         obj: &ObjectRef,
         changes: &[RowChange],
     ) -> AppResult<(Arc<dyn Session>, Arc<TableInfo>, Vec<Statement>)> {
-        // The metadata and the connection of one database (#542).
-        let epoch = self.database_epoch(workspace_id)?;
+        // The metadata and the connection of one database (#542), the tab's (#725).
+        let epoch = self.epoch_on(workspace_id, database)?;
         let info = self.table_info(workspace_id, obj).await?;
         let browse = self
             .browse_any_at(workspace_id, epoch)
@@ -2413,14 +2472,32 @@ impl SessionManager {
         Ok((browse, info, stmts))
     }
 
-    /// The SQL of each change with its values as literals, for display only.
+    /// Tests: [`Self::changes_preview_on`] on the workspace's current database.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub async fn changes_preview(
         &self,
         workspace_id: &str,
         obj: &ObjectRef,
         changes: &[RowChange],
     ) -> AppResult<Vec<String>> {
-        let (browse, _, stmts) = self.build_changes(workspace_id, obj, changes).await?;
+        let database = self.tab_database_for_tests(workspace_id);
+        self.changes_preview_on(workspace_id, database.as_deref(), obj, changes)
+            .await
+    }
+
+    /// The SQL of each change with its values as literals, for display only. `database`:
+    /// the one the table tab was opened on; `Invalid` ([`TAB_ON_OTHER_DATABASE`]) when the
+    /// workspace is on another one (see [`Self::changes_apply_on`]).
+    pub async fn changes_preview_on(
+        &self,
+        workspace_id: &str,
+        database: Option<&str>,
+        obj: &ObjectRef,
+        changes: &[RowChange],
+    ) -> AppResult<Vec<String>> {
+        let (browse, _, stmts) = self
+            .build_changes(workspace_id, database, obj, changes)
+            .await?;
         let d = browse.dialect();
         // MySQL / MariaDB under a known NO_BACKSLASH_ESCAPES: `\` is shown single (#44).
         let escapes = d != Dialect::MySql || browse.backslash_escapes().await;
@@ -2428,6 +2505,30 @@ impl SessionManager {
             .iter()
             .map(|s| render_preview(d, s, escapes))
             .collect())
+    }
+
+    /// Tests: [`Self::changes_apply_on`] on the workspace's current database.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub async fn changes_apply(
+        &self,
+        workspace_id: &str,
+        obj: &ObjectRef,
+        changes: &[RowChange],
+        confirmed: bool,
+    ) -> AppResult<ApplyOutcome> {
+        let database = self.tab_database_for_tests(workspace_id);
+        self.changes_apply_on(workspace_id, database.as_deref(), obj, changes, confirmed)
+            .await
+    }
+
+    /// The database a table tab opened now would name (`WorkspaceInfo.database`), for the
+    /// test wrappers of the `*_on` commits.
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn tab_database_for_tests(&self, workspace_id: &str) -> Option<String> {
+        self.state()
+            .workspaces
+            .get(workspace_id)
+            .and_then(|ws| ws.current_database().map(str::to_string))
     }
 
     /// Applies `changes` in one transaction on the browse connection (the only write path
@@ -2452,13 +2553,23 @@ impl SessionManager {
     /// ([`COMMIT_ALREADY_RUNNING`]) and leaves the running one (and its cancel) alone; so is
     /// one while the workspace reconnects ([`RECONNECT_RUNNING`]) or switches database
     /// ([`SWITCH_RUNNING`]).
-    pub async fn changes_apply(
+    ///
+    /// `database` is the one the table tab was opened on (`WorkspaceInfo.database` then):
+    /// where the connection switches database, a commit that names another database than
+    /// the workspace's is refused with `Invalid` ([`TAB_ON_OTHER_DATABASE`]), before the
+    /// safe mode question and again in the step that takes the commit slot, so nothing is
+    /// built or run for the same-named table of the database switched to (#725). `None`
+    /// names no database and is refused once the workspace knows its own.
+    pub async fn changes_apply_on(
         &self,
         workspace_id: &str,
+        database: Option<&str>,
         obj: &ObjectRef,
         changes: &[RowChange],
         confirmed: bool,
     ) -> AppResult<ApplyOutcome> {
+        // Before the safe mode question: a commit for another database is never asked about.
+        self.epoch_on(workspace_id, database)?;
         if !confirmed && !changes.is_empty() {
             let mode = self.workspace_safe_mode(workspace_id).await?;
             let classes = vec![safety::StatementClass::Write; changes.len()];
@@ -2471,14 +2582,16 @@ impl SessionManager {
                 ));
             }
         }
-        let ctl = self.take_commit_slot(workspace_id)?;
+        let ctl = self.take_commit_slot(workspace_id, database)?;
         // Only now: the slot holds this call's ctl, so the guard uninstalls only its own.
         let _end = EndApply {
             mgr: self,
             workspace_id,
             ctl: ctl.clone(),
         };
-        let (browse, info, stmts) = self.build_changes(workspace_id, obj, changes).await?;
+        let (browse, info, stmts) = self
+            .build_changes(workspace_id, database, obj, changes)
+            .await?;
         let d = browse.dialect();
         let probes = changes
             .iter()
@@ -4569,19 +4682,52 @@ impl SessionManager {
     /// `table_info` cache) and planned by `ddl::plan`. Nothing is executed and nothing is
     /// confirmed: a preview only reads. `Invalid` "change <index>: …" (0-based, in `ops`)
     /// for the first change that does not apply, `Invalid` for the whole list ("nothing to
-    /// change", a view) or where the connection does not edit structure.
+    /// change", a view) or where the connection does not edit structure. `database`: the
+    /// one the table tab was opened on; `Invalid` ([`TAB_ON_OTHER_DATABASE`]) when the
+    /// workspace is on another one, before anything is read (see
+    /// [`Self::structure_apply_on`]).
+    pub async fn structure_preview_on(
+        &self,
+        workspace_id: &str,
+        database: Option<&str>,
+        obj: &ObjectRef,
+        ops: &[AlterOp],
+    ) -> AppResult<StructurePreview> {
+        let epoch = self.epoch_on(workspace_id, database)?;
+        let (_, plan) = self
+            .on_browse_at(workspace_id, epoch, |b| async move {
+                plan_structure(b.as_ref(), obj, ops).await
+            })
+            .await?;
+        Ok(plan.preview())
+    }
+
+    /// Tests: [`Self::structure_preview_on`] on the workspace's current database.
+    #[cfg(any(test, feature = "test-hooks"))]
     pub async fn structure_preview(
         &self,
         workspace_id: &str,
         obj: &ObjectRef,
         ops: &[AlterOp],
     ) -> AppResult<StructurePreview> {
-        let (_, plan) = self
-            .on_browse(workspace_id, |b| async move {
-                plan_structure(b.as_ref(), obj, ops).await
-            })
-            .await?;
-        Ok(plan.preview())
+        let database = self.tab_database_for_tests(workspace_id);
+        self.structure_preview_on(workspace_id, database.as_deref(), obj, ops)
+            .await
+    }
+
+    /// Tests: [`Self::structure_apply_on`] on the workspace's current database.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub async fn structure_apply(
+        &self,
+        workspace_id: &str,
+        obj: &ObjectRef,
+        ops: &[AlterOp],
+        confirmed: bool,
+        approved: Option<&StructurePreview>,
+    ) -> AppResult<StructureOutcome> {
+        let database = self.tab_database_for_tests(workspace_id);
+        self.structure_apply_on(workspace_id, database.as_deref(), obj, ops, confirmed, approved)
+            .await
     }
 
     /// Applies `ops` to the table on the browse connection (the only write path of the
@@ -4613,11 +4759,15 @@ impl SessionManager {
     ///   with no encoding to agree on between the two sides, and what is compared is what
     ///   was on screen, not a token standing for it.
     /// - One commit per workspace at a time, row or structure: the slot is the one of
-    ///   `changes_apply` (`take_commit_slot`), refused with `Invalid`
+    ///   `changes_apply_on` (`take_commit_slot`), refused with `Invalid`
     ///   ([`COMMIT_ALREADY_RUNNING`]) while either kind runs, leaving the running one (and
-    ///   its cancel) alone, and ([`RECONNECT_RUNNING`]) while the workspace reconnects. The
-    ///   slot is freed on every path (returned, refused, cancelled, outcome unknown, panic,
-    ///   drop).
+    ///   its cancel) alone, ([`RECONNECT_RUNNING`]) while the workspace reconnects and
+    ///   ([`SWITCH_RUNNING`]) while it switches database. The slot is freed on every path
+    ///   (returned, refused, cancelled, outcome unknown, panic, drop).
+    /// - The database: `database` is the one the table tab was opened on. A commit that
+    ///   names another one than the workspace's is refused with `Invalid`
+    ///   ([`TAB_ON_OTHER_DATABASE`]) before anything else (safe mode question included) and
+    ///   again in the step that takes the slot: nothing is read or run (#725).
     /// - [`Self::changes_cancel`] interrupts it: the read of the table (which may wait
     ///   behind a lock), or the running statement; a cancel that came before the statements
     ///   stops the commit there, whatever the read answered. The result is `Cancelled`.
@@ -4630,14 +4780,16 @@ impl SessionManager {
     /// After the attempt, whatever its end, the cached metadata of the table (and of the
     /// name a `RenameTable` gives it) and the workspace's catalogs are dropped. Errors made
     /// here name no table, column or index and hold nothing of the connection's settings.
-    pub async fn structure_apply(
+    pub async fn structure_apply_on(
         &self,
         workspace_id: &str,
+        database: Option<&str>,
         obj: &ObjectRef,
         ops: &[AlterOp],
         confirmed: bool,
         approved: Option<&StructurePreview>,
     ) -> AppResult<StructureOutcome> {
+        self.epoch_on(workspace_id, database)?;
         if confirmed {
             if approved.is_none() {
                 return Err(AppError::new(
@@ -4657,7 +4809,7 @@ impl SessionManager {
                 ));
             }
         }
-        let ctl = self.take_commit_slot(workspace_id)?;
+        let ctl = self.take_commit_slot(workspace_id, database)?;
         // Only now: the slot holds this call's ctl, so the guard uninstalls only its own.
         let _end = EndApply {
             mgr: self,
@@ -4722,15 +4874,23 @@ impl SessionManager {
     }
 
     /// Takes the workspace's commit slot (`applying`) for a commit on the browse
-    /// connection, of rows (`changes_apply`), of structure or a table action: the one place
-    /// that decides whether a commit may start. The caller wraps the ctl in an [`EndApply`]
-    /// at once. `Invalid` ([`COMMIT_ALREADY_RUNNING`]) while a commit of any kind runs, and
-    /// ([`RECONNECT_RUNNING`]) while the workspace reconnects: the commit would go through
-    /// the tunnel the reconnect is closing and be cut mid-way. Both are read under the one
-    /// state lock `reconnect_workspace` takes to read `applying` and set `reconnecting`, so
-    /// a commit and a reconnect never overlap. Likewise ([`SWITCH_RUNNING`]) while the
-    /// workspace switches database: a commit and a switch never overlap (#542).
-    fn take_commit_slot(&self, workspace_id: &str) -> AppResult<Arc<ApplyCtl>> {
+    /// connection, of rows (`changes_apply_on`) or of structure (`structure_apply_on`): the
+    /// one place that decides whether a commit may start. The caller wraps the ctl in an
+    /// [`EndApply`] at once. `Invalid` ([`COMMIT_ALREADY_RUNNING`]) while a commit of any
+    /// kind runs, and ([`RECONNECT_RUNNING`]) while the workspace reconnects: the commit
+    /// would go through the tunnel the reconnect is closing and be cut mid-way. Both are
+    /// read under the one state lock `reconnect_workspace` takes to read `applying` and set
+    /// `reconnecting`, so a commit and a reconnect never overlap. Likewise
+    /// ([`SWITCH_RUNNING`]) while the workspace switches database: a commit and a switch
+    /// never overlap (#542). And ([`TAB_ON_OTHER_DATABASE`]) when `database`, the one the
+    /// commit's tab was opened on, is not the workspace's (#725): read in the same step, so
+    /// a switch that ended just before cannot let a commit built for the old database
+    /// through ([`Workspace::check_tab_database`]).
+    fn take_commit_slot(
+        &self,
+        workspace_id: &str,
+        database: Option<&str>,
+    ) -> AppResult<Arc<ApplyCtl>> {
         let ctl = Arc::new(ApplyCtl::default());
         let mut st = self.state();
         let ws = st
@@ -4748,6 +4908,8 @@ impl SessionManager {
         if ws.switching {
             return Err(AppError::new(ErrorKind::Invalid, SWITCH_RUNNING));
         }
+        // The commit was built for the table of the database its tab shows (#725).
+        ws.check_tab_database(database)?;
         ws.applying = Some(ctl.clone());
         Ok(ctl)
     }
@@ -5859,6 +6021,63 @@ mod tests {
             // Confirmed, with the statements of the preview: they run.
             let shown = preview(&fx, &two_ops()).await;
             let o = commit(&fx, &two_ops(), true, Some(&approval(&shown)))
+                .await
+                .unwrap();
+            assert!(o.applied, "{o:?}");
+            assert_eq!(s.applied(), vec![shown]);
+        }
+
+        /// #725: a structure tab opened on database `a` while the workspace is on `b` (it
+        /// switched since): its preview and its commit are refused before anything is read,
+        /// confirmed or not, on a protected connection or not; nothing is run. The same
+        /// commit naming `b` runs.
+        #[tokio::test]
+        async fn a_structure_commit_for_another_database_is_refused_before_reading() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            let shown = preview(&fx, &two_ops()).await;
+            let reads = s.reads();
+            {
+                let mut st = fx.mgr.state();
+                let ws = st.workspaces.get_mut(WS).unwrap();
+                ws.opened_database = Some("a".into());
+                ws.database = Some("b".into());
+            }
+            let refused = |r: AppResult<()>, what: &str| {
+                let e = r.expect_err(what);
+                assert_eq!(
+                    (e.kind, e.message.as_str()),
+                    (ErrorKind::Invalid, TAB_ON_OTHER_DATABASE),
+                    "{what}"
+                );
+            };
+            let (table, ops, approved) = (items(), two_ops(), approval(&shown));
+            for tab in [Some("a"), None] {
+                let p = fx.mgr.structure_preview_on(WS, tab, &table, &ops).await;
+                refused(p.map(drop), "preview");
+                for (confirmed, tag) in [(true, EnvTag::Local), (false, EnvTag::Prod)] {
+                    configure(&fx, |c| c.env_tag = tag);
+                    let c = fx
+                        .mgr
+                        .structure_apply_on(WS, tab, &table, &ops, confirmed, Some(&approved))
+                        .await;
+                    refused(c.map(drop), "commit");
+                }
+            }
+            assert_eq!(s.reads(), reads, "nothing was read");
+            assert!(s.applied().is_empty(), "nothing was run");
+            assert!(slot_free(&fx));
+            configure(&fx, |c| c.env_tag = EnvTag::Local);
+            let o = fx
+                .mgr
+                .structure_apply_on(
+                    WS,
+                    Some("b"),
+                    &items(),
+                    &two_ops(),
+                    true,
+                    Some(&approval(&shown)),
+                )
                 .await
                 .unwrap();
             assert!(o.applied, "{o:?}");
@@ -8064,6 +8283,7 @@ mod tests {
                 database_epoch: 0,
                 counts: Counts::default(),
                 database: None,
+                opened_database: None,
                 traffic: Default::default(),
                 measured: false,
                 rate: Default::default(),
@@ -8249,14 +8469,14 @@ mod tests {
         }
     }
 
-    /// #542: while the workspace switches database, a commit (rows, structure, table
-    /// actions: one slot) and a reconnect are refused.
+    /// #542: while the workspace switches database, a commit (rows or structure: one slot)
+    /// and a reconnect are refused.
     #[tokio::test]
     async fn commits_and_reconnects_are_refused_while_the_database_switches() {
         let fx = fixture();
         insert_catalog_workspace(&fx, "w1");
         fx.mgr.state().workspaces.get_mut("w1").unwrap().switching = true;
-        let e = fx.mgr.take_commit_slot("w1").err().unwrap();
+        let e = fx.mgr.take_commit_slot("w1", None).err().unwrap();
         assert_eq!(
             (e.kind, e.message.as_str()),
             (ErrorKind::Invalid, SWITCH_RUNNING)
@@ -8269,6 +8489,91 @@ mod tests {
         let st = fx.mgr.state();
         let ws = &st.workspaces["w1"];
         assert!(ws.applying.is_none() && !ws.reconnecting && ws.switching);
+    }
+
+    /// #725: the commit slot is taken only for a tab of the workspace's current database
+    /// (the one it opened on, then the one it switched to), checked in the step that takes
+    /// it; a tab that names none is refused once the workspace knows its database.
+    #[test]
+    fn the_commit_slot_is_refused_for_a_tab_of_another_database() {
+        let fx = fixture();
+        insert_catalog_workspace(&fx, "w1");
+        fx.mgr
+            .state()
+            .workspaces
+            .get_mut("w1")
+            .unwrap()
+            .opened_database = Some("a".into());
+        let refused = |tab: Option<&str>| {
+            let e = fx.mgr.take_commit_slot("w1", tab).err().expect("refused");
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, TAB_ON_OTHER_DATABASE),
+                "{tab:?}"
+            );
+            assert!(fx.mgr.state().workspaces["w1"].applying.is_none());
+        };
+        let taken = |tab: Option<&str>| {
+            fx.mgr.take_commit_slot("w1", tab).expect("taken");
+            fx.mgr.state().workspaces.get_mut("w1").unwrap().applying = None;
+        };
+        refused(Some("b"));
+        refused(None);
+        taken(Some("a"));
+        swap_to_other_database(&fx, "w1");
+        refused(Some("a"));
+        refused(None);
+        taken(Some("other"));
+        // Where the connection never switches database, the tab's is not compared.
+        fx.mgr.state().workspaces.get_mut("w1").unwrap().config.kind = DriverKind::MySql;
+        for tab in [Some("a"), Some("b"), None] {
+            taken(tab);
+        }
+    }
+
+    /// #725: a row commit or preview of a tab opened on another database than the
+    /// workspace's is refused before anything is read, and before the safe mode question of
+    /// a protected connection: nothing is built for the same-named table of the database the
+    /// workspace switched to.
+    #[tokio::test]
+    async fn a_row_commit_for_another_database_is_refused_before_anything_is_read() {
+        let fx = fixture();
+        let calls = insert_catalog_workspace(&fx, "w1");
+        fx.mgr.state().workspaces.get_mut("w1").unwrap().config.env_tag = EnvTag::Prod;
+        swap_to_other_database(&fx, "w1");
+        let items = obj(Some("public"), "items");
+        let change = RowChange::Delete {
+            key: RowKey(vec![("id".into(), CellValue::Int(1))]),
+        };
+        for tab in [None, Some("a")] {
+            for confirmed in [false, true] {
+                let e = fx
+                    .mgr
+                    .changes_apply_on("w1", tab, &items, std::slice::from_ref(&change), confirmed)
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    (e.kind, e.message.as_str()),
+                    (ErrorKind::Invalid, TAB_ON_OTHER_DATABASE),
+                    "{tab:?} {confirmed}"
+                );
+            }
+            let e = fx
+                .mgr
+                .changes_preview_on("w1", tab, &items, std::slice::from_ref(&change))
+                .await
+                .unwrap_err();
+            assert_eq!(e.message, TAB_ON_OTHER_DATABASE, "{tab:?}");
+        }
+        assert_eq!(calls.load(SeqCst), 0, "nothing was read");
+        assert!(fx.mgr.state().workspaces["w1"].applying.is_none());
+        // The tab of the database switched to gets as far as the safe mode question.
+        let e = fx
+            .mgr
+            .changes_apply_on("w1", Some("other"), &items, &[change], false)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ConfirmationRequired);
     }
 
     /// Simulates what `switch_database` does to the workspace in its swap step.
@@ -8448,6 +8753,7 @@ mod tests {
                 database_epoch: 0,
                 counts: Counts::default(),
                 database: None,
+                opened_database: None,
                 traffic: Default::default(),
                 measured: false,
                 rate: Default::default(),
@@ -8651,6 +8957,7 @@ mod tests {
                 database_epoch: 0,
                 counts: Counts::default(),
                 database: None,
+                opened_database: None,
                 traffic: Default::default(),
                 measured: false,
                 rate: Default::default(),
@@ -8826,6 +9133,7 @@ mod tests {
                 database_epoch: 0,
                 counts: Counts::default(),
                 database: None,
+                opened_database: None,
                 traffic: Default::default(),
                 measured: false,
                 rate: Default::default(),
@@ -10955,6 +11263,7 @@ mod tests {
             database_epoch: 0,
             counts: Counts::default(),
             database: None,
+            opened_database: None,
             traffic,
             measured,
             rate: RateWindow::default(),
