@@ -630,6 +630,7 @@ differences are in the last column.
 | | `Alt+R` | Reload this table's data | `⌘+⌥+R` |
 | | `Ctrl+F` | Show or hide the filter bar | |
 | | `Alt+F` | Columns | `⌘+⌥+F` |
+| | `Alt+V` | Documents tab (MongoDB): switch the view, Table / JSON / Tree | `⌘+⌥+V` |
 | | `Ctrl+I` | Add a row | |
 | Table grid | `Enter` / `Alt+Enter` | Quick Look / edit the cell | |
 | | `Ctrl+Shift+C` | Copy the selected cells | |

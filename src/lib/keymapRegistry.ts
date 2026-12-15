@@ -194,7 +194,7 @@ const SPECS = {
   // View; Alt+1 / 2 / 3 are the Data / Structure / Index views, Alt+R, Alt+F, Alt+C, Alt+O are
   // taken), Mod+Alt+V on macOS where Option+V types a character. No browser default uses
   // Alt+V in WebKitGTK, WKWebView or WebView2 (Alt+letter only opens a menu the webview does
-  // not have). Not listed while no engine of this build offers documents (the MongoDB flag).
+  // not have).
   "documents.cycleView": {
     scope: "tableTab",
     defaultShortcut: "Alt+V",
