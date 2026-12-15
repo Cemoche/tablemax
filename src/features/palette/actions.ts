@@ -78,7 +78,7 @@ export const ACTIONS: Action[] = [
     // On a key-value workspace (Redis) a query tab is the command console.
     titleFor: (c) => (c.workspace && queryTabKind(c.workspace) === "console" ? strings.console.newConsole : t.newQuery),
     when: (c) => c.workspace !== null && queryTabKind(c.workspace) !== null,
-    run: (c) => c.workspace && useWorkspaces.getState().openQueryTab(c.workspace.id),
+    run: (c) => c.workspace && useWorkspaces.getState().requestQueryTab(c.workspace.id),
   },
   {
     id: "tab.close",

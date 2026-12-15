@@ -1413,7 +1413,8 @@ test("a workspace that is not connected: the split button and the tab menu chang
   const tabsBefore = current().tabs.length;
   fireEvent.click(screen.getByRole("button", { name: strings.workspace.split }));
   expect(current().split).toMatchObject({ direction: "right", focused: 1 });
-  expect(current().tabs).toHaveLength(tabsBefore + 1);
+  // An empty second pane, not a dead SQL tab (#371).
+  expect(current().tabs).toHaveLength(tabsBefore);
   expect(paneGroups()).toEqual([left(), right()]);
   expect(screen.getAllByRole("button", { name: strings.session.reconnect })).toHaveLength(1);
   expect(left()).toContainElement(screen.getByRole("button", { name: strings.session.reconnect }));
@@ -1421,7 +1422,7 @@ test("a workspace that is not connected: the split button and the tab menu chang
   expect(current().tabs.find((t) => t.id === "t1")).toMatchObject({ pane: 1 });
   fireEvent.click(splitButton(right()));
   expect(current().split ?? null).toBeNull();
-  expect(current().tabs).toHaveLength(tabsBefore + 1);
+  expect(current().tabs).toHaveLength(tabsBefore);
   // Layout only: no connect was asked, nothing reached the backend with the placeholder id.
   expect(useWorkspaces.getState().connectRequest).toBeNull();
   expect(current().status).toBe("disconnected");

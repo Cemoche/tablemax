@@ -60,6 +60,55 @@ pub struct IndexInfo {
     /// `IGNORED`, without the index COMMENT or a FULLTEXT `WITH PARSER`, which the catalog
     /// does not give: the server's own DDL shows them).
     pub definition: Option<String>,
+    /// What needs the index, so that `DROP INDEX` alone refuses it (the Index view and
+    /// `ddl::validate` refuse to drop it); `None`: nothing does, or the engine does not say.
+    /// Read on PostgreSQL only (issue #639); MySQL / MariaDB and SQLite give `None` (their
+    /// primary key is `primary`, SQLite's `sqlite_autoindex_…` is known by its name).
+    #[serde(default)]
+    pub owner: Option<IndexOwner>,
+}
+
+/// What needs an index (PostgreSQL), as the server says when `DROP INDEX` refuses it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexOwner {
+    pub kind: IndexOwnerKind,
+    /// The constraint's name, or the parent index's (`ParentIndex`).
+    pub name: String,
+    /// The table of the foreign key (`ForeignKey`) or of the parent index (`ParentIndex`);
+    /// `None` for a constraint of the index's own table.
+    pub table: Option<ObjectRef>,
+}
+
+impl IndexOwner {
+    /// The index is dropped with its constraint (`ALTER TABLE … DROP CONSTRAINT`, never
+    /// `CASCADE`): a `UNIQUE` or `EXCLUDE` constraint of the index's own table, which
+    /// nothing else needs (a foreign key or a parent index would be the owner instead).
+    pub fn drops_with_constraint(&self) -> bool {
+        matches!(self.kind, IndexOwnerKind::Unique | IndexOwnerKind::Exclusion)
+            && self.table.is_none()
+    }
+}
+
+/// Why `DROP INDEX` refuses an index. One per index: a parent index first, then a foreign
+/// key that references it (first by name, as declared), then the index's own constraint.
+/// The structure editor drops the index of a `Unique` or `Exclusion` constraint as
+/// `ALTER TABLE … DROP CONSTRAINT`; it refuses the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum IndexOwnerKind {
+    /// The index of the table's primary key constraint (`pg_constraint.contype = 'p'`).
+    PrimaryKey,
+    /// The index of a `UNIQUE` constraint of the table (`'u'`).
+    Unique,
+    /// The index of an `EXCLUDE` constraint of the table (`'x'`).
+    Exclusion,
+    /// A unique index a foreign key references (`'f'`, `conindid`), on any table: the
+    /// server refuses because the constraint depends on it.
+    ForeignKey,
+    /// A partition's index attached to an index of the partitioned table (`pg_inherits`),
+    /// its primary key's or unique constraint's included: only the parent can be dropped.
+    ParentIndex,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -181,6 +230,7 @@ mod tests {
             unique,
             primary: false,
             definition: None,
+            owner: None,
         }
     }
 
@@ -255,6 +305,42 @@ mod tests {
         let v = serde_json::to_value(&fk).unwrap();
         assert_eq!(v["refTable"], "p");
         assert_eq!(v["onDelete"], "CASCADE");
+    }
+
+    /// The shape `src/lib/types.shape.test.ts` reads (issue #639).
+    #[test]
+    fn index_owner_serializes_camel_case() {
+        let mut i = index("order_no_uidx", &["no"], true);
+        assert_eq!(serde_json::to_value(&i).unwrap()["owner"], serde_json::Value::Null);
+        i.owner = Some(IndexOwner {
+            kind: IndexOwnerKind::ForeignKey,
+            name: "line_no_fkey".into(),
+            table: Some(ObjectRef {
+                schema: Some("sales".into()),
+                name: "line".into(),
+            }),
+        });
+        assert_eq!(
+            serde_json::to_value(&i).unwrap()["owner"],
+            serde_json::json!({"kind": "foreignKey", "name": "line_no_fkey",
+                "table": {"schema": "sales", "name": "line"}})
+        );
+        let kinds = [
+            IndexOwnerKind::PrimaryKey,
+            IndexOwnerKind::Unique,
+            IndexOwnerKind::Exclusion,
+            IndexOwnerKind::ParentIndex,
+        ]
+        .map(|k| serde_json::to_value(k).unwrap());
+        assert_eq!(
+            kinds,
+            ["primaryKey", "unique", "exclusion", "parentIndex"].map(serde_json::Value::from)
+        );
+        // An info without the field (older cache, other engine) reads as no owner.
+        let back: IndexInfo = serde_json::from_value(serde_json::json!({"name": "i",
+            "columns": [], "unique": false, "primary": false, "definition": null}))
+        .unwrap();
+        assert_eq!(back.owner, None);
     }
 
     #[test]

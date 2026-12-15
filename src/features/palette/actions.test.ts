@@ -487,8 +487,8 @@ test("palette_split_actions_need_a_workspace: none without one; a disconnected o
 
 test("new_query_offered_on_key_value: as a console, and it opens a query tab", () => {
   const t = strings.palette.action;
-  const openQueryTab = vi.spyOn(useWorkspaces.getState(), "openQueryTab").mockImplementation(() => {});
-  onTestFinished(() => openQueryTab.mockRestore());
+  const requestQueryTab = vi.spyOn(useWorkspaces.getState(), "requestQueryTab").mockImplementation(() => {});
+  onTestFinished(() => requestQueryTab.mockRestore());
   onTestFinished(() => useFlags.setState({ redis: false }));
   const redis = ctx(ws({ dialect: null, kind: "redis", capabilities: keyValueCapabilities, tabs: [], activeTabId: null, mru: [] }));
   // Without the experimental flag: no entry, connected or restored (key-value by its driver alone).
@@ -504,7 +504,7 @@ test("new_query_offered_on_key_value: as a console, and it opens a query tab", (
   expect(entry?.title).toBe(strings.console.newConsole);
   expect(titles(redis)).not.toContain(t.newQuery);
   entry?.run(redis);
-  expect(openQueryTab).toHaveBeenCalledExactlyOnceWith("w1");
+  expect(requestQueryTab).toHaveBeenCalledExactlyOnceWith("w1");
   // A SQL workspace keeps its wording; a document one still has neither.
   expect(titles(ctx(ws()))).toContain(t.newQuery);
   expect(titles(ctx(ws()))).not.toContain(strings.console.newConsole);
@@ -673,4 +673,14 @@ test("show_table_in_diagram_on_a_table_tab", () => {
   expect(diagram).toMatchObject({ schema: "audit" });
   expect(now.activeTabId).toBe(diagram.id);
   expect(useDiagramViews.getState().getView(diagram.id)).toMatchObject({ mode: "neighbours", focus: "orders" });
+});
+
+test("New SQL query on a disconnected workspace opens no tab and offers to connect (#371)", () => {
+  const off = ws({ status: "disconnected" });
+  useWorkspaces.setState({ workspaces: [off], activeWorkspaceId: "w1", queryTabAsk: null, connectRequest: null });
+  onTestFinished(() => useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null, queryTabAsk: null }));
+  visibleActions(ctx(off)).find((a) => a.id === "query.new")?.run(ctx(off));
+  expect(useWorkspaces.getState().workspaces[0].tabs).toHaveLength(off.tabs.length);
+  expect(useWorkspaces.getState().queryTabAsk).toEqual({ wsId: "w1", request: {} });
+  expect(useWorkspaces.getState().connectRequest).toBeNull();
 });
