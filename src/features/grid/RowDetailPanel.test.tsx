@@ -515,3 +515,56 @@ test("a long text of a table row without a key says it is cut (nothing to load i
   expect(screen.getByText(strings.grid.quickLook.partial)).toBeInTheDocument();
   expect(ipc.cellValue).not.toHaveBeenCalled();
 });
+
+// A <textarea> reports its value with every line end as "\n" (#438): the panel must not write that back.
+const last = (fn: ReturnType<typeof vi.fn>) => fn.mock.calls[fn.mock.calls.length - 1];
+
+test.each([
+  ["CRLF", "ab\r\ncd\r\nef"],
+  ["lone CR", "ab\rcd\ref"],
+  ["mixed", "ab\r\ncd\nef\rgh"],
+  ["LF", "ab\ncd\nef"],
+])("line_ends_kept (%s): focusing and leaving the field makes no pending change", async (_n, v) => {
+  const { onChange, onAction } = renderPanel(data({ note: { t: "text", v } }));
+  await userEvent.click(field("note"));
+  await userEvent.tab();
+  expect(onChange).not.toHaveBeenCalled();
+  expect(onAction).not.toHaveBeenCalled();
+});
+
+test.each([
+  ["CRLF", "ab\r\ncd\r\nef"],
+  ["lone CR", "ab\rcd\ref"],
+  ["mixed", "ab\r\ncd\nef\rgh"],
+  ["LF", "ab\ncd\nef"],
+  ["trailing CRLF", "ab\r\ncd\r\n"],
+])("line_ends_kept (%s): one character typed in the middle of a line keeps every line end", async (_n, v) => {
+  const { onChange } = renderPanel(data({ note: { t: "text", v } }));
+  const f = field("note");
+  await userEvent.click(f);
+  f.setSelectionRange(1, 1);
+  await userEvent.keyboard("X");
+  expect(last(onChange)?.[2]).toEqual({ t: "text", v: `${v.slice(0, 1)}X${v.slice(1)}` });
+});
+
+test("line_ends_kept: Enter in a CRLF value adds a CRLF, in a value with no break a LF", async () => {
+  const a = renderPanel(data({ note: { t: "text", v: "ab\r\ncd" } }));
+  await userEvent.click(field("note"));
+  field("note").setSelectionRange(1, 1);
+  await userEvent.keyboard("{Enter}");
+  expect(last(a.onChange)?.[2]).toEqual({ t: "text", v: "a\r\nb\r\ncd" });
+  a.view.unmount();
+  const b = renderPanel(data({ note: { t: "text", v: "hello" } }));
+  await userEvent.click(field("note"));
+  field("note").setSelectionRange(1, 1);
+  await userEvent.keyboard("{Enter}");
+  expect(last(b.onChange)?.[2]).toEqual({ t: "text", v: "h\nello" });
+});
+
+test("line_ends_kept: typing a character and deleting it again leaves the value reverted", async () => {
+  const { onChange, onAction } = renderPanel(data({ note: { t: "text", v: "ab\r\ncd" } }));
+  await userEvent.type(field("note"), "x");
+  await userEvent.type(field("note"), "{Backspace}");
+  expect(onChange).toHaveBeenCalledTimes(1);
+  expect(onAction).toHaveBeenCalledWith("revertCell", 0, 3);
+});
