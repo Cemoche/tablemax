@@ -20,6 +20,11 @@
 //! accepted or a million levels deep: at most about 1.2 MiB of stack in a debug build and
 //! 0.5 MiB in a release one (a tokio worker or a test thread has 2).
 //!
+//! The serde deserializer of decoded values (`from_bson`, `from_document`; the driver reads
+//! a failed authentication through it, flattened fields buffered) counts no depth: its input,
+//! a decoded value, is bounded already. Measured at the limit: about 1.2 MiB in debug, 0.25
+//! MiB in release.
+//!
 //! Upstream has its own limit (RUST-2472, bson 3.x, not released when this was written), with
 //! the same kind of split.
 

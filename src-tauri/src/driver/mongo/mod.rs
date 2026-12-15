@@ -653,8 +653,9 @@ mod tests {
     }
 
     /// Every way the `bson` crate decodes (ours, and the driver's for each reply, fields it
-    /// ignores included) stops at `MAX_NESTING` levels with an error (#619): our copy of
-    /// the crate is the one built (`[patch.crates-io]`). On the 2 MiB stack of a test thread.
+    /// ignores included, failed commands it reads again from a decoded value) stops at
+    /// `MAX_NESTING` levels with an error (#619): our copy of the crate is the one built
+    /// (`[patch.crates-io]`). On the 2 MiB stack of a test thread.
     #[test]
     fn bson_decoding_is_bounded_on_every_path() {
         use mongodb::bson::nesting::{MAX_NESTING, NESTING_ERROR};
@@ -665,8 +666,48 @@ mod tests {
         struct Reply {
             ok: f64,
         }
+        /// The shape the driver reads a failed command into (`CommandResponse<CommandErrorBody>`,
+        /// `sasl.rs`): flattened fields, so serde buffers every other field, nested ones too.
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct ErrorReply {
+            ok: Bson,
+            #[serde(rename = "$clusterTime")]
+            cluster_time: Option<Document>,
+            #[serde(flatten)]
+            body: ErrorBody,
+        }
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct ErrorBody {
+            #[serde(rename = "errorLabels")]
+            error_labels: Option<Vec<String>>,
+            #[serde(flatten)]
+            command_error: mongodb::error::CommandError,
+        }
+        /// `r` with the fields of a failed command, decoded, then read again through the
+        /// serde deserializer of decoded values (`from_bson` / `from_document`). That one
+        /// counts no depth: its input, a decoded value, is bounded already.
+        fn error_reply(r: &RawDocument) -> Result<Document, String> {
+            let mut failed = r.to_owned();
+            failed.append("ok", 0.0);
+            failed.append("errmsg", "Authentication failed.");
+            failed.append("code", 18);
+            Document::try_from(failed.as_ref()).map_err(|e| e.to_string())
+        }
         type Decode = fn(&RawDocument) -> Result<(), String>;
-        let paths: [(&str, Decode); 6] = [
+        let paths: [(&str, Decode); 8] = [
+            ("from_bson::<ErrorReply>", |r| {
+                let doc = error_reply(r)?;
+                let reply = mongodb::bson::from_bson::<ErrorReply>(Bson::Document(doc));
+                assert_eq!(reply.map_err(|e| e.to_string())?.body.command_error.code, 18);
+                Ok(())
+            }),
+            ("from_document::<ErrorReply>", |r| {
+                let reply = mongodb::bson::from_document::<ErrorReply>(error_reply(r)?);
+                assert_eq!(reply.map_err(|e| e.to_string())?.body.command_error.code, 18);
+                Ok(())
+            }),
             ("Document::try_from", |r| {
                 Document::try_from(r).map(drop).map_err(|e| e.to_string())
             }),

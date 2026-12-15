@@ -34,16 +34,30 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = ()>,
 {
-    if std::env::var(CHILD).as_deref() == Ok(name) {
-        tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(case());
-        return;
+    in_child_named(name, name, case)
+}
+
+/// [`in_child`] for one of several cases of the test `test`, each its own child (`name`).
+fn in_child_named<F, Fut>(test: &str, name: &str, case: F)
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    match std::env::var(CHILD) {
+        Ok(child) if child == name => {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(case());
+            return;
+        }
+        // The child of another case of the same test.
+        Ok(_) => return,
+        Err(_) => {}
     }
     let out = Command::new(std::env::current_exe().unwrap())
-        .args([name, "--exact", "--nocapture", "--test-threads=1"])
+        .args([test, "--exact", "--nocapture", "--test-threads=1"])
         .env(CHILD, name)
         .output()
         .unwrap();
@@ -71,6 +85,40 @@ async fn connect(server: &FakeMongo) -> Result<Arc<dyn DocumentSession>, AppErro
         m.options = vec![("serverSelectionTimeoutMS".into(), "3000".into())];
     }
     Ok(connect_mongo(&p).await?.documents()?.clone())
+}
+
+/// [`connect`] with a user and a (fake) password: the driver authenticates each connection.
+async fn connect_with_auth(server: &FakeMongo) -> Result<Arc<dyn DocumentSession>, AppError> {
+    let url = format!("mongodb://u:fixture-pass@127.0.0.1:{}/test", server.addr.port());
+    let mut p = common::mongo_params(&url);
+    if let Some(m) = p.mongo.as_mut() {
+        m.options = vec![("serverSelectionTimeoutMS".into(), "3000".into())];
+    }
+    Ok(connect_mongo(&p).await?.documents()?.clone())
+}
+
+/// An authentication failure (`ok: 0`) with a field `levels` documents deep: the driver
+/// reads it again through serde's `from_bson` (flattened, buffered) for its error.
+fn auth_failure(levels: usize) -> Vec<u8> {
+    fake_mongo::with_deep(
+        &doc! { "ok": 0.0, "errmsg": "Authentication failed.", "code": 18, "codeName": "AuthenticationFailed" },
+        "deep",
+        levels,
+    )
+}
+
+/// A failed connection attempt: an error of the connection or of the authentication, the
+/// process alive. At the limit the reply is decoded and the driver reports the server's own
+/// message (it read the reply again through `from_bson` to get there).
+fn assert_connect_failed(r: Result<Arc<dyn DocumentSession>, AppError>, at_limit: bool) {
+    let Err(e) = r else {
+        panic!("a failed authentication must fail the connection");
+    };
+    assert!(matches!(e.kind, ErrorKind::Auth | ErrorKind::Connection), "{:?}: {}", e.kind, e.message);
+    if at_limit {
+        assert_eq!(e.kind, ErrorKind::Auth, "{}", e.message);
+        assert!(e.message.contains("Authentication failed."), "{}", e.message);
+    }
 }
 
 fn obj() -> ObjectRef {
@@ -136,6 +184,48 @@ fn deep_handshake_reply() {
             e.message
         );
     });
+}
+
+/// `saslStart` refused (`ok: 0`) with a deep body: at the limit the driver decodes it, then
+/// reads it again through `from_bson` (`sasl.rs`, `validate_command_success`); a million
+/// levels deep, the decoding refuses it.
+#[test]
+fn deep_sasl_error_reply() {
+    use mongodb::bson::nesting::MAX_NESTING;
+    for (case, levels) in [("at_limit", MAX_NESTING - 1), ("million", LEVELS)] {
+        let name = format!("deep_sasl_error_reply_{case}");
+        in_child_named("deep_sasl_error_reply", &name, move || async move {
+            let server = fake_mongo::start(answer(move |name, _| {
+                (name == "saslStart").then(|| auth_failure(levels))
+            }))
+            .await;
+            assert_connect_failed(connect_with_auth(&server).await, levels < LEVELS);
+        });
+    }
+}
+
+/// The same failure as the handshake's `speculativeAuthenticate` (`hello` reply, top level
+/// and that document: two levels fewer for the body).
+#[test]
+fn deep_speculative_authenticate_reply() {
+    use mongodb::bson::nesting::MAX_NESTING;
+    for (case, levels) in [("at_limit", MAX_NESTING - 2), ("million", LEVELS)] {
+        let name = format!("deep_speculative_authenticate_reply_{case}");
+        in_child_named("deep_speculative_authenticate_reply", &name, move || async move {
+            let server = fake_mongo::start(answer(move |name, _| {
+                matches!(name, "isMaster" | "hello").then(|| {
+                    let mut reply = RawDocumentBuf::from_document(&fake_mongo::hello()).unwrap();
+                    reply.append(
+                        "speculativeAuthenticate",
+                        RawDocumentBuf::from_bytes(auth_failure(levels)).unwrap(),
+                    );
+                    reply.into_bytes()
+                })
+            }))
+            .await;
+            assert_connect_failed(connect_with_auth(&server).await, levels < LEVELS);
+        });
+    }
 }
 
 #[test]
