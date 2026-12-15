@@ -29,7 +29,7 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
   `release-tools.sh`: pinned AppImage tools) and their tests, CI package install
   (`ci-apt-install.sh`: time-limited downloads, falls back to the main Ubuntu archive).
 - `tests/docker/` — test container files (PostgreSQL TLS entrypoint, test sshd, ClickHouse
-  server and user settings).
+  server and user settings, Redis configuration).
 - `tests/layout/` — layout suite (#590): Playwright, the built frontend in Chromium with a fake
   backend (`fakeBackend.ts`), one geometry check (`geometry.ts`) on every screen of `screens.spec.ts`.
   Browser once: `pnpm exec playwright install --with-deps --only-shell chromium`.
@@ -139,9 +139,10 @@ Small commits, local until you push the branch. Stage files by name (no `git add
   — add a permission only when a feature needs it, and say why in the PR.
 - The UI never freezes: database I/O is async and cancellable, grids are virtualized.
 - No write to a `prod`-tagged database without confirmation when safe mode is on.
-- Committed files hold no real token or password. The test passwords `tablemax`,
-  `tunnel-pass`, `fixture-pass` and `Tablemax-test-1` (SQL Server, which refuses a simpler
-  one) are fake and documented; generated keys and certs go to `.test-secrets/` (gitignored).
+- Committed files hold no real token or password. The test passwords `tablemax` (also the
+  Redis users `default` and `reader` of `tests/docker/redis.conf`), `tunnel-pass`,
+  `fixture-pass` and `Tablemax-test-1` (SQL Server, which refuses a simpler one) are fake
+  and documented; generated keys and certs go to `.test-secrets/` (gitignored).
   The few committed SSH keys of `src-tauri/tests/fixtures/ssh-keys/` are fake test keys too
   (README there), pinned by SHA-256 in `scripts/check-no-secrets.files`.
 - Nothing personal in a commit, PR, issue or comment: no home directory path (write

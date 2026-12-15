@@ -115,6 +115,33 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh env", () => {
     expect(out).toContain("export TABLEMAX_TEST_CLICKHOUSE_TLS_PORT=19443\n");
   });
 
+  // Redis: the owner and the read-only user on the plain port, the TLS port's URL.
+  const redisEnv = (ports) => {
+    const { TABLEMAX_TEST_REDIS_PORT: _plain, TABLEMAX_TEST_REDIS_TLS_PORT: _tls, ...rest } =
+      process.env;
+    return execFileSync(which("bash"), [join(main, "scripts/test-dbs.sh"), "env"], {
+      cwd: tmp,
+      encoding: "utf8",
+      env: { ...rest, ...ports, PATH: noDocker },
+    });
+  };
+
+  it("prints the three Redis variables with the default ports", () => {
+    expect(redisEnv({}).split("\n").filter((line) => line.includes("REDIS"))).toEqual([
+      "export TABLEMAX_TEST_REDIS_URLS='redis://default:tablemax@127.0.0.1:63791/0'",
+      "export TABLEMAX_TEST_REDIS_READER_URL='redis://reader:tablemax@127.0.0.1:63791/0'",
+      "export TABLEMAX_TEST_REDIS_TLS_URL='rediss://default:tablemax@127.0.0.1:63792/0'",
+    ]);
+  });
+
+  it("prints the Redis variables with the chosen ports and switches its flag on", () => {
+    const out = redisEnv({ TABLEMAX_TEST_REDIS_PORT: "64791", TABLEMAX_TEST_REDIS_TLS_PORT: "64792" });
+    expect(out).toContain("@127.0.0.1:64791/0'\n");
+    expect(out).toContain("rediss://default:tablemax@127.0.0.1:64792/0'\n");
+    expect(out).not.toMatch(/:6379[12]\//);
+    expect(/TABLEMAX_EXPERIMENTAL=(.*)/.exec(out)[1].split(",")).toContain("redis");
+  });
+
   it("switches the experimental ClickHouse flag on, beside MongoDB", () => {
     const flags = /TABLEMAX_EXPERIMENTAL=(.*)/.exec(clickhouseEnv({}))[1].split(",");
     expect(flags).toContain("mongodb");

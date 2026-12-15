@@ -1,5 +1,5 @@
 //! Shared helpers for the database integration tests (PostgreSQL, MySQL/MariaDB, MongoDB,
-//! SQL Server, ClickHouse).
+//! SQL Server, ClickHouse, Redis).
 #![allow(dead_code)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -157,6 +157,42 @@ pub fn clickhouse_tls_port() -> u16 {
     });
     raw.parse()
         .unwrap_or_else(|_| panic!("{var} is not a port: {raw}"))
+}
+
+/// Redis servers, user `default` (every right), database 0.
+pub fn redis_urls() -> Vec<String> {
+    urls_from_env("TABLEMAX_TEST_REDIS_URLS")
+}
+
+/// ACL user `reader` (`+@read +@connection -@dangerous`: no `CONFIG`, `INFO` nor `KEYS`)
+/// on the first Redis server.
+pub fn redis_reader_url() -> String {
+    urls_from_env("TABLEMAX_TEST_REDIS_READER_URL").remove(0)
+}
+
+/// The TLS port of the first Redis server (`rediss://`, user `default`).
+pub fn redis_tls_url() -> String {
+    urls_from_env("TABLEMAX_TEST_REDIS_TLS_URL").remove(0)
+}
+
+/// Redis params from `redis[s]://user:pass@host:port/db`: user `default` is Redis' default
+/// user (empty in TableMax); `redis` is TLS `Disable`, `rediss` `VerifyFull` without a CA
+/// (a test sets the one it needs).
+pub fn redis_params(url: &str) -> ConnectParams {
+    let mut p = params_from_url(url, DriverKind::Redis);
+    if p.user == "default" {
+        p.user.clear();
+    }
+    let mode = if url.starts_with("rediss://") {
+        SslMode::VerifyFull
+    } else {
+        SslMode::Disable
+    };
+    p.ssl = SslConfig {
+        mode,
+        ..Default::default()
+    };
+    p
 }
 
 /// MongoDB params from `mongodb://user:pass@host:port/db?authSource=…` (TLS `Disable`;
