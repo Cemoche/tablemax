@@ -1622,6 +1622,9 @@ export const strings = {
     changeShortcutHint: "Change this combination",
     /** Removes one combination of an action that has several (#432); `keys` is the one it names. */
     removeShortcutFor: (label: string, keys: string) => `Remove shortcut: ${label} (${keys})`,
+    /** An action whose last combination was removed (#432) shows this, and a button to record one. */
+    noShortcut: "No shortcut",
+    setShortcutFor: (label: string) => `Set shortcut: ${label} (none)`,
     removeShortcutHint: "Remove this combination",
     resetShortcutFor: (label: string) => `Reset shortcut: ${label}`,
     recording: "Press a combination…",

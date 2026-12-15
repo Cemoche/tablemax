@@ -337,7 +337,7 @@ function KeyboardRow({
       }
       setRecording(null);
       setError(null);
-      if (sameCombination(spec, list[at])) return;
+      if (list[at] !== undefined && sameCombination(spec, list[at])) return;
       void update({ keymap: withCombination(current, id, at, spec) });
     };
     document.addEventListener("keydown", onKey, true);
@@ -361,7 +361,8 @@ function KeyboardRow({
     void update({ keymap: next });
   };
 
-  // A combination goes on its own (#432); the last one stays: Reset is the way back to the defaults.
+  // A combination goes on its own (#432); the last one leaves the action with no shortcut
+  // (an empty entry, not an absent one); Reset is the way back to the defaults.
   const remove = (at: number) => {
     const next = withoutCombination(keymap, id, at);
     if (next === keymap) return;
@@ -369,7 +370,7 @@ function KeyboardRow({
     setRecording(null);
     void update({ keymap: next });
     // The row keeps one button per combination: focus the one now in the removed one's place.
-    const focusAt = Math.min(at, combos.length - 2);
+    const focusAt = Math.max(0, Math.min(at, combos.length - 2));
     requestAnimationFrame(() => changeButtons.current[focusAt]?.focus());
   };
 
@@ -379,6 +380,27 @@ function KeyboardRow({
         <span className="min-w-0">{label}</span>
         <span className="flex items-center gap-2">
           <span className="flex flex-wrap justify-end gap-1">
+            {combos.length === 0 && (
+              <button
+                ref={(el) => {
+                  changeButtons.current[0] = el;
+                }}
+                type="button"
+                aria-label={S.setShortcutFor(label)}
+                {...tip(S.changeShortcutHint)}
+                className={smallButton}
+                onClick={() => {
+                  setError(null);
+                  setRecording(0);
+                }}
+                onBlur={() => {
+                  setRecording(null);
+                  setError(null);
+                }}
+              >
+                {recording === 0 ? S.recording : <span className="text-text-2">{S.noShortcut}</span>}
+              </button>
+            )}
             {combos.map((spec, i) => (
               // One group per position: the main combination, then each alternate.
               <span key={i} className="flex items-center gap-0.5">
@@ -421,17 +443,15 @@ function KeyboardRow({
                   </kbd>
                 )}
               </button>
-              {combos.length > 1 && (
-                <button
-                  type="button"
-                  aria-label={S.removeShortcutFor(label, formatShortcut(spec))}
-                  {...tip(S.removeShortcutHint)}
-                  className={smallButton}
-                  onClick={() => remove(i)}
-                >
-                  <span aria-hidden="true">×</span>
-                </button>
-              )}
+              <button
+                type="button"
+                aria-label={S.removeShortcutFor(label, formatShortcut(spec))}
+                {...tip(S.removeShortcutHint)}
+                className={smallButton}
+                onClick={() => remove(i)}
+              >
+                <span aria-hidden="true">×</span>
+              </button>
               </span>
             ))}
           </span>

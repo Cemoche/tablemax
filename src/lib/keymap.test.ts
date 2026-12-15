@@ -32,8 +32,12 @@ import {
   withoutCombination,
   useAction,
   useEffectiveShortcut,
+  useEffectiveShortcuts,
 } from "./keymap";
-import { __setNonLatinLayoutForTests, fieldKeepsKey, matchShortcut } from "./shortcuts";
+import { cleanKeymap } from "../features/settings/bounds";
+import { ariaShortcut, formatShortcut } from "./platform";
+import { __setNonLatinLayoutForTests, fieldKeepsKey, matchCombination, matchShortcut } from "./shortcuts";
+import { tip } from "./tooltip";
 import { specEditsText } from "./textEditingKeys";
 
 beforeEach(() => {
@@ -263,6 +267,20 @@ test("ctrl_brackets_and_pageup_cycle_tabs: the tab actions also answer to Mod+[ 
   expect(conflictFor("query.new", "Mod+[", {}, false)).toBe("tab.previous");
 });
 
+test("no_shortcut: useAction on an empty entry binds nothing and does not throw (#432)", () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "workspace.next": "" } } });
+  const handler = vi.fn();
+  const { result } = renderHook(() => ({ keys: useEffectiveShortcuts("workspace.next"), key: useEffectiveShortcut("workspace.next") }));
+  renderHook(() => useAction("workspace.next", handler));
+  const press = (init: KeyboardEventInit) => window.dispatchEvent(new KeyboardEvent("keydown", init));
+  press({ code: "BracketRight", ctrlKey: true, shiftKey: true });
+  press({ code: "PageDown", ctrlKey: true, shiftKey: true });
+  press({ key: "" });
+  expect(handler).not.toHaveBeenCalled();
+  expect(result.current).toEqual({ keys: [], key: "" });
+});
+
 test("useAction binds every effective combination of an action", () => {
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
   const handler = vi.fn();
@@ -391,7 +409,7 @@ test("effectiveShortcut takes a valid override and falls back on unknown or inva
   expect(effectiveShortcut("query.new", {})).toBe("Mod+T");
   expect(effectiveShortcut("query.new", { "query.new": "Mod+Shift+N" })).toBe("Mod+Shift+N");
   expect(effectiveShortcut("query.new", { "query.new": "Mod-N" })).toBe("Mod+T");
-  expect(effectiveShortcut("query.new", { "query.new": "" })).toBe("Mod+T");
+  expect(effectiveShortcut("query.new", { "query.new": "" })).toBe(""); // no shortcut (#432), not the default
   expect(effectiveShortcut("query.new", { "query.newer": "Mod+N" })).toBe("Mod+T");
   expect(effectiveShortcut("query.new", { "query.new": 42 } as unknown as Record<string, string>)).toBe("Mod+T");
   // An inherited property is not an override.
@@ -401,7 +419,7 @@ test("effectiveShortcut takes a valid override and falls back on unknown or inva
 test("single_alternate_entry: an entry lists the action's combinations, main one first, separated by spaces (#156)", () => {
   expect(keymapEntrySpecs("Mod+K")).toEqual(["Mod+K"]);
   expect(keymapEntrySpecs("Ctrl+Tab Mod+J Mod+PageDown")).toEqual(["Ctrl+Tab", "Mod+J", "Mod+PageDown"]);
-  for (const bad of ["", " ", "Mod+K ", " Mod+K", "Mod+K  Mod+J", "Mod+K Mod-J", "Mod+K,Mod+J", "Mod+J Mod+J", "Mod+Shift+J Shift+Mod+J", 42, null]) {
+  for (const bad of [" ", "Mod+K ", " Mod+K", "Mod+K  Mod+J", "Mod+K Mod-J", "Mod+K,Mod+J", "Mod+J Mod+J", "Mod+Shift+J Shift+Mod+J", 42, null]) {
     expect(keymapEntrySpecs(bad), JSON.stringify(bad)).toBeNull();
   }
   const fkeys = (n: number) => Array.from({ length: n }, (_, i) => `F${i + 1}`).join(" ");
@@ -1267,10 +1285,35 @@ test("remove_one_combination: withoutCombination drops one of several and keeps 
   expect(keymapEntrySpecs(next["tab.next"])).toEqual(["Ctrl+Tab", "Mod+]"]);
   // An entry saved before #432 (one combination for all) loads as it did.
   expect(effectiveShortcuts("tab.next", { "tab.next": "Alt+N" }, false)).toEqual(["Alt+N"]);
-  // The last combination stays (no "no shortcut" stored form yet), and a bad index changes nothing.
-  expect(withoutCombination({ "tab.next": "Alt+N" }, "tab.next", 0, false)).toEqual({ "tab.next": "Alt+N" });
-  expect(withoutCombination({}, "query.new", 0, false)).toEqual({});
+  // A bad index changes nothing.
   expect(withoutCombination({}, "tab.next", 7, false)).toEqual({});
   // Re-adding is a rebind of the remaining list: Reset (deleting the entry) restores all defaults.
   expect(effectiveShortcuts("tab.next", {}, false)).toHaveLength(3);
+});
+
+test("no_shortcut: an empty entry means no shortcut, which is not the defaults (#432)", () => {
+  expect(keymapEntrySpecs("")).toEqual([]);
+  expect(keymapEntrySpecs(" ")).toBeNull();
+  // Removing the last combination leaves the empty entry, not a deleted key.
+  const none = withoutCombination({ "query.new": "Mod+Shift+N" }, "query.new", 0, false);
+  expect(none).toEqual({ "query.new": "" });
+  expect(withoutCombination({}, "query.new", 0, false)).toEqual({ "query.new": "" });
+  // No entry: the defaults. Empty entry: nothing.
+  expect(effectiveShortcuts("query.new", {}, false)).not.toEqual([]);
+  expect(effectiveShortcuts("query.new", none, false)).toEqual([]);
+  expect(effectiveShortcut("query.new", none, false)).toBe("");
+  expect(alternateShortcuts("tab.next", { "tab.next": "" }, false)).toEqual([]);
+  // A saved keymap with an empty entry survives the clean-up the store applies on load.
+  expect(cleanKeymap({ "query.new": "", nope: "", "tab.next": " " })).toEqual({ "query.new": "" });
+  // An action with no shortcut conflicts with nothing, and frees its old keys.
+  expect(conflictFor("tab.close", "Mod+Shift+N", none, false)).toBeNull();
+  expect(conflictFor("tab.close", "Mod+T", none, false)).toBeNull(); // the old default is free
+  // Recording a combination on it makes that its only one.
+  expect(withCombination(none, "query.new", 0, "Mod+Shift+N", false)).toEqual({ "query.new": "Mod+Shift+N" });
+  // Nothing matches an empty spec, whatever the event, and nothing is displayed or announced.
+  expect(matchCombination(new KeyboardEvent("keydown", { key: "" }), "")).toBe(false);
+  expect(matchCombination(new KeyboardEvent("keydown", { key: "a" }), "")).toBe(false);
+  expect(formatShortcut("")).toBe("");
+  expect(ariaShortcut("")).toBeUndefined();
+  expect(tip("Label", formatShortcut(""))).toEqual({ "data-tooltip": "Label" });
 });

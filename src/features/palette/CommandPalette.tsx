@@ -454,7 +454,7 @@ function PaletteBody({
                 }}
               >
                 <span>{a.title}</span>
-                {isKeymapActionId(a.id) && (
+                {isKeymapActionId(a.id) && effectiveShortcut(a.id, keymap) !== "" && (
                   <kbd className={`font-mono ${hintClass}`}>
                     {formatShortcut(effectiveShortcut(a.id, keymap))}
                   </kbd>
