@@ -15,16 +15,21 @@ use crate::value::TEXT_PREVIEW_CHARS;
 type Answer = Box<dyn Fn() -> AppResult<StatementOutcome> + Send + Sync>;
 
 /// A session of `dialect` that records what it is sent. The text `query` gets `answer`,
-/// after an hour when `hang` (it ignores its cancel); everything else (the read-only
-/// settings, `BEGIN`, `ROLLBACK`) gets no rows at once.
+/// after an hour when `hang` (it ignores its cancel), or once a cancel arrived when
+/// `until_cancel`; everything else (the read-only settings, `BEGIN`, `ROLLBACK`) gets no
+/// rows, `ROLLBACK` after `rollback_takes`.
 struct Scripted {
     dialect: Dialect,
     version: &'static str,
     query: &'static str,
     answer: Answer,
     hang: bool,
+    until_cancel: bool,
+    rollback_takes: Duration,
     log: Mutex<Vec<String>>,
     cancels: Arc<AtomicUsize>,
+    /// Cancels that arrived while a `ROLLBACK` ran.
+    cancels_on_rollback: AtomicUsize,
 }
 
 impl Scripted {
@@ -39,13 +44,23 @@ impl Scripted {
             query,
             answer: Box::new(answer),
             hang: false,
+            until_cancel: false,
+            rollback_takes: Duration::ZERO,
             log: Mutex::new(Vec::new()),
             cancels: Arc::default(),
+            cancels_on_rollback: AtomicUsize::new(0),
         }
     }
 
     fn hanging(mut self) -> Self {
         self.hang = true;
+        self
+    }
+
+    /// The query answers once a cancel reached the session; each `ROLLBACK` takes `takes`.
+    fn cancellable(mut self, takes: Duration) -> Self {
+        self.until_cancel = true;
+        self.rollback_takes = takes;
         self
     }
 
@@ -137,11 +152,20 @@ impl Session for Scripted {
     }
     async fn execute(&self, sql: &str) -> AppResult<StatementOutcome> {
         self.log.lock().unwrap().push(sql.to_string());
+        if sql == "ROLLBACK" && !self.rollback_takes.is_zero() {
+            let before = self.cancels.load(Ordering::SeqCst);
+            tokio::time::sleep(self.rollback_takes).await;
+            let during = self.cancels.load(Ordering::SeqCst) - before;
+            self.cancels_on_rollback.fetch_add(during, Ordering::SeqCst);
+        }
         if sql != self.query {
             return Ok(no_rows());
         }
         if self.hang {
             tokio::time::sleep(HOUR).await;
+        }
+        while self.until_cancel && self.cancels.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
         }
         (self.answer)()
     }
@@ -514,6 +538,27 @@ async fn cancel_stops_a_widget_query() {
         .await
         .unwrap_err();
     assert_eq!(e.kind, ErrorKind::NotFound);
+}
+
+/// The manager stops re-sending a widget's cancel once its query returned: a re-send
+/// would only reach the `ROLLBACK` that follows it and refuse it (#688). Here the
+/// `ROLLBACK` lasts several re-send intervals; no cancel may arrive during it.
+#[tokio::test]
+async fn cancels_stop_once_the_widget_query_returned() {
+    let fx = fixture();
+    let q = "SELECT v FROM t";
+    let session = Arc::new(
+        Scripted::new(PG, q, || Err(AppError::new(ErrorKind::Cancelled, "57014")))
+            .cancellable(CANCEL_RESEND_INTERVAL * 4),
+    );
+    let (_ws, sid) = scripted_board(&fx, session.clone()).await;
+    let query = spawn_query(&fx, &sid, q, true);
+    running(&fx, &sid).await;
+    fx.mgr.cancel(&sid).await.unwrap();
+    let e = query.await.unwrap().unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Cancelled, "{}", e.message);
+    assert_eq!(session.cancels_on_rollback.load(Ordering::SeqCst), 0);
+    assert_eq!(session.sent().last().map(String::as_str), Some("ROLLBACK"));
 }
 
 /// SQLite has no server-side limit: the manager's backstop cancels, and the board hears a
