@@ -652,6 +652,15 @@ export function capabilitiesOf(w: Pick<Workspace, "capabilities" | "dialect" | "
 }
 
 /**
+ * What a saved connection of `kind` offers before it has opened (the connection form, which has
+ * no workspace): the same rule as `capabilitiesOf` for a workspace that never connected.
+ */
+export function capabilitiesOfKind(kind: DriverKind): Capabilities {
+  const dialect: Dialect | null = kind === "mongoDb" || kind === "redis" ? null : kind === "mariaDb" ? "mySql" : kind;
+  return capabilitiesOf({ dialect, kind });
+}
+
+/**
  * Whether rows can be edited in the grid of workspace `w`: its connection's own report
  * (`capabilities`, set on connect) and nothing else. Fails closed: no workspace, or one whose
  * capabilities were never reported, is not editable (a fail-closed default: the app renders the grid only for a connected workspace, which always has them); the dialect
