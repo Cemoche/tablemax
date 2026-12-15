@@ -194,7 +194,7 @@ pub(super) async fn compile(q: &DocumentQuery) -> AppResult<Compiled> {
     let q = q.clone();
     tokio::task::spawn_blocking(move || q.compile())
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+        .map_err(AppError::from)?
 }
 
 /// The name of the collection or view `obj`: never empty, and without the characters no
@@ -818,7 +818,7 @@ impl DocumentSession for MongoSession {
         let text = id_canonical.to_string();
         let id = tokio::task::spawn_blocking(move || parse_id(&text))
             .await
-            .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))??;
+            .map_err(AppError::from)??;
         let db = self.db_of(obj)?;
         let max_time = Duration::from_millis(DEFAULT_MAX_TIME_MS);
         self.run_read(obj, async {

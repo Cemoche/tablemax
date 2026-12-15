@@ -127,7 +127,7 @@ async fn open_sqlite(path: &Path, mode: OpenFlags) -> AppResult<Arc<dyn Session>
         Ok(session)
     })
     .await
-    .map_err(|e| AppError::new(ErrorKind::Connection, e.to_string()))?
+    .map_err(AppError::from)?
 }
 
 impl SqliteSession {
@@ -161,7 +161,7 @@ impl SqliteSession {
             }
         })
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+        .map_err(AppError::from)?
     }
 }
 
@@ -1097,7 +1097,7 @@ impl SessionBase for SqliteSession {
             Ok(())
         })
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+        .map_err(AppError::from)?
     }
 
     async fn catalog(&self, schema: Option<&str>) -> AppResult<Catalog> {
@@ -1207,7 +1207,12 @@ impl Session for SqliteSession {
             out
         })
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+        // The task panicked (or was stopped) somewhere in the transaction: whether the
+        // COMMIT ran is unknown, the commit-failure model's `Connection` /
+        // `COMMIT_INTERRUPTED`, never "failed, nothing written". The connection's lock is
+        // poisoned by the panic: every later call on this session is `ConnectionLost`, and
+        // dropping the session rolls back a transaction still open.
+        .map_err(|_| AppError::new(ErrorKind::Connection, dml::COMMIT_INTERRUPTED))?
     }
 
     async fn table_info(&self, obj: &ObjectRef) -> AppResult<TableInfo> {
@@ -1616,7 +1621,7 @@ mod bulk {
             drop(exec);
             let served = worker
                 .await
-                .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
+                .map_err(AppError::from)?;
             match (out, served) {
                 // The connection was closed or poisoned: nothing ran.
                 (Err(_), Err(e)) => Err(e),
