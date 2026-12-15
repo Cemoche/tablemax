@@ -1,13 +1,15 @@
+import { boundedData } from "./strings";
+
 // What the error panels share (TabErrorBoundary, RootErrorBoundary): the text of a value thrown
 // while rendering, as they show it, and the look of their buttons. The text may quote data (a
 // server's message, `JSON.parse` quoting its input), so it is cut, and the panels render it as
 // a text node, never as markup.
 
-/** Longest error text a panel shows; a longer one is cut and ends with "…". */
+/** Longest error text a panel shows; a longer one is cut by code point and ends with "…". */
 export const ERROR_TEXT_MAX_CHARS = 400;
 
 /**
- * The text of whatever was thrown, cut to `ERROR_TEXT_MAX_CHARS`; "" when there is none.
+ * The text of whatever was thrown, stripped of direction and control characters and cut to `ERROR_TEXT_MAX_CHARS`; "" when there is none.
  * Never throws: it runs inside `getDerivedStateFromError`, where a throw would blank the window
  * (a value whose `toString` throws, or an object without one, gives "").
  */
@@ -21,7 +23,7 @@ export function boundedErrorText(error: unknown): string {
     text = "";
   }
   if (text.trim() === "") return "";
-  return text.length > ERROR_TEXT_MAX_CHARS ? `${text.slice(0, ERROR_TEXT_MAX_CHARS)}…` : text;
+  return boundedData(text, ERROR_TEXT_MAX_CHARS);
 }
 
 /** The panels' action buttons (Close tab, Reload window…): plain, with the shared focus ring. */

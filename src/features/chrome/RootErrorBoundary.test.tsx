@@ -63,7 +63,7 @@ test("root_error_details_bounded_text: Show details reveals the message, cut and
   await userEvent.click(toggle);
   const details = screen.getByTestId("root-error-details");
   expect(details.textContent?.startsWith(html)).toBe(true);
-  expect(details.textContent).toHaveLength(ERROR_TEXT_MAX_CHARS + 1);
+  expect(details.textContent).toHaveLength(ERROR_TEXT_MAX_CHARS);
   expect(details.textContent?.endsWith("…")).toBe(true);
   expect(details).toHaveClass("select-text");
   expect(document.querySelector("img")).toBeNull();
