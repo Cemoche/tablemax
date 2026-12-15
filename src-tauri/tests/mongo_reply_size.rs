@@ -230,6 +230,38 @@ fn server_announcing_huge_messages_is_refused() {
     }
 }
 
+/// The app's own `hello` of the connect (#785): whatever the server does with it, a failed
+/// connect is a connection failure (`Connection`), never a query error. The driver's own
+/// handshake (`isMaster`) is answered plainly, so only the app's command goes wrong.
+#[test]
+fn refused_hello_at_connect_is_a_connection_failure() {
+    type Reply = fn() -> Wire;
+    let cases: [(&str, Reply); 3] = [
+        ("refused", || {
+            Wire::Body(fake_mongo::bytes_of(
+                &mongodb::bson::doc! { "ok": 0.0, "errmsg": "hello refused", "code": 8000, "codeName": "AtlasError" },
+            ))
+        }),
+        // A body that is no BSON document.
+        ("malformed", || Wire::Body(vec![0xff; 24])),
+        ("oversized", || huge(ANNOUNCED as usize - 16)),
+    ];
+    for (case, reply) in cases {
+        let name = format!("refused_hello_at_connect_is_a_connection_failure_{case}");
+        in_child_named("refused_hello_at_connect_is_a_connection_failure", &name, move || async move {
+            let server = fake_mongo::start_wire(wire(move |name, _| (name == "hello").then(reply))).await;
+            bounded(async {
+                let Err(e) = connect(&server).await else {
+                    panic!("a server that refuses the app's hello must fail the connect ({case})");
+                };
+                assert_eq!(e.kind, ErrorKind::Connection, "{case}: {}", e.message);
+                assert!(!e.message.contains("127.0.0.1:"), "{case}: {}", e.message);
+            })
+            .await;
+        });
+    }
+}
+
 /// Before the handshake the driver's own limit (48 MiB) applies: a handshake reply
 /// announcing more is refused before it is read, as a connection failure.
 #[test]
