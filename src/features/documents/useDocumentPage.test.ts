@@ -535,7 +535,7 @@ test("#555: a tab whose collection changes never shows the previous collection's
   // The old collection's read is cancelled there; the new one runs from an empty query.
   expect(ipc.documentsCancel).toHaveBeenCalledWith("w1", orders);
   await waitFor(() => expect(result.current.page?.rows).toHaveLength(7));
-  expect(vi.mocked(ipc.documentsPage).mock.calls.at(-1)).toEqual(["w1", customers, EMPTY_QUERY, 0, 300, []]);
+  expect(ipc.documentsPage).toHaveBeenLastCalledWith("w1", customers, EMPTY_QUERY, 0, 300, []);
   await act(async () => slow.resolve(page(9)));
   expect(result.current.page?.rows).toHaveLength(7);
   expect(useDocumentTabs.getState().queries.t1).toEqual(EMPTY_QUERY);
