@@ -1369,8 +1369,11 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     // at the reconnect, and its lock names the server).
     const tabs = get().workspaces.find((w) => w.id === newId)?.tabs ?? [];
     let kept: Tab[] = [];
+    // A table tab records its own server: it is moved only when that one is not the target (a
+    // connection pointed back at the original server unlocks the tab it had kept, #796). A tab
+    // with no record of its own (a diagram) follows the workspace's previous server.
     const moved = tabs.filter(
-      (t) => shownOfDatabase(t) && ((before !== null && before !== target) || (t.kind === "table" && t.target !== target)),
+      (t) => shownOfDatabase(t) && (t.kind === "table" ? t.target !== target : before !== null && before !== target),
     );
     if (moved.length > 0) {
       const { count } = usePendingChanges.getState();
