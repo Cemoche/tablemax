@@ -400,8 +400,12 @@ export const strings = {
     optionName: (n: number) => `Option ${n}`,
     optionValue: (n: number) => `Value of option ${n}`,
     removeOption: (name: string) => `Remove ${name}`,
-    ldapCleartext:
-      "LDAP sends the password in clear text without TLS: use Require or Verify unless the network is trusted.",
+    /** LDAP (PLAIN) sends the password as is: shown for every mode that does not verify the certificate and host name (#760). */
+    ldapUnverified:
+      "The server is not verified: LDAP sends the password as is, so it can be read by someone between this computer and the server. Use Verify-full (with a CA certificate if the server uses a private one).",
+    /** The same, through an SSH tunnel, where Verify-full is not available. */
+    ldapUnverifiedSsh:
+      "The server is not verified: LDAP sends the password as is. The SSH tunnel protects it only up to the SSH server; past it, someone between the SSH server and MongoDB can read it. Connect directly with Verify-full if you can.",
     sshLimits:
       "Through an SSH tunnel: one host only (no SRV record, other hosts or replica set) and TLS Disable or Require; the tunnel already encrypts the way to the SSH server.",
     sshUnavailable:

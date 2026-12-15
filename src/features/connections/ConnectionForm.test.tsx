@@ -1900,17 +1900,73 @@ describe("MongoDB (experimental, #70)", () => {
     expect(lastSaved()[0].mongo?.options).toEqual([]);
   });
 
-  test("ldap_without_tls_warns", () => {
+  test("ldap_without_verified_tls_warns: every mode that does not check the certificate and host name (#760)", () => {
     mongoForm();
+    const warning = () => screen.queryByText(strings.mongo.ldapUnverified);
+    const mode = (value: string) => fireEvent.change(screen.getByLabelText("SSL mode"), { target: { value } });
     expect(sslMode()).toBe("disable");
-    expect(screen.queryByText(strings.mongo.ldapCleartext)).toBeNull();
+    expect(warning()).toBeNull();
     fireEvent.change(field(strings.mongo.mechanism), { target: { value: "plain" } });
-    expect(screen.getByText(strings.mongo.ldapCleartext)).toBeInTheDocument();
+    expect(warning()).toBeInTheDocument();
     // LDAP authenticates against $external.
     expect(field(strings.mongo.authSource)).toHaveAttribute("placeholder", strings.mongo.externalAuthSource);
     expect(uri().value).toContain("authSource=%24external&authMechanism=PLAIN");
+    // Require encrypts but accepts any certificate: still readable by someone in the middle.
+    mode("require");
+    expect(warning()).toBeInTheDocument();
+    mode("verifyFull");
+    expect(warning()).toBeNull();
+    mode("disable");
+    expect(warning()).toBeInTheDocument();
+    expect(warning()).toHaveAttribute("role", "note");
+    expect(strings.mongo.ldapUnverified).toMatch(/read by someone between this computer and the server/);
+    expect(strings.mongo.ldapUnverified).toMatch(/Verify-full/);
+    expect(strings.mongo.ldapUnverified).not.toMatch(/Require/);
+  });
+
+  test("the SCRAM mechanisms send no password: no LDAP warning, whatever the mode (#760)", () => {
+    mongoForm();
+    for (const mechanism of ["default", "scramSha1", "scramSha256"]) {
+      fireEvent.change(field(strings.mongo.mechanism), { target: { value: mechanism } });
+      for (const value of ["disable", "require", "verifyFull"]) {
+        fireEvent.change(screen.getByLabelText("SSL mode"), { target: { value } });
+        expect(screen.queryByText(strings.mongo.ldapUnverified)).toBeNull();
+        expect(screen.queryByText(strings.mongo.ldapUnverifiedSsh)).toBeNull();
+      }
+    }
+  });
+
+  test("a pasted URI with PLAIN and an unverified mode shows the warning at once (#760)", () => {
+    const text = strings.mongo.ldapUnverified;
+    mongoForm();
+    // No tls option: clear text.
+    typeUri("mongodb://u@db.example.com/?authMechanism=PLAIN");
+    expect(sslMode()).toBe("disable");
+    expect(screen.getByText(text)).toBeInTheDocument();
+    // Any certificate accepted.
+    typeUri("mongodb://u@db.example.com/?authMechanism=PLAIN&tlsInsecure=true");
+    expect(sslMode()).toBe("require");
+    expect(screen.getByText(text)).toBeInTheDocument();
+    typeUri("mongodb://u@db.example.com/?authMechanism=PLAIN&tls=true&tlsAllowInvalidCertificates=true");
+    expect(sslMode()).toBe("require");
+    expect(screen.getByText(text)).toBeInTheDocument();
+    // tls=true verifies the certificate and the host name.
+    typeUri("mongodb://u@db.example.com/?authMechanism=PLAIN&tls=true");
+    expect(sslMode()).toBe("verifyFull");
+    expect(screen.queryByText(text)).toBeNull();
+    // A SCRAM URI without TLS is no LDAP risk.
+    typeUri("mongodb://u@db.example.com/?authMechanism=SCRAM-SHA-256&tls=false");
+    expect(screen.queryByText(text)).toBeNull();
+  });
+
+  test("through an SSH tunnel (no verify-full there) PLAIN warns with the tunnel's own text (#760)", () => {
+    mongoForm();
+    fireEvent.change(field(strings.mongo.mechanism), { target: { value: "plain" } });
+    fireEvent.click(screen.getByLabelText(strings.ssh.enable));
+    expect(screen.getByText(strings.mongo.ldapUnverifiedSsh)).toBeInTheDocument();
+    expect(screen.queryByText(strings.mongo.ldapUnverified)).toBeNull();
     fireEvent.change(screen.getByLabelText("SSL mode"), { target: { value: "require" } });
-    expect(screen.queryByText(strings.mongo.ldapCleartext)).toBeNull();
+    expect(screen.getByText(strings.mongo.ldapUnverifiedSsh)).toBeInTheDocument();
   });
 
   test("ssh_disables_verify_full_and_srv, and SRV leaves no tunnel to open", () => {
