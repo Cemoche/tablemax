@@ -1886,6 +1886,21 @@ export const strings = {
     maximize: "Maximize",
     restore: "Restore",
     close: "Close",
+    /**
+     * The window's content failed to render (RootErrorBoundary, #581): the panel shown in its
+     * place. No raw error text by default (it may quote data); details on request.
+     */
+    failed: "This window could not be shown.",
+    failedLost:
+      "Reload window closes this window's connections: changes not yet committed in a table are lost, and open transactions are not committed. The saved connections and the tabs of your last saved session come back; each connects again when you open it.",
+    failedClose: "Close window ends the same way, then closes the window.",
+    failedReload: "Reload window",
+    failedCloseWindow: "Close window",
+    failedShowDetails: "Show details",
+    failedHideDetails: "Hide details",
+    failedUnknown: "Unknown error",
+    /** The console line logged with the error (not shown in the window). */
+    failedLog: "TableMax: the window's content failed to render",
   },
   statusPill: {
     separator: " : ",
