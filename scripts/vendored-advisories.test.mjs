@@ -14,7 +14,12 @@ import {
 const tmp = realpathSync(mkdtempSync(join(tmpdir(), "tablemax-vendored-advisories-")));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 
+/**
+ * @param {{ id?: string, withdrawn?: string, patched?: string[], unaffected?: string[], aliases?: string[], multiline?: boolean }} fields
+ * @returns {string}
+ */
 function advisory({ id, withdrawn, patched = [], unaffected = [], aliases = [], multiline = false }) {
+  /** @param {string[]} xs */
   const list = (xs) =>
     multiline ? `[\n${xs.map((x) => `    "${x}",`).join("\n")}\n]` : `[${xs.map((x) => `"${x}"`).join(", ")}]`;
   return [
@@ -41,7 +46,13 @@ function advisory({ id, withdrawn, patched = [], unaffected = [], aliases = [], 
   ].join("\n");
 }
 
-// A database with `crates` crate folders in all (bson and "other" among them).
+/**
+ * A database with `crates` crate folders in all (bson and "other" among them).
+ * @param {string} name
+ * @param {Record<string, string>} files
+ * @param {number} [crates]
+ * @returns {string}
+ */
 function database(name, files, crates = MIN_CRATES) {
   const db = join(tmp, name);
   mkdirSync(join(db, "crates", "bson"), { recursive: true });
@@ -99,6 +110,7 @@ describe("advisories of the vendored crates", () => {
   });
 
   it("an advisory covers the version unless withdrawn, patched or unaffected", () => {
+    /** @param {Parameters<typeof advisory>[0]} o */
     const parse = (o) => parseAdvisory(advisory({ id: "X", ...o }));
     expect(covers(parse({ patched: [">= 3.2.0", ">= 2.15.1, < 3.0.0"] }), "2.15.0")).toBe(true);
     expect(covers(parse({ patched: [] }), "2.15.0")).toBe(true); // unmaintained, no fix
@@ -164,12 +176,14 @@ describe("advisories of the vendored crates", () => {
     const script = join(import.meta.dirname, "vendored-advisories.mjs");
     const deny = join(tmp, "deny.toml");
     writeFileSync(deny, '[advisories]\nignore = [\n    { id = "RUSTSEC-2026-0010", reason = "fixture" },\n]\n');
+    /** @param {string} db */
     const run = (db) => {
       try {
         const args = [script, db, deny];
         return { code: 0, out: execFileSync(process.execPath, args, { encoding: "utf8", stdio: "pipe" }) };
       } catch (e) {
-        return { code: e.status, out: `${e.stdout}${e.stderr}` };
+        const err = /** @type {{ status: number, stdout: string, stderr: string }} */ (e);
+        return { code: err.status, out: `${err.stdout}${err.stderr}` };
       }
     };
     const bad = database("bad", {
