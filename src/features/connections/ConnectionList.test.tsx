@@ -312,3 +312,17 @@ test("session_tls_in_row: an open connection shows what its session negotiated, 
   }
   expect(row("clear").className).toContain("h-13");
 });
+
+test("status_empty_list_message_is_a_status_region", () => {
+  renderList([]);
+  expect(screen.getByText(strings.connections.empty)).toHaveAttribute("role", "status");
+});
+
+test("status_no_match_message_fills_the_same_region_as_the_empty_one", async () => {
+  renderList();
+  const region = screen.getByRole("status");
+  expect(region).toHaveTextContent("");
+  await userEvent.type(screen.getByRole("searchbox"), "zzzz-nothing");
+  expect(screen.getByRole("status")).toBe(region);
+  expect(region).toHaveTextContent(strings.connections.noMatch);
+});

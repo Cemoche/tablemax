@@ -5,6 +5,7 @@ import { formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
 import { type Dialect, MAX_RESULT_ROWS, MAX_RESULT_SETS, type ResultSet, type StatementOutcome } from "../../lib/types";
 import type { QueryRun } from "../../stores/queryRuns";
+import { StatusText } from "../chrome/StatusText";
 import { ResultGrid } from "../grid/ResultGrid";
 
 type View = "data" | "message";
@@ -140,6 +141,25 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
   const received = failedAt === null ? undefined : run.results.find((r) => r.index === failedAt);
   const receivedSets = received ? setsOf(received.outcome) : [];
   const rowsIn = (all: ResultSet[]) => all.reduce((n, set) => n + set.rows.length, 0);
+  /** What one statement did, as Message words it (#156). */
+  const statementLine = (r: (typeof run.results)[number]) => {
+    const all = setsOf(r.outcome);
+    if (all.length > 1) {
+      const cap = all.some((set) => set.truncated) ? MAX_RESULT_ROWS : null;
+      return strings.query.statementSets(r.index + 1, all.length, rowsIn(all), r.outcome.elapsedMs, cap);
+    }
+    if (r.outcome.result) {
+      const { rows, truncated } = r.outcome.result;
+      return strings.query.statementRows(r.index + 1, rows.length, r.outcome.elapsedMs, truncated);
+    }
+    return r.outcome.rowsAffected === null
+      ? strings.query.done(r.index + 1, r.outcome.elapsedMs)
+      : strings.query.rowsAffected(r.index + 1, r.outcome.rowsAffected, r.outcome.elapsedMs);
+  };
+  // Announced once, when the run has ended well: the last statement's line, never one per statement.
+  const lastDone = ordered.length > 0 ? ordered[ordered.length - 1] : undefined;
+  const finished = !run.running && !run.cancelled && !run.error && lastDone;
+  const doneSummary = finished ? strings.query.runFinished(statementLine(lastDone)) : null;
   // A set of a statement that sent several, or sent before an error, says which one it is.
   const setHeader =
     active && result && (active.of > 1 || active.index === failedAt)
@@ -156,6 +176,7 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-content">
+      <StatusText text={doneSummary} srOnly />
       <div
         role="tablist"
         aria-label={strings.query.resultsLabel}
@@ -240,7 +261,10 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
                 />
               </div>
             ) : (
-              <p className="p-3 text-sm text-text-2">{run.running ? strings.query.running : strings.query.noData}</p>
+              <StatusText
+                text={run.running ? strings.query.running : strings.query.noData}
+                className="p-3 text-sm text-text-2"
+              />
             )}
           </>
         ) : (
@@ -250,31 +274,11 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
               {ordered
                 .filter((r) => r !== received)
                 .map((r) => {
-                  const all = setsOf(r.outcome);
                   const dropped = r.outcome.setsDropped ?? 0;
                   return (
                     <li key={r.index}>
                       <StatementSql text={run.statements[r.index]} />
-                      <p>
-                        {all.length > 1
-                          ? strings.query.statementSets(
-                              r.index + 1,
-                              all.length,
-                              rowsIn(all),
-                              r.outcome.elapsedMs,
-                              all.some((set) => set.truncated) ? MAX_RESULT_ROWS : null,
-                            )
-                          : r.outcome.result
-                            ? strings.query.statementRows(
-                                r.index + 1,
-                                r.outcome.result.rows.length,
-                                r.outcome.elapsedMs,
-                                r.outcome.result.truncated,
-                              )
-                            : r.outcome.rowsAffected === null
-                              ? strings.query.done(r.index + 1, r.outcome.elapsedMs)
-                              : strings.query.rowsAffected(r.index + 1, r.outcome.rowsAffected, r.outcome.elapsedMs)}
-                      </p>
+                      <p>{statementLine(r)}</p>
                       {dropped > 0 && <p>{strings.query.setsDropped(r.index + 1, dropped, MAX_RESULT_SETS)}</p>}
                       {/* A command that also returned rows (a PostgreSQL rule's SELECT, a CALL that ended with a write): its own count too. */}
                       {r.outcome.result && r.outcome.rowsAffected !== null && (
@@ -295,8 +299,10 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
                 </li>
               )}
             </ol>
-            {run.running && <p className="text-text-2">{strings.query.running}</p>}
-            {run.cancelled && <p className="text-text-2">{strings.query.cancelled}</p>}
+            <StatusText
+              text={run.running ? strings.query.running : run.cancelled ? strings.query.cancelled : null}
+              className="text-text-2"
+            />
             {run.error && failedAt === null && (
               <p role="alert" className="break-words text-danger-text">
                 {strings.query.failedNoIndex(run.error.message)}

@@ -37,6 +37,7 @@ import { TabErrorBoundary } from "./TabErrorBoundary";
 import { paneDomId } from "./tabDom";
 import { TabSwitcher } from "./TabSwitcher";
 import { useNavigationShortcuts } from "./navigation";
+import { StatusText } from "../chrome/StatusText";
 
 /**
  * The tab keys of a workspace that move in tab bar order (spec §5.3): the alternates of
@@ -118,7 +119,7 @@ function Disconnected({ workspace, error }: { workspace: Workspace; error: strin
   const closeWorkspace = useWorkspaces((s) => s.closeWorkspace);
   const deleted = useConnections((s) => !s.items.some((c) => c.id === workspace.connectionId));
   if (workspace.status === "connecting") {
-    return <p className="p-5 text-muted">{strings.session.connecting}</p>;
+    return <StatusText text={strings.session.connecting} className="p-5 text-muted" />;
   }
   return (
     <div className="flex flex-col items-start gap-2 p-5">

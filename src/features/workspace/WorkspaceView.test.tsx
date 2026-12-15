@@ -633,3 +633,8 @@ test("diagram_tab_renders_its_content", async () => {
   expect(screen.queryByText(d.reading)).toBeNull();
   expect(ipc.sqlSessionOpen).not.toHaveBeenCalled();
 });
+
+test("status_connecting_message_is_a_status_region", () => {
+  render(<WorkspaceView workspace={{ ...workspace, status: "connecting", tabs: [], activeTabId: null, mru: [] }} />);
+  expect(screen.getByText(strings.session.connecting)).toHaveAttribute("role", "status");
+});

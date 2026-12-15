@@ -13,6 +13,7 @@ import { usePaneFocused } from "../workspace/paneContext";
 import { DiagramCanvas, type DiagramCanvasHandle } from "./DiagramCanvas";
 import { useDiagramTheme } from "./diagramTheme";
 import { DiagramToolbar } from "./DiagramToolbar";
+import { ExportMenu, exportFileName } from "./ExportMenu";
 import { type DrawState, IDLE_STATE, safeLabel } from "./draw";
 import { buildModel } from "./model";
 import { buildScene } from "./scene";
@@ -339,6 +340,11 @@ function SchemaDiagram({
             onOpen={() => {
               if (selected !== null) onOpen(selected);
             }}
+            side={
+              scene && (
+                <ExportMenu scene={scene} theme={theme} fileName={exportFileName(schema)} title={S.title(schema)} />
+              )
+            }
           />
         )}
         {/* Always there (the same element in every state), so a change of its text is announced. */}
