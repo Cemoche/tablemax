@@ -855,7 +855,7 @@ export function DataGrid({
   return (
     <>
       {refusal && (
-        <div className="pointer-events-none fixed inset-x-0 bottom-10 z-50 flex justify-center">
+        <div className="pointer-events-none fixed inset-x-0 bottom-10 z-toast flex justify-center">
           <div className="pointer-events-auto max-w-lg rounded-md border border-border bg-content shadow-lg">
             <CopyNotice notice={refusal} onDismiss={() => setRefusal(null)} />
           </div>

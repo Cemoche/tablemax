@@ -18,7 +18,10 @@ const USAGE =
 
 // ------------------------------------------------------------------ pure helpers (tested)
 
-/** GitHub's heading anchor: lowercase, punctuation dropped, spaces become hyphens. */
+/**
+ * GitHub's heading anchor: lowercase, punctuation dropped, spaces become hyphens.
+ * @param {string} heading
+ */
 export function githubAnchor(heading) {
   return heading
     .trim()
@@ -27,7 +30,10 @@ export function githubAnchor(heading) {
     .replace(/ /g, "-");
 }
 
-/** Plan number, short name and tasks (title, anchor, Files lines, verification steps). */
+/**
+ * Plan number, short name and tasks (title, anchor, Files lines, verification steps).
+ * @param {string} markdown
+ */
 export function parsePlan(markdown) {
   const lines = markdown.split(/\r?\n/);
   const h1 = (lines.find((l) => l.startsWith("# ")) ?? "# Plan").slice(2).trim();
@@ -38,7 +44,9 @@ export function parsePlan(markdown) {
     .replace(/^Plan \d+\s*:\s*/, "")
     .trim();
 
+  /** @type {{ number: number, title: string, anchor: string, lines: string[] }[]} */
   const tasks = [];
+  /** @type {(typeof tasks)[number] | null} */
   let current = null;
   let inFence = false;
   for (const line of lines) {
@@ -64,9 +72,11 @@ export function parsePlan(markdown) {
   };
 }
 
+/** @param {string[]} body */
 function filesOf(body) {
   const start = body.findIndex((l) => l.trim() === "**Files:**");
   if (start < 0) return [];
+  /** @type {string[]} */
   const files = [];
   for (const line of body.slice(start + 1)) {
     if (!line.trim().startsWith("- ")) break;
@@ -76,9 +86,12 @@ function filesOf(body) {
 }
 
 /** Steps whose title says verify/check/re-run, minus "verify it fails" (TDD red step) and
- *  steps that write or implement something. */
+ *  steps that write or implement something.
+ *  @param {string[]} body */
 function checksOf(body) {
+  /** @type {string[][]} */
   const steps = [];
+  /** @type {string[] | null} */
   let step = null;
   for (const line of body) {
     if (/^- \[ \] \*\*Step \d+/.test(line)) {
@@ -97,7 +110,7 @@ function checksOf(body) {
     });
 }
 
-/** area:* labels from the paths in the Files lines. */
+/** area:* labels from the paths in the Files lines. @param {string[]} files */
 export function areasFor(files) {
   const paths = files.flatMap((l) => [...l.matchAll(/`([^`]+)`/g)].map((m) => m[1]));
   const areas = new Set();
@@ -111,10 +124,18 @@ export function areasFor(files) {
   return ["area:backend", "area:frontend", "area:docs", "area:infra"].filter((a) => areas.has(a));
 }
 
+/** @typedef {ReturnType<typeof parsePlan>} Plan */
+
+/** @param {Plan} plan */
 function titlePrefix(plan) {
   return plan.number === null ? `[${plan.name}]` : `[Plan ${plan.number}]`;
 }
 
+/**
+ * @param {Plan} plan
+ * @param {Plan["tasks"][number]} task
+ * @param {{ planPath: string, repo: string | null }} where
+ */
 export function issueFor(plan, task, { planPath, repo }) {
   const link = repo
     ? `[\`${planPath}\` — Task ${task.number}](https://github.com/${repo}/blob/main/${planPath}#${task.anchor})`
@@ -142,14 +163,20 @@ export function issueFor(plan, task, { planPath, repo }) {
   return { title: `${titlePrefix(plan)} Task ${task.number}: ${task.title}`, body, labels };
 }
 
-/** The plan's milestone: an existing "Plan N …" one, else "Plan N — <name>". */
+/**
+ * The plan's milestone: an existing "Plan N …" one, else "Plan N — <name>".
+ * @param {Plan} plan
+ * @param {string[]} existingTitles
+ */
 export function milestoneTitle(plan, existingTitles) {
   if (plan.number === null) return plan.name;
   const re = new RegExp(`^Plan ${plan.number}(?!\\d)`);
   return existingTitles.find((t) => re.test(t)) ?? `Plan ${plan.number} — ${plan.name}`;
 }
 
+/** @param {string[]} argv */
 export function parseArgs(argv) {
+  /** @type {{ planPath: string | null, dryRun: boolean, assignMe: boolean, milestone: string | null }} */
   const opts = { planPath: null, dryRun: false, assignMe: false, milestone: null };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -165,9 +192,10 @@ export function parseArgs(argv) {
     else throw new Error(`unexpected argument ${a}\n${USAGE}`);
   }
   if (!opts.planPath) throw new Error(USAGE);
-  return opts;
+  return { ...opts, planPath: opts.planPath };
 }
 
+/** @param {string} url */
 export function repoFromRemote(url) {
   const m = url.trim().match(/github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?\/?$/);
   return m ? m[1] : null;
@@ -175,26 +203,32 @@ export function repoFromRemote(url) {
 
 // ------------------------------------------------------------------ GitHub side
 
+/** @param {string[]} args @param {string} [input] */
 function gh(args, input) {
   return execFileSync("gh", args, { encoding: "utf8", input, stdio: ["pipe", "pipe", "pipe"] });
 }
 
+/** @param {string[]} args */
 function ghJson(args) {
   return JSON.parse(gh(args));
 }
 
+/**
+ * @returns {{ issues: { number: number, title: string }[], labels: string[], milestones: string[], ok: true, error?: undefined }
+ *   | { issues: { number: number, title: string }[], labels: string[], milestones: string[], ok: false, error: string }}
+ */
 function readGitHub() {
   try {
     return {
       issues: ghJson(["issue", "list", "--state", "all", "--limit", "1000", "--json", "number,title"]),
-      labels: ghJson(["label", "list", "--limit", "500", "--json", "name"]).map((l) => l.name),
+      labels: ghJson(["label", "list", "--limit", "500", "--json", "name"]).map((/** @type {{ name: string }} */ l) => l.name),
       milestones: ghJson(["api", "--paginate", "--slurp", "repos/{owner}/{repo}/milestones?state=all&per_page=100"])
         .flat()
-        .map((m) => m.title),
+        .map((/** @type {{ title: string }} */ m) => m.title),
       ok: true,
     };
   } catch (e) {
-    return { issues: [], labels: [], milestones: [], ok: false, error: String(e.stderr || e.message).trim() };
+    return { issues: [], labels: [], milestones: [], ok: false, error: String(/** @type {any} */ (e).stderr || /** @type {any} */ (e).message).trim() };
   }
 }
 
@@ -203,21 +237,24 @@ function main() {
   try {
     opts = parseArgs(process.argv.slice(2));
   } catch (e) {
-    console.error(e.message);
+    console.error(e instanceof Error ? e.message : String(e));
     process.exit(2);
   }
-  const plan = parsePlan(readFileSync(opts.planPath, "utf8"));
+  const planFile = opts.planPath;
+  const plan = parsePlan(readFileSync(planFile, "utf8"));
   if (plan.tasks.length === 0) {
-    console.error(`no "### Task N:" heading in ${opts.planPath}`);
+    console.error(`no "### Task N:" heading in ${planFile}`);
     process.exit(1);
   }
   // Links use the path from the repository root, whatever form was typed (./x, absolute).
+  let planPath = planFile;
   try {
     const top = execFileSync("git", ["rev-parse", "--show-toplevel"], { encoding: "utf8" }).trim();
-    opts.planPath = relative(top, resolve(opts.planPath));
+    planPath = relative(top, resolve(planFile));
   } catch {
     // not in a git checkout: keep the path as typed
   }
+  /** @type {string | null} */
   let repo = null;
   try {
     repo = repoFromRemote(execFileSync("git", ["remote", "get-url", "origin"], { encoding: "utf8" }));
@@ -234,8 +271,8 @@ function main() {
     console.log(`(GitHub not readable, showing the plan only: ${github.error.split("\n")[0]})`);
   }
   const milestone = opts.milestone ?? milestoneTitle(plan, github.milestones);
-  const issues = plan.tasks.map((t) => issueFor(plan, t, { planPath: opts.planPath, repo }));
-  const existing = (title) => {
+  const issues = plan.tasks.map((t) => issueFor(plan, t, { planPath, repo }));
+  const existing = (/** @type {string} */ title) => {
     const prefix = title.slice(0, title.indexOf(":") + 1);
     return github.issues.find((i) => i.title.startsWith(prefix));
   };

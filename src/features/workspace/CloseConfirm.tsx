@@ -59,7 +59,7 @@ function WindowCloseConfirm({ req }: { req: WindowCloseRequest }) {
       message={windowCloseMessage(req)}
       confirmLabel={req.quitting ? (unsure ? w.quitOkUnsure : w.quitOk) : unsure ? w.closeOkUnsure : w.closeOk}
       cancelLabel={w.cancel}
-      aboveDialogs
+      system
       onConfirm={discard}
       onCancel={() => {
         cancel();
