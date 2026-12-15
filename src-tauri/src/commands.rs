@@ -972,7 +972,10 @@ pub struct WindowReady {
 /// The page of the calling window loaded: it holds nothing yet, so whatever the backend
 /// still holds for that window was opened by a page that is gone (a reload, a crashed
 /// webview) and is closed first: workspaces, SQL sessions, transfers, tunnels. Call it
-/// once per page load, before anything opens a workspace.
+/// once per page load, before anything opens a workspace (`src/lib/pageLoad.ts`). The
+/// backend already released the window when the new page started (`lib.rs`,
+/// `on_page_load`), so this closes only what the gone page's last requests opened after
+/// that; it is also how the page learns its window.
 #[tauri::command]
 pub async fn window_ready(
     window: tauri::Window,

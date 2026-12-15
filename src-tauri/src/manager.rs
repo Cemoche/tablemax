@@ -4400,31 +4400,46 @@ impl SessionManager {
 
     /// Closes everything the window `label` holds: called when that window is destroyed,
     /// and when its page loads (a reloaded page knows none of the workspaces the previous
-    /// one opened). Its workspaces leave the map at once, all under one lock, and the
+    /// one opened: `lib.rs` `page_started` in two halves, then `window_ready`). Its workspaces leave the map at once, all under one lock, and the
     /// connections it is still opening are closed as soon as they are open
     /// ([`Opening::settle`]); then each workspace is closed like [`Self::close_workspace`]
     /// (transfers, SQL sessions, browse connection, tunnel, each within its bounds), all
     /// at the same time. No workspace of another window is touched. Every close is
     /// attempted; the first error is returned. A label that owns nothing is `Ok`.
     pub async fn close_owned_by(&self, label: &str) -> AppResult<()> {
-        let taken: Vec<TakenWorkspace> = {
-            let mut guard = self.state();
-            let st = &mut *guard;
-            st.opening.retain(|_, c| c.owner != label);
-            let ids: Vec<String> = st
-                .workspaces
-                .keys()
-                .filter(|id| st.owner_of(id) == Some(label))
-                .cloned()
-                .collect();
+        let taken = self.take_owned_by(label);
+        self.close_taken_window(taken).await
+    }
+
+    /// The first half of [`Self::close_owned_by`], synchronous: the window's workspaces
+    /// leave the map and its opens in flight lose their claim, at once, so that whatever
+    /// opens for that label from now on is not touched by the close. Used where the take
+    /// must happen before anything else can run (`lib.rs`: a new page started in the
+    /// window, before its scripts). Closed by [`Self::close_taken_window`].
+    pub fn take_owned_by(&self, label: &str) -> TakenWindow {
+        let mut guard = self.state();
+        let st = &mut *guard;
+        st.opening.retain(|_, c| c.owner != label);
+        let ids: Vec<String> = st
+            .workspaces
+            .keys()
+            .filter(|id| st.owner_of(id) == Some(label))
+            .cloned()
+            .collect();
+        TakenWindow(
             ids.into_iter()
                 .filter_map(|id| {
                     let (ws, sessions) = st.take_workspace(&id)?;
                     Some((id, ws, sessions))
                 })
-                .collect()
-        };
-        self.close_all(taken).await
+                .collect(),
+        )
+    }
+
+    /// The second half of [`Self::close_owned_by`]: closes what [`Self::take_owned_by`]
+    /// took, as `close_owned_by` does.
+    pub async fn close_taken_window(&self, taken: TakenWindow) -> AppResult<()> {
+        self.close_all(taken.0).await
     }
 
     /// Closes the taken workspaces at the same time; the first error.
@@ -4442,6 +4457,18 @@ impl SessionManager {
 
 /// A workspace taken out of the map: its id, itself and its SQL sessions.
 type TakenWorkspace = (String, Workspace, Vec<Arc<SqlSession>>);
+
+/// The workspaces of a window taken out of the manager ([`SessionManager::take_owned_by`]),
+/// to close ([`SessionManager::close_taken_window`]).
+#[must_use = "taken workspaces are closed with close_taken_window"]
+pub struct TakenWindow(Vec<TakenWorkspace>);
+
+impl TakenWindow {
+    /// The window held nothing.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
 /// The close of several workspaces ([`SessionManager::close_all`]).
 type Closing<'a> = std::pin::Pin<Box<dyn Future<Output = AppResult<()>> + Send + 'a>>;
 
