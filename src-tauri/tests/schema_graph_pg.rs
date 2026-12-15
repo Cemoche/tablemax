@@ -1593,8 +1593,10 @@ impl RollbackRefuser {
         let (mut from_server, mut to_server) = server.into_split();
         let to_client = Arc::new(tokio::sync::Mutex::new(to_client));
         let back = to_client.clone();
-        // The client sends a statement only once the server is ready for it, so the
-        // server is silent whenever a refusal is written.
+        // The server is silent whenever a refusal is written: in this test the read's
+        // single-row responses are flushed whole at Sync, so the client sends its next
+        // statement only after a complete response, and the relay relies on that (the
+        // client library pipelines in general).
         tokio::spawn(async move {
             let mut buf = vec![0u8; 64 * 1024];
             while let Ok(n) = from_server.read(&mut buf).await {
@@ -1713,6 +1715,22 @@ async fn cancelled_rollbacks_are_sent_again() {
         assert!(db.s.is_lost());
         let err = db.s.execute("SELECT 1").await.unwrap_err();
         assert_eq!(err.kind, ErrorKind::ConnectionLost, "{}", err.message);
+        // Server side: the dropped session's backend is gone, so no transaction outlives
+        // the call (polled, the backend exits just after the client closes).
+        let mut gone = false;
+        for _ in 0..100 {
+            let rows = scalar(
+                &db.watch,
+                &format!("SELECT count(*) FROM pg_stat_activity WHERE pid = {}", db.pid),
+            )
+            .await;
+            if rows == "0" {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(gone, "backend {} still in pg_stat_activity after 5 s", db.pid);
         db.close().await;
     }
 }

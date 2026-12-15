@@ -147,14 +147,16 @@ enum CancelTo {
 const CANCEL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `ROLLBACK`s a call sends at most to end its transaction before it drops the connection
-/// (`PgSession::rollback`). A cancel request still on its way when the call's statement
-/// failed refuses the next statement instead, the `ROLLBACK`: the server answers 57014 and
-/// the transaction stays open on a link that works. One request can refuse two statements
-/// in a row (the server signals the backend twice: its pid, then its process group), and
-/// callers re-send cancels until the call returns (the manager every
-/// `CANCEL_RESEND_INTERVAL`), so two refusals in a row happen on a busy server (#676). The
-/// bound only stops a server that refuses every one (a statement timeout shorter than the
-/// `ROLLBACK` itself).
+/// (`PgSession::rollback`). A cancel signal that reaches the backend while it waits for the
+/// next command is discarded; a `ROLLBACK` is refused (57014) only when the signal is
+/// delivered while that `ROLLBACK` is running, and the transaction then stays open on a
+/// link that works. Up to PostgreSQL 17 one cancel request sends two signals (the
+/// backend's pid, then its process group), so one request can refuse two statements in a
+/// row when the signals straddle a statement boundary (PostgreSQL 18 sends a single signal
+/// to the process group). Callers re-send cancels until the call returns (the manager
+/// every `CANCEL_RESEND_INTERVAL`), so two refusals in a row happen on a busy server
+/// (#676). The bound only stops a server that refuses every one (a statement timeout
+/// shorter than the `ROLLBACK` itself).
 pub const ROLLBACK_ATTEMPTS: usize = 8;
 
 /// A cancel request's stream. Shutting it down (the last step of `cancel_query_raw`, after
