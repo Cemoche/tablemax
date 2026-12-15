@@ -301,8 +301,8 @@ test("primary_and_autoindex_cannot_be_dropped, with the reason as tooltip", asyn
   expect(ops()).toEqual([]);
 });
 
-// #639: on PostgreSQL `DROP INDEX` refuses an index a constraint or a parent index needs.
-test("an index a constraint needs cannot be dropped, the reason naming the constraint", async () => {
+// #639: on PostgreSQL the server refuses to drop an index a key or a parent index needs.
+test("an index a key or a parent index needs cannot be dropped, the reason naming it", async () => {
   setup(true, "postgres");
   const owned = (name: string, owner: TableInfo["indexes"][number]["owner"]) => ({
     name,
@@ -316,9 +316,8 @@ test("an index a constraint needs cannot be dropped, the reason naming the const
     ...info,
     indexes: [
       ...info.indexes,
-      owned("orders_status_key", { kind: "unique", name: "orders_status_key", table: null }),
-      owned("orders_status_excl", { kind: "exclusion", name: "orders_status_excl", table: null }),
       owned("orders_status_uidx", { kind: "foreignKey", name: "line_status_fkey", table: { schema: "public", name: "line" } }),
+      owned("orders_status_other", { kind: "foreignKey", name: "arch_status_fkey", table: { schema: "archive", name: "line" } }),
       owned("orders_status_self", { kind: "foreignKey", name: "orders_parent_fkey", table: null }),
       owned("orders_1_status_idx", { kind: "parentIndex", name: "orders_status_idx", table: { schema: "public", name: "orders_all" } }),
       owned("orders_1_pkey", { kind: "primaryKey", name: "orders_1_pkey", table: null }),
@@ -328,9 +327,8 @@ test("an index a constraint needs cannot be dropped, the reason naming the const
   const table = await screen.findByRole("table", { name: s.indexView.label });
   const o = e.ownedCannotBeDropped;
   const cases: [string, string][] = [
-    ["orders_status_key", o.unique("orders_status_key")],
-    ["orders_status_excl", o.exclusion("orders_status_excl")],
     ["orders_status_uidx", o.foreignKey("line_status_fkey", "line")],
+    ["orders_status_other", o.foreignKey("arch_status_fkey", "archive.line")],
     ["orders_status_self", o.foreignKey("orders_parent_fkey", null)],
     ["orders_1_status_idx", o.parentIndex("orders_status_idx", "orders_all")],
     ["orders_1_pkey", o.primaryKey("orders_1_pkey")],
@@ -340,15 +338,40 @@ test("an index a constraint needs cannot be dropped, the reason naming the const
     expect(button).toHaveAttribute("aria-disabled", "true");
     expect(button).toHaveAttribute("data-tooltip", why);
     await userEvent.click(button);
-    // The delete action and the menu refuse it too.
+    // The delete action refuses it too.
     button.focus();
     await userEvent.keyboard("{Control>}{Backspace}{/Control}");
   }
   expect(ops()).toEqual([]);
-  expect(o.unique("orders_status_key")).toContain("orders_status_key");
   // A plain unique index beside them is still dropped.
   await userEvent.click(within(table).getByRole("button", { name: e.dropLabel("orders_user_uq") }));
   expect(ops()).toEqual([{ kind: "dropIndex", name: "orders_user_uq" }]);
+});
+
+// #639: the index of a UNIQUE or EXCLUDE constraint is dropped with its constraint, and says so.
+test("the index of a unique or exclude constraint drops the constraint, said on the row", async () => {
+  setup(true, "postgres");
+  vi.mocked(ipc.tableInfo).mockResolvedValue({
+    ...info,
+    indexes: [
+      ...info.indexes,
+      { name: "orders_status_key", columns: ["status"], unique: true, primary: false, definition: null,
+        owner: { kind: "unique", name: "orders_status_key", table: null } },
+      { name: "orders_slot_excl", columns: ["status"], unique: false, primary: false, definition: null,
+        owner: { kind: "exclusion", name: "orders_slot_excl", table: null } },
+    ],
+  });
+  view();
+  const table = await screen.findByRole("table", { name: s.indexView.label });
+  const unique = within(table).getByRole("button", { name: e.dropConstraintLabel("orders_status_key", "orders_status_key") });
+  expect(unique).not.toHaveAttribute("aria-disabled");
+  expect(unique).toHaveAttribute("data-tooltip", e.dropsConstraint("orders_status_key", false));
+  const excl = within(table).getByRole("button", { name: e.dropConstraintLabel("orders_slot_excl", "orders_slot_excl") });
+  expect(excl).toHaveAttribute("data-tooltip", e.dropsConstraint("orders_slot_excl", true));
+  await userEvent.click(unique);
+  expect(ops()).toEqual([{ kind: "dropIndex", name: "orders_status_key" }]);
+  const row = within(table).getByRole("button", { name: e.restoreConstraintLabel("orders_status_key", "orders_status_key") }).closest("tr")!;
+  expect(within(row).getByText(e.badgeConstraintDropped)).toBeInTheDocument();
 });
 
 test("read_only_without_capability, and on a view", async () => {

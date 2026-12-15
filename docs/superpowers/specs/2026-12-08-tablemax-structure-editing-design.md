@@ -150,11 +150,12 @@ Chaque étape est utilisable seule et a son propre plan ; les issues sont rattac
 
 ### PostgreSQL
 Une transaction (`BEGIN; SET LOCAL lock_timeout = '5s'` … `COMMIT`), instructions dans cet ordre :
-1. index supprimés : `DROP INDEX "s"."i"`. Un index dont une contrainte ou un index parent a
-   besoin (clé primaire, unique, exclusion, clé étrangère qui le référence, copie d'un index de
-   table partitionnée : `IndexInfo.owner`) n'est pas supprimable ici — la vue Index l'explique,
-   `validate` et le générateur le refusent (`Invalid`) ; supprimer la contrainte relève de la
-   partie contraintes du plan (issue #639, qui remplace le `DROP CONSTRAINT` d'origine) ;
+1. index supprimés : `DROP INDEX "s"."i"`, ou `ALTER TABLE … DROP CONSTRAINT "c"` (jamais
+   `CASCADE`) quand l'index appartient à une contrainte unique ou d'exclusion `c` de la table —
+   `DROP INDEX` y est refusé par le serveur ; la vue Index et la note `ConstraintDropped` disent
+   que la contrainte part avec l'index. Refusés (`Invalid`, la vue Index l'explique) : l'index
+   d'une clé primaire (étape 2 des contraintes), un index dont une clé étrangère a besoin, la
+   copie sur une partition d'un index de la table partitionnée (`IndexInfo.owner`, issue #639) ;
 2. colonnes supprimées : un `ALTER TABLE … DROP COLUMN …, DROP COLUMN …`, **sans `CASCADE`** (une
    vue qui dépend de la colonne fait échouer le commit avec le message du serveur) ;
 3. renommages : un `ALTER TABLE … RENAME COLUMN a TO b` par colonne (PostgreSQL ne combine pas

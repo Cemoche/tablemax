@@ -895,7 +895,8 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
       {"kind":"notStrictSqlMode"},
       {"kind":"indexesAffected","names":["i"]},
       {"kind":"constraintsAffected","names":["t_f_fkey","t_f_check"]},
-      {"kind":"sequenceTypeKept","column":"id","sequence":"t_id_seq","typeName":"integer"}
+      {"kind":"sequenceTypeKept","column":"id","sequence":"t_id_seq","typeName":"integer"},
+      {"kind":"constraintDropped","index":"t_a_key","constraint":"t_a_key","exclusion":false}
     ]
   }`);
   expect(preview.statements).toEqual([`ALTER TABLE "t" DROP COLUMN "f"`]);
@@ -915,7 +916,12 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
     "indexesAffected",
     "constraintsAffected",
     "sequenceTypeKept",
+    "constraintDropped",
   ]);
+  const dropped = notes[6];
+  if (dropped.kind === "constraintDropped") {
+    expect([dropped.index, dropped.constraint, dropped.exclusion]).toEqual(["t_a_key", "t_a_key", false]);
+  }
   const failed: StructureOutcome = JSON.parse(
     '{"applied":false,"failedIndex":1,"error":{"kind":"query","message":"boom"},"committed":0}',
   );

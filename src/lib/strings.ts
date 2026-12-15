@@ -1289,6 +1289,9 @@ export const strings = {
         /** A serial column whose type changes keeps its sequence's type (PostgreSQL). */
         sequenceTypeKept: (column: string, sequence: string, typeName: string) =>
           `The type of ${column} changes but its sequence ${sequence} stays ${typeName}: new values still stop at the largest ${typeName}.`,
+        /** Dropping the index of a UNIQUE / EXCLUDE constraint drops the constraint (PostgreSQL). */
+        constraintDropped: (index: string, constraint: string, exclusion: boolean) =>
+          `Dropping the index ${index} drops the ${exclusion ? "EXCLUDE" : "UNIQUE"} constraint ${constraint}: the table no longer enforces it.`,
         /** A note of a kind this version cannot explain: said, with its kind, never hidden. */
         unknown: (kind: string) => `The database reports something this version cannot explain (${kind}).`,
         /** The names past the ones listed. */
@@ -1419,6 +1422,12 @@ export const strings = {
       remove: "Remove",
       dropLabel: (name: string) => `Drop index ${name}`,
       restoreLabel: (name: string) => `Restore index ${name}`,
+      /** The index of a UNIQUE or EXCLUDE constraint: dropping it drops the constraint. */
+      dropConstraintLabel: (name: string, constraint: string) => `Drop constraint ${constraint} (index ${name})`,
+      restoreConstraintLabel: (name: string, constraint: string) => `Restore constraint ${constraint} (index ${name})`,
+      dropsConstraint: (constraint: string, exclusion: boolean) =>
+        `Dropping this index drops the ${exclusion ? "EXCLUDE" : "UNIQUE"} constraint ${constraint} of the table`,
+      badgeConstraintDropped: "Constraint dropped",
       removeLabel: (n: number) => `Remove new index ${n.toLocaleString("en-US")}`,
       menuLabel: "Index actions",
       dropItem: "Drop index",
@@ -1439,13 +1448,10 @@ export const strings = {
       /** Reasons an index cannot be dropped (shown as the tooltip of its off button). */
       primaryKeyCannotBeDropped: "The primary key cannot be dropped here",
       constraintCannotBeDropped: "This index belongs to a UNIQUE or PRIMARY KEY constraint of the table and cannot be dropped alone",
-      /** The same, naming what needs the index (PostgreSQL; names shown cut and inert). */
+      /** The same, naming what needs the index (PostgreSQL; names shown cut and inert, a table of another schema as schema.table). */
       ownedCannotBeDropped: {
         primaryKey: (name: string) =>
           `This index belongs to the PRIMARY KEY constraint ${name} of the table and cannot be dropped alone`,
-        unique: (name: string) => `This index belongs to the UNIQUE constraint ${name} of the table and cannot be dropped alone`,
-        exclusion: (name: string) =>
-          `This index belongs to the EXCLUDE constraint ${name} of the table and cannot be dropped alone`,
         /** `table`: null for a foreign key of this same table. */
         foreignKey: (name: string, table: string | null) =>
           `The foreign key ${name} of ${table === null ? "this table" : `the table ${table}`} needs this index: it cannot be dropped alone`,

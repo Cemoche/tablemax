@@ -703,7 +703,9 @@ export type DdlNote =
   /** Foreign keys and CHECK constraints the commit drops along with a dropped column (PostgreSQL). */
   | { kind: "constraintsAffected"; names: string[] }
   /** A serial column changes type; the sequence it owns keeps its own type (PostgreSQL). */
-  | { kind: "sequenceTypeKept"; column: string; sequence: string; typeName: string };
+  | { kind: "sequenceTypeKept"; column: string; sequence: string; typeName: string }
+  /** The index of a UNIQUE (or EXCLUDE) constraint is dropped with its constraint (PostgreSQL DROP CONSTRAINT). */
+  | { kind: "constraintDropped"; index: string; constraint: string; exclusion: boolean };
 
 /** The exact SQL a structure commit runs (never executed by the preview). */
 export interface StructurePreview {

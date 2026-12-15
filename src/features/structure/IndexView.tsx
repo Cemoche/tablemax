@@ -143,31 +143,46 @@ const SYNTAX: Record<ColumnListError, string> = {
   strayQuote: t.syntaxStrayQuote,
 };
 
-/** Why an existing index cannot be dropped here, else null. */
-function undroppable(dialect: Dialect, index: TableInfo["indexes"][number]): string | null {
+type Index = TableInfo["indexes"][number];
+
+/**
+ * The UNIQUE or EXCLUDE constraint of the table that owns `index`, else null: dropping the
+ * index drops the constraint (`ALTER TABLE … DROP CONSTRAINT`, PostgreSQL, #639).
+ */
+function droppedConstraint(index: Index): { name: string; exclusion: boolean } | null {
+  const o = index.owner;
+  if (!o || o.table !== null || (o.kind !== "unique" && o.kind !== "exclusion")) return null;
+  return { name: o.name, exclusion: o.kind === "exclusion" };
+}
+
+/** Why an existing index cannot be dropped here, else null. `schema`: the table's. */
+function undroppable(dialect: Dialect, index: Index, schema: string | null): string | null {
   if (index.primary) return t.primaryKeyCannotBeDropped;
   if (dialect === "sqlite" && index.name.toLowerCase().startsWith("sqlite_autoindex_")) return t.constraintCannotBeDropped;
-  // What the backend says needs it (#639): `DROP INDEX` would be refused by the server.
+  // What the backend says needs it (#639): the server would refuse the drop.
   const owner = index.owner;
-  if (owner) {
-    const name = shownName(owner.name);
-    const table = owner.table ? shownName(owner.table.name) : null;
-    const says = t.ownedCannotBeDropped;
-    switch (owner.kind) {
-      case "foreignKey":
-        return says.foreignKey(name, table);
-      case "parentIndex":
-        return says.parentIndex(name, table);
-      case "primaryKey":
-      case "unique":
-      case "exclusion":
-        return says[owner.kind](name);
-      default:
-        // A kind this build does not know: still not droppable here.
-        return t.constraintCannotBeDropped;
-    }
+  if (!owner || droppedConstraint(index)) return null;
+  const name = shownName(owner.name);
+  // Another table: with its schema when that is not the index's own.
+  const other = owner.table;
+  const table =
+    other === null
+      ? null
+      : other.schema !== null && other.schema !== schema
+        ? `${shownName(other.schema)}.${shownName(other.name)}`
+        : shownName(other.name);
+  const says = t.ownedCannotBeDropped;
+  switch (owner.kind) {
+    case "foreignKey":
+      return says.foreignKey(name, table);
+    case "parentIndex":
+      return says.parentIndex(name, table);
+    case "primaryKey":
+      return says.primaryKey(name);
+    default:
+      // A kind this build does not know (or a constraint of another table): not dropped here.
+      return t.constraintCannotBeDropped;
   }
-  return null;
 }
 
 // ---------------------------------------------------------------------------------------
@@ -306,7 +321,7 @@ export function IndexView({
   const toggleRow = (row: Row) => {
     if (!editable || offReason) return;
     if ("existing" in row) {
-      if (undroppable(dialect, row.existing)) return;
+      if (undroppable(dialect, row.existing, object.schema)) return;
       const name = row.existing.name;
       edit([`dropIndex:${name}`], (d) => toggleDropIndex(d, name));
     } else {
@@ -331,7 +346,7 @@ export function IndexView({
 
   const openMenu = (row: Row, anchor: MenuAnchor | null) => {
     if (!editable || !anchor) return;
-    if ("existing" in row && undroppable(dialect, row.existing)) return;
+    if ("existing" in row && undroppable(dialect, row.existing, object.schema)) return;
     setMenu({ anchor, row: row.id });
   };
   const onRowKeyDown = (row: Row) => (e: KeyboardEvent<HTMLElement>) => {
@@ -404,7 +419,8 @@ export function IndexView({
                   row={row}
                   editable={editable}
                   dropped={editable && hasKey(draft.droppedIndexes, row.existing.name)}
-                  reason={editable ? (undroppable(dialect, row.existing) ?? offReason) : null}
+                  reason={editable ? (undroppable(dialect, row.existing, object.schema) ?? offReason) : null}
+                  constraint={droppedConstraint(row.existing)}
                   refused={errors?.[`dropIndex:${row.existing.name}`]}
                   onToggle={() => toggleRow(row)}
                   onKeyDown={onRowKeyDown(row)}
@@ -503,6 +519,7 @@ function ExistingRow({
   editable,
   dropped,
   reason,
+  constraint,
   refused,
   onToggle,
   onKeyDown,
@@ -513,6 +530,8 @@ function ExistingRow({
   dropped: boolean;
   /** Why the button is off (null: on). */
   reason: string | null;
+  /** The constraint dropping this index drops (null: none). */
+  constraint: { name: string; exclusion: boolean } | null;
   refused: string | undefined;
   onToggle: () => void;
   onKeyDown: (e: KeyboardEvent<HTMLElement>) => void;
@@ -561,7 +580,7 @@ function ExistingRow({
             {name}
           </span>
           {i.primary && <span className={badge}>{s.primary}</span>}
-          {dropped && <span className={pendingBadge}>{t.badgeDropped}</span>}
+          {dropped && <span className={pendingBadge}>{constraint ? t.badgeConstraintDropped : t.badgeDropped}</span>}
         </span>
         {refused && <Problem id={refusedId} message={t.refused(shownMessage(refused))} />}
       </td>
@@ -585,10 +604,16 @@ function ExistingRow({
         <button
           type="button"
           data-row-focus=""
-          aria-label={dropped ? t.restoreLabel(name) : t.dropLabel(name)}
+          aria-label={
+            constraint
+              ? (dropped ? t.restoreConstraintLabel : t.dropConstraintLabel)(name, shownName(constraint.name))
+              : dropped
+                ? t.restoreLabel(name)
+                : t.dropLabel(name)
+          }
           aria-describedby={refused ? refusedId : undefined}
           className={rowButton}
-          {...tip(reason)}
+          {...tip(reason ?? (constraint ? t.dropsConstraint(shownName(constraint.name), constraint.exclusion) : null))}
           {...softDisabled(reason !== null, onToggle)}
         >
           {dropped ? t.restore : t.drop}

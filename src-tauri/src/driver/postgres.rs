@@ -972,22 +972,25 @@ struct PgIndex {
 
 /// What needs index `ix.indexrelid` (issue #639): one row of `kind` (`pg_constraint.contype`
 /// `p`, `u`, `x` or `f`, or `I` for a parent index), `name`, and the `schema` and `rel` of
-/// its table (both NULL for the index's own table). In the order the server names them when
-/// `DROP INDEX` refuses: the partitioned table's index it is attached to ("index … requires
-/// it", also for a partition's copy of a primary key), then its own constraint ("constraint
-/// … requires it"), then a foreign key of any table that references it ("other objects
-/// depend on it"), by name.
+/// its table (both NULL for the index's own table). What blocks dropping the index or its
+/// constraint first: the partitioned table's index it is attached to ("index … requires it",
+/// also for a partition's copy of a primary key), then a foreign key of any table that
+/// references it ("other objects depend on it", for `DROP INDEX` and `DROP CONSTRAINT`
+/// alike; only the FK as declared, `conparentid = 0`, not its per-partition clones of a
+/// partitioned referencing table), then its own constraint ("constraint … requires it").
+/// Ties broken by name, schema and table: two reads give the same row (it is part of the
+/// structure context `apply_ddl` compares).
 const PG_INDEX_OWNER: &str = "SELECT o.kind, o.name, o.schema, o.rel FROM (\
      SELECT con.contype::text AS kind, con.conname::text AS name, \
        CASE WHEN con.conrelid <> ix.indrelid THEN cn.nspname::text END AS schema, \
        CASE WHEN con.conrelid <> ix.indrelid THEN cr.relname::text END AS rel, \
-       CASE WHEN con.contype = 'f' THEN 2 ELSE 1 END AS rank \
+       CASE WHEN con.contype = 'f' THEN 1 ELSE 2 END AS rank \
      FROM pg_constraint con \
      JOIN pg_class cr ON cr.oid = con.conrelid \
      JOIN pg_namespace cn ON cn.oid = cr.relnamespace \
      WHERE con.conindid = ix.indexrelid \
        AND (con.contype IN ('p', 'u', 'x') AND con.conrelid = ix.indrelid \
-         OR con.contype = 'f') \
+         OR con.contype = 'f' AND con.conparentid = 0) \
      UNION ALL \
      SELECT 'I', pi.relname::text, pn.nspname::text, pr.relname::text, 0 \
      FROM pg_inherits inh \
@@ -996,7 +999,7 @@ const PG_INDEX_OWNER: &str = "SELECT o.kind, o.name, o.schema, o.rel FROM (\
      JOIN pg_class pr ON pr.oid = pix.indrelid \
      JOIN pg_namespace pn ON pn.oid = pr.relnamespace \
      WHERE inh.inhrelid = ix.indexrelid) o \
-     ORDER BY o.rank, o.name LIMIT 1";
+     ORDER BY o.rank, o.name, o.schema, o.rel LIMIT 1";
 
 /// The [`IndexOwner`] of one row of [`PG_INDEX_OWNER`] (all `None`: nothing needs the index).
 fn index_owner(
@@ -1976,7 +1979,11 @@ mod ddl_tests {
                     unique: true,
                     primary: false,
                     definition: None,
-                    owner: None,
+                    owner: Some(IndexOwner {
+                        kind: IndexOwnerKind::Unique,
+                        name: "t_a_key".into(),
+                        table: None,
+                    }),
                 },
             ],
             foreign_keys: vec![],
@@ -2011,6 +2018,9 @@ mod ddl_tests {
         let ops = [
             AlterOp::DropIndex {
                 name: "t_b_idx".into(),
+            },
+            AlterOp::DropIndex {
+                name: "t_a_key".into(),
             },
             AlterOp::DropColumn { name: "b".into() },
             AlterOp::AlterColumn {

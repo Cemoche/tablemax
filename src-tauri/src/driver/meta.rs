@@ -80,8 +80,20 @@ pub struct IndexOwner {
     pub table: Option<ObjectRef>,
 }
 
-/// Why `DROP INDEX` refuses an index. One per index, the one the server names: a parent
-/// index first, then the index's own constraint, then the first foreign key by name.
+impl IndexOwner {
+    /// The index is dropped with its constraint (`ALTER TABLE … DROP CONSTRAINT`, never
+    /// `CASCADE`): a `UNIQUE` or `EXCLUDE` constraint of the index's own table, which
+    /// nothing else needs (a foreign key or a parent index would be the owner instead).
+    pub fn drops_with_constraint(&self) -> bool {
+        matches!(self.kind, IndexOwnerKind::Unique | IndexOwnerKind::Exclusion)
+            && self.table.is_none()
+    }
+}
+
+/// Why `DROP INDEX` refuses an index. One per index: a parent index first, then a foreign
+/// key that references it (first by name, as declared), then the index's own constraint.
+/// The structure editor drops the index of a `Unique` or `Exclusion` constraint as
+/// `ALTER TABLE … DROP CONSTRAINT`; it refuses the others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum IndexOwnerKind {

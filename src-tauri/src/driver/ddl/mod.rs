@@ -175,6 +175,13 @@ pub enum DdlNote {
     /// Foreign keys and CHECK constraints of the table that the commit drops along with a
     /// dropped column (PostgreSQL drops them without `CASCADE` and without a word).
     ConstraintsAffected { names: Vec<String> },
+    /// The index of a UNIQUE (or EXCLUDE) constraint of the table is dropped with its
+    /// constraint (PostgreSQL `ALTER TABLE … DROP CONSTRAINT`): the constraint goes too.
+    ConstraintDropped {
+        index: String,
+        constraint: String,
+        exclusion: bool,
+    },
     /// A serial column changes type and the sequence it owns keeps its own (PostgreSQL:
     /// `ALTER COLUMN … TYPE` changes an identity's sequence, never a serial's): new values
     /// still stop at the maximum of `type_name`.
@@ -300,9 +307,9 @@ const MYSQL_MAX_COMMENT_CHARS: usize = 1024;
 ///   not) and no other added index takes, at least one column, and only columns of the
 ///   table after the commit's renames, additions and drops, each once;
 /// - a dropped index exists, is not the primary key's, nor on SQLite a
-///   `sqlite_autoindex_…` (it belongs to a constraint), nor one a constraint or a parent
-///   index needs (`IndexInfo::owner`: `DROP INDEX` refuses it, and dropping the constraint
-///   is not a change of this editor), and is dropped once;
+///   `sqlite_autoindex_…` (it belongs to a constraint), nor one a primary key, a foreign
+///   key or a parent index needs (`IndexInfo::owner`; the index of a UNIQUE or EXCLUDE
+///   constraint of the table is dropped with its constraint), and is dropped once;
 /// - one table rename at most, to another name.
 pub fn validate(info: &TableInfo, d: Dialect, ops: &[AlterOp]) -> AppResult<()> {
     let invalid = |message: String| AppError::new(ErrorKind::Invalid, message);
@@ -520,8 +527,8 @@ impl<'a> Commit<'a> {
                         "index {n} belongs to a UNIQUE or PRIMARY KEY constraint of the table"
                     ));
                 }
-                if let Some(owner) = &index.owner {
-                    return Err(owner_refusal(&n, owner));
+                if let Some(owner) = index.owner.as_ref().filter(|o| !o.drops_with_constraint()) {
+                    return Err(owner_refusal(&n, owner, self.info.object.schema.as_deref()));
                 }
                 Ok(())
             }
@@ -626,12 +633,17 @@ fn same_name(d: Dialect, a: &str, b: &str) -> bool {
     }
 }
 
-/// Why index `n` (already [`shown`]) cannot be dropped alone: what needs it (issue #639).
-/// `DROP INDEX` refuses it on the server; dropping the constraint is not a change of this
-/// editor.
-fn owner_refusal(n: &str, owner: &IndexOwner) -> String {
+/// Why index `n` (already [`shown`]) cannot be dropped here: what needs it (issue #639).
+/// `own_schema`: the schema of the index's table; another table is shown with its schema
+/// when that differs.
+fn owner_refusal(n: &str, owner: &IndexOwner, own_schema: Option<&str>) -> String {
     let c = shown(&owner.name);
     let table = |t: &Option<super::ObjectRef>| match t {
+        Some(t) if t.schema.is_some() && t.schema.as_deref() != own_schema => format!(
+            "table {}.{}",
+            shown(t.schema.as_deref().unwrap_or_default()),
+            shown(&t.name)
+        ),
         Some(t) => format!("table {}", shown(&t.name)),
         None => "this table".to_string(),
     };
@@ -896,6 +908,11 @@ mod tests {
                 sequence: "t_id_seq".into(),
                 type_name: "integer".into(),
             },
+            DdlNote::ConstraintDropped {
+                index: "t_a_key".into(),
+                constraint: "t_a_key".into(),
+                exclusion: false,
+            },
         ];
         let plan = DdlPlan {
             statements: vec!["ALTER TABLE \"t\" DROP COLUMN \"f\"".into()],
@@ -913,7 +930,9 @@ mod tests {
                 {"kind": "indexesAffected", "names": ["i"]},
                 {"kind": "constraintsAffected", "names": ["t_f_fkey", "t_f_check"]},
                 {"kind": "sequenceTypeKept", "column": "id", "sequence": "t_id_seq",
-                    "typeName": "integer"}
+                    "typeName": "integer"},
+                {"kind": "constraintDropped", "index": "t_a_key", "constraint": "t_a_key",
+                    "exclusion": false}
             ]
         });
         assert_eq!(serde_json::to_value(plan.preview()).unwrap(), preview_wire);
@@ -1343,17 +1362,19 @@ mod tests {
         ok(Postgres, &lite, &[drop_index("sqlite_autoindex_t_1")]);
     }
 
-    /// An index something needs (issue #639) is never dropped alone, on any engine, even
-    /// with a valid change before it: the commit is refused before any SQL is written.
+    /// An index a primary key, a foreign key or a parent index needs (issue #639) is not
+    /// dropped, on any engine, even with a valid change before it: the commit is refused
+    /// before any SQL is written. The index of a UNIQUE or EXCLUDE constraint of the table
+    /// passes (the generator drops the constraint).
     #[test]
-    fn index_a_constraint_or_parent_needs_is_not_dropped() {
+    fn index_a_key_or_parent_needs_is_not_dropped() {
         use crate::driver::meta::{IndexOwner, IndexOwnerKind as K};
-        let owned = |name: &str, kind: K, owner: &str, table: Option<&str>| IndexInfo {
+        let owned = |name: &str, kind: K, owner: &str, table: Option<(&str, &str)>| IndexInfo {
             owner: Some(IndexOwner {
                 kind,
                 name: owner.into(),
-                table: table.map(|t| ObjectRef {
-                    schema: Some("other".into()),
+                table: table.map(|(s, t)| ObjectRef {
+                    schema: Some(s.into()),
                     name: t.into(),
                 }),
             }),
@@ -1363,28 +1384,31 @@ mod tests {
             indexes: vec![
                 owned("t_b_key", K::Unique, "t_b_key", None),
                 owned("t_b_excl", K::Exclusion, "t_b_excl", None),
-                owned("t_b_uidx", K::ForeignKey, "child_b_fkey", Some("child")),
-                owned("t1_b_idx", K::ParentIndex, "t_b_idx", Some("t")),
+                owned("t_b_pk", K::PrimaryKey, "t_b_pk", None),
+                owned("t_b_uidx", K::ForeignKey, "child_b_fkey", Some(("other", "child"))),
+                owned("t_b_here", K::ForeignKey, "line_b_fkey", Some(("s", "line"))),
+                owned("t1_b_idx", K::ParentIndex, "t_b_idx", Some(("s", "t"))),
                 owned("t_b_self", K::ForeignKey, "t_b_fkey", None),
                 index("t_a_idx", &["a"], false),
             ],
             ..table()
         };
+        assert_eq!(t.object.schema.as_deref(), Some("s"));
         for d in ALL {
             for (name, why) in [
                 (
-                    "t_b_key",
-                    "index \"t_b_key\" belongs to the UNIQUE constraint \"t_b_key\" of the table",
-                ),
-                (
-                    "t_b_excl",
-                    "index \"t_b_excl\" belongs to the EXCLUDE constraint \"t_b_excl\" of the \
-                     table",
+                    "t_b_pk",
+                    "index \"t_b_pk\" belongs to the PRIMARY KEY constraint \"t_b_pk\" of the table",
                 ),
                 (
                     "t_b_uidx",
                     "index \"t_b_uidx\" is needed by the foreign key \"child_b_fkey\" of table \
-                     \"child\"",
+                     \"other\".\"child\"",
+                ),
+                (
+                    "t_b_here",
+                    "index \"t_b_here\" is needed by the foreign key \"line_b_fkey\" of table \
+                     \"line\"",
                 ),
                 (
                     "t1_b_idx",
@@ -1403,17 +1427,12 @@ mod tests {
                     &format!("change 1: {why}"),
                 );
             }
-            ok(d, &t, &[drop_index("t_a_idx")]);
+            ok(
+                d,
+                &t,
+                &[drop_index("t_a_idx"), drop_index("t_b_key"), drop_index("t_b_excl")],
+            );
         }
-        let mut pk = t.clone();
-        pk.indexes[0].owner.as_mut().unwrap().kind = K::PrimaryKey;
-        refused(
-            Postgres,
-            &pk,
-            &[drop_index("t_b_key")],
-            "change 0: index \"t_b_key\" belongs to the PRIMARY KEY constraint \"t_b_key\" of \
-             the table",
-        );
     }
 
     #[test]
