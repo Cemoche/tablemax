@@ -34,6 +34,12 @@ const C = strings.diagram.canvas;
 const DRAG_SLOP = 3;
 /** The view is reported (`onViewport`) this long after the last wheel event. */
 const SETTLE_MS = 150;
+/** How long an animated centring takes (Task 11). */
+export const CENTER_MS = 200;
+
+function prefersReducedMotion(): boolean {
+  return typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+}
 
 /** What the tab's toolbar (and Tasks 11–12) ask of the canvas. */
 export interface DiagramCanvasHandle {
@@ -43,8 +49,11 @@ export interface DiagramCanvasHandle {
   zoomBy(factor: number): void;
   /** Sets the zoom (1 = 100 %) around the middle of the view. */
   zoomTo(zoom: number): void;
-  /** Puts a table in the middle of the view. */
-  centerOn(id: string): void;
+  /**
+   * Puts a table in the middle of the view: at once, or with `animate` over about
+   * `CENTER_MS` (a jump under `prefers-reduced-motion: reduce`).
+   */
+  centerOn(id: string, opts?: { animate?: boolean }): void;
 }
 
 export interface DiagramCanvasProps {
@@ -98,6 +107,8 @@ interface Live {
   settleTimer: ReturnType<typeof setTimeout> | null;
   /** The last scale of a WebKit pinch (`gesturechange`). */
   pinch: number;
+  /** The frame of an animated centring in progress. */
+  centring: number | null;
 }
 
 /**
@@ -137,6 +148,7 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
     visible: null,
     settleTimer: null,
     pinch: 1,
+    centring: null,
   }).current;
 
   // ---- What is shown ----
@@ -253,7 +265,16 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
     surfaceRef.current?.invalidate();
   };
 
+  /** Stops an animated centring where it is (a press, the wheel, another centring, unmount). */
+  const stopCentring = () => {
+    if (live.centring === null) return;
+    cancelAnimationFrame(live.centring);
+    live.centring = null;
+    report();
+  };
+
   const onPointerDown = (e: PointerEvent<HTMLDivElement>) => {
+    stopCentring();
     if (live.gesture) return;
     const at = point(e);
     const pan = e.button === 1 || (e.button === 0 && live.space);
@@ -391,6 +412,7 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
     surface.describe(cb.current.label);
 
     const onWheel = (e: WheelEvent) => {
+      stopCentring();
       e.preventDefault();
       const s = size();
       const at = point(e);
@@ -445,6 +467,7 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
       // Leaving (a tab switch): the view the wheel was settling on is kept.
       report();
       live.gesture = null;
+      stopCentring();
       surface.dispose();
       surfaceRef.current = null;
     };
@@ -477,9 +500,34 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
       fit: () => setViewport(fitBounds(shownScene().bounds, size()), "now"),
       zoomBy: (factor) => setViewport(zoomAt(current(), middle(), factor), "now"),
       zoomTo: (zoom) => setViewport(zoomViewTo(current(), middle(), zoom), "now"),
-      centerOn: (id) => {
+      centerOn: (id, opts) => {
         const node = shownScene().byId.get(id);
-        if (node) setViewport(centerView(current(), node.rect, size()), "now");
+        if (!node) return;
+        stopCentring();
+        const from = current();
+        const to = centerView(from, node.rect, size());
+        if (!opts?.animate || live.viewport === null || prefersReducedMotion()) {
+          setViewport(to, "now");
+          return;
+        }
+        // Eased over CENTER_MS, one view per frame; reported once, at the end.
+        let start: number | null = null;
+        const step = (t: number) => {
+          start ??= t;
+          const k = Math.min(1, (t - start) / CENTER_MS);
+          if (k >= 1) {
+            live.centring = null;
+            setViewport(to, "now");
+            return;
+          }
+          const e = 1 - (1 - k) ** 3;
+          setViewport(
+            { x: from.x + (to.x - from.x) * e, y: from.y + (to.y - from.y) * e, zoom: from.zoom + (to.zoom - from.zoom) * e },
+            "gesture",
+          );
+          live.centring = requestAnimationFrame(step);
+        };
+        live.centring = requestAnimationFrame(step);
       },
     }),
     // The handle reads `live`: one per mount.

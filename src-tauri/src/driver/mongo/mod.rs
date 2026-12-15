@@ -113,19 +113,38 @@ fn is_too_old(message: &str) -> bool {
     message.contains("driver requires at least")
 }
 
+/// The message of a reply refused for its nesting (#619): the `bson` crate (our copy,
+/// `vendor/bson`) decodes at most `MAX_NESTING` levels, in the driver's own reads (handshake,
+/// heartbeats, `$clusterTime`, errors) as in ours.
+pub(crate) fn too_deep_message() -> String {
+    format!(
+        "the server's reply is nested too deeply (more than {} levels)",
+        mongodb::bson::nesting::MAX_NESTING
+    )
+}
+
 /// A driver error as an `AppError`. `connected`: the session was open, so a network
 /// failure means the connection was lost (the manager then rebuilds it).
 fn map_error(e: &mongodb::error::Error, connected: bool) -> AppError {
     use mongodb::error::ErrorKind as K;
-    let message = describe(e);
-    if is_too_old(&message) {
-        return too_old(None);
-    }
     let network = if connected {
         ErrorKind::ConnectionLost
     } else {
         ErrorKind::Connection
     };
+    // Anywhere in the error: a handshake refused for it comes back as a server selection
+    // failure, with the cause inside the topology's description.
+    if e.to_string().contains(mongodb::bson::nesting::NESTING_ERROR) {
+        let kind = match e.kind.as_ref() {
+            K::ServerSelection { .. } => network,
+            _ => ErrorKind::Query,
+        };
+        return AppError::new(kind, too_deep_message());
+    }
+    let message = describe(e);
+    if is_too_old(&message) {
+        return too_old(None);
+    }
     let kind = match e.kind.as_ref() {
         K::Authentication { .. } => ErrorKind::Auth,
         K::Command(c) if c.code == AUTHENTICATION_FAILED => ErrorKind::Auth,
@@ -511,6 +530,201 @@ mod tests {
             unauthorized_message("Unauthorized"),
             "not authorized to run this command (Unauthorized)"
         );
+    }
+
+    /// `{a: {a: … {}}}` (or arrays, `kind` 0x04), `levels` containers deep, built as bytes.
+    fn nested(levels: usize, kind: u8) -> mongodb::bson::RawDocumentBuf {
+        let level = match kind {
+            0x04 => Level::Array,
+            _ => Level::Doc,
+        };
+        chain(levels, &[level])
+    }
+
+    /// One level of a [`chain`]: what holds the next one.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Level {
+        Doc,
+        Array,
+        /// Code with scope, whose scope holds the next level: two levels for `MAX_NESTING`.
+        Code,
+    }
+
+    /// Levels of `MAX_NESTING` a [`chain`] of `levels` takes.
+    fn weight(levels: usize, pattern: &[Level]) -> usize {
+        (0..levels)
+            .map(|i| match i {
+                0 => 1,
+                _ if pattern[(i - 1) % pattern.len()] == Level::Code => 2,
+                _ => 1,
+            })
+            .sum()
+    }
+
+    /// A document `levels` levels deep, the levels below the outermost one of the kinds of
+    /// `pattern` in turn, built as bytes in linear time (no recursion: a million levels).
+    fn chain(levels: usize, pattern: &[Level]) -> mongodb::bson::RawDocumentBuf {
+        let kind = |i: usize| if i == 0 { Level::Doc } else { pattern[(i - 1) % pattern.len()] };
+        // Size of each level's value, the innermost first: a container is 5 bytes and its
+        // one element (type, one-byte key, NUL); code with scope adds its length and "x".
+        let mut size = vec![0_usize; levels];
+        for i in (0..levels).rev() {
+            let child = if i + 1 < levels { 3 + size[i + 1] } else { 0 };
+            size[i] = if kind(i) == Level::Code { 10 + 5 + child } else { 5 + child };
+        }
+        let mut bytes = Vec::with_capacity(size[0]);
+        for i in 0..levels {
+            let child = if i + 1 < levels { 3 + size[i + 1] } else { 0 };
+            if kind(i) == Level::Code {
+                bytes.extend_from_slice(&(size[i] as i32).to_le_bytes());
+                bytes.extend_from_slice(&2_i32.to_le_bytes());
+                bytes.extend_from_slice(b"x\0");
+            }
+            bytes.extend_from_slice(&((5 + child) as i32).to_le_bytes());
+            if i + 1 < levels {
+                let ty = match kind(i + 1) {
+                    Level::Doc => 0x03,
+                    Level::Array => 0x04,
+                    Level::Code => 0x0F,
+                };
+                let key = if kind(i) == Level::Array { b'0' } else { b'a' };
+                bytes.extend_from_slice(&[ty, key, 0]);
+            }
+        }
+        bytes.extend(std::iter::repeat_n(0_u8, levels));
+        mongodb::bson::RawDocumentBuf::from_bytes(bytes).unwrap()
+    }
+
+    #[test]
+    fn chains_are_valid_bson() {
+        use mongodb::bson::Bson;
+        let doc = Document::try_from(chain(4, &[Level::Array, Level::Code, Level::Doc]).as_ref());
+        let Ok(doc) = doc else { panic!("{doc:?}") };
+        let Some(Bson::Array(a)) = doc.get("a") else { panic!("{doc:?}") };
+        let Some(Bson::JavaScriptCodeWithScope(c)) = a.first() else { panic!("{doc:?}") };
+        assert_eq!(c.code, "x");
+        assert_eq!(c.scope.get_document("a").map(Document::len), Ok(0), "{doc:?}");
+        assert_eq!(weight(4, &[Level::Array, Level::Code, Level::Doc]), 5);
+    }
+
+    /// Every way the `bson` crate decodes (ours, and the driver's for each reply, fields it
+    /// ignores included, failed commands it reads again from a decoded value) stops at
+    /// `MAX_NESTING` levels with an error (#619): our copy of the crate is the one built
+    /// (`[patch.crates-io]`). On the 2 MiB stack of a test thread.
+    #[test]
+    fn bson_decoding_is_bounded_on_every_path() {
+        use mongodb::bson::nesting::{MAX_NESTING, NESTING_ERROR};
+        use mongodb::bson::{Bson, RawBsonRef, RawDocument};
+
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct Reply {
+            ok: f64,
+        }
+        /// The shape the driver reads a failed command into (`CommandResponse<CommandErrorBody>`,
+        /// `sasl.rs`): flattened fields, so serde buffers every other field, nested ones too.
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct ErrorReply {
+            ok: Bson,
+            #[serde(rename = "$clusterTime")]
+            cluster_time: Option<Document>,
+            #[serde(flatten)]
+            body: ErrorBody,
+        }
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct ErrorBody {
+            #[serde(rename = "errorLabels")]
+            error_labels: Option<Vec<String>>,
+            #[serde(flatten)]
+            command_error: mongodb::error::CommandError,
+        }
+        /// `r` with the fields of a failed command, decoded, then read again through the
+        /// serde deserializer of decoded values (`from_bson` / `from_document`). That one
+        /// counts no depth: its input, a decoded value, is bounded already.
+        fn error_reply(r: &RawDocument) -> Result<Document, String> {
+            let mut failed = r.to_owned();
+            failed.append("ok", 0.0);
+            failed.append("errmsg", "Authentication failed.");
+            failed.append("code", 18);
+            Document::try_from(failed.as_ref()).map_err(|e| e.to_string())
+        }
+        type Decode = fn(&RawDocument) -> Result<(), String>;
+        let paths: [(&str, Decode); 8] = [
+            ("from_bson::<ErrorReply>", |r| {
+                let doc = error_reply(r)?;
+                let reply = mongodb::bson::from_bson::<ErrorReply>(Bson::Document(doc));
+                assert_eq!(reply.map_err(|e| e.to_string())?.body.command_error.code, 18);
+                Ok(())
+            }),
+            ("from_document::<ErrorReply>", |r| {
+                let reply = mongodb::bson::from_document::<ErrorReply>(error_reply(r)?);
+                assert_eq!(reply.map_err(|e| e.to_string())?.body.command_error.code, 18);
+                Ok(())
+            }),
+            ("Document::try_from", |r| {
+                Document::try_from(r).map(drop).map_err(|e| e.to_string())
+            }),
+            ("Bson::try_from", |r| {
+                Bson::try_from(RawBsonRef::Document(r)).map(drop).map_err(|e| e.to_string())
+            }),
+            ("from_slice::<Document>", |r| {
+                mongodb::bson::from_slice::<Document>(r.as_bytes())
+                    .map(drop)
+                    .map_err(|e| e.to_string())
+            }),
+            ("from_slice::<Bson>", |r| {
+                mongodb::bson::from_slice::<Bson>(r.as_bytes())
+                    .map(drop)
+                    .map_err(|e| e.to_string())
+            }),
+            ("Document::from_reader", |r| {
+                Document::from_reader(r.as_bytes()).map(drop).map_err(|e| e.to_string())
+            }),
+            // An ignored field is skipped through serde, which recurses as well.
+            ("from_slice::<Reply>", |r| {
+                let mut with_ok = r.to_owned();
+                with_ok.append("ok", 1.0);
+                mongodb::bson::from_slice::<Reply>(with_ok.as_bytes())
+                    .map(drop)
+                    .map_err(|e| e.to_string())
+            }),
+        ];
+        // Documents, arrays, code with scope (its scope recurses through `$code`'s own
+        // serde path), and the three mixed: each refused at a million levels and past the
+        // limit, read up to it.
+        use Level::{Array, Code, Doc};
+        let patterns: [&[Level]; 5] =
+            [&[Doc], &[Array], &[Code], &[Doc, Array, Code], &[Code, Array, Code, Doc]];
+        for pattern in patterns {
+            let limit = (1..).take_while(|&n| weight(n, pattern) <= MAX_NESTING).last().unwrap();
+            assert!(limit >= MAX_NESTING / 2, "{limit}");
+            for (name, decode) in paths {
+                let at = |levels| (name, levels, pattern.len(), weight(levels, pattern));
+                let deep = decode(&chain(1_000_000, pattern)).unwrap_err();
+                assert!(deep.contains(NESTING_ERROR), "{:?}: {deep}", at(1_000_000));
+                let over = decode(&chain(limit + 1, pattern)).unwrap_err();
+                assert!(over.contains(NESTING_ERROR), "{:?}: {over}", at(limit + 1));
+                decode(&chain(limit, pattern)).unwrap_or_else(|e| panic!("{:?}: {e}", at(limit)));
+            }
+        }
+        let arrays = nested(1_000_000, 0x04);
+        let Some(Ok((_, RawBsonRef::Array(inner)))) = arrays.iter().next() else {
+            panic!("an array");
+        };
+        assert!(Vec::<Bson>::try_from(inner).unwrap_err().to_string().contains(NESTING_ERROR));
+    }
+
+    #[test]
+    fn deep_replies_have_their_own_message() {
+        let e = mongodb::error::Error::from(
+            Document::try_from(nested(1_000, 0x03).as_ref()).unwrap_err(),
+        );
+        let out = map_error(&e, true);
+        assert_eq!(out.kind, ErrorKind::Query);
+        assert_eq!(out.message, too_deep_message());
+        assert!(out.message.contains("nested too deeply"), "{}", out.message);
     }
 
     #[tokio::test]

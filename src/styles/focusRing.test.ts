@@ -80,6 +80,11 @@ const ALLOWED: { file: string; has: string; reason: string }[] = [
     reason: "the search input: its field draws the ring (focus-within)",
   },
   {
+    file: "src/features/diagram/FindField.tsx",
+    has: "min-w-0 flex-1 bg-transparent",
+    reason: "the diagram's find input: its field draws the ring (focus-within)",
+  },
+  {
     file: "src/features/palette/CommandPalette.tsx",
     has: "border-b border-border bg-surface px-3 py-2",
     reason: "the palette's only input, focused on open; the caret shows the focus",
@@ -361,6 +366,11 @@ const UNRINGED_ALLOWED: { file: string; has: string; reason: string }[] = [
     file: "src/features/sidebar/SidebarSearch.tsx",
     has: '<input ref={input} type="search"',
     reason: "the search input: its field draws the ring (focus-within)",
+  },
+  {
+    file: "src/features/diagram/FindField.tsx",
+    has: '<input ref={input} type="search"',
+    reason: "the diagram's find input: its field draws the ring (focus-within)",
   },
   {
     file: "src/features/grid/CellEditorOverlay.tsx",
