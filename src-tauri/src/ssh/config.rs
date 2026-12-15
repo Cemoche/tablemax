@@ -84,6 +84,10 @@ pub struct SshConfigFile {
     blocks: Vec<Block>,
     /// Every pattern of every `Host` line, in file order.
     host_patterns: Vec<String>,
+    /// The first `Match` line with a `final` criterion, wherever it sits: ssh then reads
+    /// the whole configuration a second time with the final host name, which this reader
+    /// does not model, so every alias is refused.
+    final_match: Option<Origin>,
     home: PathBuf,
     /// The first file that could not be read ("<file>: <reason>"): `resolve` fails with it
     /// rather than resolve a host without part of the config.
@@ -236,6 +240,7 @@ struct Expansion<'a> {
     problem: Option<String>,
     blocks: Vec<Block>,
     host_patterns: Vec<String>,
+    final_match: Option<Origin>,
 }
 
 impl Expansion<'_> {
@@ -266,6 +271,9 @@ impl Expansion<'_> {
                     self.start(current.clone());
                 }
                 "match" => {
+                    if has_final(&args) && self.final_match.is_none() {
+                        self.final_match = Some(origin.clone());
+                    }
                     current = with(Cond::Match(origin, args.into()));
                     self.start(current.clone());
                 }
@@ -367,11 +375,13 @@ impl SshConfigFile {
             problem: None,
             blocks: Vec::new(),
             host_patterns: Vec::new(),
+            final_match: None,
         };
         expansion.directives(text, &label.into(), 0, &[]);
         Self {
             blocks: expansion.blocks,
             host_patterns: expansion.host_patterns,
+            final_match: expansion.final_match,
             home: home.to_path_buf(),
             problem: expansion.problem,
         }
@@ -448,6 +458,15 @@ impl SshConfigFile {
     pub fn resolve_with(&self, alias: &str, port_override: Option<u16>, user_override: Option<&str>) -> AppResult<ResolvedHost> {
         if let Some(problem) = &self.problem {
             return Err(AppError::new(ErrorKind::Io, format!("cannot read the ssh config: {problem}")));
+        }
+        if let Some(origin) = &self.final_match {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                format!(
+                    "{} line {}: `Match final` makes ssh read the configuration twice; this is not supported",
+                    origin.label, origin.line
+                ),
+            ));
         }
         let (mut host_name, mut port, mut user) = (None, None, None);
         let mut identities: Vec<(&String, &Origin)> = Vec::new();
@@ -599,6 +618,24 @@ enum Verdict<'a> {
 /// `no` (or `false`) for a yes/no/always option.
 fn is_no(value: &str) -> bool {
     value.eq_ignore_ascii_case("no") || value.eq_ignore_ascii_case("false")
+}
+
+/// Whether a `Match` line has a `final` criterion (negated too). Criteria are walked with
+/// their arguments; on a criterion it does not know, any word `final` counts (a false
+/// refusal rather than a missed second pass).
+fn has_final(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let criterion = args[i].to_ascii_lowercase();
+        match criterion.trim_start_matches('!') {
+            "final" => return true,
+            "all" | "canonical" => i += 1,
+            "host" | "originalhost" | "exec" | "user" | "localuser" | "localnetwork" | "tagged" | "command" | "sessiontype"
+            | "version" => i += 2,
+            _ => return args[i..].iter().any(|a| a.trim_start_matches('!').eq_ignore_ascii_case("final")),
+        }
+    }
+    false
 }
 
 /// A comma-separated `Match host` pattern list against `target`, case-insensitive
@@ -1205,6 +1242,39 @@ mod tests {
         }
         let c = SshConfigFile::parse("Match host b user x\n  Port 9\nMatch user x host a\n  User ux\n", home());
         assert_eq!(c.resolve("a").unwrap().skipped_match, vec![SkippedMatch { file: "ssh config".into(), line: 3 }]);
+    }
+
+    /// A `final` criterion anywhere makes ssh read the whole config a second time with the
+    /// final HostName (`ssh -G`: each of the four configs below gives `proxyjump bast` for
+    /// `a`, the base alone none): every alias is refused. `canonical` and `exec` do not
+    /// trigger that pass.
+    #[test]
+    fn a_final_match_anywhere_is_refused() {
+        let base = "Match host real.example\n  ProxyJump bast\nHost a\n  HostName real.example\n";
+        assert!(SshConfigFile::parse(base, home()).resolve("a").is_ok());
+        let message = |line: usize| format!("ssh config line {line}: `Match final` makes ssh read the configuration twice; this is not supported");
+        let table = [
+            (format!("{base}Match final\n  User x\n"), 5),
+            ("Host real.example\n  ProxyJump bast\nHost a\n  HostName real.example\nMatch final\n  User x\n".to_owned(), 5),
+            (format!("{base}Match final host zzz\n  User x\n"), 5),
+            (format!("{base}Match !FINAL\n  User x\n"), 5),
+        ];
+        for (config, line) in table {
+            let c = SshConfigFile::parse(&config, home());
+            for alias in ["a", "other"] {
+                let e = c.resolve(alias).unwrap_err();
+                assert_eq!((e.kind, e.message), (ErrorKind::Invalid, message(line)), "{config:?}");
+            }
+        }
+        // Inside a file included under a block that does not apply.
+        let dir = home_with_config(format!("{base}Host zz\n  Include inc\n").as_bytes());
+        std::fs::write(dir.path().join(".ssh").join("inc"), "Match final\n  User x\n").unwrap();
+        let e = load_home(dir.path()).resolve("a").unwrap_err();
+        assert_eq!(e.message, "~/.ssh/inc line 1: `Match final` makes ssh read the configuration twice; this is not supported");
+        // Not a second pass: `canonical`, `exec`, and `final` as a host pattern.
+        for extra in ["Match canonical\n  User x\n", "Match exec \"true\"\n  User x\n", "Match host final\n  User x\n"] {
+            assert!(SshConfigFile::parse(&format!("{base}{extra}"), home()).resolve("a").is_ok(), "{extra:?}");
+        }
     }
 
     /// A `Match` that cannot be decided and could apply is refused when it would set the
