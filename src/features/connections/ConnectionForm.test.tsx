@@ -482,6 +482,22 @@ test("Test prompts for a missing passphrase and retries with it", async () => {
   expect(vi.mocked(ipc.connectionTest).mock.calls[1].slice(1)).toEqual([null, "pp", null]);
 });
 
+test("Test shows an unreadable SSH key format as it is, with no passphrase prompt (#583)", async () => {
+  const user = userEvent.setup();
+  const message =
+    'unsupported SSH key /home/demo/.ssh/id_ecdsa: an encrypted legacy PEM ECDSA key; convert it to the OpenSSH format with ssh-keygen -p -f "/home/demo/.ssh/id_ecdsa"';
+  const withKey: ConnectionConfig = {
+    ...saved,
+    ssh: { host: "bastion", port: 22, user: "tunnel", auth: "key", keyFile: "/home/demo/.ssh/id_ecdsa", secretMode: "keyring" },
+  };
+  vi.mocked(ipc.connectionTest).mockRejectedValueOnce({ kind: "invalid", message });
+  render(<ConnectionForm connection={withKey} onConnect={vi.fn()} />);
+  await user.click(screen.getByRole("button", { name: "Test" }));
+  expect(await screen.findByText(message)).toBeInTheDocument();
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(ipc.connectionTest).toHaveBeenCalledTimes(1);
+});
+
 test("Test shows the changed host key explanation", async () => {
   const user = userEvent.setup();
   vi.mocked(ipc.connectionTest).mockRejectedValueOnce({ kind: "hostKeyChanged", message: FP });

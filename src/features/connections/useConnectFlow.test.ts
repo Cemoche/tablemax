@@ -15,6 +15,12 @@ import {
 
 const none: FlowSecrets = { password: null, sshSecret: null, acceptFingerprint: null };
 const FP = "SHA256:abcDEF0123456789abcDEF0123456789abcDEF01234";
+/** The backend's refusal of an encrypted legacy PEM ECDSA key (`ssh/tunnel.rs` `load_key`, #583). */
+const UNSUPPORTED_KEY: AppError = {
+  kind: "invalid",
+  message:
+    'unsupported SSH key /home/demo/.ssh/id_ecdsa: an encrypted legacy PEM ECDSA key; convert it to the OpenSSH format with ssh-keygen -p -f "/home/demo/.ssh/id_ecdsa"',
+};
 
 test("a required passphrase prompts, then retries with it and keeps the password", async () => {
   const run = vi
@@ -33,6 +39,25 @@ test("a required passphrase prompts, then retries with it and keeps the password
   });
   expect(run).toHaveBeenNthCalledWith(1, { ...none, password: "db-pw" }, "ctx");
   expect(run).toHaveBeenNthCalledWith(2, { ...none, password: "db-pw", sshSecret: "secret phrase" }, "ctx");
+  expect(result.current.prompt).toBeNull();
+});
+
+test("a key format that cannot be read ends the flow with its error after a passphrase was asked (#583)", async () => {
+  const run = vi
+    .fn()
+    .mockRejectedValueOnce({ kind: "auth", message: "ssh passphrase required" })
+    .mockRejectedValueOnce(UNSUPPORTED_KEY);
+  const { result } = renderHook(() => useConnectFlow(run));
+  let outcome: Promise<unknown> = Promise.resolve();
+  act(() => {
+    outcome = result.current.start(none, "ctx", { sshAuth: "key" });
+  });
+  await waitFor(() => expect(result.current.prompt?.kind).toBe("sshPassphrase"));
+  act(() => result.current.submit("pp"));
+  await act(async () => {
+    await expect(outcome).rejects.toEqual(UNSUPPORTED_KEY);
+  });
+  expect(run).toHaveBeenCalledTimes(2);
   expect(result.current.prompt).toBeNull();
 });
 
@@ -293,6 +318,7 @@ describe("promptFor: the secrets rule, one table for Test, Save and Connect", ()
     ["the SSH agent is not there: not a DB login", { kind: "auth", message: "ssh agent not available" }, none, T, null],
     ["an unknown host key", { kind: "hostKeyUnknown", message: FP, host: "b:22" }, none, T, { kind: "hostKey", fingerprint: FP, host: "b:22" }],
     ["a connection error", { kind: "connection", message: "refused" }, none, T, null],
+    ["an SSH key format that cannot be read (#583): never a passphrase prompt", UNSUPPORTED_KEY, { ...none, sshSecret: "pp" }, { ...T, sshAuth: "key", sshSecretStored: true }, null],
   ];
   test.each(rows)("%s", (_name, err, secrets, target, prompt) => {
     expect(promptFor(err, secrets, target)).toEqual(prompt);
