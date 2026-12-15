@@ -25,6 +25,7 @@ import { type KeymapActionId, effectiveShortcuts } from "../../lib/keymap";
 import { isModKey } from "../../lib/platform";
 import { matchCombination, typesCharacter } from "../../lib/shortcuts";
 import { strings } from "../../lib/strings";
+import { onModalOpen } from "../../lib/useModalFocus";
 import type { CellValue, ResultSet, SortDir } from "../../lib/types";
 import { useGridViews } from "../../stores/gridViews";
 import { useSettings } from "../../stores/settings";
@@ -318,6 +319,8 @@ export function DataGrid({
   const activated = useRef<Item | null>(null);
   /** Cancels the open cell editor (set while one is open). */
   const closeEditor = useRef<(() => void) | null>(null);
+  /** Commits what the open cell editor holds, as Glide's press outside the editor does (#743). */
+  const commitEditor = useRef<(() => void) | null>(null);
   /** The record and (data) column the open editor edits (captured when it opened). */
   const editorTarget = useRef<{ id: string | null; col: number } | null>(null);
   /** Controlled: reports the selected row and follows the selected record (table grids). */
@@ -354,6 +357,25 @@ export function DataGrid({
     shown.current = { data, signature };
     closeEditor.current?.();
   }, [data, signature]);
+
+  // A dialog opening (Open anything, Settings…) closes an open cell editor the way a press
+  // outside it does (Glide's own path: the typed text is committed into the pending changes,
+  // never lost). Glide draws the editor in a portal above every layer, so it would stay over
+  // the dialog. Glide refocuses the grid when it closes: the focus the dialog already holds
+  // is put back once it is done.
+  useEffect(
+    () =>
+      onModalOpen(() => {
+        const commit = commitEditor.current;
+        if (!commit) return;
+        const held = document.activeElement;
+        commit();
+        setTimeout(() => {
+          if (held instanceof HTMLElement && held.isConnected && held.closest('[aria-modal="true"]')) held.focus();
+        }, 0);
+      }),
+    [],
+  );
 
   // Widths from the loaded page (not its pending edits: the columns do not jump while typing),
   // measured again once the data font changed or loaded.
@@ -563,6 +585,8 @@ export function DataGrid({
         const value = p.value as TextCell;
         const finish = useRef(p.onFinishedEditing);
         finish.current = p.onFinishedEditing;
+        /** The value as last typed (null until the first keystroke). */
+        const typed = useRef<GridCell | null>(null);
         // A typed character replaces the value: nothing to load then.
         const load =
           p.initialValue === undefined && at && ed.model.cell(at[1], col).truncated
@@ -572,14 +596,19 @@ export function DataGrid({
           <CellEditorOverlay
             value={value.data}
             load={load}
-            onChange={(text) => p.onChange({ ...value, data: text })}
+            onChange={(text) => {
+              typed.current = { ...value, data: text };
+              p.onChange({ ...value, data: text });
+            }}
             onMount={() => {
               const target = at ? { id: ed.rowIdAt(at[1]), col } : null;
               editorTarget.current = target;
               closeEditor.current = () => finish.current(undefined);
+              commitEditor.current = () => finish.current(typed.current ?? undefined);
               editingRef.current?.onEditorOpen(true);
               return () => {
                 closeEditor.current = null;
+                commitEditor.current = null;
                 editingRef.current?.onEditorOpen(false);
                 // After Glide reported the edit (if any) for this editor.
                 setTimeout(() => {

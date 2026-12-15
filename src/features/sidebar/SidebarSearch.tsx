@@ -2,6 +2,7 @@ import { Check, Search, SlidersHorizontal } from "lucide-react";
 import { type KeyboardEvent, useEffect, useRef, useState } from "react";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
+import { useDismissOnModalOpen } from "../../lib/transientOverlay";
 import { useShallow } from "zustand/react/shallow";
 import { type MatchMode, useSidebar } from "../../stores/sidebar";
 import { menuItems, moveMenuFocus } from "../../lib/menuFocus";
@@ -89,6 +90,7 @@ function SearchOptions() {
     setOpen(false);
     if (refocus) button.current?.focus();
   };
+  useDismissOnModalOpen(menu, () => setOpen(false), { active: open, returnTo: () => button.current });
   const choose = (fn: () => void) => () => {
     fn();
     close(true);

@@ -117,6 +117,14 @@ export function onModalOpen(listener: () => void): () => void {
 }
 
 /**
+ * Tells the listeners of `onModalOpen` that a dialog (or an overlay that takes the keys, such
+ * as the tab switcher's list) has just opened. `useFocusTrap` does it for every modal.
+ */
+export function notifyModalOpen(): void {
+  for (const listener of [...openListeners]) listener();
+}
+
+/**
  * Keeps Tab and Shift+Tab inside `ref` while `active`: a `document` listener, so it also
  * works when the focus fell to the body (a press on the dialog's background) or stayed on
  * the page behind; from there it enters at the element the dialog focused first. With
@@ -139,7 +147,7 @@ export function useFocusTrap(ref: RefObject<HTMLElement | null>, active = true):
     };
     root?.addEventListener("focusin", onFocusIn);
     traps.push(trap);
-    for (const listener of [...openListeners]) listener();
+    notifyModalOpen();
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Tab" || e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey) return;
       if (traps[traps.length - 1] !== trap || !ref.current) return;
