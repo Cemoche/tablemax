@@ -56,7 +56,8 @@ use crate::driver::dml::{
     build_probe, nothing_sent, render_preview, suggests_schema_change,
 };
 use crate::driver::cancel::StatementCancel;
-use crate::driver::keyvalue::KeyValueSession;
+use crate::driver::keyvalue::{DbKeyspace, KeyInfo, KeyScan, KeyScanPage, KeyValueSession};
+use crate::driver::redis::key as redis_key;
 use crate::driver::graph::SchemaGraph;
 use crate::driver::processes::{
     self, KillAction, KillOutcome, KillOutcomeKind, KillStatement, KillTarget, ProcessList,
@@ -2136,6 +2137,96 @@ impl SessionManager {
             async move { read(kv?).await }
         })
         .await
+    }
+
+    /// The logical databases of a key-value workspace and their key counts.
+    pub async fn keyspace_list(&self, workspace_id: &str) -> AppResult<Vec<DbKeyspace>> {
+        self.on_key_value(workspace_id, |kv| async move { kv.keyspace().await })
+            .await
+    }
+
+    /// One bounded `SCAN` step of `schema` (`db<n>`); see `driver::redis::keys`.
+    pub async fn keys_scan(
+        &self,
+        workspace_id: &str,
+        schema: &str,
+        scan: &KeyScan,
+    ) -> AppResult<KeyScanPage> {
+        let db = redis_key::schema_db(schema)?;
+        self.on_key_value(workspace_id, |kv| async move { kv.scan_keys(db, scan).await })
+            .await
+    }
+
+    /// The header of a key (`object`: schema `db<n>`, name the escaped key).
+    pub async fn key_info(&self, workspace_id: &str, object: &ObjectRef) -> AppResult<KeyInfo> {
+        let (db, key) = key_of(object)?;
+        let key = &key;
+        self.on_key_value(workspace_id, |kv| async move { kv.key_info(db, key).await })
+            .await
+    }
+
+    /// Deletes one key (`UNLINK`), `true` when it existed.
+    ///
+    /// Refused with `Invalid` on a workspace that is not key-value, before anything else.
+    /// Safe mode, before anything is sent: the delete is a write; unless `confirmed`, a
+    /// workspace whose effective mode wants writes confirmed is refused with
+    /// `ConfirmationRequired` `"0"`. Runs once on the browse connection: never replayed
+    /// after a lost connection (its outcome is then unknown, and said so). One history
+    /// entry, `UNLINK <key quoted like redis-cli>`, with the error if any.
+    pub async fn key_delete(
+        &self,
+        workspace_id: &str,
+        object: &ObjectRef,
+        confirmed: bool,
+    ) -> AppResult<bool> {
+        let (kind, conn_id) = {
+            let st = self.state();
+            let ws = st
+                .workspaces
+                .get(workspace_id)
+                .ok_or_else(|| workspace_not_found(workspace_id))?;
+            (ws.config.kind, ws.config.id.clone())
+        };
+        if !driver::capabilities(kind).key_value {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                "deleting a key is not supported by this connection",
+            ));
+        }
+        let (db, key) = key_of(object)?;
+        if !confirmed {
+            let mode = self.workspace_safe_mode(workspace_id).await?;
+            if !safety::needs_confirmation(mode, &[safety::StatementClass::Write]).is_empty() {
+                return Err(AppError::new(ErrorKind::ConfirmationRequired, "0"));
+            }
+        }
+        let browse = self.browse_any(workspace_id).await?;
+        let started = std::time::Instant::now();
+        let result = match browse.key_value() {
+            Ok(kv) => kv.delete_key(db, &key).await,
+            Err(e) => Err(e),
+        };
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let result = result.map_err(|e| {
+            if e.kind != ErrorKind::ConnectionLost {
+                return e;
+            }
+            self.mark_browse_lost(workspace_id, browse.base());
+            AppError::new(
+                ErrorKind::ConnectionLost,
+                "the connection was lost during the delete: the key may or may not be \
+                 deleted; refresh to see",
+            )
+        });
+        self.flush_history(vec![NewHistoryEntry {
+            connection_id: conn_id,
+            sql: format!("UNLINK {}", redis_key::quote_arg(&key)),
+            executed_at: history::now_ms(),
+            elapsed_ms: Some(elapsed_ms),
+            rows: result.as_ref().ok().map(|removed| u64::from(*removed)),
+            error: result.as_ref().err().map(|e| e.message.clone()),
+        }]);
+        result
     }
 
     /// The metadata of a table or view, read once through the browse connection and
@@ -4463,6 +4554,15 @@ impl SessionManager {
         ws.applying = Some(ctl.clone());
         Ok(ctl)
     }
+}
+
+/// The database and exact bytes of a key: `object.schema` is `db<n>`, `object.name` the
+/// escaped key (`driver::redis::key`).
+fn key_of(object: &ObjectRef) -> AppResult<(u32, Vec<u8>)> {
+    let schema = object.schema.as_deref().ok_or_else(|| {
+        AppError::new(ErrorKind::Invalid, "a key needs its database (db0, db1, …)")
+    })?;
+    Ok((redis_key::schema_db(schema)?, redis_key::unescape(&object.name)?))
 }
 
 fn history_entry(
@@ -10742,6 +10842,77 @@ mod tests {
 
     impl DocumentSession for NonSqlStub {}
     impl KeyValueSession for NonSqlStub {}
+
+    #[tokio::test]
+    async fn key_delete_on_sqlite_is_not_supported() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await;
+        let key = ObjectRef {
+            schema: Some("db0".into()),
+            name: "k".into(),
+        };
+        for confirmed in [false, true] {
+            let e = fx
+                .mgr
+                .key_delete(&ws.workspace_id, &key, confirmed)
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
+        }
+        let e = fx.mgr.keyspace_list(&ws.workspace_id).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+    }
+
+    /// The delete of a key goes through safe mode before anything reaches the session:
+    /// on a prod connection, `ConfirmationRequired` "0" unless confirmed; names that are
+    /// not a database or an escaped key are `Invalid` first.
+    #[tokio::test]
+    async fn key_delete_follows_safe_mode() {
+        let fx = fixture();
+        let mut prod = redis_cfg();
+        prod.env_tag = EnvTag::Prod;
+        let mut local = redis_cfg();
+        local.env_tag = EnvTag::Local;
+        for (ws, config) in [("prod", prod), ("local", local)] {
+            fx.mgr.state().workspaces.insert(
+                ws.into(),
+                Workspace {
+                    config,
+                    browse: AnySession::KeyValue(Arc::new(NonSqlStub)),
+                    ..counted_stub(Arc::default(), false)
+                },
+            );
+        }
+        let key = |schema: Option<&str>, name: &str| ObjectRef {
+            schema: schema.map(String::from),
+            name: name.into(),
+        };
+        let k = key(Some("db2"), "a\\x00b");
+        let e = fx.mgr.key_delete("prod", &k, false).await.unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::ConfirmationRequired, "0"));
+        // Confirmed (prod) or unprotected (local): it reaches the session, whose stub
+        // keeps the trait's default refusal.
+        for (ws, confirmed) in [("prod", true), ("local", false)] {
+            let e = fx.mgr.key_delete(ws, &k, confirmed).await.unwrap_err();
+            assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, "not available yet"));
+        }
+        for bad in [key(None, "k"), key(Some("x"), "k"), key(Some("db1"), "bad\\q")] {
+            let e = fx.mgr.key_delete("prod", &bad, true).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{bad:?}");
+            let e = fx.mgr.key_info("prod", &bad).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{bad:?}");
+        }
+        let scan = KeyScan {
+            cursor: "0".into(),
+            search: String::new(),
+            kind: None,
+        };
+        let e = fx.mgr.keys_scan("prod", "DB1", &scan).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+        for ws in ["prod", "local"] {
+            fx.mgr.close_workspace(ws).await.unwrap();
+        }
+    }
 
     /// Every manager entry point a command reaches with a `workspace_id` (the commands of
     /// `commands.rs` that take one, plus the transfer jobs' `open_job_session`), on a

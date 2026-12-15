@@ -19,6 +19,7 @@
 
 pub mod command;
 pub mod key;
+pub mod keys;
 pub mod server;
 pub mod stream;
 
@@ -33,7 +34,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use super::catalog::Catalog;
-use super::keyvalue::KeyValueSession;
+use super::keyvalue::{DbKeyspace, KeyInfo, KeyScan, KeyScanPage, KeyValueSession};
 use super::tls::SslMode;
 use super::{AnySession, Canceller, ConnectParams, DbObject, ObjectRef, RowCount, SessionBase};
 use crate::error::{AppError, AppResult, ErrorKind, withhold_if_password};
@@ -80,11 +81,16 @@ impl std::fmt::Debug for Credentials {
     }
 }
 
-/// The database of the connection settings: `""` or none = 0.
+/// The database of the connection settings: `""` or none = 0. The schema form `db<n>`
+/// is the workspace's own database, which a rebuilt connection (a reconnect, a dedicated
+/// session) is pointed at.
 fn database_index(database: Option<&str>) -> AppResult<u32> {
     let db = database.unwrap_or_default();
     if db.is_empty() {
         return Ok(0);
+    }
+    if db.starts_with("db") {
+        return key::schema_db(db);
     }
     match db.bytes().all(|b| b.is_ascii_digit()).then(|| db.parse()) {
         Some(Ok(n)) => Ok(n),
@@ -697,7 +703,24 @@ impl SessionBase for RedisSession {
     }
 }
 
-impl KeyValueSession for RedisSession {}
+#[async_trait]
+impl KeyValueSession for RedisSession {
+    async fn keyspace(&self) -> AppResult<Vec<DbKeyspace>> {
+        self.read_keyspace().await
+    }
+
+    async fn scan_keys(&self, db: u32, scan: &KeyScan) -> AppResult<KeyScanPage> {
+        self.scan_page(db, scan).await
+    }
+
+    async fn key_info(&self, db: u32, key: &[u8]) -> AppResult<KeyInfo> {
+        self.read_key_info(db, key).await
+    }
+
+    async fn delete_key(&self, db: u32, key: &[u8]) -> AppResult<bool> {
+        self.unlink_key(db, key).await
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -732,7 +755,10 @@ mod tests {
         assert_eq!(database_index(None).unwrap(), 0);
         assert_eq!(database_index(Some("")).unwrap(), 0);
         assert_eq!(database_index(Some("15")).unwrap(), 15);
-        for bad in ["x", "-1", "+1", " 1", "4294967296"] {
+        // The workspace's schema, as a reconnect gives it back.
+        assert_eq!(database_index(Some("db3")).unwrap(), 3);
+        assert_eq!(database_index(Some("db0")).unwrap(), 0);
+        for bad in ["x", "-1", "+1", " 1", "4294967296", "db", "db01", "DB3"] {
             assert_eq!(
                 database_index(Some(bad)).unwrap_err().kind,
                 ErrorKind::Invalid,
@@ -1316,6 +1342,133 @@ mod tests {
         for call in calls {
             call.await.unwrap();
         }
+    }
+
+    /// A RESP bulk string of any bytes.
+    fn bulk_bytes(b: &[u8]) -> Vec<u8> {
+        let mut out = format!("${}\r\n", b.len()).into_bytes();
+        out.extend_from_slice(b);
+        out.extend_from_slice(b"\r\n");
+        out
+    }
+
+    /// The browser sends `SCAN` with the pattern and the type as arguments of their own,
+    /// never `KEYS`; binary keys come back escaped; a key gone between `SCAN` and `TYPE`
+    /// is left out; `PTTL -1` is "no expiry".
+    #[tokio::test]
+    async fn scan_sends_scan_only_with_its_arguments() {
+        const BIN: &[u8] = b"\x00\xff:a\\b\n c";
+        let (io, seen) = fake(|c| {
+            Some(match c[0].as_slice() {
+                b"SCAN" => {
+                    let mut r = b"*2\r\n$1\r\n0\r\n*3\r\n".to_vec();
+                    for k in [BIN, b"gone", b"t"] {
+                        r.extend(bulk_bytes(k));
+                    }
+                    r
+                }
+                b"TYPE" if c[1] == b"gone" => b"+none\r\n".to_vec(),
+                b"TYPE" => b"+hash\r\n".to_vec(),
+                b"PTTL" if c[1] == b"t" => b":1500\r\n".to_vec(),
+                b"PTTL" if c[1] == b"gone" => b":-2\r\n".to_vec(),
+                b"PTTL" => b":-1\r\n".to_vec(),
+                _ => return redis7(c),
+            })
+        });
+        let s = RedisSession::start(io, 0, no_creds(), false).await.unwrap();
+        let scan = KeyScan {
+            cursor: "0".into(),
+            search: "user".into(),
+            kind: Some("hash".into()),
+        };
+        let page = s.scan_keys(4, &scan).await.unwrap();
+        assert_eq!(page.cursor, "0");
+        let keys: Vec<(&str, Option<i64>)> =
+            page.keys.iter().map(|k| (k.key.as_str(), k.ttl_ms)).collect();
+        assert_eq!(keys, [("\\x00\\xff:a\\\\b\\x0a c", None), ("t", Some(1500))]);
+        assert_eq!(key::unescape(&page.keys[0].key).unwrap(), BIN);
+        let seen = seen.lock().unwrap();
+        let scan = seen.iter().find(|c| c[0] == b"SCAN").unwrap();
+        let expected: [&[u8]; 8] = [
+            b"SCAN",
+            b"0",
+            b"MATCH",
+            b"*[uU][sS][eE][rR]*",
+            b"COUNT",
+            b"1000",
+            b"TYPE",
+            b"hash",
+        ];
+        assert_eq!(scan, &expected.map(<[u8]>::to_vec));
+        assert!(!seen.iter().any(|c| c[0].eq_ignore_ascii_case(b"KEYS")));
+        assert!(seen.iter().any(|c| c[0] == b"TYPE" && c[1] == BIN));
+    }
+
+    /// The header of a key: what the server refuses is unknown (`None`), never 0, and does
+    /// not fail the rest; a missing key is `NotFound`.
+    #[tokio::test]
+    async fn key_info_keeps_what_the_server_gives() {
+        let noperm = b"-NOPERM User app has no permissions to run the 'memory|usage' command\r\n";
+        let (io, seen) = fake(move |c| {
+            Some(match c[0].as_slice() {
+                b"TYPE" if c[1] == b"gone" => b"+none\r\n".to_vec(),
+                b"TYPE" => b"+list\r\n".to_vec(),
+                b"PTTL" => b":-1\r\n".to_vec(),
+                b"OBJECT" => b"-ERR unknown command 'OBJECT'\r\n".to_vec(),
+                b"MEMORY" => noperm.to_vec(),
+                b"LLEN" => b":0\r\n".to_vec(),
+                _ => return redis7(c),
+            })
+        });
+        let s = RedisSession::start(io, 0, no_creds(), false).await.unwrap();
+        let info = s.key_info(2, b"l").await.unwrap();
+        assert_eq!(
+            info,
+            KeyInfo {
+                key: "l".into(),
+                kind: "list".into(),
+                ttl_ms: None,
+                length: Some(0),
+                encoding: None,
+                memory_bytes: None,
+            }
+        );
+        let e = s.key_info(2, b"gone").await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::NotFound);
+        let seen = names(&seen);
+        assert!(seen.contains(&"MEMORY USAGE l SAMPLES 5".to_string()), "{seen:?}");
+    }
+
+    /// `UNLINK`, `DEL` on a server without it; the count says whether a key went.
+    #[tokio::test]
+    async fn delete_unlinks_or_falls_back_to_del() {
+        let (io, seen) = fake(|c| {
+            Some(match c[0].as_slice() {
+                b"UNLINK" => b"-ERR unknown command 'UNLINK', with args beginning with: 'k' \r\n".to_vec(),
+                b"DEL" if c[1] == b"k" => b":1\r\n".to_vec(),
+                b"DEL" => b":0\r\n".to_vec(),
+                _ => return redis7(c),
+            })
+        });
+        let s = RedisSession::start(io, 0, no_creds(), false).await.unwrap();
+        assert!(s.delete_key(1, b"k").await.unwrap());
+        assert!(!s.delete_key(1, b"other").await.unwrap());
+        let seen = names(&seen);
+        assert_eq!(
+            seen[seen.len() - 4..],
+            ["UNLINK k", "DEL k", "UNLINK other", "DEL other"]
+        );
+        let (io, _) = fake(|c| {
+            if c[0] == b"UNLINK" {
+                Some(b"-NOPERM User reader has no permissions to run the 'unlink' command\r\n".to_vec())
+            } else {
+                redis7(c)
+            }
+        });
+        let s = RedisSession::start(io, 0, no_creds(), false).await.unwrap();
+        let e = s.delete_key(0, b"k").await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Query);
+        assert!(e.message.starts_with("NOPERM"), "{}", e.message);
     }
 
     /// Server error texts reach the interface cut, without control nor format

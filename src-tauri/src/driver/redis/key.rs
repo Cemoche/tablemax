@@ -86,6 +86,74 @@ pub fn schema_name(db: u32) -> String {
     format!("db{db}")
 }
 
+/// The `MATCH` pattern of a search as typed (spec R6): `None` for `""` (every key); a
+/// text with `*`, `?` or `[` is a Redis glob, sent as is; any other text means "contains",
+/// whatever the case: `*` around it, each ASCII letter as a class of its two cases
+/// (`user` → `*[uU][sS][eE][rR]*`), `\` and `]` escaped. Always sent as an argument of its
+/// own, never spliced into a command line.
+pub fn match_pattern(search: &str) -> Option<Vec<u8>> {
+    if search.is_empty() {
+        return None;
+    }
+    if search.contains(['*', '?', '[']) {
+        return Some(search.as_bytes().to_vec());
+    }
+    let mut out = Vec::with_capacity(search.len() * 4 + 2);
+    out.push(b'*');
+    for &b in search.as_bytes() {
+        match b {
+            b if b.is_ascii_alphabetic() => {
+                out.extend_from_slice(&[b'[', b.to_ascii_lowercase(), b.to_ascii_uppercase(), b']'])
+            }
+            b'\\' | b']' => out.extend_from_slice(&[b'\\', b]),
+            b => out.push(b),
+        }
+    }
+    out.push(b'*');
+    Some(out)
+}
+
+/// One argument the way `redis-cli` reads it back: bare when it is plain text, else in
+/// double quotes with `\"`, `\\`, `\n`, `\r`, `\t`, `\a`, `\b` and `\xHH`. Lossless: the
+/// console's line parser gives the same bytes back.
+pub fn quote_arg(arg: &[u8]) -> String {
+    let plain = |c: char| !c.is_control() && !c.is_whitespace() && !matches!(c, '"' | '\'' | '\\');
+    if let Ok(text) = std::str::from_utf8(arg)
+        && !text.is_empty()
+        && !text.starts_with('#')
+        && text.chars().all(plain)
+    {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    for chunk in arg.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\u{7}' => out.push_str("\\a"),
+                '\u{8}' => out.push_str("\\b"),
+                c if c.is_control() => {
+                    let mut buf = [0u8; 4];
+                    for b in c.encode_utf8(&mut buf).bytes() {
+                        out.push_str(&format!("\\x{b:02x}"));
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+        for b in chunk.invalid() {
+            out.push_str(&format!("\\x{b:02x}"));
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,5 +240,48 @@ mod tests {
         assert_eq!(schema_name(0), "db0");
         assert_eq!(schema_name(42), "db42");
         assert_eq!(schema_db(&schema_name(u32::MAX)).unwrap(), u32::MAX);
+    }
+
+    fn pattern(search: &str) -> Option<String> {
+        match_pattern(search).map(|p| String::from_utf8(p).unwrap())
+    }
+
+    #[test]
+    fn contains_pattern_is_case_insensitive_and_escaped() {
+        assert_eq!(pattern("user").as_deref(), Some("*[uU][sS][eE][rR]*"));
+        assert_eq!(pattern("a\\b").as_deref(), Some("*[aA]\\\\[bB]*"));
+        assert_eq!(pattern("x]:1").as_deref(), Some("*[xX]\\]:1*"));
+        assert_eq!(pattern("é").as_deref(), Some("*é*"));
+        for glob in ["a*b", "x?", "[ab]", "user:*"] {
+            assert_eq!(pattern(glob).as_deref(), Some(glob), "{glob}");
+        }
+        assert_eq!(pattern(""), None);
+    }
+
+    #[test]
+    fn quote_arg_cases() {
+        assert_eq!(quote_arg(b"abc"), "abc");
+        assert_eq!(quote_arg(b"a b"), "\"a b\"");
+        assert_eq!(quote_arg(b"\""), "\"\\\"\"");
+        assert_eq!(quote_arg(b"\\"), "\"\\\\\"");
+        assert_eq!(quote_arg(b"\x00"), "\"\\x00\"");
+        assert_eq!(quote_arg("é".as_bytes()), "é");
+        assert_eq!(quote_arg(b""), "\"\"");
+        assert_eq!(quote_arg(b"a\nb\xff"), "\"a\\nb\\xff\"");
+        assert_eq!(quote_arg(b"#c"), "\"#c\"");
+    }
+
+    /// The console's parser reads a quoted argument back to the same bytes.
+    #[test]
+    fn quote_arg_round_trips_through_the_console_parser() {
+        let mut rng = rand::rng();
+        for _ in 0..2_000 {
+            let bytes: Vec<u8> = (0..rng.random_range(0..16))
+                .map(|_| rng.random_range(0..=255u8))
+                .collect();
+            let line = format!("UNLINK {}", quote_arg(&bytes));
+            let args = super::super::command::parse_line(&line).unwrap();
+            assert_eq!(args, Some(vec![b"UNLINK".to_vec(), bytes]), "{line:?}");
+        }
     }
 }
