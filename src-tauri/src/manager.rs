@@ -92,7 +92,7 @@ use crate::ssh::tunnel::{self, HostKeyPolicy, SshTunnel};
 use crate::store::{
     self, ConnectionConfig, ConnectionStore, PasswordMode, SshSettings, secret_follows,
 };
-use crate::traffic::{RateWindow, Throughput, Traffic};
+use crate::traffic::{RateWindow, Throughput, Totals, Traffic};
 use crate::transfer::jobs::Transfers;
 use crate::value::{CellValue, MAX_EDIT_BYTES, filtered_count_cap};
 
@@ -2126,6 +2126,17 @@ impl SessionManager {
     /// traffic is not counted (SQLite, MongoDB, a Unix-socket host) or no rate is known
     /// yet: the first call only takes a reference, and so does a call after a long pause.
     pub fn workspace_throughput(&self, workspace_id: &str) -> AppResult<Option<Throughput>> {
+        self.workspace_throughput_at(workspace_id, std::time::Instant::now())
+    }
+
+    /// [`Self::workspace_throughput`] with the clock given by the caller (tests drive the
+    /// window with synthetic instants instead of sleeping).
+    #[doc(hidden)]
+    pub fn workspace_throughput_at(
+        &self,
+        workspace_id: &str,
+        now: std::time::Instant,
+    ) -> AppResult<Option<Throughput>> {
         let mut st = self.state();
         let ws = st
             .workspaces
@@ -2135,7 +2146,18 @@ impl SessionManager {
             return Ok(None);
         }
         let totals = ws.traffic.totals();
-        Ok(ws.rate.sample(std::time::Instant::now(), totals))
+        Ok(ws.rate.sample(now, totals))
+    }
+
+    /// Bytes counted so far for the workspace (tests assert on counts, not on time).
+    #[doc(hidden)]
+    pub fn workspace_traffic_totals(&self, workspace_id: &str) -> AppResult<Totals> {
+        let st = self.state();
+        let ws = st
+            .workspaces
+            .get(workspace_id)
+            .ok_or_else(|| workspace_not_found(workspace_id))?;
+        Ok(ws.traffic.totals())
     }
 
     /// The workspace's switched-to database (`None`: the connection's own).
