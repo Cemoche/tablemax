@@ -395,3 +395,29 @@ async fn manager_answers_when_the_login_panics() {
     server.finish().await;
     assert_contained(&opened.expect_err("nothing to open"));
 }
+
+/// #714: what a server refuses while connecting is told by its number, in the server's own
+/// words (here in French: `lc_messages`), and none of them asks for a password. The global
+/// `max_connections` cannot be lowered safely on the shared test servers (every other test
+/// connects to them), so this fake server stands for 1040 and the others; the real
+/// servers refuse a user over `max_user_connections` in `mysql_driver.rs`.
+#[tokio::test]
+async fn a_server_refusal_while_connecting_is_a_connection_error() {
+    let refusals = [
+        (1040u16, "08004", "Trop de connexions"),
+        (1129, "HY000", "Hôte bloqué à cause d'erreurs de connexion"),
+        (1130, "HY000", "L'hôte n'est pas autorisé à se connecter"),
+        (1203, "42000", "Trop de connexions pour l'utilisateur"),
+        (1226, "42000", "Limite de ressource dépassée"),
+        (1053, "08S01", "Arrêt du serveur en cours"),
+    ];
+    for (code, state, text) in refusals {
+        let (e, _) = refused(vec![Step::Send(err(code, state, text))]).await;
+        assert_eq!(e.kind, ErrorKind::Connection, "{code}: {}", e.message);
+        assert_eq!(e.message, text, "{code}");
+        assert_eq!(e.code, Some(code));
+    }
+    // A wrong password stays an authentication error (the prompt of the password).
+    let (e, _) = refused(vec![Step::Send(err(1045, "28000", "Accès refusé"))]).await;
+    assert_eq!(e.kind, ErrorKind::Auth, "{}", e.message);
+}
