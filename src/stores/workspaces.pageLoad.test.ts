@@ -31,6 +31,7 @@ const info: WorkspaceInfo = {
   dialect: "postgres",
   serverVersion: "16",
   database: null,
+  target: "server-1",
   capabilities: { ...sqlCapabilities("postgres") },
 };
 

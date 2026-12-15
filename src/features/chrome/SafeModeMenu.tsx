@@ -2,6 +2,7 @@ import { Check, Lock, LockOpen, X } from "lucide-react";
 import { type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import { toAppError } from "../../lib/errors";
 import { menuItems, moveMenuFocus } from "../../lib/menuFocus";
+import { useDismissOnModalOpen } from "../../lib/transientOverlay";
 import { confirmAllApplies, defaultSafeMode, safeModeBannerText, safeModeLabel } from "../../lib/safeMode";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
@@ -42,6 +43,7 @@ export function SafeModeMenu({ workspace }: { workspace: Workspace }) {
     setOpen(false);
     if (refocus) button.current?.focus();
   };
+  useDismissOnModalOpen(menu, () => setOpen(false), { active: open, returnTo: () => button.current });
 
   /** The failed save's message is read: it goes, and so does the button's red (#153). */
   const dismissError = () => {

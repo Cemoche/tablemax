@@ -161,5 +161,11 @@ strip = true
 # bson 2.15.0 with a nesting limit when decoding (#619): a MongoDB server could end the app
 # with one deeply nested reply (the crate recursed once per level). What changed and when to
 # drop the copy: `vendor/bson/Cargo.toml` and `vendor/bson/src/nesting.rs`.
+#
+# mongodb 3.9.1 with a bound on the size of a reply it reads and on the memory it sets aside
+# for it (#770): a MongoDB server could make the app hold up to 2 GiB per connection. What
+# changed and when to drop the copy (#777): `vendor/mongodb/Cargo.toml` and
+# `vendor/mongodb/src/tablemax.rs`.
 [patch.crates-io]
 bson = { path = "vendor/bson" }
+mongodb = { path = "vendor/mongodb" }

@@ -59,6 +59,7 @@ const info = (over: Partial<WorkspaceInfo> = {}): WorkspaceInfo => ({
   dialect: "postgres",
   serverVersion: "16",
   database: null,
+  target: "server-1",
   capabilities: { ...PG_CAPS, databaseSwitch: (over.dialect ?? "postgres") === "postgres" },
   ...over,
 });
@@ -340,8 +341,9 @@ test("navigateTableTab changes the object and title of a table tab, in place", a
     object: { schema: "sales", name: "customers" },
     title: "customers",
     preview: false,
-    // The database it was opened on stays its own (#725).
+    // The database and the target it was opened on stay its own (#725, #768).
     database: null,
+    target: "server-1",
   });
   expect(useGridViews.getState().getTrail(table.id)).toEqual(trail);
   // Query tabs have no object: unchanged.
@@ -597,10 +599,11 @@ test("openWorkspace connects a disconnected workspace in place, keeping its tabs
     activeTabId: "t1",
     mru: ["t1", "t2"],
   });
-  // Restored tabs record no database: they take the one the workspace connected to (#725);
-  // a tab that recorded one keeps it (workspaces.switchTabs.test.ts).
+  // Restored tabs record no database nor target: they take the ones the workspace connected
+  // to (#725, #768); a tab that recorded them keeps them (workspaces.switchTabs.test.ts,
+  // workspaces.otherServer.test.ts).
   expect(ws().tabs).toEqual(
-    restored().tabs.map((t) => (t.kind === "table" ? { ...t, database: ws().database } : t)),
+    restored().tabs.map((t) => (t.kind === "table" ? { ...t, database: ws().database, target: "server-1" } : t)),
   );
   expect(ws().tabs.find((t) => t.kind === "table")).toHaveProperty("database");
   expect(useWorkspaces.getState().activeWorkspaceId).toBe("w1");
