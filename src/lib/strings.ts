@@ -375,6 +375,8 @@ export const strings = {
   mongo: {
     uri: "URI",
     uriPlaceholder: "mongodb://host:27017/database",
+    /** Under the URI while a password typed there waits for its "@" (#651): it is shown as dots. */
+    passwordHidden: "The password is hidden: undo, redo, drag and drop and typing \"•\" do nothing here, and after its \"@\" it moves to the Password field.",
     ignored: (names: string[]) => `Not kept (unsupported here): ${names.join(", ")}`,
     otherHosts: "Other hosts",
     otherHostsPlaceholder: "host:27017, host:27017",
@@ -508,6 +510,10 @@ export const strings = {
       `Commit or discard the ${n} pending change${n === 1 ? "" : "s"} first: switching the database closes the table tabs`,
     // #40: a second switch while one runs; the schemas of the new database failed.
     switchDatabaseRunning: "A database switch is already running",
+    // #725: a table tab while its workspace switches database, and one left open on the old one.
+    switchingDatabaseTab: "The workspace is switching database: edits wait until it ends.",
+    tabOnOtherDatabase: (database: string | null) =>
+      `This tab was opened on ${database === null ? "another database" : `database ${database}`}, not the one the workspace shows now: nothing can be edited or committed here. Close the tab.`,
     schemasFailedAfterSwitch: (database: string, message: string) =>
       `Switched to database ${database}, but its schemas could not be listed: ${message}`,
     // Plan 4 review fixes: a query tab keeps the database of its session.
@@ -3293,6 +3299,10 @@ export const strings = {
       /** The row under a node cut at its first children: activating it shows the next ones. */
       more: (n: number) => `… ${n.toLocaleString("en-US")} more`,
       noText: "This document cannot be shown.",
+      /** A document whose text the tree refuses to read (malformed or too deep). */
+      unreadable: (why: string) => `Cannot read this document: ${why}.`,
+      notJson: (at: number) => `its text is not valid JSON (at character ${at.toLocaleString("en-US")})`,
+      tooDeep: (max: number) => `it is nested deeper than ${max.toLocaleString("en-US")} levels`,
       /** A closed document's row: its `_id`. */
       idSummary: (id: string) => `_id: ${id}`,
     },
@@ -3312,6 +3322,9 @@ export const strings = {
       copyCanonical: "Copy document (canonical Extended JSON)",
       copyShell: "Copy document (shell syntax)",
       copied: "Copied",
+      /** "Copy field path" says which form it copied. */
+      copiedDotted: "Copied the field path (dot notation)",
+      copiedSegments: "Copied the field path as a JSON array (names as strings, array indexes as numbers): dot notation cannot write it exactly",
       copyFailed: (message: string) => `Could not copy: ${message}`,
       filterFailed: (message: string) => `Could not filter on this value: ${message}`,
       /** Why the filter is off. */

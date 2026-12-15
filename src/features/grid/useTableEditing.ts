@@ -6,6 +6,7 @@ import type { EditValue, ObjectRef, ResultSet } from "../../lib/types";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { effectiveShortcut } from "../../lib/keymap";
 import { useSettings } from "../../stores/settings";
+import { useTabDatabaseLock } from "../../stores/workspaces";
 import type { GridEditing, RowsAction } from "./DataGrid";
 import { buildGridModel, type GridModel, type MenuAction, menuActions } from "./editModel";
 import { cellText, engineReason, type GridCaps, gridEditingOn, insertValuesOf, parseEditorInput, readOnlyReason } from "./editing";
@@ -84,8 +85,16 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload, ca
   /** A commit the protected connection wants confirmed (the tab shows the dialog). */
   const confirm = usePendingChanges((s) => s.confirming[tabId] ?? null);
   const appliedSeq = usePendingChanges((s) => s.applied[tabId] ?? 0);
-  /** Edits are refused: a commit runs, waits for its confirmation, or its reload has not landed. */
-  const locked = committing || awaitingReload || confirm !== null;
+  /**
+   * The workspace switches database, or the tab shows another database than the workspace
+   * (#725): no edit and no commit, said in the tab.
+   */
+  const databaseLock = useTabDatabaseLock(workspaceId, tabId);
+  /**
+   * Edits are refused: a commit runs, waits for its confirmation, or its reload has not
+   * landed; or the database lock above.
+   */
+  const locked = committing || awaitingReload || confirm !== null || databaseLock !== null;
   /**
    * The open context menu, bound to its record (and the rows of its copy block) by
    * identity: it follows the record when rows are added above it, and closes when the
@@ -112,7 +121,7 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload, ca
 
   const tableReason = readOnlyReason(info, caps);
   const editable = info !== null && tableReason === null;
-  const readOnly = infoError ? strings.grid.infoFailed(infoError.message) : tableReason;
+  const readOnly = databaseLock ?? (infoError ? strings.grid.infoFailed(infoError.message) : tableReason);
 
   // False once unmounted: the tab may show another table by then (the table view is keyed
   // by its object), so a load that finishes late must not add a change for it.
