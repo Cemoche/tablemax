@@ -1551,7 +1551,7 @@ export const strings = {
       /** Reasons an index cannot be dropped (shown as the tooltip of its off button). */
       primaryKeyCannotBeDropped: "The primary key cannot be dropped here",
       constraintCannotBeDropped: "This index belongs to a UNIQUE or PRIMARY KEY constraint of the table and cannot be dropped alone",
-      /** The same, naming what needs the index (PostgreSQL; names shown cut and inert, a table of another schema as schema.table). */
+      /** The same, naming what needs the index (PostgreSQL; foreign keys also on MySQL / MariaDB and SQLite, #668; names shown cut and inert, a table of another schema as schema.table). */
       ownedCannotBeDropped: {
         primaryKey: (name: string) =>
           `This index belongs to the PRIMARY KEY constraint ${name} of the table and cannot be dropped alone`,
