@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import type { DiagramModel, Point, Size, Viewport } from "../features/diagram/types";
+import { persistedWidth } from "../lib/persistedWidth";
 
 /** The tables' places for one model: what the layout gave, with the user's moves. */
 export interface DiagramLayoutEntry {
@@ -24,9 +25,55 @@ export interface DiagramView {
   viewport: Viewport | null;
   /** The last layout; replaced when the model changes (a reread, "Keys only"). */
   layout: DiagramLayoutEntry | null;
+  /** Every table, or only `focus` and the tables `depth` links away from it (Task 11). */
+  mode: "all" | "neighbours";
+  depth: 1 | 2;
+  /** The table the neighbours view is about. */
+  focus: string | null;
+  /** The find field's text: the panel's list is filtered by it and the canvas marks its matches. */
+  query: string;
+  /** The neighbours view's own layout and view: in memory only, never saved. */
+  neighbourLayout: DiagramLayoutEntry | null;
+  neighbourViewport: Viewport | null;
+  /** A table to bring to the middle of the view once the canvas shows it (then null). */
+  center: string | null;
+  /** Text handed to the find field, which takes the focus (Task 12: letters typed on the canvas). */
+  findRequest: { text: string; n: number } | null;
 }
 
-export const DEFAULT_DIAGRAM_VIEW: DiagramView = { keysOnly: false, selected: null, viewport: null, layout: null };
+export const DEFAULT_DIAGRAM_VIEW: DiagramView = {
+  keysOnly: false,
+  selected: null,
+  viewport: null,
+  layout: null,
+  mode: "all",
+  depth: 1,
+  focus: null,
+  query: "",
+  neighbourLayout: null,
+  neighbourViewport: null,
+  center: null,
+  findRequest: null,
+};
+
+/** Whether the "Tables" panel is shown, kept per machine ("0" / "1"; unreadable: shown). */
+export const DIAGRAM_PANEL_KEY = "tablemax.diagramPanel";
+export const DIAGRAM_PANEL_WIDTH_KEY = "tablemax.diagramPanelWidth";
+export const DIAGRAM_PANEL_DEFAULT = 280;
+export const DIAGRAM_PANEL_MIN = 200;
+export const DIAGRAM_PANEL_MAX = 640;
+const panelWidth = persistedWidth(DIAGRAM_PANEL_WIDTH_KEY, DIAGRAM_PANEL_DEFAULT, DIAGRAM_PANEL_MIN, DIAGRAM_PANEL_MAX);
+
+/** The panel as the last session left it; storage unavailable: shown, at its default width. */
+export function loadDiagramPanel(): { shown: boolean; width: number } {
+  let shown = true;
+  try {
+    shown = localStorage.getItem(DIAGRAM_PANEL_KEY) !== "0";
+  } catch {
+    // Unreadable storage: the panel is shown.
+  }
+  return { shown, width: panelWidth.load() };
+}
 
 interface DiagramViewsState {
   /** By tab id. */
@@ -41,6 +88,20 @@ interface DiagramViewsState {
   patchView: (tabId: string, patch: Partial<DiagramView>) => void;
   /** Forgets a tab's view (the workspaces store calls it when the tab or its workspace closes). */
   dropView: (tabId: string) => void;
+  /**
+   * Selects `name` and brings it to the middle of the view; with `neighbours`, shows only it and
+   * its neighbours (`focus`). Creates the tab's view ("Show in Diagram" on a tab just opened).
+   */
+  focusTable: (tabId: string, name: string, neighbours: boolean) => void;
+  /** Hands `text` to the tab's find field (a tab with a view only). */
+  requestFind: (tabId: string, text: string) => void;
+  /** The "Tables" panel, the same for every diagram tab. */
+  panel: { shown: boolean; width: number };
+  setPanelShown: (shown: boolean) => void;
+  /** Clamps and applies (every move of a drag). */
+  setPanelWidth: (px: number) => void;
+  /** Saves the width for the next start (the end of a drag or a key press). */
+  savePanelWidth: () => void;
 }
 
 /**
@@ -73,4 +134,25 @@ export const useDiagramViews = create<DiagramViewsState>((set, get) => ({
       views.delete(tabId);
       return { views };
     }),
+  focusTable: (tabId, name, neighbours) =>
+    get().setView(tabId, {
+      selected: name,
+      center: name,
+      ...(neighbours ? { mode: "neighbours" as const, focus: name } : {}),
+    }),
+  requestFind: (tabId, text) => {
+    const view = get().views.get(tabId);
+    if (view) get().patchView(tabId, { findRequest: { text, n: (view.findRequest?.n ?? 0) + 1 } });
+  },
+  panel: loadDiagramPanel(),
+  setPanelShown: (shown) => {
+    set((s) => ({ panel: { ...s.panel, shown } }));
+    try {
+      localStorage.setItem(DIAGRAM_PANEL_KEY, shown ? "1" : "0");
+    } catch {
+      // Storage unavailable: the choice lasts for this session.
+    }
+  },
+  setPanelWidth: (px) => set((s) => ({ panel: { ...s.panel, width: panelWidth.clamp(px) } })),
+  savePanelWidth: () => panelWidth.save(get().panel.width),
 }));

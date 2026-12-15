@@ -233,13 +233,26 @@ export function installFakeBackend(scenario: FakeScenario): void {
     sql_session_open: () => `s${++sessions}`,
     sql_session_close: () => null,
     sql_cancel: () => null,
+    // Each statement in turn: a SELECT returns the wide table, anything else affects one row,
+    // and a statement that holds `layout_fail` fails with a long error, ending the batch.
     sql_execute: (a) => {
-      const outcome = { result: resultSet(200), rowsAffected: null, elapsedMs: 12 };
-      toChannel(a.onEvent, [
-        { event: "statementStarted", data: { index: 0 } },
-        { event: "statementFinished", data: { index: 0, outcome } },
-        { event: "batchFinished", data: { cancelled: false } },
-      ]);
+      const statements = (a.statements as string[] | undefined) ?? [""];
+      const events: unknown[] = [];
+      for (let index = 0; index < statements.length; index++) {
+        events.push({ event: "statementStarted", data: { index } });
+        if (statements[index].includes("layout_fail")) {
+          const message = `ERROR: relation "${LONG}" does not exist at character 13; the batch stops here`;
+          events.push({ event: "statementFailed", data: { index, error: { kind: "query", message } } });
+          break;
+        }
+        const select = /^\s*select/i.test(statements[index]);
+        const outcome = select
+          ? { result: resultSet(200), rowsAffected: null, elapsedMs: 12 }
+          : { result: null, rowsAffected: 1, elapsedMs: 1 };
+        events.push({ event: "statementFinished", data: { index, outcome } });
+      }
+      events.push({ event: "batchFinished", data: { cancelled: false } });
+      toChannel(a.onEvent, events);
       return null;
     },
     // History and saved queries
