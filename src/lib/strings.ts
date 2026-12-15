@@ -1388,8 +1388,13 @@ export const strings = {
         sequenceTypeKept: (column: string, sequence: string, typeName: string) =>
           `The type of ${column} changes but its sequence ${sequence} stays ${typeName}: new values still stop at the largest ${typeName}.`,
         /** Dropping the index of a UNIQUE / EXCLUDE constraint drops the constraint (PostgreSQL). */
-        constraintDropped: (index: string, constraint: string, exclusion: boolean) =>
-          `Dropping the index ${index} drops the ${exclusion ? "EXCLUDE" : "UNIQUE"} constraint ${constraint}: the table no longer enforces it.`,
+        constraintDropped: (index: string, constraint: string, exclusion: boolean, partitions = 0) =>
+          `Dropping the index ${index} drops the ${exclusion ? "EXCLUDE" : "UNIQUE"} constraint ${constraint}: the table no longer enforces it.` +
+          (partitions > 0
+            ? ` The constraint and its index are dropped from ${
+                partitions === 1 ? "the 1 partition" : `all ${partitions.toLocaleString("en-US")} partitions`
+              } of the table too (sub-partitions included).`
+            : ""),
         /** A note of a kind this version cannot explain: said, with its kind, never hidden. */
         unknown: (kind: string) => `The database reports something this version cannot explain (${kind}).`,
         /** The names past the ones listed. */

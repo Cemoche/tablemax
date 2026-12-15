@@ -1829,6 +1829,19 @@ const DDL_IDLE_LIMIT_SECS: u64 = 30;
 /// in characters: a cast or CHECK error can quote a value of any size.
 const MAX_SERVER_TEXT_CHARS: usize = 512;
 
+/// How many partitions, at every level, a partitioned table has (`relkind` `p`; 0 for any
+/// other table): a UNIQUE or EXCLUDE constraint of the table has a copy on each of them and
+/// is dropped from them with it. One row, one count: never a list.
+const DDL_PARTITIONS_SQL: &str = "WITH RECURSIVE d(oid) AS (\
+       SELECT i.inhrelid FROM pg_catalog.pg_inherits i \
+       JOIN pg_catalog.pg_class p ON p.oid OPERATOR(pg_catalog.=) i.inhparent \
+       WHERE i.inhparent OPERATOR(pg_catalog.=) $1 \
+       AND p.relkind OPERATOR(pg_catalog.=) 'p'::pg_catalog.\"char\" \
+     UNION ALL \
+       SELECT i.inhrelid FROM pg_catalog.pg_inherits i \
+       JOIN d ON i.inhparent OPERATOR(pg_catalog.=) d.oid) \
+     SELECT pg_catalog.count(*)::pg_catalog.int8 FROM d";
+
 /// The indexes of a primary key, unique or exclusion constraint of the table.
 const DDL_CONSTRAINT_INDEXES_SQL: &str = "SELECT i.relname::pg_catalog.text \
      FROM pg_catalog.pg_constraint c \
@@ -2102,6 +2115,11 @@ impl PgSession {
             .iter()
             .map(|r| r.get(0))
             .collect();
+        let partitions: i64 = client
+            .query_one(DDL_PARTITIONS_SQL, &[&rel.oid])
+            .await
+            .map_err(map_err)?
+            .get(0);
         let checks = client
             .query(DDL_CHECKS_SQL, &[&rel.oid])
             .await
@@ -2127,6 +2145,7 @@ impl PgSession {
             info,
             dialect: DialectContext::Postgres(PgContext {
                 constraint_indexes,
+                partitions: u32::try_from(partitions).unwrap_or(u32::MAX),
                 checks,
                 owned_sequences,
             }),
@@ -2474,6 +2493,7 @@ mod ddl_tests {
     fn context_queries_name_the_catalog() {
         for sql in [
             DDL_CONSTRAINT_INDEXES_SQL,
+            DDL_PARTITIONS_SQL,
             DDL_CHECKS_SQL,
             DDL_OWNED_SEQUENCES_SQL,
             DDL_OWN_TEMP_SQL,
