@@ -1,6 +1,16 @@
 import { create } from "zustand";
+import { registerPendingFlush } from "../lib/pendingFlush";
 import { MAX_ZOOM, MIN_ZOOM } from "../features/diagram/metrics";
 import type { Point, Size, Viewport } from "../features/diagram/types";
+import {
+  clearPendingChanges,
+  connectionOfKey,
+  hasPendingChanges,
+  noPendingChanges,
+  onOtherWindowWrite,
+  readStored,
+  withPendingChanges,
+} from "./layoutSync";
 
 /**
  * Where the ER diagrams' table positions are kept between sessions (per machine, like the
@@ -10,7 +20,8 @@ import type { Point, Size, Viewport } from "../features/diagram/types";
  * What lands here is table names (the structure of the user's databases) keyed by connection
  * id, written outside the owner-only application data files: the same rules as the column
  * layouts (bounded, defensive on load, a storage that fails means "not saved"), and a deleted
- * connection's layouts go with it (`forgetConnection`).
+ * connection's layouts go with it (`forgetConnection`). Several windows share the storage:
+ * each writes only the diagrams it changed over what is stored (`layoutSync`, #575).
  */
 export const DIAGRAM_LAYOUTS_KEY = "tablemax.diagramLayouts";
 /** At most this many diagrams keep a layout; past it the least recently changed are forgotten. */
@@ -33,8 +44,8 @@ export const MAX_KEY_CHARS = 2048;
 /**
  * One layout written (or read) is at most this many characters: 4,000 positions of
  * 512-character ids with their sizes come to over two million (measured in the tests), a real
- * schema (2,000 names of 30 characters) to about 100 thousand. A bigger one stays in memory
- * for the session, unsaved.
+ * schema (2,000 names of 30 characters) to about 100 thousand. A bigger one is not saved: it
+ * stays in memory until the next write (see `save`).
  */
 export const MAX_ENTRY_CHARS = 1_000_000;
 /**
@@ -149,11 +160,11 @@ function fitting(layouts: Map<string, DiagramLayout>): { key: string; text: stri
   return kept.reverse();
 }
 
-/** The layouts saved by the last sessions; nothing when the value is missing, foreign or broken. */
-export function loadDiagramLayouts(): Map<string, DiagramLayout> {
+/** The layouts of a stored value; nothing when it is missing, foreign or broken. */
+function parseDiagramLayouts(text: string | null): Map<string, DiagramLayout> {
   const out = new Map<string, DiagramLayout>();
   try {
-    const raw = JSON.parse(localStorage.getItem(DIAGRAM_LAYOUTS_KEY) ?? "null") as unknown;
+    const raw = JSON.parse(text ?? "null") as unknown;
     if (!isRecord(raw) || raw.v !== 1 || !Array.isArray(raw.layouts)) return out;
     for (const entry of raw.layouts) {
       if (!Array.isArray(entry) || typeof entry[0] !== "string" || entry[0].length > MAX_KEY_CHARS) continue;
@@ -171,6 +182,11 @@ export function loadDiagramLayouts(): Map<string, DiagramLayout> {
   }
 }
 
+/** The layouts saved by the last sessions; nothing when the value is missing, foreign or broken. */
+export function loadDiagramLayouts(): Map<string, DiagramLayout> {
+  return parseDiagramLayouts(readStored(DIAGRAM_LAYOUTS_KEY) ?? null);
+}
+
 /** What is written for `layouts`: each layout within `MAX_ENTRY_CHARS`, all within `MAX_TOTAL_CHARS`. */
 export function serializeDiagramLayouts(layouts: Map<string, DiagramLayout>): string {
   return `{"v":1,"layouts":[${fitting(layouts).map((e) => e.text).join(",")}]}`;
@@ -180,14 +196,39 @@ let writeFailed = false;
 /** The last write to `localStorage` failed (quota, blocked storage): the layouts last for this session only. */
 export const diagramLayoutsSaveFailed = () => writeFailed;
 
-function save(layouts: Map<string, DiagramLayout>) {
+/** What this window changed since its last write (`layoutSync`): only those diagrams are written over the stored ones. */
+const pending = noPendingChanges();
+
+/** `stored` with this window's pending changes, within the cap; `local` itself when equal. */
+function merged(stored: Map<string, DiagramLayout>, local: Map<string, DiagramLayout>) {
+  const out = withPendingChanges(stored, local, pending);
+  if (out === local) return local;
+  const kept = trimmed(out);
+  const before = [...local.keys()];
+  return kept.size === local.size && [...kept].every(([k, v], i) => before[i] === k && local.get(k) === v) ? local : kept;
+}
+
+/**
+ * Writes this window's changes over the stored layouts. A failed write keeps them pending
+ * (the next write tries again) and leaves the layouts in memory as they are. A layout too
+ * big to be written stays in memory until the next write (this window's or another's): the
+ * stored map, which lacks it, is the reference then (its open tab keeps its view).
+ */
+function save() {
+  const local = useDiagramLayouts.getState().layouts;
+  const text = readStored(DIAGRAM_LAYOUTS_KEY);
+  // Unreadable storage: this window's whole copy, as before (better than only its changes).
+  const layouts = merged(text === undefined ? local : parseDiagramLayouts(text), local);
   try {
     localStorage.setItem(DIAGRAM_LAYOUTS_KEY, serializeDiagramLayouts(layouts));
     writeFailed = false;
   } catch {
     // Storage unavailable or full: the layouts only last for this session.
     writeFailed = true;
+    return;
   }
+  clearPendingChanges(pending);
+  if (layouts !== local) useDiagramLayouts.setState({ layouts });
 }
 
 /** The positions of a saved layout as points on an object without a prototype, or null. */
@@ -239,16 +280,6 @@ interface DiagramLayoutsState {
   forgetConnection: (connectionId: string) => void;
 }
 
-/** The connection id a key was made for, or null for a key that is not ours. */
-function connectionOf(key: string): string | null {
-  try {
-    const parts = JSON.parse(key) as unknown;
-    return Array.isArray(parts) && typeof parts[0] === "string" ? parts[0] : null;
-  } catch {
-    return null;
-  }
-}
-
 export const useDiagramLayouts = create<DiagramLayoutsState>((set, get) => ({
   layouts: loadDiagramLayouts(),
   get: (key) => get().layouts.get(key),
@@ -269,6 +300,7 @@ export const useDiagramLayouts = create<DiagramLayoutsState>((set, get) => ({
       if (count === 0 || count > MAX_SAVED_POSITIONS) {
         // Cannot be kept: the old layout would be wrong for what the user sees now.
         if (!s.layouts.has(key)) return s;
+        changed(key);
         const layouts = new Map(s.layouts);
         layouts.delete(key);
         return { layouts };
@@ -282,6 +314,7 @@ export const useDiagramLayouts = create<DiagramLayoutsState>((set, get) => ({
         viewport: viewport && viewportOf(viewport),
         ...(keysOnly !== undefined ? { keysOnly } : {}),
       };
+      changed(key);
       return { layouts: touched(s.layouts, key, layout) };
     }),
   setViewport: (key, viewport) =>
@@ -289,10 +322,13 @@ export const useDiagramLayouts = create<DiagramLayoutsState>((set, get) => ({
       const before = s.layouts.get(key);
       const next = viewportOf(viewport);
       if (!before || !next || sameViewport(before.viewport, next)) return s;
+      changed(key);
       return { layouts: touched(s.layouts, key, { ...before, viewport: next }) };
     }),
   reset: (key) =>
     set((s) => {
+      // Written even when this window has no copy: another window may have stored one.
+      changed(key);
       if (!s.layouts.has(key)) return s;
       const layouts = new Map(s.layouts);
       layouts.delete(key);
@@ -300,7 +336,10 @@ export const useDiagramLayouts = create<DiagramLayoutsState>((set, get) => ({
     }),
   forgetConnection: (connectionId) =>
     set((s) => {
-      const gone = [...s.layouts.keys()].filter((k) => connectionOf(k) === connectionId);
+      // Its layouts stored by another window go too, at this window's next write.
+      pending.connections.add(connectionId);
+      scheduleSave();
+      const gone = [...s.layouts.keys()].filter((k) => connectionOfKey(k) === connectionId);
       if (gone.length === 0) return s;
       const layouts = new Map(s.layouts);
       for (const k of gone) layouts.delete(k);
@@ -308,24 +347,36 @@ export const useDiagramLayouts = create<DiagramLayoutsState>((set, get) => ({
     }),
 }));
 
-// The layouts outlive the session: written a moment after they change, and right away when
-// the page goes away (the window closes) with a write still waiting. The state is what the
+// The layouts outlive the session: written a moment after they change, right away when the
+// window is about to close (the close gate flushes the pending writes before it lets the
+// window go) or when the page goes away, with a write still waiting. The state is what the
 // tabs committed while they were open: a closed tab changes nothing here (the tab checks
 // that its view is still there before it reports), and what it committed before is kept.
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
-/** Writes a waiting change now (the page goes away; tests). */
-export const flushDiagramLayouts = () => {
-  if (saveTimer === null) return;
-  clearTimeout(saveTimer);
-  saveTimer = null;
-  save(useDiagramLayouts.getState().layouts);
-};
-useDiagramLayouts.subscribe((s, prev) => {
-  if (s.layouts === prev.layouts) return;
+function scheduleSave() {
   if (saveTimer !== null) clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    save(useDiagramLayouts.getState().layouts);
+    save();
   }, DIAGRAM_LAYOUT_SAVE_MS);
-});
+}
+function changed(key: string) {
+  pending.keys.add(key);
+  scheduleSave();
+}
+/** Writes a waiting change now (the window closes; tests). */
+export const flushDiagramLayouts = () => {
+  if (saveTimer !== null) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  if (hasPendingChanges(pending)) save();
+};
+registerPendingFlush(flushDiagramLayouts);
 if (typeof window !== "undefined") window.addEventListener("pagehide", flushDiagramLayouts);
+// Another window wrote: take in its diagrams, keeping what this one has not written yet.
+onOtherWindowWrite(DIAGRAM_LAYOUTS_KEY, (text) => {
+  const local = useDiagramLayouts.getState().layouts;
+  const layouts = merged(parseDiagramLayouts(text), local);
+  if (layouts !== local) useDiagramLayouts.setState({ layouts });
+});
