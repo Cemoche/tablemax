@@ -4,22 +4,35 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
 
 ## Modules (`src/`)
 
-- `driver/` — `Session` / `Canceller` traits and one driver per engine: `postgres.rs`
+- `driver/` — the capability layer (`mod.rs`): `SessionBase` is what every session does
+  (list, count, cancel, close, lost), `Session` the SQL family, `DocumentSession` the
+  documents (MongoDB) and `KeyValueSession` the keys (Redis); `connect` returns an
+  `AnySession` of one family, and `capabilities(kind)` (`Capabilities`) tells the frontend
+  what to offer (MongoDB: `documents` only, every write and SQL capability off). A SQL entry
+  point of the manager reaches a session through `.sql()` and refuses the other families
+  (`Invalid`). `flags.rs`: the experimental engines (Redis, SQL Server, ClickHouse), each
+  refused unless `TABLEMAX_EXPERIMENTAL` names it; MongoDB is not one since #76.
+  `Session` / `Canceller` traits and one driver per engine: `postgres.rs`
   (tokio-postgres), `mysql.rs` (mysql_async, MySQL + MariaDB; `mysql/structure.rs`: its
   `ddl_context` / `apply_ddl`), `sqlite.rs` (rusqlite),
   shared SQL helpers `sql.rs`, TLS settings `tls.rs`; `mongo/` (official `mongodb` crate,
-  read only, experimental; `options.rs`: client options and SSH refusals; `bson_value.rs`:
+  read only, in every build: no write API is called, checked by source-scan tests in
+  `query.rs`, `info.rs` and `explain.rs`; `options.rs`: client options and SSH refusals; `bson_value.rs`:
   BSON → cells, relaxed / canonical / shell document formats; `input.rs`: query bar input,
   JSON5 read as Extended JSON, `$where` / `$function` / `$accumulator` refused, "filter by
   this value"; `query.rs`: the document reads of `DocumentSession` — a page of a `find`
   capped in documents and bytes, bounded count, sampled field names, one document by its
-  typed `_id` — each with a `maxTimeMS` and cancellable per collection). `mod.rs`: `connect_mongo`
+  typed `_id` — each with a `maxTimeMS` and cancellable per collection; `info.rs`: collection
+  structure (statistics, indexes, validation, options, view pipeline) and database
+  statistics, fixed reads only; `explain.rs`: the explain of a page, one `explain` command;
+  `export.rs`: the documents of a query to JSON / CSV for `transfer/documents.rs`).
+  `mod.rs`: `connect_mongo`
   runs `hello` and `buildInfo` on one explicit session kept out of the session pool until the
   connect is over (a refused server then gets no `endSessions`), under a time bound, and
   `check_hello` refuses a server older than 4.4 or announcing a `maxMessageSizeBytes` over
-  48,000,000: PARTIAL, it only stops us going on using such a server (the app's `hello`, the
-  authentication replies and the monitors' heartbeats are already read under the limit the
-  server's own handshake announced; open, #770). `keyvalue.rs`:
+  48,000,000: it only stops us going on using such a server (the app's `hello`, the
+  authentication replies and the monitors' heartbeats are read before it; what bounds every
+  read is the vendored driver's own cap, see "Vendored crates", #770). `keyvalue.rs`:
   the key-value family (`KeyValueSession`, its wire types); `redis/` (redis-rs without
   any TLS feature, experimental): `stream.rs` opens the stream itself (`Route`: TCP or an
   SSH channel, no listener; TLS by tokio-rustls, no `Prefer`) and checks every reply
@@ -206,6 +219,39 @@ bytes body) is refused unless it is in `window_guard::RAW_BODY_COMMANDS`, where 
 only when neither its body nor its headers carry a workspace, session or job id
 (`window_guard::tests::every_registered_command_is_guarded` fails otherwise). tauri is
 pinned to an exact version in `Cargo.toml` because of that guard.
+
+## Vendored crates (`vendor/`)
+
+Three crates are copies used through `[patch.crates-io]` in `Cargo.toml`, each the published
+`.crate` with a small patch whose every hunk is marked, described in one module that lists the
+files it touches; the header of each copy's `Cargo.toml` says what else was left out.
+cargo-deny does not check a path dependency: `scripts/vendored-advisories.mjs` does (its
+`VENDORED` list must match the copies, a test checks it).
+
+- `vendor/bson` 2.15.0 (#619, `TableMax (#619)`, `src/nesting.rs`): a nesting limit when
+  decoding. Dropped for a bson 3.x release with its own limit (#671).
+- `vendor/mongodb` 3.9.1 (#770, `TableMax (#770)`, `src/tablemax.rs`): no reply read past the
+  driver's own 48 MiB whatever a handshake announces (capped where the limit is stored and
+  where a reply is read), reply bodies and documents set aside by the bytes received, never
+  by the length announced. `tests/mongo_reply_size.rs` checks it. Dropped once a released
+  driver bounds this itself (#777). At a driver bump before that: download the new `.crate`,
+  check its SHA-256 against the checksum crates.io lists (the one `Cargo.lock` had), replace
+  `src/` (without its `#[cfg(test)]`-only files) and `README.md`, rewrite `Cargo.toml` the
+  same way (no dev-dependencies, no mail addresses), re-apply every marked hunk (a diff of the
+  old copy against the old published `src/` gives them), update `VENDORED`, and run
+  `tests/mongo_reply_size.rs` and the MongoDB suites. Never run rustfmt over a copy.
+- `vendor/mysql_common` 0.37.3 (#794, `TableMax (#794)`, `AuthSwitchRequest::plugin_data` in
+  `src/packets/mod.rs`; `src/lib.rs` also allows its warnings with `#![allow(warnings)]`): the
+  last byte of a MariaDB ed25519 nonce is no longer dropped when it is zero (the nonce is raw
+  bytes, so one login in 256 was refused with the right password). It is upstream's own fix,
+  commits 279a781 and 0c1e03d of blackbeam/rust_mysql_common (the copy equals 0c1e03d minus the
+  `Sha256Password` variant, which 0.37.3 does not have). `tests/mysql_auth_plugins.rs` checks it.
+  Dropped once `mysql_async` uses `mysql_common` 0.38.2 or later (#798; 0.38.0 has no fix, 0.38.1
+  breaks `caching_sha2_password` switches). At a bump before that: download the new `.crate`,
+  check its SHA-256 against the one crates.io lists, replace `src/` and the licence files,
+  rewrite `Cargo.toml` the same way (no dev-dependencies, build script or mail addresses),
+  re-apply the marked hunk and `#![allow(warnings)]`, update `VENDORED`, and run
+  `tests/mysql_auth_plugins.rs`. Never run rustfmt over a copy.
 
 ## Errors
 

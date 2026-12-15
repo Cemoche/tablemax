@@ -164,6 +164,12 @@ strip = true
 # bson 2.15.0 with a nesting limit when decoding (#619): a MongoDB server could end the app
 # with one deeply nested reply (the crate recursed once per level). What changed and when to
 # drop the copy: `vendor/bson/Cargo.toml` and `vendor/bson/src/nesting.rs`.
+#
+# mongodb 3.9.1 with a bound on the size of a reply it reads and on the memory it sets aside
+# for it (#770): a MongoDB server could make the app hold up to 2 GiB per connection. What
+# changed and when to drop the copy (#777): `vendor/mongodb/Cargo.toml` and
+# `vendor/mongodb/src/tablemax.rs`.
+#
 # mysql_common 0.37.3 with upstream's fix of `AuthSwitchRequest::plugin_data` backported
 # (#794): it dropped the last byte of a MariaDB ed25519 nonce when it was zero, and one
 # ed25519 login in 256 was refused with the right password. mysql_async (pinned above) needs
@@ -171,4 +177,5 @@ strip = true
 # What changed and when to drop the copy: `vendor/mysql_common/Cargo.toml`.
 [patch.crates-io]
 bson = { path = "vendor/bson" }
+mongodb = { path = "vendor/mongodb" }
 mysql_common = { path = "vendor/mysql_common" }
