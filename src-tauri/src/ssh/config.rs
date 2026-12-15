@@ -6,8 +6,11 @@
 //! and user (form overrides included). A token this reader cannot expand is an error, never
 //! left in the path (an unknown one fails `resolve`; one `ssh` knows fails only the
 //! `IdentityFile` it is in). An `Include` inside a block is read under that block's
-//! conditions. `Match` blocks are skipped (their settings apply to no host) and reported
-//! in [`ResolvedHost::skipped_match`]. A `ProxyJump` / `ProxyCommand` in effect is refused.
+//! conditions; an `Include` it cannot read as ssh does fails `resolve`. A `Match` made of
+//! `host` / `originalhost` / `all` is evaluated; any other "could apply": it is reported in
+//! [`ResolvedHost::skipped_match`], and refused when it sets `HostName`, `Port`, a proxy or
+//! `CanonicalizeHostname`. A `ProxyJump` / `ProxyCommand` or canonicalization in effect is
+//! refused (the app would connect directly, or to another host).
 //!
 //! The config and the files it includes are read through one handle each, regular files
 //! only, bounded in size ([`SSH_CONFIG_MAX`] each, [`SSH_CONFIG_TOTAL_MAX`] together), in
@@ -63,8 +66,9 @@ pub struct ResolvedHost {
 enum Cond {
     /// A `Host` line: its patterns must apply to the alias.
     Host(Arc<[String]>),
-    /// A `Match` line: not evaluated, so it applies to no host.
-    Match(Origin),
+    /// A `Match` line and its criteria: evaluated only when made of `host`,
+    /// `originalhost` and `all` (see [`match_verdict`]), otherwise it "could apply".
+    Match(Origin, Arc<[String]>),
 }
 
 /// Options that apply when every condition applies (none: global). An `Include` inside a
@@ -86,8 +90,9 @@ pub struct SshConfigFile {
     problem: Option<String>,
 }
 
-/// Splits `Key Value`/`Key=Value` and unquotes the arguments.
-fn split_line(line: &str) -> Option<(String, Vec<String>)> {
+/// Splits `Key Value`/`Key=Value` and unquotes the arguments; also returns the value as
+/// written (quotes and any `#` kept), which ssh uses whole for `ProxyCommand`.
+fn split_line(line: &str) -> Option<(String, Vec<String>, String)> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
         return None;
@@ -117,7 +122,7 @@ fn split_line(line: &str) -> Option<(String, Vec<String>)> {
     if has || !cur.is_empty() {
         args.push(cur);
     }
-    Some((key, args))
+    Some((key, args, rest.trim_end().to_owned()))
 }
 
 /// `*` / `?` matching, case-sensitive like OpenSSH's `match_pattern` (`Host` lines) and
@@ -169,6 +174,18 @@ fn expand_tilde(path: &str, home: &Path) -> PathBuf {
 
 fn local_user() -> String {
     std::env::var("USER").or_else(|_| std::env::var("USERNAME")).unwrap_or_default()
+}
+
+/// Why an `Include` argument cannot be read as ssh reads it, if so.
+fn unsupported_include(arg: &str) -> Option<&'static str> {
+    if arg.contains('%') || arg.contains("${") {
+        return Some("tokens and environment variables in an Include path are");
+    }
+    if arg.contains('[') {
+        return Some("[...] in an Include pattern is");
+    }
+    let dir = arg.rsplit_once('/').map_or("", |(dir, _)| dir);
+    dir.contains(['*', '?']).then_some("a pattern in a directory part of an Include path is")
 }
 
 /// Expands an `Include` argument into the matching files (sorted).
@@ -240,7 +257,7 @@ impl Expansion<'_> {
         let mut current = base.to_vec();
         self.start(current.clone());
         for (idx, line) in text.lines().enumerate() {
-            let Some((key, args)) = split_line(line) else { continue };
+            let Some((key, args, raw)) = split_line(line) else { continue };
             let origin = Origin { label: label.clone(), line: idx + 1 };
             match key.as_str() {
                 "host" => {
@@ -249,18 +266,21 @@ impl Expansion<'_> {
                     self.start(current.clone());
                 }
                 "match" => {
-                    current = with(Cond::Match(origin));
+                    current = with(Cond::Match(origin, args.into()));
                     self.start(current.clone());
                 }
                 "include" => {
-                    if depth < MAX_INCLUDE_DEPTH && !self.include(&args, depth, &current) {
+                    if !self.include(&args, depth, &current, &origin) {
                         return;
                     }
                     self.start(current.clone());
                 }
                 _ => {
                     // A `Port` without a value is kept (empty) so `resolve` reports it.
-                    let value = args.into_iter().next();
+                    // A proxy keeps its whole value: `ProxyCommand "none"` or
+                    // `none # x` is a command for ssh, not `none`.
+                    let whole = matches!(key.as_str(), "proxyjump" | "proxycommand") && !raw.is_empty();
+                    let value = if whole { Some(raw) } else { args.into_iter().next() };
                     if let Some(value) = value.or_else(|| (key == "port").then(String::new)) {
                         self.blocks.last_mut().expect("started above").options.push((key, value, origin));
                     }
@@ -270,8 +290,21 @@ impl Expansion<'_> {
     }
 
     /// Reads the files of one `Include` line under `conds`; false once reading must stop.
-    fn include(&mut self, args: &[String], depth: usize, conds: &[Cond]) -> bool {
+    /// What this reader cannot read as ssh does (deeper than [`MAX_INCLUDE_DEPTH`], more
+    /// than [`MAX_INCLUDED_FILES`] files, tokens, `${VAR}`, `[...]` or a glob in a directory
+    /// part) is a `problem`, never skipped: a file it misses could hold a ProxyJump or a
+    /// HostName. A pattern that matches no file stays silent, as in ssh.
+    fn include(&mut self, args: &[String], depth: usize, conds: &[Cond], origin: &Origin) -> bool {
+        let at = format!("{} line {}: Include", origin.label, origin.line);
+        if depth >= MAX_INCLUDE_DEPTH {
+            self.problem = Some(format!("{at}: more than {MAX_INCLUDE_DEPTH} levels of Include are not read"));
+            return false;
+        }
         for arg in args {
+            if let Some(why) = unsupported_include(arg) {
+                self.problem = Some(format!("{at} \"{arg}\": {why} not supported"));
+                return false;
+            }
             for file in include_paths(arg, self.home) {
                 let canon = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
                 // `seen` holds the files of the current include chain only (cycle guard):
@@ -279,7 +312,11 @@ impl Expansion<'_> {
                 if self.seen.contains(&canon) {
                     continue;
                 }
-                if self.files_left == 0 || self.problem.is_some() {
+                if self.problem.is_some() {
+                    return false;
+                }
+                if self.files_left == 0 {
+                    self.problem = Some(format!("{at}: more than {MAX_INCLUDED_FILES} included files are not read"));
                     return false;
                 }
                 // A directory (`Include ~/.ssh/config.d` without a `*`) is skipped, as
@@ -356,38 +393,25 @@ impl SshConfigFile {
         }
     }
 
-    fn cond_applies(cond: &Cond, alias: &str) -> bool {
-        match cond {
-            Cond::Host(patterns) => Self::host_line_applies(patterns, alias),
-            Cond::Match(_) => false,
-        }
-    }
-
-    fn block_applies(block: &Block, alias: &str) -> bool {
-        block.conds.iter().all(|c| Self::cond_applies(c, alias))
-    }
-
-    /// The `Match` lines that could apply: every condition before the first `Match` of a
-    /// block applies. Deduplicated, in file order.
-    fn skipped_match(&self, alias: &str) -> Vec<SkippedMatch> {
-        let mut out: Vec<SkippedMatch> = Vec::new();
-        for (origin, _) in self.match_blocks(alias) {
-            let skipped = SkippedMatch { file: origin.label.to_string(), line: origin.line };
-            if !out.contains(&skipped) {
-                out.push(skipped);
+    /// Whether `block` applies to `alias`; `host` is the host name ssh would compare a
+    /// `Match host` with at that point (`None`: unknown). `Maybe` carries the first `Match`
+    /// line that could not be decided.
+    fn verdict<'a>(block: &'a Block, alias: &str, host: Option<&str>) -> Verdict<'a> {
+        let mut undecided = None;
+        for cond in &block.conds {
+            match cond {
+                Cond::Host(patterns) if !Self::host_line_applies(patterns, alias) => return Verdict::No,
+                Cond::Host(_) => {}
+                Cond::Match(origin, args) => match match_verdict(args, host, alias) {
+                    Some(true) => {}
+                    Some(false) => return Verdict::No,
+                    None => {
+                        undecided.get_or_insert(origin);
+                    }
+                },
             }
         }
-        out
-    }
-
-    /// The blocks under a `Match` that could apply to `alias` (every condition before the
-    /// first `Match` applies), with that `Match` line.
-    fn match_blocks<'a>(&'a self, alias: &'a str) -> impl Iterator<Item = (&'a Origin, &'a Block)> {
-        self.blocks.iter().filter_map(move |block| {
-            let at = block.conds.iter().position(|c| matches!(c, Cond::Match(_)))?;
-            let Cond::Match(origin) = &block.conds[at] else { return None };
-            block.conds[..at].iter().all(|c| Self::cond_applies(c, alias)).then_some((origin, block))
-        })
+        undecided.map_or(Verdict::Yes, Verdict::Maybe)
     }
 
     /// One `Host` line: a pattern matches and no negated one does (`match_pattern`).
@@ -416,9 +440,11 @@ impl SshConfigFile {
     ///
     /// Fails with `ErrorKind::Invalid` when a `Port` of an applying block is not 1..=65535
     /// (OpenSSH refuses to connect then), when `HostName` or `IdentityFile` holds a token
-    /// `ssh` does not know, or when `ProxyJump` / `ProxyCommand` is in effect (no jump host
-    /// support: the app would connect directly); with `ErrorKind::Io` when a file of the
-    /// config could not be read.
+    /// `ssh` does not know, when `ProxyJump` / `ProxyCommand` is in effect (no jump host
+    /// support: the app would connect directly), when `CanonicalizeHostname` is in effect,
+    /// or when a `Match` that could apply sets `HostName`, `Port`, a proxy or
+    /// `CanonicalizeHostname`; with `ErrorKind::Io` when a file of the config could not be
+    /// read, or an `Include` could not be read as ssh reads it.
     pub fn resolve_with(&self, alias: &str, port_override: Option<u16>, user_override: Option<&str>) -> AppResult<ResolvedHost> {
         if let Some(problem) = &self.problem {
             return Err(AppError::new(ErrorKind::Io, format!("cannot read the ssh config: {problem}")));
@@ -428,27 +454,68 @@ impl SshConfigFile {
         // ssh keeps one proxy: the first ProxyJump unless a ProxyCommand came first, the
         // first ProxyCommand unless a ProxyJump other than `none` came first (`ssh -G`).
         let (mut jump, mut command): (Option<Setting>, Option<Setting>) = (None, None);
+        let mut canonicalize: Option<Setting> = None;
+        let mut skipped_match: Vec<SkippedMatch> = Vec::new();
         let is_none = |v: &str| v.eq_ignore_ascii_case("none");
-        for block in self.blocks.iter().filter(|b| Self::block_applies(b, alias)) {
-            for (key, value, origin) in &block.options {
-                match key.as_str() {
-                    "hostname" if host_name.is_none() => host_name = Some((value, origin)),
-                    "port" => {
-                        let parsed = value.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(|| {
-                            AppError::new(
-                                ErrorKind::Invalid,
-                                format!("{} line {}: bad Port \"{}\"", origin.label, origin.line, value),
-                            )
-                        })?;
-                        port.get_or_insert(parsed);
+        let takes_jump = |jump: Option<Setting>, command: Option<Setting>| jump.is_none() && command.is_none();
+        let takes_command = |jump: Option<Setting>, command: Option<Setting>| {
+            command.is_none() && jump.is_none_or(|(v, _): Setting| is_none(v))
+        };
+        for block in &self.blocks {
+            // `Match host` compares the HostName known so far (expanded), else the alias.
+            let host_now = match host_name {
+                Some((raw, _)) => expand_tokens(raw, &[('h', alias)], "").ok(),
+                None => Some(alias.to_owned()),
+            };
+            match Self::verdict(block, alias, host_now.as_deref()) {
+                Verdict::No => {}
+                Verdict::Maybe(at) => {
+                    // A Match that could apply: refused when it would set the host, the
+                    // port, a proxy or canonicalization (first value wins); other settings
+                    // are only reported.
+                    for (key, value, origin) in &block.options {
+                        let keyword = match key.as_str() {
+                            "hostname" if host_name.is_none() => "HostName",
+                            "port" if port.is_none() && port_override.is_none() => "Port",
+                            "proxyjump" if takes_jump(jump, command) && !is_none(value) => "ProxyJump",
+                            "proxycommand" if takes_command(jump, command) && !is_none(value) => "ProxyCommand",
+                            "canonicalizehostname" if canonicalize.is_none() && !is_no(value) => "CanonicalizeHostname",
+                            _ => continue,
+                        };
+                        return Err(AppError::new(
+                            ErrorKind::Invalid,
+                            format!(
+                                "{} line {}: {keyword} is set under a Match block TableMax does not evaluate ({} line {}): it could connect differently from ssh",
+                                origin.label, origin.line, at.label, at.line
+                            ),
+                        ));
                     }
-                    "user" if user.is_none() => user = Some(value.clone()),
-                    "identityfile" => identities.push((value, origin)),
-                    "proxyjump" if jump.is_none() && command.is_none() => jump = Some((value, origin)),
-                    "proxycommand" if command.is_none() && jump.is_none_or(|(v, _)| is_none(v)) => {
-                        command = Some((value, origin))
+                    let skipped = SkippedMatch { file: at.label.to_string(), line: at.line };
+                    if !skipped_match.contains(&skipped) {
+                        skipped_match.push(skipped);
                     }
-                    _ => {}
+                }
+                Verdict::Yes => {
+                    for (key, value, origin) in &block.options {
+                        match key.as_str() {
+                            "hostname" if host_name.is_none() => host_name = Some((value, origin)),
+                            "port" => {
+                                let parsed = value.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(|| {
+                                    AppError::new(
+                                        ErrorKind::Invalid,
+                                        format!("{} line {}: bad Port \"{}\"", origin.label, origin.line, value),
+                                    )
+                                })?;
+                                port.get_or_insert(parsed);
+                            }
+                            "user" if user.is_none() => user = Some(value.clone()),
+                            "identityfile" => identities.push((value, origin)),
+                            "proxyjump" if takes_jump(jump, command) => jump = Some((value, origin)),
+                            "proxycommand" if takes_command(jump, command) => command = Some((value, origin)),
+                            "canonicalizehostname" if canonicalize.is_none() => canonicalize = Some((value, origin)),
+                            _ => {}
+                        }
+                    }
                 }
             }
         }
@@ -473,17 +540,13 @@ impl SshConfigFile {
                 ),
             ));
         }
-        // A proxy under a `Match` that is not evaluated may be the way `ssh` reaches the
-        // host: refused as well rather than connecting directly.
-        let match_proxy = self.match_blocks(alias).find_map(|(_, block)| {
-            block.options.iter().find(|(key, value, _)| matches!(key.as_str(), "proxyjump" | "proxycommand") && !is_none(value))
-        });
-        if let Some((key, _, origin)) = match_proxy {
-            let keyword = if key == "proxyjump" { "ProxyJump" } else { "ProxyCommand" };
+        // ssh re-reads the config under the canonical name, where other blocks (a proxy, a
+        // HostName) may apply.
+        if let Some((_, origin)) = canonicalize.filter(|(v, _)| !is_no(v)) {
             return Err(AppError::new(
                 ErrorKind::Invalid,
                 format!(
-                    "{} line {}: {keyword} is set under a Match block TableMax does not evaluate, and TableMax does not support jump hosts yet: it could connect directly to {host_name}",
+                    "{} line {}: CanonicalizeHostname is set for this host, but TableMax does not support host name canonicalization: ssh could reach another host",
                     origin.label, origin.line
                 ),
             ));
@@ -511,7 +574,6 @@ impl SshConfigFile {
                 Err(TokenError::Unknown(e)) => return Err(token_error(origin, "IdentityFile", &e)),
             });
         }
-        let skipped_match = self.skipped_match(alias);
         Ok(ResolvedHost { host_name, port, user, identity_files, skipped_match })
     }
 
@@ -525,6 +587,64 @@ impl SshConfigFile {
         }
         out
     }
+}
+
+/// Whether a block applies: certainly, certainly not, or maybe (an undecided `Match`).
+enum Verdict<'a> {
+    Yes,
+    No,
+    Maybe(&'a Origin),
+}
+
+/// `no` (or `false`) for a yes/no/always option.
+fn is_no(value: &str) -> bool {
+    value.eq_ignore_ascii_case("no") || value.eq_ignore_ascii_case("false")
+}
+
+/// A comma-separated `Match host` pattern list against `target`, case-insensitive
+/// (`match_hostname`: both sides lower-cased; a negated match fails the list).
+fn pattern_list_matches(list: &str, target: &str) -> bool {
+    let patterns: Vec<String> = list.split(',').filter(|p| !p.is_empty()).map(str::to_lowercase).collect();
+    SshConfigFile::host_line_applies(&patterns, &target.to_lowercase())
+}
+
+/// A `Match` line decided from its criteria alone: `Some(false)` when a `host` /
+/// `originalhost` criterion certainly fails (criteria are ANDed), `Some(true)` when every
+/// criterion is `host`, `originalhost` or `all` and matches, `None` otherwise (`exec`,
+/// `user`, `localuser`, `canonical`, `final`, a negated criterion, one it does not know).
+/// `host` is the host name ssh compares with (`None`: unknown); `originalhost` the alias.
+fn match_verdict(args: &[String], host: Option<&str>, alias: &str) -> Option<bool> {
+    if args.is_empty() {
+        return None;
+    }
+    let mut certain = true;
+    let mut i = 0;
+    while i < args.len() {
+        let criterion = args[i].to_ascii_lowercase();
+        match criterion.as_str() {
+            "all" => i += 1,
+            "host" | "originalhost" => {
+                let list = args.get(i + 1)?;
+                let target = if criterion == "host" { host } else { Some(alias) };
+                match target {
+                    Some(target) if !pattern_list_matches(list, target) => return Some(false),
+                    Some(_) => {}
+                    None => certain = false,
+                }
+                i += 2;
+            }
+            other => {
+                certain = false;
+                i += match other.trim_start_matches('!') {
+                    "canonical" | "final" | "all" => 1,
+                    "host" | "originalhost" | "exec" | "user" | "localuser" | "localnetwork" | "tagged" | "command"
+                    | "sessiontype" | "version" => 2,
+                    _ => return None,
+                };
+            }
+        }
+    }
+    certain.then_some(true)
 }
 
 /// The tokens ssh_config(5) lists for `IdentityFile` that this reader cannot compute.
@@ -697,7 +817,7 @@ mod tests {
 
     #[test]
     fn port_of_a_non_applying_block_is_not_checked() {
-        let c = SshConfigFile::parse("Host other\n  Port nope\nMatch user x\n  Port 0\nHost h\n  Port 2200\n", home());
+        let c = SshConfigFile::parse("Host other\n  Port nope\nMatch host x\n  Port 0\nHost h\n  Port 2200\n", home());
         assert_eq!(c.resolve("h").unwrap().port, 2200);
         assert!(c.resolve("other").is_err());
     }
@@ -727,9 +847,10 @@ mod tests {
         let start = std::time::Instant::now();
         let c = SshConfigFile::load(&ssh.join("config"), dir.path());
         assert!(c.blocks.len() <= MAX_INCLUDED_FILES + 1);
-        for i in 0..7 {
-            assert_eq!(c.resolve(&format!("a{i}")).unwrap().port, 2000 + i * 100);
-        }
+        // Reaching the cap is reported, never a silently partial config.
+        let e = c.resolve("a0").unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Io);
+        assert!(e.message.ends_with(&format!("Include: more than {MAX_INCLUDED_FILES} included files are not read")), "{}", e.message);
         assert!(start.elapsed() < std::time::Duration::from_secs(10));
     }
 
@@ -1016,11 +1137,17 @@ mod tests {
             ("Host *\n  ProxyCommand nc %h %p\nHost a\n  ProxyJump j\n", "a", Some((2, "ProxyCommand"))),
             ("Host other\n  ProxyJump bastion\n", "a", None),
             ("Match host a\n  ProxyJump none\n", "a", None),
+            // the whole value counts: each of these is a real proxy for ssh (`ssh -G`)
+            ("Host a\n  ProxyCommand \"none\"\nHost *\n  ProxyJump b\n", "a", Some((2, "ProxyCommand"))),
+            ("Host a\n  ProxyCommand none extra\n", "a", Some((2, "ProxyCommand"))),
+            ("Host a\n  ProxyCommand none # c\nHost *\n  ProxyJump b\n", "a", Some((2, "ProxyCommand"))),
+            ("Host a\n  ProxyJump \"none\"\nHost *\n  ProxyJump b\n", "a", Some((2, "ProxyJump"))),
+            ("Host a\n  ProxyJump none extra\n", "a", Some((2, "ProxyJump"))),
         ];
-        // A proxy under a Match (not evaluated) is refused too, unless the Match sits in an
+        // A proxy under a Match that could apply is refused too, unless the Match sits in an
         // Include of a block that does not apply.
-        let e = SshConfigFile::parse("Host other\n  User o\nMatch host a\n  ProxyJump bastion\n", home()).resolve("a").unwrap_err();
-        assert_eq!(e.message, "ssh config line 4: ProxyJump is set under a Match block TableMax does not evaluate, and TableMax does not support jump hosts yet: it could connect directly to a");
+        let e = SshConfigFile::parse("Host other\n  User o\nMatch user x\n  ProxyJump bastion\n", home()).resolve("a").unwrap_err();
+        assert_eq!(e.message, "ssh config line 4: ProxyJump is set under a Match block TableMax does not evaluate (ssh config line 3): it could connect differently from ssh");
         let dir = home_with_config(b"Host other\n  Include inc\n");
         std::fs::write(dir.path().join(".ssh").join("inc"), "Match all\n  ProxyJump bastion\n").unwrap();
         assert!(load_home(dir.path()).resolve("a").is_ok());
@@ -1042,18 +1169,111 @@ mod tests {
         }
     }
 
-    /// `Match` lines are not evaluated, never silently: those that could apply to the
+    /// `Match` lines that cannot be decided are never silent: those that could apply to the
     /// alias (every condition around them applies) come back with the result.
     #[test]
     fn skipped_match_lines_are_reported() {
-        let dir = home_with_config(b"Match host a\n  User m\nHost a\n  Include inc\nHost other\n  Include inc\n");
-        std::fs::write(dir.path().join(".ssh").join("inc"), "Port 3\nMatch all\n  User x\n").unwrap();
+        let dir = home_with_config(b"Match user x\n  User m\nHost a\n  Include inc\nHost other\n  Include inc\n");
+        std::fs::write(dir.path().join(".ssh").join("inc"), "Port 3\nMatch localuser nobody\n  User x\n").unwrap();
         let c = load_home(dir.path());
         let r = c.resolve("a").unwrap();
         assert_eq!((r.port, r.user), (3, None));
         let at = |file: &str, line| SkippedMatch { file: file.into(), line };
         assert_eq!(r.skipped_match, vec![at("~/.ssh/config", 1), at("~/.ssh/inc", 2)]);
         assert_eq!(c.resolve("b").unwrap().skipped_match, vec![at("~/.ssh/config", 1)]);
+    }
+
+    /// A `Match` of `host` / `originalhost` / `all` is evaluated like ssh: comma lists,
+    /// case-insensitive, `host` against the HostName known at that point (expanded, else the
+    /// alias), `originalhost` against the alias, criteria ANDed. Every row is `ssh -G`'s.
+    #[test]
+    fn match_host_and_originalhost_are_evaluated() {
+        let table: &[IncludeRow] = &[
+            ("Host a\n  HostName Real.Example\nMatch host REAL.example\n  Port 5\nMatch host a\n  User ha\nMatch originalhost A\n  User oa\n", "a", ("real.example", 5, Some("oa"))),
+            ("Match host x,a\n  Port 6\n", "a", ("a", 6, None)),
+            ("Match host !a,*\n  Port 7\nMatch host *,!a\n  User neg\n", "a", ("a", 22, None)),
+            ("Match all\n  Port 8\n", "a", ("a", 8, None)),
+            // `host b` fails, so the whole line does; `user x` cannot be decided: only noted
+            ("Match host b user x\n  Port 9\nMatch user x host a\n  User ux\n", "a", ("a", 22, None)),
+            ("Host a\n  HostName %h.example\nMatch host a.example\n  Port 11\n", "a", ("a.example", 11, None)),
+            ("Match host a\n  HostName later\nMatch host later\n  Port 12\n", "a", ("later", 12, None)),
+            ("Match Host a\n  Port 13\n", "a", ("a", 13, None)),
+        ];
+        for (config, alias, (host, port, user)) in table {
+            let r = SshConfigFile::parse(config, home()).resolve(alias).unwrap();
+            assert_eq!((r.host_name.as_str(), r.port, r.user.as_deref()), (*host, *port, *user), "{config:?}");
+        }
+        let c = SshConfigFile::parse("Match host b user x\n  Port 9\nMatch user x host a\n  User ux\n", home());
+        assert_eq!(c.resolve("a").unwrap().skipped_match, vec![SkippedMatch { file: "ssh config".into(), line: 3 }]);
+    }
+
+    /// A `Match` that cannot be decided and could apply is refused when it would set the
+    /// HostName, the Port, a proxy or canonicalization (first value wins: one already set,
+    /// or a port from the form, makes it harmless); other settings are only noted.
+    #[test]
+    fn undecided_match_setting_host_or_port_is_refused() {
+        let refusal = |config: &str, port: Option<u16>| SshConfigFile::parse(config, home()).resolve_with("a", port, None).err().map(|e| e.message);
+        assert_eq!(
+            refusal("Match user x\n  HostName evil\n", None).as_deref(),
+            Some("ssh config line 2: HostName is set under a Match block TableMax does not evaluate (ssh config line 1): it could connect differently from ssh")
+        );
+        assert_eq!(
+            refusal("Match localuser nobody\n  Port 2\n", None).as_deref(),
+            Some("ssh config line 2: Port is set under a Match block TableMax does not evaluate (ssh config line 1): it could connect differently from ssh")
+        );
+        assert_eq!(refusal("Match localuser nobody\n  Port 2\n", Some(2222)), None);
+        assert_eq!(refusal("Match canonical host a\n  Port 3\n", None).map(|m| m.contains("Port is set under a Match")), Some(true));
+        assert_eq!(refusal("Match user x\n  CanonicalizeHostname yes\n", None).map(|m| m.contains("CanonicalizeHostname is set under a Match")), Some(true));
+        assert_eq!(refusal("Host a\n  HostName h1\nMatch exec \"true\"\n  HostName evil\n", None), None);
+        assert_eq!(refusal("Match host b exec \"true\"\n  HostName evil\n", None), None);
+        assert_eq!(refusal("Match user x\n  User m\n  IdentityFile ~/k\n", None), None);
+    }
+
+    /// ssh re-reads the config under the canonical name (`ssh -G`: with `CanonicalDomains
+    /// localhost`, alias `foo` gets `Host foo.localhost`'s ProxyJump): refused when in
+    /// effect, first value wins (`no` first: `ssh -G` prints `false`).
+    #[test]
+    fn canonicalize_hostname_in_effect_is_refused() {
+        let message = |config: &str| SshConfigFile::parse(config, home()).resolve("foo").err().map(|e| e.message);
+        assert_eq!(
+            message("CanonicalizeHostname yes\nCanonicalDomains localhost\nHost foo.localhost\n  ProxyJump bast\n  User canon\n").as_deref(),
+            Some("ssh config line 1: CanonicalizeHostname is set for this host, but TableMax does not support host name canonicalization: ssh could reach another host")
+        );
+        assert!(message("CanonicalizeHostname always\n").is_some());
+        assert_eq!(message("CanonicalizeHostname no\n"), None);
+        assert_eq!(message("Host other\n  CanonicalizeHostname yes\n"), None);
+        assert_eq!(message("Host foo\n  CanonicalizeHostname no\nHost *\n  CanonicalizeHostname yes\n"), None);
+    }
+
+    /// An `Include` this reader cannot read as ssh does fails `resolve` (a file it skips
+    /// could hold a ProxyJump); a pattern that matches nothing stays silent, as in ssh.
+    #[test]
+    fn includes_that_cannot_be_read_like_ssh_fail_closed() {
+        let dir = home_with_config(b"");
+        let ssh = dir.path().join(".ssh");
+        std::fs::create_dir(ssh.join("sub")).unwrap();
+        std::fs::write(ssh.join("sub").join("config"), "Host a\n  ProxyJump bastion\n").unwrap();
+        let table = [
+            ("Include */config\n", "\"*/config\": a pattern in a directory part of an Include path is not supported"),
+            ("Include sub/conf[ig]\n", "\"sub/conf[ig]\": [...] in an Include pattern is not supported"),
+            ("Include %d/x\n", "\"%d/x\": tokens and environment variables in an Include path are not supported"),
+            ("Include ${HOME}/x\n", "\"${HOME}/x\": tokens and environment variables in an Include path are not supported"),
+        ];
+        for (config, why) in table {
+            std::fs::write(ssh.join("config"), config).unwrap();
+            let e = load_home(dir.path()).resolve("a").unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Io);
+            assert_eq!(e.message, format!("cannot read the ssh config: ~/.ssh/config line 1: Include {why}"), "{config:?}");
+        }
+        std::fs::write(ssh.join("config"), "Include nothing*\nHost a\n  Port 4\n").unwrap();
+        assert_eq!(load_home(dir.path()).resolve("a").unwrap().port, 4);
+        // A chain deeper than MAX_INCLUDE_DEPTH.
+        for i in 0..=MAX_INCLUDE_DEPTH {
+            std::fs::write(ssh.join(format!("n{i}")), format!("Include n{}\n", i + 1)).unwrap();
+        }
+        std::fs::write(ssh.join("config"), "Include n0\n").unwrap();
+        let e = load_home(dir.path()).resolve("a").unwrap_err();
+        assert_eq!(e.message, format!("cannot read the ssh config: ~/.ssh/n7 line 1: Include: more than {MAX_INCLUDE_DEPTH} levels of Include are not read"));
     }
 
     /// `Include` globs like glob(3): `?` too, case-sensitive (checked with `ssh -G`).
