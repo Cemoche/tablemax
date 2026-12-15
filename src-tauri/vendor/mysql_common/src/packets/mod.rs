@@ -1617,7 +1617,11 @@ impl<'a> AuthSwitchRequest<'a> {
     }
 
     // TableMax (#794): the only change to this copy, upstream's own fix backported
-    // (blackbeam/rust_mysql_common#193, in mysql_common 0.38). The data is EOF-terminated
+    // (blackbeam/rust_mysql_common commits 279a781, PR #193, then 0c1e03d "Fix
+    // `AuthSwitchRequest::plugin_data` again", released in 0.38.2; this equals 0c1e03d without
+    // the `Sha256Password` variant, which 0.37.3 lacks). Drop this copy once mysql_async uses
+    // mysql_common 0.38.2 or later (0.38.0 has no fix; 0.38.1 breaks `caching_sha2_password`
+    // switches, it trims for native password only). The data is EOF-terminated
     // in the protocol; only the plugins whose seed the servers send as a C string (a 20-byte
     // scramble and its terminator) lose their last zero byte. Upstream trimmed it for every
     // plugin, so the random 32-byte nonce of MariaDB's `client_ed25519` lost its last byte

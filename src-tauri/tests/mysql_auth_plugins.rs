@@ -19,7 +19,8 @@ use tablemax_lib::error::{AppError, ErrorKind};
 use tablemax_lib::manager::SessionManager;
 use tablemax_lib::secrets::MemorySecretStore;
 use tablemax_lib::ssh::known_hosts::KnownHosts;
-use sha2::{Digest, Sha512};
+use sha1::Sha1;
+use sha2::{Digest, Sha256, Sha512};
 use tablemax_lib::store::{ConnectionConfig, ConnectionStore, EnvTag, PasswordMode};
 
 const PASSWORD: &str = "fake-Secret-520";
@@ -139,6 +140,56 @@ async fn ed25519_nonce_ending_in_zero_is_signed_whole() {
         assert!(
             signed_with_password(&seed, &got.packets[1]),
             "{zeros} trailing zero byte(s): the signature is not of the whole nonce"
+        );
+    }
+}
+
+/// The answer of `mysql_native_password` to `seed`: SHA1(password) XOR
+/// SHA1(seed, SHA1(SHA1(password))), as the server checks it.
+fn native_answer(seed: &[u8]) -> Vec<u8> {
+    let stage1 = Sha1::digest(PASSWORD.as_bytes());
+    let stage2 = Sha1::digest(stage1);
+    let mut h = Sha1::new();
+    h.update(seed);
+    h.update(stage2);
+    stage1.iter().zip(h.finalize()).map(|(a, b)| a ^ b).collect()
+}
+
+/// The fast-auth answer of `caching_sha2_password` to `seed`: SHA256(password) XOR
+/// SHA256(SHA256(SHA256(password)), seed).
+fn caching_sha2_answer(seed: &[u8]) -> Vec<u8> {
+    let stage1 = Sha256::digest(PASSWORD.as_bytes());
+    let stage2 = Sha256::digest(stage1);
+    let mut h = Sha256::new();
+    h.update(stage2);
+    h.update(seed);
+    stage1.iter().zip(h.finalize()).map(|(a, b)| a ^ b).collect()
+}
+
+/// #794: real servers send the 20-byte scramble of these two plugins followed by a NUL
+/// terminator. The client must answer over the 20 bytes: the backport in the vendored
+/// mysql_common keeps trimming that terminator for the plugins that have one.
+#[tokio::test]
+async fn nul_terminated_scramble_is_trimmed_for_native_and_caching_sha2() {
+    let seed = nonce(20);
+    let mut terminated = seed.clone();
+    terminated.push(0);
+    for (plugin, expected) in [
+        (&b"mysql_native_password"[..], native_answer(&seed)),
+        (&b"caching_sha2_password"[..], caching_sha2_answer(&seed)),
+    ] {
+        let (e, got) = refused(vec![
+            Step::Send(auth_switch(plugin, &terminated)),
+            Step::Recv,
+            Step::Send(err(1045, "28000", "Access denied for user 'someone'")),
+        ])
+        .await;
+        assert_eq!(e.kind, ErrorKind::Auth, "{}", e.message);
+        assert_eq!(
+            got.packets[1],
+            expected,
+            "{}: the answer is not computed over the 20 bytes",
+            String::from_utf8_lossy(plugin)
         );
     }
 }

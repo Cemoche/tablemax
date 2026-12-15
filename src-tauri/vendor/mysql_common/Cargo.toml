@@ -2,8 +2,13 @@
 # vendored by TableMax for one change only (#794): `AuthSwitchRequest::plugin_data` in
 # `src/packets/mod.rs` no longer drops the last byte of a MariaDB ed25519 nonce when it is
 # zero (marked `TableMax (#794)` there). Used through `[patch.crates-io]` in
-# `src-tauri/Cargo.toml`. Remove this copy once a released mysql_async uses mysql_common 0.38
-# or later, which has upstream's fix (blackbeam/rust_mysql_common#193).
+# `src-tauri/Cargo.toml`. The change is upstream's own fix, in two commits of
+# blackbeam/rust_mysql_common: 279a781 (PR #193, released in 0.38.1; trims for
+# `mysql_native_password` only) and 0c1e03d "Fix `AuthSwitchRequest::plugin_data` again"
+# (released in 0.38.2; completes it, so `caching_sha2_password` is trimmed too). This
+# copy equals 0c1e03d minus the `Sha256Password` variant, which 0.37.3 does not have.
+# Drop this copy once mysql_async uses mysql_common 0.38.2 or later (0.38.0 has no fix;
+# 0.38.1 breaks `caching_sha2_password` switches).
 # Only `src/` and the two licence files were kept. Otherwise as published, except: the
 # crate's dev-dependencies, build script (it builds test libraries only), build-dependencies,
 # the `test` / `nightly` features that need them, the badge and profile tables, and the mail

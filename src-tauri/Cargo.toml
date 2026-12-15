@@ -161,7 +161,8 @@ strip = true
 # mysql_common 0.37.3 with upstream's fix of `AuthSwitchRequest::plugin_data` backported
 # (#794): it dropped the last byte of a MariaDB ed25519 nonce when it was zero, and one
 # ed25519 login in 256 was refused with the right password. mysql_async (pinned above) needs
-# 0.37; the fix is in 0.38. What changed and when to drop the copy: `vendor/mysql_common/Cargo.toml`.
+# 0.37; the fix is in mysql_common 0.38.2 and later (0.38.0 has none, 0.38.1 is partial).
+# What changed and when to drop the copy: `vendor/mysql_common/Cargo.toml`.
 [patch.crates-io]
 bson = { path = "vendor/bson" }
 mysql_common = { path = "vendor/mysql_common" }
