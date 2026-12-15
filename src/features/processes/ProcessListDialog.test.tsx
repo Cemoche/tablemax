@@ -8,6 +8,7 @@ import type { KillAction, KillOutcome, KillStatement, KillTarget, ProcessInfo, P
 import { useConnections } from "../../stores/connections";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { expectModalFocus } from "../../test/modalFocus";
+import { zLayer } from "../../test/zLayer";
 import { MAX_SHOWN_PROCESSES, ProcessListDialog } from "./ProcessListDialog";
 import { forgetProcessListChoices } from "./useProcessList";
 
@@ -530,8 +531,8 @@ const serverCalls = () =>
   ]
     .sort((a, b) => a[0] - b[0])
     .map(([, name]) => name);
-/** The layer of an overlay: the number of its `z-…` class. */
-const layerOf = (el: HTMLElement) => Number(/(?:^|\s)z-(\d+)(?:\s|$)/.exec(el.className)?.[1]);
+/** The layer of an overlay: the number of its named `z-…` class, read from the scale. */
+const layerOf = (el: HTMLElement) => zLayer(el);
 
 test("kill_buttons_off_without_selection", async () => {
   killingBackend();

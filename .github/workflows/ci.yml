@@ -44,7 +44,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
       - name: Type check (the TypeScript half of pnpm lint)
-        run: pnpm exec tsc --noEmit && pnpm exec tsc -p tsconfig.node.json --noEmit
+        run: pnpm exec tsc --noEmit && pnpm exec tsc -p tsconfig.node.json --noEmit && pnpm exec tsc -p tsconfig.scripts.json
 
   layout:
     # The built frontend in a real browser engine, with a fake backend (tests/layout/, #590):
@@ -266,7 +266,7 @@ jobs:
           mode=enforce
           if [[ "$EVENT" == pull_request ]]; then
             files="$(git diff --name-only "$BASE_SHA...$HEAD_SHA")"
-            if ! grep -qxE 'src-tauri/Cargo\.lock|src-tauri/Cargo\.toml|pnpm-lock\.yaml|package\.json|deny\.toml|scripts/check-advisories\.sh' <<<"$files"; then
+            if ! grep -qxE 'src-tauri/Cargo\.lock|src-tauri/Cargo\.toml|pnpm-lock\.yaml|package\.json|deny\.toml|scripts/check-advisories\.sh|scripts/vendored-advisories\.mjs' <<<"$files"; then
               mode=warn
             fi
           fi

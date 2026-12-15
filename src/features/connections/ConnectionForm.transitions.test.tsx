@@ -406,7 +406,7 @@ describe("rule 6: Import from URL… into an open form", () => {
   test.each(mongoRows)("%s (security review of #604)", async (_name, url, password) => {
     const user = userEvent.setup();
     useConnections.setState({ items: [mongoSaved] });
-    render(<ConnectionForm connection={mongoSaved} mongodb onConnect={vi.fn()} />);
+    render(<ConnectionForm connection={mongoSaved} onConnect={vi.fn()} />);
     change(strings.form.password, "typed");
     await importUrl(user, url);
     expect(field(strings.form.password).value).toBe(password);

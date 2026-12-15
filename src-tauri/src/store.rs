@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::driver::DriverKind;
@@ -359,6 +359,17 @@ impl ConnectionStore {
         f(&conn)
     }
 
+    /// Starts a write transaction with `BEGIN IMMEDIATE`: the write lock is taken at once,
+    /// so a second writer (another instance of the app on the same `app.db`) waits for the
+    /// busy timeout at the start instead of failing halfway on a lock upgrade. Dropped
+    /// without `commit`, it rolls back. Every multi-statement write of the app store uses
+    /// it, on the connection `with_conn` / `lock` hands out: the closure is synchronous (no
+    /// `await`), the mutex is held until it returns, so nothing interleaves and a dropped
+    /// future cannot leave the transaction open.
+    pub(crate) fn write_tx(conn: &Connection) -> AppResult<Transaction<'_>> {
+        Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(io_err)
+    }
+
     fn lock(&self) -> AppResult<std::sync::MutexGuard<'_, Connection>> {
         self.conn.lock().map_err(|_| io_err("store lock poisoned"))
     }
@@ -414,6 +425,10 @@ impl ConnectionStore {
     pub fn upsert(&self, cfg: &ConnectionConfig) -> AppResult<()> {
         let json = serde_json::to_string(cfg).map_err(io_err)?;
         let conn = self.lock()?;
+        Self::upsert_on(&conn, cfg, &json)
+    }
+
+    fn upsert_on(conn: &Connection, cfg: &ConnectionConfig, json: &str) -> AppResult<()> {
         conn.execute(
             "INSERT INTO connections(id, name, config_json) VALUES(?1, ?2, ?3)
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, config_json = excluded.config_json",
@@ -421,6 +436,22 @@ impl ConnectionStore {
         )
         .map_err(io_err)?;
         Ok(())
+    }
+
+    /// [`Self::upsert`] for a connection saved from its form: the row and the end of its
+    /// "rebuilt by the repair" state (#483) are written in one transaction, so a failure
+    /// of the second leaves the row as it was.
+    fn upsert_checked(&self, cfg: &ConnectionConfig) -> AppResult<()> {
+        let json = serde_json::to_string(cfg).map_err(io_err)?;
+        let conn = self.lock()?;
+        let tx = Self::write_tx(&conn)?;
+        Self::upsert_on(&tx, cfg, &json)?;
+        tx.execute(
+            "UPDATE secret_repairs SET rebuilt_host = NULL WHERE connection_id = ?1",
+            params![cfg.id],
+        )
+        .map_err(io_err)?;
+        tx.commit().map_err(io_err)
     }
 
     /// Remembers that connection `id` was rewritten without a password (`repaired`: its
@@ -471,7 +502,7 @@ impl ConnectionStore {
     /// once. Names only, never a value.
     pub fn take_repair_notice(&self) -> AppResult<RepairNotice> {
         let conn = self.lock()?;
-        let tx = conn.unchecked_transaction().map_err(io_err)?;
+        let tx = Self::write_tx(&conn)?;
         let mut notice = RepairNotice::default();
         {
             let mut stmt = tx
@@ -520,7 +551,7 @@ impl ConnectionStore {
     /// history and its document queries, in one transaction.
     pub fn delete(&self, id: &str) -> AppResult<()> {
         let conn = self.lock()?;
-        let tx = conn.unchecked_transaction().map_err(io_err)?;
+        let tx = Self::write_tx(&conn)?;
         // Its workspaces leave the stored session first (their tabs may hold SQL text the
         // user typed); on failure the connection stays, so the delete can be retried.
         crate::session_state::forget_connection(&tx, id)?;
@@ -1193,29 +1224,70 @@ pub fn secret_follows(stored: &ConnectionConfig, next: &ConnectionConfig, kind: 
 /// or not, the other hosts) and the account includes how the password is sent (SCRAM, or
 /// PLAIN, which sends it in clear inside the connection), #597.
 pub fn same_target(a: &ConnectionConfig, b: &ConnectionConfig) -> bool {
-    let mongo = |c: &ConnectionConfig| {
-        c.mongo
-            .as_ref()
-            .map(|m| (m.srv, m.extra_hosts.clone(), m.auth_mechanism))
-    };
-    mongo(a) == mongo(b)
-        && a.kind == b.kind
-        && a.host == b.host
-        && a.port == b.port
-        && a.user == b.user
-        && a.database == b.database
-        && a.sqlite_path == b.sqlite_path
-        && match (&a.ssh, &b.ssh) {
-            (None, None) => true,
-            (Some(x), Some(y)) => {
-                x.host == y.host
-                    && x.port == y.port
-                    && x.user == y.user
-                    && x.auth == y.auth
-                    && x.key_file == y.key_file
-            }
-            _ => false,
+    Target::of(a) == Target::of(b)
+}
+
+/// Host, port, user, auth method and key file of the SSH server, in a [`Target`].
+type SshTarget<'a> = (&'a str, Option<u16>, Option<&'a str>, SshAuth, Option<&'a str>);
+
+/// What [`same_target`] compares of a config, and nothing else: the server account (engine,
+/// host or socket, port, user, configured database, SQLite file, MongoDB topology and
+/// mechanism) and the SSH server it is reached through. TLS settings are not part of it.
+#[derive(PartialEq, Serialize)]
+struct Target<'a> {
+    kind: DriverKind,
+    host: &'a str,
+    port: u16,
+    user: &'a str,
+    database: Option<&'a str>,
+    sqlite_path: Option<&'a str>,
+    ssh: Option<SshTarget<'a>>,
+    /// SRV record or not, the other hosts, the auth mechanism.
+    mongo: Option<(bool, &'a [String], MongoAuth)>,
+}
+
+impl<'a> Target<'a> {
+    fn of(c: &'a ConnectionConfig) -> Self {
+        Self {
+            kind: c.kind,
+            host: &c.host,
+            port: c.port,
+            user: &c.user,
+            database: c.database.as_deref(),
+            sqlite_path: c.sqlite_path.as_deref(),
+            ssh: c.ssh.as_ref().map(|s| {
+                (
+                    s.host.as_str(),
+                    s.port,
+                    s.user.as_deref(),
+                    s.auth,
+                    s.key_file.as_deref(),
+                )
+            }),
+            mongo: c
+                .mongo
+                .as_ref()
+                .map(|m| (m.srv, m.extra_hosts.as_slice(), m.auth_mechanism)),
         }
+    }
+}
+
+/// An opaque name of `cfg`'s target (#768): equal for two configs exactly when
+/// [`same_target`] holds (a SHA-256 of what it compares, in hex). A workspace reports it
+/// (`WorkspaceInfo.target`) and a table tab sends back the one it was opened on with its
+/// commits, so that changes made on one server are never written to another one that the
+/// saved connection was edited to reach.
+pub fn target_id(cfg: &ConnectionConfig) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    // A tuple of fixed fields in JSON: no two different targets serialize alike.
+    let json = serde_json::to_vec(&Target::of(cfg)).expect("a target always serializes");
+    Sha256::digest(&json)
+        .iter()
+        .fold(String::with_capacity(64), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
 }
 
 /// Saves `cfg` (assigning an id when empty), its DB password per `password_mode` and
@@ -1310,12 +1382,17 @@ pub fn save_connection(
             _ => secrets.delete(&key)?,
         }
     }
-    store.upsert(&cfg)?;
-    // Saved from its form: a connection the repair rebuilt was checked (#483).
-    store.with_conn(|c| {
-        c.execute("UPDATE secret_repairs SET rebuilt_host = NULL WHERE connection_id = ?1", params![cfg.id])
-            .map_err(io_err)
-    })?;
+    // Saved from its form: a connection the repair rebuilt was checked (#483); the row and
+    // that flag go in one transaction.
+    if let Err(e) = store.upsert_checked(&cfg) {
+        if fresh {
+            // A new id nobody can reach: its secrets would stay in the keyring for good.
+            for kind in SecretKind::ALL {
+                let _ = secrets.delete(&SecretKey::new(cfg.id.clone(), kind));
+            }
+        }
+        return Err(e);
+    }
     Ok(cfg)
 }
 
@@ -1391,21 +1468,131 @@ mod tests {
         ConnectionStore::open(&dir.path().join("sub").join("app.db")).unwrap()
     }
 
+    /// Rows of `table` for connection `id`.
+    fn count(store: &ConnectionStore, table: &str, id: &str) -> i64 {
+        store
+            .with_conn(|c| {
+                c.query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE connection_id = ?1"),
+                    params![id],
+                    |r| r.get(0),
+                )
+                .map_err(io_err)
+            })
+            .unwrap()
+    }
+
+    /// Runs `sql` on the store (a fixture: rows, or a trigger that makes one write fail).
+    fn exec(store: &ConnectionStore, sql: &str) {
+        store.with_conn(|c| c.execute_batch(sql).map_err(io_err)).unwrap();
+    }
+
     #[test]
     fn delete_is_one_transaction() {
         let dir = tempfile::tempdir().unwrap();
         let store = open(&dir);
         let sec = MemorySecretStore::new();
         let c = save_connection(&store, &sec, cfg("a", PasswordMode::Ask), None, None).unwrap();
-        store
-            .with_conn(|c| c.execute_batch("DROP TABLE query_history").map_err(io_err))
-            .unwrap();
-        assert!(store.delete(&c.id).is_err());
-        assert_eq!(
-            store.get(&c.id).unwrap().name,
-            "a",
-            "the history delete failed: the row stays"
+        let id = c.id.clone();
+        exec(
+            &store,
+            &format!(
+                "INSERT INTO boards(id, connection_id, name, json, updated_at) VALUES('b', '{id}', 'n', '{{}}', 1);
+                 INSERT INTO secret_repairs(connection_id) VALUES('{id}');
+                 INSERT INTO query_history(connection_id, sql, executed_at) VALUES('{id}', 'select 1', 1);
+                 INSERT INTO mongo_queries(connection_id, \"database\", collection, query_json, used_at)
+                     VALUES('{id}', 'd', 'c', '{{}}', 1);
+                 INSERT INTO session_state(id, version, json, saved_at)
+                     VALUES(1, 1, '{{\"version\":1,\"activeWorkspaceIndex\":null,\"workspaces\":[{{\"connectionId\":\"{id}\",\"tabs\":[]}}]}}', 1);"
+            ),
         );
+        // The LAST statement fails: every earlier one (session, boards, repairs, row, history)
+        // must be undone.
+        exec(
+            &store,
+            "CREATE TRIGGER no_mongo_delete BEFORE DELETE ON mongo_queries
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        );
+        assert!(store.delete(&id).is_err());
+        assert_eq!(store.get(&id).unwrap().name, "a", "the row stays");
+        for table in ["boards", "secret_repairs", "query_history", "mongo_queries"] {
+            assert_eq!(count(&store, table, &id), 1, "{table} untouched");
+        }
+        let session = crate::session_state::load_session(&store).unwrap().unwrap();
+        assert!(session.contains(&id), "the session still holds its workspace");
+        // Without the failure the same call removes everything.
+        exec(&store, "DROP TRIGGER no_mongo_delete");
+        store.delete(&id).unwrap();
+        assert!(!store.exists(&id).unwrap());
+        for table in ["boards", "secret_repairs", "query_history", "mongo_queries"] {
+            assert_eq!(count(&store, table, &id), 0, "{table} emptied");
+        }
+    }
+
+    #[test]
+    fn repair_notice_is_not_marked_shown_when_the_update_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = MemorySecretStore::new();
+        let c = save_connection(&store, &sec, cfg("a", PasswordMode::Ask), None, None).unwrap();
+        store.remember_repair(&c.id, true, false).unwrap();
+        exec(
+            &store,
+            "CREATE TRIGGER no_shown BEFORE UPDATE ON secret_repairs
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        );
+        assert!(store.take_repair_notice().is_err());
+        exec(&store, "DROP TRIGGER no_shown");
+        assert_eq!(store.take_repair_notice().unwrap().repaired, ["a"], "still due");
+        assert!(store.take_repair_notice().unwrap().repaired.is_empty(), "then shown once");
+    }
+
+    #[test]
+    fn form_save_is_one_transaction_and_a_new_one_leaves_no_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = MemorySecretStore::new();
+        let c = save_connection(&store, &sec, cfg("a", PasswordMode::Ask), None, None).unwrap();
+        store.remember_rebuilt(&c.id, true, false, Some("new.example")).unwrap();
+        exec(
+            &store,
+            "CREATE TRIGGER no_clear BEFORE UPDATE ON secret_repairs
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        );
+        // The row is written first, then the flag cleared: the failure must undo the row.
+        let mut edited = c.clone();
+        edited.name = "edited".into();
+        assert!(save_connection(&store, &sec, edited, None, None).is_err());
+        assert_eq!(store.get(&c.id).unwrap().name, "a", "the row is as it was");
+        assert!(store.is_rebuilt(&c.id).unwrap());
+
+        // A new connection whose row cannot be written leaves no secret under its new id.
+        exec(
+            &store,
+            "CREATE TRIGGER no_insert BEFORE INSERT ON connections
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        );
+        let fresh = cfg("b", PasswordMode::Keyring);
+        assert!(save_connection(&store, &sec, fresh, Some("pw".into()), None).is_err());
+        assert!(sec.is_empty(), "the secret written before the row is removed again");
+    }
+
+    #[test]
+    fn write_tx_takes_the_write_lock_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let other = Connection::open(dir.path().join("sub").join("app.db")).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        store
+            .with_conn(|conn| {
+                let tx = ConnectionStore::write_tx(conn)?;
+                // A second writer is refused when it starts, before it did anything.
+                assert!(other.execute_batch("BEGIN IMMEDIATE").is_err());
+                drop(tx); // dropped without commit: rolled back, lock released
+                Ok(())
+            })
+            .unwrap();
+        other.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").unwrap();
     }
 
     #[test]
@@ -1986,6 +2173,61 @@ mod tests {
         let mut d = a.clone();
         d.ssh = None;
         assert!(!same_identity(&a, &d));
+    }
+
+    /// #768: the target id is the same exactly when `same_target` holds: every field it
+    /// compares changes the id, and nothing else (name, color, tag, TLS, secret modes,
+    /// safe mode, Mongo auth source) does.
+    #[test]
+    fn target_id_follows_same_target() {
+        let base = ConnectionConfig {
+            database: Some("app".into()),
+            ..ssh_cfg(SshAuth::Key)
+        };
+        type Edit = fn(&mut ConnectionConfig);
+        let other: [Edit; 13] = [
+            |c| c.host = "db2.example.com".into(),
+            |c| c.port += 1,
+            |c| c.user = "other".into(),
+            |c| c.database = Some("app2".into()),
+            |c| c.database = None,
+            |c| c.sqlite_path = Some("/tmp/x.db".into()),
+            |c| c.kind = DriverKind::MySql,
+            |c| c.ssh = None,
+            |c| c.ssh.as_mut().unwrap().host = "bastion2".into(),
+            |c| c.ssh.as_mut().unwrap().port = Some(2222),
+            |c| c.ssh.as_mut().unwrap().user = Some("u2".into()),
+            |c| c.ssh.as_mut().unwrap().auth = SshAuth::Agent,
+            |c| c.ssh.as_mut().unwrap().key_file = Some("/tmp/other_key".into()),
+        ];
+        let same: [Edit; 6] = [
+            |c| c.name = "renamed".into(),
+            |c| c.color = "#000".into(),
+            |c| c.env_tag = EnvTag::Prod,
+            |c| c.ssl.mode = SslMode::VerifyFull,
+            |c| c.password_mode = PasswordMode::Ask,
+            |c| c.ssh.as_mut().unwrap().secret_mode = PasswordMode::Ask,
+        ];
+        let id = target_id(&base);
+        assert_eq!(id.len(), 64);
+        for (i, edit) in other.iter().enumerate() {
+            let mut c = base.clone();
+            edit(&mut c);
+            assert!(!same_target(&base, &c), "other {i}");
+            assert_ne!(target_id(&c), id, "other {i}");
+        }
+        for (i, edit) in same.iter().enumerate() {
+            let mut c = base.clone();
+            edit(&mut c);
+            assert!(same_target(&base, &c), "same {i}");
+            assert_eq!(target_id(&c), id, "same {i}");
+        }
+        // Two fields never stand for each other: user "a" + host "b" is not user "ab".
+        let mut x = base.clone();
+        (x.host, x.user) = ("ab".into(), String::new());
+        let mut y = base.clone();
+        (y.host, y.user) = ("a".into(), "b".into());
+        assert_ne!(target_id(&x), target_id(&y));
     }
 
     const MODES: [SslMode; 5] = [
