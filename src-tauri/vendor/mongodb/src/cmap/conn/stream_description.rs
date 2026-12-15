@@ -67,7 +67,10 @@ impl StreamDescription {
                 .max_write_batch_size
                 .unwrap_or(100_000),
             hello_ok: reply.command_response.hello_ok.unwrap_or(false),
-            max_message_size_bytes: reply.command_response.max_message_size_bytes,
+            // TableMax (#770): never above the driver's own 48 MiB, whatever the server says.
+            max_message_size_bytes: crate::tablemax::cap_message_size(
+                reply.command_response.max_message_size_bytes,
+            ),
             service_id: reply.command_response.service_id,
         }
     }

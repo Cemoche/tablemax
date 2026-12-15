@@ -211,12 +211,21 @@ fn num_decimal_digits(mut n: usize) -> usize {
 pub(crate) fn read_document_bytes<R: Read>(mut reader: R) -> Result<Vec<u8>> {
     let length = Checked::new(reader.read_i32_sync()?);
 
-    let mut bytes = Vec::with_capacity(length.try_into()?);
+    // TableMax (#770): a bounded first step, then growth with the bytes read, never the
+    // length the document claims; a document longer than what is left is an error.
+    let claimed: usize = length.try_into()?;
+    let mut bytes = Vec::with_capacity(claimed.min(crate::tablemax::FIRST_STEP));
     bytes.write_all(&length.try_into::<u32>()?.to_le_bytes())?;
 
     reader
         .take((length - 4).try_into()?)
         .read_to_end(&mut bytes)?;
+    if bytes.len() != claimed {
+        return Err(Error::invalid_response(format!(
+            "a document claims {claimed} bytes, but only {} were left",
+            bytes.len()
+        )));
+    }
 
     Ok(bytes)
 }

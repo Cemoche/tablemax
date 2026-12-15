@@ -119,7 +119,10 @@ impl Message {
         max_message_size_bytes: Option<i32>,
     ) -> Result<Self> {
         let header = Header::read_from(&mut reader).await?;
-        let max_len = max_message_size_bytes.unwrap_or(DEFAULT_MAX_MESSAGE_SIZE_BYTES);
+        // TableMax (#770): capped here too, whatever limit the caller passes.
+        let max_len = crate::tablemax::cap_message_size(
+            max_message_size_bytes.unwrap_or(DEFAULT_MAX_MESSAGE_SIZE_BYTES),
+        );
         if header.length > max_len {
             return Err(ErrorKind::InvalidResponse {
                 message: format!("Message length {} over maximum {}", header.length, max_len),
@@ -153,8 +156,8 @@ impl Message {
     ) -> Result<Self> {
         let length = Checked::<usize>::try_from(header.length)?;
         let length_remaining = length - Header::LENGTH;
-        let mut buf = vec![0u8; length_remaining.get()?];
-        reader.read_exact(&mut buf).await?;
+        // TableMax (#770): memory grows with the bytes received, not the length announced.
+        let buf = crate::tablemax::read_body(&mut reader, length_remaining.get()?).await?;
         let reader = buf.as_slice();
 
         Self::read_op_common(reader, length_remaining.get()?, header)
@@ -166,8 +169,8 @@ impl Message {
     ) -> Result<Self> {
         let length = Checked::<usize>::try_from(header.length)?;
         let length_remaining = length - Header::LENGTH;
-        let mut buffer = vec![0u8; length_remaining.get()?];
-        reader.read_exact(&mut buffer).await?;
+        // TableMax (#770): memory grows with the bytes received, not the length announced.
+        let buffer = crate::tablemax::read_body(&mut reader, length_remaining.get()?).await?;
         let mut compressed = buffer.as_slice();
 
         let original_opcode = compressed.read_i32_sync()?;
@@ -401,7 +404,8 @@ impl Message {
     }
 }
 
-const DEFAULT_MAX_MESSAGE_SIZE_BYTES: i32 = 48 * 1024 * 1024;
+// TableMax (#770): `pub(crate)`, the cap of `crate::tablemax`.
+pub(crate) const DEFAULT_MAX_MESSAGE_SIZE_BYTES: i32 = 48 * 1024 * 1024;
 
 bitflags! {
     /// Represents the bitwise flags for an OP_MSG as defined in the spec.

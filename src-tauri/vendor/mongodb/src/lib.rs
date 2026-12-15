@@ -13,6 +13,10 @@
     clippy::match_like_matches_macro,
     clippy::derive_partial_eq_without_eq
 )]
+// TableMax (#770): a path dependency's warnings are not capped as a crates.io one's are; this
+// copy stays as published apart from its bound on reply sizes (`tablemax.rs`), so its warnings
+// are left alone.
+#![allow(warnings)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![cfg_attr(test, type_length_limit = "80000000")]
 #![doc(html_root_url = "https://docs.rs/mongodb/3.9.1")]
@@ -53,6 +57,8 @@ mod search_index;
 mod selection_criteria;
 mod serde_util;
 mod srv;
+// TableMax (#770): the bound on the size of a reply and on what is set aside for it.
+mod tablemax;
 #[cfg(feature = "sync")]
 pub mod sync;
 #[cfg(test)]
