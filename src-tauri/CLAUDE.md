@@ -191,6 +191,27 @@ only when neither its body nor its headers carry a workspace, session or job id
 (`window_guard::tests::every_registered_command_is_guarded` fails otherwise). tauri is
 pinned to an exact version in `Cargo.toml` because of that guard.
 
+## Vendored crates (`vendor/`)
+
+Two crates are copies used through `[patch.crates-io]` in `Cargo.toml`, each the published
+`.crate` with a small patch whose every hunk is marked, described in one module that lists the
+files it touches; the header of each copy's `Cargo.toml` says what else was left out.
+cargo-deny does not check a path dependency: `scripts/vendored-advisories.mjs` does (its
+`VENDORED` list must match the copies, a test checks it).
+
+- `vendor/bson` 2.15.0 (#619, `TableMax (#619)`, `src/nesting.rs`): a nesting limit when
+  decoding. Dropped for a bson 3.x release with its own limit (#671).
+- `vendor/mongodb` 3.9.1 (#770, `TableMax (#770)`, `src/tablemax.rs`): no reply read past the
+  driver's own 48 MiB whatever a handshake announces (capped where the limit is stored and
+  where a reply is read), reply bodies and documents set aside by the bytes received, never
+  by the length announced. `tests/mongo_reply_size.rs` checks it. Dropped once a released
+  driver bounds this itself (#777). At a driver bump before that: download the new `.crate`,
+  check its SHA-256 against the checksum crates.io lists (the one `Cargo.lock` had), replace
+  `src/` (without its `#[cfg(test)]`-only files) and `README.md`, rewrite `Cargo.toml` the
+  same way (no dev-dependencies, no mail addresses), re-apply every marked hunk (a diff of the
+  old copy against the old published `src/` gives them), update `VENDORED`, and run
+  `tests/mongo_reply_size.rs` and the MongoDB suites. Never run rustfmt over a copy.
+
 ## Errors
 
 - Every fallible path returns `AppResult<T>` = `Result<T, AppError>`.
