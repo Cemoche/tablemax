@@ -25,6 +25,7 @@ import { type KeymapActionId, effectiveShortcuts } from "../../lib/keymap";
 import { isModKey } from "../../lib/platform";
 import { matchCombination, typesCharacter } from "../../lib/shortcuts";
 import { strings } from "../../lib/strings";
+import { onModalOpen } from "../../lib/useModalFocus";
 import type { CellValue, ResultSet, SortDir } from "../../lib/types";
 import { useGridViews } from "../../stores/gridViews";
 import { useSettings } from "../../stores/settings";
@@ -354,6 +355,23 @@ export function DataGrid({
     shown.current = { data, signature };
     closeEditor.current?.();
   }, [data, signature]);
+
+  // A dialog opening (Open anything, Settings…) cancels an open cell editor: Glide draws it in
+  // a portal above every layer, so it would stay over the dialog. Closing it makes Glide
+  // refocus the grid, so the focus the dialog already holds is put back once Glide is done.
+  useEffect(
+    () =>
+      onModalOpen(() => {
+        const close = closeEditor.current;
+        if (!close) return;
+        const held = document.activeElement;
+        close();
+        setTimeout(() => {
+          if (held instanceof HTMLElement && held.isConnected && held.closest('[aria-modal="true"]')) held.focus();
+        }, 0);
+      }),
+    [],
+  );
 
   // Widths from the loaded page (not its pending edits: the columns do not jump while typing),
   // measured again once the data font changed or loaded.
