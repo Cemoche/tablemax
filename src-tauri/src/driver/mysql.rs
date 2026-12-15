@@ -2862,9 +2862,22 @@ struct MyIndex {
 // other table (`r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA`), even when that column has a
 // constant of its own (#523). MySQL 8 reads its data dictionary through indexes either way.
 
-/// Tables and views of a database (`list_objects`).
+/// Tables and views of a database (`list_objects`). The reader keeps `BASE TABLE`,
+/// MariaDB's `SYSTEM VERSIONED` (a table with history, #545) and `VIEW`; a sequence, a
+/// temporary table (MariaDB 11.2+ lists the session's own) and anything else stays out.
 const LIST_OBJECTS_SQL: &str = "SELECT CAST(TABLE_NAME AS CHAR), CAST(TABLE_TYPE AS CHAR) \
      FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?";
+
+/// What the object list and the completion catalog show for a `TABLE_TYPE`: a table for a
+/// base or a system-versioned table, a view; `None` for anything else (`SEQUENCE`,
+/// `TEMPORARY`, `TEMPORARY SEQUENCE`, `SYSTEM VIEW`).
+fn listed_kind(table_type: &str) -> Option<ObjectKind> {
+    match table_type {
+        "BASE TABLE" | "SYSTEM VERSIONED" => Some(ObjectKind::Table),
+        "VIEW" => Some(ObjectKind::View),
+        _ => None,
+    }
+}
 
 /// The server's row estimate of one table (`count_rows`); NULL for a view.
 const TABLE_ROWS_SQL: &str = "SELECT TABLE_ROWS FROM information_schema.TABLES \
@@ -2874,13 +2887,14 @@ const TABLE_ROWS_SQL: &str = "SELECT TABLE_ROWS FROM information_schema.TABLES \
 /// (its type, no column), then one for each of its columns, in definition order. A union,
 /// not `TABLES LEFT JOIN COLUMNS` (which kept objects without columns, such as a view whose
 /// base table was dropped): MariaDB read the columns of every database for the inner side
-/// of that join. `COLUMNS` also lists the columns of objects that are neither a table nor a
-/// view (sequences, system-versioned tables): the reader drops those.
+/// of that join. Tables are `BASE TABLE`s and MariaDB's system-versioned tables (#545; their
+/// implicit `ROW_START` / `ROW_END` are not in `COLUMNS`). `COLUMNS` also lists the columns
+/// of objects that are neither a table nor a view (sequences): the reader drops those.
 const CATALOG_SQL: &str = "SELECT CAST(TABLE_NAME AS CHAR) AS t, CAST(TABLE_TYPE AS CHAR) AS ty, \
      NULL AS c, NULL AS ct, 0 AS pos \
      FROM information_schema.TABLES \
      WHERE TABLE_SCHEMA = ? AND BINARY TABLE_SCHEMA = BINARY ? \
-     AND TABLE_TYPE IN ('BASE TABLE', 'VIEW') \
+     AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED', 'VIEW') \
      UNION ALL \
      SELECT CAST(TABLE_NAME AS CHAR), NULL, CAST(COLUMN_NAME AS CHAR), \
      CAST(COLUMN_TYPE AS CHAR), ORDINAL_POSITION \
@@ -2929,10 +2943,45 @@ const FOREIGN_KEYS_SQL: &str = "SELECT CAST(k.CONSTRAINT_NAME AS CHAR), \
      AND k.REFERENCED_TABLE_NAME IS NOT NULL \
      ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION";
 
-/// Functions and procedures of a database (`list_routines`).
+/// Functions and procedures of a database (`list_routines`), sorted by the reader
+/// ([`routines_of`]). No `ORDER BY`: with one (a filesort), MariaDB 11.4 fills `ROUTINES`
+/// from every row of `mysql.proc`; without, it reads that database's rows only, through the
+/// key of `mysql.proc` (#545, measured with the `Handler_read_%` counters; 10.11.2 is the
+/// first version that looks the database up at all, older ones read every row either way).
+/// MySQL 8 reads its data dictionary through an index either way.
 const ROUTINES_SQL: &str = "SELECT CAST(ROUTINE_NAME AS CHAR), CAST(ROUTINE_TYPE AS CHAR) \
-     FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? \
-     ORDER BY ROUTINE_NAME";
+     FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ?";
+
+/// The routines of `db` from the rows of [`ROUTINES_SQL`] (name, `ROUTINE_TYPE`): a
+/// `PROCEDURE` is a procedure, anything else a function, as before #545 (MariaDB's
+/// `PACKAGE` and `PACKAGE BODY` too: #701). Sorted by name
+/// without regard to case, as `ORDER BY ROUTINE_NAME` did under the view's case-insensitive
+/// collation, then exactly, then procedures after functions: the same order whatever order
+/// the server sends.
+fn routines_of(db: &str, rows: Vec<(String, String)>) -> Vec<DbRoutine> {
+    let mut out: Vec<DbRoutine> = rows
+        .into_iter()
+        .map(|(name, ty)| DbRoutine {
+            schema: Some(db.to_string()),
+            name,
+            kind: if ty.eq_ignore_ascii_case("PROCEDURE") {
+                RoutineKind::Procedure
+            } else {
+                RoutineKind::Function
+            },
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| {
+                matches!(a.kind, RoutineKind::Procedure).cmp(&matches!(b.kind, RoutineKind::Procedure))
+            })
+    });
+    out
+}
 
 /// What a bound parameter of a [`one_database_reads`] statement is.
 #[doc(hidden)]
@@ -3023,6 +3072,64 @@ mod one_database_reads_tests {
             assert_eq!(fk.matches(part).count(), 1, "{part}");
         }
         assert_eq!(CATALOG_SQL.matches("JOIN").count(), 0);
+    }
+
+    /// #545: an `ORDER BY` on `ROUTINES` makes MariaDB read every row of `mysql.proc`.
+    #[test]
+    fn routines_read_is_not_sorted_by_the_server() {
+        for version in VERSIONS {
+            for (name, sql, _) in one_database_reads(version) {
+                if sql.contains("information_schema.ROUTINES") {
+                    assert!(!sql.contains("ORDER BY"), "{name}: {sql}");
+                }
+            }
+        }
+    }
+
+    /// The catalog and the object list keep tables (base and system-versioned) and views,
+    /// nothing else (#545).
+    #[test]
+    fn listed_kinds() {
+        assert_eq!(listed_kind("BASE TABLE"), Some(ObjectKind::Table));
+        assert_eq!(listed_kind("SYSTEM VERSIONED"), Some(ObjectKind::Table));
+        assert_eq!(listed_kind("VIEW"), Some(ObjectKind::View));
+        for other in ["SEQUENCE", "TEMPORARY", "TEMPORARY SEQUENCE", "SYSTEM VIEW", ""] {
+            assert_eq!(listed_kind(other), None, "{other}");
+        }
+        assert!(CATALOG_SQL.contains("TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED', 'VIEW')"));
+    }
+
+    /// Server types to the contract's kinds, and one order whatever order the rows come in.
+    #[test]
+    fn routines_mapped_and_sorted() {
+        let row = |n: &str, t: &str| (n.to_string(), t.to_string());
+        let rows = vec![
+            row("b_proc", "PROCEDURE"),
+            row("Same", "PROCEDURE"),
+            row("a_func", "FUNCTION"),
+            row("same", "FUNCTION"),
+            row("Same", "FUNCTION"),
+            row("lower", "procedure"),
+        ];
+        let want = [
+            ("a_func", RoutineKind::Function),
+            ("b_proc", RoutineKind::Procedure),
+            ("lower", RoutineKind::Procedure),
+            ("Same", RoutineKind::Function),
+            ("Same", RoutineKind::Procedure),
+            ("same", RoutineKind::Function),
+        ];
+        let mut reversed = rows.clone();
+        reversed.reverse();
+        for input in [rows, reversed] {
+            let got = routines_of("db", input);
+            let got: Vec<(&str, RoutineKind)> =
+                got.iter().map(|r| (r.name.as_str(), r.kind)).collect();
+            assert_eq!(got, want);
+        }
+        assert!(routines_of("db", vec![row("f", "FUNCTION")])
+            .iter()
+            .all(|r| r.schema.as_deref() == Some("db")));
     }
 }
 
@@ -3872,11 +3979,7 @@ impl SessionBase for MySession {
         let mut out: Vec<DbObject> = rows
             .into_iter()
             .filter_map(|(name, ty)| {
-                let kind = match ty.as_str() {
-                    "BASE TABLE" => ObjectKind::Table,
-                    "VIEW" => ObjectKind::View,
-                    _ => return None,
-                };
+                let kind = listed_kind(&ty)?;
                 Some(DbObject {
                     schema: Some(db.clone()),
                     name,
@@ -3944,11 +4047,9 @@ impl SessionBase for MySession {
         for (table, ty, column, col_type, _position) in rows {
             match (ty, column) {
                 (Some(ty), _) => {
-                    let kind = if ty == "VIEW" {
-                        ObjectKind::View
-                    } else {
-                        ObjectKind::Table
-                    };
+                    // The statement lists nothing else; a type it does not know is a table,
+                    // as before.
+                    let kind = listed_kind(&ty).unwrap_or(ObjectKind::Table);
                     listed = Some((table.clone(), kind));
                     grouped.push((table, kind, None));
                 }
@@ -4151,18 +4252,7 @@ impl Session for MySession {
         let rows: Vec<(String, String)> = self
             .exec_rows(ROUTINES_SQL, (db.clone(),))
             .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(name, ty)| DbRoutine {
-                schema: Some(db.clone()),
-                name,
-                kind: if ty.eq_ignore_ascii_case("PROCEDURE") {
-                    RoutineKind::Procedure
-                } else {
-                    RoutineKind::Function
-                },
-            })
-            .collect())
+        Ok(routines_of(&db, rows))
     }
 
     async fn stream_rows(&self, stmt: &Statement, out: super::RowSender) -> AppResult<u64> {
