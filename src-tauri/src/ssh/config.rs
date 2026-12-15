@@ -34,6 +34,9 @@ struct Origin {
     line: usize,
 }
 
+/// A value of the config and where it comes from.
+type Setting<'a> = (&'a String, &'a Origin);
+
 /// A `Match` line that was read but not evaluated (`file` as in messages, 1-based `line`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SkippedMatch {
@@ -424,7 +427,7 @@ impl SshConfigFile {
         let mut identities: Vec<(&String, &Origin)> = Vec::new();
         // ssh keeps one proxy: the first ProxyJump unless a ProxyCommand came first, the
         // first ProxyCommand unless a ProxyJump other than `none` came first (`ssh -G`).
-        let (mut jump, mut command): (Option<(&String, &Origin)>, Option<(&String, &Origin)>) = (None, None);
+        let (mut jump, mut command): (Option<Setting>, Option<Setting>) = (None, None);
         let is_none = |v: &str| v.eq_ignore_ascii_case("none");
         for block in self.blocks.iter().filter(|b| Self::block_applies(b, alias)) {
             for (key, value, origin) in &block.options {
@@ -579,6 +582,11 @@ mod tests {
     fn home() -> &'static Path {
         Path::new("/home/u")
     }
+
+    /// (config, alias, (hostname, port, user) expected).
+    type IncludeRow = (&'static str, &'static str, (&'static str, u16, Option<&'static str>));
+    /// (config, alias, (line, keyword) of the expected refusal).
+    type ProxyRow = (&'static str, &'static str, Option<(usize, &'static str)>);
 
     /// The expanded identity files, every one expected to be valid.
     fn paths(r: &ResolvedHost) -> Vec<PathBuf> {
@@ -970,7 +978,7 @@ mod tests {
         std::fs::write(ssh.join("inner"), "Host a\n  User nested\n").unwrap();
         std::fs::write(ssh.join("mid"), "Include inner\nHost *\n  Port 7\n").unwrap();
         // (config, alias, (hostname, port, user) as `ssh -G` prints them; None = no User)
-        let table: &[(&str, &str, (&str, u16, Option<&str>))] = &[
+        let table: &[IncludeRow] = &[
             // (a) an Include inside a block that does not apply never matches
             ("Host other\n  Include inc\nHost a\n  User ua\n", "a", ("a", 22, Some("ua"))),
             // (b) after a top-level Include, the global section goes on
@@ -994,7 +1002,7 @@ mod tests {
     #[test]
     fn proxy_jump_and_command_are_refused_when_in_effect() {
         // (config, alias, Some((line, keyword)) of the refusal, None = resolves)
-        let table: &[(&str, &str, Option<(usize, &str)>)] = &[
+        let table: &[ProxyRow] = &[
             ("Host *\n  ProxyJump bastion\n", "a", Some((2, "ProxyJump"))),
             ("Host *\n  ProxyCommand nc %h %p\n", "a", Some((2, "ProxyCommand"))),
             ("Host a\n  ProxyJump none\nHost *\n  ProxyJump bastion\n", "a", None),
