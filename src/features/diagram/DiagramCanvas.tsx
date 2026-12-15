@@ -46,6 +46,9 @@ export const MOVED_MS = 500;
 /** Names a spoken list of relationships gives at most. */
 const MAX_NAMES = 3;
 
+/** One printable character (a letter, digit, punctuation or symbol of any script), not a space or a control. */
+const isPrintable = (key: string): boolean => [...key].length === 1 && /^[^\p{C}\p{Z}]$/u.test(key);
+
 const ARROWS: Record<string, Dir> = { ArrowLeft: "left", ArrowRight: "right", ArrowUp: "up", ArrowDown: "down" };
 
 /** A node's name as a screen reader hears it: bounded and cleaned like the drawing's. */
@@ -177,6 +180,15 @@ interface Live {
   spaceUsed: boolean;
   /** Says "moved" once the Shift + arrow keys rest. */
   movedTimer: ReturnType<typeof setTimeout> | null;
+  /** The table moved by the keys and not saved yet: saved once the keys rest. */
+  saveId: string | null;
+  saveTimer: ReturnType<typeof setTimeout> | null;
+}
+
+/** The live region's message; `n` counts the times the same one was said in a row. */
+interface Said {
+  text: string;
+  n: number;
 }
 
 /**
@@ -198,7 +210,7 @@ interface Live {
  * and relationships) with the canvas hidden from assistive technology. Arrows move the focus
  * to the nearest table that way (`spatialNav`), the view following it; Home / End; Enter opens;
  * Space selects; Shift + arrows move the table; + = - zoom, 0 fits; Escape clears the
- * selection; a letter or digit goes to the find field. Never with Ctrl, Alt or Meta, which
+ * selection; any other printable character goes to the find field. Never with Ctrl, Alt or Meta, which
  * stay the app's shortcuts; Tab and Shift+Tab leave.
  */
 export function DiagramCanvas(props: DiagramCanvasProps) {
@@ -229,12 +241,17 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
     pointerFocus: false,
     spaceUsed: false,
     movedTimer: null,
+    saveId: null,
+    saveTimer: null,
   }).current;
   const uid = useId();
   /** The focused table, rendered as the list box's one option (the live copy is `live.focused`). */
   const [focused, setFocusedState] = useState<string | null>(null);
   /** The polite live region's text: what moving the focus does not say by itself. */
-  const [said, setSaid] = useState("");
+  const [said, setSaidState] = useState<Said>({ text: "", n: 0 });
+  /** An identical message right after another changes the DOM (a trailing no-break space on every other one). */
+  const setSaid = (text: string) =>
+    setSaidState((prev) => (text === "" ? (prev.text === "" ? prev : { text: "", n: 0 }) : { text, n: prev.text === text ? prev.n + 1 : 0 }));
 
   // ---- What is shown ----
 
@@ -324,6 +341,8 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
     if (id !== live.focused) {
       live.focused = id;
       setFocusedState(id);
+      // What was said about the table the focus leaves (no table that way...) is stale.
+      setSaid("");
       surfaceRef.current?.invalidate();
     }
     if (id === null || !follow) return;
@@ -356,6 +375,15 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
     if (live.movedTimer !== null) clearTimeout(live.movedTimer);
     live.movedTimer = null;
     setSaid(text);
+  };
+
+  /** Saves the table the keys moved (once they rest, before another table is pressed, on unmount). */
+  const flushSave = () => {
+    if (live.saveTimer !== null) clearTimeout(live.saveTimer);
+    live.saveTimer = null;
+    const id = live.saveId;
+    live.saveId = null;
+    if (id !== null) cb.current.onMoveEnd(id);
   };
 
   // ---- Gestures ----
@@ -440,6 +468,7 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
 
   const onPointerDown = (e: PointerEvent<HTMLDivElement>) => {
     stopCentring();
+    flushSave();
     if (live.gesture) return;
     const at = point(e);
     if (live.space) live.spaceUsed = true;
@@ -537,16 +566,21 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
   const moveFocused = (dir: Dir) => {
     const id = live.focused;
     const node = id !== null ? shownScene().byId.get(id) : undefined;
-    if (!node || id === null) return;
+    // Not while a mouse drag or pan is in progress: two movers on one table.
+    if (!node || id === null || live.gesture) return;
     const d = { left: [-1, 0], right: [1, 0], up: [0, -1], down: [0, 1] }[dir];
     const p = { x: Math.round(node.rect.x + d[0] * KEY_MOVE), y: Math.round(node.rect.y + d[1] * KEY_MOVE) };
     // Shown moved at once, until the scene that has it there comes back.
     live.overlay = { base: live.scene, id, p, scene: null };
     surfaceRef.current?.invalidate();
+    // Another table than the one pending: that one is saved first.
+    if (live.saveId !== null && live.saveId !== id) flushSave();
     cb.current.onMove(id, p);
-    cb.current.onMoveEnd(id);
     setFocus(id, { animate: false });
-    // Said once the keys rest, not once per repeat.
+    // Saved and said once the keys rest, not once per repeat.
+    live.saveId = id;
+    if (live.saveTimer !== null) clearTimeout(live.saveTimer);
+    live.saveTimer = setTimeout(flushSave, MOVED_MS);
     if (live.movedTimer !== null) clearTimeout(live.movedTimer);
     const name = spoken(node.node);
     live.movedTimer = setTimeout(() => {
@@ -617,10 +651,11 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
       stopCentring();
       setViewport(zoomAt(current(), middle(), 1 / ZOOM_STEP), "now");
     } else if (e.key === "0") {
+      // Always "fit": a name starting with 0 is typed in the Find field itself.
       handled();
       stopCentring();
       setViewport(fitBounds(scene.bounds, size()), "now");
-    } else if (e.key.length === 1 && /^[\p{L}\p{N}]$/u.test(e.key) && cb.current.onFind) {
+    } else if (isPrintable(e.key) && cb.current.onFind) {
       // The character goes to the find field (which takes the focus), not twice.
       e.preventDefault();
       cb.current.onFind(e.key);
@@ -750,6 +785,7 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
       stopCentring();
       if (live.movedTimer !== null) clearTimeout(live.movedTimer);
       live.movedTimer = null;
+      flushSave();
       surface.dispose();
       surfaceRef.current = null;
     };
@@ -793,7 +829,9 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
     [scene, focused],
   );
   const order = optionText !== null ? byName(scene) : null;
-  const optionId = `${uid}-table`;
+  // One id per table, stable for it (its place by name): the active descendant's value changes
+  // with every table reached, which is what a screen reader reacts to. Never the table's name.
+  const optionId = `${uid}-t${focused !== null ? (order?.index.get(focused) ?? 0) : 0}`;
   const helpId = `${uid}-help`;
 
   return (
@@ -863,7 +901,7 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
         region, not a second role="status" beside the tab's status line.
       */}
       <span aria-live="polite" aria-atomic="true" data-keyboard-status="" className="sr-only">
-        {said}
+        {said.text + (said.n % 2 === 1 ? "\u00A0" : "")}
       </span>
     </>
   );

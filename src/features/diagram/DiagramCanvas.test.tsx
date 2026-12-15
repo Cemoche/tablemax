@@ -815,16 +815,19 @@ test("shift_arrows_move_and_save", () => {
   // lines is at (0, 300).
   expect(press(host, "ArrowRight", { shiftKey: true })).toBe(false);
   expect(props.onMove).toHaveBeenCalledWith("lines", { x: KEY_MOVE, y: 300 });
-  expect(props.onMoveEnd).toHaveBeenCalledWith("lines");
-  // Called in that order (moved, then saved), and drawn there at once.
-  expect(vi.mocked(props.onMove).mock.invocationCallOrder[0]).toBeLessThan(vi.mocked(props.onMoveEnd).mock.invocationCallOrder[0]);
+  // Drawn there at once; saved once the keys rest.
   frame();
   expect(drawnScene().byId.get("lines")!.rect.x).toBe(KEY_MOVE);
-  // Held: one "moved" once the keys rest, not one per repeat.
+  expect(props.onMoveEnd).not.toHaveBeenCalled();
+  // Held: one save and one "moved" once the keys rest, not one per repeat.
   press(host, "ArrowRight", { shiftKey: true, repeat: true });
   press(host, "ArrowDown", { shiftKey: true, repeat: true });
   expect(status()).toHaveTextContent("");
+  expect(props.onMoveEnd).not.toHaveBeenCalled();
   act(() => void vi.advanceTimersByTime(MOVED_MS));
+  expect(props.onMoveEnd).toHaveBeenCalledTimes(1);
+  expect(props.onMoveEnd).toHaveBeenCalledWith("lines");
+  expect(vi.mocked(props.onMove).mock.invocationCallOrder[2]).toBeLessThan(vi.mocked(props.onMoveEnd).mock.invocationCallOrder[0]);
   expect(status()).toHaveTextContent(K.moved("lines"));
   // The focus stays on the table moved.
   expect(activeOption(host)?.textContent).toMatch(/^lines,/);
@@ -878,9 +881,15 @@ test("typing_starts_a_search", () => {
   press(host, "7");
   press(host, "é");
   expect(onFind.mock.calls.map((c) => c[0])).toEqual(["o", "U", "7", "é"]);
-  // 0 fits, punctuation and named keys are not a search.
-  for (const key of ["0", "/", "Tab", "F2", "Delete"]) press(host, key);
-  expect(onFind).toHaveBeenCalledTimes(4);
+  // Every printable character that is not one of the area's own keys is a search: `_` and `$`
+  // too. 0 fits (and says so in the help), + = - zoom, Space selects; named keys are not typed.
+  press(host, "_");
+  press(host, "$");
+  press(host, "/");
+  expect(onFind.mock.calls.map((c) => c[0])).toEqual(["o", "U", "7", "é", "_", "$", "/"]);
+  for (const key of ["0", "+", "=", "-", " ", "Tab", "F2", "Delete", "Shift", "Dead"]) press(host, key);
+  expect(onFind).toHaveBeenCalledTimes(7);
+  expect(K.help).toMatch(/0 fits the diagram/);
 });
 
 test("focused_table_is_kept_in_view", () => {
@@ -1075,4 +1084,94 @@ test("a_large_diagram_keeps_one_option_and_one_render_per_key", () => {
   commits = 0;
   for (let i = 0; i < 20; i++) fireEvent.wheel(host, { deltaY: 30 });
   expect(commits).toBe(0);
+});
+
+test("a_held_shift_arrow_saves_once_when_the_keys_stop", () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const { props, host, view } = setup();
+  frame();
+  act(() => host.focus());
+  for (let i = 0; i < 10; i++) {
+    press(host, "ArrowRight", { shiftKey: true, repeat: i > 0 });
+    act(() => void vi.advanceTimersByTime(MOVED_MS - 1));
+  }
+  expect(props.onMove).toHaveBeenCalledTimes(10);
+  expect(props.onMoveEnd).not.toHaveBeenCalled();
+  act(() => void vi.advanceTimersByTime(MOVED_MS));
+  expect(props.onMoveEnd).toHaveBeenCalledTimes(1);
+  expect(status()).toHaveTextContent(K.moved("lines"));
+  // Leaving with a save pending does not lose it.
+  press(host, "ArrowRight", { shiftKey: true });
+  view.unmount();
+  expect(props.onMoveEnd).toHaveBeenCalledTimes(2);
+});
+
+test("shift_arrows_are_ignored_during_a_mouse_drag", () => {
+  const { props, host } = setup();
+  frame();
+  act(() => host.focus());
+  // lines is at (0, 300): a drag in progress on it (a 10 px press-and-move).
+  fireEvent.pointerDown(host, pointer(20, 310));
+  fireEvent.pointerMove(host, pointer(60, 310));
+  vi.mocked(props.onMove).mockClear();
+  press(host, "ArrowRight", { shiftKey: true });
+  press(host, "ArrowDown", { shiftKey: true });
+  expect(props.onMove).not.toHaveBeenCalled();
+  expect(props.onMoveEnd).not.toHaveBeenCalled();
+  // The drag goes on undisturbed.
+  fireEvent.pointerMove(host, pointer(70, 310));
+  expect(props.onMove).toHaveBeenCalledTimes(1);
+});
+
+test("each_table_has_its_own_option_id_and_the_active_descendant_changes_with_it", () => {
+  const { host } = setup();
+  act(() => host.focus());
+  const id = () => host.getAttribute("aria-activedescendant");
+  const seen: (string | null)[] = [id()];
+  // lines (first by name) -> up: orders -> right: users -> left: orders -> down: lines.
+  for (const key of ["ArrowUp", "ArrowRight", "ArrowLeft", "ArrowDown"]) {
+    const before = id();
+    press(host, key);
+    expect(id()).not.toBe(before);
+    expect(activeOption(host)).not.toBeNull();
+    expect(activeOption(host)).toBe(host.querySelector("[role=option]"));
+    seen.push(id());
+  }
+  // Back on the first table: its first id again; one id per table, none of them its name.
+  expect(seen[4]).toBe(seen[0]);
+  expect(seen[1]).toBe(seen[3]);
+  expect(new Set(seen).size).toBe(3);
+  for (const v of seen) {
+    expect(v).toMatch(/^[^\s]+$/);
+    expect(v).not.toMatch(/lines|orders|users/);
+  }
+});
+
+test("the_same_message_twice_in_a_row_is_announced_again", () => {
+  const { host } = setup();
+  act(() => host.focus());
+  // lines -> up: orders -> right: users (the rightmost).
+  press(host, "ArrowUp");
+  press(host, "ArrowRight");
+  const text = () => status().textContent;
+  expect(text()).toBe("");
+  press(host, "ArrowRight");
+  expect(status()).toHaveTextContent(K.noTable("right"));
+  const first = text();
+  // The focus moved: the message is cleared; the same one afterwards is a change of the DOM.
+  press(host, "ArrowLeft");
+  expect(text()).toBe("");
+  press(host, "ArrowRight");
+  expect(text()).toBe("");
+  press(host, "ArrowRight");
+  expect(text()).toBe(first);
+  // Two identical messages with nothing between: the text differs for a reader, said once each.
+  press(host, "ArrowRight");
+  expect(status()).toHaveTextContent(K.noTable("right"));
+  expect(text()).not.toBe(first);
+  expect(text()!.replace(/\u00a0/g, "")).toBe(first);
+  press(host, "ArrowRight");
+  expect(text()).toBe(first);
+  // The region stays one mounted element.
+  expect(document.querySelectorAll("[data-keyboard-status]")).toHaveLength(1);
 });

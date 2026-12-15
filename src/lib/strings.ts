@@ -2162,7 +2162,8 @@ export const strings = {
         "Arrow keys move between tables, Home and End go to the first and last by name. " +
         "Enter opens the table's data, Space selects it, Escape clears the selection. " +
         "Shift with an arrow key moves the table. Plus and minus zoom, 0 fits the diagram. " +
-        "Typing a letter searches. Tab leaves the diagram.",
+        "Typing any other character searches; to search for a name that starts with 0, type in the Find field. " +
+        "Tab leaves the diagram.",
       /** A table reached with the keyboard: its name, its columns and its relationships. */
       table: (name: string, columns: number, references: string, referencedBy: string) =>
         [

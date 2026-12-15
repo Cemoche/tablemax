@@ -59,31 +59,59 @@ export function lastByName(scene: Scene): string | null {
  * The table to go to from `fromId` in direction `dir`, or null (no table that way, or
  * `fromId` is not in the scene): the focus then stays where it is.
  *
- * Between box centres, with `axis` the distance along the direction and `perp` the distance
- * across it: a candidate has `axis > 0` (strictly ahead: a centre level with the start is in
- * no direction) and `perp <= axis` (the 90° cone around the direction, edges included); the
- * one with the smallest `axis + 2 × perp` wins, then the first by name, then by id. O(tables)
- * per key press, no allocation per table.
+ * Rule, with `ahead` the distance between the two box CENTRES along the direction, `gap` the
+ * distance between the facing EDGES along it (0 when the boxes overlap on that axis) and `side`
+ * the distance between the two boxes' INTERVALS on the perpendicular axis (0 when their spans
+ * overlap, so a wide or tall table is "above" or "beside" everything under or next to any part
+ * of it). A candidate needs `ahead > 0` (strictly ahead: a centre level with the start is in no
+ * direction) and to be inside the 90° cone, edges included: the centres' distance across the
+ * direction is at most `ahead`, OR the spans overlap (`side` = 0), so a big table is never cut
+ * off by where its centre is. The one with the smallest `gap + 2 × side` wins, then the first by name, then by id.
+ *
+ * Tables with exactly the same centre as the start are in no direction by that rule, which
+ * would hide them: they are stepped through in name order instead (then id), to the next one
+ * with right / down and back to the previous one with left / up, ahead of everything else.
+ * With heavily overlapping tables some may still be out of reach of the arrows; Home / End
+ * and typing a name (Find) reach any. O(tables) per key press, no allocation per table.
  */
 export function nextInDirection(scene: Scene, fromId: string, dir: Dir): string | null {
   const from = scene.byId.get(fromId);
   if (!from) return null;
-  const fx = from.rect.x + from.rect.w / 2;
-  const fy = from.rect.y + from.rect.h / 2;
+  const horizontal = dir === "left" || dir === "right";
+  const sign = dir === "right" || dir === "down" ? 1 : -1;
+  const fa0 = horizontal ? from.rect.x : from.rect.y;
+  const fa1 = fa0 + (horizontal ? from.rect.w : from.rect.h);
+  const fp0 = horizontal ? from.rect.y : from.rect.x;
+  const fp1 = fp0 + (horizontal ? from.rect.h : from.rect.w);
+  const fcx = from.rect.x + from.rect.w / 2;
+  const fcy = from.rect.y + from.rect.h / 2;
   let best: DiagramNode | null = null;
   let bestScore = Infinity;
+  // The stack at the start's own centre: the neighbour in name order that way.
+  let stacked: DiagramNode | null = null;
   for (const { node, rect } of scene.nodes) {
     if (node.id === fromId) continue;
-    const dx = rect.x + rect.w / 2 - fx;
-    const dy = rect.y + rect.h / 2 - fy;
-    const axis = dir === "right" ? dx : dir === "left" ? -dx : dir === "down" ? dy : -dy;
-    const perp = Math.abs(dir === "left" || dir === "right" ? dy : dx);
-    if (!(axis > 0) || perp > axis) continue;
-    const score = axis + PERP_WEIGHT * perp;
+    const dx = rect.x + rect.w / 2 - fcx;
+    const dy = rect.y + rect.h / 2 - fcy;
+    if (dx === 0 && dy === 0) {
+      const order = compareNodes(node, from.node);
+      if (order * sign > 0 && (stacked === null || compareNodes(node, stacked) * sign < 0)) stacked = node;
+      continue;
+    }
+    const ahead = sign * (horizontal ? dx : dy);
+    if (!(ahead > 0)) continue;
+    const a0 = horizontal ? rect.x : rect.y;
+    const a1 = a0 + (horizontal ? rect.w : rect.h);
+    const p0 = horizontal ? rect.y : rect.x;
+    const p1 = p0 + (horizontal ? rect.h : rect.w);
+    const side = Math.max(0, p0 - fp1, fp0 - p1);
+    if (side > 0 && Math.abs(horizontal ? dy : dx) > ahead) continue;
+    const gap = sign > 0 ? Math.max(0, a0 - fa1) : Math.max(0, fa0 - a1);
+    const score = gap + PERP_WEIGHT * side;
     if (score < bestScore || (score === bestScore && best !== null && compareNodes(node, best) < 0)) {
       best = node;
       bestScore = score;
     }
   }
-  return best?.id ?? null;
+  return (stacked ?? best)?.id ?? null;
 }
