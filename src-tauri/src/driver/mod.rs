@@ -15,6 +15,7 @@ pub mod processes;
 pub mod query;
 pub mod readonly;
 pub mod redis;
+pub mod retry;
 pub mod sql;
 pub mod sqlite;
 pub mod sqlserver;

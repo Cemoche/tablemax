@@ -2363,3 +2363,57 @@ async fn mysql_one_database_reads_scan_that_database_only() {
         }
     }
 }
+
+/// Open InnoDB transactions of connection `id`, as `admin` sees them
+/// (`information_schema.innodb_trx`, on both servers).
+async fn open_transactions(admin: &Arc<dyn Session>, id: i64) -> CellValue {
+    let sql = format!(
+        "select count(*) from information_schema.innodb_trx where trx_mysql_thread_id = {id}"
+    );
+    only(&admin.execute(&sql).await.unwrap().result.unwrap())[0].clone()
+}
+
+/// What `retry::until_through` and the drivers' rollbacks rely on, checked on the servers
+/// (#815): a `KILL QUERY` never refuses a `ROLLBACK`. Sent to the idle connection just
+/// before it, the `ROLLBACK` goes through; landing while a long `ROLLBACK` runs (its undo
+/// is not interruptible), the `ROLLBACK` still answers OK once done, and no transaction
+/// is left. Only a cancel that reaches a statement doing work gets 1317.
+#[tokio::test]
+async fn mysql_kill_query_never_refuses_a_rollback() {
+    on_all_targets(|url, kind| async move {
+        let (admin, g) = open(&url, kind).await;
+        let mut p = params_from_url(&url, kind);
+        p.database = Some(g.name.clone());
+        let s = connect_mysql(&p).await.unwrap();
+        s.execute("create table t (id int primary key auto_increment, v char(200)) engine=InnoDB")
+            .await
+            .unwrap();
+        let id = connection_id(&s).await;
+
+        // Sent while the connection is idle inside the transaction.
+        s.execute("start transaction").await.unwrap();
+        s.execute("insert into t (v) values ('a')").await.unwrap();
+        admin.execute(&format!("KILL QUERY {id}")).await.unwrap();
+        s.execute("ROLLBACK").await.unwrap();
+        assert_eq!(open_transactions(&admin, id).await, CellValue::Int(0), "{kind:?}");
+
+        // Landing while a long ROLLBACK runs (2^17 rows to take back).
+        s.execute("start transaction").await.unwrap();
+        s.execute("insert into t (v) values (repeat('x', 200))").await.unwrap();
+        for _ in 0..17 {
+            s.execute("insert into t (v) select v from t").await.unwrap();
+        }
+        let s2 = s.clone();
+        let rollback = tokio::spawn(async move { s2.execute("ROLLBACK").await });
+        wait_running(&admin, id, "ROLLBACK").await;
+        admin.execute(&format!("KILL QUERY {id}")).await.unwrap();
+        let out = rollback.await.unwrap();
+        assert!(out.is_ok(), "{kind:?}: {:?}", out.map(|_| ()));
+        assert_eq!(open_transactions(&admin, id).await, CellValue::Int(0), "{kind:?}");
+        let rows = s.execute("select count(*) from t").await.unwrap();
+        assert_eq!(only(&rows.result.unwrap())[0], CellValue::Int(0), "{kind:?}");
+        assert!(!s.is_lost());
+        s.close().await.unwrap();
+    })
+    .await;
+}
