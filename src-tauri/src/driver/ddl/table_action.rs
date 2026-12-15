@@ -674,7 +674,7 @@ mod tests {
         };
         assert_eq!(
             plan_table_action(&ctx, &TRUNCATE).unwrap().notes,
-            [referenced.clone()]
+            std::slice::from_ref(&referenced)
         );
         assert_eq!(
             plan_table_action(&ctx, &DROP).unwrap().notes,
