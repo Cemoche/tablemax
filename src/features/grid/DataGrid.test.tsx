@@ -24,6 +24,7 @@ import {
   isValidShortcut,
 } from "../../lib/keymap";
 import { strings } from "../../lib/strings";
+import { notifyModalOpen } from "../../lib/useModalFocus";
 import type { ResultSet } from "../../lib/types";
 import { useGridViews } from "../../stores/gridViews";
 import type { QueryRun } from "../../stores/queryRuns";
@@ -240,6 +241,32 @@ test("the cell editor closes, its edit dropped, when the rows change", () => {
   expect(onFinishedEditing).not.toHaveBeenCalled();
   view.rerender(<DataGrid data={data} editing={{ ...ed, rowSignature: "rows added" }} />);
   expect(onFinishedEditing).toHaveBeenCalledWith(undefined);
+});
+
+test("a dialog opening commits what the cell editor holds, as a press outside it does (#743)", async () => {
+  const ed = editing();
+  render(<DataGrid data={data} editing={ed} />);
+  act(() => editor!.onCellActivated!([2, 1]));
+  const provided = editor!.provideEditor!(editor!.getCellContent([2, 1])) as {
+    editor: (p: Record<string, unknown>) => ReactNode;
+  };
+  const Editor = provided.editor;
+  const onFinishedEditing = vi.fn();
+  render(
+    <Editor
+      value={editor!.getCellContent([2, 1])}
+      onChange={vi.fn()}
+      onFinishedEditing={onFinishedEditing}
+      isHighlighted={false}
+    />,
+  );
+  // Nothing typed yet: the dialog leaves the cell as it was.
+  act(() => notifyModalOpen());
+  expect(onFinishedEditing).toHaveBeenLastCalledWith(undefined);
+  await userEvent.type(screen.getByRole("textbox", { name: strings.grid.editorLabel }), "typed");
+  act(() => notifyModalOpen());
+  const committed = onFinishedEditing.mock.calls.at(-1)![0] as { data: string };
+  expect(committed.data).toContain("typed");
 });
 
 test("row_number_click_selects_row: click, Shift+click and Ctrl+click on the row numbers (#78)", () => {
