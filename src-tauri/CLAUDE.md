@@ -180,6 +180,13 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   kind of session or job kept anywhere else must register there or extend
   `SessionManager::ids_of_other_windows`. A workspace is inserted in one place only
   (`Opening::settle`, with its owner).
+  `ipc_boundary.rs` — the panic boundary around the guard (#579): every call is answered;
+  one whose command panics is rejected with `AppError::internal()` (`Io`, fixed
+  `INTERNAL_ERROR`, never the panic's text), and `SessionManager::quarantine` marks what it
+  named lost (browse connections rebuilt, SQL sessions closed, later calls on them
+  `ConnectionLost`). A `JoinError` becomes an `AppError` through `From` (same fixed text).
+  Work a command spawns and does not wait for must report its own failure (transfers:
+  `FinalEvent`).
 
 A new command = function in `commands.rs` + entry in `tauri::generate_handler!` in
 `lib.rs` + wrapper in `src/lib/ipc.ts` + types in `src/lib/types.ts` (and

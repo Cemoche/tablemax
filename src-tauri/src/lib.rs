@@ -6,6 +6,7 @@ pub mod error;
 pub mod flags;
 pub mod history;
 pub mod import;
+pub mod ipc_boundary;
 pub mod manager;
 pub mod menu;
 pub mod migrate;

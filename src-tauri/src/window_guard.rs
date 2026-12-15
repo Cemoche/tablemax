@@ -132,9 +132,11 @@ where
     }
 }
 
-/// [`tauri::Builder::invoke_handler`] behind the window guard.
+/// [`tauri::Builder::invoke_handler`] behind the window guard and the panic boundary.
 pub trait GuardedCommands<R: Runtime> {
-    /// Registers `commands` (a `tauri::generate_handler!` table) behind [`guarded`].
+    /// Registers `commands` (a `tauri::generate_handler!` table) behind [`guarded`], itself
+    /// behind [`crate::ipc_boundary::answered`]: every call is answered, even when its
+    /// command panics.
     fn guarded_invoke_handler<F>(self, commands: F) -> Self
     where
         F: Fn(Invoke<R>) -> bool + Send + Sync + 'static;
@@ -145,7 +147,7 @@ impl<R: Runtime> GuardedCommands<R> for tauri::Builder<R> {
     where
         F: Fn(Invoke<R>) -> bool + Send + Sync + 'static,
     {
-        self.invoke_handler(guarded(commands))
+        self.invoke_handler(crate::ipc_boundary::answered(guarded(commands)))
     }
 }
 
