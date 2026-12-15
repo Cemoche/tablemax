@@ -11,6 +11,7 @@ import { tableInfo } from "../../test/tableInfo";
 import { PaneContext } from "../workspace/paneContext";
 import { addColumn, addIndex, patchColumn, renameTable, toggleDropColumn, toggleDropIndex, updateAddedIndex } from "./draft";
 import { MAX_NOTE_NAMES } from "./notes";
+import { shownName } from "./shownText";
 import { StructureChangesPanel } from "./StructureChangesPanel";
 import { LABEL_MAX, fingerprint } from "../keys/keyLabel";
 
@@ -328,6 +329,7 @@ test("notes_are_explained", async () => {
         { kind: "notStrictSqlMode" },
         { kind: "indexesAffected", names: ["order_lines_data_idx", "x".repeat(1 << 20)] },
         { kind: "indexesAffected", names: many },
+        { kind: "valuesConverted", columns: ["note", "price"] },
         // A kind from a newer backend: said as such, never hidden (it is part of the plan).
         { kind: "somethingNew" } as unknown as DdlNote,
       ],
@@ -337,8 +339,9 @@ test("notes_are_explained", async () => {
   twoChanges();
   render(<Panel />);
   const notes = within(await screen.findByRole("list", { name: c.notesLabel })).getAllByRole("listitem");
-  expect(notes).toHaveLength(6);
-  expect(notes[5]).toHaveTextContent(c.notes.unknown("somethingNew"));
+  expect(notes).toHaveLength(7);
+  expect(notes[6]).toHaveTextContent(c.notes.unknown("somethingNew"));
+  expect(notes[5]).toHaveTextContent(c.notes.valuesConverted(`${shownName("note")}, ${shownName("price")}`));
   expect(notes[0]).toHaveTextContent(c.notes.tableRebuild);
   expect(notes[1]).toHaveTextContent(c.notes.nonTransactional);
   expect(notes[2]).toHaveTextContent(c.notes.notStrictSqlMode);
