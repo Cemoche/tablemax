@@ -27,10 +27,22 @@ export function questionName(name: string): string {
 /** Longest server message a prompt shows (#597): the server's text is data, of any length. */
 const SERVER_TEXT_MAX = 300;
 
+/** Control characters (C0 and C1, except tab and line feed) that data must not carry into a panel or prompt. */
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g;
+
+/**
+ * Text that is data, as a panel or prompt shows it: direction and control characters removed, then cut
+ * to `max` code points (never inside a surrogate pair), the last one being "…" when it was cut.
+ */
+export function boundedData(text: string, max: number): string {
+  const clean = [...text.slice(0, max * 4).replace(BIDI_CONTROLS, "").replace(CONTROL_CHARS, "")];
+  return clean.length > max ? `${clean.slice(0, max - 1).join("")}…` : clean.join("");
+}
+
 /** A server's message as a prompt shows it: direction controls removed, cut to SERVER_TEXT_MAX. */
 export function serverText(text: string): string {
-  const clean = [...text.slice(0, SERVER_TEXT_MAX * 4).replace(BIDI_CONTROLS, "")];
-  return clean.length > SERVER_TEXT_MAX ? `${clean.slice(0, SERVER_TEXT_MAX - 1).join("")}…` : clean.join("");
+  return boundedData(text, SERVER_TEXT_MAX);
 }
 
 /** The first tables of a close question, then how many more (names are data: no markup). */
@@ -74,6 +86,8 @@ export const strings = {
     searchPlaceholder: "Search for connection…",
     /** Between the parts of a row's subtitle: `tag : host:port : database`. */
     subtitleSeparator: " : ",
+    /** After the first hosts of a replica set in a subtitle or popover: `a:1, b:2 +3`. */
+    moreHosts: (n: number) => `+${n}`,
     edit: "Edit…",
     menuLabel: "Connection actions",
     welcomeLabel: "Welcome",
@@ -1950,6 +1964,21 @@ export const strings = {
     maximize: "Maximize",
     restore: "Restore",
     close: "Close",
+    /**
+     * The window's content failed to render (RootErrorBoundary, #581): the panel shown in its
+     * place. No raw error text by default (it may quote data); details on request.
+     */
+    failed: "This window could not be shown.",
+    failedLost:
+      "Reload window closes this window's connections and stops running queries and exports: changes not yet committed in a table are lost, and open transactions are not committed (a structure change under way may stay partly applied on MySQL and MariaDB). The saved connections and the tabs of your last saved session come back; each connects again when you open it.",
+    failedClose: "Close window ends the same way, then closes the window.",
+    failedReload: "Reload window",
+    failedCloseWindow: "Close window",
+    failedShowDetails: "Show details",
+    failedHideDetails: "Hide details",
+    failedUnknown: "Unknown error",
+    /** The console line logged with the error (not shown in the window). */
+    failedLog: "TableMax: the window's content failed to render",
   },
   statusPill: {
     separator: " : ",

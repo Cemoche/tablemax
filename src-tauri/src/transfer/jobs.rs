@@ -16,7 +16,7 @@ use tokio::time::Instant;
 use super::{MAX_JOBS_PER_WORKSPACE, PROGRESS_EVERY};
 use crate::driver::Canceller;
 use crate::error::{AppError, AppResult, ErrorKind};
-use crate::manager::{CANCEL_RESEND_INTERVAL, CANCEL_TIMEOUT};
+use crate::manager::{CANCEL_RESEND_INTERVAL, CANCEL_TIMEOUT, record_cancel_answer};
 
 /// How long a file picked for an import stays usable by its id.
 pub const PICK_TTL: Duration = Duration::from_secs(10 * 60);
@@ -188,19 +188,12 @@ async fn cancel_job(job: &Job) -> AppResult<()> {
             return last.unwrap_or(Ok(()));
         }
         if let Some(canceller) = job.canceller() {
-            match tokio::time::timeout(deadline - now, canceller.cancel()).await {
-                Ok(answer) => last = Some(answer),
-                // Cut by the deadline: a failure only when the driver never answered at
-                // all. A re-send in flight at the deadline is no answer, and must not
-                // turn a delivered cancel into an error (#642).
-                Err(_) if last.is_none() => {
-                    last = Some(Err(AppError::new(
-                        ErrorKind::Connection,
-                        "cancel request timed out",
-                    )));
-                }
-                Err(_) => {}
-            }
+            // A re-send in flight at the deadline is no answer, and must not turn a
+            // delivered cancel into an error (#642).
+            record_cancel_answer(
+                &mut last,
+                tokio::time::timeout(deadline - now, canceller.cancel()).await,
+            );
         }
         let next = (now + CANCEL_RESEND_INTERVAL).min(deadline);
         let _ = tokio::time::timeout_at(next, finished.wait_for(|done| *done)).await;
