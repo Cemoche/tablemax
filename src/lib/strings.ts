@@ -2096,10 +2096,6 @@ export const strings = {
       notFound: "not found",
       /** The end of a name cut to fit its box. */
       ellipsis: "…",
-      /** The canvas's accessible name and fallback text until the keyboard zone (Task 12) names the diagram. */
-      canvasLabel: (tables: number, relationships: number) =>
-        `Diagram: ${tables.toLocaleString("en-US")} ${tables === 1 ? "table" : "tables"}, ` +
-        `${relationships.toLocaleString("en-US")} ${relationships === 1 ? "relationship" : "relationships"}`,
     },
     // Task 8
     tab: {
@@ -2149,8 +2145,6 @@ export const strings = {
       openDataHint: "Open the selected table's data (or double-click it)",
       /** After "Open Data" in its name, for a screen reader: the table it opens. */
       openDataOf: (table: string) => `: ${table}`,
-      /** The canvas area (it takes the focus): Enter opens the selected table. */
-      area: "Diagram canvas",
       /** The tables are being placed (in a worker). */
       layingOut: "Laying out…",
       layoutCancelled: "Layout cancelled",
@@ -2223,7 +2217,54 @@ export const strings = {
       notes: "Notes",
     },
     // Task 12
-    keyboard: {},
+    keyboard: {
+      /** What a screen reader calls the canvas area (a list box of tables underneath). */
+      roleDescription: "diagram",
+      /** The canvas area's name. */
+      area: (schema: string, tables: number, relationships: number) =>
+        `Diagram of schema ${schema}: ${tables.toLocaleString("en-US")} ${tables === 1 ? "table" : "tables"}, ` +
+        `${relationships.toLocaleString("en-US")} ${relationships === 1 ? "relationship" : "relationships"}`,
+      /** Read once when the area takes the focus: its keys. */
+      help:
+        "Arrow keys move between tables, Home and End go to the first and last by name. " +
+        "Enter opens the table's data, Space selects it, Escape clears the selection. " +
+        "Shift with an arrow key moves the table. Plus and minus zoom, 0 fits the diagram. " +
+        "Typing any other character searches; to search for a name that starts with 0, type in the Find field. " +
+        "Tab leaves the diagram.",
+      /** A table reached with the keyboard: its name, its columns and its relationships. */
+      table: (name: string, columns: number, references: string, referencedBy: string) =>
+        [
+          `${name}, ${columns.toLocaleString("en-US")} ${columns === 1 ? "column" : "columns"}`,
+          references ? `references ${references}` : "",
+          referencedBy ? `referenced by ${referencedBy}` : "",
+        ]
+          .filter(Boolean)
+          .join(", "),
+      /** A table of another schema, and one the schema does not have, after their name. */
+      otherSchema: (name: string) => `${name}, other schema`,
+      notFound: (name: string) => `${name}, not found`,
+      /** A list of at most three table names, and how many are left out. */
+      names: (names: string[], more: number) =>
+        more > 0
+          ? `${names.join(", ")} and ${more.toLocaleString("en-US")} more`
+          : names.length > 1
+            ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`
+            : (names[0] ?? ""),
+      /** An arrow key with no table that way: the focus stays. */
+      noTable: (dir: "left" | "right" | "up" | "down") =>
+        dir === "left"
+          ? "No table to the left"
+          : dir === "right"
+            ? "No table to the right"
+            : dir === "up"
+              ? "No table above"
+              : "No table below",
+      /** Shift + arrow keys moved a table (said once the keys rest). */
+      moved: (name: string) => `${name} moved`,
+      /** Space selected the focused table; Escape cleared the selection. */
+      selected: (name: string) => `${name} selected`,
+      selectionCleared: "Selection cleared",
+    },
     // Task 14
     export: {
       /** The toolbar's menu button and its menu. */
