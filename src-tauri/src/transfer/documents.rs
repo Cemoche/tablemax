@@ -85,7 +85,7 @@ pub async fn check(
     let req = req.clone();
     tokio::task::spawn_blocking(move || check_request(&req))
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+        .map_err(AppError::from)?
 }
 
 /// The name the save dialog proposes (the collection's) and the file kind.
