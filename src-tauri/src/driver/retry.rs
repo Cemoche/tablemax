@@ -39,14 +39,15 @@ pub const OTHER_FAILURES: usize = 2;
 
 /// Sends `sql` on `link` (`send`, e.g. `|c, sql| c.batch(sql)`) until it succeeds (see
 /// the module docs). `Err` (the last failure) when it did not get through:
-/// the link was lost, it was refused as cancelled for longer than [`INTERRUPTED_BOUND`],
-/// or it failed [`OTHER_FAILURES`] times otherwise.
+/// the link was lost, it was still refused as cancelled [`INTERRUPTED_BOUND`] after the
+/// first refusal (the bound starts there: a slow statement refused once is always sent
+/// again), or it failed [`OTHER_FAILURES`] times otherwise.
 pub async fn until_through<L: ?Sized + Send>(
     link: &mut L,
     sql: &str,
     mut send: impl for<'a> FnMut(&'a mut L, &'a str) -> BoxFuture<'a, AppResult<()>> + Send,
 ) -> AppResult<()> {
-    let deadline = tokio::time::Instant::now() + INTERRUPTED_BOUND;
+    let mut deadline = None;
     let mut failures = 0;
     loop {
         let e = match send(link, sql).await {
@@ -55,10 +56,13 @@ pub async fn until_through<L: ?Sized + Send>(
         };
         match e.kind {
             ErrorKind::ConnectionLost => return Err(e),
-            ErrorKind::Cancelled if tokio::time::Instant::now() < deadline => {
+            ErrorKind::Cancelled => {
+                let now = tokio::time::Instant::now();
+                if now >= *deadline.get_or_insert(now + INTERRUPTED_BOUND) {
+                    return Err(e);
+                }
                 tokio::time::sleep(INTERRUPTED_PAUSE).await;
             }
-            ErrorKind::Cancelled => return Err(e),
             _ => {
                 failures += 1;
                 if failures == OTHER_FAILURES {
@@ -79,14 +83,22 @@ mod tests {
         kind: ErrorKind,
         refused: usize,
         calls: usize,
+        /// How long each statement takes before its answer.
+        takes: Duration,
     }
 
     impl Refusing {
         fn new(kind: ErrorKind, refused: usize) -> Self {
-            Self { kind, refused, calls: 0 }
+            Self {
+                kind,
+                refused,
+                calls: 0,
+                takes: Duration::ZERO,
+            }
         }
 
         async fn send(&mut self) -> AppResult<()> {
+            tokio::time::sleep(self.takes).await;
             self.calls += 1;
             if self.calls <= self.refused {
                 Err(AppError::new(self.kind, "refused"))
@@ -120,6 +132,16 @@ mod tests {
         // Paced, not a busy loop: about one attempt per pause.
         let expected = (INTERRUPTED_BOUND.as_millis() / INTERRUPTED_PAUSE.as_millis()) as usize;
         assert!((expected..=expected + 2).contains(&link.calls), "{} calls", link.calls);
+    }
+
+    /// The bound starts at the first refusal: a statement that ran longer than the bound
+    /// before it was refused is still sent again.
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_statement_refused_once_is_sent_again() {
+        let mut link = Refusing::new(ErrorKind::Cancelled, 1);
+        link.takes = INTERRUPTED_BOUND * 2;
+        run(&mut link).await.unwrap();
+        assert_eq!(link.calls, 2);
     }
 
     #[tokio::test]

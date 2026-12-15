@@ -2417,3 +2417,26 @@ async fn mysql_kill_query_never_refuses_a_rollback() {
     })
     .await;
 }
+
+/// A grid commit whose lock-wait restore fails for good (here the saved value was
+/// overwritten with text the server refuses, 1232, twice): the session would keep the
+/// commit's short `innodb_lock_wait_timeout` for the user's later statements, so it is
+/// flagged lost and its connection dropped (#815), the commit's own outcome kept.
+#[tokio::test]
+async fn mysql_apply_with_a_failed_lock_wait_restore_loses_the_session() {
+    for (url, kind) in targets() {
+        let (_admin, g) = open(&url, kind).await;
+        let mut p = params_from_url(&url, kind);
+        p.database = Some(g.name.clone());
+        let s = connect_mysql(&p).await.unwrap();
+        let spoil = Statement {
+            sql: "set @__tablemax_lock_wait = 'not a number'".into(),
+            params: vec![],
+        };
+        let out = s.apply(&[spoil], &[false]).await.unwrap();
+        assert!(out.applied, "{kind:?}: {out:?}");
+        assert!(s.is_lost(), "{kind:?}: kept with the commit's lock wait");
+        let e = s.execute("select 1").await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ConnectionLost, "{kind:?}");
+    }
+}

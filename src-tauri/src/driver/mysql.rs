@@ -2460,7 +2460,10 @@ impl MySession {
             && let Err(e) =
                 retry::until_through(conn, &restore, |c, t| Box::pin(drop_on(c, t))).await
         {
+            // Not restored: the session would keep the commit's short lock wait for the
+            // user's later statements. Lost, so `apply` drops the connection.
             self.note_loss(&e);
+            self.lost.store(true, Ordering::SeqCst);
         }
         out
     }
