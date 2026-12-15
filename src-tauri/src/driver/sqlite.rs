@@ -1616,7 +1616,7 @@ mod bulk {
             drop(exec);
             let served = worker
                 .await
-                .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
+                .map_err(AppError::from)?;
             match (out, served) {
                 // The connection was closed or poisoned: nothing ran.
                 (Err(_), Err(e)) => Err(e),

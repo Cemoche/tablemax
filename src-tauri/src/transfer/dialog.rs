@@ -155,7 +155,7 @@ async fn save_dialog(
     let dialog = dialog.set_file_name(suggested_name(stem, kind));
     let picked = tokio::task::spawn_blocking(move || dialog.blocking_save_file())
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
+        .map_err(AppError::from)?;
     into_path(picked)
 }
 

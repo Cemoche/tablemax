@@ -707,7 +707,7 @@ where
         }
     })
     .await
-    .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))??;
+    .map_err(AppError::from)??;
     Ok(Some(SavedFile {
         file_name,
         bytes: written,
