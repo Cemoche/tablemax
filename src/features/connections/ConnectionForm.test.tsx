@@ -1770,6 +1770,60 @@ describe("Escape closes the form (#118)", () => {
   });
 });
 
+describe("safe mode on a document connection (#754)", () => {
+  const modeSelect = () => screen.getByLabelText(strings.safety.sectionLabel) as HTMLSelectElement;
+  const savedMongo: ConnectionConfig = {
+    ...saved,
+    id: "m1",
+    name: "Mongo local",
+    kind: "mongoDb",
+    port: 27017,
+    database: "shop",
+    ssl: { mode: "disable", caFile: null, certFile: null, keyFile: null },
+    mongo: { srv: false, extraHosts: [], authSource: "admin", authMechanism: "default", replicaSet: null, options: [] },
+  };
+  const confirmAllOption = () => [...modeSelect().options].find((o) => o.value === "confirmAll") as HTMLOptionElement;
+
+  test("Confirm all queries is disabled and says why on MongoDB", () => {
+    render(<ConnectionForm connection={savedMongo} onConnect={vi.fn()} />);
+    expect(confirmAllOption()).toBeDisabled();
+    expect(confirmAllOption().textContent).toBe(strings.safety.modeConfirmAllNotApplicable);
+    const reason = document.getElementById(modeSelect().getAttribute("aria-describedby") ?? "none");
+    expect(reason?.textContent).toBe(strings.safety.confirmAllNotApplicable);
+    // The other choices stay offered.
+    const other = [...modeSelect().options].filter((o) => o.value !== "confirmAll");
+    expect(other.every((o) => !o.disabled)).toBe(true);
+  });
+
+  test("a saved Confirm all queries is shown as not applicable, and is kept as stored", async () => {
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => c);
+    render(<ConnectionForm connection={{ ...savedMongo, safeMode: "confirmAll" }} onConnect={vi.fn()} />);
+    const shown = modeSelect().options[modeSelect().selectedIndex];
+    expect(shown.textContent).toBe(strings.safety.modeConfirmAllNotApplicable);
+    expect(shown.textContent).not.toBe(strings.safety.modeConfirmAll);
+    await userEvent.type(screen.getByLabelText("Name"), " 2");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(ipc.connectionSave).mock.calls[0][0].safeMode).toBe("confirmAll");
+  });
+
+  test("PostgreSQL keeps Confirm all queries, enabled and without a reason", () => {
+    render(<ConnectionForm connection={saved} onConnect={vi.fn()} />);
+    expect(confirmAllOption()).not.toBeDisabled();
+    expect(confirmAllOption().textContent).toBe(strings.safety.modeConfirmAll);
+    expect(modeSelect()).not.toHaveAttribute("aria-describedby");
+  });
+
+  test("switching the driver to MongoDB and back follows the engine", () => {
+    render(<ConnectionForm connection={{ ...saved, safeMode: "confirmAll" }} onConnect={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "mongoDb" } });
+    expect(confirmAllOption()).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "postgres" } });
+    expect(confirmAllOption()).not.toBeDisabled();
+    expect(modeSelect().value).toBe("confirmAll");
+  });
+});
+
 describe("MongoDB (experimental, #70)", () => {
   const savedMongo: ConnectionConfig = {
     ...saved,
