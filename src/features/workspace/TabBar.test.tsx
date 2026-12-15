@@ -251,6 +251,18 @@ test("the tab menu opens from the keyboard and gives the focus back on Escape", 
   expect(ws().tabs).toHaveLength(3);
 });
 
+test("the menu's New tab on a disconnected workspace opens no tab and offers to connect (#371)", async () => {
+  setup([q("a", "Query 1")]);
+  useWorkspaces.setState((s) => ({ workspaces: s.workspaces.map((w) => ({ ...w, status: "disconnected" as const })) }));
+  tab("Query 1").focus();
+  await userEvent.keyboard("{Shift>}{F10}{/Shift}");
+  await userEvent.click(screen.getByRole("menuitem", { name: strings.workspace.tabMenu.newTab }));
+  expect(ws().tabs).toHaveLength(1);
+  expect(useWorkspaces.getState().queryTabAsk).toEqual({ wsId: "w1", request: {} });
+  expect(useWorkspaces.getState().connectRequest).toBeNull();
+  useWorkspaces.setState({ queryTabAsk: null });
+});
+
 test("closing a tab with pending changes from the menu still asks first", async () => {
   setup([{ id: "t", kind: "table", object: users, title: "users", preview: false }, q("a", "Query 1")]);
   usePendingChanges.getState().addInsert("t", users);
