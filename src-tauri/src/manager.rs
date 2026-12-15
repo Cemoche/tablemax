@@ -1300,6 +1300,11 @@ impl SessionManager {
         self.after_leak_repair(|store| store.list()).await
     }
 
+    /// The notice of a data folder that could not be written at start (#593), due once.
+    pub fn data_folder_notice(&self) -> Option<store::DataFolderNotice> {
+        self.store.take_notice()
+    }
+
     /// The notice of the start-up repair, due once (the first window that asks gets it).
     pub async fn repair_notice(&self) -> AppResult<store::RepairNotice> {
         self.after_leak_repair(|store| store.take_repair_notice()).await

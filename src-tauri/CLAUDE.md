@@ -109,7 +109,15 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   of its `ALL_SQL`), stopped by `users_cancel` with each statement's own cancel.
 - `store.rs` — `ConnectionStore`: local SQLite `app.db` (connections without secrets).
   Migrations are appended to `MIGRATIONS` (never edited or reordered) and stay additive;
-  a `user_version` higher than the build knows is left alone.
+  a `user_version` higher than the build knows is left alone. Pending migrations run in one
+  `BEGIN IMMEDIATE` transaction, which is also the start's write check (rolled back when
+  nothing is pending). `store/data_folder.rs` (#593): a store that cannot be written at start
+  (read-only folder or file, full disk, locked) is opened read-only (`open_or_degraded`:
+  tables of pending migrations as empty TEMP tables, `query_only`), one that cannot be read
+  is replaced by an empty one in memory; the file is never written, every change is refused
+  (`ensure_writable` before the keyring), and `data_folder_notice` tells the first window
+  once. Store write errors go through `data_folder::store_error` (plain read-only / disk-full
+  refusals).
 - `boards.rs` — metrics boards: wire types, shared limits (`src/lib/board-limits.json`),
   validation of a whole board (every widget query one read in the connection's dialect
   with the check `board_query` repeats, `check_widget_sql`; bounds, overlaps; SQL Server

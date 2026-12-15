@@ -52,6 +52,13 @@ pub async fn connections_repair_notice(
     state.repair_notice().await
 }
 
+/// The one-time notice of a data folder that could not be written at start (#593): `None`
+/// when it is writable or once the notice was given.
+#[tauri::command]
+pub fn data_folder_notice(state: State<'_, SessionManager>) -> Option<crate::store::DataFolderNotice> {
+    state.data_folder_notice()
+}
+
 #[tauri::command]
 pub async fn connection_save(
     state: State<'_, SessionManager>,
