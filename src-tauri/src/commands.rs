@@ -1010,6 +1010,13 @@ pub async fn window_ready(
     // Every close is attempted and bounded; a failed one has nobody left to be shown to,
     // and its workspace is out of the manager either way.
     let _ = state.close_owned_by(window.label()).await;
+    // The page script runs and its calls arrive (not more: `main.tsx` sends this before React
+    // mounts). A smoke test reads it to tell a blank webview from a page that did not answer
+    // its close request (#607).
+    crate::close_gate::notice(&crate::close_gate::page_script_notice(
+        window.label(),
+        crate::close_gate::since_app_start(),
+    ));
     Ok(WindowReady {
         label: window.label().to_string(),
         open_connection: None,
