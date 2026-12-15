@@ -358,6 +358,12 @@ interface WorkspacesState {
    */
   closeOtherTabs: (wsId: string, keepTabId: string) => void;
   /**
+   * Closes the tabs `tabIds` of a workspace: those without pending changes at once, those
+   * with some after ONE question for the set (`closeRequest` with `tabIds`; a single one
+   * asks about itself). Cancel keeps the dirty ones.
+   */
+  closeTabs: (wsId: string, tabIds: string[]) => void;
+  /**
    * Renames a tab to `title` trimmed; false (and nothing changes) when that is empty, or for
    * a board tab (named after its board, which is renamed in the board list).
    */
@@ -1732,6 +1738,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       }
       for (const id of others) doCloseTab(wsId, id);
     },
+
+    closeTabs: (wsId, tabIds) => closeTabsAsking(wsId, tabIds),
 
     renameTab: (wsId, tabId, title) => {
       const name = title.trim();

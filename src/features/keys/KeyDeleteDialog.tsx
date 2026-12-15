@@ -89,11 +89,11 @@ export function KeyDeleteDialog({ workspace, object, onDone, onCancel }: Props) 
         // Gone either way: its tab, in whichever pane, has nothing left to show.
         const store = useWorkspaces.getState();
         const tabs = store.workspaces.find((w) => w.id === workspace.id)?.tabs ?? [];
-        for (const t of tabs) {
-          if (t.kind === "table" && t.object.schema === target.schema && t.object.name === target.name) {
-            store.closeTab(workspace.id, t.id);
-          }
-        }
+        // One question for the tabs with pending changes, not one per tab (#772).
+        store.closeTabs(
+          workspace.id,
+          tabs.filter((t) => t.kind === "table" && t.object.schema === target.schema && t.object.name === target.name).map((t) => t.id),
+        );
         onDone(existed);
       },
       (e: unknown) => {

@@ -5,6 +5,7 @@ import { strings } from "../../lib/strings";
 import { TIP_ATTR } from "../../lib/tooltip";
 import type { ConnectionConfig, ObjectRef } from "../../lib/types";
 import { useConnections } from "../../stores/connections";
+import { usePendingChanges } from "../../stores/pendingChanges";
 import { type Tab, type Workspace, keyValueCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { DELETE_NAME_SHOWN, KeyDeleteDialog } from "./KeyDeleteDialog";
 import { keyLabel } from "./keyLabel";
@@ -244,4 +245,38 @@ test("is named by its title and described by the target sentence, not the comman
   expect(description).toBeTruthy();
   expect(dialog).toHaveAccessibleDescription(expect.stringContaining("db3"));
   expect(dialog).not.toHaveAccessibleDescription(expect.stringContaining("UNLINK"));
+});
+
+// #772: several tabs of the deleted key with pending changes get ONE question for the set.
+const dirty = (tabId: string, object: ObjectRef) =>
+  usePendingChanges.getState().setCell(tabId, object, [["id", { t: "int", v: 1 }]], "v", { t: "text", v: "b" }, [{ t: "int", v: 1 }, { t: "text", v: "a" }], ["id", "v"]);
+const deleteWithTabs = async () => {
+  vi.mocked(ipc.keyDelete).mockResolvedValue(true);
+  const OTHER: ObjectRef = { schema: "db3", name: "other" };
+  const tabs = [keyTab("t1", KEY), keyTab("t2", KEY), keyTab("t3", KEY), keyTab("o1", OTHER)];
+  const { onDone } = mount(ws({ tabs, activeTabId: "t1", mru: ["t1", "t2", "t3", "o1"] }));
+  dirty("t1", KEY);
+  dirty("t2", KEY);
+  dirty("o1", OTHER);
+  fireEvent.click(confirmButton());
+  await waitFor(() => expect(onDone).toHaveBeenCalled());
+};
+
+test("two dirty tabs and a clean one of the deleted key: the clean one closes, ONE question names the two; Discard closes both", async () => {
+  await deleteWithTabs();
+  expect(tabIds()).toEqual(["t1", "t2", "o1"]);
+  expect(useWorkspaces.getState().closeRequest).toMatchObject({ wsId: "w1", tabId: null, count: 2, tabs: 2 });
+  expect([...(useWorkspaces.getState().closeRequest?.tabIds ?? [])].sort()).toEqual(["t1", "t2"]);
+  await useWorkspaces.getState().confirmClose();
+  expect(tabIds()).toEqual(["o1"]);
+  expect(usePendingChanges.getState().count("t1")).toBe(0);
+  expect(usePendingChanges.getState().count("o1")).toBe(1);
+});
+
+test("two dirty tabs of the deleted key: Cancel keeps both with their changes, and the other key's tab is untouched", async () => {
+  await deleteWithTabs();
+  useWorkspaces.getState().cancelClose();
+  expect(tabIds()).toEqual(["t1", "t2", "o1"]);
+  expect(usePendingChanges.getState().count("t1")).toBe(1);
+  expect(usePendingChanges.getState().count("t2")).toBe(1);
 });
