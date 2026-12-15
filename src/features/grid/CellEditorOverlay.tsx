@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { toAppError } from "../../lib/errors";
 import { strings } from "../../lib/strings";
+import { lineCount, normalizeLineEnds, restoreLineEnds } from "./lineEnds";
 
 interface Props {
   /** The text to edit (the cell's full value, or the typed character that opened it). */
@@ -22,6 +23,8 @@ export function CellEditorOverlay({ value, load, onChange, onMount }: Props) {
   const [state, setState] = useState<
     { s: "ready"; text: string } | { s: "loading" } | { s: "failed"; message: string }
   >(load ? { s: "loading" } : { s: "ready", text: value });
+  /** What the user typed, as the textarea holds it; null until the first keystroke. */
+  const [draft, setDraft] = useState<string | null>(null);
   const loadRef = useRef(load);
   const mountRef = useRef(onMount);
 
@@ -46,20 +49,23 @@ export function CellEditorOverlay({ value, load, onChange, onMount }: Props) {
   if (state.s === "failed") {
     return <div className="px-2 py-1 text-danger-text">{strings.grid.editorLoadFailed(state.message)}</div>;
   }
+  // A textarea hands its text back with every line end as "\n" (#650, as #438): the stored
+  // text is kept, shown with "\n" ends, and the line ends it had are put back on each edit.
+  const text = draft ?? normalizeLineEnds(state.text);
   return (
     <textarea
       autoFocus
       aria-label={strings.grid.editorLabel}
-      value={state.text}
-      rows={Math.min(8, Math.max(1, state.text.split("\n").length))}
+      value={text}
+      rows={Math.min(8, Math.max(1, lineCount(text)))}
       spellCheck={false}
       onFocus={(e) => {
         const n = e.currentTarget.value.length;
         e.currentTarget.setSelectionRange(n, n);
       }}
       onChange={(e) => {
-        setState({ s: "ready", text: e.target.value });
-        onChange(e.target.value);
+        setDraft(e.target.value);
+        onChange(restoreLineEnds(state.text, e.target.value));
       }}
       className="block min-w-48 resize border-0 bg-surface px-2 py-1 font-mono text-fg outline-none"
     />
