@@ -329,7 +329,8 @@ impl ConnectionStore {
     /// Fails when the file cannot be written (see [`Self::open_or_degraded`], which the app
     /// uses at start).
     pub fn open(path: &Path) -> AppResult<Self> {
-        Self::open_writable(path, None, data_folder::Waits::DEFAULT).map_err(|f| f.error)
+        let mut trace = data_folder::StartTrace::default();
+        Self::open_writable(path, None, data_folder::Waits::DEFAULT, &mut trace).map_err(|f| f.error)
     }
 
     /// [`Self::open`], and when the store cannot be written (#593: a read-only data folder
@@ -347,7 +348,23 @@ impl ConnectionStore {
         max_pages: Option<i64>,
         waits: data_folder::Waits,
     ) -> AppResult<Self> {
-        let failure = match Self::open_writable(path, max_pages, waits) {
+        let mut trace = data_folder::StartTrace::default();
+        let store = Self::open_or_degraded_traced(path, max_pages, waits, &mut trace)?;
+        if let Some(problem) = store.problem {
+            // Why the start was degraded, and how long each step took (no path, no data).
+            eprintln!("tablemax: app.db opened without writing ({problem:?}): {trace}");
+        }
+        Ok(store)
+    }
+
+    /// [`Self::open_or_degraded`] with the steps of the start recorded in `trace`.
+    fn open_or_degraded_traced(
+        path: &Path,
+        max_pages: Option<i64>,
+        waits: data_folder::Waits,
+        trace: &mut data_folder::StartTrace,
+    ) -> AppResult<Self> {
+        let failure = match Self::open_writable(path, max_pages, waits, trace) {
             Ok(store) => return Ok(store),
             Err(f) => f,
         };
@@ -370,7 +387,7 @@ impl ConnectionStore {
             // Nothing to read: the folder or the file could not be created.
             (data_folder::open_empty().map_err(io_err)?, cause)
         } else {
-            match data_folder::open_read_only(path, wait) {
+            match data_folder::open_read_only(path, wait, trace) {
                 Ok(conn) => (conn, cause),
                 // Busy or locked: in use by another program, not unreadable. Its rows are
                 // not shown (they could not be read), and a restart brings them back.
@@ -394,6 +411,7 @@ impl ConnectionStore {
         path: &Path,
         max_pages: Option<i64>,
         waits: data_folder::Waits,
+        trace: &mut data_folder::StartTrace,
     ) -> Result<Self, OpenFailure> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -412,13 +430,14 @@ impl ConnectionStore {
             o.open(path)?;
         }
         make_file_private(path)?;
-        let conn = Connection::open(path)?;
-        conn.busy_timeout(waits.write)?;
+        let mut conn = trace.step("open", None, || Connection::open(path))?;
+        // Wall-clock bound, for the start's write check and every later write alike.
+        let tries = data_folder::wait_for_locks(&mut conn, waits.write)?;
         if let Some(pages) = max_pages {
             conn.pragma_update(None, "max_page_count", pages)?;
         }
-        conn.execute_batch("PRAGMA secure_delete = ON;")?;
-        Self::migrate(&conn)?;
+        trace.step("secure delete", Some(&tries), || conn.execute_batch("PRAGMA secure_delete = ON;"))?;
+        trace.step("write check", Some(&tries), || Self::migrate(&conn))?;
         Self::drop_orphans(&conn);
         Ok(Self::from_conn(conn, None, path))
     }
