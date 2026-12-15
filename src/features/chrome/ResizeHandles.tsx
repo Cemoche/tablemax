@@ -29,7 +29,16 @@ const HANDLES: { dir: ResizeDirection; className: string }[] = [
  */
 export function ResizeHandles() {
   const maximized = useChrome((s) => s.maximized);
-  if (hasSystemTitleBar() || hasTrafficLights() || maximized || isLinux()) return null;
+  if (maximized) return null;
+  return <ResizeGrips />;
+}
+
+/**
+ * The grips themselves, with no store (the root error panel uses them too, #700): the caller
+ * says whether the window is maximized. Same conditions as `ResizeHandles` otherwise.
+ */
+export function ResizeGrips() {
+  if (hasSystemTitleBar() || hasTrafficLights() || isLinux()) return null;
   const start = (dir: ResizeDirection) => (e: MouseEvent) => {
     if (e.button !== 0) return;
     e.preventDefault();
