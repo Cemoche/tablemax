@@ -158,7 +158,7 @@ mod server_lexer;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputClause {
     /// The statement writes its own `FORMAT` clause (or is an `INSERT … FORMAT`, an
-    /// `EXPLAIN AST`, or cannot be read to its end): leave it as it is.
+    /// `EXPLAIN AST`, ends with a comma, or cannot be read to its end): leave it as it is.
     Own,
     /// No `FORMAT` clause: one may be written at byte `at` (a character boundary), just
     /// after the last token that is not a `;`, on a line of its own (a `--` comment may
@@ -1202,6 +1202,9 @@ fn output_counting(sql: &str, work: &mut u64) -> OutputClause {
         return OutputClause::Own;
     }
     match toks.iter().rposition(|t| t.kind != Kind::Semi) {
+        // A trailing comma (`SELECT 1,`, which 25.8 runs): a FORMAT written after it
+        // would be read as one more column, `FORMAT AS TabSeparatedWithNamesAndTypes`.
+        Some(last) if toks[last].kind == Kind::Punct(b',') => OutputClause::Own,
         Some(last) => OutputClause::Append { at: toks[last].end },
         None => OutputClause::Own,
     }
@@ -1213,8 +1216,9 @@ fn output_counting(sql: &str, work: &mut u64) -> OutputClause {
 /// after it to the explained query: none can be added), else [`OutputClause::Append`] with the byte
 /// after its last token that is not a `;`, where the driver may write
 /// `\nFORMAT TabSeparatedWithNamesAndTypes` (spec §6.2, for a `readonly = 1` user). Read
-/// as ClickHouse 25.8 reads it; a text that cannot be read to its end, or is empty, is
-/// `Own` (nothing is added to it). Meant for statements [`classify`] calls a read: the
+/// as ClickHouse 25.8 reads it; a text that cannot be read to its end, is empty, or ends
+/// with a comma (the added clause would be read as one more column) is `Own` (nothing is
+/// added to it). Meant for statements [`classify`] calls a read: the
 /// driver must never append to a write.
 pub fn clickhouse_output(sql: &str) -> OutputClause {
     output_counting(sql, &mut 0)
@@ -1371,6 +1375,14 @@ mod tests {
             ("", Own),
             (" ; ", Own),
             ("SELECT 1\0", Own),
+            // A trailing comma: an appended FORMAT would be one more column.
+            ("SELECT 'a',", Own),
+            ("SELECT 'a',# ", Own),
+            ("SELECT {p:UInt8},# ", Own),
+            ("WITH 1 AS x SELECT x,//", Own),
+            ("SELECT 1, ; ", Own),
+            ("SELECT (1, 2)", Append { at: 13 }),
+            ("SELECT *", Append { at: 8 }),
         ];
         for (sql, want) in cases {
             assert_eq!(clickhouse_output(sql), *want, "{sql:?}");

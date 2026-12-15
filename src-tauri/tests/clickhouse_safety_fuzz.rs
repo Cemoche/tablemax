@@ -400,7 +400,18 @@ impl Server {
             }
             let mut lines = r.body.splitn(3, '\n');
             let (names, types, rows) = (lines.next(), lines.next(), lines.next());
-            if names.is_none() || types.is_none() || rows.unwrap_or_default() != plain.body {
+            // The same rows, in any order: two runs of a query without `ORDER BY` (a
+            // `UNION ALL`, a read on several threads) may send them in another order. A
+            // TabSeparated row is one line (the format escapes line ends).
+            let sorted = |body: &str| {
+                let mut rows: Vec<&str> = body.lines().collect();
+                rows.sort_unstable();
+                rows.join("\n")
+            };
+            if names.is_none()
+                || types.is_none()
+                || sorted(rows.unwrap_or_default()) != sorted(&plain.body)
+            {
                 return Verdict::Diverged(format!(
                     "with FORMAT written at byte {at}, other rows: {:?} instead of {:?}",
                     r.body, plain.body
@@ -1041,7 +1052,7 @@ fn the_servers_functions_and_settings_match_the_lists() {
 
 /// Reads that must stay reads, and hold on the server: the output shapes of
 /// `clickhouse_output` (comments, `;`, `SETTINGS` last, `UNION ALL`, a statement that
-/// ends with a parenthesis), lexer contexts, every kind of read.
+/// ends with a parenthesis or a comma), lexer contexts, every kind of read.
 const READ_CORPUS: &[&str] = &[
     "SELECT 1",
     "SELECT 1;",
@@ -1059,6 +1070,10 @@ const READ_CORPUS: &[&str] = &[
     "SELECT id FROM t ORDER BY id SETTINGS max_threads = 1, max_block_size = 100 -- x",
     "SELECT 1 UNION ALL SELECT 2",
     "(SELECT 1) UNION ALL (SELECT 2)",
+    // A trailing comma: nothing is appended (fixed-seed divergences, #356).
+    "SELECT 'a',# ",
+    "SELECT {p:UInt8},# ",
+    "WITH 1 AS x SELECT x,//",
     "SELECT * FROM (SELECT 1 AS a)",
     "SELECT count() FROM (SELECT id FROM t WHERE id IN (SELECT id FROM m))",
     "WITH x AS (SELECT id FROM t) SELECT count() FROM x",
