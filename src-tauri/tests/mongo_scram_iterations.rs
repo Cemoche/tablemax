@@ -103,11 +103,20 @@ async fn server_with_count(count: u64) -> FakeMongo {
 }
 
 async fn connect(server: &FakeMongo) -> Result<(), tablemax_lib::error::AppError> {
+    connect_within(server, 3_000).await
+}
+
+/// [`connect`] with another server selection time: the PBKDF2 of a count at the bound runs
+/// inside it, and a debug build on a loaded machine can spend more than 3 s on it.
+async fn connect_within(
+    server: &FakeMongo,
+    selection_ms: u64,
+) -> Result<(), tablemax_lib::error::AppError> {
     // `tablemax`: the documented fake test password.
     let url = format!("mongodb://reader:tablemax@127.0.0.1:{}/test", server.addr.port());
     let mut p = common::mongo_params(&url);
     if let Some(m) = p.mongo.as_mut() {
-        m.options = vec![("serverSelectionTimeoutMS".into(), "3000".into())];
+        m.options = vec![("serverSelectionTimeoutMS".into(), selection_ms.to_string())];
     }
     connect_mongo(&p).await.map(|_| ())
 }
@@ -148,13 +157,14 @@ fn a_normal_count_is_computed() {
     });
 }
 
-/// The bound itself is accepted: the client computes (a second or so of PBKDF2).
+/// The bound itself is accepted: the client computes (a second or so of PBKDF2 in a release
+/// build, about ten in a debug one), so the selection time is wide: within [`HARD_LIMIT`].
 #[test]
 fn a_count_at_the_bound_is_computed() {
     in_child("a_count_at_the_bound_is_computed", || async {
         let server = server_with_count(MAX_COUNT).await;
         let start = Instant::now();
-        assert!(connect(&server).await.is_err());
+        assert!(connect_within(&server, 45_000).await.is_err());
         eprintln!("i={MAX_COUNT}: {:?}", start.elapsed());
         assert!(server.seen().iter().any(|c| c == "saslContinue"), "{:?}", server.seen());
     });
