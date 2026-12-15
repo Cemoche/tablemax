@@ -6,6 +6,9 @@
  * contenteditable, the SQL editor), or a `<select>` (its arrows and type-ahead only). A
  * read-only field keeps its caret moves, selection and copy, not its edits.
  */
+/** The platforms whose text fields differ: macOS, Windows, Linux (and the other Unixes). */
+export type TextOs = "mac" | "windows" | "linux";
+
 export interface TextField {
   kind: "line" | "multiline" | "select";
   readOnly: boolean;
@@ -34,9 +37,12 @@ const LINE_ENDS = new Set(["Home", "End"]);
 const PAGES = new Set(["PageUp", "PageDown"]);
 const DELETES = new Set(["Backspace", "Delete"]);
 
-/** Off macOS, Ctrl + these letters: select all and copy move nothing; the others edit. */
+/**
+ * Off macOS, Ctrl + these letters: select all and copy move nothing; the others edit. Ctrl+Y
+ * (redo) is Windows': GTK and the Linux engines redo with Ctrl+Shift+Z.
+ */
 const CTRL_NAV_LETTERS = new Set(["A", "C"]);
-const CTRL_EDIT_LETTERS = new Set(["V", "X", "Z", "Y"]);
+const CTRL_EDIT_LETTERS = new Set(["V", "X", "Z"]);
 /** On macOS, ⌘ + these letters (no ⌘Y: redo is ⌘⇧Z). */
 const CMD_EDIT_LETTERS = new Set(["V", "X", "Z"]);
 /**
@@ -58,7 +64,8 @@ type Use = "none" | "move" | "edit";
  * copy: a read-only field keeps those too), `edit` (types, deletes, pastes, cuts, undoes,
  * Enter in a multi-line field), or `none` (the key is free for a shortcut).
  */
-function fieldUse(c: KeyCombo, multiline: boolean, mac: boolean): Use {
+function fieldUse(c: KeyCombo, multiline: boolean, os: TextOs): Use {
+  const mac = os === "mac";
   const { key, ctrl, meta, alt } = c;
   if (c.typed) return "edit";
   // Plain keys, Shift or not.
@@ -85,6 +92,8 @@ function fieldUse(c: KeyCombo, multiline: boolean, mac: boolean): Use {
       if (ARROWS.has(key)) return "move";
       return DELETES.has(key) ? "edit" : "none";
     }
+    // ⌘⌃Space opens the character viewer (emoji), which types into the field.
+    if (ctrl && meta && !alt && !c.shift && key === "Space") return "edit";
     if (ctrl && !meta && !alt) {
       if (EMACS_MOVES.has(key)) return "move";
       if (c.shift) return "none";
@@ -93,7 +102,8 @@ function fieldUse(c: KeyCombo, multiline: boolean, mac: boolean): Use {
     }
     return "none";
   }
-  // Linux and Windows.
+  // Linux and Windows. Alt+Backspace is Windows' old undo.
+  if (os === "windows" && alt && !ctrl && !meta && !c.shift && key === "Backspace") return "edit";
   if (!ctrl || meta || alt) return "none";
   // Ctrl (Shift or not): by word, document start / end; delete a word.
   if (ARROWS.has(key) || LINE_ENDS.has(key)) return "move";
@@ -101,6 +111,7 @@ function fieldUse(c: KeyCombo, multiline: boolean, mac: boolean): Use {
   if (c.shift) return key === "Z" || key === "V" ? "edit" : "none"; // redo, paste as plain text
   if (key === "Insert") return "move"; // copy
   if (CTRL_NAV_LETTERS.has(key)) return "move";
+  if (key === "Y") return os === "windows" ? "edit" : "none";
   return CTRL_EDIT_LETTERS.has(key) ? "edit" : "none";
 }
 
@@ -109,31 +120,37 @@ function fieldUse(c: KeyCombo, multiline: boolean, mac: boolean): Use {
  * (#377)? A `<select>` keeps its plain arrows, Home / End, Page Up / Down and type-ahead; a
  * read-only field its moves, select all and copy; a writable one every key of `fieldUse`.
  */
-export function fieldKeepsCombo(c: KeyCombo, field: TextField, mac: boolean): boolean {
+export function fieldKeepsCombo(c: KeyCombo, field: TextField, os: TextOs): boolean {
   if (field.kind === "select") {
     if (c.typed && !c.ctrl && !c.meta) return true; // type-ahead
     const plain = !c.ctrl && !c.meta && !c.alt && !c.shift;
     return plain && (ARROWS.has(c.key) || LINE_ENDS.has(c.key) || PAGES.has(c.key));
   }
-  const use = fieldUse(c, field.kind === "multiline", mac);
+  const use = fieldUse(c, field.kind === "multiline", os);
   return use === "move" || (use === "edit" && !field.readOnly);
 }
 
 /**
- * Is valid spec `spec` a combination a writable multi-line field (a textarea, the SQL editor)
- * uses for editing on this platform (`mac`: Mod = Cmd on macOS, Ctrl elsewhere)? Settings
- * tells the user such a binding acts only outside text fields.
+ * Does a writable multi-line field (a textarea, the SQL editor) keep valid spec `spec` for
+ * editing on `os` (Mod = Cmd on macOS, Ctrl elsewhere)? `always`: whatever the layout;
+ * `layout`: off macOS a Ctrl+Alt character, which is AltGr: kept where the layout types a
+ * character there (AltGr+E is "€" on AZERTY), not on a US layout; null: never. Settings tells
+ * the user such a binding acts outside text fields (only, or on some layouts).
  */
-export function specEditsText(spec: string, mac: boolean): boolean {
+export function specEditsText(spec: string, os: TextOs): "always" | "layout" | null {
+  const mac = os === "mac";
   const parts = spec.split("+");
   const key = parts.pop() as string;
   const has = (m: string) => parts.includes(m);
   const ctrl = has("Ctrl") || (!mac && has("Mod"));
   const meta = has("Meta") || (mac && has("Mod"));
   const alt = has("Alt");
-  // A character key types with no modifier, with Option on macOS, with Ctrl+Alt (AltGr) elsewhere.
-  const typed =
-    (isCharacter(key) || key === "Space") && !meta && (mac ? !ctrl : ctrl === alt);
+  const character = isCharacter(key) || key === "Space";
+  // AltGr off macOS: a character only on the layouts that put one there.
+  const altGr = !mac && character && ctrl && alt && !meta;
+  // A character key types with no modifier, and with Option on macOS.
+  const typed = altGr || (character && !meta && !ctrl && (mac || !alt));
   const combo: KeyCombo = { key: key.length === 1 ? key.toUpperCase() : key, ctrl, meta, alt, shift: has("Shift"), typed };
-  return fieldKeepsCombo(combo, { kind: "multiline", readOnly: false }, mac);
+  if (!fieldKeepsCombo(combo, { kind: "multiline", readOnly: false }, os)) return null;
+  return altGr ? "layout" : "always";
 }

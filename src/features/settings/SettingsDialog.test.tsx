@@ -1078,3 +1078,24 @@ test("text_field_key_note (#377): no note for the filter bar's keys, which the b
   const row = screen.getByText(strings.keymap["filters.add"]).closest("li") as HTMLElement;
   expect(within(row).queryByRole("status")).toBeNull();
 });
+
+test("text_field_key_note (#377): every text-field combination of a row is named, and an AltGr one says it depends on the layout", async () => {
+  useSettings.setState({
+    settings: { ...DEFAULT_SETTINGS, keymap: { "grid.addRow": "Mod+A Mod+Z Ctrl+Alt+E" } },
+    confirmed: DEFAULT_SETTINGS,
+  });
+  await setupKeymap();
+  const row = screen.getByText(strings.keymap["grid.addRow"]).closest("li") as HTMLElement;
+  const notes = within(row).getAllByRole("status");
+  // Ctrl+A is also the grid's select all: both notes show.
+  expect(notes.map((n) => n.textContent)).toEqual([
+    strings.settings.shortcutCollision(strings.settings.gridKeysOwner),
+    strings.settings.textFieldKeyNote("Ctrl+A, Ctrl+Z"),
+    strings.settings.textFieldKeyLayoutNote("Ctrl+Alt+E"),
+  ]);
+  // Each combination's button is described by its notes.
+  const buttons = within(row).getAllByRole("button", { name: /Change shortcut/ });
+  expect(buttons[0].getAttribute("aria-describedby")).toBe(`${notes[0].id} ${notes[1].id}`);
+  expect(buttons[1].getAttribute("aria-describedby")).toBe(notes[1].id);
+  expect(buttons[2].getAttribute("aria-describedby")).toBe(notes[2].id);
+});

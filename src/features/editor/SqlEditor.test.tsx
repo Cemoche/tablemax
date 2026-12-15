@@ -560,3 +560,28 @@ test("text_editing_keys_stay_in_editor (#377): a global action rebound to Ctrl+A
   });
   expect(newQuery).toHaveBeenCalledTimes(1);
 });
+
+test("dead_key_in_editor (#377): macOS Option+E (a dead key) bound as a shortcut starts its accent in the editor, acts outside", () => {
+  const spy = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+  onTestFinished(() => spy.mockRestore());
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "database.open": "Alt+E" } } });
+  onTestFinished(() => useSettings.setState({ settings: DEFAULT_SETTINGS }));
+  const openDb = vi.fn();
+  function Host() {
+    useAction("database.open", openDb);
+    return <SqlEditor value="select 1" onChange={() => {}} dialect="postgres" onRun={() => {}} />;
+  }
+  const { container } = render(<Host />);
+  const content = container.querySelector(".cm-content") as HTMLElement;
+  const init = { key: "Dead", code: "KeyE", altKey: true, bubbles: true, cancelable: true };
+  const e = new KeyboardEvent("keydown", init);
+  act(() => {
+    content.dispatchEvent(e);
+  });
+  expect(openDb).not.toHaveBeenCalled();
+  expect(e.defaultPrevented).toBe(false);
+  act(() => {
+    window.dispatchEvent(new KeyboardEvent("keydown", init));
+  });
+  expect(openDb).toHaveBeenCalledTimes(1);
+});

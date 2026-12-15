@@ -16,6 +16,7 @@ import {
   alternateShortcuts,
   conflictFor,
   defaultShortcut,
+  defaultShortcuts,
   editorKeyFor,
   effectiveShortcut,
   effectiveShortcuts,
@@ -31,7 +32,7 @@ import {
   useAction,
   useEffectiveShortcut,
 } from "./keymap";
-import { __setNonLatinLayoutForTests, matchShortcut } from "./shortcuts";
+import { __setNonLatinLayoutForTests, fieldKeepsKey, matchShortcut } from "./shortcuts";
 import { specEditsText } from "./textEditingKeys";
 
 beforeEach(() => {
@@ -926,7 +927,6 @@ test("text_editing_keys_stay_in_fields (#377): every text key of Linux / Windows
     ["Mod+X", { code: "KeyX", key: "x", ctrlKey: true }],
     ["Mod+Z", { code: "KeyZ", key: "z", ctrlKey: true }],
     ["Mod+Shift+Z", { code: "KeyZ", key: "Z", ctrlKey: true, shiftKey: true }],
-    ["Mod+Y", { code: "KeyY", key: "y", ctrlKey: true }],
     ["Mod+ArrowLeft", { code: "ArrowLeft", key: "ArrowLeft", ctrlKey: true }],
     ["Mod+Shift+ArrowRight", { code: "ArrowRight", key: "ArrowRight", ctrlKey: true, shiftKey: true }],
     ["Mod+Backspace", { code: "Backspace", key: "Backspace", ctrlKey: true }],
@@ -1068,17 +1068,183 @@ test("text_editing_keys_mac (#377): ⌘A, ⌥←, ⌘⌫, the Emacs keys and Opt
   input.remove();
 });
 
-test("text_field_specs (#377): specEditsText names the bindings that act only outside text fields", () => {
-  for (const spec of ["Mod+A", "Mod+Z", "Mod+Y", "Mod+ArrowLeft", "Mod+Shift+End" /* not in the grammar, still a text key */, "Mod+Backspace", "Ctrl+Alt+E"]) {
-    expect(specEditsText(spec, false), spec).toBe(true);
+test("text_field_specs (#377): specEditsText names the bindings text fields keep, AltGr ones by layout", () => {
+  for (const spec of ["Mod+A", "Mod+Z", "Mod+Y", "Mod+ArrowLeft", "Mod+Backspace", "Alt+Backspace"]) {
+    expect(specEditsText(spec, "windows"), spec).toBe("always");
   }
+  // AltGr off macOS: a character only on the layouts that put one there.
+  expect(specEditsText("Ctrl+Alt+E", "windows")).toBe("layout");
+  expect(specEditsText("Ctrl+Alt+E", "linux")).toBe("layout");
+  // Ctrl+Y is Windows' redo, not Linux's (Ctrl+Shift+Z); Alt+Backspace Windows' old undo.
+  expect(specEditsText("Mod+Y", "linux")).toBeNull();
+  expect(specEditsText("Alt+Backspace", "linux")).toBeNull();
   for (const spec of ["Mod+W", "Mod+S", "Mod+Shift+F", "Ctrl+Space", "Alt+1", "Alt+ArrowLeft", "Ctrl+E", "F6", "Mod+Shift+C"]) {
-    expect(specEditsText(spec, false), spec).toBe(false);
+    expect(specEditsText(spec, "linux"), spec).toBeNull();
   }
-  for (const spec of ["Mod+A", "Mod+ArrowLeft", "Alt+ArrowLeft", "Alt+1", "Alt+C", "Ctrl+E", "Ctrl+K", "Mod+Backspace"]) {
-    expect(specEditsText(spec, true), spec).toBe(true);
+  for (const spec of ["Mod+A", "Mod+ArrowLeft", "Alt+ArrowLeft", "Alt+1", "Alt+C", "Ctrl+E", "Ctrl+K", "Mod+Backspace", "Mod+Ctrl+Space"]) {
+    expect(specEditsText(spec, "mac"), spec).toBe("always");
   }
   for (const spec of ["Mod+W", "Mod+Y", "Mod+Alt+F", "Ctrl+Space", "Mod+Shift+C", "Ctrl+Tab"]) {
-    expect(specEditsText(spec, true), spec).toBe(false);
+    expect(specEditsText(spec, "mac"), spec).toBeNull();
   }
+});
+
+test("dead_keys_in_fields (#377): a dead key bound as a shortcut types its accent in a field, and acts outside", () => {
+  const cases: [string, string, KeyboardEventInit, boolean][] = [
+    // macOS Option+E: the acute accent's dead key.
+    ["MacIntel", "Alt+E", { code: "KeyE", key: "Dead", altKey: true }, false],
+    // Windows AltGr dead key (Ctrl + Alt + AltGraph), e.g. AltGr+7 = "`" on Polish / Czech layouts.
+    ["Win32", "Ctrl+Alt+7", { code: "Digit7", key: "Dead", ctrlKey: true, altKey: true }, true],
+  ];
+  for (const [platform, spec, init, altGraph] of cases) {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "query.new": spec } } });
+    const fired = vi.fn();
+    const { unmount } = renderHook(() => useAction("query.new", fired));
+    for (const tag of ["input", "textarea"]) {
+      const f = inRegion(null, tag);
+      expect(keydownWith(f.el, init, { altGraph }).defaultPrevented, `${spec} ${tag}`).toBe(false);
+      f.remove();
+    }
+    const ce = inRegion(null, "div");
+    ce.el.setAttribute("contenteditable", "true");
+    keydownWith(ce.el, init, { altGraph });
+    expect(fired, spec).not.toHaveBeenCalled();
+    keydownWith(ce.el.parentElement as HTMLElement, init, { altGraph });
+    expect(fired, spec).toHaveBeenCalledTimes(1);
+    ce.remove();
+    unmount();
+  }
+});
+
+test("ctrl_y_and_windows_keys (#377): Ctrl+Y and Alt+Backspace stay in a field on Windows only", () => {
+  for (const [platform, kept] of [["Win32", true], ["Linux x86_64", false]] as const) {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "query.new": "Mod+Y", "database.open": "Alt+Backspace" } } });
+    const fired = vi.fn();
+    const { unmount } = renderHook(() => {
+      useAction("query.new", fired);
+      useAction("database.open", fired);
+    });
+    const input = inRegion(null, "input");
+    keydown(input.el, { code: "KeyY", key: "y", ctrlKey: true });
+    keydown(input.el, { code: "Backspace", key: "Backspace", altKey: true });
+    expect(fired, platform).toHaveBeenCalledTimes(kept ? 0 : 2);
+    input.remove();
+    unmount();
+  }
+});
+
+/** The US key and code of a grammar key, for a synthetic keydown. */
+const US_PUNCT_CODES: Record<string, string> = {
+  ",": "Comma", ".": "Period", "/": "Slash", ";": "Semicolon", "-": "Minus", "=": "Equal",
+  "[": "BracketLeft", "]": "BracketRight", "\\": "Backslash", "`": "Backquote",
+};
+function keydownOf(spec: string, os: "mac" | "windows" | "linux"): KeyboardEventInit {
+  const parts = spec.split("+");
+  const key = parts.pop() as string;
+  const mac = os === "mac";
+  const mod = (m: string) => parts.includes(m);
+  const init: KeyboardEventInit = {
+    ctrlKey: mod("Ctrl") || (!mac && mod("Mod")),
+    metaKey: mod("Meta") || (mac && mod("Mod")),
+    altKey: mod("Alt"),
+    shiftKey: mod("Shift"),
+  };
+  if (/^[A-Z]$/.test(key)) return { ...init, key: key.toLowerCase(), code: `Key${key}` };
+  if (/^[0-9]$/.test(key)) return { ...init, key, code: `Digit${key}` };
+  if (key in US_PUNCT_CODES) return { ...init, key, code: US_PUNCT_CODES[key] };
+  if (key === "Space") return { ...init, key: " ", code: "Space" };
+  return { ...init, key, code: key };
+}
+
+/**
+ * The default combinations a text field keeps for itself (#377), by platform, with why
+ * nothing is lost: each must already be read where no text field has the focus. Keys are
+ * pressed as on a US layout (macOS's Alt+1 / 2 / 3 type "¡ ™ £" on others, but the view keys
+ * are skipInEditable).
+ */
+const DEFAULTS_LEFT_TO_FIELDS: Record<string, string> = {
+  "linux grid.deleteRows Mod+Backspace":
+    "DataGrid's own keydown: acts only while the grid (a canvas, no text field) has the focus",
+  "linux grid.previousPage Mod+ArrowLeft":
+    "DataGrid's own keydown: acts only while the grid (a canvas, no text field) has the focus",
+  "linux grid.nextPage Mod+ArrowRight":
+    "DataGrid's own keydown: acts only while the grid (a canvas, no text field) has the focus",
+  "linux filters.up Mod+ArrowUp":
+    "FilterBar's own onKeyDown: the bar reads it in its fields before any window listener",
+  "linux filters.down Mod+ArrowDown":
+    "FilterBar's own onKeyDown: the bar reads it in its fields before any window listener",
+  "linux grid.discard Mod+Shift+Backspace":
+    "AppToolbar binds it with skipInEditable: never in a field anyway",
+  "windows grid.deleteRows Mod+Backspace":
+    "DataGrid's own keydown: acts only while the grid (a canvas, no text field) has the focus",
+  "windows grid.previousPage Mod+ArrowLeft":
+    "DataGrid's own keydown: acts only while the grid (a canvas, no text field) has the focus",
+  "windows grid.nextPage Mod+ArrowRight":
+    "DataGrid's own keydown: acts only while the grid (a canvas, no text field) has the focus",
+  "windows filters.up Mod+ArrowUp":
+    "FilterBar's own onKeyDown: the bar reads it in its fields before any window listener",
+  "windows filters.down Mod+ArrowDown":
+    "FilterBar's own onKeyDown: the bar reads it in its fields before any window listener",
+  "windows grid.discard Mod+Shift+Backspace":
+    "AppToolbar binds it with skipInEditable: never in a field anyway",
+  "mac grid.deleteRows Mod+Backspace":
+    "DataGrid's own keydown: acts only while the grid (a canvas, no text field) has the focus",
+  "mac grid.previousPage Mod+ArrowLeft":
+    "DataGrid's own keydown: acts only while the grid (a canvas, no text field) has the focus",
+  "mac grid.nextPage Mod+ArrowRight":
+    "DataGrid's own keydown: acts only while the grid (a canvas, no text field) has the focus",
+  "mac filters.up Mod+ArrowUp":
+    "FilterBar's own onKeyDown: the bar reads it in its fields before any window listener",
+  "mac filters.down Mod+ArrowDown":
+    "FilterBar's own onKeyDown: the bar reads it in its fields before any window listener",
+  "mac grid.discard Mod+Shift+Backspace":
+    "AppToolbar binds it with skipInEditable: never in a field anyway",
+  "mac nav.back Alt+ArrowLeft":
+    "navigation.ts binds it with skipInEditable: never in a field anyway",
+  "mac nav.forward Alt+ArrowRight":
+    "navigation.ts binds it with skipInEditable: never in a field anyway",
+  "mac filters.column Mod+ArrowLeft":
+    "FilterBar's own onKeyDown: the bar reads it in its fields before any window listener",
+  "mac filters.operator Mod+ArrowRight":
+    "FilterBar's own onKeyDown: the bar reads it in its fields before any window listener",
+};
+
+test("defaults_left_to_fields (#377): which default combinations a text field keeps, on every platform and field kind", () => {
+  const kinds: [string, () => HTMLElement][] = [
+    ["input", () => document.createElement("input")],
+    ["textarea", () => document.createElement("textarea")],
+    ["select", () => document.createElement("select")],
+    ["read-only input", () => Object.assign(document.createElement("input"), { readOnly: true })],
+    [
+      "contenteditable",
+      () => {
+        const d = document.createElement("div");
+        d.setAttribute("contenteditable", "true");
+        return d;
+      },
+    ],
+  ];
+  const kept = new Set<string>();
+  for (const os of ["linux", "windows", "mac"] as const) {
+    for (const a of KEYMAP_ACTIONS) {
+      for (const spec of defaultShortcuts(a.id, os === "mac")) {
+        for (const [, make] of kinds) {
+          const el = make();
+          document.body.appendChild(el);
+          const e = new KeyboardEvent("keydown", { bubbles: true, ...keydownOf(spec, os) });
+          Object.defineProperty(e, "target", { value: el });
+          if (fieldKeepsKey(e, os)) kept.add(`${os} ${a.id} ${spec}`);
+          el.remove();
+        }
+      }
+    }
+  }
+  const unexpected = [...kept].filter((k) => !(k in DEFAULTS_LEFT_TO_FIELDS));
+  expect(
+    unexpected,
+    "A default combination is a key text fields edit with: it will not act while a field has the focus. Decide: pick another default, or read it where no field has the focus (the component's own keydown, skipInEditable) and add it to DEFAULTS_LEFT_TO_FIELDS with the reason.",
+  ).toEqual([]);
+  expect([...kept].sort()).toEqual(Object.keys(DEFAULTS_LEFT_TO_FIELDS).sort());
 });

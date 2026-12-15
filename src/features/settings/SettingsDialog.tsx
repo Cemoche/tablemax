@@ -278,9 +278,15 @@ function KeyboardRow({
     }
   }
   const collisionId = useId();
-  // A custom combination a text field edits with (#377): it acts outside text fields only.
-  const textFieldKey = overridden ? combos.find((spec) => textFieldKeyFor(id, spec)) : undefined;
+  // The custom combinations a text field edits with (#377): they act outside text fields
+  // only (`always`), or not in them on the layouts where AltGr types there (`layout`).
+  const fieldKeys = (kind: "always" | "layout") =>
+    overridden ? combos.filter((spec) => textFieldKeyFor(id, spec) === kind) : [];
+  const alwaysField = fieldKeys("always");
+  const layoutField = fieldKeys("layout");
   const noteId = useId();
+  const layoutNoteId = useId();
+  const keysText = (specs: string[]) => specs.map((spec) => formatShortcut(spec)).join(", ");
 
   useEffect(() => {
     if (recording === null) return;
@@ -364,13 +370,17 @@ function KeyboardRow({
                 key={i}
                 type="button"
                 aria-label={S.changeShortcutFor(label, formatShortcut(spec))}
-                // The combination the collision note is about (#41).
+                // The combination the collision note is about (#41), and the text-field notes (#377).
                 aria-describedby={
-                  i === collidingAt && collision && !error
-                    ? collisionId
-                    : spec === textFieldKey && !collision && !error
-                      ? noteId
-                      : undefined
+                  error
+                    ? undefined
+                    : [
+                        i === collidingAt && collision ? collisionId : null,
+                        alwaysField.includes(spec) ? noteId : null,
+                        layoutField.includes(spec) ? layoutNoteId : null,
+                      ]
+                        .filter((x) => x !== null)
+                        .join(" ") || undefined
                 }
                 {...tip(S.changeShortcutHint)}
                 className={smallButton}
@@ -417,9 +427,14 @@ function KeyboardRow({
           {S.shortcutCollision(collision)}
         </p>
       )}
-      {textFieldKey && !collision && !error && (
+      {alwaysField.length > 0 && !error && (
         <p id={noteId} role="status" className={hint}>
-          {S.textFieldKeyNote(formatShortcut(textFieldKey))}
+          {S.textFieldKeyNote(keysText(alwaysField))}
+        </p>
+      )}
+      {layoutField.length > 0 && !error && (
+        <p id={layoutNoteId} role="status" className={hint}>
+          {S.textFieldKeyLayoutNote(keysText(layoutField))}
         </p>
       )}
     </li>

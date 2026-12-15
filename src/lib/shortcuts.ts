@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
-import { isMac } from "./platform";
-import { type KeyCombo, type TextField, fieldKeepsCombo } from "./textEditingKeys";
+import { isMac, isWindows } from "./platform";
+import { type KeyCombo, type TextField, type TextOs, fieldKeepsCombo } from "./textEditingKeys";
 
 /**
  * True while a modal dialog (an element with `aria-modal="true"`) is open on screen: one
@@ -344,18 +344,34 @@ const FIELD_NAMED_KEYS = new Set([
   "Backspace", "Delete", "Enter", "Insert",
 ]);
 
+/** The platform as the text-field table tells them apart. */
+export function currentTextOs(): TextOs {
+  return isMac() ? "mac" : isWindows() ? "windows" : "linux";
+}
+
+/**
+ * Is `e` a dead key the user types an accent with (`key` "Dead"): plain or with Shift, with
+ * Option on macOS (Option+E, Option+U), with AltGr elsewhere (Windows: Ctrl + Alt; Linux:
+ * AltGraph alone). Never with ⌘ / Super, nor a lone Ctrl or Alt off macOS, nor Ctrl on macOS.
+ */
+function typesDeadKey(e: KeyboardEvent, mac: boolean): boolean {
+  if (e.key !== "Dead" || e.metaKey) return false;
+  return mac ? !e.ctrlKey : e.ctrlKey === e.altKey;
+}
+
 /**
  * Does the focused text field keep `e` for editing (#377), so that no shortcut takes it from
  * there, whatever the user bound? A character typed (`typesCharacter`: plain, Shift, AltGr —
- * Ctrl+Alt on Windows — and macOS's Option), Backspace / Delete, arrows, Home / End, Enter
+ * Ctrl+Alt on Windows — and macOS's Option) or a dead key (`typesDeadKey`: the accent would be lost), Backspace / Delete, arrows, Home / End, Enter
  * and Page Up / Down in a multi-line field, and the platform's text keys (`fieldKeepsCombo`):
  * Ctrl / ⌘ + A C V X Z (Y off macOS), word and line moves and deletes, macOS's Emacs keys.
  * Letters are named like the shortcuts name them (`keyPressOf`: AZERTY's A key is A, a
  * non-Latin layout's by US position). False outside a text field (`textFieldOf`).
  */
-export function fieldKeepsKey(e: KeyboardEvent, mac: boolean = isMac()): boolean {
+export function fieldKeepsKey(e: KeyboardEvent, os: TextOs = currentTextOs()): boolean {
   const field = textFieldOf(e.target);
   if (field === null) return false;
+  const mac = os === "mac";
   const named = e.key === " " ? "Space" : FIELD_NAMED_KEYS.has(e.key) ? e.key : null;
   const combo: KeyCombo = {
     key: named ?? keyPressOf(e).key,
@@ -363,9 +379,9 @@ export function fieldKeepsKey(e: KeyboardEvent, mac: boolean = isMac()): boolean
     meta: e.metaKey,
     alt: e.altKey,
     shift: e.shiftKey,
-    typed: typesCharacter(e, mac),
+    typed: typesCharacter(e, mac) || typesDeadKey(e, mac),
   };
-  return fieldKeepsCombo(combo, field, mac);
+  return fieldKeepsCombo(combo, field, os);
 }
 
 /**
