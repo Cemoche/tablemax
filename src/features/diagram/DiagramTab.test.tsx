@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
@@ -380,7 +380,9 @@ test("double_click_opens_the_data_tab", async () => {
   expect(area()).toHaveFocus();
   fireEvent.keyDown(area(), { key: "Enter" });
   expect(openTableTab).toHaveBeenLastCalledWith("w1", { schema: "public", name: "users" });
-  await userEvent.setup().click(button(`${C.openData}${C.openDataOf("users")}`));
+  await userEvent
+    .setup()
+    .click(within(screen.getByRole("toolbar", { name: C.toolbar })).getByRole("button", { name: `${C.openData}${C.openDataOf("users")}` }));
   expect(openTableTab).toHaveBeenCalledTimes(4);
 });
 
@@ -515,7 +517,8 @@ test("the_zoom_is_announced_politely_once_it_settles", async () => {
   const user = userEvent.setup();
   render(<DiagramTab workspace={ws()} tab={TAB} />);
   await shown();
-  const live = document.querySelector('[aria-live="polite"]') as HTMLElement;
+  // The zoom's announcer (the export has its own live region).
+  const live = document.querySelector('[aria-live="polite"]:not([data-export-status])') as HTMLElement;
   expect(live).not.toBeNull();
   // The first fit is not said.
   expect(live).toHaveTextContent("");
@@ -541,7 +544,9 @@ test("names_from_the_database_are_text_in_the_page", async () => {
     fireEvent.pointerUp(area(), { clientX: p.x, clientY: p.y, pointerId: 1, button: 0, buttons: 0 });
     expect(viewOf().selected).toBe(id);
     // Open Data says which table, as a bounded text node.
-    const open = screen.getByRole("button", { name: new RegExp(`^${C.openData}`) });
+    const open = within(screen.getByRole("toolbar", { name: C.toolbar })).getByRole("button", {
+      name: new RegExp(`^${C.openData}`),
+    });
     expect(open.querySelector("img")).toBeNull();
     expect((open.textContent ?? "").length).toBeLessThan(300);
   }
@@ -806,4 +811,289 @@ test("boxes_that_grew_after_a_refresh_never_overlap_saved_positions", async () =
   expect(overlapping()).toEqual([]);
   // What had to move is said once.
   expect(status()).toHaveTextContent(/moved to the right to avoid overlap/);
+});
+
+// ---- Find, neighbours and the "Tables" panel (Task 11) ----
+
+const P = strings.diagram.panel;
+
+/** a → b → c → d → e, and f alone. */
+const chainGraph = (): SchemaGraph => ({
+  schema: "public",
+  tables: ["a", "b", "c", "d", "e", "f"].map((name) => ({
+    name,
+    columns: [column("id"), column("ref", true)],
+    primaryKey: ["id"],
+    uniqueKeys: [],
+  })),
+  links: [
+    ["a", "b"],
+    ["b", "c"],
+    ["c", "d"],
+    ["d", "e"],
+  ].map(([table, refTable]) => ({
+    name: `fk_${table}`,
+    table,
+    columns: ["ref"],
+    refSchema: null,
+    refTable,
+    refColumns: ["id"],
+    onUpdate: "NO ACTION",
+    onDelete: "NO ACTION",
+  })),
+  notes: [],
+});
+
+const shownIds = () => {
+  const v = viewOf();
+  const entry = v.mode === "neighbours" ? v.neighbourLayout : v.layout;
+  return entry ? entry.model.nodes.map((n) => n.id).sort() : [];
+};
+
+async function neighboursOf(id: string) {
+  act(() => useDiagramViews.getState().focusTable("d1", id, true));
+  await waitFor(() => expect(viewOf().neighbourLayout).not.toBeNull());
+  await waitFor(() => expect(area()).toBeInTheDocument());
+  frame();
+}
+
+test("neighbours_shows_the_focus_and_its_neighbours", async () => {
+  vi.mocked(ipc.schemaGraph).mockResolvedValue(chainGraph());
+  render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await shown();
+  await neighboursOf("c");
+  expect(shownIds()).toEqual(["b", "c", "d"]);
+  expect(viewOf().selected).toBe("c");
+  // The status line says whose neighbours they are and that nothing here is saved.
+  expect(status()).toHaveTextContent(P.neighboursOf("c"));
+  expect(status()).toHaveTextContent(P.notSaved);
+  expect(button(P.neighbours)).toHaveAttribute("aria-pressed", "true");
+  // The canvas was centred on the focus (the request is consumed).
+  expect(viewOf().center).toBeNull();
+});
+
+test("depth_two", async () => {
+  vi.mocked(ipc.schemaGraph).mockResolvedValue(chainGraph());
+  render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await shown();
+  await neighboursOf("c");
+  await userEvent.setup().selectOptions(screen.getByRole("combobox", { name: P.depth }), "2");
+  await waitFor(() => expect(shownIds()).toEqual(["a", "b", "c", "d", "e"]));
+  expect(viewOf().depth).toBe(2);
+});
+
+test("neighbours_positions_are_not_saved", async () => {
+  vi.mocked(ipc.schemaGraph).mockResolvedValue(chainGraph());
+  render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await shown();
+  // A saved layout first (a move in the view of every table), written out.
+  drag("e", 120, 80, 5);
+  flushDiagramLayouts();
+  const entry = useDiagramLayouts.getState().get(KEY);
+  const written = localStorage.getItem(DIAGRAM_LAYOUTS_KEY);
+  expect(entry).toBeDefined();
+  expect(written).not.toBeNull();
+  await neighboursOf("c");
+  // A drag and a zoom in the neighbours view: moved there, nothing written.
+  const { neighbourLayout, neighbourViewport } = viewOf();
+  const p = neighbourLayout!.positions.c;
+  const at = toScreen(neighbourViewport!, { x: p.x + neighbourLayout!.sizes.get("c")!.w / 2, y: p.y + 10 });
+  fireEvent.pointerDown(area(), { clientX: at.x, clientY: at.y, pointerId: 1, button: 0, buttons: 1 });
+  fireEvent.pointerMove(area(), { clientX: at.x + 80, clientY: at.y + 40, pointerId: 1, button: 0, buttons: 1 });
+  frame();
+  fireEvent.pointerUp(area(), { clientX: at.x + 80, clientY: at.y + 40, pointerId: 1, button: 0, buttons: 0 });
+  await userEvent.setup().click(button(C.zoomIn));
+  await new Promise((r) => setTimeout(r, DIAGRAM_LAYOUT_SAVE_MS * 2));
+  flushDiagramLayouts();
+  expect(viewOf().neighbourLayout!.positions.c).not.toEqual(p);
+  // The saved entry and what was written are untouched (the same object, the same bytes).
+  expect(useDiagramLayouts.getState().get(KEY)).toBe(entry);
+  expect(localStorage.getItem(DIAGRAM_LAYOUTS_KEY)).toBe(written);
+  // Nor is the view of every table moved by it.
+  expect(viewOf().viewport).not.toEqual(viewOf().neighbourViewport);
+});
+
+test("reset_layout_in_neighbours_keeps_the_saved_layout", async () => {
+  vi.mocked(ipc.schemaGraph).mockResolvedValue(chainGraph());
+  const user = userEvent.setup();
+  render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await shown();
+  drag("e", 120, 80, 5);
+  flushDiagramLayouts();
+  const entry = useDiagramLayouts.getState().get(KEY);
+  const all = viewOf().layout;
+  expect(entry).toBeDefined();
+  await neighboursOf("c");
+  const runs = vi.mocked(runLayout).mock.calls.length;
+  await user.click(button(L.reset));
+  // Only the neighbours view is laid out again; every table's saved and kept layout stays.
+  await waitFor(() => expect(vi.mocked(runLayout).mock.calls.length).toBe(runs + 1));
+  await waitFor(() => expect(viewOf().neighbourLayout).not.toBeNull());
+  expect(useDiagramLayouts.getState().get(KEY)).toBe(entry);
+  expect(viewOf().layout).toBe(all);
+  expect(viewOf().mode).toBe("neighbours");
+});
+
+test("a_focus_that_is_gone_goes_back_to_every_table_and_says_so", async () => {
+  vi.mocked(ipc.schemaGraph).mockResolvedValue(chainGraph());
+  const user = userEvent.setup();
+  render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await shown();
+  await neighboursOf("c");
+  // A refresh reads the schema without "c": every table, the toggle off, and a word about it.
+  const without = chainGraph();
+  without.tables = without.tables.filter((t) => t.name !== "c");
+  without.links = without.links.filter((l) => l.table !== "c" && l.refTable !== "c");
+  vi.mocked(ipc.schemaGraph).mockResolvedValue(without);
+  await user.click(button(C.refresh));
+  await waitFor(() => expect(viewOf().mode).toBe("all"));
+  await waitFor(() => expect(area()).toBeInTheDocument());
+  expect(status()).toHaveTextContent(P.notInDiagram("c"));
+  expect(button(P.neighbours)).toHaveAttribute("aria-pressed", "false");
+  // The table coming back later does not switch the tab to its neighbours by itself.
+  vi.mocked(ipc.schemaGraph).mockResolvedValue(chainGraph());
+  await user.click(button(C.refresh));
+  await waitFor(() => expect(area()).toBeInTheDocument());
+  expect(viewOf().mode).toBe("all");
+  // "Show in Diagram" on a table the diagram does not have (a view): said, every table shown.
+  act(() => useDiagramViews.getState().focusTable("d1", "a_view", true));
+  await waitFor(() => expect(status()).toHaveTextContent(P.notInDiagram("a_view")));
+  expect(viewOf().mode).toBe("all");
+});
+
+test("show_neighbours_from_the_panel_keeps_the_focus_in_the_tab", async () => {
+  vi.mocked(ipc.schemaGraph).mockResolvedValue(chainGraph());
+  const user = userEvent.setup();
+  render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await shown();
+  act(() => useDiagramViews.getState().patchView("d1", { selected: "b" }));
+  await user.click(screen.getByRole("button", { name: P.showNeighbours }));
+  await waitFor(() => expect(viewOf().neighbourLayout).not.toBeNull());
+  await waitFor(() => expect(area()).toBeInTheDocument());
+  expect(document.activeElement).not.toBe(document.body);
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: P.showNeighbours }));
+});
+
+test("the_panel_in_neighbours_lists_every_link_and_finds_every_table", async () => {
+  vi.mocked(ipc.schemaGraph).mockResolvedValue(chainGraph());
+  const user = userEvent.setup();
+  render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await shown();
+  await neighboursOf("c");
+  // "b" is shown; it is referenced by "a", which is not: the link is listed all the same.
+  act(() => useDiagramViews.getState().patchView("d1", { selected: "b" }));
+  const by = screen.getByRole("list", { name: P.referencedBy });
+  expect(within(by).getByRole("button").textContent).toBe(P.relation("a", "fk_a", "ref"));
+  // Find lists a table outside the view; picking it goes back to every table, on it.
+  await user.type(screen.getByRole("searchbox", { name: P.find }), "f");
+  expect(within(screen.getByRole("listbox", { name: P.list })).getAllByRole("option").map((o) => o.textContent)).toEqual([
+    "f",
+  ]);
+  await user.keyboard("{Enter}");
+  await waitFor(() => expect(viewOf().mode).toBe("all"));
+  expect(viewOf().selected).toBe("f");
+});
+
+test("details_list_every_column_even_with_keys_only", async () => {
+  vi.mocked(ipc.schemaGraph).mockResolvedValue(richGraph());
+  const user = userEvent.setup();
+  render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await shown();
+  await user.click(button(C.keysOnly));
+  await waitFor(() => expect(area()).toBeInTheDocument());
+  act(() => useDiagramViews.getState().patchView("d1", { selected: "orders" }));
+  const table = screen.getByRole("table", { name: P.columns });
+  expect(within(table).getAllByRole("row").slice(1).map((r) => within(r).getAllByRole("cell")[0].textContent)).toEqual([
+    "id",
+    "user_id",
+    "note",
+    "total",
+  ]);
+});
+
+test("back_to_all_restores_the_saved_layout", async () => {
+  vi.mocked(ipc.schemaGraph).mockResolvedValue(chainGraph());
+  const user = userEvent.setup();
+  render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await shown();
+  drag("e", 120, 80, 5);
+  const all = viewOf().layout;
+  const view = viewOf().viewport;
+  const savedBefore = useDiagramLayouts.getState().get(KEY);
+  expect(savedBefore).toBeDefined();
+  await neighboursOf("c");
+  // The neighbours view did not read the saved places: it was laid out by itself.
+  expect(runLayout).toHaveBeenCalledTimes(2);
+  expect(vi.mocked(runLayout).mock.lastCall![0].nodes.map((n) => n.id).sort()).toEqual(["b", "c", "d"]);
+  await user.click(button(P.neighbours));
+  await waitFor(() => expect(viewOf().mode).toBe("all"));
+  frame();
+  // The layout of every table is the same object, with the move; no new run; the saved entry untouched.
+  expect(viewOf().layout).toBe(all);
+  expect(runLayout).toHaveBeenCalledTimes(2);
+  expect(viewOf().viewport).toEqual(view);
+  expect(useDiagramLayouts.getState().get(KEY)).toBe(savedBefore);
+  expect(shownIds()).toEqual(["a", "b", "c", "d", "e", "f"]);
+});
+
+test("find_marks_tables_without_building_the_model_again", async () => {
+  vi.mocked(ipc.schemaGraph).mockResolvedValue(chainGraph());
+  const user = userEvent.setup();
+  render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await shown();
+  expect(buildModel).toHaveBeenCalledTimes(1);
+  const scenes = vi.mocked(buildScene).mock.calls.length;
+  await user.type(screen.getByRole("searchbox", { name: P.find }), "c");
+  expect(viewOf().query).toBe("c");
+  // The panel's list is filtered; no model or scene was built for the keystrokes.
+  expect(within(screen.getByRole("listbox", { name: P.list })).getAllByRole("option").map((o) => o.textContent)).toEqual([
+    "c",
+  ]);
+  expect(buildModel).toHaveBeenCalledTimes(1);
+  expect(buildScene).toHaveBeenCalledTimes(scenes);
+  // How many were found is said politely once the typing settles.
+  // The tab's own region, not the Export menu's (also polite, in the header).
+  const live = document.querySelector('[aria-live="polite"]:not([data-export-status])') as HTMLElement;
+  await waitFor(() => expect(live).toHaveTextContent(P.found(1)));
+  // Enter selects and centres the first match.
+  await user.keyboard("{Enter}");
+  expect(viewOf().selected).toBe("c");
+  expect(viewOf().center).toBeNull();
+});
+
+test("the_panel_opens_structure_like_the_sidebar", async () => {
+  vi.mocked(ipc.schemaGraph).mockResolvedValue(chainGraph());
+  const openTableTab = vi.fn();
+  const original = useWorkspaces.getState().openTableTab;
+  useWorkspaces.setState({ openTableTab });
+  onTestFinished(() => useWorkspaces.setState({ openTableTab: original }));
+  render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await shown();
+  act(() => useDiagramViews.getState().patchView("d1", { selected: "b" }));
+  await userEvent.setup().click(screen.getByRole("button", { name: `${P.openStructure}${P.of("b")}` }));
+  expect(openTableTab).toHaveBeenLastCalledWith("w1", { schema: "public", name: "b" });
+});
+
+test("export_saves_the_whole_shown_diagram_from_the_toolbar", async () => {
+  const E = strings.diagram.export;
+  vi.mocked(ipc.diagramExportSave).mockResolvedValue({ fileName: "public-diagram.svg", bytes: 100 });
+  const user = userEvent.setup();
+  render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await waitFor(() => expect(status()).toHaveTextContent(S.counts(12, 5)));
+  // In the toolbar, reached with the arrow keys like its other buttons.
+  const exportButton = button(E.button);
+  expect(screen.getByRole("toolbar", { name: C.toolbar })).toContainElement(exportButton);
+  await user.click(exportButton);
+  await user.click(screen.getByRole("menuitem", { name: E.svg }));
+  await waitFor(() => expect(ipc.diagramExportSave).toHaveBeenCalledOnce());
+  const [format, name, bytes] = vi.mocked(ipc.diagramExportSave).mock.calls[0];
+  expect(format).toBe("svg");
+  expect(name).toBe("public-diagram");
+  const svg = new TextDecoder().decode(bytes);
+  // Every table of the schema, whatever the view shows; titled after the tab.
+  for (let i = 0; i < 12; i++) expect(svg).toContain(`>t${i}<`);
+  expect(svg).toContain(`<title>${S.title("public")}</title>`);
+  await waitFor(() => expect(screen.getByText(E.saved("public-diagram.svg"))).toBeInTheDocument());
+  // The tab's own status line is untouched.
+  expect(status()).toHaveTextContent(S.counts(12, 5));
 });

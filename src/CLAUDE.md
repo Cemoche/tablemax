@@ -53,6 +53,12 @@ The UI follows the redesign spec `docs/superpowers/specs/2026-10-19-tablemax-ui-
   `src/styles/focusRing.test.ts`, exceptions in its `ALLOWED` / `UNRINGED_ALLOWED`). Native
   checkboxes: `accent-accent-control`, not `accent-accent`. The grid draws the same band
   inside its `--cell-focus` ring (`drawFocusInnerBand`).
+- Live regions (#430): status text that appears or changes after an action (loading, empty,
+  "Connecting…", a result count, an inline success line) goes through `<StatusText>`
+  (`features/chrome/StatusText.tsx`, `role="status"`, polite): the region stays mounted and is
+  filled after mount, because a region mounted together with its text is not announced. Errors
+  the user must act on now are `role="alert"`. Never `aria-live` on a large container, and never
+  announce every tick of a progress counter: announce milestones (start, every 25 %, end).
 - Sizes follow spec §5.2 at 100 %; the interface size is the webview's native zoom
   (`interfaceScale`), never CSS scaling.
 

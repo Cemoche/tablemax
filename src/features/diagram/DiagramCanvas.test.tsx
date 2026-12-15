@@ -593,3 +593,74 @@ test("a_large_schema_pans_and_drags_without_rebuilding_the_scene", () => {
   expect(vi.mocked(visibleNodes).mock.calls.length).toBeLessThanOrEqual(1);
   expect(buildScene).not.toHaveBeenCalled();
 });
+
+// ---- Task 11: the centring of a found table ----
+
+/** `prefers-reduced-motion: reduce` as the window says it. */
+function reducedMotion(reduce: boolean) {
+  const saved = window.matchMedia;
+  window.matchMedia = ((query: string) =>
+    ({
+      matches: reduce && query.includes("prefers-reduced-motion"),
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+    }) as unknown as MediaQueryList) as typeof window.matchMedia;
+  onTestFinished(() => {
+    window.matchMedia = saved;
+  });
+}
+
+test("center_animation_respects_reduced_motion", () => {
+  let now = 1000;
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+  onTestFinished(() => clock.mockRestore());
+  const middleOf = (v: Viewport, id: string, scene: Scene) => {
+    const r = scene.byId.get(id)!.rect;
+    return toScreen(v, { x: r.x + r.w / 2, y: r.y + r.h / 2 });
+  };
+
+  // Motion allowed: about 200 ms of frames, the view reported once, at the end.
+  reducedMotion(false);
+  const { ref, props } = setup();
+  frame();
+  const before = vi.mocked(props.onViewport).mock.calls.length;
+  act(() => ref.current!.centerOn("users", { animate: true }));
+  expect(props.onViewport).toHaveBeenCalledTimes(before);
+  frame();
+  now += 100;
+  frame();
+  // Half way: drawn between the two, nothing reported yet.
+  const half = middleOf(drawnViewport(), "users", props.scene);
+  expect(half.x).not.toBeCloseTo(400, 0);
+  expect(props.onViewport).toHaveBeenCalledTimes(before);
+  now += 150;
+  frame();
+  frame();
+  expect(props.onViewport).toHaveBeenCalledTimes(before + 1);
+  const end = middleOf(vi.mocked(props.onViewport).mock.lastCall![0], "users", props.scene);
+  expect(end.x).toBeCloseTo(400, 6);
+  expect(end.y).toBeCloseTo(300, 6);
+  // A press stops an animation where it is.
+  act(() => ref.current!.centerOn("lines", { animate: true }));
+  frame();
+  fireEvent.pointerDown(screen.getByRole("group", { name: C.area }), pointer(5, 5, { button: 1 }));
+  now += 500;
+  const after = vi.mocked(props.onViewport).mock.calls.length;
+  frame();
+  frame();
+  expect(props.onViewport).toHaveBeenCalledTimes(after);
+});
+
+test("center_jumps_under_reduced_motion", () => {
+  reducedMotion(true);
+  const { ref, props } = setup();
+  frame();
+  act(() => ref.current!.centerOn("users", { animate: true }));
+  // At once, without a frame.
+  const v = vi.mocked(props.onViewport).mock.lastCall![0];
+  const r = props.scene.byId.get("users")!.rect;
+  expect(toScreen(v, { x: r.x + r.w / 2, y: r.y + r.h / 2 }).x).toBeCloseTo(400, 6);
+});

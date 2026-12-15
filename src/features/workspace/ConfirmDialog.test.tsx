@@ -72,3 +72,20 @@ test("focus: Tab and Shift+Tab stay inside, even from the body, and closing give
     <ConfirmDialog title="Discard?" message="m" confirmLabel="Discard" cancelLabel="Cancel" onConfirm={vi.fn()} onCancel={vi.fn()} />,
   );
 });
+
+test("names the dialog by its title and describes it by the message (ids unique when stacked)", () => {
+  render(
+    <>
+      <ConfirmDialog title="First?" message="First message" confirmLabel="Yes" cancelLabel="No" onConfirm={vi.fn()} onCancel={vi.fn()} />
+      <ConfirmDialog title="Second?" message="Second message" confirmLabel="Yes" cancelLabel="No" onConfirm={vi.fn()} onCancel={vi.fn()} />
+    </>,
+  );
+  const [first, second] = screen.getAllByRole("dialog");
+  expect(first).toHaveAccessibleName("First?");
+  expect(first).toHaveAccessibleDescription("First message");
+  expect(second).toHaveAccessibleName("Second?");
+  expect(second).toHaveAccessibleDescription("Second message");
+  expect(first.getAttribute("aria-labelledby")).not.toBe(second.getAttribute("aria-labelledby"));
+  expect(first.getAttribute("aria-describedby")).not.toBe(second.getAttribute("aria-describedby"));
+  expect(first).toHaveAttribute("aria-labelledby");
+});
