@@ -692,7 +692,8 @@ export const windowCloseCancelled = () => invoke<void>("window_close_cancelled")
 /**
  * This page loaded: the backend closes whatever it still holds for this window (the
  * workspaces of a page that was reloaded) and answers with the window's label. Call it
- * once per page load, before anything opens a workspace. No label is sent: Rust takes the
+ * once per page load, before anything opens a workspace: through `pageReady` (`pageLoad.ts`),
+ * except Reload window, which closes before it reloads. No label is sent: Rust takes the
  * window from Tauri.
  */
 export const windowReady = () => invoke<WindowReady>("window_ready");
