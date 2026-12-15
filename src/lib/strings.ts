@@ -562,6 +562,8 @@ export const strings = {
     cancel: "Cancel",
     running: "Running…",
     cancelled: "Cancelled",
+    /** Cancel did not stop the statement (it still runs): the backend's reason (#437). */
+    cancelFailed: (message: string) => `Could not cancel: ${message}`,
     // Task 9 (#89): the editor toolbar.
     toolbarLabel: "SQL editor toolbar",
     runCurrent: "Run Current",
@@ -826,6 +828,8 @@ export const strings = {
     commitOutcomeUnknown:
       "The commit was interrupted: some or all changes may have been saved. Reload and check before committing again.",
     cancelCommitLabel: "Cancel the commit",
+    /** Cancel did not stop the commit (it still runs): the backend's reason (#437). */
+    cancelCommitFailed: (message: string) => `Could not cancel the commit: ${message}`,
     otherTabCommitting: "Another tab of this connection is committing.",
     confirmPreviewFailed: (message: string) => `the statements to confirm could not be prepared: ${message}`,
     previewCountMismatch: (got: number, expected: number) =>

@@ -221,6 +221,7 @@ function TableDataView({
   const sqlEditor = useWorkspaces((st) => st.workspaces.find((w) => w.id === workspaceId)?.capabilities?.sqlEditor);
   const caps = useMemo(() => ({ gridEditing, sqlEditor }), [gridEditing, sqlEditor]);
   const e = useTableEditing({ workspaceId, tabId, object, result: t.result, reload: t.reload, caps });
+  const cancelFailure = usePendingChanges((st) => st.cancelFailures[tabId]);
   // The table's structure changed (a structure commit in this tab, or in another tab or pane
   // showing the table): the page shown has the old columns, so it is loaded again. Not over
   // pending row changes (they belong to the rows shown), nor after a commit whose outcome is
@@ -663,6 +664,12 @@ function TableDataView({
       {e.partlyApplied && e.failure && (
         <div role="alert" className="shrink-0 break-words border-t border-border px-3 py-1 text-sm text-danger-text">
           {e.failure}
+        </div>
+      )}
+      {/* A cancel that did not stop the running commit (#437), in every view, until it ends. */}
+      {cancelFailure && (
+        <div role="alert" className="shrink-0 break-words border-t border-border px-3 py-1 text-sm text-danger-text">
+          {cancelFailure}
         </div>
       )}
       <TableBottomBar
