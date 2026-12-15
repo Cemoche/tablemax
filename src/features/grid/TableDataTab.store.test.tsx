@@ -71,6 +71,7 @@ const info = (kind: DriverKind, id: string, database: string | null = "app"): Wo
   capabilities: rustCaps(kind),
   serverVersion: "1",
   database,
+  target: "server-1",
 });
 const obj = { schema: "public", name: "order_lines" };
 const int = (v: number): CellValue => ({ t: "int", v });

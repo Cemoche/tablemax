@@ -13,7 +13,7 @@
 //! a save based on an older `updated_at` gets [`BoardSaveOutcome::Changed`] and writes
 //! nothing.
 
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::driver::{Dialect, readonly};
@@ -466,8 +466,7 @@ pub fn save(
     board.name = board.name.trim().to_string();
     validate(&board, dialect)?;
     store.with_conn(|conn| {
-        let tx =
-            Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(db_err)?;
+        let tx = ConnectionStore::write_tx(conn)?;
         let connection_exists: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM connections WHERE id = ?1)",

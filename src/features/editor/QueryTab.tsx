@@ -110,10 +110,19 @@ export function QueryTab({ workspace, tab }: Props) {
   // The sidebar's History reloads when a run ends (and once more when the backend's write
   // of the batch has surely landed).
   const wasRunning = useRef(running);
+  // A cancel that did not stop the statement (refused, or still running at the backend's
+  // deadline) is said in the notice area while that run lasts (#437).
+  const cancelNotice = useRef<string | null>(null);
   useEffect(() => {
     const ended = wasRunning.current && !running;
     wasRunning.current = running;
     if (!ended) return;
+    // A cancel failure was about the run that just ended.
+    if (cancelNotice.current !== null) {
+      const stale = cancelNotice.current;
+      cancelNotice.current = null;
+      setNotice((n) => (n === stale ? null : n));
+    }
     const bump = () => useChrome.getState().bumpHistory(connectionId);
     bump();
     const t = setTimeout(bump, HISTORY_SETTLE_MS);
@@ -377,7 +386,16 @@ export function QueryTab({ workspace, tab }: Props) {
 
   const cancel = () => {
     const sid = currentSessionId(wsId, tabId);
-    if (sid) void ipc.sqlCancel(sid)?.catch(() => {});
+    const runId = useQueryRuns.getState().runs[tabId]?.id;
+    if (!sid) return;
+    void ipc.sqlCancel(sid)?.catch((e: unknown) => {
+      // Answered after the run ended (or for another one): nothing left to stop.
+      const now = useQueryRuns.getState().runs[tabId];
+      if (now?.id !== runId || !now.running || currentSessionId(wsId, tabId) !== sid) return;
+      const text = strings.query.cancelFailed(toAppError(e).message);
+      cancelNotice.current = text;
+      setNotice(text);
+    });
   };
 
   // ---- Row details (#115): the window's one panel, showing the results grid's row, read-only. ----

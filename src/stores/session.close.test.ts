@@ -4,6 +4,8 @@ import { registerPendingFlush } from "../lib/pendingFlush";
 import type { ConnectionConfig } from "../lib/types";
 import { onFlushRequested } from "../lib/windowClose";
 import { useConnections } from "./connections";
+import { DIAGRAM_LAYOUTS_KEY, diagramLayoutKey, useDiagramLayouts } from "./diagramLayouts";
+import { COLUMN_LAYOUTS_KEY, useGridViews } from "./gridViews";
 import { EMPTY_CONSOLE_RUN, useConsoleRuns } from "./consoleRuns";
 import { toggleDropColumn } from "../features/structure/draft";
 import { usePendingChanges } from "./pendingChanges";
@@ -135,6 +137,26 @@ test("a pending editor debounce is flushed into the store before the save", asyn
   stop();
 });
 
+test("a column resized or a table moved just before the close is saved before the window goes (#575)", async () => {
+  localStorage.clear();
+  const stop = startSessionAutosave();
+  await restoreSession();
+  const columns = JSON.stringify(["c1", "app", "public", "users"]);
+  const diagram = diagramLayoutKey("c1", "app", "public");
+  useGridViews.getState().setLayout(columns, { widths: { id: 80 } });
+  useDiagramLayouts.getState().setPositions(diagram, { users: { x: 40, y: 60 } });
+  // Well within the 400 ms debounce of both stores.
+  await vi.advanceTimersByTimeAsync(50);
+  await flushRequested();
+  expect(calls).toContain("close");
+  expect(JSON.parse(localStorage.getItem(COLUMN_LAYOUTS_KEY) ?? "null").layouts).toEqual([
+    [columns, { widths: { id: 80 }, order: [], hidden: [] }],
+  ]);
+  expect(JSON.parse(localStorage.getItem(DIAGRAM_LAYOUTS_KEY) ?? "null").layouts[0][1].positions).toEqual({ users: [40, 60] });
+  stop();
+  localStorage.clear();
+});
+
 test("the window is still closed when the save fails", async () => {
   vi.mocked(ipc.sessionSave).mockRejectedValue({ kind: "io", message: "disk" });
   const stop = startSessionAutosave();
@@ -144,6 +166,35 @@ test("the window is still closed when the save fails", async () => {
   expect(ipc.sessionSave).toHaveBeenCalledTimes(1);
   expect(ipc.windowCloseConfirmed).toHaveBeenCalledTimes(1);
   stop();
+});
+
+test("the close listener is registered as autosave starts, before anything asynchronous", () => {
+  // A page that registered it later (after a render, a hydration, a timer) would leave a
+  // window whose close request nobody hears: closed by close_gate's 2 s fallback (#607).
+  const stop = startSessionAutosave();
+  expect(onFlushRequested).toHaveBeenCalledTimes(1);
+  stop();
+});
+
+test("the close is answered without any timer, animation frame or idle callback", async () => {
+  // A hidden, minimised or throttled page runs no animation frame or idle callback and
+  // delays its timers: the answer must come through promises alone (#607).
+  const raf = vi.fn();
+  vi.stubGlobal("requestAnimationFrame", raf);
+  vi.stubGlobal("requestIdleCallback", raf);
+  try {
+    const stop = startSessionAutosave();
+    await restoreSession();
+    useWorkspaces.setState({ workspaces: [workspace()], activeWorkspaceId: "w1" });
+    requestFlush({ quitting: false });
+    // Microtasks only: no fake timer is advanced.
+    for (let i = 0; i < 50; i += 1) await Promise.resolve();
+    expect(calls).toEqual(["save", "close"]);
+    expect(raf).not.toHaveBeenCalled();
+    stop();
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });
 
 test("nothing to save: the window is closed without a write", async () => {

@@ -40,7 +40,7 @@ export function TlsPrompt({ problem, message, onLower, onProvideCa, onCancel }: 
   const certificate = problem === "certificate";
   const title = certificate ? strings.tls.certificateTitle : strings.tls.unavailableTitle;
   return (
-    <div className="fixed inset-0 z-10 flex items-center justify-center bg-bg/70">
+    <div className="fixed inset-0 z-confirm flex items-center justify-center bg-bg/70">
       <div
         ref={ref}
         role="dialog"

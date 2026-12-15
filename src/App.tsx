@@ -10,6 +10,7 @@ import { ConnectionForm } from "./features/connections/ConnectionForm";
 import { ImportDialog } from "./features/connections/ImportDialog";
 import { ConnectionList } from "./features/connections/ConnectionList";
 import { RepairNotice } from "./features/connections/RepairNotice";
+import { SessionSkippedNotice } from "./features/chrome/SessionSkippedNotice";
 import { WelcomePane } from "./features/connections/WelcomePane";
 import { flowPrompts, flowTarget, lowersSsl, useConnectFlow } from "./features/connections/useConnectFlow";
 import { sqliteFileDraft } from "./features/connections/connectionDraft";
@@ -23,6 +24,7 @@ import { useWindowTitle } from "./features/workspace/useWindowTitle";
 import { OpenConnectionsColumn } from "./features/chrome/OpenConnectionsColumn";
 import { useChrome, useOnRequest } from "./stores/chrome";
 import { CloseConfirm } from "./features/workspace/CloseConfirm";
+import { QueryTabConnectConfirm } from "./features/workspace/QueryTabConnectConfirm";
 import { ReconnectConfirm } from "./features/workspace/ReconnectConfirm";
 import { ConfirmDialog } from "./features/workspace/ConfirmDialog";
 import { WorkspaceView } from "./features/workspace/WorkspaceView";
@@ -260,7 +262,9 @@ function App() {
         // for when the user comes back to the connections screen.
         if (!formDirty.current) setForm(null);
         setView("workspace");
+        return true;
       }
+      return false;
     } catch (e) {
       const message = toAppError(e).message;
       // A restored workspace stays in place, disconnected: its view shows the error.
@@ -269,6 +273,7 @@ function App() {
       const disconnected = ws !== undefined && ws.status !== "connected";
       if (disconnected) setConnectError({ connectionId: cfg.id, message });
       if (!disconnected || shownConnection.current !== cfg.id) setLoadError(message);
+      return false;
     }
   };
 
@@ -307,7 +312,10 @@ function App() {
       return;
     }
     const cfg = ws && useConnections.getState().items.find((c) => c.id === ws.connectionId);
-    if (cfg) void open(cfg);
+    // A SQL tab asked for while disconnected (#371) opens once this connect succeeded; a
+    // failed, cancelled or superseded connect drops it (the request ends with this connect).
+    if (cfg) void open(cfg).then((ok) => useWorkspaces.getState().settleQueryTab(cfg.id, ok));
+    else if (ws) useWorkspaces.getState().settleQueryTab(ws.connectionId, false);
     // eslint-disable-next-line react-hooks/exhaustive-deps -- runs once per request
   }, [connectRequest]);
 
@@ -321,6 +329,7 @@ function App() {
         connectError={shownConnectError}
         onEditConnection={(cfg) => showForm(cfg)}
       />
+      <SessionSkippedNotice />
       <div className="flex min-h-0 flex-1">
         {workspaces.length > 0 && (
           <OpenConnectionsColumn
@@ -373,7 +382,6 @@ function App() {
               caFocusRequest={form.caFocus}
               active={!showWorkspace}
               sqlserver={flags.sqlserver}
-              mongodb={flags.mongodb}
               redis={flags.redis}
               clickhouse={flags.clickhouse}
               onDirtyChange={(dirty) => {
@@ -390,7 +398,9 @@ function App() {
                 dropForm();
                 pendingFocus.current = "search";
               }}
-              onConnect={open}
+              onConnect={async (c, password, sshSecret) => {
+                await open(c, password, sshSecret);
+              }}
               // A connect error above the form is about settings the user has now changed (#597).
               onStale={() => setLoadError(null)}
               onClose={closeForm}
@@ -401,6 +411,7 @@ function App() {
       {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
       {importDialog && <ImportDialog onClose={() => setImportDialog(false)} />}
       <ReconnectConfirm />
+      <QueryTabConnectConfirm />
       {discardAsk && (
         <ConfirmDialog
           title={strings.connections.discardTitle}

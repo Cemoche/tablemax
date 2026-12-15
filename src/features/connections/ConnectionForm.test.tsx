@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import * as ipc from "../../lib/ipc";
+import { mongoUriPassword } from "../../lib/mongoUri";
 import { strings } from "../../lib/strings";
 import type { ConnectionConfig } from "../../lib/types";
 import { useConnections } from "../../stores/connections";
@@ -633,9 +634,9 @@ describe("SQL Server (experimental, plan SQL Server step 1, #327)", () => {
 
   test("sql_server_hidden_without_flag: not in the driver list, nothing names it, and its URL is refused", async () => {
     const user = userEvent.setup();
-    // Even with the other experimental engine on.
-    render(<ConnectionForm connection={null} mongodb onConnect={vi.fn()} />);
-    expect(driverOptions().map((o) => o.value)).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "mongoDb"]);
+    // Even with MongoDB offered (every build, #76) and the other experimental engines on.
+    render(<ConnectionForm connection={null} redis clickhouse onConnect={vi.fn()} />);
+    expect(driverOptions().map((o) => o.value)).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "clickHouse", "mongoDb", "redis"]);
     expect(document.body.textContent).not.toMatch(/sql server/i);
     await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
     const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
@@ -648,7 +649,7 @@ describe("SQL Server (experimental, plan SQL Server step 1, #327)", () => {
 
   test("without the flag a SQL Server URL pasted in Host is refused like any unknown scheme: it never enters the field", async () => {
     const user = userEvent.setup();
-    render(<ConnectionForm connection={null} mongodb onConnect={vi.fn()} />);
+    render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
     await user.click(field("Host"));
     await user.paste("sqlserver://sa:off-s3cret@db.example.com/shop");
     expect(field("Host")).toHaveValue("localhost");
@@ -662,7 +663,7 @@ describe("SQL Server (experimental, plan SQL Server step 1, #327)", () => {
   test("sql_server_shown_with_flag: port 1433, verify-full for a remote host, prefer locally, its own tile", () => {
     render(<ConnectionForm connection={null} sqlserver onConnect={vi.fn()} />);
     // After the other SQL engines; the form still opens on PostgreSQL.
-    expect(driverOptions().map((o) => o.value)).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer"]);
+    expect(driverOptions().map((o) => o.value)).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer", "mongoDb"]);
     expect(driverOptions().map((o) => o.textContent)).toContain(strings.driver.sqlServer);
     expect(screen.getByLabelText(strings.form.driver)).toHaveValue("postgres");
     fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "sqlServer" } });
@@ -678,8 +679,8 @@ describe("SQL Server (experimental, plan SQL Server step 1, #327)", () => {
     expect(field("Port").value).toBe("3306");
   });
 
-  test("with MongoDB on too, SQL Server stays with the SQL engines", () => {
-    render(<ConnectionForm connection={null} mongodb sqlserver onConnect={vi.fn()} />);
+  test("with MongoDB offered too, SQL Server stays with the SQL engines", () => {
+    render(<ConnectionForm connection={null} sqlserver onConnect={vi.fn()} />);
     expect(driverOptions().map((o) => o.value)).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer", "mongoDb"]);
   });
 
@@ -1770,6 +1771,60 @@ describe("Escape closes the form (#118)", () => {
   });
 });
 
+describe("safe mode on a document connection (#754)", () => {
+  const modeSelect = () => screen.getByLabelText(strings.safety.sectionLabel) as HTMLSelectElement;
+  const savedMongo: ConnectionConfig = {
+    ...saved,
+    id: "m1",
+    name: "Mongo local",
+    kind: "mongoDb",
+    port: 27017,
+    database: "shop",
+    ssl: { mode: "disable", caFile: null, certFile: null, keyFile: null },
+    mongo: { srv: false, extraHosts: [], authSource: "admin", authMechanism: "default", replicaSet: null, options: [] },
+  };
+  const confirmAllOption = () => [...modeSelect().options].find((o) => o.value === "confirmAll") as HTMLOptionElement;
+
+  test("Confirm all queries is disabled and says why on MongoDB", () => {
+    render(<ConnectionForm connection={savedMongo} onConnect={vi.fn()} />);
+    expect(confirmAllOption()).toBeDisabled();
+    expect(confirmAllOption().textContent).toBe(strings.safety.modeConfirmAllNotApplicable);
+    const reason = document.getElementById(modeSelect().getAttribute("aria-describedby") ?? "none");
+    expect(reason?.textContent).toBe(strings.safety.confirmAllNotApplicable);
+    // The other choices stay offered.
+    const other = [...modeSelect().options].filter((o) => o.value !== "confirmAll");
+    expect(other.every((o) => !o.disabled)).toBe(true);
+  });
+
+  test("a saved Confirm all queries is shown as not applicable, and is kept as stored", async () => {
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => c);
+    render(<ConnectionForm connection={{ ...savedMongo, safeMode: "confirmAll" }} onConnect={vi.fn()} />);
+    const shown = modeSelect().options[modeSelect().selectedIndex];
+    expect(shown.textContent).toBe(strings.safety.modeConfirmAllNotApplicable);
+    expect(shown.textContent).not.toBe(strings.safety.modeConfirmAll);
+    await userEvent.type(screen.getByLabelText("Name"), " 2");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(ipc.connectionSave).mock.calls[0][0].safeMode).toBe("confirmAll");
+  });
+
+  test("PostgreSQL keeps Confirm all queries, enabled and without a reason", () => {
+    render(<ConnectionForm connection={saved} onConnect={vi.fn()} />);
+    expect(confirmAllOption()).not.toBeDisabled();
+    expect(confirmAllOption().textContent).toBe(strings.safety.modeConfirmAll);
+    expect(modeSelect()).not.toHaveAttribute("aria-describedby");
+  });
+
+  test("switching the driver to MongoDB and back follows the engine", () => {
+    render(<ConnectionForm connection={{ ...saved, safeMode: "confirmAll" }} onConnect={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "mongoDb" } });
+    expect(confirmAllOption()).toBeDisabled();
+    fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "postgres" } });
+    expect(confirmAllOption()).not.toBeDisabled();
+    expect(modeSelect().value).toBe("confirmAll");
+  });
+});
+
 describe("MongoDB (experimental, #70)", () => {
   const savedMongo: ConnectionConfig = {
     ...saved,
@@ -1784,23 +1839,22 @@ describe("MongoDB (experimental, #70)", () => {
   const driverOptions = () =>
     [...(screen.getByLabelText("Driver") as HTMLSelectElement).options].map((o) => o.value);
   const mongoForm = () => {
-    render(<ConnectionForm connection={null} mongodb onConnect={vi.fn()} />);
+    render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
     fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "mongoDb" } });
   };
   const uri = () => screen.getByLabelText(strings.mongo.uri) as HTMLInputElement;
   const typeUri = (text: string) => fireEvent.change(uri(), { target: { value: text } });
   const field = (label: string) => screen.getByLabelText(label) as HTMLInputElement;
 
-  test("mongo_hidden_without_flag: MongoDB is offered only with the experimental flag", () => {
-    const { unmount } = render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
-    expect(driverOptions()).not.toContain("mongoDb");
+  test("mongo_visible_without_flag: MongoDB is offered with every experimental flag off (#76)", () => {
+    render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
+    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "mongoDb"]);
+    // Offered, not chosen: a new connection still starts on PostgreSQL.
+    expect(screen.getByLabelText("Driver")).toHaveValue("postgres");
     expect(screen.queryByLabelText(strings.mongo.uri)).toBeNull();
-    unmount();
-    render(<ConnectionForm connection={null} mongodb onConnect={vi.fn()} />);
-    expect(driverOptions()).toContain("mongoDb");
   });
 
-  test("a saved MongoDB connection keeps its driver without the flag; Copy URL writes its URI", async () => {
+  test("a saved MongoDB connection keeps its driver; Copy URL writes its URI", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
     render(<ConnectionForm connection={savedMongo} onConnect={vi.fn()} />);
@@ -1900,17 +1954,73 @@ describe("MongoDB (experimental, #70)", () => {
     expect(lastSaved()[0].mongo?.options).toEqual([]);
   });
 
-  test("ldap_without_tls_warns", () => {
+  test("ldap_without_verified_tls_warns: every mode that does not check the certificate and host name (#760)", () => {
     mongoForm();
+    const warning = () => screen.queryByText(strings.mongo.ldapUnverified);
+    const mode = (value: string) => fireEvent.change(screen.getByLabelText("SSL mode"), { target: { value } });
     expect(sslMode()).toBe("disable");
-    expect(screen.queryByText(strings.mongo.ldapCleartext)).toBeNull();
+    expect(warning()).toBeNull();
     fireEvent.change(field(strings.mongo.mechanism), { target: { value: "plain" } });
-    expect(screen.getByText(strings.mongo.ldapCleartext)).toBeInTheDocument();
+    expect(warning()).toBeInTheDocument();
     // LDAP authenticates against $external.
     expect(field(strings.mongo.authSource)).toHaveAttribute("placeholder", strings.mongo.externalAuthSource);
     expect(uri().value).toContain("authSource=%24external&authMechanism=PLAIN");
+    // Require encrypts but accepts any certificate: still readable by someone in the middle.
+    mode("require");
+    expect(warning()).toBeInTheDocument();
+    mode("verifyFull");
+    expect(warning()).toBeNull();
+    mode("disable");
+    expect(warning()).toBeInTheDocument();
+    expect(warning()).toHaveAttribute("role", "note");
+    expect(strings.mongo.ldapUnverified).toMatch(/read by someone between this computer and the server/);
+    expect(strings.mongo.ldapUnverified).toMatch(/Verify-full/);
+    expect(strings.mongo.ldapUnverified).not.toMatch(/Require/);
+  });
+
+  test("the SCRAM mechanisms send no password: no LDAP warning, whatever the mode (#760)", () => {
+    mongoForm();
+    for (const mechanism of ["default", "scramSha1", "scramSha256"]) {
+      fireEvent.change(field(strings.mongo.mechanism), { target: { value: mechanism } });
+      for (const value of ["disable", "require", "verifyFull"]) {
+        fireEvent.change(screen.getByLabelText("SSL mode"), { target: { value } });
+        expect(screen.queryByText(strings.mongo.ldapUnverified)).toBeNull();
+        expect(screen.queryByText(strings.mongo.ldapUnverifiedSsh)).toBeNull();
+      }
+    }
+  });
+
+  test("a pasted URI with PLAIN and an unverified mode shows the warning at once (#760)", () => {
+    const text = strings.mongo.ldapUnverified;
+    mongoForm();
+    // No tls option: clear text.
+    typeUri("mongodb://u@db.example.com/?authMechanism=PLAIN");
+    expect(sslMode()).toBe("disable");
+    expect(screen.getByText(text)).toBeInTheDocument();
+    // Any certificate accepted.
+    typeUri("mongodb://u@db.example.com/?authMechanism=PLAIN&tlsInsecure=true");
+    expect(sslMode()).toBe("require");
+    expect(screen.getByText(text)).toBeInTheDocument();
+    typeUri("mongodb://u@db.example.com/?authMechanism=PLAIN&tls=true&tlsAllowInvalidCertificates=true");
+    expect(sslMode()).toBe("require");
+    expect(screen.getByText(text)).toBeInTheDocument();
+    // tls=true verifies the certificate and the host name.
+    typeUri("mongodb://u@db.example.com/?authMechanism=PLAIN&tls=true");
+    expect(sslMode()).toBe("verifyFull");
+    expect(screen.queryByText(text)).toBeNull();
+    // A SCRAM URI without TLS is no LDAP risk.
+    typeUri("mongodb://u@db.example.com/?authMechanism=SCRAM-SHA-256&tls=false");
+    expect(screen.queryByText(text)).toBeNull();
+  });
+
+  test("through an SSH tunnel (no verify-full there) PLAIN warns with the tunnel's own text (#760)", () => {
+    mongoForm();
+    fireEvent.change(field(strings.mongo.mechanism), { target: { value: "plain" } });
+    fireEvent.click(screen.getByLabelText(strings.ssh.enable));
+    expect(screen.getByText(strings.mongo.ldapUnverifiedSsh)).toBeInTheDocument();
+    expect(screen.queryByText(strings.mongo.ldapUnverified)).toBeNull();
     fireEvent.change(screen.getByLabelText("SSL mode"), { target: { value: "require" } });
-    expect(screen.queryByText(strings.mongo.ldapCleartext)).toBeNull();
+    expect(screen.getByText(strings.mongo.ldapUnverifiedSsh)).toBeInTheDocument();
   });
 
   test("ssh_disables_verify_full_and_srv, and SRV leaves no tunnel to open", () => {
@@ -2014,7 +2124,7 @@ describe("MongoDB (experimental, #70)", () => {
     const user = userEvent.setup();
     vi.mocked(ipc.connectionSave).mockImplementation(async (c) => c);
     const withCert = { ...saved, ssl: { mode: "verifyFull" as const, caFile: "/ca.pem", certFile: "/c.pem", keyFile: "/k.pem" } };
-    render(<ConnectionForm connection={withCert} mongodb onConnect={vi.fn()} />);
+    render(<ConnectionForm connection={withCert} onConnect={vi.fn()} />);
     fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "mongoDb" } });
     await user.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
@@ -2065,9 +2175,9 @@ describe("MongoDB (experimental, #70)", () => {
     const user = userEvent.setup();
     mongoForm();
     await user.clear(uri());
-    // Before the "@" the text cannot be told from host:port yet: it is in the field, never in an attribute.
+    // Before the "@" the text after "alice:" is not a port: it is masked (#651), never in an attribute.
     await user.type(uri(), "mongodb://alice:typed-s3cret");
-    expect(uri().value).toBe("mongodb://alice:typed-s3cret");
+    expect(uri().value).toBe(`mongodb://alice:${"•".repeat("typed-s3cret".length)}`);
     expect(uri().hasAttribute("value")).toBe(false);
     expect(document.body.innerHTML).not.toContain("typed-s3cret");
     // The "@" makes it a password: it leaves the field for Password, the URI and the caret stay usable.
@@ -2120,6 +2230,657 @@ describe("MongoDB (experimental, #70)", () => {
     }
   });
 
+  /** Types `text` one key at a time (user-event's `[` and `{` escaped), calling `each` after every key. */
+  const typeEach = async (user: ReturnType<typeof userEvent.setup>, text: string, each: (typed: string) => void) => {
+    let typed = "";
+    for (const ch of text) {
+      await user.keyboard(ch === "[" ? "[[" : ch === "{" ? "{{" : ch);
+      typed += ch;
+      each(typed);
+    }
+  };
+  /** Everything a test can read of the page and the form's stores, as one text. */
+  const everything = () => `${document.body.innerHTML}\n${uri().value}\n${JSON.stringify(localStorage)}\n${JSON.stringify(useConnections.getState())}`;
+
+  test("a password typed before its @ is masked a character at a time and never reaches the DOM (#651)", async () => {
+    const user = userEvent.setup({ delay: null });
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => c);
+    mongoForm();
+    await user.clear(uri());
+    await typeEach(user, "mongodb://user:qz", (typed) => {
+      expect(everything(), typed).not.toContain("user:q");
+    });
+    expect(uri().value).toBe("mongodb://user:••");
+    expect(uri().selectionStart).toBe(uri().value.length);
+    // The rest of the password, then its "@": it moves to Password, exactly as typed.
+    await typeEach(user, "9wv-ü:x%40y", (typed) => {
+      expect(uri().value, typed).toBe(`mongodb://user:${"•".repeat(2 + typed.length)}`);
+      expect(everything(), typed).not.toContain("user:qz");
+      if (typed.length > 1) expect(everything(), typed).not.toContain(`qz${typed}`);
+    });
+    await user.keyboard("@db.example.com/shop");
+    expect(uri().value).toBe("mongodb://user@db.example.com/shop");
+    expect(field("Password")).toHaveValue("qz9wv-ü:x@y");
+    expect(everything()).not.toContain("qz9wv");
+    await user.type(field("Name"), "masked");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    const [config, password] = lastSaved();
+    expect(password).toBe("qz9wv-ü:x@y");
+    expect(JSON.stringify(config)).not.toContain("qz9wv");
+  });
+
+  test.each([
+    "mongodb://host:27017",
+    "mongodb://host:27017/db",
+    "mongodb://h1:27017,h2:27017/db?replicaSet=rs",
+    "mongodb+srv://cluster.example/db",
+    "mongodb://[::1]:27017",
+    "mongodb://alice@db.example.com:27018/shop",
+  ])("a URI without credentials is never masked, a character at a time: %s (#651)", async (typed) => {
+    const user = userEvent.setup({ delay: null });
+    mongoForm();
+    await user.clear(uri());
+    await typeEach(user, typed, (prefix) => expect(uri().value, prefix).not.toContain("•"));
+    expect(uri().value).toBe(typed);
+    expect(field("Password")).toHaveValue("");
+  });
+
+  const nativeSet = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  /**
+   * One edit as a browser does it: `beforeinput` (cancelable) at the selection [from, to), then,
+   * unless it was cancelled, `result` written into the field and an `input` event. Returns
+   * whether the field cancelled it.
+   */
+  const browserEdit = (
+    inputType: string,
+    from: number,
+    to: number,
+    data: string | null,
+    result?: (value: string) => { value: string; caret: number },
+  ): boolean => {
+    const el = uri();
+    el.focus();
+    el.setSelectionRange(from, to);
+    let cancelled = false;
+    act(() => {
+      cancelled = !el.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType, data }));
+      if (cancelled || !result) return;
+      const out = result(el.value);
+      nativeSet.call(el, out.value);
+      el.setSelectionRange(out.caret, out.caret);
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType, data }));
+    });
+    return cancelled;
+  };
+  /** A plain text field's insertion of `data` over [from, to). */
+  const plainInsert = (from: number, to: number, data: string) => (v: string) => ({
+    value: v.slice(0, from) + data + v.slice(to),
+    caret: from + data.length,
+  });
+  /** The password the field holds: an "@host" typed at the end hands it to Password. */
+  const passwordAfterAt = () => {
+    const end = uri().value.length;
+    browserEdit("insertText", end, end, "@db.example.com", plainInsert(end, end, "@db.example.com"));
+    return field("Password").value;
+  };
+  const at = "mongodb://alice:".length;
+  const maskedForm = (password: string) => {
+    mongoForm();
+    typeUri(`mongodb://alice:${password}`);
+  };
+
+  test("editing inside a masked password: a key in the middle, backspace, a typed •, the ':' deleted (#651)", async () => {
+    const user = userEvent.setup({ delay: null });
+    mongoForm();
+    await user.clear(uri());
+    await user.type(uri(), "mongodb://alice:secret");
+    // A key typed between two masked characters lands there, masked, the caret after it.
+    await user.type(uri(), "X", { initialSelectionStart: at + 3, initialSelectionEnd: at + 3 });
+    expect(uri().value).toBe(`mongodb://alice:${"•".repeat(7)}`);
+    expect(uri().selectionStart).toBe(at + 4);
+    // Backspace inside the mask removes the character before the caret.
+    await user.keyboard("{Backspace}");
+    expect(uri().selectionStart).toBe(at + 3);
+    // A "•" cannot be told from the dots: refused, nothing changes.
+    expect(browserEdit("insertText", at + 3, at + 3, "•")).toBe(true);
+    expect(uri().value).toBe(`mongodb://alice:${"•".repeat(6)}`);
+    expect(passwordAfterAt()).toBe("secret");
+    // Backspace across the boundary (the ":" before a hidden password) takes the hidden text with it:
+    // shown again, it would read as a host name, in clear.
+    cleanup();
+    mongoForm();
+    await user.clear(uri());
+    await user.type(uri(), "mongodb://alice:gone-s3cret");
+    await user.type(uri(), "{Backspace}", { initialSelectionStart: at, initialSelectionEnd: at });
+    expect(uri().value).toBe("mongodb://alice");
+    expect(uri().selectionStart).toBe(at - 1);
+    expect(everything()).not.toContain("gone-s3cret");
+    expect(field("Host")).toHaveValue("alice");
+  });
+
+  test("an edit whose caret does not end it, undo and redo: refused while dots are shown (#651)", () => {
+    maskedForm("pw");
+    // A drop of "x" between the dots: the dropped text would be selected, the caret before it.
+    expect(browserEdit("insertFromDrop", at + 1, at + 1, "x", plainInsert(at + 1, at + 1, "x"))).toBe(true);
+    expect(browserEdit("deleteByDrag", at, at + 1, null)).toBe(true);
+    expect(browserEdit("historyUndo", at + 2, at + 2, null)).toBe(true);
+    expect(browserEdit("historyRedo", at + 2, at + 2, null)).toBe(true);
+    expect(uri().value).toBe("mongodb://alice:••");
+    expect(passwordAfterAt()).toBe("pw");
+  });
+
+  test("an unknown inputType, a replacement, and an edit with no beforeinput: refused, state unchanged (#651)", () => {
+    maskedForm("pw");
+    expect(browserEdit("formatBold", at, at + 2, null)).toBe(true);
+    // A spell checker's or autocomplete's replacement over part of the dots (a plain field: "pXw").
+    expect(browserEdit("insertReplacementText", at + 1, at + 2, "X", plainInsert(at + 1, at + 2, "X"))).toBe(true);
+    // An edit that reaches the field with no cancelable beforeinput (autofill): undone at input.
+    act(() => {
+      nativeSet.call(uri(), "mongodb://alice:•x•");
+      uri().dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertReplacementText" }));
+    });
+    expect(uri().value).toBe("mongodb://alice:••");
+    expect(passwordAfterAt()).toBe("pw");
+  });
+
+  test("a key typed inside an emoji's two dots goes before the emoji: no broken character (#651)", () => {
+    maskedForm("a🔑b");
+    expect(uri().value).toBe("mongodb://alice:••••");
+    browserEdit("insertText", at + 2, at + 2, "x");
+    expect(uri().value).toBe("mongodb://alice:•••••");
+    expect(passwordAfterAt()).toBe("ax🔑b");
+  });
+
+  test.each(["/", "?", "#"])("%s typed inside the dots stays hidden, and so does what follows it (#651)", (ch) => {
+    maskedForm("secret");
+    browserEdit("insertText", at + 3, at + 3, ch);
+    expect(uri().value).toBe(`mongodb://alice:${"•".repeat(7)}`);
+    expect(passwordAfterAt()).toBe(`sec${ch}ret`);
+  });
+
+  test("':,' is hidden; ':12,' reads as a host list and stays in clear (#651)", () => {
+    maskedForm(",pw");
+    expect(uri().value).toBe("mongodb://alice:•••");
+    cleanup();
+    maskedForm("12,pw");
+    expect(uri().value).toBe("mongodb://alice:12,pw");
+  });
+
+  test("once hidden, digits typed there stay hidden: deleted back to nothing, or the one dot replaced (#651)", () => {
+    maskedForm("pw");
+    browserEdit("deleteContentBackward", at + 2, at + 2, null);
+    browserEdit("deleteContentBackward", at + 1, at + 1, null);
+    expect(uri().value).toBe("mongodb://alice:");
+    browserEdit("insertText", at, at, "123");
+    expect(uri().value).toBe("mongodb://alice:•••");
+    expect(field("Port")).not.toHaveValue(123);
+    expect(passwordAfterAt()).toBe("123");
+    cleanup();
+    maskedForm("p");
+    browserEdit("insertText", at, at + 1, "4");
+    expect(uri().value).toBe("mongodb://alice:•");
+    expect(passwordAfterAt()).toBe("4");
+  });
+
+  test("Delete and Ctrl+Backspace inside the dots do what a plain field does (#651)", () => {
+    // A plain field holding "se-cret": Delete after "s" gives "s-cret", Ctrl+Backspace at the end "s-".
+    maskedForm("se-cret");
+    browserEdit("deleteContentForward", at + 1, at + 1, null);
+    expect(uri().value).toBe(`mongodb://alice:${"•".repeat(6)}`);
+    const end = uri().value.length;
+    browserEdit("deleteWordBackward", end, end, null);
+    expect(uri().value).toBe("mongodb://alice:••");
+    expect(passwordAfterAt()).toBe("s-");
+  });
+
+  test("random edits of the dots end with the same text as a plain field, never a • in it (#651)", () => {
+    const alphabet = ["a", "Z", "0", "7", "-", ":", "/", "ü", "🔑", "𝔸", " ", "!", ","];
+    for (const seed of [1, 7, 42]) {
+      let state = seed;
+      const rand = (n: number) => {
+        state = (state * 1103515245 + 12345) % 2147483648;
+        return state % n;
+      };
+      // Code-point boundaries of the model, as UTF-16 offsets.
+      const bounds = (m: string) => {
+        const out = [0];
+        for (const ch of m) out.push(out[out.length - 1] + ch.length);
+        return out;
+      };
+      let model = "x";
+      cleanup();
+      maskedForm(model);
+      for (let step = 0; step < 40; step++) {
+        const b = bounds(model);
+        const i = b[rand(b.length)];
+        const j = b.filter((k) => k >= i)[rand(b.filter((k) => k >= i).length)];
+        // The edits stay inside the password: a backspace at its start would take the ":".
+        let kind = rand(3);
+        if ((kind === 1 && i === j && i === 0) || (kind === 2 && i === j && j === model.length)) kind = 0;
+        if (kind === 0) {
+          const data = alphabet[rand(alphabet.length)] + (rand(2) ? alphabet[rand(alphabet.length)] : "");
+          browserEdit("insertText", at + i, at + j, data);
+          model = model.slice(0, i) + data + model.slice(j);
+        } else if (kind === 1) {
+          browserEdit("deleteContentBackward", at + i, at + j, null);
+          const from = i < j ? i : b[Math.max(0, b.indexOf(i) - 1)];
+          model = model.slice(0, from) + model.slice(j);
+        } else {
+          browserEdit("deleteContentForward", at + i, at + j, null);
+          const to = i < j ? j : b[Math.min(b.length - 1, b.indexOf(j) + 1)];
+          model = model.slice(0, i) + model.slice(to);
+        }
+        expect(uri().value, `seed ${seed} step ${step}`).toBe(`mongodb://alice:${"•".repeat(model.length)}`);
+      }
+      const end = uri().value.length;
+      browserEdit("insertText", end, end, "z");
+      model += "z";
+      const password = passwordAfterAt();
+      expect(password, `seed ${seed}`).toBe(model);
+      expect(password).not.toContain("•");
+    }
+  });
+
+  describe("fields derived from the URI while a part of it is hidden (#721)", () => {
+    const everything = () => [
+      document.body.innerHTML,
+      ...Array.from(document.querySelectorAll("input,textarea")).map((e) => (e as HTMLInputElement).value),
+    ];
+
+    test("the issue's sequence: deleting the '/' of 'mongodb://-/:0x1x' leaves no ':0x1x' in the Database field", () => {
+      mongoForm();
+      typeUri("mongodb://-/:0x1x");
+      expect(field("Database").value).toBe(":0x1x");
+      expect(field("Host").value).toBe("-");
+      // The "/" deleted: ":0x1x" is now in a password position.
+      browserEdit("deleteContentBackward", "mongodb://-/".length, "mongodb://-/".length, null, (v) => ({
+        value: v.slice(0, "mongodb://-".length) + v.slice("mongodb://-/".length),
+        caret: "mongodb://-".length,
+      }));
+      expect(uri().value).toBe("mongodb://-:••••");
+      expect(field("Database").value).toBe("");
+      expect(field("Host").value).toBe("");
+      for (const part of everything()) expect(part).not.toContain("0x1x");
+      // A URI typed again fills the fields once it is whole.
+      browserEdit("insertText", 0, uri().value.length, "mongodb://h1.example.test/shop");
+      expect(field("Host").value).toBe("h1.example.test");
+      expect(field("Database").value).toBe("shop");
+    });
+
+    test("a field typed by hand after the applied URI is not wiped; one that follows the URI is", () => {
+      mongoForm();
+      typeUri("mongodb://h1.example.test/shop");
+      fireEvent.change(field("Database"), { target: { value: "mine" } });
+      expect(field("Database").value).toBe("mine");
+      // The URI field is retyped into a state with a hidden part.
+      typeUri("mongodb://h1.example.test:0x1x");
+      expect(uri().value).toBe("mongodb://h1.example.test:••••");
+      expect(field("Database").value).toBe("mine");
+      expect(field("Host").value).toBe("");
+    });
+    test("a full URI with a password pasted in one go fills Host, Port, User and Database, and Password; nothing is cleared", () => {
+      mongoForm();
+      const secret = ["fake", "value"].join("-");
+      typeUri(["mongodb://", "app", ":", secret, "@db.example.com:27017/shop"].join(""));
+      expect(field("Host").value).toBe("db.example.com");
+      expect(field("Port").value).toBe("27017");
+      expect(field("User").value).toBe("app");
+      expect(field("Database").value).toBe("shop");
+      expect(field("Password").value).toBe(secret);
+      expect(uri().value).not.toContain(secret);
+    });
+
+    test("a hidden part pending after an applied URI: Save and Test submit nothing and say why (as before #721)", async () => {
+      const user = userEvent.setup({ delay: null });
+      vi.mocked(ipc.connectionSave).mockClear();
+      vi.mocked(ipc.connectionTest).mockClear();
+      mongoForm();
+      typeUri("mongodb://app@db.example.com:27017/shop");
+      expect(field("Host").value).toBe("db.example.com");
+      // One character typed after the host's ":" where a password would stand.
+      const end = uri().value.indexOf(":27017") + 1;
+      browserEdit("insertText", end, end, "x", plainInsert(end, end, "x"));
+      expect(uri().value).toContain("•");
+      expect(field("Host").value).toBe("");
+      expect(screen.getByRole("alert")).toHaveTextContent(strings.url.invalid);
+      await user.click(screen.getByRole("button", { name: "Save" }));
+      await user.click(screen.getByRole("button", { name: "Test" }));
+      expect(ipc.connectionSave).not.toHaveBeenCalled();
+      expect(ipc.connectionTest).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("residuals of the hidden-password rule, pinned as they are (#721)", () => {
+    // Before its "@", a password cannot be told from a port or a host list: `host:12345` and
+    // `h1:1,h2` are valid and common. So a digits-only password of up to 5 digits, and
+    // `user:<digits>,rest`, stay in clear until the "@" (or a sixth digit, or a non-digit).
+    // Changing this would hide real ports as they are typed. The field's note ("The password
+    // is hidden") appears only while dots are shown: it promises nothing about these.
+    test.each(["1", "12345"])("a password of %s digits stays in clear until the '@', then moves to Password", (digits) => {
+      maskedForm(digits);
+      expect(uri().value).toBe(`mongodb://alice:${digits}`);
+      expect(document.getElementById("cf-mongo-uri-hidden")).toBeNull();
+      expect(passwordAfterAt()).toBe(digits);
+    });
+
+    test("a sixth digit hides it", () => {
+      maskedForm("123456");
+      expect(uri().value).toBe(`mongodb://alice:${"•".repeat(6)}`);
+      expect(document.getElementById("cf-mongo-uri-hidden")).not.toBeNull();
+    });
+
+    test("'user:<digits>,rest' stays in clear, as a host list does", () => {
+      maskedForm("12,rest");
+      expect(uri().value).toBe("mongodb://alice:12,rest");
+      expect(document.getElementById("cf-mongo-uri-hidden")).toBeNull();
+      expect(passwordAfterAt()).toBe("12,rest");
+    });
+  });
+
+  describe("seeded random edits of the whole URI field, against a plain-string model (#651)", () => {
+    const P = "mongodb://".length;
+    const MASK = "•";
+    const alphabet = ["a", "Z", "0", "7", "-", ":", ":", "/", ",", "ü", "🔑", "𝔸", " ", "!", "•", "@", "?", "#", "1"];
+    const starts = [
+      "mongodb://alice:x",
+      "mongodb://alice@h1:27017,h2:27018/db",
+      "mongodb://h1:27017,h2:2",
+      "mongodb://al:ice",
+      "mongodb://h:12",
+    ];
+    const rng = (seed: number) => {
+      let a = seed >>> 0;
+      return (n: number) => {
+        a = (a + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return (((t ^ (t >>> 14)) >>> 0) % 4294967296) % n;
+      };
+    };
+    const isHigh = (c: number) => c >= 0xd800 && c <= 0xdbff;
+    const isLow = (c: number) => c >= 0xdc00 && c <= 0xdfff;
+    const loneSurrogate = (t: string) => /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(t);
+    const inPair = (t: string, i: number) => i > 0 && i < t.length && isHigh(t.charCodeAt(i - 1)) && isLow(t.charCodeAt(i));
+    /** What a plain field does to its text without the trailing/leading space of a bare URI. */
+    const tidy = (t: string) => {
+      const trimmed = t.trim();
+      return trimmed !== t && !/\s/.test(trimmed) ? trimmed : t;
+    };
+    /** Where a password still being typed starts, by the rule of the PR (first ":" of the host part). */
+    const forcedStart = (t: string): number | null => {
+      const authority = /^[^/?#]*/.exec(t.slice(P))![0];
+      const hostFrom = authority.lastIndexOf("@") + 1;
+      const host = authority.slice(hostFrom);
+      if (host.startsWith("[")) return null;
+      const colon = host.indexOf(":");
+      if (colon < 0 || host.slice(0, colon).includes(",")) return null;
+      if (/^(?:\d{0,5}$|\d{1,5},)/.test(host.slice(colon + 1))) return null;
+      return P + hostFrom + colon + 1;
+    };
+    const input = () => document.getElementById("cf-mongo-uri") as HTMLInputElement;
+    const hiddenStart = (shown: string): number | null => {
+      if (!document.getElementById("cf-mongo-uri-hidden")) return null;
+      let i = shown.length;
+      while (i > 0 && shown[i - 1] === MASK) i--;
+      return i;
+    };
+
+    const run = (seed: number, steps: number) => {
+      const rand = rng(seed);
+      const tag = (step: number, what: string) => `seed ${seed} step ${step} ${what}`;
+      cleanup();
+      mongoForm();
+      let model = starts[seed % starts.length];
+      typeUri(model);
+      for (let step = 0; step < steps; step++) {
+        const shown0 = input().value;
+        const pw0 = field("Password").value;
+        const s0 = hiddenStart(shown0);
+        expect(shown0.length, tag(step, "length before")).toBe(model.length);
+        const bounds = [P];
+        for (let i = P; i < model.length; ) {
+          i += isHigh(model.charCodeAt(i)) && i + 1 < model.length ? 2 : 1;
+          bounds.push(i);
+        }
+        const pickAny = () => {
+          const marks = [s0 === null ? model.length : s0 - 1, s0 ?? model.length, model.indexOf(":", P), model.indexOf(":", P) + 1].filter((m) => m >= P && m <= model.length);
+          return rand(4) === 0 ? marks[rand(marks.length)] : P + rand(model.length - P + 1);
+        };
+        const pickBound = () => bounds[rand(bounds.length)];
+        // A hidden field takes any UTF-16 position; a plain one only code-point boundaries.
+        let a = s0 === null ? pickBound() : pickAny();
+        let b = rand(5) < 2 ? (s0 === null ? pickBound() : pickAny()) : a;
+        if (a > b) [a, b] = [b, a];
+        let kind = rand(4); // 0, 1: insert; 2: backspace; 3: delete forward
+        if (kind === 2 && a === b && a <= P) kind = 0;
+        if (kind === 3 && a === b && a >= model.length) kind = 0;
+        const data =
+          kind < 2 ? alphabet[rand(alphabet.length)] + (rand(2) ? alphabet[rand(alphabet.length)] : "") : null;
+        // The range a plain field replaces; a caret inside a pair counts as the pair.
+        let rs = a;
+        let re = b;
+        if (a === b) {
+          if (kind < 2) {
+            if (inPair(model, a)) rs = re = a - 1;
+          } else if (kind === 2) {
+            rs = inPair(model, a) ? a - 1 : a - (a >= 2 && isLow(model.charCodeAt(a - 1)) && isHigh(model.charCodeAt(a - 2)) ? 2 : 1);
+            re = inPair(model, a) ? a + 1 : a;
+          } else {
+            rs = inPair(model, a) ? a - 1 : a;
+            re = inPair(model, a) ? a + 1 : a + (isHigh(model.charCodeAt(a)) && a + 1 < model.length ? 2 : 1);
+          }
+        } else {
+          if (inPair(model, a)) rs = a - 1;
+          if (inPair(model, b)) re = b + 1;
+        }
+        const type = kind < 2 ? "insertText" : kind === 2 ? "deleteContentBackward" : "deleteContentForward";
+        const value0 = model;
+        const cancelled = browserEdit(type, a, b, data, (v) => ({
+          value: v.slice(0, rs) + (data ?? "") + v.slice(re),
+          caret: rs + (data ?? "").length,
+        }));
+        let hiddenPath = false;
+        if (cancelled) {
+          hiddenPath = true;
+          if (data !== null && data.includes(MASK)) {
+            // Refused: nothing changes, in the field or in the model.
+            expect(input().value, tag(step, "refused")).toBe(shown0);
+            continue;
+          }
+          let end = re;
+          if (s0 !== null && rs < s0 && end >= s0) end = model.length; // the ":" goes, the hidden text with it
+          model = model.slice(0, rs) + (data ?? "") + model.slice(end);
+        } else {
+          model = model.slice(0, rs) + (data ?? "") + model.slice(re);
+        }
+        // The password of a URI with an "@" moves to the Password field.
+        const span = mongoUriPassword(model);
+        const pw = span ? model.slice(span.start + 1, span.end) : "";
+        if (span && pw !== "") {
+          // The slot rule (#280): typed into an empty "user:@" slot, the ":" stays and the text is
+          // added to the Password field; anywhere else the ":" goes with the password.
+          const slot = model.slice(0, span.start + 1) + model.slice(span.end) === shown0;
+          const rest = tidy(slot ? shown0 : model.slice(0, span.start) + model.slice(span.end));
+          // What is left may itself end in a password waiting for its "@" (shown as dots).
+          const left = forcedStart(rest) ?? rest.length;
+          const tk = tag(step, `taken, was ${JSON.stringify(value0)} + ${type} ${a},${b} ${JSON.stringify(data)}`);
+          expect(input().value, tk).toBe(rest.slice(0, left) + MASK.repeat(rest.length - left));
+          let decoded = pw;
+          try {
+            decoded = decodeURIComponent(pw);
+          } catch {
+            // as typed
+          }
+          expect(field("Password").value, tag(step, "password taken")).toBe((slot ? pw0 : "") + decoded);
+          expect(decoded.split(MASK).length, tag(step, "bullets in the password")).toBe(pw.split(MASK).length);
+          expect(loneSurrogate(decoded), tag(step, "lone surrogate in the password")).toBe(false);
+          cleanup();
+          mongoForm();
+          model = rest;
+          typeUri(model);
+          continue;
+        }
+        const shown = input().value;
+        const s1 = hiddenStart(shown);
+        const ctx = tag(step, `${JSON.stringify(value0)} + ${type} ${a},${b} ${JSON.stringify(data)} -> ${JSON.stringify(model)} shows ${JSON.stringify(shown)}`);
+        // A plain edit of a field that is not hidden trims a bare URI; an edit of a hidden one does not.
+        if (shown.length !== model.length) {
+          expect(hiddenPath && s1 !== null, `${ctx} trimmed`).toBe(false);
+          expect(shown.length, ctx).toBe(tidy(model).length);
+          model = tidy(model);
+        }
+        expect(loneSurrogate(shown), `${ctx} lone surrogate shown`).toBe(false);
+        expect(shown.length, `${ctx} length`).toBe(model.length);
+        const forced = forcedStart(model);
+        if (forced !== null) {
+          expect(s1, `${ctx} hidden though it must be`).not.toBeNull();
+          expect(s1!, `${ctx} hidden from ${s1}, must be from ${forced}`).toBeLessThanOrEqual(forced);
+        }
+        if (s1 === null) {
+          expect(shown, ctx).toBe(model);
+        } else {
+          expect(model[s1 - 1], `${ctx} no ":" before the dots`).toBe(":");
+          expect(shown.slice(0, s1), `${ctx} clear part`).toBe(model.slice(0, s1));
+          expect(shown.slice(s1), `${ctx} dots`).toBe(MASK.repeat(model.length - s1));
+          const secret = model.slice(s1 - 1);
+          if (secret.length > 3) {
+            const dom = [document.body.innerHTML, ...Array.from(document.querySelectorAll("input,textarea")).map((e) => (e as HTMLInputElement).value)];
+            for (const part of dom) expect(part.includes(secret), `${ctx} hidden text in the DOM`).toBe(false);
+          }
+        }
+      }
+      // The real text is the model: the "@" that closes it hands over exactly the model's password.
+      const shownEnd = input().value;
+      const end = shownEnd.length;
+      browserEdit("insertText", end, end, "@db.example.com", (v) => ({ value: `${v}@db.example.com`, caret: end + 15 }));
+      const probe = `${model}@db.example.com`;
+      const span = mongoUriPassword(probe);
+      const pw = span ? probe.slice(span.start + 1, span.end) : "";
+      if (span && pw !== "") {
+        let decoded = pw;
+        try {
+          decoded = decodeURIComponent(pw);
+        } catch {
+          // as typed
+        }
+        expect(field("Password").value, `seed ${seed} final password`).toBe(decoded);
+        expect(loneSurrogate(field("Password").value), `seed ${seed} lone surrogate`).toBe(false);
+      }
+    };
+    // A failing seed names itself; replay one alone with `TABLEMAX_URI_SEED=<n> vitest run -t "replay"`.
+    const replay = (seed: number) => {
+      try {
+        run(seed, 60);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        throw new Error(`random URI edits failed on seed ${seed} (replay: TABLEMAX_URI_SEED=${seed}): ${msg}`);
+      }
+    };
+    // 50 seeds are committed (what the suite can afford on a loaded machine); a larger run is
+    // asked for with TABLEMAX_URI_SEEDS=<n> (a multiple of 10; 200 passed once locally).
+    const SEEDS = Number(process.env.TABLEMAX_URI_SEEDS) || 50;
+    const GROUPS = 10;
+    const PER = Math.ceil(SEEDS / GROUPS);
+    for (let g = 0; g < GROUPS; g++) {
+      test(`seeds ${g * PER + 1} to ${(g + 1) * PER}: 60 edits each, at any position`, () => {
+        for (let seed = g * PER + 1; seed <= Math.min((g + 1) * PER, SEEDS); seed++) replay(seed);
+      }, 120_000);
+    }
+    test.runIf(process.env.TABLEMAX_URI_SEED !== undefined)("replay of the seed in TABLEMAX_URI_SEED", () => {
+      replay(Number(process.env.TABLEMAX_URI_SEED));
+    }, 120_000);
+  });
+
+  test.each([
+    // A ":" typed in the credentials before the hidden part starts the password there.
+    ["mongodb://alice:secret", [[12, 12, ":"]], `mongodb://al:${"•".repeat(10)}`],
+    ["mongodb://:Z", [[10, 10, ":a"]], "mongodb://:•••"],
+    ["mongodb://:secret", [[10, 10, "𝔸:"]], `mongodb://𝔸:${"•".repeat(7)}`],
+    ["mongodb://iZZ0::a", [[11, 11, ":a"]], `mongodb://i:${"•".repeat(7)}`],
+    ["mongodb://𝔸:x", [[12, 12, "#"], [10, 10, ":,"]], `mongodb://:${"•".repeat(6)}`],
+    ["mongodb://al:-,h8db", [[12, 12, "Z:"]], `mongodb://alZ:${"•".repeat(7)}`],
+    // Digits before a hidden ":" are no port: hidden too.
+    ["mongodb://al:secret", [[12, 12, ":12"]], `mongodb://al:${"•".repeat(9)}`],
+    // A ":" in no credentials position leaves the hidden part where it was.
+    ["mongodb://alice:secret", [[12, 12, "/"], [13, 13, ":"]], `mongodb://al/:ice:${"•".repeat(6)}`],
+    ["mongodb://alice:secret", [[10, 10, "["], [11, 11, ":"]], `mongodb://[:alice:${"•".repeat(6)}`],
+    ["mongodb://alice:secret", [[3, 3, ":"]], `mon:godb://alice:${"•".repeat(6)}`],
+  ] as [string, [number, number, string][], string][])("%s, then %j, shows %s (#651)", (start, edits, shown) => {
+    mongoForm();
+    typeUri(start);
+    for (const [from, to, data] of edits) browserEdit("insertText", from, to, data, plainInsert(from, to, data));
+    expect(uri().value).toBe(shown);
+  });
+
+  test("a masked password is not copied, cut or dragged out of the URI field (#651)", async () => {
+    const user = userEvent.setup({ delay: null });
+    mongoForm();
+    await user.clear(uri());
+    await user.type(uri(), "mongodb://alice:secret");
+    uri().setSelectionRange(0, uri().value.length);
+    for (const type of ["copy", "cut", "dragstart"] as const) {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      uri().dispatchEvent(event);
+      expect(event.defaultPrevented, type).toBe(true);
+    }
+    // Outside the mask, the text is copied as usual.
+    uri().setSelectionRange(0, "mongodb".length);
+    const copy = new Event("copy", { bubbles: true, cancelable: true });
+    uri().dispatchEvent(copy);
+    expect(copy.defaultPrevented).toBe(false);
+  });
+
+  test("the URI field says the password is hidden; nothing announces it (#651)", async () => {
+    const user = userEvent.setup({ delay: null });
+    mongoForm();
+    await user.clear(uri());
+    expect(uri()).not.toHaveAccessibleDescription(expect.stringContaining(strings.mongo.passwordHidden));
+    await user.type(uri(), "mongodb://alice:secret");
+    expect(uri()).toHaveAccessibleDescription(expect.stringContaining(strings.mongo.passwordHidden));
+    for (const live of document.querySelectorAll('[aria-live], [role="status"], [role="alert"], [role="log"]')) {
+      expect(live.textContent ?? "").not.toContain("secret");
+    }
+    expect(uri().getAttribute("aria-label") ?? "").not.toContain("secret");
+    expect(uri().getAttribute("title") ?? "").not.toContain("secret");
+  });
+
+  test("IME composition: the field is left alone while composing, masked at its end (#651)", () => {
+    mongoForm();
+    typeUri("mongodb://alice:");
+    const el = uri();
+    el.focus();
+    el.setSelectionRange(at, at);
+    fireEvent.compositionStart(el);
+    act(() => {
+      nativeSet.call(el, "mongodb://alice:ひ");
+      el.setSelectionRange(el.value.length, el.value.length);
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true }));
+    });
+    expect(el.value).toBe("mongodb://alice:ひ");
+    fireEvent.compositionEnd(el);
+    expect(el.value).toBe("mongodb://alice:•");
+    expect(el.selectionStart).toBe(el.value.length);
+    expect(passwordAfterAt()).toBe("ひ");
+  });
+
+  test("blur during a composition: the field is masked again and later edits work (#651)", () => {
+    maskedForm("pw");
+    const el = uri();
+    el.focus();
+    el.setSelectionRange(at + 2, at + 2);
+    fireEvent.compositionStart(el);
+    act(() => {
+      nativeSet.call(el, "mongodb://alice:••ひ");
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true }));
+    });
+    fireEvent.blur(el);
+    expect(el.value).toBe("mongodb://alice:••");
+    browserEdit("insertText", at + 2, at + 2, "q");
+    expect(el.value).toBe("mongodb://alice:•••");
+    expect(passwordAfterAt()).toBe("pwq");
+  });
+
   test("off fields look off; the auth database defaults come from the strings", () => {
     mongoForm();
     fireEvent.click(field(strings.mongo.srv));
@@ -2130,8 +2891,8 @@ describe("MongoDB (experimental, #70)", () => {
     expect(field(strings.mongo.authSource)).toHaveAttribute("placeholder", strings.mongo.defaultAuthSource);
   });
 
-  test("Import from URL… takes a MongoDB URI with the flag", async () => {
-    render(<ConnectionForm connection={null} mongodb onConnect={vi.fn()} />);
+  test("Import from URL… takes a MongoDB URI without any flag", async () => {
+    render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
     await importUrl("mongodb://alice:pw@db.example.com:27018/shop?retryWrites=true");
     expect(screen.getByLabelText("Driver")).toHaveValue("mongoDb");
     expect(field("Host")).toHaveValue("db.example.com");
@@ -2181,7 +2942,7 @@ describe("Redis (experimental, #297)", () => {
 
   test("redis_hidden_without_flag: nothing of Redis shows without the experimental flag", async () => {
     const { unmount } = render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
-    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite"]);
+    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "mongoDb"]);
     expect(screen.queryByLabelText(strings.redisForm.separator)).toBeNull();
     expect(document.body.textContent).not.toMatch(/redis/i);
     // Its URLs are not valid ones, as before Redis existed: in Import from URL…, and pasted
@@ -2198,12 +2959,12 @@ describe("Redis (experimental, #297)", () => {
     expect(document.body.textContent).not.toMatch(/redis|s3cretPW/i);
     expect(document.body.innerHTML).not.toContain("s3cretPW");
     unmount();
-    // MongoDB's flag does not bring Redis.
-    render(<ConnectionForm connection={null} mongodb onConnect={vi.fn()} />);
+    // MongoDB (in every build) does not bring Redis.
+    render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
     expect(driverOptions()).not.toContain("redis");
     cleanup();
     render(<ConnectionForm connection={null} redis onConnect={vi.fn()} />);
-    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "redis"]);
+    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "mongoDb", "redis"]);
     // Offered, not chosen: a new connection still starts on PostgreSQL.
     expect(screen.getByLabelText("Driver")).toHaveValue("postgres");
     expect(screen.queryByLabelText(strings.redisForm.separator)).toBeNull();
@@ -2686,7 +3447,7 @@ describe("ClickHouse (experimental, plan ClickHouse step 1, Task 12)", () => {
 
   test("clickhouse_hidden_without_flag: not offered, nothing names it, its URLs are not valid ones", async () => {
     // Even with every other experimental engine on.
-    const { unmount } = render(<ConnectionForm connection={null} sqlserver mongodb redis onConnect={vi.fn()} />);
+    const { unmount } = render(<ConnectionForm connection={null} sqlserver redis onConnect={vi.fn()} />);
     expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer", "mongoDb", "redis"]);
     expect(document.body.textContent).not.toMatch(/clickhouse/i);
     await importUrl("clickhouse://analyst@ch.example.com:8443/events");
@@ -2712,7 +3473,7 @@ describe("ClickHouse (experimental, plan ClickHouse step 1, Task 12)", () => {
     const { rerender } = render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
     expect(driverOptions()).not.toContain("clickHouse");
     rerender(<ConnectionForm connection={null} clickhouse onConnect={vi.fn()} />);
-    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "clickHouse"]);
+    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "clickHouse", "mongoDb"]);
     // Offered, not chosen.
     expect(screen.getByLabelText(strings.form.driver)).toHaveValue("postgres");
     cleanup();
@@ -2760,7 +3521,7 @@ describe("ClickHouse (experimental, plan ClickHouse step 1, Task 12)", () => {
   });
 
   test("clickhouse_shown_with_flag: after the other SQL engines; its fields, storages, modes and tile", () => {
-    render(<ConnectionForm connection={null} sqlserver clickhouse mongodb redis onConnect={vi.fn()} />);
+    render(<ConnectionForm connection={null} sqlserver clickhouse redis onConnect={vi.fn()} />);
     expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer", "clickHouse", "mongoDb", "redis"]);
     const option = [...(screen.getByLabelText(strings.form.driver) as HTMLSelectElement).options].find((o) => o.value === "clickHouse");
     expect(option?.textContent).toBe(strings.driver.clickHouse);
@@ -3065,7 +3826,7 @@ describe("a URL's password never reaches what is saved, whatever the engine (#48
 
   test.each(urls)("%s: pasted in Host, then saved: the password goes apart, once", async (kind, url) => {
     vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
-    const { container } = render(<ConnectionForm connection={null} sqlserver mongodb redis clickhouse onConnect={vi.fn()} />);
+    const { container } = render(<ConnectionForm connection={null} sqlserver redis clickhouse onConnect={vi.fn()} />);
     fireEvent.paste(field("Host"), { clipboardData: { getData: (t: string) => (t === "text" ? url : "") } });
     expect(screen.getByLabelText(strings.form.driver)).toHaveValue(kind);
     expect(field("Host")).toHaveValue("db.example.com");
@@ -3082,7 +3843,7 @@ describe("a URL's password never reaches what is saved, whatever the engine (#48
   });
 
   test.each(urls)("%s: Import from URL… keeps no copy of the pasted text", async (_kind, url) => {
-    render(<ConnectionForm connection={null} sqlserver mongodb redis clickhouse onConnect={vi.fn()} />);
+    render(<ConnectionForm connection={null} sqlserver redis clickhouse onConnect={vi.fn()} />);
     await importUrl(url);
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(field(strings.form.password).value).toBe(PW);
@@ -3100,7 +3861,7 @@ describe("a URL's password never reaches what is saved, whatever the engine (#48
     ["mongoDb", "mongodb://app:fixture-pass@db.example.com"],
   ] as const)("%s: a URL typed in Host is held, never saved nor tested", async (kind, typed) => {
     const user = userEvent.setup();
-    render(<ConnectionForm connection={null} mongodb onConnect={vi.fn()} />);
+    render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
     fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: kind } });
     await user.type(field(strings.form.name), "typed");
     await user.clear(field("Host"));

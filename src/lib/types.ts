@@ -343,7 +343,6 @@ export interface RedisSettings {
 
 /** Feature flags of the running app (flags.rs AppFlags). */
 export interface AppFlags {
-  mongodb: boolean;
   sqlserver: boolean;
   redis: boolean;
   clickhouse: boolean;
@@ -577,6 +576,26 @@ export interface IndexInfo {
    * ADD PRIMARY KEY` for the primary key), INVISIBLE / IGNORED kept, COMMENT and WITH PARSER left out.
    */
   definition: string | null;
+  /**
+   * What needs the index, so that `DROP INDEX` alone is refused (driver/meta.rs IndexOwner);
+   * null: nothing does, or the engine does not say (read on PostgreSQL only).
+   */
+  owner: IndexOwner | null;
+}
+
+/**
+ * Why the server refuses `DROP INDEX` of an index: its own PRIMARY KEY, UNIQUE or EXCLUDE
+ * constraint; a foreign key (of any table) that references it; or, on a partition, the
+ * index of the partitioned table it is attached to (`parentIndex`).
+ */
+export type IndexOwnerKind = "primaryKey" | "unique" | "exclusion" | "foreignKey" | "parentIndex";
+
+export interface IndexOwner {
+  kind: IndexOwnerKind;
+  /** The constraint's name, or the parent index's. */
+  name: string;
+  /** The table of the foreign key or of the parent index; null: the index's own table. */
+  table: ObjectRef | null;
 }
 
 export interface ForeignKeyInfo {
@@ -683,7 +702,12 @@ export type DdlNote =
   /** Foreign keys and CHECK constraints the commit drops along with a dropped column (PostgreSQL). */
   | { kind: "constraintsAffected"; names: string[] }
   /** A serial column changes type; the sequence it owns keeps its own type (PostgreSQL). */
-  | { kind: "sequenceTypeKept"; column: string; sequence: string; typeName: string };
+  | { kind: "sequenceTypeKept"; column: string; sequence: string; typeName: string }
+  /** SQLite rebuild: these retyped columns' values are stored as their new type converts them
+   * (type affinity), and a value a STRICT type cannot store fails the commit. */
+  | { kind: "valuesConverted"; columns: string[] }
+  /** The index of a UNIQUE (or EXCLUDE) constraint is dropped with its constraint (PostgreSQL DROP CONSTRAINT), and its copy on each of `partitions` partitions of a partitioned table (0: none). */
+  | { kind: "constraintDropped"; index: string; constraint: string; exclusion: boolean; partitions: number };
 
 /** The exact SQL a structure commit runs (never executed by the preview). */
 export interface StructurePreview {
@@ -754,6 +778,12 @@ export interface WorkspaceInfo {
   database: string | null;
   /** What the browse connection really negotiated (#612); refreshed by every (re)connect. */
   security: SessionSecurity;
+  /**
+   * Opaque name of the server account the workspace reaches (host, port, user, database,
+   * SQLite file, SSH server: the saved connection's target, #597). A table tab records it and
+   * sends it back with its commits: the backend refuses them once it changed (#768).
+   */
+  target: string;
 }
 
 /**
