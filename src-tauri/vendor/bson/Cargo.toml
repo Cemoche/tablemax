@@ -3,8 +3,9 @@
 # `src/nesting.rs` with the list of the files it touches. Used through `[patch.crates-io]` in `src-tauri/Cargo.toml`. Remove this
 # copy once a released bson the `mongodb` crate can use has its own limit (upstream RUST-2472).
 # Only `src/`, `LICENSE` and `clippy.toml` were kept. Otherwise as published, except: the
-# crate's dev-dependencies and its authors' mail addresses (here and in the copyright lines,
-# names and years kept) were removed, and `src/lib.rs` allows its warnings.
+# crate's dev-dependencies and the mail addresses of the `authors` list below (names kept)
+# were removed, and `src/lib.rs` allows its warnings. The copyright notices (`LICENSE` and the
+# source headers) are as published; scripts/check-no-secrets.allow allows those lines.
 
 [package]
 edition = "2021"
