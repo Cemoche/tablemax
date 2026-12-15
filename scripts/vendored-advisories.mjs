@@ -20,28 +20,47 @@ export const MIN_CRATES = 100;
 /** Crates copied under src-tauri/vendor, at the version each copy is. */
 export const VENDORED = [{ name: "bson", version: "2.15.0" }];
 
-/** "1.2.3" (or "1.2", "1") as [major, minor, patch], missing parts null. */
+/**
+ * "1.2.3" (or "1.2", "1") as [major, minor, patch], missing parts null.
+ * @param {string} text
+ * @returns {(number | null)[]}
+ */
 function parts(text) {
   const m = /^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+].*)?$/.exec(text.trim());
   if (!m) throw new Error(`not a version: ${text}`);
   return [m[1], m[2], m[3]].map((p) => (p === undefined ? null : Number(p)));
 }
 
+/**
+ * @param {(number | null)[]} a
+ * @param {(number | null)[]} b
+ * @returns {number}
+ */
 function compare(a, b) {
   for (let i = 0; i < 3; i++) {
-    if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1;
+    const x = a[i] ?? 0;
+    const y = b[i] ?? 0;
+    if (x !== y) return x < y ? -1 : 1;
   }
   return 0;
 }
 
-/** Whether `version` (full) satisfies one comparator of a Cargo requirement. */
+/**
+ * Whether `version` (full) satisfies one comparator of a Cargo requirement.
+ * @param {string} version
+ * @param {string} comparator
+ * @returns {boolean}
+ */
 function satisfies(version, comparator) {
   const m = /^\s*(>=|<=|>|<|=|\^|~)?\s*(.+?)\s*$/.exec(comparator);
+  if (!m) throw new Error(`not a requirement: ${comparator}`);
   const op = m[1] ?? "^";
   const req = parts(m[2]);
+  /** @type {number[]} */
   const low = req.map((p) => p ?? 0);
   const v = parts(version);
   // The first version past a partial or caret / tilde requirement.
+  /** @param {number} i */
   const bump = (i) => {
     const up = low.slice();
     up[i] += 1;
@@ -71,12 +90,31 @@ function satisfies(version, comparator) {
   }
 }
 
-/** Whether `version` satisfies a requirement ("comparator, comparator…", all of them). */
+/**
+ * Whether `version` satisfies a requirement ("comparator, comparator…", all of them).
+ * @param {string} version
+ * @param {string} requirement
+ * @returns {boolean}
+ */
 export function matches(version, requirement) {
   return requirement.split(",").every((c) => satisfies(version, c));
 }
 
-/** The fields this check reads from an advisory's TOML front matter. */
+/**
+ * @typedef {object} Advisory
+ * @property {string | null} id
+ * @property {string[]} aliases
+ * @property {string | null} package
+ * @property {string | null} withdrawn
+ * @property {string[]} patched
+ * @property {string[]} unaffected
+ */
+
+/**
+ * The fields this check reads from an advisory's TOML front matter.
+ * @param {string} text
+ * @returns {Advisory}
+ */
 export function parseAdvisory(text) {
   const front = /```toml\s*\n([\s\S]*?)\n```/.exec(text);
   if (!front) throw new Error("no TOML front matter");
@@ -84,13 +122,24 @@ export function parseAdvisory(text) {
     .split("\n")
     .filter((line) => !line.trim().startsWith("#"))
     .join("\n");
+  /** @param {string} name */
   const section = (name) => {
     const m = new RegExp(`^\\[${name}\\]\\s*$([\\s\\S]*?)(?=^\\[|(?![\\s\\S]))`, "m").exec(toml);
     return m ? m[1] : "";
   };
   const advisory = section("advisory");
   const versions = section("versions");
+  /**
+   * @param {string} body
+   * @param {string} key
+   * @returns {string | null}
+   */
   const string = (body, key) => new RegExp(`^${key}\\s*=\\s*"([^"]*)"`, "m").exec(body)?.[1] ?? null;
+  /**
+   * @param {string} body
+   * @param {string} key
+   * @returns {string[]}
+   */
   const list = (body, key) => {
     const m = new RegExp(`^${key}\\s*=\\s*\\[([\\s\\S]*?)\\]`, "m").exec(body);
     return m ? [...m[1].matchAll(/"([^"]*)"/g)].map((s) => s[1]) : [];
@@ -105,7 +154,12 @@ export function parseAdvisory(text) {
   };
 }
 
-/** Whether `advisory` covers `version`: not withdrawn, neither patched nor unaffected. */
+/**
+ * Whether `advisory` covers `version`: not withdrawn, neither patched nor unaffected.
+ * @param {Advisory} advisory
+ * @param {string} version
+ * @returns {boolean}
+ */
 export function covers(advisory, version) {
   if (advisory.withdrawn) return false;
   return ![...advisory.patched, ...advisory.unaffected].some((req) => matches(version, req));
@@ -114,6 +168,8 @@ export function covers(advisory, version) {
 /**
  * The advisory ids of the `ignore` list of `[advisories]` in a deny.toml text: plain strings
  * or `{ id = "…", reason = "…" }` entries (a `crate = …` entry ignores no id here).
+ * @param {string} denyToml
+ * @returns {string[]}
  */
 export function ignoredIds(denyToml) {
   const text = denyToml
@@ -125,7 +181,12 @@ export function ignoredIds(denyToml) {
   return [...list.matchAll(/(?:^|[[,{]|\bid\s*=)\s*"([A-Z]+-[\w-]+)"/gm)].map((m) => m[1]);
 }
 
-/** The advisories of `db` (a RustSec advisory-db checkout) that cover a vendored crate. */
+/**
+ * The advisories of `db` (a RustSec advisory-db checkout) that cover a vendored crate.
+ * @param {string} db
+ * @param {{ vendored?: { name: string, version: string }[], ignore?: string[] }} [options]
+ * @returns {{ crate: string, version: string, id: string }[]}
+ */
 export function findAdvisories(db, { vendored = VENDORED, ignore = [] } = {}) {
   const crates = join(db, "crates");
   if (!existsSync(crates) || !statSync(crates).isDirectory()) {
@@ -135,6 +196,7 @@ export function findAdvisories(db, { vendored = VENDORED, ignore = [] } = {}) {
   if (count < MIN_CRATES) {
     throw new Error(`incomplete advisory database (${count} crates, at least ${MIN_CRATES} expected): ${db}`);
   }
+  /** @type {{ crate: string, version: string, id: string }[]} */
   const found = [];
   for (const { name, version } of vendored) {
     const dir = join(crates, name);
@@ -142,7 +204,7 @@ export function findAdvisories(db, { vendored = VENDORED, ignore = [] } = {}) {
     for (const file of readdirSync(dir).filter((f) => f.endsWith(".md")).sort()) {
       const advisory = parseAdvisory(readFileSync(join(dir, file), "utf8"));
       if (!covers(advisory, version)) continue;
-      if ([advisory.id, ...advisory.aliases].some((id) => ignore.includes(id))) continue;
+      if ([advisory.id, ...advisory.aliases].some((id) => id !== null && ignore.includes(id))) continue;
       found.push({ crate: name, version, id: advisory.id ?? file });
     }
   }
@@ -155,11 +217,12 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     console.error("usage: node scripts/vendored-advisories.mjs <advisory-db-dir> [deny.toml]");
     process.exit(2);
   }
+  /** @type {ReturnType<typeof findAdvisories>} */
   let found;
   try {
     found = findAdvisories(db, { ignore: ignoredIds(readFileSync(deny, "utf8")) });
   } catch (e) {
-    console.error(`vendored-advisories: ${e.message}`);
+    console.error(`vendored-advisories: ${e instanceof Error ? e.message : String(e)}`);
     process.exit(2);
   }
   for (const f of found) console.log(`${f.id}: ${f.crate} ${f.version} (vendored under src-tauri/vendor)`);

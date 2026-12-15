@@ -8,7 +8,7 @@ import { tip } from "../../lib/tooltip";
 import type { DocumentQuery, ObjectRef, ResultSet, RowCount, SortDir } from "../../lib/types";
 import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useSettings } from "../../stores/settings";
-import { draftOf, EMPTY_DRAFT, EMPTY_QUERY, type QueryDraft } from "../../stores/documentTabs";
+import { draftOf, EMPTY_DRAFT, EMPTY_QUERY, QUERY_FIELDS, type QueryDraft } from "../../stores/documentTabs";
 import { DOC_VIEWS, type DocView, useDocumentTabs } from "../../stores/documentTabs";
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
@@ -56,7 +56,7 @@ export function documentTotal(count: RowCount | null, threshold: number, settled
 const COUNT_ERROR_MAX = 300;
 
 /** The error of the last request, at the top of the tab, with Retry. */
-function ErrorBox({ message, lost, onRetry, onFocusAway }: { message: string; lost: boolean; onRetry: () => void; onFocusAway: () => void }) {
+function ErrorBox({ message, lost, edited, onRetry, onFocusAway }: { message: string; lost: boolean; edited: boolean; onRetry: () => void; onFocusAway: () => void }) {
   const retryRef = useHandOffFocus<HTMLButtonElement>(onFocusAway);
   return (
     <div role="alert" className="flex items-center gap-3 border-b border-border p-3 text-danger-text">
@@ -64,6 +64,7 @@ function ErrorBox({ message, lost, onRetry, onFocusAway }: { message: string; lo
         <p className="font-semibold">{S.loadFailed}</p>
         <p className="break-words whitespace-pre-wrap">{message}</p>
         {lost && <p className="text-muted">{S.reopenHint}</p>}
+        {edited && <p className="text-muted">{S.retryOldQuery}</p>}
       </div>
       <button
         ref={retryRef}
@@ -339,7 +340,8 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
         <ErrorBox
           message={d.error.message}
           lost={d.error.kind === "connectionLost"}
-          onRetry={() => runDraft(d.draft)}
+          edited={d.failed ? QUERY_FIELDS.some((f) => draftOf(d.failed?.query ?? EMPTY_QUERY)[f] !== d.draft[f]) : false}
+          onRetry={d.retry}
           onFocusAway={() => setFocusFilter((n) => n + 1)}
         />
       )}
