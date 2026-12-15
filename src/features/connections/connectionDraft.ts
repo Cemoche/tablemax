@@ -483,42 +483,131 @@ export function takeUriPassword(text: string): { text: string; password: string 
   return { text: text.slice(0, span.start) + text.slice(span.end), password };
 }
 
-const MASK = "•";
+export const URI_MASK = "•";
 
 /**
- * The URI field's text as shown (#651): a password still waiting for its "@"
- * (`mongoUriPendingPassword`) is a dot per UTF-16 unit, so that positions in the shown text
- * are positions in the real one.
+ * The hidden part of the URI field's text (#651), as [start, end): from after the ":" of a
+ * password still waiting for its "@" to the end of the text. `maskFrom` is where the hidden
+ * part of this text started after the last edit: once hidden, a part stays hidden (digits typed
+ * there later included, and while it is empty) while its ":" is there and no "@" ended it; else
+ * `mongoUriPendingPassword` decides (a never hidden `host:27017` stays in clear).
  */
-export function maskPendingPassword(text: string): string {
-  const span = mongoUriPendingPassword(text);
-  return span ? text.slice(0, span.start) + MASK.repeat(span.end - span.start) + text.slice(span.end) : text;
+export function uriHiddenSpan(text: string, maskFrom: number | null): { start: number; end: number } | null {
+  if (mongoUriPassword(text)) return null;
+  if (maskFrom !== null && maskFrom > 0 && maskFrom <= text.length && text[maskFrom - 1] === ":") {
+    return { start: maskFrom, end: text.length };
+  }
+  const pending = mongoUriPendingPassword(text);
+  return pending && { start: pending.start, end: text.length };
+}
+
+/** The URI field's text as shown: the hidden part a dot per UTF-16 unit, so positions match. */
+export function maskUri(text: string, maskFrom: number | null): string {
+  const span = uriHiddenSpan(text, maskFrom);
+  return span ? text.slice(0, span.start) + URI_MASK.repeat(span.end - span.start) + text.slice(span.end) : text;
+}
+
+const isLow = (c: number) => c >= 0xdc00 && c <= 0xdfff;
+const isHigh = (c: number) => c >= 0xd800 && c <= 0xdbff;
+
+/** `i` moved off the middle of a surrogate pair of `text`, towards `dir`. */
+function codePointBoundary(text: string, i: number, dir: -1 | 1): number {
+  if (i > 0 && i < text.length && isLow(text.charCodeAt(i)) && isHigh(text.charCodeAt(i - 1))) return i + (dir < 0 ? -1 : 1);
+  return i;
+}
+
+/** One edit of the URI field's real text: [start, end) replaced by `insert`. */
+export interface UriEdit {
+  start: number;
+  end: number;
+  insert: string;
 }
 
 /**
- * The real text of the URI field after an edit of what it showed (#651): `before` is the real
- * text, `edited` the field's text after the edit, `caret` its caret then. What the edit
- * replaced is found from both ends, the caret ending what was inserted (so a "•" typed next to
- * the dots is read as typed); the hidden characters it kept come from `before`. An edit that
- * removes the ":" before a hidden password removes the hidden text with it: shown again, it
- * would read as a host name, in clear.
+ * An edit of the URI field, applied to its real text (#651). The edit is known exactly (the
+ * selection and the event's data), never guessed from the field's text. Its ends move outwards
+ * to code-point boundaries (a dot is one UTF-16 unit: the caret can sit inside a pair). An
+ * edit that removes the ":" before a hidden part removes the hidden part with it: shown again,
+ * it would read as a host name, in clear. Returns the text, the new `maskFrom` and the caret.
  */
-export function unmaskEdit(before: string, edited: string, caret: number): string {
-  const old = maskPendingPassword(before);
-  const max = Math.min(old.length, edited.length);
-  let pre = 0;
-  while (pre < max && old[pre] === edited[pre]) pre++;
-  let suf = 0;
-  while (suf < max && old[old.length - 1 - suf] === edited[edited.length - 1 - suf]) suf++;
-  suf = Math.max(0, Math.min(suf, edited.length - caret));
-  pre = Math.min(pre, old.length - suf, edited.length - suf);
-  let cut = old.length - suf;
-  const span = mongoUriPendingPassword(before);
-  if (span && pre < span.start && cut >= span.start) cut = Math.max(cut, span.end);
-  return before.slice(0, pre) + edited.slice(pre, edited.length - suf) + before.slice(cut);
+export function applyUriEdit(
+  before: string,
+  maskFrom: number | null,
+  edit: UriEdit,
+): { text: string; maskFrom: number | null; caret: number } {
+  const start = codePointBoundary(before, Math.max(0, Math.min(edit.start, before.length)), -1);
+  // A caret inside a pair goes before it; a range takes the whole pairs it cuts.
+  let end = edit.end <= edit.start ? start : codePointBoundary(before, Math.max(start, Math.min(edit.end, before.length)), 1);
+  const span = uriHiddenSpan(before, maskFrom);
+  let from: number | null = null;
+  if (span) {
+    if (start < span.start && end >= span.start) end = Math.max(end, span.end);
+    else if (end < span.start) from = span.start + edit.insert.length - (end - start);
+    else from = span.start;
+  }
+  const text = before.slice(0, start) + edit.insert + before.slice(end);
+  return { text, maskFrom: uriHiddenSpan(text, from)?.start ?? null, caret: start + edit.insert.length };
 }
 
-const WRAPPED =/^\s*(?:(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?(["'`]?)(mongodb(?:\+srv)?:\/\/[^\s"'`]*)\1\s*;?\s*$/i;
+const dots = (text: string) => text.split(URI_MASK).length - 1;
+
+/**
+ * The last check of an edit of the URI field (#651), whatever computed it: the real text gains
+ * no "•" the edit did not insert (a dot read back as text), and what is shown keeps one
+ * character per real one (positions match). False: the edit is refused.
+ */
+export function uriEditIsSafe(before: string, after: string, insert: string, shown: string): boolean {
+  return dots(after) <= dots(before) + dots(insert) && shown.length === after.length;
+}
+
+/** Where an edit of `inputType` at the selection [from, to) of `text` applies; null when it is not one handled here. */
+export function uriEditOf(
+  text: string,
+  from: number,
+  to: number,
+  inputType: string,
+  data: string | null,
+): UriEdit | null {
+  const word = /[\p{L}\p{N}_]/u;
+  const cut = (start: number, end: number): UriEdit => ({ start, end, insert: "" });
+  switch (inputType) {
+    case "insertText":
+    case "insertFromPaste":
+    case "insertFromYank":
+      return data === null ? null : { start: from, end: to, insert: data.replace(/[\r\n]+/g, "") };
+    case "deleteByCut":
+    case "deleteContent":
+      return cut(from, to);
+    case "deleteContentBackward":
+      return from < to ? cut(from, to) : cut(codePointBoundary(text, Math.max(0, from - 1), -1), from);
+    case "deleteContentForward":
+      return from < to ? cut(from, to) : cut(from, codePointBoundary(text, Math.min(text.length, to + 1), 1));
+    case "deleteWordBackward": {
+      if (from < to) return cut(from, to);
+      let i = from;
+      while (i > 0 && !word.test(text[i - 1])) i--;
+      while (i > 0 && word.test(text[i - 1])) i--;
+      return cut(codePointBoundary(text, i, -1), from);
+    }
+    case "deleteWordForward": {
+      if (from < to) return cut(from, to);
+      let i = to;
+      while (i < text.length && !word.test(text[i])) i++;
+      while (i < text.length && word.test(text[i])) i++;
+      return cut(to, codePointBoundary(text, i, 1));
+    }
+    case "deleteSoftLineBackward":
+    case "deleteHardLineBackward":
+      return cut(0, to);
+    case "deleteSoftLineForward":
+    case "deleteHardLineForward":
+      return cut(from, text.length);
+    default:
+      return null;
+  }
+}
+
+const WRAPPED = /^\s*(?:(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?(["'`]?)(mongodb(?:\+srv)?:\/\/[^\s"'`]*)\1\s*;?\s*$/i;
 
 /**
  * The URI of a paste that wraps it in quotes or a `NAME=` line (a `.env` or shell line), or

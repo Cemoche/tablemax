@@ -133,10 +133,12 @@ export function mongoUriPassword(text: string): { start: number; end: number } |
 /**
  * A password still being typed in the URI field (#651): before its "@" it cannot be told from a
  * host:port, so the text after the first ":" of the host part is taken for one as soon as it
- * cannot be a port (not 0 to 5 digits): `alice:s`, `host:2x`; never `host:27017`, `h1:1,h2`,
- * `[::1]:27017` or a host part after an "@" with its port. It runs to the next "/", "?" or "#"
- * (a raw one in a password ends it, as in a host). As [start, end) of the hidden text; null
- * when there is none, or when `mongoUriPassword` already finds the whole password.
+ * cannot be a port: not 0 to 5 digits alone, nor 1 to 5 digits then a "," (the next host of a
+ * list). `alice:s`, `host:2x`, `alice:,pw`; never `host:27017`, `h1:1,h2`, `[::1]:27017`.
+ * Residuals: a password of up to 5 digits, or of digits then a ",", reads as a port (and a host
+ * list) until more is typed. It runs to the end of the text (a raw "/", "?" or "#" may be in a
+ * password, #483; before its "@" nothing after it is a usable host). As [start, end) of the
+ * hidden text; null when there is none, or when `mongoUriPassword` finds the whole password.
  */
 export function mongoUriPendingPassword(text: string): { start: number; end: number } | null {
   if (mongoUriPassword(text)) return null;
@@ -149,9 +151,8 @@ export function mongoUriPendingPassword(text: string): { start: number; end: num
   if (host.startsWith("[")) return null;
   const colon = host.indexOf(":");
   if (colon < 0 || host.slice(0, colon).includes(",")) return null;
-  const tail = host.slice(colon + 1);
-  if (/^\d{0,5}(?:,|$)/.test(tail)) return null;
-  return { start: from + hostFrom + colon + 1, end: from + authority.length };
+  if (/^(?:\d{0,5}$|\d{1,5},)/.test(host.slice(colon + 1))) return null;
+  return { start: from + hostFrom + colon + 1, end: text.length };
 }
 
 export function parseMongoUri(uri: string): {
