@@ -41,7 +41,6 @@
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use serde_json::Value;
 use tauri::ipc::{CallbackFn, Invoke, InvokeBody, InvokeResolver, InvokeResponse};
 use tauri::webview::InvokeRequest;
 use tauri::{Manager, Runtime, Webview};
@@ -88,10 +87,7 @@ fn send_again<R: Runtime>(invoke: Invoke<R>) {
         message, resolver, ..
     } = invoke;
     let webview = message.webview();
-    let args = match message.payload() {
-        InvokeBody::Json(args) => args.clone(),
-        InvokeBody::Raw(_) => Value::Null,
-    };
+    let named = named_by(&webview, message.payload());
     let request = InvokeRequest {
         cmd: message.command().to_string(),
         // The page's own callbacks stay with `resolver`; these are never used.
@@ -105,23 +101,41 @@ fn send_again<R: Runtime>(invoke: Invoke<R>) {
     let pending = Pending {
         resolver: Some(resolver),
         webview: webview.clone(),
-        args,
+        named,
     };
     SECOND_PASS.set(true);
+    // `on_message` returns before the handler only on an invoke key it does not expect or
+    // a command access it refuses. Neither happens here: the key is the app's own, and the
+    // access is resolved for the app's own URL, as the first pass resolved it for the
+    // caller's (an app command is checked only for a remote URL or with an app ACL
+    // manifest, which `build.rs` does not make). If it ever did, the dropped `Pending`
+    // would answer "internal error" and quarantine what the call named: wrong for a call
+    // that did not panic, but never a call left pending.
     webview.on_message(
         request,
         Box::new(move |_, _, response, _, _| pending.answer(response)),
     );
-    // Left set only when `on_message` returned before the handler (a refused call).
+    // Left set only when `on_message` returned before the handler.
     SECOND_PASS.set(false);
+}
+
+/// What a call names that [`SessionManager::quarantine`] would act on: only the ids of
+/// open workspaces and SQL sessions found in its JSON arguments
+/// ([`SessionManager::ids_named`]), never a copy of the arguments (a bulk paste, a large
+/// cell); nothing for a bytes body.
+pub(crate) fn named_by<R: Runtime>(webview: &Webview<R>, body: &InvokeBody) -> Vec<String> {
+    match (body, webview.try_state::<SessionManager>()) {
+        (InvokeBody::Json(args), Some(manager)) => manager.ids_named(args),
+        _ => Vec::new(),
+    }
 }
 
 /// The page's call, until the command answers it. Dropped unanswered: the command panicked.
 struct Pending<R: Runtime> {
     resolver: Option<InvokeResolver<R>>,
     webview: Webview<R>,
-    /// The call's arguments, for [`SessionManager::quarantine`].
-    args: Value,
+    /// What the call named ([`named_by`]), for [`SessionManager::quarantine`].
+    named: Vec<String>,
 }
 
 impl<R: Runtime> Pending<R> {
@@ -143,7 +157,7 @@ impl<R: Runtime> Drop for Pending<R> {
         // Before the answer: a call the page sends next on the same session must already
         // find it lost.
         if let Some(manager) = self.webview.try_state::<SessionManager>() {
-            tauri::async_runtime::spawn(manager.quarantine(&self.args));
+            tauri::async_runtime::spawn(manager.quarantine(&self.named));
         }
         resolver.reject(AppError::internal());
     }
@@ -151,6 +165,8 @@ impl<R: Runtime> Drop for Pending<R> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use serde_json::Value;
+
     use super::*;
 
     #[test]
@@ -209,6 +225,20 @@ pub(crate) mod tests {
         #[tauri::command]
         async fn panic_blocking() -> AppResult<u32> {
             crate::manager::blocking(|| -> AppResult<u32> { panic!("{PAYLOAD}") }).await
+        }
+
+        /// Streams on a channel, then answers or panics (`sql_execute`'s shape).
+        #[tauri::command]
+        async fn stream(on_event: tauri::ipc::Channel<u32>, n: u32) -> AppResult<u32> {
+            for i in 0..n {
+                on_event
+                    .send(i)
+                    .map_err(|_| AppError::new(ErrorKind::Io, "channel"))?;
+            }
+            if n > 2 {
+                panic!("{PAYLOAD}");
+            }
+            Ok(n)
         }
 
         /// Under the name of the command the window guard lets a bytes body reach.
@@ -272,13 +302,21 @@ pub(crate) mod tests {
                     let _ = tx.send(response);
                 }),
             );
-            match rx.recv_timeout(BOUND) {
-                Ok(InvokeResponse::Ok(body)) => Some(Ok(body.deserialize().unwrap())),
-                Ok(InvokeResponse::Err(e)) => Some(Err(e.0)),
+            let answer = match rx.recv_timeout(BOUND) {
+                Ok(InvokeResponse::Ok(body)) => Ok(body.deserialize().unwrap()),
+                Ok(InvokeResponse::Err(e)) => Err(e.0),
                 // Dropped without an answer (the mock's stand-in for a request left
                 // pending), or no answer in time.
-                Err(_) => None,
-            }
+                Err(_) => return None,
+            };
+            // Exactly once: the page's responder is consumed by its one answer, and
+            // nothing else holds the channel.
+            assert_eq!(
+                rx.recv_timeout(BOUND).err(),
+                Some(mpsc::RecvTimeoutError::Disconnected),
+                "{cmd}: a second answer, or the responder kept alive"
+            );
+            Some(answer)
         }
 
         pub(crate) fn json_call(
@@ -339,7 +377,7 @@ pub(crate) mod tests {
         fn answers_pass_through_unchanged() {
             let app = app(
                 None,
-                tauri::generate_handler![ok_sync, ok_async, err_sync, raw_len],
+                tauri::generate_handler![ok_sync, ok_async, err_sync, raw_len, stream],
             );
             let window = window(&app);
             assert_eq!(json_call(&window, "ok_sync", json!({ "n": 1 })), Some(Ok(json!(2))));
@@ -357,6 +395,11 @@ pub(crate) mod tests {
                 json_call(&window, "nope", json!({})),
                 Some(Err(json!("Command nope not found")))
             );
+            // A channel argument works on the second pass; a panic after some events still
+            // answers the call.
+            let channel = |n: u32| json!({ "onEvent": "__CHANNEL__:42", "n": n });
+            assert_eq!(json_call(&window, "stream", channel(2)), Some(Ok(json!(2))));
+            assert_eq!(json_call(&window, "stream", channel(3)), Some(Err(internal())));
             // A bytes body reaches its command whole.
             assert_eq!(
                 call(&window, "diagram_export_save", InvokeBody::Raw(vec![1, 2, 3])),

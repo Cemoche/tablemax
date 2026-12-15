@@ -137,7 +137,7 @@ pub const NOT_THIS_WINDOW: &str = "This workspace is open in another window.";
 /// A call on a SQL session that a panicking command left in quarantine
 /// ([`SessionManager::quarantine`]).
 pub const SESSION_QUARANTINED: &str =
-    "This SQL session was closed after an internal error; a new one is needed.";
+    "This SQL session was closed after an internal error; any open transaction was rolled back.";
 /// `open_workspace_for` whose window was closed, or its page reloaded, while it connected.
 pub const WINDOW_CLOSED: &str = "the window was closed while the connection was opening";
 
@@ -455,7 +455,8 @@ struct SqlSession {
     /// processes a kill through it may target. Short lock, never held across `.await`.
     listed: Mutex<processes::Listed>,
     /// A command on this session panicked ([`SessionManager::quarantine`]): its connection
-    /// is being closed and every later call but a close or a cancel is `ConnectionLost`.
+    /// is being closed and every later call on it but a close, a cancel included (there is
+    /// nothing left to cancel), is `ConnectionLost`.
     lost: AtomicBool,
 }
 
@@ -4239,40 +4240,49 @@ impl SessionManager {
             .map(str::to_string)
     }
 
+    /// The open workspaces and SQL sessions a call names: those whose id is a string of
+    /// `args`, at any depth, as the window guard reads them (`window_guard::any_string`;
+    /// it already refused another window's ids). Kept by `ipc_boundary` for
+    /// [`Self::quarantine`] in case the command panics: bounded by what is open, whatever
+    /// the size of `args`, and read without holding the state lock.
+    pub fn ids_named(&self, args: &serde_json::Value) -> Vec<String> {
+        let open: HashSet<String> = {
+            let st = self.state();
+            st.workspaces.keys().chain(st.sessions.keys()).cloned().collect()
+        };
+        let Some(longest) = open.iter().map(String::len).max() else {
+            return Vec::new();
+        };
+        let mut named = HashSet::new();
+        crate::window_guard::any_string(args, |text| {
+            if text.len() <= longest
+                && let Some(id) = open.get(text)
+            {
+                named.insert(id.clone());
+            }
+            false
+        });
+        named.into_iter().collect()
+    }
+
     /// After a command panicked (`ipc_boundary`): what it was working on may be left
     /// half-changed (a driver connection in the middle of a reply, a statement whose outcome
-    /// is unknown), and nothing of it is trusted again. Every open workspace the call named
-    /// gets its browse connection marked lost (the next read rebuilds it, as after a lost
-    /// connection), and every SQL session it named is marked lost at once (later calls on it
-    /// are `ConnectionLost`, [`SESSION_QUARANTINED`]; the page then opens a new one) and is
-    /// closed by the returned future (cancel, then close, each bounded), which the caller runs
-    /// off the answer path. "Named": any string of the call's arguments, at any depth, as the
-    /// window guard reads them (`window_guard::check` already refused another window's ids).
-    /// Anything else, and ids of nothing open, are left alone.
-    pub fn quarantine(&self, args: &serde_json::Value) -> impl Future<Output = ()> + Send + 'static {
-        let mut named = HashSet::new();
-        let mut pending = vec![args];
-        while let Some(value) = pending.pop() {
-            match value {
-                serde_json::Value::String(text) => {
-                    named.insert(text.as_str());
-                }
-                serde_json::Value::Array(items) => pending.extend(items),
-                serde_json::Value::Object(fields) => {
-                    named.extend(fields.keys().map(String::as_str));
-                    pending.extend(fields.values());
-                }
-                _ => {}
-            }
-        }
+    /// is unknown), and nothing of it is trusted again. Of `named` ([`Self::ids_named`]),
+    /// every workspace still open gets its browse connection marked lost (the next read
+    /// rebuilds it, as after a lost connection), and every SQL session still open is marked
+    /// lost at once (every later call on it but a close, a cancel included, is
+    /// `ConnectionLost`, [`SESSION_QUARANTINED`]; the page then opens a new one) and is
+    /// closed by the returned future (cancel, then close, each bounded), which the caller
+    /// runs off the answer path.
+    pub fn quarantine(&self, named: &[String]) -> impl Future<Output = ()> + Send + 'static {
         let lost: Vec<Arc<SqlSession>> = {
             let mut st = self.state();
-            for id in &named {
-                if let Some(ws) = st.workspaces.get_mut(*id) {
+            for id in named {
+                if let Some(ws) = st.workspaces.get_mut(id) {
                     ws.browse_lost = true;
                 }
             }
-            named.iter().filter_map(|id| st.sessions.get(*id).cloned()).collect()
+            named.iter().filter_map(|id| st.sessions.get(id).cloned()).collect()
         };
         for entry in &lost {
             entry.lost.store(true, SeqCst);

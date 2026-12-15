@@ -67,29 +67,38 @@ pub fn check(manager: &SessionManager, label: &str, args: &Value) -> AppResult<(
         return Ok(());
     };
     let is_foreign = |text: &str| text.len() <= longest && foreign.contains(text);
+    if any_string(args, is_foreign) {
+        return Err(AppError::new(
+            ErrorKind::OpenInOtherWindow,
+            NOT_THIS_WINDOW,
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `f` holds for a string of `args`: a value, an object key or an array item, at
+/// any depth. Stops at the first one. Also how `ipc_boundary` reads what a call names.
+pub(crate) fn any_string(args: &Value, mut f: impl FnMut(&str) -> bool) -> bool {
     // A stack, not recursion: the depth of the arguments is the caller's choice.
     let mut pending = vec![args];
     while let Some(value) = pending.pop() {
         let found = match value {
-            Value::String(text) => is_foreign(text),
+            Value::String(text) => f(text),
             Value::Array(items) => {
                 pending.extend(items);
                 false
             }
             Value::Object(fields) => {
                 pending.extend(fields.values());
-                fields.keys().any(|key| is_foreign(key))
+                fields.keys().any(|key| f(key))
             }
             Value::Null | Value::Bool(_) | Value::Number(_) => false,
         };
         if found {
-            return Err(AppError::new(
-                ErrorKind::OpenInOtherWindow,
-                NOT_THIS_WINDOW,
-            ));
+            return true;
         }
     }
-    Ok(())
+    false
 }
 
 /// The rule for a bytes body: only the commands of `allowed` may be called with one.

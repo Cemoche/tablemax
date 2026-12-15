@@ -184,9 +184,12 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   one whose command panics is rejected with `AppError::internal()` (`Io`, fixed
   `INTERNAL_ERROR`, never the panic's text), and `SessionManager::quarantine` marks what it
   named lost (browse connections rebuilt, SQL sessions closed, later calls on them
-  `ConnectionLost`). A `JoinError` becomes an `AppError` through `From` (same fixed text).
-  Work a command spawns and does not wait for must report its own failure (transfers:
-  `FinalEvent`).
+  `ConnectionLost`). A `JoinError` becomes an `AppError` through `From` (same fixed text;
+  `error::tests::no_join_error_is_formatted_into_an_error` scans the sources), except a grid
+  commit's, which is `COMMIT_INTERRUPTED` (outcome unknown). Work a command spawns and does
+  not wait for must report its own failure (transfers: `FinalEvent`); `plugin:*` commands do
+  not go through it (#723). It relies on `ipc::Invoke` / `webview::InvokeRequest`, which
+  Tauri does not promise to keep: re-check it with any tauri upgrade.
 
 A new command = function in `commands.rs` + entry in `tauri::generate_handler!` in
 `lib.rs` + wrapper in `src/lib/ipc.ts` + types in `src/lib/types.ts` (and

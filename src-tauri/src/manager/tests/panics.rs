@@ -88,6 +88,22 @@ fn a_panic_holding_the_state_lock_is_answered_and_leaves_the_manager_usable() {
         panic!("a new session runs");
     };
     assert!(events.as_u64().unwrap() > 0);
+    // What the boundary keeps of a call in case it panics: only the open ids it names,
+    // never a copy of a multi-megabyte argument.
+    let big = "x".repeat(1 << 20);
+    let args = json!({
+        "changes": [big, big, { "cell": big, "deep": [[{ "workspaceId": workspace }]] }, big],
+        "byId": { (session.clone()): big },
+        "notOpen": [uuid::Uuid::new_v4().to_string(), "main", ""],
+    });
+    let webview: &tauri::Webview<_> = window.as_ref();
+    let mut named = crate::ipc_boundary::named_by(webview, &tauri::ipc::InvokeBody::Json(args));
+    named.sort();
+    let mut expected = vec![workspace.clone(), session.clone()];
+    expected.sort();
+    assert_eq!(named, expected);
+    assert!(crate::ipc_boundary::named_by(webview, &tauri::ipc::InvokeBody::Raw(big.into_bytes())).is_empty());
+
     runtime.block_on(async {
         let schemas = mgr
             .on_browse_any(&workspace, |b| async move { b.base().list_schemas().await })
