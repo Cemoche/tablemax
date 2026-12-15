@@ -25,7 +25,9 @@
 //!   ([`DdlNote::AutoIncrementReset`]) and fires no `DELETE` trigger. Neither statement
 //!   has an option here: `CASCADE` (accepted and ignored by `DROP TABLE`) and a restart
 //!   option are refused.
-//! - **SQLite**: no `TRUNCATE`: `DELETE FROM` (which fires the table's `DELETE` triggers).
+//! - **SQLite**: no `TRUNCATE`: `DELETE FROM`, which fires the table's `DELETE` triggers
+//!   ([`DdlNote::DeleteTriggersFire`]; SQLite's `lang_delete`, "The Truncate Optimization":
+//!   rows are erased without being visited only when the table has no triggers).
 //!   The `AUTOINCREMENT` counter is kept in `sqlite_sequence`, which a `DELETE FROM` leaves
 //!   alone: "Reset AUTOINCREMENT" (`restart_identity`) deletes the table's row there, and
 //!   is offered only when that row exists (`SqliteContext::autoincrement_seq`). `DROP TABLE`
@@ -257,6 +259,8 @@ fn sqlite(
                     "SQLite has no CASCADE: the foreign keys' own ON DELETE actions apply".into(),
                 ));
             }
+            // `DELETE FROM` fires the DELETE triggers, `TRUNCATE` elsewhere does not.
+            notes.push(DdlNote::DeleteTriggersFire);
             let mut statements = vec![format!("DELETE FROM {table}")];
             if restart_identity {
                 if lite.autoincrement_seq.is_none() {
@@ -467,7 +471,8 @@ mod tests {
         assert_eq!(statements(&l, &TRUNCATE), [r#"DELETE FROM "main"."items""#]);
         assert_eq!(statements(&l, &DROP), [r#"DROP TABLE "main"."items""#]);
         let plan = plan_table_action(&l, &TRUNCATE).unwrap();
-        assert!(plan.transactional && !plan.rebuild && plan.notes.is_empty());
+        assert!(plan.transactional && !plan.rebuild);
+        assert_eq!(plan.notes, [DdlNote::DeleteTriggersFire]);
         // An attached database: its own schema, its own sqlite_sequence.
         let l = lite("aux", "items", |l| l.autoincrement_seq = Some(7));
         assert_eq!(
@@ -495,6 +500,18 @@ mod tests {
             let message = refused(&l, &action);
             assert!(message.contains("SQLite has no CASCADE"), "{message}");
         }
+    }
+
+    /// `DELETE FROM` fires DELETE triggers, `TRUNCATE` elsewhere does not: said for every
+    /// SQLite truncate (the context does not read the triggers' events), never for a drop.
+    #[test]
+    fn sqlite_truncate_says_delete_triggers_fire() {
+        let ctx = lite("main", "items", |_| {});
+        assert_eq!(
+            plan_table_action(&ctx, &TRUNCATE).unwrap().notes,
+            [DdlNote::DeleteTriggersFire]
+        );
+        assert!(plan_table_action(&ctx, &DROP).unwrap().notes.is_empty());
     }
 
     #[test]
@@ -674,7 +691,7 @@ mod tests {
         };
         assert_eq!(
             plan_table_action(&ctx, &TRUNCATE).unwrap().notes,
-            std::slice::from_ref(&referenced)
+            [referenced.clone(), DdlNote::DeleteTriggersFire]
         );
         assert_eq!(
             plan_table_action(&ctx, &DROP).unwrap().notes,

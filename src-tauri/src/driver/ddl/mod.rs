@@ -196,10 +196,12 @@ pub enum DdlNote {
         sequence: String,
         type_name: String,
     },
-    /// Table actions (`table_action`), PostgreSQL: the user chose `CASCADE`. A truncate
-    /// also empties every table that references this one (and the tables that reference
-    /// those, recursively); a drop also drops the views that use it and the foreign keys of
-    /// other tables that reference it.
+    /// Table actions (`table_action`), PostgreSQL: the user chose `CASCADE`. A drop also
+    /// drops every object that depends on the table, recursively: views, foreign keys of
+    /// other tables, inheritance children (the whole child table, not only its link to the
+    /// parent), columns of other tables typed with its row type, and so on. A truncate
+    /// also empties every table that references this one, transitively. The preview names
+    /// none of them (naming them is issue #729).
     Cascade,
     /// Table actions, MySQL / MariaDB: `TRUNCATE TABLE` puts the `AUTO_INCREMENT` counter
     /// back to its start value (there is no option to keep it).
@@ -216,6 +218,15 @@ pub enum DdlNote {
     /// Table actions, SQLite drop: these views name the table and fail once it is gone
     /// (SQLite drops the table anyway).
     ViewsBroken { names: Vec<String> },
+    /// Table actions, SQLite truncate: the statement is `DELETE FROM`, which (unlike
+    /// `TRUNCATE` elsewhere) fires the table's `DELETE` triggers, and applies the `ON DELETE`
+    /// actions of the foreign keys that reference it when foreign keys are enforced. SQLite
+    /// erases the table without visiting rows (the "truncate optimization") only when the
+    /// table has no triggers (`lang_delete`, section 4; `foreignkeys`, section 4.3); with
+    /// triggers every row is deleted one by one and they run. The context does not say
+    /// whether the table has a `DELETE` trigger, so the note is emitted for every SQLite
+    /// truncate.
+    DeleteTriggersFire,
 }
 
 /// The SQL of a commit, as the interface shows it before running it, and as it sends it
@@ -789,6 +800,12 @@ pub fn plan(ctx: &DdlContext, ops: &[AlterOp]) -> AppResult<DdlPlan> {
 pub const STRUCTURE_CHANGED: &str =
     "the table changed since this commit was reviewed: review the changes again";
 
+/// MySQL / MariaDB: a `KILL QUERY` (the app's Cancel) interrupted a `TRUNCATE`. The rows may
+/// already be gone and reading the table back cannot tell; the connection itself is still
+/// good (`KILL QUERY` ends the statement, not the link).
+pub const TRUNCATE_INTERRUPTED: &str = "the statement was interrupted: the table may or may not \
+     have been emptied, reload it to check";
+
 /// The refusal of a connection (or engine) that cannot edit structure yet.
 pub fn not_available() -> AppError {
     AppError::new(
@@ -960,6 +977,7 @@ mod tests {
             DdlNote::ViewsBroken {
                 names: vec!["v".into()],
             },
+            DdlNote::DeleteTriggersFire,
         ];
         let plan = DdlPlan {
             statements: vec!["ALTER TABLE \"t\" DROP COLUMN \"f\"".into()],
@@ -985,7 +1003,8 @@ mod tests {
                 {"kind": "autoIncrementReset"},
                 {"kind": "deleteTriggersSkipped"},
                 {"kind": "referencedBy", "tables": ["child"]},
-                {"kind": "viewsBroken", "names": ["v"]}
+                {"kind": "viewsBroken", "names": ["v"]},
+                {"kind": "deleteTriggersFire"}
             ]
         });
         assert_eq!(serde_json::to_value(plan.preview()).unwrap(), preview_wire);

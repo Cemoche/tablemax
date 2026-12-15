@@ -902,7 +902,8 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
       {"kind":"autoIncrementReset"},
       {"kind":"deleteTriggersSkipped"},
       {"kind":"referencedBy","tables":["child"]},
-      {"kind":"viewsBroken","names":["v"]}
+      {"kind":"viewsBroken","names":["v"]},
+      {"kind":"deleteTriggersFire"}
     ]
   }`);
   expect(preview.statements).toEqual([`ALTER TABLE "t" DROP COLUMN "f"`]);
@@ -931,6 +932,7 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
     "deleteTriggersSkipped",
     "referencedBy",
     "viewsBroken",
+    "deleteTriggersFire",
   ]);
   const referenced = notes[11];
   if (referenced.kind === "referencedBy") expect(referenced.tables).toEqual(["child"]);

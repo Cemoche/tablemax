@@ -1824,7 +1824,7 @@ async fn failed(
         // reading the structure back cannot tell. Unknown, never "nothing changed". (A
         // `DROP` reads back as a table that cannot be read: unknown below too.)
         ErrorKind::Cancelled if matches!(expect.action, Some(TableAction::Truncate { .. })) => {
-            Err(AppError::new(ErrorKind::Connection, CANCEL_UNREAD))
+            Err(AppError::new(ErrorKind::Connection, ddl::TRUNCATE_INTERRUPTED))
         }
         // A `KILL QUERY` rolls an `ALTER` back; read the table to be sure.
         ErrorKind::Cancelled if done == 0 => match unchanged(conn, reader, expect, state).await {

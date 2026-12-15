@@ -4323,12 +4323,20 @@ struct ForgetStructure<'a> {
     workspace_id: &'a str,
     /// The table, and the name a `RenameTable` gives it.
     objects: Vec<ObjectRef>,
+    /// A `CASCADE` reached tables nobody named: every cached table of the workspace goes.
+    all: bool,
 }
 
 impl Drop for ForgetStructure<'_> {
     fn drop(&mut self) {
         for obj in &self.objects {
             self.mgr.invalidate_table_info(self.workspace_id, obj);
+        }
+        if self.all
+            && let Some(ws) = self.mgr.state().workspaces.get_mut(self.workspace_id)
+        {
+            ws.table_info.clear();
+            ws.table_info_gen += 1;
         }
         self.mgr.catalogs.invalidate(self.workspace_id);
         // Closed meanwhile: `close_workspace` forgot its catalogs before this commit ended,
@@ -4388,6 +4396,8 @@ struct DdlRun<'a> {
     approved: Option<&'a StructurePreview>,
     /// The tables whose cached metadata goes after the attempt.
     forget: Vec<ObjectRef>,
+    /// Forget every cached table of the workspace (a `CASCADE` table action).
+    forget_all: bool,
     /// The message of an outcome left open by a failed connection.
     unknown: &'static str,
 }
@@ -4396,9 +4406,11 @@ struct DdlRun<'a> {
 /// a drop always runs the SQL that was shown, whatever the safe mode.
 pub const TABLE_ACTION_APPROVAL_MISSING: &str =
     "a table action must carry the statements that were approved";
-/// `table_action_apply` interrupted (the connection failed, or a cancel whose effect cannot
-/// be confirmed) while its statement ran: the table is neither known unchanged nor known
-/// truncated or dropped.
+/// `table_action_apply` whose statement a cancel interrupted while the link stayed good
+/// (MySQL / MariaDB `TRUNCATE`): the table may or may not have been emptied.
+pub const TABLE_ACTION_INTERRUPTED: &str = ddl::TRUNCATE_INTERRUPTED;
+/// `table_action_apply` interrupted by a failed connection while its statement ran: the
+/// table is neither known unchanged nor known truncated or dropped.
 pub const TABLE_ACTION_OUTCOME_UNKNOWN: &str = "the connection failed while the table was \
      being truncated or dropped: it may or may not have changed, reload it to check";
 
@@ -4497,6 +4509,7 @@ impl SessionManager {
             confirmed,
             approved,
             forget,
+            forget_all: false,
             unknown: STRUCTURE_OUTCOME_UNKNOWN,
         };
         self.run_ddl(workspace_id, obj, run).await
@@ -4554,6 +4567,11 @@ impl SessionManager {
             confirmed,
             approved,
             forget: vec![obj.clone()],
+            forget_all: matches!(
+                action,
+                ddl::TableAction::Truncate { cascade: true, .. }
+                    | ddl::TableAction::Drop { cascade: true }
+            ),
             unknown: TABLE_ACTION_OUTCOME_UNKNOWN,
         };
         self.run_ddl(workspace_id, obj, run).await
@@ -4573,6 +4591,7 @@ impl SessionManager {
             confirmed,
             approved,
             forget,
+            forget_all,
             unknown,
         } = run;
         if !confirmed {
@@ -4600,6 +4619,7 @@ impl SessionManager {
             mgr: self,
             workspace_id,
             objects: forget,
+            all: forget_all,
         };
         let browse = self.browse(workspace_id).await?;
         // Before the read: a `ddl_context` stuck behind a lock would otherwise hold the
@@ -4628,6 +4648,11 @@ impl SessionManager {
         }
         match browse.apply_ddl(&ctx, &plan).await {
             Ok(outcome) => Ok(outcome),
+            // A cancel interrupted the statement (MySQL / MariaDB `KILL QUERY`): the outcome
+            // is unknown, but the link is good, so the browse connection is not lost.
+            Err(e) if e.kind == ErrorKind::Connection && e.message == TABLE_ACTION_INTERRUPTED => {
+                Err(e)
+            }
             Err(e)
                 if matches!(
                     e.kind,
@@ -5376,6 +5401,8 @@ mod tests {
             Lost,
             /// The connection fails at COMMIT.
             Interrupted,
+            /// A `KILL QUERY` interrupted a MySQL `TRUNCATE`: the link is still good.
+            StatementInterrupted,
             /// Waits for its canceller, then `Cancelled`.
             UntilCancelled,
             Panics,
@@ -5500,6 +5527,10 @@ mod tests {
                     Apply::Interrupted => Err(AppError::new(
                         ErrorKind::Connection,
                         "COMMIT failed: broken pipe (admin_user@db.internal.example)",
+                    )),
+                    Apply::StatementInterrupted => Err(AppError::new(
+                        ErrorKind::Connection,
+                        ddl::TRUNCATE_INTERRUPTED,
                     )),
                     Apply::UntilCancelled => {
                         self.waiting.store(true, SeqCst);
@@ -6319,6 +6350,33 @@ mod tests {
             assert!(slot_free(&fx));
         }
 
+        /// A CASCADE reaches tables the preview does not name (their foreign keys, child
+        /// tables go too): the whole metadata cache of the workspace is forgotten; without
+        /// CASCADE only the table's own entry.
+        #[tokio::test]
+        async fn cascade_table_action_forgets_every_cached_table() {
+            let drop_cascade = ddl::TableAction::Drop { cascade: true };
+            for action in [TRUNCATE_CASCADE, drop_cascade] {
+                let fx = fixture();
+                let _s = ddl_workspace(&fx);
+                seed_caches(&fx, &["items", "orders"]);
+                let seen = action_seen(&fx, &action).await;
+                let o = act(&fx, &action, true, Some(&seen)).await.unwrap();
+                assert!(o.applied, "{o:?}");
+                assert!(!cached(&fx, "items") && !cached(&fx, "orders"), "{action:?}");
+                assert!(!catalog_cached(&fx));
+            }
+            for action in [DROP, ddl::TableAction::Truncate { cascade: false, restart_identity: false }] {
+                let fx = fixture();
+                let _s = ddl_workspace(&fx);
+                seed_caches(&fx, &["items", "orders"]);
+                let seen = action_seen(&fx, &action).await;
+                let o = act(&fx, &action, true, Some(&seen)).await.unwrap();
+                assert!(o.applied, "{o:?}");
+                assert!(!cached(&fx, "items") && cached(&fx, "orders"), "{action:?}");
+            }
+        }
+
         /// The dialog always shows the SQL: a table action without the preview it showed is
         /// refused whatever the safe mode, and one whose plan is no longer that preview
         /// (here: a note dropped, so the same SQL said less) runs nothing.
@@ -6405,6 +6463,29 @@ mod tests {
                 let o = act(&fx, &DROP, false, Some(&seen)).await.unwrap();
                 assert!(!o.applied && o.failed_index == Some(0) && o.error.is_some());
             }
+        }
+
+        /// A cancel that interrupted a MySQL `TRUNCATE` is an unknown outcome in its own
+        /// words (not "the connection failed"), and the browse connection stays usable.
+        #[tokio::test]
+        async fn interrupted_truncate_is_unknown_but_the_connection_is_not_lost() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            let plain = ddl::TableAction::Truncate {
+                cascade: false,
+                restart_identity: false,
+            };
+            let seen = action_seen(&fx, &plain).await;
+            s.set(Apply::StatementInterrupted);
+            let e = act(&fx, &plain, true, Some(&seen)).await.unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Connection, TABLE_ACTION_INTERRUPTED)
+            );
+            assert!(e.message.contains("may or may not"), "{}", e.message);
+            assert!(!e.message.contains("connection failed"), "{}", e.message);
+            assert!(!fx.mgr.state().workspaces[WS].browse_lost);
+            assert!(slot_free(&fx));
         }
 
         #[tokio::test]
