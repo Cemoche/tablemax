@@ -1876,7 +1876,8 @@ async fn session_timeout_worded_in_another_language_is_a_timeout() {
             relay.hold.translated.store(true, SeqCst);
             let db = open_on(&relay.params(&params), params.clone(), unique_schema()).await;
             run(&db.s, "CREATE TABLE t (id integer PRIMARY KEY)").await;
-            run(&db.s, "SET statement_timeout = '300ms'").await;
+            // Long enough for the read's statements on a loaded machine: they run under it.
+            run(&db.s, "SET statement_timeout = '3s'").await;
 
             // Answered once the session's limit has passed, as the server would.
             relay.refuse(1);
@@ -1884,7 +1885,7 @@ async fn session_timeout_worded_in_another_language_is_a_timeout() {
             let (s, schema) = (db.s.clone(), db.schema.clone());
             let read = tokio::spawn(async move { s.schema_graph(Some(&schema)).await });
             relay.hold.seen.notified().await;
-            tokio::time::sleep(Duration::from_millis(400)).await;
+            tokio::time::sleep(Duration::from_millis(3200)).await;
             relay.hold.release.notify_one();
             let err = read.await.unwrap().unwrap_err();
             assert_eq!(err.kind, ErrorKind::Query, "{}", err.message);
