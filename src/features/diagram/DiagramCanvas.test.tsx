@@ -1,9 +1,19 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
-import { createRef } from "react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { createRef, Profiler } from "react";
+import { defaultShortcuts, isValidShortcut, KEYMAP_ACTIONS } from "../../lib/keymapRegistry";
 import { afterEach, beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import { strings } from "../../lib/strings";
 import type { SchemaGraph } from "../../lib/types";
-import { DiagramCanvas, type DiagramCanvasHandle, type DiagramCanvasProps } from "./DiagramCanvas";
+import {
+  DiagramCanvas,
+  type DiagramCanvasHandle,
+  type DiagramCanvasProps,
+  describeTable,
+  KEY_MOVE,
+  MOVED_MS,
+  ZOOM_STEP,
+} from "./DiagramCanvas";
 import { buildDiagramTheme, type DiagramTheme } from "./diagramTheme";
 import { type CanvasTestEnv, installCanvasEnv } from "./canvasTestEnv";
 import { drawScene, IDLE_STATE } from "./draw";
@@ -24,7 +34,8 @@ vi.mock("./scene", async (importOriginal) => {
   return { ...m, buildScene: vi.fn(m.buildScene), moveNode: vi.fn(m.moveNode), visibleNodes: vi.fn(m.visibleNodes) };
 });
 
-const C = strings.diagram.canvas;
+const K = strings.diagram.keyboard;
+const AREA = K.area("public", 3, 2);
 const FONTS = { name: "600 13px ui", row: "12px ui" };
 
 /** A theme whose colours are names, to tell them apart in the recording. */
@@ -98,7 +109,7 @@ function setup(over: Partial<DiagramCanvasProps> = {}) {
     scene: smallScene(),
     theme: THEME,
     state: IDLE_STATE,
-    label: strings.diagram.scene.canvasLabel(3, 2),
+    label: AREA,
     initialViewport: AT_ORIGIN,
     onSelect: vi.fn(),
     onOpen: vi.fn(),
@@ -109,7 +120,7 @@ function setup(over: Partial<DiagramCanvasProps> = {}) {
   };
   const ref = createRef<DiagramCanvasHandle>();
   const view = render(<DiagramCanvas ref={ref} {...props} />);
-  const host = screen.getByRole("group", { name: C.area });
+  const host = screen.getByRole("listbox", { name: AREA });
   const canvas = host.querySelector("canvas") as HTMLCanvasElement;
   const ctx = env.context(canvas);
   const rerender = (next: Partial<DiagramCanvasProps>) => view.rerender(<DiagramCanvas ref={ref} {...props} {...next} />);
@@ -159,16 +170,6 @@ test("fits_the_diagram_on_first_show", () => {
   frame();
   expect(drawnViewport()).toEqual(kept);
   expect(again.props.onViewport).not.toHaveBeenCalled();
-});
-
-test("the_canvas_is_described_with_its_label_as_text", () => {
-  const { canvas, rerender } = setup();
-  expect(canvas).toHaveAttribute("role", "img");
-  expect(canvas).toHaveAttribute("aria-label", "Diagram: 3 tables, 2 relationships");
-  expect(canvas.textContent).toBe("Diagram: 3 tables, 2 relationships");
-  rerender({ label: strings.diagram.scene.canvasLabel(1, 0) });
-  expect(canvas).toHaveAccessibleName("Diagram: 1 table, 0 relationships");
-  expect(canvas.children).toHaveLength(0);
 });
 
 test("wheel_scrolls_and_ctrl_wheel_zooms_around_the_pointer", () => {
@@ -423,23 +424,6 @@ test("double_click_opens", () => {
   expect(props.onOpen).toHaveBeenCalledTimes(1);
 });
 
-test("enter_opens_the_selected_table", () => {
-  const { props, host, rerender } = setup();
-  host.focus();
-  fireEvent.keyDown(host, { key: "Enter" });
-  expect(props.onOpen).not.toHaveBeenCalled();
-  rerender({ state: { ...IDLE_STATE, selected: "orders" } });
-  expect(fireEvent.keyDown(host, { key: "Enter" })).toBe(false);
-  expect(props.onOpen).toHaveBeenCalledWith("orders");
-  // With a modifier the key is the app's.
-  fireEvent.keyDown(host, { key: "Enter", ctrlKey: true });
-  expect(props.onOpen).toHaveBeenCalledTimes(1);
-  // A selection that is not in the scene opens nothing.
-  rerender({ state: { ...IDLE_STATE, selected: "gone" } });
-  fireEvent.keyDown(host, { key: "Enter" });
-  expect(props.onOpen).toHaveBeenCalledTimes(1);
-});
-
 test("redraws_only_when_dirty", () => {
   const { host, rerender, props } = setup();
   expect(env.flush()).toBe(1);
@@ -592,4 +576,602 @@ test("a_large_schema_pans_and_drags_without_rebuilding_the_scene", () => {
   for (let i = 0; i < 100; i++) fireEvent.pointerMove(host, pointer(10 + i * 7, 15 + (i % 30) * 9, { buttons: 0 }));
   expect(vi.mocked(visibleNodes).mock.calls.length).toBeLessThanOrEqual(1);
   expect(buildScene).not.toHaveBeenCalled();
+});
+
+// ---- Task 11: the centring of a found table ----
+
+/** `prefers-reduced-motion: reduce` as the window says it. */
+function reducedMotion(reduce: boolean) {
+  const saved = window.matchMedia;
+  window.matchMedia = ((query: string) =>
+    ({
+      matches: reduce && query.includes("prefers-reduced-motion"),
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+    }) as unknown as MediaQueryList) as typeof window.matchMedia;
+  onTestFinished(() => {
+    window.matchMedia = saved;
+  });
+}
+
+test("center_animation_respects_reduced_motion", () => {
+  let now = 1000;
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+  onTestFinished(() => clock.mockRestore());
+  const middleOf = (v: Viewport, id: string, scene: Scene) => {
+    const r = scene.byId.get(id)!.rect;
+    return toScreen(v, { x: r.x + r.w / 2, y: r.y + r.h / 2 });
+  };
+
+  // Motion allowed: about 200 ms of frames, the view reported once, at the end.
+  reducedMotion(false);
+  const { ref, props } = setup();
+  frame();
+  const before = vi.mocked(props.onViewport).mock.calls.length;
+  act(() => ref.current!.centerOn("users", { animate: true }));
+  expect(props.onViewport).toHaveBeenCalledTimes(before);
+  frame();
+  now += 100;
+  frame();
+  // Half way: drawn between the two, nothing reported yet.
+  const half = middleOf(drawnViewport(), "users", props.scene);
+  expect(half.x).not.toBeCloseTo(400, 0);
+  expect(props.onViewport).toHaveBeenCalledTimes(before);
+  now += 150;
+  frame();
+  frame();
+  expect(props.onViewport).toHaveBeenCalledTimes(before + 1);
+  const end = middleOf(vi.mocked(props.onViewport).mock.lastCall![0], "users", props.scene);
+  expect(end.x).toBeCloseTo(400, 6);
+  expect(end.y).toBeCloseTo(300, 6);
+  // A press stops an animation where it is.
+  act(() => ref.current!.centerOn("lines", { animate: true }));
+  frame();
+  fireEvent.pointerDown(screen.getByRole("listbox", { name: AREA }), pointer(5, 5, { button: 1 }));
+  now += 500;
+  const after = vi.mocked(props.onViewport).mock.calls.length;
+  frame();
+  frame();
+  expect(props.onViewport).toHaveBeenCalledTimes(after);
+});
+
+test("center_jumps_under_reduced_motion", () => {
+  reducedMotion(true);
+  const { ref, props } = setup();
+  frame();
+  act(() => ref.current!.centerOn("users", { animate: true }));
+  // At once, without a frame.
+  const v = vi.mocked(props.onViewport).mock.lastCall![0];
+  const r = props.scene.byId.get("users")!.rect;
+  expect(toScreen(v, { x: r.x + r.w / 2, y: r.y + r.h / 2 }).x).toBeCloseTo(400, 6);
+});
+
+// ---- Task 12: keyboard and screen readers ----
+
+/** The table the area says has the keyboard focus (its active option), or null. */
+function activeOption(host: HTMLElement): HTMLElement | null {
+  const id = host.getAttribute("aria-activedescendant");
+  return id ? document.getElementById(id) : null;
+}
+const status = () => document.querySelector("[data-keyboard-status]") as HTMLElement;
+const press = (host: HTMLElement, key: string, more: Record<string, unknown> = {}) => fireEvent.keyDown(host, { key, ...more });
+/** The draw state of the last frame. */
+const drawnState = () => vi.mocked(drawScene).mock.lastCall?.[5];
+
+test("canvas_is_hidden_from_assistive_tech", () => {
+  const { canvas } = setup();
+  frame();
+  expect(canvas).toHaveAttribute("aria-hidden", "true");
+  expect(canvas).not.toHaveAttribute("role");
+  expect(canvas).not.toHaveAttribute("aria-label");
+  expect(canvas.textContent).toBe("");
+  expect(screen.queryByRole("img")).toBeNull();
+});
+
+test("region_names_the_schema_and_counts", () => {
+  const { host } = setup();
+  // One tab stop, a list box named after the schema, said as a "diagram", its keys described.
+  expect(screen.getByRole("listbox", { name: "Diagram of schema public: 3 tables, 2 relationships" })).toBe(host);
+  expect(host).toHaveAttribute("tabindex", "0");
+  expect(host).toHaveAttribute("aria-roledescription", "diagram");
+  expect(host).toHaveAccessibleDescription(K.help);
+  // Nothing focused yet: no option, no active descendant, the live region mounted and empty.
+  expect(host).not.toHaveAttribute("aria-activedescendant");
+  expect(within(host).queryAllByRole("option")).toHaveLength(0);
+  expect(status()).toHaveTextContent("");
+  expect(status()).toHaveAttribute("aria-live", "polite");
+  // The shared focus ring on the area (and on its overlay above the canvas).
+  expect(host.className).toContain("outline-none focus-visible:focus-ring-inset");
+  expect(K.area("s", 1, 1)).toBe("Diagram of schema s: 1 table, 1 relationship");
+});
+
+test("tab_enters_on_the_selected_or_first_table", () => {
+  const first = setup();
+  act(() => first.host.focus());
+  // No selection: the first table by name.
+  const option = screen.getByRole("option");
+  expect(activeOption(first.host)).toBe(option);
+  expect(option).toHaveAccessibleName(K.table("lines", 2, "orders", ""));
+  expect(option).toHaveAttribute("aria-selected", "false");
+  expect(option).toHaveAttribute("aria-setsize", "3");
+  expect(option).toHaveAttribute("aria-posinset", "1");
+  first.view.unmount();
+  // The selected table.
+  const second = setup({ state: { ...IDLE_STATE, selected: "users" } });
+  act(() => second.host.focus());
+  expect(activeOption(second.host)).toHaveAccessibleName(K.table("users", 2, "", "orders"));
+  expect(activeOption(second.host)).toHaveAttribute("aria-selected", "true");
+  expect(activeOption(second.host)).toHaveAttribute("aria-posinset", "3");
+  // Leaving and coming back: on the table it left (roving memory), not on the selection.
+  press(second.host, "ArrowLeft");
+  act(() => second.host.blur());
+  act(() => second.host.focus());
+  expect(activeOption(second.host)?.textContent).toMatch(/^orders,/);
+});
+
+test("arrows_move_focus_and_announce", () => {
+  const { props, host } = setup();
+  act(() => host.focus());
+  // lines (0,300) → up: orders (0,0) → right: users (400,0).
+  expect(press(host, "ArrowUp")).toBe(false);
+  expect(activeOption(host)).toHaveAccessibleName(K.table("orders", 2, "users", "lines"));
+  press(host, "ArrowRight");
+  expect(activeOption(host)).toHaveAccessibleName(K.table("users", 2, "", "orders"));
+  // One option in the DOM at a time, a new element per table.
+  expect(within(host).getAllByRole("option")).toHaveLength(1);
+  // Nothing that way: the focus stays, and that is said.
+  expect(press(host, "ArrowRight")).toBe(false);
+  expect(activeOption(host)?.textContent).toMatch(/^users,/);
+  expect(status()).toHaveTextContent(K.noTable("right"));
+  press(host, "ArrowUp");
+  expect(status()).toHaveTextContent(K.noTable("up"));
+  // Moving the focus is not a selection.
+  expect(props.onSelect).not.toHaveBeenCalled();
+});
+
+test("relations_are_named_three_at_most", () => {
+  // hub referenced by six tables; it references two (one of them itself).
+  const names = ["hub", "a", "b", "c", "d", "e", "f", "z"];
+  const model = buildModel(
+    graphOf(names, [["a", "hub"], ["b", "hub"], ["c", "hub"], ["d", "hub"], ["e", "hub"], ["f", "hub"], ["hub", "z"], ["hub", "hub"]]),
+    { keysOnly: false },
+  );
+  expect(describeTable(model, "hub")).toBe(K.table("hub", 2, "hub and z", "a, b, c and 4 more"));
+  expect(describeTable(model, "hub")).toBe("hub, 2 columns, references hub and z, referenced by a, b, c and 4 more");
+  expect(describeTable(model, "gone")).toBe("");
+});
+
+test("other_schema_and_missing_tables_are_said_as_such", () => {
+  const g = graphOf(["orders"], []);
+  g.links.push(
+    { name: "x", table: "orders", columns: ["ref"], refSchema: "billing", refTable: "accounts", refColumns: ["id"], onUpdate: "NO ACTION", onDelete: "NO ACTION" },
+    { name: "y", table: "orders", columns: ["ref"], refSchema: null, refTable: "ghost", refColumns: ["id"], onUpdate: "NO ACTION", onDelete: "NO ACTION" },
+  );
+  const model = buildModel(g, { keysOnly: false });
+  const ext = model.nodes.find((n) => n.kind === "external")!;
+  const missing = model.nodes.find((n) => n.kind === "missing")!;
+  expect(describeTable(model, ext.id)).toMatch(/^billing\.accounts, other schema, /);
+  expect(describeTable(model, missing.id)).toBe(K.notFound("ghost"));
+  expect(describeTable(model, "orders")).toContain("references billing.accounts and ghost");
+});
+
+test("home_end", () => {
+  const { host } = setup();
+  act(() => host.focus());
+  expect(press(host, "End")).toBe(false);
+  expect(activeOption(host)?.textContent).toMatch(/^users,/);
+  press(host, "Home");
+  expect(activeOption(host)?.textContent).toMatch(/^lines,/);
+});
+
+test("enter_opens_the_data_tab", () => {
+  const { props, host, rerender } = setup();
+  act(() => host.focus());
+  press(host, "ArrowUp");
+  expect(press(host, "Enter")).toBe(false);
+  expect(props.onOpen).toHaveBeenCalledWith("orders");
+  // With a modifier the key is the app's.
+  expect(press(host, "Enter", { ctrlKey: true })).toBe(true);
+  expect(props.onOpen).toHaveBeenCalledTimes(1);
+  // A scene without the focused table: the selection, if the scene has it; else nothing.
+  rerender({ state: { ...IDLE_STATE, selected: "gone" } });
+  const smaller = buildScene(
+    buildModel(graphOf(["users"], []), { keysOnly: false }),
+    sizesOf(buildModel(graphOf(["users"], []), { keysOnly: false }), FONTS, () => 10),
+    Object.assign(Object.create(null) as Record<string, Point>, { users: { x: 0, y: 0 } }),
+  );
+  rerender({ scene: smaller, state: { ...IDLE_STATE, selected: "gone" } });
+  expect(host).not.toHaveAttribute("aria-activedescendant");
+  press(host, "Enter");
+  expect(props.onOpen).toHaveBeenCalledTimes(1);
+});
+
+test("space_selects", () => {
+  const { props, host } = setup();
+  act(() => host.focus());
+  press(host, "ArrowUp");
+  // Pressed and released without a pointer press: the focused table is selected.
+  expect(press(host, " ")).toBe(false);
+  fireEvent.keyUp(host, { key: " " });
+  expect(props.onSelect).toHaveBeenCalledWith("orders");
+  expect(status()).toHaveTextContent(K.selected("orders"));
+  // Held for a pan with the pointer: no selection.
+  vi.mocked(props.onSelect).mockClear();
+  press(host, " ");
+  fireEvent.pointerDown(host, pointer(700, 500));
+  fireEvent.pointerUp(host, pointer(700, 500, { buttons: 0 }));
+  fireEvent.keyUp(host, { key: " " });
+  expect(props.onSelect).not.toHaveBeenCalled();
+});
+
+test("shift_arrows_move_and_save", () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const { props, host } = setup();
+  frame();
+  act(() => host.focus());
+  // lines is at (0, 300).
+  expect(press(host, "ArrowRight", { shiftKey: true })).toBe(false);
+  expect(props.onMove).toHaveBeenCalledWith("lines", { x: KEY_MOVE, y: 300 });
+  // Drawn there at once; saved once the keys rest.
+  frame();
+  expect(drawnScene().byId.get("lines")!.rect.x).toBe(KEY_MOVE);
+  expect(props.onMoveEnd).not.toHaveBeenCalled();
+  // Held: one save and one "moved" once the keys rest, not one per repeat.
+  press(host, "ArrowRight", { shiftKey: true, repeat: true });
+  press(host, "ArrowDown", { shiftKey: true, repeat: true });
+  expect(status()).toHaveTextContent("");
+  expect(props.onMoveEnd).not.toHaveBeenCalled();
+  act(() => void vi.advanceTimersByTime(MOVED_MS));
+  expect(props.onMoveEnd).toHaveBeenCalledTimes(1);
+  expect(props.onMoveEnd).toHaveBeenCalledWith("lines");
+  expect(vi.mocked(props.onMove).mock.invocationCallOrder[2]).toBeLessThan(vi.mocked(props.onMoveEnd).mock.invocationCallOrder[0]);
+  expect(status()).toHaveTextContent(K.moved("lines"));
+  // The focus stays on the table moved.
+  expect(activeOption(host)?.textContent).toMatch(/^lines,/);
+});
+
+test("plus_minus_zero_zoom_and_fit", () => {
+  const { props, host } = setup();
+  frame();
+  act(() => host.focus());
+  expect(press(host, "+")).toBe(false);
+  frame();
+  expect(drawnViewport().zoom).toBeCloseTo(ZOOM_STEP, 6);
+  press(host, "-");
+  frame();
+  expect(drawnViewport().zoom).toBeCloseTo(1, 6);
+  press(host, "=");
+  frame();
+  expect(drawnViewport().zoom).toBeCloseTo(ZOOM_STEP, 6);
+  press(host, "0");
+  frame();
+  expect(drawnViewport()).toEqual(fit(props.scene.bounds, { w: 800, h: 600 }));
+  expect(props.onViewport).toHaveBeenLastCalledWith(drawnViewport());
+  // Zooming and panning say nothing (the tab says the zoom level once it settles).
+  fireEvent.wheel(host, { deltaY: 40 });
+  expect(status()).toHaveTextContent("");
+});
+
+test("escape_clears_the_selection", () => {
+  const { props, host, rerender } = setup();
+  act(() => host.focus());
+  // Nothing to clear: the key is the app's (not prevented, not stopped).
+  expect(press(host, "Escape")).toBe(true);
+  expect(props.onSelect).not.toHaveBeenCalled();
+  rerender({ state: { ...IDLE_STATE, selected: "users" } });
+  const outer = vi.fn();
+  document.addEventListener("keydown", outer);
+  onTestFinished(() => document.removeEventListener("keydown", outer));
+  expect(press(host, "Escape")).toBe(false);
+  expect(props.onSelect).toHaveBeenCalledWith(null);
+  expect(outer).not.toHaveBeenCalled();
+  expect(status()).toHaveTextContent(K.selectionCleared);
+});
+
+test("typing_starts_a_search", () => {
+  const onFind = vi.fn();
+  const { host } = setup({ onFind });
+  act(() => host.focus());
+  expect(press(host, "o")).toBe(false);
+  expect(onFind).toHaveBeenCalledWith("o");
+  press(host, "U", { shiftKey: true });
+  press(host, "7");
+  press(host, "é");
+  expect(onFind.mock.calls.map((c) => c[0])).toEqual(["o", "U", "7", "é"]);
+  // Every printable character that is not one of the area's own keys is a search: `_` and `$`
+  // too. 0 fits (and says so in the help), + = - zoom, Space selects; named keys are not typed.
+  press(host, "_");
+  press(host, "$");
+  press(host, "/");
+  expect(onFind.mock.calls.map((c) => c[0])).toEqual(["o", "U", "7", "é", "_", "$", "/"]);
+  for (const key of ["0", "+", "=", "-", " ", "Tab", "F2", "Delete", "Shift", "Dead"]) press(host, key);
+  expect(onFind).toHaveBeenCalledTimes(7);
+  expect(K.help).toMatch(/0 fits the diagram/);
+});
+
+test("focused_table_is_kept_in_view", () => {
+  reducedMotion(true);
+  // The view shows world y 200 to 800: lines (y 300) in it, orders (y 0) not.
+  const { props, host } = setup({ initialViewport: { x: 0, y: 200, zoom: 1 } });
+  frame();
+  act(() => host.focus());
+  // lines is in view: entering moves nothing.
+  expect(props.onViewport).not.toHaveBeenCalled();
+  press(host, "ArrowUp");
+  const v = vi.mocked(props.onViewport).mock.lastCall![0];
+  const r = props.scene.byId.get("orders")!.rect;
+  expect(toScreen(v, { x: r.x + r.w / 2, y: r.y + r.h / 2 })).toEqual({ x: 400, y: 300 });
+});
+
+test("a_table_partly_in_view_is_brought_in_and_motion_is_eased_unless_reduced", () => {
+  reducedMotion(false);
+  // World y 30 to 630: orders (y 0 to 68) is cut at the top.
+  const { props, host } = setup({ initialViewport: { x: 0, y: 30, zoom: 1 } });
+  frame();
+  act(() => host.focus());
+  expect(activeOption(host)?.textContent).toMatch(/^lines,/);
+  press(host, "ArrowUp");
+  // Eased: nothing reported until the animation ends.
+  expect(props.onViewport).not.toHaveBeenCalled();
+  expect(env.pending()).toBeGreaterThan(0);
+  // A held key jumps (no animation lagging behind the repeats).
+  press(host, "ArrowDown", { repeat: true });
+  press(host, "ArrowUp", { repeat: true });
+  expect(props.onViewport).toHaveBeenCalled();
+});
+
+test("keys_with_ctrl_or_alt_are_left_to_global_shortcuts", () => {
+  const { props, host } = setup();
+  frame();
+  act(() => host.focus());
+  const before = activeOption(host)?.textContent;
+  // Ctrl+= (font size) and Alt+ArrowLeft are not the area's: not prevented, nothing done.
+  expect(press(host, "=", { ctrlKey: true })).toBe(true);
+  expect(press(host, "ArrowLeft", { altKey: true })).toBe(true);
+  expect(press(host, "ArrowUp", { metaKey: true })).toBe(true);
+  expect(press(host, "o", { ctrlKey: true })).toBe(true);
+  frame();
+  expect(drawnViewport().zoom).toBe(1);
+  expect(activeOption(host)?.textContent).toBe(before);
+  expect(props.onMove).not.toHaveBeenCalled();
+  // No combination of the registry can be one of the area's keys: a valid shortcut needs a
+  // modifier other than Shift, or is a function key; the area takes neither.
+  const keys = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "Enter", "Space", "Escape", "+", "=", "-", "0", "A", "7"];
+  for (const key of keys) {
+    expect([key, isValidShortcut(key)]).toEqual([key, false]);
+    expect([key, isValidShortcut(`Shift+${key}`)]).toEqual([key, false]);
+  }
+  for (const a of KEYMAP_ACTIONS)
+    for (const mac of [false, true])
+      for (const spec of defaultShortcuts(a.id, mac)) expect([a.id, spec, isValidShortcut(spec)]).toEqual([a.id, spec, true]);
+});
+
+test("keys_typed_in_a_text_field_are_not_the_area's", async () => {
+  const user = userEvent.setup();
+  const onFind = vi.fn();
+  const props: DiagramCanvasProps = {
+    scene: smallScene(),
+    theme: THEME,
+    state: IDLE_STATE,
+    label: AREA,
+    initialViewport: AT_ORIGIN,
+    onSelect: vi.fn(),
+    onOpen: vi.fn(),
+    onMove: vi.fn(),
+    onMoveEnd: vi.fn(),
+    onViewport: vi.fn(),
+    onFind,
+  };
+  render(
+    <>
+      <input aria-label="field" />
+      <DiagramCanvas {...props} />
+    </>,
+  );
+  await user.click(screen.getByRole("textbox", { name: "field" }));
+  await user.keyboard("ab0+-{ArrowUp}{Home}{Enter}{Escape} ");
+  expect(onFind).not.toHaveBeenCalled();
+  expect(props.onOpen).not.toHaveBeenCalled();
+  expect(props.onSelect).not.toHaveBeenCalled();
+  expect(props.onViewport).not.toHaveBeenCalled();
+  expect(screen.queryByRole("option")).toBeNull();
+});
+
+test("tab_and_shift_tab_leave_the_area", async () => {
+  const user = userEvent.setup();
+  const props: DiagramCanvasProps = {
+    scene: smallScene(),
+    theme: THEME,
+    state: IDLE_STATE,
+    label: AREA,
+    initialViewport: AT_ORIGIN,
+    onSelect: vi.fn(),
+    onOpen: vi.fn(),
+    onMove: vi.fn(),
+    onMoveEnd: vi.fn(),
+    onViewport: vi.fn(),
+  };
+  render(
+    <>
+      <button type="button">before</button>
+      <DiagramCanvas {...props} />
+      <button type="button">after</button>
+    </>,
+  );
+  const host = screen.getByRole("listbox", { name: AREA });
+  await user.click(screen.getByRole("button", { name: "before" }));
+  await user.tab();
+  expect(host).toHaveFocus();
+  // Moving among the tables keeps one tab stop: Tab goes on, Shift+Tab comes back, then out.
+  await user.keyboard("{ArrowUp}{ArrowRight}");
+  await user.tab();
+  expect(screen.getByRole("button", { name: "after" })).toHaveFocus();
+  await user.tab({ shift: true });
+  expect(host).toHaveFocus();
+  await user.tab({ shift: true });
+  expect(screen.getByRole("button", { name: "before" })).toHaveFocus();
+});
+
+test("focus_ring_drawn_only_on_keyboard_focus", () => {
+  const { host } = setup();
+  frame();
+  // From the keyboard: the focused table's ring.
+  act(() => host.focus());
+  frame();
+  expect(drawnState()).toMatchObject({ focused: "lines", focusVisible: true });
+  // Leaving: no ring (the table is remembered).
+  act(() => host.blur());
+  frame();
+  expect(drawnState()).toMatchObject({ focusVisible: false });
+  // A press gives the focus without a ring...
+  fireEvent.pointerDown(host, pointer(700, 500));
+  fireEvent.pointerUp(host, pointer(700, 500, { buttons: 0 }));
+  expect(host).toHaveFocus();
+  frame();
+  expect(drawnState()).toMatchObject({ focusVisible: false });
+  // ...until a key of the area is used.
+  press(host, "ArrowUp");
+  frame();
+  expect(drawnState()).toMatchObject({ focused: "orders", focusVisible: true });
+  // A click on a table moves the keyboard focus there.
+  fireEvent.pointerDown(host, pointer(420, 30));
+  fireEvent.pointerUp(host, pointer(420, 30, { buttons: 0 }));
+  frame();
+  expect(drawnState()).toMatchObject({ focused: "users", focusVisible: false });
+});
+
+test("a_large_diagram_keeps_one_option_and_one_render_per_key", () => {
+  // 600 tables on a grid of 30 columns.
+  const names = Array.from({ length: 600 }, (_, i) => `t${String(i).padStart(3, "0")}`);
+  const model = buildModel(graphOf(names, names.slice(1).map((n, i) => [n, names[i]] as [string, string])), { keysOnly: false });
+  const positions: Record<string, Point> = Object.create(null);
+  names.forEach((n, i) => (positions[n] = { x: (i % 30) * 250, y: Math.floor(i / 30) * 150 }));
+  const scene = buildScene(model, sizesOf(model, FONTS, () => 10), positions);
+  let commits = 0;
+  const props: DiagramCanvasProps = {
+    scene,
+    theme: THEME,
+    state: IDLE_STATE,
+    label: K.area("public", 600, 599),
+    initialViewport: AT_ORIGIN,
+    onSelect: vi.fn(),
+    onOpen: vi.fn(),
+    onMove: vi.fn(),
+    onMoveEnd: vi.fn(),
+    onViewport: vi.fn(),
+  };
+  render(
+    <Profiler id="canvas" onRender={() => void commits++}>
+      <DiagramCanvas {...props} />
+    </Profiler>,
+  );
+  const host = screen.getByRole("listbox");
+  frame();
+  act(() => host.focus());
+  vi.mocked(buildScene).mockClear();
+  commits = 0;
+  // Held to the right along the first row: 29 tables, one commit each, never a new scene.
+  for (let i = 0; i < 29; i++) press(host, "ArrowRight", { repeat: i > 0 });
+  expect(activeOption(host)?.textContent).toMatch(/^t029,/);
+  expect(commits).toBeLessThanOrEqual(29);
+  expect(buildScene).not.toHaveBeenCalled();
+  expect(host.querySelectorAll("[role=option]")).toHaveLength(1);
+  expect(host.querySelectorAll("*").length).toBeLessThan(10);
+  // Panning re-renders nothing.
+  commits = 0;
+  for (let i = 0; i < 20; i++) fireEvent.wheel(host, { deltaY: 30 });
+  expect(commits).toBe(0);
+});
+
+test("a_held_shift_arrow_saves_once_when_the_keys_stop", () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const { props, host, view } = setup();
+  frame();
+  act(() => host.focus());
+  for (let i = 0; i < 10; i++) {
+    press(host, "ArrowRight", { shiftKey: true, repeat: i > 0 });
+    act(() => void vi.advanceTimersByTime(MOVED_MS - 1));
+  }
+  expect(props.onMove).toHaveBeenCalledTimes(10);
+  expect(props.onMoveEnd).not.toHaveBeenCalled();
+  act(() => void vi.advanceTimersByTime(MOVED_MS));
+  expect(props.onMoveEnd).toHaveBeenCalledTimes(1);
+  expect(status()).toHaveTextContent(K.moved("lines"));
+  // Leaving with a save pending does not lose it.
+  press(host, "ArrowRight", { shiftKey: true });
+  view.unmount();
+  expect(props.onMoveEnd).toHaveBeenCalledTimes(2);
+});
+
+test("shift_arrows_are_ignored_during_a_mouse_drag", () => {
+  const { props, host } = setup();
+  frame();
+  act(() => host.focus());
+  // lines is at (0, 300): a drag in progress on it (a 10 px press-and-move).
+  fireEvent.pointerDown(host, pointer(20, 310));
+  fireEvent.pointerMove(host, pointer(60, 310));
+  vi.mocked(props.onMove).mockClear();
+  press(host, "ArrowRight", { shiftKey: true });
+  press(host, "ArrowDown", { shiftKey: true });
+  expect(props.onMove).not.toHaveBeenCalled();
+  expect(props.onMoveEnd).not.toHaveBeenCalled();
+  // The drag goes on undisturbed.
+  fireEvent.pointerMove(host, pointer(70, 310));
+  expect(props.onMove).toHaveBeenCalledTimes(1);
+});
+
+test("each_table_has_its_own_option_id_and_the_active_descendant_changes_with_it", () => {
+  const { host } = setup();
+  act(() => host.focus());
+  const id = () => host.getAttribute("aria-activedescendant");
+  const seen: (string | null)[] = [id()];
+  // lines (first by name) -> up: orders -> right: users -> left: orders -> down: lines.
+  for (const key of ["ArrowUp", "ArrowRight", "ArrowLeft", "ArrowDown"]) {
+    const before = id();
+    press(host, key);
+    expect(id()).not.toBe(before);
+    expect(activeOption(host)).not.toBeNull();
+    expect(activeOption(host)).toBe(host.querySelector("[role=option]"));
+    seen.push(id());
+  }
+  // Back on the first table: its first id again; one id per table, none of them its name.
+  expect(seen[4]).toBe(seen[0]);
+  expect(seen[1]).toBe(seen[3]);
+  expect(new Set(seen).size).toBe(3);
+  for (const v of seen) {
+    expect(v).toMatch(/^[^\s]+$/);
+    expect(v).not.toMatch(/lines|orders|users/);
+  }
+});
+
+test("the_same_message_twice_in_a_row_is_announced_again", () => {
+  const { host } = setup();
+  act(() => host.focus());
+  // lines -> up: orders -> right: users (the rightmost).
+  press(host, "ArrowUp");
+  press(host, "ArrowRight");
+  const text = () => status().textContent;
+  expect(text()).toBe("");
+  press(host, "ArrowRight");
+  expect(status()).toHaveTextContent(K.noTable("right"));
+  const first = text();
+  // The focus moved: the message is cleared; the same one afterwards is a change of the DOM.
+  press(host, "ArrowLeft");
+  expect(text()).toBe("");
+  press(host, "ArrowRight");
+  expect(text()).toBe("");
+  press(host, "ArrowRight");
+  expect(text()).toBe(first);
+  // Two identical messages with nothing between: the text differs for a reader, said once each.
+  press(host, "ArrowRight");
+  expect(status()).toHaveTextContent(K.noTable("right"));
+  expect(text()).not.toBe(first);
+  expect(text()!.replace(/\u00a0/g, "")).toBe(first);
+  press(host, "ArrowRight");
+  expect(text()).toBe(first);
+  // The region stays one mounted element.
+  expect(document.querySelectorAll("[data-keyboard-status]")).toHaveLength(1);
 });

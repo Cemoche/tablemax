@@ -2,12 +2,13 @@ import { Check, Lock, LockOpen, X } from "lucide-react";
 import { type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
 import { toAppError } from "../../lib/errors";
 import { menuItems, moveMenuFocus } from "../../lib/menuFocus";
-import { defaultSafeMode, safeModeBannerText, safeModeLabel } from "../../lib/safeMode";
+import { useDismissOnModalOpen } from "../../lib/transientOverlay";
+import { confirmAllApplies, defaultSafeMode, safeModeBannerText, safeModeLabel } from "../../lib/safeMode";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import type { SafeMode } from "../../lib/types";
 import { useConnections } from "../../stores/connections";
-import type { Workspace } from "../../stores/workspaces";
+import { type Workspace, capabilitiesOf } from "../../stores/workspaces";
 import { useLiveEnv } from "../workspace/useLiveEnv";
 import { ICON, iconButtonBase } from "./toolbarStyles";
 
@@ -31,12 +32,18 @@ export function SafeModeMenu({ workspace }: { workspace: Workspace }) {
   const menu = useRef<HTMLDivElement>(null);
   const saved = cfg?.safeMode ?? null;
   const chosen = saved ?? defaultSafeMode(envTag);
-  const label = t.safeMode(safeModeBannerText(mode));
+  // A document connection never asks (#754): "Confirm all queries" is not offered there, and a
+  // saved one is not shown as active.
+  const allApplies = confirmAllApplies(capabilitiesOf(workspace));
+  const moot = !allApplies && mode === "confirmAll";
+  const label = moot ? t.safeModeNotApplicable : t.safeMode(safeModeBannerText(mode));
+  const reasonId = useId();
 
   const close = (refocus: boolean) => {
     setOpen(false);
     if (refocus) button.current?.focus();
   };
+  useDismissOnModalOpen(menu, () => setOpen(false), { active: open, returnTo: () => button.current });
 
   /** The failed save's message is read: it goes, and so does the button's red (#153). */
   const dismissError = () => {
@@ -46,7 +53,8 @@ export function SafeModeMenu({ workspace }: { workspace: Workspace }) {
 
   useEffect(() => {
     if (!open) return;
-    menu.current?.querySelector<HTMLElement>('[aria-checked="true"]')?.focus();
+    // The checked level; none is checked when the saved one does not apply (#754): the first.
+    (menu.current?.querySelector<HTMLElement>('[aria-checked="true"]') ?? menuItems(menu.current)[0])?.focus();
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node | null;
       if (target && (menu.current?.contains(target) || button.current?.contains(target))) return;
@@ -77,7 +85,7 @@ export function SafeModeMenu({ workspace }: { workspace: Workspace }) {
     }
   };
 
-  const Icon = mode === "off" ? LockOpen : Lock;
+  const Icon = mode === "off" || moot ? LockOpen : Lock;
   return (
     <div className="relative">
       <button
@@ -100,17 +108,20 @@ export function SafeModeMenu({ workspace }: { workspace: Workspace }) {
           role="menu"
           aria-label={t.safeModeMenu}
           onKeyDown={onKeyDown}
-          className="absolute top-full left-0 z-50 mt-1.5 w-72 rounded-lg border border-pill-border bg-content p-1 text-sm text-text shadow-lg"
+          className="absolute top-full left-0 z-popover mt-1.5 w-72 rounded-lg border border-pill-border bg-content p-1 text-sm text-text shadow-lg"
         >
           {LEVELS.map((level) => {
-            const checked = level === saved;
+            const checked = level === saved && (allApplies || level !== "confirmAll");
+            const unavailable = level === "confirmAll" && !allApplies;
             return (
               <button
                 key={level ?? "default"}
                 type="button"
                 role="menuitemradio"
                 aria-checked={checked}
-                onClick={() => pick(level)}
+                aria-disabled={unavailable || undefined}
+                aria-describedby={unavailable ? reasonId : undefined}
+                onClick={() => (unavailable ? undefined : pick(level))}
                 className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left outline-none hover:bg-seg-sel focus-visible:bg-seg-sel focus-visible:focus-ring-inset"
               >
                 <Check aria-hidden size={14} className={checked ? "" : "invisible"} />
@@ -118,7 +129,12 @@ export function SafeModeMenu({ workspace }: { workspace: Workspace }) {
               </button>
             );
           })}
-          {mode !== chosen && <p className="border-t border-pill-border px-2 pt-1.5 pb-1 text-text-2">{t.safeModeLater}</p>}
+          {!allApplies && (
+            <p id={reasonId} className="border-t border-pill-border px-2 pt-1.5 pb-1 text-text-2">
+              {strings.safety.confirmAllNotApplicable}
+            </p>
+          )}
+          {mode !== chosen && allApplies && <p className="border-t border-pill-border px-2 pt-1.5 pb-1 text-text-2">{t.safeModeLater}</p>}
         </div>
       )}
       {/* Why the last save failed, read with the button (not only its tooltip). */}
@@ -130,7 +146,7 @@ export function SafeModeMenu({ workspace }: { workspace: Workspace }) {
       {error && !open && (
         <div
           role="alert"
-          className="absolute top-full left-0 z-50 mt-1.5 flex w-72 items-start gap-1 rounded-md bg-content py-1 pr-1 pl-2 text-sm shadow-lg"
+          className="absolute top-full left-0 z-popover mt-1.5 flex w-72 items-start gap-1 rounded-md bg-content py-1 pr-1 pl-2 text-sm shadow-lg"
         >
           <p className="min-w-0 flex-1 break-words text-danger-text">{error}</p>
           <button

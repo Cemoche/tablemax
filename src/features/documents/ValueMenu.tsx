@@ -79,7 +79,7 @@ interface Props extends MenuRequest {
  * escaped text the rows show.
  */
 export function ValueMenu({ x, y, doc, target, workspaceId, object, onFilter, onNotice, onClose }: Props) {
-  const copy = (make: () => string | Promise<void>) => () => {
+  const copy = (make: () => string | Promise<void>, notice: string = S.copied) => () => {
     Promise.resolve()
       .then(async () => {
         const out = make();
@@ -87,12 +87,13 @@ export function ValueMenu({ x, y, doc, target, workspaceId, object, onFilter, on
         else await out;
       })
       .then(
-        () => onNotice(S.copied),
+        () => onNotice(notice),
         (e) => onNotice(S.copyFailed(toAppError(e).message)),
       );
   };
   const docOff = doc.id === "" ? S.noId : null;
   const items: MenuItem[] = [];
+  const path = target && target.path.length > 0 ? fieldPath(target.path, target.inArray) : null;
   if (target) {
     const off = filterOff(target);
     const v = target.value;
@@ -111,8 +112,9 @@ export function ValueMenu({ x, y, doc, target, workspaceId, object, onFilter, on
       },
       {
         label: S.copyPath,
-        disabled: target.path.length === 0,
-        onSelect: copy(() => fieldPath(target.path)),
+        disabled: !path,
+        // The notice says which form went to the clipboard: dot notation, or a JSON array.
+        onSelect: copy(() => path?.text ?? "", path?.dotted ? S.copiedDotted : S.copiedSegments),
       },
       "separator",
     );
@@ -131,7 +133,7 @@ export function ValueMenu({ x, y, doc, target, workspaceId, object, onFilter, on
     docEntry(S.copyCanonical, "canonicalJson"),
     docEntry(S.copyShell, "shell"),
   );
-  const name = target && target.path.length > 0 ? visibleName(cutText(fieldPath(target.path), 80)) : null;
+  const name = path ? visibleName(cutText(path.text, 80)) : null;
   return (
     <GridContextMenu x={x} y={y} label={name ? S.label(name) : S.documentLabel} items={items} onClose={onClose} />
   );

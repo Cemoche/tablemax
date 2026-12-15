@@ -267,7 +267,7 @@ impl FileSink {
         let (open, look) = (part.clone(), target.clone());
         let opened = tokio::task::spawn_blocking(move || create_part(&open, &look, true))
             .await
-            .unwrap_or_else(|e| Err(AppError::new(ErrorKind::Io, e.to_string())));
+            .unwrap_or_else(|e| Err(e.into()));
         let (file, how) = match opened {
             Ok(opened) => opened,
             Err(e) => {
@@ -323,7 +323,7 @@ impl FileSink {
         drop(tx);
         writer
             .await
-            .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+            .map_err(AppError::from)?
     }
 
     /// Stops writing and waits until the part file is removed.

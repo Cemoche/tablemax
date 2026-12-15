@@ -343,7 +343,6 @@ export interface RedisSettings {
 
 /** Feature flags of the running app (flags.rs AppFlags). */
 export interface AppFlags {
-  mongodb: boolean;
   sqlserver: boolean;
   redis: boolean;
   clickhouse: boolean;
@@ -779,6 +778,12 @@ export interface WorkspaceInfo {
   database: string | null;
   /** What the browse connection really negotiated (#612); refreshed by every (re)connect. */
   security: SessionSecurity;
+  /**
+   * Opaque name of the server account the workspace reaches (host, port, user, database,
+   * SQLite file, SSH server: the saved connection's target, #597). A table tab records it and
+   * sends it back with its commits: the backend refuses them once it changed (#768).
+   */
+  target: string;
 }
 
 /**

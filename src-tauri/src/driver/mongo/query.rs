@@ -194,7 +194,7 @@ pub(super) async fn compile(q: &DocumentQuery) -> AppResult<Compiled> {
     let q = q.clone();
     tokio::task::spawn_blocking(move || q.compile())
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+        .map_err(AppError::from)?
 }
 
 /// The name of the collection or view `obj`: never empty, and without the characters no
@@ -321,6 +321,11 @@ where
 
 /// Walks `raw` without recursing: every element is well formed, and nothing nests deeper
 /// than [`MAX_DOC_DEPTH`]. After it, decoding recurses at most that deep.
+///
+/// A code with scope counts as one level here (its scope), as two for the `bson` decoder
+/// (`bson::nesting::MAX_NESTING`, #619): a document made mostly of code-with-scope chains
+/// can pass this check and still be refused by the decoder, with its message instead of
+/// ours. Either way it is refused whole, never truncated.
 fn check_depth(raw: &RawDocument) -> Result<(), String> {
     let mut stack = vec![raw.iter()];
     while let Some(top) = stack.last_mut() {
@@ -818,7 +823,7 @@ impl DocumentSession for MongoSession {
         let text = id_canonical.to_string();
         let id = tokio::task::spawn_blocking(move || parse_id(&text))
             .await
-            .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))??;
+            .map_err(AppError::from)??;
         let db = self.db_of(obj)?;
         let max_time = Duration::from_millis(DEFAULT_MAX_TIME_MS);
         self.run_read(obj, async {

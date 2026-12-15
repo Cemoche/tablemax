@@ -308,7 +308,9 @@ impl Canceller for MyCanceller {
         let res = conn
             .query_drop(format!("KILL QUERY {}", self.conn_id))
             .await
-            .map_err(|e| map_err(&e, false));
+            // The KILL runs on a session that is open: a server's answer keeps its mapping
+            // there; only a transport failure is read as a failed attempt.
+            .map_err(|e| map_err(&e, matches!(e, MyError::Server(_))));
         // Recorded only once the KILL was delivered, tagged with the statement it targeted,
         // and uncounted before the disconnect: the statement may be waiting for it.
         if res.is_ok() {
@@ -319,6 +321,25 @@ impl Canceller for MyCanceller {
         res
     }
 }
+
+/// Server refusals met while connecting, by number (the text follows `lc_messages`, and the
+/// two servers number differently, so the union of both lists): none of them is fixed by a
+/// password, so they are `Connection`, not `Query` (nor `Auth`: no password prompt).
+/// - 1040 too many connections (`max_connections`), 1203 user over `max_user_connections`,
+///   1226 user over a resource limit (`max_user_connections`, `max_connections_per_hour`);
+/// - 1129 host blocked (`max_connect_errors`), 1130 host not allowed to connect;
+/// - 1053 server shutdown in progress, 3032 MySQL "server is in offline mode";
+/// - 1044 access denied to the default database, 1698 access denied where the password
+///   plays no part (`unix_socket` / `auth_socket`), 1251 and 1524 authentication method or
+///   plugin the server cannot use, 4151 (MariaDB) and 3118 (MySQL) account locked, 3159
+///   MySQL `require_secure_transport`.
+///
+/// 1045 stays `Auth` in both phases (the only one a password fixes). On an open session
+/// they keep the mapping below: 1226 may be a `max_questions` limit, 1044 / 1698 / 3159 a
+/// privilege on a statement, 1053 a lost link.
+const CONNECT_REFUSALS: [u16; 14] = [
+    1040, 1044, 1053, 1129, 1130, 1203, 1226, 1251, 1524, 1698, 3032, 3118, 3159, 4151,
+];
 
 /// Maps an error. `live` = the error happened on an established session, so a transport
 /// failure means the link is gone (ConnectionLost) rather than a failed connect attempt.
@@ -337,6 +358,8 @@ fn map_err(e: &MyError, live: bool) -> AppError {
                 1317 => ErrorKind::Cancelled,
                 // 1049 unknown database, 1094 unknown thread id (the target of a `KILL`).
                 1049 | 1094 => ErrorKind::NotFound,
+                // A refusal while connecting (see `CONNECT_REFUSALS`), before 1053 below.
+                code if !live && CONNECT_REFUSALS.contains(&code) => ErrorKind::Connection,
                 // 1053 server shutdown, 1927 MariaDB "Connection was killed",
                 // 4031 MySQL 8 "disconnected by the server because of inactivity".
                 2002 | 2003 | 2013 | 2006 | 1053 | 1927 | 4031 => ErrorKind::ConnectionLost,
@@ -644,6 +667,23 @@ fn plain_plugin_name(name: &str) -> bool {
 
 async fn open_conn(opts: &Opts, route: Option<&Route>) -> AppResult<Conn> {
     try_conn(opts, route).await?.map_err(|e| map_err(&e, false))
+}
+
+/// Closes `conn` at once, without reading what the server still sends of a result set
+/// (#646). mysql_async has no call for it: `disconnect` reads the pending result to its end
+/// before it sends `COM_QUIT`, and a dropped `Conn` does the same in a background task,
+/// which for a huge result lasts as long as the server keeps sending. `disconnect` marks
+/// the connection disconnected before that read, and a `Conn` so marked is dropped without
+/// it: polled once, then dropped, `disconnect` closes the socket unread (mysql_async 0.37,
+/// pinned by `tests/mysql_close_unread.rs`). The server sees the connection end at its next
+/// write or read: a statement still running stops, its transaction is rolled back.
+///
+/// No `COM_QUIT` is sent and, over TLS, no close_notify: the server counts each such close
+/// (every cancelled MySQL / MariaDB export) as an aborted client (`Aborted_clients`, and an
+/// "Aborted connection" note in its error log at `log_error_verbosity = 3`). Harmless; this
+/// is where it comes from.
+pub fn close_unread(conn: Conn) {
+    let _ = futures_util::FutureExt::now_or_never(conn.disconnect());
 }
 
 /// Opens the session connection and returns it with the options that worked: under
@@ -4207,8 +4247,10 @@ pub use structure::{
 /// `EXECUTE`), with `query_iter` read row by row instead of collected, without the row cap,
 /// every value whole, each batch sent as soon as it is full. The connection lock is held
 /// for the whole stream. mysql_async reads the socket only as rows are taken, so a reader
-/// that stops makes the server wait. A reader that goes away mid-stream: `KILL QUERY`, then
-/// the rest of the result is read and dropped.
+/// that stops makes the server wait. A reader that goes away mid-stream: the connection is
+/// closed without reading the rest ([`close_unread`]), then `KILL QUERY` is sent in the
+/// background, and the session is lost: the only reader is an export, which closes its
+/// own connection right after.
 ///
 /// Before anything runs: the statement must be a plain read for the safe-mode classifier,
 /// and it is prepared (never executed) for its result columns: none, refused. The same
@@ -4228,7 +4270,7 @@ mod stream {
 
     use super::{
         BINARY_CHARSET, JSON_CHECKS_SQL, MySession, SQL_VAR, STMT_NAME, absorb_reread,
-        cell_from_value, from_rows, json_columns_in, map_err, read_session_modes, refusal,
+        cell_from_value, close_unread, from_rows, json_columns_in, map_err, read_session_modes, refusal,
         type_name,
     };
     use crate::driver::query::{SqlParam, Statement};
@@ -4414,6 +4456,34 @@ mod stream {
                     Err(e) => Err(e),
                 }
             };
+            let res = match res {
+                // The reader went away: the export ended (cancelled, or its file failed)
+                // and closes this connection right after. Reading the rest of the result
+                // first would last as long as the server keeps sending: what it had already
+                // written to the socket buffers after an accepted KILL (seconds), the whole
+                // result after a failed one (#646). Closed unread instead: the session is
+                // lost, and the server ends the connection (its transaction rolled back).
+                // The close stops a statement that writes rows at its next write; the KILL
+                // that follows stops one in a phase that writes nothing (a sort). It opens
+                // a connection of its own (TCP, TLS, login, maybe an SSH channel), so it
+                // runs in the background: neither the close nor the export's end waits
+                // for it. `running` stays set until then (`stream_running`); an "unknown
+                // thread" answer (the connection already gone) is ignored like any other.
+                Ok(None) => {
+                    self.lost.store(true, Ordering::SeqCst);
+                    if let Some(conn) = inner.conn.take() {
+                        close_unread(conn);
+                    }
+                    let canceller = self.canceller.clone();
+                    tokio::spawn(async move {
+                        let _ = canceller.cancel().await;
+                        canceller.running.store(false, Ordering::SeqCst);
+                    });
+                    return Err(stream_cancelled());
+                }
+                Ok(Some(n)) => Ok(n),
+                Err(e) => Err(e),
+            };
             // `running` is false again: settled before the cleanup and the re-read below,
             // which a KILL still in flight would otherwise hit.
             let was_cancelled = self.canceller.delivered(my_seq).await;
@@ -4441,27 +4511,32 @@ mod stream {
         }
 
         /// [`Self::stream_on`] with `running` set: only while it runs can a cancel send
-        /// `KILL QUERY`.
+        /// `KILL QUERY`. When the reader went away (`Ok(None)`) it stays set: the caller
+        /// closes the connection, then sends the KILL and clears it.
         async fn stream_running(
             &self,
             conn: &mut Conn,
             sql: &str,
             json: Option<Vec<bool>>,
             out: &RowSender,
-        ) -> AppResult<u64> {
+        ) -> AppResult<Option<u64>> {
             self.canceller.running.store(true, Ordering::SeqCst);
             let res = self.stream_on(conn, sql, json, out).await;
-            self.canceller.running.store(false, Ordering::SeqCst);
+            if !matches!(res, Ok(None)) {
+                self.canceller.running.store(false, Ordering::SeqCst);
+            }
             res
         }
 
+        /// The statement's rows into `out`: their count, or `None` when the reader went
+        /// away (the rest of the result is unread; the caller closes the connection).
         async fn stream_on(
             &self,
             conn: &mut Conn,
             sql: &str,
             json: Option<Vec<bool>>,
             out: &RowSender,
-        ) -> AppResult<u64> {
+        ) -> AppResult<Option<u64>> {
             let live = |e: MyError| map_err(&e, true);
             let mut qr = conn.query_iter(sql).await.map_err(live)?;
             let cols: Vec<Column> = qr.columns_ref().to_vec();
@@ -4502,19 +4577,11 @@ mod stream {
                 }
             }
             if reader_gone {
-                // Stop the statement on the server, then read what it already sent.
-                let _ = self.canceller.cancel().await;
-                if let Err(e) = qr.drop_result().await {
-                    let err = live(e);
-                    if err.kind == ErrorKind::ConnectionLost {
-                        return Err(err);
-                    }
-                }
-                return Err(stream_cancelled());
+                return Ok(None);
             }
             // Trailing result sets (e.g. the OK packet after CALL).
             qr.drop_result().await.map_err(live)?;
-            buf.finish(out).await
+            buf.finish(out).await.map(Some)
         }
     }
 }
@@ -5963,6 +6030,57 @@ mod tests {
         );
         let closed = map_err(&MyError::Driver(mysql_async::DriverError::ConnectionClosed), true);
         assert_eq!((closed.code, closed.sqlstate), (None, None));
+    }
+
+    /// #714: a server refusal met while connecting is `Connection` by its number (never its
+    /// text); on an open session every one of them keeps its mapping.
+    #[test]
+    fn connect_refusals_are_connection_errors_only_while_connecting() {
+        let server = |code: u16, state: &str, message: &str| {
+            MyError::Server(mysql_async::ServerError {
+                code,
+                message: message.into(),
+                state: state.into(),
+            })
+        };
+        // (code, state, message in another language, kind on an open session)
+        let refusals = [
+            (1040, "08004", "Trop de connexions", ErrorKind::Query),
+            (1044, "42000", "Accès refusé à la base", ErrorKind::Query),
+            (1053, "08S01", "Arrêt du serveur en cours", ErrorKind::ConnectionLost),
+            (1129, "HY000", "Hôte bloqué", ErrorKind::Query),
+            (1130, "HY000", "Hôte non autorisé", ErrorKind::Query),
+            (1203, "42000", "Trop de connexions pour l'utilisateur", ErrorKind::Query),
+            (1226, "42000", "Limite de ressource dépassée", ErrorKind::Query),
+            (1251, "08004", "Protocole d'authentification inconnu", ErrorKind::Query),
+            (1524, "HY000", "Plugin non chargé", ErrorKind::Query),
+            (1698, "28000", "Accès refusé", ErrorKind::Query),
+            (3032, "HY000", "Serveur en mode hors ligne", ErrorKind::Query),
+            (3118, "HY000", "Compte verrouillé", ErrorKind::Query),
+            (3159, "HY000", "Transport sécurisé requis", ErrorKind::Query),
+            (4151, "HY000", "Compte verrouillé", ErrorKind::Query),
+        ];
+        assert_eq!(refusals.len(), CONNECT_REFUSALS.len());
+        for (code, state, text, open) in refusals {
+            assert!(CONNECT_REFUSALS.contains(&code), "{code}");
+            let e = server(code, state, text);
+            let connecting = map_err(&e, false);
+            assert_eq!(connecting.kind, ErrorKind::Connection, "{code} while connecting");
+            // The server's own words and number are kept.
+            assert_eq!(connecting.message, text, "{code}");
+            assert_eq!(connecting.code, Some(code));
+            assert_eq!(connecting.sqlstate.as_deref(), Some(state));
+            assert_eq!(map_err(&e, true).kind, open, "{code} on an open session");
+        }
+        // Authentication stays authentication, in both phases; an unknown database too.
+        for live in [false, true] {
+            assert_eq!(map_err(&server(1045, "28000", "x"), live).kind, ErrorKind::Auth);
+            assert_eq!(map_err(&server(1049, "42000", "x"), live).kind, ErrorKind::NotFound);
+        }
+        // Another server error is not made a connection error by being met while connecting.
+        assert_eq!(map_err(&server(1064, "42000", "x"), false).kind, ErrorKind::Query);
+        // A refusal in the other phases' neighbours: 4031 stays a lost link.
+        assert_eq!(map_err(&server(4031, "HY000", "x"), true).kind, ErrorKind::ConnectionLost);
     }
 
     /// TLS refusals (#588): typed, in fixed texts, never mysql_async's or rustls' own.

@@ -120,7 +120,7 @@ test("lists_changes_with_the_sql_of_the_commit", async () => {
   expect(screen.getByText(c.sqlPending)).toBeInTheDocument();
   await waitFor(() => expect(statements()).toEqual(SQL));
   expect(ipc.structurePreview).toHaveBeenCalledTimes(1);
-  expect(ipc.structurePreview).toHaveBeenCalledWith("w1", obj, ops());
+  expect(ipc.structurePreview).toHaveBeenCalledWith("w1", null, null, obj, ops());
   expect(screen.getByText(c.allOrNothing)).toBeInTheDocument();
   expect(screen.getByText(c.sqlReady(2))).toHaveAttribute("role", "status");
   expect(screen.queryByText(c.sqlPending)).toBeNull();
@@ -171,7 +171,7 @@ test("a draft edited after the preview shows no stale SQL and lets no commit out
   const sent = ops();
   await act(() => pending().commit("t1", "w1", obj));
   expect(ipc.structureApply).toHaveBeenCalledTimes(1);
-  expect(ipc.structureApply).toHaveBeenCalledWith("w1", obj, sent, false, plan(fresh));
+  expect(ipc.structureApply).toHaveBeenCalledWith("w1", null, null, obj, sent, false, plan(fresh));
 });
 
 test("an answer for an older draft is ignored", async () => {
@@ -269,7 +269,7 @@ test("undo_removes_one_change", async () => {
   expect(changes()).toHaveLength(1);
   // The SQL follows the changes left.
   await waitFor(() => expect(statements()).toEqual(["ALTER TABLE one"]));
-  expect(ipc.structurePreview).toHaveBeenLastCalledWith("w1", obj, ops());
+  expect(ipc.structurePreview).toHaveBeenLastCalledWith("w1", null, null, obj, ops());
   // Nothing can be undone while a commit runs or waits for its confirmation.
   act(() => usePendingChanges.setState({ committing: { t1: true } }));
   const off = screen.getByRole("button", { name: c.undoLabel(c.badge.alterColumn, "note") });
@@ -634,6 +634,6 @@ test("ops sent for the preview are the draft's, in commit order", async () => {
   twoChanges();
   render(<Panel />);
   await waitFor(() => expect(ipc.structurePreview).toHaveBeenCalledTimes(1));
-  const sent = vi.mocked(ipc.structurePreview).mock.calls[0][2] as AlterOp[];
+  const sent = vi.mocked(ipc.structurePreview).mock.calls[0][4] as AlterOp[];
   expect(sent.map((o) => o.kind)).toEqual(["dropColumn", "alterColumn"]);
 });

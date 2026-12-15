@@ -345,12 +345,14 @@ test("ExportRequest fixtures", () => {
 test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
   const info: WorkspaceInfo = JSON.parse(
     '{"workspaceId":"w","connectionId":"c","dialect":"sqlite","serverVersion":"3","database":null,' +
-      '"security":{"tls":"notApplicable","sshTunnel":false},' +
+      '"security":{"tls":"notApplicable","sshTunnel":false},"target":"0f3a",' +
       '"capabilities":{"keyValue":false,"sqlEditor":true,"gridEditing":true,"routines":true,"ddl":true,"foreignKeys":true,' +
       '"documents":false,"databaseSwitch":false,"throughput":false,"structureEditing":false,"boards":false,"diagrams":false,' +
       '"users":false,"processes":false}}',
   );
   expect(info.dialect).toBe("sqlite");
+  // #768: the opaque target a table tab records and sends back with its commits.
+  expect(info.target).toBe("0f3a");
   const caps: Capabilities = info.capabilities;
   expect(caps).toEqual({
     keyValue: false,
@@ -704,8 +706,8 @@ test("sql_server_shapes", () => {
   const dialects: Record<Dialect, true> = { postgres: true, mySql: true, sqlite: true, sqlServer: true, clickHouse: true };
   expect(Object.keys(kinds)).toContain("sqlServer");
   expect(Object.keys(dialects)).toContain("sqlServer");
-  const flags: AppFlags = JSON.parse('{"mongodb":false,"sqlserver":true}');
-  expect(flags).toEqual({ mongodb: false, sqlserver: true });
+  const flags: AppFlags = JSON.parse('{"sqlserver":true}');
+  expect(flags).toEqual({ sqlserver: true });
 });
 
 // Literal JSON as store.rs (MongoSettings) and flags.rs (AppFlags) serialise it.
@@ -722,13 +724,14 @@ test("MongoDB connection settings and app flags", () => {
   expect(c.kind).toBe("mongoDb");
   expect(c.mongo?.authMechanism).toBe("scramSha256");
   expect(c.mongo?.options[0]).toEqual(["appName", "tm"]);
-  const flags: AppFlags = JSON.parse('{"mongodb":false,"clickhouse":true}');
-  expect(flags.mongodb).toBe(false);
+  const flags: AppFlags = JSON.parse('{"sqlserver":false,"redis":false,"clickhouse":true}');
   expect(flags.clickhouse).toBe(true);
+  // MongoDB is not a flag since #76 (flags.rs `mongodb_is_not_a_flag`).
+  expect(Object.keys(flags)).not.toContain("mongodb");
   // Every flag is required: a missing one is a type error, not `undefined` at run time.
   // @ts-expect-error the other flags are missing
-  const partial: AppFlags = { mongodb: false };
-  expect(partial.mongodb).toBe(false);
+  const partial: AppFlags = { clickhouse: false };
+  expect(partial.clickhouse).toBe(false);
 });
 
 // commands.rs ResizeDirection (window_start_resize; resize_direction_serde on the Rust side).
@@ -775,7 +778,7 @@ test("Redis driver kind, capabilities, settings and app flags", () => {
   expect(c.kind).toBe(kind);
   const settings: RedisSettings | null | undefined = c.redis;
   expect(settings).toEqual({ separator: "/" });
-  const flags: AppFlags = JSON.parse('{"mongodb":false,"redis":true}');
+  const flags: AppFlags = JSON.parse('{"redis":true}');
   expect(flags.redis).toBe(true);
 });
 
