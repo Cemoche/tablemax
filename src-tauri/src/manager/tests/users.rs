@@ -296,6 +296,7 @@ fn insert(mgr: &SessionManager, id: &str, kind: DriverKind, browse: AnySession) 
             traffic: Default::default(),
             measured: false,
             rate: Default::default(),
+            tls: Default::default(),
         },
     );
 }
