@@ -1,0 +1,28 @@
+# cargo-deny configuration: only the `advisories` check runs in CI (Hygiene job of
+# .github/workflows/ci.yml); licences, bans and sources are not checked.
+#
+# Run it by hand: cargo deny --manifest-path src-tauri/Cargo.toml check advisories
+#
+# Every entry of `ignore` is an advisory we could not fix, with the date it was accepted and
+# why it does not matter. Narrow entries only (one id each); remove the entry as soon as a
+# fixed version can be used (cargo-deny warns about an ignore that no longer matches).
+# A yanked crate is a finding (#614): `cargo update -p <crate>` to a version that is not
+# yanked. scripts/check-advisories.sh downgrades findings to warnings for pull requests that
+# do not touch the dependency files, so only a lockfile change or the daily run fails on it.
+
+[advisories]
+yanked = "deny"
+unsound = "all"
+ignore = [
+    # 2026-12-14. curve25519-dalek 4.1.3 (through mysql_common) has no fixed 4.x release (the
+    # fix is 5.1.0, which the lock uses on the russh path). On 4.1.3 the AVX-512 backend is
+    # selected only by a nightly compiler and our builds use stable; and the MariaDB ed25519
+    # login only signs (basepoint multiplication), it never multiplies a point chosen by the
+    # server. Unreachable either way.
+    { id = "RUSTSEC-2026-0620", reason = "4.1.3: the AVX-512 backend needs a nightly compiler (ours is stable) and the MariaDB ed25519 login only multiplies the basepoint, never a server-chosen point" },
+    # 2026-12-14. glib 0.18.5 (GitHub alert 7), Linux only: pulled by GTK 3 and WebKitGTK
+    # through Tauri 2.12 (tao, wry, tauri-runtime-wry all pin gtk 0.18); the fix is glib 0.20,
+    # another gtk-rs generation that Tauri does not use yet. Nothing in the tree, ours
+    # included, calls `VariantStrIter` (checked by grep).
+    { id = "RUSTSEC-2024-0429", reason = "gtk-rs 0.18 is pinned by Tauri 2.12; VariantStrIter is not called anywhere in the tree" },
+]

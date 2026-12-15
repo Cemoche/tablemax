@@ -1,10 +1,10 @@
 import type { Completion, CompletionContext, CompletionResult, CompletionSource } from "@codemirror/autocomplete";
 import { MSSQL, MySQL, PostgreSQL, type SQLDialect, SQLite, keywordCompletionSource } from "@codemirror/lang-sql";
 import type { Text } from "@codemirror/state";
-import { isReservedWord, quoteIdentIfNeeded } from "../../lib/sqlIdent";
+import { isReservedWord, quoteIdent, quoteIdentIfNeeded } from "../../lib/sqlIdent";
 import { strings } from "../../lib/strings";
 import type { Catalog, CatalogTable, Dialect } from "../../lib/types";
-import { ClickHouse } from "./clickhouseDialect";
+import { CLICKHOUSE_FUNCTIONS, CLICKHOUSE_KEYWORDS, CLICKHOUSE_TYPES, ClickHouse } from "./clickhouseDialect";
 import { type Token, identName, isComment, isPunct, tokenize, wordOf } from "./sqlLexer";
 
 export interface CompletionOptions {
@@ -22,17 +22,27 @@ export interface CompletionOptions {
 const LANG: Record<Dialect, SQLDialect> = { postgres: PostgreSQL, mySql: MySQL, sqlite: SQLite, sqlServer: MSSQL, clickHouse: ClickHouse };
 
 const keywordCache = new Map<Dialect, Completion[]>();
-/** The dialect's keywords, types and builtins as lang-sql knows them, upper-cased. */
+/**
+ * The dialect's keywords, types and builtins as lang-sql knows them, upper-cased. ClickHouse:
+ * its own lists, keywords upper-cased but types and functions spelled as the server does
+ * (`uniqExact`, `LowCardinality`: most are case-sensitive there).
+ */
 function dialectKeywords(dialect: Dialect): Completion[] {
   let list = keywordCache.get(dialect);
   if (!list) {
     const out: Completion[] = [];
-    // The builder runs once per word, synchronously: harvest the list it is given.
-    keywordCompletionSource(LANG[dialect], true, (label, type) => {
-      const c = { label, type, boost: -1 };
-      out.push(c);
-      return c;
-    });
+    if (dialect === "clickHouse") {
+      for (const k of CLICKHOUSE_KEYWORDS) out.push({ label: k.toUpperCase(), type: "keyword", boost: -1 });
+      for (const t of CLICKHOUSE_TYPES) out.push({ label: t, type: "type", boost: -1 });
+      for (const f of CLICKHOUSE_FUNCTIONS) out.push({ label: f, type: "function", boost: -1 });
+    } else {
+      // The builder runs once per word, synchronously: harvest the list it is given.
+      keywordCompletionSource(LANG[dialect], true, (label, type) => {
+        const c = { label, type, boost: -1 };
+        out.push(c);
+        return c;
+      });
+    }
     list = out;
     keywordCache.set(dialect, list);
   }
@@ -74,10 +84,10 @@ function tableRefs(sql: string, toks: Token[], dialect: Dialect): TableRef[] {
   const refs: TableRef[] = [];
   const ident = (t: Token | undefined): Ident | null => {
     if (!t) return null;
-    if (t.kind === "qident") return identName(sql, t);
+    if (t.kind === "qident") return identName(sql, t, dialect);
     if (t.kind !== "word") return null;
     const w = wordOf(sql, t);
-    return NOT_ALIAS.has(w) || isReservedWord(dialect, w) ? null : identName(sql, t);
+    return NOT_ALIAS.has(w) || isReservedWord(dialect, w) ? null : identName(sql, t, dialect);
   };
   const parseRef = (start: number): number => {
     let j = start;
@@ -94,12 +104,12 @@ function tableRefs(sql: string, toks: Token[], dialect: Dialect): TableRef[] {
       return ident(toks[j]) ? j + 1 : j;
     }
     const parts: Ident[] = [];
-    let first = toks[j]?.kind === "qident" ? identName(sql, toks[j]) : toks[j]?.kind === "word" ? identName(sql, toks[j]) : null;
+    let first = toks[j]?.kind === "qident" || toks[j]?.kind === "word" ? identName(sql, toks[j], dialect) : null;
     if (!first) return j;
     parts.push(first);
     j++;
     while (isPunct(sql, toks[j], ".") && (toks[j + 1]?.kind === "word" || toks[j + 1]?.kind === "qident")) {
-      first = identName(sql, toks[j + 1]);
+      first = identName(sql, toks[j + 1], dialect);
       if (first) parts.push(first);
       j += 2;
     }
@@ -226,7 +236,14 @@ export function buildCompletionSource(
 
     const insert = (c: Completion, name: string): Completion => {
       if (!quote) return c;
-      const body = name.split(quote.q).join(quote.q + quote.q);
+      // ClickHouse reads backslash escapes inside quotes: the name is written as `quoteIdent`
+      // writes it (`\\`, `\0`, the quote after a backslash; a `` \` `` is a backtick in "…" too).
+      const q = quote.q;
+      const chBody = () => {
+        const body = quoteIdent("clickHouse", name).slice(1, -1);
+        return q === '"' ? body.split('"').join('\\"') : body;
+      };
+      const body = dialect === "clickHouse" ? chBody() : name.split(q).join(q + q);
       return { ...c, apply: quote.closed ? body : body + quote.q };
     };
     const result = (opts: Completion[], names?: string[]): CompletionResult => ({
@@ -248,7 +265,7 @@ export function buildCompletionSource(
     let q = before - 1;
     while (q > s && isPunct(sql, toks[q], ".") && chain.length < 2) {
       const prev = toks[q - 1];
-      const id = prev && q - 1 > s ? identName(sql, prev) : null;
+      const id = prev && q - 1 > s ? identName(sql, prev, dialect) : null;
       if (!id) return null;
       chain.unshift(id);
       q -= 2;

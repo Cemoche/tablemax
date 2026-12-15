@@ -6,6 +6,7 @@ import { useConnections } from "../../stores/connections";
 import { type Workspace, capabilitiesOf } from "../../stores/workspaces";
 import { ConnectionPopover, engineLabel } from "./ConnectionPopover";
 import { tagClass, tintClass } from "./swatch";
+import { TlsIndicator, liveSecurity, riskOf, tlsRiskLabel } from "./TlsIndicator";
 import { formatRate, useThroughput } from "./throughput";
 
 const s = strings.statusPill;
@@ -77,7 +78,8 @@ interface Props {
  * shrinks (the text is cut with an ellipsis first). On its right, while connected, the live
  * network throughput of the workspace (#112: `1.2 KB/s`, counted by the backend) in a
  * fixed-width slot reserved from the start, so the pill never shifts; nothing for SQLite or
- * MongoDB, and nothing until the backend has a rate (never a guess). A click opens the
+ * MongoDB, and nothing until the backend has a rate (never a guess). After the tag, the TLS
+ * indicator of an unencrypted or unverified remote connection (#602). A click opens the
  * connection popover.
  */
 export function StatusPill({ workspace, connectError = null, onEditConnection }: Props) {
@@ -119,12 +121,18 @@ export function StatusPill({ workspace, connectError = null, onEditConnection }:
   useEffect(() => {
     if (!counted) setFocusedRate(null);
   }, [counted]);
-  const name = `${tagLabel}${s.tagSeparator}${text}${nameRate ? `${s.tagSeparator}${s.rateLabel(nameRate)}` : ""}`;
+  // An open session shows what it negotiated; otherwise the saved mode speaks (#612).
+  const risk = riskOf(cfg, liveSecurity(workspace));
+  const name = [tagLabel, text, risk ? tlsRiskLabel(risk) : null, nameRate ? s.rateLabel(nameRate) : null]
+    .filter(Boolean)
+    .join(s.tagSeparator);
 
   return (
-    // The pill takes the free space; the wrapper's padding on its sides stays a drag area of
-    // the title bar (AppToolbar handles presses there).
-    <div data-pill-area="" className="relative flex min-w-0 flex-1 basis-48 justify-center px-4">
+    // The pill takes the free space; the gutters on its sides stay a drag area of the title
+    // bar (AppToolbar handles presses there). They give way first when the window is too
+    // narrow for the whole toolbar (#623): the window buttons never leave the window.
+    <div data-pill-area="" className="relative flex min-w-0 flex-1 basis-48 justify-center">
+      <span aria-hidden data-pill-gutter="" className="w-4 min-w-0 shrink-[1000]" />
       <button
         ref={trigger}
         type="button"
@@ -145,6 +153,8 @@ export function StatusPill({ workspace, connectError = null, onEditConnection }:
         >
           {tagLabel}
         </span>
+        {/* Discreet and permanent (#602): an icon in the pill's own text colour, named above. */}
+        {risk && <TlsIndicator risk={risk} tinted={false} />}
         {state !== "connected" && <span aria-hidden className={`size-2 shrink-0 rounded-full ${STATE_CLASS[state].dot}`} />}
         <span data-pill-text="" className="min-w-0 truncate">
           {text}
@@ -160,6 +170,7 @@ export function StatusPill({ workspace, connectError = null, onEditConnection }:
           </span>
         )}
       </button>
+      <span aria-hidden data-pill-gutter="" className="w-4 min-w-0 shrink-[1000]" />
       {open && (
         <ConnectionPopover
           workspace={workspace}

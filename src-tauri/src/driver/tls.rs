@@ -99,6 +99,44 @@ pub fn ssl_modes_for(kind: DriverKind) -> &'static [SslMode] {
     }
 }
 
+/// What an open session really negotiated (#612), as its driver's handshake left it: never
+/// read from the configured mode alone (a `Prefer` session may have fallen back to clear
+/// text). The frontend shows it for an open connection and falls back on the configured
+/// mode's wording for `Unknown`.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum TlsState {
+    /// TLS, the server certificate's chain and host name checked (`VerifyFull`).
+    Verified,
+    /// TLS, the chain checked but not the host name (`VerifyCa`): without a CA file the
+    /// roots are the system's, so any publicly trusted certificate for any host passes.
+    VerifiedCa,
+    /// TLS, any certificate accepted (`Prefer`, `Require`).
+    Unverified,
+    /// Clear text.
+    Off,
+    /// No network connection (a SQLite file).
+    NotApplicable,
+    /// The driver does not report it.
+    #[default]
+    Unknown,
+}
+
+impl TlsState {
+    /// The state of a session whose handshake did (`encrypted`) or did not run TLS, with the
+    /// verifier `mode` built ([`rustls_client_config`]: only `VerifyCa` (chain) and
+    /// `VerifyFull` (chain and host name) check the certificate, and a refused one fails the
+    /// handshake).
+    pub fn negotiated(mode: SslMode, encrypted: bool) -> Self {
+        match (encrypted, mode) {
+            (false, _) => TlsState::Off,
+            (true, SslMode::VerifyFull) => TlsState::Verified,
+            (true, SslMode::VerifyCa) => TlsState::VerifiedCa,
+            (true, SslMode::Disable | SslMode::Prefer | SslMode::Require) => TlsState::Unverified,
+        }
+    }
+}
+
 /// Installs ring as the process-wide rustls provider (mysql_async builds its
 /// `ClientConfig` from the process default). Idempotent.
 pub fn install_crypto_provider() {
@@ -248,6 +286,12 @@ pub const TLS_UNAVAILABLE: &str =
 pub const TLS_SIGNATURE_INVALID: &str =
     "The server's TLS signature is invalid: someone may be intercepting the connection.";
 
+/// A chain through an authority that was explicitly distrusted (webpki `CertDistrusted`, e.g.
+/// the emSign keys): `ErrorKind::Connection`, never a `CertificateUntrusted` that offers to
+/// lower the verification. No SSL mode gets past a distrusted authority.
+pub const CERT_DISTRUSTED: &str =
+    "The server's certificate chains to an authority that has been distrusted: the connection is refused.";
+
 pub fn tls_unavailable() -> AppError {
     AppError::new(ErrorKind::TlsUnavailable, TLS_UNAVAILABLE)
 }
@@ -267,6 +311,15 @@ fn certificate_refusal(e: &CertificateError) -> AppError {
             ) =>
         {
             return signature_invalid();
+        }
+        // An authority distrusted on purpose: refused like a forged signature, no prompt.
+        CertificateError::Other(other)
+            if matches!(
+                other.0.downcast_ref::<webpki::Error>(),
+                Some(webpki::Error::CertDistrusted)
+            ) =>
+        {
+            return AppError::new(ErrorKind::Connection, CERT_DISTRUSTED);
         }
         cause => certificate_message(cause),
     };
@@ -512,6 +565,43 @@ pub fn rustls_client_config(ssl: &SslConfig) -> AppResult<Option<Arc<ClientConfi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn negotiated_state_follows_the_handshake_not_the_mode() {
+        use SslMode::*;
+        for mode in [Disable, Prefer, Require, VerifyCa, VerifyFull] {
+            assert_eq!(TlsState::negotiated(mode, false), TlsState::Off, "{mode:?}");
+        }
+        assert_eq!(TlsState::negotiated(Prefer, true), TlsState::Unverified);
+        assert_eq!(TlsState::negotiated(Require, true), TlsState::Unverified);
+        assert_eq!(TlsState::negotiated(VerifyCa, true), TlsState::VerifiedCa);
+        assert_eq!(TlsState::negotiated(VerifyFull, true), TlsState::Verified);
+        assert_eq!(TlsState::default(), TlsState::Unknown);
+        let wire: Vec<_> = [
+            TlsState::Verified,
+            TlsState::VerifiedCa,
+            TlsState::Unverified,
+            TlsState::Off,
+            TlsState::NotApplicable,
+            TlsState::Unknown,
+        ]
+        .iter()
+        .map(|s| serde_json::to_value(s).unwrap())
+        .collect();
+        assert_eq!(
+            wire,
+            [
+                "verified",
+                "verifiedCa",
+                "unverified",
+                "off",
+                "notApplicable",
+                "unknown"
+            ]
+                .map(serde_json::Value::from)
+                .to_vec()
+        );
+    }
 
     #[test]
     fn disable_has_no_config() {
@@ -826,6 +916,20 @@ mod certificate_tests {
             assert_eq!(e.kind, ErrorKind::Connection, "{what}");
             assert_eq!(e.message, TLS_SIGNATURE_INVALID, "{what}");
         }
+    }
+
+    /// A chain through a distrusted authority is refused with its own fixed text and is not
+    /// a `CertificateUntrusted`: the UI offers no lower mode for it.
+    #[test]
+    fn a_distrusted_authority_is_a_connection_error() {
+        let e = mapped(webpki(webpki::Error::CertDistrusted));
+        assert_eq!(e.kind, ErrorKind::Connection);
+        assert_eq!(e.message, CERT_DISTRUSTED);
+        assert!(!e.message.contains("CertDistrusted"), "{}", e.message);
+        assert_eq!(
+            serde_json::to_value(&e).unwrap(),
+            serde_json::json!({"kind": "connection", "message": CERT_DISTRUSTED})
+        );
     }
 
     #[test]

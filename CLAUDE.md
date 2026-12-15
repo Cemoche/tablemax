@@ -30,6 +30,9 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
   (`ci-apt-install.sh`: time-limited downloads, falls back to the main Ubuntu archive).
 - `tests/docker/` — test container files (PostgreSQL TLS entrypoint, test sshd, ClickHouse
   server and user settings).
+- `tests/layout/` — layout suite (#590): Playwright, the built frontend in Chromium with a fake
+  backend (`fakeBackend.ts`), one geometry check (`geometry.ts`) on every screen of `screens.spec.ts`.
+  Browser once: `pnpm exec playwright install --with-deps --only-shell chromium`.
 - `docker-compose.test.yml` — test databases and sshd.
 - `.claude/` — shared Claude Code config: `settings.json`, `hooks/`, `skills/` (the workflow below).
   Nothing else in `.claude/` is tracked: `.gitignore` names the shared files one by one.
@@ -41,7 +44,8 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
 pnpm install                   # dependencies
 pnpm dev                       # run the app (tauri dev)
 pnpm test                      # frontend tests (vitest)
-pnpm lint                      # tsc (src + vite/vitest configs) + cargo clippy --all-targets -D warnings
+pnpm test:layout               # builds, then the layout suite: the frontend in Chromium, fake backend, geometry checks (tests/layout/)
+pnpm lint                      # tsc (src + vite/vitest configs + tests/layout) + cargo clippy --all-targets -D warnings
 pnpm test:rust                 # starts the test databases, then cargo test
 pnpm demo:db                   # seeds a demo database and registers demo connections
 scripts/test-dbs.sh up|down|env  # test containers; `env` prints the TABLEMAX_TEST_* exports

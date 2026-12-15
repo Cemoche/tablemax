@@ -7,10 +7,11 @@ name: Release
 # signed (the project has no code-signing certificate): the release notes and the README say
 # so, with the SmartScreen steps and how to check the download against SHA256SUMS.
 # macOS app (universal arm64 + x86_64, macOS 13.3+, in a DMG, signed ad hoc: no Apple
-# account, so not notarised): jobs build-macos and smoke-macos. NOT published yet: publish
-# neither needs nor downloads them (plan distribution-01, Task 10: #194).
+# account, so not notarised): jobs build-macos and smoke-macos. Published as experimental:
+# the release notes and the README say so, with the Gatekeeper steps (Open Anyway) and how to
+# check the download against SHA256SUMS.
 # - tag v<version> (e.g. v0.2.0, v0.2.0-beta.1): build, test, publish a GitHub Release with
-#   the Linux packages, the Windows installer and SHA256SUMS; its text is the install and
+#   the Linux packages, the Windows installer, the macOS DMG and SHA256SUMS; its text is the install and
 #   checksum notes followed by docs/release-notes/<version>.md (scripts/release-notes.sh),
 #   which must exist before the tag is pushed;
 # - pull request touching the packaging, or a manual run: build and test only, the
@@ -33,6 +34,7 @@ on:
       - src-tauri/tauri.conf.json
       - src-tauri/tauri.*.conf.json
       - src-tauri/Cargo.toml
+      - src-tauri/Cargo.lock
   workflow_dispatch:
 
 # Adding a label other than ci:macos starts a run whose jobs are all skipped: it has its own
@@ -353,7 +355,7 @@ jobs:
   # macOS: src-tauri/tauri.macos.conf.json, merged into tauri.conf.json by the Tauri CLI, makes
   # the app and a DMG, signed ad hoc (signingIdentity "-": no certificate, no secret), for
   # macOS 13.3 and later. One universal executable: cargo builds both Rust targets, the CLI
-  # joins them with lipo. Not published yet (see the top of this file).
+  # joins them with lipo. Published by the publish job, after smoke-macos.
   build-macos:
     name: Build on macOS (universal)
     needs: changes
@@ -392,6 +394,8 @@ jobs:
           mkdir -p packages
           cp "src-tauri/target/universal-apple-darwin/release/bundle/dmg/TableMax_${version}_universal.dmg" packages/
           ls -l packages
+          echo "$(command -v bash): $(bash --version | head -1)"
+          bash scripts/release-files.sh --platform macos --version "$version" packages
       # Provenance: this checksum is what a tester compares the downloaded DMG with.
       - name: Checksum of the DMG
         run: |
@@ -527,10 +531,14 @@ jobs:
           exit "$status"
 
   # Runs on a tag push only (not on a manual run, even one started on a tag ref), after every smoke test. It needs no secret besides the job token:
-  # nothing is signed here (no Windows code-signing certificate, no updater signature).
+  # nothing is signed here (no Windows code-signing certificate, no Apple Developer ID, no
+  # updater signature; the DMG was signed ad hoc by build-macos).
+  # On a tag the macOS jobs always run (the changes job says true for every event but a pull
+  # request), and a job whose needs were skipped is skipped too: publish cannot run without a
+  # tested DMG. The DMG is still checked by name below, with a readable error.
   publish:
     name: Publish the GitHub Release
-    needs: [smoke, smoke-windows]
+    needs: [smoke, smoke-windows, smoke-macos]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -549,10 +557,24 @@ jobs:
         with:
           name: tablemax-windows
           path: packages
+      - uses: actions/download-artifact@v8
+        with:
+          name: tablemax-macos
+          path: packages
+      - name: The macOS DMG is there
+        run: |
+          version="$(bash scripts/release-check-version.sh "$GITHUB_REF_NAME")"
+          dmg="packages/TableMax_${version}_universal.dmg"
+          if [ ! -f "$dmg" ] || [ ! -s "$dmg" ]; then
+            echo "::error::$dmg is missing or empty: the macOS build (artifact tablemax-macos) did not reach publish; nothing is published"
+            ls -l packages
+            exit 1
+          fi
+          echo "ok   $dmg ($(stat -c %s "$dmg") bytes)"
       - name: Checksums
         run: |
-          # The .deb, the AppImage and the Windows installer, named for the tag's version, and
-          # nothing else in packages/.
+          # The .deb, the AppImage, the Windows installer and the macOS DMG, named for the
+          # tag's version, and nothing else in packages/.
           version="$(bash scripts/release-check-version.sh "$GITHUB_REF_NAME")"
           list="$(bash scripts/release-files.sh --version "$version" packages)"
           mapfile -t files <<<"$list"
@@ -571,7 +593,7 @@ jobs:
           # last release, features hidden in this build included.
           notes="$RUNNER_TEMP/release-notes.md"
           bash scripts/release-notes.sh body "$version" >"$notes"
-          # Checked again with SHA256SUMS in place: it must list the three packages and match
+          # Checked again with SHA256SUMS in place: it must list the four packages and match
           # them. A failure stops here, before anything is public.
           list="$(bash scripts/release-files.sh --version "$version" packages)"
           mapfile -t files <<<"$list"

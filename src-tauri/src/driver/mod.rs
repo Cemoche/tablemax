@@ -40,6 +40,8 @@ use graph::SchemaGraph;
 use keyvalue::KeyValueSession;
 use meta::TableInfo;
 use mongo::bson_value::DocFormat;
+use mongo::explain::ExplainResult;
+use mongo::export::{ChunkSender, DocExportFormat, ExportScope, ExportSummary};
 use mongo::info::{CollectionInfo, DbStats};
 use mongo::query::{DocumentPage, DocumentQuery};
 use query::{Filter, FilterCombine, Statement};
@@ -359,6 +361,12 @@ pub trait SessionBase: Send + Sync {
     fn is_lost(&self) -> bool {
         false
     }
+    /// What the session's handshake negotiated (#612): TLS with or without a verified
+    /// certificate, or clear text. `Unknown` for a driver that does not report it (the
+    /// interface then keeps the configured mode's wording).
+    fn tls_state(&self) -> tls::TlsState {
+        tls::TlsState::Unknown
+    }
     /// Tables, views and their columns (definition order) of `schema` in one query,
     /// for completion and the palette. `None` = the default schema of the engine.
     async fn catalog(&self, schema: Option<&str>) -> AppResult<Catalog>;
@@ -438,6 +446,16 @@ pub trait Session: SessionBase {
     async fn schema_graph(&self, _schema: Option<&str>) -> AppResult<SchemaGraph> {
         Err(not_supported())
     }
+    /// Tests only (never in a release build, see `graph::GraphLimits`): [`Self::schema_graph`]
+    /// under `limits` instead of `GraphLimits::DEFAULT`, with the bytes of text it charged.
+    #[cfg(any(test, feature = "test-hooks"))]
+    async fn schema_graph_limited(
+        &self,
+        _schema: Option<&str>,
+        _limits: graph::GraphLimits,
+    ) -> (AppResult<SchemaGraph>, usize) {
+        (Err(not_supported()), 0)
+    }
     /// Runs one statement and sends its rows to `out` as they are read, for a file export:
     /// `RowBatch::Columns` once, then `RowBatch::Rows` of at most `STREAM_BATCH_ROWS` rows.
     /// No row limit, every value whole (text, JSON and bytes: `CellValue::Bytes.hex_preview`
@@ -487,9 +505,10 @@ pub trait Session: SessionBase {
     /// Runs `plan.statements`, written by `ddl::plan` from `ctx` (this session's own
     /// `ddl_context` of the same commit), exactly as written and in order. Those statements
     /// are what the user approved: the driver adds only what frames them and is not in the
-    /// list (`BEGIN`, the lock wait bound of `ddl::ddl_lock_timeout_secs`, `COMMIT` /
-    /// `ROLLBACK`, SQLite's `foreign_keys` around a rebuild). Nothing else runs on the
-    /// session meanwhile. The driver's obligations:
+    /// list (`BEGIN`, the lock wait bound of `ddl::ddl_lock_timeout_secs`, PostgreSQL's
+    /// table lock taken first and its idle-in-transaction bound, `COMMIT` / `ROLLBACK`,
+    /// SQLite's `foreign_keys` around a rebuild). Nothing else runs on the session
+    /// meanwhile. The driver's obligations:
     ///
     /// - **All or nothing** where `plan.transactional`: one transaction, rolled back at the
     ///   first statement the server refuses.
@@ -517,8 +536,10 @@ pub trait Session: SessionBase {
     ///   before it is sent.
     /// - **The table may have changed since `ddl_context`**: a driver that can lock the
     ///   table inside its transaction (PostgreSQL) reads the structure again there and
-    ///   refuses (`Invalid`) when it is no longer `ctx`, which closes the window between the
-    ///   read and the statements.
+    ///   refuses (`Invalid` [`ddl::STRUCTURE_CHANGED`], rolled back, nothing applied) when it
+    ///   is no longer `ctx`, which closes the window between the read and the statements.
+    ///   An equal context gives an equal plan (`ddl::plan` is a pure function of the context
+    ///   and the changes), so this is the check of the plan too.
     ///
     /// `Invalid` ([`ddl::not_available`]) where the driver does not edit structure (the
     /// default).
@@ -586,6 +607,36 @@ pub trait DocumentSession: SessionBase {
     /// account. Stopped by `reads_canceller` of `{schema: db, name: ""}` (no collection
     /// has an empty name).
     async fn database_stats(&self, _db: &str) -> AppResult<Option<DbStats>> {
+        Err(not_supported())
+    }
+    /// How the server runs the page `find_page(obj, q, offset, limit)` reads: the same
+    /// `find` (filter, sort, projection, collation, hint, skip and limit of that page),
+    /// explained, never anything else. Its execution statistics run the query, within its
+    /// `maxTimeMS`. One of the reads above: `reads_canceller(obj)` stops it.
+    async fn explain(
+        &self,
+        _obj: &ObjectRef,
+        _q: &DocumentQuery,
+        _offset: u64,
+        _limit: u32,
+    ) -> AppResult<ExplainResult> {
+        Err(not_supported())
+    }
+    /// Writes the documents `q` selects in `obj` (all of them, or one page of the table
+    /// view) in `format`, read through one cursor and sent as chunks on `out` (a bounded
+    /// channel: a slow reader slows the read down); `written` counts the documents written.
+    /// `Ok` only once the whole text was sent. Dropping the future stops the read and closes
+    /// the server's cursor; so does `out` closing (`Cancelled`). Not one of the reads of
+    /// `reads_canceller`: a file export is a transfer job with its own cancel.
+    async fn export(
+        &self,
+        _obj: &ObjectRef,
+        _q: &DocumentQuery,
+        _scope: ExportScope,
+        _format: &DocExportFormat,
+        _out: ChunkSender,
+        _written: Arc<std::sync::atomic::AtomicU64>,
+    ) -> AppResult<ExportSummary> {
         Err(not_supported())
     }
     /// Cancels the reads above in flight on `obj`, and nothing else where the driver can

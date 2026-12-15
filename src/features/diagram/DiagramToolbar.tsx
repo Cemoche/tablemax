@@ -1,4 +1,4 @@
-import { KeyRound, RotateCw, Scan, Table2, ZoomIn, ZoomOut } from "lucide-react";
+import { KeyRound, LayoutGrid, RotateCw, Scan, Table2, ZoomIn, ZoomOut } from "lucide-react";
 import type { ReactNode } from "react";
 import { useEffectiveShortcut } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
@@ -10,6 +10,7 @@ import { usePaneFocused } from "../workspace/paneContext";
 import { MAX_ZOOM, MIN_ZOOM } from "./metrics";
 
 const C = strings.diagram.canvas;
+const L = strings.diagram.layout;
 
 /** A button of the tab's toolbar (spec §5.2: 24 px controls in a 36 px bar), as the SQL tab's. */
 const btn =
@@ -34,6 +35,8 @@ export interface DiagramToolbarProps {
   onFit: () => void;
   onKeysOnly: () => void;
   onRefresh: () => void;
+  /** Forgets the saved positions, lays the diagram out again and fits it. */
+  onResetLayout: () => void;
   onOpen: () => void;
   /** Task 11's find field and neighbours controls, before the view group. */
   find?: ReactNode;
@@ -113,6 +116,16 @@ export function DiagramToolbar(props: DiagramToolbarProps) {
           {...tip(C.refreshHint, paneFocused ? reloadShortcut : null)}
         >
           <RotateCw {...ICON} />
+        </button>
+        <button
+          type="button"
+          data-focus-key="resetLayout"
+          className={btn}
+          onClick={props.onResetLayout}
+          {...tip(L.resetHint)}
+        >
+          <LayoutGrid {...ICON} />
+          {L.reset}
         </button>
       </div>
       <button

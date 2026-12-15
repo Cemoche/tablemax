@@ -1,6 +1,6 @@
 [package]
 name = "tablemax"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 description = "TableMax, a free desktop database client"
 authors = ["Cem Yildirim and the TableMax contributors"]
 license = "GPL-3.0-or-later"
@@ -75,12 +75,27 @@ data-encoding = "2.3"
 mongodb = { version = "3.9", default-features = false, features = ["compat-3-0-0", "rustls-tls", "dns-resolver", "socks5-proxy"] }
 # Byte search for the CSV reader (`transfer/csv_in.rs`); already in the tree.
 memchr = "2"
+# ClickHouse HTTP transport (`driver/clickhouse/http.rs`): hyper's low-level HTTP/1.1 client
+# over the app's own streams (`relay::Route`), TLS by tokio-rustls with ring only (no aws-lc,
+# no OpenSSL, no hyper-tls / hyper-rustls / reqwest). All already in the tree.
+hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+http-body-util = "0.1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+percent-encoding = "2"
+bytes = "1"
 
 [target.'cfg(unix)'.dependencies]
 # O_NOFOLLOW / O_NONBLOCK for reading settings.json through one handle (#53); already in the tree.
 libc = "0.2"
 # Asks a descriptor of this process for its socket addresses (peer.rs); already in the tree.
 socket2 = "0.6"
+
+[features]
+# Test-only: `Session::schema_graph_limited`, a schema graph read under limits a test
+# chooses (`driver::graph::GraphLimits`). Never in a release build: only the
+# dev-dependency below turns it on, for this crate's own unit and integration tests.
+test-hooks = []
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # `applicationShouldTerminate:` on tao's application delegate (terminate/macos.rs, #526): the
@@ -98,6 +113,8 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 dispatch2 = "0.3"
 
 [dev-dependencies]
+# This crate itself, with its test-only hooks (`[features]` above).
+tablemax = { path = ".", features = ["test-hooks"] }
 # Tauri's mock runtime: the app `menu::install` builds off macOS has no menu (menu.rs tests).
 tauri = { version = "2", features = ["test"] }
 # The accelerator parser Tauri's menus use (already in the tree through tauri, same features).

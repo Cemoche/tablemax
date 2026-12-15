@@ -1,0 +1,36 @@
+name: Advisories
+
+# Every day on main: a security advisory published AFTER a change merged still shows up, as a
+# failed scheduled run (the pull request check only fails for changes to the dependency files,
+# see the Hygiene job of ci.yml). Same pinned cargo-deny and pnpm audit as there
+# (scripts/check-advisories.sh); needs no token and no secret.
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    name: Advisories on main (cargo-deny, pnpm audit)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Rust advisories (cargo-deny, RustSec)
+        timeout-minutes: 3
+        env:
+          MODE: enforce
+        run: bash scripts/check-advisories.sh rust
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+      - name: npm advisories (pnpm audit --prod)
+        timeout-minutes: 3
+        env:
+          MODE: enforce
+        run: bash scripts/check-advisories.sh npm

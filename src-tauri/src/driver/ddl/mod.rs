@@ -178,6 +178,17 @@ pub enum DdlNote {
     /// under REAL), and a value a STRICT type cannot store fails the commit. Listed for an
     /// affinity change, and for any type change of a key column.
     ValuesConverted { columns: Vec<String> },
+    /// Foreign keys and CHECK constraints of the table that the commit drops along with a
+    /// dropped column (PostgreSQL drops them without `CASCADE` and without a word).
+    ConstraintsAffected { names: Vec<String> },
+    /// A serial column changes type and the sequence it owns keeps its own (PostgreSQL:
+    /// `ALTER COLUMN … TYPE` changes an identity's sequence, never a serial's): new values
+    /// still stop at the maximum of `type_name`.
+    SequenceTypeKept {
+        column: String,
+        sequence: String,
+        type_name: String,
+    },
 }
 
 /// The SQL of a commit, as the interface shows it before running it, and as it sends it
@@ -622,6 +633,7 @@ fn same_name(d: Dialect, a: &str, b: &str) -> bool {
 /// How a name appears in a message: quoted, at most [`SHOWN_NAME_CHARS`] characters (`…`
 /// after a longer one), control and format characters escaped (`\u{202e}`). A name that is
 /// only looked up is never length-checked, so a message stays short whatever it holds.
+/// Drivers use it too for the names in their structure messages.
 pub(crate) fn shown(name: &str) -> String {
     let mut out = String::from("\"");
     for (k, c) in name.chars().enumerate() {
@@ -703,6 +715,13 @@ pub fn plan(ctx: &DdlContext, ops: &[AlterOp]) -> AppResult<DdlPlan> {
     }
 }
 
+/// The refusal of a structure commit whose table (or session) is no longer the one its plan
+/// was written for: nothing ran. `SessionManager::structure_apply` returns it when the
+/// preview it plans differs from the approved one, and `Session::apply_ddl` when the
+/// structure it reads again under the table's lock differs from the context it was given.
+pub const STRUCTURE_CHANGED: &str =
+    "the table changed since this commit was reviewed: review the changes again";
+
 /// The refusal of a connection (or engine) that cannot edit structure yet.
 pub fn not_available() -> AppError {
     AppError::new(
@@ -710,6 +729,11 @@ pub fn not_available() -> AppError {
         "structure editing is not available for this connection",
     )
 }
+
+/// The refusal of a structure commit on a session with an open transaction: the DDL would
+/// commit it (MySQL / MariaDB) or run inside it. Nothing ran.
+pub const DDL_TX_OPEN: &str =
+    "a transaction is open on this connection: commit or roll it back first";
 
 #[cfg(test)]
 mod tests {
@@ -847,6 +871,14 @@ mod tests {
             DdlNote::ValuesConverted {
                 columns: vec!["c".into()],
             },
+            DdlNote::ConstraintsAffected {
+                names: vec!["t_f_fkey".into(), "t_f_check".into()],
+            },
+            DdlNote::SequenceTypeKept {
+                column: "id".into(),
+                sequence: "t_id_seq".into(),
+                type_name: "integer".into(),
+            },
         ];
         let plan = DdlPlan {
             statements: vec!["ALTER TABLE \"t\" DROP COLUMN \"f\"".into()],
@@ -862,7 +894,10 @@ mod tests {
                 {"kind": "nonTransactional"},
                 {"kind": "notStrictSqlMode"},
                 {"kind": "indexesAffected", "names": ["i"]},
-                {"kind": "valuesConverted", "columns": ["c"]}
+                {"kind": "valuesConverted", "columns": ["c"]},
+                {"kind": "constraintsAffected", "names": ["t_f_fkey", "t_f_check"]},
+                {"kind": "sequenceTypeKept", "column": "id", "sequence": "t_id_seq",
+                    "typeName": "integer"}
             ]
         });
         assert_eq!(serde_json::to_value(plan.preview()).unwrap(), preview_wire);

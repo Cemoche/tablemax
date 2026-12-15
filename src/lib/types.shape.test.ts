@@ -21,6 +21,8 @@ import type {
   ConsoleEvent,
   DbKeyspace,
   DbStats,
+  DocExportFormat,
+  DocExportRequest,
   DocFormat,
   DocumentPage,
   DocumentQuery,
@@ -28,6 +30,7 @@ import type {
   Dialect,
   DriverKind,
   ErrorKind,
+  ExplainResult,
   ExecEvent,
   FilePurpose,
   HistoryEntry,
@@ -60,6 +63,7 @@ import type {
   Settings,
   RowCount,
   SafeMode,
+  SavedFile,
   SchemaGraph,
   SshAuth,
   SslMode,
@@ -76,6 +80,7 @@ import type {
   WorkspaceInfo,
   XAxis,
 } from "./types";
+import type { SessionSecurity, TlsState } from "./types";
 import { RESIZE_DIRECTIONS, type ResizeDirection } from "./types";
 import type { ExportRequest, TransferEvent, TransferStart } from "./types";
 import type { RepairNotice } from "./types";
@@ -256,6 +261,60 @@ test("TransferEvent and TransferStart fixtures", () => {
   expect(Object.keys(start)).toEqual(["jobId", "fileName", "path"]);
 });
 
+// Literal JSON of the Rust serde test explain_wire_names (driver/mongo/explain.rs).
+test("ExplainResult fixture", () => {
+  const r: ExplainResult = JSON.parse(
+    '{"summary":{"returned":1,"docsExamined":2,"keysExamined":null,"millis":3,"indexes":["a_1"],"collectionScan":false,"inMemorySort":true,"summarised":true},"plan":[{"depth":0,"stage":"IXSCAN","index":"a_1"}],"planCut":false,"textsCut":false,"rawEjson":"{}","rawCut":false,"replyBytes":5,"stopped":null}',
+  );
+  expect(r).toEqual({
+    summary: {
+      returned: 1,
+      docsExamined: 2,
+      keysExamined: null,
+      millis: 3,
+      indexes: ["a_1"],
+      collectionScan: false,
+      inMemorySort: true,
+      summarised: true,
+    },
+    plan: [{ depth: 0, stage: "IXSCAN", index: "a_1" }],
+    planCut: false,
+    textsCut: false,
+    rawEjson: "{}",
+    rawCut: false,
+    replyBytes: 5,
+    stopped: null,
+  } satisfies ExplainResult);
+});
+
+// The JSON the Rust tests export_wire_names (driver/mongo/export.rs) and
+// requests_take_no_path_and_are_checked (transfer/documents.rs) read.
+test("DocExportRequest fixtures", () => {
+  const requests: DocExportRequest[] = [
+    {
+      object: { schema: "db", name: "orders" },
+      query: { filter: "{a: 1}", project: "", sort: "", collation: "", hint: "", skip: null, limit: null, maxTimeMs: null },
+      scope: { kind: "all" },
+      format: { kind: "csv", fields: ["_id", "a"] },
+    },
+    {
+      object: { schema: null, name: "orders" },
+      query: { filter: "", project: "", sort: "", collation: "", hint: "", skip: null, limit: null, maxTimeMs: null },
+      scope: { kind: "page", offset: 50, limit: 25 },
+      format: { kind: "jsonCanonical" },
+    },
+  ];
+  expect(JSON.parse(JSON.stringify(requests[0]))).toEqual({
+    object: { schema: "db", name: "orders" },
+    query: { filter: "{a: 1}", project: "", sort: "", collation: "", hint: "", skip: null, limit: null, maxTimeMs: null },
+    scope: { kind: "all" },
+    format: { kind: "csv", fields: ["_id", "a"] },
+  });
+  expect(requests[1].scope).toEqual({ kind: "page", offset: 50, limit: 25 });
+  const formats: DocExportFormat[] = [{ kind: "jsonRelaxed" }, { kind: "jsonCanonical" }, { kind: "csv", fields: [] }];
+  expect(formats.map((f) => f.kind)).toEqual(["jsonRelaxed", "jsonCanonical", "csv"]);
+});
+
 // transfer/export.rs ExportRequest: the same JSON as its Rust test request_shapes.
 test("ExportRequest fixtures", () => {
   const requests: ExportRequest[] = [
@@ -285,6 +344,7 @@ test("ExportRequest fixtures", () => {
 test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
   const info: WorkspaceInfo = JSON.parse(
     '{"workspaceId":"w","connectionId":"c","dialect":"sqlite","serverVersion":"3","database":null,' +
+      '"security":{"tls":"notApplicable","sshTunnel":false},' +
       '"capabilities":{"keyValue":false,"sqlEditor":true,"gridEditing":true,"routines":true,"ddl":true,"foreignKeys":true,' +
       '"documents":false,"databaseSwitch":false,"throughput":false,"structureEditing":false,"boards":false,"diagrams":false,' +
       '"users":false,"processes":false}}',
@@ -311,6 +371,11 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
   const docs: WorkspaceInfo = { ...info, dialect: null, capabilities: { ...caps, documents: true } };
   expect(docs.dialect).toBeNull();
   expect(info.database).toBeNull();
+  const security: SessionSecurity = info.security;
+  expect(security).toEqual({ tls: "notApplicable", sshTunnel: false });
+  // Every TlsState of driver/tls.rs (its serde test negotiated_state_follows_the_handshake_not_the_mode).
+  const states: TlsState[] = ["verified", "verifiedCa", "unverified", "off", "notApplicable", "unknown"];
+  expect(states).toHaveLength(6);
   const n: RowCount = { t: "estimate", v: 5 };
   expect(n.t).toBe("estimate");
   const c: ConnectionConfig = {
@@ -594,6 +659,13 @@ test("SchemaGraph (schema_graph)", () => {
   expect(note).toEqual({ kind: "columnsUnreadable", table: "vt", message: "no such module: m" });
 });
 
+// transfer/image.rs saved_file_serde_shape (diagram_export_save).
+test("SavedFile (diagram_export_save)", () => {
+  const saved: SavedFile = JSON.parse('{"fileName":"shop-diagram.png","bytes":1234}');
+  expect(Object.keys(saved)).toEqual(["fileName", "bytes"]);
+  expect(saved).toEqual({ fileName: "shop-diagram.png", bytes: 1234 });
+});
+
 // driver/mod.rs DriverKind::SqlServer and Dialect::SqlServer (both "sqlServer" on the wire),
 // flags.rs AppFlags.sqlserver.
 test("sql_server_shapes", () => {
@@ -813,7 +885,9 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
       {"kind":"nonTransactional"},
       {"kind":"notStrictSqlMode"},
       {"kind":"indexesAffected","names":["i"]},
-      {"kind":"valuesConverted","columns":["c"]}
+      {"kind":"valuesConverted","columns":["c"]},
+      {"kind":"constraintsAffected","names":["t_f_fkey","t_f_check"]},
+      {"kind":"sequenceTypeKept","column":"id","sequence":"t_id_seq","typeName":"integer"}
     ]
   }`);
   expect(preview.statements).toEqual([`ALTER TABLE "t" DROP COLUMN "f"`]);
@@ -822,12 +896,20 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
   if (affected.kind === "indexesAffected") expect(affected.names).toEqual(["i"]);
   const converted = notes[4];
   if (converted.kind === "valuesConverted") expect(converted.columns).toEqual(["c"]);
+  const constraints = notes[5];
+  if (constraints.kind === "constraintsAffected") expect(constraints.names).toEqual(["t_f_fkey", "t_f_check"]);
+  const sequence = notes[6];
+  if (sequence.kind === "sequenceTypeKept") {
+    expect([sequence.column, sequence.sequence, sequence.typeName]).toEqual(["id", "t_id_seq", "integer"]);
+  }
   expect(notes.map((n) => n.kind)).toEqual([
     "tableRebuild",
     "nonTransactional",
     "notStrictSqlMode",
     "indexesAffected",
     "valuesConverted",
+    "constraintsAffected",
+    "sequenceTypeKept",
   ]);
   const failed: StructureOutcome = JSON.parse(
     '{"applied":false,"failedIndex":1,"error":{"kind":"query","message":"boom"},"committed":0}',
