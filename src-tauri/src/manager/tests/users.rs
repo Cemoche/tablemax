@@ -295,6 +295,7 @@ fn insert(mgr: &SessionManager, id: &str, kind: DriverKind, browse: AnySession) 
             database_epoch: 0,
             counts: Counts::default(),
             database: None,
+            opened_database: None,
             traffic: Default::default(),
             measured: false,
             rate: Default::default(),

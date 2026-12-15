@@ -1,7 +1,7 @@
 # TableMax — 10-minute demo
 
-TableMax is a free, fast desktop client for PostgreSQL, MySQL, MariaDB and SQLite. This
-guide gets you a demo setup and walks through the best of v1. Shortcuts are written for
+TableMax is a free, fast desktop client for PostgreSQL, MySQL, MariaDB and SQLite, and reads
+MongoDB. This guide gets you a demo setup and walks through the best of v1. Shortcuts are written for
 Linux and Windows; on macOS, `Ctrl` is `⌘` and `Alt` is `⌥` (`Ctrl+Tab` and `Ctrl+Space`
 stay `Ctrl`).
 
@@ -13,17 +13,17 @@ the Tauri system packages (WebKitGTK 4.1).
 
 ```bash
 pnpm install
-bash scripts/test-dbs.sh up   # PostgreSQL, MySQL, MariaDB + an SSH server, in Docker
+bash scripts/test-dbs.sh up   # PostgreSQL, MySQL, MariaDB, MongoDB + an SSH server, in Docker
 pnpm tauri dev                # first start creates the app database; close the window
-pnpm demo:db                  # seeds a "shop" database and adds 4 demo connections
+pnpm demo:db                  # seeds a "shop" database and adds 5 demo connections
 pnpm tauri dev
 ```
 
 Instead of `pnpm tauri dev` you can install the `.deb` (`sudo apt install ./TableMax_*.deb`)
 and start `tablemax`. `pnpm demo:db` only adds the connections when TableMax has been started
 once and is closed. The demo connections are in the **Demo** group: **Demo · SQLite** (no
-password), and Postgres 16, MySQL 8 and MariaDB 11 (password `tablemax`, asked at each
-connect). **Demo · MariaDB 11** is tagged `prod`.
+password), and Postgres 16, MySQL 8, MariaDB 11 and MongoDB (password `tablemax`, asked at
+each connect). **Demo · MariaDB 11** is tagged `prod`.
 
 ## The tour
 
@@ -85,6 +85,20 @@ connect). **Demo · MariaDB 11** is tagged `prod`.
     left, choose `src-tauri/tests/fixtures/tableplus/all-with-passwords.tableplusconnection`,
     enter the export password `fixture-pass`, review the list (duplicates and SSH hosts are
     flagged) and click **Import *N* connections**.
+
+12. **MongoDB, read only.** Connect **Demo · MongoDB** (password `tablemax`) and pick the
+    `shop` database at the foot of the sidebar. Rest the pointer on `orders`: its tooltip
+    gives the documents, sizes and indexes. Open `orders`: the documents are sorted by `_id`,
+    and the tab says **Read only**. In **Filter**, type `{ status: 'paid', 'items.qty': { $gte: 2 } }`
+    and press **Find**; open **Options** and set **Sort** to `{ total: -1 }`. Switch the view
+    to **JSON**, then **Tree**: each value shows its BSON type (the prices are Decimal128).
+    Right-click a `customerId` cell and choose **Filter by this value**. **History** lists the
+    queries you ran; star one to keep it as a favorite. `Alt+2` shows the **Structure**: the
+    partial index `paid_by_customer`, the TTL index `pending_expiry`, the unique `number_unique`;
+    `customers` shows its `$jsonSchema` validation rules, and the view `paid_orders` its
+    pipeline. **Explain** shows that the filter scans the whole collection, and **Export…**
+    writes the query's documents to a JSON or CSV file. Nothing can be edited: TableMax
+    writes nothing to MongoDB.
 
 ## Make it yours
 

@@ -108,18 +108,20 @@ test("importConnectionUrl: one answer for the dialog and a paste in Host; an exp
   for (const url of ["sqlserver://sa:s3cret@db.example.com/shop", "  MSSQL://sa:s3cret@db.example.com/shop"]) {
     // As any unknown scheme: nothing names the engine, nothing of the URL is repeated.
     expect(importConnectionUrl(url, off)).toEqual({ error: strings.url.invalid });
-    expect(importConnectionUrl(url, { mongodb: true })).toEqual({ error: strings.url.invalid });
+    expect(importConnectionUrl(url, { redis: true, clickhouse: true })).toEqual({ error: strings.url.invalid });
     expect(importConnectionUrl(url, { sqlserver: true })).toMatchObject({
       ok: { config: { kind: "sqlServer", host: "db.example.com" }, password: "s3cret" },
     });
   }
-  // MongoDB too: a default build names neither the engine nor its flag (release audit).
-  for (const url of ["mongodb://u:s3cret@h/db", " mongodb+srv://u:s3cret@cluster.example.com/db"]) {
-    expect(importConnectionUrl(url, off), url).toEqual({ error: strings.url.invalid });
-  }
-  expect(importConnectionUrl("mongodb://u:s3cret@h/db", { mongodb: true })).toMatchObject({ ok: { password: "s3cret" } });
+  // MongoDB is in every build (#76): its URIs are taken without any flag.
+  expect(importConnectionUrl("mongodb://u:s3cret@h/db", off)).toMatchObject({
+    ok: { config: { kind: "mongoDb", host: "h" }, password: "s3cret" },
+  });
+  expect(importConnectionUrl(" mongodb+srv://u:s3cret@cluster.example.com/db", off)).toMatchObject({
+    ok: { config: { kind: "mongoDb", host: "cluster.example.com" }, password: "s3cret" },
+  });
   for (const url of ["https://u:s3cret@example.com/x", "sqlserver://sa:s3cret@srv\\SQLEXPRESS/shop", "not a url"]) {
-    const answer = importConnectionUrl(url, { mongodb: true, sqlserver: true });
+    const answer = importConnectionUrl(url, { sqlserver: true });
     expect(answer, url).toEqual({ error: strings.url.invalid });
   }
   // What a paste in Host takes for a URL: any scheme://, with or without a space before.
@@ -656,7 +658,7 @@ test("a ClickHouse URL's parameters: sslmode, ssh and ssh-auth only; anything el
 
 test("importConnectionUrl: a ClickHouse URL only with its flag; nothing else becomes a ClickHouse connection", () => {
   const url = "clickhouse://analyst:s3cret@ch.example.com:8443/events";
-  for (const flags of [{}, { mongodb: true, sqlserver: true, redis: true }]) {
+  for (const flags of [{}, { sqlserver: true, redis: true }]) {
     // As any unknown scheme: nothing names the engine, nothing of the URL is repeated.
     expect(importConnectionUrl(url, flags)).toEqual({ error: strings.url.invalid });
     expect(importConnectionUrl(`  CLICKHOUSE://ch.example.com`, flags)).toEqual({ error: strings.url.invalid });

@@ -309,7 +309,9 @@ impl Canceller for MyCanceller {
         let res = conn
             .query_drop(format!("KILL QUERY {}", self.conn_id))
             .await
-            .map_err(|e| map_err(&e, false));
+            // The KILL runs on a session that is open: a server's answer keeps its mapping
+            // there; only a transport failure is read as a failed attempt.
+            .map_err(|e| map_err(&e, matches!(e, MyError::Server(_))));
         // Recorded only once the KILL was delivered, tagged with the statement it targeted,
         // and uncounted before the disconnect: the statement may be waiting for it.
         if res.is_ok() {
@@ -320,6 +322,25 @@ impl Canceller for MyCanceller {
         res
     }
 }
+
+/// Server refusals met while connecting, by number (the text follows `lc_messages`, and the
+/// two servers number differently, so the union of both lists): none of them is fixed by a
+/// password, so they are `Connection`, not `Query` (nor `Auth`: no password prompt).
+/// - 1040 too many connections (`max_connections`), 1203 user over `max_user_connections`,
+///   1226 user over a resource limit (`max_user_connections`, `max_connections_per_hour`);
+/// - 1129 host blocked (`max_connect_errors`), 1130 host not allowed to connect;
+/// - 1053 server shutdown in progress, 3032 MySQL "server is in offline mode";
+/// - 1044 access denied to the default database, 1698 access denied where the password
+///   plays no part (`unix_socket` / `auth_socket`), 1251 and 1524 authentication method or
+///   plugin the server cannot use, 4151 (MariaDB) and 3118 (MySQL) account locked, 3159
+///   MySQL `require_secure_transport`.
+///
+/// 1045 stays `Auth` in both phases (the only one a password fixes). On an open session
+/// they keep the mapping below: 1226 may be a `max_questions` limit, 1044 / 1698 / 3159 a
+/// privilege on a statement, 1053 a lost link.
+const CONNECT_REFUSALS: [u16; 14] = [
+    1040, 1044, 1053, 1129, 1130, 1203, 1226, 1251, 1524, 1698, 3032, 3118, 3159, 4151,
+];
 
 /// Maps an error. `live` = the error happened on an established session, so a transport
 /// failure means the link is gone (ConnectionLost) rather than a failed connect attempt.
@@ -338,6 +359,8 @@ fn map_err(e: &MyError, live: bool) -> AppError {
                 1317 => ErrorKind::Cancelled,
                 // 1049 unknown database, 1094 unknown thread id (the target of a `KILL`).
                 1049 | 1094 => ErrorKind::NotFound,
+                // A refusal while connecting (see `CONNECT_REFUSALS`), before 1053 below.
+                code if !live && CONNECT_REFUSALS.contains(&code) => ErrorKind::Connection,
                 // 1053 server shutdown, 1927 MariaDB "Connection was killed",
                 // 4031 MySQL 8 "disconnected by the server because of inactivity".
                 2002 | 2003 | 2013 | 2006 | 1053 | 1927 | 4031 => ErrorKind::ConnectionLost,
@@ -6206,6 +6229,57 @@ mod tests {
         );
         let closed = map_err(&MyError::Driver(mysql_async::DriverError::ConnectionClosed), true);
         assert_eq!((closed.code, closed.sqlstate), (None, None));
+    }
+
+    /// #714: a server refusal met while connecting is `Connection` by its number (never its
+    /// text); on an open session every one of them keeps its mapping.
+    #[test]
+    fn connect_refusals_are_connection_errors_only_while_connecting() {
+        let server = |code: u16, state: &str, message: &str| {
+            MyError::Server(mysql_async::ServerError {
+                code,
+                message: message.into(),
+                state: state.into(),
+            })
+        };
+        // (code, state, message in another language, kind on an open session)
+        let refusals = [
+            (1040, "08004", "Trop de connexions", ErrorKind::Query),
+            (1044, "42000", "Accès refusé à la base", ErrorKind::Query),
+            (1053, "08S01", "Arrêt du serveur en cours", ErrorKind::ConnectionLost),
+            (1129, "HY000", "Hôte bloqué", ErrorKind::Query),
+            (1130, "HY000", "Hôte non autorisé", ErrorKind::Query),
+            (1203, "42000", "Trop de connexions pour l'utilisateur", ErrorKind::Query),
+            (1226, "42000", "Limite de ressource dépassée", ErrorKind::Query),
+            (1251, "08004", "Protocole d'authentification inconnu", ErrorKind::Query),
+            (1524, "HY000", "Plugin non chargé", ErrorKind::Query),
+            (1698, "28000", "Accès refusé", ErrorKind::Query),
+            (3032, "HY000", "Serveur en mode hors ligne", ErrorKind::Query),
+            (3118, "HY000", "Compte verrouillé", ErrorKind::Query),
+            (3159, "HY000", "Transport sécurisé requis", ErrorKind::Query),
+            (4151, "HY000", "Compte verrouillé", ErrorKind::Query),
+        ];
+        assert_eq!(refusals.len(), CONNECT_REFUSALS.len());
+        for (code, state, text, open) in refusals {
+            assert!(CONNECT_REFUSALS.contains(&code), "{code}");
+            let e = server(code, state, text);
+            let connecting = map_err(&e, false);
+            assert_eq!(connecting.kind, ErrorKind::Connection, "{code} while connecting");
+            // The server's own words and number are kept.
+            assert_eq!(connecting.message, text, "{code}");
+            assert_eq!(connecting.code, Some(code));
+            assert_eq!(connecting.sqlstate.as_deref(), Some(state));
+            assert_eq!(map_err(&e, true).kind, open, "{code} on an open session");
+        }
+        // Authentication stays authentication, in both phases; an unknown database too.
+        for live in [false, true] {
+            assert_eq!(map_err(&server(1045, "28000", "x"), live).kind, ErrorKind::Auth);
+            assert_eq!(map_err(&server(1049, "42000", "x"), live).kind, ErrorKind::NotFound);
+        }
+        // Another server error is not made a connection error by being met while connecting.
+        assert_eq!(map_err(&server(1064, "42000", "x"), false).kind, ErrorKind::Query);
+        // A refusal in the other phases' neighbours: 4031 stays a lost link.
+        assert_eq!(map_err(&server(4031, "HY000", "x"), true).kind, ErrorKind::ConnectionLost);
     }
 
     /// TLS refusals (#588): typed, in fixed texts, never mysql_async's or rustls' own.

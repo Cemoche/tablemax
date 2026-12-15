@@ -1,9 +1,12 @@
+import { Copy, Minus, Square } from "lucide-react";
 import { Component, type ErrorInfo, type MouseEvent, type ReactNode } from "react";
 import { ERROR_PANEL_BUTTON, boundedErrorText } from "../../lib/errorPanel";
 import * as ipc from "../../lib/ipc";
-import { reloadWindow } from "../../lib/reloadWindow";
+import { reloadWindow, reloadWindowWithoutSession } from "../../lib/reloadWindow";
 import { strings } from "../../lib/strings";
-import { hasSystemTitleBar } from "../../lib/windowFrame";
+import { hasSystemTitleBar, hasTrafficLights } from "../../lib/windowFrame";
+import { CopySavedQueries } from "./CopySavedQueries";
+import { ResizeGrips } from "./ResizeHandles";
 
 const S = strings.window;
 
@@ -13,6 +16,8 @@ interface State {
   /** Its bounded text ("" when it had none), shown only after Show details. */
   details: string;
   showDetails: boolean;
+  /** Frameless window maximized from the bar's button (the panel reads no store). */
+  maximized: boolean;
 }
 
 /**
@@ -34,7 +39,7 @@ interface State {
  * again and stops there.
  */
 export class RootErrorBoundary extends Component<{ children: ReactNode }, State> {
-  state: State = { failed: false, details: "", showDetails: false };
+  state: State = { failed: false, details: "", showDetails: false, maximized: false };
   private reloading = false;
 
   static getDerivedStateFromError(error: unknown): Partial<State> {
@@ -49,6 +54,22 @@ export class RootErrorBoundary extends Component<{ children: ReactNode }, State>
     if (this.reloading) return;
     this.reloading = true;
     void reloadWindow();
+  };
+
+  /** For a crash that comes back with the saved session: the same reload, no tabs restored. */
+  private reloadWithoutSession = () => {
+    if (this.reloading) return;
+    this.reloading = true;
+    void reloadWindowWithoutSession();
+  };
+
+  private minimize = () => void ipc.windowMinimize()?.catch(() => {});
+
+  private toggleMaximize = () => {
+    void ipc
+      .windowToggleMaximize()
+      ?.then((m) => this.setState({ maximized: m === true }))
+      .catch(() => {});
   };
 
   private close = () => {
@@ -66,27 +87,47 @@ export class RootErrorBoundary extends Component<{ children: ReactNode }, State>
   };
 
   render() {
-    const { failed, details, showDetails } = this.state;
+    const { failed, details, showDetails, maximized } = this.state;
+    const frameless = !hasSystemTitleBar();
+    // macOS keeps its native traffic lights and borders on a frameless window.
+    const ownButtons = frameless && !hasTrafficLights();
+    const maximizeLabel = maximized ? S.restore : S.maximize;
+    const barButton = "flex h-full w-11.5 items-center justify-center text-icon hover:bg-seg-sel outline-none focus-visible:focus-ring-inset";
     if (!failed) return this.props.children;
     return (
       <div className="fixed inset-0 flex flex-col bg-content text-text">
-        {!hasSystemTitleBar() && (
+        {frameless && (
           <div
             data-testid="root-error-bar"
             onMouseDown={this.drag}
-            className="flex h-13 shrink-0 items-center justify-center border-b border-sep bg-win font-semibold text-text-2 select-none"
+            className="relative flex h-13 shrink-0 items-center justify-center border-b border-sep bg-win font-semibold text-text-2 select-none"
           >
             {strings.appName}
+            {ownButtons && (
+              <div className="absolute inset-y-0 right-0 flex" onMouseDown={(e) => e.stopPropagation()}>
+                <button type="button" aria-label={S.minimize} onClick={this.minimize} className={barButton}>
+                  <Minus aria-hidden size={15} strokeWidth={1.25} />
+                </button>
+                <button type="button" aria-label={maximizeLabel} onClick={this.toggleMaximize} className={barButton}>
+                  {maximized ? <Copy aria-hidden size={13} strokeWidth={1.25} /> : <Square aria-hidden size={13} strokeWidth={1.25} />}
+                </button>
+              </div>
+            )}
           </div>
         )}
+        {ownButtons && !maximized && <ResizeGrips />}
         <div role="alert" className="flex min-h-0 flex-1 flex-col items-start gap-3 overflow-auto p-6">
           <p className="font-semibold">{S.failed}</p>
           <p className="max-w-prose">{S.failedLost}</p>
+          <p className="max-w-prose text-muted">{S.failedReloadWithoutSessionHint}</p>
           <p className="max-w-prose text-muted">{S.failedClose}</p>
           <div className="flex gap-2">
             {/* autoFocus: the first action takes the focus when the panel appears. */}
             <button type="button" autoFocus onClick={this.reload} className={ERROR_PANEL_BUTTON}>
               {S.failedReload}
+            </button>
+            <button type="button" onClick={this.reloadWithoutSession} className={ERROR_PANEL_BUTTON}>
+              {S.failedReloadWithoutSession}
             </button>
             <button type="button" onClick={this.close} className={ERROR_PANEL_BUTTON}>
               {S.failedCloseWindow}
@@ -95,6 +136,7 @@ export class RootErrorBoundary extends Component<{ children: ReactNode }, State>
               {showDetails ? S.failedHideDetails : S.failedShowDetails}
             </button>
           </div>
+          <CopySavedQueries />
           {showDetails && (
             <p
               data-testid="root-error-details"

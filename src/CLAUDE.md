@@ -81,10 +81,27 @@ The UI follows the redesign spec `docs/superpowers/specs/2026-10-19-tablemax-ui-
   from another is ABOVE it by layer, never by a bigger number. The shared primitives
   (ConfirmDialog, ContextMenu, GridContextMenu, MenuButton, TooltipLayer, ResizeHandles) carry
   their layer: their users add none.
-- A new dialog uses `z-modal`, a nested question `z-confirm`. A raw `z-50` / `-z-10` / `z-[n]` /
-  `z-(--x)` / inline `zIndex` / CSS `z-index` is refused by `src/styles/zIndex.test.ts`, except
-  the local cases of its allow-list (a sticky header, a drag handle inside a pane), the 15 LEGACY
-  overlays still on a raw number (to migrate: issue #708), and the Glide portal in `index.html`.
+- A new dialog uses `z-modal`, a toolbar or page popover `z-popover`, a nested question
+  `z-confirm`. A raw `z-50` / `-z-10` / `z-[n]` / `z-(--x)` / inline `zIndex` / CSS `z-index` is
+  refused by `src/styles/zIndex.test.ts`, except the LOCAL cases of its allow-list (a sticky
+  header, a drag handle inside a pane: each with its reason, none ever compared with an
+  overlay) and the Glide portal in `index.html`. The allow-list has no LEGACY part any more (#708).
+- Decisions (#708, #743). The Open anything palette is a dialog: `z-modal`. A context menu is
+  dismissed by any outside press, Escape and Tab, and ALSO by any dialog opening: every
+  transient overlay (context menus, popovers, menu buttons' lists) calls
+  `useDismissOnModalOpen` (`src/lib/transientOverlay.ts`), which listens to `onModalOpen`
+  (fired by `useFocusTrap`, so by every `useModalFocus` dialog and the palette; the tab switcher
+  fires it with `notifyModalOpen`). A new menu or popover uses it. It closes without moving the
+  focus (the dialog holds it) and registers a focus handoff: the dialog's `useRestoreFocus`
+  (and the palette) read the opener with `resolveOpener()`, which swaps a menu item that is
+  about to vanish for the element the menu took the focus from. Tooltips hide on any key press
+  and on a press; an SQL completion closes on `onModalOpen`; an open grid cell editor (Glide's
+  portal, 9999) is cancelled the same way (`DataGrid`). CodeMirror's `.cm-tooltip` (500) and
+  `.cm-panels` (300), and Glide's overlay portal (9999), are inside the editor and the grid and
+  sit above every layer on purpose, as the editors they belong to. The cell editor and the
+  focus after it are not verified in a real window. The #425 acceptance "ConfirmDialog over Quick Look / Settings" is asserted by layer
+  (`src/styles/stackingOrder.test.tsx`, `zLayer`); jsdom has no layout, so the visual check stays
+  manual.
 
 ## Keyboard shortcuts
 

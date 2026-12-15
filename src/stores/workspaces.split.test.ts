@@ -66,6 +66,7 @@ const info = (over: Partial<WorkspaceInfo> = {}): WorkspaceInfo => ({
   dialect: "postgres",
   serverVersion: "16",
   database: null,
+  target: "server-1",
   capabilities: PG_CAPS,
   ...over,
 });

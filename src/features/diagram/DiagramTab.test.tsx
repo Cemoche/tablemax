@@ -323,7 +323,7 @@ const richGraph = (names: { orders?: string; users?: string } = {}): SchemaGraph
   };
 };
 
-const area = () => screen.getByRole("group", { name: C.area });
+const area = () => screen.getByRole("listbox", { name: /^Diagram of schema / });
 const viewOf = () => useDiagramViews.getState().getView("d1");
 const frame = () => act(() => void env.flush());
 
@@ -392,7 +392,7 @@ test("laying_out_state_is_shown", async () => {
   render(<DiagramTab workspace={ws()} tab={TAB} />);
   await waitFor(() => expect(status()).toHaveTextContent(C.layingOut));
   // No canvas under it, and the layout can be stopped.
-  expect(screen.queryByRole("group", { name: C.area })).toBeNull();
+  expect(screen.queryByRole("listbox", { name: /^Diagram of schema / })).toBeNull();
   await user.click(button(S.cancel));
   expect(runs[0].signal.aborted).toBe(true);
   expect(status()).toHaveTextContent(C.layoutCancelled);
@@ -415,7 +415,7 @@ test("a_layout_that_fails_is_an_error_with_retry", async () => {
   vi.mocked(runLayout).mockRejectedValueOnce(new DOMException("could not be cloned", "DataCloneError"));
   render(<DiagramTab workspace={ws()} tab={TAB} />);
   expect(await screen.findByRole("alert")).toHaveTextContent(C.layoutFailed);
-  expect(screen.queryByRole("group", { name: C.area })).toBeNull();
+  expect(screen.queryByRole("listbox", { name: /^Diagram of schema / })).toBeNull();
   await userEvent.setup().click(button(S.retry));
   await waitFor(() => expect(area()).toBeInTheDocument());
   expect(screen.queryByRole("alert")).toBeNull();
@@ -426,7 +426,7 @@ test("an_empty_schema_says_so", async () => {
   vi.mocked(ipc.schemaGraph).mockResolvedValue(graph(0, 0));
   render(<DiagramTab workspace={ws()} tab={TAB} />);
   await waitFor(() => expect(status()).toHaveTextContent(C.empty));
-  expect(screen.queryByRole("group", { name: C.area })).toBeNull();
+  expect(screen.queryByRole("listbox", { name: /^Diagram of schema / })).toBeNull();
   expect(runLayout).not.toHaveBeenCalled();
   expect(button(S.reload)).toBeInTheDocument();
 });
@@ -513,6 +513,49 @@ test("a_drag_rebuilds_the_scene_once_at_the_drop", async () => {
   expect(viewOf().selected).toBeNull();
 });
 
+test("panning_dragging_hovering_and_keys_never_rebuild_the_model", async () => {
+  // #535: the model is made once per graph read; nothing the user does on the canvas
+  // (pan, drag and drop, hover, keyboard focus and moves, zoom) builds it again.
+  vi.mocked(ipc.schemaGraph).mockResolvedValue(richGraph());
+  render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await shown();
+  vi.mocked(buildModel).mockClear();
+  const start = headerOf("orders");
+  const at = (i: number, buttons = 1, button = 0) => ({ clientX: start.x + i, clientY: start.y + i, pointerId: 1, button, buttons });
+  // (a) 60 pan frames, with the middle button.
+  fireEvent.pointerDown(area(), at(0, 4, 1));
+  for (let i = 1; i <= 60; i++) {
+    fireEvent.pointerMove(area(), at(-i, 4, 1));
+    frame();
+  }
+  fireEvent.pointerUp(area(), at(-60, 0, 1));
+  // (b) a drag of 60 frames, dropped (the drop commits the positions once).
+  const header = headerOf("orders");
+  const drag = (i: number, buttons = 1) => ({ clientX: header.x + i * 2, clientY: header.y + i, pointerId: 1, button: 0, buttons });
+  fireEvent.pointerDown(area(), drag(0));
+  for (let i = 1; i <= 60; i++) {
+    fireEvent.pointerMove(area(), drag(i));
+    frame();
+  }
+  fireEvent.pointerUp(area(), drag(60, 0));
+  frame();
+  // (c) hover, on and off the tables, 20 times.
+  for (let i = 0; i < 20; i++) {
+    const p = i % 2 === 0 ? headerOf("users") : { x: 2, y: 2 };
+    fireEvent.pointerMove(area(), { clientX: p.x, clientY: p.y, pointerId: 1, button: 0, buttons: 0 });
+    frame();
+  }
+  // (d) 20 keyboard moves: focus moves and Shift + arrow table moves.
+  act(() => area().focus());
+  const keys = ["ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp"];
+  for (let i = 0; i < 20; i++) {
+    fireEvent.keyDown(area(), { key: keys[i % 4], shiftKey: i % 3 === 0 });
+    frame();
+  }
+  await act(async () => {});
+  expect(buildModel).not.toHaveBeenCalled();
+});
+
 test("the_zoom_is_announced_politely_once_it_settles", async () => {
   const user = userEvent.setup();
   render(<DiagramTab workspace={ws()} tab={TAB} />);
@@ -549,10 +592,17 @@ test("names_from_the_database_are_text_in_the_page", async () => {
     });
     expect(open.querySelector("img")).toBeNull();
     expect((open.textContent ?? "").length).toBeLessThan(300);
+    // The keyboard's option for the table clicked: a bounded text node too.
+    const option = within(area()).getByRole("option");
+    expect(option.children).toHaveLength(0);
+    expect((option.textContent ?? "").length).toBeLessThan(600);
   }
   expect(document.querySelector("img")).toBeNull();
-  // The canvas's own name says counts only.
-  expect(document.querySelector("canvas")).toHaveAccessibleName(strings.diagram.scene.canvasLabel(2, 3));
+  // The canvas is hidden; the area's name says the schema and the counts only.
+  expect(document.querySelector("canvas")).toHaveAttribute("aria-hidden", "true");
+  expect(screen.getByRole("listbox", { name: /^Diagram of schema / }).getAttribute("aria-label")).toMatch(
+    /: 2 tables, 3 relationships$/,
+  );
 });
 
 // closeTab and closeWorkspace drop the view BEFORE the tab leaves the store, so the canvas
