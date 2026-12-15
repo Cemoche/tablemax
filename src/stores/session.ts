@@ -18,6 +18,7 @@ import { tableLabel } from "../features/workspace/tabInfo";
 import { toAppError } from "../lib/errors";
 import * as ipc from "../lib/ipc";
 import { flushPending } from "../lib/pendingFlush";
+import { takeSessionSkip } from "../lib/skipSession";
 import { strings } from "../lib/strings";
 import { type FlushRequest, onFlushRequested } from "../lib/windowClose";
 import type { Dialect, DocumentQuery, DriverKind, Filter, FilterOp, ObjectRef, SortDir } from "../lib/types";
@@ -790,7 +791,8 @@ export async function restoreSession(): Promise<void> {
   try {
     let text: string | null = null;
     try {
-      text = await ipc.sessionLoad();
+      // "Reload without the session": start empty, the saved one stays on disk untouched.
+      if (!takeSessionSkip()) text = await ipc.sessionLoad();
     } catch {
       // Unreadable: start empty.
     }
@@ -1058,7 +1060,9 @@ export function startSessionAutosave(): () => void {
     for (const unsubscribe of unsubscribers) unsubscribe();
     if (scheduleSave === schedule) scheduleSave = null;
     window.removeEventListener("beforeunload", onUnload);
-    if (timer) clearTimeout(timer);
+    // A change planned for the next second is written now, not dropped: the tree may be
+    // unmounting because the window crashed (RootErrorBoundary), and nothing else saves it.
+    if (timer) void save();
     timer = null;
   };
 }

@@ -264,6 +264,11 @@ interface PendingState {
   applied: Record<string, number>;
   /** The grid's cell editor is open (Mod+S waits until it is closed). */
   editorOpen: Record<string, boolean>;
+  /**
+   * A cancel of the tab's running commit that did not stop it (refused, or the commit still
+   * ran at the backend's cancel deadline): what to tell the user, until that commit ends (#437).
+   */
+  cancelFailures: Record<string, string>;
   setEditorOpen: (tabId: string, open: boolean) => void;
   // The mutations return false (addInsert: null) while a commit runs, and those taking an
   // `object` also when the tab's changes belong to another table: nothing changes then.
@@ -312,7 +317,10 @@ interface PendingState {
    * commit ended it unlocks the tab, and a loaded page clears `outcomeUnknown`.
    */
   pageSettled: (tabId: string, epoch: number, ok: boolean) => void;
-  /** Asks the backend to cancel the tab's running commit (no-op when none runs). */
+  /**
+   * Asks the backend to cancel the tab's running commit (no-op when none runs). Never
+   * rejects: a cancel that did not stop that commit goes to `cancelFailures`.
+   */
   cancelCommit: (tabId: string, workspaceId: string) => Promise<void>;
   /**
    * Applies every change in one transaction (never two at once for a tab); refused (false,
@@ -433,6 +441,8 @@ export function refusedEntry<T>(list: readonly T[], err: AppError): { entry: T; 
 }
 
 export const usePendingChanges = create<PendingState>((set, get) => {
+  /** Commits started per tab: tells a commit from the next one of the same tab. */
+  const commitRuns = new Map<string, number>();
   const tab = (tabId: string) => get().tabs[tabId] ?? EMPTY;
   const locked = (tabId: string) =>
     get().committing[tabId] === true ||
@@ -543,6 +553,10 @@ export const usePendingChanges = create<PendingState>((set, get) => {
       if (s.tabs[tabId] === undefined) return s;
       const committingIn = { ...s.committingIn };
       let tabs = s.tabs;
+      // A cancel answered later belongs to the commit it was sent for (`cancelCommit`).
+      if (on) commitRuns.set(tabId, (commitRuns.get(tabId) ?? 0) + 1);
+      const cancelFailures = { ...s.cancelFailures };
+      delete cancelFailures[tabId];
       if (on) committingIn[workspaceId] = tabId;
       else if (committingIn[workspaceId] === tabId) {
         delete committingIn[workspaceId];
@@ -554,7 +568,7 @@ export const usePendingChanges = create<PendingState>((set, get) => {
           ]),
         );
       }
-      return { tabs, committing: { ...s.committing, [tabId]: on }, committingIn };
+      return { tabs, committing: { ...s.committing, [tabId]: on }, committingIn, cancelFailures };
     });
   /** A commit failed: `message` on the change `changeId`, or on the tab when null. */
   const failCommit = (tabId: string, changeId: string | null, message: string) =>
@@ -837,6 +851,7 @@ export const usePendingChanges = create<PendingState>((set, get) => {
     epoch: {},
     applied: {},
     editorOpen: {},
+    cancelFailures: {},
 
     // Closed: no entry (an editor unmounting after its tab was dropped leaves nothing behind).
     setEditorOpen: (tabId, open) =>
@@ -971,6 +986,7 @@ export const usePendingChanges = create<PendingState>((set, get) => {
           epoch: omit(s.epoch),
           applied: omit(s.applied),
           editorOpen: omit(s.editorOpen),
+          cancelFailures: omit(s.cancelFailures),
           structureCommits: omit(s.structureCommits),
           structureReviews: omit(s.structureReviews),
         };
@@ -1020,7 +1036,15 @@ export const usePendingChanges = create<PendingState>((set, get) => {
 
     cancelCommit: async (tabId, workspaceId) => {
       if (get().committing[tabId] !== true) return;
-      await ipc.changesCancel(workspaceId);
+      const run = commitRuns.get(tabId);
+      try {
+        await ipc.changesCancel(workspaceId);
+      } catch (e) {
+        // Answered after that commit ended: nothing left to stop.
+        if (get().committing[tabId] !== true || commitRuns.get(tabId) !== run) return;
+        const message = strings.grid.cancelCommitFailed(toAppError(e).message);
+        set((s) => ({ cancelFailures: { ...s.cancelFailures, [tabId]: message } }));
+      }
     },
 
     commit: async (tabId, workspaceId, object) => {

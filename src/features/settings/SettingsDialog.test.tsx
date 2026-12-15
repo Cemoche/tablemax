@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { KEYMAP_ACTIONS, actionCapability, useAction } from "../../lib/keymap";
+import { formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
 import type { Workspace } from "../../stores/workspaces";
 import { sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
@@ -1039,4 +1040,62 @@ test("closing the dialog gives the focus back to the element that opened it", as
   unmount();
   expect(opener).toHaveFocus();
   opener.remove();
+});
+
+test("text_field_key_note (#377): a binding text fields edit with is saved, and the row says it acts outside them only", async () => {
+  await setupKeymap();
+  const rowDetails = strings.keymap["grid.rowDetails"];
+  const row = screen.getByText(rowDetails).closest("li") as HTMLElement;
+  expect(within(row).queryByRole("status")).toBeNull();
+  await userEvent.click(changeButton(rowDetails));
+  await userEvent.keyboard("{Control>}a{/Control}");
+  expect(ipc.settingsSet).toHaveBeenCalledWith({ ...DEFAULT_SETTINGS, keymap: { "grid.rowDetails": "Mod+A" } });
+  expect(within(row).getByRole("status")).toHaveTextContent(strings.settings.textFieldKeyNote("Ctrl+A"));
+  // A combination no field edits with: no note.
+  await userEvent.click(changeButton(rowDetails));
+  await userEvent.keyboard("{Control>}{Shift>}y{/Shift}{/Control}");
+  expect(within(row).queryByRole("status")).toBeNull();
+});
+
+test("text_field_key_note (#377): macOS's Emacs Ctrl+B gets the note there, not elsewhere", async () => {
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "grid.addRow": "Ctrl+B" } }, confirmed: DEFAULT_SETTINGS });
+  platform.mac = true;
+  const { unmount } = render(<SettingsDialog onClose={() => {}} />);
+  await openSection(SEC.keymap);
+  const label = strings.keymap["grid.addRow"];
+  let row = screen.getByText(label).closest("li") as HTMLElement;
+  expect(within(row).getByRole("status")).toHaveTextContent(strings.settings.textFieldKeyNote(formatShortcut("Ctrl+B", true)));
+  unmount();
+  platform.mac = false;
+  await setupKeymap();
+  row = screen.getByText(label).closest("li") as HTMLElement;
+  expect(within(row).queryByRole("status")).toBeNull();
+});
+
+test("text_field_key_note (#377): no note for the filter bar's keys, which the bar reads in its own fields", async () => {
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "filters.add": "Mod+ArrowLeft" } }, confirmed: DEFAULT_SETTINGS });
+  await setupKeymap();
+  const row = screen.getByText(strings.keymap["filters.add"]).closest("li") as HTMLElement;
+  expect(within(row).queryByRole("status")).toBeNull();
+});
+
+test("text_field_key_note (#377): every text-field combination of a row is named, and an AltGr one says it depends on the layout", async () => {
+  useSettings.setState({
+    settings: { ...DEFAULT_SETTINGS, keymap: { "grid.addRow": "Mod+A Mod+Z Ctrl+Alt+E" } },
+    confirmed: DEFAULT_SETTINGS,
+  });
+  await setupKeymap();
+  const row = screen.getByText(strings.keymap["grid.addRow"]).closest("li") as HTMLElement;
+  const notes = within(row).getAllByRole("status");
+  // Ctrl+A is also the grid's select all: both notes show.
+  expect(notes.map((n) => n.textContent)).toEqual([
+    strings.settings.shortcutCollision(strings.settings.gridKeysOwner),
+    strings.settings.textFieldKeyNote("Ctrl+A, Ctrl+Z"),
+    strings.settings.textFieldKeyLayoutNote("Ctrl+Alt+E"),
+  ]);
+  // Each combination's button is described by its notes.
+  const buttons = within(row).getAllByRole("button", { name: /Change shortcut/ });
+  expect(buttons[0].getAttribute("aria-describedby")).toBe(`${notes[0].id} ${notes[1].id}`);
+  expect(buttons[1].getAttribute("aria-describedby")).toBe(notes[1].id);
+  expect(buttons[2].getAttribute("aria-describedby")).toBe(notes[2].id);
 });
