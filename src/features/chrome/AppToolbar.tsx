@@ -149,7 +149,7 @@ function WorkspaceTools({
   const cfg = useConnections((s) => s.items.find((c) => c.id === workspace.connectionId));
   const toggleSidebar = useWorkspaces((s) => s.toggleSidebar);
   const sidebarVisible = useWorkspaces((s) => s.sidebarVisible);
-  const openQueryTab = useWorkspaces((s) => s.openQueryTab);
+  const requestQueryTab = useWorkspaces((s) => s.requestQueryTab);
   const connected = workspace.status === "connected";
   const caps = capabilitiesOf(workspace);
   const tab = workspace.tabs.find((x) => x.id === workspace.activeTabId) ?? null;
@@ -397,7 +397,7 @@ function WorkspaceTools({
             type="button"
             aria-label={t.sql}
             {...sqlHint}
-            onClick={() => openQueryTab(workspace.id)}
+            onClick={() => requestQueryTab(workspace.id)}
             className={`${iconButton} w-auto px-2.5 font-sans text-xs font-bold tracking-wide`}
           >
             <span aria-hidden>{t.sqlText}</span>
@@ -409,7 +409,7 @@ function WorkspaceTools({
             type="button"
             aria-label={strings.console.openConsole}
             {...consoleHint}
-            onClick={() => openQueryTab(workspace.id)}
+            onClick={() => requestQueryTab(workspace.id)}
             className={iconButton}
           >
             <SquareTerminal aria-hidden {...ICON} />

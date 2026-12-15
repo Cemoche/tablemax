@@ -68,7 +68,7 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
   const closeTab = useWorkspaces((s) => s.closeTab);
   const closeOtherTabs = useWorkspaces((s) => s.closeOtherTabs);
   const pinTab = useWorkspaces((s) => s.pinTab);
-  const openQueryTab = useWorkspaces((s) => s.openQueryTab);
+  const requestQueryTab = useWorkspaces((s) => s.requestQueryTab);
   const toggleSplit = useWorkspaces((s) => s.toggleSplit);
   const moveTabToOtherPane = useWorkspaces((s) => s.moveTabToOtherPane);
   const committing = usePendingChanges((s) => s.committing);
@@ -171,7 +171,7 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
   };
 
   const menuItems = (tabId: string): MenuItem[] => [
-    ...(queryTabs ? [{ label: S.tabMenu.newTab, run: () => own(() => openQueryTab(id)) }] : []),
+    ...(queryTabs ? [{ label: S.tabMenu.newTab, run: () => own(() => requestQueryTab(id)) }] : []),
     ...(committing[tabId] === true ? [] : [{ label: S.tabMenu.close, run: () => close(tabId) }]),
     ...(tabs.length > 1
       ? [
