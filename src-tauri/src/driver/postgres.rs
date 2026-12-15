@@ -208,8 +208,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for TlsOnly<S> {
                 let mut one = ReadBuf::new(&mut byte);
                 ready!(Pin::new(&mut self.io).poll_read(cx, &mut one))?;
                 match one.filled() {
-                    // Closed: tokio-postgres fails on the short read.
-                    [] => Poll::Ready(Ok(())),
+                    // The peer closed instead of agreeing to TLS: same meaning, same text,
+                    // as an "N" answer.
+                    [] => Poll::Ready(Err(tls_refused())),
                     [b'S'] => {
                         self.phase = TlsPhase::Tls;
                         buf.put_slice(&byte);
@@ -407,8 +408,10 @@ impl Canceller for PgCanceller {
                     self.send_on(relay::connect_server(host, *port).await?, host)
                         .await
                 }
-                // PostgreSQL runs no TLS on a Unix socket, so a session there is never
-                // encrypted; should one be, tokio-postgres' own cancel cannot be held to TLS.
+                // Unreachable today: the client crate cannot do TLS on a Unix socket, so a
+                // session there is never encrypted. Kept (failing closed) as a guard against
+                // a future change, not for a reachable case: tokio-postgres' own cancel
+                // cannot be held to TLS.
                 CancelTo::Socket if self.tls_only => {
                     Err(AppError::new(ErrorKind::Connection, CANCEL_NEEDS_TLS))
                 }
@@ -3889,6 +3892,98 @@ mod tests {
         let mut seen = Vec::new();
         server.read_to_end(&mut seen).await.unwrap();
         assert!(seen.is_empty(), "{seen:?}");
+    }
+
+    /// An old server answers the SSL request with an ErrorResponse ('E'): refused, with the
+    /// fixed text, and nothing more goes out.
+    #[tokio::test]
+    async fn tls_only_stream_refuses_an_error_response_answer() {
+        let (ours, mut server) = tokio::io::duplex(64);
+        let mut s = TlsOnly::new(ours);
+        s.write_all(&SSL_REQUEST).await.unwrap();
+        server.write_all(b"Eoops").await.unwrap();
+        let mut answer = [0u8; 1];
+        let refused = s.read_exact(&mut answer).await.unwrap_err();
+        assert_eq!(refused.to_string(), CANCEL_NEEDS_TLS);
+        assert!(s.write_all(&[0, 0, 0, 16, 4, 210, 22, 46]).await.is_err());
+        drop(s);
+        let mut seen = Vec::new();
+        server.read_to_end(&mut seen).await.unwrap();
+        assert_eq!(seen, SSL_REQUEST);
+    }
+
+    /// The peer closes instead of answering: refused with the same fixed text as "N".
+    #[tokio::test]
+    async fn tls_only_stream_refuses_eof_in_the_answer_phase() {
+        let (ours, mut server) = tokio::io::duplex(64);
+        let mut s = TlsOnly::new(ours);
+        s.write_all(&SSL_REQUEST).await.unwrap();
+        let mut sent = [0u8; 8];
+        server.read_exact(&mut sent).await.unwrap();
+        drop(server);
+        let mut answer = [0u8; 1];
+        let refused = s.read_exact(&mut answer).await.unwrap_err();
+        assert_eq!(refused.to_string(), CANCEL_NEEDS_TLS);
+        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+    }
+
+    /// "N" is refused with the fixed text.
+    #[tokio::test]
+    async fn tls_only_stream_refuses_an_n_answer() {
+        let (ours, mut server) = tokio::io::duplex(64);
+        let mut s = TlsOnly::new(ours);
+        s.write_all(&SSL_REQUEST).await.unwrap();
+        server.write_all(b"N").await.unwrap();
+        let mut answer = [0u8; 1];
+        let refused = s.read_exact(&mut answer).await.unwrap_err();
+        assert_eq!(refused.to_string(), CANCEL_NEEDS_TLS);
+    }
+
+    /// "S" followed in the SAME read by extra bytes: the guard reads exactly one byte, so
+    /// the rest stays unread for the TLS layer (here it is the next thing a read returns).
+    /// That is the safe outcome: no byte injected in clear text before the handshake is
+    /// taken as protocol data, the class of CVE-2021-23222 (the guard never hands rustls
+    /// anything beyond the "S" before the handshake runs).
+    #[tokio::test]
+    async fn tls_only_stream_reads_one_byte_of_the_answer() {
+        let (ours, mut server) = tokio::io::duplex(64);
+        let mut s = TlsOnly::new(ours);
+        s.write_all(&SSL_REQUEST).await.unwrap();
+        server.write_all(b"Sextra").await.unwrap();
+        let mut first = [0u8; 16];
+        let n = s.read(&mut first).await.unwrap();
+        assert_eq!(&first[..n], b"S", "exactly the answer byte");
+        let mut rest = [0u8; 5];
+        s.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"extra");
+    }
+
+    /// A write while the server's answer is awaited is refused, and nothing reaches it.
+    #[tokio::test]
+    async fn tls_only_stream_refuses_a_write_in_the_answer_phase() {
+        let (ours, mut server) = tokio::io::duplex(64);
+        let mut s = TlsOnly::new(ours);
+        s.write_all(&SSL_REQUEST).await.unwrap();
+        assert!(s.write_all(b"more").await.is_err());
+        drop(s);
+        let mut seen = Vec::new();
+        server.read_to_end(&mut seen).await.unwrap();
+        assert_eq!(seen, SSL_REQUEST);
+    }
+
+    /// A first write that is not a prefix of the SSL request is refused before any byte
+    /// goes out, also when it starts like it and then differs.
+    #[tokio::test]
+    async fn tls_only_stream_refuses_a_non_prefix_write_before_sending() {
+        for bad in [&[0u8, 0, 0, 8, 4, 210, 22, 46][..], &[0u8, 0, 0, 9][..], b"x"] {
+            let (ours, mut server) = tokio::io::duplex(64);
+            let mut s = TlsOnly::new(ours);
+            assert!(s.write_all(bad).await.is_err(), "{bad:?}");
+            drop(s);
+            let mut seen = Vec::new();
+            server.read_to_end(&mut seen).await.unwrap();
+            assert!(seen.is_empty(), "{bad:?} reached the inner stream: {seen:?}");
+        }
     }
 
     /// The server accepts TLS: from its "S" on, bytes pass both ways untouched.

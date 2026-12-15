@@ -10,7 +10,7 @@
 mod common;
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -480,6 +480,11 @@ async fn pinned_mode_alone_never_falls_back_to_clear_text() {
 
 // ---- #664: the cancel connection of a session ----
 
+/// The SSLRequest: length 8, code 80877103.
+const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
+/// The CancelRequest code, 80877102.
+const CANCEL_REQUEST_CODE: [u8; 4] = [0x04, 0xd2, 0x16, 0x2e];
+
 /// A proxy that relays every connection as is until [`CancelStripper::strip`] is on; from
 /// then on it answers "N" to the SSL request of each new connection, keeps whatever the
 /// client then sends in clear text (the cancel request: the backend's pid and its secret
@@ -488,6 +493,8 @@ struct CancelStripper {
     addr: SocketAddr,
     strip: Arc<AtomicBool>,
     seen: Arc<Mutex<Vec<u8>>>,
+    /// Stripped connections whose handler has finished reading.
+    finished: Arc<AtomicUsize>,
 }
 
 impl CancelStripper {
@@ -496,11 +503,13 @@ impl CancelStripper {
         let addr = listener.local_addr().unwrap();
         let strip = Arc::new(AtomicBool::new(false));
         let seen: Arc<Mutex<Vec<u8>>> = Arc::default();
-        let (st, se) = (strip.clone(), seen.clone());
+        let finished: Arc<AtomicUsize> = Arc::default();
+        let (st, se, fin) = (strip.clone(), seen.clone(), finished.clone());
         tokio::spawn(async move {
             while let Ok((mut client, _)) = listener.accept().await {
                 let stripping = st.load(Ordering::SeqCst);
                 let seen = se.clone();
+                let finished = fin.clone();
                 tokio::spawn(async move {
                     if !stripping {
                         if let Ok(mut server) = TcpStream::connect(upstream).await {
@@ -508,22 +517,40 @@ impl CancelStripper {
                         }
                         return;
                     }
-                    let mut request = [0u8; 8];
-                    if client.read_exact(&mut request).await.is_err() {
-                        return;
-                    }
-                    assert_eq!(request, [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f], "SSLRequest");
-                    if client.write_all(b"N").await.is_err() {
-                        return;
-                    }
-                    let mut rest = Vec::new();
-                    let read = client.read_to_end(&mut rest);
-                    let _ = tokio::time::timeout(Duration::from_secs(5), read).await;
-                    seen.lock().unwrap().extend_from_slice(&rest);
+                    // Every byte the client sends in clear is recorded, the SSL request
+                    // included; nothing is asserted in this detached task (a panic here
+                    // would be swallowed): the test body asserts on `seen`.
+                    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                        let mut got = 0usize;
+                        let mut answered = false;
+                        let mut chunk = [0u8; 256];
+                        loop {
+                            match client.read(&mut chunk).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    seen.lock().unwrap().extend_from_slice(&chunk[..n]);
+                                    got += n;
+                                }
+                            }
+                            if got >= 8 && !answered {
+                                answered = true;
+                                if client.write_all(b"N").await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    })
+                    .await;
+                    finished.fetch_add(1, Ordering::SeqCst);
                 });
             }
         });
-        CancelStripper { addr, strip, seen }
+        CancelStripper {
+            addr,
+            strip,
+            seen,
+            finished,
+        }
     }
 }
 
@@ -566,9 +593,22 @@ async fn pg_cancel_of_an_encrypted_prefer_session_never_goes_out_in_clear_text()
             assert_eq!(refused.kind, ErrorKind::Connection, "{what}: {}", refused.message);
             assert!(refused.message.contains("TLS"), "{what}: {}", refused.message);
             ran.unwrap_or_else(|e| panic!("{what}: the statement did not run to its end: {e:?}"));
+            // The proxy's task has read to the end of the cancel connection (bounded wait),
+            // so the assertions below cannot pass on a race.
+            let mut waited = 0;
+            while proxy.finished.load(Ordering::SeqCst) < 1 {
+                assert!(waited < 100, "{what}: the proxy never finished reading");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                waited += 1;
+            }
+            let seen = proxy.seen.lock().unwrap().clone();
+            assert_eq!(
+                seen, SSL_REQUEST,
+                "{what}: only the SSLRequest may go out in clear text"
+            );
             assert!(
-                proxy.seen.lock().unwrap().is_empty(),
-                "{what}: bytes sent in clear text after the server declined TLS"
+                !seen.windows(4).any(|w| w == CANCEL_REQUEST_CODE),
+                "{what}: the CancelRequest code went out in clear text"
             );
             s.close().await.unwrap();
         }
