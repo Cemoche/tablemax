@@ -198,6 +198,32 @@ test("cancel button calls sqlCancel while running and disappears on batchFinishe
   expect(screen.getByText("Cancelled")).toBeInTheDocument();
 });
 
+test("a cancel that fails is said in the tab while the query still runs, and goes when the run ends (#437)", async () => {
+  await setup("select pg_sleep(60)");
+  await runAll();
+  const status = within(screen.getByRole("toolbar", { name: strings.query.toolbarLabel })).getByRole("status");
+  const timedOut = { kind: "connection", message: "cancel timed out: the statement is still running" };
+  vi.mocked(ipc.sqlCancel).mockRejectedValueOnce(timedOut);
+  await userEvent.click(await screen.findByRole("button", { name: strings.query.cancel }));
+  await waitFor(() => expect(status).toHaveTextContent(strings.query.cancelFailed(timedOut.message)));
+  // Still running: Cancel stays.
+  expect(screen.getByRole("button", { name: strings.query.cancel })).toBeInTheDocument();
+  // The statement ends on its own: the failure no longer holds.
+  act(() => emit({ event: "batchFinished", data: { cancelled: false } }));
+  expect(status).toBeEmptyDOMElement();
+});
+
+test("a cancel failure answered after the run ended is not shown (#437)", async () => {
+  await setup("select pg_sleep(60)");
+  await runAll();
+  let reject: (e: unknown) => void = () => {};
+  vi.mocked(ipc.sqlCancel).mockReturnValueOnce(new Promise((_, r) => (reject = r)));
+  await userEvent.click(await screen.findByRole("button", { name: strings.query.cancel }));
+  act(() => emit({ event: "batchFinished", data: { cancelled: true } }));
+  await act(async () => reject({ kind: "connection", message: "cancel request timed out" }));
+  expect(screen.queryByText(/cancel request timed out/)).toBeNull();
+});
+
 test("Ctrl+Enter runs the statement under the cursor, Ctrl+Shift+Enter everything", async () => {
   await setup("select 1; select 2");
   const ed = screen.getByLabelText("SQL editor");
