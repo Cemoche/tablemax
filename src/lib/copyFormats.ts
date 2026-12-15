@@ -1,8 +1,9 @@
 import { bytesLiteral, qualifiedObject, quoteIdent, quoteString } from "./sqlIdent";
 import type { CellValue, Dialect, ObjectRef } from "./types";
 
-// Copy formats for a grid selection. TSV/CSV/JSON are display copies: a truncated value
-// (longText, partial bytes) is emitted as its preview. INSERT never emits a partial value.
+// Copy formats for a grid selection. The grid's copies load truncated values whole first
+// or refuse (#436, features/grid/fullCopy.ts), so these never see one there; given one,
+// TSV/CSV/JSON emit its preview and INSERT skips its row (never a partial value).
 
 /** A bytes value is complete only when its hex preview covers every byte. */
 const bytesComplete = (v: { len: number; hexPreview: string }) => v.hexPreview.length === v.len * 2;

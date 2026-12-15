@@ -28,6 +28,8 @@ export function noteText(note: DdlNote): string {
       return c.notes.notStrictSqlMode;
     case "indexesAffected":
       return c.notes.indexesAffected(listedNames(note.names));
+    case "valuesConverted":
+      return c.notes.valuesConverted(listedNames(note.columns));
     case "constraintsAffected":
       return c.notes.constraintsAffected(listedNames(note.names));
     case "sequenceTypeKept":
@@ -35,6 +37,12 @@ export function noteText(note: DdlNote): string {
         shownName(String(note.column)),
         shownName(String(note.sequence)),
         shownName(String(note.typeName)),
+      );
+    case "constraintDropped":
+      return c.notes.constraintDropped(
+        shownName(String(note.index)),
+        shownName(String(note.constraint)),
+        note.exclusion === true,
       );
     default:
       return c.notes.unknown(shownName(String((note as { kind: unknown }).kind)));

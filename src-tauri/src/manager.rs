@@ -56,6 +56,8 @@ use crate::driver::dml::{
     build_probe, nothing_sent, render_preview, suggests_schema_change,
 };
 use crate::driver::cancel::StatementCancel;
+use crate::driver::tls::TlsState;
+use crate::driver::keyvalue::KeyValueSession;
 use crate::driver::graph::SchemaGraph;
 use crate::driver::processes::{
     self, KillAction, KillOutcome, KillOutcomeKind, KillStatement, KillTarget, ProcessList,
@@ -122,6 +124,8 @@ pub const RETRY_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// `cancel` when the statement still runs at [`CANCEL_TIMEOUT`].
 pub const CANCEL_TIMED_OUT: &str = "cancel timed out: the statement is still running";
+/// A cancel loop whose first send got no answer from the driver before its deadline.
+pub const CANCEL_REQUEST_TIMED_OUT: &str = "cancel request timed out";
 const POLL: Duration = Duration::from_millis(10);
 /// Upper bound on opening an SSH tunnel (config, connect, key exchange, auth), so a
 /// stalled server cannot hold a workspace (and its close) forever.
@@ -249,6 +253,11 @@ struct Workspace {
     /// The workspace's traffic is counted (see [`counted`]).
     measured: bool,
     rate: RateWindow,
+    /// The TLS state the frontend was last given (#641): the weakest of the connections
+    /// opened since the workspace's open or its last Reconnect. Later connections are opened
+    /// under [`driver::tls::SslMode::pinned`] and refused when weaker ([`admit_later`]), so it never
+    /// promises more than a live connection of the workspace has.
+    tls: TlsState,
 }
 
 /// Control flags of one `changes_apply`, installed in its workspace while it runs.
@@ -360,32 +369,62 @@ impl Drop for EndCount<'_> {
 
 /// Calls `send` (a cancel, when there is something to cancel) every
 /// [`CANCEL_RESEND_INTERVAL`] until `finished`, for at most [`CANCEL_TIMEOUT`]. `Ok` once
-/// finished; at the deadline the work still runs, so it is an error: the last cancel error
-/// if any, else Connection [`CANCEL_TIMED_OUT`].
+/// finished; at the deadline the work still runs, so it is an error (see [`resend_until`]).
 async fn resend_cancel<F, Fut>(finished: &AtomicBool, send: F) -> AppResult<()>
 where
     F: Fn() -> Fut,
     Fut: Future<Output = AppResult<()>>,
 {
+    resend_until(|| finished.load(SeqCst), send).await
+}
+
+/// Records one send of a cancel loop, cut at the loop's deadline, in `last` (the driver's
+/// last answer, `None` until it answered once). A send cut by the deadline is no answer:
+/// it counts, as [`CANCEL_REQUEST_TIMED_OUT`], only when the driver never answered at
+/// all; a re-send in flight at the deadline must not replace a real answer (#645, #646).
+pub(crate) fn record_cancel_answer(
+    last: &mut Option<AppResult<()>>,
+    sent: Result<AppResult<()>, tokio::time::error::Elapsed>,
+) {
+    match sent {
+        Ok(answer) => *last = Some(answer),
+        Err(_) if last.is_none() => {
+            *last = Some(Err(AppError::new(
+                ErrorKind::Connection,
+                CANCEL_REQUEST_TIMED_OUT,
+            )));
+        }
+        Err(_) => {}
+    }
+}
+
+/// The manager's cancel loop: calls `send` every [`CANCEL_RESEND_INTERVAL`] until
+/// `done()`, for at most [`CANCEL_TIMEOUT`]. `Ok` once done; at the deadline the work still
+/// runs, so it is an error: the driver's last refusal if its last answer was one,
+/// [`CANCEL_REQUEST_TIMED_OUT`] if it never answered, else Connection
+/// [`CANCEL_TIMED_OUT`] ([`record_cancel_answer`]).
+async fn resend_until<D, F, Fut>(done: D, send: F) -> AppResult<()>
+where
+    D: Fn() -> bool,
+    F: Fn() -> Fut,
+    Fut: Future<Output = AppResult<()>>,
+{
     let deadline = Instant::now() + CANCEL_TIMEOUT;
-    let mut last_err = None;
-    while !finished.load(SeqCst) {
+    let mut last = None;
+    while !done() {
         let now = Instant::now();
         if now >= deadline {
-            return Err(
-                last_err.unwrap_or_else(|| AppError::new(ErrorKind::Connection, CANCEL_TIMED_OUT))
-            );
+            return Err(match last {
+                Some(Err(e)) => e,
+                _ => AppError::new(ErrorKind::Connection, CANCEL_TIMED_OUT),
+            });
         }
-        last_err = match tokio::time::timeout(deadline - now, send()).await {
-            Ok(Ok(())) => None,
-            Ok(Err(e)) => Some(e),
-            Err(_) => Some(AppError::new(
-                ErrorKind::Connection,
-                "cancel request timed out",
-            )),
-        };
+        record_cancel_answer(
+            &mut last,
+            tokio::time::timeout(deadline - now, send()).await,
+        );
         let next = (now + CANCEL_RESEND_INTERVAL).min(deadline);
-        while !finished.load(SeqCst) && Instant::now() < next {
+        while !done() && Instant::now() < next {
             tokio::time::sleep(POLL).await;
         }
     }
@@ -401,6 +440,8 @@ struct Reconnect {
     /// The workspace's switched-to database; see [`Workspace::database`].
     database: Option<String>,
     traffic: Arc<Traffic>,
+    /// See [`Workspace::tls`].
+    tls: TlsState,
 }
 
 impl Reconnect {
@@ -711,6 +752,31 @@ async fn connect(
     driver::connect_with(&params, flags).await
 }
 
+/// A later connection of a workspace (browse rebuild, query, job or board session; #641),
+/// kept only when it is not weaker than the state the frontend was given (`recorded`,
+/// [`Workspace::tls`]): nothing reports it, so a weaker one would leave the indicator
+/// promising more than the workspace has. Closed and refused (`TlsUnavailable`) otherwise.
+/// Opened under [`driver::tls::SslMode::pinned`], none is expected to be weaker: this holds for any
+/// driver that reports its state.
+///
+/// The state is read before connecting: a Reconnect that completes meanwhile may raise it.
+/// Every registration of a later connection therefore checks again, under the state lock
+/// ([`weaker_than_shown`]).
+async fn admit_later(session: AnySession, recorded: TlsState) -> AppResult<AnySession> {
+    if session.base().tls_state().is_weaker_than(recorded) {
+        let _ = close_bounded(session).await;
+        return Err(driver::tls::tls_unavailable());
+    }
+    Ok(session)
+}
+
+/// Whether `session` is weaker than the state the workspace shows ([`Workspace::tls`]), as
+/// read under the state lock at registration (#641): a query, job or board session whose
+/// connect started before a Reconnect raised that state must not be kept.
+fn weaker_than_shown(ws: &Workspace, session: &dyn Session) -> bool {
+    session.tls_state().is_weaker_than(ws.tls)
+}
+
 /// The checks of the experimental engines (SQL Server, ClickHouse, MongoDB, Redis) on
 /// `cfg`: its flag in `flags`, then what its driver does not take. To save, to test and
 /// to open. Other drivers pass.
@@ -943,9 +1009,14 @@ fn current_database_sql(kind: DriverKind) -> Option<&'static str> {
 
 /// The database a freshly opened browse connection is on: the configured one, else (for
 /// PostgreSQL and SQL Server, see [`current_database_sql`]) asked from the server. Best
-/// effort: `None` when unknown.
+/// effort: `None` when unknown. Redis: the schema of its logical database (`db3`, `db0`
+/// when none is set), the one the workspace opens on.
 async fn opened_database(cfg: &ConnectionConfig, browse: &AnySession) -> Option<String> {
     use crate::value::CellValue;
+    if cfg.kind == DriverKind::Redis {
+        let index = non_empty(cfg.database.as_deref()).unwrap_or("0").parse().ok()?;
+        return Some(driver::redis::key::schema_name(index));
+    }
     if let Some(db) = non_empty(cfg.database.as_deref()) {
         return Some(db.to_string());
     }
@@ -983,8 +1054,8 @@ fn ssh_of(cfg: &ConnectionConfig) -> Option<&SshSettings> {
 /// even if another cancel loop is already active), then sends the driver cancel and
 /// re-sends it every [`CANCEL_RESEND_INTERVAL`] until the in-flight statement
 /// returns, for at most [`CANCEL_TIMEOUT`]. On timeout the request stays recorded (the
-/// batch stops after the statement) but the statement still runs, so it is an error: the
-/// last canceller error if any, else Connection [`CANCEL_TIMED_OUT`]. Only the re-send
+/// batch stops after the statement) but the statement still runs, so it is an error (as
+/// in [`resend_until`]: a re-send cut by the deadline is no answer). Only the re-send
 /// loop is deduplicated: a cancel made while another one re-sends waits for that loop and
 /// has the same contract (Ok once the statement returned, else Connection
 /// [`CANCEL_TIMED_OUT`]).
@@ -1007,29 +1078,11 @@ async fn request_cancel(entry: &SqlSession) -> AppResult<()> {
     // waits for the loop, so a late re-send cannot hit its first statement.
     entry.resend_loops.fetch_add(1, SeqCst);
     let _end = EndResendLoop(entry, &ctl);
-    let deadline = Instant::now() + CANCEL_TIMEOUT;
-    let mut last_err = None;
-    while ctl.in_statement.load(SeqCst) {
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(
-                last_err.unwrap_or_else(|| AppError::new(ErrorKind::Connection, CANCEL_TIMED_OUT))
-            );
-        }
-        last_err = match tokio::time::timeout(deadline - now, entry.canceller.cancel()).await {
-            Ok(Ok(())) => None,
-            Ok(Err(e)) => Some(e),
-            Err(_) => Some(AppError::new(
-                ErrorKind::Connection,
-                "cancel request timed out",
-            )),
-        };
-        let next = (now + CANCEL_RESEND_INTERVAL).min(deadline);
-        while ctl.in_statement.load(SeqCst) && Instant::now() < next {
-            tokio::time::sleep(POLL).await;
-        }
-    }
-    Ok(())
+    resend_until(
+        || !ctl.in_statement.load(SeqCst),
+        || entry.canceller.cancel(),
+    )
+    .await
 }
 
 /// Stops whatever runs on the session, then closes its connection ([`close_bounded`]):
@@ -1719,6 +1772,7 @@ impl SessionManager {
             database,
             security: SessionSecurity::of(&browse, tunnel.is_some()),
         };
+        let tls = info.security.tls;
         let unclaimed = opening.settle(
             &info.workspace_id,
             Workspace {
@@ -1739,6 +1793,7 @@ impl SessionManager {
                 traffic,
                 measured,
                 rate: RateWindow::default(),
+                tls,
             },
         );
         if let Some(ws) = unclaimed {
@@ -1869,7 +1924,7 @@ impl SessionManager {
             }
         }
         let browse = self.browse_any(workspace_id).await?;
-        let (config, switched, tunneled) = {
+        let (config, switched, security) = {
             let st = self.state();
             let ws = st
                 .workspaces
@@ -1878,7 +1933,10 @@ impl SessionManager {
             (
                 ws.config.clone(),
                 ws.database.clone(),
-                ws.browse_tunnel.is_some(),
+                SessionSecurity {
+                    tls: ws.tls,
+                    ssh_tunnel: ws.browse_tunnel.is_some(),
+                },
             )
         };
         let database = match switched {
@@ -1891,7 +1949,7 @@ impl SessionManager {
             dialect: browse.sql().ok().map(|s| s.dialect()),
             capabilities: workspace_capabilities(&config),
             server_version: browse.base().server_version(),
-            security: SessionSecurity::of(&browse, tunneled),
+            security,
             database,
         })
     }
@@ -1944,6 +2002,7 @@ impl SessionManager {
             slot: ws.tunnel.clone(),
             database: ws.database.clone(),
             traffic: ws.traffic.clone(),
+            tls: ws.tls,
         })
     }
 
@@ -2040,9 +2099,23 @@ impl SessionManager {
         // too, so a switch that ran while we waited is seen, and none can run until the
         // swap below.
         let database = self.workspace_database(workspace_id)?;
+        // A Reconnect (#123) renegotiates and reports the new state; any other rebuild is
+        // silent: pinned, and refused when weaker (#641). Read under the slot lock, which a
+        // Reconnect's own rebuild holds too.
+        let (recorded, reported) = {
+            let st = self.state();
+            let ws = st
+                .workspaces
+                .get(workspace_id)
+                .ok_or_else(|| workspace_not_found(workspace_id))?;
+            (ws.tls, ws.reconnecting)
+        };
         let mut cfg = r.config.clone();
         if let Some(db) = &database {
             cfg.database = Some(db.clone());
+        }
+        if !reported {
+            cfg.ssl.mode = cfg.ssl.mode.pinned(recorded);
         }
         let tunnel = match ssh_of(&r.config) {
             Some(_) => Some(
@@ -2066,9 +2139,17 @@ impl SessionManager {
             Some(&r.traffic),
         )
         .await?;
+        let fresh = if reported {
+            fresh
+        } else {
+            admit_later(fresh, recorded).await?
+        };
         let old = {
             let mut st = self.state();
             st.workspaces.get_mut(workspace_id).map(|ws| {
+                if reported {
+                    ws.tls = fresh.base().tls_state();
+                }
                 ws.browse_tunnel = tunnel;
                 ws.browse_lost = false;
                 if ws.database != database {
@@ -2113,6 +2194,21 @@ impl SessionManager {
         self.on_browse_any(workspace_id, |b| {
             let sql = b.sql().cloned();
             async move { read(sql?).await }
+        })
+        .await
+    }
+
+    /// [`Self::on_browse_any`] for a read that needs a key-value session (`Invalid`
+    /// without it): the key browser of a Redis workspace.
+    pub async fn on_key_value<T, F, Fut>(&self, workspace_id: &str, read: F) -> AppResult<T>
+    where
+        F: Fn(Arc<dyn KeyValueSession>) -> Fut,
+        Fut: Future<Output = AppResult<T>>,
+    {
+        let read = &read;
+        self.on_browse_any(workspace_id, |b| {
+            let kv = b.key_value().cloned();
+            async move { read(kv?).await }
         })
         .await
     }
@@ -2650,6 +2746,9 @@ impl SessionManager {
             Some(ws) if own_database && ws.database.is_some() => {
                 Some(AppError::new(ErrorKind::Invalid, DATABASE_SWITCHED))
             }
+            Some(ws) if weaker_than_shown(ws, session.as_ref()) => {
+                Some(driver::tls::tls_unavailable())
+            }
             Some(_) => None,
         };
         match refused {
@@ -2668,7 +2767,9 @@ impl SessionManager {
         database: Option<&str>,
     ) -> AppResult<Arc<dyn Session>> {
         let mut r = self.reconnect_material(workspace_id)?;
-        if driver::capabilities(r.config.kind).documents {
+        let caps = driver::capabilities(r.config.kind);
+        // Refused before connecting: the other families have no SQL session.
+        if caps.documents || caps.key_value {
             return Err(AppError::new(
                 ErrorKind::Invalid,
                 "not supported by this connection",
@@ -2692,6 +2793,8 @@ impl SessionManager {
         if let Some(db) = database {
             r.config.database = Some(db.to_string());
         }
+        // Silent: nothing reports this connection's state (#641).
+        r.config.ssl.mode = r.config.ssl.mode.pinned(r.tls);
         let password = self.resolve_password(&opened, r.password).await?;
         let tunnel = self
             .live_tunnel(workspace_id, &opened, &r.slot, r.ssh_secret, &r.traffic)
@@ -2704,7 +2807,7 @@ impl SessionManager {
             Some(&r.traffic),
         )
         .await?;
-        sql_only(session).await
+        sql_only(admit_later(session, r.tls).await?).await
     }
 
     async fn register_sql_session(
@@ -2720,6 +2823,9 @@ impl SessionManager {
                 // It may have gone through the tunnel the reconnect is closing.
                 Some(ws) if ws.reconnecting => {
                     Some(AppError::new(ErrorKind::Invalid, RECONNECT_RUNNING))
+                }
+                Some(ws) if weaker_than_shown(ws, session.as_ref()) => {
+                    Some(driver::tls::tls_unavailable())
                 }
                 Some(ws) => {
                     ws.sql_sessions.push(id.clone());
@@ -3624,6 +3730,7 @@ impl SessionManager {
         // swap, so none can start in between.
         let tunnel_used = tunnel.is_some();
         let mut during_commit = false;
+        let mut recorded = fresh.base().tls_state();
         let swapped = {
             let mut st = self.state();
             st.workspaces.get_mut(workspace_id).and_then(|ws| {
@@ -3633,6 +3740,10 @@ impl SessionManager {
                 }
                 ws.browse_tunnel = tunnel;
                 ws.browse_lost = false;
+                // The query sessions opened before the switch stay (#641): the state shown
+                // is the weakest since the open or the last Reconnect.
+                ws.tls = ws.tls.weakest(recorded);
+                recorded = ws.tls;
                 ws.database = Some(database.to_string());
                 // Table metadata is keyed by (schema, name) only: another database's
                 // `public.users` must not reuse this one's columns and row key.
@@ -3656,7 +3767,10 @@ impl SessionManager {
         };
         // Board sessions follow the workspace's database (spec M3): closed, reopened by
         // the board on the new one.
-        let security = SessionSecurity::of(&fresh, tunnel_used);
+        let security = SessionSecurity {
+            tls: recorded,
+            ssh_tunnel: tunnel_used,
+        };
         let boards = board_sessions::take(&mut self.state(), workspace_id);
         self.catalogs.invalidate(workspace_id);
         let _ = close_bounded(old).await;
@@ -4879,6 +4993,96 @@ mod tests {
             .unwrap()
     }
 
+    /// #641: a later connection that connected under the state read before a Reconnect
+    /// raised it is refused when it registers, in every registration path (query tab, job,
+    /// board), and nothing of it is kept. Deterministic: the session is connected first,
+    /// then the state shown is raised, as a Reconnect completing in between would.
+    #[tokio::test]
+    async fn later_connection_weaker_than_the_state_shown_is_refused_at_registration() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await;
+        let id = ws.workspace_id.as_str();
+        let set_shown = |tls| fx.mgr.state().workspaces.get_mut(id).unwrap().tls = tls;
+        let database = fx.mgr.state().workspaces[id].database.clone();
+        // A SQLite session is `notApplicable`, which ranks below any TLS.
+        let connected = || driver::sqlite::connect_sqlite(&fx.db_path);
+
+        let (query, job, board) = (
+            connected().await.unwrap(),
+            connected().await.unwrap(),
+            connected().await.unwrap(),
+        );
+        set_shown(TlsState::Unverified);
+        let refused = fx.mgr.register_sql_session(id, query).await.unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::TlsUnavailable);
+        let refused = fx.mgr.keep_job_session(id, job, false).await.err().unwrap();
+        assert_eq!(refused.kind, ErrorKind::TlsUnavailable);
+        let refused = fx
+            .mgr
+            .register_board(id, board, database.clone(), false)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.kind, ErrorKind::TlsUnavailable);
+        assert!(fx.mgr.state().workspaces[id].sql_sessions.is_empty());
+
+        // At the state shown, each one is kept.
+        set_shown(TlsState::NotApplicable);
+        fx.mgr
+            .register_sql_session(id, connected().await.unwrap())
+            .await
+            .unwrap();
+        assert!(
+            fx.mgr
+                .keep_job_session(id, connected().await.unwrap(), false)
+                .await
+                .is_ok()
+        );
+        fx.mgr
+            .register_board(id, connected().await.unwrap(), database, false)
+            .await
+            .unwrap();
+        fx.mgr.close_workspace(id).await.unwrap();
+    }
+
+    /// #641: the backstop alone (no pin can help a driver that does not take TLS options):
+    /// a later connection weaker than the recorded state is closed and refused.
+    #[tokio::test]
+    async fn admit_later_refuses_a_session_weaker_than_recorded() {
+        let fx = fixture();
+        let open = || async {
+            AnySession::Sql(driver::sqlite::connect_sqlite(&fx.db_path).await.unwrap())
+        };
+        for recorded in [TlsState::Unverified, TlsState::VerifiedCa, TlsState::Verified] {
+            let refused = admit_later(open().await, recorded).await.err().unwrap();
+            assert_eq!(refused.kind, ErrorKind::TlsUnavailable, "{recorded:?}");
+        }
+        for recorded in [TlsState::NotApplicable, TlsState::Unknown, TlsState::Off] {
+            assert!(admit_later(open().await, recorded).await.is_ok(), "{recorded:?}");
+        }
+    }
+
+    /// #641: the silent browse rebuild goes through the backstop: with a state shown above
+    /// what the new connection has, the rebuild is refused and the lost one stays lost.
+    #[tokio::test]
+    async fn silent_browse_rebuild_weaker_than_shown_is_refused() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await;
+        let id = ws.workspace_id.as_str();
+        {
+            let mut st = fx.mgr.state();
+            let w = st.workspaces.get_mut(id).unwrap();
+            w.tls = TlsState::Unverified;
+            w.browse_lost = true;
+        }
+        let refused = fx.mgr.browse_any(id).await.err().unwrap();
+        assert_eq!(refused.kind, ErrorKind::TlsUnavailable);
+        assert!(fx.mgr.state().workspaces[id].browse_lost);
+        // Back at the state it really has, it rebuilds.
+        fx.mgr.state().workspaces.get_mut(id).unwrap().tls = TlsState::NotApplicable;
+        fx.mgr.browse_any(id).await.unwrap();
+        fx.mgr.close_workspace(id).await.unwrap();
+    }
+
     /// Collects events; `rx` yields a copy of each summary as it is emitted.
     struct Collector {
         events: Arc<Mutex<Vec<String>>>,
@@ -5222,6 +5426,7 @@ mod tests {
                 unique: primary,
                 primary,
                 definition: None,
+                owner: None,
             };
             TableInfo {
                 object: items(),
@@ -5481,14 +5686,21 @@ mod tests {
             let fx = fixture();
             let s = ddl_workspace(&fx);
             prod(&fx);
-            let ops = two_ops();
-            let shown = preview(&fx, &ops).await;
-            // Meanwhile another client made the index a constraint's: same changes, other SQL.
+            // A third index, dropped too: the drops follow the table's index order.
             s.change(|ctx| {
-                if let DialectContext::Postgres(pg) = &mut ctx.dialect {
-                    pg.constraint_indexes.push("items_name_idx".into());
-                }
+                let mut note = ctx.info.indexes[1].clone();
+                note.name = "items_note_idx".into();
+                note.columns = vec!["note".into()];
+                ctx.info.indexes.push(note);
             });
+            let mut ops = two_ops();
+            ops.push(AlterOp::DropIndex {
+                name: "items_note_idx".into(),
+            });
+            let shown = preview(&fx, &ops).await;
+            // Meanwhile another client re-created the indexes in the other order: same
+            // changes, other SQL. (A constraint taking an index is refused outright, #639.)
+            s.change(|ctx| ctx.info.indexes.swap(1, 2));
             seed_caches(&fx, &["items"]);
             let e = commit(&fx, &ops, true, Some(&approval(&shown)))
                 .await
@@ -5507,7 +5719,7 @@ mod tests {
             assert!(!cached(&fx, "items") && !catalog_cached(&fx));
             // Any difference counts: fewer, more, reordered, padded, none.
             let now = preview(&fx, &ops).await;
-            assert_eq!(now.len(), 2);
+            assert_eq!(now.len(), 3);
             assert_ne!(now, shown);
             let wrong: Vec<Vec<String>> = vec![
                 now[..1].to_vec(),
@@ -5731,6 +5943,7 @@ mod tests {
                     unique: false,
                     primary: false,
                     definition: None,
+                    owner: None,
                 })
             });
             let now = seen(&fx, &ops).await;
@@ -6398,14 +6611,14 @@ mod tests {
 
     /// A reconnect closes the workspace's SQL sessions all at once, as a close does: two
     /// stuck ones cost one cancel bound and one close bound, not one each. (The stub's
-    /// rebuild is refused at once, a Redis connection without its driver, so the time
-    /// measured is the close phase.)
+    /// rebuild is refused at once, a Redis connection with a TLS mode Redis does not
+    /// offer, so the time measured is the close phase.)
     #[tokio::test(start_paused = true)]
     async fn reconnect_closes_its_sessions_concurrently() {
         let fx = fixture();
         let stuck = || Arc::new(StubbornSession::new(HOUR, Duration::ZERO, Arc::default()));
         insert_stub_workspace(&fx.mgr, "w-stub", stuck());
-        fx.mgr.state().workspaces.get_mut("w-stub").unwrap().config = redis_cfg();
+        fx.mgr.state().workspaces.get_mut("w-stub").unwrap().config = refused_redis_cfg();
         let mut sids = Vec::new();
         for _ in 0..2 {
             let sid = fx
@@ -6433,14 +6646,14 @@ mod tests {
         }
     }
 
-    /// A key-value (Redis) workspace takes the same path: while its driver cannot connect
+    /// A key-value (Redis) workspace takes the same path: when its connection is refused
     /// the reconnect is refused cleanly, the workspace left open as after a lost connection
     /// (flag cleared, the next attempt gets the same answer) and closable.
     #[tokio::test]
     async fn a_redis_workspace_reconnect_is_refused_cleanly() {
         let fx = fixture();
         meta_workspace(&fx, "r1");
-        fx.mgr.state().workspaces.get_mut("r1").unwrap().config = redis_cfg();
+        fx.mgr.state().workspaces.get_mut("r1").unwrap().config = refused_redis_cfg();
         let e = fx.mgr.reconnect_workspace("r1").await.unwrap_err();
         assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
         {
@@ -7605,6 +7818,7 @@ mod tests {
                 traffic: Default::default(),
                 measured: false,
                 rate: Default::default(),
+                tls: Default::default(),
             },
         );
         calls
@@ -7857,6 +8071,7 @@ mod tests {
                 traffic: Default::default(),
                 measured: false,
                 rate: Default::default(),
+                tls: Default::default(),
             },
         );
     }
@@ -8057,6 +8272,7 @@ mod tests {
                 traffic: Default::default(),
                 measured: false,
                 rate: Default::default(),
+                tls: Default::default(),
             },
         );
         let err = fx.mgr.open_job_session("w-docs").await.err().unwrap();
@@ -8229,6 +8445,7 @@ mod tests {
                 traffic: Default::default(),
                 measured: false,
                 rate: Default::default(),
+                tls: Default::default(),
             },
         );
         calls
@@ -8429,6 +8646,52 @@ mod tests {
         })
         .await;
         assert!(none.is_ok());
+    }
+
+    /// Every cancel loop of the manager (`resend_cancel`; `request_cancel` runs the same
+    /// [`resend_until`]): a re-send cut by the deadline is no answer of the driver (#646,
+    /// the rule of #645). Each send takes 150 ms, so one is in flight at the 5 s deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_resend_cut_by_the_deadline_keeps_the_accurate_message() {
+        const TAKES: Duration = Duration::from_millis(150);
+        assert!(!CANCEL_TIMEOUT.as_millis().is_multiple_of(TAKES.as_millis()));
+        let sends = AtomicUsize::new(0);
+        let started = Instant::now();
+        let e = resend_cancel(&AtomicBool::new(false), || async {
+            sends.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(TAKES).await;
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(started.elapsed(), CANCEL_TIMEOUT);
+        assert!(sends.load(Ordering::SeqCst) > 1);
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Connection, CANCEL_TIMED_OUT)
+        );
+        // Every send refused, the last one cut: the refusal is what is reported.
+        let e = resend_cancel(&AtomicBool::new(false), || async {
+            tokio::time::sleep(TAKES).await;
+            Err(AppError::new(ErrorKind::Connection, "refused"))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(e.message, "refused");
+        // The first send never answered: the request itself timed out.
+        let sends = AtomicUsize::new(0);
+        let e = resend_cancel(&AtomicBool::new(false), || async {
+            sends.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(2 * CANCEL_TIMEOUT).await;
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Connection, CANCEL_REQUEST_TIMED_OUT)
+        );
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10070,6 +10333,14 @@ mod tests {
         c
     }
 
+    /// A Redis connection refused before anything is dialed, with the experimental flag
+    /// on or off (`TLS` mode `Prefer`, which Redis does not offer).
+    fn refused_redis_cfg() -> ConnectionConfig {
+        let mut c = redis_cfg();
+        c.ssl.mode = SslMode::Prefer;
+        c
+    }
+
     #[test]
     fn redis_config_checks() {
         let ok = redis_cfg();
@@ -10258,6 +10529,7 @@ mod tests {
             traffic,
             measured,
             rate: RateWindow::default(),
+            tls: Default::default(),
         }
     }
 
@@ -10665,5 +10937,191 @@ mod tests {
         assert!(!diagrams_on(DriverKind::MongoDb, Some("diagrams,mongodb")));
         assert!(!diagrams_on(DriverKind::MongoDb, None));
         assert!(!diagrams_on(DriverKind::Redis, Some("diagrams")));
+    }
+
+    /// A session of neither SQL family: keys or documents, whatever the trait defaults
+    /// say, with a fixed element count and two databases.
+    struct NonSqlStub;
+
+    #[async_trait]
+    impl SessionBase for NonSqlStub {
+        fn server_version(&self) -> String {
+            "stub 1".into()
+        }
+        async fn list_schemas(&self) -> AppResult<Vec<String>> {
+            Ok(vec!["db0".into(), "db1".into()])
+        }
+        async fn list_objects(&self, _schema: Option<&str>) -> AppResult<Vec<DbObject>> {
+            Ok(Vec::new())
+        }
+        async fn count_rows(&self, _obj: &ObjectRef, _exact: u64) -> AppResult<RowCount> {
+            Ok(RowCount::Exact(3))
+        }
+        fn canceller(&self) -> Arc<dyn Canceller> {
+            struct Nothing;
+            #[async_trait]
+            impl Canceller for Nothing {
+                async fn cancel(&self) -> AppResult<()> {
+                    Ok(())
+                }
+            }
+            Arc::new(Nothing)
+        }
+        async fn close(&self) -> AppResult<()> {
+            Ok(())
+        }
+        async fn catalog(&self, schema: Option<&str>) -> AppResult<Catalog> {
+            Ok(Catalog {
+                schema: schema.map(String::from),
+                tables: Vec::new(),
+            })
+        }
+        async fn list_databases(&self) -> AppResult<Vec<String>> {
+            self.list_schemas().await
+        }
+    }
+
+    impl DocumentSession for NonSqlStub {}
+    impl KeyValueSession for NonSqlStub {}
+
+    /// Every manager entry point a command reaches with a `workspace_id` (the commands of
+    /// `commands.rs` that take one, plus the transfer jobs' `open_job_session`), on a
+    /// key-value (Redis) and on a document (MongoDB) workspace: what any session does
+    /// answers, everything that needs SQL is `Invalid` with a fixed text before anything
+    /// connects (no `Connection` error, no "experimental" refusal of a connect attempt),
+    /// and nothing panics.
+    #[tokio::test]
+    async fn every_workspace_command_on_a_non_sql_workspace() {
+        use crate::driver::ddl::AlterOp;
+        use crate::driver::dml::{EditValue, RowChange, RowKey};
+        let fx = fixture();
+        let stub = Arc::new(NonSqlStub);
+        let families = [
+            ("redis", redis_cfg(), AnySession::KeyValue(stub.clone())),
+            ("mongo", mongo_cfg(SslMode::Disable), AnySession::Documents(stub.clone())),
+        ];
+        let key = ObjectRef {
+            schema: Some("db0".into()),
+            name: "k".into(),
+        };
+        let filters = [Filter {
+            column: Some("v".into()),
+            op: FilterOp::Eq,
+            values: vec!["1".into()],
+        }];
+        let changes = [RowChange::Update {
+            key: RowKey(vec![("id".into(), CellValue::Int(1))]),
+            set: vec![("v".into(), EditValue::Text("z".into()))],
+        }];
+        let row = RowKey(vec![("id".into(), CellValue::Int(1))]);
+        let ops = [AlterOp::DropColumn { name: "v".into() }];
+        let page = PageRequest {
+            object: key.clone(),
+            limit: 10,
+            offset: 0,
+            sort: None,
+            filters: Vec::new(),
+            combine: FilterCombine::default(),
+        };
+        let any = FilterCombine::default();
+        let export = crate::transfer::export::ExportRequest {
+            source: crate::transfer::export::ExportSource::Table {
+                object: key.clone(),
+                columns: Vec::new(),
+                filters: Vec::new(),
+                combine: any,
+                sort: None,
+            },
+            format: crate::transfer::export::ExportFormat::Json {},
+        };
+        for (family, config, browse) in families {
+            let ws = family;
+            fx.mgr.state().workspaces.insert(
+                ws.into(),
+                Workspace {
+                    config,
+                    browse,
+                    ..counted_stub(Arc::default(), false)
+                },
+            );
+            let (m, k) = (&fx.mgr, &key);
+            let refused: Vec<(&str, AppError)> = vec![
+                ("table_page", m.table_page(ws, &page).await.unwrap_err()),
+                ("table_count filtered", m.table_count(ws, &key, &filters, any, 10).await.unwrap_err()),
+                ("filters_preview_sql", m.filters_preview_sql(ws, &key, &filters, any).await.unwrap_err()),
+                ("table_info", m.table_info(ws, &key).await.unwrap_err()),
+                ("table_ddl", m.on_browse(ws, |b| async move { b.table_ddl(k).await }).await.unwrap_err()),
+                ("changes_preview", m.changes_preview(ws, &key, &changes).await.unwrap_err()),
+                ("changes_apply", m.changes_apply(ws, &key, &changes, true).await.unwrap_err()),
+                ("structure_preview", m.structure_preview(ws, &key, &ops).await.unwrap_err()),
+                ("structure_apply", m.structure_apply(ws, &key, &ops, true, None).await.unwrap_err()),
+                ("cell_value", m.cell_value(ws, &key, &row, "v").await.unwrap_err()),
+                ("routines_list", m.routines_list(ws, None).await.unwrap_err()),
+                ("sql_session_open", m.open_sql_session_on(ws, None).await.unwrap_err()),
+                ("sql_session_open db", m.open_sql_session_on(ws, Some("db1")).await.unwrap_err()),
+                ("open_job_session", m.open_job_session(ws).await.err().unwrap()),
+                ("workspace_switch_database", m.switch_database(ws, "db1").await.unwrap_err()),
+                ("documents_page", m.documents_page(ws, &key, &DocumentQuery::default(), 0, 10, &[]).await.unwrap_err()),
+                ("documents_count", m.documents_count(ws, &key, &DocumentQuery::default(), 10).await.unwrap_err()),
+                ("documents_fields", m.documents_fields(ws, &key).await.unwrap_err()),
+                ("document_get", m.document_get(ws, &key, "1", DocFormat::Shell).await.unwrap_err()),
+                ("collection_info", m.collection_info(ws, &key).await.err().unwrap()),
+                ("database_stats", m.database_stats(ws, "db0").await.err().unwrap()),
+                ("board_session_open", m.open_board_session(ws).await.unwrap_err()),
+                ("export_start", crate::transfer::export::check(m, ws, &export, false).await.unwrap_err()),
+            ];
+            for (what, e) in &refused {
+                assert_eq!(e.kind, ErrorKind::Invalid, "{family} {what}: {}", e.message);
+                assert!(!e.message.is_empty(), "{family} {what}");
+                assert!(!e.message.contains("experimental"), "{family} {what}: {}", e.message);
+            }
+            // The key-value reads, on the document workspace only.
+            let kv = m.on_key_value(ws, |s| async move { s.keyspace().await }).await;
+            match family {
+                "mongo" => assert_eq!(
+                    kv.unwrap_err().message,
+                    "not supported by this connection"
+                ),
+                // The stub keeps the trait's default: not available yet.
+                _ => assert_eq!(kv.unwrap_err().kind, ErrorKind::Invalid),
+            }
+            // What every session does.
+            let schemas = m.on_browse_any(ws, |b| async move { b.base().list_schemas().await });
+            assert_eq!(schemas.await.unwrap(), ["db0", "db1"]);
+            let objects = m.on_browse_any(ws, |b| async move { b.base().list_objects(Some("db0")).await });
+            assert!(objects.await.unwrap().is_empty());
+            assert_eq!(m.table_count(ws, &key, &[], any, 10).await.unwrap(), RowCount::Exact(3));
+            assert!(m.catalog(ws, Some("db0"), false).await.unwrap().tables.is_empty());
+            assert_eq!(m.databases_list(ws).await.unwrap(), ["db0", "db1"]);
+            assert_eq!(m.workspace_throughput(ws).unwrap(), None);
+            // The saved MongoDB queries: a document workspace's only.
+            let saved = m.mongo_queries_list(ws, "", "db0", "k").await;
+            let cleared = m.mongo_queries_clear(ws, "", "db0", "k").await;
+            if family == "mongo" {
+                assert!(saved.unwrap().is_empty());
+                cleared.unwrap();
+            } else {
+                let favorite = m.mongo_query_favorite(ws, "", 1, None).await;
+                for e in [saved.unwrap_err(), cleared.unwrap_err(), favorite.unwrap_err()] {
+                    assert_eq!(e.message, "not supported by this connection");
+                }
+            }
+            m.table_count_cancel(ws, "c1").await.unwrap();
+            m.changes_cancel(ws).await.unwrap();
+            m.documents_cancel(ws, &key).await.unwrap();
+            m.close_workspace(ws).await.unwrap();
+            assert_eq!(m.table_page(ws, &page).await.unwrap_err().kind, ErrorKind::NotFound);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redis_workspace_opens_on_its_database_schema() {
+        let browse = AnySession::KeyValue(Arc::new(NonSqlStub));
+        for (database, schema) in [(Some("3"), "db3"), (Some(""), "db0"), (None, "db0")] {
+            let mut c = redis_cfg();
+            c.database = database.map(String::from);
+            let opened = opened_database(&c, &browse).await;
+            assert_eq!(opened.as_deref(), Some(schema), "{database:?}");
+        }
     }
 }

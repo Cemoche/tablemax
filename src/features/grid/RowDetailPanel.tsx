@@ -11,6 +11,7 @@ import { ResizeEdge } from "../chrome/ResizeEdge";
 import { copyText } from "../sidebar/sqlActions";
 import { type EditCell, type GridModel, type MenuAction, menuActions } from "./editModel";
 import { cellText } from "./editing";
+import { lineCount, normalizeLineEnds, restoreLineEnds } from "./lineEnds";
 import type { FkLink } from "./fkLinks";
 import { prettyJson } from "./prettyJson";
 
@@ -336,8 +337,11 @@ function Field({
   const id = useId();
   /** What the user typed, while the field has the focus (the store has it too). */
   const [draft, setDraft] = useState<string | null>(null);
-  /** What the field held before this round of typing: typing that text back restores it. */
-  const start = useRef<{ text: string; value: EditValue | null } | null>(null);
+  /**
+   * What the field held before this round of typing: typing that text back restores it.
+   * `raw` is the stored text, line ends as stored; `text` is it as the textarea holds it (#438).
+   */
+  const start = useRef<{ raw: string; text: string; value: EditValue | null } | null>(null);
   const view = shown(cell.value, full);
   const waiting = cell.truncated && full?.s !== "ready";
   const editable = cell.editable && !waiting;
@@ -351,7 +355,9 @@ function Field({
   const loaded = cell.loaded;
   const loadedText = useMemo(
     () =>
-      loaded?.t === "json" || (loaded?.t === "longText" && full?.s === "ready") ? shown(loaded, full).text : null,
+      loaded?.t === "json" || (loaded?.t === "longText" && full?.s === "ready")
+        ? normalizeLineEnds(shown(loaded, full).text)
+        : null,
     [loaded, full],
   );
   const noValue = cell.value === "default" || cell.value.t === "null";
@@ -361,7 +367,13 @@ function Field({
   );
 
   const change = (text: string) => {
-    start.current ??= { text: draft ?? view.text, value: cell.edited ? editValueOf(cell.value) : null };
+    // A textarea hands its text back with every line end as "\n": the line ends the value
+    // had are put back (#438), so a CRLF value is never silently rewritten.
+    start.current ??= {
+      raw: view.text,
+      text: normalizeLineEnds(draft ?? view.text),
+      value: cell.edited ? editValueOf(cell.value) : null,
+    };
     const from = start.current;
     setDraft(text);
     if (text === loadedText) onAction("revertCell");
@@ -370,10 +382,10 @@ function Field({
       // pending value it had (e.g. an empty string set on a NULL column stays '').
       if (from.value) onChange(from.value);
       else onAction("revertCell");
-    } else onChange({ t: "text", v: text });
+    } else onChange({ t: "text", v: restoreLineEnds(from.raw, text) });
   };
 
-  const text = draft ?? view.text;
+  const text = draft ?? normalizeLineEnds(view.text);
   return (
     <div className="mb-3">
       <div className="flex items-baseline gap-2">
@@ -404,7 +416,7 @@ function Field({
         value={text}
         placeholder={view.placeholder}
         readOnly={!editable}
-        rows={Math.min(12, Math.max(1, text.split("\n").length))}
+        rows={Math.min(12, Math.max(1, lineCount(text)))}
         spellCheck={false}
         onChange={(e) => change(e.target.value)}
         onBlur={() => {

@@ -26,6 +26,42 @@ import { deviceLineWidth, type PixelGrid, pixelGrid, saneViewport, snapEdge, toS
 
 export type Ctx2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
 
+/**
+ * Exactly what the drawing of tables and links uses of a 2D context: a canvas context
+ * satisfies it, and the SVG export implements it (`svg.ts`). Anything new the drawing needs
+ * goes here first, so the SVG export cannot miss it silently (tsc fails until it handles it).
+ */
+export interface DrawContext {
+  fillStyle: string | CanvasGradient | CanvasPattern;
+  strokeStyle: string | CanvasGradient | CanvasPattern;
+  lineWidth: number;
+  font: string;
+  globalAlpha: number;
+  textAlign: CanvasTextAlign;
+  textBaseline: CanvasTextBaseline;
+  direction: CanvasDirection;
+  save(): void;
+  restore(): void;
+  translate(x: number, y: number): void;
+  scale(x: number, y: number): void;
+  setLineDash(segments: number[]): void;
+  /** Only the width is read. */
+  measureText(text: string): { width: number };
+  fillRect(x: number, y: number, w: number, h: number): void;
+  strokeRect(x: number, y: number, w: number, h: number): void;
+  fillText(text: string, x: number, y: number): void;
+  beginPath(): void;
+  moveTo(x: number, y: number): void;
+  lineTo(x: number, y: number): void;
+  bezierCurveTo(c1x: number, c1y: number, c2x: number, c2y: number, x: number, y: number): void;
+  rect(x: number, y: number, w: number, h: number): void;
+  /** Clockwise only, nonzero fill rule only. */
+  arc(x: number, y: number, r: number, from: number, to: number): void;
+  stroke(): void;
+  fill(): void;
+  clip(): void;
+}
+
 export interface DrawState {
   selected: string | null;
   hovered: string | null;
@@ -116,7 +152,7 @@ interface TextCache {
 const TEXT_CACHE_LIMIT = 20_000;
 const textCaches = new WeakMap<object, TextCache>();
 
-function cacheOf(ctx: Ctx2D): TextCache {
+function cacheOf(ctx: DrawContext): TextCache {
   let cache = textCaches.get(ctx);
   if (!cache) {
     cache = { widths: new Map(), fits: new Map() };
@@ -126,7 +162,7 @@ function cacheOf(ctx: Ctx2D): TextCache {
 }
 
 /** Width of a safe text in `font`, which must be the context's current font. Measured once. */
-function textWidth(ctx: Ctx2D, font: string, text: string): number {
+function textWidth(ctx: DrawContext, font: string, text: string): number {
   if (text === "") return 0;
   const { widths } = cacheOf(ctx);
   const key = `${font}\n${text}`;
@@ -144,7 +180,7 @@ function textWidth(ctx: Ctx2D, font: string, text: string): number {
  * `text` cut to fit `maxWidth` with an ellipsis ("" when not even that fits), by a binary
  * search: a handful of measures of at most `MAX_LABEL_CHARS + 1` characters, then cached.
  */
-function fitText(ctx: Ctx2D, font: string, text: string, maxWidth: number): string {
+function fitText(ctx: DrawContext, font: string, text: string, maxWidth: number): string {
   const max = Math.floor(maxWidth);
   if (max <= 0 || text === "") return "";
   if (textWidth(ctx, font, text) <= max) return text;
@@ -198,7 +234,7 @@ export const MAX_PLATES = 200;
 const PLATE = { maxText: 240, padX: 6, h: 20 } as const;
 
 interface Pen {
-  ctx: Ctx2D;
+  ctx: DrawContext;
   theme: DiagramTheme;
   /** Device pixels per world unit, and the world point at the canvas's corner. */
   grid: PixelGrid;
@@ -209,7 +245,7 @@ interface Pen {
 
 const ratioOf = (n: number | undefined) => (typeof n === "number" && Number.isFinite(n) && n > 0 ? n : 1);
 
-function prepare(ctx: Ctx2D): void {
+function prepare(ctx: DrawContext): void {
   ctx.textBaseline = "middle";
   ctx.textAlign = "left";
   // Names are drawn left to right whatever the document says.
@@ -562,7 +598,7 @@ export interface PartOptions {
  * coordinates (the caller has set its transform). For the export, piece by piece.
  */
 export function drawNodes(
-  ctx: Ctx2D,
+  ctx: DrawContext,
   scene: Scene,
   nodes: readonly SceneNode[],
   theme: DiagramTheme,
@@ -582,7 +618,7 @@ export function drawNodes(
 
 /** Draws these links of the scene, like `drawNodes` (before the tables: they go under them). */
 export function drawEdges(
-  ctx: Ctx2D,
+  ctx: DrawContext,
   scene: Scene,
   edges: readonly DiagramEdge[],
   theme: DiagramTheme,
