@@ -18,7 +18,10 @@ import { fileURLToPath } from "node:url";
 export const MIN_CRATES = 100;
 
 /** Crates copied under src-tauri/vendor, at the version each copy is. */
-export const VENDORED = [{ name: "bson", version: "2.15.0" }];
+export const VENDORED = [
+  { name: "bson", version: "2.15.0" },
+  { name: "mysql_common", version: "0.37.3" },
+];
 
 /**
  * "1.2.3" (or "1.2", "1") as [major, minor, patch], missing parts null.

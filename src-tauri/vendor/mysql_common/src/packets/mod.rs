@@ -1616,10 +1616,25 @@ impl<'a> AuthSwitchRequest<'a> {
             .expect("infallible")
     }
 
+    // TableMax (#794): the only change to this copy, upstream's own fix backported
+    // (blackbeam/rust_mysql_common#193, in mysql_common 0.38). The data is EOF-terminated
+    // in the protocol; only the plugins whose seed the servers send as a C string (a 20-byte
+    // scramble and its terminator) lose their last zero byte. Upstream trimmed it for every
+    // plugin, so the random 32-byte nonce of MariaDB's `client_ed25519` lost its last byte
+    // whenever it was zero (one login in 256): the client signed 31 bytes and the server
+    // refused the right password.
     pub fn plugin_data(&self) -> &[u8] {
-        match self.plugin_data.as_bytes() {
-            [head @ .., 0] => head,
-            all => all,
+        if [
+            AuthPlugin::MysqlNativePassword,
+            AuthPlugin::CachingSha2Password,
+            AuthPlugin::MysqlOldPassword,
+        ]
+        .contains(&self.auth_plugin())
+            && let [head @ .., 0] = self.plugin_data.as_bytes()
+        {
+            head
+        } else {
+            self.plugin_data.as_bytes()
         }
     }
 

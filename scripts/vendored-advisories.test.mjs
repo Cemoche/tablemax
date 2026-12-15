@@ -93,8 +93,11 @@ describe("Cargo version requirements", () => {
 });
 
 describe("advisories of the vendored crates", () => {
-  it("vendors bson 2.15.0 (keep in step with src-tauri/vendor)", () => {
-    expect(VENDORED).toEqual([{ name: "bson", version: "2.15.0" }]);
+  it("vendors bson 2.15.0 and mysql_common 0.37.3 (keep in step with src-tauri/vendor)", () => {
+    expect(VENDORED).toEqual([
+      { name: "bson", version: "2.15.0" },
+      { name: "mysql_common", version: "0.37.3" },
+    ]);
   });
 
   it("reads the front matter, comments and multi-line lists included", () => {

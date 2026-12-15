@@ -9,6 +9,8 @@ mod fake_mysql;
 
 use std::sync::Arc;
 
+use ed25519_dalek::hazmat::ExpandedSecretKey;
+use ed25519_dalek::{Signature, VerifyingKey};
 use fake_mysql::{FakeServer, Received, Step, auth_switch, err, nonce};
 use tablemax_lib::driver::mysql::connect_mysql;
 use tablemax_lib::driver::tls::{SslConfig, SslMode, install_crypto_provider};
@@ -17,6 +19,7 @@ use tablemax_lib::error::{AppError, ErrorKind};
 use tablemax_lib::manager::SessionManager;
 use tablemax_lib::secrets::MemorySecretStore;
 use tablemax_lib::ssh::known_hosts::KnownHosts;
+use sha2::{Digest, Sha512};
 use tablemax_lib::store::{ConnectionConfig, ConnectionStore, EnvTag, PasswordMode};
 
 const PASSWORD: &str = "fake-Secret-520";
@@ -86,6 +89,21 @@ fn parsec_salt() -> Vec<u8> {
     p
 }
 
+/// Whether `sig` is the signature of `message` by the account whose password is
+/// [`PASSWORD`], checked as MariaDB's `ed25519` plugin checks it: the key pair comes from
+/// SHA-512 of the password, the signature is plain Ed25519 (RFC 8032).
+fn signed_with_password(message: &[u8], sig: &[u8]) -> bool {
+    let mut digest = [0u8; 64];
+    digest.copy_from_slice(&Sha512::digest(PASSWORD.as_bytes()));
+    let public = VerifyingKey::from(&ExpandedSecretKey::from_bytes(&digest));
+    let Ok(sig) = <[u8; 64]>::try_from(sig) else {
+        return false;
+    };
+    public
+        .verify_strict(message, &Signature::from_bytes(&sig))
+        .is_ok()
+}
+
 #[tokio::test]
 async fn ed25519_switch_is_answered_with_a_signature() {
     let (e, got) = refused(vec![
@@ -98,6 +116,31 @@ async fn ed25519_switch_is_answered_with_a_signature() {
     assert!(e.message.contains("Access denied"), "{}", e.message);
     // An EdDSA signature of the nonce, not the password.
     assert_eq!(got.packets[1].len(), 64, "{got:?}");
+    assert!(signed_with_password(&nonce(32), &got.packets[1]), "{got:?}");
+}
+
+/// #794: MariaDB's ed25519 nonce is 32 random bytes sent as they are, with no terminator.
+/// About one login in 256 gets a nonce whose last byte is zero: the client must sign all 32
+/// bytes. mysql_common 0.37 dropped that byte as if it ended a C string, so the server
+/// refused the right password (an account `VIA ed25519 OR mysql_native_password` then
+/// switched to its next method, which ended the login with "unexpected reply").
+#[tokio::test]
+async fn ed25519_nonce_ending_in_zero_is_signed_whole() {
+    for zeros in [1, 2] {
+        let mut seed = nonce(32);
+        seed[32 - zeros..].fill(0);
+        let (e, got) = refused(vec![
+            Step::Send(auth_switch(b"client_ed25519", &seed)),
+            Step::Recv,
+            Step::Send(err(1045, "28000", "Access denied for user 'someone'")),
+        ])
+        .await;
+        assert_eq!(e.kind, ErrorKind::Auth, "{}", e.message);
+        assert!(
+            signed_with_password(&seed, &got.packets[1]),
+            "{zeros} trailing zero byte(s): the signature is not of the whole nonce"
+        );
+    }
 }
 
 #[tokio::test]
