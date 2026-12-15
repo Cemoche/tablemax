@@ -126,6 +126,7 @@ beforeEach(() => {
     editorOpen: {},
     awaitingReload: {},
     epoch: {},
+    cancelFailures: {},
     revisions: {},
     structureCommits: {},
     structureReviews: {},
@@ -1680,6 +1681,28 @@ test("a cancelled commit (the toolbar's Cancel) wrote nothing; the bottom bar sa
   expect(screen.getByText(strings.grid.commitFailed(strings.grid.commitCancelled))).toBeInTheDocument();
   expect(screen.getByText(strings.grid.nothingWritten)).toBeInTheDocument();
   expect(pending().count("t1")).toBe(1);
+});
+
+test("a cancel that does not stop the commit is said while it runs, without claiming anything about the commit (#437)", async () => {
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  let reject: (e: unknown) => void = () => {};
+  vi.mocked(ipc.changesApply).mockReturnValue(new Promise((_, r) => (reject = r)));
+  const timedOut = { kind: "connection", message: "cancel timed out: the statement is still running" };
+  vi.mocked(ipc.changesCancel).mockRejectedValueOnce(timedOut);
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(grid?.editing?.model.cell(1, 3).editable).toBe(true));
+  act(() => grid!.editing!.onEdit(1, 3, "changed"));
+  act(() => void pending().commit("t1", "w1", obj));
+  await act(() => pending().cancelCommit("t1", "w1"));
+  expect(screen.getByRole("alert")).toHaveTextContent(strings.grid.cancelCommitFailed(timedOut.message));
+  // The commit still runs: nothing about what it wrote yet.
+  expect(screen.getByTestId("footer-range")).toHaveTextContent(strings.grid.committing);
+  expect(screen.queryByText(strings.grid.nothingWritten)).toBeNull();
+  // It ends: its own outcome replaces the cancel failure.
+  await act(async () => reject({ kind: "query", message: "deadlock detected" }));
+  expect(screen.queryByText(strings.grid.cancelCommitFailed(timedOut.message))).toBeNull();
+  expect(screen.getByText(strings.grid.commitFailed("deadlock detected"))).toBeInTheDocument();
 });
 
 test("a commit that lost its connection never claims nothing was written; reload, then commit again", async () => {

@@ -584,6 +584,16 @@ async fn begin_batch(entry: &SqlSession) -> AppResult<(Arc<BatchCtl>, EndBatch<'
     Ok((ctl, end))
 }
 
+/// Frees a commit's cancel-loop slot when its loop ends (also when the call is dropped), so
+/// a later cancel re-sends instead of answering `Ok` while the commit runs (#437).
+struct EndCancelLoop<'a>(&'a AtomicBool);
+
+impl Drop for EndCancelLoop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, SeqCst);
+    }
+}
+
 /// Decrements the session's live cancel-loop count and frees the batch's loop slot.
 struct EndResendLoop<'a>(&'a SqlSession, &'a BatchCtl);
 
@@ -2569,7 +2579,10 @@ impl SessionManager {
     /// interrupted and everything is rolled back. Re-sends the cancel every
     /// [`CANCEL_RESEND_INTERVAL`] until the commit returns, for at most
     /// [`CANCEL_TIMEOUT`]; `Ok` once the commit ended, an error when it still runs at the
-    /// deadline (the last canceller error, else Connection [`CANCEL_TIMED_OUT`]).
+    /// deadline (the last canceller error, else Connection [`CANCEL_TIMED_OUT`]). Never
+    /// `Ok` while the commit runs (#437): a call made while another one re-sends waits for
+    /// that loop and has the same contract, and a call after a loop that timed out
+    /// re-sends.
     pub async fn changes_cancel(&self, workspace_id: &str) -> AppResult<()> {
         let ctl = self
             .state()
@@ -2583,9 +2596,17 @@ impl SessionManager {
         };
         ctl.cancel_requested.store(true, SeqCst);
         if ctl.cancelling.swap(true, SeqCst) {
+            // Another loop is already re-sending for this commit: wait for its outcome.
+            while ctl.cancelling.load(SeqCst) && !ctl.finished.load(SeqCst) {
+                tokio::time::sleep(POLL).await;
+            }
+            if !ctl.finished.load(SeqCst) {
+                return Err(AppError::new(ErrorKind::Connection, CANCEL_TIMED_OUT));
+            }
             return Ok(());
         }
         let ctl = &*ctl;
+        let _end = EndCancelLoop(&ctl.cancelling);
         resend_cancel(&ctl.finished, move || async move {
             match ctl.canceller() {
                 Some(canceller) => canceller.cancel().await,
@@ -5422,6 +5443,56 @@ mod tests {
             fx.mgr.changes_cancel("nope").await.unwrap_err().kind,
             ErrorKind::NotFound
         );
+    }
+
+    /// A commit that outlives every cancel (#437): each `changes_cancel` is the timed-out
+    /// error, never `Ok` while the commit runs: a second press after the first one timed
+    /// out re-sends and says it again, and a press made while another re-sends waits for
+    /// that loop and gets its outcome (one loop sends for both).
+    #[tokio::test]
+    async fn changes_cancel_is_an_error_while_the_commit_still_runs() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await.workspace_id;
+        let sends = Arc::new(AtomicUsize::new(0));
+        let ctl = Arc::new(ApplyCtl::default());
+        *ctl.canceller.lock().unwrap() =
+            Some(Arc::new(CountingCanceller(sends.clone(), Duration::ZERO)));
+        fx.mgr.state().workspaces.get_mut(&ws).unwrap().applying = Some(ctl.clone());
+        tokio::time::pause();
+        let timed_out = |r: AppResult<()>| {
+            let e = r.unwrap_err();
+            assert_eq!(
+                (e.kind, e.message),
+                (ErrorKind::Connection, CANCEL_TIMED_OUT.to_string())
+            );
+        };
+        for press in 1..=2 {
+            let before = sends.load(SeqCst);
+            let start = tokio::time::Instant::now();
+            timed_out(fx.mgr.changes_cancel(&ws).await);
+            assert!(start.elapsed() >= CANCEL_TIMEOUT, "press {press}");
+            let n = sends.load(SeqCst) - before;
+            assert!((40..=60).contains(&n), "press {press}: re-sent, got {n}");
+        }
+        // Two presses at once: one loop sends, both get its outcome.
+        let before = sends.load(SeqCst);
+        let (a, b) = tokio::join!(fx.mgr.changes_cancel(&ws), fx.mgr.changes_cancel(&ws));
+        timed_out(a);
+        timed_out(b);
+        let n = sends.load(SeqCst) - before;
+        assert!((40..=60).contains(&n), "one loop for both, got {n}");
+        // The commit ends while two presses wait: both are Ok.
+        let ends = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            ctl.finished.store(true, SeqCst);
+        };
+        let (a, b, ()) = tokio::join!(
+            fx.mgr.changes_cancel(&ws),
+            fx.mgr.changes_cancel(&ws),
+            ends
+        );
+        a.unwrap();
+        b.unwrap();
     }
 
     /// One commit per workspace: a second one is refused while the first runs, and the
