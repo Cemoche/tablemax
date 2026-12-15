@@ -26,7 +26,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Event sent to a window when its close is requested (payload: [`FlushPayload`]).
 pub const FLUSH_EVENT: &str = "session-flush-requested";
@@ -64,12 +64,51 @@ impl FlushPayload {
     };
 }
 
-/// The stderr line written when the fallback, not the page, closed the window `label`.
-pub fn fallback_notice(label: &str) -> String {
+/// The stderr line written when the fallback, not the page, closed the window `label`,
+/// `after` its close request. The smoke tests look for "closed by the fallback".
+pub fn fallback_notice(label: &str, after: Duration) -> String {
     format!(
-        "tablemax: window {label:?} did not answer its close request within {}s, closed by the fallback",
-        CLOSE_FALLBACK.as_secs()
+        "tablemax: window {label:?} did not answer its close request within {}s, closed by the fallback after {:.2}s",
+        CLOSE_FALLBACK.as_secs(),
+        after.as_secs_f64()
     )
+}
+
+/// The stderr line written when the page of `label` answered its close request (flushed its
+/// session and confirmed) `after` the request; `asked`: it asked its user first. With
+/// [`fallback_notice`], a close always says which path closed the window, so a check never
+/// has to guess it from a time near [`CLOSE_FALLBACK`] (#607).
+pub fn answer_notice(label: &str, after: Duration, asked: bool) -> String {
+    format!(
+        "tablemax: window {label:?} answered its close request after {:.2}s{}",
+        after.as_secs_f64(),
+        if asked { ", its user asked first" } else { "" }
+    )
+}
+
+/// The stderr line written when the page of `label` loaded (`window_ready`), `after` the app
+/// started: a window whose page never says so is a blank webview, which cannot answer its
+/// close request either (#607).
+pub fn page_ready_notice(label: &str, after: Duration) -> String {
+    format!(
+        "tablemax: page of window {label:?} ready {:.2}s after the app started",
+        after.as_secs_f64()
+    )
+}
+
+static APP_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// How long the app has been running: from the first call, which `lib.rs`'s `run` makes first.
+pub fn since_app_start() -> Duration {
+    APP_START.get_or_init(Instant::now).elapsed()
+}
+
+/// Writes one line on stderr, best effort: `eprintln!` panics when stderr is a closed pipe,
+/// a write whose error is dropped does not. A Windows release build has no console: the
+/// line goes where the process's stderr was redirected (the smoke test), else nowhere.
+pub fn notice(line: &str) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 /// Where a window's close stands. A window without an entry is idle: no close requested,
@@ -100,6 +139,10 @@ struct Gate {
     /// The round (a close request that sends the event) this window is in: a fallback
     /// timer only acts on its own round.
     round: u64,
+    /// When this round's close was requested: how long the page took is reported.
+    requested: Instant,
+    /// The page held this round's close to ask its user.
+    asked: bool,
 }
 
 #[derive(Debug, Default)]
@@ -150,6 +193,8 @@ impl CloseGate {
                     Gate {
                         phase: Phase::Pending,
                         round,
+                        requested: Instant::now(),
+                        asked: false,
                     },
                 );
                 CloseDecision::Defer { arm: Some(round) }
@@ -164,6 +209,7 @@ impl CloseGate {
         match self.state().gates.get_mut(label) {
             Some(gate) if matches!(gate.phase, Phase::Pending | Phase::Held) => {
                 gate.phase = Phase::Held;
+                gate.asked = true;
                 true
             }
             _ => false,
@@ -187,12 +233,18 @@ impl CloseGate {
     /// while its close is pending or held (no double close, and a stray confirmation without
     /// a close request does not let every later close through unasked).
     pub fn confirm(&self, label: &str) -> bool {
+        self.confirm_answer(label).is_some()
+    }
+
+    /// [`Self::confirm`], with what the answer line says: how long after its close request
+    /// the page answered, and whether it asked its user first.
+    fn confirm_answer(&self, label: &str) -> Option<(Duration, bool)> {
         match self.state().gates.get_mut(label) {
             Some(gate) if matches!(gate.phase, Phase::Pending | Phase::Held) => {
                 gate.phase = Phase::Allowed;
-                true
+                Some((gate.requested.elapsed(), gate.asked))
             }
-            _ => false,
+            _ => None,
         }
     }
 
@@ -200,12 +252,17 @@ impl CloseGate {
     /// now close that window: only while that round is still pending there (not held,
     /// cancelled, confirmed, superseded, or the round of another window).
     pub fn fallback(&self, label: &str, round: u64) -> bool {
+        self.fallback_after(label, round).is_some()
+    }
+
+    /// [`Self::fallback`], with how long after its close request the fallback fired.
+    fn fallback_after(&self, label: &str, round: u64) -> Option<Duration> {
         match self.state().gates.get_mut(label) {
             Some(gate) if gate.phase == Phase::Pending && gate.round == round => {
                 gate.phase = Phase::Allowed;
-                true
+                Some(gate.requested.elapsed())
             }
-            _ => false,
+            _ => None,
         }
     }
 
@@ -274,12 +331,15 @@ pub trait CloseTarget: Clone + Send + 'static {
     fn bring_to_front(&self);
     /// Runs `fire` once [`CLOSE_FALLBACK`] elapsed, off the event loop.
     fn after_fallback(&self, fire: Fallback);
-    /// Says on stderr that the fallback, not the page, closed this window. Best effort:
-    /// `eprintln!` panics when stderr is a closed pipe, a write whose error is dropped
-    /// does not.
-    fn fallback_closed(&self) {
-        use std::io::Write;
-        let _ = writeln!(std::io::stderr(), "{}", fallback_notice(self.label()));
+    /// Says on stderr that the fallback, not the page, closed this window, `after` its close
+    /// request ([`fallback_notice`], best effort).
+    fn fallback_closed(&self, after: Duration) {
+        notice(&fallback_notice(self.label(), after));
+    }
+    /// Says on stderr that the page answered this window's close request ([`answer_notice`],
+    /// best effort).
+    fn answered(&self, after: Duration, asked: bool) {
+        notice(&answer_notice(self.label(), after, asked));
     }
 }
 
@@ -314,10 +374,12 @@ fn request_close<T: CloseTarget>(target: &T, payload: FlushPayload) -> bool {
 }
 
 /// The page of `target` flushed (`window_close_confirmed`): closes that window, once, and
-/// only while its close is pending or held.
+/// only while its close is pending or held; then says so on stderr (after the close, as the
+/// fallback does).
 pub fn confirm_close<T: CloseTarget>(target: &T) {
-    if target.gate().confirm(target.label()) {
+    if let Some((after, asked)) = target.gate().confirm_answer(target.label()) {
         target.close();
+        target.answered(after, asked);
     }
 }
 
@@ -353,9 +415,9 @@ pub fn cancel_close<T: CloseTarget>(target: &T) -> bool {
 /// answer. The close comes first: the fallback is the safety net of a frozen page, and
 /// nothing about reporting it may keep the window open.
 pub fn fallback_close<T: CloseTarget>(target: &T, round: u64) {
-    if target.gate().fallback(target.label(), round) {
+    if let Some(after) = target.gate().fallback_after(target.label(), round) {
         target.close();
-        target.fallback_closed();
+        target.fallback_closed(after);
     }
 }
 
@@ -682,6 +744,10 @@ mod tests {
         payloads: Arc<Mutex<Vec<FlushPayload>>>,
         /// How many times the window was brought to the front.
         fronts: Arc<AtomicUsize>,
+        /// The delay of each close by the fallback, as reported.
+        fallback_delays: Arc<Mutex<Vec<Duration>>>,
+        /// Each answer of the page, as reported: its delay, whether its user was asked.
+        answers: Arc<Mutex<Vec<(Duration, bool)>>>,
     }
 
     impl Default for FakeWindow {
@@ -712,8 +778,13 @@ mod tests {
         fn after_fallback(&self, fire: Fallback) {
             self.fallbacks.lock().unwrap().push(Some(fire));
         }
-        fn fallback_closed(&self) {
+        fn fallback_closed(&self, after: Duration) {
             self.notices.fetch_add(1, Ordering::SeqCst);
+            self.fallback_delays.lock().unwrap().push(after);
+            assert!(!self.notice_panics, "stderr is a closed pipe");
+        }
+        fn answered(&self, after: Duration, asked: bool) {
+            self.answers.lock().unwrap().push((after, asked));
             assert!(!self.notice_panics, "stderr is a closed pipe");
         }
     }
@@ -730,6 +801,8 @@ mod tests {
                 notice_panics: false,
                 payloads: Arc::default(),
                 fronts: Arc::default(),
+                fallback_delays: Arc::default(),
+                answers: Arc::default(),
             }
         }
         /// Another window of the same app: its own label, the app's one gate.
@@ -980,11 +1053,81 @@ mod tests {
     #[test]
     fn fallback_notice_names_the_window_and_the_delay() {
         assert_eq!(
-            fallback_notice(MAIN),
-            "tablemax: window \"main\" did not answer its close request within 2s, closed by the fallback"
+            fallback_notice(MAIN, Duration::from_millis(2_043)),
+            "tablemax: window \"main\" did not answer its close request within 2s, closed by the fallback after 2.04s"
         );
         // A label is printed escaped, on one line.
-        assert!(!fallback_notice("a\nb").contains('\n'));
+        assert!(!fallback_notice("a\nb", Duration::ZERO).contains('\n'));
+    }
+
+    #[test]
+    fn answer_notice_names_the_window_the_delay_and_whether_the_user_was_asked() {
+        assert_eq!(
+            answer_notice(MAIN, Duration::from_millis(48), false),
+            "tablemax: window \"main\" answered its close request after 0.05s"
+        );
+        assert_eq!(
+            answer_notice(MAIN, Duration::from_millis(12_300), true),
+            "tablemax: window \"main\" answered its close request after 12.30s, its user asked first"
+        );
+        // Never mistaken for the fallback's line, which the smoke tests look for.
+        assert!(!answer_notice(MAIN, CLOSE_FALLBACK, false).contains("closed by the fallback"));
+        assert!(!answer_notice("a\nb", Duration::ZERO, false).contains('\n'));
+    }
+
+    #[test]
+    fn page_ready_notice_names_the_window() {
+        assert_eq!(
+            page_ready_notice(MAIN, Duration::from_millis(420)),
+            "tablemax: page of window \"main\" ready 0.42s after the app started"
+        );
+        assert!(!page_ready_notice("a\nb", Duration::ZERO).contains('\n'));
+    }
+
+    #[test]
+    fn handler_reports_how_each_close_went_and_after_how_long() {
+        // The page answered: one answer line, no fallback line, the delay measured from the
+        // close request.
+        let w = FakeWindow::default();
+        assert!(on_close_requested(&w));
+        std::thread::sleep(Duration::from_millis(20));
+        confirm_close(&w);
+        w.fire_fallback(0);
+        let answers = w.answers.lock().unwrap().clone();
+        assert_eq!(answers.len(), 1, "{answers:?}");
+        assert!(answers[0].0 >= Duration::from_millis(20), "{answers:?}");
+        assert!(!answers[0].1, "nobody was asked");
+        assert_eq!(w.notices.load(Ordering::SeqCst), 0);
+        // The page asked its user first: the answer line says so.
+        let asked = FakeWindow::default();
+        assert!(on_close_requested(&asked));
+        assert!(hold_close(&asked));
+        confirm_close(&asked);
+        assert_eq!(asked.answers.lock().unwrap().iter().map(|a| a.1).collect::<Vec<_>>(), [true]);
+        // A silent page: one fallback line with the delay, no answer line, and a late
+        // confirmation reports nothing more.
+        let silent = FakeWindow::default();
+        assert!(on_close_requested(&silent));
+        std::thread::sleep(Duration::from_millis(20));
+        silent.fire_fallback(0);
+        confirm_close(&silent);
+        let fell_back = silent.fallback_delays.lock().unwrap().clone();
+        assert_eq!(fell_back.len(), 1);
+        assert!(fell_back[0] >= Duration::from_millis(20), "{fell_back:?}");
+        assert!(silent.answers.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_new_round_restarts_the_clock() {
+        let w = FakeWindow::default();
+        assert!(on_close_requested(&w));
+        assert!(hold_close(&w));
+        std::thread::sleep(Duration::from_millis(60));
+        // Closed again while the question shows: a new round, timed from this request.
+        assert!(on_close_requested(&w));
+        confirm_close(&w);
+        let answers = w.answers.lock().unwrap().clone();
+        assert!(answers[0].0 < Duration::from_millis(60), "{answers:?}");
     }
 
     #[test]

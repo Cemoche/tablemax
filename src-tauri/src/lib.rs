@@ -39,6 +39,8 @@ use crate::window_guard::GuardedCommands;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // The clock of the page-ready line (`close_gate::page_ready_notice`).
+    close_gate::since_app_start();
     driver::tls::install_crypto_provider();
     // The application menu, on macOS only (`menu.rs`): elsewhere the builder comes back
     // untouched.
