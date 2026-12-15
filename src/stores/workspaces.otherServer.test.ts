@@ -156,6 +156,27 @@ test("pointed back at the original server and connected again: the kept tab unlo
   expect(ipc.changesApply).toHaveBeenCalledWith("w2", "app", "server-1", orders, expect.any(Array), false);
 });
 
+test("a restored table tab with pending changes and no target: connected to the same server it stays unlocked and commits (#796)", async () => {
+  useWorkspaces.setState({
+    workspaces: [
+      workspace({
+        status: "disconnected",
+        target: undefined,
+        tabs: [{ id: "r1", kind: "table", object: orders, title: "orders", preview: false }],
+        activeTabId: "r1",
+        mru: ["r1"],
+      }),
+    ],
+  });
+  expect(pending().setCell("r1", orders, key, "name", { t: "text", v: "b" }, row, ["id", "name"])).toBe(true);
+  await connect("server-1");
+  expect(ws().tabs.map((t) => t.id)).toEqual(["r1"]);
+  expect(ws().notice ?? null).toBeNull();
+  expect(tabDatabaseLock(false, ws(), ws().tabs[0])).toBeNull();
+  await expect(pending().commit("r1", "w2", orders)).resolves.toBe(true);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w2", "app", "server-1", orders, expect.any(Array), false);
+});
+
 test("connected again to another server without pending changes: the table tabs close and the workspace says why", async () => {
   open(orders);
   disconnect();

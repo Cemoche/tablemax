@@ -309,7 +309,7 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
         workspace.notice ? "flex items-center gap-2 border-b border-border bg-surface px-3 py-1 text-sm" : "contents"
       }
     >
-      <StatusText text={workspace.notice} className="min-w-0 flex-1 text-warning" />
+      <StatusText text={workspace.notice} label={strings.workspace.noticeLabel} className="min-w-0 flex-1 text-warning" />
       {workspace.notice && (
         <button
           type="button"

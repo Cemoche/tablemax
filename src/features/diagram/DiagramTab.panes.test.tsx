@@ -144,7 +144,7 @@ test("the tab is a tab like the others: its title in the bar (cut with a tooltip
   expect(tabKindLabel(D1)).toBe("Diagram");
   // Its panel is named by its tab and shows the read.
   const panel = screen.getByRole("tabpanel", { name: S.title("public") });
-  await waitFor(() => expect(within(panel).getByRole("status")).toHaveTextContent(S.counts(7, 0)));
+  await waitFor(() => expect(within(panel).getByRole("status", { name: "" })).toHaveTextContent(S.counts(7, 0)));
   // Renamed like any tab.
   act(() => void store().renameTab("w1", "d1", "  Sales model "));
   expect(screen.getByRole("tab", { name: "Sales model" })).toBeInTheDocument();
@@ -165,7 +165,7 @@ test("moving the tab to the other pane neither restarts nor cancels its read", a
   expect(ipc.sqlCancel).not.toHaveBeenCalled();
   expect(ipc.sqlSessionClose).not.toHaveBeenCalled();
   await act(async () => read.resolve(graph("public", 7)));
-  await waitFor(() => expect(within(right()).getByRole("status")).toHaveTextContent(S.counts(7, 0)));
+  await waitFor(() => expect(within(right()).getByRole("status", { name: "" })).toHaveTextContent(S.counts(7, 0)));
   expect(ipc.sqlSessionClose).toHaveBeenCalledTimes(1);
   // Back to one pane: the loaded graph is kept, nothing is read again.
   act(() => store().closeSplit("w1"));
@@ -198,8 +198,8 @@ test("the palette opens the diagram in the pane that holds the focus, and the fo
   expect(tab).toMatchObject({ kind: "diagram", schema: "public", title: "Diagram: public", pane: 1 });
   expect(current().activeTabId).toBe(tab?.id);
   expect(current().split).toMatchObject({ focused: 1, otherActiveTabId: "q1" });
-  await waitFor(() => expect(within(right()).getByRole("status")).toHaveTextContent(S.counts(7, 0)));
-  expect(within(left()).queryByRole("status")).toBeNull();
+  await waitFor(() => expect(within(right()).getByRole("status", { name: "" })).toHaveTextContent(S.counts(7, 0)));
+  expect(within(left()).queryByRole("status", { name: "" })).toBeNull();
   // The palette closed and its opener's tab was replaced: the focus is in the right pane,
   // never in the left one nor nowhere.
   await waitFor(() => expect(screen.queryByRole("dialog", { name: strings.palette.label })).toBeNull());
@@ -233,8 +233,8 @@ test("Reload reads the focused pane's diagram again, not the other pane's", asyn
       split: { direction: "right", ratio: 0.5, focused: 0, otherActiveTabId: "d2" },
     }),
   );
-  await waitFor(() => expect(within(left()).getByRole("status")).toHaveTextContent(S.counts(7, 0)));
-  await waitFor(() => expect(within(right()).getByRole("status")).toHaveTextContent(S.counts(3, 0)));
+  await waitFor(() => expect(within(left()).getByRole("status", { name: "" })).toHaveTextContent(S.counts(7, 0)));
+  await waitFor(() => expect(within(right()).getByRole("status", { name: "" })).toHaveTextContent(S.counts(3, 0)));
   expect([reads("public"), reads("audit")]).toEqual([1, 1]);
   const reloadOf = (pane: HTMLElement) => within(pane).getByRole("button", { name: C.refresh });
   // Its key is shown where it acts.
@@ -243,7 +243,7 @@ test("Reload reads the focused pane's diagram again, not the other pane's", asyn
   ctrlR();
   await waitFor(() => expect(reads("public")).toBe(2));
   expect(reads("audit")).toBe(1);
-  await waitFor(() => expect(within(left()).getByRole("status")).toHaveTextContent(S.counts(7, 0)));
+  await waitFor(() => expect(within(left()).getByRole("status", { name: "" })).toHaveTextContent(S.counts(7, 0)));
   // The focus goes into the right pane: the toolbar's Reload follows it.
   act(() => reloadOf(right()).focus());
   expect(current().split?.focused).toBe(1);
@@ -305,7 +305,7 @@ test("closing the tab cancels its read, without asking (a diagram has no pending
 
 test("a tab switch keeps what the tab read: coming back shows the counts and reads nothing", async () => {
   setup(ws());
-  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(S.counts(7, 0)));
+  await waitFor(() => expect(screen.getByRole("status", { name: "" })).toHaveTextContent(S.counts(7, 0)));
   expect(reads("public")).toBe(1);
   act(() => store().activateTab("w1", "q1"));
   // Only the active tab is mounted: the diagram's content is gone, its graph is kept.
@@ -320,14 +320,14 @@ test("a tab switch keeps what the tab read: coming back shows the counts and rea
   expect(went).toBe(true);
   expect(current().activeTabId).toBe("d1");
   // Shown at once, from the store: no session, no read.
-  expect(screen.getByRole("status")).toHaveTextContent(S.counts(7, 0));
+  expect(screen.getByRole("status", { name: "" })).toHaveTextContent(S.counts(7, 0));
   await act(async () => {});
   expect(ipc.sqlSessionOpen).toHaveBeenCalledTimes(1);
   expect(reads("public")).toBe(1);
   // Reload still reads again.
   ctrlR();
   await waitFor(() => expect(reads("public")).toBe(2));
-  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(S.counts(7, 0)));
+  await waitFor(() => expect(screen.getByRole("status", { name: "" })).toHaveTextContent(S.counts(7, 0)));
   // The tab closed: nothing of it is kept.
   act(() => store().closeTab("w1", "d1"));
   expect(useDiagramGraphs.getState().tabs).toEqual({});
@@ -341,7 +341,7 @@ test("a tab switch during the first read cancels it; coming back reads again", a
   expect(ipc.sqlCancel).toHaveBeenCalledWith("s1");
   expect(useDiagramGraphs.getState().tabs).toEqual({});
   act(() => store().activateTab("w1", "d1"));
-  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(S.counts(7, 0)));
+  await waitFor(() => expect(screen.getByRole("status", { name: "" })).toHaveTextContent(S.counts(7, 0)));
   expect(ipc.schemaGraph).toHaveBeenLastCalledWith("s2", "public");
 });
 
@@ -410,8 +410,8 @@ test("a disconnect cancels the read and shows the workspace's one Reconnect: no 
   // Connected again (a new backend id): both tabs read their schema again, on that workspace.
   vi.mocked(ipc.sqlSessionClose).mockResolvedValue(undefined);
   status("connected", "w2");
-  await waitFor(() => expect(within(left()).getByRole("status")).toHaveTextContent(S.counts(7, 0)));
-  await waitFor(() => expect(within(right()).getByRole("status")).toHaveTextContent(S.counts(3, 0)));
+  await waitFor(() => expect(within(left()).getByRole("status", { name: "" })).toHaveTextContent(S.counts(7, 0)));
+  await waitFor(() => expect(within(right()).getByRole("status", { name: "" })).toHaveTextContent(S.counts(3, 0)));
   expect(vi.mocked(ipc.sqlSessionOpen).mock.calls.slice(opened)).toEqual([["w2"], ["w2"]]);
 });
 
@@ -438,6 +438,6 @@ test("a restored diagram tab waits for the connection, then reads, or says diagr
   expect(ipc.schemaGraph).not.toHaveBeenCalled();
   // With the capability, the tab reads its schema.
   connect(DIAGRAMS);
-  await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent(S.counts(7, 0)));
+  await waitFor(() => expect(screen.getByRole("status", { name: "" })).toHaveTextContent(S.counts(7, 0)));
   expect(ipc.sqlSessionOpen).toHaveBeenCalledWith("w1");
 });

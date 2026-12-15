@@ -230,6 +230,7 @@ test("the workspace notice is announced: its status region exists before the tex
   const filled = screen.getAllByRole("status").filter((r) => r.textContent === notice);
   // The element that carries the text was in the DOM, empty, before the text arrived.
   expect(filled).toHaveLength(1);
+  expect(filled[0]).toHaveAccessibleName(strings.workspace.noticeLabel);
   expect(regions).toContain(filled[0]);
 });
 
