@@ -397,3 +397,8 @@ test("a press outside: on nothing focusable the focus goes back, on a focusable 
   await act(() => new Promise((r) => setTimeout(r, 20)));
   expect(editor).toHaveFocus();
 });
+
+test("status_empty_saved_queries_message_is_a_status_region", async () => {
+  await setupPanel({}, []);
+  expect(await screen.findByText(S.empty)).toHaveAttribute("role", "status");
+});

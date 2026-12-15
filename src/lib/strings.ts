@@ -591,6 +591,8 @@ export const strings = {
     ) =>
       `Set ${set} of ${sets}${dropped > 0 ? ` (${dropped.toLocaleString("en-US")} more not kept)` : ""}${beforeError ? ", sent before the error" : ""} · ${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"}${cutNote(cutAt)} · ${ms} ms`,
     noData: "No rows: this run returned no result set (see Message)",
+    /** Announced (screen readers only) when a run ended well: the last statement's line, after this. */
+    runFinished: (last: string) => `Run finished. ${last}`,
     statementRows: (stmt: number, rows: number, ms: number, truncated = false) =>
       `Statement ${stmt}: ${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"} returned${truncatedNote(rows, truncated)} (${ms} ms)`,
     /** Message: a statement that sent several result sets (#36); `cutAt` as in `setHeader`, when any set was cut. */
