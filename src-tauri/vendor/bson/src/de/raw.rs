@@ -238,7 +238,13 @@ impl<'de> Deserializer<'de> {
     where
         V: serde::de::Visitor<'de>,
     {
-        visitor.visit_map(CodeWithScopeAccess::new(jsc, hint, self.options.clone()))
+        // TableMax (#619): the value is a level of its own, its scope one more (as upstream
+        // counts them): a chain of scopes recurses through about twice the frames of one of
+        // documents.
+        let mut options = self.options.clone();
+        options.depth = crate::nesting::deeper(options.depth)
+            .ok_or_else(|| Error::deserialization(crate::nesting::NESTING_ERROR))?;
+        visitor.visit_map(CodeWithScopeAccess::new(jsc, hint, options))
     }
 
     fn get_string(&self) -> Result<Cow<'de, str>> {

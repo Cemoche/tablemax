@@ -267,8 +267,13 @@ impl<'de> Visitor<'de> for BsonVisitor {
         let mut doc = Document::new();
 
         while let Some(k) = visitor.next_key::<String>()? {
-            if EXTENDED_JSON_KEYS.contains(&k.as_str()) {
-                return extended_json_value(&k, visitor);
+            match k.as_str() {
+                "$code" => return visit_extjson_code(visitor),
+                "$scope" => return visit_extjson_scope(visitor),
+                key if EXTENDED_JSON_KEYS.contains(&key) => {
+                    return extended_json_value(key, visitor);
+                }
+                _ => {}
             }
             let v = visitor.next_value::<Bson>()?;
             doc.insert(k, v);
@@ -308,8 +313,53 @@ impl<'de> Visitor<'de> for BsonVisitor {
     }
 }
 
-/// TableMax (#619): the keys [`extended_json_value`] reads.
-const EXTENDED_JSON_KEYS: &[&str] = &["$oid", "$symbol", "$numberInt", "$numberLong", "$numberDouble", "$binary", "$uuid", "$code", "$scope", "$timestamp", "$regularExpression", "$dbPointer", "$date", "$maxKey", "$minKey", "$undefined", "$numberDecimal", "$numberDecimalBytes"];
+/// TableMax (#619): `{$code, $scope}`, read apart from [`extended_json_value`] because its
+/// scope recurses: only this small frame sits on that recursive path (upstream's split too).
+#[inline(never)]
+fn visit_extjson_code<'de, V>(mut visitor: V) -> Result<Bson, V::Error>
+where
+    V: MapAccess<'de>,
+{
+    let code = visitor.next_value::<String>()?;
+    if let Some(key) = visitor.next_key::<String>()? {
+        if key.as_str() == "$scope" {
+            let scope = visitor.next_value::<Document>()?;
+            Ok(Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope {
+                code,
+                scope,
+            }))
+        } else {
+            Err(Error::unknown_field(key.as_str(), &["$scope"]))
+        }
+    } else {
+        Ok(Bson::JavaScriptCode(code))
+    }
+}
+
+/// TableMax (#619): `{$scope, $code}`, see [`visit_extjson_code`].
+#[inline(never)]
+fn visit_extjson_scope<'de, V>(mut visitor: V) -> Result<Bson, V::Error>
+where
+    V: MapAccess<'de>,
+{
+    let scope = visitor.next_value::<Document>()?;
+    if let Some(key) = visitor.next_key::<String>()? {
+        if key.as_str() == "$code" {
+            let code = visitor.next_value::<String>()?;
+            Ok(Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope {
+                code,
+                scope,
+            }))
+        } else {
+            Err(Error::unknown_field(key.as_str(), &["$code"]))
+        }
+    } else {
+        Err(Error::missing_field("$code"))
+    }
+}
+
+/// TableMax (#619): the keys [`extended_json_value`] reads (none of them recurses).
+const EXTENDED_JSON_KEYS: &[&str] = &["$oid", "$symbol", "$numberInt", "$numberLong", "$numberDouble", "$binary", "$uuid", "$timestamp", "$regularExpression", "$dbPointer", "$date", "$maxKey", "$minKey", "$undefined", "$numberDecimal", "$numberDecimalBytes"];
 
 /// The value of the extended JSON form whose key, `k` (one of [`EXTENDED_JSON_KEYS`]), was
 /// just read from `visitor`: moved out of `BsonVisitor::visit_map` as is (#619).
@@ -441,40 +491,6 @@ where
                 .parse()
                 .map_err(Error::custom)?;
             return Ok(Bson::Binary(uuid));
-        }
-
-        "$code" => {
-            let code = visitor.next_value::<String>()?;
-            if let Some(key) = visitor.next_key::<String>()? {
-                if key.as_str() == "$scope" {
-                    let scope = visitor.next_value::<Document>()?;
-                    return Ok(Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope {
-                        code,
-                        scope,
-                    }));
-                } else {
-                    return Err(Error::unknown_field(key.as_str(), &["$scope"]));
-                }
-            } else {
-                return Ok(Bson::JavaScriptCode(code));
-            }
-        }
-
-        "$scope" => {
-            let scope = visitor.next_value::<Document>()?;
-            if let Some(key) = visitor.next_key::<String>()? {
-                if key.as_str() == "$code" {
-                    let code = visitor.next_value::<String>()?;
-                    return Ok(Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope {
-                        code,
-                        scope,
-                    }));
-                } else {
-                    return Err(Error::unknown_field(key.as_str(), &["$code"]));
-                }
-            } else {
-                return Err(Error::missing_field("$code"));
-            }
         }
 
         "$timestamp" => {

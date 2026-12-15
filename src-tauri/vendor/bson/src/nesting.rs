@@ -13,8 +13,12 @@
 //! Each level must also cost little stack, or the limit is reached only after the stack is
 //! gone: the values that do not nest are handled out of the recursive path, by helpers that
 //! are never inlined (`de/raw.rs`: `deserialize_hint`; `de/serde.rs`: `BsonVisitor::visit_map`
-//! and `extended_json_value`). Measured at this limit, decoding a million-level value: at most
-//! about 1.1 MiB of stack in a debug build and 0.3 MiB in a release one (a tokio worker has 2).
+//! and `extended_json_value`, with `$code` / `$scope` in small functions of their own). Code
+//! with scope recurses through about twice the frames of a document, so it counts as two
+//! levels, as upstream counts it (counted as one, a 256-level chain needed 2.3 MiB in debug).
+//! Measured at this limit, chains of documents, arrays, code with scope or the three mixed,
+//! accepted or a million levels deep: at most about 1.2 MiB of stack in a debug build and
+//! 0.5 MiB in a release one (a tokio worker or a test thread has 2).
 //!
 //! Upstream has its own limit (RUST-2472, bson 3.x, not released when this was written), with
 //! the same kind of split.
@@ -29,7 +33,8 @@ use crate::{
     JavaScriptCodeWithScope,
 };
 
-/// Deepest nesting decoded, the outermost document being level 1: MongoDB's own limit for
+/// Deepest nesting decoded, the outermost document being level 1, a code-with-scope value
+/// counting as two (itself and its scope, as upstream counts them): MongoDB's own limit for
 /// the BSON it handles (200), with room for the documents a reply wraps a stored one in
 /// (`{cursor: {firstBatch: [doc]}}`).
 pub const MAX_NESTING: usize = 256;
@@ -73,10 +78,11 @@ pub(crate) fn value(raw: RawBsonRef<'_>, depth: usize) -> Result<Bson> {
     Ok(match raw {
         RawBsonRef::Document(d) => Bson::Document(document(d, depth)?),
         RawBsonRef::Array(a) => Bson::Array(array(a, depth)?),
+        // The value is a level of its own, its scope one more (as in `de/raw.rs`).
         RawBsonRef::JavaScriptCodeWithScope(c) => {
             Bson::JavaScriptCodeWithScope(JavaScriptCodeWithScope {
                 code: c.code.to_owned(),
-                scope: document(c.scope, depth)?,
+                scope: document(c.scope, deeper(depth).ok_or_else(too_deep)?)?,
             })
         }
         leaf => self::leaf(leaf)?,
