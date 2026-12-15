@@ -47,6 +47,7 @@ const info = (database: string): WorkspaceInfo => ({
   serverVersion: "16",
   security: { tls: "none", sshTunnel: false } as unknown as WorkspaceInfo["security"],
   database,
+  target: "server-1",
 });
 /** Opens the table tab of `obj` and returns its id. */
 const openTable = () => {
@@ -99,7 +100,7 @@ test("a table tab records the database it was opened on and names it in its comm
   expect(edit(t1)).toBe(true);
   const changes = pending().toChanges(t1);
   await expect(pending().commit(t1, "w1", obj)).resolves.toBe(true);
-  expect(ipc.changesApply).toHaveBeenCalledWith("w1", "app", obj, changes, false);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", "app", null, obj, changes, false);
   // A protected connection: the confirmation's preview and the confirmed commit name it too.
   expect(edit(t1, "c")).toBe(false); // locked until the reload lands
   pending().pageSettled(t1, pending().epochOf(t1), true);
@@ -107,9 +108,9 @@ test("a table tab records the database it was opened on and names it in its comm
   vi.mocked(ipc.changesApply).mockRejectedValueOnce({ kind: "confirmationRequired", message: "0" });
   vi.mocked(ipc.changesPreview).mockResolvedValue(["UPDATE …"]);
   await pending().commit(t1, "w1", obj);
-  expect(ipc.changesPreview).toHaveBeenCalledWith("w1", "app", obj, pending().toChanges(t1));
+  expect(ipc.changesPreview).toHaveBeenCalledWith("w1", "app", null, obj, pending().toChanges(t1));
   await pending().confirmCommit(t1);
-  expect(ipc.changesApply).toHaveBeenLastCalledWith("w1", "app", obj, expect.any(Array), true);
+  expect(ipc.changesApply).toHaveBeenLastCalledWith("w1", "app", null, obj, expect.any(Array), true);
 });
 
 test("a structure commit names the tab's database too", async () => {
@@ -122,7 +123,7 @@ test("a structure commit names the tab's database too", async () => {
   });
   vi.mocked(ipc.structureApply).mockResolvedValue({ applied: true, failedIndex: null, error: null, committed: 0 });
   await pending().commit(t1, "w1", obj);
-  expect(ipc.structureApply).toHaveBeenCalledWith("w1", "app", obj, expect.any(Array), false, expect.any(Object));
+  expect(ipc.structureApply).toHaveBeenCalledWith("w1", "app", null, obj, expect.any(Array), false, expect.any(Object));
 });
 
 test("while the database switches, the table tabs take no edit and no commit; then they close", async () => {
@@ -220,7 +221,7 @@ test("a table tab that recorded no database names none: the backend decides", as
   });
   expect(edit("t9")).toBe(true);
   await pending().commit("t9", "w1", obj);
-  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, obj, expect.any(Array), false);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, obj, expect.any(Array), false);
 });
 
 test("a reconnect that lands on the configured database does not relabel a tab opened on another: it stays on its database, locked, and commits nothing", async () => {

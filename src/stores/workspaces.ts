@@ -49,6 +49,12 @@ export type Tab =
        * Absent on a restored tab until its workspace connects. Not saved.
        */
       database?: string | null;
+      /**
+       * The target the tab was opened on (`Workspace.target` then; #768): its commits and
+       * previews name it, and the backend refuses them once the workspace reaches another
+       * server. Absent on a restored tab until its workspace connects. Not saved.
+       */
+      target?: string;
       /** The tab's pane in a split workspace: absent = the first pane (see `SplitLayout`). */
       pane?: 1;
     }
@@ -188,6 +194,11 @@ export interface Workspace {
   serverVersion?: string | null;
   /** Database the workspace browses (WorkspaceInfo.database); restored as is. */
   database: string | null;
+  /**
+   * The server account its last connect reached (WorkspaceInfo.target, #768), kept while it is
+   * disconnected; absent until the workspace connected in this session. Not saved.
+   */
+  target?: string;
   /**
    * What the browse connection negotiated at its last (re)connect (WorkspaceInfo.security,
    * #612); null once it disconnects, absent on a restored workspace. Read it through
@@ -599,7 +610,7 @@ export const keyValueCapabilities: Capabilities = {
 
 /**
  * Does an engine of this build offer capability `cap`: one the app can connect to (the SQL
- * dialects; MongoDB, Redis, SQL Server and ClickHouse only with their experimental flag), or
+ * dialects and MongoDB; Redis, SQL Server and ClickHouse only with their experimental flag), or
  * the connection of an open workspace (what it reported)? Settings lists the keymap actions
  * of a feature only then (`isActionListed`).
  */
@@ -613,7 +624,7 @@ export function engineOffers(
   if (flags.clickhouse) dialects.push("clickHouse");
   return (
     dialects.some((d) => sqlCapabilities(d)[cap]) ||
-    (flags.mongodb && documentCapabilities[cap]) ||
+    documentCapabilities[cap] ||
     (flags.redis && keyValueCapabilities[cap]) ||
     workspaces.some((w) => capabilitiesOf(w)[cap])
   );
@@ -956,6 +967,9 @@ function shownOfDatabase(t: Tab): boolean {
 export function tabDatabaseLock(switching: boolean, w: Workspace, t: Tab): string | null {
   if (t.kind !== "table") return null;
   if (switching) return strings.workspace.switchingDatabaseTab;
+  // #768: the saved connection was edited to reach another server and the workspace connected
+  // again; the tab keeps its pending changes (they are the user's work) but commits nothing.
+  if (t.target !== undefined && w.target !== undefined && t.target !== w.target) return strings.workspace.tabOnOtherServer;
   if (t.database !== undefined && t.database !== w.database) return strings.workspace.tabOnOtherDatabase(t.database);
   return null;
 }
@@ -1073,6 +1087,7 @@ function placeTable(
     title: object.name,
     preview,
     database: w.database,
+    ...(w.target !== undefined && { target: w.target }),
     ...inPane(pane),
   };
   const old = preview ? w.tabs.find((t) => t.kind === "table" && t.preview && paneIn(w, t) === pane) : undefined;
@@ -1139,6 +1154,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       status: "connected",
       serverVersion: info.serverVersion,
       database: info.database,
+      target: info.target,
       security: info.security,
       schemas,
       currentSchema: capabilitiesOf({ capabilities: info.capabilities, dialect: info.dialect, kind: cfg.kind }).keyValue
@@ -1279,6 +1295,12 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     if (counter !== undefined) queryCounters.set(newId, counter);
     const { dialect, capabilities } = info;
     const database = info.database;
+    const target = info.target;
+    /**
+     * #768: the server the workspace reached before (null: not connected in this session). Another
+     * one now means the saved connection was edited: its table tabs were opened on another server.
+     */
+    const before = get().workspaces.find((w) => w.id === placeholderId)?.target ?? null;
     set((s) => ({
       workspaces: s.workspaces.map((w) =>
         w.id === placeholderId
@@ -1291,13 +1313,20 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
               status: "connected",
               serverVersion: info.serverVersion,
               database,
+              target,
               security: info.security,
               schemas,
               // A tab that recorded its database keeps it, whatever the workspace connects to
               // now (#725): on another database it is locked, and closes just below. Only a
               // tab with none (restored from a session saved before the field, no pending
-              // change) takes the one the workspace connected to.
-              tabs: w.tabs.map((t) => (t.kind === "table" && t.database === undefined ? { ...t, database } : t)),
+              // change) takes the one the workspace connected to. The same for its target
+              // (#768): on another server it is locked, and closes below unless it holds
+              // pending changes.
+              tabs: w.tabs.map((t) =>
+                t.kind === "table" && (t.database === undefined || t.target === undefined)
+                  ? { ...t, database: t.database === undefined ? database : t.database, target: t.target ?? target }
+                  : t,
+              ),
               currentSchema:
                 w.currentSchema !== null && schemas.includes(w.currentSchema)
                   ? w.currentSchema
@@ -1316,11 +1345,32 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       // An offer still open follows the workspace to its new id (accepting it now opens the tab).
       queryTabAsk: s.queryTabAsk?.wsId === placeholderId ? { ...s.queryTabAsk, wsId: newId } : s.queryTabAsk,
     }));
+    // #768: the connection now reaches another server. Its table and diagram tabs show the old
+    // one's objects: closed, except a table tab holding pending changes, which stays locked
+    // (`tabDatabaseLock`) with its changes until the user discards them or closes it (which
+    // asks first). Nothing of it can be committed here: the backend refuses its target too.
+    // Checked BEFORE the database fallback below (#767): another server is the stronger fact,
+    // so a tab of another server is never handled as "moved to another database" (no question
+    // at the reconnect, and its lock names the server).
+    const tabs = get().workspaces.find((w) => w.id === newId)?.tabs ?? [];
+    let kept: Tab[] = [];
+    const moved = tabs.filter(
+      (t) => shownOfDatabase(t) && ((before !== null && before !== target) || (t.kind === "table" && t.target !== target)),
+    );
+    if (moved.length > 0) {
+      const { count } = usePendingChanges.getState();
+      kept = moved.filter((t) => count(t.id) > 0 || get().isCommitting(newId, t.id));
+      for (const t of moved) if (!kept.includes(t)) doCloseTab(newId, t.id);
+      const notice = strings.workspace.otherServer(kept.length);
+      update(newId, (w) => ({ ...w, notice: w.notice ? `${notice} ${w.notice}` : notice }));
+    }
     if (unavailable !== null) {
       // Like a database switch: they would show the default database's tables under
-      // the old titles. Query tabs stay (they open their own session).
+      // the old titles. Query tabs stay (they open their own session). Several dirty ones get
+      // ONE question (#767); a tab kept locked on another server (#768) is not asked about.
       const stale = get().workspaces.find((w) => w.id === newId)?.tabs ?? [];
-      closeTabsAsking(newId, stale.filter(shownOfDatabase).map((t) => t.id));
+      const onOtherServer = new Set(kept.map((t) => t.id));
+      closeTabsAsking(newId, stale.filter((t) => shownOfDatabase(t) && !onOtherServer.has(t.id)).map((t) => t.id));
     }
   };
 
@@ -1401,6 +1451,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       status: "connected",
       serverVersion: info.serverVersion,
       database,
+      // The same as before: a reconnect keeps the config the workspace was opened with.
+      target: info.target,
       security: info.security,
       schemas,
       currentSchema:
@@ -2010,6 +2062,7 @@ setTabLookup((tabId) => {
         title: t.title,
         pane: paneIn(w, t),
         database: t.kind === "table" ? (t.database ?? null) : null,
+        target: t.kind === "table" ? (t.target ?? null) : null,
         lock: tabDatabaseLock(s.switchingDatabase[w.id] !== undefined, w, t),
       };
     }
