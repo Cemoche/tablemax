@@ -110,16 +110,19 @@ async fn bounded_with<T, Fut: Future<Output = T>>(max_virtual_kib: Option<u64>, 
     let (hwm, peak) = (status_kib("VmHWM:"), status_kib("VmPeak:"));
     let out = f.await;
     if let (Some(before), Some(after)) = (hwm, status_kib("VmHWM:")) {
-        let virt = peak.zip(status_kib("VmPeak:")).map_or(0, |(b, a)| a - b);
+        // A high-water mark read lower the second time measures as no growth (seen on a CI
+        // runner, #823): the bound below is an upper one.
+        let grown = after.saturating_sub(before);
+        let virt = peak.zip(status_kib("VmPeak:")).map_or(0, |(b, a)| a.saturating_sub(b));
         eprintln!(
             "peak: resident +{} MiB, virtual +{} MiB",
-            (after - before) / 1024,
+            grown / 1024,
             virt / 1024
         );
         assert!(
-            after - before < MAX_GROWTH_KIB,
+            grown < MAX_GROWTH_KIB,
             "the peak resident memory grew by {} MiB",
-            (after - before) / 1024
+            grown / 1024
         );
         if let Some(max) = max_virtual_kib {
             assert!(virt < max, "the peak virtual size grew by {} MiB", virt / 1024);
