@@ -12,6 +12,7 @@ import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useFlags } from "../../stores/flags";
 import { useSettings } from "../../stores/settings";
 import { useSidebar } from "../../stores/sidebar";
+import { useDiagramViews } from "../../stores/diagramViews";
 import { type Workspace, capabilitiesOf, sqlDialect, useWorkspaces } from "../../stores/workspaces";
 import { ContextMenu, type MenuAnchor, type MenuItem, restoreFocusOnClose } from "../sidebar/ContextMenu";
 import { ObjectIcon } from "../sidebar/ObjectIcon";
@@ -353,6 +354,20 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
           if (ws?.activeTabId) useChrome.getState().setTableView(ws.activeTabId, "structure");
         },
       },
+      // ER diagrams (Task 11): the diagram of the table's schema, on the table and its neighbours.
+      ...(caps.diagrams && o.kind === "table" && (o.schema ?? currentSchema) !== null
+        ? [
+            {
+              label: S.menu.showInDiagram,
+              run: () => {
+                const schema = o.schema ?? currentSchema;
+                if (schema === null) return;
+                const tabId = useWorkspaces.getState().openDiagramTab(id, schema);
+                useDiagramViews.getState().focusTable(tabId, o.name, true);
+              },
+            },
+          ]
+        : []),
       copyName,
       ...(scripts.length > 0 ? [{ heading: S.menu.copyScriptAs }, ...scripts] : []),
       refreshItem,

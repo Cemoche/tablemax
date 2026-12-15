@@ -153,6 +153,16 @@ export function layoutInput(model: DiagramModel, sizes: Map<string, Size>): Layo
   };
 }
 
+/**
+ * Where a layout is kept in the tab's view: every table's (`layout`, `viewport`), or the
+ * neighbours view's (`neighbourLayout`, `neighbourViewport`: memory only, Task 11).
+ */
+export type LayoutSlot = "all" | "neighbours";
+const SLOTS = {
+  all: { layout: "layout", viewport: "viewport" },
+  neighbours: { layout: "neighbourLayout", viewport: "neighbourViewport" },
+} as const;
+
 const fontsKey = (fonts: DiagramFonts) => `${fonts.name}\n${fonts.row}`;
 
 const isAbort = (e: unknown) => typeof e === "object" && e !== null && (e as { name?: unknown }).name === "AbortError";
@@ -185,9 +195,11 @@ export function useDiagramLayout(
   fonts: DiagramFonts,
   measure: Measure = appMeasure,
   savedAt?: () => SavedPlaces | null,
+  slot: LayoutSlot = "all",
 ): DiagramLayout {
   const key = fontsKey(fonts);
-  const entry = useDiagramViews((s) => s.views.get(tabId)?.layout ?? null);
+  const fields = SLOTS[slot];
+  const entry = useDiagramViews((s) => s.views.get(tabId)?.[fields.layout] ?? null);
   const kept: DiagramLayoutEntry | null = entry && model && entry.model === model && entry.fonts === key ? entry : null;
   const needed = model !== null && kept === null;
   const [outcome, setOutcome] = useState<Outcome | null>(null);
@@ -228,7 +240,9 @@ export function useDiagramLayout(
     };
     const finish = (positions: Record<string, Point>, viewport: Viewport | null, notice: DiagramLayoutEntry["notice"]) => {
       running.current = null;
-      useDiagramViews.getState().setView(tabId, { layout: { model, fonts: key, sizes, positions, notice }, viewport });
+      useDiagramViews
+        .getState()
+        .setView(tabId, { [fields.layout]: { model, fonts: key, sizes, positions, notice }, [fields.viewport]: viewport });
     };
     // Saved places skip the worker: nothing is left to cancel once the boxes are measured.
     const fromSaved = (): boolean => {
@@ -254,7 +268,9 @@ export function useDiagramLayout(
           // Own properties only, on an object without a prototype (a table may be `__proto__`).
           const positions = Object.assign(Object.create(null) as Record<string, Point>, result.positions);
           // A new layout: the view fits it when shown.
-          useDiagramViews.getState().setView(tabId, { layout: { model, fonts: key, sizes, positions }, viewport: null });
+          useDiagramViews
+            .getState()
+            .setView(tabId, { [fields.layout]: { model, fonts: key, sizes, positions }, [fields.viewport]: null });
         },
         (e: unknown) => {
           // Given up (unmount, another model, cancel): nothing more to say.
@@ -269,7 +285,7 @@ export function useDiagramLayout(
       running.current = null;
       controller.abort();
     };
-  }, [model, needed, key, tabId, attempt]);
+  }, [model, needed, key, tabId, attempt, fields]);
 
   const cancel = useCallback(() => {
     const run = running.current;
