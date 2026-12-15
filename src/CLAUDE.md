@@ -76,12 +76,15 @@ The UI follows the redesign spec `docs/superpowers/specs/2026-10-19-tablemax-ui-
 
 - One scale, in `src/index.css`: `z-popover` (40) < `z-modal` (50) < `z-modal-popover` (60, context
   menus: above the dialog they open from) < `z-confirm` (70, a question over a dialog or a
-  menu) < `z-tooltip` (90) < `z-window-edge` (100). A layer opened from another is ABOVE it by
-  layer, never by a bigger number. The shared primitives (ConfirmDialog, ContextMenu,
-  GridContextMenu, MenuButton, TooltipLayer, ResizeHandles) carry their layer: their users add none.
-- A new dialog uses `z-modal`, a nested question `z-confirm`. A raw `z-50` / `z-[n]` / inline
-  `zIndex` is refused by `src/styles/zIndex.test.ts`, except the local cases of its allow-list
-  (a sticky header, a drag handle inside a pane) and the Glide portal in `index.html`.
+  menu, and the connection prompts) < `z-toast` (75) < `z-system` (80, the window's close
+  question: `<ConfirmDialog system>`) < `z-tooltip` (90) < `z-window-edge` (100). A layer opened
+  from another is ABOVE it by layer, never by a bigger number. The shared primitives
+  (ConfirmDialog, ContextMenu, GridContextMenu, MenuButton, TooltipLayer, ResizeHandles) carry
+  their layer: their users add none.
+- A new dialog uses `z-modal`, a nested question `z-confirm`. A raw `z-50` / `-z-10` / `z-[n]` /
+  `z-(--x)` / inline `zIndex` / CSS `z-index` is refused by `src/styles/zIndex.test.ts`, except
+  the local cases of its allow-list (a sticky header, a drag handle inside a pane), the 15 LEGACY
+  overlays still on a raw number (to migrate: issue #708), and the Glide portal in `index.html`.
 
 ## Keyboard shortcuts
 

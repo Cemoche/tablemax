@@ -166,9 +166,9 @@ test("sits above Settings and the other modal dialogs, and after the tab questio
   const overlay = (el: HTMLElement) => el.parentElement as HTMLElement;
   const window_ = dialogs.find((d) => d.getAttribute("aria-labelledby") && d.querySelector("h2")?.textContent === w.closeTitle) as HTMLElement;
   const tab = dialogs.find((d) => d !== window_) as HTMLElement;
-  // Both questions are on the confirmation layer, above the modal layer of Settings (the
-  // scale's order is checked in zIndex.test.ts), the window one later in the document.
-  expect(overlay(window_)).toHaveClass("z-confirm");
+  // The window question has its own layer, above the tab question's confirmation layer (and
+  // Settings' modal layer); the scale's order is checked in zIndex.test.ts.
+  expect(overlay(window_)).toHaveClass("z-system");
   expect(overlay(tab)).toHaveClass("z-confirm");
   expect(overlay(tab).compareDocumentPosition(overlay(window_)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });

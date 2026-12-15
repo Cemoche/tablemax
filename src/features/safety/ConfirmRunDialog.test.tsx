@@ -225,7 +225,7 @@ test("Escape answers the topmost question only, and not by its repeats", async (
   // Another question opens above (the window's close question): Escape is its own.
   const above = vi.fn();
   const top = render(
-    <ConfirmDialog title="Close?" message="m" confirmLabel="Close" cancelLabel="Keep" onConfirm={vi.fn()} onCancel={above} />,
+    <ConfirmDialog title="Close?" message="m" confirmLabel="Close" cancelLabel="Keep" onConfirm={vi.fn()} onCancel={above} system />,
   );
   await userEvent.keyboard("{Escape}");
   expect(above).toHaveBeenCalledTimes(1);

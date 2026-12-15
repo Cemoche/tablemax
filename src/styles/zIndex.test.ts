@@ -7,17 +7,30 @@ import { expect, test } from "vitest";
 // inline `zIndex` is refused unless LOCAL (inside a pane, no overlay) or LEGACY says why.
 // Read as text, like focusRing.test.ts: class strings in the sources.
 
-function sources(dir: string): string[] {
+function sources(dir: string, ext = /\.(ts|tsx)$/, tests = false): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
     const path = join(dir, e.name);
-    if (e.isDirectory()) return sources(path);
-    return /\.(ts|tsx)$/.test(e.name) && !/\.test\.(ts|tsx)$/.test(e.name) ? [path] : [];
+    if (e.isDirectory()) return sources(path, ext, tests);
+    return ext.test(e.name) && (tests || !/\.test\.(ts|tsx)$/.test(e.name)) ? [path] : [];
   });
 }
 
-const LITERAL = /"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`(?:[^`\\]|\\.)*`/g;
-const RAW_Z = /(?<![\w-])z-(?:\[[^\]\s]+\]|\d+|auto)(?![\w-])/g;
+/** The text without its comments (block comments, and `//` comments at the start of a line or after a space). */
+function code(text: string): string {
+  return text.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|\s)\/\/.*$/gm, "$1");
+}
+
+/**
+ * A raw z-index utility: `z-10`, `-z-10`, `z-[100]`, `z-(--x)`, `z-auto`, under any variant
+ * or important mark, wherever it sits in the text (a nested template literal included), and
+ * the arbitrary property `[z-index:5]`. The named layers (`z-modal`...) do not match.
+ */
+const RAW_Z = /(?<![\w-])(?:-?z-(?:\[[^\]\s]+\]|\(--[\w-]+\)|\d+|auto)|\[z-index:[^\]]+\])(?![\w-])/g;
 const INLINE_Z = /zIndex|z-index/;
+
+function rawTokens(text: string): string[] {
+  return code(text).match(RAW_Z) ?? [];
+}
 
 interface Allowed {
   file: string;
@@ -61,9 +74,6 @@ const LEGACY: Allowed[] = [
 const ALLOWED = [...LOCAL, ...LEGACY];
 const norm = (f: string) => normalize(f).replace(/\\/g, "/");
 
-function rawTokens(text: string): string[] {
-  return (text.match(LITERAL) ?? []).flatMap((l) => l.match(RAW_Z) ?? []);
-}
 
 test("no raw z-index utility outside the allow-list, and the list is exact", () => {
   const found = new Map<string, string[]>();
@@ -76,13 +86,43 @@ test("no raw z-index utility outside the allow-list, and the list is exact", () 
 });
 
 test("no inline zIndex in the sources", () => {
-  const offenders = sources("src").filter((f) => INLINE_Z.test(readFileSync(f, "utf8").replace(/\/\/.*|\/\*[\s\S]*?\*\//g, "")));
+  const offenders = sources("src").filter((f) => INLINE_Z.test(code(readFileSync(f, "utf8"))));
   expect(offenders).toEqual([]);
 });
 
 test("index.html keeps the Glide portal as its only z-index", () => {
   const html = readFileSync("index.html", "utf8");
   expect(html.match(/z-index:\s*\d+/g)).toEqual(["z-index: 9999"]);
+});
+
+test("the style sheets have no z-index of their own, nor an @apply of a raw one", () => {
+  // The scale's own definitions (`@utility z-modal { z-index: var(--z-modal); }`) are the only ones.
+  const definition = /@utility z-[\w-]+ \{ z-index: var\(--z-[\w-]+\); \}/g;
+  const offenders = sources("src", /\.css$/).flatMap((f) => {
+    const text = code(readFileSync(f, "utf8")).replace(definition, "");
+    return INLINE_Z.test(text.replace(/--z-[\w-]+:\s*\d+;/g, "")) || rawTokens(text).length ? [f] : [];
+  });
+  expect(offenders).toEqual([]);
+});
+
+test("the scanner: raw z-index forms are found, named layers and look-alikes are not", () => {
+  const found: [string, string[]][] = [
+    ['className="z-10"', ["z-10"]],
+    ['className="md:hover:z-[100] -z-10"', ["z-[100]", "-z-10"]],
+    ["className={`a ${on ? `z-50 b` : ''}`}", ["z-50"]],
+    ['className="z-(--my-layer) !z-20 z-auto"', ["z-(--my-layer)", "z-20", "z-auto"]],
+    ['className="[z-index:5]"', ["[z-index:5]"]],
+    ["@apply flex z-30;", ["z-30"]],
+  ];
+  for (const [text, tokens] of found) expect(rawTokens(text), text).toEqual(tokens);
+  const clean = [
+    'className="z-modal z-popover z-modal-popover z-confirm z-toast z-system z-tooltip z-window-edge"',
+    'className="size-10 pz-10 data-z-10 order-10"',
+    "// a comment about z-50 and -z-10",
+    "/* z-[100] */",
+    "const dozen = 12;",
+  ];
+  for (const text of clean) expect(rawTokens(text), text).toEqual([]);
 });
 
 test("every allow-list entry names an existing file and a reason", () => {
@@ -92,14 +132,16 @@ test("every allow-list entry names an existing file and a reason", () => {
   }
 });
 
+const LAYERS = ["popover", "modal", "modal-popover", "confirm", "toast", "system", "tooltip", "window-edge"];
+
 test("the scale is ordered and each layer has its utility", () => {
   const css = readFileSync("src/index.css", "utf8");
   const v = (n: string) => Number(new RegExp(`--z-${n}:\\s*(\\d+);`).exec(css)?.[1]);
-  const order = ["popover", "modal", "modal-popover", "confirm", "tooltip", "window-edge"].map(v);
+  const order = LAYERS.map(v);
   expect(order.every(Number.isFinite)).toBe(true);
   expect([...order].sort((a, b) => a - b)).toEqual(order);
   expect(new Set(order).size).toBe(order.length);
-  for (const n of ["popover", "modal", "modal-popover", "confirm", "tooltip", "window-edge"]) {
+  for (const n of LAYERS) {
     expect(css).toContain(`@utility z-${n} { z-index: var(--z-${n}); }`);
   }
   // The legacy modals and popovers on raw numbers still match their layer.
@@ -109,7 +151,9 @@ test("the scale is ordered and each layer has its utility", () => {
 
 test("shared primitives carry their layer", () => {
   const has = (f: string, cls: string) => expect(readFileSync(f, "utf8"), f).toContain(cls);
-  has("src/features/workspace/ConfirmDialog.tsx", "fixed inset-0 z-confirm");
+  has("src/features/workspace/ConfirmDialog.tsx", 'system ? "z-system" : "z-confirm"');
+  has("src/features/workspace/CloseConfirm.tsx", "      system\n");
+  for (const f of ["HostKeyPrompt", "SecretPrompt", "TlsPrompt"]) has(`src/features/connections/${f}.tsx`, "fixed inset-0 z-confirm");
   has("src/features/sidebar/ContextMenu.tsx", "fixed z-modal-popover");
   has("src/features/grid/GridContextMenu.tsx", "fixed z-modal-popover");
   has("src/features/grid/MenuButton.tsx", "z-popover");
