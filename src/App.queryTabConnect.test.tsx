@@ -66,7 +66,7 @@ const session: SessionSnapshot = {
 beforeEach(() => {
   vi.resetAllMocks();
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
-  useFlags.setState({ mongodb: false, sqlserver: false, redis: false, clickhouse: false });
+  useFlags.setState({ sqlserver: false, redis: false, clickhouse: false });
   useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null, connectRequest: null, queryTabAsk: null, queryTabPending: null });
   useConnections.setState({ items: [] });
   useChrome.setState({ runRequests: {} });
@@ -100,6 +100,7 @@ test("History's Run on a disconnected prod workspace: the offer says it runs; on
     connectionId: "c1",
     dialect: "postgres",
     serverVersion: "16",
+    target: "server-1",
     database: "app",
     capabilities: sqlCapabilities("postgres"),
   });

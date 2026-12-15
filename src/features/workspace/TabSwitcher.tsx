@@ -3,6 +3,7 @@ import { useEffectiveShortcut } from "../../lib/keymap";
 import { isMac } from "../../lib/platform";
 import { isModalOpen, matchCombination } from "../../lib/shortcuts";
 import { strings } from "../../lib/strings";
+import { notifyModalOpen } from "../../lib/useModalFocus";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { tabKindLabel, tabTitle, tabsByMru } from "./tabInfo";
 
@@ -78,7 +79,11 @@ export function TabSwitcher({ workspace }: { workspace: Workspace }) {
       heldRef.current = heldModifiers(fwd ? nextSpec : prevSpec);
       // Nothing held to release: no list to cycle (index and heldRef stay unused), switch now.
       if (heldRef.current.length === 0) activateTab(id, tabs[target].id);
-      else set(target);
+      else {
+        // Its list is drawn over the page: no menu or popover stays open beside it.
+        notifyModalOpen();
+        set(target);
+      }
     };
     const onKeyUp = (e: KeyboardEvent) => {
       const cur = indexRef.current;
