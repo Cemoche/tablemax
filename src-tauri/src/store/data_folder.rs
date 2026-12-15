@@ -87,6 +87,21 @@ pub const READ_WAIT: Duration = Duration::from_secs(5);
 /// The same after the write already waited a full busy timeout on that lock: a short last try.
 pub const LOCKED_READ_WAIT: Duration = Duration::from_millis(250);
 
+/// The busy timeouts of the start, injectable so a test can use short ones.
+#[derive(Clone, Copy)]
+pub struct Waits {
+    /// The write (migration check) waiting for another program's lock.
+    pub write: Duration,
+    /// The read of the file after a write that did not wait.
+    pub read: Duration,
+    /// The read after the write already waited a full `write` on that lock.
+    pub locked_read: Duration,
+}
+
+impl Waits {
+    pub const DEFAULT: Self = Self { write: READ_WAIT, read: READ_WAIT, locked_read: LOCKED_READ_WAIT };
+}
+
 /// The cause of a failed file operation on the data folder, when it is one of
 /// [`StoreProblem`]'s.
 pub fn io_cause(e: &std::io::Error) -> Option<StoreProblem> {
@@ -283,6 +298,7 @@ mod tests {
     }
 
     /// Whether permission bits stop this process (not when it runs as root).
+    #[cfg(unix)]
     fn permission_bits_apply(dir: &Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
         let probe = dir.join("probe");
@@ -297,6 +313,7 @@ mod tests {
         refused
     }
 
+    #[cfg(unix)]
     fn chmod(p: &Path, mode: u32) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
@@ -377,6 +394,31 @@ mod tests {
         assert_eq!(bytes(&path), before);
     }
 
+    /// Windows has no read-only directory (ACLs, not tested here), but a read-only FILE
+    /// exists there: the store opens read-only and refuses changes, and the file is untouched.
+    /// Not tested on Windows: a folder or file the ACLs deny; that stays on the "needs a real
+    /// machine" list of #593.
+    #[cfg(windows)]
+    #[test]
+    fn a_read_only_store_file_starts_read_only_on_windows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("app.db");
+        store_at(&path, 4);
+        let before = bytes(&path);
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms).unwrap();
+        let store = ConnectionStore::open_or_degraded(&path).unwrap();
+        assert_eq!(store.problem(), Some(StoreProblem::ReadOnly));
+        assert_reads_and_refuses(&store, &["Team"]);
+        drop(store);
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&path, perms).unwrap();
+        assert_eq!(bytes(&path), before);
+    }
+
     /// A full disk while a migration is due: nothing of it is kept (one transaction for all
     /// pending migrations), the store opens read-only, the file is unchanged.
     #[test]
@@ -390,7 +432,7 @@ mod tests {
             .unwrap();
         let before = bytes(&path);
         // Room for a few pages only: not for every pending migration.
-        let store = ConnectionStore::open_or_degraded_inner(&path, Some(pages + 3)).unwrap();
+        let store = ConnectionStore::open_or_degraded_inner(&path, Some(pages + 3), Waits::DEFAULT).unwrap();
         assert_eq!(store.problem(), Some(StoreProblem::DiskFull));
         assert_reads_and_refuses(&store, &["Team"]);
         drop(store);
@@ -525,11 +567,19 @@ mod tests {
         let entries = files_in(tmp.path());
         let other = Connection::open(&path).unwrap();
         other.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        // Short waits, the same shape as the real ones (a full write wait, then a short read):
+        // one bounded wait takes about `write` + `locked_read`; two full waits take 2 x `write`.
+        let waits = Waits {
+            write: Duration::from_millis(500),
+            read: Duration::from_millis(500),
+            locked_read: Duration::from_millis(20),
+        };
         let started = std::time::Instant::now();
-        let store = ConnectionStore::open_or_degraded(&path).unwrap();
+        let store = ConnectionStore::open_or_degraded_inner(&path, None, waits).unwrap();
         let waited = started.elapsed();
         assert_eq!(store.problem(), Some(StoreProblem::Locked));
-        assert!(waited < std::time::Duration::from_secs(8), "one bounded wait, not two: {waited:?}");
+        assert!(waited >= waits.write, "the write did wait for the lock: {waited:?}");
+        assert!(waited < waits.write * 2, "one bounded wait, not two: {waited:?}");
         assert_eq!(store.upsert(&ConnectionConfig { id: "x".into(), ..cfg("X") }).unwrap_err().message, NOT_SAVED_READ_ONLY);
         drop(store);
         other.execute_batch("ROLLBACK").unwrap();

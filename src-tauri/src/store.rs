@@ -329,7 +329,7 @@ impl ConnectionStore {
     /// Fails when the file cannot be written (see [`Self::open_or_degraded`], which the app
     /// uses at start).
     pub fn open(path: &Path) -> AppResult<Self> {
-        Self::open_writable(path, None).map_err(|f| f.error)
+        Self::open_writable(path, None, data_folder::Waits::DEFAULT).map_err(|f| f.error)
     }
 
     /// [`Self::open`], and when the store cannot be written (#593: a read-only data folder
@@ -339,11 +339,15 @@ impl ConnectionStore {
     /// Why is [`Self::problem`], told by [`Self::notice`]. Fails only when not
     /// even an empty store can be made.
     pub fn open_or_degraded(path: &Path) -> AppResult<Self> {
-        Self::open_or_degraded_inner(path, None)
+        Self::open_or_degraded_inner(path, None, data_folder::Waits::DEFAULT)
     }
 
-    fn open_or_degraded_inner(path: &Path, max_pages: Option<i64>) -> AppResult<Self> {
-        let failure = match Self::open_writable(path, max_pages) {
+    fn open_or_degraded_inner(
+        path: &Path,
+        max_pages: Option<i64>,
+        waits: data_folder::Waits,
+    ) -> AppResult<Self> {
+        let failure = match Self::open_writable(path, max_pages, waits) {
             Ok(store) => return Ok(store),
             Err(f) => f,
         };
@@ -358,9 +362,9 @@ impl ConnectionStore {
         // One bounded wait: when the write already waited out a busy timeout, the read does
         // not wait the same again.
         let wait = if cause == StoreProblem::Locked {
-            data_folder::LOCKED_READ_WAIT
+            waits.locked_read
         } else {
-            data_folder::READ_WAIT
+            waits.read
         };
         let (conn, problem) = if !path.exists() {
             // Nothing to read: the folder or the file could not be created.
@@ -386,7 +390,11 @@ impl ConnectionStore {
 
     /// The store opened for writing, migrated. `max_pages` (tests) caps the file's size in
     /// pages: past it a write fails with `SQLITE_FULL`, as on a full disk.
-    fn open_writable(path: &Path, max_pages: Option<i64>) -> Result<Self, OpenFailure> {
+    fn open_writable(
+        path: &Path,
+        max_pages: Option<i64>,
+        waits: data_folder::Waits,
+    ) -> Result<Self, OpenFailure> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -405,6 +413,7 @@ impl ConnectionStore {
         }
         make_file_private(path)?;
         let conn = Connection::open(path)?;
+        conn.busy_timeout(waits.write)?;
         if let Some(pages) = max_pages {
             conn.pragma_update(None, "max_page_count", pages)?;
         }
