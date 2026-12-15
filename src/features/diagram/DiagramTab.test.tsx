@@ -517,7 +517,8 @@ test("the_zoom_is_announced_politely_once_it_settles", async () => {
   const user = userEvent.setup();
   render(<DiagramTab workspace={ws()} tab={TAB} />);
   await shown();
-  const live = document.querySelector('[aria-live="polite"]') as HTMLElement;
+  // The zoom's announcer (the export has its own live region).
+  const live = document.querySelector('[aria-live="polite"]:not([data-export-status])') as HTMLElement;
   expect(live).not.toBeNull();
   // The first fit is not said.
   expect(live).toHaveTextContent("");
@@ -1051,7 +1052,8 @@ test("find_marks_tables_without_building_the_model_again", async () => {
   expect(buildModel).toHaveBeenCalledTimes(1);
   expect(buildScene).toHaveBeenCalledTimes(scenes);
   // How many were found is said politely once the typing settles.
-  const live = document.querySelector('[aria-live="polite"]') as HTMLElement;
+  // The tab's own region, not the Export menu's (also polite, in the header).
+  const live = document.querySelector('[aria-live="polite"]:not([data-export-status])') as HTMLElement;
   await waitFor(() => expect(live).toHaveTextContent(P.found(1)));
   // Enter selects and centres the first match.
   await user.keyboard("{Enter}");
@@ -1070,4 +1072,28 @@ test("the_panel_opens_structure_like_the_sidebar", async () => {
   act(() => useDiagramViews.getState().patchView("d1", { selected: "b" }));
   await userEvent.setup().click(screen.getByRole("button", { name: `${P.openStructure}${P.of("b")}` }));
   expect(openTableTab).toHaveBeenLastCalledWith("w1", { schema: "public", name: "b" });
+});
+
+test("export_saves_the_whole_shown_diagram_from_the_toolbar", async () => {
+  const E = strings.diagram.export;
+  vi.mocked(ipc.diagramExportSave).mockResolvedValue({ fileName: "public-diagram.svg", bytes: 100 });
+  const user = userEvent.setup();
+  render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await waitFor(() => expect(status()).toHaveTextContent(S.counts(12, 5)));
+  // In the toolbar, reached with the arrow keys like its other buttons.
+  const exportButton = button(E.button);
+  expect(screen.getByRole("toolbar", { name: C.toolbar })).toContainElement(exportButton);
+  await user.click(exportButton);
+  await user.click(screen.getByRole("menuitem", { name: E.svg }));
+  await waitFor(() => expect(ipc.diagramExportSave).toHaveBeenCalledOnce());
+  const [format, name, bytes] = vi.mocked(ipc.diagramExportSave).mock.calls[0];
+  expect(format).toBe("svg");
+  expect(name).toBe("public-diagram");
+  const svg = new TextDecoder().decode(bytes);
+  // Every table of the schema, whatever the view shows; titled after the tab.
+  for (let i = 0; i < 12; i++) expect(svg).toContain(`>t${i}<`);
+  expect(svg).toContain(`<title>${S.title("public")}</title>`);
+  await waitFor(() => expect(screen.getByText(E.saved("public-diagram.svg"))).toBeInTheDocument());
+  // The tab's own status line is untouched.
+  expect(status()).toHaveTextContent(S.counts(12, 5));
 });

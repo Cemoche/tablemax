@@ -1333,7 +1333,9 @@ describe("SQL Server: GO batches, T-SQL statements and the automatic TOP", () =>
   test("a GO count over 1000 runs nothing and says why", async () => {
     await setup("select 1\nGO 1001\nselect 2", "sqlServer");
     await runAll();
-    expect(screen.getByRole("status")).toHaveTextContent(strings.sqlServer.editor.goCountTooLarge);
+    // The results panel has status regions of its own: this one is the toolbar's span.
+    const toolbarStatus = () => screen.getAllByRole("status").find((el) => el.tagName === "SPAN");
+    expect(toolbarStatus()).toHaveTextContent(strings.sqlServer.editor.goCountTooLarge);
     expect(ipc.sqlExecute).not.toHaveBeenCalled();
     expect(ipc.sqlSessionOpen).not.toHaveBeenCalled();
     await userEvent.clear(screen.getByLabelText("SQL editor"));
@@ -1341,7 +1343,7 @@ describe("SQL Server: GO batches, T-SQL statements and the automatic TOP", () =>
     await runAll();
     await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(1));
     expect(sent()).toEqual(["select 1"]);
-    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+    expect(toolbarStatus()).toBeEmptyDOMElement();
   });
 
   test("the automatic TOP goes on a batch that is one SELECT, and the confirmation shows the text that runs", async () => {

@@ -20,6 +20,7 @@ import { SidebarSearch, nameMatches } from "../sidebar/SidebarSearch";
 import { copyText } from "../sidebar/sqlActions";
 import { collectionTip, tipLabel, useStatsTip } from "../documents/statsTip";
 import { type TreeApi, treeRowHeight, useVirtualTree } from "../sidebar/virtualTree";
+import { StatusText } from "../chrome/StatusText";
 
 export { type TreeApi, treeRowHeight };
 
@@ -391,10 +392,10 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
           {notice}
         </p>
       )}
-      {loading && <p className="px-3 py-1 text-text-2">{S.loading}</p>}
-      {!loading && !error && nothingShown && (
-        <p className="px-3 py-1 text-text-2">{nothing ? S.empty : S.noMatch}</p>
-      )}
+      <StatusText
+        text={loading ? S.loading : !error && nothingShown ? (nothing ? S.empty : S.noMatch) : null}
+        className="px-3 py-1 text-text-2"
+      />
       <Tree
         apiRef={tree}
         rows={rows}

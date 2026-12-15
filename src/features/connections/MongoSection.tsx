@@ -1,5 +1,5 @@
 import { X } from "lucide-react";
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import {
   MONGO_ALLOWED_OPTIONS,
   MONGO_REPEATABLE_OPTION,
@@ -18,6 +18,7 @@ import {
   unwrapMongoUri,
   withMongoUri,
 } from "./connectionDraft";
+import { SecretInput } from "./SecretInput";
 import { buttonClass, fieldBaseClass, fieldClass, iconButtonClass, inlineLabelClass, labelClass, rowClass } from "./formStyles";
 
 // The MongoDB lines of the connection form (plan mongodb-01 Task 6, spec §3 "Connexion"):
@@ -123,21 +124,14 @@ export function useMongoUri(
   return { text: shown, onChange, error: live?.error ?? null, ignored: live?.ignored ?? [] };
 }
 
-/** The URI line (first of the MongoDB lines), with its error or the options it does not keep. */
+/**
+ * The URI line (first of the MongoDB lines), with its error or the options it does not keep.
+ * A `SecretInput` shown as text (#439): until its "@" is typed, a password typed in the URI
+ * cannot be told from a host:port and sits in the field; a controlled input would copy it into
+ * its `value` attribute (the markup, the inspector). The text reaches only the DOM property.
+ */
 export function MongoUriRow({ field }: { field: MongoUriField }) {
   const input = useRef<HTMLInputElement>(null);
-  // Where the caret goes once the field shows other text than typed (a password taken out):
-  // where it was, less what left before it; not at the end, where setting a value puts it.
-  const caret = useRef<number | null>(null);
-  useLayoutEffect(() => {
-    const el = input.current;
-    const at = caret.current;
-    caret.current = null;
-    if (el && at !== null && document.activeElement === el) {
-      const pos = Math.min(at, el.value.length);
-      el.setSelectionRange(pos, pos);
-    }
-  });
   const described = [field.error && "cf-mongo-uri-error", field.ignored.length > 0 && "cf-mongo-uri-ignored"]
     .filter(Boolean)
     .join(" ");
@@ -147,21 +141,27 @@ export function MongoUriRow({ field }: { field: MongoUriField }) {
         <label htmlFor="cf-mongo-uri" className={labelClass}>
           {strings.mongo.uri}
         </label>
-        <input
+        <SecretInput
           ref={input}
           id="cf-mongo-uri"
+          revealed
           className={`${fieldClass} font-mono`}
-          autoComplete="off"
-          spellCheck={false}
           placeholder={strings.mongo.uriPlaceholder}
           aria-invalid={field.error !== null || undefined}
           aria-describedby={described || undefined}
           value={field.text}
-          onChange={(e) => {
-            const typed = e.target.value;
-            const pos = e.target.selectionStart ?? typed.length;
+          onValueChange={(typed) => {
+            const el = input.current;
+            const pos = el?.selectionStart ?? typed.length;
             const shown = field.onChange(typed);
-            if (shown !== typed) caret.current = Math.max(0, pos - (typed.length - shown.length));
+            // The field shows other text than typed (a password taken out): set here, as the
+            // state may not change (a character typed into a `user:@` slot). The caret goes
+            // where it was, less what left before it; not at the end, where a new value puts it.
+            if (el && shown !== typed) {
+              el.value = shown;
+              const at = Math.min(Math.max(0, pos - (typed.length - shown.length)), shown.length);
+              el.setSelectionRange(at, at);
+            }
           }}
         />
       </div>

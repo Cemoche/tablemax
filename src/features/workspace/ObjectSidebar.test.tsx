@@ -1100,3 +1100,21 @@ test("no_show_in_diagram_without_the_capability", async () => {
   const menu = await openMenu(/orders/);
   expect(within(menu).queryByRole("menuitem", { name: M.showInDiagram })).toBeNull();
 });
+
+test("status_loading_then_empty_messages_share_one_status_region", async () => {
+  let resolve: (v: never[]) => void = () => {};
+  vi.mocked(ipc.objectsList).mockReturnValue(new Promise((r) => (resolve = r)));
+  vi.mocked(ipc.routinesList).mockResolvedValue([]);
+  render(<ObjectSidebar workspace={workspace} />);
+  const loading = await screen.findByText(strings.sidebar.loading);
+  expect(loading).toHaveAttribute("role", "status");
+  await act(async () => resolve([]));
+  expect(await screen.findByText(strings.sidebar.empty)).toBe(loading);
+});
+
+test("status_no_match_message_is_a_status_region", async () => {
+  render(<ObjectSidebar workspace={workspace} />);
+  await screen.findByRole("treeitem", { name: /Accounts/ });
+  await userEvent.type(screen.getByRole("searchbox"), "zzzz-nothing");
+  expect(await screen.findByText(strings.sidebar.noMatch)).toHaveAttribute("role", "status");
+});
