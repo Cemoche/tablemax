@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { connectionEndpoint } from "./connectionDraft";
 import { isImportExpired, isWrongExportPassword, toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
@@ -178,7 +179,7 @@ export function ImportDialog({ onClose }: Props) {
   const nameOf = (id: string) => items.find((c) => c.id === id)?.name ?? id;
   const row = (item: ImportItem, checked: Set<number>, preview: ImportPreview) => {
     const c = item.config;
-    const where = c.kind === "sqlite" ? (c.sqlitePath ?? "") : `${c.host}:${c.port}`;
+    const where = c.kind === "sqlite" ? (c.sqlitePath ?? "") : connectionEndpoint(c);
     const toggle = () => {
       // Locked once the commit starts: what is imported is what was shown at the click.
       if (committingRef.current) return;
@@ -221,7 +222,7 @@ export function ImportDialog({ onClose }: Props) {
   };
 
   return (
-    <div className="fixed inset-0 z-10 flex items-center justify-center bg-bg/70">
+    <div className="fixed inset-0 z-modal flex items-center justify-center bg-bg/70">
       <form
         ref={ref}
         role="dialog"

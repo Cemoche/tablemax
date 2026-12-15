@@ -316,9 +316,18 @@ export const tableDdl = (workspaceId: string, object: ObjectRef) =>
 /**
  * The SQL of each change, with literals inlined (display only, never run). Rejects with
  * invalid "change <i>: <reason>" (0-based) for a change that cannot be built.
+ *
+ * `database`, here and in the three calls below: the database the table tab was opened on
+ * (`Workspace.database` then; null when none was known), always sent. Where the connection
+ * switches database, the backend rejects with invalid (TAB_ON_OTHER_DATABASE) when the
+ * workspace is on another one, before anything is built or run (#725).
  */
-export const changesPreview = (workspaceId: string, object: ObjectRef, changes: RowChange[]) =>
-  invoke<string[]>("changes_preview", { workspaceId, object, changes });
+export const changesPreview = (
+  workspaceId: string,
+  database: string | null,
+  object: ObjectRef,
+  changes: RowChange[],
+) => invoke<string[]>("changes_preview", { workspaceId, database, object, changes });
 
 /**
  * Applies every change in one transaction on the browse connection (all or nothing).
@@ -333,10 +342,11 @@ export const changesPreview = (workspaceId: string, object: ObjectRef, changes: 
  */
 export const changesApply = (
   workspaceId: string,
+  database: string | null,
   object: ObjectRef,
   changes: RowChange[],
   confirmed = false,
-) => invoke<ApplyOutcome>("changes_apply", { workspaceId, object, changes, confirmed });
+) => invoke<ApplyOutcome>("changes_apply", { workspaceId, database, object, changes, confirmed });
 
 /** Cancels the workspace's commit in flight (no-op when none): it rejects with cancelled. */
 export const changesCancel = (workspaceId: string) =>
@@ -350,8 +360,12 @@ export const changesCancel = (workspaceId: string) =>
  * the database now; never executed. Rejects with invalid "change <i>: <reason>" (index in
  * `ops`), or invalid for the whole list ("nothing to change", a view).
  */
-export const structurePreview = (workspaceId: string, object: ObjectRef, ops: AlterOp[]) =>
-  invoke<StructurePreview>("structure_preview", { workspaceId, object, ops });
+export const structurePreview = (
+  workspaceId: string,
+  database: string | null,
+  object: ObjectRef,
+  ops: AlterOp[],
+) => invoke<StructurePreview>("structure_preview", { workspaceId, database, object, ops });
 
 /**
  * Plans `ops` again on the structure read now and runs them on the browse connection (all
@@ -370,19 +384,27 @@ export const structurePreview = (workspaceId: string, object: ObjectRef, ops: Al
  */
 export const structureApply = (
   workspaceId: string,
+  database: string | null,
   object: ObjectRef,
   ops: AlterOp[],
   confirmed: boolean,
   approved: StructurePreview,
-) => invoke<StructureOutcome>("structure_apply", { workspaceId, object, ops, confirmed, approved });
+) => invoke<StructureOutcome>("structure_apply", { workspaceId, database, object, ops, confirmed, approved });
 
 /**
  * The exact SQL that truncating or dropping the table would run, planned on the table read
  * from the database now (a view is refused); never executed. Rejects with invalid for a
- * view, a system table or an option the engine does not have.
+ * view, a system table or an option the engine does not have, or (#725) when the workspace is
+ * no longer on `database`: the one the table tab was opened on, or, from the sidebar, the
+ * workspace's current one read when the dialog opened (not at confirm time). `tableActionApply`
+ * sends the same value and is refused the same way, right before the statement.
  */
-export const tableActionPreview = (workspaceId: string, object: ObjectRef, action: TableAction) =>
-  invoke<StructurePreview>("table_action_preview", { workspaceId, object, action });
+export const tableActionPreview = (
+  workspaceId: string,
+  database: string | null,
+  object: ObjectRef,
+  action: TableAction,
+) => invoke<StructurePreview>("table_action_preview", { workspaceId, database, object, action });
 
 /**
  * Truncates or drops the table; rejects like `structureApply`. `approved` (the whole
@@ -392,11 +414,19 @@ export const tableActionPreview = (workspaceId: string, object: ObjectRef, actio
  */
 export const tableActionApply = (
   workspaceId: string,
+  database: string | null,
   object: ObjectRef,
   action: TableAction,
   confirmed: boolean,
   approved: StructurePreview,
-) => invoke<StructureOutcome>("table_action_apply", { workspaceId, object, action, confirmed, approved });
+) => invoke<StructureOutcome>("table_action_apply", {
+    workspaceId,
+    database,
+    object,
+    action,
+    confirmed,
+    approved,
+  });
 
 // ---- end of structure editing
 
@@ -687,7 +717,8 @@ export const windowCloseCancelled = () => invoke<void>("window_close_cancelled")
 /**
  * This page loaded: the backend closes whatever it still holds for this window (the
  * workspaces of a page that was reloaded) and answers with the window's label. Call it
- * once per page load, before anything opens a workspace. No label is sent: Rust takes the
+ * once per page load, before anything opens a workspace: through `pageReady` (`pageLoad.ts`),
+ * except Reload window, which closes before it reloads. No label is sent: Rust takes the
  * window from Tauri.
  */
 export const windowReady = () => invoke<WindowReady>("window_ready");

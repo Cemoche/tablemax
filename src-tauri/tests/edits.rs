@@ -1,5 +1,5 @@
-//! Row changes end to end on every engine: `SessionManager::changes_preview`,
-//! `changes_apply` (one transaction on the browse connection, exactly-one-row guard),
+//! Row changes end to end on every engine: `SessionManager::changes_preview_on`,
+//! `changes_apply_on` (one transaction on the browse connection, exactly-one-row guard),
 //! `cell_value`, read back through `table_page`.
 //!
 //! Each test builds its own schema (PostgreSQL schema, MySQL/MariaDB database, SQLite
@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{mysql_urls, params_from_url, pg_urls, unique_schema};
+use tablemax_lib::driver::ddl::{AlterOp, ColumnPatch, StructurePreview, TableAction};
 use tablemax_lib::driver::dml::{
     ApplyOutcome, EditValue, RowChange, RowKey, SKIPPED_ROW, STALE_ROW, build_change, build_probe,
     render_preview,
@@ -27,7 +28,10 @@ use tablemax_lib::driver::{
 };
 use tablemax_lib::error::ErrorKind;
 use tablemax_lib::manager::SessionManager;
-use tablemax_lib::manager::{COMMIT_ALREADY_RUNNING, RECONNECT_DURING_COMMIT};
+use tablemax_lib::manager::{
+    COMMIT_ALREADY_RUNNING, DATABASE_CHANGED_DURING_READ, RECONNECT_DURING_COMMIT, SWITCH_RUNNING,
+    TAB_ON_OTHER_DATABASE,
+};
 use tablemax_lib::secrets::MemorySecretStore;
 use tablemax_lib::ssh::known_hosts::KnownHosts;
 use tablemax_lib::store::{ConnectionConfig, ConnectionStore, EnvTag, PasswordMode};
@@ -2570,6 +2574,358 @@ async fn v_in(params: &ConnectParams, db: &str) -> CellValue {
     rs.rows[0][0].clone()
 }
 
+/// Two new databases `<tag>_a` and `<tag>_b` on the server of `params`, each with
+/// `public.r46 (id, v)` holding `(1, 1)`, dropped when the returned cleanups are.
+async fn two_databases(
+    params: &ConnectParams,
+    admin: &dyn Session,
+) -> (String, String, Vec<Cleanup>) {
+    let tag = unique_schema();
+    let (a, b) = (format!("{tag}_a"), format!("{tag}_b"));
+    let mut cleanups = Vec::new();
+    for db in [&a, &b] {
+        admin
+            .execute(&format!("CREATE DATABASE {db}"))
+            .await
+            .unwrap();
+        cleanups.push(Cleanup {
+            params: params.clone(),
+            sql: format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"),
+        });
+        let mut p = params.clone();
+        p.database = Some(db.clone());
+        let s = connect_postgres(&p).await.unwrap();
+        s.execute("CREATE TABLE public.r46 (id int PRIMARY KEY, v int)")
+            .await
+            .unwrap();
+        s.execute("INSERT INTO public.r46 VALUES (1, 1)")
+            .await
+            .unwrap();
+        let _ = s.close().await;
+    }
+    (a, b, cleanups)
+}
+
+/// A statement that ignores cancel requests for about 3 s (each `query_canceled` is
+/// trapped), then ends: a hung read, bounded so the server never keeps it.
+const STUBBORN: &str = "DO $$ BEGIN FOR i IN 1..30 LOOP BEGIN PERFORM pg_sleep(0.1); \
+                        EXCEPTION WHEN query_canceled THEN NULL; END; END LOOP; END $$";
+
+/// Waits (at most `WAIT`) until the workspace's browse connection is on `db`.
+async fn until_on(mgr: &SessionManager, ws: &str, db: &str) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while mgr.workspace_database(ws).unwrap().as_deref() != Some(db) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the switch never swapped"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// #542: a switch is one step for commits. While it runs (here: swapped already, still
+/// closing the old connection, whose hung statement ignores the cancel; the window during
+/// which the UI still shows database A), a commit is refused, never applied to the new
+/// database B; so are a second switch and a reconnect. Then the switch completes within
+/// its bound, and a switch back works.
+#[tokio::test]
+async fn a_commit_sent_while_the_database_switches_is_refused() {
+    for url in pg_urls() {
+        let params = params_from_url(&url, DriverKind::Postgres);
+        let admin = connect_postgres(&params).await.unwrap();
+        let (a, b, cleanups) = two_databases(&params, admin.as_ref()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(&dir);
+        let mut pa = params.clone();
+        pa.database = Some(a.clone());
+        let ws = open(
+            &mgr,
+            config(DriverKind::Postgres, Some(&pa), None),
+            pa.password.clone(),
+        )
+        .await;
+        let obj = ObjectRef {
+            schema: Some("public".into()),
+            name: "r46".into(),
+        };
+        let browse = mgr.browse(&ws).await.unwrap();
+        let hung = tokio::spawn(async move { browse.execute(STUBBORN).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let (m2, ws2, b2) = (mgr.clone(), ws.clone(), b.clone());
+        let started = tokio::time::Instant::now();
+        let switch = tokio::spawn(async move { m2.switch_database(&ws2, &b2).await });
+        until_on(&mgr, &ws, &b).await;
+        assert!(
+            !switch.is_finished(),
+            "the switch must still be closing the old connection"
+        );
+        let commit = mgr
+            .changes_apply(&ws, &obj, &[update(int_key(1), &[("v", text("2"))])], true)
+            .await;
+        let second = mgr.switch_database(&ws, &a).await;
+        let reconnect = mgr.reconnect_workspace(&ws).await;
+        let switched = tokio::time::timeout(WAIT, switch)
+            .await
+            .expect("the switch must end")
+            .unwrap();
+        let took = started.elapsed();
+        let _ = hung.await;
+        let back = mgr.switch_database(&ws, &a).await;
+        let (va, vb) = (v_in(&params, &a).await, v_in(&params, &b).await);
+        let _ = mgr.close_workspace(&ws).await;
+        let _ = admin.close().await;
+        assert_eq!(vb, CellValue::Int(1), "database B was written: {commit:?}");
+        assert_eq!(va, CellValue::Int(1), "{commit:?}");
+        let refused = |r: Result<(), tablemax_lib::error::AppError>, what: &str| {
+            let e = r.err().unwrap_or_else(|| panic!("{what} must be refused"));
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, SWITCH_RUNNING),
+                "{what}"
+            );
+        };
+        refused(commit.map(|_| ()), "the commit");
+        refused(second.map(|_| ()), "a second switch");
+        refused(reconnect.map(|_| ()), "a reconnect");
+        assert_eq!(switched.unwrap().database.as_deref(), Some(b.as_str()));
+        assert!(took < Duration::from_secs(12), "the switch waited {took:?}");
+        assert_eq!(back.unwrap().database.as_deref(), Some(a.as_str()));
+        drop(cleanups);
+    }
+}
+
+/// #542: a read in flight on the browse connection when the database switches (here a hung
+/// statement, then `current_database()`) is never answered from the new database: not
+/// retried there when the old connection is closed under it, its answer dropped
+/// (`Cancelled`, [`DATABASE_CHANGED_DURING_READ`]). The switch does not wait for it.
+#[tokio::test]
+async fn a_read_in_flight_during_a_switch_is_not_answered_from_the_new_database() {
+    for url in pg_urls() {
+        let params = params_from_url(&url, DriverKind::Postgres);
+        let admin = connect_postgres(&params).await.unwrap();
+        let (a, b, cleanups) = two_databases(&params, admin.as_ref()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(&dir);
+        let mut pa = params.clone();
+        pa.database = Some(a.clone());
+        let ws = open(
+            &mgr,
+            config(DriverKind::Postgres, Some(&pa), None),
+            pa.password.clone(),
+        )
+        .await;
+        let (m2, ws2) = (mgr.clone(), ws.clone());
+        let read = tokio::spawn(async move {
+            m2.on_browse(&ws2, |s| async move {
+                s.execute(STUBBORN).await?;
+                let rs = s
+                    .query(&Statement {
+                        sql: "SELECT current_database()::text".into(),
+                        params: vec![],
+                    })
+                    .await?;
+                Ok(rs.rows[0][0].clone())
+            })
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let started = tokio::time::Instant::now();
+        let switched = mgr.switch_database(&ws, &b).await;
+        let took = started.elapsed();
+        let got = tokio::time::timeout(WAIT, read)
+            .await
+            .expect("the read must end")
+            .unwrap();
+        // The workspace reads database B now.
+        let now = mgr
+            .on_browse(&ws, |s| async move {
+                let rs = s
+                    .query(&Statement {
+                        sql: "SELECT current_database()::text".into(),
+                        params: vec![],
+                    })
+                    .await?;
+                Ok(rs.rows[0][0].clone())
+            })
+            .await;
+        let _ = mgr.close_workspace(&ws).await;
+        let _ = admin.close().await;
+        switched.unwrap();
+        assert!(took < Duration::from_secs(12), "the switch waited {took:?}");
+        let e = got.expect_err("a read started on A must not be answered from B");
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Cancelled, DATABASE_CHANGED_DURING_READ)
+        );
+        assert_eq!(now.unwrap(), CellValue::Text(b.clone()));
+        drop(cleanups);
+    }
+}
+
+/// #725: after a switch from A to B, a commit (rows or structure) or a preview from a tab
+/// opened on A is refused before anything is built or run, so B's same-named table keeps
+/// its rows; one that names no database is refused too. A commit naming B is applied there.
+#[tokio::test]
+async fn a_commit_for_the_database_switched_from_is_refused() {
+    for url in pg_urls() {
+        let params = params_from_url(&url, DriverKind::Postgres);
+        let admin = connect_postgres(&params).await.unwrap();
+        let (a, b, cleanups) = two_databases(&params, admin.as_ref()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(&dir);
+        let mut pa = params.clone();
+        pa.database = Some(a.clone());
+        let ws = open(
+            &mgr,
+            config(DriverKind::Postgres, Some(&pa), None),
+            pa.password.clone(),
+        )
+        .await;
+        let obj = ObjectRef {
+            schema: Some("public".into()),
+            name: "r46".into(),
+        };
+        let set_v = |v: &str| [update(int_key(1), &[("v", text(v))])];
+        let comment = [AlterOp::AlterColumn {
+            name: "v".into(),
+            patch: ColumnPatch {
+                comment: Some("725".into()),
+                ..ColumnPatch::default()
+            },
+        }];
+        let switched = mgr.switch_database(&ws, &b).await.unwrap();
+        assert_eq!(switched.database.as_deref(), Some(b.as_str()));
+        let mut refusals = Vec::new();
+        for tab in [Some(a.as_str()), None] {
+            refusals.push(
+                mgr.changes_apply_on(&ws, tab, &obj, &set_v("2"), true)
+                    .await
+                    .map(drop),
+            );
+            refusals.push(
+                mgr.changes_preview_on(&ws, tab, &obj, &set_v("2"))
+                    .await
+                    .map(drop),
+            );
+            refusals.push(
+                mgr.structure_apply_on(&ws, tab, &obj, &comment, false, None)
+                    .await
+                    .map(drop),
+            );
+            refusals.push(
+                mgr.structure_preview_on(&ws, tab, &obj, &comment)
+                    .await
+                    .map(drop),
+            );
+        }
+        let (va, vb) = (v_in(&params, &a).await, v_in(&params, &b).await);
+        // The tab of database B: its commit is applied there, its structure commit gets past
+        // the database check (PostgreSQL structure editing decides the rest).
+        let applied = mgr
+            .changes_apply_on(&ws, Some(b.as_str()), &obj, &set_v("3"), true)
+            .await;
+        let vb_after = v_in(&params, &b).await;
+        let structure = mgr
+            .structure_preview_on(&ws, Some(b.as_str()), &obj, &comment)
+            .await;
+        let va_after = v_in(&params, &a).await;
+        let _ = mgr.close_workspace(&ws).await;
+        let _ = admin.close().await;
+        for (i, r) in refusals.into_iter().enumerate() {
+            let e = r.expect_err("a call for database A must be refused");
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, TAB_ON_OTHER_DATABASE),
+                "call {i}"
+            );
+        }
+        assert_eq!(vb, CellValue::Int(1), "database B was written");
+        assert_eq!(va, CellValue::Int(1));
+        assert!(applied.unwrap().applied);
+        assert_eq!(vb_after, CellValue::Int(3));
+        assert_eq!(va_after, CellValue::Int(1));
+        if let Err(e) = structure {
+            assert_ne!(e.message, TAB_ON_OTHER_DATABASE);
+        }
+        drop(cleanups);
+    }
+}
+
+/// #725 for Truncate / Drop table: after a switch from A to B, the preview and the apply from
+/// a table opened on A (or naming no database) are refused before anything is read or run,
+/// so the same-named table of B keeps its rows and still exists.
+#[tokio::test]
+async fn a_truncate_or_drop_for_the_database_switched_from_is_refused() {
+    for url in pg_urls() {
+        let params = params_from_url(&url, DriverKind::Postgres);
+        let admin = connect_postgres(&params).await.unwrap();
+        let (a, b, cleanups) = two_databases(&params, admin.as_ref()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(&dir);
+        let mut pa = params.clone();
+        pa.database = Some(a.clone());
+        let ws = open(
+            &mgr,
+            config(DriverKind::Postgres, Some(&pa), None),
+            pa.password.clone(),
+        )
+        .await;
+        let obj = ObjectRef {
+            schema: Some("public".into()),
+            name: "r46".into(),
+        };
+        let shown = StructurePreview {
+            statements: vec!["TRUNCATE TABLE \"public\".\"r46\"".into()],
+            transactional: true,
+            notes: vec![],
+        };
+        let truncate = TableAction::Truncate {
+            cascade: false,
+            restart_identity: false,
+        };
+        let drop_table = TableAction::Drop { cascade: false };
+        mgr.switch_database(&ws, &b).await.unwrap();
+        let mut refusals = Vec::new();
+        for tab in [Some(a.as_str()), None] {
+            for action in [&truncate, &drop_table] {
+                refusals.push(
+                    mgr.table_action_preview_on(&ws, tab, &obj, action)
+                        .await
+                        .map(drop),
+                );
+                for confirmed in [true, false] {
+                    refusals.push(
+                        mgr.table_action_apply_on(&ws, tab, &obj, action, confirmed, Some(&shown))
+                            .await
+                            .map(drop),
+                    );
+                }
+            }
+        }
+        let (va, vb) = (v_in(&params, &a).await, v_in(&params, &b).await);
+        // The tab of database B gets past the database check.
+        let on_b = mgr
+            .table_action_preview_on(&ws, Some(b.as_str()), &obj, &truncate)
+            .await;
+        let _ = mgr.close_workspace(&ws).await;
+        let _ = admin.close().await;
+        for (i, r) in refusals.into_iter().enumerate() {
+            let e = r.expect_err("a call for database A must be refused");
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, TAB_ON_OTHER_DATABASE),
+                "call {i}"
+            );
+        }
+        assert_eq!(vb, CellValue::Int(1), "database B lost its row or its table");
+        assert_eq!(va, CellValue::Int(1));
+        if let Err(e) = on_b {
+            assert_ne!(e.message, TAB_ON_OTHER_DATABASE);
+        }
+        drop(cleanups);
+    }
+}
+
 /// A database switch while a commit waits for the browse connection (queued behind a
 /// read) is refused: the commit can never end up on the other database's connection
 /// (found closed, it would count as "nothing sent" and be sent again there).
@@ -2578,29 +2934,7 @@ async fn switching_database_during_a_commit_is_refused() {
     for url in pg_urls() {
         let params = params_from_url(&url, DriverKind::Postgres);
         let admin = connect_postgres(&params).await.unwrap();
-        let tag = unique_schema();
-        let (a, b) = (format!("{tag}_a"), format!("{tag}_b"));
-        let mut cleanups = Vec::new();
-        for db in [&a, &b] {
-            admin
-                .execute(&format!("CREATE DATABASE {db}"))
-                .await
-                .unwrap();
-            cleanups.push(Cleanup {
-                params: params.clone(),
-                sql: format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)"),
-            });
-            let mut p = params.clone();
-            p.database = Some(db.clone());
-            let s = connect_postgres(&p).await.unwrap();
-            s.execute("CREATE TABLE public.r46 (id int PRIMARY KEY, v int)")
-                .await
-                .unwrap();
-            s.execute("INSERT INTO public.r46 VALUES (1, 1)")
-                .await
-                .unwrap();
-            let _ = s.close().await;
-        }
+        let (a, b, cleanups) = two_databases(&params, admin.as_ref()).await;
         let dir = tempfile::tempdir().unwrap();
         let mgr = manager(&dir);
         let mut pa = params.clone();
