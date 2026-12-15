@@ -122,6 +122,7 @@ use super::meta::{
     ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, index_order, object_not_found,
 };
 use super::query::{SqlParam, Statement, is_binary};
+use super::readonly::MYSQL_ROLLBACK;
 use super::sql::{qualified, quote_ident};
 use super::tls::{
     SslConfig, SslMode, TlsState, certificate_error, load_files, native_roots, off_runtime,
@@ -142,6 +143,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a statement that returned while a `KILL QUERY` was in flight waits for it
 /// (see [`MyCanceller::delivered`]).
 const KILL_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// A grid commit's `COMMIT`: a plain one follows the session's `completion_type`, which can
+/// open a new transaction at once (`CHAIN`) or close the session (`RELEASE`) (#820).
+const COMMIT_NO_CHAIN: &str = "COMMIT AND NO CHAIN NO RELEASE";
 const BINARY_CHARSET: u16 = 63;
 const HIDDEN_SCHEMAS: [&str; 4] = ["mysql", "information_schema", "performance_schema", "sys"];
 /// Session variable holding the SQL of a parameterized statement, and the statement name.
@@ -2466,7 +2470,8 @@ impl MySession {
         out
     }
 
-    /// `apply_on` between `START TRANSACTION` and `COMMIT` / `ROLLBACK`.
+    /// `apply_on` between `START TRANSACTION` and `COMMIT` / `ROLLBACK`, both sent with
+    /// `AND NO CHAIN NO RELEASE` ([`COMMIT_NO_CHAIN`], [`MYSQL_ROLLBACK`]).
     async fn apply_tx(
         &self,
         conn: &mut Conn,
@@ -2511,7 +2516,7 @@ impl MySession {
                 return halt.into_result();
             }
         }
-        match conn.query_drop("COMMIT").await {
+        match conn.query_drop(COMMIT_NO_CHAIN).await {
             Ok(()) => Ok(dml::applied(affected)),
             Err(e) => {
                 let err = live(e);
@@ -2527,7 +2532,7 @@ impl MySession {
     /// transaction).
     async fn rollback(&self, conn: &mut Conn) {
         for _ in 0..2 {
-            match conn.query_drop("ROLLBACK").await {
+            match conn.query_drop(MYSQL_ROLLBACK).await {
                 Ok(()) => return,
                 Err(e) if map_err(&e, true).kind == ErrorKind::ConnectionLost => break,
                 Err(_) => {}
