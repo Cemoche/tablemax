@@ -168,7 +168,7 @@ pub async fn pick_open(app: &AppHandle) -> AppResult<Option<PathBuf>> {
     }
     let picked = tokio::task::spawn_blocking(move || dialog.blocking_pick_file())
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
+        .map_err(AppError::from)?;
     into_path(picked)
 }
 

@@ -256,6 +256,167 @@ mod tests {
         assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Io, TASK_CANCELLED));
     }
 
+    // ---- No join error formatted into an error (#579), read from the sources ----
+
+    /// Lines (1-based) of `src` where the result of a spawned task (`spawn_blocking`,
+    /// `tokio::spawn`, `task::spawn`, `async_runtime::spawn`) is awaited, directly or through
+    /// the variable it was bound to (`let worker = spawn_blocking(…); … worker.await`), and
+    /// its error is formatted into a message: a `map_err(|e| …)` / `unwrap_or_else(|e| …)`
+    /// whose closure uses `e.to_string()`, `{e}` or `{e:…}`. tokio's `Display` of a
+    /// `JoinError` quotes the panic's message.
+    ///
+    /// Blind spots: a join error reached through a `JoinSet`, a `timeout(…)` or a
+    /// `select!` arm, a handle moved into another function or struct, a `match` on the
+    /// awaited result, and any other name than a closure parameter.
+    fn join_errors_formatted(src: &str) -> Vec<usize> {
+        const SPAWNS: &[&str] = &["spawn_blocking(", "tokio::spawn(", "task::spawn(", "async_runtime::spawn("];
+        let line_of = |at: usize| src[..at].matches('\n').count() + 1;
+        // The end of the parenthesis opened right before `from`.
+        let close_of = |from: usize| {
+            let mut depth = 1usize;
+            for (i, c) in src[from..].char_indices() {
+                match c {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return from + i + 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            src.len()
+        };
+        // The rest of the statement from `from`: up to the first `;` or a `,` / `}` that
+        // closes an enclosing group.
+        let tail_of = |from: usize| {
+            let mut depth = 0i32;
+            for (i, c) in src[from..].char_indices() {
+                match c {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' if depth == 0 => return &src[from..from + i],
+                    ')' | ']' | '}' => depth -= 1,
+                    ';' | ',' if depth == 0 => return &src[from..from + i],
+                    _ => {}
+                }
+            }
+            &src[from..]
+        };
+        let formats_param = |tail: &str| {
+            ["map_err(|", "unwrap_or_else(|"].iter().any(|opening| {
+                tail.match_indices(opening).any(|(at, _)| {
+                    let rest = &tail[at + opening.len()..];
+                    let Some(end) = rest.find('|') else { return false };
+                    let param = rest[..end].trim();
+                    if param.is_empty() || param.starts_with('_') {
+                        return false;
+                    }
+                    let body = &rest[end + 1..];
+                    [format!("{param}.to_string()"), format!("{{{param}}}"), format!("{{{param}:")]
+                        .iter()
+                        .any(|use_| body.contains(use_.as_str()))
+                })
+            })
+        };
+        let mut found = Vec::new();
+        for spawn in SPAWNS {
+            for (at, _) in src.match_indices(spawn) {
+                let after = close_of(at + spawn.len());
+                let tail = tail_of(after);
+                if tail.trim_start().starts_with(".await") && formats_param(tail) {
+                    found.push(line_of(at));
+                }
+                // Bound to a variable: `let [mut] name = <spawn>`, awaited later.
+                let line_start = src[..at].rfind('\n').map_or(0, |n| n + 1);
+                let head = src[line_start..at].trim_start();
+                let Some(binding) = head.strip_prefix("let ") else { continue };
+                let name = binding.trim_start_matches("mut ").split([' ', '=', ':']).next().unwrap_or("");
+                if name.is_empty() {
+                    continue;
+                }
+                // `name`, whitespace allowed, then `.await`, within the next 20 000 bytes.
+                let scan_end = (after + 20_000).min(src.len());
+                let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+                for (rel, _) in src[after..scan_end].match_indices(name) {
+                    let pos = after + rel;
+                    let rest = &src[pos + name.len()..];
+                    let whole = !src[..pos].ends_with(is_ident) && !rest.starts_with(is_ident);
+                    let Some(chain) = rest.trim_start().strip_prefix(".await") else { continue };
+                    if whole && formats_param(tail_of(src.len() - chain.len())) {
+                        found.push(line_of(pos));
+                    }
+                }
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    #[test]
+    fn the_join_error_scan_finds_the_shapes_it_names() {
+        let spawn = "tokio::task::spawn_blocking";
+        let leaks = [
+            format!("let x = {spawn}(move || f())\n    .await\n    .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;"),
+            format!("let x = {spawn}(|| f()).await.map_err(|err| AppError::new(ErrorKind::Io, format!(\"task: {{err}}\")))?;"),
+            format!("let r = {spawn}(|| f()).await.unwrap_or_else(|e| Err(AppError::new(ErrorKind::Io, e.to_string())));"),
+            format!("let worker = {spawn}(move || {{ g(a, (b, c)) }});\nlet out = run().await;\nlet served = worker\n    .await\n    .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;"),
+            "let t = tokio::spawn(async move { s.close().await }).await.map_err(|e| AppError::new(ErrorKind::Io, format!(\"{e:?}\")))?;".to_string(),
+        ];
+        for src in &leaks {
+            // The line of the spawn, or of `name.await` for a bound handle.
+            let line = if src.contains("let worker") { 3 } else { 1 };
+            assert_eq!(join_errors_formatted(src), vec![line], "{src}");
+        }
+        let fine = [
+            format!("let x = {spawn}(move || f()).await.map_err(AppError::from)?;"),
+            format!("let x = {spawn}(|| f()).await.unwrap_or_else(|e| Err(e.into()));"),
+            format!("let x = {spawn}(|| f()).await.map_err(|_| AppError::new(ErrorKind::Connection, COMMIT_INTERRUPTED))?;"),
+            // The closure's own errors, inside the task: not a join error.
+            format!("let x = {spawn}(move || open(p).map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))).await.map_err(AppError::from)?;"),
+            format!("let worker = {spawn}(|| f());\nlet a = workers.await.map_err(|e| e.to_string());"),
+        ];
+        for src in &fine {
+            assert!(join_errors_formatted(src).is_empty(), "{src}");
+        }
+    }
+
+    /// No production source formats a join error into an error: a panic's text would reach
+    /// the page through an ordinary answer, past the panic boundary (`ipc_boundary`).
+    /// Test code (`#[cfg(test)] mod tests` onward, `tests/` folders) is not read.
+    #[test]
+    fn no_join_error_is_formatted_into_an_error() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut pending = vec![root.clone()];
+        let (mut files, mut found) = (0, Vec::new());
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    if path.file_name().is_some_and(|n| n != "tests") {
+                        pending.push(path);
+                    }
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let src = std::fs::read_to_string(&path).unwrap();
+                let production = src.split("#[cfg(test)]\nmod tests").next().unwrap_or_default();
+                files += 1;
+                for line in join_errors_formatted(production) {
+                    found.push(format!("{}:{line}", path.strip_prefix(&root).unwrap().display()));
+                }
+            }
+        }
+        assert!(files > 50, "{files} source files read");
+        assert!(
+            found.is_empty(),
+            "a join error formatted into an error (use `AppError::from`): {found:?}"
+        );
+    }
+
     #[test]
     fn widget_id_is_serialized_only_when_set() {
         let e = AppError::new(ErrorKind::Invalid, "widget \"Sales\": not a read")
