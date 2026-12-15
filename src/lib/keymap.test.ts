@@ -31,7 +31,8 @@ import {
   useAction,
   useEffectiveShortcut,
 } from "./keymap";
-import { matchShortcut } from "./shortcuts";
+import { __setNonLatinLayoutForTests, matchShortcut } from "./shortcuts";
+import { specEditsText } from "./textEditingKeys";
 
 beforeEach(() => {
   useSettings.setState({ settings: DEFAULT_SETTINGS, confirmed: DEFAULT_SETTINGS });
@@ -867,4 +868,217 @@ test("shadowingAction: only a focus region's own actions shadow, and only on the
   editor.el.parentElement?.setAttribute("data-shortcut-scope", "nonsense");
   expect(focusScopeOf(editor.el)).toBeNull();
   editor.remove();
+});
+
+/** A keydown on `el` with extra fields jsdom's constructor does not take (keyCode, AltGraph). */
+const keydownWith = (
+  el: HTMLElement,
+  init: KeyboardEventInit,
+  extra: { keyCode?: number; altGraph?: boolean } = {},
+) => {
+  const e = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+  if (extra.keyCode !== undefined) Object.defineProperty(e, "keyCode", { value: extra.keyCode });
+  if (extra.altGraph) Object.defineProperty(e, "getModifierState", { value: (k: string) => k === "AltGraph" });
+  el.dispatchEvent(e);
+  return e;
+};
+
+/** The text fields of #377: an input, a textarea, a contenteditable (and an element inside one). */
+function textFields(): { el: HTMLElement; remove: () => void }[] {
+  const ce = inRegion(null, "div");
+  ce.el.setAttribute("contenteditable", "true");
+  const span = document.createElement("span");
+  ce.el.appendChild(span);
+  return [inRegion(null, "input"), inRegion(null, "textarea"), ce, { el: span, remove: () => {} }];
+}
+
+test("text_editing_keys_stay_in_fields (#377): a rebound action without skipInEditable leaves Ctrl+A to a text field", () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "grid.rowDetails": "Mod+A" } } });
+  const rowDetails = vi.fn();
+  // As useRowDetail binds it: no skipInEditable.
+  renderHook(() => useAction("grid.rowDetails", rowDetails));
+  const fields = textFields();
+  for (const f of fields) {
+    const e = keydown(f.el, { code: "KeyA", key: "a", ctrlKey: true });
+    expect(e.defaultPrevented, f.el.tagName).toBe(false);
+  }
+  expect(rowDetails).not.toHaveBeenCalled();
+  // Outside a field the binding acts: on a button, a checkbox, a range.
+  const button = inRegion(null, "button");
+  keydown(button.el, { code: "KeyA", key: "a", ctrlKey: true });
+  const checkbox = inRegion(null, "input");
+  (checkbox.el as HTMLInputElement).type = "checkbox";
+  keydown(checkbox.el, { code: "KeyA", key: "a", ctrlKey: true });
+  const range = inRegion(null, "input");
+  (range.el as HTMLInputElement).type = "range";
+  keydown(range.el, { code: "KeyA", key: "a", ctrlKey: true });
+  expect(rowDetails).toHaveBeenCalledTimes(3);
+  for (const r of [...fields, button, checkbox, range]) r.remove();
+});
+
+test("text_editing_keys_stay_in_fields (#377): every text key of Linux / Windows, and the free ones still act", () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  const fired = vi.fn();
+  const textKeys: [string, KeyboardEventInit][] = [
+    ["Mod+C", { code: "KeyC", key: "c", ctrlKey: true }],
+    ["Mod+V", { code: "KeyV", key: "v", ctrlKey: true }],
+    ["Mod+X", { code: "KeyX", key: "x", ctrlKey: true }],
+    ["Mod+Z", { code: "KeyZ", key: "z", ctrlKey: true }],
+    ["Mod+Shift+Z", { code: "KeyZ", key: "Z", ctrlKey: true, shiftKey: true }],
+    ["Mod+Y", { code: "KeyY", key: "y", ctrlKey: true }],
+    ["Mod+ArrowLeft", { code: "ArrowLeft", key: "ArrowLeft", ctrlKey: true }],
+    ["Mod+Shift+ArrowRight", { code: "ArrowRight", key: "ArrowRight", ctrlKey: true, shiftKey: true }],
+    ["Mod+Backspace", { code: "Backspace", key: "Backspace", ctrlKey: true }],
+    ["Mod+Delete", { code: "Delete", key: "Delete", ctrlKey: true }],
+  ];
+  for (const [spec] of textKeys) {
+    useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "query.new": spec } } });
+    const { unmount } = renderHook(() => useAction("query.new", fired));
+    const input = inRegion(null, "input");
+    const init = textKeys.find(([s]) => s === spec)![1];
+    keydown(input.el, init);
+    expect(fired, spec).not.toHaveBeenCalled();
+    const outside = inRegion(null, "div");
+    keydown(outside.el, init);
+    expect(fired, spec).toHaveBeenCalledTimes(1);
+    fired.mockClear();
+    unmount();
+    input.remove();
+    outside.remove();
+  }
+  // Keys no field edits with keep acting there: the defaults Ctrl+W, Ctrl+S, Ctrl+Shift+F…
+  useSettings.setState({ settings: DEFAULT_SETTINGS });
+  const close = vi.fn();
+  renderHook(() => useAction("tab.close", close));
+  const input = inRegion(null, "input");
+  const e = keydown(input.el, { code: "KeyW", key: "w", ctrlKey: true });
+  expect(close).toHaveBeenCalledTimes(1);
+  expect(e.defaultPrevented).toBe(true);
+  input.remove();
+});
+
+test("text_editing_keys_layouts (#377): AZERTY's A key and a Russian layout's A position are Ctrl+A in a field too", () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "grid.rowDetails": "Mod+A" } } });
+  const rowDetails = vi.fn();
+  renderHook(() => useAction("grid.rowDetails", rowDetails));
+  const input = inRegion(null, "input");
+  // AZERTY: the A key sits at US Q.
+  keydown(input.el, { code: "KeyQ", key: "a", ctrlKey: true });
+  // Russian: the A position types "ф".
+  __setNonLatinLayoutForTests(true);
+  keydown(input.el, { code: "KeyA", key: "ф", ctrlKey: true });
+  expect(rowDetails).not.toHaveBeenCalled();
+  const outside = inRegion(null, "div");
+  keydown(outside.el, { code: "KeyA", key: "ф", ctrlKey: true });
+  expect(rowDetails).toHaveBeenCalledTimes(1);
+  input.remove();
+  outside.remove();
+});
+
+test("altgr_in_fields (#377): a character typed with AltGr never fires a Ctrl+Alt binding in a field", () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "query.new": "Ctrl+Alt+E" } } });
+  const fired = vi.fn();
+  renderHook(() => useAction("query.new", fired));
+  const input = inRegion(null, "input");
+  // Windows reports AltGr as Ctrl + Alt (+ AltGraph): AltGr+E types "€" on AZERTY / QWERTZ.
+  const e = keydownWith(input.el, { code: "KeyE", key: "€", ctrlKey: true, altKey: true }, { altGraph: true });
+  expect(e.defaultPrevented).toBe(false);
+  // And without the AltGraph state, a non-ASCII character is AltGr's too.
+  keydownWith(input.el, { code: "KeyE", key: "€", ctrlKey: true, altKey: true });
+  expect(fired).not.toHaveBeenCalled();
+  // A real Ctrl+Alt+E (US layout, no character) acts, in the field and outside.
+  keydown(input.el, { code: "KeyE", key: "e", ctrlKey: true, altKey: true });
+  expect(fired).toHaveBeenCalledTimes(1);
+  input.remove();
+});
+
+test("composition_never_fires (#377): a press of an IME composition triggers no action, in a field or not", () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  const fired = vi.fn();
+  renderHook(() => useAction("tab.close", fired));
+  const div = inRegion(null, "div");
+  const input = inRegion(null, "input");
+  for (const el of [div.el, input.el]) {
+    expect(keydown(el, { code: "KeyW", key: "w", ctrlKey: true, isComposing: true }).defaultPrevented).toBe(false);
+    expect(keydownWith(el, { code: "KeyW", key: "Process", ctrlKey: true }, { keyCode: 229 }).defaultPrevented).toBe(false);
+  }
+  expect(fired).not.toHaveBeenCalled();
+  div.remove();
+  input.remove();
+});
+
+test("read_only_fields (#377): a read-only field keeps its moves, select all and copy, not its edits", () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "grid.rowDetails": "Mod+A", "query.new": "Mod+Z" } } });
+  const rowDetails = vi.fn();
+  const fired = vi.fn();
+  renderHook(() => {
+    useAction("grid.rowDetails", rowDetails);
+    useAction("query.new", fired);
+  });
+  const input = inRegion(null, "input");
+  (input.el as HTMLInputElement).readOnly = true;
+  keydown(input.el, { code: "KeyA", key: "a", ctrlKey: true });
+  keydown(input.el, { code: "KeyZ", key: "z", ctrlKey: true });
+  expect(rowDetails).not.toHaveBeenCalled();
+  expect(fired).toHaveBeenCalledTimes(1);
+  input.remove();
+});
+
+test("text_editing_keys_mac (#377): ⌘A, ⌥←, ⌘⌫, the Emacs keys and Option's characters stay in a field on macOS", () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+  const fired = vi.fn();
+  const textKeys: [string, KeyboardEventInit][] = [
+    ["Mod+A", { code: "KeyA", key: "a", metaKey: true }],
+    ["Mod+Shift+Z", { code: "KeyZ", key: "z", metaKey: true, shiftKey: true }],
+    ["Mod+ArrowUp", { code: "ArrowUp", key: "ArrowUp", metaKey: true }],
+    ["Mod+Backspace", { code: "Backspace", key: "Backspace", metaKey: true }],
+    ["Alt+ArrowLeft", { code: "ArrowLeft", key: "ArrowLeft", altKey: true }],
+    ["Alt+Backspace", { code: "Backspace", key: "Backspace", altKey: true }],
+    ["Ctrl+E", { code: "KeyE", key: "e", ctrlKey: true }],
+    ["Ctrl+Shift+A", { code: "KeyA", key: "A", ctrlKey: true, shiftKey: true }],
+    ["Ctrl+K", { code: "KeyK", key: "k", ctrlKey: true }],
+    // Option+C types "ç".
+    ["Alt+C", { code: "KeyC", key: "ç", altKey: true }],
+  ];
+  for (const [spec, init] of textKeys) {
+    useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "database.open": spec } } });
+    const { unmount } = renderHook(() => useAction("database.open", fired));
+    const textarea = inRegion(null, "textarea");
+    keydown(textarea.el, init);
+    expect(fired, spec).not.toHaveBeenCalled();
+    const outside = inRegion(null, "div");
+    keydown(outside.el, init);
+    expect(fired, spec).toHaveBeenCalledTimes(1);
+    fired.mockClear();
+    unmount();
+    textarea.remove();
+    outside.remove();
+  }
+  // Ctrl+E is no text key off macOS: it acts in a field there.
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "database.open": "Ctrl+E" } } });
+  renderHook(() => useAction("database.open", fired));
+  const input = inRegion(null, "input");
+  keydown(input.el, { code: "KeyE", key: "e", ctrlKey: true });
+  expect(fired).toHaveBeenCalledTimes(1);
+  input.remove();
+});
+
+test("text_field_specs (#377): specEditsText names the bindings that act only outside text fields", () => {
+  for (const spec of ["Mod+A", "Mod+Z", "Mod+Y", "Mod+ArrowLeft", "Mod+Shift+End" /* not in the grammar, still a text key */, "Mod+Backspace", "Ctrl+Alt+E"]) {
+    expect(specEditsText(spec, false), spec).toBe(true);
+  }
+  for (const spec of ["Mod+W", "Mod+S", "Mod+Shift+F", "Ctrl+Space", "Alt+1", "Alt+ArrowLeft", "Ctrl+E", "F6", "Mod+Shift+C"]) {
+    expect(specEditsText(spec, false), spec).toBe(false);
+  }
+  for (const spec of ["Mod+A", "Mod+ArrowLeft", "Alt+ArrowLeft", "Alt+1", "Alt+C", "Ctrl+E", "Ctrl+K", "Mod+Backspace"]) {
+    expect(specEditsText(spec, true), spec).toBe(true);
+  }
+  for (const spec of ["Mod+W", "Mod+Y", "Mod+Alt+F", "Ctrl+Space", "Mod+Shift+C", "Ctrl+Tab"]) {
+    expect(specEditsText(spec, true), spec).toBe(false);
+  }
 });

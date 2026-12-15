@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { isMac } from "./platform";
+import { type KeyCombo, type TextField, fieldKeepsCombo } from "./textEditingKeys";
 
 /**
  * True while a modal dialog (an element with `aria-modal="true"`) is open on screen: one
@@ -228,13 +229,22 @@ function parseSpec(spec: string): { key: string; mods: SpecModifiers } {
 }
 
 /**
+ * Is `e` part of an IME composition (`isComposing`, or the keyCode 229 WebKit and Chromium give
+ * the key that starts one)? Such a press belongs to the input method: it matches no shortcut.
+ */
+export function isComposing(e: KeyboardEvent): boolean {
+  return e.isComposing === true || e.keyCode === 229;
+}
+
+/**
  * `matchShortcut` without the auto-repeat rule: are these the keys of `spec`? For a handler
  * that must swallow the repeats of its own combination (so a default binding of the same
  * keys does not act on them) without running the action again. Throws on an unknown
- * modifier name.
+ * modifier name. A press of an IME composition matches nothing (`isComposing`).
  */
 export function matchCombination(e: KeyboardEvent, spec: string): boolean {
   const { key, mods } = parseSpec(spec);
+  if (isComposing(e)) return false;
   const press = keyPressOf(e);
   return (
     press.key !== "" &&
@@ -296,11 +306,76 @@ export function isEditableTarget(target: EventTarget | null): boolean {
   return target instanceof HTMLElement && (EDITABLE.has(target.tagName) || target.isContentEditable);
 }
 
+/** The input types that hold text the keyboard edits (not checkbox, radio, button, range, color, file). */
+const TEXT_INPUT_TYPES = new Set([
+  "text", "search", "url", "tel", "email", "password", "number",
+  "date", "time", "datetime-local", "month", "week",
+]);
+
+/** Is `el` inside an editable `contenteditable` region (`isContentEditable`, which jsdom lacks, by its attribute)? */
+function inContentEditable(el: HTMLElement): boolean {
+  if (el.isContentEditable) return true;
+  const region = el.closest("[contenteditable]");
+  return region !== null && region.getAttribute("contenteditable")?.toLowerCase() !== "false";
+}
+
+/**
+ * The text field `target` is (#377): a text-like `<input>`, a `<textarea>`, a `<select>`, or a
+ * `contenteditable` element (the SQL editor's content is one); null for anything else, a
+ * disabled control, or an input that holds no text (checkbox, button, range…). A `readonly`
+ * input or textarea is read-only.
+ */
+export function textFieldOf(target: EventTarget | null): TextField | null {
+  if (!(target instanceof HTMLElement)) return null;
+  if (target instanceof HTMLInputElement) {
+    if (target.disabled || !TEXT_INPUT_TYPES.has(target.type)) return null;
+    return { kind: "line", readOnly: target.readOnly };
+  }
+  if (target instanceof HTMLTextAreaElement) {
+    return target.disabled ? null : { kind: "multiline", readOnly: target.readOnly };
+  }
+  if (target instanceof HTMLSelectElement) return target.disabled ? null : { kind: "select", readOnly: false };
+  return inContentEditable(target) ? { kind: "multiline", readOnly: false } : null;
+}
+
+/** Named keys a field reads by name, whatever the layout. */
+const FIELD_NAMED_KEYS = new Set([
+  "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown",
+  "Backspace", "Delete", "Enter", "Insert",
+]);
+
+/**
+ * Does the focused text field keep `e` for editing (#377), so that no shortcut takes it from
+ * there, whatever the user bound? A character typed (`typesCharacter`: plain, Shift, AltGr —
+ * Ctrl+Alt on Windows — and macOS's Option), Backspace / Delete, arrows, Home / End, Enter
+ * and Page Up / Down in a multi-line field, and the platform's text keys (`fieldKeepsCombo`):
+ * Ctrl / ⌘ + A C V X Z (Y off macOS), word and line moves and deletes, macOS's Emacs keys.
+ * Letters are named like the shortcuts name them (`keyPressOf`: AZERTY's A key is A, a
+ * non-Latin layout's by US position). False outside a text field (`textFieldOf`).
+ */
+export function fieldKeepsKey(e: KeyboardEvent, mac: boolean = isMac()): boolean {
+  const field = textFieldOf(e.target);
+  if (field === null) return false;
+  const named = e.key === " " ? "Space" : FIELD_NAMED_KEYS.has(e.key) ? e.key : null;
+  const combo: KeyCombo = {
+    key: named ?? keyPressOf(e).key,
+    ctrl: e.ctrlKey,
+    meta: e.metaKey,
+    alt: e.altKey,
+    shift: e.shiftKey,
+    typed: typesCharacter(e, mac),
+  };
+  return fieldKeepsCombo(combo, field, mac);
+}
+
 /**
  * Registers a window `keydown` shortcut for the lifetime of the component (`spec` may list
  * several combinations of the same action). A matching
  * event is `preventDefault`ed (and stopped with `stopPropagation`) before `handler` runs.
  * Not while a modal is open (unless `allowInModal`) nor, with `skipInEditable`, in a field.
+ * Never on a key the focused text field uses for editing (`fieldKeepsKey`, #377), whatever the
+ * spec and the options: the field gets it untouched, the shortcut acts outside fields. Never
+ * during an IME composition (`matchCombination` matches nothing then).
  * A held combination acts once: its auto-repeats are prevented (and stopped) like the
  * press, so they never reach the default action or the focused element, but `handler`
  * does not run again. A spec with an unknown modifier name ("Cmd+K") throws when it registers.
@@ -333,6 +408,7 @@ export function useShortcut(
     const onKey = (e: KeyboardEvent) => {
       if (!specs.some((s) => matchCombination(e, s))) return;
       if (skipInEditable && isEditableTarget(e.target)) return;
+      if (fieldKeepsKey(e)) return;
       if (!allowInModal && isModalOpen()) return;
       if (yieldRef.current?.(e)) return;
       e.preventDefault();
