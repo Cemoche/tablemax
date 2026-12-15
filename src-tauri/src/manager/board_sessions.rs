@@ -288,6 +288,10 @@ impl SessionManager {
                 Some(ws) if ws.database != database => {
                     Some(AppError::new(ErrorKind::Invalid, DATABASE_MOVED))
                 }
+                // A Reconnect raised the state shown while this connected (#641).
+                Some(ws) if super::weaker_than_shown(ws, session.as_ref()) => {
+                    Some(crate::driver::tls::tls_unavailable())
+                }
                 Some(_) if open >= MAX_BOARD_SESSIONS => {
                     Some(AppError::new(ErrorKind::Invalid, TOO_MANY_BOARD_SESSIONS))
                 }

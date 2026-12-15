@@ -4,8 +4,11 @@
 //! it refuses a transaction block (no `CONCURRENTLY`). Statements come in a fixed order,
 //! whatever the order of the changes:
 //!
-//! 1. dropped indexes: `DROP INDEX "s"."i"`, or `ALTER TABLE … DROP CONSTRAINT "i"` for the
-//!    index of a constraint (`PgContext::constraint_indexes`);
+//! 1. dropped indexes: `DROP INDEX "s"."i"`, or `ALTER TABLE … DROP CONSTRAINT "c"` (never
+//!    `CASCADE`) for the index of a UNIQUE or EXCLUDE constraint `c` of the table
+//!    (`IndexInfo::owner`, and listed in `PgContext::constraint_indexes`), with a
+//!    `ConstraintDropped` note; the index of a primary key, one a foreign key or a parent
+//!    index needs, or one the two reads disagree on is refused (`Invalid`, issue #639);
 //! 2. dropped columns, in one `ALTER TABLE`, without `CASCADE` (a dependent view makes the
 //!    commit fail with the server's message);
 //! 3. one `ALTER TABLE … RENAME COLUMN` per renamed column (PostgreSQL combines a rename
@@ -31,10 +34,10 @@
 //! read from the server is written into a statement except identifiers, quoted.
 
 use super::{AlterOp, ColumnDefault, ColumnPatch, DdlNote, DdlPlan, NewColumn, NewIndex};
-use crate::driver::meta::{IndexInfo, TableInfo};
+use crate::driver::meta::{IndexInfo, IndexOwnerKind, TableInfo};
 use crate::driver::sql::{qualified, quote_ident, quote_literal};
 use crate::driver::{Dialect, ObjectRef};
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult, ErrorKind};
 
 const PG: Dialect = Dialect::Postgres;
 
@@ -43,7 +46,8 @@ const PG: Dialect = Dialect::Postgres;
 pub struct PgContext {
     /// Indexes owned by a primary key, unique or exclusion constraint of the table
     /// (`pg_constraint.conindid` with `contype` `p`, `u` or `x`): `DROP INDEX` refuses them,
-    /// so dropping one is `ALTER TABLE … DROP CONSTRAINT`.
+    /// so [`statement_refusal`] refuses a `DROP INDEX` of one, and [`plan`] drops a UNIQUE
+    /// or EXCLUDE one with its constraint.
     pub constraint_indexes: Vec<String>,
     /// CHECK constraints of the table (`contype = 'c'`) with the columns each one uses
     /// (`conkey`): `DROP COLUMN` drops every one that uses the column, without `CASCADE`.
@@ -114,19 +118,47 @@ pub fn plan(info: &TableInfo, ctx: &PgContext, ops: &[AlterOp]) -> AppResult<Ddl
     let table = qualified(PG, &info.object);
     let mut statements = Vec::new();
 
+    let mut constraint_drops: Vec<DdlNote> = Vec::new();
     for name in &dropped_indexes {
-        statements.push(if ctx.constraint_indexes.iter().any(|c| c == name) {
-            format!(
-                "ALTER TABLE {table} DROP CONSTRAINT {}",
-                quote_ident(PG, name)
-            )
-        } else {
-            let index = ObjectRef {
-                schema: info.object.schema.clone(),
-                name: name.to_string(),
-            };
-            format!("DROP INDEX {}", qualified(PG, &index))
-        });
+        // `ddl::validate` refused the others already; this holds even for a caller that
+        // skips validation (the context and the table info are read together).
+        let owner = info
+            .indexes
+            .iter()
+            .find(|i| i.name == *name)
+            .and_then(|i| i.owner.as_ref());
+        let constraint_index = ctx.constraint_indexes.iter().any(|c| c == name);
+        match owner {
+            // The index of a UNIQUE or EXCLUDE constraint of the table: the constraint goes,
+            // and its index with it (never CASCADE: a foreign key would be the owner).
+            Some(o) if o.drops_with_constraint() && constraint_index => {
+                statements.push(format!(
+                    "ALTER TABLE {table} DROP CONSTRAINT {}",
+                    quote_ident(PG, &o.name)
+                ));
+                constraint_drops.push(DdlNote::ConstraintDropped {
+                    index: name.to_string(),
+                    constraint: o.name.clone(),
+                    exclusion: o.kind == IndexOwnerKind::Exclusion,
+                });
+            }
+            None if !constraint_index => {
+                let index = ObjectRef {
+                    schema: info.object.schema.clone(),
+                    name: name.to_string(),
+                };
+                statements.push(format!("DROP INDEX {}", qualified(PG, &index)));
+            }
+            _ => {
+                return Err(AppError::new(
+                    ErrorKind::Invalid,
+                    format!(
+                        "index {} belongs to a constraint and cannot be dropped here",
+                        super::shown(name)
+                    ),
+                ));
+            }
+        }
     }
 
     if !dropped_columns.is_empty() {
@@ -203,7 +235,7 @@ pub fn plan(info: &TableInfo, ctx: &PgContext, ops: &[AlterOp]) -> AppResult<Ddl
         })
         .map(|index| index.name.clone())
         .collect();
-    let mut notes = Vec::new();
+    let mut notes = constraint_drops;
     if !affected.is_empty() {
         notes.push(DdlNote::IndexesAffected { names: affected });
     }
@@ -253,9 +285,11 @@ pub fn plan(info: &TableInfo, ctx: &PgContext, ops: &[AlterOp]) -> AppResult<Ddl
 /// sends anything: the last guard between a plan and the server, so it accepts the
 /// generator's shapes only, each naming the table `info.object` exactly (schema and name):
 ///
-/// - `DROP INDEX "<schema>"."<an index of the table>"`;
-/// - `ALTER TABLE <table> DROP CONSTRAINT "<a constraint index of the table>"`,
-///   `… RENAME COLUMN "<a column of the table>" TO "…"`, `… RENAME TO "…"`, or a list of
+/// - `DROP INDEX "<schema>"."<an index of the table>"`, never one a constraint or a parent
+///   index needs (`PgContext::constraint_indexes`, `IndexInfo::owner`: issue #639);
+/// - `ALTER TABLE <table> DROP CONSTRAINT "<c>"`, only for a UNIQUE or EXCLUDE constraint
+///   `c` that owns an index of the table listed in `PgContext::constraint_indexes`;
+/// - `ALTER TABLE <table> RENAME COLUMN "<a column of the table>" TO "…"`, `… RENAME TO "…"`, or a list of
 ///   `DROP COLUMN "<a column of the table>"`, `ALTER COLUMN "…" DROP DEFAULT | SET NOT NULL
 ///   | DROP NOT NULL | SET DEFAULT <fragment> | TYPE <fragment>` and `ADD COLUMN "…"
 ///   <fragment>`, separated by commas;
@@ -543,6 +577,14 @@ impl Shape<'_> {
                 info.indexes.iter().map(|i| &i.name),
                 "drops an index of another table",
             )?;
+            let Some(Lexed::Quoted(name)) = self.tokens.get(self.at - 1) else {
+                return Err(NOT_GENERATED);
+            };
+            if ctx.constraint_indexes.contains(name)
+                || info.indexes.iter().any(|i| i.name == *name && i.owner.is_some())
+            {
+                return Err("drops the index of a constraint");
+            }
             return self.end();
         }
         if self.is_word("COMMENT") {
@@ -598,9 +640,17 @@ impl Shape<'_> {
         {
             self.word("DROP")?;
             self.word("CONSTRAINT")?;
+            let droppable: Vec<&String> = info
+                .indexes
+                .iter()
+                .filter(|i| ctx.constraint_indexes.contains(&i.name))
+                .filter_map(|i| i.owner.as_ref())
+                .filter(|o| o.drops_with_constraint())
+                .map(|o| &o.name)
+                .collect();
             self.one_of(
-                ctx.constraint_indexes.iter(),
-                "drops a constraint that is not one of the table's indexes",
+                droppable.into_iter(),
+                "drops a constraint that is not a UNIQUE or EXCLUDE constraint of the table",
             )?;
             return self.end();
         }
@@ -878,7 +928,7 @@ mod tests {
     use super::*;
     use crate::driver::ObjectKind;
     use crate::driver::ddl::fragment;
-    use crate::driver::meta::ColumnInfo;
+    use crate::driver::meta::{ColumnInfo, IndexOwner};
 
     fn column(name: &str, type_name: &str, nullable: bool, default: Option<&str>) -> ColumnInfo {
         ColumnInfo {
@@ -901,11 +951,12 @@ mod tests {
             unique,
             primary: false,
             definition: Some(definition.into()),
+            owner: None,
         }
     }
 
     /// `public.t`: a serial key, a varchar and a numeric with defaults, two nullable texts;
-    /// the primary key and `t_email_key` are constraint indexes.
+    /// the primary key and `t_email_key` (UNIQUE) are constraint indexes.
     fn table() -> TableInfo {
         let mut id = column(
             "id",
@@ -923,6 +974,22 @@ mod tests {
             "CREATE UNIQUE INDEX t_pkey ON public.t USING btree (id)",
         );
         pkey.primary = true;
+        pkey.owner = Some(IndexOwner {
+            kind: IndexOwnerKind::PrimaryKey,
+            name: "t_pkey".into(),
+            table: None,
+        });
+        let mut email_key = index(
+            "t_email_key",
+            &["email"],
+            true,
+            "CREATE UNIQUE INDEX t_email_key ON public.t USING btree (email)",
+        );
+        email_key.owner = Some(IndexOwner {
+            kind: IndexOwnerKind::Unique,
+            name: "t_email_key".into(),
+            table: None,
+        });
         TableInfo {
             object: ObjectRef {
                 schema: Some("public".into()),
@@ -944,12 +1011,7 @@ mod tests {
             primary_key: vec!["id".into()],
             indexes: vec![
                 pkey,
-                index(
-                    "t_email_key",
-                    &["email"],
-                    true,
-                    "CREATE UNIQUE INDEX t_email_key ON public.t USING btree (email)",
-                ),
+                email_key,
                 index(
                     "t_name_idx",
                     &["name"],
@@ -1354,6 +1416,7 @@ mod tests {
         );
     }
 
+    /// The index of a UNIQUE constraint is dropped as its constraint, with a note saying so.
     #[test]
     fn constraint_index_dropped_as_constraint() {
         let ops = [
@@ -1364,13 +1427,102 @@ mod tests {
                 name: "t_email_key".into(),
             },
         ];
+        let p = plan(&table(), &ctx(), &ops).expect("plan");
         assert_eq!(
-            statements(&ops),
+            p.statements,
             [
                 "ALTER TABLE \"public\".\"t\" DROP CONSTRAINT \"t_email_key\"",
                 "DROP INDEX \"public\".\"t_name_idx\"",
             ]
         );
+        assert_eq!(
+            p.notes,
+            [DdlNote::ConstraintDropped {
+                index: "t_email_key".into(),
+                constraint: "t_email_key".into(),
+                exclusion: false,
+            }]
+        );
+    }
+
+    /// Issue #639: the index of a primary key, one a foreign key or a parent index needs,
+    /// and one the context and the table info disagree on are refused, even for a caller
+    /// that skips `ddl::validate`. An EXCLUDE constraint is dropped by its own name.
+    #[test]
+    fn constraint_index_refusals_and_exclusion() {
+        let refused = |info: &TableInfo, ctx: &PgContext, name: &str| {
+            let e = plan(info, ctx, &[AlterOp::DropIndex { name: name.into() }]).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid);
+            assert_eq!(
+                e.message,
+                format!("index \"{name}\" belongs to a constraint and cannot be dropped here")
+            );
+        };
+        let mut info = table();
+        info.indexes[0].primary = false;
+        refused(&info, &ctx(), "t_pkey");
+        // In the context but without an owner, or with an owner the context does not list.
+        info.indexes[1].owner = None;
+        refused(&info, &ctx(), "t_email_key");
+        refused(&table(), &PgContext::default(), "t_email_key");
+        for (kind, table) in [
+            (IndexOwnerKind::ForeignKey, None),
+            (
+                IndexOwnerKind::ParentIndex,
+                Some(ObjectRef {
+                    schema: Some("public".into()),
+                    name: "parent".into(),
+                }),
+            ),
+            (
+                IndexOwnerKind::Unique,
+                Some(ObjectRef {
+                    schema: Some("public".into()),
+                    name: "other".into(),
+                }),
+            ),
+        ] {
+            let mut info = table_with_owner(kind, table);
+            refused(&info, &ctx_name_idx(), "t_name_idx");
+            info.indexes[2].owner = None;
+            refused(&info, &ctx_name_idx(), "t_name_idx");
+        }
+        let info = table_with_owner(IndexOwnerKind::Exclusion, None);
+        let p = plan(&info, &ctx_name_idx(), &[AlterOp::DropIndex { name: "t_name_idx".into() }])
+            .expect("plan");
+        assert_eq!(
+            p.statements,
+            ["ALTER TABLE \"public\".\"t\" DROP CONSTRAINT \"t_name_excl\""]
+        );
+        assert_eq!(
+            p.notes,
+            [DdlNote::ConstraintDropped {
+                index: "t_name_idx".into(),
+                constraint: "t_name_excl".into(),
+                exclusion: true,
+            }]
+        );
+        for sql in &p.statements {
+            assert_eq!(statement_refusal(&info, &ctx_name_idx(), sql), None, "{sql}");
+        }
+    }
+
+    /// `t_name_idx` owned by `t_name_excl` (`kind`, `table`).
+    fn table_with_owner(kind: IndexOwnerKind, table_of: Option<ObjectRef>) -> TableInfo {
+        let mut info = table();
+        info.indexes[2].owner = Some(IndexOwner {
+            kind,
+            name: "t_name_excl".into(),
+            table: table_of,
+        });
+        info
+    }
+
+    /// The context with `t_name_idx` listed as a constraint index too.
+    fn ctx_name_idx() -> PgContext {
+        let mut c = ctx();
+        c.constraint_indexes.push("t_name_idx".into());
+        c
     }
 
     #[test]
@@ -1625,7 +1777,7 @@ mod tests {
             notes(&[
                 drop_email.clone(),
                 AlterOp::DropIndex {
-                    name: "t_email_key".into(),
+                    name: "t_lower_email_idx".into(),
                 },
                 AlterOp::DropIndex {
                     name: "t_name_email_idx".into(),
@@ -1633,7 +1785,7 @@ mod tests {
             ]),
             [DdlNote::IndexesAffected {
                 names: vec![
-                    "t_lower_email_idx".into(),
+                    "t_email_key".into(),
                     "t_price_incl_idx".into(),
                     "t_price_partial_idx".into(),
                 ],
@@ -1938,6 +2090,10 @@ mod tests {
             "ALTER TABLE \"public\".\"t\" DROP COLUMN \"ghost\"",
             "ALTER TABLE \"public\".\"t\" RENAME COLUMN \"ghost\" TO \"g\"",
             "ALTER TABLE \"public\".\"t\" DROP CONSTRAINT \"t_name_idx\"",
+            // The index of a constraint by `DROP INDEX`; a primary key's constraint (#639).
+            "DROP INDEX \"public\".\"t_email_key\"",
+            "DROP INDEX \"public\".\"t_pkey\"",
+            "ALTER TABLE \"public\".\"t\" DROP CONSTRAINT \"t_pkey\"",
             // Other actions on the table.
             "ALTER TABLE \"public\".\"t\" OWNER TO CURRENT_USER",
             "ALTER TABLE \"public\".\"t\" ENABLE ROW LEVEL SECURITY",
