@@ -365,6 +365,7 @@ test("a database switch closes the diagram tab and cancels its read", async () =
     connectionId: "c1",
     dialect: "postgres",
     serverVersion: "16",
+    target: "server-1",
     database: "other",
     capabilities: DIAGRAMS,
   });
