@@ -372,14 +372,14 @@ test("commit_shortcut_targets_the_focused_pane: Mod+S commits the focused pane's
   await user.keyboard("{Control>}s{/Control}");
   await waitFor(() => expect(usePendingChanges.getState().count("t1")).toBe(0));
   expect(ipc.changesApply).toHaveBeenCalledTimes(1);
-  expect(ipc.changesApply).toHaveBeenCalledWith("w1", users, [{ kind: "insert", values: [] }], false);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, users, [{ kind: "insert", values: [] }], false);
   expect(usePendingChanges.getState().count("t2")).toBe(1);
 
   await user.keyboard("[F6]");
   await user.keyboard("{Control>}s{/Control}");
   await waitFor(() => expect(usePendingChanges.getState().count("t2")).toBe(0));
   expect(ipc.changesApply).toHaveBeenCalledTimes(2);
-  expect(ipc.changesApply).toHaveBeenLastCalledWith("w1", orders, [{ kind: "insert", values: [] }], false);
+  expect(ipc.changesApply).toHaveBeenLastCalledWith("w1", null, null, orders, [{ kind: "insert", values: [] }], false);
 });
 
 test("only_focused_pane_shows_row_details; Ctrl+Space toggles the one switch once", async () => {
@@ -898,7 +898,7 @@ test("macOS: a press on a grid button of the other pane that moves no focus acts
   await user.keyboard("{Control>}s{/Control}");
   await waitFor(() => expect(usePendingChanges.getState().count("t1")).toBe(0));
   expect(ipc.changesApply).toHaveBeenCalledTimes(1);
-  expect(ipc.changesApply).toHaveBeenCalledWith("w1", users, expect.anything(), false);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, users, expect.anything(), false);
   expect(usePendingChanges.getState().count("t2")).toBe(1);
 });
 
@@ -1413,7 +1413,8 @@ test("a workspace that is not connected: the split button and the tab menu chang
   const tabsBefore = current().tabs.length;
   fireEvent.click(screen.getByRole("button", { name: strings.workspace.split }));
   expect(current().split).toMatchObject({ direction: "right", focused: 1 });
-  expect(current().tabs).toHaveLength(tabsBefore + 1);
+  // An empty second pane, not a dead SQL tab (#371).
+  expect(current().tabs).toHaveLength(tabsBefore);
   expect(paneGroups()).toEqual([left(), right()]);
   expect(screen.getAllByRole("button", { name: strings.session.reconnect })).toHaveLength(1);
   expect(left()).toContainElement(screen.getByRole("button", { name: strings.session.reconnect }));
@@ -1421,7 +1422,7 @@ test("a workspace that is not connected: the split button and the tab menu chang
   expect(current().tabs.find((t) => t.id === "t1")).toMatchObject({ pane: 1 });
   fireEvent.click(splitButton(right()));
   expect(current().split ?? null).toBeNull();
-  expect(current().tabs).toHaveLength(tabsBefore + 1);
+  expect(current().tabs).toHaveLength(tabsBefore);
   // Layout only: no connect was asked, nothing reached the backend with the placeholder id.
   expect(useWorkspaces.getState().connectRequest).toBeNull();
   expect(current().status).toBe("disconnected");
@@ -1468,6 +1469,7 @@ test("reconnect_recovers_both_panes (#123): one Reconnect, both panes load their
     dialect: "postgres",
     serverVersion: "16",
     database: null,
+    target: "server-1",
     capabilities: sqlCapabilities("postgres"),
   };
   await act(async () => {

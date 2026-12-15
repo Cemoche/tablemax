@@ -41,9 +41,9 @@ const info: TableInfo = {
   ],
   primaryKey: ["id"],
   indexes: [
-    { name: "orders_pkey", columns: ["id"], unique: true, primary: true, definition: "CREATE UNIQUE INDEX orders_pkey ON orders (id)" },
-    { name: "orders_user_uq", columns: ["user_id", "note"], unique: true, primary: false, definition: null },
-    { name: "orders_note_idx", columns: ["note"], unique: false, primary: false, definition: null },
+    { name: "orders_pkey", columns: ["id"], unique: true, primary: true, definition: "CREATE UNIQUE INDEX orders_pkey ON orders (id)", owner: null },
+    { name: "orders_user_uq", columns: ["user_id", "note"], unique: true, primary: false, definition: null, owner: null },
+    { name: "orders_note_idx", columns: ["note"], unique: false, primary: false, definition: null, owner: null },
   ],
   foreignKeys: [
     {

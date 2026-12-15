@@ -7,6 +7,7 @@
 // Names are never truncated or normalised (display is the scene's job); a table's identity is
 // its exact (schema, name), never a label.
 
+import { nameMatches } from "../../lib/nameMatch";
 import type { GraphColumn, GraphLink, GraphTable, SchemaGraph } from "../../lib/types";
 import { HEADER_H, MAX_ROWS, MAX_W, MIN_W, PAD_X, ROW_H } from "./metrics";
 import type { DiagramEdge, DiagramModel, DiagramNode, DiagramRow, Size } from "./types";
@@ -50,6 +51,35 @@ const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "obj
  * the `pk` / `fk` columns, and `moreRows` counts the columns left out (so it is the true total).
  */
 export function buildModel(g: SchemaGraph, opts: { keysOnly: boolean }): DiagramModel {
+  const steps = modelSteps(g, opts, Infinity);
+  for (;;) {
+    const r = steps.next();
+    if (r.done) return r.value;
+  }
+}
+
+/**
+ * Work units of `buildModel` done between two pauses of `modelSteps` (#800): one per table
+ * and per column read, two per link read, one per link in the ghosts pass and `LINK_WEIGHT`
+ * in the edges pass, then the sort's. At the caps (2,000 tables of 49 columns, 50,000 links) a slice
+ * is a few milliseconds.
+ */
+export const MODEL_SLICE = 8192;
+
+/** Units of one link in the edges pass (several JSON texts each: measured ~6 times a column). */
+const LINK_WEIGHT = 6;
+
+/**
+ * `buildModel` as steps: the same passes in the same order, paused (`yield`, the units done
+ * so far) after every `slice` work units, so a caller can give the UI a turn between two
+ * slices (`buildModelSliced`). Its result is `buildModel`'s: the sync build drains it.
+ */
+export function* modelSteps(
+  g: SchemaGraph,
+  opts: { keysOnly: boolean },
+  slice: number = MODEL_SLICE,
+): Generator<number, DiagramModel, void> {
+  const pace = new Pace(slice);
   const rawTables: unknown[] = Array.isArray(g?.tables) ? g.tables : [];
   const rawLinks: unknown[] = Array.isArray(g?.links) ? g.links : [];
   const schema = typeof g?.schema === "string" ? g.schema : "";
@@ -58,6 +88,7 @@ export function buildModel(g: SchemaGraph, opts: { keysOnly: boolean }): Diagram
   // Tables by exact name; a repeated name keeps the smallest by JSON text (order-independent).
   const picked = new Map<string, GraphTable[]>();
   for (const t of rawTables) {
+    if (pace.add(1)) yield pace.units;
     if (!isObject(t) || typeof t.name !== "string") continue;
     const list = picked.get(t.name);
     if (list) list.push(t as unknown as GraphTable);
@@ -91,6 +122,7 @@ export function buildModel(g: SchemaGraph, opts: { keysOnly: boolean }): Diagram
       if (k.length > 0) unique.add(keySignature(k));
     }
     infos.set(name, { name, columns, pk: new Set(primaryKey), fk: new Set(), nullable, unique });
+    if (pace.add(1 + columns.length)) yield pace.units;
   }
 
   // Links whose referencing table is in the graph; their foreign key columns.
@@ -104,6 +136,7 @@ export function buildModel(g: SchemaGraph, opts: { keysOnly: boolean }): Diagram
   }
   const cleaned: Cleaned[] = [];
   for (const l of rawLinks) {
+    if (pace.add(2)) yield pace.units;
     if (!isObject(l) || typeof l.table !== "string") continue;
     const info = infos.get(l.table);
     if (!info) continue;
@@ -142,6 +175,7 @@ export function buildModel(g: SchemaGraph, opts: { keysOnly: boolean }): Diagram
     nodes.push({ id: name, kind: "table", schema, name, rows, moreRows: more });
     shown.set(name, new Set(rows.map((r) => r.name)));
     usedIds.add(name);
+    if (pace.add(1 + info.columns.length)) yield pace.units;
   }
 
   // Ghost nodes, created in sorted order so that their ids do not depend on the links' order.
@@ -149,6 +183,7 @@ export function buildModel(g: SchemaGraph, opts: { keysOnly: boolean }): Diagram
   const wanted: { kind: "external" | "missing"; schema: string; name: string }[] = [];
   const seenGhost = new Set<string>();
   for (const c of cleaned) {
+    if (pace.add(1)) yield pace.units;
     const exists = c.other === null && infos.has(c.refTable);
     if (exists) continue;
     const kind = c.other === null ? "missing" : "external";
@@ -183,6 +218,8 @@ export function buildModel(g: SchemaGraph, opts: { keysOnly: boolean }): Diagram
   const pending: Pending[] = [];
   const seen = new Set<string>();
   for (const c of cleaned) {
+    // The costliest pass per link: its key, its texts, its key signature.
+    if (pace.add(LINK_WEIGHT)) yield pace.units;
     const link = c.link;
     const from = link.table;
     const to =
@@ -223,7 +260,8 @@ export function buildModel(g: SchemaGraph, opts: { keysOnly: boolean }): Diagram
       },
     });
   }
-  pending.sort(
+  const sorted = yield* sortSteps(
+    pending,
     (a, b) =>
       compare(a.edge.from, b.edge.from) ||
       compare(a.edge.name, b.edge.name) ||
@@ -232,9 +270,68 @@ export function buildModel(g: SchemaGraph, opts: { keysOnly: boolean }): Diagram
       compare(a.refs, b.refs) ||
       compare(a.edge.onUpdate, b.edge.onUpdate) ||
       compare(a.edge.onDelete, b.edge.onDelete),
+    pace,
   );
 
-  return { schema, nodes, edges: pending.map((p) => p.edge) };
+  return { schema, nodes, edges: sorted.map((p) => p.edge) };
+}
+
+/** Counts work units and says when a slice of them is done. */
+class Pace {
+  units = 0;
+  private mark: number;
+  private readonly slice: number;
+  constructor(slice: number) {
+    this.slice = slice;
+    this.mark = slice;
+  }
+  /** Adds `n` units; true when a slice is complete (the caller pauses). */
+  add(n: number): boolean {
+    this.units += n;
+    if (this.units < this.mark) return false;
+    this.mark = this.units + this.slice;
+    return true;
+  }
+}
+
+/** Elements sorted by one `Array.prototype.sort` call in `sortSteps`. */
+const SORT_RUN = 1024;
+
+/**
+ * `items` sorted by `cmp`, the same as a stable `Array.prototype.sort` (which the language
+ * requires): runs of `SORT_RUN` sorted in place, then merged two by two, the left one first
+ * on ties, so the order of equal items is kept. Pauses like `modelSteps` (one unit per item
+ * per pass, `SORT_RUN`'s log for a run's sort). `items` itself is left in an unspecified order.
+ */
+function* sortSteps<T>(items: T[], cmp: (a: T, b: T) => number, pace: Pace): Generator<number, T[], void> {
+  const n = items.length;
+  for (let start = 0; start < n; start += SORT_RUN) {
+    const end = Math.min(n, start + SORT_RUN);
+    const run = items.slice(start, end).sort(cmp);
+    for (let i = 0; i < run.length; i++) items[start + i] = run[i];
+    if (pace.add((end - start) * 10)) yield pace.units;
+  }
+  let from = items;
+  let to: T[] = new Array<T>(n);
+  for (let width = SORT_RUN; width < n; width *= 2) {
+    for (let lo = 0; lo < n; lo += 2 * width) {
+      const mid = Math.min(n, lo + width);
+      const hi = Math.min(n, lo + 2 * width);
+      let i = lo;
+      let j = mid;
+      let k = lo;
+      while (i < mid && j < hi) {
+        to[k++] = cmp(from[j], from[i]) < 0 ? from[j++] : from[i++];
+        if ((k & 255) === 0 && pace.add(256)) yield pace.units;
+      }
+      while (i < mid) to[k++] = from[i++];
+      while (j < hi) to[k++] = from[j++];
+    }
+    const t = from;
+    from = to;
+    to = t;
+  }
+  return from;
 }
 
 /** The node itself and what it touches, in both directions, up to `depth` links away. */
@@ -281,17 +378,17 @@ export function subModel(m: DiagramModel, ids: ReadonlySet<string>): DiagramMode
 }
 
 /**
- * Node ids matching `query` (case-insensitive, trimmed): first the names that start with it, then
- * the names that contain it; each group by name (then id). An empty query matches every node.
+ * Node ids matching `query` by the sidebar filter's rule (`nameMatches`: trimmed, lowercased,
+ * no other folding): first the names that start with it, then the names that contain it; each
+ * group by name (then id). An empty query matches every node.
  */
 export function searchNodes(m: DiagramModel, query: string): string[] {
   const q = String(query ?? "").trim().toLowerCase();
   const starts: DiagramNode[] = [];
   const contains: DiagramNode[] = [];
   for (const n of m.nodes) {
-    const name = n.name.toLowerCase();
-    if (name.startsWith(q)) starts.push(n);
-    else if (name.includes(q)) contains.push(n);
+    if (nameMatches(n.name, q, "startsWith")) starts.push(n);
+    else if (nameMatches(n.name, q, "contains")) contains.push(n);
   }
   const byName = (a: DiagramNode, b: DiagramNode) => compare(a.name, b.name) || compare(a.id, b.id);
   return [...starts.sort(byName), ...contains.sort(byName)].map((n) => n.id);

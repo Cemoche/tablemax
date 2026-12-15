@@ -290,11 +290,14 @@ open connection, `Ctrl+Shift+K` shows the list again.
   tested on Linux, macOS and Windows; through a real SSH server, on Linux only. It
   stops other users of the machine; a program running as you could in theory still get
   one of its own connections accepted (on Linux, by handing TableMax a socket over the
-  session bus), and any local program can slow these connections down.
+  session bus), and any local program can slow these connections down. MongoDB keeps
+  such a port open for as long as its tunnel is open, protected the same way; its secret
+  crosses the loopback interface in clear text (readable by a program allowed to capture
+  packets).
 - **Groups**: connections can be filed under a group; groups fold in the connection list.
 - **URLs**: "Copy URL" in the form (never includes the password) and "Import from URL…" in the form
   (`postgresql://`, `mysql://`, `mariadb://`, `sqlite://`; `sslmode`, `ssh`, `ssh-auth`
-  parameters).
+  parameters; `mongodb://` and `mongodb+srv://`, see [MongoDB](#mongodb-read-only)).
 - **Import connections…** (on the connections screen): reads a `.tableplusconnection` file
   with its export password, lists its connections (duplicates of existing ones are
   unchecked) and imports the chosen ones. Exports do not carry SSH key paths, SSL
@@ -494,6 +497,55 @@ last bullet).
   session's client character set is `big5`, `cp932`, `gb18030`, `gbk` or `sjis` (run
   `SET NAMES utf8mb4` to go back).
 
+## MongoDB (read only)
+
+TableMax reads MongoDB 4.4 and newer (an older server is refused with a message saying so).
+It writes nothing: no document, index or collection can be created, changed or deleted, and
+the collection tab carries a **Read only** badge.
+
+**Connecting.** Pick the MongoDB driver in the form, or paste a `mongodb://` or
+`mongodb+srv://` URI in **URI**, in **Import from URL…** or in Host: the URI and the fields
+stay in sync, and the password goes to the Password field (then the keyring), never into
+the saved URI. A URI option that holds a secret or that TableMax does not support
+(an authentication mechanism other than SCRAM or PLAIN, `authMechanismProperties`, a client
+certificate, a proxy, `tlsAllowInvalidHostnames`, automatic encryption) makes the import
+impossible and is named; an option it does not use is dropped and named. Authentication: the server's default, SCRAM-SHA-1, SCRAM-SHA-256 or
+LDAP (PLAIN, on `$external`); the auth database is **Auth database**, else the URI's
+database, else `admin`. One host connects directly; an SRV record, several hosts or a
+replica set name discover the replica set. Reads prefer the primary (`primaryPreferred`)
+unless the URI says otherwise.
+
+**TLS.** Three modes: **Disable**, **Require** (encrypted, certificate not checked) and
+**Verify-full** (chain and host name). New connections use Verify-full for a remote host or
+an SRV record, Disable for a local host or through SSH. Certificates are checked against the
+Mozilla root list built into TableMax, not the system's store: a server whose certificate
+comes from a company's own CA needs that CA's file in **CA…**. Client certificates are not
+supported.
+
+**SSH.** A tunnel leads to one host: through SSH, an SRV record, other hosts and a replica
+set are refused, and so is Verify-full (use Require, or Disable: the tunnel encrypts the
+way to the SSH server). See the tunnel note in [Connections](#connections).
+
+**A collection tab.** The sidebar lists the collections and views of the database chosen
+at its foot; resting the pointer on one of them, or on the database, shows its statistics. Opening a collection shows its documents, sorted by
+`_id` unless you sort (a view keeps its own order). The query bar takes a **Filter** and,
+under **Options**, **Project**, **Sort**, **Collation**, **Hint**, **Skip**, **Limit** and
+**Max time (ms)** (60 000 when empty), written in JSON5 and read as Extended JSON
+(`{ status: 'paid' }`, `{ _id: { $oid: '…' } }`); `$where`, `$function` and `$accumulator`
+are refused. **Find** runs it, **Cancel** stops it on the server. The documents show as a
+**Table**, as **JSON** or as a **Tree** with the BSON type of each value; `Ctrl+I` opens the
+selected document whole, and a value's menu filters by it. **History** keeps the last 20
+queries of each collection and your named favorites (**Clear history** deletes the recent
+ones). **Structure** (`Alt+2`) shows the statistics, the indexes (TTL, partial, unique,
+size and usage), the validation rules, the options or a view's pipeline. **Explain** shows
+how the server runs the query of the page, and **Export…** writes the documents of the
+query or of the page to a JSON (relaxed or canonical Extended JSON) or CSV file.
+
+**Limits.** A page stops at a size limit (a very large document is loaded on demand), the
+count is capped on large collections, and every read has a server-side time limit.
+MongoDB is read only in this version, so the confirmations of safe mode do not apply to it:
+**Confirm all queries** is not offered on a MongoDB connection.
+
 ## Safe mode
 
 Each connection has a safe mode, set in its form or from the toolbar: **Off**, **Confirm
@@ -624,7 +676,9 @@ Fedora/RHEL hosts work as is.
 MariaDB 11.4 (33062), MongoDB 7.0 (27117; users `root` and `reader`, read only on
 `tablemax_test`), ClickHouse 25.8 (HTTP on 18123, HTTPS on 18443 with the test
 certificate; users `tablemax` and `reader`, `readonly = 1` with `SELECT` on
-`tablemax_test`) and a test sshd (2222, user `tunnel`) via `docker-compose.test.yml`
+`tablemax_test`), Redis 7 (63791, TLS on 63792 with the test certificate; users `default`
+and `reader`, read only without the dangerous commands; `tests/docker/redis.conf`) and a
+test sshd (2222, user `tunnel`) via `docker-compose.test.yml`
 (project `tablemax-test`). `up` first runs `scripts/test-secrets.sh`, which generates the
 throwaway TLS certificates and SSH keys into `.test-secrets/` (gitignored; existing keys
 are kept, missing ones are added). `scripts/test-dbs.sh env` prints the `TABLEMAX_TEST_*`
@@ -649,14 +703,15 @@ tests only; starting it accepts its licence terms (`ACCEPT_EULA=Y` in
 Each checkout has its own `.test-secrets/`. To run the tests of two worktrees at the same
 time, give the second one its own compose project and host ports (the defaults are
 `tablemax-test`, 54321, 33061, 33062, 2222 and 27117, then 18123 and 18443 for
-ClickHouse; plus `TABLEMAX_TEST_MSSQL_PORT`, default 14331, when both run SQL Server), and
-keep them set for every command:
+ClickHouse, 63791 and 63792 for Redis; plus `TABLEMAX_TEST_MSSQL_PORT`, default 14331, when
+both run SQL Server), and keep them set for every command:
 
 ```bash
 export TABLEMAX_TEST_PROJECT=tablemax-test-b TABLEMAX_TEST_PG_PORT=55321 \
   TABLEMAX_TEST_MYSQL_PORT=34061 TABLEMAX_TEST_MARIADB_PORT=34062 TABLEMAX_TEST_SSH_PORT=3222 \
   TABLEMAX_TEST_MONGO_PORT=27217 \
-  TABLEMAX_TEST_CLICKHOUSE_PORT=19123 TABLEMAX_TEST_CLICKHOUSE_TLS_PORT=19443
+  TABLEMAX_TEST_CLICKHOUSE_PORT=19123 TABLEMAX_TEST_CLICKHOUSE_TLS_PORT=19443 \
+  TABLEMAX_TEST_REDIS_PORT=64791 TABLEMAX_TEST_REDIS_TLS_PORT=64792
 pnpm test:rust               # `env` then exports URLs with these ports
 scripts/test-dbs.sh down     # stops this project only
 ```

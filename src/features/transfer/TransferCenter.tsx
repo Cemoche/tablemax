@@ -2,6 +2,7 @@ import { ArrowDownUp } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
+import { useDismissOnModalOpen } from "../../lib/transientOverlay";
 import { type Transfer, useTransfers } from "../../stores/transfers";
 import { ICON, iconButton, pillGroup } from "../chrome/toolbarStyles";
 import { TransferProgress } from "./TransferProgress";
@@ -48,6 +49,9 @@ function Popover({ transfers, onClose }: { transfers: Transfer[]; onClose: (refo
   const ref = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
+  useDismissOnModalOpen(ref, () => close.current(false), {
+    returnTo: () => ref.current?.parentElement?.querySelector('[aria-haspopup="dialog"]'),
+  });
 
   useEffect(() => {
     ref.current?.focus();
@@ -84,7 +88,7 @@ function Popover({ transfers, onClose }: { transfers: Transfer[]; onClose: (refo
       role="dialog"
       aria-label={t.list}
       tabIndex={-1}
-      className="absolute top-full right-0 z-50 mt-1.5 flex max-h-96 w-80 flex-col gap-3 overflow-y-auto rounded-lg border border-pill-border bg-content p-3 text-sm whitespace-normal text-text shadow-lg outline-none"
+      className="absolute top-full right-0 z-popover mt-1.5 flex max-h-96 w-80 flex-col gap-3 overflow-y-auto rounded-lg border border-pill-border bg-content p-3 text-sm whitespace-normal text-text shadow-lg outline-none"
     >
       {[...transfers].reverse().map((x) => (
         <div key={x.jobId} className="border-b border-sep pb-3 last:border-b-0 last:pb-0">

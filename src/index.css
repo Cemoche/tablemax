@@ -133,6 +133,40 @@
   --radius-md: var(--radius);
 }
 
+/* The stacking scale (#425): ONE ordered list of named layers, so no overlay picks its own
+   number. Tailwind 4 has no z-index theme namespace, so each layer is a CSS variable plus a
+   `z-<layer>` utility. Low to high:
+     popover 40        menus and popovers drawn in the page (MenuButton)
+     modal 50          dialogs, Quick Look, the palette, Settings
+     modal-popover 60  context menus and grid menus: above the dialog they are opened from
+     confirm 70        a question over a dialog or a menu (ConfirmDialog, the window question)
+     toast 75          notices that outlive a click (a toast host sits above confirmations)
+     system 80         the window's close question: from outside the page, nothing hides it
+     tooltip 90        the one tooltip layer, above everything it describes
+     window-edge 100   the window's resize handles
+   Rule for portals: a layer that opens from another sits ABOVE it by layer, never by a bigger
+   number. Local stacking inside a pane (a sticky header, a drag handle: z-1 to z-20) stays a
+   plain utility. The root error panel has no z-index (it replaces the page). The Glide overlay portal (index.html, 9999) is
+   the one deliberate exception, above the grid editor. src/styles/zIndex.test.ts guards it. */
+:root {
+  --z-popover: 40;
+  --z-modal: 50;
+  --z-modal-popover: 60;
+  --z-confirm: 70;
+  --z-toast: 75;
+  --z-system: 80;
+  --z-tooltip: 90;
+  --z-window-edge: 100;
+}
+@utility z-popover { z-index: var(--z-popover); }
+@utility z-modal { z-index: var(--z-modal); }
+@utility z-modal-popover { z-index: var(--z-modal-popover); }
+@utility z-confirm { z-index: var(--z-confirm); }
+@utility z-toast { z-index: var(--z-toast); }
+@utility z-system { z-index: var(--z-system); }
+@utility z-tooltip { z-index: var(--z-tooltip); }
+@utility z-window-edge { z-index: var(--z-window-edge); }
+
 /* The focus ring (#135), the only one of the app, used under a focus variant
    (`outline-none focus-visible:focus-ring`): two tones, so that one of them reaches 3:1 on
    whatever the control sits on (tokens.test.ts, focus_ring_contrast). A 2 px --accent outline

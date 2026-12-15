@@ -1,7 +1,8 @@
 # TableMax — rules for Claude agents
 
-TableMax is a free, fast desktop database client (PostgreSQL, MySQL, MariaDB, SQLite) built
-with Tauri 2, React 19 + TypeScript and Rust. Linux first (Ubuntu, Wayland), code kept
+TableMax is a free, fast desktop database client (PostgreSQL, MySQL, MariaDB, SQLite; MongoDB
+read only) built with Tauri 2, React 19 + TypeScript and Rust. Redis, SQL Server and
+ClickHouse are experimental (`src-tauri/src/flags.rs`, `TABLEMAX_EXPERIMENTAL`). Linux first (Ubuntu, Wayland), code kept
 portable to macOS and Windows. Three developers work on it, each with Claude Code agents:
 the work lives in GitHub issues, one issue per branch, worktree and pull request.
 
@@ -21,7 +22,8 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
 - `docs/research/` — background research (TablePlus behaviour, `.tableplusconnection` format).
 - `docs/notes/` — plan follow-ups (`plan-NN-followups.md`), manual checks (`plan-NN-manual-check.md`),
   the UI redesign's (`ui-redesign-followups.md`, `ui-redesign-manual-check.md`), `team-setup.md`.
-- `scripts/` — test stack (`test-dbs.sh`, `test-secrets.sh`), `demo-db.sh`, team tooling
+- `scripts/` — test stack (`test-dbs.sh`, `test-secrets.sh`), `demo-db.sh` (seeds from
+  `scripts/demo/`, MongoDB's `shop` from `mongo.js`), team tooling
   (`plan-to-issues.mjs`, `github-bootstrap.sh`, `check-no-secrets.sh`), release checks
   (`release-bump.sh`, `release-check-version.sh`, `release-check-order.sh`: no stable after its
   own pre-release, `release-notes.sh`: curated notes of a version,
@@ -29,7 +31,7 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
   `release-tools.sh`: pinned AppImage tools) and their tests, CI package install
   (`ci-apt-install.sh`: time-limited downloads, falls back to the main Ubuntu archive).
 - `tests/docker/` — test container files (PostgreSQL TLS entrypoint, test sshd, ClickHouse
-  server and user settings).
+  server and user settings, Redis configuration).
 - `tests/layout/` — layout suite (#590): Playwright, the built frontend in Chromium with a fake
   backend (`fakeBackend.ts`), one geometry check (`geometry.ts`) on every screen of `screens.spec.ts`.
   Browser once: `pnpm exec playwright install --with-deps --only-shell chromium`.
@@ -141,9 +143,10 @@ Small commits, local until you push the branch. Stage files by name (no `git add
   — add a permission only when a feature needs it, and say why in the PR.
 - The UI never freezes: database I/O is async and cancellable, grids are virtualized.
 - No write to a `prod`-tagged database without confirmation when safe mode is on.
-- Committed files hold no real token or password. The test passwords `tablemax`,
-  `tunnel-pass`, `fixture-pass` and `Tablemax-test-1` (SQL Server, which refuses a simpler
-  one) are fake and documented; generated keys and certs go to `.test-secrets/` (gitignored).
+- Committed files hold no real token or password. The test passwords `tablemax` (also the
+  Redis users `default` and `reader` of `tests/docker/redis.conf`), `tunnel-pass`,
+  `fixture-pass` and `Tablemax-test-1` (SQL Server, which refuses a simpler one) are fake
+  and documented; generated keys and certs go to `.test-secrets/` (gitignored).
   The few committed SSH keys of `src-tauri/tests/fixtures/ssh-keys/` are fake test keys too
   (README there), pinned by SHA-256 in `scripts/check-no-secrets.files`.
 - Nothing personal in a commit, PR, issue or comment: no home directory path (write

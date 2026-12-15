@@ -119,7 +119,8 @@ use super::cancel::StatementCancel;
 use super::catalog::{Catalog, CatalogColumn, DbRoutine, RoutineKind, group_rows};
 use super::dml::{self, ApplyOutcome};
 use super::meta::{
-    ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, index_order, object_not_found,
+    ColumnInfo, FkNeed, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, index_order,
+    mark_fk_owners, object_not_found,
 };
 use super::query::{SqlParam, Statement, is_binary};
 use super::sql::{qualified, quote_ident};
@@ -215,6 +216,9 @@ struct MySession {
     canceller: Arc<MyCanceller>,
     version: String,
     mariadb: bool,
+    /// `ddl_context` / `apply_ddl` answer (see `structure`): `structure_editing_ready` of the
+    /// driver kind at connect, or a test session ([`connect_mysql_editing_structure`]).
+    structure_editing: bool,
     /// What the handshake negotiated (#612), see [`open_session_conn`].
     tls: TlsState,
 }
@@ -305,7 +309,9 @@ impl Canceller for MyCanceller {
         let res = conn
             .query_drop(format!("KILL QUERY {}", self.conn_id))
             .await
-            .map_err(|e| map_err(&e, false));
+            // The KILL runs on a session that is open: a server's answer keeps its mapping
+            // there; only a transport failure is read as a failed attempt.
+            .map_err(|e| map_err(&e, matches!(e, MyError::Server(_))));
         // Recorded only once the KILL was delivered, tagged with the statement it targeted,
         // and uncounted before the disconnect: the statement may be waiting for it.
         if res.is_ok() {
@@ -316,6 +322,25 @@ impl Canceller for MyCanceller {
         res
     }
 }
+
+/// Server refusals met while connecting, by number (the text follows `lc_messages`, and the
+/// two servers number differently, so the union of both lists): none of them is fixed by a
+/// password, so they are `Connection`, not `Query` (nor `Auth`: no password prompt).
+/// - 1040 too many connections (`max_connections`), 1203 user over `max_user_connections`,
+///   1226 user over a resource limit (`max_user_connections`, `max_connections_per_hour`);
+/// - 1129 host blocked (`max_connect_errors`), 1130 host not allowed to connect;
+/// - 1053 server shutdown in progress, 3032 MySQL "server is in offline mode";
+/// - 1044 access denied to the default database, 1698 access denied where the password
+///   plays no part (`unix_socket` / `auth_socket`), 1251 and 1524 authentication method or
+///   plugin the server cannot use, 4151 (MariaDB) and 3118 (MySQL) account locked, 3159
+///   MySQL `require_secure_transport`.
+///
+/// 1045 stays `Auth` in both phases (the only one a password fixes). On an open session
+/// they keep the mapping below: 1226 may be a `max_questions` limit, 1044 / 1698 / 3159 a
+/// privilege on a statement, 1053 a lost link.
+const CONNECT_REFUSALS: [u16; 14] = [
+    1040, 1044, 1053, 1129, 1130, 1203, 1226, 1251, 1524, 1698, 3032, 3118, 3159, 4151,
+];
 
 /// Maps an error. `live` = the error happened on an established session, so a transport
 /// failure means the link is gone (ConnectionLost) rather than a failed connect attempt.
@@ -334,6 +359,8 @@ fn map_err(e: &MyError, live: bool) -> AppError {
                 1317 => ErrorKind::Cancelled,
                 // 1049 unknown database, 1094 unknown thread id (the target of a `KILL`).
                 1049 | 1094 => ErrorKind::NotFound,
+                // A refusal while connecting (see `CONNECT_REFUSALS`), before 1053 below.
+                code if !live && CONNECT_REFUSALS.contains(&code) => ErrorKind::Connection,
                 // 1053 server shutdown, 1927 MariaDB "Connection was killed",
                 // 4031 MySQL 8 "disconnected by the server because of inactivity".
                 2002 | 2003 | 2013 | 2006 | 1053 | 1927 | 4031 => ErrorKind::ConnectionLost,
@@ -643,6 +670,23 @@ async fn open_conn(opts: &Opts, route: Option<&Route>) -> AppResult<Conn> {
     try_conn(opts, route).await?.map_err(|e| map_err(&e, false))
 }
 
+/// Closes `conn` at once, without reading what the server still sends of a result set
+/// (#646). mysql_async has no call for it: `disconnect` reads the pending result to its end
+/// before it sends `COM_QUIT`, and a dropped `Conn` does the same in a background task,
+/// which for a huge result lasts as long as the server keeps sending. `disconnect` marks
+/// the connection disconnected before that read, and a `Conn` so marked is dropped without
+/// it: polled once, then dropped, `disconnect` closes the socket unread (mysql_async 0.37,
+/// pinned by `tests/mysql_close_unread.rs`). The server sees the connection end at its next
+/// write or read: a statement still running stops, its transaction is rolled back.
+///
+/// No `COM_QUIT` is sent and, over TLS, no close_notify: the server counts each such close
+/// (every cancelled MySQL / MariaDB export) as an aborted client (`Aborted_clients`, and an
+/// "Aborted connection" note in its error log at `log_error_verbosity = 3`). Harmless; this
+/// is where it comes from.
+pub fn close_unread(conn: Conn) {
+    let _ = futures_util::FutureExt::now_or_never(conn.disconnect());
+}
+
 /// Opens the session connection and returns it with the options that worked: under
 /// `Prefer`, a server without TLS support gets a second, cleartext attempt.
 async fn open_session_conn(
@@ -663,6 +707,23 @@ async fn open_session_conn(
 }
 
 pub async fn connect_mysql(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
+    Ok(Arc::new(open_session(p).await?))
+}
+
+/// Tests only: a session whose structure editing (`ddl_context`, `apply_ddl`) works
+/// whatever `structure_editing_ready` says for its kind, so the driver's integration tests
+/// run before the interface offers it. The app never calls it: its sessions come from
+/// [`connect_mysql`], where the capability decides.
+#[doc(hidden)]
+pub async fn connect_mysql_editing_structure(
+    p: &ConnectParams,
+) -> AppResult<Arc<dyn Session>> {
+    let mut session = open_session(p).await?;
+    session.structure_editing = true;
+    Ok(Arc::new(session))
+}
+
+async fn open_session(p: &ConnectParams) -> AppResult<MySession> {
     let route = p.route();
     // Only the SSL settings go to the blocking thread (file reads), not the password.
     let ssl = {
@@ -694,7 +755,8 @@ pub async fn connect_mysql(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
     };
     // The canceller must keep working if the selected database is dropped.
     let cancel_opts: Opts = OptsBuilder::from_opts(opts).db_name(None::<String>).into();
-    Ok(Arc::new(MySession {
+    Ok(MySession {
+        structure_editing: super::structure_editing_ready(p.kind),
         mariadb: version.contains("MariaDB"),
         inner: tokio::sync::Mutex::new(Inner {
             conn: Some(conn),
@@ -717,7 +779,7 @@ pub async fn connect_mysql(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
         }),
         version,
         tls,
-    }))
+    })
 }
 
 /// One significant token of the multi-statement lexer: whitespace and comments are not
@@ -2830,6 +2892,10 @@ struct MyIndex {
     info: IndexInfo,
     /// A key part is an expression: never a row key (its text could match a column).
     expression: bool,
+    /// The leading key parts that are whole columns (up to the first prefix or expression
+    /// part), the only ones a foreign key can use; none for a FULLTEXT or SPATIAL index
+    /// (issue #668, [`fk_can_use`]).
+    fk_columns: Vec<String>,
 }
 
 // ---- Reads of one database or one of its tables in `information_schema` ----
@@ -2907,6 +2973,102 @@ const FOREIGN_KEYS_SQL: &str = "SELECT CAST(k.CONSTRAINT_NAME AS CHAR), \
      WHERE k.TABLE_SCHEMA = ? AND k.TABLE_NAME = ? \
      AND k.REFERENCED_TABLE_NAME IS NOT NULL \
      ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION";
+
+/// The foreign keys that need an index on one table (issue #668), one row per key column:
+/// side (0: a key of the table, on its referencing columns; 1: a key that references it,
+/// on the referenced columns), the constraint, its table's database and name, the column of
+/// THIS table, and the position in the key. InnoDB needs, on both sides, an index whose
+/// first columns are the key's, in key order, without a prefix length; it creates the
+/// referencing one if missing and refuses `DROP INDEX` of the last index that can serve
+/// (1553 `ER_DROP_INDEX_FK`). Each arm gets its own constants (MariaDB fills
+/// `information_schema` from them). It runs on every table open (`table_info`), so it must
+/// stay cheap (PR #727, 3000 tables in 6 databases): MySQL 8.4 answers both arms from the
+/// data dictionary, keys of any database included (16 ms warm, 29 ms after `FLUSH TABLES`);
+/// MariaDB opens every table of the server for a referenced arm that names no database
+/// (`Scanned all databases`: 165 ms warm, over 2 s cold), so there `{referenced}` keeps the
+/// keys of the table's own database only (`Scanned 1 database`, 27 ms cold), and a key of
+/// another database is left to the server, whose refusal is reported. Under a time limit
+/// ([`FK_NEEDS_LIMIT`]; past it, nothing is marked) and bounded in rows (rows past the bound
+/// only mean fewer marks). `{strict}`: [`fk_needs_sql`].
+const FK_NEEDS_SQL: &str = "SELECT side, cname, tschema, tname, col, {strict} FROM (\
+     SELECT 0 AS side, CAST(k.CONSTRAINT_NAME AS CHAR) AS cname, \
+       CAST(k.TABLE_SCHEMA AS CHAR) AS tschema, CAST(k.TABLE_NAME AS CHAR) AS tname, \
+       CAST(k.COLUMN_NAME AS CHAR) AS col, CAST(k.ORDINAL_POSITION AS SIGNED) AS pos \
+     FROM information_schema.KEY_COLUMN_USAGE k \
+     WHERE k.TABLE_SCHEMA = ? AND k.TABLE_NAME = ? AND k.REFERENCED_TABLE_NAME IS NOT NULL \
+     UNION ALL \
+     SELECT 1, CAST(k.CONSTRAINT_NAME AS CHAR), CAST(k.TABLE_SCHEMA AS CHAR), \
+       CAST(k.TABLE_NAME AS CHAR), CAST(k.REFERENCED_COLUMN_NAME AS CHAR), \
+       CAST(k.ORDINAL_POSITION AS SIGNED) \
+     FROM information_schema.KEY_COLUMN_USAGE k \
+     WHERE {referenced} k.REFERENCED_TABLE_SCHEMA = ? AND k.REFERENCED_TABLE_NAME = ?) u \
+     ORDER BY side, tschema, tname, cname, pos LIMIT 10000";
+
+/// [`FK_NEEDS_SQL`] for this server, without its time limit. Its last column says whether a
+/// referenced key must be a whole UNIQUE key (MySQL 8.4 and later with
+/// `restrict_fk_on_non_standard_key`, on by default: InnoDB then refuses to drop a UNIQUE
+/// index on the key's columns even beside a longer UNIQUE or non-unique index that starts
+/// with them); 0 elsewhere (MariaDB, MySQL before 8.4: any index whose first columns are the
+/// key's can serve).
+/// On MariaDB the referenced arm takes one more parameter first, the table's database
+/// (`k.TABLE_SCHEMA = ?`): see [`FK_NEEDS_SQL`] and [`fk_needs_params`].
+fn fk_needs_sql(mariadb: bool, version: (u32, u32, u32)) -> String {
+    let strict = if !mariadb && version >= (8, 4, 0) {
+        "CAST(@@SESSION.restrict_fk_on_non_standard_key AS SIGNED)"
+    } else {
+        "0"
+    };
+    let referenced = if mariadb { "k.TABLE_SCHEMA = ? AND" } else { "" };
+    FK_NEEDS_SQL
+        .replace("{strict}", strict)
+        .replace("{referenced}", referenced)
+}
+
+/// The parameters of [`fk_needs_sql`] for table `db`.`name`.
+fn fk_needs_params<'a>(mariadb: bool, db: &'a str, name: &'a str) -> Vec<&'a str> {
+    if mariadb {
+        vec![db, name, db, db, name]
+    } else {
+        vec![db, name, db, name]
+    }
+}
+
+/// The outcome of an ADVISORY read (issue #668: the server refuses the drop anyway): its
+/// rows; `None` (nothing marked, the table still opens) on any error but a lost connection
+/// or a cancel, which keep failing the table open as every other read of it does. The
+/// project has no log: the refusal of a later drop, from the server, is what the user sees.
+fn advisory<T>(read: AppResult<T>) -> AppResult<Option<T>> {
+    match read {
+        Ok(rows) => Ok(Some(rows)),
+        Err(e) if matches!(e.kind, ErrorKind::ConnectionLost | ErrorKind::Cancelled) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The time limit of [`FK_NEEDS_SQL`]: short enough not to be felt on a table open.
+const FK_NEEDS_LIMIT: Duration = Duration::from_millis(300);
+
+/// Index `i`, whose foreign-key-usable leading columns are `usable`, can serve `need`: its
+/// first columns are the key's, in key order (names compared without case, as MySQL does);
+/// when `strict` and the key references the table, it is also UNIQUE and on the key's
+/// columns only (any order). Erring on "can": InnoDB's own test also compares types; an
+/// index counted here that InnoDB would not use only leaves the refusal to the server.
+fn fk_can_use(i: &IndexInfo, usable: &[String], need: &FkNeed, strict: bool) -> bool {
+    let cols = &need.columns;
+    if strict && need.referenced {
+        return i.unique
+            && usable.len() == i.columns.len()
+            && usable.len() == cols.len()
+            && cols
+                .iter()
+                .all(|c| usable.iter().any(|u| u.eq_ignore_ascii_case(c)));
+    }
+    usable.len() >= cols.len()
+        && usable
+            .iter()
+            .zip(cols)
+            .all(|(u, c)| u.eq_ignore_ascii_case(c))
+}
 
 /// Functions and procedures of a database (`list_routines`).
 const ROUTINES_SQL: &str = "SELECT CAST(ROUTINE_NAME AS CHAR), CAST(ROUTINE_TYPE AS CHAR) \
@@ -3141,7 +3303,22 @@ impl MySession {
             .into_iter()
             .map(|(index, unique, index_type, hidden, parts)| {
                 let primary = index == "PRIMARY";
+                let fk_columns = if ["FULLTEXT", "SPATIAL"]
+                    .iter()
+                    .any(|t| index_type.eq_ignore_ascii_case(t))
+                {
+                    Vec::new()
+                } else {
+                    parts
+                        .iter()
+                        .map_while(|p| match (&p.column, p.sub_part) {
+                            (Some(c), None) => Some(c.clone()),
+                            _ => None,
+                        })
+                        .collect()
+                };
                 MyIndex {
+                    fk_columns,
                     expression: parts.iter().any(|p| p.column.is_none()),
                     info: IndexInfo {
                         definition: my_index_definition(
@@ -3157,12 +3334,60 @@ impl MySession {
                         primary,
                         name: index,
                         unique,
+                        owner: None,
                     },
                 }
             })
             .collect();
         out.sort_by(|a, b| index_order(&a.info, &b.info));
         Ok(out)
+    }
+
+    /// What needs an index of table `db`.`name` ([`FK_NEEDS_SQL`]), and whether a
+    /// referenced key must be a whole UNIQUE key ([`fk_needs_sql`]); nothing when the read
+    /// hits its time limit.
+    async fn fk_needs(&self, db: &str, name: &str) -> AppResult<(Vec<FkNeed>, bool)> {
+        type Row = (i64, String, String, String, Option<String>, i64);
+        let sql = graph_statement(
+            &fk_needs_sql(self.mariadb, version_triple(&self.version)),
+            self.mariadb,
+            FK_NEEDS_LIMIT,
+        );
+        let params = fk_needs_params(self.mariadb, db, name);
+        let Some(rows) = advisory(self.exec_rows::<Row, _>(&sql, params).await)?
+        else {
+            return Ok((Vec::new(), false));
+        };
+        let strict = rows.first().is_some_and(|r| r.5 != 0);
+        let mut needs: Vec<(i64, String, String, String, Vec<String>, bool)> = Vec::new();
+        for (side, constraint, schema, table, column, _) in rows {
+            let same = needs.last().is_some_and(|n| {
+                n.0 == side && n.1 == constraint && n.2 == schema && n.3 == table
+            });
+            if !same {
+                needs.push((side, constraint, schema, table, Vec::new(), true));
+            }
+            let need = needs.last_mut().expect("pushed above");
+            match column {
+                Some(c) => need.4.push(c),
+                // A column this account may not see: the key is left out.
+                None => need.5 = false,
+            }
+        }
+        let needs = needs
+            .into_iter()
+            .filter(|n| n.5)
+            .map(|(side, constraint, schema, table, columns, _)| FkNeed {
+                table: (schema != db || table != name).then_some(ObjectRef {
+                    schema: Some(schema),
+                    name: table,
+                }),
+                constraint,
+                columns,
+                referenced: side == 1,
+            })
+            .collect();
+        Ok((needs, strict))
     }
 
     /// The table's foreign keys; `ndb`: the table is of the NDB engine (see `fk_action`).
@@ -4046,7 +4271,22 @@ impl Session for MySession {
             indexes.iter().filter(|i| !i.expression).map(|i| &i.info),
             &columns,
         );
-        let indexes = indexes.into_iter().map(|i| i.info).collect();
+        let indexes: Vec<IndexInfo> = if kind == ObjectKind::Table {
+            let (needs, strict) = self.fk_needs(&db, &obj.name).await?;
+            let usable: Vec<Vec<String>> = indexes.iter().map(|i| i.fk_columns.clone()).collect();
+            let mut infos: Vec<IndexInfo> = indexes.into_iter().map(|i| i.info).collect();
+            // `serves` finds the index by name: names are unique within a table.
+            let names: Vec<String> = infos.iter().map(|i| i.name.clone()).collect();
+            mark_fk_owners(&mut infos, needs, |i, need| {
+                names
+                    .iter()
+                    .position(|n| *n == i.name)
+                    .is_some_and(|at| fk_can_use(i, &usable[at], need, strict))
+            });
+            infos
+        } else {
+            indexes.into_iter().map(|i| i.info).collect()
+        };
         Ok(TableInfo {
             row_key,
             foreign_keys: self
@@ -4159,15 +4399,36 @@ impl Session for MySession {
         self.bulk_with(prelude, target, rx, cancelled, progress)
             .await
     }
+
+    async fn ddl_context(&self, obj: &ObjectRef) -> AppResult<super::ddl::DdlContext> {
+        self.structure_context(obj).await
+    }
+
+    async fn apply_ddl(
+        &self,
+        ctx: &super::ddl::DdlContext,
+        plan: &super::ddl::DdlPlan,
+    ) -> AppResult<super::ddl::StructureOutcome> {
+        self.structure_apply(ctx, plan).await
+    }
 }
+
+/// Structure editing: `ddl_context` and `apply_ddl` (`mysql/structure.rs`).
+mod structure;
+pub use structure::{
+    AUTOCOMMIT_OFF, DDL_SYSTEM_TABLE, EMPTY_STRING_MODE, MSSQL_MODE, NOT_THIS_TABLE, NOT_UTF8,
+    TABLE_IN_USE,
+};
 
 /// `Session::stream_rows`: the path of `run_bound` (same one-statement guard, cancel
 /// bookkeeping and session-state re-read; parameters through session variables and
 /// `EXECUTE`), with `query_iter` read row by row instead of collected, without the row cap,
 /// every value whole, each batch sent as soon as it is full. The connection lock is held
 /// for the whole stream. mysql_async reads the socket only as rows are taken, so a reader
-/// that stops makes the server wait. A reader that goes away mid-stream: `KILL QUERY`, then
-/// the rest of the result is read and dropped.
+/// that stops makes the server wait. A reader that goes away mid-stream: the connection is
+/// closed without reading the rest ([`close_unread`]), then `KILL QUERY` is sent in the
+/// background, and the session is lost: the only reader is an export, which closes its
+/// own connection right after.
 ///
 /// Before anything runs: the statement must be a plain read for the safe-mode classifier,
 /// and it is prepared (never executed) for its result columns: none, refused. The same
@@ -4187,7 +4448,7 @@ mod stream {
 
     use super::{
         BINARY_CHARSET, JSON_CHECKS_SQL, MySession, SQL_VAR, STMT_NAME, absorb_reread,
-        cell_from_value, from_rows, json_columns_in, map_err, read_session_modes, refusal,
+        cell_from_value, close_unread, from_rows, json_columns_in, map_err, read_session_modes, refusal,
         type_name,
     };
     use crate::driver::query::{SqlParam, Statement};
@@ -4373,6 +4634,34 @@ mod stream {
                     Err(e) => Err(e),
                 }
             };
+            let res = match res {
+                // The reader went away: the export ended (cancelled, or its file failed)
+                // and closes this connection right after. Reading the rest of the result
+                // first would last as long as the server keeps sending: what it had already
+                // written to the socket buffers after an accepted KILL (seconds), the whole
+                // result after a failed one (#646). Closed unread instead: the session is
+                // lost, and the server ends the connection (its transaction rolled back).
+                // The close stops a statement that writes rows at its next write; the KILL
+                // that follows stops one in a phase that writes nothing (a sort). It opens
+                // a connection of its own (TCP, TLS, login, maybe an SSH channel), so it
+                // runs in the background: neither the close nor the export's end waits
+                // for it. `running` stays set until then (`stream_running`); an "unknown
+                // thread" answer (the connection already gone) is ignored like any other.
+                Ok(None) => {
+                    self.lost.store(true, Ordering::SeqCst);
+                    if let Some(conn) = inner.conn.take() {
+                        close_unread(conn);
+                    }
+                    let canceller = self.canceller.clone();
+                    tokio::spawn(async move {
+                        let _ = canceller.cancel().await;
+                        canceller.running.store(false, Ordering::SeqCst);
+                    });
+                    return Err(stream_cancelled());
+                }
+                Ok(Some(n)) => Ok(n),
+                Err(e) => Err(e),
+            };
             // `running` is false again: settled before the cleanup and the re-read below,
             // which a KILL still in flight would otherwise hit.
             let was_cancelled = self.canceller.delivered(my_seq).await;
@@ -4400,27 +4689,32 @@ mod stream {
         }
 
         /// [`Self::stream_on`] with `running` set: only while it runs can a cancel send
-        /// `KILL QUERY`.
+        /// `KILL QUERY`. When the reader went away (`Ok(None)`) it stays set: the caller
+        /// closes the connection, then sends the KILL and clears it.
         async fn stream_running(
             &self,
             conn: &mut Conn,
             sql: &str,
             json: Option<Vec<bool>>,
             out: &RowSender,
-        ) -> AppResult<u64> {
+        ) -> AppResult<Option<u64>> {
             self.canceller.running.store(true, Ordering::SeqCst);
             let res = self.stream_on(conn, sql, json, out).await;
-            self.canceller.running.store(false, Ordering::SeqCst);
+            if !matches!(res, Ok(None)) {
+                self.canceller.running.store(false, Ordering::SeqCst);
+            }
             res
         }
 
+        /// The statement's rows into `out`: their count, or `None` when the reader went
+        /// away (the rest of the result is unread; the caller closes the connection).
         async fn stream_on(
             &self,
             conn: &mut Conn,
             sql: &str,
             json: Option<Vec<bool>>,
             out: &RowSender,
-        ) -> AppResult<u64> {
+        ) -> AppResult<Option<u64>> {
             let live = |e: MyError| map_err(&e, true);
             let mut qr = conn.query_iter(sql).await.map_err(live)?;
             let cols: Vec<Column> = qr.columns_ref().to_vec();
@@ -4461,19 +4755,11 @@ mod stream {
                 }
             }
             if reader_gone {
-                // Stop the statement on the server, then read what it already sent.
-                let _ = self.canceller.cancel().await;
-                if let Err(e) = qr.drop_result().await {
-                    let err = live(e);
-                    if err.kind == ErrorKind::ConnectionLost {
-                        return Err(err);
-                    }
-                }
-                return Err(stream_cancelled());
+                return Ok(None);
             }
             // Trailing result sets (e.g. the OK packet after CALL).
             qr.drop_result().await.map_err(live)?;
-            buf.finish(out).await
+            buf.finish(out).await.map(Some)
         }
     }
 }
@@ -4953,6 +5239,27 @@ mod bulk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #668: the foreign key read is advisory. Its errors (a time limit, a denied
+    /// view, any server error) leave nothing marked and the table opens; a lost connection
+    /// and a cancel still fail the table open.
+    #[test]
+    fn foreign_key_needs_read_is_advisory() {
+        assert_eq!(advisory::<u8>(Ok(1)).unwrap(), Some(1));
+        let mut timeout = AppError::new(ErrorKind::Query, "Query execution was interrupted");
+        timeout.code = Some(3024);
+        for e in [
+            timeout,
+            AppError::new(ErrorKind::Query, "SELECT command denied"),
+            AppError::new(ErrorKind::Invalid, "anything else"),
+        ] {
+            assert_eq!(advisory::<u8>(Err(e)).unwrap(), None);
+        }
+        for kind in [ErrorKind::ConnectionLost, ErrorKind::Cancelled] {
+            let e = advisory::<u8>(Err(AppError::new(kind, "gone"))).unwrap_err();
+            assert_eq!(e.kind, kind);
+        }
+    }
 
     const DEFAULT: Modes = Modes {
         backslash_escapes: true,
@@ -5922,6 +6229,57 @@ mod tests {
         );
         let closed = map_err(&MyError::Driver(mysql_async::DriverError::ConnectionClosed), true);
         assert_eq!((closed.code, closed.sqlstate), (None, None));
+    }
+
+    /// #714: a server refusal met while connecting is `Connection` by its number (never its
+    /// text); on an open session every one of them keeps its mapping.
+    #[test]
+    fn connect_refusals_are_connection_errors_only_while_connecting() {
+        let server = |code: u16, state: &str, message: &str| {
+            MyError::Server(mysql_async::ServerError {
+                code,
+                message: message.into(),
+                state: state.into(),
+            })
+        };
+        // (code, state, message in another language, kind on an open session)
+        let refusals = [
+            (1040, "08004", "Trop de connexions", ErrorKind::Query),
+            (1044, "42000", "Accès refusé à la base", ErrorKind::Query),
+            (1053, "08S01", "Arrêt du serveur en cours", ErrorKind::ConnectionLost),
+            (1129, "HY000", "Hôte bloqué", ErrorKind::Query),
+            (1130, "HY000", "Hôte non autorisé", ErrorKind::Query),
+            (1203, "42000", "Trop de connexions pour l'utilisateur", ErrorKind::Query),
+            (1226, "42000", "Limite de ressource dépassée", ErrorKind::Query),
+            (1251, "08004", "Protocole d'authentification inconnu", ErrorKind::Query),
+            (1524, "HY000", "Plugin non chargé", ErrorKind::Query),
+            (1698, "28000", "Accès refusé", ErrorKind::Query),
+            (3032, "HY000", "Serveur en mode hors ligne", ErrorKind::Query),
+            (3118, "HY000", "Compte verrouillé", ErrorKind::Query),
+            (3159, "HY000", "Transport sécurisé requis", ErrorKind::Query),
+            (4151, "HY000", "Compte verrouillé", ErrorKind::Query),
+        ];
+        assert_eq!(refusals.len(), CONNECT_REFUSALS.len());
+        for (code, state, text, open) in refusals {
+            assert!(CONNECT_REFUSALS.contains(&code), "{code}");
+            let e = server(code, state, text);
+            let connecting = map_err(&e, false);
+            assert_eq!(connecting.kind, ErrorKind::Connection, "{code} while connecting");
+            // The server's own words and number are kept.
+            assert_eq!(connecting.message, text, "{code}");
+            assert_eq!(connecting.code, Some(code));
+            assert_eq!(connecting.sqlstate.as_deref(), Some(state));
+            assert_eq!(map_err(&e, true).kind, open, "{code} on an open session");
+        }
+        // Authentication stays authentication, in both phases; an unknown database too.
+        for live in [false, true] {
+            assert_eq!(map_err(&server(1045, "28000", "x"), live).kind, ErrorKind::Auth);
+            assert_eq!(map_err(&server(1049, "42000", "x"), live).kind, ErrorKind::NotFound);
+        }
+        // Another server error is not made a connection error by being met while connecting.
+        assert_eq!(map_err(&server(1064, "42000", "x"), false).kind, ErrorKind::Query);
+        // A refusal in the other phases' neighbours: 4031 stays a lost link.
+        assert_eq!(map_err(&server(4031, "HY000", "x"), true).kind, ErrorKind::ConnectionLost);
     }
 
     /// TLS refusals (#588): typed, in fixed texts, never mysql_async's or rustls' own.
