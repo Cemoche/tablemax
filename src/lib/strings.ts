@@ -362,7 +362,7 @@ export const strings = {
     uri: "URI",
     uriPlaceholder: "mongodb://host:27017/database",
     /** Under the URI while a password typed there waits for its "@" (#651): it is shown as dots. */
-    passwordHidden: "The password is hidden; after its \"@\" it moves to the Password field.",
+    passwordHidden: "The password is hidden: undo, redo, drag and drop and typing \"•\" do nothing here, and after its \"@\" it moves to the Password field.",
     ignored: (names: string[]) => `Not kept (unsupported here): ${names.join(", ")}`,
     otherHosts: "Other hosts",
     otherHostsPlaceholder: "host:27017, host:27017",
