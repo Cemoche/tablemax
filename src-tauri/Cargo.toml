@@ -157,3 +157,9 @@ codegen-units = 1
 lto = true
 opt-level = 3
 strip = true
+
+# bson 2.15.0 with a nesting limit when decoding (#619): a MongoDB server could end the app
+# with one deeply nested reply (the crate recursed once per level). What changed and when to
+# drop the copy: `vendor/bson/Cargo.toml` and `vendor/bson/src/nesting.rs`.
+[patch.crates-io]
+bson = { path = "vendor/bson" }

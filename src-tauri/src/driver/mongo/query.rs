@@ -321,6 +321,11 @@ where
 
 /// Walks `raw` without recursing: every element is well formed, and nothing nests deeper
 /// than [`MAX_DOC_DEPTH`]. After it, decoding recurses at most that deep.
+///
+/// A code with scope counts as one level here (its scope), as two for the `bson` decoder
+/// (`bson::nesting::MAX_NESTING`, #619): a document made mostly of code-with-scope chains
+/// can pass this check and still be refused by the decoder, with its message instead of
+/// ours. Either way it is refused whole, never truncated.
 fn check_depth(raw: &RawDocument) -> Result<(), String> {
     let mut stack = vec![raw.iter()];
     while let Some(top) = stack.last_mut() {
