@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useRef } from "react";
 import { strings } from "../../lib/strings";
 import { useModalFocus } from "../../lib/useModalFocus";
 import type { TlsProblem } from "./useConnectFlow";
@@ -33,6 +33,10 @@ export function TlsPrompt({ problem, message, onLower, onProvideCa, onCancel }: 
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onCancel]);
+  const titleId = useId();
+  const messageId = useId();
+  const explainId = useId();
+  const consequenceId = useId();
   const certificate = problem === "certificate";
   const title = certificate ? strings.tls.certificateTitle : strings.tls.unavailableTitle;
   return (
@@ -41,15 +45,16 @@ export function TlsPrompt({ problem, message, onLower, onProvideCa, onCancel }: 
         ref={ref}
         role="dialog"
         aria-modal="true"
-        aria-label={title}
+        aria-labelledby={titleId}
+        aria-describedby={`${messageId} ${explainId} ${consequenceId}`}
         className="w-[30rem] rounded-md border border-border bg-surface p-4 shadow-lg"
       >
-        <h2 className="mb-2 text-lg font-semibold">{title}</h2>
-        <p className="mb-2 font-semibold">{message}</p>
-        <p className="mb-3 text-muted">{certificate ? strings.tls.certificateExplain : strings.tls.unavailableExplain}</p>
+        <h2 id={titleId} className="mb-2 text-lg font-semibold">{title}</h2>
+        <p id={messageId} className="mb-2 font-semibold">{message}</p>
+        <p id={explainId} className="mb-3 text-muted">{certificate ? strings.tls.certificateExplain : strings.tls.unavailableExplain}</p>
         {!certificate && <p className="mb-3 text-muted">{strings.tls.sshHint}</p>}
         {/* What the lowering button gives up, said before it is pressed. */}
-        <p role="note" className="mb-3 text-sm text-warning">
+        <p id={consequenceId} role="note" className="mb-3 text-sm text-warning">
           {certificate ? strings.tls.unverifiedConsequence : strings.tls.cleartextConsequence}
         </p>
         <div className="flex flex-wrap items-center justify-end gap-2">
