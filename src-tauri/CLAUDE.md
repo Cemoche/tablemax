@@ -210,7 +210,9 @@ cargo-deny does not check a path dependency: `scripts/vendored-advisories.mjs` d
 - `vendor/mongodb` 3.9.1 (#770, `TableMax (#770)`, `src/tablemax.rs`): no reply read past the
   driver's own 48 MiB whatever a handshake announces (capped where the limit is stored and
   where a reply is read), reply bodies and documents set aside by the bytes received, never
-  by the length announced. `tests/mongo_reply_size.rs` checks it. Dropped once a released
+  by the length announced. `tests/mongo_reply_size.rs` checks it. `TableMax (#784)`: a member
+  listing over 50 hosts, or taking the topology past 100 servers, is a server in error and adds
+  nothing; SRV polling ignores an answer over 100 hosts; `tests/mongo_topology_bound.rs`. Dropped once a released
   driver bounds this itself (#777). At a driver bump before that: download the new `.crate`,
   check its SHA-256 against the checksum crates.io lists (the one `Cargo.lock` had), replace
   `src/` (without its `#[cfg(test)]`-only files) and `README.md`, rewrite `Cargo.toml` the
