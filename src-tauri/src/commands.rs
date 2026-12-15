@@ -215,7 +215,7 @@ async fn pick_file(app: &AppHandle, purpose: FilePurpose) -> AppResult<Option<St
     }
     let picked = tokio::task::spawn_blocking(move || dialog.blocking_pick_file())
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
+        .map_err(AppError::from)?;
     picked
         .map(|p| {
             p.into_path()
@@ -305,7 +305,7 @@ pub async fn table_count(
     let path = settings_path(&app)?;
     let settings = tokio::task::spawn_blocking(move || settings::load(&path))
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
+        .map_err(AppError::from)?;
     state
         .table_count_with_id(
             &workspace_id,
@@ -363,7 +363,7 @@ pub async fn documents_filter_with(
         crate::driver::mongo::input::filter_with(&filter, &path, &value)
     })
     .await
-    .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+    .map_err(AppError::from)?
 }
 
 /// One page of a collection or view of documents: `limit` documents from `offset` of what
@@ -404,7 +404,7 @@ pub async fn documents_count(
     let path = settings_path(&app)?;
     let settings = tokio::task::spawn_blocking(move || settings::load(&path))
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
+        .map_err(AppError::from)?;
     state
         .documents_count(
             &workspace_id,
@@ -905,7 +905,7 @@ pub async fn settings_get(app: AppHandle) -> AppResult<Settings> {
     let path = settings_path(&app)?;
     tokio::task::spawn_blocking(move || settings::load(&path))
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))
+        .map_err(AppError::from)
 }
 
 /// Saves the settings and returns the stored value (out-of-range numbers clamped, an
@@ -920,7 +920,7 @@ pub async fn settings_set(app: AppHandle, settings: Settings) -> AppResult<Setti
         Ok(clamped)
     })
     .await
-    .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+    .map_err(AppError::from)?
 }
 
 /// The app version, from the package info.

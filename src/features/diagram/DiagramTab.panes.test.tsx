@@ -271,7 +271,7 @@ test("a double-click on a table in the other pane opens it there, and the focus 
     }),
   );
   act(() => within(left()).getByRole("button", { name: "sql q1" }).focus());
-  const area = await within(right()).findByRole("group", { name: C.area });
+  const area = await within(right()).findByRole("listbox", { name: /^Diagram of schema / });
   act(() => void env.flush());
   const { layout, viewport } = useDiagramViews.getState().getView("d1");
   const p = toScreen(viewport!, { x: layout!.positions.t3.x + 20, y: layout!.positions.t3.y + 10 });
@@ -286,7 +286,7 @@ test("a double-click on a table in the other pane opens it there, and the focus 
   expect(left()).not.toContainElement(document.activeElement as HTMLElement);
   // Back to the diagram: its layout and view are as they were (nothing laid out again).
   act(() => store().activateTab("w1", "d1"));
-  expect(await within(right()).findByRole("group", { name: C.area })).toBeInTheDocument();
+  expect(await within(right()).findByRole("listbox", { name: /^Diagram of schema / })).toBeInTheDocument();
   expect(useDiagramViews.getState().getView("d1").layout).toBe(layout);
   expect(useDiagramViews.getState().getView("d1").viewport).toBe(viewport);
 });

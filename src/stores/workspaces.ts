@@ -1349,9 +1349,28 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       // Like a database switch: they would show the default database's tables under
       // the old titles. Query tabs stay (they open their own session).
       const stale = get().workspaces.find((w) => w.id === newId)?.tabs ?? [];
-      for (const t of stale) {
-        if (shownOfDatabase(t)) get().closeTab(newId, t.id);
-      }
+      closeTabsAsking(newId, stale.filter(shownOfDatabase).map((t) => t.id));
+    }
+  };
+
+  /**
+   * Closes `ids` (tabs of `wsId`). Tabs without pending changes close at once; those with
+   * some get ONE question for the set (`closeRequest` with `tabIds`, as "Close others"), a
+   * single one its own. One `closeTab` per tab would overwrite the single request (#767).
+   */
+  const closeTabsAsking = (wsId: string, ids: string[]) => {
+    const dirty: string[] = [];
+    for (const id of ids) {
+      const t = get().workspaces.find((w) => w.id === wsId)?.tabs.find((x) => x.id === id);
+      if (!t || get().isCommitting(wsId, id)) continue;
+      if (t.kind === "table" && usePendingChanges.getState().count(id) > 0) dirty.push(id);
+      else doCloseTab(wsId, id);
+    }
+    if (dirty.length === 1) get().closeTab(wsId, dirty[0]);
+    else if (dirty.length > 1) {
+      const counts = dirty.map((id) => usePendingChanges.getState().count(id));
+      const count = counts.reduce((a, b) => a + b, 0);
+      set({ closeRequest: { wsId, tabId: null, count, tabs: dirty.length, tabIds: dirty } });
     }
     // #768: the connection now reaches another server. Its table and diagram tabs show the old
     // one's objects: closed, except a table tab holding pending changes, which stays locked

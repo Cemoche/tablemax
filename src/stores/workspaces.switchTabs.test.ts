@@ -254,3 +254,70 @@ test("a reconnect that lands on the configured database does not relabel a tab o
   expect(ipc.changesApply).toHaveBeenCalledTimes(1);
   expect(vi.mocked(ipc.changesApply).mock.calls[0][1]).toBe("b");
 });
+
+// #767: several dirty tabs that must close at a reconnect get ONE question for the set.
+const tableOf = (name: string) => {
+  const o = { schema: "public", name };
+  useWorkspaces.getState().openTableTab("w1", o);
+  const id = ws().tabs.find((t) => t.kind === "table" && t.object.name === name)!.id;
+  pending().setCell(id, o, key, "name", { t: "text", v: "b" }, row, ["id", "name"]);
+  return id;
+};
+/** Reconnects in place on "a" while the tabs were opened on "b" (the switch back fails). */
+const reconnectLandingOnA = async () => {
+  useWorkspaces.setState({ workspaces: [workspace({ database: "b" })] });
+};
+const connectAgain = async () => {
+  useWorkspaces.setState((s) => ({ workspaces: s.workspaces.map((w) => ({ ...w, status: "disconnected" as const })) }));
+  useConnections.setState({ items: [{ id: "c1", name: "PG", color: "swatch-1", envTag: "local", kind: "postgres", host: "h", port: 5432, user: "u", database: "a", sqlitePath: null, passwordMode: "keyring", group: null, ssl: { mode: "prefer", caFile: null, certFile: null, keyFile: null }, ssh: null } as ConnectionConfig] });
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue({ ...info("a"), capabilities: { ...sqlCapabilities("postgres"), databaseSwitch: true } });
+  vi.mocked(ipc.workspaceSwitchDatabase).mockRejectedValue({ kind: "connection", message: "transient" });
+  vi.mocked(ipc.schemasList).mockResolvedValue(["public"]);
+  await useWorkspaces.getState().openWorkspace("c1");
+};
+const tableTabs = () => ws().tabs.filter((t) => t.kind === "table").map((t) => t.id);
+
+test("three dirty tabs closing at a reconnect: one question covers the three; Cancel keeps all three, locked", async () => {
+  await reconnectLandingOnA();
+  const ids = ["orders", "items", "users"].map(tableOf);
+  await connectAgain();
+  const req = useWorkspaces.getState().closeRequest;
+  expect(req).toMatchObject({ wsId: "w1", tabId: null, tabs: 3, count: 3 });
+  expect([...(req?.tabIds ?? [])].sort()).toEqual([...ids].sort());
+  useWorkspaces.getState().cancelClose();
+  expect(tableTabs().sort()).toEqual([...ids].sort());
+  for (const id of ids) {
+    expect(tabDatabaseLock(false, ws(), ws().tabs.find((t) => t.id === id)!)).toBe(strings.workspace.tabOnOtherDatabase("b"));
+  }
+});
+
+test("three dirty tabs at a reconnect: Discard closes the three", async () => {
+  await reconnectLandingOnA();
+  ["orders", "items", "users"].forEach(tableOf);
+  await connectAgain();
+  await useWorkspaces.getState().confirmClose();
+  expect(tableTabs()).toEqual([]);
+  expect(useWorkspaces.getState().closeRequest).toBeNull();
+});
+
+test("one clean and two dirty tabs at a reconnect: the clean one closes at once, one question for the two", async () => {
+  await reconnectLandingOnA();
+  useWorkspaces.getState().openTableTab("w1", { schema: "public", name: "clean" });
+  const clean = ws().tabs.find((t) => t.kind === "table")!.id;
+  // A second tab on another table is a new tab only when pinned: pin the clean one.
+  useWorkspaces.getState().pinTab("w1", clean);
+  const d1 = tableOf("orders");
+  const d2 = tableOf("items");
+  await connectAgain();
+  expect(ws().tabs.some((t) => t.id === clean)).toBe(false);
+  const req = useWorkspaces.getState().closeRequest;
+  expect(req).toMatchObject({ tabs: 2, count: 2 });
+  expect([...(req?.tabIds ?? [])].sort()).toEqual([d1, d2].sort());
+});
+
+test("a single dirty tab at a reconnect keeps its own question, naming the tab", async () => {
+  await reconnectLandingOnA();
+  const t = tableOf("orders");
+  await connectAgain();
+  expect(useWorkspaces.getState().closeRequest).toMatchObject({ wsId: "w1", tabId: t, count: 1, tabs: 1 });
+});
