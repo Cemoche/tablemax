@@ -4,16 +4,28 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
 
 ## Modules (`src/`)
 
-- `driver/` — `Session` / `Canceller` traits and one driver per engine: `postgres.rs`
+- `driver/` — the capability layer (`mod.rs`): `SessionBase` is what every session does
+  (list, count, cancel, close, lost), `Session` the SQL family, `DocumentSession` the
+  documents (MongoDB) and `KeyValueSession` the keys (Redis); `connect` returns an
+  `AnySession` of one family, and `capabilities(kind)` (`Capabilities`) tells the frontend
+  what to offer (MongoDB: `documents` only, every write and SQL capability off). A SQL entry
+  point of the manager reaches a session through `.sql()` and refuses the other families
+  (`Invalid`). `flags.rs`: the experimental engines (Redis, SQL Server, ClickHouse), each
+  refused unless `TABLEMAX_EXPERIMENTAL` names it; MongoDB is not one since #76.
+  `Session` / `Canceller` traits and one driver per engine: `postgres.rs`
   (tokio-postgres), `mysql.rs` (mysql_async, MySQL + MariaDB; `mysql/structure.rs`: its
   `ddl_context` / `apply_ddl`), `sqlite.rs` (rusqlite),
   shared SQL helpers `sql.rs`, TLS settings `tls.rs`; `mongo/` (official `mongodb` crate,
-  read only, experimental; `options.rs`: client options and SSH refusals; `bson_value.rs`:
+  read only, in every build: no write API is called, checked by source-scan tests in
+  `query.rs`, `info.rs` and `explain.rs`; `options.rs`: client options and SSH refusals; `bson_value.rs`:
   BSON → cells, relaxed / canonical / shell document formats; `input.rs`: query bar input,
   JSON5 read as Extended JSON, `$where` / `$function` / `$accumulator` refused, "filter by
   this value"; `query.rs`: the document reads of `DocumentSession` — a page of a `find`
   capped in documents and bytes, bounded count, sampled field names, one document by its
-  typed `_id` — each with a `maxTimeMS` and cancellable per collection). `keyvalue.rs`:
+  typed `_id` — each with a `maxTimeMS` and cancellable per collection; `info.rs`: collection
+  structure (statistics, indexes, validation, options, view pipeline) and database
+  statistics, fixed reads only; `explain.rs`: the explain of a page, one `explain` command;
+  `export.rs`: the documents of a query to JSON / CSV for `transfer/documents.rs`). `keyvalue.rs`:
   the key-value family (`KeyValueSession`, its wire types); `redis/` (redis-rs without
   any TLS feature, experimental): `stream.rs` opens the stream itself (`Route`: TCP or an
   SSH channel, no listener; TLS by tokio-rustls, no `Prefer`) and checks every reply
