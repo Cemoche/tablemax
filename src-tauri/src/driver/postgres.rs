@@ -147,6 +147,19 @@ enum CancelTo {
 /// How long a cancel request may take, connection and server reply included.
 const CANCEL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// `ROLLBACK`s a call sends at most to end its transaction before it drops the connection
+/// (`PgSession::rollback`). A cancel signal that reaches the backend while it waits for the
+/// next command is discarded; a `ROLLBACK` is refused (57014) only when the signal is
+/// delivered while that `ROLLBACK` is running, and the transaction then stays open on a
+/// link that works. Up to PostgreSQL 17 one cancel request sends two signals (the
+/// backend's pid, then its process group), so one request can refuse two statements in a
+/// row when the signals straddle a statement boundary (PostgreSQL 18 sends a single signal
+/// to the process group). Callers re-send cancels until the call returns (the manager
+/// every `CANCEL_RESEND_INTERVAL`), so two refusals in a row happen on a busy server
+/// (#676). The bound only stops a server that refuses every one (a statement timeout
+/// shorter than the `ROLLBACK` itself).
+pub const ROLLBACK_ATTEMPTS: usize = 8;
+
 /// A cancel request's stream. Shutting it down (the last step of `cancel_query_raw`, after
 /// the request is written; with TLS, after the close_notify) also reads until the server
 /// closes the connection, which it does once it has signalled the backend.
@@ -811,13 +824,25 @@ impl PgSession {
             .map_err(|e| self.map_live_err(e))
     }
 
-    /// Retried once (a late cancel may interrupt the first attempt). An open transaction
-    /// must never outlive `apply`: if both attempts fail, the connection is dropped (the
-    /// server aborts the transaction) and the session reports `ConnectionLost` from then on.
+    /// Ends the transaction a call opened. A `ROLLBACK` the server refused as cancelled
+    /// (57014) left the transaction open on a link that works: it is sent again, up to
+    /// [`ROLLBACK_ATTEMPTS`] in all; any other failure is retried once. An open transaction
+    /// must never outlive the call: when no attempt got through, the connection is dropped
+    /// (the server aborts the transaction) and the session reports `ConnectionLost` from
+    /// then on.
     async fn rollback(&self, client: &Client) {
-        for _ in 0..2 {
-            if client.batch_execute("ROLLBACK").await.is_ok() || client.is_closed() {
-                return;
+        let mut failed = 0;
+        for _ in 0..ROLLBACK_ATTEMPTS {
+            match client.batch_execute("ROLLBACK").await {
+                Ok(()) => return,
+                Err(_) if client.is_closed() => return,
+                Err(e) if e.code() == Some(&SqlState::QUERY_CANCELED) => {}
+                Err(_) => {
+                    failed += 1;
+                    if failed == 2 {
+                        break;
+                    }
+                }
             }
         }
         self.drop_connection();
@@ -1917,7 +1942,7 @@ impl PgSession {
         failed_before_commit(failed_index, failure)
     }
 
-    /// `ROLLBACK` (retried once, then the connection is dropped: `rollback`), or the
+    /// `ROLLBACK` (sent again when refused, then the connection is dropped: `rollback`), or the
     /// connection dropped at once when it is lost.
     async fn end_failed_ddl(&self, client: &Client, failure: &DdlFailure) {
         match failure {

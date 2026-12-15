@@ -258,6 +258,50 @@ test("delete (from the menu) asks for confirmation and unlinks the tab", async (
   expect(tab0().title).toBe("gone");
 });
 
+/** Deletes `name` with the keyboard only: the ContextMenu key on its row, Delete (last item), the dialog. */
+const deleteByKeyboard = async (name: string, remaining: SavedQuery[], confirm = true) => {
+  const user = userEvent.setup();
+  (await screen.findByRole("button", { name: S.open(name) })).focus();
+  await user.keyboard("{ContextMenu}");
+  await screen.findByRole("menu", { name: S.menuLabel });
+  await user.keyboard("{ArrowUp}{Enter}");
+  await screen.findByRole("alertdialog", { name: S.deleteTitle });
+  vi.mocked(ipc.savedQueriesList).mockResolvedValue(remaining);
+  if (confirm) await user.keyboard("{Tab}{Enter}");
+  else await user.keyboard("{Enter}");
+  await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+  if (confirm) await waitFor(() => expect(screen.queryByRole("button", { name: S.open(name) })).toBeNull());
+  await act(async () => {});
+};
+const row = (name: string) => screen.getByRole("button", { name: S.open(name) });
+
+test("focus_after_delete: a middle row hands the focus to the row that took its place", async () => {
+  await setupPanel({}, [sq("a"), sq("b"), sq("c")]);
+  await deleteByKeyboard("b", [sq("a"), sq("c")]);
+  expect(row("c")).toHaveFocus();
+});
+
+test("focus_after_delete: the last row hands the focus to the new last row", async () => {
+  await setupPanel({}, [sq("a"), sq("b"), sq("c")]);
+  await deleteByKeyboard("c", [sq("a"), sq("b")]);
+  expect(row("b")).toHaveFocus();
+});
+
+test("focus_after_delete: the only row hands the focus to the list itself", async () => {
+  await setupPanel({}, [sq("a")]);
+  await deleteByKeyboard("a", []);
+  expect(screen.getByText(S.empty)).toBeInTheDocument();
+  expect(screen.getByText(S.empty).parentElement).toHaveFocus();
+  expect(document.activeElement).not.toBe(document.body);
+});
+
+test("focus_after_delete: a cancelled confirmation gives the focus back to the row", async () => {
+  await setupPanel({}, [sq("a"), sq("b"), sq("c")]);
+  await deleteByKeyboard("b", [sq("a"), sq("b"), sq("c")], false);
+  expect(ipc.savedQueryDelete).not.toHaveBeenCalled();
+  expect(row("b")).toHaveFocus();
+});
+
 test("query_click_opens_sql_tab: a click opens the query in a new linked tab, or activates the tab already linked", async () => {
   await setupPanel({}, [sq("users")]);
   vi.mocked(ipc.savedQueryRead).mockResolvedValue("select * from users");
@@ -352,4 +396,9 @@ test("a press outside: on nothing focusable the focus goes back, on a focusable 
   expect(screen.queryByRole("menu")).toBeNull();
   await act(() => new Promise((r) => setTimeout(r, 20)));
   expect(editor).toHaveFocus();
+});
+
+test("status_empty_saved_queries_message_is_a_status_region", async () => {
+  await setupPanel({}, []);
+  expect(await screen.findByText(S.empty)).toHaveAttribute("role", "status");
 });

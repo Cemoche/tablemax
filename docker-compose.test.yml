@@ -123,6 +123,24 @@ services:
       timeout: 5s
       retries: 60
 
+  # Redis 7: user `default` (every right) and `reader` (+@read +@connection -@dangerous),
+  # both with the fake password `tablemax` (tests/docker/redis.conf); plain on 6379, TLS on
+  # 6380 with the server certificate of the test CA.
+  redis7:
+    image: redis:7-alpine
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    volumes:
+      - ./.test-secrets/tls:/tls:ro,z
+      - ./tests/docker/redis.conf:/usr/local/etc/redis/redis.conf:ro,z
+    ports:
+      - "127.0.0.1:${TABLEMAX_TEST_REDIS_PORT:-63791}:6379"
+      - "127.0.0.1:${TABLEMAX_TEST_REDIS_TLS_PORT:-63792}:6380"
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=tablemax redis-cli -h redis7 ping | grep -q PONG"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
   # SQL Server 2022, Developer edition (free for development and tests; never ship or host
   # it). On demand only: it needs about 2 GB of RAM and its image is amd64 only, so it sits
   # in the `sqlserver` profile, which `scripts/test-dbs.sh up` adds when
@@ -152,7 +170,8 @@ services:
 
   # SSH tunnel endpoint. On the project's default network, so it reaches the databases
   # as pg16:5432, mysql8:3306, mariadb11:3306, mongo7:27017, clickhouse25:8123 (HTTP) or
-  # clickhouse25:8443 (HTTPS) and, when started, mssql:1433.
+  # clickhouse25:8443 (HTTPS), redis7:6379 (plain) or redis7:6380 (TLS) and, when
+  # started, mssql:1433.
   sshd:
     build: tests/docker/sshd
     volumes:
