@@ -21,9 +21,10 @@
 //! it on the explain itself) and inside the explained `find` (the page's own); the client
 //! waits at most that plus [`ANSWER_GRACE`], and the call races the collection's cancel
 //! signal (`documents_cancel`). The command, and the driver's decoding of its reply (which
-//! recurses once per level), run on a thread of their own with an [`EXPLAIN_STACK_BYTES`]
-//! stack; a reply nested deeper than [`MAX_DOC_DEPTH`] is refused there, before anything
-//! else reads it. The reply is the server's (a sharded cluster's is large): its plan is
+//! recurses once per level, at most `bson::nesting::MAX_NESTING` levels: a deeper reply is
+//! an error of the driver, #619), run on a thread of their own with an
+//! [`EXPLAIN_STACK_BYTES`] stack; a reply nested deeper than [`MAX_DOC_DEPTH`] is refused
+//! there, before anything else reads it. The reply is the server's (a sharded cluster's is large): its plan is
 //! walked without
 //! recursion, at most [`MAX_PLAN_NODES`] documents and [`MAX_DOC_DEPTH`] levels, keeping at
 //! most [`MAX_PLAN_STAGES`] stages and [`MAX_INDEXES`] index names, each text cut at
@@ -67,8 +68,8 @@ pub const MAX_INDEXES: usize = 16;
 /// Longest stage or index name sent.
 pub const MAX_TEXT_CHARS: usize = 1024;
 /// Stack of the thread that runs the explain and decodes its reply: the driver decodes a
-/// reply recursively, one frame per level, before any check of ours can run. Address space
-/// only; what a normal reply uses is committed.
+/// reply recursively, one frame per level (at most `bson::nesting::MAX_NESTING`), before
+/// any check of ours can run. Address space only; what a normal reply uses is committed.
 pub const EXPLAIN_STACK_BYTES: usize = 512 * 1024 * 1024;
 /// Longest error message of an explain or an export: a server may quote the query.
 pub const MAX_MESSAGE_CHARS: usize = 1000;
@@ -915,13 +916,20 @@ pub(crate) mod tests {
         RawDocumentBuf::from_bytes(bytes).unwrap()
     }
 
-    /// The driver decodes a reply recursively (mongodb 3.9 has no raw `run_command`): on the
-    /// explain's own stack, a reply 50,000 levels deep decodes, is refused by the walk that
-    /// does not recurse, and drops, even in a debug build. Deeper still overflows that stack:
-    /// the limit this mitigation has, shared with every non-cursor command of the driver.
+    /// The driver decodes a reply recursively (mongodb 3.9 has no raw `run_command`), at most
+    /// `bson::nesting::MAX_NESTING` levels (#619): a million levels fail to decode, on any
+    /// stack; a reply as deep as that limit decodes on the explain's own stack and is refused
+    /// by the walk that does not recurse.
     #[test]
     fn deep_replies_are_refused_without_recursing() {
-        let raw = nested_raw(50_000);
+        let too_deep = Document::try_from(nested_raw(1_000_000).as_ref()).unwrap_err();
+        assert!(
+            too_deep
+                .to_string()
+                .contains(mongodb::bson::nesting::NESTING_ERROR),
+            "{too_deep}"
+        );
+        let raw = nested_raw(mongodb::bson::nesting::MAX_NESTING);
         let refused = std::thread::Builder::new()
             .stack_size(EXPLAIN_STACK_BYTES)
             .spawn(move || {
