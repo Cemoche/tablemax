@@ -13,7 +13,13 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   JSON5 read as Extended JSON, `$where` / `$function` / `$accumulator` refused, "filter by
   this value"; `query.rs`: the document reads of `DocumentSession` — a page of a `find`
   capped in documents and bytes, bounded count, sampled field names, one document by its
-  typed `_id` — each with a `maxTimeMS` and cancellable per collection). `keyvalue.rs`:
+  typed `_id` — each with a `maxTimeMS` and cancellable per collection). `mod.rs`: `connect_mongo`
+  runs `hello` and `buildInfo` on one explicit session kept out of the session pool until the
+  connect is over (a refused server then gets no `endSessions`), under a time bound, and
+  `check_hello` refuses a server older than 4.4 or announcing a `maxMessageSizeBytes` over
+  48,000,000: PARTIAL, it only stops us going on using such a server (the app's `hello`, the
+  authentication replies and the monitors' heartbeats are already read under the limit the
+  server's own handshake announced; open, #770). `keyvalue.rs`:
   the key-value family (`KeyValueSession`, its wire types); `redis/` (redis-rs without
   any TLS feature, experimental): `stream.rs` opens the stream itself (`Route`: TCP or an
   SSH channel, no listener; TLS by tokio-rustls, no `Prefer`) and checks every reply

@@ -1,5 +1,5 @@
-//! Row changes end to end on every engine: `SessionManager::changes_preview`,
-//! `changes_apply` (one transaction on the browse connection, exactly-one-row guard),
+//! Row changes end to end on every engine: `SessionManager::changes_preview_on`,
+//! `changes_apply_on` (one transaction on the browse connection, exactly-one-row guard),
 //! `cell_value`, read back through `table_page`.
 //!
 //! Each test builds its own schema (PostgreSQL schema, MySQL/MariaDB database, SQLite
@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{mysql_urls, params_from_url, pg_urls, unique_schema};
+use tablemax_lib::driver::ddl::{AlterOp, ColumnPatch};
 use tablemax_lib::driver::dml::{
     ApplyOutcome, EditValue, RowChange, RowKey, SKIPPED_ROW, STALE_ROW, build_change, build_probe,
     render_preview,
@@ -29,6 +30,7 @@ use tablemax_lib::error::ErrorKind;
 use tablemax_lib::manager::SessionManager;
 use tablemax_lib::manager::{
     COMMIT_ALREADY_RUNNING, DATABASE_CHANGED_DURING_READ, RECONNECT_DURING_COMMIT, SWITCH_RUNNING,
+    TAB_ON_OTHER_DATABASE,
 };
 use tablemax_lib::secrets::MemorySecretStore;
 use tablemax_lib::ssh::known_hosts::KnownHosts;
@@ -2756,6 +2758,95 @@ async fn a_read_in_flight_during_a_switch_is_not_answered_from_the_new_database(
             (ErrorKind::Cancelled, DATABASE_CHANGED_DURING_READ)
         );
         assert_eq!(now.unwrap(), CellValue::Text(b.clone()));
+        drop(cleanups);
+    }
+}
+
+/// #725: after a switch from A to B, a commit (rows or structure) or a preview from a tab
+/// opened on A is refused before anything is built or run, so B's same-named table keeps
+/// its rows; one that names no database is refused too. A commit naming B is applied there.
+#[tokio::test]
+async fn a_commit_for_the_database_switched_from_is_refused() {
+    for url in pg_urls() {
+        let params = params_from_url(&url, DriverKind::Postgres);
+        let admin = connect_postgres(&params).await.unwrap();
+        let (a, b, cleanups) = two_databases(&params, admin.as_ref()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(&dir);
+        let mut pa = params.clone();
+        pa.database = Some(a.clone());
+        let ws = open(
+            &mgr,
+            config(DriverKind::Postgres, Some(&pa), None),
+            pa.password.clone(),
+        )
+        .await;
+        let obj = ObjectRef {
+            schema: Some("public".into()),
+            name: "r46".into(),
+        };
+        let set_v = |v: &str| [update(int_key(1), &[("v", text(v))])];
+        let comment = [AlterOp::AlterColumn {
+            name: "v".into(),
+            patch: ColumnPatch {
+                comment: Some("725".into()),
+                ..ColumnPatch::default()
+            },
+        }];
+        let switched = mgr.switch_database(&ws, &b).await.unwrap();
+        assert_eq!(switched.database.as_deref(), Some(b.as_str()));
+        let mut refusals = Vec::new();
+        for tab in [Some(a.as_str()), None] {
+            refusals.push(
+                mgr.changes_apply_on(&ws, tab, &obj, &set_v("2"), true)
+                    .await
+                    .map(drop),
+            );
+            refusals.push(
+                mgr.changes_preview_on(&ws, tab, &obj, &set_v("2"))
+                    .await
+                    .map(drop),
+            );
+            refusals.push(
+                mgr.structure_apply_on(&ws, tab, &obj, &comment, false, None)
+                    .await
+                    .map(drop),
+            );
+            refusals.push(
+                mgr.structure_preview_on(&ws, tab, &obj, &comment)
+                    .await
+                    .map(drop),
+            );
+        }
+        let (va, vb) = (v_in(&params, &a).await, v_in(&params, &b).await);
+        // The tab of database B: its commit is applied there, its structure commit gets past
+        // the database check (PostgreSQL structure editing decides the rest).
+        let applied = mgr
+            .changes_apply_on(&ws, Some(b.as_str()), &obj, &set_v("3"), true)
+            .await;
+        let vb_after = v_in(&params, &b).await;
+        let structure = mgr
+            .structure_preview_on(&ws, Some(b.as_str()), &obj, &comment)
+            .await;
+        let va_after = v_in(&params, &a).await;
+        let _ = mgr.close_workspace(&ws).await;
+        let _ = admin.close().await;
+        for (i, r) in refusals.into_iter().enumerate() {
+            let e = r.expect_err("a call for database A must be refused");
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, TAB_ON_OTHER_DATABASE),
+                "call {i}"
+            );
+        }
+        assert_eq!(vb, CellValue::Int(1), "database B was written");
+        assert_eq!(va, CellValue::Int(1));
+        assert!(applied.unwrap().applied);
+        assert_eq!(vb_after, CellValue::Int(3));
+        assert_eq!(va_after, CellValue::Int(1));
+        if let Err(e) = structure {
+            assert_ne!(e.message, TAB_ON_OTHER_DATABASE);
+        }
         drop(cleanups);
     }
 }

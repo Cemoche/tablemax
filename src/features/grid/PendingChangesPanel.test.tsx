@@ -79,7 +79,7 @@ test("lists each change with its kind, key, columns and SQL", async () => {
   expect(within(i).getByText(SQL[1])).toBeInTheDocument();
   expect(within(d).getByText(SQL[2])).toBeInTheDocument();
   expect(ipc.changesPreview).toHaveBeenCalledTimes(1);
-  expect(ipc.changesPreview).toHaveBeenCalledWith("w1", obj, pending().toChanges("t1"));
+  expect(ipc.changesPreview).toHaveBeenCalledWith("w1", null, obj, pending().toChanges("t1"));
 });
 
 test("Undo reverts one change and reloads the preview", async () => {
@@ -91,7 +91,7 @@ test("Undo reverts one change and reloads the preview", async () => {
   expect(pending().count("t1")).toBe(2);
   expect(pending().tabs.t1.inserts).toEqual([]);
   await waitFor(() => expect(ipc.changesPreview).toHaveBeenCalledTimes(2));
-  expect(vi.mocked(ipc.changesPreview).mock.calls[1][2]).toEqual(pending().toChanges("t1"));
+  expect(vi.mocked(ipc.changesPreview).mock.calls[1][3]).toEqual(pending().toChanges("t1"));
   await waitFor(() => expect(screen.queryByText(SQL[1])).toBeNull());
   expect(items()).toHaveLength(2);
   expect(items()[1]).toHaveTextContent(SQL[2]);
