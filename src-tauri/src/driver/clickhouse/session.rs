@@ -21,7 +21,8 @@
 //!
 //! Each running request is registered with its `query_id` and its [`AbortHandle`]. The
 //! session's canceller aborts all of them (each call returns `Cancelled` at once, its
-//! connection closed), then sends `KILL QUERY WHERE query_id IN (…) ASYNC` on a new
+//! connection closed), then sends `KILL QUERY WHERE query_id IN (…) AND user = currentUser()
+//! ASYNC` on a new
 //! connection to the address each one reached (through SSH: the tunnel), without any
 //! server session and without `readonly`: a query that has sent nothing yet, or one of a
 //! `readonly = 1` user, is not stopped by the abort alone. `query_cancellable` arms a
@@ -138,7 +139,8 @@ fn killable(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// `KILL QUERY WHERE query_id IN ('…', …) ASYNC` for the ids [`killable`] accepts; `None`
+/// `KILL QUERY WHERE query_id IN ('…', …) AND user = currentUser() ASYNC` (never another
+/// user's query, whatever rights the session's user has) for the ids [`killable`] accepts; `None`
 /// when none is.
 pub(crate) fn kill_sql(ids: &[String]) -> Option<String> {
     let list: Vec<String> = ids
@@ -146,7 +148,12 @@ pub(crate) fn kill_sql(ids: &[String]) -> Option<String> {
         .filter(|id| killable(id))
         .map(|id| format!("'{id}'"))
         .collect();
-    (!list.is_empty()).then(|| format!("KILL QUERY WHERE query_id IN ({}) ASYNC", list.join(", ")))
+    (!list.is_empty()).then(|| {
+        format!(
+            "KILL QUERY WHERE query_id IN ({}) AND user = currentUser() ASYNC",
+            list.join(", ")
+        )
+    })
 }
 
 /// Whether a server of `version` cuts a response that fails mid-stream (25.8 and later,
@@ -748,11 +755,13 @@ mod tests {
         assert!(killable(&id), "{id}");
         assert_eq!(
             kill_sql(&[id.clone(), "x') OR 1 --".into(), "".into(), "ABC".into()]),
-            Some(format!("KILL QUERY WHERE query_id IN ('{id}') ASYNC"))
+            Some(format!(
+                "KILL QUERY WHERE query_id IN ('{id}') AND user = currentUser() ASYNC"
+            ))
         );
         assert_eq!(
             kill_sql(&["a".into(), "b-1".into()]),
-            Some("KILL QUERY WHERE query_id IN ('a', 'b-1') ASYNC".into())
+            Some("KILL QUERY WHERE query_id IN ('a', 'b-1') AND user = currentUser() ASYNC".into())
         );
         assert_eq!(kill_sql(&["'".into()]), None);
         assert_eq!(kill_sql(&[]), None);

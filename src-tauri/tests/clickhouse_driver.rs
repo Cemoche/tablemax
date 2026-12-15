@@ -159,7 +159,11 @@ async fn lists_databases_tables_and_views() {
         for want in ["system", "tablemax_test", db.as_str()] {
             assert!(schemas.iter().any(|d| d == want), "{want} in {schemas:?}");
         }
-        assert_eq!(s.list_databases().await.unwrap(), schemas);
+        // The same list (other tests create databases meanwhile: compare what both had).
+        let databases = s.list_databases().await.unwrap();
+        for want in ["system", "tablemax_test", db.as_str()] {
+            assert!(databases.iter().any(|d| d == want), "{want} in {databases:?}");
+        }
         let got = s.list_objects(Some(&db)).await.unwrap();
         let kind = |name: &str, kind| DbObject {
             schema: Some(db.clone()),
