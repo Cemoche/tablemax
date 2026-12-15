@@ -5245,6 +5245,7 @@ mod tests {
                 unique: primary,
                 primary,
                 definition: None,
+                owner: None,
             };
             TableInfo {
                 object: items(),
@@ -5504,14 +5505,21 @@ mod tests {
             let fx = fixture();
             let s = ddl_workspace(&fx);
             prod(&fx);
-            let ops = two_ops();
-            let shown = preview(&fx, &ops).await;
-            // Meanwhile another client made the index a constraint's: same changes, other SQL.
+            // A third index, dropped too: the drops follow the table's index order.
             s.change(|ctx| {
-                if let DialectContext::Postgres(pg) = &mut ctx.dialect {
-                    pg.constraint_indexes.push("items_name_idx".into());
-                }
+                let mut note = ctx.info.indexes[1].clone();
+                note.name = "items_note_idx".into();
+                note.columns = vec!["note".into()];
+                ctx.info.indexes.push(note);
             });
+            let mut ops = two_ops();
+            ops.push(AlterOp::DropIndex {
+                name: "items_note_idx".into(),
+            });
+            let shown = preview(&fx, &ops).await;
+            // Meanwhile another client re-created the indexes in the other order: same
+            // changes, other SQL. (A constraint taking an index is refused outright, #639.)
+            s.change(|ctx| ctx.info.indexes.swap(1, 2));
             seed_caches(&fx, &["items"]);
             let e = commit(&fx, &ops, true, Some(&approval(&shown)))
                 .await
@@ -5530,7 +5538,7 @@ mod tests {
             assert!(!cached(&fx, "items") && !catalog_cached(&fx));
             // Any difference counts: fewer, more, reordered, padded, none.
             let now = preview(&fx, &ops).await;
-            assert_eq!(now.len(), 2);
+            assert_eq!(now.len(), 3);
             assert_ne!(now, shown);
             let wrong: Vec<Vec<String>> = vec![
                 now[..1].to_vec(),
@@ -5754,6 +5762,7 @@ mod tests {
                     unique: false,
                     primary: false,
                     definition: None,
+                    owner: None,
                 })
             });
             let now = seen(&fx, &ops).await;

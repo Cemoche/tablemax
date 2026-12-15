@@ -384,6 +384,18 @@ test("kept_sequence_type_is_said", async () => {
   expect(notes[0]).toHaveTextContent(c.notes.sequenceTypeKept("id", "order_lines_id_seq", "integer"));
 });
 
+test("a dropped constraint is said", async () => {
+  vi.mocked(ipc.structurePreview).mockResolvedValue(
+    plan(SQL, [{ kind: "constraintDropped", index: "orders_status_key", constraint: "orders_status_key", exclusion: false }]),
+  );
+  twoChanges();
+  render(<Panel />);
+  const notes = within(await screen.findByRole("list", { name: c.notesLabel })).getAllByRole("listitem");
+  expect(notes).toHaveLength(1);
+  expect(notes[0]).toHaveTextContent(c.notes.constraintDropped("orders_status_key", "orders_status_key", false));
+  expect(notes[0]).toHaveTextContent("UNIQUE constraint orders_status_key");
+});
+
 test("copy_sql", async () => {
   const user = userEvent.setup();
   const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
