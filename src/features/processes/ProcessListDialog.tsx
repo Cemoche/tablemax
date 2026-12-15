@@ -231,7 +231,7 @@ export function ProcessListDialog({ workspace, onClose }: Props) {
   const failed = result?.state === "done" ? result.lines.filter((l) => l.error !== null) : [];
 
   return (
-    <div className="fixed inset-0 z-30 flex items-center justify-center bg-bg/70">
+    <div className="fixed inset-0 z-modal flex items-center justify-center bg-bg/70">
       <div
         ref={ref}
         role="dialog"

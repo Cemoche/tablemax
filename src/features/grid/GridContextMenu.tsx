@@ -122,7 +122,7 @@ export function GridContextMenu({ x, y, label, items, onClose }: Props) {
       aria-label={label}
       onKeyDown={onKeyDown}
       style={{ left: pos.x, top: pos.y }}
-      className="fixed z-50 flex max-h-[calc(100vh-8px)] min-w-52 flex-col overflow-y-auto rounded-lg border border-pill-border bg-pill py-1 text-text shadow-lg"
+      className="fixed z-modal-popover flex max-h-[calc(100vh-8px)] min-w-52 flex-col overflow-y-auto rounded-lg border border-pill-border bg-pill py-1 text-text shadow-lg"
     >
       {items.map((item, i) => {
         if (item === "separator") {

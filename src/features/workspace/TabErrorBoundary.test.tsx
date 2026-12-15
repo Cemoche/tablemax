@@ -68,7 +68,7 @@ test("tab_error_message_is_bounded_text: a long or HTML-looking message is cut a
   );
   const message = screen.getByTestId("tab-error-message");
   expect(message.textContent?.startsWith(html)).toBe(true);
-  expect(message.textContent).toHaveLength(TAB_ERROR_MAX_CHARS + 1);
+  expect(message.textContent).toHaveLength(TAB_ERROR_MAX_CHARS);
   expect(message.textContent?.endsWith("…")).toBe(true);
   expect(document.querySelector("img")).toBeNull();
 });
