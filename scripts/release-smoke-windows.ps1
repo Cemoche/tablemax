@@ -7,12 +7,16 @@
 # (HKCU\...\Uninstall\TableMax: DisplayVersion = <v>, InstallLocation under %LOCALAPPDATA%,
 # UninstallString = <InstallLocation>\uninstall.exe) and that no machine-wide (HKLM) entry
 # exists; starts the executable found in InstallLocation; expects its main window "TableMax"
-# within 30 s and the app still running <Seconds> later; saves a screenshot of the screen;
-# asks the window to close as a user would and expects the app exited within 10 s, its page
-# loaded and the window closed by its page's answer, not by close_gate's 2 s fallback: both
-# read from the app's own stderr lines (close_gate.rs), not from the time it took (#607). A
-# launch whose page never loaded (a blank webview: no page ran to answer) is tried once
-# more, its screenshot kept as <file>.attempt1.png; a second one fails. Expects %APPDATA%\io.github.cemoche.tablemax\app.db; uninstalls silently and expects the
+# within 30 s; waits at most 60 s after the launch for its page script's stderr line and
+# says how long it took (a warning past 20 s); expects the app still running <Seconds> later;
+# saves a screenshot of the screen; asks the window to close as a user would and expects the
+# app exited within 10 s and the window closed by its page's answer, not by close_gate's 2 s
+# fallback, read from the app's own stderr lines (close_gate.rs), not from the time it took
+# (#607; decisions in release-smoke-windows-verdict.ps1). A launch whose page script never
+# started (a blank webview: nothing ran to answer) is tried once more on a fresh WebView2
+# profile (a first launch again), with a GitHub annotation; its screenshot is kept as
+# <file>.attempt1.png; a second one fails. Expects
+# %APPDATA%\io.github.cemoche.tablemax\app.db; uninstalls silently and expects the
 # executable and the uninstall entry gone and app.db kept. Prints the WebView2 Runtime
 # version. One line per check, "ok   ..." or "FAIL ..." (as scripts/release-smoke.sh), then
 # exit code 0 when every check passed, 1 otherwise. Windows only; refuses to run when
@@ -35,11 +39,16 @@ $UninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$Prod
 $MachineUninstallKeys = @("HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$ProductName",
   "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\$ProductName")
 $CloseFallback = 2       # seconds: CLOSE_FALLBACK in src-tauri/src/close_gate.rs
-# The app's stderr lines (src-tauri/src/close_gate.rs: page_ready_notice, answer_notice,
-# fallback_notice), matched as regular expressions.
-$ReadyLine = 'page of window "main" ready'
-$AnsweredLine = 'window "main" answered its close request'
-$FallbackLine = 'closed by the fallback'
+# How long after the launch the page script may take to start (its stderr line): the runners'
+# first starts took 3.6 s (windows-2025) and 7.5 s (windows-2022); later than $ReadyWarnAfter is a
+# warning, none within $ReadyTimeout is a blank window (#793).
+$ReadyTimeout = 60
+$ReadyWarnAfter = 20
+# The decisions and the app's stderr patterns ($ReadyLine, $AnsweredLine, $FallbackLine).
+. (Join-Path $PSScriptRoot 'release-smoke-windows-verdict.ps1')
+# Who runs this, for the annotations.
+$script:Where = if ($env:ImageOS) { "Windows ($env:ImageOS)" } else { 'Windows' }
+$script:readyFound = @()
 # Where the app's stdout and stderr go, one pair of files per launch.
 $script:Work = Join-Path ([IO.Path]::GetTempPath()) "tablemax-smoke-$PID"
 $WindowTimeout = 30
@@ -110,16 +119,24 @@ function Save-Screenshot([string] $Path) {
   return "$($bounds.Width)x$($bounds.Height)"
 }
 
-# The lines the app wrote on stderr in launch $Attempt (close_gate.rs, commands.rs).
-function Get-AppErr([int] $Attempt) {
-  @(Get-Content -LiteralPath (Join-Path $script:Work "app-$Attempt.err") -ErrorAction SilentlyContinue)
+# The lines the app wrote on stderr in launch $Attempt (close_gate.rs, commands.rs), also while
+# it runs (Read-SharedLines).
+function Get-AppErr([int] $Attempt) { Read-SharedLines (Join-Path $script:Work "app-$Attempt.err") }
+
+# Prints lines of the verdict functions (release-smoke-windows-verdict.ps1); a FAIL line counts
+# as a failed check.
+function Write-Verdict([string[]] $Lines) {
+  foreach ($line in $Lines) {
+    Write-Output $line
+    if ($line -like 'FAIL *') { $script:SoftFailures++ }
+  }
 }
 
 # Prints the app's stderr of launch $Attempt (info lines: it holds no user data in a fresh
 # profile), and what runs of WebView2, for a launch that went wrong.
 function Show-AppDiagnostics([int] $Attempt) {
   $lines = @(Get-AppErr $Attempt)
-  if ($lines.Count -eq 0) { Info 'app stderr: (empty, or not readable while the app runs)' }
+  if ($lines.Count -eq 0) { Info 'app stderr: (empty)' }
   foreach ($line in $lines) { Info "app stderr: $line" }
   $webviews = @(Get-Process -Name 'msedgewebview2' -ErrorAction SilentlyContinue).Count
   $updaters = @(Get-Process -Name 'MicrosoftEdgeUpdate' -ErrorAction SilentlyContinue).Count
@@ -127,17 +144,37 @@ function Show-AppDiagnostics([int] $Attempt) {
   Info "msedgewebview2 processes: $webviews, MicrosoftEdgeUpdate processes: $updaters, WebView2 Runtime now: $runtime"
 }
 
-# One launch: start the app with its stdout and stderr in files, expect its main window
-# within $WindowTimeout and the app still running $Seconds later, save the screenshot,
-# close the window like a user (WM_CLOSE) and expect the app gone within $ExitTimeout.
-# Then, from the app's stderr (read once the app is gone, the file complete and released):
-# its page's "ready" line (commands.rs `window_ready`: the page ran and its calls arrived),
-# and which path closed the window, never guessed from the time: "answered its close
-# request" (the page flushed its session and confirmed) passes, "closed by the fallback"
-# (the page did not answer) fails. Sets $script:LaunchOutcome to 'blank' when the page
-# never said it was ready (nothing judged about the close: no page ran to answer it),
-# 'done' otherwise; throws on a failure that stops the run. Its lines are printed, not
-# returned: the caller does not capture its output.
+# The WebView2 profile of the app is removed, so that the next launch starts as a first launch
+# does (a new user's): Tauri gives WebView2 the app's local data directory
+# (%LOCALAPPDATA%\<identifier>), where WebView2 keeps its profile in EBWebView. Waits for the
+# WebView2 processes of the previous launch to let go of its files.
+function Reset-WebViewProfile {
+  $profileDir = Join-Path (Join-Path $env:LOCALAPPDATA $Identifier) 'EBWebView'
+  if (-not (Test-Path -LiteralPath $profileDir)) {
+    Info "retry: no WebView2 profile at $profileDir to remove"
+    return
+  }
+  $removed = Wait-Until {
+    Remove-Item -LiteralPath $profileDir -Recurse -Force -ErrorAction SilentlyContinue
+    -not (Test-Path -LiteralPath $profileDir)
+  } 30
+  if ($removed) {
+    Info "retry: removed the WebView2 profile $profileDir, the retry starts as a first launch"
+  } else {
+    Write-Output "::warning title=WebView2 profile kept::could not remove $profileDir within 30s: the retry runs on the first launch's profile"
+    Info "retry: could not remove the WebView2 profile $profileDir within 30s: the retry runs on the first launch's profile"
+  }
+}
+
+# One launch: start the app with its stdout and stderr in files; expect its main window within
+# $WindowTimeout; wait (at most $ReadyTimeout after the launch) for its page script's line
+# (commands.rs `window_ready`, sent before React mounts: the script runs and its calls arrive)
+# and say how long it took; then the app still running $Seconds later, the screenshot, the
+# close like a user (WM_CLOSE) and the app gone within $ExitTimeout. Once the app is gone, its
+# whole stderr decides (Get-LaunchVerdict): which path closed the window is read from
+# close_gate's line, never guessed from the time. Sets $script:LaunchOutcome to the verdict's
+# kind ('blank': no page script started; the caller retries once); throws on a failure that
+# stops the run. Its lines are printed, not returned: the caller does not capture its output.
 function Invoke-Launch([string] $Exe, [int] $Attempt) {
   $err = Join-Path $script:Work "app-$Attempt.err"
   $out = Join-Path $script:Work "app-$Attempt.out"
@@ -154,6 +191,22 @@ function Invoke-Launch([string] $Exe, [int] $Attempt) {
     throw "no main window titled '$ProductName' within ${WindowTimeout}s (main window title: '$($app.MainWindowTitle)')"
   }
   Ok ("main window '$ProductName' shown after {0:N1}s" -f $clock.Elapsed.TotalSeconds)
+
+  # The page script's line, before anything else is judged: a slow first start is told apart
+  # from a page that never started.
+  $startLine = $null
+  $started = Wait-Until {
+    $app.Refresh()
+    $script:readyFound = @(Get-AppErr $Attempt | Where-Object { $_ -match $ReadyLine })
+    $app.HasExited -or $script:readyFound.Count -gt 0 -or $clock.Elapsed.TotalSeconds -ge $ReadyTimeout
+  } ($ReadyTimeout + 1)
+  $readyAfter = -1
+  if ($started -and $script:readyFound.Count -gt 0) {
+    $readyAfter = $clock.Elapsed.TotalSeconds
+    $startLine = $script:readyFound[0]
+  }
+  Write-Verdict (Get-ReadyReport $readyAfter $ReadyTimeout $ReadyWarnAfter $script:Where $startLine)
+
   Start-Sleep -Seconds $Seconds
   $app.Refresh()
   if ($app.HasExited) { Show-AppDiagnostics $Attempt; throw "the app exited with $($app.ExitCode) within ${Seconds}s of showing its window" }
@@ -180,7 +233,6 @@ function Invoke-Launch([string] $Exe, [int] $Attempt) {
     Show-AppDiagnostics $Attempt
     throw "the main window was still open ${ExitTimeout}s after it was asked to close"
   }
-  $closed = 'main window closed {0:N2}s after the close request' -f $closedAfter
   $left = [Math]::Max(0, $ExitTimeout * 1000 - [int] $clock.ElapsedMilliseconds)
   if (-not $app.WaitForExit($left)) {
     Show-AppDiagnostics $Attempt
@@ -191,34 +243,11 @@ function Invoke-Launch([string] $Exe, [int] $Attempt) {
   if ($app.ExitCode -ne 0) { Show-AppDiagnostics $Attempt; throw "the app exited with $($app.ExitCode) after its window was asked to close" }
 
   # The app is gone: its stderr is complete.
-  $lines = @(Get-AppErr $Attempt)
-  $ready = @($lines | Where-Object { $_ -match $ReadyLine })
-  $answered = @($lines | Where-Object { $_ -match $AnsweredLine })
-  $fellBack = @($lines | Where-Object { $_ -match $FallbackLine })
-  if ($ready.Count -eq 0 -and $answered.Count -eq 0) {
-    # No page ran: the fallback closing the window is what it is for (a page that cannot
-    # answer never blocks closing), and there was nothing in it to ask about.
-    Info "the page of the main window never said it was ready (no '$ReadyLine' line on the app's stderr): a blank window"
-    Info "$closed, by close_gate's fallback: no page had loaded to answer it"
-    Show-AppDiagnostics $Attempt
-    $script:LaunchOutcome = 'blank'
-    return
-  }
-  if ($ready.Count -gt 0) { Ok "the page loaded: $($ready[0])" }
-  if ($fellBack.Count -gt 0) {
-    Fail "$closed by close_gate's fallback: the page had loaded but did not answer its session flush ($($fellBack[0]))"
-    Show-AppDiagnostics $Attempt
-  } elseif ($answered.Count -gt 0) {
-    Ok "$closed; the page answered its session flush: $($answered[0])"
-    if ($closedAfter -ge $CloseFallback) {
-      Info "warning: the window closed ${CloseFallback}s or more after the request although its page answered: a slow runner"
-    }
-  } else {
-    Fail "$closed, and the app's stderr has no close_gate line ('$AnsweredLine' or '$FallbackLine')"
-    Show-AppDiagnostics $Attempt
-  }
+  $verdict = Get-LaunchVerdict @(Get-AppErr $Attempt) $closedAfter $CloseFallback $script:Where
+  Write-Verdict $verdict.Output
+  if ($verdict.Kind -notin 'answered', 'answered-slow') { Show-AppDiagnostics $Attempt }
   Ok ('app exited (code 0) {0:N2}s after the close request' -f $exited)
-  $script:LaunchOutcome = 'done'
+  $script:LaunchOutcome = $verdict.Kind
 }
 
 $status = 0
@@ -283,19 +312,21 @@ try {
   $webview = Get-WebView2Version
   if ($webview) { Info "WebView2 Runtime $webview" } else { Info 'WebView2 Runtime: no EdgeUpdate registry entry found' }
 
-  # Start, wait, screenshot, close, exit: one launch (Invoke-Launch). A launch whose page
-  # never loaded (a blank WebView2, seen on windows-2022, #793) is tried once more.
+  # Start, wait, screenshot, close, exit: one launch (Invoke-Launch). A launch whose page script
+  # never started (a blank WebView2, seen on windows-2022, #793) is tried once more, on a fresh
+  # WebView2 profile so that the retry is a first launch too; a second one fails.
   Invoke-Launch $exe 1
   if ($script:LaunchOutcome -eq 'blank') {
-    Info 'first launch: the page never loaded (blank window), trying once more'
     if ($Screenshot) {
       $shot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Screenshot)
       if (Test-Path -LiteralPath $shot) {
         Move-Item -Force -LiteralPath $shot -Destination ([IO.Path]::ChangeExtension($shot, '.attempt1.png'))
+        Info "retry: the first launch's screenshot is kept as $([IO.Path]::ChangeExtension($shot, '.attempt1.png'))"
       }
     }
+    Reset-WebViewProfile
     Invoke-Launch $exe 2
-    if ($script:LaunchOutcome -eq 'blank') { throw "the page of the main window did not load, twice (blank window; see the screenshots)" }
+    Write-Verdict (Get-RetryVerdict $script:LaunchOutcome $ReadyTimeout $script:Where)
   }
 
   $db = Join-Path $data 'app.db'

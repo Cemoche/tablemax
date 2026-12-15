@@ -42,6 +42,8 @@ IDENTIFIER=io.github.cemoche.tablemax # identifier: names the data directory
 MIN_MACOS=13.3                        # bundle.macOS.minimumSystemVersion, tauri.macos.conf.json
 QUIT_ITEM="Quit TableMax"             # labels.quit in src/lib/macos-menu.json
 CLOSE_FALLBACK=2                      # seconds: CLOSE_FALLBACK in src-tauri/src/close_gate.rs
+READY_TIMEOUT="${TABLEMAX_SMOKE_READY_TIMEOUT:-60}" # seconds after open for the page script's stderr line (#607)
+READY_WARN_AFTER=20                   # later than this: a warning annotation (a slow first start)
 WINDOW_TIMEOUT=30
 EXIT_TIMEOUT=10
 GATEKEEPER_WAIT=20
@@ -489,6 +491,32 @@ launch() {
   IFS='|' read -r count title size <<<"$win"
   ok "$1: window shown $(since "$start")s after open (System Events: $count window(s), the first named '$title', $size)"
   capture_check "$1"
+  wait_page_script "$1" "$start"
+  return 0
+}
+
+# wait_page_script <name> <start>: waits at most READY_TIMEOUT s after open for the page
+# script's stderr line (commands.rs `window_ready`, sent before React mounts) and says how long
+# it took, with a warning annotation past READY_WARN_AFTER s: a slow first start is told apart
+# from a page that never started, before the app is asked to quit. None within the bound: an
+# info line; the quit then goes to close_gate's fallback (its line is checked by the caller).
+wait_page_script() {
+  local line="" t
+  while less_than "$(since "$2")" "$READY_TIMEOUT"; do
+    line="$(grep -m1 'page script of window "main" started' "$WORK/$1.err" 2>/dev/null)"
+    [[ -n "$line" ]] && break
+    alive "$PID" || break
+    sleep 0.25
+  done
+  if [[ -n "$line" ]]; then
+    t="$(since "$2")"
+    ok "$1: page script started ${t}s after open: $line"
+    if ! less_than "$t" "$READY_WARN_AFTER"; then
+      echo "::warning title=Slow page start::macOS: $1: the page script started ${t}s after open, more than ${READY_WARN_AFTER}s"
+    fi
+  else
+    info "$1: page script did not start within ${READY_TIMEOUT}s of open (no 'page script of window \"main\" started' line on its stderr)"
+  fi
 }
 
 # fell_back <name>: close_gate printed its "closed by the fallback" line in that launch's
@@ -539,7 +567,7 @@ first_cycle() {
 second_cycle() {
   local out rc start elapsed
   launch "$1" || return 1
-  sleep "$SECONDS_UP" # the page registers its flush listener
+  sleep "$SECONDS_UP"
   if ! alive "$PID"; then
     fail "second launch: the app ended before the menu Quit"
     show_output "$1"
