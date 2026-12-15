@@ -9562,10 +9562,13 @@ mod tests {
         assert_eq!(err.message, "password required");
     }
 
-    /// Secret store that counts reads.
+    /// Secret store that counts reads. `gets` counts the reads a connect makes (the
+    /// stored secret leaves the keyring); `previous_reads` counts the reads a save makes
+    /// to be able to put the entries back when it fails (#751), which are never sent.
     struct CountingSecrets {
         inner: MemorySecretStore,
         gets: AtomicUsize,
+        previous_reads: AtomicUsize,
     }
 
     impl SecretStore for CountingSecrets {
@@ -9579,6 +9582,10 @@ mod tests {
             self.gets.fetch_add(1, Ordering::SeqCst);
             self.inner.get(k)
         }
+        fn read_previous(&self, k: &SecretKey) -> AppResult<crate::secrets::Stored> {
+            self.previous_reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.read_previous(k)
+        }
         fn delete(&self, k: &SecretKey) -> AppResult<()> {
             self.inner.delete(k)
         }
@@ -9589,6 +9596,7 @@ mod tests {
         let secrets = Arc::new(CountingSecrets {
             inner: MemorySecretStore::new(),
             gets: AtomicUsize::new(0),
+            previous_reads: AtomicUsize::new(0),
         });
         let dir = tempfile::tempdir().unwrap();
         let mgr = manager(&dir, secrets.clone());
@@ -9733,6 +9741,7 @@ mod tests {
         let secrets = Arc::new(CountingSecrets {
             inner: MemorySecretStore::new(),
             gets: AtomicUsize::new(0),
+            previous_reads: AtomicUsize::new(0),
         });
         let dir = tempfile::tempdir().unwrap();
         let mgr = manager(&dir, secrets.clone());
@@ -9845,6 +9854,7 @@ mod tests {
         let secrets = Arc::new(CountingSecrets {
             inner: MemorySecretStore::new(),
             gets: AtomicUsize::new(0),
+            previous_reads: AtomicUsize::new(0),
         });
         let dir = tempfile::tempdir().unwrap();
         let mgr = manager(&dir, secrets.clone());
@@ -9921,6 +9931,7 @@ mod tests {
         Arc::new(CountingSecrets {
             inner: MemorySecretStore::new(),
             gets: AtomicUsize::new(0),
+            previous_reads: AtomicUsize::new(0),
         })
     }
 
@@ -9968,6 +9979,10 @@ mod tests {
             (ErrorKind::Auth, "password required")
         );
         assert_eq!(secrets.gets.load(Ordering::SeqCst), 0, "keyring never read");
+        // The second save read the entries it was about to change, to put them back if it
+        // failed: one per secret kind it writes or removes (password set, the two SSH
+        // secrets removed). The first save, of a new id, read none. Never sent anywhere.
+        assert_eq!(secrets.previous_reads.load(Ordering::SeqCst), 3, "one save-side read per kind");
     }
 
     /// Same for the SSH secret: once the saved connection points at another SSH server,
@@ -9998,6 +10013,9 @@ mod tests {
         mgr.save_connection(moved, None, Some("other-pw".into()))
             .await
             .unwrap();
+        // The save of the moved connection read its previous entries (password removed,
+        // SSH password set, passphrase removed), on the save-side counter only.
+        assert_eq!(secrets.previous_reads.load(Ordering::SeqCst), 3, "one save-side read per kind");
         assert_eq!(
             mgr.resolve_ssh_secret(&opened, &tunnel, None)
                 .await
@@ -10255,6 +10273,7 @@ mod tests {
         let secrets = Arc::new(CountingSecrets {
             inner: MemorySecretStore::new(),
             gets: AtomicUsize::new(0),
+            previous_reads: AtomicUsize::new(0),
         });
         let dir = tempfile::tempdir().unwrap();
         let mgr = manager(&dir, secrets.clone()).with_flags(flags);
