@@ -209,7 +209,7 @@ export function installFakeBackend(scenario: FakeScenario): void {
       columns: columnInfo,
       primaryKey: ["id"],
       indexes: [
-        { name: "wide_table_pkey", columns: ["id"], unique: true, primary: true, definition: null },
+        { name: "wide_table_pkey", columns: ["id"], unique: true, primary: true, definition: null, owner: null },
       ],
       foreignKeys: [],
       rowKey: ["id"],

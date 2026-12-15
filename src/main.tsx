@@ -1,6 +1,7 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import { RootErrorBoundary } from "./features/chrome/RootErrorBoundary";
 // Bundled data font (OFL, license shipped as licenses/JetBrainsMono-OFL.txt, see
 // vite.config.ts): regular and medium, Latin subsets only. Nothing loads from the network.
 import "@fontsource/jetbrains-mono/latin-400.css";
@@ -16,8 +17,12 @@ import { useSettings } from "./stores/settings";
 applyRememberedTheme();
 void useSettings.getState().load();
 
+// RootErrorBoundary: a render error anywhere in the app (portals included) shows a panel with
+// Reload window and Close window instead of an empty frameless window (#581).
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
-    <App />
+    <RootErrorBoundary>
+      <App />
+    </RootErrorBoundary>
   </React.StrictMode>,
 );

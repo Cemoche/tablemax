@@ -5,12 +5,17 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, Instant};
 
-use common::{params_from_url, pg_urls, unique_schema};
+use common::{params_from_url, pg_urls, ssl, unique_schema};
 use tablemax_lib::driver::graph::{GraphColumn, GraphLimits, GraphLink, GraphTable, SchemaGraph};
-use tablemax_lib::driver::postgres::connect_postgres;
+use tablemax_lib::driver::postgres::{ROLLBACK_ATTEMPTS, connect_postgres};
+use tablemax_lib::driver::tls::SslMode;
 use tablemax_lib::driver::{ConnectParams, DriverKind, Session};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tablemax_lib::error::{AppError, ErrorKind};
 use tablemax_lib::value::CellValue;
 
@@ -89,7 +94,13 @@ async fn scalar(s: &Arc<dyn Session>, sql: &str) -> String {
 
 async fn open_named(url: &str, schema: String) -> Db {
     let params = params_from_url(url, DriverKind::Postgres);
-    let s = connect_postgres(&params).await.unwrap();
+    open_on(&params, params.clone(), schema).await
+}
+
+/// [`open_named`] with the session connected through `session` (the watch and the
+/// cleanup connect through `params`).
+async fn open_on(session: &ConnectParams, params: ConnectParams, schema: String) -> Db {
+    let s = connect_postgres(session).await.unwrap();
     let watch = connect_postgres(&params).await.unwrap();
     let cleanup = Cleanup {
         params: params.clone(),
@@ -1524,6 +1535,202 @@ async fn cancel_leaves_no_transaction_behind() {
         eprintln!("cancel_leaves_no_transaction_behind: {cancelled} of 6 reads cancelled");
         assert_eq!(db.settings().await, before);
         assert_eq!(db.graph().await.tables.len(), 40);
+        db.close().await;
+    }
+}
+
+/// A relay to the server that answers the next `refuse` `ROLLBACK`s of the connection
+/// itself, as the server answers a `ROLLBACK` that a cancel request reached (57014, the
+/// transaction still open), and passes everything else on. On a busy server that happens
+/// to two `ROLLBACK`s in a row (#676): a request still on its way when the read's
+/// statement failed lands on the next statement, and the server signals the backend
+/// twice per request. The relay makes it happen every time. Plain text only (TLS off).
+struct RollbackRefuser {
+    port: u16,
+    refuse: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl RollbackRefuser {
+    async fn start(server: &ConnectParams) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let refuse = Arc::new(AtomicUsize::new(0));
+        let upstream = (server.host.clone(), server.port);
+        let left = refuse.clone();
+        let task = tokio::spawn(async move {
+            // The session's connection, then any cancel request: each relayed alike.
+            while let Ok((client, _)) = listener.accept().await {
+                let server = TcpStream::connect(upstream.clone()).await.unwrap();
+                tokio::spawn(Self::relay(client, server, left.clone()));
+            }
+        });
+        Self { port, refuse, task }
+    }
+
+    /// `server` with the relay's address, TLS off.
+    fn params(&self, server: &ConnectParams) -> ConnectParams {
+        ConnectParams {
+            host: "127.0.0.1".into(),
+            port: self.port,
+            ssl: ssl(SslMode::Disable, None),
+            ..server.clone()
+        }
+    }
+
+    /// The next `n` `ROLLBACK`s are refused.
+    fn refuse(&self, n: usize) {
+        self.refuse.store(n, SeqCst);
+    }
+
+    /// Refusals not used yet.
+    fn left(&self) -> usize {
+        self.refuse.load(SeqCst)
+    }
+
+    async fn relay(client: TcpStream, server: TcpStream, refuse: Arc<AtomicUsize>) {
+        let (mut from_client, to_client) = client.into_split();
+        let (mut from_server, mut to_server) = server.into_split();
+        let to_client = Arc::new(tokio::sync::Mutex::new(to_client));
+        let back = to_client.clone();
+        // The server is silent whenever a refusal is written: in this test the read's
+        // single-row responses are flushed whole at Sync, so the client sends its next
+        // statement only after a complete response, and the relay relies on that (the
+        // client library pipelines in general).
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            while let Ok(n) = from_server.read(&mut buf).await {
+                if n == 0 || back.lock().await.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+            let _ = back.lock().await.shutdown().await;
+        });
+        // Startup packet: its length (itself included), then the body; no type byte.
+        let Ok(len) = from_client.read_u32().await else {
+            return;
+        };
+        let mut body = vec![0u8; len as usize - 4];
+        if from_client.read_exact(&mut body).await.is_err() {
+            return;
+        }
+        let _ = to_server.write_u32(len).await;
+        let _ = to_server.write_all(&body).await;
+        // Then messages: a type byte, a length (itself included), the body.
+        while let Ok(kind) = from_client.read_u8().await {
+            let Ok(len) = from_client.read_u32().await else {
+                break;
+            };
+            let mut body = vec![0u8; len as usize - 4];
+            if from_client.read_exact(&mut body).await.is_err() {
+                break;
+            }
+            let refused = kind == b'Q'
+                && body == b"ROLLBACK\0"
+                && refuse
+                    .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                    .is_ok();
+            if refused {
+                let _ = to_client
+                    .lock()
+                    .await
+                    .write_all(&cancelled_reply())
+                    .await;
+                continue;
+            }
+            let mut msg = vec![kind];
+            msg.extend_from_slice(&len.to_be_bytes());
+            msg.extend_from_slice(&body);
+            if to_server.write_all(&msg).await.is_err() {
+                break;
+            }
+        }
+        let _ = to_server.shutdown().await;
+    }
+}
+
+impl Drop for RollbackRefuser {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// What the server sends for a statement a cancel request reached inside a transaction:
+/// `ErrorResponse` 57014, then `ReadyForQuery` in a failed transaction.
+fn cancelled_reply() -> Vec<u8> {
+    let mut fields = Vec::new();
+    for (code, value) in [
+        (b'S', "ERROR"),
+        (b'V', "ERROR"),
+        (b'C', "57014"),
+        (b'M', "canceling statement due to user request"),
+    ] {
+        fields.push(code);
+        fields.extend_from_slice(value.as_bytes());
+        fields.push(0);
+    }
+    fields.push(0);
+    let mut reply = vec![b'E'];
+    reply.extend_from_slice(&(fields.len() as u32 + 4).to_be_bytes());
+    reply.extend_from_slice(&fields);
+    reply.extend_from_slice(&[b'Z', 0, 0, 0, 5, b'E']);
+    reply
+}
+
+/// A `ROLLBACK` refused as cancelled leaves the transaction open on a link that works:
+/// the read sends it again and keeps the session (its backend, its settings), even when
+/// late cancel requests refuse several in a row (#676). Only when every attempt is
+/// refused does the connection go, so that the transaction never outlives the read.
+#[tokio::test]
+async fn cancelled_rollbacks_are_sent_again() {
+    for url in pg_urls() {
+        let params = params_from_url(&url, DriverKind::Postgres);
+        let relay = RollbackRefuser::start(&params).await;
+        let db = open_on(&relay.params(&params), params, unique_schema()).await;
+        run(&db.s, "CREATE TABLE t (id integer PRIMARY KEY)").await;
+        let before = db.settings().await;
+        // One table more than the read may count: it fails inside its transaction.
+        let no_table = GraphLimits {
+            tables: 0,
+            ..GraphLimits::DEFAULT
+        };
+
+        for refused in [1, 2, ROLLBACK_ATTEMPTS - 1] {
+            relay.refuse(refused);
+            let err = db.graph_within(no_table).await.unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
+            assert_eq!(relay.left(), 0, "{refused} refused");
+            assert!(!db.s.is_lost(), "{refused} refused");
+            assert_eq!(db.state().await, "idle", "{refused} refused");
+            assert_eq!(scalar(&db.s, "SELECT pg_backend_pid()").await, db.pid);
+            assert_eq!(db.settings().await, before);
+            assert_eq!(table_names(&db.graph().await), ["t"]);
+        }
+
+        // Every attempt refused: the connection goes, and the server ends the transaction.
+        relay.refuse(ROLLBACK_ATTEMPTS + 1);
+        let err = db.graph_within(no_table).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
+        assert_eq!(relay.left(), 1, "one ROLLBACK per attempt");
+        assert!(db.s.is_lost());
+        let err = db.s.execute("SELECT 1").await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::ConnectionLost, "{}", err.message);
+        // Server side: the dropped session's backend is gone, so no transaction outlives
+        // the call (polled, the backend exits just after the client closes).
+        let mut gone = false;
+        for _ in 0..100 {
+            let rows = scalar(
+                &db.watch,
+                &format!("SELECT count(*) FROM pg_stat_activity WHERE pid = {}", db.pid),
+            )
+            .await;
+            if rows == "0" {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(gone, "backend {} still in pg_stat_activity after 5 s", db.pid);
         db.close().await;
     }
 }

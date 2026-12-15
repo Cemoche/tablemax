@@ -5,6 +5,7 @@ import { formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
 import { type Dialect, MAX_RESULT_ROWS, MAX_RESULT_SETS, type ResultSet, type StatementOutcome } from "../../lib/types";
 import type { QueryRun } from "../../stores/queryRuns";
+import { StatusText } from "../chrome/StatusText";
 import { ResultGrid } from "../grid/ResultGrid";
 import { type RowKey, useWindowedList } from "./useWindowedList";
 
@@ -54,6 +55,8 @@ interface MessageLine {
   alert?: boolean;
   /** A note of the run (running, cancelled, the reconnect hint): secondary text. */
   note?: boolean;
+  /** Running / cancelled: drawn in the polite live region (StatusText), announced once. */
+  status?: boolean;
 }
 
 /** One entry of the Message view: a statement (1-based `stmt`), its SQL as shown, its lines. */
@@ -192,9 +195,12 @@ function MessageView({
           </li>
         ))}
       </ol>
-      {trailing.map((line, n) => (
-        <Line key={n} line={line} />
-      ))}
+      <StatusText text={trailing.find((l) => l.status)?.text} className="text-text-2" />
+      {trailing
+        .filter((l) => !l.status)
+        .map((line, n) => (
+          <Line key={n} line={line} />
+        ))}
     </div>
   );
 }
@@ -300,6 +306,25 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
   const received = failedAt === null ? undefined : run.results.find((r) => r.index === failedAt);
   const receivedSets = received ? setsOf(received.outcome) : [];
   const rowsIn = (all: ResultSet[]) => all.reduce((n, set) => n + set.rows.length, 0);
+  /** What one statement did, as Message words it (#156). */
+  const statementLine = (r: (typeof run.results)[number]) => {
+    const all = setsOf(r.outcome);
+    if (all.length > 1) {
+      const cap = all.some((set) => set.truncated) ? MAX_RESULT_ROWS : null;
+      return strings.query.statementSets(r.index + 1, all.length, rowsIn(all), r.outcome.elapsedMs, cap);
+    }
+    if (r.outcome.result) {
+      const { rows, truncated } = r.outcome.result;
+      return strings.query.statementRows(r.index + 1, rows.length, r.outcome.elapsedMs, truncated);
+    }
+    return r.outcome.rowsAffected === null
+      ? strings.query.done(r.index + 1, r.outcome.elapsedMs)
+      : strings.query.rowsAffected(r.index + 1, r.outcome.rowsAffected, r.outcome.elapsedMs);
+  };
+  // Announced once, when the run has ended well: the last statement's line, never one per statement.
+  const lastDone = ordered.length > 0 ? ordered[ordered.length - 1] : undefined;
+  const finished = !run.running && !run.cancelled && !run.error && lastDone;
+  const doneSummary = finished ? strings.query.runFinished(statementLine(lastDone)) : null;
   // A set of a statement that sent several, or sent before an error, says which one it is.
   const setHeader =
     active && result && (active.of > 1 || active.index === failedAt)
@@ -319,29 +344,10 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
   const messageItems: MessageItem[] = ordered
     .filter((r) => r !== received)
     .map((r) => {
-      const all = setsOf(r.outcome);
       const dropped = r.outcome.setsDropped ?? 0;
       const lines: MessageLine[] = [
         {
-          text:
-            all.length > 1
-              ? strings.query.statementSets(
-                  r.index + 1,
-                  all.length,
-                  rowsIn(all),
-                  r.outcome.elapsedMs,
-                  all.some((set) => set.truncated) ? MAX_RESULT_ROWS : null,
-                )
-              : r.outcome.result
-                ? strings.query.statementRows(
-                    r.index + 1,
-                    r.outcome.result.rows.length,
-                    r.outcome.elapsedMs,
-                    r.outcome.result.truncated,
-                  )
-                : r.outcome.rowsAffected === null
-                  ? strings.query.done(r.index + 1, r.outcome.elapsedMs)
-                  : strings.query.rowsAffected(r.index + 1, r.outcome.rowsAffected, r.outcome.elapsedMs),
+          text: statementLine(r),
         },
       ];
       if (dropped > 0) lines.push({ text: strings.query.setsDropped(r.index + 1, dropped, MAX_RESULT_SETS) });
@@ -365,8 +371,8 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
     });
   }
   const trailing: MessageLine[] = [];
-  if (run.running) trailing.push({ text: strings.query.running, note: true });
-  if (run.cancelled) trailing.push({ text: strings.query.cancelled, note: true });
+  if (run.running) trailing.push({ text: strings.query.running, note: true, status: true });
+  if (run.cancelled) trailing.push({ text: strings.query.cancelled, note: true, status: true });
   if (run.error && run.error.index === null) trailing.push({ text: strings.query.failedNoIndex(run.error.message), alert: true });
   if (run.error?.kind === "connectionLost") trailing.push({ text: strings.query.connectionLostHint, note: true });
 
@@ -382,6 +388,7 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-content">
+      <StatusText text={doneSummary} srOnly />
       <div
         role="tablist"
         aria-label={strings.query.resultsLabel}
@@ -479,7 +486,10 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
                 />
               </div>
             ) : (
-              <p className="p-3 text-sm text-text-2">{run.running ? strings.query.running : strings.query.noData}</p>
+              <StatusText
+                text={run.running ? strings.query.running : strings.query.noData}
+                className="p-3 text-sm text-text-2"
+              />
             )}
           </>
         ) : (

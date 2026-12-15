@@ -71,6 +71,8 @@ beforeEach(() => {
     closeRequest: null,
     connectRequest: null,
     reconnectAsk: null,
+    queryTabAsk: null,
+    queryTabPending: null,
   });
   useQueryRuns.setState({ runs: {} });
   usePendingChanges.setState({
@@ -719,6 +721,149 @@ test("a connected workspace never requests a connect", async () => {
   useWorkspaces.getState().activateTab(id, ws().tabs[0].id);
   useWorkspaces.getState().setActiveWorkspace(id);
   expect(useWorkspaces.getState().connectRequest).toBeNull();
+});
+
+// ---- #371: a SQL tab asked for on a disconnected workspace ----
+
+test("requestQueryTab on a connected workspace opens the tab at once, no offer, no connect", async () => {
+  const id = await open();
+  useWorkspaces.getState().requestQueryTab(id, { sql: "select 2" });
+  expect(ws().tabs[ws().tabs.length - 1]).toMatchObject({ kind: "query", sql: "select 2" });
+  expect(useWorkspaces.getState().queryTabAsk).toBeNull();
+  expect(useWorkspaces.getState().connectRequest).toBeNull();
+});
+
+test("requestQueryTab on a disconnected workspace opens no tab and offers to connect; nothing connects yet", () => {
+  restore();
+  useWorkspaces.getState().requestQueryTab("restored:1", { sql: "select 2" });
+  expect(ws().tabs).toHaveLength(2);
+  expect(useWorkspaces.getState().queryTabAsk).toEqual({ wsId: "restored:1", request: { sql: "select 2" } });
+  expect(useWorkspaces.getState().connectRequest).toBeNull();
+});
+
+test("accepting the offer requests the normal connect; the tab asked for waits for it", () => {
+  restore();
+  useWorkspaces.getState().requestQueryTab("restored:1", { sql: "select 2", savedName: "q", run: true });
+  useWorkspaces.getState().confirmQueryTab();
+  expect(useWorkspaces.getState().queryTabAsk).toBeNull();
+  expect(useWorkspaces.getState().connectRequest).toEqual({ workspaceId: "restored:1" });
+  expect(useWorkspaces.getState().queryTabPending).toEqual({
+    connectionId: "c1",
+    request: { sql: "select 2", savedName: "q", run: true },
+  });
+  expect(ws().tabs).toHaveLength(2);
+});
+
+test("cancelling the offer drops the request: no tab, no connect", () => {
+  restore();
+  useWorkspaces.getState().requestQueryTab("restored:1");
+  useWorkspaces.getState().cancelQueryTab();
+  expect(useWorkspaces.getState().queryTabAsk).toBeNull();
+  expect(useWorkspaces.getState().connectRequest).toBeNull();
+  expect(ws().tabs).toHaveLength(2);
+});
+
+/** Restored, the offer accepted with `request`, then connected (w1). */
+const acceptedThenConnected = async (request: Parameters<ReturnType<typeof useWorkspaces.getState>["requestQueryTab"]>[1]) => {
+  restore();
+  useWorkspaces.setState({ queryTabPending: null });
+  useChrome.setState({ runRequests: {} });
+  useWorkspaces.getState().requestQueryTab("restored:1", request);
+  useWorkspaces.getState().confirmQueryTab();
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue(info());
+  vi.mocked(ipc.schemasList).mockResolvedValue(["audit"]);
+  await useWorkspaces.getState().openWorkspace("c1");
+  expect(ws()).toMatchObject({ id: "w1", status: "connected" });
+};
+const lastTab = () => ws().tabs[ws().tabs.length - 1];
+
+test("a successful connect opens the tab asked for, on screen, and runs it; then the request is gone", async () => {
+  await acceptedThenConnected({ sql: "select 3", run: true });
+  useWorkspaces.getState().settleQueryTab("c1", true);
+  expect(lastTab()).toMatchObject({ kind: "query", sql: "select 3" });
+  expect(ws().activeTabId).toBe(lastTab().id);
+  expect(useChrome.getState().runRequests[lastTab().id]).toBe(1);
+  expect(useWorkspaces.getState().queryTabPending).toBeNull();
+  // Settling again (another connect later) opens nothing more.
+  useWorkspaces.getState().settleQueryTab("c1", true);
+  expect(ws().tabs).toHaveLength(3);
+});
+
+test("a saved query asked for opens linked to its name", async () => {
+  await acceptedThenConnected({ sql: "select 4", savedName: "Saved" });
+  useWorkspaces.getState().settleQueryTab("c1", true);
+  expect(lastTab()).toMatchObject({ kind: "query", title: "Saved", savedName: "Saved", sql: "select 4" });
+  expect(useChrome.getState().runRequests).toEqual({});
+});
+
+test("a failed, cancelled or superseded connect drops the request: nothing opens, even on a later connect", async () => {
+  await acceptedThenConnected({ sql: "select 3", run: true });
+  useWorkspaces.getState().settleQueryTab("c1", false);
+  expect(useWorkspaces.getState().queryTabPending).toBeNull();
+  useWorkspaces.getState().settleQueryTab("c1", true);
+  expect(ws().tabs).toHaveLength(2);
+  expect(useChrome.getState().runRequests).toEqual({});
+});
+
+test("another connection's connect leaves the request alone", async () => {
+  await acceptedThenConnected({ sql: "select 3" });
+  useWorkspaces.getState().settleQueryTab("c2", true);
+  expect(useWorkspaces.getState().queryTabPending).not.toBeNull();
+  expect(ws().tabs).toHaveLength(2);
+});
+
+test("connected while the user went to another workspace: the tab opens with its text but does not run", async () => {
+  await acceptedThenConnected({ sql: "select 3", run: true });
+  useWorkspaces.setState((s) => ({ workspaces: [...s.workspaces, { ...ws(), id: "w2", connectionId: "c2" }], activeWorkspaceId: "w2" }));
+  useWorkspaces.getState().settleQueryTab("c1", true);
+  expect(lastTab()).toMatchObject({ kind: "query", sql: "select 3" });
+  expect(useChrome.getState().runRequests).toEqual({});
+});
+
+test("closing the workspace while it connects drops the request and the offer", async () => {
+  restore();
+  useWorkspaces.getState().requestQueryTab("restored:1", { sql: "select 3", run: true });
+  useWorkspaces.getState().confirmQueryTab();
+  await useWorkspaces.getState().closeWorkspace("restored:1");
+  expect(useWorkspaces.getState().queryTabPending).toBeNull();
+  restore();
+  useWorkspaces.getState().requestQueryTab("restored:1");
+  await useWorkspaces.getState().closeWorkspace("restored:1");
+  expect(useWorkspaces.getState().queryTabAsk).toBeNull();
+});
+
+test("an offer still open when the workspace connects another way follows it: accepting opens the tab", async () => {
+  restore();
+  useWorkspaces.getState().requestQueryTab("restored:1", { sql: "select 5" });
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue(info());
+  vi.mocked(ipc.schemasList).mockResolvedValue(["audit"]);
+  await useWorkspaces.getState().openWorkspace("c1");
+  expect(useWorkspaces.getState().queryTabAsk?.wsId).toBe("w1");
+  useWorkspaces.getState().confirmQueryTab();
+  expect(lastTab()).toMatchObject({ kind: "query", sql: "select 5" });
+  expect(useWorkspaces.getState().connectRequest).toBeNull();
+});
+
+test("a run asked for where no tab can open runs nothing, never the active SQL tab", async () => {
+  const id = await open();
+  useWorkspaces.getState().openQueryTab(id, "select 1");
+  const active = ws().activeTabId!;
+  useChrome.setState({ runRequests: {} });
+  // A ClickHouse workspace without its SQL editor opens no query tab (fail closed).
+  useWorkspaces.setState((s) => ({
+    workspaces: s.workspaces.map((w) => ({ ...w, kind: "clickHouse" as const, capabilities: { ...PG_CAPS, sqlEditor: false } })),
+  }));
+  useWorkspaces.getState().requestQueryTab(id, { sql: "select 2", run: true });
+  expect(ws().activeTabId).toBe(active);
+  expect(useChrome.getState().runRequests).toEqual({});
+});
+
+test("splitting a disconnected workspace opens an empty pane, not a dead SQL tab", () => {
+  restore();
+  useWorkspaces.getState().splitPane("restored:1", "right");
+  expect(ws().split).not.toBeNull();
+  expect(ws().tabs).toHaveLength(2);
+  expect(useWorkspaces.getState().queryTabAsk).toBeNull();
 });
 
 test("restoreWorkspaces skips a connection already open and keeps the active workspace", async () => {

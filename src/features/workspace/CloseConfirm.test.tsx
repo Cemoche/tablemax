@@ -164,7 +164,7 @@ test("sits above Settings and the other modal dialogs, and after the tab questio
   const dialogs = await screen.findAllByRole("dialog");
   expect(dialogs).toHaveLength(2);
   const overlay = (el: HTMLElement) => el.parentElement as HTMLElement;
-  const window_ = dialogs.find((d) => d.getAttribute("aria-label") === w.closeTitle) as HTMLElement;
+  const window_ = dialogs.find((d) => d.getAttribute("aria-labelledby") && d.querySelector("h2")?.textContent === w.closeTitle) as HTMLElement;
   const tab = dialogs.find((d) => d !== window_) as HTMLElement;
   // The level of Settings (z-50), not the confirmation level, and later in the document.
   expect(overlay(window_)).toHaveClass("z-50");

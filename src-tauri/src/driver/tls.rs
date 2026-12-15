@@ -135,6 +135,52 @@ impl TlsState {
             (true, SslMode::Disable | SslMode::Prefer | SslMode::Require) => TlsState::Unverified,
         }
     }
+
+    /// How much the state promises, for [`Self::weakest`]: clear text known as such, then
+    /// unknown, then TLS by how much of the certificate was checked. `NotApplicable` (a
+    /// SQLite file, compared with itself only) sits with `Unknown`.
+    fn strength(self) -> u8 {
+        match self {
+            TlsState::Off => 0,
+            TlsState::Unknown | TlsState::NotApplicable => 1,
+            TlsState::Unverified => 2,
+            TlsState::VerifiedCa => 3,
+            TlsState::Verified => 4,
+        }
+    }
+
+    /// The one of the two that promises least (#641: a workspace shows the weakest state of
+    /// the connections it opened since its open or its last Reconnect).
+    pub fn weakest(self, other: TlsState) -> TlsState {
+        if other.strength() < self.strength() {
+            other
+        } else {
+            self
+        }
+    }
+
+    /// Whether this state promises less than `other`.
+    pub fn is_weaker_than(self, other: TlsState) -> bool {
+        self.strength() < other.strength()
+    }
+}
+
+impl SslMode {
+    /// The mode for a later connection of a session whose recorded state is `recorded`
+    /// (#641). A `Prefer` session that negotiated TLS opens its later connections (browse
+    /// rebuild, query, job and board sessions) under `Require`: same verifier, but no
+    /// clear-text fallback, so a server or network path that stops offering TLS fails the
+    /// connection (`TlsUnavailable`) instead of silently going on unencrypted. Every other
+    /// mode already gives the same state on every connection, or fails.
+    pub fn pinned(self, recorded: TlsState) -> SslMode {
+        match (self, recorded) {
+            (
+                SslMode::Prefer,
+                TlsState::Unverified | TlsState::VerifiedCa | TlsState::Verified,
+            ) => SslMode::Require,
+            (mode, _) => mode,
+        }
+    }
 }
 
 /// Installs ring as the process-wide rustls provider (mysql_async builds its
@@ -565,6 +611,53 @@ pub fn rustls_client_config(ssl: &SslConfig) -> AppResult<Option<Arc<ClientConfi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const STATES: [TlsState; 6] = [
+        TlsState::Verified,
+        TlsState::VerifiedCa,
+        TlsState::Unverified,
+        TlsState::Off,
+        TlsState::NotApplicable,
+        TlsState::Unknown,
+    ];
+
+    /// #641: an encrypted `Prefer` session never opens a later connection in clear text;
+    /// every other mode already gives the same state on every connection, or fails.
+    #[test]
+    fn later_connections_of_an_encrypted_prefer_session_require_tls() {
+        use SslMode::*;
+        assert_eq!(Prefer.pinned(TlsState::Unverified), Require);
+        assert_eq!(Prefer.pinned(TlsState::VerifiedCa), Require);
+        assert_eq!(Prefer.pinned(TlsState::Verified), Require);
+        for state in [TlsState::Off, TlsState::Unknown, TlsState::NotApplicable] {
+            assert_eq!(Prefer.pinned(state), Prefer, "{state:?}");
+        }
+        for mode in [Disable, Require, VerifyCa, VerifyFull] {
+            for state in STATES {
+                assert_eq!(mode.pinned(state), mode, "{mode:?} {state:?}");
+            }
+        }
+    }
+
+    /// #641: the order the workspace's state keeps (the weakest of its connections).
+    #[test]
+    fn weakest_state_is_the_one_that_promises_least() {
+        use TlsState::*;
+        let order = [Off, Unknown, Unverified, VerifiedCa, Verified];
+        for (i, a) in order.iter().enumerate() {
+            for (j, b) in order.iter().enumerate() {
+                let want = if i <= j { *a } else { *b };
+                assert_eq!(a.weakest(*b), want, "{a:?} {b:?}");
+                assert_eq!(b.is_weaker_than(*a), j < i, "{b:?} < {a:?}");
+            }
+        }
+        // A SQLite file only meets itself.
+        assert_eq!(NotApplicable.weakest(NotApplicable), NotApplicable);
+        assert!(!NotApplicable.is_weaker_than(NotApplicable));
+        // Unknown ranks below any TLS and above known clear text.
+        assert!(Unknown.is_weaker_than(Unverified));
+        assert!(Off.is_weaker_than(Unknown));
+    }
 
     #[test]
     fn negotiated_state_follows_the_handshake_not_the_mode() {
