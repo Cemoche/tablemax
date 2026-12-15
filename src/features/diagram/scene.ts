@@ -85,7 +85,11 @@ export function moveNode(scene: Scene, id: string, p: Point): Scene {
   const byId = new Map(scene.byId);
   byId.set(id, moved);
   // The links' index of `scene` stays good for every link but this table's (see `edgeIndexOf`).
-  movedFrom.set(byId, { base: scene, id });
+  // Only the base's `byId` is kept (not its `Scene`: no nodes array, no bounds), and only up to
+  // `MAX_MOVE_CHAIN` moves without a query between them: past that the next query builds a grid.
+  const from = movedFrom.get(scene.byId);
+  const depth = from ? from.depth + 1 : 1;
+  if (depth <= MAX_MOVE_CHAIN) movedFrom.set(byId, { base: scene.byId, model: scene.model, id, depth });
   return { model: scene.model, nodes, byId, bounds: boundsOf(nodes) };
 }
 
@@ -247,7 +251,8 @@ export function edgeReach(scene: Scene, e: DiagramEdge): Rect | null {
 
 /**
  * Links looked at by `visibleEdges` since the program started: the work a frame does, counted
- * so that tests can check it without a clock. Never read by the app.
+ * so that tests can check it without a clock. Never read by the app (a plain number: it would
+ * take 2^53 links to lose precision).
  */
 export const edgeWork = { visited: 0 };
 
@@ -269,6 +274,8 @@ interface EdgeIndex {
   wide: number[];
   /** Links whose ends moved since the grid was built: looked at on every query. */
   loose: number[];
+  /** The model the grid was made for: a scene of another model never uses it. */
+  model: DiagramModel;
   /** One mark per link, to take each candidate once per query. */
   marks: Uint32Array;
   stamp: { n: number };
@@ -280,10 +287,25 @@ const MIN_CELL = 256;
 /** A link over more cells than this is a `wide` one. */
 const WIDE_CELLS = 64;
 
-/** Per `byId` (shared by a scene and its copies with other nodes, as `hitAt` makes): the index. */
+/**
+ * Per `byId` (shared by a scene and its copies with other nodes, as `hitAt` makes: same model,
+ * same positions, only the list `nodes` differs): the index, used only for its own model.
+ */
 const edgeIndexes = new WeakMap<Map<string, SceneNode>, EdgeIndex>();
 /** Per `byId` made by `moveNode`: the scene it was made from and the table it moved. */
-const movedFrom = new WeakMap<Map<string, SceneNode>, { base: Scene; id: string }>();
+const movedFrom = new WeakMap<
+  Map<string, SceneNode>,
+  { base: Map<string, SceneNode>; model: DiagramModel; id: string; depth: number }
+>();
+/** Moves between two queries that keep their chain; more, and the query rebuilds the grid. */
+const MAX_MOVE_CHAIN = 16;
+
+/** Test only: the moves a query on `scene` would still have to walk back through. */
+export function pendingMoveChain(scene: Scene): number {
+  let n = 0;
+  for (let e = movedFrom.get(scene.byId); e; e = movedFrom.get(e.base)) n++;
+  return n;
+}
 /** Per model: the positions in `edges` of the links of each table. */
 const edgesByNode = new WeakMap<DiagramModel, Map<string, number[]>>();
 
@@ -329,7 +351,7 @@ function buildEdgeIndex(scene: Scene): EdgeIndex {
     }
     for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) cells[r * cols + c].push(i);
   }
-  return { x, y, cell, cols, rows, cells, wide, loose: [], marks: new Uint32Array(edges.length), stamp: { n: 0 } };
+  return { x, y, cell, cols, rows, cells, wide, loose: [], model: scene.model, marks: new Uint32Array(edges.length), stamp: { n: 0 } };
 }
 
 function clampCell(i: number, n: number): number {
@@ -342,17 +364,35 @@ function clampCell(i: number, n: number): number {
  * only one that changed). Rebuilt when a quarter of the links are loose.
  */
 function edgeIndexOf(scene: Scene): EdgeIndex {
+  const usableIndex = (i: EdgeIndex | undefined): i is EdgeIndex =>
+    i !== undefined && i.model === scene.model && i.marks.length === scene.model.edges.length;
   const known = edgeIndexes.get(scene.byId);
-  if (known) return known;
-  let index: EdgeIndex;
-  const from = movedFrom.get(scene.byId);
-  const base = from && from.base.model === scene.model ? edgeIndexOf(from.base) : null;
-  if (from && base && base.loose.length < scene.model.edges.length / 4) {
+  if (usableIndex(known)) return known;
+  // Walk back (at most MAX_MOVE_CHAIN steps, no recursion) to the first scene with an index.
+  const walked: { byId: Map<string, SceneNode>; id: string }[] = [];
+  let base: EdgeIndex | undefined;
+  let at = scene.byId;
+  for (let e = movedFrom.get(at); e && e.model === scene.model; e = movedFrom.get(at)) {
+    walked.push({ byId: at, id: e.id });
+    at = e.base;
+    const found = edgeIndexes.get(at);
+    if (usableIndex(found)) {
+      base = found;
+      break;
+    }
+  }
+  const limit = scene.model.edges.length / 4;
+  let index: EdgeIndex | undefined;
+  if (base && base.loose.length < limit) {
     const loose = new Set(base.loose);
-    for (const i of linksOf(scene.model, from.id)) loose.add(i);
-    index = { ...base, loose: [...loose] };
-  } else index = buildEdgeIndex(scene);
+    for (const w of walked) for (const i of linksOf(scene.model, w.id)) loose.add(i);
+    if (loose.size < limit) index = { ...base, loose: [...loose] };
+  }
+  index ??= buildEdgeIndex(scene);
   edgeIndexes.set(scene.byId, index);
+  // Resolved: the chain is no longer needed, nothing keeps the earlier scenes' maps.
+  for (const w of walked) movedFrom.delete(w.byId);
+  movedFrom.delete(scene.byId);
   return index;
 }
 

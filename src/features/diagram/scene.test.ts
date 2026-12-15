@@ -13,6 +13,7 @@ import {
   lodFor,
   MARK,
   moveNode,
+  pendingMoveChain,
   visibleEdges,
   visibleNodes,
 } from "./scene";
@@ -427,4 +428,90 @@ test("indexed_visible_edges_match_the_full_walk_on_random_scenes_views_and_moves
   expect(compared).toBeGreaterThan(4_000);
   expect(crossing).toBeGreaterThan(100);
   expect(ofMoved).toBeGreaterThan(100);
+});
+
+// ---- #535 review: what the grid keeps, and which scenes may use it ----
+
+/** A scene with enough links (more than the grid's threshold) for `visibleEdges` to use the grid. */
+function gridScene(links = 300, salt = 0) {
+  const nodes = Array.from({ length: 40 }, (_, i) => table(`t${i}`, ["id", "a_id"]));
+  const positions: Record<string, Point> = {};
+  nodes.forEach((n, i) => (positions[n.id] = { x: (i % 8) * 700, y: Math.floor(i / 8) * 500 }));
+  const edges = Array.from({ length: links }, (_, i) =>
+    link(`t${(i * 7 + salt) % 40}`, `t${(i * 13 + 3 + salt) % 40}`, { id: `e${salt}-${i}` }),
+  );
+  return sceneOf(nodes, edges, positions);
+}
+
+const WORLD = { x: -1e6, y: -1e6, w: 2e6, h: 2e6 };
+const AROUND = { x: 0, y: 0, w: 1500, h: 900 };
+
+function sameAsReference(scene: ReturnType<typeof gridScene>, view = AROUND) {
+  const want = visibleEdgesLinear(scene, view, "detail");
+  const got = visibleEdges(scene, view, "detail");
+  expect(got.map((g) => g.edge.id)).toEqual(want.map((w) => w.edge.id));
+  expect(got.map((g) => g.geometry)).toEqual(want.map((w) => w.geometry));
+  return got.length;
+}
+
+test("a_long_run_of_moves_with_a_query_after_each_keeps_no_chain_of_earlier_scenes", () => {
+  let scene = gridScene();
+  sameAsReference(scene);
+  for (let i = 0; i < 5_000; i++) {
+    scene = moveNode(scene, `t${i % 40}`, { x: 1 + ((i * 37) % 6000), y: 1 + ((i * 91) % 4000) });
+    // Before the query the scene knows the one it came from, and only that one...
+    expect(pendingMoveChain(scene)).toBe(1);
+    visibleEdges(scene, AROUND, "detail");
+    // ...after it, nothing: the scene stands alone.
+    expect(pendingMoveChain(scene)).toBe(0);
+  }
+  sameAsReference(scene);
+});
+
+test("many_moves_without_a_query_neither_overflow_the_stack_nor_keep_a_long_chain", () => {
+  let scene = gridScene();
+  sameAsReference(scene);
+  for (let i = 0; i < 10_000; i++) {
+    scene = moveNode(scene, `t${i % 40}`, { x: 1 + ((i * 37) % 6000), y: 1 + ((i * 91) % 4000) });
+    expect(pendingMoveChain(scene)).toBeLessThanOrEqual(16);
+  }
+  sameAsReference(scene);
+  expect(sameAsReference(scene, WORLD)).toBeGreaterThan(0);
+  expect(pendingMoveChain(scene)).toBe(0);
+});
+
+test("a_few_moves_between_two_queries_still_give_the_reference_links", () => {
+  let scene = gridScene();
+  sameAsReference(scene);
+  for (let round = 0; round < 40; round++) {
+    for (let k = 0; k < 1 + (round % 6); k++) scene = moveNode(scene, `t${(round * 5 + k) % 40}`, { x: round * 90 + k * 300, y: k * 700 });
+    sameAsReference(scene);
+    sameAsReference(scene, WORLD);
+  }
+});
+
+test("a_scene_with_the_same_byId_and_another_model_gets_its_own_index", () => {
+  const a = gridScene(300, 0);
+  sameAsReference(a);
+  // Same tables and positions (the very same `byId`), a longer list of other links.
+  const other = gridScene(500, 5);
+  const b = { ...a, model: { ...a.model, edges: other.model.edges } };
+  expect(b.byId).toBe(a.byId);
+  expect(sameAsReference(b, WORLD)).toBe(visibleEdgesLinear(b, WORLD, "detail").length);
+  sameAsReference(b);
+  // And the other way: a shorter list than the grid that was built first.
+  const c = { ...a, model: { ...a.model, edges: a.model.edges.slice(0, 260) } };
+  sameAsReference(c, WORLD);
+  sameAsReference(a, WORLD);
+});
+
+test("a_copy_with_other_nodes_as_hitAt_makes_uses_the_same_grid_and_stays_right", () => {
+  const scene = gridScene();
+  sameAsReference(scene, WORLD);
+  // `hitAt` copies the scene with only the visible tables in `nodes`: same model, same `byId`, so
+  // the same positions and reaches (a reach reads `byId`, never `nodes`).
+  const copy = { ...scene, nodes: scene.nodes.slice(0, 5) };
+  expect(copy.byId).toBe(scene.byId);
+  sameAsReference(copy, WORLD);
+  sameAsReference(copy);
 });
