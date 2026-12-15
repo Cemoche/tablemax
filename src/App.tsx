@@ -382,7 +382,6 @@ function App() {
               caFocusRequest={form.caFocus}
               active={!showWorkspace}
               sqlserver={flags.sqlserver}
-              mongodb={flags.mongodb}
               redis={flags.redis}
               clickhouse={flags.clickhouse}
               onDirtyChange={(dirty) => {

@@ -71,3 +71,18 @@ test("removing a connection forgets its tables' column layouts (#575)", async ()
   flushLayouts();
   localStorage.clear();
 });
+
+test("a connection listed or saved again under a deleted id is no longer a deleted one", async () => {
+  const { deletedConnections } = await import("./layoutSync");
+  vi.mocked(ipc.connectionDelete).mockResolvedValue(undefined);
+  await useConnections.getState().remove("7");
+  expect(deletedConnections().has("7")).toBe(true);
+  vi.mocked(ipc.connectionsList).mockResolvedValue([cfg("7", "Back")]);
+  await useConnections.getState().load();
+  expect(deletedConnections().has("7")).toBe(false);
+  await useConnections.getState().remove("7");
+  vi.mocked(ipc.connectionSave).mockResolvedValue(cfg("7", "Back"));
+  await useConnections.getState().save(cfg("7", "Back"), null);
+  expect(deletedConnections().has("7")).toBe(false);
+  flushLayouts();
+});

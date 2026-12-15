@@ -235,6 +235,9 @@ export const strings = {
     modeOff: "Off",
     modeConfirmWrites: "Confirm writes",
     modeConfirmAll: "Confirm all queries",
+    /** The choice on a document connection (MongoDB): shown, disabled, with its reason. */
+    modeConfirmAllNotApplicable: "Confirm all queries (does not apply)",
+    confirmAllNotApplicable: "Does not apply to MongoDB: this connection is read only.",
     defaultOption: (effective: string) => `Default (by tag): ${effective}`,
     bannerMode: (mode: string) => `Safe mode: ${mode}`,
     bannerModeOff: "off",
@@ -518,6 +521,13 @@ export const strings = {
     switchingDatabaseTab: "The workspace is switching database: edits wait until it ends.",
     tabOnOtherDatabase: (database: string | null) =>
       `This tab was opened on ${database === null ? "another database" : `database ${database}`}, not the one the workspace shows now: nothing can be edited or committed here. Close the tab.`,
+    // #768: the saved connection was edited to reach another server since a table tab was opened.
+    tabOnOtherServer:
+      "This tab was opened while the connection reached another server (its settings were edited since): nothing can be edited or committed here. Discard its changes or close the tab.",
+    otherServer: (kept: number) =>
+      kept === 0
+        ? "The connection now reaches another server: its table tabs were closed."
+        : `The connection now reaches another server: its table tabs were closed, except ${kept === 1 ? "1 tab" : `${kept} tabs`} with pending changes, kept but locked. Discard their changes or close them.`,
     schemasFailedAfterSwitch: (database: string, message: string) =>
       `Switched to database ${database}, but its schemas could not be listed: ${message}`,
     // Plan 4 review fixes: a query tab keeps the database of its session.
@@ -1976,6 +1986,8 @@ export const strings = {
     pendingCountMax: "99+",
     safeMode: (mode: string) => `Safe mode: ${mode}`,
     safeModeMenu: "Safe mode",
+    /** The button of a document connection saved with Confirm all queries (it confirms nothing). */
+    safeModeNotApplicable: "Safe mode: confirm all queries does not apply, this connection is read only",
     safeModeLater: "A looser mode applies the next time the connection opens.",
     /** Closes the message of a failed safe mode save. */
     dismissError: "Dismiss",

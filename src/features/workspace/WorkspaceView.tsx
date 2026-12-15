@@ -5,7 +5,6 @@ import { useShortcut } from "../../lib/shortcuts";
 import { strings } from "../../lib/strings";
 import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
-import { useFlags } from "../../stores/flags";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { useSettings } from "../../stores/settings";
 import {
@@ -70,12 +69,10 @@ function useGotoTab(wsId: string, n: number) {
 
 export function TabContent({ workspace, tab }: { workspace: Workspace; tab: Tab }) {
   const queryKind = useQueryTabKind(workspace);
-  const mongodb = useFlags((f) => f.mongodb);
   // A document workspace (MongoDB): a table tab is a collection's tab (plan MongoDB step 1,
-  // Task 7), only behind the experimental flag; without it nothing stands in, never the SQL
-  // grid on a connection without SQL. Keyed by the collection: another one starts afresh.
+  // Task 7), never the SQL grid on a connection without SQL. Keyed by the collection: another
+  // one starts afresh.
   if (tab.kind === "table" && capabilitiesOf(workspace).documents) {
-    if (!mongodb) return null;
     return (
       <DocumentTab
         key={JSON.stringify([tab.object.schema, tab.object.name])}
