@@ -597,7 +597,8 @@ test("openWorkspace connects a disconnected workspace in place, keeping its tabs
     activeTabId: "t1",
     mru: ["t1", "t2"],
   });
-  // The table tabs record the database the workspace connected to (#725).
+  // Restored tabs record no database: they take the one the workspace connected to (#725);
+  // a tab that recorded one keeps it (workspaces.switchTabs.test.ts).
   expect(ws().tabs).toEqual(
     restored().tabs.map((t) => (t.kind === "table" ? { ...t, database: ws().database } : t)),
   );

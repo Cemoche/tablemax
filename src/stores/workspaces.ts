@@ -1287,9 +1287,11 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
               database,
               security: info.security,
               schemas,
-              // Restored or kept while disconnected: they show the database it connected to
-              // (or close just below when that is not the one they were on).
-              tabs: w.tabs.map((t) => (t.kind === "table" ? { ...t, database } : t)),
+              // A tab that recorded its database keeps it, whatever the workspace connects to
+              // now (#725): on another database it is locked, and closes just below. Only a
+              // tab with none (restored from a session saved before the field, no pending
+              // change) takes the one the workspace connected to.
+              tabs: w.tabs.map((t) => (t.kind === "table" && t.database === undefined ? { ...t, database } : t)),
               currentSchema:
                 w.currentSchema !== null && schemas.includes(w.currentSchema)
                   ? w.currentSchema

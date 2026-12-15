@@ -5,12 +5,13 @@
 import { beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../lib/ipc";
 import { strings } from "../lib/strings";
-import type { ApplyOutcome, RowKey, WorkspaceInfo } from "../lib/types";
+import type { ApplyOutcome, ConnectionConfig, RowKey, WorkspaceInfo } from "../lib/types";
 import { patchColumn } from "../features/structure/draft";
 import { tableInfo } from "../test/tableInfo";
 import { useGridViews } from "./gridViews";
 import { usePendingChanges } from "./pendingChanges";
-import { type Workspace, useWorkspaces } from "./workspaces";
+import { useConnections } from "./connections";
+import { type Workspace, sqlCapabilities, tabDatabaseLock, useWorkspaces } from "./workspaces";
 
 vi.mock("../lib/ipc");
 
@@ -220,4 +221,35 @@ test("a table tab that recorded no database names none: the backend decides", as
   expect(edit("t9")).toBe(true);
   await pending().commit("t9", "w1", obj);
   expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, obj, expect.any(Array), false);
+});
+
+test("a reconnect that lands on the configured database does not relabel a tab opened on another: it stays on its database, locked, and commits nothing", async () => {
+  // Configured on "a", switched to "b"; the table is opened on "b" and edited.
+  useWorkspaces.setState({ workspaces: [workspace({ database: "b" })] });
+  const t1 = openTable();
+  expect(ws().tabs.find((t) => t.id === t1)).toMatchObject({ database: "b" });
+  expect(edit(t1)).toBe(true);
+  // The connection drops and a reconnect failed: disconnected, tabs and changes kept.
+  useWorkspaces.setState((s) => ({ workspaces: s.workspaces.map((w) => ({ ...w, status: "disconnected" as const })) }));
+  // Connect again: it opens on "a" and the switch back to "b" fails.
+  useConnections.setState({ items: [{ id: "c1", name: "PG", color: "swatch-1", envTag: "local", kind: "postgres", host: "h", port: 5432, user: "u", database: "a", sqlitePath: null, passwordMode: "keyring", group: null, ssl: { mode: "prefer", caFile: null, certFile: null, keyFile: null }, ssh: null } as ConnectionConfig] });
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue({ ...info("a"), capabilities: { ...sqlCapabilities("postgres"), databaseSwitch: true } });
+  vi.mocked(ipc.workspaceSwitchDatabase).mockRejectedValue({ kind: "connection", message: "transient" });
+  await useWorkspaces.getState().openWorkspace("c1");
+  expect(ws()).toMatchObject({ status: "connected", database: "a" });
+  // The discard question for the stale tab is cancelled: the tab stays, on "b".
+  expect(useWorkspaces.getState().closeRequest).toMatchObject({ wsId: "w1", tabId: t1 });
+  useWorkspaces.getState().cancelClose();
+  const tab = ws().tabs.find((t) => t.id === t1)!;
+  expect(tab).toMatchObject({ kind: "table", database: "b" });
+  expect(tabDatabaseLock(false, ws(), tab)).toBe(strings.workspace.tabOnOtherDatabase("b"));
+  // A commit attempt never reaches the backend and the tab says why.
+  await expect(pending().commit(t1, "w1", obj)).resolves.toBe(false);
+  expect(ipc.changesApply).not.toHaveBeenCalled();
+  expect(pending().tabs[t1]?.refusal).toBe(strings.workspace.tabOnOtherDatabase("b"));
+  // Belt and braces: were the IPC reached, it would name "b", never "a".
+  useWorkspaces.setState((s) => ({ workspaces: s.workspaces.map((w) => ({ ...w, database: "b" })) }));
+  await pending().commit(t1, "w1", obj);
+  expect(ipc.changesApply).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(ipc.changesApply).mock.calls[0][1]).toBe("b");
 });
