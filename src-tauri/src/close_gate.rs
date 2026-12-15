@@ -105,14 +105,6 @@ pub fn since_app_start() -> Duration {
     APP_START.get_or_init(Instant::now).elapsed()
 }
 
-/// Writes one line on stderr, best effort: `eprintln!` panics when stderr is a closed pipe,
-/// a write whose error is dropped does not. A Windows release build has no console: the
-/// line goes where the process's stderr was redirected (the smoke test), else nowhere.
-pub fn notice(line: &str) {
-    use std::io::Write;
-    let _ = writeln!(std::io::stderr(), "{line}");
-}
-
 /// Where a window's close stands. A window without an entry is idle: no close requested,
 /// or the last one was cancelled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,12 +328,12 @@ pub trait CloseTarget: Clone + Send + 'static {
     /// Says on stderr that the fallback, not the page, closed this window, `after` its close
     /// request ([`fallback_notice`], best effort).
     fn fallback_closed(&self, after: Duration) {
-        notice(&fallback_notice(self.label(), after));
+        crate::stderr::notice(&fallback_notice(self.label(), after));
     }
     /// Says on stderr that the page answered this window's close request ([`answer_notice`],
     /// best effort).
     fn answered(&self, after: Duration, asked: bool) {
-        notice(&answer_notice(self.label(), after, asked));
+        crate::stderr::notice(&answer_notice(self.label(), after, asked));
     }
 }
 

@@ -376,12 +376,9 @@ fn build_or_empty<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
 
 fn or_empty<R: Runtime>(app: &AppHandle<R>, built: tauri::Result<Menu<R>>) -> tauri::Result<Menu<R>> {
     built.or_else(|error| {
-        use std::io::Write;
-        // A write whose error is dropped: `eprintln!` panics when stderr is a closed pipe.
-        let _ = writeln!(
-            std::io::stderr(),
+        crate::stderr::notice(&format!(
             "tablemax: could not build the application menu, starting without it: {error}"
-        );
+        ));
         Menu::new(app)
     })
 }
