@@ -74,7 +74,7 @@ use super::{
 use crate::driver::ddl::mysql::{MyColumnDef, MyContext, unquote_mariadb_default};
 use crate::driver::ddl::{
     self, DDL_TX_OPEN, DdlContext, DdlNote, DdlPlan, DialectContext, STRUCTURE_CHANGED,
-    StructureOutcome,
+    StructureOutcome, TableAction,
 };
 use crate::driver::meta::TableInfo;
 use crate::driver::sql::{qualified, quote_ident};
@@ -1623,6 +1623,7 @@ impl MySession {
             info: &ctx.info,
             want,
             target: &target,
+            action: ddl::table_action::action_of_plan(ctx, plan),
         };
         let out = self.apply_locked(inner, &expect, plan, seq).await;
         // A KILL delivered after the statements ran changes nothing: an applied change is
@@ -1672,7 +1673,12 @@ impl MySession {
             ) {
                 return Err(e);
             }
-            if let Some(why) = shape_refusal(sql, expect.info, inner.modes) {
+            // A truncate or a drop of this very table passes only as the exact plan the
+            // generator writes for it (`ddl::table_action`); anything else must be the
+            // `ALTER` the structure generator writes.
+            if expect.action.is_none()
+                && let Some(why) = shape_refusal(sql, expect.info, inner.modes)
+            {
                 return Err(invalid(why));
             }
         }
@@ -1774,6 +1780,8 @@ struct Expect<'a> {
     info: &'a TableInfo,
     want: &'a MyContext,
     target: &'a ObjectRef,
+    /// The plan is this table action's exact plan (`ddl::table_action::action_of_plan`).
+    action: Option<TableAction>,
 }
 
 /// Step 3: the table is still the one of the context (`Invalid` [`STRUCTURE_CHANGED`]
@@ -1812,6 +1820,12 @@ async fn failed(
     match err.kind {
         // The link went during the statement: applied or not, nobody knows.
         ErrorKind::ConnectionLost | ErrorKind::Connection | ErrorKind::Io => Err(err),
+        // A `KILL QUERY` that interrupted a `TRUNCATE`: its rows may be gone or not, and
+        // reading the structure back cannot tell. Unknown, never "nothing changed". (A
+        // `DROP` reads back as a table that cannot be read: unknown below too.)
+        ErrorKind::Cancelled if matches!(expect.action, Some(TableAction::Truncate { .. })) => {
+            Err(AppError::new(ErrorKind::Connection, CANCEL_UNREAD))
+        }
         // A `KILL QUERY` rolls an `ALTER` back; read the table to be sure.
         ErrorKind::Cancelled if done == 0 => match unchanged(conn, reader, expect, state).await {
             Ok(()) => Err(cancelled()),

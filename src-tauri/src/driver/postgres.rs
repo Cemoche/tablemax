@@ -1594,6 +1594,11 @@ fn check_ddl_commit(ctx: &DdlContext, plan: &DdlPlan) -> AppResult<()> {
     if plan.statements.is_empty() {
         return refuse("nothing to change");
     }
+    // A truncate or a drop of this very table: accepted only as the exact plan the
+    // generator writes for it (its own allow-list, `CASCADE` only where it was chosen).
+    if ddl::table_action::action_of_plan(ctx, plan).is_some() {
+        return Ok(());
+    }
     for (i, sql) in plan.statements.iter().enumerate() {
         if let Some(reason) = ddl::postgres::statement_refusal(&ctx.info, pg, sql) {
             return refuse(format!("statement {i}: {reason}"));
@@ -2086,6 +2091,44 @@ mod ddl_tests {
         let plan = ddl::plan(&ctx(), &ops).expect("plan");
         assert!(plan.statements.len() >= 8, "{:?}", plan.statements);
         check_ddl_commit(&ctx(), &plan).expect("accepted");
+    }
+
+    /// A truncate or drop passes only as the exact plan of this table: no other table, no
+    /// `CASCADE` the plan did not carry, nothing appended.
+    #[test]
+    fn table_actions_pass_only_as_their_own_plan() {
+        use crate::driver::ddl::TableAction;
+        use crate::driver::ddl::table_action::plan_table_action;
+        let actions = [
+            TableAction::Truncate {
+                cascade: false,
+                restart_identity: false,
+            },
+            TableAction::Truncate {
+                cascade: true,
+                restart_identity: true,
+            },
+            TableAction::Drop { cascade: false },
+            TableAction::Drop { cascade: true },
+        ];
+        for action in &actions {
+            let plan = plan_table_action(&ctx(), action).expect("plan");
+            check_ddl_commit(&ctx(), &plan).expect("accepted");
+        }
+        let drop = plan_table_action(&ctx(), &TableAction::Drop { cascade: false }).unwrap();
+        let refused = |plan: &DdlPlan| {
+            let e = check_ddl_commit(&ctx(), plan).expect_err("refused");
+            assert_eq!(e.kind, ErrorKind::Invalid, "{plan:?}");
+        };
+        // CASCADE without its note (the preview never showed it), another table, a view.
+        let mut cascade = drop.clone();
+        cascade.statements[0].push_str(" CASCADE");
+        refused(&cascade);
+        refused(&plan_of(&["DROP TABLE \"we\"\"ird\".\"victim\""]));
+        refused(&plan_of(&["TRUNCATE TABLE \"we\"\"ird\".\"t\", \"public\".\"victim\""]));
+        let mut view = ctx();
+        view.info.kind = ObjectKind::View;
+        assert!(check_ddl_commit(&view, &drop).is_err());
     }
 
     /// The table of the context, quoted: `"we""ird"."t"`.

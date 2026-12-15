@@ -897,7 +897,12 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
       {"kind":"valuesConverted","columns":["c"]},
       {"kind":"constraintsAffected","names":["t_f_fkey","t_f_check"]},
       {"kind":"sequenceTypeKept","column":"id","sequence":"t_id_seq","typeName":"integer"},
-      {"kind":"constraintDropped","index":"t_a_key","constraint":"t_a_key","exclusion":false}
+      {"kind":"constraintDropped","index":"t_a_key","constraint":"t_a_key","exclusion":false},
+      {"kind":"cascade"},
+      {"kind":"autoIncrementReset"},
+      {"kind":"deleteTriggersSkipped"},
+      {"kind":"referencedBy","tables":["child"]},
+      {"kind":"viewsBroken","names":["v"]}
     ]
   }`);
   expect(preview.statements).toEqual([`ALTER TABLE "t" DROP COLUMN "f"`]);
@@ -921,7 +926,16 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
     "constraintsAffected",
     "sequenceTypeKept",
     "constraintDropped",
+    "cascade",
+    "autoIncrementReset",
+    "deleteTriggersSkipped",
+    "referencedBy",
+    "viewsBroken",
   ]);
+  const referenced = notes[11];
+  if (referenced.kind === "referencedBy") expect(referenced.tables).toEqual(["child"]);
+  const broken = notes[12];
+  if (broken.kind === "viewsBroken") expect(broken.names).toEqual(["v"]);
   const dropped = notes[6];
   if (dropped.kind === "constraintDropped") {
     expect([dropped.index, dropped.constraint, dropped.exclusion]).toEqual(["t_a_key", "t_a_key", false]);

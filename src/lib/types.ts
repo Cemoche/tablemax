@@ -708,7 +708,19 @@ export type DdlNote =
    * (type affinity), and a value a STRICT type cannot store fails the commit. */
   | { kind: "valuesConverted"; columns: string[] }
   /** The index of a UNIQUE (or EXCLUDE) constraint is dropped with its constraint (PostgreSQL DROP CONSTRAINT). */
-  | { kind: "constraintDropped"; index: string; constraint: string; exclusion: boolean };
+  | { kind: "constraintDropped"; index: string; constraint: string; exclusion: boolean }
+  /** Table actions, PostgreSQL: CASCADE chosen (truncate: also empties the referencing tables,
+   * recursively; drop: also drops dependent views and the foreign keys that reference it). */
+  | { kind: "cascade" }
+  /** Table actions, MySQL / MariaDB: TRUNCATE resets AUTO_INCREMENT to its start value. */
+  | { kind: "autoIncrementReset" }
+  /** Table actions, PostgreSQL and MySQL / MariaDB: TRUNCATE runs no ON DELETE trigger. */
+  | { kind: "deleteTriggersSkipped" }
+  /** Table actions, SQLite: foreign keys of these tables reference it (their ON DELETE actions
+   * apply when foreign keys are enforced; otherwise their rows are left orphaned). */
+  | { kind: "referencedBy"; tables: string[] }
+  /** Table actions, SQLite drop: these views name the table and fail once it is gone. */
+  | { kind: "viewsBroken"; names: string[] };
 
 /** The exact SQL a structure commit runs (never executed by the preview). */
 export interface StructurePreview {

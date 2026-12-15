@@ -196,6 +196,26 @@ pub enum DdlNote {
         sequence: String,
         type_name: String,
     },
+    /// Table actions (`table_action`), PostgreSQL: the user chose `CASCADE`. A truncate
+    /// also empties every table that references this one (and the tables that reference
+    /// those, recursively); a drop also drops the views that use it and the foreign keys of
+    /// other tables that reference it.
+    Cascade,
+    /// Table actions, MySQL / MariaDB: `TRUNCATE TABLE` puts the `AUTO_INCREMENT` counter
+    /// back to its start value (there is no option to keep it).
+    AutoIncrementReset,
+    /// Table actions, PostgreSQL and MySQL / MariaDB: `TRUNCATE` removes the rows without
+    /// running the table's `ON DELETE` triggers (audit or cleanup triggers do not run).
+    DeleteTriggersSkipped,
+    /// Table actions, SQLite: foreign keys of these tables reference this one. When the
+    /// connection enforces foreign keys, the rows deleted (by `DELETE FROM`, or by the
+    /// implicit delete of `DROP TABLE`) apply those keys' `ON DELETE` actions (`CASCADE`
+    /// deletes the referencing rows) or fail the statement; when it does not, the
+    /// referencing rows are left pointing at nothing.
+    ReferencedBy { tables: Vec<String> },
+    /// Table actions, SQLite drop: these views name the table and fail once it is gone
+    /// (SQLite drops the table anyway).
+    ViewsBroken { names: Vec<String> },
 }
 
 /// The SQL of a commit, as the interface shows it before running it, and as it sends it
@@ -931,6 +951,15 @@ mod tests {
                 constraint: "t_a_key".into(),
                 exclusion: false,
             },
+            DdlNote::Cascade,
+            DdlNote::AutoIncrementReset,
+            DdlNote::DeleteTriggersSkipped,
+            DdlNote::ReferencedBy {
+                tables: vec!["child".into()],
+            },
+            DdlNote::ViewsBroken {
+                names: vec!["v".into()],
+            },
         ];
         let plan = DdlPlan {
             statements: vec!["ALTER TABLE \"t\" DROP COLUMN \"f\"".into()],
@@ -951,7 +980,12 @@ mod tests {
                 {"kind": "sequenceTypeKept", "column": "id", "sequence": "t_id_seq",
                     "typeName": "integer"},
                 {"kind": "constraintDropped", "index": "t_a_key", "constraint": "t_a_key",
-                    "exclusion": false}
+                    "exclusion": false},
+                {"kind": "cascade"},
+                {"kind": "autoIncrementReset"},
+                {"kind": "deleteTriggersSkipped"},
+                {"kind": "referencedBy", "tables": ["child"]},
+                {"kind": "viewsBroken", "names": ["v"]}
             ]
         });
         assert_eq!(serde_json::to_value(plan.preview()).unwrap(), preview_wire);

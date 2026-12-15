@@ -376,17 +376,27 @@ export const structureApply = (
   approved: StructurePreview,
 ) => invoke<StructureOutcome>("structure_apply", { workspaceId, object, ops, confirmed, approved });
 
-/** The exact SQL that truncating or dropping the table would run; never executed. */
+/**
+ * The exact SQL that truncating or dropping the table would run, planned on the table read
+ * from the database now (a view is refused); never executed. Rejects with invalid for a
+ * view, a system table or an option the engine does not have.
+ */
 export const tableActionPreview = (workspaceId: string, object: ObjectRef, action: TableAction) =>
   invoke<StructurePreview>("table_action_preview", { workspaceId, object, action });
 
-/** Truncates or drops the table; rejects like `structureApply`. */
+/**
+ * Truncates or drops the table; rejects like `structureApply`. `approved` (the whole
+ * `tableActionPreview()` result the dialog showed) is required, confirmed or not: when the
+ * plan made now differs in any field, nothing runs (invalid, `isStructureChanged`).
+ * connectionLost / connection: outcome unknown, the table may or may not have changed.
+ */
 export const tableActionApply = (
   workspaceId: string,
   object: ObjectRef,
   action: TableAction,
-  confirmed = false,
-) => invoke<StructureOutcome>("table_action_apply", { workspaceId, object, action, confirmed });
+  confirmed: boolean,
+  approved: StructurePreview,
+) => invoke<StructureOutcome>("table_action_apply", { workspaceId, object, action, confirmed, approved });
 
 // ---- end of structure editing
 

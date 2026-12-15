@@ -12,7 +12,7 @@ use tauri_plugin_dialog::DialogExt;
 use crate::boards::{Board, BoardSaveOutcome, BoardSummary};
 use crate::driver::accounts::{AccountDetail, AccountList, AccountRef};
 use crate::driver::catalog::{Catalog, DbRoutine};
-use crate::driver::ddl::{AlterOp, StructureOutcome, StructurePreview};
+use crate::driver::ddl::{AlterOp, StructureOutcome, StructurePreview, TableAction};
 use crate::driver::dml::{ApplyOutcome, RowChange, RowKey};
 use crate::driver::graph::SchemaGraph;
 use crate::driver::meta::TableInfo;
@@ -666,6 +666,41 @@ pub async fn structure_apply(
 ) -> AppResult<StructureOutcome> {
     state
         .structure_apply(&workspace_id, &object, &ops, confirmed, approved.as_ref())
+        .await
+}
+
+/// The exact SQL that truncating or dropping the table would run now, planned by the
+/// backend from the table's name as the database reports it; never executed. `Invalid` for
+/// a view, a system table or an option the engine does not have.
+#[tauri::command]
+pub async fn table_action_preview(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    object: ObjectRef,
+    action: TableAction,
+) -> AppResult<StructurePreview> {
+    state
+        .table_action_preview(&workspace_id, &object, &action)
+        .await
+}
+
+/// Truncates or drops the table on the browse connection. `approved`: the preview the
+/// dialog showed (`table_action_preview`, sent back whole), required: when the preview
+/// planned now differs in any field, `Invalid` (`manager::STRUCTURE_CHANGED`) and nothing
+/// runs. Without `confirmed`, refused with `ConfirmationRequired` on a connection whose safe
+/// mode wants writes confirmed (nothing read or run). `Invalid` while another commit of the
+/// workspace runs or while it reconnects; cancelled by `changes_cancel`.
+#[tauri::command]
+pub async fn table_action_apply(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    object: ObjectRef,
+    action: TableAction,
+    confirmed: bool,
+    approved: Option<StructurePreview>,
+) -> AppResult<StructureOutcome> {
+    state
+        .table_action_apply(&workspace_id, &object, &action, confirmed, approved.as_ref())
         .await
 }
 

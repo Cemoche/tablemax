@@ -4350,13 +4350,57 @@ async fn plan_structure(
     obj: &ObjectRef,
     ops: &[AlterOp],
 ) -> AppResult<(DdlContext, DdlPlan)> {
+    plan_ddl(session, obj, DdlRequest::Alter(ops)).await
+}
+
+/// What a structure commit asks for: changes of the Structure and Index views, or a table
+/// action of the sidebar.
+#[derive(Clone, Copy)]
+enum DdlRequest<'a> {
+    Alter(&'a [AlterOp]),
+    Action(&'a ddl::TableAction),
+}
+
+/// [`plan_structure`] for either request: the context read now, then the one generator of
+/// the request (`ddl::plan` or `ddl::table_action::plan_table_action`).
+async fn plan_ddl(
+    session: &dyn Session,
+    obj: &ObjectRef,
+    request: DdlRequest<'_>,
+) -> AppResult<(DdlContext, DdlPlan)> {
     let ctx = session.ddl_context(obj).await?;
     if ctx.dialect.dialect() != session.dialect() {
         return Err(ddl::not_available());
     }
-    let plan = ddl::plan(&ctx, ops)?;
+    let plan = match request {
+        DdlRequest::Alter(ops) => ddl::plan(&ctx, ops)?,
+        DdlRequest::Action(action) => ddl::table_action::plan_table_action(&ctx, action)?,
+    };
     Ok((ctx, plan))
 }
+
+/// One structure commit for [`SessionManager::run_ddl`].
+struct DdlRun<'a> {
+    request: DdlRequest<'a>,
+    /// How many writes the safe-mode guard counts (one per change, one per table action).
+    writes: usize,
+    confirmed: bool,
+    approved: Option<&'a StructurePreview>,
+    /// The tables whose cached metadata goes after the attempt.
+    forget: Vec<ObjectRef>,
+    /// The message of an outcome left open by a failed connection.
+    unknown: &'static str,
+}
+
+/// `table_action_apply` without the preview the user confirmed in the dialog: a truncate or
+/// a drop always runs the SQL that was shown, whatever the safe mode.
+pub const TABLE_ACTION_APPROVAL_MISSING: &str =
+    "a table action must carry the statements that were approved";
+/// `table_action_apply` interrupted (the connection failed, or a cancel whose effect cannot
+/// be confirmed) while its statement ran: the table is neither known unchanged nor known
+/// truncated or dropped.
+pub const TABLE_ACTION_OUTCOME_UNKNOWN: &str = "the connection failed while the table was \
+     being truncated or dropped: it may or may not have changed, reload it to check";
 
 impl SessionManager {
     /// The exact SQL a structure commit of `ops` would run now: the table is read from the
@@ -4433,16 +4477,107 @@ impl SessionManager {
         confirmed: bool,
         approved: Option<&StructurePreview>,
     ) -> AppResult<StructureOutcome> {
-        if confirmed {
-            if approved.is_none() {
-                return Err(AppError::new(
-                    ErrorKind::Invalid,
-                    STRUCTURE_APPROVAL_MISSING,
-                ));
-            }
-        } else {
+        if confirmed && approved.is_none() {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                STRUCTURE_APPROVAL_MISSING,
+            ));
+        }
+        let renamed = ops.iter().filter_map(|op| match op {
+            AlterOp::RenameTable { name } => Some(ObjectRef {
+                schema: obj.schema.clone(),
+                name: name.clone(),
+            }),
+            _ => None,
+        });
+        let forget = std::iter::once(obj.clone()).chain(renamed).collect();
+        let run = DdlRun {
+            request: DdlRequest::Alter(ops),
+            writes: ops.len(),
+            confirmed,
+            approved,
+            forget,
+            unknown: STRUCTURE_OUTCOME_UNKNOWN,
+        };
+        self.run_ddl(workspace_id, obj, run).await
+    }
+
+    /// The exact SQL that truncating or dropping the table would run now (spec §4 "Vider et
+    /// supprimer"; `ddl::table_action`): the table is read from the database through the
+    /// browse connection (`Session::ddl_context`: its kind too, so a view is refused
+    /// whatever the page calls it) and planned by `plan_table_action`. Nothing is executed.
+    /// `Invalid` for a view, a system table, an option the engine does not have, or where
+    /// the connection does not edit structure.
+    pub async fn table_action_preview(
+        &self,
+        workspace_id: &str,
+        obj: &ObjectRef,
+        action: &ddl::TableAction,
+    ) -> AppResult<StructurePreview> {
+        let (_, plan) = self
+            .on_browse(workspace_id, |b| async move {
+                plan_ddl(b.as_ref(), obj, DdlRequest::Action(action)).await
+            })
+            .await?;
+        Ok(plan.preview())
+    }
+
+    /// Truncates or drops the table on the browse connection, with the contract of
+    /// [`Self::structure_apply`] (one action counts as one write for safe mode, refused
+    /// unconfirmed on a protected connection before anything is read; the commit slot;
+    /// `changes_cancel`; the table read again and planned by the function the preview
+    /// uses; caches and catalogs dropped after the attempt), and two differences:
+    ///
+    /// - `approved` is required, confirmed or not: the dialog always shows the SQL, and what
+    ///   runs is that SQL byte for byte, with the notes shown (`Invalid`
+    ///   [`TABLE_ACTION_APPROVAL_MISSING`] before anything is read; [`STRUCTURE_CHANGED`]
+    ///   when the plan made now differs in any field, nothing run).
+    /// - Unknown outcome ([`TABLE_ACTION_OUTCOME_UNKNOWN`]) when the connection fails while
+    ///   the statement runs: never reported as "not changed".
+    pub async fn table_action_apply(
+        &self,
+        workspace_id: &str,
+        obj: &ObjectRef,
+        action: &ddl::TableAction,
+        confirmed: bool,
+        approved: Option<&StructurePreview>,
+    ) -> AppResult<StructureOutcome> {
+        if approved.is_none() {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                TABLE_ACTION_APPROVAL_MISSING,
+            ));
+        }
+        let run = DdlRun {
+            request: DdlRequest::Action(action),
+            writes: 1,
+            confirmed,
+            approved,
+            forget: vec![obj.clone()],
+            unknown: TABLE_ACTION_OUTCOME_UNKNOWN,
+        };
+        self.run_ddl(workspace_id, obj, run).await
+    }
+
+    /// The commit path shared by [`Self::structure_apply`] and [`Self::table_action_apply`]
+    /// (documented there).
+    async fn run_ddl(
+        &self,
+        workspace_id: &str,
+        obj: &ObjectRef,
+        run: DdlRun<'_>,
+    ) -> AppResult<StructureOutcome> {
+        let DdlRun {
+            request,
+            writes,
+            confirmed,
+            approved,
+            forget,
+            unknown,
+        } = run;
+        if !confirmed {
             let mode = self.workspace_safe_mode(workspace_id).await?;
-            let classes = vec![safety::StatementClass::Write; ops.len()];
+            let classes = vec![safety::StatementClass::Write; writes];
             let pending = safety::needs_confirmation(mode, &classes);
             if !pending.is_empty() {
                 let indices: Vec<String> = pending.iter().map(usize::to_string).collect();
@@ -4464,15 +4599,7 @@ impl SessionManager {
         let _forget = ForgetStructure {
             mgr: self,
             workspace_id,
-            objects: std::iter::once(obj.clone())
-                .chain(ops.iter().filter_map(|op| match op {
-                    AlterOp::RenameTable { name } => Some(ObjectRef {
-                        schema: obj.schema.clone(),
-                        name: name.clone(),
-                    }),
-                    _ => None,
-                }))
-                .collect(),
+            objects: forget,
         };
         let browse = self.browse(workspace_id).await?;
         // Before the read: a `ddl_context` stuck behind a lock would otherwise hold the
@@ -4481,7 +4608,7 @@ impl SessionManager {
         if ctl.cancel_requested.load(SeqCst) {
             return Err(AppError::new(ErrorKind::Cancelled, "commit cancelled"));
         }
-        let (ctx, plan) = match plan_structure(browse.as_ref(), obj, ops).await {
+        let (ctx, plan) = match plan_ddl(browse.as_ref(), obj, request).await {
             Ok(planned) => planned,
             Err(e) => {
                 // Nothing ran: the read failed, or a change no longer applies.
@@ -4510,7 +4637,7 @@ impl SessionManager {
                 // The driver's message is dropped: it may name the server, and it would
                 // read as a failure.
                 self.mark_browse_lost(workspace_id, browse.as_ref());
-                Err(AppError::new(e.kind, STRUCTURE_OUTCOME_UNKNOWN))
+                Err(AppError::new(e.kind, unknown))
             }
             Err(e) => Err(e),
         }
@@ -6133,6 +6260,174 @@ mod tests {
                 assert!(slot_free(&fx));
                 assert!(!cached(&fx, "items") && !catalog_cached(&fx));
             }
+        }
+
+        // ---- Table actions (Task 11): truncate and drop through the same path.
+
+        const DROP: ddl::TableAction = ddl::TableAction::Drop { cascade: false };
+        const TRUNCATE_CASCADE: ddl::TableAction = ddl::TableAction::Truncate {
+            cascade: true,
+            restart_identity: false,
+        };
+
+        async fn action_seen(fx: &Fx, action: &ddl::TableAction) -> StructurePreview {
+            fx.mgr
+                .table_action_preview(WS, &items(), action)
+                .await
+                .unwrap()
+        }
+
+        async fn act(
+            fx: &Fx,
+            action: &ddl::TableAction,
+            confirmed: bool,
+            approved: Option<&StructurePreview>,
+        ) -> AppResult<StructureOutcome> {
+            fx.mgr
+                .table_action_apply(WS, &items(), action, confirmed, approved)
+                .await
+        }
+
+        #[tokio::test]
+        async fn table_action_on_prod_needs_confirmation() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            prod(&fx);
+            seed_caches(&fx, &["items"]);
+            // The statements the dialog showed, without the confirmation: refused before
+            // anything is read, run, taken or forgotten.
+            let shown = StructurePreview {
+                statements: vec!["DROP TABLE \"public\".\"items\"".into()],
+                transactional: true,
+                notes: vec![],
+            };
+            let e = act(&fx, &DROP, false, Some(&shown)).await.unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::ConfirmationRequired, "0")
+            );
+            assert_eq!(s.reads(), 0);
+            assert!(s.applied().is_empty());
+            assert!(slot_free(&fx));
+            assert!(cached(&fx, "items") && catalog_cached(&fx));
+            // Confirmed: the shown statement runs, and the table's caches go.
+            assert_eq!(action_seen(&fx, &DROP).await, shown);
+            let o = act(&fx, &DROP, true, Some(&shown)).await.unwrap();
+            assert!(o.applied, "{o:?}");
+            assert_eq!(s.applied(), vec![shown.statements.clone()]);
+            assert!(!cached(&fx, "items") && !catalog_cached(&fx));
+            assert!(slot_free(&fx));
+        }
+
+        /// The dialog always shows the SQL: a table action without the preview it showed is
+        /// refused whatever the safe mode, and one whose plan is no longer that preview
+        /// (here: a note dropped, so the same SQL said less) runs nothing.
+        #[tokio::test]
+        async fn table_action_runs_exactly_the_approved_preview() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            for confirmed in [false, true] {
+                let e = act(&fx, &DROP, confirmed, None).await.unwrap_err();
+                assert_eq!(
+                    (e.kind, e.message.as_str()),
+                    (ErrorKind::Invalid, TABLE_ACTION_APPROVAL_MISSING)
+                );
+            }
+            assert_eq!(s.reads(), 0);
+            let seen = action_seen(&fx, &TRUNCATE_CASCADE).await;
+            assert_eq!(
+                seen.statements,
+                ["TRUNCATE TABLE \"public\".\"items\" CASCADE"]
+            );
+            assert!(seen.notes.contains(&DdlNote::Cascade));
+            // The same SQL approved without its CASCADE note, or another action's SQL.
+            let mut silent = seen.clone();
+            silent.notes.retain(|n| *n != DdlNote::Cascade);
+            let drop_seen = action_seen(&fx, &DROP).await;
+            for approved in [&silent, &drop_seen] {
+                let e = act(&fx, &TRUNCATE_CASCADE, true, Some(approved))
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    (e.kind, e.message.as_str()),
+                    (ErrorKind::Invalid, STRUCTURE_CHANGED)
+                );
+            }
+            assert!(s.applied().is_empty());
+            let o = act(&fx, &TRUNCATE_CASCADE, false, Some(&seen)).await.unwrap();
+            assert!(o.applied);
+            assert_eq!(s.applied(), vec![seen.statements]);
+        }
+
+        /// The kind is the one the database reports at apply time, not the page's word.
+        #[tokio::test]
+        async fn table_action_on_a_view_is_refused_and_nothing_runs() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            let seen = action_seen(&fx, &DROP).await;
+            // Meanwhile the table became a view of the same name.
+            s.change(|ctx| ctx.info.kind = ObjectKind::View);
+            for e in [
+                fx.mgr
+                    .table_action_preview(WS, &items(), &DROP)
+                    .await
+                    .unwrap_err(),
+                act(&fx, &DROP, true, Some(&seen)).await.unwrap_err(),
+            ] {
+                assert_eq!(e.kind, ErrorKind::Invalid);
+                assert!(e.message.contains("is a view"), "{}", e.message);
+            }
+            assert!(s.applied().is_empty());
+        }
+
+        #[tokio::test]
+        async fn table_action_outcome_unknown_when_the_connection_fails() {
+            for (apply, kind) in [
+                (Apply::Lost, ErrorKind::ConnectionLost),
+                (Apply::Interrupted, ErrorKind::Connection),
+            ] {
+                let fx = fixture();
+                let s = ddl_workspace(&fx);
+                let seen = action_seen(&fx, &DROP).await;
+                s.set(apply);
+                let e = act(&fx, &DROP, false, Some(&seen)).await.unwrap_err();
+                assert_eq!(
+                    (e.kind, e.message.as_str()),
+                    (kind, TABLE_ACTION_OUTCOME_UNKNOWN)
+                );
+                assert!(!e.message.contains("db.internal"), "{}", e.message);
+                assert!(fx.mgr.state().workspaces[WS].browse_lost);
+                assert_eq!(s.applied().len(), 1, "never retried");
+                // A refusal of the server is an outcome: known unchanged.
+                let fx = fixture();
+                let s = ddl_workspace(&fx);
+                s.set(Apply::Refused);
+                let o = act(&fx, &DROP, false, Some(&seen)).await.unwrap();
+                assert!(!o.applied && o.failed_index == Some(0) && o.error.is_some());
+            }
+        }
+
+        #[tokio::test]
+        async fn table_action_shares_the_commit_slot_and_its_cancel() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            let seen = action_seen(&fx, &DROP).await;
+            s.set(Apply::UntilCancelled);
+            let mgr = fx.mgr.clone();
+            let approved = seen.clone();
+            let task = tokio::spawn(async move {
+                mgr.table_action_apply(WS, &items(), &DROP, false, Some(&approved))
+                    .await
+            });
+            until(|| s.waiting.load(SeqCst)).await;
+            let e = commit(&fx, &two_ops(), false, None).await.unwrap_err();
+            assert_eq!(e.message, COMMIT_ALREADY_RUNNING);
+            let e = act(&fx, &DROP, false, Some(&seen)).await.unwrap_err();
+            assert_eq!(e.message, COMMIT_ALREADY_RUNNING);
+            fx.mgr.changes_cancel(WS).await.unwrap();
+            assert_eq!(task.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+            assert!(slot_free(&fx));
+            assert_eq!(s.applied().len(), 1);
         }
 
         #[tokio::test]
@@ -10955,6 +11250,12 @@ mod tests {
         }];
         let row = RowKey(vec![("id".into(), CellValue::Int(1))]);
         let ops = [AlterOp::DropColumn { name: "v".into() }];
+        let drop = crate::driver::ddl::TableAction::Drop { cascade: false };
+        let approved = crate::driver::ddl::StructurePreview {
+            statements: vec!["DROP TABLE \"db0\".\"k\"".into()],
+            transactional: true,
+            notes: Vec::new(),
+        };
         let page = PageRequest {
             object: key.clone(),
             limit: 10,
@@ -10995,6 +11296,8 @@ mod tests {
                 ("changes_apply", m.changes_apply(ws, &key, &changes, true).await.unwrap_err()),
                 ("structure_preview", m.structure_preview(ws, &key, &ops).await.unwrap_err()),
                 ("structure_apply", m.structure_apply(ws, &key, &ops, true, None).await.unwrap_err()),
+                ("table_action_preview", m.table_action_preview(ws, &key, &drop).await.unwrap_err()),
+                ("table_action_apply", m.table_action_apply(ws, &key, &drop, true, Some(&approved)).await.unwrap_err()),
                 ("cell_value", m.cell_value(ws, &key, &row, "v").await.unwrap_err()),
                 ("routines_list", m.routines_list(ws, None).await.unwrap_err()),
                 ("sql_session_open", m.open_sql_session_on(ws, None).await.unwrap_err()),
