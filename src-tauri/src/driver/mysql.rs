@@ -119,7 +119,8 @@ use super::cancel::StatementCancel;
 use super::catalog::{Catalog, CatalogColumn, DbRoutine, RoutineKind, group_rows};
 use super::dml::{self, ApplyOutcome};
 use super::meta::{
-    ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, index_order, object_not_found,
+    ColumnInfo, FkNeed, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, index_order,
+    mark_fk_owners, object_not_found,
 };
 use super::query::{SqlParam, Statement, is_binary};
 use super::sql::{qualified, quote_ident};
@@ -2851,6 +2852,10 @@ struct MyIndex {
     info: IndexInfo,
     /// A key part is an expression: never a row key (its text could match a column).
     expression: bool,
+    /// The leading key parts that are whole columns (up to the first prefix or expression
+    /// part), the only ones a foreign key can use; none for a FULLTEXT or SPATIAL index
+    /// (issue #668, [`fk_can_use`]).
+    fk_columns: Vec<String>,
 }
 
 // ---- Reads of one database or one of its tables in `information_schema` ----
@@ -2928,6 +2933,73 @@ const FOREIGN_KEYS_SQL: &str = "SELECT CAST(k.CONSTRAINT_NAME AS CHAR), \
      WHERE k.TABLE_SCHEMA = ? AND k.TABLE_NAME = ? \
      AND k.REFERENCED_TABLE_NAME IS NOT NULL \
      ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION";
+
+/// The foreign keys that need an index on one table (issue #668), one row per key column:
+/// side (0: a key of the table, on its referencing columns; 1: a key of any table of any
+/// database, this one included, that references it, on the referenced columns), the
+/// constraint, its table's database and name, the column of THIS table, and the position in
+/// the key. InnoDB needs, on both sides, an index whose first columns are the key's, in key
+/// order, without a prefix length; it creates the referencing one if missing and refuses
+/// `DROP INDEX` of the last index that can serve (MySQL 1553 `ER_DROP_INDEX_FK`). Each arm
+/// gets its own constants (MariaDB fills `information_schema` from them); the referenced
+/// arm cannot name a database on MariaDB, which then opens every table of the server: the
+/// read runs under a time limit ([`FK_NEEDS_LIMIT`]) and, past it, nothing is marked (the
+/// server still refuses, and the refusal is reported). Bounded in rows; rows past the bound
+/// only mean fewer marks.
+/// `{strict}`: [`fk_needs_sql`].
+const FK_NEEDS_SQL: &str = "SELECT side, cname, tschema, tname, col, {strict} FROM (\
+     SELECT 0 AS side, CAST(k.CONSTRAINT_NAME AS CHAR) AS cname, \
+       CAST(k.TABLE_SCHEMA AS CHAR) AS tschema, CAST(k.TABLE_NAME AS CHAR) AS tname, \
+       CAST(k.COLUMN_NAME AS CHAR) AS col, CAST(k.ORDINAL_POSITION AS SIGNED) AS pos \
+     FROM information_schema.KEY_COLUMN_USAGE k \
+     WHERE k.TABLE_SCHEMA = ? AND k.TABLE_NAME = ? AND k.REFERENCED_TABLE_NAME IS NOT NULL \
+     UNION ALL \
+     SELECT 1, CAST(k.CONSTRAINT_NAME AS CHAR), CAST(k.TABLE_SCHEMA AS CHAR), \
+       CAST(k.TABLE_NAME AS CHAR), CAST(k.REFERENCED_COLUMN_NAME AS CHAR), \
+       CAST(k.ORDINAL_POSITION AS SIGNED) \
+     FROM information_schema.KEY_COLUMN_USAGE k \
+     WHERE k.REFERENCED_TABLE_SCHEMA = ? AND k.REFERENCED_TABLE_NAME = ?) u \
+     ORDER BY side, tschema, tname, cname, pos LIMIT 10000";
+
+/// [`FK_NEEDS_SQL`] for this server, without its time limit. Its last column says whether a
+/// referenced key must be a whole UNIQUE key (MySQL 8.4 and later with
+/// `restrict_fk_on_non_standard_key`, on by default: InnoDB then refuses to drop a UNIQUE
+/// index on the key's columns even beside a longer UNIQUE or non-unique index that starts
+/// with them); 0 elsewhere (MariaDB, MySQL before 8.4: any index whose first columns are the
+/// key's can serve).
+fn fk_needs_sql(mariadb: bool, version: (u32, u32, u32)) -> String {
+    let strict = if !mariadb && version >= (8, 4, 0) {
+        "CAST(@@SESSION.restrict_fk_on_non_standard_key AS SIGNED)"
+    } else {
+        "0"
+    };
+    FK_NEEDS_SQL.replace("{strict}", strict)
+}
+
+/// The time limit of [`FK_NEEDS_SQL`].
+const FK_NEEDS_LIMIT: Duration = Duration::from_secs(2);
+
+/// Index `i`, whose foreign-key-usable leading columns are `usable`, can serve `need`: its
+/// first columns are the key's, in key order (names compared without case, as MySQL does);
+/// when `strict` and the key references the table, it is also UNIQUE and on the key's
+/// columns only (any order). Erring on "can": InnoDB's own test also compares types; an
+/// index counted here that InnoDB would not use only leaves the refusal to the server.
+fn fk_can_use(i: &IndexInfo, usable: &[String], need: &FkNeed, strict: bool) -> bool {
+    let cols = &need.columns;
+    if strict && need.referenced {
+        return i.unique
+            && usable.len() == i.columns.len()
+            && usable.len() == cols.len()
+            && cols
+                .iter()
+                .all(|c| usable.iter().any(|u| u.eq_ignore_ascii_case(c)));
+    }
+    usable.len() >= cols.len()
+        && usable
+            .iter()
+            .zip(cols)
+            .all(|(u, c)| u.eq_ignore_ascii_case(c))
+}
 
 /// Functions and procedures of a database (`list_routines`).
 const ROUTINES_SQL: &str = "SELECT CAST(ROUTINE_NAME AS CHAR), CAST(ROUTINE_TYPE AS CHAR) \
@@ -3162,7 +3234,22 @@ impl MySession {
             .into_iter()
             .map(|(index, unique, index_type, hidden, parts)| {
                 let primary = index == "PRIMARY";
+                let fk_columns = if ["FULLTEXT", "SPATIAL"]
+                    .iter()
+                    .any(|t| index_type.eq_ignore_ascii_case(t))
+                {
+                    Vec::new()
+                } else {
+                    parts
+                        .iter()
+                        .map_while(|p| match (&p.column, p.sub_part) {
+                            (Some(c), None) => Some(c.clone()),
+                            _ => None,
+                        })
+                        .collect()
+                };
                 MyIndex {
+                    fk_columns,
                     expression: parts.iter().any(|p| p.column.is_none()),
                     info: IndexInfo {
                         definition: my_index_definition(
@@ -3185,6 +3272,55 @@ impl MySession {
             .collect();
         out.sort_by(|a, b| index_order(&a.info, &b.info));
         Ok(out)
+    }
+
+    /// What needs an index of table `db`.`name` ([`FK_NEEDS_SQL`]), and whether a
+    /// referenced key must be a whole UNIQUE key ([`fk_needs_sql`]); nothing when the read
+    /// hits its time limit.
+    async fn fk_needs(&self, db: &str, name: &str) -> AppResult<(Vec<FkNeed>, bool)> {
+        type Row = (i64, String, String, String, Option<String>, i64);
+        let sql = graph_statement(
+            &fk_needs_sql(self.mariadb, version_triple(&self.version)),
+            self.mariadb,
+            FK_NEEDS_LIMIT,
+        );
+        let rows: Vec<Row> = match self.exec_rows(&sql, (db, name, db, name)).await {
+            Ok(rows) => rows,
+            Err(e) if e.code.is_some_and(|c| GRAPH_TIMEOUT_CODES.contains(&c)) => {
+                return Ok((Vec::new(), false));
+            }
+            Err(e) => return Err(e),
+        };
+        let strict = rows.first().is_some_and(|r| r.5 != 0);
+        let mut needs: Vec<(i64, String, String, String, Vec<String>, bool)> = Vec::new();
+        for (side, constraint, schema, table, column, _) in rows {
+            let same = needs.last().is_some_and(|n| {
+                n.0 == side && n.1 == constraint && n.2 == schema && n.3 == table
+            });
+            if !same {
+                needs.push((side, constraint, schema, table, Vec::new(), true));
+            }
+            let need = needs.last_mut().expect("pushed above");
+            match column {
+                Some(c) => need.4.push(c),
+                // A column this account may not see: the key is left out.
+                None => need.5 = false,
+            }
+        }
+        let needs = needs
+            .into_iter()
+            .filter(|n| n.5)
+            .map(|(side, constraint, schema, table, columns, _)| FkNeed {
+                table: (schema != db || table != name).then_some(ObjectRef {
+                    schema: Some(schema),
+                    name: table,
+                }),
+                constraint,
+                columns,
+                referenced: side == 1,
+            })
+            .collect();
+        Ok((needs, strict))
     }
 
     /// The table's foreign keys; `ndb`: the table is of the NDB engine (see `fk_action`).
@@ -4068,7 +4204,22 @@ impl Session for MySession {
             indexes.iter().filter(|i| !i.expression).map(|i| &i.info),
             &columns,
         );
-        let indexes = indexes.into_iter().map(|i| i.info).collect();
+        let indexes: Vec<IndexInfo> = if kind == ObjectKind::Table {
+            let (needs, strict) = self.fk_needs(&db, &obj.name).await?;
+            let usable: Vec<Vec<String>> = indexes.iter().map(|i| i.fk_columns.clone()).collect();
+            let mut infos: Vec<IndexInfo> = indexes.into_iter().map(|i| i.info).collect();
+            // `serves` finds the index by name: names are unique within a table.
+            let names: Vec<String> = infos.iter().map(|i| i.name.clone()).collect();
+            mark_fk_owners(&mut infos, needs, |i, need| {
+                names
+                    .iter()
+                    .position(|n| *n == i.name)
+                    .is_some_and(|at| fk_can_use(i, &usable[at], need, strict))
+            });
+            infos
+        } else {
+            indexes.into_iter().map(|i| i.info).collect()
+        };
         Ok(TableInfo {
             row_key,
             foreign_keys: self
