@@ -124,7 +124,17 @@ impl AppOrigins {
     /// The origins of a window built from `window` in an app configured by `config`, on this
     /// system and in this build (the dev server only when `cfg(dev)`).
     pub fn for_window(config: &tauri::Config, window: &tauri::utils::config::WindowConfig) -> Self {
-        let dev = if cfg!(dev) { config.build.dev_url.as_ref() } else { None };
+        Self::for_window_in(config, window, cfg!(dev))
+    }
+
+    /// [`Self::for_window`] with the build's dev-ness given: `cfg(dev)` is on in `cargo test`
+    /// (no `custom-protocol` feature), so the release rule is only reachable through here.
+    fn for_window_in(
+        config: &tauri::Config,
+        window: &tauri::utils::config::WindowConfig,
+        dev: bool,
+    ) -> Self {
+        let dev = if dev { config.build.dev_url.as_ref() } else { None };
         Self::new(
             cfg!(windows) || cfg!(target_os = "android"),
             window.use_https_scheme,
@@ -140,9 +150,11 @@ impl AppOrigins {
         }
     }
 
-    /// [`Self::decide`] on a URL as text. Stricter than the parser: text with white space or a
-    /// control character anywhere (which the parser would strip or drop) and text that does
-    /// not parse are refused. The engines hand the handler a URL Tauri already parsed.
+    /// [`Self::decide`] on a URL as text, for the tests: stricter than the parser (white space
+    /// or a control character anywhere, which the parser would strip or drop, and text that
+    /// does not parse are refused). Production never goes through it: the handler gets the
+    /// `Url` Tauri already parsed.
+    #[cfg(test)]
     pub fn decide_str(&self, url: &str) -> Decision {
         if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Decision::Refuse;
@@ -274,8 +286,7 @@ mod tests {
         assert_eq!(linux().decide_str("http://localhost:1420/"), Decision::Refuse);
     }
 
-    /// `for_window` takes the dev URL from the config in a dev build only, and the app origin
-    /// of this system with the window's `useHttpsScheme`.
+    /// `for_window` takes the app origin of this system with the window's `useHttpsScheme`.
     #[test]
     fn for_window_reads_the_config() {
         let mut config = tauri::Config::default();
@@ -285,6 +296,28 @@ mod tests {
         assert_eq!(origins.decide(&dev_url()), if cfg!(dev) { Decision::Stay } else { Decision::Refuse });
         let app = if cfg!(windows) { "http://tauri.localhost/" } else { "tauri://localhost/" };
         assert_eq!(origins.decide_str(app), Decision::Stay);
+    }
+
+    /// The release rule, which `cfg(dev)` hides in `cargo test`: with `dev = false` the dev
+    /// server's URL is refused whatever the config says, the app origin stays; with
+    /// `dev = true` the dev server stays too.
+    #[test]
+    fn the_dev_url_stays_only_when_dev_is_on() {
+        let mut config = tauri::Config::default();
+        config.build.dev_url = Some(Url::parse("http://localhost:1420/").unwrap());
+        let window = tauri::utils::config::WindowConfig::default();
+        let app = if cfg!(windows) { "http://tauri.localhost/" } else { "tauri://localhost/" };
+        let release = AppOrigins::for_window_in(&config, &window, false);
+        assert_eq!(release.decide_str("http://localhost:1420/"), Decision::Refuse);
+        assert_eq!(release.decide_str("http://localhost:1420/src/main.tsx"), Decision::Refuse);
+        assert_eq!(release.decide_str(app), Decision::Stay);
+        let dev = AppOrigins::for_window_in(&config, &window, true);
+        assert_eq!(dev.decide_str("http://localhost:1420/"), Decision::Stay);
+        assert_eq!(dev.decide_str(app), Decision::Stay);
+        assert_eq!(dev.decide_str("http://localhost:1421/"), Decision::Refuse);
+        // Without a `devUrl` in the config a dev build has nothing extra either.
+        let none = AppOrigins::for_window_in(&tauri::Config::default(), &window, true);
+        assert_eq!(none.decide_str("http://localhost:1420/"), Decision::Refuse);
     }
 
     /// Hosts, ports and user names that look like the app's origin are refused.
@@ -365,45 +398,195 @@ mod tests {
     }
 
     /// Every window and webview of the app is built in `commands::build_window_watched`, which
-    /// guards it: no other code outside the tests builds one.
+    /// guards it: no other code outside the tests builds one, and nothing else lets Tauri
+    /// build one (a window declared in a config file without `create: false`, a capability
+    /// that lets a page create one).
     #[test]
     fn every_window_is_built_guarded() {
-        fn sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+
+        // The identifiers that build (or name the builder of) a window or a webview.
+        const BUILDERS: [&str; 3] = ["WebviewWindowBuilder", "WindowBuilder", "WebviewBuilder"];
+        const BUILDER_OWNERS: [&str; 3] = ["WebviewWindow", "Window", "Webview"];
+        const BUILD_CALLS: [&str; 3] = ["add_child", "create_webview_window", "create_webview"];
+
+        fn files(dir: &std::path::Path, ext: &str, out: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
-                    sources(&path, out);
-                } else if path.extension().is_some_and(|e| e == "rs") {
+                    files(&path, ext, out);
+                } else if path.extension().is_some_and(|e| e == ext) {
                     out.push(path);
                 }
             }
         }
-        let mut files = Vec::new();
-        sources(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
-        let mut builders = Vec::new();
-        for file in &files {
-            let text = std::fs::read_to_string(file).unwrap();
-            // The file without its `tests` module (whatever its visibility).
-            let code: String = text
-                .split("\n#[cfg(test)]\n")
-                .enumerate()
-                .filter(|(i, part)| *i == 0 || !part.lines().next().unwrap_or("").contains("mod tests"))
-                .map(|(_, part)| part)
-                .collect();
-            let code = code.as_str();
-            for pattern in ["WebviewWindowBuilder::", "WebviewBuilder::", "WindowBuilder::", ".add_child("] {
-                for _ in code.matches(pattern) {
-                    let name = file.file_name().unwrap().to_string_lossy().to_string();
-                    builders.push(format!("{name}: {pattern}"));
+
+        /// The identifiers of `text`, comment lines left out. With `skip_tests`, also the
+        /// items under `#[cfg(test)]` (rustfmt layout: the item ends at the first line that
+        /// is only the closing brace at the attribute's own indent).
+        fn idents(text: &str, skip_tests: bool) -> Vec<String> {
+            let mut kept = String::new();
+            let mut lines = text.lines();
+            while let Some(line) = lines.next() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("//") {
+                    continue;
+                }
+                if skip_tests && trimmed == "#[cfg(test)]" {
+                    let indent = &line[..line.len() - trimmed.len()];
+                    let close = format!("{indent}}}");
+                    // The item: more attributes, then a head ending in `{` (skip to the
+                    // closing brace) or in `;` (one statement, such as `mod tests;`).
+                    for item in lines.by_ref() {
+                        let head = item.trim_end();
+                        if head.trim_start().starts_with("#[") {
+                            continue;
+                        }
+                        if head.ends_with(';') {
+                            break;
+                        }
+                        if head.ends_with('{') {
+                            for body in lines.by_ref() {
+                                if body.trim_end() == close {
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                kept.push_str(line);
+                kept.push('\n');
+            }
+            let mut out = Vec::new();
+            let mut word = String::new();
+            // `::` is kept as a token of its own, so `Window::builder(` reads as three.
+            let mut chars = kept.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c.is_alphanumeric() || c == '_' {
+                    word.push(c);
+                    continue;
+                }
+                if !word.is_empty() {
+                    out.push(std::mem::take(&mut word));
+                }
+                if c == ':' && chars.peek() == Some(&':') {
+                    chars.next();
+                    out.push("::".to_string());
                 }
             }
+            if !word.is_empty() {
+                out.push(word);
+            }
+            out
         }
-        builders.retain(|b| !b.starts_with("navigation.rs"));
-        assert_eq!(builders, ["commands.rs: WebviewWindowBuilder::", "commands.rs: WindowBuilder::"]);
+
+        /// What `text` builds with, as `name x count` lines; also refuses a renaming `use`.
+        fn found(text: &str, skip_tests: bool) -> Vec<String> {
+            let tokens = idents(text, skip_tests);
+            let mut out = Vec::new();
+            for (i, token) in tokens.iter().enumerate() {
+                let token = token.as_str();
+                let next = tokens.get(i + 1).map(String::as_str);
+                if BUILDERS.contains(&token) || BUILD_CALLS.contains(&token) {
+                    out.push(token.to_string());
+                }
+                // `WebviewWindow::builder(`, `tauri::Window::builder(`, `Webview::builder(`.
+                if BUILDER_OWNERS.contains(&token)
+                    && next == Some("::")
+                    && tokens.get(i + 2).map(String::as_str) == Some("builder")
+                {
+                    out.push(format!("{token}::builder"));
+                }
+                if BUILDERS.contains(&token) && next == Some("as") {
+                    out.push(format!("{token} as"));
+                }
+            }
+            out
+        }
+
+        // The scan reads the whole of every source file, test modules apart.
+        let mut sources = Vec::new();
+        files(&root.join("src"), "rs", &mut sources);
+        assert!(sources.len() > 20, "{} source files found", sources.len());
+        sources.sort();
+        let mut seen = Vec::new();
+        for file in &sources {
+            let text = std::fs::read_to_string(file).unwrap();
+            let name = file.strip_prefix(root.join("src")).unwrap().to_string_lossy().replace('\\', "/");
+            for what in found(&text, true) {
+                seen.push(format!("{name}: {what}"));
+            }
+            // An alias renames a builder for every scan above: refused anywhere, tests too.
+            for what in found(&text, false) {
+                assert!(!what.ends_with(" as"), "{name}: `use … {what} …`: no alias of a window builder");
+            }
+        }
+        assert_eq!(
+            seen,
+            [
+                // The one construction.
+                "commands.rs: WebviewWindowBuilder",
+                // `guard` takes and gives back the builder, it builds nothing.
+                "navigation.rs: WebviewWindowBuilder",
+                "navigation.rs: WebviewWindowBuilder",
+            ],
+            "a window is built in `commands::build_window_watched` only"
+        );
         let commands = include_str!("commands.rs");
         let watched = &commands[commands.find("pub fn build_window_watched").unwrap()..];
         let watched = &watched[..watched.find("\n}\n").unwrap()];
+        assert!(watched.contains("WebviewWindowBuilder::from_config(manager, config)"), "{watched}");
         assert!(watched.contains("crate::navigation::guard(builder, origins, watch).build()"), "{watched}");
+
+        // A window declared in a config file is built by Tauri itself, with no handler,
+        // unless it says `create: false`.
+        let mut configs = Vec::new();
+        for entry in std::fs::read_dir(root).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            if name.starts_with("tauri") && name.contains(".conf.") {
+                configs.push(path);
+            }
+        }
+        configs.sort();
+        assert!(
+            configs.iter().any(|p| p.ends_with("tauri.conf.json")),
+            "tauri.conf.json not found in {configs:?}"
+        );
+        for path in &configs {
+            let name = path.file_name().unwrap().to_string_lossy().to_string();
+            assert!(name.ends_with(".json"), "{name}: only JSON config files are checked here");
+            let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            let windows = &config["app"]["windows"];
+            if windows.is_null() {
+                continue;
+            }
+            let windows = windows.as_array().unwrap_or_else(|| panic!("{name}: app.windows is not a list"));
+            for (i, window) in windows.iter().enumerate() {
+                assert_eq!(
+                    window["create"],
+                    serde_json::json!(false),
+                    "{name}: app.windows[{i}] must say \"create\": false (the app builds it, guarded)"
+                );
+            }
+        }
+
+        // No capability lets a page create a window or a webview.
+        let mut capabilities = Vec::new();
+        files(&root.join("capabilities"), "json", &mut capabilities);
+        assert!(!capabilities.is_empty(), "no capability file found");
+        for path in &capabilities {
+            let text = std::fs::read_to_string(path).unwrap().to_lowercase();
+            for banned in ["create-webview", "create_webview", "allow-create"] {
+                assert!(
+                    !text.contains(banned),
+                    "{}: a capability grants a window or webview creation (`{banned}`)",
+                    path.file_name().unwrap().to_string_lossy()
+                );
+            }
+        }
     }
 
     /// Every other scheme is refused, the outside ones included (nothing opens them).

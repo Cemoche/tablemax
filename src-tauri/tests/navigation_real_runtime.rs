@@ -9,10 +9,10 @@
 //! sets `location.href` to an outside URL and to a `mailto:` one, calls `window.open`, clicks a
 //! `target=_blank` link and sets `location.hash`. After each step the page reports a counter
 //! it keeps through IPC: the same page keeps answering. The test thread checks, within
-//! [`BOUND`]: every step answered by the same page in order; one page load started in all;
+//! [`BOUND`]: every step answered by the same page in order; two page loads started in all (the first and the reload at the end);
 //! `window.open` returned no window; the decisions recorded are exactly the expected ones
 //! (the first load, seen as `tauri://localhost` with no `about:blank` before it, and the
-//! fragment stay; the link, `location.href` and `mailto:` are refused). The pop-ups reach no
+//! fragment stay; the link, `location.href` and `mailto:` are refused), then the reload (`location.reload()`) is allowed: one more decision, a Stay for the app origin. The pop-ups reach no
 //! handler: WebKitGTK blocks a script's pop-up without a user gesture before it asks for a
 //! new window, so the new-window handler (always refuse) is not exercised here.
 //!
@@ -43,7 +43,7 @@ mod linux {
     use tablemax_lib::navigation::{Decision, Request, Seen};
     use tablemax_lib::window_guard::GuardedCommands;
     use tauri::webview::PageLoadEvent;
-    use tauri::{State, WebviewUrl};
+    use tauri::{Manager, State, WebviewUrl};
 
     /// The whole run, page load included.
     const BOUND: Duration = Duration::from_secs(30);
@@ -105,7 +105,10 @@ mod linux {
   location.hash = '#/moved';
   await pause();
   await alive('hash', { href: location.href });
-  await report('done', true);
+  // The last step: a reload is allowed. The new page has no script of ours: the app's
+  // `on_page_load` reports `done` when it has loaded.
+  await report('reloading', true);
+  location.reload();
 })();
 "#;
 
@@ -123,13 +126,23 @@ mod linux {
                     PageLoadEvent::Started => {
                         STARTED.fetch_add(1, Ordering::SeqCst);
                     }
-                    PageLoadEvent::Finished => {
-                        if FINISHED.fetch_add(1, Ordering::SeqCst) == 0
-                            && let Err(e) = webview.eval(SCRIPT)
-                        {
-                            fail(&format!("cannot run the page script: {e}"));
+                    PageLoadEvent::Finished => match FINISHED.fetch_add(1, Ordering::SeqCst) {
+                        0 => {
+                            if let Err(e) = webview.eval(SCRIPT) {
+                                fail(&format!("cannot run the page script: {e}"));
+                            }
                         }
-                    }
+                        // The page loaded again after `location.reload()`.
+                        1 => {
+                            let reports = webview.state::<Reports>();
+                            let _ = reports
+                                .0
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .send(("done".into(), "true".into()));
+                        }
+                        _ => {}
+                    },
                 }
                 tablemax_lib::on_page_load(webview, payload);
             })
@@ -210,8 +223,8 @@ mod linux {
             problems.push(format!("window.open returned a window: {open}"));
         }
         let started = STARTED.load(Ordering::SeqCst);
-        if started != 1 {
-            problems.push(format!("{started} page loads started, 1 expected"));
+        if started != 2 {
+            problems.push(format!("{started} page loads started, 2 expected (the first, the reload)"));
         }
         let decisions: Vec<&str> = all
             .iter()
@@ -229,7 +242,10 @@ mod linux {
             "navigation refuse mailto:x@example.invalid",
             "navigation stay tauri://localhost#/moved",
         ];
-        if decisions != expected {
+        // `location.reload()` is allowed: the app's origin stays, and the page loads again.
+        let reload_stays = decisions.len() == expected.len() + 1
+            && decisions[expected.len()].starts_with("navigation stay tauri://localhost");
+        if decisions[..decisions.len().min(expected.len())] != expected || !reload_stays {
             problems.push(format!("decisions: expected {expected:#?}, got {decisions:#?}"));
         }
         println!("navigation_real_runtime: decisions {decisions:#?}");
