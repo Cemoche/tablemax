@@ -647,6 +647,23 @@ async fn open_conn(opts: &Opts, route: Option<&Route>) -> AppResult<Conn> {
     try_conn(opts, route).await?.map_err(|e| map_err(&e, false))
 }
 
+/// Closes `conn` at once, without reading what the server still sends of a result set
+/// (#646). mysql_async has no call for it: `disconnect` reads the pending result to its end
+/// before it sends `COM_QUIT`, and a dropped `Conn` does the same in a background task,
+/// which for a huge result lasts as long as the server keeps sending. `disconnect` marks
+/// the connection disconnected before that read, and a `Conn` so marked is dropped without
+/// it: polled once, then dropped, `disconnect` closes the socket unread (mysql_async 0.37,
+/// pinned by `tests/mysql_close_unread.rs`). The server sees the connection end at its next
+/// write or read: a statement still running stops, its transaction is rolled back.
+///
+/// No `COM_QUIT` is sent and, over TLS, no close_notify: the server counts each such close
+/// (every cancelled MySQL / MariaDB export) as an aborted client (`Aborted_clients`, and an
+/// "Aborted connection" note in its error log at `log_error_verbosity = 3`). Harmless; this
+/// is where it comes from.
+pub fn close_unread(conn: Conn) {
+    let _ = futures_util::FutureExt::now_or_never(conn.disconnect());
+}
+
 /// Opens the session connection and returns it with the options that worked: under
 /// `Prefer`, a server without TLS support gets a second, cleartext attempt.
 async fn open_session_conn(
@@ -4385,8 +4402,10 @@ pub use structure::{
 /// `EXECUTE`), with `query_iter` read row by row instead of collected, without the row cap,
 /// every value whole, each batch sent as soon as it is full. The connection lock is held
 /// for the whole stream. mysql_async reads the socket only as rows are taken, so a reader
-/// that stops makes the server wait. A reader that goes away mid-stream: `KILL QUERY`, then
-/// the rest of the result is read and dropped.
+/// that stops makes the server wait. A reader that goes away mid-stream: the connection is
+/// closed without reading the rest ([`close_unread`]), then `KILL QUERY` is sent in the
+/// background, and the session is lost: the only reader is an export, which closes its
+/// own connection right after.
 ///
 /// Before anything runs: the statement must be a plain read for the safe-mode classifier,
 /// and it is prepared (never executed) for its result columns: none, refused. The same
@@ -4406,7 +4425,7 @@ mod stream {
 
     use super::{
         BINARY_CHARSET, JSON_CHECKS_SQL, MySession, SQL_VAR, STMT_NAME, absorb_reread,
-        cell_from_value, from_rows, json_columns_in, map_err, read_session_modes, refusal,
+        cell_from_value, close_unread, from_rows, json_columns_in, map_err, read_session_modes, refusal,
         type_name,
     };
     use crate::driver::query::{SqlParam, Statement};
@@ -4592,6 +4611,34 @@ mod stream {
                     Err(e) => Err(e),
                 }
             };
+            let res = match res {
+                // The reader went away: the export ended (cancelled, or its file failed)
+                // and closes this connection right after. Reading the rest of the result
+                // first would last as long as the server keeps sending: what it had already
+                // written to the socket buffers after an accepted KILL (seconds), the whole
+                // result after a failed one (#646). Closed unread instead: the session is
+                // lost, and the server ends the connection (its transaction rolled back).
+                // The close stops a statement that writes rows at its next write; the KILL
+                // that follows stops one in a phase that writes nothing (a sort). It opens
+                // a connection of its own (TCP, TLS, login, maybe an SSH channel), so it
+                // runs in the background: neither the close nor the export's end waits
+                // for it. `running` stays set until then (`stream_running`); an "unknown
+                // thread" answer (the connection already gone) is ignored like any other.
+                Ok(None) => {
+                    self.lost.store(true, Ordering::SeqCst);
+                    if let Some(conn) = inner.conn.take() {
+                        close_unread(conn);
+                    }
+                    let canceller = self.canceller.clone();
+                    tokio::spawn(async move {
+                        let _ = canceller.cancel().await;
+                        canceller.running.store(false, Ordering::SeqCst);
+                    });
+                    return Err(stream_cancelled());
+                }
+                Ok(Some(n)) => Ok(n),
+                Err(e) => Err(e),
+            };
             // `running` is false again: settled before the cleanup and the re-read below,
             // which a KILL still in flight would otherwise hit.
             let was_cancelled = self.canceller.delivered(my_seq).await;
@@ -4619,27 +4666,32 @@ mod stream {
         }
 
         /// [`Self::stream_on`] with `running` set: only while it runs can a cancel send
-        /// `KILL QUERY`.
+        /// `KILL QUERY`. When the reader went away (`Ok(None)`) it stays set: the caller
+        /// closes the connection, then sends the KILL and clears it.
         async fn stream_running(
             &self,
             conn: &mut Conn,
             sql: &str,
             json: Option<Vec<bool>>,
             out: &RowSender,
-        ) -> AppResult<u64> {
+        ) -> AppResult<Option<u64>> {
             self.canceller.running.store(true, Ordering::SeqCst);
             let res = self.stream_on(conn, sql, json, out).await;
-            self.canceller.running.store(false, Ordering::SeqCst);
+            if !matches!(res, Ok(None)) {
+                self.canceller.running.store(false, Ordering::SeqCst);
+            }
             res
         }
 
+        /// The statement's rows into `out`: their count, or `None` when the reader went
+        /// away (the rest of the result is unread; the caller closes the connection).
         async fn stream_on(
             &self,
             conn: &mut Conn,
             sql: &str,
             json: Option<Vec<bool>>,
             out: &RowSender,
-        ) -> AppResult<u64> {
+        ) -> AppResult<Option<u64>> {
             let live = |e: MyError| map_err(&e, true);
             let mut qr = conn.query_iter(sql).await.map_err(live)?;
             let cols: Vec<Column> = qr.columns_ref().to_vec();
@@ -4680,19 +4732,11 @@ mod stream {
                 }
             }
             if reader_gone {
-                // Stop the statement on the server, then read what it already sent.
-                let _ = self.canceller.cancel().await;
-                if let Err(e) = qr.drop_result().await {
-                    let err = live(e);
-                    if err.kind == ErrorKind::ConnectionLost {
-                        return Err(err);
-                    }
-                }
-                return Err(stream_cancelled());
+                return Ok(None);
             }
             // Trailing result sets (e.g. the OK packet after CALL).
             qr.drop_result().await.map_err(live)?;
-            buf.finish(out).await
+            buf.finish(out).await.map(Some)
         }
     }
 }

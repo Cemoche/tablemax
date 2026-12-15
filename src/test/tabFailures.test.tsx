@@ -1,9 +1,15 @@
 import { render } from "@testing-library/react";
 import { expect, test, vi } from "vitest";
+import { RootErrorBoundary } from "../features/chrome/RootErrorBoundary";
 import { TabErrorBoundary } from "../features/workspace/TabErrorBoundary";
-import { assertNoUnexpectedTabFailure, expectTabFailure } from "./tabFailures";
+import {
+  assertNoUnexpectedRootFailure,
+  assertNoUnexpectedTabFailure,
+  expectRootFailure,
+  expectTabFailure,
+} from "./tabFailures";
 
-// setup.ts runs assertNoUnexpectedTabFailure() after every test: these tests call it themselves
+// setup.ts runs assertNoUnexpectedTabFailure() and assertNoUnexpectedRootFailure() after every test: these tests call it themselves
 // to see what it would say (it resets, so they end green).
 
 function Throws(): never {
@@ -31,4 +37,24 @@ test("mocked_console_error_passes: a test that replaced console.error handles th
   render(throwingTab());
   spy.mockRestore();
   expect(() => assertNoUnexpectedTabFailure()).not.toThrow();
+});
+
+function ThrowsInWindow(): never {
+  throw new Error("unexpected in the window");
+}
+const throwingWindow = () => (
+  <RootErrorBoundary>
+    <ThrowsInWindow />
+  </RootErrorBoundary>
+);
+
+test("unexpected_root_failure_fails_the_test: the window panel without the test saying so makes it red", () => {
+  render(throwingWindow());
+  expect(() => assertNoUnexpectedRootFailure()).toThrow(/RootErrorBoundary caught it.*unexpected in the window/);
+});
+
+test("expected_root_failure_passes: expectRootFailure() lets a test show the window panel on purpose", () => {
+  expectRootFailure();
+  render(throwingWindow());
+  expect(() => assertNoUnexpectedRootFailure()).not.toThrow();
 });

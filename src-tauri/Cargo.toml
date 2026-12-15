@@ -42,7 +42,10 @@ webpki-roots = "1.0.9"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # `client_ed25519`: MariaDB's ed25519 logins (pure-Rust curve25519-dalek; without it the
 # driver panics when a server asks for that plugin, #520).
-mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12", "client_ed25519"] }
+# Exact version: `driver::mysql::close_unread` relies on crate internals (`disconnect` marks
+# the connection disconnected before it drains). An upgrade is a deliberate step that runs
+# `tests/mysql_close_unread.rs` (#646).
+mysql_async = { version = "=0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12", "client_ed25519"] }
 keyring = "4.2"
 uuid = { version = "1", features = ["v4"] }
 # russh >= 0.66 (ssh-key 0.7.0-rc.13) loads every ECDSA key ssh-keygen writes (#516). Its
