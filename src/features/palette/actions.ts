@@ -11,6 +11,7 @@ import {
 } from "../../stores/workspaces";
 import { useCatalog } from "../../stores/catalog";
 import { useChrome } from "../../stores/chrome";
+import { useDiagramViews } from "../../stores/diagramViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { hasEditorCommand, runEditorCommand } from "../editor/editorCommands";
 import { showSidebarSegment } from "../../stores/sidebar";
@@ -303,6 +304,28 @@ export const ACTIONS: Action[] = [
     run: (c) => {
       const w = c.workspace;
       if (w && w.currentSchema !== null) useWorkspaces.getState().openDiagramTab(w.id, w.currentSchema);
+    },
+  },
+  // Task 11: the diagram of the active table's schema, on that table and its neighbours.
+  {
+    id: "diagram.showTable",
+    title: t.showTableInDiagram,
+    when: (c) => {
+      const tab = tableTab(c);
+      if (!tab || !c.workspace || !capabilitiesOf(c.workspace).diagrams) return false;
+      // Diagrams have tables only: not on a view's tab (when the catalog says what it is; a
+      // table the diagram does not have is said there anyway).
+      const schema = tab.object.schema ?? c.workspace.currentSchema;
+      const known = useCatalog.getState().catalogs[c.workspace.id]?.[schema ?? ""]?.catalog.tables;
+      const kind = known?.find((t) => t.name === tab.object.name)?.kind;
+      return kind === undefined || kind === "table";
+    },
+    run: (c) => {
+      const tab = tableTab(c);
+      const schema = tab?.object.schema ?? c.workspace?.currentSchema ?? null;
+      if (!c.workspace || !tab || schema === null) return;
+      const diagram = useWorkspaces.getState().openDiagramTab(c.workspace.id, schema);
+      useDiagramViews.getState().focusTable(diagram, tab.object.name, true);
     },
   },
 ];

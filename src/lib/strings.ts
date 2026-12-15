@@ -27,10 +27,22 @@ export function questionName(name: string): string {
 /** Longest server message a prompt shows (#597): the server's text is data, of any length. */
 const SERVER_TEXT_MAX = 300;
 
+/** Control characters (C0 and C1, except tab and line feed) that data must not carry into a panel or prompt. */
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g;
+
+/**
+ * Text that is data, as a panel or prompt shows it: direction and control characters removed, then cut
+ * to `max` code points (never inside a surrogate pair), the last one being "…" when it was cut.
+ */
+export function boundedData(text: string, max: number): string {
+  const clean = [...text.slice(0, max * 4).replace(BIDI_CONTROLS, "").replace(CONTROL_CHARS, "")];
+  return clean.length > max ? `${clean.slice(0, max - 1).join("")}…` : clean.join("");
+}
+
 /** A server's message as a prompt shows it: direction controls removed, cut to SERVER_TEXT_MAX. */
 export function serverText(text: string): string {
-  const clean = [...text.slice(0, SERVER_TEXT_MAX * 4).replace(BIDI_CONTROLS, "")];
-  return clean.length > SERVER_TEXT_MAX ? `${clean.slice(0, SERVER_TEXT_MAX - 1).join("")}…` : clean.join("");
+  return boundedData(text, SERVER_TEXT_MAX);
 }
 
 /** The first tables of a close question, then how many more (names are data: no markup). */
@@ -74,6 +86,8 @@ export const strings = {
     searchPlaceholder: "Search for connection…",
     /** Between the parts of a row's subtitle: `tag : host:port : database`. */
     subtitleSeparator: " : ",
+    /** After the first hosts of a replica set in a subtitle or popover: `a:1, b:2 +3`. */
+    moreHosts: (n: number) => `+${n}`,
     edit: "Edit…",
     menuLabel: "Connection actions",
     welcomeLabel: "Welcome",
@@ -361,6 +375,8 @@ export const strings = {
   mongo: {
     uri: "URI",
     uriPlaceholder: "mongodb://host:27017/database",
+    /** Under the URI while a password typed there waits for its "@" (#651): it is shown as dots. */
+    passwordHidden: "The password is hidden: undo, redo, drag and drop and typing \"•\" do nothing here, and after its \"@\" it moves to the Password field.",
     ignored: (names: string[]) => `Not kept (unsupported here): ${names.join(", ")}`,
     otherHosts: "Other hosts",
     otherHostsPlaceholder: "host:27017, host:27017",
@@ -494,6 +510,10 @@ export const strings = {
       `Commit or discard the ${n} pending change${n === 1 ? "" : "s"} first: switching the database closes the table tabs`,
     // #40: a second switch while one runs; the schemas of the new database failed.
     switchDatabaseRunning: "A database switch is already running",
+    // #725: a table tab while its workspace switches database, and one left open on the old one.
+    switchingDatabaseTab: "The workspace is switching database: edits wait until it ends.",
+    tabOnOtherDatabase: (database: string | null) =>
+      `This tab was opened on ${database === null ? "another database" : `database ${database}`}, not the one the workspace shows now: nothing can be edited or committed here. Close the tab.`,
     schemasFailedAfterSwitch: (database: string, message: string) =>
       `Switched to database ${database}, but its schemas could not be listed: ${message}`,
     // Plan 4 review fixes: a query tab keeps the database of its session.
@@ -560,6 +580,8 @@ export const strings = {
     cancel: "Cancel",
     running: "Running…",
     cancelled: "Cancelled",
+    /** Cancel did not stop the statement (it still runs): the backend's reason (#437). */
+    cancelFailed: (message: string) => `Could not cancel: ${message}`,
     // Task 9 (#89): the editor toolbar.
     toolbarLabel: "SQL editor toolbar",
     runCurrent: "Run Current",
@@ -621,6 +643,18 @@ export const strings = {
     /** A statement's SQL in Message, cut after its first characters (#156). */
     sqlCut: (head: string) => `${head}…`,
     connectionLostHint: "Connection lost — run again to reconnect",
+    /** Message (#434): the whole list as plain text, every entry, whatever is drawn. */
+    copyAllMessages: "Copy all messages",
+    /** `running`: the run is still going, the copy holds the entries so far. */
+    messagesCopied: (copied: number, total: number, running = false) =>
+      (copied === total
+        ? `Copied ${total.toLocaleString("en-US")} ${total === 1 ? "message" : "messages"}`
+        : `Copied ${copied.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} messages (1 MiB at most)`) +
+      (running ? " so far" : ""),
+    messagesCopyFailed: "Could not copy to the clipboard",
+    /** The last line of a copy cut at 1 MiB. */
+    messagesCopyCut: (left: number) =>
+      `[${left.toLocaleString("en-US")} ${left === 1 ? "entry" : "entries"} left out: a copy stops at 1 MiB]`,
     empty: (shortcut: string) => `Write a query and press ${shortcut} to run it`,
     autoLimitHint: (rows: number) => `Run adds LIMIT ${rows} to SELECT statements that have none`,
     formatFailed: "Could not format: the SQL could not be parsed",
@@ -683,6 +717,8 @@ export const strings = {
       copyCreate: "Copy script as CREATE",
       copySelectTop: "Copy script as SELECT top 100",
       refresh: "Refresh",
+      // ER diagrams, Task 11
+      showInDiagram: "Show in Diagram",
     },
     treeLabel: "Database objects",
     copyFailed: (message: string) => `Could not copy: ${message}`,
@@ -822,6 +858,8 @@ export const strings = {
     commitOutcomeUnknown:
       "The commit was interrupted: some or all changes may have been saved. Reload and check before committing again.",
     cancelCommitLabel: "Cancel the commit",
+    /** Cancel did not stop the commit (it still runs): the backend's reason (#437). */
+    cancelCommitFailed: (message: string) => `Could not cancel the commit: ${message}`,
     otherTabCommitting: "Another tab of this connection is committing.",
     confirmPreviewFailed: (message: string) => `the statements to confirm could not be prepared: ${message}`,
     previewCountMismatch: (got: number, expected: number) =>
@@ -926,8 +964,34 @@ export const strings = {
     copyFailed: (message: string) => `Could not copy: ${message}`,
     dismiss: "Dismiss",
     dismissText: "×",
-    copyTruncated: (n: number) =>
-      `${n.toLocaleString("en-US")} ${n === 1 ? "value was" : "values were"} truncated in the copy.`,
+    /** #436: a copy loads its truncated values whole first, or is refused (nothing is copied). */
+    copyLoading: (n: number) =>
+      `Loading ${n.toLocaleString("en-US")} truncated ${n === 1 ? "value" : "values"} in full to copy…`,
+    copyLoaded: (n: number) =>
+      `Copied, with ${n.toLocaleString("en-US")} truncated ${n === 1 ? "value" : "values"} loaded in full.`,
+    copyStillTruncated: "the value came back truncated",
+    copyRefused: {
+      binary: (n: number) =>
+        `Nothing was copied: ${n.toLocaleString("en-US")} binary ${n === 1 ? "value is" : "values are"} longer than the 64 bytes the grid holds, and the whole bytes cannot be copied from here.`,
+      notLoadable: (n: number, chars: number) =>
+        `Nothing was copied: ${n.toLocaleString("en-US")} ${n === 1 ? "value is" : "values are"} cut at ${chars.toLocaleString("en-US")} characters here and cannot be loaded in full.`,
+      /** After notLoadable in a SQL tab's results: the table grid can load the whole value. */
+      openTableHint: "To copy them whole, open the table and copy from there.",
+      tooMany: (n: number, max: number) =>
+        `Nothing was copied: ${n.toLocaleString("en-US")} values are cut in the grid, more than the ${max.toLocaleString("en-US")} a copy loads in full. Copy fewer rows.`,
+      tooLarge: (n: number, max: number) =>
+        `Nothing was copied: the ${n.toLocaleString("en-US")} cut ${n === 1 ? "value holds" : "values hold"} more than ${max.toLocaleString("en-US")} characters, too much to load for a copy. Copy fewer rows.`,
+      /** The backend refuses to load a value over its 16 MB limit (MAX_EDIT_BYTES). */
+      valueTooLarge: "Nothing was copied: a cut value is larger than the 16 MB TableMax loads for one value.",
+      failed: (message: string) => `Nothing was copied: a cut value could not be loaded in full (${message}).`,
+    },
+    /** The explicit way out where a value cannot be loaded: copy the previews, said as such. */
+    copyAnyway: (n: number, chars: number) =>
+      `Copy anyway: ${n.toLocaleString("en-US")} ${n === 1 ? "value" : "values"} cut at ${chars.toLocaleString("en-US")} characters`,
+    copiedWithCut: (n: number, chars: number) =>
+      `Copied with ${n.toLocaleString("en-US")} cut ${n === 1 ? "value" : "values"}: only the first ${chars.toLocaleString("en-US")} characters of each.`,
+    copiedInsertWithoutCut: (n: number) =>
+      `Copied: ${n.toLocaleString("en-US")} ${n === 1 ? "row holds a cut value and was" : "rows hold a cut value and were"} left out (a comment marks each).`,
     copySkippedInserts: (n: number) =>
       `${n.toLocaleString("en-US")} new ${n === 1 ? "row was" : "rows were"} not copied (not committed yet).`,
     trail: {
@@ -1295,6 +1359,9 @@ export const strings = {
         notStrictSqlMode:
           "The server's SQL mode is not strict: a type change may cut or change stored values without an error.",
         indexesAffected: (names: string) => `Dropping a column also drops these indexes: ${names}`,
+        /** Task 6: SQLite stores the copied values of retyped columns as their new type converts them. */
+        valuesConverted: (columns: string) =>
+          `The rows are copied into the new type of these columns, and SQLite converts their values to it (for example the text '007' becomes the number 7 in an INTEGER column, and a REAL keeps 15 significant digits in a TEXT column). On a STRICT table, a value that does not convert stops the commit: ${columns}`,
         constraintsAffected: (names: string) =>
           `Dropping a column also drops these foreign keys and CHECK constraints: ${names}`,
         /** A serial column whose type changes keeps its sequence's type (PostgreSQL). */
@@ -1569,6 +1636,14 @@ export const strings = {
     shortcutConflict: (label: string) => `Already used by ${label}`,
     /** A saved custom binding that another action now uses too (a newer default, #90). */
     shortcutCollision: (label: string) => `Also used by ${label}. Change this shortcut or reset it.`,
+    /**
+     * Under a row whose custom combination a text field edits with (#377): it stays with the
+     * field while one has the focus.
+     */
+    textFieldKeyNote: (keys: string) => `Text fields use ${keys} for editing, so this shortcut acts outside them only.`,
+    /** The same for an AltGr combination (Ctrl+Alt off macOS): a character on some layouts only. */
+    textFieldKeyLayoutNote: (keys: string) =>
+      `On keyboard layouts where ${keys} types a character, this shortcut does not act in text fields.`,
     /** Who keeps a grid key (#149), in `shortcutConflict` / `shortcutCollision`. */
     gridKeysOwner: "the data grid",
     /** Who keeps a key of CodeMirror's own (#41), in `shortcutConflict` / `shortcutCollision`. */
@@ -1756,11 +1831,14 @@ export const strings = {
       metricsBoard: "Metrics Board",
       // ER diagrams, Task 8
       openDiagram: "Open ER Diagram",
+      // ER diagrams, Task 11
+      showTableInDiagram: "Show Table in Diagram",
     },
   },
   // Plan 4 Task 8: query history panel (right side of the SQL tab).
   history: {
     label: "Query history",
+    list: "History entries",
     search: "Search history",
     searchPlaceholder: "Search for query…",
     empty: "No history yet",
@@ -1916,6 +1994,25 @@ export const strings = {
     maximize: "Maximize",
     restore: "Restore",
     close: "Close",
+    /**
+     * The window's content failed to render (RootErrorBoundary, #581): the panel shown in its
+     * place. No raw error text by default (it may quote data); details on request.
+     */
+    failed: "This window could not be shown.",
+    failedLost:
+      "Reload window closes this window's connections and stops running queries and exports: changes not yet committed in a table are lost, and open transactions are not committed (a structure change under way may stay partly applied on MySQL and MariaDB). The saved connections and the tabs of your last saved session come back; each connects again when you open it.",
+    failedClose: "Close window ends the same way, then closes the window.",
+    failedReload: "Reload window",
+    /** Second reload: for a crash that comes back with the saved session (#700). */
+    failedReloadWithoutSession: "Reload without session",
+    failedReloadWithoutSessionHint:
+      "Reload without session does the same but opens none of the saved tabs; the saved session stays on disk until you change something.",
+    failedCloseWindow: "Close window",
+    failedShowDetails: "Show details",
+    failedHideDetails: "Hide details",
+    failedUnknown: "Unknown error",
+    /** The console line logged with the error (not shown in the window). */
+    failedLog: "TableMax: the window's content failed to render",
   },
   statusPill: {
     separator: " : ",
@@ -2069,7 +2166,58 @@ export const strings = {
         `${n.toLocaleString("en-US")} ${n === 1 ? "table" : "tables"} moved to the right to avoid overlap. Reset Layout to rearrange.`,
     },
     // Task 11
-    panel: {},
+    panel: {
+      /** The toolbar's group of find and neighbours controls. */
+      findGroup: "Find",
+      find: "Find table",
+      findPlaceholder: "Find table",
+      /** After a search: how many tables it found (said politely). */
+      found: (n: number) => (n === 0 ? "No tables found" : `${n.toLocaleString("en-US")} ${n === 1 ? "table" : "tables"} found`),
+      neighbours: "Neighbours",
+      neighboursHint: "Show only the selected table and the tables it is linked to",
+      /** The depth choice of the neighbours view: how many links away. */
+      depth: "Depth",
+      depthOption: (n: 1 | 2) => (n === 1 ? "1 link away" : "2 links away"),
+      /** Said in the status line while the neighbours view is shown. */
+      neighboursOf: (table: string) => `Neighbours of ${table}`,
+      notSaved: "Positions in this view are not saved",
+      /** The neighbours of a table the diagram does not have (dropped since, a view): every table is shown. */
+      notInDiagram: (table: string) => `${table} is not in this diagram; showing all tables`,
+      allTablesHint: "Show every table of the schema again",
+      /** The button that shows or hides the panel, and the panel itself. */
+      toggle: "Tables Panel",
+      toggleHint: "Show or hide the list of tables",
+      label: "Tables",
+      resize: "Resize the tables panel",
+      list: "Tables",
+      noMatch: "No tables match",
+      /** A table of another schema, or one the schema does not have, in the list. */
+      external: "other schema",
+      missing: "not found",
+      details: (table: string) => `Details of ${table}`,
+      noSelection: "Select a table to see its columns and relationships.",
+      columns: "Columns",
+      colName: "Name",
+      colType: "Type",
+      colKey: "Key",
+      colNullable: "Nullable",
+      yes: "Yes",
+      no: "No",
+      pk: "PK",
+      fk: "FK",
+      moreColumns: (n: number) => `${n.toLocaleString("en-US")} more ${n === 1 ? "column" : "columns"} not shown`,
+      references: "References",
+      referencedBy: "Referenced by",
+      none: "None",
+      /** One relationship's button: the other table, the key's name and its columns. */
+      relation: (table: string, key: string, columns: string) => `${table} · ${key} (${columns})`,
+      openData: "Open Data",
+      openStructure: "Open Structure",
+      showNeighbours: "Show Neighbours",
+      /** After Open Data / Open Structure in their names, for a screen reader: the table. */
+      of: (table: string) => `: ${table}`,
+      notes: "Notes",
+    },
     // Task 12
     keyboard: {},
     // Task 14
@@ -3055,6 +3203,8 @@ export const strings = {
     loading: "Loading…",
     loadFailed: "The query failed",
     reopenHint: "The connection was lost. Find again to reconnect.",
+    /** The bar was edited after the failure: Retry still sends the request that failed. */
+    retryOldQuery: "Retry runs the query that failed, not the text now in the bar. Press Find to run the new one.",
     cancelled: "Query cancelled.",
     cancelFailed: (message: string) => `Could not stop the query: ${message}`,
     noDocuments: "No documents",
@@ -3149,6 +3299,10 @@ export const strings = {
       /** The row under a node cut at its first children: activating it shows the next ones. */
       more: (n: number) => `… ${n.toLocaleString("en-US")} more`,
       noText: "This document cannot be shown.",
+      /** A document whose text the tree refuses to read (malformed or too deep). */
+      unreadable: (why: string) => `Cannot read this document: ${why}.`,
+      notJson: (at: number) => `its text is not valid JSON (at character ${at.toLocaleString("en-US")})`,
+      tooDeep: (max: number) => `it is nested deeper than ${max.toLocaleString("en-US")} levels`,
       /** A closed document's row: its `_id`. */
       idSummary: (id: string) => `_id: ${id}`,
     },
@@ -3168,6 +3322,9 @@ export const strings = {
       copyCanonical: "Copy document (canonical Extended JSON)",
       copyShell: "Copy document (shell syntax)",
       copied: "Copied",
+      /** "Copy field path" says which form it copied. */
+      copiedDotted: "Copied the field path (dot notation)",
+      copiedSegments: "Copied the field path as a JSON array (names as strings, array indexes as numbers): dot notation cannot write it exactly",
       copyFailed: (message: string) => `Could not copy: ${message}`,
       filterFailed: (message: string) => `Could not filter on this value: ${message}`,
       /** Why the filter is off. */

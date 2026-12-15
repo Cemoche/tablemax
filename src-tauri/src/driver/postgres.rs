@@ -66,7 +66,7 @@
 //! for the backend, not for a statement, and must only meet that query.
 
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
@@ -113,6 +113,10 @@ struct PgSession {
     tls: Option<MakeRustlsConnect>,
     /// Where cancel requests go.
     cancel_to: CancelTo,
+    /// Cancel requests sent for this session by any of its cancellers (`close` included),
+    /// each counted before it is sent: a statement refused as cancelled while this did not
+    /// move was not cancelled by this side (#686).
+    cancels: Arc<AtomicU64>,
     lost: Arc<AtomicBool>,
     conn_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     version: String,
@@ -129,6 +133,8 @@ struct PgCanceller {
     token: CancelToken,
     tls: Option<MakeRustlsConnect>,
     to: CancelTo,
+    /// The session's [`PgSession::cancels`].
+    sent: Arc<AtomicU64>,
 }
 
 /// Where a session's cancel requests go (see the module docs).
@@ -223,6 +229,8 @@ struct RoutedCancel {
 #[async_trait]
 impl Canceller for PgCanceller {
     async fn cancel(&self) -> AppResult<()> {
+        // Before the request leaves: a statement it refuses fails after this is seen.
+        self.sent.fetch_add(1, Ordering::SeqCst);
         let request = async {
             match &self.to {
                 // Through an SSH tunnel this is a channel of its own: no local port.
@@ -684,6 +692,7 @@ async fn open_postgres(p: &ConnectParams, structure_editing: bool) -> AppResult<
         cancel,
         tls,
         cancel_to,
+        cancels: Arc::new(AtomicU64::new(0)),
         lost,
         conn_task: Mutex::new(Some(handle)),
         version,
@@ -2495,6 +2504,7 @@ impl SessionBase for PgSession {
             token: self.cancel.clone(),
             tls: self.tls.clone(),
             to: self.cancel_to.clone(),
+            sent: self.cancels.clone(),
         })
     }
 
@@ -3373,7 +3383,38 @@ impl PgSession {
     }
 
     /// `schema`: `None` reads the session's current schema (see [`GRAPH_TX_PROBE`]).
+    ///
+    /// A read refused as cancelled (57014 "due to user request") while this side sent no
+    /// cancel request runs once more (#686). PostgreSQL itself reports a statement timeout
+    /// so when it fires while the statement is parsed: the timeout is armed for the
+    /// message, fires, and is armed again for the statement, which clears its "timed
+    /// out" mark, so the pending interrupt reads as a user's cancel. The probe and the
+    /// message that opens the transaction run under the session's own limit, unknown
+    /// here, so nothing tells that refusal from a cancel; a cancel request of an earlier
+    /// call that lands late (#676) looks the same. A cancel sent for this session since
+    /// the read started (the manager's, `close`) is never run again, and neither is a
+    /// read whose session was lost.
     async fn read_schema_graph(
+        &self,
+        schema: Option<&str>,
+        read: &mut GraphRead,
+    ) -> AppResult<SchemaGraph> {
+        let cancels = self.cancels.load(Ordering::SeqCst);
+        match self.read_schema_graph_once(schema, read).await {
+            Err(e)
+                if e.kind == ErrorKind::Cancelled
+                    && self.cancels.load(Ordering::SeqCst) == cancels
+                    && self.client().is_ok() =>
+            {
+                read.restart();
+                self.read_schema_graph_once(schema, read).await
+            }
+            done => done,
+        }
+    }
+
+    /// One attempt of [`Self::read_schema_graph`].
+    async fn read_schema_graph_once(
         &self,
         schema: Option<&str>,
         read: &mut GraphRead,

@@ -7,6 +7,7 @@
 // Names are never truncated or normalised (display is the scene's job); a table's identity is
 // its exact (schema, name), never a label.
 
+import { nameMatches } from "../../lib/nameMatch";
 import type { GraphColumn, GraphLink, GraphTable, SchemaGraph } from "../../lib/types";
 import { HEADER_H, MAX_ROWS, MAX_W, MIN_W, PAD_X, ROW_H } from "./metrics";
 import type { DiagramEdge, DiagramModel, DiagramNode, DiagramRow, Size } from "./types";
@@ -281,17 +282,17 @@ export function subModel(m: DiagramModel, ids: ReadonlySet<string>): DiagramMode
 }
 
 /**
- * Node ids matching `query` (case-insensitive, trimmed): first the names that start with it, then
- * the names that contain it; each group by name (then id). An empty query matches every node.
+ * Node ids matching `query` by the sidebar filter's rule (`nameMatches`: trimmed, lowercased,
+ * no other folding): first the names that start with it, then the names that contain it; each
+ * group by name (then id). An empty query matches every node.
  */
 export function searchNodes(m: DiagramModel, query: string): string[] {
   const q = String(query ?? "").trim().toLowerCase();
   const starts: DiagramNode[] = [];
   const contains: DiagramNode[] = [];
   for (const n of m.nodes) {
-    const name = n.name.toLowerCase();
-    if (name.startsWith(q)) starts.push(n);
-    else if (name.includes(q)) contains.push(n);
+    if (nameMatches(n.name, q, "startsWith")) starts.push(n);
+    else if (nameMatches(n.name, q, "contains")) contains.push(n);
   }
   const byName = (a: DiagramNode, b: DiagramNode) => compare(a.name, b.name) || compare(a.id, b.id);
   return [...starts.sort(byName), ...contains.sort(byName)].map((n) => n.id);

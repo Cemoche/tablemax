@@ -260,3 +260,73 @@ test("Clear history has a visible focus ring", async () => {
   const clear = await screen.findByRole("button", { name: strings.history.clear });
   expect(clear).toHaveClass("outline-none", "focus-visible:focus-ring");
 });
+
+/** Deletes the entry whose SQL is `sql` with the keyboard only: ContextMenu key, Delete (last item), Enter. */
+const deleteByKeyboard = async (sql: string, remaining: HistoryEntry[]) => {
+  const user = userEvent.setup();
+  (await screen.findByRole("button", { name: new RegExp(sql) })).focus();
+  await user.keyboard("{ContextMenu}");
+  await screen.findByRole("menu", { name: strings.history.menuLabel });
+  vi.mocked(ipc.historyList).mockResolvedValue(remaining);
+  await user.keyboard("{ArrowUp}{Enter}");
+  await act(async () => {});
+};
+const three = [entry({ id: 3, sql: "select 3" }), entry({ id: 2, sql: "select 2" }), entry({ id: 1, sql: "select 1" })];
+const rowOf = (sql: string) => screen.getByRole("button", { name: new RegExp(sql) });
+
+test("focus_after_delete: a middle entry hands the focus to the entry that took its place", async () => {
+  setup(three);
+  await deleteByKeyboard("select 2", [three[0], three[2]]);
+  await waitFor(() => expect(screen.queryByRole("button", { name: /select 2/ })).toBeNull());
+  expect(rowOf("select 1")).toHaveFocus();
+});
+
+test("focus_after_delete: the last entry hands the focus to the new last entry", async () => {
+  setup(three);
+  await deleteByKeyboard("select 1", [three[0], three[1]]);
+  await waitFor(() => expect(screen.queryByRole("button", { name: /select 1/ })).toBeNull());
+  expect(rowOf("select 2")).toHaveFocus();
+});
+
+test("focus_after_delete: the only entry hands the focus to the named list", async () => {
+  setup([three[0]]);
+  await deleteByKeyboard("select 3", []);
+  expect(await screen.findByText(strings.history.empty)).toBeInTheDocument();
+  const list = screen.getByRole("group", { name: strings.history.list });
+  expect(list).toHaveFocus();
+  expect(list.className).toContain("focus-visible:focus-ring-inset");
+  expect(document.activeElement).not.toBe(document.body);
+});
+
+test("focus_after_delete: with a search active the neighbour is the next match", async () => {
+  setup(three);
+  const user = userEvent.setup();
+  await screen.findAllByRole("listitem");
+  await user.type(screen.getByRole("searchbox", { name: strings.history.search }), "select");
+  await waitFor(() => expect(ipc.historyList).toHaveBeenCalledWith("c1", "select", HISTORY_LIMIT));
+  await deleteByKeyboard("select 3", [three[1], three[2]]);
+  await waitFor(() => expect(screen.queryByRole("button", { name: /select 3/ })).toBeNull());
+  expect(rowOf("select 2")).toHaveFocus();
+});
+
+test("focus_after_delete: Clear history hands the focus to the named list (its own button goes off)", async () => {
+  setup(three);
+  const user = userEvent.setup();
+  await screen.findAllByRole("listitem");
+  screen.getByRole("button", { name: strings.history.clear }).focus();
+  await user.keyboard("{Enter}");
+  await screen.findByRole("alertdialog", { name: strings.history.clearTitle });
+  vi.mocked(ipc.historyList).mockResolvedValue([]);
+  await user.click(screen.getByRole("button", { name: strings.history.clearConfirm }));
+  expect(await screen.findByText(strings.history.empty)).toBeInTheDocument();
+  await act(async () => {});
+  expect(screen.getByRole("group", { name: strings.history.list })).toHaveFocus();
+});
+
+test("focus_after_delete: a delete that fails keeps the focus on the entry and shows the error", async () => {
+  setup(three);
+  vi.mocked(ipc.historyDelete).mockRejectedValue({ kind: "io", message: "disk" });
+  await deleteByKeyboard("select 2", three);
+  expect(await screen.findByText(strings.history.deleteFailed)).toBeInTheDocument();
+  expect(rowOf("select 2")).toHaveFocus();
+});

@@ -64,7 +64,7 @@ export function UrlImportDialog({
   const ok = parsed && "ok" in parsed ? parsed.ok : null;
 
   return (
-    <div className="fixed inset-0 z-10 flex items-center justify-center bg-bg/70">
+    <div className="fixed inset-0 z-modal flex items-center justify-center bg-bg/70">
       <form
         ref={ref}
         role="dialog"
