@@ -369,6 +369,12 @@ interface WorkspacesState {
    */
   closeOtherTabs: (wsId: string, keepTabId: string) => void;
   /**
+   * Closes the tabs `tabIds` of a workspace: those without pending changes at once, those
+   * with some after ONE question for the set (`closeRequest` with `tabIds`; a single one
+   * asks about itself). Cancel keeps the dirty ones.
+   */
+  closeTabs: (wsId: string, tabIds: string[]) => void;
+  /**
    * Renames a tab to `title` trimmed; false (and nothing changes) when that is empty, or for
    * a board tab (named after its board, which is renamed in the board list).
    */
@@ -643,6 +649,15 @@ export function capabilitiesOf(w: Pick<Workspace, "capabilities" | "dialect" | "
   if (w.capabilities) return w.capabilities;
   if (w.dialect) return sqlCapabilities(w.dialect);
   return w.kind === "redis" ? keyValueCapabilities : documentCapabilities;
+}
+
+/**
+ * What a saved connection of `kind` offers before it has opened (the connection form, which has
+ * no workspace): the same rule as `capabilitiesOf` for a workspace that never connected.
+ */
+export function capabilitiesOfKind(kind: DriverKind): Capabilities {
+  const dialect: Dialect | null = kind === "mongoDb" || kind === "redis" ? null : kind === "mariaDb" ? "mySql" : kind;
+  return capabilitiesOf({ dialect, kind });
 }
 
 /**
@@ -1787,6 +1802,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       }
       for (const id of others) doCloseTab(wsId, id);
     },
+
+    closeTabs: (wsId, tabIds) => closeTabsAsking(wsId, tabIds),
 
     renameTab: (wsId, tabId, title) => {
       const name = title.trim();
