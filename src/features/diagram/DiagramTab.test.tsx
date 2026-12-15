@@ -515,7 +515,8 @@ test("the_zoom_is_announced_politely_once_it_settles", async () => {
   const user = userEvent.setup();
   render(<DiagramTab workspace={ws()} tab={TAB} />);
   await shown();
-  const live = document.querySelector('[aria-live="polite"]') as HTMLElement;
+  // The zoom's announcer (the export has its own live region).
+  const live = document.querySelector('[aria-live="polite"]:not([data-export-status])') as HTMLElement;
   expect(live).not.toBeNull();
   // The first fit is not said.
   expect(live).toHaveTextContent("");
@@ -806,4 +807,28 @@ test("boxes_that_grew_after_a_refresh_never_overlap_saved_positions", async () =
   expect(overlapping()).toEqual([]);
   // What had to move is said once.
   expect(status()).toHaveTextContent(/moved to the right to avoid overlap/);
+});
+
+test("export_saves_the_whole_shown_diagram_from_the_toolbar", async () => {
+  const E = strings.diagram.export;
+  vi.mocked(ipc.diagramExportSave).mockResolvedValue({ fileName: "public-diagram.svg", bytes: 100 });
+  const user = userEvent.setup();
+  render(<DiagramTab workspace={ws()} tab={TAB} />);
+  await waitFor(() => expect(status()).toHaveTextContent(S.counts(12, 5)));
+  // In the toolbar, reached with the arrow keys like its other buttons.
+  const exportButton = button(E.button);
+  expect(screen.getByRole("toolbar", { name: C.toolbar })).toContainElement(exportButton);
+  await user.click(exportButton);
+  await user.click(screen.getByRole("menuitem", { name: E.svg }));
+  await waitFor(() => expect(ipc.diagramExportSave).toHaveBeenCalledOnce());
+  const [format, name, bytes] = vi.mocked(ipc.diagramExportSave).mock.calls[0];
+  expect(format).toBe("svg");
+  expect(name).toBe("public-diagram");
+  const svg = new TextDecoder().decode(bytes);
+  // Every table of the schema, whatever the view shows; titled after the tab.
+  for (let i = 0; i < 12; i++) expect(svg).toContain(`>t${i}<`);
+  expect(svg).toContain(`<title>${S.title("public")}</title>`);
+  await waitFor(() => expect(screen.getByText(E.saved("public-diagram.svg"))).toBeInTheDocument());
+  // The tab's own status line is untouched.
+  expect(status()).toHaveTextContent(S.counts(12, 5));
 });
