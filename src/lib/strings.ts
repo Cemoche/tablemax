@@ -635,6 +635,18 @@ export const strings = {
     /** A statement's SQL in Message, cut after its first characters (#156). */
     sqlCut: (head: string) => `${head}…`,
     connectionLostHint: "Connection lost — run again to reconnect",
+    /** Message (#434): the whole list as plain text, every entry, whatever is drawn. */
+    copyAllMessages: "Copy all messages",
+    /** `running`: the run is still going, the copy holds the entries so far. */
+    messagesCopied: (copied: number, total: number, running = false) =>
+      (copied === total
+        ? `Copied ${total.toLocaleString("en-US")} ${total === 1 ? "message" : "messages"}`
+        : `Copied ${copied.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} messages (1 MiB at most)`) +
+      (running ? " so far" : ""),
+    messagesCopyFailed: "Could not copy to the clipboard",
+    /** The last line of a copy cut at 1 MiB. */
+    messagesCopyCut: (left: number) =>
+      `[${left.toLocaleString("en-US")} ${left === 1 ? "entry" : "entries"} left out: a copy stops at 1 MiB]`,
     empty: (shortcut: string) => `Write a query and press ${shortcut} to run it`,
     autoLimitHint: (rows: number) => `Run adds LIMIT ${rows} to SELECT statements that have none`,
     formatFailed: "Could not format: the SQL could not be parsed",
@@ -1614,6 +1626,14 @@ export const strings = {
     shortcutConflict: (label: string) => `Already used by ${label}`,
     /** A saved custom binding that another action now uses too (a newer default, #90). */
     shortcutCollision: (label: string) => `Also used by ${label}. Change this shortcut or reset it.`,
+    /**
+     * Under a row whose custom combination a text field edits with (#377): it stays with the
+     * field while one has the focus.
+     */
+    textFieldKeyNote: (keys: string) => `Text fields use ${keys} for editing, so this shortcut acts outside them only.`,
+    /** The same for an AltGr combination (Ctrl+Alt off macOS): a character on some layouts only. */
+    textFieldKeyLayoutNote: (keys: string) =>
+      `On keyboard layouts where ${keys} types a character, this shortcut does not act in text fields.`,
     /** Who keeps a grid key (#149), in `shortcutConflict` / `shortcutCollision`. */
     gridKeysOwner: "the data grid",
     /** Who keeps a key of CodeMirror's own (#41), in `shortcutConflict` / `shortcutCollision`. */

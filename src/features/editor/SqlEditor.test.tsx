@@ -7,7 +7,7 @@ import { fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, expect, onTestFinished, test, vi } from "vitest";
 import { act, useRef } from "react";
 import { useSettings, DEFAULT_SETTINGS } from "../../stores/settings";
-import { focusScopeOf } from "../../lib/keymap";
+import { focusScopeOf, useAction } from "../../lib/keymap";
 import { applyTheme } from "../../lib/theme";
 import { useModalFocus } from "../../lib/useModalFocus";
 import { startCompletion } from "@codemirror/autocomplete";
@@ -518,4 +518,70 @@ test("current_statement_highlight_clickhouse: the band follows the server's stat
   expect(current()).toEqual(["select 2 #x;"]);
   act(() => view.dispatch({ selection: { anchor: 3 } }));
   expect(current()).toEqual(["select 1 # a; b"]);
+});
+
+test("text_editing_keys_stay_in_editor (#377): a global action rebound to Ctrl+A or a typed character leaves it to the editor; Run still fires", async () => {
+  const spy = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  onTestFinished(() => spy.mockRestore());
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "query.new": "Mod+A", "database.open": "Ctrl+Alt+E" } } });
+  onTestFinished(() => useSettings.setState({ settings: DEFAULT_SETTINGS }));
+  const newQuery = vi.fn();
+  const openDb = vi.fn();
+  function Host({ onRun }: { onRun: () => void }) {
+    useAction("query.new", newQuery);
+    useAction("database.open", openDb);
+    return <SqlEditor value="select 1" onChange={() => {}} dialect="postgres" onRun={onRun} />;
+  }
+  const onRun = vi.fn();
+  const { container } = render(<Host onRun={onRun} />);
+  const view = EditorView.findFromDOM(container.querySelector(".cm-content") as HTMLElement);
+  if (!view) throw new Error("no editor");
+  const press = (init: KeyboardEventInit & { keyCode: number }, altGraph = false) =>
+    act(() => {
+      const e = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+      Object.defineProperty(e, "keyCode", { value: init.keyCode });
+      if (altGraph) Object.defineProperty(e, "getModifierState", { value: (k: string) => k === "AltGraph" });
+      view.contentDOM.dispatchEvent(e);
+    });
+  // Ctrl+A selects the whole text (CodeMirror's select all), the action stays quiet.
+  press({ key: "a", code: "KeyA", keyCode: 65, ctrlKey: true });
+  expect(newQuery).not.toHaveBeenCalled();
+  expect(view.state.selection.main.from).toBe(0);
+  expect(view.state.selection.main.to).toBe("select 1".length);
+  // AltGr+E types "€" (Windows reports Ctrl + Alt): no Ctrl+Alt+E action.
+  press({ key: "€", code: "KeyE", keyCode: 69, ctrlKey: true, altKey: true }, true);
+  expect(openDb).not.toHaveBeenCalled();
+  // The editor's own keys still act: Run on Mod+Enter.
+  press({ key: "Enter", code: "Enter", keyCode: 13, ctrlKey: true });
+  expect(onRun).toHaveBeenCalledWith("current");
+  // Outside the editor the bindings act.
+  act(() => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "a", code: "KeyA", ctrlKey: true }));
+  });
+  expect(newQuery).toHaveBeenCalledTimes(1);
+});
+
+test("dead_key_in_editor (#377): macOS Option+E (a dead key) bound as a shortcut starts its accent in the editor, acts outside", () => {
+  const spy = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+  onTestFinished(() => spy.mockRestore());
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "database.open": "Alt+E" } } });
+  onTestFinished(() => useSettings.setState({ settings: DEFAULT_SETTINGS }));
+  const openDb = vi.fn();
+  function Host() {
+    useAction("database.open", openDb);
+    return <SqlEditor value="select 1" onChange={() => {}} dialect="postgres" onRun={() => {}} />;
+  }
+  const { container } = render(<Host />);
+  const content = container.querySelector(".cm-content") as HTMLElement;
+  const init = { key: "Dead", code: "KeyE", altKey: true, bubbles: true, cancelable: true };
+  const e = new KeyboardEvent("keydown", init);
+  act(() => {
+    content.dispatchEvent(e);
+  });
+  expect(openDb).not.toHaveBeenCalled();
+  expect(e.defaultPrevented).toBe(false);
+  act(() => {
+    window.dispatchEvent(new KeyboardEvent("keydown", init));
+  });
+  expect(openDb).toHaveBeenCalledTimes(1);
 });
