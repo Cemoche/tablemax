@@ -3178,6 +3178,7 @@ impl MySession {
                         primary,
                         name: index,
                         unique,
+                        owner: None,
                     },
                 }
             })

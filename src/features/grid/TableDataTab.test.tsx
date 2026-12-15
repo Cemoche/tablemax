@@ -1187,7 +1187,7 @@ test("Alt+1 from another view puts the focus back in the grid; a click on the Da
 test("index_view_key: Alt+3 shows the indexes as their own view, from the table info already cached", async () => {
   const user = userEvent.setup();
   vi.mocked(ipc.tableInfo).mockResolvedValue(
-    tableInfo({ indexes: [{ name: "lines_pkey", columns: ["order_id", "line"], unique: true, primary: true, definition: null }] }),
+    tableInfo({ indexes: [{ name: "lines_pkey", columns: ["order_id", "line"], unique: true, primary: true, definition: null, owner: null }] }),
   );
   vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
   vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
