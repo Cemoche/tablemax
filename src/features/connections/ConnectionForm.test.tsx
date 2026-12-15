@@ -1967,7 +1967,7 @@ describe("MongoDB (experimental, #70)", () => {
       mongoForm();
       typeUri(pasted);
       expect(field("Password"), pasted).toHaveValue(secret);
-      expect(uri().getAttribute("value"), pasted).toBe("mongodb://alice@db.example.com/shop");
+      expect(uri().value, pasted).toBe("mongodb://alice@db.example.com/shop");
       expect(uri().value, pasted).not.toContain(secret);
       expect(field("Host"), pasted).toHaveValue("db.example.com");
       expect(field("Database"), pasted).toHaveValue("shop");
@@ -2032,7 +2032,8 @@ describe("MongoDB (experimental, #70)", () => {
     // Typed there, the password goes to Password a character at a time; the ":" and caret stay.
     await user.keyboard("pw");
     expect(field("Password")).toHaveValue("pw");
-    expect(uri().getAttribute("value")).toBe("mongodb://alice:@db.example.com/shop");
+    expect(uri().value).toBe("mongodb://alice:@db.example.com/shop");
+    expect(uri().hasAttribute("value")).toBe(false);
     expect(uri().selectionStart).toBe(at + 1);
   });
 
@@ -2058,6 +2059,65 @@ describe("MongoDB (experimental, #70)", () => {
     expect(password.value).toBe("slot-s3cret");
     expect(password.hasAttribute("value")).toBe(false);
     expect(document.body.innerHTML).not.toContain("slot-s3cret");
+  });
+
+  test("a URI typed a character at a time keeps its password out of the URI field's markup (#439)", async () => {
+    const user = userEvent.setup();
+    mongoForm();
+    await user.clear(uri());
+    // Before the "@" the text cannot be told from host:port yet: it is in the field, never in an attribute.
+    await user.type(uri(), "mongodb://alice:typed-s3cret");
+    expect(uri().value).toBe("mongodb://alice:typed-s3cret");
+    expect(uri().hasAttribute("value")).toBe(false);
+    expect(document.body.innerHTML).not.toContain("typed-s3cret");
+    // The "@" makes it a password: it leaves the field for Password, the URI and the caret stay usable.
+    await user.type(uri(), "@db.example.com/shop");
+    expect(field("Password")).toHaveValue("typed-s3cret");
+    expect(uri().value).toBe("mongodb://alice@db.example.com/shop");
+    expect(uri().selectionStart).toBe(uri().value.length);
+    expect(document.body.innerHTML).not.toContain("typed-s3cret");
+    // A field edit still rewrites the URI, through the DOM property only.
+    fireEvent.change(field("Host"), { target: { value: "db9.example.com" } });
+    expect(uri().value).toMatch(/^mongodb:\/\/alice@db9\.example\.com:27017\/shop\?/);
+    expect(uri().hasAttribute("value")).toBe(false);
+  });
+
+  test("every URI shape: the password goes to Password, the URI keeps the rest, nothing reaches the markup (#439)", () => {
+    const cases: [string, string | null, string, Record<string, string | number>][] = [
+      // Percent-encoded, with an encoded @ : / inside.
+      ["mongodb://alice:s%40e%3Ac%2Fret@db.example.com/shop", "s@e:c/ret", "mongodb://alice@db.example.com/shop", { Host: "db.example.com" }],
+      // A raw ":" in the password (the first ":" splits the user from it).
+      ["mongodb://alice:pa:ss@db.example.com/shop", "pa:ss", "mongodb://alice@db.example.com/shop", { Host: "db.example.com" }],
+      // A raw "@" in the password (the last "@" before the host ends it).
+      ["mongodb://alice:pa@ss@db.example.com/shop", "pa@ss", "mongodb://alice@db.example.com/shop", { Host: "db.example.com" }],
+      // A raw "/".
+      ["mongodb://alice:pa/ss@db.example.com/shop", "pa/ss", "mongodb://alice@db.example.com/shop", { Host: "db.example.com" }],
+      // SRV.
+      ["mongodb+srv://alice:srv-s3cret@cluster0.example.net/shop", "srv-s3cret", "mongodb+srv://alice@cluster0.example.net/shop", { Host: "cluster0.example.net" }],
+      // Several hosts.
+      [
+        "mongodb://alice:multi-s3cret@db1.example.com:27018,db2.example.com/shop?replicaSet=rs0",
+        "multi-s3cret",
+        "mongodb://alice@db1.example.com:27018,db2.example.com/shop?replicaSet=rs0",
+        { Host: "db1.example.com", Port: 27018 },
+      ],
+      // No credentials at all: nothing moves, the password stays empty.
+      ["mongodb://db.example.com/shop", null, "mongodb://db.example.com/shop", { Host: "db.example.com" }],
+    ];
+    for (const [pasted, secret, shown, fields] of cases) {
+      cleanup();
+      mongoForm();
+      typeUri(pasted);
+      expect(screen.queryByRole("alert"), pasted).toBeNull();
+      expect(field("Password"), pasted).toHaveValue(secret ?? "");
+      expect(uri().value, pasted).toBe(shown);
+      expect(uri().hasAttribute("value"), pasted).toBe(false);
+      for (const [label, value] of Object.entries(fields)) expect(field(label), `${pasted} ${label}`).toHaveValue(value);
+      if (secret) {
+        expect(document.body.innerHTML, pasted).not.toContain(secret);
+        expect(document.body.innerHTML, pasted).not.toContain(encodeURIComponent(secret));
+      }
+    }
   });
 
   test("off fields look off; the auth database defaults come from the strings", () => {
