@@ -318,3 +318,43 @@ test("while the commit runs, Tab and Shift+Tab from the body stay in the dialog 
   expect(onClose).not.toHaveBeenCalled();
   expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
 });
+
+const boxes = () => within(screen.getByRole("list", { name: "Connections to import" })).getAllByRole("checkbox");
+
+test("while the commit runs the checkboxes are inert (pointer and keyboard), announced, and the imported set is the one shown at the click", async () => {
+  await startCommit();
+  const user = userEvent.setup();
+  let finish!: (r: { saved: ConnectionConfig[]; warnings: [] }) => void;
+  vi.mocked(ipc.importTablePlusCommit).mockReturnValue(new Promise((resolve) => (finish = resolve)));
+  const before = boxes().map((b) => (b as HTMLInputElement).checked);
+  boxes()[0].focus();
+  await user.click(screen.getByRole("button", { name: "Import 2 connections" }));
+  expect(ipc.importTablePlusCommit).toHaveBeenCalledWith("imp-1", [0, 2]);
+
+  for (const box of boxes()) expect(box).toHaveAttribute("aria-disabled", "true");
+  await user.click(boxes()[0]);
+  await user.click(boxes()[1]);
+  boxes()[2].focus();
+  await user.keyboard(" ");
+  expect(boxes().map((b) => (b as HTMLInputElement).checked)).toEqual(before);
+  expect(screen.getByRole("button", { name: "Importing…" })).toHaveAttribute("aria-disabled", "true");
+  expect(boxes()[2]).toHaveFocus();
+  expect(ipc.importTablePlusCommit).toHaveBeenCalledTimes(1);
+
+  await act(async () => finish({ saved: [{ ...preview.items[0].config, id: "n1" }, { ...preview.items[2].config, id: "n3" }], warnings: [] }));
+  expect(await screen.findByText("Imported 2 connections")).toBeInTheDocument();
+  expect(document.activeElement).not.toBe(document.body);
+});
+
+test("focus on the Import button is kept when the commit starts, and a failed commit unlocks the boxes with the selection intact", async () => {
+  await startCommit();
+  const user = userEvent.setup();
+  vi.mocked(ipc.importTablePlusCommit).mockRejectedValue({ kind: "other", message: "disk full" });
+  await user.click(screen.getByRole("button", { name: "Import 2 connections" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("disk full");
+  for (const box of boxes()) expect(box).not.toHaveAttribute("aria-disabled", "true");
+  expect(boxes().map((b) => (b as HTMLInputElement).checked)).toEqual([true, false, true]);
+  expect(document.activeElement).not.toBe(document.body);
+  await user.click(boxes()[1]);
+  expect((boxes()[1] as HTMLInputElement).checked).toBe(true);
+});

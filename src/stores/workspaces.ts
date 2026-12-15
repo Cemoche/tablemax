@@ -2,6 +2,7 @@ import { create } from "zustand";
 import * as ipc from "../lib/ipc";
 import { toAppError } from "../lib/errors";
 import { dict } from "../lib/records";
+import { whenPageReady } from "../lib/pageLoad";
 import { MAX_NAME_CHARS } from "../features/boards/limits";
 import { strings } from "../lib/strings";
 import type {
@@ -42,6 +43,12 @@ export type Tab =
        * its table's.
        */
       renamed?: boolean;
+      /**
+       * The database the tab was opened on (`Workspace.database` then; #725): its commits and
+       * previews name it, and the backend refuses them once the workspace is on another one.
+       * Absent on a restored tab until its workspace connects. Not saved.
+       */
+      database?: string | null;
       /** The tab's pane in a split workspace: absent = the first pane (see `SplitLayout`). */
       pane?: 1;
     }
@@ -143,6 +150,16 @@ export interface NavHistory {
  */
 export type WorkspaceStatus = "connected" | "disconnected" | "connecting";
 
+/**
+ * A SQL tab (or a key-value workspace's console) the user asked for (#371): `sql` its text,
+ * `savedName` the saved query it opens (linked to it), `run` runs it once open.
+ */
+export interface QueryTabRequest {
+  sql?: string;
+  savedName?: string;
+  run?: boolean;
+}
+
 export interface Workspace {
   id: string;
   connectionId: string;
@@ -200,6 +217,37 @@ interface WorkspacesState {
    * `live`: Reconnect on a connected workspace; App runs `reconnectWorkspace` instead.
    */
   connectRequest: { workspaceId: string; live?: boolean } | null;
+  /**
+   * #371: every entry point that asks for a new SQL tab (Ctrl+T / Ctrl+E, the palette, the
+   * toolbar, the sidebar footer, the tab menu, Queries and History) goes through here. A
+   * connected (or connecting) workspace opens it at once. A disconnected one opens no dead
+   * tab: it offers to connect first (`queryTabAsk`), and nothing connects until the user
+   * accepts (connecting may prompt for a password, a host key or a TLS choice).
+   */
+  requestQueryTab: (wsId: string, request?: QueryTabRequest) => void;
+  /** The offer to connect for a SQL tab on a disconnected workspace, while it is shown. */
+  queryTabAsk: { wsId: string; request: QueryTabRequest } | null;
+  /**
+   * Accepts the offer: the normal connect of the workspace (`connectRequest`, the same flow
+   * as its Reconnect, prompts and confirmations included); the tab asked for waits for it in
+   * `queryTabPending`. Already connected meanwhile: the tab opens at once.
+   */
+  confirmQueryTab: () => void;
+  /** Dismisses the offer: the request is dropped. */
+  cancelQueryTab: () => void;
+  /**
+   * The tab asked for, waiting for the connect an accepted offer started (by connection: the
+   * workspace's id changes when it connects). Dropped when that workspace is closed.
+   */
+  queryTabPending: { connectionId: string; request: QueryTabRequest } | null;
+  /**
+   * The connect of `connectionId` that App ran for a `connectRequest` ended (`ok`: it
+   * connected; false: failed, cancelled or superseded). The pending tab of that connection
+   * is dropped either way; on success it opens in the connection's workspace, and runs only
+   * if that workspace is still the one on screen (else it opens with its text, not run: a
+   * run must not fire whenever the user comes back to it).
+   */
+  settleQueryTab: (connectionId: string, ok: boolean) => void;
   /** Secrets typed by the user; `acceptFingerprint` trusts a confirmed unknown host key. */
   openWorkspace: (
     connectionId: string,
@@ -278,6 +326,12 @@ interface WorkspacesState {
    * while a table tab has pending changes or another switch runs for the same workspace.
    */
   switchDatabase: (wsId: string, database: string) => Promise<void>;
+  /**
+   * The database switches in flight, by workspace id (the database asked for). While one
+   * runs, the workspace's table tabs take no edit and no commit (`tabDatabaseLock`), as
+   * during their own commit; a reconnect waits too.
+   */
+  switchingDatabase: Record<string, string>;
   /**
    * Closes a tab. A table tab with pending changes is not closed: `closeRequest` asks the
    * user first (confirmClose / cancelClose). A tab whose commit is running is not closed.
@@ -420,8 +474,6 @@ export function isQueryModified(tab: Tab): boolean {
 const queryCounters = new Map<string, number>();
 /** In-flight opens, so a double click does not open two backend workspaces. */
 const opening = new Map<string, Promise<void>>();
-/** Workspaces with a database switch in flight. */
-const switching = new Set<string>();
 /** Live reconnects in flight, by workspace id. */
 const reconnecting = new Map<string, Promise<void>>();
 
@@ -895,6 +947,28 @@ function shownOfDatabase(t: Tab): boolean {
   return false;
 }
 
+/**
+ * Why table tab `t` of `w` takes no edit and no commit now, else null (#725): its workspace
+ * switches database (`switching`; the tab closes when the switch ends), or the tab was opened
+ * on another database than the one the workspace shows (it should have closed with the
+ * switch: a last defence, whatever kept it open). Other tabs: null.
+ */
+export function tabDatabaseLock(switching: boolean, w: Workspace, t: Tab): string | null {
+  if (t.kind !== "table") return null;
+  if (switching) return strings.workspace.switchingDatabaseTab;
+  if (t.database !== undefined && t.database !== w.database) return strings.workspace.tabOnOtherDatabase(t.database);
+  return null;
+}
+
+/** `tabDatabaseLock` of a tab, for a component (a string or null: a stable selector). */
+export function useTabDatabaseLock(wsId: string, tabId: string): string | null {
+  return useWorkspaces((s) => {
+    const w = s.workspaces.find((x) => x.id === wsId);
+    const t = w?.tabs.find((x) => x.id === tabId);
+    return w && t ? tabDatabaseLock(s.switchingDatabase[wsId] !== undefined, w, t) : null;
+  });
+}
+
 /** At most this many back / forward steps are kept per workspace. */
 const NAV_MAX = 100;
 
@@ -992,7 +1066,15 @@ function placeTable(
     return { w: { ...w, tabs }, tabId: existing.id, dropped: null };
   }
   const pane = focusedPane(w);
-  const tab: Tab = { id: crypto.randomUUID(), kind: "table", object, title: object.name, preview, ...inPane(pane) };
+  const tab: Tab = {
+    id: crypto.randomUUID(),
+    kind: "table",
+    object,
+    title: object.name,
+    preview,
+    database: w.database,
+    ...inPane(pane),
+  };
   const old = preview ? w.tabs.find((t) => t.kind === "table" && t.preview && paneIn(w, t) === pane) : undefined;
   if (old) {
     return {
@@ -1033,6 +1115,9 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     sshSecret: string | null,
     acceptFingerprint: string | null,
   ) => {
+    // Never before this page load's windowReady (#695): it would close what this opens.
+    const pageLoad = whenPageReady();
+    if (pageLoad) await pageLoad;
     const info = await ipc.workspaceOpen(cfg.id, password, sshSecret, acceptFingerprint);
     let schemas: string[];
     try {
@@ -1101,7 +1186,11 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
           ? (workspaces[Math.min(idx, workspaces.length - 1)]?.id ?? null)
           : s.activeWorkspaceId;
       const connectRequest = s.connectRequest?.workspaceId === id ? null : s.connectRequest;
-      return { workspaces, activeWorkspaceId, connectRequest };
+      // #371: a SQL tab asked for on it is dropped, the offer closed.
+      const queryTabAsk = s.queryTabAsk?.wsId === id ? null : s.queryTabAsk;
+      const queryTabPending =
+        closing && s.queryTabPending?.connectionId === closing.connectionId ? null : s.queryTabPending;
+      return { workspaces, activeWorkspaceId, connectRequest, queryTabAsk, queryTabPending };
     });
     // A placeholder id means nothing to the backend; a workspace still connecting is
     // closed by its open when it arrives.
@@ -1152,6 +1241,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     let info: WorkspaceInfo;
     let schemas: string[];
     try {
+      const pageLoad = whenPageReady();
+      if (pageLoad) await pageLoad;
       info = await ipc.workspaceOpen(cfg.id, password, sshSecret, acceptFingerprint);
     } catch (e) {
       status("disconnected");
@@ -1202,6 +1293,11 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
               database,
               security: info.security,
               schemas,
+              // A tab that recorded its database keeps it, whatever the workspace connects to
+              // now (#725): on another database it is locked, and closes just below. Only a
+              // tab with none (restored from a session saved before the field, no pending
+              // change) takes the one the workspace connected to.
+              tabs: w.tabs.map((t) => (t.kind === "table" && t.database === undefined ? { ...t, database } : t)),
               currentSchema:
                 w.currentSchema !== null && schemas.includes(w.currentSchema)
                   ? w.currentSchema
@@ -1217,6 +1313,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       activeWorkspaceId: s.activeWorkspaceId === placeholderId ? newId : s.activeWorkspaceId,
       connectRequest:
         s.connectRequest?.workspaceId === placeholderId ? null : s.connectRequest,
+      // An offer still open follows the workspace to its new id (accepting it now opens the tab).
+      queryTabAsk: s.queryTabAsk?.wsId === placeholderId ? { ...s.queryTabAsk, wsId: newId } : s.queryTabAsk,
     }));
     if (unavailable !== null) {
       // Like a database switch: they would show the default database's tables under
@@ -1240,6 +1338,21 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       ...w,
       tabs: w.tabs.map((t) => (t.kind === "query" && t.sqlSessionId ? { ...t, sqlSessionId: null } : t)),
     }));
+
+  /** Opens the SQL tab `request` asks for (#371) and, with `run`, asks it to run its text. */
+  const openRequested = (wsId: string, request: QueryTabRequest) => {
+    const tabsOf = () => get().workspaces.find((x) => x.id === wsId)?.tabs ?? [];
+    const before = new Set(tabsOf().map((t) => t.id));
+    if (request.savedName !== undefined) get().openSavedQueryTab(wsId, request.savedName, request.sql ?? "");
+    else get().openQueryTab(wsId, request.sql);
+    if (!request.run) return;
+    // Only the tab this request opened (or the saved query's linked tab): when none opened
+    // (a refused engine), nothing runs, never another tab that happens to be active.
+    const target = tabsOf().find((t) =>
+      t.kind === "query" && (request.savedName !== undefined ? t.savedName === request.savedName : !before.has(t.id)),
+    );
+    if (target) useChrome.getState().requestRun(target.id);
+  };
 
   const doReconnect = async (wsId: string) => {
     update(wsId, (w) => ({ ...w, status: "connecting" }));
@@ -1392,7 +1505,9 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
 
     switchDatabase: async (wsId, database) => {
       // A second pick while one switch runs would be dropped: say so (#40).
-      if (switching.has(wsId)) throw { kind: "invalid", message: strings.workspace.switchDatabaseRunning };
+      if (get().switchingDatabase[wsId] !== undefined) {
+        throw { kind: "invalid", message: strings.workspace.switchDatabaseRunning };
+      }
       // The switch closes the table tabs; one with pending changes would only ask to
       // discard them after the backend switched (and its commit would then write to the
       // same-named table of the new database). Refuse first, as the error the sidebar
@@ -1403,7 +1518,9 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       if (pending > 0) {
         throw { kind: "invalid", message: strings.workspace.switchDatabasePending(pending) };
       }
-      switching.add(wsId);
+      // From here until the switch ends, the table tabs take no edit and no commit (#725):
+      // nothing can be pending when they close below.
+      set((s) => ({ switchingDatabase: { ...s.switchingDatabase, [wsId]: database } }));
       try {
         const info = await ipc.workspaceSwitchDatabase(wsId, database);
         const db = info.database ?? database;
@@ -1436,9 +1553,15 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
           }),
         );
       } finally {
-        switching.delete(wsId);
+        set((s) => {
+          const switchingDatabase = { ...s.switchingDatabase };
+          delete switchingDatabase[wsId];
+          return { switchingDatabase };
+        });
       }
     },
+
+    switchingDatabase: {},
 
     openQueryTab: (wsId, sql = "") => {
       // Fail closed: a ClickHouse workspace without its flag opens no query tab.
@@ -1459,6 +1582,43 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
         return visit({ ...w, tabs: [...w.tabs, tab] }, tab.id);
       });
       if (get().workspaces.some((w) => w.tabs.some((t) => t.id === tabId))) set({ focusTabId: tabId });
+    },
+
+    requestQueryTab: (wsId, request = {}) => {
+      const w = get().workspaces.find((x) => x.id === wsId);
+      if (!w) return;
+      if (w.status === "disconnected") set({ queryTabAsk: { wsId, request } });
+      else openRequested(wsId, request);
+    },
+
+    queryTabAsk: null,
+
+    confirmQueryTab: () => {
+      const ask = get().queryTabAsk;
+      set({ queryTabAsk: null });
+      const w = ask && get().workspaces.find((x) => x.id === ask.wsId);
+      if (!ask || !w) return;
+      if (w.status === "disconnected") {
+        set({
+          queryTabPending: { connectionId: w.connectionId, request: ask.request },
+          connectRequest: { workspaceId: w.id },
+        });
+      } else openRequested(w.id, ask.request);
+    },
+
+    cancelQueryTab: () => set({ queryTabAsk: null }),
+
+    queryTabPending: null,
+
+    settleQueryTab: (connectionId, ok) => {
+      const pending = get().queryTabPending;
+      if (pending?.connectionId !== connectionId) return;
+      set({ queryTabPending: null });
+      if (!ok) return;
+      const w = get().workspaces.find((x) => x.connectionId === connectionId && x.status === "connected");
+      if (!w) return;
+      const onScreen = get().activeWorkspaceId === w.id;
+      openRequested(w.id, { ...pending.request, run: pending.request.run === true && onScreen });
     },
 
     openBoardTab: (wsId) => {
@@ -1620,7 +1780,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
         activeTabId: null,
         split: { direction, ratio: SPLIT_RATIO_DEFAULT, focused: 1, otherActiveTabId: x.activeTabId },
       }));
-      if (queryTabKind(w) !== null) get().openQueryTab(wsId);
+      // A disconnected workspace gets an empty pane, not a dead SQL tab (#371).
+      if (queryTabKind(w) !== null && w.status !== "disconnected") get().openQueryTab(wsId);
     },
 
     closeSplit: (wsId) => {
@@ -1696,7 +1857,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       const w = get().workspaces.find((x) => x.id === wsId);
       if (!w) return;
       if (w.status === "disconnected") return get().requestConnect(wsId);
-      if (w.status !== "connected" || switching.has(wsId) || reconnecting.has(wsId)) return;
+      if (w.status !== "connected" || get().switchingDatabase[wsId] !== undefined || reconnecting.has(wsId)) return;
       if (editingOrCommitting(w)) {
         update(wsId, (x) => ({ ...x, notice: strings.workspace.reconnectBusy }));
         return;
@@ -1730,7 +1891,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       const inflight = reconnecting.get(wsId);
       if (inflight) return inflight;
       const w = get().workspaces.find((x) => x.id === wsId);
-      if (w?.status !== "connected" || switching.has(wsId) || editingOrCommitting(w)) {
+      if (w?.status !== "connected" || get().switchingDatabase[wsId] !== undefined || editingOrCommitting(w)) {
         return Promise.resolve();
       }
       // An open of the same connection meanwhile joins it (openWorkspace).
@@ -1821,9 +1982,18 @@ useWorkspaces.subscribe((state, prev) => {
 
 // The pending changes store asks where a tab is (it cannot import this one).
 setTabLookup((tabId) => {
-  for (const w of useWorkspaces.getState().workspaces) {
+  const s = useWorkspaces.getState();
+  for (const w of s.workspaces) {
     const t = w.tabs.find((x) => x.id === tabId);
-    if (t) return { workspaceId: w.id, title: t.title, pane: paneIn(w, t) };
+    if (t) {
+      return {
+        workspaceId: w.id,
+        title: t.title,
+        pane: paneIn(w, t),
+        database: t.kind === "table" ? (t.database ?? null) : null,
+        lock: tabDatabaseLock(s.switchingDatabase[w.id] !== undefined, w, t),
+      };
+    }
   }
   // A tab of no workspace is closed: its leftovers belong to none.
   return null;

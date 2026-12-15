@@ -84,7 +84,7 @@ function Popover({ transfers, onClose }: { transfers: Transfer[]; onClose: (refo
       role="dialog"
       aria-label={t.list}
       tabIndex={-1}
-      className="absolute top-full right-0 z-50 mt-1.5 flex max-h-96 w-80 flex-col gap-3 overflow-y-auto rounded-lg border border-pill-border bg-content p-3 text-sm whitespace-normal text-text shadow-lg outline-none"
+      className="absolute top-full right-0 z-popover mt-1.5 flex max-h-96 w-80 flex-col gap-3 overflow-y-auto rounded-lg border border-pill-border bg-content p-3 text-sm whitespace-normal text-text shadow-lg outline-none"
     >
       {[...transfers].reverse().map((x) => (
         <div key={x.jobId} className="border-b border-sep pb-3 last:border-b-0 last:pb-0">

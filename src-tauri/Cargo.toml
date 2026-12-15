@@ -42,7 +42,10 @@ webpki-roots = "1.0.9"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # `client_ed25519`: MariaDB's ed25519 logins (pure-Rust curve25519-dalek; without it the
 # driver panics when a server asks for that plugin, #520).
-mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12", "client_ed25519"] }
+# Exact version: `driver::mysql::close_unread` relies on crate internals (`disconnect` marks
+# the connection disconnected before it drains). An upgrade is a deliberate step that runs
+# `tests/mysql_close_unread.rs` (#646).
+mysql_async = { version = "=0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12", "client_ed25519"] }
 keyring = "4.2"
 uuid = { version = "1", features = ["v4"] }
 # russh >= 0.66 (ssh-key 0.7.0-rc.13) loads every ECDSA key ssh-keygen writes (#516). Its
@@ -142,9 +145,21 @@ tauri = { version = "=2.12.4", features = ["test"] }
 name = "macos_terminate"
 harness = false
 
+# Linux, opt-in (TABLEMAX_REAL_RUNTIME=1, a display): the panic boundary on the real
+# WebKitGTK runtime (#579). GTK needs the main thread, which the libtest harness keeps.
+[[test]]
+name = "ipc_real_runtime"
+harness = false
+
 # Small, fast release binary (https://tauri.app/concept/size/#cargo-configuration).
 [profile.release]
 codegen-units = 1
 lto = true
 opt-level = 3
 strip = true
+
+# bson 2.15.0 with a nesting limit when decoding (#619): a MongoDB server could end the app
+# with one deeply nested reply (the crate recursed once per level). What changed and when to
+# drop the copy: `vendor/bson/Cargo.toml` and `vendor/bson/src/nesting.rs`.
+[patch.crates-io]
+bson = { path = "vendor/bson" }

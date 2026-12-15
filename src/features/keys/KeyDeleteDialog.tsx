@@ -49,6 +49,8 @@ export function KeyDeleteDialog({ workspace, object, onDone, onCancel }: Props) 
   useModalFocus(ref);
   const env = useLiveEnv(workspace);
   const titleId = useId();
+  const targetId = useId();
+  const modeId = useId();
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /** Set at the click, before the state: a second click in the same tick sends nothing. */
@@ -112,12 +114,13 @@ export function KeyDeleteDialog({ workspace, object, onDone, onCancel }: Props) 
   const shown = whole ?? keyLabel(object.name);
   const command = d.unlink(whole === null ? shown : quoteArg(whole));
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg/70">
+    <div className="fixed inset-0 z-modal flex items-center justify-center bg-bg/70">
       <div
         ref={ref}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
+        aria-describedby={env.mode !== "off" ? `${targetId} ${modeId}` : targetId}
         aria-busy={running}
         className="flex max-h-[80vh] w-[32rem] max-w-[90vw] flex-col gap-2 rounded-md border border-border bg-surface p-4 shadow-lg"
       >
@@ -125,9 +128,9 @@ export function KeyDeleteDialog({ workspace, object, onDone, onCancel }: Props) 
           <span aria-hidden className={`size-2 rounded-full ${tagDotClass(env.envTag)}`} />
           {d.title}
         </h2>
-        <p className="text-muted">{d.target(workspace.name, env.envTag.toUpperCase(), object.schema ?? "")}</p>
+        <p id={targetId} className="text-muted">{d.target(workspace.name, env.envTag.toUpperCase(), object.schema ?? "")}</p>
         {env.mode !== "off" && (
-          <p className="rounded-sm border-l-4 border-warning bg-warning/15 px-2 py-1">
+          <p id={modeId} className="rounded-sm border-l-4 border-warning bg-warning/15 px-2 py-1">
             {strings.safety.bannerMode(safeModeBannerText(env.mode))}
           </p>
         )}

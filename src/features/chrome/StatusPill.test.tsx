@@ -344,6 +344,44 @@ test("a click opens the connection popover: details, Edit, Reconnect, Disconnect
   expect(closeWorkspace).toHaveBeenCalledWith("w1");
 });
 
+test("popover_host_row_by_shape: +srv has no port, hosts bounded, no user info, no stray port (#577)", async () => {
+  const user = userEvent.setup();
+  const mongo = { srv: false, extraHosts: [], authSource: null, authMechanism: "default" as const, replicaSet: null, options: [] };
+  const shapes: [string, Partial<ConnectionConfig>, string][] = [
+    ["host and port", { host: "db.example.com", port: 27017, mongo }, "db.example.com:27017"],
+    ["srv", { host: "cluster0.example.net", port: 27017, mongo: { ...mongo, srv: true } }, "cluster0.example.net"],
+    ["replica set", { host: "a", port: 1, mongo: { ...mongo, extraHosts: ["b:2", "c:3", "d:4"] } }, "a:1, b:2 +2"],
+    ["ipv6", { host: "::1", port: 27017, mongo }, "[::1]:27017"],
+    ["a URI saved as host", { host: "mongodb://user:fakepw@db.example.com/shop", port: 27017, mongo }, "db.example.com:27017"],
+    ["a malformed URI", { host: "mongodb://user:fakepw", port: 0, mongo }, p.none],
+    ["empty", { host: "", port: 0, mongo }, p.none],
+  ];
+  for (const [name, over, expected] of shapes) {
+    useConnections.setState({ items: [cfg({ kind: "mongoDb", ...over })] });
+    const { unmount } = render(<StatusPill workspace={ws()} />);
+    await user.click(pill());
+    const dialog = screen.getByRole("dialog", { name: p.label });
+    expect(within(dialog).getByText(p.host).nextElementSibling?.textContent, name).toBe(expected);
+    expect(dialog.textContent, name).not.toMatch(/fake|undefined|NaN/);
+    unmount();
+  }
+  useConnections.setState({
+    items: [
+      cfg({
+        kind: "mongoDb",
+        host: "cluster0.example.net",
+        mongo: { ...mongo, srv: true },
+        ssh: { host: "bastion", port: null, user: null, auth: "key", keyFile: null, secretMode: "keyring" },
+      }),
+    ],
+  });
+  render(<StatusPill workspace={ws()} />);
+  await user.click(pill());
+  expect(within(screen.getByRole("dialog", { name: p.label })).getByText(p.host).nextElementSibling?.textContent).toBe(
+    `cluster0.example.net ${p.overSsh("bastion")}`,
+  );
+});
+
 test("Escape closes the popover and gives the focus back to the pill", async () => {
   const user = userEvent.setup();
   render(<StatusPill workspace={ws()} />);

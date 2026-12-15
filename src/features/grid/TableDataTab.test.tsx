@@ -18,6 +18,7 @@ import { patchColumn, toggleDropColumn } from "../structure/draft";
 import { useNavigationShortcuts } from "../workspace/navigation";
 import { PaneContext } from "../workspace/paneContext";
 import { TableDataTab } from "./TableDataTab";
+import { COPY_LOAD_MAX_CHARS } from "./fullCopy";
 
 vi.mock("../../lib/ipc");
 let grid: DataGridProps | null = null;
@@ -112,7 +113,7 @@ const workspaceOf = (over: Partial<Workspace> = {}): Workspace => ({
 beforeEach(() => {
   vi.resetAllMocks();
   grid = null;
-  useWorkspaces.setState({ workspaces: [workspaceOf()], activeWorkspaceId: "w1" });
+  useWorkspaces.setState({ workspaces: [workspaceOf()], activeWorkspaceId: "w1", switchingDatabase: {} });
   structureMounts = 0;
   useGridViews.setState({ views: {}, trails: {}, layouts: {} });
   usePendingChanges.setState({
@@ -125,6 +126,7 @@ beforeEach(() => {
     editorOpen: {},
     awaitingReload: {},
     epoch: {},
+    cancelFailures: {},
     revisions: {},
     structureCommits: {},
     structureReviews: {},
@@ -316,6 +318,32 @@ test("a read-only table shows why and offers no + Row", async () => {
   await waitFor(() => expect(grid?.editing?.model.cell(0, 3).editable).toBe(false));
 });
 
+test("#725: while the workspace switches database the grid takes no edit and says why; a tab of another database stays locked", async () => {
+  const tab = { id: "t1", kind: "table" as const, object: obj, title: obj.name, preview: false, database: "app" };
+  useWorkspaces.setState({
+    workspaces: [workspaceOf({ database: "app", tabs: [tab], activeTabId: "t1", mru: ["t1"] })],
+    switchingDatabase: {},
+  });
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(grid?.editing?.model.cell(1, 3).editable).toBe(true));
+  act(() => useWorkspaces.setState({ switchingDatabase: { w1: "other" } }));
+  expect(await screen.findByText(strings.workspace.switchingDatabaseTab)).toBeInTheDocument();
+  await waitFor(() => expect(grid?.editing?.model.cell(1, 3).editable).toBe(false));
+  act(() => grid!.editing!.onEdit(1, 3, "changed"));
+  expect(pending().count("t1")).toBe(0);
+  // The switch ended and the tab stayed open on the old database (it should have closed).
+  act(() =>
+    useWorkspaces.setState((s) => ({ switchingDatabase: {}, workspaces: [{ ...s.workspaces[0], database: "other" }] })),
+  );
+  expect(await screen.findByText(strings.workspace.tabOnOtherDatabase("app"))).toBeInTheDocument();
+  expect(grid?.editing?.model.cell(1, 3).editable).toBe(false);
+  act(() => grid!.editing!.onEdit(1, 3, "changed"));
+  expect(pending().count("t1")).toBe(0);
+  expect(ipc.changesApply).not.toHaveBeenCalled();
+});
+
 test("the view switch names the effective shortcuts", async () => {
   useSettings.setState({
     settings: {
@@ -359,7 +387,7 @@ test("editing through the grid, then commit applies the changes and reloads", as
   ]);
   expect(ipc.tablePage).toHaveBeenCalledTimes(1);
   await act(() => pending().commit("t1", "w1", obj));
-  expect(ipc.changesApply).toHaveBeenCalledWith("w1", obj, changes, false);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, obj, changes, false);
   await waitFor(() => expect(ipc.tablePage).toHaveBeenCalledTimes(2));
   expect(ipc.tableCount).toHaveBeenCalledTimes(2);
   expect(pending().count("t1")).toBe(0);
@@ -524,7 +552,7 @@ test("the pending changes panel opens with the first change", async () => {
     "true",
   );
   expect(await screen.findByText("DELETE …")).toBeInTheDocument();
-  expect(ipc.changesPreview).toHaveBeenCalledWith("w1", obj, [{ kind: "delete", key: key(1) }]);
+  expect(ipc.changesPreview).toHaveBeenCalledWith("w1", null, obj, [{ kind: "delete", key: key(1) }]);
 });
 
 test("Row details shows the selected row, follows it and edits it through the store", async () => {
@@ -593,7 +621,7 @@ test("a commit and a reload with shifted rows keep the details on the same recor
   // Mod+S while the field still has the focus: the typed text is already pending.
   await act(() => pending().commit("t1", "w1", obj));
   expect(ipc.changesApply).toHaveBeenCalledWith(
-    "w1",
+    "w1", null,
     obj,
     [{ kind: "update", key: key(1), set: [["note", { t: "text", v: "note 1!" }]] }],
     false,
@@ -1187,7 +1215,7 @@ test("Alt+1 from another view puts the focus back in the grid; a click on the Da
 test("index_view_key: Alt+3 shows the indexes as their own view, from the table info already cached", async () => {
   const user = userEvent.setup();
   vi.mocked(ipc.tableInfo).mockResolvedValue(
-    tableInfo({ indexes: [{ name: "lines_pkey", columns: ["order_id", "line"], unique: true, primary: true, definition: null }] }),
+    tableInfo({ indexes: [{ name: "lines_pkey", columns: ["order_id", "line"], unique: true, primary: true, definition: null, owner: null }] }),
   );
   vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
   vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
@@ -1414,25 +1442,148 @@ test("the structure follows the table shown after a foreign key jump", async () 
   expect(screen.getByRole("tab", { name: strings.grid.view.structure })).toHaveAttribute("aria-selected", "true");
 });
 
-test("TSV / CSV / JSON copies say how many values were truncated; INSERT does not", async () => {
-  const clip = stubClipboard();
+/** A table page whose row 0 holds a truncated note (preview "abc"), the grid ready. */
+async function truncatedTable(len = 20000) {
   const data = lines(2);
-  data.rows[0][3] = { t: "longText", v: { preview: "abc", len: 20000 } };
+  data.rows[0][3] = { t: "longText", v: { preview: "abc", len } };
   vi.mocked(ipc.tablePage).mockResolvedValue(data);
   vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
   render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
   await waitFor(() => expect(grid?.editing?.model.cell(1, 3).editable).toBe(true));
+}
+
+test("every copy format loads a truncated value in full first, never its preview (#436)", async () => {
+  const clip = stubClipboard();
+  const whole = "W".repeat(20000);
+  vi.mocked(ipc.cellValue).mockResolvedValue({ t: "text", v: whole });
+  await truncatedTable();
   const block = { rows: [0, 1], cols: [2, 3] };
-  for (const f of ["tsv", "csv", "json"] as const) {
+  const expected = {
+    tsv: `100\t42\t0\t${whole}\t1.50\t\n101\t42\t1\tnote 1\t1.50\t`,
+    csv: `100,42,0,${whole},1.50,\r\n101,42,1,note 1,1.50,`,
+    json: null,
+    markdown: null,
+    insert: null,
+  } as const;
+  for (const f of ["tsv", "csv", "json", "markdown", "insert"] as const) {
+    clip.text = "";
     act(() => grid!.editing!.onContextMenu(1, 3, 5, 5, block));
     await userEvent.click(screen.getByRole("menuitem", { name: strings.grid.copyAs[f] }));
-    expect(await screen.findByText(strings.grid.copyTruncated(1))).toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: strings.grid.dismiss }));
+    await waitFor(() => expect(clip.text).not.toBe(""));
+    expect(clip.text).toContain(whole);
+    expect(clip.text).not.toContain("abc");
+    if (expected[f]) expect(clip.text).toBe(expected[f]);
+    expect(clip.text).not.toContain("-- truncated value");
+    expect(await screen.findByText(strings.grid.copyLoaded(1))).toBeInTheDocument();
   }
-  act(() => grid!.editing!.onContextMenu(1, 3, 5, 5, block));
-  await userEvent.click(screen.getByRole("menuitem", { name: strings.grid.copyAs.insert }));
-  await waitFor(() => expect(clip.text).toContain("-- truncated value"));
-  expect(screen.queryByText(strings.grid.copyTruncated(1))).toBeNull();
+  expect(ipc.cellValue).toHaveBeenCalledWith("w1", obj, expect.anything(), "note");
+  // Copy selected cells (and Ctrl+C, which the grid routes there): the same.
+  clip.text = "";
+  act(() => grid!.onCopyCells!({ rows: [0], cols: [3] }));
+  await waitFor(() => expect(clip.text).toBe(whole));
+});
+
+test("while a truncated value loads the copy says so; then it says it was loaded in full", async () => {
+  const clip = stubClipboard();
+  let resolve!: (v: CellValue) => void;
+  vi.mocked(ipc.cellValue).mockReturnValue(new Promise<CellValue>((r) => (resolve = r)));
+  await truncatedTable();
+  act(() => grid!.onCopyCells!({ rows: [0], cols: [3] }));
+  expect(screen.getByRole("status")).toHaveTextContent(strings.grid.copyLoading(1));
+  expect(clip.writeText).not.toHaveBeenCalled();
+  await act(async () => resolve({ t: "text", v: "whole" }));
+  await waitFor(() => expect(clip.text).toBe("whole"));
+  expect(screen.getByRole("status")).toHaveTextContent(strings.grid.copyLoaded(1));
+});
+
+test("a failed load is refused: nothing copied, the notice says why", async () => {
+  const clip = stubClipboard();
+  clip.text = "before";
+  vi.mocked(ipc.cellValue).mockRejectedValue({ kind: "db", message: "connection lost" });
+  await truncatedTable();
+  act(() => grid!.onCopyCells!({ rows: [0], cols: [3] }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(strings.grid.copyRefused.failed("connection lost"));
+  expect(clip.text).toBe("before");
+  expect(clip.writeText).not.toHaveBeenCalled();
+});
+
+test("the backend's size refusal reads as a copy refusal; no Copy anyway where the value can be loaded", async () => {
+  const clip = stubClipboard();
+  vi.mocked(ipc.cellValue).mockRejectedValue({ kind: "invalid", message: "value too large to edit (20 MB)" });
+  await truncatedTable();
+  act(() => grid!.onCopyCells!({ rows: [0], cols: [3] }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(strings.grid.copyRefused.valueTooLarge);
+  expect(screen.queryByRole("button", { name: /Copy anyway/ })).toBeNull();
+  expect(clip.writeText).not.toHaveBeenCalled();
+});
+
+test("the notice never stays on Loading: a clipboard write() that throws or rejects ends with a final message", async () => {
+  const clip = stubClipboard();
+  vi.mocked(ipc.cellValue).mockResolvedValue({ t: "text", v: "whole" });
+  // An engine that refuses promise values in ClipboardItem: writeText after the load.
+  vi.stubGlobal(
+    "ClipboardItem",
+    class {
+      constructor() {
+        throw new TypeError("unsupported");
+      }
+    },
+  );
+  onTestFinished(() => void vi.unstubAllGlobals());
+  const withWrite = Object.assign(clip, { write: vi.fn() });
+  await truncatedTable();
+  act(() => grid!.onCopyCells!({ rows: [0], cols: [3] }));
+  await waitFor(() => expect(clip.text).toBe("whole"));
+  expect(screen.getByRole("status")).toHaveTextContent(strings.grid.copyLoaded(1));
+  // write() refused after the load (WebKit: the clipboard changed meanwhile): an error, not
+  // "Loading…", and no writeText over the newer content.
+  vi.stubGlobal("ClipboardItem", class {});
+  withWrite.write = vi.fn(async () => Promise.reject(new DOMException("the clipboard changed", "NotAllowedError")));
+  clip.writeText.mockClear();
+  act(() => grid!.onCopyCells!({ rows: [0], cols: [3] }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(strings.grid.copyFailed("the clipboard changed"));
+  expect(screen.queryByText(strings.grid.copyLoading(1))).toBeNull();
+  expect(clip.writeText).not.toHaveBeenCalled();
+});
+
+test("a value longer than the copy cap is refused without loading it", async () => {
+  const clip = stubClipboard();
+  await truncatedTable(COPY_LOAD_MAX_CHARS + 1);
+  act(() => grid!.onCopyCells!({ rows: [0, 1], cols: [3] }));
+  expect(screen.getByRole("alert")).toHaveTextContent(strings.grid.copyRefused.tooLarge(1, COPY_LOAD_MAX_CHARS));
+  expect(ipc.cellValue).not.toHaveBeenCalled();
+  expect(clip.writeText).not.toHaveBeenCalled();
+});
+
+test("a copy made while a load is pending wins: the late load never overwrites it", async () => {
+  const clip = stubClipboard();
+  let resolve!: (v: CellValue) => void;
+  vi.mocked(ipc.cellValue).mockReturnValue(new Promise<CellValue>((r) => (resolve = r)));
+  await truncatedTable();
+  act(() => grid!.onCopyCells!({ rows: [0], cols: [3] }));
+  act(() => grid!.onCopyCells!({ rows: [1], cols: [3] }));
+  await waitFor(() => expect(clip.text).toBe("note 1"));
+  await act(async () => resolve({ t: "text", v: "whole" }));
+  await new Promise((r) => setTimeout(r, 0));
+  expect(clip.text).toBe("note 1");
+  expect(clip.writeText).toHaveBeenCalledTimes(1);
+  expect(screen.queryByText(strings.grid.copyLoaded(1))).toBeNull();
+});
+
+test("a copy elsewhere (a clipboard event) or Dismiss cancels a pending load", async () => {
+  const clip = stubClipboard();
+  const resolvers: ((v: CellValue) => void)[] = [];
+  vi.mocked(ipc.cellValue).mockImplementation(() => new Promise<CellValue>((r) => resolvers.push(r)));
+  await truncatedTable();
+  act(() => grid!.onCopyCells!({ rows: [0], cols: [3] }));
+  act(() => void document.dispatchEvent(new Event("copy", { bubbles: true })));
+  expect(screen.queryByRole("status")).toBeNull();
+  await act(async () => resolvers[0]({ t: "text", v: "whole" }));
+  act(() => grid!.onCopyCells!({ rows: [0], cols: [3] }));
+  await userEvent.click(screen.getByRole("button", { name: strings.grid.dismiss }));
+  await act(async () => resolvers[1]({ t: "text", v: "whole" }));
+  await new Promise((r) => setTimeout(r, 0));
+  expect(clip.writeText).not.toHaveBeenCalled();
 });
 
 test("a Duplicate row finishing while a menu is open: the menu still acts on its own record", async () => {
@@ -1558,6 +1709,28 @@ test("a cancelled commit (the toolbar's Cancel) wrote nothing; the bottom bar sa
   expect(pending().count("t1")).toBe(1);
 });
 
+test("a cancel that does not stop the commit is said while it runs, without claiming anything about the commit (#437)", async () => {
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  let reject: (e: unknown) => void = () => {};
+  vi.mocked(ipc.changesApply).mockReturnValue(new Promise((_, r) => (reject = r)));
+  const timedOut = { kind: "connection", message: "cancel timed out: the statement is still running" };
+  vi.mocked(ipc.changesCancel).mockRejectedValueOnce(timedOut);
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(grid?.editing?.model.cell(1, 3).editable).toBe(true));
+  act(() => grid!.editing!.onEdit(1, 3, "changed"));
+  act(() => void pending().commit("t1", "w1", obj));
+  await act(() => pending().cancelCommit("t1", "w1"));
+  expect(screen.getByRole("alert")).toHaveTextContent(strings.grid.cancelCommitFailed(timedOut.message));
+  // The commit still runs: nothing about what it wrote yet.
+  expect(screen.getByTestId("footer-range")).toHaveTextContent(strings.grid.committing);
+  expect(screen.queryByText(strings.grid.nothingWritten)).toBeNull();
+  // It ends: its own outcome replaces the cancel failure.
+  await act(async () => reject({ kind: "query", message: "deadlock detected" }));
+  expect(screen.queryByText(strings.grid.cancelCommitFailed(timedOut.message))).toBeNull();
+  expect(screen.getByText(strings.grid.commitFailed("deadlock detected"))).toBeInTheDocument();
+});
+
 test("a commit that lost its connection never claims nothing was written; reload, then commit again", async () => {
   vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
   vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
@@ -1640,13 +1813,13 @@ async function refusedCommit() {
 
 test("a protected connection asks to confirm the commit, showing one SQL per change; Run resends the same list", async () => {
   const changes = await refusedCommit();
-  vi.mocked(ipc.changesPreview).mockImplementation(async (_w, _o, list) =>
+  vi.mocked(ipc.changesPreview).mockImplementation(async (_w, _db, _o, list) =>
     list.length === 2 ? ["UPDATE order_lines SET note = 'changed'", "INSERT INTO order_lines DEFAULT VALUES"] : [],
   );
   await userEvent.click(screen.getByRole("button", { name: commitName }));
   const dialog = await screen.findByRole("dialog");
-  expect(ipc.changesApply).toHaveBeenCalledWith("w1", obj, changes, false);
-  expect(ipc.changesPreview).toHaveBeenLastCalledWith("w1", obj, changes);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, obj, changes, false);
+  expect(ipc.changesPreview).toHaveBeenLastCalledWith("w1", null, obj, changes);
   expect(within(dialog).getByText(strings.safety.dialogIntro("Billing", "PROD"))).toBeInTheDocument();
   expect(within(dialog).getByText("UPDATE order_lines SET note = 'changed'")).toBeInTheDocument();
   expect(within(dialog).getByText("INSERT INTO order_lines DEFAULT VALUES")).toBeInTheDocument();
@@ -1656,7 +1829,7 @@ test("a protected connection asks to confirm the commit, showing one SQL per cha
   vi.mocked(ipc.changesApply).mockResolvedValueOnce(applied);
   await userEvent.click(within(dialog).getByRole("button", { name: strings.safety.confirmRun }));
   expect(ipc.changesApply).toHaveBeenCalledTimes(2);
-  expect(ipc.changesApply).toHaveBeenLastCalledWith("w1", obj, changes, true);
+  expect(ipc.changesApply).toHaveBeenLastCalledWith("w1", null, obj, changes, true);
   await waitFor(() => expect(pending().count("t1")).toBe(0));
   expect(screen.queryByRole("dialog")).toBeNull();
 });
@@ -2515,7 +2688,7 @@ test("confirmation_lists_every_statement", async () => {
   const dialog = await screen.findByRole("dialog");
   // Unconfirmed, with the plan the user was shown.
   expect(ipc.structureApply).toHaveBeenCalledTimes(1);
-  expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, false, {
+  expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", null, obj, ops, false, {
     statements: STRUCTURE_SQL,
     transactional: true,
     notes: [],
@@ -2550,13 +2723,13 @@ test("confirmation_lists_every_statement", async () => {
   vi.mocked(ipc.structureApply).mockRejectedValueOnce({ kind: "confirmationRequired", message: "0,1" });
   await user.click(screen.getByRole("button", { name: commitName }));
   const again = await screen.findByRole("dialog");
-  expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, false, asked);
+  expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", null, obj, ops, false, asked);
   vi.mocked(ipc.structureApply).mockResolvedValueOnce(structureApplied);
   await user.click(within(again).getByRole("button", { name: strings.safety.confirmRun }));
   expect(ipc.structureApply).toHaveBeenCalledTimes(3);
   // The whole plan of the question goes back, the very object the backend answered.
-  expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, true, asked);
-  expect(vi.mocked(ipc.structureApply).mock.lastCall?.[4]).toBe(asked);
+  expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", null, obj, ops, true, asked);
+  expect(vi.mocked(ipc.structureApply).mock.lastCall?.[5]).toBe(asked);
   await waitFor(() => expect(pending().count("t1")).toBe(0));
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(screen.queryByRole("region", { name: sc.title(2) })).toBeNull();
@@ -2578,7 +2751,7 @@ test("the question is never confirmed by the UI on its own: confirmed goes out o
   await user.keyboard("{Escape}");
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(dialog).not.toBeInTheDocument();
-  for (const call of vi.mocked(ipc.structureApply).mock.calls) expect(call[3]).toBe(false);
+  for (const call of vi.mocked(ipc.structureApply).mock.calls) expect(call[4]).toBe(false);
 });
 
 test("grid_reloads_table_info_after_a_structure_commit", async () => {
@@ -2700,7 +2873,7 @@ test("the confirmation of a structure commit shows hidden characters as marked e
   // Display only: Run passes back the plan as the backend answered it.
   vi.mocked(ipc.structureApply).mockResolvedValueOnce(structureApplied);
   await user.click(within(dialog).getByRole("button", { name: strings.safety.confirmRun }));
-  expect(vi.mocked(ipc.structureApply).mock.lastCall?.[4]).toBe(asked);
+  expect(vi.mocked(ipc.structureApply).mock.lastCall?.[5]).toBe(asked);
   expect(asked.statements[0]).toBe(sql);
 });
 

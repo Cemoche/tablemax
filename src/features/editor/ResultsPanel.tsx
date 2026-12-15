@@ -1,11 +1,13 @@
 import { CircleAlert } from "lucide-react";
-import { type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
+import { type KeyboardEvent, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useEffectiveShortcut } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
 import { type Dialect, MAX_RESULT_ROWS, MAX_RESULT_SETS, type ResultSet, type StatementOutcome } from "../../lib/types";
 import type { QueryRun } from "../../stores/queryRuns";
+import { StatusText } from "../chrome/StatusText";
 import { ResultGrid } from "../grid/ResultGrid";
+import { type RowKey, useWindowedList } from "./useWindowedList";
 
 type View = "data" | "message";
 
@@ -13,6 +15,10 @@ const tabClass = (selected: boolean) =>
   `flex h-6 items-center rounded-md px-2.5 text-sm outline-none focus-visible:focus-ring ${
     selected ? "bg-seg-sel text-text" : "text-text-2 hover:bg-seg-sel"
   }`;
+
+/** A button of the results' header (Copy all messages): the tabs' size, never a fill. */
+const headerButton =
+  "flex h-6 shrink-0 items-center rounded-md px-2.5 text-sm text-text-2 outline-none hover:bg-seg-sel focus-visible:focus-ring";
 
 /**
  * ← / → (Home / End) between the tabs of a tab list, choosing as they go (automatic
@@ -36,13 +42,166 @@ function onTabListKey(e: KeyboardEvent<HTMLElement>) {
 const MESSAGE_SQL_MAX = 2000;
 
 /** A statement's SQL as Message shows it above its outcome (#156): trimmed, cut when very long. */
-function StatementSql({ text }: { text: string | undefined }) {
+function shownSql(text: string | undefined): string | null {
   const sql = text?.trim();
   if (!sql) return null;
+  return sql.length > MESSAGE_SQL_MAX ? strings.query.sqlCut(sql.slice(0, MESSAGE_SQL_MAX)) : sql;
+}
+
+/** One line of the Message view, as text: what is drawn and what "Copy all messages" copies. */
+interface MessageLine {
+  text: string;
+  /** The error: drawn as an alert. */
+  alert?: boolean;
+  /** A note of the run (running, cancelled, the reconnect hint): secondary text. */
+  note?: boolean;
+  /** Running / cancelled: drawn in the polite live region (StatusText), announced once. */
+  status?: boolean;
+}
+
+/** One entry of the Message view: a statement (1-based `stmt`), its SQL as shown, its lines. */
+interface MessageItem {
+  key: RowKey;
+  stmt: number;
+  sql: string | null;
+  lines: MessageLine[];
+  /** The statement the run failed at (always the last entry). */
+  failed?: boolean;
+}
+
+/** From this many entries the Message list is windowed; below, every entry is drawn as ever. */
+export const MESSAGE_WINDOW_FROM = 60;
+/** The space between two entries (`gap-2`); a windowed row adds it after itself. */
+const MESSAGE_GAP = 8;
+/** "Copy all messages" stops before going past this many bytes (UTF-8). */
+export const MESSAGE_COPY_MAX = 1024 * 1024;
+
+function Line({ line }: { line: MessageLine }) {
+  if (line.alert)
+    return (
+      <p role="alert" className="break-words text-danger-text">
+        {line.text}
+      </p>
+    );
+  return <p className={line.note ? "text-text-2" : undefined}>{line.text}</p>;
+}
+
+function Entry({ item }: { item: MessageItem }) {
   return (
-    <pre className="whitespace-pre-wrap break-words text-text-2">
-      {sql.length > MESSAGE_SQL_MAX ? strings.query.sqlCut(sql.slice(0, MESSAGE_SQL_MAX)) : sql}
-    </pre>
+    <>
+      {item.sql !== null && <pre className="whitespace-pre-wrap break-words text-text-2">{item.sql}</pre>}
+      {item.lines.map((line, n) => (
+        <Line key={n} line={line} />
+      ))}
+    </>
+  );
+}
+
+/**
+ * The text "Copy all messages" puts on the clipboard: one block per entry, in order (`#n`,
+ * its SQL as the list shows it, cut the same way, then its lines), then the run's own lines;
+ * nothing the list does not show. Past `max` bytes (UTF-8) it cuts from the MIDDLE: the
+ * failed entry (the last one, the thing pasted into a ticket) and the run's own lines are
+ * always kept, the first entries fill the rest, and one line saying how many entries were
+ * left out stands where they were. `copied` counts the entries in the text.
+ */
+export function messagesText(items: MessageItem[], trailing: MessageLine[], max = MESSAGE_COPY_MAX) {
+  const enc = new TextEncoder();
+  const blockOf = (it: MessageItem) =>
+    [`#${it.stmt}`, ...(it.sql === null ? [] : [it.sql]), ...it.lines.map((l) => l.text)].join("\n");
+  const sizeOf = (block: string) => enc.encode(block).length + 2;
+  const last = items[items.length - 1] as MessageItem | undefined;
+  const kept = last?.failed ? last : undefined;
+  const head = kept ? items.slice(0, -1) : items;
+  const tail: string[] = [];
+  if (kept) tail.push(blockOf(kept));
+  if (trailing.length > 0) tail.push(trailing.map((l) => l.text).join("\n"));
+  // Room for the kept blocks and for the line that says what was left out.
+  let size = tail.reduce((n, b) => n + sizeOf(b), 0) + sizeOf(strings.query.messagesCopyCut(items.length));
+  const blocks: string[] = [];
+  for (const it of head) {
+    const block = blockOf(it);
+    if (size + sizeOf(block) > max) break;
+    blocks.push(block);
+    size += sizeOf(block);
+  }
+  const left = head.length - blocks.length;
+  if (left > 0) blocks.push(strings.query.messagesCopyCut(left));
+  blocks.push(...tail);
+  return { text: blocks.join("\n\n"), copied: items.length - left, total: items.length };
+}
+
+/**
+ * The Message view: one `<li>` per statement, then the run's own lines (running, cancelled,
+ * an error with no statement). ONE scroller and one list whatever the number of entries, so
+ * a streaming run that crosses `MESSAGE_WINDOW_FROM` keeps its scroll position, its rows and
+ * a text selection. Below that, the entries are drawn as ever (a plain list, every entry,
+ * measured but not placed). From it the list is windowed (#434): only the entries near the
+ * viewport are in the DOM, each carrying `aria-setsize` / `aria-posinset`; the scroller is a
+ * named region and a Tab stop then, so the arrow / Page / Home / End keys scroll it natively;
+ * a run that failed keeps its failed entry (the last one) in view until the user scrolls.
+ */
+function MessageView({
+  run,
+  items,
+  trailing,
+  labelledBy,
+}: {
+  run: QueryRun;
+  items: MessageItem[];
+  trailing: MessageLine[];
+  labelledBy: string;
+}) {
+  const keys = useMemo(() => items.map((it) => it.key), [items]);
+  const windowed = items.length >= MESSAGE_WINDOW_FROM;
+  const { scroller, indices, total, offsets, measure, pin, onScroll, onWheel, onTouchStart, onPointerDown, onKeyDown } =
+    useWindowedList(keys, {
+    gap: MESSAGE_GAP,
+    enabled: windowed,
+  });
+  // The run stopped on an error: bring the failed statement (the last entry) into view.
+  const failed = windowed && run.error?.index != null;
+  const lastIndex = items.length - 1;
+  useLayoutEffect(() => {
+    if (failed) pin(lastIndex);
+  }, [failed, lastIndex, pin]);
+  return (
+    <div
+      ref={scroller}
+      onScroll={onScroll}
+      onWheel={onWheel}
+      onTouchStart={onTouchStart}
+      onPointerDown={onPointerDown}
+      onKeyDown={onKeyDown}
+      // A scroll container with no focusable child must be a Tab stop to scroll by keyboard.
+      {...(windowed && { tabIndex: 0, role: "region", "aria-labelledby": labelledBy })}
+      className={`min-h-0 flex-1 overflow-auto px-3 py-2 font-mono text-sm${
+        windowed ? " outline-none [overflow-anchor:none] focus-visible:focus-ring" : ""
+      }`}
+    >
+      <ol className={windowed ? "relative" : "flex flex-col gap-2"} style={windowed ? { height: total } : undefined}>
+        {(windowed ? indices : items.map((_, i) => i)).map((i) => (
+          <li
+            key={items[i].key}
+            ref={measure(items[i].key)}
+            {...(windowed && {
+              "aria-setsize": items.length,
+              "aria-posinset": i + 1,
+              className: "absolute inset-x-0",
+              style: { top: offsets[i] },
+            })}
+          >
+            <Entry item={items[i]} />
+          </li>
+        ))}
+      </ol>
+      <StatusText text={trailing.find((l) => l.status)?.text} className="text-text-2" />
+      {trailing
+        .filter((l) => !l.status)
+        .map((line, n) => (
+          <Line key={n} line={line} />
+        ))}
+    </div>
   );
 }
 
@@ -99,6 +258,13 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
   const [errorSeen, setErrorSeen] = useState<number | null>(null);
   const runShortcut = useEffectiveShortcut("editor.run");
   const uid = useId();
+  /** What "Copy all messages" did, for the run it did it in; gone after a few seconds. */
+  const [copy, setCopy] = useState<{ run: number; text: string } | null>(null);
+  useEffect(() => {
+    if (!copy) return;
+    const id = setTimeout(() => setCopy(null), 3000);
+    return () => clearTimeout(id);
+  }, [copy]);
 
   const sets: ShownSet[] = run
     ? run.results.flatMap((r) => {
@@ -140,6 +306,25 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
   const received = failedAt === null ? undefined : run.results.find((r) => r.index === failedAt);
   const receivedSets = received ? setsOf(received.outcome) : [];
   const rowsIn = (all: ResultSet[]) => all.reduce((n, set) => n + set.rows.length, 0);
+  /** What one statement did, as Message words it (#156). */
+  const statementLine = (r: (typeof run.results)[number]) => {
+    const all = setsOf(r.outcome);
+    if (all.length > 1) {
+      const cap = all.some((set) => set.truncated) ? MAX_RESULT_ROWS : null;
+      return strings.query.statementSets(r.index + 1, all.length, rowsIn(all), r.outcome.elapsedMs, cap);
+    }
+    if (r.outcome.result) {
+      const { rows, truncated } = r.outcome.result;
+      return strings.query.statementRows(r.index + 1, rows.length, r.outcome.elapsedMs, truncated);
+    }
+    return r.outcome.rowsAffected === null
+      ? strings.query.done(r.index + 1, r.outcome.elapsedMs)
+      : strings.query.rowsAffected(r.index + 1, r.outcome.rowsAffected, r.outcome.elapsedMs);
+  };
+  // Announced once, when the run has ended well: the last statement's line, never one per statement.
+  const lastDone = ordered.length > 0 ? ordered[ordered.length - 1] : undefined;
+  const finished = !run.running && !run.cancelled && !run.error && lastDone;
+  const doneSummary = finished ? strings.query.runFinished(statementLine(lastDone)) : null;
   // A set of a statement that sent several, or sent before an error, says which one it is.
   const setHeader =
     active && result && (active.of > 1 || active.index === failedAt)
@@ -154,8 +339,56 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
         )
       : null;
 
+  // Each statement that ran or failed: its SQL, then what it did (#156). Keys hold the run:
+  // a height measured in one run is never taken for another.
+  const messageItems: MessageItem[] = ordered
+    .filter((r) => r !== received)
+    .map((r) => {
+      const dropped = r.outcome.setsDropped ?? 0;
+      const lines: MessageLine[] = [
+        {
+          text: statementLine(r),
+        },
+      ];
+      if (dropped > 0) lines.push({ text: strings.query.setsDropped(r.index + 1, dropped, MAX_RESULT_SETS) });
+      // A command that also returned rows (a PostgreSQL rule's SELECT, a CALL that ended with a write): its own count too.
+      if (r.outcome.result && r.outcome.rowsAffected !== null)
+        lines.push({ text: strings.query.rowsAffected(r.index + 1, r.outcome.rowsAffected, r.outcome.elapsedMs) });
+      return { key: `${run.id}:${r.index}`, stmt: r.index + 1, sql: shownSql(run.statements[r.index]), lines };
+    });
+  if (run.error && failedAt !== null) {
+    const lines: MessageLine[] = [];
+    if (receivedSets.length > 0)
+      lines.push({ text: strings.query.receivedBeforeError(failedAt + 1, receivedSets.length, rowsIn(receivedSets)) });
+    lines.push({ text: strings.query.failed(failedAt + 1, run.error.message), alert: true });
+    // Its own key: the statement's partial result it replaces never lends it its height.
+    messageItems.push({
+      key: `${run.id}:failed`,
+      stmt: failedAt + 1,
+      sql: shownSql(run.statements[failedAt]),
+      lines,
+      failed: true,
+    });
+  }
+  const trailing: MessageLine[] = [];
+  if (run.running) trailing.push({ text: strings.query.running, note: true, status: true });
+  if (run.cancelled) trailing.push({ text: strings.query.cancelled, note: true, status: true });
+  if (run.error && run.error.index === null) trailing.push({ text: strings.query.failedNoIndex(run.error.message), alert: true });
+  if (run.error?.kind === "connectionLost") trailing.push({ text: strings.query.connectionLostHint, note: true });
+
+  const copyAll = async () => {
+    const { text, copied, total } = messagesText(messageItems, trailing);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopy({ run: run.id, text: strings.query.messagesCopied(copied, total, run.running) });
+    } catch {
+      setCopy({ run: run.id, text: strings.query.messagesCopyFailed });
+    }
+  };
+
   return (
     <div className="flex h-full min-h-0 flex-col bg-content">
+      <StatusText text={doneSummary} srOnly />
       <div
         role="tablist"
         aria-label={strings.query.resultsLabel}
@@ -186,6 +419,19 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
           <span className="ml-auto truncate text-sm text-text-2">
             {setHeader ?? strings.query.resultHeader(result.rows.length, active.outcome.elapsedMs, result.truncated)}
           </span>
+        )}
+        {view === "message" && (
+          <div className="ml-auto flex min-w-0 items-center gap-2">
+            {/* A live region mounted empty, then filled: what a screen reader announces. */}
+            <span aria-live="polite" aria-atomic="true" className="truncate text-sm text-text-2">
+              {copy?.run === run.id ? copy.text : ""}
+            </span>
+            {messageItems.length > 0 && (
+              <button type="button" onClick={() => void copyAll()} className={headerButton}>
+                {strings.query.copyAllMessages}
+              </button>
+            )}
+          </div>
         )}
       </div>
       <div
@@ -240,70 +486,14 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
                 />
               </div>
             ) : (
-              <p className="p-3 text-sm text-text-2">{run.running ? strings.query.running : strings.query.noData}</p>
+              <StatusText
+                text={run.running ? strings.query.running : strings.query.noData}
+                className="p-3 text-sm text-text-2"
+              />
             )}
           </>
         ) : (
-          <div className="min-h-0 flex-1 overflow-auto px-3 py-2 font-mono text-sm">
-            {/* Each statement that ran or failed: its SQL, then what it did (#156). */}
-            <ol className="flex flex-col gap-2">
-              {ordered
-                .filter((r) => r !== received)
-                .map((r) => {
-                  const all = setsOf(r.outcome);
-                  const dropped = r.outcome.setsDropped ?? 0;
-                  return (
-                    <li key={r.index}>
-                      <StatementSql text={run.statements[r.index]} />
-                      <p>
-                        {all.length > 1
-                          ? strings.query.statementSets(
-                              r.index + 1,
-                              all.length,
-                              rowsIn(all),
-                              r.outcome.elapsedMs,
-                              all.some((set) => set.truncated) ? MAX_RESULT_ROWS : null,
-                            )
-                          : r.outcome.result
-                            ? strings.query.statementRows(
-                                r.index + 1,
-                                r.outcome.result.rows.length,
-                                r.outcome.elapsedMs,
-                                r.outcome.result.truncated,
-                              )
-                            : r.outcome.rowsAffected === null
-                              ? strings.query.done(r.index + 1, r.outcome.elapsedMs)
-                              : strings.query.rowsAffected(r.index + 1, r.outcome.rowsAffected, r.outcome.elapsedMs)}
-                      </p>
-                      {dropped > 0 && <p>{strings.query.setsDropped(r.index + 1, dropped, MAX_RESULT_SETS)}</p>}
-                      {/* A command that also returned rows (a PostgreSQL rule's SELECT, a CALL that ended with a write): its own count too. */}
-                      {r.outcome.result && r.outcome.rowsAffected !== null && (
-                        <p>{strings.query.rowsAffected(r.index + 1, r.outcome.rowsAffected, r.outcome.elapsedMs)}</p>
-                      )}
-                    </li>
-                  );
-                })}
-              {run.error && failedAt !== null && (
-                <li>
-                  <StatementSql text={run.statements[failedAt]} />
-                  {receivedSets.length > 0 && (
-                    <p>{strings.query.receivedBeforeError(failedAt + 1, receivedSets.length, rowsIn(receivedSets))}</p>
-                  )}
-                  <p role="alert" className="break-words text-danger-text">
-                    {strings.query.failed(failedAt + 1, run.error.message)}
-                  </p>
-                </li>
-              )}
-            </ol>
-            {run.running && <p className="text-text-2">{strings.query.running}</p>}
-            {run.cancelled && <p className="text-text-2">{strings.query.cancelled}</p>}
-            {run.error && failedAt === null && (
-              <p role="alert" className="break-words text-danger-text">
-                {strings.query.failedNoIndex(run.error.message)}
-              </p>
-            )}
-            {run.error?.kind === "connectionLost" && <p className="text-text-2">{strings.query.connectionLostHint}</p>}
-          </div>
+          <MessageView run={run} items={messageItems} trailing={trailing} labelledBy={`${uid}-message`} />
         )}
       </div>
     </div>

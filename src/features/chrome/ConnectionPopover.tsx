@@ -1,4 +1,5 @@
 import { type ReactNode, useEffect, useRef } from "react";
+import { connectionEndpoint } from "../connections/connectionDraft";
 import { strings } from "../../lib/strings";
 import type { ConnectionConfig, Dialect } from "../../lib/types";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
@@ -69,7 +70,7 @@ export function ConnectionPopover({ workspace, cfg, align, onClose, onEditConnec
     rows.push([p.file, cfg?.sqlitePath || p.none]);
   } else {
     if (cfg) {
-      const host = `${cfg.host}:${cfg.port}`;
+      const host = connectionEndpoint(cfg) || p.none;
       rows.push([p.host, cfg.ssh ? `${host} ${p.overSsh(cfg.ssh.host)}` : host]);
       rows.push([p.user, cfg.user || p.none]);
     }
@@ -118,7 +119,7 @@ export function ConnectionPopover({ workspace, cfg, align, onClose, onEditConnec
       role="dialog"
       aria-label={p.label}
       tabIndex={-1}
-      className={`absolute top-full z-50 mt-1.5 w-80 rounded-lg border border-pill-border bg-content p-3 font-sans text-sm whitespace-normal text-text shadow-lg outline-none ${
+      className={`absolute top-full z-popover mt-1.5 w-80 rounded-lg border border-pill-border bg-content p-3 font-sans text-sm whitespace-normal text-text shadow-lg outline-none ${
         align === "center" ? "left-1/2 -translate-x-1/2" : "left-0"
       }`}
     >

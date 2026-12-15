@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, test, vi } from "vitest";
 import { strings } from "../../lib/strings";
 import { type WindowCloseRequest, useWindowClose } from "../../stores/windowClose";
+import { zLayer } from "../../test/zLayer";
 import { useWorkspaces } from "../../stores/workspaces";
 import { CloseConfirm } from "./CloseConfirm";
 import * as focus from "./focusActiveTab";
@@ -157,18 +158,22 @@ test("sits above Settings and the other modal dialogs, and after the tab questio
   ask(req());
   render(
     <div>
-      <div className="fixed inset-0 z-50" data-testid="settings" />
+      <div className="fixed inset-0 z-modal" data-testid="settings" />
       <CloseConfirm />
     </div>,
   );
   const dialogs = await screen.findAllByRole("dialog");
   expect(dialogs).toHaveLength(2);
   const overlay = (el: HTMLElement) => el.parentElement as HTMLElement;
-  const window_ = dialogs.find((d) => d.getAttribute("aria-label") === w.closeTitle) as HTMLElement;
+  const window_ = dialogs.find((d) => d.getAttribute("aria-labelledby") && d.querySelector("h2")?.textContent === w.closeTitle) as HTMLElement;
   const tab = dialogs.find((d) => d !== window_) as HTMLElement;
-  // The level of Settings (z-50), not the confirmation level, and later in the document.
-  expect(overlay(window_)).toHaveClass("z-50");
-  expect(overlay(tab)).toHaveClass("z-30");
+  // The window question has its own layer, above the tab question's confirmation layer (and
+  // Settings' modal layer); the scale's order is checked in zIndex.test.ts.
+  expect(overlay(window_)).toHaveClass("z-system");
+  expect(overlay(tab)).toHaveClass("z-confirm");
+  // Numerically: window question > tab question > Settings.
+  expect(zLayer(overlay(window_))).toBeGreaterThan(zLayer(overlay(tab)));
+  expect(zLayer(overlay(tab))).toBeGreaterThan(zLayer(screen.getByTestId("settings")));
   expect(overlay(tab).compareDocumentPosition(overlay(window_)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });
 

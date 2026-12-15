@@ -6,7 +6,7 @@ const p = strings.grid.pagePopover;
 
 /** The popovers of the bottom bar: above their trigger, the bar's look. */
 export const popoverBox =
-  "absolute bottom-full z-30 mb-1.5 rounded-lg border border-pill-border bg-pill p-2 text-sm text-text shadow-lg outline-none";
+  "absolute bottom-full z-popover mb-1.5 rounded-lg border border-pill-border bg-pill p-2 text-sm text-text shadow-lg outline-none";
 export const popoverField =
   "h-6 w-28 rounded-md border border-pill-border bg-search px-1.5 text-right font-mono text-sm text-text outline-none focus-visible:focus-ring-inset aria-invalid:border-danger";
 export const popoverButton =
