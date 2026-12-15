@@ -3,7 +3,24 @@ name: Portability
 # The code on Windows and macOS (spec distribution §3 A): clippy on both. vitest and tsc on
 # Windows are frontend-windows.yml (#626), which also runs on frontend pull requests. The
 # Linux checks stay in ci.yml. Rust tests on Windows and macOS: jobs
-# rust-tests-windows and rust-tests-macos (plan distribution-01, Tasks 2 and 3).
+# rust-tests-windows and macos (plan distribution-01, Tasks 2 and 3).
+#
+# One macOS job (#653). On 14 Dec 2026 one of the two macOS jobs of almost every run on main
+# (runs 49363219753 attempts 1 to 3, 49393155942, 49398311286, 49400757663) ended "cancelled"
+# 15 minutes after it was created, with no runner and no step run (runner_name empty, steps
+# empty, started_at = created_at). What the run data proves: (a) the job's annotation reads
+# "The job was not acquired by Runner of type hosted even after multiple attempts" plus the
+# notice "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer
+# queue times": GitHub gave up finding a hosted macOS arm64 runner, the workflow was not at
+# fault; (b) the same runs show macOS jobs that did get a runner after 5 and 10 minutes in the
+# queue, while the Windows jobs of the same runs started in 2 seconds; (c) the account has
+# the standard limits, 5 concurrent macOS jobs (docs.github.com, "Actions limits"), and
+# GitHub says macOS jobs "may take longer to start" in periods of high demand. Not
+# established: where the 15 minutes comes from. The documented queue limit (24 hours) is for
+# self-hosted runners; no GitHub document found gives 15 minutes for hosted ones, and which
+# of our own jobs held the 5 macOS slots at the time was not checked. So the workflow cannot
+# prevent the cancellation; it asks for half the macOS demand: clippy and the Rust tests share
+# one job, one runner, one checkout, one cache.
 #
 # When it runs: the account gets about 20 concurrent jobs (5 on macOS), and with ~30 pull
 # requests open, running these jobs on every pull request filled the queue for an hour.
@@ -36,10 +53,10 @@ on:
       - "src-tauri/tests/tableplus_import.rs"
       - "src-tauri/tests/safety.rs"
       - "src-tauri/tests/fixtures/tableplus/**"
-      # The real agent test rust-tests-macos runs (it came from the SSH agent workflow).
+      # The real agent test the macos job runs (it came from the SSH agent workflow).
       - "src-tauri/tests/ssh_agent_local.rs"
       # The termination hook of macOS (#526): its Objective-C code, and the test
-      # rust-tests-macos runs on a real AppKit application.
+      # macos job runs on a real AppKit application.
       - "src-tauri/src/terminate.rs"
       - "src-tauri/src/terminate/**"
       - "src-tauri/tests/macos_terminate.rs"
@@ -62,6 +79,16 @@ on:
 
 # One run per event and ref: a new push cancels the previous run of the same pull request
 # (and, on main, the run of the previous merge).
+#
+# Re-running a job of a run on main: GitHub's documentation says that when a run is queued
+# while another of the same group is in progress, it is "pending", and a newer queued run
+# replaces a pending one (`queue: single`, the default). That a re-run goes back to pending
+# in this group is what #653 reports; it is not established here. To get Portability on a
+# commit of main again, start `gh workflow run portability.yml --ref main` while that commit is
+# still the tip of main: a workflow_dispatch run has its own group (the event name is in it),
+# no push to main replaces it, and its head SHA is the commit, so `gh run list --commit`
+# (the release procedure) finds it. For an older commit there is no way in this file; the
+# commit is not the tip, and a later green run of main covers it.
 concurrency:
   group: portability-${{ github.event_name }}-${{ github.ref }}
   # Never cancelled on main: that run saves the cache the pull requests restore.
@@ -71,13 +98,10 @@ permissions:
   contents: read
 
 jobs:
+  # Windows only: the macOS clippy runs in the macos job below.
   clippy:
-    name: Clippy (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    name: Clippy (windows-latest)
+    runs-on: windows-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -88,7 +112,7 @@ jobs:
         with:
           workspaces: src-tauri
           # The runner label: windows-latest and a pinned windows-20xx share an OS type.
-          key: ${{ matrix.os }}
+          key: windows-latest
           # Saved from main only: a pull request's cache is scoped to it (10 GB limit).
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy, tests included (same command as the Linux backend job)
@@ -114,27 +138,42 @@ jobs:
       - name: Real Credential Manager (ignored keyring tests)
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib secrets::tests -- --ignored
 
-  rust-tests-macos:
-    # The same tests as rust-tests-windows, on APFS (names that differ only by case are one
+  macos:
+    # Clippy, then the same tests as rust-tests-windows, on one runner (#653: a job needs one
+    # of the 5 macOS slots of the account, and a queued one was cancelled by GitHub). The
+    # tests run on APFS (names that differ only by case are one
     # file, /var is a link to /private/var) and with Unix file modes; then the ignored tests
     # of the real OS keyring against a Keychain made for this job; then the ignored tests of
     # a real ssh-agent (SSH_AUTH_SOCK), which the SSH agent workflow used to run on a macOS
     # runner of its own.
-    name: Rust tests on macOS
+    name: Clippy and Rust tests (macos-latest)
     runs-on: macos-latest
-    timeout-minutes: 45
+    # The two old jobs had 45 minutes each; one run of the test steps takes about 10 minutes
+    # warm, clippy about 2.
+    timeout-minutes: 60
     env:
       TABLEMAX_TEST_AGENT_KEY_COMMENT: tablemax-ci
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0 (branch)
+        with:
+          components: clippy
+      # One cache for the job. The key is built from the job id (macos) and the runner, so it
+      # is new: the entries of the two old jobs stay in the repository until GitHub evicts
+      # them (7 days without a hit, or the 10 GB limit), and the first run on main saves the
+      # new one, which pull requests then restore (a pull request cannot save one that
+      # main restores). Until then, a run starts cold.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
           # Saved from main only: a pull request's cache is scoped to it (10 GB limit).
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Clippy, tests included (same command as the Linux backend job)
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      # Whatever clippy said, the tests are built and run: one run shows every failure.
       - name: Build the tests
         id: build
+        if: ${{ !cancelled() }}
         run: cargo test --manifest-path src-tauri/Cargo.toml --no-run --lib --test sqlite_driver --test persistence --test tableplus_import --test safety --test ssh_agent_local --test macos_terminate
       # macOS runners are the scarce ones (5 at a time for the whole account): once the
       # tests are built, every test step runs even when an earlier one failed, and cargo

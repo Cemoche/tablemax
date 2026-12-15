@@ -13,6 +13,8 @@
 #   TABLEMAX_TEST_MSSQL_PORT    SQL Server 2022 host port (default 14331)
 #   TABLEMAX_TEST_CLICKHOUSE_PORT      ClickHouse 25.8 HTTP host port   (default 18123)
 #   TABLEMAX_TEST_CLICKHOUSE_TLS_PORT  ClickHouse 25.8 HTTPS host port  (default 18443)
+#   TABLEMAX_TEST_REDIS_PORT           Redis 7 host port, plain        (default 63791)
+#   TABLEMAX_TEST_REDIS_TLS_PORT       Redis 7 host port, TLS          (default 63792)
 #
 # SQL Server is on demand (about 2 GB of RAM, an amd64-only image): `up` starts it, and `env`
 # prints its URLs, only with TABLEMAX_TEST_SQLSERVER=1. Without it the SQL Server tests skip.
@@ -28,6 +30,8 @@ export TABLEMAX_TEST_MONGO_PORT="${TABLEMAX_TEST_MONGO_PORT:-27117}"
 export TABLEMAX_TEST_MSSQL_PORT="${TABLEMAX_TEST_MSSQL_PORT:-14331}"
 export TABLEMAX_TEST_CLICKHOUSE_PORT="${TABLEMAX_TEST_CLICKHOUSE_PORT:-18123}"
 export TABLEMAX_TEST_CLICKHOUSE_TLS_PORT="${TABLEMAX_TEST_CLICKHOUSE_TLS_PORT:-18443}"
+export TABLEMAX_TEST_REDIS_PORT="${TABLEMAX_TEST_REDIS_PORT:-63791}"
+export TABLEMAX_TEST_REDIS_TLS_PORT="${TABLEMAX_TEST_REDIS_TLS_PORT:-63792}"
 
 # Where `env` points the TLS and SSH test material. It must match the running stack (every
 # checkout generates its own CA and keys), so: the checkout that owns the running stack of
@@ -59,6 +63,11 @@ MONGO_READER_URL="mongodb://reader:tablemax@127.0.0.1:${TABLEMAX_TEST_MONGO_PORT
 # tablemax_test only). Its HTTPS interface is on TABLEMAX_TEST_CLICKHOUSE_TLS_PORT, same host.
 CLICKHOUSE_URLS="http://tablemax:tablemax@127.0.0.1:${TABLEMAX_TEST_CLICKHOUSE_PORT}/tablemax_test"
 CLICKHOUSE_READER_URL="http://reader:tablemax@127.0.0.1:${TABLEMAX_TEST_CLICKHOUSE_PORT}/tablemax_test"
+# Redis 7, database 0: default (every right) and reader (+@read +@connection -@dangerous);
+# the TLS URL is the same server's TLS port.
+REDIS_URLS="redis://default:tablemax@127.0.0.1:${TABLEMAX_TEST_REDIS_PORT}/0"
+REDIS_READER_URL="redis://reader:tablemax@127.0.0.1:${TABLEMAX_TEST_REDIS_PORT}/0"
+REDIS_TLS_URL="rediss://default:tablemax@127.0.0.1:${TABLEMAX_TEST_REDIS_TLS_PORT}/0"
 # SQL Server (compose profile `sqlserver`): sa, and reader (db_datareader on tablemax_test
 # only); both created with the fake, documented test password.
 case "${TABLEMAX_TEST_SQLSERVER:-}" in
@@ -109,6 +118,9 @@ case "${1:-}" in
     echo "export TABLEMAX_TEST_CLICKHOUSE_URLS='${CLICKHOUSE_URLS}'"
     echo "export TABLEMAX_TEST_CLICKHOUSE_READER_URL='${CLICKHOUSE_READER_URL}'"
     echo "export TABLEMAX_TEST_CLICKHOUSE_TLS_PORT=${TABLEMAX_TEST_CLICKHOUSE_TLS_PORT}"
+    echo "export TABLEMAX_TEST_REDIS_URLS='${REDIS_URLS}'"
+    echo "export TABLEMAX_TEST_REDIS_READER_URL='${REDIS_READER_URL}'"
+    echo "export TABLEMAX_TEST_REDIS_TLS_URL='${REDIS_TLS_URL}'"
     echo "export TABLEMAX_TEST_TLS_DIR=${SECRETS_ROOT}/.test-secrets/tls"
     echo "export TABLEMAX_TEST_SSH=127.0.0.1:${TABLEMAX_TEST_SSH_PORT}"
     echo "export TABLEMAX_TEST_SSH_DIR=${SECRETS_ROOT}/.test-secrets/ssh"
