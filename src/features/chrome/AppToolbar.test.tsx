@@ -712,6 +712,17 @@ test("no traffic light space off macOS, nor under the macOS system title bar", a
   }
 });
 
+test("the SQL button on a disconnected workspace opens no tab and offers to connect (#371)", async () => {
+  const user = userEvent.setup();
+  setup(ws({ status: "disconnected" }));
+  const before = useWorkspaces.getState().workspaces[0].tabs.length;
+  await user.click(screen.getByRole("button", { name: t.sql }));
+  expect(useWorkspaces.getState().workspaces[0].tabs).toHaveLength(before);
+  expect(useWorkspaces.getState().queryTabAsk).toEqual({ wsId: "w1", request: {} });
+  expect(useWorkspaces.getState().connectRequest).toBeNull();
+  useWorkspaces.setState({ queryTabAsk: null });
+});
+
 test("toolbar buttons run their actions", async () => {
   const user = userEvent.setup();
   vi.mocked(ipc.catalogGet).mockResolvedValue({ schema: "public", tables: [] });
