@@ -68,6 +68,7 @@ const info = {
   connectionId: "c1",
   dialect: "postgres" as const,
   serverVersion: "16",
+  target: "server-1",
   database: "app",
   capabilities: sqlCapabilities("postgres"),
 };
