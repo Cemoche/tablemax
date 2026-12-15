@@ -74,7 +74,7 @@ vendored() {
     1) echo "$out"
        bad "Rust advisories (vendored crates)" "$(grep -c '^RUSTSEC-' <<<"$out") RustSec advisory(ies) cover a crate vendored under src-tauri/vendor, which cargo-deny does not check (see the log; port the fix to the copy)" ;;
     *) echo "$out"
-       bad "Vendored crates' advisories" "the RustSec database could not be read (see the log)" ;;
+       bad "Vendored crates' advisories" "the RustSec database or deny.toml could not be read, or the database is incomplete (see the log): rerun the job" ;;
   esac
 }
 

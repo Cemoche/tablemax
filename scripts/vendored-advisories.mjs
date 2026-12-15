@@ -5,11 +5,17 @@
 // the advisory database cargo-deny has just fetched: an advisory that covers the vendored
 // version fails the check like a cargo-deny finding. Remove a crate from VENDORED with its copy.
 //
-// Usage: node scripts/vendored-advisories.mjs <advisory-db-dir>
-// Exit 0: none; 1: advisories listed on stdout; 2: usage or unreadable database.
+// The advisory ids of deny.toml's `ignore` list are honoured, as cargo-deny does (an id or an
+// alias of the advisory): an advisory judged irrelevant is silenced in that one place.
+//
+// Usage: node scripts/vendored-advisories.mjs <advisory-db-dir> [deny.toml]
+// Exit 0: none; 1: advisories listed on stdout; 2: usage, unreadable or incomplete database.
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+
+/** Fewer crate folders than this: a database not (fully) fetched, refused (RustSec has 1000+). */
+export const MIN_CRATES = 100;
 
 /** Crates copied under src-tauri/vendor, at the version each copy is. */
 export const VENDORED = [{ name: "bson", version: "2.15.0" }];
@@ -91,6 +97,7 @@ export function parseAdvisory(text) {
   };
   return {
     id: string(advisory, "id"),
+    aliases: list(advisory, "aliases"),
     package: string(advisory, "package"),
     withdrawn: string(advisory, "withdrawn"),
     patched: list(versions, "patched"),
@@ -104,32 +111,53 @@ export function covers(advisory, version) {
   return ![...advisory.patched, ...advisory.unaffected].some((req) => matches(version, req));
 }
 
+/**
+ * The advisory ids of the `ignore` list of `[advisories]` in a deny.toml text: plain strings
+ * or `{ id = "…", reason = "…" }` entries (a `crate = …` entry ignores no id here).
+ */
+export function ignoredIds(denyToml) {
+  const text = denyToml
+    .split("\n")
+    .map((line) => line.replace(/^\s*#.*$/, ""))
+    .join("\n");
+  const section = /^\[advisories\]\s*$([\s\S]*?)(?=^\[|(?![\s\S]))/m.exec(text)?.[1] ?? "";
+  const list = /^ignore\s*=\s*\[([\s\S]*?)^\]/m.exec(section)?.[1] ?? "";
+  return [...list.matchAll(/(?:^|[[,{]|\bid\s*=)\s*"([A-Z]+-[\w-]+)"/gm)].map((m) => m[1]);
+}
+
 /** The advisories of `db` (a RustSec advisory-db checkout) that cover a vendored crate. */
-export function findAdvisories(db, vendored = VENDORED) {
-  if (!existsSync(join(db, "crates")) || !statSync(join(db, "crates")).isDirectory()) {
+export function findAdvisories(db, { vendored = VENDORED, ignore = [] } = {}) {
+  const crates = join(db, "crates");
+  if (!existsSync(crates) || !statSync(crates).isDirectory()) {
     throw new Error(`not an advisory database: ${db}`);
+  }
+  const count = readdirSync(crates).length;
+  if (count < MIN_CRATES) {
+    throw new Error(`incomplete advisory database (${count} crates, at least ${MIN_CRATES} expected): ${db}`);
   }
   const found = [];
   for (const { name, version } of vendored) {
-    const dir = join(db, "crates", name);
+    const dir = join(crates, name);
     if (!existsSync(dir)) continue;
     for (const file of readdirSync(dir).filter((f) => f.endsWith(".md")).sort()) {
       const advisory = parseAdvisory(readFileSync(join(dir, file), "utf8"));
-      if (covers(advisory, version)) found.push({ crate: name, version, id: advisory.id ?? file });
+      if (!covers(advisory, version)) continue;
+      if ([advisory.id, ...advisory.aliases].some((id) => ignore.includes(id))) continue;
+      found.push({ crate: name, version, id: advisory.id ?? file });
     }
   }
   return found;
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  const db = process.argv[2];
+  const [db, deny = "deny.toml"] = process.argv.slice(2);
   if (!db) {
-    console.error("usage: node scripts/vendored-advisories.mjs <advisory-db-dir>");
+    console.error("usage: node scripts/vendored-advisories.mjs <advisory-db-dir> [deny.toml]");
     process.exit(2);
   }
   let found;
   try {
-    found = findAdvisories(db);
+    found = findAdvisories(db, { ignore: ignoredIds(readFileSync(deny, "utf8")) });
   } catch (e) {
     console.error(`vendored-advisories: ${e.message}`);
     process.exit(2);
