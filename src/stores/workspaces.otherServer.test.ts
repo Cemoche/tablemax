@@ -175,3 +175,99 @@ test("a restored workspace (never connected in this session) gives its tabs the 
   expect(ws().notice ?? null).toBeNull();
   expect(tabDatabaseLock(false, ws(), ws().tabs[0])).toBeNull();
 });
+
+// #768 meets #767 (merged separately): another server is checked first. Its dirty tabs are kept
+// locked WITHOUT the reconnect's single discard question; the database fallback's question
+// (#767) only covers tabs of the same server.
+const named = (name: string) => ({ schema: "public", name });
+/** Opens a pinned table tab of `name`, optionally with one pending change. */
+const tableTab = (name: string, dirty: boolean) => {
+  const o = named(name);
+  useWorkspaces.getState().openTableTab("w1", o);
+  const id = ws().tabs.find((t) => t.kind === "table" && t.object.name === name)!.id;
+  useWorkspaces.getState().pinTab("w1", id);
+  if (dirty) expect(pending().setCell(id, o, key, "name", { t: "text", v: "b" }, row, ["id", "name"])).toBe(true);
+  return id;
+};
+const pg = { ...cfg, kind: "postgres", port: 5432, database: "a" } as unknown as ConnectionConfig;
+/** PostgreSQL workspace on "b" (configured "a"); connects again on "a", the switch back to "b" fails. */
+const connectFallingBack = async (target: string) => {
+  disconnect();
+  useConnections.setState({ items: [pg] });
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue({
+    ...info(target),
+    dialect: "postgres",
+    database: "a",
+    capabilities: { ...sqlCapabilities("postgres"), databaseSwitch: true },
+  });
+  vi.mocked(ipc.workspaceSwitchDatabase).mockRejectedValue({ kind: "connection", message: "gone" });
+  await useWorkspaces.getState().openWorkspace("c1");
+};
+
+test("another server, three dirty tabs and two clean ones: no question, the three stay locked on the server, the two close, nothing commits", async () => {
+  const dirty = ["orders", "items", "users"].map((n) => tableTab(n, true));
+  const clean = ["logs", "tags"].map((n) => tableTab(n, false));
+  disconnect();
+  await connect("server-2");
+  // Not asked at all: the work is kept, not dropped (asked only when the user closes a tab).
+  expect(useWorkspaces.getState().closeRequest).toBeNull();
+  const ids = ws().tabs.map((t) => t.id);
+  expect([...ids].sort()).toEqual([...dirty].sort());
+  for (const id of clean) expect(ids).not.toContain(id);
+  expect(ws().notice).toBe(strings.workspace.otherServer(3));
+  for (const id of dirty) {
+    expect(pending().count(id)).toBe(1);
+    expect(tabDatabaseLock(false, ws(), ws().tabs.find((t) => t.id === id)!)).toBe(strings.workspace.tabOnOtherServer);
+    await expect(pending().commit(id, "w2", named("x"))).resolves.toBe(false);
+  }
+  expect(ipc.changesApply).not.toHaveBeenCalled();
+  expect(ipc.changesPreview).not.toHaveBeenCalled();
+});
+
+test("another server AND the database falls back: the server rule wins (no database question, server lock)", async () => {
+  useWorkspaces.setState({ workspaces: [workspace({ dialect: "postgres", database: "b" })] });
+  const d1 = tableTab("orders", true);
+  const d2 = tableTab("items", true);
+  const c1 = tableTab("logs", false);
+  await connectFallingBack("server-2");
+  expect(ws()).toMatchObject({ status: "connected", database: "a", target: "server-2" });
+  expect(useWorkspaces.getState().closeRequest).toBeNull();
+  expect(ws().tabs.map((t) => t.id).sort()).toEqual([d1, d2].sort());
+  expect(ws().tabs.some((t) => t.id === c1)).toBe(false);
+  // Both facts are told, the server first.
+  expect(ws().notice).toBe(`${strings.workspace.otherServer(2)} ${strings.session.databaseFallback("b", "a")}`);
+  for (const id of [d1, d2]) {
+    expect(tabDatabaseLock(false, ws(), ws().tabs.find((t) => t.id === id)!)).toBe(strings.workspace.tabOnOtherServer);
+  }
+  await expect(pending().commit(d1, "w2", named("orders"))).resolves.toBe(false);
+  expect(ipc.changesApply).not.toHaveBeenCalled();
+});
+
+test("same server, the database falls back: #767's single question; Cancel keeps the tabs locked naming the DATABASE", async () => {
+  useWorkspaces.setState({ workspaces: [workspace({ dialect: "postgres", database: "b" })] });
+  const d1 = tableTab("orders", true);
+  const d2 = tableTab("items", true);
+  await connectFallingBack("server-1");
+  const req = useWorkspaces.getState().closeRequest;
+  expect(req).toMatchObject({ wsId: "w2", tabId: null, tabs: 2, count: 2 });
+  expect([...(req?.tabIds ?? [])].sort()).toEqual([d1, d2].sort());
+  useWorkspaces.getState().cancelClose();
+  expect(ws().tabs.map((t) => t.id).sort()).toEqual([d1, d2].sort());
+  for (const id of [d1, d2]) {
+    expect(tabDatabaseLock(false, ws(), ws().tabs.find((t) => t.id === id)!)).toBe(strings.workspace.tabOnOtherDatabase("b"));
+  }
+  expect(ws().notice).toBe(strings.session.databaseFallback("b", "a"));
+});
+
+test("another server: Cancel on a later close question keeps the tab locked naming the SERVER", async () => {
+  const d1 = tableTab("orders", true);
+  const d2 = tableTab("items", true);
+  disconnect();
+  await connect("server-2");
+  useWorkspaces.getState().closeTab("w2", d1);
+  expect(useWorkspaces.getState().closeRequest).toMatchObject({ wsId: "w2", tabId: d1, count: 1 });
+  useWorkspaces.getState().cancelClose();
+  for (const id of [d1, d2]) {
+    expect(tabDatabaseLock(false, ws(), ws().tabs.find((t) => t.id === id)!)).toBe(strings.workspace.tabOnOtherServer);
+  }
+});

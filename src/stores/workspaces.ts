@@ -1345,11 +1345,32 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       // An offer still open follows the workspace to its new id (accepting it now opens the tab).
       queryTabAsk: s.queryTabAsk?.wsId === placeholderId ? { ...s.queryTabAsk, wsId: newId } : s.queryTabAsk,
     }));
+    // #768: the connection now reaches another server. Its table and diagram tabs show the old
+    // one's objects: closed, except a table tab holding pending changes, which stays locked
+    // (`tabDatabaseLock`) with its changes until the user discards them or closes it (which
+    // asks first). Nothing of it can be committed here: the backend refuses its target too.
+    // Checked BEFORE the database fallback below (#767): another server is the stronger fact,
+    // so a tab of another server is never handled as "moved to another database" (no question
+    // at the reconnect, and its lock names the server).
+    const tabs = get().workspaces.find((w) => w.id === newId)?.tabs ?? [];
+    let kept: Tab[] = [];
+    const moved = tabs.filter(
+      (t) => shownOfDatabase(t) && ((before !== null && before !== target) || (t.kind === "table" && t.target !== target)),
+    );
+    if (moved.length > 0) {
+      const { count } = usePendingChanges.getState();
+      kept = moved.filter((t) => count(t.id) > 0 || get().isCommitting(newId, t.id));
+      for (const t of moved) if (!kept.includes(t)) doCloseTab(newId, t.id);
+      const notice = strings.workspace.otherServer(kept.length);
+      update(newId, (w) => ({ ...w, notice: w.notice ? `${notice} ${w.notice}` : notice }));
+    }
     if (unavailable !== null) {
       // Like a database switch: they would show the default database's tables under
-      // the old titles. Query tabs stay (they open their own session).
+      // the old titles. Query tabs stay (they open their own session). Several dirty ones get
+      // ONE question (#767); a tab kept locked on another server (#768) is not asked about.
       const stale = get().workspaces.find((w) => w.id === newId)?.tabs ?? [];
-      closeTabsAsking(newId, stale.filter(shownOfDatabase).map((t) => t.id));
+      const onOtherServer = new Set(kept.map((t) => t.id));
+      closeTabsAsking(newId, stale.filter((t) => shownOfDatabase(t) && !onOtherServer.has(t.id)).map((t) => t.id));
     }
   };
 
@@ -1371,21 +1392,6 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       const counts = dirty.map((id) => usePendingChanges.getState().count(id));
       const count = counts.reduce((a, b) => a + b, 0);
       set({ closeRequest: { wsId, tabId: null, count, tabs: dirty.length, tabIds: dirty } });
-    }
-    // #768: the connection now reaches another server. Its table and diagram tabs show the old
-    // one's objects: closed, except a table tab holding pending changes, which stays locked
-    // (`tabDatabaseLock`) with its changes until the user discards them or closes it (which
-    // asks first). Nothing of it can be committed here: the backend refuses its target too.
-    const tabs = get().workspaces.find((w) => w.id === newId)?.tabs ?? [];
-    const moved = tabs.filter(
-      (t) => shownOfDatabase(t) && ((before !== null && before !== target) || (t.kind === "table" && t.target !== target)),
-    );
-    if (moved.length > 0) {
-      const { count } = usePendingChanges.getState();
-      const kept = moved.filter((t) => count(t.id) > 0 || get().isCommitting(newId, t.id));
-      for (const t of moved) if (!kept.includes(t)) doCloseTab(newId, t.id);
-      const notice = strings.workspace.otherServer(kept.length);
-      update(newId, (w) => ({ ...w, notice: w.notice ? `${notice} ${w.notice}` : notice }));
     }
   };
 
