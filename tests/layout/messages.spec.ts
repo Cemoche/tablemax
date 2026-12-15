@@ -83,7 +83,16 @@ test("a 5,000-statement script failing at the end: failed entry in view, stable 
   page,
 }) => {
   test.setTimeout(180_000);
-  await openApp(page, { connections: [CONNECTION] });
+  // Console errors and window errors too: a "ResizeObserver loop completed with undelivered
+  // notifications" is an `error` event on window, not an uncaught exception.
+  const errors: string[] = [];
+  page.on("console", (m) => {
+    if (m.type() === "error") errors.push(`console error: ${m.text()}`);
+  });
+  await page.addInitScript(() => {
+    window.addEventListener("error", (e) => console.error(`window error: ${e.message}`));
+  });
+  const app = await openApp(page, { connections: [CONNECTION] });
   await page.getByRole("option", { name: /Local PostgreSQL/ }).dblclick();
   await expect(page.getByRole("region", { name: "Welcome" })).toBeHidden();
   await page.getByRole("button", { name: "New SQL query" }).click();
@@ -106,39 +115,59 @@ test("a 5,000-statement script failing at the end: failed entry in view, stable 
   const g0 = await geometry(page);
   expect(g0.rows.at(-1)?.pos).toBe(STATEMENTS);
 
-  // 2. Scrolling up by steps: once a step is drawn, the row under a fixed point does not move
-  //    while the rows above it mount and get measured.
+  // 2. Scrolling up by steps. The row under a fixed point is read BEFORE each scroll; once
+  //    the step is drawn (rows above it mounted and measured, `scrollTop` corrected), that
+  //    same row is exactly the scrolled distance lower, never pushed by the rows above.
   const box = await scroller(page).boundingBox();
-  const x = box!.x + box!.width / 2;
-  const y = box!.y + 120;
+  const y = box!.y + 20;
+  const STEP = 120;
+  // The row at the point, or above it when the point falls in the gap between two rows.
   const under = () =>
-    page.evaluate(
-      ([px, py]) => {
-        const li = document.elementFromPoint(px, py)?.closest("li");
-        return li ? { pos: Number(li.getAttribute("aria-posinset")), top: li.getBoundingClientRect().top } : null;
-      },
-      [x, y] as const,
+    scroller(page).evaluate((el, py) => {
+      let found: { pos: number; top: number } | null = null;
+      for (const li of el.querySelectorAll("li")) {
+        const top = li.getBoundingClientRect().top;
+        if (top <= py && (found === null || top > found.top)) found = { pos: Number(li.getAttribute("aria-posinset")), top };
+      }
+      return found;
+    }, y);
+  const topOfRow = (pos: number) =>
+    scroller(page).evaluate(
+      (el, p) => el.querySelector(`li[aria-posinset="${p}"]`)?.getBoundingClientRect().top ?? null,
+      pos,
     );
+  let corrected = 0;
   for (let step = 0; step < 30; step++) {
-    // An instant scroll (a wheel may animate over several frames): a scroll the list did not
-    // make, like the user's, so it also releases the pin on the failed entry.
-    await scroller(page).evaluate((el) => el.scrollBy({ top: -700, behavior: "instant" }));
-    await frames(page);
     const before = await under();
+    expect(before, `step ${step}: a row is under the point`).not.toBeNull();
+    // An instant scroll (a wheel may animate over several frames): a scroll the list did not
+    // make, like the user's, so it also releases the pin on the failed entry. Its distance is
+    // read at once, before the list reacts.
+    const moved = await scroller(page).evaluate((el, d) => {
+      const from = el.scrollTop;
+      el.scrollBy({ top: -d, behavior: "instant" });
+      return { distance: from - el.scrollTop, at: el.scrollTop };
+    }, STEP);
     await frames(page);
     await frames(page);
-    const after = await under();
-    expect(before, `step ${step}: a row is under the pointer`).not.toBeNull();
-    expect(after?.pos, `step ${step}: the same row`).toBe(before?.pos);
-    expect(Math.abs((after?.top ?? 0) - (before?.top ?? 0)), `step ${step}: at the same place`).toBeLessThanOrEqual(1);
+    const after = await topOfRow(before!.pos);
+    expect(after, `step ${step}: row ${before!.pos} still drawn`).not.toBeNull();
+    expect(Math.abs(after! - (before!.top + moved.distance)), `step ${step}: row ${before!.pos} moved by the scroll only`).toBeLessThanOrEqual(1);
+    if (Math.abs((await geometry(page)).scrollTop - moved.at) > 1) corrected++;
   }
+  // The rows above did get measured on the way (else the anchoring was never exercised).
+  expect(corrected, "steps where rows above were measured and scrollTop corrected").toBeGreaterThan(0);
   const scrolledUp = await geometry(page);
   expect(scrolledUp.rows.at(-1)!.pos).toBeLessThan(STATEMENTS);
 
-  // 3. A narrower pane rewraps every row: consecutive mounted rows never overlap.
+  // 3. A narrower pane rewraps every row: the first visible row stays the first visible one,
+  //    and consecutive mounted rows never overlap.
+  const firstVisible = async () => (await visibleRows(page))[0]?.pos;
+  const firstBefore = await firstVisible();
   await page.setViewportSize({ width: 700, height: 800 });
   await frames(page);
   await frames(page);
+  expect(await firstVisible(), "the first visible row after the rewrap").toBe(firstBefore);
   const narrow = await geometry(page);
   expect(narrow.rows.length).toBeGreaterThan(1);
   for (let i = 1; i < narrow.rows.length; i++) {
@@ -147,7 +176,6 @@ test("a 5,000-statement script failing at the end: failed entry in view, stable 
       narrow.rows[i - 1].bottom - 0.5,
     );
   }
-  expect((await visibleRows(page)).length).toBeGreaterThan(0);
 
   // 4. Data and back: the Message view is drawn again, never a blank window.
   await page.getByRole("tab", { name: "Data" }).click();
@@ -180,4 +208,7 @@ test("a 5,000-statement script failing at the end: failed entry in view, stable 
   await expect(scroller(page)).toBeVisible();
   await frames(page);
   expect((await visibleRows(page)).length).toBeGreaterThan(0);
+
+  // No page error, unhandled fake command, console error or window error on the way.
+  expect([...app.problems, ...errors]).toEqual([]);
 });

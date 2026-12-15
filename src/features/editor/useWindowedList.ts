@@ -15,6 +15,9 @@ export const PIN_MAX_PASSES = 32;
 
 export type RowKey = string | number;
 
+/** Keys that scroll a focused scroller natively. */
+const SCROLL_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]);
+
 /** The row that contains offset `y` (binary search over the row tops). */
 function rowAt(offsets: readonly number[], count: number, y: number) {
   let lo = 0;
@@ -45,7 +48,10 @@ function rowAt(offsets: readonly number[], count: number, y: number) {
  * - `enabled` false: the rows are measured but drawn by the page's own flow (a short list),
  *   neither anchored nor pinned by the hook.
  * - `pin(index)` brings a row into view and keeps it there through every later measure, until
- *   the user scrolls (a scroll the hook made itself does not release it).
+ *   the user scrolls (a scroll the hook made itself does not release it; the handlers it
+ *   returns release it on the intent: wheel, touch, scrolling key, press on the scroller).
+ *   After `PIN_MAX_PASSES` corrections in a row that do not bring the row into view, the pin
+ *   gives up and is released: the row may then be out of view.
  */
 export function useWindowedList(
   keys: readonly RowKey[],
@@ -223,5 +229,29 @@ export function useWindowedList(
     setScrollTop(top);
   };
 
-  return { scroller, indices, offsets, total: offsets[count], measure, pin, onScroll };
+  /**
+   * The user's intent to scroll releases the pin at once, before its scroll event: a wheel,
+   * a touch, a scrolling key, a press on the scroller (its scrollbar included). Otherwise a
+   * move that lands between two of the pin's own corrections would be overwritten by the next.
+   */
+  const release = () => {
+    pinned.current = null;
+  };
+  const onKeyDown = (e: { key: string }) => {
+    if (SCROLL_KEYS.has(e.key)) release();
+  };
+
+  return {
+    scroller,
+    indices,
+    offsets,
+    total: offsets[count],
+    measure,
+    pin,
+    onScroll,
+    onWheel: release,
+    onTouchStart: release,
+    onPointerDown: release,
+    onKeyDown,
+  };
 }

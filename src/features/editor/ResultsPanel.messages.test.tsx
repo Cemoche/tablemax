@@ -269,6 +269,9 @@ test("scrolling within the mounted rows does not re-observe them (stable ref cal
   expect(FakeResizeObserver.unobserved).toBe(unobserved);
 });
 
+/** The live region of the copy notice (mounted empty, filled after a copy). */
+const notice = () => document.querySelector('[aria-live="polite"]') as HTMLElement;
+
 const mockClipboard = (writeText: (text: string) => Promise<void>) => {
   const fn = vi.fn(writeText);
   Object.defineProperty(navigator, "clipboard", { value: { writeText: fn }, configurable: true });
@@ -292,7 +295,7 @@ test("Copy all messages copies every entry of a small batch, in order, as the li
       `#3\nselect 3\n${strings.query.failed(3, "boom")}`,
     ].join("\n\n"),
   );
-  expect(screen.getByRole("status")).toHaveTextContent(strings.query.messagesCopied(3, 3));
+  expect(notice()).toHaveTextContent(strings.query.messagesCopied(3, 3));
 });
 
 test("Copy all messages covers entries that are not mounted, cuts SQL like the list, and stops at 1 MiB", async () => {
@@ -308,7 +311,61 @@ test("Copy all messages covers entries that are not mounted, cuts SQL like the l
   expect(blocks[0]).toBe(`#1\n${strings.query.sqlCut(statements[0].slice(0, 2000))}\n${strings.query.rowsAffected(1, 1, 2)}`);
   expect(blocks[copied - 1].startsWith(`#${copied}\n`)).toBe(true);
   expect(blocks[copied]).toBe(strings.query.messagesCopyCut(3000 - copied));
-  expect(screen.getByRole("status")).toHaveTextContent(strings.query.messagesCopied(copied, 3000));
+  expect(notice()).toHaveTextContent(strings.query.messagesCopied(copied, 3000));
+});
+
+test("over 1 MiB the copy cuts the middle: the failed entry and the run's own lines are always there", async () => {
+  const writeText = mockClipboard(async () => {});
+  const statements = Array.from({ length: 3000 }, (_, i) => `select ${i + 1} ${"x".repeat(2500)}`);
+  await openMessages(
+    runOf(statements, {
+      results: statements.slice(0, 2999).map((_, index) => ({ index, outcome: { result: null, rowsAffected: 1, elapsedMs: 2 } })),
+      error: { index: 2999, kind: "connectionLost", message: "server closed the connection" },
+    }),
+  );
+  expect(notice()).toBeEmptyDOMElement();
+  await userEvent.click(screen.getByRole("button", { name: strings.query.copyAllMessages }));
+  const text = writeText.mock.calls[0][0];
+  expect(new TextEncoder().encode(text).length).toBeLessThanOrEqual(1024 * 1024);
+  const blocks = text.split("\n\n");
+  expect(blocks[0].startsWith("#1\n")).toBe(true);
+  expect(blocks[blocks.length - 1]).toBe(strings.query.connectionLostHint);
+  expect(blocks[blocks.length - 2]).toBe(
+    `#3000\n${strings.query.sqlCut(statements[2999].slice(0, 2000))}\n${strings.query.failed(3000, "server closed the connection")}`,
+  );
+  const head = blocks.length - 3;
+  expect(blocks[head - 1].startsWith(`#${head}\n`)).toBe(true);
+  expect(blocks[head]).toBe(strings.query.messagesCopyCut(2999 - head));
+  expect(notice()).toHaveTextContent(strings.query.messagesCopied(head + 1, 3000));
+});
+
+test("a copy during a run says it holds the entries so far", async () => {
+  mockClipboard(async () => {});
+  await openMessages(runOf(statementsOf(4), { running: true }));
+  await userEvent.click(screen.getByRole("button", { name: strings.query.copyAllMessages }));
+  expect(notice()).toHaveTextContent(strings.query.messagesCopied(4, 4, true));
+});
+
+test("the user's intent to scroll (wheel, key, press) releases the pin before any scroll event", async () => {
+  heightOf = () => 320;
+  for (const intent of [
+    (el: HTMLElement) => fireEvent.wheel(el, { deltaY: -100 }),
+    (el: HTMLElement) => fireEvent.keyDown(el, { key: "PageUp" }),
+    (el: HTMLElement) => fireEvent.pointerDown(el),
+  ]) {
+    const { unmount } = render(<ResultsPanel run={failedRun(3000)} />);
+    await userEvent.click(screen.getByRole("tab", { name: strings.query.messageTab }));
+    const box = scroller();
+    const pinnedAt = box.scrollTop;
+    intent(box);
+    // A move that lands before its scroll event, then rows measure taller: no pull back.
+    box.scrollTop = pinnedAt - 3000;
+    heightOf = () => 330;
+    resizeAll();
+    expect(Math.abs(box.scrollTop - (pinnedAt - 3000))).toBeLessThan(1000);
+    heightOf = () => 320;
+    unmount();
+  }
 });
 
 test("a clipboard failure says so", async () => {
@@ -317,5 +374,5 @@ test("a clipboard failure says so", async () => {
   });
   await openMessages(runOf(statementsOf(5)));
   await userEvent.click(screen.getByRole("button", { name: strings.query.copyAllMessages }));
-  expect(screen.getByRole("status")).toHaveTextContent(strings.query.messagesCopyFailed);
+  expect(notice()).toHaveTextContent(strings.query.messagesCopyFailed);
 });

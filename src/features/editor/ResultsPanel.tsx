@@ -62,6 +62,8 @@ interface MessageItem {
   stmt: number;
   sql: string | null;
   lines: MessageLine[];
+  /** The statement the run failed at (always the last entry). */
+  failed?: boolean;
 }
 
 /** From this many entries the Message list is windowed; below, every entry is drawn as ever. */
@@ -95,26 +97,35 @@ function Entry({ item }: { item: MessageItem }) {
 /**
  * The text "Copy all messages" puts on the clipboard: one block per entry, in order (`#n`,
  * its SQL as the list shows it, cut the same way, then its lines), then the run's own lines;
- * nothing the list does not show. Past `max` bytes it stops at a whole entry and says how
- * many were left out. `copied` counts the entries in the text.
+ * nothing the list does not show. Past `max` bytes (UTF-8) it cuts from the MIDDLE: the
+ * failed entry (the last one, the thing pasted into a ticket) and the run's own lines are
+ * always kept, the first entries fill the rest, and one line saying how many entries were
+ * left out stands where they were. `copied` counts the entries in the text.
  */
 export function messagesText(items: MessageItem[], trailing: MessageLine[], max = MESSAGE_COPY_MAX) {
   const enc = new TextEncoder();
+  const blockOf = (it: MessageItem) =>
+    [`#${it.stmt}`, ...(it.sql === null ? [] : [it.sql]), ...it.lines.map((l) => l.text)].join("\n");
+  const sizeOf = (block: string) => enc.encode(block).length + 2;
+  const last = items[items.length - 1] as MessageItem | undefined;
+  const kept = last?.failed ? last : undefined;
+  const head = kept ? items.slice(0, -1) : items;
+  const tail: string[] = [];
+  if (kept) tail.push(blockOf(kept));
+  if (trailing.length > 0) tail.push(trailing.map((l) => l.text).join("\n"));
+  // Room for the kept blocks and for the line that says what was left out.
+  let size = tail.reduce((n, b) => n + sizeOf(b), 0) + sizeOf(strings.query.messagesCopyCut(items.length));
   const blocks: string[] = [];
-  let size = 0;
-  let copied = 0;
-  for (const it of items) {
-    const block = [`#${it.stmt}`, ...(it.sql === null ? [] : [it.sql]), ...it.lines.map((l) => l.text)].join("\n");
-    const bytes = enc.encode(block).length + 2;
-    if (size + bytes > max) break;
+  for (const it of head) {
+    const block = blockOf(it);
+    if (size + sizeOf(block) > max) break;
     blocks.push(block);
-    size += bytes;
-    copied++;
+    size += sizeOf(block);
   }
-  const left = items.length - copied;
+  const left = head.length - blocks.length;
   if (left > 0) blocks.push(strings.query.messagesCopyCut(left));
-  else if (trailing.length > 0) blocks.push(trailing.map((l) => l.text).join("\n"));
-  return { text: blocks.join("\n\n"), copied, total: items.length };
+  blocks.push(...tail);
+  return { text: blocks.join("\n\n"), copied: items.length - left, total: items.length };
 }
 
 /**
@@ -140,7 +151,8 @@ function MessageView({
 }) {
   const keys = useMemo(() => items.map((it) => it.key), [items]);
   const windowed = items.length >= MESSAGE_WINDOW_FROM;
-  const { scroller, indices, total, offsets, measure, pin, onScroll } = useWindowedList(keys, {
+  const { scroller, indices, total, offsets, measure, pin, onScroll, onWheel, onTouchStart, onPointerDown, onKeyDown } =
+    useWindowedList(keys, {
     gap: MESSAGE_GAP,
     enabled: windowed,
   });
@@ -154,6 +166,10 @@ function MessageView({
     <div
       ref={scroller}
       onScroll={onScroll}
+      onWheel={onWheel}
+      onTouchStart={onTouchStart}
+      onPointerDown={onPointerDown}
+      onKeyDown={onKeyDown}
       // A scroll container with no focusable child must be a Tab stop to scroll by keyboard.
       {...(windowed && { tabIndex: 0, role: "region", "aria-labelledby": labelledBy })}
       className={`min-h-0 flex-1 overflow-auto px-3 py-2 font-mono text-sm${
@@ -340,7 +356,13 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
       lines.push({ text: strings.query.receivedBeforeError(failedAt + 1, receivedSets.length, rowsIn(receivedSets)) });
     lines.push({ text: strings.query.failed(failedAt + 1, run.error.message), alert: true });
     // Its own key: the statement's partial result it replaces never lends it its height.
-    messageItems.push({ key: `${run.id}:failed`, stmt: failedAt + 1, sql: shownSql(run.statements[failedAt]), lines });
+    messageItems.push({
+      key: `${run.id}:failed`,
+      stmt: failedAt + 1,
+      sql: shownSql(run.statements[failedAt]),
+      lines,
+      failed: true,
+    });
   }
   const trailing: MessageLine[] = [];
   if (run.running) trailing.push({ text: strings.query.running, note: true });
@@ -352,7 +374,7 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
     const { text, copied, total } = messagesText(messageItems, trailing);
     try {
       await navigator.clipboard.writeText(text);
-      setCopy({ run: run.id, text: strings.query.messagesCopied(copied, total) });
+      setCopy({ run: run.id, text: strings.query.messagesCopied(copied, total, run.running) });
     } catch {
       setCopy({ run: run.id, text: strings.query.messagesCopyFailed });
     }
@@ -393,11 +415,10 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
         )}
         {view === "message" && (
           <div className="ml-auto flex min-w-0 items-center gap-2">
-            {copy?.run === run.id && (
-              <span role="status" className="truncate text-sm text-text-2">
-                {copy.text}
-              </span>
-            )}
+            {/* A live region mounted empty, then filled: what a screen reader announces. */}
+            <span aria-live="polite" aria-atomic="true" className="truncate text-sm text-text-2">
+              {copy?.run === run.id ? copy.text : ""}
+            </span>
             {messageItems.length > 0 && (
               <button type="button" onClick={() => void copyAll()} className={headerButton}>
                 {strings.query.copyAllMessages}
