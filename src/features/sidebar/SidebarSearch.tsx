@@ -131,7 +131,7 @@ function SearchOptions() {
           role="menu"
           aria-label={S.searchOptions}
           onKeyDown={onKeyDown}
-          className="absolute top-8 right-0 z-50 flex min-w-40 flex-col rounded-lg border border-pill-border bg-pill py-1 text-text shadow-lg"
+          className="absolute top-8 right-0 z-popover flex min-w-40 flex-col rounded-lg border border-pill-border bg-pill py-1 text-text shadow-lg"
         >
           {MODES.map((m) => (
             <button

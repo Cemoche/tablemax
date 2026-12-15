@@ -3,6 +3,7 @@ import * as ipc from "../lib/ipc";
 import type { ConnectionConfig } from "../lib/types";
 import { useConnections } from "./connections";
 import { diagramLayoutKey, flushDiagramLayouts, useDiagramLayouts } from "./diagramLayouts";
+import { flushLayouts, useGridViews } from "./gridViews";
 
 vi.mock("../lib/ipc");
 
@@ -56,4 +57,17 @@ test("removing a connection forgets its saved ER diagram layouts", async () => {
   await useConnections.getState().remove("1");
   expect([...useDiagramLayouts.getState().layouts.keys()]).toEqual([kept]);
   flushDiagramLayouts();
+});
+
+test("removing a connection forgets its tables' column layouts (#575)", async () => {
+  vi.mocked(ipc.connectionDelete).mockResolvedValue(undefined);
+  const gone = JSON.stringify(["1", "app", "public", "users"]);
+  const kept = JSON.stringify(["2", "app", "public", "users"]);
+  useGridViews.setState({ layouts: {} });
+  useGridViews.getState().setLayout(gone, { widths: { id: 80 } });
+  useGridViews.getState().setLayout(kept, { widths: { id: 80 } });
+  await useConnections.getState().remove("1");
+  expect(Object.keys(useGridViews.getState().layouts)).toEqual([kept]);
+  flushLayouts();
+  localStorage.clear();
 });
