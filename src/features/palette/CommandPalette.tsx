@@ -8,6 +8,7 @@ import { isModalOpen } from "../../lib/shortcuts";
 import { strings } from "../../lib/strings";
 import type { ConnectionConfig } from "../../lib/types";
 import { useFocusTrap } from "../../lib/useModalFocus";
+import { resolveOpener } from "../../lib/useRestoreFocus";
 import { catalogKey, useCatalog } from "../../stores/catalog";
 import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
@@ -75,7 +76,8 @@ export function CommandPalette(props: Props) {
   const subRequest = useRef(0);
 
   const openPalette = (m: Mode) => {
-    returnFocus.current = document.activeElement;
+    // An open menu's item is about to vanish: its own opener is the element to come back to.
+    returnFocus.current = resolveOpener();
     setQuery("");
     setSub(null);
     setSubError(null);

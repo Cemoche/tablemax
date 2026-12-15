@@ -321,13 +321,17 @@ export const tableDdl = (workspaceId: string, object: ObjectRef) =>
  * (`Workspace.database` then; null when none was known), always sent. Where the connection
  * switches database, the backend rejects with invalid (TAB_ON_OTHER_DATABASE) when the
  * workspace is on another one, before anything is built or run (#725).
+ * `target`: the `WorkspaceInfo.target` the tab was opened on (null: none known); on every
+ * engine the backend rejects with invalid (TAB_ON_OTHER_TARGET) when the workspace reaches
+ * another server now, or when it is null (#768). Both go as `tab` (commands.rs `TabPlace`).
  */
 export const changesPreview = (
   workspaceId: string,
   database: string | null,
+  target: string | null,
   object: ObjectRef,
   changes: RowChange[],
-) => invoke<string[]>("changes_preview", { workspaceId, database, object, changes });
+) => invoke<string[]>("changes_preview", { workspaceId, tab: { database, target }, object, changes });
 
 /**
  * Applies every change in one transaction on the browse connection (all or nothing).
@@ -343,10 +347,11 @@ export const changesPreview = (
 export const changesApply = (
   workspaceId: string,
   database: string | null,
+  target: string | null,
   object: ObjectRef,
   changes: RowChange[],
   confirmed = false,
-) => invoke<ApplyOutcome>("changes_apply", { workspaceId, database, object, changes, confirmed });
+) => invoke<ApplyOutcome>("changes_apply", { workspaceId, tab: { database, target }, object, changes, confirmed });
 
 /** Cancels the workspace's commit in flight (no-op when none): it rejects with cancelled. */
 export const changesCancel = (workspaceId: string) =>
@@ -363,9 +368,10 @@ export const changesCancel = (workspaceId: string) =>
 export const structurePreview = (
   workspaceId: string,
   database: string | null,
+  target: string | null,
   object: ObjectRef,
   ops: AlterOp[],
-) => invoke<StructurePreview>("structure_preview", { workspaceId, database, object, ops });
+) => invoke<StructurePreview>("structure_preview", { workspaceId, tab: { database, target }, object, ops });
 
 /**
  * Plans `ops` again on the structure read now and runs them on the browse connection (all
@@ -385,11 +391,12 @@ export const structurePreview = (
 export const structureApply = (
   workspaceId: string,
   database: string | null,
+  target: string | null,
   object: ObjectRef,
   ops: AlterOp[],
   confirmed: boolean,
   approved: StructurePreview,
-) => invoke<StructureOutcome>("structure_apply", { workspaceId, database, object, ops, confirmed, approved });
+) => invoke<StructureOutcome>("structure_apply", { workspaceId, tab: { database, target }, object, ops, confirmed, approved });
 
 /** The exact SQL that truncating or dropping the table would run; never executed. */
 export const tableActionPreview = (workspaceId: string, object: ObjectRef, action: TableAction) =>

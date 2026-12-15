@@ -1,5 +1,6 @@
 import { type FormEvent, type ReactNode, type RefObject, useEffect, useId, useRef, useState } from "react";
 import { strings } from "../../lib/strings";
+import { useDismissOnModalOpen } from "../../lib/transientOverlay";
 import { LIMIT_MAX, LIMIT_MIN } from "./usePagedTable";
 
 const p = strings.grid.pagePopover;
@@ -20,6 +21,10 @@ export const popoverButton =
 export function useDismiss(ref: RefObject<HTMLElement | null>, onClose: (refocus: boolean) => void) {
   const close = useRef(onClose);
   close.current = onClose;
+  // A dialog opening closes the popover; the focus goes back to its trigger when the dialog closes.
+  useDismissOnModalOpen(ref, () => close.current(false), {
+    returnTo: () => ref.current?.parentElement?.querySelector('[aria-haspopup="dialog"]'),
+  });
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;
