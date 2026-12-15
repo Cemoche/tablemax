@@ -222,3 +222,19 @@ test("the tab question bounds its table name the same way", () => {
   expect(msg.length).toBeLessThan(120);
   expect(strings.grid.discardConfirm(2, "public.orders")).toBe("Discard 2 pending changes to public.orders?");
 });
+
+test("a set of tabs (#767): one question names the changes and the tabs; Escape cancels and keeps all; focus returns to the opener", async () => {
+  const opener = document.createElement("button");
+  document.body.append(opener);
+  opener.focus();
+  useWorkspaces.setState({ closeRequest: { wsId: "w1", tabId: null, count: 5, tabs: 3, tabIds: ["a", "b", "c"] } });
+  render(<CloseConfirm />);
+  const dialog = await screen.findByRole("dialog", { name: strings.grid.discardTitle });
+  expect(dialog).toHaveTextContent("Discard 5 pending changes in 3 tabs?");
+  expect(screen.getByRole("button", { name: strings.grid.discardOk })).toBeInTheDocument();
+  await userEvent.keyboard("{Escape}");
+  await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(useWorkspaces.getState().closeRequest).toBeNull();
+  expect(opener).toHaveFocus();
+  opener.remove();
+});
