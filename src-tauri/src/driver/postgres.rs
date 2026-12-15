@@ -2,7 +2,9 @@
 //!
 //! TLS: `Disable` connects with `NoTls`; `Prefer` lets the server decline TLS; every other
 //! mode requires it, the certificate checks living in the rustls config (see `tls`).
-//! `host` is always the TLS/display name. The cancel token reuses the same TLS connector.
+//! `host` is always the TLS/display name. The cancel token reuses the same TLS connector,
+//! and a session that negotiated TLS sends its cancel requests over TLS only, whatever its
+//! mode (#664, [`TlsOnly`]): a `Prefer` session's cancel never falls back to clear text.
 //!
 //! Routed connection (`ConnectParams::route`): through an SSH tunnel (#151), or direct
 //! with its bytes counted (#112), the driver does not let tokio-postgres dial. It takes
@@ -129,6 +131,177 @@ struct PgCanceller {
     token: CancelToken,
     tls: Option<MakeRustlsConnect>,
     to: CancelTo,
+    /// The session negotiated TLS: its cancel requests go over TLS only (#664).
+    tls_only: bool,
+}
+
+/// Whether a session in `state` must send its cancel requests over TLS only (#664). The
+/// cancel request carries the backend's pid and secret key; tokio-postgres opens its
+/// connection with the session's SSL mode, so under `Prefer` it would go on in clear text
+/// when the server (or anyone on the path) answers "N". A session that negotiated TLS,
+/// whatever its mode, never lets that happen; a session in clear text keeps a clear cancel.
+/// The verification level is the session's own: the cancel uses its connector and TLS name.
+fn cancel_needs_tls(state: TlsState) -> bool {
+    match state {
+        TlsState::Unverified | TlsState::VerifiedCa | TlsState::Verified => true,
+        TlsState::Off | TlsState::Unknown | TlsState::NotApplicable => false,
+    }
+}
+
+/// The text of a cancel refused because the server did not accept TLS on its connection.
+const CANCEL_NEEDS_TLS: &str = "cancel request not sent: the server did not accept TLS on \
+     the cancel connection and this session is encrypted; the statement is still running";
+
+/// The SSL request (length 8, code 80877103), the only bytes a TLS-only cancel connection
+/// may send before the server agreed to TLS.
+const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
+
+/// Where a TLS-only cancel connection stands ([`TlsOnly`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TlsPhase {
+    /// This many bytes of the SSL request written.
+    Request(usize),
+    /// The SSL request is written: the server's one-byte answer comes next.
+    Answer,
+    /// The server answered "S": the TLS handshake and the request run over TLS.
+    Tls,
+}
+
+/// A cancel connection's stream that refuses to carry anything in clear text but the SSL
+/// request: tokio-postgres' `CancelToken` keeps the session's SSL mode (no way to change
+/// it), so under `Prefer` an "N" answer would make it write the cancel request in clear.
+/// Here that answer fails the read, so the request is never written. Every other byte goes
+/// through the TLS session that rustls runs over this stream.
+struct TlsOnly<S> {
+    io: S,
+    phase: TlsPhase,
+}
+
+fn tls_refused() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::ConnectionRefused, CANCEL_NEEDS_TLS)
+}
+
+impl<S> TlsOnly<S> {
+    fn new(io: S) -> Self {
+        TlsOnly {
+            io,
+            phase: TlsPhase::Request(0),
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for TlsOnly<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.phase {
+            TlsPhase::Tls => Pin::new(&mut self.io).poll_read(cx, buf),
+            TlsPhase::Request(_) => Poll::Ready(Err(tls_refused())),
+            TlsPhase::Answer => {
+                if buf.remaining() == 0 {
+                    return Poll::Ready(Ok(()));
+                }
+                // One byte only: nothing past the answer is read in clear text.
+                let mut byte = [0u8; 1];
+                let mut one = ReadBuf::new(&mut byte);
+                ready!(Pin::new(&mut self.io).poll_read(cx, &mut one))?;
+                match one.filled() {
+                    // Closed: tokio-postgres fails on the short read.
+                    [] => Poll::Ready(Ok(())),
+                    [b'S'] => {
+                        self.phase = TlsPhase::Tls;
+                        buf.put_slice(&byte);
+                        Poll::Ready(Ok(()))
+                    }
+                    _ => Poll::Ready(Err(tls_refused())),
+                }
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for TlsOnly<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.phase {
+            TlsPhase::Tls => Pin::new(&mut self.io).poll_write(cx, buf),
+            TlsPhase::Answer => Poll::Ready(Err(tls_refused())),
+            TlsPhase::Request(done) => {
+                let want = &SSL_REQUEST[done..];
+                let len = buf.len().min(want.len());
+                if buf[..len] != want[..len] {
+                    return Poll::Ready(Err(tls_refused()));
+                }
+                let n = ready!(Pin::new(&mut self.io).poll_write(cx, &buf[..len]))?;
+                let done = done + n;
+                self.phase = if done == SSL_REQUEST.len() {
+                    TlsPhase::Answer
+                } else {
+                    TlsPhase::Request(done)
+                };
+                Poll::Ready(Ok(n))
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+/// A cancel connection's stream: as opened, or [`TlsOnly`].
+enum CancelStream<S> {
+    Any(S),
+    TlsOnly(TlsOnly<S>),
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for CancelStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            CancelStream::Any(s) => Pin::new(s).poll_read(cx, buf),
+            CancelStream::TlsOnly(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for CancelStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            CancelStream::Any(s) => Pin::new(s).poll_write(cx, buf),
+            CancelStream::TlsOnly(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            CancelStream::Any(s) => Pin::new(s).poll_flush(cx),
+            CancelStream::TlsOnly(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            CancelStream::Any(s) => Pin::new(s).poll_shutdown(cx),
+            CancelStream::TlsOnly(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
 }
 
 /// Where a session's cancel requests go (see the module docs).
@@ -234,6 +407,11 @@ impl Canceller for PgCanceller {
                     self.send_on(relay::connect_server(host, *port).await?, host)
                         .await
                 }
+                // PostgreSQL runs no TLS on a Unix socket, so a session there is never
+                // encrypted; should one be, tokio-postgres' own cancel cannot be held to TLS.
+                CancelTo::Socket if self.tls_only => {
+                    Err(AppError::new(ErrorKind::Connection, CANCEL_NEEDS_TLS))
+                }
                 CancelTo::Socket => {
                     let sent = match &self.tls {
                         Some(tls) => self.token.cancel_query(tls.clone()).await,
@@ -250,26 +428,60 @@ impl Canceller for PgCanceller {
 }
 
 impl PgCanceller {
-    /// Sends the cancel request on `stream` (TLS as the session negotiated it, `host` the
-    /// server name) and returns once the server has closed it ([`UntilClosed`]).
+    /// Sends the cancel request on `stream` (TLS with the session's connector, `host` the
+    /// server name; TLS only when the session negotiated it, [`TlsOnly`]) and returns once
+    /// the server has closed it ([`UntilClosed`]).
     async fn send_on<S>(&self, stream: S, host: &str) -> AppResult<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let tls_only = self.tls_only;
+        if tls_only && self.tls.is_none() {
+            // Encrypted without a connector cannot be: refused rather than sent in clear.
+            return Err(AppError::new(ErrorKind::Connection, CANCEL_NEEDS_TLS));
+        }
         let stream = UntilClosed {
-            io: stream,
+            io: if tls_only {
+                CancelStream::TlsOnly(TlsOnly::new(stream))
+            } else {
+                CancelStream::Any(stream)
+            },
             write_shut: false,
         };
         let sent = match &self.tls {
             Some(tls) => {
-                let tls = MakeTlsConnect::<UntilClosed<S>>::make_tls_connect(&mut tls.clone(), host)
-                    .unwrap_or_else(|never| match never {});
+                let tls = MakeTlsConnect::<UntilClosed<CancelStream<S>>>::make_tls_connect(
+                    &mut tls.clone(),
+                    host,
+                )
+                .unwrap_or_else(|never| match never {});
                 self.token.cancel_query_raw(stream, tls).await
             }
             None => self.token.cancel_query_raw(stream, NoTls).await,
         };
-        sent.map_err(cancel_failed)
+        sent.map_err(|e| {
+            if tls_only && refused_by_guard(&e) {
+                AppError::new(ErrorKind::Connection, CANCEL_NEEDS_TLS)
+            } else {
+                cancel_failed(e)
+            }
+        })
     }
+}
+
+/// The cancel failed because [`TlsOnly`] refused to go on without TLS.
+fn refused_by_guard(e: &tokio_postgres::Error) -> bool {
+    let mut cause = std::error::Error::source(e);
+    while let Some(c) = cause {
+        if c.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
+            && c.to_string() == CANCEL_NEEDS_TLS
+        {
+            return true;
+        }
+        cause = c.source();
+    }
+    false
 }
 
 fn cancel_failed(e: tokio_postgres::Error) -> AppError {
@@ -2391,6 +2603,7 @@ impl SessionBase for PgSession {
             token: self.cancel.clone(),
             tls: self.tls.clone(),
             to: self.cancel_to.clone(),
+            tls_only: cancel_needs_tls(self.tls_state),
         })
     }
 
@@ -3625,6 +3838,78 @@ mod tests {
     use super::*;
     use crate::driver::DriverKind;
     use crate::driver::tls::SslConfig;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// #664: the cancel is held to TLS exactly when the session negotiated it, for every
+    /// mode and handshake outcome, and never for a state that is not TLS.
+    #[test]
+    fn cancel_needs_tls_follows_the_negotiated_state() {
+        use SslMode::*;
+        for mode in [Disable, Prefer, Require, VerifyCa, VerifyFull] {
+            for encrypted in [false, true] {
+                let state = TlsState::negotiated(mode, encrypted);
+                assert_eq!(cancel_needs_tls(state), encrypted, "{mode:?} encrypted={encrypted}");
+            }
+        }
+        for state in [TlsState::Off, TlsState::Unknown, TlsState::NotApplicable] {
+            assert!(!cancel_needs_tls(state), "{state:?}");
+        }
+        for state in [TlsState::Unverified, TlsState::VerifiedCa, TlsState::Verified] {
+            assert!(cancel_needs_tls(state), "{state:?}");
+        }
+    }
+
+    /// The server declines TLS: only the SSL request went out, the answer fails the read
+    /// and nothing more can be written.
+    #[tokio::test]
+    async fn tls_only_stream_sends_nothing_after_a_refusal() {
+        let (ours, mut server) = tokio::io::duplex(64);
+        let mut s = TlsOnly::new(ours);
+        s.write_all(&SSL_REQUEST).await.unwrap();
+        s.flush().await.unwrap();
+        server.write_all(b"N").await.unwrap();
+        let mut answer = [0u8; 1];
+        let refused = s.read_exact(&mut answer).await.unwrap_err();
+        assert_eq!(refused.to_string(), CANCEL_NEEDS_TLS);
+        assert!(s.write_all(&[0, 0, 0, 16, 4, 210, 22, 46]).await.is_err());
+        drop(s);
+        let mut seen = Vec::new();
+        server.read_to_end(&mut seen).await.unwrap();
+        assert_eq!(seen, SSL_REQUEST);
+    }
+
+    /// Nothing but the SSL request goes out before the server's answer: a cancel request
+    /// written first (a `Disable` mode) is refused, unsent.
+    #[tokio::test]
+    async fn tls_only_stream_refuses_anything_but_the_ssl_request_first() {
+        let (ours, mut server) = tokio::io::duplex(64);
+        let mut s = TlsOnly::new(ours);
+        assert!(s.write_all(&[0, 0, 0, 16, 4, 210, 22, 46]).await.is_err());
+        drop(s);
+        let mut seen = Vec::new();
+        server.read_to_end(&mut seen).await.unwrap();
+        assert!(seen.is_empty(), "{seen:?}");
+    }
+
+    /// The server accepts TLS: from its "S" on, bytes pass both ways untouched.
+    #[tokio::test]
+    async fn tls_only_stream_passes_through_once_the_server_accepts() {
+        let (ours, mut server) = tokio::io::duplex(64);
+        let mut s = TlsOnly::new(ours);
+        s.write_all(&SSL_REQUEST).await.unwrap();
+        server.write_all(b"Shello").await.unwrap();
+        let mut answer = [0u8; 1];
+        s.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"S");
+        let mut rest = [0u8; 5];
+        s.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"hello");
+        s.write_all(b"tls records").await.unwrap();
+        drop(s);
+        let mut seen = Vec::new();
+        server.read_to_end(&mut seen).await.unwrap();
+        assert_eq!(&seen[8..], b"tls records");
+    }
 
     /// PostgreSQL 18 virtual generated columns (`attgenerated = 'v'`) read VIRTUAL in the
     /// DDL; the test matrix has no PostgreSQL 18 (`tests/table_info.rs` skips there).

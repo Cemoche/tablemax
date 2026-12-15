@@ -477,3 +477,161 @@ async fn pinned_mode_alone_never_falls_back_to_clear_text() {
         }
     }
 }
+
+// ---- #664: the cancel connection of a session ----
+
+/// A proxy that relays every connection as is until [`CancelStripper::strip`] is on; from
+/// then on it answers "N" to the SSL request of each new connection, keeps whatever the
+/// client then sends in clear text (the cancel request: the backend's pid and its secret
+/// key) and never relays it to the server.
+struct CancelStripper {
+    addr: SocketAddr,
+    strip: Arc<AtomicBool>,
+    seen: Arc<Mutex<Vec<u8>>>,
+}
+
+impl CancelStripper {
+    async fn start(upstream: SocketAddr) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let strip = Arc::new(AtomicBool::new(false));
+        let seen: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let (st, se) = (strip.clone(), seen.clone());
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let stripping = st.load(Ordering::SeqCst);
+                let seen = se.clone();
+                tokio::spawn(async move {
+                    if !stripping {
+                        if let Ok(mut server) = TcpStream::connect(upstream).await {
+                            let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                        }
+                        return;
+                    }
+                    let mut request = [0u8; 8];
+                    if client.read_exact(&mut request).await.is_err() {
+                        return;
+                    }
+                    assert_eq!(request, [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f], "SSLRequest");
+                    if client.write_all(b"N").await.is_err() {
+                        return;
+                    }
+                    let mut rest = Vec::new();
+                    let read = client.read_to_end(&mut rest);
+                    let _ = tokio::time::timeout(Duration::from_secs(5), read).await;
+                    seen.lock().unwrap().extend_from_slice(&rest);
+                });
+            }
+        });
+        CancelStripper { addr, strip, seen }
+    }
+}
+
+/// Runs `sql` on `s`, sends ONE cancel while it runs, and returns the cancel's result and
+/// the statement's.
+async fn cancel_once(
+    s: &Arc<dyn Session>,
+    sql: &'static str,
+) -> (
+    tablemax_lib::error::AppResult<()>,
+    tablemax_lib::error::AppResult<()>,
+) {
+    let s2 = s.clone();
+    let task = tokio::spawn(async move { s2.execute(sql).await.map(|_| ()) });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let cancelled = s.canceller().cancel().await;
+    let ran = tokio::time::timeout(Duration::from_secs(20), task)
+        .await
+        .expect("the statement never returned")
+        .unwrap();
+    (cancelled, ran)
+}
+
+/// The issue: a `Prefer` session that negotiated TLS sends its cancel requests over TLS
+/// only. An attacker who strips TLS from the cancel connection reads nothing (only the SSL
+/// request goes out), the cancel fails with an error, and the statement runs to its end.
+#[tokio::test]
+async fn pg_cancel_of_an_encrypted_prefer_session_never_goes_out_in_clear_text() {
+    for url in pg_urls() {
+        for route in [false, true] {
+            let what = format!("{url}, routed {route}");
+            let mut p = pg(&url, "127.0.0.1", SslMode::Prefer, None);
+            let proxy = CancelStripper::start(upstream(&p)).await;
+            p.port = proxy.addr.port();
+            let s = connect_postgres(&routed(p, route)).await.unwrap();
+            assert_eq!(s.tls_state(), TlsState::Unverified, "{what}");
+            proxy.strip.store(true, Ordering::SeqCst);
+            let (cancelled, ran) = cancel_once(&s, "select pg_sleep(2)").await;
+            let refused = cancelled.expect_err("a cancel went out without TLS");
+            assert_eq!(refused.kind, ErrorKind::Connection, "{what}: {}", refused.message);
+            assert!(refused.message.contains("TLS"), "{what}: {}", refused.message);
+            ran.unwrap_or_else(|e| panic!("{what}: the statement did not run to its end: {e:?}"));
+            assert!(
+                proxy.seen.lock().unwrap().is_empty(),
+                "{what}: bytes sent in clear text after the server declined TLS"
+            );
+            s.close().await.unwrap();
+        }
+    }
+}
+
+/// Cancel still works against an honest server whatever the mode, and a `Prefer` session
+/// that fell back to clear text (reported `off`) keeps a clear-text cancel.
+#[tokio::test]
+async fn pg_cancel_works_on_honest_servers_in_every_mode() {
+    let cases = [
+        (SslMode::Disable, "127.0.0.1", None),
+        (SslMode::Prefer, "127.0.0.1", None),
+        (SslMode::Require, "127.0.0.1", None),
+        (SslMode::VerifyCa, "127.0.0.1", Some("ca.pem")),
+        (SslMode::VerifyFull, "localhost", Some("ca.pem")),
+    ];
+    for url in pg_urls() {
+        for (mode, host, ca) in cases {
+            for route in [false, true] {
+                let what = format!("{mode:?}, routed {route}");
+                let s = connect_postgres(&routed(pg(&url, host, mode, ca), route))
+                    .await
+                    .unwrap();
+                let (cancelled, ran) = cancel_once(&s, "select pg_sleep(30)").await;
+                cancelled.unwrap_or_else(|e| panic!("{what}: {}", e.message));
+                assert_eq!(ran.unwrap_err().kind, ErrorKind::Cancelled, "{what}");
+                s.close().await.unwrap();
+            }
+        }
+        for route in [false, true] {
+            let mut p = pg(&url, "127.0.0.1", SslMode::Prefer, None);
+            p.port = no_tls_proxy(upstream(&p), Refuse::Postgres).await.port();
+            let s = connect_postgres(&routed(p, route)).await.unwrap();
+            assert_eq!(s.tls_state(), TlsState::Off, "routed {route}");
+            let (cancelled, ran) = cancel_once(&s, "select pg_sleep(30)").await;
+            cancelled.unwrap_or_else(|e| panic!("clear text, routed {route}: {}", e.message));
+            assert_eq!(ran.unwrap_err().kind, ErrorKind::Cancelled, "routed {route}");
+            s.close().await.unwrap();
+        }
+    }
+}
+
+/// MySQL / MariaDB: the `KILL QUERY` connection of a `Prefer` session that got TLS reuses
+/// the options that worked (with TLS): a server that stops offering TLS refuses the KILL
+/// (`TlsUnavailable`) instead of receiving the password in clear text.
+#[tokio::test]
+async fn mysql_kill_of_an_encrypted_prefer_session_refuses_clear_text() {
+    for (i, url) in mysql_urls().into_iter().enumerate() {
+        for route in [false, true] {
+            let what = format!("server {i}, routed {route}");
+            let p = my(&url, i, "127.0.0.1", SslMode::Prefer, None);
+            let proxy = Switchable::start(upstream(&p), Refuse::MySql).await;
+            let mut through = p.clone();
+            through.port = proxy.addr.port();
+            let s = connect_mysql(&routed(through, route)).await.unwrap();
+            assert_eq!(s.tls_state(), TlsState::Unverified, "{what}");
+            proxy.refuse_tls(true);
+            let (cancelled, ran) = cancel_once(&s, "select sleep(2)").await;
+            let refused = cancelled.expect_err("a KILL went out without TLS");
+            assert_eq!(refused.kind, ErrorKind::TlsUnavailable, "{what}: {}", refused.message);
+            ran.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            s.close().await.unwrap();
+        }
+    }
+}
