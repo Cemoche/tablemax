@@ -82,6 +82,7 @@ cmd_licence() {
     local dest rel="usr/share/doc/tablemax/JetBrainsMono-OFL.txt"
     dest="$tmp/$(basename "$file")"
     extract "$file" "$dest"
+    [[ "$file" != *.AppImage ]] || dest="$dest/squashfs-root" # what --appimage-extract creates
     if [[ -f "$dest/$rel" && ! -L "$dest/$rel" && -r "$dest/$rel" && -s "$dest/$rel" ]] \
       && grep -q 'SIL OPEN FONT LICENSE' "$dest/$rel"; then
       echo "ok   $(basename "$file"): $rel is present and readable"
