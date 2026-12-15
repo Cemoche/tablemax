@@ -49,6 +49,7 @@ mod tests {
         assert_eq!(out, b"tablemax: a line\n");
     }
 
+    #[cfg(unix)]
     const CHILD: &str = "TABLEMAX_STDERR_TEST_CHILD";
 
     /// Runs the test `name` again in a child process whose stderr `break_stderr` has broken,
