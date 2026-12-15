@@ -4,7 +4,8 @@
 // The image must pass the backend's check (`check_svg` in src-tauri/src/transfer/image.rs,
 // mirrored in svg.test.ts) by construction:
 // - elements: svg, title, g, rect, path, text only; no style, script, link, foreign object,
-//   marker, clip path or gradient (a circle mark is a path, nothing is clipped);
+//   marker, clip path or gradient (a circle mark is a path). The texts of a table are clipped
+//   to its box by a nested `<svg overflow="hidden">` (see `svgContext`), which is allowed;
 // - attributes: a fixed set of names written here, never a name from the database; their
 //   values are numbers, keywords, or a theme token checked by `svgAttr` (no quote, no
 //   backslash, no `<` or `&`, no `url(` or other way to fetch something);
@@ -144,6 +145,8 @@ interface State {
   direction: CanvasDirection;
   dash: number[];
   m: Matrix;
+  /** Nested `<svg>` clips opened since the matching `save`, closed by `restore`. */
+  clips: number;
 }
 
 /** A colour set on the context: only a CSS colour text draws in SVG (no gradient, no pattern). */
@@ -156,8 +159,12 @@ const finite = (n: number) => (Number.isFinite(n) ? n : 0);
 
 /**
  * The drawing context of the SVG export (`DrawContext`: what `drawEdges` and `drawNodes` use),
- * writing SVG elements into `out`. A clip is ignored (texts are already cut to their box by
- * the drawing); `measureText` is the app's measure, so texts are cut as on screen.
+ * writing SVG elements into `out`. `measureText` is the app's measure, so texts are cut as on
+ * screen, but a viewer that lacks the app's font may draw them wider. So a clip (the table's
+ * box) opens a nested `<svg overflow="hidden">` whose `viewBox` is its own rectangle (the
+ * coordinates inside stay the image's), closed by the `restore` that ends the clip: nothing
+ * of a table spills out of its box, whatever the font. One element per table, no id, no
+ * `clipPath` (the backend refuses it), no name in it.
  */
 export function svgContext(
   out: string[],
@@ -176,7 +183,10 @@ export function svgContext(
     direction: "ltr",
     dash: [],
     m: [1, 0, 0, 1, -origin.x, -origin.y],
+    clips: 0,
   };
+  /** The last `rect`, in image units: what a `clip` keeps. */
+  let lastRect: Rect | null = null;
   const stack: State[] = [];
   let path: string[] = [];
   const fonts = new Map<string, Font>();
@@ -253,7 +263,9 @@ export function svgContext(
     },
     restore: () => {
       const previous = stack.pop();
-      if (previous) s = previous;
+      if (!previous) return;
+      for (let i = previous.clips; i < s.clips; i++) out.push("</svg>");
+      s = previous;
     },
     translate: (x, y) => {
       s.m = [s.m[0], s.m[1], s.m[2], s.m[3], s.m[0] * x + s.m[2] * y + s.m[4], s.m[1] * x + s.m[3] * y + s.m[5]];
@@ -306,6 +318,9 @@ export function svgContext(
     },
     rect: (x, y, w, h) => {
       path.push(rectPath(x, y, w, h));
+      const [x0, y0] = px(x, y).split(" ").map(Number);
+      const [x1, y1] = px(x + w, y + h).split(" ").map(Number);
+      lastRect = { x: Math.min(x0, x1), y: Math.min(y0, y1), w: Math.abs(x1 - x0), h: Math.abs(y1 - y0) };
     },
     arc: (cx, cy, r, from, to) => {
       // Clockwise (the drawing's only use is a whole circle): two arcs of half the sweep each.
@@ -323,7 +338,14 @@ export function svgContext(
     fill: () => {
       if (path.length > 0) out.push(`<path d="${path.join(" ")}" fill="${colour(s.fillStyle)}"${alpha("fill")}/>`);
     },
-    clip: () => {},
+    clip: () => {
+      if (!lastRect || !(lastRect.w > 0 && lastRect.h > 0)) return;
+      const { x, y, w, h } = lastRect;
+      out.push(
+        `<svg x="${num(x)}" y="${num(y)}" width="${num(w)}" height="${num(h)}" viewBox="${num(x)} ${num(y)} ${num(w)} ${num(h)}" overflow="hidden">`,
+      );
+      s.clips++;
+    },
   };
 }
 
