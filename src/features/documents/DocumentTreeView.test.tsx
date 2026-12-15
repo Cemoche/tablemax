@@ -185,3 +185,29 @@ test("deferred_document_loads_on_demand: opening it asks for it, then shows it",
   rerender(<DocumentTreeView docs={loadedDocs} resetKey={{}} offset={0} onLoad={onLoad} onMenu={vi.fn()} />);
   expect(items()).toHaveLength(1);
 });
+
+test("a malformed document shows why it cannot be read, not a partial tree (#616)", () => {
+  setup([entry('{"a": tru}')]);
+  const doc = item(new RegExp(`^${S.tree.document(1)}`));
+  // Before #616 it opened as "{ 0 fields }"; now the row says why and does not open.
+  expect(doc).toHaveTextContent(S.tree.unreadable(S.tree.notJson(7)));
+  expect(doc).not.toHaveAttribute("aria-expanded");
+  fireEvent.click(doc);
+  expect(items()).toHaveLength(1);
+});
+
+test("duplicate keys: one row each, opened one at a time, no key clash", () => {
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    setup([entry('{"a": {"x": 1}, "a": {"y": 2}}')]);
+    fireEvent.click(item(new RegExp(`^${S.tree.document(1)}`)));
+    const rows = screen.getAllByRole("treeitem", { name: /^a / });
+    expect(rows).toHaveLength(2);
+    fireEvent.click(rows[1]);
+    expect(item(/^y /)).toBeInTheDocument();
+    expect(screen.queryByRole("treeitem", { name: /^x / })).toBeNull();
+    expect(error).not.toHaveBeenCalled();
+  } finally {
+    error.mockRestore();
+  }
+});
