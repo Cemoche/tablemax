@@ -485,7 +485,7 @@ test("Test prompts for a missing passphrase and retries with it", async () => {
 test("Test shows an unreadable SSH key format as it is, with no passphrase prompt (#583)", async () => {
   const user = userEvent.setup();
   const message =
-    'unsupported SSH key /home/demo/.ssh/id_ecdsa: an encrypted legacy PEM ECDSA key; convert it to the OpenSSH format with ssh-keygen -p -f "/home/demo/.ssh/id_ecdsa"';
+    "unsupported SSH key /home/demo/.ssh/id_ecdsa: an encrypted legacy PEM ECDSA key; keep a copy of the file first (it is rewritten in place), then convert it to the OpenSSH format with: ssh-keygen -p -o -f '/home/demo/.ssh/id_ecdsa'";
   const withKey: ConnectionConfig = {
     ...saved,
     ssh: { host: "bastion", port: 22, user: "tunnel", auth: "key", keyFile: "/home/demo/.ssh/id_ecdsa", secretMode: "keyring" },

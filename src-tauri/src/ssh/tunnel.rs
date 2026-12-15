@@ -203,6 +203,12 @@ enum Credentials {
 
 /// Reads and decodes the key at `path` (blocking: see [`credentials`]), the file read
 /// once, at most [`KEY_FILE_MAX`] bytes, never from a FIFO or a directory.
+///
+/// The passphrase is asked for ("ssh passphrase required") only when the key is encrypted
+/// and none was given, or when the library's error positively means "wrong passphrase"
+/// ([`KeyShape::wrong_passphrase`]); any other failure is `Invalid`, so that no key can
+/// make the prompt come back forever (#583). A format russh cannot read is refused before
+/// any passphrase is asked for ([`KeyShape::refusal`]), with what to do about it.
 fn load_key(path: &Path, passphrase: Option<&str>) -> AppResult<PrivateKey> {
     let passphrase = passphrase.filter(|p| !p.is_empty());
     let cannot_read = |e: &dyn std::fmt::Display| {
@@ -212,126 +218,299 @@ fn load_key(path: &Path, passphrase: Option<&str>) -> AppResult<PrivateKey> {
         )
     };
     let text = super::read_text_file(path, KEY_FILE_MAX).map_err(|e| cannot_read(&e))?;
-    // Told before any passphrase is asked for: no passphrase can make such a key load.
-    if let Some(refusal) = unsupported_key(&text) {
-        let what = match refusal {
-            Unsupported::Convert(what) => format!(
-                "{what}; convert it to the OpenSSH format with ssh-keygen -p -f \"{}\"",
-                path.display()
-            ),
-            Unsupported::Type(what) => what.to_owned(),
-        };
-        return Err(AppError::new(
-            ErrorKind::Invalid,
-            format!("unsupported SSH key {}: {what}", path.display()),
-        ));
+    let shape = KeyShape::of(&text);
+    if let Some(refusal) = &shape.refusal {
+        return Err(AppError::new(ErrorKind::Invalid, refusal.message(path)));
     }
-    let unusable = |e: &russh::keys::Error| {
+    let unusable = |e: &russh::keys::Error, after_passphrase: bool| {
+        let why = match e {
+            russh::keys::Error::UnknownAlgorithm(oid) => format!("unsupported key type ({oid})"),
+            _ if after_passphrase => {
+                format!("unsupported or damaged key, or a wrong passphrase ({e})")
+            }
+            _ => format!("unsupported or damaged key ({e})"),
+        };
         AppError::new(
             ErrorKind::Invalid,
-            format!("unusable SSH key {}: {e}", path.display()),
+            format!("unusable SSH key {}: {why}", path.display()),
         )
     };
     let required = || auth_err("ssh passphrase required");
-    let pkcs8_encrypted = pem_label(&text) == Some("ENCRYPTED PRIVATE KEY");
     match russh::keys::decode_secret_key(&text, passphrase) {
         Ok(key) => Ok(key),
-        Err(russh::keys::Error::KeyIsEncrypted) => Err(required()),
         Err(russh::keys::Error::IO(e)) => Err(cannot_read(&e)),
-        // Decrypted, and then a key type russh does not use (a DSA key in PKCS#8).
-        Err(e @ russh::keys::Error::UnknownAlgorithm(_)) => Err(unusable(&e)),
-        // russh reads an encrypted PKCS#8 key without a passphrase as a plain one.
-        Err(_) if pkcs8_encrypted && passphrase.is_none() => Err(required()),
-        // A wrong passphrase surfaces as a decryption or format error (the formats with
-        // a cipher russh cannot use, or a key type it cannot read once decrypted, are
-        // refused above): if the key is encrypted, ask for the passphrase again. A
-        // passphrase given for a key that is not encrypted is not needed.
-        Err(e) => match russh::keys::decode_secret_key(&text, None) {
-            Ok(key) if passphrase.is_some() => Ok(key),
-            Err(russh::keys::Error::KeyIsEncrypted) => Err(required()),
-            _ if pkcs8_encrypted => Err(required()),
-            _ => Err(unusable(&e)),
+        // Only without a passphrase: an encrypted OpenSSH or legacy PEM key.
+        Err(russh::keys::Error::KeyIsEncrypted) => Err(required()),
+        Err(e) if passphrase.is_some() && shape.wrong_passphrase(&e) => Err(required()),
+        // russh reads an encrypted PKCS#8 key given no passphrase as a plain one.
+        Err(_) if passphrase.is_none() && shape.label == Some(PKCS8_ENCRYPTED) => Err(required()),
+        Err(e) => match passphrase {
+            // A passphrase given for a key that is not encrypted is not needed (an
+            // encrypted key never decodes without one).
+            Some(_) => russh::keys::decode_secret_key(&text, None).map_err(|_| unusable(&e, true)),
+            None => Err(unusable(&e, false)),
         },
     }
 }
 
-/// The label of the key file's first PEM boundary (`-----BEGIN <label>-----`), or None
-/// (a PuTTY file, not a key).
-fn pem_label(text: &str) -> Option<&str> {
-    text.lines().find_map(|l| {
-        l.trim_end()
-            .strip_prefix("-----BEGIN ")?
-            .strip_suffix("-----")
-    })
+const OPENSSH: &str = "OPENSSH PRIVATE KEY";
+const RSA: &str = "RSA PRIVATE KEY";
+const EC: &str = "EC PRIVATE KEY";
+const PKCS8: &str = "PRIVATE KEY";
+const PKCS8_ENCRYPTED: &str = "ENCRYPTED PRIVATE KEY";
+
+/// The labels russh 0.66 decodes (`russh::keys::decode_secret_key`), whose BEGIN line it
+/// matches exactly, as a whole line.
+const RUSSH_LABELS: [&str; 5] = [OPENSSH, RSA, PKCS8_ENCRYPTED, PKCS8, EC];
+
+/// The legacy PEM encryption russh decrypts: `DEK-Info: AES-128-CBC,<iv>`. On that line
+/// alone, whatever the label, it decrypts and then reads the result as RSA (PKCS#1).
+const RUSSH_DEK_INFO: &str = "DEK-Info: AES-128-CBC,";
+
+/// Whether russh decrypts an OpenSSH key encrypted with `cipher` (ssh-cipher with its
+/// `aes` and `chacha20poly1305` features, as ssh-key's `encryption` turns them on): every
+/// cipher of OpenSSH's list but `3des-cbc`. With one of them, `ssh_key::Error::Crypto` is a
+/// failed check of the decrypted key (or of the AEAD tag): the passphrase is wrong.
+fn russh_decrypts(cipher: russh::keys::ssh_key::Cipher) -> bool {
+    use russh::keys::ssh_key::Cipher;
+    matches!(
+        cipher,
+        Cipher::Aes128Ctr
+            | Cipher::Aes192Ctr
+            | Cipher::Aes256Ctr
+            | Cipher::Aes128Cbc
+            | Cipher::Aes192Cbc
+            | Cipher::Aes256Cbc
+            | Cipher::Aes128Gcm
+            | Cipher::Aes256Gcm
+            | Cipher::ChaCha20Poly1305
+    )
 }
 
-/// Why a key file can never load, whatever the passphrase (#583).
+/// What a key file says before any decryption (#583), read as russh reads it: the first
+/// PEM block whose label it knows ([`RUSSH_LABELS`]), up to the next `-----END ` line, its
+/// header lines and its base64 body (lines of base64 characters only, joined). Only
+/// parsing (PEM, the OpenSSH key's clear part, the PKCS#8 encryption scheme), no
+/// decryption.
+#[derive(Debug, Default)]
+struct KeyShape {
+    /// The block russh decodes; None: no such block (or a PuTTY file).
+    label: Option<&'static str>,
+    /// Why no passphrase can make the key load.
+    refusal: Option<Refusal>,
+    /// An encrypted OpenSSH key with a cipher russh has ([`russh_decrypts`]).
+    openssh_cipher_known: bool,
+    /// An RSA key in legacy PEM with [`RUSSH_DEK_INFO`]: what russh decrypts.
+    legacy_rsa_aes: bool,
+}
+
+/// Why a key file can never load, whatever the passphrase.
 #[derive(Debug, PartialEq)]
-enum Unsupported {
-    /// A format russh cannot read but `ssh-keygen -p` rewrites in the OpenSSH format.
+enum Refusal {
+    /// A format russh cannot read but `ssh-keygen -p -o` rewrites in the OpenSSH format.
     Convert(String),
     /// A key type russh does not use at all.
     Type(&'static str),
 }
 
-/// The formats russh 0.66 cannot read, recognised from the file's PEM boundary and
-/// headers before any decryption, so that the user is told so instead of being asked for
-/// a passphrase that cannot work (#583):
-/// - an encrypted legacy PEM key (`Proc-Type: 4,ENCRYPTED`) other than RSA with
-///   `DEK-Info: AES-128-CBC`: russh decrypts only AES-128-CBC, and then reads the result
-///   only as an RSA (PKCS#1) key; an ECDSA key (`EC PRIVATE KEY`, what
-///   `ssh-keygen -m PEM -t ecdsa -N …` writes) decrypts and then fails as PKCS#1;
-/// - an OpenSSH key encrypted with `3des-cbc` (`ssh-keygen -Z 3des-cbc`), the one cipher of
-///   OpenSSH's list russh is built without (its decryption failure looks like a wrong
-///   passphrase);
-/// - a DSA key in any of those forms (russh is built without DSA, OpenSSH 10 dropped it).
-fn unsupported_key(text: &str) -> Option<Unsupported> {
-    let label = pem_label(text)?;
-    if label == "DSA PRIVATE KEY" {
-        return Some(Unsupported::Type("DSA keys are not supported"));
-    }
-    if label == "OPENSSH PRIVATE KEY" {
-        let key = russh::keys::ssh_key::PrivateKey::from_openssh(text).ok()?;
-        return match key.algorithm() {
-            russh::keys::Algorithm::Dsa => Some(Unsupported::Type("DSA keys are not supported")),
-            _ if key.cipher().as_str() == "3des-cbc" => Some(Unsupported::Convert(
-                "an OpenSSH key encrypted with 3des-cbc".to_owned(),
-            )),
-            _ => None,
+const NO_DSA: &str = "DSA keys are not supported";
+
+impl Refusal {
+    /// The error message: the file, what it is, and what to do.
+    fn message(&self, path: &Path) -> String {
+        let what = match self {
+            Refusal::Convert(what) => format!(
+                "{what}; keep a copy of the file first (it is rewritten in place), then convert \
+                 it to the OpenSSH format with: ssh-keygen -p -o -f {}",
+                shell_quoted(path)
+            ),
+            Refusal::Type(what) => (*what).to_owned(),
         };
+        format!("unsupported SSH key {}: {what}", path.display())
     }
-    let headers = text
-        .lines()
-        .skip_while(|l| !l.starts_with("-----BEGIN "))
-        .skip(1)
-        .take_while(|l| l.contains(':'));
-    let mut encrypted = false;
-    let mut cipher = None;
-    for line in headers {
-        if let Some(v) = line.strip_prefix("Proc-Type:") {
-            encrypted |= v.trim().ends_with(",ENCRYPTED");
-        } else if let Some(v) = line.strip_prefix("DEK-Info:") {
-            cipher = v.trim().split(',').next().map(str::to_owned);
+}
+
+/// `path` as one argument of the user's shell, to paste: POSIX single quotes on Unix
+/// (nothing is special inside them; a `'` is written `'\''`), double quotes on Windows
+/// (where `"` cannot be part of a file name).
+fn shell_quoted(path: &Path) -> String {
+    let path = path.display().to_string();
+    if cfg!(windows) {
+        format!("\"{path}\"")
+    } else {
+        format!("'{}'", path.replace('\'', r"'\''"))
+    }
+}
+
+/// russh's base64 line rule (`is_base64_char`).
+fn is_base64_line(line: &str) -> bool {
+    line.chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '/' || c == '+' || c == '=')
+}
+
+impl KeyShape {
+    fn of(text: &str) -> KeyShape {
+        if text.trim().starts_with("PuTTY-User-Key-File-") {
+            return KeyShape::default();
+        }
+        let mut lines = text.lines();
+        let Some(label) = lines.by_ref().find_map(|l| {
+            let label = l.strip_prefix("-----BEGIN ")?.strip_suffix("-----")?;
+            RUSSH_LABELS.into_iter().find(|known| *known == label)
+        }) else {
+            // russh reads no block of this file; a DSA one is said as such.
+            let dsa = text.lines().any(|l| {
+                l.strip_prefix("-----BEGIN ")
+                    .and_then(|l| l.strip_suffix("-----"))
+                    == Some("DSA PRIVATE KEY")
+            });
+            return KeyShape {
+                refusal: dsa.then_some(Refusal::Type(NO_DSA)),
+                ..KeyShape::default()
+            };
+        };
+        let mut headers = Vec::new();
+        let mut body = String::new();
+        for line in lines.take_while(|l| !l.starts_with("-----END ")) {
+            if is_base64_line(line) {
+                body.push_str(line);
+            } else {
+                headers.push(line);
+            }
+        }
+        let mut shape = KeyShape {
+            label: Some(label),
+            ..KeyShape::default()
+        };
+        let aes128_dek = headers.iter().any(|h| h.starts_with(RUSSH_DEK_INFO));
+        let legacy_encrypted = aes128_dek
+            || headers.iter().any(|h| {
+                h.starts_with("DEK-Info:")
+                    || h.strip_prefix("Proc-Type:")
+                        .is_some_and(|v| v.trim().ends_with(",ENCRYPTED"))
+            });
+        if legacy_encrypted {
+            if label == RSA && aes128_dek {
+                shape.legacy_rsa_aes = true;
+            } else {
+                shape.refusal = Some(Refusal::Convert(legacy_pem(label, &headers)));
+            }
+            return shape;
+        }
+        let Ok(der) = data_encoding::BASE64_MIME.decode(body.as_bytes()) else {
+            return shape;
+        };
+        match label {
+            OPENSSH => {
+                let Ok(key) = russh::keys::ssh_key::PrivateKey::from_bytes(&der) else {
+                    return shape;
+                };
+                let cipher = key.cipher();
+                if key.algorithm() == russh::keys::Algorithm::Dsa {
+                    shape.refusal = Some(Refusal::Type(NO_DSA));
+                } else if cipher.is_some() && !russh_decrypts(cipher) {
+                    shape.refusal = Some(Refusal::Convert(format!(
+                        "an OpenSSH key encrypted with {}",
+                        cipher.as_str()
+                    )));
+                } else {
+                    shape.openssh_cipher_known = cipher.is_some();
+                }
+            }
+            PKCS8_ENCRYPTED => {
+                if let Some(what) = pkcs8_scheme_refusal(&der) {
+                    shape.refusal = Some(Refusal::Convert(what));
+                }
+            }
+            _ => {}
+        }
+        shape
+    }
+
+    /// Whether `e`, russh's answer to a key decrypted with a passphrase, positively
+    /// means "wrong passphrase". The values, per format:
+    /// - OpenSSH: `SshKey(ssh_key::Error::Crypto)`: the check numbers of the decrypted
+    ///   key differ, or the AEAD tag fails; only with a cipher russh has (with another one
+    ///   the same value says "unsupported cipher");
+    /// - legacy PEM RSA, AES-128-CBC: `Unpad(_)`, the padding of the decrypted key;
+    /// - PKCS#8: `Pkcs8(EncryptedPrivateKey(pkcs5::Error::DecryptFailed))`, the padding
+    ///   (CBC) or the tag (GCM).
+    ///
+    /// Noise decrypted with a wrong passphrase sometimes has a valid padding (about 1 time
+    /// in 256 for the CBC modes): it then fails as a key and is refused as damaged, never
+    /// asked again.
+    fn wrong_passphrase(&self, e: &russh::keys::Error) -> bool {
+        use pkcs8::pkcs5;
+        use russh::keys::Error;
+        match e {
+            Error::SshKey(russh::keys::ssh_key::Error::Crypto) => self.openssh_cipher_known,
+            Error::Unpad(_) => self.legacy_rsa_aes,
+            Error::Pkcs8(pkcs8::Error::EncryptedPrivateKey(pkcs5::Error::DecryptFailed)) => {
+                self.label == Some(PKCS8_ENCRYPTED)
+            }
+            _ => false,
         }
     }
-    if !encrypted {
-        return None;
-    }
-    let what = match label {
-        "RSA PRIVATE KEY" if cipher.as_deref() == Some("AES-128-CBC") => return None,
-        "RSA PRIVATE KEY" => {
+}
+
+/// What an encrypted legacy PEM key russh cannot read is, in words.
+fn legacy_pem(label: &str, headers: &[&str]) -> String {
+    match label {
+        EC => "an encrypted legacy PEM ECDSA key".to_owned(),
+        RSA => {
             // A header of the file, said back: only a cipher name's characters.
-            let cipher = cipher
+            let cipher = headers
+                .iter()
+                .find_map(|h| h.strip_prefix("DEK-Info:"))
+                .and_then(|v| v.trim().split(',').next())
                 .filter(|c| {
-                    c.len() <= 32 && c.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                    !c.is_empty()
+                        && c.len() <= 32
+                        && c.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
                 })
-                .unwrap_or_else(|| "an unknown cipher".to_owned());
+                .unwrap_or("an unknown cipher");
             format!("a legacy PEM RSA key encrypted with {cipher}")
         }
-        "EC PRIVATE KEY" => "an encrypted legacy PEM ECDSA key".to_owned(),
         _ => "an encrypted legacy PEM key".to_owned(),
+    }
+}
+
+/// Why an encrypted PKCS#8 key (`der`, its `EncryptedPrivateKeyInfo`) cannot be
+/// decrypted here, read from its encryption scheme: russh decrypts PBES2 with PBKDF2
+/// (HMAC-SHA-224/256/384/512) or scrypt, and AES (CBC or GCM). PBES1, PKCS#12 schemes,
+/// PBKDF2-HMAC-SHA1 (OpenSSL 1.x's default) and DES are refused. None: decryptable.
+fn pkcs8_scheme_refusal(der: &[u8]) -> Option<String> {
+    use pkcs8::pkcs5::{EncryptionScheme, pbes2};
+    let unknown = || "a PKCS#8 key encrypted with a scheme TableMax cannot decrypt".to_owned();
+    let Ok(info) = pkcs8::EncryptedPrivateKeyInfoRef::try_from(der) else {
+        return Some(unknown());
     };
-    Some(Unsupported::Convert(what))
+    let EncryptionScheme::Pbes2(params) = &info.encryption_algorithm else {
+        return Some("a PKCS#8 key encrypted with PBES1".to_owned());
+    };
+    let kdf_ok = match &params.kdf {
+        pbes2::Kdf::Pbkdf2(p) => match p.prf {
+            pbes2::Pbkdf2Prf::HmacWithSha1 => {
+                return Some("a PKCS#8 key encrypted with PBKDF2-HMAC-SHA1".to_owned());
+            }
+            pbes2::Pbkdf2Prf::HmacWithSha224
+            | pbes2::Pbkdf2Prf::HmacWithSha256
+            | pbes2::Pbkdf2Prf::HmacWithSha384
+            | pbes2::Pbkdf2Prf::HmacWithSha512 => true,
+            _ => false,
+        },
+        pbes2::Kdf::Scrypt(_) => true,
+        _ => false,
+    };
+    let cipher_ok = matches!(
+        params.encryption,
+        pbes2::EncryptionScheme::Aes128Cbc { .. }
+            | pbes2::EncryptionScheme::Aes192Cbc { .. }
+            | pbes2::EncryptionScheme::Aes256Cbc { .. }
+            | pbes2::EncryptionScheme::Aes128Gcm { .. }
+            | pbes2::EncryptionScheme::Aes256Gcm { .. }
+    );
+    (!(kdf_ok && cipher_ok)).then(unknown)
 }
 
 async fn credentials(auth: &SshAuthMaterial) -> AppResult<Credentials> {
@@ -900,222 +1079,545 @@ mod tests {
         }
     }
 
-    /// A throwaway key `ssh-keygen` writes in `dir` with `args` and `passphrase` (empty:
-    /// not encrypted), or None when this `ssh-keygen` cannot write that kind (DSA is gone
-    /// from OpenSSH 10). Panics when `ssh-keygen` is missing.
-    fn keygen(dir: &Path, name: &str, args: &str, passphrase: &str) -> Option<PathBuf> {
-        let path = dir.join(name);
-        let out = std::process::Command::new("ssh-keygen")
-            .args(["-q", "-C", "", "-N", passphrase])
-            .args(args.split(' '))
-            .arg("-f")
-            .arg(&path)
+    /// How a throwaway key of the format table is made: `ssh-keygen` options, or `openssl`:
+    /// the command that writes the key (`genpkey …`, `ecparam …`), then the options of
+    /// `openssl pkcs8 -topk8` for the encrypted file (the plain one: `-nocrypt`).
+    #[derive(Clone, Copy, Debug)]
+    enum Make {
+        Keygen(&'static str),
+        Openssl(&'static str, &'static str),
+    }
+
+    /// Runs `cmd` (a key generator); Err with its stderr when it fails. Panics when the
+    /// program is missing.
+    fn run_tool(cmd: &mut std::process::Command) -> Result<(), String> {
+        let out = cmd
             .output()
-            .expect("ssh-keygen must be installed (package openssh-client)");
-        out.status.success().then_some(path)
+            .unwrap_or_else(|e| panic!("{cmd:?} must be installed (openssh-client, openssl): {e}"));
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    }
+
+    /// A throwaway key `ssh-keygen` writes in `dir` with `args` and `passphrase` (empty:
+    /// not encrypted). None when this `ssh-keygen` cannot write it and `may_skip` (DSA, gone
+    /// from OpenSSH 10), with its stderr printed; any other failure panics.
+    fn keygen(
+        dir: &Path,
+        name: &str,
+        args: &str,
+        passphrase: &str,
+        may_skip: bool,
+    ) -> Option<PathBuf> {
+        let path = dir.join(name);
+        let res = run_tool(
+            std::process::Command::new("ssh-keygen")
+                .args(["-q", "-C", "", "-N", passphrase])
+                .args(args.split(' '))
+                .arg("-f")
+                .arg(&path),
+        );
+        match res {
+            Ok(()) => Some(path),
+            Err(stderr) if may_skip => {
+                println!("{name}: skipped, ssh-keygen cannot write it: {stderr}");
+                None
+            }
+            Err(stderr) => panic!("ssh-keygen {args} failed: {stderr}"),
+        }
+    }
+
+    /// `openssl pkcs8 -topk8 <args>` of the key `src`, written to `dir/name`.
+    fn openssl_pkcs8(dir: &Path, src: &Path, name: &str, args: &str, passphrase: &str) -> PathBuf {
+        let path = dir.join(name);
+        let mut cmd = std::process::Command::new("openssl");
+        cmd.args(["pkcs8", "-topk8", "-in"])
+            .arg(src)
+            .arg("-out")
+            .arg(&path);
+        if passphrase.is_empty() {
+            cmd.arg("-nocrypt");
+        } else {
+            cmd.args(args.split(' '))
+                .args(["-passout", &format!("pass:{passphrase}")]);
+        }
+        run_tool(&mut cmd).unwrap_or_else(|e| panic!("openssl pkcs8 -topk8 {args}: {e}"));
+        path
     }
 
     /// How `load_key` must answer a key file.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Expect {
-        /// The right passphrase loads it; none, an empty one or a wrong one ask again.
+        /// The right passphrase loads it (a plain key loads whatever is given); none or an
+        /// empty one asks for it, a wrong one asks again.
         Loads,
-        /// Refused at once as a format TableMax cannot read, whatever the passphrase:
-        /// never asks for one.
+        /// Refused at once as a format TableMax cannot read, with what to do, whatever the
+        /// passphrase: never asks for one.
         Unsupported,
-        /// Read (decrypted first when encrypted: the passphrase is asked for, as PKCS#8
-        /// says what it holds only once decrypted), then refused for its key type (DSA).
-        UnusableType,
+        /// A plain key read and then refused: `Invalid` "unusable SSH key …".
+        Unusable,
+        /// An encrypted key whose format says what it holds only once decrypted (PKCS#8):
+        /// asks for the passphrase, again after a wrong one, then refuses what it finds
+        /// with the right one (`Invalid`, never another prompt).
+        AsksThenRefused,
     }
 
-    /// The keys of [`ssh_keygen_formats_load_or_are_refused_clearly`]: label, `ssh-keygen`
-    /// options, then how the key loads without a passphrase and encrypted (`fixture-pass`).
-    /// Ed25519 has only the OpenSSH format (`-m PEM` / `-m PKCS8` write that one too).
-    const FORMAT_TABLE: &[(&str, &str, Expect, Expect)] = &[
-        (
-            "openssh rsa-2048",
-            "-t rsa -b 2048 -a 1",
-            Expect::Loads,
-            Expect::Loads,
-        ),
-        (
-            "openssh ecdsa-256",
-            "-t ecdsa -b 256 -a 1",
-            Expect::Loads,
-            Expect::Loads,
-        ),
-        (
-            "openssh ecdsa-384",
-            "-t ecdsa -b 384 -a 1",
-            Expect::Loads,
-            Expect::Loads,
-        ),
-        (
-            "openssh ecdsa-521",
-            "-t ecdsa -b 521 -a 1",
-            Expect::Loads,
-            Expect::Loads,
-        ),
-        (
-            "openssh ed25519",
-            "-t ed25519 -a 1",
-            Expect::Loads,
-            Expect::Loads,
-        ),
-        (
-            "openssh dsa",
-            "-t dsa -a 1",
-            Expect::Unsupported,
-            Expect::Unsupported,
-        ),
-        (
-            "openssh ed25519 3des-cbc",
-            "-t ed25519 -a 1 -Z 3des-cbc",
-            Expect::Loads,
-            Expect::Unsupported,
-        ),
-        (
-            "pem rsa-2048",
-            "-t rsa -b 2048 -m PEM",
-            Expect::Loads,
-            Expect::Loads,
-        ),
-        (
-            "pem ecdsa-256",
-            "-t ecdsa -b 256 -m PEM",
-            Expect::Loads,
-            Expect::Unsupported,
-        ),
-        (
-            "pem ecdsa-384",
-            "-t ecdsa -b 384 -m PEM",
-            Expect::Loads,
-            Expect::Unsupported,
-        ),
-        (
-            "pem ecdsa-521",
-            "-t ecdsa -b 521 -m PEM",
-            Expect::Loads,
-            Expect::Unsupported,
-        ),
-        (
-            "pem dsa",
-            "-t dsa -m PEM",
-            Expect::Unsupported,
-            Expect::Unsupported,
-        ),
-        (
-            "pkcs8 rsa-2048",
-            "-t rsa -b 2048 -m PKCS8",
-            Expect::Loads,
-            Expect::Loads,
-        ),
-        (
-            "pkcs8 ecdsa-256",
-            "-t ecdsa -b 256 -m PKCS8",
-            Expect::Loads,
-            Expect::Loads,
-        ),
-        (
-            "pkcs8 ecdsa-384",
-            "-t ecdsa -b 384 -m PKCS8",
-            Expect::Loads,
-            Expect::Loads,
-        ),
-        (
-            "pkcs8 ecdsa-521",
-            "-t ecdsa -b 521 -m PKCS8",
-            Expect::Loads,
-            Expect::Loads,
-        ),
-        (
-            "pkcs8 dsa",
-            "-t dsa -m PKCS8",
-            Expect::UnusableType,
-            Expect::UnusableType,
-        ),
-    ];
+    /// The keys of [`key_formats_load_ask_or_are_refused_clearly`]: label, how it is made,
+    /// how it loads without a passphrase and encrypted (`fixture-pass`), and whether the
+    /// tool may be unable to make it (DSA only). Ed25519 has only the OpenSSH format with
+    /// ssh-keygen (`-m PEM` / `-m PKCS8` write that one too): its PKCS#8 form comes from
+    /// openssl. Every PKCS#8 encryption scheme openssl writes is there: what russh can
+    /// decrypt (PBES2, PBKDF2 with SHA-2 or scrypt, AES) loads, the rest is refused at once.
+    const FORMAT_TABLE: &[(&str, Make, Expect, Expect, bool)] = {
+        use Expect::*;
+        use Make::*;
+        &[
+            (
+                "openssh rsa-2048",
+                Keygen("-t rsa -b 2048 -a 1"),
+                Loads,
+                Loads,
+                false,
+            ),
+            (
+                "openssh ecdsa-256",
+                Keygen("-t ecdsa -b 256 -a 1"),
+                Loads,
+                Loads,
+                false,
+            ),
+            (
+                "openssh ecdsa-384",
+                Keygen("-t ecdsa -b 384 -a 1"),
+                Loads,
+                Loads,
+                false,
+            ),
+            (
+                "openssh ecdsa-521",
+                Keygen("-t ecdsa -b 521 -a 1"),
+                Loads,
+                Loads,
+                false,
+            ),
+            (
+                "openssh ed25519",
+                Keygen("-t ed25519 -a 1"),
+                Loads,
+                Loads,
+                false,
+            ),
+            (
+                "openssh 3des-cbc",
+                Keygen("-t ed25519 -a 1 -Z 3des-cbc"),
+                Loads,
+                Unsupported,
+                false,
+            ),
+            (
+                "openssh dsa",
+                Keygen("-t dsa -a 1"),
+                Unsupported,
+                Unsupported,
+                true,
+            ),
+            (
+                "pem rsa-2048",
+                Keygen("-t rsa -b 2048 -m PEM"),
+                Loads,
+                Loads,
+                false,
+            ),
+            (
+                "pem ecdsa-256",
+                Keygen("-t ecdsa -b 256 -m PEM"),
+                Loads,
+                Unsupported,
+                false,
+            ),
+            (
+                "pem ecdsa-384",
+                Keygen("-t ecdsa -b 384 -m PEM"),
+                Loads,
+                Unsupported,
+                false,
+            ),
+            (
+                "pem ecdsa-521",
+                Keygen("-t ecdsa -b 521 -m PEM"),
+                Loads,
+                Unsupported,
+                false,
+            ),
+            (
+                "pem dsa",
+                Keygen("-t dsa -m PEM"),
+                Unsupported,
+                Unsupported,
+                true,
+            ),
+            (
+                "pkcs8 rsa-2048",
+                Keygen("-t rsa -b 2048 -m PKCS8"),
+                Loads,
+                Loads,
+                false,
+            ),
+            (
+                "pkcs8 ecdsa-256",
+                Keygen("-t ecdsa -b 256 -m PKCS8"),
+                Loads,
+                Loads,
+                false,
+            ),
+            (
+                "pkcs8 ecdsa-384",
+                Keygen("-t ecdsa -b 384 -m PKCS8"),
+                Loads,
+                Loads,
+                false,
+            ),
+            (
+                "pkcs8 ecdsa-521",
+                Keygen("-t ecdsa -b 521 -m PKCS8"),
+                Loads,
+                Loads,
+                false,
+            ),
+            (
+                "pkcs8 dsa",
+                Keygen("-t dsa -m PKCS8"),
+                Unusable,
+                AsksThenRefused,
+                true,
+            ),
+            (
+                "openssl ed25519",
+                Openssl("genpkey -algorithm ed25519", "-v2 aes-256-cbc"),
+                Loads,
+                Loads,
+                false,
+            ),
+            (
+                "openssl scrypt",
+                Openssl(P256, "-scrypt"),
+                Loads,
+                Loads,
+                false,
+            ),
+            (
+                "openssl sha512 aes-128",
+                Openssl(P256, "-v2 aes-128-cbc -v2prf hmacWithSHA512"),
+                Loads,
+                Loads,
+                false,
+            ),
+            (
+                "openssl pbkdf2-sha1",
+                Openssl(P256, "-v2 aes-256-cbc -v2prf hmacWithSHA1"),
+                Loads,
+                Unsupported,
+                false,
+            ),
+            (
+                "openssl pbes2 3des",
+                Openssl(P256, "-v2 des3"),
+                Loads,
+                Unsupported,
+                false,
+            ),
+            (
+                "openssl pbes2 des",
+                Openssl(P256, "-provider legacy -provider default -v2 des"),
+                Loads,
+                Unsupported,
+                false,
+            ),
+            (
+                "openssl pbes1 md5-des",
+                Openssl(P256, "-provider legacy -provider default -v1 PBE-MD5-DES"),
+                Loads,
+                Unsupported,
+                false,
+            ),
+            (
+                "openssl pkcs12 sha1-3des",
+                Openssl(P256, "-v1 PBE-SHA1-3DES"),
+                Loads,
+                Unsupported,
+                false,
+            ),
+            (
+                "openssl ec explicit",
+                Openssl(
+                    "ecparam -name prime256v1 -param_enc explicit -genkey -noout",
+                    "-v2 aes-256-cbc",
+                ),
+                Unusable,
+                AsksThenRefused,
+                false,
+            ),
+        ]
+    };
+    const P256: &str = "genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256";
 
-    /// #583: every format `ssh-keygen` writes, per algorithm, without a passphrase and
-    /// encrypted, with no passphrase, an empty one, a wrong one and the right one: the key
-    /// loads (and is the one of its `.pub` file), the passphrase is asked for again, or the
-    /// key is refused with a fixed, actionable message, never by asking for a passphrase
-    /// that cannot work. Keys made at test time, in a temporary directory.
+    const RIGHT: &str = "fixture-pass";
+    const WRONGS: [&str; 3] = ["wrong-pass", "wrong-pass-2", "wrong-pass-3"];
+
+    /// "ssh passphrase required".
+    fn asks(e: &AppError) -> bool {
+        e.kind == ErrorKind::Auth && e.message == "ssh passphrase required"
+    }
+
+    /// Checks `load_key`'s answers for `path` against `expect`, for no passphrase, an empty
+    /// one, wrong ones and the right one; `public`: the key it must load, when known.
+    fn check_key(
+        case: &str,
+        path: &Path,
+        encrypted: bool,
+        expect: Expect,
+        public: Option<&PublicKey>,
+    ) {
+        let mut wrong_asked = false;
+        let givens = [None, Some("")]
+            .into_iter()
+            .chain(WRONGS.map(Some))
+            .chain([Some(RIGHT)]);
+        for given in givens {
+            let case = format!("{case}, passphrase {given:?}");
+            let res = load_key(path, given);
+            if let Err(e) = &res {
+                for secret in WRONGS.iter().chain([&RIGHT]) {
+                    assert!(
+                        !e.message.contains(secret),
+                        "{case}: passphrase in the error"
+                    );
+                }
+            }
+            let unusable = |e: &AppError| {
+                e.kind == ErrorKind::Invalid
+                    && e.message
+                        .starts_with(&format!("unusable SSH key {}: ", path.display()))
+            };
+            let wrong = given.is_some_and(|g| WRONGS.contains(&g));
+            match (expect, encrypted, given) {
+                (Expect::Loads, true, Some(RIGHT)) | (Expect::Loads, false, _) => {
+                    let key = res.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                    if let Some(public) = public {
+                        assert_eq!(key.public_key().key_data(), public.key_data(), "{case}");
+                    }
+                }
+                (Expect::Unusable, false, _) | (Expect::AsksThenRefused, true, Some(RIGHT)) => {
+                    let e = res.expect_err(&case);
+                    assert!(unusable(&e), "{case}: {e:?}");
+                }
+                (Expect::Loads | Expect::AsksThenRefused, true, _) if wrong => {
+                    // A wrong passphrase decrypts to noise; about 1 time in 256 the noise has a
+                    // valid padding and is refused as a damaged key instead of asked again.
+                    let e = res.expect_err(&case);
+                    assert!(asks(&e) || unusable(&e), "{case}: {e:?}");
+                    wrong_asked |= asks(&e);
+                }
+                (Expect::Loads | Expect::AsksThenRefused, true, _) => {
+                    let e = res.expect_err(&case);
+                    assert!(asks(&e), "{case}: {e:?}");
+                }
+                (Expect::Unsupported, _, _) => {
+                    let e = res.expect_err(&case);
+                    assert_eq!(e.kind, ErrorKind::Invalid, "{case}: {}", e.message);
+                    let prefix = format!("unsupported SSH key {}: ", path.display());
+                    assert!(e.message.starts_with(&prefix), "{case}: {}", e.message);
+                }
+                (Expect::Unusable, true, _) | (Expect::AsksThenRefused, false, _) => {
+                    unreachable!("{case}: not a shape of the table")
+                }
+            }
+        }
+        if encrypted && matches!(expect, Expect::Loads | Expect::AsksThenRefused) {
+            assert!(wrong_asked, "{case}: no wrong passphrase was asked again");
+        }
+    }
+
+    /// #583: every format `ssh-keygen` and `openssl` write, per algorithm, without a
+    /// passphrase and encrypted, with no passphrase, an empty one, wrong ones and the right
+    /// one: the key loads (and is the one of its `.pub` file, or of its plain form), the
+    /// passphrase is asked for (again), or the key is refused with a fixed message, never by
+    /// asking for a passphrase that cannot work. Keys made at test time, in a temporary
+    /// directory (OpenSSL's legacy provider for the DES rows: Ubuntu's libssl3 has it).
     #[test]
     #[cfg_attr(
         not(target_os = "linux"),
-        ignore = "needs OpenSSH's ssh-keygen built with OpenSSL (-m PEM / -m PKCS8)"
+        ignore = "needs OpenSSH's ssh-keygen and openssl built with OpenSSL 3 (legacy provider)"
     )]
-    fn ssh_keygen_formats_load_or_are_refused_clearly() {
-        const RIGHT: &str = "fixture-pass";
-        const WRONG: &str = "wrong-pass";
+    fn key_formats_load_ask_or_are_refused_clearly() {
         let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
         let mut report = Vec::new();
-        for &(label, args, plain, encrypted) in FORMAT_TABLE {
-            for (passphrase, expect) in [("", plain), (RIGHT, encrypted)] {
-                let enc = if passphrase.is_empty() {
-                    "plain"
-                } else {
-                    "encrypted"
-                };
-                let name = format!("{}-{enc}", label.replace(' ', "_"));
-                let Some(path) = keygen(dir.path(), &name, args, passphrase) else {
-                    report.push(format!(
-                        "{label} {enc}: skipped, this ssh-keygen cannot write it"
-                    ));
-                    continue;
-                };
-                let public = std::fs::read_to_string(path.with_extension("pub")).unwrap();
-                let public = PublicKey::from_openssh(&public).unwrap();
-                for given in [None, Some(""), Some(WRONG), Some(RIGHT)] {
-                    let case = format!("{label} {enc}, passphrase {given:?}");
-                    let res = load_key(&path, given);
-                    if let Err(e) = &res {
-                        for secret in [RIGHT, WRONG] {
-                            assert!(
-                                !e.message.contains(secret),
-                                "{case}: passphrase in the error"
-                            );
-                        }
-                    }
-                    let needs = passphrase == RIGHT && given != Some(RIGHT);
-                    match (expect, needs) {
-                        (Expect::Loads, false) => {
-                            let key = res.unwrap_or_else(|e| panic!("{case}: {e:?}"));
-                            assert_eq!(key.public_key().key_data(), public.key_data(), "{case}");
-                        }
-                        (Expect::Loads | Expect::UnusableType, true) => {
-                            let e = res.expect_err(&case);
-                            assert_eq!(e.kind, ErrorKind::Auth, "{case}: {}", e.message);
-                            assert_eq!(e.message, "ssh passphrase required", "{case}");
-                        }
-                        (Expect::UnusableType, false) => {
-                            let e = res.expect_err(&case);
-                            assert_eq!(e.kind, ErrorKind::Invalid, "{case}: {}", e.message);
-                            assert!(
-                                e.message.starts_with("unusable SSH key "),
-                                "{case}: {}",
-                                e.message
-                            );
-                        }
-                        (Expect::Unsupported, _) => {
-                            let e = res.expect_err(&case);
-                            assert_eq!(e.kind, ErrorKind::Invalid, "{case}: {}", e.message);
-                            assert!(
-                                e.message.starts_with(&format!(
-                                    "unsupported SSH key {}: ",
-                                    path.display()
-                                )),
-                                "{case}: {}",
-                                e.message
-                            );
-                        }
+        for &(label, make, plain, encrypted, may_skip) in FORMAT_TABLE {
+            let stem = label.replace(' ', "_");
+            match make {
+                Make::Keygen(args) => {
+                    for (pass, expect) in [("", plain), (RIGHT, encrypted)] {
+                        let name =
+                            format!("{stem}-{}", if pass.is_empty() { "plain" } else { "enc" });
+                        let Some(path) = keygen(d, &name, args, pass, may_skip) else {
+                            report.push(format!("{label}: skipped"));
+                            continue;
+                        };
+                        let public = std::fs::read_to_string(path.with_extension("pub")).unwrap();
+                        let public = PublicKey::from_openssh(&public).unwrap();
+                        check_key(
+                            &format!("{label} {name}"),
+                            &path,
+                            !pass.is_empty(),
+                            expect,
+                            Some(&public),
+                        );
+                        report.push(format!("{name}: {expect:?}"));
                     }
                 }
-                report.push(format!("{label} {enc}: {expect:?}"));
+                Make::Openssl(key_cmd, args) => {
+                    let src = d.join(format!("{stem}.src"));
+                    run_tool(
+                        std::process::Command::new("openssl")
+                            .args(key_cmd.split(' '))
+                            .arg("-out")
+                            .arg(&src),
+                    )
+                    .unwrap_or_else(|e| panic!("openssl {key_cmd}: {e}"));
+                    let plain_path = openssl_pkcs8(d, &src, &format!("{stem}-plain"), args, "");
+                    let public = load_key(&plain_path, None)
+                        .ok()
+                        .map(|k| k.public_key().clone());
+                    check_key(
+                        &format!("{label} plain"),
+                        &plain_path,
+                        false,
+                        plain,
+                        public.as_ref(),
+                    );
+                    let enc_path = openssl_pkcs8(d, &src, &format!("{stem}-enc"), args, RIGHT);
+                    check_key(
+                        &format!("{label} enc"),
+                        &enc_path,
+                        true,
+                        encrypted,
+                        public.as_ref(),
+                    );
+                    report.push(format!("{stem}: {plain:?} / {encrypted:?}"));
+                }
             }
         }
         println!("{}", report.join("\n"));
+    }
+
+    /// #583: an OpenSSH key encrypted with each cipher this OpenSSH offers (`ssh -Q
+    /// cipher`) loads, and asks again after a wrong passphrase; only `3des-cbc`, which russh
+    /// is built without, is refused at once.
+    #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "needs OpenSSH's ssh and ssh-keygen"
+    )]
+    fn every_openssh_cipher_loads_or_is_refused_clearly() {
+        let out = std::process::Command::new("ssh")
+            .args(["-Q", "cipher"])
+            .output()
+            .expect("ssh must be installed (package openssh-client)");
+        let ciphers = String::from_utf8(out.stdout).unwrap();
+        let ciphers: Vec<&str> = ciphers.lines().filter(|c| !c.is_empty()).collect();
+        assert!(ciphers.len() >= 6, "ssh -Q cipher: {ciphers:?}");
+        let dir = tempfile::tempdir().unwrap();
+        for (i, cipher) in ciphers.iter().enumerate() {
+            let args = format!("-t ed25519 -a 1 -Z {cipher}");
+            let path = keygen(dir.path(), &format!("c{i}"), &args, RIGHT, false).unwrap();
+            let public = std::fs::read_to_string(path.with_extension("pub")).unwrap();
+            let public = PublicKey::from_openssh(&public).unwrap();
+            let expect = if *cipher == "3des-cbc" {
+                Expect::Unsupported
+            } else {
+                Expect::Loads
+            };
+            check_key(cipher, &path, true, expect, Some(&public));
+        }
+    }
+
+    /// #583, review of #684: files whose shape the first version of the check did not see,
+    /// still read by russh: a block of another label (parameters, a certificate) before the
+    /// key, blank lines or text after an OpenSSH key, a `DEK-Info` without `Proc-Type`. Each
+    /// is refused at once, whatever the passphrase.
+    #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "needs OpenSSH's ssh-keygen built with OpenSSL (-m PEM)"
+    )]
+    fn reshaped_key_files_are_refused_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let read = |p: &Path| std::fs::read_to_string(p).unwrap();
+        let ec = read(&keygen(d, "ec", "-t ecdsa -b 256 -m PEM", RIGHT, false).unwrap());
+        let tdes = read(&keygen(d, "tdes", "-t ed25519 -a 1 -Z 3des-cbc", RIGHT, false).unwrap());
+        let params =
+            "-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n";
+        let cert = "-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n";
+        let no_proc_type: String = ec
+            .lines()
+            .filter(|l| !l.starts_with("Proc-Type:"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert!(no_proc_type.contains("DEK-Info: AES-128-CBC,"), "fixture");
+        let mut shapes = vec![
+            ("params then legacy ecdsa", format!("{params}{ec}")),
+            ("certificate then legacy ecdsa", format!("{cert}{ec}")),
+            ("legacy ecdsa without Proc-Type", no_proc_type),
+            ("3des-cbc and a blank line", format!("{tdes}\n\n")),
+            (
+                "3des-cbc and text after it",
+                format!("{tdes}comment line\n"),
+            ),
+        ];
+        if let Some(dsa) = keygen(d, "dsa", "-t dsa -a 1", RIGHT, true) {
+            shapes.push((
+                "encrypted dsa and a blank line",
+                format!("{}\n", read(&dsa)),
+            ));
+        }
+        for (i, (label, text)) in shapes.into_iter().enumerate() {
+            let path = d.join(format!("shape-{i}"));
+            std::fs::write(&path, text).unwrap();
+            check_key(label, &path, true, Expect::Unsupported, None);
+        }
+    }
+
+    /// The conversion command of a refusal pastes as one argument in the user's shell,
+    /// whatever the file name (#684's review): nothing in it is expanded.
+    #[test]
+    fn refusal_quotes_the_path_for_the_shell() {
+        let path = Path::new("/home/demo/my key's $(x) `y` \"z\"");
+        let message = Refusal::Convert("an encrypted legacy PEM ECDSA key".into()).message(path);
+        let command = message.split_once("with: ").unwrap().1;
+        if cfg!(windows) {
+            assert_eq!(
+                command,
+                format!("ssh-keygen -p -o -f \"{}\"", path.display())
+            );
+        } else {
+            assert_eq!(
+                command,
+                r#"ssh-keygen -p -o -f '/home/demo/my key'\''s $(x) `y` "z"'"#
+            );
+        }
+        assert!(message.starts_with(&format!("unsupported SSH key {}: ", path.display())));
+        assert!(
+            message.contains("keep a copy of the file first"),
+            "{message}"
+        );
+        assert_eq!(
+            Refusal::Type(NO_DSA).message(Path::new("/k")),
+            "unsupported SSH key /k: DSA keys are not supported"
+        );
     }
 
     /// #583, the cause: russh (0.66) reads an encrypted legacy PEM file whatever its label
@@ -1129,7 +1631,7 @@ mod tests {
     )]
     fn russh_reads_an_encrypted_legacy_pem_key_as_rsa_only() {
         let dir = tempfile::tempdir().unwrap();
-        let path = keygen(dir.path(), "ec", "-t ecdsa -b 256 -m PEM", "fixture-pass").unwrap();
+        let path = keygen(dir.path(), "ec", "-t ecdsa -b 256 -m PEM", RIGHT, false).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(matches!(
             russh::keys::decode_secret_key(&text, None),

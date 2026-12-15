@@ -5558,6 +5558,7 @@ dependencies = [
  "objc2-foundation",
  "pbkdf2",
  "percent-encoding",
+ "pkcs8",
  "rand 0.10.3",
  "rusqlite",
  "russh",

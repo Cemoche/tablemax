@@ -19,7 +19,7 @@ const FP = "SHA256:abcDEF0123456789abcDEF0123456789abcDEF01234";
 const UNSUPPORTED_KEY: AppError = {
   kind: "invalid",
   message:
-    'unsupported SSH key /home/demo/.ssh/id_ecdsa: an encrypted legacy PEM ECDSA key; convert it to the OpenSSH format with ssh-keygen -p -f "/home/demo/.ssh/id_ecdsa"',
+    "unsupported SSH key /home/demo/.ssh/id_ecdsa: an encrypted legacy PEM ECDSA key; keep a copy of the file first (it is rewritten in place), then convert it to the OpenSSH format with: ssh-keygen -p -o -f '/home/demo/.ssh/id_ecdsa'",
 };
 
 test("a required passphrase prompts, then retries with it and keeps the password", async () => {
