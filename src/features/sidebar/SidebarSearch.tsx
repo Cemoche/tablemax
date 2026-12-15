@@ -9,14 +9,8 @@ import { menuItems, moveMenuFocus } from "../../lib/menuFocus";
 const S = strings.sidebar;
 const MODES: MatchMode[] = ["contains", "startsWith", "endsWith"];
 
-/** Does `name` match the Items search `query` (lowercase) in `mode`? */
-export function nameMatches(name: string, query: string, mode: MatchMode): boolean {
-  if (!query) return true;
-  const n = name.toLowerCase();
-  if (mode === "startsWith") return n.startsWith(query);
-  if (mode === "endsWith") return n.endsWith(query);
-  return n.includes(query);
-}
+/** Does `name` match the Items search `query` (lowercase) in `mode`? (`src/lib/nameMatch.ts`) */
+export { nameMatches } from "../../lib/nameMatch";
 
 interface Props {
   /** Accessible name of the box. */
@@ -137,7 +131,7 @@ function SearchOptions() {
           role="menu"
           aria-label={S.searchOptions}
           onKeyDown={onKeyDown}
-          className="absolute top-8 right-0 z-50 flex min-w-40 flex-col rounded-lg border border-pill-border bg-pill py-1 text-text shadow-lg"
+          className="absolute top-8 right-0 z-popover flex min-w-40 flex-col rounded-lg border border-pill-border bg-pill py-1 text-text shadow-lg"
         >
           {MODES.map((m) => (
             <button

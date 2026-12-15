@@ -72,6 +72,31 @@ The UI follows the redesign spec `docs/superpowers/specs/2026-10-19-tablemax-ui-
   `src/lib/softDisabled.ts` (aria-disabled), not native `disabled`, so WebKitGTK still shows
   its tooltip (#110); style it with `aria-disabled:` variants.
 
+## Stacking (z-index)
+
+- One scale, in `src/index.css`: `z-popover` (40) < `z-modal` (50) < `z-modal-popover` (60, context
+  menus: above the dialog they open from) < `z-confirm` (70, a question over a dialog or a
+  menu, and the connection prompts) < `z-toast` (75) < `z-system` (80, the window's close
+  question: `<ConfirmDialog system>`) < `z-tooltip` (90) < `z-window-edge` (100). A layer opened
+  from another is ABOVE it by layer, never by a bigger number. The shared primitives
+  (ConfirmDialog, ContextMenu, GridContextMenu, MenuButton, TooltipLayer, ResizeHandles) carry
+  their layer: their users add none.
+- A new dialog uses `z-modal`, a toolbar or page popover `z-popover`, a nested question
+  `z-confirm`. A raw `z-50` / `-z-10` / `z-[n]` / `z-(--x)` / inline `zIndex` / CSS `z-index` is
+  refused by `src/styles/zIndex.test.ts`, except the LOCAL cases of its allow-list (a sticky
+  header, a drag handle inside a pane: each with its reason, none ever compared with an
+  overlay) and the Glide portal in `index.html`. The allow-list has no LEGACY part any more (#708).
+- Decisions (#708). The Open anything palette is a dialog: `z-modal`. A context menu is dismissed by
+  any outside press, Escape and Tab, so it normally cannot be open when the palette is; Ctrl+K
+  pressed while a menu is open is not covered (the menu would stay above the palette, 60 over 50):
+  closing menus when the palette opens is a follow-up, not a layer change. CodeMirror's
+  `.cm-tooltip` (500) and `.cm-panels` (300), and Glide's overlay portal (9999), are inside the
+  editor and the grid and sit above every layer on purpose, as the editors they belong to; a
+  dialog is expected to take the focus away and close them (not verified: needs a real window). The
+  #425 acceptance "ConfirmDialog over Quick Look / Settings" is asserted by layer
+  (`src/styles/stackingOrder.test.tsx`, `zLayer`); jsdom has no layout, so the visual check stays
+  manual.
+
 ## Keyboard shortcuts
 
 - Every shortcut is an action of the registry `src/lib/keymapRegistry.ts`: id, scope

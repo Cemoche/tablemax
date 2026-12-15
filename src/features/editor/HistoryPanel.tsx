@@ -1,4 +1,4 @@
-import { type MouseEvent, useEffect, useState } from "react";
+import { type MouseEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
@@ -48,6 +48,13 @@ export function HistoryPanel({ workspace }: { workspace: Workspace }) {
   const [error, setError] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [reload, setReload] = useState(0);
+  /**
+   * After a delete: the entry (`gone`, null = every entry) that took the focus with it, and
+   * where the focus goes once the reloaded list no longer holds it (`to`: an entry id, or the list).
+   */
+  const [handoff, setHandoff] = useState<{ gone: number | null; to: number | "list" } | null>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const rows = useRef(new Map<number, HTMLButtonElement>());
   /** The open menu and its entry's button (the focus goes back there on close). */
   const [menu, setMenu] = useState<{ entry: HistoryEntry; anchor: MenuAnchor; trigger: HTMLElement } | null>(null);
   // A run of this connection ended (any tab, any workspace): the backend recorded it.
@@ -67,7 +74,10 @@ export function HistoryPanel({ workspace }: { workspace: Workspace }) {
         setEntries(Array.isArray(list) ? list : []);
         setError(null);
       } catch {
-        if (live) setError(strings.history.loadFailed);
+        if (live) {
+          setError(strings.history.loadFailed);
+          setHandoff(null);
+        }
       }
     })();
     return () => {
@@ -75,10 +85,20 @@ export function HistoryPanel({ workspace }: { workspace: Workspace }) {
     };
   }, [connectionId, query, bumps, reload]);
 
+  // The deleted entry took the focus with it: it goes to the entry now in its place (the list is not virtualized: every row is mounted).
+  useLayoutEffect(() => {
+    if (!handoff || !entries) return;
+    const stillThere = handoff.gone === null ? entries.length > 0 : entries.some((h) => h.id === handoff.gone);
+    if (stillThere) return;
+    ((handoff.to === "list" ? null : rows.current.get(handoff.to)) ?? listRef.current)?.focus();
+    setHandoff(null);
+  }, [handoff, entries]);
+
   const clear = async () => {
     setConfirmClear(false);
     try {
       await ipc.historyClear(connectionId);
+      setHandoff({ gone: null, to: "list" });
       setReload((n) => n + 1);
     } catch {
       setError(strings.history.clearFailed);
@@ -88,6 +108,8 @@ export function HistoryPanel({ workspace }: { workspace: Workspace }) {
   const remove = async (entry: HistoryEntry) => {
     try {
       await ipc.historyDelete(connectionId, entry.id);
+      const at = entries?.findIndex((h) => h.id === entry.id) ?? -1;
+      setHandoff({ gone: entry.id, to: (entries?.[at + 1] ?? entries?.[at - 1])?.id ?? "list" });
       setReload((n) => n + 1);
     } catch {
       setError(strings.history.deleteFailed);
@@ -106,7 +128,13 @@ export function HistoryPanel({ workspace }: { workspace: Workspace }) {
   return (
     <section aria-label={H.label} className="flex min-h-0 flex-1 flex-col">
       <SidebarSearch label={H.search} placeholder={H.searchPlaceholder} value={search} onChange={setSearch} />
-      <div className="min-h-0 flex-1 overflow-y-auto px-1.5">
+      <div
+        ref={listRef}
+        role="group"
+        aria-label={H.list}
+        tabIndex={-1}
+        className="min-h-0 flex-1 overflow-y-auto px-1.5 outline-none focus-visible:focus-ring-inset"
+      >
         {error && <p className="px-1.5 py-1 text-danger-text">{error}</p>}
         {entries === null && !error && <p className="px-1.5 py-1 text-text-2">{H.loading}</p>}
         {entries?.length === 0 && <p className="px-1.5 py-1 text-text-2">{query ? H.noMatch : H.empty}</p>}
@@ -116,6 +144,10 @@ export function HistoryPanel({ workspace }: { workspace: Workspace }) {
               <li key={h.id}>
                 <button
                   type="button"
+                  ref={(el) => {
+                    if (el) rows.current.set(h.id, el);
+                    else rows.current.delete(h.id);
+                  }}
                   {...tip(H.itemHint)}
                   onClick={() => openSqlTab(wsId, h.sql)}
                   onContextMenu={(e: MouseEvent<HTMLButtonElement>) => {
