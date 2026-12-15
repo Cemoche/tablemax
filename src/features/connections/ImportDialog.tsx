@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import { connectionEndpoint } from "./connectionDraft";
 import { isImportExpired, isWrongExportPassword, toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
@@ -178,8 +179,10 @@ export function ImportDialog({ onClose }: Props) {
   const nameOf = (id: string) => items.find((c) => c.id === id)?.name ?? id;
   const row = (item: ImportItem, checked: Set<number>, preview: ImportPreview) => {
     const c = item.config;
-    const where = c.kind === "sqlite" ? (c.sqlitePath ?? "") : `${c.host}:${c.port}`;
+    const where = c.kind === "sqlite" ? (c.sqlitePath ?? "") : connectionEndpoint(c);
     const toggle = () => {
+      // Locked once the commit starts: what is imported is what was shown at the click.
+      if (committingRef.current) return;
       const next = new Set(checked);
       if (!next.delete(item.index)) next.add(item.index);
       setState({ step: "select", preview, checked: next });
@@ -187,7 +190,14 @@ export function ImportDialog({ onClose }: Props) {
     return (
       <li key={item.index}>
         <label className="flex items-start gap-2 px-2 py-1 hover:bg-surface-2">
-          <input type="checkbox" checked={checked.has(item.index)} onChange={toggle} className="mt-1 accent-accent-control outline-none focus-visible:focus-ring" />
+          <input
+            type="checkbox"
+            checked={checked.has(item.index)}
+            onChange={toggle}
+            // aria-disabled, not disabled: the focused box keeps the focus while the commit runs.
+            aria-disabled={committing || undefined}
+            className="mt-1 accent-accent-control outline-none focus-visible:focus-ring"
+          />
           <span className="flex min-w-0 flex-1 flex-col">
             <span className="flex items-center gap-2">
               <span className="min-w-0 truncate font-medium">{c.name}</span>
@@ -295,7 +305,12 @@ export function ImportDialog({ onClose }: Props) {
             </button>
           )}
           {state.step === "select" && (
-            <button type="submit" disabled={busy || state.checked.size === 0} className={PRIMARY}>
+            <button
+              type="submit"
+              disabled={(busy && !committing) || state.checked.size === 0}
+              aria-disabled={committing || undefined}
+              className={`${PRIMARY} aria-disabled:opacity-50`}
+            >
               {busy ? strings.import.importing : strings.import.submit(state.checked.size)}
             </button>
           )}
