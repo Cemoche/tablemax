@@ -579,7 +579,8 @@ export interface IndexInfo {
   definition: string | null;
   /**
    * What needs the index, so that `DROP INDEX` alone is refused (driver/meta.rs IndexOwner);
-   * null: nothing does, or the engine does not say (read on PostgreSQL only).
+   * null: nothing does, or the engine does not say. PostgreSQL: what the catalog says; MySQL /
+   * MariaDB and SQLite: `foreignKey` only, on the one index of the table a foreign key can use (#668).
    */
   owner: IndexOwner | null;
 }

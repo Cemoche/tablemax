@@ -181,6 +181,14 @@ temps) ; `CONCURRENTLY` viendra à l'étape 3.
   courante). Une seule instruction échoue ou réussit en entier : DDL atomique d'InnoDB depuis
   MySQL 8.0 et MariaDB 10.6 ; avant, un `ALTER` qui échoue laisse aussi la table intacte (la copie
   est abandonnée). `KILL QUERY` (Cancel) l'interrompt de la même façon.
+- Index dont une clé étrangère a besoin (issue #668) : InnoDB exige, des deux côtés de la clé,
+  un index dont les premières colonnes sont celles de la clé, dans l'ordre, sans longueur de
+  préfixe, et refuse `DROP INDEX` du dernier qui peut servir (erreur 1553). `table_info` lit en
+  une requête bornée (2 s, au-delà rien n'est marqué) les clés de la table et celles, de toute
+  base, qui la référencent ; l'index qui est le seul à pouvoir servir une clé porte
+  `IndexInfo.owner` (`foreignKey`, la clé et sa table) et la vue Index refuse de le supprimer.
+  Deux index qui peuvent servir : aucun n'est marqué, et un commit qui supprime les deux est
+  refusé par le serveur, refus montré tel quel.
 - Le contrat reste honnête si un jour un plan compte plusieurs instructions : `StructureOutcome`
   dit combien d'instructions sont restées appliquées (`committed`), l'aperçu porte la note
   `nonTransactional`, et après un échec partiel l'interface recharge la structure et jette les
@@ -213,6 +221,11 @@ temps) ; `CONCURRENTLY` viendra à l'étape 3.
   d'autre ne nomme : contraintes de table, colonnes générées, triggers, vues), `CREATE INDEX`,
   `DROP INDEX`. Dans une base attachée, le schéma qualifie le nom de l'index, pas la table :
   `CREATE INDEX "aux"."i" ON "t" (…)`.
+- L'index UNIQUE qui sert de clé parente à une clé étrangère (seul index UNIQUE non partiel sur
+  exactement ces colonnes, la clé primaire mise à part) : SQLite accepte son `DROP INDEX`, puis
+  toute écriture échoue (« foreign key mismatch ») tant que `foreign_keys` est actif. Il porte
+  `IndexInfo.owner` (`foreignKey`, lu en une requête sur les tables du schéma) et n'est pas
+  supprimé (issue #668).
 - **Reconstruction** (procédure en 12 étapes de la documentation de SQLite) pour tout le reste :
   type, nullabilité, défaut, ajout ou suppression qu'`ALTER` refuse. Une seule transaction :
   1. si les clés étrangères sont actives sur la session (`PRAGMA foreign_keys`), elles sont
