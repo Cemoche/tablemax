@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useRef } from "react";
 import { strings } from "../../lib/strings";
 import { useModalFocus } from "../../lib/useModalFocus";
 
@@ -14,6 +14,9 @@ interface Props {
 /** Modal asking to trust the key of an SSH server known_hosts has no key for. */
 export function HostKeyPrompt({ host, fingerprint, onTrust, onCancel }: Props) {
   const ref = useRef<HTMLDivElement>(null);
+  const titleId = useId();
+  const hostId = useId();
+  const explainId = useId();
   useModalFocus(ref);
   useEffect(() => {
     // Taken (preventDefault): the connection form behind does not close on the same press.
@@ -31,12 +34,13 @@ export function HostKeyPrompt({ host, fingerprint, onTrust, onCancel }: Props) {
         ref={ref}
         role="dialog"
         aria-modal="true"
-        aria-label={strings.ssh.unknownHostTitle}
+        aria-labelledby={titleId}
+        aria-describedby={`${hostId} ${explainId}`}
         className="w-[28rem] rounded-md border border-border bg-surface p-4 shadow-lg"
       >
-        <h2 className="mb-1 text-lg font-semibold">{strings.ssh.unknownHostTitle}</h2>
-        <p className="mb-2 font-semibold break-all">{host}</p>
-        <p className="mb-3 text-muted">{strings.ssh.unknownHostExplain}</p>
+        <h2 id={titleId} className="mb-1 text-lg font-semibold">{strings.ssh.unknownHostTitle}</h2>
+        <p id={hostId} className="mb-2 font-semibold break-all">{host}</p>
+        <p id={explainId} className="mb-3 text-muted">{strings.ssh.unknownHostExplain}</p>
         <p className="text-xs text-muted">{strings.ssh.fingerprint}</p>
         <p className="mb-3 rounded-sm border border-border bg-bg px-2 py-1 font-mono break-all select-all">
           {fingerprint}

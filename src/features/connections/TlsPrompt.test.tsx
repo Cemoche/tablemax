@@ -72,3 +72,12 @@ test("Enter and Escape never lower the mode: Cancel has the focus, also when Tab
 test("focus: Tab and Shift+Tab stay inside, and closing gives the focus back to the opener", async () => {
   await expectModalFocus(<TlsPrompt problem="certificate" message="x" {...handlers()} />);
 });
+
+test("is named by its title and described by the reason, the explanation and the consequence", () => {
+  render(<TlsPrompt problem="certificate" message={UNTRUSTED} {...handlers()} />);
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).toHaveAttribute("aria-labelledby");
+  expect(dialog).toHaveAccessibleName(strings.tls.certificateTitle);
+  expect(dialog).toHaveAccessibleDescription(expect.stringContaining(UNTRUSTED));
+  expect(dialog).toHaveAccessibleDescription(expect.stringContaining(strings.tls.unverifiedConsequence));
+});
