@@ -189,6 +189,9 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   and parameters are the frontend contract.
 - `error.rs` — `AppError`; `value.rs` — typed cell values.
 - `windows.rs` — `WindowRegistry` (open windows, last focused, labels `main`, `window-1`…).
+  `window_show.rs` — every window is built hidden (`commands::build_window`) and shown when its
+  page script reports in (`window_ready`), or after `SHOW_FALLBACK` (10 s) with the system
+  decorations if it was frameless, so it can be closed without its page (#804; `ShowGate`).
   `window_guard.rs` — the window guard in front of the whole command table: a workspace
   belongs to the window that opened it (`SessionManager::open_workspace_for`, closed with
   its window by `close_owned_by`), and a call whose JSON arguments contain, anywhere, the id
