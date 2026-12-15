@@ -591,6 +591,8 @@ export const strings = {
     ) =>
       `Set ${set} of ${sets}${dropped > 0 ? ` (${dropped.toLocaleString("en-US")} more not kept)` : ""}${beforeError ? ", sent before the error" : ""} · ${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"}${cutNote(cutAt)} · ${ms} ms`,
     noData: "No rows: this run returned no result set (see Message)",
+    /** Announced (screen readers only) when a run ended well: the last statement's line, after this. */
+    runFinished: (last: string) => `Run finished. ${last}`,
     statementRows: (stmt: number, rows: number, ms: number, truncated = false) =>
       `Statement ${stmt}: ${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"} returned${truncatedNote(rows, truncated)} (${ms} ms)`,
     /** Message: a statement that sent several result sets (#36); `cutAt` as in `setHeader`, when any set was cut. */
@@ -2043,7 +2045,31 @@ export const strings = {
     // Task 12
     keyboard: {},
     // Task 14
-    export: {},
+    export: {
+      /** The toolbar's menu button and its menu. */
+      button: "Export",
+      hint: "Save the diagram as an image",
+      menu: "Export diagram",
+      png: "PNG Image…",
+      svg: "SVG Image…",
+      /** Why the menu's items are off while an image is made. */
+      busy: "An export is in progress",
+      /** The suggested file name (no extension): the schema's diagram, or a table's neighbours. */
+      fileName: (schema: string) => `${schema}-diagram`,
+      neighboursFileName: (table: string) => `${table}-neighbours`,
+      /** Said once when the image starts. */
+      rendering: "Rendering…",
+      progress: (done: number, total: number) =>
+        `Rendering… ${done.toLocaleString("en-US")} / ${total.toLocaleString("en-US")}`,
+      cancel: "Cancel",
+      cancelHint: "Stop making the image",
+      cancelled: "Export cancelled",
+      saving: "Saving…",
+      saved: (file: string) => `Saved ${file}`,
+      tooLargeForPng: "Too large for PNG; export as SVG.",
+      tooLarge: (mib: number) => `Too large to export: the image would be over ${mib} MiB.`,
+      failed: "The image could not be made.",
+    },
   },
   /** The SVG charts of metrics board widgets (features/boards/charts). */
   charts: {
