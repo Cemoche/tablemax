@@ -1016,6 +1016,17 @@ fn check_mongo_config_with(cfg: &ConnectionConfig, enabled: bool) -> AppResult<(
     Ok(())
 }
 
+/// Before a MongoDB connection is saved: its advanced options are only the allowed keys
+/// (`mongo::options::check_saved_options`, #762). Not part of [`check_config`], which also
+/// runs when a connection opens: a row saved earlier with another key still opens (the
+/// driver options skip such a key). Other drivers pass.
+fn check_mongo_options(cfg: &ConnectionConfig) -> AppResult<()> {
+    match (&cfg.kind, &cfg.mongo) {
+        (DriverKind::MongoDb, Some(m)) => driver::mongo::options::check_saved_options(&m.options),
+        _ => Ok(()),
+    }
+}
+
 /// Longest Redis key separator, in characters (spec R7).
 const REDIS_SEPARATOR_MAX_CHARS: usize = 8;
 
@@ -1387,6 +1398,7 @@ impl SessionManager {
         ssh_secret: Option<String>,
     ) -> AppResult<ConnectionConfig> {
         check_config(&cfg, self.flags)?;
+        check_mongo_options(&cfg)?;
         let (st, sec, identity) = (
             self.store.clone(),
             self.secrets.clone(),
@@ -11133,6 +11145,49 @@ mod tests {
         let listed = mgr.list_connections().await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, saved.id);
+    }
+
+    /// #762: a save with an option outside the allow-list stores nothing; every allowed
+    /// key saves; a row already holding another key still lists and opens its options.
+    #[tokio::test]
+    async fn mongo_save_refuses_options_outside_the_allow_list() {
+        let (_dir, _secrets, mgr) = flagged(flags_with(|f| f.mongodb = true));
+        let with = |options: Vec<(String, String)>| {
+            let mut c = mongo_cfg(SslMode::Disable);
+            c.mongo.as_mut().unwrap().options = options;
+            c
+        };
+        let opt = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
+        let long = "x".repeat(driver::mongo::options::MAX_OPTION_VALUE_BYTES + 1);
+        for bad in [
+            opt("proxyPassword", "a-fake-value"),
+            opt("tlsCertificateKeyFilePassword", "a-fake-value"),
+            opt("tlsInsecure", "true"),
+            opt("notAnOption", "1"),
+            opt("appName", &long),
+            opt("appName", "a\nb"),
+        ] {
+            let err = mgr
+                .save_connection(with(bad.clone()), Some("pw".into()), None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Invalid, "{}", bad[0].0);
+            assert!(!err.message.contains("a-fake-value"), "{}", err.message);
+        }
+        assert!(mgr.list_connections().await.unwrap().is_empty());
+
+        let all: Vec<(String, String)> = driver::mongo::options::ALLOWED_OPTIONS
+            .iter()
+            .map(|k| (k.to_string(), "1".to_string()))
+            .collect();
+        let saved = mgr
+            .save_connection(with(all.clone()), Some("pw".into()), None)
+            .await
+            .unwrap();
+        let read = mgr.list_connections().await.unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].id, saved.id);
+        assert_eq!(read[0].mongo.as_ref().unwrap().options, all);
     }
 
     fn unreachable_ssh() -> SshSettings {
