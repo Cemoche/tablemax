@@ -40,6 +40,14 @@ pub enum Wire {
 pub struct FakeMongo {
     pub addr: SocketAddr,
     task: JoinHandle<()>,
+    seen: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl FakeMongo {
+    /// The names of the commands received so far, in order of arrival (all connections).
+    pub fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
 }
 
 impl Drop for FakeMongo {
@@ -57,15 +65,21 @@ pub async fn start(answer: Answer) -> FakeMongo {
 pub async fn start_wire(answer: WireAnswer) -> FakeMongo {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
     let task = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            tokio::spawn(serve(stream, answer.clone()));
+            tokio::spawn(serve(stream, answer.clone(), log.clone()));
         }
     });
-    FakeMongo { addr, task }
+    FakeMongo { addr, task, seen }
 }
 
-async fn serve(mut stream: TcpStream, answer: WireAnswer) {
+async fn serve(
+    mut stream: TcpStream,
+    answer: WireAnswer,
+    seen: Arc<std::sync::Mutex<Vec<String>>>,
+) {
     loop {
         let mut header = [0_u8; 16];
         if stream.read_exact(&mut header).await.is_err() {
@@ -93,6 +107,7 @@ async fn serve(mut stream: TcpStream, answer: WireAnswer) {
         }
         let Some(command) = command else { return };
         let name = command.keys().next().cloned().unwrap_or_default();
+        seen.lock().unwrap().push(name.clone());
         let reply = match answer(&name, &command) {
             Some(Wire::Body(reply)) => reply,
             Some(Wire::Announce {
