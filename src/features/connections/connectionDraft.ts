@@ -6,7 +6,7 @@ import {
   isSshPasswordRequired,
 } from "../../lib/errors";
 import { HOST_REFUSED, splitCommaPort } from "../../lib/connectionUrl";
-import { MONGO_REPEATABLE_OPTION, mongoUriPassword } from "../../lib/mongoUri";
+import { MONGO_REPEATABLE_OPTION, mongoUriPassword, mongoUriPendingPassword } from "../../lib/mongoUri";
 import { redisDbIndex } from "../../lib/redisUrl";
 import { defaultSslMode, defaultSslModeFor, isLocalHost, sslModesFor } from "../../lib/ssl";
 import { strings } from "../../lib/strings";
@@ -483,7 +483,42 @@ export function takeUriPassword(text: string): { text: string; password: string 
   return { text: text.slice(0, span.start) + text.slice(span.end), password };
 }
 
-const WRAPPED = /^\s*(?:(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?(["'`]?)(mongodb(?:\+srv)?:\/\/[^\s"'`]*)\1\s*;?\s*$/i;
+const MASK = "•";
+
+/**
+ * The URI field's text as shown (#651): a password still waiting for its "@"
+ * (`mongoUriPendingPassword`) is a dot per UTF-16 unit, so that positions in the shown text
+ * are positions in the real one.
+ */
+export function maskPendingPassword(text: string): string {
+  const span = mongoUriPendingPassword(text);
+  return span ? text.slice(0, span.start) + MASK.repeat(span.end - span.start) + text.slice(span.end) : text;
+}
+
+/**
+ * The real text of the URI field after an edit of what it showed (#651): `before` is the real
+ * text, `edited` the field's text after the edit, `caret` its caret then. What the edit
+ * replaced is found from both ends, the caret ending what was inserted (so a "•" typed next to
+ * the dots is read as typed); the hidden characters it kept come from `before`. An edit that
+ * removes the ":" before a hidden password removes the hidden text with it: shown again, it
+ * would read as a host name, in clear.
+ */
+export function unmaskEdit(before: string, edited: string, caret: number): string {
+  const old = maskPendingPassword(before);
+  const max = Math.min(old.length, edited.length);
+  let pre = 0;
+  while (pre < max && old[pre] === edited[pre]) pre++;
+  let suf = 0;
+  while (suf < max && old[old.length - 1 - suf] === edited[edited.length - 1 - suf]) suf++;
+  suf = Math.max(0, Math.min(suf, edited.length - caret));
+  pre = Math.min(pre, old.length - suf, edited.length - suf);
+  let cut = old.length - suf;
+  const span = mongoUriPendingPassword(before);
+  if (span && pre < span.start && cut >= span.start) cut = Math.max(cut, span.end);
+  return before.slice(0, pre) + edited.slice(pre, edited.length - suf) + before.slice(cut);
+}
+
+const WRAPPED =/^\s*(?:(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?(["'`]?)(mongodb(?:\+srv)?:\/\/[^\s"'`]*)\1\s*;?\s*$/i;
 
 /**
  * The URI of a paste that wraps it in quotes or a `NAME=` line (a `.env` or shell line), or

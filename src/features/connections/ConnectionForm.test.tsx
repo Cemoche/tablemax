@@ -2065,9 +2065,9 @@ describe("MongoDB (experimental, #70)", () => {
     const user = userEvent.setup();
     mongoForm();
     await user.clear(uri());
-    // Before the "@" the text cannot be told from host:port yet: it is in the field, never in an attribute.
+    // Before the "@" the text after "alice:" is not a port: it is masked (#651), never in an attribute.
     await user.type(uri(), "mongodb://alice:typed-s3cret");
-    expect(uri().value).toBe("mongodb://alice:typed-s3cret");
+    expect(uri().value).toBe(`mongodb://alice:${"•".repeat("typed-s3cret".length)}`);
     expect(uri().hasAttribute("value")).toBe(false);
     expect(document.body.innerHTML).not.toContain("typed-s3cret");
     // The "@" makes it a password: it leaves the field for Password, the URI and the caret stay usable.
@@ -2118,6 +2118,141 @@ describe("MongoDB (experimental, #70)", () => {
         expect(document.body.innerHTML, pasted).not.toContain(encodeURIComponent(secret));
       }
     }
+  });
+
+  /** Types `text` one key at a time (user-event's `[` and `{` escaped), calling `each` after every key. */
+  const typeEach = async (user: ReturnType<typeof userEvent.setup>, text: string, each: (typed: string) => void) => {
+    let typed = "";
+    for (const ch of text) {
+      await user.keyboard(ch === "[" ? "[[" : ch === "{" ? "{{" : ch);
+      typed += ch;
+      each(typed);
+    }
+  };
+  /** Everything a test can read of the page and the form's stores, as one text. */
+  const everything = () => `${document.body.innerHTML}\n${uri().value}\n${JSON.stringify(localStorage)}\n${JSON.stringify(useConnections.getState())}`;
+
+  test("a password typed before its @ is masked a character at a time and never reaches the DOM (#651)", async () => {
+    const user = userEvent.setup({ delay: null });
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => c);
+    mongoForm();
+    await user.clear(uri());
+    await typeEach(user, "mongodb://user:qz", (typed) => {
+      expect(everything(), typed).not.toContain("user:q");
+    });
+    expect(uri().value).toBe("mongodb://user:••");
+    expect(uri().selectionStart).toBe(uri().value.length);
+    // The rest of the password, then its "@": it moves to Password, exactly as typed.
+    await typeEach(user, "9wv-ü:x%40y", (typed) => {
+      expect(uri().value, typed).toBe(`mongodb://user:${"•".repeat(2 + typed.length)}`);
+      expect(everything(), typed).not.toContain("user:qz");
+      if (typed.length > 1) expect(everything(), typed).not.toContain(`qz${typed}`);
+    });
+    await user.keyboard("@db.example.com/shop");
+    expect(uri().value).toBe("mongodb://user@db.example.com/shop");
+    expect(field("Password")).toHaveValue("qz9wv-ü:x@y");
+    expect(everything()).not.toContain("qz9wv");
+    await user.type(field("Name"), "masked");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    const [config, password] = lastSaved();
+    expect(password).toBe("qz9wv-ü:x@y");
+    expect(JSON.stringify(config)).not.toContain("qz9wv");
+  });
+
+  test.each([
+    "mongodb://host:27017",
+    "mongodb://host:27017/db",
+    "mongodb://h1:27017,h2:27017/db?replicaSet=rs",
+    "mongodb+srv://cluster.example/db",
+    "mongodb://[::1]:27017",
+    "mongodb://alice@db.example.com:27018/shop",
+  ])("a URI without credentials is never masked, a character at a time: %s (#651)", async (typed) => {
+    const user = userEvent.setup({ delay: null });
+    mongoForm();
+    await user.clear(uri());
+    await typeEach(user, typed, (prefix) => expect(uri().value, prefix).not.toContain("•"));
+    expect(uri().value).toBe(typed);
+    expect(field("Password")).toHaveValue("");
+  });
+
+  test("editing inside a masked password: a key in the middle, backspace, the ':' deleted (#651)", async () => {
+    const user = userEvent.setup({ delay: null });
+    mongoForm();
+    await user.clear(uri());
+    await user.type(uri(), "mongodb://alice:secret");
+    const colon = "mongodb://alice:".length;
+    // A key typed between two masked characters lands there, masked, the caret after it.
+    await user.type(uri(), "X", { initialSelectionStart: colon + 3, initialSelectionEnd: colon + 3 });
+    expect(uri().value).toBe(`mongodb://alice:${"•".repeat(7)}`);
+    expect(uri().selectionStart).toBe(colon + 4);
+    // Backspace inside the mask removes the character before the caret.
+    await user.keyboard("{Backspace}");
+    expect(uri().selectionStart).toBe(colon + 3);
+    // A bullet typed by the user is kept as typed, not read as a mask.
+    await user.keyboard("•");
+    await user.keyboard("{Backspace}");
+    await user.keyboard("{End}@db.example.com");
+    expect(field("Password")).toHaveValue("secret");
+    // Backspace across the boundary (the ":" before a hidden password) takes the hidden text with it:
+    // shown again, it would read as a host name, in clear.
+    cleanup();
+    mongoForm();
+    await user.clear(uri());
+    await user.type(uri(), "mongodb://alice:gone-s3cret");
+    await user.type(uri(), "{Backspace}", { initialSelectionStart: colon, initialSelectionEnd: colon });
+    expect(uri().value).toBe("mongodb://alice");
+    expect(uri().selectionStart).toBe(colon - 1);
+    expect(everything()).not.toContain("gone-s3cret");
+    expect(field("Host")).toHaveValue("alice");
+  });
+
+  test("a masked password is not copied, cut or dragged out of the URI field (#651)", async () => {
+    const user = userEvent.setup({ delay: null });
+    mongoForm();
+    await user.clear(uri());
+    await user.type(uri(), "mongodb://alice:secret");
+    uri().setSelectionRange(0, uri().value.length);
+    for (const type of ["copy", "cut", "dragstart"] as const) {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      uri().dispatchEvent(event);
+      expect(event.defaultPrevented, type).toBe(true);
+    }
+    // Outside the mask, the text is copied as usual.
+    uri().setSelectionRange(0, "mongodb".length);
+    const copy = new Event("copy", { bubbles: true, cancelable: true });
+    uri().dispatchEvent(copy);
+    expect(copy.defaultPrevented).toBe(false);
+  });
+
+  test("the URI field says the password is hidden; nothing announces it (#651)", async () => {
+    const user = userEvent.setup({ delay: null });
+    mongoForm();
+    await user.clear(uri());
+    expect(uri()).not.toHaveAccessibleDescription(expect.stringContaining(strings.mongo.passwordHidden));
+    await user.type(uri(), "mongodb://alice:secret");
+    expect(uri()).toHaveAccessibleDescription(expect.stringContaining(strings.mongo.passwordHidden));
+    for (const live of document.querySelectorAll('[aria-live], [role="status"], [role="alert"], [role="log"]')) {
+      expect(live.textContent ?? "").not.toContain("secret");
+    }
+    expect(uri().getAttribute("aria-label") ?? "").not.toContain("secret");
+    expect(uri().getAttribute("title") ?? "").not.toContain("secret");
+  });
+
+  test("IME composition: the field is left alone while composing, masked at its end (#651)", () => {
+    mongoForm();
+    typeUri("mongodb://alice:");
+    const el = uri();
+    fireEvent.compositionStart(el);
+    el.value = "mongodb://alice:ひ";
+    el.setSelectionRange(el.value.length, el.value.length);
+    el.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true }));
+    expect(el.value).toBe("mongodb://alice:ひ");
+    fireEvent.compositionEnd(el);
+    expect(el.value).toBe("mongodb://alice:•");
+    expect(el.selectionStart).toBe(el.value.length);
+    fireEvent.change(el, { target: { value: "mongodb://alice:•@db.example.com" } });
+    expect(field("Password")).toHaveValue("ひ");
   });
 
   test("off fields look off; the auth database defaults come from the strings", () => {

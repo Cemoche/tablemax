@@ -130,6 +130,30 @@ export function mongoUriPassword(text: string): { start: number; end: number } |
   return colon < 0 ? null : { start: from + colon, end: from + at };
 }
 
+/**
+ * A password still being typed in the URI field (#651): before its "@" it cannot be told from a
+ * host:port, so the text after the first ":" of the host part is taken for one as soon as it
+ * cannot be a port (not 0 to 5 digits): `alice:s`, `host:2x`; never `host:27017`, `h1:1,h2`,
+ * `[::1]:27017` or a host part after an "@" with its port. It runs to the next "/", "?" or "#"
+ * (a raw one in a password ends it, as in a host). As [start, end) of the hidden text; null
+ * when there is none, or when `mongoUriPassword` already finds the whole password.
+ */
+export function mongoUriPendingPassword(text: string): { start: number; end: number } | null {
+  if (mongoUriPassword(text)) return null;
+  const scheme = SCHEME.exec(text);
+  if (!scheme) return null;
+  const from = scheme.index + scheme[0].length;
+  const authority = /^[^/?#]*/.exec(text.slice(from))![0];
+  const hostFrom = authority.lastIndexOf("@") + 1;
+  const host = authority.slice(hostFrom);
+  if (host.startsWith("[")) return null;
+  const colon = host.indexOf(":");
+  if (colon < 0 || host.slice(0, colon).includes(",")) return null;
+  const tail = host.slice(colon + 1);
+  if (/^\d{0,5}(?:,|$)/.test(tail)) return null;
+  return { start: from + hostFrom + colon + 1, end: from + authority.length };
+}
+
 export function parseMongoUri(uri: string): {
   patch: Partial<ConnectionConfig>;
   password: string | null;

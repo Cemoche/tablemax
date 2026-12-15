@@ -38,6 +38,8 @@ import {
   withSslChoice,
   withSslMode,
   withUrlImport,
+  maskPendingPassword,
+  unmaskEdit,
 } from "./connectionDraft";
 
 const ssh = (over: Partial<SshSettings> = {}): SshSettings => ({
@@ -842,5 +844,47 @@ describe("sameAccount covers the MongoDB topology; tlsWeaker mirrors store.rs (#
     expect(tlsWeaker(ssl("verifyCa", null), ssl("verifyFull", "/x.pem"))).toBe(true);
     expect(tlsWeaker(ssl("require", "/x.pem"), ssl("verifyFull", "/y.pem"))).toBe(false);
     expect(tlsWeaker(ssl("verifyFull", "/x.pem"), { ...ssl("verifyFull", "/x.pem"), certFile: "/c.pem" })).toBe(false);
+  });
+});
+
+describe("a password typed in the MongoDB URI before its @ (#651)", () => {
+  test.each([
+    ["mongodb://alice:se", "mongodb://alice:••"],
+    ["mongodb://alice:", "mongodb://alice:"],
+    ["mongodb://:pw", "mongodb://:••"],
+    ["mongodb://alice:12", "mongodb://alice:12"],
+    ["mongodb://alice:123456", "mongodb://alice:••••••"],
+    ["mongodb://alice:p:w,x", "mongodb://alice:•••••"],
+    ["mongodb://alice:pa/ss", "mongodb://alice:••/ss"],
+    ["mongodb://alice:pw🔑", "mongodb://alice:••••"],
+    ["\"mongodb+srv://alice:pw", "\"mongodb+srv://alice:••"],
+    ["mongodb://host:27017", "mongodb://host:27017"],
+    ["mongodb://host:27017/db", "mongodb://host:27017/db"],
+    ["mongodb://h1:27017,h2:27017/db?replicaSet=rs", "mongodb://h1:27017,h2:27017/db?replicaSet=rs"],
+    ["mongodb://h1,h2:x", "mongodb://h1,h2:x"],
+    ["mongodb+srv://cluster.example/db", "mongodb+srv://cluster.example/db"],
+    ["mongodb://[::1]:27017", "mongodb://[::1]:27017"],
+    ["mongodb://[::1", "mongodb://[::1"],
+    ["mongodb://alice@h:27017", "mongodb://alice@h:27017"],
+    ["mongodb://alice@h:2x", "mongodb://alice@h:••"],
+    ["mongodb://alice:pw@h", "mongodb://alice:pw@h"],
+    ["postgresql://alice:pw", "postgresql://alice:pw"],
+  ])("%s shows %s", (text, shown) => {
+    expect(maskPendingPassword(text)).toBe(shown);
+  });
+
+  test("an edit of the shown text is read back into the real one", () => {
+    const real = "mongodb://alice:secret";
+    const at = "mongodb://alice:".length;
+    // Typed at the end, in the middle, a bullet typed next to the dots, backspace, a paste over all.
+    expect(unmaskEdit(real, `${maskPendingPassword(real)}x`, real.length + 1)).toBe(`${real}x`);
+    expect(unmaskEdit(real, `mongodb://alice:•••X•••`, at + 4)).toBe("mongodb://alice:secXret");
+    expect(unmaskEdit(real, `mongodb://alice:•••••••`, at + 1)).toBe("mongodb://alice:•secret");
+    expect(unmaskEdit(real, `mongodb://alice:••••`, at + 3)).toBe("mongodb://alice:sect");
+    expect(unmaskEdit(real, "mongodb://bob@h", 15)).toBe("mongodb://bob@h");
+    // The ":" removed: the hidden text goes with it.
+    expect(unmaskEdit(real, "mongodb://alice••••••", at - 1)).toBe("mongodb://alice");
+    // No mask: the edit as it is.
+    expect(unmaskEdit("mongodb://h:1", "mongodb://h:12", 14)).toBe("mongodb://h:12");
   });
 });

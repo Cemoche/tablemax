@@ -4,6 +4,7 @@ import {
   MONGO_ALLOWED_OPTIONS,
   MONGO_REPEATABLE_OPTION,
   mongoUriPassword,
+  mongoUriPendingPassword,
   parseMongoUri,
   toMongoUri,
 } from "../../lib/mongoUri";
@@ -12,9 +13,11 @@ import { tip } from "../../lib/tooltip";
 import type { ConnectionConfig, MongoAuth, MongoSettings, SslMode } from "../../lib/types";
 import {
   blankMongo,
+  maskPendingPassword,
   mongoHostsText,
   parseMongoHosts,
   takeUriPassword,
+  unmaskEdit,
   unwrapMongoUri,
   withMongoUri,
 } from "./connectionDraft";
@@ -126,15 +129,48 @@ export function useMongoUri(
 
 /**
  * The URI line (first of the MongoDB lines), with its error or the options it does not keep.
- * A `SecretInput` shown as text (#439): until its "@" is typed, a password typed in the URI
- * cannot be told from a host:port and sits in the field; a controlled input would copy it into
- * its `value` attribute (the markup, the inspector). The text reaches only the DOM property.
+ * A `SecretInput` shown as text (#439): its text reaches only the DOM property, never the
+ * markup. A password still waiting for its "@" (`mongoUriPendingPassword`) is shown as dots
+ * (#651): the field holds the dots, `field.text` the real text, and each edit of the dots is
+ * read back into it (`unmaskEdit`). The dots are not copied, cut or dragged out (as a
+ * password field), and a note under the field says the password is hidden.
  */
 export function MongoUriRow({ field }: { field: MongoUriField }) {
   const input = useRef<HTMLInputElement>(null);
-  const described = [field.error && "cf-mongo-uri-error", field.ignored.length > 0 && "cf-mongo-uri-ignored"]
+  const composing = useRef(false);
+  const hidden = mongoUriPendingPassword(field.text);
+  const described = [
+    hidden && "cf-mongo-uri-hidden",
+    field.error && "cf-mongo-uri-error",
+    field.ignored.length > 0 && "cf-mongo-uri-ignored",
+  ]
     .filter(Boolean)
     .join(" ");
+  const edited = (text: string) => {
+    const el = input.current;
+    // An IME composes in the field: its text is read once the composition ends.
+    if (!el || composing.current) return;
+    const pos = el.selectionStart ?? text.length;
+    const typed = unmaskEdit(field.text, text, pos);
+    const shown = field.onChange(typed);
+    // The field shows other text than typed (dots, a password taken out): set here, as the
+    // state may not change (a character typed into a `user:@` slot). The caret goes where it
+    // was, less what left before it; not at the end, where a new value puts it.
+    const masked = maskPendingPassword(shown);
+    if (masked !== text) {
+      el.value = masked;
+      const at = Math.min(Math.max(0, pos - (typed.length - shown.length)), masked.length);
+      el.setSelectionRange(at, at);
+    }
+  };
+  // Copy, cut or drag of a selection that holds dots: refused, as from a password field.
+  const guard = (e: { preventDefault: () => void }) => {
+    const el = input.current;
+    if (!el || !hidden || hidden.end === hidden.start) return;
+    const from = el.selectionStart ?? 0;
+    const to = el.selectionEnd ?? 0;
+    if (from < hidden.end && to > hidden.start) e.preventDefault();
+  };
   return (
     <>
       <div data-form-row="" className={rowClass}>
@@ -149,22 +185,25 @@ export function MongoUriRow({ field }: { field: MongoUriField }) {
           placeholder={strings.mongo.uriPlaceholder}
           aria-invalid={field.error !== null || undefined}
           aria-describedby={described || undefined}
-          value={field.text}
-          onValueChange={(typed) => {
-            const el = input.current;
-            const pos = el?.selectionStart ?? typed.length;
-            const shown = field.onChange(typed);
-            // The field shows other text than typed (a password taken out): set here, as the
-            // state may not change (a character typed into a `user:@` slot). The caret goes
-            // where it was, less what left before it; not at the end, where a new value puts it.
-            if (el && shown !== typed) {
-              el.value = shown;
-              const at = Math.min(Math.max(0, pos - (typed.length - shown.length)), shown.length);
-              el.setSelectionRange(at, at);
-            }
+          value={maskPendingPassword(field.text)}
+          onValueChange={edited}
+          onCompositionStart={() => {
+            composing.current = true;
           }}
+          onCompositionEnd={(e) => {
+            composing.current = false;
+            edited(e.currentTarget.value);
+          }}
+          onCopy={guard}
+          onCut={guard}
+          onDragStart={guard}
         />
       </div>
+      {hidden && (
+        <NoteRow id="cf-mongo-uri-hidden" role="note" tone="text-muted">
+          {strings.mongo.passwordHidden}
+        </NoteRow>
+      )}
       {field.error && (
         <NoteRow id="cf-mongo-uri-error" role="alert" tone="text-danger-text">
           {field.error}
