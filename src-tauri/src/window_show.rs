@@ -66,6 +66,47 @@ pub enum OnFallback {
     Nothing,
 }
 
+/// One call on a window, in the order it must be made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCall {
+    SetDecorations(bool),
+    Show,
+}
+
+impl OnReady {
+    /// The window calls that carry it out.
+    pub fn calls(self) -> Vec<WindowCall> {
+        match self {
+            OnReady::Show => vec![WindowCall::Show],
+            OnReady::RestoreFrameless => vec![WindowCall::SetDecorations(false)],
+            OnReady::Nothing => Vec::new(),
+        }
+    }
+}
+
+impl OnFallback {
+    /// The window calls that carry it out: decorations first, so the window never shows
+    /// without a way to close it.
+    pub fn calls(self) -> Vec<WindowCall> {
+        match self {
+            OnFallback::Show { decorate: true } => vec![WindowCall::SetDecorations(true), WindowCall::Show],
+            OnFallback::Show { decorate: false } => vec![WindowCall::Show],
+            OnFallback::Nothing => Vec::new(),
+        }
+    }
+}
+
+/// Makes `calls` on `window`, in order. Best effort: a window that cannot be shown has nobody
+/// to tell.
+fn make_calls<R: tauri::Runtime>(window: &tauri::Window<R>, calls: Vec<WindowCall>) {
+    for call in calls {
+        let _ = match call {
+            WindowCall::SetDecorations(on) => window.set_decorations(on),
+            WindowCall::Show => window.show(),
+        };
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ShowGate(Mutex<HashMap<String, Phase>>);
 
@@ -81,29 +122,51 @@ impl ShowGate {
 
     /// The page of `label` reported in (`window_ready`, once per page load).
     pub fn ready(&self, label: &str) -> OnReady {
+        self.ready_then(label, |_| {})
+    }
+
+    /// [`ready`](Self::ready), with `apply` run on the decision BEFORE the gate is unlocked: the
+    /// window calls that carry it out are sent in the order of the decisions, so a page that
+    /// reports in while the fallback fires never has its `set_decorations(false)` overtaken by
+    /// the fallback's `set_decorations(true)` (two title bars). Tauri's window setters never
+    /// wait for the main thread (off it they post to the event loop, in order; on it they run
+    /// at once), so nothing waits while the lock is held.
+    pub fn ready_then(&self, label: &str, apply: impl FnOnce(OnReady)) -> OnReady {
         let mut phases = self.phases();
-        let Some(phase) = phases.get_mut(label) else {
-            return OnReady::Nothing;
+        let action = match phases.get_mut(label) {
+            None => OnReady::Nothing,
+            Some(phase) => {
+                let action = match *phase {
+                    Phase::Hidden { .. } => OnReady::Show,
+                    Phase::ShownByFallback { decorated: true } => OnReady::RestoreFrameless,
+                    Phase::ShownByFallback { decorated: false } | Phase::Shown => OnReady::Nothing,
+                };
+                *phase = Phase::Shown;
+                action
+            }
         };
-        let action = match *phase {
-            Phase::Hidden { .. } => OnReady::Show,
-            Phase::ShownByFallback { decorated: true } => OnReady::RestoreFrameless,
-            Phase::ShownByFallback { decorated: false } | Phase::Shown => OnReady::Nothing,
-        };
-        *phase = Phase::Shown;
+        apply(action);
         action
     }
 
     /// [`SHOW_FALLBACK`] elapsed since `label` was built.
     pub fn fallback(&self, label: &str) -> OnFallback {
+        self.fallback_then(label, |_| {})
+    }
+
+    /// [`fallback`](Self::fallback), with `apply` run under the gate's lock (see
+    /// [`ready_then`](Self::ready_then)).
+    pub fn fallback_then(&self, label: &str, apply: impl FnOnce(OnFallback)) -> OnFallback {
         let mut phases = self.phases();
-        match phases.get(label).copied() {
+        let action = match phases.get(label).copied() {
             Some(Phase::Hidden { frameless }) => {
                 phases.insert(label.to_owned(), Phase::ShownByFallback { decorated: frameless });
                 OnFallback::Show { decorate: frameless }
             }
             _ => OnFallback::Nothing,
-        }
+        };
+        apply(action);
+        action
     }
 
     /// The window `label` was destroyed (or could not be built): a late page or timer for it
@@ -124,21 +187,13 @@ pub fn fallback_notice(label: &str, decorated: bool) -> String {
 }
 
 /// The page of `window` reported in (`commands::window_ready`): shows it, or gives it back its
-/// frame after the fallback. Best effort: a window that cannot be shown has nobody to tell.
+/// frame after the fallback, under the gate's lock (`ShowGate::ready_then`).
 pub fn page_ready<R: tauri::Runtime>(window: &tauri::Window<R>) {
     use tauri::Manager;
     let Some(gate) = window.try_state::<ShowGate>() else {
         return;
     };
-    match gate.ready(window.label()) {
-        OnReady::Show => {
-            let _ = window.show();
-        }
-        OnReady::RestoreFrameless => {
-            let _ = window.set_decorations(false);
-        }
-        OnReady::Nothing => {}
-    }
+    gate.ready_then(window.label(), |action| make_calls(window, action.calls()));
 }
 
 /// Arms the fallback of the window `label`, just built hidden: after [`SHOW_FALLBACK`] it is
@@ -151,24 +206,23 @@ pub fn arm_fallback<R: tauri::Runtime>(app: &tauri::AppHandle<R>, label: &str) {
     });
 }
 
-/// The fallback of `label` fired ([`arm_fallback`]).
+/// The fallback of `label` fired ([`arm_fallback`]): the decision and its window calls under
+/// the gate's lock (`ShowGate::fallback_then`).
 pub fn show_fallback<R: tauri::Runtime>(app: &tauri::AppHandle<R>, label: &str) {
     use tauri::Manager;
     let Some(gate) = app.try_state::<ShowGate>() else {
         return;
     };
-    let OnFallback::Show { decorate } = gate.fallback(label) else {
-        return;
-    };
+    // Looked up before the lock: the gate's critical section only decides and posts.
     let Some(window) = app.get_webview_window(label) else {
+        gate.forget(label);
         return;
     };
-    // Decorations first, so the window never shows without a way to close it.
-    if decorate {
-        let _ = window.set_decorations(true);
+    let window = window.as_ref().window();
+    let action = gate.fallback_then(label, |action| make_calls(&window, action.calls()));
+    if let OnFallback::Show { decorate } = action {
+        crate::close_gate::notice(&fallback_notice(label, decorate));
     }
-    let _ = window.show();
-    crate::close_gate::notice(&fallback_notice(label, decorate));
 }
 
 #[cfg(test)]
@@ -241,6 +295,79 @@ mod tests {
         // A timer that fires after the window was destroyed.
         assert_eq!(gate.fallback(OTHER), OnFallback::Nothing);
         assert_eq!(gate.ready(OTHER), OnReady::Nothing);
+    }
+
+    /// The decorations and visibility a window ends with after `calls`.
+    fn run(calls: &[WindowCall], mut decorated: bool, mut shown: bool) -> (bool, bool) {
+        for call in calls {
+            match call {
+                WindowCall::SetDecorations(on) => decorated = *on,
+                WindowCall::Show => shown = true,
+            }
+        }
+        (decorated, shown)
+    }
+
+    /// The page reports in while the fallback fires: whichever takes the gate first, the
+    /// window calls follow the decisions in the same order (both made under the lock), and the
+    /// window ends shown with one title bar, the page's.
+    #[test]
+    fn ready_and_fallback_racing_end_with_the_page_frame() {
+        for fallback_first in [true, false] {
+            let gate = ShowGate::default();
+            gate.created("main", true);
+            let calls = Mutex::new(Vec::new());
+            let fallback = || gate.fallback_then("main", |a| calls.lock().unwrap().extend(a.calls()));
+            let ready = || gate.ready_then("main", |a| calls.lock().unwrap().extend(a.calls()));
+            if fallback_first {
+                assert_eq!(fallback(), OnFallback::Show { decorate: true });
+                assert_eq!(ready(), OnReady::RestoreFrameless);
+            } else {
+                assert_eq!(ready(), OnReady::Show);
+                assert_eq!(fallback(), OnFallback::Nothing);
+            }
+            let calls = calls.into_inner().unwrap();
+            assert_eq!(run(&calls, false, false), (false, true), "fallback first: {fallback_first}, {calls:?}");
+        }
+        // The two really concurrent: many rounds, threads released together.
+        for _ in 0..200 {
+            let gate = ShowGate::default();
+            gate.created("main", true);
+            let calls = Mutex::new(Vec::new());
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    start.wait();
+                    gate.fallback_then("main", |a| calls.lock().unwrap().extend(a.calls()));
+                });
+                s.spawn(|| {
+                    start.wait();
+                    gate.ready_then("main", |a| calls.lock().unwrap().extend(a.calls()));
+                });
+            });
+            let calls = calls.into_inner().unwrap();
+            assert_eq!(run(&calls, false, false), (false, true), "{calls:?}");
+        }
+    }
+
+    #[test]
+    fn window_calls_put_decorations_before_show() {
+        assert_eq!(
+            OnFallback::Show { decorate: true }.calls(),
+            [WindowCall::SetDecorations(true), WindowCall::Show]
+        );
+        assert_eq!(OnFallback::Show { decorate: false }.calls(), [WindowCall::Show]);
+        assert!(OnFallback::Nothing.calls().is_empty());
+        assert_eq!(OnReady::Show.calls(), [WindowCall::Show]);
+        assert_eq!(OnReady::RestoreFrameless.calls(), [WindowCall::SetDecorations(false)]);
+        assert!(OnReady::Nothing.calls().is_empty());
+        // The wiring makes them under the gate's lock, never outside it.
+        let source = include_str!("window_show.rs");
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        assert_eq!(production.matches("window.set_decorations(").count(), 1, "only in make_calls");
+        assert_eq!(production.matches("window.show()").count(), 1, "only in make_calls");
+        assert!(production.contains("gate.ready_then(window.label(), |action| make_calls(window, action.calls()));"));
+        assert!(production.contains("gate.fallback_then(label, |action| make_calls(&window, action.calls()));"));
     }
 
     #[test]
