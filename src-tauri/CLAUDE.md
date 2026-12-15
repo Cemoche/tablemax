@@ -222,7 +222,7 @@ pinned to an exact version in `Cargo.toml` because of that guard.
 
 ## Vendored crates (`vendor/`)
 
-Two crates are copies used through `[patch.crates-io]` in `Cargo.toml`, each the published
+Three crates are copies used through `[patch.crates-io]` in `Cargo.toml`, each the published
 `.crate` with a small patch whose every hunk is marked, described in one module that lists the
 files it touches; the header of each copy's `Cargo.toml` says what else was left out.
 cargo-deny does not check a path dependency: `scripts/vendored-advisories.mjs` does (its
@@ -233,7 +233,9 @@ cargo-deny does not check a path dependency: `scripts/vendored-advisories.mjs` d
 - `vendor/mongodb` 3.9.1 (#770, `TableMax (#770)`, `src/tablemax.rs`): no reply read past the
   driver's own 48 MiB whatever a handshake announces (capped where the limit is stored and
   where a reply is read), reply bodies and documents set aside by the bytes received, never
-  by the length announced. `tests/mongo_reply_size.rs` checks it. Dropped once a released
+  by the length announced. `tests/mongo_reply_size.rs` checks it. `TableMax (#784)`: a member
+  listing over 50 hosts, or taking the topology past 100 servers, is a server in error and adds
+  nothing; SRV polling ignores an answer over 100 hosts; `tests/mongo_topology_bound.rs`. Dropped once a released
   driver bounds this itself (#777). At a driver bump before that: download the new `.crate`,
   check its SHA-256 against the checksum crates.io lists (the one `Cargo.lock` had), replace
   `src/` (without its `#[cfg(test)]`-only files) and `README.md`, rewrite `Cargo.toml` the
@@ -241,6 +243,18 @@ cargo-deny does not check a path dependency: `scripts/vendored-advisories.mjs` d
   old copy against the old published `src/` gives them), update `VENDORED`, and run
   `tests/mongo_reply_size.rs` and the MongoDB suites. Never run rustfmt over a copy.
 - `vendor/mongodb` also (#783, `TableMax (#783)`, `client/auth/scram.rs`): a SCRAM iteration count over 1,000,000 is refused (`tests/mongo_scram_iterations.rs`); dropped with the copy (#777).
+- `vendor/mysql_common` 0.37.3 (#794, `TableMax (#794)`, `AuthSwitchRequest::plugin_data` in
+  `src/packets/mod.rs`; `src/lib.rs` also allows its warnings with `#![allow(warnings)]`): the
+  last byte of a MariaDB ed25519 nonce is no longer dropped when it is zero (the nonce is raw
+  bytes, so one login in 256 was refused with the right password). It is upstream's own fix,
+  commits 279a781 and 0c1e03d of blackbeam/rust_mysql_common (the copy equals 0c1e03d minus the
+  `Sha256Password` variant, which 0.37.3 does not have). `tests/mysql_auth_plugins.rs` checks it.
+  Dropped once `mysql_async` uses `mysql_common` 0.38.2 or later (#798; 0.38.0 has no fix, 0.38.1
+  breaks `caching_sha2_password` switches). At a bump before that: download the new `.crate`,
+  check its SHA-256 against the one crates.io lists, replace `src/` and the licence files,
+  rewrite `Cargo.toml` the same way (no dev-dependencies, build script or mail addresses),
+  re-apply the marked hunk and `#![allow(warnings)]`, update `VENDORED`, and run
+  `tests/mysql_auth_plugins.rs`. Never run rustfmt over a copy.
 
 ## Errors
 
