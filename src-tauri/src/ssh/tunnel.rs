@@ -311,6 +311,9 @@ enum Refusal {
     Convert(String),
     /// A key type russh does not use at all.
     Type(&'static str),
+    /// A file that fails the same way whatever the passphrase (damaged), or whose
+    /// key derivation would cost more than [`KDF_LIMITS`] allows: "unusable SSH key".
+    Damaged(String),
 }
 
 const NO_DSA: &str = "DSA keys are not supported";
@@ -325,18 +328,22 @@ impl Refusal {
                 shell_quoted(path)
             ),
             Refusal::Type(what) => (*what).to_owned(),
+            Refusal::Damaged(what) => {
+                return format!("unusable SSH key {}: {what}", path.display());
+            }
         };
         format!("unsupported SSH key {}: {what}", path.display())
     }
 }
 
-/// `path` as one argument of the user's shell, to paste: POSIX single quotes on Unix
-/// (nothing is special inside them; a `'` is written `'\''`), double quotes on Windows
-/// (where `"` cannot be part of a file name).
+/// `path` as one argument of the user's shell, to paste: single quotes, in which nothing
+/// is expanded. POSIX shells: a `'` is written `'\''`. Windows: PowerShell, the default
+/// terminal, where a `'` is written `''` (double quotes would still expand `$(…)`, and `$`
+/// and `(` may be part of a Windows file name); cmd.exe users must adapt the quoting.
 fn shell_quoted(path: &Path) -> String {
     let path = path.display().to_string();
     if cfg!(windows) {
-        format!("\"{path}\"")
+        format!("'{}'", path.replace('\'', "''"))
     } else {
         format!("'{}'", path.replace('\'', r"'\''"))
     }
@@ -392,6 +399,18 @@ impl KeyShape {
         if legacy_encrypted {
             if label == RSA && aes128_dek {
                 shape.legacy_rsa_aes = true;
+                // AES-CBC ciphertext is whole 16-byte blocks: anything else fails to unpad
+                // with every passphrase.
+                if data_encoding::BASE64_MIME
+                    .decode(body.as_bytes())
+                    .is_ok_and(|der| der.is_empty() || der.len() % 16 != 0)
+                {
+                    shape.refusal = Some(Refusal::Damaged(
+                        "the encrypted key is not a whole number of AES blocks (the file is \
+                         damaged)"
+                            .to_owned(),
+                    ));
+                }
             } else {
                 shape.refusal = Some(Refusal::Convert(legacy_pem(label, &headers)));
             }
@@ -413,15 +432,23 @@ impl KeyShape {
                         "an OpenSSH key encrypted with {}",
                         cipher.as_str()
                     )));
+                } else if cipher.is_some()
+                    && matches!(
+                        key.kdf(),
+                        russh::keys::ssh_key::Kdf::Bcrypt { salt, rounds }
+                            if salt.is_empty() || *rounds == 0
+                    )
+                {
+                    // bcrypt-pbkdf refuses them, which reads as a wrong passphrase.
+                    shape.refusal = Some(Refusal::Damaged(
+                        "the key's bcrypt salt is empty or its rounds are 0 (the file is damaged)"
+                            .to_owned(),
+                    ));
                 } else {
                     shape.openssh_cipher_known = cipher.is_some();
                 }
             }
-            PKCS8_ENCRYPTED => {
-                if let Some(what) = pkcs8_scheme_refusal(&der) {
-                    shape.refusal = Some(Refusal::Convert(what));
-                }
-            }
+            PKCS8_ENCRYPTED => shape.refusal = pkcs8_scheme_refusal(&der),
             _ => {}
         }
         shape
@@ -475,24 +502,68 @@ fn legacy_pem(label: &str, headers: &[&str]) -> String {
     }
 }
 
+/// The most an encrypted PKCS#8 key may make its key derivation cost, read from its
+/// parameters before the passphrase is asked for: a crafted file could otherwise make
+/// scrypt allocate `128·r·N·p` bytes (the scrypt crate only checks for overflow), which
+/// aborts the app, or PBKDF2 run for hours (#684's review). OpenSSL's defaults (scrypt
+/// N = 2^14, r = 8, p = 1: 16 MiB; PBKDF2: 2048 iterations) are far below.
+const KDF_LIMITS: KdfLimits = KdfLimits {
+    scrypt_max_n: 1 << 20,
+    scrypt_max_memory: 256 * 1024 * 1024,
+    pbkdf2_max_iterations: 10_000_000,
+};
+
+struct KdfLimits {
+    scrypt_max_n: u64,
+    /// `128·r·N·p` bytes.
+    scrypt_max_memory: u64,
+    pbkdf2_max_iterations: u32,
+}
+
+/// Why the key derivation `kdf` costs more than [`KDF_LIMITS`] allows, if it does.
+fn kdf_cost_refusal(kdf: &pkcs8::pkcs5::pbes2::Kdf) -> Option<String> {
+    use pkcs8::pkcs5::pbes2::Kdf;
+    let out_of_range =
+        |what: String| format!("the key's key-derivation cost is out of range ({what})");
+    match kdf {
+        Kdf::Scrypt(p) => {
+            let (n, r, par) = (p.cost_parameter, p.block_size, p.parallelization);
+            let memory = 128u64
+                .checked_mul(u64::from(r))
+                .and_then(|m| m.checked_mul(n))
+                .and_then(|m| m.checked_mul(u64::from(par)));
+            let over = n > KDF_LIMITS.scrypt_max_n
+                || memory.is_none_or(|m| m > KDF_LIMITS.scrypt_max_memory);
+            over.then(|| out_of_range(format!("scrypt N={n}, r={r}, p={par}")))
+        }
+        Kdf::Pbkdf2(p) if p.iteration_count > KDF_LIMITS.pbkdf2_max_iterations => Some(
+            out_of_range(format!("PBKDF2, {} iterations", p.iteration_count)),
+        ),
+        _ => None,
+    }
+}
+
 /// Why an encrypted PKCS#8 key (`der`, its `EncryptedPrivateKeyInfo`) cannot be
 /// decrypted here, read from its encryption scheme: russh decrypts PBES2 with PBKDF2
 /// (HMAC-SHA-224/256/384/512) or scrypt, and AES (CBC or GCM). PBES1, PKCS#12 schemes,
-/// PBKDF2-HMAC-SHA1 (OpenSSL 1.x's default) and DES are refused. None: decryptable.
-fn pkcs8_scheme_refusal(der: &[u8]) -> Option<String> {
+/// PBKDF2-HMAC-SHA1 (OpenSSL 1.x's default) and DES are refused (`Convert`); so is a key
+/// derivation over [`KDF_LIMITS`] (`Damaged`). None: decryptable.
+fn pkcs8_scheme_refusal(der: &[u8]) -> Option<Refusal> {
     use pkcs8::pkcs5::{EncryptionScheme, pbes2};
-    let unknown = || "a PKCS#8 key encrypted with a scheme TableMax cannot decrypt".to_owned();
+    let convert = |what: &str| {
+        Some(Refusal::Convert(format!(
+            "a PKCS#8 key encrypted with {what}"
+        )))
+    };
     let Ok(info) = pkcs8::EncryptedPrivateKeyInfoRef::try_from(der) else {
-        return Some(unknown());
+        return convert("a scheme TableMax cannot decrypt");
     };
     let EncryptionScheme::Pbes2(params) = &info.encryption_algorithm else {
-        return Some("a PKCS#8 key encrypted with PBES1".to_owned());
+        return convert("PBES1");
     };
     let kdf_ok = match &params.kdf {
         pbes2::Kdf::Pbkdf2(p) => match p.prf {
-            pbes2::Pbkdf2Prf::HmacWithSha1 => {
-                return Some("a PKCS#8 key encrypted with PBKDF2-HMAC-SHA1".to_owned());
-            }
+            pbes2::Pbkdf2Prf::HmacWithSha1 => return convert("PBKDF2-HMAC-SHA1"),
             pbes2::Pbkdf2Prf::HmacWithSha224
             | pbes2::Pbkdf2Prf::HmacWithSha256
             | pbes2::Pbkdf2Prf::HmacWithSha384
@@ -510,7 +581,10 @@ fn pkcs8_scheme_refusal(der: &[u8]) -> Option<String> {
             | pbes2::EncryptionScheme::Aes128Gcm { .. }
             | pbes2::EncryptionScheme::Aes256Gcm { .. }
     );
-    (!(kdf_ok && cipher_ok)).then(unknown)
+    if !(kdf_ok && cipher_ok) {
+        return convert("a scheme TableMax cannot decrypt");
+    }
+    kdf_cost_refusal(&params.kdf).map(Refusal::Damaged)
 }
 
 async fn credentials(auth: &SshAuthMaterial) -> AppResult<Credentials> {
@@ -1591,6 +1665,221 @@ mod tests {
         }
     }
 
+    /// The DER body of the key file `text` (its base64 lines, joined).
+    fn body_der(text: &str) -> Vec<u8> {
+        let body: String = text
+            .lines()
+            .filter(|l| !l.is_empty() && is_base64_line(l))
+            .collect();
+        data_encoding::BASE64_MIME.decode(body.as_bytes()).unwrap()
+    }
+
+    /// A key file shaped like `original` (its lines before the body, its last line) with
+    /// `der` as its body.
+    fn rearmored(original: &str, der: &[u8]) -> String {
+        let mut text = String::new();
+        for line in original
+            .lines()
+            .take_while(|l| l.is_empty() || !is_base64_line(l))
+        {
+            text.push_str(line);
+            text.push('\n');
+        }
+        let body = data_encoding::BASE64.encode(der);
+        for chunk in body.as_bytes().chunks(64) {
+            text.push_str(std::str::from_utf8(chunk).unwrap());
+            text.push('\n');
+        }
+        text.push_str(original.lines().last().unwrap());
+        text.push('\n');
+        text
+    }
+
+    /// `path` is refused as an unusable key at once, whatever the passphrase: no prompt,
+    /// no key derivation run.
+    fn assert_unusable_at_once(case: &str, path: &Path, about: &str) {
+        for given in [None, Some(""), Some(WRONGS[0]), Some(RIGHT)] {
+            let start = std::time::Instant::now();
+            let e = load_key(path, given).expect_err(case);
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "{case}: {:?}",
+                start.elapsed()
+            );
+            assert_eq!(
+                e.kind,
+                ErrorKind::Invalid,
+                "{case} {given:?}: {}",
+                e.message
+            );
+            let prefix = format!("unusable SSH key {}: ", path.display());
+            assert!(
+                e.message.starts_with(&prefix),
+                "{case} {given:?}: {}",
+                e.message
+            );
+            assert!(e.message.contains(about), "{case} {given:?}: {}", e.message);
+        }
+    }
+
+    /// #684's review: an encrypted PKCS#8 key whose key derivation would cost more than
+    /// `KDF_LIMITS` (scrypt N over 2^20 or 128·r·N·p over 256 MiB, PBKDF2 over 10^7
+    /// iterations) is refused from its parameters before any passphrase is asked for,
+    /// without running the derivation. The bounds are checked on parsed parameters (running
+    /// scrypt at the limit, 256 MiB, takes long in a debug build); the refusals on files made
+    /// at test time by openssl, their parameters re-encoded.
+    #[test]
+    #[cfg_attr(not(target_os = "linux"), ignore = "needs openssl")]
+    fn kdf_cost_over_the_limits_is_refused_before_any_prompt() {
+        use pkcs8::der::Encode;
+        use pkcs8::pkcs5::{EncryptionScheme, pbes2::Kdf};
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let src = d.join("src");
+        run_tool(
+            std::process::Command::new("openssl")
+                .args(P256.split(' '))
+                .arg("-out")
+                .arg(&src),
+        )
+        .unwrap();
+        let kdf_of = |text: &str| {
+            let info =
+                pkcs8::EncryptedPrivateKeyInfoOwned::try_from(body_der(text).as_slice()).unwrap();
+            let EncryptionScheme::Pbes2(params) = info.encryption_algorithm else {
+                panic!("PBES2")
+            };
+            params.kdf
+        };
+        let scrypt_text =
+            std::fs::read_to_string(openssl_pkcs8(d, &src, "s", "-scrypt", RIGHT)).unwrap();
+        let pbkdf2_text =
+            std::fs::read_to_string(openssl_pkcs8(d, &src, "p", "-v2 aes-256-cbc", RIGHT)).unwrap();
+        let scrypt = |n: u64, r: u16, p: u16| {
+            let mut kdf = kdf_of(&scrypt_text);
+            let Kdf::Scrypt(s) = &mut kdf else {
+                panic!("scrypt")
+            };
+            (s.cost_parameter, s.block_size, s.parallelization) = (n, r, p);
+            kdf
+        };
+        let pbkdf2 = |iterations: u32| {
+            let mut kdf = kdf_of(&pbkdf2_text);
+            let Kdf::Pbkdf2(p) = &mut kdf else {
+                panic!("PBKDF2")
+            };
+            p.iteration_count = iterations;
+            kdf
+        };
+        assert_eq!(
+            kdf_cost_refusal(&kdf_of(&scrypt_text)),
+            None,
+            "openssl's default"
+        );
+        assert_eq!(
+            kdf_cost_refusal(&kdf_of(&pbkdf2_text)),
+            None,
+            "openssl's default"
+        );
+        let bounds = [
+            (scrypt(1 << 20, 2, 1), false), // N at the limit, 256 MiB: at the limit
+            (scrypt(1 << 14, 8, 16), false), // 128·8·2^14·16 = 256 MiB: at the limit
+            (scrypt(1 << 21, 1, 1), true),
+            (scrypt(1 << 20, 4, 1), true),
+            (scrypt(1 << 40, 8, 1), true),
+            (scrypt(1 << 10, 8, 2049), true),
+            (scrypt(u64::MAX, u16::MAX, u16::MAX), true),
+            (pbkdf2(10_000_000), false),
+            (pbkdf2(10_000_001), true),
+            (pbkdf2(u32::MAX), true),
+        ];
+        for (i, (kdf, refused)) in bounds.iter().enumerate() {
+            assert_eq!(
+                kdf_cost_refusal(kdf).is_some(),
+                *refused,
+                "bound {i}: {kdf:?}"
+            );
+        }
+        for (i, (kdf, base)) in [
+            (scrypt(1 << 40, 8, 1), &scrypt_text),
+            (scrypt(1 << 20, 8, 1), &scrypt_text),
+            (pbkdf2(u32::MAX), &pbkdf2_text),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut info =
+                pkcs8::EncryptedPrivateKeyInfoOwned::try_from(body_der(base).as_slice()).unwrap();
+            let EncryptionScheme::Pbes2(params) = &mut info.encryption_algorithm else {
+                panic!("PBES2")
+            };
+            params.kdf = kdf;
+            let path = d.join(format!("costly-{i}"));
+            std::fs::write(&path, rearmored(base, &info.to_der().unwrap())).unwrap();
+            assert_unusable_at_once(
+                &format!("costly {i}"),
+                &path,
+                "key-derivation cost is out of range",
+            );
+        }
+    }
+
+    /// #684's review: encrypted files damaged so that every passphrase fails the same way
+    /// (which reads as a wrong passphrase) are refused at once: a legacy PEM RSA body that
+    /// is not whole AES blocks, an OpenSSH key with an empty bcrypt salt or 0 rounds.
+    #[test]
+    #[cfg_attr(
+        not(target_os = "linux"),
+        ignore = "needs OpenSSH's ssh-keygen (-m PEM)"
+    )]
+    fn damaged_encrypted_keys_are_refused_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let read = |p: PathBuf| std::fs::read_to_string(p).unwrap();
+        let rsa = read(keygen(d, "rsa", "-t rsa -b 2048 -m PEM", RIGHT, false).unwrap());
+        let der = body_der(&rsa);
+        let cut = d.join("rsa-cut");
+        std::fs::write(&cut, rearmored(&rsa, &der[..der.len() - 5])).unwrap();
+        assert_unusable_at_once("legacy rsa cut", &cut, "damaged");
+
+        let ed = read(keygen(d, "ed", "-t ed25519 -a 1", RIGHT, false).unwrap());
+        let der = body_der(&ed);
+        // `openssh-key-v1\0`, then strings: the cipher, the KDF, the KDF options (a string
+        // salt and a u32 rounds).
+        let string = |at: &mut usize| {
+            let len = u32::from_be_bytes(der[*at..*at + 4].try_into().unwrap()) as usize;
+            let range = *at + 4..*at + 4 + len;
+            *at = range.end;
+            range
+        };
+        let mut at = 15;
+        string(&mut at);
+        string(&mut at);
+        let options = string(&mut at);
+        let salt_len =
+            u32::from_be_bytes(der[options.start..options.start + 4].try_into().unwrap());
+        assert_eq!(salt_len, 16, "bcrypt salt of ssh-keygen");
+        let rounds = &der[options.end - 4..options.end];
+        let forge = |salt: &[u8], rounds: &[u8]| {
+            let mut out = der[..options.start - 4].to_vec();
+            out.extend(u32::try_from(8 + salt.len()).unwrap().to_be_bytes());
+            out.extend(u32::try_from(salt.len()).unwrap().to_be_bytes());
+            out.extend(salt);
+            out.extend(rounds);
+            out.extend(&der[options.end..]);
+            out
+        };
+        let salt = &der[options.start + 4..options.start + 20];
+        for (name, forged) in [
+            ("empty salt", forge(&[], rounds)),
+            ("0 rounds", forge(salt, &[0, 0, 0, 0])),
+        ] {
+            let path = d.join(name.replace(' ', "-"));
+            std::fs::write(&path, rearmored(&ed, &forged)).unwrap();
+            assert_unusable_at_once(name, &path, "SSH key");
+        }
+    }
+
     /// The conversion command of a refusal pastes as one argument in the user's shell,
     /// whatever the file name (#684's review): nothing in it is expanded.
     #[test]
@@ -1601,7 +1890,7 @@ mod tests {
         if cfg!(windows) {
             assert_eq!(
                 command,
-                format!("ssh-keygen -p -o -f \"{}\"", path.display())
+                r#"ssh-keygen -p -o -f '/home/demo/my key''s $(x) `y` "z"'"#
             );
         } else {
             assert_eq!(
