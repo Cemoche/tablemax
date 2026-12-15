@@ -12,8 +12,11 @@ import {
   type QueryField,
   EMPTY_QUERY,
   QUERY_FIELDS,
+  cancelReads,
   initialTabState,
+  pendingCancels,
   readsInFlight,
+  sameObject,
   useDocumentTabs,
 } from "../../stores/documentTabs";
 import { useSettings } from "../../stores/settings";
@@ -46,7 +49,24 @@ const sameQuery = (a: DocumentQuery, b: DocumentQuery) => JSON.stringify(a) === 
 
 /** Fire and forget: a cancel that fails leaves the read to its time limit (maxTimeMS). */
 function cancelQuietly(s: DocumentTabState) {
-  Promise.resolve(ipc.documentsCancel(s.workspaceId, s.object)).catch(() => {});
+  cancelReads(s.workspaceId, s.object).catch(() => {});
+}
+
+/** A read no longer wanted once the cancels before it were answered: never sent. */
+const STALE = Symbol("stale");
+
+/**
+ * Sends a read of the tab's collection once every cancel of that collection asked before it
+ * is answered (`documentsCancel` stops whatever runs when the backend handles it: a read sent
+ * earlier could be stopped too). `current` says, at that moment, whether it is still wanted.
+ */
+function sendAfterCancels<T>(s: DocumentTabState, current: () => boolean, send: () => Promise<T>): Promise<T> {
+  const wait = pendingCancels(s.workspaceId, s.object);
+  if (!wait) return Promise.resolve().then(send);
+  return wait.then(() => {
+    if (!current()) throw STALE;
+    return send();
+  });
 }
 
 /** Asks for one page; the tab's previous request, if any, is no longer answered. */
@@ -55,49 +75,54 @@ function startPage(tabId: string, req: PageRequest, pageSize: number) {
   if (!s) return;
   const id = nextId();
   store().update(tabId, () => ({ pending: req, requestId: id, interrupted: false, cancelled: false }));
-  Promise.resolve()
-    .then(() => ipc.documentsPage(s.workspaceId, s.object, req.query, req.offset, pageSize, req.known))
-    .then(
-      (page) => {
-        const cur = tabState(tabId);
-        if (!cur || cur.requestId !== id) return;
-        // A reload keeps the count shown until the new one arrives; another query does not.
-        const keepCount = cur.ran && sameQuery(cur.applied, req.query);
-        store().update(tabId, () => ({
-          page,
-          columns: page.columns,
-          applied: req.query,
-          ran: true,
-          offset: req.offset,
-          back: req.back,
-          pending: null,
-          requestId: 0,
-          error: null,
-          fieldErrors: {},
-          ...(req.recount && !keepCount ? { count: null, countState: "idle" as const } : {}),
-        }));
-        store().setQuery(tabId, req.query);
-        if (req.recount) startCount(tabId, req.query);
-      },
-      (e) => {
-        const cur = tabState(tabId);
-        if (!cur || cur.requestId !== id) return;
-        const err = toAppError(e);
-        if (err.kind === "cancelled") {
-          store().update(tabId, () => ({ pending: null, requestId: 0, cancelled: true }));
-          return;
-        }
-        const field = errorField(err);
-        store().update(tabId, (c) => ({
-          pending: null,
-          requestId: 0,
-          error: field ? null : err,
-          fieldErrors: field ? { [field]: err.message } : {},
-          // An error under a folded option shows it.
-          optionsOpen: c.optionsOpen || (field !== null && field !== "filter"),
-        }));
-      },
-    );
+  sendAfterCancels(
+    s,
+    () => tabState(tabId)?.requestId === id,
+    () => ipc.documentsPage(s.workspaceId, s.object, req.query, req.offset, pageSize, req.known),
+  ).then(
+    (page) => {
+      const cur = tabState(tabId);
+      if (!cur || cur.requestId !== id) return;
+      // A reload keeps the count shown until the new one arrives; another query does not.
+      const keepCount = cur.ran && sameQuery(cur.applied, req.query);
+      store().update(tabId, () => ({
+        page,
+        columns: page.columns,
+        applied: req.query,
+        ran: true,
+        offset: req.offset,
+        back: req.back,
+        pending: null,
+        requestId: 0,
+        failed: null,
+        error: null,
+        fieldErrors: {},
+        ...(req.recount && !keepCount ? { count: null, countState: "idle" as const } : {}),
+      }));
+      store().setQuery(tabId, req.query);
+      if (req.recount) startCount(tabId, req.query);
+    },
+    (e) => {
+      const cur = tabState(tabId);
+      if (!cur || cur.requestId !== id) return;
+      const err = toAppError(e);
+      if (err.kind === "cancelled") {
+        store().update(tabId, () => ({ pending: null, requestId: 0, cancelled: true }));
+        return;
+      }
+      const field = errorField(err);
+      store().update(tabId, (c) => ({
+        pending: null,
+        requestId: 0,
+        // Retry asks for this very request again (its query, its page), not the bar's text.
+        failed: req,
+        error: field ? null : err,
+        fieldErrors: field ? { [field]: err.message } : {},
+        // An error under a folded option shows it.
+        optionsOpen: c.optionsOpen || (field !== null && field !== "filter"),
+      }));
+    },
+  );
 }
 
 /** Asks for the count of `query`, apart from its pages (it may take longer). */
@@ -106,24 +131,26 @@ function startCount(tabId: string, query: DocumentQuery) {
   if (!s) return;
   const id = nextId();
   store().update(tabId, () => ({ countId: id, countState: "counting", countInterrupted: false, countError: null }));
-  Promise.resolve()
-    .then(() => ipc.documentsCount(s.workspaceId, s.object, query))
-    .then(
-      (count) => {
-        if (tabState(tabId)?.countId !== id) return;
-        store().update(tabId, () => ({ count, countState: "done", countId: 0 }));
-      },
-      (e) => {
-        if (tabState(tabId)?.countId !== id) return;
-        const err = toAppError(e);
-        const cancelled = err.kind === "cancelled";
-        store().update(tabId, () => ({
-          countId: 0,
-          countState: cancelled ? "cancelled" : "failed",
-          countError: cancelled ? null : err.message,
-        }));
-      },
-    );
+  sendAfterCancels(
+    s,
+    () => tabState(tabId)?.countId === id,
+    () => ipc.documentsCount(s.workspaceId, s.object, query),
+  ).then(
+    (count) => {
+      if (tabState(tabId)?.countId !== id) return;
+      store().update(tabId, () => ({ count, countState: "done", countId: 0 }));
+    },
+    (e) => {
+      if (tabState(tabId)?.countId !== id) return;
+      const err = toAppError(e);
+      const cancelled = err.kind === "cancelled";
+      store().update(tabId, () => ({
+        countId: 0,
+        countState: cancelled ? "cancelled" : "failed",
+        countError: cancelled ? null : err.message,
+      }));
+    },
+  );
 }
 
 /** The sampled field names, for completion: fetched once per tab, cancelled with its other reads. */
@@ -132,24 +159,26 @@ export function loadFields(tabId: string) {
   if (!s || s.fields !== null || s.fieldsId !== 0) return;
   const id = nextId();
   store().update(tabId, () => ({ fieldsId: id }));
-  Promise.resolve()
-    .then(() => ipc.documentsFields(s.workspaceId, s.object))
-    .then(
-      (names) => {
-        if (tabState(tabId)?.fieldsId !== id) return;
-        const fields = [...new Set(Array.isArray(names) ? names.filter((n) => typeof n === "string") : [])].slice(
-          0,
-          FIELDS_MAX,
-        );
-        store().update(tabId, () => ({ fields, fieldsId: 0 }));
-      },
-      (e) => {
-        if (tabState(tabId)?.fieldsId !== id) return;
-        // Cancelled: asked again later. Refused (rights, a view…): the columns seen will do.
-        const cancelled = toAppError(e).kind === "cancelled";
-        store().update(tabId, () => ({ fieldsId: 0, ...(cancelled ? {} : { fields: [] }) }));
-      },
-    );
+  sendAfterCancels(
+    s,
+    () => tabState(tabId)?.fieldsId === id,
+    () => ipc.documentsFields(s.workspaceId, s.object),
+  ).then(
+    (names) => {
+      if (tabState(tabId)?.fieldsId !== id) return;
+      const fields = [...new Set(Array.isArray(names) ? names.filter((n) => typeof n === "string") : [])].slice(
+        0,
+        FIELDS_MAX,
+      );
+      store().update(tabId, () => ({ fields, fieldsId: 0 }));
+    },
+    (e) => {
+      if (tabState(tabId)?.fieldsId !== id) return;
+      // Cancelled: asked again later. Refused (rights, a view…): the columns seen will do.
+      const cancelled = toAppError(e).kind === "cancelled";
+      store().update(tabId, () => ({ fieldsId: 0, ...(cancelled ? {} : { fields: [] }) }));
+    },
+  );
 }
 
 // ---- The detail panel's document: one `documentGet` at a time, the last one asked wins. ----
@@ -159,12 +188,14 @@ function startDetail(tabId: string, id: string) {
   if (!s) return;
   const rid = nextId();
   store().update(tabId, () => ({ detailId: rid, detailWanted: id, detail: { id, s: "loading" } }));
-  Promise.resolve()
-    .then(() => ipc.documentGet(s.workspaceId, s.object, id, "relaxedJson"))
-    .then(
-      (text) => settleDetail(tabId, rid, { id, s: "ready", text: String(text) }),
-      (e) => settleDetail(tabId, rid, { id, s: "failed", message: toAppError(e).message }),
-    );
+  sendAfterCancels(
+    s,
+    () => tabState(tabId)?.detailId === rid,
+    () => ipc.documentGet(s.workspaceId, s.object, id, "relaxedJson"),
+  ).then(
+    (text) => settleDetail(tabId, rid, { id, s: "ready", text: String(text) }),
+    (e) => settleDetail(tabId, rid, { id, s: "failed", message: toAppError(e).message }),
+  );
 }
 
 function settleDetail(tabId: string, rid: number, detail: DocumentDetail) {
@@ -220,6 +251,7 @@ function find(tabId: string, query: DocumentQuery, pageSize: number) {
     fieldsId: 0,
     ...(c.detailId !== 0 ? NO_DETAIL_READ : {}),
     error: null,
+    failed: null,
     fieldErrors: {},
   }));
   // Another projection decides other columns: the ones seen so far do not carry over.
@@ -244,11 +276,39 @@ async function cancel(tabId: string) {
       : {}),
   }));
   try {
-    await ipc.documentsCancel(s.workspaceId, s.object);
+    await cancelReads(s.workspaceId, s.object);
   } catch (e) {
     const err = toAppError(e);
     store().update(tabId, () => ({ error: { kind: err.kind, message: strings.documents.cancelFailed(err.message) } }));
   }
+}
+
+/**
+ * Retry of the error shown: the request that failed, again, exactly (same query, offset,
+ * pages before it, columns, count or not), whatever the bar holds now (#555). Without one
+ * (the error was a failed Cancel), the page shown is read again.
+ */
+function retry(tabId: string, pageSize: number) {
+  const s = tabState(tabId);
+  if (!s) return;
+  const req: PageRequest = s.failed ?? {
+    query: s.applied,
+    offset: s.offset,
+    back: s.back,
+    known: s.columns,
+    recount: true,
+  };
+  if (readsInFlight(s)) cancelQuietly(s);
+  store().update(tabId, (c) => ({
+    countId: 0,
+    countState: c.countId !== 0 ? "idle" : c.countState,
+    fieldsId: 0,
+    ...(c.detailId !== 0 ? NO_DETAIL_READ : {}),
+    error: null,
+    failed: null,
+    fieldErrors: {},
+  }));
+  startPage(tabId, req, pageSize);
 }
 
 /**
@@ -333,13 +393,20 @@ export function shownHeaderSort(header: HeaderSort | null, appliedSort: string):
 export function useDocumentPage(workspaceId: string, tabId: string, object: ObjectRef) {
   const pageSize = Math.min(DOCUMENTS_PAGE_MAX, Math.max(1, useSettings((s) => s.settings.pageSize)));
   const stored = useDocumentTabs((s) => s.tabs[tabId]);
+  // A state of another collection (the tab's object changed under the same id) is never shown,
+  // not even for the render before `ensure` starts the tab over (#555).
+  const current = stored && sameObject(stored.object, object) ? stored : undefined;
   // Before the first effect: what `ensure` is about to create (no store write in render).
   const fallback = useMemo(
-    () => initialTabState(workspaceId, object, store().queries[tabId] ?? EMPTY_QUERY),
+    () => {
+      const before = store().tabs[tabId];
+      const query = before && !sameObject(before.object, object) ? EMPTY_QUERY : store().queries[tabId] ?? EMPTY_QUERY;
+      return initialTabState(workspaceId, object, query);
+    },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [tabId],
+    [tabId, object.schema, object.name],
   );
-  const state = stored ?? fallback;
+  const state = current ?? fallback;
 
   useLayoutEffect(() => {
     store().ensure(tabId, workspaceId, object);
@@ -347,7 +414,7 @@ export function useDocumentPage(workspaceId: string, tabId: string, object: Obje
     return () => interrupt(tabId);
     // The page size is read when a page is asked for; a change of it waits for the next one.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tabId, workspaceId]);
+  }, [tabId, workspaceId, object.schema, object.name]);
 
   // A preview tab is pinned by the first change the user makes in it (Plan 4, ruling R1), as
   // a table tab by its first sort, filter or page: a single click in the sidebar must not
@@ -396,6 +463,7 @@ export function useDocumentPage(workspaceId: string, tabId: string, object: Obje
       fieldsId: 0,
       ...(c.detailId !== 0 ? NO_DETAIL_READ : {}),
       error: null,
+      failed: null,
       fieldErrors: {},
     }));
     startPage(tabId, { query: s.applied, offset: s.offset, back: s.back, known: s.columns, recount: true }, pageSize);
@@ -438,6 +506,7 @@ export function useDocumentPage(workspaceId: string, tabId: string, object: Obje
     next,
     prev,
     reload,
+    retry: useCallback(() => retry(tabId, pageSize), [tabId, pageSize]),
     cancel: useCallback(() => void cancel(tabId), [tabId]),
     loadFields: useCallback(() => loadFields(tabId), [tabId]),
     wantDocument: useCallback((id: string, retry?: boolean) => wantDocument(tabId, id, retry), [tabId]),
