@@ -157,7 +157,7 @@ test("sits above Settings and the other modal dialogs, and after the tab questio
   ask(req());
   render(
     <div>
-      <div className="fixed inset-0 z-50" data-testid="settings" />
+      <div className="fixed inset-0 z-modal" data-testid="settings" />
       <CloseConfirm />
     </div>,
   );
@@ -166,9 +166,10 @@ test("sits above Settings and the other modal dialogs, and after the tab questio
   const overlay = (el: HTMLElement) => el.parentElement as HTMLElement;
   const window_ = dialogs.find((d) => d.getAttribute("aria-labelledby") && d.querySelector("h2")?.textContent === w.closeTitle) as HTMLElement;
   const tab = dialogs.find((d) => d !== window_) as HTMLElement;
-  // The level of Settings (z-50), not the confirmation level, and later in the document.
-  expect(overlay(window_)).toHaveClass("z-50");
-  expect(overlay(tab)).toHaveClass("z-30");
+  // Both questions are on the confirmation layer, above the modal layer of Settings (the
+  // scale's order is checked in zIndex.test.ts), the window one later in the document.
+  expect(overlay(window_)).toHaveClass("z-confirm");
+  expect(overlay(tab)).toHaveClass("z-confirm");
   expect(overlay(tab).compareDocumentPosition(overlay(window_)) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });
 

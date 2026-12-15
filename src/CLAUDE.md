@@ -66,6 +66,17 @@ The UI follows the redesign spec `docs/superpowers/specs/2026-10-19-tablemax-ui-
   `src/lib/softDisabled.ts` (aria-disabled), not native `disabled`, so WebKitGTK still shows
   its tooltip (#110); style it with `aria-disabled:` variants.
 
+## Stacking (z-index)
+
+- One scale, in `src/index.css`: `z-popover` (40) < `z-modal` (50) < `z-modal-popover` (60, context
+  menus: above the dialog they open from) < `z-confirm` (70, a question over a dialog or a
+  menu) < `z-tooltip` (90) < `z-window-edge` (100). A layer opened from another is ABOVE it by
+  layer, never by a bigger number. The shared primitives (ConfirmDialog, ContextMenu,
+  GridContextMenu, MenuButton, TooltipLayer, ResizeHandles) carry their layer: their users add none.
+- A new dialog uses `z-modal`, a nested question `z-confirm`. A raw `z-50` / `z-[n]` / inline
+  `zIndex` is refused by `src/styles/zIndex.test.ts`, except the local cases of its allow-list
+  (a sticky header, a drag handle inside a pane) and the Glide portal in `index.html`.
+
 ## Keyboard shortcuts
 
 - Every shortcut is an action of the registry `src/lib/keymapRegistry.ts`: id, scope
