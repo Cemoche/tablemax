@@ -386,7 +386,7 @@ test("kept_sequence_type_is_said", async () => {
 
 test("a dropped constraint is said", async () => {
   vi.mocked(ipc.structurePreview).mockResolvedValue(
-    plan(SQL, [{ kind: "constraintDropped", index: "orders_status_key", constraint: "orders_status_key", exclusion: false }]),
+    plan(SQL, [{ kind: "constraintDropped", index: "orders_status_key", constraint: "orders_status_key", exclusion: false, partitions: 0 }]),
   );
   twoChanges();
   render(<Panel />);
@@ -394,6 +394,22 @@ test("a dropped constraint is said", async () => {
   expect(notes).toHaveLength(1);
   expect(notes[0]).toHaveTextContent(c.notes.constraintDropped("orders_status_key", "orders_status_key", false));
   expect(notes[0]).toHaveTextContent("UNIQUE constraint orders_status_key");
+  expect(notes[0]).not.toHaveTextContent("partition");
+});
+
+test("a dropped constraint of a partitioned table says its copies go too", async () => {
+  vi.mocked(ipc.structurePreview).mockResolvedValue(
+    plan(SQL, [
+      { kind: "constraintDropped", index: "orders_status_key", constraint: "orders_status_key", exclusion: false, partitions: 1200 },
+    ]),
+  );
+  twoChanges();
+  render(<Panel />);
+  const notes = within(await screen.findByRole("list", { name: c.notesLabel })).getAllByRole("listitem");
+  expect(notes).toHaveLength(1);
+  expect(notes[0]).toHaveTextContent("dropped from all 1,200 partitions of the table too (sub-partitions included)");
+  expect(c.notes.constraintDropped("i", "c", true, 1)).toContain("the 1 partition of the table too");
+  expect(c.notes.constraintDropped("i", "c", true, 1)).not.toContain("1 partitions");
 });
 
 test("copy_sql", async () => {
