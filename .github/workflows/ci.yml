@@ -142,13 +142,41 @@ jobs:
         run: bash scripts/test-dbs.sh up
       - name: cargo test (same as pnpm test:rust)
         run: |
+          set -o pipefail
           eval "$(scripts/test-dbs.sh env)"
-          cargo test --manifest-path src-tauri/Cargo.toml
+          cargo test --manifest-path src-tauri/Cargo.toml 2>&1 | tee cargo-test.log
+      # TEMPORARY (#356 CI diagnosis): the test output survives a lost job log.
+      - name: Upload the cargo test output (temporary)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cargo-test-log
+          path: cargo-test.log
+          if-no-files-found: ignore
+          retention-days: 3
+      # A full disk or memory stops the job without a word: say what was left.
+      - name: Runner disk, memory and containers
+        if: always()
+        timeout-minutes: 2
+        run: |
+          df -h / /tmp
+          free -m
+          docker stats --no-stream --format 'table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}'
+      # TEMPORARY (#356 CI diagnosis): the container log sizes, and how long reading them takes.
+      - name: Container log sizes (temporary)
+        if: always()
+        timeout-minutes: 3
+        run: |
+          sudo sh -c 'du -sh /var/lib/docker/containers/*/*-json.log' || true
+          time (timeout 120 docker compose -p "$TABLEMAX_TEST_PROJECT" -f docker-compose.test.yml logs --tail 200 | wc -lc)
+      # Bounded: a docker daemon that does not answer must not hold the job until its timeout.
       - name: Container logs on failure
         if: failure()
+        timeout-minutes: 3
         run: docker compose -p "$TABLEMAX_TEST_PROJECT" -f docker-compose.test.yml logs --tail 200
       - name: Stop the test databases
         if: always()
+        timeout-minutes: 3
         run: bash scripts/test-dbs.sh down
 
   hygiene:
