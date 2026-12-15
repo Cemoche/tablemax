@@ -345,24 +345,22 @@ async fn pg_execute_rejects_multiple_statements() {
     }
 }
 
-/// Server messages follow `lc_messages`: what the driver decides from an error must not
-/// depend on their language (#441). The test stack's image (`postgres:16-alpine`) accepts
-/// the setting but ships no other message catalogue, so its messages stay English here:
-/// the classifier's unit tests (`driver::postgres`) cover the codes on their own.
+/// The refusal of several statements is recognised from the SQLSTATE and the server
+/// routine, not from the message text, and a missing table or a syntax error carry their
+/// SQLSTATE (#441). The test stack's image (`postgres:16-alpine`) ships no translated
+/// message catalogue, so every message here is English: this does NOT prove the language
+/// independence (issue #715 tracks a stack with one); the classifier's unit tests
+/// (`driver::postgres`) cover the codes on their own.
 #[tokio::test]
-async fn pg_errors_are_classified_in_any_server_language() {
+async fn pg_multiple_statements_refusal_is_recognised_by_code_and_routine() {
     for url in pg_urls() {
         let (s, g) = open(&url).await;
         let n = &g.name;
-        s.execute("SET lc_messages = 'fr_FR.UTF-8'").await.unwrap();
         let missing = s
             .execute(&format!("select * from \"{n}\".nope"))
             .await
             .err()
             .unwrap();
-        if !missing.message.contains("n'existe pas") {
-            eprintln!("no French message catalogue: {}", missing.message);
-        }
         assert_eq!(missing.kind, ErrorKind::Query);
         assert_eq!(missing.sqlstate.as_deref(), Some("42P01"));
 
@@ -371,7 +369,7 @@ async fn pg_errors_are_classified_in_any_server_language() {
             (e.kind, e.message.as_str()),
             (ErrorKind::Invalid, "execute accepts exactly one statement")
         );
-        // A plain syntax error stays the server's own (French) error.
+        // A plain syntax error stays the server's own error.
         let e = s.execute("selec 1").await.err().unwrap();
         assert_eq!((e.kind, e.sqlstate.as_deref()), (ErrorKind::Query, Some("42601")));
         let _ = s.close().await;
@@ -411,10 +409,12 @@ async fn pg_permission_denied_is_a_query_error_with_its_sqlstate() {
     }
 }
 
-/// The structure of a table dropped since the sidebar listed it: `NotFound`, the kind of a
-/// missing object in every catalog read.
+/// The lookups of a table dropped since the sidebar listed it are `NotFound`. These go
+/// through the existence lookups, which already returned `NotFound`: the `NotFound` rule of
+/// `map_catalog_err` itself is covered by a unit test (`driver::postgres`), a drop between
+/// a lookup and the catalog read being a race a test cannot pin.
 #[tokio::test]
-async fn pg_structure_of_a_dropped_table_is_not_found() {
+async fn pg_lookups_of_a_dropped_table_are_not_found() {
     for url in pg_urls() {
         let (s, g) = open(&url).await;
         let n = &g.name;

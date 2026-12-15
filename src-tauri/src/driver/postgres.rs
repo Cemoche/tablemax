@@ -291,8 +291,16 @@ enum Phase {
 /// - 57014 query canceled (a cancel request or `statement_timeout`): `Cancelled`;
 /// - 3D000 unknown database: `NotFound`;
 /// - 57P01 admin shutdown, 57P02 crash shutdown, 57P05 idle session timeout, 25P03 idle in
-///   transaction timeout (each ends the session, like MySQL's 1053 / 4031): `ConnectionLost`;
-/// - class 08 connection exception: `Connection` while connecting, `ConnectionLost` after;
+///   transaction timeout, class 08 connection exception: while connecting, class 08 is
+///   `Connection` and the others `ConnectionLost`; on an open session they are
+///   `ConnectionLost` only when the error ends the session, that is its severity is FATAL
+///   or PANIC (like MySQL's 1053 / 4031). The server also sends these codes as a plain
+///   ERROR on a healthy session (`postgres_fdw` / `dblink` failing to reach a remote
+///   server, a bind error 08P01): that stays `Query`, with the server's text. `severity`
+///   is the non-localised `V` field (`DbError::parsed_severity`, PostgreSQL 9.6+); the `S`
+///   field is translated by the server, so it is not read. With no `V` field (older
+///   servers) the severity is unknown: 57P01 / 57P02, which were `ConnectionLost` before
+///   #441, keep that, and the other codes are `Query`;
 /// - 53300 too many connections, 57P03 cannot connect now (only met while connecting):
 ///   `Connection`;
 /// - everything else, `Query`: 42501 insufficient privilege (as MySQL's 1142: `Auth` would
@@ -301,7 +309,8 @@ enum Phase {
 ///   reads make them `NotFound`, [`map_catalog_err`]), 42601 syntax error, 40001 / 40P01
 ///   serialization failure and deadlock, 55P03 lock not available, 25006 read-only
 ///   transaction. The backend reads those from `AppError::sqlstate`.
-fn kind_of(code: &SqlState, phase: Phase) -> ErrorKind {
+fn kind_of(code: &SqlState, severity: Option<Severity>, phase: Phase) -> ErrorKind {
+    let ends_session = matches!(severity, Some(Severity::Fatal | Severity::Panic));
     let one_of = |codes: &[SqlState]| codes.contains(code);
     if one_of(&[
         SqlState::INVALID_PASSWORD,
@@ -312,17 +321,27 @@ fn kind_of(code: &SqlState, phase: Phase) -> ErrorKind {
         ErrorKind::Cancelled
     } else if *code == SqlState::INVALID_CATALOG_NAME {
         ErrorKind::NotFound
+    } else if one_of(&[SqlState::ADMIN_SHUTDOWN, SqlState::CRASH_SHUTDOWN]) {
+        // `ConnectionLost` before #441 whatever the severity: kept when it is unknown.
+        if ends_session || severity.is_none() || phase == Phase::Connect {
+            ErrorKind::ConnectionLost
+        } else {
+            ErrorKind::Query
+        }
     } else if one_of(&[
-        SqlState::ADMIN_SHUTDOWN,
-        SqlState::CRASH_SHUTDOWN,
         SqlState::IDLE_SESSION_TIMEOUT,
         SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
     ]) {
-        ErrorKind::ConnectionLost
+        if ends_session || phase == Phase::Connect {
+            ErrorKind::ConnectionLost
+        } else {
+            ErrorKind::Query
+        }
     } else if code.code().starts_with("08") {
         match phase {
             Phase::Connect => ErrorKind::Connection,
-            Phase::Live => ErrorKind::ConnectionLost,
+            Phase::Live if ends_session => ErrorKind::ConnectionLost,
+            Phase::Live => ErrorKind::Query,
         }
     } else if one_of(&[SqlState::TOO_MANY_CONNECTIONS, SqlState::CANNOT_CONNECT_NOW]) {
         ErrorKind::Connection
@@ -336,7 +355,7 @@ fn kind_of(code: &SqlState, phase: Phase) -> ErrorKind {
 fn map_db_error(e: &tokio_postgres::Error, phase: Phase) -> Option<AppError> {
     let db = e.as_db_error()?;
     let code = db.code();
-    Some(AppError::new(kind_of(code, phase), db.message()).with_sqlstate(code.code()))
+    Some(AppError::new(kind_of(code, db.parsed_severity(), phase), db.message()).with_sqlstate(code.code()))
 }
 
 /// The server routine that refuses several statements in one `Parse` message.
@@ -410,9 +429,13 @@ fn names_a_missing_object(code: Option<&SqlState>) -> bool {
 /// meanwhile is `NotFound`, the kind of every other missing object there, with the
 /// server's message. A user's statement keeps `Query` for the same codes ([`kind_of`]).
 fn map_catalog_err(e: tokio_postgres::Error) -> AppError {
-    let missing = names_a_missing_object(e.code());
-    let err = map_err(e);
-    if missing {
+    let code = e.code().cloned();
+    catalog_kind(map_err(e), code.as_ref())
+}
+
+/// The `NotFound` rule of [`map_catalog_err`], on an already mapped error.
+fn catalog_kind(err: AppError, code: Option<&SqlState>) -> AppError {
+    if names_a_missing_object(code) {
         AppError { kind: ErrorKind::NotFound, ..err }
     } else {
         err
@@ -3715,21 +3738,21 @@ mod tests {
     fn server_errors_are_classified_by_sqlstate() {
         use ErrorKind::*;
         let cases: &[(&str, ErrorKind, ErrorKind)] = &[
-            // (SQLSTATE, while connecting, on an open session)
+            // (SQLSTATE, while connecting, on an open session) for a plain ERROR
             ("28P01", Auth, Auth),
             ("28000", Auth, Auth),
             ("57014", Cancelled, Cancelled),
             ("3D000", NotFound, NotFound),
-            ("57P01", ConnectionLost, ConnectionLost),
-            ("57P02", ConnectionLost, ConnectionLost),
-            ("57P05", ConnectionLost, ConnectionLost),
-            ("25P03", ConnectionLost, ConnectionLost),
-            ("08000", Connection, ConnectionLost),
-            ("08003", Connection, ConnectionLost),
-            ("08006", Connection, ConnectionLost),
-            ("08001", Connection, ConnectionLost),
-            ("08004", Connection, ConnectionLost),
-            ("08P01", Connection, ConnectionLost),
+            ("57P01", ConnectionLost, Query),
+            ("57P02", ConnectionLost, Query),
+            ("57P05", ConnectionLost, Query),
+            ("25P03", ConnectionLost, Query),
+            ("08000", Connection, Query),
+            ("08003", Connection, Query),
+            ("08006", Connection, Query),
+            ("08001", Connection, Query),
+            ("08004", Connection, Query),
+            ("08P01", Connection, Query),
             ("53300", Connection, Connection),
             ("57P03", Connection, Connection),
             // Query, as on MySQL / MariaDB; the backend reads the SQLSTATE where it matters.
@@ -3752,14 +3775,96 @@ mod tests {
         ];
         for (state, connect, live) in cases {
             let code = SqlState::from_code(state);
-            assert_eq!(kind_of(&code, Phase::Connect), *connect, "{state} connecting");
-            assert_eq!(kind_of(&code, Phase::Live), *live, "{state} live");
+            assert_eq!(
+                kind_of(&code, Some(Severity::Error), Phase::Connect),
+                *connect,
+                "{state} connecting"
+            );
+            assert_eq!(
+                kind_of(&code, Some(Severity::Error), Phase::Live),
+                *live,
+                "{state} live, ERROR"
+            );
         }
+    }
+
+    /// The codes that can end a session end it only when the server says FATAL / PANIC
+    /// (the non-localised severity): the same codes come as a plain ERROR from a foreign
+    /// server (`postgres_fdw`, `dblink`) while the session is healthy.
+    #[test]
+    fn session_ending_codes_need_a_fatal_severity() {
+        use ErrorKind::*;
+        let codes = [
+            "57P01", "57P02", "57P05", "25P03", "08000", "08003", "08006", "08001", "08004",
+            "08P01",
+        ];
+        for state in codes {
+            let code = SqlState::from_code(state);
+            for fatal in [Severity::Fatal, Severity::Panic] {
+                assert_eq!(
+                    kind_of(&code, Some(fatal), Phase::Live),
+                    ConnectionLost,
+                    "{state} {fatal:?}"
+                );
+            }
+            for plain in [Severity::Error, Severity::Warning] {
+                assert_eq!(kind_of(&code, Some(plain), Phase::Live), Query, "{state} {plain:?}");
+            }
+            // Connecting: unchanged by the severity.
+            let connecting = kind_of(&code, None, Phase::Connect);
+            for sev in [Some(Severity::Fatal), Some(Severity::Error)] {
+                assert_eq!(kind_of(&code, sev, Phase::Connect), connecting, "{state} connecting");
+            }
+        }
+    }
+
+    /// No non-localised severity (a server older than 9.6): the codes that ended the
+    /// session before #441 still do, the ones added by #441 are plain `Query`.
+    #[test]
+    fn unknown_severity_keeps_the_previous_mapping() {
+        use ErrorKind::*;
+        for (state, live) in [
+            ("57P01", ConnectionLost),
+            ("57P02", ConnectionLost),
+            ("57P05", Query),
+            ("25P03", Query),
+            ("08006", Query),
+            ("08P01", Query),
+        ] {
+            let code = SqlState::from_code(state);
+            assert_eq!(kind_of(&code, None, Phase::Live), live, "{state} without severity");
+        }
+    }
+
+    /// A catalog read names a vanished object `NotFound`, keeps the server's text, and
+    /// leaves other errors as they were mapped.
+    #[test]
+    fn catalog_reads_make_missing_objects_not_found() {
+        for state in ["42P01", "3F000", "42704"] {
+            let code = SqlState::from_code(state);
+            let err = catalog_kind(AppError::new(ErrorKind::Query, "gone"), Some(&code));
+            assert_eq!(err.kind, ErrorKind::NotFound, "{state}");
+            assert_eq!(err.message, "gone");
+        }
+        for state in ["42703", "42501", "57014"] {
+            let code = SqlState::from_code(state);
+            let err = catalog_kind(AppError::new(ErrorKind::Query, "x"), Some(&code));
+            assert_eq!(err.kind, ErrorKind::Query, "{state}");
+        }
+        assert_eq!(
+            catalog_kind(AppError::new(ErrorKind::ConnectionLost, "x"), None).kind,
+            ErrorKind::ConnectionLost
+        );
+    }
+
+    #[test]
+    fn login_refusals_are_auth_in_any_phase() {
+        use ErrorKind::*;
         // A login refusal stays `Auth` (it drives the password prompt) in both phases, and
         // a privilege refusal never becomes one.
         for phase in [Phase::Connect, Phase::Live] {
-            assert_eq!(kind_of(&SqlState::INVALID_PASSWORD, phase), Auth);
-            assert_ne!(kind_of(&SqlState::INSUFFICIENT_PRIVILEGE, phase), Auth);
+            assert_eq!(kind_of(&SqlState::INVALID_PASSWORD, None, phase), Auth);
+            assert_ne!(kind_of(&SqlState::INSUFFICIENT_PRIVILEGE, None, phase), Auth);
         }
     }
 
