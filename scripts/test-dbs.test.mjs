@@ -128,7 +128,7 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh env", () => {
   });
 
   // Redis: the owner and the read-only user on the plain port, the TLS port's URL.
-  const redisEnv = (ports) => {
+  const redisEnv = (/** @type {Record<string, number | string>} */ ports) => {
     const { TABLEMAX_TEST_REDIS_PORT: _plain, TABLEMAX_TEST_REDIS_TLS_PORT: _tls, ...rest } =
       process.env;
     return execFileSync(which("bash"), [join(main, "scripts/test-dbs.sh"), "env"], {
@@ -151,7 +151,7 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh env", () => {
     expect(out).toContain("@127.0.0.1:64791/0'\n");
     expect(out).toContain("rediss://default:tablemax@127.0.0.1:64792/0'\n");
     expect(out).not.toMatch(/:6379[12]\//);
-    expect(/TABLEMAX_EXPERIMENTAL=(.*)/.exec(out)[1].split(",")).toContain("redis");
+    expect(capture(/TABLEMAX_EXPERIMENTAL=(.*)/, out).split(",")).toContain("redis");
   });
 
   it("switches the experimental ClickHouse flag on, beside MongoDB", () => {
