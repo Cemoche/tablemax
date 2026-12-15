@@ -146,6 +146,35 @@ test("the window is still closed when the save fails", async () => {
   stop();
 });
 
+test("the close listener is registered as autosave starts, before anything asynchronous", () => {
+  // A page that registered it later (after a render, a hydration, a timer) would leave a
+  // window whose close request nobody hears: closed by close_gate's 2 s fallback (#607).
+  const stop = startSessionAutosave();
+  expect(onFlushRequested).toHaveBeenCalledTimes(1);
+  stop();
+});
+
+test("the close is answered without any timer, animation frame or idle callback", async () => {
+  // A hidden, minimised or throttled page runs no animation frame or idle callback and
+  // delays its timers: the answer must come through promises alone (#607).
+  const raf = vi.fn();
+  vi.stubGlobal("requestAnimationFrame", raf);
+  vi.stubGlobal("requestIdleCallback", raf);
+  try {
+    const stop = startSessionAutosave();
+    await restoreSession();
+    useWorkspaces.setState({ workspaces: [workspace()], activeWorkspaceId: "w1" });
+    requestFlush({ quitting: false });
+    // Microtasks only: no fake timer is advanced.
+    for (let i = 0; i < 50; i += 1) await Promise.resolve();
+    expect(calls).toEqual(["save", "close"]);
+    expect(raf).not.toHaveBeenCalled();
+    stop();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 test("nothing to save: the window is closed without a write", async () => {
   const stop = startSessionAutosave();
   await restoreSession();
