@@ -18,6 +18,7 @@ import {
   textFieldKeyFor,
   useEffectiveShortcut,
   withCombination,
+  withoutCombination,
 } from "../../lib/keymap";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
@@ -250,6 +251,8 @@ function KeyboardRow({
   const [error, setError] = useState<string | null>(null);
   const keymapRef = useRef(keymap);
   keymapRef.current = keymap;
+  /** The change buttons, to give the focus back after a combination is removed (#432). */
+  const changeButtons = useRef<(HTMLButtonElement | null)[]>([]);
   // The recording listener lives across renders: it reads the latest naming.
   const ownerNameRef = useRef(ownerName);
   ownerNameRef.current = ownerName;
@@ -358,6 +361,18 @@ function KeyboardRow({
     void update({ keymap: next });
   };
 
+  // A combination goes on its own (#432); the last one stays: Reset is the way back to the defaults.
+  const remove = (at: number) => {
+    const next = withoutCombination(keymap, id, at);
+    if (next === keymap) return;
+    setError(null);
+    setRecording(null);
+    void update({ keymap: next });
+    // The row keeps one button per combination: focus the one now in the removed one's place.
+    const focusAt = Math.min(at, combos.length - 2);
+    requestAnimationFrame(() => changeButtons.current[focusAt]?.focus());
+  };
+
   return (
     <li className="flex flex-col gap-1 py-1">
       <div className="flex items-center justify-between gap-4">
@@ -365,9 +380,12 @@ function KeyboardRow({
         <span className="flex items-center gap-2">
           <span className="flex flex-wrap justify-end gap-1">
             {combos.map((spec, i) => (
+              // One group per position: the main combination, then each alternate.
+              <span key={i} className="flex items-center gap-0.5">
               <button
-                // One button per position: the main combination, then each alternate.
-                key={i}
+                ref={(el) => {
+                  changeButtons.current[i] = el;
+                }}
                 type="button"
                 aria-label={S.changeShortcutFor(label, formatShortcut(spec))}
                 // The combination the collision note is about (#41), and the text-field notes (#377).
@@ -403,6 +421,18 @@ function KeyboardRow({
                   </kbd>
                 )}
               </button>
+              {combos.length > 1 && (
+                <button
+                  type="button"
+                  aria-label={S.removeShortcutFor(label, formatShortcut(spec))}
+                  {...tip(S.removeShortcutHint)}
+                  className={smallButton}
+                  onClick={() => remove(i)}
+                >
+                  <span aria-hidden="true">×</span>
+                </button>
+              )}
+              </span>
             ))}
           </span>
           {overridden && (

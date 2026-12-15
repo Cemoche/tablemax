@@ -29,6 +29,7 @@ import {
   shadowingAction,
   isValidShortcut,
   withCombination,
+  withoutCombination,
   useAction,
   useEffectiveShortcut,
 } from "./keymap";
@@ -1247,4 +1248,29 @@ test("defaults_left_to_fields (#377): which default combinations a text field ke
     "A default combination is a key text fields edit with: it will not act while a field has the focus. Decide: pick another default, or read it where no field has the focus (the component's own keydown, skipInEditable) and add it to DEFAULTS_LEFT_TO_FIELDS with the reason.",
   ).toEqual([]);
   expect([...kept].sort()).toEqual(Object.keys(DEFAULTS_LEFT_TO_FIELDS).sort());
+});
+
+test("remove_one_combination: withoutCombination drops one of several and keeps the rest (#432)", () => {
+  // An alternate goes, the main one stays; the entry lists what is left.
+  expect(withoutCombination({}, "tab.next", 1, false)).toEqual({ "tab.next": "Ctrl+Tab Mod+PageDown" });
+  // The main one goes: the next one becomes the main combination.
+  expect(effectiveShortcuts("tab.next", withoutCombination({}, "tab.next", 0, false), false)).toEqual(["Mod+]", "Mod+PageDown"]);
+  // Removing again, from a saved entry; other actions untouched.
+  expect(withoutCombination({ "tab.next": "Ctrl+Tab Mod+PageDown", "query.new": "Mod+N" }, "tab.next", 1, false)).toEqual({
+    "tab.next": "Ctrl+Tab",
+    "query.new": "Mod+N",
+  });
+  // The merge with the defaults does not bring the removed one back: the entry wins over them.
+  const next = withoutCombination({}, "tab.next", 2, false);
+  expect(effectiveShortcuts("tab.next", next, false)).toEqual(["Ctrl+Tab", "Mod+]"]);
+  // It survives the validation a save and a reload go through (the stored string stays a valid entry).
+  expect(keymapEntrySpecs(next["tab.next"])).toEqual(["Ctrl+Tab", "Mod+]"]);
+  // An entry saved before #432 (one combination for all) loads as it did.
+  expect(effectiveShortcuts("tab.next", { "tab.next": "Alt+N" }, false)).toEqual(["Alt+N"]);
+  // The last combination stays (no "no shortcut" stored form yet), and a bad index changes nothing.
+  expect(withoutCombination({ "tab.next": "Alt+N" }, "tab.next", 0, false)).toEqual({ "tab.next": "Alt+N" });
+  expect(withoutCombination({}, "query.new", 0, false)).toEqual({});
+  expect(withoutCombination({}, "tab.next", 7, false)).toEqual({});
+  // Re-adding is a rebind of the remaining list: Reset (deleting the entry) restores all defaults.
+  expect(effectiveShortcuts("tab.next", {}, false)).toHaveLength(3);
 });

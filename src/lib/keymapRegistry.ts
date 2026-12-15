@@ -434,6 +434,24 @@ export function withCombination(
 }
 
 /**
+ * The keymap with combination `index` of `id` removed and the others kept (#432): the entry
+ * lists what is left, and an entry always wins over the defaults, so the removed default
+ * does not come back. The last combination of an action is never removed (an empty entry is
+ * not a valid one; Reset is the way back), nor is an index outside the list: the keymap is
+ * returned as it was.
+ */
+export function withoutCombination(
+  keymap: Record<string, string>,
+  id: KeymapActionId,
+  index: number,
+  mac: boolean = isMac(),
+): Record<string, string> {
+  const specs = effectiveShortcuts(id, keymap, mac);
+  if (specs.length < 2 || index < 0 || index >= specs.length) return keymap;
+  return { ...keymap, [id]: specs.filter((_, i) => i !== index).join(" ") };
+}
+
+/**
  * The action that would fire along with `id` if `id` used `spec`: another action whose
  * effective combination is the same physical keys (Mod = Cmd on macOS, Ctrl elsewhere) in
  * an overlapping scope (or a scope one of them also acts in, `alsoIn`). Null when there is
