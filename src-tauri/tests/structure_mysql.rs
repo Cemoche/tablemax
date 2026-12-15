@@ -1389,7 +1389,10 @@ async fn an_index_a_foreign_key_needs_is_named_and_kept() {
         };
         let p = fx.admin.table_info(&fx.obj("p")).await.unwrap();
         assert_eq!(of(&p, "uc"), owner(None, Some("c"), "fk_c"), "{kind:?}");
-        assert_eq!(of(&p, "uab"), owner(Some(&other), Some("cx"), "fk_x"), "{kind:?}");
+        // A key of another database: MySQL reads it from its data dictionary; MariaDB
+        // would open every table of the server for it, so it is left to the server there.
+        let uab = if fx.mariadb() { None } else { owner(Some(&other), Some("cx"), "fk_x") };
+        assert_eq!(of(&p, "uab"), uab, "{kind:?}");
         assert_eq!(of(&p, "us"), owner(None, Some("c3"), "fk_c3"), "{kind:?}");
         assert_eq!(of(&p, "plain"), None, "{kind:?}");
         let c = fx.admin.table_info(&fx.obj("c")).await.unwrap();
@@ -1412,11 +1415,6 @@ async fn an_index_a_foreign_key_needs_is_named_and_kept() {
         let drop = |n: &str| AlterOp::DropIndex { name: n.into() };
         for (table, index, why) in [
             ("p", "uc", "is needed by the foreign key \"fk_c\" of table \"c\"".to_string()),
-            (
-                "p",
-                "uab",
-                format!("is needed by the foreign key \"fk_x\" of table \"{other}\".\"cx\""),
-            ),
             ("c", "fk_c", "is needed by the foreign key \"fk_c\" of this table".to_string()),
             ("tree", "ucode", "is needed by the foreign key \"fk_tree\" of this table".to_string()),
         ] {
@@ -1424,6 +1422,26 @@ async fn an_index_a_foreign_key_needs_is_named_and_kept() {
             let e = ddl::plan(&ctx, &[drop(index)]).unwrap_err();
             assert_eq!(e.kind, ErrorKind::Invalid, "{kind:?}");
             assert_eq!(e.message, format!("change 0: index \"{index}\" {why}"), "{kind:?}");
+        }
+
+        // The other database's key: refused here on MySQL, by the server on MariaDB (1553,
+        // reported as the server says it, nothing applied).
+        if fx.mariadb() {
+            let out = fx.commit("p", &[drop("uab")]).await;
+            assert!(!out.applied && out.committed == 0, "{kind:?}: {out:?}");
+            let e = out.error.expect("the server's refusal");
+            assert_eq!(e.kind, ErrorKind::Query, "{kind:?}: {e:?}");
+            assert!(e.message.contains("uab"), "{kind:?}: {e:?}");
+            assert!(fx.show("p").await.contains("UNIQUE KEY `uab`"));
+        } else {
+            let e = ddl::plan(&fx.context("p").await, &[drop("uab")]).unwrap_err();
+            assert_eq!(
+                e.message,
+                format!(
+                    "change 0: index \"uab\" is needed by the foreign key \"fk_x\" of table \
+                     \"{other}\".\"cx\""
+                )
+            );
         }
 
         // Both replaceable indexes in one commit: the server refuses, said as it says it.
@@ -1450,5 +1468,51 @@ async fn an_index_a_foreign_key_needs_is_named_and_kept() {
         } else {
             fx.applied("p2", &[drop("uc2")]).await;
         }
+    }
+}
+
+/// What a second `table_info` of a table sends on MySQL: the object's kind, its columns,
+/// its indexes, what needs them (issue #668), its foreign keys.
+const TABLE_OPEN_STATEMENTS: i64 = 5;
+
+/// Issue #668: a table open (`table_info`, the grid's read) sends a fixed number of
+/// statements, the foreign key read included, whatever the number of keys and indexes: one
+/// more than before #668, never one per index or per key. Counted with the session's
+/// `Questions` on a second open (the first one also fills the session's caches).
+#[tokio::test]
+async fn a_table_open_sends_a_fixed_number_of_statements() {
+    for (url, kind) in targets() {
+        let fx = fixture(&url, kind).await;
+        fx.run("CREATE TABLE p (id int PRIMARY KEY, code int, UNIQUE KEY uc (code), KEY k1 (id, code))")
+            .await;
+        fx.run("CREATE TABLE c (id int PRIMARY KEY, a int, b int, \
+                CONSTRAINT f1 FOREIGN KEY (a) REFERENCES p (code), \
+                CONSTRAINT f2 FOREIGN KEY (b) REFERENCES p (code))")
+            .await;
+        let questions = async || {
+            let rs = fx
+                .admin
+                .query_full(&Statement {
+                    sql: "SHOW SESSION STATUS LIKE 'Questions'".into(),
+                    params: vec![],
+                })
+                .await
+                .unwrap();
+            text(&rs.rows[0][1]).parse::<i64>().unwrap()
+        };
+        // What reading the counter itself adds, measured the same way.
+        let a = questions().await;
+        let overhead = questions().await - a;
+        let mut sent = Vec::new();
+        for table in ["p", "c", "p"] {
+            fx.admin.table_info(&fx.obj(table)).await.unwrap();
+            let before = questions().await;
+            fx.admin.table_info(&fx.obj(table)).await.unwrap();
+            sent.push(questions().await - before - overhead);
+        }
+        // The same count for a referenced table and a referencing one, pinned as the
+        // server counts it (MariaDB also reads its JSON checks in `columns_of`, yet its
+        // `Questions` gives the same number: pinned as measured, not derived).
+        assert_eq!(sent, vec![TABLE_OPEN_STATEMENTS; 3], "{kind:?}");
     }
 }

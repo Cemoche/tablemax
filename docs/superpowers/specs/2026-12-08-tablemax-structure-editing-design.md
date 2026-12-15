@@ -184,8 +184,11 @@ temps) ; `CONCURRENTLY` viendra à l'étape 3.
 - Index dont une clé étrangère a besoin (issue #668) : InnoDB exige, des deux côtés de la clé,
   un index dont les premières colonnes sont celles de la clé, dans l'ordre, sans longueur de
   préfixe, et refuse `DROP INDEX` du dernier qui peut servir (erreur 1553). `table_info` lit en
-  une requête bornée (2 s, au-delà rien n'est marqué) les clés de la table et celles, de toute
-  base, qui la référencent ; l'index qui est le seul à pouvoir servir une clé porte
+  une requête bornée (300 ms, au-delà rien n'est marqué ; toute erreur autre qu'une connexion
+  perdue ou une annulation : rien n'est marqué, la table s'ouvre) les clés de la table et celles
+  qui la référencent : de toute base sur MySQL (dictionnaire de données), de sa propre base
+  seulement sur MariaDB (sinon le serveur ouvre toutes ses tables ; une clé d'une autre base est
+  laissée au refus 1553 du serveur) ; l'index qui est le seul à pouvoir servir une clé porte
   `IndexInfo.owner` (`foreignKey`, la clé et sa table) et la vue Index refuse de le supprimer.
   Deux index qui peuvent servir : aucun n'est marqué, et un commit qui supprime les deux est
   refusé par le serveur, refus montré tel quel.

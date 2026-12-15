@@ -2935,18 +2935,21 @@ const FOREIGN_KEYS_SQL: &str = "SELECT CAST(k.CONSTRAINT_NAME AS CHAR), \
      ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION";
 
 /// The foreign keys that need an index on one table (issue #668), one row per key column:
-/// side (0: a key of the table, on its referencing columns; 1: a key of any table of any
-/// database, this one included, that references it, on the referenced columns), the
-/// constraint, its table's database and name, the column of THIS table, and the position in
-/// the key. InnoDB needs, on both sides, an index whose first columns are the key's, in key
-/// order, without a prefix length; it creates the referencing one if missing and refuses
-/// `DROP INDEX` of the last index that can serve (MySQL 1553 `ER_DROP_INDEX_FK`). Each arm
-/// gets its own constants (MariaDB fills `information_schema` from them); the referenced
-/// arm cannot name a database on MariaDB, which then opens every table of the server: the
-/// read runs under a time limit ([`FK_NEEDS_LIMIT`]) and, past it, nothing is marked (the
-/// server still refuses, and the refusal is reported). Bounded in rows; rows past the bound
-/// only mean fewer marks.
-/// `{strict}`: [`fk_needs_sql`].
+/// side (0: a key of the table, on its referencing columns; 1: a key that references it,
+/// on the referenced columns), the constraint, its table's database and name, the column of
+/// THIS table, and the position in the key. InnoDB needs, on both sides, an index whose
+/// first columns are the key's, in key order, without a prefix length; it creates the
+/// referencing one if missing and refuses `DROP INDEX` of the last index that can serve
+/// (1553 `ER_DROP_INDEX_FK`). Each arm gets its own constants (MariaDB fills
+/// `information_schema` from them). It runs on every table open (`table_info`), so it must
+/// stay cheap (PR #727, 3000 tables in 6 databases): MySQL 8.4 answers both arms from the
+/// data dictionary, keys of any database included (16 ms warm, 29 ms after `FLUSH TABLES`);
+/// MariaDB opens every table of the server for a referenced arm that names no database
+/// (`Scanned all databases`: 165 ms warm, over 2 s cold), so there `{referenced}` keeps the
+/// keys of the table's own database only (`Scanned 1 database`, 27 ms cold), and a key of
+/// another database is left to the server, whose refusal is reported. Under a time limit
+/// ([`FK_NEEDS_LIMIT`]; past it, nothing is marked) and bounded in rows (rows past the bound
+/// only mean fewer marks). `{strict}`: [`fk_needs_sql`].
 const FK_NEEDS_SQL: &str = "SELECT side, cname, tschema, tname, col, {strict} FROM (\
      SELECT 0 AS side, CAST(k.CONSTRAINT_NAME AS CHAR) AS cname, \
        CAST(k.TABLE_SCHEMA AS CHAR) AS tschema, CAST(k.TABLE_NAME AS CHAR) AS tname, \
@@ -2958,7 +2961,7 @@ const FK_NEEDS_SQL: &str = "SELECT side, cname, tschema, tname, col, {strict} FR
        CAST(k.TABLE_NAME AS CHAR), CAST(k.REFERENCED_COLUMN_NAME AS CHAR), \
        CAST(k.ORDINAL_POSITION AS SIGNED) \
      FROM information_schema.KEY_COLUMN_USAGE k \
-     WHERE k.REFERENCED_TABLE_SCHEMA = ? AND k.REFERENCED_TABLE_NAME = ?) u \
+     WHERE {referenced} k.REFERENCED_TABLE_SCHEMA = ? AND k.REFERENCED_TABLE_NAME = ?) u \
      ORDER BY side, tschema, tname, cname, pos LIMIT 10000";
 
 /// [`FK_NEEDS_SQL`] for this server, without its time limit. Its last column says whether a
@@ -2967,17 +2970,43 @@ const FK_NEEDS_SQL: &str = "SELECT side, cname, tschema, tname, col, {strict} FR
 /// index on the key's columns even beside a longer UNIQUE or non-unique index that starts
 /// with them); 0 elsewhere (MariaDB, MySQL before 8.4: any index whose first columns are the
 /// key's can serve).
+/// On MariaDB the referenced arm takes one more parameter first, the table's database
+/// (`k.TABLE_SCHEMA = ?`): see [`FK_NEEDS_SQL`] and [`fk_needs_params`].
 fn fk_needs_sql(mariadb: bool, version: (u32, u32, u32)) -> String {
     let strict = if !mariadb && version >= (8, 4, 0) {
         "CAST(@@SESSION.restrict_fk_on_non_standard_key AS SIGNED)"
     } else {
         "0"
     };
-    FK_NEEDS_SQL.replace("{strict}", strict)
+    let referenced = if mariadb { "k.TABLE_SCHEMA = ? AND" } else { "" };
+    FK_NEEDS_SQL
+        .replace("{strict}", strict)
+        .replace("{referenced}", referenced)
 }
 
-/// The time limit of [`FK_NEEDS_SQL`].
-const FK_NEEDS_LIMIT: Duration = Duration::from_secs(2);
+/// The parameters of [`fk_needs_sql`] for table `db`.`name`.
+fn fk_needs_params<'a>(mariadb: bool, db: &'a str, name: &'a str) -> Vec<&'a str> {
+    if mariadb {
+        vec![db, name, db, db, name]
+    } else {
+        vec![db, name, db, name]
+    }
+}
+
+/// The outcome of an ADVISORY read (issue #668: the server refuses the drop anyway): its
+/// rows; `None` (nothing marked, the table still opens) on any error but a lost connection
+/// or a cancel, which keep failing the table open as every other read of it does. The
+/// project has no log: the refusal of a later drop, from the server, is what the user sees.
+fn advisory<T>(read: AppResult<T>) -> AppResult<Option<T>> {
+    match read {
+        Ok(rows) => Ok(Some(rows)),
+        Err(e) if matches!(e.kind, ErrorKind::ConnectionLost | ErrorKind::Cancelled) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The time limit of [`FK_NEEDS_SQL`]: short enough not to be felt on a table open.
+const FK_NEEDS_LIMIT: Duration = Duration::from_millis(300);
 
 /// Index `i`, whose foreign-key-usable leading columns are `usable`, can serve `need`: its
 /// first columns are the key's, in key order (names compared without case, as MySQL does);
@@ -3284,12 +3313,10 @@ impl MySession {
             self.mariadb,
             FK_NEEDS_LIMIT,
         );
-        let rows: Vec<Row> = match self.exec_rows(&sql, (db, name, db, name)).await {
-            Ok(rows) => rows,
-            Err(e) if e.code.is_some_and(|c| GRAPH_TIMEOUT_CODES.contains(&c)) => {
-                return Ok((Vec::new(), false));
-            }
-            Err(e) => return Err(e),
+        let params = fk_needs_params(self.mariadb, db, name);
+        let Some(rows) = advisory(self.exec_rows::<Row, _>(&sql, params).await)?
+        else {
+            return Ok((Vec::new(), false));
         };
         let strict = rows.first().is_some_and(|r| r.5 != 0);
         let mut needs: Vec<(i64, String, String, String, Vec<String>, bool)> = Vec::new();
@@ -5145,6 +5172,27 @@ mod bulk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #668: the foreign key read is advisory. Its errors (a time limit, a denied
+    /// view, any server error) leave nothing marked and the table opens; a lost connection
+    /// and a cancel still fail the table open.
+    #[test]
+    fn foreign_key_needs_read_is_advisory() {
+        assert_eq!(advisory::<u8>(Ok(1)).unwrap(), Some(1));
+        let mut timeout = AppError::new(ErrorKind::Query, "Query execution was interrupted");
+        timeout.code = Some(3024);
+        for e in [
+            timeout,
+            AppError::new(ErrorKind::Query, "SELECT command denied"),
+            AppError::new(ErrorKind::Invalid, "anything else"),
+        ] {
+            assert_eq!(advisory::<u8>(Err(e)).unwrap(), None);
+        }
+        for kind in [ErrorKind::ConnectionLost, ErrorKind::Cancelled] {
+            let e = advisory::<u8>(Err(AppError::new(kind, "gone"))).unwrap_err();
+            assert_eq!(e.kind, kind);
+        }
+    }
 
     const DEFAULT: Modes = Modes {
         backslash_escapes: true,
