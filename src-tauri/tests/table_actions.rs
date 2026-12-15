@@ -333,7 +333,6 @@ struct My {
     admin: Arc<dyn Session>,
     s: Arc<dyn Session>,
     db: String,
-    kind: DriverKind,
     _drop: DropSchema,
 }
 
@@ -355,7 +354,6 @@ async fn my(url: &str, kind: DriverKind) -> My {
             mysql: true,
         },
         db,
-        kind,
     }
 }
 
