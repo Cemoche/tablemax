@@ -114,6 +114,8 @@ pub fn run() {
         })
         // Closing a window waits for its page to flush its session (`on_window_event`).
         .on_window_event(on_window_event)
+        // A reloaded page leaves nothing open behind it (`on_page_load`).
+        .on_page_load(on_page_load)
         // Behind the window guard (`window_guard`): a window never reaches a workspace, a
         // SQL session or a transfer of another one, whatever the command.
         .guarded_invoke_handler(tauri::generate_handler![
@@ -250,6 +252,44 @@ pub fn on_window_event<R: tauri::Runtime>(window: &tauri::Window<R>, event: &tau
     }
 }
 
+/// What every page load does (`run`'s `on_page_load`). `Started` comes when the webview
+/// commits a new document (WebKitGTK `Committed`, WKWebView `didCommitNavigation`, WebView2
+/// `ContentLoading`): the previous page is gone (F5, the dev server's reload, Reload window,
+/// a crashed webview loaded again) and the new one has not run a script yet. Whatever the
+/// backend still holds for that window was opened by the page that is gone: see
+/// [`page_started`]. `Finished` does nothing: the new page may have opened workspaces by then.
+pub fn on_page_load<R: tauri::Runtime>(
+    webview: &tauri::Webview<R>,
+    payload: &tauri::webview::PageLoadPayload<'_>,
+) {
+    if payload.event() == tauri::webview::PageLoadEvent::Started {
+        page_started(&webview.window());
+    }
+}
+
+/// A new page started in `window`: its workspaces, SQL sessions (a transaction left open
+/// ends uncommitted with its connection), transfers and tunnels are taken out of the manager at once,
+/// before the new page can open anything, then closed in a task, each within its bounds, as
+/// for a destroyed window. Other windows are untouched; a window that holds nothing (its
+/// first page) takes nothing. The page's own `window_ready` comes after and closes what the
+/// gone page's last requests opened after this.
+pub fn page_started<R: tauri::Runtime>(window: &tauri::Window<R>) {
+    let Some(manager) = window.try_state::<SessionManager>() else {
+        return;
+    };
+    let taken = manager.take_owned_by(window.label());
+    if taken.is_empty() {
+        return;
+    }
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn(async move {
+        if let Some(manager) = app.try_state::<SessionManager>() {
+            // Every close is attempted; a failed one has nobody left to be shown to.
+            let _ = manager.close_taken_window(taken).await;
+        }
+    });
+}
+
 /// What every run event does (`run`; also `tests/macos_terminate.rs`). True when it held an
 /// exit request.
 ///
@@ -283,4 +323,91 @@ pub fn on_run_event<R: tauri::Runtime>(app: &tauri::AppHandle<R>, event: &tauri:
         manager.transfers().shutdown();
     }
     held
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::secrets::MemorySecretStore;
+    use crate::store::ConnectionConfig;
+    use crate::windows::MAIN;
+
+    const OTHER: &str = "window-1";
+
+    /// Saves a SQLite connection on a file of its own and opens it for `label`.
+    async fn hold(mgr: &SessionManager, dir: &tempfile::TempDir, label: &str) -> String {
+        let path = dir.path().join(format!("{label}.db"));
+        rusqlite::Connection::open(&path).unwrap();
+        let config: ConnectionConfig = serde_json::from_value(json!({
+            "id": "", "name": label, "color": "#888", "envTag": "local", "kind": "sqlite",
+            "host": "", "port": 0, "user": "", "database": null,
+            "sqlitePath": path.to_string_lossy(), "passwordMode": "none", "group": null,
+        }))
+        .unwrap();
+        let saved = mgr.save_connection(config, None, None).await.unwrap();
+        let ws = mgr.open_workspace_for(label, &saved.id, None, None, None).await.unwrap();
+        mgr.open_sql_session(&ws.workspace_id).await.unwrap();
+        saved.id
+    }
+
+    /// A new page in a window of a real Tauri app (mock runtime): what the window held is out
+    /// of the manager as soon as `page_started` returns (before the new page can run
+    /// anything), the other window keeps its workspace, and the connection opens again for
+    /// the new page. A second start, or the first page of a window that holds nothing, does
+    /// nothing.
+    #[test]
+    fn a_new_page_releases_what_its_window_held() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConnectionStore::open(&dir.path().join("app.db")).unwrap();
+        let known_hosts = KnownHosts {
+            system: None,
+            app: dir.path().join("known_hosts"),
+        };
+        let mgr = SessionManager::new(Arc::new(store), Arc::new(MemorySecretStore::new()), known_hosts);
+        let (ours, theirs) = runtime.block_on(async {
+            (hold(&mgr, &dir, MAIN).await, hold(&mgr, &dir, OTHER).await)
+        });
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        app.manage(mgr);
+        let window = |label: &str| {
+            tauri::WebviewWindowBuilder::new(&app, label, Default::default())
+                .build()
+                .unwrap()
+        };
+        let (main, _other) = (window(MAIN), window(OTHER));
+        let mgr = app.state::<SessionManager>();
+
+        page_started(&main.as_ref().window());
+        assert_eq!(mgr.owner_of_connection(&ours), None);
+        assert!(mgr.ids_of_other_windows(OTHER).is_empty(), "nothing of main is left");
+        assert_eq!(mgr.owner_of_connection(&theirs).as_deref(), Some(OTHER));
+        assert!(!mgr.ids_of_other_windows(MAIN).is_empty(), "the other window keeps its own");
+
+        // Again, and a window that never held anything: nothing to take.
+        page_started(&main.as_ref().window());
+        page_started(&window("window-2").as_ref().window());
+        assert_eq!(mgr.owner_of_connection(&theirs).as_deref(), Some(OTHER));
+
+        // The new page opens the connection again.
+        let again = runtime.block_on(mgr.open_workspace_for(MAIN, &ours, None, None, None));
+        assert!(again.is_ok(), "{:?}", again.err());
+    }
+
+    /// The hook is installed on the app, and only a page that starts releases anything.
+    #[test]
+    fn page_loads_are_hooked() {
+        let source = include_str!("lib.rs");
+        let run = &source[source.find("pub fn run()").unwrap()..source.find("pub fn on_window_event").unwrap()];
+        assert!(run.contains(".on_page_load(on_page_load)"), "{run}");
+        let hook = &source[source.find("pub fn on_page_load").unwrap()..source.find("pub fn page_started").unwrap()];
+        assert!(hook.contains("if payload.event() == tauri::webview::PageLoadEvent::Started {"), "{hook}");
+    }
 }
