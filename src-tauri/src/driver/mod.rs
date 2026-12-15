@@ -461,7 +461,9 @@ pub trait Session: SessionBase {
     /// No row limit, every value whole (text, JSON and bytes: `CellValue::Bytes.hex_preview`
     /// holds all `len * 2` digits). Returns the number of rows. A cancel through
     /// `canceller()` ends it as `Cancelled`; so does a receiver that goes away (the read
-    /// stops on the server and the session stays usable, no lock or transaction left).
+    /// stops on the server, no lock or transaction left; the session stays usable, except
+    /// on MySQL / MariaDB, whose connection is then closed unread and the session lost:
+    /// the reader is an export, which closes its own connection right after anyway).
     /// Reads only: a statement the safe-mode classifier does not call a plain read
     /// (`safety::classify`), one that returns no columns, or more than one statement is
     /// `Invalid`, refused before anything runs. Nothing else runs on the session meanwhile.

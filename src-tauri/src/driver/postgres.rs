@@ -84,7 +84,8 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use super::catalog::{Catalog, CatalogColumn, DbRoutine, RoutineKind, group_rows};
 use super::dml::{self, ApplyOutcome};
 use super::meta::{
-    ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, index_order,
+    ColumnInfo, ForeignKeyInfo, IndexInfo, IndexOwner, IndexOwnerKind, TableInfo, derive_row_key,
+    index_order,
     non_null_default, object_not_found,
 };
 use super::cancel::StatementCancel;
@@ -1003,6 +1004,59 @@ struct PgIndex {
     constraint: bool,
 }
 
+/// What needs index `ix.indexrelid` (issue #639): one row of `kind` (`pg_constraint.contype`
+/// `p`, `u`, `x` or `f`, or `I` for a parent index), `name`, and the `schema` and `rel` of
+/// its table (both NULL for the index's own table). What blocks dropping the index or its
+/// constraint first: the partitioned table's index it is attached to ("index … requires it",
+/// also for a partition's copy of a primary key), then a foreign key of any table that
+/// references it ("other objects depend on it", for `DROP INDEX` and `DROP CONSTRAINT`
+/// alike; only the FK as declared, `conparentid = 0`, not its per-partition clones of a
+/// partitioned referencing table), then its own constraint ("constraint … requires it").
+/// Ties broken by name, schema and table: two reads give the same row (it is part of the
+/// structure context `apply_ddl` compares).
+const PG_INDEX_OWNER: &str = "SELECT o.kind, o.name, o.schema, o.rel FROM (\
+     SELECT con.contype::text AS kind, con.conname::text AS name, \
+       CASE WHEN con.conrelid <> ix.indrelid THEN cn.nspname::text END AS schema, \
+       CASE WHEN con.conrelid <> ix.indrelid THEN cr.relname::text END AS rel, \
+       CASE WHEN con.contype = 'f' THEN 1 ELSE 2 END AS rank \
+     FROM pg_constraint con \
+     JOIN pg_class cr ON cr.oid = con.conrelid \
+     JOIN pg_namespace cn ON cn.oid = cr.relnamespace \
+     WHERE con.conindid = ix.indexrelid \
+       AND (con.contype IN ('p', 'u', 'x') AND con.conrelid = ix.indrelid \
+         OR con.contype = 'f' AND con.conparentid = 0) \
+     UNION ALL \
+     SELECT 'I', pi.relname::text, pn.nspname::text, pr.relname::text, 0 \
+     FROM pg_inherits inh \
+     JOIN pg_class pi ON pi.oid = inh.inhparent \
+     JOIN pg_index pix ON pix.indexrelid = pi.oid \
+     JOIN pg_class pr ON pr.oid = pix.indrelid \
+     JOIN pg_namespace pn ON pn.oid = pr.relnamespace \
+     WHERE inh.inhrelid = ix.indexrelid) o \
+     ORDER BY o.rank, o.name, o.schema, o.rel LIMIT 1";
+
+/// The [`IndexOwner`] of one row of [`PG_INDEX_OWNER`] (all `None`: nothing needs the index).
+fn index_owner(
+    kind: Option<String>,
+    name: Option<String>,
+    schema: Option<String>,
+    rel: Option<String>,
+) -> Option<IndexOwner> {
+    let kind = match kind?.as_str() {
+        "p" => IndexOwnerKind::PrimaryKey,
+        "u" => IndexOwnerKind::Unique,
+        "x" => IndexOwnerKind::Exclusion,
+        "f" => IndexOwnerKind::ForeignKey,
+        "I" => IndexOwnerKind::ParentIndex,
+        _ => return None,
+    };
+    Some(IndexOwner {
+        kind,
+        name: name?,
+        table: rel.map(|name| ObjectRef { schema, name }),
+    })
+}
+
 /// Keeps a constraint unless it is a per-partition copy of one declared on this same
 /// table (an FK to a partitioned table has one such row per referenced partition).
 const PG_OWN_CONSTRAINT: &str = "NOT EXISTS (SELECT 1 FROM pg_constraint p \
@@ -1135,7 +1189,7 @@ impl PgSession {
         let rows = self
             .client()?
             .query(
-                "SELECT i.relname::text, ix.indisunique, ix.indisprimary, \
+                &format!("SELECT i.relname::text, ix.indisunique, ix.indisprimary, \
                  pg_get_indexdef(ix.indexrelid), ix.indpred IS NOT NULL, \
                  ARRAY(SELECT COALESCE(a.attname::text, pg_get_indexdef(ix.indexrelid, s.k, true)) \
                    FROM generate_series(1, ix.indnkeyatts::int) AS s(k) \
@@ -1144,9 +1198,11 @@ impl PgSession {
                    ORDER BY s.k), \
                  EXISTS (SELECT 1 FROM pg_constraint con WHERE con.conindid = ix.indexrelid \
                    AND con.conrelid = ix.indrelid AND con.contype IN ('p', 'u', 'x')), \
-                 ix.indisvalid AND ix.indislive, ix.indexprs IS NOT NULL \
+                 ix.indisvalid AND ix.indislive, ix.indexprs IS NOT NULL, \
+                 own.kind, own.name, own.schema, own.rel \
                  FROM pg_index ix JOIN pg_class i ON i.oid = ix.indexrelid \
-                 WHERE ix.indrelid = $1",
+                 LEFT JOIN LATERAL ({PG_INDEX_OWNER}) own ON true \
+                 WHERE ix.indrelid = $1"),
                 &[&oid],
             )
             .await
@@ -1160,6 +1216,12 @@ impl PgSession {
                     primary: r.get(2),
                     definition: Some(r.get(3)),
                     columns: r.get(5),
+                    owner: index_owner(
+                        r.get(9),
+                        r.get(10),
+                        r.get(11),
+                        r.get(12),
+                    ),
                 },
                 partial: r.get(4),
                 constraint: r.get(6),
@@ -1935,6 +1997,7 @@ mod ddl_tests {
                     unique: true,
                     primary: true,
                     definition: None,
+                    owner: None,
                 },
                 IndexInfo {
                     name: "t_b_idx".into(),
@@ -1942,6 +2005,7 @@ mod ddl_tests {
                     unique: false,
                     primary: false,
                     definition: None,
+                    owner: None,
                 },
                 IndexInfo {
                     name: "t_a_key".into(),
@@ -1949,6 +2013,11 @@ mod ddl_tests {
                     unique: true,
                     primary: false,
                     definition: None,
+                    owner: Some(IndexOwner {
+                        kind: IndexOwnerKind::Unique,
+                        name: "t_a_key".into(),
+                        table: None,
+                    }),
                 },
             ],
             foreign_keys: vec![],

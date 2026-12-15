@@ -24,6 +24,9 @@ pub enum Step {
     Send(Vec<u8>),
     /// Reads one packet from the client; the script ends when the client closes.
     Recv,
+    /// Sends this payload as packet after packet, up to this many times, until the client
+    /// closes the connection (a result set too big to read to its end).
+    Flood(Vec<u8>, u64),
 }
 
 /// What the client sent: its packets' payloads, the handshake response first, and
@@ -32,6 +35,8 @@ pub enum Step {
 pub struct Received {
     pub packets: Vec<Vec<u8>>,
     pub closed_early: bool,
+    /// How many packets of a [`Step::Flood`] were written before it ended.
+    pub flooded: u64,
 }
 
 impl Received {
@@ -79,6 +84,19 @@ async fn serve(mut sock: TcpStream, script: Vec<Step>) -> Received {
                 seq = seq.wrapping_add(1);
                 if sock.write_all(&frame(seq, &payload)).await.is_err() {
                     got.closed_early = true;
+                    break;
+                }
+            }
+            Step::Flood(payload, times) => {
+                for _ in 0..times {
+                    seq = seq.wrapping_add(1);
+                    if sock.write_all(&frame(seq, &payload)).await.is_err() {
+                        got.closed_early = true;
+                        break;
+                    }
+                    got.flooded += 1;
+                }
+                if got.closed_early {
                     break;
                 }
             }

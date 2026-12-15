@@ -8,7 +8,7 @@ import { useSavedQueries } from "../../stores/savedQueries";
 import { type Workspace } from "../../stores/workspaces";
 import { ContextMenu, type MenuAnchor, keyboardMenuAnchor, restoreFocusOnClose } from "../sidebar/ContextMenu";
 import { SidebarSearch } from "../sidebar/SidebarSearch";
-import { copyText, insertSql, runActiveTab } from "../sidebar/sqlActions";
+import { copyText, insertSql } from "../sidebar/sqlActions";
 import { ConfirmDialog, NameDialog } from "./Dialogs";
 import { StatusText } from "../chrome/StatusText";
 
@@ -106,10 +106,7 @@ export function SavedQueries({ workspace }: { workspace: Workspace }) {
       label: M.run,
       run: () => {
         setNotice(null);
-        useSavedQueries
-          .getState()
-          .open(workspace.id, name)
-          .then(() => runActiveTab(workspace.id), fail);
+        useSavedQueries.getState().open(workspace.id, name, { run: true }).catch(fail);
       },
     },
     { label: M.copy, run: () => void read(name).then(copyText).catch(fail) },
