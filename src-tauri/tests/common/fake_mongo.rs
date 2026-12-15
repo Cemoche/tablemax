@@ -1,7 +1,8 @@
 //! A fake MongoDB server that speaks just enough of the wire protocol (`OP_MSG`, no TLS, no
 //! authentication) to send what a real server never sends: replies nested a million levels
-//! deep (#619). Every command gets a plausible answer of a standalone server; a test
-//! replaces the answers it wants through its `Answer` function.
+//! deep (#619), replies whose header announces more than a real server sends (#672). Every
+//! command gets a plausible answer of a standalone server; a test replaces the answers it
+//! wants through its `Answer` function (or its `WireAnswer`, for the bytes on the wire).
 #![allow(dead_code)]
 
 use std::net::SocketAddr;
@@ -18,6 +19,24 @@ const OP_MSG: i32 = 2013;
 /// fake's own reply with that BSON document, `None` keeps it.
 pub type Answer = Arc<dyn Fn(&str, &Document) -> Option<Vec<u8>> + Send + Sync>;
 
+/// A test's answer at the wire level (#672): a reply whose header the test writes itself.
+pub type WireAnswer = Arc<dyn Fn(&str, &Document) -> Option<Wire> + Send + Sync>;
+
+/// What a [`WireAnswer`] sends back.
+pub enum Wire {
+    /// A BSON document, framed as an `OP_MSG` reply (what an [`Answer`] gives).
+    Body(Vec<u8>),
+    /// A header that announces `length` bytes with the op code `op`, then `then`, then
+    /// `zeros` zero bytes (written a chunk at a time: the fake holds no large buffer). When
+    /// that is less than announced, the connection stays open and silent.
+    Announce {
+        length: i32,
+        op: i32,
+        then: Vec<u8>,
+        zeros: usize,
+    },
+}
+
 pub struct FakeMongo {
     pub addr: SocketAddr,
     task: JoinHandle<()>,
@@ -31,6 +50,11 @@ impl Drop for FakeMongo {
 
 /// Listens on a free loopback port and answers every connection until dropped.
 pub async fn start(answer: Answer) -> FakeMongo {
+    start_wire(Arc::new(move |name, command| answer(name, command).map(Wire::Body))).await
+}
+
+/// [`start`] with answers at the wire level.
+pub async fn start_wire(answer: WireAnswer) -> FakeMongo {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
@@ -41,7 +65,7 @@ pub async fn start(answer: Answer) -> FakeMongo {
     FakeMongo { addr, task }
 }
 
-async fn serve(mut stream: TcpStream, answer: Answer) {
+async fn serve(mut stream: TcpStream, answer: WireAnswer) {
     loop {
         let mut header = [0_u8; 16];
         if stream.read_exact(&mut header).await.is_err() {
@@ -69,7 +93,19 @@ async fn serve(mut stream: TcpStream, answer: Answer) {
         }
         let Some(command) = command else { return };
         let name = command.keys().next().cloned().unwrap_or_default();
-        let reply = answer(&name, &command).unwrap_or_else(|| default_reply(&name, &command));
+        let reply = match answer(&name, &command) {
+            Some(Wire::Body(reply)) => reply,
+            Some(Wire::Announce {
+                length,
+                op,
+                then,
+                zeros,
+            }) => {
+                announce(&mut stream, request_id, length, op, &then, zeros).await;
+                return;
+            }
+            None => default_reply(&name, &command),
+        };
         let mut message = Vec::with_capacity(reply.len() + 21);
         message.extend_from_slice(&((reply.len() + 21) as i32).to_le_bytes());
         message.extend_from_slice(&request_id.wrapping_add(1_000_000).to_le_bytes());
@@ -82,6 +118,38 @@ async fn serve(mut stream: TcpStream, answer: Answer) {
             return;
         }
     }
+}
+
+/// Writes a [`Wire::Announce`] reply, then holds the connection open until the client goes.
+async fn announce(
+    stream: &mut TcpStream,
+    request_id: i32,
+    length: i32,
+    op: i32,
+    then: &[u8],
+    zeros: usize,
+) {
+    let mut header = Vec::with_capacity(16 + then.len());
+    header.extend_from_slice(&length.to_le_bytes());
+    header.extend_from_slice(&request_id.wrapping_add(1_000_000).to_le_bytes());
+    header.extend_from_slice(&request_id.to_le_bytes());
+    header.extend_from_slice(&op.to_le_bytes());
+    header.extend_from_slice(then);
+    if stream.write_all(&header).await.is_err() {
+        return;
+    }
+    let chunk = [0_u8; 64 * 1024];
+    let mut left = zeros;
+    while left > 0 {
+        let n = left.min(chunk.len());
+        if stream.write_all(&chunk[..n]).await.is_err() {
+            return;
+        }
+        left -= n;
+    }
+    // Silent until the client closes the connection (a read of 0 bytes or an error).
+    let mut sink = [0_u8; 1024];
+    while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
 }
 
 /// The `hello` reply of a MongoDB 7.0 standalone.
