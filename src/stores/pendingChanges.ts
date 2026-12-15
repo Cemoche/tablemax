@@ -168,9 +168,11 @@ export interface TabPlace {
   pane: number;
   /** The database a table tab was opened on (null: none known), sent with its commits (#725). */
   database: string | null;
+  /** The target (`WorkspaceInfo.target`) a table tab was opened on (null: none known), sent with its commits (#768). */
+  target: string | null;
   /**
    * Why the tab takes no edit and no commit now (its workspace switches database, or it shows
-   * another database than the workspace: `tabDatabaseLock`), else null.
+   * another database or server than the workspace: `tabDatabaseLock`), else null.
    */
   lock: string | null;
 }
@@ -190,6 +192,8 @@ export function setTabLookup(lookup: (tabId: string) => TabPlace | null | undefi
  * that switches database).
  */
 export const tabDatabase = (tabId: string): string | null => placeOfTab(tabId)?.database ?? null;
+/** The target a table tab's commits and previews name (#768): the one it was opened on. */
+export const tabTarget = (tabId: string): string | null => placeOfTab(tabId)?.target ?? null;
 /** Why the tab takes no edit and no commit now (see `TabPlace.lock`), else null. */
 const tabLock = (tabId: string): string | null => placeOfTab(tabId)?.lock ?? null;
 const inWorkspace = (tabId: string, workspaceId: string) => {
@@ -626,11 +630,12 @@ export const usePendingChanges = create<PendingState>((set, get) => {
       if (refused && entry) fail(entry.id, refused.reason);
       else fail(null, message);
     };
-    // The database the tab was opened on: the backend refuses the commit on another one.
+    // The database and server the tab was opened on: the backend refuses the commit elsewhere.
     const database = tabDatabase(tabId);
+    const target = tabTarget(tabId);
     setCommitting(true);
     try {
-      const outcome = await ipc.changesApply(workspaceId, database, object, changes, confirmed);
+      const outcome = await ipc.changesApply(workspaceId, database, target, object, changes, confirmed);
       if (outcome.applied) {
         if (gone()) return true;
         clear(tabId);
@@ -653,7 +658,7 @@ export const usePendingChanges = create<PendingState>((set, get) => {
         if (gone()) return false;
         let statements: string[];
         try {
-          statements = await ipc.changesPreview(workspaceId, database, object, changes);
+          statements = await ipc.changesPreview(workspaceId, database, target, object, changes);
         } catch (pe) {
           const perr = toAppError(pe);
           failWith(perr, strings.grid.confirmPreviewFailed(perr.message));
@@ -733,9 +738,10 @@ export const usePendingChanges = create<PendingState>((set, get) => {
       else failCommit(tabId, null, message);
     };
     const database = tabDatabase(tabId);
+    const target = tabTarget(tabId);
     holdCommitSlot(tabId, workspaceId, true);
     try {
-      const outcome = await ipc.structureApply(workspaceId, database, object, ops, confirmed, approved);
+      const outcome = await ipc.structureApply(workspaceId, database, target, object, ops, confirmed, approved);
       if (outcome.applied || outcome.committed > 0) {
         bumpRevision();
         if (outcome.applied) {
@@ -776,7 +782,7 @@ export const usePendingChanges = create<PendingState>((set, get) => {
         if (gone()) return false;
         let preview: StructurePreview;
         try {
-          preview = await ipc.structurePreview(workspaceId, database, object, ops);
+          preview = await ipc.structurePreview(workspaceId, database, target, object, ops);
         } catch (pe) {
           const perr = toAppError(pe);
           dropReview(tabId);

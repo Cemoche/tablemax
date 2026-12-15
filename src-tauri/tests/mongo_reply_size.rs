@@ -1,11 +1,17 @@
-//! A MongoDB server decides how large a reply the driver reads (#672): the driver allocates
-//! a reply at the length its header announces, up to the `maxMessageSizeBytes` the server
-//! itself announced in its handshake (48 MiB before it, up to 2 GiB after). The fake of
+//! A MongoDB server decides how large a reply the driver reads (#672, #770). The published
+//! driver allocated a reply at the length its header announces, up to the
+//! `maxMessageSizeBytes` the server itself announced in that connection's handshake (48 MiB
+//! before it, up to 2 GiB after), and reserved a document at the length it claims. The
+//! vendored copy (`vendor/mongodb`, #770) reads no reply over 48 MiB whatever a handshake
+//! says, and lets memory grow with the bytes actually received. The fake of
 //! `common/fake_mongo.rs` (no database needed) announces what a real server never does; the
-//! process's peak resident memory (`VmHWM`, Linux) must stay small.
+//! process's peak resident memory (`VmHWM`, Linux), and in some cases its peak virtual size
+//! (`VmPeak`), must stay small.
 //!
 //! Each case runs in a child process (this test binary again, the case's name in [`CHILD`]):
 //! its peak memory is its own, and a regression fails that one test instead of the run.
+//! The child runs with one malloc arena (`MALLOC_ARENA_MAX=1`): the arenas glibc reserves for
+//! new threads (64 MiB of address space each) would hide what a case reserves.
 //! The sizes announced stay at [`ANNOUNCED`] so that the test itself never takes much memory.
 mod common;
 #[path = "common/fake_mongo.rs"]
@@ -32,6 +38,9 @@ const ANNOUNCED: i32 = 256 * 1024 * 1024;
 /// How much the peak may grow in a case: the replies the session reads normally, the
 /// runtime's threads; far under [`ANNOUNCED`].
 const MAX_GROWTH_KIB: u64 = 64 * 1024;
+/// How much the peak virtual size may grow where a case checks it (#770): a few thread
+/// stacks and buffers; far under what the published driver reserved (48 MiB, 2 GiB).
+const MAX_RESERVED_KIB: u64 = 24 * 1024;
 const OP_MSG: i32 = 2013;
 const OP_COMPRESSED: i32 = 2012;
 
@@ -65,6 +74,7 @@ where
     let out = Command::new(std::env::current_exe().unwrap())
         .args([test, "--exact", "--nocapture", "--test-threads=1", "--include-ignored"])
         .env(CHILD, name)
+        .env("MALLOC_ARENA_MAX", "1")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -91,6 +101,12 @@ fn status_kib(field: &str) -> Option<u64> {
 /// Measures how much `f` raised the peak resident memory, prints it (with the peak virtual
 /// size) and checks it stays under [`MAX_GROWTH_KIB`].
 async fn bounded<T, Fut: Future<Output = T>>(f: Fut) -> T {
+    bounded_with(None, f).await
+}
+
+/// [`bounded`], and the peak virtual size must grow by less than `max_virtual_kib` too: what
+/// the driver reserves without writing to it (#770).
+async fn bounded_with<T, Fut: Future<Output = T>>(max_virtual_kib: Option<u64>, f: Fut) -> T {
     let (hwm, peak) = (status_kib("VmHWM:"), status_kib("VmPeak:"));
     let out = f.await;
     if let (Some(before), Some(after)) = (hwm, status_kib("VmHWM:")) {
@@ -105,6 +121,9 @@ async fn bounded<T, Fut: Future<Output = T>>(f: Fut) -> T {
             "the peak resident memory grew by {} MiB",
             (after - before) / 1024
         );
+        if let Some(max) = max_virtual_kib {
+            assert!(virt < max, "the peak virtual size grew by {} MiB", virt / 1024);
+        }
     }
     out
 }
@@ -141,9 +160,21 @@ fn silent() -> Wire {
 }
 
 async fn connect(server: &FakeMongo) -> Result<Arc<dyn DocumentSession>, AppError> {
-    let mut p = common::mongo_params(&format!("mongodb://127.0.0.1:{}/test", server.addr.port()));
+    connect_with(server, "", &[]).await
+}
+
+/// [`connect`] as `user` (`"name:password@"` or `""`), with more URI options.
+async fn connect_with(
+    server: &FakeMongo,
+    user: &str,
+    options: &[(&str, &str)],
+) -> Result<Arc<dyn DocumentSession>, AppError> {
+    let url = format!("mongodb://{user}127.0.0.1:{}/test", server.addr.port());
+    let mut p = common::mongo_params(&url);
     if let Some(m) = p.mongo.as_mut() {
         m.options = vec![("serverSelectionTimeoutMS".into(), "3000".into())];
+        m.options
+            .extend(options.iter().map(|(k, v)| (k.to_string(), v.to_string())));
     }
     Ok(connect_mongo(&p).await?.documents()?.clone())
 }
@@ -166,10 +197,9 @@ async fn read_page(session: &Arc<dyn DocumentSession>) -> Option<Result<usize, A
 }
 
 /// The server announces 2 GiB messages in every `hello`: the app refuses to go on using it,
-/// so no session opens and no read happens (a partial measure, #770: the app's own `hello`,
-/// the authentication replies and the monitors' heartbeats are read under the limit the
-/// server's handshake announced, before this check can run). Both a reply sent whole and
-/// one that never comes.
+/// so no session opens and no read happens. Both a reply sent whole and one that never comes.
+/// (The app's own `hello`, the authentication replies and the monitors' heartbeats are read
+/// before this check can run: the vendored driver bounds those, #770, cases below.)
 #[test]
 fn server_announcing_huge_messages_is_refused() {
     for (case, sent) in [("sent", ANNOUNCED as usize - 16), ("withheld", 0)] {
@@ -296,11 +326,11 @@ fn compressed_reply_cannot_inflate() {
     });
 }
 
-/// A small reply whose document says it is 2 GiB long: the driver reserves that much for
-/// the document (`read_document_bytes`, `Vec::with_capacity` of the announced length)
-/// before it sees there are only a few bytes. Not bounded by `maxMessageSizeBytes`, and
-/// not from outside the driver either (#672): the reservation is virtual on Linux (nothing
-/// is written to it), which this checks, and printed as the peak virtual size.
+/// A small reply whose document says it is 2 GiB long: the published driver reserved that
+/// much for the document (`read_document_bytes`, `Vec::with_capacity` of the claimed length)
+/// before it saw there were only a few bytes: +2 GiB of address space (virtual on Linux,
+/// nothing is written to it; a failed reservation aborts the process). The vendored copy
+/// (#770) reserves by the bytes it reads: the peak virtual size stays flat.
 #[test]
 fn document_announcing_2_gib_in_a_small_reply() {
     in_child("document_announcing_2_gib_in_a_small_reply", || async {
@@ -320,13 +350,13 @@ fn document_announcing_2_gib_in_a_small_reply() {
             })
         })
         .await;
-        bounded(async {
+        let read = async {
             let Some(Err(e)) = read_page(&session).await else {
                 panic!("a document longer than its reply must fail the read");
             };
             assert_ne!(e.kind, ErrorKind::Cancelled, "{}", e.message);
-        })
-        .await;
+        };
+        bounded_with(Some(MAX_RESERVED_KIB), read).await;
     });
 }
 
@@ -401,27 +431,154 @@ fn server_without_sessions_still_connects() {
     });
 }
 
-/// What stays open (#672, #770): the driver bounds a reply by the `maxMessageSizeBytes` of the
-/// connection's OWN handshake, which the app never sees. A server that announces a real
-/// size to the app's `hello` and 2 GiB in the handshakes passes the check at connect, and
-/// a 256 MiB reply is then read whole. Only a change in the driver's read path closes it.
+/// The driver bounds a reply by the `maxMessageSizeBytes` of the connection's OWN handshake,
+/// which the app never sees. A server that announces a real size to the app's `hello` and
+/// 2 GiB in the handshakes passes the check at connect; the published driver then read a
+/// 256 MiB reply whole (+270 MiB). The vendored copy caps the limit at its own 48 MiB (#770):
+/// the session opens, the reply is refused unread, and the session reads again.
 #[test]
-#[ignore = "open (#770): the driver's read path is bounded by each connection's own handshake"]
 fn handshake_lying_about_its_limit() {
     in_child("handshake_lying_about_its_limit", || async {
-        let server = fake_mongo::start_wire(wire(|name, _| match name {
+        let once = Arc::new(AtomicBool::new(true));
+        let server = fake_mongo::start_wire(wire(move |name, _| match name {
             "isMaster" => Some(hello_announcing(i32::MAX)),
-            "find" => Some(huge(ANNOUNCED as usize - 16)),
+            "find" if once.swap(false, SeqCst) => Some(huge(ANNOUNCED as usize - 16)),
             _ => None,
         }))
         .await;
+        let (session, first) = bounded(async {
+            let session = match connect(&server).await {
+                Ok(session) => session,
+                Err(e) => panic!("the app's own hello is plain: the session opens: {e:?}"),
+            };
+            let first = read_page(&session).await;
+            (session, first)
+        })
+        .await;
+        let Some(Err(e)) = first else {
+            panic!("a 256 MiB reply must fail the read");
+        };
+        assert_eq!(e.kind, ErrorKind::Query, "{}", e.message);
+        assert!(e.message.contains("larger than a MongoDB server sends"), "{}", e.message);
+        assert_eq!(read_page(&session).await.unwrap().unwrap(), 1);
+    });
+}
+
+/// The handshakes announce 2 GiB and the oversized reply is the one to the app's own
+/// `hello`, the exchange meant to vet the server (#770): refused unread, the connection fails.
+#[test]
+fn huge_reply_to_the_apps_hello() {
+    in_child("huge_reply_to_the_apps_hello", || async {
+        let server = fake_mongo::start_wire(wire(|name, _| match name {
+            "isMaster" => Some(hello_announcing(i32::MAX)),
+            "hello" => Some(huge(ANNOUNCED as usize - 16)),
+            _ => None,
+        }))
+        .await;
+        let Err(e) = bounded(connect(&server)).await else {
+            panic!("a 256 MiB reply to the app's hello must fail the connection");
+        };
+        // The app's `hello` is a command: its refusal is mapped like any reply's (`Query`).
+        assert_ne!(e.kind, ErrorKind::Cancelled, "{}", e.message);
+        assert!(e.message.contains("larger than a MongoDB server sends"), "{}", e.message);
+    });
+}
+
+/// The handshakes announce 2 GiB and the first SCRAM step (`saslStart`) gets the oversized
+/// reply: authentication reads under the same limit (#770). Refused unread.
+#[test]
+fn huge_reply_during_authentication() {
+    in_child("huge_reply_during_authentication", || async {
+        let server = fake_mongo::start_wire(wire(|name, _| match name {
+            "isMaster" => Some(hello_announcing(i32::MAX)),
+            "saslStart" => Some(huge(ANNOUNCED as usize - 16)),
+            _ => None,
+        }))
+        .await;
+        // `tablemax`: the documented fake test password.
+        let Err(e) = bounded(connect_with(&server, "reader:tablemax@", &[])).await else {
+            panic!("a 256 MiB authentication reply must fail the connection");
+        };
+        assert_ne!(e.kind, ErrorKind::Cancelled, "{}", e.message);
+    });
+}
+
+/// The handshakes announce 2 GiB and, once the session is open, every heartbeat of the
+/// monitor (`hello` every 500 ms, polled: the fake sends no `topologyVersion`) gets the
+/// oversized reply (#770). Monitors read under the same limit: refused unread each time.
+#[test]
+fn huge_heartbeat_reply() {
+    in_child("huge_heartbeat_reply", || async {
+        let armed = Arc::new(AtomicBool::new(false));
+        let on = armed.clone();
+        let server = fake_mongo::start_wire(wire(move |name, _| match name {
+            "isMaster" => Some(hello_announcing(i32::MAX)),
+            "hello" if on.load(SeqCst) => Some(huge(ANNOUNCED as usize - 16)),
+            _ => None,
+        }))
+        .await;
+        let Ok(_session) = connect_with(&server, "", &[("heartbeatFrequencyMS", "500")]).await
+        else {
+            panic!("the fake answers plainly until armed");
+        };
+        let hellos = || server.seen().iter().filter(|c| *c == "hello").count();
+        let before = hellos();
         bounded(async {
-            // Vacuous if the connection failed: the session must have opened, or this
-            // measures nothing (#770).
-            let session = connect(&server)
-                .await
-                .unwrap_or_else(|e| panic!("the session must open: {}", e.message));
-            let _ = read_page(&session).await;
+            armed.store(true, SeqCst);
+            // Several heartbeats.
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+        })
+        .await;
+        // Not vacuous: heartbeats did get the oversized reply meanwhile.
+        assert!(hellos() > before, "no heartbeat in 2.5 s: {:?}", server.seen());
+    });
+}
+
+/// The handshakes announce 2 GiB, `find` returns one document and an open cursor, and the
+/// `getMore` that follows gets the oversized reply (#770): refused unread.
+#[test]
+fn huge_get_more_reply() {
+    in_child("huge_get_more_reply", || async {
+        let server = fake_mongo::start_wire(wire(|name, _| match name {
+            "isMaster" => Some(hello_announcing(i32::MAX)),
+            "find" => Some(Wire::Body(fake_mongo::bytes_of(&mongodb::bson::doc! {
+                "cursor": { "id": 42_i64, "ns": "test.c", "firstBatch": [{ "_id": 1 }] },
+                "ok": 1.0,
+            }))),
+            "getMore" => Some(huge(ANNOUNCED as usize - 16)),
+            _ => None,
+        }))
+        .await;
+        let Ok(session) = connect(&server).await else {
+            panic!("the app's own hello is plain: the session opens");
+        };
+        let Some(Err(e)) = bounded(read_page(&session)).await else {
+            panic!("a 256 MiB getMore reply must fail the read");
+        };
+        assert_eq!(e.kind, ErrorKind::Query, "{}", e.message);
+    });
+}
+
+/// A real handshake (48,000,000 bytes), then a reply that announces 48,000,000 bytes, sends
+/// a few and stalls. The published driver set the whole length aside at once (+46 MiB of
+/// address space before a byte of the body came); the vendored copy grows with the bytes
+/// received (#770): flat. Nothing in the driver ends such a read (it has no socket timeout,
+/// `maxTimeMS` is the server's own): the read waits until it is cancelled, here by the
+/// test's 3 s, in the app by the user's cancel or the connection closing.
+#[test]
+fn stalled_reply_sets_nothing_aside() {
+    in_child("stalled_reply_sets_nothing_aside", || async {
+        let (_s, session) = session_with(|name, _| {
+            (name == "find").then(|| Wire::Announce {
+                length: 48_000_000,
+                op: OP_MSG,
+                then: Vec::new(),
+                zeros: 100,
+            })
+        })
+        .await;
+        bounded_with(Some(MAX_RESERVED_KIB), async {
+            assert!(read_page(&session).await.is_none(), "the read must still be waiting");
         })
         .await;
     });
