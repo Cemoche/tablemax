@@ -104,6 +104,11 @@ impl MemorySecretStore {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// True when no secret is held.
+    pub fn is_empty(&self) -> bool {
+        self.map.lock().unwrap().is_empty()
+    }
 }
 
 impl SecretStore for MemorySecretStore {

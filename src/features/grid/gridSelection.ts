@@ -55,6 +55,17 @@ export function selectionBlock(s: GridSelection, rowCount: number, colCount: num
 }
 
 /**
+ * The cells Glide's copy (Ctrl+C / Cut) takes from `s`, in Glide's own order: the current
+ * range first, else the selected rows (every column), else the selected columns. It differs
+ * from selectionBlock only for a selection holding both rows and a current range.
+ */
+export function copyBlock(s: GridSelection, rowCount: number, colCount: number): CellBlock | null {
+  const r = s.current?.range;
+  if (r) return { rows: span(r.y, r.height), cols: span(r.x, r.width) };
+  return selectionBlock(s, rowCount, colCount);
+}
+
+/**
  * What a right click on (`row`, `col`) acts on: the selection when it holds that cell (or,
  * on the row marker, `col` null, that row), else the cell alone or the whole row.
  */
