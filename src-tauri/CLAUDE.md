@@ -53,8 +53,10 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   keywords per engine; MySQL executable comments, hints and `INTO OUTFILE` refused), sends
   its settings around it (PostgreSQL: limits local to a `READ ONLY` transaction, nothing at
   session level; MySQL / MariaDB: session limit and read-only default, then a `READ ONLY`
-  transaction; SQLite: `query_only`), always ends with `ROLLBACK` (a failed one closes the
-  session as lost) and caps rows at `boards::MAX_WIDGET_ROWS`; `prepare` checks the
+  transaction; SQLite: `query_only`), always ends with `ROLLBACK` (one refused as cancelled
+  is sent again for up to `ROLLBACK_BOUND`; still failing, the session is closed as lost;
+  `run_marked` clears the caller's in-statement flag before it, so the manager's cancel
+  stops there, #688) and caps rows at `boards::MAX_WIDGET_ROWS`; `prepare` checks the
   settings once. The manager classifies the SQL first (`safety::classify`).
   `Session::stream_rows` (file exports): every row of one statement, values whole (bytes
   too), sent in `RowBatch`es of `STREAM_BATCH_ROWS` through a bounded channel; reads only,
