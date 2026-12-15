@@ -50,14 +50,13 @@ fn too_old(found: Option<i64>) -> AppError {
 }
 
 /// The largest message a MongoDB server announces (`maxMessageSizeBytes` of `hello`, the
-/// same from 4.4 to 8): the driver reads a reply of whatever size the server announced
-/// there, up to 2 GiB (#672).
+/// same from 4.4 to 8). The driver reads a reply of whatever size a server announced in a
+/// connection's handshake, up to 2 GiB (#672).
 pub const MAX_MESSAGE_SIZE_BYTES: i64 = 48_000_000;
-/// The largest document a MongoDB server announces (`maxBsonObjectSize`, 16 MiB), plus the
-/// 16 KiB the server allows itself for its own replies.
-pub const MAX_BSON_OBJECT_SIZE: i64 = 16 * 1024 * 1024 + 16 * 1024;
 
-/// A number of a `hello` reply.
+/// A number of a `hello` reply. A missing field, a string and any other type are `None`
+/// (not refused: the driver's own handshake requires an `i32` there and fails the
+/// connection otherwise); a `Double` is cut to a whole number (`NaN` is 0).
 fn hello_number(hello: &Document, key: &str) -> Option<i64> {
     match hello.get(key) {
         Some(mongodb::bson::Bson::Int32(v)) => Some(i64::from(*v)),
@@ -68,26 +67,29 @@ fn hello_number(hello: &Document, key: &str) -> Option<i64> {
 }
 
 /// Refuses a server older than MongoDB 4.4 from its `hello` reply (`maxWireVersion`), and
-/// one that announces larger messages or documents than a MongoDB server does (#672).
+/// one that announces larger messages than a MongoDB server does (`maxMessageSizeBytes`).
+///
+/// This is a PARTIAL measure (#672, #770): it makes the app refuse to go on USING a server
+/// whose own `hello` announces an oversized limit. It does not stop a hostile server: the
+/// app's own `hello`, the authentication replies and the monitors' heartbeats are already
+/// read under the limit announced by the handshake of their connection, which the app never
+/// sees, so a server can send its oversized reply in the very reply to `hello`.
 pub fn check_hello(hello: &Document) -> AppResult<()> {
     match hello_number(hello, "maxWireVersion") {
         Some(v) if v >= i64::from(MIN_WIRE_VERSION) => {}
         other => return Err(too_old(other)),
     }
-    let over = |key, max| hello_number(hello, key).is_some_and(|v| v > max);
-    if over("maxMessageSizeBytes", MAX_MESSAGE_SIZE_BYTES)
-        || over("maxBsonObjectSize", MAX_BSON_OBJECT_SIZE)
-    {
-        return Err(AppError::new(
-            ErrorKind::Connection,
-            format!(
-                "this server announces replies larger than a MongoDB server sends (over \
-                 {MAX_MESSAGE_SIZE_BYTES} bytes, or documents over 16 MiB): refused"
-            ),
-        ));
+    if hello_number(hello, "maxMessageSizeBytes").is_some_and(|v| v > MAX_MESSAGE_SIZE_BYTES) {
+        return Err(AppError::new(ErrorKind::Connection, TOO_LARGE));
     }
     Ok(())
 }
+
+/// Said when a server announces (or sends) more than a MongoDB server does. No number: the
+/// limit that refused a reply is the driver's (48 MiB before the handshake) or the one the
+/// server announced, and the server's values stay out of the message.
+const TOO_LARGE: &str =
+    "this server announces or sends replies larger than a MongoDB server sends: refused";
 
 /// A server selection timeout's message cut down to why the last server could not be used
 /// (bad certificate, refused connection...), without the topology dump.
@@ -155,12 +157,9 @@ fn is_too_large(message: &str) -> bool {
     message.contains("Message length ") && message.contains(" over maximum ")
 }
 
-/// The message of a reply refused for its size (#672).
+/// The message of a reply refused for its size (#672): the same words as [`TOO_LARGE`].
 pub(crate) fn too_large_message() -> String {
-    format!(
-        "the server's reply is larger than a MongoDB server sends (over {MAX_MESSAGE_SIZE_BYTES} \
-         bytes): refused"
-    )
+    TOO_LARGE.to_string()
 }
 
 /// A driver error as an `AppError`. `connected`: the session was open, so a network
@@ -221,10 +220,46 @@ fn closed() -> AppError {
     AppError::new(ErrorKind::ConnectionLost, "the connection is closed")
 }
 
+/// How long a server that accepted the connection may take to answer the app's own `hello`
+/// and `buildInfo`, on top of `serverSelectionTimeoutMS` (the driver has no socket timeout:
+/// `connectTimeoutMS` bounds the TCP connection and server selection bounds finding a
+/// server, nothing bounds a command that never gets its reply).
+const CONNECT_REPLY_GRACE: Duration = Duration::from_secs(5);
+/// How long closing a client that connect gave up on may take.
+const CONNECT_SHUTDOWN_BOUND: Duration = Duration::from_secs(3);
+
+/// Runs a command of the connect on `session` (see [`connect_mongo`]); a server that has no
+/// sessions (no `logicalSessionTimeoutMinutes`) refuses an explicit one: the command is then
+/// run without it.
+async fn connect_command(
+    admin: &Database,
+    command: Document,
+    session: &mut Option<mongodb::ClientSession>,
+) -> mongodb::error::Result<Document> {
+    if let Some(s) = session.as_mut() {
+        match admin.run_command(command.clone()).session(s).await {
+            Err(e) if matches!(e.kind.as_ref(), mongodb::error::ErrorKind::SessionsNotSupported) => {
+                *session = None;
+            }
+            other => return other,
+        }
+    }
+    admin.run_command(command).await
+}
+
 /// Opens a MongoDB session: client options (see `options`), then `hello` (reachability,
-/// authentication, version ≥ 4.4) and `buildInfo` (version string).
+/// authentication, version ≥ 4.4, announced message size) and `buildInfo` (version string).
+///
+/// Both run on one explicit session, which stays out of the driver's session pool until the
+/// connect is over: closing a client sends `endSessions` for the pooled sessions, and a server
+/// refused for its `hello` must get no further command, whose reply would be read under the
+/// limit it announced (#672). The whole exchange is bounded in time.
 pub async fn connect_mongo(p: &ConnectParams) -> AppResult<AnySession> {
     let opts = options::client_options(p).await?;
+    let bound = opts
+        .server_selection_timeout
+        .unwrap_or(options::DEFAULT_SERVER_SELECTION_TIMEOUT)
+        + CONNECT_REPLY_GRACE;
     // `with_options` reads the CA / client certificate files: keep it off the runtime.
     let client = super::tls::off_runtime(move || {
         Client::with_options(opts).map_err(|e| map_connect_error(&e, None))
@@ -232,26 +267,40 @@ pub async fn connect_mongo(p: &ConnectParams) -> AppResult<AnySession> {
     .await?;
     let admin = client.database("admin");
     let password = p.password.as_deref();
-    let version = async {
-        let hello = admin
-            .run_command(doc! { "hello": 1 })
+    let mut session = client.start_session().await.ok();
+    let version = tokio::time::timeout(bound, async {
+        let hello = connect_command(&admin, doc! { "hello": 1 }, &mut session)
             .await
             .map_err(|e| map_connect_error(&e, password))?;
         check_hello(&hello)?;
-        let info = admin
-            .run_command(doc! { "buildInfo": 1 })
+        let info = connect_command(&admin, doc! { "buildInfo": 1 }, &mut session)
             .await
             .map_err(|e| map_connect_error(&e, password))?;
         Ok::<_, AppError>(info.get_str("version").unwrap_or("unknown").to_string())
-    }
-    .await;
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(AppError::new(
+            ErrorKind::Connection,
+            "the server accepted the connection but did not answer in time",
+        ))
+    });
     let version = match version {
         Ok(v) => v,
         Err(e) => {
-            client.shutdown().immediate(true).await;
+            // The session is still checked out: the pool is empty, so the shutdown sends
+            // nothing (`endSessions` lists the pooled sessions). Dropped after, it is
+            // returned to a pool nobody uses.
+            let _ = tokio::time::timeout(
+                CONNECT_SHUTDOWN_BOUND,
+                client.shutdown().immediate(true),
+            )
+            .await;
+            drop(session);
             return Err(e);
         }
     };
+    drop(session);
     let database = p
         .database
         .as_deref()
@@ -523,6 +572,7 @@ impl SessionBase for MongoSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mongodb::bson::Bson;
 
     #[test]
     fn server_too_old_is_explained() {
@@ -548,24 +598,46 @@ mod tests {
             "maxMessageSizeBytes": 48_000_000,
         };
         assert!(check_hello(&real).is_ok());
-        for (key, value) in [
-            ("maxMessageSizeBytes", mongodb::bson::Bson::Int32(i32::MAX)),
-            ("maxMessageSizeBytes", mongodb::bson::Bson::Int32(48_000_001)),
-            ("maxMessageSizeBytes", mongodb::bson::Bson::Int64(1 << 40)),
-            ("maxMessageSizeBytes", mongodb::bson::Bson::Double(1e12)),
-            ("maxBsonObjectSize", mongodb::bson::Bson::Int32(1 << 30)),
-            ("maxBsonObjectSize", mongodb::bson::Bson::Int64(MAX_BSON_OBJECT_SIZE + 1)),
+        for value in [
+            Bson::Int32(i32::MAX),
+            Bson::Int32(48_000_001),
+            Bson::Int64(1 << 40),
+            Bson::Double(1e12),
         ] {
             let mut hello = real.clone();
-            hello.insert(key, value.clone());
+            hello.insert("maxMessageSizeBytes", value.clone());
             let e = check_hello(&hello).unwrap_err();
-            assert_eq!(e.kind, ErrorKind::Connection, "{key}: {value}");
+            assert_eq!(e.kind, ErrorKind::Connection, "{value}");
             assert!(e.message.contains("larger than a MongoDB server sends"), "{}", e.message);
             assert!(!e.message.contains(&value.to_string()), "{}", e.message);
         }
-        let mut internal = real.clone();
-        internal.insert("maxBsonObjectSize", MAX_BSON_OBJECT_SIZE);
-        assert!(check_hello(&internal).is_ok());
+        // `maxBsonObjectSize` bounds nothing the driver reads: not checked.
+        let mut big_documents = real.clone();
+        big_documents.insert("maxBsonObjectSize", i32::MAX);
+        assert!(check_hello(&big_documents).is_ok());
+    }
+
+    /// What the check does with a `maxMessageSizeBytes` that is not a plain size, pinned so
+    /// that changing it is a decision (the driver's own handshake requires an `i32` there
+    /// and fails the connection otherwise, which is why none of these is refused here).
+    #[test]
+    fn odd_message_sizes_are_pinned() {
+        let accepted = |value: Option<Bson>| {
+            let mut hello = doc! { "maxWireVersion": 21 };
+            if let Some(v) = value {
+                hello.insert("maxMessageSizeBytes", v);
+            }
+            check_hello(&hello).is_ok()
+        };
+        assert!(accepted(None), "missing: accepted");
+        assert!(accepted(Some(Bson::String("2147483647".into()))), "string: accepted");
+        assert!(accepted(Some(Bson::Null)), "null: accepted");
+        assert!(accepted(Some(Bson::Double(f64::NAN))), "NaN: accepted (reads as 0)");
+        assert!(accepted(Some(Bson::Int32(-1))), "negative: accepted");
+        assert!(accepted(Some(Bson::Double(48_000_000.9))), "double within the limit: accepted");
+        assert!(!accepted(Some(Bson::Double(2_147_483_647.0))), "large double: refused");
+        assert!(!accepted(Some(Bson::Double(f64::INFINITY))), "infinity: refused (saturates)");
+        assert!(!accepted(Some(Bson::Int64(i64::MAX))), "large int64: refused");
     }
 
     /// The driver's own text (`Message::read_from`; its error kind cannot be built here: the

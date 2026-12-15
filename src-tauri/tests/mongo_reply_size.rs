@@ -70,7 +70,7 @@ where
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     // The measured peak, for the run's log.
-    for line in stderr.lines().filter(|l| l.starts_with("peak:")) {
+    for line in stderr.lines().filter(|l| l.starts_with("peak:") || l.starts_with("seen:")) {
         eprintln!("{name}: {line}");
     }
     assert!(
@@ -130,6 +130,16 @@ fn huge(sent: usize) -> Wire {
     }
 }
 
+/// A reply header that announces 100 bytes and then nothing: the server never answers.
+fn silent() -> Wire {
+    Wire::Announce {
+        length: 100,
+        op: OP_MSG,
+        then: Vec::new(),
+        zeros: 0,
+    }
+}
+
 async fn connect(server: &FakeMongo) -> Result<Arc<dyn DocumentSession>, AppError> {
     let mut p = common::mongo_params(&format!("mongodb://127.0.0.1:{}/test", server.addr.port()));
     if let Some(m) = p.mongo.as_mut() {
@@ -155,8 +165,11 @@ async fn read_page(session: &Arc<dyn DocumentSession>) -> Option<Result<usize, A
         .map(|r| r.map(|p| p.rows.len()))
 }
 
-/// The server announces 2 GiB messages in every `hello`: refused at connect, before any
-/// command reads a reply under that limit. Both a reply sent whole and one that never comes.
+/// The server announces 2 GiB messages in every `hello`: the app refuses to go on using it,
+/// so no session opens and no read happens (a partial measure, #770: the app's own `hello`,
+/// the authentication replies and the monitors' heartbeats are read under the limit the
+/// server's handshake announced, before this check can run). Both a reply sent whole and
+/// one that never comes.
 #[test]
 fn server_announcing_huge_messages_is_refused() {
     for (case, sent) in [("sent", ANNOUNCED as usize - 16), ("withheld", 0)] {
@@ -317,12 +330,83 @@ fn document_announcing_2_gib_in_a_small_reply() {
     });
 }
 
-/// What stays open (#672): the driver bounds a reply by the `maxMessageSizeBytes` of the
+/// A refused server gets no further command (#672): it announces 2 GiB in its `hello` and
+/// never answers anything else (it would, if asked, read the reply under that limit). The
+/// connect returns the refusal promptly, closing the client sends no `endSessions` (the
+/// session of the connect is kept out of the pool until then), and the fake sees only the
+/// handshakes and heartbeats (`isMaster`, `hello`).
+#[test]
+fn refused_server_gets_no_further_command() {
+    in_child("refused_server_gets_no_further_command", || async {
+        let server = fake_mongo::start_wire(wire(|name, _| match name {
+            "isMaster" | "hello" => Some(hello_announcing(i32::MAX)),
+            // Never answered: the header comes, the body never does.
+            _ => Some(silent()),
+        }))
+        .await;
+        let started = std::time::Instant::now();
+        let r = connect(&server).await;
+        let elapsed = started.elapsed();
+        let Err(e) = r else {
+            panic!("a server announcing 2 GiB messages must be refused");
+        };
+        assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
+        assert!(e.message.contains("larger than a MongoDB server sends"), "{}", e.message);
+        // Well under the selection timeout (3 s) the connect is given here.
+        assert!(elapsed < Duration::from_secs(3), "the refusal took {elapsed:?}");
+        let seen = server.seen();
+        eprintln!("seen: {seen:?} in {elapsed:?}");
+        assert!(seen.iter().all(|c| c == "isMaster" || c == "hello"), "{seen:?}");
+    });
+}
+
+/// A server that accepts the connection, answers `hello` and then never answers `buildInfo`
+/// is given up on within the bound (the driver has no socket timeout).
+#[test]
+fn silent_server_is_given_up_on() {
+    in_child("silent_server_is_given_up_on", || async {
+        let server = fake_mongo::start_wire(wire(|name, _| match name {
+            "isMaster" | "hello" => None,
+            _ => Some(silent()),
+        }))
+        .await;
+        let started = std::time::Instant::now();
+        let r = connect(&server).await;
+        let elapsed = started.elapsed();
+        let Err(e) = r else {
+            panic!("a server that never answers buildInfo must fail the connection");
+        };
+        assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
+        // Selection timeout of `connect` (3 s) plus the grace for the commands (5 s).
+        assert!(elapsed < Duration::from_secs(10), "the connect took {elapsed:?}");
+        eprintln!("seen: {:?} in {elapsed:?}", server.seen());
+    });
+}
+
+/// A server with no logical sessions (no `logicalSessionTimeoutMinutes` in its `hello`)
+/// refuses the explicit session of the connect: the connect goes on without it.
+#[test]
+fn server_without_sessions_still_connects() {
+    in_child("server_without_sessions_still_connects", || async {
+        let server = fake_mongo::start_wire(wire(|name, _| match name {
+            "isMaster" | "hello" => {
+                let mut hello = fake_mongo::hello();
+                hello.remove("logicalSessionTimeoutMinutes");
+                Some(Wire::Body(fake_mongo::bytes_of(&hello)))
+            }
+            _ => None,
+        }))
+        .await;
+        connect(&server).await.unwrap_or_else(|e| panic!("{}", e.message));
+    });
+}
+
+/// What stays open (#672, #770): the driver bounds a reply by the `maxMessageSizeBytes` of the
 /// connection's OWN handshake, which the app never sees. A server that announces a real
 /// size to the app's `hello` and 2 GiB in the handshakes passes the check at connect, and
 /// a 256 MiB reply is then read whole. Only a change in the driver's read path closes it.
 #[test]
-#[ignore = "open: the driver's read path is bounded by each connection's own handshake (#672)"]
+#[ignore = "open (#770): the driver's read path is bounded by each connection's own handshake"]
 fn handshake_lying_about_its_limit() {
     in_child("handshake_lying_about_its_limit", || async {
         let server = fake_mongo::start_wire(wire(|name, _| match name {
@@ -332,9 +416,12 @@ fn handshake_lying_about_its_limit() {
         }))
         .await;
         bounded(async {
-            if let Ok(session) = connect(&server).await {
-                let _ = read_page(&session).await;
-            }
+            // Vacuous if the connection failed: the session must have opened, or this
+            // measures nothing (#770).
+            let session = connect(&server)
+                .await
+                .unwrap_or_else(|e| panic!("the session must open: {}", e.message));
+            let _ = read_page(&session).await;
         })
         .await;
     });
