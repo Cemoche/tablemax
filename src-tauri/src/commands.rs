@@ -595,32 +595,44 @@ pub async fn table_ddl(
 
 /// One SQL text per change, values as escaped literals: for display, never executed.
 /// `Invalid` "change <index>: …" (0-based) for the first change that cannot be built.
+/// `database`: the one the table tab was opened on (`WorkspaceInfo.database` then); `Invalid`
+/// (`manager::TAB_ON_OTHER_DATABASE`) when the workspace switched to another one since.
 #[tauri::command]
 pub async fn changes_preview(
     state: State<'_, SessionManager>,
     workspace_id: String,
+    database: Option<String>,
     object: ObjectRef,
     changes: Vec<RowChange>,
 ) -> AppResult<Vec<String>> {
     state
-        .changes_preview(&workspace_id, &object, &changes)
+        .changes_preview_on(&workspace_id, database.as_deref(), &object, &changes)
         .await
 }
 
 /// All changes in one transaction on the browse connection (all or nothing). Without
 /// `confirmed`, refused with `ConfirmationRequired` on a connection whose safe mode wants
 /// writes confirmed (nothing built or run); `Invalid` while another commit of the
-/// workspace runs.
+/// workspace runs. `database`: the one the table tab was opened on; `Invalid`
+/// (`manager::TAB_ON_OTHER_DATABASE`, nothing built or run) when the workspace switched to
+/// another one since, where the connection switches database (#725).
 #[tauri::command]
 pub async fn changes_apply(
     state: State<'_, SessionManager>,
     workspace_id: String,
+    database: Option<String>,
     object: ObjectRef,
     changes: Vec<RowChange>,
     confirmed: bool,
 ) -> AppResult<ApplyOutcome> {
     state
-        .changes_apply(&workspace_id, &object, &changes, confirmed)
+        .changes_apply_on(
+            &workspace_id,
+            database.as_deref(),
+            &object,
+            &changes,
+            confirmed,
+        )
         .await
 }
 
@@ -635,15 +647,18 @@ pub async fn changes_cancel(
 
 /// The exact SQL a structure commit of `ops` would run on the table as it is now, planned
 /// by the backend; never executed. `Invalid` "change <index>: …" (0-based) for the first
-/// change that does not apply.
+/// change that does not apply. `database`: as for `changes_preview`.
 #[tauri::command]
 pub async fn structure_preview(
     state: State<'_, SessionManager>,
     workspace_id: String,
+    database: Option<String>,
     object: ObjectRef,
     ops: Vec<AlterOp>,
 ) -> AppResult<StructurePreview> {
-    state.structure_preview(&workspace_id, &object, &ops).await
+    state
+        .structure_preview_on(&workspace_id, database.as_deref(), &object, &ops)
+        .await
 }
 
 /// Plans `ops` again on the table as it is now and runs them on the browse connection.
@@ -654,18 +669,27 @@ pub async fn structure_preview(
 /// nothing runs. Required with `confirmed`; accepted absent otherwise for now (the commit
 /// then runs unchecked against what was shown), until the Structure view's panel always
 /// sends it (Task 13) and it becomes mandatory. `Invalid` while another commit of the
-/// workspace runs or while it reconnects; cancelled by `changes_cancel`.
+/// workspace runs, while it reconnects or switches database; cancelled by `changes_cancel`.
+/// `database`: as for `changes_apply` (nothing read or run for another database).
 #[tauri::command]
 pub async fn structure_apply(
     state: State<'_, SessionManager>,
     workspace_id: String,
+    database: Option<String>,
     object: ObjectRef,
     ops: Vec<AlterOp>,
     confirmed: bool,
     approved: Option<StructurePreview>,
 ) -> AppResult<StructureOutcome> {
     state
-        .structure_apply(&workspace_id, &object, &ops, confirmed, approved.as_ref())
+        .structure_apply_on(
+            &workspace_id,
+            database.as_deref(),
+            &object,
+            &ops,
+            confirmed,
+            approved.as_ref(),
+        )
         .await
 }
 
@@ -972,7 +996,10 @@ pub struct WindowReady {
 /// The page of the calling window loaded: it holds nothing yet, so whatever the backend
 /// still holds for that window was opened by a page that is gone (a reload, a crashed
 /// webview) and is closed first: workspaces, SQL sessions, transfers, tunnels. Call it
-/// once per page load, before anything opens a workspace.
+/// once per page load, before anything opens a workspace (`src/lib/pageLoad.ts`). The
+/// backend already released the window when the new page started (`lib.rs`,
+/// `on_page_load`), so this closes only what the gone page's last requests opened after
+/// that; it is also how the page learns its window.
 #[tauri::command]
 pub async fn window_ready(
     window: tauri::Window,

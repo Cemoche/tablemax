@@ -168,7 +168,7 @@ test("commit applies toChanges, then clears the tab and bumps applied", async ()
   s().toggleDelete(T, obj, key(2));
   const changes = s().toChanges(T);
   await expect(s().commit(T, "w1", obj)).resolves.toBe(true);
-  expect(ipc.changesApply).toHaveBeenCalledWith("w1", obj, changes, false);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, obj, changes, false);
   expect(s().count(T)).toBe(0);
   expect(s().applied[T]).toBe(1);
   expect(s().committing[T]).toBeFalsy();
@@ -441,8 +441,8 @@ test("a protected connection's refusal asks for confirmation with a fresh previe
   vi.mocked(ipc.changesPreview).mockResolvedValueOnce(["UPDATE one", "DELETE two"]);
   await expect(s().commit(T, "w1", obj)).resolves.toBe(false);
   expect(ipc.changesApply).toHaveBeenCalledTimes(1);
-  expect(ipc.changesApply).toHaveBeenCalledWith("w1", obj, changes, false);
-  expect(ipc.changesPreview).toHaveBeenCalledWith("w1", obj, changes);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, obj, changes, false);
+  expect(ipc.changesPreview).toHaveBeenCalledWith("w1", null, obj, changes);
   expect(s().confirming[T]).toEqual({
     workspaceId: "w1",
     object: obj,
@@ -459,7 +459,7 @@ test("a protected connection's refusal asks for confirmation with a fresh previe
   vi.mocked(ipc.changesApply).mockResolvedValueOnce(ok);
   await expect(s().confirmCommit(T)).resolves.toBe(true);
   expect(ipc.changesApply).toHaveBeenCalledTimes(2);
-  expect(ipc.changesApply).toHaveBeenLastCalledWith("w1", obj, changes, true);
+  expect(ipc.changesApply).toHaveBeenLastCalledWith("w1", null, obj, changes, true);
   expect(s().confirming[T]).toBeUndefined();
   expect(s().count(T)).toBe(0);
   expect(s().applied[T]).toBe(1);
@@ -778,7 +778,7 @@ describe("structure drafts", () => {
     const ops = twoOps().map((e) => e.op);
     vi.mocked(ipc.structureApply).mockResolvedValueOnce(outcome());
     await expect(commit()).resolves.toBe(true);
-    expect(ipc.structureApply).toHaveBeenCalledWith("w1", obj, ops, false, plan(SHOWN));
+    expect(ipc.structureApply).toHaveBeenCalledWith("w1", null, obj, ops, false, plan(SHOWN));
     expect(ipc.changesApply).not.toHaveBeenCalled();
     expect(s().count(T)).toBe(0);
     expect(s().tabs[T].structure).toBeUndefined();
@@ -823,7 +823,7 @@ describe("structure drafts", () => {
     askConfirmation();
     preview(["ALTER TABLE a", "ALTER TABLE b", "ALTER TABLE c"]);
     await expect(commit()).resolves.toBe(false);
-    expect(ipc.structurePreview).toHaveBeenCalledWith("w1", obj, ops);
+    expect(ipc.structurePreview).toHaveBeenCalledWith("w1", null, obj, ops);
     expect(s().confirming[T]).toEqual({
       kind: "structure",
       workspaceId: "w1",
@@ -854,7 +854,7 @@ describe("structure drafts", () => {
     await expect(s().confirmCommit(T)).resolves.toBe(true);
     expect(ipc.structureApply).toHaveBeenCalledTimes(2);
     // Confirmed: with the plan of the question, which the backend must plan again.
-    expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, true, plan(["a", "b"]));
+    expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", null, obj, ops, true, plan(["a", "b"]));
     expect(ipc.structurePreview).toHaveBeenCalledTimes(1);
     expect(ipc.changesApply).not.toHaveBeenCalled();
     expect(s().confirming[T]).toBeUndefined();
@@ -876,7 +876,7 @@ describe("structure drafts", () => {
     });
     vi.mocked(ipc.structureApply).mockResolvedValueOnce(outcome());
     await expect(s().confirmCommit(T)).resolves.toBe(true);
-    expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, true, {
+    expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", null, obj, ops, true, {
       statements: ["ALTER TABLE a"],
       transactional: false,
       notes,
@@ -1100,7 +1100,7 @@ describe("structure drafts", () => {
     expect(approve(["ALTER 2", "COMMENT 2"])).toBe(true);
     await expect(s().commit(T, "w1", obj)).resolves.toBe(true);
     expect(ipc.structureApply).toHaveBeenCalledTimes(1);
-    expect(ipc.structureApply).toHaveBeenCalledWith("w1", obj, ops, false, plan(["ALTER 2", "COMMENT 2"]));
+    expect(ipc.structureApply).toHaveBeenCalledWith("w1", null, obj, ops, false, plan(["ALTER 2", "COMMENT 2"]));
     expect(s().structureReviews[T]).toBeUndefined();
   });
 
@@ -1127,8 +1127,8 @@ describe("structure drafts", () => {
     vi.mocked(ipc.structurePreview).mockResolvedValueOnce(asked);
     await s().commit(T, "w1", obj);
     // Unconfirmed: the very object the panel showed, not a copy rebuilt field by field.
-    expect(vi.mocked(ipc.structureApply).mock.calls[0][4]).toBe(received);
-    expect(JSON.stringify(vi.mocked(ipc.structureApply).mock.calls[0][4])).toBe(text);
+    expect(vi.mocked(ipc.structureApply).mock.calls[0][5]).toBe(received);
+    expect(JSON.stringify(vi.mocked(ipc.structureApply).mock.calls[0][5])).toBe(text);
     // The question keeps the whole plan, notes included.
     const confirm = s().confirming[T];
     expect(confirm.kind === "structure" && confirm.preview).toBe(asked);
@@ -1137,8 +1137,8 @@ describe("structure drafts", () => {
     vi.mocked(ipc.structureApply).mockResolvedValueOnce(outcome());
     await expect(s().confirmCommit(T)).resolves.toBe(true);
     // Confirmed: the very object of the question.
-    expect(vi.mocked(ipc.structureApply).mock.calls[1]).toEqual(["w1", obj, ops, true, asked]);
-    expect(vi.mocked(ipc.structureApply).mock.calls[1][4]).toBe(asked);
+    expect(vi.mocked(ipc.structureApply).mock.calls[1]).toEqual(["w1", null, obj, ops, true, asked]);
+    expect(vi.mocked(ipc.structureApply).mock.calls[1][5]).toBe(asked);
     expect(JSON.stringify(asked)).toBe(text);
     // And nothing can change it on the way.
     expect(Object.isFrozen(asked) && Object.isFrozen(asked.statements) && Object.isFrozen(asked.notes)).toBe(true);
@@ -1204,12 +1204,12 @@ describe("structure drafts", () => {
     preview(["NEW 1", "NEW 2"]);
     approve(["OLD"]);
     await s().commit(T, "w1", obj);
-    expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, false, plan(["OLD"]));
+    expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", null, obj, ops, false, plan(["OLD"]));
     expect(s().confirming[T].statements).toEqual(["NEW 1", "NEW 2"]);
     expect(s().structureReview(T, "w1")?.preview.statements).toEqual(["NEW 1", "NEW 2"]);
     vi.mocked(ipc.structureApply).mockResolvedValueOnce(outcome());
     await expect(s().confirmCommit(T)).resolves.toBe(true);
-    expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", obj, ops, true, plan(["NEW 1", "NEW 2"]));
+    expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", null, obj, ops, true, plan(["NEW 1", "NEW 2"]));
     // A question whose preview is no preview asks nothing.
     s().pageSettled(T, s().epochOf(T), true);
     twoOps();
@@ -1227,6 +1227,8 @@ describe("structure drafts", () => {
       workspaceId: tabId === "far" ? "w2" : "w1",
       title: tabId === "tab2" ? `lines${String.fromCharCode(0x202e)}` : "order_lines",
       pane: tabId === "tab2" ? 1 : 0,
+      database: null,
+      lock: null,
     }));
     try {
       s().toggleDelete("far", obj, key(1));

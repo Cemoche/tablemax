@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, test, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import * as ipc from "../../lib/ipc";
+import { mongoUriPassword } from "../../lib/mongoUri";
 import { strings } from "../../lib/strings";
 import type { ConnectionConfig } from "../../lib/types";
 import { useConnections } from "../../stores/connections";
@@ -2121,9 +2122,9 @@ describe("MongoDB (experimental, #70)", () => {
     const user = userEvent.setup();
     mongoForm();
     await user.clear(uri());
-    // Before the "@" the text cannot be told from host:port yet: it is in the field, never in an attribute.
+    // Before the "@" the text after "alice:" is not a port: it is masked (#651), never in an attribute.
     await user.type(uri(), "mongodb://alice:typed-s3cret");
-    expect(uri().value).toBe("mongodb://alice:typed-s3cret");
+    expect(uri().value).toBe(`mongodb://alice:${"•".repeat("typed-s3cret".length)}`);
     expect(uri().hasAttribute("value")).toBe(false);
     expect(document.body.innerHTML).not.toContain("typed-s3cret");
     // The "@" makes it a password: it leaves the field for Password, the URI and the caret stay usable.
@@ -2174,6 +2175,542 @@ describe("MongoDB (experimental, #70)", () => {
         expect(document.body.innerHTML, pasted).not.toContain(encodeURIComponent(secret));
       }
     }
+  });
+
+  /** Types `text` one key at a time (user-event's `[` and `{` escaped), calling `each` after every key. */
+  const typeEach = async (user: ReturnType<typeof userEvent.setup>, text: string, each: (typed: string) => void) => {
+    let typed = "";
+    for (const ch of text) {
+      await user.keyboard(ch === "[" ? "[[" : ch === "{" ? "{{" : ch);
+      typed += ch;
+      each(typed);
+    }
+  };
+  /** Everything a test can read of the page and the form's stores, as one text. */
+  const everything = () => `${document.body.innerHTML}\n${uri().value}\n${JSON.stringify(localStorage)}\n${JSON.stringify(useConnections.getState())}`;
+
+  test("a password typed before its @ is masked a character at a time and never reaches the DOM (#651)", async () => {
+    const user = userEvent.setup({ delay: null });
+    vi.mocked(ipc.connectionSave).mockImplementation(async (c) => c);
+    mongoForm();
+    await user.clear(uri());
+    await typeEach(user, "mongodb://user:qz", (typed) => {
+      expect(everything(), typed).not.toContain("user:q");
+    });
+    expect(uri().value).toBe("mongodb://user:••");
+    expect(uri().selectionStart).toBe(uri().value.length);
+    // The rest of the password, then its "@": it moves to Password, exactly as typed.
+    await typeEach(user, "9wv-ü:x%40y", (typed) => {
+      expect(uri().value, typed).toBe(`mongodb://user:${"•".repeat(2 + typed.length)}`);
+      expect(everything(), typed).not.toContain("user:qz");
+      if (typed.length > 1) expect(everything(), typed).not.toContain(`qz${typed}`);
+    });
+    await user.keyboard("@db.example.com/shop");
+    expect(uri().value).toBe("mongodb://user@db.example.com/shop");
+    expect(field("Password")).toHaveValue("qz9wv-ü:x@y");
+    expect(everything()).not.toContain("qz9wv");
+    await user.type(field("Name"), "masked");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
+    const [config, password] = lastSaved();
+    expect(password).toBe("qz9wv-ü:x@y");
+    expect(JSON.stringify(config)).not.toContain("qz9wv");
+  });
+
+  test.each([
+    "mongodb://host:27017",
+    "mongodb://host:27017/db",
+    "mongodb://h1:27017,h2:27017/db?replicaSet=rs",
+    "mongodb+srv://cluster.example/db",
+    "mongodb://[::1]:27017",
+    "mongodb://alice@db.example.com:27018/shop",
+  ])("a URI without credentials is never masked, a character at a time: %s (#651)", async (typed) => {
+    const user = userEvent.setup({ delay: null });
+    mongoForm();
+    await user.clear(uri());
+    await typeEach(user, typed, (prefix) => expect(uri().value, prefix).not.toContain("•"));
+    expect(uri().value).toBe(typed);
+    expect(field("Password")).toHaveValue("");
+  });
+
+  const nativeSet = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  /**
+   * One edit as a browser does it: `beforeinput` (cancelable) at the selection [from, to), then,
+   * unless it was cancelled, `result` written into the field and an `input` event. Returns
+   * whether the field cancelled it.
+   */
+  const browserEdit = (
+    inputType: string,
+    from: number,
+    to: number,
+    data: string | null,
+    result?: (value: string) => { value: string; caret: number },
+  ): boolean => {
+    const el = uri();
+    el.focus();
+    el.setSelectionRange(from, to);
+    let cancelled = false;
+    act(() => {
+      cancelled = !el.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType, data }));
+      if (cancelled || !result) return;
+      const out = result(el.value);
+      nativeSet.call(el, out.value);
+      el.setSelectionRange(out.caret, out.caret);
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType, data }));
+    });
+    return cancelled;
+  };
+  /** A plain text field's insertion of `data` over [from, to). */
+  const plainInsert = (from: number, to: number, data: string) => (v: string) => ({
+    value: v.slice(0, from) + data + v.slice(to),
+    caret: from + data.length,
+  });
+  /** The password the field holds: an "@host" typed at the end hands it to Password. */
+  const passwordAfterAt = () => {
+    const end = uri().value.length;
+    browserEdit("insertText", end, end, "@db.example.com", plainInsert(end, end, "@db.example.com"));
+    return field("Password").value;
+  };
+  const at = "mongodb://alice:".length;
+  const maskedForm = (password: string) => {
+    mongoForm();
+    typeUri(`mongodb://alice:${password}`);
+  };
+
+  test("editing inside a masked password: a key in the middle, backspace, a typed •, the ':' deleted (#651)", async () => {
+    const user = userEvent.setup({ delay: null });
+    mongoForm();
+    await user.clear(uri());
+    await user.type(uri(), "mongodb://alice:secret");
+    // A key typed between two masked characters lands there, masked, the caret after it.
+    await user.type(uri(), "X", { initialSelectionStart: at + 3, initialSelectionEnd: at + 3 });
+    expect(uri().value).toBe(`mongodb://alice:${"•".repeat(7)}`);
+    expect(uri().selectionStart).toBe(at + 4);
+    // Backspace inside the mask removes the character before the caret.
+    await user.keyboard("{Backspace}");
+    expect(uri().selectionStart).toBe(at + 3);
+    // A "•" cannot be told from the dots: refused, nothing changes.
+    expect(browserEdit("insertText", at + 3, at + 3, "•")).toBe(true);
+    expect(uri().value).toBe(`mongodb://alice:${"•".repeat(6)}`);
+    expect(passwordAfterAt()).toBe("secret");
+    // Backspace across the boundary (the ":" before a hidden password) takes the hidden text with it:
+    // shown again, it would read as a host name, in clear.
+    cleanup();
+    mongoForm();
+    await user.clear(uri());
+    await user.type(uri(), "mongodb://alice:gone-s3cret");
+    await user.type(uri(), "{Backspace}", { initialSelectionStart: at, initialSelectionEnd: at });
+    expect(uri().value).toBe("mongodb://alice");
+    expect(uri().selectionStart).toBe(at - 1);
+    expect(everything()).not.toContain("gone-s3cret");
+    expect(field("Host")).toHaveValue("alice");
+  });
+
+  test("an edit whose caret does not end it, undo and redo: refused while dots are shown (#651)", () => {
+    maskedForm("pw");
+    // A drop of "x" between the dots: the dropped text would be selected, the caret before it.
+    expect(browserEdit("insertFromDrop", at + 1, at + 1, "x", plainInsert(at + 1, at + 1, "x"))).toBe(true);
+    expect(browserEdit("deleteByDrag", at, at + 1, null)).toBe(true);
+    expect(browserEdit("historyUndo", at + 2, at + 2, null)).toBe(true);
+    expect(browserEdit("historyRedo", at + 2, at + 2, null)).toBe(true);
+    expect(uri().value).toBe("mongodb://alice:••");
+    expect(passwordAfterAt()).toBe("pw");
+  });
+
+  test("an unknown inputType, a replacement, and an edit with no beforeinput: refused, state unchanged (#651)", () => {
+    maskedForm("pw");
+    expect(browserEdit("formatBold", at, at + 2, null)).toBe(true);
+    // A spell checker's or autocomplete's replacement over part of the dots (a plain field: "pXw").
+    expect(browserEdit("insertReplacementText", at + 1, at + 2, "X", plainInsert(at + 1, at + 2, "X"))).toBe(true);
+    // An edit that reaches the field with no cancelable beforeinput (autofill): undone at input.
+    act(() => {
+      nativeSet.call(uri(), "mongodb://alice:•x•");
+      uri().dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertReplacementText" }));
+    });
+    expect(uri().value).toBe("mongodb://alice:••");
+    expect(passwordAfterAt()).toBe("pw");
+  });
+
+  test("a key typed inside an emoji's two dots goes before the emoji: no broken character (#651)", () => {
+    maskedForm("a🔑b");
+    expect(uri().value).toBe("mongodb://alice:••••");
+    browserEdit("insertText", at + 2, at + 2, "x");
+    expect(uri().value).toBe("mongodb://alice:•••••");
+    expect(passwordAfterAt()).toBe("ax🔑b");
+  });
+
+  test.each(["/", "?", "#"])("%s typed inside the dots stays hidden, and so does what follows it (#651)", (ch) => {
+    maskedForm("secret");
+    browserEdit("insertText", at + 3, at + 3, ch);
+    expect(uri().value).toBe(`mongodb://alice:${"•".repeat(7)}`);
+    expect(passwordAfterAt()).toBe(`sec${ch}ret`);
+  });
+
+  test("':,' is hidden; ':12,' reads as a host list and stays in clear (#651)", () => {
+    maskedForm(",pw");
+    expect(uri().value).toBe("mongodb://alice:•••");
+    cleanup();
+    maskedForm("12,pw");
+    expect(uri().value).toBe("mongodb://alice:12,pw");
+  });
+
+  test("once hidden, digits typed there stay hidden: deleted back to nothing, or the one dot replaced (#651)", () => {
+    maskedForm("pw");
+    browserEdit("deleteContentBackward", at + 2, at + 2, null);
+    browserEdit("deleteContentBackward", at + 1, at + 1, null);
+    expect(uri().value).toBe("mongodb://alice:");
+    browserEdit("insertText", at, at, "123");
+    expect(uri().value).toBe("mongodb://alice:•••");
+    expect(field("Port")).not.toHaveValue(123);
+    expect(passwordAfterAt()).toBe("123");
+    cleanup();
+    maskedForm("p");
+    browserEdit("insertText", at, at + 1, "4");
+    expect(uri().value).toBe("mongodb://alice:•");
+    expect(passwordAfterAt()).toBe("4");
+  });
+
+  test("Delete and Ctrl+Backspace inside the dots do what a plain field does (#651)", () => {
+    // A plain field holding "se-cret": Delete after "s" gives "s-cret", Ctrl+Backspace at the end "s-".
+    maskedForm("se-cret");
+    browserEdit("deleteContentForward", at + 1, at + 1, null);
+    expect(uri().value).toBe(`mongodb://alice:${"•".repeat(6)}`);
+    const end = uri().value.length;
+    browserEdit("deleteWordBackward", end, end, null);
+    expect(uri().value).toBe("mongodb://alice:••");
+    expect(passwordAfterAt()).toBe("s-");
+  });
+
+  test("random edits of the dots end with the same text as a plain field, never a • in it (#651)", () => {
+    const alphabet = ["a", "Z", "0", "7", "-", ":", "/", "ü", "🔑", "𝔸", " ", "!", ","];
+    for (const seed of [1, 7, 42]) {
+      let state = seed;
+      const rand = (n: number) => {
+        state = (state * 1103515245 + 12345) % 2147483648;
+        return state % n;
+      };
+      // Code-point boundaries of the model, as UTF-16 offsets.
+      const bounds = (m: string) => {
+        const out = [0];
+        for (const ch of m) out.push(out[out.length - 1] + ch.length);
+        return out;
+      };
+      let model = "x";
+      cleanup();
+      maskedForm(model);
+      for (let step = 0; step < 40; step++) {
+        const b = bounds(model);
+        const i = b[rand(b.length)];
+        const j = b.filter((k) => k >= i)[rand(b.filter((k) => k >= i).length)];
+        // The edits stay inside the password: a backspace at its start would take the ":".
+        let kind = rand(3);
+        if ((kind === 1 && i === j && i === 0) || (kind === 2 && i === j && j === model.length)) kind = 0;
+        if (kind === 0) {
+          const data = alphabet[rand(alphabet.length)] + (rand(2) ? alphabet[rand(alphabet.length)] : "");
+          browserEdit("insertText", at + i, at + j, data);
+          model = model.slice(0, i) + data + model.slice(j);
+        } else if (kind === 1) {
+          browserEdit("deleteContentBackward", at + i, at + j, null);
+          const from = i < j ? i : b[Math.max(0, b.indexOf(i) - 1)];
+          model = model.slice(0, from) + model.slice(j);
+        } else {
+          browserEdit("deleteContentForward", at + i, at + j, null);
+          const to = i < j ? j : b[Math.min(b.length - 1, b.indexOf(j) + 1)];
+          model = model.slice(0, i) + model.slice(to);
+        }
+        expect(uri().value, `seed ${seed} step ${step}`).toBe(`mongodb://alice:${"•".repeat(model.length)}`);
+      }
+      const end = uri().value.length;
+      browserEdit("insertText", end, end, "z");
+      model += "z";
+      const password = passwordAfterAt();
+      expect(password, `seed ${seed}`).toBe(model);
+      expect(password).not.toContain("•");
+    }
+  });
+
+  describe("seeded random edits of the whole URI field, against a plain-string model (#651)", () => {
+    const P = "mongodb://".length;
+    const MASK = "•";
+    const alphabet = ["a", "Z", "0", "7", "-", ":", ":", "/", ",", "ü", "🔑", "𝔸", " ", "!", "•", "@", "?", "#", "1"];
+    const starts = [
+      "mongodb://alice:x",
+      "mongodb://alice@h1:27017,h2:27018/db",
+      "mongodb://h1:27017,h2:2",
+      "mongodb://al:ice",
+      "mongodb://h:12",
+    ];
+    const rng = (seed: number) => {
+      let a = seed >>> 0;
+      return (n: number) => {
+        a = (a + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return (((t ^ (t >>> 14)) >>> 0) % 4294967296) % n;
+      };
+    };
+    const isHigh = (c: number) => c >= 0xd800 && c <= 0xdbff;
+    const isLow = (c: number) => c >= 0xdc00 && c <= 0xdfff;
+    const loneSurrogate = (t: string) => /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(t);
+    const inPair = (t: string, i: number) => i > 0 && i < t.length && isHigh(t.charCodeAt(i - 1)) && isLow(t.charCodeAt(i));
+    /** What a plain field does to its text without the trailing/leading space of a bare URI. */
+    const tidy = (t: string) => {
+      const trimmed = t.trim();
+      return trimmed !== t && !/\s/.test(trimmed) ? trimmed : t;
+    };
+    /** Where a password still being typed starts, by the rule of the PR (first ":" of the host part). */
+    const forcedStart = (t: string): number | null => {
+      const authority = /^[^/?#]*/.exec(t.slice(P))![0];
+      const hostFrom = authority.lastIndexOf("@") + 1;
+      const host = authority.slice(hostFrom);
+      if (host.startsWith("[")) return null;
+      const colon = host.indexOf(":");
+      if (colon < 0 || host.slice(0, colon).includes(",")) return null;
+      if (/^(?:\d{0,5}$|\d{1,5},)/.test(host.slice(colon + 1))) return null;
+      return P + hostFrom + colon + 1;
+    };
+    const input = () => document.getElementById("cf-mongo-uri") as HTMLInputElement;
+    const hiddenStart = (shown: string): number | null => {
+      if (!document.getElementById("cf-mongo-uri-hidden")) return null;
+      let i = shown.length;
+      while (i > 0 && shown[i - 1] === MASK) i--;
+      return i;
+    };
+
+    const run = (seed: number, steps: number) => {
+      const rand = rng(seed);
+      const tag = (step: number, what: string) => `seed ${seed} step ${step} ${what}`;
+      cleanup();
+      mongoForm();
+      let model = starts[seed % starts.length];
+      typeUri(model);
+      for (let step = 0; step < steps; step++) {
+        const shown0 = input().value;
+        const s0 = hiddenStart(shown0);
+        expect(shown0.length, tag(step, "length before")).toBe(model.length);
+        const bounds = [P];
+        for (let i = P; i < model.length; ) {
+          i += isHigh(model.charCodeAt(i)) && i + 1 < model.length ? 2 : 1;
+          bounds.push(i);
+        }
+        const pickAny = () => {
+          const marks = [s0 === null ? model.length : s0 - 1, s0 ?? model.length, model.indexOf(":", P), model.indexOf(":", P) + 1].filter((m) => m >= P && m <= model.length);
+          return rand(4) === 0 ? marks[rand(marks.length)] : P + rand(model.length - P + 1);
+        };
+        const pickBound = () => bounds[rand(bounds.length)];
+        // A hidden field takes any UTF-16 position; a plain one only code-point boundaries.
+        let a = s0 === null ? pickBound() : pickAny();
+        let b = rand(5) < 2 ? (s0 === null ? pickBound() : pickAny()) : a;
+        if (a > b) [a, b] = [b, a];
+        let kind = rand(4); // 0, 1: insert; 2: backspace; 3: delete forward
+        if (kind === 2 && a === b && a <= P) kind = 0;
+        if (kind === 3 && a === b && a >= model.length) kind = 0;
+        const data =
+          kind < 2 ? alphabet[rand(alphabet.length)] + (rand(2) ? alphabet[rand(alphabet.length)] : "") : null;
+        // The range a plain field replaces; a caret inside a pair counts as the pair.
+        let rs = a;
+        let re = b;
+        if (a === b) {
+          if (kind < 2) {
+            if (inPair(model, a)) rs = re = a - 1;
+          } else if (kind === 2) {
+            rs = inPair(model, a) ? a - 1 : a - (a >= 2 && isLow(model.charCodeAt(a - 1)) && isHigh(model.charCodeAt(a - 2)) ? 2 : 1);
+            re = inPair(model, a) ? a + 1 : a;
+          } else {
+            rs = inPair(model, a) ? a - 1 : a;
+            re = inPair(model, a) ? a + 1 : a + (isHigh(model.charCodeAt(a)) && a + 1 < model.length ? 2 : 1);
+          }
+        } else {
+          if (inPair(model, a)) rs = a - 1;
+          if (inPair(model, b)) re = b + 1;
+        }
+        const type = kind < 2 ? "insertText" : kind === 2 ? "deleteContentBackward" : "deleteContentForward";
+        const value0 = model;
+        const cancelled = browserEdit(type, a, b, data, (v) => ({
+          value: v.slice(0, rs) + (data ?? "") + v.slice(re),
+          caret: rs + (data ?? "").length,
+        }));
+        let hiddenPath = false;
+        if (cancelled) {
+          hiddenPath = true;
+          if (data !== null && data.includes(MASK)) {
+            // Refused: nothing changes, in the field or in the model.
+            expect(input().value, tag(step, "refused")).toBe(shown0);
+            continue;
+          }
+          let end = re;
+          if (s0 !== null && rs < s0 && end >= s0) end = model.length; // the ":" goes, the hidden text with it
+          model = model.slice(0, rs) + (data ?? "") + model.slice(end);
+        } else {
+          model = model.slice(0, rs) + (data ?? "") + model.slice(re);
+        }
+        // The password of a URI with an "@" moves to the Password field.
+        const span = mongoUriPassword(model);
+        const pw = span ? model.slice(span.start + 1, span.end) : "";
+        if (span && pw !== "") {
+          const rest = tidy(model.slice(0, span.start) + model.slice(span.end));
+          // What is left may itself end in a password waiting for its "@" (shown as dots).
+          const left = forcedStart(rest) ?? rest.length;
+          const tk = tag(step, `taken, was ${JSON.stringify(value0)} + ${type} ${a},${b} ${JSON.stringify(data)}`);
+          expect(input().value, tk).toBe(rest.slice(0, left) + MASK.repeat(rest.length - left));
+          let decoded = pw;
+          try {
+            decoded = decodeURIComponent(pw);
+          } catch {
+            // as typed
+          }
+          expect(field("Password").value, tag(step, "password taken")).toBe(decoded);
+          expect(decoded.split(MASK).length, tag(step, "bullets in the password")).toBe(pw.split(MASK).length);
+          expect(loneSurrogate(decoded), tag(step, "lone surrogate in the password")).toBe(false);
+          cleanup();
+          mongoForm();
+          model = rest;
+          typeUri(model);
+          continue;
+        }
+        const shown = input().value;
+        const s1 = hiddenStart(shown);
+        const ctx = tag(step, `${JSON.stringify(value0)} + ${type} ${a},${b} ${JSON.stringify(data)} -> ${JSON.stringify(model)} shows ${JSON.stringify(shown)}`);
+        // A plain edit of a field that is not hidden trims a bare URI; an edit of a hidden one does not.
+        if (shown.length !== model.length) {
+          expect(hiddenPath && s1 !== null, `${ctx} trimmed`).toBe(false);
+          expect(shown.length, ctx).toBe(tidy(model).length);
+          model = tidy(model);
+        }
+        expect(loneSurrogate(shown), `${ctx} lone surrogate shown`).toBe(false);
+        expect(shown.length, `${ctx} length`).toBe(model.length);
+        const forced = forcedStart(model);
+        if (forced !== null) {
+          expect(s1, `${ctx} hidden though it must be`).not.toBeNull();
+          expect(s1!, `${ctx} hidden from ${s1}, must be from ${forced}`).toBeLessThanOrEqual(forced);
+        }
+        if (s1 === null) {
+          expect(shown, ctx).toBe(model);
+        } else {
+          expect(model[s1 - 1], `${ctx} no ":" before the dots`).toBe(":");
+          expect(shown.slice(0, s1), `${ctx} clear part`).toBe(model.slice(0, s1));
+          expect(shown.slice(s1), `${ctx} dots`).toBe(MASK.repeat(model.length - s1));
+          const secret = model.slice(s1 - 1);
+          if (secret.length > 3) {
+            const dom = [document.body.innerHTML, ...Array.from(document.querySelectorAll("input,textarea")).map((e) => (e as HTMLInputElement).value)];
+            for (const part of dom) expect(part.includes(secret), `${ctx} hidden text in the DOM`).toBe(false);
+          }
+        }
+      }
+      // The real text is the model: the "@" that closes it hands over exactly the model's password.
+      const shownEnd = input().value;
+      const end = shownEnd.length;
+      browserEdit("insertText", end, end, "@db.example.com", (v) => ({ value: `${v}@db.example.com`, caret: end + 15 }));
+      const probe = `${model}@db.example.com`;
+      const span = mongoUriPassword(probe);
+      const pw = span ? probe.slice(span.start + 1, span.end) : "";
+      if (span && pw !== "") {
+        let decoded = pw;
+        try {
+          decoded = decodeURIComponent(pw);
+        } catch {
+          // as typed
+        }
+        expect(field("Password").value, `seed ${seed} final password`).toBe(decoded);
+        expect(loneSurrogate(field("Password").value), `seed ${seed} lone surrogate`).toBe(false);
+      }
+    };
+    const SEEDS = 50;
+    const GROUPS = 5;
+    for (let g = 0; g < GROUPS; g++) {
+      test(`seeds ${g * (SEEDS / GROUPS) + 1} to ${(g + 1) * (SEEDS / GROUPS)}: 60 edits each, at any position`, () => {
+        for (let seed = g * (SEEDS / GROUPS) + 1; seed <= (g + 1) * (SEEDS / GROUPS); seed++) run(seed, 60);
+      }, 120_000);
+    }
+  });
+
+  test.each([
+    // A ":" typed in the credentials before the hidden part starts the password there.
+    ["mongodb://alice:secret", [[12, 12, ":"]], `mongodb://al:${"•".repeat(10)}`],
+    ["mongodb://:Z", [[10, 10, ":a"]], "mongodb://:•••"],
+    ["mongodb://:secret", [[10, 10, "𝔸:"]], `mongodb://𝔸:${"•".repeat(7)}`],
+    ["mongodb://iZZ0::a", [[11, 11, ":a"]], `mongodb://i:${"•".repeat(7)}`],
+    ["mongodb://𝔸:x", [[12, 12, "#"], [10, 10, ":,"]], `mongodb://:${"•".repeat(6)}`],
+    ["mongodb://al:-,h8db", [[12, 12, "Z:"]], `mongodb://alZ:${"•".repeat(7)}`],
+    // Digits before a hidden ":" are no port: hidden too.
+    ["mongodb://al:secret", [[12, 12, ":12"]], `mongodb://al:${"•".repeat(9)}`],
+    // A ":" in no credentials position leaves the hidden part where it was.
+    ["mongodb://alice:secret", [[12, 12, "/"], [13, 13, ":"]], `mongodb://al/:ice:${"•".repeat(6)}`],
+    ["mongodb://alice:secret", [[10, 10, "["], [11, 11, ":"]], `mongodb://[:alice:${"•".repeat(6)}`],
+    ["mongodb://alice:secret", [[3, 3, ":"]], `mon:godb://alice:${"•".repeat(6)}`],
+  ] as [string, [number, number, string][], string][])("%s, then %j, shows %s (#651)", (start, edits, shown) => {
+    mongoForm();
+    typeUri(start);
+    for (const [from, to, data] of edits) browserEdit("insertText", from, to, data, plainInsert(from, to, data));
+    expect(uri().value).toBe(shown);
+  });
+
+  test("a masked password is not copied, cut or dragged out of the URI field (#651)", async () => {
+    const user = userEvent.setup({ delay: null });
+    mongoForm();
+    await user.clear(uri());
+    await user.type(uri(), "mongodb://alice:secret");
+    uri().setSelectionRange(0, uri().value.length);
+    for (const type of ["copy", "cut", "dragstart"] as const) {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      uri().dispatchEvent(event);
+      expect(event.defaultPrevented, type).toBe(true);
+    }
+    // Outside the mask, the text is copied as usual.
+    uri().setSelectionRange(0, "mongodb".length);
+    const copy = new Event("copy", { bubbles: true, cancelable: true });
+    uri().dispatchEvent(copy);
+    expect(copy.defaultPrevented).toBe(false);
+  });
+
+  test("the URI field says the password is hidden; nothing announces it (#651)", async () => {
+    const user = userEvent.setup({ delay: null });
+    mongoForm();
+    await user.clear(uri());
+    expect(uri()).not.toHaveAccessibleDescription(expect.stringContaining(strings.mongo.passwordHidden));
+    await user.type(uri(), "mongodb://alice:secret");
+    expect(uri()).toHaveAccessibleDescription(expect.stringContaining(strings.mongo.passwordHidden));
+    for (const live of document.querySelectorAll('[aria-live], [role="status"], [role="alert"], [role="log"]')) {
+      expect(live.textContent ?? "").not.toContain("secret");
+    }
+    expect(uri().getAttribute("aria-label") ?? "").not.toContain("secret");
+    expect(uri().getAttribute("title") ?? "").not.toContain("secret");
+  });
+
+  test("IME composition: the field is left alone while composing, masked at its end (#651)", () => {
+    mongoForm();
+    typeUri("mongodb://alice:");
+    const el = uri();
+    el.focus();
+    el.setSelectionRange(at, at);
+    fireEvent.compositionStart(el);
+    act(() => {
+      nativeSet.call(el, "mongodb://alice:ひ");
+      el.setSelectionRange(el.value.length, el.value.length);
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true }));
+    });
+    expect(el.value).toBe("mongodb://alice:ひ");
+    fireEvent.compositionEnd(el);
+    expect(el.value).toBe("mongodb://alice:•");
+    expect(el.selectionStart).toBe(el.value.length);
+    expect(passwordAfterAt()).toBe("ひ");
+  });
+
+  test("blur during a composition: the field is masked again and later edits work (#651)", () => {
+    maskedForm("pw");
+    const el = uri();
+    el.focus();
+    el.setSelectionRange(at + 2, at + 2);
+    fireEvent.compositionStart(el);
+    act(() => {
+      nativeSet.call(el, "mongodb://alice:••ひ");
+      el.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true }));
+    });
+    fireEvent.blur(el);
+    expect(el.value).toBe("mongodb://alice:••");
+    browserEdit("insertText", at + 2, at + 2, "q");
+    expect(el.value).toBe("mongodb://alice:•••");
+    expect(passwordAfterAt()).toBe("pwq");
   });
 
   test("off fields look off; the auth database defaults come from the strings", () => {
