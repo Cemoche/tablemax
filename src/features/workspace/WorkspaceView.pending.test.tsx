@@ -81,7 +81,7 @@ test("Ctrl+S commits the pending changes of the active table tab", async () => {
   render(<View />);
   await userEvent.keyboard("{Control>}s{/Control}");
   await waitFor(() =>
-    expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, object, [{ kind: "insert", values: [] }], false),
+    expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, object, [{ kind: "insert", values: [] }], false),
   );
   await waitFor(() => expect(usePendingChanges.getState().count("t1")).toBe(0));
 });
@@ -226,7 +226,7 @@ test("ctrl_s_commits_structure_changes", async () => {
   await userEvent.keyboard("{Control>}s{/Control}");
   await waitFor(() => expect(p().count("t1")).toBe(0));
   expect(ipc.structureApply).toHaveBeenCalledTimes(1);
-  expect(ipc.structureApply).toHaveBeenCalledWith("w1", null, object, ops, false, shown);
+  expect(ipc.structureApply).toHaveBeenCalledWith("w1", null, null, object, ops, false, shown);
   expect(ipc.changesApply).not.toHaveBeenCalled();
   // Nothing left to commit: Ctrl+S is quiet.
   await userEvent.keyboard("{Control>}s{/Control}");
