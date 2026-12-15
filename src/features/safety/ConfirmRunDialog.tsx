@@ -78,7 +78,7 @@ export function ConfirmRunDialog({
   const modeId = useId();
   const tag = envTag.toUpperCase();
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg/70">
+    <div className="fixed inset-0 z-modal flex items-center justify-center bg-bg/70">
       <div
         ref={dialogRef}
         role="dialog"

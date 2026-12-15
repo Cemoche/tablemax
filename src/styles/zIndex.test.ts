@@ -4,7 +4,7 @@ import { expect, test } from "vitest";
 
 // One stacking scale (#425): the named layers of src/index.css (`z-popover`, `z-modal`,
 // `z-modal-popover`, `z-confirm`, `z-tooltip`, `z-window-edge`). A raw `z-50`, `z-[100]` or
-// inline `zIndex` is refused unless LOCAL (inside a pane, no overlay) or LEGACY says why.
+// inline `zIndex` is refused unless it is LOCAL (inside a pane, never compared with an overlay) and says why.
 // Read as text, like focusRing.test.ts: class strings in the sources.
 
 function sources(dir: string, ext = /\.(ts|tsx)$/, tests = false): string[] {
@@ -48,30 +48,7 @@ const LOCAL: Allowed[] = [
   { file: "src/features/workspace/TabBar.tsx", tokens: ["z-10"], reason: "the tab strip's scroll button over the tabs" },
 ];
 
-/**
- * Overlays still on a raw number, left as they are to keep the diff small while many pull
- * requests touch these files. Each value equals (or sits next to) a layer of the scale; move
- * the file to the named layer the next time it is edited, then remove its entry.
- */
-const LEGACY: Allowed[] = [
-  { file: "src/features/chrome/ConnectionPopover.tsx", tokens: ["z-50"], reason: "toolbar popover, = z-modal; to z-popover" },
-  { file: "src/features/chrome/SafeModeMenu.tsx", tokens: ["z-50", "z-50"], reason: "toolbar menu, = z-modal; to z-popover" },
-  { file: "src/features/documents/ExportDialog.tsx", tokens: ["z-50"], reason: "modal, = z-modal" },
-  { file: "src/features/documents/QueryHistory.tsx", tokens: ["z-30"], reason: "page popover under the modals; to z-popover" },
-  { file: "src/features/grid/FilterSqlPreview.tsx", tokens: ["z-40"], reason: "page popover, = z-popover" },
-  { file: "src/features/grid/PagePopover.tsx", tokens: ["z-30"], reason: "page popover under the modals; to z-popover" },
-  { file: "src/features/grid/QuickLook.tsx", tokens: ["z-50"], reason: "modal, = z-modal" },
-  { file: "src/features/keys/KeyDeleteDialog.tsx", tokens: ["z-50"], reason: "modal, = z-modal" },
-  { file: "src/features/palette/CommandPalette.tsx", tokens: ["z-50"], reason: "modal, = z-modal, last in the document" },
-  { file: "src/features/safety/ConfirmRunDialog.tsx", tokens: ["z-50"], reason: "modal, = z-modal" },
-  { file: "src/features/settings/SettingsDialog.tsx", tokens: ["z-50"], reason: "modal, = z-modal" },
-  { file: "src/features/sidebar/SidebarSearch.tsx", tokens: ["z-50"], reason: "page menu, = z-modal; to z-popover" },
-  { file: "src/features/transfer/TransferCenter.tsx", tokens: ["z-50"], reason: "toolbar popover, = z-modal; to z-popover" },
-  { file: "src/features/workspace/TabList.tsx", tokens: ["z-40"], reason: "page popover, = z-popover" },
-  { file: "src/features/workspace/TabSwitcher.tsx", tokens: ["z-50"], reason: "modal, = z-modal" },
-];
-
-const ALLOWED = [...LOCAL, ...LEGACY];
+const ALLOWED = LOCAL;
 const norm = (f: string) => normalize(f).replace(/\\/g, "/");
 
 
@@ -144,9 +121,6 @@ test("the scale is ordered and each layer has its utility", () => {
   for (const n of LAYERS) {
     expect(css).toContain(`@utility z-${n} { z-index: var(--z-${n}); }`);
   }
-  // The legacy modals and popovers on raw numbers still match their layer.
-  expect(v("modal")).toBe(50);
-  expect(v("popover")).toBe(40);
 });
 
 test("shared primitives carry their layer", () => {
