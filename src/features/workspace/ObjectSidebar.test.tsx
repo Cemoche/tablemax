@@ -921,8 +921,6 @@ function collectionInfo(over: Partial<CollectionInfo> = {}): CollectionInfo {
 
 /** A MongoDB workspace with the flag on. */
 function mongoWorkspace(): Workspace {
-  useFlags.setState({ mongodb: true });
-  onTestFinished(() => useFlags.setState({ mongodb: false }));
   clearStatsTips();
   vi.mocked(ipc.documentsCancel).mockResolvedValue(undefined);
   const mongo: Workspace = { ...workspace, dialect: null, capabilities: NO_SQL };
@@ -1064,15 +1062,14 @@ test("a refused or failed tooltip read says so; a view says what it reads", asyn
   expect(screen.queryByText(/\b0 documents/)).toBeNull();
 });
 
-test("no statistics tooltip without the mongodb flag", async () => {
+test("the statistics tooltip needs no flag: MongoDB is in every build (#76)", async () => {
+  useFlags.setState({ sqlserver: false, redis: false, clickhouse: false });
   vi.mocked(ipc.collectionInfo).mockResolvedValue(collectionInfo());
   const mongo: Workspace = { ...workspace, dialect: null, capabilities: NO_SQL };
   render(<ObjectSidebar workspace={mongo} />);
   const row = await screen.findByRole("treeitem", { name: /^orders$/ });
   await userEvent.hover(row);
-  await new Promise((r) => setTimeout(r, 400));
-  expect(ipc.collectionInfo).not.toHaveBeenCalled();
-  expect(row).toHaveAttribute("data-tooltip-overflow");
+  await waitFor(() => expect(ipc.collectionInfo).toHaveBeenCalled());
 });
 
 // ---- ER diagrams (plan 2026-12-08, Task 11) ----

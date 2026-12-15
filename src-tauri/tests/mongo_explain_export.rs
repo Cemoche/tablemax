@@ -4,7 +4,7 @@
 //! end) and server checks (`$currentOp` of idle cursors) as `root`. Exports run as the
 //! `documents_export` command runs them after its save dialog
 //! (`transfer::documents::start_job`), into a temporary folder.
-//! Needs `TABLEMAX_EXPERIMENTAL=mongodb` and the test stack (`scripts/test-dbs.sh env`).
+//! Needs the test stack (`scripts/test-dbs.sh env`).
 mod common;
 
 use std::path::Path;
