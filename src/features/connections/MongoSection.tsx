@@ -361,7 +361,7 @@ export function MongoHostsRow({ cfg, onPatch }: RowsProps) {
 }
 
 /**
- * Authentication (auth database and mechanism, the LDAP-without-TLS warning), replica set
+ * Authentication (auth database and mechanism, the LDAP-password warning), replica set
  * and advanced options: the MongoDB lines after Database.
  */
 export function MongoSection({ cfg, onPatch }: RowsProps) {
@@ -415,9 +415,9 @@ export function MongoSection({ cfg, onPatch }: RowsProps) {
           </select>
         </div>
       </div>
-      {plain && cfg.ssl.mode === "disable" && (
+      {plain && cfg.ssl.mode !== "verifyFull" && (
         <NoteRow role="note" tone="text-warning">
-          {strings.mongo.ldapCleartext}
+          {cfg.ssh ? strings.mongo.ldapUnverifiedSsh : strings.mongo.ldapUnverified}
         </NoteRow>
       )}
       <div data-form-row="" className={rowClass}>

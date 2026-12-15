@@ -323,7 +323,7 @@ const richGraph = (names: { orders?: string; users?: string } = {}): SchemaGraph
   };
 };
 
-const area = () => screen.getByRole("group", { name: C.area });
+const area = () => screen.getByRole("listbox", { name: /^Diagram of schema / });
 const viewOf = () => useDiagramViews.getState().getView("d1");
 const frame = () => act(() => void env.flush());
 
@@ -392,7 +392,7 @@ test("laying_out_state_is_shown", async () => {
   render(<DiagramTab workspace={ws()} tab={TAB} />);
   await waitFor(() => expect(status()).toHaveTextContent(C.layingOut));
   // No canvas under it, and the layout can be stopped.
-  expect(screen.queryByRole("group", { name: C.area })).toBeNull();
+  expect(screen.queryByRole("listbox", { name: /^Diagram of schema / })).toBeNull();
   await user.click(button(S.cancel));
   expect(runs[0].signal.aborted).toBe(true);
   expect(status()).toHaveTextContent(C.layoutCancelled);
@@ -415,7 +415,7 @@ test("a_layout_that_fails_is_an_error_with_retry", async () => {
   vi.mocked(runLayout).mockRejectedValueOnce(new DOMException("could not be cloned", "DataCloneError"));
   render(<DiagramTab workspace={ws()} tab={TAB} />);
   expect(await screen.findByRole("alert")).toHaveTextContent(C.layoutFailed);
-  expect(screen.queryByRole("group", { name: C.area })).toBeNull();
+  expect(screen.queryByRole("listbox", { name: /^Diagram of schema / })).toBeNull();
   await userEvent.setup().click(button(S.retry));
   await waitFor(() => expect(area()).toBeInTheDocument());
   expect(screen.queryByRole("alert")).toBeNull();
@@ -426,7 +426,7 @@ test("an_empty_schema_says_so", async () => {
   vi.mocked(ipc.schemaGraph).mockResolvedValue(graph(0, 0));
   render(<DiagramTab workspace={ws()} tab={TAB} />);
   await waitFor(() => expect(status()).toHaveTextContent(C.empty));
-  expect(screen.queryByRole("group", { name: C.area })).toBeNull();
+  expect(screen.queryByRole("listbox", { name: /^Diagram of schema / })).toBeNull();
   expect(runLayout).not.toHaveBeenCalled();
   expect(button(S.reload)).toBeInTheDocument();
 });
@@ -549,10 +549,17 @@ test("names_from_the_database_are_text_in_the_page", async () => {
     });
     expect(open.querySelector("img")).toBeNull();
     expect((open.textContent ?? "").length).toBeLessThan(300);
+    // The keyboard's option for the table clicked: a bounded text node too.
+    const option = within(area()).getByRole("option");
+    expect(option.children).toHaveLength(0);
+    expect((option.textContent ?? "").length).toBeLessThan(600);
   }
   expect(document.querySelector("img")).toBeNull();
-  // The canvas's own name says counts only.
-  expect(document.querySelector("canvas")).toHaveAccessibleName(strings.diagram.scene.canvasLabel(2, 3));
+  // The canvas is hidden; the area's name says the schema and the counts only.
+  expect(document.querySelector("canvas")).toHaveAttribute("aria-hidden", "true");
+  expect(screen.getByRole("listbox", { name: /^Diagram of schema / }).getAttribute("aria-label")).toMatch(
+    /: 2 tables, 3 relationships$/,
+  );
 });
 
 // closeTab and closeWorkspace drop the view BEFORE the tab leaves the store, so the canvas

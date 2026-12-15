@@ -13,7 +13,13 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   JSON5 read as Extended JSON, `$where` / `$function` / `$accumulator` refused, "filter by
   this value"; `query.rs`: the document reads of `DocumentSession` — a page of a `find`
   capped in documents and bytes, bounded count, sampled field names, one document by its
-  typed `_id` — each with a `maxTimeMS` and cancellable per collection). `keyvalue.rs`:
+  typed `_id` — each with a `maxTimeMS` and cancellable per collection). `mod.rs`: `connect_mongo`
+  runs `hello` and `buildInfo` on one explicit session kept out of the session pool until the
+  connect is over (a refused server then gets no `endSessions`), under a time bound, and
+  `check_hello` refuses a server older than 4.4 or announcing a `maxMessageSizeBytes` over
+  48,000,000: PARTIAL, it only stops us going on using such a server (the app's `hello`, the
+  authentication replies and the monitors' heartbeats are already read under the limit the
+  server's own handshake announced; open, #770). `keyvalue.rs`:
   the key-value family (`KeyValueSession`, its wire types); `redis/` (redis-rs without
   any TLS feature, experimental): `stream.rs` opens the stream itself (`Route`: TCP or an
   SSH channel, no listener; TLS by tokio-rustls, no `Prefer`) and checks every reply
@@ -180,6 +186,16 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   kind of session or job kept anywhere else must register there or extend
   `SessionManager::ids_of_other_windows`. A workspace is inserted in one place only
   (`Opening::settle`, with its owner).
+  `ipc_boundary.rs` — the panic boundary around the guard (#579): every call is answered;
+  one whose command panics is rejected with `AppError::internal()` (`Io`, fixed
+  `INTERNAL_ERROR`, never the panic's text), and `SessionManager::quarantine` marks what it
+  named lost (browse connections rebuilt, SQL sessions closed, later calls on them
+  `ConnectionLost`). A `JoinError` becomes an `AppError` through `From` (same fixed text;
+  `error::tests::no_join_error_is_formatted_into_an_error` scans the sources), except a grid
+  commit's, which is `COMMIT_INTERRUPTED` (outcome unknown). Work a command spawns and does
+  not wait for must report its own failure (transfers: `FinalEvent`); `plugin:*` commands do
+  not go through it (#723). It relies on `ipc::Invoke` / `webview::InvokeRequest`, which
+  Tauri does not promise to keep: re-check it with any tauri upgrade.
 
 A new command = function in `commands.rs` + entry in `tauri::generate_handler!` in
 `lib.rs` + wrapper in `src/lib/ipc.ts` + types in `src/lib/types.ts` (and
