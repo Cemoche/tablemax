@@ -119,7 +119,7 @@ export function ConnectionPopover({ workspace, cfg, align, onClose, onEditConnec
       role="dialog"
       aria-label={p.label}
       tabIndex={-1}
-      className={`absolute top-full z-50 mt-1.5 w-80 rounded-lg border border-pill-border bg-content p-3 font-sans text-sm whitespace-normal text-text shadow-lg outline-none ${
+      className={`absolute top-full z-popover mt-1.5 w-80 rounded-lg border border-pill-border bg-content p-3 font-sans text-sm whitespace-normal text-text shadow-lg outline-none ${
         align === "center" ? "left-1/2 -translate-x-1/2" : "left-0"
       }`}
     >
