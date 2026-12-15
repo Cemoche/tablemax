@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import viteConfig from "../vite.config.ts";
@@ -35,5 +35,45 @@ describe("vite.config.ts woff2-only fonts", () => {
 
   it("leaves other stylesheets alone", () => {
     expect(plugin.transform(css, "/app/src/index.css")).toBeNull();
+  });
+});
+
+// #376: the data font is bundled from @fontsource/jetbrains-mono; every imported face must exist
+// with its file, and the italic faces (NULL / DEFAULT placeholders in the grid) must be real ones.
+describe("bundled JetBrains Mono faces (src/main.tsx)", () => {
+  const root = join(import.meta.dirname, "..");
+  const pkg = join(root, "node_modules/@fontsource/jetbrains-mono");
+  const main = readFileSync(join(root, "src/main.tsx"), "utf8");
+  const imports = [...main.matchAll(/^import "@fontsource\/jetbrains-mono\/([\w-]+\.css)";/gm)].map((m) => m[1]);
+
+  const faces = imports.flatMap((file) => {
+    const css = readFileSync(join(pkg, file), "utf8");
+    return [...css.matchAll(/@font-face\s*{([^}]*)}/g)].map((m) => ({
+      file,
+      style: /font-style:\s*(\w+)/.exec(m[1])?.[1],
+      weight: /font-weight:\s*(\d+)/.exec(m[1])?.[1],
+      display: /font-display:\s*(\w+)/.exec(m[1])?.[1],
+      urls: [...m[1].matchAll(/url\(([^)]*)\)/g)].map((u) => u[1]),
+    }));
+  });
+
+  it.each([
+    ["normal", "400"],
+    ["normal", "500"],
+    ["italic", "400"],
+  ])("declares the %s %s face for latin and latin-ext", (style, weight) => {
+    const files = faces.filter((f) => f.style === style && f.weight === weight).map((f) => f.file);
+    expect(files.sort()).toEqual([`latin-${weight}${style === "italic" ? "-italic" : ""}.css`, `latin-ext-${weight}${style === "italic" ? "-italic" : ""}.css`].sort());
+  });
+
+  it("gives every face a font-display and a woff2 file that exists", () => {
+    expect(faces.length).toBeGreaterThan(0);
+    for (const f of faces) {
+      expect(f.display).toBe("swap");
+      const woff2 = f.urls.find((u) => u.endsWith(".woff2"));
+      expect(woff2, f.file).toBeDefined();
+      expect(existsSync(join(pkg, woff2)), `${f.file}: ${woff2}`).toBe(true);
+      expect(f.urls.every((u) => u.startsWith("./files/")), "no remote font URL").toBe(true);
+    }
   });
 });
