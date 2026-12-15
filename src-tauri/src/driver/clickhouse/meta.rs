@@ -40,6 +40,15 @@ pub fn catalog_sql() -> String {
 pub const TOTAL_ROWS_SQL: &str = "SELECT total_rows FROM system.tables \
      WHERE database = {p1:String} AND name = {p2:String}";
 
+/// Row policies the user can see: any of them makes `total_rows` untrustworthy (it ignores
+/// them). Reading the list needs a right (`SHOW ROW POLICIES`): a refusal counts as "maybe".
+pub const ROW_POLICIES_SQL: &str = "SELECT count() FROM system.row_policies";
+
+/// Active parts of `{p1:String}.{p2:String}` holding lightweight-deleted rows, which
+/// `total_rows` may still count until a merge.
+pub const LIGHTWEIGHT_DELETED_PARTS_SQL: &str = "SELECT count() FROM system.parts \
+     WHERE database = {p1:String} AND table = {p2:String} AND active AND has_lightweight_delete";
+
 /// The current database of a session that did not name one.
 pub const CURRENT_DATABASE_SQL: &str = "SELECT currentDatabase()";
 

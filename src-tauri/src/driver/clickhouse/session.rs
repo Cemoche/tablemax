@@ -25,7 +25,12 @@
 //! connection to the address each one reached (through SSH: the tunnel), without any
 //! server session and without `readonly`: a query that has sent nothing yet, or one of a
 //! `readonly = 1` user, is not stopped by the abort alone. `query_cancellable` arms a
-//! canceller for its own request only.
+//! canceller for its own request only. On 25.8 the `KILL QUERY … WHERE` needs
+//! `SELECT(query_id, user, query) ON system.processes`, even for the user's own queries
+//! (verified: code 497 without it). A user without that right gets `Cancelled` at once and a
+//! cancel that fails with the server's refusal; its query runs on server side until it ends
+//! (at level 0 or 2 the server stops a read when its client goes away, through
+//! `readonly=2` and `cancel_http_readonly_queries_on_client_close=1`).
 //!
 //! # What is not here yet
 //!
@@ -61,6 +66,9 @@ use crate::value::{CellValue, MAX_RESULT_ROWS, filtered_count_cap};
 /// The format of every result (spec §6.2).
 pub const FORMAT: &str = "TabSeparatedWithNamesAndTypes";
 
+/// How long `close()` waits for the `KILL QUERY` of what was running.
+pub const CLOSE_KILL_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// The probe sent at connection, without any setting (spec §6.4).
 pub const PROBE_SQL: &str = "SELECT version(), currentUser(), currentDatabase(), \
      toUInt8(getSetting('readonly'))";
@@ -84,18 +92,22 @@ pub enum RequestKind {
 /// | setting | level 0 | level 2 | level 1 |
 /// |---|---|---|---|
 /// | `cancel_http_readonly_queries_on_client_close=1` | every kind | every kind | none |
-/// | `readonly=2` | `Internal`, `UserRead` | (already) | none |
+/// | `readonly=2` | `Internal`, `UserRead` | `Internal`, `UserRead` | none |
 /// | `stream_like_engine_allow_direct_select=0` | `Internal` | `Internal` | none |
 /// | `default_format=TabSeparatedWithNamesAndTypes` | `UserRead`, `UserWrite` | same | none |
 ///
 /// A level 1 user may not change any setting (code 164): nothing is sent, and the format
 /// goes in the SQL. A level the server never reports (above 2) is treated as 1: nothing.
+/// `readonly=2` is sent at level 2 too (a level 2 user may send it): the level is read once
+/// at connection, and a read must stay guarded if an administrator lowers it meanwhile.
+/// For the same reason Task 9's `UserRead` must not rely on the cached level to skip the
+/// guard.
 pub fn settings_for(kind: RequestKind, server_readonly: u8) -> Vec<(&'static str, String)> {
     if !matches!(server_readonly, 0 | 2) {
         return Vec::new();
     }
     let mut out = vec![("cancel_http_readonly_queries_on_client_close", "1".to_string())];
-    if server_readonly == 0 && matches!(kind, RequestKind::Internal | RequestKind::UserRead) {
+    if matches!(kind, RequestKind::Internal | RequestKind::UserRead) {
         out.push(("readonly", "2".to_string()));
     }
     if kind == RequestKind::Internal {
@@ -452,7 +464,8 @@ impl ClickHouseSession {
         let end = loop {
             match resp.next_chunk(signal).await? {
                 Chunk::Data(bytes) => {
-                    dec.push(&bytes)?;
+                    dec.push(&bytes)
+                        .map_err(|e| self.client.redact_password(e))?;
                     rows.extend(dec.take_rows());
                     if dec.is_full() {
                         break BodyEnd::Abandoned;
@@ -464,7 +477,12 @@ impl ClickHouseSession {
         };
         // An abandoned response closes its connection (never pooled half read).
         drop(resp);
-        let (columns, rest) = dec.finish(end, tag.as_deref())?;
+        // The decoder's errors quote what the server wrote in a 200 body (a mid-stream
+        // exception can echo the query): the password out, as the transport does for the
+        // other answers.
+        let (columns, rest) = dec
+            .finish(end, tag.as_deref())
+            .map_err(|e| self.client.redact_password(e))?;
         rows.extend(rest);
         Ok(ResultSet {
             columns,
@@ -475,6 +493,34 @@ impl ClickHouseSession {
 
     fn schema_or_current<'a>(&'a self, schema: Option<&'a str>) -> &'a str {
         schema.unwrap_or_else(|| self.current_database())
+    }
+
+    /// Whether `total_rows` of `db.table` counts exactly the rows this user reads: no row
+    /// policy on the server (it filters reads, never `total_rows`, which would also show a
+    /// restricted user the unfiltered count) and no part with lightweight-deleted rows (still
+    /// counted until a merge). A check the server refuses (no right to list row policies)
+    /// is a no: the capped count is right whatever the reason.
+    async fn total_rows_is_visible(&self, db: &str, table: &str) -> AppResult<bool> {
+        for (sql, params) in [
+            (meta::ROW_POLICIES_SQL, Vec::new()),
+            (
+                meta::LIGHTWEIGHT_DELETED_PARTS_SQL,
+                vec![db.to_string(), table.to_string()],
+            ),
+        ] {
+            match self.metadata(sql, params).await {
+                Ok(rows) => {
+                    if rows.first().and_then(|r| r.first()).and_then(meta::count) != Some(0) {
+                        return Ok(false);
+                    }
+                }
+                Err(e) if matches!(e.kind, ErrorKind::Query | ErrorKind::Auth) => {
+                    return Ok(false);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(true)
     }
 
     async fn metadata(&self, sql: &str, params: Vec<String>) -> AppResult<Vec<Vec<CellValue>>> {
@@ -507,8 +553,8 @@ impl SessionBase for ClickHouseSession {
     }
 
     /// `system.tables.total_rows` where the engine keeps it (the `MergeTree` family:
-    /// exact and free, whatever the threshold), else a count capped above
-    /// `exact_threshold`.
+    /// exact and free, whatever the threshold) and it is what the user sees
+    /// ([`Self::total_rows_is_visible`]), else a count capped above `exact_threshold`.
     async fn count_rows(&self, obj: &ObjectRef, exact_threshold: u64) -> AppResult<RowCount> {
         let db = self.schema_or_current(obj.schema.as_deref()).to_string();
         let rows = self
@@ -517,7 +563,9 @@ impl SessionBase for ClickHouseSession {
         let Some(row) = rows.first() else {
             return Err(AppError::new(ErrorKind::NotFound, "table not found"));
         };
-        if let Some(n) = row.first().and_then(meta::count) {
+        if let Some(n) = row.first().and_then(meta::count)
+            && self.total_rows_is_visible(&db, &obj.name).await?
+        {
             return Ok(RowCount::Exact(n));
         }
         let info = TableInfo {
@@ -548,13 +596,15 @@ impl SessionBase for ClickHouseSession {
         })
     }
 
-    /// Aborts what runs (without a kill: the server stops a read whose client went away,
-    /// and a later cancel is no longer possible anyway) and closes the idle connections.
+    /// Aborts what runs, asks the server to stop it (best effort, at most
+    /// [`CLOSE_KILL_LIMIT`]: a `readonly = 1` user's read is not stopped by the abort
+    /// alone, no setting can make it so) and closes the idle connections.
     async fn close(&self) -> AppResult<()> {
         self.lost.store(true, Ordering::SeqCst);
-        for (_, handle) in self.running.all() {
-            handle.abort();
-        }
+        let running = self.running.all();
+        // The aborts happen before the first await: the kill only follows them.
+        let kill = abort_and_kill(&self.client, self.server_readonly, running);
+        let _ = tokio::time::timeout(CLOSE_KILL_LIMIT, kill).await;
         self.client.close_idle();
         Ok(())
     }
@@ -648,9 +698,9 @@ mod tests {
         let format = "default_format=TabSeparatedWithNamesAndTypes";
         let cases: &[(RequestKind, u8, &[&str])] = &[
             (Internal, 0, &[cancel, ro, stream]),
-            (Internal, 2, &[cancel, stream]),
+            (Internal, 2, &[cancel, ro, stream]),
             (UserRead, 0, &[cancel, ro, format]),
-            (UserRead, 2, &[cancel, format]),
+            (UserRead, 2, &[cancel, ro, format]),
             (UserWrite, 0, &[cancel, format]),
             (UserWrite, 2, &[cancel, format]),
             (Kill, 0, &[cancel]),

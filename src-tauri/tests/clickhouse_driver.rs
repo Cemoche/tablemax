@@ -236,8 +236,57 @@ async fn counts_exact_from_total_rows_and_capped_for_views() {
         );
         let e = s.count_rows(&obj(&db, "missing"), 100).await.unwrap_err();
         assert_eq!(e.kind, ErrorKind::NotFound);
+
+        // Lightweight-deleted rows: never counted, whatever `total_rows` says before a
+        // merge.
+        run(&c, &format!("DELETE FROM {db}.events WHERE id < 2")).await;
+        let total = run(
+            &c,
+            &format!("SELECT total_rows FROM system.tables WHERE database = '{db}' AND name = 'events'"),
+        )
+        .await;
+        eprintln!("25.8 observation: total_rows after a lightweight DELETE of 2 of 5 rows = {}", total.trim());
+        assert_eq!(
+            s.count_rows(&obj(&db, "events"), 100).await.unwrap(),
+            RowCount::Exact(3)
+        );
         drop_db(&c, &db).await;
     }
+}
+
+/// A row policy filters what the `reader` reads, never `total_rows`: the count it gets is
+/// the rows it sees, and the unfiltered count is not shown to it.
+#[tokio::test]
+async fn row_policy_count_is_what_the_user_sees() {
+    let url = clickhouse_urls().remove(0);
+    let c = admin(&url);
+    let t = unique("tmx_ch");
+    run(
+        &c,
+        &format!("CREATE TABLE tablemax_test.{t} (id UInt64) ENGINE = MergeTree ORDER BY id"),
+    )
+    .await;
+    run(&c, &format!("INSERT INTO tablemax_test.{t} SELECT number FROM numbers(5)")).await;
+    run(
+        &c,
+        &format!("CREATE ROW POLICY {t}_p ON tablemax_test.{t} USING id < 2 TO reader"),
+    )
+    .await;
+    let reader = connect(&clickhouse_reader_url()).await;
+    let total = run(
+        &c,
+        &format!("SELECT total_rows FROM system.tables WHERE database = 'tablemax_test' AND name = '{t}'"),
+    )
+    .await;
+    eprintln!("25.8 observation: total_rows under a row policy that lets the reader see 2 of 5 = {}", total.trim());
+    let got = reader.count_rows(&obj("tablemax_test", &t), 100).await;
+    let owner_got = connect(&url).await.count_rows(&obj("tablemax_test", &t), 100).await;
+    run(&c, &format!("DROP ROW POLICY {t}_p ON tablemax_test.{t}")).await;
+    run(&c, &format!("DROP TABLE tablemax_test.{t} SYNC")).await;
+    assert_eq!(got.unwrap(), RowCount::Exact(2));
+    // The owner is not named by the policy: what it reads, never more.
+    eprintln!("25.8 observation: owner count under the reader's policy = {owner_got:?}");
+    assert!(matches!(owner_got.unwrap(), RowCount::Exact(n) if n <= 5));
 }
 
 /// The `readonly = 1` user lists and counts: the server would refuse any setting (code
@@ -266,7 +315,7 @@ async fn readonly_user_lists_and_counts_without_settings() {
     let cat = s.catalog(None).await.unwrap();
     assert!(cat.tables.iter().any(|t| t.name == merge));
     assert_eq!(
-        s.count_rows(&obj("tablemax_test", &merge), 1).await.unwrap(),
+        s.count_rows(&obj("tablemax_test", &merge), 100).await.unwrap(),
         RowCount::Exact(4)
     );
     assert_eq!(
@@ -440,8 +489,8 @@ async fn cancel_aborts_and_kills_a_slow_read() {
         let marker = uuid::Uuid::new_v4().simple().to_string();
         // Sends nothing until it ends (20 s): only the abort and the kill stop it.
         let sql = format!(
-            "SELECT count() FROM (SELECT sleepEachRow(0.5) FROM numbers(40) \
-             SETTINGS max_block_size = 1) /* {marker} */"
+            "SELECT sum(sleepEachRow(0.5)) FROM numbers(40) \
+             SETTINGS max_block_size = 1 /* {marker} */"
         );
         let task = {
             let s = s.clone();
@@ -483,5 +532,244 @@ async fn cancel_aborts_and_kills_a_slow_read() {
         assert_eq!(rs.rows, vec![vec![CellValue::Int(1)]]);
         // A cancel with nothing running is a no-op.
         s.canceller().cancel().await.unwrap();
+    }
+}
+
+/// A table of `tablemax_test` big enough for a slow read by the `reader`, who may send no
+/// setting: `sleepEachRow(0.00004)` stays under the server's 3 s of sleep per block (a
+/// block is at most 65 409 rows) and the read lasts several seconds over 1 000 000 rows.
+async fn slow_table(c: &HttpClient) -> String {
+    let t = unique("tmx_ch_slow");
+    run(
+        c,
+        &format!("CREATE TABLE tablemax_test.{t} (n UInt64) ENGINE = MergeTree ORDER BY n"),
+    )
+    .await;
+    run(c, &format!("INSERT INTO tablemax_test.{t} SELECT number FROM numbers(1000000)")).await;
+    t
+}
+
+fn slow_read(table: &str, marker: &str) -> Statement {
+    Statement {
+        sql: format!("SELECT sum(sleepEachRow(0.00004)) FROM tablemax_test.{table} /* {marker} */"),
+        params: Vec::new(),
+    }
+}
+
+async fn wait_running(c: &HttpClient, marker: &str) {
+    let started = Instant::now();
+    while running_with(c, marker).await == 0 {
+        assert!(started.elapsed() < Duration::from_secs(10), "never started");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn wait_gone(c: &HttpClient, marker: &str, since: Instant, what: &str) {
+    while running_with(c, marker).await > 0 {
+        assert!(
+            since.elapsed() < Duration::from_secs(2),
+            "still running on the server 2 s after the {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A `readonly = 1` user like `reader` that may also read `system.processes`, which
+/// `KILL QUERY … WHERE` needs on 25.8 even for the user's own queries. Its URL.
+async fn level_one_killer(c: &HttpClient) -> (String, String) {
+    let u = unique("tmx_ch_ro");
+    for sql in [
+        format!("CREATE USER {u} IDENTIFIED WITH plaintext_password BY 'tablemax' SETTINGS readonly = 1"),
+        format!("GRANT SELECT ON tablemax_test.* TO {u}"),
+        format!("GRANT SELECT(query_id, user, query) ON system.processes TO {u}"),
+    ] {
+        run(c, &sql).await;
+    }
+    let url = clickhouse_reader_url().replacen("reader:", &format!("{u}:"), 1);
+    (u, url)
+}
+
+/// A `readonly = 1` user sends no setting, so the abort alone does not stop its query on
+/// the server: only the `KILL QUERY` does (spec §6.8), given the right to read
+/// `system.processes`.
+#[tokio::test]
+async fn level_one_cancel_is_a_kill() {
+    let url = clickhouse_urls().remove(0);
+    let c = admin(&url);
+    let table = slow_table(&c).await;
+    let (user, user_url) = level_one_killer(&c).await;
+    let s = Arc::new(connect(&user_url).await);
+    assert_eq!(s.server_readonly(), 1);
+    let marker = uuid::Uuid::new_v4().simple().to_string();
+    let task = {
+        let (s, stmt) = (s.clone(), slow_read(&table, &marker));
+        tokio::spawn(async move { s.query(&stmt).await })
+    };
+    wait_running(&c, &marker).await;
+    let cancel_at = Instant::now();
+    let killed = s.canceller().cancel().await;
+    let out = tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("the query returns within 1 s of the cancel")
+        .unwrap();
+    assert_eq!(out.unwrap_err().kind, ErrorKind::Cancelled);
+    if let Err(e) = &killed {
+        eprintln!("25.8 observation: the reader's KILL was refused: {:?} {}", e.kind, e.message);
+    }
+    killed.expect("a readonly = 1 user with the grant may kill its own query");
+    wait_gone(&c, &marker, cancel_at, "cancel").await;
+    run(&c, &format!("DROP USER {user}")).await;
+    run(&c, &format!("DROP TABLE tablemax_test.{table} SYNC")).await;
+}
+
+/// Without the right to read `system.processes` (the test's `reader`), 25.8 refuses the
+/// `KILL QUERY` (code 497): the call still returns `Cancelled` at once, the cancel says it
+/// failed, and the read goes on on the server (nothing else can stop it over HTTP).
+#[tokio::test]
+async fn level_one_cancel_without_the_grant_is_reported() {
+    let url = clickhouse_urls().remove(0);
+    let c = admin(&url);
+    let table = slow_table(&c).await;
+    let s = Arc::new(connect(&clickhouse_reader_url()).await);
+    let marker = uuid::Uuid::new_v4().simple().to_string();
+    let task = {
+        let (s, stmt) = (s.clone(), slow_read(&table, &marker));
+        tokio::spawn(async move { s.query(&stmt).await })
+    };
+    wait_running(&c, &marker).await;
+    let e = s.canceller().cancel().await.unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Query, "{}", e.message);
+    assert!(e.message.contains("system.processes"), "{}", e.message);
+    let out = tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("the query returns within 1 s of the cancel")
+        .unwrap();
+    assert_eq!(out.unwrap_err().kind, ErrorKind::Cancelled);
+    run(
+        &c,
+        &format!("KILL QUERY WHERE position(query, '{marker}') > 0 AND position(query, 'KILL') = 0 SYNC"),
+    )
+    .await;
+    run(&c, &format!("DROP TABLE tablemax_test.{table} SYNC")).await;
+}
+
+/// `close()` of a `readonly = 1` session (with the grant) stops its running read on the server too, and
+/// returns quickly.
+#[tokio::test]
+async fn level_one_close_kills_what_runs() {
+    let url = clickhouse_urls().remove(0);
+    let c = admin(&url);
+    let table = slow_table(&c).await;
+    let (user, user_url) = level_one_killer(&c).await;
+    let s = Arc::new(connect(&user_url).await);
+    let marker = uuid::Uuid::new_v4().simple().to_string();
+    let task = {
+        let (s, stmt) = (s.clone(), slow_read(&table, &marker));
+        tokio::spawn(async move { s.query(&stmt).await })
+    };
+    wait_running(&c, &marker).await;
+    let closed_at = Instant::now();
+    s.close().await.unwrap();
+    assert!(closed_at.elapsed() < Duration::from_secs(3), "close is bounded");
+    let out = task.await.unwrap();
+    assert_eq!(out.unwrap_err().kind, ErrorKind::Cancelled);
+    wait_gone(&c, &marker, closed_at, "close").await;
+    run(&c, &format!("DROP USER {user}")).await;
+    run(&c, &format!("DROP TABLE tablemax_test.{table} SYNC")).await;
+}
+
+/// `query_cancellable` stops its own request only: another read of the same session goes
+/// on.
+#[tokio::test]
+async fn query_cancellable_stops_only_its_own_request() {
+    use tablemax_lib::driver::cancel::StatementCancel;
+    let url = clickhouse_urls().remove(0);
+    let c = admin(&url);
+    let table = slow_table(&c).await;
+    let (user, user_url) = level_one_killer(&c).await;
+    let s = Arc::new(connect(&user_url).await);
+    let (mine, other) = (
+        uuid::Uuid::new_v4().simple().to_string(),
+        uuid::Uuid::new_v4().simple().to_string(),
+    );
+    let cancel = StatementCancel::default();
+    let first = {
+        let (s, stmt, cancel) = (s.clone(), slow_read(&table, &mine), cancel.clone());
+        tokio::spawn(async move { s.query_cancellable(&stmt, &cancel).await })
+    };
+    let second = {
+        let (s, stmt) = (s.clone(), slow_read(&table, &other));
+        tokio::spawn(async move { s.query(&stmt).await })
+    };
+    wait_running(&c, &mine).await;
+    wait_running(&c, &other).await;
+    let cancel_at = Instant::now();
+    cancel.request();
+    assert!(cancel.send().await.unwrap(), "armed while it runs");
+    let out = tokio::time::timeout(Duration::from_secs(1), first)
+        .await
+        .expect("returns within 1 s")
+        .unwrap();
+    assert_eq!(out.unwrap_err().kind, ErrorKind::Cancelled);
+    wait_gone(&c, &mine, cancel_at, "cancel").await;
+    assert!(running_with(&c, &other).await > 0, "the other read goes on");
+    assert!(!second.is_finished());
+    s.canceller().cancel().await.unwrap();
+    assert_eq!(second.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+    run(&c, &format!("DROP USER {user}")).await;
+    run(&c, &format!("DROP TABLE tablemax_test.{table} SYNC")).await;
+}
+
+/// TableMax's own reads carry `readonly=2`: the server refuses a write sent through them.
+#[tokio::test]
+async fn internal_reads_are_guarded_by_the_server() {
+    for url in clickhouse_urls() {
+        let c = admin(&url);
+        let s = connect(&url).await;
+        assert_eq!(s.server_readonly(), 0);
+        let (created, target) = (unique("tmx_ch"), unique("tmx_ch"));
+        run(&c, &format!("CREATE TABLE tablemax_test.{target} (a UInt8) ENGINE = Memory")).await;
+        for sql in [
+            format!("CREATE TABLE tablemax_test.{created} (a UInt8) ENGINE = Memory"),
+            format!("INSERT INTO tablemax_test.{target} SELECT 1"),
+        ] {
+            let e = s
+                .query(&Statement {
+                    sql: sql.clone(),
+                    params: Vec::new(),
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Query, "{sql}: {}", e.message);
+            assert!(e.message.contains("readonly"), "{sql}: {}", e.message);
+        }
+        assert_eq!(run(&c, &format!("EXISTS TABLE tablemax_test.{created}")).await.trim(), "0");
+        assert_eq!(
+            run(&c, &format!("SELECT count() FROM tablemax_test.{target}")).await.trim(),
+            "0"
+        );
+        run(&c, &format!("DROP TABLE tablemax_test.{target} SYNC")).await;
+    }
+}
+
+/// The server's exception found in a 200 body never carries the password (the test
+/// password `tablemax` is echoed by the query's own message).
+#[tokio::test]
+async fn mid_stream_exception_redacts_the_password() {
+    for url in clickhouse_urls() {
+        let s = connect(&url).await;
+        let e = s
+            .query(&Statement {
+                // Under the row cap, after about 5 MB of rows (past the server's buffer).
+                sql: "SELECT number, repeat('x', 1000) FROM numbers(9000) \
+                      WHERE throwIf(number = 5000, 'leak tablemax here') = 0 \
+                      SETTINGS max_block_size = 1000"
+                    .into(),
+                params: Vec::new(),
+            })
+            .await
+            .unwrap_err();
+        assert!(!e.message.contains("leak tablemax"), "{}", e.message);
+        assert!(e.message.contains("leak <redacted> here"), "{}", e.message);
     }
 }
