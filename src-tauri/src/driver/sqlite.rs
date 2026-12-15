@@ -450,6 +450,7 @@ fn table_info_of(c: &Connection, schema: &str, name: &str) -> AppResult<TableInf
             unique,
             primary: origin == "pk",
             definition,
+            owner: None,
         });
     }
     // A rowid alias primary key has no index of its own: list it like the others.
@@ -460,6 +461,7 @@ fn table_info_of(c: &Connection, schema: &str, name: &str) -> AppResult<TableInf
             unique: true,
             primary: true,
             definition: None,
+            owner: None,
         });
     }
     sort_indexes(&mut indexes);
