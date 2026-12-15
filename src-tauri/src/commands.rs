@@ -1287,16 +1287,28 @@ pub fn window_frame_scripts(frame: WindowFrame) -> Vec<String> {
 
 /// Builds a window from `config`, its page told which frame it has (`window_frame_scripts`).
 /// Every window goes through here, so none shows two title bars or none at all (#153), nor
-/// our window buttons beside the traffic lights (#158).
+/// our window buttons beside the traffic lights (#158), and none navigates away from the
+/// app's page nor opens another window (`navigation`, #748; refusals logged).
 pub fn build_window<R: tauri::Runtime, M: Manager<R>>(
     manager: &M,
     config: &tauri::utils::config::WindowConfig,
 ) -> tauri::Result<tauri::WebviewWindow<R>> {
+    build_window_watched(manager, config, std::sync::Arc::new(crate::navigation::log_refusal))
+}
+
+/// [`build_window`], with `watch` told every navigation decision of the window (the
+/// real-runtime test records them; `build_window` logs the refusals).
+pub fn build_window_watched<R: tauri::Runtime, M: Manager<R>>(
+    manager: &M,
+    config: &tauri::utils::config::WindowConfig,
+    watch: crate::navigation::Watcher,
+) -> tauri::Result<tauri::WebviewWindow<R>> {
+    let origins = crate::navigation::AppOrigins::for_window(manager.config(), config);
     let mut builder = tauri::WebviewWindowBuilder::from_config(manager, config)?;
     for script in window_frame_scripts(window_frame(config, cfg!(target_os = "macos"))) {
         builder = builder.initialization_script(script);
     }
-    builder.build()
+    crate::navigation::guard(builder, origins, watch).build()
 }
 
 /// At startup, before the page shows: the saved interface size (no visible zoom jump; the

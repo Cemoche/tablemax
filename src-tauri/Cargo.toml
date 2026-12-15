@@ -151,6 +151,12 @@ harness = false
 name = "ipc_real_runtime"
 harness = false
 
+# Linux, opt-in (TABLEMAX_REAL_RUNTIME=1, a display): the navigation handler on the real
+# WebKitGTK runtime (#748). Same reason for no harness.
+[[test]]
+name = "navigation_real_runtime"
+harness = false
+
 # Small, fast release binary (https://tauri.app/concept/size/#cargo-configuration).
 [profile.release]
 codegen-units = 1

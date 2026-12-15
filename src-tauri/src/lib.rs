@@ -11,6 +11,7 @@ pub mod manager;
 pub mod menu;
 pub mod migrate;
 pub mod mongo_queries;
+pub mod navigation;
 pub mod peer;
 pub mod private_fs;
 pub mod relay;
