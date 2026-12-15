@@ -518,6 +518,15 @@ export const strings = {
       }: an uncommitted transaction is rolled back, and temporary tables and session settings (search path, variables, USE) are lost.`,
     reconnectOk: "Reconnect",
     reconnectCancel: "Cancel",
+    // #371: a new SQL tab (or console) asked for on a disconnected workspace.
+    connectForTabTitle: "Connect?",
+    connectForTabMessage: (name: string) =>
+      `${name} is not connected. A new query tab needs its connection: connect now, and the tab opens once connected.`,
+    /** The same offer for a Run (History "Run in new tab", a saved query's Run): it runs too. */
+    connectForTabRunMessage: (name: string) =>
+      `${name} is not connected. Connect now, and the query opens in a new tab and runs once connected.`,
+    connectForTabOk: "Connect",
+    connectForTabCancel: "Cancel",
     /** #44: the filter mark beside a filtered table tab's title (its tooltip and name). */
     tabFiltered: (summary: string) => `Filtered: ${summary}`,
     // Task 4: capsule tab bar.
@@ -591,6 +600,8 @@ export const strings = {
     ) =>
       `Set ${set} of ${sets}${dropped > 0 ? ` (${dropped.toLocaleString("en-US")} more not kept)` : ""}${beforeError ? ", sent before the error" : ""} · ${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"}${cutNote(cutAt)} · ${ms} ms`,
     noData: "No rows: this run returned no result set (see Message)",
+    /** Announced (screen readers only) when a run ended well: the last statement's line, after this. */
+    runFinished: (last: string) => `Run finished. ${last}`,
     statementRows: (stmt: number, rows: number, ms: number, truncated = false) =>
       `Statement ${stmt}: ${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"} returned${truncatedNote(rows, truncated)} (${ms} ms)`,
     /** Message: a statement that sent several result sets (#36); `cutAt` as in `setHeader`, when any set was cut. */
@@ -672,6 +683,8 @@ export const strings = {
       copyCreate: "Copy script as CREATE",
       copySelectTop: "Copy script as SELECT top 100",
       refresh: "Refresh",
+      // ER diagrams, Task 11
+      showInDiagram: "Show in Diagram",
     },
     treeLabel: "Database objects",
     copyFailed: (message: string) => `Could not copy: ${message}`,
@@ -1284,11 +1297,17 @@ export const strings = {
         notStrictSqlMode:
           "The server's SQL mode is not strict: a type change may cut or change stored values without an error.",
         indexesAffected: (names: string) => `Dropping a column also drops these indexes: ${names}`,
+        /** Task 6: SQLite stores the copied values of retyped columns as their new type converts them. */
+        valuesConverted: (columns: string) =>
+          `The rows are copied into the new type of these columns, and SQLite converts their values to it (for example the text '007' becomes the number 7 in an INTEGER column, and a REAL keeps 15 significant digits in a TEXT column). On a STRICT table, a value that does not convert stops the commit: ${columns}`,
         constraintsAffected: (names: string) =>
           `Dropping a column also drops these foreign keys and CHECK constraints: ${names}`,
         /** A serial column whose type changes keeps its sequence's type (PostgreSQL). */
         sequenceTypeKept: (column: string, sequence: string, typeName: string) =>
           `The type of ${column} changes but its sequence ${sequence} stays ${typeName}: new values still stop at the largest ${typeName}.`,
+        /** Dropping the index of a UNIQUE / EXCLUDE constraint drops the constraint (PostgreSQL). */
+        constraintDropped: (index: string, constraint: string, exclusion: boolean) =>
+          `Dropping the index ${index} drops the ${exclusion ? "EXCLUDE" : "UNIQUE"} constraint ${constraint}: the table no longer enforces it.`,
         /** A note of a kind this version cannot explain: said, with its kind, never hidden. */
         unknown: (kind: string) => `The database reports something this version cannot explain (${kind}).`,
         /** The names past the ones listed. */
@@ -1419,6 +1438,12 @@ export const strings = {
       remove: "Remove",
       dropLabel: (name: string) => `Drop index ${name}`,
       restoreLabel: (name: string) => `Restore index ${name}`,
+      /** The index of a UNIQUE or EXCLUDE constraint: dropping it drops the constraint. */
+      dropConstraintLabel: (name: string, constraint: string) => `Drop constraint ${constraint} (index ${name})`,
+      restoreConstraintLabel: (name: string, constraint: string) => `Restore constraint ${constraint} (index ${name})`,
+      dropsConstraint: (constraint: string, exclusion: boolean) =>
+        `Dropping this index drops the ${exclusion ? "EXCLUDE" : "UNIQUE"} constraint ${constraint} of the table`,
+      badgeConstraintDropped: "Constraint dropped",
       removeLabel: (n: number) => `Remove new index ${n.toLocaleString("en-US")}`,
       menuLabel: "Index actions",
       dropItem: "Drop index",
@@ -1439,6 +1464,16 @@ export const strings = {
       /** Reasons an index cannot be dropped (shown as the tooltip of its off button). */
       primaryKeyCannotBeDropped: "The primary key cannot be dropped here",
       constraintCannotBeDropped: "This index belongs to a UNIQUE or PRIMARY KEY constraint of the table and cannot be dropped alone",
+      /** The same, naming what needs the index (PostgreSQL; names shown cut and inert, a table of another schema as schema.table). */
+      ownedCannotBeDropped: {
+        primaryKey: (name: string) =>
+          `This index belongs to the PRIMARY KEY constraint ${name} of the table and cannot be dropped alone`,
+        /** `table`: null for a foreign key of this same table. */
+        foreignKey: (name: string, table: string | null) =>
+          `The foreign key ${name} of ${table === null ? "this table" : `the table ${table}`} needs this index: it cannot be dropped alone`,
+        parentIndex: (name: string, table: string | null) =>
+          `This index belongs to the index ${name} of the partitioned table${table === null ? "" : ` ${table}`} and cannot be dropped alone`,
+      },
       loading: "Reading the indexes again; wait for it to end",
       locked: "A commit is running or being confirmed; wait for it to end",
       /** Problems under the Name field (names are shown cut and inert). */
@@ -1726,11 +1761,14 @@ export const strings = {
       metricsBoard: "Metrics Board",
       // ER diagrams, Task 8
       openDiagram: "Open ER Diagram",
+      // ER diagrams, Task 11
+      showTableInDiagram: "Show Table in Diagram",
     },
   },
   // Plan 4 Task 8: query history panel (right side of the SQL tab).
   history: {
     label: "Query history",
+    list: "History entries",
     search: "Search history",
     searchPlaceholder: "Search for query…",
     empty: "No history yet",
@@ -2039,11 +2077,86 @@ export const strings = {
         `${n.toLocaleString("en-US")} ${n === 1 ? "table" : "tables"} moved to the right to avoid overlap. Reset Layout to rearrange.`,
     },
     // Task 11
-    panel: {},
+    panel: {
+      /** The toolbar's group of find and neighbours controls. */
+      findGroup: "Find",
+      find: "Find table",
+      findPlaceholder: "Find table",
+      /** After a search: how many tables it found (said politely). */
+      found: (n: number) => (n === 0 ? "No tables found" : `${n.toLocaleString("en-US")} ${n === 1 ? "table" : "tables"} found`),
+      neighbours: "Neighbours",
+      neighboursHint: "Show only the selected table and the tables it is linked to",
+      /** The depth choice of the neighbours view: how many links away. */
+      depth: "Depth",
+      depthOption: (n: 1 | 2) => (n === 1 ? "1 link away" : "2 links away"),
+      /** Said in the status line while the neighbours view is shown. */
+      neighboursOf: (table: string) => `Neighbours of ${table}`,
+      notSaved: "Positions in this view are not saved",
+      /** The neighbours of a table the diagram does not have (dropped since, a view): every table is shown. */
+      notInDiagram: (table: string) => `${table} is not in this diagram; showing all tables`,
+      allTablesHint: "Show every table of the schema again",
+      /** The button that shows or hides the panel, and the panel itself. */
+      toggle: "Tables Panel",
+      toggleHint: "Show or hide the list of tables",
+      label: "Tables",
+      resize: "Resize the tables panel",
+      list: "Tables",
+      noMatch: "No tables match",
+      /** A table of another schema, or one the schema does not have, in the list. */
+      external: "other schema",
+      missing: "not found",
+      details: (table: string) => `Details of ${table}`,
+      noSelection: "Select a table to see its columns and relationships.",
+      columns: "Columns",
+      colName: "Name",
+      colType: "Type",
+      colKey: "Key",
+      colNullable: "Nullable",
+      yes: "Yes",
+      no: "No",
+      pk: "PK",
+      fk: "FK",
+      moreColumns: (n: number) => `${n.toLocaleString("en-US")} more ${n === 1 ? "column" : "columns"} not shown`,
+      references: "References",
+      referencedBy: "Referenced by",
+      none: "None",
+      /** One relationship's button: the other table, the key's name and its columns. */
+      relation: (table: string, key: string, columns: string) => `${table} · ${key} (${columns})`,
+      openData: "Open Data",
+      openStructure: "Open Structure",
+      showNeighbours: "Show Neighbours",
+      /** After Open Data / Open Structure in their names, for a screen reader: the table. */
+      of: (table: string) => `: ${table}`,
+      notes: "Notes",
+    },
     // Task 12
     keyboard: {},
     // Task 14
-    export: {},
+    export: {
+      /** The toolbar's menu button and its menu. */
+      button: "Export",
+      hint: "Save the diagram as an image",
+      menu: "Export diagram",
+      png: "PNG Image…",
+      svg: "SVG Image…",
+      /** Why the menu's items are off while an image is made. */
+      busy: "An export is in progress",
+      /** The suggested file name (no extension): the schema's diagram, or a table's neighbours. */
+      fileName: (schema: string) => `${schema}-diagram`,
+      neighboursFileName: (table: string) => `${table}-neighbours`,
+      /** Said once when the image starts. */
+      rendering: "Rendering…",
+      progress: (done: number, total: number) =>
+        `Rendering… ${done.toLocaleString("en-US")} / ${total.toLocaleString("en-US")}`,
+      cancel: "Cancel",
+      cancelHint: "Stop making the image",
+      cancelled: "Export cancelled",
+      saving: "Saving…",
+      saved: (file: string) => `Saved ${file}`,
+      tooLargeForPng: "Too large for PNG; export as SVG.",
+      tooLarge: (mib: number) => `Too large to export: the image would be over ${mib} MiB.`,
+      failed: "The image could not be made.",
+    },
   },
   /** The SVG charts of metrics board widgets (features/boards/charts). */
   charts: {

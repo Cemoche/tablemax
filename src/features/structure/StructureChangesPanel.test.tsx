@@ -11,6 +11,7 @@ import { tableInfo } from "../../test/tableInfo";
 import { PaneContext } from "../workspace/paneContext";
 import { addColumn, addIndex, patchColumn, renameTable, toggleDropColumn, toggleDropIndex, updateAddedIndex } from "./draft";
 import { MAX_NOTE_NAMES } from "./notes";
+import { shownName } from "./shownText";
 import { StructureChangesPanel } from "./StructureChangesPanel";
 import { LABEL_MAX, fingerprint } from "../keys/keyLabel";
 
@@ -328,6 +329,7 @@ test("notes_are_explained", async () => {
         { kind: "notStrictSqlMode" },
         { kind: "indexesAffected", names: ["order_lines_data_idx", "x".repeat(1 << 20)] },
         { kind: "indexesAffected", names: many },
+        { kind: "valuesConverted", columns: ["note", "price"] },
         // A kind from a newer backend: said as such, never hidden (it is part of the plan).
         { kind: "somethingNew" } as unknown as DdlNote,
       ],
@@ -337,8 +339,9 @@ test("notes_are_explained", async () => {
   twoChanges();
   render(<Panel />);
   const notes = within(await screen.findByRole("list", { name: c.notesLabel })).getAllByRole("listitem");
-  expect(notes).toHaveLength(6);
-  expect(notes[5]).toHaveTextContent(c.notes.unknown("somethingNew"));
+  expect(notes).toHaveLength(7);
+  expect(notes[6]).toHaveTextContent(c.notes.unknown("somethingNew"));
+  expect(notes[5]).toHaveTextContent(c.notes.valuesConverted(`${shownName("note")}, ${shownName("price")}`));
   expect(notes[0]).toHaveTextContent(c.notes.tableRebuild);
   expect(notes[1]).toHaveTextContent(c.notes.nonTransactional);
   expect(notes[2]).toHaveTextContent(c.notes.notStrictSqlMode);
@@ -382,6 +385,18 @@ test("kept_sequence_type_is_said", async () => {
   const notes = within(await screen.findByRole("list", { name: c.notesLabel })).getAllByRole("listitem");
   expect(notes).toHaveLength(1);
   expect(notes[0]).toHaveTextContent(c.notes.sequenceTypeKept("id", "order_lines_id_seq", "integer"));
+});
+
+test("a dropped constraint is said", async () => {
+  vi.mocked(ipc.structurePreview).mockResolvedValue(
+    plan(SQL, [{ kind: "constraintDropped", index: "orders_status_key", constraint: "orders_status_key", exclusion: false }]),
+  );
+  twoChanges();
+  render(<Panel />);
+  const notes = within(await screen.findByRole("list", { name: c.notesLabel })).getAllByRole("listitem");
+  expect(notes).toHaveLength(1);
+  expect(notes[0]).toHaveTextContent(c.notes.constraintDropped("orders_status_key", "orders_status_key", false));
+  expect(notes[0]).toHaveTextContent("UNIQUE constraint orders_status_key");
 });
 
 test("copy_sql", async () => {
