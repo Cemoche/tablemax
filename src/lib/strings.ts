@@ -518,6 +518,15 @@ export const strings = {
       }: an uncommitted transaction is rolled back, and temporary tables and session settings (search path, variables, USE) are lost.`,
     reconnectOk: "Reconnect",
     reconnectCancel: "Cancel",
+    // #371: a new SQL tab (or console) asked for on a disconnected workspace.
+    connectForTabTitle: "Connect?",
+    connectForTabMessage: (name: string) =>
+      `${name} is not connected. A new query tab needs its connection: connect now, and the tab opens once connected.`,
+    /** The same offer for a Run (History "Run in new tab", a saved query's Run): it runs too. */
+    connectForTabRunMessage: (name: string) =>
+      `${name} is not connected. Connect now, and the query opens in a new tab and runs once connected.`,
+    connectForTabOk: "Connect",
+    connectForTabCancel: "Cancel",
     /** #44: the filter mark beside a filtered table tab's title (its tooltip and name). */
     tabFiltered: (summary: string) => `Filtered: ${summary}`,
     // Task 4: capsule tab bar.
@@ -591,6 +600,8 @@ export const strings = {
     ) =>
       `Set ${set} of ${sets}${dropped > 0 ? ` (${dropped.toLocaleString("en-US")} more not kept)` : ""}${beforeError ? ", sent before the error" : ""} · ${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"}${cutNote(cutAt)} · ${ms} ms`,
     noData: "No rows: this run returned no result set (see Message)",
+    /** Announced (screen readers only) when a run ended well: the last statement's line, after this. */
+    runFinished: (last: string) => `Run finished. ${last}`,
     statementRows: (stmt: number, rows: number, ms: number, truncated = false) =>
       `Statement ${stmt}: ${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"} returned${truncatedNote(rows, truncated)} (${ms} ms)`,
     /** Message: a statement that sent several result sets (#36); `cutAt` as in `setHeader`, when any set was cut. */
@@ -1292,6 +1303,9 @@ export const strings = {
         /** A serial column whose type changes keeps its sequence's type (PostgreSQL). */
         sequenceTypeKept: (column: string, sequence: string, typeName: string) =>
           `The type of ${column} changes but its sequence ${sequence} stays ${typeName}: new values still stop at the largest ${typeName}.`,
+        /** Dropping the index of a UNIQUE / EXCLUDE constraint drops the constraint (PostgreSQL). */
+        constraintDropped: (index: string, constraint: string, exclusion: boolean) =>
+          `Dropping the index ${index} drops the ${exclusion ? "EXCLUDE" : "UNIQUE"} constraint ${constraint}: the table no longer enforces it.`,
         /** A note of a kind this version cannot explain: said, with its kind, never hidden. */
         unknown: (kind: string) => `The database reports something this version cannot explain (${kind}).`,
         /** The names past the ones listed. */
@@ -1422,6 +1436,12 @@ export const strings = {
       remove: "Remove",
       dropLabel: (name: string) => `Drop index ${name}`,
       restoreLabel: (name: string) => `Restore index ${name}`,
+      /** The index of a UNIQUE or EXCLUDE constraint: dropping it drops the constraint. */
+      dropConstraintLabel: (name: string, constraint: string) => `Drop constraint ${constraint} (index ${name})`,
+      restoreConstraintLabel: (name: string, constraint: string) => `Restore constraint ${constraint} (index ${name})`,
+      dropsConstraint: (constraint: string, exclusion: boolean) =>
+        `Dropping this index drops the ${exclusion ? "EXCLUDE" : "UNIQUE"} constraint ${constraint} of the table`,
+      badgeConstraintDropped: "Constraint dropped",
       removeLabel: (n: number) => `Remove new index ${n.toLocaleString("en-US")}`,
       menuLabel: "Index actions",
       dropItem: "Drop index",
@@ -1442,6 +1462,16 @@ export const strings = {
       /** Reasons an index cannot be dropped (shown as the tooltip of its off button). */
       primaryKeyCannotBeDropped: "The primary key cannot be dropped here",
       constraintCannotBeDropped: "This index belongs to a UNIQUE or PRIMARY KEY constraint of the table and cannot be dropped alone",
+      /** The same, naming what needs the index (PostgreSQL; names shown cut and inert, a table of another schema as schema.table). */
+      ownedCannotBeDropped: {
+        primaryKey: (name: string) =>
+          `This index belongs to the PRIMARY KEY constraint ${name} of the table and cannot be dropped alone`,
+        /** `table`: null for a foreign key of this same table. */
+        foreignKey: (name: string, table: string | null) =>
+          `The foreign key ${name} of ${table === null ? "this table" : `the table ${table}`} needs this index: it cannot be dropped alone`,
+        parentIndex: (name: string, table: string | null) =>
+          `This index belongs to the index ${name} of the partitioned table${table === null ? "" : ` ${table}`} and cannot be dropped alone`,
+      },
       loading: "Reading the indexes again; wait for it to end",
       locked: "A commit is running or being confirmed; wait for it to end",
       /** Problems under the Name field (names are shown cut and inert). */
@@ -2046,7 +2076,31 @@ export const strings = {
     // Task 12
     keyboard: {},
     // Task 14
-    export: {},
+    export: {
+      /** The toolbar's menu button and its menu. */
+      button: "Export",
+      hint: "Save the diagram as an image",
+      menu: "Export diagram",
+      png: "PNG Image…",
+      svg: "SVG Image…",
+      /** Why the menu's items are off while an image is made. */
+      busy: "An export is in progress",
+      /** The suggested file name (no extension): the schema's diagram, or a table's neighbours. */
+      fileName: (schema: string) => `${schema}-diagram`,
+      neighboursFileName: (table: string) => `${table}-neighbours`,
+      /** Said once when the image starts. */
+      rendering: "Rendering…",
+      progress: (done: number, total: number) =>
+        `Rendering… ${done.toLocaleString("en-US")} / ${total.toLocaleString("en-US")}`,
+      cancel: "Cancel",
+      cancelHint: "Stop making the image",
+      cancelled: "Export cancelled",
+      saving: "Saving…",
+      saved: (file: string) => `Saved ${file}`,
+      tooLargeForPng: "Too large for PNG; export as SVG.",
+      tooLarge: (mib: number) => `Too large to export: the image would be over ${mib} MiB.`,
+      failed: "The image could not be made.",
+    },
   },
   /** The SVG charts of metrics board widgets (features/boards/charts). */
   charts: {

@@ -12,9 +12,9 @@ function activeTab(wsId: string) {
   return ws?.tabs.find((t) => t.id === ws.activeTabId) ?? null;
 }
 
-/** A new SQL tab holding `sql`, made active. */
+/** A new SQL tab holding `sql`, made active (on a disconnected workspace, once connected: #371). */
 export function openSqlTab(wsId: string, sql: string): void {
-  useWorkspaces.getState().openQueryTab(wsId, sql);
+  useWorkspaces.getState().requestQueryTab(wsId, { sql });
 }
 
 /** Asks the active tab (a SQL tab just opened or activated) to run all of its text. */
@@ -25,8 +25,7 @@ export function runActiveTab(wsId: string): void {
 
 /** A new SQL tab with `sql`, which runs at once (safe mode still asks first). */
 export function runSqlInNewTab(wsId: string, sql: string): void {
-  openSqlTab(wsId, sql);
-  runActiveTab(wsId);
+  useWorkspaces.getState().requestQueryTab(wsId, { sql, run: true });
 }
 
 /** At the cursor of the SQL tab on screen; with none, in a new SQL tab. */

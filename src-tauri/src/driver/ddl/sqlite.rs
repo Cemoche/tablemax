@@ -1721,6 +1721,7 @@ mod tests {
                 unique,
                 primary: origin == "pk",
                 definition,
+                owner: None,
             });
         }
         if !primary_key.is_empty() && !indexes.iter().any(|i| i.primary) {
@@ -1730,6 +1731,7 @@ mod tests {
                 unique: true,
                 primary: true,
                 definition: None,
+                owner: None,
             });
         }
         sort_indexes(&mut indexes);
