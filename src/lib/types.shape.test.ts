@@ -69,6 +69,7 @@ import type {
   SslMode,
   StatementOutcome,
   StringValue,
+  IndexOwnerKind,
   TableInfo,
   Throughput,
   ValuePage,
@@ -458,7 +459,12 @@ test("TableInfo", () => {
       {"name":"data","typeName":"bytea","baseType":"bytea","nullable":true,"default":null,
       "autoIncrement":false,"generated":false,"binary":true,"comment":null}],
     "primaryKey":["id"],
-    "indexes":[{"name":"order_pkey","columns":["id"],"unique":true,"primary":true,"definition":null}],
+    "indexes":[{"name":"order_pkey","columns":["id"],"unique":true,"primary":true,"definition":null,
+      "owner":{"kind":"primaryKey","name":"order_pkey","table":null}},
+      {"name":"order_no_uidx","columns":["no"],"unique":true,"primary":false,"definition":null,
+      "owner":{"kind":"foreignKey","name":"line_no_fkey","table":{"schema":"sales","name":"line"}}},
+      {"name":"order_amount_idx","columns":["amount"],"unique":false,"primary":false,
+      "definition":null,"owner":null}],
     "foreignKeys":[{"name":"f","columns":["parent_id"],"refSchema":null,"refTable":"parent",
       "refColumns":["id"],"onUpdate":"NO ACTION","onDelete":"CASCADE"}],
     "rowKey":["id"],"hasRowid":false
@@ -467,6 +473,9 @@ test("TableInfo", () => {
   expect(t.columns.map((c) => c.binary)).toEqual([false, true]);
   expect(t.foreignKeys[0].onDelete).toBe("CASCADE");
   expect(t.rowKey).toEqual(["id"]);
+  const kinds: IndexOwnerKind[] = ["primaryKey", "unique", "exclusion", "foreignKey", "parentIndex"];
+  expect(t.indexes.map((i) => i.owner?.kind ?? null)).toEqual([kinds[0], kinds[3], null]);
+  expect(t.indexes[1].owner?.table).toEqual({ schema: "sales", name: "line" });
 });
 
 // driver/query.rs Filter / FilterOp and driver/mod.rs PageRequest (query.rs serde_shapes).
@@ -886,7 +895,8 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
       {"kind":"notStrictSqlMode"},
       {"kind":"indexesAffected","names":["i"]},
       {"kind":"constraintsAffected","names":["t_f_fkey","t_f_check"]},
-      {"kind":"sequenceTypeKept","column":"id","sequence":"t_id_seq","typeName":"integer"}
+      {"kind":"sequenceTypeKept","column":"id","sequence":"t_id_seq","typeName":"integer"},
+      {"kind":"constraintDropped","index":"t_a_key","constraint":"t_a_key","exclusion":false}
     ]
   }`);
   expect(preview.statements).toEqual([`ALTER TABLE "t" DROP COLUMN "f"`]);
@@ -906,7 +916,12 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
     "indexesAffected",
     "constraintsAffected",
     "sequenceTypeKept",
+    "constraintDropped",
   ]);
+  const dropped = notes[6];
+  if (dropped.kind === "constraintDropped") {
+    expect([dropped.index, dropped.constraint, dropped.exclusion]).toEqual(["t_a_key", "t_a_key", false]);
+  }
   const failed: StructureOutcome = JSON.parse(
     '{"applied":false,"failedIndex":1,"error":{"kind":"query","message":"boom"},"committed":0}',
   );
