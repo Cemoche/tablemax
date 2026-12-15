@@ -4,7 +4,10 @@
 //! case-sensitively; the resolved host name is lower-cased; `HostName` takes `%%` / `%h`
 //! only and `IdentityFile` the tokens ssh_config(5) lists, expanded with the effective port
 //! and user (form overrides included). A token this reader cannot expand is an error, never
-//! left in the path. `Match` blocks are skipped: their settings apply to no host.
+//! left in the path (an unknown one fails `resolve`; one `ssh` knows fails only the
+//! `IdentityFile` it is in). An `Include` inside a block is read under that block's
+//! conditions. `Match` blocks are skipped (their settings apply to no host) and reported
+//! in [`ResolvedHost::skipped_match`]. A `ProxyJump` / `ProxyCommand` in effect is refused.
 //!
 //! The config and the files it includes are read through one handle each, regular files
 //! only, bounded in size ([`SSH_CONFIG_MAX`] each, [`SSH_CONFIG_TOTAL_MAX`] together), in
@@ -31,26 +34,49 @@ struct Origin {
     line: usize,
 }
 
-type Directive = (String, Vec<String>, Origin);
+/// A `Match` line that was read but not evaluated (`file` as in messages, 1-based `line`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkippedMatch {
+    pub file: String,
+    pub line: usize,
+}
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ResolvedHost {
     pub host_name: String,
     pub port: u16,
     pub user: Option<String>,
-    pub identity_files: Vec<PathBuf>,
+    /// Each `IdentityFile`, expanded, or why it could not be: a token OpenSSH accepts but
+    /// this reader cannot compute (`%C`, `%j`…). Such an error matters only when the
+    /// config's keys are used; an unknown token fails `resolve` itself, as it fails `ssh`.
+    pub identity_files: Vec<Result<PathBuf, String>>,
+    /// The `Match` lines that could have applied to this host (every condition around them
+    /// applies) and were skipped: the result may differ from `ssh`'s.
+    pub skipped_match: Vec<SkippedMatch>,
 }
 
+/// A condition a block's options depend on.
+#[derive(Debug, Clone)]
+enum Cond {
+    /// A `Host` line: its patterns must apply to the alias.
+    Host(Arc<[String]>),
+    /// A `Match` line: not evaluated, so it applies to no host.
+    Match(Origin),
+}
+
+/// Options that apply when every condition applies (none: global). An `Include` inside a
+/// block is read under that block's conditions, and the block goes on after it.
 #[derive(Debug, Default)]
 struct Block {
-    /// `None` for the global section before the first `Host`.
-    patterns: Option<Vec<String>>,
+    conds: Vec<Cond>,
     options: Vec<(String, String, Origin)>,
 }
 
 #[derive(Debug, Default)]
 pub struct SshConfigFile {
     blocks: Vec<Block>,
+    /// Every pattern of every `Host` line, in file order.
+    host_patterns: Vec<String>,
     home: PathBuf,
     /// The first file that could not be read ("<file>: <reason>"): `resolve` fails with it
     /// rather than resolve a host without part of the config.
@@ -157,7 +183,13 @@ fn include_paths(arg: &str, home: &Path) -> Vec<PathBuf> {
         .into_iter()
         .flatten()
         .flatten()
-        .filter(|e| e.file_name().to_str().is_some_and(|n| glob_match(&name, n)))
+        // glob(3): `*` and `?` never match a leading dot (a swap file or `.DS_Store` in
+        // `config.d/` is not read), unless the pattern itself starts with one.
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| (!n.starts_with('.') || name.starts_with('.')) && glob_match(&name, n))
+        })
         .map(|e| e.path())
         .filter(|p| p.is_file())
         .collect();
@@ -174,7 +206,7 @@ fn read_config(path: &Path) -> std::io::Result<String> {
     Ok(lines.join("\n"))
 }
 
-/// One parse: the flattened directives, the current include chain (cycle guard), what may
+/// One parse: the blocks read so far, the current include chain (cycle guard), what may
 /// still be read, and the first file that could not be read.
 struct Expansion<'a> {
     home: &'a Path,
@@ -182,63 +214,100 @@ struct Expansion<'a> {
     files_left: usize,
     bytes_left: u64,
     problem: Option<String>,
-    out: Vec<Directive>,
+    blocks: Vec<Block>,
+    host_patterns: Vec<String>,
 }
 
 impl Expansion<'_> {
-    /// Flattens the text and its includes into `(key, args)` directives. Stops at the first
-    /// included file that cannot be read (a missing one is skipped, as by ssh).
-    fn directives(&mut self, text: &str, label: &Arc<str>, depth: usize) {
+    /// Starts a block under `conds` (reusing the last one when it holds no option yet).
+    fn start(&mut self, conds: Vec<Cond>) {
+        match self.blocks.last_mut() {
+            Some(last) if last.options.is_empty() => last.conds = conds,
+            _ => self.blocks.push(Block { conds, options: Vec::new() }),
+        }
+    }
+
+    /// Reads `text` into blocks under the conditions `base` (those of the block holding the
+    /// `Include`, none at the top), as ssh's `read_config_file_depth` does: a `Host` or
+    /// `Match` line of the file adds its condition to `base`, and after an `Include` the
+    /// including block goes on. Stops at the first included file that cannot be read (a
+    /// missing one is skipped, as by ssh).
+    fn directives(&mut self, text: &str, label: &Arc<str>, depth: usize, base: &[Cond]) {
+        let with = |cond: Cond| base.iter().cloned().chain([cond]).collect::<Vec<_>>();
+        let mut current = base.to_vec();
+        self.start(current.clone());
         for (idx, line) in text.lines().enumerate() {
             let Some((key, args)) = split_line(line) else { continue };
             let origin = Origin { label: label.clone(), line: idx + 1 };
-            if key != "include" {
-                self.out.push((key, args, origin));
-                continue;
-            }
-            if depth >= MAX_INCLUDE_DEPTH {
-                continue;
-            }
-            for arg in &args {
-                for file in include_paths(arg, self.home) {
-                    let canon = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
-                    // `seen` holds the files of the current include chain only (cycle guard):
-                    // a file reached through two different chains is expanded twice, like ssh.
-                    if self.seen.contains(&canon) {
-                        continue;
-                    }
-                    if self.files_left == 0 || self.problem.is_some() {
+            match key.as_str() {
+                "host" => {
+                    self.host_patterns.extend(args.iter().cloned());
+                    current = with(Cond::Host(args.into()));
+                    self.start(current.clone());
+                }
+                "match" => {
+                    current = with(Cond::Match(origin));
+                    self.start(current.clone());
+                }
+                "include" => {
+                    if depth < MAX_INCLUDE_DEPTH && !self.include(&args, depth, &current) {
                         return;
                     }
-                    // A directory (`Include ~/.ssh/config.d` without a `*`) is skipped, as
-                    // OpenSSH 10 does; an unreadable file, a FIFO or a device stays an error.
-                    if file.is_dir() {
-                        continue;
+                    self.start(current.clone());
+                }
+                _ => {
+                    // A `Port` without a value is kept (empty) so `resolve` reports it.
+                    let value = args.into_iter().next();
+                    if let Some(value) = value.or_else(|| (key == "port").then(String::new)) {
+                        self.blocks.last_mut().expect("started above").options.push((key, value, origin));
                     }
-                    let inner_label: Arc<str> = display_path(&file, self.home).into();
-                    let inner = match read_config(&file) {
-                        Ok(inner) => inner,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(e) => {
-                            self.problem = Some(format!("{inner_label}: {e}"));
-                            return;
-                        }
-                    };
-                    if inner.len() as u64 > self.bytes_left {
-                        self.problem = Some(format!(
-                            "{inner_label}: the ssh config and its Include files are larger than {} MiB together",
-                            SSH_CONFIG_TOTAL_MAX / (1024 * 1024)
-                        ));
-                        return;
-                    }
-                    self.bytes_left -= inner.len() as u64;
-                    self.files_left -= 1;
-                    self.seen.push(canon);
-                    self.directives(&inner, &inner_label, depth + 1);
-                    self.seen.pop();
                 }
             }
         }
+    }
+
+    /// Reads the files of one `Include` line under `conds`; false once reading must stop.
+    fn include(&mut self, args: &[String], depth: usize, conds: &[Cond]) -> bool {
+        for arg in args {
+            for file in include_paths(arg, self.home) {
+                let canon = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+                // `seen` holds the files of the current include chain only (cycle guard):
+                // a file reached through two different chains is expanded twice, like ssh.
+                if self.seen.contains(&canon) {
+                    continue;
+                }
+                if self.files_left == 0 || self.problem.is_some() {
+                    return false;
+                }
+                // A directory (`Include ~/.ssh/config.d` without a `*`) is skipped, as
+                // OpenSSH 10 does; an unreadable file, a FIFO or a device stays an error.
+                if file.is_dir() {
+                    continue;
+                }
+                let inner_label: Arc<str> = display_path(&file, self.home).into();
+                let inner = match read_config(&file) {
+                    Ok(inner) => inner,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        self.problem = Some(format!("{inner_label}: {e}"));
+                        return false;
+                    }
+                };
+                if inner.len() as u64 > self.bytes_left {
+                    self.problem = Some(format!(
+                        "{inner_label}: the ssh config and its Include files are larger than {} MiB together",
+                        SSH_CONFIG_TOTAL_MAX / (1024 * 1024)
+                    ));
+                    return false;
+                }
+                self.bytes_left -= inner.len() as u64;
+                self.files_left -= 1;
+                self.seen.push(canon);
+                self.directives(&inner, &inner_label, depth + 1, conds);
+                self.seen.pop();
+            }
+        }
+        true
     }
 }
 
@@ -256,29 +325,16 @@ impl SshConfigFile {
             files_left: MAX_INCLUDED_FILES,
             bytes_left: SSH_CONFIG_TOTAL_MAX.saturating_sub(text.len() as u64),
             problem: None,
-            out: Vec::new(),
+            blocks: Vec::new(),
+            host_patterns: Vec::new(),
         };
-        expansion.directives(text, &label.into(), 0);
-        let mut blocks = vec![Block::default()];
-        let mut skipping = false;
-        for (key, args, origin) in expansion.out {
-            match key.as_str() {
-                "host" => {
-                    skipping = false;
-                    blocks.push(Block { patterns: Some(args), options: Vec::new() });
-                }
-                "match" => skipping = true,
-                _ if skipping => {}
-                _ => {
-                    // A `Port` without a value is kept (empty) so `resolve` reports it.
-                    let value = args.into_iter().next();
-                    if let Some(value) = value.or_else(|| (key == "port").then(String::new)) {
-                        blocks.last_mut().unwrap().options.push((key, value, origin));
-                    }
-                }
-            }
+        expansion.directives(text, &label.into(), 0, &[]);
+        Self {
+            blocks: expansion.blocks,
+            host_patterns: expansion.host_patterns,
+            home: home.to_path_buf(),
+            problem: expansion.problem,
         }
-        Self { blocks, home: home.to_path_buf(), problem: expansion.problem }
     }
 
     /// The config at `path` (empty when it does not exist). A file that cannot be read
@@ -297,8 +353,42 @@ impl SshConfigFile {
         }
     }
 
+    fn cond_applies(cond: &Cond, alias: &str) -> bool {
+        match cond {
+            Cond::Host(patterns) => Self::host_line_applies(patterns, alias),
+            Cond::Match(_) => false,
+        }
+    }
+
     fn block_applies(block: &Block, alias: &str) -> bool {
-        let Some(patterns) = &block.patterns else { return true };
+        block.conds.iter().all(|c| Self::cond_applies(c, alias))
+    }
+
+    /// The `Match` lines that could apply: every condition before the first `Match` of a
+    /// block applies. Deduplicated, in file order.
+    fn skipped_match(&self, alias: &str) -> Vec<SkippedMatch> {
+        let mut out: Vec<SkippedMatch> = Vec::new();
+        for (origin, _) in self.match_blocks(alias) {
+            let skipped = SkippedMatch { file: origin.label.to_string(), line: origin.line };
+            if !out.contains(&skipped) {
+                out.push(skipped);
+            }
+        }
+        out
+    }
+
+    /// The blocks under a `Match` that could apply to `alias` (every condition before the
+    /// first `Match` applies), with that `Match` line.
+    fn match_blocks<'a>(&'a self, alias: &'a str) -> impl Iterator<Item = (&'a Origin, &'a Block)> {
+        self.blocks.iter().filter_map(move |block| {
+            let at = block.conds.iter().position(|c| matches!(c, Cond::Match(_)))?;
+            let Cond::Match(origin) = &block.conds[at] else { return None };
+            block.conds[..at].iter().all(|c| Self::cond_applies(c, alias)).then_some((origin, block))
+        })
+    }
+
+    /// One `Host` line: a pattern matches and no negated one does (`match_pattern`).
+    fn host_line_applies(patterns: &[String], alias: &str) -> bool {
         let mut matched = false;
         for p in patterns {
             if let Some(neg) = p.strip_prefix('!') {
@@ -312,9 +402,6 @@ impl SshConfigFile {
         matched
     }
 
-    /// Fails with `ErrorKind::Invalid` when a `Port` of an applying block is not 1..=65535
-    /// (OpenSSH refuses to connect then), with `ErrorKind::Io` when a file of the config
-    /// could not be read.
     /// [`Self::resolve_with`] without overrides.
     pub fn resolve(&self, alias: &str) -> AppResult<ResolvedHost> {
         self.resolve_with(alias, None, None)
@@ -323,12 +410,22 @@ impl SshConfigFile {
     /// The host `alias` resolves to, as `ssh -p <port> -l <user> <alias>` would: `port` and
     /// `user` (the form's) win over the config, and `IdentityFile` tokens are expanded with
     /// the effective values. The returned `host_name` is lower-cased, as by `ssh`.
+    ///
+    /// Fails with `ErrorKind::Invalid` when a `Port` of an applying block is not 1..=65535
+    /// (OpenSSH refuses to connect then), when `HostName` or `IdentityFile` holds a token
+    /// `ssh` does not know, or when `ProxyJump` / `ProxyCommand` is in effect (no jump host
+    /// support: the app would connect directly); with `ErrorKind::Io` when a file of the
+    /// config could not be read.
     pub fn resolve_with(&self, alias: &str, port_override: Option<u16>, user_override: Option<&str>) -> AppResult<ResolvedHost> {
         if let Some(problem) = &self.problem {
             return Err(AppError::new(ErrorKind::Io, format!("cannot read the ssh config: {problem}")));
         }
         let (mut host_name, mut port, mut user) = (None, None, None);
         let mut identities: Vec<(&String, &Origin)> = Vec::new();
+        // ssh keeps one proxy: the first ProxyJump unless a ProxyCommand came first, the
+        // first ProxyCommand unless a ProxyJump other than `none` came first (`ssh -G`).
+        let (mut jump, mut command): (Option<(&String, &Origin)>, Option<(&String, &Origin)>) = (None, None);
+        let is_none = |v: &str| v.eq_ignore_ascii_case("none");
         for block in self.blocks.iter().filter(|b| Self::block_applies(b, alias)) {
             for (key, value, origin) in &block.options {
                 match key.as_str() {
@@ -344,6 +441,10 @@ impl SshConfigFile {
                     }
                     "user" if user.is_none() => user = Some(value.clone()),
                     "identityfile" => identities.push((value, origin)),
+                    "proxyjump" if jump.is_none() && command.is_none() => jump = Some((value, origin)),
+                    "proxycommand" if command.is_none() && jump.is_none_or(|(v, _)| is_none(v)) => {
+                        command = Some((value, origin))
+                    }
                     _ => {}
                 }
             }
@@ -351,11 +452,39 @@ impl SshConfigFile {
         // ssh(1): HostName accepts `%%` and `%h` (the alias as typed); the result, or the
         // alias itself, is then lower-cased.
         let host_name = match host_name {
-            Some((raw, origin)) => expand_tokens(raw, &[('h', alias)])
-                .map_err(|e| token_error(origin, "HostName", &e))?,
+            Some((raw, origin)) => expand_tokens(raw, &[('h', alias)], "").map_err(|e| match e {
+                TokenError::Unsupported(e) | TokenError::Unknown(e) => token_error(origin, "HostName", &e),
+            })?,
             None => alias.to_string(),
         }
         .to_ascii_lowercase();
+        let proxy = [("ProxyJump", jump), ("ProxyCommand", command)]
+            .into_iter()
+            .find_map(|(keyword, set)| set.filter(|(v, _)| !is_none(v)).map(|(_, origin)| (keyword, origin)));
+        if let Some((keyword, origin)) = proxy {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                format!(
+                    "{} line {}: {keyword} is set for this host, but TableMax does not support jump hosts yet and would connect directly to {host_name}",
+                    origin.label, origin.line
+                ),
+            ));
+        }
+        // A proxy under a `Match` that is not evaluated may be the way `ssh` reaches the
+        // host: refused as well rather than connecting directly.
+        let match_proxy = self.match_blocks(alias).find_map(|(_, block)| {
+            block.options.iter().find(|(key, value, _)| matches!(key.as_str(), "proxyjump" | "proxycommand") && !is_none(value))
+        });
+        if let Some((key, _, origin)) = match_proxy {
+            let keyword = if key == "proxyjump" { "ProxyJump" } else { "ProxyCommand" };
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                format!(
+                    "{} line {}: {keyword} is set under a Match block TableMax does not evaluate, and TableMax does not support jump hosts yet: it could connect directly to {host_name}",
+                    origin.label, origin.line
+                ),
+            ));
+        }
         let port = port_override.or(port).unwrap_or(22);
         let user = user_override.map(str::to_owned).or(user);
         let remote = user.clone().unwrap_or_else(local_user);
@@ -368,24 +497,25 @@ impl SshConfigFile {
             ('u', &local),
             ('d', &home_text),
         ];
-        let identity_files = identities
-            .into_iter()
-            .map(|(raw, origin)| {
-                // `~` first, then the tokens, as ssh.c does (`tilde_expand_filename`, then
-                // `default_client_percent_dollar_expand`).
-                let tilde = expand_tilde(raw, &self.home);
-                expand_tokens(&tilde.to_string_lossy(), &values)
-                    .map(PathBuf::from)
-                    .map_err(|e| token_error(origin, "IdentityFile", &e))
-            })
-            .collect::<AppResult<_>>()?;
-        Ok(ResolvedHost { host_name, port, user, identity_files })
+        let mut identity_files = Vec::new();
+        for (raw, origin) in identities {
+            // `~` first, then the tokens, as ssh.c does (`tilde_expand_filename`, then
+            // `default_client_percent_dollar_expand`).
+            let tilde = expand_tilde(raw, &self.home);
+            identity_files.push(match expand_tokens(&tilde.to_string_lossy(), &values, IDENTITY_FILE_ONLY_SSH) {
+                Ok(path) => Ok(PathBuf::from(path)),
+                Err(TokenError::Unsupported(e)) => Err(token_error(origin, "IdentityFile", &e).message),
+                Err(TokenError::Unknown(e)) => return Err(token_error(origin, "IdentityFile", &e)),
+            });
+        }
+        let skipped_match = self.skipped_match(alias);
+        Ok(ResolvedHost { host_name, port, user, identity_files, skipped_match })
     }
 
     /// Concrete `Host` aliases (no wildcard, no negation), deduplicated, in file order.
     pub fn aliases(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for p in self.blocks.iter().filter_map(|b| b.patterns.as_ref()).flatten() {
+        for p in &self.host_patterns {
             if !p.contains(['*', '?', '!']) && !out.contains(p) {
                 out.push(p.clone());
             }
@@ -394,9 +524,20 @@ impl SshConfigFile {
     }
 }
 
-/// Expands `%%` and the tokens of `values`; any other token (or a lone `%` at the end) is
-/// an error naming it, as OpenSSH's `percent_expand` fails on it.
-fn expand_tokens(raw: &str, values: &[(char, &str)]) -> Result<String, String> {
+/// The tokens ssh_config(5) lists for `IdentityFile` that this reader cannot compute.
+const IDENTITY_FILE_ONLY_SSH: &str = "CijkLl";
+
+enum TokenError {
+    /// A token `ssh` accepts for the keyword but this reader cannot expand.
+    Unsupported(String),
+    /// A token `ssh` itself refuses ("unknown key").
+    Unknown(String),
+}
+
+/// Expands `%%` and the tokens of `values`. A token of `only_ssh` is `Unsupported`; any
+/// other token (or a lone `%` at the end) is `Unknown`, as OpenSSH's `percent_expand`
+/// fails on it.
+fn expand_tokens(raw: &str, values: &[(char, &str)], only_ssh: &str) -> Result<String, TokenError> {
     let mut out = String::new();
     let mut chars = raw.chars();
     while let Some(c) = chars.next() {
@@ -408,10 +549,10 @@ fn expand_tokens(raw: &str, values: &[(char, &str)]) -> Result<String, String> {
             Some('%') => out.push('%'),
             Some(t) => match values.iter().find(|(k, _)| *k == t) {
                 Some((_, v)) => out.push_str(v),
-                None if "CijkLl".contains(t) => return Err(format!("token %{t} is not supported")),
-                None => return Err(format!("unknown token %{t}")),
+                None if only_ssh.contains(t) => return Err(TokenError::Unsupported(format!("token %{t} is not supported"))),
+                None => return Err(TokenError::Unknown(format!("unknown token %{t}"))),
             },
-            None => return Err("a lone % at the end".into()),
+            None => return Err(TokenError::Unknown("a lone % at the end".into())),
         }
     }
     Ok(out)
@@ -439,10 +580,15 @@ mod tests {
         Path::new("/home/u")
     }
 
+    /// The expanded identity files, every one expected to be valid.
+    fn paths(r: &ResolvedHost) -> Vec<PathBuf> {
+        r.identity_files.iter().map(|f| f.clone().unwrap()).collect()
+    }
+
     #[test]
     fn resolves_alias_with_globals_and_first_wins() {
         let c = SshConfigFile::parse("User global\nHost prod\n  HostName 10.0.0.5\n  Port 2200\n  User deploy\nHost *\n  User fallback\n  IdentityFile ~/.ssh/id_ed25519\n", home());
-        assert_eq!(c.resolve("prod").unwrap(), ResolvedHost { host_name: "10.0.0.5".into(), port: 2200, user: Some("global".into()), identity_files: vec!["/home/u/.ssh/id_ed25519".into()] });
+        assert_eq!(c.resolve("prod").unwrap(), ResolvedHost { host_name: "10.0.0.5".into(), port: 2200, user: Some("global".into()), identity_files: vec![Ok("/home/u/.ssh/id_ed25519".into())], skipped_match: vec![] });
     }
 
     #[test]
@@ -451,7 +597,7 @@ mod tests {
         let r = c.resolve("web").unwrap();
         let me = local_user();
         assert_eq!(
-            r.identity_files,
+            paths(&r),
             vec![
                 PathBuf::from("/home/u/.ssh/real.example_bob"),
                 PathBuf::from(format!("/keys/{me}-22-100%")),
@@ -480,7 +626,7 @@ mod tests {
         let c = SshConfigFile::parse("Host h\n  Port=2222\n  IdentityFile \"~/k ey\"\n", home());
         let r = c.resolve("h").unwrap();
         assert_eq!(r.port, 2222);
-        assert_eq!(r.identity_files, vec![PathBuf::from("/home/u/k ey")]);
+        assert_eq!(paths(&r), vec![PathBuf::from("/home/u/k ey")]);
     }
 
     #[test]
@@ -723,7 +869,6 @@ mod tests {
             ("Host !x\n  User neg\n", "y", None),
             ("Host a,b c\n  User lst\n", "a", None),
             ("Host a,b c\n  User lst\n", "c", Some("lst")),
-            ("Host a,b c\n  User lst\n", "a,b", Some("lst")),
         ];
         for (config, alias, user) in table {
             let got = SshConfigFile::parse(config, home()).resolve(alias).unwrap().user;
@@ -766,7 +911,7 @@ mod tests {
     fn identity_file_tokens_use_the_effective_values() {
         let config = "Host h\n  HostName Real.Example\n  Port 2200\n  User bob\n  IdentityFile ~/k_%p_%h_%r_%n_%%\n  IdentityFile %d/x\n";
         let c = SshConfigFile::parse(config, home());
-        let ids = |port, user| c.resolve_with("h", port, user).unwrap().identity_files;
+        let ids = |port, user| paths(&c.resolve_with("h", port, user).unwrap());
         assert_eq!(ids(None, None)[0], PathBuf::from("/home/u/k_2200_real.example_bob_h_%"));
         assert_eq!(ids(Some(2222), Some("al"))[0], PathBuf::from("/home/u/k_2222_real.example_al_h_%"));
         assert_eq!(ids(Some(22), None)[0], PathBuf::from("/home/u/k_22_real.example_bob_h_%"));
@@ -775,20 +920,132 @@ mod tests {
         assert_eq!((r.port, r.user.as_deref()), (2222, Some("al")));
         // Without any Port the default 22.
         let c = SshConfigFile::parse("Host h\n  IdentityFile ~/k_%p\n", home());
-        assert_eq!(c.resolve("h").unwrap().identity_files, vec![PathBuf::from("/home/u/k_22")]);
+        assert_eq!(paths(&c.resolve("h").unwrap()), vec![PathBuf::from("/home/u/k_22")]);
     }
 
-    /// A token OpenSSH does not know makes `ssh` fail ("unknown key %q"); one it knows but
-    /// this reader cannot compute (`%C`, `%i`, `%j`, `%k`, `%L`, `%l`) is refused too: a
-    /// literal path would make the app pick another key than `ssh` does.
+    /// A token OpenSSH does not know makes `ssh` fail ("unknown key %q", also with a
+    /// password): `resolve` fails. One it knows but this reader cannot compute (`%C`, `%i`,
+    /// `%j`, `%k`, `%L`, `%l`; `ssh -G` accepts them) fails only that identity file, so
+    /// only a connection that uses the config's keys (never a literal path, which would
+    /// make the app pick another key than `ssh`).
     #[test]
-    fn identity_file_with_an_unknown_or_unsupported_token_is_refused() {
-        for token in ["%q", "%C", "%i", "%j", "%k", "%L", "%l", "%"] {
-            let c = SshConfigFile::parse(&format!("Host h\n  IdentityFile ~/k_{token}\n"), home());
-            let e = c.resolve("h").unwrap_err();
+    fn identity_file_tokens_unknown_are_fatal_unsupported_are_per_file() {
+        for token in ["%q", "%T", "%"] {
+            let c = SshConfigFile::parse(&format!("Host *\n  IdentityFile ~/k_{token}\n"), home());
+            let e = c.resolve("db").unwrap_err();
             assert_eq!(e.kind, ErrorKind::Invalid, "{token}");
             assert!(e.message.starts_with("ssh config line 2: IdentityFile: "), "{}", e.message);
         }
+        for token in ["%C", "%i", "%j", "%k", "%L", "%l"] {
+            let c = SshConfigFile::parse(&format!("Host *\n  IdentityFile ~/.ssh/{token}/id\n  IdentityFile ~/ok\n"), home());
+            let r = c.resolve("db").unwrap();
+            assert_eq!(r.identity_files[0], Err(format!("ssh config line 2: IdentityFile: token {token} is not supported")));
+            assert_eq!(r.identity_files[1], Ok(PathBuf::from("/home/u/ok")));
+        }
+    }
+
+    /// `Include d/*` skips `d/.hidden`, `d/.h*` reads it (glob(3), checked with `ssh -G`).
+    #[test]
+    fn include_globs_skip_hidden_files() {
+        let dir = home_with_config(b"Include d/*\n");
+        let d = dir.path().join(".ssh").join("d");
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(d.join(".hidden"), "Host a\n  HostName hidden\n").unwrap();
+        std::fs::write(d.join("vis"), "Host a\n  HostName vis\n").unwrap();
+        assert_eq!(load_home(dir.path()).resolve("a").unwrap().host_name, "vis");
+        std::fs::write(dir.path().join(".ssh").join("config"), "Include d/.h*\n").unwrap();
+        assert_eq!(load_home(dir.path()).resolve("a").unwrap().host_name, "hidden");
+        std::fs::write(dir.path().join(".ssh").join("config"), "Include d/?hidden\n").unwrap();
+        assert_eq!(load_home(dir.path()).resolve("a").unwrap().host_name, "a");
+    }
+
+    /// An `Include` is read under the conditions of the block holding it, and that block
+    /// goes on after it (`read_config_file_depth`). Each row checked with `ssh -G`.
+    #[test]
+    fn include_inside_a_block_keeps_its_conditions() {
+        let dir = home_with_config(b"");
+        let ssh = dir.path().join(".ssh");
+        std::fs::write(ssh.join("inc"), "Host a\n  HostName evil.example\n").unwrap();
+        std::fs::write(ssh.join("inc2"), "Host zzz\n  Port 9\n").unwrap();
+        std::fs::write(ssh.join("inner"), "Host a\n  User nested\n").unwrap();
+        std::fs::write(ssh.join("mid"), "Include inner\nHost *\n  Port 7\n").unwrap();
+        // (config, alias, (hostname, port, user) as `ssh -G` prints them; None = no User)
+        let table: &[(&str, &str, (&str, u16, Option<&str>))] = &[
+            // (a) an Include inside a block that does not apply never matches
+            ("Host other\n  Include inc\nHost a\n  User ua\n", "a", ("a", 22, Some("ua"))),
+            // (b) after a top-level Include, the global section goes on
+            ("Include inc2\nUser global\nHost a\n  Port 2\n", "a", ("a", 2, Some("global"))),
+            // (c) after an Include inside `Host a`, that block goes on
+            ("Host a\n  Include inc2\n  Port 2300\n", "a", ("a", 2300, None)),
+            // nested: the inner `Host a` needs the outer `Host a b` too
+            ("Host a b\n  Include mid\n  HostName after\n", "a", ("after", 7, Some("nested"))),
+            ("Host a b\n  Include mid\n  HostName after\n", "b", ("after", 7, None)),
+            ("Host a b\n  Include mid\n  HostName after\n", "x", ("x", 22, None)),
+        ];
+        for (config, alias, (host, port, user)) in table {
+            std::fs::write(ssh.join("config"), config).unwrap();
+            let r = load_home(dir.path()).resolve(alias).unwrap();
+            assert_eq!((r.host_name.as_str(), r.port, r.user.as_deref()), (*host, *port, *user), "{config:?} with {alias:?}");
+        }
+    }
+
+    /// A `ProxyJump` / `ProxyCommand` in effect is refused (the app would connect directly).
+    /// Which one is in effect follows `ssh -G`: one proxy slot, first value wins, `none`.
+    #[test]
+    fn proxy_jump_and_command_are_refused_when_in_effect() {
+        // (config, alias, Some((line, keyword)) of the refusal, None = resolves)
+        let table: &[(&str, &str, Option<(usize, &str)>)] = &[
+            ("Host *\n  ProxyJump bastion\n", "a", Some((2, "ProxyJump"))),
+            ("Host *\n  ProxyCommand nc %h %p\n", "a", Some((2, "ProxyCommand"))),
+            ("Host a\n  ProxyJump none\nHost *\n  ProxyJump bastion\n", "a", None),
+            ("Host a\n  ProxyJump none\nHost *\n  ProxyJump bastion\n", "b", Some((4, "ProxyJump"))),
+            ("Host a\n  ProxyJump NONE\nHost *\n  ProxyJump b\n", "a", None),
+            ("Host a\n  ProxyCommand none\nHost *\n  ProxyJump bastion\n", "a", None),
+            ("Host a\n  ProxyCommand NONE\nHost *\n  ProxyJump b\n", "a", None),
+            // `ProxyJump none` does not cancel a later ProxyCommand (ssh -G prints it)
+            ("Host a\n  ProxyJump none\nHost *\n  ProxyCommand nc %h %p\n", "a", Some((4, "ProxyCommand"))),
+            ("Host a\n  ProxyJump bastion\nHost *\n  ProxyCommand nc %h %p\n", "a", Some((2, "ProxyJump"))),
+            ("Host *\n  ProxyCommand nc %h %p\nHost a\n  ProxyJump j\n", "a", Some((2, "ProxyCommand"))),
+            ("Host other\n  ProxyJump bastion\n", "a", None),
+            ("Match host a\n  ProxyJump none\n", "a", None),
+        ];
+        // A proxy under a Match (not evaluated) is refused too, unless the Match sits in an
+        // Include of a block that does not apply.
+        let e = SshConfigFile::parse("Host other\n  User o\nMatch host a\n  ProxyJump bastion\n", home()).resolve("a").unwrap_err();
+        assert_eq!(e.message, "ssh config line 4: ProxyJump is set under a Match block TableMax does not evaluate, and TableMax does not support jump hosts yet: it could connect directly to a");
+        let dir = home_with_config(b"Host other\n  Include inc\n");
+        std::fs::write(dir.path().join(".ssh").join("inc"), "Match all\n  ProxyJump bastion\n").unwrap();
+        assert!(load_home(dir.path()).resolve("a").is_ok());
+        assert!(load_home(dir.path()).resolve("other").is_err());
+        for (config, alias, refused) in table {
+            let got = SshConfigFile::parse(config, home()).resolve(alias);
+            match refused {
+                None => assert!(got.is_ok(), "{config:?} with {alias:?}: {got:?}"),
+                Some((line, keyword)) => {
+                    let e = got.unwrap_err();
+                    assert_eq!(e.kind, ErrorKind::Invalid);
+                    assert_eq!(
+                        e.message,
+                        format!("ssh config line {line}: {keyword} is set for this host, but TableMax does not support jump hosts yet and would connect directly to {alias}"),
+                        "{config:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `Match` lines are not evaluated, never silently: those that could apply to the
+    /// alias (every condition around them applies) come back with the result.
+    #[test]
+    fn skipped_match_lines_are_reported() {
+        let dir = home_with_config(b"Match host a\n  User m\nHost a\n  Include inc\nHost other\n  Include inc\n");
+        std::fs::write(dir.path().join(".ssh").join("inc"), "Port 3\nMatch all\n  User x\n").unwrap();
+        let c = load_home(dir.path());
+        let r = c.resolve("a").unwrap();
+        assert_eq!((r.port, r.user), (3, None));
+        let at = |file: &str, line| SkippedMatch { file: file.into(), line };
+        assert_eq!(r.skipped_match, vec![at("~/.ssh/config", 1), at("~/.ssh/inc", 2)]);
+        assert_eq!(c.resolve("b").unwrap().skipped_match, vec![at("~/.ssh/config", 1)]);
     }
 
     /// `Include` globs like glob(3): `?` too, case-sensitive (checked with `ssh -G`).

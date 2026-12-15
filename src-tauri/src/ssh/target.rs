@@ -47,13 +47,19 @@ pub fn resolve_ssh_target(
             let path = match non_empty(ssh.key_file.as_deref()) {
                 Some(path) => PathBuf::from(path),
                 None => {
-                    let defaults = home.into_iter().flat_map(|h| {
-                        ["id_ed25519", "id_ecdsa", "id_rsa"].map(|n| h.join(".ssh").join(n))
-                    });
-                    resolved
+                    // The config's keys are used only here: an IdentityFile with a token
+                    // this reader cannot expand fails the connection now, never before.
+                    let configured = resolved
                         .identity_files
                         .iter()
                         .cloned()
+                        .map(|r| r.map_err(|m| AppError::new(ErrorKind::Invalid, m)))
+                        .collect::<AppResult<Vec<_>>>()?;
+                    let defaults = home.into_iter().flat_map(|h| {
+                        ["id_ed25519", "id_ecdsa", "id_rsa"].map(|n| h.join(".ssh").join(n))
+                    });
+                    configured
+                        .into_iter()
                         .chain(defaults)
                         .find(|p| p.is_file())
                         .ok_or_else(|| AppError::new(ErrorKind::Invalid, "ssh key file required"))?
@@ -215,6 +221,30 @@ mod tests {
         s.port = Some(2222);
         s.user = Some("al".into());
         assert_eq!(key(&s), (h.join("keys/k_2222_al"), 2222));
+    }
+
+    /// An IdentityFile token `ssh` accepts but the reader cannot expand (`%l`, `%C`…) fails
+    /// only a connection that uses the config's keys: agent, password and a form key file
+    /// still connect (regression of the first version of #375's fix).
+    #[test]
+    fn unsupported_identity_token_fails_only_when_config_keys_are_used() {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let config = SshConfigFile::parse("Host *\n  IdentityFile ~/.ssh/%l/id\n", h);
+        let mut s = ssh(SshAuth::Agent);
+        s.user = Some("u".into());
+        assert!(resolve_ssh_target(&s, &config, Some(h), None).is_ok());
+        s.auth = SshAuth::Password;
+        assert!(resolve_ssh_target(&s, &config, Some(h), Some("pw".into())).is_ok());
+        s.auth = SshAuth::Key;
+        s.key_file = Some("/elsewhere/key".into());
+        assert!(resolve_ssh_target(&s, &config, Some(h), None).is_ok());
+        s.key_file = None;
+        let e = resolve_ssh_target(&s, &config, Some(h), None).unwrap_err();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Invalid, "ssh config line 2: IdentityFile: token %l is not supported")
+        );
     }
 
     #[test]
