@@ -3,7 +3,6 @@ import { useEffectiveShortcut } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
 import { tip, tipIfCut } from "../../lib/tooltip";
-import type { SchemaGraph } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
 import { diagramLayoutKey, pointsOf, sizesOfLayout, useDiagramLayouts } from "../../stores/diagramLayouts";
 import { DEFAULT_DIAGRAM_VIEW, useDiagramViews } from "../../stores/diagramViews";
@@ -18,10 +17,10 @@ import { useDiagramTheme } from "./diagramTheme";
 import { DiagramToolbar } from "./DiagramToolbar";
 import { ExportMenu, exportFileName } from "./ExportMenu";
 import { type DrawState, IDLE_STATE, safeLabel } from "./draw";
-import { buildModel } from "./model";
 import { buildScene } from "./scene";
 import type { DiagramModel, DiagramNode, Point, Viewport } from "./types";
 import { type SavedPlaces, useDiagramLayout } from "./useDiagramLayout";
+import { useDiagramModel } from "./useDiagramModel";
 import { useSchemaGraph } from "./useSchemaGraph";
 
 const S = strings.diagram.tab;
@@ -67,22 +66,6 @@ export function DiagramTab({ workspace, tab }: { workspace: Workspace; tab: Diag
       schema={tab.schema}
     />
   );
-}
-
-const models = new WeakMap<SchemaGraph, { all?: DiagramModel; keys?: DiagramModel }>();
-
-/**
- * The model of a graph read, made once per graph and "Keys only" choice: the same object when
- * the tab is shown again (the graph is kept per tab), so its layout is found again too.
- */
-export function modelOf(graph: SchemaGraph, keysOnly: boolean): DiagramModel {
-  let entry = models.get(graph);
-  if (!entry) {
-    entry = {};
-    models.set(graph, entry);
-  }
-  if (keysOnly) return (entry.keys ??= buildModel(graph, { keysOnly: true }));
-  return (entry.all ??= buildModel(graph, { keysOnly: false }));
 }
 
 /** A table of `m` by id, as the panel names it. */
@@ -138,7 +121,9 @@ function SchemaDiagram({
 
   const graph = !read.loading && !read.error && !read.cancelled ? read.graph : null;
   const empty = graph !== null && graph.tables.length === 0;
-  const fullModel = useMemo(() => (graph && !empty ? modelOf(graph, keysOnly) : null), [graph, empty, keysOnly]);
+  // Built in slices at the caps (#800): null meanwhile, the tab says "Laying out…".
+  const built = useDiagramModel(graph && !empty ? graph : null, keysOnly);
+  const fullModel = built.model;
   // The neighbours view (Task 11): its own model, kept per model, focus and depth (so its layout
   // is found again), laid out by itself and never saved. A focus the model does not have
   // (a table dropped since) shows every table.
@@ -174,9 +159,9 @@ function SchemaDiagram({
           ? "reading"
           : empty
             ? "empty"
-            : layout.failed
+            : layout.failed || built.failed
               ? "layoutFailed"
-              : layout.cancelled
+              : layout.cancelled || built.cancelled
                 ? "layoutCancelled"
                 : scene
                   ? "ready"
@@ -421,9 +406,9 @@ function SchemaDiagram({
     phase === "reading"
       ? { label: S.cancel, run: read.cancel }
       : phase === "laying"
-        ? { label: S.cancel, run: layout.cancel }
+        ? { label: S.cancel, run: built.building ? built.cancel : layout.cancel }
         : phase === "layoutFailed" || phase === "layoutCancelled"
-          ? { label: S.retry, run: layout.retry }
+          ? { label: S.retry, run: built.failed || built.cancelled ? built.retry : layout.retry }
           : phase === "empty"
             ? { label: S.reload, run: read.retry }
             : { label: S.retry, run: read.retry };
