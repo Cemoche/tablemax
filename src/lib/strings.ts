@@ -1259,6 +1259,10 @@ export const strings = {
       irreversible: "The key and its value are removed. This cannot be undone.",
       confirm: "Delete Key",
       cancel: "Cancel",
+      /** Asked before the delete is sent, when tabs of the key hold uncommitted changes (#812). */
+      discardAsk: (key: string, tabs: number, changes: number) =>
+        `${tabs.toLocaleString("en-US")} ${tabs === 1 ? "tab holds" : "tabs hold"} ${changes.toLocaleString("en-US")} uncommitted ${changes === 1 ? "change" : "changes"} to ${key}. Delete the key and discard ${changes === 1 ? "it" : "them"}? Cancel deletes nothing.`,
+      discardConfirm: "Discard and Delete",
       running: "Deleting the key…",
       failed: (message: string) => `Could not delete the key: ${message}`,
     },
@@ -1384,8 +1388,13 @@ export const strings = {
         sequenceTypeKept: (column: string, sequence: string, typeName: string) =>
           `The type of ${column} changes but its sequence ${sequence} stays ${typeName}: new values still stop at the largest ${typeName}.`,
         /** Dropping the index of a UNIQUE / EXCLUDE constraint drops the constraint (PostgreSQL). */
-        constraintDropped: (index: string, constraint: string, exclusion: boolean) =>
-          `Dropping the index ${index} drops the ${exclusion ? "EXCLUDE" : "UNIQUE"} constraint ${constraint}: the table no longer enforces it.`,
+        constraintDropped: (index: string, constraint: string, exclusion: boolean, partitions = 0) =>
+          `Dropping the index ${index} drops the ${exclusion ? "EXCLUDE" : "UNIQUE"} constraint ${constraint}: the table no longer enforces it.` +
+          (partitions > 0
+            ? ` The constraint and its index are dropped from ${
+                partitions === 1 ? "the 1 partition" : `all ${partitions.toLocaleString("en-US")} partitions`
+              } of the table too (sub-partitions included).`
+            : ""),
         /** A note of a kind this version cannot explain: said, with its kind, never hidden. */
         unknown: (kind: string) => `The database reports something this version cannot explain (${kind}).`,
         /** The names past the ones listed. */
@@ -1542,7 +1551,7 @@ export const strings = {
       /** Reasons an index cannot be dropped (shown as the tooltip of its off button). */
       primaryKeyCannotBeDropped: "The primary key cannot be dropped here",
       constraintCannotBeDropped: "This index belongs to a UNIQUE or PRIMARY KEY constraint of the table and cannot be dropped alone",
-      /** The same, naming what needs the index (PostgreSQL; names shown cut and inert, a table of another schema as schema.table). */
+      /** The same, naming what needs the index (PostgreSQL; foreign keys also on MySQL / MariaDB and SQLite, #668; names shown cut and inert, a table of another schema as schema.table). */
       ownedCannotBeDropped: {
         primaryKey: (name: string) =>
           `This index belongs to the PRIMARY KEY constraint ${name} of the table and cannot be dropped alone`,
@@ -2031,6 +2040,18 @@ export const strings = {
     failedUnknown: "Unknown error",
     /** The console line logged with the error (not shown in the window). */
     failedLog: "TableMax: the window's content failed to render",
+  },
+  /**
+   * "Copy the saved queries" (#810): the query tabs' names and SQL of the saved session, read
+   * as text and put on the clipboard, for a session that crashes the window. Nothing is restored.
+   */
+  sessionQueriesCopy: {
+    copy: "Copy the saved queries",
+    hint: "Copies the name and text of the saved session's query tabs only (no connection, no secret, nothing is opened or run).",
+    copied: (n: number, partial: boolean) =>
+      `${n} saved ${n === 1 ? "query" : "queries"} copied${partial ? "; part of the session could not be read" : ""}.`,
+    none: "No query text could be read from the saved session.",
+    failed: "The saved queries could not be copied.",
   },
   /** The window runs after "Reload without session" and saves no session (#735). */
   sessionSkipped: {
