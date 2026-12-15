@@ -235,6 +235,9 @@ export const strings = {
     modeOff: "Off",
     modeConfirmWrites: "Confirm writes",
     modeConfirmAll: "Confirm all queries",
+    /** The choice on a document connection (MongoDB): shown, disabled, with its reason. */
+    modeConfirmAllNotApplicable: "Confirm all queries (does not apply)",
+    confirmAllNotApplicable: "Does not apply to MongoDB: this connection is read only.",
     defaultOption: (effective: string) => `Default (by tag): ${effective}`,
     bannerMode: (mode: string) => `Safe mode: ${mode}`,
     bannerModeOff: "off",
@@ -530,6 +533,8 @@ export const strings = {
     // Plan 4 review fixes: a query tab keeps the database of its session.
     tabDatabase: (database: string) => `Runs on database ${database}`,
     dismissNotice: "Dismiss",
+    // #796: names the workspace notice's status region, next to the tabs' own.
+    noticeLabel: "Workspace notice",
     // #123: Reconnect on a connected workspace.
     reconnectBusy: "Finish the commit or the cell edit in progress, then reconnect",
     reconnectTitle: "Reconnect?",
@@ -1983,6 +1988,8 @@ export const strings = {
     pendingCountMax: "99+",
     safeMode: (mode: string) => `Safe mode: ${mode}`,
     safeModeMenu: "Safe mode",
+    /** The button of a document connection saved with Confirm all queries (it confirms nothing). */
+    safeModeNotApplicable: "Safe mode: confirm all queries does not apply, this connection is read only",
     safeModeLater: "A looser mode applies the next time the connection opens.",
     /** Closes the message of a failed safe mode save. */
     dismissError: "Dismiss",
@@ -2017,13 +2024,20 @@ export const strings = {
     /** Second reload: for a crash that comes back with the saved session (#700). */
     failedReloadWithoutSession: "Reload without session",
     failedReloadWithoutSessionHint:
-      "Reload without session does the same but opens none of the saved tabs; the saved session stays on disk until you change something.",
+      "Reload without session does the same but opens none of the saved tabs, and the window then saves no session: the saved one is kept and opens again at the next start.",
     failedCloseWindow: "Close window",
     failedShowDetails: "Show details",
     failedHideDetails: "Hide details",
     failedUnknown: "Unknown error",
     /** The console line logged with the error (not shown in the window). */
     failedLog: "TableMax: the window's content failed to render",
+  },
+  /** The window runs after "Reload without session" and saves no session (#735). */
+  sessionSkipped: {
+    notice:
+      "This window was reloaded without the saved session and does not save its tabs: the saved session is kept as it was and opens again at the next start.",
+    /** Replaces the kept session with this window's tabs. */
+    saveThisWindow: "Save this window's tabs instead",
   },
   statusPill: {
     separator: " : ",

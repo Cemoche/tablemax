@@ -240,6 +240,7 @@ cargo-deny does not check a path dependency: `scripts/vendored-advisories.mjs` d
   same way (no dev-dependencies, no mail addresses), re-apply every marked hunk (a diff of the
   old copy against the old published `src/` gives them), update `VENDORED`, and run
   `tests/mongo_reply_size.rs` and the MongoDB suites. Never run rustfmt over a copy.
+- `vendor/mongodb` also (#783, `TableMax (#783)`, `client/auth/scram.rs`): a SCRAM iteration count over 1,000,000 is refused (`tests/mongo_scram_iterations.rs`); dropped with the copy (#777).
 - `vendor/mysql_common` 0.37.3 (#794, `TableMax (#794)`, `AuthSwitchRequest::plugin_data` in
   `src/packets/mod.rs`; `src/lib.rs` also allows its warnings with `#![allow(warnings)]`): the
   last byte of a MariaDB ed25519 nonce is no longer dropped when it is zero (the nonce is raw
