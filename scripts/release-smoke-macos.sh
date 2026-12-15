@@ -24,7 +24,8 @@
 #    (screencapture); AppleScript `quit` -> the process ends within 10 s (an Apple event,
 #    which goes through close_gate since #526, terminate.rs). app.db exists. Second launch:
 #    the menu item "Quit TableMax" (ours, which menu.rs sends through close_gate) -> the
-#    process ends before close_gate's 2 s fallback. Neither launch's stderr may hold
+#    process ends before close_gate's 2 s fallback, or later with close_gate's "answered its
+#    close request" line on its stderr (a warning: the runner was slow, #607). Neither launch's stderr may hold
 #    close_gate's "closed by the fallback" line: the page answered both flush requests
 #    (whether it wrote anything, and the pending-changes question, are not visible here). The quarantined copy is opened as a user would: whether macOS
 #    showed its window and the texts of the dialogs on screen are recorded (info), with a
@@ -493,6 +494,9 @@ launch() {
 # fell_back <name>: close_gate printed its "closed by the fallback" line in that launch's
 # stderr (close_gate.rs). This line, not the measured time, is the authoritative signal.
 fell_back() { grep -q 'closed by the fallback' "$WORK/$1.err" 2>/dev/null; }
+# answered <name>: close_gate printed its "answered its close request" line (the page
+# flushed and confirmed) in that launch's stderr.
+answered() { grep -q 'window "main" answered its close request' "$WORK/$1.err" 2>/dev/null; }
 
 # first_cycle <name>: launch, up for <seconds>, screenshot, AppleScript quit. Returns 0 (clean),
 # 1 (a FAIL was printed) or 3 (closed by close_gate's fallback: nothing judged yet, the caller
@@ -557,6 +561,10 @@ second_cycle() {
     return 3
   elif less_than "$elapsed" "$CLOSE_FALLBACK"; then
     ok "menu '$QUIT_ITEM': the app ended ${elapsed}s after the click, before close_gate's ${CLOSE_FALLBACK}s fallback (our item goes through close_gate; the page answered its flush request)"
+  elif answered "$1"; then
+    # The page's own line says it answered: the time measured the runner, not the page (#607).
+    ok "menu '$QUIT_ITEM': the app ended ${elapsed}s after the click; the page answered its flush request (close_gate's line)"
+    info "warning: the app ended ${CLOSE_FALLBACK}s or more after the menu click although its page answered: a slow runner"
   else
     fail "menu '$QUIT_ITEM': the app ended ${elapsed}s after the click, at or past close_gate's ${CLOSE_FALLBACK}s fallback: the page did not answer its flush request in time"
     return 1

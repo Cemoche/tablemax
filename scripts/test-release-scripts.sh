@@ -861,6 +861,10 @@ mkdir -p "$HOME/Library/Application Support/io.github.cemoche.tablemax"
 echo db >"$HOME/Library/Application Support/io.github.cemoche.tablemax/app.db"
 [ "${STUB_APP_PANIC:-0}" = 1 ] && echo "thread 'main' panicked at src/lib.rs:1:1:" >&2
 trap 'exit 0' TERM
+# The page answers its close request (close_gate's line), unless it is silent.
+if [ "${STUB_APP_SILENT:-0}" != 1 ]; then
+  trap 'echo "tablemax: window \"main\" answered its close request after 0.05s" >&2; exit 0' TERM
+fi
 # Falls back on its first launch only (a slow page, once).
 if [ "${STUB_APP_FALLBACK_ONCE:-0}" = 1 ] && [ ! -e "$STUB_STATE/fell" ]; then
   : >"$STUB_STATE/fell"
@@ -1077,7 +1081,10 @@ mac_expect "macOS smoke: a window closed by close_gate's fallback fails" 1 \
   "FAIL close_gate's fallback closed a window: tablemax: window \"main\" did not answer its close request within 2s, closed by the fallback" \
   STUB_APP_FALLBACK=1 -- "$DMG" 1.2.3 1
 mac_expect "macOS smoke: a menu Quit that waits for close_gate's fallback fails" 1 \
-  "at or past close_gate's 2s fallback" STUB_MENU_QUIT_DELAY=2.3 -- "$DMG" 1.2.3 1
+  "at or past close_gate's 2s fallback" STUB_MENU_QUIT_DELAY=2.3 STUB_APP_SILENT=1 -- "$DMG" 1.2.3 1
+mac_expect "macOS smoke: a slow menu Quit whose page answered passes, with a warning" 0 \
+  "info warning: the app ended 2s or more after the menu click although its page answered" \
+  STUB_MENU_QUIT_DELAY=2.3 -- "$DMG" 1.2.3 1
 
 mac_expect "macOS smoke: a retry after the fallback passes, and says so" 0 \
   "info first launch: closed by close_gate's fallback on the first attempt" STUB_APP_FALLBACK_ONCE=1 -- "$DMG" 1.2.3 1
@@ -1112,6 +1119,23 @@ if grep -q 'closed by the fallback' "$ROOT/src-tauri/src/close_gate.rs"; then
   ok "release-smoke-macos.sh looks for a line close_gate.rs still prints ('closed by the fallback')"
 else
   fail "release-smoke-macos.sh looks for a line close_gate.rs still prints ('closed by the fallback')"
+fi
+# release-smoke-windows.ps1 decides from the app's stderr lines (#607): each pattern it looks
+# for is in a line close_gate.rs's unit tests pin (written there with escaped quotes).
+WIN="$ROOT/scripts/release-smoke-windows.ps1"
+for var in ReadyLine AnsweredLine FallbackLine; do
+  pattern="$(sed -n "s/^\\\$$var = '\\(.*\\)'\$/\\1/p" "$WIN")"
+  escaped="${pattern//\"/\\\"}"
+  if [[ -n "$pattern" ]] && grep -qF -- "$escaped" "$ROOT/src-tauri/src/close_gate.rs"; then
+    ok "release-smoke-windows.ps1 \$$var ('$pattern') is a line close_gate.rs prints"
+  else
+    fail "release-smoke-windows.ps1 \$$var ('$pattern') is a line close_gate.rs prints"
+  fi
+done
+if grep -qF -- 'Start-Process -FilePath $Exe -PassThru -RedirectStandardError $err' "$WIN"; then
+  ok "release-smoke-windows.ps1 starts the app with its stderr in a file it reads"
+else
+  fail "release-smoke-windows.ps1 starts the app with its stderr in a file it reads"
 fi
 conf="$ROOT/src-tauri/tauri.macos.conf.json"
 const() { sed -n -e "s/^$1=\"\([^\"]*\)\".*/\1/p" -e "s/^$1=\([^\" ][^ ]*\).*/\1/p" "$MAC"; }
