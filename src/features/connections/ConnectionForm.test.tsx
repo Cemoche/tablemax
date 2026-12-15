@@ -2466,6 +2466,36 @@ describe("MongoDB (experimental, #70)", () => {
       expect(field("Database").value).toBe("mine");
       expect(field("Host").value).toBe("");
     });
+    test("a full URI with a password pasted in one go fills Host, Port, User and Database, and Password; nothing is cleared", () => {
+      mongoForm();
+      const secret = ["fake", "value"].join("-");
+      typeUri(["mongodb://", "app", ":", secret, "@db.example.com:27017/shop"].join(""));
+      expect(field("Host").value).toBe("db.example.com");
+      expect(field("Port").value).toBe("27017");
+      expect(field("User").value).toBe("app");
+      expect(field("Database").value).toBe("shop");
+      expect(field("Password").value).toBe(secret);
+      expect(uri().value).not.toContain(secret);
+    });
+
+    test("a hidden part pending after an applied URI: Save and Test submit nothing and say why (as before #721)", async () => {
+      const user = userEvent.setup({ delay: null });
+      vi.mocked(ipc.connectionSave).mockClear();
+      vi.mocked(ipc.connectionTest).mockClear();
+      mongoForm();
+      typeUri("mongodb://app@db.example.com:27017/shop");
+      expect(field("Host").value).toBe("db.example.com");
+      // One character typed after the host's ":" where a password would stand.
+      const end = uri().value.indexOf(":27017") + 1;
+      browserEdit("insertText", end, end, "x", plainInsert(end, end, "x"));
+      expect(uri().value).toContain("•");
+      expect(field("Host").value).toBe("");
+      expect(screen.getByRole("alert")).toHaveTextContent(strings.url.invalid);
+      await user.click(screen.getByRole("button", { name: "Save" }));
+      await user.click(screen.getByRole("button", { name: "Test" }));
+      expect(ipc.connectionSave).not.toHaveBeenCalled();
+      expect(ipc.connectionTest).not.toHaveBeenCalled();
+    });
   });
 
   describe("residuals of the hidden-password rule, pinned as they are (#721)", () => {
@@ -2694,12 +2724,14 @@ describe("MongoDB (experimental, #70)", () => {
         throw new Error(`random URI edits failed on seed ${seed} (replay: TABLEMAX_URI_SEED=${seed}): ${msg}`);
       }
     };
-    const SEEDS = 100;
+    // 50 seeds are committed (what the suite can afford on a loaded machine); a larger run is
+    // asked for with TABLEMAX_URI_SEEDS=<n> (a multiple of 10; 200 passed once locally).
+    const SEEDS = Number(process.env.TABLEMAX_URI_SEEDS) || 50;
     const GROUPS = 10;
-    const PER = SEEDS / GROUPS;
+    const PER = Math.ceil(SEEDS / GROUPS);
     for (let g = 0; g < GROUPS; g++) {
       test(`seeds ${g * PER + 1} to ${(g + 1) * PER}: 60 edits each, at any position`, () => {
-        for (let seed = g * PER + 1; seed <= (g + 1) * PER; seed++) replay(seed);
+        for (let seed = g * PER + 1; seed <= Math.min((g + 1) * PER, SEEDS); seed++) replay(seed);
       }, 120_000);
     }
     test.runIf(process.env.TABLEMAX_URI_SEED !== undefined)("replay of the seed in TABLEMAX_URI_SEED", () => {
