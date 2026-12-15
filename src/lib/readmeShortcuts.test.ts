@@ -43,7 +43,7 @@ test("readme_shortcuts: the README's macOS column names the macOS-only defaults"
 });
 
 test("readme_shortcuts: the README does not document the shortcuts of hidden features", () => {
-  expect(hidden.map((a) => a.id)).toEqual(["processes.open"]);
+  expect(hidden.map((a) => a.id)).toEqual(["processes.open", "documents.cycleView"]);
   const shownLabels = new Set(listed.flatMap((a) => effectiveShortcuts(a.id, {}, false).map((s) => formatShortcut(s, false))));
   const documented = hidden.flatMap((a) =>
     effectiveShortcuts(a.id, {}, false)

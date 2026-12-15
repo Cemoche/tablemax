@@ -1737,6 +1737,7 @@ export const strings = {
     "pane.focusNext": "Next pane",
     "pane.focusPrevious": "Previous pane",
     "processes.open": "Show the process list",
+    "documents.cycleView": "Switch the documents view: Table, JSON, Tree (MongoDB collection tabs)",
   },
   session: {
     disconnected: "Disconnected",
@@ -3302,6 +3303,8 @@ export const strings = {
       jsonHint: "Each document as Extended JSON (relaxed)",
       tree: "Tree",
       treeHint: "Each document field by field, with the BSON type of each value",
+      /** Announced (polite, not shown) after the view was switched by its shortcut. */
+      shown: (view: string) => `Showing documents as ${view}`,
     },
     /** BSON types as the tree shows them. Relaxed JSON writes Int32 and small Int64 alike. */
     types: {

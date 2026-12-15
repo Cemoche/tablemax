@@ -1287,8 +1287,26 @@ test("capture_phase_actions (#149): the table tab's capture-phase actions take a
     await user.keyboard("{Control>}a{/Control}");
     if (!reached) covered.push(a.id);
   }
-  // The toolbar's Reload is bound by AppToolbar (AppToolbar.test.tsx).
-  expect(covered).toEqual(CAPTURE_PHASE_ACTIONS.filter((id) => id !== "tab.reload"));
+  // The toolbar's Reload is bound by AppToolbar (AppToolbar.test.tsx), the documents view
+  // switch by DocumentTab (DocumentTab.test.tsx: no table tab has one).
+  expect(covered).toEqual(CAPTURE_PHASE_ACTIONS.filter((id) => id !== "tab.reload" && id !== "documents.cycleView"));
+});
+
+test("documents.cycleView (#738) is inert in a table tab: Alt+V changes nothing", async () => {
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  const el = await screen.findByTestId("grid");
+  el.tabIndex = 0;
+  el.focus();
+  const gridKey = vi.fn();
+  el.addEventListener("keydown", gridKey);
+  const before = useChrome.getState().tableViews;
+  await userEvent.keyboard("{Alt>}v{/Alt}");
+  // Nothing took the key: it reached the grid as any other, and no view changed.
+  expect(gridKey).toHaveBeenCalled();
+  expect(gridKey.mock.calls[0][0].defaultPrevented).toBe(false);
+  expect(useChrome.getState().tableViews).toBe(before);
 });
 
 test("a held Alt+1 / Alt+2: the repeats never reach the grid (no type-to-edit) and are prevented", async () => {

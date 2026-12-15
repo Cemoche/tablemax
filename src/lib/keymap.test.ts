@@ -113,6 +113,7 @@ test("the defaults are the combinations the code binds today", () => {
     "pane.focusNext": "F6",
     "pane.focusPrevious": "Shift+F6",
     "processes.open": "Mod+.",
+    "documents.cycleView": "Alt+V",
   });
   const scope = (id: KeymapActionId) => KEYMAP_ACTIONS.find((a) => a.id === id)?.scope;
   expect(scope("query.new")).toBe("global");
@@ -221,14 +222,36 @@ test("hidden_actions: an action whose feature no engine offers is not listed, an
   expect(actionCapability("processes.open")).toBe("processes");
   expect(isActionListed("processes.open", () => false)).toBe(false);
   expect(isActionListed("processes.open", (cap) => cap === "processes")).toBe(true);
-  // It is the only action behind a capability: every other one is listed whatever is offered.
-  expect(KEYMAP_ACTIONS.filter((a) => actionCapability(a.id) !== null).map((a) => a.id)).toEqual(["processes.open"]);
-  expect(KEYMAP_ACTIONS.filter((a) => !isActionListed(a.id, () => false)).map((a) => a.id)).toEqual(["processes.open"]);
+  // The documents view switch (#738) is behind the MongoDB flag's capability. These are the only
+  // actions behind a capability: every other one is listed whatever is offered.
+  expect(actionCapability("documents.cycleView")).toBe("documents");
+  expect(KEYMAP_ACTIONS.filter((a) => actionCapability(a.id) !== null).map((a) => a.id)).toEqual([
+    "processes.open",
+    "documents.cycleView",
+  ]);
+  expect(KEYMAP_ACTIONS.filter((a) => !isActionListed(a.id, () => false)).map((a) => a.id)).toEqual([
+    "processes.open",
+    "documents.cycleView",
+  ]);
   // Hidden, it keeps Mod+.: a binding made now would collide with it once the feature ships.
   for (const mac of [false, true]) {
     expect(conflictFor("history.toggle", "Mod+.", {}, mac), `mac=${mac}`).toBe("processes.open");
     expect(conflictAnywhere("history.toggle", "Mod+.", {}), `mac=${mac}`).toBe("processes.open");
   }
+});
+
+test("documents.cycleView (#738): Alt+V, Mod+Alt+V on macOS, in the table tab scope, conflicting with nothing", () => {
+  expect(KEYMAP_ACTIONS.find((a) => a.id === "documents.cycleView")?.scope).toBe("tableTab");
+  expect(effectiveShortcuts("documents.cycleView", {}, false)).toEqual(["Alt+V"]);
+  expect(effectiveShortcuts("documents.cycleView", {}, true)).toEqual(["Mod+Alt+V"]);
+  for (const mac of [false, true]) {
+    const [spec] = effectiveShortcuts("documents.cycleView", {}, mac);
+    expect(conflictFor("documents.cycleView", spec, {}, mac), `mac=${mac}`).toBeNull();
+    expect(builtinKeyFor("documents.cycleView", spec, mac), `mac=${mac}`).toBeNull();
+    expect(editorKeyFor("documents.cycleView", spec, mac), `mac=${mac}`).toBe(false);
+  }
+  // Hidden while MongoDB is off, but its keys stay reserved.
+  expect(conflictFor("tab.next", "Alt+V", {}, false)).toBe("documents.cycleView");
 });
 
 test("shift_f6_is_valid (#264): Shift with a function key is a shortcut, and F6 / Shift+F6 match", () => {
@@ -573,6 +596,7 @@ test("grid_keys (#149): Glide's own keys are refused to the actions a focused gr
     "grid.previousPage",
     "grid.nextPage",
     "tab.reload",
+    "documents.cycleView",
   ]);
   // No default is a grid key for its action (Back is Alt+←, Previous page Ctrl+←).
   for (const mac of [false, true]) {
