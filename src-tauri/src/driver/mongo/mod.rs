@@ -69,11 +69,11 @@ fn hello_number(hello: &Document, key: &str) -> Option<i64> {
 /// Refuses a server older than MongoDB 4.4 from its `hello` reply (`maxWireVersion`), and
 /// one that announces larger messages than a MongoDB server does (`maxMessageSizeBytes`).
 ///
-/// This is a PARTIAL measure (#672, #770): it makes the app refuse to go on USING a server
-/// whose own `hello` announces an oversized limit. It does not stop a hostile server: the
-/// app's own `hello`, the authentication replies and the monitors' heartbeats are already
-/// read under the limit announced by the handshake of their connection, which the app never
-/// sees, so a server can send its oversized reply in the very reply to `hello`.
+/// This only makes the app refuse to go on USING a server whose own `hello` announces an
+/// oversized limit (#672). The app's own `hello`, the authentication replies and the
+/// monitors' heartbeats are read before it, under the limit of their connection's handshake,
+/// which the app never sees: what bounds every read is the vendored driver's cap at 48 MiB
+/// (`vendor/mongodb/src/tablemax.rs`, #770).
 pub fn check_hello(hello: &Document) -> AppResult<()> {
     match hello_number(hello, "maxWireVersion") {
         Some(v) if v >= i64::from(MIN_WIRE_VERSION) => {}

@@ -2428,6 +2428,102 @@ describe("MongoDB (experimental, #70)", () => {
     }
   });
 
+  describe("fields derived from the URI while a part of it is hidden (#721)", () => {
+    const everything = () => [
+      document.body.innerHTML,
+      ...Array.from(document.querySelectorAll("input,textarea")).map((e) => (e as HTMLInputElement).value),
+    ];
+
+    test("the issue's sequence: deleting the '/' of 'mongodb://-/:0x1x' leaves no ':0x1x' in the Database field", () => {
+      mongoForm();
+      typeUri("mongodb://-/:0x1x");
+      expect(field("Database").value).toBe(":0x1x");
+      expect(field("Host").value).toBe("-");
+      // The "/" deleted: ":0x1x" is now in a password position.
+      browserEdit("deleteContentBackward", "mongodb://-/".length, "mongodb://-/".length, null, (v) => ({
+        value: v.slice(0, "mongodb://-".length) + v.slice("mongodb://-/".length),
+        caret: "mongodb://-".length,
+      }));
+      expect(uri().value).toBe("mongodb://-:••••");
+      expect(field("Database").value).toBe("");
+      expect(field("Host").value).toBe("");
+      for (const part of everything()) expect(part).not.toContain("0x1x");
+      // A URI typed again fills the fields once it is whole.
+      browserEdit("insertText", 0, uri().value.length, "mongodb://h1.example.test/shop");
+      expect(field("Host").value).toBe("h1.example.test");
+      expect(field("Database").value).toBe("shop");
+    });
+
+    test("a field typed by hand after the applied URI is not wiped; one that follows the URI is", () => {
+      mongoForm();
+      typeUri("mongodb://h1.example.test/shop");
+      fireEvent.change(field("Database"), { target: { value: "mine" } });
+      expect(field("Database").value).toBe("mine");
+      // The URI field is retyped into a state with a hidden part.
+      typeUri("mongodb://h1.example.test:0x1x");
+      expect(uri().value).toBe("mongodb://h1.example.test:••••");
+      expect(field("Database").value).toBe("mine");
+      expect(field("Host").value).toBe("");
+    });
+    test("a full URI with a password pasted in one go fills Host, Port, User and Database, and Password; nothing is cleared", () => {
+      mongoForm();
+      const secret = ["fake", "value"].join("-");
+      typeUri(["mongodb://", "app", ":", secret, "@db.example.com:27017/shop"].join(""));
+      expect(field("Host").value).toBe("db.example.com");
+      expect(field("Port").value).toBe("27017");
+      expect(field("User").value).toBe("app");
+      expect(field("Database").value).toBe("shop");
+      expect(field("Password").value).toBe(secret);
+      expect(uri().value).not.toContain(secret);
+    });
+
+    test("a hidden part pending after an applied URI: Save and Test submit nothing and say why (as before #721)", async () => {
+      const user = userEvent.setup({ delay: null });
+      vi.mocked(ipc.connectionSave).mockClear();
+      vi.mocked(ipc.connectionTest).mockClear();
+      mongoForm();
+      typeUri("mongodb://app@db.example.com:27017/shop");
+      expect(field("Host").value).toBe("db.example.com");
+      // One character typed after the host's ":" where a password would stand.
+      const end = uri().value.indexOf(":27017") + 1;
+      browserEdit("insertText", end, end, "x", plainInsert(end, end, "x"));
+      expect(uri().value).toContain("•");
+      expect(field("Host").value).toBe("");
+      expect(screen.getByRole("alert")).toHaveTextContent(strings.url.invalid);
+      await user.click(screen.getByRole("button", { name: "Save" }));
+      await user.click(screen.getByRole("button", { name: "Test" }));
+      expect(ipc.connectionSave).not.toHaveBeenCalled();
+      expect(ipc.connectionTest).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("residuals of the hidden-password rule, pinned as they are (#721)", () => {
+    // Before its "@", a password cannot be told from a port or a host list: `host:12345` and
+    // `h1:1,h2` are valid and common. So a digits-only password of up to 5 digits, and
+    // `user:<digits>,rest`, stay in clear until the "@" (or a sixth digit, or a non-digit).
+    // Changing this would hide real ports as they are typed. The field's note ("The password
+    // is hidden") appears only while dots are shown: it promises nothing about these.
+    test.each(["1", "12345"])("a password of %s digits stays in clear until the '@', then moves to Password", (digits) => {
+      maskedForm(digits);
+      expect(uri().value).toBe(`mongodb://alice:${digits}`);
+      expect(document.getElementById("cf-mongo-uri-hidden")).toBeNull();
+      expect(passwordAfterAt()).toBe(digits);
+    });
+
+    test("a sixth digit hides it", () => {
+      maskedForm("123456");
+      expect(uri().value).toBe(`mongodb://alice:${"•".repeat(6)}`);
+      expect(document.getElementById("cf-mongo-uri-hidden")).not.toBeNull();
+    });
+
+    test("'user:<digits>,rest' stays in clear, as a host list does", () => {
+      maskedForm("12,rest");
+      expect(uri().value).toBe("mongodb://alice:12,rest");
+      expect(document.getElementById("cf-mongo-uri-hidden")).toBeNull();
+      expect(passwordAfterAt()).toBe("12,rest");
+    });
+  });
+
   describe("seeded random edits of the whole URI field, against a plain-string model (#651)", () => {
     const P = "mongodb://".length;
     const MASK = "•";
@@ -2485,6 +2581,7 @@ describe("MongoDB (experimental, #70)", () => {
       typeUri(model);
       for (let step = 0; step < steps; step++) {
         const shown0 = input().value;
+        const pw0 = field("Password").value;
         const s0 = hiddenStart(shown0);
         expect(shown0.length, tag(step, "length before")).toBe(model.length);
         const bounds = [P];
@@ -2547,7 +2644,10 @@ describe("MongoDB (experimental, #70)", () => {
         const span = mongoUriPassword(model);
         const pw = span ? model.slice(span.start + 1, span.end) : "";
         if (span && pw !== "") {
-          const rest = tidy(model.slice(0, span.start) + model.slice(span.end));
+          // The slot rule (#280): typed into an empty "user:@" slot, the ":" stays and the text is
+          // added to the Password field; anywhere else the ":" goes with the password.
+          const slot = model.slice(0, span.start + 1) + model.slice(span.end) === shown0;
+          const rest = tidy(slot ? shown0 : model.slice(0, span.start) + model.slice(span.end));
           // What is left may itself end in a password waiting for its "@" (shown as dots).
           const left = forcedStart(rest) ?? rest.length;
           const tk = tag(step, `taken, was ${JSON.stringify(value0)} + ${type} ${a},${b} ${JSON.stringify(data)}`);
@@ -2558,7 +2658,7 @@ describe("MongoDB (experimental, #70)", () => {
           } catch {
             // as typed
           }
-          expect(field("Password").value, tag(step, "password taken")).toBe(decoded);
+          expect(field("Password").value, tag(step, "password taken")).toBe((slot ? pw0 : "") + decoded);
           expect(decoded.split(MASK).length, tag(step, "bullets in the password")).toBe(pw.split(MASK).length);
           expect(loneSurrogate(decoded), tag(step, "lone surrogate in the password")).toBe(false);
           cleanup();
@@ -2614,13 +2714,28 @@ describe("MongoDB (experimental, #70)", () => {
         expect(loneSurrogate(field("Password").value), `seed ${seed} lone surrogate`).toBe(false);
       }
     };
-    const SEEDS = 50;
-    const GROUPS = 5;
+    // A failing seed names itself; replay one alone with `TABLEMAX_URI_SEED=<n> vitest run -t "replay"`.
+    const replay = (seed: number) => {
+      try {
+        run(seed, 60);
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        throw new Error(`random URI edits failed on seed ${seed} (replay: TABLEMAX_URI_SEED=${seed}): ${msg}`);
+      }
+    };
+    // 50 seeds are committed (what the suite can afford on a loaded machine); a larger run is
+    // asked for with TABLEMAX_URI_SEEDS=<n> (a multiple of 10; 200 passed once locally).
+    const SEEDS = Number(process.env.TABLEMAX_URI_SEEDS) || 50;
+    const GROUPS = 10;
+    const PER = Math.ceil(SEEDS / GROUPS);
     for (let g = 0; g < GROUPS; g++) {
-      test(`seeds ${g * (SEEDS / GROUPS) + 1} to ${(g + 1) * (SEEDS / GROUPS)}: 60 edits each, at any position`, () => {
-        for (let seed = g * (SEEDS / GROUPS) + 1; seed <= (g + 1) * (SEEDS / GROUPS); seed++) run(seed, 60);
+      test(`seeds ${g * PER + 1} to ${(g + 1) * PER}: 60 edits each, at any position`, () => {
+        for (let seed = g * PER + 1; seed <= Math.min((g + 1) * PER, SEEDS); seed++) replay(seed);
       }, 120_000);
     }
+    test.runIf(process.env.TABLEMAX_URI_SEED !== undefined)("replay of the seed in TABLEMAX_URI_SEED", () => {
+      replay(Number(process.env.TABLEMAX_URI_SEED));
+    }, 120_000);
   });
 
   test.each([

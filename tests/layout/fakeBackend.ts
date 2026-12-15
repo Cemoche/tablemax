@@ -187,6 +187,7 @@ export function installFakeBackend(scenario: FakeScenario): void {
         serverVersion: "PostgreSQL 17.2",
         database: cfg!.database ?? "app",
         security: { tls: "unknown", sshTunnel: false },
+        target: `target-${a.connectionId}`,
       };
     },
     workspace_close: () => null,

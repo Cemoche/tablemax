@@ -16,6 +16,34 @@ export function canRestoreTo(el: Element | null | undefined): el is HTMLElement 
   );
 }
 
+/** A transient overlay (menu, popover) that a dialog may close, and where the focus goes back to. */
+const handoffs = new Map<HTMLElement, () => Element | null | undefined>();
+
+/**
+ * Declares that the focus inside `root` (a menu or popover) belongs to `to` (the element that
+ * had it before the overlay opened). A dialog that opens while `root` is open takes `to`, not
+ * the overlay's own item that is about to vanish, as the element to give the focus back to
+ * (`resolveOpener`). Returns the function that withdraws it.
+ */
+export function registerFocusHandoff(root: HTMLElement, to: () => Element | null | undefined): () => void {
+  handoffs.set(root, to);
+  return () => {
+    if (handoffs.get(root) === to) handoffs.delete(root);
+  };
+}
+
+/**
+ * The element a dialog opened now should give the focus back to: the active element, or, when
+ * it sits in a transient overlay, the element that overlay took the focus from.
+ */
+export function resolveOpener(active: Element | null = document.activeElement): Element | null {
+  if (!active) return null;
+  for (const [root, to] of handoffs) {
+    if (root.isConnected && root.contains(active)) return to() ?? null;
+  }
+  return active;
+}
+
 /**
  * For a modal dialog: remembers the element that had the focus when the dialog rendered
  * (before its own autofocus moves it) and, when the dialog unmounts, focuses what `target`
@@ -28,7 +56,7 @@ export function useRestoreFocus(
   target: (opener: Element | null) => HTMLElement | null = (o) => (canRestoreTo(o) ? o : null),
 ): void {
   const opener = useRef<Element | null | undefined>(undefined);
-  if (opener.current === undefined) opener.current = document.activeElement;
+  if (opener.current === undefined) opener.current = resolveOpener();
   const targetRef = useRef(target);
   targetRef.current = target;
   useEffect(() => {

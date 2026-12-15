@@ -81,6 +81,34 @@ interface Typed {
   ignored: string[];
 }
 
+const sameValue = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+/**
+ * The draft without what the last applied URI gave it (#721), for a URI that gained a hidden
+ * part: the text of that part may be what some field shows. A field still holding exactly what
+ * `applied` gave it follows the URI and is cleared; one that differs was typed by hand since
+ * and is the user's. (The form keeps no per-field mark: equality with the applied value is the
+ * rule, so a hand-typed value identical to the URI's is cleared too.) The SSH tunnel and the
+ * password storage never came from a URI. Returns `c` itself when nothing is cleared.
+ */
+export function clearDerived(c: ConnectionConfig, applied: Partial<ConnectionConfig>): ConnectionConfig {
+  const blank: Partial<ConnectionConfig> = {
+    host: "",
+    port: 27017,
+    user: "",
+    database: null,
+    ssl: { mode: "disable", caFile: null, certFile: null, keyFile: null },
+    mongo: blankMongo(),
+  };
+  let next = c;
+  for (const key of Object.keys(blank) as (keyof ConnectionConfig)[]) {
+    if (key in applied && sameValue(c[key], applied[key]) && !sameValue(c[key], blank[key])) {
+      next = { ...next, [key]: blank[key] };
+    }
+  }
+  return next;
+}
+
 /**
  * The URI field, in sync with the fields both ways. A typed URI fills the fields at once
  * (`onApply` with the new draft and the URI's TLS mode, the user's choice) and stays as
@@ -101,6 +129,8 @@ export function useMongoUri(
   onPassword: (password: string, append: boolean) => void,
 ): MongoUriField {
   const [typed, setTyped] = useState<Typed | null>(null);
+  // What the last applied URI gave the fields it fills: a field still holding it follows the URI.
+  const applied = useRef<Partial<ConnectionConfig> | null>(null);
   const current = cfg.kind === "mongoDb" ? toMongoUri(cfg) : "";
   const live = typed !== null && typed.uri === current ? typed : null;
   const shown = live?.text ?? current;
@@ -124,8 +154,16 @@ export function useMongoUri(
       return { text, maskFrom };
     };
     if (text.trim() === "") return keep(null);
-    // A password waiting for its "@" is never applied (digits typed there are not a port).
-    if (maskFrom !== null) return keep(strings.url.invalid);
+    // A password waiting for its "@" is never applied (digits typed there are not a port). The
+    // fields it gave stay on screen otherwise, though their text now stands in a password position.
+    if (maskFrom !== null) {
+      const cleared = applied.current ? clearDerived(base, applied.current) : base;
+      applied.current = null;
+      if (cleared === base) return keep(strings.url.invalid);
+      onApply(cleared, cleared.ssl.mode);
+      setTyped({ text, maskFrom, uri: toMongoUri(cleared), error: strings.url.invalid, ignored: [] });
+      return { text, maskFrom };
+    }
     let parsed: ReturnType<typeof parseMongoUri>;
     try {
       parsed = parseMongoUri(text);
@@ -135,6 +173,7 @@ export function useMongoUri(
     if (parsed.refused.length > 0) return keep(strings.url.mongoRefused(parsed.refused), parsed.ignored);
     const next = withMongoUri(base, parsed.patch);
     onApply(next, parsed.patch.ssl?.mode ?? next.ssl.mode);
+    applied.current = parsed.patch;
     const uri = toMongoUri(next);
     const asTyped = toMongoUri({ ...base, ...parsed.patch }) === uri;
     setTyped({ text: asTyped ? text : uri, maskFrom: null, uri, error: null, ignored: parsed.ignored });

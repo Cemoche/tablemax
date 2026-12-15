@@ -100,6 +100,7 @@ test("History's Run on a disconnected prod workspace: the offer says it runs; on
     connectionId: "c1",
     dialect: "postgres",
     serverVersion: "16",
+    target: "server-1",
     database: "app",
     capabilities: sqlCapabilities("postgres"),
   });

@@ -345,12 +345,14 @@ test("ExportRequest fixtures", () => {
 test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
   const info: WorkspaceInfo = JSON.parse(
     '{"workspaceId":"w","connectionId":"c","dialect":"sqlite","serverVersion":"3","database":null,' +
-      '"security":{"tls":"notApplicable","sshTunnel":false},' +
+      '"security":{"tls":"notApplicable","sshTunnel":false},"target":"0f3a",' +
       '"capabilities":{"keyValue":false,"sqlEditor":true,"gridEditing":true,"routines":true,"ddl":true,"foreignKeys":true,' +
       '"documents":false,"databaseSwitch":false,"throughput":false,"structureEditing":false,"boards":false,"diagrams":false,' +
       '"users":false,"processes":false}}',
   );
   expect(info.dialect).toBe("sqlite");
+  // #768: the opaque target a table tab records and sends back with its commits.
+  expect(info.target).toBe("0f3a");
   const caps: Capabilities = info.capabilities;
   expect(caps).toEqual({
     keyValue: false,

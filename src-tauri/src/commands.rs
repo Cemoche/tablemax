@@ -26,7 +26,7 @@ use crate::driver::{DbObject, ObjectRef, PageRequest, RowCount};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::history::HistoryEntry;
 use crate::import::{ImportPreview, ImportResult};
-use crate::manager::{ExecEvent, SessionManager, WorkspaceInfo};
+use crate::manager::{ExecEvent, SessionManager, TabPlace, WorkspaceInfo};
 use crate::mongo_queries::SavedMongoQuery;
 use crate::saved_queries::SavedQuery;
 use crate::settings::{self, Settings};
@@ -595,32 +595,34 @@ pub async fn table_ddl(
 
 /// One SQL text per change, values as escaped literals: for display, never executed.
 /// `Invalid` "change <index>: …" (0-based) for the first change that cannot be built.
-/// `database`: the one the table tab was opened on (`WorkspaceInfo.database` then); `Invalid`
-/// (`manager::TAB_ON_OTHER_DATABASE`) when the workspace switched to another one since.
+/// `tab`: where the table tab was opened (`WorkspaceInfo.database` and `.target` then);
+/// `Invalid` (`manager::TAB_ON_OTHER_DATABASE`) when the workspace switched to another
+/// database since, (`manager::TAB_ON_OTHER_TARGET`) when it reaches another server now (#768).
 #[tauri::command]
 pub async fn changes_preview(
     state: State<'_, SessionManager>,
     workspace_id: String,
-    database: Option<String>,
+    tab: TabPlace,
     object: ObjectRef,
     changes: Vec<RowChange>,
 ) -> AppResult<Vec<String>> {
     state
-        .changes_preview_on(&workspace_id, database.as_deref(), &object, &changes)
+        .changes_preview_on(&workspace_id, &tab, &object, &changes)
         .await
 }
 
 /// All changes in one transaction on the browse connection (all or nothing). Without
 /// `confirmed`, refused with `ConfirmationRequired` on a connection whose safe mode wants
 /// writes confirmed (nothing built or run); `Invalid` while another commit of the
-/// workspace runs. `database`: the one the table tab was opened on; `Invalid`
+/// workspace runs. `tab`: where the table tab was opened; `Invalid`
 /// (`manager::TAB_ON_OTHER_DATABASE`, nothing built or run) when the workspace switched to
-/// another one since, where the connection switches database (#725).
+/// another database since, where the connection switches database (#725), and
+/// (`manager::TAB_ON_OTHER_TARGET`) when it reaches another server now (#768).
 #[tauri::command]
 pub async fn changes_apply(
     state: State<'_, SessionManager>,
     workspace_id: String,
-    database: Option<String>,
+    tab: TabPlace,
     object: ObjectRef,
     changes: Vec<RowChange>,
     confirmed: bool,
@@ -628,7 +630,7 @@ pub async fn changes_apply(
     state
         .changes_apply_on(
             &workspace_id,
-            database.as_deref(),
+            &tab,
             &object,
             &changes,
             confirmed,
@@ -647,17 +649,17 @@ pub async fn changes_cancel(
 
 /// The exact SQL a structure commit of `ops` would run on the table as it is now, planned
 /// by the backend; never executed. `Invalid` "change <index>: …" (0-based) for the first
-/// change that does not apply. `database`: as for `changes_preview`.
+/// change that does not apply. `tab`: as for `changes_preview`.
 #[tauri::command]
 pub async fn structure_preview(
     state: State<'_, SessionManager>,
     workspace_id: String,
-    database: Option<String>,
+    tab: TabPlace,
     object: ObjectRef,
     ops: Vec<AlterOp>,
 ) -> AppResult<StructurePreview> {
     state
-        .structure_preview_on(&workspace_id, database.as_deref(), &object, &ops)
+        .structure_preview_on(&workspace_id, &tab, &object, &ops)
         .await
 }
 
@@ -670,12 +672,12 @@ pub async fn structure_preview(
 /// then runs unchecked against what was shown), until the Structure view's panel always
 /// sends it (Task 13) and it becomes mandatory. `Invalid` while another commit of the
 /// workspace runs, while it reconnects or switches database; cancelled by `changes_cancel`.
-/// `database`: as for `changes_apply` (nothing read or run for another database).
+/// `tab`: as for `changes_apply` (nothing read or run for another database or server).
 #[tauri::command]
 pub async fn structure_apply(
     state: State<'_, SessionManager>,
     workspace_id: String,
-    database: Option<String>,
+    tab: TabPlace,
     object: ObjectRef,
     ops: Vec<AlterOp>,
     confirmed: bool,
@@ -684,7 +686,7 @@ pub async fn structure_apply(
     state
         .structure_apply_on(
             &workspace_id,
-            database.as_deref(),
+            &tab,
             &object,
             &ops,
             confirmed,

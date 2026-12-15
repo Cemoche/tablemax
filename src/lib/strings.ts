@@ -518,6 +518,13 @@ export const strings = {
     switchingDatabaseTab: "The workspace is switching database: edits wait until it ends.",
     tabOnOtherDatabase: (database: string | null) =>
       `This tab was opened on ${database === null ? "another database" : `database ${database}`}, not the one the workspace shows now: nothing can be edited or committed here. Close the tab.`,
+    // #768: the saved connection was edited to reach another server since a table tab was opened.
+    tabOnOtherServer:
+      "This tab was opened while the connection reached another server (its settings were edited since): nothing can be edited or committed here. Discard its changes or close the tab.",
+    otherServer: (kept: number) =>
+      kept === 0
+        ? "The connection now reaches another server: its table tabs were closed."
+        : `The connection now reaches another server: its table tabs were closed, except ${kept === 1 ? "1 tab" : `${kept} tabs`} with pending changes, kept but locked. Discard their changes or close them.`,
     schemasFailedAfterSwitch: (database: string, message: string) =>
       `Switched to database ${database}, but its schemas could not be listed: ${message}`,
     // Plan 4 review fixes: a query tab keeps the database of its session.
