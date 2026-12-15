@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Mutex;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::driver::DriverKind;
@@ -359,6 +359,17 @@ impl ConnectionStore {
         f(&conn)
     }
 
+    /// Starts a write transaction with `BEGIN IMMEDIATE`: the write lock is taken at once,
+    /// so a second writer (another instance of the app on the same `app.db`) waits for the
+    /// busy timeout at the start instead of failing halfway on a lock upgrade. Dropped
+    /// without `commit`, it rolls back. Every multi-statement write of the app store uses
+    /// it, on the connection `with_conn` / `lock` hands out: the closure is synchronous (no
+    /// `await`), the mutex is held until it returns, so nothing interleaves and a dropped
+    /// future cannot leave the transaction open.
+    pub(crate) fn write_tx(conn: &Connection) -> AppResult<Transaction<'_>> {
+        Transaction::new_unchecked(conn, TransactionBehavior::Immediate).map_err(io_err)
+    }
+
     fn lock(&self) -> AppResult<std::sync::MutexGuard<'_, Connection>> {
         self.conn.lock().map_err(|_| io_err("store lock poisoned"))
     }
@@ -414,6 +425,10 @@ impl ConnectionStore {
     pub fn upsert(&self, cfg: &ConnectionConfig) -> AppResult<()> {
         let json = serde_json::to_string(cfg).map_err(io_err)?;
         let conn = self.lock()?;
+        Self::upsert_on(&conn, cfg, &json)
+    }
+
+    fn upsert_on(conn: &Connection, cfg: &ConnectionConfig, json: &str) -> AppResult<()> {
         conn.execute(
             "INSERT INTO connections(id, name, config_json) VALUES(?1, ?2, ?3)
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, config_json = excluded.config_json",
@@ -421,6 +436,22 @@ impl ConnectionStore {
         )
         .map_err(io_err)?;
         Ok(())
+    }
+
+    /// [`Self::upsert`] for a connection saved from its form: the row and the end of its
+    /// "rebuilt by the repair" state (#483) are written in one transaction, so a failure
+    /// of the second leaves the row as it was.
+    fn upsert_checked(&self, cfg: &ConnectionConfig) -> AppResult<()> {
+        let json = serde_json::to_string(cfg).map_err(io_err)?;
+        let conn = self.lock()?;
+        let tx = Self::write_tx(&conn)?;
+        Self::upsert_on(&tx, cfg, &json)?;
+        tx.execute(
+            "UPDATE secret_repairs SET rebuilt_host = NULL WHERE connection_id = ?1",
+            params![cfg.id],
+        )
+        .map_err(io_err)?;
+        tx.commit().map_err(io_err)
     }
 
     /// Remembers that connection `id` was rewritten without a password (`repaired`: its
@@ -471,7 +502,7 @@ impl ConnectionStore {
     /// once. Names only, never a value.
     pub fn take_repair_notice(&self) -> AppResult<RepairNotice> {
         let conn = self.lock()?;
-        let tx = conn.unchecked_transaction().map_err(io_err)?;
+        let tx = Self::write_tx(&conn)?;
         let mut notice = RepairNotice::default();
         {
             let mut stmt = tx
@@ -520,7 +551,7 @@ impl ConnectionStore {
     /// history and its document queries, in one transaction.
     pub fn delete(&self, id: &str) -> AppResult<()> {
         let conn = self.lock()?;
-        let tx = conn.unchecked_transaction().map_err(io_err)?;
+        let tx = Self::write_tx(&conn)?;
         // Its workspaces leave the stored session first (their tabs may hold SQL text the
         // user typed); on failure the connection stays, so the delete can be retried.
         crate::session_state::forget_connection(&tx, id)?;
@@ -1310,12 +1341,17 @@ pub fn save_connection(
             _ => secrets.delete(&key)?,
         }
     }
-    store.upsert(&cfg)?;
-    // Saved from its form: a connection the repair rebuilt was checked (#483).
-    store.with_conn(|c| {
-        c.execute("UPDATE secret_repairs SET rebuilt_host = NULL WHERE connection_id = ?1", params![cfg.id])
-            .map_err(io_err)
-    })?;
+    // Saved from its form: a connection the repair rebuilt was checked (#483); the row and
+    // that flag go in one transaction.
+    if let Err(e) = store.upsert_checked(&cfg) {
+        if fresh {
+            // A new id nobody can reach: its secrets would stay in the keyring for good.
+            for kind in SecretKind::ALL {
+                let _ = secrets.delete(&SecretKey::new(cfg.id.clone(), kind));
+            }
+        }
+        return Err(e);
+    }
     Ok(cfg)
 }
 
@@ -1391,21 +1427,131 @@ mod tests {
         ConnectionStore::open(&dir.path().join("sub").join("app.db")).unwrap()
     }
 
+    /// Rows of `table` for connection `id`.
+    fn count(store: &ConnectionStore, table: &str, id: &str) -> i64 {
+        store
+            .with_conn(|c| {
+                c.query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE connection_id = ?1"),
+                    params![id],
+                    |r| r.get(0),
+                )
+                .map_err(io_err)
+            })
+            .unwrap()
+    }
+
+    /// Runs `sql` on the store (a fixture: rows, or a trigger that makes one write fail).
+    fn exec(store: &ConnectionStore, sql: &str) {
+        store.with_conn(|c| c.execute_batch(sql).map_err(io_err)).unwrap();
+    }
+
     #[test]
     fn delete_is_one_transaction() {
         let dir = tempfile::tempdir().unwrap();
         let store = open(&dir);
         let sec = MemorySecretStore::new();
         let c = save_connection(&store, &sec, cfg("a", PasswordMode::Ask), None, None).unwrap();
-        store
-            .with_conn(|c| c.execute_batch("DROP TABLE query_history").map_err(io_err))
-            .unwrap();
-        assert!(store.delete(&c.id).is_err());
-        assert_eq!(
-            store.get(&c.id).unwrap().name,
-            "a",
-            "the history delete failed: the row stays"
+        let id = c.id.clone();
+        exec(
+            &store,
+            &format!(
+                "INSERT INTO boards(id, connection_id, name, json, updated_at) VALUES('b', '{id}', 'n', '{{}}', 1);
+                 INSERT INTO secret_repairs(connection_id) VALUES('{id}');
+                 INSERT INTO query_history(connection_id, sql, executed_at) VALUES('{id}', 'select 1', 1);
+                 INSERT INTO mongo_queries(connection_id, \"database\", collection, query_json, used_at)
+                     VALUES('{id}', 'd', 'c', '{{}}', 1);
+                 INSERT INTO session_state(id, version, json, saved_at)
+                     VALUES(1, 1, '{{\"version\":1,\"activeWorkspaceIndex\":null,\"workspaces\":[{{\"connectionId\":\"{id}\",\"tabs\":[]}}]}}', 1);"
+            ),
         );
+        // The LAST statement fails: every earlier one (session, boards, repairs, row, history)
+        // must be undone.
+        exec(
+            &store,
+            "CREATE TRIGGER no_mongo_delete BEFORE DELETE ON mongo_queries
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        );
+        assert!(store.delete(&id).is_err());
+        assert_eq!(store.get(&id).unwrap().name, "a", "the row stays");
+        for table in ["boards", "secret_repairs", "query_history", "mongo_queries"] {
+            assert_eq!(count(&store, table, &id), 1, "{table} untouched");
+        }
+        let session = crate::session_state::load_session(&store).unwrap().unwrap();
+        assert!(session.contains(&id), "the session still holds its workspace");
+        // Without the failure the same call removes everything.
+        exec(&store, "DROP TRIGGER no_mongo_delete");
+        store.delete(&id).unwrap();
+        assert!(!store.exists(&id).unwrap());
+        for table in ["boards", "secret_repairs", "query_history", "mongo_queries"] {
+            assert_eq!(count(&store, table, &id), 0, "{table} emptied");
+        }
+    }
+
+    #[test]
+    fn repair_notice_is_not_marked_shown_when_the_update_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = MemorySecretStore::new();
+        let c = save_connection(&store, &sec, cfg("a", PasswordMode::Ask), None, None).unwrap();
+        store.remember_repair(&c.id, true, false).unwrap();
+        exec(
+            &store,
+            "CREATE TRIGGER no_shown BEFORE UPDATE ON secret_repairs
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        );
+        assert!(store.take_repair_notice().is_err());
+        exec(&store, "DROP TRIGGER no_shown");
+        assert_eq!(store.take_repair_notice().unwrap().repaired, ["a"], "still due");
+        assert!(store.take_repair_notice().unwrap().repaired.is_empty(), "then shown once");
+    }
+
+    #[test]
+    fn form_save_is_one_transaction_and_a_new_one_leaves_no_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = MemorySecretStore::new();
+        let c = save_connection(&store, &sec, cfg("a", PasswordMode::Ask), None, None).unwrap();
+        store.remember_rebuilt(&c.id, true, false, Some("new.example")).unwrap();
+        exec(
+            &store,
+            "CREATE TRIGGER no_clear BEFORE UPDATE ON secret_repairs
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        );
+        // The row is written first, then the flag cleared: the failure must undo the row.
+        let mut edited = c.clone();
+        edited.name = "edited".into();
+        assert!(save_connection(&store, &sec, edited, None, None).is_err());
+        assert_eq!(store.get(&c.id).unwrap().name, "a", "the row is as it was");
+        assert!(store.is_rebuilt(&c.id).unwrap());
+
+        // A new connection whose row cannot be written leaves no secret under its new id.
+        exec(
+            &store,
+            "CREATE TRIGGER no_insert BEFORE INSERT ON connections
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        );
+        let fresh = cfg("b", PasswordMode::Keyring);
+        assert!(save_connection(&store, &sec, fresh, Some("pw".into()), None).is_err());
+        assert!(sec.is_empty(), "the secret written before the row is removed again");
+    }
+
+    #[test]
+    fn write_tx_takes_the_write_lock_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let other = Connection::open(dir.path().join("sub").join("app.db")).unwrap();
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        store
+            .with_conn(|conn| {
+                let tx = ConnectionStore::write_tx(conn)?;
+                // A second writer is refused when it starts, before it did anything.
+                assert!(other.execute_batch("BEGIN IMMEDIATE").is_err());
+                drop(tx); // dropped without commit: rolled back, lock released
+                Ok(())
+            })
+            .unwrap();
+        other.execute_batch("BEGIN IMMEDIATE; ROLLBACK;").unwrap();
     }
 
     #[test]

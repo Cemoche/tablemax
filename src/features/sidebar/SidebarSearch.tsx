@@ -9,14 +9,8 @@ import { menuItems, moveMenuFocus } from "../../lib/menuFocus";
 const S = strings.sidebar;
 const MODES: MatchMode[] = ["contains", "startsWith", "endsWith"];
 
-/** Does `name` match the Items search `query` (lowercase) in `mode`? */
-export function nameMatches(name: string, query: string, mode: MatchMode): boolean {
-  if (!query) return true;
-  const n = name.toLowerCase();
-  if (mode === "startsWith") return n.startsWith(query);
-  if (mode === "endsWith") return n.endsWith(query);
-  return n.includes(query);
-}
+/** Does `name` match the Items search `query` (lowercase) in `mode`? (`src/lib/nameMatch.ts`) */
+export { nameMatches } from "../../lib/nameMatch";
 
 interface Props {
   /** Accessible name of the box. */

@@ -2290,6 +2290,7 @@ mod tests {
             unique,
             primary: name == "PRIMARY",
             definition: None,
+            owner: None,
         }
     }
 

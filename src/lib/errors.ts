@@ -113,3 +113,8 @@ export function parseConfirmationIndices(message: string, count: number): number
   const idx = [...new Set(parts.map(Number))].filter((i) => i < count).sort((a, b) => a - b);
   return idx.length > 0 ? idx : all;
 }
+
+/** cell_value refused a value over its size limit (MAX_EDIT_BYTES) before loading it. */
+export function isValueTooLarge(e: AppError): boolean {
+  return e.kind === "invalid" && e.message.startsWith("value too large to edit");
+}
