@@ -83,7 +83,7 @@ export function TabList({ workspace, pane = 0 }: { workspace: Workspace; pane?: 
         <ChevronDown aria-hidden="true" size={16} />
       </button>
       {open && (
-        <div className="absolute right-0 top-full z-40 mt-1 w-72 rounded-lg border border-pill-border bg-pill text-text shadow-lg">
+        <div className="absolute right-0 top-full z-popover mt-1 w-72 rounded-lg border border-pill-border bg-pill text-text shadow-lg">
           <input
             type="search"
             role="combobox"

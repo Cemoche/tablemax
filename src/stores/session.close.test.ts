@@ -4,6 +4,8 @@ import { registerPendingFlush } from "../lib/pendingFlush";
 import type { ConnectionConfig } from "../lib/types";
 import { onFlushRequested } from "../lib/windowClose";
 import { useConnections } from "./connections";
+import { DIAGRAM_LAYOUTS_KEY, diagramLayoutKey, useDiagramLayouts } from "./diagramLayouts";
+import { COLUMN_LAYOUTS_KEY, useGridViews } from "./gridViews";
 import { EMPTY_CONSOLE_RUN, useConsoleRuns } from "./consoleRuns";
 import { toggleDropColumn } from "../features/structure/draft";
 import { usePendingChanges } from "./pendingChanges";
@@ -133,6 +135,26 @@ test("a pending editor debounce is flushed into the store before the save", asyn
   expect(savedJson().workspaces[0].tabs[0].sql).toBe("select typed");
   unregister();
   stop();
+});
+
+test("a column resized or a table moved just before the close is saved before the window goes (#575)", async () => {
+  localStorage.clear();
+  const stop = startSessionAutosave();
+  await restoreSession();
+  const columns = JSON.stringify(["c1", "app", "public", "users"]);
+  const diagram = diagramLayoutKey("c1", "app", "public");
+  useGridViews.getState().setLayout(columns, { widths: { id: 80 } });
+  useDiagramLayouts.getState().setPositions(diagram, { users: { x: 40, y: 60 } });
+  // Well within the 400 ms debounce of both stores.
+  await vi.advanceTimersByTimeAsync(50);
+  await flushRequested();
+  expect(calls).toContain("close");
+  expect(JSON.parse(localStorage.getItem(COLUMN_LAYOUTS_KEY) ?? "null").layouts).toEqual([
+    [columns, { widths: { id: 80 }, order: [], hidden: [] }],
+  ]);
+  expect(JSON.parse(localStorage.getItem(DIAGRAM_LAYOUTS_KEY) ?? "null").layouts[0][1].positions).toEqual({ users: [40, 60] });
+  stop();
+  localStorage.clear();
 });
 
 test("the window is still closed when the save fails", async () => {

@@ -340,6 +340,8 @@ test("navigateTableTab changes the object and title of a table tab, in place", a
     object: { schema: "sales", name: "customers" },
     title: "customers",
     preview: false,
+    // The database it was opened on stays its own (#725).
+    database: null,
   });
   expect(useGridViews.getState().getTrail(table.id)).toEqual(trail);
   // Query tabs have no object: unchanged.
@@ -595,7 +597,12 @@ test("openWorkspace connects a disconnected workspace in place, keeping its tabs
     activeTabId: "t1",
     mru: ["t1", "t2"],
   });
-  expect(ws().tabs).toEqual(restored().tabs);
+  // Restored tabs record no database: they take the one the workspace connected to (#725);
+  // a tab that recorded one keeps it (workspaces.switchTabs.test.ts).
+  expect(ws().tabs).toEqual(
+    restored().tabs.map((t) => (t.kind === "table" ? { ...t, database: ws().database } : t)),
+  );
+  expect(ws().tabs.find((t) => t.kind === "table")).toHaveProperty("database");
   expect(useWorkspaces.getState().activeWorkspaceId).toBe("w1");
   // Numbering carries over to the new id.
   useWorkspaces.getState().openQueryTab("w1");
