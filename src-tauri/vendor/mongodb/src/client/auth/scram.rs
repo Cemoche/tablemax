@@ -525,6 +525,14 @@ impl ServerFirst {
                 "SCRAM",
                 "iteration count too low",
             ))
+        // TableMax (#783): a server chooses how much work the client does; at `u32::MAX`
+        // iterations PBKDF2 is about 40 minutes of one core, inside the pool's task. Real
+        // servers use 10,000 to 15,000 (their parameters only have a minimum, 5000).
+        } else if self.i > 1_000_000 {
+            Err(Error::authentication_error(
+                "SCRAM",
+                "iteration count too high (the client accepts at most 1000000)",
+            ))
         } else {
             Ok(())
         }
