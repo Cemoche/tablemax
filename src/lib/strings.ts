@@ -574,6 +574,8 @@ export const strings = {
     cancel: "Cancel",
     running: "Running…",
     cancelled: "Cancelled",
+    /** Cancel did not stop the statement (it still runs): the backend's reason (#437). */
+    cancelFailed: (message: string) => `Could not cancel: ${message}`,
     // Task 9 (#89): the editor toolbar.
     toolbarLabel: "SQL editor toolbar",
     runCurrent: "Run Current",
@@ -635,6 +637,18 @@ export const strings = {
     /** A statement's SQL in Message, cut after its first characters (#156). */
     sqlCut: (head: string) => `${head}…`,
     connectionLostHint: "Connection lost — run again to reconnect",
+    /** Message (#434): the whole list as plain text, every entry, whatever is drawn. */
+    copyAllMessages: "Copy all messages",
+    /** `running`: the run is still going, the copy holds the entries so far. */
+    messagesCopied: (copied: number, total: number, running = false) =>
+      (copied === total
+        ? `Copied ${total.toLocaleString("en-US")} ${total === 1 ? "message" : "messages"}`
+        : `Copied ${copied.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} messages (1 MiB at most)`) +
+      (running ? " so far" : ""),
+    messagesCopyFailed: "Could not copy to the clipboard",
+    /** The last line of a copy cut at 1 MiB. */
+    messagesCopyCut: (left: number) =>
+      `[${left.toLocaleString("en-US")} ${left === 1 ? "entry" : "entries"} left out: a copy stops at 1 MiB]`,
     empty: (shortcut: string) => `Write a query and press ${shortcut} to run it`,
     autoLimitHint: (rows: number) => `Run adds LIMIT ${rows} to SELECT statements that have none`,
     formatFailed: "Could not format: the SQL could not be parsed",
@@ -838,6 +852,8 @@ export const strings = {
     commitOutcomeUnknown:
       "The commit was interrupted: some or all changes may have been saved. Reload and check before committing again.",
     cancelCommitLabel: "Cancel the commit",
+    /** Cancel did not stop the commit (it still runs): the backend's reason (#437). */
+    cancelCommitFailed: (message: string) => `Could not cancel the commit: ${message}`,
     otherTabCommitting: "Another tab of this connection is committing.",
     confirmPreviewFailed: (message: string) => `the statements to confirm could not be prepared: ${message}`,
     previewCountMismatch: (got: number, expected: number) =>
@@ -1614,6 +1630,14 @@ export const strings = {
     shortcutConflict: (label: string) => `Already used by ${label}`,
     /** A saved custom binding that another action now uses too (a newer default, #90). */
     shortcutCollision: (label: string) => `Also used by ${label}. Change this shortcut or reset it.`,
+    /**
+     * Under a row whose custom combination a text field edits with (#377): it stays with the
+     * field while one has the focus.
+     */
+    textFieldKeyNote: (keys: string) => `Text fields use ${keys} for editing, so this shortcut acts outside them only.`,
+    /** The same for an AltGr combination (Ctrl+Alt off macOS): a character on some layouts only. */
+    textFieldKeyLayoutNote: (keys: string) =>
+      `On keyboard layouts where ${keys} types a character, this shortcut does not act in text fields.`,
     /** Who keeps a grid key (#149), in `shortcutConflict` / `shortcutCollision`. */
     gridKeysOwner: "the data grid",
     /** Who keeps a key of CodeMirror's own (#41), in `shortcutConflict` / `shortcutCollision`. */
@@ -1973,6 +1997,10 @@ export const strings = {
       "Reload window closes this window's connections and stops running queries and exports: changes not yet committed in a table are lost, and open transactions are not committed (a structure change under way may stay partly applied on MySQL and MariaDB). The saved connections and the tabs of your last saved session come back; each connects again when you open it.",
     failedClose: "Close window ends the same way, then closes the window.",
     failedReload: "Reload window",
+    /** Second reload: for a crash that comes back with the saved session (#700). */
+    failedReloadWithoutSession: "Reload without session",
+    failedReloadWithoutSessionHint:
+      "Reload without session does the same but opens none of the saved tabs; the saved session stays on disk until you change something.",
     failedCloseWindow: "Close window",
     failedShowDetails: "Show details",
     failedHideDetails: "Hide details",
@@ -3169,6 +3197,8 @@ export const strings = {
     loading: "Loading…",
     loadFailed: "The query failed",
     reopenHint: "The connection was lost. Find again to reconnect.",
+    /** The bar was edited after the failure: Retry still sends the request that failed. */
+    retryOldQuery: "Retry runs the query that failed, not the text now in the bar. Press Find to run the new one.",
     cancelled: "Query cancelled.",
     cancelFailed: (message: string) => `Could not stop the query: ${message}`,
     noDocuments: "No documents",
