@@ -124,10 +124,11 @@ impl LockTries {
 /// Why not `busy_timeout`: SQLite's default handler adds up the pauses it ASKED for (1, 2,
 /// 5 … 100 ms), not the time that went by. Every pause that oversleeps and every try of the
 /// lock between two pauses is extra: on Windows each try of a held file also sleeps twice
-/// itself (`winLock` retries the PENDING byte with `Sleep(1)`, a whole timer tick of about
-/// 15.6 ms), and a busy macOS runner oversleeps every short pause. So a 5 s timeout lasted
-/// 7 to 10 s there (#593). Here the deadline is read from the clock: the wait ends at `wait`
-/// whatever the system, plus at most one pause and one try.
+/// itself (`winLock` retries the PENDING byte with `Sleep(1)`, about 31 ms per try in all),
+/// and a macOS CI runner oversleeps every short pause (1 ms took 10, 100 ms took 176). A
+/// 500 ms timeout measured 0.87 s on Windows and 1.4 s on macOS, and the start's 5 s + 250 ms
+/// took 10.5 s on macOS (#593). Here the deadline is read from the clock: the wait ends at
+/// `wait` whatever the system, plus at most one pause and one try.
 pub fn wait_for_locks(conn: &mut Connection, wait: Duration) -> rusqlite::Result<LockTries> {
     let tries = LockTries::default();
     let calls = Arc::clone(&tries.0);
@@ -695,146 +696,27 @@ mod tests {
         let waited = started.elapsed();
         let report = format!("{waited:?} in all; {trace}");
         assert_eq!(store.problem(), Some(StoreProblem::Locked), "{report}");
-        assert!(waited >= waits.write, "the write did wait for the lock: {report}");
-        assert!(waited < waits.write * 2, "one bounded wait, not two: {report}");
+        // What the code did, from its trace: the write check met the lock and waited its
+        // `write`, the read met it once more and waited only `locked_read`, no other step
+        // waited (no second connection, no pragma that locks).
+        let waited_for_lock: Vec<&str> =
+            trace.steps().iter().filter(|s| s.lock_tries > 0).map(|s| s.what).collect();
+        assert_eq!(waited_for_lock, ["write check", "missing tables"], "{report}");
+        let took = |what: &str| trace.steps().iter().find(|s| s.what == what).unwrap().took;
+        assert!(took("write check") >= waits.write, "the write did wait for the lock: {report}");
+        // Bounded by the clock, not by SQLite's sum of the pauses it asked for: one wait, plus
+        // at most one pause and one try. (With `busy_timeout`, 500 ms lasted 1.4 s on a macOS
+        // runner that oversleeps every pause and 0.9 s on Windows, whose every try of a held
+        // file sleeps two timer ticks: #593.)
+        let slack = Duration::from_millis(300);
+        assert!(took("write check") < waits.write + slack, "one bounded write wait: {report}");
+        assert!(took("missing tables") < waits.locked_read + slack, "one short read wait: {report}");
         assert_eq!(store.upsert(&ConnectionConfig { id: "x".into(), ..cfg("X") }).unwrap_err().message, NOT_SAVED_READ_ONLY);
         drop(store);
         other.execute_batch("ROLLBACK").unwrap();
         drop(other);
         assert_eq!(bytes(&path), before, "the store file is unchanged");
         assert_eq!(files_in(tmp.path()), entries);
-    }
-
-    /// TEMPORARY CI probe (#593), removed before review: what a lock wait costs on this
-    /// system. Always fails, so that CI prints the report on every OS.
-    #[test]
-    fn zz_probe_lock_waits_on_this_system() {
-        use std::fmt::Write as _;
-        use std::sync::Mutex;
-        let ms = Duration::from_millis;
-        let code = |e: Option<rusqlite::Error>| match e {
-            None => "ok".to_string(),
-            Some(rusqlite::Error::SqliteFailure(f, _)) => format!("{:?}/{}", f.code, f.extended_code),
-            Some(e) => format!("other: {e}"),
-        };
-        let mut r = String::from("\n=== #593 PROBE ===\n");
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("app.db");
-        store_at(&path, MIGRATIONS.len());
-        let other = Connection::open(&path).unwrap();
-        let jm: String = other.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
-        other.execute_batch("BEGIN EXCLUSIVE").unwrap();
-        writeln!(r, "os={} sqlite={} journal_mode={jm}", std::env::consts::OS, rusqlite::version()).unwrap();
-        for d in [1u64, 10, 100] {
-            let t = Instant::now();
-            for _ in 0..10 {
-                std::thread::sleep(ms(d));
-            }
-            writeln!(r, "T sleep({d} ms) x10 = {:?}", t.elapsed()).unwrap();
-        }
-        // A: SQLite's own busy_timeout, the old start (write then read), several budgets.
-        for (w, rd) in [(500u64, 20u64), (500, 500), (100, 0), (0, 0)] {
-            let c = Connection::open(&path).unwrap();
-            c.busy_timeout(ms(w)).unwrap();
-            let t = Instant::now();
-            let e = c.execute_batch("BEGIN IMMEDIATE").err();
-            let tw = t.elapsed();
-            let c = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-            c.busy_timeout(ms(rd)).unwrap();
-            let t2 = Instant::now();
-            let e2 = c.query_row("SELECT COUNT(*) FROM connections", [], |r| r.get::<_, i64>(0)).err();
-            writeln!(
-                r,
-                "A builtin busy_timeout write {w} ms: {:?} {}; read {rd} ms: {:?} {}",
-                tw,
-                code(e),
-                t2.elapsed(),
-                code(e2)
-            )
-            .unwrap();
-        }
-        // B: a handler doing what SQLite's default does (same steps, same NOMINAL budget),
-        // stamping each call: sleep overshoot vs. time spent between calls (the lock tries).
-        for w in [500i64, 100] {
-            type Stamps = Vec<(i32, Instant, Instant, i64)>;
-            let stamps: Arc<Mutex<Stamps>> = Arc::default();
-            let s2 = Arc::clone(&stamps);
-            let mut c = Connection::open(&path).unwrap();
-            c.busy_handler(Some(move |count: i32| {
-                let entry = Instant::now();
-                let n = usize::try_from(count).unwrap_or(0);
-                let (delay, prior) = if n < 12 {
-                    (LOCK_RETRY_STEPS_MS[n] as i64, LOCK_RETRY_STEPS_MS[..n].iter().sum::<u64>() as i64)
-                } else {
-                    (100, 228 + 100 * (n as i64 - 11))
-                };
-                let delay = if prior + delay > w { w - prior } else { delay };
-                if delay <= 0 {
-                    s2.lock().unwrap().push((count, entry, Instant::now(), 0));
-                    return false;
-                }
-                std::thread::sleep(ms(delay as u64));
-                s2.lock().unwrap().push((count, entry, Instant::now(), delay));
-                true
-            }))
-            .unwrap();
-            let t = Instant::now();
-            let e = c.execute_batch("BEGIN IMMEDIATE").err();
-            let total = t.elapsed();
-            let st = stamps.lock().unwrap();
-            let nominal: i64 = st.iter().map(|s| s.3).sum();
-            let slept: Duration = st.iter().map(|s| s.2 - s.1).sum();
-            let mut gaps = Duration::ZERO;
-            let mut max_gap = Duration::ZERO;
-            for p in st.windows(2) {
-                let g = p[1].1 - p[0].2;
-                gaps += g;
-                max_gap = max_gap.max(g);
-            }
-            let first = st.first().map(|s| s.1 - t);
-            writeln!(
-                r,
-                "B default-like handler {w} ms: total {total:?} {}; calls {} counts {:?}; nominal {nominal} ms; slept {slept:?}; between calls {gaps:?} (max {max_gap:?}); before first call {first:?}",
-                code(e),
-                st.len(),
-                st.iter().map(|s| s.0).collect::<Vec<_>>()
-            )
-            .unwrap();
-        }
-        // C: the read-only path without any wait: is the reader blocked at all?
-        let mut c = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-        c.busy_handler(None::<fn(i32) -> bool>).unwrap();
-        let t = Instant::now();
-        let e = c.query_row("SELECT COUNT(*) FROM connections", [], |r| r.get::<_, i64>(0)).err();
-        writeln!(r, "C read, no busy handler: {:?} {}", t.elapsed(), code(e)).unwrap();
-        // D: the new start (wall-clock waits), short and production-like waits.
-        for (w, lr) in [(500u64, 20u64), (2000, 250)] {
-            let waits = Waits { write: ms(w), read: ms(w), locked_read: ms(lr) };
-            let mut trace = StartTrace::default();
-            let t = Instant::now();
-            let store = ConnectionStore::open_or_degraded_traced(&path, None, waits, &mut trace).unwrap();
-            writeln!(r, "D new start {w}/{lr} ms: {:?} {:?}; {trace}", t.elapsed(), store.problem()).unwrap();
-        }
-        // E: SQLite's own busy_timeout through the OLD start shape, step by step.
-        {
-            let mut trace = StartTrace::default();
-            let t = Instant::now();
-            let c = trace.step("open", None, || Connection::open(&path)).unwrap();
-            c.busy_timeout(ms(500)).unwrap();
-            let _ = trace.step("secure delete", None, || c.execute_batch("PRAGMA secure_delete = ON;"));
-            let _ = trace.step("write check", None, || c.execute_batch("BEGIN IMMEDIATE"));
-            let c = trace
-                .step("open read-only", None, || {
-                    Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-                })
-                .unwrap();
-            c.busy_timeout(ms(20)).unwrap();
-            let _ = trace.step("temp store", None, || c.execute_batch("PRAGMA temp_store = MEMORY;"));
-            let _ = trace.step("missing tables", None, || add_missing_tables(&c));
-            writeln!(r, "E old start 500/20 ms: {:?}; {trace}", t.elapsed()).unwrap();
-        }
-        other.execute_batch("ROLLBACK").unwrap();
-        panic!("{r}=== END PROBE ===");
     }
 
     /// A failed read is `Locked` only when SQLite says the file is busy or locked; every
