@@ -235,6 +235,9 @@ export const strings = {
     modeOff: "Off",
     modeConfirmWrites: "Confirm writes",
     modeConfirmAll: "Confirm all queries",
+    /** The choice on a document connection (MongoDB): shown, disabled, with its reason. */
+    modeConfirmAllNotApplicable: "Confirm all queries (does not apply)",
+    confirmAllNotApplicable: "Does not apply to MongoDB: this connection is read only.",
     defaultOption: (effective: string) => `Default (by tag): ${effective}`,
     bannerMode: (mode: string) => `Safe mode: ${mode}`,
     bannerModeOff: "off",
@@ -1983,6 +1986,8 @@ export const strings = {
     pendingCountMax: "99+",
     safeMode: (mode: string) => `Safe mode: ${mode}`,
     safeModeMenu: "Safe mode",
+    /** The button of a document connection saved with Confirm all queries (it confirms nothing). */
+    safeModeNotApplicable: "Safe mode: confirm all queries does not apply, this connection is read only",
     safeModeLater: "A looser mode applies the next time the connection opens.",
     /** Closes the message of a failed safe mode save. */
     dismissError: "Dismiss",
