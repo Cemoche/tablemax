@@ -207,3 +207,115 @@ test("an_unreadable_storage_at_write_time_still_writes_this_windows_whole_map", 
   get.mockRestore();
   expect(Object.keys(a.grid.loadLayouts())).toEqual([K("users"), K("orders")]);
 });
+
+// #747: a deletion wins over a later write of a window that still holds the old layouts.
+test("a_stale_window_cannot_write_a_deleted_connections_column_layouts_back", async () => {
+  const a = await window_();
+  a.grid.useGridViews.getState().setLayout(K("users", "c1"), W(80));
+  a.grid.useGridViews.getState().setLayout(K("users", "c2"), W(90));
+  a.grid.flushLayouts();
+  const b = await window_(); // still shows a c1 table
+  a.grid.useGridViews.getState().forgetConnectionLayouts("c1");
+  a.grid.flushLayouts();
+  expect(Object.keys(a.grid.loadLayouts())).toEqual([K("users", "c2")]);
+  b.grid.useGridViews.getState().setLayout(K("users", "c1"), W(120));
+  b.grid.flushLayouts();
+  expect(Object.keys(b.grid.loadLayouts())).toEqual([K("users", "c2")]);
+  expect(Object.keys(b.grid.useGridViews.getState().layouts)).toEqual([K("users", "c2")]);
+});
+
+test("a_stale_window_cannot_write_a_deleted_connections_diagram_layouts_back", async () => {
+  const a = await window_();
+  a.diagram.useDiagramLayouts.getState().setPositions(D("c1"), P(10));
+  a.diagram.useDiagramLayouts.getState().setPositions(D("c2"), P(20));
+  a.diagram.flushDiagramLayouts();
+  const b = await window_();
+  a.diagram.useDiagramLayouts.getState().forgetConnection("c1");
+  a.diagram.flushDiagramLayouts();
+  b.diagram.useDiagramLayouts.getState().setPositions(D("c1"), P(11));
+  b.diagram.flushDiagramLayouts();
+  expect([...b.diagram.loadDiagramLayouts().keys()]).toEqual([D("c2")]);
+  expect([...b.diagram.useDiagramLayouts.getState().layouts.keys()]).toEqual([D("c2")]);
+});
+
+test("stale_entries_of_a_deleted_connection_already_on_disk_go_at_the_next_write", async () => {
+  const a = await window_();
+  a.grid.useGridViews.getState().setLayout(K("users", "c1"), W(80));
+  a.diagram.useDiagramLayouts.getState().setPositions(D("c1"), P(10));
+  a.grid.flushLayouts();
+  a.diagram.flushDiagramLayouts();
+  // The connection is deleted by a window that crashed before its own layout write.
+  const sync = await import("./layoutSync");
+  sync.markConnectionDeleted("c1");
+  const b = await window_();
+  b.grid.useGridViews.getState().setLayout(K("orders", "c2"), W(70));
+  b.grid.flushLayouts();
+  b.diagram.useDiagramLayouts.getState().setPositions(D("c2"), P(30));
+  b.diagram.flushDiagramLayouts();
+  expect(Object.keys(b.grid.loadLayouts())).toEqual([K("orders", "c2")]);
+  expect([...b.diagram.loadDiagramLayouts().keys()]).toEqual([D("c2")]);
+});
+
+test("an_open_window_drops_a_deleted_connections_layouts_when_the_storage_event_tells_it", async () => {
+  const a = await window_();
+  const b = await window_();
+  b.grid.useGridViews.getState().setLayout(K("users", "c1"), W(80));
+  b.diagram.useDiagramLayouts.getState().setPositions(D("c1"), P(10));
+  a.grid.useGridViews.getState().forgetConnectionLayouts("c1");
+  storageEvent((await import("./layoutSync")).DELETED_CONNECTIONS_KEY);
+  expect(Object.keys(b.grid.useGridViews.getState().layouts)).toEqual([]);
+  expect([...b.diagram.useDiagramLayouts.getState().layouts.keys()]).toEqual([]);
+});
+
+test("a_connection_created_again_under_the_same_id_stops_being_deleted", async () => {
+  const sync = await import("./layoutSync");
+  const a = await window_();
+  a.grid.useGridViews.getState().forgetConnectionLayouts("c1");
+  expect(sync.deletedConnections().has("c1")).toBe(true);
+  sync.markConnectionsPresent(["c1", "c9"]);
+  a.grid.useGridViews.getState().connectionPresent("c1");
+  expect(sync.deletedConnections().has("c1")).toBe(false);
+  // The old layouts are gone; the new connection starts with none and keeps what it saves now.
+  a.grid.useGridViews.getState().setLayout(K("users", "c1"), W(60));
+  a.grid.flushLayouts();
+  expect(Object.keys(a.grid.loadLayouts())).toEqual([K("users", "c1")]);
+});
+
+test("the_deleted_connection_list_is_bounded_in_number_and_in_age", async () => {
+  const sync = await import("./layoutSync");
+  for (let i = 0; i < sync.MAX_DELETED_CONNECTIONS + 20; i++) sync.markConnectionDeleted(`x${i}`);
+  const kept = sync.deletedConnections();
+  expect(kept.size).toBe(sync.MAX_DELETED_CONNECTIONS);
+  expect(kept.has("x0")).toBe(false);
+  expect(kept.has(`x${sync.MAX_DELETED_CONNECTIONS + 19}`)).toBe(true);
+  vi.advanceTimersByTime(sync.DELETED_CONNECTION_TTL_MS + 1000);
+  expect(sync.deletedConnections().size).toBe(0);
+  // A foreign or broken value reads as nothing, and the id of a connection is all that is stored.
+  localStorage.setItem(sync.DELETED_CONNECTIONS_KEY, "{not json");
+  expect(sync.deletedConnections().size).toBe(0);
+  sync.markConnectionDeleted("c1");
+  expect(localStorage.getItem(sync.DELETED_CONNECTIONS_KEY)).toMatch(/^\{"v":1,"ids":\[\["c1",\d+\]\]\}$/);
+});
+
+test("a_write_that_finds_the_storage_changed_since_its_read_merges_again", async () => {
+  const a = await window_();
+  const b = await window_();
+  a.grid.useGridViews.getState().setLayout(K("users"), W(80));
+  // B's write lands between A's read of the storage and A's write (the two-process interleaving).
+  let injected = false;
+  const real = Storage.prototype.getItem;
+  vi.spyOn(Storage.prototype, "getItem").mockImplementation(function (this: Storage, k: string) {
+    const value = real.call(this, k);
+    if (!injected && k === a.grid.COLUMN_LAYOUTS_KEY) {
+      injected = true;
+      b.grid.useGridViews.getState().setLayout(K("orders"), W(90));
+      vi.mocked(Storage.prototype.getItem).mockImplementation(real);
+      b.grid.flushLayouts();
+      vi.spyOn(Storage.prototype, "getItem").mockImplementation(real);
+    }
+    return value;
+  });
+  a.grid.flushLayouts();
+  vi.restoreAllMocks();
+  expect(Object.keys(a.grid.loadLayouts()).sort()).toEqual([K("orders"), K("users")].sort());
+});

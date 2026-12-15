@@ -99,8 +99,6 @@ interface Props {
   active?: boolean;
   /** SQL Server is offered for a new connection (experimental: `TABLEMAX_EXPERIMENTAL=sqlserver`, #327). */
   sqlserver?: boolean;
-  /** MongoDB is offered for a new connection (experimental: `TABLEMAX_EXPERIMENTAL=mongodb`). */
-  mongodb?: boolean;
   /** Redis is offered for a new connection (experimental: `TABLEMAX_EXPERIMENTAL=redis`, #297). */
   redis?: boolean;
   /**
@@ -186,7 +184,6 @@ export function ConnectionForm({
   onStale,
   active = true,
   sqlserver = false,
-  mongodb = false,
   redis = false,
   clickhouse = false,
   caFocusRequest,
@@ -355,14 +352,15 @@ export function ConnectionForm({
     ssh && ssh.auth !== "agent" && ssh.secretMode === "keyring" && sshSecret !== "" ? sshSecret : null;
   const isExisting = cfg.id !== "";
   // The experimental engines, each while its flag is on: SQL Server (#327) and ClickHouse after
-  // the other SQL engines, then MongoDB and Redis. A saved connection of one of them keeps its
-  // driver in the list without the flag; a saved ClickHouse one keeps it even once switched to
-  // another driver, so that the switch can be undone.
+  // the other SQL engines, then MongoDB (in every build since #76) and Redis. A saved
+  // connection of an experimental engine keeps its driver in the list without the flag; a
+  // saved ClickHouse one keeps it even once switched to another driver, so that the switch
+  // can be undone.
   const offered: DriverKind[] = [
     ...DRIVERS,
     ...(sqlserver || isSqlServer ? (["sqlServer"] as const) : []),
     ...(clickhouse || isClickHouse || baseline.kind === "clickHouse" ? (["clickHouse"] as const) : []),
-    ...(mongodb || isMongo ? (["mongoDb"] as const) : []),
+    "mongoDb",
     ...(redis || isRedis ? (["redis"] as const) : []),
   ];
   /**
@@ -615,7 +613,7 @@ export function ConnectionForm({
   // `text` was a URL (the event's own insertion is then prevented).
   const takeUrl = (text: string): boolean => {
     if (!looksLikeUrl(text)) return false;
-    const parsed = importConnectionUrl(text, { mongodb, sqlserver, redis, clickhouse });
+    const parsed = importConnectionUrl(text, { sqlserver, redis, clickhouse });
     if ("ok" in parsed) applyUrl(parsed.ok.config, parsed.ok.password, parsed.ok.sslExplicit, parsed.ok.warnings);
     else say("error", parsed.error);
     return true;
@@ -1014,7 +1012,6 @@ export function ConnectionForm({
       </form>
       {active && urlDialog && (
         <UrlImportDialog
-          mongodb={mongodb}
           sqlserver={sqlserver}
           redis={redis}
           clickhouse={clickhouse}

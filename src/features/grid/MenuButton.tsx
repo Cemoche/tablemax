@@ -3,6 +3,7 @@ import { type KeyboardEvent, type ReactNode, useEffect, useId, useRef, useState 
 import { menuItems, moveMenuFocus } from "../../lib/menuFocus";
 import { ariaShortcut, formatShortcut } from "../../lib/platform";
 import { tip } from "../../lib/tooltip";
+import { useDismissOnModalOpen } from "../../lib/transientOverlay";
 
 export interface MenuEntry {
   /** The item's text. */
@@ -69,6 +70,7 @@ export function MenuButton({
     setOpen(false);
     if (refocus) button.current?.focus();
   };
+  useDismissOnModalOpen(menu, () => setOpen(false), { active: open, returnTo: () => button.current });
 
   useEffect(() => {
     if (!open) return;
