@@ -409,6 +409,53 @@ async fn window_ready_closes_orphans() {
     assert_eq!(fx.mgr.state().workspaces.keys().collect::<Vec<_>>(), [&ours]);
 }
 
+/// A new page started in a window (`lib.rs`, `on_page_load`): what the page before it held
+/// is taken at once, synchronously, so the new page can open the same connection before
+/// the old workspace has finished closing, and that close never touches what the new page
+/// opened. Another window keeps everything. A window that holds nothing (the first load)
+/// takes nothing, as many times as it loads.
+#[tokio::test]
+async fn a_new_page_takes_the_window_at_once() {
+    let fx = fixture();
+    let a = saved_sqlite(&fx, "a.db").await;
+    let b = saved_sqlite(&fx, "b.db").await;
+    let old = open_for(&fx, MAIN, &a).await.unwrap().workspace_id;
+    let old_sid = fx.mgr.open_sql_session(&old).await.unwrap();
+    let old_session = fx.mgr.sql_entry(&old_sid).unwrap().session.clone();
+    let (old_job, old_runner) = running_job(&fx, &old);
+    let theirs = open_for(&fx, OTHER, &b).await.unwrap().workspace_id;
+    let their_sid = fx.mgr.open_sql_session(&theirs).await.unwrap();
+
+    let taken = fx.mgr.take_owned_by(MAIN);
+    assert!(!taken.is_empty());
+    // Gone before anything is awaited: not found, the connection free again.
+    assert_eq!(kind_of(fx.mgr.browse(&old).await), ErrorKind::NotFound);
+    assert_eq!(kind_of(fx.mgr.cancel(&old_sid).await), ErrorKind::NotFound);
+    assert_eq!(fx.mgr.owner_of_connection(&a.id), None);
+    // The new page opens it again while the old one is still to be closed.
+    let new = open_for(&fx, MAIN, &a).await.unwrap().workspace_id;
+    assert_ne!(new, old);
+
+    fx.mgr.close_taken_window(taken).await.unwrap();
+    assert!(old_session.is_lost());
+    old_runner.await.unwrap();
+    assert!(old_job.is_cancelled());
+    fx.mgr.browse(&new).await.unwrap();
+    assert_eq!(fx.mgr.state().owner_of(&new), Some(MAIN));
+    assert_eq!(fx.mgr.owner_of_connection(&a.id).as_deref(), Some(MAIN));
+    // The other window is untouched.
+    fx.mgr.browse(&theirs).await.unwrap();
+    fx.mgr.sql_entry(&their_sid).unwrap();
+
+    // Nothing to take: a window that never held anything, the first load of a page.
+    for label in ["window-2", ""] {
+        let none = fx.mgr.take_owned_by(label);
+        assert!(none.is_empty());
+        fx.mgr.close_taken_window(none).await.unwrap();
+    }
+    assert_eq!(fx.mgr.state().workspaces.len(), 2);
+}
+
 /// A window destroyed while one of its workspaces commits: the workspace and its commit
 /// slot go with it at once, and the commit that was running ends without bringing
 /// anything back.

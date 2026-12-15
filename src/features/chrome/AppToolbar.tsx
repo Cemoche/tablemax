@@ -15,7 +15,14 @@ import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { runHasResults, useQueryRuns } from "../../stores/queryRuns";
 import { engineReason } from "../grid/editing";
-import { type Workspace, canCommitChanges, capabilitiesOf, useQueryTabKind, useWorkspaces } from "../../stores/workspaces";
+import {
+  type Workspace,
+  canCommitChanges,
+  capabilitiesOf,
+  useQueryTabKind,
+  useTabDatabaseLock,
+  useWorkspaces,
+} from "../../stores/workspaces";
 import { focusActiveTab } from "../workspace/focusActiveTab";
 import { ConfirmDialog } from "../workspace/ConfirmDialog";
 import { tableLabel } from "../workspace/tabInfo";
@@ -263,7 +270,10 @@ function WorkspaceTools({
   // their tooltip says why; Discard is never gated (changes held must always be droppable) (strings.grid.readOnlyEngine, as the grid's banner does).
   const editsOff = table !== null && !canCommitChanges(workspace);
   const reason = engineReason(caps);
-  const commitOff = editsOff || otherCommitting || count === 0 || busy || outcomeUnknown || editorOpen || awaitingSql;
+  // The workspace switches database, or the tab shows another one (#725): Commit is off and says why.
+  const databaseLock = useTabDatabaseLock(workspace.id, table?.id ?? "");
+  const commitOff =
+    editsOff || otherCommitting || databaseLock !== null || count === 0 || busy || outcomeUnknown || editorOpen || awaitingSql;
 
   return (
     <>
@@ -341,10 +351,14 @@ function WorkspaceTools({
           type="button"
           aria-label={t.commit}
           aria-describedby={
-            [count > 0 ? countId : "", editsOff || otherCommitting ? reasonId : ""].filter(Boolean).join(" ") || undefined
+            [count > 0 ? countId : "", editsOff || otherCommitting || databaseLock !== null ? reasonId : ""]
+              .filter(Boolean)
+              .join(" ") || undefined
           }
           {...(editsOff
             ? tip(reason)
+            : databaseLock !== null
+            ? tip(databaseLock)
             : otherCommitting
             ? tip(strings.grid.otherTabCommitting)
             : awaitingSql
@@ -374,9 +388,9 @@ function WorkspaceTools({
             {strings.grid.pendingCount(count)}
           </span>
         )}
-        {(editsOff || otherCommitting) && (
+        {(editsOff || otherCommitting || databaseLock !== null) && (
           <span id={reasonId} hidden>
-            {editsOff ? reason : strings.grid.otherTabCommitting}
+            {editsOff ? reason : (databaseLock ?? strings.grid.otherTabCommitting)}
           </span>
         )}
       </Group>

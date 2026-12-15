@@ -39,6 +39,10 @@ import {
   withSslChoice,
   withSslMode,
   withUrlImport,
+  applyUriEdit,
+  maskUri,
+  uriEditIsSafe,
+  uriEditOf,
 } from "./connectionDraft";
 
 const ssh = (over: Partial<SshSettings> = {}): SshSettings => ({
@@ -843,6 +847,82 @@ describe("sameAccount covers the MongoDB topology; tlsWeaker mirrors store.rs (#
     expect(tlsWeaker(ssl("verifyCa", null), ssl("verifyFull", "/x.pem"))).toBe(true);
     expect(tlsWeaker(ssl("require", "/x.pem"), ssl("verifyFull", "/y.pem"))).toBe(false);
     expect(tlsWeaker(ssl("verifyFull", "/x.pem"), { ...ssl("verifyFull", "/x.pem"), certFile: "/c.pem" })).toBe(false);
+  });
+});
+
+describe("a password typed in the MongoDB URI before its @ (#651)", () => {
+  test.each([
+    ["mongodb://alice:se", "mongodb://alice:••"],
+    ["mongodb://alice:", "mongodb://alice:"],
+    ["mongodb://:pw", "mongodb://:••"],
+    ["mongodb://alice:12", "mongodb://alice:12"],
+    ["mongodb://alice:123456", "mongodb://alice:••••••"],
+    ["mongodb://alice:p:w,x", "mongodb://alice:•••••"],
+    // A raw "/", "?" or "#" does not end it: everything up to the end is hidden.
+    ["mongodb://alice:pa/s?s#t", "mongodb://alice:••••••••"],
+    ["mongodb://alice:pw🔑", "mongodb://alice:••••"],
+    ["\"mongodb+srv://alice:pw", "\"mongodb+srv://alice:••"],
+    // ":," is no port; ":12," reads as a host list (residual).
+    ["mongodb://alice:,pw", "mongodb://alice:•••"],
+    ["mongodb://alice:12,pw", "mongodb://alice:12,pw"],
+    ["mongodb://host:27017", "mongodb://host:27017"],
+    ["mongodb://host:27017/db", "mongodb://host:27017/db"],
+    ["mongodb://h1:27017,h2:27017/db?replicaSet=rs", "mongodb://h1:27017,h2:27017/db?replicaSet=rs"],
+    ["mongodb://h1,h2:x", "mongodb://h1,h2:x"],
+    ["mongodb+srv://cluster.example/db", "mongodb+srv://cluster.example/db"],
+    ["mongodb://[::1]:27017", "mongodb://[::1]:27017"],
+    ["mongodb://[::1", "mongodb://[::1"],
+    ["mongodb://alice@h:27017", "mongodb://alice@h:27017"],
+    ["mongodb://alice@h:2x", "mongodb://alice@h:••"],
+    ["mongodb://alice:pw@h", "mongodb://alice:pw@h"],
+    ["postgresql://alice:pw", "postgresql://alice:pw"],
+  ])("%s shows %s", (text, shown) => {
+    expect(maskUri(text, null)).toBe(shown);
+  });
+
+  const at = "mongodb://alice:".length;
+  test("a hidden part stays hidden while its ':' is there: digits typed into it are not a port", () => {
+    const real = "mongodb://alice:secret";
+    let next = applyUriEdit(real, at, { start: at, end: real.length, insert: "" });
+    expect(next).toEqual({ text: "mongodb://alice:", maskFrom: at, caret: at });
+    next = applyUriEdit(real, at, { start: at, end: real.length, insert: "123" });
+    expect(next.maskFrom).toBe(at);
+    expect(maskUri(next.text, next.maskFrom)).toBe("mongodb://alice:•••");
+    // Never hidden: a port stays in clear.
+    expect(applyUriEdit("mongodb://host:", null, { start: 15, end: 15, insert: "2" }).maskFrom).toBeNull();
+    // An edit before the ":" moves the hidden part; one over the ":" takes the hidden text with it.
+    expect(applyUriEdit(real, at, { start: 10, end: 10, insert: "x" })).toEqual({ text: "mongodb://xalice:secret", maskFrom: at + 1, caret: 11 });
+    expect(applyUriEdit(real, at, { start: at - 1, end: at, insert: "" })).toEqual({ text: "mongodb://alice", maskFrom: null, caret: at - 1 });
+  });
+
+  test("an edit inside a surrogate pair moves to its ends: no lone surrogate", () => {
+    const real = "mongodb://alice:a🔑b";
+    const inside = at + 2; // between the two halves of the key
+    const next = applyUriEdit(real, at, { start: inside, end: inside, insert: "x" });
+    expect(next.text).toBe("mongodb://alice:ax🔑b");
+    expect(applyUriEdit(real, at, { start: inside, end: inside + 1, insert: "" }).text).toBe("mongodb://alice:a🔑b".replace("🔑", ""));
+  });
+
+  test("each handled inputType says what it changes; anything else is not handled", () => {
+    const t = "mongodb://alice:se-cret";
+    expect(uriEditOf(t, 18, 18, "insertText", "x")).toEqual({ start: 18, end: 18, insert: "x" });
+    expect(uriEditOf(t, 16, 18, "insertFromPaste", "a\nb")).toEqual({ start: 16, end: 18, insert: "ab" });
+    expect(uriEditOf(t, 18, 18, "deleteContentBackward", null)).toEqual({ start: 17, end: 18, insert: "" });
+    expect(uriEditOf(t, 18, 18, "deleteContentForward", null)).toEqual({ start: 18, end: 19, insert: "" });
+    expect(uriEditOf(t, t.length, t.length, "deleteWordBackward", null)).toEqual({ start: 19, end: t.length, insert: "" });
+    expect(uriEditOf(t, 16, 16, "deleteWordForward", null)).toEqual({ start: 16, end: 18, insert: "" });
+    expect(uriEditOf("a🔑", 3, 3, "deleteContentBackward", null)).toEqual({ start: 1, end: 3, insert: "" });
+    for (const type of ["historyUndo", "historyRedo", "insertFromDrop", "deleteByDrag", "insertReplacementText", "formatBold", "insertText-"]) {
+      expect(uriEditOf(t, 18, 18, type, "x"), type).toBeNull();
+    }
+    expect(uriEditOf(t, 18, 18, "insertText", null)).toBeNull();
+  });
+
+  test("the last check refuses a dot read back as text, or a shown text of another length", () => {
+    expect(uriEditIsSafe("mongodb://alice:pw", "mongodb://alice:pwx", "x", "mongodb://alice:•••")).toBe(true);
+    expect(uriEditIsSafe("mongodb://alice:pw", "mongodb://alice:•wx", "x", "mongodb://alice:•••")).toBe(false);
+    expect(uriEditIsSafe("mongodb://alice:pw", "mongodb://alice:pw•", "•", "mongodb://alice:•••")).toBe(true);
+    expect(uriEditIsSafe("mongodb://alice:pw", "mongodb://alice:pwx", "x", "mongodb://alice:••")).toBe(false);
   });
 });
 
