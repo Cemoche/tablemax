@@ -904,13 +904,13 @@ fn weaker_than_shown(ws: &Workspace, session: &dyn Session) -> bool {
     session.tls_state().is_weaker_than(ws.tls)
 }
 
-/// The checks of the experimental engines (SQL Server, ClickHouse, MongoDB, Redis) on
-/// `cfg`: its flag in `flags`, then what its driver does not take. To save, to test and
-/// to open. Other drivers pass.
+/// The engine checks on `cfg`: for the experimental engines (SQL Server, ClickHouse, Redis)
+/// their flag in `flags`, then what the driver does not take (those and MongoDB). To save,
+/// to test and to open. Other drivers pass.
 fn check_config(cfg: &ConnectionConfig, flags: flags::AppFlags) -> AppResult<()> {
     check_sqlserver_config_with(cfg, flags.sqlserver)?;
     check_clickhouse_config_with(cfg, flags.clickhouse)?;
-    check_mongo_config_with(cfg, flags.mongodb)?;
+    check_mongo_config(cfg)?;
     check_redis_config_with(cfg, flags.redis)?;
     // Every engine: a host that is not one (a typed URL with its password, #483) is never
     // saved, tested nor dialed. After the engines' own checks, which say more (`srv\INSTANCE`).
@@ -1045,14 +1045,13 @@ fn check_clickhouse_config_with(cfg: &ConnectionConfig, enabled: bool) -> AppRes
     Ok(())
 }
 
-/// Refuses a MongoDB connection (to save or to open) while the feature is off
-/// (`enabled`), with an SSL mode the driver does not offer, or without its MongoDB
-/// settings. Other drivers pass.
-fn check_mongo_config_with(cfg: &ConnectionConfig, enabled: bool) -> AppResult<()> {
+/// Refuses a MongoDB connection (to save or to open) with an SSL mode the driver does not
+/// offer, or without its MongoDB settings. No experimental flag since #76. Other drivers
+/// pass.
+fn check_mongo_config(cfg: &ConnectionConfig) -> AppResult<()> {
     if cfg.kind != DriverKind::MongoDb {
         return Ok(());
     }
-    crate::flags::ensure_mongodb_enabled(enabled)?;
     if !driver::tls::ssl_modes_for(cfg.kind).contains(&cfg.ssl.mode) {
         return Err(AppError::new(
             ErrorKind::Invalid,
@@ -1113,13 +1112,13 @@ fn check_redis_config_with(cfg: &ConnectionConfig, enabled: bool) -> AppResult<(
     Ok(())
 }
 
-/// Before an SSH tunnel opens for a MongoDB connection: [`check_mongo_config_with`], then
+/// Before an SSH tunnel opens for a MongoDB connection: [`check_mongo_config`], then
 /// what a tunnel cannot carry (`mongo::options::check_tunnel`). Other drivers pass.
-fn check_mongo_tunnel_with(cfg: &ConnectionConfig, enabled: bool) -> AppResult<()> {
+fn check_mongo_tunnel(cfg: &ConnectionConfig) -> AppResult<()> {
     if cfg.kind != DriverKind::MongoDb {
         return Ok(());
     }
-    check_mongo_config_with(cfg, enabled)?;
+    check_mongo_config(cfg)?;
     driver::mongo::options::check_tunnel(&connect_params(cfg, None, None))
 }
 
@@ -1673,7 +1672,7 @@ impl SessionManager {
         let Some(ssh) = ssh_of(cfg) else {
             return Ok(None);
         };
-        check_mongo_tunnel_with(cfg, self.flags.mongodb)?;
+        check_mongo_tunnel(cfg)?;
         with_ssh_timeout(async {
             let secret = self.resolve_ssh_secret(cfg, ssh, ssh_secret).await?;
             let (config, ssh) = (self.ssh_config.clone(), ssh.clone());
@@ -10955,7 +10954,7 @@ mod tests {
         );
         // The other flags do not open SQL Server.
         let (_dir, _secrets, mgr) = flagged(flags_with(|f| {
-            f.mongodb = true;
+            f.clickhouse = true;
             f.redis = true;
         }));
         let saved = mgr.save_connection(sqlserver_cfg(), None, None).await;
@@ -11139,7 +11138,6 @@ mod tests {
         // The other flags do not open ClickHouse.
         let (_dir, _secrets, mgr) = flagged(flags_with(|f| {
             f.sqlserver = true;
-            f.mongodb = true;
             f.redis = true;
         }));
         let saved = mgr.save_connection(ch(), None, None).await;
@@ -11286,25 +11284,21 @@ mod tests {
 
     #[test]
     fn mongo_config_checks() {
-        let ok = mongo_cfg(SslMode::Disable);
-        let err = check_mongo_config_with(&ok, false).unwrap_err();
-        assert_eq!(err.kind, ErrorKind::Invalid);
-        assert!(err.message.contains("experimental"), "{}", err.message);
         for mode in [SslMode::Disable, SslMode::Require, SslMode::VerifyFull] {
-            check_mongo_config_with(&mongo_cfg(mode), true).unwrap();
+            check_mongo_config(&mongo_cfg(mode)).unwrap();
         }
         for mode in [SslMode::Prefer, SslMode::VerifyCa] {
-            let err = check_mongo_config_with(&mongo_cfg(mode), true).unwrap_err();
+            let err = check_mongo_config(&mongo_cfg(mode)).unwrap_err();
             assert_eq!(err.kind, ErrorKind::Invalid, "{mode:?}");
             assert!(err.message.contains("TLS modes"), "{}", err.message);
         }
         let mut no_settings = mongo_cfg(SslMode::Disable);
         no_settings.mongo = None;
-        let err = check_mongo_config_with(&no_settings, true).unwrap_err();
+        let err = check_mongo_config(&no_settings).unwrap_err();
         assert_eq!(err.kind, ErrorKind::Invalid);
         assert!(err.message.contains("MongoDB settings"), "{}", err.message);
-        // Other drivers are not concerned, flag or not.
-        check_mongo_config_with(&cfg(DriverKind::Postgres, PasswordMode::Ask), false).unwrap();
+        // Other drivers are not concerned.
+        check_mongo_config(&cfg(DriverKind::Postgres, PasswordMode::Ask)).unwrap();
     }
 
     fn redis_cfg() -> ConnectionConfig {
@@ -11410,28 +11404,21 @@ mod tests {
         assert_eq!(listed[0].id, saved.id);
     }
 
-    /// The same for MongoDB.
+    /// MongoDB is in every build (#76): with every experimental flag off, a MongoDB
+    /// connection is saved and listed, and a test goes as far as dialing the server
+    /// (nothing listens on port 1: a Connection error, not an `Invalid` refusal).
     #[tokio::test]
-    async fn mongo_save_is_refused_without_the_flag() {
+    async fn mongo_is_saved_and_tested_without_any_flag() {
         let (_dir, _secrets, mgr) = flagged(flags::AppFlags::default());
-        let experimental = |err: AppError| {
-            assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
-            assert!(
-                err.message.contains("MongoDB support is experimental"),
-                "{}",
-                err.message
-            );
+        let mongo = || {
+            let mut c = mongo_cfg(SslMode::Disable);
+            c.host = "127.0.0.1".into();
+            c.port = 1;
+            // Answer in half a second rather than the 10 s default.
+            c.mongo.as_mut().unwrap().options =
+                vec![("serverSelectionTimeoutMS".into(), "500".into())];
+            c
         };
-        let mongo = || mongo_cfg(SslMode::Disable);
-        let saved = mgr.save_connection(mongo(), Some("pw".into()), None).await;
-        experimental(saved.unwrap_err());
-        assert!(mgr.list_connections().await.unwrap().is_empty());
-        let tested = mgr
-            .test_connection(&mongo(), Some("pw".into()), None, None)
-            .await;
-        experimental(tested.unwrap_err());
-
-        let (_dir, _secrets, mgr) = flagged(flags_with(|f| f.mongodb = true));
         let saved = mgr
             .save_connection(mongo(), Some("pw".into()), None)
             .await
@@ -11439,13 +11426,23 @@ mod tests {
         let listed = mgr.list_connections().await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, saved.id);
+        let tested = mgr
+            .test_connection(&mongo(), Some("pw".into()), None, None)
+            .await
+            .unwrap_err();
+        assert_ne!(tested.kind, ErrorKind::Invalid, "{}", tested.message);
+        assert!(
+            !tested.message.contains("experimental"),
+            "{}",
+            tested.message
+        );
     }
 
     /// #762: a save with an option outside the allow-list stores nothing; every allowed
     /// key saves; a row already holding another key still lists and opens its options.
     #[tokio::test]
     async fn mongo_save_refuses_options_outside_the_allow_list() {
-        let (_dir, _secrets, mgr) = flagged(flags_with(|f| f.mongodb = true));
+        let (_dir, _secrets, mgr) = flagged(flags::AppFlags::default());
         let with = |options: Vec<(String, String)>| {
             let mut c = mongo_cfg(SslMode::Disable);
             c.mongo.as_mut().unwrap().options = options;
@@ -11499,14 +11496,12 @@ mod tests {
     fn mongo_tunnel_checks() {
         let mut c = mongo_cfg(SslMode::Require);
         c.ssh = Some(unreachable_ssh());
-        check_mongo_tunnel_with(&c, true).unwrap();
-        let err = check_mongo_tunnel_with(&c, false).unwrap_err();
-        assert!(err.message.contains("experimental"), "{}", err.message);
+        check_mongo_tunnel(&c).unwrap();
         c.ssl.mode = SslMode::VerifyFull;
-        let err = check_mongo_tunnel_with(&c, true).unwrap_err();
+        let err = check_mongo_tunnel(&c).unwrap_err();
         assert_eq!(err.kind, ErrorKind::Invalid);
         assert!(err.message.contains("SSH tunnel"), "{}", err.message);
-        check_mongo_tunnel_with(&cfg(DriverKind::Postgres, PasswordMode::Ask), false).unwrap();
+        check_mongo_tunnel(&cfg(DriverKind::Postgres, PasswordMode::Ask)).unwrap();
     }
 
     /// A refused MongoDB connection never reaches the SSH server (here: nothing listens

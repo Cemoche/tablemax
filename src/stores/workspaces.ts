@@ -610,7 +610,7 @@ export const keyValueCapabilities: Capabilities = {
 
 /**
  * Does an engine of this build offer capability `cap`: one the app can connect to (the SQL
- * dialects; MongoDB, Redis, SQL Server and ClickHouse only with their experimental flag), or
+ * dialects and MongoDB; Redis, SQL Server and ClickHouse only with their experimental flag), or
  * the connection of an open workspace (what it reported)? Settings lists the keymap actions
  * of a feature only then (`isActionListed`).
  */
@@ -624,7 +624,7 @@ export function engineOffers(
   if (flags.clickhouse) dialects.push("clickHouse");
   return (
     dialects.some((d) => sqlCapabilities(d)[cap]) ||
-    (flags.mongodb && documentCapabilities[cap]) ||
+    documentCapabilities[cap] ||
     (flags.redis && keyValueCapabilities[cap]) ||
     workspaces.some((w) => capabilitiesOf(w)[cap])
   );

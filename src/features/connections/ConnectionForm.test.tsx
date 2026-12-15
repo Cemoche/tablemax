@@ -634,9 +634,9 @@ describe("SQL Server (experimental, plan SQL Server step 1, #327)", () => {
 
   test("sql_server_hidden_without_flag: not in the driver list, nothing names it, and its URL is refused", async () => {
     const user = userEvent.setup();
-    // Even with the other experimental engine on.
-    render(<ConnectionForm connection={null} mongodb onConnect={vi.fn()} />);
-    expect(driverOptions().map((o) => o.value)).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "mongoDb"]);
+    // Even with MongoDB offered (every build, #76) and the other experimental engines on.
+    render(<ConnectionForm connection={null} redis clickhouse onConnect={vi.fn()} />);
+    expect(driverOptions().map((o) => o.value)).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "clickHouse", "mongoDb", "redis"]);
     expect(document.body.textContent).not.toMatch(/sql server/i);
     await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
     const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
@@ -649,7 +649,7 @@ describe("SQL Server (experimental, plan SQL Server step 1, #327)", () => {
 
   test("without the flag a SQL Server URL pasted in Host is refused like any unknown scheme: it never enters the field", async () => {
     const user = userEvent.setup();
-    render(<ConnectionForm connection={null} mongodb onConnect={vi.fn()} />);
+    render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
     await user.click(field("Host"));
     await user.paste("sqlserver://sa:off-s3cret@db.example.com/shop");
     expect(field("Host")).toHaveValue("localhost");
@@ -663,7 +663,7 @@ describe("SQL Server (experimental, plan SQL Server step 1, #327)", () => {
   test("sql_server_shown_with_flag: port 1433, verify-full for a remote host, prefer locally, its own tile", () => {
     render(<ConnectionForm connection={null} sqlserver onConnect={vi.fn()} />);
     // After the other SQL engines; the form still opens on PostgreSQL.
-    expect(driverOptions().map((o) => o.value)).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer"]);
+    expect(driverOptions().map((o) => o.value)).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer", "mongoDb"]);
     expect(driverOptions().map((o) => o.textContent)).toContain(strings.driver.sqlServer);
     expect(screen.getByLabelText(strings.form.driver)).toHaveValue("postgres");
     fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: "sqlServer" } });
@@ -679,8 +679,8 @@ describe("SQL Server (experimental, plan SQL Server step 1, #327)", () => {
     expect(field("Port").value).toBe("3306");
   });
 
-  test("with MongoDB on too, SQL Server stays with the SQL engines", () => {
-    render(<ConnectionForm connection={null} mongodb sqlserver onConnect={vi.fn()} />);
+  test("with MongoDB offered too, SQL Server stays with the SQL engines", () => {
+    render(<ConnectionForm connection={null} sqlserver onConnect={vi.fn()} />);
     expect(driverOptions().map((o) => o.value)).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer", "mongoDb"]);
   });
 
@@ -1785,23 +1785,22 @@ describe("MongoDB (experimental, #70)", () => {
   const driverOptions = () =>
     [...(screen.getByLabelText("Driver") as HTMLSelectElement).options].map((o) => o.value);
   const mongoForm = () => {
-    render(<ConnectionForm connection={null} mongodb onConnect={vi.fn()} />);
+    render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
     fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "mongoDb" } });
   };
   const uri = () => screen.getByLabelText(strings.mongo.uri) as HTMLInputElement;
   const typeUri = (text: string) => fireEvent.change(uri(), { target: { value: text } });
   const field = (label: string) => screen.getByLabelText(label) as HTMLInputElement;
 
-  test("mongo_hidden_without_flag: MongoDB is offered only with the experimental flag", () => {
-    const { unmount } = render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
-    expect(driverOptions()).not.toContain("mongoDb");
+  test("mongo_visible_without_flag: MongoDB is offered with every experimental flag off (#76)", () => {
+    render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
+    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "mongoDb"]);
+    // Offered, not chosen: a new connection still starts on PostgreSQL.
+    expect(screen.getByLabelText("Driver")).toHaveValue("postgres");
     expect(screen.queryByLabelText(strings.mongo.uri)).toBeNull();
-    unmount();
-    render(<ConnectionForm connection={null} mongodb onConnect={vi.fn()} />);
-    expect(driverOptions()).toContain("mongoDb");
   });
 
-  test("a saved MongoDB connection keeps its driver without the flag; Copy URL writes its URI", async () => {
+  test("a saved MongoDB connection keeps its driver; Copy URL writes its URI", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
     render(<ConnectionForm connection={savedMongo} onConnect={vi.fn()} />);
@@ -2071,7 +2070,7 @@ describe("MongoDB (experimental, #70)", () => {
     const user = userEvent.setup();
     vi.mocked(ipc.connectionSave).mockImplementation(async (c) => c);
     const withCert = { ...saved, ssl: { mode: "verifyFull" as const, caFile: "/ca.pem", certFile: "/c.pem", keyFile: "/k.pem" } };
-    render(<ConnectionForm connection={withCert} mongodb onConnect={vi.fn()} />);
+    render(<ConnectionForm connection={withCert} onConnect={vi.fn()} />);
     fireEvent.change(screen.getByLabelText("Driver"), { target: { value: "mongoDb" } });
     await user.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(ipc.connectionSave).toHaveBeenCalledTimes(1));
@@ -2838,8 +2837,8 @@ describe("MongoDB (experimental, #70)", () => {
     expect(field(strings.mongo.authSource)).toHaveAttribute("placeholder", strings.mongo.defaultAuthSource);
   });
 
-  test("Import from URL… takes a MongoDB URI with the flag", async () => {
-    render(<ConnectionForm connection={null} mongodb onConnect={vi.fn()} />);
+  test("Import from URL… takes a MongoDB URI without any flag", async () => {
+    render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
     await importUrl("mongodb://alice:pw@db.example.com:27018/shop?retryWrites=true");
     expect(screen.getByLabelText("Driver")).toHaveValue("mongoDb");
     expect(field("Host")).toHaveValue("db.example.com");
@@ -2889,7 +2888,7 @@ describe("Redis (experimental, #297)", () => {
 
   test("redis_hidden_without_flag: nothing of Redis shows without the experimental flag", async () => {
     const { unmount } = render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
-    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite"]);
+    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "mongoDb"]);
     expect(screen.queryByLabelText(strings.redisForm.separator)).toBeNull();
     expect(document.body.textContent).not.toMatch(/redis/i);
     // Its URLs are not valid ones, as before Redis existed: in Import from URL…, and pasted
@@ -2906,12 +2905,12 @@ describe("Redis (experimental, #297)", () => {
     expect(document.body.textContent).not.toMatch(/redis|s3cretPW/i);
     expect(document.body.innerHTML).not.toContain("s3cretPW");
     unmount();
-    // MongoDB's flag does not bring Redis.
-    render(<ConnectionForm connection={null} mongodb onConnect={vi.fn()} />);
+    // MongoDB (in every build) does not bring Redis.
+    render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
     expect(driverOptions()).not.toContain("redis");
     cleanup();
     render(<ConnectionForm connection={null} redis onConnect={vi.fn()} />);
-    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "redis"]);
+    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "mongoDb", "redis"]);
     // Offered, not chosen: a new connection still starts on PostgreSQL.
     expect(screen.getByLabelText("Driver")).toHaveValue("postgres");
     expect(screen.queryByLabelText(strings.redisForm.separator)).toBeNull();
@@ -3394,7 +3393,7 @@ describe("ClickHouse (experimental, plan ClickHouse step 1, Task 12)", () => {
 
   test("clickhouse_hidden_without_flag: not offered, nothing names it, its URLs are not valid ones", async () => {
     // Even with every other experimental engine on.
-    const { unmount } = render(<ConnectionForm connection={null} sqlserver mongodb redis onConnect={vi.fn()} />);
+    const { unmount } = render(<ConnectionForm connection={null} sqlserver redis onConnect={vi.fn()} />);
     expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer", "mongoDb", "redis"]);
     expect(document.body.textContent).not.toMatch(/clickhouse/i);
     await importUrl("clickhouse://analyst@ch.example.com:8443/events");
@@ -3420,7 +3419,7 @@ describe("ClickHouse (experimental, plan ClickHouse step 1, Task 12)", () => {
     const { rerender } = render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
     expect(driverOptions()).not.toContain("clickHouse");
     rerender(<ConnectionForm connection={null} clickhouse onConnect={vi.fn()} />);
-    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "clickHouse"]);
+    expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "clickHouse", "mongoDb"]);
     // Offered, not chosen.
     expect(screen.getByLabelText(strings.form.driver)).toHaveValue("postgres");
     cleanup();
@@ -3468,7 +3467,7 @@ describe("ClickHouse (experimental, plan ClickHouse step 1, Task 12)", () => {
   });
 
   test("clickhouse_shown_with_flag: after the other SQL engines; its fields, storages, modes and tile", () => {
-    render(<ConnectionForm connection={null} sqlserver clickhouse mongodb redis onConnect={vi.fn()} />);
+    render(<ConnectionForm connection={null} sqlserver clickhouse redis onConnect={vi.fn()} />);
     expect(driverOptions()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer", "clickHouse", "mongoDb", "redis"]);
     const option = [...(screen.getByLabelText(strings.form.driver) as HTMLSelectElement).options].find((o) => o.value === "clickHouse");
     expect(option?.textContent).toBe(strings.driver.clickHouse);
@@ -3773,7 +3772,7 @@ describe("a URL's password never reaches what is saved, whatever the engine (#48
 
   test.each(urls)("%s: pasted in Host, then saved: the password goes apart, once", async (kind, url) => {
     vi.mocked(ipc.connectionSave).mockImplementation(async (c) => ({ ...c, id: "new" }));
-    const { container } = render(<ConnectionForm connection={null} sqlserver mongodb redis clickhouse onConnect={vi.fn()} />);
+    const { container } = render(<ConnectionForm connection={null} sqlserver redis clickhouse onConnect={vi.fn()} />);
     fireEvent.paste(field("Host"), { clipboardData: { getData: (t: string) => (t === "text" ? url : "") } });
     expect(screen.getByLabelText(strings.form.driver)).toHaveValue(kind);
     expect(field("Host")).toHaveValue("db.example.com");
@@ -3790,7 +3789,7 @@ describe("a URL's password never reaches what is saved, whatever the engine (#48
   });
 
   test.each(urls)("%s: Import from URL… keeps no copy of the pasted text", async (_kind, url) => {
-    render(<ConnectionForm connection={null} sqlserver mongodb redis clickhouse onConnect={vi.fn()} />);
+    render(<ConnectionForm connection={null} sqlserver redis clickhouse onConnect={vi.fn()} />);
     await importUrl(url);
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(field(strings.form.password).value).toBe(PW);
@@ -3808,7 +3807,7 @@ describe("a URL's password never reaches what is saved, whatever the engine (#48
     ["mongoDb", "mongodb://app:fixture-pass@db.example.com"],
   ] as const)("%s: a URL typed in Host is held, never saved nor tested", async (kind, typed) => {
     const user = userEvent.setup();
-    render(<ConnectionForm connection={null} mongodb onConnect={vi.fn()} />);
+    render(<ConnectionForm connection={null} onConnect={vi.fn()} />);
     fireEvent.change(screen.getByLabelText(strings.form.driver), { target: { value: kind } });
     await user.type(field(strings.form.name), "typed");
     await user.clear(field("Host"));

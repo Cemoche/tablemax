@@ -343,7 +343,6 @@ export interface RedisSettings {
 
 /** Feature flags of the running app (flags.rs AppFlags). */
 export interface AppFlags {
-  mongodb: boolean;
   sqlserver: boolean;
   redis: boolean;
   clickhouse: boolean;
