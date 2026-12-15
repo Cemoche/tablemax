@@ -16,11 +16,11 @@ interface Props {
   /** Where the focus goes on close when the element that had it is gone (a closed palette's field). */
   fallbackFocus?: () => Element | null | undefined;
   /**
-   * Drawn at the level of the other modal dialogs (z-50: Settings, the run confirmation, Quick
-   * Look) instead of the confirmation level, for a question that can arrive while one of them
-   * is open (the window's close question: it comes from outside the page).
+   * Drawn on the `z-system` layer, above every other question and notice, for the one that
+   * comes from outside the page (the window's close question): no confirmation opened in
+   * the page, however late in the document, may hide it.
    */
-  aboveDialogs?: boolean;
+  system?: boolean;
 }
 
 /**
@@ -36,7 +36,7 @@ export function ConfirmDialog({
   onCancel,
   initialFocus = "cancel",
   fallbackFocus,
-  aboveDialogs = false,
+  system = false,
 }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const titleId = useId();
@@ -55,7 +55,7 @@ export function ConfirmDialog({
     return () => window.removeEventListener("keydown", onKey);
   }, [onCancel]);
   return (
-    <div className={`fixed inset-0 ${aboveDialogs ? "z-50" : "z-30"} flex items-center justify-center bg-bg/70`}>
+    <div className={`fixed inset-0 ${system ? "z-system" : "z-confirm"} flex items-center justify-center bg-bg/70`}>
       <div
         ref={ref}
         role="dialog"

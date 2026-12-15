@@ -133,7 +133,7 @@ pub fn record(
         return Ok(false);
     }
     store.with_conn(|conn| {
-        let tx = conn.unchecked_transaction().map_err(db_err)?;
+        let tx = ConnectionStore::write_tx(conn)?;
         let saved: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM connections WHERE id = ?1)",
@@ -313,7 +313,7 @@ pub fn set_favorite(
 ) -> AppResult<()> {
     let name = name.map(favorite_name).transpose()?;
     store.with_conn(|conn| {
-        let tx = conn.unchecked_transaction().map_err(db_err)?;
+        let tx = ConnectionStore::write_tx(conn)?;
         let Some((database, collection, was_favorite)) = tx
             .query_row(
                 "SELECT \"database\", collection, favorite_name IS NOT NULL FROM mongo_queries
@@ -735,6 +735,55 @@ mod tests {
         assert!(!record(&store, "gone", "db", "coll", &q("{a: 1}")).unwrap());
         assert!(list(&store, "gone", "db", "coll").unwrap().is_empty());
         assert_eq!(filters(&list(&store, "c", "db", "coll").unwrap()), ["{kept: 1}"]);
+    }
+
+    /// Makes every delete on `mongo_queries` fail (the prune that ends `record` and
+    /// `set_favorite`).
+    fn refuse_deletes(store: &ConnectionStore) {
+        store
+            .with_conn(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER no_delete BEFORE DELETE ON mongo_queries
+                     BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+                )
+                .map_err(db_err)
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn record_is_undone_when_the_prune_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        saved(&store, "c");
+        for i in 0..RECENT_CAP {
+            assert!(record(&store, "c", "db", "coll", &q(&format!("{{n: {i}}}"))).unwrap());
+        }
+        let before = filters(&list(&store, "c", "db", "coll").unwrap());
+        refuse_deletes(&store);
+        // The insert succeeds, the prune of the oldest fails: the insert must not stay.
+        assert!(record(&store, "c", "db", "coll", &q("{n: new}")).is_err());
+        assert_eq!(filters(&list(&store, "c", "db", "coll").unwrap()), before);
+    }
+
+    #[test]
+    fn unfavorite_is_undone_when_the_prune_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        saved(&store, "c");
+        record(&store, "c", "db", "coll", &q("{fav: 1}")).unwrap();
+        let id = list(&store, "c", "db", "coll").unwrap()[0].id;
+        set_favorite(&store, "c", id, Some("keep")).unwrap();
+        for i in 0..RECENT_CAP {
+            record(&store, "c", "db", "coll", &q(&format!("{{n: {i}}}"))).unwrap();
+        }
+        refuse_deletes(&store);
+        // Turning it back into a recent query makes 21 of them: the update goes through,
+        // the prune fails, and the favorite must still be one.
+        assert!(set_favorite(&store, "c", id, None).is_err());
+        let kept = list(&store, "c", "db", "coll").unwrap();
+        let fav = kept.iter().find(|e| e.id == id).unwrap();
+        assert_eq!(fav.favorite_name.as_deref(), Some("keep"));
     }
 
     #[test]
