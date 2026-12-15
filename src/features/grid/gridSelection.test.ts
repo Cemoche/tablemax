@@ -1,6 +1,6 @@
 import { CompactSelection, type GridSelection } from "@glideapps/glide-data-grid";
 import { expect, test } from "vitest";
-import { blockAt, highlightedRows, rowMarkerClick, selectedRowOf, selectionBlock, withSelectedRow } from "./gridSelection";
+import { blockAt, copyBlock, highlightedRows, rowMarkerClick, selectedRowOf, selectionBlock, withSelectedRow } from "./gridSelection";
 
 const empty: GridSelection = { columns: CompactSelection.empty(), rows: CompactSelection.empty() };
 const at = (col: number, row: number): GridSelection => ({
@@ -106,4 +106,15 @@ test("blockAt keeps a whole-row block on a row number even when columns are hidd
   expect(blockAt(whole, 1, null, 5)).toBe(whole);
   expect(blockAt({ rows: [0, 1, 2], cols: [0, 2] }, 1, null, 5)).toEqual({ rows: [1], cols: [0, 1, 2, 3, 4] });
   expect(selectionBlock(rows(1, 2), 4, 3)).toEqual({ rows: [1, 2], cols: [0, 1, 2], wholeRows: true });
+});
+
+test("copy_block follows Glide's copy order: the current range before selected rows", () => {
+  const both: GridSelection = { ...at(1, 3), rows: CompactSelection.fromSingleSelection(0) };
+  expect(copyBlock(both, 5, 3)).toEqual({ rows: [3], cols: [1] });
+  expect(selectionBlock(both, 5, 3)).toEqual({ rows: [0], cols: [0, 1, 2], wholeRows: true });
+  const rows: GridSelection = { ...empty, rows: CompactSelection.fromSingleSelection(2) };
+  expect(copyBlock(rows, 5, 3)).toEqual(selectionBlock(rows, 5, 3));
+  const cols: GridSelection = { ...empty, columns: CompactSelection.fromSingleSelection(1) };
+  expect(copyBlock(cols, 2, 3)).toEqual({ rows: [0, 1], cols: [1] });
+  expect(copyBlock(empty, 2, 3)).toBeNull();
 });

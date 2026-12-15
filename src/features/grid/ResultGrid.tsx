@@ -25,7 +25,7 @@ interface Props extends Pick<DataGridProps, "onSelectRow" | "onToggleDetails" | 
  */
 export function ResultGrid({ data, dialect, ...grid }: Props) {
   const model = useMemo(() => buildGridModel(data, null, undefined, false, null), [data]);
-  const copy = useSelectionCopy(model, dialect ?? null, RESULT_TABLE);
+  const copy = useSelectionCopy(model, dialect ?? null, RESULT_TABLE, undefined, { openTableHint: true });
   const [menu, setMenu] = useState<{
     data: ResultSet;
     row: number;
@@ -67,6 +67,7 @@ export function ResultGrid({ data, dialect, ...grid }: Props) {
           {...grid}
           onQuickLook={(row, col) => setQuickLook({ data, row, col })}
           onCopyCells={copy.copyCells}
+          onSelectionChange={copy.selectionChanged}
           onContextMenu={(row, col, x, y, selection, shownCols) =>
             setMenu({
               data,
