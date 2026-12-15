@@ -27,6 +27,7 @@
 
 // Every change to the published crate is marked "TableMax (#770)": `lib.rs`, this file,
 // `cmap/conn/stream_description.rs`, `cmap/conn/wire/message.rs`, `bson_util.rs`.
+// Also "TableMax (#783)" (`client/auth/scram.rs`): a SCRAM iteration count over 1,000,000 is refused.
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
