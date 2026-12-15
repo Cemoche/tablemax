@@ -61,6 +61,7 @@ beforeEach(() => {
     editorOpen: {},
     awaitingReload: {},
     epoch: {},
+    cancelFailures: {},
   });
 });
 
@@ -322,6 +323,45 @@ test("cancelCommit cancels the workspace's commit only while one runs", async ()
   vi.mocked(ipc.changesApply).mockReset();
   resolve({ applied: false, affected: [], failedIndex: null, error: null });
   await done;
+});
+
+test("a cancel that does not stop the commit is kept for the tab until the commit ends (#437)", async () => {
+  let resolve!: (o: Awaited<ReturnType<typeof ipc.changesApply>>) => void;
+  vi.mocked(ipc.changesApply).mockImplementation(() => new Promise((r) => (resolve = r)));
+  const timedOut = { kind: "connection", message: "cancel timed out: the statement is still running" };
+  vi.mocked(ipc.changesCancel).mockRejectedValueOnce(timedOut);
+  s().toggleDelete(T, obj, key(1));
+  const done = s().commit(T, "w1", obj);
+  // Never rejects: the failure is the tab's.
+  await expect(s().cancelCommit(T, "w1")).resolves.toBeUndefined();
+  expect(s().cancelFailures[T]).toBe(strings.grid.cancelCommitFailed(timedOut.message));
+  // The commit is still the tab's: nothing else changed.
+  expect(s().committing[T]).toBe(true);
+  expect(s().tabs[T].error).toBeNull();
+  // The commit ends (here it is applied): the cancel failure no longer holds.
+  resolve({ applied: true, affected: [1], failedIndex: null, error: null });
+  await expect(done).resolves.toBe(true);
+  expect(s().cancelFailures[T]).toBeUndefined();
+});
+
+test("a cancel failure answered after its commit ended is dropped (#437)", async () => {
+  let resolve!: (o: Awaited<ReturnType<typeof ipc.changesApply>>) => void;
+  vi.mocked(ipc.changesApply).mockImplementation(() => new Promise((r) => (resolve = r)));
+  let reject!: (e: unknown) => void;
+  vi.mocked(ipc.changesCancel).mockReturnValueOnce(new Promise((_, r) => (reject = r)));
+  s().toggleDelete(T, obj, key(1));
+  const first = s().commit(T, "w1", obj);
+  const cancelling = s().cancelCommit(T, "w1");
+  resolve({ applied: false, affected: [], failedIndex: 0, error: { kind: "query", message: "locked" } });
+  await first;
+  // Another commit of the tab runs when the old cancel answers: it is not about this one.
+  const second = s().commit(T, "w1", obj);
+  expect(s().committing[T]).toBe(true);
+  reject({ kind: "connection", message: "cancel request timed out" });
+  await cancelling;
+  expect(s().cancelFailures[T]).toBeUndefined();
+  resolve({ applied: true, affected: [1], failedIndex: null, error: null });
+  await second;
 });
 
 test("columns named __proto__ and constructor are ordinary columns", () => {

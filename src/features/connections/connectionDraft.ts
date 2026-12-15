@@ -8,6 +8,7 @@ import {
 import { HOST_REFUSED, splitCommaPort } from "../../lib/connectionUrl";
 import { MONGO_REPEATABLE_OPTION, mongoUriPassword, mongoUriPendingPassword } from "../../lib/mongoUri";
 import { redisDbIndex } from "../../lib/redisUrl";
+import { bracket } from "../../lib/urlParts";
 import { defaultSslMode, defaultSslModeFor, isLocalHost, sslModesFor } from "../../lib/ssl";
 import { strings } from "../../lib/strings";
 import {
@@ -382,6 +383,70 @@ export function errorText(err: AppError): string {
   return err.message;
 }
 
+/** Longest host shown, in characters (a saved host is free text). */
+const HOST_SHOWN_MAX = 64;
+/** Hosts of a replica set named before "+N". */
+const HOSTS_SHOWN = 2;
+
+const validPort = (port: unknown): number | null =>
+  typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+
+/**
+ * One saved host as [host, port | null] for display, or null when nothing safe is left.
+ * A host saved before validation existed may be a whole URI: the scheme, the user info
+ * (everything up to the last "@", password included), the path and the options are dropped,
+ * and a "user:word" with no "@" is refused, not printed.
+ */
+function shownHost(raw: unknown): [string, number | null] | null {
+  if (typeof raw !== "string") return null;
+  let s = raw.trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+  const at = s.lastIndexOf("@");
+  if (at >= 0) s = s.slice(at + 1);
+  s = s.split(/[/?#,\s]/)[0] ?? "";
+  let host = s;
+  let port: number | null = null;
+  const bracketed = /^\[([^\]]+)\](?::(\d{1,5}))?$/.exec(s);
+  if (bracketed) {
+    host = bracketed[1];
+    port = bracketed[2] ? validPort(Number(bracketed[2])) : null;
+  } else {
+    const colons = s.split(":").length - 1;
+    if (colons === 1) {
+      const [h, tail] = s.split(":");
+      if (!/^\d{1,5}$/.test(tail)) return null;
+      host = h;
+      port = validPort(Number(tail));
+    } else if (/[[\]]/.test(s)) return null;
+  }
+  if (!host) return null;
+  if (host.length > HOST_SHOWN_MAX) host = `${host.slice(0, HOST_SHOWN_MAX)}…`;
+  return [host, port];
+}
+
+const hostText = ([host, port]: [string, number | null]) => `${bracket(host)}${port === null ? "" : `:${port}`}`;
+
+/**
+ * Where a saved connection points, for a label: `host:port`; the SRV name alone for a MongoDB
+ * `+srv` connection (DNS gives host and port); IPv6 in brackets; the first two hosts of a MongoDB
+ * replica set then `+N`. No port that is missing, zero or out of range. Never the user info of
+ * a host that was saved as a URI. "" when there is nothing to show (SQLite, an empty host).
+ */
+export function connectionEndpoint(c: ConnectionConfig): string {
+  if (c.kind === "sqlite") return "";
+  const srv = c.kind === "mongoDb" && c.mongo?.srv === true;
+  const first = shownHost(c.host);
+  const hosts = first ? [hostText([first[0], srv ? null : (first[1] ?? validPort(c.port))])] : [];
+  if (c.kind === "mongoDb" && !srv) {
+    for (const extra of c.mongo?.extraHosts ?? []) {
+      const h = shownHost(extra);
+      if (h) hosts.push(hostText(h));
+    }
+  }
+  const more = hosts.length - HOSTS_SHOWN;
+  const shown = hosts.slice(0, HOSTS_SHOWN).join(", ");
+  return more > 0 ? `${shown} ${strings.connections.moreHosts(more)}` : shown;
+}
+
 /**
  * The subtitle of a connection row: `tag : host:port : database` (no database part when
  * there is none; no port for MongoDB +srv connections), `tag : path` for SQLite.
@@ -391,7 +456,7 @@ export function connectionSubtitle(c: ConnectionConfig): string {
   const tag = strings.env[c.envTag] ?? c.envTag;
   const sep = strings.connections.subtitleSeparator;
   const index = c.kind === "redis" && c.database ? redisDbIndex(c.database) : null;
-  const endpoint = c.kind === "mongoDb" && c.mongo?.srv ? c.host : `${c.host}:${c.port}`;
+  const endpoint = connectionEndpoint(c);
   const where =
     c.kind === "sqlite"
       ? [c.sqlitePath]
