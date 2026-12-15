@@ -15,6 +15,7 @@ import {
   isValidShortcut,
   sameCombination,
   sameCombinations,
+  textFieldKeyFor,
   useEffectiveShortcut,
   withCombination,
 } from "../../lib/keymap";
@@ -277,6 +278,9 @@ function KeyboardRow({
     }
   }
   const collisionId = useId();
+  // A custom combination a text field edits with (#377): it acts outside text fields only.
+  const textFieldKey = overridden ? combos.find((spec) => textFieldKeyFor(id, spec)) : undefined;
+  const noteId = useId();
 
   useEffect(() => {
     if (recording === null) return;
@@ -361,7 +365,13 @@ function KeyboardRow({
                 type="button"
                 aria-label={S.changeShortcutFor(label, formatShortcut(spec))}
                 // The combination the collision note is about (#41).
-                aria-describedby={i === collidingAt && collision && !error ? collisionId : undefined}
+                aria-describedby={
+                  i === collidingAt && collision && !error
+                    ? collisionId
+                    : spec === textFieldKey && !collision && !error
+                      ? noteId
+                      : undefined
+                }
                 {...tip(S.changeShortcutHint)}
                 className={smallButton}
                 onClick={() => {
@@ -405,6 +415,11 @@ function KeyboardRow({
       {collision && !error && (
         <p id={collisionId} role="status" className="text-sm text-danger-text">
           {S.shortcutCollision(collision)}
+        </p>
+      )}
+      {textFieldKey && !collision && !error && (
+        <p id={noteId} role="status" className={hint}>
+          {S.textFieldKeyNote(formatShortcut(textFieldKey))}
         </p>
       )}
     </li>

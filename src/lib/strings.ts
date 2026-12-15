@@ -1539,6 +1539,11 @@ export const strings = {
     shortcutConflict: (label: string) => `Already used by ${label}`,
     /** A saved custom binding that another action now uses too (a newer default, #90). */
     shortcutCollision: (label: string) => `Also used by ${label}. Change this shortcut or reset it.`,
+    /**
+     * Under a row whose custom combination a text field edits with (#377): it stays with the
+     * field while one has the focus.
+     */
+    textFieldKeyNote: (keys: string) => `${keys} edits text in text fields, so this shortcut acts outside them only.`,
     /** Who keeps a grid key (#149), in `shortcutConflict` / `shortcutCollision`. */
     gridKeysOwner: "the data grid",
     /** Who keeps a key of CodeMirror's own (#41), in `shortcutConflict` / `shortcutCollision`. */

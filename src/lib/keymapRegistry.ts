@@ -2,6 +2,7 @@
 // so the settings store and bounds.ts can use it. React hooks live in ./keymap.
 import { isMac } from "./platform";
 import { strings } from "./strings";
+import { specEditsText } from "./textEditingKeys";
 import type { Capabilities } from "./types";
 
 /**
@@ -655,4 +656,15 @@ export function builtinKeyFor(id: KeymapActionId, spec: string, mac: boolean = i
 export function builtinKeyAnywhere(id: KeymapActionId, spec: string): BuiltinKeyOwner | null {
   const mac = isMac();
   return builtinKeyFor(id, spec, mac) ?? builtinKeyFor(id, spec, !mac);
+}
+
+/**
+ * Does action `id` on `spec` act only outside text fields on this platform (#377)? `spec` is a
+ * key a text field edits with (`specEditsText`: Ctrl / ⌘ + A C V X Z Y, word and line moves,
+ * macOS's Emacs keys…), which the dispatcher leaves to a focused field whatever the binding;
+ * Settings says so under the row. Not for the editor's and the filter bar's own actions: their
+ * region reads its keys itself, in its own fields. False for an invalid spec.
+ */
+export function textFieldKeyFor(id: KeymapActionId, spec: string, mac: boolean = isMac()): boolean {
+  return isValidShortcut(spec) && !FOCUS_SCOPES.includes(SPECS[id].scope) && specEditsText(spec, mac);
 }
