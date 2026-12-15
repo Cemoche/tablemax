@@ -370,6 +370,18 @@ export interface RepairNotice {
   rebuilt: { name: string; host: string }[];
 }
 
+/**
+ * Why the app's data folder could not be written at start (#593, `store::StoreProblem`):
+ * the app runs without saving anything this session.
+ */
+export type StoreProblem = "readOnly" | "diskFull" | "locked" | "unreadable";
+
+/** The one-time notice of that problem (`store::DataFolderNotice`), with the folder it is about. */
+export interface DataFolderNotice {
+  problem: StoreProblem;
+  folder: string;
+}
+
 export interface ConnectionConfig {
   id: string;
   name: string;
