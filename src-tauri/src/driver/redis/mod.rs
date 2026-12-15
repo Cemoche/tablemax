@@ -38,6 +38,7 @@ use super::keyvalue::{DbKeyspace, KeyInfo, KeyScan, KeyScanPage, KeyValueSession
 use super::tls::SslMode;
 use super::{AnySession, Canceller, ConnectParams, DbObject, ObjectRef, RowCount, SessionBase};
 use crate::error::{AppError, AppResult, ErrorKind, withhold_if_password};
+use key::is_format;
 use server::ServerInfo;
 use stream::{GuardReport, RESP_LIMITS, RedisIo, RespGuard, Violation};
 
@@ -134,32 +135,6 @@ fn cancelled() -> AppError {
 
 fn closed() -> AppError {
     AppError::new(ErrorKind::ConnectionLost, "the connection is closed")
-}
-
-/// Invisible characters that change how the text around them shows: bidirectional
-/// overrides and isolates, zero-width characters, the soft hyphen, tags (Unicode
-/// format characters, category Cf).
-fn is_format(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00AD}'
-            | '\u{0600}'..='\u{0605}'
-            | '\u{061C}'
-            | '\u{06DD}'
-            | '\u{070F}'
-            | '\u{180E}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206F}'
-            | '\u{FEFF}'
-            | '\u{FFF9}'..='\u{FFFB}'
-            | '\u{110BD}'
-            | '\u{1BCA0}'..='\u{1BCA3}'
-            | '\u{1D173}'..='\u{1D17A}'
-            | '\u{E0001}'
-            | '\u{E0020}'..='\u{E007F}'
-    )
 }
 
 /// At most 200 characters of a server's text: no control nor format character.
@@ -1417,6 +1392,9 @@ mod tests {
                 b"OBJECT" => b"-ERR unknown command 'OBJECT'\r\n".to_vec(),
                 b"MEMORY" => noperm.to_vec(),
                 b"LLEN" => b":0\r\n".to_vec(),
+                // "raced" is deleted between TYPE and its length.
+                b"EXISTS" if c[1] == b"raced" => b":0\r\n".to_vec(),
+                b"EXISTS" => b":1\r\n".to_vec(),
                 _ => return redis7(c),
             })
         });
@@ -1433,6 +1411,8 @@ mod tests {
                 memory_bytes: None,
             }
         );
+        let raced = s.key_info(2, b"raced").await.unwrap();
+        assert_eq!(raced.length, None, "a key gone since TYPE has no length, not 0");
         let e = s.key_info(2, b"gone").await.unwrap_err();
         assert_eq!(e.kind, ErrorKind::NotFound);
         let seen = names(&seen);
@@ -1469,6 +1449,30 @@ mod tests {
         let e = s.delete_key(0, b"k").await.unwrap_err();
         assert_eq!(e.kind, ErrorKind::Query);
         assert!(e.message.starts_with("NOPERM"), "{}", e.message);
+    }
+
+    /// A cancel while `UNLINK` is in flight (the server never answers): `Cancelled` at
+    /// once and the session lost; whether the key went is unknown to the driver.
+    #[tokio::test]
+    async fn a_cancel_during_unlink_returns_and_loses_the_session() {
+        let (io, seen) = fake(|c| if c[0] == b"UNLINK" { None } else { redis7(c) });
+        let s = Arc::new(RedisSession::start(io, 0, no_creds(), false).await.unwrap());
+        let busy = {
+            let s = s.clone();
+            tokio::spawn(async move { s.delete_key(0, b"k").await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !names(&seen).iter().any(|n| n == "UNLINK k") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("UNLINK sent");
+        s.canceller().cancel().await.unwrap();
+        let e = busy.await.unwrap().unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Cancelled);
+        assert!(s.is_lost());
+        assert!(!names(&seen).iter().any(|n| n.starts_with("DEL")), "no fallback after a cancel");
     }
 
     /// Server error texts reach the interface cut, without control nor format

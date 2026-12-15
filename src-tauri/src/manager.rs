@@ -2170,8 +2170,9 @@ impl SessionManager {
     /// Refused with `Invalid` on a workspace that is not key-value, before anything else.
     /// Safe mode, before anything is sent: the delete is a write; unless `confirmed`, a
     /// workspace whose effective mode wants writes confirmed is refused with
-    /// `ConfirmationRequired` `"0"`. Runs once on the browse connection: never replayed
-    /// after a lost connection (its outcome is then unknown, and said so). One history
+    /// `ConfirmationRequired` `"0"`. Runs once on the browse connection, never replayed: a
+    /// cancel, a timeout or a lost connection is [`KEY_DELETE_UNKNOWN`] (`ConnectionLost`),
+    /// in the reply and in the history. One history
     /// entry, `UNLINK <key quoted like redis-cli>`, with the error if any.
     pub async fn key_delete(
         &self,
@@ -2207,16 +2208,15 @@ impl SessionManager {
             Err(e) => Err(e),
         };
         let elapsed_ms = started.elapsed().as_millis() as u64;
+        // A cancel, a lost connection, or any failure that stopped the session (the 60 s
+        // bound closes it) may come after the server ran the command: unknown outcome.
         let result = result.map_err(|e| {
-            if e.kind != ErrorKind::ConnectionLost {
+            let stopped = browse.base().is_lost();
+            if !(stopped || matches!(e.kind, ErrorKind::Cancelled | ErrorKind::ConnectionLost)) {
                 return e;
             }
             self.mark_browse_lost(workspace_id, browse.base());
-            AppError::new(
-                ErrorKind::ConnectionLost,
-                "the connection was lost during the delete: the key may or may not be \
-                 deleted; refresh to see",
-            )
+            AppError::new(ErrorKind::ConnectionLost, KEY_DELETE_UNKNOWN)
         });
         self.flush_history(vec![NewHistoryEntry {
             connection_id: conn_id,
@@ -4555,6 +4555,11 @@ impl SessionManager {
         Ok(ctl)
     }
 }
+
+/// A key delete whose outcome is unknown: cancelled, timed out or cut off after it may
+/// have reached the server.
+pub const KEY_DELETE_UNKNOWN: &str = "the delete was interrupted (cancelled, timed out or \
+     connection lost): the key may or may not be deleted; refresh to see";
 
 /// The database and exact bytes of a key: `object.schema` is `db<n>`, `object.name` the
 /// escaped key (`driver::redis::key`).
@@ -10911,6 +10916,107 @@ mod tests {
         assert_eq!(e.kind, ErrorKind::Invalid);
         for ws in ["prod", "local"] {
             fx.mgr.close_workspace(ws).await.unwrap();
+        }
+    }
+
+    /// A key-value session whose `UNLINK` never answers until the test lets it end with
+    /// `error`, the session then lost or not.
+    struct HangingDelete {
+        gate: tokio::sync::Notify,
+        error: AppError,
+        lost: AtomicBool,
+        loses: bool,
+    }
+
+    #[async_trait]
+    impl SessionBase for HangingDelete {
+        fn server_version(&self) -> String {
+            "stub 1".into()
+        }
+        async fn list_schemas(&self) -> AppResult<Vec<String>> {
+            Ok(vec!["db0".into()])
+        }
+        async fn list_objects(&self, _schema: Option<&str>) -> AppResult<Vec<DbObject>> {
+            Ok(Vec::new())
+        }
+        async fn count_rows(&self, _obj: &ObjectRef, _exact: u64) -> AppResult<RowCount> {
+            Ok(RowCount::Exact(0))
+        }
+        fn canceller(&self) -> Arc<dyn Canceller> {
+            NonSqlStub.canceller()
+        }
+        async fn close(&self) -> AppResult<()> {
+            Ok(())
+        }
+        fn is_lost(&self) -> bool {
+            self.lost.load(SeqCst)
+        }
+        async fn catalog(&self, schema: Option<&str>) -> AppResult<Catalog> {
+            NonSqlStub.catalog(schema).await
+        }
+        async fn list_databases(&self) -> AppResult<Vec<String>> {
+            self.list_schemas().await
+        }
+    }
+
+    #[async_trait]
+    impl KeyValueSession for HangingDelete {
+        async fn delete_key(&self, _db: u32, _key: &[u8]) -> AppResult<bool> {
+            self.gate.notified().await;
+            self.lost.store(self.loses, SeqCst);
+            Err(self.error.clone())
+        }
+    }
+
+    /// A delete interrupted after it was sent (a cancel by a close or a reconnect, the
+    /// 60 s bound, a lost connection) is "outcome unknown", never "cancelled" (which reads
+    /// as "not deleted"); a refusal that kept the session is told as it is.
+    #[tokio::test]
+    async fn an_interrupted_delete_has_an_unknown_outcome() {
+        let cases = [
+            (AppError::new(ErrorKind::Cancelled, "query cancelled"), true, true),
+            (
+                AppError::new(ErrorKind::Query, "the Redis server did not answer within 60 s"),
+                true,
+                true,
+            ),
+            (AppError::new(ErrorKind::ConnectionLost, "lost"), true, true),
+            (AppError::new(ErrorKind::Query, "NOPERM no permissions"), false, false),
+        ];
+        for (i, (error, loses, unknown)) in cases.into_iter().enumerate() {
+            let fx = fixture();
+            let stub = Arc::new(HangingDelete {
+                gate: tokio::sync::Notify::new(),
+                error: error.clone(),
+                lost: AtomicBool::new(false),
+                loses,
+            });
+            let ws = format!("w{i}");
+            fx.mgr.state().workspaces.insert(
+                ws.clone(),
+                Workspace {
+                    config: redis_cfg(),
+                    browse: AnySession::KeyValue(stub.clone()),
+                    ..counted_stub(Arc::default(), false)
+                },
+            );
+            let key = ObjectRef {
+                schema: Some("db0".into()),
+                name: "k".into(),
+            };
+            let mgr = fx.mgr.clone();
+            let (w, k) = (ws.clone(), key.clone());
+            let call = tokio::spawn(async move { mgr.key_delete(&w, &k, true).await });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!call.is_finished(), "UNLINK is not answered");
+            stub.gate.notify_one();
+            let e = call.await.unwrap().unwrap_err();
+            if unknown {
+                assert_eq!((e.kind, e.message.as_str()), (ErrorKind::ConnectionLost, KEY_DELETE_UNKNOWN));
+                assert!(fx.mgr.state().workspaces[&ws].browse_lost);
+            } else {
+                assert_eq!((e.kind, e.message), (error.kind, error.message));
+            }
         }
     }
 

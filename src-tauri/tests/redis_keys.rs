@@ -179,10 +179,27 @@ async fn scan_respects_want_and_budget() {
         run(&mut con, &[b"FLUSHDB"]).await;
         fill(&mut con, "tmx:many:", 200_000).await;
         let s = connect(&redis_params(&url)).await.unwrap();
-        let page = s.scan_keys(10, &scan("0", "", None)).await.unwrap();
-        assert!(page.keys.len() >= SCAN_WANT, "{}", page.keys.len());
-        assert!(page.keys.len() <= SCAN_WANT + SCAN_COUNT as usize * 2, "{}", page.keys.len());
-        assert_ne!(page.cursor, "0", "a partial page says where to go on");
+        // What a call guarantees: at most the cap (SCAN_WANT, plus what the last round
+        // brought), a cursor to resume from while the scan is not over, and resuming
+        // reaches every key. (How many keys one call holds depends on the time budget.)
+        let cap = SCAN_WANT + SCAN_COUNT as usize * 2;
+        let mut cursor = "0".to_string();
+        let mut all = HashSet::new();
+        let mut first = true;
+        loop {
+            let page = s.scan_keys(10, &scan(&cursor, "", None)).await.unwrap();
+            assert!(page.keys.len() <= cap, "{}", page.keys.len());
+            if first {
+                assert_ne!(page.cursor, "0", "a partial page says where to go on");
+                first = false;
+            }
+            all.extend(page.keys.into_iter().map(|k| k.key));
+            if page.cursor == "0" {
+                break;
+            }
+            cursor = page.cursor;
+        }
+        assert_eq!(all.len(), 200_000);
         // A pattern nothing matches: each call gives the hand back quickly, finished or
         // with a cursor to go on from.
         let mut cursor = "0".to_string();

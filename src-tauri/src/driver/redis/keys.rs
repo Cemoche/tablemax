@@ -319,8 +319,17 @@ impl RedisSession {
             _ => None,
         };
         let memory_bytes = count_of(first.get(3));
+        // With `EXISTS`: a key deleted since `TYPE` has no length (its command says 0).
         let length = match length_command(&kind) {
-            Some(name) => count_of(self.pipeline(db, &[command(name, &[k])]).await?.first()),
+            Some(name) => {
+                let r = self
+                    .pipeline(db, &[command(name, &[k]), command("EXISTS", &[k])])
+                    .await?;
+                match r.get(1) {
+                    Some(Value::Int(1)) => count_of(r.first()),
+                    _ => None,
+                }
+            }
             None => None,
         };
         Ok(KeyInfo {
