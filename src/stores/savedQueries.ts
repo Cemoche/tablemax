@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import * as ipc from "../lib/ipc";
 import type { SavedQuery } from "../lib/types";
+import { useChrome } from "./chrome";
 import { useWorkspaces } from "./workspaces";
 
 /**
@@ -17,8 +18,11 @@ interface SavedQueriesState {
   saveTab: (wsId: string, tabId: string, name: string, sql: string) => Promise<void>;
   rename: (connectionId: string, from: string, to: string) => Promise<void>;
   remove: (connectionId: string, name: string) => Promise<void>;
-  /** Activates the tab linked to `name`, else reads it into a new linked tab. */
-  open: (wsId: string, name: string) => Promise<void>;
+  /**
+   * Activates the tab linked to `name`, else reads it into a new linked tab (on a disconnected
+   * workspace, once connected: #371); `run` runs it.
+   */
+  open: (wsId: string, name: string, opts?: { run?: boolean }) => Promise<void>;
 }
 
 /** Patches every query tab of `connectionId` linked to `name`. */
@@ -66,15 +70,17 @@ export const useSavedQueries = create<SavedQueriesState>((set, get) => ({
     await get().load(connectionId).catch(() => {});
   },
 
-  open: async (wsId, name) => {
+  open: async (wsId, name, opts) => {
     const ws = useWorkspaces.getState().workspaces.find((w) => w.id === wsId);
     if (!ws) return;
     const linked = ws.tabs.find((t) => t.kind === "query" && t.savedName === name);
     if (linked) {
       useWorkspaces.getState().activateTab(wsId, linked.id);
+      if (opts?.run) useChrome.getState().requestRun(linked.id);
       return;
     }
     const sql = await ipc.savedQueryRead(ws.connectionId, name);
-    useWorkspaces.getState().openSavedQueryTab(wsId, name, sql);
+    // A disconnected workspace offers to connect first (#371): the tab opens (and runs) after.
+    useWorkspaces.getState().requestQueryTab(wsId, { sql, savedName: name, run: opts?.run });
   },
 }));

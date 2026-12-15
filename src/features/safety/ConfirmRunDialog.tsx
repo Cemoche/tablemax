@@ -1,5 +1,5 @@
 import { TriangleAlert } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useRef } from "react";
 import { hasHidden } from "../../lib/hiddenChars";
 import { safeModeBannerText } from "../../lib/safeMode";
 import { strings } from "../../lib/strings";
@@ -73,6 +73,9 @@ export function ConfirmRunDialog({
     return () => document.removeEventListener("keydown", onKey);
   }, []);
 
+  const titleId = useId();
+  const introId = useId();
+  const modeId = useId();
   const tag = envTag.toUpperCase();
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg/70">
@@ -80,7 +83,8 @@ export function ConfirmRunDialog({
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
-        aria-labelledby="confirm-run-title"
+        aria-labelledby={titleId}
+        aria-describedby={safeMode ? `${introId} ${modeId}` : introId}
         // A key held down answers nothing: the Enter (or Space) that asked for the run and is
         // still down when the question opens neither cancels nor runs it by its repeats.
         onKeyDown={(e) => {
@@ -88,12 +92,12 @@ export function ConfirmRunDialog({
         }}
         className="flex max-h-[80vh] w-[40rem] max-w-[90vw] flex-col gap-3 rounded-md border border-border bg-surface p-4 shadow-lg"
       >
-        <h2 id="confirm-run-title" className="flex items-center gap-2 font-semibold">
+        <h2 id={titleId} className="flex items-center gap-2 font-semibold">
           <span aria-hidden className={`size-2 rounded-full ${tagDotClass(envTag)}`} />
           {strings.safety.dialogTitle}
         </h2>
-        <p className="text-muted">{strings.safety.dialogIntro(connectionName, tag)}</p>
-        {safeMode && <p className="text-muted">{strings.safety.bannerMode(safeModeBannerText(safeMode))}</p>}
+        <p id={introId} className="text-muted">{strings.safety.dialogIntro(connectionName, tag)}</p>
+        {safeMode && <p id={modeId} className="text-muted">{strings.safety.bannerMode(safeModeBannerText(safeMode))}</p>}
         {note && <p className="text-muted">{note}</p>}
         {statements.some(hasHidden) && (
           <p data-hidden-chars-note className="text-warning">
