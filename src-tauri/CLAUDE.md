@@ -17,9 +17,9 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   runs `hello` and `buildInfo` on one explicit session kept out of the session pool until the
   connect is over (a refused server then gets no `endSessions`), under a time bound, and
   `check_hello` refuses a server older than 4.4 or announcing a `maxMessageSizeBytes` over
-  48,000,000: PARTIAL, it only stops us going on using such a server (the app's `hello`, the
-  authentication replies and the monitors' heartbeats are already read under the limit the
-  server's own handshake announced; open, #770). `keyvalue.rs`:
+  48,000,000: it only stops us going on using such a server (the app's `hello`, the
+  authentication replies and the monitors' heartbeats are read before it; what bounds every
+  read is the vendored driver's own cap, see "Vendored crates", #770). `keyvalue.rs`:
   the key-value family (`KeyValueSession`, its wire types); `redis/` (redis-rs without
   any TLS feature, experimental): `stream.rs` opens the stream itself (`Route`: TCP or an
   SSH channel, no listener; TLS by tokio-rustls, no `Prefer`) and checks every reply
@@ -206,6 +206,27 @@ bytes body) is refused unless it is in `window_guard::RAW_BODY_COMMANDS`, where 
 only when neither its body nor its headers carry a workspace, session or job id
 (`window_guard::tests::every_registered_command_is_guarded` fails otherwise). tauri is
 pinned to an exact version in `Cargo.toml` because of that guard.
+
+## Vendored crates (`vendor/`)
+
+Two crates are copies used through `[patch.crates-io]` in `Cargo.toml`, each the published
+`.crate` with a small patch whose every hunk is marked, described in one module that lists the
+files it touches; the header of each copy's `Cargo.toml` says what else was left out.
+cargo-deny does not check a path dependency: `scripts/vendored-advisories.mjs` does (its
+`VENDORED` list must match the copies, a test checks it).
+
+- `vendor/bson` 2.15.0 (#619, `TableMax (#619)`, `src/nesting.rs`): a nesting limit when
+  decoding. Dropped for a bson 3.x release with its own limit (#671).
+- `vendor/mongodb` 3.9.1 (#770, `TableMax (#770)`, `src/tablemax.rs`): no reply read past the
+  driver's own 48 MiB whatever a handshake announces (capped where the limit is stored and
+  where a reply is read), reply bodies and documents set aside by the bytes received, never
+  by the length announced. `tests/mongo_reply_size.rs` checks it. Dropped once a released
+  driver bounds this itself (#777). At a driver bump before that: download the new `.crate`,
+  check its SHA-256 against the checksum crates.io lists (the one `Cargo.lock` had), replace
+  `src/` (without its `#[cfg(test)]`-only files) and `README.md`, rewrite `Cargo.toml` the
+  same way (no dev-dependencies, no mail addresses), re-apply every marked hunk (a diff of the
+  old copy against the old published `src/` gives them), update `VENDORED`, and run
+  `tests/mongo_reply_size.rs` and the MongoDB suites. Never run rustfmt over a copy.
 
 ## Errors
 
