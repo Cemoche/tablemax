@@ -54,6 +54,18 @@ test("the ⌄ menu: New SQL query and Refresh; Escape closes it and gives the fo
   expect(useWorkspaces.getState().workspaces[0].tabs).toHaveLength(1);
 });
 
+test("New SQL query on a disconnected workspace opens no tab and offers to connect (#371)", async () => {
+  const off = { ...ws, status: "disconnected" as const };
+  useWorkspaces.setState({ workspaces: [off], queryTabAsk: null, connectRequest: null });
+  render(<SidebarFooter workspace={off} />);
+  await userEvent.click(screen.getByRole("button", { name: S.more }));
+  await userEvent.click(screen.getByRole("menuitem", { name: S.newQuery }));
+  expect(useWorkspaces.getState().workspaces[0].tabs).toHaveLength(0);
+  expect(useWorkspaces.getState().queryTabAsk).toEqual({ wsId: "w1", request: {} });
+  expect(useWorkspaces.getState().connectRequest).toBeNull();
+  useWorkspaces.setState({ queryTabAsk: null });
+});
+
 test("a second click on ⌄ closes its menu (Task 11)", async () => {
   render(<SidebarFooter workspace={ws} />);
   const more = screen.getByRole("button", { name: S.more });

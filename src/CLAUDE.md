@@ -53,6 +53,12 @@ The UI follows the redesign spec `docs/superpowers/specs/2026-10-19-tablemax-ui-
   `src/styles/focusRing.test.ts`, exceptions in its `ALLOWED` / `UNRINGED_ALLOWED`). Native
   checkboxes: `accent-accent-control`, not `accent-accent`. The grid draws the same band
   inside its `--cell-focus` ring (`drawFocusInnerBand`).
+- Live regions (#430): status text that appears or changes after an action (loading, empty,
+  "Connecting…", a result count, an inline success line) goes through `<StatusText>`
+  (`features/chrome/StatusText.tsx`, `role="status"`, polite): the region stays mounted and is
+  filled after mount, because a region mounted together with its text is not announced. Errors
+  the user must act on now are `role="alert"`. Never `aria-live` on a large container, and never
+  announce every tick of a progress counter: announce milestones (start, every 25 %, end).
 - Sizes follow spec §5.2 at 100 %; the interface size is the webview's native zoom
   (`interfaceScale`), never CSS scaling.
 
@@ -65,6 +71,20 @@ The UI follows the redesign spec `docs/superpowers/specs/2026-10-19-tablemax-ui-
 - An off button with a tooltip uses `softDisabled(off, onClick)` from
   `src/lib/softDisabled.ts` (aria-disabled), not native `disabled`, so WebKitGTK still shows
   its tooltip (#110); style it with `aria-disabled:` variants.
+
+## Stacking (z-index)
+
+- One scale, in `src/index.css`: `z-popover` (40) < `z-modal` (50) < `z-modal-popover` (60, context
+  menus: above the dialog they open from) < `z-confirm` (70, a question over a dialog or a
+  menu, and the connection prompts) < `z-toast` (75) < `z-system` (80, the window's close
+  question: `<ConfirmDialog system>`) < `z-tooltip` (90) < `z-window-edge` (100). A layer opened
+  from another is ABOVE it by layer, never by a bigger number. The shared primitives
+  (ConfirmDialog, ContextMenu, GridContextMenu, MenuButton, TooltipLayer, ResizeHandles) carry
+  their layer: their users add none.
+- A new dialog uses `z-modal`, a nested question `z-confirm`. A raw `z-50` / `-z-10` / `z-[n]` /
+  `z-(--x)` / inline `zIndex` / CSS `z-index` is refused by `src/styles/zIndex.test.ts`, except
+  the local cases of its allow-list (a sticky header, a drag handle inside a pane), the 15 LEGACY
+  overlays still on a raw number (to migrate: issue #708), and the Glide portal in `index.html`.
 
 ## Keyboard shortcuts
 

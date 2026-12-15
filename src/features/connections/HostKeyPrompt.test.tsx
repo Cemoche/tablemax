@@ -54,3 +54,12 @@ test("Enter never trusts the key: Cancel has the focus, also when Tab or Shift+T
   expect(onCancel).toHaveBeenCalledOnce();
   expect(onTrust).not.toHaveBeenCalled();
 });
+
+test("is named by its title and described by the host and the explanation", () => {
+  render(<HostKeyPrompt host="127.0.0.1:2222" fingerprint={FP} onTrust={vi.fn()} onCancel={vi.fn()} />);
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).toHaveAttribute("aria-labelledby");
+  expect(dialog).toHaveAccessibleName(strings.ssh.unknownHostTitle);
+  expect(dialog).toHaveAccessibleDescription(expect.stringContaining(strings.ssh.unknownHostExplain));
+  expect(dialog).toHaveAccessibleDescription(expect.stringContaining("127.0.0.1:2222"));
+});

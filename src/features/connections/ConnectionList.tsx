@@ -13,6 +13,7 @@ import { useWorkspaces } from "../../stores/workspaces";
 import { ContextMenu, type MenuAnchor, keyboardMenuAnchor, restoreFocusOnClose } from "../sidebar/ContextMenu";
 import { connectionSubtitle } from "./connectionDraft";
 import { DriverTile } from "./DriverTile";
+import { StatusText } from "../chrome/StatusText";
 
 interface Props {
   items: ConnectionConfig[];
@@ -256,11 +257,10 @@ export function ConnectionList({ items, selectedId, onSelect, onOpen, onEdit, on
             );
           })
         )}
-        {shown.length === 0 && (
-          <p className="px-4 py-2 text-text-2">
-            {items.length === 0 ? strings.connections.empty : strings.connections.noMatch}
-          </p>
-        )}
+        <StatusText
+          text={shown.length === 0 ? (items.length === 0 ? strings.connections.empty : strings.connections.noMatch) : null}
+          className="px-4 py-2 text-text-2"
+        />
       </div>
       {menu && (
         <ContextMenu

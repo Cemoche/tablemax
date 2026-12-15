@@ -118,7 +118,7 @@ export function MenuButton({
           role="menu"
           aria-label={menuLabel}
           onKeyDown={onKeyDown}
-          className={`absolute top-full z-40 mt-1 min-w-48 rounded-lg border border-pill-border bg-content p-1 text-sm text-text shadow-lg ${align === "end" ? "right-0" : "left-0"}`}
+          className={`absolute top-full z-popover mt-1 min-w-48 rounded-lg border border-pill-border bg-content p-1 text-sm text-text shadow-lg ${align === "end" ? "right-0" : "left-0"}`}
         >
           {(typeof items === "function" ? items() : items).map((item) => (
             <button

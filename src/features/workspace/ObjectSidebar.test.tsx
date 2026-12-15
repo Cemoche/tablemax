@@ -8,7 +8,8 @@ import { useChrome } from "../../stores/chrome";
 import { useFlags } from "../../stores/flags";
 import { useSettings } from "../../stores/settings";
 import { useSidebar } from "../../stores/sidebar";
-import { type Workspace, documentCapabilities, useWorkspaces } from "../../stores/workspaces";
+import { useDiagramViews } from "../../stores/diagramViews";
+import { type Workspace, documentCapabilities, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { TOOLTIP_DELAY_MS } from "../chrome/TooltipLayer";
 import { clearStatsTips } from "../documents/statsTip";
 import { FUNCTIONS_GRACE_MS, ObjectSidebar } from "./ObjectSidebar";
@@ -1072,4 +1073,48 @@ test("no statistics tooltip without the mongodb flag", async () => {
   await new Promise((r) => setTimeout(r, 400));
   expect(ipc.collectionInfo).not.toHaveBeenCalled();
   expect(row).toHaveAttribute("data-tooltip-overflow");
+});
+
+// ---- ER diagrams (plan 2026-12-08, Task 11) ----
+
+test("show_in_diagram_opens_the_diagram_on_the_table", async () => {
+  useDiagramViews.setState({ views: new Map() });
+  const ws: Workspace = { ...workspace, capabilities: { ...sqlCapabilities("postgres"), diagrams: true } };
+  useWorkspaces.setState({ workspaces: [ws], activeWorkspaceId: "w1" });
+  render(<ObjectSidebar workspace={ws} />);
+  const menu = await openMenu(/orders/);
+  // Right after the structure, before the copies.
+  const names = within(menu).getAllByRole("menuitem").map((i) => i.getAttribute("aria-label") ?? i.textContent);
+  expect(names.slice(0, 3)).toEqual([M.openNewTab, M.openStructure, M.showInDiagram]);
+  await userEvent.click(within(menu).getByRole("menuitem", { name: M.showInDiagram }));
+  // The diagram of the table's schema, active, on that table and its neighbours.
+  const now = useWorkspaces.getState().workspaces[0];
+  const tab = now.tabs.find((t) => t.kind === "diagram")!;
+  expect(tab).toMatchObject({ kind: "diagram", schema: "public" });
+  expect(now.activeTabId).toBe(tab.id);
+  expect(useDiagramViews.getState().getView(tab.id)).toMatchObject({ mode: "neighbours", focus: "orders", selected: "orders" });
+});
+
+test("no_show_in_diagram_without_the_capability", async () => {
+  render(<ObjectSidebar workspace={{ ...workspace, capabilities: sqlCapabilities("postgres") }} />);
+  const menu = await openMenu(/orders/);
+  expect(within(menu).queryByRole("menuitem", { name: M.showInDiagram })).toBeNull();
+});
+
+test("status_loading_then_empty_messages_share_one_status_region", async () => {
+  let resolve: (v: never[]) => void = () => {};
+  vi.mocked(ipc.objectsList).mockReturnValue(new Promise((r) => (resolve = r)));
+  vi.mocked(ipc.routinesList).mockResolvedValue([]);
+  render(<ObjectSidebar workspace={workspace} />);
+  const loading = await screen.findByText(strings.sidebar.loading);
+  expect(loading).toHaveAttribute("role", "status");
+  await act(async () => resolve([]));
+  expect(await screen.findByText(strings.sidebar.empty)).toBe(loading);
+});
+
+test("status_no_match_message_is_a_status_region", async () => {
+  render(<ObjectSidebar workspace={workspace} />);
+  await screen.findByRole("treeitem", { name: /Accounts/ });
+  await userEvent.type(screen.getByRole("searchbox"), "zzzz-nothing");
+  expect(await screen.findByText(strings.sidebar.noMatch)).toHaveAttribute("role", "status");
 });

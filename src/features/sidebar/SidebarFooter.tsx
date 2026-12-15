@@ -71,7 +71,7 @@ export function SidebarFooter({ workspace, schemaPicker = true }: { workspace: W
   const newQueryLabel = queryKind === "console" ? strings.console.newConsole : S.newQuery;
   const [menu, setMenu] = useState<MenuAnchor | null>(null);
   const more = useRef<HTMLButtonElement>(null);
-  const newQuery = () => useWorkspaces.getState().openQueryTab(workspace.id);
+  const newQuery = () => useWorkspaces.getState().requestQueryTab(workspace.id);
   const newQueryKey = formatShortcut(useEffectiveShortcut("query.new"));
   const picker = useRef<HTMLSelectElement>(null);
   const dbTip = useDatabaseStatsTip(workspace, picker);

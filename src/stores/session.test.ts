@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, onTestFinished, test, vi } from "vitest"
 import * as ipc from "../lib/ipc";
 import { strings } from "../lib/strings";
 import type { ConnectionConfig } from "../lib/types";
+import { requestSessionSkip } from "../lib/skipSession";
 import { useAutoLimit } from "./autoLimit";
 import { useConnections } from "./connections";
 import { useDiagramGraphs } from "./diagramGraphs";
@@ -86,6 +87,7 @@ const snap: SessionSnapshot = {
 beforeEach(() => {
   vi.resetAllMocks();
   vi.useFakeTimers();
+  sessionStorage.clear();
   useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null, connectRequest: null });
   useConnections.setState({ items: [cfg("c1"), cfg("c2", { kind: "mariaDb", name: "Maria" })] });
   useGridViews.setState({ views: {}, trails: {}, ahead: {}, layouts: {} });
@@ -367,6 +369,42 @@ test("a failed save is retried on beforeunload", async () => {
   expect(ipc.sessionSave).toHaveBeenCalledTimes(2);
   expect(savedJson(1)).toEqual(snapshot(state()));
   stop();
+});
+
+test("stop_saves_the_pending_change: a change made in the last second is written when the autosave stops (root crash)", async () => {
+  const stop = startSessionAutosave();
+  await restoreSession();
+  useWorkspaces.setState({ workspaces: [workspace()], activeWorkspaceId: "w1" });
+  await vi.advanceTimersByTimeAsync(400);
+  expect(ipc.sessionSave).not.toHaveBeenCalled();
+  stop();
+  expect(ipc.sessionSave).toHaveBeenCalledTimes(1);
+  expect(savedJson(0)).toEqual(snapshot(state()));
+  // Nothing is left to fire later.
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(ipc.sessionSave).toHaveBeenCalledTimes(1);
+});
+
+test("stop_without_change_writes_nothing", async () => {
+  const stop = startSessionAutosave();
+  await restoreSession();
+  stop();
+  expect(ipc.sessionSave).not.toHaveBeenCalled();
+});
+
+test("skip_session_restores_nothing_once: the one-shot flag starts empty, keeps the saved session on disk, and is consumed", async () => {
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(JSON.stringify(snap));
+  requestSessionSkip();
+  const stop = startSessionAutosave();
+  await restoreSession();
+  expect(state().workspaces).toEqual([]);
+  expect(ipc.sessionLoad).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(ipc.sessionSave).not.toHaveBeenCalled();
+  stop();
+  // The next start restores as usual.
+  await restoreSession();
+  expect(state().workspaces.length).toBeGreaterThan(0);
 });
 
 test("stop unsubscribes", async () => {

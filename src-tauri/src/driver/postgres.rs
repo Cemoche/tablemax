@@ -66,7 +66,7 @@
 //! for the backend, not for a statement, and must only meet that query.
 
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
@@ -84,7 +84,8 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use super::catalog::{Catalog, CatalogColumn, DbRoutine, RoutineKind, group_rows};
 use super::dml::{self, ApplyOutcome};
 use super::meta::{
-    ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, index_order,
+    ColumnInfo, ForeignKeyInfo, IndexInfo, IndexOwner, IndexOwnerKind, TableInfo, derive_row_key,
+    index_order,
     non_null_default, object_not_found,
 };
 use super::cancel::StatementCancel;
@@ -112,6 +113,10 @@ struct PgSession {
     tls: Option<MakeRustlsConnect>,
     /// Where cancel requests go.
     cancel_to: CancelTo,
+    /// Cancel requests sent for this session by any of its cancellers (`close` included),
+    /// each counted before it is sent: a statement refused as cancelled while this did not
+    /// move was not cancelled by this side (#686).
+    cancels: Arc<AtomicU64>,
     lost: Arc<AtomicBool>,
     conn_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     version: String,
@@ -128,6 +133,8 @@ struct PgCanceller {
     token: CancelToken,
     tls: Option<MakeRustlsConnect>,
     to: CancelTo,
+    /// The session's [`PgSession::cancels`].
+    sent: Arc<AtomicU64>,
 }
 
 /// Where a session's cancel requests go (see the module docs).
@@ -145,6 +152,19 @@ enum CancelTo {
 
 /// How long a cancel request may take, connection and server reply included.
 const CANCEL_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `ROLLBACK`s a call sends at most to end its transaction before it drops the connection
+/// (`PgSession::rollback`). A cancel signal that reaches the backend while it waits for the
+/// next command is discarded; a `ROLLBACK` is refused (57014) only when the signal is
+/// delivered while that `ROLLBACK` is running, and the transaction then stays open on a
+/// link that works. Up to PostgreSQL 17 one cancel request sends two signals (the
+/// backend's pid, then its process group), so one request can refuse two statements in a
+/// row when the signals straddle a statement boundary (PostgreSQL 18 sends a single signal
+/// to the process group). Callers re-send cancels until the call returns (the manager
+/// every `CANCEL_RESEND_INTERVAL`), so two refusals in a row happen on a busy server
+/// (#676). The bound only stops a server that refuses every one (a statement timeout
+/// shorter than the `ROLLBACK` itself).
+pub const ROLLBACK_ATTEMPTS: usize = 8;
 
 /// A cancel request's stream. Shutting it down (the last step of `cancel_query_raw`, after
 /// the request is written; with TLS, after the close_notify) also reads until the server
@@ -209,6 +229,8 @@ struct RoutedCancel {
 #[async_trait]
 impl Canceller for PgCanceller {
     async fn cancel(&self) -> AppResult<()> {
+        // Before the request leaves: a statement it refuses fails after this is seen.
+        self.sent.fetch_add(1, Ordering::SeqCst);
         let request = async {
             match &self.to {
                 // Through an SSH tunnel this is a channel of its own: no local port.
@@ -564,6 +586,7 @@ async fn open_postgres(p: &ConnectParams, structure_editing: bool) -> AppResult<
         cancel,
         tls,
         cancel_to,
+        cancels: Arc::new(AtomicU64::new(0)),
         lost,
         conn_task: Mutex::new(Some(handle)),
         version,
@@ -810,13 +833,25 @@ impl PgSession {
             .map_err(|e| self.map_live_err(e))
     }
 
-    /// Retried once (a late cancel may interrupt the first attempt). An open transaction
-    /// must never outlive `apply`: if both attempts fail, the connection is dropped (the
-    /// server aborts the transaction) and the session reports `ConnectionLost` from then on.
+    /// Ends the transaction a call opened. A `ROLLBACK` the server refused as cancelled
+    /// (57014) left the transaction open on a link that works: it is sent again, up to
+    /// [`ROLLBACK_ATTEMPTS`] in all; any other failure is retried once. An open transaction
+    /// must never outlive the call: when no attempt got through, the connection is dropped
+    /// (the server aborts the transaction) and the session reports `ConnectionLost` from
+    /// then on.
     async fn rollback(&self, client: &Client) {
-        for _ in 0..2 {
-            if client.batch_execute("ROLLBACK").await.is_ok() || client.is_closed() {
-                return;
+        let mut failed = 0;
+        for _ in 0..ROLLBACK_ATTEMPTS {
+            match client.batch_execute("ROLLBACK").await {
+                Ok(()) => return,
+                Err(_) if client.is_closed() => return,
+                Err(e) if e.code() == Some(&SqlState::QUERY_CANCELED) => {}
+                Err(_) => {
+                    failed += 1;
+                    if failed == 2 {
+                        break;
+                    }
+                }
             }
         }
         self.drop_connection();
@@ -969,6 +1004,59 @@ struct PgIndex {
     constraint: bool,
 }
 
+/// What needs index `ix.indexrelid` (issue #639): one row of `kind` (`pg_constraint.contype`
+/// `p`, `u`, `x` or `f`, or `I` for a parent index), `name`, and the `schema` and `rel` of
+/// its table (both NULL for the index's own table). What blocks dropping the index or its
+/// constraint first: the partitioned table's index it is attached to ("index … requires it",
+/// also for a partition's copy of a primary key), then a foreign key of any table that
+/// references it ("other objects depend on it", for `DROP INDEX` and `DROP CONSTRAINT`
+/// alike; only the FK as declared, `conparentid = 0`, not its per-partition clones of a
+/// partitioned referencing table), then its own constraint ("constraint … requires it").
+/// Ties broken by name, schema and table: two reads give the same row (it is part of the
+/// structure context `apply_ddl` compares).
+const PG_INDEX_OWNER: &str = "SELECT o.kind, o.name, o.schema, o.rel FROM (\
+     SELECT con.contype::text AS kind, con.conname::text AS name, \
+       CASE WHEN con.conrelid <> ix.indrelid THEN cn.nspname::text END AS schema, \
+       CASE WHEN con.conrelid <> ix.indrelid THEN cr.relname::text END AS rel, \
+       CASE WHEN con.contype = 'f' THEN 1 ELSE 2 END AS rank \
+     FROM pg_constraint con \
+     JOIN pg_class cr ON cr.oid = con.conrelid \
+     JOIN pg_namespace cn ON cn.oid = cr.relnamespace \
+     WHERE con.conindid = ix.indexrelid \
+       AND (con.contype IN ('p', 'u', 'x') AND con.conrelid = ix.indrelid \
+         OR con.contype = 'f' AND con.conparentid = 0) \
+     UNION ALL \
+     SELECT 'I', pi.relname::text, pn.nspname::text, pr.relname::text, 0 \
+     FROM pg_inherits inh \
+     JOIN pg_class pi ON pi.oid = inh.inhparent \
+     JOIN pg_index pix ON pix.indexrelid = pi.oid \
+     JOIN pg_class pr ON pr.oid = pix.indrelid \
+     JOIN pg_namespace pn ON pn.oid = pr.relnamespace \
+     WHERE inh.inhrelid = ix.indexrelid) o \
+     ORDER BY o.rank, o.name, o.schema, o.rel LIMIT 1";
+
+/// The [`IndexOwner`] of one row of [`PG_INDEX_OWNER`] (all `None`: nothing needs the index).
+fn index_owner(
+    kind: Option<String>,
+    name: Option<String>,
+    schema: Option<String>,
+    rel: Option<String>,
+) -> Option<IndexOwner> {
+    let kind = match kind?.as_str() {
+        "p" => IndexOwnerKind::PrimaryKey,
+        "u" => IndexOwnerKind::Unique,
+        "x" => IndexOwnerKind::Exclusion,
+        "f" => IndexOwnerKind::ForeignKey,
+        "I" => IndexOwnerKind::ParentIndex,
+        _ => return None,
+    };
+    Some(IndexOwner {
+        kind,
+        name: name?,
+        table: rel.map(|name| ObjectRef { schema, name }),
+    })
+}
+
 /// Keeps a constraint unless it is a per-partition copy of one declared on this same
 /// table (an FK to a partitioned table has one such row per referenced partition).
 const PG_OWN_CONSTRAINT: &str = "NOT EXISTS (SELECT 1 FROM pg_constraint p \
@@ -1101,7 +1189,7 @@ impl PgSession {
         let rows = self
             .client()?
             .query(
-                "SELECT i.relname::text, ix.indisunique, ix.indisprimary, \
+                &format!("SELECT i.relname::text, ix.indisunique, ix.indisprimary, \
                  pg_get_indexdef(ix.indexrelid), ix.indpred IS NOT NULL, \
                  ARRAY(SELECT COALESCE(a.attname::text, pg_get_indexdef(ix.indexrelid, s.k, true)) \
                    FROM generate_series(1, ix.indnkeyatts::int) AS s(k) \
@@ -1110,9 +1198,11 @@ impl PgSession {
                    ORDER BY s.k), \
                  EXISTS (SELECT 1 FROM pg_constraint con WHERE con.conindid = ix.indexrelid \
                    AND con.conrelid = ix.indrelid AND con.contype IN ('p', 'u', 'x')), \
-                 ix.indisvalid AND ix.indislive, ix.indexprs IS NOT NULL \
+                 ix.indisvalid AND ix.indislive, ix.indexprs IS NOT NULL, \
+                 own.kind, own.name, own.schema, own.rel \
                  FROM pg_index ix JOIN pg_class i ON i.oid = ix.indexrelid \
-                 WHERE ix.indrelid = $1",
+                 LEFT JOIN LATERAL ({PG_INDEX_OWNER}) own ON true \
+                 WHERE ix.indrelid = $1"),
                 &[&oid],
             )
             .await
@@ -1126,6 +1216,12 @@ impl PgSession {
                     primary: r.get(2),
                     definition: Some(r.get(3)),
                     columns: r.get(5),
+                    owner: index_owner(
+                        r.get(9),
+                        r.get(10),
+                        r.get(11),
+                        r.get(12),
+                    ),
                 },
                 partial: r.get(4),
                 constraint: r.get(6),
@@ -1855,7 +1951,7 @@ impl PgSession {
         failed_before_commit(failed_index, failure)
     }
 
-    /// `ROLLBACK` (retried once, then the connection is dropped: `rollback`), or the
+    /// `ROLLBACK` (sent again when refused, then the connection is dropped: `rollback`), or the
     /// connection dropped at once when it is lost.
     async fn end_failed_ddl(&self, client: &Client, failure: &DdlFailure) {
         match failure {
@@ -1901,6 +1997,7 @@ mod ddl_tests {
                     unique: true,
                     primary: true,
                     definition: None,
+                    owner: None,
                 },
                 IndexInfo {
                     name: "t_b_idx".into(),
@@ -1908,6 +2005,7 @@ mod ddl_tests {
                     unique: false,
                     primary: false,
                     definition: None,
+                    owner: None,
                 },
                 IndexInfo {
                     name: "t_a_key".into(),
@@ -1915,6 +2013,11 @@ mod ddl_tests {
                     unique: true,
                     primary: false,
                     definition: None,
+                    owner: Some(IndexOwner {
+                        kind: IndexOwnerKind::Unique,
+                        name: "t_a_key".into(),
+                        table: None,
+                    }),
                 },
             ],
             foreign_keys: vec![],
@@ -2297,6 +2400,7 @@ impl SessionBase for PgSession {
             token: self.cancel.clone(),
             tls: self.tls.clone(),
             to: self.cancel_to.clone(),
+            sent: self.cancels.clone(),
         })
     }
 
@@ -3172,7 +3276,38 @@ impl PgSession {
     }
 
     /// `schema`: `None` reads the session's current schema (see [`GRAPH_TX_PROBE`]).
+    ///
+    /// A read refused as cancelled (57014 "due to user request") while this side sent no
+    /// cancel request runs once more (#686). PostgreSQL itself reports a statement timeout
+    /// so when it fires while the statement is parsed: the timeout is armed for the
+    /// message, fires, and is armed again for the statement, which clears its "timed
+    /// out" mark, so the pending interrupt reads as a user's cancel. The probe and the
+    /// message that opens the transaction run under the session's own limit, unknown
+    /// here, so nothing tells that refusal from a cancel; a cancel request of an earlier
+    /// call that lands late (#676) looks the same. A cancel sent for this session since
+    /// the read started (the manager's, `close`) is never run again, and neither is a
+    /// read whose session was lost.
     async fn read_schema_graph(
+        &self,
+        schema: Option<&str>,
+        read: &mut GraphRead,
+    ) -> AppResult<SchemaGraph> {
+        let cancels = self.cancels.load(Ordering::SeqCst);
+        match self.read_schema_graph_once(schema, read).await {
+            Err(e)
+                if e.kind == ErrorKind::Cancelled
+                    && self.cancels.load(Ordering::SeqCst) == cancels
+                    && self.client().is_ok() =>
+            {
+                read.restart();
+                self.read_schema_graph_once(schema, read).await
+            }
+            done => done,
+        }
+    }
+
+    /// One attempt of [`Self::read_schema_graph`].
+    async fn read_schema_graph_once(
         &self,
         schema: Option<&str>,
         read: &mut GraphRead,
