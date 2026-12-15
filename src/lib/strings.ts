@@ -2010,13 +2010,20 @@ export const strings = {
     /** Second reload: for a crash that comes back with the saved session (#700). */
     failedReloadWithoutSession: "Reload without session",
     failedReloadWithoutSessionHint:
-      "Reload without session does the same but opens none of the saved tabs; the saved session stays on disk until you change something.",
+      "Reload without session does the same but opens none of the saved tabs, and the window then saves no session: the saved one is kept and opens again at the next start.",
     failedCloseWindow: "Close window",
     failedShowDetails: "Show details",
     failedHideDetails: "Hide details",
     failedUnknown: "Unknown error",
     /** The console line logged with the error (not shown in the window). */
     failedLog: "TableMax: the window's content failed to render",
+  },
+  /** The window runs after "Reload without session" and saves no session (#735). */
+  sessionSkipped: {
+    notice:
+      "This window was reloaded without the saved session and does not save its tabs: the saved session is kept as it was and opens again at the next start.",
+    /** Replaces the kept session with this window's tabs. */
+    saveThisWindow: "Save this window's tabs instead",
   },
   statusPill: {
     separator: " : ",
