@@ -42,6 +42,12 @@ export type Tab =
        * its table's.
        */
       renamed?: boolean;
+      /**
+       * The database the tab was opened on (`Workspace.database` then; #725): its commits and
+       * previews name it, and the backend refuses them once the workspace is on another one.
+       * Absent on a restored tab until its workspace connects. Not saved.
+       */
+      database?: string | null;
       /** The tab's pane in a split workspace: absent = the first pane (see `SplitLayout`). */
       pane?: 1;
     }
@@ -320,6 +326,12 @@ interface WorkspacesState {
    */
   switchDatabase: (wsId: string, database: string) => Promise<void>;
   /**
+   * The database switches in flight, by workspace id (the database asked for). While one
+   * runs, the workspace's table tabs take no edit and no commit (`tabDatabaseLock`), as
+   * during their own commit; a reconnect waits too.
+   */
+  switchingDatabase: Record<string, string>;
+  /**
    * Closes a tab. A table tab with pending changes is not closed: `closeRequest` asks the
    * user first (confirmClose / cancelClose). A tab whose commit is running is not closed.
    * Its pane activates its most recently used tab; a pane left empty ends the split. A
@@ -461,8 +473,6 @@ export function isQueryModified(tab: Tab): boolean {
 const queryCounters = new Map<string, number>();
 /** In-flight opens, so a double click does not open two backend workspaces. */
 const opening = new Map<string, Promise<void>>();
-/** Workspaces with a database switch in flight. */
-const switching = new Set<string>();
 /** Live reconnects in flight, by workspace id. */
 const reconnecting = new Map<string, Promise<void>>();
 
@@ -936,6 +946,28 @@ function shownOfDatabase(t: Tab): boolean {
   return false;
 }
 
+/**
+ * Why table tab `t` of `w` takes no edit and no commit now, else null (#725): its workspace
+ * switches database (`switching`; the tab closes when the switch ends), or the tab was opened
+ * on another database than the one the workspace shows (it should have closed with the
+ * switch: a last defence, whatever kept it open). Other tabs: null.
+ */
+export function tabDatabaseLock(switching: boolean, w: Workspace, t: Tab): string | null {
+  if (t.kind !== "table") return null;
+  if (switching) return strings.workspace.switchingDatabaseTab;
+  if (t.database !== undefined && t.database !== w.database) return strings.workspace.tabOnOtherDatabase(t.database);
+  return null;
+}
+
+/** `tabDatabaseLock` of a tab, for a component (a string or null: a stable selector). */
+export function useTabDatabaseLock(wsId: string, tabId: string): string | null {
+  return useWorkspaces((s) => {
+    const w = s.workspaces.find((x) => x.id === wsId);
+    const t = w?.tabs.find((x) => x.id === tabId);
+    return w && t ? tabDatabaseLock(s.switchingDatabase[wsId] !== undefined, w, t) : null;
+  });
+}
+
 /** At most this many back / forward steps are kept per workspace. */
 const NAV_MAX = 100;
 
@@ -1033,7 +1065,15 @@ function placeTable(
     return { w: { ...w, tabs }, tabId: existing.id, dropped: null };
   }
   const pane = focusedPane(w);
-  const tab: Tab = { id: crypto.randomUUID(), kind: "table", object, title: object.name, preview, ...inPane(pane) };
+  const tab: Tab = {
+    id: crypto.randomUUID(),
+    kind: "table",
+    object,
+    title: object.name,
+    preview,
+    database: w.database,
+    ...inPane(pane),
+  };
   const old = preview ? w.tabs.find((t) => t.kind === "table" && t.preview && paneIn(w, t) === pane) : undefined;
   if (old) {
     return {
@@ -1247,6 +1287,11 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
               database,
               security: info.security,
               schemas,
+              // A tab that recorded its database keeps it, whatever the workspace connects to
+              // now (#725): on another database it is locked, and closes just below. Only a
+              // tab with none (restored from a session saved before the field, no pending
+              // change) takes the one the workspace connected to.
+              tabs: w.tabs.map((t) => (t.kind === "table" && t.database === undefined ? { ...t, database } : t)),
               currentSchema:
                 w.currentSchema !== null && schemas.includes(w.currentSchema)
                   ? w.currentSchema
@@ -1454,7 +1499,9 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
 
     switchDatabase: async (wsId, database) => {
       // A second pick while one switch runs would be dropped: say so (#40).
-      if (switching.has(wsId)) throw { kind: "invalid", message: strings.workspace.switchDatabaseRunning };
+      if (get().switchingDatabase[wsId] !== undefined) {
+        throw { kind: "invalid", message: strings.workspace.switchDatabaseRunning };
+      }
       // The switch closes the table tabs; one with pending changes would only ask to
       // discard them after the backend switched (and its commit would then write to the
       // same-named table of the new database). Refuse first, as the error the sidebar
@@ -1465,7 +1512,9 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       if (pending > 0) {
         throw { kind: "invalid", message: strings.workspace.switchDatabasePending(pending) };
       }
-      switching.add(wsId);
+      // From here until the switch ends, the table tabs take no edit and no commit (#725):
+      // nothing can be pending when they close below.
+      set((s) => ({ switchingDatabase: { ...s.switchingDatabase, [wsId]: database } }));
       try {
         const info = await ipc.workspaceSwitchDatabase(wsId, database);
         const db = info.database ?? database;
@@ -1498,9 +1547,15 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
           }),
         );
       } finally {
-        switching.delete(wsId);
+        set((s) => {
+          const switchingDatabase = { ...s.switchingDatabase };
+          delete switchingDatabase[wsId];
+          return { switchingDatabase };
+        });
       }
     },
+
+    switchingDatabase: {},
 
     openQueryTab: (wsId, sql = "") => {
       // Fail closed: a ClickHouse workspace without its flag opens no query tab.
@@ -1796,7 +1851,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       const w = get().workspaces.find((x) => x.id === wsId);
       if (!w) return;
       if (w.status === "disconnected") return get().requestConnect(wsId);
-      if (w.status !== "connected" || switching.has(wsId) || reconnecting.has(wsId)) return;
+      if (w.status !== "connected" || get().switchingDatabase[wsId] !== undefined || reconnecting.has(wsId)) return;
       if (editingOrCommitting(w)) {
         update(wsId, (x) => ({ ...x, notice: strings.workspace.reconnectBusy }));
         return;
@@ -1830,7 +1885,7 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       const inflight = reconnecting.get(wsId);
       if (inflight) return inflight;
       const w = get().workspaces.find((x) => x.id === wsId);
-      if (w?.status !== "connected" || switching.has(wsId) || editingOrCommitting(w)) {
+      if (w?.status !== "connected" || get().switchingDatabase[wsId] !== undefined || editingOrCommitting(w)) {
         return Promise.resolve();
       }
       // An open of the same connection meanwhile joins it (openWorkspace).
@@ -1921,9 +1976,18 @@ useWorkspaces.subscribe((state, prev) => {
 
 // The pending changes store asks where a tab is (it cannot import this one).
 setTabLookup((tabId) => {
-  for (const w of useWorkspaces.getState().workspaces) {
+  const s = useWorkspaces.getState();
+  for (const w of s.workspaces) {
     const t = w.tabs.find((x) => x.id === tabId);
-    if (t) return { workspaceId: w.id, title: t.title, pane: paneIn(w, t) };
+    if (t) {
+      return {
+        workspaceId: w.id,
+        title: t.title,
+        pane: paneIn(w, t),
+        database: t.kind === "table" ? (t.database ?? null) : null,
+        lock: tabDatabaseLock(s.switchingDatabase[w.id] !== undefined, w, t),
+      };
+    }
   }
   // A tab of no workspace is closed: its leftovers belong to none.
   return null;

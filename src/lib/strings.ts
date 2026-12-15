@@ -508,6 +508,10 @@ export const strings = {
       `Commit or discard the ${n} pending change${n === 1 ? "" : "s"} first: switching the database closes the table tabs`,
     // #40: a second switch while one runs; the schemas of the new database failed.
     switchDatabaseRunning: "A database switch is already running",
+    // #725: a table tab while its workspace switches database, and one left open on the old one.
+    switchingDatabaseTab: "The workspace is switching database: edits wait until it ends.",
+    tabOnOtherDatabase: (database: string | null) =>
+      `This tab was opened on ${database === null ? "another database" : `database ${database}`}, not the one the workspace shows now: nothing can be edited or committed here. Close the tab.`,
     schemasFailedAfterSwitch: (database: string, message: string) =>
       `Switched to database ${database}, but its schemas could not be listed: ${message}`,
     // Plan 4 review fixes: a query tab keeps the database of its session.
