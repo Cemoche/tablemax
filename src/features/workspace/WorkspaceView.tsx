@@ -37,6 +37,7 @@ import { TabErrorBoundary } from "./TabErrorBoundary";
 import { paneDomId } from "./tabDom";
 import { TabSwitcher } from "./TabSwitcher";
 import { useNavigationShortcuts } from "./navigation";
+import { StatusText } from "../chrome/StatusText";
 
 /**
  * The tab keys of a workspace that move in tab bar order (spec §5.3): the alternates of
@@ -118,7 +119,7 @@ function Disconnected({ workspace, error }: { workspace: Workspace; error: strin
   const closeWorkspace = useWorkspaces((s) => s.closeWorkspace);
   const deleted = useConnections((s) => !s.items.some((c) => c.id === workspace.connectionId));
   if (workspace.status === "connecting") {
-    return <p className="p-5 text-muted">{strings.session.connecting}</p>;
+    return <StatusText text={strings.session.connecting} className="p-5 text-muted" />;
   }
   return (
     <div className="flex flex-col items-start gap-2 p-5">
@@ -152,7 +153,7 @@ const PANE_MIN_WIDTH = "min(280px, calc(50% - 1px))";
 const PANE_MIN_HEIGHT = "min(160px, calc(50% - 1px))";
 
 export function WorkspaceView({ workspace, connectError = null }: Props) {
-  const openQueryTab = useWorkspaces((s) => s.openQueryTab);
+  const requestQueryTab = useWorkspaces((s) => s.requestQueryTab);
   const closeTab = useWorkspaces((s) => s.closeTab);
   const sidebarVisible = useWorkspaces((s) => s.sidebarVisible);
   const dismissNotice = useWorkspaces((s) => s.dismissNotice);
@@ -175,11 +176,11 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
   useTabShortcuts(id);
   useNavigationShortcuts(id, true);
   useAction("query.new", () => {
-    if (queryTabs) openQueryTab(id);
+    if (queryTabs) requestQueryTab(id);
   });
   // Ctrl+E (TablePlus ⌘E): the SQL editor, in a new SQL tab like the toolbar's SQL button.
   useAction("editor.open", () => {
-    if (queryTabs) openQueryTab(id);
+    if (queryTabs) requestQueryTab(id);
   });
   useAction("tab.close", () => {
     if (activeTabId) closeTab(id, activeTabId);
