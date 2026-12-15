@@ -86,19 +86,21 @@ pub fn answer_notice(label: &str, after: Duration, asked: bool) -> String {
     )
 }
 
-/// The stderr line written when the page of `label` loaded (`window_ready`), `after` the app
-/// started: a window whose page never says so is a blank webview, which cannot answer its
-/// close request either (#607).
-pub fn page_ready_notice(label: &str, after: Duration) -> String {
+/// The stderr line written when the page script of `label` started (`window_ready`, sent by
+/// `main.tsx` before React mounts: the script runs and its calls arrive, nothing more), `after`
+/// the app started. A window whose page never says so has no script running (a blank
+/// webview), and nothing there can answer its close request either (#607).
+pub fn page_script_notice(label: &str, after: Duration) -> String {
     format!(
-        "tablemax: page of window {label:?} ready {:.2}s after the app started",
+        "tablemax: page script of window {label:?} started {:.2}s after the app started",
         after.as_secs_f64()
     )
 }
 
 static APP_START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
-/// How long the app has been running: from the first call, which `lib.rs`'s `run` makes first.
+/// How long the app has been running: from the first call, which `lib.rs`'s `run` makes first
+/// ([`page_script_notice`]).
 pub fn since_app_start() -> Duration {
     APP_START.get_or_init(Instant::now).elapsed()
 }
@@ -1076,12 +1078,12 @@ mod tests {
     }
 
     #[test]
-    fn page_ready_notice_names_the_window() {
+    fn page_script_notice_names_the_window() {
         assert_eq!(
-            page_ready_notice(MAIN, Duration::from_millis(420)),
-            "tablemax: page of window \"main\" ready 0.42s after the app started"
+            page_script_notice(MAIN, Duration::from_millis(420)),
+            "tablemax: page script of window \"main\" started 0.42s after the app started"
         );
-        assert!(!page_ready_notice("a\nb", Duration::ZERO).contains('\n'));
+        assert!(!page_script_notice("a\nb", Duration::ZERO).contains('\n'));
     }
 
     #[test]
