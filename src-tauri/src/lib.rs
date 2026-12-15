@@ -235,17 +235,11 @@ pub fn on_window_event<R: tauri::Runtime>(window: &tauri::Window<R>, event: &tau
             }
         }
         tauri::WindowEvent::Focused(true) => {
-            window
-                .state::<windows::WindowRegistry>()
-                .focused(window.label());
+            window.state::<windows::WindowRegistry>().focused(window.label());
         }
         tauri::WindowEvent::Destroyed => {
-            window
-                .state::<windows::WindowRegistry>()
-                .destroyed(window.label());
-            window
-                .state::<close_gate::CloseGate>()
-                .forget(window.label());
+            window.state::<windows::WindowRegistry>().destroyed(window.label());
+            window.state::<close_gate::CloseGate>().forget(window.label());
             // In a task: closing waits for connections (bounded). Every close is
             // attempted; a failed one has nobody left to be shown to.
             let (app, label) = (window.app_handle().clone(), window.label().to_string());
@@ -357,15 +351,10 @@ mod tests {
     #[test]
     fn page_loads_are_hooked() {
         let source = include_str!("lib.rs");
-        let run = &source
-            [source.find("pub fn run()").unwrap()..source.find("pub fn on_window_event").unwrap()];
+        let run = &source[source.find("pub fn run()").unwrap()..source.find("pub fn on_window_event").unwrap()];
         assert!(run.contains(".on_page_load(on_page_load)"), "{run}");
-        let hook = &source[source.find("pub fn on_page_load").unwrap()
-            ..source.find("fn releases_the_window").unwrap()];
-        assert!(
-            hook.contains("if releases_the_window(payload.event()) {"),
-            "{hook}"
-        );
+        let hook = &source[source.find("pub fn on_page_load").unwrap()..source.find("fn releases_the_window").unwrap()];
+        assert!(hook.contains("if releases_the_window(payload.event()) {"), "{hook}");
         assert!(hook.contains("page_started(&webview.window());"), "{hook}");
     }
 
@@ -383,23 +372,10 @@ mod tests {
 
     #[test]
     fn opens_module_sees_every_visibility() {
-        for yes in [
-            "mod x {",
-            "pub mod x {",
-            "pub(crate) mod x {",
-            "pub(super) mod x {",
-            "    pub(in crate::a) mod x {",
-        ] {
+        for yes in ["mod x {", "pub mod x {", "pub(crate) mod x {", "pub(super) mod x {", "    pub(in crate::a) mod x {"] {
             assert!(opens_module(yes), "{yes}");
         }
-        for no in [
-            "mod x;",
-            "pub mod x;",
-            "// mod x {",
-            "/// pub(crate) mod x {",
-            "model {",
-            "pub model {",
-        ] {
+        for no in ["mod x;", "pub mod x;", "// mod x {", "/// pub(crate) mod x {", "model {", "pub model {"] {
             assert!(!opens_module(no), "{no}");
         }
     }
@@ -430,13 +406,10 @@ mod tests {
                 for (at, _) in source.match_indices(needle) {
                     seen += 1;
                     let before: Vec<&str> = source[..at].lines().collect();
-                    let module =
-                        before
-                            .iter()
-                            .rposition(|l| opens_module(l))
-                            .unwrap_or_else(|| {
-                                panic!("{}: a mock app outside a test module", path.display())
-                            });
+                    let module = before
+                        .iter()
+                        .rposition(|l| opens_module(l))
+                        .unwrap_or_else(|| panic!("{}: a mock app outside a test module", path.display()));
                     let gate = module.checked_sub(1).map(|i| before[i].trim());
                     assert!(
                         gate.is_some_and(|g| KEPT_OFF.contains(&g)),
@@ -482,10 +455,7 @@ mod tests {
             }))
             .unwrap();
             let saved = mgr.save_connection(config, None, None).await.unwrap();
-            let ws = mgr
-                .open_workspace_for(label, &saved.id, None, None, None)
-                .await
-                .unwrap();
+            let ws = mgr.open_workspace_for(label, &saved.id, None, None, None).await.unwrap();
             mgr.open_sql_session(&ws.workspace_id).await.unwrap();
             saved.id
         }
@@ -507,13 +477,10 @@ mod tests {
                 system: None,
                 app: dir.path().join("known_hosts"),
             };
-            let mgr = SessionManager::new(
-                Arc::new(store),
-                Arc::new(MemorySecretStore::new()),
-                known_hosts,
-            );
-            let (ours, theirs) = runtime
-                .block_on(async { (hold(&mgr, &dir, MAIN).await, hold(&mgr, &dir, OTHER).await) });
+            let mgr = SessionManager::new(Arc::new(store), Arc::new(MemorySecretStore::new()), known_hosts);
+            let (ours, theirs) = runtime.block_on(async {
+                (hold(&mgr, &dir, MAIN).await, hold(&mgr, &dir, OTHER).await)
+            });
             let app = tauri::test::mock_builder()
                 .build(tauri::test::mock_context(tauri::test::noop_assets()))
                 .unwrap();
@@ -528,15 +495,9 @@ mod tests {
 
             page_started(&main.as_ref().window());
             assert_eq!(mgr.owner_of_connection(&ours), None);
-            assert!(
-                mgr.ids_of_other_windows(OTHER).is_empty(),
-                "nothing of main is left"
-            );
+            assert!(mgr.ids_of_other_windows(OTHER).is_empty(), "nothing of main is left");
             assert_eq!(mgr.owner_of_connection(&theirs).as_deref(), Some(OTHER));
-            assert!(
-                !mgr.ids_of_other_windows(MAIN).is_empty(),
-                "the other window keeps its own"
-            );
+            assert!(!mgr.ids_of_other_windows(MAIN).is_empty(), "the other window keeps its own");
 
             // Again, and a window that never held anything: nothing to take.
             page_started(&main.as_ref().window());
