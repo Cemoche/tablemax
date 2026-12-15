@@ -345,6 +345,96 @@ async fn pg_execute_rejects_multiple_statements() {
     }
 }
 
+/// The refusal of several statements is recognised from the SQLSTATE and the server
+/// routine, not from the message text, and a missing table or a syntax error carry their
+/// SQLSTATE (#441). The test stack's image (`postgres:16-alpine`) ships no translated
+/// message catalogue, so every message here is English: this does NOT prove the language
+/// independence (issue #715 tracks a stack with one); the classifier's unit tests
+/// (`driver::postgres`) cover the codes on their own.
+#[tokio::test]
+async fn pg_multiple_statements_refusal_is_recognised_by_code_and_routine() {
+    for url in pg_urls() {
+        let (s, g) = open(&url).await;
+        let n = &g.name;
+        let missing = s
+            .execute(&format!("select * from \"{n}\".nope"))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(missing.kind, ErrorKind::Query);
+        assert_eq!(missing.sqlstate.as_deref(), Some("42P01"));
+
+        let e = s.execute("select 1; select 2").await.err().unwrap();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Invalid, "execute accepts exactly one statement")
+        );
+        // A plain syntax error stays the server's own error.
+        let e = s.execute("selec 1").await.err().unwrap();
+        assert_eq!((e.kind, e.sqlstate.as_deref()), (ErrorKind::Query, Some("42601")));
+        let _ = s.close().await;
+    }
+}
+
+/// A table the role may not read: the server's refusal (42501) stays a query error, as on
+/// MySQL / MariaDB (1142): `Auth` would read as a refused login and ask for the password.
+#[tokio::test]
+async fn pg_permission_denied_is_a_query_error_with_its_sqlstate() {
+    for url in pg_urls() {
+        let (s, g) = open(&url).await;
+        let n = &g.name;
+        let role = format!("{n}_np");
+        s.execute(&format!("create table \"{n}\".secret(a int)"))
+            .await
+            .unwrap();
+        s.execute(&format!("create role \"{role}\" nologin"))
+            .await
+            .unwrap();
+        s.execute(&format!("grant usage on schema \"{n}\" to \"{role}\""))
+            .await
+            .unwrap();
+        s.execute(&format!("set role \"{role}\"")).await.unwrap();
+        let denied = s
+            .execute(&format!("select * from \"{n}\".secret"))
+            .await
+            .err()
+            .unwrap();
+        s.execute("reset role").await.unwrap();
+        s.execute(&format!("drop owned by \"{role}\"")).await.unwrap();
+        s.execute(&format!("drop role \"{role}\"")).await.unwrap();
+        assert_eq!(denied.kind, ErrorKind::Query, "{}", denied.message);
+        assert_eq!(denied.sqlstate.as_deref(), Some("42501"));
+        assert!(!denied.message.is_empty());
+        let _ = s.close().await;
+    }
+}
+
+/// The lookups of a table dropped since the sidebar listed it are `NotFound`. These go
+/// through the existence lookups, which already returned `NotFound`: the `NotFound` rule of
+/// `map_catalog_err` itself is covered by a unit test (`driver::postgres`), a drop between
+/// a lookup and the catalog read being a race a test cannot pin.
+#[tokio::test]
+async fn pg_lookups_of_a_dropped_table_are_not_found() {
+    for url in pg_urls() {
+        let (s, g) = open(&url).await;
+        let n = &g.name;
+        s.execute(&format!("create table \"{n}\".gone(a int)"))
+            .await
+            .unwrap();
+        let obj = ObjectRef {
+            schema: Some(n.clone()),
+            name: "gone".into(),
+        };
+        s.table_info(&obj).await.unwrap();
+        s.execute(&format!("drop table \"{n}\".gone")).await.unwrap();
+        assert_eq!(s.table_info(&obj).await.unwrap_err().kind, ErrorKind::NotFound);
+        assert_eq!(s.table_ddl(&obj).await.unwrap_err().kind, ErrorKind::NotFound);
+        let e = s.count_rows(&obj, 1000).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::NotFound);
+        let _ = s.close().await;
+    }
+}
+
 /// Whether the session's own backend connection is encrypted.
 async fn backend_uses_ssl(s: &Arc<dyn Session>) -> CellValue {
     let out = s
