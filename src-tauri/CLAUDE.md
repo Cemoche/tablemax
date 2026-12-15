@@ -329,6 +329,14 @@ What these rules do not cover (say it again in a PR that touches them):
   dev-dependency on itself, so a release build never has it (example: the ER graph readers'
   `Session::schema_graph_limited` with a `driver::graph::GraphLimits`), rather than a
   thread-local or process-wide override that would ship in release builds.
+- A unit test in `src/` never builds a Tauri app on Windows: `tauri::test::mock_builder()`
+  with a window (or `run`'s builder, `generate_context!`, the `Wry` runtime) links tauri's
+  Windows menu code, whose Common Controls v6 imports only the app binary's manifest selects
+  (tauri-build embeds it in binaries only), so the whole lib test binary does not start there
+  (`STATUS_ENTRYPOINT_NOT_FOUND`, no test runs; #737, #753). Keep the decision in a plain
+  function tested on every system, and put the app test in a module gated right above its
+  `mod` line by `#[cfg(not(windows))]` (or a Linux / macOS `target_os`), as `window_guard.rs`
+  and `lib.rs` do; `tests::mock_apps_stay_off_windows` (`lib.rs`) checks it.
 - `pnpm lint` runs clippy on all targets (tests included) with `-D warnings`, as CI does: fix
   warnings instead of silencing them.
 - Tauri permissions (`capabilities/default.json`) stay at `core:default`: file pickers are
