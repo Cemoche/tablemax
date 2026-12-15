@@ -2032,6 +2032,18 @@ export const strings = {
     /** The console line logged with the error (not shown in the window). */
     failedLog: "TableMax: the window's content failed to render",
   },
+  /**
+   * "Copy the saved queries" (#810): the query tabs' names and SQL of the saved session, read
+   * as text and put on the clipboard, for a session that crashes the window. Nothing is restored.
+   */
+  sessionQueriesCopy: {
+    copy: "Copy the saved queries",
+    hint: "Copies the name and text of the saved session's query tabs only (no connection, no secret, nothing is opened or run).",
+    copied: (n: number, partial: boolean) =>
+      `${n} saved ${n === 1 ? "query" : "queries"} copied${partial ? "; part of the session could not be read" : ""}.`,
+    none: "No query text could be read from the saved session.",
+    failed: "The saved queries could not be copied.",
+  },
   /** The window runs after "Reload without session" and saves no session (#735). */
   sessionSkipped: {
     notice:
