@@ -105,6 +105,14 @@ pub const COMMIT_ALREADY_RUNNING: &str = "a commit is already running in this wo
 pub const RECONNECT_DURING_COMMIT: &str = "a commit is running in this workspace";
 /// A grid commit, a second reconnect or a new SQL session while the workspace reconnects.
 pub const RECONNECT_RUNNING: &str = "the workspace is reconnecting";
+/// A commit (rows or structure), a second switch or a reconnect while the workspace
+/// switches database ([`SessionManager::switch_database`]).
+pub const SWITCH_RUNNING: &str = "the workspace is switching database";
+/// `Cancelled`: a read on the browse connection started on one database and the workspace
+/// switched to another before it answered. Its answer is dropped, and it is not run again
+/// on the new database (#542).
+pub const DATABASE_CHANGED_DURING_READ: &str =
+    "the workspace switched to another database while this was read";
 /// A transfer job asked for on one database while the workspace switched to another, and
 /// the first one cannot be reconnected to by name (`SessionManager::open_job_session_on`).
 pub const DATABASE_SWITCHED: &str =
@@ -246,6 +254,14 @@ struct Workspace {
     /// A user reconnect ([`SessionManager::reconnect_workspace`]) is in flight: checked with
     /// `applying` under the state lock, so a commit and a reconnect never overlap.
     reconnecting: bool,
+    /// A database switch ([`SessionManager::switch_database`]) is in flight: checked with
+    /// `applying` and `reconnecting` under the state lock, so a switch never overlaps a
+    /// commit, a reconnect or another switch.
+    switching: bool,
+    /// Bumped each time the browse connection moves to another database (with `database`,
+    /// in the same step as the swap): a read on the browse connection keeps the value it
+    /// started with and is dropped once it changed (#542).
+    database_epoch: u64,
     /// The counts started with an id ([`SessionManager::table_count_with_id`]).
     counts: Counts,
     /// PostgreSQL database chosen by `switch_database`. Kept apart from `config`
@@ -315,6 +331,21 @@ impl Drop for EndReconnect<'_> {
     fn drop(&mut self) {
         if let Some(ws) = self.mgr.state().workspaces.get_mut(self.workspace_id) {
             ws.reconnecting = false;
+        }
+    }
+}
+
+/// Clears the workspace's `switching` flag when its database switch ends (also on error,
+/// panic or drop).
+struct EndSwitch<'a> {
+    mgr: &'a SessionManager,
+    workspace_id: &'a str,
+}
+
+impl Drop for EndSwitch<'_> {
+    fn drop(&mut self) {
+        if let Some(ws) = self.mgr.state().workspaces.get_mut(self.workspace_id) {
+            ws.switching = false;
         }
     }
 }
@@ -551,6 +582,16 @@ async fn begin_batch(entry: &SqlSession) -> AppResult<(Arc<BatchCtl>, EndBatch<'
         tokio::time::sleep(POLL).await;
     }
     Ok((ctl, end))
+}
+
+/// Frees a commit's cancel-loop slot when its loop ends (also when the call is dropped), so
+/// a later cancel re-sends instead of answering `Ok` while the commit runs (#437).
+struct EndCancelLoop<'a>(&'a AtomicBool);
+
+impl Drop for EndCancelLoop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, SeqCst);
+    }
 }
 
 /// Decrements the session's live cancel-loop count and frees the batch's loop slot.
@@ -1803,6 +1844,8 @@ impl SessionManager {
                 table_info_gen: 0,
                 applying: None,
                 reconnecting: false,
+                switching: false,
+                database_epoch: 0,
                 counts: Counts::default(),
                 database: None,
                 traffic,
@@ -1883,9 +1926,10 @@ impl SessionManager {
     /// completion catalogs are dropped.
     ///
     /// Refused with `Invalid` ([`RECONNECT_DURING_COMMIT`]) while a grid commit runs, and
-    /// ([`RECONNECT_RUNNING`]) while another reconnect of the workspace runs, before anything
-    /// is closed. Until it returns, grid commits and new SQL sessions of the workspace are
-    /// refused ([`RECONNECT_RUNNING`]): one could otherwise go through the old tunnel and be
+    /// ([`RECONNECT_RUNNING`]) while another reconnect of the workspace runs, and
+    /// ([`SWITCH_RUNNING`]) while it switches database, before anything is closed. Until it
+    /// returns, grid commits and new SQL sessions of the workspace are refused
+    /// ([`RECONNECT_RUNNING`]): one could otherwise go through the old tunnel and be
     /// cut mid-transaction. On failure the workspace stays open with a lost browse connection
     /// (the next call retries), as after a lost connection.
     pub async fn reconnect_workspace(&self, workspace_id: &str) -> AppResult<WorkspaceInfo> {
@@ -1901,6 +1945,9 @@ impl SessionManager {
             }
             if ws.reconnecting {
                 return Err(AppError::new(ErrorKind::Invalid, RECONNECT_RUNNING));
+            }
+            if ws.switching {
+                return Err(AppError::new(ErrorKind::Invalid, SWITCH_RUNNING));
             }
             ws.reconnecting = true;
             ws.browse_lost = true;
@@ -2171,6 +2218,7 @@ impl SessionManager {
                     // Not expected under the slot lock; if the effective database ever
                     // changes here, the metadata of the previous one must go.
                     ws.database = database;
+                    ws.database_epoch += 1;
                     ws.table_info.clear();
                     ws.table_info_gen += 1;
                 }
@@ -2181,22 +2229,82 @@ impl SessionManager {
         settle_browse_swap(workspace_id, old, fresh).await
     }
 
+    /// The workspace's [`Workspace::database_epoch`]: what a read on the browse connection
+    /// keeps from its start ([`Self::on_browse_any_at`]).
+    fn database_epoch(&self, workspace_id: &str) -> AppResult<u64> {
+        let st = self.state();
+        let ws = st
+            .workspaces
+            .get(workspace_id)
+            .ok_or_else(|| workspace_not_found(workspace_id))?;
+        Ok(ws.database_epoch)
+    }
+
+    /// `Cancelled` ([`DATABASE_CHANGED_DURING_READ`]) once the workspace's browse
+    /// connection moved to another database since `epoch`. A closed workspace passes: its
+    /// reads end as they did before.
+    fn still_on_epoch(&self, workspace_id: &str, epoch: u64) -> AppResult<()> {
+        let moved = self
+            .state()
+            .workspaces
+            .get(workspace_id)
+            .is_some_and(|ws| ws.database_epoch != epoch);
+        if moved {
+            return Err(AppError::new(
+                ErrorKind::Cancelled,
+                DATABASE_CHANGED_DURING_READ,
+            ));
+        }
+        Ok(())
+    }
+
+    /// [`Self::browse_any`], unless the workspace moved to another database since `epoch`.
+    async fn browse_any_at(&self, workspace_id: &str, epoch: u64) -> AppResult<AnySession> {
+        let browse = self.browse_any(workspace_id).await?;
+        // The epoch only grows and was read before `browse_any`: unchanged now, it was
+        // unchanged when `browse` was the workspace's connection.
+        self.still_on_epoch(workspace_id, epoch)?;
+        Ok(browse)
+    }
+
     /// Runs a read on the browse connection. When it fails because the connection is
     /// gone, the connection is rebuilt ([`Self::browse_any`]) and the read retried once.
-    /// Reads only: a write whose outcome is unknown must never be replayed.
+    /// Reads only: a write whose outcome is unknown must never be replayed. The read is
+    /// answered only from the database it started on ([`Self::on_browse_any_at`]).
     pub async fn on_browse_any<T, F, Fut>(&self, workspace_id: &str, read: F) -> AppResult<T>
     where
         F: Fn(AnySession) -> Fut,
         Fut: Future<Output = AppResult<T>>,
     {
-        let browse = self.browse_any(workspace_id).await?;
-        match read(browse.clone()).await {
+        let epoch = self.database_epoch(workspace_id)?;
+        self.on_browse_any_at(workspace_id, epoch, read).await
+    }
+
+    /// [`Self::on_browse_any`] for a read that started at `epoch` (read with
+    /// [`Self::database_epoch`] before anything it uses, such as cached table metadata):
+    /// once the workspace switched database since, the read is not started, not retried
+    /// on the new connection, and its answer is dropped: `Cancelled`
+    /// ([`DATABASE_CHANGED_DURING_READ`]) (#542).
+    async fn on_browse_any_at<T, F, Fut>(
+        &self,
+        workspace_id: &str,
+        epoch: u64,
+        read: F,
+    ) -> AppResult<T>
+    where
+        F: Fn(AnySession) -> Fut,
+        Fut: Future<Output = AppResult<T>>,
+    {
+        let browse = self.browse_any_at(workspace_id, epoch).await?;
+        let out = match read(browse.clone()).await {
             Err(e) if e.kind == ErrorKind::ConnectionLost => {
                 self.mark_browse_lost(workspace_id, browse.base());
-                read(self.browse_any(workspace_id).await?).await
+                read(self.browse_any_at(workspace_id, epoch).await?).await
             }
             other => other,
-        }
+        };
+        self.still_on_epoch(workspace_id, epoch)?;
+        out
     }
 
     /// [`Self::on_browse_any`] for a read that needs SQL (`Invalid` without it).
@@ -2205,8 +2313,18 @@ impl SessionManager {
         F: Fn(Arc<dyn Session>) -> Fut,
         Fut: Future<Output = AppResult<T>>,
     {
+        let epoch = self.database_epoch(workspace_id)?;
+        self.on_browse_at(workspace_id, epoch, read).await
+    }
+
+    /// [`Self::on_browse_any_at`] for a read that needs SQL (`Invalid` without it).
+    async fn on_browse_at<T, F, Fut>(&self, workspace_id: &str, epoch: u64, read: F) -> AppResult<T>
+    where
+        F: Fn(Arc<dyn Session>) -> Fut,
+        Fut: Future<Output = AppResult<T>>,
+    {
         let read = &read;
-        self.on_browse_any(workspace_id, |b| {
+        self.on_browse_any_at(workspace_id, epoch, |b| {
             let sql = b.sql().cloned();
             async move { read(sql?).await }
         })
@@ -2278,8 +2396,14 @@ impl SessionManager {
         obj: &ObjectRef,
         changes: &[RowChange],
     ) -> AppResult<(Arc<dyn Session>, Arc<TableInfo>, Vec<Statement>)> {
+        // The metadata and the connection of one database (#542).
+        let epoch = self.database_epoch(workspace_id)?;
         let info = self.table_info(workspace_id, obj).await?;
-        let browse = self.browse(workspace_id).await?;
+        let browse = self
+            .browse_any_at(workspace_id, epoch)
+            .await?
+            .sql()?
+            .clone();
         let d = browse.dialect();
         let stmts = changes
             .iter()
@@ -2329,7 +2453,8 @@ impl SessionManager {
     /// (message: the change indices, `"0,1"`) before anything else: nothing is built or
     /// run. One commit per workspace at a time: a second one is refused with `Invalid`
     /// ([`COMMIT_ALREADY_RUNNING`]) and leaves the running one (and its cancel) alone; so is
-    /// one while the workspace reconnects ([`RECONNECT_RUNNING`]).
+    /// one while the workspace reconnects ([`RECONNECT_RUNNING`]) or switches database
+    /// ([`SWITCH_RUNNING`]).
     pub async fn changes_apply(
         &self,
         workspace_id: &str,
@@ -2454,7 +2579,10 @@ impl SessionManager {
     /// interrupted and everything is rolled back. Re-sends the cancel every
     /// [`CANCEL_RESEND_INTERVAL`] until the commit returns, for at most
     /// [`CANCEL_TIMEOUT`]; `Ok` once the commit ended, an error when it still runs at the
-    /// deadline (the last canceller error, else Connection [`CANCEL_TIMED_OUT`]).
+    /// deadline (the last canceller error, else Connection [`CANCEL_TIMED_OUT`]). Never
+    /// `Ok` while the commit runs (#437): a call made while another one re-sends waits for
+    /// that loop and has the same contract, and a call after a loop that timed out
+    /// re-sends.
     pub async fn changes_cancel(&self, workspace_id: &str) -> AppResult<()> {
         let ctl = self
             .state()
@@ -2468,9 +2596,17 @@ impl SessionManager {
         };
         ctl.cancel_requested.store(true, SeqCst);
         if ctl.cancelling.swap(true, SeqCst) {
+            // Another loop is already re-sending for this commit: wait for its outcome.
+            while ctl.cancelling.load(SeqCst) && !ctl.finished.load(SeqCst) {
+                tokio::time::sleep(POLL).await;
+            }
+            if !ctl.finished.load(SeqCst) {
+                return Err(AppError::new(ErrorKind::Connection, CANCEL_TIMED_OUT));
+            }
             return Ok(());
         }
         let ctl = &*ctl;
+        let _end = EndCancelLoop(&ctl.cancelling);
         resend_cancel(&ctl.finished, move || async move {
             match ctl.canceller() {
                 Some(canceller) => canceller.cancel().await,
@@ -2489,8 +2625,9 @@ impl SessionManager {
         key: &RowKey,
         column: &str,
     ) -> AppResult<CellValue> {
+        let epoch = self.database_epoch(workspace_id)?;
         let info = self.table_info(workspace_id, obj).await?;
-        self.on_browse(workspace_id, |browse| {
+        self.on_browse_at(workspace_id, epoch, |browse| {
             let info = info.clone();
             async move { read_cell_value(&*browse, &info, key, column).await }
         })
@@ -2511,8 +2648,10 @@ impl SessionManager {
         workspace_id: &str,
         req: &PageRequest,
     ) -> AppResult<TablePage> {
+        // The metadata of the database the page is read from (#542).
+        let epoch = self.database_epoch(workspace_id)?;
         let info = self.table_info(workspace_id, &req.object).await?;
-        self.on_browse(workspace_id, |browse| {
+        self.on_browse_at(workspace_id, epoch, |browse| {
             let info = info.clone();
             async move {
                 let d = browse.dialect();
@@ -2576,9 +2715,10 @@ impl SessionManager {
                 })
                 .await;
         }
+        let epoch = self.database_epoch(workspace_id)?;
         let info = self.table_info(workspace_id, obj).await?;
         let cap = filtered_count_cap(exact_threshold);
-        self.on_browse(workspace_id, |browse| {
+        self.on_browse_at(workspace_id, epoch, |browse| {
             let info = info.clone();
             async move {
                 let stmt = build_filtered_count(browse.dialect(), &info, filters, combine, cap)?;
@@ -3652,17 +3792,27 @@ impl SessionManager {
         Ok(fresh)
     }
 
-    /// `Invalid` ([`RECONNECT_DURING_COMMIT`]) while a commit (rows or structure) runs in
-    /// the workspace: its browse connection must not be replaced under it.
-    fn refuse_during_commit(&self, workspace_id: &str) -> AppResult<()> {
-        let st = self.state();
+    /// Marks the workspace as switching database (`switching`), in the one state-lock step
+    /// that also reads `applying` and `reconnecting`: `Invalid` ([`RECONNECT_DURING_COMMIT`])
+    /// while a commit (rows or structure) runs, its browse connection must not be replaced
+    /// under it; ([`RECONNECT_RUNNING`]) while the workspace reconnects; ([`SWITCH_RUNNING`])
+    /// while another switch runs. The caller wraps it in an [`EndSwitch`] at once.
+    fn begin_switch(&self, workspace_id: &str) -> AppResult<()> {
+        let mut st = self.state();
         let ws = st
             .workspaces
-            .get(workspace_id)
+            .get_mut(workspace_id)
             .ok_or_else(|| workspace_not_found(workspace_id))?;
         if ws.applying.is_some() {
             return Err(AppError::new(ErrorKind::Invalid, RECONNECT_DURING_COMMIT));
         }
+        if ws.reconnecting {
+            return Err(AppError::new(ErrorKind::Invalid, RECONNECT_RUNNING));
+        }
+        if ws.switching {
+            return Err(AppError::new(ErrorKind::Invalid, SWITCH_RUNNING));
+        }
+        ws.switching = true;
         Ok(())
     }
 
@@ -3692,10 +3842,17 @@ impl SessionManager {
     /// the workspace's database). The workspace's cached catalogs are dropped.
     ///
     /// MySQL / MariaDB / SQLite have no such switch (they change schema, as before):
-    /// Invalid. A database that does not exist is NotFound and nothing changes. Refused
-    /// with `Invalid` ([`RECONNECT_DURING_COMMIT`]) while a commit runs in the workspace,
-    /// before connecting and again when swapping: the commit's statements stay on the
-    /// database they were built for.
+    /// Invalid. A database that does not exist is NotFound and nothing changes.
+    ///
+    /// The rule for what runs on the browse connection meanwhile (#542): a switch and a
+    /// commit never overlap, and a read is answered only from the database it started on.
+    /// So the switch is refused with `Invalid` while a commit runs
+    /// ([`RECONNECT_DURING_COMMIT`]), while the workspace reconnects ([`RECONNECT_RUNNING`])
+    /// or switches already ([`SWITCH_RUNNING`]); from its start until it returns, commits
+    /// (rows or structure) and reconnects are refused ([`SWITCH_RUNNING`]). It does not wait
+    /// for reads: the old connection is closed (its statement cancelled, within
+    /// [`CLOSE_TIMEOUT`]), and a read that was in flight on it is dropped, never run again
+    /// on the new database ([`DATABASE_CHANGED_DURING_READ`]).
     pub async fn switch_database(
         &self,
         workspace_id: &str,
@@ -3711,9 +3868,13 @@ impl SessionManager {
         if database.trim().is_empty() {
             return Err(AppError::new(ErrorKind::Invalid, "database name is empty"));
         }
-        self.refuse_during_commit(workspace_id)?;
+        self.begin_switch(workspace_id)?;
+        let _end = EndSwitch {
+            mgr: self,
+            workspace_id,
+        };
         self.unbind_stale_keyring(&mut r).await?;
-        // The slot lock also serializes concurrent switches and browse reconnects.
+        // The slot lock also serializes the switch with browse rebuilds.
         let mut current = r.slot.lock().await;
         let tunnel = if ssh_of(&r.config).is_some() {
             Some(
@@ -3740,19 +3901,12 @@ impl SessionManager {
             Some(&r.traffic),
         )
         .await?;
-        // A commit that started while this one connected keeps its connection: checked
-        // under the state lock the commit takes its slot under, in the same step as the
-        // swap, so none can start in between.
+        // No commit can have started since `begin_switch` (`take_commit_slot` refuses it).
         let tunnel_used = tunnel.is_some();
-        let mut during_commit = false;
         let mut recorded = fresh.base().tls_state();
         let swapped = {
             let mut st = self.state();
-            st.workspaces.get_mut(workspace_id).and_then(|ws| {
-                if ws.applying.is_some() {
-                    during_commit = true;
-                    return None;
-                }
+            st.workspaces.get_mut(workspace_id).map(|ws| {
                 ws.browse_tunnel = tunnel;
                 ws.browse_lost = false;
                 // The query sessions opened before the switch stay (#641): the state shown
@@ -3760,21 +3914,19 @@ impl SessionManager {
                 ws.tls = ws.tls.weakest(recorded);
                 recorded = ws.tls;
                 ws.database = Some(database.to_string());
+                // Reads in flight on the old connection are dropped from now on.
+                ws.database_epoch += 1;
                 // Table metadata is keyed by (schema, name) only: another database's
                 // `public.users` must not reuse this one's columns and row key.
                 ws.table_info.clear();
                 ws.table_info_gen += 1;
-                Some((
+                (
                     std::mem::replace(&mut ws.browse, fresh.clone()),
                     ws.config.id.clone(),
-                ))
+                )
             })
         };
         drop(current);
-        if during_commit {
-            let _ = close_bounded(fresh).await;
-            return Err(AppError::new(ErrorKind::Invalid, RECONNECT_DURING_COMMIT));
-        }
         let Some((old, connection_id)) = swapped else {
             // The workspace was closed while we were connecting.
             let _ = close_bounded(fresh).await;
@@ -4602,7 +4754,8 @@ impl SessionManager {
     /// ([`RECONNECT_RUNNING`]) while the workspace reconnects: the commit would go through
     /// the tunnel the reconnect is closing and be cut mid-way. Both are read under the one
     /// state lock `reconnect_workspace` takes to read `applying` and set `reconnecting`, so
-    /// a commit and a reconnect never overlap.
+    /// a commit and a reconnect never overlap. Likewise ([`SWITCH_RUNNING`]) while the
+    /// workspace switches database: a commit and a switch never overlap (#542).
     fn take_commit_slot(&self, workspace_id: &str) -> AppResult<Arc<ApplyCtl>> {
         let ctl = Arc::new(ApplyCtl::default());
         let mut st = self.state();
@@ -4615,6 +4768,11 @@ impl SessionManager {
         }
         if ws.reconnecting {
             return Err(AppError::new(ErrorKind::Invalid, RECONNECT_RUNNING));
+        }
+        // The commit's statements would be built on one database and could run on the
+        // other, or reach the new one while the UI still shows the old one (#542).
+        if ws.switching {
+            return Err(AppError::new(ErrorKind::Invalid, SWITCH_RUNNING));
         }
         ws.applying = Some(ctl.clone());
         Ok(ctl)
@@ -5258,6 +5416,56 @@ mod tests {
             fx.mgr.changes_cancel("nope").await.unwrap_err().kind,
             ErrorKind::NotFound
         );
+    }
+
+    /// A commit that outlives every cancel (#437): each `changes_cancel` is the timed-out
+    /// error, never `Ok` while the commit runs: a second press after the first one timed
+    /// out re-sends and says it again, and a press made while another re-sends waits for
+    /// that loop and gets its outcome (one loop sends for both).
+    #[tokio::test]
+    async fn changes_cancel_is_an_error_while_the_commit_still_runs() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await.workspace_id;
+        let sends = Arc::new(AtomicUsize::new(0));
+        let ctl = Arc::new(ApplyCtl::default());
+        *ctl.canceller.lock().unwrap() =
+            Some(Arc::new(CountingCanceller(sends.clone(), Duration::ZERO)));
+        fx.mgr.state().workspaces.get_mut(&ws).unwrap().applying = Some(ctl.clone());
+        tokio::time::pause();
+        let timed_out = |r: AppResult<()>| {
+            let e = r.unwrap_err();
+            assert_eq!(
+                (e.kind, e.message),
+                (ErrorKind::Connection, CANCEL_TIMED_OUT.to_string())
+            );
+        };
+        for press in 1..=2 {
+            let before = sends.load(SeqCst);
+            let start = tokio::time::Instant::now();
+            timed_out(fx.mgr.changes_cancel(&ws).await);
+            assert!(start.elapsed() >= CANCEL_TIMEOUT, "press {press}");
+            let n = sends.load(SeqCst) - before;
+            assert!((40..=60).contains(&n), "press {press}: re-sent, got {n}");
+        }
+        // Two presses at once: one loop sends, both get its outcome.
+        let before = sends.load(SeqCst);
+        let (a, b) = tokio::join!(fx.mgr.changes_cancel(&ws), fx.mgr.changes_cancel(&ws));
+        timed_out(a);
+        timed_out(b);
+        let n = sends.load(SeqCst) - before;
+        assert!((40..=60).contains(&n), "one loop for both, got {n}");
+        // The commit ends while two presses wait: both are Ok.
+        let ends = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            ctl.finished.store(true, SeqCst);
+        };
+        let (a, b, ()) = tokio::join!(
+            fx.mgr.changes_cancel(&ws),
+            fx.mgr.changes_cancel(&ws),
+            ends
+        );
+        a.unwrap();
+        b.unwrap();
     }
 
     /// One commit per workspace: a second one is refused while the first runs, and the
@@ -7881,6 +8089,8 @@ mod tests {
                 table_info_gen: 0,
                 applying: None,
                 reconnecting: false,
+                switching: false,
+                database_epoch: 0,
                 counts: Counts::default(),
                 database: None,
                 traffic: Default::default(),
@@ -8041,6 +8251,135 @@ mod tests {
         }
     }
 
+    /// #542: a switch never overlaps a commit, a reconnect or another switch; refused
+    /// before anything connects, it leaves no flag behind.
+    #[tokio::test]
+    async fn a_switch_is_refused_while_a_commit_a_reconnect_or_a_switch_runs() {
+        let fx = fixture();
+        insert_catalog_workspace(&fx, "w1");
+        type Flip = fn(&mut Workspace, bool);
+        let set = |flip: Flip, on: bool| flip(fx.mgr.state().workspaces.get_mut("w1").unwrap(), on);
+        let cases: [(Flip, &str); 3] = [
+            (
+                |ws, on| ws.applying = on.then(Arc::default),
+                RECONNECT_DURING_COMMIT,
+            ),
+            (|ws, on| ws.reconnecting = on, RECONNECT_RUNNING),
+            (|ws, on| ws.switching = on, SWITCH_RUNNING),
+        ];
+        for (flip, message) in cases {
+            set(flip, true);
+            let e = fx.mgr.switch_database("w1", "other").await.unwrap_err();
+            assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, message));
+            set(flip, false);
+            let st = fx.mgr.state();
+            assert!(!st.workspaces["w1"].switching, "{message}");
+            assert_eq!(st.workspaces["w1"].database_epoch, 0, "{message}");
+        }
+    }
+
+    /// #542: while the workspace switches database, a commit (rows, structure, table
+    /// actions: one slot) and a reconnect are refused.
+    #[tokio::test]
+    async fn commits_and_reconnects_are_refused_while_the_database_switches() {
+        let fx = fixture();
+        insert_catalog_workspace(&fx, "w1");
+        fx.mgr.state().workspaces.get_mut("w1").unwrap().switching = true;
+        let e = fx.mgr.take_commit_slot("w1").err().unwrap();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Invalid, SWITCH_RUNNING)
+        );
+        let e = fx.mgr.reconnect_workspace("w1").await.unwrap_err();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Invalid, SWITCH_RUNNING)
+        );
+        let st = fx.mgr.state();
+        let ws = &st.workspaces["w1"];
+        assert!(ws.applying.is_none() && !ws.reconnecting && ws.switching);
+    }
+
+    /// Simulates what `switch_database` does to the workspace in its swap step.
+    fn swap_to_other_database(fx: &Fx, id: &str) {
+        let mut st = fx.mgr.state();
+        let ws = st.workspaces.get_mut(id).unwrap();
+        ws.browse = AnySession::Sql(Arc::new(CatalogSession(Arc::default())));
+        ws.database = Some("other".into());
+        ws.database_epoch += 1;
+    }
+
+    /// #542: a read on the browse connection that was in flight when the database changed
+    /// is dropped, whatever it answered; when the old connection was closed under it, it is
+    /// not run again on the new one.
+    #[tokio::test]
+    async fn a_browse_read_is_answered_only_from_the_database_it_started_on() {
+        let fx = fixture();
+        insert_catalog_workspace(&fx, "w1");
+        for lost in [false, true] {
+            let calls = AtomicUsize::new(0);
+            let out = fx
+                .mgr
+                .on_browse_any("w1", |_| {
+                    let n = calls.fetch_add(1, SeqCst);
+                    if n == 0 {
+                        swap_to_other_database(&fx, "w1");
+                    }
+                    async move {
+                        if lost && n == 0 {
+                            Err(AppError::new(ErrorKind::ConnectionLost, "closed"))
+                        } else {
+                            Ok(n)
+                        }
+                    }
+                })
+                .await;
+            let e = out.expect_err("answered from the other database");
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Cancelled, DATABASE_CHANGED_DURING_READ),
+                "lost: {lost}"
+            );
+            assert_eq!(calls.load(SeqCst), 1, "lost: {lost}");
+        }
+        // A read that starts after the switch reads the new database.
+        assert_eq!(
+            fx.mgr
+                .on_browse_any("w1", |_| async { Ok(7) })
+                .await
+                .unwrap(),
+            7
+        );
+    }
+
+    /// The retry of a lost read still happens when the connection was rebuilt on the same
+    /// database (another caller rebuilt it meanwhile).
+    #[tokio::test]
+    async fn a_lost_read_is_retried_when_the_database_did_not_change() {
+        let fx = fixture();
+        insert_catalog_workspace(&fx, "w1");
+        let calls = AtomicUsize::new(0);
+        let out = fx
+            .mgr
+            .on_browse_any("w1", |_| {
+                let n = calls.fetch_add(1, SeqCst);
+                if n == 0 {
+                    let mut st = fx.mgr.state();
+                    st.workspaces.get_mut("w1").unwrap().browse =
+                        AnySession::Sql(Arc::new(CatalogSession(Arc::default())));
+                }
+                async move {
+                    if n == 0 {
+                        Err(AppError::new(ErrorKind::ConnectionLost, "closed"))
+                    } else {
+                        Ok(n)
+                    }
+                }
+            })
+            .await;
+        assert_eq!(out.unwrap(), 1);
+    }
+
     #[tokio::test]
     async fn sqlite_workspace_reports_its_database_and_refuses_to_switch() {
         let fx = fixture();
@@ -8134,6 +8473,8 @@ mod tests {
                 table_info_gen: 0,
                 applying: None,
                 reconnecting: false,
+                switching: false,
+                database_epoch: 0,
                 counts: Counts::default(),
                 database: None,
                 traffic: Default::default(),
@@ -8335,6 +8676,8 @@ mod tests {
                 table_info_gen: 0,
                 applying: None,
                 reconnecting: false,
+                switching: false,
+                database_epoch: 0,
                 counts: Counts::default(),
                 database: None,
                 traffic: Default::default(),
@@ -8508,6 +8851,8 @@ mod tests {
                 table_info_gen: 0,
                 applying: None,
                 reconnecting: false,
+                switching: false,
+                database_epoch: 0,
                 counts: Counts::default(),
                 database: None,
                 traffic: Default::default(),
@@ -10592,6 +10937,8 @@ mod tests {
             table_info_gen: 0,
             applying: None,
             reconnecting: false,
+            switching: false,
+            database_epoch: 0,
             counts: Counts::default(),
             database: None,
             traffic,
