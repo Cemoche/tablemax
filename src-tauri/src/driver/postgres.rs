@@ -66,7 +66,7 @@
 //! for the backend, not for a statement, and must only meet that query.
 
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
@@ -113,6 +113,10 @@ struct PgSession {
     tls: Option<MakeRustlsConnect>,
     /// Where cancel requests go.
     cancel_to: CancelTo,
+    /// Cancel requests sent for this session by any of its cancellers (`close` included),
+    /// each counted before it is sent: a statement refused as cancelled while this did not
+    /// move was not cancelled by this side (#686).
+    cancels: Arc<AtomicU64>,
     lost: Arc<AtomicBool>,
     conn_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     version: String,
@@ -129,6 +133,8 @@ struct PgCanceller {
     token: CancelToken,
     tls: Option<MakeRustlsConnect>,
     to: CancelTo,
+    /// The session's [`PgSession::cancels`].
+    sent: Arc<AtomicU64>,
 }
 
 /// Where a session's cancel requests go (see the module docs).
@@ -223,6 +229,8 @@ struct RoutedCancel {
 #[async_trait]
 impl Canceller for PgCanceller {
     async fn cancel(&self) -> AppResult<()> {
+        // Before the request leaves: a statement it refuses fails after this is seen.
+        self.sent.fetch_add(1, Ordering::SeqCst);
         let request = async {
             match &self.to {
                 // Through an SSH tunnel this is a channel of its own: no local port.
@@ -276,24 +284,103 @@ fn cancel_failed(e: tokio_postgres::Error) -> AppError {
     AppError::new(ErrorKind::Connection, with_causes(&e))
 }
 
-/// Maps a server error; `None` when the error did not come from the server.
-fn map_db_error(e: &tokio_postgres::Error) -> Option<AppError> {
-    let db = e.as_db_error()?;
-    let code = db.code();
-    let kind = if *code == SqlState::INVALID_PASSWORD
-        || *code == SqlState::INVALID_AUTHORIZATION_SPECIFICATION
-    {
+/// Where a server error was met: a connection exception (class 08) is a failed attempt
+/// while connecting, and a link gone on an open session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Connect,
+    Live,
+}
+
+/// The kind of a server error, from its SQLSTATE alone: the message follows the server's
+/// `lc_messages` and may be in any language (#441). The kinds are the ones the MySQL /
+/// MariaDB driver gives the same situations:
+/// - 28P01 invalid password, 28000 invalid authorization: `Auth` (the login prompt);
+/// - 57014 query canceled (a cancel request or `statement_timeout`): `Cancelled`;
+/// - 3D000 unknown database: `NotFound`;
+/// - 57P01 admin shutdown, 57P02 crash shutdown, 57P05 idle session timeout, 25P03 idle in
+///   transaction timeout, class 08 connection exception: while connecting, class 08 is
+///   `Connection` and the others `ConnectionLost`; on an open session they are
+///   `ConnectionLost` only when the error ends the session, that is its severity is FATAL
+///   or PANIC (like MySQL's 1053 / 4031). The server also sends these codes as a plain
+///   ERROR on a healthy session (`postgres_fdw` / `dblink` failing to reach a remote
+///   server, a bind error 08P01): that stays `Query`, with the server's text. `severity`
+///   is the non-localised `V` field (`DbError::parsed_severity`, PostgreSQL 9.6+); the `S`
+///   field is translated by the server, so it is not read. With no `V` field (older
+///   servers) the severity is unknown: 57P01 / 57P02, which were `ConnectionLost` before
+///   #441, keep that, and the other codes are `Query`;
+/// - 53300 too many connections, 57P03 cannot connect now (only met while connecting):
+///   `Connection`;
+/// - everything else, `Query`: 42501 insufficient privilege (as MySQL's 1142: `Auth` would
+///   read as a refused login), class 23 integrity violations, 42P01 / 42703 / 3F000 /
+///   42704 undefined objects in a user's statement (as MySQL's 1146 / 1054; the catalog
+///   reads make them `NotFound`, [`map_catalog_err`]), 42601 syntax error, 40001 / 40P01
+///   serialization failure and deadlock, 55P03 lock not available, 25006 read-only
+///   transaction. The backend reads those from `AppError::sqlstate`.
+fn kind_of(code: &SqlState, severity: Option<Severity>, phase: Phase) -> ErrorKind {
+    let ends_session = matches!(severity, Some(Severity::Fatal | Severity::Panic));
+    let one_of = |codes: &[SqlState]| codes.contains(code);
+    if one_of(&[
+        SqlState::INVALID_PASSWORD,
+        SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
+    ]) {
         ErrorKind::Auth
     } else if *code == SqlState::QUERY_CANCELED {
         ErrorKind::Cancelled
     } else if *code == SqlState::INVALID_CATALOG_NAME {
         ErrorKind::NotFound
-    } else if *code == SqlState::ADMIN_SHUTDOWN || *code == SqlState::CRASH_SHUTDOWN {
-        ErrorKind::ConnectionLost
+    } else if one_of(&[SqlState::ADMIN_SHUTDOWN, SqlState::CRASH_SHUTDOWN]) {
+        // `ConnectionLost` before #441 whatever the severity: kept when it is unknown.
+        if ends_session || severity.is_none() || phase == Phase::Connect {
+            ErrorKind::ConnectionLost
+        } else {
+            ErrorKind::Query
+        }
+    } else if one_of(&[
+        SqlState::IDLE_SESSION_TIMEOUT,
+        SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
+    ]) {
+        if ends_session || phase == Phase::Connect {
+            ErrorKind::ConnectionLost
+        } else {
+            ErrorKind::Query
+        }
+    } else if code.code().starts_with("08") {
+        match phase {
+            Phase::Connect => ErrorKind::Connection,
+            Phase::Live if ends_session => ErrorKind::ConnectionLost,
+            Phase::Live => ErrorKind::Query,
+        }
+    } else if one_of(&[SqlState::TOO_MANY_CONNECTIONS, SqlState::CANNOT_CONNECT_NOW]) {
+        ErrorKind::Connection
     } else {
         ErrorKind::Query
-    };
-    Some(AppError::new(kind, db.message()).with_sqlstate(code.code()))
+    }
+}
+
+/// Maps a server error; `None` when the error did not come from the server. The text is
+/// the server's message as it sent it; the SQLSTATE stays in the backend.
+fn map_db_error(e: &tokio_postgres::Error, phase: Phase) -> Option<AppError> {
+    let db = e.as_db_error()?;
+    let code = db.code();
+    Some(AppError::new(kind_of(code, db.parsed_severity(), phase), db.message()).with_sqlstate(code.code()))
+}
+
+/// The server routine that refuses several statements in one `Parse` message.
+const PARSE_ROUTINE: &str = "exec_parse_message";
+
+/// `prepare` refused several statements (nothing ran). The server gives that refusal the
+/// SQLSTATE of any syntax error (42601) and no position: what tells it apart is the routine
+/// that raised it, a source name the server never translates (its message is translated).
+/// A server that does not send the routine gets the plain syntax error.
+fn is_multiple_commands(code: &SqlState, routine: Option<&str>) -> bool {
+    *code == SqlState::SYNTAX_ERROR && routine == Some(PARSE_ROUTINE)
+}
+
+/// [`is_multiple_commands`] of a driver error.
+fn multiple_commands(e: &tokio_postgres::Error) -> bool {
+    e.as_db_error()
+        .is_some_and(|db| is_multiple_commands(db.code(), db.routine()))
 }
 
 /// `e` followed by its sources: tokio-postgres' own message omits the cause (e.g. which
@@ -322,7 +409,7 @@ fn refused_tls(e: &tokio_postgres::Error) -> bool {
 }
 
 fn map_connect_err(e: tokio_postgres::Error) -> AppError {
-    map_db_error(&e)
+    map_db_error(&e, Phase::Connect)
         .or_else(|| certificate_error(&e))
         .or_else(|| refused_tls(&e).then(tls_unavailable))
         .unwrap_or_else(|| AppError::new(ErrorKind::Connection, with_causes(&e)))
@@ -330,16 +417,43 @@ fn map_connect_err(e: tokio_postgres::Error) -> AppError {
 
 /// Error during a call on a live session: a non-server error means the link is gone.
 fn map_err(e: tokio_postgres::Error) -> AppError {
-    map_db_error(&e).unwrap_or_else(|| AppError::new(ErrorKind::ConnectionLost, e.to_string()))
+    map_db_error(&e, Phase::Live)
+        .unwrap_or_else(|| AppError::new(ErrorKind::ConnectionLost, e.to_string()))
 }
 
-/// [`map_err`], with a missing relation (42P01) or schema (3F000) as `NotFound`, like a
-/// missing object in the catalog lookups.
+/// The SQLSTATEs of an object that does not exist (anymore) when a catalog read names it:
+/// 42P01 undefined table, 3F000 invalid schema name, 42704 undefined object.
+const MISSING_OBJECT: [SqlState; 3] = [
+    SqlState::UNDEFINED_TABLE,
+    SqlState::INVALID_SCHEMA_NAME,
+    SqlState::UNDEFINED_OBJECT,
+];
+
+fn names_a_missing_object(code: Option<&SqlState>) -> bool {
+    code.is_some_and(|c| MISSING_OBJECT.contains(c))
+}
+
+/// [`map_err`] for a catalog read (structure, DDL, sidebar lists): an object dropped
+/// meanwhile is `NotFound`, the kind of every other missing object there, with the
+/// server's message. A user's statement keeps `Query` for the same codes ([`kind_of`]).
+fn map_catalog_err(e: tokio_postgres::Error) -> AppError {
+    let code = e.code().cloned();
+    catalog_kind(map_err(e), code.as_ref())
+}
+
+/// The `NotFound` rule of [`map_catalog_err`], on an already mapped error.
+fn catalog_kind(err: AppError, code: Option<&SqlState>) -> AppError {
+    if names_a_missing_object(code) {
+        AppError { kind: ErrorKind::NotFound, ..err }
+    } else {
+        err
+    }
+}
+
+/// [`map_catalog_err`] for a read about `obj`: a missing object is named like the
+/// catalog lookups name it.
 fn map_missing(e: tokio_postgres::Error, obj: &ObjectRef) -> AppError {
-    let missing = e
-        .code()
-        .is_some_and(|c| *c == SqlState::UNDEFINED_TABLE || *c == SqlState::INVALID_SCHEMA_NAME);
-    if missing {
+    if names_a_missing_object(e.code()) {
         object_not_found(obj.schema.as_deref().unwrap_or("public"), &obj.name)
     } else {
         map_err(e)
@@ -578,6 +692,7 @@ async fn open_postgres(p: &ConnectParams, structure_editing: bool) -> AppResult<
         cancel,
         tls,
         cancel_to,
+        cancels: Arc::new(AtomicU64::new(0)),
         lost,
         conn_task: Mutex::new(Some(handle)),
         version,
@@ -621,13 +736,11 @@ impl PgSession {
                     .collect(),
             ),
             Err(e) => {
-                if let Some(db) = e.as_db_error()
-                    && *db.code() == SqlState::SYNTAX_ERROR
-                {
+                if e.code() == Some(&SqlState::SYNTAX_ERROR) {
                     // 42601 never falls back: simple_query could only succeed here for
-                    // multi-command input. Keyed on SQLSTATE, so localized servers work;
-                    // nothing has been executed.
-                    return Err(if db.message().contains("multiple commands") {
+                    // multi-command input. Keyed on SQLSTATE and routine, so localized
+                    // servers work; nothing has been executed.
+                    return Err(if multiple_commands(&e) {
                         AppError::new(ErrorKind::Invalid, "execute accepts exactly one statement")
                     } else {
                         self.map_live_err(e)
@@ -728,7 +841,7 @@ impl PgSession {
     /// A call on a live session failed: a non-server error is a lost link only when the
     /// client is closed (a parameter the server would not accept fails client-side).
     fn map_live_err(&self, e: tokio_postgres::Error) -> AppError {
-        match map_db_error(&e) {
+        match map_db_error(&e, Phase::Live) {
             Some(err) => err,
             None if self.client().is_err() => {
                 AppError::new(ErrorKind::ConnectionLost, e.to_string())
@@ -1089,7 +1202,7 @@ impl PgSession {
                 &[&obj.schema, &obj.name],
             )
             .await
-            .map_err(map_err)?
+            .map_err(map_catalog_err)?
             .ok_or_else(|| match &obj.schema {
                 Some(schema) => object_not_found(schema, &obj.name),
                 None => AppError::new(
@@ -1138,7 +1251,7 @@ impl PgSession {
                 &[&oid],
             )
             .await
-            .map_err(map_err)?;
+            .map_err(map_catalog_err)?;
         Ok(rows
             .iter()
             .map(|r| {
@@ -1197,7 +1310,7 @@ impl PgSession {
                 &[&oid],
             )
             .await
-            .map_err(map_err)?;
+            .map_err(map_catalog_err)?;
         let mut out: Vec<PgIndex> = rows
             .iter()
             .map(|r| PgIndex {
@@ -1245,7 +1358,7 @@ impl PgSession {
                 &[&oid],
             )
             .await
-            .map_err(map_err)?;
+            .map_err(map_catalog_err)?;
         Ok(rows
             .iter()
             .map(|r| ForeignKeyInfo {
@@ -1267,7 +1380,7 @@ impl PgSession {
                 .client()?
                 .query_one("SELECT pg_get_viewdef($1::oid, true)", &[&oid])
                 .await
-                .map_err(map_err)?;
+                .map_err(map_catalog_err)?;
             let def: String = row.get(0);
             if rel.relkind == "v" {
                 return Ok(format!("CREATE VIEW {} AS\n{def}", rel.qualified));
@@ -1317,7 +1430,7 @@ impl PgSession {
                 &[&oid],
             )
             .await
-            .map_err(map_err)?;
+            .map_err(map_catalog_err)?;
         for r in &constraints {
             lines.push(format!(
                 "    CONSTRAINT {} {}",
@@ -1331,7 +1444,7 @@ impl PgSession {
                 .client()?
                 .query_one("SELECT pg_get_partkeydef($1::oid)", &[&oid])
                 .await
-                .map_err(map_err)?;
+                .map_err(map_catalog_err)?;
             if let Some(key) = row.get::<_, Option<String>>(0) {
                 ddl.push_str(&format!(" PARTITION BY {key}"));
             }
@@ -1349,7 +1462,7 @@ impl PgSession {
                 &[&oid],
             )
             .await
-            .map_err(map_err)?;
+            .map_err(map_catalog_err)?;
         let mut comments = Vec::new();
         if let Some(lit) = table_comment.get::<_, Option<String>>(0) {
             comments.push(format!("COMMENT ON TABLE {} IS {lit};", rel.qualified));
@@ -1770,14 +1883,14 @@ impl PgSession {
         let constraint_indexes = client
             .query(DDL_CONSTRAINT_INDEXES_SQL, &[&rel.oid])
             .await
-            .map_err(map_err)?
+            .map_err(map_catalog_err)?
             .iter()
             .map(|r| r.get(0))
             .collect();
         let checks = client
             .query(DDL_CHECKS_SQL, &[&rel.oid])
             .await
-            .map_err(map_err)?
+            .map_err(map_catalog_err)?
             .iter()
             .map(|r| PgCheck {
                 name: r.get(0),
@@ -1787,7 +1900,7 @@ impl PgSession {
         let owned_sequences = client
             .query(DDL_OWNED_SEQUENCES_SQL, &[&rel.oid])
             .await
-            .map_err(map_err)?
+            .map_err(map_catalog_err)?
             .iter()
             .map(|r| PgOwnedSequence {
                 column: r.get(0),
@@ -1815,7 +1928,7 @@ impl PgSession {
                 let row = client
                     .query_opt(DDL_OWN_TEMP_SQL, &[&schema])
                     .await
-                    .map_err(map_err)?;
+                    .map_err(map_catalog_err)?;
                 row.and_then(|r| r.get::<_, Option<String>>(0)).as_deref() == Some("true")
             }
         };
@@ -2335,7 +2448,7 @@ impl SessionBase for PgSession {
                 &[&schema],
             )
             .await
-            .map_err(map_err)?;
+            .map_err(map_catalog_err)?;
         let mut out: Vec<DbObject> = rows
             .iter()
             .map(|r| {
@@ -2391,6 +2504,7 @@ impl SessionBase for PgSession {
             token: self.cancel.clone(),
             tls: self.tls.clone(),
             to: self.cancel_to.clone(),
+            sent: self.cancels.clone(),
         })
     }
 
@@ -2431,7 +2545,7 @@ impl SessionBase for PgSession {
                 &[&schema],
             )
             .await
-            .map_err(map_err)?;
+            .map_err(map_catalog_err)?;
         Ok(group_rows(
             Some(schema),
             rows.iter().map(|r| {
@@ -2603,7 +2717,7 @@ impl Session for PgSession {
                 &[&schema],
             )
             .await
-            .map_err(map_err)?;
+            .map_err(map_catalog_err)?;
         Ok(rows
             .iter()
             .map(|r| DbRoutine {
@@ -2666,12 +2780,12 @@ mod stream {
     use std::pin::Pin;
 
     use futures_util::{Stream, StreamExt};
-    use tokio_postgres::error::SqlState;
     use tokio_postgres::types::Type;
     use tokio_postgres::{Client, SimpleQueryMessage};
 
     use super::{
-        PgSession, bound, cell_from_text, column_metas, decode_bytea_escape, map_err, text_wrapper,
+        PgSession, bound, cell_from_text, column_metas, decode_bytea_escape, map_err,
+        multiple_commands, text_wrapper,
     };
     use crate::driver::query::Statement;
     use crate::driver::{
@@ -2710,13 +2824,6 @@ mod stream {
             });
         }
         Ok(row)
-    }
-
-    /// `prepare` refused several statements (42601, nothing ran).
-    fn multiple_commands(e: &tokio_postgres::Error) -> bool {
-        e.as_db_error().is_some_and(|db| {
-            *db.code() == SqlState::SYNTAX_ERROR && db.message().contains("multiple commands")
-        })
     }
 
     impl PgSession {
@@ -3197,6 +3304,16 @@ enum GraphFailure {
     Other,
 }
 
+/// The only reading of a server message's text left in this driver (#441). A cancel
+/// request and `statement_timeout` raise the same SQLSTATE (57014) from the same server
+/// routine; only the wording differs ("canceling statement due to statement timeout" /
+/// "… due to user request"), and it follows `lc_messages`. So it is a hint, never the
+/// only test: [`graph_failure`] also takes a 57014 met once the limit has passed as the
+/// timeout, which holds in any language.
+fn says_statement_timeout(message: &str) -> bool {
+    message.contains("statement timeout")
+}
+
 fn graph_failure(
     code: Option<&SqlState>,
     message: &str,
@@ -3206,7 +3323,7 @@ fn graph_failure(
     match code {
         Some(c)
             if *c == SqlState::QUERY_CANCELED
-                && (message.contains("statement timeout") || elapsed >= limit) =>
+                && (says_statement_timeout(message) || elapsed >= limit) =>
         {
             GraphFailure::TimedOut
         }
@@ -3266,7 +3383,38 @@ impl PgSession {
     }
 
     /// `schema`: `None` reads the session's current schema (see [`GRAPH_TX_PROBE`]).
+    ///
+    /// A read refused as cancelled (57014 "due to user request") while this side sent no
+    /// cancel request runs once more (#686). PostgreSQL itself reports a statement timeout
+    /// so when it fires while the statement is parsed: the timeout is armed for the
+    /// message, fires, and is armed again for the statement, which clears its "timed
+    /// out" mark, so the pending interrupt reads as a user's cancel. The probe and the
+    /// message that opens the transaction run under the session's own limit, unknown
+    /// here, so nothing tells that refusal from a cancel; a cancel request of an earlier
+    /// call that lands late (#676) looks the same. A cancel sent for this session since
+    /// the read started (the manager's, `close`) is never run again, and neither is a
+    /// read whose session was lost.
     async fn read_schema_graph(
+        &self,
+        schema: Option<&str>,
+        read: &mut GraphRead,
+    ) -> AppResult<SchemaGraph> {
+        let cancels = self.cancels.load(Ordering::SeqCst);
+        match self.read_schema_graph_once(schema, read).await {
+            Err(e)
+                if e.kind == ErrorKind::Cancelled
+                    && self.cancels.load(Ordering::SeqCst) == cancels
+                    && self.client().is_ok() =>
+            {
+                read.restart();
+                self.read_schema_graph_once(schema, read).await
+            }
+            done => done,
+        }
+    }
+
+    /// One attempt of [`Self::read_schema_graph`].
+    async fn read_schema_graph_once(
         &self,
         schema: Option<&str>,
         read: &mut GraphRead,
@@ -3625,6 +3773,168 @@ mod tests {
     use super::*;
     use crate::driver::DriverKind;
     use crate::driver::tls::SslConfig;
+
+    /// Every SQLSTATE the driver maps, in both phases (#441): read from the code alone.
+    #[test]
+    fn server_errors_are_classified_by_sqlstate() {
+        use ErrorKind::*;
+        let cases: &[(&str, ErrorKind, ErrorKind)] = &[
+            // (SQLSTATE, while connecting, on an open session) for a plain ERROR
+            ("28P01", Auth, Auth),
+            ("28000", Auth, Auth),
+            ("57014", Cancelled, Cancelled),
+            ("3D000", NotFound, NotFound),
+            ("57P01", ConnectionLost, Query),
+            ("57P02", ConnectionLost, Query),
+            ("57P05", ConnectionLost, Query),
+            ("25P03", ConnectionLost, Query),
+            ("08000", Connection, Query),
+            ("08003", Connection, Query),
+            ("08006", Connection, Query),
+            ("08001", Connection, Query),
+            ("08004", Connection, Query),
+            ("08P01", Connection, Query),
+            ("53300", Connection, Connection),
+            ("57P03", Connection, Connection),
+            // Query, as on MySQL / MariaDB; the backend reads the SQLSTATE where it matters.
+            ("42501", Query, Query),
+            ("23505", Query, Query),
+            ("23503", Query, Query),
+            ("23502", Query, Query),
+            ("23514", Query, Query),
+            ("42P01", Query, Query),
+            ("42703", Query, Query),
+            ("3F000", Query, Query),
+            ("42704", Query, Query),
+            ("42601", Query, Query),
+            ("40001", Query, Query),
+            ("40P01", Query, Query),
+            ("55P03", Query, Query),
+            ("25006", Query, Query),
+            ("25P02", Query, Query),
+            ("XX000", Query, Query),
+        ];
+        for (state, connect, live) in cases {
+            let code = SqlState::from_code(state);
+            assert_eq!(
+                kind_of(&code, Some(Severity::Error), Phase::Connect),
+                *connect,
+                "{state} connecting"
+            );
+            assert_eq!(
+                kind_of(&code, Some(Severity::Error), Phase::Live),
+                *live,
+                "{state} live, ERROR"
+            );
+        }
+    }
+
+    /// The codes that can end a session end it only when the server says FATAL / PANIC
+    /// (the non-localised severity): the same codes come as a plain ERROR from a foreign
+    /// server (`postgres_fdw`, `dblink`) while the session is healthy.
+    #[test]
+    fn session_ending_codes_need_a_fatal_severity() {
+        use ErrorKind::*;
+        let codes = [
+            "57P01", "57P02", "57P05", "25P03", "08000", "08003", "08006", "08001", "08004",
+            "08P01",
+        ];
+        for state in codes {
+            let code = SqlState::from_code(state);
+            for fatal in [Severity::Fatal, Severity::Panic] {
+                assert_eq!(
+                    kind_of(&code, Some(fatal), Phase::Live),
+                    ConnectionLost,
+                    "{state} {fatal:?}"
+                );
+            }
+            for plain in [Severity::Error, Severity::Warning] {
+                assert_eq!(kind_of(&code, Some(plain), Phase::Live), Query, "{state} {plain:?}");
+            }
+            // Connecting: unchanged by the severity.
+            let connecting = kind_of(&code, None, Phase::Connect);
+            for sev in [Some(Severity::Fatal), Some(Severity::Error)] {
+                assert_eq!(kind_of(&code, sev, Phase::Connect), connecting, "{state} connecting");
+            }
+        }
+    }
+
+    /// No non-localised severity (a server older than 9.6): the codes that ended the
+    /// session before #441 still do, the ones added by #441 are plain `Query`.
+    #[test]
+    fn unknown_severity_keeps_the_previous_mapping() {
+        use ErrorKind::*;
+        for (state, live) in [
+            ("57P01", ConnectionLost),
+            ("57P02", ConnectionLost),
+            ("57P05", Query),
+            ("25P03", Query),
+            ("08006", Query),
+            ("08P01", Query),
+        ] {
+            let code = SqlState::from_code(state);
+            assert_eq!(kind_of(&code, None, Phase::Live), live, "{state} without severity");
+        }
+    }
+
+    /// A catalog read names a vanished object `NotFound`, keeps the server's text, and
+    /// leaves other errors as they were mapped.
+    #[test]
+    fn catalog_reads_make_missing_objects_not_found() {
+        for state in ["42P01", "3F000", "42704"] {
+            let code = SqlState::from_code(state);
+            let err = catalog_kind(AppError::new(ErrorKind::Query, "gone"), Some(&code));
+            assert_eq!(err.kind, ErrorKind::NotFound, "{state}");
+            assert_eq!(err.message, "gone");
+        }
+        for state in ["42703", "42501", "57014"] {
+            let code = SqlState::from_code(state);
+            let err = catalog_kind(AppError::new(ErrorKind::Query, "x"), Some(&code));
+            assert_eq!(err.kind, ErrorKind::Query, "{state}");
+        }
+        assert_eq!(
+            catalog_kind(AppError::new(ErrorKind::ConnectionLost, "x"), None).kind,
+            ErrorKind::ConnectionLost
+        );
+    }
+
+    #[test]
+    fn login_refusals_are_auth_in_any_phase() {
+        use ErrorKind::*;
+        // A login refusal stays `Auth` (it drives the password prompt) in both phases, and
+        // a privilege refusal never becomes one.
+        for phase in [Phase::Connect, Phase::Live] {
+            assert_eq!(kind_of(&SqlState::INVALID_PASSWORD, None, phase), Auth);
+            assert_ne!(kind_of(&SqlState::INSUFFICIENT_PRIVILEGE, None, phase), Auth);
+        }
+    }
+
+    /// The several-statements refusal is told apart from other syntax errors by the
+    /// server routine, whatever language the message is in.
+    #[test]
+    fn multiple_commands_is_read_from_code_and_routine() {
+        let syntax = SqlState::SYNTAX_ERROR;
+        assert!(is_multiple_commands(&syntax, Some("exec_parse_message")));
+        // A parser error: same SQLSTATE, another routine.
+        assert!(!is_multiple_commands(&syntax, Some("scanner_yyerror")));
+        assert!(!is_multiple_commands(&syntax, Some("base_yyerror")));
+        // No routine sent (a server that omits it): the plain syntax error.
+        assert!(!is_multiple_commands(&syntax, None));
+        // The routine with another code is not this refusal.
+        let other = SqlState::INDETERMINATE_DATATYPE;
+        assert!(!is_multiple_commands(&other, Some("exec_parse_message")));
+    }
+
+    #[test]
+    fn catalog_reads_name_missing_objects() {
+        for state in ["42P01", "3F000", "42704"] {
+            assert!(names_a_missing_object(Some(&SqlState::from_code(state))), "{state}");
+        }
+        for state in ["42703", "42501", "42601", "57014"] {
+            assert!(!names_a_missing_object(Some(&SqlState::from_code(state))), "{state}");
+        }
+        assert!(!names_a_missing_object(None));
+    }
 
     /// PostgreSQL 18 virtual generated columns (`attgenerated = 'v'`) read VIRTUAL in the
     /// DDL; the test matrix has no PostgreSQL 18 (`tests/table_info.rs` skips there).

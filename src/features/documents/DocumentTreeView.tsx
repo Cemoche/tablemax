@@ -5,39 +5,12 @@ import { tipIfCut } from "../../lib/tooltip";
 import { useSettings } from "../../stores/settings";
 import { type TreeApi, treeRowHeight, useVirtualTree } from "../sidebar/virtualTree";
 import { formatSize } from "../transfer/format";
-import { CHILD_PAGE, type Child, childrenOf, rootSpan, shownText, type Span, valueInfo, type ValueInfo } from "./ejsonTree";
+import { CHILD_PAGE, DocReader, shownText, type Span } from "./ejsonTree";
 import type { DocEntry } from "./useLoadedDocs";
 import type { MenuRequest } from "./ValueMenu";
 
 const S = strings.documents;
 const INDENT = 14;
-
-/** A document's text read lazily: each level's children and each value's info, computed once. */
-class DocText {
-  readonly root: Span | null;
-  private kids = new Map<string, { children: Child[]; total: number }>();
-  private infos = new Map<number, ValueInfo>();
-  constructor(readonly src: string) {
-    this.root = rootSpan(src);
-  }
-  children(span: Span, limit: number) {
-    const k = `${span.start}:${limit}`;
-    let c = this.kids.get(k);
-    if (!c) {
-      c = childrenOf(this.src, span, limit);
-      this.kids.set(k, c);
-    }
-    return c;
-  }
-  info(span: Span): ValueInfo {
-    let i = this.infos.get(span.start);
-    if (!i) {
-      i = valueInfo(this.src, span);
-      this.infos.set(span.start, i);
-    }
-    return i;
-  }
-}
 
 type RowKind = "doc" | "value" | "load" | "loading" | "failed" | "more" | "noText";
 
@@ -112,22 +85,30 @@ export function DocumentTreeView({ docs, resetKey, offset, onLoad, onMenu }: Pro
   const expanded = same ? open.expanded : EMPTY_SET;
   const limits = same ? open.limits : EMPTY_LIMITS;
   // One lazy reader per document text, kept while the text stays (a load elsewhere keeps it).
-  const prevTexts = useRef<(DocText | null)[]>([]);
+  const prevTexts = useRef<(DocReader | null)[]>([]);
   const texts = useMemo(() => {
     const prev = prevTexts.current;
-    const next = docs.map((d, i) => (d.text === null ? null : prev[i]?.src === d.text ? prev[i] : new DocText(d.text)));
+    const next = docs.map((d, i) => (d.text === null ? null : prev[i]?.src === d.text ? prev[i] : new DocReader(d.text)));
     prevTexts.current = next;
     return next;
   }, [docs]);
 
   const rows = useMemo(() => {
     const out: Row[] = [];
-    const walk = (t: DocText, doc: number, span: Span, key: string, depth: number, parent: number) => {
+    const walk = (t: DocReader, doc: number, span: Span, key: string, depth: number, parent: number) => {
       const limit = limits.get(key) ?? CHILD_PAGE;
       const { children, total } = t.children(span, limit);
       const index = span.kind === "array";
+      // A name met again at this level (duplicate keys): its row key gets its rank, so each
+      // row stays its own (keys end with a quote; "~n" after it cannot be another name's).
+      const seen = index ? null : new Map<string, number>();
       for (const c of children) {
-        const k = childKey(key, c.key);
+        let k = childKey(key, c.key);
+        if (seen) {
+          const n = seen.get(c.key) ?? 0;
+          seen.set(c.key, n + 1);
+          if (n > 0) k += `~${n}`;
+        }
         const expandable = t.info(c.value).container;
         const at = out.length;
         out.push({ key: k, kind: "value", depth, doc, name: c.key, index, span: c.value, parent, expandable });
@@ -281,7 +262,7 @@ const EMPTY_LIMITS: Map<string, number> = new Map();
 
 interface RowProps {
   row: Row;
-  text: DocText | null;
+  text: DocReader | null;
   docs: DocEntry[];
   offset: number;
   open: boolean;
@@ -292,13 +273,14 @@ interface RowProps {
 }
 
 /** What a row says: its name, its value (escaped, cut) and its type. */
-function rowText(row: Row, text: DocText | null, docs: DocEntry[], offset: number) {
+function rowText(row: Row, text: DocReader | null, docs: DocEntry[], offset: number) {
   switch (row.kind) {
     case "doc": {
       const d = docs[row.doc];
       const name = S.tree.document(offset + row.doc + 1);
       if (!text) return { name, value: S.json.deferred(formatSize(d.size)), type: S.types.document };
-      if (!row.span) return { name, value: S.tree.noText, type: "" };
+      // Refused text (malformed, too deep): the row says why, in place; it does not open.
+      if (!row.span) return { name, value: text.problem ? S.tree.unreadable(text.problem) : S.tree.noText, type: "" };
       // Its `_id` beside it, as Compass and the table show it first.
       const id = text.children(row.span, CHILD_PAGE).children.find((c) => c.key === "_id")?.value;
       return { name, value: id ? S.tree.idSummary(text.info(id).shown) : text.info(row.span).shown, type: S.types.document };

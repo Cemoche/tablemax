@@ -4,7 +4,7 @@ import { createPortal } from "react-dom";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { ERROR_TEXT_MAX_CHARS } from "../../lib/errorPanel";
-import { reloadWindow } from "../../lib/reloadWindow";
+import { reloadWindow, reloadWindowWithoutSession } from "../../lib/reloadWindow";
 import { strings } from "../../lib/strings";
 import { SYSTEM_TITLE_BAR_GLOBAL } from "../../lib/windowFrame";
 import { useWorkspaces } from "../../stores/workspaces";
@@ -12,7 +12,10 @@ import { TabErrorBoundary } from "../workspace/TabErrorBoundary";
 import { RootErrorBoundary } from "./RootErrorBoundary";
 
 vi.mock("../../lib/ipc");
-vi.mock("../../lib/reloadWindow", () => ({ reloadWindow: vi.fn(() => new Promise<void>(() => {})) }));
+vi.mock("../../lib/reloadWindow", () => ({
+  reloadWindow: vi.fn(() => new Promise<void>(() => {})),
+  reloadWindowWithoutSession: vi.fn(() => new Promise<void>(() => {})),
+}));
 
 const S = strings.window;
 const globals = window as unknown as Record<string, unknown>;
@@ -20,6 +23,10 @@ const globals = window as unknown as Record<string, unknown>;
 let consoleError: ReturnType<typeof vi.spyOn>;
 beforeEach(() => {
   vi.mocked(reloadWindow).mockClear();
+  vi.mocked(reloadWindowWithoutSession).mockClear();
+  vi.mocked(ipc.windowMinimize).mockResolvedValue(undefined);
+  vi.mocked(ipc.windowToggleMaximize).mockResolvedValue(true);
+  vi.mocked(ipc.windowStartResize).mockResolvedValue(undefined);
   vi.mocked(ipc.windowClose).mockResolvedValue(undefined);
   vi.mocked(ipc.windowStartDrag).mockResolvedValue(undefined);
   consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
@@ -163,4 +170,55 @@ test("root_error_healthy_child: content that renders is shown as it is", () => {
   expect(screen.getByText("fine")).toBeInTheDocument();
   expect(screen.queryByRole("alert")).toBeNull();
   expect(consoleError).not.toHaveBeenCalled();
+});
+
+test("root_error_reload_without_session: its own button takes the no-session path, once, and shares the guard with Reload window", async () => {
+  render(
+    <RootErrorBoundary>
+      <Throws value={new Error("boom")} />
+    </RootErrorBoundary>,
+  );
+  const without = screen.getByRole("button", { name: S.failedReloadWithoutSession });
+  await userEvent.click(without);
+  await userEvent.click(without);
+  await userEvent.click(screen.getByRole("button", { name: S.failedReload }));
+  expect(reloadWindowWithoutSession).toHaveBeenCalledTimes(1);
+  expect(reloadWindow).not.toHaveBeenCalled();
+});
+
+test("root_error_minimize_maximize: a frameless window's bar has Minimize and Maximize / Restore", async () => {
+  render(
+    <RootErrorBoundary>
+      <Throws value={new Error("boom")} />
+    </RootErrorBoundary>,
+  );
+  await userEvent.click(screen.getByRole("button", { name: S.minimize }));
+  expect(ipc.windowMinimize).toHaveBeenCalledTimes(1);
+  await userEvent.click(screen.getByRole("button", { name: S.maximize }));
+  expect(ipc.windowToggleMaximize).toHaveBeenCalledTimes(1);
+  expect(await screen.findByRole("button", { name: S.restore })).toBeInTheDocument();
+});
+
+test("root_error_system_title_bar_no_window_buttons: the system title bar has its own", () => {
+  globals[SYSTEM_TITLE_BAR_GLOBAL] = true;
+  render(
+    <RootErrorBoundary>
+      <Throws value={new Error("boom")} />
+    </RootErrorBoundary>,
+  );
+  expect(screen.queryByRole("button", { name: S.minimize })).toBeNull();
+  expect(document.querySelector("[data-resize]")).toBeNull();
+});
+
+test("root_error_resize_grips: a frameless window (not Linux: native border) can be resized from its edges", async () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+  render(
+    <RootErrorBoundary>
+      <Throws value={new Error("boom")} />
+    </RootErrorBoundary>,
+  );
+  const grip = document.querySelector('[data-resize="East"]');
+  expect(grip).not.toBeNull();
+  await userEvent.pointer({ keys: "[MouseLeft>]", target: grip as Element });
+  expect(ipc.windowStartResize).toHaveBeenCalledWith("East");
 });
