@@ -27,10 +27,22 @@ export function questionName(name: string): string {
 /** Longest server message a prompt shows (#597): the server's text is data, of any length. */
 const SERVER_TEXT_MAX = 300;
 
+/** Control characters (C0 and C1, except tab and line feed) that data must not carry into a panel or prompt. */
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F]/g;
+
+/**
+ * Text that is data, as a panel or prompt shows it: direction and control characters removed, then cut
+ * to `max` code points (never inside a surrogate pair), the last one being "…" when it was cut.
+ */
+export function boundedData(text: string, max: number): string {
+  const clean = [...text.slice(0, max * 4).replace(BIDI_CONTROLS, "").replace(CONTROL_CHARS, "")];
+  return clean.length > max ? `${clean.slice(0, max - 1).join("")}…` : clean.join("");
+}
+
 /** A server's message as a prompt shows it: direction controls removed, cut to SERVER_TEXT_MAX. */
 export function serverText(text: string): string {
-  const clean = [...text.slice(0, SERVER_TEXT_MAX * 4).replace(BIDI_CONTROLS, "")];
-  return clean.length > SERVER_TEXT_MAX ? `${clean.slice(0, SERVER_TEXT_MAX - 1).join("")}…` : clean.join("");
+  return boundedData(text, SERVER_TEXT_MAX);
 }
 
 /** The first tables of a close question, then how many more (names are data: no markup). */
@@ -638,6 +650,18 @@ export const strings = {
     /** A statement's SQL in Message, cut after its first characters (#156). */
     sqlCut: (head: string) => `${head}…`,
     connectionLostHint: "Connection lost — run again to reconnect",
+    /** Message (#434): the whole list as plain text, every entry, whatever is drawn. */
+    copyAllMessages: "Copy all messages",
+    /** `running`: the run is still going, the copy holds the entries so far. */
+    messagesCopied: (copied: number, total: number, running = false) =>
+      (copied === total
+        ? `Copied ${total.toLocaleString("en-US")} ${total === 1 ? "message" : "messages"}`
+        : `Copied ${copied.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} messages (1 MiB at most)`) +
+      (running ? " so far" : ""),
+    messagesCopyFailed: "Could not copy to the clipboard",
+    /** The last line of a copy cut at 1 MiB. */
+    messagesCopyCut: (left: number) =>
+      `[${left.toLocaleString("en-US")} ${left === 1 ? "entry" : "entries"} left out: a copy stops at 1 MiB]`,
     empty: (shortcut: string) => `Write a query and press ${shortcut} to run it`,
     autoLimitHint: (rows: number) => `Run adds LIMIT ${rows} to SELECT statements that have none`,
     formatFailed: "Could not format: the SQL could not be parsed",
@@ -1617,6 +1641,14 @@ export const strings = {
     shortcutConflict: (label: string) => `Already used by ${label}`,
     /** A saved custom binding that another action now uses too (a newer default, #90). */
     shortcutCollision: (label: string) => `Also used by ${label}. Change this shortcut or reset it.`,
+    /**
+     * Under a row whose custom combination a text field edits with (#377): it stays with the
+     * field while one has the focus.
+     */
+    textFieldKeyNote: (keys: string) => `Text fields use ${keys} for editing, so this shortcut acts outside them only.`,
+    /** The same for an AltGr combination (Ctrl+Alt off macOS): a character on some layouts only. */
+    textFieldKeyLayoutNote: (keys: string) =>
+      `On keyboard layouts where ${keys} types a character, this shortcut does not act in text fields.`,
     /** Who keeps a grid key (#149), in `shortcutConflict` / `shortcutCollision`. */
     gridKeysOwner: "the data grid",
     /** Who keeps a key of CodeMirror's own (#41), in `shortcutConflict` / `shortcutCollision`. */
@@ -1967,6 +1999,21 @@ export const strings = {
     maximize: "Maximize",
     restore: "Restore",
     close: "Close",
+    /**
+     * The window's content failed to render (RootErrorBoundary, #581): the panel shown in its
+     * place. No raw error text by default (it may quote data); details on request.
+     */
+    failed: "This window could not be shown.",
+    failedLost:
+      "Reload window closes this window's connections and stops running queries and exports: changes not yet committed in a table are lost, and open transactions are not committed (a structure change under way may stay partly applied on MySQL and MariaDB). The saved connections and the tabs of your last saved session come back; each connects again when you open it.",
+    failedClose: "Close window ends the same way, then closes the window.",
+    failedReload: "Reload window",
+    failedCloseWindow: "Close window",
+    failedShowDetails: "Show details",
+    failedHideDetails: "Hide details",
+    failedUnknown: "Unknown error",
+    /** The console line logged with the error (not shown in the window). */
+    failedLog: "TableMax: the window's content failed to render",
   },
   statusPill: {
     separator: " : ",

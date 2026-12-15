@@ -246,7 +246,7 @@ export function TooltipLayer() {
       id={id}
       role="tooltip"
       data-animate={!shown.instant && !reducedMotion() ? "true" : "false"}
-      className="tm-tooltip pointer-events-none fixed top-0 left-0 z-[100] flex max-w-[22rem] items-center gap-2 rounded-md border border-pill-border bg-pill px-2 py-1 text-xs whitespace-pre-line text-text shadow-md"
+      className="tm-tooltip pointer-events-none fixed top-0 left-0 z-tooltip flex max-w-[22rem] items-center gap-2 rounded-md border border-pill-border bg-pill px-2 py-1 text-xs whitespace-pre-line text-text shadow-md"
     >
       <span className="min-w-0 break-words">{shown.label}</span>
       {/* Not rendered between flex items; read between the label and the key. */}

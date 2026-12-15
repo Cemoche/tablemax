@@ -38,7 +38,7 @@ export function ResizeHandles() {
   return (
     <>
       {HANDLES.map((h) => (
-        <div key={h.dir} aria-hidden data-resize={h.dir} className={`fixed z-[100] ${h.className}`} onMouseDown={start(h.dir)} />
+        <div key={h.dir} aria-hidden data-resize={h.dir} className={`fixed z-window-edge ${h.className}`} onMouseDown={start(h.dir)} />
       ))}
     </>
   );
