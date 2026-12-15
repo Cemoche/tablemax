@@ -11216,7 +11216,7 @@ mod tests {
     /// key saves; a row already holding another key still lists and opens its options.
     #[tokio::test]
     async fn mongo_save_refuses_options_outside_the_allow_list() {
-        let (_dir, _secrets, mgr) = flagged(flags_with(|f| f.mongodb = true));
+        let (_dir, _secrets, mgr) = flagged(flags::AppFlags::default());
         let with = |options: Vec<(String, String)>| {
             let mut c = mongo_cfg(SslMode::Disable);
             c.mongo.as_mut().unwrap().options = options;
