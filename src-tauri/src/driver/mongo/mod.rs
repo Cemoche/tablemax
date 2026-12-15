@@ -579,14 +579,77 @@ mod tests {
 
     /// `{a: {a: … {}}}` (or arrays, `kind` 0x04), `levels` containers deep, built as bytes.
     fn nested(levels: usize, kind: u8) -> mongodb::bson::RawDocumentBuf {
-        let mut bytes = Vec::with_capacity(8 * levels);
-        for i in (1..levels).rev() {
-            bytes.extend_from_slice(&((5 + 8 * i) as i32).to_le_bytes());
-            bytes.extend_from_slice(&[kind, if kind == 0x04 { b'0' } else { b'a' }, 0]);
+        let level = match kind {
+            0x04 => Level::Array,
+            _ => Level::Doc,
+        };
+        chain(levels, &[level])
+    }
+
+    /// One level of a [`chain`]: what holds the next one.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Level {
+        Doc,
+        Array,
+        /// Code with scope, whose scope holds the next level: two levels for `MAX_NESTING`.
+        Code,
+    }
+
+    /// Levels of `MAX_NESTING` a [`chain`] of `levels` takes.
+    fn weight(levels: usize, pattern: &[Level]) -> usize {
+        (0..levels)
+            .map(|i| match i {
+                0 => 1,
+                _ if pattern[(i - 1) % pattern.len()] == Level::Code => 2,
+                _ => 1,
+            })
+            .sum()
+    }
+
+    /// A document `levels` levels deep, the levels below the outermost one of the kinds of
+    /// `pattern` in turn, built as bytes in linear time (no recursion: a million levels).
+    fn chain(levels: usize, pattern: &[Level]) -> mongodb::bson::RawDocumentBuf {
+        let kind = |i: usize| if i == 0 { Level::Doc } else { pattern[(i - 1) % pattern.len()] };
+        // Size of each level's value, the innermost first: a container is 5 bytes and its
+        // one element (type, one-byte key, NUL); code with scope adds its length and "x".
+        let mut size = vec![0_usize; levels];
+        for i in (0..levels).rev() {
+            let child = if i + 1 < levels { 3 + size[i + 1] } else { 0 };
+            size[i] = if kind(i) == Level::Code { 10 + 5 + child } else { 5 + child };
         }
-        bytes.extend_from_slice(&[5, 0, 0, 0, 0]);
-        bytes.extend(std::iter::repeat_n(0_u8, levels - 1));
+        let mut bytes = Vec::with_capacity(size[0]);
+        for i in 0..levels {
+            let child = if i + 1 < levels { 3 + size[i + 1] } else { 0 };
+            if kind(i) == Level::Code {
+                bytes.extend_from_slice(&(size[i] as i32).to_le_bytes());
+                bytes.extend_from_slice(&2_i32.to_le_bytes());
+                bytes.extend_from_slice(b"x\0");
+            }
+            bytes.extend_from_slice(&((5 + child) as i32).to_le_bytes());
+            if i + 1 < levels {
+                let ty = match kind(i + 1) {
+                    Level::Doc => 0x03,
+                    Level::Array => 0x04,
+                    Level::Code => 0x0F,
+                };
+                let key = if kind(i) == Level::Array { b'0' } else { b'a' };
+                bytes.extend_from_slice(&[ty, key, 0]);
+            }
+        }
+        bytes.extend(std::iter::repeat_n(0_u8, levels));
         mongodb::bson::RawDocumentBuf::from_bytes(bytes).unwrap()
+    }
+
+    #[test]
+    fn chains_are_valid_bson() {
+        use mongodb::bson::Bson;
+        let doc = Document::try_from(chain(4, &[Level::Array, Level::Code, Level::Doc]).as_ref());
+        let Ok(doc) = doc else { panic!("{doc:?}") };
+        let Some(Bson::Array(a)) = doc.get("a") else { panic!("{doc:?}") };
+        let Some(Bson::JavaScriptCodeWithScope(c)) = a.first() else { panic!("{doc:?}") };
+        assert_eq!(c.code, "x");
+        assert_eq!(c.scope.get_document("a").map(Document::len), Ok(0), "{doc:?}");
+        assert_eq!(weight(4, &[Level::Array, Level::Code, Level::Doc]), 5);
     }
 
     /// Every way the `bson` crate decodes (ours, and the driver's for each reply, fields it
@@ -632,13 +695,22 @@ mod tests {
                     .map_err(|e| e.to_string())
             }),
         ];
-        for kind in [0x03, 0x04] {
+        // Documents, arrays, code with scope (its scope recurses through `$code`'s own
+        // serde path), and the three mixed: each refused at a million levels and past the
+        // limit, read up to it.
+        use Level::{Array, Code, Doc};
+        let patterns: [&[Level]; 5] =
+            [&[Doc], &[Array], &[Code], &[Doc, Array, Code], &[Code, Array, Code, Doc]];
+        for pattern in patterns {
+            let limit = (1..).take_while(|&n| weight(n, pattern) <= MAX_NESTING).last().unwrap();
+            assert!(limit >= MAX_NESTING / 2, "{limit}");
             for (name, decode) in paths {
-                let deep = decode(&nested(1_000_000, kind)).unwrap_err();
-                assert!(deep.contains(NESTING_ERROR), "{name} {kind}: {deep}");
-                let over = decode(&nested(MAX_NESTING + 1, kind)).unwrap_err();
-                assert!(over.contains(NESTING_ERROR), "{name} {kind}: {over}");
-                decode(&nested(MAX_NESTING, kind)).unwrap_or_else(|e| panic!("{name}: {e}"));
+                let at = |levels| (name, levels, pattern.len(), weight(levels, pattern));
+                let deep = decode(&chain(1_000_000, pattern)).unwrap_err();
+                assert!(deep.contains(NESTING_ERROR), "{:?}: {deep}", at(1_000_000));
+                let over = decode(&chain(limit + 1, pattern)).unwrap_err();
+                assert!(over.contains(NESTING_ERROR), "{:?}: {over}", at(limit + 1));
+                decode(&chain(limit, pattern)).unwrap_or_else(|e| panic!("{:?}: {e}", at(limit)));
             }
         }
         let arrays = nested(1_000_000, 0x04);

@@ -5,8 +5,9 @@
 //! A stack overflow aborts the whole process, so each case runs in a child process (this
 //! test binary again, the case's name in [`CHILD`]): a regression fails that one test,
 //! with the child's "has overflowed its stack" in the message, instead of killing the run.
-//! The child polls the driver on the runtime the app uses (tokio, multi-thread, 2 MiB
-//! worker stacks).
+//! The child drives the session on the runtime the app uses (tokio, multi-thread): the
+//! handshake and heartbeats run on its 2 MiB workers, while command replies are decoded where
+//! the future is polled, here the libtest thread inside `block_on` (2 MiB as well).
 mod common;
 #[path = "common/fake_mongo.rs"]
 mod fake_mongo;
@@ -229,6 +230,28 @@ fn deep_db_stats_reply() {
     in_child("deep_db_stats_reply", || async {
         let (_s, session) = session_with(|name, _| {
             (name == "dbStats").then(|| deep_reply(doc! { "db": "test", "ok": 1.0 }))
+        })
+        .await;
+        assert_refused(session.database_stats("test").await);
+    });
+}
+
+/// A code with scope recurses through its own serde path (`$code`, then the scope): a chain
+/// of them in a reply the driver decodes whole.
+#[test]
+fn deep_code_with_scope_reply() {
+    in_child("deep_code_with_scope_reply", || async {
+        let (_s, session) = session_with(|name, _| {
+            (name == "dbStats").then(|| {
+                let mut reply = RawDocumentBuf::new();
+                reply.append("db", "test");
+                reply.append(
+                    "deep",
+                    RawDocumentBuf::from_bytes(fake_mongo::nested_code(LEVELS)).unwrap(),
+                );
+                reply.append("ok", 1.0);
+                reply.into_bytes()
+            })
         })
         .await;
         assert_refused(session.database_stats("test").await);

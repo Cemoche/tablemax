@@ -160,6 +160,22 @@ pub fn nested(levels: usize) -> Vec<u8> {
     bytes
 }
 
+/// The bytes of `{a: Code("x", {a: Code("x", … {})})}`, `levels` documents each holding
+/// the next one as the scope of a JavaScript code with scope: 18 bytes a level.
+pub fn nested_code(levels: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(18 * levels);
+    for i in (1..levels).rev() {
+        bytes.extend_from_slice(&((5 + 18 * i) as i32).to_le_bytes());
+        bytes.extend_from_slice(&[0x0F, b'a', 0]);
+        bytes.extend_from_slice(&((10 + 5 + 18 * (i - 1)) as i32).to_le_bytes());
+        bytes.extend_from_slice(&2_i32.to_le_bytes());
+        bytes.extend_from_slice(b"x\0");
+    }
+    bytes.extend_from_slice(&[5, 0, 0, 0, 0]);
+    bytes.extend(std::iter::repeat_n(0_u8, levels - 1));
+    bytes
+}
+
 /// `base` with one more top-level field, `key`, holding `levels` nested documents.
 pub fn with_deep(base: &Document, key: &str, levels: usize) -> Vec<u8> {
     let mut bytes = bytes_of(base);
