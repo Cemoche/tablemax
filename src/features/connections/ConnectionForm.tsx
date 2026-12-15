@@ -4,7 +4,9 @@ import { importConnectionUrl, looksLikeUrl, toConnectionUrl } from "../../lib/co
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { isModalOpen } from "../../lib/shortcuts";
+import { confirmAllApplies } from "../../lib/safeMode";
 import { strings } from "../../lib/strings";
+import { capabilitiesOfKind } from "../../stores/workspaces";
 import { tip } from "../../lib/tooltip";
 import {
   SWATCHES,
@@ -818,7 +820,12 @@ export function ConnectionForm({
           </div>
         </div>
 
-        <SafetySection value={cfg.safeMode} envTag={cfg.envTag} onChange={(safeMode) => patch({ safeMode })} />
+        <SafetySection
+          value={cfg.safeMode}
+          envTag={cfg.envTag}
+          onChange={(safeMode) => patch({ safeMode })}
+          confirmAllApplies={confirmAllApplies(capabilitiesOfKind(cfg.kind))}
+        />
 
         {isSqlite ? (
           <div data-form-row="" className={rowClass}>
