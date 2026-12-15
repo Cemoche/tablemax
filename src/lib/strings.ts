@@ -3197,6 +3197,8 @@ export const strings = {
     loading: "Loading…",
     loadFailed: "The query failed",
     reopenHint: "The connection was lost. Find again to reconnect.",
+    /** The bar was edited after the failure: Retry still sends the request that failed. */
+    retryOldQuery: "Retry runs the query that failed, not the text now in the bar. Press Find to run the new one.",
     cancelled: "Query cancelled.",
     cancelFailed: (message: string) => `Could not stop the query: ${message}`,
     noDocuments: "No documents",

@@ -165,8 +165,6 @@ impl<R: Runtime> Drop for Pending<R> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use serde_json::Value;
-
     use super::*;
 
     #[test]
@@ -182,7 +180,7 @@ pub(crate) mod tests {
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
 
-        use serde_json::json;
+        use serde_json::{json, Value};
 
         use super::*;
         use crate::error::{AppResult, ErrorKind, INTERNAL_ERROR};
