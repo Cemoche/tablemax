@@ -2,6 +2,7 @@ import { create } from "zustand";
 import * as ipc from "../lib/ipc";
 import type { ConnectionConfig } from "../lib/types";
 import { useDiagramLayouts } from "./diagramLayouts";
+import { useGridViews } from "./gridViews";
 
 const byName = (a: ConnectionConfig, b: ConnectionConfig) =>
   a.name.localeCompare(b.name, undefined, { sensitivity: "base" }) || a.id.localeCompare(b.id);
@@ -31,7 +32,8 @@ export const useConnections = create<ConnectionsState>((set, get) => ({
   remove: async (id) => {
     await ipc.connectionDelete(id);
     set({ items: get().items.filter((c) => c.id !== id) });
-    // Its ER diagrams' saved positions name its tables: they go with it.
+    // Its ER diagrams' saved positions and its tables' column layouts name its tables: they go with it.
     useDiagramLayouts.getState().forgetConnection(id);
+    useGridViews.getState().forgetConnectionLayouts(id);
   },
 }));

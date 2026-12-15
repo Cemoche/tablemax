@@ -67,29 +67,38 @@ pub fn check(manager: &SessionManager, label: &str, args: &Value) -> AppResult<(
         return Ok(());
     };
     let is_foreign = |text: &str| text.len() <= longest && foreign.contains(text);
+    if any_string(args, is_foreign) {
+        return Err(AppError::new(
+            ErrorKind::OpenInOtherWindow,
+            NOT_THIS_WINDOW,
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `f` holds for a string of `args`: a value, an object key or an array item, at
+/// any depth. Stops at the first one. Also how `ipc_boundary` reads what a call names.
+pub(crate) fn any_string(args: &Value, mut f: impl FnMut(&str) -> bool) -> bool {
     // A stack, not recursion: the depth of the arguments is the caller's choice.
     let mut pending = vec![args];
     while let Some(value) = pending.pop() {
         let found = match value {
-            Value::String(text) => is_foreign(text),
+            Value::String(text) => f(text),
             Value::Array(items) => {
                 pending.extend(items);
                 false
             }
             Value::Object(fields) => {
                 pending.extend(fields.values());
-                fields.keys().any(|key| is_foreign(key))
+                fields.keys().any(|key| f(key))
             }
             Value::Null | Value::Bool(_) | Value::Number(_) => false,
         };
         if found {
-            return Err(AppError::new(
-                ErrorKind::OpenInOtherWindow,
-                NOT_THIS_WINDOW,
-            ));
+            return true;
         }
     }
-    Ok(())
+    false
 }
 
 /// The rule for a bytes body: only the commands of `allowed` may be called with one.
@@ -132,9 +141,11 @@ where
     }
 }
 
-/// [`tauri::Builder::invoke_handler`] behind the window guard.
+/// [`tauri::Builder::invoke_handler`] behind the window guard and the panic boundary.
 pub trait GuardedCommands<R: Runtime> {
-    /// Registers `commands` (a `tauri::generate_handler!` table) behind [`guarded`].
+    /// Registers `commands` (a `tauri::generate_handler!` table) behind [`guarded`], itself
+    /// behind [`crate::ipc_boundary::answered`]: every call is answered, even when its
+    /// command panics.
     fn guarded_invoke_handler<F>(self, commands: F) -> Self
     where
         F: Fn(Invoke<R>) -> bool + Send + Sync + 'static;
@@ -145,7 +156,7 @@ impl<R: Runtime> GuardedCommands<R> for tauri::Builder<R> {
     where
         F: Fn(Invoke<R>) -> bool + Send + Sync + 'static,
     {
-        self.invoke_handler(guarded(commands))
+        self.invoke_handler(crate::ipc_boundary::answered(guarded(commands)))
     }
 }
 
