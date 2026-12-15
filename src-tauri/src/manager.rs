@@ -2914,9 +2914,19 @@ impl SessionManager {
         };
         ctl.cancel.request();
         if ctl.cancelling.swap(true, SeqCst) {
+            // Another loop is already re-sending for this count: wait for its outcome,
+            // never `Ok` while the count runs (#733).
+            while ctl.cancelling.load(SeqCst) && !ctl.finished.load(SeqCst) {
+                tokio::time::sleep(POLL).await;
+            }
+            if !ctl.finished.load(SeqCst) {
+                return Err(AppError::new(ErrorKind::Connection, CANCEL_TIMED_OUT));
+            }
             return Ok(());
         }
         let ctl = &*ctl;
+        // Frees the loop slot when the loop ends, so a later press re-sends.
+        let _end = EndCancelLoop(&ctl.cancelling);
         resend_cancel(&ctl.finished, move || async move {
             ctl.cancel.send().await.map(|_| ())
         })
@@ -5667,6 +5677,108 @@ mod tests {
         );
         a.unwrap();
         b.unwrap();
+    }
+
+    /// A canceller the server refuses, counting its tries.
+    struct RefusingCanceller(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl Canceller for RefusingCanceller {
+        async fn cancel(&self) -> AppResult<()> {
+            self.0.fetch_add(1, SeqCst);
+            Err(AppError::new(ErrorKind::Connection, "server refused the cancel"))
+        }
+    }
+
+    /// Installs a count `id` that runs until `finished` is set, armed with `canceller`.
+    fn fake_running_count(
+        fx: &Fx,
+        ws: &str,
+        id: &str,
+        canceller: Arc<dyn Canceller>,
+    ) -> Arc<CountCtl> {
+        let ctl = Arc::new(CountCtl::default());
+        ctl.cancel.arm(canceller).unwrap();
+        fx.mgr
+            .state()
+            .workspaces
+            .get_mut(ws)
+            .unwrap()
+            .counts
+            .running
+            .insert(id.to_string(), ctl.clone());
+        ctl
+    }
+
+    /// The four states of a Stop on a slow count (#733): a count that outlives every
+    /// cancel is the timed-out error each time (a second press after a timed-out one
+    /// re-sends; two presses at once share one loop), a refused cancel carries the
+    /// server's reason, and `Ok` only once the count ended.
+    #[tokio::test]
+    async fn count_cancel_is_an_error_while_the_count_still_runs() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await.workspace_id;
+        let sends = Arc::new(AtomicUsize::new(0));
+        let ctl = fake_running_count(
+            &fx,
+            &ws,
+            "slow",
+            Arc::new(CountingCanceller(sends.clone(), Duration::ZERO)),
+        );
+        tokio::time::pause();
+        let timed_out = |r: AppResult<()>| {
+            let e = r.unwrap_err();
+            assert_eq!(
+                (e.kind, e.message),
+                (ErrorKind::Connection, CANCEL_TIMED_OUT.to_string())
+            );
+        };
+        for press in 1..=2 {
+            let before = sends.load(SeqCst);
+            let start = tokio::time::Instant::now();
+            timed_out(fx.mgr.table_count_cancel(&ws, "slow").await);
+            assert!(start.elapsed() >= CANCEL_TIMEOUT, "press {press}");
+            let n = sends.load(SeqCst) - before;
+            assert!((40..=60).contains(&n), "press {press}: re-sent, got {n}");
+        }
+        let before = sends.load(SeqCst);
+        let (a, b) = tokio::join!(
+            fx.mgr.table_count_cancel(&ws, "slow"),
+            fx.mgr.table_count_cancel(&ws, "slow")
+        );
+        timed_out(a);
+        timed_out(b);
+        let n = sends.load(SeqCst) - before;
+        assert!((40..=60).contains(&n), "one loop for both, got {n}");
+        // The count ends while two presses wait: both are Ok.
+        let ends = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            ctl.finished.store(true, SeqCst);
+        };
+        let (a, b, ()) = tokio::join!(
+            fx.mgr.table_count_cancel(&ws, "slow"),
+            fx.mgr.table_count_cancel(&ws, "slow"),
+            ends
+        );
+        a.unwrap();
+        b.unwrap();
+        // A press once it ended is a quiet Ok.
+        fx.mgr.table_count_cancel(&ws, "slow").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn count_cancel_refused_by_the_server_says_why() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await.workspace_id;
+        let tries = Arc::new(AtomicUsize::new(0));
+        fake_running_count(&fx, &ws, "slow", Arc::new(RefusingCanceller(tries.clone())));
+        tokio::time::pause();
+        let e = fx.mgr.table_count_cancel(&ws, "slow").await.unwrap_err();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Connection, "server refused the cancel")
+        );
+        assert!(tries.load(SeqCst) > 1, "re-sent until the deadline");
     }
 
     /// One commit per workspace: a second one is refused while the first runs, and the
