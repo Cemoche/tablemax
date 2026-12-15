@@ -172,6 +172,12 @@ pub enum DdlNote {
     NotStrictSqlMode,
     /// Indexes the commit drops along with a dropped column.
     IndexesAffected { names: Vec<String> },
+    /// SQLite: the copy of the rebuild stores the values of these retyped columns as their
+    /// new type converts them (type affinity: `'007'` becomes `7` under INTEGER, a REAL
+    /// becomes text with 15 significant digits under TEXT, a large integer loses precision
+    /// under REAL), and a value a STRICT type cannot store fails the commit. Listed for an
+    /// affinity change, and for any type change of a key column.
+    ValuesConverted { columns: Vec<String> },
     /// Foreign keys and CHECK constraints of the table that the commit drops along with a
     /// dropped column (PostgreSQL drops them without `CASCADE` and without a word).
     ConstraintsAffected { names: Vec<String> },
@@ -228,7 +234,10 @@ pub struct DdlPlan {
     pub transactional: bool,
     pub notes: Vec<DdlNote>,
     /// SQLite: the plan rebuilds the table, so `apply_ddl` turns `foreign_keys` off around
-    /// it and checks the foreign keys before COMMIT.
+    /// it and checks the foreign keys before COMMIT. `statements` never hold what must run
+    /// outside the transaction: every SQLite plan follows the "Execution protocol" of
+    /// `ddl::sqlite` (pragmas read and set before `BEGIN`, `legacy_alter_table` off, restored
+    /// on every exit path).
     pub rebuild: bool,
 }
 
@@ -909,6 +918,9 @@ mod tests {
             DdlNote::IndexesAffected {
                 names: vec!["i".into()],
             },
+            DdlNote::ValuesConverted {
+                columns: vec!["c".into()],
+            },
             DdlNote::ConstraintsAffected {
                 names: vec!["t_f_fkey".into(), "t_f_check".into()],
             },
@@ -938,6 +950,7 @@ mod tests {
                 {"kind": "nonTransactional"},
                 {"kind": "notStrictSqlMode"},
                 {"kind": "indexesAffected", "names": ["i"]},
+                {"kind": "valuesConverted", "columns": ["c"]},
                 {"kind": "constraintsAffected", "names": ["t_f_fkey", "t_f_check"]},
                 {"kind": "sequenceTypeKept", "column": "id", "sequence": "t_id_seq",
                     "typeName": "integer"},

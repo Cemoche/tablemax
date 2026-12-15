@@ -704,6 +704,9 @@ export type DdlNote =
   | { kind: "constraintsAffected"; names: string[] }
   /** A serial column changes type; the sequence it owns keeps its own type (PostgreSQL). */
   | { kind: "sequenceTypeKept"; column: string; sequence: string; typeName: string }
+  /** SQLite rebuild: these retyped columns' values are stored as their new type converts them
+   * (type affinity), and a value a STRICT type cannot store fails the commit. */
+  | { kind: "valuesConverted"; columns: string[] }
   /** The index of a UNIQUE (or EXCLUDE) constraint is dropped with its constraint (PostgreSQL DROP CONSTRAINT), and its copy on each of `partitions` partitions of a partitioned table (0: none). */
   | { kind: "constraintDropped"; index: string; constraint: string; exclusion: boolean; partitions: number };
 
