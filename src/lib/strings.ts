@@ -683,6 +683,8 @@ export const strings = {
       copyCreate: "Copy script as CREATE",
       copySelectTop: "Copy script as SELECT top 100",
       refresh: "Refresh",
+      // ER diagrams, Task 11
+      showInDiagram: "Show in Diagram",
     },
     treeLabel: "Database objects",
     copyFailed: (message: string) => `Could not copy: ${message}`,
@@ -926,8 +928,34 @@ export const strings = {
     copyFailed: (message: string) => `Could not copy: ${message}`,
     dismiss: "Dismiss",
     dismissText: "×",
-    copyTruncated: (n: number) =>
-      `${n.toLocaleString("en-US")} ${n === 1 ? "value was" : "values were"} truncated in the copy.`,
+    /** #436: a copy loads its truncated values whole first, or is refused (nothing is copied). */
+    copyLoading: (n: number) =>
+      `Loading ${n.toLocaleString("en-US")} truncated ${n === 1 ? "value" : "values"} in full to copy…`,
+    copyLoaded: (n: number) =>
+      `Copied, with ${n.toLocaleString("en-US")} truncated ${n === 1 ? "value" : "values"} loaded in full.`,
+    copyStillTruncated: "the value came back truncated",
+    copyRefused: {
+      binary: (n: number) =>
+        `Nothing was copied: ${n.toLocaleString("en-US")} binary ${n === 1 ? "value is" : "values are"} longer than the 64 bytes the grid holds, and the whole bytes cannot be copied from here.`,
+      notLoadable: (n: number, chars: number) =>
+        `Nothing was copied: ${n.toLocaleString("en-US")} ${n === 1 ? "value is" : "values are"} cut at ${chars.toLocaleString("en-US")} characters here and cannot be loaded in full.`,
+      /** After notLoadable in a SQL tab's results: the table grid can load the whole value. */
+      openTableHint: "To copy them whole, open the table and copy from there.",
+      tooMany: (n: number, max: number) =>
+        `Nothing was copied: ${n.toLocaleString("en-US")} values are cut in the grid, more than the ${max.toLocaleString("en-US")} a copy loads in full. Copy fewer rows.`,
+      tooLarge: (n: number, max: number) =>
+        `Nothing was copied: the ${n.toLocaleString("en-US")} cut ${n === 1 ? "value holds" : "values hold"} more than ${max.toLocaleString("en-US")} characters, too much to load for a copy. Copy fewer rows.`,
+      /** The backend refuses to load a value over its 16 MB limit (MAX_EDIT_BYTES). */
+      valueTooLarge: "Nothing was copied: a cut value is larger than the 16 MB TableMax loads for one value.",
+      failed: (message: string) => `Nothing was copied: a cut value could not be loaded in full (${message}).`,
+    },
+    /** The explicit way out where a value cannot be loaded: copy the previews, said as such. */
+    copyAnyway: (n: number, chars: number) =>
+      `Copy anyway: ${n.toLocaleString("en-US")} ${n === 1 ? "value" : "values"} cut at ${chars.toLocaleString("en-US")} characters`,
+    copiedWithCut: (n: number, chars: number) =>
+      `Copied with ${n.toLocaleString("en-US")} cut ${n === 1 ? "value" : "values"}: only the first ${chars.toLocaleString("en-US")} characters of each.`,
+    copiedInsertWithoutCut: (n: number) =>
+      `Copied: ${n.toLocaleString("en-US")} ${n === 1 ? "row holds a cut value and was" : "rows hold a cut value and were"} left out (a comment marks each).`,
     copySkippedInserts: (n: number) =>
       `${n.toLocaleString("en-US")} new ${n === 1 ? "row was" : "rows were"} not copied (not committed yet).`,
     trail: {
@@ -1759,11 +1787,14 @@ export const strings = {
       metricsBoard: "Metrics Board",
       // ER diagrams, Task 8
       openDiagram: "Open ER Diagram",
+      // ER diagrams, Task 11
+      showTableInDiagram: "Show Table in Diagram",
     },
   },
   // Plan 4 Task 8: query history panel (right side of the SQL tab).
   history: {
     label: "Query history",
+    list: "History entries",
     search: "Search history",
     searchPlaceholder: "Search for query…",
     empty: "No history yet",
@@ -2072,7 +2103,58 @@ export const strings = {
         `${n.toLocaleString("en-US")} ${n === 1 ? "table" : "tables"} moved to the right to avoid overlap. Reset Layout to rearrange.`,
     },
     // Task 11
-    panel: {},
+    panel: {
+      /** The toolbar's group of find and neighbours controls. */
+      findGroup: "Find",
+      find: "Find table",
+      findPlaceholder: "Find table",
+      /** After a search: how many tables it found (said politely). */
+      found: (n: number) => (n === 0 ? "No tables found" : `${n.toLocaleString("en-US")} ${n === 1 ? "table" : "tables"} found`),
+      neighbours: "Neighbours",
+      neighboursHint: "Show only the selected table and the tables it is linked to",
+      /** The depth choice of the neighbours view: how many links away. */
+      depth: "Depth",
+      depthOption: (n: 1 | 2) => (n === 1 ? "1 link away" : "2 links away"),
+      /** Said in the status line while the neighbours view is shown. */
+      neighboursOf: (table: string) => `Neighbours of ${table}`,
+      notSaved: "Positions in this view are not saved",
+      /** The neighbours of a table the diagram does not have (dropped since, a view): every table is shown. */
+      notInDiagram: (table: string) => `${table} is not in this diagram; showing all tables`,
+      allTablesHint: "Show every table of the schema again",
+      /** The button that shows or hides the panel, and the panel itself. */
+      toggle: "Tables Panel",
+      toggleHint: "Show or hide the list of tables",
+      label: "Tables",
+      resize: "Resize the tables panel",
+      list: "Tables",
+      noMatch: "No tables match",
+      /** A table of another schema, or one the schema does not have, in the list. */
+      external: "other schema",
+      missing: "not found",
+      details: (table: string) => `Details of ${table}`,
+      noSelection: "Select a table to see its columns and relationships.",
+      columns: "Columns",
+      colName: "Name",
+      colType: "Type",
+      colKey: "Key",
+      colNullable: "Nullable",
+      yes: "Yes",
+      no: "No",
+      pk: "PK",
+      fk: "FK",
+      moreColumns: (n: number) => `${n.toLocaleString("en-US")} more ${n === 1 ? "column" : "columns"} not shown`,
+      references: "References",
+      referencedBy: "Referenced by",
+      none: "None",
+      /** One relationship's button: the other table, the key's name and its columns. */
+      relation: (table: string, key: string, columns: string) => `${table} · ${key} (${columns})`,
+      openData: "Open Data",
+      openStructure: "Open Structure",
+      showNeighbours: "Show Neighbours",
+      /** After Open Data / Open Structure in their names, for a screen reader: the table. */
+      of: (table: string) => `: ${table}`,
+      notes: "Notes",
+    },
     // Task 12
     keyboard: {},
     // Task 14
