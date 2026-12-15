@@ -7,6 +7,7 @@ import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import type { ObjectRef } from "../../lib/types";
 import { useModalFocus } from "../../lib/useModalFocus";
+import { usePendingChanges } from "../../stores/pendingChanges";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { tagDotClass } from "../chrome/swatch";
 import { useLiveEnv } from "../workspace/useLiveEnv";
@@ -77,8 +78,30 @@ export function KeyDeleteDialog({ workspace, object, onDone, onCancel }: Props) 
     return () => document.removeEventListener("keydown", onKey);
   }, []);
 
+  /** The table tabs showing this key (`schema`, `name`: its exact bytes), in either pane. */
+  const keyTabs = () => {
+    const tabs = useWorkspaces.getState().workspaces.find((w) => w.id === workspace.id)?.tabs ?? [];
+    return tabs.filter((t) => t.kind === "table" && t.object.schema === object.schema && t.object.name === object.name);
+  };
+  const dirtyTabs = () => keyTabs().filter((t) => usePendingChanges.getState().count(t.id) > 0);
+  /** Tabs of the key with pending changes: asked about BEFORE the delete is sent (#812). */
+  const [asking, setAsking] = useState<{ tabs: number; changes: number } | null>(null);
+
   const confirm = () => {
     if (sent.current) return;
+    if (asking === null) {
+      const dirty = dirtyTabs();
+      if (dirty.length > 0) {
+        const { count } = usePendingChanges.getState();
+        setAsking({ tabs: dirty.length, changes: dirty.reduce((n, t) => n + count(t.id), 0) });
+        return;
+      }
+    } else {
+      // Discard chosen: those tabs close now, with their changes; Cancel never reaches here.
+      const ids = dirtyTabs().map((t) => t.id);
+      for (const id of ids) usePendingChanges.getState().drop(id);
+      useWorkspaces.getState().closeTabs(workspace.id, ids);
+    }
     sent.current = true;
     setRunning(true);
     setError(null);
@@ -87,13 +110,9 @@ export function KeyDeleteDialog({ workspace, object, onDone, onCancel }: Props) 
     ipc.keyDelete(workspace.id, target, true).then(
       (existed) => {
         // Gone either way: its tab, in whichever pane, has nothing left to show.
-        const store = useWorkspaces.getState();
-        const tabs = store.workspaces.find((w) => w.id === workspace.id)?.tabs ?? [];
-        // One question for the tabs with pending changes, not one per tab (#772).
-        store.closeTabs(
-          workspace.id,
-          tabs.filter((t) => t.kind === "table" && t.object.schema === target.schema && t.object.name === target.name).map((t) => t.id),
-        );
+        // The tabs with pending changes were asked about before the delete (#812): what is
+        // left of the key's tabs is clean, or a tab that began editing meanwhile (asked once).
+        useWorkspaces.getState().closeTabs(workspace.id, keyTabs().map((t) => t.id));
         onDone(existed);
       },
       (e: unknown) => {
@@ -146,6 +165,11 @@ export function KeyDeleteDialog({ workspace, object, onDone, onCancel }: Props) 
           {cut && <p className="text-muted">{d.nameCut(object.name.length)}</p>}
         </div>
         <p className="text-muted">{d.irreversible}</p>
+        {asking !== null && (
+          <p role="alert" className="rounded-sm border-l-4 border-warning bg-warning/15 px-2 py-1">
+            {d.discardAsk(shown, asking.tabs, asking.changes)}
+          </p>
+        )}
         <p role="status" className="text-muted">
           {running ? d.running : ""}
         </p>
@@ -170,7 +194,7 @@ export function KeyDeleteDialog({ workspace, object, onDone, onCancel }: Props) 
             {...softDisabled(running, confirm)}
             className={`${btnBase} bg-danger-strong text-danger-contrast`}
           >
-            {d.confirm}
+            {asking === null ? d.confirm : d.discardConfirm}
           </button>
         </div>
       </div>
