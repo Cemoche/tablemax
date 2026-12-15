@@ -1,7 +1,8 @@
 // The pure keymap registry: a leaf module (strings and platform only, no store or feature),
 // so the settings store and bounds.ts can use it. React hooks live in ./keymap.
-import { isMac } from "./platform";
+import { isMac, isWindows } from "./platform";
 import { strings } from "./strings";
+import { type TextOs, specEditsText } from "./textEditingKeys";
 import type { Capabilities } from "./types";
 
 /**
@@ -655,4 +656,21 @@ export function builtinKeyFor(id: KeymapActionId, spec: string, mac: boolean = i
 export function builtinKeyAnywhere(id: KeymapActionId, spec: string): BuiltinKeyOwner | null {
   const mac = isMac();
   return builtinKeyFor(id, spec, mac) ?? builtinKeyFor(id, spec, !mac);
+}
+
+/**
+ * Does action `id` on `spec` stay out of text fields on this platform (#377)? `spec` is a key a
+ * text field edits with (`specEditsText`: Ctrl / ⌘ + A C V X Z, word and line moves, macOS's
+ * Emacs keys…), which the dispatcher leaves to a focused field whatever the binding: `always`,
+ * or `layout` for an AltGr character off macOS (only where the layout types one there).
+ * Settings says so under the row. Not for the editor's and the filter bar's own actions: their
+ * region reads its keys itself, in its own fields. Null for an invalid spec.
+ */
+export function textFieldKeyFor(
+  id: KeymapActionId,
+  spec: string,
+  os: TextOs = isMac() ? "mac" : isWindows() ? "windows" : "linux",
+): "always" | "layout" | null {
+  if (!isValidShortcut(spec) || FOCUS_SCOPES.includes(SPECS[id].scope)) return null;
+  return specEditsText(spec, os);
 }
