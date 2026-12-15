@@ -90,6 +90,36 @@ impl AppError {
 
 pub type AppResult<T> = Result<T, AppError>;
 
+/// What a call answers when its command panicked (`ipc_boundary`), or when a task it waited
+/// for did. A fixed text: a panic's own message can quote SQL, server data, a path or a
+/// secret, and is never shown nor sent anywhere.
+pub const INTERNAL_ERROR: &str =
+    "Internal error: the operation stopped unexpectedly. Its outcome is unknown.";
+
+/// A task a call waited for was cancelled (the runtime shutting down): a fixed text, not
+/// tokio's (which names the task).
+pub const TASK_CANCELLED: &str = "Internal error: a background task was stopped.";
+
+impl AppError {
+    /// [`INTERNAL_ERROR`], as `Io`: the kind the frontend already reads as "failed, outcome
+    /// unknown" (a grid commit, `pendingChanges.ts`) and shows with its message elsewhere.
+    pub fn internal() -> Self {
+        Self::new(ErrorKind::Io, INTERNAL_ERROR)
+    }
+}
+
+/// A `spawn_blocking` or spawned task that did not return: its panic message (tokio's
+/// `Display` quotes it) never reaches the error.
+impl From<tokio::task::JoinError> for AppError {
+    fn from(e: tokio::task::JoinError) -> Self {
+        if e.is_panic() {
+            Self::internal()
+        } else {
+            Self::new(ErrorKind::Io, TASK_CANCELLED)
+        }
+    }
+}
+
 /// Defence in depth for a driver that shows a server's or a library's message: they never
 /// put the password in it, so a message that contains it does so by coincidence (password
 /// `admin`, "not authorized on admin"). Substituting it would point at the password; the
@@ -206,6 +236,24 @@ mod tests {
             crate::manager::NOT_THIS_WINDOW,
             "This workspace is open in another window."
         );
+    }
+
+    /// A panicking blocking task: the error is the fixed one, without the panic's text
+    /// (tokio's own `Display` of the join error quotes it).
+    #[tokio::test]
+    async fn a_join_error_never_carries_the_panic_message() {
+        let joined = tokio::task::spawn_blocking(|| -> u32 { panic!("SELECT secret FROM t") }).await;
+        let e = joined.unwrap_err();
+        assert!(e.to_string().contains("SELECT secret"), "tokio quotes the payload: {e}");
+        let e = AppError::from(e);
+        assert_eq!(
+            serde_json::to_value(&e).unwrap(),
+            serde_json::json!({ "kind": "io", "message": INTERNAL_ERROR })
+        );
+        let task = tokio::spawn(std::future::pending::<()>());
+        task.abort();
+        let e = AppError::from(task.await.unwrap_err());
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Io, TASK_CANCELLED));
     }
 
     #[test]

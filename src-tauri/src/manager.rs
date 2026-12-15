@@ -134,6 +134,10 @@ pub const OPEN_IN_OTHER_WINDOW: &str = "This connection is open in another windo
 /// A command on a workspace, a SQL session or a transfer of another window. Fixed text: it
 /// names neither that window nor its connection, and repeats no id.
 pub const NOT_THIS_WINDOW: &str = "This workspace is open in another window.";
+/// A call on a SQL session that a panicking command left in quarantine
+/// ([`SessionManager::quarantine`]).
+pub const SESSION_QUARANTINED: &str =
+    "This SQL session was closed after an internal error; a new one is needed.";
 /// `open_workspace_for` whose window was closed, or its page reloaded, while it connected.
 pub const WINDOW_CLOSED: &str = "the window was closed while the connection was opening";
 
@@ -450,6 +454,9 @@ struct SqlSession {
     /// Process List: what the last `processes_list` on this session read, the only
     /// processes a kill through it may target. Short lock, never held across `.await`.
     listed: Mutex<processes::Listed>,
+    /// A command on this session panicked ([`SessionManager::quarantine`]): its connection
+    /// is being closed and every later call but a close or a cancel is `ConnectionLost`.
+    lost: AtomicBool,
 }
 
 impl SqlSession {
@@ -462,6 +469,7 @@ impl SqlSession {
             resend_loops: AtomicUsize::new(0),
             board: None,
             listed: Mutex::new(processes::Listed::default()),
+            lost: AtomicBool::new(false),
         }
     }
 
@@ -699,7 +707,7 @@ where
 {
     tokio::task::spawn_blocking(f)
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+        .map_err(AppError::from)?
 }
 
 /// Connects with `cfg`, through `tunnel` when there is one (`host` stays the DB host as
@@ -1092,7 +1100,7 @@ async fn close_bounded(session: AnySession) -> AppResult<()> {
     let close = tokio::spawn(async move { session.base().close().await });
     match tokio::time::timeout(CLOSE_TIMEOUT, close).await {
         Ok(Ok(closed)) => closed,
-        Ok(Err(e)) => Err(AppError::new(ErrorKind::Io, e.to_string())),
+        Ok(Err(e)) => Err(e.into()),
         Err(_) => Ok(()),
     }
 }
@@ -1247,11 +1255,17 @@ impl SessionManager {
 
     /// A SQL session of either kind (query or board): for cancel and close only.
     fn any_entry(&self, session_id: &str) -> AppResult<Arc<SqlSession>> {
-        self.state()
+        let entry = self
+            .state()
             .sessions
             .get(session_id)
             .cloned()
-            .ok_or_else(|| session_not_found(session_id))
+            .ok_or_else(|| session_not_found(session_id))?;
+        if entry.lost.load(SeqCst) {
+            // The page drops a lost session and opens a new one (`QueryTab`, boards).
+            return Err(AppError::new(ErrorKind::ConnectionLost, SESSION_QUARANTINED));
+        }
+        Ok(entry)
     }
 
     /// Runs `f` on the store once the saved connections were repaired of any password found
@@ -1829,7 +1843,7 @@ impl SessionManager {
         });
         let mut first_err = None;
         while let Some(done) = closing.join_next().await {
-            let closed = done.unwrap_or_else(|e| Err(AppError::new(ErrorKind::Io, e.to_string())));
+            let closed = done.unwrap_or_else(|e| Err(e.into()));
             if let Err(e) = closed {
                 first_err.get_or_insert(e);
             }
@@ -4225,6 +4239,47 @@ impl SessionManager {
             .map(str::to_string)
     }
 
+    /// After a command panicked (`ipc_boundary`): what it was working on may be left
+    /// half-changed (a driver connection in the middle of a reply, a statement whose outcome
+    /// is unknown), and nothing of it is trusted again. Every open workspace the call named
+    /// gets its browse connection marked lost (the next read rebuilds it, as after a lost
+    /// connection), and every SQL session it named is marked lost at once (later calls on it
+    /// are `ConnectionLost`, [`SESSION_QUARANTINED`]; the page then opens a new one) and is
+    /// closed by the returned future (cancel, then close, each bounded), which the caller runs
+    /// off the answer path. "Named": any string of the call's arguments, at any depth, as the
+    /// window guard reads them (`window_guard::check` already refused another window's ids).
+    /// Anything else, and ids of nothing open, are left alone.
+    pub fn quarantine(&self, args: &serde_json::Value) -> impl Future<Output = ()> + Send + 'static {
+        let mut named = HashSet::new();
+        let mut pending = vec![args];
+        while let Some(value) = pending.pop() {
+            match value {
+                serde_json::Value::String(text) => {
+                    named.insert(text.as_str());
+                }
+                serde_json::Value::Array(items) => pending.extend(items),
+                serde_json::Value::Object(fields) => {
+                    named.extend(fields.keys().map(String::as_str));
+                    pending.extend(fields.values());
+                }
+                _ => {}
+            }
+        }
+        let lost: Vec<Arc<SqlSession>> = {
+            let mut st = self.state();
+            for id in &named {
+                if let Some(ws) = st.workspaces.get_mut(*id) {
+                    ws.browse_lost = true;
+                }
+            }
+            named.iter().filter_map(|id| st.sessions.get(*id).cloned()).collect()
+        };
+        for entry in &lost {
+            entry.lost.store(true, SeqCst);
+        }
+        board_sessions::shut_down(lost)
+    }
+
     /// Every id the window `label` must not use: the open workspaces of the other windows,
     /// their SQL sessions (a query tab's, a diagram's, a board's, a process list's: every
     /// dedicated session registered in the manager follows its workspace) and their running
@@ -4831,6 +4886,9 @@ mod tests {
     mod window_owners;
     /// Users and privileges: `manager/tests/users.rs`.
     mod users;
+    /// A command that panics (`ipc_boundary`, #579): `manager/tests/panics.rs`.
+    #[cfg(not(windows))]
+    mod panics;
 
     use std::path::PathBuf;
     use std::sync::Mutex;
