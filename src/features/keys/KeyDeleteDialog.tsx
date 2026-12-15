@@ -114,7 +114,7 @@ export function KeyDeleteDialog({ workspace, object, onDone, onCancel }: Props) 
   const shown = whole ?? keyLabel(object.name);
   const command = d.unlink(whole === null ? shown : quoteArg(whole));
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg/70">
+    <div className="fixed inset-0 z-modal flex items-center justify-center bg-bg/70">
       <div
         ref={ref}
         role="dialog"

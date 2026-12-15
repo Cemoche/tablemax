@@ -2,6 +2,7 @@ import { create } from "zustand";
 import * as ipc from "../lib/ipc";
 import { toAppError } from "../lib/errors";
 import { dict } from "../lib/records";
+import { whenPageReady } from "../lib/pageLoad";
 import { MAX_NAME_CHARS } from "../features/boards/limits";
 import { strings } from "../lib/strings";
 import type {
@@ -1114,6 +1115,9 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     sshSecret: string | null,
     acceptFingerprint: string | null,
   ) => {
+    // Never before this page load's windowReady (#695): it would close what this opens.
+    const pageLoad = whenPageReady();
+    if (pageLoad) await pageLoad;
     const info = await ipc.workspaceOpen(cfg.id, password, sshSecret, acceptFingerprint);
     let schemas: string[];
     try {
@@ -1237,6 +1241,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     let info: WorkspaceInfo;
     let schemas: string[];
     try {
+      const pageLoad = whenPageReady();
+      if (pageLoad) await pageLoad;
       info = await ipc.workspaceOpen(cfg.id, password, sshSecret, acceptFingerprint);
     } catch (e) {
       status("disconnected");

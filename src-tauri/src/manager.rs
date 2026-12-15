@@ -149,6 +149,10 @@ pub const OPEN_IN_OTHER_WINDOW: &str = "This connection is open in another windo
 /// A command on a workspace, a SQL session or a transfer of another window. Fixed text: it
 /// names neither that window nor its connection, and repeats no id.
 pub const NOT_THIS_WINDOW: &str = "This workspace is open in another window.";
+/// A call on a SQL session that a panicking command left in quarantine
+/// ([`SessionManager::quarantine`]).
+pub const SESSION_QUARANTINED: &str =
+    "This SQL session was closed after an internal error; any open transaction was rolled back.";
 /// `open_workspace_for` whose window was closed, or its page reloaded, while it connected.
 pub const WINDOW_CLOSED: &str = "the window was closed while the connection was opening";
 
@@ -547,6 +551,10 @@ struct SqlSession {
     /// Process List: what the last `processes_list` on this session read, the only
     /// processes a kill through it may target. Short lock, never held across `.await`.
     listed: Mutex<processes::Listed>,
+    /// A command on this session panicked ([`SessionManager::quarantine`]): its connection
+    /// is being closed and every later call on it but a close, a cancel included (there is
+    /// nothing left to cancel), is `ConnectionLost`.
+    lost: AtomicBool,
 }
 
 impl SqlSession {
@@ -559,6 +567,7 @@ impl SqlSession {
             resend_loops: AtomicUsize::new(0),
             board: None,
             listed: Mutex::new(processes::Listed::default()),
+            lost: AtomicBool::new(false),
         }
     }
 
@@ -806,7 +815,7 @@ where
 {
     tokio::task::spawn_blocking(f)
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+        .map_err(AppError::from)?
 }
 
 /// Connects with `cfg`, through `tunnel` when there is one (`host` stays the DB host as
@@ -1016,6 +1025,17 @@ fn check_mongo_config_with(cfg: &ConnectionConfig, enabled: bool) -> AppResult<(
     Ok(())
 }
 
+/// Before a MongoDB connection is saved: its advanced options are only the allowed keys
+/// (`mongo::options::check_saved_options`, #762). Not part of [`check_config`], which also
+/// runs when a connection opens: a row saved earlier with another key still opens (the
+/// driver options skip such a key). Other drivers pass.
+fn check_mongo_options(cfg: &ConnectionConfig) -> AppResult<()> {
+    match (&cfg.kind, &cfg.mongo) {
+        (DriverKind::MongoDb, Some(m)) => driver::mongo::options::check_saved_options(&m.options),
+        _ => Ok(()),
+    }
+}
+
 /// Longest Redis key separator, in characters (spec R7).
 const REDIS_SEPARATOR_MAX_CHARS: usize = 8;
 
@@ -1181,7 +1201,7 @@ async fn close_bounded(session: AnySession) -> AppResult<()> {
     let close = tokio::spawn(async move { session.base().close().await });
     match tokio::time::timeout(CLOSE_TIMEOUT, close).await {
         Ok(Ok(closed)) => closed,
-        Ok(Err(e)) => Err(AppError::new(ErrorKind::Io, e.to_string())),
+        Ok(Err(e)) => Err(e.into()),
         Err(_) => Ok(()),
     }
 }
@@ -1336,11 +1356,17 @@ impl SessionManager {
 
     /// A SQL session of either kind (query or board): for cancel and close only.
     fn any_entry(&self, session_id: &str) -> AppResult<Arc<SqlSession>> {
-        self.state()
+        let entry = self
+            .state()
             .sessions
             .get(session_id)
             .cloned()
-            .ok_or_else(|| session_not_found(session_id))
+            .ok_or_else(|| session_not_found(session_id))?;
+        if entry.lost.load(SeqCst) {
+            // The page drops a lost session and opens a new one (`QueryTab`, boards).
+            return Err(AppError::new(ErrorKind::ConnectionLost, SESSION_QUARANTINED));
+        }
+        Ok(entry)
     }
 
     /// Runs `f` on the store once the saved connections were repaired of any password found
@@ -1387,6 +1413,7 @@ impl SessionManager {
         ssh_secret: Option<String>,
     ) -> AppResult<ConnectionConfig> {
         check_config(&cfg, self.flags)?;
+        check_mongo_options(&cfg)?;
         let (st, sec, identity) = (
             self.store.clone(),
             self.secrets.clone(),
@@ -1921,7 +1948,7 @@ impl SessionManager {
         });
         let mut first_err = None;
         while let Some(done) = closing.join_next().await {
-            let closed = done.unwrap_or_else(|e| Err(AppError::new(ErrorKind::Io, e.to_string())));
+            let closed = done.unwrap_or_else(|e| Err(e.into()));
             if let Err(e) = closed {
                 first_err.get_or_insert(e);
             }
@@ -4504,6 +4531,56 @@ impl SessionManager {
             .map(str::to_string)
     }
 
+    /// The open workspaces and SQL sessions a call names: those whose id is a string of
+    /// `args`, at any depth, as the window guard reads them (`window_guard::any_string`;
+    /// it already refused another window's ids). Kept by `ipc_boundary` for
+    /// [`Self::quarantine`] in case the command panics: bounded by what is open, whatever
+    /// the size of `args`, and read without holding the state lock.
+    pub fn ids_named(&self, args: &serde_json::Value) -> Vec<String> {
+        let open: HashSet<String> = {
+            let st = self.state();
+            st.workspaces.keys().chain(st.sessions.keys()).cloned().collect()
+        };
+        let Some(longest) = open.iter().map(String::len).max() else {
+            return Vec::new();
+        };
+        let mut named = HashSet::new();
+        crate::window_guard::any_string(args, |text| {
+            if text.len() <= longest
+                && let Some(id) = open.get(text)
+            {
+                named.insert(id.clone());
+            }
+            false
+        });
+        named.into_iter().collect()
+    }
+
+    /// After a command panicked (`ipc_boundary`): what it was working on may be left
+    /// half-changed (a driver connection in the middle of a reply, a statement whose outcome
+    /// is unknown), and nothing of it is trusted again. Of `named` ([`Self::ids_named`]),
+    /// every workspace still open gets its browse connection marked lost (the next read
+    /// rebuilds it, as after a lost connection), and every SQL session still open is marked
+    /// lost at once (every later call on it but a close, a cancel included, is
+    /// `ConnectionLost`, [`SESSION_QUARANTINED`]; the page then opens a new one) and is
+    /// closed by the returned future (cancel, then close, each bounded), which the caller
+    /// runs off the answer path.
+    pub fn quarantine(&self, named: &[String]) -> impl Future<Output = ()> + Send + 'static {
+        let lost: Vec<Arc<SqlSession>> = {
+            let mut st = self.state();
+            for id in named {
+                if let Some(ws) = st.workspaces.get_mut(id) {
+                    ws.browse_lost = true;
+                }
+            }
+            named.iter().filter_map(|id| st.sessions.get(id).cloned()).collect()
+        };
+        for entry in &lost {
+            entry.lost.store(true, SeqCst);
+        }
+        board_sessions::shut_down(lost)
+    }
+
     /// Every id the window `label` must not use: the open workspaces of the other windows,
     /// their SQL sessions (a query tab's, a diagram's, a board's, a process list's: every
     /// dedicated session registered in the manager follows its workspace) and their running
@@ -4534,31 +4611,46 @@ impl SessionManager {
 
     /// Closes everything the window `label` holds: called when that window is destroyed,
     /// and when its page loads (a reloaded page knows none of the workspaces the previous
-    /// one opened). Its workspaces leave the map at once, all under one lock, and the
+    /// one opened: `lib.rs` `page_started` in two halves, then `window_ready`). Its workspaces leave the map at once, all under one lock, and the
     /// connections it is still opening are closed as soon as they are open
     /// ([`Opening::settle`]); then each workspace is closed like [`Self::close_workspace`]
     /// (transfers, SQL sessions, browse connection, tunnel, each within its bounds), all
     /// at the same time. No workspace of another window is touched. Every close is
     /// attempted; the first error is returned. A label that owns nothing is `Ok`.
     pub async fn close_owned_by(&self, label: &str) -> AppResult<()> {
-        let taken: Vec<TakenWorkspace> = {
-            let mut guard = self.state();
-            let st = &mut *guard;
-            st.opening.retain(|_, c| c.owner != label);
-            let ids: Vec<String> = st
-                .workspaces
-                .keys()
-                .filter(|id| st.owner_of(id) == Some(label))
-                .cloned()
-                .collect();
+        let taken = self.take_owned_by(label);
+        self.close_taken_window(taken).await
+    }
+
+    /// The first half of [`Self::close_owned_by`], synchronous: the window's workspaces
+    /// leave the map and its opens in flight lose their claim, at once, so that whatever
+    /// opens for that label from now on is not touched by the close. Used where the take
+    /// must happen before anything else can run (`lib.rs`: a new page started in the
+    /// window, before its scripts). Closed by [`Self::close_taken_window`].
+    pub fn take_owned_by(&self, label: &str) -> TakenWindow {
+        let mut guard = self.state();
+        let st = &mut *guard;
+        st.opening.retain(|_, c| c.owner != label);
+        let ids: Vec<String> = st
+            .workspaces
+            .keys()
+            .filter(|id| st.owner_of(id) == Some(label))
+            .cloned()
+            .collect();
+        TakenWindow(
             ids.into_iter()
                 .filter_map(|id| {
                     let (ws, sessions) = st.take_workspace(&id)?;
                     Some((id, ws, sessions))
                 })
-                .collect()
-        };
-        self.close_all(taken).await
+                .collect(),
+        )
+    }
+
+    /// The second half of [`Self::close_owned_by`]: closes what [`Self::take_owned_by`]
+    /// took, as `close_owned_by` does.
+    pub async fn close_taken_window(&self, taken: TakenWindow) -> AppResult<()> {
+        self.close_all(taken.0).await
     }
 
     /// Closes the taken workspaces at the same time; the first error.
@@ -4576,6 +4668,18 @@ impl SessionManager {
 
 /// A workspace taken out of the map: its id, itself and its SQL sessions.
 type TakenWorkspace = (String, Workspace, Vec<Arc<SqlSession>>);
+
+/// The workspaces of a window taken out of the manager ([`SessionManager::take_owned_by`]),
+/// to close ([`SessionManager::close_taken_window`]).
+#[must_use = "taken workspaces are closed with close_taken_window"]
+pub struct TakenWindow(Vec<TakenWorkspace>);
+
+impl TakenWindow {
+    /// The window held nothing.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
 /// The close of several workspaces ([`SessionManager::close_all`]).
 type Closing<'a> = std::pin::Pin<Box<dyn Future<Output = AppResult<()>> + Send + 'a>>;
 
@@ -5165,6 +5269,9 @@ mod tests {
     mod window_owners;
     /// Users and privileges: `manager/tests/users.rs`.
     mod users;
+    /// A command that panics (`ipc_boundary`, #579): `manager/tests/panics.rs`.
+    #[cfg(not(windows))]
+    mod panics;
 
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -11106,6 +11213,49 @@ mod tests {
         let listed = mgr.list_connections().await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, saved.id);
+    }
+
+    /// #762: a save with an option outside the allow-list stores nothing; every allowed
+    /// key saves; a row already holding another key still lists and opens its options.
+    #[tokio::test]
+    async fn mongo_save_refuses_options_outside_the_allow_list() {
+        let (_dir, _secrets, mgr) = flagged(flags_with(|f| f.mongodb = true));
+        let with = |options: Vec<(String, String)>| {
+            let mut c = mongo_cfg(SslMode::Disable);
+            c.mongo.as_mut().unwrap().options = options;
+            c
+        };
+        let opt = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
+        let long = "x".repeat(driver::mongo::options::MAX_OPTION_VALUE_BYTES + 1);
+        for bad in [
+            opt("proxyPassword", "a-fake-value"),
+            opt("tlsCertificateKeyFilePassword", "a-fake-value"),
+            opt("tlsInsecure", "true"),
+            opt("notAnOption", "1"),
+            opt("appName", &long),
+            opt("appName", "a\nb"),
+        ] {
+            let err = mgr
+                .save_connection(with(bad.clone()), Some("pw".into()), None)
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Invalid, "{}", bad[0].0);
+            assert!(!err.message.contains("a-fake-value"), "{}", err.message);
+        }
+        assert!(mgr.list_connections().await.unwrap().is_empty());
+
+        let all: Vec<(String, String)> = driver::mongo::options::ALLOWED_OPTIONS
+            .iter()
+            .map(|k| (k.to_string(), "1".to_string()))
+            .collect();
+        let saved = mgr
+            .save_connection(with(all.clone()), Some("pw".into()), None)
+            .await
+            .unwrap();
+        let read = mgr.list_connections().await.unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].id, saved.id);
+        assert_eq!(read[0].mongo.as_ref().unwrap().options, all);
     }
 
     fn unreachable_ssh() -> SshSettings {
