@@ -426,7 +426,7 @@ test("hostile_names_are_inert_and_accepted_by_the_backend_rules", () => {
     expect(SVG_ELEMENTS).toContain(el.tagName);
     for (const a of Array.from(el.attributes)) {
       expect(a.name).toMatch(
-        /^(xmlns|xml:space|width|height|viewBox|x|y|fill|stroke|stroke-width|stroke-dasharray|stroke-opacity|fill-opacity|d|font-family|font-size|font-weight|text-anchor|dominant-baseline|direction)$/,
+        /^(xmlns|xml:space|width|height|viewBox|x|y|overflow|fill|stroke|stroke-width|stroke-dasharray|stroke-opacity|fill-opacity|d|font-family|font-size|font-weight|text-anchor|dominant-baseline|direction)$/,
       );
       for (const n of names) if (n.length > 3) expect(a.value).not.toContain(n.slice(0, 12));
     }
@@ -582,4 +582,45 @@ test("svg_over_the_limit_is_refused_before_it_is_all_made", async () => {
   ).rejects.toBeInstanceOf(ExportTooLargeError);
   // Refused at the step that passed the limit: the rest was never made.
   expect(progress.length).toBeLessThan(3);
+});
+
+// ---- Texts are clipped to their table, whatever the viewer's font ----
+
+test("every_table_text_sits_in_a_clipping_nested_svg_of_its_box", () => {
+  const long = "a_very_long_column_name_".repeat(6);
+  const scene = sceneOf([table("orders", ["id", long], { name: long }), table("users")], []);
+  const svg = toSvg(scene, THEME, "t");
+  expect(checkSvg(svg)).toBeNull();
+  const doc = parse(svg);
+  const frame = exportFrame(scene);
+  const clips = Array.from(doc.querySelectorAll("svg svg"));
+  // One clip per table, not one per text; no clipPath (the backend refuses it) and no id.
+  expect(clips).toHaveLength(2);
+  expect(doc.querySelector("clipPath, [clip-path], [id]")).toBeNull();
+  for (const node of scene.nodes) {
+    const box = { x: node.rect.x - frame.x, y: node.rect.y - frame.y, w: node.rect.w, h: node.rect.h };
+    const clip = clips.find((c) => c.getAttribute("viewBox") === `${box.x} ${box.y} ${box.w} ${box.h}`);
+    expect(clip).toBeDefined();
+    // The clip is its own viewBox: the texts inside keep the image's coordinates.
+    expect(clip?.getAttribute("overflow")).toBe("hidden");
+    expect(clip?.getAttribute("x")).toBe(String(box.x));
+    expect(clip?.getAttribute("y")).toBe(String(box.y));
+    expect(clip?.getAttribute("width")).toBe(String(box.w));
+    expect(clip?.getAttribute("height")).toBe(String(box.h));
+  }
+  const all = Array.from(doc.querySelectorAll("text"));
+  expect(all.length).toBeGreaterThan(0);
+  for (const t of all) expect(t.closest("svg svg")).not.toBeNull();
+});
+
+test("clipped_names_are_still_escaped_and_the_image_is_deterministic", () => {
+  const hostile = `<b>&"'‮`.repeat(20);
+  const scene = sceneOf([table(hostile, ["id", hostile])], [link(hostile, hostile, { fromRow: "id" })]);
+  const a = toSvg(scene, THEME, "t");
+  expect(toSvg(scene, THEME, "t")).toBe(a);
+  expect(checkSvg(a)).toBeNull();
+  expect(a).not.toContain("<b>");
+  expect(a).not.toContain("‮");
+  expect(parse(a).querySelector("parsererror")).toBeNull();
+  expect(parse(a).querySelectorAll("svg svg text").length).toBeGreaterThan(0);
 });
