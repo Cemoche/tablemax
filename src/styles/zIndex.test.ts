@@ -59,7 +59,7 @@ const LEGACY: Allowed[] = [
 ];
 
 const ALLOWED = [...LOCAL, ...LEGACY];
-const norm = (f: string) => normalize(f).replaceAll("\\", "/");
+const norm = (f: string) => normalize(f).replace(/\\/g, "/");
 
 function rawTokens(text: string): string[] {
   return (text.match(LITERAL) ?? []).flatMap((l) => l.match(RAW_Z) ?? []);
