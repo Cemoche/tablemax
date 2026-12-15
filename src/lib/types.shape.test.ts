@@ -894,6 +894,7 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
       {"kind":"nonTransactional"},
       {"kind":"notStrictSqlMode"},
       {"kind":"indexesAffected","names":["i"]},
+      {"kind":"valuesConverted","columns":["c"]},
       {"kind":"constraintsAffected","names":["t_f_fkey","t_f_check"]},
       {"kind":"sequenceTypeKept","column":"id","sequence":"t_id_seq","typeName":"integer"},
       {"kind":"constraintDropped","index":"t_a_key","constraint":"t_a_key","exclusion":false}
@@ -903,9 +904,11 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
   const notes: DdlNote[] = preview.notes;
   const affected = notes[3];
   if (affected.kind === "indexesAffected") expect(affected.names).toEqual(["i"]);
-  const constraints = notes[4];
+  const converted = notes[4];
+  if (converted.kind === "valuesConverted") expect(converted.columns).toEqual(["c"]);
+  const constraints = notes[5];
   if (constraints.kind === "constraintsAffected") expect(constraints.names).toEqual(["t_f_fkey", "t_f_check"]);
-  const sequence = notes[5];
+  const sequence = notes[6];
   if (sequence.kind === "sequenceTypeKept") {
     expect([sequence.column, sequence.sequence, sequence.typeName]).toEqual(["id", "t_id_seq", "integer"]);
   }
@@ -914,6 +917,7 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
     "nonTransactional",
     "notStrictSqlMode",
     "indexesAffected",
+    "valuesConverted",
     "constraintsAffected",
     "sequenceTypeKept",
     "constraintDropped",

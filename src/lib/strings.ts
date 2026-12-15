@@ -683,6 +683,8 @@ export const strings = {
       copyCreate: "Copy script as CREATE",
       copySelectTop: "Copy script as SELECT top 100",
       refresh: "Refresh",
+      // ER diagrams, Task 11
+      showInDiagram: "Show in Diagram",
     },
     treeLabel: "Database objects",
     copyFailed: (message: string) => `Could not copy: ${message}`,
@@ -1295,6 +1297,9 @@ export const strings = {
         notStrictSqlMode:
           "The server's SQL mode is not strict: a type change may cut or change stored values without an error.",
         indexesAffected: (names: string) => `Dropping a column also drops these indexes: ${names}`,
+        /** Task 6: SQLite stores the copied values of retyped columns as their new type converts them. */
+        valuesConverted: (columns: string) =>
+          `The rows are copied into the new type of these columns, and SQLite converts their values to it (for example the text '007' becomes the number 7 in an INTEGER column, and a REAL keeps 15 significant digits in a TEXT column). On a STRICT table, a value that does not convert stops the commit: ${columns}`,
         constraintsAffected: (names: string) =>
           `Dropping a column also drops these foreign keys and CHECK constraints: ${names}`,
         /** A serial column whose type changes keeps its sequence's type (PostgreSQL). */
@@ -1756,6 +1761,8 @@ export const strings = {
       metricsBoard: "Metrics Board",
       // ER diagrams, Task 8
       openDiagram: "Open ER Diagram",
+      // ER diagrams, Task 11
+      showTableInDiagram: "Show Table in Diagram",
     },
   },
   // Plan 4 Task 8: query history panel (right side of the SQL tab).
@@ -2069,7 +2076,58 @@ export const strings = {
         `${n.toLocaleString("en-US")} ${n === 1 ? "table" : "tables"} moved to the right to avoid overlap. Reset Layout to rearrange.`,
     },
     // Task 11
-    panel: {},
+    panel: {
+      /** The toolbar's group of find and neighbours controls. */
+      findGroup: "Find",
+      find: "Find table",
+      findPlaceholder: "Find table",
+      /** After a search: how many tables it found (said politely). */
+      found: (n: number) => (n === 0 ? "No tables found" : `${n.toLocaleString("en-US")} ${n === 1 ? "table" : "tables"} found`),
+      neighbours: "Neighbours",
+      neighboursHint: "Show only the selected table and the tables it is linked to",
+      /** The depth choice of the neighbours view: how many links away. */
+      depth: "Depth",
+      depthOption: (n: 1 | 2) => (n === 1 ? "1 link away" : "2 links away"),
+      /** Said in the status line while the neighbours view is shown. */
+      neighboursOf: (table: string) => `Neighbours of ${table}`,
+      notSaved: "Positions in this view are not saved",
+      /** The neighbours of a table the diagram does not have (dropped since, a view): every table is shown. */
+      notInDiagram: (table: string) => `${table} is not in this diagram; showing all tables`,
+      allTablesHint: "Show every table of the schema again",
+      /** The button that shows or hides the panel, and the panel itself. */
+      toggle: "Tables Panel",
+      toggleHint: "Show or hide the list of tables",
+      label: "Tables",
+      resize: "Resize the tables panel",
+      list: "Tables",
+      noMatch: "No tables match",
+      /** A table of another schema, or one the schema does not have, in the list. */
+      external: "other schema",
+      missing: "not found",
+      details: (table: string) => `Details of ${table}`,
+      noSelection: "Select a table to see its columns and relationships.",
+      columns: "Columns",
+      colName: "Name",
+      colType: "Type",
+      colKey: "Key",
+      colNullable: "Nullable",
+      yes: "Yes",
+      no: "No",
+      pk: "PK",
+      fk: "FK",
+      moreColumns: (n: number) => `${n.toLocaleString("en-US")} more ${n === 1 ? "column" : "columns"} not shown`,
+      references: "References",
+      referencedBy: "Referenced by",
+      none: "None",
+      /** One relationship's button: the other table, the key's name and its columns. */
+      relation: (table: string, key: string, columns: string) => `${table} · ${key} (${columns})`,
+      openData: "Open Data",
+      openStructure: "Open Structure",
+      showNeighbours: "Show Neighbours",
+      /** After Open Data / Open Structure in their names, for a screen reader: the table. */
+      of: (table: string) => `: ${table}`,
+      notes: "Notes",
+    },
     // Task 12
     keyboard: {},
     // Task 14
