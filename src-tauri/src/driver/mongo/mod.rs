@@ -49,18 +49,44 @@ fn too_old(found: Option<i64>) -> AppError {
     )
 }
 
-/// Refuses a server older than MongoDB 4.4 from its `hello` reply (`maxWireVersion`).
-pub fn check_hello(hello: &Document) -> AppResult<()> {
-    let max = match hello.get("maxWireVersion") {
+/// The largest message a MongoDB server announces (`maxMessageSizeBytes` of `hello`, the
+/// same from 4.4 to 8): the driver reads a reply of whatever size the server announced
+/// there, up to 2 GiB (#672).
+pub const MAX_MESSAGE_SIZE_BYTES: i64 = 48_000_000;
+/// The largest document a MongoDB server announces (`maxBsonObjectSize`, 16 MiB), plus the
+/// 16 KiB the server allows itself for its own replies.
+pub const MAX_BSON_OBJECT_SIZE: i64 = 16 * 1024 * 1024 + 16 * 1024;
+
+/// A number of a `hello` reply.
+fn hello_number(hello: &Document, key: &str) -> Option<i64> {
+    match hello.get(key) {
         Some(mongodb::bson::Bson::Int32(v)) => Some(i64::from(*v)),
         Some(mongodb::bson::Bson::Int64(v)) => Some(*v),
         Some(mongodb::bson::Bson::Double(v)) => Some(*v as i64),
         _ => None,
-    };
-    match max {
-        Some(v) if v >= i64::from(MIN_WIRE_VERSION) => Ok(()),
-        other => Err(too_old(other)),
     }
+}
+
+/// Refuses a server older than MongoDB 4.4 from its `hello` reply (`maxWireVersion`), and
+/// one that announces larger messages or documents than a MongoDB server does (#672).
+pub fn check_hello(hello: &Document) -> AppResult<()> {
+    match hello_number(hello, "maxWireVersion") {
+        Some(v) if v >= i64::from(MIN_WIRE_VERSION) => {}
+        other => return Err(too_old(other)),
+    }
+    let over = |key, max| hello_number(hello, key).is_some_and(|v| v > max);
+    if over("maxMessageSizeBytes", MAX_MESSAGE_SIZE_BYTES)
+        || over("maxBsonObjectSize", MAX_BSON_OBJECT_SIZE)
+    {
+        return Err(AppError::new(
+            ErrorKind::Connection,
+            format!(
+                "this server announces replies larger than a MongoDB server sends (over \
+                 {MAX_MESSAGE_SIZE_BYTES} bytes, or documents over 16 MiB): refused"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// A server selection timeout's message cut down to why the last server could not be used
@@ -123,6 +149,20 @@ pub(crate) fn too_deep_message() -> String {
     )
 }
 
+/// The driver refused a reply for the size its header announced (`Message::read_from`:
+/// over the connection's `maxMessageSizeBytes`, 48 MiB before the handshake).
+fn is_too_large(message: &str) -> bool {
+    message.contains("Message length ") && message.contains(" over maximum ")
+}
+
+/// The message of a reply refused for its size (#672).
+pub(crate) fn too_large_message() -> String {
+    format!(
+        "the server's reply is larger than a MongoDB server sends (over {MAX_MESSAGE_SIZE_BYTES} \
+         bytes): refused"
+    )
+}
+
 /// A driver error as an `AppError`. `connected`: the session was open, so a network
 /// failure means the connection was lost (the manager then rebuilds it).
 fn map_error(e: &mongodb::error::Error, connected: bool) -> AppError {
@@ -140,6 +180,13 @@ fn map_error(e: &mongodb::error::Error, connected: bool) -> AppError {
             _ => ErrorKind::Query,
         };
         return AppError::new(kind, too_deep_message());
+    }
+    if is_too_large(&e.to_string()) {
+        let kind = match e.kind.as_ref() {
+            K::ServerSelection { .. } => network,
+            _ => ErrorKind::Query,
+        };
+        return AppError::new(kind, too_large_message());
     }
     let message = describe(e);
     if is_too_old(&message) {
@@ -490,6 +537,47 @@ mod tests {
         }
         assert!(check_hello(&doc! { "maxWireVersion": 9 }).is_ok());
         assert!(check_hello(&doc! { "maxWireVersion": 21 }).is_ok());
+    }
+
+    #[test]
+    fn server_announcing_larger_replies_is_refused() {
+        // What MongoDB 4.4 to 8 announce, as the driver reads them (#672).
+        let real = doc! {
+            "maxWireVersion": 21,
+            "maxBsonObjectSize": 16_777_216,
+            "maxMessageSizeBytes": 48_000_000,
+        };
+        assert!(check_hello(&real).is_ok());
+        for (key, value) in [
+            ("maxMessageSizeBytes", mongodb::bson::Bson::Int32(i32::MAX)),
+            ("maxMessageSizeBytes", mongodb::bson::Bson::Int32(48_000_001)),
+            ("maxMessageSizeBytes", mongodb::bson::Bson::Int64(1 << 40)),
+            ("maxMessageSizeBytes", mongodb::bson::Bson::Double(1e12)),
+            ("maxBsonObjectSize", mongodb::bson::Bson::Int32(1 << 30)),
+            ("maxBsonObjectSize", mongodb::bson::Bson::Int64(MAX_BSON_OBJECT_SIZE + 1)),
+        ] {
+            let mut hello = real.clone();
+            hello.insert(key, value.clone());
+            let e = check_hello(&hello).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Connection, "{key}: {value}");
+            assert!(e.message.contains("larger than a MongoDB server sends"), "{}", e.message);
+            assert!(!e.message.contains(&value.to_string()), "{}", e.message);
+        }
+        let mut internal = real.clone();
+        internal.insert("maxBsonObjectSize", MAX_BSON_OBJECT_SIZE);
+        assert!(check_hello(&internal).is_ok());
+    }
+
+    /// The driver's own text (`Message::read_from`; its error kind cannot be built here: the
+    /// mapping is checked end to end by `tests/mongo_reply_size.rs`).
+    #[test]
+    fn replies_refused_for_their_size_are_recognised() {
+        assert!(is_too_large(
+            "The server returned an invalid reply to a database operation: Message length \
+             268435456 over maximum 48000000"
+        ));
+        assert!(!is_too_large("Message length mismatch"));
+        assert!(!too_large_message().contains("268435456"));
     }
 
     #[test]
