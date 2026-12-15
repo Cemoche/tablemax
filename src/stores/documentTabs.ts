@@ -200,13 +200,28 @@ export const sameObject = (a: ObjectRef, b: ObjectRef) => a.schema === b.schema 
 
 /** The cancels not answered yet, by collection (a key the frontend makes; Map: never a prototype). */
 const cancels = new Map<string, Promise<void>>();
+/**
+ * How long a cancel may stay unanswered before it stops holding back the reads after it. The
+ * backend bounds its own wait with `CANCEL_TIMEOUT` (5 s, src-tauri/src/manager.rs); this is
+ * 2 s longer so a cancel that answers "still running" at the backend's bound is heard first,
+ * and only a cancel that never answers (a command that panicked leaves its promise pending)
+ * is given up on here.
+ */
+export const CANCEL_WAIT_MS = 7_000;
+
+/** Tests only: forgets the cancels not answered yet, so one test does not hold back the next. */
+export function __resetCancelsForTests(): void {
+  cancels.clear();
+}
+
 const collectionKey = (workspaceId: string, object: ObjectRef) => JSON.stringify([workspaceId, object.schema, object.name]);
 
 /**
  * Cancels the reads of `object` in flight (`documentsCancel`, which resolves once they
  * returned) and records it: `pendingCancels` gives it to wait for before a new read of that collection
  * is sent, so the cancel can never stop a read asked for after it. Returns the call itself
- * (it rejects when a read still runs after 5 s).
+ * (it rejects when a read still runs after 5 s). A call unanswered after `CANCEL_WAIT_MS`
+ * stops holding back the next reads; its late answer changes nothing.
  */
 export function cancelReads(workspaceId: string, object: ObjectRef): Promise<void> {
   const key = collectionKey(workspaceId, object);
@@ -217,9 +232,18 @@ export function cancelReads(workspaceId: string, object: ObjectRef): Promise<voi
   } catch (e) {
     call = Promise.reject(e);
   }
-  // Settled either way: a cancel that fails leaves the old read to its time limit, and its
-  // late answer is dropped by its request id; the next read must not wait for ever.
-  const done = Promise.all([cancels.get(key), call.catch(() => {})]).then(() => {
+  // Settled either way, or unanswered after CANCEL_WAIT_MS: a cancel that fails or stays silent
+  // leaves the old read to its time limit, and its late answer is dropped by its request id; the
+  // next read must not wait for ever. The timer is cleared when the call settles first.
+  const bounded = new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, CANCEL_WAIT_MS);
+    const settle = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    call.then(settle, settle);
+  });
+  const done = Promise.all([cancels.get(key), bounded]).then(() => {
     if (cancels.get(key) === done) cancels.delete(key);
   });
   cancels.set(key, done);

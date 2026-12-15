@@ -1,8 +1,8 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { beforeEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import type { DocumentPage, DocumentQuery, ObjectRef } from "../../lib/types";
-import { EMPTY_QUERY, useDocumentTabs } from "../../stores/documentTabs";
+import { CANCEL_WAIT_MS, EMPTY_QUERY, __resetCancelsForTests, useDocumentTabs } from "../../stores/documentTabs";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { documentCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { errorField, nextHeaderSort, shownHeaderSort, sortDocument, useDocumentPage } from "./useDocumentPage";
@@ -36,8 +36,19 @@ function deferred<T>() {
 
 const q = (patch: Partial<DocumentQuery> = {}): DocumentQuery => ({ ...EMPTY_QUERY, ...patch });
 
+/** Lets the pending promise callbacks run (no timer involved). */
+const flush = () =>
+  act(async () => {
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+  });
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
 beforeEach(() => {
   vi.resetAllMocks();
+  __resetCancelsForTests();
   useDocumentTabs.setState({ tabs: {}, queries: {} });
   useSettings.setState({ settings: { ...DEFAULT_SETTINGS, pageSize: 300 } });
   vi.mocked(ipc.documentsCount).mockResolvedValue({ t: "exact", v: 2 });
@@ -424,9 +435,7 @@ test("#555: a Find waits for the cancel of the read it replaces before asking fo
   expect(ipc.documentsCancel).toHaveBeenCalledWith("w1", orders);
   expect(result.current.loading).toBe(true);
   // The backend has not answered the cancel: the new page is not sent yet (it would be cancelled too).
-  await act(async () => {
-    await new Promise((r) => setTimeout(r, 20));
-  });
+  await flush();
   expect(ipc.documentsPage).toHaveBeenCalledTimes(2);
   await act(async () => {
     slow.reject({ kind: "cancelled", message: "cancelled" });
@@ -472,6 +481,85 @@ test("#555: a cancel that fails (still running after 5 s) does not block the nex
   expect(result.current.page?.rows).toHaveLength(3);
 });
 
+/** A tab with a read running, then a Find whose cancel is the given promise; returns what the tests look at. */
+async function findWithCancel(cancel: Promise<void>, id = "t1") {
+  vi.mocked(ipc.documentsPage).mockResolvedValueOnce(page(1));
+  const hook = renderHook(() => useDocumentPage("w1", id, orders));
+  await waitFor(() => expect(hook.result.current.countState).toBe("done"));
+  const slow = deferred<DocumentPage>();
+  vi.mocked(ipc.documentsPage).mockReturnValueOnce(slow.promise).mockResolvedValue(page(3));
+  act(() => hook.result.current.run(q({ filter: "{a: 1}" })));
+  await waitFor(() => expect(ipc.documentsPage).toHaveBeenCalledTimes(2));
+  vi.mocked(ipc.documentsCancel).mockReturnValueOnce(cancel);
+  return { ...hook, slow };
+}
+
+test("#555: a cancel that never answers stops blocking the next page after the bound, not before", async () => {
+  const { result, slow } = await findWithCancel(new Promise<void>(() => {}));
+  vi.useFakeTimers();
+  act(() => result.current.run(q({ filter: "{b: 1}" })));
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(CANCEL_WAIT_MS - 1);
+  });
+  expect(ipc.documentsPage).toHaveBeenCalledTimes(2);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1);
+  });
+  expect(ipc.documentsPage).toHaveBeenCalledTimes(3);
+  expect(vi.mocked(ipc.documentsPage).mock.calls[2][2].filter).toBe("{b: 1}");
+  expect(result.current.page?.rows).toHaveLength(3);
+  // The old read answers last: dropped.
+  await act(async () => slow.resolve(page(9)));
+  expect(result.current.page?.rows).toHaveLength(3);
+});
+
+test("#555: a cancel answering after the bound changes nothing", async () => {
+  const late = deferred<void>();
+  const { result } = await findWithCancel(late.promise);
+  vi.useFakeTimers();
+  act(() => result.current.run(q({ filter: "{b: 1}" })));
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(CANCEL_WAIT_MS);
+  });
+  expect(ipc.documentsPage).toHaveBeenCalledTimes(3);
+  await act(async () => late.resolve());
+  await flush();
+  expect(ipc.documentsPage).toHaveBeenCalledTimes(3);
+  expect(result.current.page?.rows).toHaveLength(3);
+  expect(result.current.error).toBeNull();
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test("#555: a cancel answered before the bound leaves no timer pending", async () => {
+  const cancelled = deferred<void>();
+  const { result, slow } = await findWithCancel(cancelled.promise);
+  vi.useFakeTimers();
+  act(() => result.current.run(q({ filter: "{b: 1}" })));
+  expect(vi.getTimerCount()).toBeGreaterThan(0);
+  await act(async () => {
+    slow.reject({ kind: "cancelled", message: "cancelled" });
+    cancelled.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+  });
+  expect(ipc.documentsPage).toHaveBeenCalledTimes(3);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+test("#555: a second tab on the same collection is not blocked past the bound by a silent cancel", async () => {
+  const { result } = await findWithCancel(new Promise<void>(() => {}));
+  vi.useFakeTimers();
+  act(() => result.current.run(q({ filter: "{b: 1}" })));
+  const other = renderHook(() => useDocumentPage("w1", "t2", orders));
+  await flush();
+  // Both are held back while the cancel may still answer.
+  expect(ipc.documentsPage).toHaveBeenCalledTimes(2);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(CANCEL_WAIT_MS);
+  });
+  expect(other.result.current.page?.rows).toHaveLength(3);
+  expect(result.current.page?.rows).toHaveLength(3);
+});
+
 test("#555: a tab shown again while its unmount's cancel is unanswered waits for it", async () => {
   const slow = deferred<DocumentPage>();
   vi.mocked(ipc.documentsPage).mockReturnValueOnce(slow.promise).mockResolvedValueOnce(page(4));
@@ -481,9 +569,7 @@ test("#555: a tab shown again while its unmount's cancel is unanswered waits for
   await waitFor(() => expect(first.result.current.loading).toBe(true));
   first.unmount();
   const again = renderHook(() => useDocumentPage("w1", "t1", orders));
-  await act(async () => {
-    await new Promise((r) => setTimeout(r, 20));
-  });
+  await flush();
   expect(ipc.documentsPage).toHaveBeenCalledTimes(1);
   await act(async () => {
     slow.reject({ kind: "cancelled", message: "cancelled" });
@@ -503,9 +589,7 @@ test("#555: the detail read waits for the cancel of the stale one", async () => 
   const cancelled = deferred<void>();
   vi.mocked(ipc.documentsCancel).mockReturnValueOnce(cancelled.promise);
   act(() => result.current.wantDocument("id2"));
-  await act(async () => {
-    await new Promise((r) => setTimeout(r, 20));
-  });
+  await flush();
   expect(ipc.documentGet).toHaveBeenCalledTimes(1);
   await act(async () => {
     first.reject({ kind: "cancelled", message: "cancelled" });

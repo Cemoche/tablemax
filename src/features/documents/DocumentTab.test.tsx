@@ -641,8 +641,10 @@ test("#555: Retry after a failed Next page asks for that page again, not the bar
   await userEvent.click(screen.getByRole("button", { name: strings.grid.next }));
   const alert = await screen.findByRole("alert");
   expect(alert).toHaveTextContent("server selection timeout");
-  // The bar now says something else: Retry does not run it.
+  expect(alert).not.toHaveTextContent(S.retryOldQuery);
+  // The bar now says something else: Retry does not run it, and the error says so.
   typeIn(inputView(S.fields.filter), "{other: 1}");
+  await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(S.retryOldQuery));
   vi.mocked(ipc.documentsPage).mockResolvedValueOnce(two);
   await userEvent.click(within(alert).getByRole("button", { name: strings.grid.retry }));
   await waitFor(() => expect(grid?.data.rows).toBe(two.rows));
