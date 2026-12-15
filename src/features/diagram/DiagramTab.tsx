@@ -10,7 +10,7 @@ import { DEFAULT_DIAGRAM_VIEW, useDiagramViews } from "../../stores/diagramViews
 import { type Tab, type Workspace, capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
 import { focusActiveTab } from "../workspace/focusActiveTab";
 import { usePaneFocused } from "../workspace/paneContext";
-import { DiagramCanvas, type DiagramCanvasHandle } from "./DiagramCanvas";
+import { DiagramCanvas, type DiagramCanvasHandle, ZOOM_STEP } from "./DiagramCanvas";
 import { DiagramPanel, nodeLabel, PanelToggle } from "./DiagramPanel";
 import { matchesOf, neighbourModel, nodesById, relationsOf } from "./find";
 import { FindField, NeighboursControls } from "./FindField";
@@ -34,8 +34,8 @@ export type DiagramTabData = Extract<Tab, { kind: "diagram" }>;
 const button =
   "rounded-sm border border-border px-3 py-1 hover:bg-surface-2 outline-none focus-visible:focus-ring";
 
-/** The factor of the toolbar's zoom buttons (and of Task 12's + and - keys). */
-export const ZOOM_STEP = 1.25;
+/** The factor of the toolbar's zoom buttons (and of the canvas's + and - keys). */
+export { ZOOM_STEP };
 /** The zoom level is said this long after it last changed (not on every wheel tick). */
 const ANNOUNCE_MS = 400;
 
@@ -310,6 +310,8 @@ function SchemaDiagram({
     },
     [fullModel, openTableTab, workspaceId],
   );
+  /** A letter typed on the canvas: the find field takes it, and the focus. */
+  const onFind = useCallback((text: string) => useDiagramViews.getState().requestFind(tabId, text), [tabId]);
   const onNeighbours = useCallback((id: string) => useDiagramViews.getState().focusTable(tabId, id, true), [tabId]);
   const onToggleNeighbours = useCallback(() => {
     const v = useDiagramViews.getState().getView(tabId);
@@ -391,7 +393,7 @@ function SchemaDiagram({
 
   const ready = phase === "ready";
   const counts = graph ? S.counts(graph.tables.length, graph.links.length) : "";
-  const label = graph ? strings.diagram.scene.canvasLabel(graph.tables.length, graph.links.length) : "";
+  const label = graph ? strings.diagram.keyboard.area(safeLabel(schema), graph.tables.length, graph.links.length) : "";
   const status =
     phase === "reading"
       ? S.reading
@@ -520,6 +522,7 @@ function SchemaDiagram({
             onMove={onMove}
             onMoveEnd={onMoveEnd}
             onViewport={onViewport}
+            onFind={onFind}
           />
          </div>
           {panelShown && (

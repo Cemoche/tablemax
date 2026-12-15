@@ -131,7 +131,7 @@ export function ExportDialog({ workspaceId, object, query, offset, pageRows, col
     });
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg/70">
+    <div className="fixed inset-0 z-modal flex items-center justify-center bg-bg/70">
       <div
         ref={ref}
         role="dialog"

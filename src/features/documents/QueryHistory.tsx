@@ -41,7 +41,7 @@ const button =
   "flex h-6.5 shrink-0 items-center justify-center gap-1 rounded-md border border-pill-border bg-btn px-2 text-sm text-text outline-none hover:bg-seg-sel focus-visible:focus-ring aria-expanded:bg-seg-sel";
 /** Under its trigger (the query bar is at the top of the tab), the bottom bar popovers' look. */
 const box =
-  "absolute top-full right-0 z-30 mt-1.5 flex w-96 max-w-[80vw] flex-col gap-2 rounded-lg border border-pill-border bg-pill p-2 text-sm text-text shadow-lg outline-none";
+  "absolute top-full right-0 z-popover mt-1.5 flex w-96 max-w-[80vw] flex-col gap-2 rounded-lg border border-pill-border bg-pill p-2 text-sm text-text shadow-lg outline-none";
 const itemButton =
   "flex min-w-0 flex-1 flex-col items-start rounded-md px-1.5 py-0.5 text-left text-text outline-none hover:bg-seg-sel focus-visible:focus-ring-inset";
 const iconButton =
