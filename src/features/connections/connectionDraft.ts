@@ -494,11 +494,14 @@ export const URI_MASK = "•";
  */
 export function uriHiddenSpan(text: string, maskFrom: number | null): { start: number; end: number } | null {
   if (mongoUriPassword(text)) return null;
-  if (maskFrom !== null && maskFrom > 0 && maskFrom <= text.length && text[maskFrom - 1] === ":") {
-    return { start: maskFrom, end: text.length };
-  }
-  const pending = mongoUriPendingPassword(text);
-  return pending && { start: pending.start, end: text.length };
+  const sticky = maskFrom !== null && maskFrom > 0 && maskFrom <= text.length && text[maskFrom - 1] === ":" ? maskFrom : null;
+  // The earlier of the two: a ":" typed in the credentials before a hidden part starts the
+  // password there (the first ":" of the user info), so the text between the two is hidden too.
+  // A ":" elsewhere (after a "/", "?" or "#", in an IPv6 "[…]", in the scheme) is no such
+  // start: the rule finds none, and the hidden part stays where it was.
+  const rule = mongoUriPendingPassword(text)?.start ?? null;
+  const start = sticky === null ? rule : rule === null ? sticky : Math.min(sticky, rule);
+  return start === null ? null : { start, end: text.length };
 }
 
 /** The URI field's text as shown: the hidden part a dot per UTF-16 unit, so positions match. */
