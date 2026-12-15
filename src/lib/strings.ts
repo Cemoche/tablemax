@@ -533,6 +533,8 @@ export const strings = {
     // Plan 4 review fixes: a query tab keeps the database of its session.
     tabDatabase: (database: string) => `Runs on database ${database}`,
     dismissNotice: "Dismiss",
+    // #796: names the workspace notice's status region, next to the tabs' own.
+    noticeLabel: "Workspace notice",
     // #123: Reconnect on a connected workspace.
     reconnectBusy: "Finish the commit or the cell edit in progress, then reconnect",
     reconnectTitle: "Reconnect?",
