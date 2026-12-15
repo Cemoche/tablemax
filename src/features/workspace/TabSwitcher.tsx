@@ -102,7 +102,7 @@ export function TabSwitcher({ workspace }: { workspace: Workspace }) {
   if (index === null) return null;
   const tabs = tabsByMru(workspace);
   return (
-    <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center">
+    <div className="pointer-events-none fixed inset-0 z-modal flex items-center justify-center">
       <ul
         role="listbox"
         aria-label={strings.workspace.tabSwitcherLabel}
