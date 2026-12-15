@@ -96,6 +96,7 @@ jobs:
           CI: "true"
       - name: Playwright report and traces
         if: failure()
+        timeout-minutes: 2
         uses: actions/upload-artifact@v7
         with:
           name: layout-report
@@ -148,6 +149,7 @@ jobs:
           cargo test --manifest-path src-tauri/Cargo.toml
       - name: Container logs on failure
         if: failure()
+        timeout-minutes: 2
         run: docker compose -p "$TABLEMAX_TEST_PROJECT" -f docker-compose.test.yml logs --tail 200
       - name: Stop the test databases
         if: always()
