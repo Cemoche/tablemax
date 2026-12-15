@@ -256,7 +256,10 @@ async fn connect_one(addr: SocketAddr) -> std::io::Result<TcpStream> {
     };
     socket.set_keepalive(true)?;
     let stream = socket.connect(addr).await?;
-    stream.set_nodelay(true)?;
+    // Best effort, as on the relay's own side: macOS refuses socket options with `EINVAL`
+    // once the server reset the connection (#705), and failing here would name that
+    // "Invalid argument" instead of letting the driver's first read report the reset.
+    let _ = stream.set_nodelay(true);
     Ok(stream)
 }
 

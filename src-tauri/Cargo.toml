@@ -42,7 +42,10 @@ webpki-roots = "1.0.9"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # `client_ed25519`: MariaDB's ed25519 logins (pure-Rust curve25519-dalek; without it the
 # driver panics when a server asks for that plugin, #520).
-mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12", "client_ed25519"] }
+# Exact version: `driver::mysql::close_unread` relies on crate internals (`disconnect` marks
+# the connection disconnected before it drains). An upgrade is a deliberate step that runs
+# `tests/mysql_close_unread.rs` (#646).
+mysql_async = { version = "=0.37.1", default-features = false, features = ["minimal-rust", "rustls-tls", "ring", "tls12", "client_ed25519"] }
 keyring = "4.2"
 uuid = { version = "1", features = ["v4"] }
 # russh >= 0.66 (ssh-key 0.7.0-rc.13) loads every ECDSA key ssh-keygen writes (#516). Its
@@ -84,6 +87,9 @@ http-body-util = "0.1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 percent-encoding = "2"
 bytes = "1"
+# Redis (driver/redis/): no TLS feature of redis-rs; the app opens the stream itself (TCP,
+# or an SSH channel) and puts TLS on it with the tokio-rustls above (ring only, like the rest).
+redis = { version = "1.8", default-features = false, features = ["tokio-comp"] }
 
 [target.'cfg(unix)'.dependencies]
 # O_NOFOLLOW / O_NONBLOCK for reading settings.json through one handle (#53); already in the tree.
@@ -127,6 +133,9 @@ tokio = { version = "1", features = ["time", "test-util"] }
 socket2 = "0.6"
 # The parser of the `csv` crate: the CSV reader is compared with it in a test.
 csv-core = "0.1"
+# Checks a MariaDB ed25519 login signature as the server does (mysql_auth_plugins.rs, #794);
+# already in the tree through russh. `hazmat`: the key pair from SHA-512 of a password.
+ed25519-dalek = { version = "3", default-features = false, features = ["hazmat"] }
 
 # `test`: the mock runtime, for `window_guard::tests::mock_app`. Tests only, and not on
 # Windows, where a test binary that builds a Tauri app does not start (see that module).
@@ -139,9 +148,34 @@ tauri = { version = "=2.12.4", features = ["test"] }
 name = "macos_terminate"
 harness = false
 
+# Linux, opt-in (TABLEMAX_REAL_RUNTIME=1, a display): the panic boundary on the real
+# WebKitGTK runtime (#579). GTK needs the main thread, which the libtest harness keeps.
+[[test]]
+name = "ipc_real_runtime"
+harness = false
+
 # Small, fast release binary (https://tauri.app/concept/size/#cargo-configuration).
 [profile.release]
 codegen-units = 1
 lto = true
 opt-level = 3
 strip = true
+
+# bson 2.15.0 with a nesting limit when decoding (#619): a MongoDB server could end the app
+# with one deeply nested reply (the crate recursed once per level). What changed and when to
+# drop the copy: `vendor/bson/Cargo.toml` and `vendor/bson/src/nesting.rs`.
+#
+# mongodb 3.9.1 with a bound on the size of a reply it reads and on the memory it sets aside
+# for it (#770): a MongoDB server could make the app hold up to 2 GiB per connection. What
+# changed and when to drop the copy (#777): `vendor/mongodb/Cargo.toml` and
+# `vendor/mongodb/src/tablemax.rs`.
+#
+# mysql_common 0.37.3 with upstream's fix of `AuthSwitchRequest::plugin_data` backported
+# (#794): it dropped the last byte of a MariaDB ed25519 nonce when it was zero, and one
+# ed25519 login in 256 was refused with the right password. mysql_async (pinned above) needs
+# 0.37; the fix is in mysql_common 0.38.2 and later (0.38.0 has none, 0.38.1 is partial).
+# What changed and when to drop the copy: `vendor/mysql_common/Cargo.toml`.
+[patch.crates-io]
+bson = { path = "vendor/bson" }
+mongodb = { path = "vendor/mongodb" }
+mysql_common = { path = "vendor/mysql_common" }

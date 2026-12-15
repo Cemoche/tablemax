@@ -2,6 +2,7 @@ import { ChevronDown } from "lucide-react";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
+import { useDismissOnModalOpen } from "../../lib/transientOverlay";
 import { type PaneIndex, type Workspace, paneTabs, useWorkspaces } from "../../stores/workspaces";
 import { pressTarget, restoreFocusOnClose } from "../sidebar/ContextMenu";
 import { tabKindLabel, tabSchema, tabTitle } from "./tabInfo";
@@ -41,6 +42,7 @@ export function TabList({ workspace, pane = 0 }: { workspace: Workspace; pane?: 
   };
   const closeRef = useRef(close);
   closeRef.current = close;
+  useDismissOnModalOpen(root, () => closeRef.current(false), { active: open, returnTo: () => button.current });
 
   useEffect(() => {
     if (!open) return;
@@ -83,7 +85,7 @@ export function TabList({ workspace, pane = 0 }: { workspace: Workspace; pane?: 
         <ChevronDown aria-hidden="true" size={16} />
       </button>
       {open && (
-        <div className="absolute right-0 top-full z-40 mt-1 w-72 rounded-lg border border-pill-border bg-pill text-text shadow-lg">
+        <div className="absolute right-0 top-full z-popover mt-1 w-72 rounded-lg border border-pill-border bg-pill text-text shadow-lg">
           <input
             type="search"
             role="combobox"

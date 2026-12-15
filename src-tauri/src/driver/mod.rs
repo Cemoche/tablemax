@@ -461,7 +461,9 @@ pub trait Session: SessionBase {
     /// No row limit, every value whole (text, JSON and bytes: `CellValue::Bytes.hex_preview`
     /// holds all `len * 2` digits). Returns the number of rows. A cancel through
     /// `canceller()` ends it as `Cancelled`; so does a receiver that goes away (the read
-    /// stops on the server and the session stays usable, no lock or transaction left).
+    /// stops on the server, no lock or transaction left; the session stays usable, except
+    /// on MySQL / MariaDB, whose connection is then closed unread and the session lost:
+    /// the reader is an export, which closes its own connection right after anyway).
     /// Reads only: a statement the safe-mode classifier does not call a plain read
     /// (`safety::classify`), one that returns no columns, or more than one statement is
     /// `Invalid`, refused before anything runs. Nothing else runs on the session meanwhile.
@@ -843,16 +845,11 @@ pub async fn connect_with(
     flags: crate::flags::AppFlags,
 ) -> AppResult<AnySession> {
     let session = match params.kind {
-        DriverKind::MongoDb => {
-            crate::flags::ensure_mongodb_enabled(flags.mongodb)?;
-            return mongo::connect_mongo(params).await;
-        }
+        // In every build since #76: no flag.
+        DriverKind::MongoDb => return mongo::connect_mongo(params).await,
         DriverKind::Redis => {
             crate::flags::ensure_redis_enabled(flags.redis)?;
-            return Err(AppError::new(
-                ErrorKind::Invalid,
-                "the Redis driver is not built yet",
-            ));
+            return self::redis::connect_redis(params).await;
         }
         DriverKind::Sqlite => match &params.sqlite_path {
             Some(path) => sqlite::connect_sqlite(path).await,
@@ -972,8 +969,8 @@ mod tests {
         assert_eq!(err.kind, ErrorKind::Invalid);
         assert_eq!(err.message, "the SQL Server driver is not built yet");
         let others = crate::flags::AppFlags {
-            mongodb: true,
             redis: true,
+            clickhouse: true,
             ..off
         };
         let err = connect_with(&params, others)
@@ -1044,7 +1041,6 @@ mod tests {
         let off = crate::flags::AppFlags::default();
         let others = crate::flags::AppFlags {
             sqlserver: true,
-            mongodb: true,
             redis: true,
             ..off
         };
@@ -1551,7 +1547,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn redis_connect_is_refused_until_the_driver_exists() {
+    async fn redis_connect_needs_the_flag() {
         let params = ConnectParams {
             kind: DriverKind::Redis,
             host: "127.0.0.1".into(),
@@ -1560,12 +1556,15 @@ mod tests {
             password: None,
             database: None,
             sqlite_path: None,
-            ssl: SslConfig::default(),
+            ssl: SslConfig {
+                mode: tls::SslMode::Disable,
+                ..Default::default()
+            },
             tunnel: None,
             mongo: None,
             traffic: None,
         };
-        // Flag on or off, nothing is dialed: always Invalid (no Connection error).
+        // Flag off: refused before anything is dialed.
         let off = crate::flags::AppFlags::default();
         let err = connect_with(&params, off)
             .await
@@ -1577,12 +1576,13 @@ mod tests {
             "{}",
             err.message
         );
+        // Flag on: the driver dials (nothing listens on port 1).
         let on = crate::flags::AppFlags { redis: true, ..off };
         let err = connect_with(&params, on)
             .await
             .err()
-            .expect("no Redis driver yet");
-        assert_eq!(err.kind, ErrorKind::Invalid);
-        assert!(err.message.contains("not built yet"), "{}", err.message);
+            .expect("nothing listens there");
+        assert_eq!(err.kind, ErrorKind::Connection, "{}", err.message);
+        assert!(err.message.contains("127.0.0.1:1"), "{}", err.message);
     }
 }
