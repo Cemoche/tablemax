@@ -265,7 +265,7 @@ test("a dialog opening commits what the cell editor holds, as a press outside it
   expect(onFinishedEditing).toHaveBeenLastCalledWith(undefined);
   await userEvent.type(screen.getByRole("textbox", { name: strings.grid.editorLabel }), "typed");
   act(() => notifyModalOpen());
-  const committed = onFinishedEditing.mock.calls.at(-1)![0] as { data: string };
+  const committed = onFinishedEditing.mock.calls[onFinishedEditing.mock.calls.length - 1][0] as { data: string };
   expect(committed.data).toContain("typed");
 });
 
