@@ -5,7 +5,8 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
 ## Modules (`src/`)
 
 - `driver/` — `Session` / `Canceller` traits and one driver per engine: `postgres.rs`
-  (tokio-postgres), `mysql.rs` (mysql_async, MySQL + MariaDB), `sqlite.rs` (rusqlite),
+  (tokio-postgres), `mysql.rs` (mysql_async, MySQL + MariaDB; `mysql/structure.rs`: its
+  `ddl_context` / `apply_ddl`), `sqlite.rs` (rusqlite),
   shared SQL helpers `sql.rs`, TLS settings `tls.rs`; `mongo/` (official `mongodb` crate,
   read only, experimental; `options.rs`: client options and SSH refusals; `bson_value.rs`:
   BSON → cells, relaxed / canonical / shell document formats; `input.rs`: query bar input,
