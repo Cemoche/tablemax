@@ -145,9 +145,21 @@ tauri = { version = "=2.12.4", features = ["test"] }
 name = "macos_terminate"
 harness = false
 
+# Linux, opt-in (TABLEMAX_REAL_RUNTIME=1, a display): the panic boundary on the real
+# WebKitGTK runtime (#579). GTK needs the main thread, which the libtest harness keeps.
+[[test]]
+name = "ipc_real_runtime"
+harness = false
+
 # Small, fast release binary (https://tauri.app/concept/size/#cargo-configuration).
 [profile.release]
 codegen-units = 1
 lto = true
 opt-level = 3
 strip = true
+
+# bson 2.15.0 with a nesting limit when decoding (#619): a MongoDB server could end the app
+# with one deeply nested reply (the crate recursed once per level). What changed and when to
+# drop the copy: `vendor/bson/Cargo.toml` and `vendor/bson/src/nesting.rs`.
+[patch.crates-io]
+bson = { path = "vendor/bson" }

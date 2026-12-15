@@ -25,4 +25,9 @@ test("main_boot (#53): the remembered theme shows before the settings load, then
   resolve({ ...DEFAULT_SETTINGS, theme: "light" });
   await vi.waitFor(() => expect(document.documentElement.dataset.theme).toBe("light"));
   expect(localStorage.getItem(THEME_KEY)).toBe("light");
+  // The page load told the backend first, once (#695).
+  expect(ipc.windowReady).toHaveBeenCalledTimes(1);
+  expect(vi.mocked(ipc.windowReady).mock.invocationCallOrder[0]).toBeLessThan(
+    vi.mocked(ipc.settingsGet).mock.invocationCallOrder[0],
+  );
 });

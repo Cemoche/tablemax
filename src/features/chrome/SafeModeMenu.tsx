@@ -106,7 +106,7 @@ export function SafeModeMenu({ workspace }: { workspace: Workspace }) {
           role="menu"
           aria-label={t.safeModeMenu}
           onKeyDown={onKeyDown}
-          className="absolute top-full left-0 z-50 mt-1.5 w-72 rounded-lg border border-pill-border bg-content p-1 text-sm text-text shadow-lg"
+          className="absolute top-full left-0 z-popover mt-1.5 w-72 rounded-lg border border-pill-border bg-content p-1 text-sm text-text shadow-lg"
         >
           {LEVELS.map((level) => {
             const checked = level === saved && (allApplies || level !== "confirmAll");
@@ -144,7 +144,7 @@ export function SafeModeMenu({ workspace }: { workspace: Workspace }) {
       {error && !open && (
         <div
           role="alert"
-          className="absolute top-full left-0 z-50 mt-1.5 flex w-72 items-start gap-1 rounded-md bg-content py-1 pr-1 pl-2 text-sm shadow-lg"
+          className="absolute top-full left-0 z-popover mt-1.5 flex w-72 items-start gap-1 rounded-md bg-content py-1 pr-1 pl-2 text-sm shadow-lg"
         >
           <p className="min-w-0 flex-1 break-words text-danger-text">{error}</p>
           <button

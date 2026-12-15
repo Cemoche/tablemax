@@ -6,6 +6,7 @@ pub mod error;
 pub mod flags;
 pub mod history;
 pub mod import;
+pub mod ipc_boundary;
 pub mod manager;
 pub mod menu;
 pub mod migrate;
@@ -114,6 +115,8 @@ pub fn run() {
         })
         // Closing a window waits for its page to flush its session (`on_window_event`).
         .on_window_event(on_window_event)
+        // A reloaded page leaves nothing open behind it (`on_page_load`).
+        .on_page_load(on_page_load)
         // Behind the window guard (`window_guard`): a window never reaches a workspace, a
         // SQL session or a transfer of another one, whatever the command.
         .guarded_invoke_handler(tauri::generate_handler![
@@ -250,6 +253,51 @@ pub fn on_window_event<R: tauri::Runtime>(window: &tauri::Window<R>, event: &tau
     }
 }
 
+/// What every page load does (`run`'s `on_page_load`). `Started` comes when the webview
+/// commits a new document (WebKitGTK `Committed`, WKWebView `didCommitNavigation`, WebView2
+/// `ContentLoading`): the previous page is gone (F5, the dev server's reload, Reload window,
+/// a crashed webview loaded again) and the new one has not run a script yet. Whatever the
+/// backend still holds for that window was opened by the page that is gone: see
+/// [`page_started`]. `Finished` does nothing: the new page may have opened workspaces by then.
+pub fn on_page_load<R: tauri::Runtime>(
+    webview: &tauri::Webview<R>,
+    payload: &tauri::webview::PageLoadPayload<'_>,
+) {
+    if releases_the_window(payload.event()) {
+        page_started(&webview.window());
+    }
+}
+
+/// Whether a page load event releases what its window held ([`on_page_load`]): only
+/// `Started`. Apart from the hook so that a unit test checks it on every system without
+/// building a Tauri app, which a lib test binary cannot do on Windows (see `tests::mock_app`).
+fn releases_the_window(event: tauri::webview::PageLoadEvent) -> bool {
+    event == tauri::webview::PageLoadEvent::Started
+}
+
+/// A new page started in `window`: its workspaces, SQL sessions (a transaction left open
+/// ends uncommitted with its connection), transfers and tunnels are taken out of the manager at once,
+/// before the new page can open anything, then closed in a task, each within its bounds, as
+/// for a destroyed window. Other windows are untouched; a window that holds nothing (its
+/// first page) takes nothing. The page's own `window_ready` comes after and closes what the
+/// gone page's last requests opened after this.
+pub fn page_started<R: tauri::Runtime>(window: &tauri::Window<R>) {
+    let Some(manager) = window.try_state::<SessionManager>() else {
+        return;
+    };
+    let taken = manager.take_owned_by(window.label());
+    if taken.is_empty() {
+        return;
+    }
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn(async move {
+        if let Some(manager) = app.try_state::<SessionManager>() {
+            // Every close is attempted; a failed one has nobody left to be shown to.
+            let _ = manager.close_taken_window(taken).await;
+        }
+    });
+}
+
 /// What every run event does (`run`; also `tests/macos_terminate.rs`). True when it held an
 /// exit request.
 ///
@@ -283,4 +331,182 @@ pub fn on_run_event<R: tauri::Runtime>(app: &tauri::AppHandle<R>, event: &tauri:
         manager.transfers().shutdown();
     }
     held
+}
+
+#[cfg(test)]
+mod tests {
+    use tauri::webview::PageLoadEvent;
+
+    use super::*;
+
+    /// Only a page that starts releases what its window held: when it has finished loading,
+    /// the new page may already have opened workspaces of its own.
+    #[test]
+    fn only_a_page_that_starts_releases_its_window() {
+        assert!(releases_the_window(PageLoadEvent::Started));
+        assert!(!releases_the_window(PageLoadEvent::Finished));
+    }
+
+    /// The hook is installed on the app and asks `releases_the_window` before releasing.
+    #[test]
+    fn page_loads_are_hooked() {
+        let source = include_str!("lib.rs");
+        let run = &source[source.find("pub fn run()").unwrap()..source.find("pub fn on_window_event").unwrap()];
+        assert!(run.contains(".on_page_load(on_page_load)"), "{run}");
+        let hook = &source[source.find("pub fn on_page_load").unwrap()..source.find("fn releases_the_window").unwrap()];
+        assert!(hook.contains("if releases_the_window(payload.event()) {"), "{hook}");
+        assert!(hook.contains("page_started(&webview.window());"), "{hook}");
+    }
+
+    /// A line that opens an inline module: an optional visibility (`pub`, `pub(crate)`,
+    /// `pub(super)`, `pub(in …)`), then `mod name {`.
+    fn opens_module(line: &str) -> bool {
+        let line = line.trim();
+        let rest = match line.strip_prefix("pub") {
+            Some(r) if r.starts_with(' ') => r.trim_start(),
+            Some(r) if r.starts_with('(') => r.find(')').map_or(line, |i| r[i + 1..].trim_start()),
+            _ => line,
+        };
+        rest.starts_with("mod ") && line.ends_with('{')
+    }
+
+    #[test]
+    fn opens_module_sees_every_visibility() {
+        for yes in ["mod x {", "pub mod x {", "pub(crate) mod x {", "pub(super) mod x {", "    pub(in crate::a) mod x {"] {
+            assert!(opens_module(yes), "{yes}");
+        }
+        for no in ["mod x;", "pub mod x;", "// mod x {", "/// pub(crate) mod x {", "model {", "pub model {"] {
+            assert!(!opens_module(no), "{no}");
+        }
+    }
+
+    /// Every unit test that builds a Tauri app sits in a module kept off Windows, where it
+    /// would stop the whole lib test binary from starting (see `mock_app` below, #753).
+    #[test]
+    fn mock_apps_stay_off_windows() {
+        const KEPT_OFF: [&str; 3] = [
+            "#[cfg(not(windows))]",
+            "#[cfg(target_os = \"linux\")]",
+            "#[cfg(target_os = \"macos\")]",
+        ];
+        let needle = concat!("mock_", "builder(");
+        let mut stack = vec![std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
+        let mut seen = 0;
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    stack.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).unwrap();
+                for (at, _) in source.match_indices(needle) {
+                    seen += 1;
+                    let before: Vec<&str> = source[..at].lines().collect();
+                    let module = before
+                        .iter()
+                        .rposition(|l| opens_module(l))
+                        .unwrap_or_else(|| panic!("{}: a mock app outside a test module", path.display()));
+                    let gate = module.checked_sub(1).map(|i| before[i].trim());
+                    assert!(
+                        gate.is_some_and(|g| KEPT_OFF.contains(&g)),
+                        "{}: the module of a mock app needs one of {KEPT_OFF:?} right above it",
+                        path.display()
+                    );
+                }
+            }
+        }
+        assert!(seen >= 4, "{seen}");
+    }
+
+    // ---- A page that starts, in a Tauri app (mock runtime) ----
+    //
+    // Not on Windows, like `window_guard::tests::mock_app`: a test binary that builds a Tauri
+    // app (Tauri's mock builder and a `WebviewWindowBuilder`) links tauri's Windows menu code
+    // (muda), which imports entry points such as `SetWindowSubclass` by name from
+    // comctl32.dll. Only Common Controls version 6 exports them by name, and only the
+    // manifest tauri-build embeds in the app binary (`rustc-link-arg-bins`, tauri 2.12)
+    // selects it: the lib test binary has none, so Windows refuses to start it
+    // (STATUS_ENTRYPOINT_NOT_FOUND) and no lib unit test runs at all. The decision above runs
+    // on every system; this checks the glue (window → state → take → close task) on Linux
+    // and macOS. Follow-up: #753.
+    #[cfg(not(windows))]
+    mod mock_app {
+        use serde_json::json;
+
+        use super::*;
+        use crate::secrets::MemorySecretStore;
+        use crate::store::ConnectionConfig;
+        use crate::windows::MAIN;
+
+        const OTHER: &str = "window-1";
+
+        /// Saves a SQLite connection on a file of its own and opens it for `label`.
+        async fn hold(mgr: &SessionManager, dir: &tempfile::TempDir, label: &str) -> String {
+            let path = dir.path().join(format!("{label}.db"));
+            rusqlite::Connection::open(&path).unwrap();
+            let config: ConnectionConfig = serde_json::from_value(json!({
+                "id": "", "name": label, "color": "#888", "envTag": "local", "kind": "sqlite",
+                "host": "", "port": 0, "user": "", "database": null,
+                "sqlitePath": path.to_string_lossy(), "passwordMode": "none", "group": null,
+            }))
+            .unwrap();
+            let saved = mgr.save_connection(config, None, None).await.unwrap();
+            let ws = mgr.open_workspace_for(label, &saved.id, None, None, None).await.unwrap();
+            mgr.open_sql_session(&ws.workspace_id).await.unwrap();
+            saved.id
+        }
+
+        /// A new page in a window of a real Tauri app (mock runtime): what the window held is
+        /// out of the manager as soon as `page_started` returns (before the new page can run
+        /// anything), the other window keeps its workspace, and the connection opens again for
+        /// the new page. A second start, or the first page of a window that holds nothing, does
+        /// nothing.
+        #[test]
+        fn a_new_page_releases_what_its_window_held() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let store = ConnectionStore::open(&dir.path().join("app.db")).unwrap();
+            let known_hosts = KnownHosts {
+                system: None,
+                app: dir.path().join("known_hosts"),
+            };
+            let mgr = SessionManager::new(Arc::new(store), Arc::new(MemorySecretStore::new()), known_hosts);
+            let (ours, theirs) = runtime.block_on(async {
+                (hold(&mgr, &dir, MAIN).await, hold(&mgr, &dir, OTHER).await)
+            });
+            let app = tauri::test::mock_builder()
+                .build(tauri::test::mock_context(tauri::test::noop_assets()))
+                .unwrap();
+            app.manage(mgr);
+            let window = |label: &str| {
+                tauri::WebviewWindowBuilder::new(&app, label, Default::default())
+                    .build()
+                    .unwrap()
+            };
+            let (main, _other) = (window(MAIN), window(OTHER));
+            let mgr = app.state::<SessionManager>();
+
+            page_started(&main.as_ref().window());
+            assert_eq!(mgr.owner_of_connection(&ours), None);
+            assert!(mgr.ids_of_other_windows(OTHER).is_empty(), "nothing of main is left");
+            assert_eq!(mgr.owner_of_connection(&theirs).as_deref(), Some(OTHER));
+            assert!(!mgr.ids_of_other_windows(MAIN).is_empty(), "the other window keeps its own");
+
+            // Again, and a window that never held anything: nothing to take.
+            page_started(&main.as_ref().window());
+            page_started(&window("window-2").as_ref().window());
+            assert_eq!(mgr.owner_of_connection(&theirs).as_deref(), Some(OTHER));
+
+            // The new page opens the connection again.
+            let again = runtime.block_on(mgr.open_workspace_for(MAIN, &ours, None, None, None));
+            assert!(again.is_ok(), "{:?}", again.err());
+        }
+    }
 }
