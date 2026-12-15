@@ -634,3 +634,18 @@ test("the tree's value menu filters too, and copies the raw value", async () => 
   expect(await screen.findByText(M.copied)).toBeInTheDocument();
   useDocumentTabs.setState({ docViews: {} });
 });
+
+test("#555: Retry after a failed Next page asks for that page again, not the bar's text from the start", async () => {
+  await setup(page(["_id"], [[{ t: "int", v: 1 }]], { truncated: true }));
+  vi.mocked(ipc.documentsPage).mockRejectedValueOnce({ kind: "query", message: "server selection timeout" });
+  await userEvent.click(screen.getByRole("button", { name: strings.grid.next }));
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent("server selection timeout");
+  // The bar now says something else: Retry does not run it.
+  typeIn(inputView(S.fields.filter), "{other: 1}");
+  vi.mocked(ipc.documentsPage).mockResolvedValueOnce(two);
+  await userEvent.click(within(alert).getByRole("button", { name: strings.grid.retry }));
+  await waitFor(() => expect(grid?.data.rows).toBe(two.rows));
+  expect(vi.mocked(ipc.documentsPage).mock.calls[2]).toEqual(["w1", orders, EMPTY_QUERY, 1, 300, ["_id"]]);
+  expect(inputView(S.fields.filter).state.doc.toString()).toBe("{other: 1}");
+});

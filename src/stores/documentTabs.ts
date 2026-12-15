@@ -96,6 +96,8 @@ export interface DocumentTabState {
   pending: PageRequest | null;
   requestId: number;
   interrupted: boolean;
+  /** The request whose failure `error` (or `fieldErrors`) tells: what Retry asks for again. */
+  failed: PageRequest | null;
   /** The user's Cancel stopped the last request: the page shown is the one before it. */
   cancelled: boolean;
   /** Why the last request failed, when the backend names no input of the bar. */
@@ -137,6 +139,7 @@ export function initialTabState(workspaceId: string, object: ObjectRef, applied:
     pending: null,
     requestId: 0,
     interrupted: false,
+    failed: null,
     cancelled: false,
     error: null,
     fieldErrors: {},
@@ -154,11 +157,11 @@ export function initialTabState(workspaceId: string, object: ObjectRef, applied:
   };
 }
 
-/** A read of the tab is in flight (page, count, sampled fields or the detail's document). */
 /** How the Data side of a collection tab shows its page (Task 8): the grid, JSON or a tree. */
 export type DocView = "table" | "json" | "tree";
 export const DOC_VIEWS: readonly DocView[] = ["table", "json", "tree"];
 
+/** A read of the tab is in flight (page, count, sampled fields or the detail's document). */
 export const readsInFlight = (s: DocumentTabState) =>
   s.requestId !== 0 || s.countId !== 0 || s.fieldsId !== 0 || s.detailId !== 0;
 
@@ -190,6 +193,46 @@ interface DocumentTabsState {
   drop: (tabId: string) => void;
 }
 
+export const sameObject = (a: ObjectRef, b: ObjectRef) => a.schema === b.schema && a.name === b.name;
+
+// ---- Cancel ordering: `documentsCancel` stops EVERY read of a collection in flight when the ----
+// ---- backend handles it, so a read sent before it is answered could be stopped too. ----
+
+/** The cancels not answered yet, by collection (a key the frontend makes; Map: never a prototype). */
+const cancels = new Map<string, Promise<void>>();
+const collectionKey = (workspaceId: string, object: ObjectRef) => JSON.stringify([workspaceId, object.schema, object.name]);
+
+/**
+ * Cancels the reads of `object` in flight (`documentsCancel`, which resolves once they
+ * returned) and records it: `pendingCancels` gives it to wait for before a new read of that collection
+ * is sent, so the cancel can never stop a read asked for after it. Returns the call itself
+ * (it rejects when a read still runs after 5 s).
+ */
+export function cancelReads(workspaceId: string, object: ObjectRef): Promise<void> {
+  const key = collectionKey(workspaceId, object);
+  // Asked at once (not on a later tick): the backend stops what runs now.
+  let call: Promise<void>;
+  try {
+    call = Promise.resolve(ipc.documentsCancel(workspaceId, object));
+  } catch (e) {
+    call = Promise.reject(e);
+  }
+  // Settled either way: a cancel that fails leaves the old read to its time limit, and its
+  // late answer is dropped by its request id; the next read must not wait for ever.
+  const done = Promise.all([cancels.get(key), call.catch(() => {})]).then(() => {
+    if (cancels.get(key) === done) cancels.delete(key);
+  });
+  cancels.set(key, done);
+  return call;
+}
+
+/**
+ * What a new read of `object` must wait for: the cancels of it not answered yet (one promise
+ * settled once they all are), or null when there is none (the read is sent at once).
+ */
+export const pendingCancels = (workspaceId: string, object: ObjectRef): Promise<void> | null =>
+  cancels.get(collectionKey(workspaceId, object)) ?? null;
+
 const without = <T>(rec: Record<string, T>, key: string): Record<string, T> => {
   if (!(key in rec)) return rec;
   const copy = { ...rec };
@@ -209,6 +252,14 @@ export const useDocumentTabs = create<DocumentTabsState>((set, get) => ({
     }),
   ensure: (tabId, workspaceId, object) => {
     const cur = get().tabs[tabId];
+    if (cur && !sameObject(cur.object, object)) {
+      // Another collection under the same tab (#555): nothing of the previous one carries over
+      // (its query, its page, its bar's text); its reads stop there.
+      if (readsInFlight(cur)) cancelReads(cur.workspaceId, cur.object).catch(() => {});
+      const fresh = initialTabState(workspaceId, object, EMPTY_QUERY);
+      set((s) => ({ tabs: { ...s.tabs, [tabId]: fresh }, queries: without(s.queries, tabId) }));
+      return fresh;
+    }
     if (cur) {
       // A workspace connected since (a restored one) has a new id: reads go there now.
       if (cur.workspaceId !== workspaceId) {
@@ -233,9 +284,7 @@ export const useDocumentTabs = create<DocumentTabsState>((set, get) => ({
     set((s) => (s.queries[tabId] === query ? s : { queries: { ...s.queries, [tabId]: query } })),
   drop: (tabId) => {
     const cur = get().tabs[tabId];
-    if (cur && readsInFlight(cur)) {
-      Promise.resolve(ipc.documentsCancel(cur.workspaceId, cur.object)).catch(() => {});
-    }
+    if (cur && readsInFlight(cur)) cancelReads(cur.workspaceId, cur.object).catch(() => {});
     set((s) =>
       tabId in s.tabs || tabId in s.queries || tabId in s.docViews
         ? { tabs: without(s.tabs, tabId), queries: without(s.queries, tabId), docViews: without(s.docViews, tabId) }

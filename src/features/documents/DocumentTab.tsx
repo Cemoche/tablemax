@@ -339,7 +339,7 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
         <ErrorBox
           message={d.error.message}
           lost={d.error.kind === "connectionLost"}
-          onRetry={() => runDraft(d.draft)}
+          onRetry={d.retry}
           onFocusAway={() => setFocusFilter((n) => n + 1)}
         />
       )}

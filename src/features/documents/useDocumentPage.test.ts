@@ -288,20 +288,21 @@ test("a Find pins a preview tab; the tab's own first run does not", async () => 
 
 test("one documentGet at a time: moving through deferred rows leaves one read running, the last row loads next", async () => {
   vi.mocked(ipc.documentsPage).mockResolvedValue(page(1));
-  const reads = Array.from({ length: 5 }, () => deferred<string>());
+  const reads = Array.from({ length: 2 }, () => deferred<string>());
   for (const r of reads) vi.mocked(ipc.documentGet).mockReturnValueOnce(r.promise);
   const { result } = renderHook(() => useDocumentPage("w1", "t1", orders));
   await waitFor(() => expect(result.current.countState).toBe("done"));
-  // Nothing else reads the collection: each newer row cancels the stale read.
+  // Nothing else reads the collection: each newer row cancels the stale read. The rows in
+  // between are never asked for: a read waits for the cancel before it (#555), and by then
+  // a newer row is wanted.
   for (let i = 0; i < 5; i++) act(() => result.current.wantDocument(`id${i}`));
-  await waitFor(() => expect(ipc.documentGet).toHaveBeenCalledTimes(5));
+  await waitFor(() => expect(ipc.documentGet).toHaveBeenCalledTimes(2));
   expect(ipc.documentsCancel).toHaveBeenCalledTimes(4);
-  // The stale answers are dropped; the last row's is shown.
-  await act(async () => {
-    for (let i = 0; i < 4; i++) reads[i].resolve(`doc${i}`);
-  });
+  expect(vi.mocked(ipc.documentGet).mock.calls.map((c) => c[2])).toEqual(["id0", "id4"]);
+  // The stale answer is dropped; the last row's is shown.
+  await act(async () => reads[0].resolve("doc0"));
   expect(result.current.detail).toEqual({ id: "id4", s: "loading" });
-  await act(async () => reads[4].resolve("doc4"));
+  await act(async () => reads[1].resolve("doc4"));
   expect(result.current.detail).toEqual({ id: "id4", s: "ready", text: "doc4" });
   expect(result.current.detailId).toBe(0);
 });
@@ -364,4 +365,195 @@ test("a failed count keeps its reason", async () => {
   const { result } = renderHook(() => useDocumentPage("w1", "t1", orders));
   await waitFor(() => expect(result.current.countState).toBe("failed"));
   expect(result.current.countError).toBe("not authorized");
+});
+
+// ---- #555: Retry repeats the request that failed; a cancel is answered before the next read; ----
+// ---- a tab whose collection changes starts from nothing. ----
+
+test("#555: Retry re-runs the request that failed (its query and page), not the bar's text", async () => {
+  vi.mocked(ipc.documentsPage).mockResolvedValueOnce(page(300, ["_id", "a"]));
+  const { result } = renderHook(() => useDocumentPage("w1", "t1", orders));
+  await waitFor(() => expect(result.current.ran).toBe(true));
+  const paid = q({ filter: "{status: 'paid'}", sort: "{ total: -1 }" });
+  vi.mocked(ipc.documentsPage).mockResolvedValueOnce(page(300, ["_id", "a"]));
+  act(() => result.current.run(paid));
+  await waitFor(() => expect(result.current.applied).toBe(paid));
+  // Next page fails (the server went away for a moment).
+  vi.mocked(ipc.documentsPage).mockRejectedValueOnce({ kind: "query", message: "server selection timeout" });
+  act(() => result.current.next());
+  await waitFor(() => expect(result.current.error?.message).toBe("server selection timeout"));
+  // The user types something else in the bar meanwhile.
+  act(() => result.current.setDraft({ filter: "{other: 1}" }));
+  vi.mocked(ipc.documentsPage).mockResolvedValueOnce(page(5, ["_id", "a"]));
+  act(() => result.current.retry());
+  await waitFor(() => expect(result.current.offset).toBe(300));
+  expect(vi.mocked(ipc.documentsPage).mock.calls[3]).toEqual(["w1", orders, paid, 300, 300, ["_id", "a"]]);
+  expect(result.current.error).toBeNull();
+  expect(result.current.applied).toBe(paid);
+  // Previous goes back to the first page of that query.
+  expect(result.current.hasPrev).toBe(true);
+  expect(result.current.draft.filter).toBe("{other: 1}");
+});
+
+test("#555: Retry of a failed Find re-runs that Find, its count included", async () => {
+  vi.mocked(ipc.documentsPage).mockResolvedValueOnce(page(1));
+  const { result } = renderHook(() => useDocumentPage("w1", "t1", orders));
+  await waitFor(() => expect(result.current.countState).toBe("done"));
+  const typed = q({ filter: "{a: 1}" });
+  vi.mocked(ipc.documentsPage).mockRejectedValueOnce({ kind: "connectionLost", message: "connection lost" });
+  act(() => result.current.run(typed));
+  await waitFor(() => expect(result.current.error).not.toBeNull());
+  vi.mocked(ipc.documentsPage).mockResolvedValueOnce(page(2));
+  act(() => result.current.retry());
+  await waitFor(() => expect(result.current.applied).toBe(typed));
+  expect(vi.mocked(ipc.documentsPage).mock.calls[2]).toEqual(["w1", orders, typed, 0, 300, ["_id", "status"]]);
+  await waitFor(() => expect(ipc.documentsCount).toHaveBeenLastCalledWith("w1", orders, typed));
+});
+
+test("#555: a Find waits for the cancel of the read it replaces before asking for its page", async () => {
+  vi.mocked(ipc.documentsPage).mockResolvedValueOnce(page(1));
+  const { result } = renderHook(() => useDocumentPage("w1", "t1", orders));
+  await waitFor(() => expect(result.current.countState).toBe("done"));
+  const slow = deferred<DocumentPage>();
+  vi.mocked(ipc.documentsPage).mockReturnValueOnce(slow.promise).mockResolvedValueOnce(page(3));
+  act(() => result.current.run(q({ filter: "{a: 1}" })));
+  await waitFor(() => expect(ipc.documentsPage).toHaveBeenCalledTimes(2));
+  const cancelled = deferred<void>();
+  vi.mocked(ipc.documentsCancel).mockReturnValueOnce(cancelled.promise);
+  act(() => result.current.run(q({ filter: "{b: 1}" })));
+  expect(ipc.documentsCancel).toHaveBeenCalledWith("w1", orders);
+  expect(result.current.loading).toBe(true);
+  // The backend has not answered the cancel: the new page is not sent yet (it would be cancelled too).
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 20));
+  });
+  expect(ipc.documentsPage).toHaveBeenCalledTimes(2);
+  await act(async () => {
+    slow.reject({ kind: "cancelled", message: "cancelled" });
+    cancelled.resolve();
+  });
+  await waitFor(() => expect(result.current.page?.rows).toHaveLength(3));
+  expect(ipc.documentsPage).toHaveBeenCalledTimes(3);
+  expect(result.current.cancelled).toBe(false);
+  expect(result.current.applied.filter).toBe("{b: 1}");
+});
+
+test("#555: of two Finds made while a cancel is answered, only the last one is sent", async () => {
+  vi.mocked(ipc.documentsPage).mockResolvedValueOnce(page(1));
+  const { result } = renderHook(() => useDocumentPage("w1", "t1", orders));
+  await waitFor(() => expect(result.current.countState).toBe("done"));
+  const slow = deferred<DocumentPage>();
+  vi.mocked(ipc.documentsPage).mockReturnValueOnce(slow.promise).mockResolvedValue(page(2));
+  act(() => result.current.run(q({ filter: "{a: 1}" })));
+  await waitFor(() => expect(ipc.documentsPage).toHaveBeenCalledTimes(2));
+  const cancelled = deferred<void>();
+  vi.mocked(ipc.documentsCancel).mockReturnValueOnce(cancelled.promise);
+  act(() => result.current.run(q({ filter: "{b: 1}" })));
+  act(() => result.current.run(q({ filter: "{c: 1}" })));
+  await act(async () => cancelled.resolve());
+  await waitFor(() => expect(result.current.applied.filter).toBe("{c: 1}"));
+  expect(ipc.documentsPage).toHaveBeenCalledTimes(3);
+  expect(vi.mocked(ipc.documentsPage).mock.calls[2][2].filter).toBe("{c: 1}");
+});
+
+test("#555: a cancel that fails (still running after 5 s) does not block the next page", async () => {
+  vi.mocked(ipc.documentsPage).mockResolvedValueOnce(page(1));
+  const { result } = renderHook(() => useDocumentPage("w1", "t1", orders));
+  await waitFor(() => expect(result.current.countState).toBe("done"));
+  const slow = deferred<DocumentPage>();
+  vi.mocked(ipc.documentsPage).mockReturnValueOnce(slow.promise).mockResolvedValueOnce(page(3));
+  act(() => result.current.run(q({ filter: "{a: 1}" })));
+  await waitFor(() => expect(ipc.documentsPage).toHaveBeenCalledTimes(2));
+  vi.mocked(ipc.documentsCancel).mockRejectedValueOnce({ kind: "query", message: "still running" });
+  act(() => result.current.run(q({ filter: "{b: 1}" })));
+  await waitFor(() => expect(result.current.page?.rows).toHaveLength(3));
+  // The read that would not stop answers last: dropped.
+  await act(async () => slow.resolve(page(9)));
+  expect(result.current.page?.rows).toHaveLength(3);
+});
+
+test("#555: a tab shown again while its unmount's cancel is unanswered waits for it", async () => {
+  const slow = deferred<DocumentPage>();
+  vi.mocked(ipc.documentsPage).mockReturnValueOnce(slow.promise).mockResolvedValueOnce(page(4));
+  const cancelled = deferred<void>();
+  vi.mocked(ipc.documentsCancel).mockReturnValueOnce(cancelled.promise);
+  const first = renderHook(() => useDocumentPage("w1", "t1", orders));
+  await waitFor(() => expect(first.result.current.loading).toBe(true));
+  first.unmount();
+  const again = renderHook(() => useDocumentPage("w1", "t1", orders));
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 20));
+  });
+  expect(ipc.documentsPage).toHaveBeenCalledTimes(1);
+  await act(async () => {
+    slow.reject({ kind: "cancelled", message: "cancelled" });
+    cancelled.resolve();
+  });
+  await waitFor(() => expect(again.result.current.page?.rows).toHaveLength(4));
+});
+
+test("#555: the detail read waits for the cancel of the stale one", async () => {
+  vi.mocked(ipc.documentsPage).mockResolvedValueOnce(page(3));
+  const { result } = renderHook(() => useDocumentPage("w1", "t1", orders));
+  await waitFor(() => expect(result.current.countState).toBe("done"));
+  const first = deferred<string>();
+  vi.mocked(ipc.documentGet).mockReturnValueOnce(first.promise).mockResolvedValueOnce('{"_id": 2}');
+  act(() => result.current.wantDocument("id1"));
+  await waitFor(() => expect(ipc.documentGet).toHaveBeenCalledTimes(1));
+  const cancelled = deferred<void>();
+  vi.mocked(ipc.documentsCancel).mockReturnValueOnce(cancelled.promise);
+  act(() => result.current.wantDocument("id2"));
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 20));
+  });
+  expect(ipc.documentGet).toHaveBeenCalledTimes(1);
+  await act(async () => {
+    first.reject({ kind: "cancelled", message: "cancelled" });
+    cancelled.resolve();
+  });
+  await waitFor(() => expect(result.current.detail).toEqual({ id: "id2", s: "ready", text: '{"_id": 2}' }));
+});
+
+test("#555: a tab whose collection changes never shows the previous collection's query or results", async () => {
+  const customers: ObjectRef = { schema: "shop", name: "customers" };
+  vi.mocked(ipc.documentsPage).mockResolvedValueOnce(page(2));
+  const { result, rerender } = renderHook(({ o }) => useDocumentPage("w1", "t1", o), { initialProps: { o: orders } });
+  await waitFor(() => expect(result.current.countState).toBe("done"));
+  const typed = q({ filter: "{status: 'paid'}" });
+  const slow = deferred<DocumentPage>();
+  vi.mocked(ipc.documentsPage).mockReturnValueOnce(slow.promise);
+  act(() => result.current.run(typed));
+  act(() => result.current.setDraft({ sort: "{ total: 1 }" }));
+  await waitFor(() => expect(result.current.loading).toBe(true));
+  vi.mocked(ipc.documentsPage).mockResolvedValueOnce(page(7, ["_id", "name"]));
+  rerender({ o: customers });
+  // Not even for one render: the old page, query and bar text are gone at once.
+  expect(result.current.page).toBeNull();
+  expect(result.current.draft.filter).toBe("");
+  expect(result.current.draft.sort).toBe("");
+  expect(result.current.object).toEqual(customers);
+  // The old collection's read is cancelled there; the new one runs from an empty query.
+  expect(ipc.documentsCancel).toHaveBeenCalledWith("w1", orders);
+  await waitFor(() => expect(result.current.page?.rows).toHaveLength(7));
+  expect(vi.mocked(ipc.documentsPage).mock.calls.at(-1)).toEqual(["w1", customers, EMPTY_QUERY, 0, 300, []]);
+  await act(async () => slow.resolve(page(9)));
+  expect(result.current.page?.rows).toHaveLength(7);
+  expect(useDocumentTabs.getState().queries.t1).toEqual(EMPTY_QUERY);
+});
+
+test("#555: ensure starts a tab over when its object changes under the same id", () => {
+  const customers: ObjectRef = { schema: "shop", name: "customers" };
+  const s = useDocumentTabs.getState();
+  s.restore("t1", q({ filter: "{old: 1}" }));
+  s.ensure("t1", "w1", orders);
+  s.update("t1", () => ({ ran: true, columns: ["_id", "old"] }));
+  const next = useDocumentTabs.getState().ensure("t1", "w1", customers);
+  expect(next.object).toEqual(customers);
+  expect(next.applied).toEqual(EMPTY_QUERY);
+  expect(next.columns).toEqual([]);
+  expect(next.ran).toBe(false);
+  // The same object under another workspace id (a reconnect) keeps everything.
+  const kept = useDocumentTabs.getState().ensure("t1", "w2", { ...customers });
+  expect(kept.workspaceId).toBe("w2");
+  expect(kept).toMatchObject({ object: customers, applied: EMPTY_QUERY });
 });
