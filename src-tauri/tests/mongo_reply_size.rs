@@ -521,12 +521,16 @@ fn huge_heartbeat_reply() {
         else {
             panic!("the fake answers plainly until armed");
         };
+        let hellos = || server.seen().iter().filter(|c| *c == "hello").count();
+        let before = hellos();
         bounded(async {
             armed.store(true, SeqCst);
             // Several heartbeats.
             tokio::time::sleep(Duration::from_millis(2500)).await;
         })
         .await;
+        // Not vacuous: heartbeats did get the oversized reply meanwhile.
+        assert!(hellos() > before, "no heartbeat in 2.5 s: {:?}", server.seen());
     });
 }
 
