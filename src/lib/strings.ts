@@ -3295,6 +3295,10 @@ export const strings = {
       /** The row under a node cut at its first children: activating it shows the next ones. */
       more: (n: number) => `… ${n.toLocaleString("en-US")} more`,
       noText: "This document cannot be shown.",
+      /** A document whose text the tree refuses to read (malformed or too deep). */
+      unreadable: (why: string) => `Cannot read this document: ${why}.`,
+      notJson: (at: number) => `its text is not valid JSON (at character ${at.toLocaleString("en-US")})`,
+      tooDeep: (max: number) => `it is nested deeper than ${max.toLocaleString("en-US")} levels`,
       /** A closed document's row: its `_id`. */
       idSummary: (id: string) => `_id: ${id}`,
     },
@@ -3314,6 +3318,9 @@ export const strings = {
       copyCanonical: "Copy document (canonical Extended JSON)",
       copyShell: "Copy document (shell syntax)",
       copied: "Copied",
+      /** "Copy field path" says which form it copied. */
+      copiedDotted: "Copied the field path (dot notation)",
+      copiedSegments: "Copied the field path as a JSON array (names as strings, array indexes as numbers): dot notation cannot write it exactly",
       copyFailed: (message: string) => `Could not copy: ${message}`,
       filterFailed: (message: string) => `Could not filter on this value: ${message}`,
       /** Why the filter is off. */

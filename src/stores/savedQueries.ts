@@ -75,6 +75,13 @@ export const useSavedQueries = create<SavedQueriesState>((set, get) => ({
     if (!ws) return;
     const linked = ws.tabs.find((t) => t.kind === "query" && t.savedName === name);
     if (linked) {
+      // Disconnected (#667): activating the tab would connect at once, and Run would then run
+      // it unasked. Same offer as a new tab (#371); accepted, it shows the tab and runs it
+      // (through the tab's normal Run, safe mode included) only for Run; declined, nothing.
+      if (ws.status === "disconnected") {
+        useWorkspaces.getState().requestQueryTab(wsId, { sql: linked.kind === "query" ? linked.sql : undefined, savedName: name, run: opts?.run });
+        return;
+      }
       useWorkspaces.getState().activateTab(wsId, linked.id);
       if (opts?.run) useChrome.getState().requestRun(linked.id);
       return;
