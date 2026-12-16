@@ -1290,6 +1290,19 @@ pub fn target_id(cfg: &ConnectionConfig) -> String {
         })
 }
 
+/// Whether the row `prev` kept a secret of `kind` in the keyring: only then can the keyring
+/// hold an entry for it (#778).
+fn keeps_in_keyring(prev: &ConnectionConfig, kind: SecretKind) -> bool {
+    match kind {
+        SecretKind::DbPassword => prev.password_mode == PasswordMode::Keyring,
+        _ => prev
+            .ssh
+            .as_ref()
+            // Either kind: a stale entry of the other auth method is cleaned up too.
+            .is_some_and(|s| s.secret_mode == PasswordMode::Keyring),
+    }
+}
+
 /// Saves `cfg` (assigning an id when empty), its DB password per `password_mode` and
 /// its SSH secret per `ssh.secret_mode` (`SshPassword` for password auth,
 /// `SshPassphrase` for key auth; the other kind is removed, and both are removed
@@ -1326,12 +1339,17 @@ pub fn save_connection(
         if fresh {
             cfg.id = uuid::Uuid::new_v4().to_string();
         }
+        let previous_row = if fresh { None } else { store.get(&cfg.id).ok() };
         // The row first (#751): a failed write leaves the previous connection and its
         // secrets as they were; once it is SQLite, its old secrets are unused, so a removal
         // that fails leaves a stale entry, never a broken connection.
         store.upsert(&cfg)?;
         if !fresh {
             for kind in SecretKind::ALL {
+                // A row known to have kept nothing in the keyring has nothing to remove (#778).
+                if previous_row.as_ref().is_some_and(|prev| !keeps_in_keyring(prev, kind)) {
+                    continue;
+                }
                 let _ = secrets.delete(&SecretKey::new(cfg.id.clone(), kind));
             }
         }
@@ -1350,31 +1368,45 @@ pub fn save_connection(
     let fresh = cfg.id.is_empty();
     if fresh {
         cfg.id = uuid::Uuid::new_v4().to_string();
-    } else if keeps_db || keeps_ssh {
+    }
+    // The row as it was: what the keyring may hold for this connection, and whether a kept
+    // secret still follows the edit.
+    let stored = if fresh {
+        None
+    } else {
         match store.get(&cfg.id) {
-            Ok(stored) => {
-                let follows = |kind| secret_follows(&stored, &cfg, kind);
-                if keeps_db && !follows(SecretKind::DbPassword) {
-                    return Err(AppError::new(ErrorKind::Auth, "password required"));
-                }
-                // An SSH secret follows the same target whatever the TLS mode.
-                if let Some(ssh) = &cfg.ssh
-                    && keeps_ssh
-                    && !follows(SecretKind::SshPassword)
-                {
-                    return Err(ssh.secret_required());
-                }
-            }
-            Err(e) if e.kind == ErrorKind::NotFound => {}
+            Ok(stored) => Some(stored),
+            Err(e) if e.kind == ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         }
+    };
+    if !fresh
+        && (keeps_db || keeps_ssh)
+        && let Some(stored) = &stored
+    {
+        let follows = |kind| secret_follows(stored, &cfg, kind);
+        if keeps_db && !follows(SecretKind::DbPassword) {
+            return Err(AppError::new(ErrorKind::Auth, "password required"));
+        }
+        // An SSH secret follows the same target whatever the TLS mode.
+        if let Some(ssh) = &cfg.ssh
+            && keeps_ssh
+            && !follows(SecretKind::SshPassword)
+        {
+            return Err(ssh.secret_required());
+        }
     }
+    // A removal is only needed for a secret the previous row says it kept in the keyring
+    // (#778): a save that sets and removes nothing never touches the keyring, so an Ask /
+    // None connection saves without one. A row that cannot be read is not known to hold
+    // nothing: every removal is tried, as before.
+    let may_hold = |kind: SecretKind| stored.as_ref().is_none_or(|prev| keeps_in_keyring(prev, kind));
     // The keyring writes of this save: `Some` stores a typed secret, `None` removes one.
     let mut writes: Vec<(SecretKind, Option<&str>)> = Vec::new();
     match (cfg.password_mode, password.as_deref()) {
         (PasswordMode::Keyring, Some(pw)) => writes.push((SecretKind::DbPassword, Some(pw))),
         (PasswordMode::Keyring, None) => {}
-        _ if fresh => {}
+        _ if fresh || !may_hold(SecretKind::DbPassword) => {}
         _ => writes.push((SecretKind::DbPassword, None)),
     }
     let own = cfg.ssh.as_ref().and_then(SshSettings::secret_kind);
@@ -1383,7 +1415,7 @@ pub fn save_connection(
         match (own == Some(kind), ssh_mode, ssh_secret.as_deref()) {
             (true, Some(PasswordMode::Keyring), Some(secret)) => writes.push((kind, Some(secret))),
             (true, Some(PasswordMode::Keyring), None) => {}
-            _ if fresh => {}
+            _ if fresh || !may_hold(kind) => {}
             _ => writes.push((kind, None)),
         }
     }
@@ -2820,9 +2852,11 @@ mod tests {
         // A fresh id owns no secret: nothing to remove, so the keyring is not touched.
         let saved = save_connection(&store, &BrokenSecrets, c, None, None).unwrap();
         assert_eq!(store.get(&saved.id).unwrap(), saved);
-        // Editing it removes stale secrets, which needs the keyring.
-        let err = save_connection(&store, &BrokenSecrets, saved, None, None).unwrap_err();
-        assert_eq!(err.kind, ErrorKind::Secret);
+        // Editing it keeps no secret and removes none: still no keyring (#778).
+        let mut edited = saved.clone();
+        edited.name = "renamed".into();
+        save_connection(&store, &BrokenSecrets, edited.clone(), None, None).unwrap();
+        assert_eq!(store.get(&saved.id).unwrap(), edited);
     }
 
     #[test]
@@ -3599,5 +3633,153 @@ mod tests {
         // Saved from its form: checked, it connects again.
         save_connection(&store, &sec, fixed, None, None).unwrap();
         assert!(!store.is_rebuilt("old").unwrap());
+    }
+
+    /// Counts every keyring call, and can be made unavailable (every call fails).
+    #[derive(Default)]
+    struct Spy {
+        inner: MemorySecretStore,
+        down: std::sync::atomic::AtomicBool,
+        calls: Mutex<[usize; 4]>,
+    }
+
+    impl Spy {
+        fn hit(&self, i: usize) -> AppResult<()> {
+            self.calls.lock().unwrap()[i] += 1;
+            if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(AppError::new(ErrorKind::Secret, "keyring get failed: no Secret Service"));
+            }
+            Ok(())
+        }
+        fn set_down(&self, down: bool) {
+            self.down.store(down, std::sync::atomic::Ordering::SeqCst);
+        }
+        /// (reads, sets, deletes) since the last call; reads are `get` + `read_previous`.
+        fn take(&self) -> (usize, usize, usize) {
+            let c = std::mem::take(&mut *self.calls.lock().unwrap());
+            (c[0] + c[1], c[2], c[3])
+        }
+    }
+
+    impl SecretStore for Spy {
+        fn available(&self) -> bool {
+            !self.down.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn set(&self, key: &SecretKey, value: &str) -> AppResult<()> {
+            self.hit(2)?;
+            self.inner.set(key, value)
+        }
+        fn get(&self, key: &SecretKey) -> AppResult<Option<String>> {
+            self.hit(0)?;
+            self.inner.get(key)
+        }
+        fn read_previous(&self, key: &SecretKey) -> AppResult<crate::secrets::Stored> {
+            self.hit(1)?;
+            Ok(self.inner.get(key)?.map_or(crate::secrets::Stored::Nothing, crate::secrets::Stored::Value))
+        }
+        fn delete(&self, key: &SecretKey) -> AppResult<()> {
+            self.hit(3)?;
+            self.inner.delete(key)
+        }
+    }
+
+    /// #778: a save that sets and removes no secret never touches the keyring, so a
+    /// connection that stores none can be edited where there is no keyring.
+    #[test]
+    fn a_save_without_secret_changes_never_touches_the_keyring() {
+        let mut sqlite = cfg("lite", PasswordMode::None);
+        (sqlite.kind, sqlite.sqlite_path) = (DriverKind::Sqlite, Some("/tmp/a.db".into()));
+        let mut tunnel_ask = cfg("tunnel", PasswordMode::Ask);
+        tunnel_ask.ssh = Some(ssh_settings(SshAuth::Agent, PasswordMode::None));
+        for (label, base) in [
+            ("sqlite", sqlite),
+            ("ask", cfg("ask", PasswordMode::Ask)),
+            ("none", cfg("none", PasswordMode::None)),
+            ("ask + agent tunnel", tunnel_ask),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = open(&dir);
+            let sec = Spy::default();
+            let saved = save_connection(&store, &sec, base, None, None).unwrap();
+            assert_eq!(sec.take(), (0, 0, 0), "{label}: a new connection");
+            sec.set_down(true);
+            let mut edited = saved.clone();
+            edited.name = "renamed".into();
+            edited.color = "#123456".into();
+            let again = save_connection(&store, &sec, edited.clone(), None, None).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            assert_eq!(store.get(&again.id).unwrap(), edited, "{label}");
+            assert_eq!(sec.take(), (0, 0, 0), "{label}: an edit");
+        }
+    }
+
+    /// A kept keyring password with no tunnel: a rename or a colour never reads it.
+    #[test]
+    fn a_rename_of_a_keyring_connection_needs_no_keyring() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = Spy::default();
+        let saved = save_connection(&store, &sec, cfg("db", PasswordMode::Keyring), Some("pw".into()), None).unwrap();
+        sec.take();
+        sec.set_down(true);
+        let mut edited = saved.clone();
+        edited.name = "renamed".into();
+        save_connection(&store, &sec, edited.clone(), None, None).unwrap();
+        assert_eq!(store.get(&saved.id).unwrap(), edited);
+        assert_eq!(sec.take(), (0, 0, 0));
+        sec.set_down(false);
+        assert_eq!(sec.inner.get(&SecretKey::new(&saved.id, SecretKind::DbPassword)).unwrap().as_deref(), Some("pw"));
+    }
+
+    /// What a keyring-mode connection needs from the keyring is unchanged: a new password
+    /// reads the previous one and sets the new one; removing a secret reads it, then deletes
+    /// it, and a keyring that is unavailable then still refuses the save with the row as it was.
+    #[test]
+    fn keyring_calls_of_the_saves_that_do_change_a_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = Spy::default();
+        let saved = save_connection(&store, &sec, cfg("db", PasswordMode::Keyring), Some("pw".into()), None).unwrap();
+        assert_eq!(sec.take(), (0, 1, 0), "a new connection");
+        let mut host = saved.clone();
+        host.host = "other.example.com".into();
+        save_connection(&store, &sec, host.clone(), None, None).unwrap_err();
+        assert_eq!(sec.take(), (0, 0, 0), "another host without a password is refused, no keyring");
+        let host = save_connection(&store, &sec, host, Some("pw2".into()), None).unwrap();
+        assert_eq!(sec.take(), (1, 1, 0), "another host with its password");
+        save_connection(&store, &sec, host.clone(), Some("pw3".into()), None).unwrap();
+        assert_eq!(sec.take(), (1, 1, 0), "a new password");
+        let mut ask = host.clone();
+        ask.password_mode = PasswordMode::Ask;
+        sec.set_down(true);
+        let err = save_connection(&store, &sec, ask.clone(), None, None).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Secret, "removing the secret needs the keyring");
+        assert_eq!(store.get(&host.id).unwrap(), host);
+        sec.set_down(false);
+        sec.take();
+        save_connection(&store, &sec, ask, None, None).unwrap();
+        assert_eq!(sec.take(), (1, 0, 1), "switch to ask each time");
+        assert!(sec.inner.get(&SecretKey::new(&host.id, SecretKind::DbPassword)).unwrap().is_none());
+    }
+
+    /// A tunnel secret that is no longer kept (agent auth) is removed.
+    #[test]
+    fn a_tunnel_secret_no_longer_kept_is_still_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = Spy::default();
+        let saved = saved_with_secrets_spy(&store, &sec);
+        sec.take();
+        let mut edited = saved.clone();
+        edited.ssh.as_mut().unwrap().auth = SshAuth::Agent;
+        // Another SSH target: the DB password is typed again.
+        save_connection(&store, &sec, edited, Some("db2".into()), None).unwrap();
+        assert_eq!(sec.take(), (3, 1, 1));
+        let id = &saved.id;
+        assert!(sec.inner.get(&SecretKey::new(id, SecretKind::SshPassword)).unwrap().is_none());
+        assert_eq!(sec.inner.get(&SecretKey::new(id, SecretKind::DbPassword)).unwrap().as_deref(), Some("db2"));
+    }
+
+    fn saved_with_secrets_spy(store: &ConnectionStore, sec: &Spy) -> ConnectionConfig {
+        save_connection(store, sec, ssh_cfg(SshAuth::Password), Some("db".into()), Some("ssh".into())).unwrap()
     }
 }
