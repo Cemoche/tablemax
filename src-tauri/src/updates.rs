@@ -40,6 +40,9 @@ use crate::settings::{self, UpdateCheck};
 
 /// The one manifest the app reads (`plugins.updater.endpoints` in `tauri.conf.json`).
 pub const ENDPOINT: &str = "https://github.com/Cemoche/tablemax/releases/latest/download/latest.json";
+/// Every package the app downloads sits under this, plus `<announced version>/<file name>`
+/// (`package_url_allowed`).
+pub const PACKAGE_URL_PREFIX: &str = "https://github.com/Cemoche/tablemax/releases/download/v";
 /// Where a `.deb` install is sent to download the new package (`DownloadPage`), plus `v<version>`.
 pub const RELEASE_PAGE: &str = "https://github.com/Cemoche/tablemax/releases/tag/v";
 /// The state file, in the app data directory (`private_fs::PRIVATE_FILES`).
@@ -74,6 +77,9 @@ pub struct UpdateState {
     pub launches: u32,
     /// When the last check succeeded, in ms since the Unix epoch.
     pub last_check: Option<i64>,
+    /// When the last check was made, failed or not: an automatic check waits a day after it
+    /// too, so a manifest that cannot be read is not asked for every hour.
+    pub last_attempt: Option<i64>,
     /// The version the user chose to skip: an automatic check does not announce it.
     pub skipped: Option<String>,
 }
@@ -322,6 +328,32 @@ fn plugin_error(e: tauri_plugin_updater::Error) -> AppError {
     }
 }
 
+/// The manifest names a package for `version` where TableMax releases are: `https`, host
+/// `github.com` on its default port, no user, query or fragment, path
+/// `/Cemoche/tablemax/releases/download/v<version>/<file name>` (one plain segment). The
+/// manifest is not signed: this keeps a forged one from pointing the download anywhere else
+/// (the plugin itself only warns on a non-`https` package URL). Redirects: reqwest's default
+/// policy follows up to 10 (GitHub sends release downloads to its asset host), and the
+/// client is `https_only`, so none of them may go to plain HTTP; the final host is not
+/// pinned, the signature is what makes the bytes trusted.
+pub fn package_url_allowed(url: &tauri::Url, version: &str) -> bool {
+    if !is_version(version)
+        || url.scheme() != "https"
+        || url.host_str() != Some("github.com")
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    let prefix = format!("/Cemoche/tablemax/releases/download/v{version}/");
+    url.path()
+        .strip_prefix(prefix.as_str())
+        .is_some_and(|file| !file.is_empty() && !file.contains(['/', '%', '\\']))
+}
+
 fn available_of(update: &tauri_plugin_updater::Update) -> Available {
     Available {
         version: update.version.clone(),
@@ -337,7 +369,15 @@ fn available_of(update: &tauri_plugin_updater::Update) -> Available {
 impl<R: tauri::Runtime> UpdateSource for PluginSource<R> {
     async fn check(&self) -> AppResult<Option<Available>> {
         use tauri_plugin_updater::UpdaterExt;
-        let updater = self.app.updater_builder().timeout(CHECK_TIMEOUT).build().map_err(plugin_error)?;
+        let updater = self
+            .app
+            .updater_builder()
+            .timeout(CHECK_TIMEOUT)
+            // Kept by the update this check returns: its download refuses plain HTTP too,
+            // redirects included.
+            .configure_client(|client| client.https_only(true))
+            .build()
+            .map_err(plugin_error)?;
         let found = tokio::time::timeout(CHECK_TIMEOUT + Duration::from_secs(5), updater.check())
             .await
             .map_err(|_| AppError::new(ErrorKind::Connection, "The update server did not answer in time."))?
@@ -349,6 +389,12 @@ impl<R: tauri::Runtime> UpdateSource for PluginSource<R> {
 
     async fn download(&self, progress: &(dyn Fn(u64, Option<u64>) + Sync)) -> AppResult<Vec<u8>> {
         let mut update = self.last()?;
+        if !package_url_allowed(&update.download_url, &update.version) {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                "The update's download address is not a TableMax release on GitHub: it was not downloaded.",
+            ));
+        }
         update.timeout = Some(DOWNLOAD_TIMEOUT);
         let mut downloaded = 0u64;
         // `download` verifies the signature before it returns the bytes.
@@ -443,7 +489,20 @@ impl UpdateManager {
     /// another version (or none) drops the package downloaded before and stops a running
     /// download. A failure is `Connection`.
     pub async fn check(&self, manual: bool, now: i64) -> AppResult<Option<UpdateInfo>> {
-        let found = self.source.check().await.map_err(|e| {
+        let found = self.source.check().await;
+        let succeeded = found.is_ok();
+        if let Err(e) = self
+            .change_state(move |s| {
+                s.last_attempt = Some(now);
+                if succeeded {
+                    s.last_check = Some(now);
+                }
+            })
+            .await
+        {
+            eprintln!("tablemax: could not record the update check: {}", e.message);
+        }
+        let found = found.map_err(|e| {
             let message = if e.kind == ErrorKind::Connection {
                 e.message
             } else {
@@ -452,9 +511,6 @@ impl UpdateManager {
             AppError::new(ErrorKind::Connection, message)
         })?;
         let found = found.filter(|a| is_version(&a.version));
-        if let Err(e) = self.change_state(move |s| s.last_check = Some(now)).await {
-            eprintln!("tablemax: could not record the update check: {}", e.message);
-        }
         let info = found.map(|a| UpdateInfo {
             install: (self.install_mode)(&a.version),
             version: a.version,
@@ -481,9 +537,14 @@ impl UpdateManager {
     }
 
     /// An automatic check, made only when `auto_check_due` says so (never under `Ask` or
-    /// `Off`). Its failure is logged, never shown.
+    /// `Off`), counted from the last attempt, failed or not: at most one request a day.
+    /// Its failure is logged, never shown.
     pub async fn auto_check(&self, policy: UpdateCheck, now: i64) -> Option<UpdateInfo> {
-        if policy != UpdateCheck::Auto || !auto_check_due(policy, self.state().await.last_check, now) {
+        if policy != UpdateCheck::Auto {
+            return None;
+        }
+        let state = self.state().await;
+        if !auto_check_due(policy, state.last_check.max(state.last_attempt), now) {
             return None;
         }
         match self.check(false, now).await {
@@ -586,9 +647,12 @@ impl UpdateManager {
     }
 
     /// Installs the downloaded package (blocking). `Invalid` without one, or when this install
-    /// does not update in place. The source verifies the signature again before installing.
-    /// Never restarts the app: the caller does, after the user asked for the install.
-    pub fn install(&self) -> AppResult<()> {
+    /// does not update in place. `before` runs once those checks passed, right before the
+    /// source installs (on Windows the installer then ends the process with `exit(0)`, so
+    /// what `RunEvent::Exit` would do must happen there). The source verifies the signature
+    /// again before installing. Never restarts the app: the caller does, after the user
+    /// asked for the install.
+    pub fn install(&self, before: impl FnOnce()) -> AppResult<()> {
         let bytes = {
             let inner = self.inner();
             let Some(found) = inner.found.as_ref() else {
@@ -602,6 +666,7 @@ impl UpdateManager {
                 _ => return Err(AppError::new(ErrorKind::Invalid, "The update has not been downloaded yet.")),
             }
         };
+        before();
         self.source.install(&bytes)
     }
 
@@ -662,6 +727,8 @@ mod tests {
         checks: AtomicUsize,
         downloads: AtomicUsize,
         installed: Mutex<Vec<usize>>,
+        /// What happened around an install, in order.
+        log: Mutex<Vec<&'static str>>,
         available: Mutex<Option<Available>>,
         fail_check: AtomicBool,
         /// Chunk sizes reported by `download`, one every `chunk_delay`.
@@ -694,6 +761,7 @@ mod tests {
 
         fn install(&self, bytes: &[u8]) -> AppResult<()> {
             self.installed.lock().unwrap().push(bytes.len());
+            self.log.lock().unwrap().push("install");
             Ok(())
         }
     }
@@ -786,6 +854,29 @@ mod tests {
         }
     }
 
+    /// Under `auto`, a manifest that cannot be read (no release carries one yet: 404) is asked
+    /// for once a day, not at every hourly look.
+    #[tokio::test(start_paused = true)]
+    async fn failed_automatic_checks_are_retried_once_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = Arc::new(fake(Some("0.3.0")));
+        source.fail_check.store(true, Ordering::SeqCst);
+        let mgr = Arc::new(manager(source.clone(), &dir, InstallMode::InPlace));
+        let start = tokio::time::Instant::now();
+        let run = run_auto_checks(
+            mgr,
+            || async { UpdateCheck::Auto },
+            || 1_000 * DAY + start.elapsed().as_millis() as i64,
+            |_| panic!("nothing found"),
+        );
+        assert!(tokio::time::timeout(Duration::from_secs(72 * 3600), run).await.is_err());
+        // At 15 s, 24 h 15 s and 48 h 15 s.
+        assert_eq!(source.checks.load(Ordering::SeqCst), 3);
+        let state = load_state(&dir.path().join(STATE_FILE));
+        assert_eq!(state.last_check, None, "never succeeded");
+        assert!(state.last_attempt.is_some());
+    }
+
     #[tokio::test]
     async fn skipped_version_is_not_announced_but_manual_check_shows_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -818,7 +909,9 @@ mod tests {
         let mgr = manager(source.clone(), &dir, InstallMode::InPlace);
         let e = mgr.check(true, 5).await.unwrap_err();
         assert_eq!(e.kind, ErrorKind::Connection);
-        assert_eq!(load_state(&dir.path().join(STATE_FILE)).last_check, None);
+        let state = load_state(&dir.path().join(STATE_FILE));
+        assert_eq!(state.last_check, None);
+        assert_eq!(state.last_attempt, Some(5));
         // Automatic: logged, never raised.
         assert_eq!(mgr.auto_check(UpdateCheck::Auto, 5).await, None);
     }
@@ -889,15 +982,60 @@ mod tests {
     }
 
     #[test]
+    fn package_url_must_be_a_tablemax_release_on_github() {
+        let ok = |url: &str, version: &str| package_url_allowed(&tauri::Url::parse(url).unwrap(), version);
+        for (url, version) in [
+            ("https://github.com/Cemoche/tablemax/releases/download/v0.3.0/TableMax_0.3.0_amd64.AppImage", "0.3.0"),
+            ("https://github.com:443/Cemoche/tablemax/releases/download/v0.3.0/TableMax_0.3.0_x64-setup.exe", "0.3.0"),
+            (
+                "https://github.com/Cemoche/tablemax/releases/download/v0.4.0-beta.1/TableMax_0.4.0-beta.1_universal.app.tar.gz",
+                "0.4.0-beta.1",
+            ),
+        ] {
+            assert!(ok(url, version), "{url}");
+        }
+        let v = "0.3.0";
+        for url in [
+            "http://github.com/Cemoche/tablemax/releases/download/v0.3.0/TableMax.AppImage",
+            "https://github.com.evil.example/Cemoche/tablemax/releases/download/v0.3.0/TableMax.AppImage",
+            "https://evil.example/Cemoche/tablemax/releases/download/v0.3.0/TableMax.AppImage",
+            "https://objects.githubusercontent.com/Cemoche/tablemax/releases/download/v0.3.0/TableMax.AppImage",
+            "https://github.com:8443/Cemoche/tablemax/releases/download/v0.3.0/TableMax.AppImage",
+            "https://user@github.com/Cemoche/tablemax/releases/download/v0.3.0/TableMax.AppImage",
+            "https://github.com/Someone/tablemax/releases/download/v0.3.0/TableMax.AppImage",
+            "https://github.com/Cemoche/tablemax2/releases/download/v0.3.0/TableMax.AppImage",
+            // An older release under the announced version's number.
+            "https://github.com/Cemoche/tablemax/releases/download/v0.2.0/TableMax.AppImage",
+            "https://github.com/Cemoche/tablemax/releases/download/v0.3.0/../v0.2.0/TableMax.AppImage",
+            "https://github.com/Cemoche/tablemax/releases/download/v0.3.0/sub/TableMax.AppImage",
+            "https://github.com/Cemoche/tablemax/releases/download/v0.3.0/..%2Fv0.2.0%2FTableMax.AppImage",
+            "https://github.com/Cemoche/tablemax/releases/download/v0.3.0/",
+            "https://github.com/Cemoche/tablemax/releases/download/v0.3.0/TableMax.AppImage?x=1",
+            "https://github.com/Cemoche/tablemax/releases/download/v0.3.0/TableMax.AppImage#x",
+            "https://github.com/Cemoche/tablemax/releases/latest/download/TableMax.AppImage",
+        ] {
+            assert!(!ok(url, v), "{url}");
+        }
+        let good = "https://github.com/Cemoche/tablemax/releases/download/v0.3.0/TableMax.AppImage";
+        assert!(!ok(good, "../0.3.0"));
+        assert!(!ok(good, "0.3"));
+    }
+
+    #[test]
     fn state_file_round_trip_and_corrupt_file_resets() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("data").join(STATE_FILE);
         assert_eq!(load_state(&path), UpdateState::default());
-        let state = UpdateState { launches: 3, last_check: Some(1_765_000_000_000), skipped: Some("0.3.0".into()) };
+        let state = UpdateState {
+            launches: 3,
+            last_check: Some(1_765_000_000_000),
+            last_attempt: Some(1_765_000_000_001),
+            skipped: Some("0.3.0".into()),
+        };
         save_state(&path, &state).unwrap();
         assert_eq!(load_state(&path), state);
         let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(raw, serde_json::json!({"launches": 3, "lastCheck": 1_765_000_000_000i64, "skipped": "0.3.0"}));
+        assert_eq!(raw, serde_json::json!({"launches": 3, "lastCheck": 1_765_000_000_000i64, "lastAttempt": 1_765_000_000_001i64, "skipped": "0.3.0"}));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -946,8 +1084,11 @@ mod tests {
         mgr.download(sink).await.unwrap();
         assert_eq!(*events.lock().unwrap(), vec![serde_json::json!({"event": "ready"})]);
         assert_eq!(source.downloads.load(Ordering::SeqCst), 1);
-        mgr.install().unwrap();
+        // What must happen before the install (transfers shut down) happens first, once.
+        let log_source = source.clone();
+        mgr.install(move || log_source.log.lock().unwrap().push("before")).unwrap();
         assert_eq!(*source.installed.lock().unwrap(), vec![16]);
+        assert_eq!(*source.log.lock().unwrap(), vec!["before", "install"]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -974,7 +1115,7 @@ mod tests {
         let events = events.lock().unwrap().clone();
         assert_eq!(events.last(), Some(&serde_json::json!({"event": "cancelled"})), "{events:?}");
         assert!(events.len() >= 2, "progress came first: {events:?}");
-        assert_eq!(mgr.install().unwrap_err().kind, ErrorKind::Invalid, "nothing kept");
+        assert_eq!(mgr.install(|| {}).unwrap_err().kind, ErrorKind::Invalid, "nothing kept");
         assert!(source.installed.lock().unwrap().is_empty());
         // Cancelling with nothing running does nothing; a new download starts again.
         mgr.cancel();
@@ -1002,7 +1143,7 @@ mod tests {
             let last = events.last().unwrap();
             assert_eq!(last["event"], "failed", "{events:?}");
             assert_eq!(last["data"]["error"]["kind"], "invalid");
-            assert_eq!(mgr.install().unwrap_err().kind, ErrorKind::Invalid);
+            assert_eq!(mgr.install(|| {}).unwrap_err().kind, ErrorKind::Invalid);
             assert!(source.installed.lock().unwrap().is_empty());
         }
     }
@@ -1012,9 +1153,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = Arc::new(fake(Some("0.3.0")));
         let mgr = manager(source.clone(), &dir, InstallMode::InPlace);
-        assert_eq!(mgr.install().unwrap_err().kind, ErrorKind::Invalid, "nothing found");
+        // A refused install does not run what comes before an install.
+        assert!(mgr.install(|| panic!("ran before a refused install")).is_err());
+        assert_eq!(mgr.install(|| {}).unwrap_err().kind, ErrorKind::Invalid, "nothing found");
         mgr.check(true, 1).await.unwrap();
-        assert_eq!(mgr.install().unwrap_err().kind, ErrorKind::Invalid, "found, not downloaded");
+        assert_eq!(mgr.install(|| {}).unwrap_err().kind, ErrorKind::Invalid, "found, not downloaded");
         assert!(source.installed.lock().unwrap().is_empty());
         // A `.deb` (or an install that cannot update) never downloads nor installs.
         for mode in [
@@ -1024,7 +1167,7 @@ mod tests {
             let mgr = manager(source.clone(), &dir, mode);
             mgr.check(true, 1).await.unwrap();
             assert_eq!(mgr.download(|_| {}).await.unwrap_err().kind, ErrorKind::Invalid);
-            assert_eq!(mgr.install().unwrap_err().kind, ErrorKind::Invalid);
+            assert_eq!(mgr.install(|| {}).unwrap_err().kind, ErrorKind::Invalid);
         }
         assert_eq!(source.downloads.load(Ordering::SeqCst), 0);
         // A later check finding another version drops the package of the earlier one.
@@ -1033,7 +1176,7 @@ mod tests {
         mgr.download(|_| {}).await.unwrap();
         *source.available.lock().unwrap() = Some(available("0.3.1"));
         mgr.check(true, 2).await.unwrap();
-        assert_eq!(mgr.install().unwrap_err().kind, ErrorKind::Invalid);
+        assert_eq!(mgr.install(|| {}).unwrap_err().kind, ErrorKind::Invalid);
         assert!(source.installed.lock().unwrap().is_empty());
     }
 
@@ -1104,6 +1247,9 @@ mod tests {
         let main: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
         let updater = &main["plugins"]["updater"];
         assert_eq!(updater["endpoints"], serde_json::json!([ENDPOINT]));
+        // A package's signature must carry the version the manifest announces (the release
+        // signs with `--app-version`): a replayed older signed package is refused.
+        assert_eq!(updater["requireSignedVersion"], serde_json::json!(true));
         assert!(ENDPOINT.starts_with("https://"));
         let pubkey = updater["pubkey"].as_str().unwrap();
         let decoded = data_encoding::BASE64.decode(pubkey.as_bytes()).unwrap();

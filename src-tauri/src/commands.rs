@@ -1029,11 +1029,25 @@ pub fn update_cancel(updates: State<'_, Arc<UpdateManager>>) {
 /// Installs the downloaded update (its signature checked again), then restarts the app on
 /// Linux and macOS; on Windows the installer closes the app and starts it again. Rejects
 /// with `invalid` when no update is downloaded or this install cannot update itself. The
-/// page warns about pending work and flushes its session before it calls this.
+/// page warns about pending work and flushes its session before it calls this. On Windows
+/// the running transfers are shut down (part files removed) right before the installer
+/// starts, as an exit would.
 #[tauri::command]
 pub async fn update_install(app: AppHandle, updates: State<'_, Arc<UpdateManager>>) -> AppResult<()> {
     let updates = Arc::clone(&updates);
-    tokio::task::spawn_blocking(move || updates.install()).await??;
+    let before = app.clone();
+    tokio::task::spawn_blocking(move || {
+        updates.install(move || {
+            // Windows: the installer ends the process with `exit(0)`, without `RunEvent::Exit`
+            // (`lib::on_run_event`): no partial export file may outlive the app.
+            if cfg!(windows)
+                && let Some(manager) = before.try_state::<SessionManager>()
+            {
+                manager.transfers().shutdown();
+            }
+        })
+    })
+    .await??;
     #[cfg(not(windows))]
     app.request_restart();
     #[cfg(windows)]

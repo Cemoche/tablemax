@@ -31,6 +31,7 @@
       "endpoints": [
         "https://github.com/Cemoche/tablemax/releases/latest/download/latest.json"
       ],
+      "requireSignedVersion": true,
       "windows": {
         "installMode": "passive"
       }
