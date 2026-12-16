@@ -15,6 +15,7 @@ use crate::driver::catalog::{Catalog, DbRoutine};
 use crate::driver::ddl::{AlterOp, StructureOutcome, StructurePreview};
 use crate::driver::dml::{ApplyOutcome, RowChange, RowKey};
 use crate::driver::graph::SchemaGraph;
+use crate::driver::keyvalue::{DbKeyspace, KeyInfo, KeyScan, KeyScanPage};
 use crate::driver::meta::TableInfo;
 use crate::driver::mongo::bson_value::DocFormat;
 use crate::driver::mongo::explain::ExplainResult;
@@ -423,6 +424,48 @@ pub async fn documents_fields(
     object: ObjectRef,
 ) -> AppResult<Vec<String>> {
     state.documents_fields(&workspace_id, &object).await
+}
+
+/// The logical databases of a key-value workspace (`db0`…) and their key counts.
+#[tauri::command]
+pub async fn keyspace_list(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+) -> AppResult<Vec<DbKeyspace>> {
+    state.keyspace_list(&workspace_id).await
+}
+
+/// One bounded `SCAN` step of `schema` (`db<n>`): go on with the page's cursor until
+/// `"0"`. Never `KEYS`.
+#[tauri::command]
+pub async fn keys_scan(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    schema: String,
+    scan: KeyScan,
+) -> AppResult<KeyScanPage> {
+    state.keys_scan(&workspace_id, &schema, &scan).await
+}
+
+/// Type, TTL, size, encoding and memory of a key (`object.name`: the escaped key).
+#[tauri::command]
+pub async fn key_info(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    object: ObjectRef,
+) -> AppResult<KeyInfo> {
+    state.key_info(&workspace_id, &object).await
+}
+
+/// Deletes one key (`UNLINK`) under safe mode; `false` when it did not exist.
+#[tauri::command]
+pub async fn key_delete(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    object: ObjectRef,
+    confirmed: bool,
+) -> AppResult<bool> {
+    state.key_delete(&workspace_id, &object, confirmed).await
 }
 
 /// The whole document whose `_id` is `id` (canonical Extended JSON, as a page's `ids`

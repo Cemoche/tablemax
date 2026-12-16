@@ -40,7 +40,8 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `INFO` (version, cluster and sentinel refused), number of databases; `mod.rs`:
   `connect_redis`, `RedisSession` (one multiplexed connection, each browser call a
   pipeline that starts with `SELECT n`, bounded at 60 s; cancel and close abort the task
-  that drives it); `key.rs`: escaped key form, `db<n>` schemas; `command.rs`: console
+  that drives it); `key.rs`: escaped key form, `db<n>` schemas, search patterns, `redis-cli` quoting;
+  `keys.rs`: keyspace, key pages by bounded `SCAN` (never `KEYS`), key header, `UNLINK`; `command.rs`: console
   lines and command classes. `meta.rs`:
   table metadata (`TableInfo`: columns, keys, indexes, foreign keys, row key). `query.rs`: parameterized
   grid statements (`Statement`/`SqlParam`, filters, page and capped filtered count).
