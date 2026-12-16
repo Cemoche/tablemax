@@ -19,6 +19,7 @@ export const DEFAULT_SETTINGS: Settings = {
   interfaceScale: 1,
   dataFontSize: 13,
   useSystemTitleBar: false,
+  updateCheck: "ask",
 };
 
 interface SettingsState {
