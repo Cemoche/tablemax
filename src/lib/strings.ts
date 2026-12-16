@@ -164,6 +164,22 @@ export const strings = {
       `The host, user and database of ${rebuiltNames(items)} were rebuilt from a connection URL imported with an earlier version. Check them in the connection's form and save it: until then it does not connect.`,
     dismiss: "Dismiss",
   },
+  /**
+   * The notice of a data folder that could not be written at start (#593,
+   * `store::DataFolderNotice`): the app runs, nothing is saved this session. The backend
+   * answers it as long as the app runs; Dismiss hides it for this window only.
+   */
+  dataFolder: {
+    readOnly: (folder: string) =>
+      `TableMax cannot write to its data file, app.db in ${folder}: the file or its folder is not writable. Your saved connections can be used, but nothing you change will be saved until that is fixed and TableMax is restarted.`,
+    diskFull: (folder: string) =>
+      `The disk that holds TableMax's data folder (${folder}) is full. Your saved connections can be used, but nothing you change will be saved until space is freed and TableMax is restarted.`,
+    locked: (folder: string) =>
+      `TableMax's data file, app.db in ${folder}, is in use by another program. Nothing you change will be saved, and your saved connections may be missing from the list. Once the other program has let go of the file, restart TableMax and your connections are back.`,
+    unreadable: (folder: string) =>
+      `TableMax could not read its data file, app.db in ${folder}. It did not change your saved connections: they are not shown for now, and come back if the file can be read again and TableMax is restarted. Nothing you change will be saved until then.`,
+    dismiss: "Dismiss",
+  },
   import: {
     title: "Import TablePlus export",
     password: "Export password",

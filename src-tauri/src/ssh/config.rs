@@ -20,6 +20,9 @@
 //! `UserKnownHostsFile`, `GlobalKnownHostsFile` and `HostKeyAlias` are read for the host
 //! key check ([`ResolvedHost::host_keys`], #601): every path of the first value, the user
 //! files with `~` and the `UserKnownHostsFile` tokens expanded, the global ones as written.
+//!
+//! On Unix each one must pass `ssh`'s own owner and mode check (`owner_and_mode_ok`), or
+//! `resolve` fails naming it; Windows (ACLs in OpenSSH for Windows) is not checked yet.
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -237,9 +240,41 @@ fn include_paths(arg: &str, home: &Path) -> Vec<PathBuf> {
 /// regular file only. A line that is not UTF-8 reads as an empty line, so the others keep
 /// their numbers.
 fn read_config(path: &Path) -> std::io::Result<String> {
-    let bytes = super::read_bounded(path, SSH_CONFIG_MAX)?;
+    let bytes = super::read_bounded_checked(path, SSH_CONFIG_MAX, check_owner_and_mode)?;
     let lines: Vec<&str> = bytes.split(|&b| b == b'\n').map(|line| std::str::from_utf8(line).unwrap_or("")).collect();
     Ok(lines.join("\n"))
+}
+
+/// OpenSSH's check of the user config and of every file it includes (readconf.c,
+/// `read_config_file_depth` with `SSHCONF_CHECKPERM`): on the opened file (`fstat`, so a
+/// link is judged by its target), the owner must be the user or root and neither group nor
+/// others may write it. No other exception (a group of one is still a group), and the
+/// directories holding the file are not checked. `ssh` stops with "Bad owner or
+/// permissions on <file>"; so does `resolve` here, the file is never skipped.
+#[cfg(unix)]
+fn owner_and_mode_ok(uid: u32, mode: u32, me: u32) -> bool {
+    (uid == 0 || uid == me) && mode & 0o022 == 0
+}
+
+#[cfg(unix)]
+fn check_owner_and_mode(meta: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: getuid takes no argument and cannot fail.
+    let me = unsafe { libc::getuid() };
+    if owner_and_mode_ok(meta.uid(), meta.mode(), me) {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "bad owner or permissions (ssh refuses it too: it must be owned by you or root and not writable by group or others)",
+    ))
+}
+
+/// OpenSSH for Windows checks the file's ACLs instead (`check_secure_file_permission`);
+/// not done here yet.
+#[cfg(not(unix))]
+fn check_owner_and_mode(_meta: &std::fs::Metadata) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// One parse: the blocks read so far, the current include chain (cycle guard), what may
@@ -1504,5 +1539,104 @@ mod tests {
         // A token ssh itself refuses fails the resolve, as for IdentityFile.
         let c = SshConfigFile::parse("UserKnownHostsFile ~/kh_%Z\n", home());
         assert_eq!(c.resolve("h").unwrap_err().kind, ErrorKind::Invalid);
+    }
+
+    /// OpenSSH's rule (readconf.c, `read_config_file_depth` with `SSHCONF_CHECKPERM`):
+    /// owned by the user or root, no write bit for group or others; no other exception.
+    #[cfg(unix)]
+    #[test]
+    fn owner_and_mode_follow_openssh() {
+        let me = 1000;
+        for (uid, mode, ok) in [
+            (me, 0o100644, true),
+            (me, 0o100600, true),
+            (me, 0o100400, true),
+            (0, 0o100644, true),
+            (me, 0o100664, false),
+            (me, 0o100666, false),
+            (me, 0o100646, false),
+            (me, 0o100620, false),
+            (me, 0o100602, false),
+            (0, 0o100664, false),
+            (1001, 0o100644, false),
+            (1001, 0o100600, false),
+        ] {
+            assert_eq!(owner_and_mode_ok(uid, mode, me), ok, "uid {uid} mode {mode:o}");
+        }
+    }
+
+    #[cfg(unix)]
+    fn chmod(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// The user config writable by group or others is refused, naming it, as by `ssh`.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_writable_by_others_is_refused() {
+        for (mode, ok) in [(0o644, true), (0o600, true), (0o664, false), (0o666, false), (0o646, false)] {
+            let dir = home_with_config(b"Host h\n  Port 2200\n");
+            chmod(&dir.path().join(".ssh").join("config"), mode);
+            let got = load_home(dir.path()).resolve("h");
+            if ok {
+                assert_eq!(got.unwrap().port, 2200, "mode {mode:o}");
+            } else {
+                let e = got.unwrap_err();
+                assert_eq!(e.kind, ErrorKind::Io, "mode {mode:o}");
+                assert!(e.message.starts_with("cannot read the ssh config: ~/.ssh/config: bad owner or permissions"), "{}", e.message);
+            }
+        }
+    }
+
+    /// Every included file is checked too (`Include` adds `SSHCONF_CHECKPERM`), and the
+    /// refusal names it; the file is never skipped.
+    #[cfg(unix)]
+    #[test]
+    fn an_include_writable_by_group_is_refused() {
+        for include in ["Include config.d/*\n", "Include config.d/work\n"] {
+            let dir = home_with_config(format!("{include}Host *\n  Port 2200\n").as_bytes());
+            let d = dir.path().join(".ssh").join("config.d");
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("work"), "Host h\n  HostName elsewhere.example\n").unwrap();
+            chmod(&d.join("work"), 0o644);
+            assert_eq!(load_home(dir.path()).resolve("h").unwrap().host_name, "elsewhere.example");
+            chmod(&d.join("work"), 0o664);
+            let e = load_home(dir.path()).resolve("h").unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Io);
+            assert!(e.message.starts_with("cannot read the ssh config: ~/.ssh/config.d/work: bad owner or permissions"), "{}", e.message);
+        }
+    }
+
+    /// ssh checks the opened file (`fstat`): a link is judged by the file it points to,
+    /// never by the link itself (whose mode is 0777).
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_judged_by_its_target() {
+        let dir = home_with_config(b"");
+        let ssh = dir.path().join(".ssh");
+        std::fs::remove_file(ssh.join("config")).unwrap();
+        std::fs::write(ssh.join("real"), "Host h\n  Port 2200\n").unwrap();
+        chmod(&ssh.join("real"), 0o600);
+        std::os::unix::fs::symlink(ssh.join("real"), ssh.join("config")).unwrap();
+        assert_eq!(load_home(dir.path()).resolve("h").unwrap().port, 2200);
+        chmod(&ssh.join("real"), 0o666);
+        assert!(load_home(dir.path()).resolve("h").unwrap_err().message.contains("bad owner or permissions"));
+    }
+
+    /// ssh checks the files only, not the directories holding them: a config in a
+    /// directory writable by others is read, as by `ssh`.
+    #[cfg(unix)]
+    #[test]
+    fn the_directories_are_not_checked() {
+        let dir = home_with_config(b"Include config.d/*\n");
+        let d = dir.path().join(".ssh").join("config.d");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("work"), "Host h\n  Port 2200\n").unwrap();
+        chmod(&d.join("work"), 0o600);
+        chmod(&dir.path().join(".ssh").join("config"), 0o600);
+        chmod(&d, 0o777);
+        chmod(&dir.path().join(".ssh"), 0o777);
+        assert_eq!(load_home(dir.path()).resolve("h").unwrap().port, 2200);
     }
 }
