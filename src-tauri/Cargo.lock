@@ -5595,6 +5595,7 @@ dependencies = [
  "pkcs8",
  "rand 0.10.3",
  "redis",
+ "rfd",
  "rusqlite",
  "russh",
  "rustls",

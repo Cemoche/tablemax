@@ -21,6 +21,11 @@ tauri-build = { version = "2", features = [] }
 # purpose, in both places, and re-run `window_guard::tests` (they drive Tauri's IPC entry).
 tauri = { version = "=2.12.4", features = [] }
 tauri-plugin-dialog = "2.8"
+# The question about a window that does not answer (`close_gate`, #795): asked through rfd
+# itself, not the dialog plugin, which reports Escape as the second button (Close) and so
+# cannot have "Wait" both as the default button and as Escape. Same version and features
+# as the plugin's (gtk3 is the plugin's default backend; TaskDialog on Windows).
+rfd = { version = "0.16", default-features = false, features = ["gtk3", "common-controls-v6"] }
 # `rc`: a cached catalog is returned to the frontend as the shared `Arc` it is kept in.
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"

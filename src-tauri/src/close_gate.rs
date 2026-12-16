@@ -9,8 +9,9 @@
 //! after [`CLOSE_FALLBACK`]. One whose page script runs may only be busy (a long synchronous
 //! task) with pending changes it has not been able to ask about yet: it is never closed
 //! unasked. After [`UNRESPONSIVE_BOUND`] the app asks its user in a native dialog (Rust side,
-//! no webview permission): close it now, or wait. "Wait" leaves the close requested (the page
-//! may still answer, or ask), and a new close request starts a new round.
+//! rfd, no webview permission): wait (the default button, and Escape), or close it now. "Wait"
+//! leaves the close requested (the page may still answer, or ask), and a new close request
+//! starts a new round.
 //!
 //! With pending grid changes the page first asks the user (`window_close_hold`: the
 //! fallback no longer closes), then confirms the close or cancels it
@@ -46,16 +47,70 @@ pub const FLUSH_EVENT: &str = "session-flush-requested";
 pub const CLOSE_FALLBACK: Duration = Duration::from_secs(2);
 
 /// How long a window whose page script runs has to confirm (or hold) before its user is
-/// asked, natively, whether to close it anyway ([`UNRESPONSIVE_TITLE`]). Such a window is
+/// asked, natively, whether to close it anyway ([`unresponsive_texts`]). Such a window is
 /// never closed without its page's answer or its user's (#795).
 pub const UNRESPONSIVE_BOUND: Duration = Duration::from_secs(10);
 
+/// The texts of the native dialogs, shared with the frontend's strings (`strings.ts` imports
+/// the same file, as `menu.rs` does with `macos-menu.json`).
+const NATIVE_DIALOGS: &str = include_str!("../../src/lib/native-dialogs.json");
+
 /// The native question about a window that did not answer within [`UNRESPONSIVE_BOUND`]:
-/// title, text, and its two buttons (closing it, or the safe default: waiting).
-pub const UNRESPONSIVE_TITLE: &str = "Window Not Responding";
-pub const UNRESPONSIVE_TEXT: &str = "This TableMax window did not answer its close request: it may be busy. Close it now and lose any unsaved changes in it, or wait for it?";
-pub const UNRESPONSIVE_CLOSE: &str = "Close Window";
-pub const UNRESPONSIVE_WAIT: &str = "Wait";
+/// title, text, and its two buttons, "wait" (the default, and what Escape answers) and
+/// "close" (the window closes and its unsaved changes are lost).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UnresponsiveTexts {
+    pub title: String,
+    pub text: String,
+    pub wait: String,
+    pub close: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeDialogs {
+    unresponsive_window: UnresponsiveTexts,
+}
+
+/// [`UnresponsiveTexts`], read once from `src/lib/native-dialogs.json` (compiled in; a test
+/// reads it, so it cannot fail at run time).
+pub fn unresponsive_texts() -> &'static UnresponsiveTexts {
+    static TEXTS: std::sync::OnceLock<UnresponsiveTexts> = std::sync::OnceLock::new();
+    TEXTS.get_or_init(|| {
+        serde_json::from_str::<NativeDialogs>(NATIVE_DIALOGS)
+            .expect("src/lib/native-dialogs.json")
+            .unresponsive_window
+    })
+}
+
+/// What the user chose about a window that does not answer ([`CloseTarget::ask_unresponsive`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    /// Close it now ("close" button).
+    Close,
+    /// Keep waiting: the "wait" button, Escape, or the dialog closed otherwise.
+    Wait,
+    /// The question could not be shown (the app's event loop is gone): the window stays.
+    NotShown,
+}
+
+/// The buttons of the native question, "wait" FIRST: rfd makes the first button the default
+/// (macOS NSAlert, Windows TaskDialog `nDefaultButton: 0`), so an Enter typed into the frozen
+/// page just before it shows keeps the window instead of dropping its changes.
+pub fn unresponsive_buttons(texts: &UnresponsiveTexts) -> rfd::MessageButtons {
+    rfd::MessageButtons::OkCancelCustom(texts.wait.clone(), texts.close.clone())
+}
+
+/// What the dialog's result means: only the "close" button closes. Escape and a dialog
+/// closed otherwise come back from rfd as `Cancel` (GTK's delete response, Windows'
+/// `IDCANCEL`; macOS gives Escape to no custom button): they wait.
+pub fn unresponsive_choice(texts: &UnresponsiveTexts, result: &rfd::MessageDialogResult) -> Choice {
+    match result {
+        rfd::MessageDialogResult::Custom(label) if *label == texts.close => Choice::Close,
+        _ => Choice::Wait,
+    }
+}
 
 /// Payload of [`FLUSH_EVENT`] (mirrored by `FlushRequest` in `src/lib/windowClose.ts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -119,15 +174,18 @@ pub fn unresponsive_notice(label: &str) -> String {
     )
 }
 
-/// The stderr line written when the user answered the question of [`unresponsive_notice`]:
-/// `closed_after` the close request (`None`: the user chose to wait).
-pub fn unresponsive_answer_notice(label: &str, closed_after: Option<Duration>) -> String {
-    match closed_after {
-        Some(after) => format!(
+/// The stderr line written when the question of [`unresponsive_notice`] was answered:
+/// `choice`, `after` the close request.
+pub fn unresponsive_answer_notice(label: &str, choice: Choice, after: Duration) -> String {
+    match choice {
+        Choice::Close => format!(
             "tablemax: window {label:?} closed by its user {:.2}s after its close request, its page not responding",
             after.as_secs_f64()
         ),
-        None => format!("tablemax: window {label:?} kept open by its user, its page not responding"),
+        Choice::Wait => format!("tablemax: window {label:?} kept open by its user, its page not responding"),
+        Choice::NotShown => format!(
+            "tablemax: window {label:?} stays open: the question about its page not responding could not be shown"
+        ),
     }
 }
 
@@ -232,8 +290,8 @@ pub enum OnBound {
 pub enum OnUserAnswer {
     /// Close the window, this long after its close request.
     Close(Duration),
-    /// Keep it, its close still requested.
-    Wait,
+    /// Keep it, its close still requested; this long after the request.
+    Wait(Duration),
     /// Nothing: the page answered or held meanwhile, or the round is over.
     Nothing,
 }
@@ -385,7 +443,7 @@ impl CloseGate {
                     OnUserAnswer::Close(gate.requested.elapsed())
                 } else {
                     gate.phase = Phase::Waited;
-                    OnUserAnswer::Wait
+                    OnUserAnswer::Wait(gate.requested.elapsed())
                 }
             }
             _ => OnUserAnswer::Nothing,
@@ -443,9 +501,8 @@ impl CloseGate {
 /// What the fallback timer runs when it fires.
 pub type Fallback = Box<dyn FnOnce() + Send>;
 
-/// What the native question about a page that does not respond calls with the user's answer
-/// (true: close the window now).
-pub type UserAnswer = Box<dyn FnOnce(bool) + Send>;
+/// What the native question about a page that does not respond calls with the user's answer.
+pub type UserAnswer = Box<dyn FnOnce(Choice) + Send>;
 
 /// The window side of the handshake.
 pub trait CloseTarget: Clone + Send + 'static {
@@ -465,7 +522,7 @@ pub trait CloseTarget: Clone + Send + 'static {
     /// the event loop.
     fn after_bound(&self, bound: Duration, fire: Fallback);
     /// Asks the user, natively, whether to close this window whose page does not answer
-    /// ([`UNRESPONSIVE_TITLE`]); `answer` is called once (true: close it). Never blocks.
+    /// ([`unresponsive_texts`]); `answer` is called once. Never blocks.
     fn ask_unresponsive(&self, answer: UserAnswer);
     /// Says on stderr that this window's page did not answer within [`UNRESPONSIVE_BOUND`]
     /// ([`unresponsive_notice`], best effort).
@@ -473,8 +530,8 @@ pub trait CloseTarget: Clone + Send + 'static {
         notice(&unresponsive_notice(self.label()));
     }
     /// Says on stderr what the user answered ([`unresponsive_answer_notice`], best effort).
-    fn user_answered(&self, closed_after: Option<Duration>) {
-        notice(&unresponsive_answer_notice(self.label(), closed_after));
+    fn user_answered(&self, choice: Choice, after: Duration) {
+        notice(&unresponsive_answer_notice(self.label(), choice, after));
     }
     /// Says on stderr that the fallback, not the page, closed this window, `after` its close
     /// request ([`fallback_notice`], best effort).
@@ -574,21 +631,22 @@ pub fn fallback_close<T: CloseTarget>(target: &T, round: u64) {
                 answer(false);
             }
             let t = target.clone();
-            target.ask_unresponsive(Box::new(move |close| user_answered(&t, round, close)));
+            target.ask_unresponsive(Box::new(move |choice| user_answered(&t, round, choice)));
         }
         OnBound::Nothing => {}
     }
 }
 
 /// The user answered the question about `round` of `target` ([`fallback_close`]): closes the
-/// window when they chose to and the question still stood, then says so on stderr.
-pub fn user_answered<T: CloseTarget>(target: &T, round: u64, close: bool) {
-    match target.gate().user_answer(target.label(), round, close) {
+/// window when they chose to and the question still stood, then says so on stderr. A question
+/// that could not be shown keeps the window, as "wait" does (a new close request asks again).
+pub fn user_answered<T: CloseTarget>(target: &T, round: u64, choice: Choice) {
+    match target.gate().user_answer(target.label(), round, choice == Choice::Close) {
         OnUserAnswer::Close(after) => {
             target.close();
-            target.user_answered(Some(after));
+            target.user_answered(Choice::Close, after);
         }
-        OnUserAnswer::Wait => target.user_answered(None),
+        OnUserAnswer::Wait(after) => target.user_answered(choice, after),
         OnUserAnswer::Nothing => {}
     }
 }
@@ -779,26 +837,34 @@ impl<R: tauri::Runtime> CloseTarget for tauri::Window<R> {
         });
     }
     fn ask_unresponsive(&self, answer: UserAnswer) {
-        use tauri::Manager;
-        use tauri_plugin_dialog::{Dialog, MessageDialogButtons, MessageDialogKind};
-        // The dialog plugin is always there in the app (`lib.rs`); without it, nobody can be
-        // asked: the window is kept, and a new close request asks again.
-        let Some(dialog) = self.try_state::<Dialog<R>>() else {
-            answer(false);
-            return;
-        };
+        let texts = unresponsive_texts();
         // Not attached to the window: the page may still answer and close it while the
-        // question shows, and a late answer then finds no question (`user_answer`). Escape or
-        // a dialog that cannot show (Linux without zenity) answers "wait".
-        dialog
-            .message(UNRESPONSIVE_TEXT)
-            .title(UNRESPONSIVE_TITLE)
-            .kind(MessageDialogKind::Warning)
-            .buttons(MessageDialogButtons::OkCancelCustom(
-                UNRESPONSIVE_CLOSE.to_owned(),
-                UNRESPONSIVE_WAIT.to_owned(),
-            ))
-            .show(answer);
+        // question shows, and a late answer then finds no question (`user_answer`).
+        let dialog = rfd::AsyncMessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title(&texts.title)
+            .set_description(&texts.text)
+            .set_buttons(unresponsive_buttons(texts));
+        // Shown from the main thread (AppKit and GTK need it) and awaited on a thread of its
+        // own, as tauri-plugin-dialog does; the answer is taken once, also when the event loop
+        // is gone and the closure never runs.
+        let slot = std::sync::Arc::new(Mutex::new(Some(answer)));
+        let take = |slot: &Mutex<Option<UserAnswer>>| slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let shown = slot.clone();
+        let posted = self.run_on_main_thread(move || {
+            let pending = dialog.show();
+            std::thread::spawn(move || {
+                let result = tauri::async_runtime::block_on(pending);
+                if let Some(answer) = take(&shown) {
+                    answer(unresponsive_choice(unresponsive_texts(), &result));
+                }
+            });
+        });
+        if posted.is_err()
+            && let Some(answer) = take(&slot)
+        {
+            answer(Choice::NotShown);
+        }
     }
 }
 
@@ -952,6 +1018,8 @@ mod tests {
         unresponsive_lines: Arc<AtomicUsize>,
         /// Each answer of the user, as reported (`Some`: closed after that delay).
         user_answers: Arc<Mutex<Vec<Option<Duration>>>>,
+        /// Each answer of the user, as reported.
+        choices: Arc<Mutex<Vec<Choice>>>,
     }
 
     impl Default for FakeWindow {
@@ -989,8 +1057,9 @@ mod tests {
         fn unresponsive(&self) {
             self.unresponsive_lines.fetch_add(1, Ordering::SeqCst);
         }
-        fn user_answered(&self, closed_after: Option<Duration>) {
-            self.user_answers.lock().unwrap().push(closed_after);
+        fn user_answered(&self, choice: Choice, after: Duration) {
+            self.user_answers.lock().unwrap().push((choice == Choice::Close).then_some(after));
+            self.choices.lock().unwrap().push(choice);
         }
         fn fallback_closed(&self, after: Duration) {
             self.notices.fetch_add(1, Ordering::SeqCst);
@@ -1021,6 +1090,7 @@ mod tests {
                 questions: Arc::default(),
                 unresponsive_lines: Arc::default(),
                 user_answers: Arc::default(),
+                choices: Arc::default(),
             }
         }
         /// The bound of each round armed so far.
@@ -1033,8 +1103,11 @@ mod tests {
         }
         /// The user answers the `n`-th native question (0-based); true: close the window.
         fn answer_question(&self, n: usize, close: bool) {
+            self.answer_question_with(n, if close { Choice::Close } else { Choice::Wait });
+        }
+        fn answer_question_with(&self, n: usize, choice: Choice) {
             let answer = self.questions.lock().unwrap()[n].take().expect("asked, not answered yet");
-            answer(close);
+            answer(choice);
         }
         /// Another window of the same app: its own label, the app's one gate.
         fn sibling(&self, label: &'static str) -> Self {
@@ -2221,10 +2294,12 @@ mod tests {
     #[test]
     fn unresponsive_lines_match_neither_the_fallback_nor_the_answer() {
         // The smoke tests tell a close by the fallback and a page's answer apart by these.
+        let after = Duration::from_millis(12_340);
         for line in [
             unresponsive_notice(MAIN),
-            unresponsive_answer_notice(MAIN, Some(Duration::from_millis(12_340))),
-            unresponsive_answer_notice(MAIN, None),
+            unresponsive_answer_notice(MAIN, Choice::Close, after),
+            unresponsive_answer_notice(MAIN, Choice::Wait, after),
+            unresponsive_answer_notice(MAIN, Choice::NotShown, after),
         ] {
             assert!(!line.contains("closed by the fallback"), "{line}");
             assert!(!line.contains("answered its close request"), "{line}");
@@ -2235,7 +2310,7 @@ mod tests {
             "tablemax: window \"main\" did not respond to its close request within 10s while its page script runs, its user is asked"
         );
         assert_eq!(
-            unresponsive_answer_notice(MAIN, Some(Duration::from_millis(12_340))),
+            unresponsive_answer_notice(MAIN, Choice::Close, after),
             "tablemax: window \"main\" closed by its user 12.34s after its close request, its page not responding"
         );
     }
@@ -2256,10 +2331,67 @@ mod tests {
     #[test]
     fn real_window_asks_natively_without_attaching_or_blocking() {
         let body = real_window_method("ask_unresponsive");
-        assert!(body.contains(".show(answer)"), "{body}");
-        assert!(!body.contains("blocking_"), "{body}");
-        assert!(!body.contains(".parent("), "{body}");
-        assert!(body.contains("try_state::<Dialog<R>>()"), "{body}");
+        assert!(body.contains("rfd::AsyncMessageDialog::new()"), "{body}");
+        assert!(body.contains(".set_buttons(unresponsive_buttons(texts))"), "{body}");
+        assert!(body.contains("self.run_on_main_thread("), "{body}");
+        assert!(body.contains("unresponsive_choice(unresponsive_texts(), &result)"), "{body}");
+        assert!(body.contains("answer(Choice::NotShown)"), "{body}");
+        assert!(!body.contains("set_parent("), "{body}");
+        assert!(!body.contains("blocking"), "{body}");
+    }
+
+    #[test]
+    fn the_question_s_texts_come_from_the_file_the_frontend_shares() {
+        let texts = unresponsive_texts();
+        let file: serde_json::Value = serde_json::from_str(include_str!("../../src/lib/native-dialogs.json")).unwrap();
+        let file = &file["unresponsiveWindow"];
+        assert_eq!(texts.title, file["title"].as_str().unwrap());
+        assert_eq!(texts.text, file["text"].as_str().unwrap());
+        assert_eq!(texts.wait, file["wait"].as_str().unwrap());
+        assert_eq!(texts.close, file["close"].as_str().unwrap());
+        for t in [&texts.title, &texts.text, &texts.wait, &texts.close] {
+            assert!(!t.trim().is_empty());
+        }
+        assert_ne!(texts.wait, texts.close, "the answer is told by its button's label");
+        let strings = include_str!("../../src/lib/strings.ts");
+        assert!(strings.contains("import nativeDialogs from \"./native-dialogs.json\";"));
+    }
+
+    #[test]
+    fn wait_is_the_default_button_and_only_close_closes() {
+        let texts = unresponsive_texts();
+        // rfd makes the first button the default (Enter): it must be "wait".
+        let rfd::MessageButtons::OkCancelCustom(first, second) = unresponsive_buttons(texts) else {
+            panic!("two custom buttons");
+        };
+        assert_eq!((first, second), (texts.wait.clone(), texts.close.clone()));
+        use rfd::MessageDialogResult as R;
+        assert_eq!(unresponsive_choice(texts, &R::Custom(texts.close.clone())), Choice::Close);
+        for waits in [
+            R::Custom(texts.wait.clone()),
+            // Escape, or the dialog closed otherwise (GTK's delete response, Windows' IDCANCEL).
+            R::Cancel,
+            R::Ok,
+            R::Yes,
+            R::No,
+            R::Custom("something else".into()),
+        ] {
+            assert_eq!(unresponsive_choice(texts, &waits), Choice::Wait, "{waits:?}");
+        }
+    }
+
+    #[test]
+    fn a_question_that_cannot_show_keeps_the_window_and_says_so() {
+        let w = FakeWindow::default();
+        w.gate.page_script_started(MAIN);
+        on_close_requested(&w);
+        w.fire_fallback(0);
+        w.answer_question_with(0, Choice::NotShown);
+        assert_eq!(w.counts(), (1, 0), "kept open");
+        assert_eq!(*w.choices.lock().unwrap(), vec![Choice::NotShown], "not reported as the user's choice");
+        // A new close request asks again.
+        on_close_requested(&w);
+        assert_eq!(w.counts(), (2, 0));
     }
 
     /// The body of `fn <name>(&self…)` in the `CloseTarget` of the real window.
