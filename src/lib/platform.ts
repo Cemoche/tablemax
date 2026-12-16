@@ -45,6 +45,7 @@ export function isModKey(
  * Meta is ⌘ on macOS and the Super key elsewhere (Linux first; Windows calls it Win).
  */
 export function formatShortcut(spec: string, mac: boolean = isMac()): string {
+  if (spec === "") return ""; // an action with no shortcut (#432)
   const { keyNames, keyLabels, keySeparator } = strings.settings;
   const parts = spec.split("+");
   const key = parts.pop() ?? "";
@@ -74,7 +75,8 @@ export function formatShortcut(spec: string, mac: boolean = isMac()): string {
  * Alt, Shift, then the key's `KeyboardEvent.key` name): "Mod+Shift+C" is "Control+Shift+C"
  * off macOS and "Meta+Shift+C" on macOS. Not shown to the user, so not in strings.ts.
  */
-export function ariaShortcut(spec: string, mac: boolean = isMac()): string {
+export function ariaShortcut(spec: string, mac: boolean = isMac()): string | undefined {
+  if (spec === "") return undefined; // no shortcut (#432): the attribute is left out
   const parts = spec.split("+");
   const key = parts.pop() ?? "";
   const mods = parts.map((m) => (m === "Mod" ? (mac ? "Meta" : "Control") : m === "Ctrl" ? "Control" : m));
