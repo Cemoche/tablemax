@@ -16,10 +16,15 @@
 //! only, bounded in size ([`SSH_CONFIG_MAX`] each, [`SSH_CONFIG_TOTAL_MAX`] together), in
 //! number and in depth (`ssh::read_bounded`): a FIFO, a device or a huge file is reported
 //! when a host is resolved, never waited on or read whole. A missing file reads as empty.
+//!
+//! `UserKnownHostsFile`, `GlobalKnownHostsFile` and `HostKeyAlias` are read for the host
+//! key check ([`ResolvedHost::host_keys`], #601): every path of the first value, the user
+//! files with `~` and the `UserKnownHostsFile` tokens expanded, the global ones as written.
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::ssh::known_hosts::HostKeySettings;
 
 const MAX_INCLUDE_DEPTH: usize = 8;
 /// Upper bound on the files read through `Include` in one parse (files that glob-include
@@ -59,6 +64,8 @@ pub struct ResolvedHost {
     /// The `Match` lines that could have applied to this host (every condition around them
     /// applies) and were skipped: the result may differ from `ssh`'s.
     pub skipped_match: Vec<SkippedMatch>,
+    /// `UserKnownHostsFile`, `GlobalKnownHostsFile` and `HostKeyAlias` of the host.
+    pub host_keys: HostKeySettings,
 }
 
 /// A condition a block's options depend on.
@@ -105,6 +112,11 @@ fn split_line(line: &str) -> Option<(String, Vec<String>, String)> {
     let key = line[..key_end].to_ascii_lowercase();
     let rest = line[key_end..].trim_start();
     let rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+    Some((key, split_args(rest), rest.trim_end().to_owned()))
+}
+
+/// The arguments of a value, unquoted (`"a b"` is one), up to a `#` that starts one.
+fn split_args(rest: &str) -> Vec<String> {
     let mut args = Vec::new();
     let (mut cur, mut quoted, mut has) = (String::new(), false, false);
     for c in rest.chars() {
@@ -126,7 +138,7 @@ fn split_line(line: &str) -> Option<(String, Vec<String>, String)> {
     if has || !cur.is_empty() {
         args.push(cur);
     }
-    Some((key, args, rest.trim_end().to_owned()))
+    args
 }
 
 /// `*` / `?` matching, case-sensitive like OpenSSH's `match_pattern` (`Host` lines) and
@@ -287,7 +299,11 @@ impl Expansion<'_> {
                     // A `Port` without a value is kept (empty) so `resolve` reports it.
                     // A proxy keeps its whole value: `ProxyCommand "none"` or
                     // `none # x` is a command for ssh, not `none`.
-                    let whole = matches!(key.as_str(), "proxyjump" | "proxycommand") && !raw.is_empty();
+                    // The known_hosts files keep every path (split again by `resolve`).
+                    let whole = matches!(
+                        key.as_str(),
+                        "proxyjump" | "proxycommand" | "userknownhostsfile" | "globalknownhostsfile"
+                    ) && !raw.is_empty();
                     let value = if whole { Some(raw) } else { args.into_iter().next() };
                     if let Some(value) = value.or_else(|| (key == "port").then(String::new)) {
                         self.blocks.last_mut().expect("started above").options.push((key, value, origin));
@@ -474,6 +490,8 @@ impl SshConfigFile {
         // first ProxyCommand unless a ProxyJump other than `none` came first (`ssh -G`).
         let (mut jump, mut command): (Option<Setting>, Option<Setting>) = (None, None);
         let mut canonicalize: Option<Setting> = None;
+        let (mut user_files, mut global_files, mut key_alias): (Option<Setting>, Option<Setting>, Option<&String>) =
+            (None, None, None);
         let mut skipped_match: Vec<SkippedMatch> = Vec::new();
         let is_none = |v: &str| v.eq_ignore_ascii_case("none");
         let takes_jump = |jump: Option<Setting>, command: Option<Setting>| jump.is_none() && command.is_none();
@@ -532,6 +550,9 @@ impl SshConfigFile {
                             "proxyjump" if takes_jump(jump, command) => jump = Some((value, origin)),
                             "proxycommand" if takes_command(jump, command) => command = Some((value, origin)),
                             "canonicalizehostname" if canonicalize.is_none() => canonicalize = Some((value, origin)),
+                            "userknownhostsfile" if user_files.is_none() => user_files = Some((value, origin)),
+                            "globalknownhostsfile" if global_files.is_none() => global_files = Some((value, origin)),
+                            "hostkeyalias" if key_alias.is_none() => key_alias = Some(value),
                             _ => {}
                         }
                     }
@@ -582,6 +603,22 @@ impl SshConfigFile {
             ('u', &local),
             ('d', &home_text),
         ];
+        let host_keys = HostKeySettings {
+            user_files: match user_files {
+                Some((raw, origin)) => {
+                    // ssh_config(5): `%k` is the HostKeyAlias, else the host as typed.
+                    let key_alias: &str = key_alias.map_or(alias, String::as_str);
+                    let values: Vec<(char, &str)> = values.iter().copied().chain([('k', key_alias)]).collect();
+                    Some(self.user_known_hosts_files(raw, origin, &values)?)
+                }
+                None => None,
+            },
+            global_files: global_files.map(|(raw, _)| {
+                let args = split_args(raw);
+                if args == ["none"] { Vec::new() } else { args.into_iter().map(PathBuf::from).collect() }
+            }),
+            alias: key_alias.cloned(),
+        };
         let mut identity_files = Vec::new();
         for (raw, origin) in identities {
             // `~` first, then the tokens, as ssh.c does (`tilde_expand_filename`, then
@@ -593,7 +630,43 @@ impl SshConfigFile {
                 Err(TokenError::Unknown(e)) => return Err(token_error(origin, "IdentityFile", &e)),
             });
         }
-        Ok(ResolvedHost { host_name, port, user, identity_files, skipped_match })
+        Ok(ResolvedHost { host_name, port, user, identity_files, skipped_match, host_keys })
+    }
+
+    /// The paths of a `UserKnownHostsFile` value: `none` is no file; each path has its `~`
+    /// then its tokens expanded (`values`), as ssh.c does. A path this reader cannot
+    /// expand (a token only ssh computes, `${VAR}`, a path still relative) is the `Err` of
+    /// the list: the check then fails, since that file could record another key. A token
+    /// ssh itself refuses fails `resolve`, as it fails ssh.
+    fn user_known_hosts_files(
+        &self,
+        raw: &str,
+        origin: &Origin,
+        values: &[(char, &str)],
+    ) -> AppResult<Result<Vec<PathBuf>, String>> {
+        const KEYWORD: &str = "UserKnownHostsFile";
+        let args = split_args(raw);
+        if args == ["none"] {
+            return Ok(Ok(Vec::new()));
+        }
+        let mut out = Vec::new();
+        for arg in args {
+            if arg.contains("${") {
+                return Ok(Err(token_error(origin, KEYWORD, "environment variables are not supported").message));
+            }
+            let tilde = expand_tilde(&arg, &self.home);
+            let path = match expand_tokens(&tilde.to_string_lossy(), values, KNOWN_HOSTS_ONLY_SSH) {
+                Ok(path) => PathBuf::from(path),
+                Err(TokenError::Unsupported(e)) => return Ok(Err(token_error(origin, KEYWORD, &e).message)),
+                Err(TokenError::Unknown(e)) => return Err(token_error(origin, KEYWORD, &e)),
+            };
+            // Rooted rather than absolute: `/x` names the same file on Windows too.
+            if !path.has_root() {
+                return Ok(Err(token_error(origin, KEYWORD, "a relative path is not supported").message));
+            }
+            out.push(path);
+        }
+        Ok(Ok(out))
     }
 
     /// Concrete `Host` aliases (no wildcard, no negation), deduplicated, in file order.
@@ -687,6 +760,9 @@ fn match_verdict(args: &[String], host: Option<&str>, alias: &str) -> Option<boo
 /// The tokens ssh_config(5) lists for `IdentityFile` that this reader cannot compute.
 const IDENTITY_FILE_ONLY_SSH: &str = "CijkLl";
 
+/// The same for `UserKnownHostsFile`, whose `%k` (the HostKeyAlias) this reader knows.
+const KNOWN_HOSTS_ONLY_SSH: &str = "CijLl";
+
 enum TokenError {
     /// A token `ssh` accepts for the keyword but this reader cannot expand.
     Unsupported(String),
@@ -753,7 +829,7 @@ mod tests {
     #[test]
     fn resolves_alias_with_globals_and_first_wins() {
         let c = SshConfigFile::parse("User global\nHost prod\n  HostName 10.0.0.5\n  Port 2200\n  User deploy\nHost *\n  User fallback\n  IdentityFile ~/.ssh/id_ed25519\n", home());
-        assert_eq!(c.resolve("prod").unwrap(), ResolvedHost { host_name: "10.0.0.5".into(), port: 2200, user: Some("global".into()), identity_files: vec![Ok("/home/u/.ssh/id_ed25519".into())], skipped_match: vec![] });
+        assert_eq!(c.resolve("prod").unwrap(), ResolvedHost { host_name: "10.0.0.5".into(), port: 2200, user: Some("global".into()), identity_files: vec![Ok("/home/u/.ssh/id_ed25519".into())], skipped_match: vec![], host_keys: HostKeySettings::default() });
     }
 
     #[test]
@@ -1362,5 +1438,71 @@ mod tests {
     fn a_missing_include_is_ignored() {
         let dir = home_with_config(b"Include absent\nHost h\n  Port 2200\n");
         assert_eq!(load_home(dir.path()).resolve("h").unwrap().port, 2200);
+    }
+
+    // ---- Host key settings (#601): `UserKnownHostsFile`, `GlobalKnownHostsFile`,
+    // `HostKeyAlias` (ssh_config(5)).
+
+    #[test]
+    fn host_key_settings_are_unset_by_default() {
+        let c = SshConfigFile::parse("Host h\n  Port 2200\n", home());
+        assert_eq!(c.resolve("h").unwrap().host_keys, HostKeySettings::default());
+    }
+
+    #[test]
+    fn user_known_hosts_files_take_every_path_expanded_and_the_first_line_wins() {
+        let c = SshConfigFile::parse(
+            "Host db\n  HostName DB.example\n  UserKnownHostsFile ~/.ssh/kh_%h \"%d/kh two\" /srv/kh_%p_%r_%n\n\
+             Host *\n  UserKnownHostsFile /never\n  GlobalKnownHostsFile /etc/ssh/a /etc/ssh/b\n",
+            home(),
+        );
+        let keys = c.resolve_with("db", Some(2222), Some("deploy")).unwrap().host_keys;
+        assert_eq!(
+            keys.user_files,
+            Some(Ok(vec![
+                PathBuf::from("/home/u/.ssh/kh_db.example"),
+                PathBuf::from("/home/u/kh two"),
+                PathBuf::from("/srv/kh_2222_deploy_db"),
+            ]))
+        );
+        assert_eq!(keys.global_files, Some(vec![PathBuf::from("/etc/ssh/a"), PathBuf::from("/etc/ssh/b")]));
+        assert_eq!(keys.alias, None);
+    }
+
+    #[test]
+    fn known_hosts_none_means_no_file() {
+        let c = SshConfigFile::parse("UserKnownHostsFile none\nGlobalKnownHostsFile none\n", home());
+        let keys = c.resolve("h").unwrap().host_keys;
+        assert_eq!((keys.user_files, keys.global_files), (Some(Ok(vec![])), Some(vec![])));
+    }
+
+    #[test]
+    fn host_key_alias_is_taken_and_names_percent_k() {
+        let c = SshConfigFile::parse(
+            "Host db\n  HostKeyAlias bastion-key\n  UserKnownHostsFile ~/.ssh/kh_%k\nHost other\n  UserKnownHostsFile ~/.ssh/kh_%k\n",
+            home(),
+        );
+        let keys = c.resolve("db").unwrap().host_keys;
+        assert_eq!(keys.alias.as_deref(), Some("bastion-key"));
+        assert_eq!(keys.user_files, Some(Ok(vec![PathBuf::from("/home/u/.ssh/kh_bastion-key")])));
+        // Without an alias, %k is the host as typed.
+        let keys = c.resolve("other").unwrap().host_keys;
+        assert_eq!(keys.user_files, Some(Ok(vec![PathBuf::from("/home/u/.ssh/kh_other")])));
+    }
+
+    #[test]
+    fn a_user_known_hosts_file_this_reader_cannot_expand_fails_the_check_not_the_resolve() {
+        for value in ["~/.ssh/kh_%C", "~/.ssh/kh_%L", "${HOME}/kh", "relative/kh"] {
+            let c = SshConfigFile::parse(&format!("UserKnownHostsFile ~/.ssh/fine {value}\n"), home());
+            match c.resolve("h").unwrap().host_keys.user_files {
+                Some(Err(reason)) => {
+                    assert!(reason.starts_with("ssh config line 1: UserKnownHostsFile"), "{value}: {reason}")
+                }
+                other => panic!("{value}: {other:?}"),
+            }
+        }
+        // A token ssh itself refuses fails the resolve, as for IdentityFile.
+        let c = SshConfigFile::parse("UserKnownHostsFile ~/kh_%Z\n", home());
+        assert_eq!(c.resolve("h").unwrap_err().kind, ErrorKind::Invalid);
     }
 }

@@ -87,11 +87,11 @@ pub fn run() {
                 eprintln!("tablemax: could not recover saved queries: {problem}");
             }
             let known_hosts = KnownHosts {
-                system: app
-                    .path()
-                    .home_dir()
-                    .ok()
-                    .map(|home| home.join(".ssh").join("known_hosts")),
+                // OpenSSH's own files, read only: ~/.ssh/known_hosts{,2} and
+                // /etc/ssh/ssh_known_hosts{,2}, unless the ssh config names others.
+                system: Some(ssh::known_hosts::SshFiles::defaults(
+                    app.path().home_dir().ok().as_deref(),
+                )),
                 app: dir.join("known_hosts"),
             };
             app.manage(
