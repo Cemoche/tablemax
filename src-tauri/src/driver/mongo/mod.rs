@@ -212,6 +212,18 @@ fn map_connect_error(e: &mongodb::error::Error, password: Option<&str>) -> AppEr
     withhold_if_password(map_error(e, false), password, "MongoDB")
 }
 
+/// [`map_connect_error`] for a command the connect runs (`hello`, `buildInfo`). The options
+/// were accepted by then, so whatever the server does (a refused or malformed reply, one over
+/// the size limit, a command error) the attempt failed: `Connection`, not `Query` or `Invalid`
+/// (#785). `Auth` keeps its kind.
+fn map_connect_command_error(e: &mongodb::error::Error, password: Option<&str>) -> AppError {
+    let mut error = map_connect_error(e, password);
+    if matches!(error.kind, ErrorKind::Query | ErrorKind::Invalid) {
+        error.kind = ErrorKind::Connection;
+    }
+    error
+}
+
 fn cancelled() -> AppError {
     AppError::new(ErrorKind::Cancelled, "query cancelled")
 }
@@ -271,11 +283,11 @@ pub async fn connect_mongo(p: &ConnectParams) -> AppResult<AnySession> {
     let version = tokio::time::timeout(bound, async {
         let hello = connect_command(&admin, doc! { "hello": 1 }, &mut session)
             .await
-            .map_err(|e| map_connect_error(&e, password))?;
+            .map_err(|e| map_connect_command_error(&e, password))?;
         check_hello(&hello)?;
         let info = connect_command(&admin, doc! { "buildInfo": 1 }, &mut session)
             .await
-            .map_err(|e| map_connect_error(&e, password))?;
+            .map_err(|e| map_connect_command_error(&e, password))?;
         Ok::<_, AppError>(info.get_str("version").unwrap_or("unknown").to_string())
     })
     .await
