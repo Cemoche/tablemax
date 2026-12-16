@@ -710,6 +710,81 @@ async fn users_cancel_behind_a_commit_keeps_the_statement_from_starting() {
     assert_eq!(fake.session_cancel.0.load(SeqCst), 0);
 }
 
+/// #605: the cancel of a read still queued behind a long commit is not a failure: it is
+/// recorded, and the read stops by itself once it gets the connection.
+#[tokio::test(start_paused = true)]
+async fn users_cancel_of_a_read_queued_behind_a_commit_is_ok_at_the_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = manager(&dir);
+    let mut fake = UsersFake::new(Dialect::Postgres);
+    let gate = Arc::new(Semaphore::new(0));
+    fake.gate = Some(gate.clone());
+    let fake = Arc::new(fake);
+    workspace(&mgr, "w", DriverKind::Postgres, &fake);
+    let list = tokio::spawn({
+        let mgr = mgr.clone();
+        async move { mgr.users_list("w").await }
+    });
+    until("the statement to queue", || fake.sent().len() == 1).await;
+    // The commit outlasts CANCEL_TIMEOUT.
+    mgr.users_cancel("w")
+        .await
+        .expect("a queued read is not a failed cancel");
+    assert_eq!(mgr.users_reads_running("w"), 1, "the read still waits");
+    gate.add_permits(1);
+    let e = list.await.unwrap().unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Cancelled);
+    assert_eq!(fake.started.load(SeqCst), 0, "its statement never ran");
+}
+
+/// #605: the one retry after a lost connection answers only for the database and the
+/// server the read started on.
+#[tokio::test]
+async fn the_retry_after_a_lost_connection_stays_on_its_database_and_target() {
+    enum Move {
+        Database,
+        Target,
+    }
+    for moved in [Move::Database, Move::Target] {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(&dir);
+        let mut fake = UsersFake::new(Dialect::Postgres);
+        let hold = Arc::new(Semaphore::new(0));
+        fake.hold = Some(hold.clone());
+        fake.fail = Some(ErrorKind::ConnectionLost);
+        let fake = Arc::new(fake);
+        workspace(&mgr, "w", DriverKind::Postgres, &fake);
+        let list = tokio::spawn({
+            let mgr = mgr.clone();
+            async move { mgr.users_list("w").await }
+        });
+        until("the statement to run", || fake.started.load(SeqCst) == 1).await;
+        {
+            let mut st = mgr.state();
+            let ws = st.workspaces.get_mut("w").unwrap();
+            match moved {
+                Move::Database => {
+                    ws.database = Some("other".into());
+                    ws.database_epoch += 1;
+                }
+                Move::Target => ws.config.host = "db2.example.test".into(),
+            }
+        }
+        // The first attempt fails as lost, still on the workspace's browse connection.
+        hold.add_permits(1);
+        let e = tokio::time::timeout(WAIT, list)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::ConnectionLost, USERS_CONNECTION_CHANGED)
+        );
+        assert_eq!(fake.sent().len(), 1, "nothing was sent again");
+    }
+}
+
 /// Closed, reconnected in place, switched: the answer of the old connection is not
 /// returned, and the read does not move to the new one.
 #[tokio::test]
