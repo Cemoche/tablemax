@@ -1494,10 +1494,12 @@ fi
 if [[ -n "$dry_run" && "$dry_run" != *"secrets."* && "$dry_run" != *"environment:"* \
    && "$dry_run" != *"gh release"* && "$dry_run" != *"contents: write"* \
    && "$dry_run" == *"signer generate --ci"* && "$dry_run" == *"release-updater.sh verify"* \
-   && "$dry_run" == *"github.event_name != 'push'"* ]]; then
-  ok "release.yml: publish-dry-run signs with a throwaway key, without secret, environment or publication"
+   && "$dry_run" == *"github.event_name != 'push'"* \
+   && "$dry_run" == *"needs.build-macos.result == 'skipped'"* \
+   && "$dry_run" != *"needs.smoke-macos.result == 'skipped'"* ]]; then
+  ok "release.yml: publish-dry-run signs with a throwaway key, without secret, environment or publication; stand-ins only when macOS was not built"
 else
-  fail "release.yml: publish-dry-run signs with a throwaway key, without secret, environment or publication"
+  fail "release.yml: publish-dry-run signs with a throwaway key, without secret, environment or publication; stand-ins only when macOS was not built"
 fi
 # In publish: verified against the committed key before the manifest, the manifest before
 # the release, the release a draft until every file is up.

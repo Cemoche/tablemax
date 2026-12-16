@@ -549,12 +549,13 @@ jobs:
   # environment, the job token is read-only), minisign's check, latest.json (kept as the
   # artifact tablemax-update-feed-dry-run and shown in the job summary) and the file list of
   # a release. Nothing is published. The committed public key must refuse these signatures.
-  # When the pull request did not build the macOS app, stand-ins take the place of the DMG
-  # and of the app (the label ci:macos builds them).
+  # When the pull request did not build the macOS app (build-macos skipped: not needed, no
+  # label ci:macos), stand-ins take the place of the DMG and of the app. A macOS build or
+  # smoke test that ran and failed, or was cancelled, skips this job: no stand-in then.
   publish-dry-run:
     name: Update feed dry run (throwaway key, nothing published)
-    needs: [smoke, smoke-windows, smoke-macos]
-    if: ${{ !cancelled() && github.event_name != 'push' && needs.smoke.result == 'success' && needs.smoke-windows.result == 'success' && (needs.smoke-macos.result == 'success' || needs.smoke-macos.result == 'skipped') }}
+    needs: [smoke, smoke-windows, build-macos, smoke-macos]
+    if: ${{ !cancelled() && github.event_name != 'push' && needs.smoke.result == 'success' && needs.smoke-windows.result == 'success' && (needs.smoke-macos.result == 'success' || needs.build-macos.result == 'skipped') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
