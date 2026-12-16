@@ -1,4 +1,6 @@
-use std::path::Path;
+pub mod data_folder;
+
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -8,6 +10,8 @@ use crate::driver::DriverKind;
 use crate::driver::tls::{SslConfig, SslMode, default_ssl_mode_for};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::secrets::{SecretKey, SecretKind, SecretStore, Stored};
+
+pub use data_folder::{DataFolderNotice, StoreProblem};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -168,6 +172,29 @@ pub struct ConnectionConfig {
 
 pub struct ConnectionStore {
     conn: Mutex<Connection>,
+    /// Why the store was opened without writing (#593, `data_folder`); `None`: writable.
+    problem: Option<StoreProblem>,
+    /// The folder of `app.db`, for the notice.
+    folder: PathBuf,
+}
+
+/// Why [`ConnectionStore`] could not be opened for writing: the error, and its cause when it
+/// is a [`StoreProblem`].
+struct OpenFailure {
+    problem: Option<StoreProblem>,
+    error: AppError,
+}
+
+impl From<std::io::Error> for OpenFailure {
+    fn from(e: std::io::Error) -> Self {
+        Self { problem: data_folder::io_cause(&e), error: io_err(e) }
+    }
+}
+
+impl From<rusqlite::Error> for OpenFailure {
+    fn from(e: rusqlite::Error) -> Self {
+        Self { problem: data_folder::sqlite_cause(&e), error: io_err(e) }
+    }
 }
 
 /// The migrations of `app.db`, in order: entry `i` takes `PRAGMA user_version` from `i`
@@ -238,8 +265,8 @@ const MIGRATIONS: &[&str] = &[
 /// The `user_version` the migrations bring `app.db` to.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
-fn io_err(e: impl std::fmt::Display) -> AppError {
-    AppError::new(ErrorKind::Io, format!("connection store: {e}"))
+fn io_err<E: std::fmt::Display + 'static>(e: E) -> AppError {
+    data_folder::store_error("connection store", e)
 }
 
 /// `create_dir_all` whose new folders are owner-only (0700) on Unix.
@@ -254,17 +281,21 @@ pub(crate) fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
     b.create(path)
 }
 
-/// Makes `path` owner-only (0600) on Unix; a no-op elsewhere. A file system without
+/// Makes `path` owner-only on Unix: at most 0600, never adding a permission (a file the user
+/// made read-only stays read-only, #593); a no-op elsewhere. A file system without
 /// permission support (EPERM / ENOTSUP, e.g. some FUSE or vfat mounts) must not make the
 /// app unusable: those refusals are ignored, any other error is returned.
 pub(crate) fn make_file_private(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        tolerate_no_chmod(std::fs::set_permissions(
-            path,
-            std::fs::Permissions::from_mode(0o600),
-        ))?;
+        let mode = std::fs::metadata(path)?.permissions().mode() & 0o7777;
+        if mode != mode & 0o600 {
+            tolerate_no_chmod(std::fs::set_permissions(
+                path,
+                std::fs::Permissions::from_mode(mode & 0o600),
+            ))?;
+        }
     }
     #[cfg(not(unix))]
     let _ = path;
@@ -294,11 +325,98 @@ impl ConnectionStore {
     /// (0600) and a missing folder is created owner-only (0700): app.db holds the
     /// history and the session, which may contain values the user typed. Deleted rows
     /// are overwritten (`secure_delete`), so clearing the history really erases it.
+    ///
+    /// Fails when the file cannot be written (see [`Self::open_or_degraded`], which the app
+    /// uses at start).
     pub fn open(path: &Path) -> AppResult<Self> {
+        let mut trace = data_folder::StartTrace::default();
+        Self::open_writable(path, None, data_folder::Waits::DEFAULT, &mut trace).map_err(|f| f.error)
+    }
+
+    /// [`Self::open`], and when the store cannot be written (#593: a read-only data folder
+    /// or file, a full disk, a store locked by another program) the store opened read-only,
+    /// pending migrations not applied, every change refused; when it cannot be read either,
+    /// an empty store in memory that refuses every change. The file is then never written.
+    /// Why is [`Self::problem`], told by [`Self::notice`]. Fails only when not
+    /// even an empty store can be made.
+    pub fn open_or_degraded(path: &Path) -> AppResult<Self> {
+        Self::open_or_degraded_inner(path, None, data_folder::Waits::DEFAULT)
+    }
+
+    fn open_or_degraded_inner(
+        path: &Path,
+        max_pages: Option<i64>,
+        waits: data_folder::Waits,
+    ) -> AppResult<Self> {
+        let mut trace = data_folder::StartTrace::default();
+        let store = Self::open_or_degraded_traced(path, max_pages, waits, &mut trace)?;
+        if let Some(problem) = store.problem {
+            // Why the start was degraded, and how long each step took (no path, no data).
+            eprintln!("tablemax: app.db opened without writing ({problem:?}): {trace}");
+        }
+        Ok(store)
+    }
+
+    /// [`Self::open_or_degraded`] with the steps of the start recorded in `trace`.
+    fn open_or_degraded_traced(
+        path: &Path,
+        max_pages: Option<i64>,
+        waits: data_folder::Waits,
+        trace: &mut data_folder::StartTrace,
+    ) -> AppResult<Self> {
+        let failure = match Self::open_writable(path, max_pages, waits, trace) {
+            Ok(store) => return Ok(store),
+            Err(f) => f,
+        };
+        // A write that failed for no cause SQLite or the OS names is still a write TableMax
+        // cannot do: with the file read, that is a read-only store, which is true whatever
+        // the cause (the banner says the file or its folder is not writable, and the
+        // cause is logged). Never "unreadable": the file was not what failed.
+        if failure.problem.is_none() {
+            eprintln!("tablemax: app.db could not be written: {}", failure.error.message);
+        }
+        let cause = failure.problem.unwrap_or(StoreProblem::ReadOnly);
+        // One bounded wait: when the write already waited out a busy timeout, the read does
+        // not wait the same again.
+        let wait = if cause == StoreProblem::Locked {
+            waits.locked_read
+        } else {
+            waits.read
+        };
+        let (conn, problem) = if !path.exists() {
+            // Nothing to read: the folder or the file could not be created.
+            (data_folder::open_empty().map_err(io_err)?, cause)
+        } else {
+            match data_folder::open_read_only(path, wait, trace) {
+                Ok(conn) => (conn, cause),
+                // Busy or locked: in use by another program, not unreadable. Its rows are
+                // not shown (they could not be read), and a restart brings them back.
+                Err(e) => (data_folder::open_empty().map_err(io_err)?, data_folder::read_failure(&e)),
+            }
+        };
+        Ok(Self::from_conn(conn, Some(problem), path))
+    }
+
+    fn from_conn(conn: Connection, problem: Option<StoreProblem>, path: &Path) -> Self {
+        Self {
+            conn: Mutex::new(conn),
+            problem,
+            folder: path.parent().map(Path::to_path_buf).unwrap_or_default(),
+        }
+    }
+
+    /// The store opened for writing, migrated. `max_pages` (tests) caps the file's size in
+    /// pages: past it a write fails with `SQLITE_FULL`, as on a full disk.
+    fn open_writable(
+        path: &Path,
+        max_pages: Option<i64>,
+        waits: data_folder::Waits,
+        trace: &mut data_folder::StartTrace,
+    ) -> Result<Self, OpenFailure> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            create_private_dir_all(parent).map_err(io_err)?;
+            create_private_dir_all(parent)?;
         }
         if !path.exists() {
             // Created empty first so that it never exists with the default mode.
@@ -309,34 +427,64 @@ impl ConnectionStore {
                 use std::os::unix::fs::OpenOptionsExt;
                 o.mode(0o600);
             }
-            o.open(path).map_err(io_err)?;
+            o.open(path)?;
         }
-        make_file_private(path).map_err(io_err)?;
-        let conn = Connection::open(path).map_err(io_err)?;
-        conn.execute_batch("PRAGMA secure_delete = ON;")
-            .map_err(io_err)?;
-        Self::migrate(&conn)?;
+        make_file_private(path)?;
+        let mut conn = trace.step("open", None, || Connection::open(path))?;
+        // Wall-clock bound, for the start's write check and every later write alike.
+        let tries = data_folder::wait_for_locks(&mut conn, waits.write)?;
+        if let Some(pages) = max_pages {
+            conn.pragma_update(None, "max_page_count", pages)?;
+        }
+        trace.step("secure delete", Some(&tries), || conn.execute_batch("PRAGMA secure_delete = ON;"))?;
+        trace.step("write check", Some(&tries), || Self::migrate(&conn))?;
         Self::drop_orphans(&conn);
-        Ok(Self {
-            conn: Mutex::new(conn),
-        })
+        Ok(Self::from_conn(conn, None, path))
     }
 
-    /// Runs the migrations `app.db` has not seen yet, each in its own transaction. A
-    /// `user_version` higher than this build knows (a newer build's file) is left alone.
-    fn migrate(conn: &Connection) -> AppResult<()> {
-        let v: i64 = conn
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .map_err(io_err)?;
+    /// Runs the migrations `app.db` has not seen yet, all in one `BEGIN IMMEDIATE`
+    /// transaction: a store is migrated entirely or not at all (#593). A `user_version`
+    /// higher than this build knows (a newer build's file) is left alone.
+    ///
+    /// Also the start's write check: `user_version` is written even when nothing is pending
+    /// (to the value it has), which needs the rollback journal next to the file, then rolled
+    /// back. A folder or file that cannot be written, or a full disk, fails here, at start,
+    /// rather than at the user's first change.
+    fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let v: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         let done = usize::try_from(v).unwrap_or(0);
-        for (i, sql) in MIGRATIONS.iter().enumerate().skip(done) {
-            let tx = conn.unchecked_transaction().map_err(io_err)?;
-            tx.execute_batch(sql).map_err(io_err)?;
-            tx.pragma_update(None, "user_version", i as i64 + 1)
-                .map_err(io_err)?;
-            tx.commit().map_err(io_err)?;
+        let mut pending = false;
+        for sql in MIGRATIONS.iter().skip(done) {
+            tx.execute_batch(sql)?;
+            pending = true;
         }
-        Ok(())
+        tx.pragma_update(None, "user_version", v.max(SCHEMA_VERSION))?;
+        if pending { tx.commit() } else { tx.rollback() }
+    }
+
+    /// Why the store was opened without writing (#593); `None` when it is writable.
+    pub fn problem(&self) -> Option<StoreProblem> {
+        self.problem
+    }
+
+    /// Refuses a change up front when the store cannot be written: for the paths that touch
+    /// something else first (the keyring), which must not change for a row that cannot.
+    pub fn ensure_writable(&self) -> AppResult<()> {
+        match self.problem {
+            Some(_) => Err(data_folder::refusal()),
+            None => Ok(()),
+        }
+    }
+
+    /// The notice of a store that could not be written at start. A state, not an event: every
+    /// call (every window, a reload, a StrictMode double effect) gets the same answer.
+    pub fn notice(&self) -> Option<DataFolderNotice> {
+        let problem = self.problem?;
+        Some(DataFolderNotice {
+            problem,
+            folder: self.folder.display().to_string(),
+        })
     }
 
     /// Boards and document queries whose connection is gone (an older build deleted the
@@ -1114,6 +1262,11 @@ pub const REBUILT_CHECK: &str = "this connection was rebuilt from a connection U
 /// ([`ConnectionStore::take_repair_notice`]). Nothing is logged.
 pub fn repair_leaked_secrets(store: &ConnectionStore, secrets: &dyn SecretStore) -> AppResult<LeakRepair> {
     let mut out = LeakRepair::default();
+    // A store that cannot be written keeps its rows as they are: the repair runs at the next
+    // start that can write them, never half-done with the keyring (#593).
+    if store.problem().is_some() {
+        return Ok(out);
+    }
     for cfg in store.list()? {
         let (mut fixed, mut found) = scrub(&cfg);
         let mut rebuilt = None;
@@ -1314,6 +1467,9 @@ pub fn save_connection(
     password: Option<String>,
     ssh_secret: Option<String>,
 ) -> AppResult<ConnectionConfig> {
+    // Before the keyring: a store that cannot be written must not get its secrets changed
+    // for a row it will refuse (#593).
+    store.ensure_writable()?;
     // Every path that saves (the form, an import) goes through here: a host that is not one
     // would put a typed URL's password in `app.db` (#483).
     if let Some(message) = host_problem(&cfg) {
@@ -1560,6 +1716,8 @@ pub fn delete_connection(
     secrets: &dyn SecretStore,
     id: &str,
 ) -> AppResult<()> {
+    // Before the keyring: secrets deleted for a row the store then keeps would be lost (#593).
+    store.ensure_writable()?;
     // A row that stores no keyring secret (Ask / None, SQLite) is deleted without a working
     // keyring: the removals below are best effort (#849). A row that holds one, or one that
     // cannot be read, keeps the strict rule: no secret is orphaned silently.

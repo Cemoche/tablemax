@@ -1451,6 +1451,12 @@ impl SessionManager {
         self.after_leak_repair(|store| store.list()).await
     }
 
+    /// The notice of a data folder that could not be written at start (#593): the same
+    /// answer every time it is asked.
+    pub fn data_folder_notice(&self) -> Option<store::DataFolderNotice> {
+        self.store.notice()
+    }
+
     /// The notice of the start-up repair, due once (the first window that asks gets it).
     pub async fn repair_notice(&self) -> AppResult<store::RepairNotice> {
         self.after_leak_repair(|store| store.take_repair_notice()).await
@@ -1554,6 +1560,9 @@ impl SessionManager {
         let (st, sec, id) = (self.store.clone(), self.secrets.clone(), id.to_string());
         let (queries, identity) = (self.queries_dir.clone(), self.identity.clone());
         blocking(move || {
+            // A store that cannot be written refuses first: moving the queries aside before
+            // that refusal, on an empty stand-in that lists no connection, deleted them (#593).
+            st.ensure_writable()?;
             // Saved queries may hold sensitive values like the history: they go with
             // the connection. Their folder is moved aside first (a failure there keeps
             // everything, so the user can retry), then the connection is deleted. The
@@ -10708,7 +10717,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let queries = dir.path().join("queries");
         let mgr = manager(&dir, Arc::new(BrokenSecrets)).with_queries_dir(queries.clone());
-        let mut c = cfg(DriverKind::Postgres, PasswordMode::None);
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::Keyring);
         c.id = "c1".into();
         mgr.store.upsert(&c).unwrap();
         mgr.saved_query_write("c1", "q", "select 1").await.unwrap();
@@ -10731,6 +10740,48 @@ mod tests {
         assert_eq!(std::fs::read_dir(&queries).unwrap().count(), 0);
     }
 
+    /// A store that cannot be written (here: not even read, so it is an empty stand-in) refuses
+    /// the delete BEFORE the saved queries of the connection are moved aside: they were
+    /// deleted for a connection the stand-in did not list (#593).
+    #[tokio::test]
+    async fn a_refused_delete_leaves_the_saved_queries_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let queries = dir.path().join("queries");
+        std::fs::write(
+            dir.path().join("app.db"),
+            b"not a database at all, and long enough to be read as one",
+        )
+        .unwrap();
+        let store = ConnectionStore::open_or_degraded(&dir.path().join("app.db")).unwrap();
+        assert!(store.problem().is_some());
+        let known_hosts = KnownHosts { system: None, app: dir.path().join("known_hosts") };
+        let mgr = SessionManager::new(Arc::new(store), Arc::new(MemorySecretStore::new()), known_hosts)
+            .with_ssh_config(SshConfigFile::default())
+            .with_queries_dir(queries.clone());
+        saved_queries::write(&queries, "c1", "q", "select 1").unwrap();
+        saved_queries::write(&queries, "c1", "other", "select 2").unwrap();
+        let tree = |q: &Path| -> Vec<(String, Vec<u8>)> {
+            let mut v = Vec::new();
+            for d in std::fs::read_dir(q).unwrap() {
+                let d = d.unwrap();
+                for f in std::fs::read_dir(d.path()).unwrap() {
+                    let f = f.unwrap();
+                    v.push((
+                        format!("{}/{}", d.file_name().to_string_lossy(), f.file_name().to_string_lossy()),
+                        std::fs::read(f.path()).unwrap(),
+                    ));
+                }
+            }
+            v.sort();
+            v
+        };
+        let before = tree(&queries);
+        assert_eq!(before.len(), 2);
+        let err = mgr.delete_connection("c1").await.unwrap_err();
+        assert_eq!(err.message, store::data_folder::NOT_SAVED_READ_ONLY);
+        assert_eq!(tree(&queries), before, "the saved queries are as they were");
+    }
+
     /// The app died during a delete (folder moved aside, row kept), a query was saved
     /// since, then a new delete fails: the old and the new queries are both kept.
     #[tokio::test]
@@ -10738,7 +10789,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let queries = dir.path().join("queries");
         let mgr = manager(&dir, Arc::new(BrokenSecrets)).with_queries_dir(queries.clone());
-        let mut c = cfg(DriverKind::Postgres, PasswordMode::None);
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::Keyring);
         c.id = "c1".into();
         mgr.store.upsert(&c).unwrap();
         mgr.saved_query_write("c1", "old", "select 1")
