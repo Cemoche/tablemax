@@ -9,7 +9,9 @@
 #       `tauri signer sign --app-version <version>` for each file: writes <file>.sig (base64 of
 #       a minisign signature whose trusted comment carries `version:<version>`). Reads the key
 #       from TAURI_SIGNING_PRIVATE_KEY and its password from TAURI_SIGNING_PRIVATE_KEY_PASSWORD
-#       (which must be set, empty for a key without one); never prints either.
+#       (which must be set, empty for a key without one); never prints either, nor the
+#       signer's own output. The Tauri CLI is node_modules/.bin/tauri, run directly (no
+#       package script); RELEASE_UPDATER_TAURI replaces it in the tests.
 #   verify <public key> <version> <file>...
 #       the public key as in plugins.updater.pubkey of tauri.conf.json (base64 of a minisign
 #       public key file): `minisign -V` on each file with its <file>.sig, and the signed
@@ -75,7 +77,7 @@ cmd_app_tarball() {
 
 cmd_sign() {
   [[ $# -ge 2 ]] || usage
-  local version="$1" file abs log
+  local version="$1" file abs rc tauri="${RELEASE_UPDATER_TAURI:-$ROOT/node_modules/.bin/tauri}"
   shift
   check_version "$version"
   if [[ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
@@ -87,20 +89,21 @@ cmd_sign() {
   for file in "$@"; do
     [[ -f "$file" && ! -L "$file" ]] || die "no such file: $file"
   done
-  log="$(mktemp)"
+  [[ -x "$tauri" ]] || die "no Tauri CLI at $tauri (pnpm install --frozen-lockfile first)"
   for file in "$@"; do
-    abs="$(absolute "$file")" # pnpm runs the CLI from the repository root
+    abs="$(absolute "$file")"
     rm -f -- "$abs.sig"
-    # The key and its password reach the CLI through the environment only, never argv.
-    if ! pnpm --dir "$ROOT" --silent tauri signer sign --app-version "$version" "$abs" >"$log" 2>&1; then
-      cat "$log" >&2
-      rm -f "$log"
-      die "signing $file failed"
+    # The key and its password reach the CLI through the environment only, never argv. Its
+    # output is not shown, even on failure: a fixed message and the exit code only.
+    rc=0
+    (cd "$ROOT" && "$tauri" signer sign --app-version "$version" "$abs") >/dev/null 2>&1 || rc=$?
+    if [[ $rc -ne 0 ]]; then
+      rm -f -- "$abs.sig"
+      die "the Tauri signer failed on $file (exit $rc; its output is not shown: check that the key and its password match)"
     fi
-    [[ -s "$abs.sig" ]] || { rm -f "$log"; die "the Tauri signer wrote no $file.sig"; }
+    [[ -s "$abs.sig" ]] || die "the Tauri signer wrote no $file.sig"
     echo "signed $file"
   done
-  rm -f "$log"
 }
 
 # Decodes base64 $1 into file $2; fails on anything that is not one line of base64.

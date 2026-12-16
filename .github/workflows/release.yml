@@ -562,6 +562,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: tablemax-linux
@@ -585,14 +587,13 @@ jobs:
           printf 'stand-in app\n' >"$RUNNER_TEMP/stand-in/TableMax.app/Contents/Info.plist"
           bash scripts/release-updater.sh app-tarball "$RUNNER_TEMP/stand-in/TableMax.app" \
             "packages/TableMax_${version}_universal.app.tar.gz"
+      # Exact versions and no cache, as in publish (the job that gets the key).
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          version: 10
+          version: 10.34.10
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
-          check-latest: true
-          cache: pnpm
+          node-version: 22.24.0
       # The Tauri CLI only (it signs): no dependency script runs, as in publish.
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - name: System packages (minisign)
@@ -606,7 +607,7 @@ jobs:
           key="$RUNNER_TEMP/dry-run-updater.key"
           # A new pair without password, for this run only. The CLI prints the private key: not
           # shown (it would be harmless, but no log of this workflow shows one).
-          if ! pnpm tauri signer generate --ci -p "" -w "$key" >/dev/null 2>&1 || [[ ! -s "$key.pub" ]]; then
+          if ! node_modules/.bin/tauri signer generate --ci -p "" -w "$key" >/dev/null 2>&1 || [[ ! -s "$key.pub" ]]; then
             echo "::error::tauri signer generate failed"; exit 1
           fi
           TAURI_SIGNING_PRIVATE_KEY="$(cat "$key")" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" \
@@ -674,6 +675,13 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # First: a re-run after a failure part-way must not make a second release for the tag.
+      - name: No release or draft exists for this tag yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release-check-absent.sh "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
       # The packages the smoke tests ran on, by artifact name: download-artifact fails when
       # a download does not match the digest recorded at upload (digest-mismatch: error, its
       # default).
@@ -712,15 +720,16 @@ jobs:
             exit 1
           fi
           echo "ok   the updater signing key and its password are set (values not shown)"
+      # The job that gets the key runs as little as signing needs: pnpm and Node at exact
+      # versions (no "latest 10.x / 22.x"), no cache restored from another run.
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
-          version: 10
+          version: 10.34.10
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
-          check-latest: true
-          cache: pnpm
-      # For the Tauri CLI, which signs. --ignore-scripts: no dependency script runs in the job
+          node-version: 22.24.0
+      # For the Tauri CLI, which signs (release-updater.sh runs node_modules/.bin/tauri
+      # directly, no package script). --ignore-scripts: no dependency script runs in the job
       # that gets the key.
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - name: System packages (minisign)
@@ -787,7 +796,8 @@ jobs:
           mapfile -t files <<<"$list"
           # A draft first: the release, and the latest.json the installed apps read through
           # releases/latest/download/, become public only once every file is uploaded. A
-          # failure leaves a draft only (delete it before tagging again).
+          # failure leaves a draft only, which stops a re-run at its first step
+          # (release-check-absent.sh says what to do with it).
           gh release create "$GITHUB_REF_NAME" "${files[@]}" --draft \
             --verify-tag --title "TableMax $version" --notes-file "$notes" "${prerelease[@]}"
           gh release edit "$GITHUB_REF_NAME" --draft=false "${latest[@]}"

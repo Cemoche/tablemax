@@ -2,7 +2,7 @@
 # Tests for scripts/release-check-version.sh, the glibc check of scripts/release-smoke.sh,
 # scripts/release-files.sh, scripts/release-bump.sh, scripts/release-check-order.sh,
 # scripts/release-notes.sh, scripts/release-tools.sh, scripts/release-updater.sh (keys made
-# at run time) and the logic of scripts/release-smoke-macos.sh (against stubs of the macOS
+# at run time), scripts/release-check-absent.sh (fake gh) and the logic of scripts/release-smoke-macos.sh (against stubs of the macOS
 # tools).
 # Usage: bash scripts/test-release-scripts.sh
 #   (needs jq, dpkg-deb, objdump, objcopy, readelf, curl, minisign; no network: file:// URLs
@@ -1322,7 +1322,7 @@ expect "app-tarball refuses a missing app" 1 "no such app bundle" \
   bash "$UPD" app-tarball "$F/app/Missing.app" "$F/x.tar.gz"
 
 # sign: the key comes from the environment only, and its absence is explained.
-cat >"$F/bin/pnpm" <<'EOF'
+cat >"$F/bin/tauri" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$@" >>"$PNPM_ARGS_LOG"
 if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then echo "(key in the environment)" >>"$PNPM_ARGS_LOG"; fi
@@ -1330,7 +1330,8 @@ if [[ "${STUB_SIGNER_FAILS:-}" == 1 ]]; then echo "stub signer: failed to decode
 last="${*: -1}"
 printf 'c2lnbmF0dXJl' >"$last.sig"
 EOF
-chmod +x "$F/bin/pnpm"
+chmod +x "$F/bin/tauri"
+export RELEASE_UPDATER_TAURI="$F/bin/tauri"
 printf 'appimage\n' >"$F/rel/TableMax_1.2.3_amd64.AppImage"
 printf 'deb\n' >"$F/rel/TableMax_1.2.3_amd64.deb"
 printf 'installer\n' >"$F/rel/TableMax_1.2.3_x64-setup.exe"
@@ -1353,7 +1354,7 @@ fi
 out="$(cd "$F" && TAURI_SIGNING_PRIVATE_KEY="$fake_key" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" PATH="$F/bin:$PATH" \
   bash "$UPD" sign 1.2.3 sign/TableMax_1.2.3_amd64.deb 2>&1)"; rc=$?
 args="$(cat "$PNPM_ARGS_LOG")"
-want="--dir"$'\n'"$ROOT"$'\n'"--silent"$'\n'"tauri"$'\n'"signer"$'\n'"sign"$'\n'"--app-version"$'\n'"1.2.3"$'\n'"$F/sign/TableMax_1.2.3_amd64.deb"$'\n'"(key in the environment)"
+want="signer"$'\n'"sign"$'\n'"--app-version"$'\n'"1.2.3"$'\n'"$F/sign/TableMax_1.2.3_amd64.deb"$'\n'"(key in the environment)"
 if [[ $rc -eq 0 && "$out" == "signed sign/TableMax_1.2.3_amd64.deb" && "$args" == "$want" \
    && -s "$F/sign/TableMax_1.2.3_amd64.deb.sig" ]]; then
   ok "sign runs the Tauri signer bound to the version, on the absolute path, the key in the environment only"
@@ -1362,15 +1363,17 @@ else
 fi
 out="$(STUB_SIGNER_FAILS=1 TAURI_SIGNING_PRIVATE_KEY="$fake_key" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" PATH="$F/bin:$PATH" \
   bash "$UPD" sign 1.2.3 "$F/sign/TableMax_1.2.3_amd64.deb" 2>&1)"; rc=$?
-if [[ $rc -eq 1 && "$out" == *"signing $F/sign/TableMax_1.2.3_amd64.deb failed"* && "$out" == *"stub signer: failed"* \
-   && "$out" != *"$fake_key"* && ! -e "$F/sign/TableMax_1.2.3_amd64.deb.sig" ]]; then
-  ok "sign fails with the signer's error, without a stale signature"
+if [[ $rc -eq 1 && "$out" == *"the Tauri signer failed on $F/sign/TableMax_1.2.3_amd64.deb (exit 1;"* \
+   && "$out" != *"stub signer"* && "$out" != *"$fake_key"* && ! -e "$F/sign/TableMax_1.2.3_amd64.deb.sig" ]]; then
+  ok "sign fails with a fixed message and the exit code, not the signer's output, without a stale signature"
 else
-  fail "sign fails with the signer's error, without a stale signature (exit $rc, output: $out)"
+  fail "sign fails with a fixed message and the exit code, not the signer's output, without a stale signature (exit $rc, output: $out)"
 fi
+expect "sign refuses a missing Tauri CLI" 1 "no Tauri CLI at $F/bin/none" env RELEASE_UPDATER_TAURI="$F/bin/none" \
+  TAURI_SIGNING_PRIVATE_KEY="$fake_key" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" bash "$UPD" sign 1.2.3 "$F/sign/TableMax_1.2.3_amd64.deb"
 expect "sign refuses a missing file" 1 "no such file" env TAURI_SIGNING_PRIVATE_KEY="$fake_key" \
   TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" PATH="$F/bin:$PATH" bash "$UPD" sign 1.2.3 "$F/sign/nope.deb"
-unset PNPM_ARGS_LOG
+unset PNPM_ARGS_LOG RELEASE_UPDATER_TAURI
 
 if ! command -v minisign >/dev/null; then
   fail "minisign is needed by the update feed tests (apt-get install minisign)"
@@ -1482,10 +1485,11 @@ else
 fi
 if jq -e '.plugins.updater.endpoints == ["https://github.com/Cemoche/tablemax/releases/latest/download/latest.json"]
           and .plugins.updater.windows == {installMode: "passive"}
-          and ((.plugins.updater | keys) == ["endpoints", "pubkey", "windows"])' "$conf" >/dev/null; then
-  ok "plugins.updater has one HTTPS endpoint (latest.json of the latest release) and no other option"
+          and .plugins.updater.requireSignedVersion == true
+          and ((.plugins.updater | keys) == ["endpoints", "pubkey", "requireSignedVersion", "windows"])' "$conf" >/dev/null; then
+  ok "plugins.updater: one HTTPS endpoint (latest.json of the latest release), signed version required (sign --app-version), no other option"
 else
-  fail "plugins.updater has one HTTPS endpoint (latest.json of the latest release) and no other option"
+  fail "plugins.updater: one HTTPS endpoint (latest.json of the latest release), signed version required (sign --app-version), no other option"
 fi
 if ! grep -l 'createUpdaterArtifacts\|dangerous' "$ROOT"/src-tauri/tauri*.conf.json >/dev/null 2>&1; then
   ok "no committed Tauri configuration sets createUpdaterArtifacts or a dangerous* option"
@@ -1531,6 +1535,46 @@ if [[ $order_ok -eq 1 && "$publish_only" == *'jq -r .plugins.updater.pubkey src-
 else
   fail "release.yml: publish signs, verifies against the committed key, writes latest.json, then publishes a draft"
 fi
+# release-check-absent.sh: publish starts only when no release nor draft exists for the tag.
+# A fake gh runs the script's own jq filter on a fixture list of releases.
+ABSENT="$ROOT/scripts/release-check-absent.sh"
+mkdir -p "$F/gh"
+cat >"$F/gh/gh" <<'EOF'
+#!/usr/bin/env bash
+[[ "${FAKE_GH_FAILS:-}" == 1 ]] && { echo "HTTP 502" >&2; exit 1; }
+[[ "$1 $2" == "api repos/o/r/releases?per_page=100" ]] || { echo "unexpected gh call: $*" >&2; exit 3; }
+while [[ $# -gt 0 && "$1" != --jq ]]; do shift; done
+jq -r "$2" "$FAKE_GH_RELEASES"
+EOF
+chmod +x "$F/gh/gh"
+printf '[{"tag_name":"v1.2.2","draft":false,"html_url":"https://example.com/r/1"}]\n' >"$F/releases-other.json"
+printf '[{"tag_name":"v1.2.2","draft":false,"html_url":"https://example.com/r/1"},{"tag_name":"v1.2.3","draft":true,"html_url":"https://example.com/r/2"}]\n' >"$F/releases-draft.json"
+printf '[{"tag_name":"v1.2.3","draft":false,"html_url":"https://example.com/r/3"}]\n' >"$F/releases-pub.json"
+expect "release-check-absent: no release for the tag passes" 0 "ok   no release or draft for v1.2.3 yet" \
+  env PATH="$F/gh:$PATH" FAKE_GH_RELEASES="$F/releases-other.json" bash "$ABSENT" o/r v1.2.3
+expect "release-check-absent: a draft left by a failed publish stops a re-run" 1 "draft https://example.com/r/2" \
+  env PATH="$F/gh:$PATH" FAKE_GH_RELEASES="$F/releases-draft.json" bash "$ABSENT" o/r v1.2.3
+expect "release-check-absent: a published release for the tag stops it" 1 "release https://example.com/r/3" \
+  env PATH="$F/gh:$PATH" FAKE_GH_RELEASES="$F/releases-pub.json" bash "$ABSENT" o/r v1.2.3
+expect "release-check-absent: a list that cannot be read stops it" 2 "could not list the releases" \
+  env PATH="$F/gh:$PATH" FAKE_GH_FAILS=1 bash "$ABSENT" o/r v1.2.3
+expect "release-check-absent: a tag with a quote is refused" 2 "Usage:" \
+  env PATH="$F/gh:$PATH" FAKE_GH_RELEASES="$F/releases-other.json" bash "$ABSENT" o/r 'v1" or true'
+if [[ "$(job_text publish | grep -nF 'release-check-absent.sh' | head -1 | cut -d: -f1)" -lt \
+      "$(job_text publish | grep -nF 'release-updater.sh sign' | head -1 | cut -d: -f1)" ]]; then
+  ok "release.yml: publish checks that no release or draft exists before it signs"
+else
+  fail "release.yml: publish checks that no release or draft exists before it signs"
+fi
+# The job that gets the key: pinned tools, no cache, no persisted token, the CLI run directly.
+if [[ "$(job_text publish)" == *"persist-credentials: false"* && "$(job_text publish)" != *"cache: pnpm"* \
+   && "$(job_text publish)" != *"check-latest"* && "$(job_text publish)" =~ version:\ 10\.[0-9]+\.[0-9]+ \
+   && "$(job_text publish)" =~ node-version:\ 22\.[0-9]+\.[0-9]+ ]]; then
+  ok "release.yml: publish pins pnpm and Node, restores no cache, keeps no token in .git/config"
+else
+  fail "release.yml: publish pins pnpm and Node, restores no cache, keeps no token in .git/config"
+fi
+
 build_macos_only="$(job_text build-macos)"
 if [[ "$build_macos_only" == *'release-updater.sh app-tarball'* ]]; then
   ok "release.yml: build-macos makes the update archive"
