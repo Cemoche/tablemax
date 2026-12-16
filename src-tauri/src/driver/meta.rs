@@ -60,6 +60,59 @@ pub struct IndexInfo {
     /// `IGNORED`, without the index COMMENT or a FULLTEXT `WITH PARSER`, which the catalog
     /// does not give: the server's own DDL shows them).
     pub definition: Option<String>,
+    /// What needs the index, so that `DROP INDEX` alone refuses it (the Index view and
+    /// `ddl::validate` refuse to drop it); `None`: nothing does, or the engine does not say.
+    /// PostgreSQL (issue #639): what the catalog says. MySQL / MariaDB and SQLite (issue
+    /// #668): only `ForeignKey`, for the one index of the table that can serve a foreign key
+    /// ([`mark_fk_owners`]); their primary key is `primary`, SQLite's
+    /// `sqlite_autoindex_…` is known by its name.
+    #[serde(default)]
+    pub owner: Option<IndexOwner>,
+}
+
+/// What needs an index (PostgreSQL), as the server says when `DROP INDEX` refuses it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexOwner {
+    pub kind: IndexOwnerKind,
+    /// The constraint's name, or the parent index's (`ParentIndex`).
+    pub name: String,
+    /// The table of the foreign key (`ForeignKey`) or of the parent index (`ParentIndex`);
+    /// `None` for a constraint of the index's own table.
+    pub table: Option<ObjectRef>,
+}
+
+impl IndexOwner {
+    /// The index is dropped with its constraint (`ALTER TABLE … DROP CONSTRAINT`, never
+    /// `CASCADE`): a `UNIQUE` or `EXCLUDE` constraint of the index's own table, which
+    /// nothing else needs (a foreign key or a parent index would be the owner instead).
+    pub fn drops_with_constraint(&self) -> bool {
+        matches!(self.kind, IndexOwnerKind::Unique | IndexOwnerKind::Exclusion)
+            && self.table.is_none()
+    }
+}
+
+/// Why `DROP INDEX` refuses an index. One per index: a parent index first, then a foreign
+/// key that references it (first by name, as declared), then the index's own constraint.
+/// The structure editor drops the index of a `Unique` or `Exclusion` constraint as
+/// `ALTER TABLE … DROP CONSTRAINT`; it refuses the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum IndexOwnerKind {
+    /// The index of the table's primary key constraint (`pg_constraint.contype = 'p'`).
+    PrimaryKey,
+    /// The index of a `UNIQUE` constraint of the table (`'u'`).
+    Unique,
+    /// The index of an `EXCLUDE` constraint of the table (`'x'`).
+    Exclusion,
+    /// A unique index a foreign key references (`'f'`, `conindid`), on any table: the
+    /// server refuses because the constraint depends on it. MySQL / MariaDB and SQLite
+    /// (issue #668): the only index of the table that can serve a foreign key, on its
+    /// referencing or its referenced side ([`mark_fk_owners`]).
+    ForeignKey,
+    /// A partition's index attached to an index of the partitioned table (`pg_inherits`),
+    /// its primary key's or unique constraint's included: only the parent can be dropped.
+    ParentIndex,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -156,6 +209,68 @@ pub fn sort_indexes(indexes: &mut [IndexInfo]) {
     indexes.sort_by(index_order);
 }
 
+/// A foreign key that needs an index on the table being read (issue #668): the table's own
+/// key (its referencing columns) or a key of any table, this one included, that references
+/// it (the referenced columns).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FkNeed {
+    /// The constraint's name.
+    pub constraint: String,
+    /// The table of the foreign key; `None` for a key of the table being read.
+    pub table: Option<ObjectRef>,
+    /// The columns of the table being read that the key needs an index on, in key order.
+    pub columns: Vec<String>,
+    /// The key references the table being read (`columns` are its referenced columns);
+    /// false: the table's own key, on its referencing columns. A self-reference is both.
+    pub referenced: bool,
+}
+
+/// Fills [`IndexInfo::owner`] (`ForeignKey`) of the index a foreign key needs when it is the
+/// only index of the table that can serve that key (`serves(index, need)`, the engine's
+/// rule): the server then refuses to drop it (MySQL / MariaDB) or the key stops working
+/// (SQLite). When two indexes can serve a key, dropping either leaves the other: neither is
+/// marked, the server decides (and a drop of both is refused by the server, reported as it
+/// says). Keys are taken by name, then table, then side, so that two reads give the same owner; the
+/// primary index (refused as such) and an index already owned are left as they are.
+/// `serves` must err on the side of "can serve": a false "can" only lets the server refuse,
+/// a false "cannot" refuses a drop the server would take.
+pub fn mark_fk_owners(
+    indexes: &mut [IndexInfo],
+    mut needs: Vec<FkNeed>,
+    serves: impl Fn(&IndexInfo, &FkNeed) -> bool,
+) {
+    let key = |n: &FkNeed| {
+        (
+            n.constraint.clone(),
+            n.table.as_ref().map(|t| (t.schema.clone(), t.name.clone())),
+            n.referenced,
+        )
+    };
+    needs.sort_by_key(key);
+    for need in needs {
+        if need.columns.is_empty() {
+            continue;
+        }
+        let mut able = indexes
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| serves(i, &need))
+            .map(|(n, _)| n);
+        let (Some(only), None) = (able.next(), able.next()) else {
+            continue;
+        };
+        let index = &mut indexes[only];
+        if index.primary || index.owner.is_some() {
+            continue;
+        }
+        index.owner = Some(IndexOwner {
+            kind: IndexOwnerKind::ForeignKey,
+            name: need.constraint,
+            table: need.table,
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,11 +296,87 @@ mod tests {
             unique,
             primary: false,
             definition: None,
+            owner: None,
         }
     }
 
     fn strings(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Issue #668: the only index that can serve a key is marked; two that can, neither;
+    /// keys taken by name whatever their order; primary and owned indexes kept as they are.
+    #[test]
+    fn fk_owner_is_the_only_index_that_can_serve() {
+        let need = |c: &str, table: Option<&str>, cols: &[&str]| FkNeed {
+            constraint: c.into(),
+            table: table.map(|t| ObjectRef {
+                schema: Some("s".into()),
+                name: t.into(),
+            }),
+            columns: strings(cols),
+            referenced: table.is_some(),
+        };
+        let pk = IndexInfo {
+            primary: true,
+            ..index("PRIMARY", &["id"], true)
+        };
+        let owned = IndexInfo {
+            owner: Some(IndexOwner {
+                kind: IndexOwnerKind::Unique,
+                name: "u".into(),
+                table: None,
+            }),
+            ..index("owned", &["o"], true)
+        };
+        let mut indexes = vec![
+            pk,
+            index("ia", &["a"], false),
+            index("ib1", &["b"], false),
+            index("ib2", &["b", "c"], false),
+            index("ic", &["c"], false),
+            owned.clone(),
+            index("plain", &["p"], false),
+        ];
+        // Leading columns, in order (a MySQL-like rule).
+        let serves = |i: &IndexInfo, n: &FkNeed| i.columns.starts_with(&n.columns);
+        mark_fk_owners(
+            &mut indexes,
+            vec![
+                need("z_fk", Some("child"), &["c"]),
+                need("a_fk", Some("child"), &["c"]),
+                need("self_fk", None, &["a"]),
+                need("b_fk", None, &["b"]),
+                need("id_fk", Some("child"), &["id"]),
+                need("o_fk", Some("child"), &["o"]),
+                need("none_fk", None, &["x"]),
+                need("empty_fk", None, &[]),
+            ],
+            serves,
+        );
+        let owner = |n: &str| indexes.iter().find(|i| i.name == n).unwrap().owner.clone();
+        assert_eq!(
+            owner("ia"),
+            Some(IndexOwner {
+                kind: IndexOwnerKind::ForeignKey,
+                name: "self_fk".into(),
+                table: None
+            })
+        );
+        assert_eq!(
+            owner("ic").map(|o| (o.name, o.table)),
+            Some((
+                "a_fk".into(),
+                Some(ObjectRef {
+                    schema: Some("s".into()),
+                    name: "child".into()
+                })
+            ))
+        );
+        for n in ["PRIMARY", "ib1", "ib2", "plain"] {
+            assert_eq!(owner(n), None, "{n}");
+        }
+        assert_eq!(owner("owned"), owned.owner);
     }
 
     #[test]
@@ -255,6 +446,42 @@ mod tests {
         let v = serde_json::to_value(&fk).unwrap();
         assert_eq!(v["refTable"], "p");
         assert_eq!(v["onDelete"], "CASCADE");
+    }
+
+    /// The shape `src/lib/types.shape.test.ts` reads (issue #639).
+    #[test]
+    fn index_owner_serializes_camel_case() {
+        let mut i = index("order_no_uidx", &["no"], true);
+        assert_eq!(serde_json::to_value(&i).unwrap()["owner"], serde_json::Value::Null);
+        i.owner = Some(IndexOwner {
+            kind: IndexOwnerKind::ForeignKey,
+            name: "line_no_fkey".into(),
+            table: Some(ObjectRef {
+                schema: Some("sales".into()),
+                name: "line".into(),
+            }),
+        });
+        assert_eq!(
+            serde_json::to_value(&i).unwrap()["owner"],
+            serde_json::json!({"kind": "foreignKey", "name": "line_no_fkey",
+                "table": {"schema": "sales", "name": "line"}})
+        );
+        let kinds = [
+            IndexOwnerKind::PrimaryKey,
+            IndexOwnerKind::Unique,
+            IndexOwnerKind::Exclusion,
+            IndexOwnerKind::ParentIndex,
+        ]
+        .map(|k| serde_json::to_value(k).unwrap());
+        assert_eq!(
+            kinds,
+            ["primaryKey", "unique", "exclusion", "parentIndex"].map(serde_json::Value::from)
+        );
+        // An info without the field (older cache, other engine) reads as no owner.
+        let back: IndexInfo = serde_json::from_value(serde_json::json!({"name": "i",
+            "columns": [], "unique": false, "primary": false, "definition": null}))
+        .unwrap();
+        assert_eq!(back.owner, None);
     }
 
     #[test]

@@ -1,7 +1,8 @@
 # TableMax — rules for Claude agents
 
-TableMax is a free, fast desktop database client (PostgreSQL, MySQL, MariaDB, SQLite) built
-with Tauri 2, React 19 + TypeScript and Rust. Linux first (Ubuntu, Wayland), code kept
+TableMax is a free, fast desktop database client (PostgreSQL, MySQL, MariaDB, SQLite; MongoDB
+read only) built with Tauri 2, React 19 + TypeScript and Rust. Redis, SQL Server and
+ClickHouse are experimental (`src-tauri/src/flags.rs`, `TABLEMAX_EXPERIMENTAL`). Linux first (Ubuntu, Wayland), code kept
 portable to macOS and Windows. Three developers work on it, each with Claude Code agents:
 the work lives in GitHub issues, one issue per branch, worktree and pull request.
 
@@ -21,7 +22,8 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
 - `docs/research/` — background research (TablePlus behaviour, `.tableplusconnection` format).
 - `docs/notes/` — plan follow-ups (`plan-NN-followups.md`), manual checks (`plan-NN-manual-check.md`),
   the UI redesign's (`ui-redesign-followups.md`, `ui-redesign-manual-check.md`), `team-setup.md`.
-- `scripts/` — test stack (`test-dbs.sh`, `test-secrets.sh`), `demo-db.sh`, team tooling
+- `scripts/` — test stack (`test-dbs.sh`, `test-secrets.sh`), `demo-db.sh` (seeds from
+  `scripts/demo/`, MongoDB's `shop` from `mongo.js`), team tooling
   (`plan-to-issues.mjs`, `github-bootstrap.sh`, `check-no-secrets.sh`), release checks
   (`release-bump.sh`, `release-check-version.sh`, `release-check-order.sh`: no stable after its
   own pre-release, `release-notes.sh`: curated notes of a version,
@@ -33,6 +35,8 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
 - `tests/layout/` — layout suite (#590): Playwright, the built frontend in Chromium with a fake
   backend (`fakeBackend.ts`), one geometry check (`geometry.ts`) on every screen of `screens.spec.ts`.
   Browser once: `pnpm exec playwright install --with-deps --only-shell chromium`.
+- `tests/fixtures/` — cases shared by the Rust and the frontend tests
+  (`clickhouse-lexer-cases.json`: how ClickHouse's own lexer reads tricky texts).
 - `docker-compose.test.yml` — test databases and sshd.
 - `.claude/` — shared Claude Code config: `settings.json`, `hooks/`, `skills/` (the workflow below).
   Nothing else in `.claude/` is tracked: `.gitignore` names the shared files one by one.

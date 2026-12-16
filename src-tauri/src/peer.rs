@@ -224,7 +224,9 @@ fn owner_in_table(table: &[u32], ends: Ends) -> Option<u32> {
 /// listeners that use it: the test binary is started again on [`tests::foreign_child`].
 #[cfg(test)]
 pub(crate) mod foreign {
-    use std::net::SocketAddr;
+    use std::io::{self, Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
 
     /// Where the child connects (`ip:port`), and what it sends first (may be empty).
     pub const ADDR: &str = "TABLEMAX_TEST_FOREIGN_ADDR";
@@ -253,13 +255,74 @@ pub(crate) mod foreign {
         reset(stream);
     }
 
-    /// Closes `stream` with a reset instead of an orderly end.
-    pub fn reset(stream: std::net::TcpStream) {
-        socket2::SockRef::from(&stream)
-            .set_linger(Some(std::time::Duration::ZERO))
-            .unwrap();
+    /// Closes `stream` with a reset instead of an orderly end. A connection the other side
+    /// already reset has nothing left to reset (macOS then refuses the option, see
+    /// [`exchange`]); a live one that refuses it is a failure.
+    pub fn reset(mut stream: TcpStream) {
+        if let Err(e) = socket2::SockRef::from(&stream).set_linger(Some(Duration::ZERO)) {
+            assert!(
+                left_if_gone(&mut stream).is_ok(),
+                "cannot reset a live connection: {e}"
+            );
+        }
         drop(stream);
     }
+
+    /// The foreign process's side of a connection it made: sends `send`, then reads until
+    /// the connection ends (or 10 s). What it received.
+    ///
+    /// The other side may have closed the connection already: a relay drops what is not
+    /// this process's, and its listener, once closed, resets what still waited in its
+    /// queue. macOS (XNU `sosetoptlock`) then refuses every socket option with `EINVAL`
+    /// ("the socket has been shut down", setsockopt(2)) once the connection is gone both
+    /// ways, where Linux sets it and lets the read find the end. That is an outcome to
+    /// report, the same as Linux's: what was left to read. A live connection that refuses
+    /// the timeout is a failure.
+    pub fn exchange(mut stream: TcpStream, send: &[u8]) -> Vec<u8> {
+        if let Err(e) = stream.set_read_timeout(Some(Duration::from_secs(10))) {
+            return left_if_gone(&mut stream)
+                .unwrap_or_else(|_| panic!("cannot set a read timeout on a live connection: {e}"));
+        }
+        let _ = stream.write_all(send);
+        let mut received = Vec::new();
+        let _ = stream.read_to_end(&mut received);
+        received
+    }
+
+    /// Reads what `stream` has, without waiting: `Ok` with it when the connection has
+    /// ended (end of stream, or an error such as a reset), `Err` with it when it is still
+    /// open (a read would wait). The stream is blocking again afterwards.
+    pub fn left_if_gone(stream: &mut TcpStream) -> Result<Vec<u8>, Vec<u8>> {
+        // Not a socket option: macOS accepts it on a connection that is gone.
+        stream.set_nonblocking(true).expect("set_nonblocking");
+        let mut left = Vec::new();
+        let mut buf = [0u8; 4096];
+        let gone = loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break true,
+                Ok(n) => left.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break false,
+                Err(_) => break true,
+            }
+        };
+        stream.set_nonblocking(false).expect("set_nonblocking");
+        if gone { Ok(left) } else { Err(left) }
+    }
+
+    /// The end of `bytes`, at most `max` of them, as text: a panic message is at the end.
+    pub fn tail(bytes: &[u8], max: usize) -> String {
+        let cut = bytes.len().saturating_sub(max);
+        let text = String::from_utf8_lossy(&bytes[cut..]);
+        if cut == 0 {
+            text.into_owned()
+        } else {
+            format!("[{cut} bytes cut]…{text}")
+        }
+    }
+
+    /// How much of each of the child's outputs a failure shows.
+    const SHOWN: usize = 4096;
 
     fn run(addr: SocketAddr, send: &[u8], reset: bool) -> Option<Vec<u8>> {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
@@ -277,7 +340,14 @@ pub(crate) mod foreign {
         }
         let out = child.output().unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(out.status.success(), "foreign child failed:\n{stdout}");
+        // The child runs with `--nocapture`: its panic message is on its stderr.
+        assert!(
+            out.status.success(),
+            "foreign child failed ({}):\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            out.status,
+            tail(&out.stdout, SHOWN),
+            tail(&out.stderr, SHOWN),
+        );
         // The test harness may print on the same line, before the report.
         let at = stdout
             .find(REPORT)
@@ -320,7 +390,7 @@ pub(crate) mod tests {
     fn foreign_child() {
         let addr = std::env::var(foreign::ADDR).expect("run by peer::foreign::connect");
         let send = std::env::var(foreign::SEND).unwrap_or_default();
-        let Ok(mut stream) = std::net::TcpStream::connect(addr) else {
+        let Ok(stream) = std::net::TcpStream::connect(addr) else {
             println!("{}refused", foreign::REPORT);
             return;
         };
@@ -329,14 +399,102 @@ pub(crate) mod tests {
             println!("{}", foreign::REPORT);
             return;
         }
-        stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let _ = stream.write_all(send.as_bytes());
-        let mut received = Vec::new();
-        let _ = stream.read_to_end(&mut received);
+        let received = foreign::exchange(stream, send.as_bytes());
         let hex: String = received.iter().map(|b| format!("{b:02x}")).collect();
         println!("{}{hex}", foreign::REPORT);
+    }
+
+    /// A loopback connection: (this end, the other end accepted).
+    fn pair() -> (std::net::TcpStream, std::net::TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ours = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (ours, listener.accept().unwrap().0)
+    }
+
+    /// Waits (at most 5 s) until `stream` sees its connection gone; what it read meanwhile.
+    fn once_gone(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        let mut read = Vec::new();
+        for _ in 0..500 {
+            match foreign::left_if_gone(stream) {
+                Ok(left) => return [read, left].concat(),
+                Err(some) => read.extend(some),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the connection never ended");
+    }
+
+    /// #705: the relay closed the foreign process's connection before that process set
+    /// it up (macOS then refuses socket options). It reports "nothing received", as on
+    /// Linux, instead of crashing. Both ways the relay closes one: a reset after accept,
+    /// and its listener closed with the connection still queued.
+    #[test]
+    fn a_connection_closed_before_the_child_looks_is_reported_as_received_nothing() {
+        let (mut ours, theirs) = pair();
+        foreign::reset(theirs);
+        assert_eq!(once_gone(&mut ours), b"");
+        assert_eq!(foreign::exchange(ours, b"hello"), b"");
+
+        // Linux and macOS reset a connection still queued when the listener closes (what
+        // Windows does there is not relied on).
+        #[cfg(unix)]
+        {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut queued =
+                std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            drop(listener);
+            assert_eq!(once_gone(&mut queued), b"");
+            assert_eq!(foreign::exchange(queued, b"hello"), b"");
+        }
+        // Resetting a connection that is already gone is not a failure either.
+        let (mut ours, theirs) = pair();
+        foreign::reset(theirs);
+        once_gone(&mut ours);
+        foreign::reset(ours);
+    }
+
+    /// The "gone" test that excuses a refused option tells a live connection apart: it
+    /// is never taken for gone, so a real failure still fails.
+    #[test]
+    fn only_a_connection_that_ended_counts_as_gone() {
+        let (mut ours, mut theirs) = pair();
+        assert_eq!(
+            foreign::left_if_gone(&mut ours),
+            Err(Vec::new()),
+            "open, nothing sent"
+        );
+        theirs.write_all(b"abc").unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            foreign::left_if_gone(&mut ours),
+            Err(b"abc".to_vec()),
+            "open, bytes sent"
+        );
+        // Bytes sent before an orderly end are what was left to read.
+        theirs.write_all(b"def").unwrap();
+        drop(theirs);
+        assert_eq!(once_gone(&mut ours), b"def");
+        // Blocking again: a read waits for the end instead of failing at once.
+        let (mut ours, theirs) = pair();
+        assert!(foreign::left_if_gone(&mut ours).is_err());
+        ours.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let e = ours.read(&mut [0u8; 1]).unwrap_err();
+        assert!(
+            matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut),
+            "{e}"
+        );
+        drop(theirs);
+    }
+
+    /// A failed child shows the end of its outputs (where a panic message is), bounded.
+    #[test]
+    fn a_child_s_output_is_shown_bounded_from_its_end() {
+        assert_eq!(foreign::tail(b"short", 10), "short");
+        let long = [b"x".repeat(10_000), b"panicked at here".to_vec()].concat();
+        let shown = foreign::tail(&long, 100);
+        assert!(shown.ends_with("panicked at here"), "{shown}");
+        assert!(shown.starts_with("[9916 bytes cut]"), "{shown}");
+        assert!(shown.len() < 140);
     }
 
     #[tokio::test]

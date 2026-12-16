@@ -166,6 +166,15 @@ export interface TabPlace {
   title: string;
   /** Its pane in a split workspace (0 without a split). */
   pane: number;
+  /** The database a table tab was opened on (null: none known), sent with its commits (#725). */
+  database: string | null;
+  /** The target (`WorkspaceInfo.target`) a table tab was opened on (null: none known), sent with its commits (#768). */
+  target: string | null;
+  /**
+   * Why the tab takes no edit and no commit now (its workspace switches database, or it shows
+   * another database or server than the workspace: `tabDatabaseLock`), else null.
+   */
+  lock: string | null;
 }
 
 /**
@@ -177,6 +186,16 @@ let placeOfTab: (tabId: string) => TabPlace | null | undefined = () => undefined
 export function setTabLookup(lookup: (tabId: string) => TabPlace | null | undefined): void {
   placeOfTab = lookup;
 }
+/**
+ * The database a table tab's commits and previews name (#725): the one it was opened on; null
+ * for a tab the workspaces store does not know (the backend then refuses it on a connection
+ * that switches database).
+ */
+export const tabDatabase = (tabId: string): string | null => placeOfTab(tabId)?.database ?? null;
+/** The target a table tab's commits and previews name (#768): the one it was opened on. */
+export const tabTarget = (tabId: string): string | null => placeOfTab(tabId)?.target ?? null;
+/** Why the tab takes no edit and no commit now (see `TabPlace.lock`), else null. */
+const tabLock = (tabId: string): string | null => placeOfTab(tabId)?.lock ?? null;
 const inWorkspace = (tabId: string, workspaceId: string) => {
   const place = placeOfTab(tabId);
   return place === undefined || (place !== null && place.workspaceId === workspaceId);
@@ -249,6 +268,11 @@ interface PendingState {
   applied: Record<string, number>;
   /** The grid's cell editor is open (Mod+S waits until it is closed). */
   editorOpen: Record<string, boolean>;
+  /**
+   * A cancel of the tab's running commit that did not stop it (refused, or the commit still
+   * ran at the backend's cancel deadline): what to tell the user, until that commit ends (#437).
+   */
+  cancelFailures: Record<string, string>;
   setEditorOpen: (tabId: string, open: boolean) => void;
   // The mutations return false (addInsert: null) while a commit runs, and those taking an
   // `object` also when the tab's changes belong to another table: nothing changes then.
@@ -297,7 +321,10 @@ interface PendingState {
    * commit ended it unlocks the tab, and a loaded page clears `outcomeUnknown`.
    */
   pageSettled: (tabId: string, epoch: number, ok: boolean) => void;
-  /** Asks the backend to cancel the tab's running commit (no-op when none runs). */
+  /**
+   * Asks the backend to cancel the tab's running commit (no-op when none runs). Never
+   * rejects: a cancel that did not stop that commit goes to `cancelFailures`.
+   */
   cancelCommit: (tabId: string, workspaceId: string) => Promise<void>;
   /**
    * Applies every change in one transaction (never two at once for a tab); refused (false,
@@ -418,6 +445,8 @@ export function refusedEntry<T>(list: readonly T[], err: AppError): { entry: T; 
 }
 
 export const usePendingChanges = create<PendingState>((set, get) => {
+  /** Commits started per tab: tells a commit from the next one of the same tab. */
+  const commitRuns = new Map<string, number>();
   const tab = (tabId: string) => get().tabs[tabId] ?? EMPTY;
   const locked = (tabId: string) =>
     get().committing[tabId] === true ||
@@ -440,6 +469,8 @@ export const usePendingChanges = create<PendingState>((set, get) => {
     object?: ObjectRef,
   ) => {
     if (locked(tabId) || (object && !sameTable(tabId, object))) return false;
+    const lock = tabLock(tabId);
+    if (lock !== null) return refuseEdit(tabId, lock);
     if (structureCount(tab(tabId)) > 0) return refuseEdit(tabId, strings.structureEdit.store.structureChangesFirst);
     // No row change is taken for a table whose structure is being committed in another tab:
     // it would be written for columns that may be renamed or gone once that commit ends.
@@ -501,6 +532,8 @@ export const usePendingChanges = create<PendingState>((set, get) => {
     object?: ObjectRef,
   ) => {
     if (locked(tabId) || (object && !sameTable(tabId, object))) return false;
+    const lock = tabLock(tabId);
+    if (lock !== null) return refuseEdit(tabId, lock);
     if (changeCount(tab(tabId)) > 0) return refuseEdit(tabId, strings.structureEdit.store.rowChangesFirst);
     set((s) => {
       const t = s.tabs[tabId] ?? EMPTY;
@@ -524,6 +557,10 @@ export const usePendingChanges = create<PendingState>((set, get) => {
       if (s.tabs[tabId] === undefined) return s;
       const committingIn = { ...s.committingIn };
       let tabs = s.tabs;
+      // A cancel answered later belongs to the commit it was sent for (`cancelCommit`).
+      if (on) commitRuns.set(tabId, (commitRuns.get(tabId) ?? 0) + 1);
+      const cancelFailures = { ...s.cancelFailures };
+      delete cancelFailures[tabId];
       if (on) committingIn[workspaceId] = tabId;
       else if (committingIn[workspaceId] === tabId) {
         delete committingIn[workspaceId];
@@ -535,7 +572,7 @@ export const usePendingChanges = create<PendingState>((set, get) => {
           ]),
         );
       }
-      return { tabs, committing: { ...s.committing, [tabId]: on }, committingIn };
+      return { tabs, committing: { ...s.committing, [tabId]: on }, committingIn, cancelFailures };
     });
   /** A commit failed: `message` on the change `changeId`, or on the tab when null. */
   const failCommit = (tabId: string, changeId: string | null, message: string) =>
@@ -593,9 +630,12 @@ export const usePendingChanges = create<PendingState>((set, get) => {
       if (refused && entry) fail(entry.id, refused.reason);
       else fail(null, message);
     };
+    // The database and server the tab was opened on: the backend refuses the commit elsewhere.
+    const database = tabDatabase(tabId);
+    const target = tabTarget(tabId);
     setCommitting(true);
     try {
-      const outcome = await ipc.changesApply(workspaceId, object, changes, confirmed);
+      const outcome = await ipc.changesApply(workspaceId, database, target, object, changes, confirmed);
       if (outcome.applied) {
         if (gone()) return true;
         clear(tabId);
@@ -618,7 +658,7 @@ export const usePendingChanges = create<PendingState>((set, get) => {
         if (gone()) return false;
         let statements: string[];
         try {
-          statements = await ipc.changesPreview(workspaceId, object, changes);
+          statements = await ipc.changesPreview(workspaceId, database, target, object, changes);
         } catch (pe) {
           const perr = toAppError(pe);
           failWith(perr, strings.grid.confirmPreviewFailed(perr.message));
@@ -697,9 +737,11 @@ export const usePendingChanges = create<PendingState>((set, get) => {
       if (refused) failCommit(tabId, refused.entry.id, refused.reason);
       else failCommit(tabId, null, message);
     };
+    const database = tabDatabase(tabId);
+    const target = tabTarget(tabId);
     holdCommitSlot(tabId, workspaceId, true);
     try {
-      const outcome = await ipc.structureApply(workspaceId, object, ops, confirmed, approved);
+      const outcome = await ipc.structureApply(workspaceId, database, target, object, ops, confirmed, approved);
       if (outcome.applied || outcome.committed > 0) {
         bumpRevision();
         if (outcome.applied) {
@@ -740,7 +782,7 @@ export const usePendingChanges = create<PendingState>((set, get) => {
         if (gone()) return false;
         let preview: StructurePreview;
         try {
-          preview = await ipc.structurePreview(workspaceId, object, ops);
+          preview = await ipc.structurePreview(workspaceId, database, target, object, ops);
         } catch (pe) {
           const perr = toAppError(pe);
           dropReview(tabId);
@@ -815,6 +857,7 @@ export const usePendingChanges = create<PendingState>((set, get) => {
     epoch: {},
     applied: {},
     editorOpen: {},
+    cancelFailures: {},
 
     // Closed: no entry (an editor unmounting after its tab was dropped leaves nothing behind).
     setEditorOpen: (tabId, open) =>
@@ -949,6 +992,7 @@ export const usePendingChanges = create<PendingState>((set, get) => {
           epoch: omit(s.epoch),
           applied: omit(s.applied),
           editorOpen: omit(s.editorOpen),
+          cancelFailures: omit(s.cancelFailures),
           structureCommits: omit(s.structureCommits),
           structureReviews: omit(s.structureReviews),
         };
@@ -998,7 +1042,15 @@ export const usePendingChanges = create<PendingState>((set, get) => {
 
     cancelCommit: async (tabId, workspaceId) => {
       if (get().committing[tabId] !== true) return;
-      await ipc.changesCancel(workspaceId);
+      const run = commitRuns.get(tabId);
+      try {
+        await ipc.changesCancel(workspaceId);
+      } catch (e) {
+        // Answered after that commit ended: nothing left to stop.
+        if (get().committing[tabId] !== true || commitRuns.get(tabId) !== run) return;
+        const message = strings.grid.cancelCommitFailed(toAppError(e).message);
+        set((s) => ({ cancelFailures: { ...s.cancelFailures, [tabId]: message } }));
+      }
     },
 
     commit: async (tabId, workspaceId, object) => {
@@ -1012,6 +1064,9 @@ export const usePendingChanges = create<PendingState>((set, get) => {
         return false;
       };
       if (bound && !sameObject(bound, object)) return refuse(strings.grid.otherTableChanges(bound.name));
+      // A switch runs, or the tab shows another database than the workspace (#725).
+      const lock = tabLock(tabId);
+      if (lock !== null) return refuse(lock);
       const other = get().committingIn[workspaceId];
       if (other !== undefined && other !== tabId) return refuse(strings.grid.otherTabCommitting);
       if (entries.length > 0) {
@@ -1030,6 +1085,11 @@ export const usePendingChanges = create<PendingState>((set, get) => {
       const c = get().confirming[tabId];
       if (!c || get().committing[tabId] === true) return false;
       omitConfirm(tabId);
+      const lock = tabLock(tabId);
+      if (lock !== null) {
+        set((s) => ({ tabs: { ...s.tabs, [tabId]: { ...tab(tabId), errors: {}, error: null, refusal: lock } } }));
+        return false;
+      }
       // Another tab of the workspace started committing meanwhile: close and say why.
       const other = get().committingIn[c.workspaceId];
       if (other !== undefined && other !== tabId) {

@@ -8,7 +8,9 @@
 #                 step passes (every other pull request: it did not bring the advisory).
 # Usage: MODE=enforce|warn bash scripts/check-advisories.sh rust|npm
 #   rust: cargo-deny (pinned by version and SHA-256, like gitleaks in ci.yml), RustSec,
-#         ignore list with reasons and dates in deny.toml. Needs the runner's cargo.
+#         ignore list with reasons and dates in deny.toml; then the crates vendored under
+#         src-tauri/vendor, which cargo-deny skips (scripts/vendored-advisories.mjs: bson,
+#         #619 until #671; mongodb, #770 until #777). Needs the runner's cargo and node.
 #   npm:  pnpm audit --prod (the lockfile alone), ignore list in package.json
 #         (pnpm.auditConfig.ignoreGhsas), pnpm must be on the PATH.
 # Needs no token.
@@ -47,9 +49,33 @@ rust() {
   out="$("$dir/cargo-deny" --manifest-path src-tauri/Cargo.toml check advisories 2>&1)"
   local code=$?
   echo "$out"
+  local status=0
   if [[ $code -ne 0 ]]; then
-    bad "Rust advisories" "$(grep -cE '^error\[' <<<"$out") advisory finding(s) in src-tauri/Cargo.lock (see the log; fix them or list them in deny.toml with a reason and a date)"
+    bad "Rust advisories" "$(grep -cE '^error\[' <<<"$out") advisory finding(s) in src-tauri/Cargo.lock (see the log; fix them or list them in deny.toml with a reason and a date)" || status=1
   fi
+  vendored || status=1
+  return "$status"
+}
+
+# The crates copied under src-tauri/vendor (#619, #770) are path dependencies: cargo-deny does not
+# match them against RustSec. scripts/vendored-advisories.mjs reads the database it just
+# fetched (default db-path, $CARGO_HOME/advisory-dbs) for advisories covering their version.
+# Goes away with the last vendored crate (#671, #777).
+vendored() {
+  local db out
+  db="$(find "${CARGO_HOME:-$HOME/.cargo}/advisory-dbs" -mindepth 1 -maxdepth 1 -type d -name 'advisory-db-*' 2>/dev/null | head -n 1)"
+  if [[ -z "$db" ]] || ! command -v node >/dev/null; then
+    bad "Vendored crates' advisories" "no RustSec database or no node to read it: rerun the job"
+    return
+  fi
+  out="$(node scripts/vendored-advisories.mjs "$db" 2>&1)"
+  case $? in
+    0) echo "$out" ;;
+    1) echo "$out"
+       bad "Rust advisories (vendored crates)" "$(grep -c '^RUSTSEC-' <<<"$out") RustSec advisory(ies) cover a crate vendored under src-tauri/vendor, which cargo-deny does not check (see the log; port the fix to the copy)" ;;
+    *) echo "$out"
+       bad "Vendored crates' advisories" "the RustSec database or deny.toml could not be read, or the database is incomplete (see the log): rerun the job" ;;
+  esac
 }
 
 npm() {
