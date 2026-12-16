@@ -23,6 +23,8 @@ export interface FakeScenario {
   openErrors?: Record<string, { kind: string; message: string; host?: string }>;
   /** Error message of `table_page` (a long one, to see where it wraps). */
   pageError?: string | null;
+  /** `data_folder_notice` answer (#593): `null` (the default) is a writable data folder. */
+  dataFolder?: { problem: string; folder: string } | null;
 }
 
 export const FAKE_MARKER = "tablemax-layout-fake-backend";
@@ -154,6 +156,7 @@ export function installFakeBackend(scenario: FakeScenario): void {
     "plugin:event|unlisten": () => null,
     // Connections
     connections_list: () => connections,
+    data_folder_notice: () => s.dataFolder ?? null,
     connections_repair_notice: () => ({ repaired: [], check: [], rebuilt: [] }),
     ssh_hosts_list: () => ["bastion", "build-server-with-a-rather-long-alias.internal.example.test"],
     connection_save: (a) => {

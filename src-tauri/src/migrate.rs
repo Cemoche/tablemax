@@ -16,8 +16,9 @@ use crate::store::ConnectionStore;
 pub const PREVIOUS_IDENTIFIERS: &[&str] = &["dev.tablemax.app"];
 
 /// Webview entries recreated per profile, holding no user data (`mediakeys`: WebKitGTK's
-/// media key salt, written before the app's setup runs). When the current directory already
-/// has one, the old copy is deleted instead of being left behind.
+/// media key salt). When the current directory already has one (an earlier launch of this
+/// version that never got as far as creating `app.db`), the old copy is deleted instead of
+/// being left behind.
 const DISPOSABLE: &[&str] = &["mediakeys"];
 
 /// What `migrate_data_dir` did.
@@ -32,9 +33,10 @@ pub enum Outcome {
 /// Moves the data of the newest previous directory that holds an `app.db` into `current`.
 ///
 /// Does nothing when `current` already has its own `app.db` (this version already ran:
-/// never overwrite). Entries that already exist in `current` (the webview may create its
-/// own files there before this runs) are left in the old directory, which is removed only
-/// when it ends up empty.
+/// never overwrite). Entries that already exist in `current` (left by an earlier launch of
+/// this version that never got as far as creating `app.db`) are left in the old directory,
+/// which is removed only when it ends up empty. The windows are built after this runs, so
+/// the webview has not touched `current` yet.
 pub fn migrate_data_dir(current: &Path, previous: &[&str]) -> io::Result<Outcome> {
     if current.join("app.db").exists() {
         return Ok(Outcome::NothingToDo);
@@ -152,7 +154,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_entries_the_webview_already_created() {
+    fn keeps_entries_already_present_in_the_current_directory() {
         let root = tempfile::tempdir().unwrap();
         let (old, new) = (root.path().join(OLD), root.path().join(NEW));
         write(&old.join("app.db"), "db");
@@ -168,7 +170,7 @@ mod tests {
     }
 
     #[test]
-    fn drops_the_old_copy_of_disposable_webview_entries() {
+    fn drops_the_old_copy_of_disposable_entries() {
         let root = tempfile::tempdir().unwrap();
         let (old, new) = (root.path().join(OLD), root.path().join(NEW));
         write(&old.join("app.db"), "db");
