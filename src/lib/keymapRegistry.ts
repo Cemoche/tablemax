@@ -189,6 +189,18 @@ const SPECS = {
   // so ⌘. never opens it from a dialog a macOS user means to cancel.
   // Not listed while no engine offers the Process List (capabilities.processes).
   "processes.open": { scope: "global", defaultShortcut: "Mod+.", capability: "processes" },
+  // #738: the Table / JSON / Tree switch of a MongoDB collection tab, one key that cycles
+  // forward (the arrows of the focused switch go back). Alt+V off macOS (V for
+  // View; Alt+1 / 2 / 3 are the Data / Structure / Index views, Alt+R, Alt+F, Alt+C, Alt+O are
+  // taken), Mod+Alt+V on macOS where Option+V types a character. No browser default uses
+  // Alt+V in WebKitGTK, WKWebView or WebView2 (Alt+letter only opens a menu the webview does
+  // not have).
+  "documents.cycleView": {
+    scope: "tableTab",
+    defaultShortcut: "Alt+V",
+    mac: { defaultShortcut: "Mod+Alt+V" },
+    capability: "documents",
+  },
 } as const satisfies Record<keyof typeof strings.keymap, Spec>;
 
 export type KeymapActionId = keyof typeof SPECS;
@@ -533,6 +545,7 @@ export const CAPTURE_PHASE_ACTIONS: readonly KeymapActionId[] = [
   "nav.forward",
   "grid.columns",
   "tab.reload",
+  "documents.cycleView",
 ];
 
 /** The actions that read their keys before Glide does. */

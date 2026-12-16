@@ -537,7 +537,7 @@ mod tests {
         let commands = include_str!("commands.rs");
         let watched = &commands[commands.find("pub fn build_window_watched").unwrap()..];
         let watched = &watched[..watched.find("\n}\n").unwrap()];
-        assert!(watched.contains("WebviewWindowBuilder::from_config(manager, config)"), "{watched}");
+        assert!(watched.contains("WebviewWindowBuilder::from_config(manager, &config)"), "{watched}");
         assert!(watched.contains("crate::navigation::guard(builder, origins, watch).build()"), "{watched}");
 
         // A window declared in a config file is built by Tauri itself, with no handler,

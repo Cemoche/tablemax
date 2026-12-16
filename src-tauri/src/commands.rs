@@ -53,6 +53,13 @@ pub async fn connections_repair_notice(
     state.repair_notice().await
 }
 
+/// The notice of a data folder that could not be written at start (#593): `None` when it is
+/// writable; the same answer every time it is asked.
+#[tauri::command]
+pub fn data_folder_notice(state: State<'_, SessionManager>) -> Option<crate::store::DataFolderNotice> {
+    state.data_folder_notice()
+}
+
 #[tauri::command]
 pub async fn connection_save(
     state: State<'_, SessionManager>,
@@ -1050,6 +1057,9 @@ pub async fn window_ready(
     window: tauri::Window,
     state: State<'_, SessionManager>,
 ) -> AppResult<WindowReady> {
+    // First: the window was built hidden and shows now that its page runs (#804), not after
+    // the closes below.
+    crate::window_show::page_ready(&window);
     // Every close is attempted and bounded; a failed one has nobody left to be shown to,
     // and its workspace is out of the manager either way.
     let _ = state.close_owned_by(window.label()).await;
@@ -1364,7 +1374,10 @@ pub fn window_frame_scripts(frame: WindowFrame) -> Vec<String> {
 /// Builds a window from `config`, its page told which frame it has (`window_frame_scripts`).
 /// Every window goes through here, so none shows two title bars or none at all (#153), nor
 /// our window buttons beside the traffic lights (#158), and none navigates away from the
-/// app's page nor opens another window (`navigation`, #748; refusals logged).
+/// app's page nor opens another window (`navigation`, #748; refusals logged). It is built
+/// hidden and shown when its page script reports in (`window_ready`), or by the fallback
+/// with a frame that can be closed (`window_show`, #804): never a white frameless window
+/// without a close button.
 pub fn build_window<R: tauri::Runtime, M: Manager<R>>(
     manager: &M,
     config: &tauri::utils::config::WindowConfig,
@@ -1379,12 +1392,34 @@ pub fn build_window_watched<R: tauri::Runtime, M: Manager<R>>(
     config: &tauri::utils::config::WindowConfig,
     watch: crate::navigation::Watcher,
 ) -> tauri::Result<tauri::WebviewWindow<R>> {
-    let origins = crate::navigation::AppOrigins::for_window(manager.config(), config);
-    let mut builder = tauri::WebviewWindowBuilder::from_config(manager, config)?;
-    for script in window_frame_scripts(window_frame(config, cfg!(target_os = "macos"))) {
+    let mut config = config.clone();
+    // Without the gate (an app that does not manage it) nothing would ever show the window:
+    // it is then built as configured.
+    let gate = manager.try_state::<crate::window_show::ShowGate>();
+    if let Some(gate) = &gate {
+        config.visible = false;
+        // Before the build: the page may report in before `build` returns.
+        gate.created(&config.label, window_frame(&config, cfg!(target_os = "macos")) == WindowFrame::Frameless);
+    }
+    let origins = crate::navigation::AppOrigins::for_window(manager.config(), &config);
+    let mut builder = tauri::WebviewWindowBuilder::from_config(manager, &config)?;
+    for script in window_frame_scripts(window_frame(&config, cfg!(target_os = "macos"))) {
         builder = builder.initialization_script(script);
     }
-    crate::navigation::guard(builder, origins, watch).build()
+    match crate::navigation::guard(builder, origins, watch).build() {
+        Ok(window) => {
+            if gate.is_some() {
+                crate::window_show::arm_fallback(manager.app_handle(), &config.label);
+            }
+            Ok(window)
+        }
+        Err(e) => {
+            if let Some(gate) = &gate {
+                gate.forget(&config.label);
+            }
+            Err(e)
+        }
+    }
 }
 
 /// At startup, before the page shows: the saved interface size (no visible zoom jump; the
