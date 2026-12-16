@@ -712,6 +712,17 @@ test("no traffic light space off macOS, nor under the macOS system title bar", a
   }
 });
 
+test("the SQL button on a disconnected workspace opens no tab and offers to connect (#371)", async () => {
+  const user = userEvent.setup();
+  setup(ws({ status: "disconnected" }));
+  const before = useWorkspaces.getState().workspaces[0].tabs.length;
+  await user.click(screen.getByRole("button", { name: t.sql }));
+  expect(useWorkspaces.getState().workspaces[0].tabs).toHaveLength(before);
+  expect(useWorkspaces.getState().queryTabAsk).toEqual({ wsId: "w1", request: {} });
+  expect(useWorkspaces.getState().connectRequest).toBeNull();
+  useWorkspaces.setState({ queryTabAsk: null });
+});
+
 test("toolbar buttons run their actions", async () => {
   const user = userEvent.setup();
   vi.mocked(ipc.catalogGet).mockResolvedValue({ schema: "public", tables: [] });
@@ -906,6 +917,36 @@ test("Ctrl+Shift+R reconnects the disconnected workspace on screen (#90)", async
   // Alt+R: no table tab is loaded in a disconnected workspace.
   await userEvent.setup().keyboard("{Alt>}r{/Alt}");
   expect(useChrome.getState().reloads).toEqual({});
+});
+
+test("on a document workspace a saved Confirm all queries is not shown as active (#754)", async () => {
+  const user = userEvent.setup();
+  useConnections.setState({ items: [cfg({ kind: "mongoDb", safeMode: "confirmAll" })] });
+  setup(ws({ dialect: null, kind: "mongoDb", capabilities: documentCapabilities, safeMode: "confirmAll" }));
+  const button = screen.getByRole("button", { name: t.safeModeNotApplicable });
+  expect(screen.queryByRole("button", { name: t.safeMode(strings.safety.bannerModeConfirmAll) })).toBeNull();
+  await user.click(button);
+  const menu = screen.getByRole("menu", { name: t.safeModeMenu });
+  const items = within(menu).getAllByRole("menuitemradio");
+  const all = items[3];
+  expect(all).toHaveAttribute("aria-disabled", "true");
+  expect(all).toHaveAttribute("aria-checked", "false");
+  expect(all.getAttribute("aria-describedby")).toBeTruthy();
+  expect(document.getElementById(all.getAttribute("aria-describedby") ?? "")?.textContent).toBe(
+    strings.safety.confirmAllNotApplicable,
+  );
+  await user.click(all);
+  expect(ipc.connectionSave).not.toHaveBeenCalled();
+});
+
+test("on a document workspace the other levels still save", async () => {
+  const user = userEvent.setup();
+  vi.mocked(ipc.connectionSave).mockImplementation(async (c) => c);
+  useConnections.setState({ items: [cfg({ kind: "mongoDb" })] });
+  setup(ws({ dialect: null, kind: "mongoDb", capabilities: documentCapabilities }));
+  await user.click(screen.getByRole("button", { name: t.safeMode(strings.safety.bannerModeConfirmWrites) }));
+  await user.click(within(screen.getByRole("menu")).getByRole("menuitemradio", { name: strings.safety.modeOff }));
+  expect(ipc.connectionSave).toHaveBeenCalledWith({ ...cfg({ kind: "mongoDb" }), safeMode: "off" }, null, null);
 });
 
 test("the safe mode menu shows the enforced mode and saves the connection's level", async () => {

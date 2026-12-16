@@ -69,6 +69,7 @@ import type {
   SslMode,
   StatementOutcome,
   StringValue,
+  IndexOwnerKind,
   TableInfo,
   Throughput,
   ValuePage,
@@ -344,12 +345,14 @@ test("ExportRequest fixtures", () => {
 test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
   const info: WorkspaceInfo = JSON.parse(
     '{"workspaceId":"w","connectionId":"c","dialect":"sqlite","serverVersion":"3","database":null,' +
-      '"security":{"tls":"notApplicable","sshTunnel":false},' +
+      '"security":{"tls":"notApplicable","sshTunnel":false},"target":"0f3a",' +
       '"capabilities":{"keyValue":false,"sqlEditor":true,"gridEditing":true,"routines":true,"ddl":true,"foreignKeys":true,' +
       '"documents":false,"databaseSwitch":false,"throughput":false,"structureEditing":false,"boards":false,"diagrams":false,' +
       '"users":false,"processes":false}}',
   );
   expect(info.dialect).toBe("sqlite");
+  // #768: the opaque target a table tab records and sends back with its commits.
+  expect(info.target).toBe("0f3a");
   const caps: Capabilities = info.capabilities;
   expect(caps).toEqual({
     keyValue: false,
@@ -458,7 +461,12 @@ test("TableInfo", () => {
       {"name":"data","typeName":"bytea","baseType":"bytea","nullable":true,"default":null,
       "autoIncrement":false,"generated":false,"binary":true,"comment":null}],
     "primaryKey":["id"],
-    "indexes":[{"name":"order_pkey","columns":["id"],"unique":true,"primary":true,"definition":null}],
+    "indexes":[{"name":"order_pkey","columns":["id"],"unique":true,"primary":true,"definition":null,
+      "owner":{"kind":"primaryKey","name":"order_pkey","table":null}},
+      {"name":"order_no_uidx","columns":["no"],"unique":true,"primary":false,"definition":null,
+      "owner":{"kind":"foreignKey","name":"line_no_fkey","table":{"schema":"sales","name":"line"}}},
+      {"name":"order_amount_idx","columns":["amount"],"unique":false,"primary":false,
+      "definition":null,"owner":null}],
     "foreignKeys":[{"name":"f","columns":["parent_id"],"refSchema":null,"refTable":"parent",
       "refColumns":["id"],"onUpdate":"NO ACTION","onDelete":"CASCADE"}],
     "rowKey":["id"],"hasRowid":false
@@ -467,6 +475,9 @@ test("TableInfo", () => {
   expect(t.columns.map((c) => c.binary)).toEqual([false, true]);
   expect(t.foreignKeys[0].onDelete).toBe("CASCADE");
   expect(t.rowKey).toEqual(["id"]);
+  const kinds: IndexOwnerKind[] = ["primaryKey", "unique", "exclusion", "foreignKey", "parentIndex"];
+  expect(t.indexes.map((i) => i.owner?.kind ?? null)).toEqual([kinds[0], kinds[3], null]);
+  expect(t.indexes[1].owner?.table).toEqual({ schema: "sales", name: "line" });
 });
 
 // driver/query.rs Filter / FilterOp and driver/mod.rs PageRequest (query.rs serde_shapes).
@@ -695,8 +706,8 @@ test("sql_server_shapes", () => {
   const dialects: Record<Dialect, true> = { postgres: true, mySql: true, sqlite: true, sqlServer: true, clickHouse: true };
   expect(Object.keys(kinds)).toContain("sqlServer");
   expect(Object.keys(dialects)).toContain("sqlServer");
-  const flags: AppFlags = JSON.parse('{"mongodb":false,"sqlserver":true}');
-  expect(flags).toEqual({ mongodb: false, sqlserver: true });
+  const flags: AppFlags = JSON.parse('{"sqlserver":true}');
+  expect(flags).toEqual({ sqlserver: true });
 });
 
 // Literal JSON as store.rs (MongoSettings) and flags.rs (AppFlags) serialise it.
@@ -713,13 +724,14 @@ test("MongoDB connection settings and app flags", () => {
   expect(c.kind).toBe("mongoDb");
   expect(c.mongo?.authMechanism).toBe("scramSha256");
   expect(c.mongo?.options[0]).toEqual(["appName", "tm"]);
-  const flags: AppFlags = JSON.parse('{"mongodb":false,"clickhouse":true}');
-  expect(flags.mongodb).toBe(false);
+  const flags: AppFlags = JSON.parse('{"sqlserver":false,"redis":false,"clickhouse":true}');
   expect(flags.clickhouse).toBe(true);
+  // MongoDB is not a flag since #76 (flags.rs `mongodb_is_not_a_flag`).
+  expect(Object.keys(flags)).not.toContain("mongodb");
   // Every flag is required: a missing one is a type error, not `undefined` at run time.
   // @ts-expect-error the other flags are missing
-  const partial: AppFlags = { mongodb: false };
-  expect(partial.mongodb).toBe(false);
+  const partial: AppFlags = { clickhouse: false };
+  expect(partial.clickhouse).toBe(false);
 });
 
 // commands.rs ResizeDirection (window_start_resize; resize_direction_serde on the Rust side).
@@ -766,7 +778,7 @@ test("Redis driver kind, capabilities, settings and app flags", () => {
   expect(c.kind).toBe(kind);
   const settings: RedisSettings | null | undefined = c.redis;
   expect(settings).toEqual({ separator: "/" });
-  const flags: AppFlags = JSON.parse('{"mongodb":false,"redis":true}');
+  const flags: AppFlags = JSON.parse('{"redis":true}');
   expect(flags.redis).toBe(true);
 });
 
@@ -885,17 +897,21 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
       {"kind":"nonTransactional"},
       {"kind":"notStrictSqlMode"},
       {"kind":"indexesAffected","names":["i"]},
+      {"kind":"valuesConverted","columns":["c"]},
       {"kind":"constraintsAffected","names":["t_f_fkey","t_f_check"]},
-      {"kind":"sequenceTypeKept","column":"id","sequence":"t_id_seq","typeName":"integer"}
+      {"kind":"sequenceTypeKept","column":"id","sequence":"t_id_seq","typeName":"integer"},
+      {"kind":"constraintDropped","index":"t_a_key","constraint":"t_a_key","exclusion":false,"partitions":3}
     ]
   }`);
   expect(preview.statements).toEqual([`ALTER TABLE "t" DROP COLUMN "f"`]);
   const notes: DdlNote[] = preview.notes;
   const affected = notes[3];
   if (affected.kind === "indexesAffected") expect(affected.names).toEqual(["i"]);
-  const constraints = notes[4];
+  const converted = notes[4];
+  if (converted.kind === "valuesConverted") expect(converted.columns).toEqual(["c"]);
+  const constraints = notes[5];
   if (constraints.kind === "constraintsAffected") expect(constraints.names).toEqual(["t_f_fkey", "t_f_check"]);
-  const sequence = notes[5];
+  const sequence = notes[6];
   if (sequence.kind === "sequenceTypeKept") {
     expect([sequence.column, sequence.sequence, sequence.typeName]).toEqual(["id", "t_id_seq", "integer"]);
   }
@@ -904,9 +920,15 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
     "nonTransactional",
     "notStrictSqlMode",
     "indexesAffected",
+    "valuesConverted",
     "constraintsAffected",
     "sequenceTypeKept",
+    "constraintDropped",
   ]);
+  const dropped = notes[6];
+  if (dropped.kind === "constraintDropped") {
+    expect([dropped.index, dropped.constraint, dropped.exclusion, dropped.partitions]).toEqual(["t_a_key", "t_a_key", false, 3]);
+  }
   const failed: StructureOutcome = JSON.parse(
     '{"applied":false,"failedIndex":1,"error":{"kind":"query","message":"boom"},"committed":0}',
   );

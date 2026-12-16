@@ -1,14 +1,17 @@
-import { expect, test } from "vitest";
+import { expect, test, vi } from "vitest";
 import { strings } from "../../lib/strings";
 import {
   CHILD_PAGE,
   childrenOf,
   copyValue,
+  DocReader,
   dedented,
   fieldPath,
   FILTER_VALUE_MAX,
+  MAX_DEPTH,
   memberOf,
   pathFilterOff,
+  readText,
   rootSpan,
   SHOWN_MAX,
   spanAt,
@@ -165,11 +168,26 @@ test("copy of a nested document is its JSON without the indentation of where it 
   expect(copyValue(src, a)).toBe('{\n  "b": {\n    "c": 1\n  }\n}');
 });
 
-test("field paths: dotted, or a JSON array when a name would make the dots lie", () => {
-  expect(fieldPath(["items", "0", "sku"])).toBe("items.0.sku");
-  expect(fieldPath(["a.b", "c"])).toBe('["a.b","c"]');
-  expect(fieldPath(["$x"])).toBe('["$x"]');
-  expect(fieldPath([""])).toBe('[""]');
+test("field paths: dotted when exact, else a JSON array (names as strings, indexes as numbers)", () => {
+  const F = false;
+  const T = true;
+  expect(fieldPath(["items", "0", "sku"], [F, T, F])).toEqual({ text: "items.0.sku", dotted: true });
+  // Quotes, brackets inside, spaces, unicode: dot notation reads them as they are.
+  expect(fieldPath(['a"b', "c]", "d e", "é"], [F, F, F, F])).toEqual({ text: 'a"b.c].d e.é', dotted: true });
+  // A dot, a leading $, an empty name: dot notation cannot write them.
+  expect(fieldPath(["a.b", "c"], [F, F])).toEqual({ text: '["a.b","c"]', dotted: false });
+  expect(fieldPath(["$x"], [F])).toEqual({ text: '["$x"]', dotted: false });
+  expect(fieldPath([""], [F])).toEqual({ text: '[""]', dotted: false });
+  // A name starting with "[" would read as the JSON form of another path (#616).
+  expect(fieldPath(['["ab"]'], [F])).toEqual({ text: '["[\\"ab\\"]"]', dotted: false });
+  expect(fieldPath(["ab"], [F]).text).not.toBe(fieldPath(['["ab"]'], [F]).text);
+  // A field named like a number and an array index are the same text in dot notation.
+  expect(fieldPath(["scores", "2024"], [F, F])).toEqual({ text: '["scores","2024"]', dotted: false });
+  expect(fieldPath(["scores", "0"], [F, T])).toEqual({ text: "scores.0", dotted: true });
+  expect(fieldPath(["a.b", "0"], [F, T])).toEqual({ text: '["a.b",0]', dotted: false });
+  // "-1" is never an index: plain. Any all-digit name ("01" too) could read as one: JSON.
+  expect(fieldPath(["-1"], [F]).dotted).toBe(true);
+  expect(fieldPath(["01"], [F]).dotted).toBe(false);
 });
 
 test("filter paths: an odd name inside an array is refused ($getField does not look into arrays)", () => {
@@ -179,4 +197,98 @@ test("filter paths: an odd name inside an array is refused ($getField does not l
   expect(pathFilterOff([], [])).toBe(S.valueMenu.noField);
   const big = JSON.stringify({ v: "x".repeat(FILTER_VALUE_MAX) });
   expect(valueInfo(big, field(big, "v")).filterOff).toBe(S.valueMenu.tooLarge);
+});
+
+const notJson = (src: string) => {
+  const r = readText(src);
+  expect(r.root, src).toBeNull();
+  expect(r.problem, src).toMatch(/not valid JSON/);
+  // Nothing downstream reads it: the tree shows the problem, the menu finds no value.
+  expect(new DocReader(src).root, src).toBeNull();
+  expect(rootSpan(src), src).toBeNull();
+};
+
+test("malformed text is refused, never shown as a partial tree (#616)", () => {
+  for (const src of [
+    '{"a": tru}',
+    '{"a": 1,}',
+    '{"a" 1}',
+    '{"a": "\\x"}',
+    '{"a": "\\u12g4"}',
+    '{"a": "unclosed',
+    '{"a": [1, 2}',
+    "{]",
+    "[1 2]",
+    '{"a": 01}',
+    '{"a": -}',
+    '{"a": 1.}',
+    // A raw control character inside a string.
+    '{"a": "tab\there"}',
+    "{} x",
+    '{"a": 1}}',
+    "",
+    "   ",
+  ]) {
+    notJson(src);
+  }
+  // The position is said, one-based.
+  expect(readText('{"a": tru}').problem).toBe(strings.documents.tree.notJson(7));
+});
+
+test("depth is bounded: deeper than MAX_DEPTH is refused with its own message", () => {
+  const nest = (n: number) => "[".repeat(n) + "]".repeat(n);
+  expect(readText(nest(MAX_DEPTH)).root?.kind).toBe("array");
+  const deep = readText(nest(MAX_DEPTH + 1));
+  expect(deep.root).toBeNull();
+  expect(deep.problem).toBe(strings.documents.tree.tooDeep(MAX_DEPTH));
+  // A million levels: one loop, no stack overflow.
+  expect(readText(nest(1_000_000)).problem).toBe(strings.documents.tree.tooDeep(MAX_DEPTH));
+});
+
+test("keys named like Object.prototype members are plain fields, and nothing is polluted", () => {
+  const src = '{"constructor": {"a": 1}, "__proto__": {"polluted": 1}, "toString": {"x": 1}, "hasOwnProperty": {"y": 2}, "valueOf": {"z": 3}}';
+  for (const k of ["constructor", "__proto__", "toString", "hasOwnProperty", "valueOf"]) {
+    expect(valueInfo(src, field(src, k)), k).toMatchObject({ type: "document", container: true });
+    // As a lone first key, too (the wrapper lookup reads the first key).
+    const one = `{"v": {${JSON.stringify(k)}: 1}}`;
+    expect(valueInfo(one, field(one, "v")).type, k).toBe("document");
+  }
+  const r = new DocReader(src);
+  expect(r.children(r.root!, CHILD_PAGE).children.map((c) => c.key)).toEqual([
+    "constructor",
+    "__proto__",
+    "toString",
+    "hasOwnProperty",
+    "valueOf",
+  ]);
+  expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  expect(Object.prototype.hasOwnProperty.call(Object.prototype, "polluted")).toBe(false);
+});
+
+test("duplicate keys are all listed, in order", () => {
+  const src = '{"a": 1, "a": {"b": 2}}';
+  const { children } = childrenOf(src, rootSpan(src)!);
+  expect(children.map((c) => [c.key, c.value.kind])).toEqual([
+    ["a", "number"],
+    ["a", "object"],
+  ]);
+});
+
+test("a huge number is typed and cut without BigInt over its digits", () => {
+  const digits = "9".repeat(200_000);
+  const src = `{"n": ${digits}, "m": -${digits}, "i": 9223372036854775807, "j": -9223372036854775808}`;
+  const spy = vi.spyOn(globalThis, "BigInt");
+  try {
+    const info = valueInfo(src, field(src, "n"));
+    expect(info.shown.length).toBe(SHOWN_MAX + S.cutMark.length);
+    // Past the Int64 range: no BSON integer holds it; it reads as a double.
+    expect(info.type).toBe("double");
+    expect(valueInfo(src, field(src, "m")).type).toBe("double");
+    expect(spy.mock.calls.every(([a]) => String(a).length <= 20)).toBe(true);
+  } finally {
+    spy.mockRestore();
+  }
+  expect(valueInfo(src, field(src, "i")).type).toBe("int64");
+  expect(valueInfo(src, field(src, "j")).type).toBe("int64");
+  expect(copyValue(src, field(src, "n"))).toBe(digits);
 });

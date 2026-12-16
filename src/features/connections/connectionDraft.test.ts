@@ -15,6 +15,7 @@ import {
   withClickHousePort,
   blankMongo,
   blankRedis,
+  connectionEndpoint,
   connectionSubtitle,
   driverPatch,
   forBackend,
@@ -38,6 +39,10 @@ import {
   withSslChoice,
   withSslMode,
   withUrlImport,
+  applyUriEdit,
+  maskUri,
+  uriEditIsSafe,
+  uriEditOf,
 } from "./connectionDraft";
 
 const ssh = (over: Partial<SshSettings> = {}): SshSettings => ({
@@ -842,5 +847,166 @@ describe("sameAccount covers the MongoDB topology; tlsWeaker mirrors store.rs (#
     expect(tlsWeaker(ssl("verifyCa", null), ssl("verifyFull", "/x.pem"))).toBe(true);
     expect(tlsWeaker(ssl("require", "/x.pem"), ssl("verifyFull", "/y.pem"))).toBe(false);
     expect(tlsWeaker(ssl("verifyFull", "/x.pem"), { ...ssl("verifyFull", "/x.pem"), certFile: "/c.pem" })).toBe(false);
+  });
+});
+
+describe("a password typed in the MongoDB URI before its @ (#651)", () => {
+  test.each([
+    ["mongodb://alice:se", "mongodb://alice:••"],
+    ["mongodb://alice:", "mongodb://alice:"],
+    ["mongodb://:pw", "mongodb://:••"],
+    ["mongodb://alice:12", "mongodb://alice:12"],
+    ["mongodb://alice:123456", "mongodb://alice:••••••"],
+    ["mongodb://alice:p:w,x", "mongodb://alice:•••••"],
+    // A raw "/", "?" or "#" does not end it: everything up to the end is hidden.
+    ["mongodb://alice:pa/s?s#t", "mongodb://alice:••••••••"],
+    ["mongodb://alice:pw🔑", "mongodb://alice:••••"],
+    ["\"mongodb+srv://alice:pw", "\"mongodb+srv://alice:••"],
+    // ":," is no port; ":12," reads as a host list (residual).
+    ["mongodb://alice:,pw", "mongodb://alice:•••"],
+    ["mongodb://alice:12,pw", "mongodb://alice:12,pw"],
+    ["mongodb://host:27017", "mongodb://host:27017"],
+    ["mongodb://host:27017/db", "mongodb://host:27017/db"],
+    ["mongodb://h1:27017,h2:27017/db?replicaSet=rs", "mongodb://h1:27017,h2:27017/db?replicaSet=rs"],
+    ["mongodb://h1,h2:x", "mongodb://h1,h2:x"],
+    ["mongodb+srv://cluster.example/db", "mongodb+srv://cluster.example/db"],
+    ["mongodb://[::1]:27017", "mongodb://[::1]:27017"],
+    ["mongodb://[::1", "mongodb://[::1"],
+    ["mongodb://alice@h:27017", "mongodb://alice@h:27017"],
+    ["mongodb://alice@h:2x", "mongodb://alice@h:••"],
+    ["mongodb://alice:pw@h", "mongodb://alice:pw@h"],
+    ["postgresql://alice:pw", "postgresql://alice:pw"],
+  ])("%s shows %s", (text, shown) => {
+    expect(maskUri(text, null)).toBe(shown);
+  });
+
+  const at = "mongodb://alice:".length;
+  test("a hidden part stays hidden while its ':' is there: digits typed into it are not a port", () => {
+    const real = "mongodb://alice:secret";
+    let next = applyUriEdit(real, at, { start: at, end: real.length, insert: "" });
+    expect(next).toEqual({ text: "mongodb://alice:", maskFrom: at, caret: at });
+    next = applyUriEdit(real, at, { start: at, end: real.length, insert: "123" });
+    expect(next.maskFrom).toBe(at);
+    expect(maskUri(next.text, next.maskFrom)).toBe("mongodb://alice:•••");
+    // Never hidden: a port stays in clear.
+    expect(applyUriEdit("mongodb://host:", null, { start: 15, end: 15, insert: "2" }).maskFrom).toBeNull();
+    // An edit before the ":" moves the hidden part; one over the ":" takes the hidden text with it.
+    expect(applyUriEdit(real, at, { start: 10, end: 10, insert: "x" })).toEqual({ text: "mongodb://xalice:secret", maskFrom: at + 1, caret: 11 });
+    expect(applyUriEdit(real, at, { start: at - 1, end: at, insert: "" })).toEqual({ text: "mongodb://alice", maskFrom: null, caret: at - 1 });
+  });
+
+  test("an edit inside a surrogate pair moves to its ends: no lone surrogate", () => {
+    const real = "mongodb://alice:a🔑b";
+    const inside = at + 2; // between the two halves of the key
+    const next = applyUriEdit(real, at, { start: inside, end: inside, insert: "x" });
+    expect(next.text).toBe("mongodb://alice:ax🔑b");
+    expect(applyUriEdit(real, at, { start: inside, end: inside + 1, insert: "" }).text).toBe("mongodb://alice:a🔑b".replace("🔑", ""));
+  });
+
+  test("each handled inputType says what it changes; anything else is not handled", () => {
+    const t = "mongodb://alice:se-cret";
+    expect(uriEditOf(t, 18, 18, "insertText", "x")).toEqual({ start: 18, end: 18, insert: "x" });
+    expect(uriEditOf(t, 16, 18, "insertFromPaste", "a\nb")).toEqual({ start: 16, end: 18, insert: "ab" });
+    expect(uriEditOf(t, 18, 18, "deleteContentBackward", null)).toEqual({ start: 17, end: 18, insert: "" });
+    expect(uriEditOf(t, 18, 18, "deleteContentForward", null)).toEqual({ start: 18, end: 19, insert: "" });
+    expect(uriEditOf(t, t.length, t.length, "deleteWordBackward", null)).toEqual({ start: 19, end: t.length, insert: "" });
+    expect(uriEditOf(t, 16, 16, "deleteWordForward", null)).toEqual({ start: 16, end: 18, insert: "" });
+    expect(uriEditOf("a🔑", 3, 3, "deleteContentBackward", null)).toEqual({ start: 1, end: 3, insert: "" });
+    for (const type of ["historyUndo", "historyRedo", "insertFromDrop", "deleteByDrag", "insertReplacementText", "formatBold", "insertText-"]) {
+      expect(uriEditOf(t, 18, 18, type, "x"), type).toBeNull();
+    }
+    expect(uriEditOf(t, 18, 18, "insertText", null)).toBeNull();
+  });
+
+  test("the last check refuses a dot read back as text, or a shown text of another length", () => {
+    expect(uriEditIsSafe("mongodb://alice:pw", "mongodb://alice:pwx", "x", "mongodb://alice:•••")).toBe(true);
+    expect(uriEditIsSafe("mongodb://alice:pw", "mongodb://alice:•wx", "x", "mongodb://alice:•••")).toBe(false);
+    expect(uriEditIsSafe("mongodb://alice:pw", "mongodb://alice:pw•", "•", "mongodb://alice:•••")).toBe(true);
+    expect(uriEditIsSafe("mongodb://alice:pw", "mongodb://alice:pwx", "x", "mongodb://alice:••")).toBe(false);
+  });
+});
+
+describe("connectionEndpoint and connectionSubtitle: every shape a saved connection can take", () => {
+  const mongo = (over: Partial<ConnectionConfig> = {}, m: Partial<NonNullable<ConnectionConfig["mongo"]>> = {}) =>
+    cfg(null, { kind: "mongoDb", host: "db.example.com", port: 27017, mongo: { ...blankMongo(), ...m }, ...over });
+  const leaks = (text: string) => /undefined|NaN|:0\b|secret|fake|user:|@/.test(text);
+
+  test("host and port; a missing, zero or invalid port is not shown", () => {
+    expect(connectionEndpoint(mongo())).toBe("db.example.com:27017");
+    expect(connectionEndpoint(mongo({ port: 0 }))).toBe("db.example.com");
+    expect(connectionEndpoint(mongo({ port: Number.NaN }))).toBe("db.example.com");
+    expect(connectionEndpoint(mongo({ port: 70000 }))).toBe("db.example.com");
+    expect(connectionEndpoint(mongo({ port: undefined as unknown as number }))).toBe("db.example.com");
+    expect(connectionEndpoint(cfg(null, { kind: "postgres", host: "pg", port: 5432 }))).toBe("pg:5432");
+  });
+
+  test("a mongodb+srv connection never shows a port, whatever the saved one is", () => {
+    expect(connectionEndpoint(mongo({ host: "cluster0.example.net" }, { srv: true }))).toBe("cluster0.example.net");
+    expect(connectionEndpoint(mongo({ host: "cluster0.example.net", port: 0 }, { srv: true }))).toBe("cluster0.example.net");
+    expect(connectionEndpoint(mongo({ host: "cluster0.example.net" }, { srv: true, extraHosts: ["x:1"] }))).toBe("cluster0.example.net");
+    expect(connectionEndpoint(mongo({ host: "cluster0.example.net" }, { srv: false }))).toBe("cluster0.example.net:27017");
+    expect(connectionEndpoint({ ...mongo({ host: "cluster0.example.net" }), mongo: null })).toBe("cluster0.example.net:27017");
+  });
+
+  test("a replica set shows two hosts, then how many more", () => {
+    expect(connectionEndpoint(mongo({}, { extraHosts: ["b.example.com:27018"] }))).toBe("db.example.com:27017, b.example.com:27018");
+    const many = mongo({}, { extraHosts: ["b:1", "c:2", "d:3"] });
+    expect(connectionEndpoint(many)).toBe("db.example.com:27017, b:1 +2");
+    expect(connectionEndpoint(mongo({}, { extraHosts: ["", "  "] }))).toBe("db.example.com:27017");
+  });
+
+  test("an IPv6 literal is bracketed", () => {
+    expect(connectionEndpoint(mongo({ host: "::1" }))).toBe("[::1]:27017");
+    expect(connectionEndpoint(mongo({ host: "[::1]" }))).toBe("[::1]:27017");
+    expect(connectionEndpoint(mongo({ host: "::1", port: 0 }))).toBe("[::1]");
+    expect(connectionEndpoint(mongo({}, { extraHosts: ["[fe80::1]:27018"] }))).toBe("db.example.com:27017, [fe80::1]:27018");
+  });
+
+  test("a host that was saved as a whole URI never shows its user info", () => {
+    const uris = [
+      "mongodb://user:fakepw@db.example.com:27017/shop?replicaSet=rs0",
+      "mongodb+srv://user:fakepw@cluster0.example.net/shop?retryWrites=true",
+      "mongodb://user:fakepw@a.example.com,b.example.com/shop",
+      "mongodb://user:fake/pw@db.example.com/shop",
+      "user:fakepw@db.example.com",
+      "mongodb://user:fakepw",
+      "mongodb://user:fakepw@",
+      "mongodb://user:fakepw@@@",
+    ];
+    for (const host of uris) {
+      for (const srv of [false, true]) {
+        const c = mongo({ host, port: 27017 }, { srv });
+        const text = [connectionEndpoint(c), connectionSubtitle(c)].join("|");
+        expect(text, host).not.toMatch(/fake|user/);
+        expect(text, host).not.toMatch(/undefined|NaN|:0\b|mongodb|\//);
+      }
+    }
+    expect(connectionEndpoint(mongo({ host: "mongodb://user:fakepw@db.example.com:27017/shop?x=1" }))).toBe("db.example.com:27017");
+    expect(connectionEndpoint(mongo({ host: "mongodb+srv://u:fakepw@cluster0.example.net/shop" }, { srv: true }))).toBe("cluster0.example.net");
+    expect(connectionEndpoint(mongo({}, { extraHosts: ["user:fakepw@b.example.com:27018"] }))).toBe("db.example.com:27017, b.example.com:27018");
+  });
+
+  test("an empty or malformed host gives an empty endpoint, never a stray port or word", () => {
+    for (const host of ["", "  ", "mongodb://", "mongodb://user:fakepw@", undefined as unknown as string, null as unknown as string]) {
+      const c = mongo({ host });
+      expect(connectionEndpoint(c), String(host)).toBe("");
+      expect(leaks(connectionSubtitle(c)), String(host)).toBe(false);
+    }
+    expect(connectionSubtitle(mongo({ host: "" }))).toBe("local");
+  });
+
+  test("an overlong host is cut", () => {
+    expect(connectionEndpoint(mongo({ host: "h".repeat(300) })).length).toBeLessThan(100);
+  });
+
+  test("an SSH tunnel does not change the endpoint of the database", () => {
+    expect(connectionEndpoint(mongo({ ssh: ssh() }))).toBe("db.example.com:27017");
+  });
+
+  test("connectionSubtitle uses the endpoint: srv, IPv6 and several hosts", () => {
+    expect(connectionSubtitle(mongo({ host: "cluster0.example.net", database: "shop" }, { srv: true }))).toBe("local : cluster0.example.net : shop");
+    expect(connectionSubtitle(mongo({ host: "::1" }))).toBe("local : [::1]:27017");
+    expect(connectionSubtitle(mongo({}, { extraHosts: ["b:1"] }))).toBe("local : db.example.com:27017, b:1");
+    expect(connectionSubtitle({ ...mongo({ host: "c.example.net" }), mongo: null })).toBe("local : c.example.net:27017");
   });
 });

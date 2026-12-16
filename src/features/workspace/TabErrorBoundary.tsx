@@ -1,4 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { ERROR_PANEL_BUTTON, ERROR_TEXT_MAX_CHARS, boundedErrorText } from "../../lib/errorPanel";
 import { strings } from "../../lib/strings";
 import { useWorkspaces } from "../../stores/workspaces";
 import { focusActiveTab } from "./focusActiveTab";
@@ -6,16 +7,11 @@ import { focusActiveTab } from "./focusActiveTab";
 const S = strings.workspace;
 
 /** Longest error message the panel shows; a longer one is cut and ends with "…". */
-export const TAB_ERROR_MAX_CHARS = 400;
+export const TAB_ERROR_MAX_CHARS = ERROR_TEXT_MAX_CHARS;
 
-/** The text of whatever was thrown, cut to `TAB_ERROR_MAX_CHARS`. */
+/** The text of whatever was thrown, bounded (`boundedErrorText`), or a placeholder. */
 function messageOf(error: unknown): string {
-  let text: string;
-  if (error instanceof Error) text = error.message;
-  else if (error === undefined || error === null) text = "";
-  else text = String(error);
-  if (text.trim() === "") return S.tabFailedUnknown;
-  return text.length > TAB_ERROR_MAX_CHARS ? `${text.slice(0, TAB_ERROR_MAX_CHARS)}…` : text;
+  return boundedErrorText(error) || S.tabFailedUnknown;
 }
 
 interface Props {
@@ -63,11 +59,7 @@ export class TabErrorBoundary extends Component<Props, { message: string | null 
           {message}
         </p>
         <p className="text-muted">{S.tabFailedHint}</p>
-        <button
-          type="button"
-          onClick={this.close}
-          className="rounded-sm border border-border px-3 py-1 hover:bg-surface-2 outline-none focus-visible:focus-ring"
-        >
+        <button type="button" onClick={this.close} className={ERROR_PANEL_BUTTON}>
           {S.tabFailedClose}
         </button>
       </div>
