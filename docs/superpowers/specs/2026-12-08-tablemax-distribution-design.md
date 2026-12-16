@@ -1,6 +1,6 @@
 # TableMax — Distribution : Windows, macOS et mises à jour automatiques
 
-Date : 2026-12-08 · Statut : à valider · Epics : #21 (Windows), #20 (macOS), #19 (mises à jour) ·
+Date : 2026-12-08 · Statut : **construit** (étape 1, plan `…-distribution-01.md`, Tasks 1 à 16 ; voir « Ce qui a été construit » à la fin ; vérifications manuelles : `docs/notes/distribution-01-manual-check.md`) · Epics : #21 (Windows), #20 (macOS), #19 (mises à jour) ·
 Spec parente : `2026-10-16-tablemax-design.md` (§3 « mise à jour automatique, packaging
 macOS/Windows » prévus plus tard, §4 anti-objectifs, §5 « code portable ») · Liés : #48 (AppImage
 portable, outillage épinglé), #158 (finitions macOS), #153 (chrome de fenêtre) · Plan :
@@ -348,3 +348,36 @@ Le plan ne dépend pas des réponses ; chaque point se change par une petite PR.
 - Le découpage interne de `updates.rs` (état, planification, source), tant que la vérification
   automatique se teste avec une source factice qui compte les appels.
 - Les corrections de portabilité au cas par cas, dans les règles du §3 A (pas de test perdu).
+
+## 10. Ce qui a été construit (état au 2026-12-16)
+
+Écarts et précisions par rapport au texte ci-dessus, relevés dans le code et les pull requests de
+l'étape (aucun n'élargit ce que l'app envoie) :
+
+- **Version signée** : les paquets sont signés avec la version (`tauri signer sign --app-version`)
+  et la configuration du plugin porte `requireSignedVersion: true` : un ancien paquet signé, rejoué
+  derrière un manifeste qui annonce une version plus récente, est refusé (en plus de « pas de
+  rétrogradation » : une version qui n'est pas plus récente que celle qui tourne n'est jamais
+  proposée).
+- **Adresse du paquet** : avant tout téléchargement, l'adresse que donne le manifeste doit être
+  `https://github.com/Cemoche/tablemax/releases/download/v<version annoncée>/<fichier>` ; le client
+  HTTP n'accepte que `https` (redirections comprises). Le téléchargement est limité à 200 Mio et à
+  30 minutes, annulable ; la requête du manifeste à 30 s.
+- **Cadence** : le « au plus une fois par 24 h » se compte depuis la dernière tentative, échouée
+  comprise (un manifeste illisible n'est pas redemandé toutes les heures).
+- **Notes** : `latest.json` porte `docs/release-notes/<version>.md` (les notes écrites à la main),
+  pas une liste de titres de commits ; le dialogue les montre en texte brut.
+- **Windows** : l'installateur NSIS en mode `passive` ferme l'app et la relance lui-même (vu par le
+  test de bout en bout) ; `update_install` arrête d'abord les transferts, car le plugin termine le
+  processus sans passer par la sortie normale. **macOS** : relance par LaunchServices, avec
+  l'environnement de launchd.
+- **Publication** : le job `publish` tourne dans l'environnement `release` (relecteur obligatoire
+  sans contournement par les administrateurs ; tags `v*` couverts par un ensemble de règles) et
+  attend l'approbation du propriétaire (Actions → le run → Review deployments) ; la release est créée
+  en brouillon puis rendue publique quand tous les fichiers sont déposés.
+- **Tests de bout en bout** (`update-e2e.yml`) : build de débogage 0.0.1 → 0.0.2 d'un flux local signé
+  par une clé jetable, avec un crochet compilé en débogage seulement ; la chaîne du crochet est
+  absente du binaire de release (vérifié par `release.yml`). Linux et macOS vérifient aussi le refus
+  d'un flux signé par une autre clé ; Windows ne fait que le scénario positif.
+- **Reste à faire** : `docs/notes/distribution-01-followups.md` ; à vérifier à la main :
+  `docs/notes/distribution-01-manual-check.md`.
