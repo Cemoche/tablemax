@@ -182,18 +182,19 @@ pub struct ConnectionStore {
 /// is a [`StoreProblem`].
 struct OpenFailure {
     problem: Option<StoreProblem>,
-    error: AppError,
+    // Boxed: `AppError` plus the cause would trip clippy's `result_large_err` on `open_writable`.
+    error: Box<AppError>,
 }
 
 impl From<std::io::Error> for OpenFailure {
     fn from(e: std::io::Error) -> Self {
-        Self { problem: data_folder::io_cause(&e), error: io_err(e) }
+        Self { problem: data_folder::io_cause(&e), error: Box::new(io_err(e)) }
     }
 }
 
 impl From<rusqlite::Error> for OpenFailure {
     fn from(e: rusqlite::Error) -> Self {
-        Self { problem: data_folder::sqlite_cause(&e), error: io_err(e) }
+        Self { problem: data_folder::sqlite_cause(&e), error: Box::new(io_err(e)) }
     }
 }
 
@@ -330,7 +331,7 @@ impl ConnectionStore {
     /// uses at start).
     pub fn open(path: &Path) -> AppResult<Self> {
         let mut trace = data_folder::StartTrace::default();
-        Self::open_writable(path, None, data_folder::Waits::DEFAULT, &mut trace).map_err(|f| f.error)
+        Self::open_writable(path, None, data_folder::Waits::DEFAULT, &mut trace).map_err(|f| *f.error)
     }
 
     /// [`Self::open`], and when the store cannot be written (#593: a read-only data folder

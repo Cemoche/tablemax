@@ -21,6 +21,14 @@ tauri-build = { version = "2", features = [] }
 # purpose, in both places, and re-run `window_guard::tests` (they drive Tauri's IPC entry).
 tauri = { version = "=2.12.4", features = [] }
 tauri-plugin-dialog = "2.8"
+# Updates (updates.rs), called from Rust only: no `updater:*` permission for the webview.
+# Default features: rustls with ring (no aws-lc, no OpenSSL; re-check `cargo tree`),
+# system-proxy, and zip (the macOS archive needs it).
+tauri-plugin-updater = "2"
+# The announced version checked before it goes into a URL, and the release date written as
+# RFC 3339 (updates.rs). Both already in the tree through the updater plugin.
+semver = "1"
+time = { version = "0.3", default-features = false, features = ["formatting"] }
 # `rc`: a cached catalog is returned to the frontend as the shared `Arc` it is kept in.
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
@@ -159,6 +167,12 @@ harness = false
 # WebKitGTK runtime (#579). GTK needs the main thread, which the libtest harness keeps.
 [[test]]
 name = "ipc_real_runtime"
+harness = false
+
+# Linux, opt-in (TABLEMAX_REAL_RUNTIME=1, a display): the navigation handler on the real
+# WebKitGTK runtime (#748). Same reason for no harness.
+[[test]]
+name = "navigation_real_runtime"
 harness = false
 
 # Small, fast release binary (https://tauri.app/concept/size/#cargo-configuration).
