@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 /// behind, unwiped), and wiped when dropped, on every path (the error ones too).
 pub(crate) fn read_text_file(path: &Path, max: u64) -> io::Result<Zeroizing<String>> {
     let mut bytes = Zeroizing::new(Vec::new());
-    read_bounded_into(path, max, &mut bytes)?;
+    read_bounded_into(path, max, |_| Ok(()), &mut bytes)?;
     // Moves the buffer, no copy; the emptied `Zeroizing<Vec>` left behind holds nothing.
     match String::from_utf8(std::mem::take(&mut *bytes)) {
         Ok(text) => Ok(Zeroizing::new(text)),
@@ -44,14 +44,32 @@ pub(crate) fn read_text_file(path: &Path, max: u64) -> io::Result<Zeroizing<Stri
 /// the open's `NotFound` error, for the caller to read as "nothing recorded" or not.
 pub(crate) fn read_bounded(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    read_bounded_into(path, max, &mut bytes)?;
+    read_bounded_into(path, max, |_| Ok(()), &mut bytes)?;
     Ok(bytes)
 }
 
-/// [`read_bounded`] into `bytes` (empty), reserved from the file's length up front. On an
-/// error `bytes` is cleared, not wiped: the caller that holds a secret passes a
-/// [`Zeroizing`] one.
-fn read_bounded_into(path: &Path, max: u64, bytes: &mut Vec<u8>) -> io::Result<()> {
+/// [`read_bounded`], with `check` run on the metadata of the opened handle (`fstat`: the
+/// file a link points to) before anything is read; its error is returned as is. For
+/// config text, which is not secret.
+pub(crate) fn read_bounded_checked(
+    path: &Path,
+    max: u64,
+    check: impl FnOnce(&std::fs::Metadata) -> io::Result<()>,
+) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    read_bounded_into(path, max, check, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// [`read_bounded_checked`] into `bytes` (empty), reserved from the file's length up
+/// front. On an error `bytes` is cleared, not wiped: the caller that holds a secret
+/// passes a [`Zeroizing`] one.
+fn read_bounded_into(
+    path: &Path,
+    max: u64,
+    check: impl FnOnce(&std::fs::Metadata) -> io::Result<()>,
+    bytes: &mut Vec<u8>,
+) -> io::Result<()> {
     let mut file = open_nonblocking(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
@@ -60,6 +78,7 @@ fn read_bounded_into(path: &Path, max: u64, bytes: &mut Vec<u8>) -> io::Result<(
             "not a regular file",
         ));
     }
+    check(&meta)?;
     // One byte more than the file: `read_to_end` then sees the end without growing.
     let want = meta.len().min(max).saturating_add(1);
     bytes.reserve_exact(usize::try_from(want).unwrap_or(0));

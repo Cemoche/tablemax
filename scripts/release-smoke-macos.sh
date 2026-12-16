@@ -18,7 +18,8 @@
 #    as built (never downloaded, so without the quarantine attribute) and of a copy carrying
 #    the quarantine attribute a browser download sets.
 # 4. Only when 1 and 2 passed: the app is opened (`open`, like a double click); a window
-#    within 30 s (System Events, which needs the Accessibility permission GitHub's macOS
+#    within 30 s (the app builds it hidden and shows it when its page script starts, or after
+#    its SHOW_FALLBACK, #804; System Events, which needs the Accessibility permission GitHub's macOS
 #    runners give osascript); its stdout and stderr in the files read below (lsof); still
 #    running <seconds> (default 20) later; screenshot
 #    (screencapture); AppleScript `quit` -> the process ends within 10 s (an Apple event,
@@ -44,6 +45,7 @@ QUIT_ITEM="Quit TableMax"             # labels.quit in src/lib/macos-menu.json
 CLOSE_FALLBACK=2                      # seconds: CLOSE_FALLBACK in src-tauri/src/close_gate.rs
 READY_TIMEOUT="${TABLEMAX_SMOKE_READY_TIMEOUT:-60}" # seconds after open for the page script's stderr line (#607)
 READY_WARN_AFTER=20                   # later than this: a warning annotation (a slow first start)
+SHOW_FALLBACK=10                      # seconds: SHOW_FALLBACK in src-tauri/src/window_show.rs (WINDOW_TIMEOUT stays above it)
 WINDOW_TIMEOUT=30
 EXIT_TIMEOUT=10
 GATEKEEPER_WAIT=20
@@ -490,6 +492,9 @@ launch() {
   fi
   IFS='|' read -r count title size <<<"$win"
   ok "$1: window shown $(since "$start")s after open (System Events: $count window(s), the first named '$title', $size)"
+  if grep -q 'window shown by the fallback' "$WORK/$1.err" 2>/dev/null; then
+    info "$1: page script not started within ${SHOW_FALLBACK}s: the app's fallback showed the window (#804)"
+  fi
   capture_check "$1"
   wait_page_script "$1" "$start"
   return 0

@@ -34,8 +34,10 @@
 //!      snapshot, after which PostgreSQL refuses to make it read-write.
 //!    - MySQL / MariaDB: `SET SESSION max_execution_time` (MariaDB `max_statement_time`)
 //!      and `SET SESSION TRANSACTION READ ONLY`, then `START TRANSACTION READ ONLY`, the
-//!      query and `ROLLBACK`. `ROLLBACK` does not undo session variables and a stored
-//!      function can set them, so they are sent before every query.
+//!      query and `ROLLBACK AND NO CHAIN NO RELEASE` ([`MYSQL_ROLLBACK`]: neither a new
+//!      transaction nor a closed session, whatever the session's `completion_type`).
+//!      `ROLLBACK` does not undo session variables and a stored function can set them, so
+//!      they are sent before every query.
 //!    - SQLite: `PRAGMA query_only = ON` (it stops data writes), then the query.
 //! 4. **always ends the transaction**: `ROLLBACK` after a success, an error, a cancel or a
 //!    failed `BEGIN`, sent once more if a late cancel interrupts it; if it still fails the
@@ -85,6 +87,11 @@ pub const NO_EXECUTABLE_COMMENTS: &str =
 /// An engine this module has no read-only rules for.
 pub const ENGINE_NOT_SUPPORTED: &str = "widget queries are not supported on this engine";
 
+/// MySQL / MariaDB: a plain `ROLLBACK` follows the session's `completion_type`, which can
+/// open a new transaction at once (`CHAIN`) or close the session (`RELEASE`); this one
+/// does neither, whatever the session says (#820).
+pub const MYSQL_ROLLBACK: &str = "ROLLBACK AND NO CHAIN NO RELEASE";
+
 /// A cancel aimed at the query may land on the first `ROLLBACK` (see [`rollback`]).
 const ROLLBACK_ATTEMPTS: usize = 2;
 
@@ -96,6 +103,8 @@ struct Guard {
     begin: Option<&'static str>,
     /// Right after `begin`, inside the transaction.
     local: Vec<String>,
+    /// Ends the transaction (unused without `begin`).
+    end: &'static str,
 }
 
 fn guard(s: &dyn Session, timeout: Duration) -> AppResult<Guard> {
@@ -109,6 +118,7 @@ fn guard(s: &dyn Session, timeout: Duration) -> AppResult<Guard> {
                  set_config('idle_in_transaction_session_timeout', '{}ms', true)",
                 limit_ms(timeout.max(IDLE_LIMIT_FLOOR))
             )],
+            end: "ROLLBACK",
         },
         Dialect::MySql => {
             let limit = if s.server_version().contains("MariaDB") {
@@ -120,12 +130,14 @@ fn guard(s: &dyn Session, timeout: Duration) -> AppResult<Guard> {
                 session: vec![limit, "SET SESSION TRANSACTION READ ONLY".into()],
                 begin: Some("START TRANSACTION READ ONLY"),
                 local: vec![],
+                end: MYSQL_ROLLBACK,
             }
         }
         Dialect::Sqlite => Guard {
             session: vec!["PRAGMA query_only = ON".into()],
             begin: None,
             local: vec![],
+            end: "",
         },
         Dialect::SqlServer | Dialect::ClickHouse => {
             return Err(AppError::new(ErrorKind::Invalid, ENGINE_NOT_SUPPORTED));
@@ -276,7 +288,7 @@ async fn sequence(
     };
     let out = in_transaction(s, begin, &plan.local, sql).await;
     // Also after a failed BEGIN: the server may have opened the transaction anyway.
-    if let Err(e) = rollback(s).await {
+    if let Err(e) = rollback(s, plan.end).await {
         let _ = s.close().await;
         return Err(e);
     }
@@ -306,10 +318,10 @@ async fn query(s: &dyn Session, sql: Option<&str>) -> AppResult<Option<Statement
 /// `ROLLBACK`, sent once more when the first attempt fails while the link is up: a cancel
 /// aimed at the query can reach the server late (MySQL `KILL QUERY` over a new connection,
 /// the manager's re-sent cancels) and interrupt it.
-async fn rollback(s: &dyn Session) -> AppResult<()> {
+async fn rollback(s: &dyn Session, end: &str) -> AppResult<()> {
     let mut last = None;
     for _ in 0..ROLLBACK_ATTEMPTS {
-        match s.execute("ROLLBACK").await {
+        match s.execute(end).await {
             Ok(_) => return Ok(()),
             Err(e) => {
                 let lost = e.kind == ErrorKind::ConnectionLost;
@@ -529,12 +541,21 @@ mod tests {
         }
     }
 
+    /// What ends the transaction: MySQL / MariaDB whatever the session's
+    /// `completion_type` (#820); PostgreSQL has no such setting.
+    fn end(engine: (Dialect, &str)) -> &'static str {
+        match engine {
+            PG => "ROLLBACK",
+            _ => "ROLLBACK AND NO CHAIN NO RELEASE",
+        }
+    }
+
     /// The whole log of a run of `q` that reached its end.
     fn full_run(engine: (Dialect, &str), q: &'static str) -> Vec<&'static str> {
         let mut log = before_query(engine);
         log.push(q);
         if engine != SQLITE {
-            log.push("ROLLBACK");
+            log.push(end(engine));
         }
         log
     }
@@ -552,7 +573,7 @@ mod tests {
             prepare(&s, WIDGET_TIMEOUT).await.unwrap();
             let mut expected = before_query(engine);
             if engine != SQLITE {
-                expected.push("ROLLBACK");
+                expected.push(end(engine));
             }
             assert_eq!(s.log(), expected, "{}", engine.1);
         }
@@ -743,7 +764,7 @@ mod tests {
             assert_eq!(e.kind, ErrorKind::Cancelled);
             let log = s.log();
             assert!(!log.iter().any(|t| t == "SELECT 1"), "{log:?}");
-            assert_eq!(log.last().map(String::as_str), Some("ROLLBACK"));
+            assert_eq!(log.last().map(String::as_str), Some(end(engine)));
         }
     }
 
@@ -975,7 +996,7 @@ mod tests {
         }
         // A lost link is not retried.
         let s = Recorder::replying(MYSQL.0, MYSQL.1, |sql| match sql {
-            "ROLLBACK" => Err(err(ErrorKind::ConnectionLost)),
+            MYSQL_ROLLBACK => Err(err(ErrorKind::ConnectionLost)),
             _ => Ok(no_rows()),
         });
         let e = run(&s, "SELECT 1", WIDGET_TIMEOUT).await.unwrap_err();
@@ -993,7 +1014,7 @@ mod tests {
         let rollbacks = Arc::new(Mutex::new(0));
         let seen = rollbacks.clone();
         let s = Recorder::replying(MYSQL.0, MYSQL.1, move |sql| match sql {
-            "ROLLBACK" => {
+            MYSQL_ROLLBACK => {
                 let mut n = seen.lock().unwrap();
                 *n += 1;
                 if *n == 1 {
@@ -1008,7 +1029,7 @@ mod tests {
         let out = run(&s, "SELECT 1", WIDGET_TIMEOUT).await.unwrap();
         assert!(out.result.is_some());
         let mut expected = full_run(MYSQL, "SELECT 1");
-        expected.push("ROLLBACK");
+        expected.push(MYSQL_ROLLBACK);
         assert_eq!(s.log(), expected);
     }
 

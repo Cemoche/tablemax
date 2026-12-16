@@ -7,7 +7,9 @@
 # (HKCU\...\Uninstall\TableMax: DisplayVersion = <v>, InstallLocation under %LOCALAPPDATA%,
 # UninstallString = <InstallLocation>\uninstall.exe) and that no machine-wide (HKLM) entry
 # exists; starts the executable found in InstallLocation; expects its main window "TableMax"
-# within 30 s; waits at most 60 s after the launch for its page script's stderr line and
+# within 30 s (the app builds it hidden and shows it when its page script starts, or after its
+# 10 s fallback with the system title bar, #804: .NET's MainWindowHandle sees visible windows
+# only); waits at most 60 s after the launch for its page script's stderr line and
 # says how long it took (a warning past 20 s); expects the app still running <Seconds> later;
 # saves a screenshot of the screen; asks the window to close as a user would and expects the
 # app exited within 10 s and the window closed by its page's answer, not by close_gate's 2 s
@@ -51,6 +53,10 @@ $script:Where = if ($env:ImageOS) { "Windows ($env:ImageOS)" } else { 'Windows' 
 $script:readyFound = @()
 # Where the app's stdout and stderr go, one pair of files per launch.
 $script:Work = Join-Path ([IO.Path]::GetTempPath()) "tablemax-smoke-$PID"
+# The window shows when its page script starts, or at the app's fallback: SHOW_FALLBACK in
+# src-tauri/src/window_show.rs, which prints $ShownByFallbackLine. $WindowTimeout stays above it.
+$ShowFallback = 10
+$ShownByFallbackLine = 'window shown by the fallback'
 $WindowTimeout = 30
 $ExitTimeout = 10
 $InstallTimeout = 300    # the installer may download the WebView2 bootstrapper
@@ -191,6 +197,9 @@ function Invoke-Launch([string] $Exe, [int] $Attempt) {
     throw "no main window titled '$ProductName' within ${WindowTimeout}s (main window title: '$($app.MainWindowTitle)')"
   }
   Ok ("main window '$ProductName' shown after {0:N1}s" -f $clock.Elapsed.TotalSeconds)
+  if (@(Get-AppErr $Attempt | Where-Object { $_ -match $ShownByFallbackLine }).Count -gt 0) {
+    Info "page script not started within ${ShowFallback}s: the app's fallback showed the window, with the system title bar (#804)"
+  }
 
   # The page script's line, before anything else is judged: a slow first start is told apart
   # from a page that never started.
