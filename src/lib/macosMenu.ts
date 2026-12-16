@@ -1,7 +1,7 @@
 /**
  * The macOS application menu (built by Rust, `src-tauri/src/menu.rs`) and the page: an item
- * of ours ("Settings…") reaches the page as one event, `menu-action`, whose payload is the
- * id of a keymap action and nothing else. The page runs the handler it has for that id; an
+ * of ours ("Settings…", "Check for Updates…") reaches the page as one event, `menu-action`,
+ * whose payload is the id of a keymap action (or of a command without a key) and nothing else. The page runs the handler it has for that id; an
  * id it does not know is ignored. The backend sends the event to the focused window only,
  * and the page listens on its own window (the global `listen` receives every event whatever
  * its target). Quit is not an action of the page: Rust takes it through the close handshake
@@ -17,10 +17,20 @@ import type { KeymapActionId } from "./keymapRegistry";
 export const MENU_ACTION_EVENT = "menu-action";
 
 /**
- * The actions the menu can ask for: the values of `actions` in `macos-menu.json`
- * (macosMenu.test.ts compares the two lists), each a keymap action.
+ * Commands of the page the menu can ask for that have no shortcut, so are not keymap
+ * actions: "Check for Updates…" (the palette's `updates.check`).
  */
-export const MENU_ACTION_IDS = ["settings.open"] as const satisfies readonly KeymapActionId[];
+export const PAGE_COMMAND_IDS = ["updates.check"] as const;
+
+/**
+ * The actions the menu can ask for: the values of `actions` in `macos-menu.json`
+ * (macosMenu.test.ts compares the two lists), each a keymap action or a command of
+ * `PAGE_COMMAND_IDS`.
+ */
+export const MENU_ACTION_IDS = ["updates.check", "settings.open"] as const satisfies readonly (
+  | KeymapActionId
+  | (typeof PAGE_COMMAND_IDS)[number]
+)[];
 export type MenuActionId = (typeof MENU_ACTION_IDS)[number];
 
 /** The action a `menu-action` payload names; null for anything but `{ id: <known id> }`. */

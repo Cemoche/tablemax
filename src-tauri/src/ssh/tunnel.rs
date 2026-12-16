@@ -40,9 +40,12 @@ use russh::keys::agent::AgentIdentity;
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{ChannelStream, Disconnect};
 use tokio::net::TcpStream;
+use zeroize::Zeroizing;
 
 use super::agent::{DynAgent, connect_agent};
-use super::known_hosts::{HostKeyVerdict, KnownHosts, preferred_host_key_algorithms};
+use super::known_hosts::{
+    HostKeyCheck, HostKeySettings, HostKeyVerdict, KnownHosts, preferred_host_key_algorithms,
+};
 use super::socks::{SocksHop, SocksServer};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::manager::blocking;
@@ -101,6 +104,8 @@ pub struct SshTarget {
     pub port: u16,
     pub user: String,
     pub auth: SshAuthMaterial,
+    /// What `~/.ssh/config` sets about the host key: known_hosts files, `HostKeyAlias`.
+    pub host_keys: HostKeySettings,
 }
 
 pub struct HostKeyPolicy {
@@ -126,7 +131,7 @@ fn ssh_err(target: &SshTarget, e: impl std::fmt::Display) -> AppError {
 struct TunnelHandler {
     host: String,
     port: u16,
-    known_hosts: KnownHosts,
+    known_hosts: HostKeyCheck,
     accept_fingerprint: Option<String>,
     refusal: Arc<Mutex<Option<AppError>>>,
 }
@@ -148,7 +153,11 @@ impl TunnelHandler {
         let (known_hosts, host, port) = (self.known_hosts.clone(), self.host.clone(), self.port);
         let accept = self.accept_fingerprint.clone();
         blocking(move || {
-            let label = || host_label(&host, port);
+            // With `HostKeyAlias`, the name the key is checked and stored under.
+            let label = || match known_hosts.alias() {
+                Some(alias) => alias.to_string(),
+                None => host_label(&host, port),
+            };
             match known_hosts.verify(&host, port, &key) {
                 HostKeyVerdict::Known => Ok(()),
                 HostKeyVerdict::Unknown { fingerprint }
@@ -159,9 +168,12 @@ impl TunnelHandler {
                 HostKeyVerdict::Unknown { fingerprint } => {
                     Err(AppError::new(ErrorKind::HostKeyUnknown, fingerprint).with_host(label()))
                 }
-                HostKeyVerdict::Changed { fingerprint } => {
-                    Err(AppError::new(ErrorKind::HostKeyChanged, fingerprint).with_host(label()))
-                }
+                HostKeyVerdict::Changed {
+                    fingerprint,
+                    offending,
+                } => Err(AppError::new(ErrorKind::HostKeyChanged, fingerprint)
+                    .with_host(label())
+                    .with_offending(offending)),
                 HostKeyVerdict::Revoked { reason } => Err(AppError::new(
                     ErrorKind::Connection,
                     format!("the SSH host key is revoked: {reason}"),
@@ -592,8 +604,10 @@ async fn credentials(auth: &SshAuthMaterial) -> AppResult<Credentials> {
         SshAuthMaterial::Password(p) if p.is_empty() => Err(auth_err("ssh password required")),
         SshAuthMaterial::Password(p) => Ok(Credentials::Password(p.clone())),
         SshAuthMaterial::Key { path, passphrase } => {
-            let (path, passphrase) = (path.clone(), passphrase.clone());
-            let key = blocking(move || load_key(&path, passphrase.as_deref())).await?;
+            // The passphrase copy moved to the blocking thread is wiped when it ends.
+            let (path, passphrase) = (path.clone(), passphrase.clone().map(Zeroizing::new));
+            let key = blocking(move || load_key(&path, passphrase.as_ref().map(|p| p.as_str())))
+                .await?;
             Ok(Credentials::Key(Box::new(key)))
         }
         SshAuthMaterial::Agent => Ok(Credentials::Agent(connect_agent().await?)),
@@ -953,17 +967,27 @@ async fn establish(
     policy: &HostKeyPolicy,
     deadline: Duration,
 ) -> AppResult<Handle<TunnelHandler>> {
+    // The files and the name the ssh config gives for this host's key; a user file it
+    // names that cannot be expanded fails before anything is sent.
+    let check = policy
+        .known_hosts
+        .for_host(&target.host_keys)
+        .map_err(|reason| {
+            AppError::new(
+                ErrorKind::Connection,
+                format!("cannot verify the SSH host key: {reason}"),
+            )
+        })?;
     // Ask for the key type known_hosts records for this server, as OpenSSH does.
     let recorded = {
-        let (known_hosts, host, port) =
-            (policy.known_hosts.clone(), target.host.clone(), target.port);
-        blocking(move || Ok(known_hosts.host_key_algorithms(&host, port))).await?
+        let (check, host, port) = (check.clone(), target.host.clone(), target.port);
+        blocking(move || Ok(check.host_key_algorithms(&host, port))).await?
     };
     let refusal = Arc::new(Mutex::new(None));
     let handler = TunnelHandler {
         host: target.host.clone(),
         port: target.port,
-        known_hosts: policy.known_hosts.clone(),
+        known_hosts: check,
         accept_fingerprint: policy.accept_fingerprint.clone(),
         refusal: refusal.clone(),
     };
@@ -1079,6 +1103,7 @@ mod tests {
                 port: 22,
                 user: "u".into(),
                 auth: key,
+                host_keys: Default::default(),
             }
         );
         assert!(!target.contains("s3cret-pass"), "{target}");
@@ -2049,6 +2074,7 @@ mod tests {
             port: addr.port(),
             user: "u".into(),
             auth,
+            host_keys: Default::default(),
         }
     }
 
@@ -2468,6 +2494,21 @@ mod tests {
 
     fn key_error(path: &Path) -> AppError {
         load_key(path, None).expect_err("not a usable key")
+    }
+
+    /// #685: the key file's text is wiped on drop. Type-level: `read_text_file` answers a
+    /// `Zeroizing<String>`, so a plain `String` copy cannot come out of it by accident.
+    #[test]
+    fn key_file_text_is_held_in_a_zeroizing_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("id_text");
+        std::fs::write(&path, "not-a-real-key\n").unwrap();
+        let text: Zeroizing<String> = super::super::read_text_file(&path, KEY_FILE_MAX).unwrap();
+        assert_eq!(text.as_str(), "not-a-real-key\n");
+        // Not UTF-8: the same error as `read_to_string`, nothing returned.
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        let e = super::super::read_text_file(&path, KEY_FILE_MAX).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]

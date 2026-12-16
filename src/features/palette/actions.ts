@@ -13,6 +13,7 @@ import { useCatalog } from "../../stores/catalog";
 import { useChrome } from "../../stores/chrome";
 import { useDiagramViews } from "../../stores/diagramViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
+import { useUpdates } from "../../stores/updates";
 import { hasEditorCommand, runEditorCommand } from "../editor/editorCommands";
 import { showSidebarSegment } from "../../stores/sidebar";
 import { canGo, goBack, goForward } from "../workspace/navigation";
@@ -111,6 +112,13 @@ export const ACTIONS: Action[] = [
   { id: "connection.open", title: t.showConnections, run: (c) => c.showConnections() },
   // #117: the welcome pane's Open SQLite file…, from anywhere (no shortcut).
   { id: "connection.openSqliteFile", title: t.openSqliteFile, run: (c) => c.openSqliteFile() },
+  // Distribution plan, Task 13: a manual update check, from anywhere (no shortcut; also the
+  // macOS menu's item). Its answer shows in the update dialog.
+  {
+    id: "updates.check",
+    title: t.checkForUpdates,
+    run: () => void useUpdates.getState().checkNow({ dialog: true }),
+  },
   {
     id: "schema.change",
     title: t.changeSchema,

@@ -2,6 +2,7 @@
   "labels": {
     "app": "TableMax",
     "about": "About TableMax",
+    "checkForUpdates": "Check for Updates…",
     "settings": "Settings…",
     "services": "Services",
     "hide": "Hide TableMax",
@@ -20,6 +21,7 @@
     "zoom": "Zoom"
   },
   "actions": {
+    "checkForUpdates": "updates.check",
     "settings": "settings.open"
   },
   "accelerators": [
