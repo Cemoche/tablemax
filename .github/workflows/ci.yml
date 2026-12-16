@@ -172,7 +172,7 @@ jobs:
     # (src/lib/keymap.test.ts, frontend job) and cargo test (settings.rs, backend job).
     name: Hygiene (Claude hooks, GitHub bootstrap, release scripts, secrets)
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10 # 5 before minisign; its install can wait on a slow mirror (ci-apt-install.sh)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -184,7 +184,11 @@ jobs:
         run: bash scripts/test-claude-hooks.sh
       - name: GitHub bootstrap script (fake gh, no network)
         run: bash scripts/test-github-bootstrap.sh
-      - name: Release scripts (version check, glibc floor)
+      # minisign: the update feed tests check signatures with it, as the Release workflow does.
+      - name: System packages (minisign)
+        timeout-minutes: 5
+        run: bash scripts/ci-apt-install.sh minisign
+      - name: Release scripts (version check, glibc floor, update feed)
         run: bash scripts/test-release-scripts.sh
       - name: apt guard script test
         run: bash scripts/test-ci-apt-guard.sh
