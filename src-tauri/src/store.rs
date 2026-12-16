@@ -1444,10 +1444,12 @@ pub fn target_id(cfg: &ConnectionConfig) -> String {
 }
 
 /// Whether the row `prev` kept a secret of `kind` in the keyring: only then can the keyring
-/// hold an entry for it (#778).
+/// hold an entry for it (#778). A SQLite row never owns a database password (#849).
 fn keeps_in_keyring(prev: &ConnectionConfig, kind: SecretKind) -> bool {
     match kind {
-        SecretKind::DbPassword => prev.password_mode == PasswordMode::Keyring,
+        SecretKind::DbPassword => {
+            prev.kind != DriverKind::Sqlite && prev.password_mode == PasswordMode::Keyring
+        }
         _ => prev
             .ssh
             .as_ref()
@@ -1736,15 +1738,10 @@ impl PreviousSecrets {
     }
 }
 
-/// Whether the row of `cfg` stores a secret in the keyring: the database password in
-/// `Keyring` mode (never for SQLite) or the SSH password / passphrase in `Keyring` mode.
+/// Whether the row of `cfg` may hold any secret in the keyring: some kind it
+/// `keeps_in_keyring`. A row that holds none is deleted without a working keyring (#849).
 fn holds_keyring_secret(cfg: &ConnectionConfig) -> bool {
-    let db = cfg.kind != DriverKind::Sqlite && cfg.password_mode == PasswordMode::Keyring;
-    let ssh = cfg
-        .ssh
-        .as_ref()
-        .is_some_and(|s| s.secret_mode == PasswordMode::Keyring && s.secret_kind().is_some());
-    db || ssh
+    SecretKind::ALL.iter().any(|&kind| keeps_in_keyring(cfg, kind))
 }
 
 pub fn delete_connection(
