@@ -4,6 +4,7 @@ import { toAppError } from "../../lib/errors";
 import { hiddenParts } from "../../lib/hiddenChars";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
+import { cancelReads, pendingCancels } from "../../stores/documentTabs";
 import { tip } from "../../lib/tooltip";
 import type { AppError, DocumentQuery, ExplainResult, ObjectRef } from "../../lib/types";
 import { formatSize } from "../transfer/format";
@@ -69,9 +70,12 @@ export function ExplainPanel({ workspaceId, object, query, offset, limit, onClos
     const id = ++request.current;
     setState({ status: "running" });
     const a = args.current;
-    ipc.documentsExplain(a.workspaceId, a.object, a.query, a.offset, a.limit).then(
+    // Sent once a cancel of the collection asked before it is answered: it would stop this too.
+    const explain = () => ipc.documentsExplain(a.workspaceId, a.object, a.query, a.offset, a.limit);
+    const wait = pendingCancels(a.workspaceId, a.object);
+    (wait ? wait.then(() => (request.current === id ? explain() : null)) : explain()).then(
       (result) => {
-        if (request.current === id) setState({ status: "done", result });
+        if (result && request.current === id) setState({ status: "done", result });
       },
       (e: unknown) => {
         if (request.current !== id) return;
@@ -90,7 +94,7 @@ export function ExplainPanel({ workspaceId, object, query, offset, limit, onClos
   }, [run]);
 
   const cancel = () => {
-    void ipc.documentsCancel(workspaceId, object).catch(() => {});
+    void cancelReads(workspaceId, object).catch(() => {});
   };
 
   return (

@@ -8,8 +8,9 @@ import { useSavedQueries } from "../../stores/savedQueries";
 import { type Workspace } from "../../stores/workspaces";
 import { ContextMenu, type MenuAnchor, keyboardMenuAnchor, restoreFocusOnClose } from "../sidebar/ContextMenu";
 import { SidebarSearch } from "../sidebar/SidebarSearch";
-import { copyText, insertSql, runActiveTab } from "../sidebar/sqlActions";
+import { copyText, insertSql } from "../sidebar/sqlActions";
 import { ConfirmDialog, NameDialog } from "./Dialogs";
+import { StatusText } from "../chrome/StatusText";
 
 const S = strings.savedQueries;
 const M = strings.sqlMenu;
@@ -105,10 +106,7 @@ export function SavedQueries({ workspace }: { workspace: Workspace }) {
       label: M.run,
       run: () => {
         setNotice(null);
-        useSavedQueries
-          .getState()
-          .open(workspace.id, name)
-          .then(() => runActiveTab(workspace.id), fail);
+        useSavedQueries.getState().open(workspace.id, name, { run: true }).catch(fail);
       },
     },
     { label: M.copy, run: () => void read(name).then(copyText).catch(fail) },
@@ -133,8 +131,12 @@ export function SavedQueries({ workspace }: { workspace: Workspace }) {
             {notice}
           </p>
         )}
-        {list?.length === 0 && !loadError && <p className="px-1.5 py-1 text-text-2">{S.empty}</p>}
-        {list && list.length > 0 && shown.length === 0 && <p className="px-1.5 py-1 text-text-2">{S.noMatch}</p>}
+        <StatusText
+          text={
+            list?.length === 0 && !loadError ? S.empty : list && list.length > 0 && shown.length === 0 ? S.noMatch : null
+          }
+          className="px-1.5 py-1 text-text-2"
+        />
         {shown.length > 0 && (
           <ul>
             {shown.map((q) => (
