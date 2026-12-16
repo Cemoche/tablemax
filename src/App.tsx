@@ -10,6 +10,7 @@ import { ConnectionForm } from "./features/connections/ConnectionForm";
 import { ImportDialog } from "./features/connections/ImportDialog";
 import { ConnectionList } from "./features/connections/ConnectionList";
 import { RepairNotice } from "./features/connections/RepairNotice";
+import { DataFolderNotice } from "./features/connections/DataFolderNotice";
 import { SessionSkippedNotice } from "./features/chrome/SessionSkippedNotice";
 import { WelcomePane } from "./features/connections/WelcomePane";
 import { flowPrompts, flowTarget, lowersSsl, useConnectFlow } from "./features/connections/useConnectFlow";
@@ -329,6 +330,8 @@ function App() {
         connectError={shownConnectError}
         onEditConnection={(cfg) => showForm(cfg)}
       />
+      {/* Above every view: a data folder that cannot be written is said at start (#593). */}
+      <DataFolderNotice />
       <SessionSkippedNotice />
       <div className="flex min-h-0 flex-1">
         {workspaces.length > 0 && (

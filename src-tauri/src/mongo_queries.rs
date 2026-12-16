@@ -67,8 +67,9 @@ pub struct SavedMongoQuery {
     pub used_at: i64,
 }
 
-fn db_err(e: impl std::fmt::Display) -> AppError {
-    AppError::new(ErrorKind::Io, format!("query history: {e}"))
+/// A refused write (read-only data folder, full disk: #593) is said plainly.
+fn db_err<E: std::fmt::Display + 'static>(e: E) -> AppError {
+    crate::store::data_folder::store_error("query history", e)
 }
 
 /// Counts a recording that failed (the error itself is dropped: it never reaches a log or

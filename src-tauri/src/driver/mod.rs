@@ -15,9 +15,11 @@ pub mod processes;
 pub mod query;
 pub mod readonly;
 pub mod redis;
+pub mod retry;
 pub mod sql;
 pub mod sqlite;
 pub mod sqlserver;
+pub mod stream_budget;
 pub mod tls;
 
 use std::path::PathBuf;
@@ -269,39 +271,69 @@ pub enum RowBatch {
     Rows(Vec<Vec<CellValue>>),
 }
 
-/// Where [`Session::stream_rows`] sends its batches. A bounded channel: when it is full the
-/// driver waits (and the server with it), so a slow reader slows the read down instead of
-/// filling memory.
-pub type RowSender = tokio::sync::mpsc::Sender<RowBatch>;
+pub use stream_budget::{ByteBudget, Held, RowSender};
 
-/// Rows per `RowBatch::Rows`.
+/// Rows per `RowBatch::Rows`, at most.
 pub const STREAM_BATCH_ROWS: usize = 256;
-/// Batches a stream's channel holds: with `STREAM_BATCH_ROWS`, what may wait in memory
-/// between the driver and its reader.
+/// Bytes per `RowBatch::Rows` (cells as held, `stream_budget::row_bytes`): a batch closes
+/// at `STREAM_BATCH_ROWS` rows or once it holds this much, whichever comes first, so one
+/// batch holds at most this plus one row. The same bound as an import's batches
+/// (`bulk::MAX_BATCH_BYTES`).
+pub const STREAM_BATCH_BYTES: usize = 4 * 1024 * 1024;
+/// Batches a stream's channel holds.
 pub const STREAM_QUEUE: usize = 4;
+/// Bytes a file export keeps in flight, from the channel to the file's writer thread
+/// ([`ByteBudget`]): eight full batches, room for the channel's `STREAM_QUEUE` and the
+/// text of those being written; twice `value::MAX_EDIT_BYTES`, so any value the grid can
+/// load for editing travels without the oversized rule (a larger row goes alone).
+pub const STREAM_IN_FLIGHT_BYTES: usize = 8 * STREAM_BATCH_BYTES;
 
-/// Groups the rows of a stream into `RowBatch::Rows` of `STREAM_BATCH_ROWS` and counts them.
-#[derive(Default)]
+/// Groups the rows of a stream into `RowBatch::Rows` of at most `STREAM_BATCH_ROWS` rows
+/// and about `STREAM_BATCH_BYTES` bytes, and counts them.
 pub(crate) struct RowBuffer {
     rows: Vec<Vec<CellValue>>,
     count: u64,
+    /// Bytes of `rows`.
+    bytes: usize,
+    /// Bytes at which a batch closes.
+    max_bytes: usize,
+}
+
+impl Default for RowBuffer {
+    fn default() -> Self {
+        RowBuffer {
+            rows: Vec::new(),
+            count: 0,
+            bytes: 0,
+            max_bytes: STREAM_BATCH_BYTES,
+        }
+    }
 }
 
 impl RowBuffer {
-    /// Adds a row; returns the batch to send once it is full.
+    /// A buffer whose batches close at `max_bytes` (tests).
+    #[cfg(test)]
+    pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
+        RowBuffer {
+            max_bytes,
+            ..RowBuffer::default()
+        }
+    }
+
+    /// Adds a row; returns the batch to send once it is full (in rows or in bytes).
     pub(crate) fn push(&mut self, row: Vec<CellValue>) -> Option<RowBatch> {
+        self.bytes += stream_budget::row_bytes(&row);
         self.rows.push(row);
         self.count += 1;
-        (self.rows.len() == STREAM_BATCH_ROWS).then(|| {
-            RowBatch::Rows(std::mem::replace(
-                &mut self.rows,
-                Vec::with_capacity(STREAM_BATCH_ROWS),
-            ))
+        (self.rows.len() == STREAM_BATCH_ROWS || self.bytes >= self.max_bytes).then(|| {
+            self.bytes = 0;
+            RowBatch::Rows(std::mem::take(&mut self.rows))
         })
     }
 
     /// The last, partial batch (`None` when nothing is left).
     pub(crate) fn rest(&mut self) -> Option<RowBatch> {
+        self.bytes = 0;
         (!self.rows.is_empty()).then(|| RowBatch::Rows(std::mem::take(&mut self.rows)))
     }
 
@@ -457,8 +489,9 @@ pub trait Session: SessionBase {
         (Err(not_supported()), 0)
     }
     /// Runs one statement and sends its rows to `out` as they are read, for a file export:
-    /// `RowBatch::Columns` once, then `RowBatch::Rows` of at most `STREAM_BATCH_ROWS` rows.
-    /// No row limit, every value whole (text, JSON and bytes: `CellValue::Bytes.hex_preview`
+    /// `RowBatch::Columns` once, then `RowBatch::Rows` of at most `STREAM_BATCH_ROWS` rows
+    /// and about `STREAM_BATCH_BYTES` bytes (`RowBuffer`), each sent through `out`, which may
+    /// also wait for the batch's bytes in the reader's budget. No row limit, every value whole (text, JSON and bytes: `CellValue::Bytes.hex_preview`
     /// holds all `len * 2` digits). Returns the number of rows. A cancel through
     /// `canceller()` ends it as `Cancelled`; so does a receiver that goes away (the read
     /// stops on the server, no lock or transaction left; the session stays usable, except
@@ -1059,17 +1092,12 @@ mod tests {
         }
     }
 
-    /// With the flag on and no session yet (until Task 7 of the plan), connecting is
-    /// refused with an explanation: no panic, nothing dialed.
+    /// With the flag on, connecting reaches the driver, which dials: nothing listens on
+    /// port 1, so a `Connection` error, no panic, no secret in the message.
     #[tokio::test]
-    async fn connect_clickhouse_is_explained_until_complete() {
+    async fn connect_clickhouse_dials_with_the_flag() {
+        crate::driver::tls::install_crypto_provider();
         let params = clickhouse_params();
-        let err = clickhouse::connect_clickhouse(&params)
-            .await
-            .err()
-            .expect("no ClickHouse session yet");
-        assert_eq!(err.kind, ErrorKind::Invalid);
-        assert_eq!(err.message, "the ClickHouse driver is not complete yet");
         let on = crate::flags::AppFlags {
             clickhouse: true,
             ..Default::default()
@@ -1077,9 +1105,8 @@ mod tests {
         let err = connect_with(&params, on)
             .await
             .err()
-            .expect("no ClickHouse session yet");
-        assert_eq!(err.kind, ErrorKind::Invalid);
-        assert_eq!(err.message, "the ClickHouse driver is not complete yet");
+            .expect("nothing listens on port 1");
+        assert_eq!(err.kind, ErrorKind::Connection, "{}", err.message);
         assert!(!err.message.contains("s3cret-value"));
     }
 
@@ -1367,7 +1394,7 @@ mod tests {
             sql: "SELECT 1".into(),
             params: vec![],
         };
-        let err = StubDocuments.stream_rows(&stmt, tx).await.unwrap_err();
+        let err = StubDocuments.stream_rows(&stmt, tx.into()).await.unwrap_err();
         assert_eq!(err.kind, ErrorKind::Invalid);
         assert!(
             err.message.contains("not supported by this connection"),
@@ -1426,7 +1453,7 @@ mod tests {
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(STREAM_QUEUE);
         assert_eq!(
-            buf.finish(&tx).await.unwrap(),
+            buf.finish(&tx.clone().into()).await.unwrap(),
             2 * STREAM_BATCH_ROWS as u64 + 3
         );
         let last = rx.recv().await.unwrap();
@@ -1435,7 +1462,7 @@ mod tests {
             RowBatch::Rows((2 * STREAM_BATCH_ROWS as i64..).take(3).map(row).collect())
         );
         // Nothing left: no empty batch.
-        assert_eq!(RowBuffer::default().finish(&tx).await.unwrap(), 0);
+        assert_eq!(RowBuffer::default().finish(&tx.clone().into()).await.unwrap(), 0);
         drop(tx);
         assert!(rx.recv().await.is_none());
 
@@ -1445,9 +1472,33 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(STREAM_QUEUE);
         drop(rx);
         assert_eq!(
-            buf.finish(&tx).await.unwrap_err().kind,
+            buf.finish(&tx.into()).await.unwrap_err().kind,
             ErrorKind::Cancelled
         );
+    }
+
+    /// Wide rows close a batch on bytes, long before `STREAM_BATCH_ROWS`; a row larger
+    /// than the limit is a batch alone.
+    #[test]
+    fn row_buffer_closes_batches_on_bytes() {
+        let wide = |n: usize| vec![CellValue::Int(1), CellValue::Text("x".repeat(n))];
+        let one = stream_budget::row_bytes(&wide(1000));
+        let mut buf = RowBuffer::with_max_bytes(3 * one);
+        assert!(buf.push(wide(1000)).is_none());
+        assert!(buf.push(wide(1000)).is_none());
+        let Some(RowBatch::Rows(rows)) = buf.push(wide(1000)) else {
+            panic!("the third row fills the bytes");
+        };
+        assert_eq!(rows.len(), 3);
+        let Some(RowBatch::Rows(rows)) = buf.push(wide(100_000)) else {
+            panic!("an oversized row closes its batch at once");
+        };
+        assert_eq!(rows.len(), 1);
+        assert!(buf.rest().is_none());
+        assert_eq!(buf.count(), 4);
+        // The production limit: a batch of 10 MB values holds one row.
+        let mut buf = RowBuffer::default();
+        assert!(buf.push(wide(10 << 20)).is_some());
     }
 
     /// A key-value session that implements nothing: the trait's default bodies.

@@ -15,7 +15,11 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `Session` / `Canceller` traits and one driver per engine: `postgres.rs`
   (tokio-postgres), `mysql.rs` (mysql_async, MySQL + MariaDB; `mysql/structure.rs`: its
   `ddl_context` / `apply_ddl`), `sqlite.rs` (rusqlite),
-  shared SQL helpers `sql.rs`, TLS settings `tls.rs`; `mongo/` (official `mongodb` crate,
+  shared SQL helpers `sql.rs`, TLS settings `tls.rs`, `retry.rs` (`until_through`: a
+  `ROLLBACK` or a settings restore refused as cancelled by a late cancel is sent again for
+  up to `INTERRUPTED_BOUND`, then the caller closes the connection; MySQL / MariaDB grid
+  commits, imports and structure commits also stop their `KILL QUERY`s before it, #815);
+  `mongo/` (official `mongodb` crate,
   read only, in every build: no write API is called, checked by source-scan tests in
   `query.rs`, `info.rs` and `explain.rs`; `options.rs`: client options and SSH refusals; `bson_value.rs`:
   BSON → cells, relaxed / canonical / shell document formats; `input.rs`: query bar input,
@@ -67,12 +71,18 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   keywords per engine; MySQL executable comments, hints and `INTO OUTFILE` refused), sends
   its settings around it (PostgreSQL: limits local to a `READ ONLY` transaction, nothing at
   session level; MySQL / MariaDB: session limit and read-only default, then a `READ ONLY`
-  transaction; SQLite: `query_only`), always ends with `ROLLBACK` (a failed one closes the
-  session as lost) and caps rows at `boards::MAX_WIDGET_ROWS`; `prepare` checks the
+  transaction; SQLite: `query_only`), always ends with `ROLLBACK` (one refused as cancelled
+  is sent again for up to `ROLLBACK_BOUND`; still failing, the session is closed as lost;
+  `run_marked` clears the caller's in-statement flag before it, so the manager's cancel
+  stops there, #688) and caps rows at `boards::MAX_WIDGET_ROWS`; `prepare` checks the
   settings once. The manager classifies the SQL first (`safety::classify`).
   `Session::stream_rows` (file exports): every row of one statement, values whole (bytes
-  too), sent in `RowBatch`es of `STREAM_BATCH_ROWS` through a bounded channel; reads only,
-  cancellable, and a reader that goes away stops the read on the server.
+  too), sent in `RowBatch`es of at most `STREAM_BATCH_ROWS` rows or `STREAM_BATCH_BYTES`
+  (plus one row) through a `RowSender`: a channel bounded in batches and, for an export, in
+  bytes (`stream_budget::ByteBudget`, `STREAM_IN_FLIGHT_BYTES`, taken by the driver and given
+  back by the file's writer thread once the batch's text is written; a row larger than the
+  budget goes alone); reads only, cancellable, and a reader that goes away (channel or
+  budget closed) stops the read on the server.
   `bulk.rs` + `Session::insert_batches` (file imports; no command reaches it yet): rows from
   a bounded channel written by multi-row `INSERT`s in one transaction, all or nothing.
   Values are always bound parameters, names quoted (`sql.rs`), a NUL byte in a name
@@ -129,7 +139,19 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   of its `ALL_SQL`), stopped by `users_cancel` with each statement's own cancel.
 - `store.rs` — `ConnectionStore`: local SQLite `app.db` (connections without secrets).
   Migrations are appended to `MIGRATIONS` (never edited or reordered) and stay additive;
-  a `user_version` higher than the build knows is left alone.
+  a `user_version` higher than the build knows is left alone. Pending migrations run in one
+  `BEGIN IMMEDIATE` transaction, which is also the start's write check (rolled back when
+  nothing is pending). `store/data_folder.rs` (#593): a store that cannot be written at start
+  (read-only folder or file, full disk, locked) is opened read-only (`open_or_degraded`:
+  tables of pending migrations as empty TEMP tables, `query_only`), one that cannot be read
+  is replaced by an empty one in memory; its lock waits are wall-clock bounded
+  (`wait_for_locks`: SQLite's `busy_timeout` counts only the pauses it asked for, which
+  last much longer on macOS and Windows) and each step is traced (`StartTrace`, logged when
+  the start is degraded); the file is never written, every change is refused
+  (`ensure_writable` before the keyring or any file next to the store), and
+  `data_folder_notice` answers every window, every time. A degraded read only adds whole new
+  tables, so a migration must only create tables and indexes (a test enforces it). Store write errors go through `data_folder::store_error` (plain read-only / disk-full
+  refusals).
 - `boards.rs` — metrics boards: wire types, shared limits (`src/lib/board-limits.json`),
   validation of a whole board (every widget query one read in the connection's dialect
   with the check `board_query` repeats, `check_widget_sql`; bounds, overlaps; SQL Server
@@ -200,6 +222,9 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   and parameters are the frontend contract.
 - `error.rs` — `AppError`; `value.rs` — typed cell values.
 - `windows.rs` — `WindowRegistry` (open windows, last focused, labels `main`, `window-1`…).
+  `window_show.rs` — every window is built hidden (`commands::build_window`) and shown when its
+  page script reports in (`window_ready`), or after `SHOW_FALLBACK` (10 s) with the system
+  decorations if it was frameless, so it can be closed without its page (#804; `ShowGate`).
   `window_guard.rs` — the window guard in front of the whole command table: a workspace
   belongs to the window that opened it (`SessionManager::open_workspace_for`, closed with
   its window by `close_owned_by`), and a call whose JSON arguments contain, anywhere, the id
