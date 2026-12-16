@@ -586,6 +586,51 @@ test("switching_views_keeps_page_and_query: Table / JSON / Tree, kept per tab, b
   useDocumentTabs.setState({ docViews: {} });
 });
 
+test("docs.cycleView (#738): Alt+V cycles Table / JSON / Tree, announces the view, moves the focus to it", async () => {
+  useChrome.setState({ tableViews: {} });
+  useDocumentTabs.setState({ docViews: {} });
+  await setup(paidDocs);
+  const views = screen.getByRole("radiogroup", { name: S.viewMode.label });
+  const [table, json, tree] = within(views).getAllByRole("radio");
+  // The hint of each segment and its aria-keyshortcuts show the live key.
+  expect(table).toHaveAttribute("aria-keyshortcuts", "Alt+V");
+  press({ code: "KeyV", key: "v", altKey: true });
+  expect(json).toHaveAttribute("aria-checked", "true");
+  expect(json).toHaveFocus();
+  expect(screen.getByRole("region", { name: S.json.label })).toBeInTheDocument();
+  expect(await screen.findByText(S.viewMode.shown(S.viewMode.json))).toBeInTheDocument();
+  press({ code: "KeyV", key: "v", altKey: true });
+  expect(tree).toHaveAttribute("aria-checked", "true");
+  expect(await screen.findByText(S.viewMode.shown(S.viewMode.tree))).toBeInTheDocument();
+  press({ code: "KeyV", key: "v", altKey: true });
+  expect(table).toHaveAttribute("aria-checked", "true");
+  expect(await screen.findByText(S.viewMode.shown(S.viewMode.table))).toBeInTheDocument();
+  expect(useDocumentTabs.getState().docViews.t1).toBeUndefined();
+  // The same page throughout.
+  expect(ipc.documentsPage).toHaveBeenCalledTimes(1);
+  useDocumentTabs.setState({ docViews: {} });
+});
+
+test("docs.cycleView (#738): inert in the filter field, and in the Structure view", async () => {
+  useChrome.setState({ tableViews: {} });
+  useDocumentTabs.setState({ docViews: {} });
+  vi.mocked(ipc.collectionInfo).mockResolvedValue(structureInfo);
+  await setup(paidDocs);
+  // jsdom has no isContentEditable (the bar's CodeMirror inputs): a plain text field stands in.
+  const field = document.body.appendChild(document.createElement("input"));
+  field.focus();
+  act(() => {
+    field.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, cancelable: true, code: "KeyV", key: "v", altKey: true }));
+  });
+  field.remove();
+  expect(useDocumentTabs.getState().docViews.t1).toBeUndefined();
+  press({ code: "Digit2", key: "2", altKey: true });
+  await screen.findByRole("table", { name: C.indexes.table });
+  press({ code: "KeyV", key: "v", altKey: true });
+  expect(useDocumentTabs.getState().docViews.t1).toBeUndefined();
+  useChrome.setState({ tableViews: {} });
+});
+
 test("filter_by_value_appends_condition_and_runs: from a table cell's menu, through the bar's Find", async () => {
   useDocumentTabs.setState({ docViews: {} });
   await setup(paidDocs);

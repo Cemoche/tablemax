@@ -26,6 +26,7 @@ pub mod traffic;
 pub mod transfer;
 pub mod value;
 pub mod window_guard;
+pub mod window_show;
 pub mod windows;
 
 use std::sync::Arc;
@@ -100,10 +101,13 @@ pub fn run() {
             );
             app.manage(close_gate::CloseGate::default());
             app.manage(windows::WindowRegistry::default());
+            // Windows are built hidden and shown when their page reports in (#804).
+            app.manage(window_show::ShowGate::default());
             // The main window, built here rather than by Tauri (`"create": false`), last so
             // its page finds the state managed: with the saved title bar from its first frame
             // (its page told which, `build_window`) and the saved interface size before the
-            // page shows.
+            // page shows. Built hidden: shown when its page script reports in, or by the
+            // fallback (`window_show`).
             let saved = settings::load(&dir.join("settings.json"));
             let config = commands::main_window_config(&app.config().app.windows, &saved)
                 .ok_or("tauri.conf.json has no window labelled \"main\"")?;
@@ -147,6 +151,10 @@ pub fn run() {
             commands::documents_page,
             commands::documents_count,
             commands::documents_fields,
+            commands::keyspace_list,
+            commands::keys_scan,
+            commands::key_info,
+            commands::key_delete,
             commands::document_get,
             commands::documents_cancel,
             commands::documents_explain,
@@ -242,6 +250,9 @@ pub fn on_window_event<R: tauri::Runtime>(window: &tauri::Window<R>, event: &tau
         tauri::WindowEvent::Destroyed => {
             window.state::<windows::WindowRegistry>().destroyed(window.label());
             window.state::<close_gate::CloseGate>().forget(window.label());
+            if let Some(gate) = window.try_state::<window_show::ShowGate>() {
+                gate.forget(window.label());
+            }
             // In a task: closing waits for connections (bounded). Every close is
             // attempted; a failed one has nobody left to be shown to.
             let (app, label) = (window.app_handle().clone(), window.label().to_string());
