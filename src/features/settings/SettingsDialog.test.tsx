@@ -1133,3 +1133,54 @@ test("text_field_key_note (#377): every text-field combination of a row is named
   expect(buttons[1].getAttribute("aria-describedby")).toBe(notes[1].id);
   expect(buttons[2].getAttribute("aria-describedby")).toBe(notes[2].id);
 });
+
+test("settings_updates_group_reflects_and_sets_policy: auto is checked, ask and off are not; a change saves the policy", async () => {
+  const { __resetUpdatesForTests, useUpdates } = await import("../../stores/updates");
+  __resetUpdatesForTests();
+  const U = strings.updates;
+  vi.mocked(ipc.updateStatus).mockResolvedValue({ policy: "ask", lastCheck: null, askNow: true, currentVersion: "1.2.3" });
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, updateCheck: "ask" } });
+  setup();
+  const group = screen.getByRole("region", { name: U.group });
+  const box = within(group).getByRole("checkbox", { name: U.autoCheck });
+  expect(box).not.toBeChecked();
+  expect(box).toHaveAccessibleDescription(U.autoCheckHint);
+  expect(await within(group).findByText(U.neverChecked)).toBeInTheDocument();
+  // The question of the second launch is answered by the setting too.
+  useUpdates.setState({ question: true });
+  await userEvent.click(box);
+  expect(box).toBeChecked();
+  expect(vi.mocked(ipc.settingsSet).mock.calls.slice(-1)[0]?.[0].updateCheck).toBe("auto");
+  expect(useUpdates.getState().question).toBe(false);
+  await userEvent.click(box);
+  expect(box).not.toBeChecked();
+  expect(vi.mocked(ipc.settingsSet).mock.calls.slice(-1)[0]?.[0].updateCheck).toBe("off");
+  act(() => useSettings.setState({ settings: { ...DEFAULT_SETTINGS, updateCheck: "auto" } }));
+  expect(box).toBeChecked();
+  act(() => useSettings.setState({ settings: { ...DEFAULT_SETTINGS, updateCheck: "off" } }));
+  expect(box).not.toBeChecked();
+});
+
+test("check_now_shows_up_to_date: Check Now reads the manifest, says the version is the latest and when it checked", async () => {
+  const { __resetUpdatesForTests, useUpdates } = await import("../../stores/updates");
+  __resetUpdatesForTests();
+  const U = strings.updates;
+  vi.mocked(ipc.updateStatus).mockResolvedValue({ policy: "off", lastCheck: null, askNow: false, currentVersion: "1.2.3" });
+  let answer!: (v: null) => void;
+  vi.mocked(ipc.updateCheck).mockReturnValue(new Promise((r) => (answer = r)));
+  setup();
+  const group = screen.getByRole("region", { name: U.group });
+  await userEvent.click(within(group).getByRole("button", { name: U.checkNow }));
+  expect(ipc.updateCheck).toHaveBeenCalledWith(true);
+  expect(await within(group).findByText(U.checking)).toBeInTheDocument();
+  vi.mocked(ipc.updateStatus).mockResolvedValue({ policy: "off", lastCheck: 1_700_000_000_000, askNow: false, currentVersion: "1.2.3" });
+  await act(async () => answer(null));
+  expect(await within(group).findByRole("status")).toHaveTextContent(U.upToDate("1.2.3"));
+  expect(await within(group).findByText(/^Last checked: (?!Never)/)).toBeInTheDocument();
+  // Up to date: no dialog over the settings.
+  expect(useUpdates.getState().dialog).toBeNull();
+
+  vi.mocked(ipc.updateCheck).mockRejectedValue({ kind: "connection", message: "offline" });
+  await userEvent.click(within(group).getByRole("button", { name: U.checkNow }));
+  expect(await within(group).findByRole("alert")).toHaveTextContent(U.checkFailed("offline"));
+});
