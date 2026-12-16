@@ -361,9 +361,10 @@ pub fn dispatch<R: Runtime>(app: &AppHandle<R>, item_id: &str) {
     }
 }
 
-/// The handler of the app's menu events.
+/// The handler of the app's menu events. Contained (`panics`): a panic drops that one menu
+/// action, the app runs on.
 pub fn on_menu_event<R: Runtime>(app: &AppHandle<R>, event: MenuEvent) {
-    dispatch(app, event.id().as_ref());
+    crate::panics::contain("menu event handler", || (), || dispatch(app, event.id().as_ref()));
 }
 
 /// The menu of [`build`]; when it cannot be built, an empty one and a line on stderr. The

@@ -11,6 +11,7 @@ pub mod manager;
 pub mod menu;
 pub mod migrate;
 pub mod mongo_queries;
+pub mod panics;
 pub mod peer;
 pub mod private_fs;
 pub mod relay;
@@ -41,6 +42,7 @@ use crate::window_guard::GuardedCommands;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    panics::install_hook();
     // The clock of the page-script line (`close_gate::page_script_notice`).
     close_gate::since_app_start();
     driver::tls::install_crypto_provider();
@@ -50,75 +52,7 @@ pub fn run() {
         // File pickers are opened from Rust only (`commands::file_pick`): no dialog
         // permission is granted to the webview.
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
-            let dir = app.path().app_data_dir()?;
-            // Before anything opens the data: an install from an earlier identifier keeps its
-            // connections, settings and queries. A failure leaves the old directory intact.
-            let moved_from = match migrate::migrate_data_dir(&dir, migrate::PREVIOUS_IDENTIFIERS) {
-                Ok(migrate::Outcome::Moved { from, left, .. }) => {
-                    if left > 0 {
-                        eprintln!(
-                            "tablemax: moved data from {} ({left} entries already existed and stayed there)",
-                            from.display()
-                        );
-                    }
-                    Some(from)
-                }
-                Ok(migrate::Outcome::NothingToDo) => None,
-                Err(e) => {
-                    eprintln!("tablemax: could not move the previous data directory: {e}");
-                    None
-                }
-            };
-            // Owner-only data directory and files, whatever created them before (an earlier
-            // version, the webview, a script) and after the move above, which keeps modes.
-            for problem in private_fs::secure_data_dir(&dir) {
-                eprintln!("tablemax: could not make private: {problem}");
-            }
-            settings::remove_stale_temp_files(&dir);
-            let store = ConnectionStore::open(&dir.join("app.db"))?;
-            if let Some(from) = moved_from
-                && let Err(e) = migrate::rebase_sqlite_paths(&store, &from, &dir)
-            {
-                eprintln!("tablemax: could not update SQLite paths after the move: {}", e.message);
-            }
-            // Before any command: the saved queries of a connection delete the app did not
-            // live to finish go back to their connection, or away with it.
-            for problem in saved_queries::recover_parked(&dir.join("queries"), |id| store.exists(id)) {
-                eprintln!("tablemax: could not recover saved queries: {problem}");
-            }
-            let known_hosts = KnownHosts {
-                system: app
-                    .path()
-                    .home_dir()
-                    .ok()
-                    .map(|home| home.join(".ssh").join("known_hosts")),
-                app: dir.join("known_hosts"),
-            };
-            app.manage(
-                SessionManager::new(Arc::new(store), Arc::new(KeyringSecretStore), known_hosts)
-                    .with_queries_dir(dir.join("queries")),
-            );
-            app.manage(close_gate::CloseGate::default());
-            app.manage(windows::WindowRegistry::default());
-            // Windows are built hidden and shown when their page reports in (#804).
-            app.manage(window_show::ShowGate::default());
-            // The main window, built here rather than by Tauri (`"create": false`), last so
-            // its page finds the state managed: with the saved title bar from its first frame
-            // (its page told which, `build_window`) and the saved interface size before the
-            // page shows. Built hidden: shown when its page script reports in, or by the
-            // fallback (`window_show`).
-            let saved = settings::load(&dir.join("settings.json"));
-            let config = commands::main_window_config(&app.config().app.windows, &saved)
-                .ok_or("tauri.conf.json has no window labelled \"main\"")?;
-            let main = commands::build_window(app.handle(), &config)?;
-            app.state::<windows::WindowRegistry>().opened(main.label());
-            commands::apply_window_zoom(&main, &saved);
-            // On macOS the Dock's Quit, Apple events, log out, restart and shut down ask the
-            // pages first, as ⌘Q does (`terminate.rs`); elsewhere this does nothing.
-            terminate::install(app.handle());
-            Ok(())
-        })
+        .setup(setup)
         // Closing a window waits for its page to flush its session (`on_window_event`).
         .on_window_event(on_window_event)
         // A reloaded page leaves nothing open behind it (`on_page_load`).
@@ -231,13 +165,99 @@ pub fn run() {
         });
 }
 
+/// `setup`'s hook: [`start`], contained (`panics`). A panic there is the start's failure: the
+/// app cannot run without the state it manages, and Tauri ends it (no window, nothing to lose).
+fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    panics::contain("app setup", || Err("the app could not start".into()), || start(app))
+}
+
+/// What the app does before its first window: its data directory, its state, its main window.
+fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = app.path().app_data_dir()?;
+    // Before anything opens the data: an install from an earlier identifier keeps its
+    // connections, settings and queries. A failure leaves the old directory intact.
+    let moved_from = match migrate::migrate_data_dir(&dir, migrate::PREVIOUS_IDENTIFIERS) {
+        Ok(migrate::Outcome::Moved { from, left, .. }) => {
+            if left > 0 {
+                eprintln!(
+                    "tablemax: moved data from {} ({left} entries already existed and stayed there)",
+                    from.display()
+                );
+            }
+            Some(from)
+        }
+        Ok(migrate::Outcome::NothingToDo) => None,
+        Err(e) => {
+            eprintln!("tablemax: could not move the previous data directory: {e}");
+            None
+        }
+    };
+    // Owner-only data directory and files, whatever created them before (an earlier
+    // version, the webview, a script) and after the move above, which keeps modes.
+    for problem in private_fs::secure_data_dir(&dir) {
+        eprintln!("tablemax: could not make private: {problem}");
+    }
+    settings::remove_stale_temp_files(&dir);
+    let store = ConnectionStore::open(&dir.join("app.db"))?;
+    if let Some(from) = moved_from
+        && let Err(e) = migrate::rebase_sqlite_paths(&store, &from, &dir)
+    {
+        eprintln!("tablemax: could not update SQLite paths after the move: {}", e.message);
+    }
+    // Before any command: the saved queries of a connection delete the app did not
+    // live to finish go back to their connection, or away with it.
+    for problem in saved_queries::recover_parked(&dir.join("queries"), |id| store.exists(id)) {
+        eprintln!("tablemax: could not recover saved queries: {problem}");
+    }
+    let known_hosts = KnownHosts {
+        system: app
+            .path()
+            .home_dir()
+            .ok()
+            .map(|home| home.join(".ssh").join("known_hosts")),
+        app: dir.join("known_hosts"),
+    };
+    app.manage(
+        SessionManager::new(Arc::new(store), Arc::new(KeyringSecretStore), known_hosts)
+            .with_queries_dir(dir.join("queries")),
+    );
+    app.manage(close_gate::CloseGate::default());
+    app.manage(windows::WindowRegistry::default());
+    // Windows are built hidden and shown when their page reports in (#804).
+    app.manage(window_show::ShowGate::default());
+    // The main window, built here rather than by Tauri (`"create": false`), last so
+    // its page finds the state managed: with the saved title bar from its first frame
+    // (its page told which, `build_window`) and the saved interface size before the
+    // page shows. Built hidden: shown when its page script reports in, or by the
+    // fallback (`window_show`).
+    let saved = settings::load(&dir.join("settings.json"));
+    let config = commands::main_window_config(&app.config().app.windows, &saved)
+        .ok_or("tauri.conf.json has no window labelled \"main\"")?;
+    let main = commands::build_window(app.handle(), &config)?;
+    app.state::<windows::WindowRegistry>().opened(main.label());
+    commands::apply_window_zoom(&main, &saved);
+    // On macOS the Dock's Quit, Apple events, log out, restart and shut down ask the
+    // pages first, as ⌘Q does (`terminate.rs`); elsewhere this does nothing.
+    terminate::install(app.handle());
+    Ok(())
+}
+
 /// What every window event does (`run`'s `on_window_event`; also `tests/macos_terminate.rs`).
 /// Closing a window waits for its page to flush its session (see `close_gate`, one gate per
 /// window); a 2 s fallback closes anyway, unless the page holds the close while it asks
 /// about pending grid changes. The registry follows the open windows and their focus; a
 /// destroyed window leaves neither an entry nor a gate behind, and what it held is closed:
 /// its workspaces, SQL sessions, transfers and tunnels.
+///
+/// Contained (`panics`): a panic leaves the event as Tauri would handle it alone (a close
+/// request goes through, as the gate's fallback would let it), and the app runs on. On a
+/// destroyed window, the close of what it held is attempted even when the bookkeeping before
+/// it panicked.
 pub fn on_window_event<R: tauri::Runtime>(window: &tauri::Window<R>, event: &tauri::WindowEvent) {
+    panics::contain("window event handler", || (), || window_event(window, event));
+}
+
+fn window_event<R: tauri::Runtime>(window: &tauri::Window<R>, event: &tauri::WindowEvent) {
     match event {
         tauri::WindowEvent::CloseRequested { api, .. } => {
             if close_gate::on_close_requested(window) {
@@ -248,11 +268,13 @@ pub fn on_window_event<R: tauri::Runtime>(window: &tauri::Window<R>, event: &tau
             window.state::<windows::WindowRegistry>().focused(window.label());
         }
         tauri::WindowEvent::Destroyed => {
-            window.state::<windows::WindowRegistry>().destroyed(window.label());
-            window.state::<close_gate::CloseGate>().forget(window.label());
-            if let Some(gate) = window.try_state::<window_show::ShowGate>() {
-                gate.forget(window.label());
-            }
+            panics::contain("window event handler", || (), || {
+                window.state::<windows::WindowRegistry>().destroyed(window.label());
+                window.state::<close_gate::CloseGate>().forget(window.label());
+                if let Some(gate) = window.try_state::<window_show::ShowGate>() {
+                    gate.forget(window.label());
+                }
+            });
             // In a task: closing waits for connections (bounded). Every close is
             // attempted; a failed one has nobody left to be shown to.
             let (app, label) = (window.app_handle().clone(), window.label().to_string());
@@ -276,9 +298,12 @@ pub fn on_page_load<R: tauri::Runtime>(
     webview: &tauri::Webview<R>,
     payload: &tauri::webview::PageLoadPayload<'_>,
 ) {
-    if releases_the_window(payload.event()) {
-        page_started(&webview.window());
-    }
+    // Contained (`panics`): WebKitGTK calls this from a C signal, where a panic would abort.
+    panics::contain("page load handler", || (), || {
+        if releases_the_window(payload.event()) {
+            page_started(&webview.window());
+        }
+    });
 }
 
 /// Whether a page load event releases what its window held ([`on_page_load`]): only
@@ -326,15 +351,36 @@ pub fn page_started<R: tauri::Runtime>(window: &tauri::Window<R>) {
 /// answered "terminate" and the system ends the process (`applicationWillTerminate:`, then
 /// `RunEvent::Exit`); Tauri's own exit is held so that the two do not race, and comes back
 /// after `terminate::SYSTEM_EXIT_GRACE` should the system not end the process.
+///
+/// Contained (`panics`): a panic while deciding on an exit request holds a request of ours
+/// (`code: Some`, a Quit) — the windows stay with their pages and edits, each still closes
+/// through its gate, and Tauri's own request once the last one is gone (`code: None`) is not
+/// held, so the app still ends.
 pub fn on_run_event<R: tauri::Runtime>(app: &tauri::AppHandle<R>, event: &tauri::RunEvent) -> bool {
+    let held = panics::contain(
+        "run event handler",
+        || matches!(event, tauri::RunEvent::ExitRequested { code, .. } if exit_held_on_panic(*code)),
+        || run_event(app, event),
+    );
+    if held && let tauri::RunEvent::ExitRequested { api, .. } = event {
+        api.prevent_exit();
+    }
+    held
+}
+
+/// Whether an exit request whose handling panicked is held ([`on_run_event`]): a request of
+/// ours (`Some` code), not Tauri's own once the last window is gone.
+fn exit_held_on_panic(code: Option<i32>) -> bool {
+    code.is_some()
+}
+
+/// [`on_run_event`]'s body: whether to hold the event (an exit request), and what it does.
+fn run_event<R: tauri::Runtime>(app: &tauri::AppHandle<R>, event: &tauri::RunEvent) -> bool {
     let mut held = false;
-    if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+    if let tauri::RunEvent::ExitRequested { code, .. } = event {
         let open = windows::open_windows(app);
         held = close_gate::exit_requested(*code, &open)
             || terminate::exit_through_the_system(app, *code);
-        if held {
-            api.prevent_exit();
-        }
     }
     // No partial export file outlives the app: running transfers are flagged cancelled and
     // their part files removed.
@@ -358,6 +404,14 @@ mod tests {
     fn only_a_page_that_starts_releases_its_window() {
         assert!(releases_the_window(PageLoadEvent::Started));
         assert!(!releases_the_window(PageLoadEvent::Finished));
+    }
+
+    /// A panic while deciding on an exit request holds a Quit of ours, never Tauri's own
+    /// request once the last window is gone (the app would never end).
+    #[test]
+    fn a_panicking_exit_decision_holds_only_our_requests() {
+        assert!(exit_held_on_panic(Some(0)));
+        assert!(!exit_held_on_panic(None));
     }
 
     /// The hook is installed on the app and asks `releases_the_window` before releasing.
