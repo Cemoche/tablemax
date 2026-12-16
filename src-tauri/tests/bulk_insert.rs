@@ -173,7 +173,7 @@ impl Fx {
     async fn read_whole(&self, sql: &str) -> Vec<Vec<Option<String>>> {
         let (tx, mut rx) = mpsc::channel(STREAM_QUEUE);
         let (s, stmt) = (self.s.clone(), plain(sql));
-        let task = tokio::spawn(async move { s.stream_rows(&stmt, tx).await });
+        let task = tokio::spawn(async move { s.stream_rows(&stmt, tx.into()).await });
         let mut out = Vec::new();
         while let Some(batch) = rx.recv().await {
             if let RowBatch::Rows(rows) = batch {

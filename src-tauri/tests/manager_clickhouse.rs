@@ -1,0 +1,191 @@
+//! `SessionManager` with a ClickHouse connection (Task 7 of the ClickHouse plan): what a
+//! workspace reports, and the sidebar reads through the manager. Requires the test
+//! databases and the `clickhouse` flag (`eval "$(bash scripts/test-dbs.sh env)"` sets it).
+mod common;
+
+use std::sync::Arc;
+
+use tablemax_lib::driver::query::FilterCombine;
+use tablemax_lib::driver::tls::{SslConfig, SslMode, TlsState};
+use tablemax_lib::driver::{Dialect, DriverKind, ObjectKind, ObjectRef, RowCount};
+use tablemax_lib::manager::SessionManager;
+use tablemax_lib::secrets::MemorySecretStore;
+use tablemax_lib::ssh::known_hosts::KnownHosts;
+use tablemax_lib::store::{ConnectionConfig, ConnectionStore, EnvTag, PasswordMode};
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    mgr: SessionManager,
+    id: String,
+}
+
+/// A manager with one saved ClickHouse connection to `url` (`database` as given).
+async fn fixture(url: &str, database: Option<String>) -> Fixture {
+    let p = common::params_from_url(url, DriverKind::ClickHouse);
+    let dir = tempfile::tempdir().unwrap();
+    let store = ConnectionStore::open(&dir.path().join("app.db")).unwrap();
+    let mgr = SessionManager::new(
+        Arc::new(store),
+        Arc::new(MemorySecretStore::new()),
+        KnownHosts {
+            system: None,
+            app: dir.path().join("known_hosts"),
+        },
+    );
+    let cfg = ConnectionConfig {
+        id: String::new(),
+        name: "ch".into(),
+        color: "#888".into(),
+        env_tag: EnvTag::Local,
+        kind: DriverKind::ClickHouse,
+        host: p.host.clone(),
+        port: p.port,
+        user: p.user.clone(),
+        database,
+        sqlite_path: None,
+        password_mode: PasswordMode::Keyring,
+        group: None,
+        ssl: SslConfig {
+            mode: SslMode::Disable,
+            ..Default::default()
+        },
+        ssh: None,
+        safe_mode: None,
+        mongo: None,
+        redis: None,
+    };
+    let saved = mgr
+        .save_connection(cfg, p.password.clone(), None)
+        .await
+        .unwrap_or_else(|e| panic!("save: {:?} {}", e.kind, e.message));
+    Fixture {
+        _dir: dir,
+        mgr,
+        id: saved.id,
+    }
+}
+
+#[tokio::test]
+async fn open_workspace_reports_clickhouse_capabilities_and_database() {
+    for url in common::clickhouse_urls() {
+        // Configured, and asked from the server (`currentDatabase()`) when not.
+        for database in [Some("tablemax_test".to_string()), None] {
+            let f = fixture(&url, database.clone()).await;
+            let ws = f
+                .mgr
+                .open_workspace(&f.id, None, None, None)
+                .await
+                .unwrap_or_else(|e| panic!("open: {:?} {}", e.kind, e.message));
+            assert_eq!(ws.dialect, Some(Dialect::ClickHouse));
+            assert!(!ws.capabilities.grid_editing);
+            assert!(ws.capabilities.sql_editor);
+            assert!(ws.capabilities.throughput);
+            assert!(!ws.capabilities.database_switch);
+            assert!(ws.server_version.starts_with("ClickHouse "), "{}", ws.server_version);
+            assert_eq!(ws.security.tls, TlsState::Off);
+            assert!(!ws.security.ssh_tunnel);
+            match database {
+                Some(db) => assert_eq!(ws.database, Some(db)),
+                None => assert!(
+                    ws.database.as_deref().is_some_and(|d| !d.is_empty()),
+                    "{:?}",
+                    ws.database
+                ),
+            }
+            f.mgr.close_workspace(&ws.workspace_id).await.unwrap();
+        }
+    }
+}
+
+/// The sidebar reads (databases, objects, catalog) and the table count. Grid pages need
+/// `table_info`, which comes with Task 8 (its tests extend this one).
+#[tokio::test]
+async fn sidebar_and_page_through_the_manager() {
+    for url in common::clickhouse_urls() {
+        let f = fixture(&url, Some("tablemax_test".into())).await;
+        let ws = f
+            .mgr
+            .open_workspace(&f.id, None, None, None)
+            .await
+            .unwrap()
+            .workspace_id;
+        let table = format!("tmx_ch_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        // Created by the test's own client (the SQL tab comes with Task 9).
+        create(&url, &table).await;
+
+        let schemas = f
+            .mgr
+            .on_browse_any(&ws, |b| async move { b.base().list_schemas().await })
+            .await
+            .unwrap();
+        assert!(schemas.iter().any(|s| s == "tablemax_test"));
+        let objs = f
+            .mgr
+            .on_browse_any(&ws, |b| async move { b.base().list_objects(None).await })
+            .await
+            .unwrap();
+        let ours = objs.iter().find(|o| o.name == table).expect("listed");
+        assert_eq!(ours.kind, ObjectKind::Table);
+        let obj = ObjectRef {
+            schema: Some("tablemax_test".into()),
+            name: table.clone(),
+        };
+        let count = f
+            .mgr
+            .table_count(&ws, &obj, &[], FilterCombine::And, 1)
+            .await
+            .unwrap();
+        assert_eq!(count, RowCount::Exact(3));
+        let cat = f.mgr.catalog(&ws, None, true).await.unwrap();
+        assert!(cat.tables.iter().any(|t| t.name == table));
+
+        drop_table(&url, &table).await;
+        f.mgr.close_workspace(&ws).await.unwrap();
+    }
+}
+
+/// Runs `sql` as the test's owner through the transport.
+async fn owner(url: &str, sql: &str) {
+    use tablemax_lib::driver::clickhouse::http::{ChRequest, Chunk, HttpClient, HttpTarget, abort_pair};
+    use tablemax_lib::relay::Route;
+    let p = common::params_from_url(url, DriverKind::ClickHouse);
+    let c = HttpClient::new(HttpTarget {
+        route: Route {
+            host: p.host.clone(),
+            port: p.port,
+            traffic: Arc::default(),
+            tunnel: None,
+        },
+        tls: None,
+        host: p.host,
+        port: p.port,
+        user: p.user,
+        password: p.password,
+    })
+    .unwrap();
+    let req = ChRequest {
+        sql: sql.into(),
+        params: Vec::new(),
+        settings: Vec::new(),
+        query_id: format!("tablemax-{}", uuid::Uuid::new_v4()),
+        database: None,
+        session: None,
+        retry_safe: false,
+    };
+    let signal = abort_pair().1;
+    let mut resp = c.send(&req, &signal).await.unwrap();
+    while let Chunk::Data(_) = resp.next_chunk(&signal).await.unwrap() {}
+}
+
+async fn create(url: &str, table: &str) {
+    owner(
+        url,
+        &format!("CREATE TABLE tablemax_test.{table} (id UInt64) ENGINE = MergeTree ORDER BY id"),
+    )
+    .await;
+    owner(url, &format!("INSERT INTO tablemax_test.{table} VALUES (1), (2), (3)")).await;
+}
+
+async fn drop_table(url: &str, table: &str) {
+    owner(url, &format!("DROP TABLE IF EXISTS tablemax_test.{table} SYNC")).await;
+}
