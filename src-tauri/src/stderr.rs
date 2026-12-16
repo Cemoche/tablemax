@@ -85,7 +85,8 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
+    // `/dev/full` exists on Linux only (macOS has no such device).
+    #[cfg(target_os = "linux")]
     #[test]
     fn full_stderr_does_not_panic() {
         // SAFETY: points the child process's own descriptor 2 at `/dev/full`, where every
