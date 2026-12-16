@@ -192,6 +192,14 @@ test("actions show their effective shortcut: a custom one replaces the default",
   expect(item(strings.palette.action.reloadCatalog).querySelector("kbd")).toBeNull();
 });
 
+test("no_shortcut: an action whose entry is empty shows no key in the palette (#432)", async () => {
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "query.new": "" } } });
+  await openActions();
+  const dialog = await screen.findByRole("dialog");
+  const row = within(dialog).getByText(strings.palette.action.newQuery).closest("[cmdk-item]") as HTMLElement;
+  expect(row.querySelector("kbd")).toBeNull();
+});
+
 test("Escape closes and Mod+P toggles", async () => {
   const user = await open(MOD_P);
   await screen.findByRole("dialog");

@@ -1,8 +1,9 @@
 /**
  * "Reload without the session" (RootErrorBoundary, #700): a one-shot flag that survives the
  * page reload (session storage: per window, gone with it) and is read once by the next start.
- * Set, `restoreSession` opens nothing and leaves the saved session on disk as it is until the
- * user changes something. A storage that is unavailable means the flag is simply not set.
+ * Set, `restoreSession` opens nothing and the page writes no session while it lives
+ * (`useSessionSkipped`, #735): the saved one stays on disk as it is and comes back at the next
+ * start. A storage that is unavailable means the flag is simply not set.
  */
 const KEY = "tablemax.skipSessionOnce";
 

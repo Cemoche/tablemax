@@ -1893,3 +1893,70 @@ async fn structure_editing_stays_off_until_activated() {
         app.close().await.unwrap();
     }
 }
+
+/// Issue #687: the plan of dropping a UNIQUE constraint says how many partitions carry a
+/// copy (all levels), a table with no partition or no partitioning says 0, and the server
+/// drops every copy with the parent's constraint but refuses to drop one on a partition.
+#[tokio::test]
+async fn dropping_a_constraint_of_a_partitioned_table_counts_the_partitions() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        for sql in [
+            "CREATE TABLE {pt} (id int, k int, a int, CONSTRAINT pt_a_key UNIQUE (a, k)) PARTITION BY RANGE (k)",
+            "CREATE TABLE {pt1} PARTITION OF {pt} FOR VALUES FROM (0) TO (10)",
+            "CREATE TABLE {pt2} PARTITION OF {pt} FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (k)",
+            "CREATE TABLE {pt2a} PARTITION OF {pt2} FOR VALUES FROM (10) TO (15)",
+            "CREATE TABLE {p0} (id int, k int, a int, CONSTRAINT p0_a_key UNIQUE (a, k)) PARTITION BY RANGE (k)",
+            "CREATE TABLE {plain} (id int, a int, CONSTRAINT plain_a_key UNIQUE (a))",
+        ] {
+            let mut sql = sql.to_string();
+            for n in ["pt", "pt1", "pt2", "pt2a", "p0", "plain"] {
+                sql = sql.replace(&format!("{{{n}}}"), &db.q(n));
+            }
+            db.exec(&sql).await;
+        }
+        let noted = |table: &'static str, index: &'static str| {
+            let db = &db;
+            async move {
+                let (_, plan) = db.plan(table, &[drop_index(index)]).await;
+                plan.notes
+                    .into_iter()
+                    .find_map(|n| match n {
+                        DdlNote::ConstraintDropped { partitions, .. } => Some(partitions),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("no ConstraintDropped note on {table}"))
+            }
+        };
+        // Two partitions and one sub-partition: every level counts.
+        assert_eq!(noted("pt", "pt_a_key").await, 3);
+        assert_eq!(noted("p0", "p0_a_key").await, 0);
+        assert_eq!(noted("plain", "plain_a_key").await, 0);
+
+        // On a partition the copy is the parent's: the editor refuses it with the reason
+        // before any SQL, and the server refuses it too.
+        let info = db.raw.table_info(&db.obj("pt1")).await.unwrap();
+        let copy = info.indexes.iter().find(|i| i.name == "pt1_a_k_key").unwrap();
+        assert_eq!(copy.owner.as_ref().map(|o| o.kind), Some(IndexOwnerKind::ParentIndex));
+        let e = db
+            .plan_on(&*db.s, "pt1", &[drop_index("pt1_a_k_key")])
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid, "{e:?}");
+        assert!(e.message.contains("is part of index"), "{e:?}");
+        let e = db
+            .raw
+            .execute(&format!("ALTER TABLE {} DROP CONSTRAINT pt1_a_k_key", db.q("pt1")))
+            .await
+            .unwrap_err();
+        assert!(e.message.contains("cannot drop inherited constraint"), "{e:?}");
+
+        // The commit drops the constraint and its index on all three descendants.
+        let o = db.commit("pt", &[drop_index("pt_a_key")]).await.unwrap();
+        assert!(applied(&o), "{o:?}");
+        for t in ["pt", "pt1", "pt2", "pt2a"] {
+            let info = db.raw.table_info(&db.obj(t)).await.unwrap();
+            assert!(info.indexes.is_empty(), "{t}: {:?}", info.indexes);
+        }
+    }
+}

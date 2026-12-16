@@ -43,6 +43,7 @@ export function noteText(note: DdlNote): string {
         shownName(String(note.index)),
         shownName(String(note.constraint)),
         note.exclusion === true,
+        typeof note.partitions === "number" ? note.partitions : 0,
       );
     default:
       return c.notes.unknown(shownName(String((note as { kind: unknown }).kind)));

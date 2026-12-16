@@ -45,7 +45,7 @@ const press = (init: KeyboardEventInit) =>
 beforeEach(() => {
   vi.resetAllMocks();
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
-  useFlags.setState({ mongodb: false, sqlserver: false, redis: false, clickhouse: false });
+  useFlags.setState({ sqlserver: false, redis: false, clickhouse: false });
   useConnections.setState({ items: [{ id: "c1", name: "Mongo", kind: "mongoDb" } as ConnectionConfig] });
   useDocumentTabs.setState({ tabs: {}, queries: {} });
 });
@@ -54,8 +54,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-test("a collection tab is a DocumentTab, with the MongoDB flag and the documents capability", () => {
-  useFlags.setState({ mongodb: true });
+test("mongo_visible_without_flag: a collection tab is a DocumentTab with every experimental flag off (#76)", () => {
   const ws = mongo();
   useWorkspaces.setState({ workspaces: [ws], activeWorkspaceId: "w1" });
   render(<WorkspaceView workspace={ws} />);
@@ -64,25 +63,15 @@ test("a collection tab is a DocumentTab, with the MongoDB flag and the documents
   expect(screen.queryByTestId("sql-grid")).toBeNull();
 });
 
-test("without the flag nothing of it shows, connected or restored", () => {
-  const ws = mongo();
-  useWorkspaces.setState({ workspaces: [ws], activeWorkspaceId: "w1" });
-  const r = render(<WorkspaceView workspace={ws} />);
-  expect(screen.queryByTestId("document-tab")).toBeNull();
-  expect(screen.queryByTestId("sql-grid")).toBeNull();
-  r.unmount();
-  // A restored workspace: no capabilities yet, its driver says documents.
+test("a restored collection tab (no capabilities yet, its driver says documents) is never the SQL grid", () => {
   const restored = mongo({ id: "restored:x", status: "disconnected", capabilities: undefined });
   useWorkspaces.setState({ workspaces: [restored], activeWorkspaceId: "restored:x" });
   render(<WorkspaceView workspace={restored} />);
-  expect(screen.queryByTestId("document-tab")).toBeNull();
-  expect(screen.queryByRole("search", { name: strings.documents.queryBar })).toBeNull();
-  expect(screen.queryByRole("button", { name: strings.queryHistory.button })).toBeNull();
+  expect(screen.queryByTestId("sql-grid")).toBeNull();
   expect(screen.getByText(strings.session.disconnected)).toBeInTheDocument();
 });
 
 test("Mod+S commits nothing on a collection tab", () => {
-  useFlags.setState({ mongodb: true });
   const commit = vi.fn(async () => true);
   usePendingChanges.setState({ commit });
   const ws = mongo();

@@ -1147,3 +1147,28 @@ test("export_saves_the_whole_shown_diagram_from_the_toolbar", async () => {
   // The tab's own status line is untouched.
   expect(status()).toHaveTextContent(S.counts(12, 5));
 });
+
+test("a_big_model_is_built_in_slices_with_laying_out_and_cancel", async () => {
+  // Enough links for many slices (#800): the model is built after the render, a slice per task.
+  const read = deferred<SchemaGraph>();
+  vi.mocked(ipc.schemaGraph).mockReturnValue(read.promise);
+  render(<DiagramTab workspace={ws()} tab={TAB} />);
+  expect(status()).toHaveTextContent(S.reading);
+  await act(async () => read.resolve(graph(12, 20_000)));
+  // The status region (the same element since the read) says it; the one-go build never ran.
+  expect(status()).toHaveTextContent(C.layingOut);
+  expect(buildModel).not.toHaveBeenCalled();
+  expect(runLayout).not.toHaveBeenCalled();
+  fireEvent.click(button(S.cancel));
+  expect(status()).toHaveTextContent(C.layoutCancelled);
+  // Nothing goes on: no layout starts after the cancelled build.
+  await new Promise((r) => setTimeout(r, 50));
+  expect(runLayout).not.toHaveBeenCalled();
+  expect(status()).toHaveTextContent(C.layoutCancelled);
+  // Retry builds it again, then lays it out.
+  fireEvent.click(button(S.retry));
+  expect(status()).toHaveTextContent(C.layingOut);
+  await waitFor(() => expect(status()).toHaveTextContent(S.counts(12, 20_000)), { timeout: 20_000 });
+  expect(runLayout).toHaveBeenCalledTimes(1);
+  expect(ipc.schemaGraph).toHaveBeenCalledTimes(1);
+}, 60_000);

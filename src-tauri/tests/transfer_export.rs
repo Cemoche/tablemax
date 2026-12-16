@@ -1004,7 +1004,11 @@ async fn export_sql_round_trips() {
 // ---------------------------------------------------------------------------------------
 
 /// A sink that blocks the job's task at its first progress event, until released: the
-/// stream behind it stalls as on a stuck disk.
+/// stream behind it stalls as on a stuck disk. Released by `release`, or when the test
+/// drops it (a failed test unwinds), never by a time limit (#587). It blocks through
+/// `block_in_place`: the `stalled` signal it sends just before wakes the test into this
+/// worker's LIFO slot, which no other worker may steal, so a plain blocking wait could
+/// starve the test until the wait ended.
 struct Stall {
     sink: EventSink,
     events: mpsc::UnboundedReceiver<TransferEvent>,
@@ -1022,7 +1026,7 @@ fn stall() -> Stall {
         let _ = events_tx.send(e);
         if first_progress && let Some(rx) = release_rx.lock().unwrap().take() {
             let _ = stalled_tx.send(());
-            let _ = rx.recv_timeout(Duration::from_secs(60));
+            let _ = tokio::task::block_in_place(|| rx.recv());
         }
     });
     Stall {
