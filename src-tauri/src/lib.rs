@@ -6,6 +6,7 @@ pub mod error;
 pub mod flags;
 pub mod history;
 pub mod import;
+pub mod ipc_boundary;
 pub mod manager;
 pub mod menu;
 pub mod migrate;
@@ -39,6 +40,8 @@ use crate::window_guard::GuardedCommands;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // The clock of the page-script line (`close_gate::page_script_notice`).
+    close_gate::since_app_start();
     driver::tls::install_crypto_provider();
     // The application menu, on macOS only (`menu.rs`): elsewhere the builder comes back
     // untouched.
@@ -159,6 +162,10 @@ pub fn run() {
             commands::documents_page,
             commands::documents_count,
             commands::documents_fields,
+            commands::keyspace_list,
+            commands::keys_scan,
+            commands::key_info,
+            commands::key_delete,
             commands::document_get,
             commands::documents_cancel,
             commands::documents_explain,
@@ -372,6 +379,28 @@ mod tests {
         assert!(hook.contains("page_started(&webview.window());"), "{hook}");
     }
 
+    /// A line that opens an inline module: an optional visibility (`pub`, `pub(crate)`,
+    /// `pub(super)`, `pub(in …)`), then `mod name {`.
+    fn opens_module(line: &str) -> bool {
+        let line = line.trim();
+        let rest = match line.strip_prefix("pub") {
+            Some(r) if r.starts_with(' ') => r.trim_start(),
+            Some(r) if r.starts_with('(') => r.find(')').map_or(line, |i| r[i + 1..].trim_start()),
+            _ => line,
+        };
+        rest.starts_with("mod ") && line.ends_with('{')
+    }
+
+    #[test]
+    fn opens_module_sees_every_visibility() {
+        for yes in ["mod x {", "pub mod x {", "pub(crate) mod x {", "pub(super) mod x {", "    pub(in crate::a) mod x {"] {
+            assert!(opens_module(yes), "{yes}");
+        }
+        for no in ["mod x;", "pub mod x;", "// mod x {", "/// pub(crate) mod x {", "model {", "pub model {"] {
+            assert!(!opens_module(no), "{no}");
+        }
+    }
+
     /// Every unit test that builds a Tauri app sits in a module kept off Windows, where it
     /// would stop the whole lib test binary from starting (see `mock_app` below, #753).
     #[test]
@@ -400,7 +429,7 @@ mod tests {
                     let before: Vec<&str> = source[..at].lines().collect();
                     let module = before
                         .iter()
-                        .rposition(|l| l.trim_start().starts_with("mod ") && l.trim_end().ends_with('{'))
+                        .rposition(|l| opens_module(l))
                         .unwrap_or_else(|| panic!("{}: a mock app outside a test module", path.display()));
                     let gate = module.checked_sub(1).map(|i| before[i].trim());
                     assert!(

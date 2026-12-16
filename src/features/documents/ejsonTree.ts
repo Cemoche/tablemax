@@ -315,7 +315,11 @@ export function stringHead(src: string, span: Span, max: number): { text: string
       j += 2;
     }
   }
-  return { text: out, cut: j < last };
+  const cut = j < last;
+  // A cut must not leave half of a surrogate pair (it would draw as a replacement character).
+  const end = out.charCodeAt(out.length - 1);
+  if (cut && end >= 0xd800 && end <= 0xdbff) out = out.slice(0, -1);
+  return { text: out, cut };
 }
 
 /** A listing of a container's children: the first ones, how many in all, where the next starts. */
@@ -464,12 +468,110 @@ const INT64_MAX = 2n ** 63n - 1n;
 function numberType(raw: string): BsonType {
   if (/[.eE]/.test(raw)) return "double";
   if (raw.length > 20) return "double";
+  if (raw === "-0") return "double"; // no integer type holds a negative zero
   const n = BigInt(raw);
   if (n > INT64_MAX || n < -INT64_MAX - 1n) return "double";
   return n > INT32_MAX || n < -INT32_MAX - 1n ? "int64" : "integer";
 }
 
-/** The wrapper type of an object span, with its members; null for a plain document. */
+const HEX24 = /^[0-9a-fA-F]{24}$/;
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})$/;
+const INTEGER = /^-?\d{1,20}$/;
+const DECIMAL = /^(?:-?Infinity|NaN|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)$/;
+const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+const SUBTYPE = /^[0-9a-fA-F]{1,2}$/;
+const UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+const UINT32 = /^\d{1,10}$/;
+
+const INT32_MIN = -(2n ** 31n);
+const INT64_MIN = -(2n ** 63n);
+const inRange = (s: string, lo: bigint, hi: bigint) => INTEGER.test(s) && BigInt(s) >= lo && BigInt(s) <= hi;
+
+/** The decoded text of a string span; null for any other kind. The caller's span is within WRAPPER_MAX. */
+const textOf = (src: string, v: Span | null | undefined) => (v && v.kind === "string" ? stringValue(src, v) : null);
+
+/** The members of an object span when its keys are exactly `keys` (any order), else null. */
+function exactMembers(src: string, span: Span, keys: readonly string[]): Record<string, Span> | null {
+  if (span.kind !== "object") return null;
+  const { children, total } = childrenOf(src, span, keys.length + 1);
+  if (total !== keys.length) return null;
+  const out: Record<string, Span> = Object.create(null);
+  for (const c of children) {
+    if (!keys.includes(c.key) || c.key in out) return null;
+    out[c.key] = c.value;
+  }
+  return out;
+}
+
+const rawOf = (src: string, v: Span) => src.slice(v.start, v.end);
+
+/**
+ * Whether `members` (the object's first members, at most 3) are exactly the wrapper `key` with
+ * the shape MongoDB Extended JSON v2 gives it. Every check reads at most the wrapper's own text
+ * (an object over WRAPPER_MAX never gets here), so the work per value stays bounded (#616).
+ */
+function shapeIsValid(src: string, key: string, members: Child[]): boolean {
+  const v = members[0].value;
+  if (key === "$code") {
+    if (members.length === 2) {
+      if (members[1].key !== "$scope" || members[1].value.kind !== "object") return false;
+    } else if (members.length !== 1) return false;
+    return v.kind === "string";
+  }
+  if (members.length !== 1) return false;
+  switch (key) {
+    case "$oid":
+      return HEX24.test(textOf(src, v) ?? "");
+    case "$date": {
+      if (v.kind === "string") return ISO_DATE.test(stringValue(src, v));
+      const m = exactMembers(src, v, ["$numberLong"]);
+      return !!m && inRange(textOf(src, m.$numberLong) ?? "", INT64_MIN, INT64_MAX);
+    }
+    case "$numberLong":
+      return inRange(textOf(src, v) ?? "", INT64_MIN, INT64_MAX);
+    case "$numberInt":
+      return inRange(textOf(src, v) ?? "", INT32_MIN, INT32_MAX);
+    case "$numberDouble":
+    case "$numberDecimal":
+      return DECIMAL.test(textOf(src, v) ?? "");
+    case "$uuid":
+      return UUID.test(textOf(src, v) ?? "");
+    case "$symbol":
+      return v.kind === "string";
+    case "$minKey":
+    case "$maxKey":
+      return v.kind === "number" && rawOf(src, v) === "1";
+    case "$undefined":
+      return v.kind === "true";
+    case "$timestamp": {
+      const m = exactMembers(src, v, ["t", "i"]);
+      if (!m) return false;
+      return [m.t, m.i].every((n) => n.kind === "number" && UINT32.test(rawOf(src, n)) && Number(rawOf(src, n)) <= 0xffffffff);
+    }
+    case "$binary": {
+      const m = exactMembers(src, v, ["base64", "subType"]);
+      return !!m && BASE64.test(textOf(src, m.base64) ?? "\0") && SUBTYPE.test(textOf(src, m.subType) ?? "");
+    }
+    case "$regularExpression": {
+      const m = exactMembers(src, v, ["pattern", "options"]);
+      return !!m && m.pattern.kind === "string" && m.options.kind === "string";
+    }
+    case "$dbPointer": {
+      const m = exactMembers(src, v, ["$ref", "$id"]);
+      if (!m || m.$ref.kind !== "string") return false;
+      const id = exactMembers(src, m.$id, ["$oid"]);
+      return !!id && HEX24.test(textOf(src, id.$oid) ?? "");
+    }
+  }
+  return false;
+}
+
+/**
+ * The wrapper type of an object span, with its members; null for a plain document: one that
+ * is not exactly a wrapper's keys with the value shapes of MongoDB Extended JSON v2 (`{"$oid": 5}`
+ * is a document with a field named `$oid`). A wrapper is told by its first key. The legacy
+ * `{"$binary": "…", "$type": "…"}` form is not read: it is a plain document too.
+ */
 function wrapperOf(src: string, span: Span): { type: BsonType; members: Child[] } | null {
   if (span.kind !== "object" || span.end - span.start > WRAPPER_MAX) return null;
   const { children } = childrenOf(src, span, 3);
@@ -477,9 +579,7 @@ function wrapperOf(src: string, span: Span): { type: BsonType; members: Child[] 
   if (!first) return null;
   // An own key only: "constructor" or "__proto__" is a field, not Object.prototype's.
   const type = Object.prototype.hasOwnProperty.call(WRAPPERS, first.key) ? WRAPPERS[first.key] : undefined;
-  if (!type) return null;
-  // {"$code", "$scope"} and {"$binary": "…", "$type": "…"} (legacy) have two members.
-  if (children.length > (first.key === "$code" ? 2 : 1)) return null;
+  if (!type || !shapeIsValid(src, first.key, children)) return null;
   return { type, members: children };
 }
 
@@ -512,7 +612,7 @@ function wrapperText(src: string, type: BsonType, members: Child[]): { shown: st
     const t = memberOf(src, inner, "t");
     const i = memberOf(src, inner, "i");
     const text = `${t ? src.slice(t.start, t.end) : "?"}, ${i ? src.slice(i.start, i.end) : "?"}`;
-    return { shown: text, copy: raw };
+    return { shown: shownText(text), copy: raw };
   }
   if (type === "binary" && inner.kind === "object") {
     const b = memberOf(src, inner, "base64");
@@ -565,7 +665,7 @@ export function valueInfo(src: string, span: Span, index?: TokenIndex | null): V
           if (sub === "04" || sub === "4" || sub === "03" || sub === "3") type = "uuid";
         }
         const off = NOT_FILTERABLE[type] ? S.valueMenu.notFilterable(S.types[type]) : null;
-        return { type, container: false, shown: wrapperText(src, type, w.members).shown, filterOff: off };
+        return { type, container: false, shown: wrapperText(src, w.type, w.members).shown, filterOff: off };
       }
       const n = childrenOf(src, span, 0, index).total;
       return { type: "document", container: true, shown: S.tree.fields(n), filterOff: tooBig };

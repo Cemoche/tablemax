@@ -137,7 +137,7 @@ export function installFakeBackend(scenario: FakeScenario): void {
 
   const answers: Record<string, (a: Json) => unknown> = {
     // Window and app
-    app_flags: () => ({ mongodb: false, sqlserver: false, redis: false, clickhouse: false }),
+    app_flags: () => ({ sqlserver: false, redis: false, clickhouse: false }),
     app_version: () => "0.0.0-layout",
     window_ready: () => ({ label: "main", openConnection: null }),
     window_is_maximized: () => false,
@@ -190,6 +190,7 @@ export function installFakeBackend(scenario: FakeScenario): void {
         serverVersion: "PostgreSQL 17.2",
         database: cfg!.database ?? "app",
         security: { tls: "unknown", sshTunnel: false },
+        target: `target-${a.connectionId}`,
       };
     },
     workspace_close: () => null,
