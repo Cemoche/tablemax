@@ -3,6 +3,9 @@
 # Usage:
 #   bash scripts/release-smoke.sh glibc <max> <file.deb|file.AppImage>...
 #       no ELF file inside needs a glibc symbol newer than <max> (e.g. 2.35)
+#   bash scripts/release-smoke.sh licence <file.deb|file.AppImage>...
+#       the JetBrains Mono OFL text is a readable, non-empty file at
+#       usr/share/doc/tablemax/JetBrainsMono-OFL.txt inside each package (#384)
 #   bash scripts/release-smoke.sh deb <file.deb> [image]
 #       installs it with apt in a clean container (default ubuntu:24.04) and checks that
 #       every library of /usr/bin/tablemax resolves (needs docker)
@@ -69,6 +72,28 @@ cmd_glibc() {
   return "$status"
 }
 
+# The OFL asks that the licence travel with the font: it must be a plain readable file in the
+# package, where Debian keeps documentation (/usr/share/doc/<package>/).
+cmd_licence() {
+  [[ $# -gt 0 ]] || die "licence: no package given"
+  local tmp status=0 file
+  tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' RETURN
+  for file in "$@"; do
+    local dest rel="usr/share/doc/tablemax/JetBrainsMono-OFL.txt"
+    dest="$tmp/$(basename "$file")"
+    extract "$file" "$dest"
+    [[ "$file" != *.AppImage ]] || dest="$dest/squashfs-root" # what --appimage-extract creates
+    if [[ -f "$dest/$rel" && ! -L "$dest/$rel" && -r "$dest/$rel" && -s "$dest/$rel" ]] \
+      && grep -q 'SIL OPEN FONT LICENSE' "$dest/$rel"; then
+      echo "ok   $(basename "$file"): $rel is present and readable"
+    else
+      echo "FAIL $(basename "$file"): $rel is missing, empty or not the OFL text"
+      status=1
+    fi
+  done
+  return "$status"
+}
+
 cmd_deb() {
   local file="$1" image="${2:-ubuntu:24.04}"
   [[ -f "$file" ]] || die "no such file: $file"
@@ -126,8 +151,9 @@ cmd_appimage_here() {
 
 case "${1:-}" in
   glibc) shift; [[ $# -ge 2 ]] || die "usage: glibc <max> <package>..."; cmd_glibc "$@" ;;
+  licence) shift; cmd_licence "$@" ;;
   deb) shift; [[ $# -ge 1 ]] || die "usage: deb <file.deb> [image]"; cmd_deb "$@" ;;
   appimage) shift; [[ $# -ge 1 ]] || die "usage: appimage <file.AppImage> [seconds] [image]"; cmd_appimage "$@" ;;
   appimage-here) shift; cmd_appimage_here "$@" ;;
-  *) sed -n '2,14p' "$0" >&2; exit 2 ;;
+  *) sed -n '2,16p' "$0" >&2; exit 2 ;;
 esac

@@ -124,6 +124,7 @@ use super::meta::{
 };
 use super::query::{SqlParam, Statement, is_binary};
 use super::readonly::MYSQL_ROLLBACK;
+use super::retry;
 use super::sql::{qualified, quote_ident};
 use super::tls::{
     SslConfig, SslMode, TlsState, certificate_error, load_files, native_roots, off_runtime,
@@ -327,6 +328,11 @@ impl Canceller for MyCanceller {
     }
 }
 
+/// `sql` on an established session, its result dropped; the error mapped
+/// ([`map_err`]). What [`retry::until_through`] sends.
+async fn drop_on(conn: &mut Conn, sql: &str) -> AppResult<()> {
+    conn.query_drop(sql).await.map_err(|e| map_err(&e, true))
+}
 /// Server refusals met while connecting, by number (the text follows `lc_messages`, and the
 /// two servers number differently, so the union of both lists): none of them is fixed by a
 /// password, so they are `Connection`, not `Query` (nor `Auth`: no password prompt).
@@ -2199,8 +2205,8 @@ impl MySession {
     /// Neither the bound values (user data) nor the statement outlive a [`Self::run_prepared`]:
     /// cleared in one round trip (the variables first: a failed `DEALLOCATE` cannot skip
     /// them). `run_bound` runs it once the statement's cancel settled, so no `KILL QUERY`
-    /// is aimed at it (`apply` after each statement of its transaction); retried once for
-    /// one that still landed. Best effort.
+    /// is aimed at it (`apply` after each statement of its transaction); sent again while
+    /// a `KILL QUERY` still refuses it ([`retry::until_through`]). Best effort.
     async fn clear_prepared(conn: &mut Conn, params: usize, prepared: bool) {
         let clear: Vec<String> = std::iter::once(SQL_VAR.to_string())
             .chain(param_vars(params))
@@ -2210,13 +2216,7 @@ impl MySession {
         if prepared {
             sql.push_str(&format!("; DEALLOCATE PREPARE {STMT_NAME}"));
         }
-        for _ in 0..2 {
-            match conn.query_drop(sql.as_str()).await {
-                Ok(()) => return,
-                Err(e) if map_err(&e, true).kind == ErrorKind::ConnectionLost => return,
-                Err(_) => {}
-            }
-        }
+        let _ = retry::until_through(conn, &sql, |c, t| Box::pin(drop_on(c, t))).await;
     }
 
     /// Runs `sql` and reads everything it sends: every result set in order, then its final
@@ -2478,18 +2478,19 @@ impl MySession {
         let out = self
             .apply_tx(conn, json_cache, stmts, expect_one, my_seq)
             .await;
+        // The transaction is over: no cancel is aimed at the restore (#815).
+        self.stop_cancels(my_seq).await;
         let restore = format!(
             "SET SESSION innodb_lock_wait_timeout = {LOCK_WAIT_VAR}, {LOCK_WAIT_VAR} = NULL"
         );
-        // Retried once: a late `KILL QUERY` may interrupt the first attempt.
-        for _ in 0..2 {
-            if self.lost.load(Ordering::SeqCst) {
-                break;
-            }
-            match conn.query_drop(restore.as_str()).await {
-                Ok(()) => break,
-                Err(e) => self.note_loss(&live(e)),
-            }
+        if !self.lost.load(Ordering::SeqCst)
+            && let Err(e) =
+                retry::until_through(conn, &restore, |c, t| Box::pin(drop_on(c, t))).await
+        {
+            // Not restored: the session would keep the commit's short lock wait for the
+            // user's later statements. Lost, so `apply` drops the connection.
+            self.note_loss(&e);
+            self.lost.store(true, Ordering::SeqCst);
         }
         out
     }
@@ -2536,7 +2537,7 @@ impl MySession {
                 result = Err(AppError::new(ErrorKind::Cancelled, "query cancelled"));
             }
             if let Err(halt) = dml::record(i, expect_one[i], result, &mut affected) {
-                self.rollback(conn).await;
+                self.rollback(conn, my_seq).await;
                 return halt.into_result();
             }
         }
@@ -2544,25 +2545,35 @@ impl MySession {
             Ok(()) => Ok(dml::applied(affected)),
             Err(e) => {
                 let err = live(e);
-                self.rollback(conn).await;
+                self.rollback(conn, my_seq).await;
                 dml::commit_failed(affected, err)
             }
         }
     }
 
-    /// Retried once (a `KILL QUERY` that arrived late may interrupt the first attempt). An
-    /// open transaction must never outlive `apply`: if both attempts fail the session is
-    /// flagged lost, and `apply` then drops the connection (the server aborts the
-    /// transaction).
-    async fn rollback(&self, conn: &mut Conn) {
-        for _ in 0..2 {
-            match conn.query_drop(MYSQL_ROLLBACK).await {
-                Ok(()) => return,
-                Err(e) if map_err(&e, true).kind == ErrorKind::ConnectionLost => break,
-                Err(_) => {}
-            }
+    /// Ends `apply`'s transaction. Its statements are over, so cancels stop first
+    /// ([`Self::stop_cancels`]): the manager re-sends its cancel until `apply` returns, and
+    /// nothing is left for it to stop (#815; MySQL 8.4 and MariaDB 11.4 do not refuse a
+    /// `ROLLBACK` for a `KILL QUERY`, see [`retry`]). A `ROLLBACK` refused as cancelled all
+    /// the same is sent again ([`retry::until_through`]). An open transaction must never
+    /// outlive `apply`: when the `ROLLBACK` does not get through, the session is flagged
+    /// lost and `apply` drops the connection (the server aborts the transaction).
+    async fn rollback(&self, conn: &mut Conn, my_seq: u64) {
+        self.stop_cancels(my_seq).await;
+        let sent =
+            retry::until_through(conn, MYSQL_ROLLBACK, |c, t| Box::pin(drop_on(c, t))).await;
+        if sent.is_err() {
+            self.lost.store(true, Ordering::SeqCst);
         }
-        self.lost.store(true, Ordering::SeqCst);
+    }
+
+    /// Statement sequence `seq` sends nothing more a cancel should stop (only what ends
+    /// it: `ROLLBACK`, settings put back): `running` is cleared, so a cancel sends no
+    /// `KILL QUERY` any more, and one already on its way is waited for (bounded) before
+    /// anything else is sent. Whether a `KILL QUERY` was delivered for `seq`.
+    async fn stop_cancels(&self, seq: u64) -> bool {
+        self.canceller.running.store(false, Ordering::SeqCst);
+        self.canceller.delivered(seq).await
     }
 
     /// Bound-parameter metadata query under the connection lock.
@@ -4896,8 +4907,8 @@ mod bulk {
     use mysql_async::{Error as MyError, Row, Value};
 
     use super::{
-        CONNECT_TIMEOUT, Inner, Modes, MySession, absorb_reread, from_rows, map_err,
-        read_session_modes, refusal, unsafe_client_charset,
+        CONNECT_TIMEOUT, Inner, Modes, MySession, absorb_reread, drop_on, from_rows, map_err,
+        read_session_modes, refusal, retry, unsafe_client_charset,
     };
     use crate::driver::Dialect;
     use crate::driver::bulk::{
@@ -5212,6 +5223,17 @@ mod bulk {
                 let _ = tokio::time::timeout(CONNECT_TIMEOUT, conn.disconnect()).await;
             }
         }
+
+        /// Held: `running` cleared and a `KILL QUERY` on its way waited for, so none
+        /// lands on the `ROLLBACK`. Back on: the same sequence, so a cancel asked for
+        /// this call (the manager keeps re-sending it) stops the diagnosis' statements.
+        async fn cancels(&mut self, on: bool) {
+            if on {
+                self.session.canceller.running.store(true, Ordering::SeqCst);
+            } else {
+                self.session.stop_cancels(self.my_seq).await;
+            }
+        }
     }
 
     impl MySession {
@@ -5290,30 +5312,24 @@ mod bulk {
         }
 
         /// Puts back the session's own lock wait and `sql_mode`, then re-reads its state.
-        /// Retried once: a late `KILL QUERY` may interrupt the first attempt.
+        /// Sent again while a late `KILL QUERY` refuses it ([`retry::until_through`]).
         async fn restore_session(&self, inner: &mut Inner) {
             let restore = format!(
                 "SET SESSION innodb_lock_wait_timeout = {SAVED_LOCK_WAIT}, \
                  SESSION sql_mode = {SAVED_SQL_MODE}, \
                  {SAVED_LOCK_WAIT} = NULL, {SAVED_SQL_MODE} = NULL"
             );
-            let mut restored = false;
-            for _ in 0..2 {
-                if self.lost.load(Ordering::SeqCst) {
-                    return;
-                }
-                let Some(conn) = inner.conn.as_mut() else {
-                    return;
-                };
-                match conn.query_drop(restore.as_str()).await {
-                    Ok(()) => {
-                        restored = true;
-                        break;
-                    }
-                    Err(e) => self.note_loss(&map_err(&e, true)),
-                }
+            if self.lost.load(Ordering::SeqCst) {
+                return;
             }
-            if !restored {
+            let Some(conn) = inner.conn.as_mut() else {
+                return;
+            };
+            let sent = retry::until_through(conn, &restore, |c, t| Box::pin(drop_on(c, t))).await;
+            if let Err(e) = &sent {
+                self.note_loss(e);
+            }
+            if sent.is_err() {
                 // The session would keep the import's strict mode and lock wait: it is
                 // not the session the caller had any more.
                 self.lost.store(true, Ordering::SeqCst);
