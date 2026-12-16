@@ -223,9 +223,11 @@ the version from the commits since the last tag, and asks before pushing the tag
 endpoint `https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json` in
 `src-tauri/tauri.conf.json`; the app does not check for updates yet). GitHub's
 `releases/latest/` never points at a pre-release, so the feed has a fixed home instead: the
-release `update-feed` (a pre-release itself, holding `latest.json` only), to which `publish`
-copies the new `latest.json` once the versioned release is public
-(`scripts/release-update-feed.sh`; the pull request dry run says what it would upload). Every
+release `update-feed` (a pre-release itself, holding `latest.json` only), to which the job
+`update-feed`, after `publish`, copies the new `latest.json` from the public versioned release
+(`scripts/release-update-feed.sh`; re-runnable on its own with "Re-run failed jobs"; the pull
+request dry run says what it would upload). Keep the repository setting "immutable releases"
+off: it would forbid replacing that asset. Every
 release updates it, beta or stable, but never backward: a version lower than the feed's (a
 0.2.x patch after 0.3.0) leaves it alone. Its tag is outside the `v*` tag rules; the feed is
 trusted for nothing but the version it announces: the app downloads packages only from

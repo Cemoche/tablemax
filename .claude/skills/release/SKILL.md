@@ -227,6 +227,9 @@ writes `latest.json` and creates the release as a draft, made public once every 
 A missing secret fails it at "The updater signing key is there", a key that does not match
 the committed public key at "The signatures match the public key the app checks": nothing is
 published in either case (tell the owner; the fix is the secret, never the committed key).
+Last, "Update the feed (release update-feed)" copies the release's `latest.json` to the
+release `update-feed`, the address every installed app reads (beta or stable; never back to
+a lower version: its log then says "the update feed was left alone").
 
 ## 7. If the run fails
 
@@ -246,6 +249,13 @@ published in either case (tell the owner; the fix is the secret, never the commi
   the tag with it) before moving the tag as above.
 - **A release exists** (partial or complete): stop and ask the user. Never delete or replace
   it yourself; the usual way out is a new patch version.
+- **Only "Update the feed (release update-feed)" failed** (the versioned release is public
+  and complete): re-run just that job, `gh run rerun <id> --failed` (never re-tag, never
+  re-run publish: it stops at its first step since the release exists). The job is safe to
+  run again at any point (a left-over `latest.json.next` is removed first). Then check that
+  `curl -sL https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json | jq -r .version`
+  gives `<version>` (or the higher version the feed already had). If it still fails, tell the
+  owner: installed apps are not offered this version until the feed is fixed.
 
 ## 8. Check what was published
 

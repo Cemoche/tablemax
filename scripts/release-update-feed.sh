@@ -17,18 +17,27 @@
 #   plan <new latest.json> <current feed URL>
 #       the dry run: reads the public feed (curl, no token; a 404 is "no feed yet") and
 #       prints what publish would do. Changes nothing.
-#   publish <owner/repo> <new latest.json>
+#   publish <owner/repo> <new latest.json> [<expected version>]
 #       (GH_TOKEN with contents: write) creates the release `update-feed` once if missing
-#       (a pre-release), reads its latest.json, and uploads the new one with --clobber only
-#       when decide says upload; otherwise logs why the feed is left alone.
+#       (a pre-release), reads its latest.json and, only when decide says upload, replaces
+#       it without leaving the release without one for longer than one API call:
+#       uploads the new file as latest.json.next (the slow part; the old feed is still
+#       served), deletes the old asset, renames latest.json.next to latest.json (REST: an
+#       upload onto an existing name is refused, 422; --clobber deletes first). Safe to run again after
+#       a failure at any point: a left-over latest.json.next is deleted first, and a missing
+#       latest.json is "no feed yet". With <expected version>, the new file must announce it.
 #
 # Exit: 0 done (upload or keep), 1 refused or failed (the reason on stderr), 2 usage.
 set -euo pipefail
+# Byte order for the comparison of pre-release identifiers (SemVer: ASCII), whatever the
+# locale: under en_US, `alpha` < `Beta`; in ASCII, `Beta` < `alpha`.
+export LC_ALL=C
 
 TAG="update-feed"
+NEXT="latest.json.next"
 
 usage() {
-  sed -n '2,26p' "$0" >&2
+  sed -n '2,30p' "$0" >&2
   exit 2
 }
 
@@ -142,12 +151,18 @@ cmd_plan() {
   fi
 }
 
+asset_id() { # $1 = release JSON, $2 = asset name → prints its id, or nothing
+  jq -r --arg n "$2" '[.assets[] | select(.name == $n) | .id] | first // empty' <<<"$1"
+}
+
 cmd_publish() {
-  [[ $# -eq 2 ]] || usage
-  local repo="$1" new="$2" dir rel err decision
+  [[ $# -eq 2 || $# -eq 3 ]] || usage
+  local repo="$1" new="$2" want="${3:-}" dir rel err decision got old_id next_id
   [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || usage
-  [[ -f "$new" && "$(basename -- "$new")" == latest.json ]] || die "$new is not a latest.json file"
-  [[ -n "$(manifest_version "$new")" ]] || die "$new has no valid version: nothing is uploaded"
+  [[ -f "$new" ]] || die "no such file: $new"
+  got="$(manifest_version "$new")"
+  [[ -n "$got" ]] || die "$new has no valid version: nothing is uploaded"
+  [[ -z "$want" || "$got" == "$want" ]] || die "$new announces $got, not $want: nothing is uploaded"
   dir="$(mktemp -d)"
   trap 'rm -rf "$dir"' RETURN
   if ! rel="$(gh api "repos/$repo/releases/tags/$TAG" 2>"$dir/err")"; then
@@ -159,8 +174,15 @@ cmd_publish() {
       || die "could not create the release $TAG"
     rel='{"assets":[]}'
   fi
+  # A run that stopped after its upload left latest.json.next behind.
+  next_id="$(asset_id "$rel" "$NEXT")"
+  if [[ -n "$next_id" ]]; then
+    echo "removing $NEXT left by an earlier run"
+    gh api -X DELETE "repos/$repo/releases/assets/$next_id" >/dev/null || die "could not delete the left-over $NEXT"
+  fi
   : >"$dir/current.json"
-  if jq -e '.assets | any(.name == "latest.json")' <<<"$rel" >/dev/null; then
+  old_id="$(asset_id "$rel" latest.json)"
+  if [[ -n "$old_id" ]]; then
     mkdir -p "$dir/dl"
     gh release download "$TAG" --repo "$repo" --pattern latest.json --dir "$dir/dl" \
       || die "could not download the current feed of the release $TAG"
@@ -168,12 +190,21 @@ cmd_publish() {
   fi
   decision="$(cmd_decide "$new" "$dir/current.json")"
   echo "$decision"
-  if [[ "$decision" == upload* ]]; then
-    gh release upload "$TAG" "$new" --repo "$repo" --clobber || die "could not upload $new to the release $TAG"
-    echo "ok   the release $TAG serves latest.json $(manifest_version "$new")"
-  else
+  if [[ "$decision" != upload* ]]; then
     echo "::notice::the update feed was left alone: $decision"
+    return 0
   fi
+  cp -- "$new" "$dir/$NEXT"
+  gh release upload "$TAG" "$dir/$NEXT" --repo "$repo" || die "could not upload $NEXT to the release $TAG (the feed is unchanged)"
+  rel="$(gh api "repos/$repo/releases/tags/$TAG")" || die "could not read the release $TAG after the upload (the feed is unchanged)"
+  next_id="$(asset_id "$rel" "$NEXT")"
+  [[ -n "$next_id" ]] || die "$NEXT is not in the release $TAG after its upload (the feed is unchanged)"
+  if [[ -n "$old_id" ]]; then
+    gh api -X DELETE "repos/$repo/releases/assets/$old_id" >/dev/null || die "could not delete the old latest.json (the feed is unchanged)"
+  fi
+  gh api -X PATCH "repos/$repo/releases/assets/$next_id" -f name=latest.json >/dev/null \
+    || die "could not rename $NEXT to latest.json: NO feed is served now; re-run the job"
+  echo "ok   the release $TAG serves latest.json $got"
 }
 
 [[ $# -ge 1 ]] || usage
