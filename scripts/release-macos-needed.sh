@@ -11,6 +11,7 @@ while IFS= read -r file || [[ -n "$file" ]]; do
   case "$file" in
     src-tauri/tauri.conf.json | src-tauri/tauri.macos.conf.json | src-tauri/Cargo.toml | src-tauri/Cargo.lock \
       | src-tauri/icons/* | .github/workflows/release.yml | scripts/release-smoke-macos.sh \
+      | scripts/release-updater.sh \
       | pnpm-lock.yaml)
       needed=true
       break
