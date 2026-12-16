@@ -25,6 +25,17 @@
       "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
     }
   },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY2Mzc2NjMwQTRERUY2NDMKUldSRDl0NmtNR1kzOW1kN0IvNVhsOTJERlFVMjFZQ3o3c3Y0WmQrTkdDV25ObnNMZGJqbUV1K2wK",
+      "endpoints": [
+        "https://github.com/Cemoche/tablemax/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  },
   "bundle": {
     "active": true,
     "targets": [

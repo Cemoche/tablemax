@@ -30,7 +30,8 @@ use crate::import::{ImportPreview, ImportResult};
 use crate::manager::{ExecEvent, SessionManager, TabPlace, WorkspaceInfo};
 use crate::mongo_queries::SavedMongoQuery;
 use crate::saved_queries::SavedQuery;
-use crate::settings::{self, Settings};
+use crate::settings::{self, Settings, UpdateCheck};
+use crate::updates::{self, UpdateEvent, UpdateInfo, UpdateManager, UpdateStatus};
 use crate::store::ConnectionConfig;
 use crate::traffic::Throughput;
 use crate::transfer::documents::{self, DocExportRequest};
@@ -970,6 +971,80 @@ pub async fn settings_set(app: AppHandle, settings: Settings) -> AppResult<Setti
 #[tauri::command]
 pub fn app_version(app: AppHandle) -> String {
     app.package_info().version.to_string()
+}
+
+// ---- Updates (updates.rs): the plugin is called from Rust only ----
+
+/// The update policy saved in the settings.
+async fn update_policy(app: &AppHandle) -> AppResult<UpdateCheck> {
+    let path = settings_path(app)?;
+    Ok(tokio::task::spawn_blocking(move || settings::load(&path).update_check).await?)
+}
+
+/// The policy, the last check, whether to ask about automatic checks now, the running
+/// version. No request is made.
+#[tauri::command]
+pub async fn update_status(app: AppHandle, updates: State<'_, Arc<UpdateManager>>) -> AppResult<UpdateStatus> {
+    let policy = update_policy(&app).await?;
+    Ok(updates.status(policy).await)
+}
+
+/// `manual`: the user asked ("Check Now"): reads the manifest whatever the policy, a
+/// failure rejects with `connection`, a skipped version is returned. Otherwise only when
+/// an automatic check is due (policy `auto`, last check a day old): no request under
+/// `ask` or `off`, failures logged, `null`. `null` also when TableMax is up to date.
+#[tauri::command]
+pub async fn update_check(
+    app: AppHandle,
+    updates: State<'_, Arc<UpdateManager>>,
+    manual: bool,
+) -> AppResult<Option<UpdateInfo>> {
+    if manual {
+        return updates.check(true, updates::now_ms()).await;
+    }
+    let policy = update_policy(&app).await?;
+    Ok(updates.auto_check(policy, updates::now_ms()).await)
+}
+
+/// Downloads the update the last check found (an install that updates in place only),
+/// verified against the public key before it is kept; events on `on_event`. Resolves after
+/// the last one (`ready`, `failed` or `cancelled`); rejects with `invalid` (no event) when
+/// there is nothing to download or a download runs.
+#[tauri::command]
+pub async fn update_download(updates: State<'_, Arc<UpdateManager>>, on_event: Channel<UpdateEvent>) -> AppResult<()> {
+    updates
+        .download(move |event| {
+            // A closed webview just drops the event.
+            let _ = on_event.send(event);
+        })
+        .await
+}
+
+/// Stops the running update download (it reports `cancelled`); nothing when none runs.
+#[tauri::command]
+pub fn update_cancel(updates: State<'_, Arc<UpdateManager>>) {
+    updates.cancel();
+}
+
+/// Installs the downloaded update (its signature checked again), then restarts the app on
+/// Linux and macOS; on Windows the installer closes the app and starts it again. Rejects
+/// with `invalid` when no update is downloaded or this install cannot update itself. The
+/// page warns about pending work and flushes its session before it calls this.
+#[tauri::command]
+pub async fn update_install(app: AppHandle, updates: State<'_, Arc<UpdateManager>>) -> AppResult<()> {
+    let updates = Arc::clone(&updates);
+    tokio::task::spawn_blocking(move || updates.install()).await??;
+    #[cfg(not(windows))]
+    app.request_restart();
+    #[cfg(windows)]
+    let _ = app;
+    Ok(())
+}
+
+/// Automatic checks no longer announce `version` (a manual check still shows it).
+#[tauri::command]
+pub async fn update_skip(updates: State<'_, Arc<UpdateManager>>, version: String) -> AppResult<()> {
+    updates.skip(version).await
 }
 
 /// Sets the title of the calling window (`TableMax — <connection> [PROD]`). Done here

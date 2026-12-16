@@ -64,6 +64,7 @@ import type { WindowReady } from "./types";
 import type { AlterOp, StructureOutcome, StructurePreview, TableAction } from "./types";
 import type { DocExportRequest, ExplainResult, ExportRequest, TransferEvent, TransferStart } from "./types";
 import type { RepairNotice } from "./types";
+import type { UpdateEvent, UpdateInfo, UpdateStatus } from "./types";
 
 export const connectionsList = () => invoke<ConnectionConfig[]>("connections_list");
 
@@ -514,6 +515,42 @@ export const appFlags = () => invoke<AppFlags>("app_flags");
 
 /** The app version (from the package info). */
 export const appVersion = () => invoke<string>("app_version");
+
+// ---- Updates (updates.rs): the plugin is called from Rust, never from the webview ----
+
+/** The update policy, the last check, whether to ask about automatic checks now. No request. */
+export const updateStatus = () => invoke<UpdateStatus>("update_status");
+
+/**
+ * `manual` ("Check Now"): reads the public manifest whatever the policy; rejects with
+ * `connection` when it cannot. Otherwise only when an automatic check is due (policy "auto",
+ * last check a day old): no request under "ask" or "off". `null`: up to date (or, automatic,
+ * a skipped version).
+ */
+export const updateCheck = (manual: boolean) => invoke<UpdateInfo | null>("update_check", { manual });
+
+/**
+ * Downloads the update the last check found (installs that update in place only), checked
+ * against the public key before it is kept. Resolves after the last event (`ready`,
+ * `failed` or `cancelled`); rejects with `invalid` when there is nothing to download.
+ */
+export const updateDownload = (onEvent: (e: UpdateEvent) => void) => {
+  const channel = new Channel<UpdateEvent>();
+  channel.onmessage = onEvent;
+  return invoke<void>("update_download", { onEvent: channel });
+};
+
+/** Stops the running update download (it reports `cancelled`). */
+export const updateCancel = () => invoke<void>("update_cancel");
+
+/**
+ * Installs the downloaded update, then restarts the app (on Windows the installer does).
+ * Warn about pending work and flush the session before calling it.
+ */
+export const updateInstall = () => invoke<void>("update_install");
+
+/** Automatic checks no longer announce `version`. */
+export const updateSkip = (version: string) => invoke<void>("update_skip", { version });
 
 // ---- History, session and saved queries ----
 
