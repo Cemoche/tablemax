@@ -1,5 +1,6 @@
 //! Row changes end to end on every engine: `SessionManager::changes_preview_on`,
-//! `changes_apply_on` (one transaction on the browse connection, exactly-one-row guard),
+//! `changes_apply_on` (one transaction on the browse connection, exactly-one-row guard;
+//! the database and target a tab was opened on, #725 / #768),
 //! `cell_value`, read back through `table_page`.
 //!
 //! Each test builds its own schema (PostgreSQL schema, MySQL/MariaDB database, SQLite
@@ -27,10 +28,10 @@ use tablemax_lib::driver::{
     ConnectParams, Dialect, DriverKind, ObjectRef, PageRequest, ResultSet, RowCount, Session,
 };
 use tablemax_lib::error::ErrorKind;
-use tablemax_lib::manager::SessionManager;
+use tablemax_lib::manager::{SessionManager, TabPlace};
 use tablemax_lib::manager::{
     COMMIT_ALREADY_RUNNING, DATABASE_CHANGED_DURING_READ, RECONNECT_DURING_COMMIT, SWITCH_RUNNING,
-    TAB_ON_OTHER_DATABASE,
+    TAB_ON_OTHER_DATABASE, TAB_ON_OTHER_TARGET,
 };
 use tablemax_lib::secrets::MemorySecretStore;
 use tablemax_lib::ssh::known_hosts::KnownHosts;
@@ -2795,25 +2796,27 @@ async fn a_commit_for_the_database_switched_from_is_refused() {
         }];
         let switched = mgr.switch_database(&ws, &b).await.unwrap();
         assert_eq!(switched.database.as_deref(), Some(b.as_str()));
+        // The same server: the tabs of both databases record the same target.
+        let target = Some(switched.target.as_str());
         let mut refusals = Vec::new();
         for tab in [Some(a.as_str()), None] {
             refusals.push(
-                mgr.changes_apply_on(&ws, tab, &obj, &set_v("2"), true)
+                mgr.changes_apply_on(&ws, &TabPlace::new(tab, target), &obj, &set_v("2"), true)
                     .await
                     .map(drop),
             );
             refusals.push(
-                mgr.changes_preview_on(&ws, tab, &obj, &set_v("2"))
+                mgr.changes_preview_on(&ws, &TabPlace::new(tab, target), &obj, &set_v("2"))
                     .await
                     .map(drop),
             );
             refusals.push(
-                mgr.structure_apply_on(&ws, tab, &obj, &comment, false, None)
+                mgr.structure_apply_on(&ws, &TabPlace::new(tab, target), &obj, &comment, false, None)
                     .await
                     .map(drop),
             );
             refusals.push(
-                mgr.structure_preview_on(&ws, tab, &obj, &comment)
+                mgr.structure_preview_on(&ws, &TabPlace::new(tab, target), &obj, &comment)
                     .await
                     .map(drop),
             );
@@ -2822,11 +2825,11 @@ async fn a_commit_for_the_database_switched_from_is_refused() {
         // The tab of database B: its commit is applied there, its structure commit gets past
         // the database check (PostgreSQL structure editing decides the rest).
         let applied = mgr
-            .changes_apply_on(&ws, Some(b.as_str()), &obj, &set_v("3"), true)
+            .changes_apply_on(&ws, &TabPlace::new(Some(b.as_str()), target), &obj, &set_v("3"), true)
             .await;
         let vb_after = v_in(&params, &b).await;
         let structure = mgr
-            .structure_preview_on(&ws, Some(b.as_str()), &obj, &comment)
+            .structure_preview_on(&ws, &TabPlace::new(Some(b.as_str()), target), &obj, &comment)
             .await;
         let va_after = v_in(&params, &a).await;
         let _ = mgr.close_workspace(&ws).await;
@@ -3158,4 +3161,169 @@ async fn pg_domain_array_keys_use_their_index() {
             CellValue::Int(70)
         );
     }
+}
+
+/// #768: a database `<schema>` holding `t (id, v)` with `(1, 'a')` on the MySQL / MariaDB
+/// server of `params`, dropped with the returned cleanup.
+async fn mysql_table_a(params: &ConnectParams, schema: &str) -> Cleanup {
+    let s = connect_mysql(params).await.unwrap();
+    for sql in [
+        format!("CREATE DATABASE `{schema}`"),
+        format!("CREATE TABLE `{schema}`.t (id INT PRIMARY KEY, v VARCHAR(20))"),
+        format!("INSERT INTO `{schema}`.t VALUES (1, 'a')"),
+    ] {
+        s.execute(&sql).await.unwrap();
+    }
+    let _ = s.close().await;
+    Cleanup {
+        params: params.clone(),
+        sql: format!("DROP DATABASE IF EXISTS `{schema}`"),
+    }
+}
+
+/// #768: `v` of row 1 of `<schema>.t` on the server of `params`.
+async fn mysql_v(params: &ConnectParams, schema: &str) -> CellValue {
+    let s = connect_mysql(params).await.unwrap();
+    let rs = s
+        .query(&Statement {
+            sql: format!("SELECT v FROM `{schema}`.t WHERE id = 1"),
+            params: vec![],
+        })
+        .await
+        .unwrap();
+    let _ = s.close().await;
+    rs.rows[0][0].clone()
+}
+
+/// #768: a table tab's change was made on the MySQL server; the workspace is closed
+/// (disconnected), the saved connection's port is edited to the MariaDB server (same user,
+/// same database names) and the workspace opened again. The tab's commit and previews name
+/// the same database but the target it was opened on: refused, nothing reaches MariaDB's
+/// table of the same name. Before that, the same edit while the workspace is connected
+/// changes nothing for it: a Reconnect keeps the config it was opened with (same target,
+/// commits still go to MySQL). The tab of the new target commits on MariaDB, and once the
+/// connection points at MySQL again, the first tab's target is the workspace's again.
+#[tokio::test]
+async fn a_commit_prepared_on_another_server_is_refused() {
+    let mut targets = mysql_targets().into_iter();
+    let (Some((first, _)), Some((second, _))) = (targets.next(), targets.next()) else {
+        panic!("two MySQL / MariaDB servers are needed (TABLEMAX_TEST_MYSQL_URLS)");
+    };
+    let (p1, p2) = (
+        params_from_url(&first, DriverKind::MySql),
+        params_from_url(&second, DriverKind::MySql),
+    );
+    let schema = unique_schema();
+    let _c1 = mysql_table_a(&p1, &schema).await;
+    let _c2 = mysql_table_a(&p2, &schema).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mgr = manager(&dir);
+    let saved = mgr
+        .save_connection(
+            config(DriverKind::MySql, Some(&p1), None),
+            p1.password.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    let open_saved = || mgr.open_workspace(&saved.id, p1.password.clone(), None, None);
+    let save_port = |port: u16| {
+        let mut edited = saved.clone();
+        edited.port = port;
+        mgr.save_connection(edited, p1.password.clone(), None)
+    };
+    let obj = ObjectRef {
+        schema: Some(schema.clone()),
+        name: "t".into(),
+    };
+    let set_v = |v: &str| [update(int_key(1), &[("v", text(v))])];
+    let comment = [AlterOp::AlterColumn {
+        name: "v".into(),
+        patch: ColumnPatch {
+            comment: Some("768".into()),
+            ..ColumnPatch::default()
+        },
+    }];
+
+    let opened = open_saved().await.unwrap();
+    let ws1 = opened.workspace_id.clone();
+    // What a table tab opened now records.
+    let (tab_db, tab_target) = (opened.database.clone(), opened.target.clone());
+    // Edited while connected: a Reconnect keeps the opened config, so the same target.
+    save_port(p2.port).await.unwrap();
+    let reconnected = mgr.reconnect_workspace(&ws1).await.unwrap();
+    assert_eq!(reconnected.target, tab_target);
+    let kept = mgr
+        .changes_apply_on(&ws1, &TabPlace::new(tab_db.as_deref(), Some(&tab_target)), &obj, &set_v("r"), true)
+        .await;
+    mgr.close_workspace(&ws1).await.unwrap();
+    assert!(kept.unwrap().applied);
+    assert_eq!(mysql_v(&p1, &schema).await, CellValue::Text("r".into()));
+    assert_eq!(mysql_v(&p2, &schema).await, CellValue::Text("a".into()));
+
+    // Connected again: the saved connection now reaches the other server.
+    let again = open_saved().await.unwrap();
+    let ws2 = again.workspace_id.clone();
+    assert_eq!(again.database, tab_db, "the same database name");
+    assert_ne!(again.target, tab_target);
+    let mut refusals = Vec::new();
+    for target in [Some(tab_target.as_str()), None] {
+        let db = tab_db.as_deref();
+        refusals.push(
+            mgr.changes_apply_on(&ws2, &TabPlace::new(db, target), &obj, &set_v("x"), true)
+                .await
+                .map(drop),
+        );
+        refusals.push(
+            mgr.changes_preview_on(&ws2, &TabPlace::new(db, target), &obj, &set_v("x"))
+                .await
+                .map(drop),
+        );
+        refusals.push(
+            mgr.structure_apply_on(&ws2, &TabPlace::new(db, target), &obj, &comment, false, None)
+                .await
+                .map(drop),
+        );
+        refusals.push(
+            mgr.structure_preview_on(&ws2, &TabPlace::new(db, target), &obj, &comment)
+                .await
+                .map(drop),
+        );
+    }
+    let untouched = mysql_v(&p2, &schema).await;
+    // A tab opened on this workspace commits here.
+    let applied = mgr
+        .changes_apply_on(&ws2, &TabPlace::new(tab_db.as_deref(), Some(&again.target)), &obj, &set_v("x"), true)
+        .await;
+    mgr.close_workspace(&ws2).await.unwrap();
+    for (i, r) in refusals.into_iter().enumerate() {
+        let e = r.expect_err("a call prepared on the other server must be refused");
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Invalid, TAB_ON_OTHER_TARGET),
+            "call {i}"
+        );
+    }
+    assert_eq!(untouched, CellValue::Text("a".into()), "the other server was written");
+    assert!(applied.unwrap().applied);
+    assert_eq!(mysql_v(&p2, &schema).await, CellValue::Text("x".into()));
+    assert_eq!(mysql_v(&p1, &schema).await, CellValue::Text("r".into()));
+
+    // Pointed back at the first server: the first tab's target is the workspace's again.
+    save_port(p1.port).await.unwrap();
+    let back = open_saved().await.unwrap();
+    assert_eq!(back.target, tab_target);
+    let r = mgr
+        .changes_apply_on(
+            &back.workspace_id,
+            &TabPlace::new(tab_db.as_deref(), Some(&tab_target)),
+            &obj,
+            &set_v("y"),
+            true,
+        )
+        .await;
+    let _ = mgr.close_workspace(&back.workspace_id).await;
+    assert!(r.unwrap().applied);
+    assert_eq!(mysql_v(&p1, &schema).await, CellValue::Text("y".into()));
+    assert_eq!(mysql_v(&p2, &schema).await, CellValue::Text("x".into()));
 }

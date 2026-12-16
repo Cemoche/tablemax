@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -8,17 +8,17 @@ import {
   covers, findAdvisories, ignoredIds, matches, MIN_CRATES, parseAdvisory, VENDORED,
 } from "./vendored-advisories.mjs";
 
-// #619 / #671: the vendored bson is a path dependency that cargo-deny no longer matches
+// #619 / #671, #770 / #777: the vendored bson and mongodb are path dependencies that cargo-deny no longer matches
 // against RustSec; scripts/check-advisories.sh runs vendored-advisories.mjs on the database
 // cargo-deny fetched. Fixture advisories only: no network.
 const tmp = realpathSync(mkdtempSync(join(tmpdir(), "tablemax-vendored-advisories-")));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 
 /**
- * @param {{ id?: string, withdrawn?: string, patched?: string[], unaffected?: string[], aliases?: string[], multiline?: boolean }} fields
+ * @param {{ id?: string, pkg?: string, withdrawn?: string, patched?: string[], unaffected?: string[], aliases?: string[], multiline?: boolean }} fields
  * @returns {string}
  */
-function advisory({ id, withdrawn, patched = [], unaffected = [], aliases = [], multiline = false }) {
+function advisory({ id, pkg = "bson", withdrawn, patched = [], unaffected = [], aliases = [], multiline = false }) {
   /** @param {string[]} xs */
   const list = (xs) =>
     multiline ? `[\n${xs.map((x) => `    "${x}",`).join("\n")}\n]` : `[${xs.map((x) => `"${x}"`).join(", ")}]`;
@@ -26,7 +26,7 @@ function advisory({ id, withdrawn, patched = [], unaffected = [], aliases = [], 
     "```toml",
     "[advisory]",
     `id = "${id}"`,
-    'package = "bson"',
+    `package = "${pkg}"`,
     `aliases = [${aliases.map((a) => `"${a}"`).join(", ")}]`,
     'date = "2026-01-01"',
     withdrawn ? `withdrawn = "${withdrawn}"` : '#withdrawn = "YYYY-MM-DD"',
@@ -47,18 +47,22 @@ function advisory({ id, withdrawn, patched = [], unaffected = [], aliases = [], 
 }
 
 /**
- * A database with `crates` crate folders in all (bson and "other" among them).
+ * A database with `crates` crate folders in all (bson, mongodb and "other" among them).
+ * `files` go to bson's folder, `mongodb` to mongodb's.
  * @param {string} name
  * @param {Record<string, string>} files
  * @param {number} [crates]
+ * @param {Record<string, string>} [mongodb]
  * @returns {string}
  */
-function database(name, files, crates = MIN_CRATES) {
+function database(name, files, crates = MIN_CRATES, mongodb = {}) {
   const db = join(tmp, name);
   mkdirSync(join(db, "crates", "bson"), { recursive: true });
+  mkdirSync(join(db, "crates", "mongodb"), { recursive: true });
   mkdirSync(join(db, "crates", "other"), { recursive: true });
-  for (let i = 2; i < crates; i++) mkdirSync(join(db, "crates", `filler-${i}`));
+  for (let i = 3; i < crates; i++) mkdirSync(join(db, "crates", `filler-${i}`));
   for (const [file, text] of Object.entries(files)) writeFileSync(join(db, "crates", "bson", file), text);
+  for (const [file, text] of Object.entries(mongodb)) writeFileSync(join(db, "crates", "mongodb", file), text);
   writeFileSync(join(db, "crates", "other", "RUSTSEC-2026-0999.md"), advisory({ id: "RUSTSEC-2026-0999" }));
   return db;
 }
@@ -93,8 +97,30 @@ describe("Cargo version requirements", () => {
 });
 
 describe("advisories of the vendored crates", () => {
-  it("vendors bson 2.15.0 (keep in step with src-tauri/vendor)", () => {
-    expect(VENDORED).toEqual([{ name: "bson", version: "2.15.0" }]);
+  it("lists exactly the copies under src-tauri/vendor, at their versions", () => {
+    const vendor = join(import.meta.dirname, "..", "src-tauri", "vendor");
+    const copies = readdirSync(vendor).sort().map((dir) => {
+      const toml = readFileSync(join(vendor, dir, "Cargo.toml"), "utf8");
+      const pkg = /^\[package\]$([\s\S]*?)(?=^\[)/m.exec(toml)?.[1] ?? "";
+      return {
+        name: /^name = "([^"]+)"$/m.exec(pkg)?.[1],
+        version: /^version = "([^"]+)"$/m.exec(pkg)?.[1],
+      };
+    });
+    expect(copies).toEqual([
+      { name: "bson", version: "2.15.0" },
+      { name: "mongodb", version: "3.9.1" },
+      { name: "mysql_common", version: "0.37.3" },
+    ]);
+    expect(VENDORED).toEqual(copies);
+  });
+
+  it("checks the vendored mongodb against its own advisories", () => {
+    const db = database("mongodb", {}, MIN_CRATES, {
+      "RUSTSEC-2026-0011.md": advisory({ id: "RUSTSEC-2026-0011", pkg: "mongodb", patched: [">= 3.9.2"] }),
+      "RUSTSEC-2026-0012.md": advisory({ id: "RUSTSEC-2026-0012", pkg: "mongodb", patched: ["^3.9.1"] }),
+    });
+    expect(findAdvisories(db)).toEqual([{ crate: "mongodb", version: "3.9.1", id: "RUSTSEC-2026-0011" }]);
   });
 
   it("reads the front matter, comments and multi-line lists included", () => {

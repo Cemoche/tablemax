@@ -235,6 +235,9 @@ export const strings = {
     modeOff: "Off",
     modeConfirmWrites: "Confirm writes",
     modeConfirmAll: "Confirm all queries",
+    /** The choice on a document connection (MongoDB): shown, disabled, with its reason. */
+    modeConfirmAllNotApplicable: "Confirm all queries (does not apply)",
+    confirmAllNotApplicable: "Does not apply to MongoDB: this connection is read only.",
     defaultOption: (effective: string) => `Default (by tag): ${effective}`,
     bannerMode: (mode: string) => `Safe mode: ${mode}`,
     bannerModeOff: "off",
@@ -518,11 +521,20 @@ export const strings = {
     switchingDatabaseTab: "The workspace is switching database: edits wait until it ends.",
     tabOnOtherDatabase: (database: string | null) =>
       `This tab was opened on ${database === null ? "another database" : `database ${database}`}, not the one the workspace shows now: nothing can be edited or committed here. Close the tab.`,
+    // #768: the saved connection was edited to reach another server since a table tab was opened.
+    tabOnOtherServer:
+      "This tab was opened while the connection reached another server (its settings were edited since): nothing can be edited or committed here. Discard its changes or close the tab.",
+    otherServer: (kept: number) =>
+      kept === 0
+        ? "The connection now reaches another server: its table tabs were closed."
+        : `The connection now reaches another server: its table tabs were closed, except ${kept === 1 ? "1 tab" : `${kept} tabs`} with pending changes, kept but locked. Discard their changes or close them.`,
     schemasFailedAfterSwitch: (database: string, message: string) =>
       `Switched to database ${database}, but its schemas could not be listed: ${message}`,
     // Plan 4 review fixes: a query tab keeps the database of its session.
     tabDatabase: (database: string) => `Runs on database ${database}`,
     dismissNotice: "Dismiss",
+    // #796: names the workspace notice's status region, next to the tabs' own.
+    noticeLabel: "Workspace notice",
     // #123: Reconnect on a connected workspace.
     reconnectBusy: "Finish the commit or the cell edit in progress, then reconnect",
     reconnectTitle: "Reconnect?",
@@ -1247,6 +1259,10 @@ export const strings = {
       irreversible: "The key and its value are removed. This cannot be undone.",
       confirm: "Delete Key",
       cancel: "Cancel",
+      /** Asked before the delete is sent, when tabs of the key hold uncommitted changes (#812). */
+      discardAsk: (key: string, tabs: number, changes: number) =>
+        `${tabs.toLocaleString("en-US")} ${tabs === 1 ? "tab holds" : "tabs hold"} ${changes.toLocaleString("en-US")} uncommitted ${changes === 1 ? "change" : "changes"} to ${key}. Delete the key and discard ${changes === 1 ? "it" : "them"}? Cancel deletes nothing.`,
+      discardConfirm: "Discard and Delete",
       running: "Deleting the key…",
       failed: (message: string) => `Could not delete the key: ${message}`,
     },
@@ -1372,8 +1388,13 @@ export const strings = {
         sequenceTypeKept: (column: string, sequence: string, typeName: string) =>
           `The type of ${column} changes but its sequence ${sequence} stays ${typeName}: new values still stop at the largest ${typeName}.`,
         /** Dropping the index of a UNIQUE / EXCLUDE constraint drops the constraint (PostgreSQL). */
-        constraintDropped: (index: string, constraint: string, exclusion: boolean) =>
-          `Dropping the index ${index} drops the ${exclusion ? "EXCLUDE" : "UNIQUE"} constraint ${constraint}: the table no longer enforces it.`,
+        constraintDropped: (index: string, constraint: string, exclusion: boolean, partitions = 0) =>
+          `Dropping the index ${index} drops the ${exclusion ? "EXCLUDE" : "UNIQUE"} constraint ${constraint}: the table no longer enforces it.` +
+          (partitions > 0
+            ? ` The constraint and its index are dropped from ${
+                partitions === 1 ? "the 1 partition" : `all ${partitions.toLocaleString("en-US")} partitions`
+              } of the table too (sub-partitions included).`
+            : ""),
         /** A note of a kind this version cannot explain: said, with its kind, never hidden. */
         unknown: (kind: string) => `The database reports something this version cannot explain (${kind}).`,
         /** The names past the ones listed. */
@@ -1530,7 +1551,7 @@ export const strings = {
       /** Reasons an index cannot be dropped (shown as the tooltip of its off button). */
       primaryKeyCannotBeDropped: "The primary key cannot be dropped here",
       constraintCannotBeDropped: "This index belongs to a UNIQUE or PRIMARY KEY constraint of the table and cannot be dropped alone",
-      /** The same, naming what needs the index (PostgreSQL; names shown cut and inert, a table of another schema as schema.table). */
+      /** The same, naming what needs the index (PostgreSQL; foreign keys also on MySQL / MariaDB and SQLite, #668; names shown cut and inert, a table of another schema as schema.table). */
       ownedCannotBeDropped: {
         primaryKey: (name: string) =>
           `This index belongs to the PRIMARY KEY constraint ${name} of the table and cannot be dropped alone`,
@@ -1634,6 +1655,12 @@ export const strings = {
     /** The button of one combination of an action (#156): `keys` is the combination it shows. */
     changeShortcutFor: (label: string, keys: string) => `Change shortcut: ${label} (${keys})`,
     changeShortcutHint: "Change this combination",
+    /** Removes one combination of an action that has several (#432); `keys` is the one it names. */
+    removeShortcutFor: (label: string, keys: string) => `Remove shortcut: ${label} (${keys})`,
+    /** An action whose last combination was removed (#432) shows this, and a button to record one. */
+    noShortcut: "No shortcut",
+    setShortcutFor: (label: string) => `Set shortcut: ${label} (none)`,
+    removeShortcutHint: "Remove this combination",
     resetShortcutFor: (label: string) => `Reset shortcut: ${label}`,
     recording: "Press a combination…",
     shortcutInvalid: "That combination cannot be used as a shortcut",
@@ -1976,6 +2003,8 @@ export const strings = {
     pendingCountMax: "99+",
     safeMode: (mode: string) => `Safe mode: ${mode}`,
     safeModeMenu: "Safe mode",
+    /** The button of a document connection saved with Confirm all queries (it confirms nothing). */
+    safeModeNotApplicable: "Safe mode: confirm all queries does not apply, this connection is read only",
     safeModeLater: "A looser mode applies the next time the connection opens.",
     /** Closes the message of a failed safe mode save. */
     dismissError: "Dismiss",
@@ -2010,13 +2039,32 @@ export const strings = {
     /** Second reload: for a crash that comes back with the saved session (#700). */
     failedReloadWithoutSession: "Reload without session",
     failedReloadWithoutSessionHint:
-      "Reload without session does the same but opens none of the saved tabs; the saved session stays on disk until you change something.",
+      "Reload without session does the same but opens none of the saved tabs, and the window then saves no session: the saved one is kept and opens again at the next start.",
     failedCloseWindow: "Close window",
     failedShowDetails: "Show details",
     failedHideDetails: "Hide details",
     failedUnknown: "Unknown error",
     /** The console line logged with the error (not shown in the window). */
     failedLog: "TableMax: the window's content failed to render",
+  },
+  /**
+   * "Copy the saved queries" (#810): the query tabs' names and SQL of the saved session, read
+   * as text and put on the clipboard, for a session that crashes the window. Nothing is restored.
+   */
+  sessionQueriesCopy: {
+    copy: "Copy the saved queries",
+    hint: "Copies the name and text of the saved session's query tabs only (no connection, no secret, nothing is opened or run).",
+    copied: (n: number, partial: boolean) =>
+      `${n} saved ${n === 1 ? "query" : "queries"} copied${partial ? "; part of the session could not be read" : ""}.`,
+    none: "No query text could be read from the saved session.",
+    failed: "The saved queries could not be copied.",
+  },
+  /** The window runs after "Reload without session" and saves no session (#735). */
+  sessionSkipped: {
+    notice:
+      "This window was reloaded without the saved session and does not save its tabs: the saved session is kept as it was and opens again at the next start.",
+    /** Replaces the kept session with this window's tabs. */
+    saveThisWindow: "Save this window's tabs instead",
   },
   statusPill: {
     separator: " : ",

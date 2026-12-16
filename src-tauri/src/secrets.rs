@@ -54,6 +54,32 @@ pub trait SecretStore: Send + Sync {
     fn set(&self, key: &SecretKey, value: &str) -> AppResult<()>;
     fn get(&self, key: &SecretKey) -> AppResult<Option<String>>;
     fn delete(&self, key: &SecretKey) -> AppResult<()>;
+
+    /// Reads an entry to be put back if a save fails (#751): like [`Self::get`], except
+    /// that an entry whose data cannot be read back (`Unreadable`) is not an error.
+    fn read_previous(&self, key: &SecretKey) -> AppResult<Stored> {
+        Ok(self.get(key)?.map_or(Stored::Nothing, Stored::Value))
+    }
+}
+
+/// What a keyring entry holds, as read before a save changes it.
+pub enum Stored {
+    Value(String),
+    Nothing,
+    /// An entry is there but its data cannot be read back (not UTF-8, malformed): a connect
+    /// already fails on it, and there is nothing a failed save could put back.
+    Unreadable,
+}
+
+/// [`SecretStore::read_previous`] of the OS keyring: only bad data is `Unreadable`; a
+/// locked, refused or missing store stays an error (a write would fail the same way).
+fn stored_from(read: keyring::Result<String>) -> AppResult<Stored> {
+    match read {
+        Ok(v) => Ok(Stored::Value(v)),
+        Err(keyring::Error::NoEntry) => Ok(Stored::Nothing),
+        Err(keyring::Error::BadEncoding(_) | keyring::Error::BadDataFormat(..)) => Ok(Stored::Unreadable),
+        Err(e) => Err(secret_err("get", e)),
+    }
 }
 
 pub struct KeyringSecretStore;
@@ -84,6 +110,10 @@ impl SecretStore for KeyringSecretStore {
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(secret_err("get", e)),
         }
+    }
+
+    fn read_previous(&self, key: &SecretKey) -> AppResult<Stored> {
+        stored_from(entry(key)?.get_password())
     }
 
     fn delete(&self, key: &SecretKey) -> AppResult<()> {
@@ -137,6 +167,24 @@ impl SecretStore for MemorySecretStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_bad_data_is_unreadable() {
+        let kind = |r| match stored_from(r) {
+            Ok(Stored::Value(_)) => "value",
+            Ok(Stored::Nothing) => "nothing",
+            Ok(Stored::Unreadable) => "unreadable",
+            Err(_) => "error",
+        };
+        let platform = || -> Box<dyn std::error::Error + Send + Sync> { Box::new(std::io::Error::other("injected")) };
+        assert_eq!(kind(Ok("v".into())), "value");
+        assert_eq!(kind(Err(keyring::Error::NoEntry)), "nothing");
+        assert_eq!(kind(Err(keyring::Error::BadEncoding(vec![0xff]))), "unreadable");
+        assert_eq!(kind(Err(keyring::Error::BadDataFormat(vec![0xff], platform()))), "unreadable");
+        assert_eq!(kind(Err(keyring::Error::NoStorageAccess(platform()))), "error");
+        assert_eq!(kind(Err(keyring::Error::PlatformFailure(platform()))), "error");
+        assert_eq!(kind(Err(keyring::Error::NoDefaultStore)), "error");
+    }
 
     #[test]
     fn username_suffixes() {

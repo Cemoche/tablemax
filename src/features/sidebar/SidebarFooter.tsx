@@ -7,7 +7,6 @@ import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import { useCatalog } from "../../stores/catalog";
 import { useChrome } from "../../stores/chrome";
-import { useFlags } from "../../stores/flags";
 import { type Workspace, capabilitiesOf, useQueryTabKind, useWorkspaces } from "../../stores/workspaces";
 import { databaseTip, tipLabel, useStatsTip } from "../documents/statsTip";
 import { ContextMenu, type MenuAnchor, restoreFocusOnClose } from "./ContextMenu";
@@ -29,14 +28,12 @@ export function refreshSidebar(ws: Workspace) {
  * tooltip, read when the pointer (or the focus) rests on it (`useStatsTip`) and cancelled
  * when it leaves (the database's reads are its own: no tab shares them). Another database
  * picked meanwhile cancels the read of the previous one and reads the new one when the
- * picker still has the pointer or the focus. Nothing without the `mongodb` flag and the
- * documents capability.
+ * picker still has the pointer or the focus. Nothing without the documents capability.
  */
 function useDatabaseStatsTip(workspace: Workspace, picker: RefObject<HTMLSelectElement | null>) {
-  const mongodb = useFlags((f) => f.mongodb);
   const tips = useStatsTip();
   const { id, currentSchema: db } = workspace;
-  const on = mongodb && capabilitiesOf(workspace).documents && !!db;
+  const on = capabilitiesOf(workspace).documents && !!db;
   const key = JSON.stringify([id, db]);
   const enter = () => {
     if (!on || !db) return;

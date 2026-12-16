@@ -9,7 +9,6 @@ import { tip, tipIfCut } from "../../lib/tooltip";
 import type { ColumnInfo, DbObject, DbRoutine } from "../../lib/types";
 import { useCatalog } from "../../stores/catalog";
 import { useChrome, useOnRequest } from "../../stores/chrome";
-import { useFlags } from "../../stores/flags";
 import { useSettings } from "../../stores/settings";
 import { useSidebar } from "../../stores/sidebar";
 import { useDiagramViews } from "../../stores/diagramViews";
@@ -446,13 +445,12 @@ interface ObjectTip {
  * (`useStatsTip`: after the tooltip's delay, one read at a time, kept briefly). Leaving the
  * row cancels the read, unless a tab of that collection is open: the cancel of a
  * collection's reads would stop its tab's too (that read then ends at its time limit).
- * Nothing without the `mongodb` flag and the documents capability.
+ * Nothing without the documents capability.
  */
 function useObjectStatsTip(workspace: Workspace): ObjectTip | undefined {
-  const mongodb = useFlags((f) => f.mongodb);
   const tips = useStatsTip();
   const { id } = workspace;
-  if (!mongodb || !capabilitiesOf(workspace).documents) return undefined;
+  if (!capabilitiesOf(workspace).documents) return undefined;
   const key = (o: DbObject) => JSON.stringify([id, o.schema, o.name]);
   return {
     label: (o) => tipLabel(o.name, tips.text(key(o))),
