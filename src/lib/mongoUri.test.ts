@@ -1,6 +1,6 @@
-import { expect, test } from "vitest";
+import { describe, expect, test } from "vitest";
 import { parseConnectionUrl, toConnectionUrl } from "./connectionUrl";
-import { MONGO_ALLOWED_OPTIONS, MONGO_REFUSED_OPTIONS, mongoUriPassword, parseMongoUri, toMongoUri } from "./mongoUri";
+import { MONGO_ALLOWED_OPTIONS, MONGO_REFUSED_OPTIONS, mongoUriPassword, mongoUriPendingPassword, parseMongoUri, toMongoUri } from "./mongoUri";
 import { sslModesFor } from "./ssl";
 import { strings } from "./strings";
 import type { ConnectionConfig } from "./types";
@@ -184,4 +184,18 @@ test("a repeated option keeps its last value, except readPreferenceTags (a list)
     ["readPreferenceTags", "dc:sf"],
     ["readPreferenceTags", ""],
   ]);
+});
+
+// Residuals of the hidden-password rule (#721), pinned as they are. Before its "@", a password
+// cannot be told from a port or a host list (`host:12345`, `h1:1,h2`), so these stay in clear.
+describe("mongoUriPendingPassword residuals (#721)", () => {
+  test.each(["mongodb://alice:1", "mongodb://alice:12345", "mongodb://alice:12,rest", "mongodb://alice:1,h2:27017"])(
+    "%s is not taken for a password",
+    (text) => {
+      expect(mongoUriPendingPassword(text)).toBeNull();
+    },
+  );
+  test.each(["mongodb://alice:123456", "mongodb://alice:,rest", "mongodb://alice:12x"])("%s is", (text) => {
+    expect(mongoUriPendingPassword(text)).not.toBeNull();
+  });
 });

@@ -222,6 +222,18 @@ test("a workspace notice is shown until dismissed", async () => {
   expect(useWorkspaces.getState().workspaces[0].notice).toBeNull();
 });
 
+test("the workspace notice is announced: its status region exists before the text (#796)", async () => {
+  renderLive({});
+  const regions = screen.getAllByRole("status");
+  const notice = strings.workspace.otherServer(1);
+  act(() => useWorkspaces.setState((s) => ({ workspaces: s.workspaces.map((w) => ({ ...w, notice })) })));
+  const filled = screen.getAllByRole("status").filter((r) => r.textContent === notice);
+  // The element that carries the text was in the DOM, empty, before the text arrived.
+  expect(filled).toHaveLength(1);
+  expect(filled[0]).toHaveAccessibleName(strings.workspace.noticeLabel);
+  expect(regions).toContain(filled[0]);
+});
+
 /** A connection without SQL (e.g. a document database). */
 const NO_SQL: Capabilities = { ...documentCapabilities };
 

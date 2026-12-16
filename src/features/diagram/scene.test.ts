@@ -13,10 +13,12 @@ import {
   lodFor,
   MARK,
   moveNode,
+  pendingMoveChain,
   visibleEdges,
   visibleNodes,
 } from "./scene";
 import type { DiagramEdge, DiagramModel, DiagramNode, Point, Size } from "./types";
+import { visibleEdgesLinear } from "./visibleEdgesReference";
 
 function table(id: string, columns: string[] = ["id"], kind: DiagramNode["kind"] = "table"): DiagramNode {
   return {
@@ -333,4 +335,183 @@ test("points_that_are_not_points_hit_nothing", () => {
   // A zoom that is not a number is 100 %, as for the view.
   expect(lodFor(Number.NaN)).toBe("detail");
   expect(lodFor(0)).toBe("boxes");
+});
+
+// ---- #535: the grid of links gives exactly what looking at every link gave ----
+
+/** A small deterministic generator (mulberry32). */
+function random(seed: number) {
+  let a = seed;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+test("indexed_visible_edges_match_the_full_walk_on_random_scenes_views_and_moves", () => {
+  const next = random(535);
+  const int = (lo: number, hi: number) => lo + Math.floor(next() * (hi - lo + 1));
+  const pick = <T,>(xs: readonly T[]): T => xs[Math.floor(next() * xs.length)];
+  const lods = ["detail", "names", "boxes"] as const;
+  let compared = 0;
+  let crossing = 0;
+  let ofMoved = 0;
+  for (let round = 0; round < 120; round++) {
+    const count = int(2, 160);
+    const spread = pick([500, 3000, 20000]);
+    const nodes = Array.from({ length: count }, (_, i) => table(`t${i}`, ["id", ...Array.from({ length: int(0, 6) }, (_, k) => `t${k}_id`)]));
+    const positions: Record<string, Point> = Object.create(null);
+    // A few tables are not laid out: their links are never drawn.
+    for (const n of nodes) if (next() > 0.05) positions[n.id] = { x: int(-spread, spread), y: int(-spread, spread) };
+    const sizes = new Map<string, Size>();
+    for (const n of nodes) sizes.set(n.id, { w: int(60, 400), h: int(30, 300) });
+    const edges: DiagramEdge[] = [];
+    const links = pick([10, 300, 1500]);
+    for (let i = 0; i < links; i++) {
+      const from = pick(nodes).id;
+      // Mostly real tables; some self-links and some to a table that is not in the model.
+      const to = next() < 0.05 ? from : next() < 0.03 ? "gone" : pick(nodes).id;
+      edges.push(link(from, to, { id: `e${i}`, fromRow: next() < 0.2 ? null : `t${int(0, 6)}_id` }));
+    }
+    const model: DiagramModel = { schema: "public", nodes, edges };
+    let scene = buildScene(model, sizes, positions);
+    const check = (view: { x: number; y: number; w: number; h: number }, moved: string | null) => {
+      const lod = pick(lods);
+      const margin = pick([0, 0, 40, 200]);
+      const want = visibleEdgesLinear(scene, view, lod, margin);
+      const got = visibleEdges(scene, view, lod, margin);
+      // The same links, in the same (drawing) order, with the same curves; the slow deep
+      // comparison only when the quick one finds a difference, to show it.
+      const same =
+        got.length === want.length &&
+        got.every((g, i) => g.edge === want[i].edge && JSON.stringify(g.geometry) === JSON.stringify(want[i].geometry));
+      if (!same) expect({ view, lod, margin, got }).toEqual({ view, lod, margin, got: want });
+      compared++;
+      for (const { edge } of got) {
+        const a = scene.byId.get(edge.from)!.rect;
+        const b = scene.byId.get(edge.to)!.rect;
+        const seen = { x: view.x - margin, y: view.y - margin, w: view.w + 2 * margin, h: view.h + 2 * margin };
+        const touches = (r: typeof a) => r.x <= seen.x + seen.w && seen.x <= r.x + r.w && r.y <= seen.y + seen.h && seen.y <= r.y + r.h;
+        if (!touches(a) && !touches(b)) crossing++;
+        if (moved !== null && (edge.from === moved || edge.to === moved)) ofMoved++;
+      }
+    };
+    for (let move = 0; move <= 4; move++) {
+      let moved: string | null = null;
+      if (move > 0 && scene.nodes.length > 0) {
+        // A drag step: one table moved, sometimes far out of the diagram's first bounds.
+        moved = pick(scene.nodes).node.id;
+        const far = next() < 0.3 ? 4 * spread : spread;
+        scene = moveNode(scene, moved, { x: int(-far, far), y: int(-far, far) });
+      }
+      for (let v = 0; v < 6; v++) {
+        const zoom = pick([0.05, 0.3, 1, 3]);
+        check({ x: int(-2 * spread, 2 * spread), y: int(-2 * spread, 2 * spread), w: 800 / zoom, h: 600 / zoom }, moved);
+      }
+      // A thin view across a link's middle, far from both of its tables.
+      const e = scene.model.edges.length > 0 ? pick(scene.model.edges) : null;
+      const g = e ? edgeGeometry(scene, e, "detail") : null;
+      if (g) {
+        const mid = edgePoint(g, 0.5);
+        check({ x: mid.x - 1, y: mid.y - 1, w: 2, h: 2 }, moved);
+      }
+      // Around the moved table, and degenerate views (empty, the whole world).
+      const m = moved !== null ? scene.byId.get(moved) : undefined;
+      if (m) check({ x: m.rect.x - 50, y: m.rect.y - 50, w: 100, h: 100 }, moved);
+      check({ x: int(-spread, spread), y: int(-spread, spread), w: 0, h: 0 }, moved);
+      check({ x: -1e7, y: -1e7, w: 2e7, h: 2e7 }, moved);
+    }
+  }
+  // The cases that matter were met: links seen with both tables off the view, a moved table's links.
+  expect(compared).toBeGreaterThan(4_000);
+  expect(crossing).toBeGreaterThan(100);
+  expect(ofMoved).toBeGreaterThan(100);
+});
+
+// ---- #535 review: what the grid keeps, and which scenes may use it ----
+
+/** A scene with enough links (more than the grid's threshold) for `visibleEdges` to use the grid. */
+function gridScene(links = 300, salt = 0) {
+  const nodes = Array.from({ length: 40 }, (_, i) => table(`t${i}`, ["id", "a_id"]));
+  const positions: Record<string, Point> = {};
+  nodes.forEach((n, i) => (positions[n.id] = { x: (i % 8) * 700, y: Math.floor(i / 8) * 500 }));
+  const edges = Array.from({ length: links }, (_, i) =>
+    link(`t${(i * 7 + salt) % 40}`, `t${(i * 13 + 3 + salt) % 40}`, { id: `e${salt}-${i}` }),
+  );
+  return sceneOf(nodes, edges, positions);
+}
+
+const WORLD = { x: -1e6, y: -1e6, w: 2e6, h: 2e6 };
+const AROUND = { x: 0, y: 0, w: 1500, h: 900 };
+
+function sameAsReference(scene: ReturnType<typeof gridScene>, view = AROUND) {
+  const want = visibleEdgesLinear(scene, view, "detail");
+  const got = visibleEdges(scene, view, "detail");
+  expect(got.map((g) => g.edge.id)).toEqual(want.map((w) => w.edge.id));
+  expect(got.map((g) => g.geometry)).toEqual(want.map((w) => w.geometry));
+  return got.length;
+}
+
+test("a_long_run_of_moves_with_a_query_after_each_keeps_no_chain_of_earlier_scenes", () => {
+  let scene = gridScene();
+  sameAsReference(scene);
+  for (let i = 0; i < 5_000; i++) {
+    scene = moveNode(scene, `t${i % 40}`, { x: 1 + ((i * 37) % 6000), y: 1 + ((i * 91) % 4000) });
+    // Before the query the scene knows the one it came from, and only that one...
+    expect(pendingMoveChain(scene)).toBe(1);
+    visibleEdges(scene, AROUND, "detail");
+    // ...after it, nothing: the scene stands alone.
+    expect(pendingMoveChain(scene)).toBe(0);
+  }
+  sameAsReference(scene);
+});
+
+test("many_moves_without_a_query_neither_overflow_the_stack_nor_keep_a_long_chain", () => {
+  let scene = gridScene();
+  sameAsReference(scene);
+  for (let i = 0; i < 10_000; i++) {
+    scene = moveNode(scene, `t${i % 40}`, { x: 1 + ((i * 37) % 6000), y: 1 + ((i * 91) % 4000) });
+    expect(pendingMoveChain(scene)).toBeLessThanOrEqual(16);
+  }
+  sameAsReference(scene);
+  expect(sameAsReference(scene, WORLD)).toBeGreaterThan(0);
+  expect(pendingMoveChain(scene)).toBe(0);
+});
+
+test("a_few_moves_between_two_queries_still_give_the_reference_links", () => {
+  let scene = gridScene();
+  sameAsReference(scene);
+  for (let round = 0; round < 40; round++) {
+    for (let k = 0; k < 1 + (round % 6); k++) scene = moveNode(scene, `t${(round * 5 + k) % 40}`, { x: round * 90 + k * 300, y: k * 700 });
+    sameAsReference(scene);
+    sameAsReference(scene, WORLD);
+  }
+});
+
+test("a_scene_with_the_same_byId_and_another_model_gets_its_own_index", () => {
+  const a = gridScene(300, 0);
+  sameAsReference(a);
+  // Same tables and positions (the very same `byId`), a longer list of other links.
+  const other = gridScene(500, 5);
+  const b = { ...a, model: { ...a.model, edges: other.model.edges } };
+  expect(b.byId).toBe(a.byId);
+  expect(sameAsReference(b, WORLD)).toBe(visibleEdgesLinear(b, WORLD, "detail").length);
+  sameAsReference(b);
+  // And the other way: a shorter list than the grid that was built first.
+  const c = { ...a, model: { ...a.model, edges: a.model.edges.slice(0, 260) } };
+  sameAsReference(c, WORLD);
+  sameAsReference(a, WORLD);
+});
+
+test("a_copy_with_other_nodes_as_hitAt_makes_uses_the_same_grid_and_stays_right", () => {
+  const scene = gridScene();
+  sameAsReference(scene, WORLD);
+  // `hitAt` copies the scene with only the visible tables in `nodes`: same model, same `byId`, so
+  // the same positions and reaches (a reach reads `byId`, never `nodes`).
+  const copy = { ...scene, nodes: scene.nodes.slice(0, 5) };
+  expect(copy.byId).toBe(scene.byId);
+  sameAsReference(copy, WORLD);
+  sameAsReference(copy);
 });

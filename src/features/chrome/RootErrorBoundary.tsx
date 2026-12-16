@@ -5,6 +5,7 @@ import * as ipc from "../../lib/ipc";
 import { reloadWindow, reloadWindowWithoutSession } from "../../lib/reloadWindow";
 import { strings } from "../../lib/strings";
 import { hasSystemTitleBar, hasTrafficLights } from "../../lib/windowFrame";
+import { CopySavedQueries } from "./CopySavedQueries";
 import { ResizeGrips } from "./ResizeHandles";
 
 const S = strings.window;
@@ -135,6 +136,7 @@ export class RootErrorBoundary extends Component<{ children: ReactNode }, State>
               {showDetails ? S.failedHideDetails : S.failedShowDetails}
             </button>
           </div>
+          <CopySavedQueries />
           {showDetails && (
             <p
               data-testid="root-error-details"

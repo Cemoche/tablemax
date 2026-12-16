@@ -348,6 +348,48 @@ test("an index a key or a parent index needs cannot be dropped, the reason namin
   expect(ops()).toEqual([{ kind: "dropIndex", name: "orders_user_uq" }]);
 });
 
+// #668: MySQL / MariaDB refuse to drop the last index a foreign key can use, and SQLite
+// drops a parent key's unique index only to fail every later write: the row says which key
+// of which table needs it, before anything is drafted.
+test.each(["mySql", "sqlite"] as const)("%s: an index a foreign key needs is not dropped, the key and its table named", async (dialect) => {
+  setup(true, dialect);
+  const owned = (name: string, fk: string, table: { schema: string | null; name: string } | null) => ({
+    name,
+    columns: ["status"],
+    unique: true,
+    primary: false,
+    definition: null,
+    owner: { kind: "foreignKey" as const, name: fk, table },
+  });
+  vi.mocked(ipc.tableInfo).mockResolvedValue({
+    ...info,
+    indexes: [
+      ...info.indexes,
+      owned("orders_status_uc", "line_status_fk", { schema: "public", name: "line" }),
+      owned("orders_status_other", "arch_status_fk", { schema: "archive", name: "line" }),
+      owned("fk_parent", "fk_parent", null),
+    ],
+  });
+  view();
+  const table = await screen.findByRole("table", { name: s.indexView.label });
+  const o = e.ownedCannotBeDropped;
+  for (const [name, why, text] of [
+    ["orders_status_uc", o.foreignKey("line_status_fk", "line"), "The foreign key line_status_fk of the table line needs this index"],
+    ["orders_status_other", o.foreignKey("arch_status_fk", "archive.line"), "The foreign key arch_status_fk of the table archive.line needs this index"],
+    ["fk_parent", o.foreignKey("fk_parent", null), "The foreign key fk_parent of this table needs this index"],
+  ]) {
+    const button = within(table).getByRole("button", { name: e.dropLabel(name) });
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(button).toHaveAttribute("data-tooltip", why);
+    expect(why.startsWith(text)).toBe(true);
+    await userEvent.click(button);
+  }
+  expect(ops()).toEqual([]);
+  // A plain index beside them is still dropped.
+  await userEvent.click(within(table).getByRole("button", { name: e.dropLabel("orders_user_uq") }));
+  expect(ops()).toEqual([{ kind: "dropIndex", name: "orders_user_uq" }]);
+});
+
 // #639: the index of a UNIQUE or EXCLUDE constraint is dropped with its constraint, and says so.
 test("the index of a unique or exclude constraint drops the constraint, said on the row", async () => {
   setup(true, "postgres");
