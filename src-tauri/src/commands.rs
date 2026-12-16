@@ -1462,12 +1462,24 @@ pub fn window_frame_scripts(frame: WindowFrame) -> Vec<String> {
 
 /// Builds a window from `config`, its page told which frame it has (`window_frame_scripts`).
 /// Every window goes through here, so none shows two title bars or none at all (#153), nor
-/// our window buttons beside the traffic lights (#158). It is built hidden and shown when its
-/// page script reports in (`window_ready`), or by the fallback with a frame that can be closed
-/// (`window_show`, #804): never a white frameless window without a close button.
+/// our window buttons beside the traffic lights (#158), and none navigates away from the
+/// app's page nor opens another window (`navigation`, #748; refusals logged). It is built
+/// hidden and shown when its page script reports in (`window_ready`), or by the fallback
+/// with a frame that can be closed (`window_show`, #804): never a white frameless window
+/// without a close button.
 pub fn build_window<R: tauri::Runtime, M: Manager<R>>(
     manager: &M,
     config: &tauri::utils::config::WindowConfig,
+) -> tauri::Result<tauri::WebviewWindow<R>> {
+    build_window_watched(manager, config, std::sync::Arc::new(crate::navigation::log_refusal))
+}
+
+/// [`build_window`], with `watch` told every navigation decision of the window (the
+/// real-runtime test records them; `build_window` logs the refusals).
+pub fn build_window_watched<R: tauri::Runtime, M: Manager<R>>(
+    manager: &M,
+    config: &tauri::utils::config::WindowConfig,
+    watch: crate::navigation::Watcher,
 ) -> tauri::Result<tauri::WebviewWindow<R>> {
     let mut config = config.clone();
     // Without the gate (an app that does not manage it) nothing would ever show the window:
@@ -1478,11 +1490,12 @@ pub fn build_window<R: tauri::Runtime, M: Manager<R>>(
         // Before the build: the page may report in before `build` returns.
         gate.created(&config.label, window_frame(&config, cfg!(target_os = "macos")) == WindowFrame::Frameless);
     }
+    let origins = crate::navigation::AppOrigins::for_window(manager.config(), &config);
     let mut builder = tauri::WebviewWindowBuilder::from_config(manager, &config)?;
     for script in window_frame_scripts(window_frame(&config, cfg!(target_os = "macos"))) {
         builder = builder.initialization_script(script);
     }
-    match builder.build() {
+    match crate::navigation::guard(builder, origins, watch).build() {
         Ok(window) => {
             if gate.is_some() {
                 crate::window_show::arm_fallback(manager.app_handle(), &config.label);
