@@ -103,6 +103,8 @@ bytes = "1"
 # Redis (driver/redis/): no TLS feature of redis-rs; the app opens the stream itself (TCP,
 # or an SSH channel) and puts TLS on it with the tokio-rustls above (ring only, like the rest).
 redis = { version = "1.8", default-features = false, features = ["tokio-comp"] }
+# Wipes a private key file's text and a passphrase copy on drop (ssh/mod.rs, ssh/tunnel.rs, #685); already in the tree.
+zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
 # O_NOFOLLOW / O_NONBLOCK for reading settings.json through one handle (#53); already in the tree.
