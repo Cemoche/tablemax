@@ -35,6 +35,8 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
 - `tests/layout/` — layout suite (#590): Playwright, the built frontend in Chromium with a fake
   backend (`fakeBackend.ts`), one geometry check (`geometry.ts`) on every screen of `screens.spec.ts`.
   Browser once: `pnpm exec playwright install --with-deps --only-shell chromium`.
+- `tests/fixtures/` — cases shared by the Rust and the frontend tests
+  (`clickhouse-lexer-cases.json`: how ClickHouse's own lexer reads tricky texts).
 - `docker-compose.test.yml` — test databases and sshd.
 - `.claude/` — shared Claude Code config: `settings.json`, `hooks/`, `skills/` (the workflow below).
   Nothing else in `.claude/` is tracked: `.gitignore` names the shared files one by one.

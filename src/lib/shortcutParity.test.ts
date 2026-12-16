@@ -116,6 +116,7 @@ const OUTSIDE_5_3: KeymapActionId[] = [
   "pane.focusNext", // windowing spec §A.4 S8
   "pane.focusPrevious", // windowing spec §A.4 S8
   "processes.open", // server admin spec §A.2 (process list)
+  "documents.cycleView", // #738 (MongoDB view switch)
 ];
 
 test("every_spec_shortcut_registered_with_default: each §5.3 row has its action, scope and defaults", () => {

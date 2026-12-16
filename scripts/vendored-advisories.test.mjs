@@ -110,6 +110,7 @@ describe("advisories of the vendored crates", () => {
     expect(copies).toEqual([
       { name: "bson", version: "2.15.0" },
       { name: "mongodb", version: "3.9.1" },
+      { name: "mysql_common", version: "0.37.3" },
     ]);
     expect(VENDORED).toEqual(copies);
   });
