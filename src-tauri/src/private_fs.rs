@@ -19,7 +19,7 @@ pub(crate) use crate::store::create_private_dir_all;
 
 /// Files of the data directory tightened at startup. `app.db` is not listed:
 /// `ConnectionStore::open` makes it private itself.
-pub const PRIVATE_FILES: &[&str] = &["settings.json", "known_hosts"];
+pub const PRIVATE_FILES: &[&str] = &["settings.json", "known_hosts", "updates.json"];
 
 /// Creates `path` for writing, owner-only (0600) on Unix. Fails when anything already
 /// exists there, a symbolic link included (dangling or not): `create_new` is

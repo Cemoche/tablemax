@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import keymapActions from "./keymap-actions.json";
 import { KEYMAP_ACTIONS, defaultShortcuts, isKeymapActionId, isValidShortcut } from "./keymapRegistry";
 import menu from "./macos-menu.json";
-import { MENU_ACTION_EVENT, MENU_ACTION_IDS, menuActionOf, onMenuAction } from "./macosMenu";
+import { MENU_ACTION_EVENT, MENU_ACTION_IDS, PAGE_COMMAND_IDS, menuActionOf, onMenuAction } from "./macosMenu";
 import { strings } from "./strings";
 
 vi.mock("@tauri-apps/api/event");
@@ -67,14 +67,21 @@ test("the menu's accelerators are written in the keymap's grammar, each with Mod
   }
 });
 
-test("every action of the menu is a keymap action the page handles", () => {
+test("every action of the menu is a keymap action, or a command of the page without a key, that the page handles", () => {
   const ids = Object.values(menu.actions);
-  expect(ids).toEqual(["settings.open"]);
+  expect(ids).toEqual(["updates.check", "settings.open"]);
   expect([...MENU_ACTION_IDS]).toEqual(ids);
   for (const id of ids) {
+    if ((PAGE_COMMAND_IDS as readonly string[]).includes(id)) {
+      // A command without a shortcut (the palette's "Check for Updates…"): never a keymap action.
+      expect(keymapActions, id).not.toContain(id);
+      expect(isKeymapActionId(id), id).toBe(false);
+      continue;
+    }
     expect(keymapActions, id).toContain(id);
     expect(isKeymapActionId(id), id).toBe(true);
   }
+  expect([...PAGE_COMMAND_IDS]).toEqual(["updates.check"]);
   // Each action names the item that carries it.
   for (const item of Object.keys(menu.actions)) expect(Object.keys(menu.labels)).toContain(item);
 });
@@ -84,6 +91,7 @@ test("the labels are the menu's wording, read by strings.ts and by Rust", () => 
   expect(Object.keys(menu.labels)).toEqual([
     "app",
     "about",
+    "checkForUpdates",
     "settings",
     "services",
     "hide",
@@ -109,6 +117,7 @@ test("the labels are the menu's wording, read by strings.ts and by Rust", () => 
   expect(menu.labels.about).toBe(`About ${strings.appName}`);
   expect(menu.labels.quit).toBe(`Quit ${strings.appName}`);
   expect(menu.labels.settings).toBe("Settings…");
+  expect(menu.labels.checkForUpdates).toBe(strings.palette.action.checkForUpdates);
   // No Close Window: ⌘W closes the tab.
   expect(Object.keys(menu.labels).some((key) => /close/i.test(key))).toBe(false);
 });
