@@ -1446,10 +1446,12 @@ pub fn target_id(cfg: &ConnectionConfig) -> String {
 }
 
 /// Whether the row `prev` kept a secret of `kind` in the keyring: only then can the keyring
-/// hold an entry for it (#778).
+/// hold an entry for it (#778). A SQLite row never owns a database password (#849).
 fn keeps_in_keyring(prev: &ConnectionConfig, kind: SecretKind) -> bool {
     match kind {
-        SecretKind::DbPassword => prev.password_mode == PasswordMode::Keyring,
+        SecretKind::DbPassword => {
+            prev.kind != DriverKind::Sqlite && prev.password_mode == PasswordMode::Keyring
+        }
         _ => prev
             .ssh
             .as_ref()
@@ -1738,6 +1740,12 @@ impl PreviousSecrets {
     }
 }
 
+/// Whether the row of `cfg` may hold any secret in the keyring: some kind it
+/// `keeps_in_keyring`. A row that holds none is deleted without a working keyring (#849).
+fn holds_keyring_secret(cfg: &ConnectionConfig) -> bool {
+    SecretKind::ALL.iter().any(|&kind| keeps_in_keyring(cfg, kind))
+}
+
 pub fn delete_connection(
     store: &ConnectionStore,
     secrets: &dyn SecretStore,
@@ -1745,8 +1753,10 @@ pub fn delete_connection(
 ) -> AppResult<()> {
     // Before the keyring: secrets deleted for a row the store then keeps would be lost (#593).
     store.ensure_writable()?;
-    // SQLite connections never own a secret: clean up best-effort, never block on the keyring.
-    let sqlite = matches!(store.get(id), Ok(c) if c.kind == DriverKind::Sqlite);
+    // A row that stores no keyring secret (Ask / None, SQLite) is deleted without a working
+    // keyring: the removals below are best effort (#849). A row that holds one, or one that
+    // cannot be read, keeps the strict rule: no secret is orphaned silently.
+    let holds_secret = store.get(id).map_or(true, |c| holds_keyring_secret(&c));
     // Attempt every kind even if one fails; keep the row so the user can retry.
     let mut first_err: Option<AppError> = None;
     for kind in SecretKind::ALL {
@@ -1755,7 +1765,7 @@ pub fn delete_connection(
         }
     }
     if let Some(e) = first_err
-        && !sqlite
+        && holds_secret
     {
         return Err(e);
     }
@@ -2508,7 +2518,7 @@ mod tests {
             fail: SecretKind::DbPassword,
             attempted: Mutex::new(vec![]),
         };
-        let mut saved = cfg("x", PasswordMode::Ask);
+        let mut saved = cfg("x", PasswordMode::Keyring);
         saved.id = "fixed-id".into();
         store.upsert(&saved).unwrap();
         for k in SecretKind::ALL {
@@ -2526,6 +2536,32 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn delete_connection_without_keyring_secret_works_with_a_failing_keyring() {
+        for mode in [PasswordMode::Ask, PasswordMode::None] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = open(&dir);
+            let sec = BrokenSecrets;
+            let mut saved = cfg("x", mode);
+            saved.id = "fixed-id".into();
+            store.upsert(&saved).unwrap();
+            delete_connection(&store, &sec, &saved.id).unwrap();
+            assert!(store.get(&saved.id).is_err());
+        }
+    }
+
+    #[test]
+    fn delete_connection_with_ssh_keyring_secret_is_refused_when_keyring_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let mut saved = cfg("x", PasswordMode::Ask);
+        saved.id = "fixed-id".into();
+        saved.ssh = Some(ssh_settings(SshAuth::Password, PasswordMode::Keyring));
+        store.upsert(&saved).unwrap();
+        assert!(delete_connection(&store, &BrokenSecrets, &saved.id).is_err());
+        assert!(store.get(&saved.id).is_ok());
     }
 
     #[test]
