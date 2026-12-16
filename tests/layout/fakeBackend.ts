@@ -57,6 +57,7 @@ export function installFakeBackend(scenario: FakeScenario): void {
     interfaceScale: 1,
     dataFontSize: 13,
     useSystemTitleBar: false,
+    updateCheck: "ask",
     ...(s.settings ?? {}),
   };
   const connections: Json[] = (s.connections ?? []).map((c) => ({ ...c }));
