@@ -17,7 +17,8 @@
 //! number and in depth (`ssh::read_bounded`): a FIFO, a device or a huge file is reported
 //! when a host is resolved, never waited on or read whole. A missing file reads as empty.
 //! On Unix each one must pass `ssh`'s own owner and mode check (`owner_and_mode_ok`), or
-//! `resolve` fails naming it; Windows (ACLs in OpenSSH for Windows) is not checked yet.
+//! `resolve` fails naming it; on Windows the same files must pass OpenSSH for Windows' ACL
+//! rule (`ssh::acl`).
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -244,7 +245,7 @@ fn owner_and_mode_ok(uid: u32, mode: u32, me: u32) -> bool {
 }
 
 #[cfg(unix)]
-fn check_owner_and_mode(meta: &std::fs::Metadata) -> std::io::Result<()> {
+fn check_owner_and_mode(_file: &std::fs::File, meta: &std::fs::Metadata) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: getuid takes no argument and cannot fail.
     let me = unsafe { libc::getuid() };
@@ -257,10 +258,16 @@ fn check_owner_and_mode(meta: &std::fs::Metadata) -> std::io::Result<()> {
     ))
 }
 
-/// OpenSSH for Windows checks the file's ACLs instead (`check_secure_file_permission`);
-/// not done here yet.
-#[cfg(not(unix))]
-fn check_owner_and_mode(_meta: &std::fs::Metadata) -> std::io::Result<()> {
+/// OpenSSH for Windows checks the file's owner and ACL instead
+/// (`check_secure_file_permission`): see [`super::acl`].
+#[cfg(windows)]
+fn check_owner_and_mode(file: &std::fs::File, _meta: &std::fs::Metadata) -> std::io::Result<()> {
+    super::acl::check_file(file)
+}
+
+/// Neither Unix nor Windows: nothing to check.
+#[cfg(not(any(unix, windows)))]
+fn check_owner_and_mode(_file: &std::fs::File, _meta: &std::fs::Metadata) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -1444,6 +1451,34 @@ mod tests {
                 assert!(e.message.starts_with("cannot read the ssh config: ~/.ssh/config: bad owner or permissions"), "{}", e.message);
             }
         }
+    }
+
+    /// On Windows the config and its includes go through the ACL rule of OpenSSH for Windows
+    /// (`ssh::acl`): an extra `Everyone:(W)` entry refuses the file, naming it.
+    #[cfg(windows)]
+    #[test]
+    fn a_config_writable_by_everyone_is_refused() {
+        let icacls = |path: &Path, grant: &str| {
+            let out = std::process::Command::new("icacls")
+                .arg(path)
+                .args(["/grant", grant])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        };
+        let dir = home_with_config(b"Include config.d/work\nHost *\n  Port 2200\n");
+        let d = dir.path().join(".ssh").join("config.d");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("work"), "Host h\n  HostName elsewhere.example\n").unwrap();
+        assert_eq!(load_home(dir.path()).resolve("h").unwrap().host_name, "elsewhere.example");
+        icacls(&d.join("work"), "*S-1-1-0:(W)");
+        let e = load_home(dir.path()).resolve("h").unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Io);
+        assert!(e.message.starts_with("cannot read the ssh config: ~/.ssh/config.d/work: bad owner or permissions"), "{}", e.message);
+        let config = dir.path().join(".ssh").join("config");
+        icacls(&config, "*S-1-1-0:(W)");
+        let e = load_home(dir.path()).resolve("h").unwrap_err();
+        assert!(e.message.starts_with("cannot read the ssh config: ~/.ssh/config: bad owner or permissions"), "{}", e.message);
     }
 
     /// Every included file is checked too (`Include` adds `SSHCONF_CHECKPERM`), and the
