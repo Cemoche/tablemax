@@ -1717,6 +1717,77 @@ else
   fail "ci.yml: the Hygiene job installs minisign for these tests"
 fi
 
+# --- end-to-end update test (scripts/update-e2e.sh, update-e2e.yml) -------------------
+
+E2E="$ROOT/scripts/update-e2e.sh"
+printf 'dGVzdCBwdWJsaWMga2V5\n' >"$TMP/e2e.key.pub"
+overlay="$(bash "$E2E" overlay 0.0.2 "$TMP/e2e.key.pub" 2>&1)"
+if [[ "$(jq -c . <<<"$overlay" 2>/dev/null)" == '{"version":"0.0.2","plugins":{"updater":{"pubkey":"dGVzdCBwdWJsaWMga2V5","endpoints":["http://127.0.0.1:8765/latest.json"],"dangerousInsecureTransportProtocol":true}}}' ]]; then
+  ok "update-e2e: the build overlay names the version, the test key and the loopback feed only"
+else
+  fail "update-e2e: the build overlay names the version, the test key and the loopback feed only ($overlay)"
+fi
+expect "update-e2e: overlay refuses a non-version" 1 "is not a version" bash "$E2E" overlay v1 "$TMP/e2e.key.pub"
+expect "update-e2e: feed refuses a directory without an update package" 1 "has no update package of 0.0.2" \
+  bash "$E2E" feed 0.0.2 "$TMP" "$TMP/e2e.key"
+expect "update-e2e: unknown command prints the usage" 2 "run-appimage" bash "$E2E" nope
+expect "update-e2e: the usage names run-macos" 2 "run-macos <old.app>" bash "$E2E" nope
+expect "update-e2e: run-macos with three arguments prints the usage" 2 "run-macos" bash "$E2E" run-macos a b c
+expect "update-e2e: run-macos-refused with five arguments prints the usage" 2 "run-macos" \
+  bash "$E2E" run-macos-refused a b c d e
+if [[ "$(uname -s)" != Darwin ]]; then
+  expect "update-e2e: run-macos refuses to run off macOS" 1 "runs on macOS only" \
+    bash "$E2E" run-macos "$TMP/TableMax.app" "$TMP" 0.0.2 10
+fi
+# scripts/update-e2e.ps1 (Windows): its argument checks run on any system with pwsh, which
+# ships on GitHub's Ubuntu runners (a missing pwsh in CI is a failure, as above).
+E2E_PS="$ROOT/scripts/update-e2e.ps1"
+if command -v pwsh >/dev/null 2>&1; then
+  mkdir -p "$TMP/e2e-ps-feed" "$TMP/e2e-ps-empty"
+  printf '{}\n' >"$TMP/e2e-ps-feed/latest.json"
+  printf 'not an installer\n' >"$TMP/e2e-ps-setup.exe"
+  printf '%s\n' 'param([string] $Path)' '$errors = $null' \
+    '$null = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$null, [ref]$errors)' \
+    '$errors | ForEach-Object { $_.ToString() }' >"$TMP/e2e-ps-parse.ps1"
+  ps_errors="$(pwsh -NoProfile -File "$TMP/e2e-ps-parse.ps1" -Path "$E2E_PS" 2>&1)"
+  if [[ -z "$ps_errors" ]]; then ok "update-e2e.ps1 parses"; else fail "update-e2e.ps1 parses ($ps_errors)"; fi
+  expect "update-e2e.ps1 refuses a non-version" 2 "'v2' is not a version" \
+    pwsh -NoProfile -File "$E2E_PS" -Installer "$TMP/e2e-ps-setup.exe" -Feed "$TMP/e2e-ps-feed" -Expected v2 -TimeoutSeconds 10
+  expect "update-e2e.ps1 refuses a missing installer" 2 "no such installer" \
+    pwsh -NoProfile -File "$E2E_PS" -Installer "$TMP/none.exe" -Feed "$TMP/e2e-ps-feed" -Expected 0.0.2 -TimeoutSeconds 10
+  expect "update-e2e.ps1 refuses a feed without latest.json" 2 "has no latest.json" \
+    pwsh -NoProfile -File "$E2E_PS" -Installer "$TMP/e2e-ps-setup.exe" -Feed "$TMP/e2e-ps-empty" -Expected 0.0.2 -TimeoutSeconds 10
+  if [[ "$(uname -s)" != MINGW* && "$(uname -s)" != MSYS* ]]; then
+    expect "update-e2e.ps1 refuses to run off Windows" 1 "runs on Windows only" \
+      pwsh -NoProfile -File "$E2E_PS" -Installer "$TMP/e2e-ps-setup.exe" -Feed "$TMP/e2e-ps-feed" -Expected 0.0.2 -TimeoutSeconds 10
+  fi
+elif [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+  fail "pwsh is missing on this CI runner: the update-e2e.ps1 tests cannot run"
+else
+  echo "skip - update-e2e.ps1 argument tests (no pwsh here; CI runs them)"
+fi
+e2e_jobs="$(sed -n '/^jobs:/,$p' "$ROOT/.github/workflows/update-e2e.yml")"
+for needle in 'runs-on: windows-latest' 'build 0.0.1 nsis' 'scripts/update-e2e.ps1' 'runs-on: macos-latest' \
+  'build 0.0.1 app' 'update-e2e.sh run-macos \' 'update-e2e.sh run-macos-refused' 'needs.macos.result'; do
+  if [[ "$e2e_jobs" == *"$needle"* ]]; then ok "update-e2e.yml has: $needle"; else fail "update-e2e.yml has: $needle"; fi
+done
+e2e_wf="$ROOT/.github/workflows/update-e2e.yml"
+if [[ -f "$e2e_wf" ]] && ! grep -q -E 'secrets\.|^[[:space:]]*environment:' "$e2e_wf"; then
+  ok "update-e2e.yml: no secret and no environment"
+else
+  fail "update-e2e.yml: no secret and no environment"
+fi
+if grep -rq --include='tauri*.conf.json' -i 'dangerous\|127\.0\.0\.1' "$ROOT/src-tauri"; then
+  fail "the committed Tauri configuration has no insecure transport and no loopback endpoint"
+else
+  ok "the committed Tauri configuration has no insecure transport and no loopback endpoint"
+fi
+if [[ "$(job_text build)" == *'grep -a -q TABLEMAX_UPDATE_E2E src-tauri/target/release/tablemax'* ]]; then
+  ok "release.yml: the Linux build checks that the release binary has no update test hook"
+else
+  fail "release.yml: the Linux build checks that the release binary has no update test hook"
+fi
+
 echo
 if [[ $failures -eq 0 ]]; then echo "all release script tests passed"; else
   echo "$failures release script test(s) failed"; exit 1

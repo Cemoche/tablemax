@@ -65,6 +65,20 @@ gh run list --workflow release.yml --limit 3
 ```
 
 - No `admin` / `maintain` permission → stop: releases are cut by the maintainers.
+- **The protections around the update key** (read-only; both must hold, otherwise stop and tell
+  the owner, who sets them in the repository settings: never set them yourself). The publish
+  job runs in the environment `release`, which holds the updater key: it needs a required
+  reviewer, and no administrator bypass of it. Tags `v*` are covered by an active ruleset that
+  restricts creating, updating and deleting them:
+  ```bash
+  gh api 'repos/{owner}/{repo}/environments/release' --jq '{admins_bypass: .can_admins_bypass, reviewers: [.protection_rules[] | select(.type == "required_reviewers") | .reviewers[].reviewer.login]}'
+  # must show "admins_bypass":false and at least one reviewer
+  for id in $(gh api 'repos/{owner}/{repo}/rulesets' --jq '.[] | select(.target == "tag" and .enforcement == "active") | .id'); do
+    gh api "repos/{owner}/{repo}/rulesets/$id" --jq 'select(.conditions.ref_name.include | index("refs/tags/v*")) | "\(.name): \([.rules[].type] | sort | join(" "))"'
+  done
+  # must print a line that holds creation, deletion and update
+  ```
+  A missing environment (404), no reviewer, `admins_bypass` true, or no such line: stop.
 - A Release run in progress or queued → say so and wait (`gh run watch <id>`).
 - `LAST` = the last stable release's tag; **none** → this is the first release: the range is
   all of `origin/main`.
@@ -215,13 +229,18 @@ gh run list --workflow release.yml --branch "v<version>" --event push --limit 1 
 gh run watch <id> --exit-status --interval 60     # about 35 minutes; run it in the background
 ```
 
-Tell the user it is running and roughly how long it takes. A tag whose version files or notes
+Tell the user it is running and roughly how long it takes. **The publish job does not start
+by itself: it waits for the owner's approval in the `release` environment** (Actions → the run →
+**Review deployments** → tick `release` → **Approve and deploy**; the reviewer is the one
+step 1 showed). Say so as soon as the smoke tests are done: until the owner approves, the run
+stays "Waiting" and nothing is published. You never approve it, and you never ask for the
+owner's approval to be bypassed. A tag whose version files or notes
 are wrong fails "Build on Ubuntu 22.04" in its first step, within a minute. Its jobs: "Build on Ubuntu 22.04",
 "Smoke test on Ubuntu 24.04", "Build on Windows", "Smoke test on windows-2022", "Smoke test
 on windows-2025", "Does the macOS app need a build?" (always yes on a tag), "Build on macOS
 (universal)", "Smoke test on macos-latest", "Smoke test on macos-15-intel", then "Publish the
-GitHub Release", which starts only when every smoke test passed (and, if the environment
-`release` requires a reviewer, once the owner approved it on the run's page). It signs the
+GitHub Release", which starts only when every smoke test passed and the owner approved it
+(Review deployments, above). It signs the
 update files, checks the signatures against the public key of `src-tauri/tauri.conf.json`,
 writes `latest.json` and creates the release as a draft, made public once every file is up.
 A missing secret fails it at "The updater signing key is there", a key that does not match

@@ -100,7 +100,10 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `ALL_SQL`, tested to be a read that never names a password or hash column nor reads
   `*`: `accounts::secrets_in`, `safety::star_outside_count`).
 - `ssh/` — tunnels with russh (`tunnel.rs`), `~/.ssh/config` aliases (`config.rs`),
-  host key checks (`known_hosts.rs`), MongoDB's loopback end of a tunnel (`socks.rs`).
+  host key checks (`known_hosts.rs`), MongoDB's loopback end of a tunnel (`socks.rs`), the
+  SSH agent a tunnel authenticates with (`agent.rs`: `SSH_AUTH_SOCK` on Unix; on Windows
+  `SSH_AUTH_SOCK` when it names a pipe, the OpenSSH agent pipe, then Pageant; an agent only
+  ever falls back to another agent, never to a password or a key file).
   A tunnel is never a forwarder on a local port (#151, see "Loopback listeners").
 - `relay.rs` — the connections to a server that the app opens itself (`Route`: over TCP
   to count the bytes, or on an SSH channel) and the one-connection relay MySQL needs
@@ -204,6 +207,20 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   (`PREVIOUS_IDENTIFIERS`) at startup, before anything opens it; a new identifier change
   adds the old one at the front of that list. The keyring service name (`secrets::SERVICE`)
   does not follow the identifier.
+- `updates.rs` — updates (spec distribution §3 D and §6): the policy (`settings::UpdateCheck`:
+  `ask` by default, `auto`, `off`; `auto_check_due`, `should_ask`), `UpdateState` in
+  `updates.json`, `InstallMode` (in place, a download page for the `.deb`, unsupported with a
+  reason), the `UpdateSource` trait (`PluginSource` over `tauri-plugin-updater`, a fake in the
+  tests) and `UpdateManager` (the found update, verified bytes, a cancellable download of at
+  most 200 MiB and 30 min). **The updater plugin is called from Rust only**: no `updater:*`
+  permission, `capabilities/default.json` stays `["core:default"]`, the frontend uses the
+  `update_*` commands. The only requests are the plugin's `GET` of the one manifest and, after
+  the user's "Install Update", of a package under the release's address
+  (`package_url_allowed`); a signature (against `plugins.updater.pubkey`, and carrying the
+  announced version: `requireSignedVersion`) is checked at download and at install. Nothing
+  restarts on its own. `updates/e2e.rs` is a hook compiled in debug builds only (never in a
+  release binary: `release.yml` greps for its variable); the test feed's key and plain-HTTP
+  endpoint come from a build overlay, never from a committed file.
 - `menu.rs` — the macOS application menu (`macos_menu_spec`: data, tested on every system;
   labels and keys in `src/lib/macos-menu.json`, shared with the frontend). `install`
   registers it on macOS only. An item of ours sends `menu-action` (a keymap action id) to

@@ -102,6 +102,16 @@ jobs:
           pinned="$(bash scripts/release-tools.sh env)" # fails the step, unlike a bare eval "$(…)"
           eval "$pinned"
           pnpm build:app 2>&1 | tee "$RUNNER_TEMP/build.log"
+      # The end-to-end update test's hook (src-tauri/src/updates/e2e.rs) exists in debug builds
+      # only: its variable's name must not be in the release binary (the Update e2e workflow
+      # checks that the debug binary has it, so this grep would see it).
+      - name: The release binary has no end-to-end update test hook
+        run: |
+          test -s src-tauri/target/release/tablemax
+          if grep -a -q TABLEMAX_UPDATE_E2E src-tauri/target/release/tablemax; then
+            echo "::error::the release binary contains the debug-only update test hook (TABLEMAX_UPDATE_E2E)"; exit 1
+          fi
+          echo "ok   no TABLEMAX_UPDATE_E2E in the release binary"
       # Not dist/: that is where Vite writes the frontend build (#60).
       - name: Collect the packages
         run: |

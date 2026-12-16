@@ -38,6 +38,10 @@ use tokio::sync::Notify;
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::settings::{self, UpdateCheck};
 
+/// The end-to-end update test's hook: debug builds only, never in a release binary.
+#[cfg(debug_assertions)]
+pub mod e2e;
+
 /// The one manifest the app reads (`plugins.updater.endpoints` in `tauri.conf.json`): the
 /// release `update-feed`, which every release updates, beta or stable (GitHub's
 /// `releases/latest/` never serves a pre-release). Its tag is not a `v*` tag: the manifest is

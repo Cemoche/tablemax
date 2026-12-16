@@ -143,6 +143,75 @@ newer** (glibc 2.35), and each release is smoke-tested on Ubuntu 24.04.
   theme follows that; `APPIMAGE_GTK_THEME=Adwaita:dark` forces dark.
 - Check a download: `sha256sum -c SHA256SUMS --ignore-missing`.
 
+### Updates
+
+TableMax can look for a new version, download it and install it. **It never does so without
+you:** by default it makes no request at all until you agree.
+
+**What leaves your machine.** A check is one `GET` of a public file,
+`https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json`, which every
+release updates, beta or stable: betas get updates too, and a beta is offered to a stable
+install when it is newer ([the update feed](#cutting-a-release-maintainers)). The address is the
+same for everyone, with no query and no cookie. The request carries two headers,
+`User-Agent: tauri-plugin-updater/<version>` (the version of the updater library, not of
+TableMax) and `Accept`; it carries neither TableMax's version, nor your system, nor any
+identifier: the comparison of versions is done on your machine. GitHub sees your IP address
+and that user agent, as for any download. Nothing about your connections, databases or queries
+is ever sent. The request comes from the Rust side of the app, never from the window. Only
+when you press **Install Update** does a second `GET` fetch the package named in that file
+(a file of the same release on `github.com`, over HTTPS).
+
+**When.** The setting is in Settings → General → Updates.
+
+- **Ask** (the default): nothing is requested on its own. At the second launch, TableMax asks
+  once, "Check for updates automatically?", and says what is sent. **Check Automatically**
+  switches to Auto, **Don't Check** to Off. Closing the question with Escape answers nothing:
+  it is asked again at the next launch, and until you answer no automatic request is made.
+- **Auto** (the checkbox "Check for updates automatically"): 15 seconds after the launch, then
+  at most once every 24 hours, counted from the last attempt (a failed one included).
+- **Off**: never.
+- **Check Now** (Settings → General → Updates; "Check for Updates…" in the command palette
+  and, on macOS, in the TableMax menu) always makes a check, whatever the setting.
+
+**Installing.** An available version opens a dialog with its version, release notes (shown as
+plain text) and three choices: **Skip This Version**, **Remind Me Later** and **Install
+Update**. The download shows its progress and can be cancelled; it is stopped if the file is
+larger than 200 MiB or takes longer than 30 minutes. When it is done, **Restart to Update**
+installs it. **Nothing restarts without that click.** If tabs have unsaved changes, a query is
+running, an SQL tab holds a session (an open transaction in it would be rolled back) or an
+export or import is running, TableMax says so first and waits for your answer; it saves your open tabs before it restarts.
+
+**Why you can trust the file.** Every update file is signed by the project (minisign) with a
+key that is never in the repository and that only the release job can use. TableMax checks the
+signature against the public key built into the app when the download ends and again just
+before installing, and installs nothing that does not match. A version that is not newer than
+the running one is never offered, and a package whose signature does not carry the version the
+manifest announces is refused, so an old signed package cannot be replayed. These signatures
+are not code signatures: Windows and macOS do not see them (see
+[Windows](#windows) and [macOS](#macos) for what they say about the installer and the app).
+
+**By system.**
+
+- **Windows**: the installer runs in passive mode (a progress bar, no questions), still for
+  your user only, without administrator rights. It closes TableMax and starts it again when it
+  is done.
+- **macOS**: TableMax cannot replace itself while it runs from a disk image or from the
+  temporary read-only location macOS uses for a freshly downloaded app: it says "Move TableMax
+  to the Applications folder to update it". After each update macOS asks again for access to each saved
+  password (the app is signed ad hoc): see [macOS](#macos).
+- **Linux, AppImage**: the AppImage file is replaced in place, so the file and its folder must
+  be writable; otherwise the dialog says that TableMax cannot replace it.
+- **Linux, `.deb`**: TableMax tells you that a new version exists and shows its release page
+  with a **Copy Download Link** button; it does not install anything. A `.deb` is owned by
+  `apt`, and installing one behind its back with `dpkg` does not resolve dependencies and can
+  leave the package half configured; an apt repository, which would update it, is planned.
+- A development build, an `.rpm` or an MSI cannot update itself: the dialog says why.
+
+**The first version that has this feature must be installed by hand.** An older TableMax has
+no updater and cannot update itself to it: download the package of that version from the
+[Releases page](https://github.com/Cemoche/tablemax/releases) once; later versions come
+through the dialog.
+
 ### Build the packages yourself
 
 `pnpm build:app` (`tauri build`) writes `src-tauri/target/release/bundle/deb/*.deb` and
@@ -206,7 +275,7 @@ the version from the commits since the last tag, and asks before pushing the tag
    smoke-tests the packages (Ubuntu 24.04; the installer on Windows Server 2022 and 2025:
    install, start, close, uninstall; the DMG on an Apple Silicon and an Intel macOS runner:
    mount, signature and architectures checked, start, quit) and, when every smoke test
-   passed, signs the update files (below), checks the signatures against the public key of
+   passed **and the owner approved the deployment** (below), signs the update files, checks the signatures against the public key of
    `src-tauri/tauri.conf.json`, writes `latest.json` and publishes the GitHub Release with the
    `.deb`, the AppImage, the Windows installer, the DMG, the update archive, `latest.json`,
    `SHA256SUMS` (the six of them) and, as its text, the install and checksum notes followed
@@ -219,9 +288,18 @@ the version from the commits since the last tag, and asks before pushing the tag
    (its version, beta or stable, unless a higher version was already published: the feed never
    goes backward).
 
+   **The publish job waits for the owner's approval.** It runs in the GitHub environment
+   `release`, which holds the update key and has a required reviewer (the owner, with no
+   administrator bypass). Once the smoke tests are green the run stops at "Waiting": the
+   owner opens Actions → the run → **Review deployments**, ticks `release` and chooses
+   **Approve and deploy**. Until then nothing is signed or published; the tags `v*` are also
+   covered by a ruleset that restricts creating, updating and deleting them (administrators
+   can bypass it). `/release` checks both settings before it tags.
+
 **The update feed.** `latest.json` is what installed apps will read (tauri-plugin-updater,
 endpoint `https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json` in
-`src-tauri/tauri.conf.json`; the app does not check for updates yet). GitHub's
+`src-tauri/tauri.conf.json`; what the app does with it is described in
+[Download › Updates](#updates)). GitHub's
 `releases/latest/` never points at a pre-release, so the feed has a fixed home instead: the
 release `update-feed` (a pre-release itself, holding `latest.json` only), to which the job
 `update-feed`, after `publish`, copies the new `latest.json` from the public versioned release
@@ -243,7 +321,7 @@ the public key it was built with, `plugins.updater.pubkey`.
 
 - The private key and its password are secrets of the GitHub environment **`release`**
   (`TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`), which only `v*` tags
-  can use; the owner created the pair once with `pnpm tauri signer generate -w <file>` (a
+  can use, after the reviewer's approval; the owner created the pair once with `pnpm tauri signer generate -w <file>` (a
   strong password) and keeps a backup of both, off GitHub, in a password manager. The key
   is never committed, printed or given to a pull request: only the `publish` job, on a tag,
   gets it, in the two steps that sign. If the secrets are missing, `publish` stops at "The
@@ -324,7 +402,10 @@ open connection, `Ctrl+Shift+K` shows the list again.
   (chain and host name). Optional CA, client certificate and key files. New connections
   default to `verify-full` for remote hosts and `prefer` for local hosts or SSH tunnels.
 - **SSH tunnels**: password, private key (passphrase asked when the key is encrypted) or
-  SSH agent. `~/.ssh/config` aliases are resolved (`HostName`, `User`, `Port`,
+  SSH agent: on Linux and macOS (where launchd provides it) the agent that `SSH_AUTH_SOCK`
+  names; on Windows `SSH_AUTH_SOCK` when it names a pipe, then the OpenSSH agent of Windows,
+  then Pageant (the first one that answers is used, and a missing agent never falls back to
+  a password or a key file). `~/.ssh/config` aliases are resolved (`HostName`, `User`, `Port`,
   `IdentityFile`). An unknown host key is shown as a `SHA256:…` fingerprint to confirm,
   then saved in the app's `known_hosts`; a changed key blocks the connection. A tunnel does
   not open a forwarding port on your machine for anyone to use: TableMax lets only its
@@ -625,7 +706,7 @@ The other way round, a name can ask for a confirmation it does not need: in Post
 ## Settings and keyboard shortcuts
 
 **Settings** (`Ctrl+,`, or the button at the bottom of the open connections column) has
-five sections: **General** (system title bar, version), **Table** (page size, exact count
+five sections: **General** (system title bar, [updates](#updates), version), **Table** (page size, exact count
 threshold), **Editor** (Auto LIMIT), **Fonts & Themes** (System / Light / Dark, **Interface
 size** 90 % to 130 %, data and editor font sizes, editor font) and **Keymap**, where the
 shortcuts below can be changed (press one of an action's combinations, then the new one:
