@@ -56,8 +56,9 @@ use crate::driver::dml::{
     build_probe, nothing_sent, render_preview, suggests_schema_change,
 };
 use crate::driver::cancel::StatementCancel;
+use crate::driver::keyvalue::{DbKeyspace, KeyInfo, KeyScan, KeyScanPage, KeyValueSession};
+use crate::driver::redis::key as redis_key;
 use crate::driver::tls::TlsState;
-use crate::driver::keyvalue::KeyValueSession;
 use crate::driver::graph::SchemaGraph;
 use crate::driver::processes::{
     self, KillAction, KillOutcome, KillOutcomeKind, KillStatement, KillTarget, ProcessList,
@@ -2491,6 +2492,96 @@ impl SessionManager {
         .await
     }
 
+    /// The logical databases of a key-value workspace and their key counts.
+    pub async fn keyspace_list(&self, workspace_id: &str) -> AppResult<Vec<DbKeyspace>> {
+        self.on_key_value(workspace_id, |kv| async move { kv.keyspace().await })
+            .await
+    }
+
+    /// One bounded `SCAN` step of `schema` (`db<n>`); see `driver::redis::keys`.
+    pub async fn keys_scan(
+        &self,
+        workspace_id: &str,
+        schema: &str,
+        scan: &KeyScan,
+    ) -> AppResult<KeyScanPage> {
+        let db = redis_key::schema_db(schema)?;
+        self.on_key_value(workspace_id, |kv| async move { kv.scan_keys(db, scan).await })
+            .await
+    }
+
+    /// The header of a key (`object`: schema `db<n>`, name the escaped key).
+    pub async fn key_info(&self, workspace_id: &str, object: &ObjectRef) -> AppResult<KeyInfo> {
+        let (db, key) = key_of(object)?;
+        let key = &key;
+        self.on_key_value(workspace_id, |kv| async move { kv.key_info(db, key).await })
+            .await
+    }
+
+    /// Deletes one key (`UNLINK`), `true` when it existed.
+    ///
+    /// Refused with `Invalid` on a workspace that is not key-value, before anything else.
+    /// Safe mode, before anything is sent: the delete is a write; unless `confirmed`, a
+    /// workspace whose effective mode wants writes confirmed is refused with
+    /// `ConfirmationRequired` `"0"`. Runs once on the browse connection, never replayed: a
+    /// cancel, a timeout or a lost connection is [`KEY_DELETE_UNKNOWN`] (`ConnectionLost`),
+    /// in the reply and in the history. One history
+    /// entry, `UNLINK <key quoted like redis-cli>`, with the error if any.
+    pub async fn key_delete(
+        &self,
+        workspace_id: &str,
+        object: &ObjectRef,
+        confirmed: bool,
+    ) -> AppResult<bool> {
+        let (kind, conn_id) = {
+            let st = self.state();
+            let ws = st
+                .workspaces
+                .get(workspace_id)
+                .ok_or_else(|| workspace_not_found(workspace_id))?;
+            (ws.config.kind, ws.config.id.clone())
+        };
+        if !driver::capabilities(kind).key_value {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                "deleting a key is not supported by this connection",
+            ));
+        }
+        let (db, key) = key_of(object)?;
+        if !confirmed {
+            let mode = self.workspace_safe_mode(workspace_id).await?;
+            if !safety::needs_confirmation(mode, &[safety::StatementClass::Write]).is_empty() {
+                return Err(AppError::new(ErrorKind::ConfirmationRequired, "0"));
+            }
+        }
+        let browse = self.browse_any(workspace_id).await?;
+        let started = std::time::Instant::now();
+        let result = match browse.key_value() {
+            Ok(kv) => kv.delete_key(db, &key).await,
+            Err(e) => Err(e),
+        };
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        // A cancel, a lost connection, or any failure that stopped the session (the 60 s
+        // bound closes it) may come after the server ran the command: unknown outcome.
+        let result = result.map_err(|e| {
+            let stopped = browse.base().is_lost();
+            if !(stopped || matches!(e.kind, ErrorKind::Cancelled | ErrorKind::ConnectionLost)) {
+                return e;
+            }
+            self.mark_browse_lost(workspace_id, browse.base());
+            AppError::new(ErrorKind::ConnectionLost, KEY_DELETE_UNKNOWN)
+        });
+        self.flush_history(vec![NewHistoryEntry {
+            connection_id: conn_id,
+            sql: format!("UNLINK {}", redis_key::quote_arg(&key)),
+            executed_at: history::now_ms(),
+            elapsed_ms: Some(elapsed_ms),
+            rows: result.as_ref().ok().map(|removed| u64::from(*removed)),
+            error: result.as_ref().err().map(|e| e.message.clone()),
+        }]);
+        result
+    }
+
     /// The metadata of a table or view, read once through the browse connection and
     /// cached until [`Self::invalidate_table_info`] or the workspace closes. A read that
     /// was in flight when an invalidation happened is returned but not cached (it may
@@ -2999,9 +3090,19 @@ impl SessionManager {
         };
         ctl.cancel.request();
         if ctl.cancelling.swap(true, SeqCst) {
+            // Another loop is already re-sending for this count: wait for its outcome,
+            // never `Ok` while the count runs (#733).
+            while ctl.cancelling.load(SeqCst) && !ctl.finished.load(SeqCst) {
+                tokio::time::sleep(POLL).await;
+            }
+            if !ctl.finished.load(SeqCst) {
+                return Err(AppError::new(ErrorKind::Connection, CANCEL_TIMED_OUT));
+            }
             return Ok(());
         }
         let ctl = &*ctl;
+        // Frees the loop slot when the loop ends, so a later press re-sends.
+        let _end = EndCancelLoop(&ctl.cancelling);
         resend_cancel(&ctl.finished, move || async move {
             ctl.cancel.send().await.map(|_| ())
         })
@@ -5070,6 +5171,20 @@ impl SessionManager {
     }
 }
 
+/// A key delete whose outcome is unknown: cancelled, timed out or cut off after it may
+/// have reached the server.
+pub const KEY_DELETE_UNKNOWN: &str = "the delete was interrupted (cancelled, timed out or \
+     connection lost): the key may or may not be deleted; refresh to see";
+
+/// The database and exact bytes of a key: `object.schema` is `db<n>`, `object.name` the
+/// escaped key (`driver::redis::key`).
+fn key_of(object: &ObjectRef) -> AppResult<(u32, Vec<u8>)> {
+    let schema = object.schema.as_deref().ok_or_else(|| {
+        AppError::new(ErrorKind::Invalid, "a key needs its database (db0, db1, …)")
+    })?;
+    Ok((redis_key::schema_db(schema)?, redis_key::unescape(&object.name)?))
+}
+
 fn history_entry(
     connection_id: &str,
     sql: &str,
@@ -5757,6 +5872,108 @@ mod tests {
         );
         a.unwrap();
         b.unwrap();
+    }
+
+    /// A canceller the server refuses, counting its tries.
+    struct RefusingCanceller(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl Canceller for RefusingCanceller {
+        async fn cancel(&self) -> AppResult<()> {
+            self.0.fetch_add(1, SeqCst);
+            Err(AppError::new(ErrorKind::Connection, "server refused the cancel"))
+        }
+    }
+
+    /// Installs a count `id` that runs until `finished` is set, armed with `canceller`.
+    fn fake_running_count(
+        fx: &Fx,
+        ws: &str,
+        id: &str,
+        canceller: Arc<dyn Canceller>,
+    ) -> Arc<CountCtl> {
+        let ctl = Arc::new(CountCtl::default());
+        ctl.cancel.arm(canceller).unwrap();
+        fx.mgr
+            .state()
+            .workspaces
+            .get_mut(ws)
+            .unwrap()
+            .counts
+            .running
+            .insert(id.to_string(), ctl.clone());
+        ctl
+    }
+
+    /// The four states of a Stop on a slow count (#733): a count that outlives every
+    /// cancel is the timed-out error each time (a second press after a timed-out one
+    /// re-sends; two presses at once share one loop), a refused cancel carries the
+    /// server's reason, and `Ok` only once the count ended.
+    #[tokio::test]
+    async fn count_cancel_is_an_error_while_the_count_still_runs() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await.workspace_id;
+        let sends = Arc::new(AtomicUsize::new(0));
+        let ctl = fake_running_count(
+            &fx,
+            &ws,
+            "slow",
+            Arc::new(CountingCanceller(sends.clone(), Duration::ZERO)),
+        );
+        tokio::time::pause();
+        let timed_out = |r: AppResult<()>| {
+            let e = r.unwrap_err();
+            assert_eq!(
+                (e.kind, e.message),
+                (ErrorKind::Connection, CANCEL_TIMED_OUT.to_string())
+            );
+        };
+        for press in 1..=2 {
+            let before = sends.load(SeqCst);
+            let start = tokio::time::Instant::now();
+            timed_out(fx.mgr.table_count_cancel(&ws, "slow").await);
+            assert!(start.elapsed() >= CANCEL_TIMEOUT, "press {press}");
+            let n = sends.load(SeqCst) - before;
+            assert!((40..=60).contains(&n), "press {press}: re-sent, got {n}");
+        }
+        let before = sends.load(SeqCst);
+        let (a, b) = tokio::join!(
+            fx.mgr.table_count_cancel(&ws, "slow"),
+            fx.mgr.table_count_cancel(&ws, "slow")
+        );
+        timed_out(a);
+        timed_out(b);
+        let n = sends.load(SeqCst) - before;
+        assert!((40..=60).contains(&n), "one loop for both, got {n}");
+        // The count ends while two presses wait: both are Ok.
+        let ends = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            ctl.finished.store(true, SeqCst);
+        };
+        let (a, b, ()) = tokio::join!(
+            fx.mgr.table_count_cancel(&ws, "slow"),
+            fx.mgr.table_count_cancel(&ws, "slow"),
+            ends
+        );
+        a.unwrap();
+        b.unwrap();
+        // A press once it ended is a quiet Ok.
+        fx.mgr.table_count_cancel(&ws, "slow").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn count_cancel_refused_by_the_server_says_why() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await.workspace_id;
+        let tries = Arc::new(AtomicUsize::new(0));
+        fake_running_count(&fx, &ws, "slow", Arc::new(RefusingCanceller(tries.clone())));
+        tokio::time::pause();
+        let e = fx.mgr.table_count_cancel(&ws, "slow").await.unwrap_err();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Connection, "server refused the cancel")
+        );
+        assert!(tries.load(SeqCst) > 1, "re-sent until the deadline");
     }
 
     /// One commit per workspace: a second one is refused while the first runs, and the
@@ -10204,10 +10421,13 @@ mod tests {
         assert_eq!(err.message, "password required");
     }
 
-    /// Secret store that counts reads.
+    /// Secret store that counts reads. `gets` counts the reads a connect makes (the
+    /// stored secret leaves the keyring); `previous_reads` counts the reads a save makes
+    /// to be able to put the entries back when it fails (#751), which are never sent.
     struct CountingSecrets {
         inner: MemorySecretStore,
         gets: AtomicUsize,
+        previous_reads: AtomicUsize,
     }
 
     impl SecretStore for CountingSecrets {
@@ -10221,6 +10441,10 @@ mod tests {
             self.gets.fetch_add(1, Ordering::SeqCst);
             self.inner.get(k)
         }
+        fn read_previous(&self, k: &SecretKey) -> AppResult<crate::secrets::Stored> {
+            self.previous_reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.read_previous(k)
+        }
         fn delete(&self, k: &SecretKey) -> AppResult<()> {
             self.inner.delete(k)
         }
@@ -10231,6 +10455,7 @@ mod tests {
         let secrets = Arc::new(CountingSecrets {
             inner: MemorySecretStore::new(),
             gets: AtomicUsize::new(0),
+            previous_reads: AtomicUsize::new(0),
         });
         let dir = tempfile::tempdir().unwrap();
         let mgr = manager(&dir, secrets.clone());
@@ -10375,6 +10600,7 @@ mod tests {
         let secrets = Arc::new(CountingSecrets {
             inner: MemorySecretStore::new(),
             gets: AtomicUsize::new(0),
+            previous_reads: AtomicUsize::new(0),
         });
         let dir = tempfile::tempdir().unwrap();
         let mgr = manager(&dir, secrets.clone());
@@ -10487,6 +10713,7 @@ mod tests {
         let secrets = Arc::new(CountingSecrets {
             inner: MemorySecretStore::new(),
             gets: AtomicUsize::new(0),
+            previous_reads: AtomicUsize::new(0),
         });
         let dir = tempfile::tempdir().unwrap();
         let mgr = manager(&dir, secrets.clone());
@@ -10563,6 +10790,7 @@ mod tests {
         Arc::new(CountingSecrets {
             inner: MemorySecretStore::new(),
             gets: AtomicUsize::new(0),
+            previous_reads: AtomicUsize::new(0),
         })
     }
 
@@ -10610,6 +10838,10 @@ mod tests {
             (ErrorKind::Auth, "password required")
         );
         assert_eq!(secrets.gets.load(Ordering::SeqCst), 0, "keyring never read");
+        // The second save read the entries it was about to change, to put them back if it
+        // failed: one per secret kind it writes or removes (password set, the two SSH
+        // secrets removed). The first save, of a new id, read none. Never sent anywhere.
+        assert_eq!(secrets.previous_reads.load(Ordering::SeqCst), 3, "one save-side read per kind");
     }
 
     /// Same for the SSH secret: once the saved connection points at another SSH server,
@@ -10640,6 +10872,9 @@ mod tests {
         mgr.save_connection(moved, None, Some("other-pw".into()))
             .await
             .unwrap();
+        // The save of the moved connection read its previous entries (password removed,
+        // SSH password set, passphrase removed), on the save-side counter only.
+        assert_eq!(secrets.previous_reads.load(Ordering::SeqCst), 3, "one save-side read per kind");
         assert_eq!(
             mgr.resolve_ssh_secret(&opened, &tunnel, None)
                 .await
@@ -10897,6 +11132,7 @@ mod tests {
         let secrets = Arc::new(CountingSecrets {
             inner: MemorySecretStore::new(),
             gets: AtomicUsize::new(0),
+            previous_reads: AtomicUsize::new(0),
         });
         let dir = tempfile::tempdir().unwrap();
         let mgr = manager(&dir, secrets.clone()).with_flags(flags);
@@ -12022,6 +12258,178 @@ mod tests {
 
     impl DocumentSession for NonSqlStub {}
     impl KeyValueSession for NonSqlStub {}
+
+    #[tokio::test]
+    async fn key_delete_on_sqlite_is_not_supported() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await;
+        let key = ObjectRef {
+            schema: Some("db0".into()),
+            name: "k".into(),
+        };
+        for confirmed in [false, true] {
+            let e = fx
+                .mgr
+                .key_delete(&ws.workspace_id, &key, confirmed)
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
+        }
+        let e = fx.mgr.keyspace_list(&ws.workspace_id).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+    }
+
+    /// The delete of a key goes through safe mode before anything reaches the session:
+    /// on a prod connection, `ConfirmationRequired` "0" unless confirmed; names that are
+    /// not a database or an escaped key are `Invalid` first.
+    #[tokio::test]
+    async fn key_delete_follows_safe_mode() {
+        let fx = fixture();
+        let mut prod = redis_cfg();
+        prod.env_tag = EnvTag::Prod;
+        let mut local = redis_cfg();
+        local.env_tag = EnvTag::Local;
+        for (ws, config) in [("prod", prod), ("local", local)] {
+            fx.mgr.state().workspaces.insert(
+                ws.into(),
+                Workspace {
+                    config,
+                    browse: AnySession::KeyValue(Arc::new(NonSqlStub)),
+                    ..counted_stub(Arc::default(), false)
+                },
+            );
+        }
+        let key = |schema: Option<&str>, name: &str| ObjectRef {
+            schema: schema.map(String::from),
+            name: name.into(),
+        };
+        let k = key(Some("db2"), "a\\x00b");
+        let e = fx.mgr.key_delete("prod", &k, false).await.unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::ConfirmationRequired, "0"));
+        // Confirmed (prod) or unprotected (local): it reaches the session, whose stub
+        // keeps the trait's default refusal.
+        for (ws, confirmed) in [("prod", true), ("local", false)] {
+            let e = fx.mgr.key_delete(ws, &k, confirmed).await.unwrap_err();
+            assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, "not available yet"));
+        }
+        for bad in [key(None, "k"), key(Some("x"), "k"), key(Some("db1"), "bad\\q")] {
+            let e = fx.mgr.key_delete("prod", &bad, true).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{bad:?}");
+            let e = fx.mgr.key_info("prod", &bad).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{bad:?}");
+        }
+        let scan = KeyScan {
+            cursor: "0".into(),
+            search: String::new(),
+            kind: None,
+        };
+        let e = fx.mgr.keys_scan("prod", "DB1", &scan).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+        for ws in ["prod", "local"] {
+            fx.mgr.close_workspace(ws).await.unwrap();
+        }
+    }
+
+    /// A key-value session whose `UNLINK` never answers until the test lets it end with
+    /// `error`, the session then lost or not.
+    struct HangingDelete {
+        gate: tokio::sync::Notify,
+        error: AppError,
+        lost: AtomicBool,
+        loses: bool,
+    }
+
+    #[async_trait]
+    impl SessionBase for HangingDelete {
+        fn server_version(&self) -> String {
+            "stub 1".into()
+        }
+        async fn list_schemas(&self) -> AppResult<Vec<String>> {
+            Ok(vec!["db0".into()])
+        }
+        async fn list_objects(&self, _schema: Option<&str>) -> AppResult<Vec<DbObject>> {
+            Ok(Vec::new())
+        }
+        async fn count_rows(&self, _obj: &ObjectRef, _exact: u64) -> AppResult<RowCount> {
+            Ok(RowCount::Exact(0))
+        }
+        fn canceller(&self) -> Arc<dyn Canceller> {
+            NonSqlStub.canceller()
+        }
+        async fn close(&self) -> AppResult<()> {
+            Ok(())
+        }
+        fn is_lost(&self) -> bool {
+            self.lost.load(SeqCst)
+        }
+        async fn catalog(&self, schema: Option<&str>) -> AppResult<Catalog> {
+            NonSqlStub.catalog(schema).await
+        }
+        async fn list_databases(&self) -> AppResult<Vec<String>> {
+            self.list_schemas().await
+        }
+    }
+
+    #[async_trait]
+    impl KeyValueSession for HangingDelete {
+        async fn delete_key(&self, _db: u32, _key: &[u8]) -> AppResult<bool> {
+            self.gate.notified().await;
+            self.lost.store(self.loses, SeqCst);
+            Err(self.error.clone())
+        }
+    }
+
+    /// A delete interrupted after it was sent (a cancel by a close or a reconnect, the
+    /// 60 s bound, a lost connection) is "outcome unknown", never "cancelled" (which reads
+    /// as "not deleted"); a refusal that kept the session is told as it is.
+    #[tokio::test]
+    async fn an_interrupted_delete_has_an_unknown_outcome() {
+        let cases = [
+            (AppError::new(ErrorKind::Cancelled, "query cancelled"), true, true),
+            (
+                AppError::new(ErrorKind::Query, "the Redis server did not answer within 60 s"),
+                true,
+                true,
+            ),
+            (AppError::new(ErrorKind::ConnectionLost, "lost"), true, true),
+            (AppError::new(ErrorKind::Query, "NOPERM no permissions"), false, false),
+        ];
+        for (i, (error, loses, unknown)) in cases.into_iter().enumerate() {
+            let fx = fixture();
+            let stub = Arc::new(HangingDelete {
+                gate: tokio::sync::Notify::new(),
+                error: error.clone(),
+                lost: AtomicBool::new(false),
+                loses,
+            });
+            let ws = format!("w{i}");
+            fx.mgr.state().workspaces.insert(
+                ws.clone(),
+                Workspace {
+                    config: redis_cfg(),
+                    browse: AnySession::KeyValue(stub.clone()),
+                    ..counted_stub(Arc::default(), false)
+                },
+            );
+            let key = ObjectRef {
+                schema: Some("db0".into()),
+                name: "k".into(),
+            };
+            let mgr = fx.mgr.clone();
+            let (w, k) = (ws.clone(), key.clone());
+            let call = tokio::spawn(async move { mgr.key_delete(&w, &k, true).await });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!call.is_finished(), "UNLINK is not answered");
+            stub.gate.notify_one();
+            let e = call.await.unwrap().unwrap_err();
+            if unknown {
+                assert_eq!((e.kind, e.message.as_str()), (ErrorKind::ConnectionLost, KEY_DELETE_UNKNOWN));
+                assert!(fx.mgr.state().workspaces[&ws].browse_lost);
+            } else {
+                assert_eq!((e.kind, e.message), (error.kind, error.message));
+            }
+        }
+    }
 
     /// Every manager entry point a command reaches with a `workspace_id` (the commands of
     /// `commands.rs` that take one, plus the transfer jobs' `open_job_session`), on a

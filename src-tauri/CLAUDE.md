@@ -40,7 +40,8 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `INFO` (version, cluster and sentinel refused), number of databases; `mod.rs`:
   `connect_redis`, `RedisSession` (one multiplexed connection, each browser call a
   pipeline that starts with `SELECT n`, bounded at 60 s; cancel and close abort the task
-  that drives it); `key.rs`: escaped key form, `db<n>` schemas; `command.rs`: console
+  that drives it); `key.rs`: escaped key form, `db<n>` schemas, search patterns, `redis-cli` quoting;
+  `keys.rs`: keyspace, key pages by bounded `SCAN` (never `KEYS`), key header, `UNLINK`; `command.rs`: console
   lines and command classes. `meta.rs`:
   table metadata (`TableInfo`: columns, keys, indexes, foreign keys, row key). `query.rs`: parameterized
   grid statements (`Statement`/`SqlParam`, filters, page and capped filtered count).
@@ -108,8 +109,8 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   from Rust, safe suggested names), `formats.rs` (CSV / JSON / INSERT writers), `csv_in.rs`
   (CSV reading), `export.rs` (export of a table, filtered grid, page or selected rows:
   `check` refuses before the dialog, the job reads in one read-only transaction on its own
-  connection, always ends it, and abandons the file on any error or cancel; exactly one
-  final event, even after a panic). No command takes a path: files are chosen in dialogs opened by Rust, and
+  connection, always ends it, starts no statement once cancelled, and abandons the file
+  on any error or cancel; exactly one final event, even after a panic). No command takes a path: files are chosen in dialogs opened by Rust, and
   requests use `deny_unknown_fields`. A table export or import runs on its own connection
   (`SessionManager::open_job_session`); closing a workspace cancels its jobs first.
 - `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,
@@ -199,6 +200,9 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   and parameters are the frontend contract.
 - `error.rs` — `AppError`; `value.rs` — typed cell values.
 - `windows.rs` — `WindowRegistry` (open windows, last focused, labels `main`, `window-1`…).
+  `window_show.rs` — every window is built hidden (`commands::build_window`) and shown when its
+  page script reports in (`window_ready`), or after `SHOW_FALLBACK` (10 s) with the system
+  decorations if it was frameless, so it can be closed without its page (#804; `ShowGate`).
   `window_guard.rs` — the window guard in front of the whole command table: a workspace
   belongs to the window that opened it (`SessionManager::open_workspace_for`, closed with
   its window by `close_owned_by`), and a call whose JSON arguments contain, anywhere, the id

@@ -441,47 +441,6 @@ pub fn has_credentials(args: &[Vec<u8>]) -> bool {
     credential_free_prefix(args).is_some()
 }
 
-/// One argument the way `redis-cli` reads it back: bare when it is plain text, else in
-/// double quotes with `\"`, `\\`, `\n`, `\r`, `\t`, `\a`, `\b` and `\xHH`.
-// Task 4 adds `key::quote_arg` with the same contract: this helper goes then.
-fn quoted(arg: &[u8]) -> String {
-    let plain = |c: char| !c.is_control() && !c.is_whitespace() && !matches!(c, '"' | '\'' | '\\');
-    if let Ok(text) = std::str::from_utf8(arg)
-        && !text.is_empty()
-        && !text.starts_with('#')
-        && text.chars().all(plain)
-    {
-        return text.to_string();
-    }
-    let mut out = String::with_capacity(arg.len() + 2);
-    out.push('"');
-    for chunk in arg.utf8_chunks() {
-        for c in chunk.valid().chars() {
-            match c {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                '\u{7}' => out.push_str("\\a"),
-                '\u{8}' => out.push_str("\\b"),
-                c if c.is_control() => {
-                    let mut buf = [0u8; 4];
-                    for b in c.encode_utf8(&mut buf).bytes() {
-                        out.push_str(&format!("\\x{b:02x}"));
-                    }
-                }
-                c => out.push(c),
-            }
-        }
-        for b in chunk.invalid() {
-            out.push_str(&format!("\\x{b:02x}"));
-        }
-    }
-    out.push('"');
-    out
-}
-
 /// The command as it may be shown in a message or stored: every argument quoted like
 /// `redis-cli` ([`parse_line`] reads it back to the same arguments), except that a
 /// command that carries credentials ([`has_credentials`]) keeps only its name (and
@@ -489,7 +448,7 @@ fn quoted(arg: &[u8]) -> String {
 /// its length, not the user name beside it.
 pub fn redacted(args: &[Vec<u8>]) -> String {
     let keep = credential_free_prefix(args).unwrap_or(args.len());
-    let mut shown: Vec<String> = args.iter().take(keep).map(|a| quoted(a)).collect();
+    let mut shown: Vec<String> = args.iter().take(keep).map(|a| super::key::quote_arg(a)).collect();
     if keep < args.len() {
         shown.push(REDACTED.to_string());
     }
