@@ -157,6 +157,8 @@ jobs:
       # Bounded: a docker daemon that does not answer must not hold the job until its timeout.
       - name: Container logs on failure
         if: failure()
+        # A stuck `docker compose logs` must not hold the job to its time limit (the test
+        # output above would be lost with it).
         timeout-minutes: 3
         run: docker compose -p "$TABLEMAX_TEST_PROJECT" -f docker-compose.test.yml logs --tail 200
       - name: Stop the test databases

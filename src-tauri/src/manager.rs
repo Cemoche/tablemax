@@ -924,16 +924,11 @@ fn check_config(cfg: &ConnectionConfig, flags: flags::AppFlags) -> AppResult<()>
 /// [`check_config`] before anything is read or contacted to connect with `cfg` (the
 /// keyring, an SSH server, the database). Provisional: a SQL Server connection is
 /// refused here too while its driver is not built (`sqlserver::not_built`), so a tunnel
-/// never opens for it; the task that builds the driver removes that. The same for a
-/// ClickHouse connection while its driver has no session (`clickhouse::not_complete`,
-/// removed by Task 7 of the ClickHouse plan).
+/// never opens for it; the task that builds the driver removes that.
 fn check_connectable(cfg: &ConnectionConfig, flags: flags::AppFlags) -> AppResult<()> {
     check_config(cfg, flags)?;
     if cfg.kind == DriverKind::SqlServer {
         return Err(driver::sqlserver::not_built());
-    }
-    if cfg.kind == DriverKind::ClickHouse {
-        return Err(driver::clickhouse::not_complete());
     }
     Ok(())
 }
@@ -1146,9 +1141,9 @@ fn current_database_sql(kind: DriverKind) -> Option<&'static str> {
 }
 
 /// The database a freshly opened browse connection is on: the configured one, else (for
-/// PostgreSQL and SQL Server, see [`current_database_sql`]) asked from the server. Best
-/// effort: `None` when unknown. Redis: the schema of its logical database (`db3`, `db0`
-/// when none is set), the one the workspace opens on.
+/// PostgreSQL and SQL Server, see [`current_database_sql`], and ClickHouse, through a read
+/// of its own) asked from the server. Best effort: `None` when unknown. Redis: the schema of
+/// its logical database (`db3`, `db0` when none is set), the one the workspace opens on.
 async fn opened_database(cfg: &ConnectionConfig, browse: &AnySession) -> Option<String> {
     use crate::value::CellValue;
     if cfg.kind == DriverKind::Redis {
@@ -1157,6 +1152,18 @@ async fn opened_database(cfg: &ConnectionConfig, browse: &AnySession) -> Option<
     }
     if let Some(db) = non_empty(cfg.database.as_deref()) {
         return Some(db.to_string());
+    }
+    if cfg.kind == DriverKind::ClickHouse {
+        // A read of TableMax's own: `execute` is the SQL tab's, with its settings.
+        let stmt = driver::query::Statement {
+            sql: driver::clickhouse::meta::CURRENT_DATABASE_SQL.into(),
+            params: Vec::new(),
+        };
+        let rs = browse.sql().ok()?.query(&stmt).await.ok()?;
+        return match rs.rows.into_iter().next()?.into_iter().next()? {
+            CellValue::Text(s) => Some(s),
+            _ => None,
+        };
     }
     let out = browse
         .sql()
@@ -11402,19 +11409,20 @@ mod tests {
         experimental(saved.unwrap_err());
     }
 
-    /// With the flag on and no session yet: a ClickHouse connection is saved and listed
-    /// (not with `prefer`), but testing or opening it answers "not complete yet" before
-    /// the keyring is read and before an SSH server is contacted (that would be a
-    /// Connection error here). So no ClickHouse session exists, and no statement of one
-    /// can reach safe mode before the dialect and its classification do (Tasks 3 and 4).
+    /// With the flag on, a ClickHouse connection is saved and listed (not with `prefer`),
+    /// and testing or opening it reaches the driver: nothing listens on port 1, so that is
+    /// a Connection error (no longer the provisional "not complete yet" refusal). The
+    /// stored password is read from the keyring to connect, like any other engine's.
     #[tokio::test]
-    async fn clickhouse_with_the_flag_is_saved_but_does_not_connect_yet() {
+    async fn clickhouse_with_the_flag_is_saved_and_dialed() {
         let (_dir, secrets, mgr) = flagged(flags_with(|f| f.clickhouse = true));
-        let not_complete = |err: AppError| {
-            assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
-            assert_eq!(err.message, "the ClickHouse driver is not complete yet");
+        let ch = || {
+            let mut c = clickhouse_cfg(SslMode::Disable);
+            c.host = "127.0.0.1".into();
+            c.port = 1;
+            c.password_mode = PasswordMode::Keyring;
+            c
         };
-        let ch = || clickhouse_cfg(SslMode::VerifyCa);
         let saved = mgr
             .save_connection(ch(), Some("pw".into()), None)
             .await
@@ -11430,37 +11438,19 @@ mod tests {
         assert!(err.message.contains("TLS modes"), "{}", err.message);
         assert_eq!(mgr.list_connections().await.unwrap().len(), 1);
 
+        let dialed = |err: AppError| {
+            assert_eq!(err.kind, ErrorKind::Connection, "{}", err.message);
+        };
         let tested = mgr
             .test_connection(&ch(), Some("pw".into()), None, None)
             .await;
-        not_complete(tested.unwrap_err());
-        let mut over_ssh = ch();
-        over_ssh.ssh = Some(unreachable_ssh());
-        let tested = mgr
-            .test_connection(&over_ssh, Some("pw".into()), Some("ssh-pw".into()), None)
-            .await;
-        not_complete(tested.unwrap_err());
-        let opened = mgr
-            .open_workspace(&saved.id, Some("pw".into()), None, None)
-            .await;
-        not_complete(opened.unwrap_err());
-
+        dialed(tested.unwrap_err());
         let reads = secrets.gets.load(Ordering::SeqCst);
-        for (id, ssh) in [("direct", false), ("tunnelled", true)] {
-            let stored = stored_clickhouse(&mgr, &secrets, id, ssh);
-            let opened = mgr
-                .open_workspace(id, None, Some("ssh-pw".into()), None)
-                .await;
-            not_complete(opened.unwrap_err());
-            let tested = mgr
-                .test_connection(&stored, None, Some("ssh-pw".into()), None)
-                .await;
-            not_complete(tested.unwrap_err());
-        }
-        assert_eq!(
-            secrets.gets.load(Ordering::SeqCst),
-            reads,
-            "keyring never read"
+        let opened = mgr.open_workspace(&saved.id, None, None, None).await;
+        dialed(opened.unwrap_err());
+        assert!(
+            secrets.gets.load(Ordering::SeqCst) > reads,
+            "the stored password is read to connect"
         );
     }
 
