@@ -1159,6 +1159,27 @@ elif [[ "${GITHUB_ACTIONS:-}" == true ]]; then
 else
   echo "SKIP - release-smoke-windows verdicts on fixture logs: pwsh is not installed here (CI runs them)"
 fi
+# The app builds its windows hidden and shows them when the page script starts, or after its
+# fallback (#804): both smoke tests know that fallback, print its line, and wait for a window
+# longer than it.
+show_fallback="$(sed -n 's/^pub const SHOW_FALLBACK: Duration = Duration::from_secs(\([0-9]*\));/\1/p' "$ROOT/src-tauri/src/window_show.rs")"
+win_show="$(sed -n 's/^\$ShowFallback = \([0-9]*\)$/\1/p' "$WIN")"
+win_wait="$(sed -n 's/^\$WindowTimeout = \([0-9]*\)$/\1/p' "$WIN")"
+mac_wait="$(sed -n 's/^WINDOW_TIMEOUT=\([0-9]*\)$/\1/p' "$MAC")"
+mac_show="$(sed -n 's/^SHOW_FALLBACK=\([0-9]*\) .*/\1/p' "$MAC")"
+if [[ -n "$show_fallback" && "$win_show" == "$show_fallback" && "$mac_show" == "$show_fallback" \
+   && -n "$win_wait" && -n "$mac_wait" && win_wait -gt show_fallback && mac_wait -gt show_fallback ]]; then
+  ok "smoke tests: SHOW_FALLBACK is the app's ${show_fallback}s and they wait longer for a window (Windows ${win_wait}s, macOS ${mac_wait}s)"
+else
+  fail "smoke tests: SHOW_FALLBACK '$show_fallback' (Windows '$win_show', macOS '$mac_show') below the window waits (Windows '$win_wait', macOS '$mac_wait')"
+fi
+if grep -qF 'window shown by the fallback' "$ROOT/src-tauri/src/window_show.rs" \
+  && grep -qF "\$ShownByFallbackLine = 'window shown by the fallback'" "$WIN" \
+  && grep -qF "grep -q 'window shown by the fallback'" "$MAC"; then
+  ok "smoke tests look for the show-fallback line window_show.rs prints ('window shown by the fallback')"
+else
+  fail "smoke tests look for the show-fallback line window_show.rs prints ('window shown by the fallback')"
+fi
 conf="$ROOT/src-tauri/tauri.macos.conf.json"
 const() { sed -n -e "s/^$1=\"\([^\"]*\)\".*/\1/p" -e "s/^$1=\([^\" ][^ ]*\).*/\1/p" "$MAC"; }
 if [[ "$(jq -c '.bundle.targets' "$conf")" == '["app","dmg"]' && "$(jq -r '.bundle.macOS.signingIdentity' "$conf")" == - \
