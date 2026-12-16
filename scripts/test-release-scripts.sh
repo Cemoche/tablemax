@@ -860,7 +860,13 @@ echo $$ >"$STUB_STATE/app.pid"
 mkdir -p "$HOME/Library/Application Support/io.github.cemoche.tablemax"
 echo db >"$HOME/Library/Application Support/io.github.cemoche.tablemax/app.db"
 [ "${STUB_APP_PANIC:-0}" = 1 ] && echo "thread 'main' panicked at src/lib.rs:1:1:" >&2
+# The page script starts at once (commands.rs window_ready), unless it never does.
+[ "${STUB_APP_NO_SCRIPT:-0}" = 1 ] || echo "tablemax: page script of window \"main\" started 0.40s after the app started" >&2
 trap 'exit 0' TERM
+# The page answers its close request (close_gate's line), unless it is silent.
+if [ "${STUB_APP_SILENT:-0}" != 1 ]; then
+  trap 'echo "tablemax: window \"main\" answered its close request after 0.05s" >&2; exit 0' TERM
+fi
 # Falls back on its first launch only (a slow page, once).
 if [ "${STUB_APP_FALLBACK_ONCE:-0}" = 1 ] && [ ! -e "$STUB_STATE/fell" ]; then
   : >"$STUB_STATE/fell"
@@ -967,7 +973,7 @@ for needle in "ok   TableMax_1.2.3_universal.dmg attached read-only" \
   "ok   the arm64 slice links 3 libraries, all under /System/Library or /usr/lib" \
   "ok   the x86_64 slice has no LC_RPATH" "ok   no other Mach-O file in the bundle" \
   "info designated requirement: cdhash H\"0123456789abcdef0123456789abcdef01234567\"" "info spctl --assess --type execute, the quarantined copy" \
-  "window shown" "ok   still running 1s after its window showed" "ok   screenshot $M/shots/arm64.png (1920x1080)" \
+  "window shown" "page script started" "ok   still running 1s after its window showed" "ok   screenshot $M/shots/arm64.png (1920x1080)" \
   "after AppleScript quit" "ok   data written:" "ok   menu 'Quit TableMax'" \
   "before close_gate's 2s fallback" "ok   first launch: the app's stdout and stderr go to the files the panic check reads (lsof)" \
   "info macOS showed no window of the quarantined copy, and started no process of it" \
@@ -1077,8 +1083,14 @@ mac_expect "macOS smoke: a window closed by close_gate's fallback fails" 1 \
   "FAIL close_gate's fallback closed a window: tablemax: window \"main\" did not answer its close request within 2s, closed by the fallback" \
   STUB_APP_FALLBACK=1 -- "$DMG" 1.2.3 1
 mac_expect "macOS smoke: a menu Quit that waits for close_gate's fallback fails" 1 \
-  "at or past close_gate's 2s fallback" STUB_MENU_QUIT_DELAY=2.3 -- "$DMG" 1.2.3 1
+  "at or past close_gate's 2s fallback" STUB_MENU_QUIT_DELAY=2.3 STUB_APP_SILENT=1 -- "$DMG" 1.2.3 1
+mac_expect "macOS smoke: a slow menu Quit whose page answered passes, with a warning" 0 \
+  "info warning: the app ended 2s or more after the menu click although its page answered" \
+  STUB_MENU_QUIT_DELAY=2.3 -- "$DMG" 1.2.3 1
 
+mac_expect "macOS smoke: a page script that never starts is waited for, bounded, and said" 0 \
+  "info first launch: page script did not start within 1s of open" \
+  STUB_APP_NO_SCRIPT=1 TABLEMAX_SMOKE_READY_TIMEOUT=1 -- "$DMG" 1.2.3 1
 mac_expect "macOS smoke: a retry after the fallback passes, and says so" 0 \
   "info first launch: closed by close_gate's fallback on the first attempt" STUB_APP_FALLBACK_ONCE=1 -- "$DMG" 1.2.3 1
 mac_expect "macOS smoke: a fallback on the retry too fails" 1 \
@@ -1112,6 +1124,40 @@ if grep -q 'closed by the fallback' "$ROOT/src-tauri/src/close_gate.rs"; then
   ok "release-smoke-macos.sh looks for a line close_gate.rs still prints ('closed by the fallback')"
 else
   fail "release-smoke-macos.sh looks for a line close_gate.rs still prints ('closed by the fallback')"
+fi
+# release-smoke-windows.ps1 decides from the app's stderr lines (#607), with the patterns and
+# decisions of release-smoke-windows-verdict.ps1: each pattern is in a line close_gate.rs's unit
+# tests pin (written there with escaped quotes).
+WIN="$ROOT/scripts/release-smoke-windows.ps1"
+VERDICT="$ROOT/scripts/release-smoke-windows-verdict.ps1"
+for var in ReadyLine AnsweredLine FallbackLine; do
+  pattern="$(sed -n "s/^\\\$$var = '\\(.*\\)'\$/\\1/p" "$VERDICT")"
+  escaped="${pattern//\"/\\\"}"
+  if [[ -n "$pattern" ]] && grep -qF -- "$escaped" "$ROOT/src-tauri/src/close_gate.rs"; then
+    ok "release-smoke-windows-verdict.ps1 \$$var ('$pattern') is a line close_gate.rs prints"
+  else
+    fail "release-smoke-windows-verdict.ps1 \$$var ('$pattern') is a line close_gate.rs prints"
+  fi
+done
+if grep -qF -- 'Start-Process -FilePath $Exe -PassThru -RedirectStandardError $err' "$WIN" \
+  && grep -qF -- ". (Join-Path \$PSScriptRoot 'release-smoke-windows-verdict.ps1')" "$WIN"; then
+  ok "release-smoke-windows.ps1 starts the app with its stderr in a file and decides with the verdict functions"
+else
+  fail "release-smoke-windows.ps1 starts the app with its stderr in a file and decides with the verdict functions"
+fi
+# The verdict functions on fixture logs (scripts/test-release-smoke-windows.ps1). pwsh ships on
+# GitHub's Ubuntu runners: in CI a missing pwsh is a failure, never a silent skip.
+if command -v pwsh >/dev/null 2>&1; then
+  if out="$(pwsh -NoProfile -File "$ROOT/scripts/test-release-smoke-windows.ps1" 2>&1)"; then
+    ok "release-smoke-windows verdicts on fixture logs (pwsh): $(grep -c '^ok   - ' <<<"$out") checks"
+  else
+    fail "release-smoke-windows verdicts on fixture logs (pwsh)"
+    printf '%s\n' "$out" | sed 's/^/       /'
+  fi
+elif [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+  fail "pwsh is missing on this CI runner: the release-smoke-windows verdict tests cannot run"
+else
+  echo "SKIP - release-smoke-windows verdicts on fixture logs: pwsh is not installed here (CI runs them)"
 fi
 conf="$ROOT/src-tauri/tauri.macos.conf.json"
 const() { sed -n -e "s/^$1=\"\([^\"]*\)\".*/\1/p" -e "s/^$1=\([^\" ][^ ]*\).*/\1/p" "$MAC"; }

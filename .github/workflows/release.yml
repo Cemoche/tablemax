@@ -231,7 +231,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           $log = @(Get-Content -LiteralPath "$env:RUNNER_TEMP/smoke.log" -ErrorAction SilentlyContinue)
-          $timing = @($log | Where-Object { $_ -match '^(ok   |FAIL )(main window closed|app exited)' })
+          $timing = @($log | Where-Object { $_ -match '^(ok   |FAIL |info )(page script|main window closed|app exited|retry)' })
           if ($timing.Count -eq 0) { $timing = @('(no close measured: the smoke test stopped before)') }
           $summary = @("### Close on ${{ matrix.os }}", '') + @($timing | ForEach-Object { "- $_" })
           Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $summary

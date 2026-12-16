@@ -5,7 +5,6 @@ import { useShortcut } from "../../lib/shortcuts";
 import { strings } from "../../lib/strings";
 import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
-import { useFlags } from "../../stores/flags";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { useSettings } from "../../stores/settings";
 import {
@@ -70,12 +69,10 @@ function useGotoTab(wsId: string, n: number) {
 
 export function TabContent({ workspace, tab }: { workspace: Workspace; tab: Tab }) {
   const queryKind = useQueryTabKind(workspace);
-  const mongodb = useFlags((f) => f.mongodb);
   // A document workspace (MongoDB): a table tab is a collection's tab (plan MongoDB step 1,
-  // Task 7), only behind the experimental flag; without it nothing stands in, never the SQL
-  // grid on a connection without SQL. Keyed by the collection: another one starts afresh.
+  // Task 7), never the SQL grid on a connection without SQL. Keyed by the collection: another
+  // one starts afresh.
   if (tab.kind === "table" && capabilitiesOf(workspace).documents) {
-    if (!mongodb) return null;
     return (
       <DocumentTab
         key={JSON.stringify([tab.object.schema, tab.object.name])}
@@ -153,7 +150,7 @@ const PANE_MIN_WIDTH = "min(280px, calc(50% - 1px))";
 const PANE_MIN_HEIGHT = "min(160px, calc(50% - 1px))";
 
 export function WorkspaceView({ workspace, connectError = null }: Props) {
-  const openQueryTab = useWorkspaces((s) => s.openQueryTab);
+  const requestQueryTab = useWorkspaces((s) => s.requestQueryTab);
   const closeTab = useWorkspaces((s) => s.closeTab);
   const sidebarVisible = useWorkspaces((s) => s.sidebarVisible);
   const dismissNotice = useWorkspaces((s) => s.dismissNotice);
@@ -176,11 +173,11 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
   useTabShortcuts(id);
   useNavigationShortcuts(id, true);
   useAction("query.new", () => {
-    if (queryTabs) openQueryTab(id);
+    if (queryTabs) requestQueryTab(id);
   });
   // Ctrl+E (TablePlus ⌘E): the SQL editor, in a new SQL tab like the toolbar's SQL button.
   useAction("editor.open", () => {
-    if (queryTabs) openQueryTab(id);
+    if (queryTabs) requestQueryTab(id);
   });
   useAction("tab.close", () => {
     if (activeTabId) closeTab(id, activeTabId);
@@ -304,18 +301,24 @@ export function WorkspaceView({ workspace, connectError = null }: Props) {
       </div>
     );
   };
-  const notice = workspace.notice && (
-    <div className="flex items-center gap-2 border-b border-border bg-surface px-3 py-1 text-sm">
-      <span role="status" className="min-w-0 flex-1 text-warning">
-        {workspace.notice}
-      </span>
-      <button
-        type="button"
-        onClick={() => dismissNotice(id)}
-        className="shrink-0 rounded-sm border border-border px-2 py-0.5 hover:bg-surface-2 outline-none focus-visible:focus-ring"
-      >
-        {strings.workspace.dismissNotice}
-      </button>
+  // The status region stays mounted whether or not there is a notice and its text is put in
+  // after it mounted: a region that appears together with its text is not announced (#796).
+  const notice = (
+    <div
+      className={
+        workspace.notice ? "flex items-center gap-2 border-b border-border bg-surface px-3 py-1 text-sm" : "contents"
+      }
+    >
+      <StatusText text={workspace.notice} label={strings.workspace.noticeLabel} className="min-w-0 flex-1 text-warning" />
+      {workspace.notice && (
+        <button
+          type="button"
+          onClick={() => dismissNotice(id)}
+          className="shrink-0 rounded-sm border border-border px-2 py-0.5 hover:bg-surface-2 outline-none focus-visible:focus-ring"
+        >
+          {strings.workspace.dismissNotice}
+        </button>
+      )}
     </div>
   );
   /** A pane's place (CSS order, the same as its DOM place) and share of the split box, never under its minimum size. */

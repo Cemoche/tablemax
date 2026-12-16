@@ -94,9 +94,16 @@ test("copy value and copy field path: plain text, the raw characters, never the 
   await waitFor(() => expect(writeText).toHaveBeenCalledWith("Ada​"));
   expect(onNotice).toHaveBeenCalledWith(S.copied);
   cleanup();
-  open({ path: ["items", "0", "a.b"], inArray: [false, true, false], value: null });
+  // A path dot notation cannot write: a JSON array, indexes as numbers, and the notice says so.
+  const second = open({ path: ["items", "0", "a.b"], inArray: [false, true, false], value: null });
   await user.click(screen.getByRole("menuitem", { name: S.copyPath }));
-  await waitFor(() => expect(writeText).toHaveBeenLastCalledWith('["items","0","a.b"]'));
+  await waitFor(() => expect(writeText).toHaveBeenLastCalledWith('["items",0,"a.b"]'));
+  await waitFor(() => expect(second.onNotice).toHaveBeenCalledWith(S.copiedSegments));
+  cleanup();
+  const third = open({ path: ["items", "0", "sku"], inArray: [false, true, false], value: null });
+  await user.click(screen.getByRole("menuitem", { name: S.copyPath }));
+  await waitFor(() => expect(writeText).toHaveBeenLastCalledWith("items.0.sku"));
+  await waitFor(() => expect(third.onNotice).toHaveBeenCalledWith(S.copiedDotted));
   cleanup();
   open(at("sub"));
   await user.click(screen.getByRole("menuitem", { name: S.copyValue }));
