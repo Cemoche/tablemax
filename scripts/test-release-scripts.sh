@@ -106,6 +106,20 @@ expect "a package with no ELF file is an error" 1 "no ELF file found" \
   bash "$SMOKE" glibc 99.0 "$TMP/empty.deb"
 expect "unknown subcommand prints usage" 2 "Usage:" bash "$SMOKE" nope
 
+# --- font licence in the packages (#384) ---------------------------------------------
+mkdir -p "$TMP/lic/DEBIAN" "$TMP/lic/usr/share/doc/tablemax"
+cp "$TMP/deb/DEBIAN/control" "$TMP/lic/DEBIAN/control"
+echo "SIL OPEN FONT LICENSE Version 1.1" >"$TMP/lic/usr/share/doc/tablemax/JetBrainsMono-OFL.txt"
+dpkg-deb -b --root-owner-group "$TMP/lic" "$TMP/lic.deb" >/dev/null
+expect "licence: a .deb holding the OFL text passes" 0 "JetBrainsMono-OFL.txt is present and readable" \
+  bash "$SMOKE" licence "$TMP/lic.deb"
+expect "licence: a .deb without the file fails" 1 "is missing, empty or not the OFL text" \
+  bash "$SMOKE" licence "$TMP/empty.deb"
+: >"$TMP/lic/usr/share/doc/tablemax/JetBrainsMono-OFL.txt"
+dpkg-deb -b --root-owner-group "$TMP/lic" "$TMP/lic-empty.deb" >/dev/null
+expect "licence: an empty file fails" 1 "is missing, empty or not the OFL text" \
+  bash "$SMOKE" licence "$TMP/lic-empty.deb"
+
 # --- release file list ---------------------------------------------------------------
 
 FILES="$ROOT/scripts/release-files.sh"

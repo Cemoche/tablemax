@@ -149,8 +149,9 @@ fn invalid(message: impl Into<String>) -> AppError {
     AppError::new(ErrorKind::Invalid, message)
 }
 
-fn db_err(e: impl std::fmt::Display) -> AppError {
-    AppError::new(ErrorKind::Io, format!("boards: {e}"))
+/// A refused write (read-only data folder, full disk: #593) is said plainly.
+fn db_err<E: std::fmt::Display + 'static>(e: E) -> AppError {
+    crate::store::data_folder::store_error("boards", e)
 }
 
 /// The problem with a board name or widget title, if any.

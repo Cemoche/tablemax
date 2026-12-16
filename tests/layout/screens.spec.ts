@@ -117,6 +117,20 @@ interface Screen {
 
 const SCREENS: Screen[] = [
   {
+    name: "data folder that cannot be written: notice above the welcome pane (#593)",
+    scenario: {
+      dataFolder: {
+        problem: "locked",
+        folder:
+          "/srv/shared/teams/analytics-and-reporting/very-long-folder-name-for-the-data-of-the-application/tablemax",
+      },
+    },
+    open: async (page) => {
+      await expect(page.getByRole("status").filter({ hasText: "app.db" })).toBeVisible();
+      await expect(page.getByRole("region", { name: "Welcome" })).toBeVisible();
+    },
+  },
+  {
     name: "welcome pane and empty connection list",
     open: async (page) => {
       await expect(page.getByRole("region", { name: "Welcome" })).toBeVisible();
