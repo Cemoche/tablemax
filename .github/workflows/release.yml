@@ -105,6 +105,8 @@ jobs:
           bash scripts/release-files.sh --platform linux packages "$dist"
       - name: No binary needs a glibc newer than Ubuntu 22.04's
         run: bash scripts/release-smoke.sh glibc "$GLIBC_FLOOR" packages/*.deb packages/*.AppImage
+      - name: The font licence is a readable file in the .deb and the AppImage
+        run: bash scripts/release-smoke.sh licence packages/*.deb packages/*.AppImage
       - name: The AppImage was made with the pinned tools only
         run: |
           bash scripts/release-tools.sh check-log "$RUNNER_TEMP/build.log"
