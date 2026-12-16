@@ -4,11 +4,15 @@ import { MAX_ZOOM, MIN_ZOOM } from "../features/diagram/metrics";
 import type { Point, Size, Viewport } from "../features/diagram/types";
 import {
   clearPendingChanges,
+  commitMerged,
   connectionOfKey,
+  DELETED_CONNECTIONS_KEY,
+  markConnectionDeleted,
   hasPendingChanges,
   noPendingChanges,
   onOtherWindowWrite,
   readStored,
+  withDeletedConnections,
   withPendingChanges,
 } from "./layoutSync";
 
@@ -201,7 +205,7 @@ const pending = noPendingChanges();
 
 /** `stored` with this window's pending changes, within the cap; `local` itself when equal. */
 function merged(stored: Map<string, DiagramLayout>, local: Map<string, DiagramLayout>) {
-  const out = withPendingChanges(stored, local, pending);
+  const out = withPendingChanges(stored, local, withDeletedConnections(pending));
   if (out === local) return local;
   const kept = trimmed(out);
   const before = [...local.keys()];
@@ -216,11 +220,13 @@ function merged(stored: Map<string, DiagramLayout>, local: Map<string, DiagramLa
  */
 function save() {
   const local = useDiagramLayouts.getState().layouts;
-  const text = readStored(DIAGRAM_LAYOUTS_KEY);
-  // Unreadable storage: this window's whole copy, as before (better than only its changes).
-  const layouts = merged(text === undefined ? local : parseDiagramLayouts(text), local);
+  let layouts: Map<string, DiagramLayout>;
   try {
-    localStorage.setItem(DIAGRAM_LAYOUTS_KEY, serializeDiagramLayouts(layouts));
+    layouts = commitMerged(DIAGRAM_LAYOUTS_KEY, (text) => {
+      // Unreadable storage: this window's whole copy, as before (better than only its changes).
+      const out = merged(text === undefined ? local : parseDiagramLayouts(text), local);
+      return { text: serializeDiagramLayouts(out), result: out };
+    });
     writeFailed = false;
   } catch {
     // Storage unavailable or full: the layouts only last for this session.
@@ -278,6 +284,8 @@ interface DiagramLayoutsState {
   reset: (key: string) => void;
   /** The connection was deleted: its layouts go with it. */
   forgetConnection: (connectionId: string) => void;
+  /** The connection exists (again): this window no longer drops its layouts (`markConnectionsPresent`). */
+  connectionPresent: (connectionId: string) => void;
 }
 
 export const useDiagramLayouts = create<DiagramLayoutsState>((set, get) => ({
@@ -337,6 +345,7 @@ export const useDiagramLayouts = create<DiagramLayoutsState>((set, get) => ({
   forgetConnection: (connectionId) =>
     set((s) => {
       // Its layouts stored by another window go too, at this window's next write.
+      markConnectionDeleted(connectionId);
       pending.connections.add(connectionId);
       scheduleSave();
       const gone = [...s.layouts.keys()].filter((k) => connectionOfKey(k) === connectionId);
@@ -345,6 +354,9 @@ export const useDiagramLayouts = create<DiagramLayoutsState>((set, get) => ({
       for (const k of gone) layouts.delete(k);
       return { layouts };
     }),
+  connectionPresent: (connectionId) => {
+    pending.connections.delete(connectionId);
+  },
 }));
 
 // The layouts outlive the session: written a moment after they change, right away when the
@@ -378,5 +390,11 @@ if (typeof window !== "undefined") window.addEventListener("pagehide", flushDiag
 onOtherWindowWrite(DIAGRAM_LAYOUTS_KEY, (text) => {
   const local = useDiagramLayouts.getState().layouts;
   const layouts = merged(parseDiagramLayouts(text), local);
+  if (layouts !== local) useDiagramLayouts.setState({ layouts });
+});
+// A connection was deleted elsewhere: drop its diagrams here too, and what this window changed of them.
+onOtherWindowWrite(DELETED_CONNECTIONS_KEY, () => {
+  const local = useDiagramLayouts.getState().layouts;
+  const layouts = merged(parseDiagramLayouts(readStored(DIAGRAM_LAYOUTS_KEY) ?? null), local);
   if (layouts !== local) useDiagramLayouts.setState({ layouts });
 });

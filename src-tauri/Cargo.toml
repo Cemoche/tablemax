@@ -133,6 +133,9 @@ tokio = { version = "1", features = ["time", "test-util"] }
 socket2 = "0.6"
 # The parser of the `csv` crate: the CSV reader is compared with it in a test.
 csv-core = "0.1"
+# Checks a MariaDB ed25519 login signature as the server does (mysql_auth_plugins.rs, #794);
+# already in the tree through russh. `hazmat`: the key pair from SHA-512 of a password.
+ed25519-dalek = { version = "3", default-features = false, features = ["hazmat"] }
 
 # `test`: the mock runtime, for `window_guard::tests::mock_app`. Tests only, and not on
 # Windows, where a test binary that builds a Tauri app does not start (see that module).
@@ -161,5 +164,18 @@ strip = true
 # bson 2.15.0 with a nesting limit when decoding (#619): a MongoDB server could end the app
 # with one deeply nested reply (the crate recursed once per level). What changed and when to
 # drop the copy: `vendor/bson/Cargo.toml` and `vendor/bson/src/nesting.rs`.
+#
+# mongodb 3.9.1 with a bound on the size of a reply it reads and on the memory it sets aside
+# for it (#770): a MongoDB server could make the app hold up to 2 GiB per connection. What
+# changed and when to drop the copy (#777): `vendor/mongodb/Cargo.toml` and
+# `vendor/mongodb/src/tablemax.rs`.
+#
+# mysql_common 0.37.3 with upstream's fix of `AuthSwitchRequest::plugin_data` backported
+# (#794): it dropped the last byte of a MariaDB ed25519 nonce when it was zero, and one
+# ed25519 login in 256 was refused with the right password. mysql_async (pinned above) needs
+# 0.37; the fix is in mysql_common 0.38.2 and later (0.38.0 has none, 0.38.1 is partial).
+# What changed and when to drop the copy: `vendor/mysql_common/Cargo.toml`.
 [patch.crates-io]
 bson = { path = "vendor/bson" }
+mongodb = { path = "vendor/mongodb" }
+mysql_common = { path = "vendor/mysql_common" }

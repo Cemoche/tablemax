@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect, useRef } from "react";
 import { connectionEndpoint } from "../connections/connectionDraft";
 import { strings } from "../../lib/strings";
+import { useDismissOnModalOpen } from "../../lib/transientOverlay";
 import type { ConnectionConfig, Dialect } from "../../lib/types";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { TlsIndicator, liveSecurity, riskOf, sessionStateLabel } from "./TlsIndicator";
@@ -37,6 +38,9 @@ export function ConnectionPopover({ workspace, cfg, align, onClose, onEditConnec
   const ref = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
+  useDismissOnModalOpen(ref, () => close.current(false), {
+    returnTo: () => ref.current?.parentElement?.querySelector('[aria-haspopup="dialog"]'),
+  });
 
   useEffect(() => {
     ref.current?.focus();
