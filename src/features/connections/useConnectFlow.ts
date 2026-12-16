@@ -284,7 +284,7 @@ export function useConnectFlow<C, T>(
             if (!current()) return undefined;
             const err = toAppError(e);
             if (isHostKeyChanged(err)) {
-              throw { kind: err.kind, message: strings.ssh.hostKeyChanged(err.message, err.host) };
+              throw { kind: err.kind, message: strings.ssh.hostKeyChanged(err.message, err.host, err.offending) };
             }
             const lowerable = (mode: SslMode) =>
               !lowered &&
