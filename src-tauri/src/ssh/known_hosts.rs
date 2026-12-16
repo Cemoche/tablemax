@@ -1,4 +1,14 @@
-//! Host key verification against the system and app `known_hosts` files.
+//! Host key verification against OpenSSH's `known_hosts` files and the app's own.
+//!
+//! The files read are OpenSSH's (`ssh_config(5)`, `sshconnect.c`): the user files
+//! (`UserKnownHostsFile`, default `~/.ssh/known_hosts`, `~/.ssh/known_hosts2`), then the
+//! global ones (`GlobalKnownHostsFile`, default `/etc/ssh/ssh_known_hosts`,
+//! `/etc/ssh/ssh_known_hosts2`), as the ssh config sets them for the host, then the app
+//! file, which is the only one ever written (OpenSSH writes its first user file; this app
+//! never writes a file of OpenSSH's). With `HostKeyAlias`, the key is looked up and stored
+//! under the alias alone. A conflicting key in any file is a changed key, and the refusal
+//! names its `<file>:<line>`. A global file that cannot be read is skipped, as by ssh; a
+//! user file that cannot be read makes the key unverifiable (stricter than ssh).
 //!
 //! Lines are read as OpenSSH reads them (`sshd(8)`, "SSH_KNOWN_HOSTS FILE FORMAT"), by
 //! this module, not by russh (whose reader compares names exactly and knows no pattern,
@@ -39,9 +49,12 @@ pub enum HostKeyVerdict {
     },
     /// A file records another key of the presented key's algorithm for the host
     /// without the presented one, or the host has recorded keys and none is the
-    /// presented one (whatever their algorithm): never trusted.
+    /// presented one (whatever their algorithm): never trusted. `offending` is the
+    /// conflicting entry, `<file>:<line>` (OpenSSH's "Offending key in …"): for the user
+    /// to see, never for a log.
     Changed {
         fingerprint: String,
+        offending: String,
     },
     /// A file marks the presented key `@revoked` (the reason names the line): refused,
     /// never offered for trust.
@@ -58,13 +71,72 @@ pub enum HostKeyVerdict {
     },
 }
 
+/// The known_hosts files of OpenSSH a check reads when the ssh config sets none for the
+/// host (`ssh_config(5)`). Read only, never written.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SshFiles {
+    /// `UserKnownHostsFile`: one that cannot be read makes the key unverifiable.
+    pub user: Vec<PathBuf>,
+    /// `GlobalKnownHostsFile`: one that cannot be read is skipped, as ssh skips it.
+    pub global: Vec<PathBuf>,
+}
+
+impl SshFiles {
+    /// OpenSSH's defaults: `~/.ssh/known_hosts`, `~/.ssh/known_hosts2`, then
+    /// `/etc/ssh/ssh_known_hosts`, `/etc/ssh/ssh_known_hosts2` (`readconf.c`).
+    pub fn defaults(home: Option<&Path>) -> Self {
+        let ssh = home.map(|h| h.join(".ssh"));
+        Self {
+            user: ssh
+                .iter()
+                .flat_map(|d| [d.join("known_hosts"), d.join("known_hosts2")])
+                .collect(),
+            global: ["/etc/ssh/ssh_known_hosts", "/etc/ssh/ssh_known_hosts2"]
+                .map(PathBuf::from)
+                .to_vec(),
+        }
+    }
+}
+
+/// What the ssh config sets for one host about its key (`ssh::config`): each `None` keeps
+/// the default of [`KnownHosts::system`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HostKeySettings {
+    /// `UserKnownHostsFile`, expanded (`none`: empty), or why it could not be (a token or
+    /// a form this reader cannot expand): the key is then unverifiable.
+    pub user_files: Option<Result<Vec<PathBuf>, String>>,
+    /// `GlobalKnownHostsFile` as written (`none`: empty).
+    pub global_files: Option<Vec<PathBuf>>,
+    /// `HostKeyAlias`: the name the key is looked up and stored under.
+    pub alias: Option<String>,
+}
+
 /// Paths only, no secret: `Clone` (and no `Debug` needed).
 #[derive(Clone)]
 pub struct KnownHosts {
-    /// `~/.ssh/known_hosts`, read only.
-    pub system: Option<PathBuf>,
+    /// OpenSSH's files read when the config sets none (the app: [`SshFiles::defaults`]);
+    /// `None` reads none of them (tests), files the config names are still read.
+    pub system: Option<SshFiles>,
     /// `<app_data_dir>/known_hosts`, the only file ever written.
     pub app: PathBuf,
+}
+
+/// Where a file read for a check comes from: what an unreadable one means.
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    /// The user's or the app's: unreadable, the key is unverifiable.
+    Own,
+    /// A global file: unreadable, it is skipped.
+    Global,
+}
+
+/// The check of one host's key: the files to read, in OpenSSH's order (user files, global
+/// files) then the app's, and the name the key goes under.
+#[derive(Clone)]
+pub struct HostKeyCheck {
+    files: Vec<(PathBuf, Source)>,
+    app: PathBuf,
+    alias: Option<String>,
 }
 
 /// `SHA256:...` fingerprint, same format as `ssh-keygen -lf`.
@@ -323,8 +395,8 @@ fn parse_key(b64: &[u8]) -> Result<PublicKey, String> {
 /// What one file records for the looked-up names.
 #[derive(Default)]
 struct Records {
-    /// The keys of the lines without marker that apply.
-    keys: Vec<PublicKey>,
+    /// The keys of the lines without marker that apply, with their 1-based line.
+    keys: Vec<(usize, PublicKey)>,
     /// The first `@cert-authority` line that applies.
     cert_authority: Option<usize>,
 }
@@ -339,7 +411,7 @@ fn records(text: &[u8], names: &[Vec<u8>]) -> Result<Records, (usize, String)> {
         match entry.marker {
             Marker::None => {
                 if let Some(b64) = entry.key {
-                    out.keys.push(parse_key(b64).map_err(|e| (entry.line, e))?);
+                    out.keys.push((entry.line, parse_key(b64).map_err(|e| (entry.line, e))?));
                 }
             }
             Marker::CertAuthority => {
@@ -375,10 +447,11 @@ enum FileVerdict {
     Known,
     /// Nothing recorded for the host.
     Unknown,
-    /// Keys recorded for the host, none the presented one, one of them of its type.
-    Changed,
-    /// Keys recorded for the host, all of other types than the presented one.
-    OtherTypes,
+    /// Keys recorded for the host, none the presented one, one of them of its type: the
+    /// offending entry (`<file>:<line>`, the first such key).
+    Changed(String),
+    /// Keys recorded for the host, all of other types than the presented one: the first.
+    OtherTypes(String),
     /// No key recorded for the host, but a certificate authority (the reason names the
     /// line): host certificates are not checked.
     CertAuthority(String),
@@ -397,11 +470,13 @@ impl FileVerdict {
 
 /// The bytes of `path`, `None` when it does not exist. Any other failure (no permission,
 /// not a regular file, larger than [`KNOWN_HOSTS_MAX`]) is the reason the host key cannot
-/// be checked, naming the file.
-fn read_file(path: &Path) -> Result<Option<Vec<u8>>, String> {
+/// be checked, naming the file; for a global file it reads as absent (ssh skips a file it
+/// cannot open).
+fn read_file(path: &Path, source: Source) -> Result<Option<Vec<u8>>, String> {
     match super::read_bounded(path, KNOWN_HOSTS_MAX) {
         Ok(bytes) => Ok(Some(bytes)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) if source == Source::Global => Ok(None),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
 }
@@ -413,9 +488,11 @@ struct ReadFile<'a> {
 }
 
 /// The keys `path` records for `names` (none when the file does not exist).
-fn recorded_keys(path: &Path, names: &[Vec<u8>]) -> Vec<PublicKey> {
-    match read_file(path) {
-        Ok(Some(text)) => records(&text, names).map(|r| r.keys).unwrap_or_default(),
+fn recorded_keys(path: &Path, source: Source, names: &[Vec<u8>]) -> Vec<PublicKey> {
+    match read_file(path, source) {
+        Ok(Some(text)) => records(&text, names)
+            .map(|r| r.keys.into_iter().map(|(_, k)| k).collect())
+            .unwrap_or_default(),
         _ => Vec::new(),
     }
 }
@@ -446,6 +523,7 @@ fn check_file(file: &ReadFile, names: &[Vec<u8>], key: &PublicKey) -> FileVerdic
     // Parsed RSA keys are all `Rsa { hash: None }`; ECDSA curves are distinct
     // algorithms, as in OpenSSH.
     let (keys, presented) = (recorded.keys, key.algorithm());
+    let at = |line: usize| format!("{}:{line}", path.display());
     if keys.is_empty() {
         match recorded.cert_authority {
             Some(line) => FileVerdict::CertAuthority(format!(
@@ -456,12 +534,12 @@ fn check_file(file: &ReadFile, names: &[Vec<u8>], key: &PublicKey) -> FileVerdic
             )),
             None => FileVerdict::Unknown,
         }
-    } else if keys.iter().any(|k| k.key_data() == key.key_data()) {
+    } else if keys.iter().any(|(_, k)| k.key_data() == key.key_data()) {
         FileVerdict::Known
-    } else if keys.iter().any(|k| k.algorithm() == presented) {
-        FileVerdict::Changed
+    } else if let Some((line, _)) = keys.iter().find(|(_, k)| k.algorithm() == presented) {
+        FileVerdict::Changed(at(*line))
     } else {
-        FileVerdict::OtherTypes
+        FileVerdict::OtherTypes(at(keys[0].0))
     }
 }
 
@@ -482,8 +560,15 @@ fn combined_verdict(files: &[ReadFile], names: &[Vec<u8>], key: &PublicKey) -> H
             reason: reasons(true),
         };
     }
-    if any(|v| matches!(v, FileVerdict::Changed)) {
-        return HostKeyVerdict::Changed { fingerprint };
+    let first = |want: fn(&FileVerdict) -> Option<&String>| verdicts.iter().find_map(want).cloned();
+    if let Some(offending) = first(|v| match v {
+        FileVerdict::Changed(at) => Some(at),
+        _ => None,
+    }) {
+        return HostKeyVerdict::Changed {
+            fingerprint,
+            offending,
+        };
     }
     if any(|v| matches!(v, FileVerdict::Unverifiable(_))) {
         return HostKeyVerdict::Unverifiable {
@@ -493,8 +578,14 @@ fn combined_verdict(files: &[ReadFile], names: &[Vec<u8>], key: &PublicKey) -> H
     if any(|v| matches!(v, FileVerdict::Known)) {
         return HostKeyVerdict::Known;
     }
-    if any(|v| matches!(v, FileVerdict::OtherTypes)) {
-        return HostKeyVerdict::Changed { fingerprint };
+    if let Some(offending) = first(|v| match v {
+        FileVerdict::OtherTypes(at) => Some(at),
+        _ => None,
+    }) {
+        return HostKeyVerdict::Changed {
+            fingerprint,
+            offending,
+        };
     }
     match verdicts.iter().find_map(|v| match v {
         FileVerdict::CertAuthority(reason) => Some(reason.clone()),
@@ -506,20 +597,78 @@ fn combined_verdict(files: &[ReadFile], names: &[Vec<u8>], key: &PublicKey) -> H
 }
 
 impl KnownHosts {
-    fn files(&self) -> impl Iterator<Item = &PathBuf> {
-        self.system.iter().chain(std::iter::once(&self.app))
+    /// The check of a host whose ssh config says `settings`: the user files it sets (or
+    /// [`KnownHosts::system`]'s), the global files it sets (or `system`'s), then the app
+    /// file, and its `HostKeyAlias`. Fails with the reason a `UserKnownHostsFile` could
+    /// not be expanded: a file of the user's that is not read could record another key.
+    pub fn for_host(&self, settings: &HostKeySettings) -> Result<HostKeyCheck, String> {
+        let defaults = self.system.clone().unwrap_or_default();
+        let user = match &settings.user_files {
+            Some(set) => set.clone()?,
+            None => defaults.user,
+        };
+        let global = settings.global_files.clone().unwrap_or(defaults.global);
+        let files = user
+            .into_iter()
+            .map(|p| (p, Source::Own))
+            .chain(global.into_iter().map(|p| (p, Source::Global)))
+            .chain(std::iter::once((self.app.clone(), Source::Own)))
+            .collect();
+        Ok(HostKeyCheck {
+            files,
+            app: self.app.clone(),
+            alias: settings.alias.clone(),
+        })
     }
 
-    /// Checks the presented key against both files taken together, so that how the
-    /// keys are split between them does not raise a false alarm. Refused (Revoked, never
-    /// a trust prompt) when any file marks it `@revoked`, whatever the host pattern.
-    /// Known when some file records the key and no file records another key of its type
-    /// without it. Keys of other types alone do not contradict a file that records the
-    /// presented key; when no file does, they make it Changed (the client asks for the
-    /// recorded types first, and OpenSSH also says changed). A host with no key recorded
-    /// but a `@cert-authority` line is refused (Unverifiable), never offered for trust.
-    /// Off port 22, a host with nothing under `[host]:port` is Known when the files,
-    /// looked up by the bare name, say Known (as OpenSSH), and Unknown otherwise.
+    fn plain(&self) -> HostKeyCheck {
+        self.for_host(&HostKeySettings::default())
+            .expect("no user file to expand")
+    }
+
+    /// [`HostKeyCheck::verify`] of a host the ssh config says nothing about.
+    pub fn verify(&self, host: &str, port: u16, key: &PublicKey) -> HostKeyVerdict {
+        self.plain().verify(host, port, key)
+    }
+
+    /// [`HostKeyCheck::host_key_algorithms`] of a host the ssh config says nothing about.
+    pub fn host_key_algorithms(&self, host: &str, port: u16) -> Vec<Algorithm> {
+        self.plain().host_key_algorithms(host, port)
+    }
+
+    /// [`HostKeyCheck::trust`] of a host the ssh config says nothing about.
+    pub fn trust(&self, host: &str, port: u16, key: &PublicKey) -> AppResult<()> {
+        self.plain().trust(host, port, key)
+    }
+}
+
+impl HostKeyCheck {
+    /// The `HostKeyAlias` the key goes under, if any.
+    pub fn alias(&self) -> Option<&str> {
+        self.alias.as_deref()
+    }
+
+    /// The names `host:port` is looked up under: the alias alone when there is one, as
+    /// OpenSSH (no port, no address spelling; lower-cased like every looked-up name).
+    fn names(&self, host: &str, port: u16) -> Vec<Vec<u8>> {
+        match &self.alias {
+            Some(alias) => vec![alias.to_ascii_lowercase().into_bytes()],
+            None => lookup_names(host, port),
+        }
+    }
+
+    /// Checks the presented key against every file taken together (user files, global
+    /// files, the app file), so that how the keys are split between them does not raise a
+    /// false alarm. Refused (Revoked, never a trust prompt) when any file marks it
+    /// `@revoked`, whatever the host pattern. Known when some file records the key and no
+    /// file records another key of its type without it (OpenSSH: a conflicting key in any
+    /// file read is a changed key). Keys of other types alone do not contradict a file that
+    /// records the presented key; when no file does, they make it Changed (the client asks
+    /// for the recorded types first, and OpenSSH also says changed). A host with no key
+    /// recorded but a `@cert-authority` line is refused (Unverifiable), never offered for
+    /// trust. Off port 22 and without `HostKeyAlias`, a host with nothing under
+    /// `[host]:port` is Known when the files, looked up by the bare name, say Known (as
+    /// OpenSSH), and Unknown otherwise.
     ///
     /// Lines are matched as OpenSSH matches them (module docs). On those lines this never
     /// accepts a key OpenSSH would refuse (OpenSSH accepts any recorded key of the host
@@ -527,19 +676,22 @@ impl KnownHosts {
     pub fn verify(&self, host: &str, port: u16, key: &PublicKey) -> HostKeyVerdict {
         // Each file is read once for both lookups below.
         let files: Vec<ReadFile> = self
-            .files()
-            .map(|path| ReadFile {
+            .files
+            .iter()
+            .map(|(path, source)| ReadFile {
                 path,
-                text: read_file(path),
+                text: read_file(path, *source),
             })
             .collect();
-        let verdict = combined_verdict(&files, &lookup_names(host, port), key);
+        let verdict = combined_verdict(&files, &self.names(host, port), key);
         // Off port 22 with nothing recorded under `[host]:port`, OpenSSH accepts the key
         // recorded under the bare name ("checking without port identifier"); another key
         // there leaves the host unknown, never changed. Only OpenSSH's own name: this may
-        // only make a host Known, so it is not widened to the other spellings.
+        // only make a host Known, so it is not widened to the other spellings. Never with
+        // an alias (`sshconnect.c`: `options.host_key_alias == NULL`).
         let bare = [openssh_name(host).into_bytes()];
         if port != 22
+            && self.alias.is_none()
             && matches!(verdict, HostKeyVerdict::Unknown { .. })
             && combined_verdict(&files, &bare, key) == HostKeyVerdict::Known
         {
@@ -548,12 +700,16 @@ impl KnownHosts {
         verdict
     }
 
-    /// Algorithms of the keys recorded for `host:port` in both files, in file order,
+    /// Algorithms of the keys recorded for `host:port` in the files, in file order,
     /// without duplicates. Unreadable files are skipped (`verify` reports them).
     pub fn host_key_algorithms(&self, host: &str, port: u16) -> Vec<Algorithm> {
-        let names = lookup_names(host, port);
+        let names = self.names(host, port);
         let mut out: Vec<Algorithm> = Vec::new();
-        for key in self.files().flat_map(|p| recorded_keys(p, &names)) {
+        for key in self
+            .files
+            .iter()
+            .flat_map(|(p, source)| recorded_keys(p, *source, &names))
+        {
             let alg = key.algorithm();
             if !out.contains(&alg) {
                 out.push(alg);
@@ -563,17 +719,20 @@ impl KnownHosts {
     }
 
     /// Appends the key to the app file, in the form OpenSSH writes (its name for the host,
-    /// `[name]:port` off port 22, not hashed). Never touches the system file nor rewrites a
-    /// line. A name known_hosts would not read back as itself is refused (Invalid). The
-    /// file (and a missing folder) is created owner-only before russh opens it, which
-    /// would create it readable by all; a symbolic link in its place is refused rather
-    /// than written through.
+    /// `[name]:port` off port 22, the alias alone with `HostKeyAlias`; not hashed). Never
+    /// touches a user or global file nor rewrites a line. A name known_hosts would not
+    /// read back as itself is refused (Invalid). The file (and a missing folder) is
+    /// created owner-only before russh opens it, which would create it readable by all; a
+    /// symbolic link in its place is refused rather than written through.
     pub fn trust(&self, host: &str, port: u16, key: &PublicKey) -> AppResult<()> {
-        let name = openssh_name(host);
+        let (name, port) = match &self.alias {
+            Some(alias) => (alias.to_ascii_lowercase(), 22),
+            None => (openssh_name(host), port),
+        };
         if !is_plain_name(&name) {
             return Err(AppError::new(
                 ErrorKind::Invalid,
-                format!("cannot record a host key for {host:?}: not a plain host name"),
+                format!("cannot record a host key for {name:?}: not a plain host name"),
             ));
         }
         let io = |e: std::io::Error| AppError::new(ErrorKind::Io, e.to_string());
@@ -603,6 +762,19 @@ mod tests {
             system: None,
             app: dir.join("app").join("known_hosts"),
         }
+    }
+
+    /// One user file, no global one.
+    fn user_only(path: PathBuf) -> SshFiles {
+        SshFiles {
+            user: vec![path],
+            global: Vec::new(),
+        }
+    }
+
+    /// `path:line` as a Changed verdict names it.
+    fn at(path: &Path, line: usize) -> String {
+        format!("{}:{line}", path.display())
     }
 
     #[test]
@@ -649,7 +821,8 @@ mod tests {
         assert_eq!(
             kh.verify("db.example", 22, &k2),
             HostKeyVerdict::Changed {
-                fingerprint: fingerprint(&k2)
+                fingerprint: fingerprint(&k2),
+                offending: at(&kh.app, 2),
             }
         );
         assert_eq!(std::fs::read_to_string(&kh.app).unwrap(), before);
@@ -663,7 +836,7 @@ mod tests {
         russh::keys::known_hosts::learn_known_hosts_path("db.example", 22, &k, &sys).unwrap();
         let before = std::fs::read_to_string(&sys).unwrap();
         let kh = KnownHosts {
-            system: Some(sys.clone()),
+            system: Some(user_only(sys.clone())),
             ..kh(dir.path())
         };
         assert_eq!(kh.verify("db.example", 22, &k), HostKeyVerdict::Known);
@@ -696,7 +869,7 @@ mod tests {
         let sys = dir.path().join("sys");
         std::fs::write(&sys, "db.example ssh-ed25519 !!!notbase64!!!\n").unwrap();
         let kh = KnownHosts {
-            system: Some(sys.clone()),
+            system: Some(user_only(sys.clone())),
             ..kh(dir.path())
         };
         kh.trust("db.example", 22, &k).unwrap();
@@ -711,7 +884,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let k = key();
         let kh = KnownHosts {
-            system: Some(dir.path().join("absent")),
+            system: Some(user_only(dir.path().join("absent"))),
             ..kh(dir.path())
         };
         assert!(matches!(
@@ -749,7 +922,8 @@ mod tests {
         assert_eq!(
             kh.verify("db.example", 22, &presented),
             HostKeyVerdict::Changed {
-                fingerprint: fingerprint(&presented)
+                fingerprint: fingerprint(&presented),
+                offending: at(&kh.app, 2),
             }
         );
         assert_eq!(std::fs::read_to_string(&kh.app).unwrap(), before);
@@ -757,14 +931,15 @@ mod tests {
         let sys = dir.path().join("sys");
         std::fs::write(&sys, format!("db.example ssh-rsa {RSA_PUB}\n")).unwrap();
         let kh = KnownHosts {
-            system: Some(sys),
+            system: Some(user_only(sys.clone())),
             app: dir.path().join("none"),
         };
         let ed = key();
         assert_eq!(
             kh.verify("db.example", 22, &ed),
             HostKeyVerdict::Changed {
-                fingerprint: fingerprint(&ed)
+                fingerprint: fingerprint(&ed),
+                offending: at(&sys, 1),
             }
         );
     }
@@ -790,7 +965,7 @@ mod tests {
         let sys = dir.path().join("sys");
         std::fs::write(&sys, format!("db.example ssh-rsa {RSA_PUB}\n")).unwrap();
         let kh = KnownHosts {
-            system: Some(sys),
+            system: Some(user_only(sys)),
             ..kh(dir.path())
         };
         kh.trust("db.example", 22, &ecdsa_key()).unwrap();
@@ -888,7 +1063,7 @@ mod tests {
         let (k1, k2) = (key(), key());
         let sys = dir.path().join("sys");
         let kh = KnownHosts {
-            system: Some(sys.clone()),
+            system: Some(user_only(sys.clone())),
             ..kh(dir.path())
         };
         // system has k1, app has k2; presented k2 -> system Changed, app Known
@@ -897,14 +1072,16 @@ mod tests {
         assert_eq!(
             kh.verify("h", 22, &k2),
             HostKeyVerdict::Changed {
-                fingerprint: fingerprint(&k2)
+                fingerprint: fingerprint(&k2),
+                offending: at(&sys, 2),
             }
         );
         // presented k1 -> system Known, app Changed
         assert_eq!(
             kh.verify("h", 22, &k1),
             HostKeyVerdict::Changed {
-                fingerprint: fingerprint(&k1)
+                fingerprint: fingerprint(&k1),
+                offending: at(&kh.app, 2),
             }
         );
     }
@@ -913,11 +1090,11 @@ mod tests {
     /// (each a list of keys recorded for `db.example:22`).
     fn two_files(dir: &Path, sys: &[&PublicKey], app: &[&PublicKey]) -> KnownHosts {
         let kh = KnownHosts {
-            system: Some(dir.join("sys")),
+            system: Some(user_only(dir.join("sys"))),
             ..kh(dir)
         };
         for k in sys {
-            let path = kh.system.as_ref().unwrap();
+            let path = &kh.system.as_ref().unwrap().user[0];
             russh::keys::known_hosts::learn_known_hosts_path("db.example", 22, k, path).unwrap();
         }
         for k in app {
@@ -961,14 +1138,16 @@ mod tests {
         // System file: RSA + another Ed25519 key; app file: the presented Ed25519 key.
         let dir = tempfile::tempdir().unwrap();
         let kh = two_files(dir.path(), &[&rsa, &other], &[&known]);
-        let changed = HostKeyVerdict::Changed {
+        let changed = |offending: String| HostKeyVerdict::Changed {
             fingerprint: fingerprint(&known),
+            offending,
         };
-        assert_eq!(kh.verify("db.example", 22, &known), changed);
+        let sys = dir.path().join("sys");
+        assert_eq!(kh.verify("db.example", 22, &known), changed(at(&sys, 3)));
         // The other way round: the conflicting key in the app file.
         let dir = tempfile::tempdir().unwrap();
         let kh = two_files(dir.path(), &[&known], &[&rsa, &other]);
-        assert_eq!(kh.verify("db.example", 22, &known), changed);
+        assert_eq!(kh.verify("db.example", 22, &known), changed(at(&kh.app, 3)));
     }
 
     #[test]
@@ -980,7 +1159,8 @@ mod tests {
         assert_eq!(
             kh.verify("db.example", 22, &presented),
             HostKeyVerdict::Changed {
-                fingerprint: fingerprint(&presented)
+                fingerprint: fingerprint(&presented),
+                offending: at(&dir.path().join("sys"), 2),
             }
         );
         assert_eq!(std::fs::read_to_string(&kh.app).unwrap(), before);
@@ -999,7 +1179,8 @@ mod tests {
         assert_eq!(
             kh.verify("db.example", 22, &k3),
             HostKeyVerdict::Changed {
-                fingerprint: fingerprint(&k3)
+                fingerprint: fingerprint(&k3),
+                offending: at(&dir.path().join("sys"), 2),
             }
         );
     }
@@ -1013,7 +1194,7 @@ mod tests {
         let sys = dir.path().join("sys");
         std::fs::write(&sys, "db.example ssh-ed25519 !!!notbase64!!!\n").unwrap();
         let kh = KnownHosts {
-            system: Some(sys),
+            system: Some(user_only(sys)),
             ..kh(dir.path())
         };
         kh.trust("db.example", 22, &rsa).unwrap();
@@ -1026,7 +1207,8 @@ mod tests {
         assert_eq!(
             kh.verify("db.example", 22, &ed),
             HostKeyVerdict::Changed {
-                fingerprint: fingerprint(&ed)
+                fingerprint: fingerprint(&ed),
+                offending: at(&kh.app, 3),
             }
         );
     }
@@ -1057,7 +1239,7 @@ mod tests {
         let line = marker_line("@revoked", "*", &k).replacen(' ', "\t", 2);
         std::fs::write(&sys, format!("# revoked keys\n{line}")).unwrap();
         let kh = KnownHosts {
-            system: Some(sys),
+            system: Some(user_only(sys)),
             ..kh(dir.path())
         };
         let verdict = kh.verify("db.example", 22, &k);
@@ -1078,7 +1260,7 @@ mod tests {
         let k = key();
         let kh = two_files(dir.path(), &[], &[&k]);
         std::fs::write(
-            kh.system.as_ref().unwrap(),
+            &kh.system.as_ref().unwrap().user[0],
             marker_line("@revoked", "db.example", &k),
         )
         .unwrap();
@@ -1091,7 +1273,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (k, rsa) = (key(), rsa_key());
         let kh = two_files(dir.path(), &[&rsa], &[&k]);
-        let sys = kh.system.clone().unwrap();
+        let sys = kh.system.as_ref().unwrap().user[0].clone();
         let recorded = std::fs::read_to_string(&sys).unwrap();
         let revoked = marker_line("@revoked", "db.example", &k);
         std::fs::write(&sys, format!("{revoked}{recorded}")).unwrap();
@@ -1114,7 +1296,7 @@ mod tests {
             "@revoked * ssh-ed25519 !!!notbase64!!!\n{}",
             marker_line("@revoked", "db.example", &other)
         );
-        std::fs::write(kh.system.as_ref().unwrap(), lines).unwrap();
+        std::fs::write(&kh.system.as_ref().unwrap().user[0], lines).unwrap();
         assert_eq!(kh.verify("db.example", 22, &k), HostKeyVerdict::Known);
     }
 
@@ -1123,7 +1305,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (ca, k) = (key(), key());
         let kh = two_files(dir.path(), &[], &[]);
-        let sys = kh.system.clone().unwrap();
+        let sys = kh.system.as_ref().unwrap().user[0].clone();
         std::fs::write(&sys, marker_line("@cert-authority", "db.example", &ca)).unwrap();
         // The CA key presented as a host key is not known by its CA line, nor offered for
         // trust: the host is vouched for by a CA we cannot check (#548)...
@@ -1159,7 +1341,7 @@ mod tests {
         let sys = dir.path().join("sys");
         std::fs::write(&sys, text.as_ref()).unwrap();
         let kh = KnownHosts {
-            system: Some(sys),
+            system: Some(user_only(sys)),
             app: dir.path().join("app"),
         };
         kh.verify(host, port, presented)
@@ -1428,7 +1610,7 @@ mod tests {
         let sys = dir.path().join("sys");
         std::fs::write(&sys, format!("[*.example]:2222 ssh-rsa {RSA_PUB}\n")).unwrap();
         let kh = KnownHosts {
-            system: Some(sys),
+            system: Some(user_only(sys)),
             ..kh(dir.path())
         };
         assert_eq!(
@@ -1534,7 +1716,7 @@ mod tests {
         let k = key();
         let sys = dir.path().join("sys");
         let kh = KnownHosts {
-            system: Some(sys.clone()),
+            system: Some(user_only(sys.clone())),
             ..kh(dir.path())
         };
         kh.trust("db.example", 22, &k).unwrap();
@@ -1570,7 +1752,7 @@ mod tests {
         // SAFETY: a valid NUL-terminated path; mkfifo only creates the node.
         assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
         let kh = KnownHosts {
-            system: Some(sys),
+            system: Some(user_only(sys)),
             ..kh(dir.path())
         };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1597,5 +1779,207 @@ mod tests {
         kh.trust("db.example", 22, &k).unwrap();
         assert_eq!(copy.verify("db.example", 22, &k), HostKeyVerdict::Known);
         assert_eq!(copy.app, kh.app);
+    }
+
+    // ---- The files OpenSSH reads (#601): `UserKnownHostsFile`, `GlobalKnownHostsFile`
+    // (ssh_config(5)), `HostKeyAlias`, and the offending line of a changed key.
+
+    /// A line recording `key` for `hosts`.
+    fn key_line(hosts: &str, key: &PublicKey) -> String {
+        format!("{hosts} {}\n", key.to_openssh().unwrap())
+    }
+
+    /// `KnownHosts` whose defaults are `user` and `global`, app file in `dir`.
+    fn with_defaults(dir: &Path, user: Vec<PathBuf>, global: Vec<PathBuf>) -> KnownHosts {
+        KnownHosts {
+            system: Some(SshFiles { user, global }),
+            ..kh(dir)
+        }
+    }
+
+    #[test]
+    fn default_files_are_openssh_ones() {
+        let home = Path::new("/home/demo");
+        let files = SshFiles::defaults(Some(home));
+        assert_eq!(
+            files.user,
+            vec![home.join(".ssh/known_hosts"), home.join(".ssh/known_hosts2")]
+        );
+        assert_eq!(
+            files.global,
+            vec![
+                PathBuf::from("/etc/ssh/ssh_known_hosts"),
+                PathBuf::from("/etc/ssh/ssh_known_hosts2")
+            ]
+        );
+        assert!(SshFiles::defaults(None).user.is_empty());
+    }
+
+    #[test]
+    fn key_only_in_a_global_file_is_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (global, k) = (dir.path().join("ssh_known_hosts2"), key());
+        std::fs::write(&global, key_line("db.example", &k)).unwrap();
+        let kh = with_defaults(dir.path(), Vec::new(), vec![dir.path().join("absent"), global.clone()]);
+        assert_eq!(kh.verify("db.example", 22, &k), HostKeyVerdict::Known);
+        assert_eq!(kh.host_key_algorithms("db.example", 22), vec![Algorithm::Ed25519]);
+        // Set by the ssh config instead of the defaults: the same.
+        let settings = HostKeySettings {
+            global_files: Some(vec![global]),
+            ..HostKeySettings::default()
+        };
+        let check = super::KnownHosts { system: None, app: dir.path().join("app") }.for_host(&settings).unwrap();
+        assert_eq!(check.verify("db.example", 22, &k), HostKeyVerdict::Known);
+    }
+
+    #[test]
+    fn changed_key_in_a_global_file_is_refused_naming_its_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let (global, recorded, presented) = (dir.path().join("global"), key(), key());
+        // A wildcard entry on line 2, a hashed one on line 3.
+        let text = format!(
+            "# managed\n{}{}",
+            key_line("*.example,!other.example", &recorded),
+            key_line(&hashed("db.test", &[7; 20]), &recorded)
+        );
+        std::fs::write(&global, text).unwrap();
+        let kh = with_defaults(dir.path(), Vec::new(), vec![global.clone()]);
+        // Even when the app file trusts the presented key.
+        kh.trust("db.example", 22, &presented).unwrap();
+        kh.trust("db.test", 22, &presented).unwrap();
+        let changed = |offending: String| HostKeyVerdict::Changed {
+            fingerprint: fingerprint(&presented),
+            offending,
+        };
+        assert_eq!(kh.verify("db.example", 22, &presented), changed(at(&global, 2)));
+        assert_eq!(kh.verify("db.test", 22, &presented), changed(at(&global, 3)));
+        // Revoked in a global file: refused too.
+        std::fs::write(&global, marker_line("@revoked", "*", &presented)).unwrap();
+        assert_revoked(&kh.verify("db.example", 22, &presented), &presented, "global:1");
+    }
+
+    #[test]
+    fn an_unreadable_global_file_is_skipped_an_unreadable_user_file_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory where a file is expected cannot be read as one.
+        let unreadable = dir.path().join("a-directory");
+        std::fs::create_dir(&unreadable).unwrap();
+        let k = key();
+        let kh = with_defaults(dir.path(), Vec::new(), vec![unreadable.clone()]);
+        kh.trust("db.example", 22, &k).unwrap();
+        assert_eq!(kh.verify("db.example", 22, &k), HostKeyVerdict::Known);
+        let kh = with_defaults(dir.path(), vec![unreadable], Vec::new());
+        assert!(matches!(
+            kh.verify("db.example", 22, &k),
+            HostKeyVerdict::Unverifiable { reason } if reason.contains("a-directory")
+        ));
+    }
+
+    #[test]
+    fn user_known_hosts_files_of_the_config_replace_the_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second, default) = (
+            dir.path().join("first"),
+            dir.path().join("second"),
+            dir.path().join("default"),
+        );
+        let (k, other) = (key(), key());
+        // The default file would call the key changed: it is not read any more.
+        std::fs::write(&default, key_line("db.example", &other)).unwrap();
+        std::fs::write(&second, key_line("db.example", &k)).unwrap();
+        let kh = with_defaults(dir.path(), vec![default], Vec::new());
+        assert!(matches!(kh.verify("db.example", 22, &k), HostKeyVerdict::Changed { .. }));
+        let settings = HostKeySettings {
+            user_files: Some(Ok(vec![first.clone(), second.clone()])),
+            ..HostKeySettings::default()
+        };
+        let check = kh.for_host(&settings).unwrap();
+        assert_eq!(check.verify("db.example", 22, &k), HostKeyVerdict::Known);
+        // A conflicting key in the first file names it.
+        std::fs::write(&first, format!("\n{}", key_line("db.example", &other))).unwrap();
+        assert_eq!(
+            check.verify("db.example", 22, &k),
+            HostKeyVerdict::Changed {
+                fingerprint: fingerprint(&k),
+                offending: at(&first, 2),
+            }
+        );
+        // `UserKnownHostsFile none`: no user file at all.
+        let none = HostKeySettings {
+            user_files: Some(Ok(Vec::new())),
+            ..HostKeySettings::default()
+        };
+        assert!(matches!(
+            kh.for_host(&none).unwrap().verify("db.example", 22, &k),
+            HostKeyVerdict::Unknown { .. }
+        ));
+        // A file the config names but this reader cannot expand: no check at all.
+        let unusable = HostKeySettings {
+            user_files: Some(Err("token %C is not supported".into())),
+            ..HostKeySettings::default()
+        };
+        assert_eq!(kh.for_host(&unusable).err().as_deref(), Some("token %C is not supported"));
+    }
+
+    #[test]
+    fn a_new_key_goes_to_the_app_file_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second, global) = (
+            dir.path().join("first"),
+            dir.path().join("second"),
+            dir.path().join("global"),
+        );
+        std::fs::write(&second, "").unwrap();
+        let kh = with_defaults(dir.path(), vec![dir.path().join("default")], vec![global.clone()]);
+        let settings = HostKeySettings {
+            user_files: Some(Ok(vec![first.clone(), second.clone()])),
+            ..HostKeySettings::default()
+        };
+        let check = kh.for_host(&settings).unwrap();
+        let k = key();
+        assert!(matches!(check.verify("db.example", 22, &k), HostKeyVerdict::Unknown { .. }));
+        check.trust("db.example", 22, &k).unwrap();
+        assert_eq!(check.verify("db.example", 22, &k), HostKeyVerdict::Known);
+        let app = std::fs::read_to_string(&kh.app).unwrap();
+        // (russh starts a new file with an empty line.)
+        assert!(app.trim_start().lines().count() == 1 && app.trim_start().starts_with("db.example "), "{app}");
+        assert!(!first.exists() && !global.exists() && !dir.path().join("default").exists());
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "");
+    }
+
+    #[test]
+    fn host_key_alias_is_the_only_name_looked_up_and_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user");
+        let (k, other) = (key(), key());
+        // Under the real name and port: another key, which the alias does not see.
+        std::fs::write(&user, key_line("[10.0.0.5]:2222,10.0.0.5", &other)).unwrap();
+        let kh = with_defaults(dir.path(), vec![user.clone()], Vec::new());
+        let settings = HostKeySettings {
+            alias: Some("Bastion-Key".into()),
+            ..HostKeySettings::default()
+        };
+        let check = kh.for_host(&settings).unwrap();
+        assert_eq!(check.alias(), Some("Bastion-Key"));
+        assert!(matches!(check.verify("10.0.0.5", 2222, &k), HostKeyVerdict::Unknown { .. }));
+        assert!(check.host_key_algorithms("10.0.0.5", 2222).is_empty());
+        check.trust("10.0.0.5", 2222, &k).unwrap();
+        let app = std::fs::read_to_string(&kh.app).unwrap();
+        // (russh starts a new file with an empty line.)
+        assert!(app.trim_start().lines().count() == 1 && app.trim_start().starts_with("bastion-key "), "{app}");
+        assert_eq!(check.verify("10.0.0.5", 2222, &k), HostKeyVerdict::Known);
+        // A conflicting key under the alias is a change, named.
+        std::fs::write(&user, key_line("bastion-key", &other)).unwrap();
+        assert_eq!(
+            check.verify("10.0.0.5", 2222, &k),
+            HostKeyVerdict::Changed {
+                fingerprint: fingerprint(&k),
+                offending: at(&user, 1),
+            }
+        );
+        // No bare-name fallback with an alias: `bastion-key` alone, never `[…]:port`.
+        std::fs::write(&user, "").unwrap();
+        std::fs::write(&kh.app, key_line("[bastion-key]:2222", &k)).unwrap();
+        assert!(matches!(check.verify("10.0.0.5", 2222, &k), HostKeyVerdict::Unknown { .. }));
     }
 }
