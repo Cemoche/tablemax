@@ -40,6 +40,7 @@ use russh::keys::agent::AgentIdentity;
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{ChannelStream, Disconnect};
 use tokio::net::TcpStream;
+use zeroize::Zeroizing;
 
 use super::agent::{DynAgent, connect_agent};
 use super::known_hosts::{HostKeyVerdict, KnownHosts, preferred_host_key_algorithms};
@@ -233,8 +234,10 @@ async fn credentials(auth: &SshAuthMaterial) -> AppResult<Credentials> {
         SshAuthMaterial::Password(p) if p.is_empty() => Err(auth_err("ssh password required")),
         SshAuthMaterial::Password(p) => Ok(Credentials::Password(p.clone())),
         SshAuthMaterial::Key { path, passphrase } => {
-            let (path, passphrase) = (path.clone(), passphrase.clone());
-            let key = blocking(move || load_key(&path, passphrase.as_deref())).await?;
+            // The passphrase copy moved to the blocking thread is wiped when it ends.
+            let (path, passphrase) = (path.clone(), passphrase.clone().map(Zeroizing::new));
+            let key = blocking(move || load_key(&path, passphrase.as_ref().map(|p| p.as_str())))
+                .await?;
             Ok(Credentials::Key(Box::new(key)))
         }
         SshAuthMaterial::Agent => Ok(Credentials::Agent(connect_agent().await?)),
@@ -1331,6 +1334,21 @@ mod tests {
 
     fn key_error(path: &Path) -> AppError {
         load_key(path, None).expect_err("not a usable key")
+    }
+
+    /// #685: the key file's text is wiped on drop. Type-level: `read_text_file` answers a
+    /// `Zeroizing<String>`, so a plain `String` copy cannot come out of it by accident.
+    #[test]
+    fn key_file_text_is_held_in_a_zeroizing_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("id_text");
+        std::fs::write(&path, "not-a-real-key\n").unwrap();
+        let text: Zeroizing<String> = super::super::read_text_file(&path, KEY_FILE_MAX).unwrap();
+        assert_eq!(text.as_str(), "not-a-real-key\n");
+        // Not UTF-8: the same error as `read_to_string`, nothing returned.
+        std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
+        let e = super::super::read_text_file(&path, KEY_FILE_MAX).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
     }
 
     #[test]
