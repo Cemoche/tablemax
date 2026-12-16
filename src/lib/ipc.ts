@@ -63,13 +63,19 @@ import type { ResizeDirection } from "./types";
 import type { WindowReady } from "./types";
 import type { AlterOp, StructureOutcome, StructurePreview, TableAction } from "./types";
 import type { DocExportRequest, ExplainResult, ExportRequest, TransferEvent, TransferStart } from "./types";
-import type { RepairNotice } from "./types";
+import type { DataFolderNotice, RepairNotice } from "./types";
 import type { UpdateEvent, UpdateInfo, UpdateStatus } from "./types";
 
 export const connectionsList = () => invoke<ConnectionConfig[]>("connections_list");
 
 /** The notice of the start-up repair of saved connections (#483): due once, to the first window that asks. */
 export const connectionsRepairNotice = () => invoke<RepairNotice>("connections_repair_notice");
+
+/**
+ * The notice of a data folder that could not be written at start (#593): the same answer
+ * every time it is asked; `null` when the folder is writable.
+ */
+export const dataFolderNotice = () => invoke<DataFolderNotice | null>("data_folder_notice");
 
 export const connectionSave = (
   config: ConnectionConfig,

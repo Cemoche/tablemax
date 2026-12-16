@@ -84,7 +84,7 @@ import type {
 import type { SessionSecurity, TlsState } from "./types";
 import { RESIZE_DIRECTIONS, type ResizeDirection } from "./types";
 import type { ExportRequest, TransferEvent, TransferStart } from "./types";
-import type { RepairNotice } from "./types";
+import type { DataFolderNotice, RepairNotice } from "./types";
 import type {
   AlterOp,
   ColumnPatch,
@@ -405,6 +405,14 @@ test("RepairNotice: connection names only (store::RepairNotice, #483)", () => {
   const n: RepairNotice = JSON.parse('{"repaired":["Prod"],"check":[],"rebuilt":[{"name":"Prod","host":"db.example.com"}]}');
   expect(Object.keys(n).sort()).toEqual(["check", "rebuilt", "repaired"]);
   expect(Object.keys(n.rebuilt[0]).sort()).toEqual(["host", "name"]);
+});
+
+test("DataFolderNotice: problem and folder (store::DataFolderNotice, #593)", () => {
+  // Literal JSON as store::data_folder serialises it (`notice_serde_shape`).
+  const n: DataFolderNotice = JSON.parse('{"problem":"diskFull","folder":"/home/demo/.local/share/app"}');
+  expect(Object.keys(n).sort()).toEqual(["folder", "problem"]);
+  const problems: DataFolderNotice["problem"][] = ["readOnly", "diskFull", "locked", "unreadable"];
+  expect(problems).toContain(n.problem);
 });
 
 // Literal JSON of ConnectionConfig with SSL and SSH, as store.rs serialises it
