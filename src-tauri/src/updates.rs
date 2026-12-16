@@ -111,7 +111,7 @@ pub fn record_launch(path: &Path) -> UpdateState {
     let mut state = load_state(path);
     state.launches = state.launches.saturating_add(1);
     if let Err(e) = save_state(path, &state) {
-        eprintln!("tablemax: could not record the launch in {STATE_FILE}: {}", e.message);
+        crate::stderr::notice(&format!("tablemax: could not record the launch in {STATE_FILE}: {}", e.message));
     }
     state
 }
@@ -500,7 +500,7 @@ impl UpdateManager {
             })
             .await
         {
-            eprintln!("tablemax: could not record the update check: {}", e.message);
+            crate::stderr::notice(&format!("tablemax: could not record the update check: {}", e.message));
         }
         let found = found.map_err(|e| {
             let message = if e.kind == ErrorKind::Connection {
@@ -550,7 +550,7 @@ impl UpdateManager {
         match self.check(false, now).await {
             Ok(info) => info,
             Err(e) => {
-                eprintln!("tablemax: automatic update check failed: {}", e.message);
+                crate::stderr::notice(&format!("tablemax: automatic update check failed: {}", e.message));
                 None
             }
         }
