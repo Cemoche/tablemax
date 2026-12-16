@@ -21,6 +21,14 @@ tauri-build = { version = "2", features = [] }
 # purpose, in both places, and re-run `window_guard::tests` (they drive Tauri's IPC entry).
 tauri = { version = "=2.12.4", features = [] }
 tauri-plugin-dialog = "2.8"
+# Updates (updates.rs), called from Rust only: no `updater:*` permission for the webview.
+# Default features: rustls with ring (no aws-lc, no OpenSSL; re-check `cargo tree`),
+# system-proxy, and zip (the macOS archive needs it).
+tauri-plugin-updater = "2"
+# The announced version checked before it goes into a URL, and the release date written as
+# RFC 3339 (updates.rs). Both already in the tree through the updater plugin.
+semver = "1"
+time = { version = "0.3", default-features = false, features = ["formatting"] }
 # `rc`: a cached catalog is returned to the frontend as the shared `Arc` it is kept in.
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
@@ -65,6 +73,11 @@ russh = { version = "0.66.1", default-features = false, features = [
     "key-encryption",
     "hash-sha1",
 ] }
+# The PKCS#8 types russh's key errors carry, and the encryption scheme of an encrypted
+# PKCS#8 key read before decryption (ssh/tunnel.rs `load_key`, #583): the version and
+# features russh 0.66 already uses (`key-encryption` turns `encryption` on), nothing new in
+# the tree. No decryption is done with it.
+pkcs8 = { version = "0.11", default-features = false, features = ["std", "encryption"] }
 aes = "0.9.3"
 cbc = { version = "0.2.1", features = ["alloc"] }
 hmac = "0.13.0"
@@ -90,6 +103,8 @@ bytes = "1"
 # Redis (driver/redis/): no TLS feature of redis-rs; the app opens the stream itself (TCP,
 # or an SSH channel) and puts TLS on it with the tokio-rustls above (ring only, like the rest).
 redis = { version = "1.8", default-features = false, features = ["tokio-comp"] }
+# Wipes a private key file's text and a passphrase copy on drop (ssh/mod.rs, ssh/tunnel.rs, #685); already in the tree.
+zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
 # O_NOFOLLOW / O_NONBLOCK for reading settings.json through one handle (#53); already in the tree.
