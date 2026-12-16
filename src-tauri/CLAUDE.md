@@ -15,7 +15,11 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `Session` / `Canceller` traits and one driver per engine: `postgres.rs`
   (tokio-postgres), `mysql.rs` (mysql_async, MySQL + MariaDB; `mysql/structure.rs`: its
   `ddl_context` / `apply_ddl`), `sqlite.rs` (rusqlite),
-  shared SQL helpers `sql.rs`, TLS settings `tls.rs`; `mongo/` (official `mongodb` crate,
+  shared SQL helpers `sql.rs`, TLS settings `tls.rs`, `retry.rs` (`until_through`: a
+  `ROLLBACK` or a settings restore refused as cancelled by a late cancel is sent again for
+  up to `INTERRUPTED_BOUND`, then the caller closes the connection; MySQL / MariaDB grid
+  commits, imports and structure commits also stop their `KILL QUERY`s before it, #815);
+  `mongo/` (official `mongodb` crate,
   read only, in every build: no write API is called, checked by source-scan tests in
   `query.rs`, `info.rs` and `explain.rs`; `options.rs`: client options and SSH refusals; `bson_value.rs`:
   BSON → cells, relaxed / canonical / shell document formats; `input.rs`: query bar input,
