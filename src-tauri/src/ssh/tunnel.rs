@@ -43,7 +43,9 @@ use tokio::net::TcpStream;
 use zeroize::Zeroizing;
 
 use super::agent::{DynAgent, connect_agent};
-use super::known_hosts::{HostKeyVerdict, KnownHosts, preferred_host_key_algorithms};
+use super::known_hosts::{
+    HostKeyCheck, HostKeySettings, HostKeyVerdict, KnownHosts, preferred_host_key_algorithms,
+};
 use super::socks::{SocksHop, SocksServer};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::manager::blocking;
@@ -102,6 +104,8 @@ pub struct SshTarget {
     pub port: u16,
     pub user: String,
     pub auth: SshAuthMaterial,
+    /// What `~/.ssh/config` sets about the host key: known_hosts files, `HostKeyAlias`.
+    pub host_keys: HostKeySettings,
 }
 
 pub struct HostKeyPolicy {
@@ -127,7 +131,7 @@ fn ssh_err(target: &SshTarget, e: impl std::fmt::Display) -> AppError {
 struct TunnelHandler {
     host: String,
     port: u16,
-    known_hosts: KnownHosts,
+    known_hosts: HostKeyCheck,
     accept_fingerprint: Option<String>,
     refusal: Arc<Mutex<Option<AppError>>>,
 }
@@ -149,7 +153,11 @@ impl TunnelHandler {
         let (known_hosts, host, port) = (self.known_hosts.clone(), self.host.clone(), self.port);
         let accept = self.accept_fingerprint.clone();
         blocking(move || {
-            let label = || host_label(&host, port);
+            // With `HostKeyAlias`, the name the key is checked and stored under.
+            let label = || match known_hosts.alias() {
+                Some(alias) => alias.to_string(),
+                None => host_label(&host, port),
+            };
             match known_hosts.verify(&host, port, &key) {
                 HostKeyVerdict::Known => Ok(()),
                 HostKeyVerdict::Unknown { fingerprint }
@@ -160,9 +168,12 @@ impl TunnelHandler {
                 HostKeyVerdict::Unknown { fingerprint } => {
                     Err(AppError::new(ErrorKind::HostKeyUnknown, fingerprint).with_host(label()))
                 }
-                HostKeyVerdict::Changed { fingerprint } => {
-                    Err(AppError::new(ErrorKind::HostKeyChanged, fingerprint).with_host(label()))
-                }
+                HostKeyVerdict::Changed {
+                    fingerprint,
+                    offending,
+                } => Err(AppError::new(ErrorKind::HostKeyChanged, fingerprint)
+                    .with_host(label())
+                    .with_offending(offending)),
                 HostKeyVerdict::Revoked { reason } => Err(AppError::new(
                     ErrorKind::Connection,
                     format!("the SSH host key is revoked: {reason}"),
@@ -956,17 +967,27 @@ async fn establish(
     policy: &HostKeyPolicy,
     deadline: Duration,
 ) -> AppResult<Handle<TunnelHandler>> {
+    // The files and the name the ssh config gives for this host's key; a user file it
+    // names that cannot be expanded fails before anything is sent.
+    let check = policy
+        .known_hosts
+        .for_host(&target.host_keys)
+        .map_err(|reason| {
+            AppError::new(
+                ErrorKind::Connection,
+                format!("cannot verify the SSH host key: {reason}"),
+            )
+        })?;
     // Ask for the key type known_hosts records for this server, as OpenSSH does.
     let recorded = {
-        let (known_hosts, host, port) =
-            (policy.known_hosts.clone(), target.host.clone(), target.port);
-        blocking(move || Ok(known_hosts.host_key_algorithms(&host, port))).await?
+        let (check, host, port) = (check.clone(), target.host.clone(), target.port);
+        blocking(move || Ok(check.host_key_algorithms(&host, port))).await?
     };
     let refusal = Arc::new(Mutex::new(None));
     let handler = TunnelHandler {
         host: target.host.clone(),
         port: target.port,
-        known_hosts: policy.known_hosts.clone(),
+        known_hosts: check,
         accept_fingerprint: policy.accept_fingerprint.clone(),
         refusal: refusal.clone(),
     };
@@ -1082,6 +1103,7 @@ mod tests {
                 port: 22,
                 user: "u".into(),
                 auth: key,
+                host_keys: Default::default(),
             }
         );
         assert!(!target.contains("s3cret-pass"), "{target}");
@@ -2052,6 +2074,7 @@ mod tests {
             port: addr.port(),
             user: "u".into(),
             auth,
+            host_keys: Default::default(),
         }
     }
 

@@ -669,6 +669,7 @@ async fn ssh_child() {
         port,
         user: "tunnel".into(),
         auth: SshAuthMaterial::Password("tunnel-pass".into()),
+        host_keys: Default::default(),
     };
     let policy = |accept| HostKeyPolicy {
         known_hosts: KnownHosts {

@@ -57,8 +57,9 @@ beforeEach(() => {
 
 test("an action whose when() is false is hidden", () => {
   const t = strings.palette.action;
-  // Without a workspace only "New connection", "Show connections" and "Open SQLite file…" remain.
-  expect(titles(ctx(null))).toEqual([t.newConnection, t.showConnections, t.openSqliteFile]);
+  // Without a workspace only "New connection", "Show connections", "Open SQLite file…" and
+  // "Check for Updates…" remain.
+  expect(titles(ctx(null))).toEqual([t.newConnection, t.showConnections, t.openSqliteFile, t.checkForUpdates]);
   // "Change database" is PostgreSQL only.
   expect(titles(ctx(ws()))).toContain(t.changeDatabase);
   expect(titles(ctx(ws({ dialect: "sqlite" })))).not.toContain(t.changeDatabase);
@@ -683,4 +684,19 @@ test("New SQL query on a disconnected workspace opens no tab and offers to conne
   expect(useWorkspaces.getState().workspaces[0].tabs).toHaveLength(off.tabs.length);
   expect(useWorkspaces.getState().queryTabAsk).toEqual({ wsId: "w1", request: {} });
   expect(useWorkspaces.getState().connectRequest).toBeNull();
+});
+
+test("palette_has_check_for_updates: everywhere, no shortcut, a manual check shown in the update dialog", async () => {
+  const ipc = await import("../../lib/ipc");
+  const { __resetUpdatesForTests, useUpdates } = await import("../../stores/updates");
+  __resetUpdatesForTests();
+  vi.mocked(ipc.updateCheck).mockReturnValue(new Promise(() => {}));
+  const t = strings.palette.action;
+  for (const c of [ctx(null), ctx(ws())]) expect(titles(c)).toContain(t.checkForUpdates);
+  const action = ACTIONS.find((a) => a.title === t.checkForUpdates);
+  expect(action?.id).toBe("updates.check");
+  expect(isKeymapActionId("updates.check")).toBe(false);
+  action?.run(ctx(null));
+  expect(ipc.updateCheck).toHaveBeenCalledWith(true);
+  expect(useUpdates.getState().dialog).toEqual({ kind: "checking" });
 });
