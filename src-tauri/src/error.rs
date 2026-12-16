@@ -43,6 +43,12 @@ pub struct AppError {
     /// Serialized only when set, so every other error keeps the `{kind, message}` shape.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// A `HostKeyChanged` error only: the known_hosts entry holding the conflicting key,
+    /// `<file>:<line>` (OpenSSH's "Offending key in …"), so the user knows which file to
+    /// edit. A path of the user's: shown to them, never logged. Serialized only when set.
+    /// A `Box<str>` keeps `AppError` under clippy's `result_large_err` bound.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offending: Option<Box<str>>,
     /// The server's own error number, where a driver keeps it (MySQL / MariaDB: 1142
     /// "command denied"…). For the backend only: the message is in the server's language
     /// (`lc_messages`), the number is not. Never serialized.
@@ -61,6 +67,7 @@ impl AppError {
             message: message.into(),
             widget_id: None,
             host: None,
+            offending: None,
             code: None,
             sqlstate: None,
         }
@@ -79,6 +86,11 @@ impl AppError {
 
     pub fn with_host(mut self, host: impl Into<String>) -> Self {
         self.host = Some(host.into());
+        self
+    }
+
+    pub fn with_offending(mut self, offending: impl Into<String>) -> Self {
+        self.offending = Some(offending.into().into_boxed_str());
         self
     }
 
@@ -195,6 +207,13 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&hk).unwrap(),
             r#"{"kind":"hostKeyUnknown","message":"SHA256:x","host":"db.example:2222"}"#
+        );
+        let changed = AppError::new(ErrorKind::HostKeyChanged, "SHA256:x")
+            .with_host("db.example:22")
+            .with_offending("/home/demo/.ssh/known_hosts:3");
+        assert_eq!(
+            serde_json::to_string(&changed).unwrap(),
+            r#"{"kind":"hostKeyChanged","message":"SHA256:x","host":"db.example:22","offending":"/home/demo/.ssh/known_hosts:3"}"#
         );
     }
 
