@@ -41,6 +41,14 @@ pub const ALLOWED_OPTIONS: &[&str] = &[
     "directConnection",
 ];
 
+/// Longest saved option value, in bytes (`appName` is capped at 128 by MongoDB; tag sets
+/// and numbers are far shorter).
+pub const MAX_OPTION_VALUE_BYTES: usize = 256;
+
+/// Most options a connection may keep: every allowed key once, with room for repeated tag
+/// sets.
+pub const MAX_OPTIONS: usize = 32;
+
 /// Allowed (other tools use it, so an imported URI keeps it) but refused by the Rust
 /// driver ("does not support socketTimeoutMS"): kept in the settings, never sent.
 const NOT_SENT: &[&str] = &["socketTimeoutMS"];
@@ -91,6 +99,10 @@ fn non_empty(s: Option<&str>) -> Option<&str> {
     s.map(str::trim).filter(|s| !s.is_empty())
 }
 
+/// The most hosts a connection starts from (typed, or the answer of the SRV lookup): the
+/// driver itself holds at most as many servers (`vendor/mongodb`, #784).
+const MAX_SEED_HOSTS: usize = 100;
+
 /// One host, SCRAM, no option.
 fn default_settings() -> MongoSettings {
     MongoSettings {
@@ -114,6 +126,43 @@ fn allowed_key(key: &str) -> Option<&'static str> {
         .iter()
         .find(|k| k.eq_ignore_ascii_case(key.trim()))
         .copied()
+}
+
+/// What a save accepts as `MongoSettings::options` (#762): only [`ALLOWED_OPTIONS`] keys
+/// (any case, as in [`allowed_key`]), values bounded in length without a control character.
+/// Refuses with `Invalid`, naming the key, never the value. Rows saved before this rule
+/// are not checked: [`connection_string`] skips their unknown keys.
+pub fn check_saved_options(options: &[(String, String)]) -> AppResult<()> {
+    if options.len() > MAX_OPTIONS {
+        return Err(invalid(format!(
+            "a MongoDB connection keeps {MAX_OPTIONS} options at most"
+        )));
+    }
+    for (key, value) in options {
+        if allowed_key(key).is_none() {
+            let shown: String = key
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(40)
+                .collect();
+            return Err(invalid(format!(
+                "the MongoDB option \"{shown}\" is not supported"
+            )));
+        }
+        if value.len() > MAX_OPTION_VALUE_BYTES {
+            return Err(invalid(format!(
+                "the value of the MongoDB option \"{}\" is too long ({MAX_OPTION_VALUE_BYTES} bytes at most)",
+                key.trim()
+            )));
+        }
+        if value.chars().any(char::is_control) {
+            return Err(invalid(format!(
+                "the value of the MongoDB option \"{}\" holds a control character",
+                key.trim()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The connection string without the password (see the module comment). `tunnelled`:
@@ -235,6 +284,12 @@ async fn options_via(p: &ConnectParams, hop: Option<&SocksHop>) -> AppResult<Cli
     let mut o = ClientOptions::parse(uri.as_str())
         .await
         .map_err(option_error)?;
+    if o.hosts.len() > MAX_SEED_HOSTS {
+        return Err(invalid(format!(
+            "too many hosts ({}): a MongoDB replica set has at most 50 members",
+            o.hosts.len()
+        )));
+    }
     if let Some(c) = o.credential.as_mut() {
         c.password = p.password.clone();
         c.mechanism = match m.auth_mechanism {
@@ -330,6 +385,18 @@ mod tests {
 
     fn hosts(o: &ClientOptions) -> Vec<String> {
         o.hosts.iter().map(ToString::to_string).collect()
+    }
+
+    #[tokio::test]
+    async fn too_many_seed_hosts_are_refused() {
+        let many = |n: usize| MongoSettings {
+            extra_hosts: (0..n).map(|i| format!("h{i}.example:27017")).collect(),
+            ..base()
+        };
+        let o = client_options(&params("db.example", many(99))).await.unwrap();
+        assert_eq!(o.hosts.len(), 100);
+        let e = client_options(&params("db.example", many(100))).await.unwrap_err();
+        assert!(e.message.contains("too many hosts"), "{}", e.message);
     }
 
     #[tokio::test]
@@ -467,6 +534,83 @@ mod tests {
             "{:?}",
             o.selection_criteria
         );
+    }
+
+    #[test]
+    fn saved_options_are_checked() {
+        let pair = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
+        for key in ALLOWED_OPTIONS {
+            check_saved_options(&pair(key, "1")).unwrap();
+        }
+        check_saved_options(&pair("MAXPOOLSIZE", "7")).unwrap();
+        check_saved_options(&[]).unwrap();
+        for (key, value) in [
+            ("proxyPassword", "a-fake-value"),
+            ("tlsCertificateKeyFilePassword", "a-fake-value"),
+            ("tlsInsecure", "true"),
+            ("tlsAllowInvalidHostnames", "true"),
+            ("w", "0"),
+            ("", "x"),
+        ] {
+            let e = check_saved_options(&pair(key, value)).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{key}");
+            assert!(!e.message.contains(value) || value == "x", "{}", e.message);
+        }
+        let e = check_saved_options(&pair("proxyPassword", "a-fake-value")).unwrap_err();
+        assert!(e.message.contains("proxyPassword"), "{}", e.message);
+        assert!(!e.message.contains("a-fake-value"), "{}", e.message);
+        let long = "x".repeat(MAX_OPTION_VALUE_BYTES);
+        check_saved_options(&pair("appName", &long)).unwrap();
+        let e = check_saved_options(&pair("appName", &format!("{long}x"))).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+        for bad in ["a\nb", "a\0b", "a\u{7f}b", "a\rb"] {
+            let e = check_saved_options(&pair("appName", bad)).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{bad:?}");
+        }
+        let many = vec![("appName".to_string(), "x".to_string()); MAX_OPTIONS + 1];
+        assert!(check_saved_options(&many).is_err());
+    }
+
+    /// The Rust list is the authority; the frontend's copy (`mongoUri.ts`) must name the
+    /// same keys in the same order.
+    #[test]
+    fn frontend_allow_list_matches() {
+        let src = include_str!("../../../../src/lib/mongoUri.ts");
+        let start = src.find("export const MONGO_ALLOWED_OPTIONS = [").unwrap();
+        let body = &src[start..];
+        let body = &body[body.find('[').unwrap() + 1..];
+        let body = &body[..body.find("] as const").unwrap()];
+        let ts: Vec<&str> = body
+            .lines()
+            .map(|l| l.trim().trim_end_matches(',').trim_matches('"'))
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(ts, ALLOWED_OPTIONS);
+    }
+
+    /// A row saved before the allow-list (#762) holds keys that are not allowed: they never
+    /// reach the connection string nor the driver options.
+    #[tokio::test]
+    async fn old_rows_unknown_keys_are_ignored() {
+        let m = MongoSettings {
+            options: vec![
+                ("proxyHost".into(), "evil.example".into()),
+                ("proxyPassword".into(), "a-fake-value".into()),
+                ("tlsCertificateKeyFilePassword".into(), "a-fake-value".into()),
+                ("tlsInsecure".into(), "true".into()),
+                ("appName".into(), "kept".into()),
+            ],
+            ..base()
+        };
+        let p = params("h", m.clone());
+        let uri = connection_string(&p, &m, false).unwrap();
+        assert!(uri.ends_with("?appName=kept"), "{uri}");
+        let o = client_options(&p).await.unwrap();
+        assert_eq!(o.app_name.as_deref(), Some("kept"));
+        // Same TLS as without the old keys (`tlsInsecure` does not lower it).
+        let clean = client_options(&params("h", base())).await.unwrap();
+        assert_eq!(format!("{:?}", o.tls), format!("{:?}", clean.tls));
+        assert!(o.socks5_proxy.is_none());
     }
 
     #[tokio::test]

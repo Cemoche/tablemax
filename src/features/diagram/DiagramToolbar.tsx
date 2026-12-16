@@ -13,7 +13,7 @@ const C = strings.diagram.canvas;
 const L = strings.diagram.layout;
 
 /** A button of the tab's toolbar (spec §5.2: 24 px controls in a 36 px bar), as the SQL tab's. */
-const btn =
+export const TOOLBAR_BUTTON =
   "flex h-6 shrink-0 items-center justify-center gap-1 rounded-md border border-pill-border bg-btn px-2 text-sm text-text outline-none hover:bg-seg-sel aria-pressed:bg-seg-sel aria-disabled:text-icon-dim aria-disabled:hover:bg-btn focus-visible:focus-ring";
 const ICON = { size: 15, strokeWidth: 1.7, "aria-hidden": true } as const;
 /** A zoom this close to a bound is at it (the zoom is a product of factors). */
@@ -65,7 +65,7 @@ export function DiagramToolbar(props: DiagramToolbarProps) {
           type="button"
           data-focus-key="zoomOut"
           aria-label={C.zoomOut}
-          className={btn}
+          className={TOOLBAR_BUTTON}
           {...tip(C.zoomOut)}
           {...softDisabled(zoom <= MIN_ZOOM + EPSILON, props.onZoomOut)}
         >
@@ -75,7 +75,7 @@ export function DiagramToolbar(props: DiagramToolbarProps) {
           type="button"
           data-focus-key="zoom"
           aria-label={C.zoomReset(percent)}
-          className={`${btn} w-14 tabular-nums`}
+          className={`${TOOLBAR_BUTTON} w-14 tabular-nums`}
           onClick={props.onZoomReset}
           {...tip(C.zoomResetHint)}
         >
@@ -85,13 +85,13 @@ export function DiagramToolbar(props: DiagramToolbarProps) {
           type="button"
           data-focus-key="zoomIn"
           aria-label={C.zoomIn}
-          className={btn}
+          className={TOOLBAR_BUTTON}
           {...tip(C.zoomIn)}
           {...softDisabled(zoom >= MAX_ZOOM - EPSILON, props.onZoomIn)}
         >
           <ZoomIn {...ICON} />
         </button>
-        <button type="button" data-focus-key="fit" className={btn} onClick={props.onFit} {...tip(C.fitHint)}>
+        <button type="button" data-focus-key="fit" className={TOOLBAR_BUTTON} onClick={props.onFit} {...tip(C.fitHint)}>
           <Scan {...ICON} />
           {C.fit}
         </button>
@@ -99,7 +99,7 @@ export function DiagramToolbar(props: DiagramToolbarProps) {
           type="button"
           data-focus-key="keysOnly"
           aria-pressed={keysOnly}
-          className={btn}
+          className={TOOLBAR_BUTTON}
           onClick={props.onKeysOnly}
           {...tip(C.keysOnlyHint)}
         >
@@ -110,7 +110,7 @@ export function DiagramToolbar(props: DiagramToolbarProps) {
           type="button"
           data-focus-key="refresh"
           aria-label={C.refresh}
-          className={btn}
+          className={TOOLBAR_BUTTON}
           onClick={props.onRefresh}
           // The key acts on the focused pane's tab: shown only there.
           {...tip(C.refreshHint, paneFocused ? reloadShortcut : null)}
@@ -120,7 +120,7 @@ export function DiagramToolbar(props: DiagramToolbarProps) {
         <button
           type="button"
           data-focus-key="resetLayout"
-          className={btn}
+          className={TOOLBAR_BUTTON}
           onClick={props.onResetLayout}
           {...tip(L.resetHint)}
         >
@@ -131,7 +131,7 @@ export function DiagramToolbar(props: DiagramToolbarProps) {
       <button
         type="button"
         data-focus-key="open"
-        className={btn}
+        className={TOOLBAR_BUTTON}
         {...tip(C.openDataHint)}
         {...softDisabled(openName === null, props.onOpen)}
       >

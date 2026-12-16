@@ -606,3 +606,15 @@ test("the window's close question closes an open palette (its backdrop would cov
   await waitFor(() => expect(screen.queryByRole("dialog", { name: strings.palette.label })).toBeNull());
   act(() => useWindowClose.getState().cancel());
 });
+
+test("status_loading_databases_message_is_a_status_region", async () => {
+  vi.mocked(ipc.databasesList).mockReturnValue(new Promise(() => {}));
+  await open(MOD_K);
+  expect(await screen.findByText(strings.palette.loading)).toHaveAttribute("role", "status");
+});
+
+test("status_empty_palette_message_is_a_status_region", async () => {
+  const user = await open(MOD_P);
+  await user.type(await screen.findByRole("combobox"), "zzzzqqqq-nothing");
+  expect(await screen.findByText(strings.palette.empty)).toHaveAttribute("role", "status");
+});

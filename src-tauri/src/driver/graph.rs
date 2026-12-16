@@ -187,6 +187,12 @@ impl GraphRead {
         &self.limits
     }
 
+    /// The read starts over (nothing used, no schema yet), with the same deadline.
+    pub fn restart(&mut self) {
+        self.schema.clear();
+        self.used = [0; 6];
+    }
+
     /// The schema the read resolved (the one its refusals name).
     pub fn set_schema(&mut self, schema: &str) {
         self.schema = schema.to_string();
@@ -921,6 +927,21 @@ mod tests {
             ..GraphLimits::DEFAULT
         });
         let _ = r.check_time();
+    }
+
+    /// A read run again (#686) starts from nothing used, under its first deadline.
+    #[test]
+    fn a_restarted_read_keeps_its_deadline() {
+        let mut r = GraphRead::new(GraphLimits {
+            time: Duration::ZERO,
+            ..GraphLimits::DEFAULT
+        });
+        r.set_schema("s");
+        r.count(GraphCap::Tables, 2).unwrap();
+        r.restart();
+        assert_eq!(r.used(GraphCap::Tables), 0);
+        assert_eq!(r.schema(), "");
+        assert!(r.check_time().is_err());
     }
 
     /// Every copy the builder makes is charged before it is made: what the graph holds

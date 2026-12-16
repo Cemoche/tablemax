@@ -461,7 +461,9 @@ pub trait Session: SessionBase {
     /// No row limit, every value whole (text, JSON and bytes: `CellValue::Bytes.hex_preview`
     /// holds all `len * 2` digits). Returns the number of rows. A cancel through
     /// `canceller()` ends it as `Cancelled`; so does a receiver that goes away (the read
-    /// stops on the server and the session stays usable, no lock or transaction left).
+    /// stops on the server, no lock or transaction left; the session stays usable, except
+    /// on MySQL / MariaDB, whose connection is then closed unread and the session lost:
+    /// the reader is an export, which closes its own connection right after anyway).
     /// Reads only: a statement the safe-mode classifier does not call a plain read
     /// (`safety::classify`), one that returns no columns, or more than one statement is
     /// `Invalid`, refused before anything runs. Nothing else runs on the session meanwhile.
@@ -843,10 +845,8 @@ pub async fn connect_with(
     flags: crate::flags::AppFlags,
 ) -> AppResult<AnySession> {
     let session = match params.kind {
-        DriverKind::MongoDb => {
-            crate::flags::ensure_mongodb_enabled(flags.mongodb)?;
-            return mongo::connect_mongo(params).await;
-        }
+        // In every build since #76: no flag.
+        DriverKind::MongoDb => return mongo::connect_mongo(params).await,
         DriverKind::Redis => {
             crate::flags::ensure_redis_enabled(flags.redis)?;
             return self::redis::connect_redis(params).await;
@@ -969,8 +969,8 @@ mod tests {
         assert_eq!(err.kind, ErrorKind::Invalid);
         assert_eq!(err.message, "the SQL Server driver is not built yet");
         let others = crate::flags::AppFlags {
-            mongodb: true,
             redis: true,
+            clickhouse: true,
             ..off
         };
         let err = connect_with(&params, others)
@@ -1041,7 +1041,6 @@ mod tests {
         let off = crate::flags::AppFlags::default();
         let others = crate::flags::AppFlags {
             sqlserver: true,
-            mongodb: true,
             redis: true,
             ..off
         };

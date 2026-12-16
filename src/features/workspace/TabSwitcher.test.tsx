@@ -1,4 +1,7 @@
 import { act, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { useRef, useState } from "react";
+import { useDismissOnModalOpen } from "../../lib/transientOverlay";
 import { beforeEach, expect, onTestFinished, test } from "vitest";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
@@ -186,5 +189,44 @@ test("a modal opening mid-hold cancels the switch: no tab changes behind it (#41
   expect(e.defaultPrevented).toBe(false);
   expect(screen.queryByRole("listbox")).toBeNull();
   releaseCtrl();
+  expect(active()).toBe("c");
+});
+
+/** A toolbar popover wired to the shared rule, as SafeModeMenu or TabList are. */
+function PopoverHarness() {
+  const [open, setOpen] = useState(false);
+  const button = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  useDismissOnModalOpen(menu, () => setOpen(false), { active: open, returnTo: () => button.current });
+  return (
+    <>
+      <button ref={button} type="button" onClick={() => setOpen(true)}>
+        Open popover
+      </button>
+      {open && (
+        <div ref={menu} role="menu">
+          <button type="button" role="menuitem" ref={(el) => el?.focus()}>
+            Item
+          </button>
+        </div>
+      )}
+    </>
+  );
+}
+
+test("Ctrl+Tab over an open popover closes it; Escape gives the focus back to its trigger, never the body (#802)", async () => {
+  render(
+    <>
+      <PopoverHarness />
+      <TabSwitcher workspace={workspace} />
+    </>,
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Open popover" }));
+  expect(screen.getByRole("menuitem")).toHaveFocus();
+  ctrlTab();
+  expect(screen.queryByRole("menu")).toBeNull();
+  press({ code: "Escape", key: "Escape" });
+  expect(screen.queryByRole("listbox")).toBeNull();
+  expect(screen.getByRole("button", { name: "Open popover" })).toHaveFocus();
   expect(active()).toBe("c");
 });
