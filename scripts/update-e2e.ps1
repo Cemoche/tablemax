@@ -173,7 +173,7 @@ try {
     }
     Start-Sleep -Milliseconds 500
   }
-  Ok "the old version installed $Expected: DisplayVersion $Expected"
+  Ok "the old version installed ${Expected}: DisplayVersion $Expected"
 
   # The new version's own start: relaunched by the installer (/R), with the variable or not.
   $started = "^started $([regex]::Escape($Expected))$"
