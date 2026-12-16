@@ -31,3 +31,25 @@ test("main_boot (#53): the remembered theme shows before the settings load, then
     vi.mocked(ipc.settingsGet).mock.invocationCallOrder[0],
   );
 });
+
+test("main_shows_window (#804): the page sends windowReady once, before React renders, whatever else asks for it", async () => {
+  // The backend builds every window hidden and shows it on this call: it must come from the
+  // page script itself, not from a component that might never mount.
+  vi.resetModules();
+  vi.mocked(ipc.windowReady).mockClear();
+  let sentBeforeRender = -1;
+  vi.doMock("./App", () => ({
+    default: () => {
+      sentBeforeRender = vi.mocked(ipc.windowReady).mock.calls.length;
+      return null;
+    },
+  }));
+  document.body.innerHTML = '<div id="root"></div>';
+  vi.mocked(ipc.settingsGet).mockResolvedValue(DEFAULT_SETTINGS);
+  await import("./main");
+  // A workspace open waits on the same page load: no second call.
+  const { pageReady } = await import("./lib/pageLoad");
+  await pageReady();
+  await vi.waitFor(() => expect(sentBeforeRender).toBe(1));
+  expect(ipc.windowReady).toHaveBeenCalledTimes(1);
+});

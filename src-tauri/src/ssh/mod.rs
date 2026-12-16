@@ -30,13 +30,25 @@ pub(crate) fn read_text_file(path: &Path, max: u64) -> io::Result<String> {
 /// whole. Symbolic links are followed: `~/.ssh` is often a set of links. A missing file is
 /// the open's `NotFound` error, for the caller to read as "nothing recorded" or not.
 pub(crate) fn read_bounded(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    read_bounded_checked(path, max, |_| Ok(()))
+}
+
+/// [`read_bounded`], with `check` run on the metadata of the opened handle (`fstat`: the
+/// file a link points to) before anything is read; its error is returned as is.
+pub(crate) fn read_bounded_checked(
+    path: &Path,
+    max: u64,
+    check: impl FnOnce(&std::fs::Metadata) -> io::Result<()>,
+) -> io::Result<Vec<u8>> {
     let mut file = open_nonblocking(path)?;
-    if !file.metadata()?.is_file() {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "not a regular file",
         ));
     }
+    check(&meta)?;
     let mut bytes = Vec::new();
     (&mut file).take(max + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
