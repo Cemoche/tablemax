@@ -4,7 +4,10 @@
 # as the new version. The app side is the debug-only hook src-tauri/src/updates/e2e.rs
 # (TABLEMAX_UPDATE_E2E=1: `started <version>` and every outcome in
 # <app_data_dir>/update-e2e.log). Test keys are made at run time and never committed; the
-# feed is served on http://127.0.0.1:8765 inside the test container only.
+# feed is served on http://127.0.0.1:8765 by a python3 http.server started on the host (the
+# runner) for the duration of a run-appimage* command, and the test container uses the host
+# network to reach it: the container installs no python3 (a package the Ubuntu mirrors have
+# served inconsistently).
 #
 #   key <dir>
 #       a throwaway key pair without password: <dir>/e2e.key and <dir>/e2e.key.pub
@@ -28,7 +31,7 @@
 #       not packaged for Ubuntu 22.04, where the Linux builds run)
 #   run-appimage <old.AppImage> <feed-dir> <expected-version> <timeout-seconds>
 #       in a clean ubuntu:24.04 container (as release-smoke.sh appimage: Xvfb, empty HOME,
-#       desktop libraries only), serves <feed-dir> on 127.0.0.1:8765, starts the old AppImage
+#       desktop libraries only; the container shares the host network), starts the old AppImage
 #       with TABLEMAX_UPDATE_E2E=1 and waits for `started <expected-version>` in the log, then
 #       for the restarted app's `up to date`; the AppImage file must then be the new one
 #   run-appimage-refused <old.AppImage> <feed-dir> <refused-version> <timeout-seconds>
@@ -61,8 +64,7 @@ VAR=TABLEMAX_UPDATE_E2E
 FEED_URL="http://127.0.0.1:$PORT"
 IMAGE="ubuntu:24.04"
 # What every Linux desktop provides and AppImages leave to the host: the list of
-# release-smoke.sh (DESKTOP_LIBS), plus what this test needs (Xvfb, python3 for the feed,
-# ca-certificates: the updater's HTTP client is not built without system root certificates).
+# release-smoke.sh (DESKTOP_LIBS), plus what this test needs (Xvfb, ca-certificates: the updater's HTTP client is not built without system root certificates).
 DESKTOP_LIBS="libx11-6 libx11-xcb1 libxcb1 libwayland-client0 libfontconfig1 libfreetype6
   libharfbuzz0b libfribidi0 libexpat1 libdrm2 libgbm1 libegl1 libgl1"
 
@@ -174,7 +176,7 @@ cmd_feed() {
 
 # Host side: the container, with the old AppImage, the feed and this script mounted read-only.
 run_container() { # $1 = mode (positive|refused), $2 = old AppImage, $3 = feed dir, $4 = version, $5 = timeout
-  local mode="$1" file="$2" feed="$3" version="$4" seconds="$5" dir name libs
+  local mode="$1" file="$2" feed="$3" version="$4" seconds="$5" dir name libs feed_pid i status
   [[ -f "$file" ]] || die "no such file: $file"
   [[ -f "$feed/latest.json" ]] || die "$feed has no latest.json (run feed first)"
   check_version "$version"
@@ -183,16 +185,33 @@ run_container() { # $1 = mode (positive|refused), $2 = old AppImage, $3 = feed d
   name="$(basename -- "$file")"
   feed="$(cd "$feed" && pwd)"
   libs="${DESKTOP_LIBS//$'\n'/ }"
-  docker run --rm -v "$dir:/pkg:ro" -v "$feed:/feed:ro" -v "$SELF:/e2e.sh:ro" "$IMAGE" bash -euo pipefail -c "
+  # The feed is served from the host, on loopback; the container shares the host network.
+  python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$feed" >/tmp/update-e2e-feed.log 2>&1 &
+  feed_pid=$!
+  trap 'kill "$feed_pid" 2>/dev/null || true' EXIT
+  for i in $(seq 50); do
+    if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then break; fi
+    kill -0 "$feed_pid" 2>/dev/null || { cat /tmp/update-e2e-feed.log >&2; die "the feed server did not start"; }
+    [[ $i -lt 50 ]] || die "the feed server did not start"
+    sleep 0.2
+  done
+  status=0
+  docker run --rm --network host -v "$dir:/pkg:ro" -v "$feed:/feed:ro" -v "$SELF:/e2e.sh:ro" "$IMAGE" bash -euo pipefail -c "
     export DEBIAN_FRONTEND=noninteractive
-    apt-get update -qq
-    apt-get install -y -qq --no-install-recommends xvfb xauth python3 ca-certificates $libs >/dev/null
+    # A mirror can be mid-sync: retry the install up to 3 times.
+    for attempt in 1 2 3; do
+      if apt-get update -qq && apt-get install -y -qq --no-install-recommends xvfb xauth ca-certificates $libs >/dev/null; then break; fi
+      [[ \$attempt -lt 3 ]] || { echo 'apt-get failed 3 times' >&2; exit 1; }
+      sleep 10
+    done
     cp '/pkg/$name' /tmp/app.AppImage
     bash /e2e.sh run-here '$mode' /tmp/app.AppImage /feed '$version' '$seconds'
-  "
+  " || status=$?
+  kill "$feed_pid" 2>/dev/null || true
+  return "$status"
 }
 
-# Inside the container.
+# Inside the container (the feed is served by the host: see run_container).
 cmd_run_here() {
   [[ $# -eq 5 ]] || usage
   local mode="$1" app="$2" feed="$3" version="$4" seconds="$5"
@@ -200,12 +219,6 @@ cmd_run_here() {
   chmod +x "$app"
   before="$(sha256sum "$app" | cut -d' ' -f1)"
   home="$(mktemp -d)"
-  python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$feed" >/tmp/feed.log 2>&1 &
-  for i in $(seq 50); do
-    if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then break; fi
-    [[ $i -lt 50 ]] || die "the feed server did not start"
-    sleep 0.2
-  done
   Xvfb :99 -screen 0 1280x800x24 -nolisten tcp >/tmp/xvfb.log 2>&1 &
   sleep 1
   # Not under xvfb-run: the old app ends when it restarts, and the new one needs the display.
@@ -226,8 +239,6 @@ cmd_run_here() {
     if found_log; then cat "$log"; else echo "(none)"; fi
     echo "--- app output (last 60 lines)"
     tail -60 /tmp/app.log || true
-    echo "--- feed server"
-    tail -20 /tmp/feed.log || true
   }
 
   if [[ "$mode" == positive ]]; then
