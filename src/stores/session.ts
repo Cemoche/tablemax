@@ -772,6 +772,21 @@ let scheduleSave: (() => void) | null = null;
  */
 export const useSessionSkipped = create<{ skipped: boolean }>(() => ({ skipped: false }));
 
+/** Writes the session now (the running autosave's flush); null while none runs. */
+let flushNow: (() => Promise<boolean>) | null = null;
+
+/**
+ * Pushes the pending editor text into the store and writes the session now, waiting for the
+ * write: what a window close does before it confirms, and what the update install does before
+ * the app restarts. False when the write failed (true when there was nothing to write, or in a
+ * window started without the session, which writes none).
+ */
+export async function flushSession(): Promise<boolean> {
+  if (flushNow) return flushNow();
+  flushPending();
+  return true;
+}
+
 /** The user chose to save this window's tabs in place of the skipped session. */
 export function saveThisWindowSession(): void {
   if (!useSessionSkipped.getState().skipped) return;
@@ -924,6 +939,15 @@ export function startSessionAutosave(): () => void {
   };
   scheduleSave = schedule;
 
+  /** `flushSession`: the editor text into the store, then the write, awaited; false if it failed. */
+  const flushAll = async (): Promise<boolean> => {
+    flushPending();
+    await save();
+    if (inflight) await inflight;
+    return !writeFailed;
+  };
+  flushNow = flushAll;
+
   const unsubscribers = [
     useWorkspaces.subscribe((s, prev) => {
       if (!ready) return;
@@ -1025,10 +1049,7 @@ export function startSessionAutosave(): () => void {
     if (decision === "stay") return;
     let failed = false;
     const flush = (async () => {
-      flushPending();
-      await save();
-      if (inflight) await inflight;
-      failed = writeFailed;
+      failed = !(await flushAll());
     })().catch(() => {
       // Closing matters more than the save.
       failed = true;
@@ -1081,6 +1102,7 @@ export function startSessionAutosave(): () => void {
     unlisten?.();
     for (const unsubscribe of unsubscribers) unsubscribe();
     if (scheduleSave === schedule) scheduleSave = null;
+    if (flushNow === flushAll) flushNow = null;
     window.removeEventListener("beforeunload", onUnload);
     // A change planned for the next second is written now, not dropped: the tree may be
     // unmounting because the window crashed (RootErrorBoundary), and nothing else saves it.
