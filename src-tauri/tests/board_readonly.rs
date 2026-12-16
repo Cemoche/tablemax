@@ -8,6 +8,8 @@
 mod common;
 #[path = "common/pg_refuser.rs"]
 mod pg_refuser;
+#[path = "common/stall_relay.rs"]
+mod stall_relay;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,7 +18,8 @@ use common::{mysql_urls, params_from_url, pg_urls};
 use pg_refuser::{Refused, Refuser};
 use tablemax_lib::boards::{MAX_WIDGET_ROWS, NOT_A_READ};
 use tablemax_lib::driver::readonly::{
-    IDLE_LIMIT_FLOOR, NO_EXECUTABLE_COMMENTS, ROLLBACK_BOUND, WIDGET_TIMEOUT, prepare, run,
+    IDLE_LIMIT_FLOOR, NO_EXECUTABLE_COMMENTS, ROLLBACK_BOUND, ROLLBACK_TIMEOUT, WIDGET_TIMEOUT,
+    prepare, run,
 };
 use tablemax_lib::driver::tls::SslConfig;
 use tablemax_lib::driver::{ConnectParams, DriverKind, Session, StatementOutcome};
@@ -830,6 +833,75 @@ async fn cancel_rolls_back_and_session_survives() {
             .run_ok(&format!("SELECT count(*) FROM {}", t.table))
             .await;
         assert_eq!(int(&first(&out)), 3, "{}", t.label);
+    }
+}
+
+/// A `ROLLBACK` that gets no reply (a stalled link: no answer, no error) ends the run
+/// within [`ROLLBACK_TIMEOUT`] and the close's bound: the session is closed and the run
+/// reports `ConnectionLost`, and the server, whose connection closes with it, ends the
+/// transaction (#821).
+#[tokio::test]
+async fn rollback_without_reply_is_bounded() {
+    let mut servers: Vec<(String, ConnectParams)> = pg_urls()
+        .into_iter()
+        .map(|u| (format!("pg {u}"), params_from_url(&u, DriverKind::Postgres)))
+        .collect();
+    for (i, url) in mysql_urls().into_iter().enumerate() {
+        let kind = if i == 0 {
+            DriverKind::MySql
+        } else {
+            DriverKind::MariaDb
+        };
+        servers.push((format!("{kind:?} {url}"), params_from_url(&url, kind)));
+    }
+    for (label, server) in servers {
+        let relay = stall_relay::Staller::start(&server, b"ROLLBACK").await;
+        let board = connect(&relay.params(&server)).await;
+        prepare(board.as_ref(), WIDGET_TIMEOUT)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: prepare: {}", e.message));
+        let pg = server.kind == DriverKind::Postgres;
+        let me = board
+            .execute(if pg {
+                "SELECT pg_backend_pid()"
+            } else {
+                "SELECT CONNECTION_ID()"
+            })
+            .await
+            .unwrap();
+        let me = int(&first(&me));
+        relay.arm();
+        let started = Instant::now();
+        let res = tokio::time::timeout(
+            4 * ROLLBACK_TIMEOUT,
+            run(board.as_ref(), "SELECT 1", WIDGET_TIMEOUT),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{label}: the run never ended"));
+        let took = started.elapsed();
+        let e = res.expect_err(&label);
+        assert_eq!(e.kind, ErrorKind::ConnectionLost, "{label}: {}", e.message);
+        assert!(took >= ROLLBACK_TIMEOUT, "{label}: {took:?}");
+        assert!(took < 3 * ROLLBACK_TIMEOUT, "{label}: {took:?}");
+        assert!(board.is_lost(), "{label}");
+        assert_eq!(relay.stalled(), 1, "{label}");
+        // The server's side of the connection goes away with its transaction.
+        let plain = connect(&server).await;
+        let gone = if pg {
+            format!("SELECT count(*) FROM pg_stat_activity WHERE pid = {me}")
+        } else {
+            format!("SELECT count(*) FROM information_schema.processlist WHERE id = {me}")
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = int(&first(&plain.execute(&gone).await.unwrap()));
+            if left == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{label}: server session {me} still there");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _ = plain.close().await;
     }
 }
 
