@@ -145,9 +145,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a statement that returned while a `KILL QUERY` was in flight waits for it
 /// (see [`MyCanceller::delivered`]).
 const KILL_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
-/// A grid commit's `COMMIT`: a plain one follows the session's `completion_type`, which can
+/// A grid commit's (and a bulk import's) `COMMIT`: a plain one follows the session's `completion_type`, which can
 /// open a new transaction at once (`CHAIN`) or close the session (`RELEASE`) (#820).
-const COMMIT_NO_CHAIN: &str = "COMMIT AND NO CHAIN NO RELEASE";
+pub(super) const COMMIT_NO_CHAIN: &str = "COMMIT AND NO CHAIN NO RELEASE";
 const BINARY_CHARSET: u16 = 63;
 const HIDDEN_SCHEMAS: [&str; 4] = ["mysql", "information_schema", "performance_schema", "sys"];
 /// Session variable holding the SQL of a parameterized statement, and the statement name.

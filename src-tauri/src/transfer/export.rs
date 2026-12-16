@@ -48,6 +48,7 @@ use super::jobs::{Job, JobGuard, JobKind, TOO_MANY_JOBS, Throttle};
 use super::{EventSink, MAX_JOBS_PER_WORKSPACE, TransferEvent, TransferStart};
 use crate::driver::dml::RowKey;
 use crate::driver::meta::TableInfo;
+use crate::driver::readonly::MYSQL_ROLLBACK;
 use crate::driver::sql::{qualified, quote_ident};
 use crate::driver::query::{self, Filter, FilterCombine, Statement};
 use crate::driver::{
@@ -901,7 +902,12 @@ async fn end_read(job: &Job, session: Arc<dyn Session>) {
     // From here a cancel only raises the flag: a re-sent driver cancel must not interrupt
     // the ROLLBACK.
     job.set_canceller(Arc::new(Idle));
-    let _ = tokio::time::timeout(CLOSE_TIMEOUT, session.execute("ROLLBACK")).await;
+    let end = match session.dialect() {
+        // A plain ROLLBACK follows the session's `completion_type` (#826).
+        Dialect::MySql => MYSQL_ROLLBACK,
+        _ => "ROLLBACK",
+    };
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, session.execute(end)).await;
     // Past the bound the close goes on in the background; the connection is not used any
     // more, and closing it ends the transaction on the server in any case.
     let close = tokio::spawn(async move { session.close().await });
@@ -1917,7 +1923,9 @@ mod tests {
         };
         assert_eq!(&log[..begin.len()], begin.as_slice(), "{log:?}");
         assert!(log[begin.len()].starts_with("stream SELECT "), "{log:?}");
-        assert_eq!(&log[log.len() - 2..], ["ROLLBACK", "close"], "{log:?}");
+        // MySQL / MariaDB end it whatever the session's `completion_type` (#826).
+        let end = if d == Dialect::MySql { MYSQL_ROLLBACK } else { "ROLLBACK" };
+        assert_eq!(&log[log.len() - 2..], [end, "close"], "{log:?}");
     }
 
     /// An event as JSON, to compare (the wire shape).
@@ -2163,13 +2171,13 @@ mod tests {
                 Dialect::MySql,
                 MY_TIMEOUT,
                 csv(),
-                vec![MY_TIMEOUT, "ROLLBACK", "close"],
+                vec![MY_TIMEOUT, MYSQL_ROLLBACK, "close"],
             ),
             (
                 Dialect::MySql,
                 MY_SNAPSHOT,
                 csv(),
-                vec![MY_TIMEOUT, MY_ISOLATION, MY_SNAPSHOT, "ROLLBACK", "close"],
+                vec![MY_TIMEOUT, MY_ISOLATION, MY_SNAPSHOT, MYSQL_ROLLBACK, "close"],
             ),
             (
                 Dialect::Sqlite,
