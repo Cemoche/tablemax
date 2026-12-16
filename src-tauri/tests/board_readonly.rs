@@ -6,14 +6,17 @@
 //! Requires the test databases: `eval "$(bash scripts/test-dbs.sh env)"`.
 
 mod common;
+#[path = "common/pg_refuser.rs"]
+mod pg_refuser;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{mysql_urls, params_from_url, pg_urls};
+use pg_refuser::{Refused, Refuser};
 use tablemax_lib::boards::{MAX_WIDGET_ROWS, NOT_A_READ};
 use tablemax_lib::driver::readonly::{
-    IDLE_LIMIT_FLOOR, NO_EXECUTABLE_COMMENTS, WIDGET_TIMEOUT, prepare, run,
+    IDLE_LIMIT_FLOOR, NO_EXECUTABLE_COMMENTS, ROLLBACK_BOUND, WIDGET_TIMEOUT, prepare, run,
 };
 use tablemax_lib::driver::tls::SslConfig;
 use tablemax_lib::driver::{ConnectParams, DriverKind, Session, StatementOutcome};
@@ -827,6 +830,58 @@ async fn cancel_rolls_back_and_session_survives() {
             .run_ok(&format!("SELECT count(*) FROM {}", t.table))
             .await;
         assert_eq!(int(&first(&out)), 3, "{}", t.label);
+    }
+}
+
+/// One value read on `s` outside `readonly` (`execute`), as text.
+async fn scalar(s: &Arc<dyn Session>, sql: &str) -> String {
+    text(&first(&s.execute(sql).await.unwrap()))
+}
+
+/// Late cancels can refuse several `ROLLBACK`s of a widget in a row (#688). PostgreSQL
+/// (a relay has the server refuse the `ROLLBACK`s with 57014, the transaction still
+/// open): the `ROLLBACK` is sent again and the session kept, same backend, out of the
+/// read-only transaction; refused for longer than `ROLLBACK_BOUND`, the session is closed
+/// and its backend leaves the server, so no transaction outlives the widget.
+#[tokio::test]
+async fn refused_rollbacks_never_leave_the_transaction_open() {
+    for url in pg_urls() {
+        let params = params_from_url(&url, DriverKind::Postgres);
+        let relay = Refuser::start(&params, Refused::RollbackByServer).await;
+        let board = connect(&relay.params(&params)).await;
+        let watch = connect(&params).await;
+        let pid = scalar(&board, "SELECT pg_backend_pid()::text").await;
+        for refused in [3, 5] {
+            relay.refuse(refused);
+            let out = run(board.as_ref(), "SELECT 1", WIDGET_TIMEOUT).await;
+            assert_eq!(int(&first(&out.unwrap())), 1, "{refused} refused");
+            assert_eq!(relay.left(), 0, "{refused} refused");
+            assert!(!board.is_lost(), "{refused} refused");
+            assert_eq!(scalar(&board, "SELECT pg_backend_pid()::text").await, pid);
+            // Outside the read-only transaction: the session's default again.
+            assert_eq!(scalar(&board, "SHOW transaction_read_only").await, "off");
+        }
+
+        relay.refuse(usize::MAX);
+        let started = Instant::now();
+        let e = run(board.as_ref(), "SELECT 1", WIDGET_TIMEOUT).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ConnectionLost, "{}", e.message);
+        assert!(started.elapsed() >= ROLLBACK_BOUND, "{:?}", started.elapsed());
+        assert_eq!(
+            board.execute("SELECT 1").await.unwrap_err().kind,
+            ErrorKind::ConnectionLost
+        );
+        let mut gone = false;
+        for _ in 0..100 {
+            let sql = format!("SELECT count(*)::text FROM pg_stat_activity WHERE pid = {pid}");
+            if scalar(&watch, &sql).await == "0" {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(gone, "backend {pid} still in pg_stat_activity after 5 s");
+        let _ = watch.close().await;
     }
 }
 

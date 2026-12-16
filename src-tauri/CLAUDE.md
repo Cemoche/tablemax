@@ -67,12 +67,18 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   keywords per engine; MySQL executable comments, hints and `INTO OUTFILE` refused), sends
   its settings around it (PostgreSQL: limits local to a `READ ONLY` transaction, nothing at
   session level; MySQL / MariaDB: session limit and read-only default, then a `READ ONLY`
-  transaction; SQLite: `query_only`), always ends with `ROLLBACK` (a failed one closes the
-  session as lost) and caps rows at `boards::MAX_WIDGET_ROWS`; `prepare` checks the
+  transaction; SQLite: `query_only`), always ends with `ROLLBACK` (one refused as cancelled
+  is sent again for up to `ROLLBACK_BOUND`; still failing, the session is closed as lost;
+  `run_marked` clears the caller's in-statement flag before it, so the manager's cancel
+  stops there, #688) and caps rows at `boards::MAX_WIDGET_ROWS`; `prepare` checks the
   settings once. The manager classifies the SQL first (`safety::classify`).
   `Session::stream_rows` (file exports): every row of one statement, values whole (bytes
-  too), sent in `RowBatch`es of `STREAM_BATCH_ROWS` through a bounded channel; reads only,
-  cancellable, and a reader that goes away stops the read on the server.
+  too), sent in `RowBatch`es of at most `STREAM_BATCH_ROWS` rows or `STREAM_BATCH_BYTES`
+  (plus one row) through a `RowSender`: a channel bounded in batches and, for an export, in
+  bytes (`stream_budget::ByteBudget`, `STREAM_IN_FLIGHT_BYTES`, taken by the driver and given
+  back by the file's writer thread once the batch's text is written; a row larger than the
+  budget goes alone); reads only, cancellable, and a reader that goes away (channel or
+  budget closed) stops the read on the server.
   `bulk.rs` + `Session::insert_batches` (file imports; no command reaches it yet): rows from
   a bounded channel written by multi-row `INSERT`s in one transaction, all or nothing.
   Values are always bound parameters, names quoted (`sql.rs`), a NUL byte in a name

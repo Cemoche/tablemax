@@ -207,7 +207,7 @@ async fn read_and_write(
         let mut throttle = Throttle::new();
         while let Some(chunk) = rx.recv().await {
             bytes += chunk.len() as u64;
-            write_unless_cancelled(job, file, chunk).await?;
+            write_unless_cancelled(job, file, chunk, None).await?;
             if throttle.due() {
                 sink(TransferEvent::Progress {
                     rows: rows.load(SeqCst),
