@@ -1060,6 +1060,11 @@ pub async fn window_ready(
     // First: the window was built hidden and shows now that its page runs (#804), not after
     // the closes below.
     crate::window_show::page_ready(&window);
+    // From now on a close of this window waits for its page or its user, never closed unasked
+    // by the short fallback (#795).
+    if let Some(gate) = window.try_state::<crate::close_gate::CloseGate>() {
+        gate.page_script_started(window.label());
+    }
     // Every close is attempted and bounded; a failed one has nobody left to be shown to,
     // and its workspace is out of the manager either way.
     let _ = state.close_owned_by(window.label()).await;
