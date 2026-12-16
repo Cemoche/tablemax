@@ -1,0 +1,94 @@
+name: Update e2e
+
+# End-to-end update test (scripts/update-e2e.sh): a debug build of TableMax 0.0.1 finds 0.0.2
+# in a local signed feed, downloads it, checks its signature, installs it and restarts as
+# 0.0.2; a feed signed by another key is refused. The app side is the debug-only hook
+# src-tauri/src/updates/e2e.rs (TABLEMAX_UPDATE_E2E=1), absent from release builds (the
+# Release workflow checks it).
+# No secret and no environment: the keys are made in the job and thrown away with it, the
+# feed is served on http://127.0.0.1:8765 inside the test container only, and the endpoint
+# and public key reach the builds through a --config overlay in $RUNNER_TEMP (never
+# committed; the committed configuration stays https-only, updates::tests).
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - src-tauri/src/updates.rs
+      - src-tauri/src/updates/**
+      - src-tauri/Cargo.toml
+      - src-tauri/tauri*.conf.json
+      - scripts/release-updater.sh
+      - scripts/update-e2e*
+      - .github/workflows/update-e2e.yml
+  workflow_dispatch:
+
+concurrency:
+  group: update-e2e-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: linux
+    # Built where the release is built (scripts/release-tools.sh, glibc 2.35), run in a clean
+    # ubuntu:24.04 container as the release smoke test does.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: System packages (Tauri, minisign)
+        timeout-minutes: 12
+        run: |
+          bash scripts/ci-apt-install.sh \
+            libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
+            libayatana-appindicator3-dev librsvg2-dev libfuse2 jq minisign
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          check-latest: true
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0 (branch)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+          key: update-e2e
+      - run: pnpm install --frozen-lockfile
+      - name: AppImage tools pinned by version and SHA-256
+        run: |
+          bash scripts/release-tools.sh cli
+          bash scripts/release-tools.sh install
+      - name: Test key pairs (made here, thrown away with the job)
+        run: |
+          bash scripts/update-e2e.sh key "$RUNNER_TEMP/keys"
+          bash scripts/update-e2e.sh key "$RUNNER_TEMP/other-keys"
+      - name: Debug builds 0.0.1 and 0.0.2 (AppImage)
+        run: |
+          pinned="$(bash scripts/release-tools.sh env)"
+          eval "$pinned"
+          bash scripts/update-e2e.sh build 0.0.1 appimage "$RUNNER_TEMP/old" "$RUNNER_TEMP/keys/e2e.key.pub"
+          bash scripts/update-e2e.sh build 0.0.2 appimage "$RUNNER_TEMP/feed" "$RUNNER_TEMP/keys/e2e.key.pub"
+          # The control of the Release workflow's check: the debug binary has the hook.
+          grep -a -q TABLEMAX_UPDATE_E2E src-tauri/target/debug/tablemax
+          echo "ok   the debug binary holds the hook's variable name"
+      - name: Feeds of 0.0.2, signed by the app's test key and by another key
+        run: |
+          mkdir -p "$RUNNER_TEMP/foreign-feed"
+          cp "$RUNNER_TEMP/feed/TableMax_0.0.2_amd64.AppImage" "$RUNNER_TEMP/foreign-feed/"
+          bash scripts/update-e2e.sh feed 0.0.2 "$RUNNER_TEMP/feed" "$RUNNER_TEMP/keys/e2e.key"
+          bash scripts/update-e2e.sh feed 0.0.2 "$RUNNER_TEMP/foreign-feed" "$RUNNER_TEMP/other-keys/e2e.key"
+          rm -f "$RUNNER_TEMP/keys/e2e.key" "$RUNNER_TEMP/other-keys/e2e.key"
+      - name: 0.0.1 updates itself to 0.0.2 (within 180 s)
+        run: |
+          bash scripts/update-e2e.sh run-appimage \
+            "$RUNNER_TEMP/old/TableMax_0.0.1_amd64.AppImage" "$RUNNER_TEMP/feed" 0.0.2 180
+      - name: 0.0.1 refuses a 0.0.2 signed by another key
+        run: |
+          bash scripts/update-e2e.sh run-appimage-refused \
+            "$RUNNER_TEMP/old/TableMax_0.0.1_amd64.AppImage" "$RUNNER_TEMP/foreign-feed" 0.0.2 120
