@@ -100,7 +100,9 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `ALL_SQL`, tested to be a read that never names a password or hash column nor reads
   `*`: `accounts::secrets_in`, `safety::star_outside_count`).
 - `ssh/` — tunnels with russh (`tunnel.rs`), `~/.ssh/config` aliases (`config.rs`),
-  host key checks (`known_hosts.rs`), MongoDB's loopback end of a tunnel (`socks.rs`).
+  host key checks (`known_hosts.rs`: OpenSSH's user and global files as the config sets
+  them, `HostKeyAlias`, the app file the only one written; a changed key names its
+  `<file>:<line>`, shown to the user, never logged), MongoDB's loopback end of a tunnel (`socks.rs`).
   `acl.rs`: on Windows the config and every `Include`d file must pass OpenSSH for Windows'
   owner / ACL rule (owner the user, Administrators or SYSTEM; no write for any other
   trustee), read through the opened handle with `windows-sys`; the decision is plain data,
@@ -249,6 +251,12 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   not wait for must report its own failure (transfers: `FinalEvent`); `plugin:*` commands do
   not go through it (#723). It relies on `ipc::Invoke` / `webview::InvokeRequest`, which
   Tauri does not promise to keep: re-check it with any tauri upgrade.
+  `navigation.rs` — where a window's page may navigate (#748): only within the app's own
+  origin (`tauri://localhost`, or `http(s)://tauri.localhost` on Windows) and the `devUrl` in
+  a dev build; everything else refused, outside links included (no opener in the app), and
+  every new-window request refused. Every window is built by `commands::build_window`, which
+  installs it (`navigation::tests::every_window_is_built_guarded`); the real-runtime proof is
+  `tests/navigation_real_runtime.rs`.
 
 A new command = function in `commands.rs` + entry in `tauri::generate_handler!` in
 `lib.rs` + wrapper in `src/lib/ipc.ts` + types in `src/lib/types.ts` (and
