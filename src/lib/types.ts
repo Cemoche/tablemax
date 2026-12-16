@@ -1017,7 +1017,53 @@ export interface Settings {
   dataFontSize: number;
   /** Native window decorations instead of the frameless window (applied at startup). */
   useSystemTitleBar: boolean;
+  /** When to look for updates (updates.rs); a file without it reads "ask". */
+  updateCheck: UpdateCheck;
 }
+
+// ---- Updates (updates.rs) ----
+
+/**
+ * settings.rs UpdateCheck. "ask" (default): no automatic check until the user answers the
+ * question of the second launch; "auto": at most once a day; "off": never automatically.
+ * A manual check works under every value.
+ */
+export type UpdateCheck = "ask" | "auto" | "off";
+
+/** `updateStatus`: no request is made. `lastCheck`: ms since the Unix epoch. */
+export interface UpdateStatus {
+  policy: UpdateCheck;
+  lastCheck: number | null;
+  /** Ask "Check for updates automatically?" now (policy "ask", second launch or later). */
+  askNow: boolean;
+  currentVersion: string;
+}
+
+/**
+ * What this install can do with an update: replace itself (`inPlace`), send the user to the
+ * release page (`downloadPage`, a `.deb`), or nothing (`unsupported`, with the reason).
+ */
+export type InstallMode =
+  | { kind: "inPlace" }
+  | { kind: "downloadPage"; url: string }
+  | { kind: "unsupported"; reason: string };
+
+/** An update found by a check (`updateCheck`, event `update-available`). Notes: plain text. */
+export interface UpdateInfo {
+  version: string;
+  currentVersion: string;
+  /** RFC 3339, when the manifest gives one. */
+  date: string | null;
+  notes: string;
+  install: InstallMode;
+}
+
+/** A download's events: `progress`, then exactly one of `ready`, `failed`, `cancelled`. */
+export type UpdateEvent =
+  | { event: "progress"; data: { downloaded: number; total: number | null } }
+  | { event: "ready" }
+  | { event: "failed"; data: { error: AppError } }
+  | { event: "cancelled" };
 
 // ---- Query history and saved queries (history.rs / saved_queries.rs) ----
 

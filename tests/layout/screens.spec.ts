@@ -219,6 +219,54 @@ const SCREENS: Screen[] = [
     }),
   ),
   {
+    name: "update question of the second launch",
+    scenario: { updates: { askNow: true } },
+    open: async (page) => {
+      await expect(page.getByRole("dialog", { name: "Check for updates automatically?" })).toBeVisible();
+    },
+  },
+  {
+    name: "update dialog: a new version with long release notes, from Settings' Check Now",
+    scenario: {
+      updates: {
+        available: {
+          version: "10.20.30-beta.4",
+          currentVersion: "0.0.0-layout",
+          date: null,
+          notes: Array.from(
+            { length: 60 },
+            (_, i) => `- Change ${i + 1}: <b>${LONG_NAME}</b> **not markdown** [link](https://example.test)`,
+          ).join("\n"),
+          install: { kind: "inPlace" },
+        },
+      },
+    },
+    open: async (page) => {
+      await page.getByRole("button", { name: "Settings" }).click();
+      await page.getByRole("button", { name: "Check Now" }).click();
+      await expect(page.getByRole("dialog", { name: "A new version of TableMax is available" })).toBeVisible();
+    },
+  },
+  {
+    name: "update dialog: a package install offers its download page",
+    scenario: {
+      updates: {
+        available: {
+          version: "10.20.30",
+          currentVersion: "0.0.0-layout",
+          date: null,
+          notes: "Fixes.",
+          install: { kind: "downloadPage", url: "https://github.com/Cemoche/tablemax/releases/tag/v10.20.30" },
+        },
+      },
+    },
+    open: async (page) => {
+      await page.getByRole("button", { name: "Settings" }).click();
+      await page.getByRole("button", { name: "Check Now" }).click();
+      await expect(page.getByRole("button", { name: "Copy Download Link" })).toBeVisible();
+    },
+  },
+  {
     name: "secret prompt",
     scenario: { connections: THREE, openErrors: { "c-long": { kind: "auth", message: "password required" } } },
     open: async (page) => {

@@ -389,7 +389,7 @@ mod tests {
     #[test]
     fn windows_are_built_hidden_and_shown_on_ready() {
         let commands = include_str!("commands.rs");
-        let build = &commands[commands.find("pub fn build_window").unwrap()..];
+        let build = &commands[commands.find("pub fn build_window_watched").unwrap()..];
         let build = &build[..build.find("\n}\n").unwrap()];
         for needle in [
             "config.visible = false;",
