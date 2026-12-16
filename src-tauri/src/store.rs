@@ -288,14 +288,7 @@ pub(crate) fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
 pub(crate) fn make_file_private(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path)?.permissions().mode() & 0o7777;
-        if mode != mode & 0o600 {
-            tolerate_no_chmod(std::fs::set_permissions(
-                path,
-                std::fs::Permissions::from_mode(mode & 0o600),
-            ))?;
-        }
+        tolerate_no_chmod(crate::private_fs::restrict_mode(path, 0o600))?;
     }
     #[cfg(not(unix))]
     let _ = path;

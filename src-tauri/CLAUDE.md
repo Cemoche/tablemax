@@ -196,7 +196,9 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   oversized file aside as `settings.json.invalid` and never replaces a file it cannot read).
 - `private_fs.rs` — owner-only files (0600) and folders (0700) of the data directory on
   Unix, mode given at creation (`O_EXCL`), never written or chmodded through a symlink;
-  `secure_data_dir` tightens the data directory and `PRIVATE_FILES` at startup. No-ops
+  `secure_data_dir` tightens the data directory and `PRIVATE_FILES` at startup. Every
+  mode change goes through `restrict_mode` (open `O_NOFOLLOW`, then `fchmod`; a link is
+  refused); no path-based `set_permissions` in app code (a source-scan test). No-ops
   for modes elsewhere (Windows ACLs).
 - `secrets.rs` — `SecretStore` trait, `KeyringSecretStore` (OS keyring),
   `MemorySecretStore` (tests).
