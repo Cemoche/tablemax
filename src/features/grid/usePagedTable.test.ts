@@ -593,3 +593,39 @@ test("a structure draft leaves the page size and the past-the-end check free (sp
   await waitFor(() => expect(ipc.tablePage).toHaveBeenLastCalledWith("w1", expect.objectContaining({ limit: 50, offset: 0 })));
   expect(usePendingChanges.getState().count("t1")).toBe(1);
 });
+
+test("count_cancel: a Stop the server refused is shown while the count runs; its result still arrives (#733)", async () => {
+  vi.mocked(ipc.tablePage).mockResolvedValue(rs(300));
+  let resolve!: (c: { t: "exact"; v: number }) => void;
+  vi.mocked(ipc.tableCount).mockImplementation(() => new Promise((r) => (resolve = r)));
+  vi.mocked(ipc.tableCountCancel).mockRejectedValue({ kind: "connection", message: "server refused the cancel" });
+  useGridViews.getState().setView("t1", { filters: idPositive });
+  const { result } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
+  await waitFor(() => expect(result.current.countState).toBe("slow"), { timeout: COUNT_STOP_DELAY_MS + 1000 });
+  expect(result.current.countStopError).toBeNull();
+  act(() => result.current.cancelCount());
+  await waitFor(() => expect(result.current.countStopError?.message).toBe("server refused the cancel"));
+  // Still running, not stopped.
+  expect(result.current.countState).toBe("slow");
+  // The count's own result, arriving after the failed cancel, is shown and the error goes.
+  await act(async () => resolve({ t: "exact", v: 777 }));
+  await waitFor(() => expect(result.current.countState).toBe("done"));
+  expect(result.current.rowCount).toEqual({ t: "exact", v: 777 });
+  expect(result.current.countStopError).toBeNull();
+});
+
+test("count_cancel: a failed Stop answering after the user moved on is dropped (#733)", async () => {
+  vi.mocked(ipc.tablePage).mockResolvedValue(rs(300));
+  vi.mocked(ipc.tableCount).mockImplementation(() => new Promise(() => {}));
+  let refuse!: (e: unknown) => void;
+  vi.mocked(ipc.tableCountCancel).mockImplementation(() => new Promise((_, r) => (refuse = r)));
+  useGridViews.getState().setView("t1", { filters: idPositive });
+  const { result } = renderHook(() => usePagedTable("w1", obj, "t1", 300));
+  await waitFor(() => expect(result.current.countState).toBe("slow"), { timeout: COUNT_STOP_DELAY_MS + 1000 });
+  act(() => result.current.cancelCount());
+  act(() => {
+    result.current.setFilters([{ column: "id", op: "eq", values: ["1"] }]);
+  });
+  await act(async () => refuse({ kind: "connection", message: "late refusal" }));
+  expect(result.current.countStopError).toBeNull();
+});
