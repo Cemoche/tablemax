@@ -43,7 +43,8 @@ PORT=8765
 FEED_URL="http://127.0.0.1:$PORT"
 IMAGE="ubuntu:24.04"
 # What every Linux desktop provides and AppImages leave to the host: the list of
-# release-smoke.sh (DESKTOP_LIBS), plus what this test needs (Xvfb, python3 for the feed).
+# release-smoke.sh (DESKTOP_LIBS), plus what this test needs (Xvfb, python3 for the feed,
+# ca-certificates: the updater's HTTP client is not built without system root certificates).
 DESKTOP_LIBS="libx11-6 libx11-xcb1 libxcb1 libwayland-client0 libfontconfig1 libfreetype6
   libharfbuzz0b libfribidi0 libexpat1 libdrm2 libgbm1 libegl1 libgl1"
 
@@ -151,7 +152,7 @@ run_container() { # $1 = mode (positive|refused), $2 = old AppImage, $3 = feed d
   docker run --rm -v "$dir:/pkg:ro" -v "$feed:/feed:ro" -v "$SELF:/e2e.sh:ro" "$IMAGE" bash -euo pipefail -c "
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
-    apt-get install -y -qq --no-install-recommends xvfb xauth python3 $libs >/dev/null
+    apt-get install -y -qq --no-install-recommends xvfb xauth python3 ca-certificates $libs >/dev/null
     cp '/pkg/$name' /tmp/app.AppImage
     bash /e2e.sh run-here '$mode' /tmp/app.AppImage /feed '$version' '$seconds'
   "
