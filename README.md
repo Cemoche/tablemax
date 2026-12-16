@@ -194,9 +194,10 @@ the version from the commits since the last tag, and asks before pushing the tag
    not the PR's: `gh run list --commit <sha> --workflow ci.yml` (and `--workflow
    portability.yml`, `--workflow frontend-windows.yml`) must show a `success`. Cancelled or missing: re-run it on that commit (`gh run rerun <run id>`) and
    wait for green.
-4. Before the tag, list what it will publish: the four files (`.deb`, AppImage, the
+4. Before the tag, list what it will publish: the five packages (`.deb`, AppImage, the
    **unsigned** Windows installer, the macOS DMG: **macOS experimental, unsigned**, i.e. signed
-   ad hoc and not notarised) and `SHA256SUMS`. Then
+   ad hoc and not notarised, and the macOS update archive `TableMax_<version>_universal.app.tar.gz`),
+   the update manifest `latest.json` and `SHA256SUMS`. Then
    `git tag -a v<version> <sha> -m "TableMax <version>" && git push origin v<version>`
    (`v<version>-beta.1` and the like make a prerelease).
 5. The Release workflow checks, in its first minute, that the tag matches the four version
@@ -205,17 +206,48 @@ the version from the commits since the last tag, and asks before pushing the tag
    smoke-tests the packages (Ubuntu 24.04; the installer on Windows Server 2022 and 2025:
    install, start, close, uninstall; the DMG on an Apple Silicon and an Intel macOS runner:
    mount, signature and architectures checked, start, quit) and, when every smoke test
-   passed, publishes the GitHub Release with the `.deb`, the AppImage, the Windows installer,
-   the DMG, `SHA256SUMS` (the four of them) and, as its text, the install and checksum notes
-   followed by `docs/release-notes/<version>.md` (no generated list of PR titles). It takes
-   about 35 minutes (the macOS build is the longest). A failed run publishes nothing: fix,
-   delete the tag, tag again. Then check the published files: `gh release download
-   v<version>` and `sha256sum -c SHA256SUMS` (four `OK` lines, the DMG included).
+   passed, signs the update files (below), checks the signatures against the public key of
+   `src-tauri/tauri.conf.json`, writes `latest.json` and publishes the GitHub Release with the
+   `.deb`, the AppImage, the Windows installer, the DMG, the update archive, `latest.json`,
+   `SHA256SUMS` (the six of them) and, as its text, the install and checksum notes followed
+   by `docs/release-notes/<version>.md` (no generated list of PR titles). The release is
+   created as a draft and made public once every file is uploaded. It takes about
+   35 minutes (the macOS build is the longest). A failed run publishes nothing (at most a
+   draft: delete it): fix, delete the tag, tag again. Then check the published files:
+   `gh release download v<version>` and `sha256sum -c SHA256SUMS` (six `OK` lines), and for a
+   stable release `curl -sL https://github.com/Cemoche/tablemax/releases/latest/download/latest.json | jq -r .version`
+   (its version; a pre-release is never GitHub's "latest", so that address keeps giving the
+   last stable one).
+
+**The update feed.** `latest.json` is what installed apps will read (tauri-plugin-updater,
+endpoint `https://github.com/Cemoche/tablemax/releases/latest/download/latest.json` in
+`src-tauri/tauri.conf.json`; the app does not check for updates yet). For each platform it
+gives the URL of the release's file and its signature, made with the updater key
+(`scripts/release-updater.sh`): the AppImage, the `.deb`, the Windows installer and, for both
+Mac architectures, the universal app archive. Its `notes` are
+`docs/release-notes/<version>.md`. An app installs an update only if its signature matches
+the public key it was built with, `plugins.updater.pubkey`.
+
+- The private key and its password are secrets of the GitHub environment **`release`**
+  (`TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`), which only `v*` tags
+  can use; the owner created the pair once with `pnpm tauri signer generate -w <file>` (a
+  strong password) and keeps a backup of both, off GitHub, in a password manager. The key
+  is never committed, printed or given to a pull request: only the `publish` job, on a tag,
+  gets it, in the two steps that sign. If the secrets are missing, `publish` stops at "The
+  updater signing key is there" and publishes nothing; set them with
+  `gh secret set TAURI_SIGNING_PRIVATE_KEY --env release --repo Cemoche/tablemax < <key file>`
+  and `gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD --env release --repo Cemoche/tablemax`.
+- Losing the private key means installed apps can no longer be updated (they would need a
+  manual install of a build with a new public key); a leaked key means rotating it the same
+  way. Changing `plugins.updater.pubkey` is that rotation: never do it to make a release pass.
+- Pull requests that touch the release files run `publish-dry-run` instead: the same steps
+  with a throwaway key made in the job, `latest.json` kept as the artifact
+  `tablemax-update-feed-dry-run`, nothing published.
 
 The Windows installer is published **unsigned** and the macOS app **signed ad hoc, not
-notarised**: there is no code-signing certificate and no Apple Developer ID, the workflow
-uses no secret besides its job token, and no update signature or update manifest is made
-yet. The release notes say so and give the SmartScreen and Gatekeeper steps and the checksum
+notarised**: there is no code-signing certificate and no Apple Developer ID (the updater
+signatures above are not code signatures: Windows and macOS do not see them). The release
+notes say so and give the SmartScreen and Gatekeeper steps and the checksum
 checks of [Download › Windows](#windows) and [Download › macOS](#macos); read them on the
 published release.
 
