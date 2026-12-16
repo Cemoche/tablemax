@@ -13,12 +13,15 @@ commit makes `.github/workflows/release.yml` build on Ubuntu 22.04, on Windows a
 (universal), smoke-test the Linux packages on Ubuntu 24.04, the Windows installer on Windows
 Server 2022 and 2025 and the DMG on an Apple Silicon and an Intel macOS runner, and, when
 every smoke test passed, publish the GitHub Release (`.deb`, AppImage, Windows installer,
-macOS DMG, `SHA256SUMS`). Its text is the install and checksum notes followed by the curated
+macOS DMG, macOS update archive `.app.tar.gz`, the update manifest `latest.json`,
+`SHA256SUMS`). Its text is the install and checksum notes followed by the curated
 notes of the version, `docs/release-notes/<version>.md`, written in the version PR (never a
 generated list of PR titles). The Windows installer is **not signed** (no code-signing
 certificate) and the macOS app is **experimental, signed ad hoc and not notarised** (no Apple
-Developer ID): the release notes and README "Download" say so. Nothing here needs a secret,
-a signing key or an update manifest.
+Developer ID): the release notes and README "Download" say so. The update files are signed
+by the publish job only, with the updater key of the GitHub environment `release` (secrets
+`TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, set once by the owner:
+README "Cutting a release"); nothing here handles that key, and you never read, print or set it.
 
 **Hard rules**
 - **Pushing the tag publishes a public release: never push it without the user's explicit
@@ -105,8 +108,9 @@ prints the version and the notes file.
 1. Issue (form sections, like `/new-issue`), labels `type:chore`, `status:in-progress`,
    `area:infra`, `size:S`, assigned to the user cutting the release: title
    `Release v<version>`; Context = last release and the changes list; To do = bump, tag,
-   publish; Acceptance = release published with the four packages (`.deb`, AppImage, Windows
-   installer, macOS DMG) and `SHA256SUMS`, checksums OK.
+   publish; Acceptance = release published with the five packages (`.deb`, AppImage, Windows
+   installer, macOS DMG and update archive), `latest.json` and `SHA256SUMS`, checksums OK,
+   signatures verified.
    Put it on the board (Stage "In progress"), as `/new-issue` step 7 does.
 2. Worktree, anchored to the main checkout (not to the current worktree):
    ```bash
@@ -190,9 +194,12 @@ the commit. Do not start or re-run a workflow yourself.
 Show: version, tag `v<version>`, commit (short sha + title), prerelease or not, that CI and
 Portability are green on it, the release text it will publish
 (`RELEASE_ROOT="$(tree_at "$SHA")" bash scripts/release-notes.sh body <version>`), the files
-it will publish — four files and `SHA256SUMS`: `.deb`, AppImage, **unsigned** Windows
-installer, macOS DMG (**macOS: experimental, unsigned**: signed ad hoc, not notarised, checked
-by automated tests only) — and that pushing the tag publishes a public GitHub Release. Ask for an explicit yes. After the yes:
+it will publish — five packages, `latest.json` and `SHA256SUMS`: `.deb`, AppImage,
+**unsigned** Windows installer, macOS DMG (**macOS: experimental, unsigned**: signed ad hoc,
+not notarised, checked by automated tests only) and update archive; `latest.json` signs the
+AppImage, the `.deb`, the installer and the archive with the updater key, which installed apps
+will check (for a stable release, the update feed of every install points to it) — and that
+pushing the tag publishes a public GitHub Release. Ask for an explicit yes. After the yes:
 
 ```bash
 git tag -a "v<version>" "$SHA" -m "TableMax <version>"
@@ -213,7 +220,13 @@ are wrong fails "Build on Ubuntu 22.04" in its first step, within a minute. Its 
 "Smoke test on Ubuntu 24.04", "Build on Windows", "Smoke test on windows-2022", "Smoke test
 on windows-2025", "Does the macOS app need a build?" (always yes on a tag), "Build on macOS
 (universal)", "Smoke test on macos-latest", "Smoke test on macos-15-intel", then "Publish the
-GitHub Release", which starts only when every smoke test passed.
+GitHub Release", which starts only when every smoke test passed (and, if the environment
+`release` requires a reviewer, once the owner approved it on the run's page). It signs the
+update files, checks the signatures against the public key of `src-tauri/tauri.conf.json`,
+writes `latest.json` and creates the release as a draft, made public once every file is up.
+A missing secret fails it at "The updater signing key is there", a key that does not match
+the committed public key at "The signatures match the public key the app checks": nothing is
+published in either case (tell the owner; the fix is the secret, never the committed key).
 
 ## 7. If the run fails
 
@@ -228,6 +241,9 @@ GitHub Release", which starts only when every smoke test passed.
   git push origin --delete "v<version>" && git tag -d "v<version>"
   ```
   then steps 4–6 again with `SHA` = the new `origin/main` (the version files are unchanged).
+- **A draft release exists** (the publish job failed while uploading): nothing is public.
+  Ask the user; once they agree, `gh release delete "v<version>" --yes` (the draft only, never
+  the tag with it) before moving the tag as above.
 - **A release exists** (partial or complete): stop and ask the user. Never delete or replace
   it yourself; the usual way out is a new patch version.
 
@@ -235,8 +251,8 @@ GitHub Release", which starts only when every smoke test passed.
 
 ```bash
 d="$(mktemp -d)" && gh release download "v<version>" --dir "$d"
-(cd "$d" && sha256sum -c SHA256SUMS)                                   # four lines, every one OK
-grep -c . "$d/SHA256SUMS"                                              # 4: .deb, AppImage, installer, DMG
+(cd "$d" && sha256sum -c SHA256SUMS)                                   # six lines, every one OK
+grep -c . "$d/SHA256SUMS"                                              # 6: .deb, AppImage, installer, DMG, app archive, latest.json
 dpkg-deb -f "$d/TableMax_<version>_amd64.deb" Package Version          # table-max, <version> (Debian/Ubuntu hosts)
 file -b "$d/TableMax_<version>_x64-setup.exe"                          # PE32 executable … Nullsoft Installer self-extracting archive
 gh release view "v<version>" --json url,isPrerelease,assets --jq '.url, .isPrerelease, [.assets[].name]'
@@ -246,7 +262,31 @@ gh release view "v<version>" --json body --jq .body | grep -c "^## What's new"  
 ```
 
 Expect exactly `TableMax_<version>_amd64.deb`, `TableMax_<version>_amd64.AppImage`,
-`TableMax_<version>_x64-setup.exe`, `TableMax_<version>_universal.dmg` and `SHA256SUMS`.
+`TableMax_<version>_x64-setup.exe`, `TableMax_<version>_universal.dmg`,
+`TableMax_<version>_universal.app.tar.gz`, `latest.json` and `SHA256SUMS` (no `.sig` file:
+the signatures are in `latest.json`).
+
+The update feed: `latest.json` names this version, five platforms whose URLs are this
+release's files, and signatures that the committed public key accepts (needs `minisign`;
+`scripts/release-updater.sh verify` reads each file's `<file>.sig`):
+
+```bash
+jq -r '.version, (.platforms | keys | join(" "))' "$d/latest.json"   # <version>; darwin-aarch64 darwin-x86_64 linux-x86_64-appimage linux-x86_64-deb windows-x86_64-nsis
+jq -r '.platforms[].url' "$d/latest.json" | sort -u                   # four URLs under releases/download/v<version>/
+for k in linux-x86_64-appimage linux-x86_64-deb windows-x86_64-nsis darwin-aarch64; do
+  f="$d/$(jq -r --arg k "$k" '.platforms[$k].url | split("/") | last' "$d/latest.json")"
+  jq -r --arg k "$k" '.platforms[$k].signature' "$d/latest.json" >"$f.sig"
+done
+bash scripts/release-updater.sh verify "$(jq -r .plugins.updater.pubkey src-tauri/tauri.conf.json)" <version> \
+  "$d"/TableMax_<version>_{amd64.AppImage,amd64.deb,x64-setup.exe,universal.app.tar.gz}   # four ok lines
+```
+
+For a **stable** release, the address every installed app reads now serves it (a pre-release
+is never GitHub's "latest": this still gives the last stable version):
+
+```bash
+curl -sL https://github.com/Cemoche/tablemax/releases/latest/download/latest.json | jq -r .version   # <version>
+```
 
 Windows, without a Windows machine: the installer cannot be run here, and it is unsigned, so
 there is no signature to check. What stands for it is the run of step 6: its two
