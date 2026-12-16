@@ -15,6 +15,7 @@ use crate::driver::catalog::{Catalog, DbRoutine};
 use crate::driver::ddl::{AlterOp, StructureOutcome, StructurePreview};
 use crate::driver::dml::{ApplyOutcome, RowChange, RowKey};
 use crate::driver::graph::SchemaGraph;
+use crate::driver::keyvalue::{DbKeyspace, KeyInfo, KeyScan, KeyScanPage};
 use crate::driver::meta::TableInfo;
 use crate::driver::mongo::bson_value::DocFormat;
 use crate::driver::mongo::explain::ExplainResult;
@@ -423,6 +424,48 @@ pub async fn documents_fields(
     object: ObjectRef,
 ) -> AppResult<Vec<String>> {
     state.documents_fields(&workspace_id, &object).await
+}
+
+/// The logical databases of a key-value workspace (`db0`…) and their key counts.
+#[tauri::command]
+pub async fn keyspace_list(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+) -> AppResult<Vec<DbKeyspace>> {
+    state.keyspace_list(&workspace_id).await
+}
+
+/// One bounded `SCAN` step of `schema` (`db<n>`): go on with the page's cursor until
+/// `"0"`. Never `KEYS`.
+#[tauri::command]
+pub async fn keys_scan(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    schema: String,
+    scan: KeyScan,
+) -> AppResult<KeyScanPage> {
+    state.keys_scan(&workspace_id, &schema, &scan).await
+}
+
+/// Type, TTL, size, encoding and memory of a key (`object.name`: the escaped key).
+#[tauri::command]
+pub async fn key_info(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    object: ObjectRef,
+) -> AppResult<KeyInfo> {
+    state.key_info(&workspace_id, &object).await
+}
+
+/// Deletes one key (`UNLINK`) under safe mode; `false` when it did not exist.
+#[tauri::command]
+pub async fn key_delete(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    object: ObjectRef,
+    confirmed: bool,
+) -> AppResult<bool> {
+    state.key_delete(&workspace_id, &object, confirmed).await
 }
 
 /// The whole document whose `_id` is `id` (canonical Extended JSON, as a page's `ids`
@@ -1007,6 +1050,9 @@ pub async fn window_ready(
     window: tauri::Window,
     state: State<'_, SessionManager>,
 ) -> AppResult<WindowReady> {
+    // First: the window was built hidden and shows now that its page runs (#804), not after
+    // the closes below.
+    crate::window_show::page_ready(&window);
     // Every close is attempted and bounded; a failed one has nobody left to be shown to,
     // and its workspace is out of the manager either way.
     let _ = state.close_owned_by(window.label()).await;
@@ -1320,16 +1366,40 @@ pub fn window_frame_scripts(frame: WindowFrame) -> Vec<String> {
 
 /// Builds a window from `config`, its page told which frame it has (`window_frame_scripts`).
 /// Every window goes through here, so none shows two title bars or none at all (#153), nor
-/// our window buttons beside the traffic lights (#158).
+/// our window buttons beside the traffic lights (#158). It is built hidden and shown when its
+/// page script reports in (`window_ready`), or by the fallback with a frame that can be closed
+/// (`window_show`, #804): never a white frameless window without a close button.
 pub fn build_window<R: tauri::Runtime, M: Manager<R>>(
     manager: &M,
     config: &tauri::utils::config::WindowConfig,
 ) -> tauri::Result<tauri::WebviewWindow<R>> {
-    let mut builder = tauri::WebviewWindowBuilder::from_config(manager, config)?;
-    for script in window_frame_scripts(window_frame(config, cfg!(target_os = "macos"))) {
+    let mut config = config.clone();
+    // Without the gate (an app that does not manage it) nothing would ever show the window:
+    // it is then built as configured.
+    let gate = manager.try_state::<crate::window_show::ShowGate>();
+    if let Some(gate) = &gate {
+        config.visible = false;
+        // Before the build: the page may report in before `build` returns.
+        gate.created(&config.label, window_frame(&config, cfg!(target_os = "macos")) == WindowFrame::Frameless);
+    }
+    let mut builder = tauri::WebviewWindowBuilder::from_config(manager, &config)?;
+    for script in window_frame_scripts(window_frame(&config, cfg!(target_os = "macos"))) {
         builder = builder.initialization_script(script);
     }
-    builder.build()
+    match builder.build() {
+        Ok(window) => {
+            if gate.is_some() {
+                crate::window_show::arm_fallback(manager.app_handle(), &config.label);
+            }
+            Ok(window)
+        }
+        Err(e) => {
+            if let Some(gate) = &gate {
+                gate.forget(&config.label);
+            }
+            Err(e)
+        }
+    }
 }
 
 /// At startup, before the page shows: the saved interface size (no visible zoom jump; the
