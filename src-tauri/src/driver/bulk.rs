@@ -50,7 +50,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use super::dml;
+use super::mysql::COMMIT_NO_CHAIN;
 use super::query::{Builder, Statement};
+use super::readonly::MYSQL_ROLLBACK;
 use super::sql::{qualified, quote_ident};
 use super::{Dialect, ObjectRef};
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -562,11 +564,17 @@ pub fn tx_script(d: Dialect) -> AppResult<TxScript> {
         Dialect::SqlServer => (vec!["BEGIN TRANSACTION".to_string()], vec![]),
         Dialect::ClickHouse => return Err(invalid(BULK_NOT_SUPPORTED)),
     };
+    // MySQL / MariaDB: a plain COMMIT / ROLLBACK follows the session's `completion_type`
+    // (CHAIN opens a new transaction, RELEASE drops the connection, #826).
+    let (commit, rollback) = match d {
+        Dialect::MySql => (COMMIT_NO_CHAIN, MYSQL_ROLLBACK),
+        _ => ("COMMIT", "ROLLBACK"),
+    };
     Ok(TxScript {
         begin,
         after_prelude,
-        commit: "COMMIT".to_string(),
-        rollback: "ROLLBACK".to_string(),
+        commit: commit.to_string(),
+        rollback: rollback.to_string(),
     })
 }
 
@@ -1667,9 +1675,11 @@ mod tests {
         // MySQL: the prelude's DDL committed, the transaction is opened again.
         opening.push("batch START TRANSACTION".into());
         let mut expected = opening.clone();
-        expected.extend(["run 1,2,3".to_string(), "batch ROLLBACK".to_string()]);
+        let end = format!("batch {}", script.rollback);
+        expected.extend(["run 1,2,3".to_string(), end.clone()]);
         expected.extend(opening);
-        expected.extend(["run 1", "run 2", "batch ROLLBACK"].map(String::from));
+        expected.extend(["run 1", "run 2"].map(String::from));
+        expected.push(end);
         assert_eq!(mock.log, expected);
         // Without a prelude nothing follows `begin`.
         let mut plain = Mock::default();
@@ -1710,10 +1720,17 @@ mod tests {
             tx_script(Dialect::Sqlite).unwrap().begin,
             ["BEGIN IMMEDIATE"]
         );
-        for d in [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite] {
+        for d in [Dialect::Postgres, Dialect::Sqlite, Dialect::SqlServer] {
             let s = tx_script(d).unwrap();
             assert_eq!((s.commit.as_str(), s.rollback.as_str()), ("COMMIT", "ROLLBACK"));
         }
+        assert_eq!(
+            (my.commit.as_str(), my.rollback.as_str()),
+            (
+                "COMMIT AND NO CHAIN NO RELEASE",
+                "ROLLBACK AND NO CHAIN NO RELEASE"
+            )
+        );
     }
 
     #[tokio::test]
