@@ -28,8 +28,8 @@ use super::graph::{
     SchemaGraph, schema_not_found, text_bytes,
 };
 use super::meta::{
-    ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, non_null_default,
-    object_not_found, sort_indexes,
+    ColumnInfo, FkNeed, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, mark_fk_owners,
+    non_null_default, object_not_found, sort_indexes,
 };
 use super::query::{SqlParam, Statement, is_binary};
 use super::sql::{qualified, quote_ident};
@@ -127,7 +127,7 @@ async fn open_sqlite(path: &Path, mode: OpenFlags) -> AppResult<Arc<dyn Session>
         Ok(session)
     })
     .await
-    .map_err(|e| AppError::new(ErrorKind::Connection, e.to_string()))?
+    .map_err(AppError::from)?
 }
 
 impl SqliteSession {
@@ -161,7 +161,7 @@ impl SqliteSession {
             }
         })
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+        .map_err(AppError::from)?
     }
 }
 
@@ -464,6 +464,12 @@ fn table_info_of(c: &Connection, schema: &str, name: &str) -> AppResult<TableInf
             owner: None,
         });
     }
+    if kind == ObjectKind::Table {
+        let needs = parent_key_needs(c, schema, name)?;
+        mark_fk_owners(&mut indexes, needs, |i, need| {
+            parent_key_index(i, &need.columns, &partial)
+        });
+    }
     sort_indexes(&mut indexes);
     let row_key = derive_row_key(
         &primary_key,
@@ -542,6 +548,76 @@ fn table_info_of(c: &Connection, schema: &str, name: &str) -> AppResult<TableInf
         has_rowid,
         order_key: Vec::new(),
     })
+}
+
+/// The foreign keys of schema `schema` (this table's own included: a self-reference) whose
+/// parent is table `name`, with the parent key columns they name (issue #668). SQLite wants
+/// that key to be the parent's primary key or to have a UNIQUE index, and finds out only when
+/// a row is written ("foreign key mismatch", <https://www.sqlite.org/foreignkeys.html> §3):
+/// `DROP INDEX` of that index succeeds and breaks every later write of both tables while
+/// `foreign_keys` is on. One statement over the schema's tables, the names bound; a key
+/// that names no parent column (the parent's primary key, never an index we drop) is left
+/// out. Keys are named like `table_info_of` names them (`<table>_<columns>_fkey`).
+fn parent_key_needs(c: &Connection, schema: &str, name: &str) -> AppResult<Vec<FkNeed>> {
+    let q = quote_ident(Dialect::Sqlite, schema);
+    let mut stmt = c
+        .prepare(&format!(
+            "SELECT m.name, f.id, f.\"from\", f.\"to\" FROM {q}.sqlite_schema m \
+             JOIN pragma_foreign_key_list(m.name, ?1) f \
+             WHERE m.type = 'table' AND f.\"table\" = ?2 COLLATE NOCASE \
+             ORDER BY m.name, f.id, f.seq LIMIT 100000"
+        ))
+        .map_err(map_err)?;
+    type Row = (String, i64, String, Option<String>);
+    let rows: Vec<Row> = stmt
+        .query_map([schema, name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .map_err(map_err)?
+        .collect::<Result<_, _>>()
+        .map_err(map_err)?;
+    // (child, id), its referencing columns and the parent columns (None: a primary key).
+    type Key = (String, i64, Vec<String>, Option<Vec<String>>);
+    let mut keys: Vec<Key> = Vec::new();
+    for (child, id, from, to) in rows {
+        if keys.last().is_none_or(|k| k.0 != child || k.1 != id) {
+            keys.push((child, id, Vec::new(), Some(Vec::new())));
+        }
+        let key = keys.last_mut().expect("pushed above");
+        key.2.push(from);
+        match (to, key.3.as_mut()) {
+            (Some(to), Some(cols)) => cols.push(to),
+            _ => key.3 = None,
+        }
+    }
+    Ok(keys
+        .into_iter()
+        .filter_map(|(child, _, from, to)| {
+            let to = to?;
+            let constraint = format!("{child}_{}_fkey", from.join("_"));
+            let table = (!child.eq_ignore_ascii_case(name)).then(|| ObjectRef {
+                schema: Some(schema.to_string()),
+                name: child,
+            });
+            Some(FkNeed {
+                constraint,
+                table,
+                columns: to,
+                referenced: true,
+            })
+        })
+        .collect())
+}
+
+/// Index `i` can be the parent key of a foreign key on `cols` (SQLite's rule: a UNIQUE,
+/// non-partial index on exactly those columns, in any order). Its collation is not
+/// compared: an index whose collation SQLite would not take counts as able, so that the
+/// view never refuses a drop SQLite would not mind (see [`mark_fk_owners`]).
+fn parent_key_index(i: &IndexInfo, cols: &[String], partial: &[String]) -> bool {
+    i.unique
+        && !partial.contains(&i.name)
+        && i.columns.len() == cols.len()
+        && cols
+            .iter()
+            .all(|c| i.columns.iter().any(|ic| ic.eq_ignore_ascii_case(c)))
 }
 
 /// The table/view statement, then its indexes and triggers, each ending with `;`.
@@ -1097,7 +1173,7 @@ impl SessionBase for SqliteSession {
             Ok(())
         })
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+        .map_err(AppError::from)?
     }
 
     async fn catalog(&self, schema: Option<&str>) -> AppResult<Catalog> {
@@ -1207,7 +1283,12 @@ impl Session for SqliteSession {
             out
         })
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+        // The task panicked (or was stopped) somewhere in the transaction: whether the
+        // COMMIT ran is unknown, the commit-failure model's `Connection` /
+        // `COMMIT_INTERRUPTED`, never "failed, nothing written". The connection's lock is
+        // poisoned by the panic: every later call on this session is `ConnectionLost`, and
+        // dropping the session rolls back a transaction still open.
+        .map_err(|_| AppError::new(ErrorKind::Connection, dml::COMMIT_INTERRUPTED))?
     }
 
     async fn table_info(&self, obj: &ObjectRef) -> AppResult<TableInfo> {
@@ -1616,7 +1697,7 @@ mod bulk {
             drop(exec);
             let served = worker
                 .await
-                .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
+                .map_err(AppError::from)?;
             match (out, served) {
                 // The connection was closed or poisoned: nothing ran.
                 (Err(_), Err(e)) => Err(e),

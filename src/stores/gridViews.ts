@@ -1,6 +1,20 @@
 import { create } from "zustand";
 import type { ColumnLayout } from "../lib/columnLayout";
+import { registerPendingFlush } from "../lib/pendingFlush";
 import type { Filter, FilterCombine, ObjectRef, SortDir } from "../lib/types";
+import {
+  clearPendingChanges,
+  commitMerged,
+  connectionOfKey,
+  DELETED_CONNECTIONS_KEY,
+  markConnectionDeleted,
+  hasPendingChanges,
+  noPendingChanges,
+  onOtherWindowWrite,
+  readStored,
+  withDeletedConnections,
+  withPendingChanges,
+} from "./layoutSync";
 
 export interface GridView {
   /** Pages of `pageSize` rows after `startOffset`. */
@@ -67,6 +81,10 @@ interface GridViewsState {
   resetLayout: (key: string, part: keyof ColumnLayout) => void;
   /** Forgets a table's whole layout (Reset layout): its columns are sized and shown afresh. */
   dropLayout: (key: string) => void;
+  /** The connection was deleted: its tables' layouts go with it, in every window's next write. */
+  forgetConnectionLayouts: (connectionId: string) => void;
+  /** The connection exists (again): this window no longer drops its layouts (`markConnectionsPresent`). */
+  connectionPresent: (connectionId: string) => void;
 }
 
 const EMPTY_LAYOUT: ColumnLayout = { widths: {}, order: [], hidden: [] };
@@ -102,10 +120,10 @@ export function trimLayouts(layouts: Record<string, ColumnLayout>): Record<strin
   return entries.length <= MAX_LAYOUTS ? layouts : Object.fromEntries(entries.slice(-MAX_LAYOUTS));
 }
 
-/** The layouts saved by the last sessions; nothing when the value is missing, foreign or broken. */
-export function loadLayouts(): Record<string, ColumnLayout> {
+/** The layouts of a stored value; nothing when it is missing, foreign or broken. */
+function parseLayouts(text: string | null): Record<string, ColumnLayout> {
   try {
-    const raw = JSON.parse(localStorage.getItem(COLUMN_LAYOUTS_KEY) ?? "null") as unknown;
+    const raw = JSON.parse(text ?? "null") as unknown;
     if (typeof raw !== "object" || raw === null || (raw as { v?: unknown }).v !== 1) return {};
     const list = (raw as { layouts?: unknown }).layouts;
     if (!Array.isArray(list)) return {};
@@ -121,12 +139,44 @@ export function loadLayouts(): Record<string, ColumnLayout> {
   }
 }
 
-function saveLayouts(layouts: Record<string, ColumnLayout>) {
+/** The layouts saved by the last sessions; nothing when the value is missing, foreign or broken. */
+export function loadLayouts(): Record<string, ColumnLayout> {
+  return parseLayouts(readStored(COLUMN_LAYOUTS_KEY) ?? null);
+}
+
+/**
+ * What this window changed since its last write (see `layoutSync`): only those tables are
+ * written over what the other windows stored.
+ */
+const pending = noPendingChanges();
+
+/** `stored` with this window's pending changes, within the cap; `local` itself when equal. */
+function merged(stored: Record<string, ColumnLayout>, local: Record<string, ColumnLayout>) {
+  const out = withPendingChanges(new Map(Object.entries(stored)), new Map(Object.entries(local)), withDeletedConnections(pending));
+  const kept = trimLayouts(Object.fromEntries(out));
+  const keys = Object.keys(kept);
+  const before = Object.keys(local);
+  const same = keys.length === before.length && keys.every((k, i) => before[i] === k && local[k] === kept[k]);
+  return same ? local : kept;
+}
+
+/** Writes this window's changes over the stored layouts; a failed write keeps them pending. */
+function saveLayouts() {
+  const local = useGridViews.getState().layouts;
+  let layouts: Record<string, ColumnLayout>;
   try {
-    localStorage.setItem(COLUMN_LAYOUTS_KEY, JSON.stringify({ v: 1, layouts: Object.entries(layouts) }));
+    layouts = commitMerged(COLUMN_LAYOUTS_KEY, (text) => {
+      // Unreadable storage: this window's whole copy, as before (better than only its changes).
+      const out = merged(text === undefined ? local : parseLayouts(text), local);
+      return { text: JSON.stringify({ v: 1, layouts: Object.entries(out) }), result: out };
+    });
   } catch {
-    // Storage unavailable or full: the layouts only last for this session.
+    // Storage unavailable or full: the layouts only last for this session (the change stays
+    // pending, so the next write tries it again).
+    return;
   }
+  clearPendingChanges(pending);
+  if (layouts !== local) useGridViews.setState({ layouts });
 }
 
 /** `layouts` with `key` set to `layout` as the most recently changed one, within the cap. */
@@ -203,35 +253,75 @@ export const useGridViews = create<GridViewsState>((set, get) => ({
       return trails === s.trails && ahead === s.ahead ? s : { trails, ahead };
     }),
   layouts: loadLayouts(),
-  setLayout: (key, patch) =>
-    set((s) => ({ layouts: touched(s.layouts, key, { ...(s.layouts[key] ?? EMPTY_LAYOUT), ...patch }) })),
-  resetLayout: (key, part) =>
+  setLayout: (key, patch) => {
+    set((s) => ({ layouts: touched(s.layouts, key, { ...(s.layouts[key] ?? EMPTY_LAYOUT), ...patch }) }));
+    changed(key);
+  },
+  resetLayout: (key, part) => {
     set((s) => ({
       layouts: touched(s.layouts, key, { ...(s.layouts[key] ?? EMPTY_LAYOUT), [part]: EMPTY_LAYOUT[part] }),
-    })),
-  dropLayout: (key) =>
+    }));
+    changed(key);
+  },
+  dropLayout: (key) => {
+    // Written even when this window has no copy: another window may have stored one.
+    changed(key);
     set((s) => {
       if (!(key in s.layouts)) return s;
       return { layouts: omit(s.layouts, key) };
-    }),
+    });
+  },
+  forgetConnectionLayouts: (connectionId) => {
+    markConnectionDeleted(connectionId);
+    pending.connections.add(connectionId);
+    scheduleSave();
+    set((s) => {
+      const gone = Object.keys(s.layouts).filter((k) => connectionOfKey(k) === connectionId);
+      if (gone.length === 0) return s;
+      const layouts = { ...s.layouts };
+      for (const k of gone) delete layouts[k];
+      return { layouts };
+    });
+  },
+  connectionPresent: (connectionId) => {
+    pending.connections.delete(connectionId);
+  },
 }));
 
-// The layouts outlive the session: written a moment after they change, and right away
-// when the page goes away (the window closes) with a write still waiting.
+// The layouts outlive the session: written a moment after they change, right away when the
+// window is about to close (the close gate flushes the pending writes before it lets the
+// window go) or when the page goes away, with a write still waiting.
 let saveTimer: ReturnType<typeof setTimeout> | null = null;
-/** Writes a waiting change now (the page goes away; tests). */
-export const flushLayouts = () => {
-  if (saveTimer === null) return;
-  clearTimeout(saveTimer);
-  saveTimer = null;
-  saveLayouts(useGridViews.getState().layouts);
-};
-useGridViews.subscribe((s, prev) => {
-  if (s.layouts === prev.layouts) return;
+function scheduleSave() {
   if (saveTimer !== null) clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    saveLayouts(useGridViews.getState().layouts);
+    saveLayouts();
   }, LAYOUT_SAVE_MS);
-});
+}
+function changed(key: string) {
+  pending.keys.add(key);
+  scheduleSave();
+}
+/** Writes a waiting change now (the window closes; tests). */
+export const flushLayouts = () => {
+  if (saveTimer !== null) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+  }
+  if (hasPendingChanges(pending)) saveLayouts();
+};
+registerPendingFlush(flushLayouts);
 if (typeof window !== "undefined") window.addEventListener("pagehide", flushLayouts);
+// Another window wrote: take in its tables, keeping what this one has not written yet.
+onOtherWindowWrite(COLUMN_LAYOUTS_KEY, (text) => {
+  const local = useGridViews.getState().layouts;
+  const layouts = merged(parseLayouts(text), local);
+  if (layouts !== local) useGridViews.setState({ layouts });
+});
+// A connection was deleted elsewhere: drop its tables here too, and what this window changed of them.
+onOtherWindowWrite(DELETED_CONNECTIONS_KEY, () => {
+  const local = useGridViews.getState().layouts;
+  const layouts = merged(parseLayouts(readStored(COLUMN_LAYOUTS_KEY) ?? null), local);
+  if (layouts !== local) useGridViews.setState({ layouts });
+});

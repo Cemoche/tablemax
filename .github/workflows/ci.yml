@@ -32,11 +32,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           check-latest: true # jsdom needs Node >= 22.22; a cached older 22.x would fail
@@ -55,11 +55,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           check-latest: true
@@ -70,7 +70,7 @@ jobs:
         run: echo "version=$(pnpm exec playwright --version | awk '{ print $2 }')" >>"$GITHUB_OUTPUT"
       - name: Browser cache
         id: browsers
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-chromium-shell
@@ -96,7 +96,7 @@ jobs:
           CI: "true"
       - name: Playwright report and traces
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: layout-report
           path: target/layout/
@@ -122,7 +122,7 @@ jobs:
       TABLEMAX_TEST_REDIS_PORT: "63791"
       TABLEMAX_TEST_REDIS_TLS_PORT: "63792"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: System packages (Tauri, test tools)
         timeout-minutes: 12
         run: |
@@ -146,11 +146,22 @@ jobs:
         run: |
           eval "$(scripts/test-dbs.sh env)"
           cargo test --manifest-path src-tauri/Cargo.toml
+      # A full disk or memory stops the job without a word: say what was left.
+      - name: Runner disk, memory and containers
+        if: always()
+        timeout-minutes: 2
+        run: |
+          df -h /
+          free -m
+          docker stats --no-stream --format 'table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}'
+      # Bounded: a docker daemon that does not answer must not hold the job until its timeout.
       - name: Container logs on failure
         if: failure()
+        timeout-minutes: 3
         run: docker compose -p "$TABLEMAX_TEST_PROJECT" -f docker-compose.test.yml logs --tail 200
       - name: Stop the test databases
         if: always()
+        timeout-minutes: 3
         run: bash scripts/test-dbs.sh down
 
   hygiene:
@@ -160,7 +171,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Every commit: the secret scans below read each commit of the pull request (or of
           # the push), not only the final tree. No token is left behind in .git/config.
@@ -174,6 +185,10 @@ jobs:
         run: bash scripts/test-release-scripts.sh
       - name: apt guard script test
         run: bash scripts/test-ci-apt-guard.sh
+      - name: Pinned actions check test
+        run: bash scripts/test-check-pinned-actions.sh
+      - name: Every action pinned by commit sha
+        run: bash scripts/check-pinned-actions.sh
       - name: Secret check tests
         run: bash scripts/test-check-no-secrets.sh
       - name: No secrets in tracked files
@@ -266,7 +281,7 @@ jobs:
           mode=enforce
           if [[ "$EVENT" == pull_request ]]; then
             files="$(git diff --name-only "$BASE_SHA...$HEAD_SHA")"
-            if ! grep -qxE 'src-tauri/Cargo\.lock|src-tauri/Cargo\.toml|pnpm-lock\.yaml|package\.json|deny\.toml|scripts/check-advisories\.sh' <<<"$files"; then
+            if ! grep -qxE 'src-tauri/Cargo\.lock|src-tauri/Cargo\.toml|pnpm-lock\.yaml|package\.json|deny\.toml|scripts/check-advisories\.sh|scripts/vendored-advisories\.mjs' <<<"$files"; then
               mode=warn
             fi
           fi

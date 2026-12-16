@@ -154,9 +154,9 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh env", () => {
     expect(capture(/TABLEMAX_EXPERIMENTAL=(.*)/, out).split(",")).toContain("redis");
   });
 
-  it("switches the experimental ClickHouse flag on, beside MongoDB", () => {
+  it("switches the experimental ClickHouse flag on; MongoDB is no longer a flag (#76)", () => {
     const flags = capture(/TABLEMAX_EXPERIMENTAL=(.*)/, clickhouseEnv({})).split(",");
-    expect(flags).toContain("mongodb");
+    expect(flags).not.toContain("mongodb");
     expect(flags).toContain("clickhouse");
   });
 });
@@ -212,7 +212,7 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh and SQL Server on demand", () =>
   it("env switches the experimental SQL Server flag on, asked or not", () => {
     for (const vars of [{}, { TABLEMAX_TEST_SQLSERVER: "1" }]) {
       const flags = capture(/TABLEMAX_EXPERIMENTAL=(.*)/, run("env", vars).out).split(",");
-      expect(flags).toContain("mongodb");
+      expect(flags).not.toContain("mongodb");
       expect(flags).toContain("sqlserver");
     }
   });

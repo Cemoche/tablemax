@@ -54,7 +54,9 @@ export function useEffectiveShortcut(id: KeymapActionId): string {
 /** `effectiveShortcuts` (default and alternates, or the custom one) with the store's keymap. */
 export function useEffectiveShortcuts(id: KeymapActionId): string[] {
   // Joined so the selector returns a stable value (a new array each call would re-render).
-  return useSettings((s) => effectiveShortcuts(id, s.settings.keymap).join("\n")).split("\n");
+  return useSettings((s) => effectiveShortcuts(id, s.settings.keymap).join("\n"))
+    .split("\n")
+    .filter((spec) => spec !== ""); // no shortcut (#432): an empty list, not [""]
 }
 
 /**
@@ -68,7 +70,7 @@ export function useAction(id: KeymapActionId, handler: (e: KeyboardEvent) => voi
   // Joined so the hook sees a stable value (a new array each render would rebind).
   const specs = useSettings((s) => effectiveShortcuts(id, s.settings.keymap).join("\n"));
   const paneFocused = usePaneFocused();
-  useShortcut(specs.split("\n"), handler, {
+  useShortcut(specs.split("\n").filter((spec) => spec !== ""), handler, {
     ...opts,
     enabled: (opts?.enabled ?? true) && paneFocused,
     yieldTo: (e) => shadowingAction(id, e, useSettings.getState().settings.keymap) !== null || (opts?.yieldTo?.(e) ?? false),

@@ -53,7 +53,7 @@ test("a ClickHouse URL is not a valid URL while ClickHouse is experimental and o
   const user = userEvent.setup();
   const onResult = vi.fn();
   // Off: also with every other experimental engine on.
-  const off = render(<UrlImportDialog mongodb sqlserver redis onResult={onResult} onCancel={vi.fn()} />);
+  const off = render(<UrlImportDialog sqlserver redis onResult={onResult} onCancel={vi.fn()} />);
   for (const url of ["clickhouse://analyst:ch-s3cret@ch.example.com/events", "  CLICKHOUSE://ch.example.com"]) {
     await user.clear(screen.getByLabelText(strings.url.label));
     await user.type(screen.getByLabelText(strings.url.label), url);
@@ -114,16 +114,10 @@ test("the password never appears in the warnings or the note (#28)", async () =>
   expect(container.innerHTML).not.toContain("s3cret");
 });
 
-test("a MongoDB URI is refused while MongoDB is experimental and off, taken when on (#70)", async () => {
+test("a MongoDB URI is taken with every experimental flag off: MongoDB is in every build (#76)", async () => {
   const user = userEvent.setup();
   const onResult = vi.fn();
-  const { unmount } = render(<UrlImportDialog onResult={onResult} onCancel={vi.fn()} />);
-  await user.type(screen.getByLabelText("Connection URL"), "mongodb://db.example.com/shop");
-  expect(screen.getByRole("alert")).toHaveTextContent(strings.url.invalid);
-  expect(screen.getByRole("alert").textContent).not.toMatch(/MongoDB|EXPERIMENTAL/i);
-  expect(screen.getByRole("button", { name: strings.url.open })).toBeDisabled();
-  unmount();
-  render(<UrlImportDialog mongodb onResult={onResult} onCancel={vi.fn()} />);
+  render(<UrlImportDialog onResult={onResult} onCancel={vi.fn()} />);
   await user.type(screen.getByLabelText("Connection URL"), "mongodb://db.example.com/shop");
   await user.click(screen.getByRole("button", { name: strings.url.open }));
   expect(onResult).toHaveBeenCalledWith(expect.objectContaining({ kind: "mongoDb", host: "db.example.com" }), null, true);

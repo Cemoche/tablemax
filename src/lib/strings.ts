@@ -235,6 +235,9 @@ export const strings = {
     modeOff: "Off",
     modeConfirmWrites: "Confirm writes",
     modeConfirmAll: "Confirm all queries",
+    /** The choice on a document connection (MongoDB): shown, disabled, with its reason. */
+    modeConfirmAllNotApplicable: "Confirm all queries (does not apply)",
+    confirmAllNotApplicable: "Does not apply to MongoDB: this connection is read only.",
     defaultOption: (effective: string) => `Default (by tag): ${effective}`,
     bannerMode: (mode: string) => `Safe mode: ${mode}`,
     bannerModeOff: "off",
@@ -375,6 +378,8 @@ export const strings = {
   mongo: {
     uri: "URI",
     uriPlaceholder: "mongodb://host:27017/database",
+    /** Under the URI while a password typed there waits for its "@" (#651): it is shown as dots. */
+    passwordHidden: "The password is hidden: undo, redo, drag and drop and typing \"•\" do nothing here, and after its \"@\" it moves to the Password field.",
     ignored: (names: string[]) => `Not kept (unsupported here): ${names.join(", ")}`,
     otherHosts: "Other hosts",
     otherHostsPlaceholder: "host:27017, host:27017",
@@ -400,8 +405,12 @@ export const strings = {
     optionName: (n: number) => `Option ${n}`,
     optionValue: (n: number) => `Value of option ${n}`,
     removeOption: (name: string) => `Remove ${name}`,
-    ldapCleartext:
-      "LDAP sends the password in clear text without TLS: use Require or Verify unless the network is trusted.",
+    /** LDAP (PLAIN) sends the password as is: shown for every mode that does not verify the certificate and host name (#760). */
+    ldapUnverified:
+      "The server is not verified: LDAP sends the password as is, so it can be read by someone between this computer and the server. Use Verify-full (with a CA certificate if the server uses a private one).",
+    /** The same, through an SSH tunnel, where Verify-full is not available. */
+    ldapUnverifiedSsh:
+      "The server is not verified: LDAP sends the password as is. The SSH tunnel protects it only up to the SSH server; past it, someone between the SSH server and MongoDB can read it. Connect directly with Verify-full if you can.",
     sshLimits:
       "Through an SSH tunnel: one host only (no SRV record, other hosts or replica set) and TLS Disable or Require; the tunnel already encrypts the way to the SSH server.",
     sshUnavailable:
@@ -508,11 +517,24 @@ export const strings = {
       `Commit or discard the ${n} pending change${n === 1 ? "" : "s"} first: switching the database closes the table tabs`,
     // #40: a second switch while one runs; the schemas of the new database failed.
     switchDatabaseRunning: "A database switch is already running",
+    // #725: a table tab while its workspace switches database, and one left open on the old one.
+    switchingDatabaseTab: "The workspace is switching database: edits wait until it ends.",
+    tabOnOtherDatabase: (database: string | null) =>
+      `This tab was opened on ${database === null ? "another database" : `database ${database}`}, not the one the workspace shows now: nothing can be edited or committed here. Close the tab.`,
+    // #768: the saved connection was edited to reach another server since a table tab was opened.
+    tabOnOtherServer:
+      "This tab was opened while the connection reached another server (its settings were edited since): nothing can be edited or committed here. Discard its changes or close the tab.",
+    otherServer: (kept: number) =>
+      kept === 0
+        ? "The connection now reaches another server: its table tabs were closed."
+        : `The connection now reaches another server: its table tabs were closed, except ${kept === 1 ? "1 tab" : `${kept} tabs`} with pending changes, kept but locked. Discard their changes or close them.`,
     schemasFailedAfterSwitch: (database: string, message: string) =>
       `Switched to database ${database}, but its schemas could not be listed: ${message}`,
     // Plan 4 review fixes: a query tab keeps the database of its session.
     tabDatabase: (database: string) => `Runs on database ${database}`,
     dismissNotice: "Dismiss",
+    // #796: names the workspace notice's status region, next to the tabs' own.
+    noticeLabel: "Workspace notice",
     // #123: Reconnect on a connected workspace.
     reconnectBusy: "Finish the commit or the cell edit in progress, then reconnect",
     reconnectTitle: "Reconnect?",
@@ -1237,6 +1259,10 @@ export const strings = {
       irreversible: "The key and its value are removed. This cannot be undone.",
       confirm: "Delete Key",
       cancel: "Cancel",
+      /** Asked before the delete is sent, when tabs of the key hold uncommitted changes (#812). */
+      discardAsk: (key: string, tabs: number, changes: number) =>
+        `${tabs.toLocaleString("en-US")} ${tabs === 1 ? "tab holds" : "tabs hold"} ${changes.toLocaleString("en-US")} uncommitted ${changes === 1 ? "change" : "changes"} to ${key}. Delete the key and discard ${changes === 1 ? "it" : "them"}? Cancel deletes nothing.`,
+      discardConfirm: "Discard and Delete",
       running: "Deleting the key…",
       failed: (message: string) => `Could not delete the key: ${message}`,
     },
@@ -1362,8 +1388,13 @@ export const strings = {
         sequenceTypeKept: (column: string, sequence: string, typeName: string) =>
           `The type of ${column} changes but its sequence ${sequence} stays ${typeName}: new values still stop at the largest ${typeName}.`,
         /** Dropping the index of a UNIQUE / EXCLUDE constraint drops the constraint (PostgreSQL). */
-        constraintDropped: (index: string, constraint: string, exclusion: boolean) =>
-          `Dropping the index ${index} drops the ${exclusion ? "EXCLUDE" : "UNIQUE"} constraint ${constraint}: the table no longer enforces it.`,
+        constraintDropped: (index: string, constraint: string, exclusion: boolean, partitions = 0) =>
+          `Dropping the index ${index} drops the ${exclusion ? "EXCLUDE" : "UNIQUE"} constraint ${constraint}: the table no longer enforces it.` +
+          (partitions > 0
+            ? ` The constraint and its index are dropped from ${
+                partitions === 1 ? "the 1 partition" : `all ${partitions.toLocaleString("en-US")} partitions`
+              } of the table too (sub-partitions included).`
+            : ""),
         /** A note of a kind this version cannot explain: said, with its kind, never hidden. */
         unknown: (kind: string) => `The database reports something this version cannot explain (${kind}).`,
         /** The names past the ones listed. */
@@ -1520,7 +1551,7 @@ export const strings = {
       /** Reasons an index cannot be dropped (shown as the tooltip of its off button). */
       primaryKeyCannotBeDropped: "The primary key cannot be dropped here",
       constraintCannotBeDropped: "This index belongs to a UNIQUE or PRIMARY KEY constraint of the table and cannot be dropped alone",
-      /** The same, naming what needs the index (PostgreSQL; names shown cut and inert, a table of another schema as schema.table). */
+      /** The same, naming what needs the index (PostgreSQL; foreign keys also on MySQL / MariaDB and SQLite, #668; names shown cut and inert, a table of another schema as schema.table). */
       ownedCannotBeDropped: {
         primaryKey: (name: string) =>
           `This index belongs to the PRIMARY KEY constraint ${name} of the table and cannot be dropped alone`,
@@ -1624,6 +1655,12 @@ export const strings = {
     /** The button of one combination of an action (#156): `keys` is the combination it shows. */
     changeShortcutFor: (label: string, keys: string) => `Change shortcut: ${label} (${keys})`,
     changeShortcutHint: "Change this combination",
+    /** Removes one combination of an action that has several (#432); `keys` is the one it names. */
+    removeShortcutFor: (label: string, keys: string) => `Remove shortcut: ${label} (${keys})`,
+    /** An action whose last combination was removed (#432) shows this, and a button to record one. */
+    noShortcut: "No shortcut",
+    setShortcutFor: (label: string) => `Set shortcut: ${label} (none)`,
+    removeShortcutHint: "Remove this combination",
     resetShortcutFor: (label: string) => `Reset shortcut: ${label}`,
     recording: "Press a combination…",
     shortcutInvalid: "That combination cannot be used as a shortcut",
@@ -1966,6 +2003,8 @@ export const strings = {
     pendingCountMax: "99+",
     safeMode: (mode: string) => `Safe mode: ${mode}`,
     safeModeMenu: "Safe mode",
+    /** The button of a document connection saved with Confirm all queries (it confirms nothing). */
+    safeModeNotApplicable: "Safe mode: confirm all queries does not apply, this connection is read only",
     safeModeLater: "A looser mode applies the next time the connection opens.",
     /** Closes the message of a failed safe mode save. */
     dismissError: "Dismiss",
@@ -2000,13 +2039,32 @@ export const strings = {
     /** Second reload: for a crash that comes back with the saved session (#700). */
     failedReloadWithoutSession: "Reload without session",
     failedReloadWithoutSessionHint:
-      "Reload without session does the same but opens none of the saved tabs; the saved session stays on disk until you change something.",
+      "Reload without session does the same but opens none of the saved tabs, and the window then saves no session: the saved one is kept and opens again at the next start.",
     failedCloseWindow: "Close window",
     failedShowDetails: "Show details",
     failedHideDetails: "Hide details",
     failedUnknown: "Unknown error",
     /** The console line logged with the error (not shown in the window). */
     failedLog: "TableMax: the window's content failed to render",
+  },
+  /**
+   * "Copy the saved queries" (#810): the query tabs' names and SQL of the saved session, read
+   * as text and put on the clipboard, for a session that crashes the window. Nothing is restored.
+   */
+  sessionQueriesCopy: {
+    copy: "Copy the saved queries",
+    hint: "Copies the name and text of the saved session's query tabs only (no connection, no secret, nothing is opened or run).",
+    copied: (n: number, partial: boolean) =>
+      `${n} saved ${n === 1 ? "query" : "queries"} copied${partial ? "; part of the session could not be read" : ""}.`,
+    none: "No query text could be read from the saved session.",
+    failed: "The saved queries could not be copied.",
+  },
+  /** The window runs after "Reload without session" and saves no session (#735). */
+  sessionSkipped: {
+    notice:
+      "This window was reloaded without the saved session and does not save its tabs: the saved session is kept as it was and opens again at the next start.",
+    /** Replaces the kept session with this window's tabs. */
+    saveThisWindow: "Save this window's tabs instead",
   },
   statusPill: {
     separator: " : ",
@@ -2086,10 +2144,6 @@ export const strings = {
       notFound: "not found",
       /** The end of a name cut to fit its box. */
       ellipsis: "…",
-      /** The canvas's accessible name and fallback text until the keyboard zone (Task 12) names the diagram. */
-      canvasLabel: (tables: number, relationships: number) =>
-        `Diagram: ${tables.toLocaleString("en-US")} ${tables === 1 ? "table" : "tables"}, ` +
-        `${relationships.toLocaleString("en-US")} ${relationships === 1 ? "relationship" : "relationships"}`,
     },
     // Task 8
     tab: {
@@ -2139,8 +2193,6 @@ export const strings = {
       openDataHint: "Open the selected table's data (or double-click it)",
       /** After "Open Data" in its name, for a screen reader: the table it opens. */
       openDataOf: (table: string) => `: ${table}`,
-      /** The canvas area (it takes the focus): Enter opens the selected table. */
-      area: "Diagram canvas",
       /** The tables are being placed (in a worker). */
       layingOut: "Laying out…",
       layoutCancelled: "Layout cancelled",
@@ -2213,7 +2265,54 @@ export const strings = {
       notes: "Notes",
     },
     // Task 12
-    keyboard: {},
+    keyboard: {
+      /** What a screen reader calls the canvas area (a list box of tables underneath). */
+      roleDescription: "diagram",
+      /** The canvas area's name. */
+      area: (schema: string, tables: number, relationships: number) =>
+        `Diagram of schema ${schema}: ${tables.toLocaleString("en-US")} ${tables === 1 ? "table" : "tables"}, ` +
+        `${relationships.toLocaleString("en-US")} ${relationships === 1 ? "relationship" : "relationships"}`,
+      /** Read once when the area takes the focus: its keys. */
+      help:
+        "Arrow keys move between tables, Home and End go to the first and last by name. " +
+        "Enter opens the table's data, Space selects it, Escape clears the selection. " +
+        "Shift with an arrow key moves the table. Plus and minus zoom, 0 fits the diagram. " +
+        "Typing any other character searches; to search for a name that starts with 0, type in the Find field. " +
+        "Tab leaves the diagram.",
+      /** A table reached with the keyboard: its name, its columns and its relationships. */
+      table: (name: string, columns: number, references: string, referencedBy: string) =>
+        [
+          `${name}, ${columns.toLocaleString("en-US")} ${columns === 1 ? "column" : "columns"}`,
+          references ? `references ${references}` : "",
+          referencedBy ? `referenced by ${referencedBy}` : "",
+        ]
+          .filter(Boolean)
+          .join(", "),
+      /** A table of another schema, and one the schema does not have, after their name. */
+      otherSchema: (name: string) => `${name}, other schema`,
+      notFound: (name: string) => `${name}, not found`,
+      /** A list of at most three table names, and how many are left out. */
+      names: (names: string[], more: number) =>
+        more > 0
+          ? `${names.join(", ")} and ${more.toLocaleString("en-US")} more`
+          : names.length > 1
+            ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`
+            : (names[0] ?? ""),
+      /** An arrow key with no table that way: the focus stays. */
+      noTable: (dir: "left" | "right" | "up" | "down") =>
+        dir === "left"
+          ? "No table to the left"
+          : dir === "right"
+            ? "No table to the right"
+            : dir === "up"
+              ? "No table above"
+              : "No table below",
+      /** Shift + arrow keys moved a table (said once the keys rest). */
+      moved: (name: string) => `${name} moved`,
+      /** Space selected the focused table; Escape cleared the selection. */
+      selected: (name: string) => `${name} selected`,
+      selectionCleared: "Selection cleared",
+    },
     // Task 14
     export: {
       /** The toolbar's menu button and its menu. */
@@ -3197,6 +3296,8 @@ export const strings = {
     loading: "Loading…",
     loadFailed: "The query failed",
     reopenHint: "The connection was lost. Find again to reconnect.",
+    /** The bar was edited after the failure: Retry still sends the request that failed. */
+    retryOldQuery: "Retry runs the query that failed, not the text now in the bar. Press Find to run the new one.",
     cancelled: "Query cancelled.",
     cancelFailed: (message: string) => `Could not stop the query: ${message}`,
     noDocuments: "No documents",
@@ -3291,6 +3392,10 @@ export const strings = {
       /** The row under a node cut at its first children: activating it shows the next ones. */
       more: (n: number) => `… ${n.toLocaleString("en-US")} more`,
       noText: "This document cannot be shown.",
+      /** A document whose text the tree refuses to read (malformed or too deep). */
+      unreadable: (why: string) => `Cannot read this document: ${why}.`,
+      notJson: (at: number) => `its text is not valid JSON (at character ${at.toLocaleString("en-US")})`,
+      tooDeep: (max: number) => `it is nested deeper than ${max.toLocaleString("en-US")} levels`,
       /** A closed document's row: its `_id`. */
       idSummary: (id: string) => `_id: ${id}`,
     },
@@ -3310,6 +3415,9 @@ export const strings = {
       copyCanonical: "Copy document (canonical Extended JSON)",
       copyShell: "Copy document (shell syntax)",
       copied: "Copied",
+      /** "Copy field path" says which form it copied. */
+      copiedDotted: "Copied the field path (dot notation)",
+      copiedSegments: "Copied the field path as a JSON array (names as strings, array indexes as numbers): dot notation cannot write it exactly",
       copyFailed: (message: string) => `Could not copy: ${message}`,
       filterFailed: (message: string) => `Could not filter on this value: ${message}`,
       /** Why the filter is off. */

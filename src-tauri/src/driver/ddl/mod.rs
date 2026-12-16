@@ -182,11 +182,14 @@ pub enum DdlNote {
     /// dropped column (PostgreSQL drops them without `CASCADE` and without a word).
     ConstraintsAffected { names: Vec<String> },
     /// The index of a UNIQUE (or EXCLUDE) constraint of the table is dropped with its
-    /// constraint (PostgreSQL `ALTER TABLE … DROP CONSTRAINT`): the constraint goes too.
+    /// constraint (PostgreSQL `ALTER TABLE … DROP CONSTRAINT`): the constraint goes too,
+    /// and on a partitioned table its copy and index on each of the `partitions` partitions
+    /// (every level; 0: the table is not partitioned or has none).
     ConstraintDropped {
         index: String,
         constraint: String,
         exclusion: bool,
+        partitions: u32,
     },
     /// A serial column changes type and the sequence it owns keeps its own (PostgreSQL:
     /// `ALTER COLUMN … TYPE` changes an identity's sequence, never a serial's): new values
@@ -930,6 +933,7 @@ mod tests {
                 index: "t_a_key".into(),
                 constraint: "t_a_key".into(),
                 exclusion: false,
+                partitions: 3,
             },
         ];
         let plan = DdlPlan {
@@ -951,7 +955,7 @@ mod tests {
                 {"kind": "sequenceTypeKept", "column": "id", "sequence": "t_id_seq",
                     "typeName": "integer"},
                 {"kind": "constraintDropped", "index": "t_a_key", "constraint": "t_a_key",
-                    "exclusion": false}
+                    "exclusion": false, "partitions": 3}
             ]
         });
         assert_eq!(serde_json::to_value(plan.preview()).unwrap(), preview_wire);
