@@ -217,11 +217,13 @@ Manager ou Secret Service), mais il n'a jamais été compilé ni lancé ailleurs
 14. **Mises à jour : `tauri-plugin-updater` appelé depuis Rust seulement**, aucune API JS
     (`@tauri-apps/plugin-updater` n'est pas ajouté), aucune permission pour le webview. Même
     modèle que `commands::file_pick`.
-15. **Flux : un `latest.json` statique, fichier de la GitHub Release**, lu à
-    `https://github.com/Cemoche/tablemax/releases/latest/download/latest.json`. « latest »
-    exclut les prereleases : une bêta n'est jamais proposée. La release est créée en brouillon,
-    tous les fichiers y sont déposés, puis elle est publiée : aucun instant où « latest » n'a pas
-    de `latest.json`.
+15. **Flux : un `latest.json` statique, fichier d'une release fixe `update-feed`**, lu à
+    `https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json` (amendement
+    2026-12-16, #871 : l'adresse « latest » de GitHub exclut les prereleases, une bêta n'y aurait
+    jamais été proposée). Chaque release, bêta ou stable, y dépose son `latest.json` après sa
+    publication, dans un job à part qu'on peut relancer, jamais pour une version plus basse que
+    celle du flux ; les paquets restent dans la release `v<version>` et signés par la clé du
+    propriétaire (voir 16).
 16. **La signature des mises à jour se fait dans le seul job `publish`, sur un tag, dans
     l'environnement GitHub `release`** (règle : tags `v*`), avec `pnpm tauri signer sign`. Les
     jobs de build n'ont jamais la clé (`createUpdaterArtifacts` reste `false` ; l'archive
@@ -247,9 +249,9 @@ Manager ou Secret Service), mais il n'a jamais été compilé ni lancé ailleurs
 
 ## 6. Le réseau : l'unique exception à « pas de contenu distant », et la capacité Tauri
 
-- **Ce qui part** : (1) un `GET https://github.com/Cemoche/tablemax/releases/latest/download/latest.json`
+- **Ce qui part** : (1) un `GET https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json`
   (redirigé par GitHub vers son CDN de fichiers) ; (2) seulement si l'utilisateur clique
-  « Install Update », un `GET` du fichier de mise à jour de sa plateforme, dans la même release.
+  « Install Update », un `GET` du fichier de mise à jour de sa plateforme, dans la release `v<version>` qu'il annonce.
 - **Quand** : (1) au plus une fois par 24 h si l'utilisateur a choisi « automatique », ou à
   chaque clic sur « Check Now » / « Check for Updates… ». Jamais avant sa réponse à la question
   du deuxième lancement, jamais en « off ».
