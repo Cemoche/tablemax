@@ -54,6 +54,18 @@ test("the ⌄ menu: New SQL query and Refresh; Escape closes it and gives the fo
   expect(useWorkspaces.getState().workspaces[0].tabs).toHaveLength(1);
 });
 
+test("New SQL query on a disconnected workspace opens no tab and offers to connect (#371)", async () => {
+  const off = { ...ws, status: "disconnected" as const };
+  useWorkspaces.setState({ workspaces: [off], queryTabAsk: null, connectRequest: null });
+  render(<SidebarFooter workspace={off} />);
+  await userEvent.click(screen.getByRole("button", { name: S.more }));
+  await userEvent.click(screen.getByRole("menuitem", { name: S.newQuery }));
+  expect(useWorkspaces.getState().workspaces[0].tabs).toHaveLength(0);
+  expect(useWorkspaces.getState().queryTabAsk).toEqual({ wsId: "w1", request: {} });
+  expect(useWorkspaces.getState().connectRequest).toBeNull();
+  useWorkspaces.setState({ queryTabAsk: null });
+});
+
 test("a second click on ⌄ closes its menu (Task 11)", async () => {
   render(<SidebarFooter workspace={ws} />);
   const more = screen.getByRole("button", { name: S.more });
@@ -146,8 +158,6 @@ test("a key-value workspace: + and the menu open a console (canOpenQueryTab); a 
 
 test("a document database's picker shows its statistics, read on hover and cancelled on leave", async () => {
   const T = strings.collectionStructure.tip;
-  useFlags.setState({ mongodb: true });
-  onTestFinished(() => useFlags.setState({ mongodb: false }));
   clearStatsTips();
   vi.mocked(ipc.documentsCancel).mockResolvedValue(undefined);
   const mongo: Workspace = {
@@ -187,8 +197,6 @@ test("a document database's picker shows its statistics, read on hover and cance
 });
 
 test("another database picked while the picker has the focus cancels the read and reads the new one", async () => {
-  useFlags.setState({ mongodb: true });
-  onTestFinished(() => useFlags.setState({ mongodb: false }));
   clearStatsTips();
   vi.mocked(ipc.documentsCancel).mockResolvedValue(undefined);
   vi.mocked(ipc.databaseStats).mockReturnValue(new Promise(() => {}));
@@ -210,8 +218,6 @@ test("another database picked while the picker has the focus cancels the read an
 });
 
 test("a SQL workspace's picker keeps its plain tooltip and reads nothing", async () => {
-  useFlags.setState({ mongodb: true });
-  onTestFinished(() => useFlags.setState({ mongodb: false }));
   render(<SidebarFooter workspace={ws} />);
   const picker = screen.getByRole("combobox", { name: S.schema });
   expect(picker).toHaveAttribute("data-tooltip", S.schema);

@@ -236,6 +236,7 @@ const AUTO_LIMIT = [
 
 // ---------------------------------------------------------------------------------------------
 
+/** @param {string | undefined} raw @param {string} what */
 function endpoint(raw, what) {
   if (!raw) throw new Error(`${what} is not set: eval "$(scripts/test-dbs.sh env)" first`);
   const u = new URL(raw);
@@ -248,6 +249,10 @@ const reader = endpoint(process.env.TABLEMAX_TEST_CLICKHOUSE_READER_URL, "TABLEM
 const writer = endpoint((process.env.TABLEMAX_TEST_CLICKHOUSE_URLS ?? "").split(",")[0], "TABLEMAX_TEST_CLICKHOUSE_URLS");
 const session = `corpus-${process.pid}-${Date.now()}`;
 
+/**
+ * @typedef {ReturnType<typeof endpoint>} Endpoint
+ * @param {Endpoint} ep @param {string} body @param {Record<string, string>} [params]
+ */
 async function send(ep, body, params = {}) {
   const qs = new URLSearchParams({ database: ep.database, ...params });
   const res = await fetch(`${ep.base}?${qs}`, {
@@ -258,10 +263,10 @@ async function send(ep, body, params = {}) {
   return { ok: res.ok, text: await res.text() };
 }
 
-/** Character offset of the 1-based UTF-8 byte position `pos` of `text`. */
+/** Character offset of the 1-based UTF-8 byte position `pos` of `text`. @param {string} text @param {number} pos */
 const charAt = (text, pos) => Buffer.from(text, "utf8").subarray(0, pos - 1).toString("utf8").length;
 
-/** Reads a server error: its code, and for a syntax error where it failed and on what. */
+/** Reads a server error: its code, and for a syntax error where it failed and on what. @param {string} text @param {string} sent */
 function readError(text, sent) {
   const code = Number(/^Code: (\d+)\./.exec(text)?.[1] ?? NaN);
   const m = /DB::Exception: (.*?)Syntax error( \(Multi-statements are not allowed\))?: failed at position (\d+) \(/s.exec(text);
@@ -280,8 +285,10 @@ function readError(text, sent) {
 /**
  * Where the server ends each statement of `sql`: it parses the whole text; "Multi-statements
  * are not allowed" at a `;` means a statement ended there, and the rest is sent again.
+ * @param {Endpoint} ep @param {string} sql @param {Record<string, string>} [params]
  */
 async function serverParts(ep, sql, params) {
+  /** @type {{ from: number, to: number, error?: { code: number, reason: string } }[]} */
   const parts = [];
   for (let from = 0; ; ) {
     const sent = sql.slice(from);
@@ -294,6 +301,7 @@ async function serverParts(ep, sql, params) {
       from = semi + 1;
       continue;
     }
+    /** @type {(typeof parts)[number]} */
     const last = { from, to: sql.length };
     if (err) {
       last.error = { code: err.code, reason: err.reason };
@@ -303,6 +311,8 @@ async function serverParts(ep, sql, params) {
     return parts;
   }
 }
+
+/** @typedef {{ rows?: string[], error?: number }} Run */
 
 const version = (await send(reader, "SELECT version()")).text.trim();
 const out = {
@@ -315,9 +325,13 @@ const out = {
     "autoLimit: the expected applyAutoLimit text (limit 3), with what the server returned for both texts.",
   ],
   server: version,
+  /** @type {{ group: string, sql: string, parts: Awaited<ReturnType<typeof serverParts>>, rows?: string[] }[]} */
   statements: [],
+  /** @type {{ quoted: string, name: string }[]} */
   names: [],
+  /** @type {{ literal: string, hex: string }[]} */
   literals: [],
+  /** @type {{ sql: string, rewritten: string, original: Run, result?: Run }[]} */
   autoLimit: [],
 };
 
@@ -350,16 +364,18 @@ for (const literal of LITERALS) {
   out.literals.push({ literal, hex: res.text.trim() });
 }
 
+/** @param {string} sql @returns {Promise<Run>} */
 const run = async (sql) => {
   const res = await send(reader, sql, { param_n: "4" });
   return res.ok ? { rows: res.text.split("\n").filter((l) => l !== "") } : { error: readError(res.text, sql).code };
 };
 for (const [sql, rewritten, totals] of AUTO_LIMIT) {
   const original = await run(sql);
+  /** @type {(typeof out.autoLimit)[number]} */
   const entry = { sql, rewritten, original };
   if (rewritten !== sql) {
     entry.result = await run(rewritten);
-    const accepted = (r) => r.error !== 62;
+    const accepted = (/** @type {Run} */ r) => r.error !== 62;
     if (accepted(original) && !accepted(entry.result)) throw new Error(`the server refuses ${JSON.stringify(rewritten)}`);
     const expected = original.rows && [...original.rows.slice(0, 3), ...(totals ? original.rows.slice(-1) : [])];
     if (expected && JSON.stringify(entry.result.rows) !== JSON.stringify(expected)) {

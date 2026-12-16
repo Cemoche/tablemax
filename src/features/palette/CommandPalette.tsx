@@ -8,6 +8,7 @@ import { isModalOpen } from "../../lib/shortcuts";
 import { strings } from "../../lib/strings";
 import type { ConnectionConfig } from "../../lib/types";
 import { useFocusTrap } from "../../lib/useModalFocus";
+import { resolveOpener } from "../../lib/useRestoreFocus";
 import { catalogKey, useCatalog } from "../../stores/catalog";
 import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
@@ -18,6 +19,7 @@ import { focusActiveTab, inUnfocusedPane, restoreFocus } from "../workspace/focu
 import { tabKindLabel, tabTitle } from "../workspace/tabInfo";
 import { type ActionCtx, visibleActions } from "./actions";
 import { rank } from "./fuzzy";
+import { StatusText } from "../chrome/StatusText";
 
 /** At most this many items are rendered per group (a 5 000-table schema stays fluid). */
 export const MAX_PER_GROUP = 200;
@@ -74,7 +76,8 @@ export function CommandPalette(props: Props) {
   const subRequest = useRef(0);
 
   const openPalette = (m: Mode) => {
-    returnFocus.current = document.activeElement;
+    // An open menu's item is about to vanish: its own opener is the element to come back to.
+    returnFocus.current = resolveOpener();
     setQuery("");
     setSub(null);
     setSubError(null);
@@ -343,7 +346,7 @@ function PaletteBody({
           {`${strings.palette.loadFailed}: ${catalogError}`}
         </p>
       )}
-      {catalogLoading && !tables && <p className="px-2 py-1 text-muted">{strings.palette.loading}</p>}
+      <StatusText text={catalogLoading && !tables ? strings.palette.loading : null} className="px-2 py-1 text-muted" />
     </Command.Group>
   );
 
@@ -377,9 +380,10 @@ function PaletteBody({
             {name === current && <span aria-hidden="true">✓</span>}
           </Command.Item>
         ))}
-        {sub === "database" && databases === null && !subError && (
-          <p className="px-2 py-1 text-muted">{strings.palette.loading}</p>
-        )}
+        <StatusText
+          text={sub === "database" && databases === null && !subError ? strings.palette.loading : null}
+          className="px-2 py-1 text-muted"
+        />
       </Command.Group>
     );
   } else {
@@ -473,7 +477,7 @@ function PaletteBody({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-bg/70 pt-[15vh]"
+      className="fixed inset-0 z-modal flex items-start justify-center bg-bg/70 pt-[15vh]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) close();
       }}
@@ -497,7 +501,7 @@ function PaletteBody({
           />
           <Command.List className="max-h-[50vh] overflow-y-auto p-1">
             {body}
-            {empty && !subError && <p className="px-2 py-3 text-muted">{strings.palette.empty}</p>}
+            <StatusText text={empty && !subError ? strings.palette.empty : null} className="px-2 py-3 text-muted" />
             {subError && (
               <p role="alert" className="px-2 py-1 text-danger-text">
                 {subError}

@@ -225,7 +225,7 @@ test("Escape answers the topmost question only, and not by its repeats", async (
   // Another question opens above (the window's close question): Escape is its own.
   const above = vi.fn();
   const top = render(
-    <ConfirmDialog title="Close?" message="m" confirmLabel="Close" cancelLabel="Keep" onConfirm={vi.fn()} onCancel={above} aboveDialogs />,
+    <ConfirmDialog title="Close?" message="m" confirmLabel="Close" cancelLabel="Keep" onConfirm={vi.fn()} onCancel={above} system />,
   );
   await userEvent.keyboard("{Escape}");
   expect(above).toHaveBeenCalledTimes(1);
@@ -304,4 +304,24 @@ test("plain statements are shown as they are, without the sentence about hidden 
   expect(screen.queryByText(strings.safety.hiddenCharsShown)).toBeNull();
   expect(document.querySelector("[data-hidden-char]")).toBeNull();
   expect(screen.getByText("delete from t").childNodes).toHaveLength(1);
+});
+
+test("is named by its title and described by the intro and the mode line, not the statements (ids unique when stacked)", () => {
+  const props = { connectionName: "Shop DB", envTag: "prod" as const, safeMode: "confirmWrites" as const, statements: stmts, flagged: [1], onRun: vi.fn(), onCancel: vi.fn() };
+  render(
+    <>
+      <ConfirmRunDialog {...props} />
+      <ConfirmRunDialog {...props} />
+    </>,
+  );
+  const [first, second] = screen.getAllByRole("dialog");
+  for (const dialog of [first, second]) {
+    expect(dialog).toHaveAccessibleName(strings.safety.dialogTitle);
+    const description = dialog.getAttribute("aria-describedby");
+    expect(description).toBeTruthy();
+    expect(dialog).toHaveAccessibleDescription(expect.stringContaining(strings.safety.dialogIntro("Shop DB", "PROD")));
+    expect(dialog).not.toHaveAccessibleDescription(expect.stringContaining("delete from t"));
+  }
+  expect(first.getAttribute("aria-labelledby")).not.toBe(second.getAttribute("aria-labelledby"));
+  expect(first.getAttribute("aria-describedby")).not.toBe(second.getAttribute("aria-describedby"));
 });
