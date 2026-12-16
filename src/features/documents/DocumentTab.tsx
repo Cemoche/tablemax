@@ -1,5 +1,6 @@
 import { ChevronLeft, ChevronRight, Lock } from "lucide-react";
-import { type KeyboardEvent, useCallback, useId, useMemo, useRef, useState } from "react";
+import { type KeyboardEvent, type Ref, useCallback, useId, useImperativeHandle, useMemo, useRef, useState } from "react";
+import { StatusText } from "../chrome/StatusText";
 import { useAction, useEffectiveShortcut } from "../../lib/keymap";
 import { ariaShortcut, formatShortcut } from "../../lib/platform";
 import { softDisabled } from "../../lib/softDisabled";
@@ -133,6 +134,24 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
     capture: true,
     stopPropagation: true,
   });
+  // #738: Alt+V cycles Table / JSON / Tree of the Data side (not in the Structure, whose switch
+  // is not on screen). Capture + stop, like the other view keys: the grid would take the letter
+  // as the start of a cell edit. The focus goes to the new view's segment, as an arrow key of
+  // the switch does (the grid or the list it was in is gone), and the new view is announced.
+  const docView = useDocumentTabs((s) => s.docViews[tabId] ?? "table");
+  const switchRef = useRef<DocViewSwitchHandle>(null);
+  const [viewNotice, setViewNotice] = useState("");
+  useAction(
+    "documents.cycleView",
+    () => {
+      if (structure) return;
+      const next = DOC_VIEWS[(DOC_VIEWS.indexOf(docView) + 1) % DOC_VIEWS.length];
+      useDocumentTabs.getState().setDocView(tabId, next);
+      switchRef.current?.focusView(next);
+      setViewNotice(S.viewMode.shown(DOC_VIEW_TEXT[next].label));
+    },
+    { skipInEditable: true, capture: true, stopPropagation: true },
+  );
   const [gridFocus, setGridFocus] = useState(0);
   // Explain of the page shown (a panel under the query bar) and export of the query (a dialog).
   const [explainOpen, setExplainOpen] = useState(false);
@@ -204,7 +223,6 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
     runDraft(draft);
   };
   // Table, JSON or Tree (Task 8), kept per tab and in the session; the value menu of all three.
-  const docView = useDocumentTabs((st) => st.docViews[tabId] ?? "table");
   const loaded = useLoadedDocs(workspaceId, object, d.page);
   const [menu, setMenu] = useState<MenuRequest | null>(null);
   const [valueNotice, setValueNotice] = useState<string | null>(null);
@@ -497,7 +515,7 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
           <button type="button" className={control} aria-haspopup="dialog" {...tip(S.export.buttonHint)} onClick={() => setExportOpen(true)}>
             {S.export.button}
           </button>
-          <DocViewSwitch view={docView} onView={(v) => useDocumentTabs.getState().setDocView(tabId, v)} />
+          <DocViewSwitch ref={switchRef} view={docView} onView={(v) => useDocumentTabs.getState().setDocView(tabId, v)} />
           {docView === "table" && (
           <div className="relative">
             <button
@@ -532,6 +550,7 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
         </div>
         )}
       </div>
+      <StatusText srOnly text={viewNotice} />
       {exportOpen && (
         <ExportDialog
           workspaceId={workspaceId}
@@ -558,8 +577,22 @@ const DOC_VIEW_TEXT: Record<DocView, { label: string; hint: string }> = {
  * stop, arrows (wrapping), Home / End. Alt+1 / Alt+2 stay the Data / Structure switch: the
  * Data side comes back in the view it was left in.
  */
-function DocViewSwitch({ view, onView }: { view: DocView; onView: (v: DocView) => void }) {
+interface DocViewSwitchHandle {
+  focusView: (view: DocView) => void;
+}
+
+function DocViewSwitch({
+  view,
+  onView,
+  ref,
+}: {
+  view: DocView;
+  onView: (v: DocView) => void;
+  ref?: Ref<DocViewSwitchHandle>;
+}) {
   const refs = useRef<Partial<Record<DocView, HTMLButtonElement | null>>>({});
+  useImperativeHandle(ref, () => ({ focusView: (v) => refs.current[v]?.focus() }), []);
+  const cycle = useEffectiveShortcut("documents.cycleView");
   const onKey = (e: KeyboardEvent<HTMLButtonElement>) => {
     if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
     const at = DOC_VIEWS.indexOf(view);
@@ -587,7 +620,8 @@ function DocViewSwitch({ view, onView }: { view: DocView; onView: (v: DocView) =
           role="radio"
           aria-checked={view === k}
           tabIndex={view === k ? 0 : -1}
-          {...tip(DOC_VIEW_TEXT[k].hint)}
+          {...tip(DOC_VIEW_TEXT[k].hint, formatShortcut(cycle))}
+          aria-keyshortcuts={ariaShortcut(cycle)}
           onClick={() => onView(k)}
           onKeyDown={onKey}
           className="rounded-[5px] px-2.5 text-text outline-none aria-checked:bg-accent-strong aria-checked:text-accent-contrast focus-visible:focus-ring-inset"

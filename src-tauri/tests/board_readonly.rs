@@ -829,3 +829,58 @@ async fn cancel_rolls_back_and_session_survives() {
         assert_eq!(int(&first(&out)), 3, "{}", t.label);
     }
 }
+
+/// MySQL / MariaDB: `completion_type` turns a plain `ROLLBACK` into `ROLLBACK AND CHAIN`
+/// (1: a new transaction opens at once) or `ROLLBACK RELEASE` (2: the server closes the
+/// session). Whatever the session's value, a run ends outside any transaction, on a
+/// session that is still open (#820).
+#[tokio::test]
+async fn rollback_ignores_completion_type() {
+    for t in targets(WIDGET_TIMEOUT).await {
+        if !t.is_mysql_family() {
+            continue;
+        }
+        // The probe sees an open transaction.
+        t.board.execute("START TRANSACTION").await.unwrap();
+        assert!(in_transaction(&t).await, "{}", t.label);
+        t.board.execute("ROLLBACK").await.unwrap();
+        assert!(!in_transaction(&t).await, "{}", t.label);
+        for completion_type in [0, 1, 2] {
+            let label = format!("{} completion_type = {completion_type}", t.label);
+            t.board
+                .execute(&format!("SET SESSION completion_type = {completion_type}"))
+                .await
+                .unwrap_or_else(|e| panic!("{label}: {}", e.message));
+            let out = t
+                .run_ok(&format!("SELECT count(*) FROM {}", t.table))
+                .await;
+            assert_eq!(int(&first(&out)), 3, "{label}");
+            assert!(!t.board.is_lost(), "{label}");
+            assert!(!in_transaction(&t).await, "{label}");
+            // Still open: the next run gets its rows.
+            let out = t
+                .run_ok(&format!("SELECT count(*) FROM {}", t.table))
+                .await;
+            assert_eq!(int(&first(&out)), 3, "{label}");
+        }
+    }
+}
+
+/// Whether the board session is inside a transaction, asked on the session itself.
+/// MariaDB has `@@in_transaction`. MySQL refuses to change the characteristics of the next
+/// transaction while one is open (error 1568); outside one, `SET TRANSACTION READ ONLY` is
+/// what the next run asks for anyway. (`information_schema.innodb_trx` does not list a
+/// read-only transaction that wrote nothing.)
+async fn in_transaction(t: &Target) -> bool {
+    let sql = if t.is(DriverKind::MariaDb) {
+        "SELECT @@in_transaction"
+    } else {
+        "SET TRANSACTION READ ONLY"
+    };
+    match t.board.execute(sql).await {
+        Ok(out) if t.is(DriverKind::MariaDb) => int(&first(&out)) != 0,
+        Ok(_) => false,
+        Err(e) if e.message.contains("while a transaction is in progress") => true,
+        Err(e) => panic!("{}: {sql}: {}", t.label, e.message),
+    }
+}
