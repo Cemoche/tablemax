@@ -1,5 +1,5 @@
 import { strings } from "./strings";
-import type { ConnectionConfig, EnvTag, SafeMode } from "./types";
+import type { Capabilities, ConnectionConfig, EnvTag, SafeMode } from "./types";
 
 /** What a connection without an explicit safe mode gets for its environment tag. */
 export const defaultSafeMode = (tag: EnvTag): SafeMode => (tag === "prod" ? "confirmWrites" : "off");
@@ -38,3 +38,11 @@ export const safeModeLabel = (mode: SafeMode): string =>
     confirmWrites: strings.safety.modeConfirmWrites,
     confirmAll: strings.safety.modeConfirmAll,
   })[mode];
+
+/**
+ * Whether "Confirm all queries" does anything on an engine with `caps`. It confirms the SQL
+ * statements and the key commands the backend gates; document reads (MongoDB, read only in
+ * this version) are never asked about, so the choice is not offered there (#754). The stored
+ * value is left as it is: only what is shown changes.
+ */
+export const confirmAllApplies = (caps: Pick<Capabilities, "documents">): boolean => !caps.documents;

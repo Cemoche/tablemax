@@ -369,6 +369,12 @@ interface WorkspacesState {
    */
   closeOtherTabs: (wsId: string, keepTabId: string) => void;
   /**
+   * Closes the tabs `tabIds` of a workspace: those without pending changes at once, those
+   * with some after ONE question for the set (`closeRequest` with `tabIds`; a single one
+   * asks about itself). Cancel keeps the dirty ones.
+   */
+  closeTabs: (wsId: string, tabIds: string[]) => void;
+  /**
    * Renames a tab to `title` trimmed; false (and nothing changes) when that is empty, or for
    * a board tab (named after its board, which is renamed in the board list).
    */
@@ -643,6 +649,15 @@ export function capabilitiesOf(w: Pick<Workspace, "capabilities" | "dialect" | "
   if (w.capabilities) return w.capabilities;
   if (w.dialect) return sqlCapabilities(w.dialect);
   return w.kind === "redis" ? keyValueCapabilities : documentCapabilities;
+}
+
+/**
+ * What a saved connection of `kind` offers before it has opened (the connection form, which has
+ * no workspace): the same rule as `capabilitiesOf` for a workspace that never connected.
+ */
+export function capabilitiesOfKind(kind: DriverKind): Capabilities {
+  const dialect: Dialect | null = kind === "mongoDb" || kind === "redis" ? null : kind === "mariaDb" ? "mySql" : kind;
+  return capabilitiesOf({ dialect, kind });
 }
 
 /**
@@ -1354,8 +1369,11 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     // at the reconnect, and its lock names the server).
     const tabs = get().workspaces.find((w) => w.id === newId)?.tabs ?? [];
     let kept: Tab[] = [];
+    // A table tab records its own server: it is moved only when that one is not the target (a
+    // connection pointed back at the original server unlocks the tab it had kept, #796). A tab
+    // with no record of its own (a diagram) follows the workspace's previous server.
     const moved = tabs.filter(
-      (t) => shownOfDatabase(t) && ((before !== null && before !== target) || (t.kind === "table" && t.target !== target)),
+      (t) => shownOfDatabase(t) && (t.kind === "table" ? t.target !== target : before !== null && before !== target),
     );
     if (moved.length > 0) {
       const { count } = usePendingChanges.getState();
@@ -1784,6 +1802,8 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
       }
       for (const id of others) doCloseTab(wsId, id);
     },
+
+    closeTabs: (wsId, tabIds) => closeTabsAsking(wsId, tabIds),
 
     renameTab: (wsId, tabId, title) => {
       const name = title.trim();

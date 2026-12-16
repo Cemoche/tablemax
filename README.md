@@ -542,8 +542,9 @@ how the server runs the query of the page, and **Export…** writes the document
 query or of the page to a JSON (relaxed or canonical Extended JSON) or CSV file.
 
 **Limits.** A page stops at a size limit (a very large document is loaded on demand), the
-count is capped on large collections, and every read has a server-side time limit. Safe
-mode has nothing to confirm here: nothing is written.
+count is capped on large collections, and every read has a server-side time limit.
+MongoDB is read only in this version, so the confirmations of safe mode do not apply to it:
+**Confirm all queries** is not offered on a MongoDB connection.
 
 ## Safe mode
 

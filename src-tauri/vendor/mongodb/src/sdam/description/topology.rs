@@ -387,6 +387,10 @@ impl TopologyDescription {
     /// already present in the cluster will be added, and servers in the cluster not present in the
     /// set will be removed.
     pub(crate) fn sync_hosts(&mut self, hosts: HashSet<ServerAddress>) {
+        // TableMax (#784): an SRV answer of more hosts than a topology holds is ignored.
+        if hosts.len() > crate::tablemax::MAX_SERVERS {
+            return;
+        }
         self.servers.retain(|host, _| hosts.contains(host));
         let mut new = vec![];
         for host in hosts {
@@ -452,6 +456,14 @@ impl TopologyDescription {
                     );
                 }
             }
+        }
+
+        // TableMax (#784): a member listing more hosts than a replica set has, or taking the
+        // topology past its bound, is a server in error; none of its hosts is added.
+        if let Some(error) = crate::tablemax::refuse_if_too_many(&self.servers, &server_description)
+        {
+            server_description =
+                ServerDescription::new_from_error(server_description.address, error);
         }
 
         // Replace the old info about the server with the new info.

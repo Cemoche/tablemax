@@ -208,8 +208,13 @@ pub const KEYMAP_COMBOS_MAX: usize = 4;
 /// A keymap entry lists the action's combinations, main one first (#156): one spec, or
 /// several separated by single spaces (no spec contains one), each valid
 /// (`is_valid_shortcut`), no two the same (modifiers in any order), at most
-/// `KEYMAP_COMBOS_MAX`. Mirrors `keymapEntrySpecs` in src/lib/keymapRegistry.ts.
+/// `KEYMAP_COMBOS_MAX`. The empty string alone is valid too (#432): the action has no
+/// shortcut (an absent entry means the defaults); a string of spaces is not empty and
+/// stays invalid. Mirrors `keymapEntrySpecs` in src/lib/keymapRegistry.ts.
 pub fn is_valid_keymap_entry(entry: &str) -> bool {
+    if entry.is_empty() {
+        return true;
+    }
     let specs: Vec<&str> = entry.split(' ').collect();
     if specs.len() > KEYMAP_COMBOS_MAX || !specs.iter().all(|s| is_valid_shortcut(s)) {
         return false;
@@ -1228,8 +1233,8 @@ mod tests {
             assert!(is_valid_keymap_entry(ok), "should accept {ok:?}");
         }
         for bad in [
-            "",
             " ",
+            "  ",
             "Mod+K ",
             " Mod+K",
             "Mod+K  Mod+J",
@@ -1249,6 +1254,34 @@ mod tests {
             s.clamped().keymap,
             BTreeMap::from([("tab.next".to_string(), "Ctrl+Tab Mod+J Mod+PageDown".to_string())])
         );
+    }
+
+    #[test]
+    fn an_empty_keymap_entry_means_no_shortcut_for_a_known_action() {
+        // #432: "" is valid (an absent entry is the defaults), a string of spaces is not.
+        assert!(is_valid_keymap_entry(""));
+        assert!(!is_valid_keymap_entry(" "));
+        let mut s = Settings::default();
+        s.keymap.insert("tab.next".into(), "".into());
+        s.keymap.insert("unknown.action".into(), "".into());
+        s.keymap.insert("query.new".into(), " ".into());
+        s.keymap.insert("editor.run".into(), "Mod+Shift+R".into());
+        let c = s.clamped();
+        assert_eq!(
+            c.keymap,
+            BTreeMap::from([
+                ("editor.run".to_string(), "Mod+Shift+R".to_string()),
+                ("tab.next".to_string(), "".to_string()),
+            ])
+        );
+        // Kept by a save / load round trip, and counted by the cap like any entry.
+        let dir = tempfile::tempdir().unwrap();
+        save(&path(&dir), &c).unwrap();
+        assert_eq!(load(&path(&dir)).keymap, c.keymap);
+        let all: BTreeMap<String, String> =
+            KEYMAP_ACTION_IDS.iter().map(|id| (id.to_string(), String::new())).collect();
+        assert_eq!(clean_keymap(all.clone(), KEYMAP_MAX_ENTRIES).len(), KEYMAP_ACTION_IDS.len());
+        assert_eq!(clean_keymap(all, 2).len(), 2);
     }
 
     #[test]
