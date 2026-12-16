@@ -644,8 +644,11 @@ impl JsonArrayWriter {
 /// place in the list (no other mode changes): the literals of such a file always double
 /// `\` ([`sql_literal`]), which is exact when `\` escapes. All are plain statements MySQL 8
 /// and MariaDB 10 / 11 accept, in ASCII (any client character set reads them), with no
-/// backslash and no double quote (`ANSI_QUOTES` reads them the same).
-pub const MYSQL_HEADER: &str = "SET @__tablemax_sql_mode = @@SESSION.sql_mode, \
+/// backslash and no double quote (`ANSI_QUOTES` reads them the same). Its first lines say,
+/// as comments, that a replay stopped halfway leaves those settings changed.
+pub const MYSQL_HEADER: &str = "-- These statements change the sql_mode, time zone and character sets of the session,\n\
+-- the end of the file puts them back. A replay that stops before the end leaves them changed.\n\
+SET @__tablemax_sql_mode = @@SESSION.sql_mode, \
 @__tablemax_time_zone = @@SESSION.time_zone, \
 @__tablemax_character_set_client = @@SESSION.character_set_client, \
 @__tablemax_character_set_results = @@SESSION.character_set_results, \
@@ -1765,7 +1768,7 @@ mod tests {
         // read the same in both modes.
         assert_eq!(
             MYSQL_HEADER,
-            "SET @__tablemax_sql_mode = @@SESSION.sql_mode, @__tablemax_time_zone = @@SESSION.time_zone, @__tablemax_character_set_client = @@SESSION.character_set_client, @__tablemax_character_set_results = @@SESSION.character_set_results, @__tablemax_collation_connection = @@SESSION.collation_connection;\nSET NAMES utf8mb4;\nSET SESSION time_zone = '+00:00';\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\n"
+            "-- These statements change the sql_mode, time zone and character sets of the session,\n-- the end of the file puts them back. A replay that stops before the end leaves them changed.\nSET @__tablemax_sql_mode = @@SESSION.sql_mode, @__tablemax_time_zone = @@SESSION.time_zone, @__tablemax_character_set_client = @@SESSION.character_set_client, @__tablemax_character_set_results = @@SESSION.character_set_results, @__tablemax_collation_connection = @@SESSION.collation_connection;\nSET NAMES utf8mb4;\nSET SESSION time_zone = '+00:00';\nSET SESSION sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@SESSION.sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','));\n\n"
         );
         // Every variable the header keeps, the footer gives back and clears.
         for var in [

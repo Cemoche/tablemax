@@ -451,7 +451,7 @@ fn spawn_stream(
 ) -> (JoinHandle<AppResult<u64>>, mpsc::Receiver<RowBatch>) {
     let (tx, rx) = mpsc::channel(cap);
     let s = s.clone();
-    let task = tokio::spawn(async move { s.stream_rows(&stmt, tx).await });
+    let task = tokio::spawn(async move { s.stream_rows(&stmt, tx.into()).await });
     (task, rx)
 }
 
