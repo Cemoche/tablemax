@@ -72,7 +72,7 @@ describe("bundled JetBrains Mono faces (src/main.tsx)", () => {
     for (const f of faces) {
       expect(f.display).toBe("swap");
       const woff2 = f.urls.find((u) => u.endsWith(".woff2"));
-      expect(woff2, f.file).toBeDefined();
+      if (woff2 === undefined) throw new Error(`${f.file}: no woff2 url in the face`);
       expect(existsSync(join(pkg, woff2)), `${f.file}: ${woff2}`).toBe(true);
       expect(f.urls.every((u) => u.startsWith("./files/")), "no remote font URL").toBe(true);
     }
