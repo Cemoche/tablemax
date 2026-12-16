@@ -368,6 +368,53 @@ async fn mysql_unknown_database_is_not_found() {
     }
 }
 
+/// #714: a server refusal met while connecting is a `Connection` error, not a `Query`: a
+/// user over its `MAX_USER_CONNECTIONS` (1203 on MySQL, 1226 on MariaDB), and an account
+/// with no right on the database it connects to (1044). Only the throwaway account is
+/// limited: the global `max_connections` is shared with every other test, so 1040 is
+/// covered by the unit tests and the fake server (`mysql_auth_plugins.rs`).
+#[tokio::test]
+async fn mysql_refusals_while_connecting_are_connection_errors() {
+    for (url, kind) in targets() {
+        let root = connect_mysql(&params_from_url(&url, kind)).await.unwrap();
+        let user = TestUser {
+            root: params_from_url(&url, kind),
+            name: format!("l_{}", &unique_schema()[2..14]),
+        };
+        root.execute(&format!(
+            "CREATE USER '{}'@'%' IDENTIFIED BY 'limit-pass-1' WITH MAX_USER_CONNECTIONS 1",
+            user.name
+        ))
+        .await
+        .unwrap();
+        let mut p = params_from_url(&url, kind);
+        let database = p.database.clone();
+        p.user = user.name.clone();
+        p.password = Some("limit-pass-1".into());
+        p.database = None;
+        let first = connect_mysql(&p).await.unwrap();
+        let second = connect_mysql(&p).await.err().expect("over the limit");
+        assert_eq!(second.kind, ErrorKind::Connection, "{}", second.message);
+        assert!(
+            matches!(second.code, Some(1203 | 1226)),
+            "{:?} {}",
+            second.code,
+            second.message
+        );
+        first.close().await.unwrap();
+        // The same account, no longer over its limit, has no right on the test database.
+        p.database = database;
+        let denied = connect_mysql(&p).await.err().expect("no grant");
+        assert_eq!(denied.kind, ErrorKind::Connection, "{}", denied.message);
+        assert_eq!(denied.code, Some(1044), "{}", denied.message);
+        // Its password is right: a wrong one is still an authentication error.
+        p.password = Some("definitely-wrong".into());
+        let wrong = connect_mysql(&p).await.err().expect("wrong password");
+        assert_eq!(wrong.kind, ErrorKind::Auth, "{}", wrong.message);
+        root.close().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn mysql_unreachable_host_is_connection_error() {
     let (url, kind) = targets().remove(0);
@@ -2438,5 +2485,72 @@ async fn mysql_apply_with_a_failed_lock_wait_restore_loses_the_session() {
         assert!(s.is_lost(), "{kind:?}: kept with the commit's lock wait");
         let e = s.execute("select 1").await.unwrap_err();
         assert_eq!(e.kind, ErrorKind::ConnectionLost, "{kind:?}");
+    }
+}
+
+/// `completion_type` turns a plain `COMMIT` / `ROLLBACK` into `AND CHAIN` (1: a new
+/// transaction opens at once) or `RELEASE` (2: the server closes the session). A grid
+/// commit ends its own transaction whatever the session's value: the session is left
+/// outside any transaction and open, after a `COMMIT` and after a `ROLLBACK` (#820).
+#[tokio::test]
+async fn mysql_apply_ignores_completion_type() {
+    for (url, kind) in targets() {
+        let (s, g) = open(&url, kind).await;
+        let n = &g.name;
+        s.execute(&format!("create table `{n}`.t(a int primary key)"))
+            .await
+            .unwrap();
+        let insert = |v: i64| tablemax_lib::driver::query::Statement {
+            sql: format!("insert into `{n}`.t values ({v})"),
+            params: vec![],
+        };
+        // The probe sees an open transaction.
+        s.execute("START TRANSACTION").await.unwrap();
+        assert!(mysql_in_transaction(s.as_ref(), kind).await, "{url}");
+        s.execute("ROLLBACK").await.unwrap();
+        assert!(!mysql_in_transaction(s.as_ref(), kind).await, "{url}");
+        for completion_type in [0, 1, 2] {
+            let label = format!("{url} completion_type = {completion_type}");
+            s.execute(&format!("SET SESSION completion_type = {completion_type}"))
+                .await
+                .unwrap_or_else(|e| panic!("{label}: {}", e.message));
+            // COMMIT.
+            let fresh = 10 * completion_type;
+            assert!(s.apply(&[insert(fresh)], &[false]).await.unwrap().applied, "{label}");
+            assert!(!s.is_lost(), "{label}: commit");
+            assert!(!mysql_in_transaction(s.as_ref(), kind).await, "{label}: commit");
+            // ROLLBACK: the second row is a duplicate.
+            let out = s
+                .apply(&[insert(fresh + 1), insert(fresh)], &[false, false])
+                .await;
+            assert!(!out.is_ok_and(|o| o.applied), "{label}: duplicate");
+            assert!(!s.is_lost(), "{label}: rollback");
+            assert!(!mysql_in_transaction(s.as_ref(), kind).await, "{label}: rollback");
+        }
+        let rs = s
+            .execute(&format!("select count(*) from `{n}`.t"))
+            .await
+            .unwrap();
+        assert_eq!(only(rs.result.as_ref().unwrap())[0], CellValue::Int(3), "{url}");
+    }
+}
+
+/// Whether the session is inside a transaction, asked on the session itself. MariaDB has
+/// `@@in_transaction`. MySQL refuses to change the characteristics of the next transaction
+/// while one is open (error 1568); outside one, `SET TRANSACTION ISOLATION LEVEL
+/// REPEATABLE READ` only restates the default. (`information_schema.innodb_trx` does not
+/// list a transaction that wrote nothing.)
+async fn mysql_in_transaction(s: &dyn Session, kind: DriverKind) -> bool {
+    let mariadb = kind == DriverKind::MariaDb;
+    let sql = if mariadb {
+        "SELECT @@in_transaction"
+    } else {
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+    };
+    match s.execute(sql).await {
+        Ok(rs) if mariadb => only(rs.result.as_ref().unwrap())[0] != CellValue::Int(0),
+        Ok(_) => false,
+        Err(e) if e.message.contains("while a transaction is in progress") => true,
+        Err(e) => panic!("{sql}: {}", e.message),
     }
 }

@@ -578,7 +578,8 @@ export interface IndexInfo {
   definition: string | null;
   /**
    * What needs the index, so that `DROP INDEX` alone is refused (driver/meta.rs IndexOwner);
-   * null: nothing does, or the engine does not say (read on PostgreSQL only).
+   * null: nothing does, or the engine does not say. PostgreSQL: what the catalog says; MySQL /
+   * MariaDB and SQLite: `foreignKey` only, on the one index of the table a foreign key can use (#668).
    */
   owner: IndexOwner | null;
 }
@@ -706,8 +707,8 @@ export type DdlNote =
   /** SQLite rebuild: these retyped columns' values are stored as their new type converts them
    * (type affinity), and a value a STRICT type cannot store fails the commit. */
   | { kind: "valuesConverted"; columns: string[] }
-  /** The index of a UNIQUE (or EXCLUDE) constraint is dropped with its constraint (PostgreSQL DROP CONSTRAINT). */
-  | { kind: "constraintDropped"; index: string; constraint: string; exclusion: boolean };
+  /** The index of a UNIQUE (or EXCLUDE) constraint is dropped with its constraint (PostgreSQL DROP CONSTRAINT), and its copy on each of `partitions` partitions of a partitioned table (0: none). */
+  | { kind: "constraintDropped"; index: string; constraint: string; exclusion: boolean; partitions: number };
 
 /** The exact SQL a structure commit runs (never executed by the preview). */
 export interface StructurePreview {
