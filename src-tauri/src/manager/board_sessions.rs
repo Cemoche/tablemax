@@ -33,7 +33,7 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 
 use super::{
-    CANCEL_TIMEOUT, RECONNECT_RUNNING, SessionManager, SqlSession, State, begin_batch,
+    BatchCtl, CANCEL_TIMEOUT, RECONNECT_RUNNING, SessionManager, SqlSession, State, begin_batch,
     close_bounded, request_cancel, shutdown_sql, workspace_not_found,
 };
 use crate::boards;
@@ -335,7 +335,8 @@ impl SessionManager {
     ///    to another database) → `ConnectionLost` [`BOARD_SESSION_CLOSED`];
     /// 6. `readonly::run` with the manager's time limit; at [`backstop_after`] the existing
     ///    cancel is sent ([`Self::cancel`]'s path) and the run is still awaited, never
-    ///    dropped, so its `ROLLBACK` always goes out.
+    ///    dropped, so its `ROLLBACK` always goes out. Cancels stop once the query returned
+    ///    (`readonly::run_marked`): a re-send would only refuse that `ROLLBACK`.
     ///
     /// Errors: a cancel asked through [`Self::cancel`] stays `Cancelled`; one nobody asked
     /// for (the server's time limit, the backstop) and a MySQL / MariaDB time-limit error
@@ -389,7 +390,7 @@ impl SessionManager {
         }
         let fired = Arc::new(AtomicBool::new(false));
         let result = self
-            .run_until_closed(session_id, &entry, sql, fired.clone())
+            .run_until_closed(session_id, &entry, sql, &ctl, fired.clone())
             .await;
         ctl.in_statement.store(false, SeqCst);
         let error = match result {
@@ -447,12 +448,16 @@ impl SessionManager {
         session_id: &str,
         entry: &Arc<SqlSession>,
         sql: &str,
+        ctl: &Arc<BatchCtl>,
         fired: Arc<AtomicBool>,
     ) -> AppResult<StatementOutcome> {
         let timeout = self.widget_timeout;
-        let (session, text) = (entry.session.clone(), sql.to_string());
-        let mut run =
-            tokio::spawn(async move { readonly::run(session.as_ref(), &text, timeout).await });
+        let (session, text, ctl) = (entry.session.clone(), sql.to_string(), ctl.clone());
+        // `in_statement` is cleared once the query returned, before its `ROLLBACK`: from
+        // then on the cancel loops stop re-sending (#688).
+        let mut run = tokio::spawn(async move {
+            readonly::run_marked(session.as_ref(), &text, timeout, &ctl.in_statement).await
+        });
         let backstop = async {
             tokio::time::sleep(backstop_after(timeout)).await;
             fired.store(true, SeqCst);
