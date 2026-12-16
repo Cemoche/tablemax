@@ -55,6 +55,11 @@ export interface AppError {
    */
   host?: string;
   /**
+   * hostKeyChanged only: the known_hosts entry holding the conflicting key, "<file>:<line>"
+   * (OpenSSH's "Offending key in …"). Absent on every other error.
+   */
+  offending?: string;
+  /**
    * An `invalid` board save (`boardSave`) only: the id of the widget the message is
    * about (for two widgets that overlap, the later one). Absent on every other error.
    */

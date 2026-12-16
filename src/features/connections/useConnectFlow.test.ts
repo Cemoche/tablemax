@@ -375,6 +375,20 @@ test("a changed host key names the server", async () => {
   expect(strings.ssh.hostKeyChanged(FP, "10.0.0.5:2222")).toContain("10.0.0.5:2222");
 });
 
+test("a changed host key names the known_hosts line holding the other key", async () => {
+  const offending = "/home/demo/.ssh/known_hosts:3";
+  const run = vi.fn().mockRejectedValue({ kind: "hostKeyChanged", message: FP, host: "db:22", offending });
+  const { result } = renderHook(() => useConnectFlow(run));
+  await act(async () => {
+    await expect(result.current.start(none, "ctx")).rejects.toEqual({
+      kind: "hostKeyChanged",
+      message: strings.ssh.hostKeyChanged(FP, "db:22", offending),
+    });
+  });
+  expect(strings.ssh.hostKeyChanged(FP, "db:22", offending)).toContain(offending);
+  expect(strings.ssh.hostKeyChanged(FP, "db:22")).not.toContain("offending");
+});
+
 test("a rejected SSH password prompts for it again", async () => {
   const run = vi
     .fn()

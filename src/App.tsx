@@ -296,7 +296,7 @@ function App() {
         void open(cfg, null, null, err);
         return;
       }
-      const message = isHostKeyChanged(err) ? strings.ssh.hostKeyChanged(err.message, err.host) : err.message;
+      const message = isHostKeyChanged(err) ? strings.ssh.hostKeyChanged(err.message, err.host, err.offending) : err.message;
       setConnectError({ connectionId, message });
     }
   };

@@ -483,8 +483,8 @@ export const strings = {
     fingerprint: "Fingerprint",
     trust: "Trust and connect",
     cancel: "Cancel",
-    hostKeyChanged: (fingerprint: string, host?: string) =>
-      `The SSH host key${host ? ` of ${host}` : ""} has changed: the server sent ${fingerprint}, which differs from the key in known_hosts. The server may have been reinstalled, or someone may be intercepting the connection. Check the fingerprint with the server administrator before editing known_hosts.`,
+    hostKeyChanged: (fingerprint: string, host?: string, offending?: string) =>
+      `The SSH host key${host ? ` of ${host}` : ""} has changed: the server sent ${fingerprint}, which differs from the key in known_hosts${offending ? ` (offending key at ${offending})` : ""}. The server may have been reinstalled, or someone may be intercepting the connection. Check the fingerprint with the server administrator before editing known_hosts.`,
   },
   workspace: {
     openFailed: "Could not open the workspace",

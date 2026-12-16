@@ -938,6 +938,15 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
   expect(done).toEqual({ applied: true, failedIndex: null, error: null, committed: 0 });
 });
 
+// error.rs host_is_serialized_only_when_set (the same literal JSON).
+test("a changed host key carries the offending known_hosts line", () => {
+  const e: AppError = JSON.parse(
+    '{"kind":"hostKeyChanged","message":"SHA256:x","host":"db.example:22","offending":"/home/demo/.ssh/known_hosts:3"}',
+  );
+  expect(Object.keys(e).sort()).toEqual(["host", "kind", "message", "offending"]);
+  expect(e.offending).toBe("/home/demo/.ssh/known_hosts:3");
+});
+
 // manager.rs structure_refusals_name_nothing_and_keep_their_wire_shape (the same literal JSON).
 test("structure commit refusals", () => {
   const changed: AppError = JSON.parse(
