@@ -68,8 +68,8 @@ use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Error as MyError, Row};
 
 use super::{
-    Inner, Modes, MySession, Tok, absorb_reread, extra_generated, extra_has, from_rows, lex,
-    map_err, refusal, unsafe_client_charset,
+    Inner, Modes, MySession, Tok, absorb_reread, drop_on, extra_generated, extra_has, from_rows,
+    lex, map_err, refusal, retry, unsafe_client_charset,
 };
 use crate::driver::ddl::mysql::{MyColumnDef, MyContext, unquote_mariadb_default};
 use crate::driver::ddl::{
@@ -1702,6 +1702,9 @@ impl MySession {
             }
             Err(e) => Err(e),
         };
+        // Nothing a cancel should stop is sent any more: a `KILL QUERY` could only refuse
+        // the restore (#815). `structure_apply` ends the sequence again (a no-op then).
+        self.end_sequence(seq).await;
         self.restore_lock_wait(conn, state.lock_wait_timeout).await;
         out
     }
@@ -1749,23 +1752,21 @@ impl MySession {
         })
     }
 
-    /// Puts the session's own `lock_wait_timeout` back, retried once (a late `KILL QUERY`
-    /// may interrupt the first attempt). A session that keeps the short bound would make
-    /// every later statement of the user's fail early on a lock: when both attempts fail it
-    /// is marked lost, and `structure_apply` drops its connection.
+    /// Puts the session's own `lock_wait_timeout` back, sent again while a late `KILL QUERY`
+    /// refuses it ([`retry::until_through`]). A session that keeps the short bound would
+    /// make every later statement of the user's fail early on a lock: when it does not get
+    /// through it is marked lost, and `structure_apply` drops its connection.
     async fn restore_lock_wait(&self, conn: &mut Conn, secs: u64) {
-        let sql = format!("SET SESSION lock_wait_timeout = {secs}");
-        for _ in 0..2 {
-            if self.lost.load(Ordering::SeqCst) {
-                return;
-            }
-            match conn.query_drop(sql.as_str()).await {
-                Ok(()) => return,
-                Err(e) if map_err(&e, true).kind == ErrorKind::ConnectionLost => break,
-                Err(_) => {}
-            }
+        if self.lost.load(Ordering::SeqCst) {
+            return;
         }
-        self.lost.store(true, Ordering::SeqCst);
+        let sql = format!("SET SESSION lock_wait_timeout = {secs}");
+        if retry::until_through(conn, &sql, |c, t| Box::pin(drop_on(c, t)))
+            .await
+            .is_err()
+        {
+            self.lost.store(true, Ordering::SeqCst);
+        }
     }
 }
 

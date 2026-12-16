@@ -3,19 +3,18 @@
 //! Every test creates its own schema (and role) under a unique name: the server is shared.
 
 mod common;
+#[path = "common/pg_refuser.rs"]
+mod pg_refuser;
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, Instant};
 
-use common::{params_from_url, pg_urls, ssl, unique_schema};
+use common::{params_from_url, pg_urls, unique_schema};
+use pg_refuser::{Refused, Refuser};
 use tablemax_lib::driver::graph::{GraphColumn, GraphLimits, GraphLink, GraphTable, SchemaGraph};
 use tablemax_lib::driver::postgres::{ROLLBACK_ATTEMPTS, connect_postgres};
-use tablemax_lib::driver::tls::SslMode;
 use tablemax_lib::driver::{ConnectParams, DriverKind, Session};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
 use tablemax_lib::error::{AppError, ErrorKind};
 use tablemax_lib::value::CellValue;
 
@@ -1537,220 +1536,6 @@ async fn cancel_leaves_no_transaction_behind() {
         assert_eq!(db.graph().await.tables.len(), 40);
         db.close().await;
     }
-}
-
-/// The statement a [`Refuser`] answers itself, as the server answers a statement that
-/// a query-cancel interrupt reached (57014 "due to user request").
-#[derive(Clone, Copy)]
-enum Refused {
-    /// `ROLLBACK`, inside the read's failed transaction (it stays open). On a busy server
-    /// that happens to two `ROLLBACK`s in a row (#676): a request still on its way when
-    /// the read's statement failed lands on the next statement, and the server signals
-    /// the backend twice per request.
-    Rollback,
-    /// The read's first statement (its transaction probe), outside any transaction.
-    /// PostgreSQL answers so when the session's own `statement_timeout` fires while the
-    /// statement is parsed (#686): the timeout is re-armed for the statement and its
-    /// "timed out" mark cleared, so the pending interrupt reads as a user's cancel.
-    Probe,
-    /// The message that opens the read's transaction, refused at its `BEGIN` (no
-    /// transaction opened), as a statement timeout can be at its parse, like `Probe`.
-    Begin,
-}
-
-impl Refused {
-    /// The body of a simple query (`Q`) message this refusal answers.
-    fn matches(self, body: &[u8]) -> bool {
-        match self {
-            Self::Rollback => body == b"ROLLBACK\0",
-            Self::Probe => body.starts_with(b"SELECT pg_catalog.now() OPERATOR(pg_catalog.=)"),
-            Self::Begin => body.starts_with(b"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY;"),
-        }
-    }
-
-    /// The transaction status of the `ReadyForQuery` after the error.
-    fn status(self) -> u8 {
-        match self {
-            Self::Rollback => b'E',
-            Self::Probe | Self::Begin => b'I',
-        }
-    }
-}
-
-/// A relay to the server that answers the next `refuse` statements of one kind
-/// ([`Refused`]) itself with the server's cancel reply, and passes everything else on:
-/// what happens on a busy server once in a while, every time. Plain text only (TLS off).
-struct Refuser {
-    port: u16,
-    refuse: Arc<AtomicUsize>,
-    hold: Arc<Hold>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-/// When `held`, a refusal waits for `release` before it is written, after telling `seen`:
-/// the test acts while the statement is, for the client, still running.
-#[derive(Default)]
-struct Hold {
-    held: std::sync::atomic::AtomicBool,
-    /// The refusal is worded as a statement timeout by a server whose `lc_messages` is not
-    /// English (#717), instead of the English cancel.
-    translated: std::sync::atomic::AtomicBool,
-    seen: tokio::sync::Notify,
-    release: tokio::sync::Notify,
-}
-
-impl Refuser {
-    async fn start(server: &ConnectParams, what: Refused) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let refuse = Arc::new(AtomicUsize::new(0));
-        let hold = Arc::new(Hold::default());
-        let upstream = (server.host.clone(), server.port);
-        let (left, holding) = (refuse.clone(), hold.clone());
-        let task = tokio::spawn(async move {
-            // The session's connection, then any cancel request: each relayed alike.
-            while let Ok((client, _)) = listener.accept().await {
-                let server = TcpStream::connect(upstream.clone()).await.unwrap();
-                tokio::spawn(Self::relay(
-                    client,
-                    server,
-                    what,
-                    left.clone(),
-                    holding.clone(),
-                ));
-            }
-        });
-        Self {
-            port,
-            refuse,
-            hold,
-            task,
-        }
-    }
-
-    /// `server` with the relay's address, TLS off.
-    fn params(&self, server: &ConnectParams) -> ConnectParams {
-        ConnectParams {
-            host: "127.0.0.1".into(),
-            port: self.port,
-            ssl: ssl(SslMode::Disable, None),
-            ..server.clone()
-        }
-    }
-
-    /// The next `n` statements of the relay's kind are refused.
-    fn refuse(&self, n: usize) {
-        self.refuse.store(n, SeqCst);
-    }
-
-    /// Refusals not used yet.
-    fn left(&self) -> usize {
-        self.refuse.load(SeqCst)
-    }
-
-    async fn relay(
-        client: TcpStream,
-        server: TcpStream,
-        what: Refused,
-        refuse: Arc<AtomicUsize>,
-        hold: Arc<Hold>,
-    ) {
-        let (mut from_client, to_client) = client.into_split();
-        let (mut from_server, mut to_server) = server.into_split();
-        let to_client = Arc::new(tokio::sync::Mutex::new(to_client));
-        let back = to_client.clone();
-        // The server is silent whenever a refusal is written: in this test the read's
-        // single-row responses are flushed whole at Sync, so the client sends its next
-        // statement only after a complete response, and the relay relies on that (the
-        // client library pipelines in general).
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; 64 * 1024];
-            while let Ok(n) = from_server.read(&mut buf).await {
-                if n == 0 || back.lock().await.write_all(&buf[..n]).await.is_err() {
-                    break;
-                }
-            }
-            let _ = back.lock().await.shutdown().await;
-        });
-        // Startup packet: its length (itself included), then the body; no type byte.
-        let Ok(len) = from_client.read_u32().await else {
-            return;
-        };
-        let mut body = vec![0u8; len as usize - 4];
-        if from_client.read_exact(&mut body).await.is_err() {
-            return;
-        }
-        let _ = to_server.write_u32(len).await;
-        let _ = to_server.write_all(&body).await;
-        // Then messages: a type byte, a length (itself included), the body.
-        while let Ok(kind) = from_client.read_u8().await {
-            let Ok(len) = from_client.read_u32().await else {
-                break;
-            };
-            let mut body = vec![0u8; len as usize - 4];
-            if from_client.read_exact(&mut body).await.is_err() {
-                break;
-            }
-            let refused = kind == b'Q'
-                && what.matches(&body)
-                && refuse
-                    .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
-                    .is_ok();
-            if refused {
-                if hold.held.load(SeqCst) {
-                    hold.seen.notify_one();
-                    hold.release.notified().await;
-                }
-                let _ = to_client
-                    .lock()
-                    .await
-                    .write_all(&cancelled_reply(what.status(), hold.translated.load(SeqCst)))
-                    .await;
-                continue;
-            }
-            let mut msg = vec![kind];
-            msg.extend_from_slice(&len.to_be_bytes());
-            msg.extend_from_slice(&body);
-            if to_server.write_all(&msg).await.is_err() {
-                break;
-            }
-        }
-        let _ = to_server.shutdown().await;
-    }
-}
-
-impl Drop for Refuser {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-/// What the server sends for a statement a query-cancel interrupt reached: `ErrorResponse`
-/// 57014, then `ReadyForQuery` with the transaction `status` (`E`: a failed transaction,
-/// `I`: none). `translated`: the French wording of a statement timeout (same code).
-fn cancelled_reply(status: u8, translated: bool) -> Vec<u8> {
-    let message = if translated {
-        "annulation de la requête à cause du délai écoulé pour l'exécution de l'instruction"
-    } else {
-        "canceling statement due to user request"
-    };
-    let mut fields = Vec::new();
-    for (code, value) in [
-        (b'S', "ERROR"),
-        (b'V', "ERROR"),
-        (b'C', "57014"),
-        (b'M', message),
-    ] {
-        fields.push(code);
-        fields.extend_from_slice(value.as_bytes());
-        fields.push(0);
-    }
-    fields.push(0);
-    let mut reply = vec![b'E'];
-    reply.extend_from_slice(&(fields.len() as u32 + 4).to_be_bytes());
-    reply.extend_from_slice(&fields);
-    reply.extend_from_slice(&[b'Z', 0, 0, 0, 5, status]);
-    reply
 }
 
 /// A `ROLLBACK` refused as cancelled leaves the transaction open on a link that works:

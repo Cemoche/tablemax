@@ -77,16 +77,30 @@ pub fn run() {
                 stderr::notice(&format!("tablemax: could not make private: {problem}"));
             }
             settings::remove_stale_temp_files(&dir);
-            let store = ConnectionStore::open(&dir.join("app.db"))?;
-            if let Some(from) = moved_from
-                && let Err(e) = migrate::rebase_sqlite_paths(&store, &from, &dir)
-            {
-                stderr::notice(&format!("tablemax: could not update SQLite paths after the move: {}", e.message));
+            // A data folder that cannot be written (read-only, full disk, locked, unreadable
+            // store) does not stop the app (#593): the store opens read-only, or empty, refuses
+            // every change, and the first window says why (`data_folder_notice`).
+            let store = ConnectionStore::open_or_degraded(&dir.join("app.db"))?;
+            if let Some(problem) = store.problem() {
+                stderr::notice(&format!(
+                    "tablemax: the data folder {} cannot be written ({problem:?}): nothing will be saved this session",
+                    dir.display()
+                ));
             }
-            // Before any command: the saved queries of a connection delete the app did not
-            // live to finish go back to their connection, or away with it.
-            for problem in saved_queries::recover_parked(&dir.join("queries"), |id| store.exists(id)) {
-                stderr::notice(&format!("tablemax: could not recover saved queries: {problem}"));
+            // Both rewrite what the store lists: only on a store that can be written (an empty
+            // stand-in for an unreadable one would have every parked query deleted). They run
+            // at the next start that can.
+            if store.problem().is_none() {
+                if let Some(from) = moved_from
+                    && let Err(e) = migrate::rebase_sqlite_paths(&store, &from, &dir)
+                {
+                    stderr::notice(&format!("tablemax: could not update SQLite paths after the move: {}", e.message));
+                }
+                // Before any command: the saved queries of a connection delete the app did not
+                // live to finish go back to their connection, or away with it.
+                for problem in saved_queries::recover_parked(&dir.join("queries"), |id| store.exists(id)) {
+                    stderr::notice(&format!("tablemax: could not recover saved queries: {problem}"));
+                }
             }
             let known_hosts = KnownHosts {
                 system: app
@@ -131,6 +145,7 @@ pub fn run() {
             commands::connections_list,
             commands::connection_save,
             commands::connections_repair_notice,
+            commands::data_folder_notice,
             commands::connection_delete,
             commands::connection_test,
             commands::workspace_open,
