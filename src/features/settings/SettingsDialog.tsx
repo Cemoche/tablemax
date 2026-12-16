@@ -26,6 +26,8 @@ import { useModalFocus } from "../../lib/useModalFocus";
 import type { Settings, ThemeSetting } from "../../lib/types";
 import { useFlags } from "../../stores/flags";
 import { useSettings } from "../../stores/settings";
+import { type CheckOutcome, useUpdates } from "../../stores/updates";
+import { StatusText } from "../chrome/StatusText";
 import { engineOffers, useWorkspaces } from "../../stores/workspaces";
 import {
   INTERFACE_SCALE_PERCENTS,
@@ -606,6 +608,74 @@ function KeymapGroup({
   );
 }
 
+/**
+ * General → Updates: the automatic check ("auto" checked; "ask" and "off" not; a change
+ * answers the question of the second launch too), Check Now, and when the last check was.
+ * An update found opens the update dialog over the settings.
+ */
+function UpdatesGroup() {
+  const U = strings.updates;
+  const policy = useSettings((s) => s.settings.updateCheck);
+  const update = useSettings((s) => s.update);
+  const lastCheck = useUpdates((s) => s.status?.lastCheck ?? null);
+  const [checking, setChecking] = useState(false);
+  const [result, setResult] = useState<CheckOutcome | null>(null);
+  useEffect(() => {
+    void useUpdates
+      .getState()
+      .loadStatus()
+      .catch(() => {});
+  }, []);
+  const checkNow = async () => {
+    setChecking(true);
+    setResult(null);
+    try {
+      setResult(await useUpdates.getState().checkNow({ dialog: false }));
+    } finally {
+      setChecking(false);
+    }
+  };
+  const said = checking ? U.checking : result?.kind === "upToDate" ? U.upToDate(result.version) : null;
+  return (
+    <Group title={U.group}>
+      <Row>
+        <label className="flex h-7 items-center gap-2">
+          <input
+            type="checkbox"
+            checked={policy === "auto"}
+            aria-describedby="settings-update-check-hint"
+            onChange={(e) => {
+              useUpdates.getState().dismissQuestion();
+              void update({ updateCheck: e.target.checked ? "auto" : "off" });
+            }}
+            className={focusRing}
+          />
+          {U.autoCheck}
+        </label>
+        <p id="settings-update-check-hint" className={hint}>
+          {U.autoCheckHint}
+        </p>
+      </Row>
+      <Row>
+        <div className="flex flex-wrap items-center gap-3">
+          <button type="button" className={button} onClick={() => void checkNow()}>
+            {U.checkNow}
+          </button>
+          <span className={hint}>
+            {lastCheck === null ? U.neverChecked : U.lastChecked(new Date(lastCheck).toLocaleString())}
+          </span>
+        </div>
+        <StatusText text={said} className={hint} />
+        {result?.kind === "failed" && (
+          <p role="alert" className="break-words text-sm text-danger-text">
+            {U.checkFailed(result.message)}
+          </p>
+        )}
+      </Row>
+    </Group>
+  );
+}
+
 function SectionContent({ section, version }: { section: SectionId; version: string | null }) {
   const settings = useSettings((s) => s.settings);
   const update = useSettings((s) => s.update);
@@ -630,6 +700,7 @@ function SectionContent({ section, version }: { section: SectionId; version: str
               </p>
             </Row>
           </Group>
+          <UpdatesGroup />
           <Group title={S.about}>
             <p>
               {S.version}: {version ?? S.versionUnknown}
