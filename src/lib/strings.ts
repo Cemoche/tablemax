@@ -500,8 +500,8 @@ export const strings = {
     fingerprint: "Fingerprint",
     trust: "Trust and connect",
     cancel: "Cancel",
-    hostKeyChanged: (fingerprint: string, host?: string) =>
-      `The SSH host key${host ? ` of ${host}` : ""} has changed: the server sent ${fingerprint}, which differs from the key in known_hosts. The server may have been reinstalled, or someone may be intercepting the connection. Check the fingerprint with the server administrator before editing known_hosts.`,
+    hostKeyChanged: (fingerprint: string, host?: string, offending?: string) =>
+      `The SSH host key${host ? ` of ${host}` : ""} has changed: the server sent ${fingerprint}, which differs from the key in known_hosts${offending ? ` (offending key at ${offending})` : ""}. The server may have been reinstalled, or someone may be intercepting the connection. Check the fingerprint with the server administrator before editing known_hosts.`,
   },
   workspace: {
     openFailed: "Could not open the workspace",
@@ -1884,7 +1884,78 @@ export const strings = {
       openDiagram: "Open ER Diagram",
       // ER diagrams, Task 11
       showTableInDiagram: "Show Table in Diagram",
+      // Distribution plan, Task 13 (no shortcut; also the macOS menu item).
+      checkForUpdates: "Check for Updates…",
     },
+  },
+  /**
+   * Updates (distribution plan, Task 13): the Settings group, the question of the second
+   * launch, the update dialog and its warning before the restart. Release notes come from
+   * the manifest and are shown as plain text, never as markup.
+   */
+  updates: {
+    group: "Updates",
+    autoCheck: "Check for updates automatically",
+    autoCheckHint:
+      "Once a day, TableMax reads a public file on GitHub to see whether a new version is out. Nothing about you or your databases is sent.",
+    checkNow: "Check Now",
+    checking: "Checking for updates…",
+    lastChecked: (when: string) => `Last checked: ${when}`,
+    neverChecked: "Last checked: Never",
+    upToDate: (version: string) => `TableMax ${version} is the latest version.`,
+    checkFailed: (message: string) => `Could not check for updates: ${message}`,
+    /** The question of the second launch (`UpdateQuestion`). */
+    questionTitle: "Check for updates automatically?",
+    questionBody:
+      "TableMax can look for a new version once a day. It only reads a public file on GitHub: nothing about you or your databases is sent.",
+    questionHint: "You can change this later in Settings, General.",
+    checkAutomatically: "Check Automatically",
+    dontCheck: "Don't Check",
+    /** The update dialog. */
+    dialogTitle: "Software Update",
+    availableTitle: "A new version of TableMax is available",
+    available: (version: string, current: string) => `TableMax ${version} is available — you have ${current}.`,
+    notes: "Release notes",
+    noNotes: "This version has no release notes.",
+    skip: "Skip This Version",
+    remindLater: "Remind Me Later",
+    install: "Install Update",
+    copyLink: "Copy Download Link",
+    downloadPage: "Download page",
+    downloadPageHint: "This copy of TableMax was installed from a package: download the new version from its release page.",
+    linkCopied: "Link copied.",
+    linkCopyFailed: "Could not copy the link: select it and copy it by hand.",
+    unsupported: "This copy of TableMax cannot install updates itself.",
+    progressLabel: "Download progress",
+    /** Announced at the start, every 25 % and the end of a download, never at every tick. */
+    downloadMilestone: (percent: number) => `Downloading the update: ${percent}%`,
+    downloadingUnknown: "Downloading the update…",
+    cancel: "Cancel",
+    downloadCancelled: "Download cancelled.",
+    ready: "The update is downloaded and verified. TableMax restarts to install it.",
+    restart: "Restart to Update",
+    installing: "Installing the update…",
+    downloadFailed: (message: string) => `The download failed: ${message}`,
+    installFailed: (message: string) => `The update could not be installed: ${message}`,
+    sessionSaveFailed:
+      "Your open tabs could not be saved, so TableMax did not restart. Try again, or close the tabs you need to keep first.",
+    tryAgain: "Try Again",
+    ok: "OK",
+    close: "Close",
+    /** The warning before the restart, when work would be lost or interrupted. */
+    warnTitle: "Restart TableMax now?",
+    warnTabs: (n: number) => (n === 1 ? "1 tab has unsaved changes" : `${n} tabs have unsaved changes`),
+    warnUnsure: "a commit has not finished, or its outcome is not known",
+    warnQueries: (n: number) => (n === 1 ? "1 query is running" : `${n} queries are running`),
+    warnSessions: (n: number) =>
+      n === 1
+        ? "1 SQL tab holds a session: an open transaction in it is rolled back"
+        : `${n} SQL tabs hold a session: an open transaction in them is rolled back`,
+    warnTransfers: (n: number) => (n === 1 ? "1 export or import is running" : `${n} exports or imports are running`),
+    warnMessage: (parts: string[]) =>
+      `${parts.join("; ")}. Restarting to install the update loses or interrupts this work.`,
+    warnConfirm: "Restart Anyway",
+    warnCancel: "Cancel",
   },
   // Plan 4 Task 8: query history panel (right side of the SQL tab).
   history: {

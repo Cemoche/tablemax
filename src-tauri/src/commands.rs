@@ -30,7 +30,8 @@ use crate::import::{ImportPreview, ImportResult};
 use crate::manager::{ExecEvent, SessionManager, TabPlace, WorkspaceInfo};
 use crate::mongo_queries::SavedMongoQuery;
 use crate::saved_queries::SavedQuery;
-use crate::settings::{self, Settings};
+use crate::settings::{self, Settings, UpdateCheck};
+use crate::updates::{self, UpdateEvent, UpdateInfo, UpdateManager, UpdateStatus};
 use crate::store::ConnectionConfig;
 use crate::traffic::Throughput;
 use crate::transfer::documents::{self, DocExportRequest};
@@ -979,6 +980,94 @@ pub fn app_version(app: AppHandle) -> String {
     app.package_info().version.to_string()
 }
 
+// ---- Updates (updates.rs): the plugin is called from Rust only ----
+
+/// The update policy saved in the settings.
+async fn update_policy(app: &AppHandle) -> AppResult<UpdateCheck> {
+    let path = settings_path(app)?;
+    Ok(tokio::task::spawn_blocking(move || settings::load(&path).update_check).await?)
+}
+
+/// The policy, the last check, whether to ask about automatic checks now, the running
+/// version. No request is made.
+#[tauri::command]
+pub async fn update_status(app: AppHandle, updates: State<'_, Arc<UpdateManager>>) -> AppResult<UpdateStatus> {
+    let policy = update_policy(&app).await?;
+    Ok(updates.status(policy).await)
+}
+
+/// `manual`: the user asked ("Check Now"): reads the manifest whatever the policy, a
+/// failure rejects with `connection`, a skipped version is returned. Otherwise only when
+/// an automatic check is due (policy `auto`, last check a day old): no request under
+/// `ask` or `off`, failures logged, `null`. `null` also when TableMax is up to date.
+#[tauri::command]
+pub async fn update_check(
+    app: AppHandle,
+    updates: State<'_, Arc<UpdateManager>>,
+    manual: bool,
+) -> AppResult<Option<UpdateInfo>> {
+    if manual {
+        return updates.check(true, updates::now_ms()).await;
+    }
+    let policy = update_policy(&app).await?;
+    Ok(updates.auto_check(policy, updates::now_ms()).await)
+}
+
+/// Downloads the update the last check found (an install that updates in place only),
+/// verified against the public key before it is kept; events on `on_event`. Resolves after
+/// the last one (`ready`, `failed` or `cancelled`); rejects with `invalid` (no event) when
+/// there is nothing to download or a download runs.
+#[tauri::command]
+pub async fn update_download(updates: State<'_, Arc<UpdateManager>>, on_event: Channel<UpdateEvent>) -> AppResult<()> {
+    updates
+        .download(move |event| {
+            // A closed webview just drops the event.
+            let _ = on_event.send(event);
+        })
+        .await
+}
+
+/// Stops the running update download (it reports `cancelled`); nothing when none runs.
+#[tauri::command]
+pub fn update_cancel(updates: State<'_, Arc<UpdateManager>>) {
+    updates.cancel();
+}
+
+/// Installs the downloaded update (its signature checked again), then restarts the app on
+/// Linux and macOS; on Windows the installer closes the app and starts it again. Rejects
+/// with `invalid` when no update is downloaded or this install cannot update itself. The
+/// page warns about pending work and flushes its session before it calls this. On Windows
+/// the running transfers are shut down (part files removed) right before the installer
+/// starts, as an exit would.
+#[tauri::command]
+pub async fn update_install(app: AppHandle, updates: State<'_, Arc<UpdateManager>>) -> AppResult<()> {
+    let updates = Arc::clone(&updates);
+    let before = app.clone();
+    tokio::task::spawn_blocking(move || {
+        updates.install(move || {
+            // Windows: the installer ends the process with `exit(0)`, without `RunEvent::Exit`
+            // (`lib::on_run_event`): no partial export file may outlive the app.
+            if cfg!(windows)
+                && let Some(manager) = before.try_state::<SessionManager>()
+            {
+                manager.transfers().shutdown();
+            }
+        })
+    })
+    .await??;
+    #[cfg(not(windows))]
+    app.request_restart();
+    #[cfg(windows)]
+    let _ = app;
+    Ok(())
+}
+
+/// Automatic checks no longer announce `version` (a manual check still shows it).
+#[tauri::command]
+pub async fn update_skip(updates: State<'_, Arc<UpdateManager>>, version: String) -> AppResult<()> {
+    updates.skip(version).await
+}
+
 /// Sets the title of the calling window (`TableMax — <connection> [PROD]`). Done here
 /// rather than from JS so the capabilities stay at `core:default`.
 #[tauri::command]
@@ -1378,12 +1467,24 @@ pub fn window_frame_scripts(frame: WindowFrame) -> Vec<String> {
 
 /// Builds a window from `config`, its page told which frame it has (`window_frame_scripts`).
 /// Every window goes through here, so none shows two title bars or none at all (#153), nor
-/// our window buttons beside the traffic lights (#158). It is built hidden and shown when its
-/// page script reports in (`window_ready`), or by the fallback with a frame that can be closed
-/// (`window_show`, #804): never a white frameless window without a close button.
+/// our window buttons beside the traffic lights (#158), and none navigates away from the
+/// app's page nor opens another window (`navigation`, #748; refusals logged). It is built
+/// hidden and shown when its page script reports in (`window_ready`), or by the fallback
+/// with a frame that can be closed (`window_show`, #804): never a white frameless window
+/// without a close button.
 pub fn build_window<R: tauri::Runtime, M: Manager<R>>(
     manager: &M,
     config: &tauri::utils::config::WindowConfig,
+) -> tauri::Result<tauri::WebviewWindow<R>> {
+    build_window_watched(manager, config, std::sync::Arc::new(crate::navigation::log_refusal))
+}
+
+/// [`build_window`], with `watch` told every navigation decision of the window (the
+/// real-runtime test records them; `build_window` logs the refusals).
+pub fn build_window_watched<R: tauri::Runtime, M: Manager<R>>(
+    manager: &M,
+    config: &tauri::utils::config::WindowConfig,
+    watch: crate::navigation::Watcher,
 ) -> tauri::Result<tauri::WebviewWindow<R>> {
     let mut config = config.clone();
     // Without the gate (an app that does not manage it) nothing would ever show the window:
@@ -1394,11 +1495,12 @@ pub fn build_window<R: tauri::Runtime, M: Manager<R>>(
         // Before the build: the page may report in before `build` returns.
         gate.created(&config.label, window_frame(&config, cfg!(target_os = "macos")) == WindowFrame::Frameless);
     }
+    let origins = crate::navigation::AppOrigins::for_window(manager.config(), &config);
     let mut builder = tauri::WebviewWindowBuilder::from_config(manager, &config)?;
     for script in window_frame_scripts(window_frame(&config, cfg!(target_os = "macos"))) {
         builder = builder.initialization_script(script);
     }
-    match builder.build() {
+    match crate::navigation::guard(builder, origins, watch).build() {
         Ok(window) => {
             if gate.is_some() {
                 crate::window_show::arm_fallback(manager.app_handle(), &config.label);

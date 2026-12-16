@@ -41,9 +41,11 @@
 //!    - SQLite: `PRAGMA query_only = ON` (it stops data writes), then the query.
 //! 4. **always ends the transaction**: `ROLLBACK` after a success, an error, a cancel or a
 //!    failed `BEGIN`. A `ROLLBACK` that a late cancel refused is sent again for up to
-//!    [`ROLLBACK_BOUND`] (another failure: once more); if it still fails the session is
-//!    closed and the call returns `ConnectionLost`. [`run_marked`] tells its caller when
-//!    the query has returned, so the caller's cancel is no longer sent at the `ROLLBACK`.
+//!    [`ROLLBACK_BOUND`] (another failure: once more); if it still fails, or the whole of
+//!    it gets no reply within [`ROLLBACK_TIMEOUT`] (a stalled link), the session is closed
+//!    (within the same bound) and the call returns `ConnectionLost`. [`run_marked`] tells
+//!    its caller when the query has returned, so the caller's cancel is no longer sent at
+//!    the `ROLLBACK`.
 //!
 //! Known limits (the manager classifies every widget query with `safety::classify` before
 //! it gets here, and its list of built-in functions with side effects,
@@ -89,6 +91,16 @@ pub const NO_EXECUTABLE_COMMENTS: &str =
 
 /// An engine this module has no read-only rules for.
 pub const ENGINE_NOT_SUPPORTED: &str = "widget queries are not supported on this engine";
+
+/// How long the `ROLLBACK` that ends a run may go without a reply before the session is
+/// given up (and how long its close may take then): the manager's cancel timeout. A
+/// `ROLLBACK` of a read-only transaction answers at once on a working link, like a cancel;
+/// the widget's time limit is for the query, and would let a stalled link hold the board
+/// session's turn (and every other widget of the board behind it) as long again (#821).
+pub const ROLLBACK_TIMEOUT: Duration = crate::manager::CANCEL_TIMEOUT;
+
+/// Start of the error of a run whose transaction could not be ended.
+const ROLLBACK_FAILED: &str = "the read-only transaction could not be rolled back";
 
 /// How long [`rollback`] keeps sending `ROLLBACK` while the server refuses it as
 /// cancelled. A cancel signal that reaches the backend while it waits for the next
@@ -322,10 +334,23 @@ async fn sequence(
     let out = in_transaction(s, begin, &plan.local, sql).await;
     running.store(false, Ordering::SeqCst);
     // Also after a failed BEGIN: the server may have opened the transaction anyway.
-    if let Err(e) = rollback(s, plan.end).await {
+    let ended = tokio::time::timeout(ROLLBACK_TIMEOUT, rollback(s, plan.end))
+        .await
+        .unwrap_or_else(|_| {
+            Err(AppError::new(
+                ErrorKind::ConnectionLost,
+                format!(
+                    "{ROLLBACK_FAILED}: no reply within {} s",
+                    ROLLBACK_TIMEOUT.as_secs()
+                ),
+            ))
+        });
+    if let Err(e) = ended {
         // Never kept in an unknown transaction state: the server rolls back on disconnect,
-        // and `ConnectionLost` makes the board open a new session.
-        let _ = s.close().await;
+        // and `ConnectionLost` makes the board open a new session. The link that held the `ROLLBACK` can hold the close too (MySQL waits for the
+        // server to read its quit): bounded the same way. A driver marks its session lost
+        // as its close starts, so a close given up still leaves the session lost.
+        let _ = tokio::time::timeout(ROLLBACK_TIMEOUT, s.close()).await;
         return Err(e);
     }
     out
@@ -382,7 +407,7 @@ async fn rollback(s: &dyn Session, end: &str) -> AppResult<()> {
     };
     Err(AppError::new(
         ErrorKind::ConnectionLost,
-        format!("the read-only transaction could not be rolled back: {}", last.message),
+        format!("{ROLLBACK_FAILED}: {}", last.message),
     ))
 }
 
@@ -425,6 +450,8 @@ mod tests {
         version: &'static str,
         log: Mutex<Vec<String>>,
         reply: Reply,
+        /// Texts that never get a reply, as on a stalled link (`"<close>"`: `close`).
+        stalls: Vec<&'static str>,
     }
 
     impl Recorder {
@@ -442,6 +469,7 @@ mod tests {
                 version,
                 log: Mutex::new(Vec::new()),
                 reply: Box::new(reply),
+                stalls: Vec::new(),
             }
         }
 
@@ -522,6 +550,9 @@ mod tests {
         }
         async fn close(&self) -> AppResult<()> {
             self.log.lock().unwrap().push("<close>".into());
+            if self.stalls.contains(&"<close>") {
+                std::future::pending::<()>().await;
+            }
             Ok(())
         }
         async fn catalog(&self, _: Option<&str>) -> AppResult<Catalog> {
@@ -555,6 +586,9 @@ mod tests {
         async fn execute(&self, sql: &str) -> AppResult<StatementOutcome> {
             tokio::task::yield_now().await;
             self.log.lock().unwrap().push(sql.to_string());
+            if self.stalls.contains(&sql) {
+                std::future::pending::<()>().await;
+            }
             (self.reply)(sql)
         }
         async fn list_routines(&self, _: Option<&str>) -> AppResult<Vec<DbRoutine>> {
@@ -1133,6 +1167,45 @@ mod tests {
             assert_eq!(out.is_ok(), query_ok);
             assert_eq!(s.log(), full_run(PG, "SELECT 1"));
         }
+    }
+
+    /// A `ROLLBACK` that gets no reply at all (a stalled link: no answer, no error) holds
+    /// the session's turn for [`ROLLBACK_TIMEOUT`] at most: the session is then closed (a
+    /// close that stalls as well is given up after the same bound) and reported lost, like
+    /// a failed `ROLLBACK` (#821).
+    #[tokio::test(start_paused = true)]
+    async fn rollback_without_reply_closes_the_session() {
+        for (engine, close_stalls) in [(PG, false), (MYSQL, false), (MARIADB, true)] {
+            let mut s = Recorder::answering(engine, "SELECT 1", 1);
+            s.stalls.push(end(engine));
+            if close_stalls {
+                s.stalls.push("<close>");
+            }
+            let started = tokio::time::Instant::now();
+            let e = tokio::time::timeout(4 * ROLLBACK_TIMEOUT, run(&s, "SELECT 1", WIDGET_TIMEOUT))
+                .await
+                .unwrap_or_else(|_| panic!("{}: the run never ended", engine.1))
+                .unwrap_err();
+            let took = started.elapsed();
+            assert_eq!(e.kind, ErrorKind::ConnectionLost, "{}", engine.1);
+            assert!(e.message.contains("no reply"), "{}", e.message);
+            let bound = ROLLBACK_TIMEOUT * if close_stalls { 2 } else { 1 };
+            assert!(took >= ROLLBACK_TIMEOUT && took <= bound, "{}: {took:?}", engine.1);
+            let mut expected = full_run(engine, "SELECT 1");
+            expected.push("<close>");
+            assert_eq!(s.log(), expected, "{}", engine.1);
+            // The turn was given back.
+            assert!(TURNS.lock().unwrap().get(&turn_key(&s)).is_none());
+        }
+    }
+
+    /// The bound is the manager's cancel timeout, not the widget's time limit.
+    #[test]
+    fn rollback_timeout_is_the_cancel_timeout() {
+        assert_eq!(ROLLBACK_TIMEOUT, crate::manager::CANCEL_TIMEOUT);
+        assert!(ROLLBACK_TIMEOUT < WIDGET_TIMEOUT);
+        // The retries of a `ROLLBACK` refused as cancelled (#688) fit inside it.
+        assert!(ROLLBACK_BOUND < ROLLBACK_TIMEOUT);
     }
 
     #[tokio::test]

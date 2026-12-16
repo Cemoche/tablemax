@@ -76,6 +76,7 @@ pub fn resolve_ssh_target(
         port: ssh.port.unwrap_or(resolved.port),
         user,
         auth,
+        host_keys: resolved.host_keys,
     })
 }
 

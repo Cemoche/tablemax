@@ -270,6 +270,19 @@ pub enum Theme {
     Dark,
 }
 
+/// When TableMax looks for a new version (`updates.rs`). `Ask` (the default, and what a file
+/// without the field reads): no automatic check until the user answers the question of the
+/// second launch; `Auto`: at most once a day; `Off`: never automatically. A manual check
+/// ("Check Now") works under every value.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdateCheck {
+    #[default]
+    Ask,
+    Auto,
+    Off,
+}
+
 // PartialEq only: `interface_scale` is a float.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
@@ -295,6 +308,8 @@ pub struct Settings {
     /// title bar; applied at startup, when `setup` builds the window
     /// (`commands::main_window_config`).
     pub use_system_title_bar: bool,
+    /// When to look for updates (`UpdateCheck`).
+    pub update_check: UpdateCheck,
 }
 
 impl Default for Settings {
@@ -312,6 +327,7 @@ impl Default for Settings {
             interface_scale: 1.0,
             data_font_size: 13,
             use_system_title_bar: false,
+            update_check: UpdateCheck::Ask,
         }
     }
 }
@@ -532,6 +548,27 @@ pub fn save(path: &Path, settings: &Settings) -> AppResult<()> {
     write_atomically(dir, path, |f| f.write_all(&json)).map_err(io)
 }
 
+/// Another small file of the data directory (`updates.json`), read as `load` reads the
+/// settings: through one handle, never through a link, a regular file of at most
+/// `SETTINGS_FILE_MAX` bytes. `None` when it is missing or cannot be read so.
+pub(crate) fn read_small_file(path: &Path) -> Option<Vec<u8>> {
+    match read_current(path) {
+        Ok(Current::Bytes(bytes)) => Some(without_bom(&bytes).to_vec()),
+        _ => None,
+    }
+}
+
+/// Writes another small file of the data directory (`updates.json`) as `save` writes the
+/// settings: atomically and owner-only, a link there replaced, never written through; a
+/// missing directory created owner-only.
+pub(crate) fn write_small_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no parent directory"))?;
+    private_fs::create_private_dir_all(dir)?;
+    write_atomically(dir, path, |f| f.write_all(bytes))
+}
+
 /// Writes `target` atomically with `write`: an owner-only temp file in `dir`, the target's
 /// directory (created new, so never through a link), synced, renamed over the target
 /// (which replaces a link there rather than writing through it), then the directory synced
@@ -698,6 +735,31 @@ mod tests {
         let raw: serde_json::Value =
             serde_json::from_slice(&std::fs::read(path(&dir)).unwrap()).unwrap();
         assert_eq!(raw["useSystemTitleBar"], true);
+    }
+
+    /// A settings file written before the update setting existed reads "ask": nothing is
+    /// fetched until the user answers the second-launch question (`updates.rs`).
+    #[test]
+    fn settings_update_check_defaults_to_ask() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(Settings::default().update_check, UpdateCheck::Ask);
+        std::fs::write(path(&dir), r#"{"version":1,"theme":"dark","pageSize":100}"#).unwrap();
+        let s = load(&path(&dir));
+        assert_eq!(s.update_check, UpdateCheck::Ask);
+        assert_eq!(s.page_size, 100);
+        for (wire, policy) in [("ask", UpdateCheck::Ask), ("auto", UpdateCheck::Auto), ("off", UpdateCheck::Off)] {
+            let s = Settings { update_check: policy, ..Settings::default() };
+            save(&path(&dir), &s).unwrap();
+            assert_eq!(load(&path(&dir)).update_check, policy);
+            let raw: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path(&dir)).unwrap()).unwrap();
+            assert_eq!(raw["updateCheck"], wire);
+        }
+        // An unknown value falls back to "ask" alone.
+        std::fs::write(path(&dir), r#"{"updateCheck":"always","pageSize":100}"#).unwrap();
+        let s = load(&path(&dir));
+        assert_eq!(s.update_check, UpdateCheck::Ask);
+        assert_eq!(s.page_size, 100);
     }
 
     #[test]
