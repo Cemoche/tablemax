@@ -284,11 +284,19 @@ pub(crate) fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
 /// Makes `path` owner-only on Unix: at most 0600, never adding a permission (a file the user
 /// made read-only stays read-only, #593); a no-op elsewhere. A file system without
 /// permission support (EPERM / ENOTSUP, e.g. some FUSE or vfat mounts) must not make the
-/// app unusable: those refusals are ignored, any other error is returned.
+/// app unusable: those refusals are ignored, any other error is returned. A symbolic link
+/// is not chmodded (its target keeps its mode) and is not an error either.
 pub(crate) fn make_file_private(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        tolerate_no_chmod(crate::private_fs::restrict_mode(path, 0o600))?;
+        match crate::private_fs::restrict_mode(path, 0o600) {
+            // A symbolic link (a dotfiles setup pointing at a synced folder): its target is
+            // not the app's to chmod, but the store still opens through it as before (#440).
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                eprintln!("tablemax: the store's file mode is left as it is: {e}");
+            }
+            r => tolerate_no_chmod(r)?,
+        }
     }
     #[cfg(not(unix))]
     let _ = path;
@@ -2150,6 +2158,33 @@ mod tests {
         let names: Vec<_> = store.list().unwrap().into_iter().map(|c| c.name).collect();
         assert_eq!(names, ["A", "b"]);
         assert_eq!(store.get(&b.id).unwrap(), b);
+    }
+
+    /// A dotfiles setup: app.db is a symbolic link to a synced folder. The store opens and
+    /// writes through the link as before; only the chmod does not follow it (#440).
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_app_db_opens_and_works_and_its_target_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let synced = tempfile::tempdir().unwrap();
+        let target = synced.path().join("app.db");
+        let sec = MemorySecretStore::new();
+        let before = {
+            let store = ConnectionStore::open(&target).unwrap();
+            save_connection(&store, &sec, cfg("kept", PasswordMode::Ask), None, None).unwrap()
+        };
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let link = data.path().join("app.db");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let store = ConnectionStore::open_or_degraded(&link).unwrap();
+        assert!(store.problem().is_none(), "no data-folder notice: {:?}", store.problem());
+        save_connection(&store, &sec, cfg("new", PasswordMode::Ask), None, None).unwrap();
+        let names: Vec<_> = store.list().unwrap().into_iter().map(|c| c.name).collect();
+        assert!(names.contains(&before.name) && names.contains(&"new".to_string()), "{names:?}");
+        let mode = std::fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644, "the link's target is not the app's to chmod");
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
     }
 
     #[test]

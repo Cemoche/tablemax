@@ -247,14 +247,16 @@ mod tests {
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
     }
 
+    /// The store opens through a linked app.db (see store's
+    /// `a_symlinked_app_db_opens_and_works_and_its_target_keeps_its_mode`): no error, no chmod.
     #[test]
-    fn make_file_private_refuses_a_symlink_and_leaves_its_target() {
+    fn make_file_private_skips_a_symlink_and_leaves_its_target() {
         let tmp = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let target = outside_file(outside.path(), 0o644);
         let link = tmp.path().join("app.db");
         symlink(&target, &link).unwrap();
-        assert_refused_link(crate::store::make_file_private(&link).unwrap_err(), &link, &target);
+        crate::store::make_file_private(&link).unwrap();
         assert_eq!(mode(&target), 0o644);
     }
 
