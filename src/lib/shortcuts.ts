@@ -243,6 +243,7 @@ export function isComposing(e: KeyboardEvent): boolean {
  * modifier name. A press of an IME composition matches nothing (`isComposing`).
  */
 export function matchCombination(e: KeyboardEvent, spec: string): boolean {
+  if (spec === "") return false; // an action with no shortcut (#432) matches nothing
   const { key, mods } = parseSpec(spec);
   if (isComposing(e)) return false;
   const press = keyPressOf(e);
@@ -418,7 +419,8 @@ export function useShortcut(
   const key = typeof spec === "string" ? spec : spec.join("\n");
   useEffect(() => {
     if (!enabled) return;
-    const specs = key.split("\n");
+    const specs = key.split("\n").filter((s) => s !== ""); // "" joins an empty list (#432)
+    if (specs.length === 0) return;
     for (const s of specs) parseSpec(s); // an unknown modifier name throws at once, not at a press
     installLayoutTracker(); // before this listener, which then reads the state after the press
     const onKey = (e: KeyboardEvent) => {

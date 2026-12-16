@@ -240,6 +240,76 @@ async fn pg_fetch_page_sort_desc_and_count() {
     }
 }
 
+/// The startup answer of a server that refuses the login with SQLSTATE 28000, raised from
+/// `routine` (what PostgreSQL sends: `ErrorResponse`, severity FATAL, then it closes).
+fn refused_login_reply(routine: &str, message: &str) -> Vec<u8> {
+    let mut fields = Vec::new();
+    for (code, value) in [
+        (b'S', "FATAL"),
+        (b'V', "FATAL"),
+        (b'C', "28000"),
+        (b'M', message),
+        (b'F', "auth.c"),
+        (b'R', routine),
+    ] {
+        fields.push(code);
+        fields.extend_from_slice(value.as_bytes());
+        fields.push(0);
+    }
+    fields.push(0);
+    let mut reply = vec![b'E'];
+    reply.extend_from_slice(&(fields.len() as u32 + 4).to_be_bytes());
+    reply.extend_from_slice(&fields);
+    reply
+}
+
+/// A server whose `pg_hba.conf` has no line for the client (or a `reject` line) answers
+/// the startup with 28000 from `ClientAuthentication`, before any password exchange (#717):
+/// a connection error with the server's text and what to check, never the password
+/// prompt. A failed authentication method (LDAP, PAM… `auth_failed`) stays `Auth`. The
+/// test stack's server cannot be given such a rule without changing the configuration the
+/// other tests share, so a fake server answers here; `pg_client_cert_auth` meets a real
+/// refusal of the same family (a required client certificate).
+#[tokio::test]
+async fn pg_access_rule_refusal_is_not_a_password_prompt() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let hba = "no pg_hba.conf entry for host \"172.17.0.1\", user \"app\", database \"shop\", \
+               no encryption";
+    for (routine, message, kind) in [
+        ("ClientAuthentication", hba, ErrorKind::Connection),
+        (
+            "auth_failed",
+            "LDAP authentication failed for user \"app\"",
+            ErrorKind::Auth,
+        ),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reply = refused_login_reply(routine, message);
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            // The startup message (TLS off: no SSL request first), then the refusal.
+            let len = s.read_u32().await.unwrap();
+            let mut body = vec![0u8; len as usize - 4];
+            s.read_exact(&mut body).await.unwrap();
+            s.write_all(&reply).await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+        let mut p = params_from_url(
+            &format!("postgres://app:tablemax@127.0.0.1:{port}/shop"),
+            DriverKind::Postgres,
+        );
+        p.ssl = ssl(SslMode::Disable, None);
+        let err = connect_postgres(&p).await.err().expect("must fail");
+        server.await.unwrap();
+        assert_eq!(err.kind, kind, "{routine}: {}", err.message);
+        assert!(err.message.starts_with(message), "{}", err.message);
+        if kind == ErrorKind::Connection {
+            assert!(err.message.contains("not a password"), "{}", err.message);
+        }
+    }
+}
+
 #[tokio::test]
 async fn pg_wrong_password_is_auth_error() {
     for url in pg_urls() {
@@ -545,10 +615,13 @@ async fn pg_client_cert_auth() {
             CellValue::Text("certuser".into())
         );
         s.close().await.unwrap();
-        // Without the certificate the cert-only role cannot log in.
+        // Without the certificate the cert-only role cannot log in: the access rules
+        // refuse it (28000), which no password can fix, so not `Auth` (#717).
         p.ssl.cert_file = None;
         p.ssl.key_file = None;
-        assert!(connect_postgres(&p).await.is_err());
+        let err = connect_postgres(&p).await.err().expect("must fail");
+        assert_eq!(err.kind, ErrorKind::Connection, "{}", err.message);
+        assert!(err.message.contains("pg_hba.conf"), "{}", err.message);
     }
 }
 

@@ -510,7 +510,12 @@ enum Phase {
 /// The kind of a server error, from its SQLSTATE alone: the message follows the server's
 /// `lc_messages` and may be in any language (#441). The kinds are the ones the MySQL /
 /// MariaDB driver gives the same situations:
-/// - 28P01 invalid password, 28000 invalid authorization: `Auth` (the login prompt);
+/// - 28P01 invalid password: `Auth` (the login prompt);
+/// - 28000 invalid authorization: while connecting `Connection`, on an open session
+///   `Query`. The server's access rules refused the login (pg_hba.conf: no entry, a
+///   `reject` line, a required client certificate; a role that may not log in), which no
+///   password fixes (#717). The same code for a failed authentication method (LDAP, PAM…)
+///   is told apart by its routine: [`server_kind`];
 /// - 57014 query canceled (a cancel request or `statement_timeout`): `Cancelled`;
 /// - 3D000 unknown database: `NotFound`;
 /// - 57P01 admin shutdown, 57P02 crash shutdown, 57P05 idle session timeout, 25P03 idle in
@@ -535,11 +540,13 @@ enum Phase {
 fn kind_of(code: &SqlState, severity: Option<Severity>, phase: Phase) -> ErrorKind {
     let ends_session = matches!(severity, Some(Severity::Fatal | Severity::Panic));
     let one_of = |codes: &[SqlState]| codes.contains(code);
-    if one_of(&[
-        SqlState::INVALID_PASSWORD,
-        SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
-    ]) {
+    if *code == SqlState::INVALID_PASSWORD {
         ErrorKind::Auth
+    } else if *code == SqlState::INVALID_AUTHORIZATION_SPECIFICATION {
+        match phase {
+            Phase::Connect => ErrorKind::Connection,
+            Phase::Live => ErrorKind::Query,
+        }
     } else if *code == SqlState::QUERY_CANCELED {
         ErrorKind::Cancelled
     } else if *code == SqlState::INVALID_CATALOG_NAME {
@@ -573,12 +580,57 @@ fn kind_of(code: &SqlState, severity: Option<Severity>, phase: Phase) -> ErrorKi
     }
 }
 
+/// The server routine that reports a failed authentication method (`auth.c`). For a
+/// password check (scram-sha-256, md5, password) it raises 28P01; for the others 28000:
+/// LDAP, RADIUS, PAM and BSD check a password the user typed, so asking again may help;
+/// peer, ident, cert and GSSAPI cannot be told apart from those by code or routine and are
+/// asked again too, as before #717.
+const AUTH_FAILED_ROUTINE: &str = "auth_failed";
+
+/// The server routine that applies the access rules before any password exchange: no
+/// pg_hba.conf entry, a `reject` line, a client certificate a rule requires (28000).
+const ACCESS_RULES_ROUTINE: &str = "ClientAuthentication";
+
+/// Added to the server's text of a refusal by [`ACCESS_RULES_ROUTINE`]. The server's text
+/// already names the host it saw, the user, the database and the encryption (no secret).
+const ACCESS_RULES_HINT: &str = "refused by the server's access rules (pg_hba.conf), not a \
+     password: a rule there must allow this host, user, database and encryption (TLS)";
+
+/// [`kind_of`], plus the one case its code cannot settle: a 28000 from
+/// [`AUTH_FAILED_ROUTINE`] is a login a password may fix, `Auth`. Routines are source
+/// names the server never translates (as [`is_multiple_commands`] reads them).
+fn server_kind(
+    code: &SqlState,
+    severity: Option<Severity>,
+    routine: Option<&str>,
+    phase: Phase,
+) -> ErrorKind {
+    if *code == SqlState::INVALID_AUTHORIZATION_SPECIFICATION && routine == Some(AUTH_FAILED_ROUTINE)
+    {
+        ErrorKind::Auth
+    } else {
+        kind_of(code, severity, phase)
+    }
+}
+
+/// The text of a server error: the server's message, plus what to check when the access
+/// rules refused the login (in any language: the hint follows the routine).
+fn login_text(code: &SqlState, routine: Option<&str>, message: &str) -> String {
+    if *code == SqlState::INVALID_AUTHORIZATION_SPECIFICATION && routine == Some(ACCESS_RULES_ROUTINE)
+    {
+        format!("{message} ({ACCESS_RULES_HINT})")
+    } else {
+        message.to_string()
+    }
+}
+
 /// Maps a server error; `None` when the error did not come from the server. The text is
-/// the server's message as it sent it; the SQLSTATE stays in the backend.
+/// the server's message as it sent it ([`login_text`]); the SQLSTATE stays in the backend.
 fn map_db_error(e: &tokio_postgres::Error, phase: Phase) -> Option<AppError> {
     let db = e.as_db_error()?;
     let code = db.code();
-    Some(AppError::new(kind_of(code, db.parsed_severity(), phase), db.message()).with_sqlstate(code.code()))
+    let kind = server_kind(code, db.parsed_severity(), db.routine(), phase);
+    Some(AppError::new(kind, login_text(code, db.routine(), db.message())).with_sqlstate(code.code()))
 }
 
 /// The server routine that refuses several statements in one `Parse` message.
@@ -1829,6 +1881,19 @@ const DDL_IDLE_LIMIT_SECS: u64 = 30;
 /// in characters: a cast or CHECK error can quote a value of any size.
 const MAX_SERVER_TEXT_CHARS: usize = 512;
 
+/// How many partitions, at every level, a partitioned table has (`relkind` `p`; 0 for any
+/// other table): a UNIQUE or EXCLUDE constraint of the table has a copy on each of them and
+/// is dropped from them with it. One row, one count: never a list.
+const DDL_PARTITIONS_SQL: &str = "WITH RECURSIVE d(oid) AS (\
+       SELECT i.inhrelid FROM pg_catalog.pg_inherits i \
+       JOIN pg_catalog.pg_class p ON p.oid OPERATOR(pg_catalog.=) i.inhparent \
+       WHERE i.inhparent OPERATOR(pg_catalog.=) $1 \
+       AND p.relkind OPERATOR(pg_catalog.=) 'p'::pg_catalog.\"char\" \
+     UNION ALL \
+       SELECT i.inhrelid FROM pg_catalog.pg_inherits i \
+       JOIN d ON i.inhparent OPERATOR(pg_catalog.=) d.oid) \
+     SELECT pg_catalog.count(*)::pg_catalog.int8 FROM d";
+
 /// The indexes of a primary key, unique or exclusion constraint of the table.
 const DDL_CONSTRAINT_INDEXES_SQL: &str = "SELECT i.relname::pg_catalog.text \
      FROM pg_catalog.pg_constraint c \
@@ -2102,6 +2167,11 @@ impl PgSession {
             .iter()
             .map(|r| r.get(0))
             .collect();
+        let partitions: i64 = client
+            .query_one(DDL_PARTITIONS_SQL, &[&rel.oid])
+            .await
+            .map_err(map_err)?
+            .get(0);
         let checks = client
             .query(DDL_CHECKS_SQL, &[&rel.oid])
             .await
@@ -2127,6 +2197,7 @@ impl PgSession {
             info,
             dialect: DialectContext::Postgres(PgContext {
                 constraint_indexes,
+                partitions: u32::try_from(partitions).unwrap_or(u32::MAX),
                 checks,
                 owned_sequences,
             }),
@@ -2474,6 +2545,7 @@ mod ddl_tests {
     fn context_queries_name_the_catalog() {
         for sql in [
             DDL_CONSTRAINT_INDEXES_SQL,
+            DDL_PARTITIONS_SQL,
             DDL_CHECKS_SQL,
             DDL_OWNED_SEQUENCES_SQL,
             DDL_OWN_TEMP_SQL,
@@ -3388,11 +3460,46 @@ use super::graph::{
 /// schema, i.e. the first schema of its `search_path` that exists and that the role may
 /// use (NULL when there is none), where the server would create an unqualified table. It
 /// is the read's default schema: a bare name goes through the search path here as it does
-/// in `relation`, instead of meaning `public`. Names qualified: the session's
-/// `search_path` still applies here.
+/// in `relation`, instead of meaning `public`. Third column: the session's own
+/// `statement_timeout` ([`statement_timeout_of`]), which bounds the message that opens the
+/// read's transaction (#717). Names qualified: the session's `search_path` still applies
+/// here.
 const GRAPH_TX_PROBE: &str =
     "SELECT pg_catalog.now() OPERATOR(pg_catalog.=) pg_catalog.statement_timestamp(), \
-     pg_catalog.current_schema()";
+     pg_catalog.current_schema(), pg_catalog.current_setting('statement_timeout')";
+
+/// The session's `statement_timeout`, read after [`GRAPH_TX_PROBE`] was stopped as
+/// cancelled: was it the session's limit (#717)?
+const GRAPH_TIMEOUT_PROBE: &str = "SELECT pg_catalog.current_setting('statement_timeout')";
+
+/// A `statement_timeout` as `current_setting` / `SHOW` give it: an integer in the largest
+/// unit that divides it (`2ms`, `30s`, `5min`, `1h`, `1d`; no unit: milliseconds), `0`
+/// (`Duration::ZERO`) when there is none. `None` when it does not read so.
+fn statement_timeout_of(text: &str) -> Option<Duration> {
+    let text = text.trim();
+    let digits = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
+    let (n, unit) = text.split_at(digits);
+    let n: u64 = n.parse().ok()?;
+    let ms: u64 = match unit {
+        "" | "ms" => 1,
+        "s" => 1_000,
+        "min" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return None,
+    };
+    Some(Duration::from_millis(n.checked_mul(ms)?))
+}
+
+/// The limit a statement run under the session's `statement_timeout` is judged against:
+/// none (`Duration::MAX`, never a timeout) when the setting is 0.
+fn graph_limit_of(session: Duration) -> Duration {
+    if session.is_zero() {
+        Duration::MAX
+    } else {
+        session
+    }
+}
 
 /// One row when the schema exists: its number of tables, counted up to `$2` (the table
 /// cap + 1) and no further.
@@ -3510,8 +3617,8 @@ const GRAPH_TIMEOUT_SETTING: &str = "statement_timeout";
 /// How a statement of the read failed, from the server's SQLSTATE and message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GraphFailure {
-    /// Stopped at the statement timeout: 57014 with the server's (English) wording, or,
-    /// on a server that words it otherwise, once the limit has passed.
+    /// Stopped at the statement timeout: 57014 met once the limit it ran under has passed
+    /// (in any language), or with the server's English wording.
     TimedOut,
     /// 25P02 inside the read's own transaction: the server stopped an earlier statement
     /// and that error did not reach this side.
@@ -3525,7 +3632,9 @@ enum GraphFailure {
 /// routine; only the wording differs ("canceling statement due to statement timeout" /
 /// "… due to user request"), and it follows `lc_messages`. So it is a hint, never the
 /// only test: [`graph_failure`] also takes a 57014 met once the limit has passed as the
-/// timeout, which holds in any language.
+/// timeout, which holds in any language. That limit is the one the statement ran under:
+/// the session's own for the probe and the message that opens the transaction (#717), the
+/// one the server confirmed for the others.
 fn says_statement_timeout(message: &str) -> bool {
     message.contains("statement timeout")
 }
@@ -3638,12 +3747,21 @@ impl PgSession {
         let time = read.limits().time;
         let _gate = self.gate.write().await;
         let client = self.client()?;
-        // The session's own statement timeout, if any, already bounds the probe.
-        let timing = (Instant::now(), time);
-        let probe = client
-            .simple_query(GRAPH_TX_PROBE)
-            .await
-            .map_err(|e| self.graph_err(schema.unwrap_or("(default)"), e, timing, false))?;
+        // The session's own statement timeout, if any, bounds the probe: unknown until it
+        // answers, so read after a cancel, to tell its timeout from a cancel request.
+        let started = Instant::now();
+        let probe = match client.simple_query(GRAPH_TX_PROBE).await {
+            Ok(probe) => probe,
+            Err(e) => {
+                let limit = if e.code() == Some(&SqlState::QUERY_CANCELED) {
+                    self.session_graph_limit(&client).await
+                } else {
+                    None
+                };
+                let timing = (started, limit.unwrap_or(time));
+                return Err(self.graph_err(schema.unwrap_or("(default)"), e, timing, false));
+            }
+        };
         let row = probe.iter().find_map(|m| match m {
             SimpleQueryMessage::Row(r) => Some(r),
             _ => None,
@@ -3656,13 +3774,19 @@ impl PgSession {
             ));
         }
         let current = row.and_then(|r| r.try_get(1).ok().flatten());
+        // The limit of the message that opens the transaction; the read's own when the
+        // server did not say (as before #717).
+        let session_limit = row
+            .and_then(|r| r.try_get(2).ok().flatten())
+            .and_then(statement_timeout_of)
+            .map_or(time, graph_limit_of);
         let schema = schema.or(current).ok_or_else(graph::no_default_schema)?;
         read.set_schema(schema);
         let mut tx = GraphTx {
             session: self,
             open: true,
         };
-        let result = self.graph_tx(&client, read).await;
+        let result = self.graph_tx(&client, read, session_limit).await;
         if result.is_err() {
             self.rollback(&client).await;
         }
@@ -3670,16 +3794,35 @@ impl PgSession {
         result
     }
 
+    /// The session's `statement_timeout` as a limit ([`graph_limit_of`]); `None` when it
+    /// cannot be read.
+    async fn session_graph_limit(&self, client: &Client) -> Option<Duration> {
+        let rows = client.simple_query(GRAPH_TIMEOUT_PROBE).await.ok()?;
+        rows.iter()
+            .find_map(|m| match m {
+                SimpleQueryMessage::Row(r) => r.try_get(0).ok().flatten(),
+                _ => None,
+            })
+            .and_then(statement_timeout_of)
+            .map(graph_limit_of)
+    }
+
     /// `BEGIN` with the read's settings, the four statements, `COMMIT`. On an error the
-    /// caller rolls back.
-    async fn graph_tx(&self, client: &Client, read: &mut GraphRead) -> AppResult<SchemaGraph> {
+    /// caller rolls back. `session_limit`: the session's own statement timeout, under which
+    /// the opening message runs.
+    async fn graph_tx(
+        &self,
+        client: &Client,
+        read: &mut GraphRead,
+        session_limit: Duration,
+    ) -> AppResult<SchemaGraph> {
         let schema = read.schema().to_string();
         let time = read.limits().time;
         let started = Instant::now();
         let begun = client
             .simple_query(&graph_begin_sql(time))
             .await
-            .map_err(|e| self.graph_err(&schema, e, (started, time), true))?;
+            .map_err(|e| self.graph_err(&schema, e, (started, session_limit), true))?;
         // The limit the server took: the read's, or a smaller one of the role or database.
         let timeout = begun
             .iter()
@@ -3902,10 +4045,14 @@ mod graph_tests {
                 assert!(sql[i + 1..].starts_with("pg_catalog."), "{sql}");
             }
         }
-        assert_eq!(
-            safety::classify(Dialect::Postgres, GRAPH_TX_PROBE),
-            StatementClass::Read
-        );
+        for probe in [GRAPH_TX_PROBE, GRAPH_TIMEOUT_PROBE] {
+            assert_eq!(safety::classify(Dialect::Postgres, probe), StatementClass::Read);
+            // The session's own limit, which bounds the probe and the read's BEGIN (#717).
+            assert!(
+                probe.contains("pg_catalog.current_setting('statement_timeout')"),
+                "{probe}"
+            );
+        }
     }
 
     #[test]
@@ -4161,7 +4308,10 @@ mod tests {
         let cases: &[(&str, ErrorKind, ErrorKind)] = &[
             // (SQLSTATE, while connecting, on an open session) for a plain ERROR
             ("28P01", Auth, Auth),
-            ("28000", Auth, Auth),
+            // Refused by the server's access rules: no password helps (#717). An
+            // authentication method that failed is told apart by its routine
+            // (`login_refusals_are_told_apart_by_routine`).
+            ("28000", Connection, Query),
             ("57014", Cancelled, Cancelled),
             ("3D000", NotFound, NotFound),
             ("57P01", ConnectionLost, Query),
@@ -4287,6 +4437,98 @@ mod tests {
             assert_eq!(kind_of(&SqlState::INVALID_PASSWORD, None, phase), Auth);
             assert_ne!(kind_of(&SqlState::INSUFFICIENT_PRIVILEGE, None, phase), Auth);
         }
+    }
+
+    /// 28000 is one code for a refusal of the access rules (pg_hba.conf: no entry, a
+    /// `reject` line, a required client certificate; a role that may not log in) and for an
+    /// authentication method that failed (LDAP, PAM, RADIUS, BSD: a password the user typed;
+    /// also peer, ident, cert, GSSAPI). Only the second can be fixed by typing the password
+    /// again: the server raises it from `auth_failed`, the first from `ClientAuthentication`
+    /// or `InitializeSessionUserId`. Routines are source names, never translated (#717).
+    #[test]
+    fn login_refusals_are_told_apart_by_routine() {
+        use ErrorKind::*;
+        let rules = SqlState::INVALID_AUTHORIZATION_SPECIFICATION;
+        let fatal = Some(Severity::Fatal);
+        for phase in [Phase::Connect, Phase::Live] {
+            assert_eq!(server_kind(&rules, fatal, Some("auth_failed"), phase), Auth);
+            // A wrong password (scram-sha-256, md5, password) is 28P01 from any routine.
+            for routine in [Some("auth_failed"), Some("ClientAuthentication"), None] {
+                let code = SqlState::INVALID_PASSWORD;
+                assert_eq!(server_kind(&code, fatal, routine, phase), Auth, "{routine:?}");
+            }
+        }
+        for routine in [
+            Some("ClientAuthentication"),
+            Some("InitializeSessionUserId"),
+            Some("anything_else"),
+            None,
+        ] {
+            assert_eq!(
+                server_kind(&rules, fatal, routine, Phase::Connect),
+                Connection,
+                "{routine:?}"
+            );
+        }
+        // Other codes keep their mapping whatever the routine.
+        let canceled = SqlState::QUERY_CANCELED;
+        assert_eq!(server_kind(&canceled, None, Some("auth_failed"), Phase::Live), Cancelled);
+    }
+
+    /// A refusal of the access rules keeps the server's text, which names the host, user,
+    /// database and encryption it saw (no secret), and says what to check; other errors
+    /// keep the server's text alone.
+    #[test]
+    fn access_rule_refusal_says_what_to_check() {
+        let rules = SqlState::INVALID_AUTHORIZATION_SPECIFICATION;
+        let said = "no pg_hba.conf entry for host \"10.0.0.7\", user \"app\", database \"shop\", \
+                    no encryption";
+        let text = login_text(&rules, Some("ClientAuthentication"), said);
+        assert!(text.starts_with(said), "{text}");
+        assert!(text.contains("pg_hba.conf"), "{text}");
+        assert!(text.contains("not a password"), "{text}");
+        // In any language: the hint follows the routine, not the words.
+        let fr = "aucune entrée dans pg_hba.conf pour l'hôte « 10.0.0.7 »";
+        assert!(login_text(&rules, Some("ClientAuthentication"), fr).starts_with(fr));
+        assert_ne!(login_text(&rules, Some("ClientAuthentication"), fr), fr);
+        for (code, routine) in [
+            (rules.clone(), Some("auth_failed")),
+            (rules.clone(), Some("InitializeSessionUserId")),
+            (rules.clone(), None),
+            (SqlState::INVALID_PASSWORD, Some("ClientAuthentication")),
+        ] {
+            assert_eq!(login_text(&code, routine, "x"), "x", "{code:?} {routine:?}");
+        }
+    }
+
+    /// `current_setting('statement_timeout')` / `SHOW` give the value in the largest unit
+    /// that divides it (`2ms`, `30s`, `5min`, `1h`, `1d`), `0` when there is none.
+    #[test]
+    fn session_statement_timeout_is_read_with_its_unit() {
+        for (text, ms) in [
+            ("0", Some(0)),
+            ("2ms", Some(2)),
+            ("1500ms", Some(1500)),
+            ("30s", Some(30_000)),
+            ("5min", Some(300_000)),
+            ("1h", Some(3_600_000)),
+            ("1d", Some(86_400_000)),
+            ("250", Some(250)),
+            (" 7s ", Some(7000)),
+            ("", None),
+            ("ms", None),
+            ("5 parsecs", None),
+            ("-1s", None),
+        ] {
+            assert_eq!(
+                statement_timeout_of(text),
+                ms.map(Duration::from_millis),
+                "{text:?}"
+            );
+        }
+        // 0 lifts the limit: never a timeout, however long the statement took.
+        assert_eq!(graph_limit_of(Duration::ZERO), Duration::MAX);
+        assert_eq!(graph_limit_of(Duration::from_millis(2)), Duration::from_millis(2));
     }
 
     /// The several-statements refusal is told apart from other syntax errors by the

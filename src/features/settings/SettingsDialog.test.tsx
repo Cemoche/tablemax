@@ -981,6 +981,40 @@ test("single_alternate_rebind: one combination of a row is recorded on its own, 
   expect(shortcutsOf(label)).toEqual(["Ctrl+Tab", "Ctrl+]", "Ctrl+PageDown"]);
 });
 
+const removeButton = (label: string, keys: string) =>
+  screen.queryByRole("button", { name: strings.settings.removeShortcutFor(label, keys) });
+
+test("remove_combination: each combination of an action can be removed on its own (#432)", async () => {
+  await setupKeymap();
+  const label = strings.keymap["tab.next"];
+  // Named with the action and the combination; keyboard reachable (a real button).
+  expect(removeButton(label, "Ctrl+]")).toBeInTheDocument();
+  await userEvent.click(removeButton(label, "Ctrl+]") as HTMLElement);
+  expect(ipc.settingsSet).toHaveBeenLastCalledWith({ ...DEFAULT_SETTINGS, keymap: { "tab.next": "Ctrl+Tab Mod+PageDown" } });
+  expect(shortcutsOf(label)).toEqual(["Ctrl+Tab", "Ctrl+PageDown"]);
+  // The focus lands on a combination still there.
+  await vi.waitFor(() => expect(changeButton(label, 1)).toHaveFocus());
+  // Remove the main one with the keyboard: the other becomes the only one, and has no remove control.
+  (removeButton(label, "Ctrl+Tab") as HTMLElement).focus();
+  await userEvent.keyboard("{Enter}");
+  expect(ipc.settingsSet).toHaveBeenLastCalledWith({ ...DEFAULT_SETTINGS, keymap: { "tab.next": "Mod+PageDown" } });
+  expect(shortcutsOf(label)).toEqual(["Ctrl+PageDown"]);
+  // The last one can go too: the entry is empty (not deleted, which would mean the defaults).
+  await userEvent.click(removeButton(label, "Ctrl+PageDown") as HTMLElement);
+  expect(ipc.settingsSet).toHaveBeenLastCalledWith({ ...DEFAULT_SETTINGS, keymap: { "tab.next": "" } });
+  expect(screen.getByRole("button", { name: strings.settings.setShortcutFor(label) })).toHaveTextContent(strings.settings.noShortcut);
+  await vi.waitFor(() => expect(screen.getByRole("button", { name: strings.settings.setShortcutFor(label) })).toHaveFocus());
+  // A combination can be recorded on it again.
+  await userEvent.click(screen.getByRole("button", { name: strings.settings.setShortcutFor(label) }));
+  await userEvent.keyboard("{Alt>}m{/Alt}");
+  expect(ipc.settingsSet).toHaveBeenLastCalledWith({ ...DEFAULT_SETTINGS, keymap: { "tab.next": "Alt+M" } });
+  await userEvent.click(removeButton(label, "Alt+M") as HTMLElement);
+  // Reset brings every default back.
+  await userEvent.click(queryReset(label) as HTMLElement);
+  expect(ipc.settingsSet).toHaveBeenLastCalledWith({ ...DEFAULT_SETTINGS, keymap: {} });
+  expect(shortcutsOf(label)).toEqual(["Ctrl+Tab", "Ctrl+]", "Ctrl+PageDown"]);
+});
+
 test("single_alternate_rebind: a combination the action already has is refused (#156)", async () => {
   await setupKeymap();
   const label = strings.keymap["editor.format"];

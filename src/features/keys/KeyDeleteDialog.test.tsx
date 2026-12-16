@@ -247,36 +247,65 @@ test("is named by its title and described by the target sentence, not the comman
   expect(dialog).not.toHaveAccessibleDescription(expect.stringContaining("UNLINK"));
 });
 
-// #772: several tabs of the deleted key with pending changes get ONE question for the set.
+// #772 / #812: tabs of the deleted key with pending changes are asked about BEFORE the delete.
 const dirty = (tabId: string, object: ObjectRef) =>
   usePendingChanges.getState().setCell(tabId, object, [["id", { t: "int", v: 1 }]], "v", { t: "text", v: "b" }, [{ t: "int", v: 1 }, { t: "text", v: "a" }], ["id", "v"]);
-const deleteWithTabs = async () => {
+const OTHER: ObjectRef = { schema: "db3", name: "other" };
+const mountDirty = (dirtyIds: string[]) => {
   vi.mocked(ipc.keyDelete).mockResolvedValue(true);
-  const OTHER: ObjectRef = { schema: "db3", name: "other" };
   const tabs = [keyTab("t1", KEY), keyTab("t2", KEY), keyTab("t3", KEY), keyTab("o1", OTHER)];
-  const { onDone } = mount(ws({ tabs, activeTabId: "t1", mru: ["t1", "t2", "t3", "o1"] }));
-  dirty("t1", KEY);
-  dirty("t2", KEY);
+  const view = mount(ws({ tabs, activeTabId: "t1", mru: ["t1", "t2", "t3", "o1"] }));
+  for (const id of dirtyIds) dirty(id, KEY);
   dirty("o1", OTHER);
-  fireEvent.click(confirmButton());
-  await waitFor(() => expect(onDone).toHaveBeenCalled());
+  return view;
 };
+const discardButton = () => screen.getByRole("button", { name: d.discardConfirm });
 
-test("two dirty tabs and a clean one of the deleted key: the clean one closes, ONE question names the two; Discard closes both", async () => {
-  await deleteWithTabs();
-  expect(tabIds()).toEqual(["t1", "t2", "o1"]);
-  expect(useWorkspaces.getState().closeRequest).toMatchObject({ wsId: "w1", tabId: null, count: 2, tabs: 2 });
-  expect([...(useWorkspaces.getState().closeRequest?.tabIds ?? [])].sort()).toEqual(["t1", "t2"]);
-  await useWorkspaces.getState().confirmClose();
+test("dirty tabs: the question names the key and the tab count BEFORE any delete; Cancel deletes nothing and closes nothing", () => {
+  const { onCancel, onDone } = mountDirty(["t1", "t2"]);
+  fireEvent.click(confirmButton());
+  expect(screen.getByRole("alert")).toHaveTextContent(d.discardAsk("shop:cart:42", 2, 2));
+  expect(ipc.keyDelete).not.toHaveBeenCalled();
+  fireEvent.click(cancelButton());
+  expect(onCancel).toHaveBeenCalled();
+  expect(onDone).not.toHaveBeenCalled();
+  expect(ipc.keyDelete).not.toHaveBeenCalled();
+  expect(tabIds()).toEqual(["t1", "t2", "t3", "o1"]);
+  expect(usePendingChanges.getState().count("t1")).toBe(1);
+  expect(usePendingChanges.getState().count("t2")).toBe(1);
+});
+
+test("dirty tabs: Discard closes them (and the clean one) and sends the delete once; the other key's tab stays", async () => {
+  const { onDone } = mountDirty(["t1", "t2"]);
+  fireEvent.click(confirmButton());
+  fireEvent.click(discardButton());
+  await waitFor(() => expect(onDone).toHaveBeenCalled());
+  expect(ipc.keyDelete).toHaveBeenCalledTimes(1);
   expect(tabIds()).toEqual(["o1"]);
-  expect(usePendingChanges.getState().count("t1")).toBe(0);
+  expect(useWorkspaces.getState().closeRequest).toBeNull();
   expect(usePendingChanges.getState().count("o1")).toBe(1);
 });
 
-test("two dirty tabs of the deleted key: Cancel keeps both with their changes, and the other key's tab is untouched", async () => {
-  await deleteWithTabs();
-  useWorkspaces.getState().cancelClose();
+test("a single dirty tab: the question counts one tab; Discard deletes and closes it", async () => {
+  const { onDone } = mountDirty(["t2"]);
+  fireEvent.click(confirmButton());
+  expect(screen.getByRole("alert")).toHaveTextContent(d.discardAsk("shop:cart:42", 1, 1));
+  fireEvent.click(discardButton());
+  await waitFor(() => expect(onDone).toHaveBeenCalled());
+  expect(ipc.keyDelete).toHaveBeenCalledTimes(1);
+  expect(tabIds()).toEqual(["o1"]);
+});
+
+test("only clean tabs: no question, the delete is sent and the tabs close after it succeeded", async () => {
+  const gate = deferred<boolean>();
+  vi.mocked(ipc.keyDelete).mockReturnValue(gate.promise);
+  const tabs = [keyTab("t1", KEY), keyTab("t2", KEY), keyTab("o1", OTHER)];
+  const { onDone } = mount(ws({ tabs, activeTabId: "t1", mru: ["t1", "t2", "o1"] }));
+  fireEvent.click(confirmButton());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(ipc.keyDelete).toHaveBeenCalledTimes(1);
   expect(tabIds()).toEqual(["t1", "t2", "o1"]);
-  expect(usePendingChanges.getState().count("t1")).toBe(1);
-  expect(usePendingChanges.getState().count("t2")).toBe(1);
+  await act(async () => gate.resolve(true));
+  await waitFor(() => expect(onDone).toHaveBeenCalled());
+  expect(tabIds()).toEqual(["o1"]);
 });
