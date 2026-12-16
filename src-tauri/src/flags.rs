@@ -1,7 +1,8 @@
 //! Experimental features, switched on by the `TABLEMAX_EXPERIMENTAL` environment variable
-//! (a comma-separated list such as `mongodb,redis,sqlserver,clickhouse`). Until MongoDB,
-//! Redis, SQL Server or ClickHouse leaves this state it exists for the user only when the
-//! variable names it.
+//! (a comma-separated list such as `redis,sqlserver,clickhouse`). Until Redis, SQL Server or
+//! ClickHouse leaves this state it exists for the user only when the variable names it.
+//! MongoDB left it with the first public beta (#76): it is in every build, and the variable
+//! naming `mongodb` changes nothing.
 
 use serde::Serialize;
 
@@ -49,19 +50,6 @@ pub fn ensure_clickhouse_enabled(enabled: bool) -> AppResult<()> {
     }
 }
 
-/// Refuses a MongoDB connection while the feature is off (`enabled` is
-/// `experimental("mongodb")`).
-pub fn ensure_mongodb_enabled(enabled: bool) -> AppResult<()> {
-    if enabled {
-        Ok(())
-    } else {
-        Err(AppError::new(
-            ErrorKind::Invalid,
-            format!("MongoDB support is experimental and switched off; set {ENV_VAR}=mongodb to use it"),
-        ))
-    }
-}
-
 /// Refuses a Redis connection while the feature is off (`enabled` is
 /// `experimental("redis")`).
 pub fn ensure_redis_enabled(enabled: bool) -> AppResult<()> {
@@ -84,7 +72,6 @@ pub fn ensure_redis_enabled(enabled: bool) -> AppResult<()> {
 pub struct AppFlags {
     pub sqlserver: bool,
     pub clickhouse: bool,
-    pub mongodb: bool,
     pub redis: bool,
 }
 
@@ -92,7 +79,6 @@ pub fn app_flags() -> AppFlags {
     AppFlags {
         sqlserver: experimental("sqlserver"),
         clickhouse: experimental("clickhouse"),
-        mongodb: experimental("mongodb"),
         redis: experimental("redis"),
     }
 }
@@ -142,18 +128,18 @@ mod tests {
     fn app_flags_report_sqlserver() {
         let flags = app_flags();
         assert_eq!(flags.sqlserver, experimental("sqlserver"));
-        assert_eq!(flags.mongodb, experimental("mongodb"));
         let wire = serde_json::to_value(flags).unwrap();
         assert_eq!(wire["sqlserver"], flags.sqlserver);
-        assert_eq!(wire["mongodb"], flags.mongodb);
     }
 
+    /// MongoDB is no longer experimental (#76): the frontend gets no `mongodb` flag, so
+    /// nothing can hide it, whatever the environment says.
     #[test]
-    fn ensure_mongodb_enabled_refuses_when_off() {
-        assert!(ensure_mongodb_enabled(true).is_ok());
-        let err = ensure_mongodb_enabled(false).unwrap_err();
-        assert_eq!(err.kind, ErrorKind::Invalid);
-        assert!(err.message.contains("MongoDB support is experimental"));
+    fn mongodb_is_not_a_flag() {
+        let wire = serde_json::to_value(app_flags()).unwrap();
+        assert!(wire.get("mongodb").is_none(), "{wire}");
+        let wire = serde_json::to_value(AppFlags::default()).unwrap();
+        assert!(wire.get("mongodb").is_none(), "{wire}");
     }
 
     #[test]
@@ -183,7 +169,7 @@ mod tests {
         assert_eq!(
             wire,
             serde_json::json!({
-                "sqlserver": false, "clickhouse": false, "mongodb": false, "redis": true
+                "sqlserver": false, "clickhouse": false, "redis": true
             })
         );
     }
@@ -217,7 +203,6 @@ mod tests {
         assert_eq!(flags.clickhouse, experimental("clickhouse"));
         let wire = serde_json::to_value(flags).unwrap();
         assert_eq!(wire["clickhouse"], flags.clickhouse);
-        assert_eq!(wire["mongodb"], flags.mongodb);
         let off = serde_json::to_value(AppFlags::default()).unwrap();
         let off = off.as_object().unwrap();
         assert!(off.contains_key("clickhouse"));

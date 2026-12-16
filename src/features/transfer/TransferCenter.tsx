@@ -2,6 +2,7 @@ import { ArrowDownUp } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
+import { useDismissOnModalOpen } from "../../lib/transientOverlay";
 import { type Transfer, useTransfers } from "../../stores/transfers";
 import { ICON, iconButton, pillGroup } from "../chrome/toolbarStyles";
 import { TransferProgress } from "./TransferProgress";
@@ -48,6 +49,9 @@ function Popover({ transfers, onClose }: { transfers: Transfer[]; onClose: (refo
   const ref = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
+  useDismissOnModalOpen(ref, () => close.current(false), {
+    returnTo: () => ref.current?.parentElement?.querySelector('[aria-haspopup="dialog"]'),
+  });
 
   useEffect(() => {
     ref.current?.focus();

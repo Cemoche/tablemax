@@ -73,6 +73,9 @@ pub struct Refuser {
 #[derive(Default)]
 pub struct Hold {
     pub held: std::sync::atomic::AtomicBool,
+    /// The refusal is worded as a statement timeout by a server whose `lc_messages` is not
+    /// English (#717), instead of the English cancel.
+    pub translated: std::sync::atomic::AtomicBool,
     pub seen: tokio::sync::Notify,
     pub release: tokio::sync::Notify,
 }
@@ -202,7 +205,7 @@ impl Refuser {
                 let _ = to_client
                     .lock()
                     .await
-                    .write_all(&cancelled_reply(what.status()))
+                    .write_all(&cancelled_reply(what.status(), hold.translated.load(SeqCst)))
                     .await;
                 continue;
             }
@@ -237,7 +240,7 @@ impl Refuser {
             }
             let refusal = kind == b'Z' && order.lock().unwrap().pop_front() == Some(true);
             let out = if refusal {
-                cancelled_reply(b'E')
+                cancelled_reply(b'E', false)
             } else {
                 msg
             };
@@ -256,14 +259,19 @@ impl Drop for Refuser {
 
 /// What the server sends for a statement a query-cancel interrupt reached: `ErrorResponse`
 /// 57014, then `ReadyForQuery` with the transaction `status` (`E`: a failed transaction,
-/// `I`: none).
-pub fn cancelled_reply(status: u8) -> Vec<u8> {
+/// `I`: none). `translated`: the French wording of a statement timeout (same code).
+pub fn cancelled_reply(status: u8, translated: bool) -> Vec<u8> {
+    let message = if translated {
+        "annulation de la requête à cause du délai écoulé pour l'exécution de l'instruction"
+    } else {
+        "canceling statement due to user request"
+    };
     let mut fields = Vec::new();
     for (code, value) in [
         (b'S', "ERROR"),
         (b'V', "ERROR"),
         (b'C', "57014"),
-        (b'M', "canceling statement due to user request"),
+        (b'M', message),
     ] {
         fields.push(code);
         fields.extend_from_slice(value.as_bytes());

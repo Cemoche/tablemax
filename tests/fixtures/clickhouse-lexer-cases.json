@@ -1,0 +1,314 @@
+{
+  "_": [
+      "How ClickHouse's own lexer reads tricky texts, shared by the backend classifier's tests (src-tauri/src/safety/clickhouse.rs) and the frontend's ClickHouse lexer tests.",
+      "Source of truth: ClickHouse src/Parsers/Lexer.cpp, branch 25.8 (ported in src-tauri/src/safety/clickhouse/server_lexer.rs, which checks every line here).",
+      "sql: the text. lexes: false when the server's lexer stops at an error token (the server then refuses the whole query).",
+      "tokens (only when lexes): the server's tokens in order, whitespace left out, as [kind, text]; kind is word, number, string (also x'..', b'..', \u2018..\u2019), heredoc, quoted_name (`..`, \"..\", \u201c..\u201d), comment, semicolon or punct (any operator or bracket).",
+      "statements (only when lexes): the text split at the semicolon tokens, each part trimmed of ASCII whitespace, parts holding nothing but comments left out.",
+      "safeMode: what the backend's Safe mode classifier answers for the text (read = runs without confirmation). A reader that is not sure how the server reads a text must answer write."
+  ],
+  "server": "25.8",
+  "cases": [
+    {
+      "sql": "SELECT 1 // it's\nFROM url('http://169.254.169.254/', 'CSV', 'a String') -- '",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["number", "1"], ["comment", "// it's"], ["word", "FROM"], ["word", "url"], ["punct", "("], ["string", "'http://169.254.169.254/'"], ["punct", ","], ["string", "'CSV'"], ["punct", ","], ["string", "'a String'"], ["punct", ")"], ["comment", "-- '"]],
+      "statements": ["SELECT 1 // it's\nFROM url('http://169.254.169.254/', 'CSV', 'a String') -- '"],
+      "safeMode": "write"
+    },
+    {
+      "sql": "SELECT 1 // note",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["number", "1"], ["comment", "// note"]],
+      "statements": ["SELECT 1 // note"],
+      "safeMode": "read"
+    },
+    {
+      "sql": "SELECT 1 // ; DROP TABLE t",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["number", "1"], ["comment", "// ; DROP TABLE t"]],
+      "statements": ["SELECT 1 // ; DROP TABLE t"],
+      "safeMode": "read"
+    },
+    {
+      "sql": "SELECT 1 // x\n; DROP TABLE t",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["number", "1"], ["comment", "// x"], ["semicolon", ";"], ["word", "DROP"], ["word", "TABLE"], ["word", "t"]],
+      "statements": ["SELECT 1 // x", "DROP TABLE t"],
+      "safeMode": "write"
+    },
+    {
+      "sql": "SELECT 1 // /* \n, 2",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["number", "1"], ["comment", "// /* "], ["punct", ","], ["number", "2"]],
+      "statements": ["SELECT 1 // /* \n, 2"],
+      "safeMode": "read"
+    },
+    {
+      "sql": "SELECT 1 /* // */ , 2",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["number", "1"], ["comment", "/* // */"], ["punct", ","], ["number", "2"]],
+      "statements": ["SELECT 1 /* // */ , 2"],
+      "safeMode": "read"
+    },
+    {
+      "sql": "SELECT 1 // x\r, 2",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["number", "1"], ["comment", "// x\r, 2"]],
+      "statements": ["SELECT 1 // x\r, 2"],
+      "safeMode": "write"
+    },
+    {
+      "sql": "SELECT * FROM t WHERE s = '//' AND x = 1",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["punct", "*"], ["word", "FROM"], ["word", "t"], ["word", "WHERE"], ["word", "s"], ["punct", "="], ["string", "'//'"], ["word", "AND"], ["word", "x"], ["punct", "="], ["number", "1"]],
+      "statements": ["SELECT * FROM t WHERE s = '//' AND x = 1"],
+      "safeMode": "read"
+    },
+    {
+      "sql": "SELECT 1 -- it's\n, 2",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["number", "1"], ["comment", "-- it's"], ["punct", ","], ["number", "2"]],
+      "statements": ["SELECT 1 -- it's\n, 2"],
+      "safeMode": "read"
+    },
+    {
+      "sql": "SELECT 1 --x\r\n, 2",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["number", "1"], ["comment", "--x\r"], ["punct", ","], ["number", "2"]],
+      "statements": ["SELECT 1 --x\r\n, 2"],
+      "safeMode": "read"
+    },
+    {
+      "sql": "SELECT 1 --x\r, 2",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["number", "1"], ["comment", "--x\r, 2"]],
+      "statements": ["SELECT 1 --x\r, 2"],
+      "safeMode": "write"
+    },
+    {
+      "sql": "SELECT 1 -->x\n, 2",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["number", "1"], ["comment", "-->x"], ["punct", ","], ["number", "2"]],
+      "statements": ["SELECT 1 -->x\n, 2"],
+      "safeMode": "read"
+    },
+    {
+      "sql": "SELECT 1 # it's\n, 2",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["number", "1"], ["comment", "# it's"], ["punct", ","], ["number", "2"]],
+      "statements": ["SELECT 1 # it's\n, 2"],
+      "safeMode": "read"
+    },
+    {
+      "sql": "SELECT 1 #! it's\n, 2",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["number", "1"], ["comment", "#! it's"], ["punct", ","], ["number", "2"]],
+      "statements": ["SELECT 1 #! it's\n, 2"],
+      "safeMode": "read"
+    },
+    {
+      "sql": "SELECT 1 #x",
+      "lexes": false,
+      "safeMode": "write"
+    },
+    {
+      "sql": "SELECT 1 #\t2",
+      "lexes": false,
+      "safeMode": "write"
+    },
+    {
+      "sql": "SELECT /* /* */ ; DROP TABLE t */ 1",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["comment", "/* /* */ ; DROP TABLE t */"], ["number", "1"]],
+      "statements": ["SELECT /* /* */ ; DROP TABLE t */ 1"],
+      "safeMode": "write"
+    },
+    {
+      "sql": "SELECT 1 /*/ x */",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["number", "1"], ["comment", "/*/ x */"]],
+      "statements": ["SELECT 1 /*/ x */"],
+      "safeMode": "read"
+    },
+    {
+      "sql": "SELECT 1 /* unterminated",
+      "lexes": false,
+      "safeMode": "write"
+    },
+    {
+      "sql": "SELECT 'it\\'s; DROP TABLE t'",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["string", "'it\\'s; DROP TABLE t'"]],
+      "statements": ["SELECT 'it\\'s; DROP TABLE t'"],
+      "safeMode": "read"
+    },
+    {
+      "sql": "SELECT 'it''s; DROP TABLE t'",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["string", "'it''s; DROP TABLE t'"]],
+      "statements": ["SELECT 'it''s; DROP TABLE t'"],
+      "safeMode": "read"
+    },
+    {
+      "sql": "SELECT 'a\\\\' -- '; DROP TABLE t",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["string", "'a\\\\'"], ["comment", "-- '; DROP TABLE t"]],
+      "statements": ["SELECT 'a\\\\' -- '; DROP TABLE t"],
+      "safeMode": "read"
+    },
+    {
+      "sql": "SELECT 'unterminated",
+      "lexes": false,
+      "safeMode": "write"
+    },
+    {
+      "sql": "SELECT \"a\\\"b; DROP\" FROM t",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["quoted_name", "\"a\\\"b; DROP\""], ["word", "FROM"], ["word", "t"]],
+      "statements": ["SELECT \"a\\\"b; DROP\" FROM t"],
+      "safeMode": "read"
+    },
+    {
+      "sql": "SELECT `a``b; DROP` FROM t",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["quoted_name", "`a``b; DROP`"], ["word", "FROM"], ["word", "t"]],
+      "statements": ["SELECT `a``b; DROP` FROM t"],
+      "safeMode": "read"
+    },
+    {
+      "sql": "SELECT $x$ ; DROP TABLE t $x$",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["heredoc", "$x$ ; DROP TABLE t $x$"]],
+      "statements": ["SELECT $x$ ; DROP TABLE t $x$"],
+      "safeMode": "write"
+    },
+    {
+      "sql": "SELECT $$it's$$, 1",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["heredoc", "$$it's$$"], ["punct", ","], ["number", "1"]],
+      "statements": ["SELECT $$it's$$, 1"],
+      "safeMode": "write"
+    },
+    {
+      "sql": "SELECT $a$ x",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["word", "$a$"], ["word", "x"]],
+      "statements": ["SELECT $a$ x"],
+      "safeMode": "write"
+    },
+    {
+      "sql": "SELECT a$b$c FROM t",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["word", "a$b$c"], ["word", "FROM"], ["word", "t"]],
+      "statements": ["SELECT a$b$c FROM t"],
+      "safeMode": "read"
+    },
+    {
+      "sql": "SELECT x'41', b'01'",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["string", "x'41'"], ["punct", ","], ["string", "b'01'"]],
+      "statements": ["SELECT x'41', b'01'"],
+      "safeMode": "read"
+    },
+    {
+      "sql": "SELECT x'4G'",
+      "lexes": false,
+      "safeMode": "read"
+    },
+    {
+      "sql": "SELECT \u2018it's\u2019",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["string", "\u2018it's\u2019"]],
+      "statements": ["SELECT \u2018it's\u2019"],
+      "safeMode": "write"
+    },
+    {
+      "sql": "SELECT \u201ca\u201d FROM t",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["quoted_name", "\u201ca\u201d"], ["word", "FROM"], ["word", "t"]],
+      "statements": ["SELECT \u201ca\u201d FROM t"],
+      "safeMode": "write"
+    },
+    {
+      "sql": "SELECT 1\u00a0FROM t",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["number", "1"], ["word", "FROM"], ["word", "t"]],
+      "statements": ["SELECT 1\u00a0FROM t"],
+      "safeMode": "write"
+    },
+    {
+      "sql": "SELECT \ufeff1",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["number", "1"]],
+      "statements": ["SELECT \ufeff1"],
+      "safeMode": "write"
+    },
+    {
+      "sql": "SELECT 1 \u2212 2",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["number", "1"], ["punct", "\u2212"], ["number", "2"]],
+      "statements": ["SELECT 1 \u2212 2"],
+      "safeMode": "write"
+    },
+    {
+      "sql": "SELECT 1e--5",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["number", "1e-"], ["punct", "-"], ["number", "5"]],
+      "statements": ["SELECT 1e--5"],
+      "safeMode": "write"
+    },
+    {
+      "sql": "SELECT t.1.1, 1.5e-3, 0x1F, 1_000 FROM t",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["word", "t"], ["punct", "."], ["number", "1"], ["punct", "."], ["number", "1"], ["punct", ","], ["number", "1.5e-3"], ["punct", ","], ["number", "0x1F"], ["punct", ","], ["number", "1_000"], ["word", "FROM"], ["word", "t"]],
+      "statements": ["SELECT t.1.1, 1.5e-3, 0x1F, 1_000 FROM t"],
+      "safeMode": "read"
+    },
+    {
+      "sql": "SELECT 1 \\G",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["number", "1"], ["punct", "\\G"]],
+      "statements": ["SELECT 1 \\G"],
+      "safeMode": "write"
+    },
+    {
+      "sql": "SELECT 1 \\",
+      "lexes": false,
+      "safeMode": "write"
+    },
+    {
+      "sql": "SELECT {p:Enum8('}' = 1)}",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["punct", "{"], ["word", "p"], ["punct", ":"], ["word", "Enum8"], ["punct", "("], ["string", "'}'"], ["punct", "="], ["number", "1"], ["punct", ")"], ["punct", "}"]],
+      "statements": ["SELECT {p:Enum8('}' = 1)}"],
+      "safeMode": "read"
+    },
+    {
+      "sql": "SELECT 1;\n-- done",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["number", "1"], ["semicolon", ";"], ["comment", "-- done"]],
+      "statements": ["SELECT 1"],
+      "safeMode": "read"
+    },
+    {
+      "sql": "SELECT 1\u000b\fFROM t",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["number", "1"], ["word", "FROM"], ["word", "t"]],
+      "statements": ["SELECT 1\u000b\fFROM t"],
+      "safeMode": "read"
+    },
+    {
+      "sql": "SELECT \u0001 1",
+      "lexes": false,
+      "safeMode": "write"
+    },
+    {
+      "sql": "SELECT * FROM url/**/('http://h/', CSV, 'a String')",
+      "lexes": true,
+      "tokens": [["word", "SELECT"], ["punct", "*"], ["word", "FROM"], ["word", "url"], ["comment", "/**/"], ["punct", "("], ["string", "'http://h/'"], ["punct", ","], ["word", "CSV"], ["punct", ","], ["string", "'a String'"], ["punct", ")"]],
+      "statements": ["SELECT * FROM url/**/('http://h/', CSV, 'a String')"],
+      "safeMode": "write"
+    }
+  ]
+}

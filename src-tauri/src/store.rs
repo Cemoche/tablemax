@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::driver::DriverKind;
 use crate::driver::tls::{SslConfig, SslMode, default_ssl_mode_for};
 use crate::error::{AppError, AppResult, ErrorKind};
-use crate::secrets::{SecretKey, SecretKind, SecretStore};
+use crate::secrets::{SecretKey, SecretKind, SecretStore, Stored};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -1224,29 +1224,70 @@ pub fn secret_follows(stored: &ConnectionConfig, next: &ConnectionConfig, kind: 
 /// or not, the other hosts) and the account includes how the password is sent (SCRAM, or
 /// PLAIN, which sends it in clear inside the connection), #597.
 pub fn same_target(a: &ConnectionConfig, b: &ConnectionConfig) -> bool {
-    let mongo = |c: &ConnectionConfig| {
-        c.mongo
-            .as_ref()
-            .map(|m| (m.srv, m.extra_hosts.clone(), m.auth_mechanism))
-    };
-    mongo(a) == mongo(b)
-        && a.kind == b.kind
-        && a.host == b.host
-        && a.port == b.port
-        && a.user == b.user
-        && a.database == b.database
-        && a.sqlite_path == b.sqlite_path
-        && match (&a.ssh, &b.ssh) {
-            (None, None) => true,
-            (Some(x), Some(y)) => {
-                x.host == y.host
-                    && x.port == y.port
-                    && x.user == y.user
-                    && x.auth == y.auth
-                    && x.key_file == y.key_file
-            }
-            _ => false,
+    Target::of(a) == Target::of(b)
+}
+
+/// Host, port, user, auth method and key file of the SSH server, in a [`Target`].
+type SshTarget<'a> = (&'a str, Option<u16>, Option<&'a str>, SshAuth, Option<&'a str>);
+
+/// What [`same_target`] compares of a config, and nothing else: the server account (engine,
+/// host or socket, port, user, configured database, SQLite file, MongoDB topology and
+/// mechanism) and the SSH server it is reached through. TLS settings are not part of it.
+#[derive(PartialEq, Serialize)]
+struct Target<'a> {
+    kind: DriverKind,
+    host: &'a str,
+    port: u16,
+    user: &'a str,
+    database: Option<&'a str>,
+    sqlite_path: Option<&'a str>,
+    ssh: Option<SshTarget<'a>>,
+    /// SRV record or not, the other hosts, the auth mechanism.
+    mongo: Option<(bool, &'a [String], MongoAuth)>,
+}
+
+impl<'a> Target<'a> {
+    fn of(c: &'a ConnectionConfig) -> Self {
+        Self {
+            kind: c.kind,
+            host: &c.host,
+            port: c.port,
+            user: &c.user,
+            database: c.database.as_deref(),
+            sqlite_path: c.sqlite_path.as_deref(),
+            ssh: c.ssh.as_ref().map(|s| {
+                (
+                    s.host.as_str(),
+                    s.port,
+                    s.user.as_deref(),
+                    s.auth,
+                    s.key_file.as_deref(),
+                )
+            }),
+            mongo: c
+                .mongo
+                .as_ref()
+                .map(|m| (m.srv, m.extra_hosts.as_slice(), m.auth_mechanism)),
         }
+    }
+}
+
+/// An opaque name of `cfg`'s target (#768): equal for two configs exactly when
+/// [`same_target`] holds (a SHA-256 of what it compares, in hex). A workspace reports it
+/// (`WorkspaceInfo.target`) and a table tab sends back the one it was opened on with its
+/// commits, so that changes made on one server are never written to another one that the
+/// saved connection was edited to reach.
+pub fn target_id(cfg: &ConnectionConfig) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    // A tuple of fixed fields in JSON: no two different targets serialize alike.
+    let json = serde_json::to_vec(&Target::of(cfg)).expect("a target always serializes");
+    Sha256::digest(&json)
+        .iter()
+        .fold(String::with_capacity(64), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
 }
 
 /// Saves `cfg` (assigning an id when empty), its DB password per `password_mode` and
@@ -1281,14 +1322,19 @@ pub fn save_connection(
     if cfg.kind == DriverKind::Sqlite {
         cfg.password_mode = PasswordMode::None;
         cfg.ssh = None;
-        if cfg.id.is_empty() {
+        let fresh = cfg.id.is_empty();
+        if fresh {
             cfg.id = uuid::Uuid::new_v4().to_string();
-        } else {
+        }
+        // The row first (#751): a failed write leaves the previous connection and its
+        // secrets as they were; once it is SQLite, its old secrets are unused, so a removal
+        // that fails leaves a stale entry, never a broken connection.
+        store.upsert(&cfg)?;
+        if !fresh {
             for kind in SecretKind::ALL {
                 let _ = secrets.delete(&SecretKey::new(cfg.id.clone(), kind));
             }
         }
-        store.upsert(&cfg)?;
         return Ok(cfg);
     }
     if let Some(ssh) = cfg.ssh.as_mut()
@@ -1323,36 +1369,179 @@ pub fn save_connection(
             Err(e) => return Err(e),
         }
     }
-    let key = SecretKey::new(cfg.id.clone(), SecretKind::DbPassword);
-    match (cfg.password_mode, password) {
-        (PasswordMode::Keyring, Some(pw)) => secrets.set(&key, &pw)?,
+    // The keyring writes of this save: `Some` stores a typed secret, `None` removes one.
+    let mut writes: Vec<(SecretKind, Option<&str>)> = Vec::new();
+    match (cfg.password_mode, password.as_deref()) {
+        (PasswordMode::Keyring, Some(pw)) => writes.push((SecretKind::DbPassword, Some(pw))),
         (PasswordMode::Keyring, None) => {}
         _ if fresh => {}
-        _ => secrets.delete(&key)?,
+        _ => writes.push((SecretKind::DbPassword, None)),
     }
     let own = cfg.ssh.as_ref().and_then(SshSettings::secret_kind);
+    let ssh_mode = cfg.ssh.as_ref().map(|s| s.secret_mode);
     for kind in [SecretKind::SshPassword, SecretKind::SshPassphrase] {
-        let key = SecretKey::new(cfg.id.clone(), kind);
-        let mode = cfg.ssh.as_ref().map(|s| s.secret_mode);
-        match (own == Some(kind), mode, &ssh_secret) {
-            (true, Some(PasswordMode::Keyring), Some(secret)) => secrets.set(&key, secret)?,
+        match (own == Some(kind), ssh_mode, ssh_secret.as_deref()) {
+            (true, Some(PasswordMode::Keyring), Some(secret)) => writes.push((kind, Some(secret))),
             (true, Some(PasswordMode::Keyring), None) => {}
             _ if fresh => {}
-            _ => secrets.delete(&key)?,
+            _ => writes.push((kind, None)),
+        }
+    }
+    // The keyring is written before the row (#751), and what it held is kept in memory to
+    // be put back when a later step fails, so a failed save leaves the row and the keyring
+    // as they were. A crash between the two leaves the typed secret with the previous row:
+    // the next connect sends it to the previous target (host, account, TLS settings), which
+    // it was not typed for. The row-first order would instead send the stored secret to the
+    // edited target, which #597 forbids; the typed one is the user's own. A new id held
+    // nothing (known without the keyring).
+    let kinds: Vec<SecretKind> = writes.iter().map(|(kind, _)| *kind).collect();
+    let previous = if fresh {
+        PreviousSecrets::empty(&cfg.id, &kinds)
+    } else {
+        PreviousSecrets::read(secrets, &cfg.id, &kinds)?
+    };
+    let mut done: Vec<(SecretKind, bool)> = Vec::new();
+    for (kind, value) in &writes {
+        let key = SecretKey::new(cfg.id.clone(), *kind);
+        let written = match value {
+            Some(v) => secrets.set(&key, v),
+            // Nothing stored: nothing to remove (and nothing to put back).
+            None if previous.held_nothing(*kind) => continue,
+            None => secrets.delete(&key),
+        };
+        match written {
+            Ok(()) => done.push((*kind, value.is_some())),
+            // Only the writes that took place are undone: a refused write left its entry
+            // as it was (each backend replaces or removes an entry in one call that takes
+            // effect or not), so it is not touched, never removed.
+            Err(e) => return Err(previous.restore(secrets, &done, fresh, e)),
         }
     }
     // Saved from its form: a connection the repair rebuilt was checked (#483); the row and
     // that flag go in one transaction.
     if let Err(e) = store.upsert_checked(&cfg) {
-        if fresh {
-            // A new id nobody can reach: its secrets would stay in the keyring for good.
-            for kind in SecretKind::ALL {
-                let _ = secrets.delete(&SecretKey::new(cfg.id.clone(), kind));
-            }
-        }
-        return Err(e);
+        return Err(previous.restore(secrets, &done, fresh, e));
     }
     Ok(cfg)
+}
+
+/// What the keyring holds for one secret after a failed save tried to put it back (#751).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Restored {
+    /// As before the save.
+    AsBefore,
+    /// The previous value could not be written back (or could not be read before) and the
+    /// entry is gone: the next connect asks for it.
+    Removed,
+    /// Neither: the entry holds the value typed for the failed save, and the next connect
+    /// sends it with the previous settings without asking.
+    TypedLeft,
+}
+
+/// The name of a secret kind in a message (never its value).
+fn secret_name(kind: SecretKind) -> &'static str {
+    match kind {
+        SecretKind::DbPassword => "password",
+        SecretKind::SshPassword => "SSH password",
+        SecretKind::SshPassphrase => "SSH key passphrase",
+    }
+}
+
+/// What the keyring held for a connection before a save changed it (#751), kept in memory
+/// only, to be put back when the save fails. Never written, logged or returned; its
+/// `Debug` is redacted. Its values are overwritten when it is dropped, best effort: the
+/// copies made inside the keyring backend and the values typed for the save are not wiped.
+struct PreviousSecrets {
+    id: String,
+    held: Vec<(SecretKind, Stored)>,
+}
+
+impl std::fmt::Debug for PreviousSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PreviousSecrets(<redacted>)")
+    }
+}
+
+impl Drop for PreviousSecrets {
+    fn drop(&mut self) {
+        for (_, stored) in &mut self.held {
+            if let Stored::Value(v) = std::mem::replace(stored, Stored::Nothing) {
+                // Best effort without a dependency: the buffer is zeroed before it is freed.
+                let mut bytes = v.into_bytes();
+                bytes.fill(0);
+                std::hint::black_box(&bytes);
+            }
+        }
+    }
+}
+
+impl PreviousSecrets {
+    /// A new connection's: it held nothing.
+    fn empty(id: &str, kinds: &[SecretKind]) -> Self {
+        Self {
+            id: id.to_string(),
+            held: kinds.iter().map(|kind| (*kind, Stored::Nothing)).collect(),
+        }
+    }
+
+    /// Reads `kinds` of connection `id`. An entry that cannot be read back (bad data) is
+    /// one there is nothing to put back for; a keyring that cannot be read at all stops the
+    /// save before anything is changed (its writes would fail the same way).
+    fn read(secrets: &dyn SecretStore, id: &str, kinds: &[SecretKind]) -> AppResult<Self> {
+        let mut out = Self::empty(id, &[]);
+        for kind in kinds {
+            let stored = secrets.read_previous(&SecretKey::new(id, *kind))?;
+            out.held.push((*kind, stored));
+        }
+        Ok(out)
+    }
+
+    /// Whether the keyring held no entry `kind` before the save.
+    fn held_nothing(&self, kind: SecretKind) -> bool {
+        self.held.iter().any(|(k, v)| *k == kind && matches!(v, Stored::Nothing))
+    }
+
+    /// Puts back the entry of each write in `done` (kind, `true` for a set, `false` for a
+    /// removal), the writes that took place before the save failed with `cause`; no other
+    /// entry is touched. Returns the error to report: `cause` itself when every entry is as
+    /// before (or for a new connection, which has no row to use them), else a Secret error
+    /// that says, per secret, what the keyring holds now. Names secrets, never values.
+    fn restore(&self, secrets: &dyn SecretStore, done: &[(SecretKind, bool)], fresh: bool, cause: AppError) -> AppError {
+        let mut said: Vec<String> = Vec::new();
+        for (kind, was_set) in done {
+            let key = SecretKey::new(self.id.clone(), *kind);
+            let before = self.held.iter().find(|(k, _)| k == kind).map(|(_, v)| v);
+            // A removal of a value that cannot be written back leaves the entry removed.
+            let remove = |secrets: &dyn SecretStore| match (was_set, secrets.delete(&key)) {
+                (false, _) | (true, Ok(())) => Restored::Removed,
+                (true, Err(_)) => Restored::TypedLeft,
+            };
+            let outcome = match before {
+                Some(Stored::Value(v)) if secrets.set(&key, v).is_ok() => Restored::AsBefore,
+                Some(Stored::Value(_) | Stored::Unreadable) => remove(secrets),
+                // Held nothing: only a set took place; its removal is the previous state.
+                Some(Stored::Nothing) | None => match remove(secrets) {
+                    Restored::Removed => Restored::AsBefore,
+                    other => other,
+                },
+            };
+            let name = secret_name(*kind);
+            match outcome {
+                _ if fresh => {}
+                Restored::AsBefore => {}
+                Restored::Removed => said.push(format!(
+                    "the saved {name} of this connection could not be put back in the system keyring and was removed: type it again at the next connect"
+                )),
+                Restored::TypedLeft => said.push(format!(
+                    "the {name} of this connection could not be put back in the system keyring as it was: it now holds the {name} you just typed, which the next connect will send with the previous settings; open the connection's settings and save it again, or switch it to ask every time"
+                )),
+            }
+        }
+        if said.is_empty() {
+            return cause;
+        }
+        AppError::new(ErrorKind::Secret, format!("{}; {}", cause.message, said.join("; ")))
+    }
 }
 
 pub fn delete_connection(
@@ -1534,6 +1723,251 @@ mod tests {
         let fresh = cfg("b", PasswordMode::Keyring);
         assert!(save_connection(&store, &sec, fresh, Some("pw".into()), None).is_err());
         assert!(sec.is_empty(), "the secret written before the row is removed again");
+    }
+
+    /// A fake keyring that fails on demand (#751): every write of a `refused` kind, every
+    /// `set` while `sets_refused` (a user who clicks Deny), the writes `script` says (`false`
+    /// fails, one entry per write; empty script: all pass), and an entry of an `unreadable`
+    /// kind cannot be read back.
+    #[derive(Default)]
+    struct Flaky {
+        inner: MemorySecretStore,
+        refused: Mutex<Vec<SecretKind>>,
+        sets_refused: Mutex<bool>,
+        script: Mutex<std::collections::VecDeque<bool>>,
+        unreadable: Mutex<Vec<SecretKind>>,
+    }
+
+    impl Flaky {
+        fn refuse(&self, kind: SecretKind) {
+            self.refused.lock().unwrap().push(kind);
+        }
+        fn refuse_sets(&self) {
+            *self.sets_refused.lock().unwrap() = true;
+        }
+        fn script(&self, writes: &[bool]) {
+            *self.script.lock().unwrap() = writes.iter().copied().collect();
+        }
+        fn write(&self, key: &SecretKey, set: bool) -> AppResult<()> {
+            let refused = self.refused.lock().unwrap().contains(&key.kind)
+                || (set && *self.sets_refused.lock().unwrap());
+            let scripted = self.script.lock().unwrap().pop_front().unwrap_or(true);
+            if refused || !scripted {
+                return Err(AppError::new(ErrorKind::Secret, "keyring set failed: injected"));
+            }
+            Ok(())
+        }
+        fn value(&self, id: &str, kind: SecretKind) -> Option<String> {
+            self.inner.get(&SecretKey::new(id, kind)).unwrap()
+        }
+    }
+
+    impl SecretStore for Flaky {
+        fn available(&self) -> bool {
+            true
+        }
+        fn set(&self, key: &SecretKey, value: &str) -> AppResult<()> {
+            self.write(key, true)?;
+            self.inner.set(key, value)
+        }
+        fn get(&self, key: &SecretKey) -> AppResult<Option<String>> {
+            if self.unreadable.lock().unwrap().contains(&key.kind) && self.inner.get(key)?.is_some() {
+                return Err(AppError::new(ErrorKind::Secret, "keyring get failed: injected bad data"));
+            }
+            self.inner.get(key)
+        }
+        fn read_previous(&self, key: &SecretKey) -> AppResult<crate::secrets::Stored> {
+            if self.unreadable.lock().unwrap().contains(&key.kind) && self.inner.get(key)?.is_some() {
+                return Ok(crate::secrets::Stored::Unreadable);
+            }
+            Ok(self.inner.get(key)?.map_or(crate::secrets::Stored::Nothing, crate::secrets::Stored::Value))
+        }
+        fn delete(&self, key: &SecretKey) -> AppResult<()> {
+            self.write(key, false)?;
+            self.inner.delete(key)
+        }
+    }
+
+    /// Makes every later write of a connection row fail, as a full disk or a lock would.
+    fn refuse_row_writes(store: &ConnectionStore) {
+        exec(
+            store,
+            "CREATE TRIGGER no_update BEFORE UPDATE ON connections
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;
+             CREATE TRIGGER no_insert BEFORE INSERT ON connections
+             BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+        );
+    }
+
+    /// A saved tunnelled connection with every secret of `auth` in the keyring.
+    fn saved_with_secrets(store: &ConnectionStore, sec: &dyn SecretStore, auth: SshAuth) -> ConnectionConfig {
+        save_connection(store, sec, ssh_cfg(auth), Some("old-db".into()), Some("old-ssh".into())).unwrap()
+    }
+
+    #[test]
+    fn failed_row_write_of_an_edit_keeps_the_previous_secrets() {
+        for auth in [SshAuth::Password, SshAuth::Key] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = open(&dir);
+            let sec = Flaky::default();
+            let saved = saved_with_secrets(&store, &sec, auth);
+            let ssh_kind = saved.ssh.as_ref().unwrap().secret_kind().unwrap();
+            refuse_row_writes(&store);
+            let mut edited = saved.clone();
+            edited.name = "edited".into();
+            // A new DB password alone, a new SSH secret alone, then both.
+            for (pw, ssh) in [(Some("new-db"), None), (None, Some("new-ssh")), (Some("new-db"), Some("new-ssh"))] {
+                let err = save_connection(&store, &sec, edited.clone(), pw.map(Into::into), ssh.map(Into::into))
+                    .unwrap_err();
+                assert_eq!(err.kind, ErrorKind::Io, "{auth:?}: the row write's own error");
+                assert_eq!(store.get(&saved.id).unwrap(), saved, "{auth:?}: the row is as it was");
+                assert_eq!(sec.value(&saved.id, SecretKind::DbPassword).as_deref(), Some("old-db"));
+                assert_eq!(sec.value(&saved.id, ssh_kind).as_deref(), Some("old-ssh"), "{auth:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn failed_row_write_of_a_password_mode_switch_keeps_the_previous_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = Flaky::default();
+        let in_keyring = saved_with_secrets(&store, &sec, SshAuth::Password);
+        let mut asking = cfg("asking", PasswordMode::Ask);
+        asking.ssh = Some(ssh_settings(SshAuth::Password, PasswordMode::Ask));
+        let asking = save_connection(&store, &sec, asking, None, None).unwrap();
+        refuse_row_writes(&store);
+
+        // Keyring → ask every time: the stored secrets are not removed.
+        let mut to_ask = in_keyring.clone();
+        to_ask.password_mode = PasswordMode::Ask;
+        to_ask.ssh.as_mut().unwrap().secret_mode = PasswordMode::Ask;
+        assert!(save_connection(&store, &sec, to_ask, None, None).is_err());
+        assert_eq!(store.get(&in_keyring.id).unwrap(), in_keyring);
+        assert_eq!(sec.value(&in_keyring.id, SecretKind::DbPassword).as_deref(), Some("old-db"));
+        assert_eq!(sec.value(&in_keyring.id, SecretKind::SshPassword).as_deref(), Some("old-ssh"));
+
+        // Ask → keyring with typed secrets: nothing is left in the keyring.
+        let mut to_keyring = asking.clone();
+        to_keyring.password_mode = PasswordMode::Keyring;
+        to_keyring.ssh.as_mut().unwrap().secret_mode = PasswordMode::Keyring;
+        assert!(save_connection(&store, &sec, to_keyring, Some("db".into()), Some("ssh".into())).is_err());
+        assert_eq!(store.get(&asking.id).unwrap(), asking);
+        for kind in SecretKind::ALL {
+            assert_eq!(sec.value(&asking.id, kind), None, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn failed_keyring_write_changes_neither_row_nor_keyring() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = Flaky::default();
+        let saved = saved_with_secrets(&store, &sec, SshAuth::Password);
+        // The DB password is written, then the SSH one is refused.
+        sec.refuse(SecretKind::SshPassword);
+        let mut edited = saved.clone();
+        edited.name = "edited".into();
+        let err = save_connection(&store, &sec, edited, Some("new-db".into()), Some("new-ssh".into())).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Secret);
+        assert_eq!(store.get(&saved.id).unwrap(), saved);
+        assert_eq!(sec.value(&saved.id, SecretKind::DbPassword).as_deref(), Some("old-db"));
+        assert_eq!(sec.value(&saved.id, SecretKind::SshPassword).as_deref(), Some("old-ssh"));
+
+        // A new connection whose second secret is refused leaves no secret behind.
+        let other = Flaky::default();
+        other.refuse(SecretKind::SshPassword);
+        let fresh = ssh_cfg(SshAuth::Password);
+        assert!(save_connection(&store, &other, fresh, Some("db".into()), Some("ssh".into())).is_err());
+        assert_eq!(store.list().unwrap().len(), 1);
+        assert!(other.inner.is_empty(), "the DB password written first is removed again");
+    }
+
+    #[test]
+    fn a_refused_set_never_removes_the_previous_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = Flaky::default();
+        let saved = saved_with_secrets(&store, &sec, SshAuth::Password);
+        // The keyring refuses to store anything but would remove (a user who clicks Deny).
+        sec.refuse_sets();
+        let mut edited = saved.clone();
+        edited.name = "edited".into();
+        let err = save_connection(&store, &sec, edited, Some("new-db".into()), Some("new-ssh".into())).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Secret);
+        assert!(!err.message.contains("again"), "nothing was lost: {}", err.message);
+        assert_eq!(store.get(&saved.id).unwrap(), saved);
+        assert_eq!(sec.value(&saved.id, SecretKind::DbPassword).as_deref(), Some("old-db"));
+        assert_eq!(sec.value(&saved.id, SecretKind::SshPassword).as_deref(), Some("old-ssh"));
+    }
+
+    /// Edits `saved` with new DB and SSH passwords while rows cannot be written and the
+    /// keyring writes follow `script`; the error message.
+    fn failed_edit(store: &ConnectionStore, sec: &Flaky, saved: &ConnectionConfig, script: &[bool]) -> String {
+        sec.script(script);
+        let err = save_connection(store, sec, saved.clone(), Some("new-db".into()), Some("new-ssh".into())).unwrap_err();
+        assert_eq!(store.get(&saved.id).unwrap(), *saved, "the row is as it was");
+        assert!(!err.message.contains("new-") && !err.message.contains("old-"), "no value: {}", err.message);
+        err.message
+    }
+
+    #[test]
+    fn a_secret_that_cannot_be_put_back_is_said_plainly() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = Flaky::default();
+        let saved = saved_with_secrets(&store, &sec, SshAuth::Password);
+        refuse_row_writes(&store);
+        let (db, ssh) = (SecretKind::DbPassword, SecretKind::SshPassword);
+
+        // Writes: new DB, new SSH, then the restore: old DB, old SSH (refused), its removal.
+        // The first goes back, the second is removed: typed again at the next connect.
+        let message = failed_edit(&store, &sec, &saved, &[true, true, true, false, true]);
+        assert_eq!(sec.value(&saved.id, db).as_deref(), Some("old-db"));
+        assert_eq!(sec.value(&saved.id, ssh), None);
+        assert!(message.contains("SSH password") && message.contains("type it again"), "{message}");
+        assert!(!message.contains("saved password"), "the DB password is back: {message}");
+
+        // Restore and removal both refused: the keyring keeps the typed value, said as it is.
+        sec.inner.set(&SecretKey::new(saved.id.clone(), ssh), "old-ssh").unwrap();
+        let message = failed_edit(&store, &sec, &saved, &[true, true, true, false, false]);
+        assert_eq!(sec.value(&saved.id, db).as_deref(), Some("old-db"));
+        assert_eq!(sec.value(&saved.id, ssh).as_deref(), Some("new-ssh"));
+        assert!(message.contains("SSH password you just typed"), "{message}");
+        assert!(!message.contains("type it again"), "the next connect will not ask: {message}");
+    }
+
+    #[test]
+    fn an_unreadable_previous_secret_does_not_block_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = Flaky::default();
+        let saved = save_connection(&store, &sec, cfg("a", PasswordMode::Keyring), Some("old-db".into()), None).unwrap();
+        sec.unreadable.lock().unwrap().push(SecretKind::DbPassword);
+        // A new password repairs it.
+        save_connection(&store, &sec, saved.clone(), Some("new-db".into()), None).unwrap();
+        assert_eq!(sec.value(&saved.id, SecretKind::DbPassword).as_deref(), Some("new-db"));
+        // So does a switch to ask every time, which removes it.
+        let mut ask = saved.clone();
+        ask.password_mode = PasswordMode::Ask;
+        save_connection(&store, &sec, ask, None, None).unwrap();
+        assert_eq!(sec.value(&saved.id, SecretKind::DbPassword), None);
+
+        // When the row then fails there is nothing to put back: the typed one is removed.
+        sec.inner.set(&SecretKey::new(saved.id.clone(), SecretKind::DbPassword), "old-db").unwrap();
+        refuse_row_writes(&store);
+        let err = save_connection(&store, &sec, saved.clone(), Some("new-db".into()), None).unwrap_err();
+        assert_eq!(sec.value(&saved.id, SecretKind::DbPassword), None);
+        assert!(err.message.contains("type it again"), "{}", err.message);
+    }
+
+    #[test]
+    fn previous_secrets_debug_is_redacted() {
+        let sec = MemorySecretStore::new();
+        sec.set(&SecretKey::new("c", SecretKind::DbPassword), "old-db").unwrap();
+        let held = PreviousSecrets::read(&sec, "c", &[SecretKind::DbPassword]).unwrap();
+        let shown = format!("{held:?}");
+        assert!(!shown.contains("old-db") && shown.contains("redacted"), "{shown}");
     }
 
     #[test]
@@ -2132,6 +2566,61 @@ mod tests {
         let mut d = a.clone();
         d.ssh = None;
         assert!(!same_identity(&a, &d));
+    }
+
+    /// #768: the target id is the same exactly when `same_target` holds: every field it
+    /// compares changes the id, and nothing else (name, color, tag, TLS, secret modes,
+    /// safe mode, Mongo auth source) does.
+    #[test]
+    fn target_id_follows_same_target() {
+        let base = ConnectionConfig {
+            database: Some("app".into()),
+            ..ssh_cfg(SshAuth::Key)
+        };
+        type Edit = fn(&mut ConnectionConfig);
+        let other: [Edit; 13] = [
+            |c| c.host = "db2.example.com".into(),
+            |c| c.port += 1,
+            |c| c.user = "other".into(),
+            |c| c.database = Some("app2".into()),
+            |c| c.database = None,
+            |c| c.sqlite_path = Some("/tmp/x.db".into()),
+            |c| c.kind = DriverKind::MySql,
+            |c| c.ssh = None,
+            |c| c.ssh.as_mut().unwrap().host = "bastion2".into(),
+            |c| c.ssh.as_mut().unwrap().port = Some(2222),
+            |c| c.ssh.as_mut().unwrap().user = Some("u2".into()),
+            |c| c.ssh.as_mut().unwrap().auth = SshAuth::Agent,
+            |c| c.ssh.as_mut().unwrap().key_file = Some("/tmp/other_key".into()),
+        ];
+        let same: [Edit; 6] = [
+            |c| c.name = "renamed".into(),
+            |c| c.color = "#000".into(),
+            |c| c.env_tag = EnvTag::Prod,
+            |c| c.ssl.mode = SslMode::VerifyFull,
+            |c| c.password_mode = PasswordMode::Ask,
+            |c| c.ssh.as_mut().unwrap().secret_mode = PasswordMode::Ask,
+        ];
+        let id = target_id(&base);
+        assert_eq!(id.len(), 64);
+        for (i, edit) in other.iter().enumerate() {
+            let mut c = base.clone();
+            edit(&mut c);
+            assert!(!same_target(&base, &c), "other {i}");
+            assert_ne!(target_id(&c), id, "other {i}");
+        }
+        for (i, edit) in same.iter().enumerate() {
+            let mut c = base.clone();
+            edit(&mut c);
+            assert!(same_target(&base, &c), "same {i}");
+            assert_eq!(target_id(&c), id, "same {i}");
+        }
+        // Two fields never stand for each other: user "a" + host "b" is not user "ab".
+        let mut x = base.clone();
+        (x.host, x.user) = ("ab".into(), String::new());
+        let mut y = base.clone();
+        (y.host, y.user) = ("a".into(), "b".into());
+        assert_ne!(target_id(&x), target_id(&y));
     }
 
     const MODES: [SslMode; 5] = [

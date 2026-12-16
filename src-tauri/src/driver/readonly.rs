@@ -34,8 +34,10 @@
 //!      snapshot, after which PostgreSQL refuses to make it read-write.
 //!    - MySQL / MariaDB: `SET SESSION max_execution_time` (MariaDB `max_statement_time`)
 //!      and `SET SESSION TRANSACTION READ ONLY`, then `START TRANSACTION READ ONLY`, the
-//!      query and `ROLLBACK`. `ROLLBACK` does not undo session variables and a stored
-//!      function can set them, so they are sent before every query.
+//!      query and `ROLLBACK AND NO CHAIN NO RELEASE` ([`MYSQL_ROLLBACK`]: neither a new
+//!      transaction nor a closed session, whatever the session's `completion_type`).
+//!      `ROLLBACK` does not undo session variables and a stored function can set them, so
+//!      they are sent before every query.
 //!    - SQLite: `PRAGMA query_only = ON` (it stops data writes), then the query.
 //! 4. **always ends the transaction**: `ROLLBACK` after a success, an error, a cancel or a
 //!    failed `BEGIN`. A `ROLLBACK` that a late cancel refused is sent again for up to
@@ -105,6 +107,11 @@ const ROLLBACK_PAUSE: Duration = Duration::from_millis(10);
 /// Other failures of `ROLLBACK` (the link still up) tried before the session is closed.
 const ROLLBACK_OTHER_FAILURES: usize = 2;
 
+/// MySQL / MariaDB: a plain `ROLLBACK` follows the session's `completion_type`, which can
+/// open a new transaction at once (`CHAIN`) or close the session (`RELEASE`); this one
+/// does neither, whatever the session says (#820).
+pub const MYSQL_ROLLBACK: &str = "ROLLBACK AND NO CHAIN NO RELEASE";
+
 /// What `run` sends around a widget query on one engine.
 struct Guard {
     /// First, outside any transaction (session settings).
@@ -113,6 +120,8 @@ struct Guard {
     begin: Option<&'static str>,
     /// Right after `begin`, inside the transaction.
     local: Vec<String>,
+    /// Ends the transaction (unused without `begin`).
+    end: &'static str,
 }
 
 fn guard(s: &dyn Session, timeout: Duration) -> AppResult<Guard> {
@@ -126,6 +135,7 @@ fn guard(s: &dyn Session, timeout: Duration) -> AppResult<Guard> {
                  set_config('idle_in_transaction_session_timeout', '{}ms', true)",
                 limit_ms(timeout.max(IDLE_LIMIT_FLOOR))
             )],
+            end: "ROLLBACK",
         },
         Dialect::MySql => {
             let limit = if s.server_version().contains("MariaDB") {
@@ -137,12 +147,14 @@ fn guard(s: &dyn Session, timeout: Duration) -> AppResult<Guard> {
                 session: vec![limit, "SET SESSION TRANSACTION READ ONLY".into()],
                 begin: Some("START TRANSACTION READ ONLY"),
                 local: vec![],
+                end: MYSQL_ROLLBACK,
             }
         }
         Dialect::Sqlite => Guard {
             session: vec!["PRAGMA query_only = ON".into()],
             begin: None,
             local: vec![],
+            end: "",
         },
         Dialect::SqlServer | Dialect::ClickHouse => {
             return Err(AppError::new(ErrorKind::Invalid, ENGINE_NOT_SUPPORTED));
@@ -310,7 +322,7 @@ async fn sequence(
     let out = in_transaction(s, begin, &plan.local, sql).await;
     running.store(false, Ordering::SeqCst);
     // Also after a failed BEGIN: the server may have opened the transaction anyway.
-    if let Err(e) = rollback(s).await {
+    if let Err(e) = rollback(s, plan.end).await {
         // Never kept in an unknown transaction state: the server rolls back on disconnect,
         // and `ConnectionLost` makes the board open a new session.
         let _ = s.close().await;
@@ -346,11 +358,11 @@ async fn query(s: &dyn Session, sql: Option<&str>) -> AppResult<Option<Statement
 /// caller then closes the session. An answered `ROLLBACK` always ends the transaction
 /// (PostgreSQL answers it with ReadyForQuery `I`, MySQL / MariaDB clear
 /// `SERVER_STATUS_IN_TRANS`), so nothing more is checked after it.
-async fn rollback(s: &dyn Session) -> AppResult<()> {
+async fn rollback(s: &dyn Session, end: &str) -> AppResult<()> {
     let deadline = tokio::time::Instant::now() + ROLLBACK_BOUND;
     let mut failures = 0;
     let last = loop {
-        let e = match s.execute("ROLLBACK").await {
+        let e = match s.execute(end).await {
             Ok(_) => return Ok(()),
             Err(e) => e,
         };
@@ -576,12 +588,21 @@ mod tests {
         }
     }
 
+    /// What ends the transaction: MySQL / MariaDB whatever the session's
+    /// `completion_type` (#820); PostgreSQL has no such setting.
+    fn end(engine: (Dialect, &str)) -> &'static str {
+        match engine {
+            PG => "ROLLBACK",
+            _ => "ROLLBACK AND NO CHAIN NO RELEASE",
+        }
+    }
+
     /// The whole log of a run of `q` that reached its end.
     fn full_run(engine: (Dialect, &str), q: &'static str) -> Vec<&'static str> {
         let mut log = before_query(engine);
         log.push(q);
         if engine != SQLITE {
-            log.push("ROLLBACK");
+            log.push(end(engine));
         }
         log
     }
@@ -599,7 +620,7 @@ mod tests {
             prepare(&s, WIDGET_TIMEOUT).await.unwrap();
             let mut expected = before_query(engine);
             if engine != SQLITE {
-                expected.push("ROLLBACK");
+                expected.push(end(engine));
             }
             assert_eq!(s.log(), expected, "{}", engine.1);
         }
@@ -790,7 +811,7 @@ mod tests {
             assert_eq!(e.kind, ErrorKind::Cancelled);
             let log = s.log();
             assert!(!log.iter().any(|t| t == "SELECT 1"), "{log:?}");
-            assert_eq!(log.last().map(String::as_str), Some("ROLLBACK"));
+            assert_eq!(log.last().map(String::as_str), Some(end(engine)));
         }
     }
 
@@ -1022,7 +1043,7 @@ mod tests {
         }
         // A lost link is not retried.
         let s = Recorder::replying(MYSQL.0, MYSQL.1, |sql| match sql {
-            "ROLLBACK" => Err(err(ErrorKind::ConnectionLost)),
+            MYSQL_ROLLBACK => Err(err(ErrorKind::ConnectionLost)),
             _ => Ok(no_rows()),
         });
         let e = run(&s, "SELECT 1", WIDGET_TIMEOUT).await.unwrap_err();
@@ -1032,12 +1053,13 @@ mod tests {
         assert_eq!(s.log(), expected);
     }
 
-    /// A session whose first `refused` `ROLLBACK`s fail as cancelled (PostgreSQL 57014,
+    /// A session whose first `refused` `ROLLBACK`s (the engine's [`end`]) fail as cancelled (PostgreSQL 57014,
     /// MySQL / MariaDB 1317), as when late cancel requests reach them.
     fn refusing_rollbacks(engine: (Dialect, &'static str), refused: usize) -> Recorder {
         let rollbacks = Arc::new(Mutex::new(0));
+        let end_text = end(engine);
         Recorder::replying(engine.0, engine.1, move |sql| match sql {
-            "ROLLBACK" => {
+            _ if sql == end_text => {
                 let mut n = rollbacks.lock().unwrap();
                 *n += 1;
                 if *n <= refused {
@@ -1064,7 +1086,7 @@ mod tests {
                 let out = run(&s, "SELECT 1", WIDGET_TIMEOUT).await.unwrap();
                 assert!(out.result.is_some(), "{refused} refused");
                 let mut expected = full_run(engine, "SELECT 1");
-                expected.extend(std::iter::repeat_n("ROLLBACK", refused));
+                expected.extend(std::iter::repeat_n(end(engine), refused));
                 assert_eq!(s.log(), expected, "{refused} refused");
             }
         }

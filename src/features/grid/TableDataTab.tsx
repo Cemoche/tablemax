@@ -692,6 +692,11 @@ function TableDataView({
                       ? strings.grid.rowsSelected(selectedRows, e.model?.rows.length ?? rows)
                       : t.offset === 0 && !t.hasNext && t.rowCount?.t === "exact"
                         ? strings.grid.rowCount(rows)
+                        : t.countStopError && t.countState === "slow"
+                          ? strings.grid.countStillRunning(
+                              strings.grid.footerRange(from, from + rows - 1, formatRowCount(t.rowCount, true)),
+                              t.countStopError.message,
+                            )
                         : t.countState === "cancelled" && t.rowCount?.t !== "exact"
                           ? strings.grid.countCancelled(
                               strings.grid.footerRange(from, from + rows - 1, formatRowCount(t.rowCount, true)),

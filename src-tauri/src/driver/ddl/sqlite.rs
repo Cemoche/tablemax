@@ -4552,7 +4552,11 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             assert_eq!(cols(&real), cols(&mine), "{}", case.table);
-            assert_eq!(real.indexes, mine.indexes, "{}", case.table);
+            // The owners (a foreign key that needs the index, issue #668) are the driver's
+            // own read, tested in `tests/sqlite_driver.rs`; this reader leaves them out.
+            let mut real_indexes = real.indexes.clone();
+            real_indexes.iter_mut().for_each(|i| i.owner = None);
+            assert_eq!(real_indexes, mine.indexes, "{}", case.table);
             session.close().await.unwrap();
         }
     }

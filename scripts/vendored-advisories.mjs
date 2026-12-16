@@ -22,6 +22,7 @@ export const MIN_CRATES = 100;
 export const VENDORED = [
   { name: "bson", version: "2.15.0" },
   { name: "mongodb", version: "3.9.1" },
+  { name: "mysql_common", version: "0.37.3" },
 ];
 
 /**

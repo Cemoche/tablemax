@@ -387,7 +387,7 @@ test("editing through the grid, then commit applies the changes and reloads", as
   ]);
   expect(ipc.tablePage).toHaveBeenCalledTimes(1);
   await act(() => pending().commit("t1", "w1", obj));
-  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, obj, changes, false);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, obj, changes, false);
   await waitFor(() => expect(ipc.tablePage).toHaveBeenCalledTimes(2));
   expect(ipc.tableCount).toHaveBeenCalledTimes(2);
   expect(pending().count("t1")).toBe(0);
@@ -552,7 +552,7 @@ test("the pending changes panel opens with the first change", async () => {
     "true",
   );
   expect(await screen.findByText("DELETE …")).toBeInTheDocument();
-  expect(ipc.changesPreview).toHaveBeenCalledWith("w1", null, obj, [{ kind: "delete", key: key(1) }]);
+  expect(ipc.changesPreview).toHaveBeenCalledWith("w1", null, null, obj, [{ kind: "delete", key: key(1) }]);
 });
 
 test("Row details shows the selected row, follows it and edits it through the store", async () => {
@@ -621,7 +621,7 @@ test("a commit and a reload with shifted rows keep the details on the same recor
   // Mod+S while the field still has the focus: the typed text is already pending.
   await act(() => pending().commit("t1", "w1", obj));
   expect(ipc.changesApply).toHaveBeenCalledWith(
-    "w1", null,
+    "w1", null, null,
     obj,
     [{ kind: "update", key: key(1), set: [["note", { t: "text", v: "note 1!" }]] }],
     false,
@@ -1287,8 +1287,26 @@ test("capture_phase_actions (#149): the table tab's capture-phase actions take a
     await user.keyboard("{Control>}a{/Control}");
     if (!reached) covered.push(a.id);
   }
-  // The toolbar's Reload is bound by AppToolbar (AppToolbar.test.tsx).
-  expect(covered).toEqual(CAPTURE_PHASE_ACTIONS.filter((id) => id !== "tab.reload"));
+  // The toolbar's Reload is bound by AppToolbar (AppToolbar.test.tsx), the documents view
+  // switch by DocumentTab (DocumentTab.test.tsx: no table tab has one).
+  expect(covered).toEqual(CAPTURE_PHASE_ACTIONS.filter((id) => id !== "tab.reload" && id !== "documents.cycleView"));
+});
+
+test("documents.cycleView (#738) is inert in a table tab: Alt+V changes nothing", async () => {
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  const el = await screen.findByTestId("grid");
+  el.tabIndex = 0;
+  el.focus();
+  const gridKey = vi.fn();
+  el.addEventListener("keydown", gridKey);
+  const before = useChrome.getState().tableViews;
+  await userEvent.keyboard("{Alt>}v{/Alt}");
+  // Nothing took the key: it reached the grid as any other, and no view changed.
+  expect(gridKey).toHaveBeenCalled();
+  expect(gridKey.mock.calls[0][0].defaultPrevented).toBe(false);
+  expect(useChrome.getState().tableViews).toBe(before);
 });
 
 test("a held Alt+1 / Alt+2: the repeats never reach the grid (no type-to-edit) and are prevented", async () => {
@@ -1813,13 +1831,13 @@ async function refusedCommit() {
 
 test("a protected connection asks to confirm the commit, showing one SQL per change; Run resends the same list", async () => {
   const changes = await refusedCommit();
-  vi.mocked(ipc.changesPreview).mockImplementation(async (_w, _db, _o, list) =>
+  vi.mocked(ipc.changesPreview).mockImplementation(async (_w, _db, _t, _o, list) =>
     list.length === 2 ? ["UPDATE order_lines SET note = 'changed'", "INSERT INTO order_lines DEFAULT VALUES"] : [],
   );
   await userEvent.click(screen.getByRole("button", { name: commitName }));
   const dialog = await screen.findByRole("dialog");
-  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, obj, changes, false);
-  expect(ipc.changesPreview).toHaveBeenLastCalledWith("w1", null, obj, changes);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, obj, changes, false);
+  expect(ipc.changesPreview).toHaveBeenLastCalledWith("w1", null, null, obj, changes);
   expect(within(dialog).getByText(strings.safety.dialogIntro("Billing", "PROD"))).toBeInTheDocument();
   expect(within(dialog).getByText("UPDATE order_lines SET note = 'changed'")).toBeInTheDocument();
   expect(within(dialog).getByText("INSERT INTO order_lines DEFAULT VALUES")).toBeInTheDocument();
@@ -1829,7 +1847,7 @@ test("a protected connection asks to confirm the commit, showing one SQL per cha
   vi.mocked(ipc.changesApply).mockResolvedValueOnce(applied);
   await userEvent.click(within(dialog).getByRole("button", { name: strings.safety.confirmRun }));
   expect(ipc.changesApply).toHaveBeenCalledTimes(2);
-  expect(ipc.changesApply).toHaveBeenLastCalledWith("w1", null, obj, changes, true);
+  expect(ipc.changesApply).toHaveBeenLastCalledWith("w1", null, null, obj, changes, true);
   await waitFor(() => expect(pending().count("t1")).toBe(0));
   expect(screen.queryByRole("dialog")).toBeNull();
 });
@@ -2688,7 +2706,7 @@ test("confirmation_lists_every_statement", async () => {
   const dialog = await screen.findByRole("dialog");
   // Unconfirmed, with the plan the user was shown.
   expect(ipc.structureApply).toHaveBeenCalledTimes(1);
-  expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", null, obj, ops, false, {
+  expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", null, null, obj, ops, false, {
     statements: STRUCTURE_SQL,
     transactional: true,
     notes: [],
@@ -2723,13 +2741,13 @@ test("confirmation_lists_every_statement", async () => {
   vi.mocked(ipc.structureApply).mockRejectedValueOnce({ kind: "confirmationRequired", message: "0,1" });
   await user.click(screen.getByRole("button", { name: commitName }));
   const again = await screen.findByRole("dialog");
-  expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", null, obj, ops, false, asked);
+  expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", null, null, obj, ops, false, asked);
   vi.mocked(ipc.structureApply).mockResolvedValueOnce(structureApplied);
   await user.click(within(again).getByRole("button", { name: strings.safety.confirmRun }));
   expect(ipc.structureApply).toHaveBeenCalledTimes(3);
   // The whole plan of the question goes back, the very object the backend answered.
-  expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", null, obj, ops, true, asked);
-  expect(vi.mocked(ipc.structureApply).mock.lastCall?.[5]).toBe(asked);
+  expect(ipc.structureApply).toHaveBeenLastCalledWith("w1", null, null, obj, ops, true, asked);
+  expect(vi.mocked(ipc.structureApply).mock.lastCall?.[6]).toBe(asked);
   await waitFor(() => expect(pending().count("t1")).toBe(0));
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(screen.queryByRole("region", { name: sc.title(2) })).toBeNull();
@@ -2751,7 +2769,7 @@ test("the question is never confirmed by the UI on its own: confirmed goes out o
   await user.keyboard("{Escape}");
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(dialog).not.toBeInTheDocument();
-  for (const call of vi.mocked(ipc.structureApply).mock.calls) expect(call[4]).toBe(false);
+  for (const call of vi.mocked(ipc.structureApply).mock.calls) expect(call[5]).toBe(false);
 });
 
 test("grid_reloads_table_info_after_a_structure_commit", async () => {
@@ -2873,7 +2891,7 @@ test("the confirmation of a structure commit shows hidden characters as marked e
   // Display only: Run passes back the plan as the backend answered it.
   vi.mocked(ipc.structureApply).mockResolvedValueOnce(structureApplied);
   await user.click(within(dialog).getByRole("button", { name: strings.safety.confirmRun }));
-  expect(vi.mocked(ipc.structureApply).mock.lastCall?.[5]).toBe(asked);
+  expect(vi.mocked(ipc.structureApply).mock.lastCall?.[6]).toBe(asked);
   expect(asked.statements[0]).toBe(sql);
 });
 

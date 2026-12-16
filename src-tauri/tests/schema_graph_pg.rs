@@ -1647,6 +1647,49 @@ async fn a_cancel_nobody_asked_for_runs_the_read_again() {
     }
 }
 
+/// The session's own `statement_timeout` stops the read's probe or its BEGIN (both run
+/// under it, before the read sets its own limit) on a server whose messages are not in
+/// English (#717): the read reports a timeout, as with an English server, and is not run
+/// again. The decision compares the time taken with the session's limit, never the words.
+/// Before that limit, the same reply is a cancel nobody asked for (#686): run once more.
+#[tokio::test]
+async fn session_timeout_worded_in_another_language_is_a_timeout() {
+    for url in pg_urls() {
+        let params = params_from_url(&url, DriverKind::Postgres);
+        for what in [Refused::Probe, Refused::Begin] {
+            let relay = Refuser::start(&params, what).await;
+            relay.hold.translated.store(true, SeqCst);
+            let db = open_on(&relay.params(&params), params.clone(), unique_schema()).await;
+            run(&db.s, "CREATE TABLE t (id integer PRIMARY KEY)").await;
+            // Long enough for the read's statements on a loaded machine: they run under it.
+            run(&db.s, "SET statement_timeout = '3s'").await;
+
+            // Answered once the session's limit has passed, as the server would.
+            relay.refuse(1);
+            relay.hold.held.store(true, SeqCst);
+            let (s, schema) = (db.s.clone(), db.schema.clone());
+            let read = tokio::spawn(async move { s.schema_graph(Some(&schema)).await });
+            relay.hold.seen.notified().await;
+            tokio::time::sleep(Duration::from_millis(3200)).await;
+            relay.hold.release.notify_one();
+            let err = read.await.unwrap().unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Query, "{}", err.message);
+            assert_eq!(err.message, format!("reading schema {} timed out", db.schema));
+            assert_eq!(relay.left(), 0);
+            relay.hold.held.store(false, SeqCst);
+            assert_eq!(db.state().await, "idle");
+
+            // Answered at once: not the session's timeout, the read runs again.
+            relay.refuse(1);
+            let graph = db.s.schema_graph(Some(&db.schema)).await.unwrap();
+            assert_eq!(table_names(&graph), ["t"]);
+            assert_eq!(relay.left(), 0);
+            assert_eq!(db.state().await, "idle");
+            db.close().await;
+        }
+    }
+}
+
 /// The session may be one where the user left a transaction open: the read never joins
 /// it (its COMMIT would commit the user's work), and leaves it exactly as it was.
 #[tokio::test]

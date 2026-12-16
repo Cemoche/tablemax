@@ -110,16 +110,19 @@ async fn bounded_with<T, Fut: Future<Output = T>>(max_virtual_kib: Option<u64>, 
     let (hwm, peak) = (status_kib("VmHWM:"), status_kib("VmPeak:"));
     let out = f.await;
     if let (Some(before), Some(after)) = (hwm, status_kib("VmHWM:")) {
-        let virt = peak.zip(status_kib("VmPeak:")).map_or(0, |(b, a)| a - b);
+        // A high-water mark read lower the second time measures as no growth (seen on a CI
+        // runner, #823): the bound below is an upper one.
+        let grown = after.saturating_sub(before);
+        let virt = peak.zip(status_kib("VmPeak:")).map_or(0, |(b, a)| a.saturating_sub(b));
         eprintln!(
             "peak: resident +{} MiB, virtual +{} MiB",
-            (after - before) / 1024,
+            grown / 1024,
             virt / 1024
         );
         assert!(
-            after - before < MAX_GROWTH_KIB,
+            grown < MAX_GROWTH_KIB,
             "the peak resident memory grew by {} MiB",
-            (after - before) / 1024
+            grown / 1024
         );
         if let Some(max) = max_virtual_kib {
             assert!(virt < max, "the peak virtual size grew by {} MiB", virt / 1024);
@@ -226,6 +229,38 @@ fn server_announcing_huge_messages_is_refused() {
             };
             assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
             assert!(e.message.contains("larger than a MongoDB server sends"), "{}", e.message);
+        });
+    }
+}
+
+/// The app's own `hello` of the connect (#785): whatever the server does with it, a failed
+/// connect is a connection failure (`Connection`), never a query error. The driver's own
+/// handshake (`isMaster`) is answered plainly, so only the app's command goes wrong.
+#[test]
+fn refused_hello_at_connect_is_a_connection_failure() {
+    type Reply = fn() -> Wire;
+    let cases: [(&str, Reply); 3] = [
+        ("refused", || {
+            Wire::Body(fake_mongo::bytes_of(
+                &mongodb::bson::doc! { "ok": 0.0, "errmsg": "hello refused", "code": 8000, "codeName": "AtlasError" },
+            ))
+        }),
+        // A body that is no BSON document.
+        ("malformed", || Wire::Body(vec![0xff; 24])),
+        ("oversized", || huge(ANNOUNCED as usize - 16)),
+    ];
+    for (case, reply) in cases {
+        let name = format!("refused_hello_at_connect_is_a_connection_failure_{case}");
+        in_child_named("refused_hello_at_connect_is_a_connection_failure", &name, move || async move {
+            let server = fake_mongo::start_wire(wire(move |name, _| (name == "hello").then(reply))).await;
+            bounded(async {
+                let Err(e) = connect(&server).await else {
+                    panic!("a server that refuses the app's hello must fail the connect ({case})");
+                };
+                assert_eq!(e.kind, ErrorKind::Connection, "{case}: {}", e.message);
+                assert!(!e.message.contains("127.0.0.1:"), "{case}: {}", e.message);
+            })
+            .await;
         });
     }
 }

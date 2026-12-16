@@ -40,6 +40,8 @@ use crate::window_guard::GuardedCommands;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // The clock of the page-script line (`close_gate::page_script_notice`).
+    close_gate::since_app_start();
     driver::tls::install_crypto_provider();
     // The application menu, on macOS only (`menu.rs`): elsewhere the builder comes back
     // untouched.
@@ -145,6 +147,10 @@ pub fn run() {
             commands::documents_page,
             commands::documents_count,
             commands::documents_fields,
+            commands::keyspace_list,
+            commands::keys_scan,
+            commands::key_info,
+            commands::key_delete,
             commands::document_get,
             commands::documents_cancel,
             commands::documents_explain,
