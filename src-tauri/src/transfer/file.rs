@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::jobs::{Job, PartPaths};
+use crate::driver::Held;
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::private_fs;
 
@@ -174,7 +175,8 @@ fn write_and_sync(mut file: File, bytes: &[u8]) -> AppResult<()> {
 }
 
 enum Cmd {
-    Chunk(Vec<u8>),
+    /// Bytes to write, and the stream budget they hold: given back once written.
+    Chunk(Vec<u8>, Option<Held>),
     Commit,
 }
 
@@ -191,10 +193,13 @@ fn write_all(
     let mut written = 0u64;
     while let Some(cmd) = rx.blocking_recv() {
         match cmd {
-            Cmd::Chunk(bytes) => {
+            Cmd::Chunk(bytes, held) => {
                 out.write_all(&bytes)
                     .map_err(|e| io_err("could not write the file", e))?;
                 written += bytes.len() as u64;
+                // In the file's buffer or on disk now: the bytes in flight go back.
+                drop(bytes);
+                drop(held);
             }
             Cmd::Commit => {
                 let file = out
@@ -303,7 +308,13 @@ impl FileSink {
     /// Queues `chunk` (waits while [`CHUNK_QUEUE`] chunks are pending). A failed writer
     /// thread is reported here as `Io` (possibly one call after the failing write).
     pub async fn write(&self, chunk: Vec<u8>) -> AppResult<()> {
-        if self.tx.send(Cmd::Chunk(chunk)).await.is_ok() {
+        self.write_holding(chunk, None).await
+    }
+
+    /// [`Self::write`], keeping `held` (bytes of a stream budget) until the chunk is
+    /// written: what the chunk was made from counts as in flight until then.
+    pub async fn write_holding(&self, chunk: Vec<u8>, held: Option<Held>) -> AppResult<()> {
+        if self.tx.send(Cmd::Chunk(chunk, held)).await.is_ok() {
             return Ok(());
         }
         Err(self

@@ -1451,6 +1451,12 @@ impl SessionManager {
         self.after_leak_repair(|store| store.list()).await
     }
 
+    /// The notice of a data folder that could not be written at start (#593): the same
+    /// answer every time it is asked.
+    pub fn data_folder_notice(&self) -> Option<store::DataFolderNotice> {
+        self.store.notice()
+    }
+
     /// The notice of the start-up repair, due once (the first window that asks gets it).
     pub async fn repair_notice(&self) -> AppResult<store::RepairNotice> {
         self.after_leak_repair(|store| store.take_repair_notice()).await
@@ -1554,6 +1560,9 @@ impl SessionManager {
         let (st, sec, id) = (self.store.clone(), self.secrets.clone(), id.to_string());
         let (queries, identity) = (self.queries_dir.clone(), self.identity.clone());
         blocking(move || {
+            // A store that cannot be written refuses first: moving the queries aside before
+            // that refusal, on an empty stand-in that lists no connection, deleted them (#593).
+            st.ensure_writable()?;
             // Saved queries may hold sensitive values like the history: they go with
             // the connection. Their folder is moved aside first (a failure there keeps
             // everything, so the user can retry), then the connection is deleted. The
@@ -4356,6 +4365,15 @@ impl UsersRead {
         }
     }
 
+    /// Whether a statement of the read runs on the connection now (armed), as opposed to
+    /// waiting for it.
+    fn holds_connection(&self) -> bool {
+        self.slot()
+            .statement
+            .as_ref()
+            .is_some_and(StatementCancel::is_armed)
+    }
+
     /// Interrupts the statement of the read while it holds the connection; nothing is sent
     /// otherwise, so nothing else on the connection is ever hit.
     async fn send_cancel(&self) -> AppResult<()> {
@@ -4591,9 +4609,9 @@ impl SessionManager {
     /// statement a read runs is interrupted by its own cancel, armed by the driver only
     /// while it holds the browse connection alone, so a page, count or commit of the same
     /// connection is never hit; one still waiting behind them does not start. Re-sent every
-    /// [`CANCEL_RESEND_INTERVAL`] until the reads return, for at most [`CANCEL_TIMEOUT`]: an
-    /// error when one still runs then (e.g. still queued behind a commit; it stops once it
-    /// gets the connection). `Ok` when none runs: a read that starts afterwards is not
+    /// [`CANCEL_RESEND_INTERVAL`] until the reads return, for at most [`CANCEL_TIMEOUT`]. `Ok`
+    /// also when one still runs then (e.g. still queued behind a commit: the cancel is
+    /// recorded, it stops once it gets the connection, #605), and when none runs: a read that starts afterwards is not
     /// stopped. `NotFound` for a workspace that is not open.
     pub async fn users_cancel(&self, workspace_id: &str) -> AppResult<()> {
         if !self.state().workspaces.contains_key(workspace_id) {
@@ -4609,11 +4627,20 @@ impl SessionManager {
                 move || async move { read.send_cancel().await },
             )
         });
-        futures_util::future::join_all(loops)
-            .await
-            .into_iter()
-            .collect::<AppResult<Vec<()>>>()
-            .map(|_| ())
+        let outcomes = futures_util::future::join_all(loops).await;
+        // At the deadline a read may still be queued behind a long commit: the cancel is
+        // recorded (`request_cancel`), the read stops by itself when it gets the
+        // connection and never starts its statement. That is not a failure of the cancel
+        // (#605): `Ok`, as when the reads had returned. A statement that holds the
+        // connection and ignored the cancel is still an error.
+        for (read, outcome) in reads.iter().zip(outcomes) {
+            if let Err(e) = outcome
+                && read.holds_connection()
+            {
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// Users reads of the workspace in flight (tests).
@@ -4645,6 +4672,30 @@ impl SessionManager {
             .is_some_and(|ws| !ws.reconnecting && std::ptr::addr_eq(ws.browse.base(), browse))
     }
 
+    /// The database epoch and the target of the workspace, for [`Self::users_still_on`].
+    fn users_place(&self, workspace_id: &str) -> AppResult<(u64, String)> {
+        let st = self.state();
+        let ws = st
+            .workspaces
+            .get(workspace_id)
+            .ok_or_else(|| workspace_not_found(workspace_id))?;
+        Ok((ws.database_epoch, store::target_id(&ws.config)))
+    }
+
+    /// `ConnectionLost` ([`USERS_CONNECTION_CHANGED`]) unless the workspace is still on the
+    /// database and the target of `place` (the same rule as a grid commit's
+    /// [`Workspace::check_tab_place`], with the epoch rather than the name).
+    fn users_still_on(&self, workspace_id: &str, place: &(u64, String)) -> AppResult<()> {
+        let now = self.users_place(workspace_id).ok();
+        if now.as_ref() == Some(place) {
+            return Ok(());
+        }
+        Err(AppError::new(
+            ErrorKind::ConnectionLost,
+            USERS_CONNECTION_CHANGED,
+        ))
+    }
+
     /// Runs `read` (a function of `driver::accounts`) on the browse connection seen through
     /// [`AccountReads`], with the rules of the block's docs.
     async fn on_browse_accounts<T, F, Fut>(&self, workspace_id: &str, read: F) -> AppResult<T>
@@ -4653,9 +4704,21 @@ impl SessionManager {
         Fut: Future<Output = AppResult<T>>,
     {
         let end = EndUsersRead::begin(&self.users_reads, workspace_id);
+        // Where the read starts: the database (its epoch) and the server account (#605). The
+        // retry runs only while the workspace is still there.
+        let place = self.users_place(workspace_id)?;
         let mut again = false;
         loop {
+            if again {
+                self.users_still_on(workspace_id, &place)?;
+            }
             let browse = self.browse(workspace_id).await?;
+            if again {
+                // The rebuilt connection is the workspace's now: it must be the same
+                // database and server as the first attempt's (a switch or a reconnect to
+                // another target may have landed while it was rebuilt).
+                self.users_still_on(workspace_id, &place)?;
+            }
             let out = read(AccountReads {
                 browse: browse.clone(),
                 read: end.read.clone(),
@@ -10675,6 +10738,48 @@ mod tests {
         mgr.delete_connection("c1").await.unwrap();
         assert!(mgr.list_connections().await.unwrap().is_empty());
         assert_eq!(std::fs::read_dir(&queries).unwrap().count(), 0);
+    }
+
+    /// A store that cannot be written (here: not even read, so it is an empty stand-in) refuses
+    /// the delete BEFORE the saved queries of the connection are moved aside: they were
+    /// deleted for a connection the stand-in did not list (#593).
+    #[tokio::test]
+    async fn a_refused_delete_leaves_the_saved_queries_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let queries = dir.path().join("queries");
+        std::fs::write(
+            dir.path().join("app.db"),
+            b"not a database at all, and long enough to be read as one",
+        )
+        .unwrap();
+        let store = ConnectionStore::open_or_degraded(&dir.path().join("app.db")).unwrap();
+        assert!(store.problem().is_some());
+        let known_hosts = KnownHosts { system: None, app: dir.path().join("known_hosts") };
+        let mgr = SessionManager::new(Arc::new(store), Arc::new(MemorySecretStore::new()), known_hosts)
+            .with_ssh_config(SshConfigFile::default())
+            .with_queries_dir(queries.clone());
+        saved_queries::write(&queries, "c1", "q", "select 1").unwrap();
+        saved_queries::write(&queries, "c1", "other", "select 2").unwrap();
+        let tree = |q: &Path| -> Vec<(String, Vec<u8>)> {
+            let mut v = Vec::new();
+            for d in std::fs::read_dir(q).unwrap() {
+                let d = d.unwrap();
+                for f in std::fs::read_dir(d.path()).unwrap() {
+                    let f = f.unwrap();
+                    v.push((
+                        format!("{}/{}", d.file_name().to_string_lossy(), f.file_name().to_string_lossy()),
+                        std::fs::read(f.path()).unwrap(),
+                    ));
+                }
+            }
+            v.sort();
+            v
+        };
+        let before = tree(&queries);
+        assert_eq!(before.len(), 2);
+        let err = mgr.delete_connection("c1").await.unwrap_err();
+        assert_eq!(err.message, store::data_folder::NOT_SAVED_READ_ONLY);
+        assert_eq!(tree(&queries), before, "the saved queries are as they were");
     }
 
     /// The app died during a delete (folder moved aside, row kept), a query was saved
