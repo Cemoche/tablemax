@@ -1377,21 +1377,26 @@ pub fn save_connection(
         match store.get(&cfg.id) {
             Ok(stored) => Some(stored),
             Err(e) if e.kind == ErrorKind::NotFound => None,
+            // A row that does not parse is overwritten by a save that keeps no secret, as before.
+            Err(_) if !(keeps_db || keeps_ssh) => None,
             Err(e) => return Err(e),
         }
     };
+    let may_hold = |kind: SecretKind| stored.as_ref().is_none_or(|prev| keeps_in_keyring(prev, kind));
     if !fresh
         && (keeps_db || keeps_ssh)
         && let Some(stored) = &stored
     {
         let follows = |kind| secret_follows(stored, &cfg, kind);
-        if keeps_db && !follows(SecretKind::DbPassword) {
+        // A row that kept nothing in the keyring cannot vouch for an entry found there (left
+        // by an old failed save, possibly typed for another host): it is never kept (#778).
+        if keeps_db && (!follows(SecretKind::DbPassword) || !may_hold(SecretKind::DbPassword)) {
             return Err(AppError::new(ErrorKind::Auth, "password required"));
         }
         // An SSH secret follows the same target whatever the TLS mode.
         if let Some(ssh) = &cfg.ssh
             && keeps_ssh
-            && !follows(SecretKind::SshPassword)
+            && (!follows(SecretKind::SshPassword) || ssh.secret_kind().is_some_and(|k| !may_hold(k)))
         {
             return Err(ssh.secret_required());
         }
@@ -1400,7 +1405,6 @@ pub fn save_connection(
     // (#778): a save that sets and removes nothing never touches the keyring, so an Ask /
     // None connection saves without one. A row that cannot be read is not known to hold
     // nothing: every removal is tried, as before.
-    let may_hold = |kind: SecretKind| stored.as_ref().is_none_or(|prev| keeps_in_keyring(prev, kind));
     // The keyring writes of this save: `Some` stores a typed secret, `None` removes one.
     let mut writes: Vec<(SecretKind, Option<&str>)> = Vec::new();
     match (cfg.password_mode, password.as_deref()) {
@@ -3781,5 +3785,33 @@ mod tests {
 
     fn saved_with_secrets_spy(store: &ConnectionStore, sec: &Spy) -> ConnectionConfig {
         save_connection(store, sec, ssh_cfg(SshAuth::Password), Some("db".into()), Some("ssh".into())).unwrap()
+    }
+
+    /// #778: an entry no row accounts for (an old failed save left it) is never kept by a
+    /// switch from Ask to keyring with no password typed.
+    #[test]
+    fn a_stale_entry_is_not_kept_when_a_row_switches_to_keyring() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = MemorySecretStore::new();
+        let mut base = ssh_cfg(SshAuth::Password);
+        base.password_mode = PasswordMode::Ask;
+        base.ssh.as_mut().unwrap().secret_mode = PasswordMode::Ask;
+        let saved = save_connection(&store, &sec, base, None, None).unwrap();
+        for kind in [SecretKind::DbPassword, SecretKind::SshPassword] {
+            sec.set(&SecretKey::new(&saved.id, kind), "planted").unwrap();
+        }
+        let mut db = saved.clone();
+        db.password_mode = PasswordMode::Keyring;
+        let err = save_connection(&store, &sec, db, None, None).unwrap_err();
+        assert_eq!((err.kind, err.message.as_str()), (ErrorKind::Auth, "password required"));
+        let mut tunnel = saved.clone();
+        tunnel.ssh.as_mut().unwrap().secret_mode = PasswordMode::Keyring;
+        let err = save_connection(&store, &sec, tunnel.clone(), None, None).unwrap_err();
+        assert_eq!(err.message, "ssh password required");
+        assert_eq!(store.get(&saved.id).unwrap(), saved, "refused: the row is as it was");
+        // Typed once, it is saved and replaces the planted entry.
+        save_connection(&store, &sec, tunnel, None, Some("typed".into())).unwrap();
+        assert_eq!(sec.get(&SecretKey::new(&saved.id, SecretKind::SshPassword)).unwrap().as_deref(), Some("typed"));
     }
 }
