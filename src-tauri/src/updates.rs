@@ -38,6 +38,10 @@ use tokio::sync::Notify;
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::settings::{self, UpdateCheck};
 
+/// The end-to-end update test's hook: debug builds only, never in a release binary.
+#[cfg(debug_assertions)]
+pub mod e2e;
+
 /// The one manifest the app reads (`plugins.updater.endpoints` in `tauri.conf.json`).
 pub const ENDPOINT: &str = "https://github.com/Cemoche/tablemax/releases/latest/download/latest.json";
 /// Every package the app downloads sits under this, plus `<announced version>/<file name>`
