@@ -44,7 +44,7 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
       - name: Type check (the TypeScript half of pnpm lint)
-        run: pnpm exec tsc --noEmit && pnpm exec tsc -p tsconfig.node.json --noEmit
+        run: pnpm exec tsc --noEmit && pnpm exec tsc -p tsconfig.node.json --noEmit && pnpm exec tsc -p tsconfig.scripts.json
 
   layout:
     # The built frontend in a real browser engine, with a fake backend (tests/layout/, #590):
@@ -146,11 +146,22 @@ jobs:
         run: |
           eval "$(scripts/test-dbs.sh env)"
           cargo test --manifest-path src-tauri/Cargo.toml
+      # A full disk or memory stops the job without a word: say what was left.
+      - name: Runner disk, memory and containers
+        if: always()
+        timeout-minutes: 2
+        run: |
+          df -h /
+          free -m
+          docker stats --no-stream --format 'table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}'
+      # Bounded: a docker daemon that does not answer must not hold the job until its timeout.
       - name: Container logs on failure
         if: failure()
+        timeout-minutes: 3
         run: docker compose -p "$TABLEMAX_TEST_PROJECT" -f docker-compose.test.yml logs --tail 200
       - name: Stop the test databases
         if: always()
+        timeout-minutes: 3
         run: bash scripts/test-dbs.sh down
 
   hygiene:
@@ -266,7 +277,7 @@ jobs:
           mode=enforce
           if [[ "$EVENT" == pull_request ]]; then
             files="$(git diff --name-only "$BASE_SHA...$HEAD_SHA")"
-            if ! grep -qxE 'src-tauri/Cargo\.lock|src-tauri/Cargo\.toml|pnpm-lock\.yaml|package\.json|deny\.toml|scripts/check-advisories\.sh' <<<"$files"; then
+            if ! grep -qxE 'src-tauri/Cargo\.lock|src-tauri/Cargo\.toml|pnpm-lock\.yaml|package\.json|deny\.toml|scripts/check-advisories\.sh|scripts/vendored-advisories\.mjs' <<<"$files"; then
               mode=warn
             fi
           fi

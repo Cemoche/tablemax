@@ -21,6 +21,7 @@ use tablemax_lib::driver::ddl::{
     self, AlterOp, ColumnDefault, ColumnPatch, DdlContext, DdlNote, DdlPlan, NewColumn, NewIndex,
     STRUCTURE_CHANGED, StructureOutcome, set_ddl_lock_timeout_secs,
 };
+use tablemax_lib::driver::meta::{IndexOwner, IndexOwnerKind, TableInfo};
 use tablemax_lib::driver::postgres::{connect_postgres, connect_postgres_editing_structure};
 use tablemax_lib::driver::sql::qualified;
 use tablemax_lib::driver::{
@@ -464,12 +465,8 @@ async fn indexes_add_drop_and_unique_constraint() {
         db.exec(&format!("CREATE INDEX t_b_idx ON {} (b)", db.q("t")))
             .await;
         let ops = [
-            AlterOp::DropIndex {
-                name: "t_a_key".into(),
-            },
-            AlterOp::DropIndex {
-                name: "t_b_idx".into(),
-            },
+            drop_index("t_a_key"),
+            drop_index("t_b_idx"),
             add_index("t_a_b_key", &["a", "b"], true),
         ];
         let o = db.commit("t", &ops).await.unwrap();
@@ -478,6 +475,209 @@ async fn indexes_add_drop_and_unique_constraint() {
         let names: Vec<&str> = info.indexes.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, ["t_pkey", "t_a_b_key"]);
         assert!(info.indexes[1].unique);
+    }
+}
+
+fn drop_index(name: &str) -> AlterOp {
+    AlterOp::DropIndex { name: name.into() }
+}
+
+/// Issue #639: the table info says what needs an index, where the server refuses `DROP
+/// INDEX` (what it says is checked here, not assumed), and the editor follows it:
+/// - the index of a UNIQUE or EXCLUDE constraint of the table is dropped as
+///   `ALTER TABLE … DROP CONSTRAINT` (with a note), never `CASCADE`;
+/// - refused before any SQL: a primary key; a unique index or UNIQUE constraint a foreign
+///   key references (the server refuses `DROP CONSTRAINT` too); on a partition, the copy of
+///   the partitioned table's primary key or index;
+/// - a foreign key declared by a partitioned table is named once, as declared (not one of
+///   its per-partition clones), the same on every read;
+/// - a plan read before the index became a constraint's does not run.
+#[tokio::test]
+async fn index_owner_is_what_drop_index_refuses() {
+    use IndexOwnerKind as K;
+    for url in pg_urls() {
+        let db = db(&url).await;
+        let (t, p) = (db.q("t"), db.q("p"));
+        for sql in [
+            format!(
+                "CREATE TABLE {t} (id int PRIMARY KEY, a int, b int, c int, d int, e int, \
+                 r int4range, CONSTRAINT t_a_key UNIQUE (a), CONSTRAINT t_e_key UNIQUE (e), \
+                 CONSTRAINT t_r_excl EXCLUDE USING gist (r WITH &&))"
+            ),
+            format!("CREATE UNIQUE INDEX t_b_uidx ON {t} (b)"),
+            format!("CREATE UNIQUE INDEX t_c_uidx ON {t} (c)"),
+            format!("CREATE UNIQUE INDEX t_d_uidx ON {t} (d)"),
+            format!(
+                "CREATE TABLE {} (id int, b int, e int, CONSTRAINT child_b_fkey FOREIGN KEY (b) \
+                 REFERENCES {t} (b), CONSTRAINT child_e_fkey FOREIGN KEY (e) REFERENCES {t} (e))",
+                db.q("child")
+            ),
+            // A partitioned referencing table: one FK row on it, one clone per partition.
+            format!(
+                "CREATE TABLE {} (k int, d int, CONSTRAINT cp_d_fkey FOREIGN KEY (d) \
+                 REFERENCES {t} (d)) PARTITION BY RANGE (k)",
+                db.q("cp")
+            ),
+            format!(
+                "CREATE TABLE {} PARTITION OF {} FOR VALUES FROM (0) TO (10)",
+                db.q("cp_a"),
+                db.q("cp")
+            ),
+            format!(
+                "CREATE TABLE {} PARTITION OF {} FOR VALUES FROM (10) TO (20)",
+                db.q("cp_0"),
+                db.q("cp")
+            ),
+            format!(
+                "CREATE TABLE {p} (id int, k int, v int, PRIMARY KEY (id, k)) PARTITION BY RANGE (k)"
+            ),
+            format!(
+                "CREATE TABLE {} PARTITION OF {p} FOR VALUES FROM (0) TO (10)",
+                db.q("p1")
+            ),
+            format!("CREATE INDEX p_v_idx ON {p} (v)"),
+        ] {
+            db.exec(&sql).await;
+        }
+        let owner = |kind, name: &str, table: Option<&str>| {
+            Some(IndexOwner {
+                kind,
+                name: name.into(),
+                table: table.map(|t| db.obj(t)),
+            })
+        };
+        let owners = |info: TableInfo| {
+            let mut out: Vec<(String, Option<IndexOwner>)> =
+                info.indexes.into_iter().map(|i| (i.name, i.owner)).collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        };
+        let info = |table: &'static str| {
+            let db = &db;
+            async move { db.raw.table_info(&db.obj(table)).await.unwrap() }
+        };
+        let t_owners = [
+            ("t_a_key".into(), owner(K::Unique, "t_a_key", None)),
+            (
+                "t_b_uidx".into(),
+                owner(K::ForeignKey, "child_b_fkey", Some("child")),
+            ),
+            ("t_c_uidx".into(), None),
+            ("t_d_uidx".into(), owner(K::ForeignKey, "cp_d_fkey", Some("cp"))),
+            (
+                "t_e_key".into(),
+                owner(K::ForeignKey, "child_e_fkey", Some("child")),
+            ),
+            ("t_pkey".into(), owner(K::PrimaryKey, "t_pkey", None)),
+            ("t_r_excl".into(), owner(K::Exclusion, "t_r_excl", None)),
+        ];
+        // The same on every read, the structure context included (no spurious change).
+        for _ in 0..3 {
+            assert_eq!(owners(info("t").await), t_owners);
+        }
+        let first = db.s.ddl_context(&db.obj("t")).await.unwrap();
+        for _ in 0..3 {
+            assert_eq!(db.s.ddl_context(&db.obj("t")).await.unwrap(), first);
+        }
+        assert_eq!(
+            owners(info("p").await),
+            [
+                ("p_pkey".into(), owner(K::PrimaryKey, "p_pkey", None)),
+                ("p_v_idx".into(), None),
+            ]
+        );
+        assert_eq!(
+            owners(info("p1").await),
+            [
+                ("p1_pkey".into(), owner(K::ParentIndex, "p_pkey", Some("p"))),
+                ("p1_v_idx".into(), owner(K::ParentIndex, "p_v_idx", Some("p"))),
+            ]
+        );
+
+        // What the server says (names schema-qualified, SQLSTATE 2BP01).
+        let sch = &db.schema;
+        for (sql, says) in [
+            ("DROP INDEX {t_pkey}", format!("constraint t_pkey on table {sch}.t requires it")),
+            ("DROP INDEX {t_a_key}", format!("constraint t_a_key on table {sch}.t requires it")),
+            ("DROP INDEX {t_r_excl}", format!("constraint t_r_excl on table {sch}.t requires it")),
+            ("DROP INDEX {t_b_uidx}", "other objects depend on it".to_string()),
+            ("DROP INDEX {t_d_uidx}", "other objects depend on it".to_string()),
+            ("ALTER TABLE {t} DROP CONSTRAINT t_e_key", "other objects depend on it".to_string()),
+            ("DROP INDEX {p_pkey}", format!("constraint p_pkey on table {sch}.p requires it")),
+            ("DROP INDEX {p1_pkey}", format!("index {sch}.p_pkey requires it")),
+            ("DROP INDEX {p1_v_idx}", format!("index {sch}.p_v_idx requires it")),
+        ] {
+            let mut sql = sql.replace("{t}", &t);
+            for name in ["t_pkey", "t_a_key", "t_r_excl", "t_b_uidx", "t_d_uidx", "p_pkey", "p1_pkey", "p1_v_idx"] {
+                sql = sql.replace(&format!("{{{name}}}"), &db.q(name));
+            }
+            let e = db.raw.execute(&sql).await.unwrap_err();
+            assert!(e.message.contains(&says), "{sql}: {e:?}");
+            assert_eq!(e.sqlstate.as_deref(), Some("2BP01"), "{sql}: {e:?}");
+        }
+
+        // The editor refuses these before writing any SQL, a valid change beside them or not.
+        let before = db.snapshot("t").await;
+        for (table, index, names) in [
+            ("t", "t_pkey", "the primary key index cannot be dropped".to_string()),
+            ("t", "t_b_uidx", "foreign key \"child_b_fkey\" of table \"child\"".into()),
+            ("t", "t_e_key", "foreign key \"child_e_fkey\" of table \"child\"".into()),
+            ("t", "t_d_uidx", "foreign key \"cp_d_fkey\" of table \"cp\"".into()),
+            ("p1", "p1_pkey", "the primary key index cannot be dropped".into()),
+            ("p1", "p1_v_idx", "index \"p_v_idx\" of the partitioned table \"p\"".into()),
+        ] {
+            let ops = [comment("id", "x"), drop_index(index)];
+            let e = db.plan_on(&*db.s, table, &ops).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{index}: {e:?}");
+            assert!(
+                e.message.starts_with("change 1: ") && e.message.contains(&names),
+                "{index}: {e:?}"
+            );
+        }
+        assert_eq!(db.snapshot("t").await, before);
+
+        // A plan read before another session made the index a constraint's (a stale
+        // context): `apply_ddl` reads the context again under the lock, sees it changed,
+        // and nothing runs.
+        let (stale_ctx, stale_plan) = db
+            .plan("t", &[comment("id", "x"), drop_index("t_c_uidx")])
+            .await;
+        assert_eq!(stale_plan.statements[0], format!("DROP INDEX {}", db.q("t_c_uidx")));
+        db.exec(&format!(
+            "ALTER TABLE {t} ADD CONSTRAINT t_c_key UNIQUE USING INDEX t_c_uidx"
+        ))
+        .await;
+        let before = db.snapshot("t").await;
+        let e = db.s.apply_ddl(&stale_ctx, &stale_plan).await.unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, STRUCTURE_CHANGED));
+        assert_eq!(db.snapshot("t").await, before);
+
+        // The indexes of UNIQUE and EXCLUDE constraints are dropped with their constraint
+        // (the server renamed `t_c_uidx` to the constraint's name).
+        let ops = [drop_index("t_a_key"), drop_index("t_r_excl"), drop_index("t_c_key")];
+        let (_, plan) = db.plan("t", &ops).await;
+        assert_eq!(
+            plan.statements,
+            ["t_a_key", "t_c_key", "t_r_excl"]
+                .map(|c| format!("ALTER TABLE {t} DROP CONSTRAINT \"{c}\""))
+        );
+        assert_eq!(plan.notes.len(), 3, "{:?}", plan.notes);
+        assert!(matches!(
+            &plan.notes[0],
+            DdlNote::ConstraintDropped { constraint, exclusion: false, .. } if constraint == "t_a_key"
+        ));
+        let o = db.commit("t", &ops).await.unwrap();
+        assert!(applied(&o), "{o:?}");
+        let left: Vec<String> = owners(info("t").await).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(left, ["t_b_uidx", "t_d_uidx", "t_e_key", "t_pkey"]);
+
+        // What nothing needs is dropped: a parent index (with its partitions' copies).
+        let o = db.commit("p", &[drop_index("p_v_idx")]).await.unwrap();
+        assert!(applied(&o), "{o:?}");
+        assert_eq!(
+            owners(info("p1").await),
+            [("p1_pkey".into(), owner(K::ParentIndex, "p_pkey", Some("p")))]
+        );
     }
 }
 
@@ -1691,5 +1891,72 @@ async fn structure_editing_stays_off_until_activated() {
         assert_eq!(app.apply_ddl(&ctx, &plan).await.unwrap_err().message, off);
         assert_eq!(db.snapshot("t").await, before);
         app.close().await.unwrap();
+    }
+}
+
+/// Issue #687: the plan of dropping a UNIQUE constraint says how many partitions carry a
+/// copy (all levels), a table with no partition or no partitioning says 0, and the server
+/// drops every copy with the parent's constraint but refuses to drop one on a partition.
+#[tokio::test]
+async fn dropping_a_constraint_of_a_partitioned_table_counts_the_partitions() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        for sql in [
+            "CREATE TABLE {pt} (id int, k int, a int, CONSTRAINT pt_a_key UNIQUE (a, k)) PARTITION BY RANGE (k)",
+            "CREATE TABLE {pt1} PARTITION OF {pt} FOR VALUES FROM (0) TO (10)",
+            "CREATE TABLE {pt2} PARTITION OF {pt} FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (k)",
+            "CREATE TABLE {pt2a} PARTITION OF {pt2} FOR VALUES FROM (10) TO (15)",
+            "CREATE TABLE {p0} (id int, k int, a int, CONSTRAINT p0_a_key UNIQUE (a, k)) PARTITION BY RANGE (k)",
+            "CREATE TABLE {plain} (id int, a int, CONSTRAINT plain_a_key UNIQUE (a))",
+        ] {
+            let mut sql = sql.to_string();
+            for n in ["pt", "pt1", "pt2", "pt2a", "p0", "plain"] {
+                sql = sql.replace(&format!("{{{n}}}"), &db.q(n));
+            }
+            db.exec(&sql).await;
+        }
+        let noted = |table: &'static str, index: &'static str| {
+            let db = &db;
+            async move {
+                let (_, plan) = db.plan(table, &[drop_index(index)]).await;
+                plan.notes
+                    .into_iter()
+                    .find_map(|n| match n {
+                        DdlNote::ConstraintDropped { partitions, .. } => Some(partitions),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("no ConstraintDropped note on {table}"))
+            }
+        };
+        // Two partitions and one sub-partition: every level counts.
+        assert_eq!(noted("pt", "pt_a_key").await, 3);
+        assert_eq!(noted("p0", "p0_a_key").await, 0);
+        assert_eq!(noted("plain", "plain_a_key").await, 0);
+
+        // On a partition the copy is the parent's: the editor refuses it with the reason
+        // before any SQL, and the server refuses it too.
+        let info = db.raw.table_info(&db.obj("pt1")).await.unwrap();
+        let copy = info.indexes.iter().find(|i| i.name == "pt1_a_k_key").unwrap();
+        assert_eq!(copy.owner.as_ref().map(|o| o.kind), Some(IndexOwnerKind::ParentIndex));
+        let e = db
+            .plan_on(&*db.s, "pt1", &[drop_index("pt1_a_k_key")])
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid, "{e:?}");
+        assert!(e.message.contains("is part of index"), "{e:?}");
+        let e = db
+            .raw
+            .execute(&format!("ALTER TABLE {} DROP CONSTRAINT pt1_a_k_key", db.q("pt1")))
+            .await
+            .unwrap_err();
+        assert!(e.message.contains("cannot drop inherited constraint"), "{e:?}");
+
+        // The commit drops the constraint and its index on all three descendants.
+        let o = db.commit("pt", &[drop_index("pt_a_key")]).await.unwrap();
+        assert!(applied(&o), "{o:?}");
+        for t in ["pt", "pt1", "pt2", "pt2a"] {
+            let info = db.raw.table_info(&db.obj(t)).await.unwrap();
+            assert!(info.indexes.is_empty(), "{t}: {:?}", info.indexes);
+        }
     }
 }

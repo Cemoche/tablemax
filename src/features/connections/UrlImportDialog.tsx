@@ -8,8 +8,6 @@ import type { ConnectionConfig } from "../../lib/types";
 import { SecretInput } from "./SecretInput";
 
 interface Props {
-  /** MongoDB URIs are taken (experimental flag on, #70). */
-  mongodb?: boolean;
   /**
    * SQL Server URLs are taken (experimental flag on). Off, they are not a valid URL, as
    * before the driver existed: nothing names it until the connection form offers it.
@@ -34,7 +32,6 @@ interface Props {
 export function UrlImportDialog({
   onResult,
   onCancel,
-  mongodb = false,
   sqlserver = false,
   redis = false,
   clickhouse = false,
@@ -59,12 +56,12 @@ export function UrlImportDialog({
   const parsed = useMemo(() => {
     if (!text.trim()) return null;
     // The same answer as a URL pasted in the form's Host field (ConnectionForm).
-    return importConnectionUrl(text, { mongodb, sqlserver, redis, clickhouse });
-  }, [text, mongodb, sqlserver, redis, clickhouse]);
+    return importConnectionUrl(text, { sqlserver, redis, clickhouse });
+  }, [text, sqlserver, redis, clickhouse]);
   const ok = parsed && "ok" in parsed ? parsed.ok : null;
 
   return (
-    <div className="fixed inset-0 z-10 flex items-center justify-center bg-bg/70">
+    <div className="fixed inset-0 z-modal flex items-center justify-center bg-bg/70">
       <form
         ref={ref}
         role="dialog"

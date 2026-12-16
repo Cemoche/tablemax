@@ -11,6 +11,7 @@
  * bad shape) is ignored, and is not overwritten before the user changes something.
  * Quitting with pending grid changes asks first (they would be lost).
  */
+import { create } from "zustand";
 import { isBoardId } from "../features/boards/useBoardDocument";
 import { LIMIT_MAX, LIMIT_MIN } from "../features/grid/usePagedTable";
 import { SETTINGS_BOUNDS } from "../features/settings/bounds";
@@ -18,6 +19,7 @@ import { tableLabel } from "../features/workspace/tabInfo";
 import { toAppError } from "../lib/errors";
 import * as ipc from "../lib/ipc";
 import { flushPending } from "../lib/pendingFlush";
+import { takeSessionSkip } from "../lib/skipSession";
 import { strings } from "../lib/strings";
 import { type FlushRequest, onFlushRequested } from "../lib/windowClose";
 import type { Dialect, DocumentQuery, DriverKind, Filter, FilterOp, ObjectRef, SortDir } from "../lib/types";
@@ -761,6 +763,23 @@ let lastJson: string | null = null;
 /** Schedules a save (the running autosave's debounce); null while none runs. */
 let scheduleSave: (() => void) | null = null;
 
+/**
+ * "Reload without session" (#700, #735): this window started without the saved session, so it
+ * writes no session at all (no autosave, no close flush, no write on unmount or unload): the
+ * skipped one stays on disk as it is, for the other windows and the next start, which restore it.
+ * The one stored session is shared by every window, so writing this window's tabs would replace
+ * it. `saveThisWindowSession` is the user's knowing choice to replace it after all.
+ */
+export const useSessionSkipped = create<{ skipped: boolean }>(() => ({ skipped: false }));
+
+/** The user chose to save this window's tabs in place of the skipped session. */
+export function saveThisWindowSession(): void {
+  if (!useSessionSkipped.getState().skipped) return;
+  useSessionSkipped.setState({ skipped: false });
+  lastJson = null;
+  scheduleSave?.();
+}
+
 /** The live sources of the snapshot. */
 function liveSources(): SnapshotSources {
   const grid = useGridViews.getState();
@@ -789,8 +808,12 @@ export async function restoreSession(): Promise<void> {
   let changed = false;
   try {
     let text: string | null = null;
+    // "Reload without the session": start empty, and write nothing while this page lives, so
+    // the saved session stays on disk untouched (`useSessionSkipped`).
+    const skip = takeSessionSkip();
+    useSessionSkipped.setState({ skipped: skip });
     try {
-      text = await ipc.sessionLoad();
+      if (!skip) text = await ipc.sessionLoad();
     } catch {
       // Unreadable: start empty.
     }
@@ -873,7 +896,8 @@ export function startSessionAutosave(): () => void {
   const save = (): Promise<void> => {
     if (timer) clearTimeout(timer);
     timer = null;
-    if (!ready) return Promise.resolve();
+    // Not before the restore, nor in a window started without the session (#735).
+    if (!ready || useSessionSkipped.getState().skipped) return Promise.resolve();
     const json = currentJson();
     if (json === lastJson) return Promise.resolve();
     lastJson = json;
@@ -1058,7 +1082,9 @@ export function startSessionAutosave(): () => void {
     for (const unsubscribe of unsubscribers) unsubscribe();
     if (scheduleSave === schedule) scheduleSave = null;
     window.removeEventListener("beforeunload", onUnload);
-    if (timer) clearTimeout(timer);
+    // A change planned for the next second is written now, not dropped: the tree may be
+    // unmounting because the window crashed (RootErrorBoundary), and nothing else saves it.
+    if (timer) void save();
     timer = null;
   };
 }
