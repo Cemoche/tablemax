@@ -319,6 +319,9 @@ describe("promptFor: the secrets rule, one table for Test, Save and Connect", ()
     ["an unknown host key", { kind: "hostKeyUnknown", message: FP, host: "b:22" }, none, T, { kind: "hostKey", fingerprint: FP, host: "b:22" }],
     ["a connection error", { kind: "connection", message: "refused" }, none, T, null],
     ["an SSH key format that cannot be read (#583): never a passphrase prompt", UNSUPPORTED_KEY, { ...none, sshSecret: "pp" }, { ...T, sshAuth: "key", sshSecretStored: true }, null],
+    // #717: the backend gives a pg_hba.conf refusal `connection`, not `auth`: no password
+    // prompt, even with a password typed.
+    ["a refusal of the server's access rules", { kind: "connection", message: 'no pg_hba.conf entry for host "10.0.0.7", user "app", database "shop", no encryption' }, { ...none, password: "x" }, T, null],
   ];
   test.each(rows)("%s", (_name, err, secrets, target, prompt) => {
     expect(promptFor(err, secrets, target)).toEqual(prompt);

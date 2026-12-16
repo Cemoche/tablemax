@@ -627,8 +627,14 @@ async fn server_errors_are_mapped_for_the_board() {
             (kind, message.as_str()),
             "{error:?}"
         );
-        // The ROLLBACK went out whatever the error.
-        assert_eq!(session.sent().last().map(String::as_str), Some("ROLLBACK"));
+        // The ROLLBACK went out whatever the error (MySQL / MariaDB: whatever the
+        // session's completion_type, #820).
+        let rollback = if engine.0 == Dialect::MySql {
+            crate::driver::readonly::MYSQL_ROLLBACK
+        } else {
+            "ROLLBACK"
+        };
+        assert_eq!(session.sent().last().map(String::as_str), Some(rollback));
     }
 }
 
