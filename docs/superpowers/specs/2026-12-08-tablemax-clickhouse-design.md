@@ -295,7 +295,13 @@ Ne sont pas des réglages, donc toujours envoyés : `query_id` (`tablemax-<uuid>
   ferme la connexion : réponse immédiate `Cancelled`), puis envoie, sur une connexion neuve, sans
   session ni `readonly`, vers l'adresse de la requête (`Route::connect_again`),
   `KILL QUERY WHERE query_id IN ('…') ASYNC` (identifiants générés par TableMax, seuls caractères
-  `[a-z0-9-]`). Tout utilisateur peut arrêter ses propres requêtes, `readonly = 1` compris.
+  `[a-z0-9-]`). Le `KILL` ne vise que les requêtes de l'utilisateur de la session (`AND user = currentUser()`).
+  Vérifié sur 25.8 : ce `KILL QUERY … WHERE` exige `SELECT(query_id, user, query) ON
+  system.processes`, même pour ses propres requêtes, `readonly = 1` compris (code 497 sans ce
+  droit). Quand le `KILL` est refusé, l'appel répond tout de même `Cancelled` aussitôt, mais la
+  requête continue sur le serveur jusqu'à sa fin (aux niveaux 0 et 2, une lecture s'arrête quand
+  le client part, grâce à `readonly=2` et `cancel_http_readonly_queries_on_client_close=1` ;
+  pas au niveau 1, ni pour une écriture).
 - Après une annulation, la requête suivante de la même session serveur réessaie pendant
   `CANCEL_TIMEOUT` si le serveur répond « session verrouillée » (code 373).
 
