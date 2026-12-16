@@ -13,14 +13,16 @@
 #       endpoint http://127.0.0.1:8765/latest.json (dangerousInsecureTransportProtocol: the
 #       feed is plain HTTP on loopback). Never written into the repository.
 #   build <version> <bundle> <out-dir> <pubkey-file>
-#       `tauri build --debug --bundles <bundle>` with that overlay (written to $RUNNER_TEMP or
-#       a temporary directory), then copies the package of <version> into <out-dir>
+#       `tauri build --debug --bundles <bundle>` (debug assertions, no debug info) with that
+#       overlay (written to $RUNNER_TEMP or a temporary directory), then copies the package of
+#       <version> into <out-dir>
 #   feed <version> <dir> <key-file>
 #       <dir> holds TableMax_<version>_amd64.AppImage: adds stand-in files for the other
 #       platforms (this test reads the AppImage entry only), signs everything with the key
-#       (scripts/release-updater.sh sign, as a release does), verifies the AppImage against
-#       <key-file>.pub, and writes <dir>/latest.json (release-updater.sh manifest) whose URLs
-#       point at http://127.0.0.1:8765
+#       (scripts/release-updater.sh sign, as a release does), and writes <dir>/latest.json
+#       (release-updater.sh manifest) whose URLs point at http://127.0.0.1:8765. The
+#       signature is checked by the app itself (minisign, for release-updater.sh verify, is
+#       not packaged for Ubuntu 22.04, where the builds run)
 #   run-appimage <old.AppImage> <feed-dir> <expected-version> <timeout-seconds>
 #       in a clean ubuntu:24.04 container (as release-smoke.sh appimage: Xvfb, empty HOME,
 #       desktop libraries only), serves <feed-dir> on 127.0.0.1:8765, starts the old AppImage
@@ -97,7 +99,12 @@ cmd_build() {
   [[ -n "$tmp" ]] || tmp="$(mktemp -d)"
   overlay="$tmp/update-e2e-$version.json"
   cmd_overlay "$version" "$pubkey_file" >"$overlay"
-  (cd "$ROOT" && "$cli" build --debug --bundles "$bundle" --config "$overlay")
+  # A debug build (debug assertions on: the hook is compiled in) without debug info, so the
+  # package stays under the app's download cap (updates::MAX_DOWNLOAD_BYTES).
+  (cd "$ROOT" && CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_STRIP=debuginfo \
+    "$cli" build --debug --bundles "$bundle" --config "$overlay")
+  # shellcheck disable=SC2012 # a size for the log
+  ls -lh "$ROOT/src-tauri/target/debug/bundle/$bundle" | sed 's/^/  /'
   dir="$ROOT/src-tauri/target/debug/bundle/$bundle"
   mkdir -p "$out"
   while IFS= read -r -d '' file; do
@@ -121,7 +128,6 @@ cmd_feed() {
     "$dir/TableMax_${version}_x64-setup.exe" "$dir/TableMax_${version}_universal.app.tar.gz")
   TAURI_SIGNING_PRIVATE_KEY="$(cat -- "$key")" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" \
     bash "$UPDATER" sign "$version" "${files[@]}"
-  bash "$UPDATER" verify "$(cat -- "$key.pub")" "$version" "${files[0]}"
   printf 'TableMax %s, update test build.\n' "$version" >"$dir/notes.txt"
   bash "$UPDATER" manifest "$version" "$dir/notes.txt" "$FEED_URL" "$dir" >"$dir/latest.json.tmp"
   mv -- "$dir/latest.json.tmp" "$dir/latest.json"
