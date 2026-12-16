@@ -1065,6 +1065,8 @@ export const strings = {
     countStopHint: "Stop counting the rows",
     /** The counter after a stopped count: the range, of at least the rows seen so far. */
     countCancelled: (range: string) => `${range}, count cancelled`,
+    /** The counter after a Stop the server did not carry out: the count may still run there. */
+    countStillRunning: (range: string, why: string) => `${range}, count still running: ${why}`,
   },
   filters: {
     /** The bottom bar's button (the count of applied filters). */
@@ -1655,6 +1657,12 @@ export const strings = {
     /** The button of one combination of an action (#156): `keys` is the combination it shows. */
     changeShortcutFor: (label: string, keys: string) => `Change shortcut: ${label} (${keys})`,
     changeShortcutHint: "Change this combination",
+    /** Removes one combination of an action that has several (#432); `keys` is the one it names. */
+    removeShortcutFor: (label: string, keys: string) => `Remove shortcut: ${label} (${keys})`,
+    /** An action whose last combination was removed (#432) shows this, and a button to record one. */
+    noShortcut: "No shortcut",
+    setShortcutFor: (label: string) => `Set shortcut: ${label} (none)`,
+    removeShortcutHint: "Remove this combination",
     resetShortcutFor: (label: string) => `Reset shortcut: ${label}`,
     recording: "Press a combination…",
     shortcutInvalid: "That combination cannot be used as a shortcut",
@@ -1758,6 +1766,7 @@ export const strings = {
     "pane.focusNext": "Next pane",
     "pane.focusPrevious": "Previous pane",
     "processes.open": "Show the process list",
+    "documents.cycleView": "Switch the documents view: Table, JSON, Tree (MongoDB collection tabs)",
   },
   session: {
     disconnected: "Disconnected",
@@ -3344,6 +3353,8 @@ export const strings = {
       jsonHint: "Each document as Extended JSON (relaxed)",
       tree: "Tree",
       treeHint: "Each document field by field, with the BSON type of each value",
+      /** Announced (polite, not shown) after the view was switched by its shortcut. */
+      shown: (view: string) => `Showing documents as ${view}`,
     },
     /** BSON types as the tree shows them. Relaxed JSON writes Int32 and small Int64 alike. */
     types: {

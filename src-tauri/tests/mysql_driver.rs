@@ -2410,3 +2410,70 @@ async fn mysql_one_database_reads_scan_that_database_only() {
         }
     }
 }
+
+/// `completion_type` turns a plain `COMMIT` / `ROLLBACK` into `AND CHAIN` (1: a new
+/// transaction opens at once) or `RELEASE` (2: the server closes the session). A grid
+/// commit ends its own transaction whatever the session's value: the session is left
+/// outside any transaction and open, after a `COMMIT` and after a `ROLLBACK` (#820).
+#[tokio::test]
+async fn mysql_apply_ignores_completion_type() {
+    for (url, kind) in targets() {
+        let (s, g) = open(&url, kind).await;
+        let n = &g.name;
+        s.execute(&format!("create table `{n}`.t(a int primary key)"))
+            .await
+            .unwrap();
+        let insert = |v: i64| tablemax_lib::driver::query::Statement {
+            sql: format!("insert into `{n}`.t values ({v})"),
+            params: vec![],
+        };
+        // The probe sees an open transaction.
+        s.execute("START TRANSACTION").await.unwrap();
+        assert!(mysql_in_transaction(s.as_ref(), kind).await, "{url}");
+        s.execute("ROLLBACK").await.unwrap();
+        assert!(!mysql_in_transaction(s.as_ref(), kind).await, "{url}");
+        for completion_type in [0, 1, 2] {
+            let label = format!("{url} completion_type = {completion_type}");
+            s.execute(&format!("SET SESSION completion_type = {completion_type}"))
+                .await
+                .unwrap_or_else(|e| panic!("{label}: {}", e.message));
+            // COMMIT.
+            let fresh = 10 * completion_type;
+            assert!(s.apply(&[insert(fresh)], &[false]).await.unwrap().applied, "{label}");
+            assert!(!s.is_lost(), "{label}: commit");
+            assert!(!mysql_in_transaction(s.as_ref(), kind).await, "{label}: commit");
+            // ROLLBACK: the second row is a duplicate.
+            let out = s
+                .apply(&[insert(fresh + 1), insert(fresh)], &[false, false])
+                .await;
+            assert!(!out.is_ok_and(|o| o.applied), "{label}: duplicate");
+            assert!(!s.is_lost(), "{label}: rollback");
+            assert!(!mysql_in_transaction(s.as_ref(), kind).await, "{label}: rollback");
+        }
+        let rs = s
+            .execute(&format!("select count(*) from `{n}`.t"))
+            .await
+            .unwrap();
+        assert_eq!(only(rs.result.as_ref().unwrap())[0], CellValue::Int(3), "{url}");
+    }
+}
+
+/// Whether the session is inside a transaction, asked on the session itself. MariaDB has
+/// `@@in_transaction`. MySQL refuses to change the characteristics of the next transaction
+/// while one is open (error 1568); outside one, `SET TRANSACTION ISOLATION LEVEL
+/// REPEATABLE READ` only restates the default. (`information_schema.innodb_trx` does not
+/// list a transaction that wrote nothing.)
+async fn mysql_in_transaction(s: &dyn Session, kind: DriverKind) -> bool {
+    let mariadb = kind == DriverKind::MariaDb;
+    let sql = if mariadb {
+        "SELECT @@in_transaction"
+    } else {
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+    };
+    match s.execute(sql).await {
+        Ok(rs) if mariadb => only(rs.result.as_ref().unwrap())[0] != CellValue::Int(0),
+        Ok(_) => false,
+        Err(e) if e.message.contains("while a transaction is in progress") => true,
+        Err(e) => panic!("{sql}: {}", e.message),
+    }
+}

@@ -924,16 +924,11 @@ fn check_config(cfg: &ConnectionConfig, flags: flags::AppFlags) -> AppResult<()>
 /// [`check_config`] before anything is read or contacted to connect with `cfg` (the
 /// keyring, an SSH server, the database). Provisional: a SQL Server connection is
 /// refused here too while its driver is not built (`sqlserver::not_built`), so a tunnel
-/// never opens for it; the task that builds the driver removes that. The same for a
-/// ClickHouse connection while its driver has no session (`clickhouse::not_complete`,
-/// removed by Task 7 of the ClickHouse plan).
+/// never opens for it; the task that builds the driver removes that.
 fn check_connectable(cfg: &ConnectionConfig, flags: flags::AppFlags) -> AppResult<()> {
     check_config(cfg, flags)?;
     if cfg.kind == DriverKind::SqlServer {
         return Err(driver::sqlserver::not_built());
-    }
-    if cfg.kind == DriverKind::ClickHouse {
-        return Err(driver::clickhouse::not_complete());
     }
     Ok(())
 }
@@ -1146,9 +1141,9 @@ fn current_database_sql(kind: DriverKind) -> Option<&'static str> {
 }
 
 /// The database a freshly opened browse connection is on: the configured one, else (for
-/// PostgreSQL and SQL Server, see [`current_database_sql`]) asked from the server. Best
-/// effort: `None` when unknown. Redis: the schema of its logical database (`db3`, `db0`
-/// when none is set), the one the workspace opens on.
+/// PostgreSQL and SQL Server, see [`current_database_sql`], and ClickHouse, through a read
+/// of its own) asked from the server. Best effort: `None` when unknown. Redis: the schema of
+/// its logical database (`db3`, `db0` when none is set), the one the workspace opens on.
 async fn opened_database(cfg: &ConnectionConfig, browse: &AnySession) -> Option<String> {
     use crate::value::CellValue;
     if cfg.kind == DriverKind::Redis {
@@ -1157,6 +1152,18 @@ async fn opened_database(cfg: &ConnectionConfig, browse: &AnySession) -> Option<
     }
     if let Some(db) = non_empty(cfg.database.as_deref()) {
         return Some(db.to_string());
+    }
+    if cfg.kind == DriverKind::ClickHouse {
+        // A read of TableMax's own: `execute` is the SQL tab's, with its settings.
+        let stmt = driver::query::Statement {
+            sql: driver::clickhouse::meta::CURRENT_DATABASE_SQL.into(),
+            params: Vec::new(),
+        };
+        let rs = browse.sql().ok()?.query(&stmt).await.ok()?;
+        return match rs.rows.into_iter().next()?.into_iter().next()? {
+            CellValue::Text(s) => Some(s),
+            _ => None,
+        };
     }
     let out = browse
         .sql()
@@ -3083,9 +3090,19 @@ impl SessionManager {
         };
         ctl.cancel.request();
         if ctl.cancelling.swap(true, SeqCst) {
+            // Another loop is already re-sending for this count: wait for its outcome,
+            // never `Ok` while the count runs (#733).
+            while ctl.cancelling.load(SeqCst) && !ctl.finished.load(SeqCst) {
+                tokio::time::sleep(POLL).await;
+            }
+            if !ctl.finished.load(SeqCst) {
+                return Err(AppError::new(ErrorKind::Connection, CANCEL_TIMED_OUT));
+            }
             return Ok(());
         }
         let ctl = &*ctl;
+        // Frees the loop slot when the loop ends, so a later press re-sends.
+        let _end = EndCancelLoop(&ctl.cancelling);
         resend_cancel(&ctl.finished, move || async move {
             ctl.cancel.send().await.map(|_| ())
         })
@@ -5855,6 +5872,108 @@ mod tests {
         );
         a.unwrap();
         b.unwrap();
+    }
+
+    /// A canceller the server refuses, counting its tries.
+    struct RefusingCanceller(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl Canceller for RefusingCanceller {
+        async fn cancel(&self) -> AppResult<()> {
+            self.0.fetch_add(1, SeqCst);
+            Err(AppError::new(ErrorKind::Connection, "server refused the cancel"))
+        }
+    }
+
+    /// Installs a count `id` that runs until `finished` is set, armed with `canceller`.
+    fn fake_running_count(
+        fx: &Fx,
+        ws: &str,
+        id: &str,
+        canceller: Arc<dyn Canceller>,
+    ) -> Arc<CountCtl> {
+        let ctl = Arc::new(CountCtl::default());
+        ctl.cancel.arm(canceller).unwrap();
+        fx.mgr
+            .state()
+            .workspaces
+            .get_mut(ws)
+            .unwrap()
+            .counts
+            .running
+            .insert(id.to_string(), ctl.clone());
+        ctl
+    }
+
+    /// The four states of a Stop on a slow count (#733): a count that outlives every
+    /// cancel is the timed-out error each time (a second press after a timed-out one
+    /// re-sends; two presses at once share one loop), a refused cancel carries the
+    /// server's reason, and `Ok` only once the count ended.
+    #[tokio::test]
+    async fn count_cancel_is_an_error_while_the_count_still_runs() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await.workspace_id;
+        let sends = Arc::new(AtomicUsize::new(0));
+        let ctl = fake_running_count(
+            &fx,
+            &ws,
+            "slow",
+            Arc::new(CountingCanceller(sends.clone(), Duration::ZERO)),
+        );
+        tokio::time::pause();
+        let timed_out = |r: AppResult<()>| {
+            let e = r.unwrap_err();
+            assert_eq!(
+                (e.kind, e.message),
+                (ErrorKind::Connection, CANCEL_TIMED_OUT.to_string())
+            );
+        };
+        for press in 1..=2 {
+            let before = sends.load(SeqCst);
+            let start = tokio::time::Instant::now();
+            timed_out(fx.mgr.table_count_cancel(&ws, "slow").await);
+            assert!(start.elapsed() >= CANCEL_TIMEOUT, "press {press}");
+            let n = sends.load(SeqCst) - before;
+            assert!((40..=60).contains(&n), "press {press}: re-sent, got {n}");
+        }
+        let before = sends.load(SeqCst);
+        let (a, b) = tokio::join!(
+            fx.mgr.table_count_cancel(&ws, "slow"),
+            fx.mgr.table_count_cancel(&ws, "slow")
+        );
+        timed_out(a);
+        timed_out(b);
+        let n = sends.load(SeqCst) - before;
+        assert!((40..=60).contains(&n), "one loop for both, got {n}");
+        // The count ends while two presses wait: both are Ok.
+        let ends = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            ctl.finished.store(true, SeqCst);
+        };
+        let (a, b, ()) = tokio::join!(
+            fx.mgr.table_count_cancel(&ws, "slow"),
+            fx.mgr.table_count_cancel(&ws, "slow"),
+            ends
+        );
+        a.unwrap();
+        b.unwrap();
+        // A press once it ended is a quiet Ok.
+        fx.mgr.table_count_cancel(&ws, "slow").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn count_cancel_refused_by_the_server_says_why() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await.workspace_id;
+        let tries = Arc::new(AtomicUsize::new(0));
+        fake_running_count(&fx, &ws, "slow", Arc::new(RefusingCanceller(tries.clone())));
+        tokio::time::pause();
+        let e = fx.mgr.table_count_cancel(&ws, "slow").await.unwrap_err();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Connection, "server refused the cancel")
+        );
+        assert!(tries.load(SeqCst) > 1, "re-sent until the deadline");
     }
 
     /// One commit per workspace: a second one is refused while the first runs, and the
@@ -10302,10 +10421,13 @@ mod tests {
         assert_eq!(err.message, "password required");
     }
 
-    /// Secret store that counts reads.
+    /// Secret store that counts reads. `gets` counts the reads a connect makes (the
+    /// stored secret leaves the keyring); `previous_reads` counts the reads a save makes
+    /// to be able to put the entries back when it fails (#751), which are never sent.
     struct CountingSecrets {
         inner: MemorySecretStore,
         gets: AtomicUsize,
+        previous_reads: AtomicUsize,
     }
 
     impl SecretStore for CountingSecrets {
@@ -10319,6 +10441,10 @@ mod tests {
             self.gets.fetch_add(1, Ordering::SeqCst);
             self.inner.get(k)
         }
+        fn read_previous(&self, k: &SecretKey) -> AppResult<crate::secrets::Stored> {
+            self.previous_reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.read_previous(k)
+        }
         fn delete(&self, k: &SecretKey) -> AppResult<()> {
             self.inner.delete(k)
         }
@@ -10329,6 +10455,7 @@ mod tests {
         let secrets = Arc::new(CountingSecrets {
             inner: MemorySecretStore::new(),
             gets: AtomicUsize::new(0),
+            previous_reads: AtomicUsize::new(0),
         });
         let dir = tempfile::tempdir().unwrap();
         let mgr = manager(&dir, secrets.clone());
@@ -10473,6 +10600,7 @@ mod tests {
         let secrets = Arc::new(CountingSecrets {
             inner: MemorySecretStore::new(),
             gets: AtomicUsize::new(0),
+            previous_reads: AtomicUsize::new(0),
         });
         let dir = tempfile::tempdir().unwrap();
         let mgr = manager(&dir, secrets.clone());
@@ -10585,6 +10713,7 @@ mod tests {
         let secrets = Arc::new(CountingSecrets {
             inner: MemorySecretStore::new(),
             gets: AtomicUsize::new(0),
+            previous_reads: AtomicUsize::new(0),
         });
         let dir = tempfile::tempdir().unwrap();
         let mgr = manager(&dir, secrets.clone());
@@ -10661,6 +10790,7 @@ mod tests {
         Arc::new(CountingSecrets {
             inner: MemorySecretStore::new(),
             gets: AtomicUsize::new(0),
+            previous_reads: AtomicUsize::new(0),
         })
     }
 
@@ -10708,6 +10838,10 @@ mod tests {
             (ErrorKind::Auth, "password required")
         );
         assert_eq!(secrets.gets.load(Ordering::SeqCst), 0, "keyring never read");
+        // The second save read the entries it was about to change, to put them back if it
+        // failed: one per secret kind it writes or removes (password set, the two SSH
+        // secrets removed). The first save, of a new id, read none. Never sent anywhere.
+        assert_eq!(secrets.previous_reads.load(Ordering::SeqCst), 3, "one save-side read per kind");
     }
 
     /// Same for the SSH secret: once the saved connection points at another SSH server,
@@ -10738,6 +10872,9 @@ mod tests {
         mgr.save_connection(moved, None, Some("other-pw".into()))
             .await
             .unwrap();
+        // The save of the moved connection read its previous entries (password removed,
+        // SSH password set, passphrase removed), on the save-side counter only.
+        assert_eq!(secrets.previous_reads.load(Ordering::SeqCst), 3, "one save-side read per kind");
         assert_eq!(
             mgr.resolve_ssh_secret(&opened, &tunnel, None)
                 .await
@@ -10995,6 +11132,7 @@ mod tests {
         let secrets = Arc::new(CountingSecrets {
             inner: MemorySecretStore::new(),
             gets: AtomicUsize::new(0),
+            previous_reads: AtomicUsize::new(0),
         });
         let dir = tempfile::tempdir().unwrap();
         let mgr = manager(&dir, secrets.clone()).with_flags(flags);
@@ -11271,19 +11409,20 @@ mod tests {
         experimental(saved.unwrap_err());
     }
 
-    /// With the flag on and no session yet: a ClickHouse connection is saved and listed
-    /// (not with `prefer`), but testing or opening it answers "not complete yet" before
-    /// the keyring is read and before an SSH server is contacted (that would be a
-    /// Connection error here). So no ClickHouse session exists, and no statement of one
-    /// can reach safe mode before the dialect and its classification do (Tasks 3 and 4).
+    /// With the flag on, a ClickHouse connection is saved and listed (not with `prefer`),
+    /// and testing or opening it reaches the driver: nothing listens on port 1, so that is
+    /// a Connection error (no longer the provisional "not complete yet" refusal). The
+    /// stored password is read from the keyring to connect, like any other engine's.
     #[tokio::test]
-    async fn clickhouse_with_the_flag_is_saved_but_does_not_connect_yet() {
+    async fn clickhouse_with_the_flag_is_saved_and_dialed() {
         let (_dir, secrets, mgr) = flagged(flags_with(|f| f.clickhouse = true));
-        let not_complete = |err: AppError| {
-            assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
-            assert_eq!(err.message, "the ClickHouse driver is not complete yet");
+        let ch = || {
+            let mut c = clickhouse_cfg(SslMode::Disable);
+            c.host = "127.0.0.1".into();
+            c.port = 1;
+            c.password_mode = PasswordMode::Keyring;
+            c
         };
-        let ch = || clickhouse_cfg(SslMode::VerifyCa);
         let saved = mgr
             .save_connection(ch(), Some("pw".into()), None)
             .await
@@ -11299,37 +11438,19 @@ mod tests {
         assert!(err.message.contains("TLS modes"), "{}", err.message);
         assert_eq!(mgr.list_connections().await.unwrap().len(), 1);
 
+        let dialed = |err: AppError| {
+            assert_eq!(err.kind, ErrorKind::Connection, "{}", err.message);
+        };
         let tested = mgr
             .test_connection(&ch(), Some("pw".into()), None, None)
             .await;
-        not_complete(tested.unwrap_err());
-        let mut over_ssh = ch();
-        over_ssh.ssh = Some(unreachable_ssh());
-        let tested = mgr
-            .test_connection(&over_ssh, Some("pw".into()), Some("ssh-pw".into()), None)
-            .await;
-        not_complete(tested.unwrap_err());
-        let opened = mgr
-            .open_workspace(&saved.id, Some("pw".into()), None, None)
-            .await;
-        not_complete(opened.unwrap_err());
-
+        dialed(tested.unwrap_err());
         let reads = secrets.gets.load(Ordering::SeqCst);
-        for (id, ssh) in [("direct", false), ("tunnelled", true)] {
-            let stored = stored_clickhouse(&mgr, &secrets, id, ssh);
-            let opened = mgr
-                .open_workspace(id, None, Some("ssh-pw".into()), None)
-                .await;
-            not_complete(opened.unwrap_err());
-            let tested = mgr
-                .test_connection(&stored, None, Some("ssh-pw".into()), None)
-                .await;
-            not_complete(tested.unwrap_err());
-        }
-        assert_eq!(
-            secrets.gets.load(Ordering::SeqCst),
-            reads,
-            "keyring never read"
+        let opened = mgr.open_workspace(&saved.id, None, None, None).await;
+        dialed(opened.unwrap_err());
+        assert!(
+            secrets.gets.load(Ordering::SeqCst) > reads,
+            "the stored password is read to connect"
         );
     }
 
