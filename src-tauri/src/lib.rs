@@ -24,6 +24,7 @@ pub mod store;
 pub mod terminate;
 pub mod traffic;
 pub mod transfer;
+pub mod updates;
 pub mod value;
 pub mod window_guard;
 pub mod window_show;
@@ -50,6 +51,9 @@ pub fn run() {
         // File pickers are opened from Rust only (`commands::file_pick`): no dialog
         // permission is granted to the webview.
         .plugin(tauri_plugin_dialog::init())
+        // Updates are checked, downloaded and installed from Rust only (`updates.rs`): no
+        // `updater:*` permission is granted to the webview, which uses the `update_*` commands.
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             // Before anything opens the data: an install from an earlier identifier keeps its
@@ -117,6 +121,18 @@ pub fn run() {
             app.manage(windows::WindowRegistry::default());
             // Windows are built hidden and shown when their page reports in (#804).
             app.manage(window_show::ShowGate::default());
+            // Updates: one more launch counted (the question comes from the second one), and
+            // the automatic checks, which make no request unless the user chose "auto".
+            let updates_path = dir.join(updates::STATE_FILE);
+            updates::record_launch(&updates_path);
+            let updates = Arc::new(updates::UpdateManager::new(
+                Arc::new(updates::PluginSource::new(app.handle().clone())),
+                updates_path,
+                app.package_info().version.to_string(),
+                updates::current_install_mode(app.handle()),
+            ));
+            app.manage(updates.clone());
+            start_auto_checks(app.handle().clone(), updates, dir.join("settings.json"));
             // The main window, built here rather than by Tauri (`"create": false`), last so
             // its page finds the state managed: with the saved title bar from its first frame
             // (its page told which, `build_window`) and the saved interface size before the
@@ -238,12 +254,39 @@ pub fn run() {
             commands::window_close,
             commands::transfer_cancel,
             commands::export_start,
+            commands::update_status,
+            commands::update_check,
+            commands::update_download,
+            commands::update_cancel,
+            commands::update_install,
+            commands::update_skip,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
             on_run_event(app, &event);
         });
+}
+
+/// The automatic update checks (`updates::run_auto_checks`), with the policy read from the
+/// settings file at each turn; a found update goes to every window as `update-available`.
+fn start_auto_checks(app: tauri::AppHandle, updates: Arc<updates::UpdateManager>, settings_path: std::path::PathBuf) {
+    tauri::async_runtime::spawn(updates::run_auto_checks(
+        updates,
+        move || {
+            let path = settings_path.clone();
+            async move {
+                tokio::task::spawn_blocking(move || settings::load(&path).update_check)
+                    .await
+                    .unwrap_or(settings::UpdateCheck::Off)
+            }
+        },
+        updates::now_ms,
+        move |info| {
+            use tauri::Emitter;
+            let _ = app.emit("update-available", info);
+        },
+    ));
 }
 
 /// What every window event does (`run`'s `on_window_event`; also `tests/macos_terminate.rs`).
