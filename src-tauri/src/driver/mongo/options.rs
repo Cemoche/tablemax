@@ -99,6 +99,10 @@ fn non_empty(s: Option<&str>) -> Option<&str> {
     s.map(str::trim).filter(|s| !s.is_empty())
 }
 
+/// The most hosts a connection starts from (typed, or the answer of the SRV lookup): the
+/// driver itself holds at most as many servers (`vendor/mongodb`, #784).
+const MAX_SEED_HOSTS: usize = 100;
+
 /// One host, SCRAM, no option.
 fn default_settings() -> MongoSettings {
     MongoSettings {
@@ -280,6 +284,12 @@ async fn options_via(p: &ConnectParams, hop: Option<&SocksHop>) -> AppResult<Cli
     let mut o = ClientOptions::parse(uri.as_str())
         .await
         .map_err(option_error)?;
+    if o.hosts.len() > MAX_SEED_HOSTS {
+        return Err(invalid(format!(
+            "too many hosts ({}): a MongoDB replica set has at most 50 members",
+            o.hosts.len()
+        )));
+    }
     if let Some(c) = o.credential.as_mut() {
         c.password = p.password.clone();
         c.mechanism = match m.auth_mechanism {
@@ -375,6 +385,18 @@ mod tests {
 
     fn hosts(o: &ClientOptions) -> Vec<String> {
         o.hosts.iter().map(ToString::to_string).collect()
+    }
+
+    #[tokio::test]
+    async fn too_many_seed_hosts_are_refused() {
+        let many = |n: usize| MongoSettings {
+            extra_hosts: (0..n).map(|i| format!("h{i}.example:27017")).collect(),
+            ..base()
+        };
+        let o = client_options(&params("db.example", many(99))).await.unwrap();
+        assert_eq!(o.hosts.len(), 100);
+        let e = client_options(&params("db.example", many(100))).await.unwrap_err();
+        assert!(e.message.contains("too many hosts"), "{}", e.message);
     }
 
     #[tokio::test]

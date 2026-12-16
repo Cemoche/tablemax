@@ -4,11 +4,15 @@ import { registerPendingFlush } from "../lib/pendingFlush";
 import type { Filter, FilterCombine, ObjectRef, SortDir } from "../lib/types";
 import {
   clearPendingChanges,
+  commitMerged,
   connectionOfKey,
+  DELETED_CONNECTIONS_KEY,
+  markConnectionDeleted,
   hasPendingChanges,
   noPendingChanges,
   onOtherWindowWrite,
   readStored,
+  withDeletedConnections,
   withPendingChanges,
 } from "./layoutSync";
 
@@ -79,6 +83,8 @@ interface GridViewsState {
   dropLayout: (key: string) => void;
   /** The connection was deleted: its tables' layouts go with it, in every window's next write. */
   forgetConnectionLayouts: (connectionId: string) => void;
+  /** The connection exists (again): this window no longer drops its layouts (`markConnectionsPresent`). */
+  connectionPresent: (connectionId: string) => void;
 }
 
 const EMPTY_LAYOUT: ColumnLayout = { widths: {}, order: [], hidden: [] };
@@ -146,7 +152,7 @@ const pending = noPendingChanges();
 
 /** `stored` with this window's pending changes, within the cap; `local` itself when equal. */
 function merged(stored: Record<string, ColumnLayout>, local: Record<string, ColumnLayout>) {
-  const out = withPendingChanges(new Map(Object.entries(stored)), new Map(Object.entries(local)), pending);
+  const out = withPendingChanges(new Map(Object.entries(stored)), new Map(Object.entries(local)), withDeletedConnections(pending));
   const kept = trimLayouts(Object.fromEntries(out));
   const keys = Object.keys(kept);
   const before = Object.keys(local);
@@ -157,11 +163,13 @@ function merged(stored: Record<string, ColumnLayout>, local: Record<string, Colu
 /** Writes this window's changes over the stored layouts; a failed write keeps them pending. */
 function saveLayouts() {
   const local = useGridViews.getState().layouts;
-  const text = readStored(COLUMN_LAYOUTS_KEY);
-  // Unreadable storage: this window's whole copy, as before (better than only its changes).
-  const layouts = merged(text === undefined ? local : parseLayouts(text), local);
+  let layouts: Record<string, ColumnLayout>;
   try {
-    localStorage.setItem(COLUMN_LAYOUTS_KEY, JSON.stringify({ v: 1, layouts: Object.entries(layouts) }));
+    layouts = commitMerged(COLUMN_LAYOUTS_KEY, (text) => {
+      // Unreadable storage: this window's whole copy, as before (better than only its changes).
+      const out = merged(text === undefined ? local : parseLayouts(text), local);
+      return { text: JSON.stringify({ v: 1, layouts: Object.entries(out) }), result: out };
+    });
   } catch {
     // Storage unavailable or full: the layouts only last for this session (the change stays
     // pending, so the next write tries it again).
@@ -264,6 +272,7 @@ export const useGridViews = create<GridViewsState>((set, get) => ({
     });
   },
   forgetConnectionLayouts: (connectionId) => {
+    markConnectionDeleted(connectionId);
     pending.connections.add(connectionId);
     scheduleSave();
     set((s) => {
@@ -273,6 +282,9 @@ export const useGridViews = create<GridViewsState>((set, get) => ({
       for (const k of gone) delete layouts[k];
       return { layouts };
     });
+  },
+  connectionPresent: (connectionId) => {
+    pending.connections.delete(connectionId);
   },
 }));
 
@@ -305,5 +317,11 @@ if (typeof window !== "undefined") window.addEventListener("pagehide", flushLayo
 onOtherWindowWrite(COLUMN_LAYOUTS_KEY, (text) => {
   const local = useGridViews.getState().layouts;
   const layouts = merged(parseLayouts(text), local);
+  if (layouts !== local) useGridViews.setState({ layouts });
+});
+// A connection was deleted elsewhere: drop its tables here too, and what this window changed of them.
+onOtherWindowWrite(DELETED_CONNECTIONS_KEY, () => {
+  const local = useGridViews.getState().layouts;
+  const layouts = merged(parseLayouts(readStored(COLUMN_LAYOUTS_KEY) ?? null), local);
   if (layouts !== local) useGridViews.setState({ layouts });
 });

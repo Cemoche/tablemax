@@ -13,18 +13,21 @@ export function StatusText({
   text,
   className,
   srOnly = false,
+  label,
 }: {
   text: string | null | undefined;
   className?: string;
   /** Announced only, not shown (a summary of what the screen already shows). */
   srOnly?: boolean;
+  /** Names the region (`aria-label`) when a screen holds more than one. */
+  label?: string;
 }) {
   const wanted = text ?? "";
   const [shown, setShown] = useState("");
   useEffect(() => setShown(wanted), [wanted]);
   const cls = srOnly ? "sr-only" : shown ? className : undefined;
   return (
-    <p role="status" className={cls}>
+    <p role="status" aria-label={label} className={cls}>
       {shown}
     </p>
   );

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Seed a "shop" demo database (tablemax_demo) into the test containers and a SQLite file,
-# then register one TableMax connection per engine. Usage: demo-db.sh [--no-register]
+# Seed a "shop" demo database (tablemax_demo; MongoDB: shop) into the test containers and a
+# SQLite file, then register one TableMax connection per engine. Usage: demo-db.sh [--no-register]
 # Re-running drops and recreates the demo data. Requires: docker, sqlite3, test-dbs.sh up.
 set -euo pipefail
 
@@ -13,6 +13,7 @@ PROJECT="${TABLEMAX_TEST_PROJECT:-tablemax-test}"
 PG_PORT="${TABLEMAX_TEST_PG_PORT:-54321}"
 MYSQL_PORT="${TABLEMAX_TEST_MYSQL_PORT:-33061}"
 MARIADB_PORT="${TABLEMAX_TEST_MARIADB_PORT:-33062}"
+MONGO_PORT="${TABLEMAX_TEST_MONGO_PORT:-27117}"
 
 bash scripts/test-dbs.sh up
 
@@ -32,6 +33,10 @@ for svc in mysql8:mysql mariadb11:mariadb; do
   docker exec -i "$container" "$cli" --default-character-set=utf8mb4 -uroot -ptablemax tablemax_demo \
     < scripts/demo/mysql.sql 2>&1 | grep -v "Using a password" || true
 done
+
+echo "seeding mongo7…"
+docker exec -i "$PROJECT-mongo7-1" mongosh --quiet -u root -p tablemax --authenticationDatabase admin \
+  < scripts/demo/mongo.js
 
 echo "seeding sqlite → $SQLITE_FILE"
 # Owner-only, like the data directory TableMax creates (it tightens an existing one too).
@@ -64,4 +69,7 @@ conn demo-sqlite  "Demo · SQLite"      swatch-2 local   sqlite  0     ""       
 conn demo-pg      "Demo · Postgres 16" swatch-1 dev     postgres "$PG_PORT" postgres tablemax_demo ""             ask
 conn demo-mysql   "Demo · MySQL 8"     swatch-3 staging mySql   "$MYSQL_PORT" root     tablemax_demo   ""             ask
 conn demo-mariadb "Demo · MariaDB 11"  swatch-5 prod    mariaDb "$MARIADB_PORT" root     tablemax_demo   ""             ask
-echo "registered 4 demo connections (server password: tablemax)"
+# MongoDB: TLS off (the test server takes both), its own settings, authentication on admin.
+mongo_json="{\"id\":\"demo-mongo\",\"name\":\"Demo · MongoDB\",\"color\":\"swatch-4\",\"envTag\":\"dev\",\"kind\":\"mongoDb\",\"host\":\"127.0.0.1\",\"port\":$MONGO_PORT,\"user\":\"root\",\"database\":\"shop\",\"sqlitePath\":null,\"passwordMode\":\"ask\",\"group\":\"Demo\",\"ssl\":{\"mode\":\"disable\"},\"mongo\":{\"srv\":false,\"extraHosts\":[],\"authSource\":\"admin\",\"authMechanism\":\"default\",\"replicaSet\":null,\"options\":[]}}"
+sqlite3 "$APP_DB" "INSERT OR REPLACE INTO connections (id, name, config_json) VALUES ('demo-mongo', 'Demo · MongoDB', '$mongo_json')"
+echo "registered 5 demo connections (server password: tablemax)"

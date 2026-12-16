@@ -7,9 +7,11 @@ use crate::driver::Dialect;
 pub use crate::store::SafeMode;
 use crate::store::{ConnectionConfig, EnvTag};
 
+pub mod clickhouse;
 mod side_effects;
 mod tsql;
 
+pub use clickhouse::{OutputClause, clickhouse_output};
 pub use tsql::sql_server_single_dml;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -87,6 +89,13 @@ pub fn needs_confirmation(mode: SafeMode, classes: &[StatementClass]) -> Vec<usi
 /// select 2`), each of them a read: "one statement" is not part of the answer there, and
 /// a caller that needs it (a row stream, a widget) has to check it another way.
 ///
+/// ClickHouse is read by its own module too ([`clickhouse`]): one statement, lexed
+/// four ways (comments nested or not, heredocs as strings or not), a `Read` only for
+/// `SELECT`, `WITH`, `SHOW`, `DESCRIBE`, `EXISTS` and `EXPLAIN` of a query, and never
+/// when it calls a table function outside a short list of local ones (`url`, `remote`,
+/// `file`… make the server connect out or read its files), a scalar function with the
+/// same reach, or sets a setting outside a list of harmless ones.
+///
 /// Limit: functions are known by name only. A `SELECT` calling a user-defined function
 /// that writes, or a function of an extension that is not in the list, is still a `Read`.
 pub fn classify(dialect: Dialect, sql: &str) -> StatementClass {
@@ -97,6 +106,9 @@ pub fn classify(dialect: Dialect, sql: &str) -> StatementClass {
     }
     if dialect == Dialect::SqlServer {
         return tsql::classify(sql);
+    }
+    if dialect == Dialect::ClickHouse {
+        return clickhouse::classify(sql);
     }
     let readings = lexings(dialect);
     // Fail closed: a dialect with no reading has no reads.
@@ -334,8 +346,8 @@ fn lexings(dialect: Dialect) -> &'static [Lexing] {
         // T-SQL reading, so what is built on it (`star_outside_count`,
         // `one_statement_starting_with`, `single_expression`) still fails closed.
         Dialect::SqlServer => &[],
-        // Provisional too (ClickHouse plan, Task 4 writes its lexer): every statement is a
-        // write, every board query and DDL fragment is refused.
+        // ClickHouse has its own reader as well (`clickhouse`, for `classify` and
+        // `clickhouse_output`): board queries and DDL fragments stay refused.
         Dialect::ClickHouse => &[],
     }
 }
@@ -655,8 +667,8 @@ fn calls_side_effect_function(dialect: Dialect, toks: &[Tok]) -> bool {
                         Dialect::Postgres => listed(name) || starts_unicode_quoted(&toks[i..]),
                         Dialect::MySql => name == "NEXTVAL",
                         Dialect::Sqlite => false,
-                        // Never reached (`lexings` has no T-SQL or ClickHouse reading);
-                        // closed.
+                        // Never reached (`lexings` has no T-SQL or ClickHouse reading:
+                        // both have their own reader); closed.
                         Dialect::SqlServer | Dialect::ClickHouse => true,
                     })
         }
@@ -2053,11 +2065,9 @@ mod tests {
         );
     }
 
+    /// The plan's list (Task 4). The cases of each rule are in `safety/clickhouse.rs`.
     #[test]
-    fn clickhouse_reads_are_writes_until_task_4() {
-        // Provisional (no ClickHouse reading yet): even a plain SELECT is a write, and the
-        // helpers built on the lexer refuse everything. Task 4 replaces this test with
-        // `clickhouse_reads_and_writes`; `clickhouse_is_write_until_lexed` stays.
+    fn clickhouse_reads_and_writes() {
         let ch = Dialect::ClickHouse;
         check(
             &[ch],
@@ -2065,14 +2075,51 @@ mod tests {
                 "select 1",
                 "SELECT * FROM `db`.`t` LIMIT 10",
                 "SELECT count() FROM (SELECT 1 FROM t LIMIT 1001) AS t",
+                "SELECT * FROM t WHERE x = 1 SETTINGS max_threads = 1",
+                "WITH a AS (SELECT 1 AS x) SELECT x FROM a",
+                "SHOW CREATE TABLE t",
                 "show tables",
+                "DESC t",
+                "EXISTS TABLE t",
+                "EXPLAIN PIPELINE SELECT * FROM t",
+                "EXPLAIN PLAN actions = 1 SELECT * FROM t",
+                "SELECT * FROM t FORMAT JSON",
+                "SELECT {p:UInt8}",
+            ],
+            Read,
+        );
+        check(
+            &[ch],
+            &[
+                "INSERT INTO t SELECT * FROM numbers(10)",
+                "SELECT * FROM t INTO OUTFILE 'f'",
+                "ALTER TABLE t UPDATE x = 1 WHERE 1",
+                "SYSTEM DROP DNS CACHE",
+                "KILL QUERY WHERE query_id = 'x'",
+                "OPTIMIZE TABLE t FINAL",
+                "SET x = 1",
+                "USE db",
+                "RESTORE TABLE t FROM Disk('backups', 'x')",
+                "EXPLAIN INSERT INTO t SELECT 1",
+                "SELECT * FROM url('http://10.0.0.1/', CSV, 'a String')",
+                "SELECT 1 SETTINGS stream_like_engine_allow_direct_select = 1",
             ],
             Write,
         );
         assert_eq!(
-            needs_confirmation(SafeMode::ConfirmWrites, &[classify(ch, "select 1")]),
-            vec![0]
+            needs_confirmation(
+                SafeMode::ConfirmWrites,
+                &[classify(ch, "select 1"), classify(ch, "USE db")]
+            ),
+            vec![1]
         );
+    }
+
+    /// What is built on the shared lexer has no ClickHouse reading and stays closed:
+    /// metrics board widgets, DDL fragments, `*` checks.
+    #[test]
+    fn clickhouse_helpers_stay_closed() {
+        let ch = Dialect::ClickHouse;
         assert!(!one_statement_starting_with(
             ch,
             "SELECT 1",
@@ -2081,7 +2128,6 @@ mod tests {
         ));
         assert!(single_expression(ch, "1").is_err());
         assert!(star_outside_count(ch, "SELECT a FROM t"));
-        assert!(side_effects::is_listed(ch, "count"));
         assert!(calls_side_effect_function(
             ch,
             &[

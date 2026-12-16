@@ -49,6 +49,10 @@ pub struct PgContext {
     /// so [`statement_refusal`] refuses a `DROP INDEX` of one, and [`plan`] drops a UNIQUE
     /// or EXCLUDE one with its constraint.
     pub constraint_indexes: Vec<String>,
+    /// How many partitions, at every level, the table has when it is partitioned (0 when it
+    /// is not, or has none): its UNIQUE and EXCLUDE constraints have a copy on each, and
+    /// `DROP CONSTRAINT` drops those with it (`ConstraintDropped::partitions`).
+    pub partitions: u32,
     /// CHECK constraints of the table (`contype = 'c'`) with the columns each one uses
     /// (`conkey`): `DROP COLUMN` drops every one that uses the column, without `CASCADE`.
     pub checks: Vec<PgCheck>,
@@ -140,6 +144,7 @@ pub fn plan(info: &TableInfo, ctx: &PgContext, ops: &[AlterOp]) -> AppResult<Ddl
                     index: name.to_string(),
                     constraint: o.name.clone(),
                     exclusion: o.kind == IndexOwnerKind::Exclusion,
+                    partitions: ctx.partitions,
                 });
             }
             None if !constraint_index => {
@@ -1441,6 +1446,22 @@ mod tests {
                 index: "t_email_key".into(),
                 constraint: "t_email_key".into(),
                 exclusion: false,
+                partitions: 0,
+            }]
+        );
+        // A partitioned table: the note carries the number of partitions (issue #687).
+        let partitioned = PgContext {
+            partitions: 4,
+            ..ctx()
+        };
+        let p = plan(&table(), &partitioned, &ops[1..]).expect("plan");
+        assert_eq!(
+            p.notes,
+            [DdlNote::ConstraintDropped {
+                index: "t_email_key".into(),
+                constraint: "t_email_key".into(),
+                exclusion: false,
+                partitions: 4,
             }]
         );
     }
@@ -1500,6 +1521,7 @@ mod tests {
                 index: "t_name_idx".into(),
                 constraint: "t_name_excl".into(),
                 exclusion: true,
+                partitions: 0,
             }]
         );
         for sql in &p.statements {
