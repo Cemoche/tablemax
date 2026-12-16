@@ -364,8 +364,11 @@ describe("copy formats and export files (shared fixture)", () => {
   // 3. MySQL / MariaDB: the file starts with a header that keeps the replaying session's
   // sql_mode, time zone and client character sets (the export puts them back at the end),
   // says the file is UTF-8 and its TIMESTAMPs UTC, and takes NO_BACKSLASH_ESCAPES out of the
-  // sql_mode (the literals double `\`, as the copy).
+  // sql_mode (the literals double `\`, as the copy). Two comment lines first say that a
+  // replay stopped halfway leaves those settings changed.
   const MYSQL_HEADER =
+    "-- These statements change the sql_mode, time zone and character sets of the session,\n" +
+    "-- the end of the file puts them back. A replay that stops before the end leaves them changed.\n" +
     "SET @__tablemax_sql_mode = @@SESSION.sql_mode, @__tablemax_time_zone = @@SESSION.time_zone, " +
     "@__tablemax_character_set_client = @@SESSION.character_set_client, " +
     "@__tablemax_character_set_results = @@SESSION.character_set_results, " +
