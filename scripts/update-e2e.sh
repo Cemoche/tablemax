@@ -174,9 +174,15 @@ cmd_feed() {
   echo "ok   feed of $version in $dir (packages:$real; latest.json → $FEED_URL)"
 }
 
+FEED_PID=""
+stop_feed() {
+  [[ -z "$FEED_PID" ]] || kill "$FEED_PID" 2>/dev/null || true
+  FEED_PID=""
+}
+
 # Host side: the container, with the old AppImage, the feed and this script mounted read-only.
 run_container() { # $1 = mode (positive|refused), $2 = old AppImage, $3 = feed dir, $4 = version, $5 = timeout
-  local mode="$1" file="$2" feed="$3" version="$4" seconds="$5" dir name libs feed_pid i status
+  local mode="$1" file="$2" feed="$3" version="$4" seconds="$5" dir name libs i status
   [[ -f "$file" ]] || die "no such file: $file"
   [[ -f "$feed/latest.json" ]] || die "$feed has no latest.json (run feed first)"
   check_version "$version"
@@ -187,11 +193,11 @@ run_container() { # $1 = mode (positive|refused), $2 = old AppImage, $3 = feed d
   libs="${DESKTOP_LIBS//$'\n'/ }"
   # The feed is served from the host, on loopback; the container shares the host network.
   python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$feed" >/tmp/update-e2e-feed.log 2>&1 &
-  feed_pid=$!
-  trap 'kill "$feed_pid" 2>/dev/null || true' EXIT
+  FEED_PID=$!
+  trap 'stop_feed' EXIT
   for i in $(seq 50); do
     if (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null; then break; fi
-    kill -0 "$feed_pid" 2>/dev/null || { cat /tmp/update-e2e-feed.log >&2; die "the feed server did not start"; }
+    kill -0 "$FEED_PID" 2>/dev/null || { cat /tmp/update-e2e-feed.log >&2; die "the feed server did not start"; }
     [[ $i -lt 50 ]] || die "the feed server did not start"
     sleep 0.2
   done
@@ -207,7 +213,7 @@ run_container() { # $1 = mode (positive|refused), $2 = old AppImage, $3 = feed d
     cp '/pkg/$name' /tmp/app.AppImage
     bash /e2e.sh run-here '$mode' /tmp/app.AppImage /feed '$version' '$seconds'
   " || status=$?
-  kill "$feed_pid" 2>/dev/null || true
+  stop_feed
   return "$status"
 }
 
