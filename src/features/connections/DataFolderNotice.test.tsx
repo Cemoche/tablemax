@@ -31,7 +31,7 @@ test("a read-only data folder is named, says nothing will be saved, then goes on
 });
 
 test("each problem has its own text", async () => {
-  for (const problem of ["diskFull", "locked", "unreadable"] as const) {
+  for (const problem of ["diskFull", "locked", "unreadable", "damaged"] as const) {
     cleanup();
     vi.mocked(ipc.dataFolderNotice).mockResolvedValue({ problem, folder: FOLDER });
     render(<DataFolderNotice />);
@@ -40,6 +40,10 @@ test("each problem has its own text", async () => {
   expect(strings.dataFolder.diskFull(FOLDER)).toMatch(/full/);
   expect(strings.dataFolder.unreadable(FOLDER)).not.toMatch(/untouched/);
   expect(strings.dataFolder.unreadable(FOLDER)).toMatch(/did not change your saved connections/);
+  expect(strings.dataFolder.damaged(FOLDER)).toMatch(/is damaged/);
+  expect(strings.dataFolder.damaged(FOLDER)).toMatch(/keeps no backup/);
+  expect(strings.dataFolder.damaged(FOLDER)).toMatch(/restart TableMax/);
+  expect(strings.dataFolder.damaged(FOLDER)).toContain(FOLDER);
   expect(strings.dataFolder.locked(FOLDER)).toMatch(/in use by another program/);
   expect(strings.dataFolder.locked(FOLDER)).toMatch(/restart TableMax/);
 });

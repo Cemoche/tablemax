@@ -364,6 +364,11 @@ impl ConnectionStore {
         waits: data_folder::Waits,
         trace: &mut data_folder::StartTrace,
     ) -> AppResult<Self> {
+        // A damaged file is found before anything can write to it, and shows nothing.
+        if path.exists() && data_folder::find_damage(path, waits.check, trace) {
+            let conn = data_folder::open_empty().map_err(io_err)?;
+            return Ok(Self::from_conn(conn, Some(StoreProblem::Damaged), path));
+        }
         let failure = match Self::open_writable(path, max_pages, waits, trace) {
             Ok(store) => return Ok(store),
             Err(f) => f,
