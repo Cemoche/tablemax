@@ -3177,8 +3177,6 @@ checksum = "851fac73f7fe22f6a3ab87f720ce509cae7c9fd08e7dd27866cc232dee07ccf4"
 [[package]]
 name = "mongodb"
 version = "3.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af84443ae9878f59a6818686f339064479f42cdf293c4c637d8fc9c0a8c5eed6"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
@@ -3288,8 +3286,6 @@ dependencies = [
 [[package]]
 name = "mysql_common"
 version = "0.37.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f27695f286b461da077b8c2f72f47feaa04ce3c3f9c0976257410e90e21208a"
 dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.2",
@@ -5577,6 +5573,7 @@ dependencies = [
  "csv-core",
  "data-encoding",
  "dispatch2",
+ "ed25519-dalek",
  "futures-util",
  "hmac",
  "http-body-util",

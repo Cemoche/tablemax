@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use common::{mysql_urls, params_from_url, pg_urls, ssh_addr, ssh_file, ssl};
 use russh::keys::{Algorithm, PrivateKey};
-use tablemax_lib::driver::tls::{CERT_WRONG_HOST, SslConfig, SslMode};
+use tablemax_lib::driver::tls::{CERT_WRONG_HOST, SslConfig, SslMode, TlsState};
 use tablemax_lib::driver::{self, ConnectParams, DriverKind, Session};
 use tablemax_lib::error::{AppResult, ErrorKind};
 use tablemax_lib::relay::{OneShot, Route};
@@ -570,6 +570,23 @@ async fn cancel_through_tunnel() {
     assert_sleep_is_cancelled(&s, "select sleep(30)").await;
     s.close().await.unwrap();
     tunnel.close().await;
+}
+
+/// #664: a session that negotiated TLS through the tunnel (`Prefer` and `Require`) sends
+/// its cancel over TLS on a channel of its own, and it still cancels.
+#[tokio::test]
+async fn pg_cancel_over_tls_through_tunnel() {
+    for mode in [SslMode::Prefer, SslMode::Require] {
+        let (_dir, tunnel) = open_trusted(password(), "pg16", 5432).await;
+        let tunnel = tunnel.unwrap();
+        let s = connect_sql(&pg_via(&tunnel, "pg16", ssl(mode, None)))
+            .await
+            .unwrap();
+        assert_eq!(s.tls_state(), TlsState::Unverified, "{mode:?}");
+        assert_sleep_is_cancelled(&s, "select pg_sleep(30)").await;
+        s.close().await.unwrap();
+        tunnel.close().await;
+    }
 }
 
 #[tokio::test]

@@ -120,7 +120,7 @@ test("lists_changes_with_the_sql_of_the_commit", async () => {
   expect(screen.getByText(c.sqlPending)).toBeInTheDocument();
   await waitFor(() => expect(statements()).toEqual(SQL));
   expect(ipc.structurePreview).toHaveBeenCalledTimes(1);
-  expect(ipc.structurePreview).toHaveBeenCalledWith("w1", obj, ops());
+  expect(ipc.structurePreview).toHaveBeenCalledWith("w1", null, null, obj, ops());
   expect(screen.getByText(c.allOrNothing)).toBeInTheDocument();
   expect(screen.getByText(c.sqlReady(2))).toHaveAttribute("role", "status");
   expect(screen.queryByText(c.sqlPending)).toBeNull();
@@ -171,7 +171,7 @@ test("a draft edited after the preview shows no stale SQL and lets no commit out
   const sent = ops();
   await act(() => pending().commit("t1", "w1", obj));
   expect(ipc.structureApply).toHaveBeenCalledTimes(1);
-  expect(ipc.structureApply).toHaveBeenCalledWith("w1", obj, sent, false, plan(fresh));
+  expect(ipc.structureApply).toHaveBeenCalledWith("w1", null, null, obj, sent, false, plan(fresh));
 });
 
 test("an answer for an older draft is ignored", async () => {
@@ -269,7 +269,7 @@ test("undo_removes_one_change", async () => {
   expect(changes()).toHaveLength(1);
   // The SQL follows the changes left.
   await waitFor(() => expect(statements()).toEqual(["ALTER TABLE one"]));
-  expect(ipc.structurePreview).toHaveBeenLastCalledWith("w1", obj, ops());
+  expect(ipc.structurePreview).toHaveBeenLastCalledWith("w1", null, null, obj, ops());
   // Nothing can be undone while a commit runs or waits for its confirmation.
   act(() => usePendingChanges.setState({ committing: { t1: true } }));
   const off = screen.getByRole("button", { name: c.undoLabel(c.badge.alterColumn, "note") });
@@ -389,7 +389,7 @@ test("kept_sequence_type_is_said", async () => {
 
 test("a dropped constraint is said", async () => {
   vi.mocked(ipc.structurePreview).mockResolvedValue(
-    plan(SQL, [{ kind: "constraintDropped", index: "orders_status_key", constraint: "orders_status_key", exclusion: false }]),
+    plan(SQL, [{ kind: "constraintDropped", index: "orders_status_key", constraint: "orders_status_key", exclusion: false, partitions: 0 }]),
   );
   twoChanges();
   render(<Panel />);
@@ -397,6 +397,22 @@ test("a dropped constraint is said", async () => {
   expect(notes).toHaveLength(1);
   expect(notes[0]).toHaveTextContent(c.notes.constraintDropped("orders_status_key", "orders_status_key", false));
   expect(notes[0]).toHaveTextContent("UNIQUE constraint orders_status_key");
+  expect(notes[0]).not.toHaveTextContent("partition");
+});
+
+test("a dropped constraint of a partitioned table says its copies go too", async () => {
+  vi.mocked(ipc.structurePreview).mockResolvedValue(
+    plan(SQL, [
+      { kind: "constraintDropped", index: "orders_status_key", constraint: "orders_status_key", exclusion: false, partitions: 1200 },
+    ]),
+  );
+  twoChanges();
+  render(<Panel />);
+  const notes = within(await screen.findByRole("list", { name: c.notesLabel })).getAllByRole("listitem");
+  expect(notes).toHaveLength(1);
+  expect(notes[0]).toHaveTextContent("dropped from all 1,200 partitions of the table too (sub-partitions included)");
+  expect(c.notes.constraintDropped("i", "c", true, 1)).toContain("the 1 partition of the table too");
+  expect(c.notes.constraintDropped("i", "c", true, 1)).not.toContain("1 partitions");
 });
 
 test("copy_sql", async () => {
@@ -618,6 +634,6 @@ test("ops sent for the preview are the draft's, in commit order", async () => {
   twoChanges();
   render(<Panel />);
   await waitFor(() => expect(ipc.structurePreview).toHaveBeenCalledTimes(1));
-  const sent = vi.mocked(ipc.structurePreview).mock.calls[0][2] as AlterOp[];
+  const sent = vi.mocked(ipc.structurePreview).mock.calls[0][4] as AlterOp[];
   expect(sent.map((o) => o.kind)).toEqual(["dropColumn", "alterColumn"]);
 });

@@ -1224,29 +1224,70 @@ pub fn secret_follows(stored: &ConnectionConfig, next: &ConnectionConfig, kind: 
 /// or not, the other hosts) and the account includes how the password is sent (SCRAM, or
 /// PLAIN, which sends it in clear inside the connection), #597.
 pub fn same_target(a: &ConnectionConfig, b: &ConnectionConfig) -> bool {
-    let mongo = |c: &ConnectionConfig| {
-        c.mongo
-            .as_ref()
-            .map(|m| (m.srv, m.extra_hosts.clone(), m.auth_mechanism))
-    };
-    mongo(a) == mongo(b)
-        && a.kind == b.kind
-        && a.host == b.host
-        && a.port == b.port
-        && a.user == b.user
-        && a.database == b.database
-        && a.sqlite_path == b.sqlite_path
-        && match (&a.ssh, &b.ssh) {
-            (None, None) => true,
-            (Some(x), Some(y)) => {
-                x.host == y.host
-                    && x.port == y.port
-                    && x.user == y.user
-                    && x.auth == y.auth
-                    && x.key_file == y.key_file
-            }
-            _ => false,
+    Target::of(a) == Target::of(b)
+}
+
+/// Host, port, user, auth method and key file of the SSH server, in a [`Target`].
+type SshTarget<'a> = (&'a str, Option<u16>, Option<&'a str>, SshAuth, Option<&'a str>);
+
+/// What [`same_target`] compares of a config, and nothing else: the server account (engine,
+/// host or socket, port, user, configured database, SQLite file, MongoDB topology and
+/// mechanism) and the SSH server it is reached through. TLS settings are not part of it.
+#[derive(PartialEq, Serialize)]
+struct Target<'a> {
+    kind: DriverKind,
+    host: &'a str,
+    port: u16,
+    user: &'a str,
+    database: Option<&'a str>,
+    sqlite_path: Option<&'a str>,
+    ssh: Option<SshTarget<'a>>,
+    /// SRV record or not, the other hosts, the auth mechanism.
+    mongo: Option<(bool, &'a [String], MongoAuth)>,
+}
+
+impl<'a> Target<'a> {
+    fn of(c: &'a ConnectionConfig) -> Self {
+        Self {
+            kind: c.kind,
+            host: &c.host,
+            port: c.port,
+            user: &c.user,
+            database: c.database.as_deref(),
+            sqlite_path: c.sqlite_path.as_deref(),
+            ssh: c.ssh.as_ref().map(|s| {
+                (
+                    s.host.as_str(),
+                    s.port,
+                    s.user.as_deref(),
+                    s.auth,
+                    s.key_file.as_deref(),
+                )
+            }),
+            mongo: c
+                .mongo
+                .as_ref()
+                .map(|m| (m.srv, m.extra_hosts.as_slice(), m.auth_mechanism)),
         }
+    }
+}
+
+/// An opaque name of `cfg`'s target (#768): equal for two configs exactly when
+/// [`same_target`] holds (a SHA-256 of what it compares, in hex). A workspace reports it
+/// (`WorkspaceInfo.target`) and a table tab sends back the one it was opened on with its
+/// commits, so that changes made on one server are never written to another one that the
+/// saved connection was edited to reach.
+pub fn target_id(cfg: &ConnectionConfig) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    // A tuple of fixed fields in JSON: no two different targets serialize alike.
+    let json = serde_json::to_vec(&Target::of(cfg)).expect("a target always serializes");
+    Sha256::digest(&json)
+        .iter()
+        .fold(String::with_capacity(64), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
 }
 
 /// Saves `cfg` (assigning an id when empty), its DB password per `password_mode` and
@@ -2525,6 +2566,61 @@ mod tests {
         let mut d = a.clone();
         d.ssh = None;
         assert!(!same_identity(&a, &d));
+    }
+
+    /// #768: the target id is the same exactly when `same_target` holds: every field it
+    /// compares changes the id, and nothing else (name, color, tag, TLS, secret modes,
+    /// safe mode, Mongo auth source) does.
+    #[test]
+    fn target_id_follows_same_target() {
+        let base = ConnectionConfig {
+            database: Some("app".into()),
+            ..ssh_cfg(SshAuth::Key)
+        };
+        type Edit = fn(&mut ConnectionConfig);
+        let other: [Edit; 13] = [
+            |c| c.host = "db2.example.com".into(),
+            |c| c.port += 1,
+            |c| c.user = "other".into(),
+            |c| c.database = Some("app2".into()),
+            |c| c.database = None,
+            |c| c.sqlite_path = Some("/tmp/x.db".into()),
+            |c| c.kind = DriverKind::MySql,
+            |c| c.ssh = None,
+            |c| c.ssh.as_mut().unwrap().host = "bastion2".into(),
+            |c| c.ssh.as_mut().unwrap().port = Some(2222),
+            |c| c.ssh.as_mut().unwrap().user = Some("u2".into()),
+            |c| c.ssh.as_mut().unwrap().auth = SshAuth::Agent,
+            |c| c.ssh.as_mut().unwrap().key_file = Some("/tmp/other_key".into()),
+        ];
+        let same: [Edit; 6] = [
+            |c| c.name = "renamed".into(),
+            |c| c.color = "#000".into(),
+            |c| c.env_tag = EnvTag::Prod,
+            |c| c.ssl.mode = SslMode::VerifyFull,
+            |c| c.password_mode = PasswordMode::Ask,
+            |c| c.ssh.as_mut().unwrap().secret_mode = PasswordMode::Ask,
+        ];
+        let id = target_id(&base);
+        assert_eq!(id.len(), 64);
+        for (i, edit) in other.iter().enumerate() {
+            let mut c = base.clone();
+            edit(&mut c);
+            assert!(!same_target(&base, &c), "other {i}");
+            assert_ne!(target_id(&c), id, "other {i}");
+        }
+        for (i, edit) in same.iter().enumerate() {
+            let mut c = base.clone();
+            edit(&mut c);
+            assert!(same_target(&base, &c), "same {i}");
+            assert_eq!(target_id(&c), id, "same {i}");
+        }
+        // Two fields never stand for each other: user "a" + host "b" is not user "ab".
+        let mut x = base.clone();
+        (x.host, x.user) = ("ab".into(), String::new());
+        let mut y = base.clone();
+        (y.host, y.user) = ("a".into(), "b".into());
+        assert_ne!(target_id(&x), target_id(&y));
     }
 
     const MODES: [SslMode; 5] = [

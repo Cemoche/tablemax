@@ -4,7 +4,7 @@ import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import type { CellValue, ObjectRef, RowChange, RowKey } from "../../lib/types";
 import { useChrome, useOnRequest } from "../../stores/chrome";
-import { type ChangeEntry, refusedChange, usePendingChanges } from "../../stores/pendingChanges";
+import { type ChangeEntry, refusedChange, tabDatabase, tabTarget, usePendingChanges } from "../../stores/pendingChanges";
 import { cellText } from "./editing";
 
 interface Props {
@@ -84,7 +84,7 @@ const signature = (list: ChangeEntry[]) =>
  * The SQL of `list`, asked PREVIEW_DELAY_MS after the last change; an answer to an older
  * request is ignored.
  */
-function useChangesPreview(workspaceId: string, object: ObjectRef, list: ChangeEntry[]): Preview {
+function useChangesPreview(workspaceId: string, tabId: string, object: ObjectRef, list: ChangeEntry[]): Preview {
   const [preview, setPreview] = useState<Preview>(NO_PREVIEW);
   const seq = useRef(0);
   useEffect(() => {
@@ -95,6 +95,9 @@ function useChangesPreview(workspaceId: string, object: ObjectRef, list: ChangeE
       ipc
         .changesPreview(
           workspaceId,
+          // The database and server the tab was opened on (#725, #768).
+          tabDatabase(tabId),
+          tabTarget(tabId),
           object,
           list.map((c) => c.change),
         )
@@ -149,7 +152,7 @@ export function PendingChangesPanel({ workspaceId, tabId, object }: Props) {
     () => (edits || inserts || deletes ? usePendingChanges.getState().changeList(tabId) : []),
     [tabId, edits, inserts, deletes],
   );
-  const preview = useChangesPreview(workspaceId, object, list);
+  const preview = useChangesPreview(workspaceId, tabId, object, list);
   const current = useMemo(() => signature(list), [list]);
   // Only what was asked for the changes as they are now (no stale SQL while a new preview runs).
   const fresh = (id: string) => preview.asked[id] === current[id];

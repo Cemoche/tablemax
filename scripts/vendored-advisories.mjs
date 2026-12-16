@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-// RustSec advisories for the crates TableMax vendors (#619, #671). A vendored crate is a path
-// dependency: Cargo.lock gives it no source and no checksum, so neither cargo-deny nor
-// Dependabot matches it against advisories any more. scripts/check-advisories.sh runs this on
-// the advisory database cargo-deny has just fetched: an advisory that covers the vendored
-// version fails the check like a cargo-deny finding. Remove a crate from VENDORED with its copy.
+// RustSec advisories for the crates TableMax vendors (#619 / #671: bson; #770 / #777: mongodb).
+// A vendored crate is a path dependency: Cargo.lock gives it no source and no checksum, so
+// neither cargo-deny nor Dependabot matches it against advisories any more.
+// scripts/check-advisories.sh runs this on the advisory database cargo-deny has just fetched:
+// an advisory that covers the vendored version fails the check like a cargo-deny finding.
+// Remove a crate from VENDORED with its copy (its test checks VENDORED against the copies).
 //
 // The advisory ids of deny.toml's `ignore` list are honoured, as cargo-deny does (an id or an
 // alias of the advisory): an advisory judged irrelevant is silenced in that one place.
@@ -18,7 +19,11 @@ import { fileURLToPath } from "node:url";
 export const MIN_CRATES = 100;
 
 /** Crates copied under src-tauri/vendor, at the version each copy is. */
-export const VENDORED = [{ name: "bson", version: "2.15.0" }];
+export const VENDORED = [
+  { name: "bson", version: "2.15.0" },
+  { name: "mongodb", version: "3.9.1" },
+  { name: "mysql_common", version: "0.37.3" },
+];
 
 /**
  * "1.2.3" (or "1.2", "1") as [major, minor, patch], missing parts null.

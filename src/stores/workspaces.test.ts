@@ -59,6 +59,7 @@ const info = (over: Partial<WorkspaceInfo> = {}): WorkspaceInfo => ({
   dialect: "postgres",
   serverVersion: "16",
   database: null,
+  target: "server-1",
   capabilities: { ...PG_CAPS, databaseSwitch: (over.dialect ?? "postgres") === "postgres" },
   ...over,
 });
@@ -340,6 +341,9 @@ test("navigateTableTab changes the object and title of a table tab, in place", a
     object: { schema: "sales", name: "customers" },
     title: "customers",
     preview: false,
+    // The database and the target it was opened on stay its own (#725, #768).
+    database: null,
+    target: "server-1",
   });
   expect(useGridViews.getState().getTrail(table.id)).toEqual(trail);
   // Query tabs have no object: unchanged.
@@ -595,7 +599,13 @@ test("openWorkspace connects a disconnected workspace in place, keeping its tabs
     activeTabId: "t1",
     mru: ["t1", "t2"],
   });
-  expect(ws().tabs).toEqual(restored().tabs);
+  // Restored tabs record no database nor target: they take the ones the workspace connected
+  // to (#725, #768); a tab that recorded them keeps them (workspaces.switchTabs.test.ts,
+  // workspaces.otherServer.test.ts).
+  expect(ws().tabs).toEqual(
+    restored().tabs.map((t) => (t.kind === "table" ? { ...t, database: ws().database, target: "server-1" } : t)),
+  );
+  expect(ws().tabs.find((t) => t.kind === "table")).toHaveProperty("database");
   expect(useWorkspaces.getState().activeWorkspaceId).toBe("w1");
   // Numbering carries over to the new id.
   useWorkspaces.getState().openQueryTab("w1");
@@ -1911,17 +1921,16 @@ test("a ClickHouse workspace offers nothing without the clickhouse flag (restore
 });
 
 test("engine_offers: what the engines this build connects to offer, experimental ones by their flag, and open workspaces", () => {
-  const off = { mongodb: false, sqlserver: false, redis: false, clickhouse: false };
+  const off = { sqlserver: false, redis: false, clickhouse: false };
   expect(engineOffers("sqlEditor", off, [])).toBe(true);
   expect(engineOffers("databaseSwitch", off, [])).toBe(true);
   // Off for every engine of this build: nothing offers it, flags or not.
   for (const cap of ["processes", "users", "boards"] as const) {
     expect(engineOffers(cap, off, []), cap).toBe(false);
-    expect(engineOffers(cap, { mongodb: true, sqlserver: true, redis: true, clickhouse: true }, []), cap).toBe(false);
+    expect(engineOffers(cap, { sqlserver: true, redis: true, clickhouse: true }, []), cap).toBe(false);
   }
-  // The experimental engines count only with their flag.
-  expect(engineOffers("documents", off, [])).toBe(false);
-  expect(engineOffers("documents", { ...off, mongodb: true }, [])).toBe(true);
+  // MongoDB is in every build (#76); the experimental engines count only with their flag.
+  expect(engineOffers("documents", off, [])).toBe(true);
   expect(engineOffers("keyValue", off, [])).toBe(false);
   expect(engineOffers("keyValue", { ...off, redis: true }, [])).toBe(true);
   // An open workspace counts with what its connection reported.

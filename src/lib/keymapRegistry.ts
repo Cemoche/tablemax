@@ -313,6 +313,7 @@ const sortedSpec = (spec: string): string => {
  */
 export function keymapEntrySpecs(entry: unknown): string[] | null {
   if (typeof entry !== "string") return null;
+  if (entry === "") return []; // no shortcut (#432); an absent entry is the defaults
   const specs = entry.split(" ");
   if (specs.length > KEYMAP_COMBOS_MAX || !specs.every(isValidShortcut)) return null;
   return new Set(specs.map(sortedSpec)).size === specs.length ? specs : null;
@@ -333,7 +334,7 @@ export function effectiveShortcuts(id: KeymapActionId, keymap: Record<string, st
 
 /** The main combination `id` uses: the first of `effectiveShortcuts`. */
 export function effectiveShortcut(id: KeymapActionId, keymap: Record<string, string>, mac: boolean = isMac()): string {
-  return effectiveShortcuts(id, keymap, mac)[0];
+  return effectiveShortcuts(id, keymap, mac)[0] ?? ""; // "" = no shortcut (#432)
 }
 
 /**
@@ -426,11 +427,31 @@ export function withCombination(
   spec: string,
   mac: boolean = isMac(),
 ): Record<string, string> {
-  const specs = effectiveShortcuts(id, keymap, mac).map((s, i) => (i === index ? spec : s));
+  const current = effectiveShortcuts(id, keymap, mac);
+  // An action with no shortcut (#432) takes the recorded one as its only combination.
+  const specs = current.length === 0 && index === 0 ? [spec] : current.map((s, i) => (i === index ? spec : s));
   const next = { ...keymap };
   if (sameCombinations(specs, defaultShortcuts(id, mac), mac)) delete next[id];
   else next[id] = specs.join(" ");
   return next;
+}
+
+/**
+ * The keymap with combination `index` of `id` removed and the others kept (#432): the entry
+ * lists what is left, and an entry always wins over the defaults, so the removed default
+ * does not come back. Removing the last one leaves the empty entry: the action has no
+ * shortcut, which is not the same as no entry (the defaults); Reset deletes the entry. An
+ * index outside the list returns the keymap as it was.
+ */
+export function withoutCombination(
+  keymap: Record<string, string>,
+  id: KeymapActionId,
+  index: number,
+  mac: boolean = isMac(),
+): Record<string, string> {
+  const specs = effectiveShortcuts(id, keymap, mac);
+  if (index < 0 || index >= specs.length) return keymap;
+  return { ...keymap, [id]: specs.filter((_, i) => i !== index).join(" ") };
 }
 
 /**

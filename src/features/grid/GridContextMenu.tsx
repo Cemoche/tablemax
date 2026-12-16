@@ -1,6 +1,7 @@
 import { Check } from "lucide-react";
 import { type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { menuItems, moveMenuFocus } from "../../lib/menuFocus";
+import { useDismissOnModalOpen } from "../../lib/transientOverlay";
 import { softDisabled } from "../../lib/softDisabled";
 import { ariaShortcut, formatShortcut } from "../../lib/platform";
 import { type MenuCloseReason, pressTarget, restoreFocusOnClose } from "../sidebar/ContextMenu";
@@ -79,6 +80,7 @@ export function GridContextMenu({ x, y, label, items, onClose }: Props) {
   };
   const closeOn = useRef(close);
   closeOn.current = close;
+  useDismissOnModalOpen(ref, () => closeRef.current("modal"), { returnTo: () => opener.current });
 
   useLayoutEffect(() => {
     const el = ref.current;

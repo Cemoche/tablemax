@@ -101,27 +101,27 @@ const ALLOWED: { file: string; has: string; reason: string }[] = [
   },
   {
     file: "src/features/grid/PagePopover.tsx",
-    has: "absolute bottom-full z-30",
+    has: "absolute bottom-full z-popover",
     reason: "the box of the Page and Columns popovers (a dialog, not focusable itself); its controls draw the ring",
   },
   {
     file: "src/features/grid/FilterSqlPreview.tsx",
-    has: "absolute top-full left-0 z-40",
+    has: "absolute top-full left-0 z-popover",
     reason: "a popover container focused by code (tabIndex -1); its controls draw the ring",
   },
   {
     file: "src/features/chrome/ConnectionPopover.tsx",
-    has: "absolute top-full z-50 mt-1.5 w-80",
+    has: "absolute top-full z-popover mt-1.5 w-80",
     reason: "a popover container focused by code (tabIndex -1); its controls draw the ring",
   },
   {
     file: "src/features/transfer/TransferCenter.tsx",
-    has: "absolute top-full right-0 z-50 mt-1.5 flex max-h-96 w-80",
+    has: "absolute top-full right-0 z-popover mt-1.5 flex max-h-96 w-80",
     reason: "a popover container focused by code (tabIndex -1); its controls draw the ring",
   },
   {
     file: "src/features/documents/QueryHistory.tsx",
-    has: "absolute top-full right-0 z-30 mt-1.5 flex w-96",
+    has: "absolute top-full right-0 z-popover mt-1.5 flex w-96",
     reason: "a popover container focused by code (tabIndex -1); its controls draw the ring",
   },
 ];
