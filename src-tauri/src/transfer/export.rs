@@ -52,8 +52,8 @@ use crate::driver::readonly::MYSQL_ROLLBACK;
 use crate::driver::sql::{qualified, quote_ident};
 use crate::driver::query::{self, Filter, FilterCombine, Statement};
 use crate::driver::{
-    AnySession, Canceller, Dialect, ObjectKind, ObjectRef, PageRequest, RowBatch, STREAM_QUEUE,
-    Session, SortDir,
+    AnySession, ByteBudget, Canceller, Dialect, Held, ObjectKind, ObjectRef, PageRequest, RowBatch,
+    RowSender, STREAM_IN_FLIGHT_BYTES, STREAM_QUEUE, Session, SortDir,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::manager::{CANCEL_RESEND_INTERVAL, CLOSE_TIMEOUT, SessionManager};
@@ -701,6 +701,20 @@ fn launch(
     target: &Path,
     sink: EventSink,
 ) -> TransferStart {
+    let budget = ByteBudget::new(STREAM_IN_FLIGHT_BYTES);
+    launch_with(job, session, file, plan, target, sink, budget)
+}
+
+/// [`launch`] with the bytes the job may keep in flight (tests give a smaller budget).
+fn launch_with(
+    job: JobGuard,
+    session: Arc<dyn Session>,
+    file: FileSink,
+    plan: Plan,
+    target: &Path,
+    sink: EventSink,
+    budget: Arc<ByteBudget>,
+) -> TransferStart {
     // A cancel requested before this (workspace closed while connecting) raised the flag:
     // the task checks it first.
     job.set_canceller(session.canceller());
@@ -712,7 +726,7 @@ fn launch(
             .unwrap_or_default(),
         path: target.to_string_lossy().into_owned(),
     };
-    tokio::spawn(run_job(job, session, file, plan, sink));
+    tokio::spawn(run_job(job, session, file, plan, sink, budget));
     start
 }
 
@@ -797,6 +811,7 @@ async fn run_job(
     file: FileSink,
     plan: Plan,
     sink: EventSink,
+    budget: Arc<ByteBudget>,
 ) {
     let rows = Arc::new(AtomicU64::new(0));
     let last = FinalEvent {
@@ -805,7 +820,7 @@ async fn run_job(
         rows: rows.clone(),
     };
     let job = last.job();
-    let outcome = read_and_write(job, &*session, &file, &plan, &sink, &rows).await;
+    let outcome = read_and_write(job, &*session, &file, &plan, &sink, &rows, budget).await;
     end_read(job, session).await;
     let done = rows.load(SeqCst);
     let event = match outcome {
@@ -918,6 +933,7 @@ async fn read_and_write(
     plan: &Plan,
     sink: &EventSink,
     rows: &Arc<AtomicU64>,
+    budget: Arc<ByteBudget>,
 ) -> AppResult<Vec<String>> {
     begin_read(job, s).await?;
     not_cancelled(job)?;
@@ -948,6 +964,8 @@ async fn read_and_write(
         rows: rows.clone(),
         bytes: 0,
         throttle: Throttle::new(),
+        budget,
+        held: None,
     };
     let mut missing = 0;
     for (stmt, keys) in &statements {
@@ -1127,10 +1145,15 @@ fn row_error(e: AppError, row: u64, column: Option<&str>) -> AppError {
     AppError::new(e.kind, format!("{at}: {}", e.message))
 }
 
-/// Writes `chunk`, unless the job is cancelled meanwhile (a full disk queue or a slow
-/// disk must not hold a cancel).
-pub(super) async fn write_unless_cancelled(job: &Job, file: &FileSink, chunk: Vec<u8>) -> AppResult<()> {
-    let write = file.write(chunk);
+/// Writes `chunk` (keeping `held` until it is written), unless the job is cancelled
+/// meanwhile (a full disk queue or a slow disk must not hold a cancel).
+pub(super) async fn write_unless_cancelled(
+    job: &Job,
+    file: &FileSink,
+    chunk: Vec<u8>,
+    held: Option<Held>,
+) -> AppResult<()> {
+    let write = file.write_holding(chunk, held);
     let mut write = std::pin::pin!(write);
     loop {
         if job.is_cancelled() {
@@ -1157,28 +1180,44 @@ struct Run<'a> {
     /// Bytes handed to the file so far.
     bytes: u64,
     throttle: Throttle,
+    /// The bytes in flight between the read and the file ([`ByteBudget`]).
+    budget: Arc<ByteBudget>,
+    /// The budget held by the rows whose text is in `chunk`, given back once written.
+    held: Option<Held>,
 }
 
 impl Run<'_> {
-    /// Hands the chunk to the file (waits while the file's queue is full: back-pressure).
+    /// Hands the chunk to the file with the budget its rows hold (waits while the file's
+    /// queue is full: back-pressure).
     async fn flush(&mut self) -> AppResult<()> {
-        if self.chunk.is_empty() {
+        if self.chunk.is_empty() && self.held.is_none() {
             return Ok(());
         }
         let chunk = std::mem::replace(&mut self.chunk, String::with_capacity(CHUNK_BYTES));
         let len = chunk.len() as u64;
-        write_unless_cancelled(self.job, self.file, chunk.into_bytes()).await?;
+        write_unless_cancelled(self.job, self.file, chunk.into_bytes(), self.held.take()).await?;
         self.bytes += len;
         Ok(())
     }
 
     /// Reads `stmt` through `stream_rows` and writes its rows; returns how many. The read
-    /// and the writing run side by side over a channel of `STREAM_QUEUE` batches: when the
-    /// writing stops (an error, a cancel), the channel closes and the read stops on the
-    /// server.
+    /// and the writing run side by side over a channel of `STREAM_QUEUE` batches whose
+    /// bytes, until written to the file, take from the job's budget (`budget`): when the
+    /// writing stops (an error, a cancel), the channel and the budget close and the read
+    /// stops on the server.
     async fn stream(&mut self, s: &dyn Session, stmt: &Statement) -> AppResult<u64> {
         let (tx, rx) = mpsc::channel(STREAM_QUEUE);
-        let (read, written) = tokio::join!(s.stream_rows(stmt, tx), self.write_rows(rx));
+        let budget = self.budget.clone();
+        let out = RowSender::new(tx, budget.clone());
+        let write = async {
+            let written = self.write_rows(rx).await;
+            if written.is_err() {
+                // A producer waiting for bytes would never get them.
+                budget.close();
+            }
+            written
+        };
+        let (read, written) = tokio::join!(s.stream_rows(stmt, out), write);
         match (read, written) {
             // The writing's error is the cause: the read only saw its channel close.
             (_, Err(e)) => Err(e),
@@ -1202,6 +1241,7 @@ impl Run<'_> {
     async fn write_rows(&mut self, mut rx: mpsc::Receiver<RowBatch>) -> AppResult<u64> {
         let mut written = 0;
         while let Some(batch) = self.next(&mut rx).await? {
+            let held = self.budget.held_for(batch.bytes());
             let batch = match batch {
                 RowBatch::Columns(columns) => {
                     if columns.len() != self.names.len() {
@@ -1230,6 +1270,11 @@ impl Run<'_> {
                     self.flush().await?;
                 }
             }
+            drop(batch);
+            // The batch's text goes to the file now, holding its bytes until written: the
+            // read never waits on bytes this side keeps.
+            self.held = Some(held);
+            self.flush().await?;
             if self.throttle.due() {
                 (self.sink)(TransferEvent::Progress {
                     rows: self.rows.load(SeqCst),
@@ -1841,6 +1886,17 @@ mod tests {
         format: ExportFormat,
         target: &Path,
     ) -> Started {
+        start_with(t, fake, format, target, ByteBudget::new(STREAM_IN_FLIGHT_BYTES)).await
+    }
+
+    /// [`start_on`] with the bytes the job may keep in flight.
+    async fn start_with(
+        t: &Transfers,
+        fake: Fake,
+        format: ExportFormat,
+        target: &Path,
+        budget: Arc<ByteBudget>,
+    ) -> Started {
         let req = table_request(&[], format);
         let plan = Plan::new(fake.dialect, &req, &fake.info).unwrap();
         let log = fake.log.clone();
@@ -1850,7 +1906,7 @@ mod tests {
         let sink: EventSink = Arc::new(move |e| {
             let _ = tx.send(e);
         });
-        let start = launch(job, Arc::new(fake), file, plan, target, sink);
+        let start = launch_with(job, Arc::new(fake), file, plan, target, sink, budget);
         Started { events, start, log }
     }
 
@@ -1981,6 +2037,83 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
         assert_ended(&job.log(), Dialect::Sqlite);
         assert_eq!(t.running("w"), 0);
+    }
+
+    /// Rows wider than the budget: the bytes in flight (from the stream's channel to the
+    /// file's writer thread) never exceed the budget plus one row, and every row arrives.
+    #[tokio::test]
+    async fn in_flight_bytes_stay_within_the_budget() {
+        let body = |i: usize| text(&format!("{i}{}", "b".repeat(100_000)));
+        let rs: Vec<Vec<CellValue>> = (1..=60).map(|i| vec![text(&i.to_string()), body(i)]).collect();
+        let row = crate::driver::stream_budget::row_bytes(&rs[0]);
+        let cap = 3 * row + row / 2;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("wide.csv");
+        let t = Transfers::new();
+        let budget = ByteBudget::new(cap);
+        let fake = Fake::new(Dialect::Postgres, rs.clone(), Stream::Rows);
+        let mut job = start_with(&t, fake, csv(), &target, budget.clone()).await;
+        let events = job.finish().await;
+        assert_eq!(json(events.last().unwrap())["event"], "finished", "{events:?}");
+        let peak = budget.peak();
+        assert!(peak <= cap + row, "peak {peak} over the budget {cap} + one row {row}");
+        assert!(peak >= row, "measured: {peak}");
+        assert_eq!(budget.held(), 0, "everything given back");
+        let written = std::fs::read_to_string(&target).unwrap();
+        assert_eq!(written.lines().count(), 61);
+        assert!(written.ends_with(&format!("60,60{}\r\n", "b".repeat(100_000))));
+    }
+
+    /// A row larger than the whole budget still exports, alone.
+    #[tokio::test]
+    async fn a_row_larger_than_the_budget_exports_alone() {
+        let mut rs = rows(3);
+        rs[1][1] = text(&"z".repeat(1 << 20));
+        let big = crate::driver::stream_budget::row_bytes(&rs[1]);
+        let small = crate::driver::stream_budget::row_bytes(&rs[0]);
+        let cap = 64 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("big.csv");
+        let t = Transfers::new();
+        let budget = ByteBudget::new(cap);
+        let fake = Fake::new(Dialect::MySql, rs, Stream::Rows);
+        let mut job = start_with(&t, fake, csv(), &target, budget.clone()).await;
+        let events = job.finish().await;
+        assert_eq!(
+            json(events.last().unwrap())["data"]["rows"],
+            3,
+            "{:?}",
+            events.last()
+        );
+        assert_eq!(budget.peak(), big, "the big row alone (small rows: {small})");
+        let written = std::fs::read_to_string(&target).unwrap();
+        assert!(written.contains(&"z".repeat(1 << 20)));
+        assert_eq!(names_in(dir.path()), vec!["big.csv"]);
+    }
+
+    /// A cancel while wide rows stream under a small budget: cancelled, the file
+    /// abandoned, the transaction ended (a producer waiting for bytes is woken by the
+    /// budget's close: `stream_budget::tests::close_wakes_waiting_producers`).
+    #[tokio::test]
+    async fn cancel_under_a_small_budget_abandons_the_file() {
+        let mut rs = rows(20);
+        for r in &mut rs {
+            r[1] = text(&"w".repeat(50_000));
+        }
+        let cap = 2 * crate::driver::stream_budget::row_bytes(&rs[0]);
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("items.csv");
+        let t = Transfers::new();
+        let budget = ByteBudget::new(cap);
+        let fake = Fake::new(Dialect::Postgres, rs, Stream::WaitForCancel);
+        let mut job = start_with(&t, fake, csv(), &target, budget.clone()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        t.cancel(&job.start.job_id).await.unwrap();
+        let events = job.finish().await;
+        assert_eq!(json(events.last().unwrap())["event"], "cancelled");
+        assert!(names_in(dir.path()).is_empty(), "{:?}", names_in(dir.path()));
+        assert!(budget.peak() <= cap);
+        assert_ended(&job.log(), Dialect::Postgres);
     }
 
     /// A cancel that arrives before the job's task runs (the workspace closed while the

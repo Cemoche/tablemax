@@ -65,6 +65,11 @@ russh = { version = "0.66.1", default-features = false, features = [
     "key-encryption",
     "hash-sha1",
 ] }
+# The PKCS#8 types russh's key errors carry, and the encryption scheme of an encrypted
+# PKCS#8 key read before decryption (ssh/tunnel.rs `load_key`, #583): the version and
+# features russh 0.66 already uses (`key-encryption` turns `encryption` on), nothing new in
+# the tree. No decryption is done with it.
+pkcs8 = { version = "0.11", default-features = false, features = ["std", "encryption"] }
 aes = "0.9.3"
 cbc = { version = "0.2.1", features = ["alloc"] }
 hmac = "0.13.0"
