@@ -837,7 +837,8 @@ pub(super) async fn abandon(file: FileSink) {
 /// Opens the export's read-only snapshot on the job's connection. The session keeps the
 /// server's time zone: a SQL file's `TIMESTAMP` values are turned to UTC in the select
 /// list only ([`Plan::timestamps`]), while filters and keys compare as the grid does.
-async fn begin_read(s: &dyn Session) -> AppResult<()> {
+/// Each statement starts only while the job is not cancelled ([`not_cancelled`]).
+async fn begin_read(job: &Job, s: &dyn Session) -> AppResult<()> {
     let statements: &[&str] = match s.dialect() {
         Dialect::Postgres => &["BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY"],
         Dialect::MySql => &[
@@ -855,14 +856,28 @@ async fn begin_read(s: &dyn Session) -> AppResult<()> {
         }
     };
     if s.dialect() == Dialect::MySql {
+        not_cancelled(job)?;
         // A slow disk may hold the read longer than the default 60 s the server waits on a
         // client that does not read: the job's own connection waits longer. Best effort.
         let _ = s.execute("SET SESSION net_write_timeout = 600").await;
     }
     for sql in statements {
+        not_cancelled(job)?;
         s.execute(sql).await?;
     }
     Ok(())
+}
+
+/// `Cancelled` once the job is. Checked before each statement of the read, so none starts
+/// after a cancel: the driver cancel stops only the statement running when it lands, and
+/// its re-sends end after `CANCEL_TIMEOUT`, so a statement started later (after a step
+/// the cancel could not interrupt) would run with nobody to stop it (#587).
+fn not_cancelled(job: &Job) -> AppResult<()> {
+    if job.is_cancelled() {
+        Err(cancelled())
+    } else {
+        Ok(())
+    }
 }
 
 /// Ends the transaction and closes the job's connection, both bounded, whatever happened
@@ -888,6 +903,8 @@ fn missing_note(n: u64) -> String {
 
 /// Reads every statement of the export in one read-only transaction and writes its rows;
 /// returns the notes of the finished export. Any `Err` means the file must be abandoned.
+/// No statement starts once the job is cancelled ([`not_cancelled`]); one running when the
+/// cancel comes is stopped by the driver cancel, or by the stream when its reader leaves.
 async fn read_and_write(
     job: &Job,
     s: &dyn Session,
@@ -896,10 +913,8 @@ async fn read_and_write(
     sink: &EventSink,
     rows: &Arc<AtomicU64>,
 ) -> AppResult<Vec<String>> {
-    if job.is_cancelled() {
-        return Err(cancelled());
-    }
-    begin_read(s).await?;
+    begin_read(job, s).await?;
+    not_cancelled(job)?;
     // The table as the snapshot sees it: a column dropped since the check is an error.
     let info = s.table_info(&plan.object).await?;
     plan.check(&info)?;
@@ -909,7 +924,10 @@ async fn read_and_write(
         ExportFormat::Sql {
             create_table: true,
             ..
-        } => Some(s.table_ddl(&plan.object).await?),
+        } => {
+            not_cancelled(job)?;
+            Some(s.table_ddl(&plan.object).await?)
+        }
         _ => None,
     };
     let (writer, start) = Writer::new(plan, &info, &names, ddl.as_deref())?;
@@ -927,6 +945,7 @@ async fn read_and_write(
     };
     let mut missing = 0;
     for (stmt, keys) in &statements {
+        not_cancelled(job)?;
         let found = run.stream(s, stmt).await?;
         if let Some(keys) = keys {
             // A row key matches one row at most: more rows would not be the selected ones.
@@ -1544,6 +1563,16 @@ mod tests {
         stream: Stream,
         log: Arc<Mutex<Vec<String>>>,
         cancelled: Arc<AtomicBool>,
+        gate: Option<Arc<Gate>>,
+    }
+
+    /// A step of a [`Fake`] that waits until released: `at` is the start of a statement
+    /// (`execute`), or `table_info` / `table_ddl`. The step has run on the server and
+    /// holds the job there; a driver cancel meanwhile has nothing to stop.
+    struct Gate {
+        at: &'static str,
+        reached: tokio::sync::Notify,
+        release: tokio::sync::Notify,
     }
 
     struct FakeCancel(Arc<AtomicBool>);
@@ -1565,6 +1594,27 @@ mod tests {
                 stream,
                 log: Arc::default(),
                 cancelled: Arc::default(),
+                gate: None,
+            }
+        }
+
+        /// The same session, holding the job at step `at` (see [`Gate`]).
+        fn gated(mut self, at: &'static str) -> (Fake, Arc<Gate>) {
+            let gate = Arc::new(Gate {
+                at,
+                reached: tokio::sync::Notify::new(),
+                release: tokio::sync::Notify::new(),
+            });
+            self.gate = Some(gate.clone());
+            (self, gate)
+        }
+
+        async fn step(&self, what: &str) {
+            if let Some(gate) = &self.gate
+                && what.starts_with(gate.at)
+            {
+                gate.reached.notify_one();
+                gate.release.notified().await;
             }
         }
 
@@ -1620,13 +1670,16 @@ mod tests {
             Err(invalid("fake"))
         }
         async fn table_info(&self, _: &ObjectRef) -> AppResult<TableInfo> {
+            self.step("table_info").await;
             Ok(self.info.clone())
         }
         async fn table_ddl(&self, _: &ObjectRef) -> AppResult<String> {
+            self.step("table_ddl").await;
             Ok("CREATE TABLE items (id text, body text)".into())
         }
         async fn execute(&self, sql: &str) -> AppResult<StatementOutcome> {
             self.logged(sql.into());
+            self.step(sql).await;
             Ok(StatementOutcome {
                 rows_affected: Some(0),
                 ..Default::default()
@@ -1955,6 +2008,104 @@ mod tests {
         cancel.await.unwrap().unwrap();
         assert!(names_in(dir.path()).is_empty());
         assert_eq!(*log.lock().unwrap(), vec!["ROLLBACK", "close"]);
+    }
+
+    /// A cancel while the job waits on the server between the statements of its read, where
+    /// the driver cancel finds nothing to stop (the step it waits on is not one it can
+    /// interrupt, or it ends before the cancel lands): no statement starts after it, but
+    /// the `ROLLBACK`. A cancel that lands once every row is read (during the `ROLLBACK`)
+    /// abandons the file too. Each ends `cancelled` within the bound, the cancel answers
+    /// `Ok`, and neither the file nor its part file is left; the file already there stays.
+    /// Before #587, a cancel during the snapshot or the metadata reads let the job go on to
+    /// start its SELECT, which nobody stopped once the cancel's re-sends were over.
+    #[tokio::test]
+    async fn cancel_between_statements_starts_no_other() {
+        const MY_TIMEOUT: &str = "SET SESSION net_write_timeout = 600";
+        const MY_ISOLATION: &str = "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ";
+        const MY_SNAPSHOT: &str = "START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY";
+        const PG_SNAPSHOT: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY";
+        let cases: [(Dialect, &str, ExportFormat, Vec<&str>); 6] = [
+            // Before the snapshot, then while it opens.
+            (
+                Dialect::MySql,
+                MY_TIMEOUT,
+                csv(),
+                vec![MY_TIMEOUT, "ROLLBACK", "close"],
+            ),
+            (
+                Dialect::MySql,
+                MY_SNAPSHOT,
+                csv(),
+                vec![MY_TIMEOUT, MY_ISOLATION, MY_SNAPSHOT, "ROLLBACK", "close"],
+            ),
+            (
+                Dialect::Sqlite,
+                "BEGIN",
+                csv(),
+                vec!["PRAGMA query_only = ON", "BEGIN", "ROLLBACK", "close"],
+            ),
+            // Inside the snapshot, before the read: the table's metadata, its DDL.
+            (
+                Dialect::Postgres,
+                "table_info",
+                csv(),
+                vec![PG_SNAPSHOT, "ROLLBACK", "close"],
+            ),
+            (
+                Dialect::Postgres,
+                "table_ddl",
+                sql(None, 1, true),
+                vec![PG_SNAPSHOT, "ROLLBACK", "close"],
+            ),
+            // After the last row.
+            (
+                Dialect::Postgres,
+                "ROLLBACK",
+                csv(),
+                vec![PG_SNAPSHOT, "stream", "ROLLBACK", "close"],
+            ),
+        ];
+        for (d, at, format, want) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("items.out");
+            std::fs::write(&target, "kept").unwrap();
+            let t = Transfers::new();
+            let (fake, gate) = Fake::new(d, rows(3), Stream::Rows).gated(at);
+            let mut job = start_on(&t, fake, format, &target).await;
+            gate.reached.notified().await;
+            let id = job.start.job_id.clone();
+            let mut cancel = std::pin::pin!(t.cancel(&id));
+            // Its first poll raises the flag (and sends the driver cancel), then waits for
+            // the job to end.
+            tokio::select! {
+                biased;
+                _ = &mut cancel => panic!("{at}: the job ended while held"),
+                _ = std::future::ready(()) => {}
+            }
+            gate.release.notify_one();
+            let (answer, events) = tokio::join!(
+                tokio::time::timeout(Duration::from_secs(10), &mut cancel),
+                job.finish()
+            );
+            assert!(answer.expect("the cancel answered").is_ok(), "{at}");
+            let last = json(events.last().unwrap());
+            assert_eq!(last["event"], "cancelled", "{at}: {last}");
+            let log: Vec<String> = job
+                .log()
+                .iter()
+                .map(|l| {
+                    if l.starts_with("stream ") {
+                        "stream".into()
+                    } else {
+                        l.clone()
+                    }
+                })
+                .collect();
+            assert_eq!(log, want, "{at}");
+            assert_eq!(names_in(dir.path()), vec!["items.out"], "{at}");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept", "{at}");
+            assert_eq!(t.running("w"), 0, "{at}");
+        }
     }
 
     /// The issue's comment on #488: a job whose task panics still sends exactly one final

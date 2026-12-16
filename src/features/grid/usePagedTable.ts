@@ -24,9 +24,12 @@ export type CountState = "counting" | "slow" | "done" | "cancelled" | "failed";
 /** Count ids are unique in the app: the backend finds a count to stop by its id. */
 let countIds = 0;
 
-/** Stops a count nobody waits for any more (fire and forget: it may have ended meanwhile). */
-function stopCount(workspaceId: string, countId: string) {
-  Promise.resolve(ipc.tableCountCancel(workspaceId, countId)).catch(() => {});
+/**
+ * Stops a count. A count nobody waits for any more passes no `onError` (fire and forget:
+ * it may have ended meanwhile); the footer's Stop does, to say the count may still run.
+ */
+function stopCount(workspaceId: string, countId: string, onError?: (e: AppError) => void) {
+  Promise.resolve(ipc.tableCountCancel(workspaceId, countId)).catch((e) => onError?.(toAppError(e)));
 }
 
 const nf = new Intl.NumberFormat("en-US");
@@ -84,6 +87,8 @@ export function usePagedTable(
   const [resultKey, setResultKey] = useState<string | null>(null);
   const [counted, setCounted] = useState<RowCount | null>(null);
   const [countState, setCountState] = useState<CountState>("counting");
+  /** Why the last Stop of the running count failed (it may still run on the server). */
+  const [countStopError, setCountStopError] = useState<AppError | null>(null);
   /** The id of the count running now, if any. */
   const countId = useRef<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -197,6 +202,7 @@ export function usePagedTable(
       setCounted(null);
     }
     setCountState("counting");
+    setCountStopError(null);
     const slow =
       id === undefined
         ? undefined
@@ -210,6 +216,7 @@ export function usePagedTable(
       if (mine !== countSeq.current) return;
       setCounted(count);
       setCountState(state);
+      setCountStopError(null);
     };
     ipc
       .tableCount(workspaceId, object, filters, combine, id)
@@ -225,7 +232,15 @@ export function usePagedTable(
   }, [workspaceId, object.schema, object.name, filterKey, tick]);
   /** The Stop of a slow count: it ends as `cancelled`. */
   const cancelCount = useCallback(() => {
-    if (countId.current !== null) stopCount(workspaceId, countId.current);
+    const id = countId.current;
+    if (id === null) return;
+    const mine = countSeq.current;
+    setCountStopError(null);
+    // A failure counts only while this count is still the one shown (a late answer of a
+    // count the user moved on from, or that ended meanwhile, is dropped).
+    stopCount(workspaceId, id, (e) => {
+      if (mine === countSeq.current && countId.current === id) setCountStopError(e);
+    });
   }, [workspaceId]);
 
   const fullPage = (result?.rows.length ?? 0) === pageSize;
@@ -345,6 +360,7 @@ export function usePagedTable(
     resetLimit,
     rowCount,
     countState,
+    countStopError,
     cancelCount,
     sort,
     setSort,

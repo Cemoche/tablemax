@@ -9,6 +9,8 @@ mod fake_mysql;
 
 use std::sync::Arc;
 
+use ed25519_dalek::hazmat::ExpandedSecretKey;
+use ed25519_dalek::{Signature, VerifyingKey};
 use fake_mysql::{FakeServer, Received, Step, auth_switch, err, nonce};
 use tablemax_lib::driver::mysql::connect_mysql;
 use tablemax_lib::driver::tls::{SslConfig, SslMode, install_crypto_provider};
@@ -17,6 +19,8 @@ use tablemax_lib::error::{AppError, ErrorKind};
 use tablemax_lib::manager::SessionManager;
 use tablemax_lib::secrets::MemorySecretStore;
 use tablemax_lib::ssh::known_hosts::KnownHosts;
+use sha1::Sha1;
+use sha2::{Digest, Sha256, Sha512};
 use tablemax_lib::store::{ConnectionConfig, ConnectionStore, EnvTag, PasswordMode};
 
 const PASSWORD: &str = "fake-Secret-520";
@@ -86,6 +90,21 @@ fn parsec_salt() -> Vec<u8> {
     p
 }
 
+/// Whether `sig` is the signature of `message` by the account whose password is
+/// [`PASSWORD`], checked as MariaDB's `ed25519` plugin checks it: the key pair comes from
+/// SHA-512 of the password, the signature is plain Ed25519 (RFC 8032).
+fn signed_with_password(message: &[u8], sig: &[u8]) -> bool {
+    let mut digest = [0u8; 64];
+    digest.copy_from_slice(&Sha512::digest(PASSWORD.as_bytes()));
+    let public = VerifyingKey::from(&ExpandedSecretKey::from_bytes(&digest));
+    let Ok(sig) = <[u8; 64]>::try_from(sig) else {
+        return false;
+    };
+    public
+        .verify_strict(message, &Signature::from_bytes(&sig))
+        .is_ok()
+}
+
 #[tokio::test]
 async fn ed25519_switch_is_answered_with_a_signature() {
     let (e, got) = refused(vec![
@@ -98,6 +117,81 @@ async fn ed25519_switch_is_answered_with_a_signature() {
     assert!(e.message.contains("Access denied"), "{}", e.message);
     // An EdDSA signature of the nonce, not the password.
     assert_eq!(got.packets[1].len(), 64, "{got:?}");
+    assert!(signed_with_password(&nonce(32), &got.packets[1]), "{got:?}");
+}
+
+/// #794: MariaDB's ed25519 nonce is 32 random bytes sent as they are, with no terminator.
+/// About one login in 256 gets a nonce whose last byte is zero: the client must sign all 32
+/// bytes. mysql_common 0.37 dropped that byte as if it ended a C string, so the server
+/// refused the right password (an account `VIA ed25519 OR mysql_native_password` then
+/// switched to its next method, which ended the login with "unexpected reply").
+#[tokio::test]
+async fn ed25519_nonce_ending_in_zero_is_signed_whole() {
+    for zeros in [1, 2] {
+        let mut seed = nonce(32);
+        seed[32 - zeros..].fill(0);
+        let (e, got) = refused(vec![
+            Step::Send(auth_switch(b"client_ed25519", &seed)),
+            Step::Recv,
+            Step::Send(err(1045, "28000", "Access denied for user 'someone'")),
+        ])
+        .await;
+        assert_eq!(e.kind, ErrorKind::Auth, "{}", e.message);
+        assert!(
+            signed_with_password(&seed, &got.packets[1]),
+            "{zeros} trailing zero byte(s): the signature is not of the whole nonce"
+        );
+    }
+}
+
+/// The answer of `mysql_native_password` to `seed`: SHA1(password) XOR
+/// SHA1(seed, SHA1(SHA1(password))), as the server checks it.
+fn native_answer(seed: &[u8]) -> Vec<u8> {
+    let stage1 = Sha1::digest(PASSWORD.as_bytes());
+    let stage2 = Sha1::digest(stage1);
+    let mut h = Sha1::new();
+    h.update(seed);
+    h.update(stage2);
+    stage1.iter().zip(h.finalize()).map(|(a, b)| a ^ b).collect()
+}
+
+/// The fast-auth answer of `caching_sha2_password` to `seed`: SHA256(password) XOR
+/// SHA256(SHA256(SHA256(password)), seed).
+fn caching_sha2_answer(seed: &[u8]) -> Vec<u8> {
+    let stage1 = Sha256::digest(PASSWORD.as_bytes());
+    let stage2 = Sha256::digest(stage1);
+    let mut h = Sha256::new();
+    h.update(stage2);
+    h.update(seed);
+    stage1.iter().zip(h.finalize()).map(|(a, b)| a ^ b).collect()
+}
+
+/// #794: real servers send the 20-byte scramble of these two plugins followed by a NUL
+/// terminator. The client must answer over the 20 bytes: the backport in the vendored
+/// mysql_common keeps trimming that terminator for the plugins that have one.
+#[tokio::test]
+async fn nul_terminated_scramble_is_trimmed_for_native_and_caching_sha2() {
+    let seed = nonce(20);
+    let mut terminated = seed.clone();
+    terminated.push(0);
+    for (plugin, expected) in [
+        (&b"mysql_native_password"[..], native_answer(&seed)),
+        (&b"caching_sha2_password"[..], caching_sha2_answer(&seed)),
+    ] {
+        let (e, got) = refused(vec![
+            Step::Send(auth_switch(plugin, &terminated)),
+            Step::Recv,
+            Step::Send(err(1045, "28000", "Access denied for user 'someone'")),
+        ])
+        .await;
+        assert_eq!(e.kind, ErrorKind::Auth, "{}", e.message);
+        assert_eq!(
+            got.packets[1],
+            expected,
+            "{}: the answer is not computed over the 20 bytes",
+            String::from_utf8_lossy(plugin)
+        );
+    }
 }
 
 #[tokio::test]
@@ -300,4 +394,30 @@ async fn manager_answers_when_the_login_panics() {
     let opened = mgr.open_workspace(&saved.id, None, None, None).await;
     server.finish().await;
     assert_contained(&opened.expect_err("nothing to open"));
+}
+
+/// #714: what a server refuses while connecting is told by its number, in the server's own
+/// words (here in French: `lc_messages`), and none of them asks for a password. The global
+/// `max_connections` cannot be lowered safely on the shared test servers (every other test
+/// connects to them), so this fake server stands for 1040 and the others; the real
+/// servers refuse a user over `max_user_connections` in `mysql_driver.rs`.
+#[tokio::test]
+async fn a_server_refusal_while_connecting_is_a_connection_error() {
+    let refusals = [
+        (1040u16, "08004", "Trop de connexions"),
+        (1129, "HY000", "Hôte bloqué à cause d'erreurs de connexion"),
+        (1130, "HY000", "L'hôte n'est pas autorisé à se connecter"),
+        (1203, "42000", "Trop de connexions pour l'utilisateur"),
+        (1226, "42000", "Limite de ressource dépassée"),
+        (1053, "08S01", "Arrêt du serveur en cours"),
+    ];
+    for (code, state, text) in refusals {
+        let (e, _) = refused(vec![Step::Send(err(code, state, text))]).await;
+        assert_eq!(e.kind, ErrorKind::Connection, "{code}: {}", e.message);
+        assert_eq!(e.message, text, "{code}");
+        assert_eq!(e.code, Some(code));
+    }
+    // A wrong password stays an authentication error (the prompt of the password).
+    let (e, _) = refused(vec![Step::Send(err(1045, "28000", "Accès refusé"))]).await;
+    assert_eq!(e.kind, ErrorKind::Auth, "{}", e.message);
 }

@@ -368,6 +368,53 @@ async fn mysql_unknown_database_is_not_found() {
     }
 }
 
+/// #714: a server refusal met while connecting is a `Connection` error, not a `Query`: a
+/// user over its `MAX_USER_CONNECTIONS` (1203 on MySQL, 1226 on MariaDB), and an account
+/// with no right on the database it connects to (1044). Only the throwaway account is
+/// limited: the global `max_connections` is shared with every other test, so 1040 is
+/// covered by the unit tests and the fake server (`mysql_auth_plugins.rs`).
+#[tokio::test]
+async fn mysql_refusals_while_connecting_are_connection_errors() {
+    for (url, kind) in targets() {
+        let root = connect_mysql(&params_from_url(&url, kind)).await.unwrap();
+        let user = TestUser {
+            root: params_from_url(&url, kind),
+            name: format!("l_{}", &unique_schema()[2..14]),
+        };
+        root.execute(&format!(
+            "CREATE USER '{}'@'%' IDENTIFIED BY 'limit-pass-1' WITH MAX_USER_CONNECTIONS 1",
+            user.name
+        ))
+        .await
+        .unwrap();
+        let mut p = params_from_url(&url, kind);
+        let database = p.database.clone();
+        p.user = user.name.clone();
+        p.password = Some("limit-pass-1".into());
+        p.database = None;
+        let first = connect_mysql(&p).await.unwrap();
+        let second = connect_mysql(&p).await.err().expect("over the limit");
+        assert_eq!(second.kind, ErrorKind::Connection, "{}", second.message);
+        assert!(
+            matches!(second.code, Some(1203 | 1226)),
+            "{:?} {}",
+            second.code,
+            second.message
+        );
+        first.close().await.unwrap();
+        // The same account, no longer over its limit, has no right on the test database.
+        p.database = database;
+        let denied = connect_mysql(&p).await.err().expect("no grant");
+        assert_eq!(denied.kind, ErrorKind::Connection, "{}", denied.message);
+        assert_eq!(denied.code, Some(1044), "{}", denied.message);
+        // Its password is right: a wrong one is still an authentication error.
+        p.password = Some("definitely-wrong".into());
+        let wrong = connect_mysql(&p).await.err().expect("wrong password");
+        assert_eq!(wrong.kind, ErrorKind::Auth, "{}", wrong.message);
+        root.close().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn mysql_unreachable_host_is_connection_error() {
     let (url, kind) = targets().remove(0);
