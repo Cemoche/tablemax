@@ -238,6 +238,7 @@ async fn through_ssh_tunnel() {
         port,
         user: "tunnel".into(),
         auth: SshAuthMaterial::Password("tunnel-pass".into()),
+        host_keys: Default::default(),
     };
     let dir = tempfile::tempdir().unwrap();
     let policy = |accept| HostKeyPolicy {
