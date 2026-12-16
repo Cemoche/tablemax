@@ -366,6 +366,89 @@ fn sqlite_pragma_functions_with_an_argument_are_writes_or_reviewed() {
     assert!(is_write("select * from pragma_optimize"));
 }
 
+/// #356, ClickHouse through the public API (no server: `tests/clickhouse_safety_fuzz.rs`
+/// asks one). Reads of the plan's list; writes, outward table functions and settings
+/// that widen a query; where the output `FORMAT` clause is or goes.
+#[test]
+fn clickhouse_reads_writes_and_format_clause() {
+    use tablemax_lib::safety::{OutputClause, clickhouse_output};
+    let ch = |sql: &str| classify(Dialect::ClickHouse, sql);
+    for sql in [
+        "SELECT * FROM t WHERE x = 1 SETTINGS max_threads = 1",
+        "WITH a AS (SELECT 1 AS x) SELECT x FROM a",
+        "SHOW CREATE TABLE t",
+        "DESC t",
+        "EXISTS TABLE t",
+        "EXPLAIN PIPELINE SELECT * FROM t",
+        "EXPLAIN PLAN actions = 1 SELECT * FROM t",
+        "SELECT * FROM t FORMAT JSON",
+        "SELECT {p:UInt8}",
+        "SELECT * FROM numbers(10)",
+        "SELECT 'it\\'s; DROP TABLE t' /* /* ; */ */ -- ; DROP",
+    ] {
+        assert_eq!(ch(sql), StatementClass::Read, "{sql}");
+    }
+    for sql in [
+        "INSERT INTO t SELECT * FROM numbers(10)",
+        "SELECT * FROM t INTO OUTFILE 'f'",
+        "ALTER TABLE t UPDATE x = 1 WHERE 1",
+        "SYSTEM DROP DNS CACHE",
+        "KILL QUERY WHERE 1",
+        "OPTIMIZE TABLE t FINAL",
+        "SET max_threads = 1",
+        "USE db",
+        "RESTORE TABLE t FROM Disk('backups', 'x')",
+        "EXPLAIN INSERT INTO t SELECT 1",
+        "SELECT * FROM url('http://10.0.0.1/', CSV, 'a String')",
+        "SELECT id FROM t WHERE id IN (SELECT x FROM remote('10.0.0.1', db.t))",
+        "DESCRIBE TABLE s3('http://10.0.0.1/x')",
+        "SELECT file('/etc/passwd')",
+        "SELECT 1 SETTINGS stream_like_engine_allow_direct_select = 1",
+        "SELECT /* /* */ ; DROP TABLE t */ 1",
+        "SELECT $x$ ; DROP TABLE t $x$",
+    ] {
+        assert_eq!(ch(sql), StatementClass::Write, "{sql}");
+    }
+    assert_eq!(
+        clickhouse_output("SELECT 1"),
+        OutputClause::Append { at: 8 }
+    );
+    assert_eq!(
+        clickhouse_output("SELECT 1; "),
+        OutputClause::Append { at: 8 }
+    );
+    assert_eq!(
+        clickhouse_output("SELECT 1 -- note"),
+        OutputClause::Append { at: 8 }
+    );
+    assert_eq!(clickhouse_output("SELECT 1 FORMAT JSON"), OutputClause::Own);
+    assert_eq!(
+        clickhouse_output("SELECT 'FORMAT'"),
+        OutputClause::Append { at: 15 }
+    );
+    assert_eq!(
+        clickhouse_output("SELECT (SELECT 1 FORMAT JSON)"),
+        OutputClause::Append { at: 29 }
+    );
+}
+
+/// #356, second security pass: ClickHouse's lexer reads `//` as a line comment, like
+/// `--`. A quote inside one must not open a string that hides the code after it.
+#[test]
+fn clickhouse_double_slash_is_a_line_comment() {
+    let ch = |sql: &str| classify(Dialect::ClickHouse, sql);
+    // Without the comment this text is a write (`url()` makes the server connect out).
+    let outward = "SELECT 1\nFROM url('http://169.254.169.254/', 'CSV', 'a String')";
+    assert_eq!(ch(outward), StatementClass::Write);
+    assert_eq!(
+        ch("SELECT 1 // it's\nFROM url('http://169.254.169.254/', 'CSV', 'a String') -- '"),
+        StatementClass::Write
+    );
+    assert_eq!(ch("SELECT 1 // note"), StatementClass::Read);
+    assert_eq!(ch("SELECT 1 // ; DROP TABLE t"), StatementClass::Read);
+    assert_eq!(ch("SELECT 1 // x\n; DROP TABLE t"), StatementClass::Write);
+}
+
 #[tokio::test]
 async fn confirm_all_asks_for_every_statement() {
     let fx = fixture();
