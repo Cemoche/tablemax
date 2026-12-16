@@ -214,14 +214,25 @@ the version from the commits since the last tag, and asks before pushing the tag
    created as a draft and made public once every file is uploaded. It takes about
    35 minutes (the macOS build is the longest). A failed run publishes nothing (at most a
    draft: delete it): fix, delete the tag, tag again. Then check the published files:
-   `gh release download v<version>` and `sha256sum -c SHA256SUMS` (six `OK` lines), and for a
-   stable release `curl -sL https://github.com/Cemoche/tablemax/releases/latest/download/latest.json | jq -r .version`
-   (its version; a pre-release is never GitHub's "latest", so that address keeps giving the
-   last stable one).
+   `gh release download v<version>` and `sha256sum -c SHA256SUMS` (six `OK` lines), and
+   `curl -sL https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json | jq -r .version`
+   (its version, beta or stable, unless a higher version was already published: the feed never
+   goes backward).
 
 **The update feed.** `latest.json` is what installed apps will read (tauri-plugin-updater,
-endpoint `https://github.com/Cemoche/tablemax/releases/latest/download/latest.json` in
-`src-tauri/tauri.conf.json`; the app does not check for updates yet). For each platform it
+endpoint `https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json` in
+`src-tauri/tauri.conf.json`; the app does not check for updates yet). GitHub's
+`releases/latest/` never points at a pre-release, so the feed has a fixed home instead: the
+release `update-feed` (a pre-release itself, holding `latest.json` only), to which `publish`
+copies the new `latest.json` once the versioned release is public
+(`scripts/release-update-feed.sh`; the pull request dry run says what it would upload). Every
+release updates it, beta or stable, but never backward: a version lower than the feed's (a
+0.2.x patch after 0.3.0) leaves it alone. Its tag is outside the `v*` tag rules; the feed is
+trusted for nothing but the version it announces: the app downloads packages only from
+`releases/download/v<version>/` (`package_url_allowed`), installs them only with the owner's
+signature for that version (`requireSignedVersion`) and never offers a lower version, so a
+tampered feed can stop updates (deleting it, or announcing a version that does not exist) but
+cannot install anything. For each platform it
 gives the URL of the release's file and its signature, made with the updater key
 (`scripts/release-updater.sh`): the AppImage, the `.deb`, the Windows installer and, for both
 Mac architectures, the universal app archive. Its `notes` are

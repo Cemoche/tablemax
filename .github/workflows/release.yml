@@ -645,6 +645,13 @@ jobs:
             jq . feed/latest.json
             echo '```'
           } >>"$GITHUB_STEP_SUMMARY"
+      # What publish would do to the update feed (release update-feed), against the public feed
+      # read without a token. Nothing is uploaded.
+      - name: Update feed (what publish would upload)
+        run: |
+          bash scripts/release-update-feed.sh plan feed/latest.json \
+            "https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json" |
+            tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tablemax-update-feed-dry-run
@@ -794,10 +801,18 @@ jobs:
           # and match them. A failure stops here, before anything is public.
           list="$(bash scripts/release-files.sh --version "$version" packages)"
           mapfile -t files <<<"$list"
-          # A draft first: the release, and the latest.json the installed apps read through
-          # releases/latest/download/, become public only once every file is uploaded. A
+          # A draft first: the release and its latest.json become public only once every file
+          # is uploaded (the next step then copies latest.json to the update feed). A
           # failure leaves a draft only, which stops a re-run at its first step
           # (release-check-absent.sh says what to do with it).
           gh release create "$GITHUB_REF_NAME" "${files[@]}" --draft \
             --verify-tag --title "TableMax $version" --notes-file "$notes" "${prerelease[@]}"
           gh release edit "$GITHUB_REF_NAME" --draft=false "${latest[@]}"
+      # The address installed apps read (plugins.updater.endpoints): the release `update-feed`,
+      # updated by every release, beta or stable (releases/latest/ never serves a pre-release).
+      # Only once the versioned release is public, so the feed never names files that are not
+      # downloadable yet. Never backward: a version lower than the feed's leaves it alone.
+      - name: Update the feed (release update-feed)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release-update-feed.sh publish "$GITHUB_REPOSITORY" packages/latest.json

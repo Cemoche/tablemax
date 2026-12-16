@@ -281,11 +281,12 @@ bash scripts/release-updater.sh verify "$(jq -r .plugins.updater.pubkey src-taur
   "$d"/TableMax_<version>_{amd64.AppImage,amd64.deb,x64-setup.exe,universal.app.tar.gz}   # four ok lines
 ```
 
-For a **stable** release, the address every installed app reads now serves it (a pre-release
-is never GitHub's "latest": this still gives the last stable version):
+The address every installed app reads (the release `update-feed`, updated by every release,
+beta or stable) now serves it, unless a higher version was published before (the feed never
+goes backward: the publish log then says "the update feed was left alone"):
 
 ```bash
-curl -sL https://github.com/Cemoche/tablemax/releases/latest/download/latest.json | jq -r .version   # <version>
+curl -sL https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json | jq -r .version   # <version>
 ```
 
 Windows, without a Windows machine: the installer cannot be run here, and it is unsigned, so
