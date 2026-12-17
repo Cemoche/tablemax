@@ -529,7 +529,10 @@ test("hint_line_follows_the_keymap: built from the effective shortcuts, a rebind
   }
   // One element per hint, each shown whole or not at all (#636): the 16 px line hides those
   // that wrap. The whole list is the line's tooltip.
-  const items = Array.from(hints.children);
+  // An empty first item lets the first hint wrap away too (a flex line keeps its first item).
+  expect(hints.firstElementChild).toHaveAttribute("data-hint-spacer");
+  expect(hints.firstElementChild).toHaveClass("w-0", "-mr-3");
+  const items = Array.from(hints.children).slice(1);
   expect(items).toHaveLength(10);
   for (const item of items) expect(item).toHaveAttribute("data-whole", "or-none");
   expect(hints).toHaveClass("flex-wrap", "overflow-hidden", "h-4");

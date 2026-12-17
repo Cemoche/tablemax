@@ -328,6 +328,19 @@ const SCREENS: Screen[] = [
     },
   },
   {
+    // The filter bar in a pane half as wide (#636): its hint line and footer.
+    name: "workspace: split view, table with the filter bar open",
+    scenario: { connections: THREE },
+    open: async (page) => {
+      await tableTab(page);
+      await page.keyboard.press("ControlOrMeta+F");
+      await expect(page.getByRole("checkbox", { name: "Use condition 1" })).toBeVisible();
+      await page.getByRole("button", { name: "Split view" }).click();
+      await expect(page.locator("[data-pane]")).toHaveCount(2);
+      await expect(page.getByRole("checkbox", { name: "Use condition 1" })).toBeVisible();
+    },
+  },
+  {
     name: "workspace: split view, table and SQL editor",
     scenario: { connections: THREE },
     open: async (page) => {
@@ -356,7 +369,16 @@ const KNOWN: (Known & { counts: Record<string, number>; what: string })[] = [
     counts: {
       "workspace: SQL editor tab with a result": 2,
       "workspace: split view, table and SQL editor": 10,
+      "workspace: split view, table with the filter bar open": 10,
     },
+  },
+  {
+    // Under ~682 CSS px only (800×600 at 130 %): below the 960×600 window minimum today.
+    match:
+      /^\[800×600 @130%\] (pane: <input type=text> "Value 1"|covered: <button type=button> "(Clear|Apply All)")/,
+    issue: "#902",
+    what: "the filter bar in a 136 px split pane: value field out of the pane, footer under the bottom bar",
+    counts: { "workspace: split view, table with the filter bar open": 3 },
   },
 ];
 

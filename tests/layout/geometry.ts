@@ -19,7 +19,8 @@
  *   lives in a scrolling area of its own inside the pane (a list, the grid).
  * and, for text that must be read whole (#636):
  * - `cut`: an element marked `data-whole` (the PROD tag of the status pill) is not wholly
- *   shown: its text overflows its box, or the viewport or an ancestor cuts its box. With
+ *   shown: its text overflows its box, or the viewport, an ancestor or an ancestor's rounded
+ *   corner cuts its box (no tolerance), or it is hidden while its parent shows. With
  *   `data-whole="or-none"` (one shortcut hint of a line that drops what does not fit) it may
  *   also be wholly hidden, never shown in part.
  * and, once for the page, `page-scroll`: a horizontal scrollbar on the document.
@@ -264,30 +265,82 @@ export function checkLayout(): LayoutReport {
     }
   }
 
-  // Text that must be read whole.
+  // Text that must be read whole. A strict one (`data-whole=""`) has no tolerance (a 1 px cut
+  // is its border gone; 0.01 px absorbs float noise only) and must be seen at all: hidden
+  // through display, visibility, opacity or a visually hidden style while its parent shows
+  // is a finding. A clipping ancestor's rounded corners clip too (the pill is rounded-full).
+  const radiusOf = (v: string) => parseFloat(v) || 0;
+  /** Is the point inside the padding box of `a` with its inner rounded corners? */
+  const insideRounded = (a: Element, x: number, y: number, tol: number): boolean => {
+    const cs = getComputedStyle(a);
+    const ar = a.getBoundingClientRect();
+    const L = ar.left + a.clientLeft;
+    const T = ar.top + a.clientTop;
+    const W = a.clientWidth;
+    const H = a.clientHeight;
+    let tl = radiusOf(cs.borderTopLeftRadius);
+    let tr = radiusOf(cs.borderTopRightRadius);
+    let br = radiusOf(cs.borderBottomRightRadius);
+    let bl = radiusOf(cs.borderBottomLeftRadius);
+    // CSS scales all radii down together when they do not fit (rounded-full: 9999px).
+    const ow = ar.width;
+    const oh = ar.height;
+    const f = Math.min(1, ow / (tl + tr || 1), ow / (bl + br || 1), oh / (tl + bl || 1), oh / (tr + br || 1));
+    const bw = a.clientLeft;
+    const bt = a.clientTop;
+    [tl, tr, br, bl] = [tl, tr, br, bl].map((r) => Math.max(0, r * f - Math.max(bw, bt)));
+    const corner = (cx: number, cy: number, r: number, inX: boolean, inY: boolean) =>
+      !(inX && inY) || Math.hypot(x - cx, y - cy) <= r + tol;
+    return (
+      corner(L + tl, T + tl, tl, x < L + tl, y < T + tl) &&
+      corner(L + W - tr, T + tr, tr, x > L + W - tr, y < T + tr) &&
+      corner(L + W - br, T + H - br, br, x > L + W - br, y > T + H - br) &&
+      corner(L + bl, T + H - bl, bl, x < L + bl, y > T + H - bl)
+    );
+  };
   for (const el of Array.from(layer.querySelectorAll<HTMLElement>("[data-whole]"))) {
-    if (el.getClientRects().length === 0) continue;
     const orNone = el.getAttribute("data-whole") === "or-none";
+    const who = `<${el.tagName.toLowerCase()}> "${(el.textContent ?? "").replace(/\s+/g, " ").trim()}"`;
+    if (el.getClientRects().length === 0) {
+      // Not rendered: a finding for a strict one whose parent is on screen.
+      if (!orNone && el.parentElement && el.parentElement.getClientRects().length > 0)
+        findings.push({ rule: "cut", element: who, detail: "hidden (not rendered)" });
+      continue;
+    }
+    if (!shown(el)) {
+      if (!orNone) findings.push({ rule: "cut", element: who, detail: "hidden (invisible, transparent or visually hidden)" });
+      continue;
+    }
+    const tol = orNone ? TOL : 0.01;
     const r = el.getBoundingClientRect();
     let vis = { l: r.left, t: r.top, r: r.right, b: r.bottom };
     const keep = (l: number, tp: number, rt: number, bt: number) => {
       vis = { l: Math.max(vis.l, l), t: Math.max(vis.t, tp), r: Math.min(vis.r, rt), b: Math.min(vis.b, bt) };
     };
+    const clippers: Element[] = [];
     for (let a = el.parentElement; a && a !== document.documentElement; a = a.parentElement) {
       if (!clips(a)) continue;
+      clippers.push(a);
       const ar = a.getBoundingClientRect();
       const l = ar.left + a.clientLeft;
       const tp = ar.top + a.clientTop;
       keep(l, tp, l + a.clientWidth, tp + a.clientHeight);
     }
     keep(0, 0, vw, vh);
-    const none = vis.r - vis.l <= TOL || vis.b - vis.t <= TOL;
-    const whole = vis.l <= r.left + TOL && vis.r >= r.right - TOL && vis.t <= r.top + TOL && vis.b >= r.bottom - TOL;
-    const textFits = el.scrollWidth <= el.clientWidth + TOL;
-    const who = `<${el.tagName.toLowerCase()}> "${(el.textContent ?? "").replace(/\s+/g, " ").trim()}"`;
+    const none = vis.r - vis.l <= tol || vis.b - vis.t <= tol;
+    const whole = vis.l <= r.left + tol && vis.r >= r.right - tol && vis.t <= r.top + tol && vis.b >= r.bottom - tol;
+    const cornerCut = clippers.find(
+      (a) =>
+        !insideRounded(a, r.left, r.top, tol) ||
+        !insideRounded(a, r.right, r.top, tol) ||
+        !insideRounded(a, r.right, r.bottom, tol) ||
+        !insideRounded(a, r.left, r.bottom, tol),
+    );
+    const textFits = el.scrollWidth <= el.clientWidth + (orNone ? TOL : 0);
     if (none && orNone) continue;
     if (none) findings.push({ rule: "cut", element: who, detail: `${box(r)} hidden` });
-    else if (!whole) findings.push({ rule: "cut", element: who, detail: `${box(r)} shown only in part: x ${r1(vis.l)}–${r1(vis.r)}` });
+    else if (!whole) findings.push({ rule: "cut", element: who, detail: `${box(r)} shown only in part: x ${r1(vis.l)}–${r1(vis.r)}, y ${r1(vis.t)}–${r1(vis.b)}` });
+    else if (cornerCut) findings.push({ rule: "cut", element: who, detail: `${box(r)} cut by the rounded corner of ${describe(cornerCut).replace(/ ".*"$/, "")}` });
     else if (!textFits) findings.push({ rule: "cut", element: who, detail: `${box(r)}: its text needs ${el.scrollWidth} px` });
   }
 
