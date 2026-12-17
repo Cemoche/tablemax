@@ -19,7 +19,7 @@ notes of the version, `docs/release-notes/<version>.md`, written in the version 
 generated list of PR titles). The Windows installer is **not signed** (no code-signing
 certificate) and the macOS app is **experimental, signed ad hoc and not notarised** (no Apple
 Developer ID): the release notes and README "Download" say so. The update files are signed
-by the publish job only, with the updater key of the GitHub environment `release` (secrets
+by the sign job only, with the updater key of the GitHub environment `release` (secrets
 `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, set once by the owner:
 README "Cutting a release"); nothing here handles that key, and you never read, print or set it.
 
@@ -229,8 +229,9 @@ gh run list --workflow release.yml --branch "v<version>" --event push --limit 1 
 gh run watch <id> --exit-status --interval 60     # about 35 minutes; run it in the background
 ```
 
-Tell the user it is running and roughly how long it takes. **The publish job does not start
-by itself: it waits for the owner's approval in the `release` environment** (Actions → the run →
+Tell the user it is running and roughly how long it takes. **The sign job (and so the publish
+job after it) does not start by itself: it waits for the owner's approval in the `release`
+environment** (Actions → the run →
 **Review deployments** → tick `release` → **Approve and deploy**; the reviewer is the one
 step 1 showed). Say so as soon as the smoke tests are done: until the owner approves, the run
 stays "Waiting" and nothing is published. You never approve it, and you never ask for the
@@ -238,11 +239,12 @@ owner's approval to be bypassed. A tag whose version files or notes
 are wrong fails "Build on Ubuntu 22.04" in its first step, within a minute. Its jobs: "Build on Ubuntu 22.04",
 "Smoke test on Ubuntu 24.04", "Build on Windows", "Smoke test on windows-2022", "Smoke test
 on windows-2025", "Does the macOS app need a build?" (always yes on a tag), "Build on macOS
-(universal)", "Smoke test on macos-latest", "Smoke test on macos-15-intel", then "Publish the
-GitHub Release", which starts only when every smoke test passed and the owner approved it
-(Review deployments, above). It signs the
-update files, checks the signatures against the public key of `src-tauri/tauri.conf.json`,
-writes `latest.json` and creates the release as a draft, made public once every file is up.
+(universal)", "Smoke test on macos-latest", "Smoke test on macos-15-intel", then "Sign the
+update files", which starts only when every smoke test passed and the owner approved it
+(Review deployments, above): it signs the update files and checks the signatures against the
+public key of `src-tauri/tauri.conf.json`; then "Publish the GitHub Release" checks them
+again, writes `latest.json` and creates the release as a draft, made public once every file
+is up.
 A missing secret fails it at "The updater signing key is there", a key that does not match
 the committed public key at "The signatures match the public key the app checks": nothing is
 published in either case (tell the owner; the fix is the secret, never the committed key).
