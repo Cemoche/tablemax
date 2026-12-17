@@ -519,11 +519,11 @@ pub trait CloseTarget: Clone + Send + 'static {
     /// Says on stderr that this window's page did not answer within [`UNRESPONSIVE_BOUND`]
     /// ([`unresponsive_notice`], best effort).
     fn unresponsive(&self) {
-        notice(&unresponsive_notice(self.label()));
+        crate::stderr::notice(&unresponsive_notice(self.label()));
     }
     /// Says on stderr what the user answered ([`unresponsive_answer_notice`], best effort).
     fn user_answered(&self, choice: Choice, after: Duration) {
-        notice(&unresponsive_answer_notice(self.label(), choice, after));
+        crate::stderr::notice(&unresponsive_answer_notice(self.label(), choice, after));
     }
     /// Says on stderr that the fallback, not the page, closed this window, `after` its close
     /// request ([`fallback_notice`], best effort).
