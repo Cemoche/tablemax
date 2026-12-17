@@ -29,6 +29,22 @@ use std::path::Path;
 /// The process's exit code after a failed start.
 pub const EXIT_CODE: i32 = 1;
 
+/// Set once a failed start shows its dialog: from then on any exit request (⌘Q, the Dock's
+/// Quit on macOS) ends the process with [`EXIT_CODE`], not 0 (`lib.rs`, `on_run_event`).
+pub static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The exit code a quit must use while `failed` is set, `None` when the start did not fail.
+pub fn forced_exit_code(failed: &std::sync::atomic::AtomicBool) -> Option<i32> {
+    failed.load(std::sync::atomic::Ordering::SeqCst).then_some(EXIT_CODE)
+}
+
+/// Ends the process with [`EXIT_CODE`] when the start failed (`on_run_event`).
+pub fn exit_if_failed() {
+    if let Some(code) = forced_exit_code(&FAILED) {
+        std::process::exit(code);
+    }
+}
+
 /// The step of the start that failed (`lib.rs`, `start`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -158,6 +174,7 @@ pub fn handle(error: &SetupError, webview_folder: impl FnOnce() -> FolderCheck, 
         "tablemax: the app could not start ({:?}, webview folder {folder:?}): {}",
         error.step, error.detail
     ));
+    FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
     let texts = texts();
     dialog.show_then_exit(
         Message {
@@ -249,6 +266,35 @@ mod tests {
                 code,
             ));
         }
+    }
+
+    #[test]
+    fn a_quit_while_the_dialog_is_up_exits_non_zero() {
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(forced_exit_code(&flag), None);
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(forced_exit_code(&flag), Some(EXIT_CODE));
+        assert_ne!(EXIT_CODE, 0);
+        // `handle` raises the real flag, and `on_run_event` reads it.
+        handle(&SetupError::new(Step::State, "x"), || FolderCheck::NotChecked, &Recorder::default());
+        assert_eq!(forced_exit_code(&FAILED), Some(EXIT_CODE));
+        let lib = include_str!("lib.rs");
+        let body = &lib[lib.find("fn run_event<").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("setup_failure::exit_if_failed();"), "{body}");
+    }
+
+    #[test]
+    fn a_failed_start_counts_no_launch_and_checks_nothing() {
+        let lib = include_str!("lib.rs");
+        let start = &lib[lib.find("fn start(app: &mut tauri::App)").unwrap()..];
+        let start = &start[..start.find("\n}\n").unwrap()];
+        let built = start.find("commands::build_window(").unwrap();
+        assert!(start.find("updates::record_launch(").unwrap() > built);
+        assert!(start.find("start_auto_checks(").unwrap() > built);
+        let setup = &lib[lib.find("fn setup(app: &mut tauri::App)").unwrap()..];
+        let setup = &setup[..setup.find("\n}\n").unwrap()];
+        assert!(setup.find("app.webview_windows()").unwrap() < setup.find("setup_failure::report(").unwrap());
     }
 
     #[test]

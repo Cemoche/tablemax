@@ -189,6 +189,17 @@ pub fn run() {
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let started = panics::contain("app setup", || Err(SetupError::panicked()), || start(app));
     if let Err(error) = started {
+        // A panic after the window was built leaves it (and its show fallback) behind the
+        // dialog: no window outlives a failed start.
+        panics::contain(
+            "app setup failure windows",
+            || (),
+            || {
+                for window in app.webview_windows().into_values() {
+                    let _ = window.destroy();
+                }
+            },
+        );
         setup_failure::report(&error, || webview_folder_check(app), &setup_failure::NativeDialog);
     }
     Ok(())
@@ -278,18 +289,16 @@ fn start(app: &mut tauri::App) -> Result<(), SetupError> {
     app.manage(windows::WindowRegistry::default());
     // Windows are built hidden and shown when their page reports in (#804).
     app.manage(window_show::ShowGate::default());
-    // Updates: one more launch counted (the question comes from the second one), and
-    // the automatic checks, which make no request unless the user chose "auto".
+    // Updates: the manager (its state is read on demand). The launch count and the automatic
+    // checks wait for the window (below): a failed start counts no launch and makes no request.
     let updates_path = dir.join(updates::STATE_FILE);
-    updates::record_launch(&updates_path);
     let updates = Arc::new(updates::UpdateManager::new(
         Arc::new(updates::PluginSource::new(app.handle().clone())),
-        updates_path,
+        updates_path.clone(),
         app.package_info().version.to_string(),
         updates::current_install_mode(app.handle()),
     ));
     app.manage(updates.clone());
-    start_auto_checks(app.handle().clone(), updates, dir.join("settings.json"));
     // Debug builds only: the end-to-end update test (`updates::e2e`, `TABLEMAX_UPDATE_E2E=1`).
     #[cfg(debug_assertions)]
     updates::e2e::start_if_asked(app.handle(), &dir);
@@ -304,6 +313,10 @@ fn start(app: &mut tauri::App) -> Result<(), SetupError> {
     let main = commands::build_window(app.handle(), &config).map_err(SetupError::at(Step::Window))?;
     app.state::<windows::WindowRegistry>().opened(main.label());
     commands::apply_window_zoom(&main, &saved);
+    // The start succeeded: one more launch counted (the question comes from the second one),
+    // and the automatic checks, which make no request unless the user chose "auto".
+    updates::record_launch(&updates_path);
+    start_auto_checks(app.handle().clone(), updates, dir.join("settings.json"));
     // On macOS the Dock's Quit, Apple events, log out, restart and shut down ask the
     // pages first, as ⌘Q does (`terminate.rs`); elsewhere this does nothing.
     terminate::install(app.handle());
@@ -471,6 +484,10 @@ fn exit_held_on_panic(code: Option<i32>) -> bool {
 
 /// [`on_run_event`]'s body: whether to hold the event (an exit request), and what it does.
 fn run_event<R: tauri::Runtime>(app: &tauri::AppHandle<R>, event: &tauri::RunEvent) -> bool {
+    // The failure dialog is up (#736): ⌘Q or the Dock's Quit must not end the process with 0.
+    if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
+        setup_failure::exit_if_failed();
+    }
     let mut held = false;
     if let tauri::RunEvent::ExitRequested { code, .. } = event {
         let open = windows::open_windows(app);
