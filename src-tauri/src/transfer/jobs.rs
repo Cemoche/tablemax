@@ -201,9 +201,11 @@ async fn cancel_job(job: &Job) -> AppResult<()> {
     Ok(())
 }
 
-/// A file picked for an import, usable by its id for [`PICK_TTL`].
+/// A file picked for an import, usable by its id for [`PICK_TTL`], from the workspace it
+/// was picked for only.
 struct Pick {
     path: PathBuf,
+    workspace_id: String,
     at: Instant,
 }
 
@@ -308,30 +310,39 @@ impl Transfers {
         }
     }
 
-    /// Keeps a file picked in the open dialog and returns its opaque id.
-    pub fn remember_pick(&self, path: PathBuf) -> String {
+    /// Keeps a file picked in the open dialog for `workspace_id` and returns its opaque id.
+    /// The id is bound to that workspace: the window guard lets only the window that owns
+    /// the workspace name it, so no other window can use the file even with the id.
+    pub fn remember_pick(&self, workspace_id: &str, path: PathBuf) -> String {
         let id = uuid::Uuid::new_v4().to_string();
         self.live_picks().insert(
             id.clone(),
             Pick {
                 path,
+                workspace_id: workspace_id.to_string(),
                 at: Instant::now(),
             },
         );
         id
     }
 
-    /// The file picked under `id`; `NotFound` ([`PICK_EXPIRED`]) when unknown, forgotten
-    /// or older than [`PICK_TTL`].
-    pub fn pick(&self, id: &str) -> AppResult<PathBuf> {
+    /// The file picked under `id` for `workspace_id`; `NotFound` ([`PICK_EXPIRED`]) when
+    /// unknown, forgotten, older than [`PICK_TTL`] or picked for another workspace.
+    pub fn pick(&self, workspace_id: &str, id: &str) -> AppResult<PathBuf> {
         self.live_picks()
             .get(id)
+            .filter(|p| p.workspace_id == workspace_id)
             .map(|p| p.path.clone())
             .ok_or_else(|| AppError::new(ErrorKind::NotFound, PICK_EXPIRED))
     }
 
-    pub fn forget_pick(&self, id: &str) {
-        self.live_picks().remove(id);
+    /// Forgets the file picked under `id` for `workspace_id` (another workspace's pick is
+    /// left alone).
+    pub fn forget_pick(&self, workspace_id: &str, id: &str) {
+        let mut picks = self.live_picks();
+        if picks.get(id).is_some_and(|p| p.workspace_id == workspace_id) {
+            picks.remove(id);
+        }
     }
 
     /// The picks still usable (expired ones are dropped first).
@@ -613,22 +624,41 @@ mod tests {
     async fn pick_ids_expire() {
         let t = Transfers::new();
         let path = PathBuf::from("/data/in.csv");
-        let id = t.remember_pick(path.clone());
-        assert_eq!(t.pick(&id).unwrap(), path);
+        let id = t.remember_pick("w", path.clone());
+        assert_eq!(t.pick("w", &id).unwrap(), path);
         tokio::time::advance(PICK_TTL - Duration::from_secs(1)).await;
-        assert_eq!(t.pick(&id).unwrap(), path);
+        assert_eq!(t.pick("w", &id).unwrap(), path);
         tokio::time::advance(Duration::from_secs(1)).await;
-        let err = t.pick(&id).unwrap_err();
+        let err = t.pick("w", &id).unwrap_err();
         assert_eq!(
             (err.kind, err.message.as_str()),
             (ErrorKind::NotFound, PICK_EXPIRED)
         );
-        let other = t.remember_pick(PathBuf::from("/data/other.csv"));
+        let other = t.remember_pick("w", PathBuf::from("/data/other.csv"));
         assert_ne!(other, id);
-        t.forget_pick(&other);
-        t.forget_pick("unknown");
-        assert_eq!(t.pick(&other).unwrap_err().kind, ErrorKind::NotFound);
-        assert_eq!(t.pick("unknown").unwrap_err().kind, ErrorKind::NotFound);
+        t.forget_pick("w", &other);
+        t.forget_pick("w", "unknown");
+        assert_eq!(t.pick("w", &other).unwrap_err().kind, ErrorKind::NotFound);
+        assert_eq!(t.pick("w", "unknown").unwrap_err().kind, ErrorKind::NotFound);
+    }
+
+    /// A pick belongs to the workspace it was made for: another workspace (so another
+    /// window's) neither reads nor forgets it, and gets the same answer as for an unknown
+    /// id.
+    #[tokio::test(start_paused = true)]
+    async fn picks_belong_to_their_workspace() {
+        let t = Transfers::new();
+        let path = PathBuf::from("/data/in.csv");
+        let id = t.remember_pick("w1", path.clone());
+        let err = t.pick("w2", &id).unwrap_err();
+        assert_eq!(
+            (err.kind, err.message.as_str()),
+            (ErrorKind::NotFound, PICK_EXPIRED)
+        );
+        t.forget_pick("w2", &id);
+        assert_eq!(t.pick("w1", &id).unwrap(), path);
+        t.forget_pick("w1", &id);
+        assert_eq!(t.pick("w1", &id).unwrap_err().kind, ErrorKind::NotFound);
     }
 
     #[tokio::test(start_paused = true)]
