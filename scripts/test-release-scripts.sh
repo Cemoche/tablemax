@@ -2,7 +2,7 @@
 # Tests for scripts/release-check-version.sh, the glibc check of scripts/release-smoke.sh,
 # scripts/release-files.sh, scripts/release-bump.sh, scripts/release-check-order.sh,
 # scripts/release-notes.sh, scripts/release-tools.sh, scripts/release-updater.sh (keys made
-# at run time), scripts/release-check-absent.sh (fake gh) and the logic of scripts/release-smoke-macos.sh (against stubs of the macOS
+# at run time), scripts/release-update-feed.sh (fixture manifests, fake gh), scripts/release-check-absent.sh (fake gh) and the logic of scripts/release-smoke-macos.sh (against stubs of the macOS
 # tools).
 # Usage: bash scripts/test-release-scripts.sh
 #   (needs jq, dpkg-deb, objdump, objcopy, readelf, curl, minisign; no network: file:// URLs
@@ -1483,13 +1483,13 @@ if [[ "$pub_text" == "untrusted comment: minisign public key: F6376630A4DEF643"$
 else
   fail "plugins.updater.pubkey is the owner's minisign public key (F6376630A4DEF643)"
 fi
-if jq -e '.plugins.updater.endpoints == ["https://github.com/Cemoche/tablemax/releases/latest/download/latest.json"]
+if jq -e '.plugins.updater.endpoints == ["https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json"]
           and .plugins.updater.windows == {installMode: "passive"}
           and .plugins.updater.requireSignedVersion == true
           and ((.plugins.updater | keys) == ["endpoints", "pubkey", "requireSignedVersion", "windows"])' "$conf" >/dev/null; then
-  ok "plugins.updater: one HTTPS endpoint (latest.json of the latest release), signed version required (sign --app-version), no other option"
+  ok "plugins.updater: one HTTPS endpoint (latest.json of the release update-feed), signed version required (sign --app-version), no other option"
 else
-  fail "plugins.updater: one HTTPS endpoint (latest.json of the latest release), signed version required (sign --app-version), no other option"
+  fail "plugins.updater: one HTTPS endpoint (latest.json of the release update-feed), signed version required (sign --app-version), no other option"
 fi
 if ! grep -l 'createUpdaterArtifacts\|dangerous' "$ROOT"/src-tauri/tauri*.conf.json >/dev/null 2>&1; then
   ok "no committed Tauri configuration sets createUpdaterArtifacts or a dangerous* option"
@@ -1574,6 +1574,136 @@ if [[ "$(job_text publish)" == *"persist-credentials: false"* && "$(job_text pub
 else
   fail "release.yml: publish pins pnpm and Node, restores no cache, keeps no token in .git/config"
 fi
+
+# release-update-feed.sh: the fixed feed (release update-feed) every release updates, which
+# never goes backward. Fixture manifests; a fake gh records what publish would change.
+FEED="$ROOT/scripts/release-update-feed.sh"
+for pair in "0.2.0-beta.2 0.2.0-beta.3 -1" "0.2.0-beta.10 0.2.0-beta.9 1" "0.2.0-beta.3 0.2.0 -1" \
+  "0.3.0 0.2.9 1" "0.2.10 0.2.9 1" "0.2.0 0.2.0 0" "1.0.0-alpha 1.0.0-alpha.1 -1" \
+  "1.0.0-alpha.beta 1.0.0-beta -1" "1.0.0-1 1.0.0-alpha -1" "1.0.0-rc.1 1.0.0-beta.11 1"; do
+  read -r a b want <<<"$pair"
+  expect "update feed: compare $a $b is $want (SemVer precedence)" 0 "$want" bash "$FEED" compare "$a" "$b"
+done
+mkdir -p "$F/feed"
+for v in 0.2.0-beta.2 0.2.0-beta.3 0.2.1 0.3.0; do
+  printf '{"version":"%s","platforms":{}}\n' "$v" >"$F/feed/$v.json"
+done
+printf 'not json\n' >"$F/feed/garbage.json"
+expect "update feed: no feed yet is an upload" 0 "upload 0.2.0-beta.2: no feed yet" \
+  bash "$FEED" decide "$F/feed/0.2.0-beta.2.json" -
+expect "update feed: the next beta replaces the beta (a beta install is offered the next beta)" 0 \
+  "upload 0.2.0-beta.3: newer than the feed's 0.2.0-beta.2" \
+  bash "$FEED" decide "$F/feed/0.2.0-beta.3.json" "$F/feed/0.2.0-beta.2.json"
+expect "update feed: a stable after the betas replaces them" 0 "upload 0.3.0: newer than the feed's 0.2.0-beta.3" \
+  bash "$FEED" decide "$F/feed/0.3.0.json" "$F/feed/0.2.0-beta.3.json"
+expect "update feed: a 0.2.x patch after 0.3.0 leaves the feed at 0.3.0 (never backward)" 0 \
+  "keep 0.3.0: 0.2.1 is lower than the feed's 0.3.0, the feed never goes backward" \
+  bash "$FEED" decide "$F/feed/0.2.1.json" "$F/feed/0.3.0.json"
+expect "update feed: a beta of a lower version after a stable leaves the feed alone" 0 "keep 0.3.0" \
+  bash "$FEED" decide "$F/feed/0.2.0-beta.3.json" "$F/feed/0.3.0.json"
+expect "update feed: the same version again (a re-run) is uploaded" 0 "upload 0.3.0: the feed's version already" \
+  bash "$FEED" decide "$F/feed/0.3.0.json" "$F/feed/0.3.0.json"
+expect "update feed: an unreadable current feed is replaced" 0 "upload 0.3.0: the current feed has no readable version" \
+  bash "$FEED" decide "$F/feed/0.3.0.json" "$F/feed/garbage.json"
+expect "update feed: a new manifest without a version is refused" 1 "has no valid version" \
+  bash "$FEED" decide "$F/feed/garbage.json" -
+expect "update feed: the dry run says what publish would upload" 0 \
+  "dry run: would upload latest.json to the release update-feed with --clobber (upload 0.3.0: newer than the feed's 0.2.1)" \
+  bash "$FEED" plan "$F/feed/0.3.0.json" "file://$F/feed/0.2.1.json"
+expect "update feed: the dry run says when the feed would be left alone" 0 "dry run: would leave the feed alone (keep 0.3.0" \
+  bash "$FEED" plan "$F/feed/0.2.1.json" "file://$F/feed/0.3.0.json"
+# publish against a fake gh: FAKE_FEED_CURRENT = the feed's latest.json ("none": the release
+# does not exist; "empty": it exists without latest.json); FAKE_FEED_NEXT=1: a latest.json.next
+# left by an earlier run; FAKE_FEED_FAIL = a call that fails. Every call is logged.
+mkdir -p "$F/feedgh"
+cat >"$F/feedgh/gh" <<'EOF2'
+#!/usr/bin/env bash
+echo "$*" >>"$FAKE_GH_LOG"
+[[ -n "${FAKE_FEED_FAIL:-}" && "$*" == *"$FAKE_FEED_FAIL"* ]] && { echo "HTTP 502" >&2; exit 1; }
+case "$*" in
+  "api repos/o/r/releases/tags/update-feed")
+    [[ "$FAKE_FEED_CURRENT" == none ]] && ! grep -q '^release create' "$FAKE_GH_LOG" &&
+      { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+    assets='[]'
+    [[ "$FAKE_FEED_CURRENT" != empty && "$FAKE_FEED_CURRENT" != none ]] && assets='[{"name":"latest.json","id":11}]'
+    if [[ "${FAKE_FEED_NEXT:-}" == 1 ]] || grep -q '^release upload' "$FAKE_GH_LOG"; then
+      assets="$(jq -c '. + [{"name":"latest.json.next","id":22}]' <<<"$assets")"
+    fi
+    echo "{\"assets\":$assets}" ;;
+  "release create update-feed "*) ;;
+  "release download update-feed "*)
+    while [[ $# -gt 0 && "$1" != --dir ]]; do shift; done
+    cp "$FAKE_FEED_CURRENT" "$2/latest.json" ;;
+  "release upload update-feed "*/latest.json.next" --repo o/r") ;;
+  "api -X DELETE repos/o/r/releases/assets/11" | "api -X DELETE repos/o/r/releases/assets/22") ;;
+  "api -X PATCH repos/o/r/releases/assets/22 -f name=latest.json") ;;
+  *) echo "unexpected gh call: $*" >&2; exit 3 ;;
+esac
+EOF2
+chmod +x "$F/feedgh/gh"
+mkdir -p "$F/feed/new"
+cp "$F/feed/0.2.1.json" "$F/feed/new/latest.json"
+feed_publish() { # $1 = FAKE_FEED_CURRENT, then extra arguments of publish
+  local cur="$1"; shift
+  : >"$F/feed/gh.log"
+  env PATH="$F/feedgh:$PATH" FAKE_GH_LOG="$F/feed/gh.log" FAKE_FEED_CURRENT="$cur" \
+    bash "$FEED" publish o/r "$F/feed/new/latest.json" "$@"
+}
+feed_calls() { grep -v '^api repos/o/r/releases/tags/update-feed$\|^release download' "$F/feed/gh.log" | sed 's#update-feed .*/latest.json.next#update-feed <tmp>/latest.json.next#' | paste -sd ';'; }
+expect "update feed publish: keeps a higher feed" 0 "keep 0.3.0" feed_publish "$F/feed/0.3.0.json"
+if [[ -z "$(feed_calls)" ]]; then ok "update feed publish: nothing changed when the feed is higher"; else
+  fail "update feed publish: nothing changed when the feed is higher ($(feed_calls))"; fi
+expect "update feed publish: replaces a lower feed" 0 "ok   the release update-feed serves latest.json 0.2.1" \
+  feed_publish "$F/feed/0.2.0-beta.3.json" 0.2.1
+want_calls="release upload update-feed <tmp>/latest.json.next --repo o/r;api -X DELETE repos/o/r/releases/assets/11;api -X PATCH repos/o/r/releases/assets/22 -f name=latest.json"
+if [[ "$(feed_calls)" == "$want_calls" ]]; then
+  ok "update feed publish: uploads latest.json.next, then deletes the old feed, then renames (no --clobber)"
+else fail "update feed publish: uploads latest.json.next, then deletes the old feed, then renames ($(feed_calls))"; fi
+expect "update feed publish: a file that does not announce the tag's version is refused" 1 "announces 0.2.1, not 0.2.2" \
+  feed_publish "$F/feed/0.2.0-beta.3.json" 0.2.2
+export FAKE_FEED_FAIL="release upload"
+expect "update feed publish: a failed upload leaves the old feed in place" 1 "the feed is unchanged" \
+  feed_publish "$F/feed/0.2.0-beta.3.json"
+unset FAKE_FEED_FAIL
+if ! grep -q 'DELETE' "$F/feed/gh.log"; then ok "update feed publish: nothing deleted when the upload failed"; else
+  fail "update feed publish: nothing deleted when the upload failed ($(feed_calls))"; fi
+export FAKE_FEED_NEXT=1
+expect "update feed publish: a re-run removes a left-over latest.json.next first" 0 "removing latest.json.next left by an earlier run" \
+  feed_publish "$F/feed/0.2.0-beta.3.json"
+unset FAKE_FEED_NEXT
+if [[ "$(feed_calls)" == "api -X DELETE repos/o/r/releases/assets/22;$want_calls" ]]; then
+  ok "update feed publish: the re-run then replaces the feed as usual"
+else fail "update feed publish: the re-run then replaces the feed as usual ($(feed_calls))"; fi
+export FAKE_FEED_NEXT=1
+expect "update feed publish: a re-run after a lost feed (rename not done) uploads again" 0 "upload 0.2.1: no feed yet" \
+  feed_publish empty
+unset FAKE_FEED_NEXT
+expect "update feed publish: creates the release once when it is missing" 0 "serves latest.json 0.2.1" feed_publish none
+if grep -q '^release create update-feed --repo o/r --title Update feed --prerelease' "$F/feed/gh.log"; then
+  ok "update feed publish: the feed's release is created as a pre-release (never GitHub's latest)"
+else fail "update feed publish: the feed's release is created as a pre-release ($(cat "$F/feed/gh.log"))"; fi
+expect "update feed: pre-release identifiers compare in ASCII whatever the locale" 0 "1" \
+  env LC_ALL=en_US.UTF-8 bash "$FEED" compare 1.0.0-alpha 1.0.0-Beta
+update_feed_job="$(job_text update-feed)"
+if [[ "$update_feed_job" == *"needs: [publish]"* && "$update_feed_job" == *"contents: write"* \
+   && "$update_feed_job" == *"group: update-feed"* && "$update_feed_job" == *"cancel-in-progress: false"* \
+   && "$update_feed_job" != *"environment:"* && "$update_feed_job" != *"secrets."* \
+   && "$update_feed_job" == *"if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"* \
+   && "$update_feed_job" == *'gh release download "$GITHUB_REF_NAME"'* && "$update_feed_job" == *'sha256sum -c -'* \
+   && "$update_feed_job" == *'release-update-feed.sh publish "$GITHUB_REPOSITORY" "$RUNNER_TEMP/new/latest.json" "$version"'* \
+   && "$publish_only" != *'release-update-feed.sh publish'* ]]; then
+  ok "release.yml: the job update-feed (after publish, tag push only, job token, one at a time) copies the public latest.json to the feed"
+else
+  fail "release.yml: the job update-feed (after publish, tag push only, job token, one at a time) copies the public latest.json to the feed"
+fi
+if [[ "$dry_run" == *'release-update-feed.sh plan feed/latest.json'* && "$dry_run" != *'release-update-feed.sh publish'* ]]; then
+  ok "release.yml: the dry run only plans the feed update"
+else
+  fail "release.yml: the dry run only plans the feed update"
+fi
+if [[ "$(grep -c 'release-update-feed.sh publish' "$ROOT/.github/workflows/release.yml")" == 1 ]]; then
+  ok "release.yml: only one step (job update-feed) writes the update feed"
+else fail "release.yml: only one step (job update-feed) writes the update feed"; fi
 
 build_macos_only="$(job_text build-macos)"
 if [[ "$build_macos_only" == *'release-updater.sh app-tarball'* ]]; then

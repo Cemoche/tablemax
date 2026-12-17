@@ -42,8 +42,12 @@ use crate::settings::{self, UpdateCheck};
 #[cfg(debug_assertions)]
 pub mod e2e;
 
-/// The one manifest the app reads (`plugins.updater.endpoints` in `tauri.conf.json`).
-pub const ENDPOINT: &str = "https://github.com/Cemoche/tablemax/releases/latest/download/latest.json";
+/// The one manifest the app reads (`plugins.updater.endpoints` in `tauri.conf.json`): the
+/// release `update-feed`, which every release updates, beta or stable (GitHub's
+/// `releases/latest/` never serves a pre-release). Its tag is not a `v*` tag: the manifest is
+/// trusted for nothing but the version it announces; the packages are pinned by
+/// `package_url_allowed` and signed (`requireSignedVersion`).
+pub const ENDPOINT: &str = "https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json";
 /// Every package the app downloads sits under this, plus `<announced version>/<file name>`
 /// (`package_url_allowed`).
 pub const PACKAGE_URL_PREFIX: &str = "https://github.com/Cemoche/tablemax/releases/download/v";
@@ -1017,6 +1021,8 @@ mod tests {
             "https://github.com/Cemoche/tablemax/releases/download/v0.3.0/TableMax.AppImage?x=1",
             "https://github.com/Cemoche/tablemax/releases/download/v0.3.0/TableMax.AppImage#x",
             "https://github.com/Cemoche/tablemax/releases/latest/download/TableMax.AppImage",
+            // The feed's own release holds the manifest only, never a package.
+            "https://github.com/Cemoche/tablemax/releases/download/update-feed/TableMax.AppImage",
         ] {
             assert!(!ok(url, v), "{url}");
         }
@@ -1255,6 +1261,9 @@ mod tests {
         // signs with `--app-version`): a replayed older signed package is refused.
         assert_eq!(updater["requireSignedVersion"], serde_json::json!(true));
         assert!(ENDPOINT.starts_with("https://"));
+        // Not releases/latest/: GitHub's latest release is never a pre-release, so a beta
+        // install would never be offered the next beta.
+        assert_eq!(ENDPOINT, "https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json");
         let pubkey = updater["pubkey"].as_str().unwrap();
         let decoded = data_encoding::BASE64.decode(pubkey.as_bytes()).unwrap();
         assert!(
