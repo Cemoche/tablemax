@@ -139,7 +139,29 @@ jobs:
         run: |
           pwsh -NoProfile -File scripts/update-e2e.ps1 `
             -Installer "$env:RUNNER_TEMP\old\TableMax_0.0.1_x64-setup.exe" -Feed "$env:RUNNER_TEMP\feed" `
-            -Expected 0.0.2 -TimeoutSeconds 240
+            -Expected 0.0.2 -TimeoutSeconds 240 -TranscriptPath "$env:RUNNER_TEMP\update-e2e-transcript.txt"
+      # The step's shell is killed at its timeout but a detached TableMax or installer is not,
+      # and the job would wait for it (#876): kill what is left so the job ends and the log is kept.
+      - name: Kill leftover TableMax and installer processes
+        if: always()
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          Get-Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.Id -ne $PID -and $_.ProcessName -match 'TableMax|tablemax|setup|uninstall' } |
+            ForEach-Object {
+              Write-Output "killing pid $($_.Id) $($_.ProcessName)"
+              try { $_.Kill($true) } catch { Write-Output "could not stop: $($_.Exception.Message)" }
+            }
+      - name: Upload the update e2e transcript
+        if: failure() || cancelled()
+        timeout-minutes: 2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: update-e2e-windows-transcript
+          path: ${{ runner.temp }}\update-e2e-transcript.txt
+          if-no-files-found: ignore
+          retention-days: 7
 
   macos:
     name: macos
