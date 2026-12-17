@@ -275,7 +275,13 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `error::tests::no_join_error_is_formatted_into_an_error` scans the sources), except a grid
   commit's, which is `COMMIT_INTERRUPTED` (outcome unknown). Work a command spawns and does
   not wait for must report its own failure (transfers: `FinalEvent`); `plugin:*` commands do
-  not go through it (#723). It relies on `ipc::Invoke` / `webview::InvokeRequest`, which
+  not go through it (#723).
+  `panics.rs` — panics outside that boundary (#723): `install_hook` (first thing in `run()`)
+  writes one fixed line per panic, thread and location, never the payload (debug builds also
+  keep the previous hook); `contain` runs each main-thread hook (`setup`, `on_window_event`,
+  `on_page_load`, `on_run_event`, `on_menu_event`) under `catch_unwind` with a fixed
+  fallback, so a panic there no longer ends the process. A new hook goes through it
+  (`panics::tests::every_main_thread_hook_is_contained` scans the sources). It relies on `ipc::Invoke` / `webview::InvokeRequest`, which
   Tauri does not promise to keep: re-check it with any tauri upgrade.
   `navigation.rs` — where a window's page may navigate (#748): only within the app's own
   origin (`tauri://localhost`, or `http(s)://tauri.localhost` on Windows) and the `devUrl` in
