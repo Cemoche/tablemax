@@ -39,6 +39,9 @@ pub enum StoreProblem {
     /// `app.db` exists but cannot be read (not a database, damaged, no read permission):
     /// nothing of it is shown and nothing is written over it.
     Unreadable,
+    /// `app.db` has a valid header but damaged pages (`PRAGMA quick_check`, #752): nothing
+    /// of it is read or shown, nothing is written over it, and TableMax keeps no backup.
+    Damaged,
 }
 
 /// The one-time notice of a store that could not be written at start: the problem and the
@@ -89,6 +92,9 @@ pub const READ_WAIT: Duration = Duration::from_secs(5);
 /// The same after the write already waited a full busy timeout on that lock: a short last try.
 pub const LOCKED_READ_WAIT: Duration = Duration::from_millis(250);
 
+/// How long the start spends at most on `PRAGMA quick_check` (#752).
+pub const CHECK_BUDGET: Duration = Duration::from_secs(3);
+
 /// The lock waits of the start, injectable so a test can use short ones. Each is wall-clock
 /// time ([`wait_for_locks`]), not SQLite's `busy_timeout`.
 #[derive(Clone, Copy)]
@@ -99,10 +105,12 @@ pub struct Waits {
     pub read: Duration,
     /// The read after the write already waited a full `write` on that lock.
     pub locked_read: Duration,
+    /// The integrity check of the file ([`find_damage`]): past it, the check proves nothing.
+    pub check: Duration,
 }
 
 impl Waits {
-    pub const DEFAULT: Self = Self { write: READ_WAIT, read: READ_WAIT, locked_read: LOCKED_READ_WAIT };
+    pub const DEFAULT: Self = Self { write: READ_WAIT, read: READ_WAIT, locked_read: LOCKED_READ_WAIT, check: CHECK_BUDGET };
 }
 
 /// The pauses between two tries of a lock (SQLite's own steps), the last one repeated.
@@ -258,6 +266,41 @@ pub fn open_read_only(path: &Path, wait: Duration, trace: &mut StartTrace) -> ru
         conn.query_row("SELECT COUNT(*) FROM connections", [], |r| r.get::<_, i64>(0))
     })?;
     Ok(conn)
+}
+
+/// Whether `app.db`, whose header is valid, has damaged pages (#752): `PRAGMA quick_check(1)`
+/// on its own read-only connection, BEFORE the store is opened for writing (a migration or
+/// the write check must never touch a damaged file).
+///
+/// `quick_check` walks every b-tree page once and checks each page's structure, without the
+/// index-against-table comparison that makes `integrity_check` several times slower; `(1)`
+/// stops at the first problem (a healthy file is read whole either way: there is no page
+/// limit). The cost is therefore one sequential read of the file, bounded by time instead:
+/// past `budget` the check is interrupted and proves nothing (not damaged: the start goes on
+/// as before). No lock wait either: a file held by another program is left to the normal
+/// path, which reports it as locked. Only SQLite saying the pages are malformed, or a
+/// `quick_check` answer other than `ok`, is damage; every other failure (not a database, no
+/// permission, a journal to roll back) is left to the normal path too.
+pub fn find_damage(path: &Path, budget: Duration, trace: &mut StartTrace) -> bool {
+    let r = trace.step("quick check", None, || {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        let handle = conn.get_interrupt_handle();
+        let (done, waiting) = std::sync::mpsc::channel::<()>();
+        let timer = std::thread::spawn(move || {
+            // Disconnected: the check finished first.
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = waiting.recv_timeout(budget) {
+                handle.interrupt();
+            }
+        });
+        let answer = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0));
+        drop(done);
+        let _ = timer.join();
+        answer.map(|first| first != "ok")
+    });
+    match r {
+        Ok(damaged) => damaged,
+        Err(e) => e.sqlite_error_code() == Some(ErrorCode::DatabaseCorrupt),
+    }
 }
 
 /// An empty store in memory, every table present, every write refused: for a data folder
@@ -598,6 +641,119 @@ mod tests {
         assert_eq!(files_in(tmp.path()), ["app.db"]);
     }
 
+    /// A store with many pages: connections, then history rows, until `app.db` is big enough
+    /// to damage a page in its middle.
+    fn big_store(path: &Path) -> u32 {
+        store_at(path, MIGRATIONS.len());
+        let c = Connection::open(path).unwrap();
+        let text = "select * from t where x = 1; ".repeat(40);
+        let tx = c.unchecked_transaction().unwrap();
+        for i in 0..400 {
+            tx.execute(
+                "INSERT INTO query_history(connection_id, sql, executed_at) VALUES('team', ?1, ?2)",
+                rusqlite::params![format!("{text}{i}"), i],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        c.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap()
+    }
+
+    /// Valid header, damaged page in the middle: on main the store opened writable with an
+    /// empty list ("database disk image is malformed" at the first read) and a later save
+    /// could write into the file. Now: opened degraded as damaged, empty list (the rows of a
+    /// damaged file are not shown: a partial list would look complete and what is shown could
+    /// be wrong), every change refused, the file's bytes unchanged.
+    #[test]
+    fn a_damaged_store_is_found_at_start_and_left_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("app.db");
+        let pages = big_store(&path);
+        assert!(pages > 20, "{pages} pages");
+        let mut data = bytes(&path);
+        let page_size = 4096;
+        let page = (pages / 2) as usize;
+        let at = (page - 1) * page_size;
+        for (i, b) in data[at..at + page_size].iter_mut().enumerate() {
+            *b = (i * 13 % 251) as u8;
+        }
+        std::fs::write(&path, &data).unwrap();
+        let before = bytes(&path);
+        let entries = files_in(tmp.path());
+
+        let store = ConnectionStore::open_or_degraded(&path).unwrap();
+        assert_eq!(store.problem(), Some(StoreProblem::Damaged));
+        assert!(store.list().unwrap().is_empty());
+        assert_eq!(store.upsert(&ConnectionConfig { id: "x".into(), ..cfg("X") }).unwrap_err().message, NOT_SAVED_READ_ONLY);
+        assert_eq!(
+            save_connection(&store, &MemorySecretStore::new(), cfg("New"), None, None).unwrap_err().message,
+            NOT_SAVED_READ_ONLY
+        );
+        assert_eq!(crate::history::record(&store, entry("team", "select 1")).unwrap_err().message, NOT_SAVED_READ_ONLY);
+        assert_eq!(store.notice().unwrap().problem, StoreProblem::Damaged);
+        drop(store);
+        assert_eq!(bytes(&path), before, "the damaged file is byte for byte as found");
+        assert_eq!(files_in(tmp.path()), entries, "no journal or other file left");
+    }
+
+    /// A healthy store pays one `quick_check` step, and opens writable with its rows.
+    #[test]
+    fn a_healthy_store_is_checked_once_and_opens_writable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("app.db");
+        big_store(&path);
+        let mut trace = StartTrace::default();
+        let store = ConnectionStore::open_or_degraded_traced(&path, None, Waits::DEFAULT, &mut trace).unwrap();
+        assert_eq!(store.problem(), None);
+        assert_eq!(store.list().unwrap().len(), 1);
+        let checks = trace.steps().iter().filter(|s| s.what == "quick check").count();
+        assert_eq!(checks, 1, "{trace}");
+    }
+
+    /// Cost of the check on a store of 500 connections and a large history (printed, run with
+    /// `--nocapture`; only the result is asserted, the machine is shared).
+    #[test]
+    fn the_check_of_a_large_healthy_store_is_cheap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("app.db");
+        store_at(&path, MIGRATIONS.len());
+        let c = Connection::open(&path).unwrap();
+        let tx = c.unchecked_transaction().unwrap();
+        let json = serde_json::to_string(&cfg("C")).unwrap();
+        for i in 0..500 {
+            tx.execute("INSERT INTO connections(id, name, config_json) VALUES(?1, ?1, ?2)", rusqlite::params![format!("c{i}"), json]).unwrap();
+        }
+        let text = "select * from t where x = 1; ".repeat(20);
+        for i in 0..10_000 {
+            tx.execute(
+                "INSERT INTO query_history(connection_id, sql, executed_at) VALUES(?1, ?2, ?3)",
+                rusqlite::params![format!("c{}", i % 500), format!("{text}{i}"), i],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        drop(c);
+        let size = std::fs::metadata(&path).unwrap().len();
+        let mut trace = StartTrace::default();
+        let started = Instant::now();
+        let store = ConnectionStore::open_or_degraded_traced(&path, None, Waits::DEFAULT, &mut trace).unwrap();
+        eprintln!("MEASURE {} MiB: whole start {:?}; {trace}", size >> 20, started.elapsed());
+        assert_eq!(store.problem(), None);
+        assert_eq!(store.list().unwrap().len(), 501);
+    }
+
+    /// A check that runs out of its time budget proves nothing: the store opens as before.
+    #[test]
+    fn a_check_out_of_time_does_not_block_the_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("app.db");
+        big_store(&path);
+        let waits = Waits { check: Duration::ZERO, ..Waits::DEFAULT };
+        let store = ConnectionStore::open_or_degraded_traced(&path, None, waits, &mut StartTrace::default()).unwrap();
+        assert_eq!(store.problem(), None);
+        assert_eq!(store.list().unwrap().len(), 1);
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_store_without_read_permission_is_unreadable() {
@@ -689,6 +845,7 @@ mod tests {
             write: Duration::from_millis(500),
             read: Duration::from_millis(500),
             locked_read: Duration::from_millis(20),
+            ..Waits::DEFAULT
         };
         let mut trace = StartTrace::default();
         let started = Instant::now();
@@ -798,6 +955,7 @@ mod tests {
             (StoreProblem::ReadOnly, "\"readOnly\""),
             (StoreProblem::Locked, "\"locked\""),
             (StoreProblem::Unreadable, "\"unreadable\""),
+            (StoreProblem::Damaged, "\"damaged\""),
         ] {
             assert_eq!(serde_json::to_string(&p).unwrap(), s);
         }
