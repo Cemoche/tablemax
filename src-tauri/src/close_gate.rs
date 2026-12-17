@@ -843,14 +843,26 @@ impl<R: tauri::Runtime> CloseTarget for tauri::Window<R> {
         let slot = std::sync::Arc::new(Mutex::new(Some(answer)));
         let take = |slot: &Mutex<Option<UserAnswer>>| slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         let shown = slot.clone();
+        let fallback = slot.clone();
         let posted = self.run_on_main_thread(move || {
-            let pending = dialog.show();
-            std::thread::spawn(move || {
-                let result = tauri::async_runtime::block_on(pending);
-                if let Some(answer) = take(&shown) {
-                    answer(unresponsive_choice(unresponsive_texts(), &result));
-                }
-            });
+            // Contained (`panics`): a panic showing the dialog is the dialog not shown.
+            crate::panics::contain(
+                "unresponsive-page dialog",
+                || {
+                    if let Some(answer) = take(&fallback) {
+                        answer(Choice::NotShown);
+                    }
+                },
+                || {
+                    let pending = dialog.show();
+                    std::thread::spawn(move || {
+                        let result = tauri::async_runtime::block_on(pending);
+                        if let Some(answer) = take(&shown) {
+                            answer(unresponsive_choice(unresponsive_texts(), &result));
+                        }
+                    });
+                },
+            );
         });
         if posted.is_err()
             && let Some(answer) = take(&slot)
