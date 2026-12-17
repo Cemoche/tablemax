@@ -466,6 +466,9 @@ What these rules do not cover (say it again in a PR that touches them):
   function tested on every system, and put the app test in a module gated right above its
   `mod` line by `#[cfg(not(windows))]` (or a Linux / macOS `target_os`), as `window_guard.rs`
   and `lib.rs` do; `tests::mock_apps_stay_off_windows` (`lib.rs`) checks it.
+  The one app test that runs on Windows is `tests/ipc_real_runtime.rs` (#730): integration
+  test binaries get the manifest from `build.rs` (`tests/windows-test.manifest`), the lib's
+  unit test binary does not.
 - `pnpm lint` runs clippy on all targets (tests included) with `-D warnings`, as CI does: fix
   warnings instead of silencing them.
 - Tauri permissions (`capabilities/default.json`) stay at `core:default`: file pickers are
