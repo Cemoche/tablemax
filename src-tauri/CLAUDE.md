@@ -105,10 +105,12 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   them, `HostKeyAlias`, the app file the only one written; a changed key names its
   `<file>:<line>`, shown to the user, never logged), MongoDB's loopback end of a tunnel (`socks.rs`), the
   SSH agent a tunnel authenticates with (`agent.rs`: `SSH_AUTH_SOCK` on Unix; on Windows
-  `SSH_AUTH_SOCK` when it names a pipe, then the OpenSSH agent pipe, each pipe's server
-  checked before use, `pipe_owner_rule`, a refusal ending the search; Pageant only through
-  `SSH_AUTH_SOCK`, #455; each agent request bounded, `tunnel::AGENT_REQUEST_TIMEOUT`; an
-  agent only ever falls back to another agent, never to a password or a key file).
+  `SSH_AUTH_SOCK` when it names a pipe, then the OpenSSH agent pipe, then Pageant's pipe
+  (`pageant.rs`: its per-user name computed as PuTTY does; the old window-message transport
+  is never used), each pipe's server checked before use (`pipe_owner_rule`: the user,
+  Administrators or SYSTEM, the user only for Pageant; a refusal ends the search, #455);
+  each agent request bounded, `tunnel::AGENT_REQUEST_TIMEOUT`; an agent only ever falls
+  back to another agent, never to a password or a key file).
   `acl.rs`: on Windows the config and every `Include`d file must pass OpenSSH for Windows'
   owner / ACL rule (owner the user, Administrators or SYSTEM; no write for any other
   trustee), read through the opened handle with `windows-sys`; the decision is plain data,
