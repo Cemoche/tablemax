@@ -149,35 +149,60 @@ function headerLine(page: Page) {
   });
 }
 
-/** Keeps the visible pixels of the first grid's cells canvas, or counts those that differ from the kept ones. */
-function cellsSnapshot(page: Page, mode: "keep" | "compare") {
-  return page.evaluate((m) => {
-    const w = window as unknown as { __gridPixels?: Uint8ClampedArray };
-    const canvas = document.querySelector<HTMLCanvasElement>('canvas[data-testid="data-grid-canvas"]');
-    const ctx = canvas?.getContext("2d");
-    if (!canvas || !ctx) return { differing: -1, first: "no canvas" };
-    // The rows under the header canvas are hidden by it (and Glide leaves them as they are).
-    const header = canvas.nextElementSibling;
-    const top = header instanceof HTMLCanvasElement ? header.height : 0;
-    const now = ctx.getImageData(0, top, canvas.width, canvas.height - top).data;
-    if (m === "keep") {
-      w.__gridPixels = now;
-      return { differing: 0, first: "" };
-    }
-    const kept = w.__gridPixels;
-    if (!kept || kept.length !== now.length) return { differing: -1, first: "size changed" };
-    let differing = 0;
-    let first = "";
-    for (let i = 0; i < now.length; i += 4) {
-      const d = Math.max(Math.abs(now[i] - kept[i]), Math.abs(now[i + 1] - kept[i + 1]), Math.abs(now[i + 2] - kept[i + 2]));
-      if (d > 3) {
-        if (differing === 0) first = `x ${(i / 4) % canvas.width}, y ${top + Math.floor(i / 4 / canvas.width)}`;
-        differing++;
+/**
+ * Keeps the visible pixels of the first grid's cells (or header) canvas, or counts those that differ
+ * from the kept ones by more than `tolerance` in a channel.
+ */
+function snapshot(page: Page, which: "cells" | "header", mode: "keep" | "compare", tolerance = 0) {
+  return page.evaluate(
+    ([w8, m, tol]) => {
+      const w = window as unknown as Record<string, Uint8ClampedArray | undefined>;
+      const cells = document.querySelector<HTMLCanvasElement>('canvas[data-testid="data-grid-canvas"]');
+      const header = cells?.nextElementSibling;
+      const canvas = w8 === "cells" ? cells : header instanceof HTMLCanvasElement ? header : null;
+      const ctx = canvas?.getContext("2d");
+      if (!canvas || !ctx) return { differing: -1, first: "no canvas" };
+      // The cells canvas's rows under the header canvas are hidden by it (Glide leaves them as they are).
+      const top = w8 === "cells" && header instanceof HTMLCanvasElement ? header.height : 0;
+      const now = ctx.getImageData(0, top, canvas.width, canvas.height - top).data;
+      const key = `__gridPixels_${w8}`;
+      if (m === "keep") {
+        w[key] = now;
+        return { differing: 0, first: "" };
       }
-    }
-    return { differing, first };
-  }, mode);
+      const kept = w[key];
+      if (!kept || kept.length !== now.length) return { differing: -1, first: "size changed" };
+      let differing = 0;
+      let first = "";
+      const columns = new Map<number, number>();
+      for (let i = 0; i < now.length; i += 4) {
+        const d = Math.max(Math.abs(now[i] - kept[i]), Math.abs(now[i + 1] - kept[i + 1]), Math.abs(now[i + 2] - kept[i + 2]));
+        if (d > Number(tol)) {
+          const x = (i / 4) % canvas.width;
+          if (differing === 0) first = `x ${x}, y ${top + Math.floor(i / 4 / canvas.width)}, by ${d}`;
+          columns.set(x, (columns.get(x) ?? 0) + 1);
+          differing++;
+        }
+      }
+      if (differing > 0) {
+        const most = [...columns.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4);
+        first += `; most in columns ${most.map(([x, n]) => `${x} (${n})`).join(", ")} of ${canvas.width}`;
+      }
+      return { differing, first };
+    },
+    [which, mode, String(tolerance)] as const,
+  );
 }
+
+/** Scrolls the first grid by (x, y) CSS px and waits for the frame. */
+const scrollGrid = (page: Page, x: number, y: number) =>
+  page.evaluate(
+    ([dx, dy]) => {
+      document.querySelector(".dvn-scroller")?.scrollBy(dx, dy);
+      return new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())));
+    },
+    [x, y],
+  );
 
 /** Two animation frames and a pause for the hover fade: the grid has drawn what it will. */
 const settled = async (page: Page) => {
@@ -261,22 +286,61 @@ for (const scale of RATIOS) {
       // A fresh draw once every font the cells use (NULL's italic) has loaded.
       await page.evaluate(() => document.fonts.ready.then(() => undefined));
       await redrawAll(page);
-      // Steps each way. 100 and 40 CSS px are whole device pixels at 90, 125 and 130 %: those
-      // frames copy (blit) what they can and redraw the rest; 37 px is not, that frame redraws everything.
+      // Steps each way. 100 and 40 CSS px are whole device pixels at 125 and 150 %: those frames
+      // copy (blit) what they can and redraw the rest; 37 px is not, that frame is a full draw. At 90
+      // and 130 % Chromium's ratio is a 32-bit float, so no step is whole: every frame is a full draw.
       for (const [dx, dy] of [[0, 100], [0, 100], [0, 37], [0, 100], [0, 100], [40, 0], [40, 0], [40, 0]]) {
-        await page.evaluate(
-          ([x, y]) => {
-            document.querySelector(".dvn-scroller")?.scrollBy(x, y);
-            return new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())));
-          },
-          [dx, dy],
-        );
+        await scrollGrid(page, dx, dy);
       }
       await settled(page);
-      await cellsSnapshot(page, "keep");
+      await snapshot(page, "cells", "keep");
       await redrawAll(page);
-      const diff = await cellsSnapshot(page, "compare");
+      const diff = await snapshot(page, "cells", "compare", 3);
       expect(diff.differing, `pixels that differ from a fresh draw (first at ${diff.first})`).toBe(0);
+      expect(app.problems).toEqual([]);
+    });
+
+    test("a horizontal scroll by whole device pixels leaves the right edge as a fresh draw (#853)", async ({ page }) => {
+      const app = await openTable(page);
+      await page.mouse.move(1, 1);
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+      await redrawAll(page);
+      // The right-hand device pixel of the cells canvas is only partly painted (the backing store
+      // is rounded up): the redraw after each copy (blit) must paint it, and the lines in it, as a
+      // fresh draw does. 40 CSS px each way.
+      const edge = await page.evaluate(() => {
+        const c = document.querySelector<HTMLCanvasElement>('canvas[data-testid="data-grid-canvas"]');
+        return c ? c.width - c.getBoundingClientRect().width * window.devicePixelRatio : 0;
+      });
+      expect(Math.abs(edge), "the cells canvas's width is CSS width × ratio").toBeLessThan(0.05);
+      for (const dx of [40, 40, 40, -40, -40, 40]) await scrollGrid(page, dx, 0);
+      await settled(page);
+      await snapshot(page, "cells", "keep");
+      await redrawAll(page);
+      const diff = await snapshot(page, "cells", "compare", 3);
+      expect(diff.differing, `pixels that differ from a fresh draw (first at ${diff.first})`).toBe(0);
+      expect(app.problems).toEqual([]);
+    });
+
+    test("the header after the pointer crossed it looks as a fresh draw (#853)", async ({ page }) => {
+      const app = await openTable(page);
+      await page.mouse.move(1, 1);
+      await redrawAll(page);
+      const header = page.locator('canvas[data-testid="data-grid-canvas"] + canvas').first();
+      const box = await header.boundingBox();
+      expect(box).not.toBeNull();
+      // Back and forth over every visible column header: each move redraws the headers it leaves and enters.
+      for (let pass = 0; pass < 3; pass++) {
+        for (let x = box!.x + 4; x < box!.x + box!.width - 4; x += 23) {
+          await page.mouse.move(pass % 2 === 0 ? x : box!.x + box!.width - (x - box!.x), box!.y + box!.height / 2);
+        }
+      }
+      await page.mouse.move(1, 1);
+      await settled(page);
+      await snapshot(page, "header", "keep");
+      await redrawAll(page);
+      const diff = await snapshot(page, "header", "compare", 0);
+      expect(diff.differing, `header pixels that differ from a fresh draw (first at ${diff.first})`).toBe(0);
       expect(app.problems).toEqual([]);
     });
   });
