@@ -1,4 +1,5 @@
 import macosMenu from "./macos-menu.json";
+import nativeDialogs from "./native-dialogs.json";
 
 /** A capped result set's note, after its row count (" (truncated to first 10,000)"). */
 const truncatedNote = (rows: number, truncated: boolean) =>
@@ -2110,6 +2111,11 @@ export const strings = {
    * reads the same file.
    */
   menu: macosMenu.labels,
+  /**
+   * Native dialogs shown by Rust when no page can show anything (src-tauri/src/close_gate.rs:
+   * a window that does not answer its close request, #795), which reads the same file.
+   */
+  nativeDialogs,
   /** Buttons of the frameless window (features/chrome/WindowControls). */
   window: {
     controls: "Window",

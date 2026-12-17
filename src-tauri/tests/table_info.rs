@@ -390,6 +390,27 @@ async fn pg_columns_types_and_flags() {
 }
 
 #[tokio::test]
+async fn pg_serial_ddl_replays_without_its_sequence() {
+    for url in pg_urls() {
+        let fx = pg_fixture(&url).await;
+        fx.run(&format!(
+            "CREATE TABLE \"{}\".gap_serial (id serial PRIMARY KEY, big bigserial, \
+             small smallserial, n int DEFAULT 7)",
+            fx.schema
+        ))
+        .await;
+        let ddl = fx.ddl("gap_serial").await;
+        // A nextval() default names a sequence that a fresh schema does not have: the
+        // columns are written as what created them.
+        assert!(!ddl.contains("nextval("), "{ddl}");
+        assert!(ddl.contains("id serial NOT NULL"), "{ddl}");
+        assert!(ddl.contains("big bigserial NOT NULL"), "{ddl}");
+        assert!(ddl.contains("small smallserial NOT NULL"), "{ddl}");
+        assert!(ddl.contains("n integer DEFAULT 7"), "{ddl}");
+    }
+}
+
+#[tokio::test]
 async fn pg_primary_and_row_key() {
     for url in pg_urls() {
         check_keys(&pg_fixture(&url).await).await;
