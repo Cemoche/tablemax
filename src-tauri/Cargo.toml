@@ -174,8 +174,9 @@ tauri = { version = "=2.12.4", features = ["test"] }
 name = "macos_terminate"
 harness = false
 
-# Linux, opt-in (TABLEMAX_REAL_RUNTIME=1, a display): the panic boundary on the real
-# WebKitGTK runtime (#579). GTK needs the main thread, which the libtest harness keeps.
+# Linux, Windows and macOS, opt-in (TABLEMAX_REAL_RUNTIME=1, a display): the panic boundary
+# on the real runtime (#579; WebKitGTK, WebView2, WKWebView). GTK and AppKit need the main
+# thread, which the libtest harness keeps.
 [[test]]
 name = "ipc_real_runtime"
 harness = false
