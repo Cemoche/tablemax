@@ -662,6 +662,7 @@ export function FilterBar({
         )}
         <p
           data-testid="filter-hints"
+          data-whole="or-none"
           {...tip(hints)}
           className="min-w-0 flex-1 truncate px-1 text-xs whitespace-pre text-text-2"
         >

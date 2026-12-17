@@ -149,6 +149,8 @@ export function StatusPill({ workspace, connectError = null, onEditConnection }:
       >
         <span
           data-pill-tag=""
+          // Never cut (#636): the layout suite checks that it is always shown whole.
+          data-whole=""
           className={`shrink-0 rounded-sm border border-current px-1.5 font-sans text-xs font-bold tracking-wide ${tagClass(envTag)}`}
         >
           {tagLabel}
