@@ -308,11 +308,25 @@ for (const scale of RATIOS) {
       // The right-hand device pixel of the cells canvas is only partly painted (the backing store
       // is rounded up): the redraw after each copy (blit) must paint it, and the lines in it, as a
       // fresh draw does. 40 CSS px each way.
-      const edge = await page.evaluate(() => {
-        const c = document.querySelector<HTMLCanvasElement>('canvas[data-testid="data-grid-canvas"]');
-        return c ? c.width - c.getBoundingClientRect().width * window.devicePixelRatio : 0;
-      });
-      expect(Math.abs(edge), "the cells canvas's width is CSS width × ratio").toBeLessThan(0.05);
+      // A window width at which the grid's width × ratio is well inside a device pixel: its last
+      // device column is then partly painted (otherwise the test would pass trivially).
+      let fraction = 0;
+      for (let extra = 0; extra < 8; extra++) {
+        if (extra > 0) {
+          const v = page.viewportSize()!;
+          await page.setViewportSize({ width: v.width + 1, height: v.height });
+          await settled(page);
+        }
+        fraction = await page.evaluate(() => {
+          const scroller = document.querySelector<HTMLElement>(".dvn-scroller");
+          const device = (scroller?.clientWidth ?? 0) * window.devicePixelRatio;
+          return device - Math.floor(device);
+        });
+        if (fraction > 0.2 && fraction < 0.8) break;
+      }
+      expect(fraction, "the grid's width × ratio ends inside a device pixel").toBeGreaterThan(0.2);
+      expect(fraction).toBeLessThan(0.8);
+      await redrawAll(page);
       for (const dx of [40, 40, 40, -40, -40, 40]) await scrollGrid(page, dx, 0);
       await settled(page);
       await snapshot(page, "cells", "keep");
@@ -341,6 +355,81 @@ for (const scale of RATIOS) {
       await redrawAll(page);
       const diff = await snapshot(page, "header", "compare", 0);
       expect(diff.differing, `header pixels that differ from a fresh draw (first at ${diff.first})`).toBe(0);
+      expect(app.problems).toEqual([]);
+    });
+
+    test("a cell edit's partial redraw looks as a fresh draw (#853)", async ({ page }) => {
+      const app = await openTable(page);
+      await page.evaluate(() => document.fonts.ready.then(() => undefined));
+      await redrawAll(page);
+      // Committing an edit redraws that cell alone (Glide's damage path), with its pending-change fill.
+      const box = (await page.locator('canvas[data-testid="data-grid-canvas"]').first().boundingBox())!;
+      await page.mouse.dblclick(box.x + 150, box.y + 120);
+      await page.keyboard.type("edited");
+      await page.keyboard.press("Enter");
+      await page.mouse.move(1, 1);
+      await settled(page);
+      await snapshot(page, "cells", "keep");
+      await redrawAll(page);
+      const diff = await snapshot(page, "cells", "compare", 0);
+      expect(diff.differing, `pixels that differ from a fresh draw (first at ${diff.first})`).toBe(0);
+      expect(app.problems).toEqual([]);
+    });
+  });
+}
+
+/** Share of the canvas's pixels that are (near) black: an opaque canvas cleared and never drawn. */
+function blackShare(page: Page) {
+  return page.evaluate(() => {
+    const cells = document.querySelector<HTMLCanvasElement>('canvas[data-testid="data-grid-canvas"]');
+    const header = cells?.nextElementSibling;
+    const share = (c: Element | null | undefined) => {
+      if (!(c instanceof HTMLCanvasElement) || c.width === 0 || c.height === 0) return -1;
+      const d = c.getContext("2d")!.getImageData(0, 0, c.width, c.height).data;
+      let black = 0;
+      for (let i = 0; i < d.length; i += 4) if (d[i] < 16 && d[i + 1] < 16 && d[i + 2] < 16) black++;
+      return black / (d.length / 4);
+    };
+    return { cells: share(cells), header: share(header) };
+  });
+}
+
+// A window moved to a monitor with another scale (or the display scale changed): the ratio
+// changes, the CSS size does not. 1 → 2 is stock Glide's own case; 1.25 → 1.5 is new with the
+// exact ratio (stock Glide rounded both to 2).
+for (const [from, to] of [
+  [1.25, 1.5],
+  [1, 2],
+] as const) {
+  test.describe(`device pixel ratio ${from} → ${to}`, () => {
+    test.use({ deviceScaleFactor: from });
+
+    test("the grid is drawn again, not left black, when only the device pixel ratio changes (#853)", async ({ page }) => {
+      const app = await openApp(page, { connections: [CONNECTION], settings: { interfaceScale: 1 } });
+      await page.setViewportSize({ width: 1000, height: 700 });
+      await openWorkspace(page);
+      await page.getByRole("treeitem", { name: "wide_table" }).click();
+      await expect(page.getByRole("tab", { name: /wide_table/ })).toBeVisible();
+      await expectExactBackingStores(page, from);
+      await settled(page);
+      const cdp = await page.context().newCDPSession(page);
+      await cdp.send("Emulation.setDeviceMetricsOverride", { width: 1000, height: 700, deviceScaleFactor: to, mobile: false });
+      await expect.poll(() => page.evaluate(() => window.devicePixelRatio)).toBeCloseTo(to, 5);
+      // Any frame of the grid now: the pointer over its headers and cells.
+      const box = (await page.locator('canvas[data-testid="data-grid-canvas"]').first().boundingBox())!;
+      await page.mouse.move(box.x + 20, box.y + 15);
+      await page.mouse.move(box.x + box.width - 20, box.y + 15, { steps: 12 });
+      await page.mouse.move(box.x + 120, box.y + 200, { steps: 12 });
+      await settled(page);
+      await expectExactBackingStores(page, to);
+      const black = await blackShare(page);
+      expect(black.cells, "share of black pixels in the cells canvas").toBeLessThan(0.2);
+      expect(black.header, "share of black pixels in the header canvas").toBeLessThan(0.2);
+      // A scroll by whole device pixels copies (blits) what is there: it must not be black either.
+      await scrollGrid(page, 0, 100);
+      await settled(page);
+      const after = await blackShare(page);
+      expect(after.cells, "share of black pixels after a scroll").toBeLessThan(0.2);
       expect(app.problems).toEqual([]);
     });
   });

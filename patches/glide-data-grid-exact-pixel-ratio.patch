@@ -220,7 +220,7 @@ index fe01463bf3572ff4125999720be937311b898924..345dd2bbc65756882db6ee2177a57512
                  // we also need to make sure to wipe the contents. Since the fill can do that lets repurpose
                  // that call to avoid an extra draw call.
 diff --git a/dist/cjs/internal/data-grid/render/data-grid-render.js b/dist/cjs/internal/data-grid/render/data-grid-render.js
-index 8b74bab78f78ca2ad9ea23ebaf3387736f0fe2db..94d0d0fb4c43773e054960c1c7b64c853a45c57d 100644
+index 8b74bab78f78ca2ad9ea23ebaf3387736f0fe2db..145893873f1e80e92aea01087434227bb59ed129 100644
 --- a/dist/cjs/internal/data-grid/render/data-grid-render.js
 +++ b/dist/cjs/internal/data-grid/render/data-grid-render.js
 @@ -23,7 +23,9 @@ const data_grid_render_rings_js_1 = require("./data-grid.render.rings.js");
@@ -256,7 +256,13 @@ index 8b74bab78f78ca2ad9ea23ebaf3387736f0fe2db..94d0d0fb4c43773e054960c1c7b64c85
  }
  function getLastRow(effectiveColumns, height, totalHeaderHeight, translateX, translateY, cellYOffset, rows, getRowHeight, freezeTrailingRows, hasAppendRow) {
      let result = 0;
-@@ -62,36 +64,42 @@ function drawGrid(arg, lastArg) {
+@@ -58,43 +60,62 @@ function getLastRow(effectiveColumns, height, totalHeaderHeight, translateX, tra
+     return result;
+ }
+ function drawGrid(arg, lastArg) {
+-    const { canvasCtx, headerCanvasCtx, width, height, cellXOffset, cellYOffset, translateX, translateY, mappedColumns, enableGroups, freezeColumns, dragAndDropState, theme, drawFocus, headerHeight, groupHeaderHeight, disabledRows, rowHeight, verticalBorder, overrideCursor, isResizing, selection, fillHandle, freezeTrailingRows, rows, getCellContent, getGroupDetails, getRowThemeOverride, isFocused, drawHeaderCallback, prelightCells, drawCellCallback, highlightRegions, resizeCol, imageLoader, lastBlitData, hoverValues, hyperWrapping, hoverInfo, spriteManager, maxScaleFactor, hasAppendRow, touchMode, enqueue, renderStateProvider, getCellRenderer, renderStrategy, bufferACtx, bufferBCtx, damage, minimumCellWidth, } = arg;
++    // TableMax patch (#853): `let`: `damage` is dropped when a canvas was resized (below).
++    let { canvasCtx, headerCanvasCtx, width, height, cellXOffset, cellYOffset, translateX, translateY, mappedColumns, enableGroups, freezeColumns, dragAndDropState, theme, drawFocus, headerHeight, groupHeaderHeight, disabledRows, rowHeight, verticalBorder, overrideCursor, isResizing, selection, fillHandle, freezeTrailingRows, rows, getCellContent, getGroupDetails, getRowThemeOverride, isFocused, drawHeaderCallback, prelightCells, drawCellCallback, highlightRegions, resizeCol, imageLoader, lastBlitData, hoverValues, hyperWrapping, hoverInfo, spriteManager, maxScaleFactor, hasAppendRow, touchMode, enqueue, renderStateProvider, getCellRenderer, renderStrategy, bufferACtx, bufferBCtx, damage, minimumCellWidth, } = arg;
      if (width === 0 || height === 0)
          return;
      const doubleBuffer = renderStrategy === "double-buffer";
@@ -267,8 +273,10 @@ index 8b74bab78f78ca2ad9ea23ebaf3387736f0fe2db..94d0d0fb4c43773e054960c1c7b64c85
 +    const backingW = (0, data_grid_lib_js_1.canvasBackingSize)(width, dpr);
 +    const backingH = (0, data_grid_lib_js_1.canvasBackingSize)(height, dpr);
      // if we are double buffering we need to make sure we can blit. If we can't we need to redraw the whole thing
+-    const canBlit = renderStrategy !== "direct" && (0, data_grid_render_blit_js_1.computeCanBlit)(arg, lastArg);
 +    // TableMax patch (#853): at a fractional ratio blitLastFrame copies whole device pixels only.
-     const canBlit = renderStrategy !== "direct" && (0, data_grid_render_blit_js_1.computeCanBlit)(arg, lastArg);
++    let canBlit = renderStrategy !== "direct" && (0, data_grid_render_blit_js_1.computeCanBlit)(arg, lastArg);
++    let resized = false;
      const canvas = canvasCtx.canvas;
 -    if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
 -        canvas.width = width * dpr;
@@ -276,6 +284,7 @@ index 8b74bab78f78ca2ad9ea23ebaf3387736f0fe2db..94d0d0fb4c43773e054960c1c7b64c85
 -        canvas.style.width = width + "px";
 -        canvas.style.height = height + "px";
 +    if (canvas.width !== backingW.device || canvas.height !== backingH.device) {
++        resized = true;
 +        canvas.width = backingW.device;
 +        canvas.height = backingH.device;
 +        canvas.style.width = backingW.css + "px";
@@ -291,6 +300,7 @@ index 8b74bab78f78ca2ad9ea23ebaf3387736f0fe2db..94d0d0fb4c43773e054960c1c7b64c85
 -        overlayCanvas.style.height = overlayHeight + "px";
 +    const overlayH = (0, data_grid_lib_js_1.canvasBackingSize)(overlayHeight, dpr);
 +    if (overlayCanvas.width !== backingW.device || overlayCanvas.height !== overlayH.device) {
++        resized = true;
 +        overlayCanvas.width = backingW.device;
 +        overlayCanvas.height = overlayH.device;
 +        overlayCanvas.style.width = backingW.css + "px";
@@ -302,6 +312,7 @@ index 8b74bab78f78ca2ad9ea23ebaf3387736f0fe2db..94d0d0fb4c43773e054960c1c7b64c85
 -        bufferA.width = width * dpr;
 -        bufferA.height = height * dpr;
 +    if (doubleBuffer && (bufferA.width !== backingW.device || bufferA.height !== backingH.device)) {
++        resized = true;
 +        bufferA.width = backingW.device;
 +        bufferA.height = backingH.device;
          if (lastBlitData.current !== undefined)
@@ -311,12 +322,23 @@ index 8b74bab78f78ca2ad9ea23ebaf3387736f0fe2db..94d0d0fb4c43773e054960c1c7b64c85
 -        bufferB.width = width * dpr;
 -        bufferB.height = height * dpr;
 +    if (doubleBuffer && (bufferB.width !== backingW.device || bufferB.height !== backingH.device)) {
++        resized = true;
 +        bufferB.width = backingW.device;
 +        bufferB.height = backingH.device;
          if (lastBlitData.current !== undefined)
              lastBlitData.current.bBufferScroll = undefined;
      }
-@@ -143,6 +151,14 @@ function drawGrid(arg, lastArg) {
++    // TableMax patch (#853): a canvas resized this frame was cleared (to black: it is opaque). When
++    // only the ratio changed (same CSS size), the arguments are the same as last frame's: no blit,
++    // no early return, no partial (damage) redraw; draw everything.
++    if (resized) {
++        canBlit = false;
++        damage = undefined;
++    }
+     const last = lastBlitData.current;
+     if (canBlit === true &&
+         cellXOffset === last?.cellXOffset &&
+@@ -143,6 +164,14 @@ function drawGrid(arg, lastArg) {
          }
      }
      const drawHeaderTexture = () => {
@@ -331,7 +353,7 @@ index 8b74bab78f78ca2ad9ea23ebaf3387736f0fe2db..94d0d0fb4c43773e054960c1c7b64c85
          (0, data_grid_render_header_js_1.drawGridHeaders)(overlayCtx, effectiveCols, enableGroups, hoverInfo, width, translateX, headerHeight, groupHeaderHeight, dragAndDropState, isResizing, selection, theme, spriteManager, hoverValues, verticalBorder, getGroupDetails, damage, drawHeaderCallback, touchMode);
          (0, data_grid_render_lines_js_1.drawGridLines)(overlayCtx, effectiveCols, cellYOffset, translateX, translateY, width, height, undefined, undefined, groupHeaderHeight, totalHeaderHeight, getRowHeight, getRowThemeOverride, verticalBorder, freezeTrailingRows, rows, theme, true);
          overlayCtx.beginPath();
-@@ -239,6 +255,8 @@ function drawGrid(arg, lastArg) {
+@@ -239,6 +268,8 @@ function drawGrid(arg, lastArg) {
          const resizedCol = canBlit;
          drawRegions = (0, data_grid_render_blit_js_1.blitResizedCol)(last, cellXOffset, cellYOffset, translateX, translateY, width, height, totalHeaderHeight, effectiveCols, resizedCol);
      }
@@ -340,7 +362,7 @@ index 8b74bab78f78ca2ad9ea23ebaf3387736f0fe2db..94d0d0fb4c43773e054960c1c7b64c85
      (0, data_grid_render_lines_js_1.overdrawStickyBoundaries)(targetCtx, effectiveCols, width, height, freezeTrailingRows, rows, verticalBorder, getRowHeight, theme);
      const highlightRedraw = (0, data_grid_render_rings_js_1.drawHighlightRings)(targetCtx, width, height, cellXOffset, cellYOffset, translateX, translateY, mappedColumns, freezeColumns, headerHeight, groupHeaderHeight, rowHeight, freezeTrailingRows, rows, highlightRegions, theme);
      // the overdraw may have nuked out our focus ring right edge.
-@@ -247,16 +265,21 @@ function drawGrid(arg, lastArg) {
+@@ -247,16 +278,21 @@ function drawGrid(arg, lastArg) {
          : undefined;
      targetCtx.fillStyle = theme.bgCell;
      if (drawRegions.length > 0) {
@@ -644,7 +666,7 @@ index 0f08841e6dd276040068b9221a8629c517c8ab00..ec5a451b8e39f2b4a68c937ba2ac4e37
                  // we also need to make sure to wipe the contents. Since the fill can do that lets repurpose
                  // that call to avoid an extra draw call.
 diff --git a/dist/esm/internal/data-grid/render/data-grid-render.js b/dist/esm/internal/data-grid/render/data-grid-render.js
-index cb74d4b15c17c54858a9ae5df0a20cd8d412e0c1..a96b7650f2fb2deb576eaef3c72fcb7a91664f05 100644
+index cb74d4b15c17c54858a9ae5df0a20cd8d412e0c1..db2231f9cb5fb895b1d9811e678427becc4086ab 100644
 --- a/dist/esm/internal/data-grid/render/data-grid-render.js
 +++ b/dist/esm/internal/data-grid/render/data-grid-render.js
 @@ -2,7 +2,7 @@
@@ -689,7 +711,13 @@ index cb74d4b15c17c54858a9ae5df0a20cd8d412e0c1..a96b7650f2fb2deb576eaef3c72fcb7a
  }
  function getLastRow(effectiveColumns, height, totalHeaderHeight, translateX, translateY, cellYOffset, rows, getRowHeight, freezeTrailingRows, hasAppendRow) {
      let result = 0;
-@@ -63,36 +65,42 @@ export function drawGrid(arg, lastArg) {
+@@ -59,43 +61,62 @@ function getLastRow(effectiveColumns, height, totalHeaderHeight, translateX, tra
+     return result;
+ }
+ export function drawGrid(arg, lastArg) {
+-    const { canvasCtx, headerCanvasCtx, width, height, cellXOffset, cellYOffset, translateX, translateY, mappedColumns, enableGroups, freezeColumns, dragAndDropState, theme, drawFocus, headerHeight, groupHeaderHeight, disabledRows, rowHeight, verticalBorder, overrideCursor, isResizing, selection, fillHandle, freezeTrailingRows, rows, getCellContent, getGroupDetails, getRowThemeOverride, isFocused, drawHeaderCallback, prelightCells, drawCellCallback, highlightRegions, resizeCol, imageLoader, lastBlitData, hoverValues, hyperWrapping, hoverInfo, spriteManager, maxScaleFactor, hasAppendRow, touchMode, enqueue, renderStateProvider, getCellRenderer, renderStrategy, bufferACtx, bufferBCtx, damage, minimumCellWidth, } = arg;
++    // TableMax patch (#853): `let`: `damage` is dropped when a canvas was resized (below).
++    let { canvasCtx, headerCanvasCtx, width, height, cellXOffset, cellYOffset, translateX, translateY, mappedColumns, enableGroups, freezeColumns, dragAndDropState, theme, drawFocus, headerHeight, groupHeaderHeight, disabledRows, rowHeight, verticalBorder, overrideCursor, isResizing, selection, fillHandle, freezeTrailingRows, rows, getCellContent, getGroupDetails, getRowThemeOverride, isFocused, drawHeaderCallback, prelightCells, drawCellCallback, highlightRegions, resizeCol, imageLoader, lastBlitData, hoverValues, hyperWrapping, hoverInfo, spriteManager, maxScaleFactor, hasAppendRow, touchMode, enqueue, renderStateProvider, getCellRenderer, renderStrategy, bufferACtx, bufferBCtx, damage, minimumCellWidth, } = arg;
      if (width === 0 || height === 0)
          return;
      const doubleBuffer = renderStrategy === "double-buffer";
@@ -700,8 +728,10 @@ index cb74d4b15c17c54858a9ae5df0a20cd8d412e0c1..a96b7650f2fb2deb576eaef3c72fcb7a
 +    const backingW = canvasBackingSize(width, dpr);
 +    const backingH = canvasBackingSize(height, dpr);
      // if we are double buffering we need to make sure we can blit. If we can't we need to redraw the whole thing
+-    const canBlit = renderStrategy !== "direct" && computeCanBlit(arg, lastArg);
 +    // TableMax patch (#853): at a fractional ratio blitLastFrame copies whole device pixels only.
-     const canBlit = renderStrategy !== "direct" && computeCanBlit(arg, lastArg);
++    let canBlit = renderStrategy !== "direct" && computeCanBlit(arg, lastArg);
++    let resized = false;
      const canvas = canvasCtx.canvas;
 -    if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
 -        canvas.width = width * dpr;
@@ -709,6 +739,7 @@ index cb74d4b15c17c54858a9ae5df0a20cd8d412e0c1..a96b7650f2fb2deb576eaef3c72fcb7a
 -        canvas.style.width = width + "px";
 -        canvas.style.height = height + "px";
 +    if (canvas.width !== backingW.device || canvas.height !== backingH.device) {
++        resized = true;
 +        canvas.width = backingW.device;
 +        canvas.height = backingH.device;
 +        canvas.style.width = backingW.css + "px";
@@ -724,6 +755,7 @@ index cb74d4b15c17c54858a9ae5df0a20cd8d412e0c1..a96b7650f2fb2deb576eaef3c72fcb7a
 -        overlayCanvas.style.height = overlayHeight + "px";
 +    const overlayH = canvasBackingSize(overlayHeight, dpr);
 +    if (overlayCanvas.width !== backingW.device || overlayCanvas.height !== overlayH.device) {
++        resized = true;
 +        overlayCanvas.width = backingW.device;
 +        overlayCanvas.height = overlayH.device;
 +        overlayCanvas.style.width = backingW.css + "px";
@@ -735,6 +767,7 @@ index cb74d4b15c17c54858a9ae5df0a20cd8d412e0c1..a96b7650f2fb2deb576eaef3c72fcb7a
 -        bufferA.width = width * dpr;
 -        bufferA.height = height * dpr;
 +    if (doubleBuffer && (bufferA.width !== backingW.device || bufferA.height !== backingH.device)) {
++        resized = true;
 +        bufferA.width = backingW.device;
 +        bufferA.height = backingH.device;
          if (lastBlitData.current !== undefined)
@@ -744,12 +777,23 @@ index cb74d4b15c17c54858a9ae5df0a20cd8d412e0c1..a96b7650f2fb2deb576eaef3c72fcb7a
 -        bufferB.width = width * dpr;
 -        bufferB.height = height * dpr;
 +    if (doubleBuffer && (bufferB.width !== backingW.device || bufferB.height !== backingH.device)) {
++        resized = true;
 +        bufferB.width = backingW.device;
 +        bufferB.height = backingH.device;
          if (lastBlitData.current !== undefined)
              lastBlitData.current.bBufferScroll = undefined;
      }
-@@ -144,6 +152,14 @@ export function drawGrid(arg, lastArg) {
++    // TableMax patch (#853): a canvas resized this frame was cleared (to black: it is opaque). When
++    // only the ratio changed (same CSS size), the arguments are the same as last frame's: no blit,
++    // no early return, no partial (damage) redraw; draw everything.
++    if (resized) {
++        canBlit = false;
++        damage = undefined;
++    }
+     const last = lastBlitData.current;
+     if (canBlit === true &&
+         cellXOffset === last?.cellXOffset &&
+@@ -144,6 +165,14 @@ export function drawGrid(arg, lastArg) {
          }
      }
      const drawHeaderTexture = () => {
@@ -764,7 +808,7 @@ index cb74d4b15c17c54858a9ae5df0a20cd8d412e0c1..a96b7650f2fb2deb576eaef3c72fcb7a
          drawGridHeaders(overlayCtx, effectiveCols, enableGroups, hoverInfo, width, translateX, headerHeight, groupHeaderHeight, dragAndDropState, isResizing, selection, theme, spriteManager, hoverValues, verticalBorder, getGroupDetails, damage, drawHeaderCallback, touchMode);
          drawGridLines(overlayCtx, effectiveCols, cellYOffset, translateX, translateY, width, height, undefined, undefined, groupHeaderHeight, totalHeaderHeight, getRowHeight, getRowThemeOverride, verticalBorder, freezeTrailingRows, rows, theme, true);
          overlayCtx.beginPath();
-@@ -240,6 +256,8 @@ export function drawGrid(arg, lastArg) {
+@@ -240,6 +269,8 @@ export function drawGrid(arg, lastArg) {
          const resizedCol = canBlit;
          drawRegions = blitResizedCol(last, cellXOffset, cellYOffset, translateX, translateY, width, height, totalHeaderHeight, effectiveCols, resizedCol);
      }
@@ -773,7 +817,7 @@ index cb74d4b15c17c54858a9ae5df0a20cd8d412e0c1..a96b7650f2fb2deb576eaef3c72fcb7a
      overdrawStickyBoundaries(targetCtx, effectiveCols, width, height, freezeTrailingRows, rows, verticalBorder, getRowHeight, theme);
      const highlightRedraw = drawHighlightRings(targetCtx, width, height, cellXOffset, cellYOffset, translateX, translateY, mappedColumns, freezeColumns, headerHeight, groupHeaderHeight, rowHeight, freezeTrailingRows, rows, highlightRegions, theme);
      // the overdraw may have nuked out our focus ring right edge.
-@@ -248,16 +266,21 @@ export function drawGrid(arg, lastArg) {
+@@ -248,16 +279,21 @@ export function drawGrid(arg, lastArg) {
          : undefined;
      targetCtx.fillStyle = theme.bgCell;
      if (drawRegions.length > 0) {
