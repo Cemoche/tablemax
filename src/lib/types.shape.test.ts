@@ -411,7 +411,7 @@ test("DataFolderNotice: problem and folder (store::DataFolderNotice, #593)", () 
   // Literal JSON as store::data_folder serialises it (`notice_serde_shape`).
   const n: DataFolderNotice = JSON.parse('{"problem":"diskFull","folder":"/home/demo/.local/share/app"}');
   expect(Object.keys(n).sort()).toEqual(["folder", "problem"]);
-  const problems: DataFolderNotice["problem"][] = ["readOnly", "diskFull", "locked", "unreadable"];
+  const problems: DataFolderNotice["problem"][] = ["readOnly", "diskFull", "locked", "unreadable", "damaged"];
   expect(problems).toContain(n.problem);
 });
 
