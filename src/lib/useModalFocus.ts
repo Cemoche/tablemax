@@ -1,4 +1,5 @@
 import { type RefObject, useLayoutEffect, useRef } from "react";
+import { isComposing } from "./shortcuts";
 import { canRestoreTo, useRestoreFocus } from "./useRestoreFocus";
 
 const CANDIDATES =
@@ -55,14 +56,17 @@ export function isTopModal(root: Element | null): boolean {
  * The one Escape rule of every modal (#426): the TOPMOST trap owns the key, wherever the focus
  * is (the body after a press on the overlay included). One press runs exactly one handler, the
  * top one's, and a modal whose handler does nothing (busy) still consumes it, so the modal
- * below never closes on the same press. A document listener in the bubble phase, taking the key from the window listeners after it: a menu or
- * popover inside the modal handles its own Escape first (it stops or prevents it on its
- * element or on the document) and the modal then stays; a key already taken, a composition
- * and a held key's repeats never close a modal. Installed while a trap is open.
+ * below never closes on the same press. A document listener in the bubble phase, taking the key
+ * from the window listeners after it. A menu or popover inside the modal keeps its own Escape
+ * only on its element (a React `onKeyDown` that stops or prevents it) or in the capture phase;
+ * a document listener it registers after the trap opened never sees the key (an open
+ * `role="menu"` is the exception: the modal leaves the key to it). A key already taken, an IME
+ * composition, a trap under `[hidden]` and a held key's repeats never close a modal. The top
+ * is the last OPENED trap, not the one drawn on top. Installed while a trap is open.
  */
 function onEscapeKey(e: KeyboardEvent): void {
-  if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
-  const top = traps[traps.length - 1];
+  if (e.key !== "Escape" || e.defaultPrevented || isComposing(e)) return;
+  const top = [...traps].reverse().find((t) => !t.ref.current?.closest("[hidden]"));
   if (!top?.onEscape) return;
   // A modal that does not trap the focus (not ours to know) shown over it answers its own Escape.
   const untrapped = [...document.querySelectorAll('[aria-modal="true"]')].some(

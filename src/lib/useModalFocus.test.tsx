@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { StrictMode, useRef, useState } from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { expect, test, vi } from "vitest";
@@ -466,4 +466,52 @@ test("Escape is taken from window listeners (the modal answers it alone)", () =>
   } finally {
     window.removeEventListener("keydown", seen);
   }
+});
+
+test("an Escape of an IME composition (WebKit: isComposing false, keyCode 229) never closes a modal", () => {
+  const modal = vi.fn();
+  render(<EscDialog name="m" onEscape={modal} />);
+  fireEvent.keyDown(document.body, { key: "Escape", keyCode: 229 });
+  fireEvent.keyDown(document.body, { key: "Escape", isComposing: true });
+  expect(modal).not.toHaveBeenCalled();
+});
+
+test("a modal under [hidden] is not the top: the one below answers", () => {
+  const low = vi.fn();
+  const top = vi.fn();
+  render(
+    <>
+      <EscDialog name="low" onEscape={low} />
+      <div hidden>
+        <EscDialog name="top" onEscape={top} />
+      </div>
+    </>,
+  );
+  fireEvent.keyDown(document.body, { key: "Escape" });
+  expect(low).toHaveBeenCalledOnce();
+  expect(top).not.toHaveBeenCalled();
+});
+
+test("under StrictMode Escape runs the handler once, for the top modal", () => {
+  const low = vi.fn();
+  const top = vi.fn();
+  render(
+    <StrictMode>
+      <Stack onLow={low} onTop={top} />
+    </StrictMode>,
+  );
+  fireEvent.keyDown(document.body, { key: "Escape" });
+  expect(top).toHaveBeenCalledOnce();
+  expect(low).not.toHaveBeenCalled();
+});
+
+test("a top modal closed then opened again is the top again, once", () => {
+  const low = vi.fn();
+  const top = vi.fn();
+  const { rerender } = render(<Stack onLow={low} onTop={top} />);
+  rerender(<Stack onLow={low} onTop={top} top={false} />);
+  rerender(<Stack onLow={low} onTop={top} />);
+  fireEvent.keyDown(document.body, { key: "Escape" });
+  expect(top).toHaveBeenCalledOnce();
+  expect(low).not.toHaveBeenCalled();
 });
