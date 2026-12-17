@@ -227,6 +227,17 @@ mod tests {
                 for (at, _) in code.match_indices(needle) {
                     seen += 1;
                     let arg = &code[at + needle.len()..];
+                    // A closure hook contains its own body, as its first statement.
+                    if arg.starts_with("move || {") {
+                        let body = arg.lines().skip(1).map(str::trim).find(|l| !l.starts_with("//"));
+                        assert!(
+                            body.is_some_and(|l| l.starts_with("crate::panics::contain(")),
+                            "{}: `{needle}{}…`: a closure hook must start with `panics::contain(`",
+                            path.display(),
+                            arg.lines().next().unwrap_or("")
+                        );
+                        continue;
+                    }
                     let arg = &arg[..arg.find(')').unwrap()];
                     assert!(
                         CONTAINED.iter().any(|(_, name)| *name == arg),
