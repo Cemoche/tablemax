@@ -213,6 +213,14 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   for modes elsewhere (Windows ACLs).
 - `secrets.rs` — `SecretStore` trait, `KeyringSecretStore` (OS keyring),
   `MemorySecretStore` (tests).
+- `keyring_sweep.rs` (#850) — the daily keyring cleanup, a spawned task started by the manager after the
+  first successful keyring use (`with_keyring_sweep`, `keyring_used`; a locked Linux collection
+  would otherwise open an unbounded unlock prompt), delete only (never a read: a read can prompt on macOS), best effort, bounded
+  (calls, time, failures in a row), at most once a day (`keyring_sweep` table, migration 6).
+  The `keyring` crate cannot list entries, so it deletes, for each id of the store (rows, and
+  `keyring_leftovers`: ids of deleted or never saved connections whose removal failed), the
+  kinds the row cannot hold (`owns_in_keyring`); the identity lock is taken per entry (row
+  re-read, delete, release), an unreadable row skipped, rows visited from a stored cursor. An entry of an id the store never knew is not reachable.
 - `migrate.rs` — moves the data directory of an earlier app identifier
   (`PREVIOUS_IDENTIFIERS`) at startup, before anything opens it; a new identifier change
   adds the old one at the front of that list. The keyring service name (`secrets::SERVICE`)
@@ -443,6 +451,13 @@ What these rules do not cover (say it again in a PR that touches them):
   URL is a failure. CI runs them in `.github/workflows/sqlserver.yml` (pull requests that
   touch SQL Server paths), not in the ordinary Backend job. A test that writes creates its
   own schema `t_<random>` in `tablemax_test` and drops it at the end.
+- A PostgreSQL with French messages (`pg16fr`: Debian image, `lc_messages = fr_FR.UTF-8`,
+  `tests/docker/pg-locale`) is NOT in the `TABLEMAX_TEST_PG_URLS` matrix: its URL is
+  `TABLEMAX_TEST_PG_LOCALE_URL` (printed by `scripts/test-dbs.sh env` while it runs). A test
+  that needs a translated server starts with
+  `let Some(url) = common::pg_locale_url() else { return };` and skips with a message
+  without it (`pg_errors_are_classified_on_a_french_server`,
+  `session_timeout_on_a_french_server_is_a_timeout`).
 - Run everything: `pnpm test:rust`. One file, containers already up:
   `eval "$(scripts/test-dbs.sh env)" && cargo test --manifest-path src-tauri/Cargo.toml --test postgres_driver`.
   Unit tests only (no Docker): `cargo test --manifest-path src-tauri/Cargo.toml --lib`.
@@ -472,6 +487,9 @@ What these rules do not cover (say it again in a PR that touches them):
   function tested on every system, and put the app test in a module gated right above its
   `mod` line by `#[cfg(not(windows))]` (or a Linux / macOS `target_os`), as `window_guard.rs`
   and `lib.rs` do; `tests::mock_apps_stay_off_windows` (`lib.rs`) checks it.
+  The one app test that runs on Windows is `tests/ipc_real_runtime.rs` (#730): integration
+  test binaries get the manifest from `build.rs` (`tests/windows-test.manifest`), the lib's
+  unit test binary does not.
 - `pnpm lint` runs clippy on all targets (tests included) with `-D warnings`, as CI does: fix
   warnings instead of silencing them.
 - Tauri permissions (`capabilities/default.json`) stay at `core:default`: file pickers are
