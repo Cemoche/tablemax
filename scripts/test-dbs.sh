@@ -15,6 +15,8 @@
 #   TABLEMAX_TEST_CLICKHOUSE_TLS_PORT  ClickHouse 25.8 HTTPS host port  (default 18443)
 #   TABLEMAX_TEST_REDIS_PORT           Redis 7 host port, plain        (default 63791)
 #   TABLEMAX_TEST_REDIS_TLS_PORT       Redis 7 host port, TLS          (default 63792)
+#   TABLEMAX_TEST_PG_LOCALE_PORT       French-message PostgreSQL 16 host port (default: chosen
+#                                      by Docker, read back by `env`)
 #
 # SQL Server is on demand (about 2 GB of RAM, an amd64-only image): `up` starts it, and `env`
 # prints its URLs, only with TABLEMAX_TEST_SQLSERVER=1. Without it the SQL Server tests skip.
@@ -113,6 +115,12 @@ case "${1:-}" in
   env)
     echo "export TABLEMAX_TEST_PG_URLS=${PG_URLS}"
     echo "export TABLEMAX_TEST_MYSQL_URLS=${MYSQL_URLS}"
+    # PostgreSQL with French messages (service pg16fr), not part of the PG_URLS matrix: its own
+    # variable, and nothing printed (the tests skip) while that server is not running.
+    locale_addr="$("${COMPOSE[@]}" port pg16fr 5432 2>/dev/null | head -1 || true)"
+    if [[ -n "$locale_addr" ]]; then
+      echo "export TABLEMAX_TEST_PG_LOCALE_URL=postgres://postgres:tablemax@127.0.0.1:${locale_addr##*:}/tablemax_test"
+    fi
     echo "export TABLEMAX_TEST_MONGO_URLS='${MONGO_URLS}'"
     echo "export TABLEMAX_TEST_MONGO_READER_URL='${MONGO_READER_URL}'"
     echo "export TABLEMAX_TEST_CLICKHOUSE_URLS='${CLICKHOUSE_URLS}'"
