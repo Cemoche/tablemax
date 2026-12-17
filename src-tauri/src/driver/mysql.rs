@@ -4521,6 +4521,7 @@ impl Session for MySession {
 
 /// Structure editing: `ddl_context` and `apply_ddl` (`mysql/structure.rs`).
 mod structure;
+pub(crate) use structure::fragment_refusal as structure_fragment_refusal;
 pub use structure::{
     AUTOCOMMIT_OFF, DDL_SYSTEM_TABLE, EMPTY_STRING_MODE, MSSQL_MODE, NOT_THIS_TABLE, NOT_UTF8,
     TABLE_IN_USE,
