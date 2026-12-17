@@ -24,7 +24,7 @@
 //! - **What the page gets**: `{kind: "io", message: INTERNAL_ERROR}`, at once (the reject
 //!   happens while the panicking task is torn down). Never the panic's text, which can
 //!   quote SQL, server data, a path or a secret; nothing is logged here (the app keeps no
-//!   log; Rust's default panic hook still prints the panic on stderr, as before).
+//!   log; the app's panic hook prints one fixed line without the payload, `panics`).
 //! - **The state the command was working on**: [`SessionManager::quarantine`] marks the
 //!   browse connection of every workspace the call named lost, and every SQL session it
 //!   named lost and closes it. The std locks the panic may have poisoned are recovered by
