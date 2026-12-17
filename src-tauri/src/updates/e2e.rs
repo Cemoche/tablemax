@@ -47,7 +47,7 @@ pub fn append(log: &Path, line: &str) {
         .open(log)
         .and_then(|mut file| writeln!(file, "{line}"));
     if let Err(e) = written {
-        eprintln!("tablemax: could not write {}: {e}", log.display());
+        crate::stderr::notice(&format!("tablemax: could not write {}: {e}", log.display()));
     }
 }
 
