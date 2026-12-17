@@ -149,7 +149,9 @@ TableMax can look for a new version, download it and install it. **It never does
 you:** by default it makes no request at all until you agree.
 
 **What leaves your machine.** A check is one `GET` of a public file,
-`https://github.com/Cemoche/tablemax/releases/latest/download/latest.json`. The address is the
+`https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json`, which every
+release updates, beta or stable: betas get updates too, and a beta is offered to a stable
+install when it is newer ([the update feed](#cutting-a-release-maintainers)). The address is the
 same for everyone, with no query and no cookie. The request carries two headers,
 `User-Agent: tauri-plugin-updater/<version>` (the version of the updater library, not of
 TableMax) and `Accept`; it carries neither TableMax's version, nor your system, nor any
@@ -281,10 +283,18 @@ the version from the commits since the last tag, and asks before pushing the tag
    created as a draft and made public once every file is uploaded. It takes about
    35 minutes (the macOS build is the longest). A failed run publishes nothing (at most a
    draft: delete it): fix, delete the tag, tag again. Then check the published files:
-   `gh release download v<version>` and `sha256sum -c SHA256SUMS` (six `OK` lines), and for a
-   stable release `curl -sL https://github.com/Cemoche/tablemax/releases/latest/download/latest.json | jq -r .version`
-   (its version; a pre-release is never GitHub's "latest", so that address keeps giving the
-   last stable one).
+   `gh release download v<version>` and `sha256sum -c SHA256SUMS` (six `OK` lines), and
+   `curl -sL https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json | jq -r .version`
+   (its version, beta or stable, unless a higher version was already published: the feed never
+   goes backward).
+
+   **The publish job waits for the owner's approval.** It runs in the GitHub environment
+   `release`, which holds the update key and has a required reviewer (the owner, with no
+   administrator bypass). Once the smoke tests are green the run stops at "Waiting": the
+   owner opens Actions → the run → **Review deployments**, ticks `release` and chooses
+   **Approve and deploy**. Until then nothing is signed or published; the tags `v*` are also
+   covered by a ruleset that restricts creating, updating and deleting them (administrators
+   can bypass it). `/release` checks both settings before it tags.
 
    **The publish job waits for the owner's approval.** It runs in the GitHub environment
    `release`, which holds the update key and has a required reviewer (the owner, with no
@@ -295,9 +305,22 @@ the version from the commits since the last tag, and asks before pushing the tag
    can bypass it). `/release` checks both settings before it tags.
 
 **The update feed.** `latest.json` is what installed apps will read (tauri-plugin-updater,
-endpoint `https://github.com/Cemoche/tablemax/releases/latest/download/latest.json` in
+endpoint `https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json` in
 `src-tauri/tauri.conf.json`; what the app does with it is described in
-[Download › Updates](#updates)). For each platform it
+[Download › Updates](#updates)). GitHub's
+`releases/latest/` never points at a pre-release, so the feed has a fixed home instead: the
+release `update-feed` (a pre-release itself, holding `latest.json` only), to which the job
+`update-feed`, after `publish`, copies the new `latest.json` from the public versioned release
+(`scripts/release-update-feed.sh`; re-runnable on its own with "Re-run failed jobs"; the pull
+request dry run says what it would upload). Keep the repository setting "immutable releases"
+off: it would forbid replacing that asset. Every
+release updates it, beta or stable, but never backward: a version lower than the feed's (a
+0.2.x patch after 0.3.0) leaves it alone. Its tag is outside the `v*` tag rules; the feed is
+trusted for nothing but the version it announces: the app downloads packages only from
+`releases/download/v<version>/` (`package_url_allowed`), installs them only with the owner's
+signature for that version (`requireSignedVersion`) and never offers a lower version, so a
+tampered feed can stop updates (deleting it, or announcing a version that does not exist) but
+cannot install anything. For each platform it
 gives the URL of the release's file and its signature, made with the updater key
 (`scripts/release-updater.sh`): the AppImage, the `.deb`, the Windows installer and, for both
 Mac architectures, the universal app archive. Its `notes` are

@@ -130,10 +130,10 @@ mise à jour automatique, packaging macOS/Windows.
 > Amendement 2026-12-16 (#19 ; spec de distribution §6) : l'anti-objectif reste entier, avec
 > **une seule exception, nommée** : la vérification et le téléchargement des mises à jour.
 > Ce que cela autorise, et rien d'autre :
-> - un `GET` du manifeste public `https://github.com/Cemoche/tablemax/releases/latest/download/latest.json`
+> - un `GET` du manifeste public `https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json`
 >   (même adresse pour tout le monde : ni identifiant, ni version de TableMax, ni système, en-têtes
 >   `User-Agent: tauri-plugin-updater/<version>` et `Accept` seulement), puis, seulement après
->   « Install Update », un `GET` du fichier de la même release ;
+>   « Install Update », un `GET` du fichier de la release `v<version>` annoncée ;
 > - fait par le backend Rust, jamais par le webview : la CSP ne change pas, aucune ressource
 >   distante n'est chargée ni affichée (les notes sont du texte brut) ;
 > - **avec l'accord de l'utilisateur** : réglage « ask » par défaut (aucune requête automatique
