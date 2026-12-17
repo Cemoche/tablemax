@@ -261,12 +261,13 @@ const MIGRATIONS: &[&str] = &[
          shown INTEGER NOT NULL DEFAULT 0,
          rebuilt_host TEXT
      );",
-    // 6: the keyring sweep (`keyring_sweep.rs`, #850): when it last ran (one row), and the
+    // 6: the keyring sweep (`keyring_sweep.rs`, #850): when it last ran and where the next run starts (one row), and the
     // ids of connections deleted (or never saved) whose keyring entries may remain. Ids only,
     // never a secret.
     "CREATE TABLE IF NOT EXISTS keyring_sweep(
          id INTEGER PRIMARY KEY CHECK (id = 1),
-         swept_at INTEGER NOT NULL
+         swept_at INTEGER NOT NULL,
+         cursor TEXT
      );
      CREATE TABLE IF NOT EXISTS keyring_leftovers(
          connection_id TEXT PRIMARY KEY,
@@ -1569,6 +1570,8 @@ pub fn save_connection(
         }
     };
     let may_hold = |kind: SecretKind| stored.as_ref().is_none_or(|prev| keeps_in_keyring(prev, kind));
+    // What the next connect would really use (the wording of a restore that left a typed entry).
+    let owns = |kind: SecretKind| stored.as_ref().is_none_or(|prev| owns_in_keyring(prev, kind));
     if !fresh
         && (keeps_db || keeps_ssh)
         && let Some(stored) = &stored
@@ -1638,7 +1641,7 @@ pub fn save_connection(
             // effect or not), so it is not touched, never removed.
             Err(e) => {
                 note_unsaved(store, &cfg.id, fresh, &done);
-                return Err(previous.restore(secrets, &done, fresh, &may_hold, e));
+                return Err(previous.restore(secrets, &done, fresh, &owns, e));
             }
         }
     }
@@ -1646,7 +1649,7 @@ pub fn save_connection(
     // that flag go in one transaction.
     if let Err(e) = store.upsert_checked(&cfg) {
         note_unsaved(store, &cfg.id, fresh, &done);
-        return Err(previous.restore(secrets, &done, fresh, &may_hold, e));
+        return Err(previous.restore(secrets, &done, fresh, &owns, e));
     }
     Ok(cfg)
 }

@@ -118,7 +118,9 @@ pub fn run() {
             };
             app.manage(
                 SessionManager::new(Arc::new(store), Arc::new(KeyringSecretStore), known_hosts)
-                    .with_queries_dir(dir.join("queries")),
+                    .with_queries_dir(dir.join("queries"))
+                    // The daily keyring cleanup, after the first keyring use (`keyring_sweep`).
+                    .with_keyring_sweep(),
             );
             app.manage(close_gate::CloseGate::default());
             app.manage(windows::WindowRegistry::default());
@@ -150,9 +152,6 @@ pub fn run() {
             let main = commands::build_window(app.handle(), &config)?;
             app.state::<windows::WindowRegistry>().opened(main.label());
             commands::apply_window_zoom(&main, &saved);
-            // The keyring cleanup (`keyring_sweep`, at most once a day): a spawned task, after
-            // the window exists, that never delays or fails the start.
-            start_keyring_sweep(app.handle().clone());
             // On macOS the Dock's Quit, Apple events, log out, restart and shut down ask the
             // pages first, as ⌘Q does (`terminate.rs`); elsewhere this does nothing.
             terminate::install(app.handle());
@@ -275,24 +274,6 @@ pub fn run() {
         .run(|app, event| {
             on_run_event(app, &event);
         });
-}
-
-/// Runs the keyring cleanup once, in the background; a failure is counted in one line
-/// (never an id or a secret).
-fn start_keyring_sweep(app: tauri::AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        let Some(manager) = app.try_state::<SessionManager>() else { return };
-        if let Some(report) = manager.sweep_keyring().await
-            && (report.failed > 0 || report.cut_short)
-        {
-            stderr::notice(&format!(
-                "tablemax: keyring cleanup: {} of {} removals failed{}",
-                report.failed,
-                report.calls,
-                if report.cut_short { ", stopped early" } else { "" }
-            ));
-        }
-    });
 }
 
 /// The automatic update checks (`updates::run_auto_checks`), with the policy read from the

@@ -24,6 +24,16 @@
 //! row is skipped. Bounded in calls, time and consecutive failures, at most once a day
 //! (`keyring_sweep.swept_at`), run off the start path (`lib.rs`), never fatal; a failure is
 //! counted in one line on stderr, without id or secret.
+//!
+//! When. Not at the start: on Linux, deleting an existing item of a LOCKED Secret Service
+//! collection opens an unlock prompt that nothing bounds. The manager runs the sweep after the
+//! session's first successful keyring use (a save that wrote it, a connect that read it: the
+//! collection is then unlocked by the user's own action). And the identity lock is taken per
+//! entry (re-read the row, delete, release), never across several calls, so a call that
+//! waits on a prompt holds up a connect or a save for that one call only. A build that finds
+//! a `user_version` above what it knows leaves the store alone. The ids of the rows are
+//! visited starting after the last one the previous run reached, so a cap never skips the
+//! same tail.
 
 use std::time::{Duration, Instant};
 
@@ -31,7 +41,7 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::error::{AppResult, ErrorKind};
 use crate::secrets::{SecretKey, SecretKind, SecretStore};
-use crate::store::{ConnectionStore, owns_in_keyring};
+use crate::store::{ConnectionStore, SCHEMA_VERSION, owns_in_keyring};
 
 /// The least time between two sweeps.
 pub const INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
@@ -97,7 +107,7 @@ fn due(last: Option<i64>, now: i64) -> bool {
 
 /// The ids to look at: the leftovers first (known to be orphans), then the rows. The second
 /// part of each pair says whether it is a leftover.
-fn ids(store: &ConnectionStore, now: i64) -> AppResult<Vec<(String, bool)>> {
+fn ids(store: &ConnectionStore, now: i64, after: Option<&str>) -> AppResult<Vec<(String, bool)>> {
     store.with_conn(|conn| {
         conn.execute("DELETE FROM keyring_leftovers WHERE noted_at < ?1", params![now - LEFTOVER_TTL_MS])
             .map_err(sql_err)?;
@@ -109,9 +119,14 @@ fn ids(store: &ConnectionStore, now: i64) -> AppResult<Vec<(String, bool)>> {
             out.push((id.map_err(sql_err)?, true));
         }
         let mut stmt = conn.prepare("SELECT id FROM connections ORDER BY id").map_err(sql_err)?;
+        let mut rows: Vec<String> = Vec::new();
         for id in stmt.query_map([], |r| r.get::<_, String>(0)).map_err(sql_err)? {
-            out.push((id.map_err(sql_err)?, false));
+            rows.push(id.map_err(sql_err)?);
         }
+        // Start after the last id the previous run reached.
+        let split = after.map_or(0, |a| rows.partition_point(|id| id.as_str() <= a));
+        rows.rotate_left(split);
+        out.extend(rows.into_iter().map(|id| (id, false)));
         Ok(out)
     })
 }
@@ -132,37 +147,48 @@ pub fn sweep_if_due<G>(
     if store.ensure_writable().is_err() || !secrets.available() {
         return report;
     }
-    let last = store
+    // A newer build's store: its tables are not ours to read or write.
+    let version = store.with_conn(|c| c.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).map_err(sql_err));
+    if version.map_or(true, |v| v > SCHEMA_VERSION) {
+        return report;
+    }
+    let (last, cursor) = store
         .with_conn(|c| {
-            c.query_row("SELECT swept_at FROM keyring_sweep WHERE id = 1", [], |r| r.get::<_, i64>(0))
-                .optional()
-                .map_err(sql_err)
+            c.query_row("SELECT swept_at, cursor FROM keyring_sweep WHERE id = 1", [], |r| {
+                Ok((Some(r.get::<_, i64>(0)?), r.get::<_, Option<String>>(1)?))
+            })
+            .optional()
+            .map_err(sql_err)
         })
-        .unwrap_or(None);
+        .unwrap_or(None)
+        .unwrap_or((None, None));
     if !due(last, now) {
         return report;
     }
-    let Ok(ids) = ids(store, now) else { return report };
+    let Ok(ids) = ids(store, now, cursor.as_deref()) else { return report };
     report.ran = true;
     let started = Instant::now();
     let mut in_a_row = 0usize;
+    let mut reached: Option<String> = None;
     'ids: for (id, leftover) in ids {
-        let _guard = lock();
-        // Decided from the row as it is now, under the lock: a save in progress is waited for.
-        let row = match store.get(&id) {
-            Ok(cfg) => Some(cfg),
-            Err(e) if e.kind == ErrorKind::NotFound => None,
-            // A row that cannot be read may hold anything: nothing of it is deleted.
-            Err(_) => continue,
-        };
         let mut all_gone = true;
         for kind in SecretKind::ALL {
-            if row.as_ref().is_some_and(|cfg| owns_in_keyring(cfg, kind)) {
-                continue;
-            }
             if report.calls >= limits.calls || started.elapsed() >= limits.time || in_a_row >= limits.failures_in_a_row {
                 report.cut_short = true;
                 break 'ids;
+            }
+            // One entry at a time under the lock, decided from the row as it is now (a save in
+            // progress is waited for, and one that just finished is seen); released before
+            // the next, so a delete that waits on a prompt holds up one connect, not a run.
+            let _guard = lock();
+            let row = match store.get(&id) {
+                Ok(cfg) => Some(cfg),
+                Err(e) if e.kind == ErrorKind::NotFound => None,
+                // A row that cannot be read may hold anything: nothing of it is deleted.
+                Err(_) => continue,
+            };
+            if row.as_ref().is_some_and(|cfg| owns_in_keyring(cfg, kind)) {
+                continue;
             }
             report.calls += 1;
             // Delete only, never a read; a missing entry is a success.
@@ -179,12 +205,17 @@ pub fn sweep_if_due<G>(
                 c.execute("DELETE FROM keyring_leftovers WHERE connection_id = ?1", params![id]).map_err(sql_err)
             });
         }
+        if !leftover {
+            reached = Some(id);
+        }
     }
+    // A run that was cut short goes on after the last row it finished; a complete one starts over.
+    let cursor = if report.cut_short { reached } else { None };
     let _ = store.with_conn(|c| {
         c.execute(
-            "INSERT INTO keyring_sweep(id, swept_at) VALUES(1, ?1)
-             ON CONFLICT(id) DO UPDATE SET swept_at = excluded.swept_at",
-            params![now],
+            "INSERT INTO keyring_sweep(id, swept_at, cursor) VALUES(1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET swept_at = excluded.swept_at, cursor = excluded.cursor",
+            params![now, cursor],
         )
         .map_err(sql_err)
     });
@@ -503,15 +534,91 @@ mod tests {
     }
 
     #[test]
-    fn it_waits_for_the_identity_lock_of_a_save_for_each_id() {
+    fn each_entry_is_decided_from_the_row_as_it_is_under_the_lock() {
         let dir = tempfile::tempdir().unwrap();
         let (store, sec) = (open(&dir), Spy::default());
         row(&store, &cfg("a", PasswordMode::Ask));
         row(&store, &cfg("b", PasswordMode::Ask));
+        sec.put("a", DB);
+        sec.put("b", DB);
         let taken = Mutex::new(0usize);
+        // While the lock is held for the first entry of "a", a save switches "a" to Keyring.
         sweep_if_due(&store, &sec, 2 * DAY, &LIMITS, || {
-            *taken.lock().unwrap() += 1;
+            let mut n = taken.lock().unwrap();
+            *n += 1;
+            if *n == 1 {
+                row(&store, &cfg("a", PasswordMode::Keyring));
+            }
         });
-        assert_eq!(*taken.lock().unwrap(), 2);
+        // One lock per entry (3 kinds x 2 ids), and the entry the row now holds is kept.
+        assert_eq!(*taken.lock().unwrap(), 6);
+        assert!(sec.has("a", DB), "a row that now holds it is never swept");
+        assert!(!sec.has("b", DB));
+    }
+
+    #[test]
+    fn a_degraded_store_is_not_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.db");
+        std::fs::write(&path, vec![0x5a; 4096]).unwrap();
+        let store = ConnectionStore::open_or_degraded(&path).unwrap();
+        assert!(store.problem().is_some());
+        let sec = Spy::default();
+        sec.put("x", DB);
+        let report = sweep(&store, &sec, 9 * DAY);
+        assert_eq!(report, Report::default());
+        assert_eq!(sec.calls(), 0);
+    }
+
+    #[test]
+    fn a_store_of_a_newer_build_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, sec) = (open(&dir), Spy::default());
+        row(&store, &cfg("ask", PasswordMode::Ask));
+        store.with_conn(|c| c.pragma_update(None, "user_version", SCHEMA_VERSION + 1).map_err(sql_err)).unwrap();
+        assert!(!sweep(&store, &sec, 9 * DAY).ran);
+        assert_eq!(sec.calls(), 0);
+    }
+
+    #[test]
+    fn what_each_kind_of_row_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, sec) = (open(&dir), Spy::default());
+        // SSH key auth in keyring mode keeps the passphrase (and nothing else of SSH).
+        row(&store, &with_ssh(cfg("key", PasswordMode::Ask), SshAuth::Key, PasswordMode::Keyring));
+        // SSH agent: no SSH secret at all.
+        row(&store, &with_ssh(cfg("agent", PasswordMode::Ask), SshAuth::Agent, PasswordMode::None));
+        // A server connection in None mode: no DB password.
+        row(&store, &cfg("none", PasswordMode::None));
+        for id in ["key", "agent", "none"] {
+            for kind in SecretKind::ALL {
+                sec.put(id, kind);
+            }
+        }
+        sweep(&store, &sec, 2 * DAY);
+        assert!(sec.has("key", SSHK));
+        assert!(!sec.has("key", SSHP) && !sec.has("key", DB));
+        for kind in SecretKind::ALL {
+            assert!(!sec.has("agent", kind) && !sec.has("none", kind), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_cut_short_run_goes_on_after_the_last_row_it_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, sec) = (open(&dir), Spy::default());
+        for n in 0..6 {
+            let id = format!("a{n}");
+            row(&store, &cfg(&id, PasswordMode::Ask));
+            sec.put(&id, DB);
+        }
+        // Three kinds per row: 6 calls cover two rows.
+        let limits = Limits { calls: 6, ..LIMITS };
+        assert!(sweep_if_due(&store, &sec, 2 * DAY, &limits, || ()).cut_short);
+        assert!(!sec.has("a0", DB) && !sec.has("a1", DB) && sec.has("a2", DB));
+        sweep_if_due(&store, &sec, 4 * DAY, &limits, || ());
+        assert!(!sec.has("a2", DB) && !sec.has("a3", DB) && sec.has("a4", DB));
+        sweep_if_due(&store, &sec, 6 * DAY, &limits, || ());
+        assert!(!sec.has("a4", DB) && !sec.has("a5", DB));
     }
 }
