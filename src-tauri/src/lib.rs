@@ -134,6 +134,9 @@ pub fn run() {
             ));
             app.manage(updates.clone());
             start_auto_checks(app.handle().clone(), updates, dir.join("settings.json"));
+            // Debug builds only: the end-to-end update test (`updates::e2e`, `TABLEMAX_UPDATE_E2E=1`).
+            #[cfg(debug_assertions)]
+            updates::e2e::start_if_asked(app.handle(), &dir);
             // The main window, built here rather than by Tauri (`"create": false`), last so
             // its page finds the state managed: with the saved title bar from its first frame
             // (its page told which, `build_window`) and the saved interface size before the
