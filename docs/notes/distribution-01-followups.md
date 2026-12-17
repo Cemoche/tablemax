@@ -8,11 +8,11 @@ update feature itself.
 
 ## The update key and the release job
 
-- #859 — a separate job that holds the update key and installs only the signer, instead of
-  the `publish` job's full `pnpm install --frozen-lockfile --ignore-scripts` (a follow-up of the
-  security review of #852). Until then the key is protected by the environment `release`
-  (a required reviewer, no administrator bypass, tags `v*` only), pinned pnpm and Node, and
-  `--ignore-scripts`.
+- #859 — done: the job `sign` alone holds the update key (environment `release`: a required
+  reviewer, no administrator bypass, tags `v*` only) and runs only the prebuilt Tauri CLI
+  pinned by version and SHA-256 (`scripts/release-signer.sh`): no Node, pnpm, dependency or
+  apt install. `publish` (no environment) verifies the signatures with minisign before the
+  draft.
 - #857 — the release skill checks the environment's reviewer and the `v*` tag ruleset before
   tagging, and says in step 6 that the publish job waits for approval. Done in the pull
   request of Task 16 when it carries `Closes #857`.
