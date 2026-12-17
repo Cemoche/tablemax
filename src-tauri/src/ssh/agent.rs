@@ -2,8 +2,28 @@
 //!
 //! Where it is depends on the OS. On Unix (Linux; macOS, where launchd provides it) only
 //! `SSH_AUTH_SOCK`. On Windows, `SSH_AUTH_SOCK` when it names a pipe (a Unix-style value
-//! left by Git Bash or Cygwin is ignored), then the pipe of the OpenSSH agent of Windows,
-//! then Pageant. The first agent that answers a request for its identities is used.
+//! left by Git Bash or Cygwin is ignored), then the pipe of the OpenSSH agent service of
+//! Windows. The first agent that answers a request for its identities is used.
+//!
+//! On Windows a pipe is a name anyone may create first, so its server is checked before
+//! anything is sent to it (#455, [`pipe_owner_rule`]): the owner of the pipe object, and the
+//! user of the server process when this process may read it, must be the user,
+//! Administrators or SYSTEM for a pipe `SSH_AUTH_SOCK` names, and SYSTEM or Administrators
+//! (the service, or an elevated process) for the well-known pipe nobody named. A pipe that
+//! fails is refused with an Auth error naming it, and no other agent is tried after it.
+//! A user's own agent on the well-known name (1Password, Bitwarden…) is reached by naming
+//! that pipe in `SSH_AUTH_SOCK`.
+//!
+//! Pageant is not looked for (#455): its window-message transport "connects" with no
+//! Pageant running, old builds answer through shared memory, and the pipe of recent builds
+//! has a per-user name this module does not compute, so none of them can get the owner
+//! check. Pageant 0.75 and later is reached by setting `SSH_AUTH_SOCK` to its pipe (the
+//! one `pageant --openssh-config` writes), and then gets the check like any named pipe.
+//!
+//! Each request to the agent is bounded in time ([`TRY_TIMEOUT`] here, the signature bound
+//! of `ssh::tunnel`), and russh refuses a reply frame over 256 KiB before reading it
+//! (`MAX_AGENT_FRAME_LEN`, the size OpenSSH's own client accepts; pinned by a test of
+//! `ssh::tunnel`).
 //!
 //! Agent authentication only ever moves on to another agent: never to a password, a key
 //! file or anything weaker. Nothing about the keys is logged or put in an error.
@@ -14,9 +34,11 @@ use std::time::Duration;
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::{AgentClient, AgentStream};
 
+#[cfg(any(windows, test))]
+use super::acl::Trustee;
 use crate::error::{AppError, AppResult, ErrorKind};
 
-/// An agent client, whatever its transport (Unix socket, named pipe, Pageant).
+/// An agent client, whatever its transport (Unix socket, named pipe).
 pub type DynAgent = AgentClient<Box<dyn AgentStream + Send + Unpin + 'static>>;
 
 /// The pipe of the OpenSSH agent service of Windows 10 / 11.
@@ -26,8 +48,9 @@ const OPENSSH_PIPE: &str = r"\\.\pipe\openssh-ssh-agent";
 const LOCAL_PIPE_PREFIX: &str = r"\\.\pipe\";
 
 /// Each try (connect, then list the identities) gets this long: a busy pipe or a stuck
-/// agent moves on to the next try instead of holding the connection.
-const TRY_TIMEOUT: Duration = Duration::from_secs(5);
+/// agent moves on to the next try instead of holding the connection. Also the bound of the
+/// identities request a tunnel's authentication makes.
+pub(crate) const TRY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Systems whose agents are looked for differently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,8 +74,10 @@ impl AgentOs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentEndpoint {
     UnixSocket(PathBuf),
+    /// The pipe `SSH_AUTH_SOCK` names: the user chose it.
     NamedPipe(String),
-    Pageant,
+    /// The well-known pipe of the OpenSSH agent service, tried when nobody named it.
+    OpenSshService,
 }
 
 impl AgentEndpoint {
@@ -60,10 +85,57 @@ impl AgentEndpoint {
     fn label(&self) -> &'static str {
         match self {
             AgentEndpoint::NamedPipe(name) if is_openssh_pipe(name) => "OpenSSH agent",
+            AgentEndpoint::OpenSshService => "OpenSSH agent",
             AgentEndpoint::UnixSocket(_) | AgentEndpoint::NamedPipe(_) => "SSH_AUTH_SOCK",
-            AgentEndpoint::Pageant => "Pageant",
         }
     }
+}
+
+/// Who may serve an agent pipe.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PipeServer {
+    /// A pipe `SSH_AUTH_SOCK` names: the user's own agent, an elevated one or the service.
+    Named,
+    /// The well-known pipe nobody named: the OpenSSH agent service only (it runs as
+    /// SYSTEM; what SYSTEM or an elevated process creates may be owned by Administrators).
+    Service,
+}
+
+/// The rule for one SID seen on a pipe's server (owner of the pipe object, user of the
+/// server process): the user may serve only a pipe they named.
+#[cfg(any(windows, test))]
+fn trusted(who: Trustee, server: PipeServer) -> bool {
+    match who {
+        Trustee::System | Trustee::Administrators => true,
+        Trustee::User => server == PipeServer::Named,
+        Trustee::Other => false,
+    }
+}
+
+/// Whether the pipe `name`, whose object is owned by `owner` and whose server process
+/// runs as `process` (`None`: this process may not read it, as for a service), may be
+/// sent agent requests. A refusal is the Auth error that names the pipe.
+#[cfg(any(windows, test))]
+pub(crate) fn pipe_owner_rule(
+    name: &str,
+    server: PipeServer,
+    owner: Trustee,
+    process: Option<Trustee>,
+) -> AppResult<()> {
+    if trusted(owner, server) && process.is_none_or(|p| trusted(p, server)) {
+        return Ok(());
+    }
+    let message = match server {
+        PipeServer::Named => format!(
+            "ssh agent refused: the pipe {name} is not served by you, Administrators or SYSTEM"
+        ),
+        PipeServer::Service => format!(
+            "ssh agent refused: the pipe {name} is not served by the OpenSSH agent service \
+             (if it is your own agent, set SSH_AUTH_SOCK to {name})"
+        ),
+    };
+    Err(AppError::new(ErrorKind::Auth, message))
 }
 
 /// Pipe names are case-insensitive on Windows.
@@ -96,14 +168,13 @@ pub fn agent_endpoints(os: AgentOs, ssh_auth_sock: Option<&OsStr>) -> Vec<AgentE
             .collect(),
         AgentOs::Windows => {
             let pipe = sock.and_then(OsStr::to_str).filter(|s| is_local_pipe(s));
-            let mut endpoints = Vec::with_capacity(3);
+            let mut endpoints = Vec::with_capacity(2);
             if let Some(pipe) = pipe {
                 endpoints.push(AgentEndpoint::NamedPipe(pipe.to_owned()));
             }
             if !pipe.is_some_and(is_openssh_pipe) {
-                endpoints.push(AgentEndpoint::NamedPipe(OPENSSH_PIPE.to_owned()));
+                endpoints.push(AgentEndpoint::OpenSshService);
             }
-            endpoints.push(AgentEndpoint::Pageant);
             endpoints
         }
     }
@@ -121,45 +192,80 @@ fn unavailable(tried: &[AgentEndpoint]) -> AppError {
     AppError::new(ErrorKind::Auth, message)
 }
 
-/// A client on `endpoint`, if something accepts the connection there. An endpoint of the
-/// other system is never listed for this one.
-async fn open(endpoint: &AgentEndpoint) -> Option<DynAgent> {
+/// A client on `endpoint`, if something accepts the connection there (`Ok(None)`: nothing
+/// does). A pipe whose server fails [`pipe_owner_rule`] is an error: nothing was sent to
+/// it. An endpoint of the other system is never listed for this one.
+async fn open(endpoint: &AgentEndpoint) -> AppResult<Option<DynAgent>> {
     match endpoint {
         #[cfg(unix)]
         AgentEndpoint::UnixSocket(path) => {
-            let agent = AgentClient::connect_uds(path).await.ok()?;
-            Some(agent.dynamic())
+            Ok(AgentClient::connect_uds(path).await.ok().map(AgentClient::dynamic))
         }
         #[cfg(windows)]
-        AgentEndpoint::NamedPipe(name) => {
-            let agent = AgentClient::connect_named_pipe(name).await.ok()?;
-            Some(agent.dynamic())
-        }
+        AgentEndpoint::NamedPipe(name) => open_pipe(name, PipeServer::Named).await,
         #[cfg(windows)]
-        AgentEndpoint::Pageant => {
-            let agent = AgentClient::connect_pageant().await.ok()?;
-            Some(agent.dynamic())
-        }
-        _ => None,
+        AgentEndpoint::OpenSshService => open_pipe(OPENSSH_PIPE, PipeServer::Service).await,
+        _ => Ok(None),
     }
 }
 
-/// The agent at `endpoint`, if it lists its identities within [`TRY_TIMEOUT`]. Connecting
-/// is not enough: Pageant's window-message transport "connects" when Pageant is not even
-/// running.
-async fn answering(endpoint: &AgentEndpoint) -> Option<DynAgent> {
-    let probe = async {
-        let mut agent = open(endpoint).await?;
-        agent.request_identities().await.ok()?;
-        Some(agent)
+/// Opens the pipe `name` (waiting while every instance is busy, within the caller's
+/// bound), then checks its server before handing it over.
+#[cfg(windows)]
+async fn open_pipe(name: &str, server: PipeServer) -> AppResult<Option<DynAgent>> {
+    use std::os::windows::io::AsRawHandle;
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    /// `ERROR_PIPE_BUSY`.
+    const PIPE_BUSY: i32 = 231;
+    let pipe = loop {
+        match ClientOptions::new().open(name) {
+            Ok(pipe) => break pipe,
+            Err(e) if e.raw_os_error() == Some(PIPE_BUSY) => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(_) => return Ok(None),
+        }
     };
-    tokio::time::timeout(TRY_TIMEOUT, probe).await.ok().flatten()
+    check_pipe(name, server, pipe.as_raw_handle())?;
+    Ok(Some(AgentClient::connect(pipe).dynamic()))
 }
 
-/// The first of `endpoints` whose agent answers.
+/// [`pipe_owner_rule`] on the opened pipe `handle`. A server that cannot be read is refused.
+#[cfg(windows)]
+pub(crate) fn check_pipe(
+    name: &str,
+    server: PipeServer,
+    handle: std::os::windows::io::RawHandle,
+) -> AppResult<()> {
+    let (owner, process) = super::acl::pipe_server(handle).map_err(|_| {
+        AppError::new(
+            ErrorKind::Auth,
+            format!("ssh agent refused: cannot tell who serves the pipe {name}"),
+        )
+    })?;
+    pipe_owner_rule(name, server, owner, process)
+}
+
+/// The agent at `endpoint`, if it lists its identities within [`TRY_TIMEOUT`] (a refused
+/// pipe is an error). Connecting is not enough: something may accept and never answer.
+async fn answering(endpoint: &AgentEndpoint) -> AppResult<Option<DynAgent>> {
+    let probe = async {
+        let Some(mut agent) = open(endpoint).await? else {
+            return Ok(None);
+        };
+        Ok(agent.request_identities().await.ok().map(|_| agent))
+    };
+    tokio::time::timeout(TRY_TIMEOUT, probe)
+        .await
+        .unwrap_or(Ok(None))
+}
+
+/// The first of `endpoints` whose agent answers. A refused pipe stops the search: its
+/// refusal is what the user must see, not another agent's absence.
 async fn first_answering(endpoints: &[AgentEndpoint]) -> AppResult<DynAgent> {
     for endpoint in endpoints {
-        if let Some(agent) = answering(endpoint).await {
+        if let Some(agent) = answering(endpoint).await? {
             return Ok(agent);
         }
     }
@@ -196,6 +302,8 @@ mod tests {
         AgentEndpoint::NamedPipe(name.into())
     }
 
+    use AgentEndpoint::OpenSshService as Service;
+
     #[test]
     fn unix_uses_ssh_auth_sock_only() {
         assert_eq!(
@@ -211,19 +319,13 @@ mod tests {
     }
 
     #[test]
-    fn windows_order_env_openssh_pageant() {
+    fn windows_order_env_then_openssh_service() {
         assert_eq!(
             agent_endpoints(AgentOs::Windows, Some(OsStr::new(r"\\.\pipe\my-agent"))),
-            vec![
-                pipe(r"\\.\pipe\my-agent"),
-                pipe(r"\\.\pipe\openssh-ssh-agent"),
-                AgentEndpoint::Pageant,
-            ]
+            vec![pipe(r"\\.\pipe\my-agent"), Service]
         );
-        assert_eq!(
-            agent_endpoints(AgentOs::Windows, None),
-            vec![pipe(r"\\.\pipe\openssh-ssh-agent"), AgentEndpoint::Pageant]
-        );
+        // Pageant is not looked for (#455): only through a pipe SSH_AUTH_SOCK names.
+        assert_eq!(agent_endpoints(AgentOs::Windows, None), vec![Service]);
         // Pipe names are case-insensitive on Windows.
         assert_eq!(
             agent_endpoints(AgentOs::Windows, Some(OsStr::new(r"\\.\PIPE\my-agent")))[0],
@@ -236,7 +338,7 @@ mod tests {
         for sock in [r"\\.\pipe\openssh-ssh-agent", r"\\.\pipe\OpenSSH-SSH-Agent"] {
             assert_eq!(
                 agent_endpoints(AgentOs::Windows, Some(OsStr::new(sock))),
-                vec![pipe(sock), AgentEndpoint::Pageant],
+                vec![pipe(sock)],
                 "{sock}"
             );
         }
@@ -252,7 +354,7 @@ mod tests {
         ] {
             assert_eq!(
                 agent_endpoints(AgentOs::Windows, Some(OsStr::new(sock))),
-                vec![pipe(r"\\.\pipe\openssh-ssh-agent"), AgentEndpoint::Pageant],
+                vec![Service],
                 "{sock}"
             );
         }
@@ -275,7 +377,7 @@ mod tests {
         ] {
             assert_eq!(
                 agent_endpoints(AgentOs::Windows, Some(OsStr::new(sock))),
-                vec![pipe(r"\\.\pipe\openssh-ssh-agent"), AgentEndpoint::Pageant],
+                vec![Service],
                 "{sock}"
             );
         }
@@ -305,13 +407,13 @@ mod tests {
         assert_eq!(windows.kind, ErrorKind::Auth);
         assert_eq!(
             windows.message,
-            "ssh agent not available (tried: SSH_AUTH_SOCK, OpenSSH agent, Pageant)"
+            "ssh agent not available (tried: SSH_AUTH_SOCK, OpenSSH agent)"
         );
         // Only what was tried: no SSH_AUTH_SOCK when it did not name a pipe.
         let windows = unavailable(&agent_endpoints(AgentOs::Windows, None));
         assert_eq!(
             windows.message,
-            "ssh agent not available (tried: OpenSSH agent, Pageant)"
+            "ssh agent not available (tried: OpenSSH agent)"
         );
         // The socket path itself is not repeated.
         let unix = unavailable(&agent_endpoints(
@@ -324,6 +426,178 @@ mod tests {
         let unix = unavailable(&agent_endpoints(AgentOs::Unix, None));
         assert_eq!(unix.kind, ErrorKind::Auth);
         assert_eq!(unix.message, "ssh agent not available");
+    }
+
+    // ---- Who may serve an agent pipe (#455) ----
+
+    const NAMED: &str = r"\\.\pipe\my-agent";
+
+    fn rule(server: PipeServer, owner: Trustee, process: Option<Trustee>) -> AppResult<()> {
+        pipe_owner_rule(NAMED, server, owner, process)
+    }
+
+    /// A pipe the user named: served by them, an elevated process or SYSTEM.
+    #[test]
+    fn a_named_pipe_of_the_user_or_the_system_is_accepted() {
+        use Trustee::*;
+        for owner in [User, Administrators, System] {
+            for process in [None, Some(User), Some(Administrators), Some(System)] {
+                assert!(rule(PipeServer::Named, owner, process).is_ok(), "{owner:?} {process:?}");
+            }
+        }
+    }
+
+    /// The well-known pipe nobody named: the service only. The user's own process there
+    /// (a squatter started before the service, or an agent that took the name) is refused.
+    #[test]
+    fn the_well_known_pipe_must_be_the_service() {
+        use Trustee::*;
+        for owner in [System, Administrators] {
+            for process in [None, Some(System), Some(Administrators)] {
+                assert!(rule(PipeServer::Service, owner, process).is_ok(), "{owner:?} {process:?}");
+            }
+        }
+        for (owner, process) in [
+            (User, None),
+            (User, Some(User)),
+            (System, Some(User)),
+            (Administrators, Some(User)),
+        ] {
+            let e = rule(PipeServer::Service, owner, process).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Auth);
+            assert_eq!(
+                e.message,
+                format!(
+                    "ssh agent refused: the pipe {NAMED} is not served by the OpenSSH agent \
+                     service (if it is your own agent, set SSH_AUTH_SOCK to {NAMED})"
+                ),
+                "{owner:?} {process:?}"
+            );
+        }
+    }
+
+    /// Another account, as the owner of the pipe or as its server process, is refused
+    /// whoever named the pipe, with an Auth error naming it.
+    #[test]
+    fn another_account_is_refused_and_named() {
+        use Trustee::*;
+        for server in [PipeServer::Named, PipeServer::Service] {
+            for (owner, process) in [
+                (Other, None),
+                (Other, Some(User)),
+                (Other, Some(System)),
+                (User, Some(Other)),
+                (System, Some(Other)),
+                (Administrators, Some(Other)),
+            ] {
+                let e = rule(server, owner, process).unwrap_err();
+                assert_eq!(e.kind, ErrorKind::Auth, "{server:?} {owner:?} {process:?}");
+                assert!(e.message.contains(NAMED), "{}", e.message);
+            }
+        }
+        assert_eq!(
+            rule(PipeServer::Named, Other, None).unwrap_err().message,
+            format!(
+                "ssh agent refused: the pipe {NAMED} is not served by you, Administrators or SYSTEM"
+            )
+        );
+    }
+
+    /// Real pipes created by this process (CI's "Rust tests on Windows" job): the check
+    /// reads the pipe's server before anything is sent.
+    #[cfg(windows)]
+    mod pipes {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        use std::process::Command;
+        use std::ptr::null_mut;
+
+        use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+        use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+
+        use super::super::*;
+
+        fn unique_name() -> String {
+            format!(r"\\.\pipe\tablemax-test-{}", uuid::Uuid::new_v4())
+        }
+
+        /// The SID of the user running the tests, as text.
+        fn user_sid() -> String {
+            let out = Command::new("whoami").args(["/user", "/fo", "csv", "/nh"]).output().unwrap();
+            let line = String::from_utf8(out.stdout).unwrap();
+            let sid = line.trim().rsplit(',').next().unwrap().trim_matches('"').to_owned();
+            assert!(sid.starts_with("S-1-"), "{line}");
+            sid
+        }
+
+        /// A pipe whose object is owned by the user (as a squatter running as the user
+        /// makes it, elevated or not), the user alone allowed on it.
+        fn user_owned_pipe(name: &str) -> NamedPipeServer {
+            let sid = user_sid();
+            let sddl: Vec<u16> = std::ffi::OsStr::new(&format!("O:{sid}D:P(A;;GA;;;{sid})"))
+                .encode_wide()
+                .chain([0])
+                .collect();
+            let mut sd: *mut c_void = null_mut();
+            // SAFETY: a NUL-terminated SDDL string; `sd` is written on success.
+            let ok = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, null_mut())
+            };
+            assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+            let mut attrs = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd,
+                bInheritHandle: 0,
+            };
+            // SAFETY: `attrs` is a valid SECURITY_ATTRIBUTES for the call.
+            let server = unsafe {
+                ServerOptions::new()
+                    .first_pipe_instance(true)
+                    .create_with_security_attributes_raw(name, (&raw mut attrs).cast())
+            }
+            .unwrap();
+            // SAFETY: allocated by the conversion above, freed once.
+            unsafe { LocalFree(sd) };
+            server
+        }
+
+        /// Squatting the well-known name before the service starts: refused, naming the
+        /// pipe, and nothing read from it.
+        #[tokio::test]
+        async fn a_user_owned_pipe_is_not_the_service() {
+            let name = unique_name();
+            let _server = user_owned_pipe(&name);
+            let e = open_pipe(&name, PipeServer::Service).await.err().expect("refused");
+            assert_eq!(e.kind, ErrorKind::Auth);
+            assert!(e.message.starts_with("ssh agent refused: the pipe "), "{}", e.message);
+            assert!(e.message.contains(&name), "{}", e.message);
+        }
+
+        /// The same pipe named in SSH_AUTH_SOCK is the user's own agent: accepted.
+        #[tokio::test]
+        async fn a_user_owned_pipe_may_be_named() {
+            let name = unique_name();
+            let _server = user_owned_pipe(&name);
+            let agent = open_pipe(&name, PipeServer::Named).await.expect("accepted");
+            assert!(agent.is_some());
+        }
+
+        /// A pipe made with the default security (owned by the user, or by Administrators
+        /// when the tests run elevated) is accepted when named.
+        #[tokio::test]
+        async fn a_default_pipe_of_this_process_may_be_named() {
+            let name = unique_name();
+            let _server = ServerOptions::new().first_pipe_instance(true).create(&name).unwrap();
+            assert!(open_pipe(&name, PipeServer::Named).await.unwrap().is_some());
+        }
+
+        /// No pipe: nothing to refuse, the next agent is tried.
+        #[tokio::test]
+        async fn a_missing_pipe_is_no_agent() {
+            assert!(open_pipe(&unique_name(), PipeServer::Service).await.unwrap().is_none());
+        }
     }
 
     #[test]

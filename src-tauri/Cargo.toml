@@ -119,9 +119,10 @@ socket2 = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 # The owner and the ACL of the SSH config files (ssh/acl.rs, #839): GetSecurityInfo and the SID
-# calls, as OpenSSH for Windows reads them. Already in the tree (0.61, through tauri's
-# dependencies and others): no new crate, only the bindings of these four modules.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
+# calls, as OpenSSH for Windows reads them; who serves an SSH agent pipe (#455:
+# GetNamedPipeServerProcessId). Already in the tree (0.61, through tauri's dependencies and
+# others): no new crate, only the bindings of these five modules.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Pipes", "Win32_System_Threading"] }
 
 [features]
 # Test-only: `Session::schema_graph_limited`, a schema graph read under limits a test
