@@ -663,12 +663,15 @@ export function FilterBar({
           </div>
         )}
         {/* One line of whole hints (#636): what does not fit wraps onto a second line, which
-            the 16 px box hides; a hint is never cut. The tooltip lists them all. */}
+            the 16 px box hides; a hint is never cut. The tooltip lists them all. The line
+            starts with an empty item (its gap taken back), so even the first hint wraps away
+            when it does not fit: a flex line always keeps its first item, however wide. */}
         <p
           data-testid="filter-hints"
           {...tip(hints)}
           className="flex h-4 min-w-0 flex-1 basis-0 flex-wrap gap-x-3 overflow-hidden px-1 text-xs leading-4 text-text-2"
         >
+          <span aria-hidden data-hint-spacer="" className="-mr-3 h-4 w-0 shrink-0" />
           {hintItems.map((text) => (
             <span key={text} data-whole="or-none" className="shrink-0 whitespace-pre">
               {text}

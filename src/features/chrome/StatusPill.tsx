@@ -154,7 +154,7 @@ export function StatusPill({ workspace, connectError = null, onEditConnection }:
         onClick={() => setOpen((o) => !o)}
         onFocus={() => setFocusedRate({ workspaceId: workspace.id, text: rateText })}
         onBlur={() => setFocusedRate(null)}
-        className={`relative flex h-8.5 w-full min-w-0 items-center justify-center gap-2 overflow-hidden rounded-full pl-4 font-mono text-sm font-medium whitespace-nowrap outline-none focus-visible:focus-ring ${counted ? "pr-22" : "pr-4"} ${COLLAPSED_PILL} ${look}`}
+        className={`relative flex h-8.5 w-full min-w-0 items-center justify-center-safe gap-2 overflow-hidden rounded-full pl-4 font-mono text-sm font-medium whitespace-nowrap outline-none focus-visible:focus-ring ${counted ? "pr-22" : "pr-4"} ${COLLAPSED_PILL} ${look}`}
       >
         <span
           data-pill-tag=""
