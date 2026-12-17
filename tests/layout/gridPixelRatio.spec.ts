@@ -60,12 +60,14 @@ function gridCanvases(page: Page): Promise<CanvasSize[]> {
 }
 
 async function expectExactBackingStores(page: Page, scale: number) {
-  expect(await page.evaluate(() => window.devicePixelRatio)).toBe(scale);
+  // Chromium keeps the scale factor as a 32-bit float: 1.2999999523… for 1.3.
+  const dpr = await page.evaluate(() => window.devicePixelRatio);
+  expect(dpr).toBeCloseTo(scale, 5);
   await expect.poll(async () => (await gridCanvases(page)).filter((c) => c.width > 0).length).toBeGreaterThanOrEqual(2);
   for (const c of await gridCanvases(page)) {
     // Layout rounds CSS lengths to 1/64 px: a few hundredths of a device pixel at most.
-    expect(Math.abs(c.width - c.cssWidth * scale), `${c.which}: ${c.width} px wide for ${c.cssWidth} CSS px`).toBeLessThan(0.05);
-    expect(Math.abs(c.height - c.cssHeight * scale), `${c.which}: ${c.height} px high for ${c.cssHeight} CSS px`).toBeLessThan(0.05);
+    expect(Math.abs(c.width - c.cssWidth * dpr), `${c.which}: ${c.width} px wide for ${c.cssWidth} CSS px`).toBeLessThan(0.05);
+    expect(Math.abs(c.height - c.cssHeight * dpr), `${c.which}: ${c.height} px high for ${c.cssHeight} CSS px`).toBeLessThan(0.05);
     expect(Number.isInteger(c.width) && Number.isInteger(c.height)).toBe(true);
   }
 }
