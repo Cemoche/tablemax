@@ -41,7 +41,7 @@
 //!    - SQLite: `PRAGMA query_only = ON` (it stops data writes), then the query.
 //! 4. **always ends the transaction**: `ROLLBACK` after a success, an error, a cancel or a
 //!    failed `BEGIN`. A `ROLLBACK` that a late cancel refused is sent again for up to
-//!    [`ROLLBACK_BOUND`] (another failure: once more); if it still fails, or the whole of
+//!    [`ROLLBACK_BOUND`] (another failure: once more, `driver/retry.rs`); if it still fails, or the whole of
 //!    it gets no reply within [`ROLLBACK_TIMEOUT`] (a stalled link), the session is closed
 //!    (within the same bound) and the call returns `ConnectionLost`. [`run_marked`] tells
 //!    its caller when the query has returned, so the caller's cancel is no longer sent at
@@ -73,7 +73,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use super::{Dialect, Session, StatementOutcome};
+use super::{Dialect, Session, StatementOutcome, retry};
 use crate::boards::{MAX_WIDGET_ROWS, NOT_A_READ, WIDGET_TIMEOUT_SECS};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::safety;
@@ -103,21 +103,9 @@ pub const ROLLBACK_TIMEOUT: Duration = crate::manager::CANCEL_TIMEOUT;
 const ROLLBACK_FAILED: &str = "the read-only transaction could not be rolled back";
 
 /// How long [`rollback`] keeps sending `ROLLBACK` while the server refuses it as
-/// cancelled. A cancel signal that reaches the backend while it waits for the next
-/// command is discarded; a `ROLLBACK` is refused (PostgreSQL 57014, MySQL / MariaDB 1317)
-/// only when the signal is delivered while that `ROLLBACK` runs, and the transaction then
-/// stays open on a link that works. Cancels aimed at the query can do that several times
-/// in a row (#676, #688): up to PostgreSQL 17 one cancel request signals the backend
-/// twice (its pid, then its process group), requests sent just before the query returned
-/// are still on their way, and the user may press Stop again. A time bound, not a count:
-/// what refuses a `ROLLBACK` is requests in flight, which a pause lets arrive and die.
-pub const ROLLBACK_BOUND: Duration = Duration::from_secs(2);
-
-/// Pause after a `ROLLBACK` refused as cancelled, before the next one.
-const ROLLBACK_PAUSE: Duration = Duration::from_millis(10);
-
-/// Other failures of `ROLLBACK` (the link still up) tried before the session is closed.
-const ROLLBACK_OTHER_FAILURES: usize = 2;
+/// cancelled: the shared bound of [`retry::until_through`] (the reasons, #676 and #688,
+/// are in `driver/retry.rs`; the pause and the count of other failures are there too).
+pub use super::retry::INTERRUPTED_BOUND as ROLLBACK_BOUND;
 
 /// MySQL / MariaDB: a plain `ROLLBACK` follows the session's `completion_type`, which can
 /// open a new transaction at once (`CHAIN`) or close the session (`RELEASE`); this one
@@ -376,39 +364,25 @@ async fn query(s: &dyn Session, sql: Option<&str>) -> AppResult<Option<Statement
     }
 }
 
-/// Ends the transaction. A `ROLLBACK` refused as cancelled left it open on a working link:
-/// sent again after [`ROLLBACK_PAUSE`] until it gets through, for up to
-/// [`ROLLBACK_BOUND`]. Any other failure is tried [`ROLLBACK_OTHER_FAILURES`] times; a lost
-/// link is not retried. `ConnectionLost` when the transaction could not be ended: the
+/// Ends the transaction through [`retry::until_through`]: a `ROLLBACK` refused as cancelled
+/// left it open on a working link and is sent again for up to [`ROLLBACK_BOUND`] (counted
+/// from the first refusal); any other failure is tried [`retry::OTHER_FAILURES`] times; a
+/// lost link is not retried. `ConnectionLost` when the transaction could not be ended: the
 /// caller then closes the session. An answered `ROLLBACK` always ends the transaction
 /// (PostgreSQL answers it with ReadyForQuery `I`, MySQL / MariaDB clear
 /// `SERVER_STATUS_IN_TRANS`), so nothing more is checked after it.
 async fn rollback(s: &dyn Session, end: &str) -> AppResult<()> {
-    let deadline = tokio::time::Instant::now() + ROLLBACK_BOUND;
-    let mut failures = 0;
-    let last = loop {
-        let e = match s.execute(end).await {
-            Ok(_) => return Ok(()),
-            Err(e) => e,
-        };
-        match e.kind {
-            ErrorKind::ConnectionLost => break e,
-            ErrorKind::Cancelled if tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(ROLLBACK_PAUSE).await;
-            }
-            ErrorKind::Cancelled => break e,
-            _ => {
-                failures += 1;
-                if failures == ROLLBACK_OTHER_FAILURES {
-                    break e;
-                }
-            }
-        }
-    };
-    Err(AppError::new(
-        ErrorKind::ConnectionLost,
-        format!("{ROLLBACK_FAILED}: {}", last.message),
-    ))
+    let mut link = s;
+    retry::until_through(&mut link, end, |s, sql| {
+        Box::pin(async move { s.execute(sql).await.map(|_| ()) })
+    })
+    .await
+    .map_err(|e| {
+        AppError::new(
+            ErrorKind::ConnectionLost,
+            format!("{ROLLBACK_FAILED}: {}", e.message),
+        )
+    })
 }
 
 /// A widget gets exactly one result set: the first. Its allow-list already refuses
