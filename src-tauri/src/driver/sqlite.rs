@@ -1430,11 +1430,21 @@ mod stream {
     use crate::error::{AppError, AppResult, ErrorKind};
     use crate::value::{CellValue, bytes_whole};
 
-    /// A value for a file: text whole and every byte of a blob.
-    fn whole_cell(v: ValueRef<'_>) -> CellValue {
+    /// A value for a file: text whole and every byte of a blob. Text that is not valid
+    /// UTF-8 (SQLite stores whatever bytes it was given) is refused, naming the column and
+    /// never the value: every format would otherwise write U+FFFD for it, a silent change
+    /// of the data (an SQL file could not replay it as text either).
+    fn whole_cell(v: ValueRef<'_>, column: &str) -> AppResult<CellValue> {
         match v {
-            ValueRef::Blob(b) => bytes_whole(b),
-            v => cell(v, true),
+            ValueRef::Blob(b) => Ok(bytes_whole(b)),
+            ValueRef::Text(t) if std::str::from_utf8(t).is_err() => Err(AppError::new(
+                ErrorKind::Invalid,
+                format!(
+                    "column {column} holds text that is not valid UTF-8: the export would \
+                     change it, so it was stopped"
+                ),
+            )),
+            v => Ok(cell(v, true)),
         }
     }
 
@@ -1459,15 +1469,16 @@ mod stream {
             .collect();
         let n = columns.len();
         let send = |batch: RowBatch| out.blocking_send(batch).map_err(|_| stream_cancelled());
-        send(RowBatch::Columns(columns))?;
+        send(RowBatch::Columns(columns.clone()))?;
         let mut buf = RowBuffer::default();
         let mut rows = prepared
             .query(rusqlite::params_from_iter(stmt.params.iter()))
             .map_err(map_err)?;
         while let Some(row) = rows.next().map_err(map_err)? {
             let mut cells = Vec::with_capacity(n);
-            for i in 0..n {
-                cells.push(whole_cell(row.get_ref(i).map_err(map_err)?));
+            for (i, column) in columns.iter().enumerate() {
+                let value = row.get_ref(i).map_err(map_err)?;
+                cells.push(whole_cell(value, &column.name)?);
             }
             if let Some(batch) = buf.push(cells) {
                 send(batch)?;
@@ -1484,6 +1495,38 @@ mod stream {
             refuse_unless_read(Dialect::Sqlite, &stmt.sql)?;
             let stmt = stmt.clone();
             self.with_conn(move |c| stream_on(c, &stmt, &out)).await
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn run(sql: &str) -> AppResult<u64> {
+            let c = Connection::open_in_memory().unwrap();
+            c.execute_batch(
+                "CREATE TABLE t (id INTEGER, body TEXT);\
+                 INSERT INTO t VALUES (1, 'ok'), (2, CAST(X'C328' AS TEXT)), (3, 'after');",
+            )
+            .unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            let stmt = Statement {
+                sql: sql.into(),
+                params: vec![],
+            };
+            let n = stream_on(&c, &stmt, &RowSender::from(tx));
+            while rx.try_recv().is_ok() {}
+            n
+        }
+
+        #[test]
+        fn text_that_is_not_utf8_stops_the_export() {
+            // Control: the same table without the bad row streams whole.
+            assert_eq!(run("SELECT * FROM t WHERE id <> 2").unwrap(), 2);
+            let e = run("SELECT * FROM t").unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid);
+            assert!(e.message.contains("column body"), "{}", e.message);
+            assert!(e.message.contains("UTF-8"), "{}", e.message);
         }
     }
 }

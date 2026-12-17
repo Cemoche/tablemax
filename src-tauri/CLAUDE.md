@@ -82,7 +82,8 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   bytes (`stream_budget::ByteBudget`, `STREAM_IN_FLIGHT_BYTES`, taken by the driver and given
   back by the file's writer thread once the batch's text is written; a row larger than the
   budget goes alone); reads only, cancellable, and a reader that goes away (channel or
-  budget closed) stops the read on the server.
+  budget closed) stops the read on the server. SQLite text that is not valid UTF-8 stops the
+  export (`Invalid`, naming the column, never the value) instead of becoming U+FFFD (#845).
   `bulk.rs` + `Session::insert_batches` (file imports; no command reaches it yet): rows from
   a bounded channel written by multi-row `INSERT`s in one transaction, all or nothing.
   Values are always bound parameters, names quoted (`sql.rs`), a NUL byte in a name
@@ -117,7 +118,8 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   progress; `PartPaths`: a job's part files, removed at exit), `file.rs` (`FileSink`:
   hidden owner-only `.tablemax-part` file next to the chosen one, blocking writer thread,
   moved only at `commit`: renamed over a file the dialog confirmed replacing, hard-linked
-  otherwise so a file created meanwhile is kept), `dialog.rs` (native save / open dialogs
+  otherwise so a file created meanwhile is kept; `commit` gives up after `COMMIT_TIMEOUT` on
+  a disk that does not answer and tells the writer thread not to move the file, #845), `dialog.rs` (native save / open dialogs
   from Rust, safe suggested names), `formats.rs` (CSV / JSON / INSERT writers), `csv_in.rs`
   (CSV reading), `export.rs` (export of a table, filtered grid, page or selected rows:
   `check` refuses before the dialog, the job reads in one read-only transaction on its own
