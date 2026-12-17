@@ -27,7 +27,8 @@
 //!
 //! `UserKnownHostsFile`, `GlobalKnownHostsFile` and `HostKeyAlias` are read for the host
 //! key check ([`ResolvedHost::host_keys`], #601): every path of the first value, the user
-//! files with `~` and the `UserKnownHostsFile` tokens expanded, the global ones as written.
+//! files with `~` and the `UserKnownHostsFile` tokens expanded, the global ones with `~` only
+//! (ssh.c's `tilde_expand_paths`; `~user` is left as written).
 //!
 //! `HostKeyAlgorithms` is honoured when it restricts ([`restrict_host_key_algorithms`]).
 //! The app always checks the host key and asks about an unknown one, so what would weaken
@@ -218,40 +219,68 @@ fn unsupported_include(arg: &str) -> Option<&'static str> {
     if arg.contains('%') || arg.contains("${") {
         return Some("tokens and environment variables in an Include path are");
     }
-    if arg.contains('[') {
-        return Some("[...] in an Include pattern is");
-    }
-    let dir = arg.rsplit_once('/').map_or("", |(dir, _)| dir);
-    dir.contains(['*', '?']).then_some("a pattern in a directory part of an Include path is")
+    arg.contains('[').then_some("[...] in an Include pattern is")
 }
 
-/// Expands an `Include` argument into the matching files (sorted).
-fn include_paths(arg: &str, home: &Path) -> Vec<PathBuf> {
+/// Most paths one `Include` pattern may match at any one of its path parts.
+const MAX_GLOB_MATCHES: usize = MAX_INCLUDED_FILES;
+/// Most path parts with a wildcard in one `Include` pattern.
+const MAX_GLOB_PARTS: usize = 8;
+/// Most directory entries read to expand one `Include` pattern.
+const MAX_GLOB_ENTRIES: usize = 65_536;
+
+/// Expands an `Include` argument into the matching files (sorted as a whole, like
+/// glob(3)). A `*` / `?` is read in every path part, as OpenSSH's `glob(arg, GLOB_TILDE)`
+/// does; the parts before the last must be directories (a symlink to one is followed, the
+/// number of wildcard parts bounds a loop). `Err` when the pattern is past one of the
+/// bounds above: what it would miss could hold a ProxyJump.
+fn include_paths(arg: &str, home: &Path) -> Result<Vec<PathBuf>, String> {
+    use std::path::Component;
     let expanded = expand_tilde(arg, home);
     let path = if expanded.is_absolute() { expanded } else { home.join(".ssh").join(expanded) };
-    let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
-        return Vec::new();
-    };
-    if !name.contains(['*', '?']) {
-        return vec![path];
+    let parts: Vec<Component> = path.components().collect();
+    let wild = |c: &Component| matches!(c, Component::Normal(n) if n.to_str().is_some_and(|n| n.contains(['*', '?'])));
+    if parts.iter().filter(|c| wild(c)).count() > MAX_GLOB_PARTS {
+        return Err(format!("more than {MAX_GLOB_PARTS} parts with a wildcard in the path are not read"));
     }
-    let Some(dir) = path.parent() else { return Vec::new() };
-    let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        // glob(3): `*` and `?` never match a leading dot (a swap file or `.DS_Store` in
-        // `config.d/` is not read), unless the pattern itself starts with one.
-        .filter(|e| {
-            e.file_name()
-                .to_str()
-                .is_some_and(|n| (!n.starts_with('.') || name.starts_with('.')) && glob_match(&name, n))
-        })
-        .map(|e| e.path())
-        .filter(|p| p.is_file())
-        .collect();
+    let mut entries_left = MAX_GLOB_ENTRIES;
+    let mut found = vec![PathBuf::new()];
+    for (i, part) in parts.iter().enumerate() {
+        let last = i + 1 == parts.len();
+        if !wild(part) {
+            for f in &mut found {
+                f.push(part);
+            }
+            continue;
+        }
+        let Component::Normal(pattern) = part else { unreachable!() };
+        let pattern = pattern.to_string_lossy();
+        let mut next = Vec::new();
+        for dir in &found {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                entries_left = entries_left
+                    .checked_sub(1)
+                    .ok_or_else(|| format!("more than {MAX_GLOB_ENTRIES} directory entries are not read"))?;
+                // glob(3): `*` and `?` never match a leading dot (a swap file or `.DS_Store` in
+                // `config.d/` is not read), unless the pattern itself starts with one.
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                if (name.starts_with('.') && !pattern.starts_with('.')) || !glob_match(&pattern, name) {
+                    continue;
+                }
+                let p = entry.path();
+                if if last { p.is_file() } else { p.is_dir() } {
+                    next.push(p);
+                    if next.len() > MAX_GLOB_MATCHES {
+                        return Err(format!("more than {MAX_GLOB_MATCHES} matches are not read"));
+                    }
+                }
+            }
+        }
+        found = next;
+    }
     found.sort();
-    found
+    Ok(found)
 }
 
 /// The text of a config file: at most [`SSH_CONFIG_MAX`] bytes through one handle, a
@@ -375,8 +404,8 @@ impl Expansion<'_> {
 
     /// Reads the files of one `Include` line under `conds`; false once reading must stop.
     /// What this reader cannot read as ssh does (deeper than [`MAX_INCLUDE_DEPTH`], more
-    /// than [`MAX_INCLUDED_FILES`] files, tokens, `${VAR}`, `[...]` or a glob in a directory
-    /// part) is a `problem`, never skipped: a file it misses could hold a ProxyJump or a
+    /// than [`MAX_INCLUDED_FILES`] files, tokens, `${VAR}` or `[...]`
+    /// is a `problem`, never skipped: a file it misses could hold a ProxyJump or a
     /// HostName. A pattern that matches no file stays silent, as in ssh.
     fn include(&mut self, args: &[String], depth: usize, conds: &[Cond], origin: &Origin) -> bool {
         let at = format!("{} line {}: Include", origin.label, origin.line);
@@ -389,7 +418,14 @@ impl Expansion<'_> {
                 self.problem = Some(format!("{at} \"{arg}\": {why} not supported"));
                 return false;
             }
-            for file in include_paths(arg, self.home) {
+            let files = match include_paths(arg, self.home) {
+                Ok(files) => files,
+                Err(why) => {
+                    self.problem = Some(format!("{at} \"{arg}\": {why}"));
+                    return false;
+                }
+            };
+            for file in files {
                 let canon = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
                 // `seen` holds the files of the current include chain only (cycle guard):
                 // a file reached through two different chains is expanded twice, like ssh.
@@ -719,7 +755,7 @@ impl SshConfigFile {
                 if args == ["none"] {
                     Vec::new()
                 } else {
-                    args.into_iter().filter(|a| a != DEV_NULL).map(PathBuf::from).collect()
+                    args.into_iter().filter(|a| a != DEV_NULL).map(|a| expand_tilde(&a, &self.home)).collect()
                 }
             }),
             alias: key_alias.cloned(),
@@ -1616,7 +1652,6 @@ mod tests {
         std::fs::create_dir(ssh.join("sub")).unwrap();
         std::fs::write(ssh.join("sub").join("config"), "Host a\n  ProxyJump bastion\n").unwrap();
         let table = [
-            ("Include */config\n", "\"*/config\": a pattern in a directory part of an Include path is not supported"),
             ("Include sub/conf[ig]\n", "\"sub/conf[ig]\": [...] in an Include pattern is not supported"),
             ("Include %d/x\n", "\"%d/x\": tokens and environment variables in an Include path are not supported"),
             ("Include ${HOME}/x\n", "\"${HOME}/x\": tokens and environment variables in an Include path are not supported"),
@@ -1636,6 +1671,67 @@ mod tests {
         std::fs::write(ssh.join("config"), "Include n0\n").unwrap();
         let e = load_home(dir.path()).resolve("a").unwrap_err();
         assert_eq!(e.message, format!("cannot read the ssh config: ~/.ssh/n7 line 1: Include: more than {MAX_INCLUDE_DEPTH} levels of Include are not read"));
+    }
+
+    /// A glob in any path component (glob(3)): every directory part, sorted as a whole, a
+    /// hidden directory only when the pattern says so, directories only for the parts before
+    /// the last (checked against OpenSSH's `glob(arg, GLOB_TILDE)` in `readconf.c`).
+    #[test]
+    fn include_globs_expand_in_every_component() {
+        let dir = home_with_config(b"");
+        let ssh = dir.path().join(".ssh");
+        for (d, host) in [("b", "hb"), ("a", "ha"), (".h", "hidden"), ("c1", "hc")] {
+            std::fs::create_dir_all(ssh.join(d).join("sub")).unwrap();
+            std::fs::write(ssh.join(d).join("config"), format!("Host x\n  HostName {host}\n")).unwrap();
+            std::fs::write(ssh.join(d).join("sub").join("f"), format!("Host y\n  HostName {host}\n")).unwrap();
+        }
+        // A plain file in the place of a directory is not descended into.
+        std::fs::write(ssh.join("file"), "Host x\n  HostName plain\n").unwrap();
+        let host = |config: &str, alias: &str| {
+            std::fs::write(ssh.join("config"), config).unwrap();
+            load_home(dir.path()).resolve(alias).unwrap().host_name
+        };
+        // Lexical order of the whole path: `a` first, and first value wins.
+        assert_eq!(host("Include */config\n", "x"), "ha");
+        assert_eq!(host("Include b/*/f\n", "y"), "hb");
+        assert_eq!(host("Include ?/sub/*\n", "y"), "ha");
+        assert_eq!(host("Include c?/s*/f\n", "y"), "hc");
+        // `.h` is read only when the pattern starts with a dot.
+        assert_eq!(host("Include .*/config\n", "x"), "hidden");
+        assert_eq!(host("Include */*/f\n", "y"), "ha");
+        // Absolute, and `~`.
+        let abs = format!("Include {}/.ssh/b*/config\n", dir.path().display());
+        assert_eq!(host(&abs, "x"), "hb");
+        assert_eq!(host("Include ~/.ssh/c*/config\n", "x"), "hc");
+        // Nothing matches: silent.
+        assert_eq!(host("Include zz*/config\n", "x"), "x");
+    }
+
+    /// Expansion is bounded: a symlink loop cannot make it run on, and too many matches
+    /// (or too many wildcard parts) is a refusal, never a silent skip (a file it misses
+    /// could hold a ProxyJump).
+    #[cfg(unix)]
+    #[test]
+    fn include_glob_expansion_is_bounded() {
+        let dir = home_with_config(b"");
+        let ssh = dir.path().join(".ssh");
+        std::fs::create_dir(ssh.join("loop")).unwrap();
+        std::os::unix::fs::symlink(&ssh, ssh.join("loop").join("up")).unwrap();
+        std::fs::write(ssh.join("config"), "Include */*/*/*/*/*/*/x\nHost h\n  Port 7\n").unwrap();
+        assert_eq!(load_home(dir.path()).resolve("h").unwrap().port, 7);
+
+        let many = ssh.join("many");
+        std::fs::create_dir(&many).unwrap();
+        for i in 0..=MAX_GLOB_MATCHES {
+            std::fs::create_dir(many.join(format!("d{i}"))).unwrap();
+        }
+        std::fs::write(ssh.join("config"), "Include many/*/x\n").unwrap();
+        let e = load_home(dir.path()).resolve("h").unwrap_err();
+        assert!(e.message.contains(&format!("more than {MAX_GLOB_MATCHES} matches")), "{}", e.message);
+
+        std::fs::write(ssh.join("config"), format!("Include {}x\n", "*/".repeat(MAX_GLOB_PARTS + 1))).unwrap();
+        let e = load_home(dir.path()).resolve("h").unwrap_err();
+        assert!(e.message.contains("wildcard"), "{}", e.message);
     }
 
     /// `Include` globs like glob(3): `?` too, case-sensitive (checked with `ssh -G`).
@@ -1683,6 +1779,18 @@ mod tests {
         );
         assert_eq!(keys.global_files, Some(vec![PathBuf::from("/etc/ssh/a"), PathBuf::from("/etc/ssh/b")]));
         assert_eq!(keys.alias, None);
+    }
+
+    /// ssh.c runs `tilde_expand_paths` on the global files as well as the user ones
+    /// (OpenSSH `ssh.c`, "Expand ~ in known host file names"); tokens are not expanded.
+    #[test]
+    fn global_known_hosts_files_expand_the_tilde() {
+        let c = SshConfigFile::parse("GlobalKnownHostsFile ~/kh_global ~ /etc/ssh/a ~x/b\n", home());
+        let keys = c.resolve("h").unwrap().host_keys;
+        assert_eq!(
+            keys.global_files,
+            Some(vec![PathBuf::from("/home/u/kh_global"), PathBuf::from("/home/u"), PathBuf::from("/etc/ssh/a"), PathBuf::from("~x/b")])
+        );
     }
 
     #[test]
