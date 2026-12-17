@@ -41,8 +41,15 @@
 //!     `numeric(p,s)` takes no more than `s` decimals, `timestamp(n)` / `time(n)` /
 //!     `interval(n)` no more than `n` fractional digits (6 without a modifier). A domain's
 //!     own modifier is not known here (a domain stays unchecked).
-//!   - SQLite: an integer outside the 64-bit range becomes a lossy REAL in a column of
-//!     INTEGER affinity: refused. Other values keep SQLite's own typing (text stays text).
+//!   - Fractional seconds are counted after the value's LAST `.`, with or without a colon
+//!     (`1.5`, `100000.7`, `20240101T100000.6`, `1.5 seconds` are all fractions to the
+//!     engines). This fails closed: a date written with dots (MySQL's `2024.01.01`) into
+//!     a column without fractional digits is refused too.
+//!   - SQLite, in a column of INTEGER or NUMERIC affinity (its own rules from the declared
+//!     type; never TEXT, BLOB or REAL), after trimming spaces as SQLite does: an integer
+//!     outside the 64-bit range would become a lossy REAL, and so would (NUMERIC affinity)
+//!     a real number of more than 15 significant digits or out of the float range:
+//!     refused. Other values keep SQLite's own typing (text stays text).
 //!
 //!   A refusal names the line and the column, never the value.
 //! - **Messages without values** of our own; a database's own message (which may quote the
@@ -219,8 +226,10 @@ pub enum ValueRule {
     Members { list: Vec<String>, set: bool },
     /// Four digits.
     Year,
-    /// An integer literal within the 64-bit range (SQLite INTEGER affinity).
-    Int64,
+    /// SQLite INTEGER or NUMERIC affinity: a number the column would keep exactly (an
+    /// integer within the 64-bit range; for NUMERIC, a real of at most 15 significant
+    /// digits within the float range). `numeric`: NUMERIC affinity.
+    SqliteNumber { numeric: bool },
 }
 
 /// The text between a type's first `(` and its last `)`.
@@ -307,10 +316,76 @@ pub fn value_rule(d: Dialect, type_name: &str) -> ValueRule {
             },
             _ => ValueRule::Any,
         },
-        // SQLite's rule for INTEGER affinity: the declared type contains "INT".
-        Dialect::Sqlite if ty.contains("int") => ValueRule::Int64,
+        Dialect::Sqlite => match sqlite_affinity(&ty) {
+            Affinity::Integer => ValueRule::SqliteNumber { numeric: false },
+            Affinity::Numeric => ValueRule::SqliteNumber { numeric: true },
+            Affinity::Other => ValueRule::Any,
+        },
         _ => ValueRule::Any,
     }
+}
+
+enum Affinity {
+    Integer,
+    Numeric,
+    /// TEXT, BLOB or REAL.
+    Other,
+}
+
+/// SQLite's affinity of a declared type (its documented rules, in order), lowercased.
+fn sqlite_affinity(ty: &str) -> Affinity {
+    // TEXT (char, clob, text), BLOB (blob or no type), then REAL (real, floa, doub).
+    const OTHER: [&str; 6] = ["char", "clob", "text", "blob", "real", "floa"];
+    if ty.contains("int") {
+        Affinity::Integer
+    } else if ty.trim().is_empty()
+        || OTHER.iter().any(|w| ty.contains(w))
+        || ty.contains("doub")
+    {
+        Affinity::Other
+    } else {
+        Affinity::Numeric
+    }
+}
+
+/// Why SQLite would not keep `text` exactly in a column of INTEGER (`numeric` false) or
+/// NUMERIC affinity.
+fn sqlite_number_refusal(text: &str, numeric: bool) -> Option<String> {
+    let t = text.trim_matches(|c: char| c.is_ascii_whitespace());
+    let unsigned = t.strip_prefix(['+', '-']).unwrap_or(t);
+    let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if all_digits(unsigned) {
+        return t
+            .parse::<i64>()
+            .is_err()
+            .then(|| "outside the 64-bit integer range: it would be rounded".to_string());
+    }
+    // A real literal: digits with at most one `.`, then an optional exponent. Both
+    // affinities convert it; NUMERIC keeps it as a float, so it must survive one.
+    let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((m, e)) => (m, Some(e)),
+        None => (unsigned, None),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mantissa_ok = (int.is_empty() || all_digits(int))
+        && (frac.is_empty() || all_digits(frac))
+        && !(int.is_empty() && frac.is_empty());
+    let exponent_ok = exponent.is_none_or(|e| all_digits(e.strip_prefix(['+', '-']).unwrap_or(e)));
+    if !(mantissa_ok && exponent_ok && numeric) {
+        // Not a number (kept as text), or INTEGER affinity: SQLite keeps a real as a
+        // REAL there only when it is not an exact integer, a float it can hold.
+        return None;
+    }
+    let digits = format!("{int}{frac}");
+    let significant = digits.trim_start_matches('0').trim_end_matches('0');
+    let value: f64 = t.parse().unwrap_or(f64::NAN);
+    if significant.len() > 15 || !value.is_finite() || (value == 0.0 && !significant.is_empty()) {
+        return Some(
+            "more digits or a larger range than the column keeps exactly: it would be rounded"
+                .to_string(),
+        );
+    }
+    None
 }
 
 /// Why `text` does not fit `rule` (never quoting it).
@@ -340,8 +415,9 @@ pub fn rule_refusal(rule: &ValueRule, text: &str) -> Option<String> {
             (!ok).then(|| "a BIT value must be written 0x followed by hex digits".to_string())
         }
         ValueRule::Fraction { digits: keeps } => {
-            let after_colon = &text[text.find(':')?..];
-            let fraction = &after_colon[after_colon.find('.')? + 1..];
+            // After the last `.`, colon or not: every engine reads `1.5`, `100000.7` or
+            // `20240101T100000.6` as a fraction of a second.
+            let fraction = &text[text.rfind('.')? + 1..];
             let written: String = fraction.chars().take_while(char::is_ascii_digit).collect();
             (written.trim_end_matches('0').len() > *keeps as usize).then(|| {
                 format!(
@@ -373,8 +449,7 @@ pub fn rule_refusal(rule: &ValueRule, text: &str) -> Option<String> {
         }
         ValueRule::Year => (!(text.len() == 4 && digits(text)))
             .then(|| "a year must be written with four digits".to_string()),
-        ValueRule::Int64 => (digits(unsigned) && text.parse::<i64>().is_err())
-            .then(|| "outside the 64-bit integer range".to_string()),
+        ValueRule::SqliteNumber { numeric } => sqlite_number_refusal(text, *numeric),
     }
 }
 
@@ -811,6 +886,7 @@ async fn run_job(
 ) {
     let shared: Arc<Job> = Arc::clone(&job);
     let rows = Arc::new(AtomicU64::new(0));
+    let mut claim = Some(claim);
     // Rows inserted before a panic were rolled back with the transaction: a failure
     // reports none (this counter stays 0), whatever the progress said.
     let last = FinalEvent::new(job, sink.clone(), Arc::new(AtomicU64::new(0)));
@@ -849,7 +925,9 @@ async fn run_job(
     let event = match outcome {
         Ok(o) => match o.failure {
             None => {
-                claim.succeeded();
+                if let Some(claim) = claim.take() {
+                    claim.succeeded();
+                }
                 let notes = if o.warnings > 0 {
                     vec![warning_note(o.warnings, &o.warning_samples)]
                 } else {
@@ -869,6 +947,9 @@ async fn run_job(
         }
         Err(e) => failed(0, e),
     };
+    // A failed or cancelled import frees its pick before telling the window: a retry sent
+    // as soon as the event arrives is not refused as running.
+    drop(claim);
     last.send(event);
 }
 
@@ -1145,9 +1226,18 @@ mod tests {
         assert_eq!(value_rule(pg, "interval(2)"), ValueRule::Fraction { digits: 2 });
         assert_eq!(value_rule(pg, "integer"), ValueRule::Any);
         assert_eq!(value_rule(pg, "text"), ValueRule::Any);
-        assert_eq!(value_rule(lite, "INTEGER"), ValueRule::Int64);
-        assert_eq!(value_rule(lite, "BIGINT"), ValueRule::Int64);
-        assert_eq!(value_rule(lite, "TEXT"), ValueRule::Any);
+        let (int, num) = (
+            ValueRule::SqliteNumber { numeric: false },
+            ValueRule::SqliteNumber { numeric: true },
+        );
+        assert_eq!(value_rule(lite, "INTEGER"), int);
+        assert_eq!(value_rule(lite, "BIGINT"), int);
+        assert_eq!(value_rule(lite, "NUMERIC"), num);
+        assert_eq!(value_rule(lite, "DECIMAL(30,0)"), num);
+        assert_eq!(value_rule(lite, "DATETIME"), num);
+        for other in ["TEXT", "VARCHAR(10)", "BLOB", "", "REAL", "FLOAT", "DOUBLE PRECISION"] {
+            assert_eq!(value_rule(lite, other), ValueRule::Any, "{other}");
+        }
 
         let set = &members(&["x", "y", "z"], true);
         for ok in ["", "x", "x,z", "x,y,z", "y"] {
@@ -1162,10 +1252,12 @@ mod tests {
             assert!(rule_refusal(one, bad).is_some(), "{bad}");
         }
         let f0 = &ValueRule::Fraction { digits: 0 };
-        for ok in ["2024-01-01 10:00:00", "10:00:00.000", "2024-01-01", "1.5"] {
+        for ok in ["2024-01-01 10:00:00", "10:00:00.000", "2024-01-01", "100000"] {
             assert_eq!(rule_refusal(f0, ok), None, "{ok}");
         }
-        assert!(rule_refusal(f0, "2024-01-01 10:00:00.6").is_some());
+        for bad in ["2024-01-01 10:00:00.6", "1.5", "100000.7", "20240101T100000.6", "1.5 seconds"] {
+            assert!(rule_refusal(f0, bad).is_some(), "{bad}");
+        }
         let f3 = &ValueRule::Fraction { digits: 3 };
         assert_eq!(rule_refusal(f3, "10:00:00.1230+02"), None);
         assert!(rule_refusal(f3, "10:00:00.1234").is_some());
@@ -1174,12 +1266,23 @@ mod tests {
         for bad in ["69", "+2069", "20690"] {
             assert!(rule_refusal(year, bad).is_some(), "{bad}");
         }
-        let i64r = &ValueRule::Int64;
-        for ok in ["9223372036854775807", "-9223372036854775808", "abc", "1.5"] {
-            assert_eq!(rule_refusal(i64r, ok), None, "{ok}");
+        for ok in ["9223372036854775807", "-9223372036854775808", "abc", "1.5", " 12 "] {
+            assert_eq!(rule_refusal(&int, ok), None, "{ok}");
         }
-        for bad in ["9223372036854775808", "-9223372036854775809", "18446744073709551616"] {
-            assert!(rule_refusal(i64r, bad).is_some(), "{bad}");
+        for bad in [
+            "9223372036854775808",
+            "-9223372036854775809",
+            "18446744073709551616",
+            " 99999999999999999999",
+        ] {
+            assert!(rule_refusal(&int, bad).is_some(), "{bad}");
+            assert!(rule_refusal(&num, bad).is_some(), "{bad}");
+        }
+        for ok in ["123.25", "1e10", ".5", "0.000", "123456789012345", "abc", "1.2.3", "1e"] {
+            assert_eq!(rule_refusal(&num, ok), None, "{ok}");
+        }
+        for bad in ["0.1234567890123456789", "1e400", "1e-400", "1234567890.123456"] {
+            assert!(rule_refusal(&num, bad).is_some(), "{bad}");
         }
     }
 

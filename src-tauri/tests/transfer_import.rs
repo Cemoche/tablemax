@@ -678,7 +678,7 @@ async fn mysql_types_that_would_change_values_are_refused() {
         }
         fx.run(&format!(
             "CREATE TABLE {} (e enum('a','b','c'), s set('x','y'), dt datetime, t time, \
-             ts3 datetime(3), f float(7,2), d double(10,3), y year)",
+             ts3 datetime(3), ts timestamp NULL, f float(7,2), d double(10,3), y year)",
             fx.q("vals")
         ))
         .await;
@@ -692,6 +692,11 @@ async fn mysql_types_that_would_change_values_are_refused() {
             ("dt", "2024-01-01 10:00:00.6"),
             ("t", "10:00:00.6"),
             ("ts3", "2024-01-01 10:00:00.1234"),
+            // Fractions without a colon: seconds, `HHMMSS`, `YYYYMMDDHHMMSS`.
+            ("t", "1.5"),
+            ("t", "100000.7"),
+            ("dt", "20240101100000.6"),
+            ("ts", "20240101100000.6"),
             ("f", "1.23456"),
             ("d", "1.2345"),
             ("y", "69"),
@@ -705,6 +710,8 @@ async fn mysql_types_that_would_change_values_are_refused() {
             ("dt", "2024-01-01 10:00:00"),
             ("t", "10:00:00"),
             ("ts3", "2024-01-01 10:00:00.123"),
+            ("ts", "2024-01-01 10:00:00"),
+            ("t", "100000"),
             ("f", "1.23"),
             ("d", "-1.5"),
             ("y", "2069"),
@@ -724,7 +731,7 @@ async fn pg_modifiers_that_would_round_are_refused() {
         }
         fx.run(&format!(
             "CREATE TABLE {} (n numeric(10,2), ts0 timestamp(0), t3 time(3), ts timestamptz, \
-             iv interval(2))",
+             iv interval(2), iv0 interval(0), t0 time(0))",
             fx.q("vals")
         ))
         .await;
@@ -734,6 +741,10 @@ async fn pg_modifiers_that_would_round_are_refused() {
             ("t3", "10:00:00.1234"),
             ("ts", "2024-01-01 10:00:00.1234567+00"),
             ("iv", "00:00:01.123"),
+            // Fractions without a colon.
+            ("iv0", "1.5 seconds"),
+            ("ts0", "20240101T100000.6"),
+            ("t0", "100000.6"),
         ] {
             refused_value(&fx, "vals", column, value).await;
         }
@@ -743,6 +754,8 @@ async fn pg_modifiers_that_would_round_are_refused() {
             ("t3", "10:00:00.123"),
             ("ts", "2024-01-01 10:00:00.123456+00"),
             ("iv", "00:00:01.12"),
+            ("iv0", "1 second"),
+            ("t0", "100000"),
         ] {
             accepted_value(&fx, "vals", column, value).await;
         }
@@ -756,15 +769,35 @@ async fn sqlite_integer_out_of_range_is_refused() {
         if fx.kind != DriverKind::Sqlite {
             continue;
         }
-        fx.run(&format!("CREATE TABLE {} (n INTEGER, big BIGINT)", fx.q("vals")))
-            .await;
+        fx.run(&format!(
+            "CREATE TABLE {} (n INTEGER, big BIGINT, num NUMERIC, dec DECIMAL(30,0), \
+             r REAL, t TEXT)",
+            fx.q("vals")
+        ))
+        .await;
         for (column, value) in [
             ("n", "18446744073709551616"),
             ("big", "-9223372036854775809"),
+            // SQLite trims spaces before converting.
+            ("n", " 99999999999999999999"),
+            // NUMERIC affinity converts the same way.
+            ("num", "18446744073709551616"),
+            ("dec", "1234567890123456789012345"),
+            ("num", "0.1234567890123456789"),
+            ("num", "1e400"),
         ] {
             refused_value(&fx, "vals", column, value).await;
         }
-        for (column, value) in [("n", "9223372036854775807"), ("big", "-9223372036854775808")] {
+        for (column, value) in [
+            ("n", "9223372036854775807"),
+            ("big", "-9223372036854775808"),
+            ("num", "123.25"),
+            ("dec", "12345"),
+            ("num", "abc"),
+            // TEXT keeps the text; REAL is a float column by declaration.
+            ("t", "18446744073709551616"),
+            ("r", "0.1234567890123456789"),
+        ] {
             accepted_value(&fx, "vals", column, value).await;
         }
     }
