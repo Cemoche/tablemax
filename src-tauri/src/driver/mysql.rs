@@ -2573,17 +2573,19 @@ impl MySession {
             }
             return Err(e);
         }
-        let rows: Vec<IdentityRow> = conn
-            .exec(
-                IDENTITY_SQL,
-                (
-                    guard.object.schema.as_deref().unwrap_or_default(),
-                    guard.object.name.as_str(),
-                ),
-            )
-            .await
-            .map_err(live)?;
-        dml::check_identity(guard, identity_of(&rows).as_deref())
+        let at = (
+            guard.object.schema.as_deref().unwrap_or_default(),
+            guard.object.name.as_str(),
+        );
+        // The same reads as `table_info`'s.
+        let kind: Vec<(String, Option<String>, Option<String>)> =
+            conn.exec(TABLE_KIND_SQL, at).await.map_err(live)?;
+        let Some((_, _, created)) = kind.into_iter().next() else {
+            return dml::check_identity(guard, None);
+        };
+        let rows: Vec<ColumnRow> = conn.exec(COLUMNS_SQL, at).await.map_err(live)?;
+        let found = identity_of(created.as_deref(), &identity_columns(&rows));
+        dml::check_identity(guard, Some(&found))
     }
 
     /// `apply_on` between `START TRANSACTION` and `COMMIT` / `ROLLBACK`, both sent with
@@ -3068,48 +3070,55 @@ const CATALOG_SQL: &str = "SELECT CAST(TABLE_NAME AS CHAR) AS t, CAST(TABLE_TYPE
      WHERE TABLE_SCHEMA = ? AND BINARY TABLE_SCHEMA = BINARY ? \
      ORDER BY BINARY t, pos";
 
-/// What `TableInfo::identity` is made of (#791): the table's `CREATE_TIME` and its columns
-/// (name, type, nullability) in order; no row when the table is gone. MySQL and MariaDB
-/// expose no id of a table to a user without the `PROCESS` privilege (`INNODB_TABLES`), so
-/// this stands for one ([`identity_of`] says what it misses).
-const IDENTITY_SQL: &str = "SELECT CAST(t.CREATE_TIME AS CHAR), CAST(c.COLUMN_NAME AS CHAR), \
-     CAST(c.COLUMN_TYPE AS CHAR), CAST(c.IS_NULLABLE AS CHAR) \
-     FROM information_schema.TABLES t LEFT JOIN information_schema.COLUMNS c \
-     ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME \
-     WHERE t.TABLE_SCHEMA = ? AND t.TABLE_NAME = ? ORDER BY c.ORDINAL_POSITION";
+/// The columns of a table as its identity counts them (#791): name, `COLUMN_TYPE`,
+/// `IS_NULLABLE`, as [`COLUMNS_SQL`] reads them, in definition order.
+type IdentityColumn = (String, String, String);
 
-/// A row of [`IDENTITY_SQL`].
-type IdentityRow = (Option<String>, Option<String>, Option<String>, Option<String>);
-
-/// The identity of a table from the rows of [`IDENTITY_SQL`] (`None`: no rows, the table
-/// is gone): a SHA-256 of them, in hex. A table created again under the same name has
-/// another `CREATE_TIME`, unless it was created in the same second (the column has a
-/// one-second resolution) with the same columns: that re-creation is not seen. Where the
-/// engine keeps no `CREATE_TIME` (it reads NULL) only the column list is compared. An
-/// `ALTER` that changes the column list, or that rebuilds the table (new `CREATE_TIME`),
-/// changes it too: such a commit is refused as if the table had been replaced (the
-/// strict side), while an `ALTER` of anything else (an index, a comment) is not seen.
-fn identity_of(rows: &[IdentityRow]) -> Option<String> {
+/// The identity of a table (`TableInfo::identity`, #791): a SHA-256, in hex, of its
+/// `CREATE_TIME` ([`TABLE_KIND_SQL`]) and its columns ([`IdentityColumn`]). MySQL and
+/// MariaDB expose no id of a table to a user without the `PROCESS` privilege
+/// (`INNODB_TABLES`), so this stands for one, read by the queries `table_info` sends anyway.
+/// A table created again under the same name has another `CREATE_TIME`, unless it was
+/// created in the same second (the column has a one-second resolution) with the same
+/// columns: that re-creation is not seen. Where the engine keeps no `CREATE_TIME` (it
+/// reads NULL) only the columns are compared. An `ALTER` that changes the columns, or that
+/// rebuilds the table (new `CREATE_TIME`), changes it too: such a commit is refused as if
+/// the table had been replaced (the strict side), while an `ALTER` of anything else (an
+/// index, a comment) is not seen.
+fn identity_of(created: Option<&str>, columns: &[IdentityColumn]) -> String {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
-    if rows.is_empty() {
-        return None;
-    }
     // JSON: no two different lists serialize alike.
-    let json = serde_json::to_vec(rows).expect("strings always serialize");
-    Some(
-        Sha256::digest(&json)
-            .iter()
-            .fold(String::with_capacity(64), |mut s, b| {
-                let _ = write!(s, "{b:02x}");
-                s
-            }),
-    )
+    let json = serde_json::to_vec(&(created, columns)).expect("strings always serialize");
+    Sha256::digest(&json)
+        .iter()
+        .fold(String::with_capacity(64), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
 }
 
-/// The type and engine of one object (`table_info`).
-const TABLE_KIND_SQL: &str = "SELECT CAST(TABLE_TYPE AS CHAR), CAST(ENGINE AS CHAR) \
-     FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?";
+/// A row of [`COLUMNS_SQL`].
+type ColumnRow = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+/// The columns of [`COLUMNS_SQL`]'s rows as [`identity_of`] counts them.
+fn identity_columns(rows: &[ColumnRow]) -> Vec<IdentityColumn> {
+    rows.iter()
+        .map(|r| (r.0.clone(), r.1.clone(), r.3.clone()))
+        .collect()
+}
+
+/// The type, engine and creation time of one object (`table_info`).
+const TABLE_KIND_SQL: &str = "SELECT CAST(TABLE_TYPE AS CHAR), CAST(ENGINE AS CHAR), \
+     CAST(CREATE_TIME AS CHAR) FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?";
 
 /// The columns of one table, in definition order (`table_info`).
 const COLUMNS_SQL: &str = "SELECT CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_TYPE AS CHAR), \
@@ -3450,33 +3459,31 @@ impl MySession {
     /// The kind and engine of `db.name` from `information_schema.TABLES`: a table (base,
     /// MariaDB system-versioned or temporary) or a view. Anything else is not found, a
     /// MariaDB SEQUENCE among them (the object list shows none either).
-    async fn kind_of(&self, db: &str, name: &str) -> AppResult<(ObjectKind, Option<String>)> {
-        let rows: Vec<(String, Option<String>)> = self
+    /// The kind, engine and `CREATE_TIME` of an object.
+    async fn kind_of(&self, db: &str, name: &str) -> AppResult<(ObjectKind, Option<String>, Option<String>)> {
+        let rows: Vec<(String, Option<String>, Option<String>)> = self
             .exec_rows(TABLE_KIND_SQL, (db, name))
             .await?;
-        let Some((ty, engine)) = rows.into_iter().next() else {
+        let Some((ty, engine, created)) = rows.into_iter().next() else {
             return Err(object_not_found(db, name));
         };
         match ty.as_str() {
-            "BASE TABLE" | "SYSTEM VERSIONED" | "TEMPORARY" => Ok((ObjectKind::Table, engine)),
-            "VIEW" | "SYSTEM VIEW" => Ok((ObjectKind::View, engine)),
+            "BASE TABLE" | "SYSTEM VERSIONED" | "TEMPORARY" => Ok((ObjectKind::Table, engine, created)),
+            "VIEW" | "SYSTEM VIEW" => Ok((ObjectKind::View, engine, created)),
             _ => Err(object_not_found(db, name)),
         }
     }
 
-    async fn columns_of(&self, db: &str, name: &str) -> AppResult<Vec<ColumnInfo>> {
-        type Row7 = (
-            String,
-            String,
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        );
-        let rows: Vec<Row7> = self
+    /// The columns of a table, and what its identity counts of them ([`identity_columns`]).
+    async fn columns_of(
+        &self,
+        db: &str,
+        name: &str,
+    ) -> AppResult<(Vec<ColumnInfo>, Vec<IdentityColumn>)> {
+        let rows: Vec<ColumnRow> = self
             .exec_rows(COLUMNS_SQL, (db, name))
             .await?;
+        let counted = identity_columns(&rows);
         // MariaDB has no JSON type: JSON is LONGTEXT + CHECK (json_valid(`col`)). Read now,
         // it also replaces the table's entry in the result-decoding cache (under the same
         // lock), so query results follow a structure refresh.
@@ -3498,7 +3505,7 @@ impl MySession {
         } else {
             HashSet::new()
         };
-        Ok(rows
+        let columns = rows
             .into_iter()
             .map(
                 |(col, column_type, data_type, nullable, default, extra, comment)| {
@@ -3522,7 +3529,8 @@ impl MySession {
                     }
                 },
             )
-            .collect())
+            .collect();
+        Ok((columns, counted))
     }
 
     async fn indexes_of(&self, db: &str, name: &str) -> AppResult<Vec<MyIndex>> {
@@ -4484,14 +4492,12 @@ impl Session for MySession {
 
     async fn table_info(&self, obj: &ObjectRef) -> AppResult<TableInfo> {
         let db = self.database_of(obj).await?;
-        let (kind, engine) = self.kind_of(&db, &obj.name).await?;
-        // Before the rest: a change between this and the reads below makes the metadata
-        // newer than the identity, never older (a commit is then refused, never let through).
-        let rows: Vec<IdentityRow> = self
-            .exec_rows(IDENTITY_SQL, (db.as_str(), obj.name.as_str()))
-            .await?;
-        let identity = identity_of(&rows);
-        let columns = self.columns_of(&db, &obj.name).await?;
+        // The creation time first: a change between it and the reads below makes the
+        // metadata newer than the identity, never older (a commit is then refused, never
+        // let through).
+        let (kind, engine, created) = self.kind_of(&db, &obj.name).await?;
+        let (columns, counted) = self.columns_of(&db, &obj.name).await?;
+        let identity = Some(identity_of(created.as_deref(), &counted));
         let indexes = self.indexes_of(&db, &obj.name).await?;
         let primary_key = indexes
             .iter()
@@ -5472,25 +5478,22 @@ mod tests {
     /// nullability, in order; no rows (the table is gone) is none.
     #[test]
     fn identity_of_follows_creation_time_and_columns() {
-        let row = |t: Option<&str>, c: &str, ty: &str, n: &str| -> IdentityRow {
-            (t.map(Into::into), Some(c.into()), Some(ty.into()), Some(n.into()))
-        };
+        let c = |n: &str, ty: &str, null: &str| -> IdentityColumn { (n.into(), ty.into(), null.into()) };
         let t1 = Some("2026-12-17 10:00:00");
-        let base = vec![row(t1, "id", "int", "NO"), row(t1, "v", "varchar(20)", "YES")];
-        let id = identity_of(&base).expect("an identity");
-        assert_eq!(identity_of(&base.clone()), Some(id.clone()));
-        assert_eq!(identity_of(&[]), None);
-        let others = [
-            vec![row(Some("2026-12-17 10:00:01"), "id", "int", "NO"), row(Some("2026-12-17 10:00:01"), "v", "varchar(20)", "YES")],
-            vec![row(None, "id", "int", "NO"), row(None, "v", "varchar(20)", "YES")],
-            vec![row(t1, "id", "int", "NO"), row(t1, "v", "varchar(21)", "YES")],
-            vec![row(t1, "id", "int", "NO"), row(t1, "v", "varchar(20)", "NO")],
-            vec![row(t1, "v", "varchar(20)", "YES"), row(t1, "id", "int", "NO")],
-            vec![row(t1, "id", "int", "NO")],
-            vec![row(t1, "idv", "int", "NO"), row(t1, "", "varchar(20)", "YES")],
+        let base = vec![c("id", "int", "NO"), c("v", "varchar(20)", "YES")];
+        let id = identity_of(t1, &base);
+        assert_eq!(identity_of(t1, &base.clone()), id);
+        let others: [(Option<&str>, Vec<IdentityColumn>); 7] = [
+            (Some("2026-12-17 10:00:01"), base.clone()),
+            (None, base.clone()),
+            (t1, vec![c("id", "int", "NO"), c("v", "varchar(21)", "YES")]),
+            (t1, vec![c("id", "int", "NO"), c("v", "varchar(20)", "NO")]),
+            (t1, vec![c("v", "varchar(20)", "YES"), c("id", "int", "NO")]),
+            (t1, vec![c("id", "int", "NO")]),
+            (t1, vec![c("idv", "int", "NO"), c("", "varchar(20)", "YES")]),
         ];
-        for (i, other) in others.iter().enumerate() {
-            assert_ne!(identity_of(other).as_deref(), Some(id.as_str()), "{i}");
+        for (i, (created, cols)) in others.iter().enumerate() {
+            assert_ne!(identity_of(*created, cols), id, "{i}");
         }
     }
 
