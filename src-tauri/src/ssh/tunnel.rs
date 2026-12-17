@@ -983,6 +983,12 @@ async fn establish(
         let (check, host, port) = (check.clone(), target.host.clone(), target.port);
         blocking(move || Ok(check.host_key_algorithms(&host, port))).await?
     };
+    // A `HostKeyAlgorithms` of the ssh config that restricts the list is honoured.
+    let mut algorithms = preferred_host_key_algorithms(&recorded);
+    if let Some(spec) = &target.host_keys.algorithms {
+        algorithms = crate::ssh::config::restrict_host_key_algorithms(spec, algorithms)
+            .map_err(|reason| AppError::new(ErrorKind::Invalid, reason))?;
+    }
     let refusal = Arc::new(Mutex::new(None));
     let handler = TunnelHandler {
         host: target.host.clone(),
@@ -993,7 +999,7 @@ async fn establish(
     };
     let config = Arc::new(client::Config {
         preferred: russh::Preferred {
-            key: Cow::Owned(preferred_host_key_algorithms(&recorded)),
+            key: Cow::Owned(algorithms),
             ..Default::default()
         },
         inactivity_timeout: None,
