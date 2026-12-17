@@ -85,7 +85,7 @@ pub enum SshAuthMaterial {
         passphrase: Option<String>,
     },
     /// The running agent (`ssh::agent`: `SSH_AUTH_SOCK` on Unix; on Windows also the
-    /// OpenSSH agent's pipe; Pageant through `SSH_AUTH_SOCK`).
+    /// OpenSSH agent's pipe and Pageant's pipe).
     Agent,
 }
 
