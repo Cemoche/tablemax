@@ -296,8 +296,9 @@ fn start_auto_checks(app: tauri::AppHandle, updates: Arc<updates::UpdateManager>
 
 /// What every window event does (`run`'s `on_window_event`; also `tests/macos_terminate.rs`).
 /// Closing a window waits for its page to flush its session (see `close_gate`, one gate per
-/// window); a 2 s fallback closes anyway, unless the page holds the close while it asks
-/// about pending grid changes. The registry follows the open windows and their focus; a
+/// window); a 2 s fallback closes anyway when no page script runs there, and a page that runs
+/// but does not answer gets a native question instead (#795), unless the page holds the close
+/// while it asks about pending grid changes. The registry follows the open windows and their focus; a
 /// destroyed window leaves neither an entry nor a gate behind, and what it held is closed:
 /// its workspaces, SQL sessions, transfers and tunnels.
 pub fn on_window_event<R: tauri::Runtime>(window: &tauri::Window<R>, event: &tauri::WindowEvent) {
@@ -355,9 +356,14 @@ fn releases_the_window(event: tauri::webview::PageLoadEvent) -> bool {
 /// ends uncommitted with its connection), transfers and tunnels are taken out of the manager at once,
 /// before the new page can open anything, then closed in a task, each within its bounds, as
 /// for a destroyed window. Other windows are untouched; a window that holds nothing (its
-/// first page) takes nothing. The page's own `window_ready` comes after and closes what the
+/// first page) takes nothing. Its close gate learns that no page script runs there. The page's own `window_ready` comes after and closes what the
 /// gone page's last requests opened after this.
 pub fn page_started<R: tauri::Runtime>(window: &tauri::Window<R>) {
+    // No script of the new page runs yet: until its `window_ready`, a close of this window
+    // takes the short fallback (#795).
+    if let Some(gate) = window.try_state::<close_gate::CloseGate>() {
+        gate.page_script_gone(window.label());
+    }
     let Some(manager) = window.try_state::<SessionManager>() else {
         return;
     };

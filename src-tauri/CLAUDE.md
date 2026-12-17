@@ -104,6 +104,10 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   host key checks (`known_hosts.rs`: OpenSSH's user and global files as the config sets
   them, `HostKeyAlias`, the app file the only one written; a changed key names its
   `<file>:<line>`, shown to the user, never logged), MongoDB's loopback end of a tunnel (`socks.rs`).
+  `acl.rs`: on Windows the config and every `Include`d file must pass OpenSSH for Windows'
+  owner / ACL rule (owner the user, Administrators or SYSTEM; no write for any other
+  trustee), read through the opened handle with `windows-sys`; the decision is plain data,
+  tested everywhere (#839).
   A tunnel is never a forwarder on a local port (#151, see "Loopback listeners").
 - `relay.rs` — the connections to a server that the app opens itself (`Route`: over TCP
   to count the bytes, or on an SSH channel) and the one-connection relay MySQL needs
