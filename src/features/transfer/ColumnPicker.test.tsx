@@ -2,6 +2,7 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { expect, test } from "vitest";
+import { formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
 import { type ColumnChoice, ColumnPicker } from "./ColumnPicker";
 
@@ -60,4 +61,21 @@ test("toggle_all_none_and_reorder", async () => {
   expect(screen.getByRole("button", { name: S.moveUp("total") })).toHaveAttribute("aria-disabled", "true");
   await user.click(screen.getByRole("button", { name: S.moveDown("id") }));
   expect(order()).toEqual(["total", "odd‮name", "id"]);
+});
+
+test("the hint describes the list, and a move is announced politely", async () => {
+  const user = userEvent.setup();
+  render(
+    <Host
+      start={[
+        { name: "id", checked: true },
+        { name: "total", checked: true },
+      ]}
+    />,
+  );
+  const hint = screen.getByText(S.columnsHint(formatShortcut("Alt+ArrowUp"), formatShortcut("Alt+ArrowDown")));
+  expect(screen.getByRole("list")).toHaveAttribute("aria-describedby", hint.id);
+  await user.click(screen.getByRole("checkbox", { name: "id" }));
+  await user.keyboard("{Alt>}{ArrowDown}{/Alt}");
+  expect(screen.getByRole("status")).toHaveTextContent(S.moved("id", 2, 2));
 });

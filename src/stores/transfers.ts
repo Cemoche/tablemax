@@ -51,6 +51,8 @@ export interface ExportDialogRequest {
   columns: string[];
   /** The columns checked to start with. */
   checked: string[];
+  /** Rows a `page` or `rows` source holds, when known (a page's size is not its count). */
+  rowCount?: number;
   /** A table (not a view): DROP / CREATE TABLE can be written before the INSERTs. */
   tableSource: boolean;
 }

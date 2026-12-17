@@ -317,6 +317,36 @@ test("no_export_entry_on_documents", async () => {
   expect(within(menu).queryByRole("menuitem", { name: M.export })).toBeNull();
 });
 
+test("export_entry_only_where_the_backend_exports", async () => {
+  for (const dialect of ["postgres", "mySql", "sqlite"] as const) {
+    const view = render(<ObjectSidebar workspace={{ ...workspace, dialect }} />);
+    const menu = await openMenu(/orders/);
+    expect(within(menu).getByRole("menuitem", { name: M.export })).toBeTruthy();
+    view.unmount();
+  }
+  for (const dialect of ["sqlServer", "clickHouse"] as const) {
+    const view = render(<ObjectSidebar workspace={{ ...workspace, dialect, capabilities: sqlCapabilities(dialect) }} />);
+    const menu = await openMenu(/orders/);
+    expect(within(menu).queryByRole("menuitem", { name: M.export })).toBeNull();
+    view.unmount();
+  }
+});
+
+test("a late table_info reply of an older Export does not open its window", async () => {
+  __resetTransfersForTests();
+  const answers: Record<string, (v: never) => void> = {};
+  vi.mocked(ipc.tableInfo).mockImplementation(
+    (_w, object) => new Promise((r) => (answers[object.name] = r as never)) as never,
+  );
+  render(<ObjectSidebar workspace={workspace} />);
+  await userEvent.click(within(await openMenu(/orders/)).getByRole("menuitem", { name: M.export }));
+  await userEvent.click(within(await openMenu(/active_users/)).getByRole("menuitem", { name: M.export }));
+  const reply = (name: string) => ({ object: { schema: "public", name }, kind: "table", columns: [{ name: "id" }] }) as never;
+  await act(async () => answers.active_users(reply("active_users")));
+  await act(async () => answers.orders(reply("orders")));
+  expect(useTransfers.getState().dialog).toMatchObject({ title: "active_users" });
+});
+
 test("export_entry_for_tables_and_views", async () => {
   __resetTransfersForTests();
   const columns = (names: string[]) => names.map((name) => ({ name }));

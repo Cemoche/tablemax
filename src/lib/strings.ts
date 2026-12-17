@@ -3115,7 +3115,8 @@ export const strings = {
       scope: "Rows",
       scopeTable: (name: string) => `Every row of ${name}`,
       scopeTableFiltered: (name: string) => `The rows of ${name} that match the filters`,
-      scopePage: (rows: string) => `The page shown (${rows})`,
+      /** `rows`: the page's row count when known; its size is not a count. */
+      scopePage: (rows: string | null) => (rows === null ? "The page shown" : `The page shown (${rows})`),
       scopeRows: (rows: string) => `The selected rows (${rows})`,
       format: "Format",
       formats: { csv: "CSV", json: "JSON", sql: "SQL" },
@@ -3140,7 +3141,9 @@ export const strings = {
       needsTargetTable: "Name the table the INSERTs go to.",
       badRowsPerStatement: "Rows per INSERT must be a whole number between 1 and 1,000.",
       columns: "Columns",
-      columnsHint: "Alt+Up and Alt+Down move the focused column.",
+      columnsHint: (up: string, down: string) => `${up} and ${down} move the focused column.`,
+      /** Announced after a column moved: its new place in the file. */
+      moved: (name: string, position: number, total: number) => `${name} moved to position ${position} of ${total}`,
       selectAll: "All",
       selectNone: "None",
       moveUp: (name: string) => `Move ${name} up`,

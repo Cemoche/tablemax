@@ -21,6 +21,7 @@ import { copyText } from "../sidebar/sqlActions";
 import { collectionTip, tipLabel, useStatsTip } from "../documents/statsTip";
 import { type TreeApi, treeRowHeight, useVirtualTree } from "../sidebar/virtualTree";
 import { StatusText } from "../chrome/StatusText";
+import { exportSupported } from "../transfer/exportSupport";
 
 export { type TreeApi, treeRowHeight };
 
@@ -95,6 +96,8 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
   /** The row last clicked; until another tab is shown, it wins over the active tab's object. */
   const [selected, setSelected] = useState<string | null>(null);
   const tree = useRef<TreeApi | null>(null);
+  /** Counts the Export… requests: a late table_info reply of an older one is dropped. */
+  const exportRequest = useRef(0);
   const { id, currentSchema, database, activeTabId } = workspace;
   const caps = capabilitiesOf(workspace);
   const { match, showTables, showViews } = useSidebar(
@@ -369,15 +372,18 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
           ]
         : []),
       // Import / export (Task 8): every row and every column of the table or view.
-      ...(!caps.documents
+      ...(exportSupported(workspace.dialect) && !caps.documents
         ? [
             {
               label: S.menu.export,
               run: () => {
                 setNotice(null);
+                // Only the latest Export… answers: an older, slower reply is dropped.
+                const request = ++exportRequest.current;
                 ipc
                   .tableInfo(id, ref, false)
                   .then((info) => {
+                    if (request !== exportRequest.current) return;
                     const names = info.columns.map((c) => c.name);
                     useTransfers.getState().openExport({
                       workspaceId: id,
@@ -388,7 +394,7 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
                       tableSource: info.kind === "table",
                     });
                   })
-                  .catch((e: unknown) => setNotice(S.exportFailed(toAppError(e).message)));
+                  .catch((e: unknown) => request === exportRequest.current && setNotice(S.exportFailed(toAppError(e).message)));
               },
             },
           ]

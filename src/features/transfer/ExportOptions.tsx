@@ -2,7 +2,7 @@ import { useId } from "react";
 import { strings } from "../../lib/strings";
 import type { LineBreak } from "../../lib/types";
 import { fieldBaseClass } from "../connections/formStyles";
-import type { CsvPrefs, ExportFormatKind, SqlPrefs } from "./exportPrefs";
+import { type CsvPrefs, type ExportFormatKind, MAX_ROWS_PER_STATEMENT, type SqlPrefs } from "./exportPrefs";
 
 const S = strings.transfer.export;
 
@@ -119,7 +119,7 @@ export function ExportOptions(p: Props) {
           id={`${id}-rows`}
           type="number"
           min={1}
-          max={1000}
+          max={MAX_ROWS_PER_STATEMENT}
           step={1}
           inputMode="numeric"
           className={number}
@@ -144,17 +144,17 @@ export function ExportOptions(p: Props) {
             {S.createTable}
           </label>
           <div className={row}>
-          <label className={row}>
-            <input
-              type="checkbox"
-              className={check}
-              disabled={!p.sql.createTable}
-              aria-describedby={p.sql.createTable ? undefined : `${id}-drop-hint`}
-              checked={p.sql.dropTable}
-              onChange={(e) => set({ dropTable: e.target.checked })}
-            />
-            {S.dropTable}
-          </label>
+            <label className={row}>
+              <input
+                type="checkbox"
+                className={check}
+                disabled={!p.sql.createTable}
+                aria-describedby={p.sql.createTable ? undefined : `${id}-drop-hint`}
+                checked={p.sql.dropTable}
+                onChange={(e) => set({ dropTable: e.target.checked })}
+              />
+              {S.dropTable}
+            </label>
             {!p.sql.createTable && (
               <span id={`${id}-drop-hint`} className="text-text-2">
                 {S.dropNeedsCreate}

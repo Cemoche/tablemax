@@ -1,8 +1,10 @@
 import { ArrowDown, ArrowUp } from "lucide-react";
-import { type KeyboardEvent, useLayoutEffect, useRef } from "react";
+import { type KeyboardEvent, useId, useLayoutEffect, useRef, useState } from "react";
+import { formatShortcut } from "../../lib/platform";
 import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
 import { tip, tipIfCut } from "../../lib/tooltip";
+import { StatusText } from "../chrome/StatusText";
 import { cutText, visibleName } from "../documents/fieldNames";
 
 const S = strings.transfer.export;
@@ -31,6 +33,9 @@ interface Props {
  */
 export function ColumnPicker({ value, onChange }: Props) {
   const listRef = useRef<HTMLUListElement>(null);
+  const hintId = useId();
+  // What a move says to a screen reader: the column's new place in the file.
+  const [announcement, setAnnouncement] = useState("");
   // The column whose box keeps the focus after a keyboard move (its row is re-rendered).
   const refocus = useRef<string | null>(null);
   useLayoutEffect(() => {
@@ -51,6 +56,7 @@ export function ColumnPicker({ value, onChange }: Props) {
     const next = [...value];
     [next[i], next[j]] = [next[j], next[i]];
     onChange(next);
+    setAnnouncement(S.moved(cutText(visibleName(value[i].name), 200), j + 1, value.length));
   };
   const onKey = (i: number) => (e: KeyboardEvent<HTMLInputElement>) => {
     if (!e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
@@ -69,9 +75,12 @@ export function ColumnPicker({ value, onChange }: Props) {
         <button type="button" className={button} onClick={() => setAll(false)}>
           {S.selectNone}
         </button>
-        <p className="text-text-2">{S.columnsHint}</p>
+        <p id={hintId} className="text-text-2">
+          {S.columnsHint(formatShortcut("Alt+ArrowUp"), formatShortcut("Alt+ArrowDown"))}
+        </p>
+        <StatusText text={announcement} srOnly />
       </div>
-      <ul ref={listRef} className="max-h-48 overflow-auto rounded-sm border border-border px-2 py-1">
+      <ul ref={listRef} aria-describedby={hintId} className="max-h-48 overflow-auto rounded-sm border border-border px-2 py-1">
         {value.map((c, i) => {
           const shown = cutText(visibleName(c.name), 200);
           const up = S.moveUp(shown);

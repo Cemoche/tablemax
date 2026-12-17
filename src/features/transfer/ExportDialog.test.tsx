@@ -254,7 +254,7 @@ test("escape is ignored while the save dialog is open", async () => {
   vi.mocked(ipc.exportStart).mockReturnValue(new Promise((r) => (resolve = r)));
   const { onClose } = dialog();
   await user.click(screen.getByRole("button", { name: S.export }));
-  expect(screen.getByRole("status")).toHaveTextContent(S.starting);
+  expect(screen.getAllByRole("status").map((el) => el.textContent)).toContain(S.starting);
   await user.keyboard("{Escape}");
   expect(onClose).not.toHaveBeenCalled();
   await act(async () => resolve(null));
@@ -267,12 +267,28 @@ test("a page and selected rows are summarised and keep their source", async () =
   vi.mocked(ipc.exportStart).mockResolvedValue(null);
   const page = { object: orders, limit: 300, offset: 600, sort: null, filters: [], combine: "and" as const };
   const { view } = dialog(tableRequest({ source: { kind: "page", request: page, columns: [] } }));
-  expect(screen.getByText(S.scopePage(T.rows(300)))).toBeInTheDocument();
+  // The page SIZE is not a row count: no number unless the request says how many rows it holds.
+  expect(screen.getByText(S.scopePage(null))).toBeInTheDocument();
+  expect(screen.queryByText(/300/)).toBeNull();
   await user.click(screen.getByRole("button", { name: S.export }));
   expect(sent().source).toEqual({ kind: "page", request: page, columns: ["id", "total", "note"] });
   view.unmount();
 
+  // The last page of a 612-row table at 300 per page holds 12 rows.
+  const last = dialog(tableRequest({ source: { kind: "page", request: page, columns: [] }, rowCount: 12 }));
+  expect(screen.getByText(S.scopePage(T.rows(12)))).toBeInTheDocument();
+  last.view.unmount();
+
   const keys = [[{ text: "1" }], [{ text: "2" }]] as never;
   dialog(tableRequest({ source: { kind: "rows", object: orders, columns: [], keys } }));
   expect(screen.getByText(S.scopeRows(T.rows(2)))).toBeInTheDocument();
+});
+
+test("when the job starts, focus moves to the progress section's Run in Background button", async () => {
+  const user = userEvent.setup();
+  started();
+  dialog();
+  await user.click(screen.getByRole("button", { name: S.export }));
+  const bg = await screen.findByRole("button", { name: T.runInBackground });
+  await vi.waitFor(() => expect(bg).toHaveFocus());
 });

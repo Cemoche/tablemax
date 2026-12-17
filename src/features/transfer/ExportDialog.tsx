@@ -36,15 +36,15 @@ const FORMATS: { kind: ExportFormatKind; label: string }[] = [
 ];
 
 /** What the window says it exports. `name` is already made visible and cut. */
-function scopeText(source: ExportSource, name: string): string {
+function scopeText(source: ExportSource, name: string, rowCount: number | undefined): string {
   const rows = strings.transfer.rows;
   switch (source.kind) {
     case "table":
       return source.filters.length > 0 ? S.scopeTableFiltered(name) : S.scopeTable(name);
     case "page":
-      return S.scopePage(rows(source.request.limit));
+      return S.scopePage(rowCount === undefined ? null : rows(rowCount));
     case "rows":
-      return S.scopeRows(rows(source.keys.length));
+      return S.scopeRows(rows(rowCount ?? source.keys.length));
   }
 }
 
@@ -88,6 +88,12 @@ export function ExportDialog({ request, onClose }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [jobId, setJobId] = useState<string | null>(null);
   const transfer = useTransfers((s) => (jobId ? s.transfers.find((t) => t.jobId === jobId) : undefined));
+
+  // The Export button unmounts when the job starts: focus goes to the progress section.
+  const progressRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (jobId !== null) progressRef.current?.querySelector("button")?.focus();
+  }, [jobId, transfer !== undefined]);
 
   const live = useRef(true);
   useEffect(() => {
@@ -182,13 +188,15 @@ export function ExportDialog({ request, onClose }: Props) {
           {S.title}
         </h2>
         {transfer ? (
-          <TransferProgress transfer={transfer} onBackground={onClose} onClose={onClose} />
+          <div ref={progressRef}>
+            <TransferProgress transfer={transfer} onBackground={onClose} onClose={onClose} />
+          </div>
         ) : (
           <>
             <section className="flex min-w-0 flex-col gap-1">
               <h3 className="font-medium">{S.scope}</h3>
-              <p className="truncate text-text-2" {...tipIfCut(scopeText(request.source, name))}>
-                {scopeText(request.source, name)}
+              <p className="truncate text-text-2" {...tipIfCut(scopeText(request.source, name, request.rowCount))}>
+                {scopeText(request.source, name, request.rowCount)}
               </p>
             </section>
             <fieldset className="flex min-w-0 flex-col gap-1">
