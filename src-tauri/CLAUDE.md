@@ -168,6 +168,16 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `data_folder_notice` answers every window, every time. A degraded read only adds whole new
   tables, so a migration must only create tables and indexes (a test enforces it). Store write errors go through `data_folder::store_error` (plain read-only / disk-full
   refusals).
+- `setup_failure.rs` (#736) — a start that fails after the data folder (state, window config,
+  main window build, a contained panic in `setup`): `setup` returns `Ok` (an `Err` makes Tauri
+  panic, silently), shows one native message naming the cause (`cause`: a plain function; fixed
+  texts in `src/lib/native-dialogs.json`, `setupFailure`, never a path or an error's text) through
+  the `FailureDialog` seam (`NativeDialog`: rfd, non-blocking on the main thread, no parent),
+  then exits with `EXIT_CODE` (1) once it is dismissed. A failed window build checks the
+  webview's data folder (`check_folder` on `app_local_data_dir`, the folder Tauri gives the
+  webview on Linux and Windows) to name it; it is not checked before the build (WebKitGTK builds
+  its window over an unwritable folder). A new fallible step of `start` maps its error to a
+  `Step` (`tests::the_setup_hook_reports_every_failure`).
 - `boards.rs` — metrics boards: wire types, shared limits (`src/lib/board-limits.json`),
   validation of a whole board (every widget query one read in the connection's dialect
   with the check `board_query` repeats, `check_widget_sql`; bounds, overlaps; SQL Server
