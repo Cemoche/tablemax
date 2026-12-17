@@ -10,8 +10,9 @@
 #       a minisign signature whose trusted comment carries `version:<version>`). Reads the key
 #       from TAURI_SIGNING_PRIVATE_KEY and its password from TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 #       (which must be set, empty for a key without one); never prints either, nor the
-#       signer's own output. The Tauri CLI is node_modules/.bin/tauri, run directly (no
-#       package script); RELEASE_UPDATER_TAURI replaces it in the tests.
+#       signer's own output. The Tauri CLI is RELEASE_UPDATER_TAURI: in release.yml the pinned
+#       cargo-tauri of scripts/release-signer.sh (no Node, no dependency install); a stub in
+#       the tests; node_modules/.bin/tauri, run directly, when unset.
 #   verify <public key> <version> <file>...
 #       the public key as in plugins.updater.pubkey of tauri.conf.json (base64 of a minisign
 #       public key file): `minisign -V` on each file with its <file>.sig, and the signed
@@ -81,7 +82,7 @@ cmd_sign() {
   shift
   check_version "$version"
   if [[ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
-    die "TAURI_SIGNING_PRIVATE_KEY is not set: the updater signing key is a secret of the GitHub environment 'release', given to the publish job only ($README_HINT)"
+    die "TAURI_SIGNING_PRIVATE_KEY is not set: the updater signing key is a secret of the GitHub environment 'release', given to the sign job only ($README_HINT)"
   fi
   if [[ -z "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD+set}" ]]; then
     die "TAURI_SIGNING_PRIVATE_KEY_PASSWORD is not set (empty for a key without a password): a secret of the GitHub environment 'release' ($README_HINT)"
@@ -89,7 +90,7 @@ cmd_sign() {
   for file in "$@"; do
     [[ -f "$file" && ! -L "$file" ]] || die "no such file: $file"
   done
-  [[ -x "$tauri" ]] || die "no Tauri CLI at $tauri (pnpm install --frozen-lockfile first)"
+  [[ -x "$tauri" ]] || die "no Tauri CLI at $tauri (scripts/release-signer.sh install, or pnpm install --frozen-lockfile)"
   for file in "$@"; do
     abs="$(absolute "$file")"
     rm -f -- "$abs.sig"
