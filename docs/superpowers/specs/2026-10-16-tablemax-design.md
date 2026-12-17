@@ -109,6 +109,11 @@ IA, import/export de fichiers (CSV/JSON/SQL/Excel), backup/restore, gestion des 
 liste des process, édition de structure (ALTER via UI), plusieurs fenêtres,
 mise à jour automatique, packaging macOS/Windows.
 
+> Amendement 2026-12-16 (#19, #20, #21) : les paquets Windows et macOS et les mises à jour
+> signées sont faits à l'étape 1 de la distribution (`2026-12-08-tablemax-distribution-design.md`,
+> plan `2026-12-08-tablemax-distribution-01.md`). La mise à jour est opt-in : voir l'amendement
+> du §4. Le `.deb` n'est pas mis à jour par l'app (avis seulement).
+
 > Amendement 2026-12-08 (#17, #268) : la split view (deux volets dans un workspace) est faite à
 > l'étape 1 ; voir `2026-12-08-tablemax-windowing-design.md`, partie A. Les glisser-déposer
 > d'onglets, plus de deux volets et les volets de deux connexions restent à faire (étapes 2 et 3).
@@ -122,6 +127,23 @@ mise à jour automatique, packaging macOS/Windows.
 - Du code, un nom, une icône ou un asset repris de TablePlus.
 - Une app qui charge du contenu distant ou expose plus de permissions Tauri que nécessaire.
 
+> Amendement 2026-12-16 (#19 ; spec de distribution §6) : l'anti-objectif reste entier, avec
+> **une seule exception, nommée** : la vérification et le téléchargement des mises à jour.
+> Ce que cela autorise, et rien d'autre :
+> - un `GET` du manifeste public `https://github.com/Cemoche/tablemax/releases/latest/download/latest.json`
+>   (même adresse pour tout le monde : ni identifiant, ni version de TableMax, ni système, en-têtes
+>   `User-Agent: tauri-plugin-updater/<version>` et `Accept` seulement), puis, seulement après
+>   « Install Update », un `GET` du fichier de la même release ;
+> - fait par le backend Rust, jamais par le webview : la CSP ne change pas, aucune ressource
+>   distante n'est chargée ni affichée (les notes sont du texte brut) ;
+> - **avec l'accord de l'utilisateur** : réglage « ask » par défaut (aucune requête automatique
+>   avant sa réponse à la question du deuxième lancement), « auto » au plus une fois par 24 h,
+>   « off » jamais ; « Check Now » est toujours une action de l'utilisateur ;
+> - un fichier n'est installé que si sa signature (minisign) correspond à la clé publique compilée
+>   dans l'app, vérifiée au téléchargement et à l'installation, et si sa version est plus récente ;
+>   rien ne redémarre sans un geste de l'utilisateur ;
+> - aucune permission Tauri ajoutée : `capabilities/default.json` reste `["core:default"]`.
+> Tout autre appel réseau hors des bases de l'utilisateur reste un échec.
 ## 5. Contraintes
 
 - **Stack imposée** : Tauri 2, React, TypeScript, Rust.
