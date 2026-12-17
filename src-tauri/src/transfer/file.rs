@@ -15,7 +15,9 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -29,6 +31,9 @@ use crate::private_fs;
 pub const CHUNK_BYTES: usize = 64 * 1024;
 /// Pieces waiting for the writer thread.
 pub const CHUNK_QUEUE: usize = 8;
+/// How long [`FileSink::commit`] waits for the writer thread (flush, `sync_all`, move)
+/// before it gives up on a disk that does not answer.
+pub const COMMIT_TIMEOUT: Duration = Duration::from_secs(300);
 const PART_SUFFIX: &str = ".tablemax-part";
 
 /// The part file of `target`: hidden, in the same folder (so the final move stays on one
@@ -50,6 +55,13 @@ fn io_err(what: &str, e: std::io::Error) -> AppError {
 
 fn writer_gone() -> AppError {
     AppError::new(ErrorKind::Io, "the file writer stopped")
+}
+
+fn timed_out() -> AppError {
+    AppError::new(
+        ErrorKind::Io,
+        "could not save the file: the disk did not answer in time, the export was stopped",
+    )
 }
 
 fn cancelled() -> AppError {
@@ -188,6 +200,7 @@ fn write_all(
     part: &Path,
     target: &Path,
     how: Finish,
+    abandoned: &AtomicBool,
 ) -> AppResult<Option<u64>> {
     let mut out = BufWriter::with_capacity(CHUNK_BYTES, file);
     let mut written = 0u64;
@@ -208,6 +221,11 @@ fn write_all(
                 file.sync_all()
                     .map_err(|e| io_err("could not write the file", e))?;
                 drop(file);
+                // The commit gave up on this thread while the disk did not answer: the
+                // export was reported as failed, so the file must not appear now.
+                if abandoned.load(Ordering::SeqCst) {
+                    return Err(timed_out());
+                }
                 finish(part, target, how)?;
                 return Ok(Some(written));
             }
@@ -223,6 +241,8 @@ struct Writer {
     how: Finish,
     parts: PartPaths,
     failure: Arc<Mutex<Option<AppError>>>,
+    /// Set when the commit stopped waiting for this thread.
+    abandoned: Arc<AtomicBool>,
 }
 
 impl Writer {
@@ -230,7 +250,14 @@ impl Writer {
     /// a `write` that finds the channel closed reports it. The part file is gone (moved or
     /// removed) when it returns, and no longer registered on the job.
     fn run(self, file: File, mut rx: mpsc::Receiver<Cmd>) -> AppResult<u64> {
-        let outcome = write_all(file, &mut rx, &self.part, &self.target, self.how);
+        let outcome = write_all(
+            file,
+            &mut rx,
+            &self.part,
+            &self.target,
+            self.how,
+            &self.abandoned,
+        );
         if let Err(e) = &outcome {
             *self.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
         }
@@ -253,6 +280,7 @@ pub struct FileSink {
     tx: mpsc::Sender<Cmd>,
     writer: JoinHandle<AppResult<u64>>,
     failure: Arc<Mutex<Option<AppError>>>,
+    abandoned: Arc<AtomicBool>,
 }
 
 impl FileSink {
@@ -290,18 +318,21 @@ impl FileSink {
         }
         let (tx, rx) = mpsc::channel(CHUNK_QUEUE);
         let failure = Arc::new(Mutex::new(None));
+        let abandoned = Arc::new(AtomicBool::new(false));
         let writer = Writer {
             part,
             target,
             how,
             parts,
             failure: failure.clone(),
+            abandoned: abandoned.clone(),
         };
         let writer = tokio::task::spawn_blocking(move || writer.run(file, rx));
         Ok(FileSink {
             tx,
             writer,
             failure,
+            abandoned,
         })
     }
 
@@ -328,13 +359,33 @@ impl FileSink {
     /// Writes what is queued, flushes, syncs and moves the part file to the chosen name;
     /// returns the bytes written. On error the part file is removed.
     pub async fn commit(self) -> AppResult<u64> {
-        let FileSink { tx, writer, .. } = self;
-        // A closed channel means the writer already failed: its error comes from `writer`.
-        let _ = tx.send(Cmd::Commit).await;
-        drop(tx);
-        writer
-            .await
-            .map_err(AppError::from)?
+        self.commit_within(COMMIT_TIMEOUT).await
+    }
+
+    /// [`Self::commit`], giving up after `limit` (`Io`, "did not answer"): a disk that hangs
+    /// in `sync_all` must not hold the export's final event back for ever. The writer
+    /// thread cannot be stopped; it is told not to move the file if it ever gets there,
+    /// and its part file stays registered on the job (removed at exit).
+    pub async fn commit_within(self, limit: Duration) -> AppResult<u64> {
+        let FileSink {
+            tx,
+            writer,
+            abandoned,
+            ..
+        } = self;
+        let work = async {
+            // A closed channel means the writer already failed: its error comes from `writer`.
+            let _ = tx.send(Cmd::Commit).await;
+            drop(tx);
+            writer.await.map_err(AppError::from)?
+        };
+        match tokio::time::timeout(limit, work).await {
+            Ok(done) => done,
+            Err(_) => {
+                abandoned.store(true, Ordering::SeqCst);
+                Err(timed_out())
+            }
+        }
     }
 
     /// Stops writing and waits until the part file is removed.
@@ -404,6 +455,40 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), "a,b\r\n1,2\r\n");
         assert_eq!(names(dir.path()), vec!["out.csv"]);
         assert!(job.part_paths().list().is_empty(), "no part left to clean up");
+    }
+
+    /// A writer thread stuck in the disk (here: asleep) does not hold `commit` for ever, and
+    /// the file it would move later is not moved.
+    #[tokio::test]
+    async fn commit_gives_up_on_a_hung_disk() {
+        let (tx, mut rx) = mpsc::channel(CHUNK_QUEUE);
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let flag = abandoned.clone();
+        let writer = tokio::task::spawn_blocking(move || {
+            // Takes the commit order, then hangs the way a `sync_all` can.
+            let _ = rx.blocking_recv();
+            std::thread::sleep(Duration::from_millis(600));
+            if flag.load(Ordering::SeqCst) {
+                Err(timed_out())
+            } else {
+                Ok(1)
+            }
+        });
+        let sink = FileSink {
+            tx,
+            writer,
+            failure: Arc::new(Mutex::new(None)),
+            abandoned: abandoned.clone(),
+        };
+        let started = std::time::Instant::now();
+        let e = sink
+            .commit_within(Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Io);
+        assert!(e.message.contains("did not answer"), "{}", e.message);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(abandoned.load(Ordering::SeqCst), "the thread is told");
     }
 
     #[cfg(unix)]
