@@ -179,6 +179,8 @@ export const strings = {
       `TableMax's data file, app.db in ${folder}, is in use by another program. Nothing you change will be saved, and your saved connections may be missing from the list. Once the other program has let go of the file, restart TableMax and your connections are back.`,
     unreadable: (folder: string) =>
       `TableMax could not read its data file, app.db in ${folder}. It did not change your saved connections: they are not shown for now, and come back if the file can be read again and TableMax is restarted. Nothing you change will be saved until then.`,
+    damaged: (folder: string) =>
+      `TableMax's data file, app.db in ${folder}, is damaged. TableMax did not change it and does not read it: your saved connections are not shown, and nothing you change will be saved. TableMax keeps no backup of this file: if you have a copy (from your own backups), put it back in that folder and restart TableMax. Otherwise move app.db out of the folder and restart to start again with an empty list.`,
     dismiss: "Dismiss",
   },
   import: {

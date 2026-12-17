@@ -221,7 +221,7 @@ pub fn show_fallback<R: tauri::Runtime>(app: &tauri::AppHandle<R>, label: &str) 
     let window = window.as_ref().window();
     let action = gate.fallback_then(label, |action| make_calls(&window, action.calls()));
     if let OnFallback::Show { decorate } = action {
-        crate::close_gate::notice(&fallback_notice(label, decorate));
+        crate::stderr::notice(&fallback_notice(label, decorate));
     }
 }
 
