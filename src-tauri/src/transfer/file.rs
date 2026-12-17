@@ -35,6 +35,10 @@ pub const CHUNK_QUEUE: usize = 8;
 /// before it gives up on a disk that does not answer.
 pub const COMMIT_TIMEOUT: Duration = Duration::from_secs(300);
 const PART_SUFFIX: &str = ".tablemax-part";
+/// Most bytes of the target's name the part file's name keeps: the dot, the tag and the
+/// suffix (24 bytes) come on top, and the whole must fit the 255-byte name limit of common
+/// file systems. A name the user typed in the dialog can be longer than that.
+const PART_NAME_BYTES: usize = 200;
 
 /// The part file of `target`: hidden, in the same folder (so the final move stays on one
 /// file system), with a random 8-hex-digit tag.
@@ -44,7 +48,17 @@ pub fn part_path(target: &Path) -> AppResult<PathBuf> {
         .ok_or_else(|| AppError::new(ErrorKind::Invalid, "the chosen file has no name"))?;
     let tag = uuid::Uuid::new_v4().simple().to_string();
     let mut part = OsString::from(".");
-    part.push(name);
+    if name.len() > PART_NAME_BYTES {
+        // Only the hidden part file gets a shorter name; the target keeps the typed one.
+        let lossy = name.to_string_lossy();
+        let mut cut = PART_NAME_BYTES;
+        while !lossy.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        part.push(&lossy[..cut]);
+    } else {
+        part.push(name);
+    }
     part.push(format!(".{}{PART_SUFFIX}", &tag[..8]));
     Ok(target.with_file_name(part))
 }
@@ -435,6 +449,25 @@ mod tests {
             part_path(Path::new("/")).unwrap_err().kind,
             ErrorKind::Invalid
         );
+    }
+
+    /// A name the user typed in the dialog can be as long as the file system allows: the
+    /// hidden part file adds a dot, a tag and a suffix, and must still fit 255 bytes.
+    #[test]
+    fn part_path_of_a_long_name_still_fits_the_file_system() {
+        for name in [
+            format!("{}.csv", "a".repeat(251)),
+            format!("{}.csv", "é".repeat(125)),
+            format!("{}.csv", "😀".repeat(63)),
+        ] {
+            assert!(name.len() > 250, "{}", name.len());
+            let target = Path::new("/d").join(&name);
+            let part = part_path(&target).unwrap();
+            let got = part.file_name().unwrap().to_str().unwrap();
+            assert!(got.len() <= 255, "{} bytes", got.len());
+            assert!(got.starts_with('.') && got.ends_with(PART_SUFFIX), "{got}");
+            assert_eq!(part.parent(), target.parent());
+        }
     }
 
     #[tokio::test]
