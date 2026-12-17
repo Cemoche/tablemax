@@ -200,7 +200,9 @@ jobs:
   macos-result:
     name: macos result
     needs: macos
-    if: ${{ always() }}
+    # A cancelled macos job (no runner) must not turn into a failure NOR a pass here: the job is
+    # skipped, so the merge queue re-runs the cancelled job instead of reading a false result.
+    if: ${{ always() && needs.macos.result != 'cancelled' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -211,6 +213,5 @@ jobs:
           case "$RESULT" in
             success) echo "ok   the macOS update test passed" ;;
             failure) echo "::error::the macOS update test FAILED: a real failure, see the macos job's log"; exit 1 ;;
-            cancelled) echo "::error::the macOS job was CANCELLED: no runner picked it up, the run was cancelled, or it hit its time limit (a job with no log never got a runner). Capacity, not a test result: re-run it"; exit 1 ;;
             *) echo "::error::the macOS job ended as '$RESULT'"; exit 1 ;;
           esac

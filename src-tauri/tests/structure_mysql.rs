@@ -825,6 +825,66 @@ async fn a_plan_for_another_table_is_refused_before_anything_is_sent() {
     }
 }
 
+/// #606: a typed type or default holding a column option the plan never writes (`FIRST`,
+/// `REFERENCES … ON DELETE CASCADE`, `CHECK`) is refused by the preview with the reason
+/// the commit's guard gives, never shown and then refused at commit. Inside a string they
+/// are text: the commit runs exactly the SQL the preview showed.
+#[tokio::test]
+async fn preview_refuses_what_the_commit_guard_refuses() {
+    const OPTION: &str = "a structure commit holds an option the plan never writes";
+    for (url, kind) in targets() {
+        let fx = fixture(&url, kind).await;
+        fx.run("CREATE TABLE t (id int PRIMARY KEY, a int)").await;
+        fx.run("CREATE TABLE p (id int PRIMARY KEY)").await;
+        let before = fx.show("t").await;
+        let ctx = fx.context("t").await;
+        let t = format!("`{}`.`t`", fx.db);
+        let cases = [
+            (
+                add("n", "int FIRST", ColumnDefault::None),
+                "type",
+                format!("ALTER TABLE {t} ADD COLUMN `n` int FIRST NULL"),
+            ),
+            (
+                add("n", "int REFERENCES p (id) ON DELETE CASCADE", ColumnDefault::None),
+                "type",
+                format!("ALTER TABLE {t} ADD COLUMN `n` int REFERENCES p (id) ON DELETE CASCADE NULL"),
+            ),
+            (
+                add("n", "int", expr("0 CHECK (1 > 0)")),
+                "default",
+                format!("ALTER TABLE {t} ADD COLUMN `n` int NULL DEFAULT 0 CHECK (1 > 0)"),
+            ),
+        ];
+        for (op, what, sql) in cases {
+            let e = ddl::plan(&ctx, std::slice::from_ref(&op)).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{kind:?} {op:?}");
+            assert_eq!(e.message, format!("change 0: {what}: {OPTION}"), "{kind:?}");
+            let plan = DdlPlan {
+                statements: vec![sql.clone()],
+                transactional: false,
+                notes: vec![],
+                rebuild: false,
+            };
+            assert_refused(fx.s.apply_ddl(&ctx, &plan).await, OPTION, &sql);
+        }
+        assert_eq!(fx.show("t").await, before, "{kind:?}");
+        // The same words as text: previewed, then run as previewed.
+        let ops = [add("n", "varchar(40)", expr("'FIRST CHECK CASCADE'"))];
+        let (_, preview) = fx.plan("t", &ops).await;
+        let (ctx, plan) = fx.plan("t", &ops).await;
+        assert_eq!(plan.statements, preview.statements, "{kind:?}");
+        let out = fx.s.apply_ddl(&ctx, &plan).await.unwrap();
+        assert!(out.applied && out.error.is_none(), "{kind:?}: {out:?}");
+        fx.run("INSERT INTO t (id) VALUES (1)").await;
+        assert_eq!(
+            text(&fx.value("SELECT n FROM t").await),
+            "FIRST CHECK CASCADE",
+            "{kind:?}"
+        );
+    }
+}
+
 /// Several statements run only when the plan says they are not all or nothing; statement
 /// k failing after k applied is a partial outcome, never "nothing written".
 #[tokio::test]

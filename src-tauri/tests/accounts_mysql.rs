@@ -284,6 +284,17 @@ const COMMON_KEYS: [&str; 10] = [
 
 /// The attribute keys of a server, in order: `defaultRole` on both (another table on
 /// MySQL), `maxStatementTime` on MariaDB only.
+/// What the account itself is told it cannot see on the grant tables it may not read: on
+/// MySQL also who is a member of it (`information_schema` lists only the roles it holds).
+fn own_account_limitations(mariadb: bool) -> Vec<Limitation> {
+    let mut limitations = vec![Limitation::OwnAccountOnly];
+    if !mariadb {
+        limitations.push(Limitation::RolesHidden);
+    }
+    limitations.push(Limitation::RoutinesHidden);
+    limitations
+}
+
 fn all_keys(mariadb: bool) -> Vec<&'static str> {
     let mut keys = COMMON_KEYS.to_vec();
     keys.push("defaultRole");
@@ -685,7 +696,7 @@ async fn restricted_account_sees_itself_only() {
         assert!(detail.members.is_empty());
         assert_eq!(
             detail.limitations,
-            [Limitation::OwnAccountOnly, Limitation::RoutinesHidden]
+            own_account_limitations(server.mariadb)
         );
         assert!(!detail.truncated);
 
@@ -775,7 +786,12 @@ async fn account_table_grant_alone() {
                 admin: false
             }]
         );
-        assert_eq!(detail.limitations, [Limitation::RoutinesHidden]);
+        let expected: &[Limitation] = if server.mariadb {
+            &[Limitation::RoutinesHidden]
+        } else {
+            &[Limitation::RolesHidden, Limitation::RoutinesHidden]
+        };
+        assert_eq!(detail.limitations, expected);
         s.close().await.unwrap();
         server.finish().await;
     })
@@ -1109,7 +1125,7 @@ async fn roles_named_like_the_account_keep_their_own_grants() {
         assert_eq!(detail.member_of, direct, "read by the account itself");
         assert_eq!(
             detail.limitations,
-            [Limitation::OwnAccountOnly, Limitation::RoutinesHidden]
+            own_account_limitations(server.mariadb)
         );
         s.close().await.unwrap();
 
@@ -1206,7 +1222,7 @@ async fn refusals_are_notes_in_any_language() {
         );
         assert_eq!(
             detail.limitations,
-            [Limitation::OwnAccountOnly, Limitation::RoutinesHidden]
+            own_account_limitations(server.mariadb)
         );
         s.close().await.unwrap();
         server.finish().await;
