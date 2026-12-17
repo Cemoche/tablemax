@@ -437,6 +437,13 @@ What these rules do not cover (say it again in a PR that touches them):
   URL is a failure. CI runs them in `.github/workflows/sqlserver.yml` (pull requests that
   touch SQL Server paths), not in the ordinary Backend job. A test that writes creates its
   own schema `t_<random>` in `tablemax_test` and drops it at the end.
+- A PostgreSQL with French messages (`pg16fr`: Debian image, `lc_messages = fr_FR.UTF-8`,
+  `tests/docker/pg-locale`) is NOT in the `TABLEMAX_TEST_PG_URLS` matrix: its URL is
+  `TABLEMAX_TEST_PG_LOCALE_URL` (printed by `scripts/test-dbs.sh env` while it runs). A test
+  that needs a translated server starts with
+  `let Some(url) = common::pg_locale_url() else { return };` and skips with a message
+  without it (`pg_errors_are_classified_on_a_french_server`,
+  `session_timeout_on_a_french_server_is_a_timeout`).
 - Run everything: `pnpm test:rust`. One file, containers already up:
   `eval "$(scripts/test-dbs.sh env)" && cargo test --manifest-path src-tauri/Cargo.toml --test postgres_driver`.
   Unit tests only (no Docker): `cargo test --manifest-path src-tauri/Cargo.toml --lib`.

@@ -65,6 +65,17 @@ pub fn pg_urls() -> Vec<String> {
     urls_from_env("TABLEMAX_TEST_PG_URLS")
 }
 
+/// The PostgreSQL 16 whose server messages are in French (`lc_messages = fr_FR.UTF-8`,
+/// service `pg16fr`), kept out of the `pg_urls()` matrix. `None` (skip, with a message on
+/// stderr) when `TABLEMAX_TEST_PG_LOCALE_URL` is not set: the test returns at once, as with
+/// [`mssql_urls`]. A test starts with
+/// `let Some(url) = common::pg_locale_url() else { return };`.
+pub fn pg_locale_url() -> Option<String> {
+    let var = "TABLEMAX_TEST_PG_LOCALE_URL";
+    let hint = "start the stack with `pnpm test:rust` (scripts/test-dbs.sh up and env)";
+    urls_or_skip_with(var, std::env::var(var).ok().as_deref(), false, hint).map(|mut u| u.remove(0))
+}
+
 pub fn mysql_urls() -> Vec<String> {
     urls_from_env("TABLEMAX_TEST_MYSQL_URLS")
 }
@@ -84,6 +95,18 @@ pub fn mongo_reader_url() -> String {
 /// a skip), or a panic when the server is `required`, so a run that asked for the server
 /// never passes without it.
 pub fn urls_or_skip(var: &str, raw: Option<&str>, required: bool) -> Option<Vec<String>> {
+    let hint = "start SQL Server with `TABLEMAX_TEST_SQLSERVER=1 pnpm test:rust` \
+                (TABLEMAX_TEST_SQLSERVER=1 for scripts/test-dbs.sh up and env)";
+    urls_or_skip_with(var, raw, required, hint)
+}
+
+/// [`urls_or_skip`] with the `hint` that says how to start the server.
+pub fn urls_or_skip_with(
+    var: &str,
+    raw: Option<&str>,
+    required: bool,
+    hint: &str,
+) -> Option<Vec<String>> {
     let urls: Vec<String> = raw
         .unwrap_or_default()
         .split(',')
@@ -94,10 +117,8 @@ pub fn urls_or_skip(var: &str, raw: Option<&str>, required: bool) -> Option<Vec<
     if !urls.is_empty() {
         return Some(urls);
     }
-    let hint = "start SQL Server with `TABLEMAX_TEST_SQLSERVER=1 pnpm test:rust` \
-                (TABLEMAX_TEST_SQLSERVER=1 for scripts/test-dbs.sh up and env)";
     if required {
-        panic!("{var} is not set although SQL Server is required here: {hint}");
+        panic!("{var} is not set although the server is required here: {hint}");
     }
     eprintln!("skipped: {var} is not set; to run this test, {hint}");
     None
