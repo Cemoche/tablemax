@@ -1,5 +1,5 @@
-//! Linux only: the panic boundary (`ipc_boundary`, #579) on the REAL runtime (wry and
-//! WebKitGTK, not `tauri::test`'s mock), with the production composition of the invoke
+//! Linux, Windows and macOS: the panic boundary (`ipc_boundary`, #579) on the REAL runtime
+//! (wry with WebKitGTK, WebView2 or WKWebView, not `tauri::test`'s mock), with the production composition of the invoke
 //! handler (`GuardedCommands::guarded_invoke_handler`: the boundary in front of the window
 //! guard in front of a `generate_handler!` table).
 //!
@@ -14,25 +14,27 @@
 //! callback already answered (Tauri's JS warns "Couldn't find callback id"); whether the
 //! page fell back to `postMessage`.
 //!
-//! Opt-in: it needs a display and WebKitGTK. Run it with
-//! `TABLEMAX_REAL_RUNTIME=1 xvfb-run -a cargo test --test ipc_real_runtime`; without the
-//! variable it prints a skip line and passes. No libtest harness (`harness = false` in
-//! Cargo.toml): GTK needs the main thread, which libtest keeps for itself (same reason as
+//! Opt-in: it needs a display and the system's web view. Run it with
+//! `TABLEMAX_REAL_RUNTIME=1 xvfb-run -a cargo test --test ipc_real_runtime` on Linux (WebKitGTK),
+//! `TABLEMAX_REAL_RUNTIME=1 cargo test --test ipc_real_runtime` from a desktop session on
+//! Windows (WebView2) and macOS (WKWebView); without the variable it prints a skip line and
+//! passes. CI runs it everywhere: the Backend job under Xvfb, the Portability jobs on the
+//! runners' desktop session (#730). No libtest harness (`harness = false` in Cargo.toml): GTK
+//! and AppKit need the main thread, which libtest keeps for itself (same reason as
 //! `macos_terminate.rs`). A failure exits with status 1 and says why.
 //!
-//! Not shown here: WebView2 (Windows) and WKWebView (macOS), a window closed or an app
-//! exiting while a call is pending.
+//! Not shown here: a window closed or an app exiting while a call is pending.
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 fn main() {}
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 fn main() {
-    linux::main();
+    real::main();
 }
 
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+mod real {
     use std::collections::BTreeMap;
     use std::sync::{Mutex, mpsc};
     use std::time::{Duration, Instant};
