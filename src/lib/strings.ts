@@ -890,6 +890,8 @@ export const strings = {
     // #791: the table was dropped and created again (or changed) since the tab read it.
     tableReplaced:
       "This table was dropped and created again, or changed, since this tab read it: nothing was written. Discard the changes to reload it, then make them again.",
+    databaseStructureChanged:
+      "The database's structure changed since this tab read the table (a table, index or view was created, changed or dropped): nothing was written. Discard the changes to reload the table, then make them again.",
     tableNotIdentified:
       "This tab did not record which table its changes were made on: nothing was written. Discard the changes to reload the table, then make them again.",
     otherTableChanges: (table: string) =>

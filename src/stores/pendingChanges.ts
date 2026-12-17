@@ -12,6 +12,7 @@ import {
 import { shownName } from "../features/structure/shownText";
 import {
   isConfirmationRequired,
+  isDatabaseStructureChanged,
   isStructureChanged,
   isTableNotIdentified,
   isTableReplaced,
@@ -77,9 +78,9 @@ export interface PendingTab {
    */
   object: ObjectRef | null;
   /**
-   * The identity (`TableInfo.identity`) of `object` as the grid showed it when the first change
-   * was made (`noteTableIdentity`), sent with the commit: the backend writes nothing when the
-   * table is no longer that one (#791). Absent or null: none known.
+   * The identity of `object` read with the page the first change was made on
+   * (`noteTableIdentity`), sent with the commit: the backend writes nothing when the table is
+   * no longer that one (#791). Absent or null: none known.
    */
   identity?: string | null;
   /**
@@ -196,14 +197,14 @@ export interface TabPlace {
 }
 
 /**
- * The identity (`TableInfo.identity`) of the table each table tab shows, as of the page on
- * screen (`noteTableIdentity`, #791): the first change of the tab binds it.
+ * The identity of the table each table tab shows, read with the page on screen
+ * (`ResultSet.tableIdentity`, `noteTableIdentity`, #791): the first change of the tab binds it.
  */
 const shownTables = new Map<string, { object: ObjectRef; identity: string | null }>();
 
 /**
- * Records which table (`identity`, from its `TableInfo`) the rows `tabId` shows for `object`
- * belong to; null: not known yet. The first change made in the tab binds it, and its commit
+ * Records which table (`identity`, read with the page) the rows `tabId` shows for `object`
+ * belong to; null: none known. The first change made in the tab binds it, and its commit
  * sends it (#791).
  */
 export function noteTableIdentity(tabId: string, object: ObjectRef, identity: string | null): void {
@@ -723,10 +724,17 @@ export const usePendingChanges = create<PendingState>((set, get) => {
         fail(null, strings.grid.commitCancelled);
         return false;
       }
-      if (isTableReplaced(err) || isTableNotIdentified(err)) {
+      const notTheTable = isTableReplaced(err)
+        ? strings.grid.tableReplaced
+        : isDatabaseStructureChanged(err)
+          ? strings.grid.databaseStructureChanged
+          : isTableNotIdentified(err)
+            ? strings.grid.tableNotIdentified
+            : null;
+      if (notTheTable !== null) {
         // Nothing was written; the changes stay (like a commit for another database). The
         // table's metadata is read again, and discarding reloads the page (`discard`).
-        fail(null, isTableReplaced(err) ? strings.grid.tableReplaced : strings.grid.tableNotIdentified);
+        fail(null, notTheTable);
         set((s) => {
           const t = s.tabs[tabId];
           const key = tableKey(workspaceId, object);

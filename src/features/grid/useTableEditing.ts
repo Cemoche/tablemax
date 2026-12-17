@@ -76,23 +76,12 @@ interface Args {
  */
 export function useTableEditing({ workspaceId, tabId, object, result, reload, caps }: Args) {
   const { info, error: infoError } = useTableInfo(workspaceId, object);
-  /**
-   * Which table the rows on screen belong to (#791): the identity of the metadata at hand when
-   * this page arrived, or of the first metadata after it. A later re-read for the same page
-   * never replaces it, so a change binds the table its rows were read from, and a page
-   * reloaded after the table was replaced takes the new one.
-   */
-  const noted = useRef<{ page: ResultSet | null; key: string; identity: string | null } | null>(null);
+  // Which table the rows on screen belong to (#791): the identity read with this page, just
+  // before its rows. The first change made on it binds it.
   useEffect(() => {
-    const key = JSON.stringify([object.schema, object.name]);
-    const identity = info?.identity ?? null;
-    const n = noted.current;
-    if (n === null || n.page !== result || n.key !== key) noted.current = { page: result, key, identity };
-    else if (n.identity === null && identity !== null) noted.current = { ...n, identity };
-    else return;
-    noteTableIdentity(tabId, object, noted.current.identity);
+    noteTableIdentity(tabId, object, result?.tableIdentity ?? null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tabId, object.schema, object.name, result, info]);
+  }, [tabId, object.schema, object.name, result]);
   const pending = usePendingChanges((s) => s.tabs[tabId]);
   const count = usePendingChanges((s) => s.count(tabId));
   const rowCount = usePendingChanges((s) => s.rowCount(tabId));

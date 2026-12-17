@@ -115,6 +115,20 @@ export function isTableReplaced(e: AppError): boolean {
 }
 
 /**
+ * SQLite's `isTableReplaced`: its table identity is the schema version of the whole database
+ * file, so any table, index or view created, changed or dropped since the tab read the table
+ * refuses the commit, nothing written (#791).
+ * (Message: `DATABASE_STRUCTURE_CHANGED` in src-tauri/src/driver/dml.rs.)
+ */
+export function isDatabaseStructureChanged(e: AppError): boolean {
+  return (
+    e.kind === "invalid" &&
+    e.message ===
+      "the database's structure changed since this tab read the table (a table, index or view was created, changed or dropped): nothing was written"
+  );
+}
+
+/**
  * A row commit that named no table identity on an engine that has them: nothing was built or
  * run (#791). (Message: `TABLE_NOT_IDENTIFIED` in src-tauri/src/manager.rs.)
  */

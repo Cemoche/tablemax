@@ -480,6 +480,12 @@ export interface ResultSet {
   truncated: boolean;
   /** Table pages only (`table_page`), when some rows may need it: see RowIds. */
   rowIds?: RowIds;
+  /**
+   * Table pages only (`table_page`): the table's identity read just before the rows (#791),
+   * which a table tab binds to the changes made on this page and sends with their commit.
+   * Absent on engines without one.
+   */
+  tableIdentity?: string;
 }
 
 /**
@@ -638,10 +644,10 @@ export interface TableInfo {
   rowKey: string[] | null;
   hasRowid: boolean;
   /**
-   * What tells this table from another one created later under the same name (#791): a table
-   * tab binds it to its pending row changes and sends it with their commit, which the backend
-   * refuses (`isTableReplaced`) when the table is no longer that one. Null on engines without
-   * commits; always sent by the backend (optional only for older test fixtures).
+   * What tells this table from another one created later under the same name (#791), as read
+   * with this metadata. A table tab binds the one of its page (`ResultSet.tableIdentity`). Null
+   * on engines without commits; always sent by the backend (optional only for older test
+   * fixtures).
    */
   identity?: string | null;
 }

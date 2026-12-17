@@ -231,6 +231,21 @@ test("a commit refused because the table was replaced keeps the changes, re-read
   expect(s().applied[T]).toBe(1);
 });
 
+test("on SQLite the refusal says the database's structure changed, not that the table was replaced", async () => {
+  noteTableIdentity(T, obj, "17");
+  s().toggleDelete(T, obj, key(1));
+  vi.mocked(ipc.changesApply).mockRejectedValueOnce({
+    kind: "invalid",
+    message:
+      "the database's structure changed since this tab read the table (a table, index or view was created, changed or dropped): nothing was written",
+  });
+  await expect(s().commit(T, "w1", obj)).resolves.toBe(false);
+  expect(s().tabs[T]?.error).toBe(strings.grid.databaseStructureChanged);
+  expect(s().count(T)).toBe(1);
+  expect(s().discard(T)).toBe(true);
+  expect(s().applied[T]).toBe(1);
+});
+
 test("a commit refused for naming no identity says so", async () => {
   s().toggleDelete(T, obj, key(1));
   vi.mocked(ipc.changesApply).mockRejectedValueOnce({ kind: "invalid", message: TABLE_NOT_IDENTIFIED });

@@ -319,8 +319,9 @@ test("a read-only table shows why and offers no + Row", async () => {
 });
 
 test("#791: the commit names the table the grid read; refused as replaced, the tab says so and keeps the changes", async () => {
-  vi.mocked(ipc.tableInfo).mockResolvedValue(tableInfo({ identity: "oid-7" }));
-  vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
+  // The metadata names another identity (a cache read before the table changed): the page's counts.
+  vi.mocked(ipc.tableInfo).mockResolvedValue(tableInfo({ identity: "oid-6" }));
+  vi.mocked(ipc.tablePage).mockResolvedValue({ ...lines(2), tableIdentity: "oid-7" });
   vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
   vi.mocked(ipc.changesApply).mockRejectedValueOnce({
     kind: "invalid",
