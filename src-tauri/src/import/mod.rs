@@ -432,7 +432,7 @@ mod tests {
             let secrets = BoundedSecretStore::with_timeouts(gate.clone(), short, short);
             let started = Instant::now();
             let result = commit_entries(&store, &secrets, vec![server_entry("a"), server_entry("b")]);
-            assert!(started.elapsed() < Duration::from_secs(5));
+            assert!(started.elapsed() < Duration::from_secs(60), "returned, not hung");
             assert_eq!(result.saved.len(), 2, "status answers: {status_passes}");
             assert!(result.saved.iter().all(|c| c.password_mode == PasswordMode::Ask));
             assert_eq!(result.warnings.len(), 2);

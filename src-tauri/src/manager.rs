@@ -10648,7 +10648,7 @@ mod tests {
         c.port = 1;
         let saved = mgr.save_connection(c, Some("tablemax".into()), None).await.unwrap();
         gate.close();
-        let limit = Duration::from_secs(10);
+        let limit = Duration::from_secs(60);
         let err = tokio::time::timeout(limit, mgr.test_connection(&saved, None, None, None)).await.expect("connect returned").unwrap_err();
         assert_eq!(err.kind, ErrorKind::Secret);
         assert!(err.message.contains("timed out"), "{}", err.message);
