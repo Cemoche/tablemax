@@ -221,7 +221,7 @@ pub fn show_fallback<R: tauri::Runtime>(app: &tauri::AppHandle<R>, label: &str) 
     let window = window.as_ref().window();
     let action = gate.fallback_then(label, |action| make_calls(&window, action.calls()));
     if let OnFallback::Show { decorate } = action {
-        crate::close_gate::notice(&fallback_notice(label, decorate));
+        crate::stderr::notice(&fallback_notice(label, decorate));
     }
 }
 
@@ -389,7 +389,7 @@ mod tests {
     #[test]
     fn windows_are_built_hidden_and_shown_on_ready() {
         let commands = include_str!("commands.rs");
-        let build = &commands[commands.find("pub fn build_window").unwrap()..];
+        let build = &commands[commands.find("pub fn build_window_watched").unwrap()..];
         let build = &build[..build.find("\n}\n").unwrap()];
         for needle in [
             "config.visible = false;",

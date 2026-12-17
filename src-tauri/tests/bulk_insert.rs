@@ -1135,6 +1135,68 @@ async fn an_aborted_import_leaves_no_transaction() {
     }
 }
 
+/// MySQL / MariaDB: `completion_type` turns a plain `COMMIT` / `ROLLBACK` into `AND CHAIN`
+/// (1: a new transaction opens at once) or `RELEASE` (2: the server closes the session). An
+/// import ends its transaction whatever the session's value: the session stays open and
+/// outside any transaction after a commit, and after a refused batch that is rolled back
+/// then replayed row by row (the failing line is still named, #826).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_import_ignores_completion_type() {
+    for fx in mysql_fixtures().await {
+        let k = fx.kind;
+        for completion_type in [0, 1, 2] {
+            let label = format!("{k:?} completion_type = {completion_type}");
+            fx.run(&format!("SET SESSION completion_type = {completion_type}"))
+                .await;
+            let t = format!("ct_{completion_type}");
+            fx.run(&format!("CREATE TABLE {} (id integer PRIMARY KEY)", fx.q(&t)))
+                .await;
+            let target = fx.target(&t, &[("id", "integer", false)]);
+            // COMMIT.
+            let out = fx
+                .import(target.clone(), ids(1, 3))
+                .await
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            assert!(out.failure.is_none(), "{label}: {:?}", out.failure);
+            assert_eq!(out.inserted, 3, "{label}");
+            assert!(!fx.s.is_lost(), "{label}: commit");
+            assert!(!in_transaction(&fx).await, "{label}: commit");
+            // ROLLBACK, then the replay: the second batch repeats key 2 on line 5.
+            let rows = vec![row(4, &[Some("10")]), row(5, &[Some("2")])];
+            let out = fx
+                .import(target.clone(), rows)
+                .await
+                .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+            assert_eq!(out.inserted, 0, "{label}");
+            let failure = out.failure.unwrap_or_else(|| panic!("{label}: no failure"));
+            assert_eq!(failure.line, Some(5), "{label}: {failure:?}");
+            assert!(!fx.s.is_lost(), "{label}: rollback");
+            assert!(!in_transaction(&fx).await, "{label}: rollback");
+            assert_eq!(fx.count(&t).await, 3, "{label}");
+        }
+        fx.assert_usable().await;
+    }
+}
+
+/// Whether the session is inside a transaction, asked on the session itself. MariaDB has
+/// `@@in_transaction`. MySQL refuses to change the characteristics of the next transaction
+/// while one is open (error 1568); outside one, `SET TRANSACTION ISOLATION LEVEL
+/// REPEATABLE READ` only restates the default.
+async fn in_transaction(fx: &Fx) -> bool {
+    if fx.kind == DriverKind::MariaDb {
+        return fx.read("SELECT @@in_transaction").await != [texts(&[Some("0")])];
+    }
+    match fx
+        .s
+        .execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .await
+    {
+        Ok(_) => false,
+        Err(e) if e.message.contains("while a transaction is in progress") => true,
+        Err(e) => panic!("{}", e.message),
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // The commit
 // ---------------------------------------------------------------------------------------

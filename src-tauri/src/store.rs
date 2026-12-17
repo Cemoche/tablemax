@@ -182,18 +182,19 @@ pub struct ConnectionStore {
 /// is a [`StoreProblem`].
 struct OpenFailure {
     problem: Option<StoreProblem>,
-    error: AppError,
+    // Boxed: `AppError` plus the cause would trip clippy's `result_large_err` on `open_writable`.
+    error: Box<AppError>,
 }
 
 impl From<std::io::Error> for OpenFailure {
     fn from(e: std::io::Error) -> Self {
-        Self { problem: data_folder::io_cause(&e), error: io_err(e) }
+        Self { problem: data_folder::io_cause(&e), error: Box::new(io_err(e)) }
     }
 }
 
 impl From<rusqlite::Error> for OpenFailure {
     fn from(e: rusqlite::Error) -> Self {
-        Self { problem: data_folder::sqlite_cause(&e), error: io_err(e) }
+        Self { problem: data_folder::sqlite_cause(&e), error: Box::new(io_err(e)) }
     }
 }
 
@@ -284,17 +285,18 @@ pub(crate) fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
 /// Makes `path` owner-only on Unix: at most 0600, never adding a permission (a file the user
 /// made read-only stays read-only, #593); a no-op elsewhere. A file system without
 /// permission support (EPERM / ENOTSUP, e.g. some FUSE or vfat mounts) must not make the
-/// app unusable: those refusals are ignored, any other error is returned.
+/// app unusable: those refusals are ignored, any other error is returned. A symbolic link
+/// is not chmodded (its target keeps its mode) and is not an error either.
 pub(crate) fn make_file_private(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(path)?.permissions().mode() & 0o7777;
-        if mode != mode & 0o600 {
-            tolerate_no_chmod(std::fs::set_permissions(
-                path,
-                std::fs::Permissions::from_mode(mode & 0o600),
-            ))?;
+        match crate::private_fs::restrict_mode(path, 0o600) {
+            // A symbolic link (a dotfiles setup pointing at a synced folder): its target is
+            // not the app's to chmod, but the store still opens through it as before (#440).
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+                crate::stderr::notice(&format!("tablemax: the store's file mode is left as it is: {e}"));
+            }
+            r => tolerate_no_chmod(r)?,
         }
     }
     #[cfg(not(unix))]
@@ -330,7 +332,7 @@ impl ConnectionStore {
     /// uses at start).
     pub fn open(path: &Path) -> AppResult<Self> {
         let mut trace = data_folder::StartTrace::default();
-        Self::open_writable(path, None, data_folder::Waits::DEFAULT, &mut trace).map_err(|f| f.error)
+        Self::open_writable(path, None, data_folder::Waits::DEFAULT, &mut trace).map_err(|f| *f.error)
     }
 
     /// [`Self::open`], and when the store cannot be written (#593: a read-only data folder
@@ -352,7 +354,7 @@ impl ConnectionStore {
         let store = Self::open_or_degraded_traced(path, max_pages, waits, &mut trace)?;
         if let Some(problem) = store.problem {
             // Why the start was degraded, and how long each step took (no path, no data).
-            eprintln!("tablemax: app.db opened without writing ({problem:?}): {trace}");
+            crate::stderr::notice(&format!("tablemax: app.db opened without writing ({problem:?}): {trace}"));
         }
         Ok(store)
     }
@@ -364,6 +366,11 @@ impl ConnectionStore {
         waits: data_folder::Waits,
         trace: &mut data_folder::StartTrace,
     ) -> AppResult<Self> {
+        // A damaged file is found before anything can write to it, and shows nothing.
+        if path.exists() && data_folder::find_damage(path, waits.check, trace) {
+            let conn = data_folder::open_empty().map_err(io_err)?;
+            return Ok(Self::from_conn(conn, Some(StoreProblem::Damaged), path));
+        }
         let failure = match Self::open_writable(path, max_pages, waits, trace) {
             Ok(store) => return Ok(store),
             Err(f) => f,
@@ -373,7 +380,7 @@ impl ConnectionStore {
         // the cause (the banner says the file or its folder is not writable, and the
         // cause is logged). Never "unreadable": the file was not what failed.
         if failure.problem.is_none() {
-            eprintln!("tablemax: app.db could not be written: {}", failure.error.message);
+            crate::stderr::notice(&format!("tablemax: app.db could not be written: {}", failure.error.message));
         }
         let cause = failure.problem.unwrap_or(StoreProblem::ReadOnly);
         // One bounded wait: when the write already waited out a busy timeout, the read does
@@ -1444,10 +1451,12 @@ pub fn target_id(cfg: &ConnectionConfig) -> String {
 }
 
 /// Whether the row `prev` kept a secret of `kind` in the keyring: only then can the keyring
-/// hold an entry for it (#778).
+/// hold an entry for it (#778). A SQLite row never owns a database password (#849).
 fn keeps_in_keyring(prev: &ConnectionConfig, kind: SecretKind) -> bool {
     match kind {
-        SecretKind::DbPassword => prev.password_mode == PasswordMode::Keyring,
+        SecretKind::DbPassword => {
+            prev.kind != DriverKind::Sqlite && prev.password_mode == PasswordMode::Keyring
+        }
         _ => prev
             .ssh
             .as_ref()
@@ -1736,6 +1745,12 @@ impl PreviousSecrets {
     }
 }
 
+/// Whether the row of `cfg` may hold any secret in the keyring: some kind it
+/// `keeps_in_keyring`. A row that holds none is deleted without a working keyring (#849).
+fn holds_keyring_secret(cfg: &ConnectionConfig) -> bool {
+    SecretKind::ALL.iter().any(|&kind| keeps_in_keyring(cfg, kind))
+}
+
 pub fn delete_connection(
     store: &ConnectionStore,
     secrets: &dyn SecretStore,
@@ -1743,8 +1758,10 @@ pub fn delete_connection(
 ) -> AppResult<()> {
     // Before the keyring: secrets deleted for a row the store then keeps would be lost (#593).
     store.ensure_writable()?;
-    // SQLite connections never own a secret: clean up best-effort, never block on the keyring.
-    let sqlite = matches!(store.get(id), Ok(c) if c.kind == DriverKind::Sqlite);
+    // A row that stores no keyring secret (Ask / None, SQLite) is deleted without a working
+    // keyring: the removals below are best effort (#849). A row that holds one, or one that
+    // cannot be read, keeps the strict rule: no secret is orphaned silently.
+    let holds_secret = store.get(id).map_or(true, |c| holds_keyring_secret(&c));
     // Attempt every kind even if one fails; keep the row so the user can retry.
     let mut first_err: Option<AppError> = None;
     for kind in SecretKind::ALL {
@@ -1753,7 +1770,7 @@ pub fn delete_connection(
         }
     }
     if let Some(e) = first_err
-        && !sqlite
+        && holds_secret
     {
         return Err(e);
     }
@@ -2195,6 +2212,33 @@ mod tests {
         assert_eq!(store.get(&b.id).unwrap(), b);
     }
 
+    /// A dotfiles setup: app.db is a symbolic link to a synced folder. The store opens and
+    /// writes through the link as before; only the chmod does not follow it (#440).
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_app_db_opens_and_works_and_its_target_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let synced = tempfile::tempdir().unwrap();
+        let target = synced.path().join("app.db");
+        let sec = MemorySecretStore::new();
+        let before = {
+            let store = ConnectionStore::open(&target).unwrap();
+            save_connection(&store, &sec, cfg("kept", PasswordMode::Ask), None, None).unwrap()
+        };
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let link = data.path().join("app.db");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let store = ConnectionStore::open_or_degraded(&link).unwrap();
+        assert!(store.problem().is_none(), "no data-folder notice: {:?}", store.problem());
+        save_connection(&store, &sec, cfg("new", PasswordMode::Ask), None, None).unwrap();
+        let names: Vec<_> = store.list().unwrap().into_iter().map(|c| c.name).collect();
+        assert!(names.contains(&before.name) && names.contains(&"new".to_string()), "{names:?}");
+        let mode = std::fs::symlink_metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644, "the link's target is not the app's to chmod");
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    }
+
     #[test]
     fn password_goes_to_secret_store_not_disk() {
         let dir = tempfile::tempdir().unwrap();
@@ -2479,7 +2523,7 @@ mod tests {
             fail: SecretKind::DbPassword,
             attempted: Mutex::new(vec![]),
         };
-        let mut saved = cfg("x", PasswordMode::Ask);
+        let mut saved = cfg("x", PasswordMode::Keyring);
         saved.id = "fixed-id".into();
         store.upsert(&saved).unwrap();
         for k in SecretKind::ALL {
@@ -2497,6 +2541,32 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn delete_connection_without_keyring_secret_works_with_a_failing_keyring() {
+        for mode in [PasswordMode::Ask, PasswordMode::None] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = open(&dir);
+            let sec = BrokenSecrets;
+            let mut saved = cfg("x", mode);
+            saved.id = "fixed-id".into();
+            store.upsert(&saved).unwrap();
+            delete_connection(&store, &sec, &saved.id).unwrap();
+            assert!(store.get(&saved.id).is_err());
+        }
+    }
+
+    #[test]
+    fn delete_connection_with_ssh_keyring_secret_is_refused_when_keyring_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let mut saved = cfg("x", PasswordMode::Ask);
+        saved.id = "fixed-id".into();
+        saved.ssh = Some(ssh_settings(SshAuth::Password, PasswordMode::Keyring));
+        store.upsert(&saved).unwrap();
+        assert!(delete_connection(&store, &BrokenSecrets, &saved.id).is_err());
+        assert!(store.get(&saved.id).is_ok());
     }
 
     #[test]

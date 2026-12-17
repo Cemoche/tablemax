@@ -4,7 +4,10 @@ Stack: React 19, TypeScript, Zustand 5 (stores in `src/stores/`), Tailwind 4, Gl
 Grid (canvas), CodeMirror 6, icons from `lucide-react` (plus our own SVGs). Feature code
 lives in `src/features/<area>/`: `chrome` (toolbar, status pill, window controls, open
 connections column, tooltips), `connections`, `editor`, `grid`, `palette` (Open anything),
-`safety`, `settings`, `sidebar`, `structure`, `transfer` (progress and the transfer center of exports and imports; `stores/transfers.ts` holds them per application, progress coalesced to one store update per 250 ms, a bounded history of finished jobs; names, paths and errors are data: text nodes cut with `tipIfCut`, never a link), `workspace` (tab bar, tab content).
+`safety`, `settings`, `updates` (the question of the second launch, the update dialog and its
+warning before the restart; `stores/updates.ts`; every request is the backend's: the page only
+calls the `update_*` commands and shows the release notes as plain text, never as markup or a
+link), `sidebar`, `structure`, `transfer` (progress and the transfer center of exports and imports; `stores/transfers.ts` holds them per application, progress coalesced to one store update per 250 ms, a bounded history of finished jobs; names, paths and errors are data: text nodes cut with `tipIfCut`, never a link), `workspace` (tab bar, tab content).
 The UI follows the redesign spec `docs/superpowers/specs/2026-10-19-tablemax-ui-redesign-design.md`
 (its dated amendments record what was built).
 
@@ -113,6 +116,11 @@ The UI follows the redesign spec `docs/superpowers/specs/2026-10-19-tablemax-ui-
   of `src/lib/keymap-actions.json` **and** of `KEYMAP_ACTION_IDS` in
   `src-tauri/src/settings.rs` (both sides test their list against that file). A §5.3 row is
   pinned by `src/lib/shortcutParity.test.ts`.
+- The macOS application menu is data shared with Rust: labels, accelerators and the action each
+  item sends are in `src/lib/macos-menu.json` (read by `src/lib/macosMenu.ts` and by
+  `src-tauri/src/menu.rs`, which test each other's lists). An item sends `menu-action` with
+  either a keymap action id or one of `PAGE_COMMAND_IDS` (commands of the page that have no
+  shortcut, such as `updates.check`); the menu has no "Close Window" item (⌘W is the tab's).
 - No Ctrl+Alt default off macOS (it is AltGr there). A shortcut never steals a key from a
   text field or the editor when that is not its scope; a focus region marked
   `data-shortcut-scope` makes its scope's actions win inside it.

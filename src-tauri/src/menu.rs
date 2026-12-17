@@ -1,5 +1,5 @@
-//! The macOS application menu: TableMax (About, Settings…, Services, Hide, Hide Others,
-//! Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All) and Window (Minimize,
+//! The macOS application menu: TableMax (About, Check for Updates…, Settings…, Services,
+//! Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All) and Window (Minimize,
 //! Zoom). Without the Edit menu ⌘C / ⌘V do nothing in a text field of a WKWebView. There is
 //! no Close Window item: ⌘W stays the page's "Close tab" (with Tauri's default menu it
 //! closes the window whenever the page does not take the key).
@@ -9,8 +9,9 @@
 //! macOS only: on Linux and Windows the app has no menu and no menu event handler.
 //!
 //! Two kinds of items are ours:
-//! - an action of the page ("Settings…"): the event [`MENU_ACTION_EVENT`] carries the id of
-//!   a keymap action, and only that, to the focused window. These items have no key in the
+//! - an action of the page ("Settings…", "Check for Updates…"): the event
+//!   [`MENU_ACTION_EVENT`] carries the id of a keymap action, or of a command of the page that
+//!   has no key ([`PAGE_COMMAND_IDS`]), and only that, to the focused window. These items have no key in the
 //!   menu: the keymap stays the only source of the app's shortcuts (the user can change
 //!   them), and a key shown here would not follow.
 //! - Quit: an item of ours, not the native one. The native Quit is `terminate:`, which ends
@@ -42,9 +43,13 @@ pub const QUIT_ID: &str = "app.quit";
 /// Quit's key, in the keymap's grammar (`Mod` is ⌘ on macOS).
 pub const QUIT_ACCELERATOR: &str = "Mod+Q";
 
+/// Commands of the page that have no key, so are not keymap actions: "Check for Updates…"
+/// (the palette's `updates.check`).
+pub const PAGE_COMMAND_IDS: &[&str] = &["updates.check"];
+
 /// The actions of the page the menu can ask for: keymap action ids (`settings.rs`,
-/// `KEYMAP_ACTION_IDS`), the values of `actions` in the shared file.
-pub const MENU_ACTION_IDS: &[&str] = &["settings.open"];
+/// `KEYMAP_ACTION_IDS`) or [`PAGE_COMMAND_IDS`], the values of `actions` in the shared file.
+pub const MENU_ACTION_IDS: &[&str] = &["updates.check", "settings.open"];
 
 /// Payload of [`MENU_ACTION_EVENT`]: the id of the action, and nothing else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -59,6 +64,7 @@ pub struct MenuAction {
 pub struct MenuLabels {
     pub app: String,
     pub about: String,
+    pub check_for_updates: String,
     pub settings: String,
     pub services: String,
     pub hide: String,
@@ -199,6 +205,10 @@ pub fn macos_menu_spec(labels: &MenuLabels) -> Vec<SubmenuSpec> {
             label: labels.app.clone(),
             items: vec![
                 system(Predefined::About),
+                Custom {
+                    id: "updates.check",
+                    label: labels.check_for_updates.clone(),
+                },
                 Separator,
                 Custom {
                     id: "settings.open",
@@ -376,12 +386,9 @@ fn build_or_empty<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
 
 fn or_empty<R: Runtime>(app: &AppHandle<R>, built: tauri::Result<Menu<R>>) -> tauri::Result<Menu<R>> {
     built.or_else(|error| {
-        use std::io::Write;
-        // A write whose error is dropped: `eprintln!` panics when stderr is a closed pipe.
-        let _ = writeln!(
-            std::io::stderr(),
+        crate::stderr::notice(&format!(
             "tablemax: could not build the application menu, starting without it: {error}"
-        );
+        ));
         Menu::new(app)
     })
 }
@@ -531,8 +538,15 @@ mod tests {
     #[test]
     fn menu_actions_are_keymap_actions_without_a_key() {
         for id in MENU_ACTION_IDS {
-            assert!(KEYMAP_ACTION_IDS.contains(id), "{id} is not a keymap action");
+            // A keymap action, or a command of the page that has no key at all.
+            assert!(
+                KEYMAP_ACTION_IDS.contains(id) != PAGE_COMMAND_IDS.contains(id),
+                "{id} is neither a keymap action nor a page command (or both)"
+            );
             assert_ne!(*id, QUIT_ID);
+        }
+        for id in PAGE_COMMAND_IDS {
+            assert!(MENU_ACTION_IDS.contains(id), "{id}");
         }
         assert!(!KEYMAP_ACTION_IDS.contains(&QUIT_ID), "Quit is not an action of the page");
         // The keymap is the only source of the app's shortcuts: an item of ours shows none.
@@ -567,16 +581,33 @@ mod tests {
             assert!(!seps[0] && !seps[seps.len() - 1], "{:?}", submenu.kind);
             assert!(!seps.windows(2).any(|pair| pair[0] && pair[1]), "{:?}", submenu.kind);
         }
-        // Settings… sits in the application menu, after About.
+        // Settings… sits in the application menu, after About and Check for Updates….
         let app = &spec[0].items;
         assert_eq!(app[0], MenuItemSpec::Predefined(About));
         assert_eq!(
-            app[2],
+            app[3],
             MenuItemSpec::Custom {
                 id: "settings.open",
                 label: "Settings…".into()
             }
         );
+    }
+
+    #[test]
+    fn menu_spec_has_check_for_updates_without_accelerator() {
+        // "Check for Updates…" right after About, as macOS apps do: a command of the page
+        // (`updates.check`, the palette's), with no key, and not a keymap action.
+        let app = &spec()[0].items;
+        let item = MenuItemSpec::Custom {
+            id: "updates.check",
+            label: "Check for Updates…".into(),
+        };
+        assert_eq!(app[1], item);
+        assert_eq!(item.accelerator(), None);
+        assert!(PAGE_COMMAND_IDS.contains(&"updates.check"));
+        assert!(!KEYMAP_ACTION_IDS.contains(&"updates.check"));
+        assert_eq!(route("updates.check"), MenuRoute::Action("updates.check"));
+        assert_eq!(fixture().actions.get("checkForUpdates").map(String::as_str), Some("updates.check"));
     }
 
     #[test]
@@ -687,7 +718,7 @@ mod tests {
             assert!(!label.trim().is_empty(), "{key}");
             assert!(!label.contains('&'), "{key}");
         }
-        assert_eq!(labels["labels"].as_object().unwrap().len(), 18);
+        assert_eq!(labels["labels"].as_object().unwrap().len(), 19);
         let loaded = MenuLabels::load().unwrap();
         assert_eq!(loaded, fixture().labels);
         assert_eq!(loaded.about, "About TableMax");

@@ -1,6 +1,6 @@
 # TableMax — Distribution : Windows, macOS et mises à jour automatiques
 
-Date : 2026-12-08 · Statut : à valider · Epics : #21 (Windows), #20 (macOS), #19 (mises à jour) ·
+Date : 2026-12-08 · Statut : **construit** (étape 1, plan `…-distribution-01.md`, Tasks 1 à 16 ; voir « Ce qui a été construit » à la fin ; vérifications manuelles : `docs/notes/distribution-01-manual-check.md`) · Epics : #21 (Windows), #20 (macOS), #19 (mises à jour) ·
 Spec parente : `2026-10-16-tablemax-design.md` (§3 « mise à jour automatique, packaging
 macOS/Windows » prévus plus tard, §4 anti-objectifs, §5 « code portable ») · Liés : #48 (AppImage
 portable, outillage épinglé), #158 (finitions macOS), #153 (chrome de fenêtre) · Plan :
@@ -217,11 +217,13 @@ Manager ou Secret Service), mais il n'a jamais été compilé ni lancé ailleurs
 14. **Mises à jour : `tauri-plugin-updater` appelé depuis Rust seulement**, aucune API JS
     (`@tauri-apps/plugin-updater` n'est pas ajouté), aucune permission pour le webview. Même
     modèle que `commands::file_pick`.
-15. **Flux : un `latest.json` statique, fichier de la GitHub Release**, lu à
-    `https://github.com/Cemoche/tablemax/releases/latest/download/latest.json`. « latest »
-    exclut les prereleases : une bêta n'est jamais proposée. La release est créée en brouillon,
-    tous les fichiers y sont déposés, puis elle est publiée : aucun instant où « latest » n'a pas
-    de `latest.json`.
+15. **Flux : un `latest.json` statique, fichier d'une release fixe `update-feed`**, lu à
+    `https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json` (amendement
+    2026-12-16, #871 : l'adresse « latest » de GitHub exclut les prereleases, une bêta n'y aurait
+    jamais été proposée). Chaque release, bêta ou stable, y dépose son `latest.json` après sa
+    publication, dans un job à part qu'on peut relancer, jamais pour une version plus basse que
+    celle du flux ; les paquets restent dans la release `v<version>` et signés par la clé du
+    propriétaire (voir 16).
 16. **La signature des mises à jour se fait dans le seul job `publish`, sur un tag, dans
     l'environnement GitHub `release`** (règle : tags `v*`), avec `pnpm tauri signer sign`. Les
     jobs de build n'ont jamais la clé (`createUpdaterArtifacts` reste `false` ; l'archive
@@ -247,9 +249,9 @@ Manager ou Secret Service), mais il n'a jamais été compilé ni lancé ailleurs
 
 ## 6. Le réseau : l'unique exception à « pas de contenu distant », et la capacité Tauri
 
-- **Ce qui part** : (1) un `GET https://github.com/Cemoche/tablemax/releases/latest/download/latest.json`
+- **Ce qui part** : (1) un `GET https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json`
   (redirigé par GitHub vers son CDN de fichiers) ; (2) seulement si l'utilisateur clique
-  « Install Update », un `GET` du fichier de mise à jour de sa plateforme, dans la même release.
+  « Install Update », un `GET` du fichier de mise à jour de sa plateforme, dans la release `v<version>` qu'il annonce.
 - **Quand** : (1) au plus une fois par 24 h si l'utilisateur a choisi « automatique », ou à
   chaque clic sur « Check Now » / « Check for Updates… ». Jamais avant sa réponse à la question
   du deuxième lancement, jamais en « off ».
@@ -348,3 +350,36 @@ Le plan ne dépend pas des réponses ; chaque point se change par une petite PR.
 - Le découpage interne de `updates.rs` (état, planification, source), tant que la vérification
   automatique se teste avec une source factice qui compte les appels.
 - Les corrections de portabilité au cas par cas, dans les règles du §3 A (pas de test perdu).
+
+## 10. Ce qui a été construit (état au 2026-12-16)
+
+Écarts et précisions par rapport au texte ci-dessus, relevés dans le code et les pull requests de
+l'étape (aucun n'élargit ce que l'app envoie) :
+
+- **Version signée** : les paquets sont signés avec la version (`tauri signer sign --app-version`)
+  et la configuration du plugin porte `requireSignedVersion: true` : un ancien paquet signé, rejoué
+  derrière un manifeste qui annonce une version plus récente, est refusé (en plus de « pas de
+  rétrogradation » : une version qui n'est pas plus récente que celle qui tourne n'est jamais
+  proposée).
+- **Adresse du paquet** : avant tout téléchargement, l'adresse que donne le manifeste doit être
+  `https://github.com/Cemoche/tablemax/releases/download/v<version annoncée>/<fichier>` ; le client
+  HTTP n'accepte que `https` (redirections comprises). Le téléchargement est limité à 200 Mio et à
+  30 minutes, annulable ; la requête du manifeste à 30 s.
+- **Cadence** : le « au plus une fois par 24 h » se compte depuis la dernière tentative, échouée
+  comprise (un manifeste illisible n'est pas redemandé toutes les heures).
+- **Notes** : `latest.json` porte `docs/release-notes/<version>.md` (les notes écrites à la main),
+  pas une liste de titres de commits ; le dialogue les montre en texte brut.
+- **Windows** : l'installateur NSIS en mode `passive` ferme l'app et la relance lui-même (vu par le
+  test de bout en bout) ; `update_install` arrête d'abord les transferts, car le plugin termine le
+  processus sans passer par la sortie normale. **macOS** : relance par LaunchServices, avec
+  l'environnement de launchd.
+- **Publication** : le job `publish` tourne dans l'environnement `release` (relecteur obligatoire
+  sans contournement par les administrateurs ; tags `v*` couverts par un ensemble de règles) et
+  attend l'approbation du propriétaire (Actions → le run → Review deployments) ; la release est créée
+  en brouillon puis rendue publique quand tous les fichiers sont déposés.
+- **Tests de bout en bout** (`update-e2e.yml`) : build de débogage 0.0.1 → 0.0.2 d'un flux local signé
+  par une clé jetable, avec un crochet compilé en débogage seulement ; la chaîne du crochet est
+  absente du binaire de release (vérifié par `release.yml`). Linux et macOS vérifient aussi le refus
+  d'un flux signé par une autre clé ; Windows ne fait que le scénario positif.
+- **Reste à faire** : `docs/notes/distribution-01-followups.md` ; à vérifier à la main :
+  `docs/notes/distribution-01-manual-check.md`.

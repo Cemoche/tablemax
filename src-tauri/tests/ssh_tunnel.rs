@@ -43,6 +43,7 @@ fn target(auth: SshAuthMaterial) -> SshTarget {
         port,
         user: SSH_USER.into(),
         auth,
+        host_keys: Default::default(),
     }
 }
 
@@ -355,6 +356,8 @@ async fn host_key_recorded_under_a_pattern_is_checked() {
             .unwrap_or_else(|| panic!("{recorded}: another key must block the connection"));
         assert_eq!(e.kind, ErrorKind::HostKeyChanged, "{recorded}: {}", e.message);
         assert_eq!(e.message, real);
+        // The refusal names the entry holding the other key (#601).
+        assert_eq!(e.offending.as_deref(), Some(format!("{}:1", path.display()).as_str()), "{recorded}");
         assert_eq!(read(&path).unwrap(), changed, "{recorded}: known_hosts untouched");
 
         let known = format!("{recorded} {real_key}\n");
@@ -849,6 +852,7 @@ async fn a_silent_ssh_server_is_a_connection_error_in_time() {
         port: addr.port(),
         user: SSH_USER.into(),
         auth: password(),
+        host_keys: Default::default(),
     };
     let started = Instant::now();
     let e = open_tunnel(&t, "pg16", 5432, &policy(&dir, None))

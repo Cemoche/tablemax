@@ -82,7 +82,8 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   bytes (`stream_budget::ByteBudget`, `STREAM_IN_FLIGHT_BYTES`, taken by the driver and given
   back by the file's writer thread once the batch's text is written; a row larger than the
   budget goes alone); reads only, cancellable, and a reader that goes away (channel or
-  budget closed) stops the read on the server.
+  budget closed) stops the read on the server. SQLite text that is not valid UTF-8 stops the
+  export (`Invalid`, naming the column, never the value) instead of becoming U+FFFD (#845).
   `bulk.rs` + `Session::insert_batches` (file imports; no command reaches it yet): rows from
   a bounded channel written by multi-row `INSERT`s in one transaction, all or nothing.
   Values are always bound parameters, names quoted (`sql.rs`), a NUL byte in a name
@@ -100,7 +101,16 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `ALL_SQL`, tested to be a read that never names a password or hash column nor reads
   `*`: `accounts::secrets_in`, `safety::star_outside_count`).
 - `ssh/` — tunnels with russh (`tunnel.rs`), `~/.ssh/config` aliases (`config.rs`),
-  host key checks (`known_hosts.rs`), MongoDB's loopback end of a tunnel (`socks.rs`).
+  host key checks (`known_hosts.rs`: OpenSSH's user and global files as the config sets
+  them, `HostKeyAlias`, the app file the only one written; a changed key names its
+  `<file>:<line>`, shown to the user, never logged), MongoDB's loopback end of a tunnel (`socks.rs`), the
+  SSH agent a tunnel authenticates with (`agent.rs`: `SSH_AUTH_SOCK` on Unix; on Windows
+  `SSH_AUTH_SOCK` when it names a pipe, the OpenSSH agent pipe, then Pageant; an agent only
+  ever falls back to another agent, never to a password or a key file).
+  `acl.rs`: on Windows the config and every `Include`d file must pass OpenSSH for Windows'
+  owner / ACL rule (owner the user, Administrators or SYSTEM; no write for any other
+  trustee), read through the opened handle with `windows-sys`; the decision is plain data,
+  tested everywhere (#839).
   A tunnel is never a forwarder on a local port (#151, see "Loopback listeners").
 - `relay.rs` — the connections to a server that the app opens itself (`Route`: over TCP
   to count the bytes, or on an SSH channel) and the one-connection relay MySQL needs
@@ -115,7 +125,8 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   progress; `PartPaths`: a job's part files, removed at exit), `file.rs` (`FileSink`:
   hidden owner-only `.tablemax-part` file next to the chosen one, blocking writer thread,
   moved only at `commit`: renamed over a file the dialog confirmed replacing, hard-linked
-  otherwise so a file created meanwhile is kept), `dialog.rs` (native save / open dialogs
+  otherwise so a file created meanwhile is kept; `commit` gives up after `COMMIT_TIMEOUT` on
+  a disk that does not answer and tells the writer thread not to move the file, #845), `dialog.rs` (native save / open dialogs
   from Rust, safe suggested names), `formats.rs` (CSV / JSON / INSERT writers), `csv_in.rs`
   (CSV reading), `export.rs` (export of a table, filtered grid, page or selected rows:
   `check` refuses before the dialog, the job reads in one read-only transaction on its own
@@ -144,7 +155,7 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   nothing is pending). `store/data_folder.rs` (#593): a store that cannot be written at start
   (read-only folder or file, full disk, locked) is opened read-only (`open_or_degraded`:
   tables of pending migrations as empty TEMP tables, `query_only`), one that cannot be read
-  is replaced by an empty one in memory; its lock waits are wall-clock bounded
+  is replaced by an empty one in memory; a file with a valid header but damaged pages is found at start by `find_damage` (`PRAGMA quick_check(1)` on its own read-only connection, before any write, interrupted after `CHECK_BUDGET`, #752) and opens as `StoreProblem::Damaged`: empty list, every change refused, file untouched, no backup kept; its lock waits are wall-clock bounded
   (`wait_for_locks`: SQLite's `busy_timeout` counts only the pauses it asked for, which
   last much longer on macOS and Windows) and each step is traced (`StartTrace`, logged when
   the start is degraded); the file is never written, every change is refused
@@ -196,7 +207,9 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   oversized file aside as `settings.json.invalid` and never replaces a file it cannot read).
 - `private_fs.rs` — owner-only files (0600) and folders (0700) of the data directory on
   Unix, mode given at creation (`O_EXCL`), never written or chmodded through a symlink;
-  `secure_data_dir` tightens the data directory and `PRIVATE_FILES` at startup. No-ops
+  `secure_data_dir` tightens the data directory and `PRIVATE_FILES` at startup. Every
+  mode change goes through `restrict_mode` (open `O_NOFOLLOW`, then `fchmod`; a link is
+  refused); no path-based `set_permissions` in app code (a source-scan test). No-ops
   for modes elsewhere (Windows ACLs).
 - `secrets.rs` — `SecretStore` trait, `KeyringSecretStore` (OS keyring),
   `MemorySecretStore` (tests).
@@ -204,6 +217,20 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   (`PREVIOUS_IDENTIFIERS`) at startup, before anything opens it; a new identifier change
   adds the old one at the front of that list. The keyring service name (`secrets::SERVICE`)
   does not follow the identifier.
+- `updates.rs` — updates (spec distribution §3 D and §6): the policy (`settings::UpdateCheck`:
+  `ask` by default, `auto`, `off`; `auto_check_due`, `should_ask`), `UpdateState` in
+  `updates.json`, `InstallMode` (in place, a download page for the `.deb`, unsupported with a
+  reason), the `UpdateSource` trait (`PluginSource` over `tauri-plugin-updater`, a fake in the
+  tests) and `UpdateManager` (the found update, verified bytes, a cancellable download of at
+  most 200 MiB and 30 min). **The updater plugin is called from Rust only**: no `updater:*`
+  permission, `capabilities/default.json` stays `["core:default"]`, the frontend uses the
+  `update_*` commands. The only requests are the plugin's `GET` of the one manifest and, after
+  the user's "Install Update", of a package under the release's address
+  (`package_url_allowed`); a signature (against `plugins.updater.pubkey`, and carrying the
+  announced version: `requireSignedVersion`) is checked at download and at install. Nothing
+  restarts on its own. `updates/e2e.rs` is a hook compiled in debug builds only (never in a
+  release binary: `release.yml` greps for its variable); the test feed's key and plain-HTTP
+  endpoint come from a build overlay, never from a committed file.
 - `menu.rs` — the macOS application menu (`macos_menu_spec`: data, tested on every system;
   labels and keys in `src/lib/macos-menu.json`, shared with the frontend). `install`
   registers it on macOS only. An item of ours sends `menu-action` (a keymap action id) to
@@ -245,6 +272,12 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   not wait for must report its own failure (transfers: `FinalEvent`); `plugin:*` commands do
   not go through it (#723). It relies on `ipc::Invoke` / `webview::InvokeRequest`, which
   Tauri does not promise to keep: re-check it with any tauri upgrade.
+  `navigation.rs` — where a window's page may navigate (#748): only within the app's own
+  origin (`tauri://localhost`, or `http(s)://tauri.localhost` on Windows) and the `devUrl` in
+  a dev build; everything else refused, outside links included (no opener in the app), and
+  every new-window request refused. Every window is built by `commands::build_window`, which
+  installs it (`navigation::tests::every_window_is_built_guarded`); the real-runtime proof is
+  `tests/navigation_real_runtime.rs`.
 
 A new command = function in `commands.rs` + entry in `tauri::generate_handler!` in
 `lib.rs` + wrapper in `src/lib/ipc.ts` + types in `src/lib/types.ts` (and

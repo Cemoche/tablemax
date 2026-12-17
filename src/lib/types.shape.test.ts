@@ -95,6 +95,7 @@ import type {
   TableAction,
 } from "./types";
 import type { WindowReady } from "./types";
+import type { InstallMode, UpdateCheck, UpdateEvent, UpdateInfo, UpdateStatus } from "./types";
 
 // Literal fixtures copied from the Rust serde tests (value.rs, manager.rs).
 test("CellValue fixtures", () => {
@@ -410,7 +411,7 @@ test("DataFolderNotice: problem and folder (store::DataFolderNotice, #593)", () 
   // Literal JSON as store::data_folder serialises it (`notice_serde_shape`).
   const n: DataFolderNotice = JSON.parse('{"problem":"diskFull","folder":"/home/demo/.local/share/app"}');
   expect(Object.keys(n).sort()).toEqual(["folder", "problem"]);
-  const problems: DataFolderNotice["problem"][] = ["readOnly", "diskFull", "locked", "unreadable"];
+  const problems: DataFolderNotice["problem"][] = ["readOnly", "diskFull", "locked", "unreadable", "damaged"];
   expect(problems).toContain(n.problem);
 });
 
@@ -537,7 +538,8 @@ test("Settings", () => {
   const s: Settings = JSON.parse(`{
     "version":1,"theme":"dark","editorFontFamily":"","editorFontSize":13,"pageSize":300,
     "exactCountThreshold":500000,"autoLimitDefault":false,"autoLimitValue":1000,
-    "keymap":{"run":"Mod-Enter"},"interfaceScale":1.15,"dataFontSize":14,"useSystemTitleBar":true
+    "keymap":{"run":"Mod-Enter"},"interfaceScale":1.15,"dataFontSize":14,"useSystemTitleBar":true,
+    "updateCheck":"auto"
   }`);
   expect(s.theme).toBe("dark");
   expect(s.keymap.run).toBe("Mod-Enter");
@@ -555,9 +557,40 @@ test("Settings", () => {
     "keymap",
     "pageSize",
     "theme",
+    "updateCheck",
     "useSystemTitleBar",
     "version",
   ]);
+  expect(s.updateCheck).toBe("auto");
+});
+
+// updates.rs UpdateStatus, UpdateInfo, InstallMode, UpdateEvent (updates::tests::wire_shapes).
+test("Updates", () => {
+  const policies: UpdateCheck[] = JSON.parse('["ask","auto","off"]');
+  expect(policies).toHaveLength(3);
+  const status: UpdateStatus = JSON.parse('{"policy":"ask","lastCheck":5,"askNow":true,"currentVersion":"0.2.0"}');
+  expect(Object.keys(status).sort()).toEqual(["askNow", "currentVersion", "lastCheck", "policy"]);
+  expect(status.askNow).toBe(true);
+  const info: UpdateInfo = JSON.parse(`{"version":"0.3.0","currentVersion":"0.2.0","date":null,"notes":"n",
+    "install":{"kind":"downloadPage","url":"https://github.com/Cemoche/tablemax/releases/tag/v0.3.0"}}`);
+  expect(Object.keys(info).sort()).toEqual(["currentVersion", "date", "install", "notes", "version"]);
+  const modes: InstallMode[] = [
+    JSON.parse('{"kind":"inPlace"}'),
+    info.install,
+    JSON.parse('{"kind":"unsupported","reason":"r"}'),
+  ];
+  const describe = (m: InstallMode) => (m.kind === "downloadPage" ? m.url : m.kind === "unsupported" ? m.reason : m.kind);
+  expect(modes.map(describe)).toEqual(["inPlace", "https://github.com/Cemoche/tablemax/releases/tag/v0.3.0", "r"]);
+  const events: UpdateEvent[] = [
+    JSON.parse('{"event":"progress","data":{"downloaded":300000,"total":600100}}'),
+    JSON.parse('{"event":"progress","data":{"downloaded":5,"total":null}}'),
+    JSON.parse('{"event":"ready"}'),
+    JSON.parse('{"event":"failed","data":{"error":{"kind":"connection","message":"x"}}}'),
+    JSON.parse('{"event":"cancelled"}'),
+  ];
+  const label = (e: UpdateEvent) =>
+    e.event === "progress" ? `${e.data.downloaded}/${e.data.total}` : e.event === "failed" ? e.data.error.kind : e.event;
+  expect(events.map(label)).toEqual(["300000/600100", "5/null", "ready", "connection", "cancelled"]);
 });
 
 // store.rs SafeMode and ConnectionConfig.safeMode (safety.rs serde_names), error.rs
@@ -944,6 +977,15 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
   expect(failed.error?.kind).toBe("query");
   const done: StructureOutcome = JSON.parse('{"applied":true,"failedIndex":null,"error":null,"committed":0}');
   expect(done).toEqual({ applied: true, failedIndex: null, error: null, committed: 0 });
+});
+
+// error.rs host_is_serialized_only_when_set (the same literal JSON).
+test("a changed host key carries the offending known_hosts line", () => {
+  const e: AppError = JSON.parse(
+    '{"kind":"hostKeyChanged","message":"SHA256:x","host":"db.example:22","offending":"/home/demo/.ssh/known_hosts:3"}',
+  );
+  expect(Object.keys(e).sort()).toEqual(["host", "kind", "message", "offending"]);
+  expect(e.offending).toBe("/home/demo/.ssh/known_hosts:3");
 });
 
 // manager.rs structure_refusals_name_nothing_and_keep_their_wire_shape (the same literal JSON).

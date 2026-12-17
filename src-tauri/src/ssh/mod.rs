@@ -1,3 +1,4 @@
+pub mod acl;
 pub mod agent;
 pub mod config;
 pub mod known_hosts;
@@ -19,7 +20,7 @@ use zeroize::Zeroizing;
 /// behind, unwiped), and wiped when dropped, on every path (the error ones too).
 pub(crate) fn read_text_file(path: &Path, max: u64) -> io::Result<Zeroizing<String>> {
     let mut bytes = Zeroizing::new(Vec::new());
-    read_bounded_into(path, max, |_| Ok(()), &mut bytes)?;
+    read_bounded_into(path, max, |_, _| Ok(()), &mut bytes)?;
     // Moves the buffer, no copy; the emptied `Zeroizing<Vec>` left behind holds nothing.
     match String::from_utf8(std::mem::take(&mut *bytes)) {
         Ok(text) => Ok(Zeroizing::new(text)),
@@ -44,17 +45,17 @@ pub(crate) fn read_text_file(path: &Path, max: u64) -> io::Result<Zeroizing<Stri
 /// the open's `NotFound` error, for the caller to read as "nothing recorded" or not.
 pub(crate) fn read_bounded(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    read_bounded_into(path, max, |_| Ok(()), &mut bytes)?;
+    read_bounded_into(path, max, |_, _| Ok(()), &mut bytes)?;
     Ok(bytes)
 }
 
-/// [`read_bounded`], with `check` run on the metadata of the opened handle (`fstat`: the
+/// [`read_bounded`], with `check` run on the opened handle and its metadata (`fstat`: the
 /// file a link points to) before anything is read; its error is returned as is. For
 /// config text, which is not secret.
 pub(crate) fn read_bounded_checked(
     path: &Path,
     max: u64,
-    check: impl FnOnce(&std::fs::Metadata) -> io::Result<()>,
+    check: impl FnOnce(&File, &std::fs::Metadata) -> io::Result<()>,
 ) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     read_bounded_into(path, max, check, &mut bytes)?;
@@ -67,7 +68,7 @@ pub(crate) fn read_bounded_checked(
 fn read_bounded_into(
     path: &Path,
     max: u64,
-    check: impl FnOnce(&std::fs::Metadata) -> io::Result<()>,
+    check: impl FnOnce(&File, &std::fs::Metadata) -> io::Result<()>,
     bytes: &mut Vec<u8>,
 ) -> io::Result<()> {
     let mut file = open_nonblocking(path)?;
@@ -78,7 +79,7 @@ fn read_bounded_into(
             "not a regular file",
         ));
     }
-    check(&meta)?;
+    check(&file, &meta)?;
     // One byte more than the file: `read_to_end` then sees the end without growing.
     let want = meta.len().min(max).saturating_add(1);
     bytes.reserve_exact(usize::try_from(want).unwrap_or(0));
