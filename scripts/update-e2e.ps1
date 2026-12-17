@@ -19,12 +19,19 @@
 # at the end, also after a failure. One line
 # per check, "ok   ...", "info ..." or "FAIL ...", then exit code 0 when every check passed,
 # 1 otherwise, 2 for wrong arguments. Windows only.
+# Nothing here waits without a bound (issue #876: a hung run kept the job alive for 45 minutes):
+# the whole script has one deadline (TimeoutSeconds + 420 s, at most 780 s: under the workflow
+# step's own 15 minutes), each wait has its own timeout inside it, every stage prints a
+# timestamped line, and on a bound hit the script lists what is running, kills the TableMax and
+# installer process trees and exits 1. The cleanup in `finally` has its own short bound.
+# A transcript of the whole run goes to -TranscriptPath (the workflow uploads it on failure).
 [CmdletBinding()]
 param(
   [Parameter(Mandatory)] [string] $Installer,
   [Parameter(Mandatory)] [string] $Feed,
   [Parameter(Mandatory)] [string] $Expected,
-  [Parameter(Mandatory)] [ValidateRange(10, 3600)] [int] $TimeoutSeconds
+  [Parameter(Mandatory)] [ValidateRange(10, 3600)] [int] $TimeoutSeconds,
+  [string] $TranscriptPath
 )
 
 Set-StrictMode -Version Latest
@@ -39,8 +46,18 @@ $InstallTimeout = 300
 $UninstallTimeout = 60
 $RelaunchTimeout = 60    # the installer's relaunch, after the new DisplayVersion
 
-function Ok([string] $Message) { Write-Output "ok   $Message" }
-function Info([string] $Message) { Write-Output "info $Message" }
+$ScriptStart = [DateTime]::UtcNow
+$CleanupBudget = 90      # seconds, on top of the deadline, for the `finally` block
+$ScriptDeadline = $ScriptStart.AddSeconds([Math]::Min($TimeoutSeconds + 420, 780))
+
+function Stamp { '[' + [DateTime]::UtcNow.ToString('HH:mm:ss') + ' +' + [int]([DateTime]::UtcNow - $ScriptStart).TotalSeconds + 's]' }
+function Ok([string] $Message) { Write-Output "ok   $(Stamp) $Message" }
+function Info([string] $Message) { Write-Output "info $(Stamp) $Message" }
+function Stage([string] $Message) { Write-Output "---- $(Stamp) $Message" }
+
+# Seconds left before the script's deadline (at least 1).
+function Get-Remaining { [Math]::Max(1, [int][Math]::Floor(($ScriptDeadline - [DateTime]::UtcNow).TotalSeconds)) }
+function Test-Overdue { [DateTime]::UtcNow -ge $ScriptDeadline }
 
 # Arguments first, on every system (scripts/test-release-scripts.sh runs these on Linux).
 if ($Expected -notmatch '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$') {
@@ -65,14 +82,39 @@ function Get-DisplayVersion {
 }
 
 # Starts a program and waits for it alone, up to $TimeoutSeconds; returns its exit code.
-function Invoke-Program([string] $Path, [string[]] $Arguments, [int] $TimeoutSeconds) {
+# The wait is also capped by the script's deadline; on a hit the program's tree is killed.
+function Invoke-Program([string] $Path, [string[]] $Arguments, [int] $TimeoutSeconds, [switch] $Cleanup) {
+  if (-not $Cleanup) { $TimeoutSeconds = [Math]::Min($TimeoutSeconds, (Get-Remaining)) }
   $p = Start-Process -FilePath $Path -ArgumentList $Arguments -PassThru
   $null = $p.Handle # keeps the handle open, or ExitCode stays empty
   if (-not $p.WaitForExit($TimeoutSeconds * 1000)) {
+    try { $p.Kill($true) } catch { }
     throw "$(Split-Path -Leaf $Path) $($Arguments -join ' ') still running after ${TimeoutSeconds}s"
   }
-  $p.WaitForExit()
-  return $p.ExitCode
+  return $p.ExitCode   # no argument-less WaitForExit(): it would wait for the children's output too
+}
+
+# The processes that can keep the step alive: TableMax itself, its installer and uninstaller.
+function Get-Leftovers {
+  @(Get-Process -ErrorAction SilentlyContinue | Where-Object {
+      $_.Id -ne $PID -and $_.ProcessName -match 'TableMax|tablemax|setup|uninstall'
+    })
+}
+
+function Show-Running([string] $Why) {
+  Info "$Why: processes still running"
+  foreach ($p in Get-Leftovers) {
+    $path = try { $p.Path } catch { '?' }
+    $start = try { $p.StartTime.ToString('HH:mm:ss') } catch { '?' }
+    Write-Output "     pid $($p.Id) $($p.ProcessName) started $start path $path"
+  }
+}
+
+# Kills the whole tree of every leftover, each kill bounded to a few seconds.
+function Stop-Leftovers {
+  foreach ($p in Get-Leftovers) {
+    try { $p.Kill($true); $null = $p.WaitForExit(5000) } catch { Info "could not stop pid $($p.Id): $($_.Exception.Message)" }
+  }
 }
 
 # The lines of a file another process may be writing, or none.
@@ -121,6 +163,10 @@ function Show-Report {
 }
 
 $status = 0
+$transcribing = $false
+if ($TranscriptPath) {
+  try { $null = Start-Transcript -LiteralPath $TranscriptPath -Force; $transcribing = $true } catch { Info "no transcript: $($_.Exception.Message)" }
+}
 $installed = $false
 $feedServer = $null
 $script:Exe = $null
@@ -134,6 +180,7 @@ try {
   New-Item -ItemType Directory -Force -Path (Split-Path -Parent $script:Log) | Out-Null
   Remove-Item -LiteralPath $script:Log -Force -ErrorAction SilentlyContinue
 
+  Stage "start: deadline in $([int]($ScriptDeadline - $ScriptStart).TotalSeconds)s"
   # The feed, on loopback only.
   $python = (Get-Command python -ErrorAction SilentlyContinue)
   if (-not $python) { throw 'python is needed to serve the feed' }
@@ -150,6 +197,7 @@ try {
   Ok "feed served on http://127.0.0.1:$Port from $Feed"
 
   # The old version.
+  Stage "installing the old version silently (bound ${InstallTimeout}s)"
   $installed = $true
   $code = Invoke-Program $Installer @('/S') $InstallTimeout
   if ($code -ne 0) { throw "$(Split-Path -Leaf $Installer) /S exited with $code" }
@@ -163,8 +211,10 @@ try {
   Ok "$old installed silently (/S) in $location"
 
   # The update: the app runs the installer and exits; the installer replaces the install.
+  Stage "starting the old app; waiting for DisplayVersion $Expected (bound ${TimeoutSeconds}s)"
   Start-App 1
   $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+  if ($deadline -gt $ScriptDeadline) { $deadline = $ScriptDeadline }
   while ((Get-DisplayVersion) -ne $Expected) {
     if (Test-Line '^error: ') { throw "the old version logged an error" }
     if ([DateTime]::UtcNow -ge $deadline) {
@@ -175,6 +225,7 @@ try {
   }
   Ok "the old version installed ${Expected}: DisplayVersion $Expected"
 
+  Stage "waiting for the new version's start (relaunch bound ${RelaunchTimeout}s)"
   # The new version's own start: relaunched by the installer (/R), with the variable or not.
   $started = "^started $([regex]::Escape($Expected))$"
   $relaunch = [DateTime]::UtcNow.AddSeconds($RelaunchTimeout)
@@ -198,6 +249,7 @@ try {
     }
     Ok "the installed app starts as $Expected"
   }
+  Stage "waiting for the new version's update check"
   while (-not (Test-Line '^up to date$')) {
     if (Test-Line '^error: ') { throw "the new version logged an error" }
     if ([DateTime]::UtcNow -ge $deadline) { throw "the new version did not finish its check within ${TimeoutSeconds}s" }
@@ -208,16 +260,18 @@ try {
   if ($shown -ne $Expected) { throw "DisplayVersion is '$shown' at the end, not $Expected" }
   Ok "installed version (DisplayVersion) is $Expected"
 } catch {
-  Write-Output "FAIL $($_.Exception.Message)"
+  Write-Output "FAIL $(Stamp) $($_.Exception.Message)"
+  Show-Running 'on failure'
   $status = 1
 } finally {
-  if ($script:Exe) { Stop-App }
+  Stage "cleanup (bound ${CleanupBudget}s)"
+  try { Stop-Leftovers } catch { Info "cleanup: $($_.Exception.Message)" }
   Show-Report
   if ($installed -and (Test-Path -LiteralPath $UninstallKey)) {
     try {
       $uninstaller = (Get-RegValue (Get-ItemProperty -LiteralPath $UninstallKey) 'UninstallString')
       if ($uninstaller) { $uninstaller = $uninstaller.Trim('"') }
-      $null = Invoke-Program $uninstaller @('/S') $UninstallTimeout
+      $null = Invoke-Program $uninstaller @('/S') $UninstallTimeout -Cleanup
       $deadline = [DateTime]::UtcNow.AddSeconds($UninstallTimeout)
       while ((Test-Path -LiteralPath $UninstallKey) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 250 }
       if (Test-Path -LiteralPath $UninstallKey) { Info "cleanup: $UninstallKey still there ${UninstallTimeout}s after the silent uninstall" }
@@ -225,5 +279,8 @@ try {
     } catch { Info "cleanup: the silent uninstall failed: $($_.Exception.Message)" }
   }
   if ($feedServer -and -not $feedServer.HasExited) { try { $feedServer.Kill($true) } catch { } }
+  try { Stop-Leftovers } catch { }
+  Stage "done, status $status"
+  if ($transcribing) { try { $null = Stop-Transcript } catch { } }
 }
 exit $status
