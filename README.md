@@ -411,9 +411,15 @@ open connection, `Ctrl+Shift+K` shows the list again.
   default to `verify-full` for remote hosts and `prefer` for local hosts or SSH tunnels.
 - **SSH tunnels**: password, private key (passphrase asked when the key is encrypted) or
   SSH agent: on Linux and macOS (where launchd provides it) the agent that `SSH_AUTH_SOCK`
-  names; on Windows `SSH_AUTH_SOCK` when it names a pipe, then the OpenSSH agent of Windows,
-  then Pageant (the first one that answers is used, and a missing agent never falls back to
-  a password or a key file). `~/.ssh/config` aliases are resolved (`HostName`, `User`, `Port`,
+  names; on Windows `SSH_AUTH_SOCK` when it names a pipe, then the OpenSSH agent of Windows
+  (the first one that answers is used, and a missing agent never falls back to a password or
+  a key file). On Windows the program behind an agent pipe is checked before anything is
+  sent to it: a pipe you name must be served by you, an administrator or SYSTEM, and the
+  OpenSSH agent's well-known pipe by the OpenSSH service itself (an agent of yours that
+  serves that name, such as 1Password's, is used once `SSH_AUTH_SOCK` names the pipe).
+  Pageant is used when `SSH_AUTH_SOCK` names its pipe (Pageant 0.75 or later; the path is in
+  the file `pageant --openssh-config` writes); it is not looked for on its own. A signature
+  the agent does not give within 15 seconds ends the attempt. `~/.ssh/config` aliases are resolved (`HostName`, `User`, `Port`,
   `IdentityFile`). An unknown host key is shown as a `SHA256:…` fingerprint to confirm,
   then saved in the app's `known_hosts`; a changed key blocks the connection. A tunnel does
   not open a forwarding port on your machine for anyone to use: TableMax lets only its

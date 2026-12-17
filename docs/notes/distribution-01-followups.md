@@ -43,9 +43,10 @@ update feature itself.
 
 ## Windows and macOS (open issues of the area)
 
-- #455 — Windows SSH agent hardening: verify the pipe server's owner, bound agent signing,
-  decide on Pageant's legacy path. Pageant's place in the order is a unit test; a real try is
-  W5 of the manual check.
+- #455 (done) — Windows SSH agent hardening: each agent pipe's server is checked (owner of
+  the pipe object and server process user), each agent request is bounded, Pageant is only
+  reached through `SSH_AUTH_SOCK` (its legacy transports have no owner check). Left: finding
+  Pageant's pipe on its own, with the check; a real try is W5 of the manual check.
 - #839 — SSH config on Windows: `Include` and config files with a write ACE for others.
 - #450 and #793 — Windows: the app takes 3 to 4.5 s to exit on WebView2 131, past the close
   gate's fallback; the main window sometimes stays blank on windows-2022.

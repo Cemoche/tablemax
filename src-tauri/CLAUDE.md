@@ -105,12 +105,15 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   them, `HostKeyAlias`, the app file the only one written; a changed key names its
   `<file>:<line>`, shown to the user, never logged), MongoDB's loopback end of a tunnel (`socks.rs`), the
   SSH agent a tunnel authenticates with (`agent.rs`: `SSH_AUTH_SOCK` on Unix; on Windows
-  `SSH_AUTH_SOCK` when it names a pipe, the OpenSSH agent pipe, then Pageant; an agent only
-  ever falls back to another agent, never to a password or a key file).
+  `SSH_AUTH_SOCK` when it names a pipe, then the OpenSSH agent pipe, each pipe's server
+  checked before use, `pipe_owner_rule`, a refusal ending the search; Pageant only through
+  `SSH_AUTH_SOCK`, #455; each agent request bounded, `tunnel::AGENT_REQUEST_TIMEOUT`; an
+  agent only ever falls back to another agent, never to a password or a key file).
   `acl.rs`: on Windows the config and every `Include`d file must pass OpenSSH for Windows'
   owner / ACL rule (owner the user, Administrators or SYSTEM; no write for any other
   trustee), read through the opened handle with `windows-sys`; the decision is plain data,
-  tested everywhere (#839).
+  tested everywhere (#839). It also reads who serves an agent pipe (`pipe_server`: owner
+  of the pipe object, user of the server process when readable).
   A tunnel is never a forwarder on a local port (#151, see "Loopback listeners").
 - `relay.rs` — the connections to a server that the app opens itself (`Route`: over TCP
   to count the bytes, or on an SSH channel) and the one-connection relay MySQL needs
