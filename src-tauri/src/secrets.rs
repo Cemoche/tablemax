@@ -128,14 +128,14 @@ impl SecretStore for OsKeyring {
     }
 }
 
-/// Time a keyring call may take while no call has reached an entry successfully yet (at
+/// Time a keyring call may take while no answer proved the collection open yet (at
 /// start, and again after a call that timed out), and every call on macOS: the call may
 /// raise the system's unlock prompt (a locked Linux collection, a locked macOS keychain, a
 /// macOS access prompt per item), which waits for a person to read it and type a password.
 /// GNOME's prompt never times out by itself.
 pub const FIRST_CALL_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// Time a keyring call may take once a call reached an entry successfully: an unlocked
+/// Time a keyring call may take once an answer proved the collection open: an unlocked
 /// store answers a local IPC call in milliseconds; 15 s is far above a loaded machine's
 /// latency and below D-Bus' own 25 s method-call timeout, so a hung service is reported by
 /// us, in our words.
@@ -161,9 +161,11 @@ pub fn os_keyring() -> Arc<BoundedSecretStore> {
 /// The one timeout policy of every keyring call (#386). A locked Secret Service, or one
 /// waiting on an unlock prompt, can block a call indefinitely; each call therefore runs on
 /// a thread of its own while the caller waits at most [`FIRST_CALL_TIMEOUT`] or
-/// [`CALL_TIMEOUT`]. Only a call that reached an entry and succeeded (`get`, `set`,
-/// `delete`, `read_previous`) earns the shorter limit: `available` answers at once even
-/// from a locked collection, and an error (a cancelled prompt) proves nothing unlocked. No
+/// [`CALL_TIMEOUT`]. Only an answer that proves the collection open earns the shorter
+/// limit: a successful `set`, or a `get` / `read_previous` that returned a value. A Secret
+/// Service search for a missing entry (a `get` of nothing, any `delete`) answers at once
+/// from a locked collection, as `available` does, and an error (a cancelled prompt) proves
+/// nothing unlocked: the `set` after them may still raise the unlock prompt. No
 /// lock is held across the call: the caller waits on a condition variable, which releases
 /// its mutex.
 ///
@@ -182,8 +184,13 @@ pub fn os_keyring() -> Arc<BoundedSecretStore> {
 ///   ([`KeyringUnanswered::TimedOut`]) is undone (the entry is removed): the caller reported
 ///   nothing saved and put nothing back for it, so the entry must not keep a value the app
 ///   believes absent; the next connect asks for the secret (fail closed). When that removal
-///   fails, the entry is remembered: the next call on it removes it first, and a read that
-///   cannot is refused with a message saying what the keyring holds (as #751 does);
+///   fails, the entry is remembered: the next call on it removes it first; a `get` that
+///   cannot is refused with a message saying what the keyring holds (as #751 does), and a
+///   `read_previous` (a save about to replace it) reads it as `Unreadable`, nothing to put
+///   back. The mark lives in memory only, so it lasts until the app quits: it needs a set
+///   that succeeded and a delete that failed right after on a keyring that answered both,
+///   the id is already in `keyring_leftovers` (the timed-out write noted it), and this module
+///   never writes `app.db`;
 /// - a late `delete` leaves the entry removed (the next connect asks for it);
 /// - late reads and failures are dropped (a read value is freed, never used).
 ///
@@ -198,7 +205,7 @@ pub struct BoundedSecretStore {
 
 #[derive(Default)]
 struct Health {
-    /// A call reached an entry successfully since the start or the last timeout.
+    /// An answer proved the collection open since the start or the last timeout.
     answered: AtomicBool,
     /// Calls that timed out and have not answered yet.
     unanswered: AtomicUsize,
@@ -246,11 +253,16 @@ fn typed_left_error(kind: SecretKind) -> AppError {
     )
 }
 
-/// Overwrites a typed value before it is freed (best effort, as `store::PreviousSecrets`).
-fn wipe(value: String) {
-    let mut bytes = value.into_bytes();
-    bytes.fill(0);
-    std::hint::black_box(&bytes);
+/// A typed value, overwritten when it is dropped (best effort, as `store::PreviousSecrets`),
+/// also when the store's `set` panics.
+struct Typed(String);
+
+impl Drop for Typed {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        bytes.fill(0);
+        std::hint::black_box(&bytes);
+    }
 }
 
 enum Phase<T> {
@@ -269,13 +281,6 @@ fn lock_phase<T>(call: &Call<T>) -> MutexGuard<'_, Phase<T>> {
 }
 
 const STUCK_REASON: &str = "it may be locked, or waiting for an unlock prompt";
-
-/// Whether a call reaches an entry: only those earn the shorter limit.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Reach {
-    Entry,
-    Status,
-}
 
 impl BoundedSecretStore {
     fn new(inner: Arc<dyn SecretStore>, first: Duration, later: Duration) -> Self {
@@ -303,7 +308,7 @@ impl BoundedSecretStore {
     fn call<T: Send + 'static>(
         &self,
         op: &'static str,
-        reach: Reach,
+        opens: fn(&T) -> bool,
         run: impl FnOnce(&dyn SecretStore, &Health) -> AppResult<T> + Send + 'static,
         late: impl FnOnce(&dyn SecretStore, &Health, AppResult<T>) + Send + 'static,
     ) -> AppResult<T> {
@@ -320,7 +325,7 @@ impl BoundedSecretStore {
         let spawned = std::thread::Builder::new().name("keyring".into()).spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| run(inner.as_ref(), &health)))
                 .unwrap_or_else(|_| Err(AppError::new(ErrorKind::Secret, format!("keyring {op} failed"))));
-            let reached = reach == Reach::Entry && result.is_ok();
+            let reached = result.as_ref().is_ok_and(opens);
             let mut phase = lock_phase(&theirs);
             if matches!(*phase, Phase::Abandoned) {
                 drop(phase);
@@ -372,17 +377,17 @@ impl SecretStore for BoundedSecretStore {
     /// A store that does not answer in time is unavailable. Its answer proves nothing about
     /// a lock (the status is known without the collection), so it never shortens the limit.
     fn available(&self) -> bool {
-        self.call("status", Reach::Status, |s, _| Ok(s.available()), |_, _, _| {}).unwrap_or(false)
+        self.call("status", |_| false, |s, _| Ok(s.available()), |_, _, _| {}).unwrap_or(false)
     }
 
     fn set(&self, key: &SecretKey, value: &str) -> AppResult<()> {
-        let (k, late_key, value) = (key.clone(), key.clone(), value.to_string());
+        let (k, late_key, value) = (key.clone(), key.clone(), Typed(value.to_string()));
         self.call(
             "set",
-            Reach::Entry,
+            |_| true,
             move |s, health| {
-                let written = s.set(&k, &value);
-                wipe(value);
+                let written = s.set(&k, &value.0);
+                drop(value);
                 if written.is_ok() {
                     health.settled_entry(&k);
                 }
@@ -401,7 +406,7 @@ impl SecretStore for BoundedSecretStore {
         let k = key.clone();
         self.call(
             "get",
-            Reach::Entry,
+            Option::is_some,
             move |s, health| {
                 health.clear_typed_left(s, &k)?;
                 s.get(&k)
@@ -414,9 +419,13 @@ impl SecretStore for BoundedSecretStore {
         let k = key.clone();
         self.call(
             "get",
-            Reach::Entry,
+            |stored| matches!(stored, Stored::Value(_)),
             move |s, health| {
-                health.clear_typed_left(s, &k)?;
+                // An entry left by a late set that still cannot be removed holds nothing to
+                // put back; the save's own set overwrites it and clears the mark.
+                if health.clear_typed_left(s, &k).is_err() {
+                    return Ok(Stored::Unreadable);
+                }
                 s.read_previous(&k)
             },
             |_, _, _| {},
@@ -427,7 +436,7 @@ impl SecretStore for BoundedSecretStore {
         let k = key.clone();
         self.call(
             "delete",
-            Reach::Entry,
+            |_| false,
             move |s, health| {
                 let removed = s.delete(&k);
                 if removed.is_ok() {
@@ -670,8 +679,9 @@ mod tests {
         assert_eq!(gate.inner.get(&key).unwrap().as_deref(), Some("old"));
     }
 
-    /// The late set could not be undone: the entry is not read as the connection's secret;
-    /// the next call removes it first, and says so while it cannot.
+    /// The late set could not be undone: the entry is never read as the connection's secret;
+    /// the next call removes it first and a `get` says so while it cannot. A save of that
+    /// entry still works: its `read_previous` finds nothing to put back, its set overwrites.
     #[test]
     fn a_late_set_that_cannot_be_undone_is_never_read_back() {
         let (gate, s) = gated(SHORT, LONG);
@@ -687,7 +697,21 @@ mod tests {
         assert_eq!(e.kind, ErrorKind::Secret);
         assert!(e.message.contains("save it again with the right password"), "{}", e.message);
         assert!(!e.message.contains("typed\"") && !e.message.contains("old\""));
-        assert!(s.read_previous(&key).is_err());
+        assert!(matches!(s.read_previous(&key), Ok(Stored::Unreadable)), "a save is not refused");
+        s.set(&key, "right").unwrap();
+        assert_eq!(s.get(&key).unwrap().as_deref(), Some("right"), "the save settled the entry");
+    }
+
+    /// Without a save, the next call that can remove the left-over value does.
+    #[test]
+    fn a_late_set_left_over_is_removed_by_the_next_read() {
+        let (gate, s) = gated(SHORT, LONG);
+        let key = SecretKey::new("c1", SecretKind::DbPassword);
+        gate.fail_deletes.store(true, SeqCst);
+        gate.close();
+        assert!(s.set(&key, "typed").is_err());
+        gate.open();
+        settle(&s);
         gate.fail_deletes.store(false, SeqCst);
         assert_eq!(s.get(&key).unwrap(), None, "removed first, then read");
         assert_eq!(gate.inner.get(&key).unwrap(), None);
@@ -702,16 +726,19 @@ mod tests {
         assert_eq!(s.get(&key).unwrap_err().keyring, Some(KeyringUnanswered::TimedOut));
         gate.open();
         settle(&s);
+        assert!(s.settled(), "the late panic counted as an answer");
+        // A panic in time is an error, not a stuck keyring (a limit it never reaches).
+        let (gate, s) = gated(LONG, LONG);
+        gate.panic_gets.store(true, SeqCst);
+        let e = s.get(&key).unwrap_err();
+        assert_eq!((e.kind, e.keyring), (ErrorKind::Secret, None));
+        assert!(s.settled());
         gate.panic_gets.store(false, SeqCst);
         assert_eq!(s.get(&key).unwrap(), None);
-        // A panic in time is an error, not a stuck keyring.
-        gate.panic_gets.store(true, SeqCst);
-        assert_eq!(s.get(&key).unwrap_err().keyring, None);
-        assert!(s.settled());
     }
 
     #[test]
-    fn the_long_limit_applies_until_an_entry_answered_and_again_after_a_timeout() {
+    fn the_long_limit_applies_until_the_collection_proved_open_and_again_after_a_timeout() {
         let (gate, s) = gated(LONG, SHORT);
         let key = SecretKey::new("c1", SecretKind::DbPassword);
         assert_eq!(s.timeout(), LONG);
@@ -721,15 +748,35 @@ mod tests {
         gate.fail_sets.store(true, SeqCst);
         assert!(s.set(&key, "v").is_err());
         assert_eq!(s.timeout(), LONG, "an error keeps the long limit");
-        s.get(&key).unwrap();
-        assert_eq!(s.timeout(), SHORT);
+        // Searches for a missing entry answer at once from a locked collection.
+        assert!(matches!(s.read_previous(&key), Ok(Stored::Nothing)));
+        assert_eq!(s.get(&key).unwrap(), None);
+        s.delete(&key).unwrap();
+        assert_eq!(s.timeout(), LONG, "reads of nothing and deletes keep the long limit");
+        gate.fail_sets.store(false, SeqCst);
+        s.set(&key, "v").unwrap();
+        assert_eq!(s.timeout(), SHORT, "a set went through: the collection is open");
         gate.close();
         let e = s.get(&key).unwrap_err();
         assert_eq!(e.keyring, Some(KeyringUnanswered::TimedOut));
         assert_eq!(s.timeout(), LONG, "an unlock prompt may be waiting again");
         gate.open();
         settle(&s);
-        assert_eq!(s.timeout(), SHORT);
+        assert_eq!(s.timeout(), SHORT, "the late read returned a value");
+    }
+
+    /// The import's path (#386 review): a new id read as an edit finds nothing, then sets.
+    #[test]
+    fn a_read_of_nothing_leaves_the_long_limit_for_the_set() {
+        let (_gate, s) = gated(LONG, SHORT);
+        let key = SecretKey::new("new-id", SecretKind::DbPassword);
+        assert!(matches!(s.read_previous(&key), Ok(Stored::Nothing)));
+        assert_eq!(s.timeout(), LONG, "the set that follows may raise the unlock prompt");
+        let (gate, s) = gated(LONG, SHORT);
+        let stored = SecretKey::new("saved", SecretKind::DbPassword);
+        gate.inner.set(&stored, "tablemax").unwrap();
+        assert!(matches!(s.read_previous(&stored), Ok(Stored::Value(_))));
+        assert_eq!(s.timeout(), SHORT, "a value was read: the collection is open");
     }
 
     #[test]
