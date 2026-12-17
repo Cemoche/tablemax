@@ -2,7 +2,8 @@
 # Tests for scripts/release-check-version.sh, the glibc check of scripts/release-smoke.sh,
 # scripts/release-files.sh, scripts/release-bump.sh, scripts/release-check-order.sh,
 # scripts/release-notes.sh, scripts/release-tools.sh, scripts/release-updater.sh (keys made
-# at run time), scripts/release-update-feed.sh (fixture manifests, fake gh), scripts/release-check-absent.sh (fake gh) and the logic of scripts/release-smoke-macos.sh (against stubs of the macOS
+# at run time), scripts/release-signer.sh (no download: a local archive) and the shape of the
+# signing jobs of release.yml, scripts/release-update-feed.sh (fixture manifests, fake gh), scripts/release-check-absent.sh (fake gh) and the logic of scripts/release-smoke-macos.sh (against stubs of the macOS
 # tools).
 # Usage: bash scripts/test-release-scripts.sh
 #   (needs jq, dpkg-deb, objdump, objcopy, readelf, curl, minisign; no network: file:// URLs
@@ -1258,13 +1259,15 @@ done
 
 # --- macOS publication (release.yml publish, README) ----------------------------------
 
-# publish runs after the macOS smoke tests and downloads the DMG they tested.
+# sign and publish run after the macOS smoke tests and download the DMG they tested.
 publish_job="$(sed -n '/^  publish:$/,$p' "$ROOT/.github/workflows/release.yml")"
-if [[ "$publish_job" == *"needs: [smoke, smoke-windows, smoke-macos]"* && "$publish_job" == *"name: tablemax-macos"* \
+sign_job="$(sed -n '/^  sign:$/,/^  publish:$/p' "$ROOT/.github/workflows/release.yml")"
+if [[ "$publish_job" == *"needs: [smoke, smoke-windows, smoke-macos, sign]"* && "$publish_job" == *"name: tablemax-macos"* \
+   && "$sign_job" == *"needs: [smoke, smoke-windows, smoke-macos]"* && "$sign_job" == *"name: tablemax-macos"* \
    && "$publish_job" == *'dmg="packages/TableMax_${version}_universal.dmg"'* ]]; then
-  ok "release.yml: publish needs smoke-macos, downloads tablemax-macos and checks the DMG"
+  ok "release.yml: sign and publish need smoke-macos, download tablemax-macos; publish checks the DMG"
 else
-  fail "release.yml: publish needs smoke-macos, downloads tablemax-macos and checks the DMG"
+  fail "release.yml: sign and publish need smoke-macos, download tablemax-macos; publish checks the DMG"
 fi
 build_macos_job="$(sed -n '/^  build-macos:$/,/^  smoke-macos:$/p' "$ROOT/.github/workflows/release.yml")"
 if [[ "$build_macos_job" == *'bash scripts/release-files.sh --platform macos --version "$version" packages'* ]]; then
@@ -1284,8 +1287,8 @@ fi
 # --- update feed (scripts/release-updater.sh) -----------------------------------------
 # Keys made here with minisign (the format of the Tauri signer: its .sig is the base64 of a
 # minisign signature, its public key the base64 of a minisign public key file), in $TMP:
-# never committed. The Tauri signer itself is stubbed; the publish-dry-run job of
-# release.yml runs the real one with a throwaway key.
+# never committed. The Tauri signer itself is stubbed; the sign-dry-run job of release.yml
+# runs the real one (scripts/release-signer.sh) with a throwaway key.
 
 UPD="$ROOT/scripts/release-updater.sh"
 F="$TMP/feed"
@@ -1475,7 +1478,7 @@ else
 fi
 
 # The configuration: the owner's public key, one HTTPS endpoint, no updater artifacts from the
-# bundler (the publish job signs), the plugin not yet registered in the app (Task 12).
+# bundler (the sign job signs), the plugin not yet registered in the app (Task 12).
 conf="$ROOT/src-tauri/tauri.conf.json"
 pub_text="$(jq -r .plugins.updater.pubkey "$conf" | base64 -d 2>/dev/null)"
 if [[ "$pub_text" == "untrusted comment: minisign public key: F6376630A4DEF643"$'\n'RW* ]]; then
@@ -1497,43 +1500,115 @@ else
   fail "no committed Tauri configuration sets createUpdaterArtifacts or a dangerous* option"
 fi
 
-# The signing key reaches one job only: publish, on a tag, in the environment `release`.
-publish_only="$(job_text publish)"
-dry_run="$(job_text publish-dry-run)"
-all_secrets="$(grep -c 'secrets\.' "$ROOT/.github/workflows/release.yml")"
-if [[ "$publish_only" == *"environment: release"* && "$publish_only" == *"secrets.TAURI_SIGNING_PRIVATE_KEY }}"* \
-   && "$publish_only" == *"secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}"* \
-   && "$(grep -c 'secrets\.' <<<"$publish_only")" == "$all_secrets" \
-   && "$publish_only" == *"if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"* ]]; then
-  ok "release.yml: only publish (tag push, environment release) reads a secret"
+# The signing key reaches one job only: sign, on a tag, in the environment `release`.
+WF="$ROOT/.github/workflows/release.yml"
+# The code of each job, without comment lines (a comment saying "no pnpm" is not a pnpm step).
+job_code() { job_text "$1" | grep -v '^[[:space:]]*#'; }
+sign_only="$(job_code sign)"
+publish_only="$(job_code publish)"
+sign_dry="$(job_code sign-dry-run)"
+dry_run="$(job_code publish-dry-run)"
+all_secrets="$(grep -c 'secrets\.' "$WF")"
+if [[ "$sign_only" == *"environment: release"* && "$sign_only" == *"secrets.TAURI_SIGNING_PRIVATE_KEY }}"* \
+   && "$sign_only" == *"secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}"* \
+   && "$(grep -c 'secrets\.' <<<"$sign_only")" == "$all_secrets" \
+   && "$(grep -c '^ *environment:' "$WF")" == 1 \
+   && "$sign_only" == *"if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"* ]]; then
+  ok "release.yml: only sign (tag push, environment release) reads a secret; no other job has an environment"
 else
-  fail "release.yml: only publish (tag push, environment release) reads a secret"
+  fail "release.yml: only sign (tag push, environment release) reads a secret; no other job has an environment"
+fi
+# sign installs only the signer: no Node, no pnpm, no dependency, no apt package (root package
+# scripts), no cache, no Rust toolchain, a read-only token not kept in .git/config, and hands
+# on the signatures only. sign-dry-run installs the same.
+shape_ok() { # $1 = job text
+  [[ -n "$1" && "$1" != *"setup-node"* && "$1" != *"pnpm"* && "$1" != *"npm "* && "$1" != *"npx"* \
+     && "$1" != *"node_modules"* && "$1" != *"cache"* && "$1" != *"rust-toolchain"* \
+     && "$1" != *"cargo install"* && "$1" != *"contents: write"* \
+     && "$1" == *"persist-credentials: false"* && "$1" =~ permissions:[[:space:]]+contents:\ read \
+     && "$1" == *'bash scripts/release-signer.sh install "$RUNNER_TEMP/signer"'* \
+     && "$1" != *"apt-get"* && "$1" != *"ci-apt-install"* && "$1" != *"minisign"* \
+     && "$1" != *"release-updater.sh verify"* && "$1" == *'RELEASE_UPDATER_TAURI="$'* \
+     && "$(grep -c 'actions/upload-artifact@' <<<"$1")" -ge 1 ]]
+}
+if shape_ok "$sign_only" && [[ "$(grep -c 'actions/upload-artifact@' <<<"$sign_only")" == 1 \
+   && "$sign_only" == *"name: tablemax-update-signatures"* && "$sign_only" == *"path: signatures/"* \
+   && "$sign_only" == *'mv packages/*.sig signatures/'* ]]; then
+  ok "release.yml: sign installs only the pinned signer (no Node, pnpm, dependency, apt package, cache), read-only token, uploads the signatures only"
+else
+  fail "release.yml: sign installs only the pinned signer (no Node, pnpm, dependency, apt package, cache), read-only token, uploads the signatures only"
+fi
+if shape_ok "$sign_dry" && [[ "$sign_dry" != *"secrets."* && "$sign_dry" != *"environment:"* \
+   && "$sign_dry" == *"signer generate --ci"* && "$sign_dry" == *"name: tablemax-update-signatures-dry-run"* \
+   && "$sign_dry" == *"github.event_name != 'push'"* \
+   && "$sign_dry" == *"needs.build-macos.result == 'skipped'"* \
+   && "$sign_dry" != *"needs.smoke-macos.result == 'skipped'"* ]]; then
+  ok "release.yml: sign-dry-run has sign's shape, a throwaway key, no secret or environment; stand-ins only when macOS was not built"
+else
+  fail "release.yml: sign-dry-run has sign's shape, a throwaway key, no secret or environment; stand-ins only when macOS was not built"
+fi
+# publish: no environment, no secret, no signer; it takes the four signatures of sign.
+if [[ -n "$publish_only" && "$publish_only" != *"secrets."* && "$publish_only" != *"environment:"* \
+   && "$publish_only" != *"release-updater.sh sign"* && "$publish_only" != *"release-signer.sh install"* \
+   && "$publish_only" != *"pnpm"* && "$publish_only" != *"setup-node"* \
+   && "$publish_only" == *"persist-credentials: false"* && "$publish_only" == *"contents: write"* \
+   && "$publish_only" == *"name: tablemax-update-signatures"* && "$publish_only" == *"ci-apt-install.sh minisign"* \
+   && "$publish_only" == *'release-signer.sh take "$version" signatures packages'* ]]; then
+  ok "release.yml: publish has no environment, secret or signer, and takes the signatures of sign"
+else
+  fail "release.yml: publish has no environment, secret or signer, and takes the signatures of sign"
 fi
 if [[ -n "$dry_run" && "$dry_run" != *"secrets."* && "$dry_run" != *"environment:"* \
-   && "$dry_run" != *"gh release"* && "$dry_run" != *"contents: write"* \
-   && "$dry_run" == *"signer generate --ci"* && "$dry_run" == *"release-updater.sh verify"* \
-   && "$dry_run" == *"github.event_name != 'push'"* \
-   && "$dry_run" == *"needs.build-macos.result == 'skipped'"* \
-   && "$dry_run" != *"needs.smoke-macos.result == 'skipped'"* ]]; then
-  ok "release.yml: publish-dry-run signs with a throwaway key, without secret, environment or publication; stand-ins only when macOS was not built"
+   && "$dry_run" != *"gh release"* && "$dry_run" != *"contents: write"* && "$dry_run" != *"pnpm"* \
+   && "$dry_run" == *"needs: [smoke-macos, sign-dry-run]"* \
+   && "$dry_run" == *"name: tablemax-update-signatures-dry-run"* \
+   && "$dry_run" == *'release-signer.sh take "$version" signatures packages'* \
+   && "$dry_run" == *"ci-apt-install.sh minisign"* && "$dry_run" == *'release-updater.sh verify "$PUBKEY"'* \
+   && "$dry_run" == *'release-updater.sh verify "$committed"'* ]]; then
+  ok "release.yml: publish-dry-run takes the dry-run signatures and checks them again, without secret, environment or publication"
 else
-  fail "release.yml: publish-dry-run signs with a throwaway key, without secret, environment or publication; stand-ins only when macOS was not built"
+  fail "release.yml: publish-dry-run takes the dry-run signatures and checks them again, without secret, environment or publication"
 fi
-# In publish: verified against the committed key before the manifest, the manifest before
-# the release, the release a draft until every file is up.
-order_ok=1
-prev=0
-for step in 'release-updater.sh sign' 'release-updater.sh verify "$pubkey"' 'release-updater.sh manifest' \
-  'gh release create' '--draft=false'; do
-  line="$(grep -nF -- "$step" <<<"$publish_only" | head -1 | cut -d: -f1)"
-  if [[ -z "$line" || "$line" -le "$prev" ]]; then order_ok=0; fi
-  prev="${line:-0}"
-done
-if [[ $order_ok -eq 1 && "$publish_only" == *'jq -r .plugins.updater.pubkey src-tauri/tauri.conf.json'* \
-   && "$publish_only" == *'--draft'* ]]; then
-  ok "release.yml: publish signs, verifies against the committed key, writes latest.json, then publishes a draft"
+# Every action of the workflow is pinned to a full commit SHA.
+unpinned="$(grep -E '^\s*-?\s*uses:' "$WF" | grep -vE 'uses: [A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}( |$)' || true)"
+if [[ -z "$unpinned" && "$(grep -cE '^\s*-?\s*uses:' "$WF")" -gt 0 ]]; then
+  ok "release.yml: every uses: is pinned to a commit SHA"
 else
-  fail "release.yml: publish signs, verifies against the committed key, writes latest.json, then publishes a draft"
+  fail "release.yml: every uses: is pinned to a commit SHA ($unpinned)"
+fi
+# In sign: the key checked, then the signing, then the upload. In publish: the signatures
+# verified against the committed key before the manifest, the manifest before
+# the release, the release a draft until every file is up.
+in_order() { # $1 = job text, then the steps in order
+  local text="$1" step line prev=0; shift
+  for step in "$@"; do
+    line="$(grep -nF -- "$step" <<<"$text" | head -1 | cut -d: -f1)"
+    if [[ -z "$line" || "$line" -le "$prev" ]]; then return 1; fi
+    prev="$line"
+  done
+}
+if in_order "$sign_only" 'The updater signing key is there' 'release-updater.sh sign' 'actions/upload-artifact@'; then
+  ok "release.yml: sign checks the key is there, signs, then hands on the signatures"
+else
+  fail "release.yml: sign checks the key is there, signs, then hands on the signatures"
+fi
+# publish runs only when sign succeeded: it needs sign, and its condition has no status
+# function that would let it run after a failed or skipped sign.
+publish_if="$(grep -E '^    if:' <<<"$publish_only")"
+needs_sign_re='^    needs: \[(.*, )?sign(, .*)?\]$'
+if [[ "$(grep -E '^    needs:' <<<"$publish_only")" =~ $needs_sign_re && "$publish_if" == "    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')" \
+   && "$publish_if" != *"always()"* && "$publish_if" != *"cancelled()"* && "$publish_if" != *"failure()"* ]]; then
+  ok "release.yml: publish needs sign, and its if: has no always() / !cancelled() / failure()"
+else
+  fail "release.yml: publish needs sign, and its if: has no always() / !cancelled() / failure() ($publish_if)"
+fi
+if in_order "$publish_only" 'release-check-absent.sh' 'release-signer.sh take' \
+     'jq -r .plugins.updater.pubkey src-tauri/tauri.conf.json' 'release-updater.sh verify "$pubkey"' \
+     'release-updater.sh manifest' 'gh release create' '--draft=false' \
+   && grep -qE 'gh release create .* --draft \\$' <<<"$publish_only"; then
+  ok "release.yml: publish verifies the signatures against the committed key, writes latest.json, then publishes a draft"
+else
+  fail "release.yml: publish verifies the signatures against the committed key, writes latest.json, then publishes a draft"
 fi
 # release-check-absent.sh: publish starts only when no release nor draft exists for the tag.
 # A fake gh runs the script's own jq filter on a fixture list of releases.
@@ -1560,20 +1635,76 @@ expect "release-check-absent: a list that cannot be read stops it" 2 "could not 
   env PATH="$F/gh:$PATH" FAKE_GH_FAILS=1 bash "$ABSENT" o/r v1.2.3
 expect "release-check-absent: a tag with a quote is refused" 2 "Usage:" \
   env PATH="$F/gh:$PATH" FAKE_GH_RELEASES="$F/releases-other.json" bash "$ABSENT" o/r 'v1" or true'
-if [[ "$(job_text publish | grep -nF 'release-check-absent.sh' | head -1 | cut -d: -f1)" -lt \
-      "$(job_text publish | grep -nF 'release-updater.sh sign' | head -1 | cut -d: -f1)" ]]; then
-  ok "release.yml: publish checks that no release or draft exists before it signs"
+# publish: release-check-absent.sh is its first step after the checkout.
+first_run="$(grep -nE '^      - (name|uses|run):' <<<"$publish_only" | sed -n 2p)"
+absent_line="$(grep -nF 'release-check-absent.sh' <<<"$publish_only" | head -1 | cut -d: -f1)"
+second_step="$(grep -nE '^      - (name|uses|run):' <<<"$publish_only" | sed -n 3p | cut -d: -f1)"
+if [[ "$first_run" == *"No release or draft exists for this tag yet"* && -n "$absent_line" \
+   && "$absent_line" -lt "$second_step" ]]; then
+  ok "release.yml: publish first checks that no release or draft exists for the tag"
 else
-  fail "release.yml: publish checks that no release or draft exists before it signs"
+  fail "release.yml: publish first checks that no release or draft exists for the tag"
 fi
-# The job that gets the key: pinned tools, no cache, no persisted token, the CLI run directly.
-if [[ "$(job_text publish)" == *"persist-credentials: false"* && "$(job_text publish)" != *"cache: pnpm"* \
-   && "$(job_text publish)" != *"check-latest"* && "$(job_text publish)" =~ version:\ 10\.[0-9]+\.[0-9]+ \
-   && "$(job_text publish)" =~ node-version:\ 22\.[0-9]+\.[0-9]+ ]]; then
-  ok "release.yml: publish pins pnpm and Node, restores no cache, keeps no token in .git/config"
+
+# release-signer.sh: the signer of sign, pinned to the Tauri CLI of pnpm-lock.yaml.
+SIGNER="$ROOT/scripts/release-signer.sh"
+lock_cli="$(awk '/^      .@tauri-apps\/cli.:$/ { f = 1; next } f && /version:/ { print $2; exit }' "$ROOT/pnpm-lock.yaml")"
+if [[ -n "$lock_cli" && "$(bash "$SIGNER" version)" == "$lock_cli" ]]; then
+  ok "release-signer: pins the Tauri CLI version of pnpm-lock.yaml ($lock_cli)"
 else
-  fail "release.yml: publish pins pnpm and Node, restores no cache, keeps no token in .git/config"
+  fail "release-signer: pins the Tauri CLI version of pnpm-lock.yaml (signer $(bash "$SIGNER" version), lock '$lock_cli')"
 fi
+if grep -qE '^SHA256="[0-9a-f]{64}"$' "$SIGNER" && grep -qF -- "--proto '=https'" "$SIGNER" \
+   && grep -qE '^URL="https://github\.com/tauri-apps/tauri/releases/download/tauri-cli-v\$\{VERSION\}/' "$SIGNER"; then
+  ok "release-signer: downloads the Tauri release over HTTPS only, checked against a pinned SHA-256"
+else
+  fail "release-signer: downloads the Tauri release over HTTPS only, checked against a pinned SHA-256"
+fi
+S="$TMP/signer"
+mkdir -p "$S/fake/x"
+printf '#!/bin/sh\necho "tauri-cli %s"\n' "$lock_cli" >"$S/fake/x/cargo-tauri"
+chmod +x "$S/fake/x/cargo-tauri"
+tar -czf "$S/fake.tgz" -C "$S/fake/x" cargo-tauri
+expect "release-signer: an archive without the pinned SHA-256 is refused" 1 "does not have the pinned SHA-256" \
+  env RELEASE_SIGNER_ARCHIVE="$S/fake.tgz" bash "$SIGNER" install "$S/bin"
+if [[ ! -e "$S/bin/cargo-tauri" ]]; then ok "release-signer: nothing installed from a refused archive"; else
+  fail "release-signer: nothing installed from a refused archive"; fi
+# take: the four signatures of the version, and nothing else.
+take_fixture() { # $1 = dir: packages/ with the update files, sigs/ with their four .sig
+  mkdir -p "$1/packages" "$1/sigs"
+  local n
+  for n in TableMax_1.2.3_amd64.AppImage TableMax_1.2.3_amd64.deb TableMax_1.2.3_x64-setup.exe \
+    TableMax_1.2.3_universal.app.tar.gz; do
+    printf 'file\n' >"$1/packages/$n"
+    printf 'c2lnbmF0dXJl' >"$1/sigs/$n.sig"
+  done
+}
+take_fixture "$S/t1"
+out="$(bash "$SIGNER" take 1.2.3 "$S/t1/sigs" "$S/t1/packages" 2>&1)"; rc=$?
+if [[ $rc -eq 0 && "$(grep -c '^ok   ' <<<"$out")" == 4 && "$(find "$S/t1/packages" -name '*.sig' | wc -l)" == 4 \
+   && -z "$(ls -A "$S/t1/sigs")" ]]; then
+  ok "release-signer take: moves the four signatures next to their files"
+else
+  fail "release-signer take: moves the four signatures next to their files (exit $rc, output: $out)"
+fi
+take_fixture "$S/t2" && printf 'x' >"$S/t2/sigs/extra.sh"
+expect "release-signer take: refuses anything else in the artifact" 1 "unexpected entry in the signatures artifact: extra.sh" \
+  bash "$SIGNER" take 1.2.3 "$S/t2/sigs" "$S/t2/packages"
+if [[ -z "$(find "$S/t2/packages" -name '*.sig')" ]]; then ok "release-signer take: moves nothing when it refuses"; else
+  fail "release-signer take: moves nothing when it refuses"; fi
+take_fixture "$S/t3" && rm "$S/t3/sigs/TableMax_1.2.3_amd64.deb.sig"
+expect "release-signer take: refuses a missing signature" 1 "has no TableMax_1.2.3_amd64.deb.sig" \
+  bash "$SIGNER" take 1.2.3 "$S/t3/sigs" "$S/t3/packages"
+take_fixture "$S/t4" && rm "$S/t4/sigs/TableMax_1.2.3_amd64.deb.sig" \
+  && ln -s "$S/t4/packages/TableMax_1.2.3_amd64.deb" "$S/t4/sigs/TableMax_1.2.3_amd64.deb.sig"
+expect "release-signer take: refuses a signature that is a link" 1 "has no TableMax_1.2.3_amd64.deb.sig" \
+  bash "$SIGNER" take 1.2.3 "$S/t4/sigs" "$S/t4/packages"
+take_fixture "$S/t5"
+expect "release-signer take: refuses signatures of another version" 1 "unexpected entry in the signatures artifact" \
+  bash "$SIGNER" take 1.2.4 "$S/t5/sigs" "$S/t5/packages"
+take_fixture "$S/t6" && rm "$S/t6/packages/TableMax_1.2.3_x64-setup.exe"
+expect "release-signer take: refuses a signature without its file" 1 "has no TableMax_1.2.3_x64-setup.exe for the signature" \
+  bash "$SIGNER" take 1.2.3 "$S/t6/sigs" "$S/t6/packages"
 
 # release-update-feed.sh: the fixed feed (release update-feed) every release updates, which
 # never goes backward. Fixture manifests; a fake gh records what publish would change.
@@ -1766,6 +1897,19 @@ elif [[ "${GITHUB_ACTIONS:-}" == true ]]; then
 else
   echo "skip - update-e2e.ps1 argument tests (no pwsh here; CI runs them)"
 fi
+# Issue #876: no unbounded wait in the Windows script, and the workflow ends a hung job.
+if ! grep -n -E 'Start-Process[^#]*-Wait|\.WaitForExit\(\)' "$E2E_PS" >/dev/null; then
+  ok "update-e2e.ps1: no Start-Process -Wait and no WaitForExit() without a timeout"
+else
+  fail "update-e2e.ps1: no Start-Process -Wait and no WaitForExit() without a timeout"
+fi
+for needle in 'ScriptDeadline' 'Show-Running' 'Stop-Leftovers' 'Start-Transcript'; do
+  if grep -q "$needle" "$E2E_PS"; then ok "update-e2e.ps1 has: $needle"; else fail "update-e2e.ps1 has: $needle"; fi
+done
+for needle in 'if: always()' 'Kill leftover TableMax' 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9' \
+  'update-e2e-transcript.txt'; do
+  if grep -qF "$needle" "$ROOT/.github/workflows/update-e2e.yml"; then ok "update-e2e.yml has: $needle"; else fail "update-e2e.yml has: $needle"; fi
+done
 e2e_jobs="$(sed -n '/^jobs:/,$p' "$ROOT/.github/workflows/update-e2e.yml")"
 for needle in 'runs-on: windows-latest' 'build 0.0.1 nsis' 'scripts/update-e2e.ps1' 'runs-on: macos-latest' \
   'build 0.0.1 app' 'update-e2e.sh run-macos \' 'update-e2e.sh run-macos-refused' 'needs.macos.result'; do

@@ -288,21 +288,14 @@ the version from the commits since the last tag, and asks before pushing the tag
    (its version, beta or stable, unless a higher version was already published: the feed never
    goes backward).
 
-   **The publish job waits for the owner's approval.** It runs in the GitHub environment
+   **The sign job waits for the owner's approval.** It runs in the GitHub environment
    `release`, which holds the update key and has a required reviewer (the owner, with no
-   administrator bypass). Once the smoke tests are green the run stops at "Waiting": the
-   owner opens Actions → the run → **Review deployments**, ticks `release` and chooses
-   **Approve and deploy**. Until then nothing is signed or published; the tags `v*` are also
-   covered by a ruleset that restricts creating, updating and deleting them (administrators
-   can bypass it). `/release` checks both settings before it tags.
-
-   **The publish job waits for the owner's approval.** It runs in the GitHub environment
-   `release`, which holds the update key and has a required reviewer (the owner, with no
-   administrator bypass). Once the smoke tests are green the run stops at "Waiting": the
-   owner opens Actions → the run → **Review deployments**, ticks `release` and chooses
-   **Approve and deploy**. Until then nothing is signed or published; the tags `v*` are also
-   covered by a ruleset that restricts creating, updating and deleting them (administrators
-   can bypass it). `/release` checks both settings before it tags.
+   administrator bypass); the publish job runs only after it. Once the smoke tests are green
+   the run stops at "Waiting": the owner opens Actions → the run → **Review deployments**,
+   ticks `release` and chooses **Approve and deploy**. Until then nothing is signed or
+   published; the tags `v*` are also covered by a ruleset that restricts creating, updating
+   and deleting them (administrators can bypass it). `/release` checks both settings before
+   it tags.
 
 **The update feed.** `latest.json` is what installed apps will read (tauri-plugin-updater,
 endpoint `https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json` in
@@ -331,16 +324,21 @@ the public key it was built with, `plugins.updater.pubkey`.
   (`TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`), which only `v*` tags
   can use, after the reviewer's approval; the owner created the pair once with `pnpm tauri signer generate -w <file>` (a
   strong password) and keeps a backup of both, off GitHub, in a password manager. The key
-  is never committed, printed or given to a pull request: only the `publish` job, on a tag,
-  gets it, in the two steps that sign. If the secrets are missing, `publish` stops at "The
-  updater signing key is there" and publishes nothing; set them with
+  is never committed, printed or given to a pull request: only the `sign` job, on a tag,
+  gets it. Two of its steps name the secrets, but the key is available to the whole job, so
+  that job runs nothing else than the pinned artifact actions, the repository's scripts and
+  the signer (the prebuilt Tauri CLI, pinned by version and SHA-256 in
+  `scripts/release-signer.sh`): no Node, no pnpm, no project dependency, no apt package. It
+  hands on the four signatures only, which `publish` checks with minisign against the
+  committed public key before anything is public. If the secrets are missing, `sign` stops at
+  "The updater signing key is there" and nothing is published; set them with
   `gh secret set TAURI_SIGNING_PRIVATE_KEY --env release --repo Cemoche/tablemax < <key file>`
   and `gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD --env release --repo Cemoche/tablemax`.
 - Losing the private key means installed apps can no longer be updated (they would need a
   manual install of a build with a new public key); a leaked key means rotating it the same
   way. Changing `plugins.updater.pubkey` is that rotation: never do it to make a release pass.
-- Pull requests that touch the release files run `publish-dry-run` instead: the same steps
-  with a throwaway key made in the job, `latest.json` kept as the artifact
+- Pull requests that touch the release files run `sign-dry-run` and `publish-dry-run`
+  instead: the same two jobs, with a throwaway key made in `sign-dry-run` and no environment, `latest.json` kept as the artifact
   `tablemax-update-feed-dry-run`, nothing published.
 
 The Windows installer is published **unsigned** and the macOS app **signed ad hoc, not
