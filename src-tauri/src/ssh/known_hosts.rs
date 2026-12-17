@@ -109,6 +109,8 @@ pub struct HostKeySettings {
     pub global_files: Option<Vec<PathBuf>>,
     /// `HostKeyAlias`: the name the key is looked up and stored under.
     pub alias: Option<String>,
+    /// `HostKeyAlgorithms` as written (`ssh::config::restrict_host_key_algorithms`).
+    pub algorithms: Option<String>,
 }
 
 /// Paths only, no secret: `Clone` (and no `Debug` needed).
@@ -226,7 +228,10 @@ fn with_port(name: &str, port: u16) -> String {
 /// The names `host:port` is looked up under: OpenSSH's; for an address, also Rust's
 /// spelling of it (`::7f00:1` for `::127.0.0.1`) and the form it was written in, in lower
 /// case, which this app recorded before #548 (a record under any of them is the same
-/// server's). Stricter than OpenSSH, which looks up its canonical form only.
+/// server's). Stricter than OpenSSH, which looks up its canonical form only (ssh.c
+/// canonicalises an address given as the host and does not lower-case it first): kept on
+/// purpose (#844), since a name looked up too widely can only show a changed key or a
+/// record the user wrote, never hide one.
 fn lookup_names(host: &str, port: u16) -> Vec<Vec<u8>> {
     let mut names: Vec<String> = vec![openssh_name(host)];
     names.extend(address(host).map(|ip| ip.to_string()));
@@ -351,6 +356,8 @@ struct Entry<'a> {
     line: usize,
     marker: Marker,
     hosts: &'a [u8],
+    /// The key type field, when the line has one.
+    key_type: Option<&'a [u8]>,
     /// The base64 field, after the key type, when the line has one.
     key: Option<&'a [u8]>,
 }
@@ -359,7 +366,7 @@ struct Entry<'a> {
 /// or tabs (leading ones skipped, a CR before the line end dropped), a first field
 /// starting with `#` makes a comment, an optional marker (`@cert-authority` or
 /// `@revoked`, only one; any other `@word` voids the line), then the hosts field, the key
-/// type and the base64 key (the type field is not compared: the key carries its own).
+/// type and the base64 key (the type must be the key's own, see [`parse_key`]).
 fn entries(text: &[u8]) -> impl Iterator<Item = Entry<'_>> {
     text.split(|&b| b == b'\n').enumerate().filter_map(|(i, line)| {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -382,14 +389,32 @@ fn entries(text: &[u8]) -> impl Iterator<Item = Entry<'_>> {
             line: i + 1,
             marker,
             hosts,
-            key: fields.nth(1),
+            key_type: fields.next(),
+            key: fields.next(),
         })
     })
 }
 
-fn parse_key(b64: &[u8]) -> Result<PublicKey, String> {
+fn parse_key_data(b64: &[u8]) -> Result<PublicKey, String> {
     let b64 = std::str::from_utf8(b64).map_err(|_| "the key is not base64".to_string())?;
     russh::keys::parse_public_key_base64(b64).map_err(|e| e.to_string())
+}
+
+/// The key of a line. Its type field must be the name of the key's own algorithm
+/// (`sshkey_read`: "ensure type of blob matches type at start of line", else
+/// `SSH_ERR_KEY_TYPE_MISMATCH`, and OpenSSH drops the line as invalid, #844). Where
+/// OpenSSH skips such a line, this one is an error that fails the file, like a key that
+/// does not parse: it may be the server's record.
+fn parse_key(label: Option<&[u8]>, b64: &[u8]) -> Result<PublicKey, String> {
+    let key = parse_key_data(b64)?;
+    let own = key.algorithm();
+    if label != Some(own.as_str().as_bytes()) {
+        return Err(format!(
+            "the key type field does not name the key (a {} key): ssh drops such a line",
+            own.as_str()
+        ));
+    }
+    Ok(key)
 }
 
 /// What one file records for the looked-up names.
@@ -411,7 +436,7 @@ fn records(text: &[u8], names: &[Vec<u8>]) -> Result<Records, (usize, String)> {
         match entry.marker {
             Marker::None => {
                 if let Some(b64) = entry.key {
-                    out.keys.push((entry.line, parse_key(b64).map_err(|e| (entry.line, e))?));
+                    out.keys.push((entry.line, parse_key(entry.key_type, b64).map_err(|e| (entry.line, e))?));
                 }
             }
             Marker::CertAuthority => {
@@ -424,15 +449,16 @@ fn records(text: &[u8], names: &[Vec<u8>]) -> Result<Records, (usize, String)> {
 }
 
 /// The line of `text` that marks `key` `@revoked`, whatever its host pattern and with
-/// tabs after the marker too (stricter than OpenSSH, which applies it to the hosts it
-/// names, with a space after the marker). A line whose key does not parse cannot hold the
+/// tabs after the marker too, and whatever its type field says (stricter than OpenSSH,
+/// which applies it to the hosts it names, with a space after the marker, and drops a line
+/// whose type field is not its key's). A line whose key does not parse cannot hold the
 /// presented key, which did.
 fn revoked_line(text: &[u8], key: &PublicKey) -> Option<usize> {
     entries(text)
         .find(|e| {
             e.marker == Marker::Revoked
                 && e.key
-                    .and_then(|b64| parse_key(b64).ok())
+                    .and_then(|b64| parse_key_data(b64).ok())
                     .is_some_and(|k| k.key_data() == key.key_data())
         })
         .map(|e| e.line)
@@ -876,6 +902,26 @@ mod tests {
         match kh.verify("db.example", 22, &k) {
             HostKeyVerdict::Unverifiable { reason } => assert!(reason.contains("sys")),
             other => panic!("expected Unverifiable, got {other:?}"),
+        }
+    }
+
+    /// `sshkey_read` refuses a line whose type field is not its key's own (OpenSSH
+    /// `sshkey.c`, "ensure type of blob matches type at start of line"): ssh drops it, this
+    /// reader refuses the file naming the line, never reads the key as recorded (#844).
+    #[test]
+    fn a_key_line_whose_type_label_is_not_its_keys_is_refused() {
+        let k = key();
+        let good = k.to_openssh().unwrap();
+        let verdict = |line: String| verdict_with(format!("db.example {line}\n"), "db.example", 22, &k);
+        assert_eq!(outcome(&verdict(good.clone())), "Known");
+        for label in ["ssh-rsa", "ecdsa-sha2-nistp256", "ssh-ed2551", "SSH-ED25519", "x"] {
+            let bad = good.replacen("ssh-ed25519", label, 1);
+            match verdict(bad) {
+                HostKeyVerdict::Unverifiable { reason } => {
+                    assert!(reason.contains(":1:") && reason.contains("type field"), "{label}: {reason}")
+                }
+                other => panic!("{label}: {other:?}"),
+            }
         }
     }
 

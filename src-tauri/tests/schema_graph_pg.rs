@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, Instant};
 
-use common::{params_from_url, pg_urls, unique_schema};
+use common::{params_from_url, pg_locale_url, pg_urls, unique_schema};
 use pg_refuser::{Refused, Refuser};
 use tablemax_lib::driver::graph::{GraphColumn, GraphLimits, GraphLink, GraphTable, SchemaGraph};
 use tablemax_lib::driver::postgres::{ROLLBACK_ATTEMPTS, connect_postgres};
@@ -1652,6 +1652,8 @@ async fn a_cancel_nobody_asked_for_runs_the_read_again() {
 /// English (#717): the read reports a timeout, as with an English server, and is not run
 /// again. The decision compares the time taken with the session's limit, never the words.
 /// Before that limit, the same reply is a cancel nobody asked for (#686): run once more.
+/// A real French server runs the same check in
+/// [`session_timeout_on_a_french_server_is_a_timeout`] (#715).
 #[tokio::test]
 async fn session_timeout_worded_in_another_language_is_a_timeout() {
     for url in pg_urls() {
@@ -1688,6 +1690,40 @@ async fn session_timeout_worded_in_another_language_is_a_timeout() {
             db.close().await;
         }
     }
+}
+
+/// [`session_timeout_worded_in_another_language_is_a_timeout`] against a server that really
+/// speaks French (`pg16fr`, #715; skipped with a message when `TABLEMAX_TEST_PG_LOCALE_URL`
+/// is not set), no relay: a statement stopped by the session's `statement_timeout` is
+/// worded by the server in French, and the read still reports a timeout, never run again.
+#[tokio::test]
+async fn session_timeout_on_a_french_server_is_a_timeout() {
+    let Some(url) = pg_locale_url() else { return };
+    let db = open(&url).await;
+    create_wide_tables(&db.s).await;
+    // The server's own wording of a timeout is French (and 57014), else this proves nothing.
+    run(&db.s, "SET statement_timeout = 100").await;
+    let own = db.s.execute("SELECT pg_sleep(5)").await.unwrap_err();
+    assert_eq!(own.sqlstate.as_deref(), Some("57014"), "{}", own.message);
+    assert!(
+        own.message.contains("annulation"),
+        "the server answered in English: {}",
+        own.message
+    );
+    assert_eq!(db.state().await, "idle");
+
+    run(&db.s, "SET statement_timeout = 2").await;
+    for round in 0..10 {
+        let err = db.s.schema_graph(Some(&db.schema)).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Query, "round {round}: {}", err.message);
+        assert_eq!(
+            err.message,
+            format!("reading schema {} timed out", db.schema),
+            "round {round}"
+        );
+        assert_eq!(db.state().await, "idle", "round {round}");
+    }
+    db.close().await;
 }
 
 /// The session may be one where the user left a transaction open: the read never joins

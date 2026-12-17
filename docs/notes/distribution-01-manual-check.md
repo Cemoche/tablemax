@@ -350,9 +350,13 @@ Note the Windows version (10 or 11) and whether the account is a standard user.
 - [ ] W5. **SSH agent.** A tunnel with authentication **SSH agent**, three cases, to a host
   you can reach with the key: (a) the OpenSSH Authentication Agent service started
   (`Start-Service ssh-agent`, `ssh-add <key>`): connects; (b) the service stopped and Pageant
-  running with the key loaded: connects; (c) no agent at all: the error says "ssh agent not
-  available (tried: OpenSSH agent, Pageant)" (with `SSH_AUTH_SOCK` set to a pipe, it is listed
-  first) and TableMax does not offer a password in its place.
+  0.75 or later running with the key loaded, no `SSH_AUTH_SOCK`: connects (Pageant's pipe is
+  found on its own); a Pageant older than 0.75 alone: the error ends with "update it to
+  Pageant 0.75 or later"; (c) no agent at all: the error says "ssh agent not available
+  (tried: OpenSSH agent, Pageant)" (with `SSH_AUTH_SOCK` set to a pipe, it is listed first)
+  and TableMax does not offer a password in its place; (d) the service stopped and an agent
+  of yours on `\\.\pipe\openssh-ssh-agent` (1Password, Bitwarden, KeePassXC), no
+  `SSH_AUTH_SOCK`: connects.
 - [ ] W6. **AltGr in the editor.** On a keyboard layout with an AltGr key (German, French,
   Polish…): in the SQL editor AltGr+E types `€` (or the layout's own character), `{`, `[`
   and `\` can be typed; no editor shortcut fires. In a grid cell being edited the same keys
