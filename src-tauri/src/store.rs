@@ -294,7 +294,7 @@ pub(crate) fn make_file_private(path: &Path) -> std::io::Result<()> {
             // A symbolic link (a dotfiles setup pointing at a synced folder): its target is
             // not the app's to chmod, but the store still opens through it as before (#440).
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-                eprintln!("tablemax: the store's file mode is left as it is: {e}");
+                crate::stderr::notice(&format!("tablemax: the store's file mode is left as it is: {e}"));
             }
             r => tolerate_no_chmod(r)?,
         }

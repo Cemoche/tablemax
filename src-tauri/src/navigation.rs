@@ -198,14 +198,14 @@ pub fn guard<'a, R: tauri::Runtime, M: tauri::Manager<R>>(
 /// rest of a URL may carry anything).
 pub fn log_refusal(seen: Seen<'_>) {
     if seen.decision == Decision::Refuse {
-        eprintln!(
+        crate::stderr::notice(&format!(
             "tablemax: refused a {} to a {}: URL",
             match seen.request {
                 Request::Navigation => "navigation",
                 Request::NewWindow => "new window",
             },
             seen.url.scheme()
-        );
+        ));
     }
 }
 
