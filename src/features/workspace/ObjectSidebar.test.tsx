@@ -9,6 +9,7 @@ import { useFlags } from "../../stores/flags";
 import { useSettings } from "../../stores/settings";
 import { useSidebar } from "../../stores/sidebar";
 import { useDiagramViews } from "../../stores/diagramViews";
+import { __resetTransfersForTests, useTransfers } from "../../stores/transfers";
 import { type Workspace, documentCapabilities, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { TOOLTIP_DELAY_MS } from "../chrome/TooltipLayer";
 import { clearStatsTips } from "../documents/statsTip";
@@ -118,6 +119,7 @@ test("object_context_menu_actions: the items, in order, and what each does", asy
   expect(within(menu).getAllByRole("menuitem").map((i) => i.getAttribute("aria-label") ?? i.textContent)).toEqual([
     M.openNewTab,
     M.openStructure,
+    M.export,
     M.copyName,
     M.copyCreate,
     M.copySelectTop,
@@ -307,6 +309,46 @@ test("without the capabilities: no routines, no CREATE and no SELECT script", as
   expect(within(menu).queryByRole("menuitem", { name: M.copyCreate })).toBeNull();
   expect(within(menu).queryByText(M.copyScriptAs)).toBeNull();
   expect(within(menu).getByRole("menuitem", { name: M.openNewTab })).toBeTruthy();
+});
+
+test("no_export_entry_on_documents", async () => {
+  render(<ObjectSidebar workspace={{ ...workspace, dialect: null, capabilities: NO_SQL }} />);
+  const menu = await openMenu(/orders/);
+  expect(within(menu).queryByRole("menuitem", { name: M.export })).toBeNull();
+});
+
+test("export_entry_for_tables_and_views", async () => {
+  __resetTransfersForTests();
+  const columns = (names: string[]) => names.map((name) => ({ name }));
+  vi.mocked(ipc.tableInfo).mockImplementation(async (_w, object) =>
+    ({ object, kind: object.name === "active_users" ? "view" : "table", columns: columns(["id", "total"]) }) as never,
+  );
+  render(<ObjectSidebar workspace={workspace} />);
+  await userEvent.click(within(await openMenu(/orders/)).getByRole("menuitem", { name: M.export }));
+  const orders = { schema: "public", name: "orders" };
+  // All the rows, all the columns of table_info, in definition order.
+  await waitFor(() => expect(useTransfers.getState().dialog).not.toBeNull());
+  expect(ipc.tableInfo).toHaveBeenCalledWith("w1", orders, false);
+  expect(useTransfers.getState().dialog).toEqual({
+    workspaceId: "w1",
+    title: "orders",
+    source: { kind: "table", object: orders, columns: [], filters: [], combine: "and", sort: null },
+    columns: ["id", "total"],
+    checked: ["id", "total"],
+    tableSource: true,
+  });
+  useTransfers.getState().closeDialog();
+
+  // A view: no DROP / CREATE.
+  await userEvent.click(within(await openMenu(/active_users/)).getByRole("menuitem", { name: M.export }));
+  await waitFor(() => expect(useTransfers.getState().dialog).toMatchObject({ title: "active_users", tableSource: false }));
+  useTransfers.getState().closeDialog();
+
+  // The table's columns could not be read: said, no window.
+  vi.mocked(ipc.tableInfo).mockRejectedValue({ kind: "query", message: "no rights" });
+  await userEvent.click(within(await openMenu(/orders/)).getByRole("menuitem", { name: M.export }));
+  expect(await screen.findByText(S.exportFailed("no rights"))).toBeInTheDocument();
+  expect(useTransfers.getState().dialog).toBeNull();
 });
 
 test("the toolbar's Reload reloads the objects", async () => {

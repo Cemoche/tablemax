@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { toAppError } from "../lib/errors";
 import * as ipc from "../lib/ipc";
-import type { AppError, TransferEvent, TransferStart } from "../lib/types";
+import type { AppError, ExportSource, TransferEvent, TransferStart } from "../lib/types";
 
 /** Finished transfers kept (newest); running ones are never dropped. */
 export const MAX_FINISHED_TRANSFERS = 20;
@@ -38,6 +38,23 @@ export interface Transfer {
   cancelError: AppError | null;
 }
 
+/**
+ * A request for the export window (one at a time, per application): what to export and the
+ * columns to offer. Built by the caller (sidebar, table tab); names in it are data.
+ */
+export interface ExportDialogRequest {
+  workspaceId: string;
+  /** The exported object's name, for the window and the transfer's title. */
+  title: string;
+  source: ExportSource;
+  /** Every column the window offers, in the order proposed. */
+  columns: string[];
+  /** The columns checked to start with. */
+  checked: string[];
+  /** A table (not a view): DROP / CREATE TABLE can be written before the INSERTs. */
+  tableSource: boolean;
+}
+
 type ProgressData = Extract<TransferEvent, { event: "progress" }>["data"];
 
 interface TransfersState {
@@ -47,6 +64,12 @@ interface TransfersState {
   applyEvent: (jobId: string, e: TransferEvent) => void;
   cancel: (jobId: string) => Promise<void>;
   dismiss: (jobId: string) => void;
+  /** The export window's request, shown by `TransferDialogs`; null: no window. */
+  dialog: ExportDialogRequest | null;
+  /** Changes at each `openExport`: a new request is a new window (fresh state). */
+  dialogKey: number;
+  openExport: (req: ExportDialogRequest) => void;
+  closeDialog: () => void;
 }
 
 /** Progress waiting for the next flush: the newest per job. */
@@ -86,6 +109,11 @@ function prune(list: Transfer[]): Transfer[] {
 
 export const useTransfers = create<TransfersState>((set, get) => ({
   transfers: [],
+  dialog: null,
+  dialogKey: 0,
+
+  openExport: (req) => set((s) => ({ dialog: req, dialogKey: s.dialogKey + 1 })),
+  closeDialog: () => set({ dialog: null }),
 
   started: (meta, start) => {
     if (get().transfers.some((t) => t.jobId === start.jobId)) return;
@@ -192,5 +220,5 @@ export function __resetTransfersForTests() {
   pending.clear();
   if (timer) clearTimeout(timer);
   timer = null;
-  useTransfers.setState({ transfers: [] });
+  useTransfers.setState({ transfers: [], dialog: null });
 }

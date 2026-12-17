@@ -13,6 +13,7 @@ import { useSettings } from "../../stores/settings";
 import { useSidebar } from "../../stores/sidebar";
 import { useDiagramViews } from "../../stores/diagramViews";
 import { type Workspace, capabilitiesOf, sqlDialect, useWorkspaces } from "../../stores/workspaces";
+import { useTransfers } from "../../stores/transfers";
 import { ContextMenu, type MenuAnchor, type MenuItem, restoreFocusOnClose } from "../sidebar/ContextMenu";
 import { ObjectIcon } from "../sidebar/ObjectIcon";
 import { SidebarSearch, nameMatches } from "../sidebar/SidebarSearch";
@@ -363,6 +364,31 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
                 if (schema === null) return;
                 const tabId = useWorkspaces.getState().openDiagramTab(id, schema);
                 useDiagramViews.getState().focusTable(tabId, o.name, true);
+              },
+            },
+          ]
+        : []),
+      // Import / export (Task 8): every row and every column of the table or view.
+      ...(!caps.documents
+        ? [
+            {
+              label: S.menu.export,
+              run: () => {
+                setNotice(null);
+                ipc
+                  .tableInfo(id, ref, false)
+                  .then((info) => {
+                    const names = info.columns.map((c) => c.name);
+                    useTransfers.getState().openExport({
+                      workspaceId: id,
+                      title: o.name,
+                      source: { kind: "table", object: ref, columns: [], filters: [], combine: "and", sort: null },
+                      columns: names,
+                      checked: names,
+                      tableSource: info.kind === "table",
+                    });
+                  })
+                  .catch((e: unknown) => setNotice(S.exportFailed(toAppError(e).message)));
               },
             },
           ]
