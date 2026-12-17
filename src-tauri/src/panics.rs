@@ -40,7 +40,7 @@ fn install_hook_with(keep_previous: bool) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let location = info.location().map(|l| (l.file(), l.line(), l.column()));
-        crate::close_gate::notice(&panic_line(std::thread::current().name(), location));
+        crate::stderr::notice(&panic_line(std::thread::current().name(), location));
         if keep_previous {
             previous(info);
         }
@@ -70,7 +70,7 @@ pub fn contain<T>(site: &'static str, fallback: impl FnOnce() -> T, body: impl F
     match catch_unwind(AssertUnwindSafe(body)) {
         Ok(value) => value,
         Err(_) => {
-            crate::close_gate::notice(&format!("tablemax: a panic in the {site} was contained"));
+            crate::stderr::notice(&format!("tablemax: a panic in the {site} was contained"));
             fallback()
         }
     }
