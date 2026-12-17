@@ -212,13 +212,16 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   refused); no path-based `set_permissions` in app code (a source-scan test). No-ops
   for modes elsewhere (Windows ACLs).
 - `secrets.rs` — `SecretStore` trait; the OS keyring (private `OsKeyring`) is reachable only
-  through `os_keyring()`, a `BoundedSecretStore` (#386): every call on its own thread, the
-  caller waiting at most `FIRST_CALL_TIMEOUT` (90 s, until a call answered: an unlock prompt
-  waits for a person) or `CALL_TIMEOUT` (15 s), then a `Secret` "timed out" error; while a
-  timed-out call has not answered, new calls are refused at once ("not tried"); a `set` that
-  succeeds after its timeout is undone (entry removed, the next connect asks). An import
-  then falls back to Ask mode with its `KEYRING_FALLBACK` warning. `testing::GatedSecretStore`
-  (tests): a store that blocks until opened. `MemorySecretStore` (tests).
+  through `os_keyring()`, one `BoundedSecretStore` per process (#386): every call on its own
+  thread, the caller waiting at most `FIRST_CALL_TIMEOUT` (90 s: until a call reached an entry
+  successfully, again after a timeout, and always on macOS, where each item can prompt) or
+  `CALL_TIMEOUT` (15 s); `available()` and errors never shorten the limit. A timeout is a
+  `Secret` error marked `AppError::keyring` = `KeyringUnanswered::TimedOut` (a write may still
+  take effect: `store::save_connection` notes the id for the sweep); while it is unanswered,
+  new calls are refused at once (`NotTried`). A `set` that succeeds after its timeout is undone;
+  an undo that fails is remembered, and the next call on that entry removes it first or says
+  what the keyring holds. Callers serialize same-entry calls with the identity lock.
+  `testing::GatedSecretStore` (tests): a store that blocks until opened. `MemorySecretStore` (tests).
 - `keyring_sweep.rs` (#850) — the daily keyring cleanup, a spawned task started by the manager after the
   first successful keyring use (`with_keyring_sweep`, `keyring_used`; a locked Linux collection
   would otherwise open an unbounded unlock prompt), delete only (never a read: a read can prompt on macOS), best effort, bounded

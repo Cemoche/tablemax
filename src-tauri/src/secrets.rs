@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use crate::error::{AppError, AppResult, ErrorKind};
+use crate::error::{AppError, AppResult, ErrorKind, KeyringUnanswered};
 
 /// Keyring service name. It was the app identifier until that changed to
 /// `io.github.cemoche.tablemax` (#49); kept as is so saved passwords stay readable.
@@ -128,55 +128,129 @@ impl SecretStore for OsKeyring {
     }
 }
 
-/// Time a keyring call may take while no call has answered yet (at start, and again after a
-/// call that timed out): the call may raise the system's unlock prompt (a locked Linux
-/// collection, a locked macOS keychain), which waits for a person to read it and type a
-/// password. GNOME's prompt never times out by itself.
+/// Time a keyring call may take while no call has reached an entry successfully yet (at
+/// start, and again after a call that timed out), and every call on macOS: the call may
+/// raise the system's unlock prompt (a locked Linux collection, a locked macOS keychain, a
+/// macOS access prompt per item), which waits for a person to read it and type a password.
+/// GNOME's prompt never times out by itself.
 pub const FIRST_CALL_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// Time a keyring call may take once the keyring answered: an unlocked store answers a local
-/// IPC call in milliseconds; 15 s is far above a loaded machine's latency and below D-Bus'
-/// own 25 s method-call timeout, so a hung service is reported by us, in our words.
+/// Time a keyring call may take once a call reached an entry successfully: an unlocked
+/// store answers a local IPC call in milliseconds; 15 s is far above a loaded machine's
+/// latency and below D-Bus' own 25 s method-call timeout, so a hung service is reported by
+/// us, in our words.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The OS keyring, every call bounded by [`BoundedSecretStore`]. The only way to reach it.
-pub fn os_keyring() -> BoundedSecretStore {
-    BoundedSecretStore::new(Arc::new(OsKeyring), FIRST_CALL_TIMEOUT, CALL_TIMEOUT)
+/// macOS asks for access per keychain item (an ad hoc signed build asks again for each item
+/// after every update): any call may wait for a person, so every call gets the first limit.
+/// The refusal while a call is stuck keeps that from adding up to N × 90 s.
+const PROMPT_PER_ITEM: bool = cfg!(target_os = "macos");
+
+/// The OS keyring, every call bounded by [`BoundedSecretStore`]: the only way to reach it.
+/// One per process, so every caller shares its stuck state.
+pub fn os_keyring() -> Arc<BoundedSecretStore> {
+    static OS: OnceLock<Arc<BoundedSecretStore>> = OnceLock::new();
+    OS.get_or_init(|| {
+        let mut store = BoundedSecretStore::new(Arc::new(OsKeyring), FIRST_CALL_TIMEOUT, CALL_TIMEOUT);
+        store.prompt_per_item = PROMPT_PER_ITEM;
+        Arc::new(store)
+    })
+    .clone()
 }
 
 /// The one timeout policy of every keyring call (#386). A locked Secret Service, or one
 /// waiting on an unlock prompt, can block a call indefinitely; each call therefore runs on
-/// a thread of its own while the caller waits at most [`FIRST_CALL_TIMEOUT`] (no call has
-/// answered yet) or [`CALL_TIMEOUT`] (one has). No lock is held across the call: the caller
-/// waits on a condition variable, which releases its mutex.
+/// a thread of its own while the caller waits at most [`FIRST_CALL_TIMEOUT`] or
+/// [`CALL_TIMEOUT`]. Only a call that reached an entry and succeeded (`get`, `set`,
+/// `delete`, `read_previous`) earns the shorter limit: `available` answers at once even
+/// from a locked collection, and an error (a cancelled prompt) proves nothing unlocked. No
+/// lock is held across the call: the caller waits on a condition variable, which releases
+/// its mutex.
 ///
 /// A call that timed out is abandoned, not stopped (no keyring backend can be interrupted):
 /// its thread ends when the keyring answers. Until every abandoned call has answered, any
-/// new call is refused at once (`Secret`, "not tried"): the keyring is stuck, another call
-/// would only queue behind it, at most one thread per stuck call is left behind, an import
-/// of many entries does not wait once per entry, and nothing can run between a late answer
-/// and what is done about it.
+/// new call is refused at once (`Secret`, "not tried", [`KeyringUnanswered::NotTried`]):
+/// the keyring is stuck, another call would only queue behind it, at most one thread per
+/// stuck call is left behind, an import of many entries does not wait once per entry, and
+/// nothing can run between a late answer and what is done about it. Calls already running
+/// when one times out are not stopped (each is bounded); calls on the same entry are
+/// serialized by the callers' identity lock (save, delete, connect, sweep, leak repair), and
+/// an import writes only ids of its own.
 ///
 /// A late answer is handled on the abandoned thread, before new calls are let through:
-/// - a `set` that succeeds after the caller was told it timed out is undone (the entry is
-///   removed): the caller reported nothing saved and put nothing back for it, so the entry
-///   must not keep a value the app believes absent; the next connect asks for the secret
-///   (fail closed). A removal that fails is one stderr line, without the key's value;
+/// - a `set` that succeeds after the caller was told it timed out
+///   ([`KeyringUnanswered::TimedOut`]) is undone (the entry is removed): the caller reported
+///   nothing saved and put nothing back for it, so the entry must not keep a value the app
+///   believes absent; the next connect asks for the secret (fail closed). When that removal
+///   fails, the entry is remembered: the next call on it removes it first, and a read that
+///   cannot is refused with a message saying what the keyring holds (as #751 does);
 /// - a late `delete` leaves the entry removed (the next connect asks for it);
 /// - late reads and failures are dropped (a read value is freed, never used).
+///
+/// The typed value a call holds is overwritten when the call ends, best effort.
 pub struct BoundedSecretStore {
     inner: Arc<dyn SecretStore>,
     first: Duration,
     later: Duration,
+    prompt_per_item: bool,
     health: Arc<Health>,
 }
 
 #[derive(Default)]
 struct Health {
-    /// A call has answered since the start or the last timeout.
+    /// A call reached an entry successfully since the start or the last timeout.
     answered: AtomicBool,
     /// Calls that timed out and have not answered yet.
     unanswered: AtomicUsize,
+    /// Entries a late `set` wrote and that could not be removed (usernames, never values).
+    typed_left: Mutex<HashSet<String>>,
+}
+
+impl Health {
+    fn typed_left(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.typed_left.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Removes the entry a late `set` left at `key`, if any, before another call uses it.
+    fn clear_typed_left(&self, s: &dyn SecretStore, key: &SecretKey) -> AppResult<()> {
+        if !self.typed_left().contains(&key.username()) {
+            return Ok(());
+        }
+        s.delete(key).map_err(|_| typed_left_error(key.kind))?;
+        self.typed_left().remove(&key.username());
+        Ok(())
+    }
+
+    /// `key` now holds what the app believes (a new value, or nothing).
+    fn settled_entry(&self, key: &SecretKey) {
+        self.typed_left().remove(&key.username());
+    }
+}
+
+/// The name of a secret kind in a message (never its value).
+fn secret_name(kind: SecretKind) -> &'static str {
+    match kind {
+        SecretKind::DbPassword => "password",
+        SecretKind::SshPassword => "SSH password",
+        SecretKind::SshPassphrase => "SSH key passphrase",
+    }
+}
+
+fn typed_left_error(kind: SecretKind) -> AppError {
+    let name = secret_name(kind);
+    AppError::new(
+        ErrorKind::Secret,
+        format!(
+            "the system keyring saved the {name} of a save that had timed out, and it could not be removed: it may not be the right {name} for this connection. Open the connection's settings and save it again with the right {name}, or switch it to ask every time"
+        ),
+    )
+}
+
+/// Overwrites a typed value before it is freed (best effort, as `store::PreviousSecrets`).
+fn wipe(value: String) {
+    let mut bytes = value.into_bytes();
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
 }
 
 enum Phase<T> {
@@ -196,9 +270,16 @@ fn lock_phase<T>(call: &Call<T>) -> MutexGuard<'_, Phase<T>> {
 
 const STUCK_REASON: &str = "it may be locked, or waiting for an unlock prompt";
 
+/// Whether a call reaches an entry: only those earn the shorter limit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    Entry,
+    Status,
+}
+
 impl BoundedSecretStore {
     fn new(inner: Arc<dyn SecretStore>, first: Duration, later: Duration) -> Self {
-        Self { inner, first, later, health: Arc::default() }
+        Self { inner, first, later, prompt_per_item: false, health: Arc::default() }
     }
 
     /// Any store, with short time limits for tests.
@@ -209,7 +290,7 @@ impl BoundedSecretStore {
 
     /// The limit of the next call.
     fn timeout(&self) -> Duration {
-        if self.health.answered.load(SeqCst) { self.later } else { self.first }
+        if self.prompt_per_item || !self.health.answered.load(SeqCst) { self.first } else { self.later }
     }
 
     /// Whether every call that timed out has answered since (tests).
@@ -222,30 +303,37 @@ impl BoundedSecretStore {
     fn call<T: Send + 'static>(
         &self,
         op: &'static str,
-        run: impl FnOnce(&dyn SecretStore) -> AppResult<T> + Send + 'static,
-        late: impl FnOnce(&dyn SecretStore, AppResult<T>) + Send + 'static,
+        reach: Reach,
+        run: impl FnOnce(&dyn SecretStore, &Health) -> AppResult<T> + Send + 'static,
+        late: impl FnOnce(&dyn SecretStore, &Health, AppResult<T>) + Send + 'static,
     ) -> AppResult<T> {
         if self.health.unanswered.load(SeqCst) > 0 {
             return Err(AppError::new(
                 ErrorKind::Secret,
-                format!("keyring {op} not tried: an earlier call to the system keyring has not answered yet ({STUCK_REASON})"),
-            ));
+                format!("keyring {op} not tried: an earlier call to the system keyring has not answered yet ({STUCK_REASON}). Answer or cancel the system's unlock prompt, then try again; if the keyring never answers, restart TableMax"),
+            )
+            .with_keyring(KeyringUnanswered::NotTried));
         }
         let limit = self.timeout();
         let call = Arc::new(Call { phase: Mutex::new(Phase::Running), done: Condvar::new() });
         let (inner, health, theirs) = (self.inner.clone(), self.health.clone(), call.clone());
         let spawned = std::thread::Builder::new().name("keyring".into()).spawn(move || {
-            let result = catch_unwind(AssertUnwindSafe(|| run(inner.as_ref())))
+            let result = catch_unwind(AssertUnwindSafe(|| run(inner.as_ref(), &health)))
                 .unwrap_or_else(|_| Err(AppError::new(ErrorKind::Secret, format!("keyring {op} failed"))));
+            let reached = reach == Reach::Entry && result.is_ok();
             let mut phase = lock_phase(&theirs);
             if matches!(*phase, Phase::Abandoned) {
                 drop(phase);
-                let _ = catch_unwind(AssertUnwindSafe(|| late(inner.as_ref(), result)));
-                health.answered.store(true, SeqCst);
+                let _ = catch_unwind(AssertUnwindSafe(|| late(inner.as_ref(), &health, result)));
+                if reached {
+                    health.answered.store(true, SeqCst);
+                }
                 health.unanswered.fetch_sub(1, SeqCst);
             } else {
                 *phase = Phase::Done(result);
-                health.answered.store(true, SeqCst);
+                if reached {
+                    health.answered.store(true, SeqCst);
+                }
                 theirs.done.notify_one();
             }
         });
@@ -265,52 +353,91 @@ impl BoundedSecretStore {
                 Err(AppError::new(
                     ErrorKind::Secret,
                     format!("keyring {op} timed out: the system keyring did not answer within {} s ({STUCK_REASON})", limit.as_secs_f32().ceil()),
-                ))
+                )
+                .with_keyring(KeyringUnanswered::TimedOut))
             }
         }
     }
 }
 
+/// Adds `tail` to a timed-out call's message (what may still happen).
+fn when_late(mut e: AppError, tail: &str) -> AppError {
+    if e.keyring == Some(KeyringUnanswered::TimedOut) {
+        e.message.push_str(tail);
+    }
+    e
+}
+
 impl SecretStore for BoundedSecretStore {
-    /// A store that does not answer in time is unavailable.
+    /// A store that does not answer in time is unavailable. Its answer proves nothing about
+    /// a lock (the status is known without the collection), so it never shortens the limit.
     fn available(&self) -> bool {
-        self.call("status", |s| Ok(s.available()), |_, _| {}).unwrap_or(false)
+        self.call("status", Reach::Status, |s, _| Ok(s.available()), |_, _, _| {}).unwrap_or(false)
     }
 
     fn set(&self, key: &SecretKey, value: &str) -> AppResult<()> {
         let (k, late_key, value) = (key.clone(), key.clone(), value.to_string());
         self.call(
             "set",
-            move |s| s.set(&k, &value),
-            move |s, result| {
+            Reach::Entry,
+            move |s, health| {
+                let written = s.set(&k, &value);
+                wipe(value);
+                if written.is_ok() {
+                    health.settled_entry(&k);
+                }
+                written
+            },
+            move |s, health, result| {
                 if result.is_ok() && s.delete(&late_key).is_err() {
-                    crate::stderr::notice(
-                        "tablemax: keyring: a save that timed out was applied later and could not be undone",
-                    );
+                    health.typed_left().insert(late_key.username());
                 }
             },
         )
-        .map_err(|mut e| {
-            if e.message.contains("timed out") {
-                e.message.push_str("; if it answers later, the entry is removed and the next connect asks for it");
-            }
-            e
-        })
+        .map_err(|e| when_late(e, "; if it answers later, the entry is removed and the next connect asks for it"))
     }
 
     fn get(&self, key: &SecretKey) -> AppResult<Option<String>> {
         let k = key.clone();
-        self.call("get", move |s| s.get(&k), |_, _| {})
+        self.call(
+            "get",
+            Reach::Entry,
+            move |s, health| {
+                health.clear_typed_left(s, &k)?;
+                s.get(&k)
+            },
+            |_, _, _| {},
+        )
     }
 
     fn read_previous(&self, key: &SecretKey) -> AppResult<Stored> {
         let k = key.clone();
-        self.call("get", move |s| s.read_previous(&k), |_, _| {})
+        self.call(
+            "get",
+            Reach::Entry,
+            move |s, health| {
+                health.clear_typed_left(s, &k)?;
+                s.read_previous(&k)
+            },
+            |_, _, _| {},
+        )
     }
 
     fn delete(&self, key: &SecretKey) -> AppResult<()> {
         let k = key.clone();
-        self.call("delete", move |s| s.delete(&k), |_, _| {})
+        self.call(
+            "delete",
+            Reach::Entry,
+            move |s, health| {
+                let removed = s.delete(&k);
+                if removed.is_ok() {
+                    health.settled_entry(&k);
+                }
+                removed
+            },
+            |_, _, _| {},
+        )
+        .map_err(|e| when_late(e, "; it may still remove the entry when it answers, and the next connect then asks for it"))
     }
 }
 
@@ -329,6 +456,10 @@ pub mod testing {
         pub status_passes: AtomicBool,
         /// `set` fails (after the gate).
         pub fail_sets: AtomicBool,
+        /// `delete` fails (after the gate).
+        pub fail_deletes: AtomicBool,
+        /// `get` panics (after the gate).
+        pub panic_gets: AtomicBool,
         pub sets: AtomicUsize,
         pub deletes: AtomicUsize,
     }
@@ -370,11 +501,15 @@ pub mod testing {
         }
         fn get(&self, key: &SecretKey) -> AppResult<Option<String>> {
             self.pass();
+            assert!(!self.panic_gets.load(SeqCst), "injected panic");
             self.inner.get(key)
         }
         fn delete(&self, key: &SecretKey) -> AppResult<()> {
             self.pass();
             self.deletes.fetch_add(1, SeqCst);
+            if self.fail_deletes.load(SeqCst) {
+                return Err(AppError::new(ErrorKind::Secret, "keyring delete failed: refused"));
+            }
             self.inner.delete(key)
         }
     }
@@ -445,11 +580,14 @@ mod tests {
     use super::testing::GatedSecretStore;
     use std::time::Instant;
 
+    /// The limit of a step meant to time out.
     const SHORT: Duration = Duration::from_millis(50);
+    /// The limit of a step meant to succeed: never reached, even on a loaded runner.
+    const LONG: Duration = Duration::from_secs(60);
 
-    fn gated() -> (Arc<GatedSecretStore>, BoundedSecretStore) {
+    fn gated(first: Duration, later: Duration) -> (Arc<GatedSecretStore>, BoundedSecretStore) {
         let gate = Arc::new(GatedSecretStore::new());
-        let bounded = BoundedSecretStore::with_timeouts(gate.clone(), SHORT, SHORT);
+        let bounded = BoundedSecretStore::with_timeouts(gate.clone(), first, later);
         (gate, bounded)
     }
 
@@ -457,27 +595,28 @@ mod tests {
     fn settle(s: &BoundedSecretStore) {
         let start = Instant::now();
         while !s.settled() {
-            assert!(start.elapsed() < Duration::from_secs(60), "late answer never handled");
+            assert!(start.elapsed() < LONG, "late answer never handled");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
 
     #[test]
     fn a_blocked_call_times_out_and_later_calls_wait_for_its_answer() {
-        let (gate, s) = gated();
+        let (gate, s) = gated(SHORT, LONG);
         let key = SecretKey::new("c1", SecretKind::DbPassword);
         gate.inner.set(&key, "stored").unwrap();
         gate.close();
         let started = Instant::now();
         let e = s.get(&key).unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(60), "returned, not hung");
-        assert_eq!(e.kind, ErrorKind::Secret);
+        assert!(started.elapsed() < LONG, "returned, not hung");
+        assert_eq!((e.kind, e.keyring), (ErrorKind::Secret, Some(KeyringUnanswered::TimedOut)));
         assert!(e.message.starts_with("keyring get timed out: the system keyring did not answer"), "{}", e.message);
         assert!(!e.message.contains("stored"));
         // Stuck: refused at once, nothing reaches the store, no more threads.
         let e = s.delete(&key).unwrap_err();
-        assert_eq!(e.kind, ErrorKind::Secret);
+        assert_eq!((e.kind, e.keyring), (ErrorKind::Secret, Some(KeyringUnanswered::NotTried)));
         assert!(e.message.starts_with("keyring delete not tried"), "{}", e.message);
+        assert!(e.message.contains("Answer or cancel the system's unlock prompt"), "{}", e.message);
         assert!(!s.available());
         assert_eq!(gate.deletes.load(SeqCst), 0);
         gate.open();
@@ -487,48 +626,107 @@ mod tests {
     }
 
     #[test]
-    fn a_set_that_succeeds_after_its_timeout_is_undone() {
-        let (gate, s) = gated();
+    fn a_timed_out_delete_says_it_may_still_take_effect() {
+        let (gate, s) = gated(SHORT, LONG);
+        gate.close();
+        let e = s.delete(&SecretKey::new("c1", SecretKind::DbPassword)).unwrap_err();
+        assert_eq!(e.keyring, Some(KeyringUnanswered::TimedOut));
+        assert!(e.message.contains("it may still remove the entry when it answers"), "{}", e.message);
+        gate.open();
+        settle(&s);
+    }
+
+    #[test]
+    fn a_set_that_succeeds_after_its_timeout_is_undone_and_a_new_set_keeps_its_value() {
+        let (gate, s) = gated(SHORT, LONG);
         let key = SecretKey::new("c1", SecretKind::DbPassword);
         gate.inner.set(&key, "old").unwrap();
         gate.close();
         let e = s.set(&key, "typed").unwrap_err();
-        assert_eq!(e.kind, ErrorKind::Secret);
-        assert!(e.message.contains("timed out") && e.message.contains("the entry is removed"), "{}", e.message);
+        assert_eq!((e.kind, e.keyring), (ErrorKind::Secret, Some(KeyringUnanswered::TimedOut)));
+        assert!(e.message.contains("the entry is removed"), "{}", e.message);
         assert!(!e.message.contains("typed\""));
         gate.open();
         settle(&s);
         assert_eq!(gate.sets.load(SeqCst), 1, "the late set took place");
         assert_eq!(gate.deletes.load(SeqCst), 1, "and was undone");
         assert_eq!(gate.inner.get(&key).unwrap(), None, "never the typed value the app believes unsaved");
+        s.set(&key, "again").unwrap();
+        assert_eq!(s.get(&key).unwrap().as_deref(), Some("again"));
+        assert_eq!(gate.deletes.load(SeqCst), 1);
     }
 
     #[test]
     fn a_set_that_fails_after_its_timeout_changes_nothing() {
-        let (gate, s) = gated();
+        let (gate, s) = gated(SHORT, SHORT);
         let key = SecretKey::new("c1", SecretKind::DbPassword);
         gate.inner.set(&key, "old").unwrap();
         gate.fail_sets.store(true, SeqCst);
         gate.close();
-        assert!(s.set(&key, "typed").unwrap_err().message.contains("timed out"));
+        assert_eq!(s.set(&key, "typed").unwrap_err().keyring, Some(KeyringUnanswered::TimedOut));
         gate.open();
         settle(&s);
         assert_eq!(gate.deletes.load(SeqCst), 0);
         assert_eq!(gate.inner.get(&key).unwrap().as_deref(), Some("old"));
     }
 
+    /// The late set could not be undone: the entry is not read as the connection's secret;
+    /// the next call removes it first, and says so while it cannot.
     #[test]
-    fn the_long_limit_applies_until_the_keyring_answered_and_again_after_a_timeout() {
-        let gate = Arc::new(GatedSecretStore::new());
-        let s = BoundedSecretStore::with_timeouts(gate.clone(), Duration::from_millis(80), SHORT);
-        assert_eq!(s.timeout(), Duration::from_millis(80));
+    fn a_late_set_that_cannot_be_undone_is_never_read_back() {
+        let (gate, s) = gated(SHORT, LONG);
         let key = SecretKey::new("c1", SecretKind::DbPassword);
+        gate.inner.set(&key, "old").unwrap();
+        gate.fail_deletes.store(true, SeqCst);
+        gate.close();
+        assert!(s.set(&key, "typed").is_err());
+        gate.open();
+        settle(&s);
+        assert_eq!(gate.inner.get(&key).unwrap().as_deref(), Some("typed"), "the undo failed");
+        let e = s.get(&key).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Secret);
+        assert!(e.message.contains("save it again with the right password"), "{}", e.message);
+        assert!(!e.message.contains("typed\"") && !e.message.contains("old\""));
+        assert!(s.read_previous(&key).is_err());
+        gate.fail_deletes.store(false, SeqCst);
+        assert_eq!(s.get(&key).unwrap(), None, "removed first, then read");
+        assert_eq!(gate.inner.get(&key).unwrap(), None);
+    }
+
+    #[test]
+    fn a_panicking_store_clears_the_stuck_state() {
+        let (gate, s) = gated(SHORT, LONG);
+        let key = SecretKey::new("c1", SecretKind::DbPassword);
+        gate.panic_gets.store(true, SeqCst);
+        gate.close();
+        assert_eq!(s.get(&key).unwrap_err().keyring, Some(KeyringUnanswered::TimedOut));
+        gate.open();
+        settle(&s);
+        gate.panic_gets.store(false, SeqCst);
+        assert_eq!(s.get(&key).unwrap(), None);
+        // A panic in time is an error, not a stuck keyring.
+        gate.panic_gets.store(true, SeqCst);
+        assert_eq!(s.get(&key).unwrap_err().keyring, None);
+        assert!(s.settled());
+    }
+
+    #[test]
+    fn the_long_limit_applies_until_an_entry_answered_and_again_after_a_timeout() {
+        let (gate, s) = gated(LONG, SHORT);
+        let key = SecretKey::new("c1", SecretKind::DbPassword);
+        assert_eq!(s.timeout(), LONG);
+        // The status answers even from a locked collection; an error unlocks nothing.
+        assert!(s.available());
+        assert_eq!(s.timeout(), LONG, "available() keeps the long limit");
+        gate.fail_sets.store(true, SeqCst);
+        assert!(s.set(&key, "v").is_err());
+        assert_eq!(s.timeout(), LONG, "an error keeps the long limit");
         s.get(&key).unwrap();
         assert_eq!(s.timeout(), SHORT);
         gate.close();
         let e = s.get(&key).unwrap_err();
-        assert!(e.message.contains("timed out"), "{}", e.message);
-        assert_eq!(s.timeout(), Duration::from_millis(80), "an unlock prompt may be waiting again");
+        assert_eq!(e.keyring, Some(KeyringUnanswered::TimedOut));
+        assert_eq!(s.timeout(), LONG, "an unlock prompt may be waiting again");
         gate.open();
         settle(&s);
         assert_eq!(s.timeout(), SHORT);
@@ -538,7 +736,16 @@ mod tests {
     fn production_limits_give_an_unlock_prompt_more_time() {
         assert!(FIRST_CALL_TIMEOUT > CALL_TIMEOUT);
         let s = os_keyring();
-        assert_eq!((s.first, s.later), (FIRST_CALL_TIMEOUT, CALL_TIMEOUT));
+        assert_eq!((s.first, s.later, s.prompt_per_item), (FIRST_CALL_TIMEOUT, CALL_TIMEOUT, cfg!(target_os = "macos")));
+        assert!(Arc::ptr_eq(&s, &os_keyring()), "one per process: a shared stuck state");
+    }
+
+    #[test]
+    fn on_macos_every_call_gets_the_long_limit() {
+        let (_gate, mut s) = gated(LONG, SHORT);
+        s.prompt_per_item = true;
+        s.get(&SecretKey::new("c1", SecretKind::DbPassword)).unwrap();
+        assert_eq!(s.timeout(), LONG);
     }
 
     #[test]

@@ -10640,9 +10640,10 @@ mod tests {
         use crate::secrets::BoundedSecretStore;
         use crate::secrets::testing::GatedSecretStore;
         let gate = Arc::new(GatedSecretStore::new());
-        let short = Duration::from_millis(50);
+        // The save below must succeed (long first limit); the calls after it must time out.
+        let (long, short) = (Duration::from_secs(60), Duration::from_millis(50));
         let dir = tempfile::tempdir().unwrap();
-        let mgr = manager(&dir, Arc::new(BoundedSecretStore::with_timeouts(gate.clone(), short, short)));
+        let mgr = manager(&dir, Arc::new(BoundedSecretStore::with_timeouts(gate.clone(), long, short)));
         let mut c = cfg(DriverKind::Postgres, PasswordMode::Keyring);
         c.host = "127.0.0.1".into();
         c.port = 1;
