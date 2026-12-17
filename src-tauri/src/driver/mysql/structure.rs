@@ -759,6 +759,36 @@ fn clause_refusal(
     Some(UNKNOWN_CLAUSE)
 }
 
+/// Whether a top-level word of a column definition is an option the plan never writes
+/// there: the one rule of [`definition_refusal`] (commit) and of [`fragment_refusal`]
+/// (preview).
+fn denied_word(word: &str) -> bool {
+    DEFINITION_DENIED.contains(&word)
+}
+
+/// What [`shape_refusal`] would refuse in `text` as a typed type or default: a top-level
+/// word of [`DEFINITION_DENIED`], or a `CHECK` (the plan writes `NULL` / `NOT NULL` after
+/// a typed type and more after a default, so the one `CHECK` [`definition_refusal`] takes,
+/// last in the definition, can never come from a fragment). Read under every sql_mode
+/// quoting the session may have, since the fragment check does not know it; `ddl::fragment`
+/// asks it, so a preview refuses what the commit would (#606).
+pub(crate) fn fragment_refusal(text: &str) -> Option<&'static str> {
+    for mode in ["", "NO_BACKSLASH_ESCAPES", "ANSI_QUOTES", "ANSI_QUOTES,NO_BACKSLASH_ESCAPES"] {
+        let clauses = match top_level(text, Modes::from_sql_mode(mode)) {
+            Ok(clauses) => clauses,
+            Err(why) => return Some(why),
+        };
+        let refused = clauses
+            .iter()
+            .flat_map(|(_, words)| words)
+            .any(|w| denied_word(w) || w == "CHECK");
+        if refused {
+            return Some(OPTION_REFUSED);
+        }
+    }
+    None
+}
+
 /// A column definition the plan writes: no top-level word of [`DEFINITION_DENIED`], and a
 /// `CHECK` only as MariaDB's JSON check of the column itself, last (`column`: its final
 /// quoted name; an added column gets none).
@@ -767,7 +797,7 @@ fn definition_refusal(
     words: &[String],
     column: Option<&str>,
 ) -> Option<&'static str> {
-    if definition.is_empty() || words.iter().any(|w| DEFINITION_DENIED.contains(&w.as_str())) {
+    if definition.is_empty() || words.iter().any(|w| denied_word(w)) {
         return Some(OPTION_REFUSED);
     }
     let checks = words.iter().filter(|w| *w == "CHECK").count();

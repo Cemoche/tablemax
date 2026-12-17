@@ -38,3 +38,10 @@ test("diagramExportSave cuts the name to what the backend keeps, by characters",
   expect(header.length).toBeLessThanOrEqual(2048);
   expect(invoke.mock.calls[0][2].headers["x-tablemax-format"]).toBe("svg");
 });
+
+test("diagramExportSave rejects, and sends nothing, for a name with a lone surrogate", async () => {
+  const call = diagramExportSave("png", "a\uD800b", new Uint8Array([1]));
+  expect(call).toBeInstanceOf(Promise);
+  await expect(call).rejects.toMatchObject({ kind: "invalid" });
+  expect(invoke).not.toHaveBeenCalled();
+});

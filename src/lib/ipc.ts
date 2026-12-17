@@ -485,7 +485,7 @@ export const exportStart = (
 export const schemaGraph = (sessionId: string, schema: string | null) =>
   invoke<SchemaGraph>("schema_graph", { sessionId, schema });
 
-/** Longest suggested name `diagramExportSave` sends, in characters (the backend keeps as many). */
+/** Longest suggested name `diagramExportSave` sends, in characters (the backend then keeps at most 200 bytes of it). */
 export const DIAGRAM_EXPORT_NAME_MAX_CHARS = 120;
 
 /**
@@ -497,13 +497,18 @@ export const DIAGRAM_EXPORT_NAME_MAX_CHARS = 120;
  * Rejects with `invalid` while a save dialog of this command is open in the window, or while
  * the `diagrams` experimental flag is off.
  */
-export const diagramExportSave = (format: ImageFormat, name: string, bytes: Uint8Array) =>
-  invoke<SavedFile | null>("diagram_export_save", bytes, {
-    headers: {
-      "x-tablemax-format": format,
-      "x-tablemax-name": encodeURIComponent(Array.from(name).slice(0, DIAGRAM_EXPORT_NAME_MAX_CHARS).join("")),
-    },
+export const diagramExportSave = async (format: ImageFormat, name: string, bytes: Uint8Array) => {
+  let encoded: string;
+  try {
+    encoded = encodeURIComponent(Array.from(name).slice(0, DIAGRAM_EXPORT_NAME_MAX_CHARS).join(""));
+  } catch {
+    // A lone surrogate cannot be encoded: reject like every other call, never throw.
+    throw { kind: "invalid", message: "the file name is not valid text" };
+  }
+  return invoke<SavedFile | null>("diagram_export_save", bytes, {
+    headers: { "x-tablemax-format": format, "x-tablemax-name": encoded },
   });
+};
 
 /** Sets the calling window's title (no JS permission needed: done in Rust). */
 export const windowSetTitle = (title: string) => invoke<void>("window_set_title", { title });
