@@ -527,8 +527,13 @@ test("hint_line_follows_the_keymap: built from the effective shortcuts, a rebind
   ]) {
     expect(hints, text).toHaveTextContent(text);
   }
-  // The whole line is its tooltip (it is cut when the bar is narrow).
-  expect(hints).toHaveAttribute("data-tooltip", hints.textContent);
+  // One element per hint, each shown whole or not at all (#636): the 16 px line hides those
+  // that wrap. The whole list is the line's tooltip.
+  const items = Array.from(hints.children);
+  expect(items).toHaveLength(10);
+  for (const item of items) expect(item).toHaveAttribute("data-whole", "or-none");
+  expect(hints).toHaveClass("flex-wrap", "overflow-hidden", "h-4");
+  expect(hints).toHaveAttribute("data-tooltip", items.map((i) => i.textContent).join(f.hintSeparator));
   act(() =>
     useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "filters.add": "Alt+N", "grid.filters": "Alt+S" } } }),
   );

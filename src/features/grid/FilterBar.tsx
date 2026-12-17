@@ -353,7 +353,7 @@ export function FilterBar({
   const shortcut = (action: KeymapActionId) => effectiveShortcut(action, keymap);
   const hint = (label: string, action: KeymapActionId) => tip(label, formatShortcut(shortcut(action)));
   const h = f.hints;
-  const hints = [
+  const hintItems = [
     f.hint(h.show, formatShortcut(shortcut("grid.filters"))),
     f.hint(h.hide, formatShortcut("Escape")),
     f.hint(h.insert, formatShortcut(shortcut("filters.add"))),
@@ -364,7 +364,8 @@ export function FilterBar({
     f.hint(h.down, formatShortcut(shortcut("filters.down"))),
     f.hint(h.column, formatShortcut(shortcut("filters.column"))),
     f.hint(h.operator, formatShortcut(shortcut("filters.operator"))),
-  ].join(f.hintSeparator);
+  ];
+  const hints = hintItems.join(f.hintSeparator);
 
   // The SQL preview: what Apply All would apply (checked, touched rows, the current join).
   const sqlButton = useRef<HTMLButtonElement>(null);
@@ -615,7 +616,8 @@ export function FilterBar({
           </div>
         );
       })}
-      <div role="group" aria-label={f.footer} className="flex h-[30px] min-w-0 items-center gap-1.5">
+      {/* In a narrow pane the footer's controls wrap onto a second line (#636). */}
+      <div role="group" aria-label={f.footer} className="flex min-h-[30px] min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
         <MenuButton
           label={f.options}
           title={f.options}
@@ -660,13 +662,18 @@ export function FilterBar({
             {sql && <FilterSqlPreview state={sql} onClose={closeSql} />}
           </div>
         )}
+        {/* One line of whole hints (#636): what does not fit wraps onto a second line, which
+            the 16 px box hides; a hint is never cut. The tooltip lists them all. */}
         <p
           data-testid="filter-hints"
-          data-whole="or-none"
           {...tip(hints)}
-          className="min-w-0 flex-1 truncate px-1 text-xs whitespace-pre text-text-2"
+          className="flex h-4 min-w-0 flex-1 basis-0 flex-wrap gap-x-3 overflow-hidden px-1 text-xs leading-4 text-text-2"
         >
-          {hints}
+          {hintItems.map((text) => (
+            <span key={text} data-whole="or-none" className="shrink-0 whitespace-pre">
+              {text}
+            </span>
+          ))}
         </p>
         <button
           type="button"

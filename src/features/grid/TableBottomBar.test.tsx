@@ -304,3 +304,23 @@ test("structure_view_shows_the_add_button", async () => {
   expect(screen.queryByRole("button", { name: e.columns.add })).toBeNull();
   expect(screen.getByRole("button", { name: g.addRow })).toBeInTheDocument();
 });
+
+test("narrow_view_switch: under 14rem of the bar each view shows its icon and keeps its name (#636)", () => {
+  render(<TableBottomBar view="structure" onView={vi.fn()} panelIds={ids} data={null} />);
+  const bar = screen.getByRole("group", { name: strings.grid.bottomBar });
+  // The bar's own width decides (a split pane is narrow in a wide window), not the window's.
+  expect(bar).toHaveClass("@container/bottom-bar");
+  const tabs = within(screen.getByRole("tablist", { name: strings.grid.view.label })).getAllByRole("tab");
+  expect(tabs.map((t) => t.textContent)).toEqual([strings.grid.view.data, strings.grid.view.structure, strings.grid.view.index]);
+  for (const [i, view] of (["data", "structure", "index"] as const).entries()) {
+    const tab = tabs[i];
+    // The name stays the label (visually hidden when narrow), never the icon.
+    expect(tab).toHaveAccessibleName(strings.grid.view[view]);
+    const icon = tab.querySelector(`[data-view-icon="${view}"]`);
+    expect(icon).not.toBeNull();
+    expect(icon).toHaveAttribute("aria-hidden", "true");
+    // Hidden while wide, shown when narrow; the label the other way round.
+    expect(icon).toHaveClass("hidden", "@max-[14rem]/bottom-bar:block");
+    expect(tab.querySelector("span")).toHaveClass("@max-[14rem]/bottom-bar:sr-only");
+  }
+});
