@@ -637,6 +637,13 @@ export interface TableInfo {
   /** Columns identifying one row (primary key, else a unique NOT NULL index, never a partial or expression one); null = read-only. */
   rowKey: string[] | null;
   hasRowid: boolean;
+  /**
+   * What tells this table from another one created later under the same name (#791): a table
+   * tab binds it to its pending row changes and sends it with their commit, which the backend
+   * refuses (`isTableReplaced`) when the table is no longer that one. Null on engines without
+   * commits; always sent by the backend (optional only for older test fixtures).
+   */
+  identity?: string | null;
 }
 
 /** driver/dml.rs EditValue: `default` is the column's default (left out of an INSERT, DEFAULT in an UPDATE). */

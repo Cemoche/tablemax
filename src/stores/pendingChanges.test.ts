@@ -18,6 +18,7 @@ import { tableInfo } from "../test/tableInfo";
 import {
   guardPending,
   guardTableSwitch,
+  noteTableIdentity,
   refusedChange,
   refusedEntry,
   rowKeyId,
@@ -51,6 +52,8 @@ const obj = { schema: "public", name: "order_lines" };
 
 beforeEach(() => {
   vi.resetAllMocks();
+  // Nothing noted from another test (#791).
+  noteTableIdentity(T, obj, null);
   usePendingChanges.setState({
     tabs: {},
     blocked: {},
@@ -157,6 +160,85 @@ test("guardPending refuses while changes are pending and flags the tab", () => {
   expect(guardPending(T)).toBe(true);
 });
 
+// #791: the table a tab's changes were made on goes with their commit.
+/** `TABLE_REPLACED` of src-tauri/src/driver/dml.rs (`isTableReplaced`). */
+const TABLE_REPLACED =
+  "the table was dropped and created again, or changed, since this tab read it: nothing was written";
+/** `TABLE_NOT_IDENTIFIED` of src-tauri/src/manager.rs (`isTableNotIdentified`). */
+const TABLE_NOT_IDENTIFIED = "this tab did not record which table it read: reload the table and make the changes again";
+
+test("the first change binds the table's identity as shown, and the commit sends it", async () => {
+  vi.mocked(ipc.changesApply).mockResolvedValue({ applied: true, affected: [1, 1], failedIndex: null, error: null });
+  noteTableIdentity(T, obj, "oid-1");
+  s().setCell(T, obj, key(1), "note", { t: "text", v: "new" }, row(1, "old"), columns);
+  // Read again meanwhile (another tab refreshed it, the table was replaced): the changes keep theirs.
+  noteTableIdentity(T, obj, "oid-2");
+  s().toggleDelete(T, obj, key(2));
+  expect(s().tabs[T]?.identity).toBe("oid-1");
+  const changes = s().toChanges(T);
+  await expect(s().commit(T, "w1", obj)).resolves.toBe(true);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, obj, changes, "oid-1", false);
+  // Committed: nothing stays bound.
+  expect(s().tabs[T]?.identity).toBeUndefined();
+});
+
+test("discarded changes unbind the identity: the next first change binds the one shown then", () => {
+  noteTableIdentity(T, obj, "oid-1");
+  s().toggleDelete(T, obj, key(1));
+  noteTableIdentity(T, obj, "oid-2");
+  expect(s().discard(T)).toBe(true);
+  s().toggleDelete(T, obj, key(1));
+  expect(s().tabs[T]?.identity).toBe("oid-2");
+});
+
+test("an identity noted for another table is not bound", () => {
+  noteTableIdentity(T, { schema: "public", name: "other" }, "oid-9");
+  s().toggleDelete(T, obj, key(1));
+  expect(s().tabs[T]?.identity).toBeNull();
+});
+
+test("a commit confirmed later sends the bound identity too", async () => {
+  noteTableIdentity(T, obj, "oid-1");
+  s().toggleDelete(T, obj, key(1));
+  vi.mocked(ipc.changesApply)
+    .mockRejectedValueOnce({ kind: "confirmationRequired", message: "0" })
+    .mockResolvedValueOnce({ applied: true, affected: [1], failedIndex: null, error: null });
+  vi.mocked(ipc.changesPreview).mockResolvedValue(["DELETE …"]);
+  await s().commit(T, "w1", obj);
+  noteTableIdentity(T, obj, "oid-2");
+  await expect(s().confirmCommit(T)).resolves.toBe(true);
+  expect(ipc.changesApply).toHaveBeenLastCalledWith("w1", null, null, obj, expect.any(Array), "oid-1", true);
+});
+
+test("a commit refused because the table was replaced keeps the changes, re-reads the table, and discard reloads", async () => {
+  noteTableIdentity(T, obj, "oid-1");
+  s().toggleDelete(T, obj, key(1));
+  const { result } = renderHook(() => useTableRevision("w1", obj));
+  vi.mocked(ipc.changesApply).mockRejectedValueOnce({ kind: "invalid", message: TABLE_REPLACED });
+  await act(async () => {
+    await expect(s().commit(T, "w1", obj)).resolves.toBe(false);
+  });
+  const t = s().tabs[T];
+  // Shown like a commit for another database: the tab says why, nothing is said to be unknown.
+  expect(t?.error).toBe(strings.grid.tableReplaced);
+  expect(t?.outcomeUnknown).toBe(false);
+  expect(s().count(T)).toBe(1);
+  // The metadata is read again from the database (useTableInfo follows the revision).
+  expect(result.current).toBe(1);
+  expect(s().applied[T] ?? 0).toBe(0);
+  expect(s().discard(T)).toBe(true);
+  // The rows on screen were the old table's: discarding reloads them.
+  expect(s().applied[T]).toBe(1);
+});
+
+test("a commit refused for naming no identity says so", async () => {
+  s().toggleDelete(T, obj, key(1));
+  vi.mocked(ipc.changesApply).mockRejectedValueOnce({ kind: "invalid", message: TABLE_NOT_IDENTIFIED });
+  await expect(s().commit(T, "w1", obj)).resolves.toBe(false);
+  expect(s().tabs[T]?.error).toBe(strings.grid.tableNotIdentified);
+  expect(s().count(T)).toBe(1);
+});
+
 test("commit applies toChanges, then clears the tab and bumps applied", async () => {
   vi.mocked(ipc.changesApply).mockResolvedValue({
     applied: true,
@@ -168,7 +250,7 @@ test("commit applies toChanges, then clears the tab and bumps applied", async ()
   s().toggleDelete(T, obj, key(2));
   const changes = s().toChanges(T);
   await expect(s().commit(T, "w1", obj)).resolves.toBe(true);
-  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, obj, changes, false);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, obj, changes, null, false);
   expect(s().count(T)).toBe(0);
   expect(s().applied[T]).toBe(1);
   expect(s().committing[T]).toBeFalsy();
@@ -441,7 +523,7 @@ test("a protected connection's refusal asks for confirmation with a fresh previe
   vi.mocked(ipc.changesPreview).mockResolvedValueOnce(["UPDATE one", "DELETE two"]);
   await expect(s().commit(T, "w1", obj)).resolves.toBe(false);
   expect(ipc.changesApply).toHaveBeenCalledTimes(1);
-  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, obj, changes, false);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, obj, changes, null, false);
   expect(ipc.changesPreview).toHaveBeenCalledWith("w1", null, null, obj, changes);
   expect(s().confirming[T]).toEqual({
     workspaceId: "w1",
@@ -459,7 +541,7 @@ test("a protected connection's refusal asks for confirmation with a fresh previe
   vi.mocked(ipc.changesApply).mockResolvedValueOnce(ok);
   await expect(s().confirmCommit(T)).resolves.toBe(true);
   expect(ipc.changesApply).toHaveBeenCalledTimes(2);
-  expect(ipc.changesApply).toHaveBeenLastCalledWith("w1", null, null, obj, changes, true);
+  expect(ipc.changesApply).toHaveBeenLastCalledWith("w1", null, null, obj, changes, null, true);
   expect(s().confirming[T]).toBeUndefined();
   expect(s().count(T)).toBe(0);
   expect(s().applied[T]).toBe(1);

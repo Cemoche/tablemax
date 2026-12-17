@@ -887,6 +887,11 @@ export const strings = {
     changeFailed: (n: number, message: string) => `Change ${n} failed: ${message}`,
     commitFailed: (message: string) => `Commit failed: ${message}`,
     commitCancelled: "The commit was cancelled: nothing was written.",
+    // #791: the table was dropped and created again (or changed) since the tab read it.
+    tableReplaced:
+      "This table was dropped and created again, or changed, since this tab read it: nothing was written. Discard the changes to reload it, then make them again.",
+    tableNotIdentified:
+      "This tab did not record which table its changes were made on: nothing was written. Discard the changes to reload the table, then make them again.",
     otherTableChanges: (table: string) =>
       `These changes belong to the table ${table}: nothing was written. Go back to it to commit them.`,
     nothingWritten: "Nothing was written; the changes are still pending.",

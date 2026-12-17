@@ -478,8 +478,9 @@ test("TableInfo", () => {
       "definition":null,"owner":null}],
     "foreignKeys":[{"name":"f","columns":["parent_id"],"refSchema":null,"refTable":"parent",
       "refColumns":["id"],"onUpdate":"NO ACTION","onDelete":"CASCADE"}],
-    "rowKey":["id"],"hasRowid":false
+    "rowKey":["id"],"hasRowid":false,"identity":"16384"
   }`);
+  expect(t.identity).toBe("16384");
   expect(t.columns[0].baseType).toBe("numeric");
   expect(t.columns.map((c) => c.binary)).toEqual([false, true]);
   expect(t.foreignKeys[0].onDelete).toBe("CASCADE");

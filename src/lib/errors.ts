@@ -103,6 +103,29 @@ export function isStructureChanged(e: AppError): boolean {
 }
 
 /**
+ * A row commit refused inside its transaction, nothing written: the table is not the one the
+ * tab read (dropped and created again under the same name, or changed) (#791).
+ * (Message: `TABLE_REPLACED` in src-tauri/src/driver/dml.rs.)
+ */
+export function isTableReplaced(e: AppError): boolean {
+  return (
+    e.kind === "invalid" &&
+    e.message === "the table was dropped and created again, or changed, since this tab read it: nothing was written"
+  );
+}
+
+/**
+ * A row commit that named no table identity on an engine that has them: nothing was built or
+ * run (#791). (Message: `TABLE_NOT_IDENTIFIED` in src-tauri/src/manager.rs.)
+ */
+export function isTableNotIdentified(e: AppError): boolean {
+  return (
+    e.kind === "invalid" &&
+    e.message === "this tab did not record which table it read: reload the table and make the changes again"
+  );
+}
+
+/**
  * The statement indices a `confirmationRequired` message names. Tolerant: an
  * unparsable message (or an out-of-range index) means every statement needs it.
  */
