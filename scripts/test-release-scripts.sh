@@ -1478,7 +1478,7 @@ else
 fi
 
 # The configuration: the owner's public key, one HTTPS endpoint, no updater artifacts from the
-# bundler (the publish job signs), the plugin not yet registered in the app (Task 12).
+# bundler (the sign job signs), the plugin not yet registered in the app (Task 12).
 conf="$ROOT/src-tauri/tauri.conf.json"
 pub_text="$(jq -r .plugins.updater.pubkey "$conf" | base64 -d 2>/dev/null)"
 if [[ "$pub_text" == "untrusted comment: minisign public key: F6376630A4DEF643"$'\n'RW* ]]; then
@@ -1518,24 +1518,25 @@ if [[ "$sign_only" == *"environment: release"* && "$sign_only" == *"secrets.TAUR
 else
   fail "release.yml: only sign (tag push, environment release) reads a secret; no other job has an environment"
 fi
-# sign installs only the signer and minisign: no Node, no pnpm, no dependency, no cache, no
-# Rust toolchain, a read-only token not kept in .git/config, and hands on the signatures only.
-# sign-dry-run installs the same.
+# sign installs only the signer: no Node, no pnpm, no dependency, no apt package (root package
+# scripts), no cache, no Rust toolchain, a read-only token not kept in .git/config, and hands
+# on the signatures only. sign-dry-run installs the same.
 shape_ok() { # $1 = job text
   [[ -n "$1" && "$1" != *"setup-node"* && "$1" != *"pnpm"* && "$1" != *"npm "* && "$1" != *"npx"* \
      && "$1" != *"node_modules"* && "$1" != *"cache"* && "$1" != *"rust-toolchain"* \
      && "$1" != *"cargo install"* && "$1" != *"contents: write"* \
      && "$1" == *"persist-credentials: false"* && "$1" =~ permissions:[[:space:]]+contents:\ read \
      && "$1" == *'bash scripts/release-signer.sh install "$RUNNER_TEMP/signer"'* \
-     && "$1" == *"ci-apt-install.sh minisign"* && "$1" == *'RELEASE_UPDATER_TAURI="$'* \
+     && "$1" != *"apt-get"* && "$1" != *"ci-apt-install"* && "$1" != *"minisign"* \
+     && "$1" != *"release-updater.sh verify"* && "$1" == *'RELEASE_UPDATER_TAURI="$'* \
      && "$(grep -c 'actions/upload-artifact@' <<<"$1")" -ge 1 ]]
 }
 if shape_ok "$sign_only" && [[ "$(grep -c 'actions/upload-artifact@' <<<"$sign_only")" == 1 \
    && "$sign_only" == *"name: tablemax-update-signatures"* && "$sign_only" == *"path: signatures/"* \
    && "$sign_only" == *'mv packages/*.sig signatures/'* ]]; then
-  ok "release.yml: sign installs only the pinned signer and minisign (no Node, pnpm, dependency, cache), read-only token, uploads the signatures only"
+  ok "release.yml: sign installs only the pinned signer (no Node, pnpm, dependency, apt package, cache), read-only token, uploads the signatures only"
 else
-  fail "release.yml: sign installs only the pinned signer and minisign (no Node, pnpm, dependency, cache), read-only token, uploads the signatures only"
+  fail "release.yml: sign installs only the pinned signer (no Node, pnpm, dependency, apt package, cache), read-only token, uploads the signatures only"
 fi
 if shape_ok "$sign_dry" && [[ "$sign_dry" != *"secrets."* && "$sign_dry" != *"environment:"* \
    && "$sign_dry" == *"signer generate --ci"* && "$sign_dry" == *"name: tablemax-update-signatures-dry-run"* \
@@ -1551,7 +1552,7 @@ if [[ -n "$publish_only" && "$publish_only" != *"secrets."* && "$publish_only" !
    && "$publish_only" != *"release-updater.sh sign"* && "$publish_only" != *"release-signer.sh install"* \
    && "$publish_only" != *"pnpm"* && "$publish_only" != *"setup-node"* \
    && "$publish_only" == *"persist-credentials: false"* && "$publish_only" == *"contents: write"* \
-   && "$publish_only" == *"name: tablemax-update-signatures"* \
+   && "$publish_only" == *"name: tablemax-update-signatures"* && "$publish_only" == *"ci-apt-install.sh minisign"* \
    && "$publish_only" == *'release-signer.sh take "$version" signatures packages'* ]]; then
   ok "release.yml: publish has no environment, secret or signer, and takes the signatures of sign"
 else
@@ -1562,7 +1563,8 @@ if [[ -n "$dry_run" && "$dry_run" != *"secrets."* && "$dry_run" != *"environment
    && "$dry_run" == *"needs: [smoke-macos, sign-dry-run]"* \
    && "$dry_run" == *"name: tablemax-update-signatures-dry-run"* \
    && "$dry_run" == *'release-signer.sh take "$version" signatures packages'* \
-   && "$dry_run" == *'release-updater.sh verify "$PUBKEY"'* ]]; then
+   && "$dry_run" == *"ci-apt-install.sh minisign"* && "$dry_run" == *'release-updater.sh verify "$PUBKEY"'* \
+   && "$dry_run" == *'release-updater.sh verify "$committed"'* ]]; then
   ok "release.yml: publish-dry-run takes the dry-run signatures and checks them again, without secret, environment or publication"
 else
   fail "release.yml: publish-dry-run takes the dry-run signatures and checks them again, without secret, environment or publication"
@@ -1574,8 +1576,8 @@ if [[ -z "$unpinned" && "$(grep -cE '^\s*-?\s*uses:' "$WF")" -gt 0 ]]; then
 else
   fail "release.yml: every uses: is pinned to a commit SHA ($unpinned)"
 fi
-# In sign: signs, then verifies against the committed key before the upload. In publish: the
-# signatures verified again against the committed key before the manifest, the manifest before
+# In sign: the key checked, then the signing, then the upload. In publish: the signatures
+# verified against the committed key before the manifest, the manifest before
 # the release, the release a draft until every file is up.
 in_order() { # $1 = job text, then the steps in order
   local text="$1" step line prev=0; shift
@@ -1585,12 +1587,20 @@ in_order() { # $1 = job text, then the steps in order
     prev="$line"
   done
 }
-if in_order "$sign_only" 'The updater signing key is there' 'release-updater.sh sign' \
-     'jq -r .plugins.updater.pubkey src-tauri/tauri.conf.json' 'release-updater.sh verify "$pubkey"' \
-     'actions/upload-artifact@'; then
-  ok "release.yml: sign signs, then verifies against the committed key before handing on the signatures"
+if in_order "$sign_only" 'The updater signing key is there' 'release-updater.sh sign' 'actions/upload-artifact@'; then
+  ok "release.yml: sign checks the key is there, signs, then hands on the signatures"
 else
-  fail "release.yml: sign signs, then verifies against the committed key before handing on the signatures"
+  fail "release.yml: sign checks the key is there, signs, then hands on the signatures"
+fi
+# publish runs only when sign succeeded: it needs sign, and its condition has no status
+# function that would let it run after a failed or skipped sign.
+publish_if="$(grep -E '^    if:' <<<"$publish_only")"
+needs_sign_re='^    needs: \[(.*, )?sign(, .*)?\]$'
+if [[ "$(grep -E '^    needs:' <<<"$publish_only")" =~ $needs_sign_re && "$publish_if" == "    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')" \
+   && "$publish_if" != *"always()"* && "$publish_if" != *"cancelled()"* && "$publish_if" != *"failure()"* ]]; then
+  ok "release.yml: publish needs sign, and its if: has no always() / !cancelled() / failure()"
+else
+  fail "release.yml: publish needs sign, and its if: has no always() / !cancelled() / failure() ($publish_if)"
 fi
 if in_order "$publish_only" 'release-check-absent.sh' 'release-signer.sh take' \
      'jq -r .plugins.updater.pubkey src-tauri/tauri.conf.json' 'release-updater.sh verify "$pubkey"' \

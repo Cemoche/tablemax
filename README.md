@@ -325,10 +325,12 @@ the public key it was built with, `plugins.updater.pubkey`.
   can use, after the reviewer's approval; the owner created the pair once with `pnpm tauri signer generate -w <file>` (a
   strong password) and keeps a backup of both, off GitHub, in a password manager. The key
   is never committed, printed or given to a pull request: only the `sign` job, on a tag,
-  gets it, in the two steps that sign. That job installs nothing but the signer (the prebuilt
-  Tauri CLI, pinned by version and SHA-256 in `scripts/release-signer.sh`) and minisign: no
-  Node, no pnpm, no project dependency; it hands on the four signatures only, which `publish`
-  checks again against the committed public key. If the secrets are missing, `sign` stops at
+  gets it. Two of its steps name the secrets, but the key is available to the whole job, so
+  that job runs nothing else than the pinned artifact actions, the repository's scripts and
+  the signer (the prebuilt Tauri CLI, pinned by version and SHA-256 in
+  `scripts/release-signer.sh`): no Node, no pnpm, no project dependency, no apt package. It
+  hands on the four signatures only, which `publish` checks with minisign against the
+  committed public key before anything is public. If the secrets are missing, `sign` stops at
   "The updater signing key is there" and nothing is published; set them with
   `gh secret set TAURI_SIGNING_PRIVATE_KEY --env release --repo Cemoche/tablemax < <key file>`
   and `gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD --env release --repo Cemoche/tablemax`.

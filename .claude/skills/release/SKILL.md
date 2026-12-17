@@ -66,8 +66,9 @@ gh run list --workflow release.yml --limit 3
 
 - No `admin` / `maintain` permission → stop: releases are cut by the maintainers.
 - **The protections around the update key** (read-only; both must hold, otherwise stop and tell
-  the owner, who sets them in the repository settings: never set them yourself). The publish
-  job runs in the environment `release`, which holds the updater key: it needs a required
+  the owner, who sets them in the repository settings: never set them yourself). The sign
+  job (the only one with the updater key; publish runs after it) runs in the environment
+  `release`, which holds that key: it needs a required
   reviewer, and no administrator bypass of it. Tags `v*` are covered by an active ruleset that
   restricts creating, updating and deleting them:
   ```bash
@@ -241,9 +242,8 @@ are wrong fails "Build on Ubuntu 22.04" in its first step, within a minute. Its 
 on windows-2025", "Does the macOS app need a build?" (always yes on a tag), "Build on macOS
 (universal)", "Smoke test on macos-latest", "Smoke test on macos-15-intel", then "Sign the
 update files", which starts only when every smoke test passed and the owner approved it
-(Review deployments, above): it signs the update files and checks the signatures against the
-public key of `src-tauri/tauri.conf.json`; then "Publish the GitHub Release" checks them
-again, writes `latest.json` and creates the release as a draft, made public once every file
+(Review deployments, above): it signs the update files; then "Publish the GitHub Release"
+checks the signatures against the public key of `src-tauri/tauri.conf.json`, writes `latest.json` and creates the release as a draft, made public once every file
 is up.
 A missing secret fails it at "The updater signing key is there", a key that does not match
 the committed public key at "The signatures match the public key the app checks": nothing is
