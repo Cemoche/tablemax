@@ -191,7 +191,7 @@ export function ExportDialog({ request, onClose }: Props) {
                 {scopeText(request.source, name)}
               </p>
             </section>
-            <fieldset className="flex flex-col gap-1">
+            <fieldset className="flex min-w-0 flex-col gap-1">
               <legend className="mb-1 font-medium">{S.format}</legend>
               <div className="flex gap-4">
                 {FORMATS.map((f) => (
@@ -210,7 +210,7 @@ export function ExportDialog({ request, onClose }: Props) {
                 ))}
               </div>
             </fieldset>
-            <fieldset className="flex flex-col gap-1">
+            <fieldset className="flex min-w-0 flex-col gap-1">
               <legend className="mb-1 font-medium">{S.options}</legend>
               <ExportOptions
                 format={format}

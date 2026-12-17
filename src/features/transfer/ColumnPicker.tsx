@@ -10,7 +10,7 @@ const S = strings.transfer.export;
 const button =
   "rounded-md border border-pill-border bg-btn px-2.5 py-1 text-text outline-none hover:bg-seg-sel focus-visible:focus-ring aria-disabled:text-icon-dim aria-disabled:hover:bg-btn";
 const move =
-  "rounded-sm px-1 text-text-2 outline-none focus-visible:focus-ring-inset hover:bg-seg-sel hover:text-text aria-disabled:text-icon-dim aria-disabled:hover:bg-transparent";
+  "inline-flex h-5 w-6 shrink-0 items-center justify-center rounded-sm text-text-2 outline-none focus-visible:focus-ring-inset hover:bg-seg-sel hover:text-text aria-disabled:text-icon-dim aria-disabled:hover:bg-transparent";
 const check = "accent-accent-control outline-none focus-visible:focus-ring";
 
 export interface ColumnChoice {
@@ -60,7 +60,7 @@ export function ColumnPicker({ value, onChange }: Props) {
   };
 
   return (
-    <fieldset className="flex min-h-0 flex-col gap-1">
+    <fieldset className="flex min-w-0 flex-col gap-1">
       <legend className="mb-1 font-medium">{S.columns}</legend>
       <div className="flex items-center gap-2">
         <button type="button" className={button} onClick={() => setAll(true)}>
