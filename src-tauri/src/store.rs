@@ -294,7 +294,7 @@ pub(crate) fn make_file_private(path: &Path) -> std::io::Result<()> {
             // A symbolic link (a dotfiles setup pointing at a synced folder): its target is
             // not the app's to chmod, but the store still opens through it as before (#440).
             Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
-                eprintln!("tablemax: the store's file mode is left as it is: {e}");
+                crate::stderr::notice(&format!("tablemax: the store's file mode is left as it is: {e}"));
             }
             r => tolerate_no_chmod(r)?,
         }
@@ -354,7 +354,7 @@ impl ConnectionStore {
         let store = Self::open_or_degraded_traced(path, max_pages, waits, &mut trace)?;
         if let Some(problem) = store.problem {
             // Why the start was degraded, and how long each step took (no path, no data).
-            eprintln!("tablemax: app.db opened without writing ({problem:?}): {trace}");
+            crate::stderr::notice(&format!("tablemax: app.db opened without writing ({problem:?}): {trace}"));
         }
         Ok(store)
     }
@@ -366,6 +366,11 @@ impl ConnectionStore {
         waits: data_folder::Waits,
         trace: &mut data_folder::StartTrace,
     ) -> AppResult<Self> {
+        // A damaged file is found before anything can write to it, and shows nothing.
+        if path.exists() && data_folder::find_damage(path, waits.check, trace) {
+            let conn = data_folder::open_empty().map_err(io_err)?;
+            return Ok(Self::from_conn(conn, Some(StoreProblem::Damaged), path));
+        }
         let failure = match Self::open_writable(path, max_pages, waits, trace) {
             Ok(store) => return Ok(store),
             Err(f) => f,
@@ -375,7 +380,7 @@ impl ConnectionStore {
         // the cause (the banner says the file or its folder is not writable, and the
         // cause is logged). Never "unreadable": the file was not what failed.
         if failure.problem.is_none() {
-            eprintln!("tablemax: app.db could not be written: {}", failure.error.message);
+            crate::stderr::notice(&format!("tablemax: app.db could not be written: {}", failure.error.message));
         }
         let cause = failure.problem.unwrap_or(StoreProblem::ReadOnly);
         // One bounded wait: when the write already waited out a busy timeout, the read does

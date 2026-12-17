@@ -155,7 +155,7 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   nothing is pending). `store/data_folder.rs` (#593): a store that cannot be written at start
   (read-only folder or file, full disk, locked) is opened read-only (`open_or_degraded`:
   tables of pending migrations as empty TEMP tables, `query_only`), one that cannot be read
-  is replaced by an empty one in memory; its lock waits are wall-clock bounded
+  is replaced by an empty one in memory; a file with a valid header but damaged pages is found at start by `find_damage` (`PRAGMA quick_check(1)` on its own read-only connection, before any write, interrupted after `CHECK_BUDGET`, #752) and opens as `StoreProblem::Damaged`: empty list, every change refused, file untouched, no backup kept; its lock waits are wall-clock bounded
   (`wait_for_locks`: SQLite's `busy_timeout` counts only the pauses it asked for, which
   last much longer on macOS and Windows) and each step is traced (`StartTrace`, logged when
   the start is degraded); the file is never written, every change is refused

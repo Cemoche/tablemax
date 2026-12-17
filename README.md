@@ -296,6 +296,14 @@ the version from the commits since the last tag, and asks before pushing the tag
    covered by a ruleset that restricts creating, updating and deleting them (administrators
    can bypass it). `/release` checks both settings before it tags.
 
+   **The publish job waits for the owner's approval.** It runs in the GitHub environment
+   `release`, which holds the update key and has a required reviewer (the owner, with no
+   administrator bypass). Once the smoke tests are green the run stops at "Waiting": the
+   owner opens Actions → the run → **Review deployments**, ticks `release` and chooses
+   **Approve and deploy**. Until then nothing is signed or published; the tags `v*` are also
+   covered by a ruleset that restricts creating, updating and deleting them (administrators
+   can bypass it). `/release` checks both settings before it tags.
+
 **The update feed.** `latest.json` is what installed apps will read (tauri-plugin-updater,
 endpoint `https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json` in
 `src-tauri/tauri.conf.json`; what the app does with it is described in

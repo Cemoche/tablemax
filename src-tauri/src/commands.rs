@@ -1160,7 +1160,7 @@ pub async fn window_ready(
     // The page script runs and its calls arrive (not more: `main.tsx` sends this before React
     // mounts). A smoke test reads it to tell a blank webview from a page that did not answer
     // its close request (#607).
-    crate::close_gate::notice(&crate::close_gate::page_script_notice(
+    crate::stderr::notice(&crate::close_gate::page_script_notice(
         window.label(),
         crate::close_gate::since_app_start(),
     ));
@@ -1520,7 +1520,7 @@ pub fn build_window_watched<R: tauri::Runtime, M: Manager<R>>(
 /// frontend still applies later changes with `window_set_zoom`).
 pub fn apply_window_zoom(window: &tauri::WebviewWindow, settings: &Settings) {
     if let Err(e) = window.set_zoom(f64::from(settings::clamp_interface_scale(settings.interface_scale))) {
-        eprintln!("tablemax: could not apply the interface size: {e}");
+        crate::stderr::notice(&format!("tablemax: could not apply the interface size: {e}"));
     }
 }
 
