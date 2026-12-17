@@ -3,7 +3,7 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{params_from_url, percent_decode, pg_urls, ssl, tls_file, unique_schema};
+use common::{params_from_url, percent_decode, pg_locale_url, pg_urls, ssl, tls_file, unique_schema};
 use tablemax_lib::driver::postgres::connect_postgres;
 use tablemax_lib::driver::query::{
     Filter, FilterCombine, FilterOp, SqlParam, Statement, build_filtered_count, build_page,
@@ -417,9 +417,9 @@ async fn pg_execute_rejects_multiple_statements() {
 
 /// The refusal of several statements is recognised from the SQLSTATE and the server
 /// routine, not from the message text, and a missing table or a syntax error carry their
-/// SQLSTATE (#441). The test stack's image (`postgres:16-alpine`) ships no translated
-/// message catalogue, so every message here is English: this does NOT prove the language
-/// independence (issue #715 tracks a stack with one); the classifier's unit tests
+/// SQLSTATE (#441). The matrix's image (`postgres:16-alpine`) ships no translated message
+/// catalogue, so every message here is English: the language independence is proved by
+/// [`pg_errors_are_classified_on_a_french_server`] (#715), the classifier's unit tests
 /// (`driver::postgres`) cover the codes on their own.
 #[tokio::test]
 async fn pg_multiple_statements_refusal_is_recognised_by_code_and_routine() {
@@ -444,6 +444,42 @@ async fn pg_multiple_statements_refusal_is_recognised_by_code_and_routine() {
         assert_eq!((e.kind, e.sqlstate.as_deref()), (ErrorKind::Query, Some("42601")));
         let _ = s.close().await;
     }
+}
+
+/// The same classification on a server whose messages really are in French (`pg16fr`, #715;
+/// skipped with a message when `TABLEMAX_TEST_PG_LOCALE_URL` is not set): the codes and the
+/// driver's own wording do not move, the server's text is its own.
+#[tokio::test]
+async fn pg_errors_are_classified_on_a_french_server() {
+    let Some(url) = pg_locale_url() else { return };
+    let (s, g) = open(&url).await;
+    let n = &g.name;
+    // The server really speaks French, else the rest proves nothing.
+    let missing = s
+        .execute(&format!("select * from \"{n}\".nope"))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(missing.kind, ErrorKind::Query);
+    assert_eq!(missing.sqlstate.as_deref(), Some("42P01"));
+    assert!(
+        missing.message.contains("n'existe pas"),
+        "the server answered in English: {}",
+        missing.message
+    );
+
+    let e = s.execute("select 1; select 2").await.err().unwrap();
+    assert_eq!(
+        (e.kind, e.message.as_str()),
+        (ErrorKind::Invalid, "execute accepts exactly one statement")
+    );
+    let e = s.execute("select 1, 2; select 3").await.err().unwrap();
+    assert_eq!(e.kind, ErrorKind::Invalid, "{e:?}");
+
+    let e = s.execute("selec 1").await.err().unwrap();
+    assert_eq!((e.kind, e.sqlstate.as_deref()), (ErrorKind::Query, Some("42601")));
+    assert!(e.message.contains("syntaxe"), "{}", e.message);
+    let _ = s.close().await;
 }
 
 /// A table the role may not read: the server's refusal (42501) stays a query error, as on
