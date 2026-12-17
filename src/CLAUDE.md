@@ -65,8 +65,10 @@ The UI follows the redesign spec `docs/superpowers/specs/2026-10-19-tablemax-ui-
 - Sizes follow spec §5.2 at 100 %; the interface size is the webview's native zoom
   (`interfaceScale`), never CSS scaling. Zoom moves `devicePixelRatio` (1.3 at 130 %): a canvas
   draws at that exact ratio, its backing store in whole device pixels (the diagram's
-  `backingStore`; Glide through `patches/glide-data-grid-exact-pixel-ratio.patch`, #853, which a
-  Glide upgrade must carry over: `src/features/grid/gridPixelRatio.test.ts` fails without it).
+  `backingStore`; Glide through `patches/glide-data-grid-exact-pixel-ratio.patch`, #853: exact
+  ratio, last partial pixel row / column filled, blits only by whole device pixels). The patch is
+  pinned to Glide 6.0.3: a Glide bump fails `pnpm install` until it is carried over, and
+  `src/features/grid/gridPixelRatio.test.ts` and `tests/layout/gridPixelRatio.spec.ts` fail without it.
 
 ## Tooltips
 

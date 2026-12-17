@@ -9,7 +9,7 @@ overrides:
 
 patchedDependencies:
   '@glideapps/glide-data-grid@6.0.3':
-    hash: e0a5a5df552aa97332e9cb7a307ac300783e4edcf3277698f767c80ba57db38d
+    hash: 792e8bf7dfc23ca90566bdd46932736bb995c896045265d6bbc23b84bd3da230
     path: patches/glide-data-grid-exact-pixel-ratio.patch
 
 importers:
@@ -42,7 +42,7 @@ importers:
         version: 5.3.0
       '@glideapps/glide-data-grid':
         specifier: ^6.0.3
-        version: 6.0.3(patch_hash=e0a5a5df552aa97332e9cb7a307ac300783e4edcf3277698f767c80ba57db38d)(lodash@4.18.1)(marked@4.3.0)(react-dom@19.3.1(react@19.3.1))(react-responsive-carousel@3.2.23)(react@19.3.1)
+        version: 6.0.3(patch_hash=792e8bf7dfc23ca90566bdd46932736bb995c896045265d6bbc23b84bd3da230)(lodash@4.18.1)(marked@4.3.0)(react-dom@19.3.1(react@19.3.1))(react-responsive-carousel@3.2.23)(react@19.3.1)
       '@lezer/highlight':
         specifier: ^1.2.5
         version: 1.2.5
@@ -2041,7 +2041,7 @@ snapshots:
 
   '@fontsource/jetbrains-mono@5.3.0': {}
 
-  '@glideapps/glide-data-grid@6.0.3(patch_hash=e0a5a5df552aa97332e9cb7a307ac300783e4edcf3277698f767c80ba57db38d)(lodash@4.18.1)(marked@4.3.0)(react-dom@19.3.1(react@19.3.1))(react-responsive-carousel@3.2.23)(react@19.3.1)':
+  '@glideapps/glide-data-grid@6.0.3(patch_hash=792e8bf7dfc23ca90566bdd46932736bb995c896045265d6bbc23b84bd3da230)(lodash@4.18.1)(marked@4.3.0)(react-dom@19.3.1(react@19.3.1))(react-responsive-carousel@3.2.23)(react@19.3.1)':
     dependencies:
       '@linaria/react': 4.5.4(react@19.3.1)
       canvas-hypertxt: 1.0.3
