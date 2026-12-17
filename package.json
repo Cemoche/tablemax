@@ -67,6 +67,9 @@
         "GHSA-g3hv-75wg-m249",
         "GHSA-c859-jr93-m5j4"
       ]
+    },
+    "patchedDependencies": {
+      "@glideapps/glide-data-grid@6.0.3": "patches/glide-data-grid-exact-pixel-ratio.patch"
     }
   }
 }

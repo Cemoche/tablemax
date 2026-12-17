@@ -1,0 +1,304 @@
+diff --git a/dist/cjs/index.js b/dist/cjs/index.js
+index 32945957f6e07ef163129c8656fea520c2d5854e..63ac2c3bd385609a014846553859fdb428d20f8b 100644
+--- a/dist/cjs/index.js
++++ b/dist/cjs/index.js
+@@ -37,6 +37,8 @@ Object.defineProperty(exports, "getMiddleCenterBias", { enumerable: true, get: f
+ Object.defineProperty(exports, "roundedPoly", { enumerable: true, get: function () { return data_grid_lib_js_1.roundedPoly; } });
+ Object.defineProperty(exports, "roundedRect", { enumerable: true, get: function () { return data_grid_lib_js_1.roundedRect; } });
+ Object.defineProperty(exports, "drawTextCell", { enumerable: true, get: function () { return data_grid_lib_js_1.drawTextCellExternal; } });
++Object.defineProperty(exports, "canvasPixelRatio", { enumerable: true, get: function () { return data_grid_lib_js_1.canvasPixelRatio; } });
++Object.defineProperty(exports, "canvasBackingSize", { enumerable: true, get: function () { return data_grid_lib_js_1.canvasBackingSize; } });
+ var cell_set_js_1 = require("./internal/data-grid/cell-set.js");
+ Object.defineProperty(exports, "CellSet", { enumerable: true, get: function () { return cell_set_js_1.CellSet; } });
+ var styles_js_1 = require("./common/styles.js");
+diff --git a/dist/cjs/internal/data-grid/data-grid-sprites.js b/dist/cjs/internal/data-grid/data-grid-sprites.js
+index 097562c6354d0f991f1c436a016b1d7f88da75da..902ce68e20a802cdca4034018e91bb33090f8bf0 100644
+--- a/dist/cjs/internal/data-grid/data-grid-sprites.js
++++ b/dist/cjs/internal/data-grid/data-grid-sprites.js
+@@ -1,6 +1,7 @@
+ "use strict";
+ Object.defineProperty(exports, "__esModule", { value: true });
+ exports.SpriteManager = void 0;
++const data_grid_lib_js_1 = require("./render/data-grid-lib.js");
+ function getColors(variant, theme) {
+     if (variant === "normal") {
+         return [theme.bgIconHeader, theme.fgIconHeader];
+@@ -24,7 +25,8 @@ class SpriteManager {
+     }
+     drawSprite(sprite, variant, ctx, x, y, size, theme, alpha = 1) {
+         const [bgColor, fgColor] = getColors(variant, theme);
+-        const rSize = size * Math.ceil(window.devicePixelRatio);
++        // TableMax patch (#853): drawn at the exact ratio, like the canvas it goes on.
++        const rSize = Math.ceil(size * (0, data_grid_lib_js_1.canvasPixelRatio)());
+         const key = `${bgColor}_${fgColor}_${rSize}_${sprite}`;
+         let spriteCanvas = this.spriteMap.get(key);
+         if (spriteCanvas === undefined) {
+diff --git a/dist/cjs/internal/data-grid/render/data-grid-lib.js b/dist/cjs/internal/data-grid/render/data-grid-lib.js
+index 5f647daca5e1e101827f4868c8e06404765fae78..f5d98c1060ff95437ae676d965c58793ec608a24 100644
+--- a/dist/cjs/internal/data-grid/render/data-grid-lib.js
++++ b/dist/cjs/internal/data-grid/render/data-grid-lib.js
+@@ -644,4 +644,27 @@ function computeBounds(col, row, width, height, groupHeaderHeight, totalHeaderHe
+     return result;
+ }
+ exports.computeBounds = computeBounds;
++/**
++ * TableMax patch (#853): the pixel ratio of the grid's canvases is the window's exact
++ * `devicePixelRatio` (page zoom moves it: 1.3 at 130 %), up to `maxScaleFactor`. Rounding it UP,
++ * as Glide did, drew at 2× a canvas the compositor shows at 1.3×: resampled, its text looked
++ * pixelated.
++ */
++function canvasPixelRatio(maxScaleFactor) {
++    const dpr = typeof window === "undefined" ? 1 : window.devicePixelRatio;
++    const ratio = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
++    return Math.min(maxScaleFactor ?? ratio, ratio);
++}
++exports.canvasPixelRatio = canvasPixelRatio;
++/**
++ * TableMax patch (#853): the backing store of a canvas `css` CSS pixels long at `ratio`, in whole
++ * device pixels, and the CSS length that shows them one to one (`device / ratio`).
++ */
++function canvasBackingSize(css, ratio) {
++    if (!(css > 0))
++        return { device: 0, css: 0 };
++    const device = Math.max(1, Math.round(css * ratio));
++    return { device, css: device / ratio };
++}
++exports.canvasBackingSize = canvasBackingSize;
+ //# sourceMappingURL=data-grid-lib.js.map
+\ No newline at end of file
+diff --git a/dist/cjs/internal/data-grid/render/data-grid-render.js b/dist/cjs/internal/data-grid/render/data-grid-render.js
+index 8b74bab78f78ca2ad9ea23ebaf3387736f0fe2db..01b7aee34fc22aaa51c67ac58f3488980751028f 100644
+--- a/dist/cjs/internal/data-grid/render/data-grid-render.js
++++ b/dist/cjs/internal/data-grid/render/data-grid-render.js
+@@ -62,36 +62,43 @@ function drawGrid(arg, lastArg) {
+     if (width === 0 || height === 0)
+         return;
+     const doubleBuffer = renderStrategy === "double-buffer";
+-    const dpr = Math.min(maxScaleFactor, Math.ceil(window.devicePixelRatio ?? 1));
++    // TableMax patch (#853): the exact ratio, the backing stores in whole device pixels, shown
++    // one to one (their CSS size is device / ratio).
++    const dpr = (0, data_grid_lib_js_1.canvasPixelRatio)(maxScaleFactor);
++    const backingW = (0, data_grid_lib_js_1.canvasBackingSize)(width, dpr);
++    const backingH = (0, data_grid_lib_js_1.canvasBackingSize)(height, dpr);
+     // if we are double buffering we need to make sure we can blit. If we can't we need to redraw the whole thing
+-    const canBlit = renderStrategy !== "direct" && (0, data_grid_render_blit_js_1.computeCanBlit)(arg, lastArg);
++    // TableMax patch (#853): a blit moves pixels by (CSS offset × ratio): at a fractional ratio
++    // that is a fraction of a pixel, which would resample (blur) what it copies. Redraw instead.
++    const canBlit = renderStrategy !== "direct" && Number.isInteger(dpr) && (0, data_grid_render_blit_js_1.computeCanBlit)(arg, lastArg);
+     const canvas = canvasCtx.canvas;
+-    if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
+-        canvas.width = width * dpr;
+-        canvas.height = height * dpr;
+-        canvas.style.width = width + "px";
+-        canvas.style.height = height + "px";
++    if (canvas.width !== backingW.device || canvas.height !== backingH.device) {
++        canvas.width = backingW.device;
++        canvas.height = backingH.device;
++        canvas.style.width = backingW.css + "px";
++        canvas.style.height = backingH.css + "px";
+     }
+     const overlayCanvas = headerCanvasCtx.canvas;
+     const totalHeaderHeight = enableGroups ? groupHeaderHeight + headerHeight : headerHeight;
+     const overlayHeight = totalHeaderHeight + 1; // border
+-    if (overlayCanvas.width !== width * dpr || overlayCanvas.height !== overlayHeight * dpr) {
+-        overlayCanvas.width = width * dpr;
+-        overlayCanvas.height = overlayHeight * dpr;
+-        overlayCanvas.style.width = width + "px";
+-        overlayCanvas.style.height = overlayHeight + "px";
++    const overlayH = (0, data_grid_lib_js_1.canvasBackingSize)(overlayHeight, dpr);
++    if (overlayCanvas.width !== backingW.device || overlayCanvas.height !== overlayH.device) {
++        overlayCanvas.width = backingW.device;
++        overlayCanvas.height = overlayH.device;
++        overlayCanvas.style.width = backingW.css + "px";
++        overlayCanvas.style.height = overlayH.css + "px";
+     }
+     const bufferA = bufferACtx.canvas;
+     const bufferB = bufferBCtx.canvas;
+-    if (doubleBuffer && (bufferA.width !== width * dpr || bufferA.height !== height * dpr)) {
+-        bufferA.width = width * dpr;
+-        bufferA.height = height * dpr;
++    if (doubleBuffer && (bufferA.width !== backingW.device || bufferA.height !== backingH.device)) {
++        bufferA.width = backingW.device;
++        bufferA.height = backingH.device;
+         if (lastBlitData.current !== undefined)
+             lastBlitData.current.aBufferScroll = undefined;
+     }
+-    if (doubleBuffer && (bufferB.width !== width * dpr || bufferB.height !== height * dpr)) {
+-        bufferB.width = width * dpr;
+-        bufferB.height = height * dpr;
++    if (doubleBuffer && (bufferB.width !== backingW.device || bufferB.height !== backingH.device)) {
++        bufferB.width = backingW.device;
++        bufferB.height = backingH.device;
+         if (lastBlitData.current !== undefined)
+             lastBlitData.current.bBufferScroll = undefined;
+     }
+diff --git a/dist/dts/index.d.ts b/dist/dts/index.d.ts
+index 7c032e28f9ba3852ab8b9e43a6cb7cfab1c36094..14b415717d5635e86640182288e2fe61c0a60b7e 100644
+--- a/dist/dts/index.d.ts
++++ b/dist/dts/index.d.ts
+@@ -13,7 +13,7 @@ export { ImageOverlayEditor } from "./internal/data-grid-overlay-editor/private/
+ export { default as MarkdownDiv } from "./internal/markdown-div/markdown-div.js";
+ export { GrowingEntry as TextCellEntry } from "./internal/growing-entry/growing-entry.js";
+ export { parseToRgba, withAlpha, blend, interpolateColors, getLuminance } from "./internal/data-grid/color-parser.js";
+-export { measureTextCached, getMiddleCenterBias, roundedPoly, roundedRect, drawTextCellExternal as drawTextCell, } from "./internal/data-grid/render/data-grid-lib.js";
++export { measureTextCached, getMiddleCenterBias, roundedPoly, roundedRect, drawTextCellExternal as drawTextCell, canvasPixelRatio, canvasBackingSize, } from "./internal/data-grid/render/data-grid-lib.js";
+ export { CellSet } from "./internal/data-grid/cell-set.js";
+ export { getDataEditorTheme as getDefaultTheme, useTheme } from "./common/styles.js";
+ export { useColumnSizer } from "./data-editor/use-column-sizer.js";
+diff --git a/dist/dts/internal/data-grid/render/data-grid-lib.d.ts b/dist/dts/internal/data-grid/render/data-grid-lib.d.ts
+index 807c0ecacacb1b96059402c1bd0b30d736fc2697..bc2e59339074795fc660ee29755f28e736eae06b 100644
+--- a/dist/dts/internal/data-grid/render/data-grid-lib.d.ts
++++ b/dist/dts/internal/data-grid/render/data-grid-lib.d.ts
+@@ -30,6 +30,13 @@ export declare function getEffectiveColumns(columns: readonly MappedGridColumn[]
+ export declare function getColumnIndexForX(targetX: number, effectiveColumns: readonly MappedGridColumn[], translateX?: number): number;
+ export declare function getRowIndexForY(targetY: number, height: number, hasGroups: boolean, headerHeight: number, groupHeaderHeight: number, rows: number, rowHeight: number | ((index: number) => number), cellYOffset: number, translateY: number, freezeTrailingRows: number): number | undefined;
+ /** @category Drawing */
++/** TableMax patch (#853): the window's exact device pixel ratio (1 when unusable), up to `maxScaleFactor`. */
++export declare function canvasPixelRatio(maxScaleFactor?: number): number;
++/** TableMax patch (#853): a canvas length in whole device pixels, and the CSS length that shows them one to one. */
++export declare function canvasBackingSize(css: number, ratio: number): {
++    device: number;
++    css: number;
++};
+ export declare function measureTextCached(s: string, ctx: CanvasRenderingContext2D, font?: string, baseline?: "middle" | "alphabetic"): TextMetrics;
+ export declare function getMeasuredTextCache(s: string, font: string): TextMetrics | undefined;
+ /** @category Drawing */
+diff --git a/dist/esm/index.js b/dist/esm/index.js
+index 34a94ffec10b1dd3e5545948d88cb7a2032a342c..3eaea8673278768daf3aad0809cb867fc96c5abb 100644
+--- a/dist/esm/index.js
++++ b/dist/esm/index.js
+@@ -3,7 +3,7 @@ export { ImageOverlayEditor } from "./internal/data-grid-overlay-editor/private/
+ export { default as MarkdownDiv } from "./internal/markdown-div/markdown-div.js";
+ export { GrowingEntry as TextCellEntry } from "./internal/growing-entry/growing-entry.js";
+ export { parseToRgba, withAlpha, blend, interpolateColors, getLuminance } from "./internal/data-grid/color-parser.js";
+-export { measureTextCached, getMiddleCenterBias, roundedPoly, roundedRect, drawTextCellExternal as drawTextCell, } from "./internal/data-grid/render/data-grid-lib.js";
++export { measureTextCached, getMiddleCenterBias, roundedPoly, roundedRect, drawTextCellExternal as drawTextCell, canvasPixelRatio, canvasBackingSize, } from "./internal/data-grid/render/data-grid-lib.js";
+ export { CellSet } from "./internal/data-grid/cell-set.js";
+ export { getDataEditorTheme as getDefaultTheme, useTheme } from "./common/styles.js";
+ export { useColumnSizer } from "./data-editor/use-column-sizer.js";
+diff --git a/dist/esm/internal/data-grid/data-grid-sprites.js b/dist/esm/internal/data-grid/data-grid-sprites.js
+index a18000e2833524c92f86126a1141c071036535c7..78d17cd772f854a912752fec63ca0d8fc5a1829d 100644
+--- a/dist/esm/internal/data-grid/data-grid-sprites.js
++++ b/dist/esm/internal/data-grid/data-grid-sprites.js
+@@ -1,4 +1,5 @@
+ import {} from "./sprites.js";
++import { canvasPixelRatio } from "./render/data-grid-lib.js";
+ function getColors(variant, theme) {
+     if (variant === "normal") {
+         return [theme.bgIconHeader, theme.fgIconHeader];
+@@ -22,7 +23,8 @@ export class SpriteManager {
+     }
+     drawSprite(sprite, variant, ctx, x, y, size, theme, alpha = 1) {
+         const [bgColor, fgColor] = getColors(variant, theme);
+-        const rSize = size * Math.ceil(window.devicePixelRatio);
++        // TableMax patch (#853): drawn at the exact ratio, like the canvas it goes on.
++        const rSize = Math.ceil(size * canvasPixelRatio());
+         const key = `${bgColor}_${fgColor}_${rSize}_${sprite}`;
+         let spriteCanvas = this.spriteMap.get(key);
+         if (spriteCanvas === undefined) {
+diff --git a/dist/esm/internal/data-grid/render/data-grid-lib.js b/dist/esm/internal/data-grid/render/data-grid-lib.js
+index 352a4506a9e2e79c10ce70bc8b887388810415a4..e67403bffa3224d21b1ad6f22b26ce132ab288d6 100644
+--- a/dist/esm/internal/data-grid/render/data-grid-lib.js
++++ b/dist/esm/internal/data-grid/render/data-grid-lib.js
+@@ -613,4 +613,25 @@ export function computeBounds(col, row, width, height, groupHeaderHeight, totalH
+     }
+     return result;
+ }
++/**
++ * TableMax patch (#853): the pixel ratio of the grid's canvases is the window's exact
++ * `devicePixelRatio` (page zoom moves it: 1.3 at 130 %), up to `maxScaleFactor`. Rounding it UP,
++ * as Glide did, drew at 2× a canvas the compositor shows at 1.3×: resampled, its text looked
++ * pixelated.
++ */
++export function canvasPixelRatio(maxScaleFactor) {
++    const dpr = typeof window === "undefined" ? 1 : window.devicePixelRatio;
++    const ratio = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
++    return Math.min(maxScaleFactor ?? ratio, ratio);
++}
++/**
++ * TableMax patch (#853): the backing store of a canvas `css` CSS pixels long at `ratio`, in whole
++ * device pixels, and the CSS length that shows them one to one (`device / ratio`).
++ */
++export function canvasBackingSize(css, ratio) {
++    if (!(css > 0))
++        return { device: 0, css: 0 };
++    const device = Math.max(1, Math.round(css * ratio));
++    return { device, css: device / ratio };
++}
+ //# sourceMappingURL=data-grid-lib.js.map
+\ No newline at end of file
+diff --git a/dist/esm/internal/data-grid/render/data-grid-render.js b/dist/esm/internal/data-grid/render/data-grid-render.js
+index cb74d4b15c17c54858a9ae5df0a20cd8d412e0c1..4439276c26d52a1cf833693d15c322fb738fb9d2 100644
+--- a/dist/esm/internal/data-grid/render/data-grid-render.js
++++ b/dist/esm/internal/data-grid/render/data-grid-render.js
+@@ -2,7 +2,7 @@
+ /* eslint-disable unicorn/no-for-loop */
+ import {} from "../data-grid-types.js";
+ import { CellSet } from "../cell-set.js";
+-import { getEffectiveColumns, rectBottomRight } from "./data-grid-lib.js";
++import { canvasBackingSize, canvasPixelRatio, getEffectiveColumns, rectBottomRight } from "./data-grid-lib.js";
+ import { blend } from "../color-parser.js";
+ import { assert } from "../../../common/support.js";
+ import { walkColumns, walkGroups, walkRowsInCol } from "./data-grid-render.walk.js";
+@@ -63,36 +63,43 @@ export function drawGrid(arg, lastArg) {
+     if (width === 0 || height === 0)
+         return;
+     const doubleBuffer = renderStrategy === "double-buffer";
+-    const dpr = Math.min(maxScaleFactor, Math.ceil(window.devicePixelRatio ?? 1));
++    // TableMax patch (#853): the exact ratio, the backing stores in whole device pixels, shown
++    // one to one (their CSS size is device / ratio).
++    const dpr = canvasPixelRatio(maxScaleFactor);
++    const backingW = canvasBackingSize(width, dpr);
++    const backingH = canvasBackingSize(height, dpr);
+     // if we are double buffering we need to make sure we can blit. If we can't we need to redraw the whole thing
+-    const canBlit = renderStrategy !== "direct" && computeCanBlit(arg, lastArg);
++    // TableMax patch (#853): a blit moves pixels by (CSS offset × ratio): at a fractional ratio
++    // that is a fraction of a pixel, which would resample (blur) what it copies. Redraw instead.
++    const canBlit = renderStrategy !== "direct" && Number.isInteger(dpr) && computeCanBlit(arg, lastArg);
+     const canvas = canvasCtx.canvas;
+-    if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
+-        canvas.width = width * dpr;
+-        canvas.height = height * dpr;
+-        canvas.style.width = width + "px";
+-        canvas.style.height = height + "px";
++    if (canvas.width !== backingW.device || canvas.height !== backingH.device) {
++        canvas.width = backingW.device;
++        canvas.height = backingH.device;
++        canvas.style.width = backingW.css + "px";
++        canvas.style.height = backingH.css + "px";
+     }
+     const overlayCanvas = headerCanvasCtx.canvas;
+     const totalHeaderHeight = enableGroups ? groupHeaderHeight + headerHeight : headerHeight;
+     const overlayHeight = totalHeaderHeight + 1; // border
+-    if (overlayCanvas.width !== width * dpr || overlayCanvas.height !== overlayHeight * dpr) {
+-        overlayCanvas.width = width * dpr;
+-        overlayCanvas.height = overlayHeight * dpr;
+-        overlayCanvas.style.width = width + "px";
+-        overlayCanvas.style.height = overlayHeight + "px";
++    const overlayH = canvasBackingSize(overlayHeight, dpr);
++    if (overlayCanvas.width !== backingW.device || overlayCanvas.height !== overlayH.device) {
++        overlayCanvas.width = backingW.device;
++        overlayCanvas.height = overlayH.device;
++        overlayCanvas.style.width = backingW.css + "px";
++        overlayCanvas.style.height = overlayH.css + "px";
+     }
+     const bufferA = bufferACtx.canvas;
+     const bufferB = bufferBCtx.canvas;
+-    if (doubleBuffer && (bufferA.width !== width * dpr || bufferA.height !== height * dpr)) {
+-        bufferA.width = width * dpr;
+-        bufferA.height = height * dpr;
++    if (doubleBuffer && (bufferA.width !== backingW.device || bufferA.height !== backingH.device)) {
++        bufferA.width = backingW.device;
++        bufferA.height = backingH.device;
+         if (lastBlitData.current !== undefined)
+             lastBlitData.current.aBufferScroll = undefined;
+     }
+-    if (doubleBuffer && (bufferB.width !== width * dpr || bufferB.height !== height * dpr)) {
+-        bufferB.width = width * dpr;
+-        bufferB.height = height * dpr;
++    if (doubleBuffer && (bufferB.width !== backingW.device || bufferB.height !== backingH.device)) {
++        bufferB.width = backingW.device;
++        bufferB.height = backingH.device;
+         if (lastBlitData.current !== undefined)
+             lastBlitData.current.bBufferScroll = undefined;
+     }
