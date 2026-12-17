@@ -2,7 +2,7 @@ import { type KeyboardEvent, useEffect, useId, useMemo, useRef, useState } from 
 import { strings } from "../../lib/strings";
 import { tipIfCut } from "../../lib/tooltip";
 import type { AccountRef, AccountSummary } from "../../lib/types";
-import { isTopModal, useModalFocus } from "../../lib/useModalFocus";
+import { useModalFocus } from "../../lib/useModalFocus";
 import type { Workspace } from "../../stores/workspaces";
 import {
   DETAIL_TABS,
@@ -84,7 +84,7 @@ interface Props {
  */
 export function UsersDialog({ workspace, onClose }: Props) {
   const ref = useRef<HTMLDivElement>(null);
-  useModalFocus(ref);
+  useModalFocus(ref, undefined, onClose);
   const titleId = useId();
   const nameId = useId();
   const tabsId = useId();
@@ -109,19 +109,6 @@ export function UsersDialog({ workspace, onClose }: Props) {
   const [copied, setCopied] = useState<"done" | "failed" | null>(null);
   const typed = useRef({ text: "", at: 0 });
 
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-  useEffect(() => {
-    // On the document so Escape works wherever the focus is; only for the topmost dialog
-    // (the shared rule of `useModalFocus`: the last one that trapped the focus).
-    const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented || e.repeat || !isTopModal(ref.current)) return;
-      e.preventDefault();
-      onCloseRef.current();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, []);
 
   const accounts = list?.accounts;
   const matching = useMemo(() => filterAccounts(accounts ?? [], text, showSystem), [accounts, text, showSystem]);
