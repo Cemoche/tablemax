@@ -102,7 +102,7 @@ function Get-Leftovers {
 }
 
 function Show-Running([string] $Why) {
-  Info "$Why: processes still running"
+  Info "${Why}: processes still running"
   foreach ($p in Get-Leftovers) {
     $path = try { $p.Path } catch { '?' }
     $start = try { $p.StartTime.ToString('HH:mm:ss') } catch { '?' }
