@@ -129,7 +129,8 @@ jobs:
         run: |
           bash scripts/ci-apt-install.sh \
             libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
-            libayatana-appindicator3-dev librsvg2-dev jq openssl openssh-client sqlite3
+            libayatana-appindicator3-dev librsvg2-dev jq openssl openssh-client sqlite3 \
+            xvfb xauth
       - uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0 (branch)
         with:
           components: clippy
@@ -147,6 +148,18 @@ jobs:
         run: |
           eval "$(scripts/test-dbs.sh env)"
           cargo test --manifest-path src-tauri/Cargo.toml
+      # The two tests that open a real window (wry + WebKitGTK) are opt-in: without a display
+      # they print a skip line and pass, so `cargo test` above proves nothing about them (#730).
+      # Xvfb is the display; xauth is what xvfb-run needs (the apt helper installs no
+      # recommended packages).
+      - name: Real-runtime tests (IPC panic boundary, navigation) under Xvfb
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        env:
+          TABLEMAX_REAL_RUNTIME: "1"
+        run: >
+          xvfb-run -a cargo test --manifest-path src-tauri/Cargo.toml
+          --test ipc_real_runtime --test navigation_real_runtime -- --nocapture
       # A full disk or memory stops the job without a word: say what was left.
       - name: Runner disk, memory and containers
         if: always()
