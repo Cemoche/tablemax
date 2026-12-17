@@ -27,12 +27,24 @@
 //!   batch: at most three batches are alive at once (one being built, one queued, one the
 //!   driver writes), each under 4 MiB plus one record. The reader checks the job's cancel
 //!   flag between records.
-//! - **Values as written, checked where MySQL would change them.** Fields are bound as text
-//!   (NULL for the NULL text); MySQL / MariaDB round `1.5` into an integer column and turn
-//!   `'1'` into the byte 0x31 of a `BIT` column even in strict mode, so on those engines an
-//!   integer column takes only an integer, a decimal column no more decimals than its
-//!   scale, and a `BIT` column only `0x<hex>` ([`ValueRule`]). Such a refusal names the
-//!   line and the column, never the value.
+//! - **Values as written, refused where the database would change them** ([`ValueRule`],
+//!   read from the column's full type, modifiers included). Fields are bound as text (NULL
+//!   for the NULL text), and every engine changes some values without an error:
+//!   - MySQL / MariaDB, even in strict mode: `1.5` into an integer is rounded, `'1'` into a
+//!     `BIT` is the byte 0x31, `'2'` into an `ENUM` is its second member and `'3'` into a
+//!     `SET` its first two, fractional seconds beyond `DATETIME(n)` / `TIME(n)` /
+//!     `TIMESTAMP(n)` and decimals beyond `DECIMAL(p,s)` / `FLOAT(m,d)` are rounded, `'69'`
+//!     into `YEAR` is 2069. So: integers only, no more decimals or fractional digits than
+//!     the column keeps, `0x<hex>` for `BIT`, exact members (a `SET` in its defined order)
+//!     and four-digit years.
+//!   - PostgreSQL casts to the type without its modifier, then the column rounds:
+//!     `numeric(p,s)` takes no more than `s` decimals, `timestamp(n)` / `time(n)` /
+//!     `interval(n)` no more than `n` fractional digits (6 without a modifier). A domain's
+//!     own modifier is not known here (a domain stays unchecked).
+//!   - SQLite: an integer outside the 64-bit range becomes a lossy REAL in a column of
+//!     INTEGER affinity: refused. Other values keep SQLite's own typing (text stays text).
+//!
+//!   A refusal names the line and the column, never the value.
 //! - **Messages without values** of our own; a database's own message (which may quote the
 //!   refused value) is cut by `driver::bulk` to `bulk::MAX_MESSAGE_BYTES`.
 
@@ -45,7 +57,7 @@ use tokio::sync::mpsc;
 
 use super::csv_in::{self, CsvPreview, CsvReadOptions, CsvRecords, Record};
 use super::export::{FinalEvent, Idle, failed, strict};
-use super::jobs::{Job, JobGuard, JobKind, Throttle, Transfers};
+use super::jobs::{Job, JobGuard, JobKind, Picked, Throttle, Transfers};
 use super::{EventSink, TransferEvent, TransferStart};
 use crate::driver::bulk::{
     self, BulkBatcher, BulkColumn, BulkFailure, BulkItem, BulkRow, BulkTarget,
@@ -71,6 +83,10 @@ const NAME_CHARS: usize = 64;
 pub const NOT_IMPORTABLE: &str = "import is not supported by this connection";
 pub const NO_MAPPING: &str = "choose at least one column to import";
 pub const VIEW_TARGET: &str = "a view cannot be imported into: choose a table";
+pub use super::jobs::IMPORT_RUNNING;
+/// The workspace is no longer on the database the file was picked on.
+pub const PICKED_ON_OTHER_DATABASE: &str =
+    "the workspace switched to another database since this file was picked: pick it again";
 
 /// An import as the import window asks for it. No path: the file is the one picked under
 /// the import id. Unknown fields are refused, at every level.
@@ -142,11 +158,18 @@ fn shown(name: &str) -> String {
     out
 }
 
-/// The name of a picked file, for display.
+/// The name of a picked file, for display: format characters (bidirectional overrides,
+/// zero-width characters) left out, so the name shows in the order it is written; control
+/// characters as `_`.
 fn file_name(path: &Path) -> String {
+    use crate::driver::ddl::fragment::is_control_or_format;
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
+        .chars()
+        .filter(|&c| c.is_control() || !is_control_or_format(c))
+        .map(|c| if c.is_control() { '_' } else { c })
+        .collect()
 }
 
 /// The dialect of a connection an import can write to (`Session::insert_batches`).
@@ -179,68 +202,133 @@ async fn blocking<T: Send + 'static>(
 // Values
 // ---------------------------------------------------------------------------------------
 
-/// What a field must look like to reach its column unchanged. Only MySQL / MariaDB need
-/// one: they change such values without an error even in strict mode, where PostgreSQL
-/// and SQLite either refuse or keep them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What a field must look like to reach its column unchanged (see the module docs).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueRule {
     Any,
-    /// `[+-]digits`: MySQL rounds `1.5` to 2 and reads `1e3` as 1000.
+    /// `[+-]digits`.
     Integer,
-    /// `[+-]digits[.digits]` with at most `scale` significant decimals: MySQL rounds the
-    /// others away.
+    /// `[+-]digits[.digits]` with at most `scale` significant decimals, no exponent.
     Decimal { scale: u32 },
-    /// `0x<hex pairs>`: MySQL stores the text's own bytes (`'1'` is 0x31).
+    /// `0x<hex pairs>`.
     BitHex,
+    /// At most `digits` significant fractional-second digits (after the time's `:`).
+    Fraction { digits: u32 },
+    /// One of `list` exactly (`set`: members joined by `,`, in the list's order, each at
+    /// most once, or the empty set).
+    Members { list: Vec<String>, set: bool },
+    /// Four digits.
+    Year,
+    /// An integer literal within the 64-bit range (SQLite INTEGER affinity).
+    Int64,
 }
 
-/// The rule of a column of `d` whose type is `base_type`.
-pub fn value_rule(d: Dialect, base_type: &str) -> ValueRule {
-    if d != Dialect::MySql {
-        return ValueRule::Any;
+/// The text between a type's first `(` and its last `)`.
+fn type_args(ty: &str) -> Option<&str> {
+    let (_, rest) = ty.split_once('(')?;
+    rest.rsplit_once(')').map(|(args, _)| args)
+}
+
+/// The numbers of a type's arguments (`decimal(12,2)` → 12, 2).
+fn type_numbers(ty: &str) -> Vec<u32> {
+    type_args(ty)
+        .map(|a| a.split(',').filter_map(|n| n.trim().parse().ok()).collect())
+        .unwrap_or_default()
+}
+
+/// The members of a MySQL `enum('a','b''c')` / `set(…)` type, as `COLUMN_TYPE` writes them
+/// (`''` is a quote). Empty when the list cannot be read: every value is then refused.
+fn type_members(ty: &str) -> Vec<String> {
+    let Some(args) = type_args(ty) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut chars = args.chars().peekable();
+    loop {
+        match chars.next() {
+            None => return out,
+            Some('\'') => {}
+            Some(',') if !out.is_empty() => continue,
+            Some(_) => return Vec::new(),
+        }
+        let mut member = String::new();
+        loop {
+            match chars.next() {
+                None => return Vec::new(),
+                Some('\'') if chars.peek() == Some(&'\'') => {
+                    chars.next();
+                    member.push('\'');
+                }
+                Some('\'') => break,
+                Some(c) => member.push(c),
+            }
+        }
+        out.push(member);
     }
-    let ty = base_type.trim().to_ascii_lowercase();
+}
+
+/// The rule of a column of `d` whose full type (`ColumnInfo::type_name`, modifiers
+/// included) is `type_name`.
+pub fn value_rule(d: Dialect, type_name: &str) -> ValueRule {
+    let ty = type_name.trim().to_ascii_lowercase();
     let word = ty
         .split(|c: char| c == '(' || c.is_whitespace())
         .next()
         .unwrap_or_default();
-    match word {
-        "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" | "bool"
-        | "boolean" => ValueRule::Integer,
-        "decimal" | "numeric" | "dec" | "fixed" => {
-            // `decimal(p,s)`; `decimal(p)` and `decimal` have scale 0.
-            let scale = ty
-                .split_once('(')
-                .and_then(|(_, args)| args.split_once(')'))
-                .and_then(|(args, _)| args.split_once(','))
-                .and_then(|(_, s)| s.trim().parse().ok())
-                .unwrap_or(0);
-            ValueRule::Decimal { scale }
-        }
-        "bit" => ValueRule::BitHex,
+    let numbers = type_numbers(&ty);
+    match d {
+        Dialect::MySql => match word {
+            "tinyint" | "smallint" | "mediumint" | "int" | "integer" | "bigint" | "bool"
+            | "boolean" => ValueRule::Integer,
+            "decimal" | "numeric" | "dec" | "fixed" => ValueRule::Decimal {
+                scale: numbers.get(1).copied().unwrap_or(0),
+            },
+            "float" | "double" | "real" if numbers.len() == 2 => ValueRule::Decimal {
+                scale: numbers[1],
+            },
+            "bit" => ValueRule::BitHex,
+            "time" | "datetime" | "timestamp" => ValueRule::Fraction {
+                digits: numbers.first().copied().unwrap_or(0),
+            },
+            "year" => ValueRule::Year,
+            "enum" | "set" => ValueRule::Members {
+                list: type_members(type_name.trim()),
+                set: word == "set",
+            },
+            _ => ValueRule::Any,
+        },
+        Dialect::Postgres if ty.ends_with("[]") => ValueRule::Any,
+        Dialect::Postgres => match word {
+            "numeric" | "decimal" if !numbers.is_empty() => ValueRule::Decimal {
+                scale: numbers.get(1).copied().unwrap_or(0),
+            },
+            "timestamp" | "time" | "interval" => ValueRule::Fraction {
+                digits: numbers.first().copied().unwrap_or(6),
+            },
+            _ => ValueRule::Any,
+        },
+        // SQLite's rule for INTEGER affinity: the declared type contains "INT".
+        Dialect::Sqlite if ty.contains("int") => ValueRule::Int64,
         _ => ValueRule::Any,
     }
 }
 
 /// Why `text` does not fit `rule` (never quoting it).
-pub fn rule_refusal(rule: ValueRule, text: &str) -> Option<String> {
+pub fn rule_refusal(rule: &ValueRule, text: &str) -> Option<String> {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let unsigned = |s: &str| s.strip_prefix(['+', '-']).unwrap_or(s).to_string();
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
     match rule {
         ValueRule::Any => None,
-        ValueRule::Integer => {
-            (!digits(&unsigned(text))).then(|| "not a whole number".to_string())
-        }
+        ValueRule::Integer => (!digits(unsigned)).then(|| "not a whole number".to_string()),
         ValueRule::Decimal { scale } => {
-            let body = unsigned(text);
-            let (int, frac) = body.split_once('.').unwrap_or((&body, ""));
+            let (int, frac) = unsigned.split_once('.').unwrap_or((unsigned, ""));
             let ok = (digits(int) || (int.is_empty() && digits(frac)))
                 && (frac.is_empty() || digits(frac));
             if !ok {
                 return Some("not a decimal number".to_string());
             }
             let kept = frac.trim_end_matches('0').len();
-            (kept > scale as usize).then(|| {
+            (kept > *scale as usize).then(|| {
                 format!("more decimals than the column keeps ({scale}): it would be rounded")
             })
         }
@@ -251,6 +339,42 @@ pub fn rule_refusal(rule: ValueRule, text: &str) -> Option<String> {
             });
             (!ok).then(|| "a BIT value must be written 0x followed by hex digits".to_string())
         }
+        ValueRule::Fraction { digits: keeps } => {
+            let after_colon = &text[text.find(':')?..];
+            let fraction = &after_colon[after_colon.find('.')? + 1..];
+            let written: String = fraction.chars().take_while(char::is_ascii_digit).collect();
+            (written.trim_end_matches('0').len() > *keeps as usize).then(|| {
+                format!(
+                    "more fractional-second digits than the column keeps ({keeps}): it would be rounded"
+                )
+            })
+        }
+        ValueRule::Members { list, set: false } => (!list.iter().any(|m| m == text))
+            .then(|| "not one of the column's values".to_string()),
+        ValueRule::Members { list, set: true } => {
+            if text.is_empty() {
+                return None;
+            }
+            // Each member must come after the one before it in the list.
+            let mut next = 0usize;
+            for part in text.split(',') {
+                match list[next.min(list.len())..].iter().position(|m| m == part) {
+                    Some(at) => next += at + 1,
+                    None => {
+                        return Some(
+                            "not a list of the column's values, each once, in their defined \
+                             order"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            None
+        }
+        ValueRule::Year => (!(text.len() == 4 && digits(text)))
+            .then(|| "a year must be written with four digits".to_string()),
+        ValueRule::Int64 => (digits(unsigned) && text.parse::<i64>().is_err())
+            .then(|| "outside the 64-bit integer range".to_string()),
     }
 }
 
@@ -313,7 +437,7 @@ pub fn plan(d: Dialect, req: &ImportRequest, info: &TableInfo, header_len: usize
         if m.field >= header_len {
             return Err(invalid(format!(
                 "field {} is beyond the file's {header_len} fields",
-                m.field + 1
+                m.field.saturating_add(1)
             )));
         }
         columns.push(BulkColumn {
@@ -322,7 +446,7 @@ pub fn plan(d: Dialect, req: &ImportRequest, info: &TableInfo, header_len: usize
             binary: col.binary,
         });
         fields.push(m.field);
-        rules.push(value_rule(d, &col.base_type));
+        rules.push(value_rule(d, &col.type_name));
     }
     let target = BulkTarget {
         object: info.object.clone(),
@@ -350,14 +474,17 @@ impl Plan {
                 return Err(Box::new(BulkFailure {
                     line: Some(line),
                     lines: None,
-                    error: invalid(format!("line {line}: field {} is missing", field + 1)),
+                    error: invalid(format!(
+                        "line {line}: field {} is missing",
+                        field.saturating_add(1)
+                    )),
                 }));
             };
             if *text == self.null_text {
                 values.push(None);
                 continue;
             }
-            if let Some(why) = rule_refusal(self.rules[i], text) {
+            if let Some(why) = rule_refusal(&self.rules[i], text) {
                 return Err(Box::new(BulkFailure {
                     line: Some(line),
                     lines: None,
@@ -380,22 +507,37 @@ impl Plan {
 }
 
 /// What every import command checks first: the picked file (`NotFound` when expired or
-/// another workspace's), the connection, the file's header, the table, the request.
-/// Returns the path, the plan and the file size.
+/// another workspace's), the database it was picked on (`Invalid`,
+/// [`PICKED_ON_OTHER_DATABASE`], when the workspace switched since), the connection, the
+/// file's header, the table, the request. Returns the pick, the plan and the file size.
 pub async fn prepare(
     mgr: &SessionManager,
     workspace_id: &str,
     import_id: &str,
     req: &ImportRequest,
-) -> AppResult<(PathBuf, Plan, u64)> {
-    let path = mgr.transfers().pick(workspace_id, import_id)?;
+) -> AppResult<(Picked, Plan, u64)> {
+    let picked = mgr.transfers().pick(workspace_id, import_id)?;
+    same_database(mgr, workspace_id, &picked)?;
+    let path = &picked.path;
     let d = importable(&mgr.browse_any(workspace_id).await?)?;
     req.options.check()?;
     let ImportTarget::Existing { object } = &req.target;
-    let (header_len, size) = header_of(&path, &req.options).await?;
+    let (header_len, size) = header_of(path, &req.options).await?;
     let info = mgr.table_info(workspace_id, object).await?;
+    // The browse connection may have switched while the table was read.
+    same_database(mgr, workspace_id, &picked)?;
     let plan = plan(d, req, &info, header_len)?;
-    Ok((path, plan, size))
+    Ok((picked, plan, size))
+}
+
+/// `Invalid` ([`PICKED_ON_OTHER_DATABASE`]) when the workspace is no longer on the
+/// database the file was picked on.
+fn same_database(mgr: &SessionManager, workspace_id: &str, picked: &Picked) -> AppResult<()> {
+    if mgr.workspace_database_name(workspace_id)? == picked.database {
+        Ok(())
+    } else {
+        Err(invalid(PICKED_ON_OTHER_DATABASE))
+    }
 }
 
 /// The field count of the file's first record and the file size (blocking reads).
@@ -418,6 +560,7 @@ async fn header_of(path: &Path, options: &CsvReadOptions) -> AppResult<(usize, u
 pub async fn pick_preview(
     transfers: &Transfers,
     workspace_id: &str,
+    database: Option<String>,
     path: PathBuf,
 ) -> AppResult<CsvPick> {
     let read = path.clone();
@@ -429,7 +572,7 @@ pub async fn pick_preview(
     })
     .await?;
     let file_name = file_name(&path);
-    let import_id = transfers.remember_pick(workspace_id, path);
+    let import_id = transfers.remember_pick(workspace_id, database, path);
     Ok(CsvPick {
         import_id,
         file_name,
@@ -445,7 +588,7 @@ pub async fn preview_again(
     import_id: &str,
     options: CsvReadOptions,
 ) -> AppResult<CsvPreview> {
-    let path = transfers.pick(workspace_id, import_id)?;
+    let path = transfers.pick(workspace_id, import_id)?.path;
     options.check()?;
     blocking(move || csv_in::preview(&path, &options, PREVIEW_ROWS)).await
 }
@@ -480,7 +623,8 @@ pub async fn sql_preview(
     import_id: &str,
     req: &ImportRequest,
 ) -> AppResult<Vec<String>> {
-    let (path, plan, _) = prepare(mgr, workspace_id, import_id, req).await?;
+    let (picked, plan, _) = prepare(mgr, workspace_id, import_id, req).await?;
+    let path = picked.path;
     let name = shown(&file_name(&path));
     let Some(record) = first_record(&path, &plan.options).await? else {
         return Ok(vec![format!("-- {name} has no row to import")]);
@@ -527,7 +671,7 @@ pub async fn start_import(
     confirmed: bool,
     sink: EventSink,
 ) -> AppResult<TransferStart> {
-    let (path, _, size) = prepare(mgr, workspace_id, import_id, &req).await?;
+    prepare(mgr, workspace_id, import_id, &req).await?;
     if !confirmed {
         let mode = mgr.workspace_safe_mode(workspace_id).await?;
         if !safety::needs_confirmation(mode, &[StatementClass::Write]).is_empty() {
@@ -535,8 +679,20 @@ pub async fn start_import(
         }
     }
     let transfers = mgr.transfers();
-    let job = transfers.begin(workspace_id, JobKind::Import)?;
+    // One import per pick at a time: a second start (double click, retry) is refused
+    // until this one failed or was cancelled; a success forgets the pick.
+    let claim = PickClaim::take(transfers.clone(), workspace_id, import_id)?;
+    let picked = claim.picked.clone();
+    // Read before the check: whatever the workspace does next, the job opens on the
+    // database checked here (`None`: the connection's own, refused by
+    // `open_job_session_on` once the workspace switched).
     let database = mgr.workspace_database(workspace_id)?;
+    same_database(mgr, workspace_id, &picked)?;
+    let path = picked.path.clone();
+    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let job = transfers.begin(workspace_id, JobKind::Import)?;
+    // The database the file was picked, previewed and confirmed on, whatever the
+    // workspace does meanwhile.
     let session = mgr
         .open_job_session_on(workspace_id, database.as_deref())
         .await?;
@@ -560,9 +716,47 @@ pub async fn start_import(
         file_name: file_name(&path),
         path: path.to_string_lossy().into_owned(),
     };
-    let pick = (transfers, workspace_id.to_string(), import_id.to_string());
-    tokio::spawn(run_job(job, session, plan, path, size, pick, sink));
+    tokio::spawn(run_job(job, session, plan, path, size, claim, sink));
     Ok(start)
+}
+
+/// A pick claimed by a starting import ([`Transfers::claim_pick`]): released when dropped
+/// (the import failed, was cancelled, never started, or its task panicked), forgotten by
+/// [`Self::succeeded`].
+struct PickClaim {
+    transfers: Arc<Transfers>,
+    workspace_id: String,
+    import_id: String,
+    picked: Picked,
+    done: bool,
+}
+
+impl PickClaim {
+    fn take(transfers: Arc<Transfers>, workspace_id: &str, import_id: &str) -> AppResult<Self> {
+        let picked = transfers.claim_pick(workspace_id, import_id)?;
+        Ok(PickClaim {
+            transfers,
+            workspace_id: workspace_id.to_string(),
+            import_id: import_id.to_string(),
+            picked,
+            done: false,
+        })
+    }
+
+    fn succeeded(mut self) {
+        self.done = true;
+        self.transfers
+            .forget_pick(&self.workspace_id, &self.import_id);
+    }
+}
+
+impl Drop for PickClaim {
+    fn drop(&mut self) {
+        if !self.done {
+            self.transfers
+                .release_pick(&self.workspace_id, &self.import_id);
+        }
+    }
 }
 
 /// Forgets the picked file (the import window closed without importing).
@@ -612,12 +806,14 @@ async fn run_job(
     plan: Plan,
     path: PathBuf,
     size: u64,
-    pick: (Arc<Transfers>, String, String),
+    claim: PickClaim,
     sink: EventSink,
 ) {
     let shared: Arc<Job> = Arc::clone(&job);
     let rows = Arc::new(AtomicU64::new(0));
-    let last = FinalEvent::new(job, sink.clone(), rows.clone());
+    // Rows inserted before a panic were rolled back with the transaction: a failure
+    // reports none (this counter stays 0), whatever the progress said.
+    let last = FinalEvent::new(job, sink.clone(), Arc::new(AtomicU64::new(0)));
     let bytes = Arc::new(AtomicU64::new(0));
     let (tx, rx) = mpsc::channel::<BulkItem>(IMPORT_QUEUE);
     let plan = Arc::new(plan);
@@ -653,8 +849,7 @@ async fn run_job(
     let event = match outcome {
         Ok(o) => match o.failure {
             None => {
-                let (transfers, ws, id) = pick;
-                transfers.forget_pick(&ws, &id);
+                claim.succeeded();
                 let notes = if o.warnings > 0 {
                     vec![warning_note(o.warnings, &o.warning_samples)]
                 } else {
@@ -873,6 +1068,23 @@ mod tests {
         assert!(!m.contains('\n') && m.chars().count() < 100, "{m}");
     }
 
+    /// A field index from the webview is any number: no overflow, a plain refusal.
+    #[test]
+    fn huge_field_index_is_refused_without_overflow() {
+        let table = info(ObjectKind::Table, vec![col("id", "integer")]);
+        let e = plan(Dialect::Postgres, &request(&[("id", usize::MAX)]), &table, 3).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+    }
+
+    /// A file name is shown as written: no bidirectional override or other format character
+    /// that would show it in another order.
+    #[test]
+    fn file_names_are_shown_plainly() {
+        assert_eq!(file_name(Path::new("/d/invoice\u{202E}vsc.exe")), "invoicevsc.exe");
+        assert_eq!(file_name(Path::new("/d/a\u{200B}b\u{2066}.csv")), "ab.csv");
+        assert_eq!(file_name(Path::new("/d/Café.csv")), "Café.csv");
+    }
+
     #[test]
     fn mysql_value_rules() {
         let my = Dialect::MySql;
@@ -884,27 +1096,90 @@ mod tests {
         assert_eq!(value_rule(my, "bit(8)"), ValueRule::BitHex);
         assert_eq!(value_rule(my, "varchar(20)"), ValueRule::Any);
         assert_eq!(value_rule(my, "double"), ValueRule::Any);
-        for d in [Dialect::Postgres, Dialect::Sqlite] {
-            assert_eq!(value_rule(d, "integer"), ValueRule::Any);
-        }
-        let int = ValueRule::Integer;
+        assert_eq!(value_rule(Dialect::Postgres, "integer"), ValueRule::Any);
+        let int = &ValueRule::Integer;
         for ok in ["0", "-12", "+7", "18446744073709551615"] {
             assert_eq!(rule_refusal(int, ok), None, "{ok}");
         }
         for bad in ["1.5", "1e3", "true", "", " 1", "0x10", "-"] {
             assert!(rule_refusal(int, bad).is_some(), "{bad}");
         }
-        let dec = ValueRule::Decimal { scale: 2 };
+        let dec = &ValueRule::Decimal { scale: 2 };
         for ok in ["1", "-1.5", "1.25", "1.250", ".5", "3."] {
             assert_eq!(rule_refusal(dec, ok), None, "{ok}");
         }
         for bad in ["1.255", "1e3", "abc", ".", "1.2.3", ""] {
             assert!(rule_refusal(dec, bad).is_some(), "{bad}");
         }
-        let bit = ValueRule::BitHex;
+        let bit = &ValueRule::BitHex;
         assert_eq!(rule_refusal(bit, "0x0F"), None);
         for bad in ["1", "0x", "0x1", "0xZZ", "b'1'"] {
             assert!(rule_refusal(bit, bad).is_some(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn rules_from_full_types() {
+        let (my, pg, lite) = (Dialect::MySql, Dialect::Postgres, Dialect::Sqlite);
+        let members = |v: &[&str], set| ValueRule::Members {
+            list: v.iter().map(|m| m.to_string()).collect(),
+            set,
+        };
+        assert_eq!(value_rule(my, "enum('a','b''c','d,e')"), members(&["a", "b'c", "d,e"], false));
+        assert_eq!(value_rule(my, "set('x','y')"), members(&["x", "y"], true));
+        assert_eq!(value_rule(my, "enum(oops)"), members(&[], false));
+        assert_eq!(value_rule(my, "datetime"), ValueRule::Fraction { digits: 0 });
+        assert_eq!(value_rule(my, "timestamp(3)"), ValueRule::Fraction { digits: 3 });
+        assert_eq!(value_rule(my, "time(6)"), ValueRule::Fraction { digits: 6 });
+        assert_eq!(value_rule(my, "float(7,2)"), ValueRule::Decimal { scale: 2 });
+        assert_eq!(value_rule(my, "double(10,3) unsigned"), ValueRule::Decimal { scale: 3 });
+        assert_eq!(value_rule(my, "float"), ValueRule::Any);
+        assert_eq!(value_rule(my, "year"), ValueRule::Year);
+        assert_eq!(value_rule(pg, "numeric(10,2)"), ValueRule::Decimal { scale: 2 });
+        assert_eq!(value_rule(pg, "numeric(10)"), ValueRule::Decimal { scale: 0 });
+        assert_eq!(value_rule(pg, "numeric"), ValueRule::Any);
+        assert_eq!(value_rule(pg, "numeric(10,2)[]"), ValueRule::Any);
+        assert_eq!(value_rule(pg, "timestamp(0) without time zone"), ValueRule::Fraction { digits: 0 });
+        assert_eq!(value_rule(pg, "timestamp with time zone"), ValueRule::Fraction { digits: 6 });
+        assert_eq!(value_rule(pg, "time(3) with time zone"), ValueRule::Fraction { digits: 3 });
+        assert_eq!(value_rule(pg, "interval(2)"), ValueRule::Fraction { digits: 2 });
+        assert_eq!(value_rule(pg, "integer"), ValueRule::Any);
+        assert_eq!(value_rule(pg, "text"), ValueRule::Any);
+        assert_eq!(value_rule(lite, "INTEGER"), ValueRule::Int64);
+        assert_eq!(value_rule(lite, "BIGINT"), ValueRule::Int64);
+        assert_eq!(value_rule(lite, "TEXT"), ValueRule::Any);
+
+        let set = &members(&["x", "y", "z"], true);
+        for ok in ["", "x", "x,z", "x,y,z", "y"] {
+            assert_eq!(rule_refusal(set, ok), None, "{ok}");
+        }
+        for bad in ["3", "y,x", "x,x", "x,", "w", "X"] {
+            assert!(rule_refusal(set, bad).is_some(), "{bad}");
+        }
+        let one = &members(&["a", "b"], false);
+        assert_eq!(rule_refusal(one, "b"), None);
+        for bad in ["2", "B", "", "c"] {
+            assert!(rule_refusal(one, bad).is_some(), "{bad}");
+        }
+        let f0 = &ValueRule::Fraction { digits: 0 };
+        for ok in ["2024-01-01 10:00:00", "10:00:00.000", "2024-01-01", "1.5"] {
+            assert_eq!(rule_refusal(f0, ok), None, "{ok}");
+        }
+        assert!(rule_refusal(f0, "2024-01-01 10:00:00.6").is_some());
+        let f3 = &ValueRule::Fraction { digits: 3 };
+        assert_eq!(rule_refusal(f3, "10:00:00.1230+02"), None);
+        assert!(rule_refusal(f3, "10:00:00.1234").is_some());
+        let year = &ValueRule::Year;
+        assert_eq!(rule_refusal(year, "2069"), None);
+        for bad in ["69", "+2069", "20690"] {
+            assert!(rule_refusal(year, bad).is_some(), "{bad}");
+        }
+        let i64r = &ValueRule::Int64;
+        for ok in ["9223372036854775807", "-9223372036854775808", "abc", "1.5"] {
+            assert_eq!(rule_refusal(i64r, ok), None, "{ok}");
+        }
+        for bad in ["9223372036854775808", "-9223372036854775809", "18446744073709551616"] {
+            assert!(rule_refusal(i64r, bad).is_some(), "{bad}");
         }
     }
 

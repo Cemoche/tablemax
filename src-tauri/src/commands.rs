@@ -860,10 +860,13 @@ pub async fn import_csv_pick(
     workspace_id: String,
 ) -> AppResult<Option<import::CsvPick>> {
     import::check_workspace(&state, &workspace_id).await?;
+    // The database the file is picked on: the preview, the confirmation and the import
+    // are refused once the workspace is on another one.
+    let database = state.workspace_database_name(&workspace_id)?;
     let Some(path) = dialog::pick_open(&app).await? else {
         return Ok(None);
     };
-    import::pick_preview(&state.transfers(), &workspace_id, path)
+    import::pick_preview(&state.transfers(), &workspace_id, database, path)
         .await
         .map(Some)
 }

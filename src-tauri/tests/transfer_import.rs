@@ -341,7 +341,8 @@ impl Fx {
     async fn pick_for(&self, ws: &str, name: &str, bytes: &[u8]) -> CsvPick {
         let path = self.files.path().join(name);
         std::fs::write(&path, bytes).unwrap();
-        import::pick_preview(&self.mgr.transfers(), ws, path)
+        let database = self.mgr.workspace_database_name(ws).unwrap();
+        import::pick_preview(&self.mgr.transfers(), ws, database, path)
             .await
             .unwrap_or_else(|e| panic!("{:?}: {e:?}", self.kind))
     }
@@ -415,6 +416,10 @@ impl Fx {
         self.run(&format!("CREATE TABLE {} (id {id}, label {label})", self.q("nums")))
             .await;
     }
+}
+
+fn database_of(fx: &Fx) -> Option<String> {
+    fx.mgr.workspace_database_name(&fx.ws).unwrap()
 }
 
 fn finished_rows(k: DriverKind, e: &TransferEvent) -> u64 {
@@ -633,6 +638,213 @@ async fn mysql_values_that_would_change_are_refused() {
     }
 }
 
+/// Imports `value` into `column` of `table` alone (one-record file) and expects a refusal
+/// naming line 2 and the column, with nothing written.
+async fn refused_value(fx: &Fx, table: &str, column: &str, value: &str) {
+    let k = fx.kind;
+    let csv = format!("{column}\n\"{}\"\n", value.replace('"', "\"\""));
+    let pick = fx.pick_file("one.csv", csv.as_bytes()).await;
+    let last = fx.import(&pick.import_id, fx.request(table, &[(column, 0)])).await;
+    let (line, error) = failure(k, last);
+    assert_eq!(line, Some(2), "{k:?} {column} {value:?}: {error:?}");
+    assert!(
+        error.message.starts_with(&format!("line 2, column {column}: ")),
+        "{k:?} {column} {value:?}: {}",
+        error.message
+    );
+    if value.len() >= 4 {
+        assert!(!error.message.contains(value), "{k:?}: the value is not echoed");
+    }
+    assert_eq!(fx.count(table, "1 = 1").await, 0, "{k:?} {column} {value:?}");
+}
+
+/// Imports `value` into `column` of `table` and expects it written.
+async fn accepted_value(fx: &Fx, table: &str, column: &str, value: &str) {
+    let k = fx.kind;
+    let csv = format!("{column}\n\"{}\"\n", value.replace('"', "\"\""));
+    let pick = fx.pick_file("one.csv", csv.as_bytes()).await;
+    let last = fx.import(&pick.import_id, fx.request(table, &[(column, 0)])).await;
+    assert_eq!(finished_rows(k, &last), 1, "{k:?} {column} {value:?}");
+    fx.run(&format!("DELETE FROM {}", fx.q(table))).await;
+}
+
+/// MySQL / MariaDB change these values without an error even in strict mode: an ENUM
+/// index, SET bits, rounded fractional seconds and float decimals, a two-digit YEAR.
+#[tokio::test]
+async fn mysql_types_that_would_change_values_are_refused() {
+    for fx in all_fixtures().await {
+        if !fx.mysql() {
+            continue;
+        }
+        fx.run(&format!(
+            "CREATE TABLE {} (e enum('a','b','c'), s set('x','y'), dt datetime, t time, \
+             ts3 datetime(3), f float(7,2), d double(10,3), y year)",
+            fx.q("vals")
+        ))
+        .await;
+        for (column, value) in [
+            ("e", "2"),
+            ("e", "B"),
+            ("e", "d"),
+            ("s", "3"),
+            ("s", "y,x"),
+            ("s", "x,x"),
+            ("dt", "2024-01-01 10:00:00.6"),
+            ("t", "10:00:00.6"),
+            ("ts3", "2024-01-01 10:00:00.1234"),
+            ("f", "1.23456"),
+            ("d", "1.2345"),
+            ("y", "69"),
+        ] {
+            refused_value(&fx, "vals", column, value).await;
+        }
+        for (column, value) in [
+            ("e", "b"),
+            ("s", "x,y"),
+            ("s", ""),
+            ("dt", "2024-01-01 10:00:00"),
+            ("t", "10:00:00"),
+            ("ts3", "2024-01-01 10:00:00.123"),
+            ("f", "1.23"),
+            ("d", "-1.5"),
+            ("y", "2069"),
+        ] {
+            accepted_value(&fx, "vals", column, value).await;
+        }
+    }
+}
+
+/// PostgreSQL casts to the type without its modifier, then the column rounds to its scale
+/// or precision: refused instead.
+#[tokio::test]
+async fn pg_modifiers_that_would_round_are_refused() {
+    for fx in all_fixtures().await {
+        if fx.kind != DriverKind::Postgres {
+            continue;
+        }
+        fx.run(&format!(
+            "CREATE TABLE {} (n numeric(10,2), ts0 timestamp(0), t3 time(3), ts timestamptz, \
+             iv interval(2))",
+            fx.q("vals")
+        ))
+        .await;
+        for (column, value) in [
+            ("n", "1.255"),
+            ("ts0", "2024-01-01 10:00:00.6"),
+            ("t3", "10:00:00.1234"),
+            ("ts", "2024-01-01 10:00:00.1234567+00"),
+            ("iv", "00:00:01.123"),
+        ] {
+            refused_value(&fx, "vals", column, value).await;
+        }
+        for (column, value) in [
+            ("n", "1.25"),
+            ("ts0", "2024-01-01 10:00:00"),
+            ("t3", "10:00:00.123"),
+            ("ts", "2024-01-01 10:00:00.123456+00"),
+            ("iv", "00:00:01.12"),
+        ] {
+            accepted_value(&fx, "vals", column, value).await;
+        }
+    }
+}
+
+/// SQLite stores an integer above the 64-bit range as a lossy REAL in an INTEGER column.
+#[tokio::test]
+async fn sqlite_integer_out_of_range_is_refused() {
+    for fx in all_fixtures().await {
+        if fx.kind != DriverKind::Sqlite {
+            continue;
+        }
+        fx.run(&format!("CREATE TABLE {} (n INTEGER, big BIGINT)", fx.q("vals")))
+            .await;
+        for (column, value) in [
+            ("n", "18446744073709551616"),
+            ("big", "-9223372036854775809"),
+        ] {
+            refused_value(&fx, "vals", column, value).await;
+        }
+        for (column, value) in [("n", "9223372036854775807"), ("big", "-9223372036854775808")] {
+            accepted_value(&fx, "vals", column, value).await;
+        }
+    }
+}
+
+/// One pick, two starts at once (a double click, a retry): one import runs, the other is
+/// refused, and the rows are written once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_pick_imports_once() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        fx.create_nums().await;
+        let mut csv = String::from("id,label\n");
+        for i in 1..=2_000 {
+            csv.push_str(&format!("{i},row {i}\n"));
+        }
+        let pick = fx.pick_file("nums.csv", csv.as_bytes()).await;
+        let req = fx.request("nums", &[("id", 0), ("label", 1)]);
+        let (a, b) = tokio::join!(
+            fx.start(&fx.ws, &pick.import_id, req.clone(), false),
+            fx.start(&fx.ws, &pick.import_id, req.clone(), false),
+        );
+        let (mut started, refused): (Vec<_>, Vec<_>) = [a, b].into_iter().partition(|r| r.is_ok());
+        assert_eq!((started.len(), refused.len()), (1, 1), "{k:?}");
+        let err = refused.into_iter().next().unwrap().err().unwrap();
+        assert!(
+            (err.kind, err.message.as_str()) == (ErrorKind::Invalid, import::IMPORT_RUNNING)
+                || (err.kind, err.message.as_str()) == (ErrorKind::NotFound, PICK_EXPIRED),
+            "{k:?}: {err:?}"
+        );
+        let (_, mut rx) = started.pop().unwrap().unwrap();
+        assert_eq!(finished_rows(k, &final_event(k, &mut rx).await), 2_000);
+        assert_eq!(fx.count("nums", "1 = 1").await, 2_000, "{k:?}: written once");
+        // While an import of a pick runs, another start of it is refused; once it failed,
+        // the pick can be tried again.
+        let pick = fx.pick_file("nums.csv", b"id,label\n1,dup\n").await;
+        let (_, mut rx) = fx.start(&fx.ws, &pick.import_id, req.clone(), false).await.unwrap();
+        let _ = failure(k, final_event(k, &mut rx).await);
+        fx.run(&format!("DELETE FROM {}", fx.q("nums"))).await;
+        let (_, mut rx) = fx.start(&fx.ws, &pick.import_id, req, false).await.unwrap();
+        assert_eq!(finished_rows(k, &final_event(k, &mut rx).await), 1, "{k:?}");
+    }
+}
+
+/// The file was picked (and previewed, and confirmed) on one database: after the workspace
+/// switched to another, nothing reads or writes the other one.
+#[tokio::test]
+async fn a_database_switch_after_the_pick_is_refused() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        // Only PostgreSQL workspaces switch database (MySQL / MariaDB use schemas, SQLite
+        // has one).
+        if fx.kind != DriverKind::Postgres {
+            continue;
+        }
+        let params = fx.params.as_ref().expect("a server");
+        fx.create_nums().await;
+        let own = params.database.clone().expect("the URL names a database");
+        let other = "postgres".to_string();
+        let pick = fx.pick_file("nums.csv", b"id,label\n1,a\n").await;
+        let req = fx.request("nums", &[("id", 0), ("label", 1)]);
+        fx.mgr.switch_database(&fx.ws, &other).await.unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        let switched = |e: AppError| {
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, import::PICKED_ON_OTHER_DATABASE),
+                "{k:?}"
+            );
+        };
+        switched(import::sql_preview(&fx.mgr, &fx.ws, &pick.import_id, &req).await.unwrap_err());
+        switched(fx.start(&fx.ws, &pick.import_id, req.clone(), true).await.err().unwrap());
+        assert_eq!(fx.mgr.transfers().running(&fx.ws), 0, "{k:?}");
+        // Back on the database it was picked on: the import runs there.
+        fx.mgr.switch_database(&fx.ws, &own).await.unwrap();
+        let (_, mut rx) = fx.start(&fx.ws, &pick.import_id, req, true).await.unwrap();
+        assert_eq!(finished_rows(k, &final_event(k, &mut rx).await), 1, "{k:?}");
+        assert_eq!(fx.count("nums", "id = 1").await, 1, "{k:?}");
+    }
+}
+
 /// On a `prod` connection an unconfirmed import is refused before any job or connection,
 /// and nothing is written; confirmed, it runs.
 #[tokio::test]
@@ -747,7 +959,7 @@ async fn csv_round_trip_is_identical() {
             .await
             .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
         assert_eq!(finished_rows(k, &final_event(k, &mut rx).await), 4);
-        let pick = import::pick_preview(&fx.mgr.transfers(), &fx.ws, target)
+        let pick = import::pick_preview(&fx.mgr.transfers(), &fx.ws, database_of(&fx), target)
             .await
             .unwrap();
         let mapping: Vec<(&str, usize)> = ["id", "name", "qty", "note", "data"]

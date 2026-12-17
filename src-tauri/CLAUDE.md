@@ -132,11 +132,13 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `check` refuses before the dialog, the job reads in one read-only transaction on its own
   connection, always ends it, starts no statement once cancelled, and abandons the file
   on any error or cancel; exactly one final event, even after a panic), `import.rs` (CSV
-  import into an existing table: the picked file behind an id bound to its workspace, preview,
-  the confirmation's SQL; the request checked and safe mode applied before any job or
-  connection, then one transaction on the job's own connection; a reader thread with a
-  one-batch channel; MySQL / MariaDB values they would silently change refused with line and
-  column). No command takes a path: files are chosen in dialogs opened by Rust, and
+  import into an existing table: the picked file behind an id bound to its workspace and to
+  the database it was picked on (refused once the workspace switched), one running import per
+  pick, preview, the confirmation's SQL; the request checked and safe mode applied before any
+  job or connection, then one transaction on the job's own connection; a reader thread with a
+  one-batch channel; values an engine would silently change (rounding, ENUM / SET indexes,
+  fractional seconds, two-digit years, out-of-range SQLite integers), read from the column's
+  full type, refused with line and column). No command takes a path: files are chosen in dialogs opened by Rust, and
   requests use `deny_unknown_fields`. A table export or import runs on its own connection
   (`SessionManager::open_job_session`); closing a workspace cancels its jobs first.
 - `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,
