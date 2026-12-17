@@ -743,6 +743,7 @@ async fn pg_modifiers_that_would_round_are_refused() {
             ("iv", "00:00:01.123"),
             // Fractions without a colon.
             ("iv0", "1.5 seconds"),
+            ("iv0", "2.5 seconds 1.0 minutes"),
             ("ts0", "20240101T100000.6"),
             ("t0", "100000.6"),
         ] {
@@ -785,6 +786,13 @@ async fn sqlite_integer_out_of_range_is_refused() {
             ("dec", "1234567890123456789012345"),
             ("num", "0.1234567890123456789"),
             ("num", "1e400"),
+            // INTEGER affinity converts real literals the same way.
+            ("n", "0.1234567890123456789"),
+            ("n", "9007199254740993.0"),
+            ("n", "12345678901234567890.0"),
+            ("n", "1e400"),
+            // SQLite trims a vertical tab too.
+            ("n", "\u{b}99999999999999999999"),
         ] {
             refused_value(&fx, "vals", column, value).await;
         }

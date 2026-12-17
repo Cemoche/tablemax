@@ -39,17 +39,18 @@
 //!     and four-digit years.
 //!   - PostgreSQL casts to the type without its modifier, then the column rounds:
 //!     `numeric(p,s)` takes no more than `s` decimals, `timestamp(n)` / `time(n)` /
-//!     `interval(n)` no more than `n` fractional digits (6 without a modifier). A domain's
+//!     `interval(n)` no more than `n` fractional digits (6 without a modifier; an interval's
+//!     every fractional part counts, since its units add up). A domain's
 //!     own modifier is not known here (a domain stays unchecked).
-//!   - Fractional seconds are counted after the value's LAST `.`, with or without a colon
+//!   - Fractional seconds are counted after EVERY `.` of the value, with or without a colon
 //!     (`1.5`, `100000.7`, `20240101T100000.6`, `1.5 seconds` are all fractions to the
 //!     engines). This fails closed: a date written with dots (MySQL's `2024.01.01`) into
 //!     a column without fractional digits is refused too.
 //!   - SQLite, in a column of INTEGER or NUMERIC affinity (its own rules from the declared
-//!     type; never TEXT, BLOB or REAL), after trimming spaces as SQLite does: an integer
-//!     outside the 64-bit range would become a lossy REAL, and so would (NUMERIC affinity)
-//!     a real number of more than 15 significant digits or out of the float range:
-//!     refused. Other values keep SQLite's own typing (text stays text).
+//!     type; never TEXT, BLOB or REAL; both convert alike), after trimming the spaces
+//!     SQLite trims (vertical tab and form feed included): an integer outside the 64-bit
+//!     range would become a lossy REAL, and so would a real number of more than 15
+//!     significant digits or out of the float range: refused. Other values keep SQLite's own typing (text stays text).
 //!
 //!   A refusal names the line and the column, never the value.
 //! - **Messages without values** of our own; a database's own message (which may quote the
@@ -348,10 +349,14 @@ fn sqlite_affinity(ty: &str) -> Affinity {
     }
 }
 
-/// Why SQLite would not keep `text` exactly in a column of INTEGER (`numeric` false) or
-/// NUMERIC affinity.
-fn sqlite_number_refusal(text: &str, numeric: bool) -> Option<String> {
-    let t = text.trim_matches(|c: char| c.is_ascii_whitespace());
+/// The characters SQLite trims around a text before converting it to a number (its
+/// `sqlite3Isspace`: space, tab, LF, vertical tab, form feed, CR).
+const SQLITE_SPACES: [char; 6] = [' ', '\t', '\n', '\u{b}', '\u{c}', '\r'];
+
+/// Why SQLite would not keep `text` exactly in a column of INTEGER or NUMERIC affinity
+/// (both convert a number the same way, outside `CAST`).
+fn sqlite_number_refusal(text: &str) -> Option<String> {
+    let t = text.trim_matches(SQLITE_SPACES);
     let unsigned = t.strip_prefix(['+', '-']).unwrap_or(t);
     let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     if all_digits(unsigned) {
@@ -361,7 +366,7 @@ fn sqlite_number_refusal(text: &str, numeric: bool) -> Option<String> {
             .then(|| "outside the 64-bit integer range: it would be rounded".to_string());
     }
     // A real literal: digits with at most one `.`, then an optional exponent. Both
-    // affinities convert it; NUMERIC keeps it as a float, so it must survive one.
+    // affinities convert it through a float, so it must survive one.
     let (mantissa, exponent) = match unsigned.split_once(['e', 'E']) {
         Some((m, e)) => (m, Some(e)),
         None => (unsigned, None),
@@ -371,9 +376,8 @@ fn sqlite_number_refusal(text: &str, numeric: bool) -> Option<String> {
         && (frac.is_empty() || all_digits(frac))
         && !(int.is_empty() && frac.is_empty());
     let exponent_ok = exponent.is_none_or(|e| all_digits(e.strip_prefix(['+', '-']).unwrap_or(e)));
-    if !(mantissa_ok && exponent_ok && numeric) {
-        // Not a number (kept as text), or INTEGER affinity: SQLite keeps a real as a
-        // REAL there only when it is not an exact integer, a float it can hold.
+    if !(mantissa_ok && exponent_ok) {
+        // Not a number: kept as text.
         return None;
     }
     let digits = format!("{int}{frac}");
@@ -415,11 +419,18 @@ pub fn rule_refusal(rule: &ValueRule, text: &str) -> Option<String> {
             (!ok).then(|| "a BIT value must be written 0x followed by hex digits".to_string())
         }
         ValueRule::Fraction { digits: keeps } => {
-            // After the last `.`, colon or not: every engine reads `1.5`, `100000.7` or
-            // `20240101T100000.6` as a fraction of a second.
-            let fraction = &text[text.rfind('.')? + 1..];
-            let written: String = fraction.chars().take_while(char::is_ascii_digit).collect();
-            (written.trim_end_matches('0').len() > *keeps as usize).then(|| {
+            // After every `.`, colon or not: every engine reads `1.5`, `100000.7` or
+            // `20240101T100000.6` as a fraction of a second, and a PostgreSQL interval
+            // may hold several (`2.5 seconds 1.0 minutes`). The longest one counts.
+            let written = text
+                .split('.')
+                .skip(1)
+                .map(|after| {
+                    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+                    digits.trim_end_matches('0').len()
+                })
+                .max()?;
+            (written > *keeps as usize).then(|| {
                 format!(
                     "more fractional-second digits than the column keeps ({keeps}): it would be rounded"
                 )
@@ -449,7 +460,7 @@ pub fn rule_refusal(rule: &ValueRule, text: &str) -> Option<String> {
         }
         ValueRule::Year => (!(text.len() == 4 && digits(text)))
             .then(|| "a year must be written with four digits".to_string()),
-        ValueRule::SqliteNumber { numeric } => sqlite_number_refusal(text, *numeric),
+        ValueRule::SqliteNumber { .. } => sqlite_number_refusal(text),
     }
 }
 
@@ -1255,7 +1266,14 @@ mod tests {
         for ok in ["2024-01-01 10:00:00", "10:00:00.000", "2024-01-01", "100000"] {
             assert_eq!(rule_refusal(f0, ok), None, "{ok}");
         }
-        for bad in ["2024-01-01 10:00:00.6", "1.5", "100000.7", "20240101T100000.6", "1.5 seconds"] {
+        for bad in [
+            "2024-01-01 10:00:00.6",
+            "1.5",
+            "100000.7",
+            "20240101T100000.6",
+            "1.5 seconds",
+            "2.5 seconds 1.0 minutes",
+        ] {
             assert!(rule_refusal(f0, bad).is_some(), "{bad}");
         }
         let f3 = &ValueRule::Fraction { digits: 3 };
@@ -1274,6 +1292,12 @@ mod tests {
             "-9223372036854775809",
             "18446744073709551616",
             " 99999999999999999999",
+            "\u{b}99999999999999999999",
+            "\u{c}99999999999999999999\r\n",
+            "0.1234567890123456789",
+            "9007199254740993.0",
+            "12345678901234567890.0",
+            "1e400",
         ] {
             assert!(rule_refusal(&int, bad).is_some(), "{bad}");
             assert!(rule_refusal(&num, bad).is_some(), "{bad}");
