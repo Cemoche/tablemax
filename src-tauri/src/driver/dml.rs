@@ -55,13 +55,35 @@ pub struct TableGuard {
     pub identity: String,
 }
 
-/// `Invalid` ([`TABLE_REPLACED`]) unless `found`, the identity read inside the commit's
-/// transaction (`None`: no such table any more), is the guard's.
-pub(crate) fn check_identity(guard: &TableGuard, found: Option<&str>) -> AppResult<()> {
+/// SQLite's [`TABLE_REPLACED`]: its identity is the schema cookie of the whole database
+/// file (`sqlite::identity`), so what is known is only that the database's structure
+/// changed, whichever table, index, view or trigger it was. Kind `Invalid`; nothing written.
+pub const DATABASE_STRUCTURE_CHANGED: &str = "the database's structure changed since this tab read the table (a table, index or view was created, changed or dropped): nothing was written";
+
+/// The refusal of a commit whose table is not the one the tab read, as `d` can say it:
+/// [`DATABASE_STRUCTURE_CHANGED`] on SQLite, [`TABLE_REPLACED`] elsewhere.
+pub fn not_the_table_read(d: Dialect) -> AppError {
+    let message = if d == Dialect::Sqlite {
+        DATABASE_STRUCTURE_CHANGED
+    } else {
+        TABLE_REPLACED
+    };
+    AppError::new(ErrorKind::Invalid, message)
+}
+
+/// Whether `e` is a [`not_the_table_read`] refusal.
+pub fn is_not_the_table_read(e: &AppError) -> bool {
+    e.kind == ErrorKind::Invalid
+        && (e.message == TABLE_REPLACED || e.message == DATABASE_STRUCTURE_CHANGED)
+}
+
+/// `Invalid` ([`not_the_table_read`] of `d`) unless `found`, the identity read inside the
+/// commit's transaction (`None`: no such table any more), is the guard's.
+pub(crate) fn check_identity(d: Dialect, guard: &TableGuard, found: Option<&str>) -> AppResult<()> {
     if found == Some(guard.identity.as_str()) {
         Ok(())
     } else {
-        Err(AppError::new(ErrorKind::Invalid, TABLE_REPLACED))
+        Err(not_the_table_read(d))
     }
 }
 
@@ -1046,10 +1068,15 @@ mod tests {
             },
             identity: "16384".into(),
         };
-        assert!(check_identity(&guard, Some("16384")).is_ok());
+        assert!(check_identity(Dialect::Postgres, &guard, Some("16384")).is_ok());
         for found in [Some("16385"), Some(""), None] {
-            let e = check_identity(&guard, found).unwrap_err();
+            let e = check_identity(Dialect::Postgres, &guard, found).unwrap_err();
             assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, TABLE_REPLACED));
+            assert!(is_not_the_table_read(&e));
+            // SQLite says what it knows: the database's structure changed.
+            let e = check_identity(Dialect::Sqlite, &guard, found).unwrap_err();
+            assert_eq!(e.message, DATABASE_STRUCTURE_CHANGED);
+            assert!(is_not_the_table_read(&e));
         }
     }
     use crate::driver::ObjectRef;

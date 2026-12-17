@@ -453,12 +453,19 @@ pub trait Session: SessionBase {
         let _ = probes;
         self.apply(stmts, expect_one).await
     }
+    /// The identity of `obj` now (`TableInfo::identity`, #791): `Ok(None)` on engines that
+    /// have none, `NotFound` when there is no such table. Read by a table page just before
+    /// its rows, and by a commit before its safe mode question.
+    async fn table_identity(&self, obj: &ObjectRef) -> AppResult<Option<String>> {
+        let _ = obj;
+        Ok(None)
+    }
     /// [`Self::apply_probed`] on the table `guard.object`, which must still be the table
     /// whose `TableInfo::identity` the caller holds (#791): first thing in the transaction,
     /// before any change, the table is locked against `DROP` / `ALTER` until the transaction
     /// ends where the engine allows it, and its identity is read again; when it differs or
     /// the table is gone, everything is rolled back and the result is `Invalid`
-    /// ([`dml::TABLE_REPLACED`]): nothing was written. A failure of that check is a failure
+    /// ([`dml::not_the_table_read`]): nothing was written. A failure of that check is a failure
     /// before any change was sent (`dml::lost_before_sending`). The default, for engines
     /// whose `TableInfo` names no identity, refuses ([`dml::ROWS_NOT_EDITABLE`]).
     async fn apply_guarded(

@@ -267,7 +267,7 @@ fn apply_tx(
     if let Some(guard) = guard {
         let schema = guard.object.schema.as_deref().unwrap_or("main");
         let checked = identity(c, schema)
-            .and_then(|found| dml::check_identity(guard, Some(&found)));
+            .and_then(|found| dml::check_identity(Dialect::Sqlite, guard, Some(&found)));
         if let Err(e) = checked {
             rollback();
             return dml::lost_before_sending(e);
@@ -1359,6 +1359,16 @@ impl Session for SqliteSession {
         let name = obj.name.clone();
         self.with_conn(move |c| table_info_of(c, &schema, &name))
             .await
+    }
+
+    async fn table_identity(&self, obj: &ObjectRef) -> AppResult<Option<String>> {
+        let schema = obj.schema.clone().unwrap_or_else(|| "main".into());
+        let name = obj.name.clone();
+        self.with_conn(move |c| {
+            object_of(c, &schema, &name)?;
+            identity(c, &schema).map(Some)
+        })
+        .await
     }
 
     async fn table_ddl(&self, obj: &ObjectRef) -> AppResult<String> {

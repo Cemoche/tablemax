@@ -2850,14 +2850,15 @@ impl SessionManager {
     /// workspace connected again) is refused with `Invalid` ([`TAB_ON_OTHER_TARGET`]) at the
     /// same two points, on every engine (#768). `None` is refused.
     ///
-    /// `identity` is the `TableInfo::identity` of the table as the tab read it when its
-    /// changes began (#791). Where the engine has identities: `None` is refused with
-    /// `Invalid` ([`TABLE_NOT_IDENTIFIED`]) and one that is not the cached metadata's (the
-    /// statements would be built for another table than the tab's) with `Invalid`
-    /// ([`dml::TABLE_REPLACED`]), nothing built or run; then the commit's own transaction
-    /// checks it again before any change (`Session::apply_guarded`): a table dropped and
-    /// created again under the same name since is refused the same way, nothing written, and
-    /// the table's cached metadata is dropped.
+    /// `identity` is the table's identity as the tab read it with the page its changes were
+    /// made on (`TablePage.table_identity`, #791). Where the engine has identities, before
+    /// the safe mode question, it is compared with the table's identity read now
+    /// ([`Self::check_table_now`]): another one, or no such table, is refused with `Invalid`
+    /// ([`dml::not_the_table_read`]: [`dml::TABLE_REPLACED`], on SQLite
+    /// [`dml::DATABASE_STRUCTURE_CHANGED`]), nothing built or run. `None` is refused with
+    /// `Invalid` ([`TABLE_NOT_IDENTIFIED`]), and so is one that is not the metadata the
+    /// statements are built from. Then the commit's own transaction checks it again before
+    /// any change (`Session::apply_guarded`). Each refusal drops the table's cached metadata.
     pub async fn changes_apply_on(
         &self,
         workspace_id: &str,
@@ -2882,7 +2883,12 @@ impl SessionManager {
         table: TabTable<'_>,
     ) -> AppResult<ApplyOutcome> {
         // Before the safe mode question: a commit for another database is never asked about.
-        self.epoch_on(workspace_id, tab)?;
+        let epoch = self.epoch_on(workspace_id, tab)?;
+        // Nor one for a table that is not the one the tab read (#791).
+        if let TabTable::Read(Some(identity)) = table {
+            self.check_table_now(workspace_id, epoch, obj, identity)
+                .await?;
+        }
         if !confirmed && !changes.is_empty() {
             let mode = self.workspace_safe_mode(workspace_id).await?;
             let classes = vec![safety::StatementClass::Write; changes.len()];
@@ -2905,14 +2911,14 @@ impl SessionManager {
         let (browse, info, stmts) = self
             .build_changes(workspace_id, tab, obj, changes)
             .await?;
+        let d = browse.dialect();
         let guard = match table {
-            TabTable::Read(identity) => table_guard(&info, identity)?,
+            TabTable::Read(identity) => table_guard(d, &info, identity)?,
             #[cfg(any(test, feature = "test-hooks"))]
-            TabTable::OfMetadata => table_guard(&info, info.identity.as_deref())?,
+            TabTable::OfMetadata => table_guard(d, &info, info.identity.as_deref())?,
             #[cfg(any(test, feature = "test-hooks"))]
             TabTable::Unchecked => None,
         };
-        let d = browse.dialect();
         let probes = changes
             .iter()
             .map(|c| build_probe(d, &info, c))
@@ -2931,7 +2937,7 @@ impl SessionManager {
             async move {
                 let out = self.apply_on(workspace_id, ctl, &browse, work).await;
                 // Not the table the tab read: its cached metadata is not either.
-                if matches!(&out, Err(e) if e.message == dml::TABLE_REPLACED) {
+                if matches!(&out, Err(e) if dml::is_not_the_table_read(e)) {
                     self.invalidate_table_info(workspace_id, obj);
                 }
                 out
@@ -2954,6 +2960,47 @@ impl SessionManager {
             self.invalidate_table_info(workspace_id, obj);
         }
         Ok(outcome)
+    }
+
+    /// A row commit's table, read now on the browse connection of `epoch` before the safe
+    /// mode question (#791): `Invalid` ([`dml::not_the_table_read`]) when it is not
+    /// `identity` any more or is gone, its cached metadata dropped; a cached metadata of
+    /// another identity than `identity` (read before the table changed) is dropped too, so
+    /// the statements are built from the table the tab read. Nothing on engines without
+    /// identities. The commit's transaction checks again (`Session::apply_guarded`).
+    async fn check_table_now(
+        &self,
+        workspace_id: &str,
+        epoch: u64,
+        obj: &ObjectRef,
+        identity: &str,
+    ) -> AppResult<()> {
+        let (d, live) = self
+            .on_browse_at(workspace_id, epoch, |b| async move {
+                let d = b.dialect();
+                match b.table_identity(obj).await {
+                    Ok(live) => Ok((d, live)),
+                    Err(e) if e.kind == ErrorKind::NotFound => Ok((d, Some(String::new()))),
+                    Err(e) => Err(e),
+                }
+            })
+            .await?;
+        let Some(live) = live else {
+            return Ok(());
+        };
+        let key = (obj.schema.clone(), obj.name.clone());
+        let stale = self.state().workspaces.get(workspace_id).is_some_and(|ws| {
+            ws.table_info
+                .get(&key)
+                .is_some_and(|info| info.identity.as_deref() != Some(identity))
+        });
+        if live != identity || stale {
+            self.invalidate_table_info(workspace_id, obj);
+        }
+        if live != identity {
+            return Err(dml::not_the_table_read(d));
+        }
+        Ok(())
     }
 
     /// One attempt of [`Self::changes_apply`] on `browse`: the commit's cancel goes to it
@@ -3106,7 +3153,12 @@ impl SessionManager {
             async move {
                 let d = browse.dialect();
                 let stmt = build_page(d, &info, req)?;
-                Ok(split_row_ids(d, &info, browse.query(&stmt).await?))
+                // Just before the rows: a table replaced in between gives rows of the new
+                // table under the old identity, which a commit refuses, never the reverse.
+                let identity = browse.table_identity(&info.object).await?;
+                let mut page = split_row_ids(d, &info, browse.query(&stmt).await?);
+                page.table_identity = identity;
+                Ok(page)
             }
         })
         .await
@@ -5400,14 +5452,18 @@ struct CommitWork<'a> {
 /// The check of a row commit's transaction (#791): `None` where the engine names no table
 /// identity (`info.identity`); else the identity the tab read (`identity`), which must be
 /// the cached metadata's, since the statements are built from it: `Invalid`
-/// ([`TABLE_NOT_IDENTIFIED`]) without one, ([`dml::TABLE_REPLACED`]) for another one.
-fn table_guard(info: &TableInfo, identity: Option<&str>) -> AppResult<Option<TableGuard>> {
+/// ([`TABLE_NOT_IDENTIFIED`]) without one, ([`dml::not_the_table_read`]) for another one.
+fn table_guard(
+    d: Dialect,
+    info: &TableInfo,
+    identity: Option<&str>,
+) -> AppResult<Option<TableGuard>> {
     let Some(read) = info.identity.as_deref() else {
         return Ok(None);
     };
     match identity {
         None => Err(AppError::new(ErrorKind::Invalid, TABLE_NOT_IDENTIFIED)),
-        Some(tab) if tab != read => Err(AppError::new(ErrorKind::Invalid, dml::TABLE_REPLACED)),
+        Some(tab) if tab != read => Err(dml::not_the_table_read(d)),
         Some(tab) => Ok(Some(TableGuard {
             object: info.object.clone(),
             identity: tab.to_string(),
@@ -5751,15 +5807,17 @@ mod tests {
             order_key: vec![],
             identity: None,
         };
-        assert_eq!(table_guard(&info, None).unwrap(), None);
-        assert_eq!(table_guard(&info, Some("1")).unwrap(), None);
+        assert_eq!(table_guard(Dialect::Postgres, &info, None).unwrap(), None);
+        assert_eq!(table_guard(Dialect::Postgres, &info, Some("1")).unwrap(), None);
         info.identity = Some("1".into());
-        let e = table_guard(&info, None).unwrap_err();
+        let e = table_guard(Dialect::Postgres, &info, None).unwrap_err();
         assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, TABLE_NOT_IDENTIFIED));
-        let e = table_guard(&info, Some("2")).unwrap_err();
+        let e = table_guard(Dialect::Postgres, &info, Some("2")).unwrap_err();
         assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, dml::TABLE_REPLACED));
+        let e = table_guard(Dialect::Sqlite, &info, Some("2")).unwrap_err();
+        assert_eq!(e.message, dml::DATABASE_STRUCTURE_CHANGED);
         assert_eq!(
-            table_guard(&info, Some("1")).unwrap(),
+            table_guard(Dialect::Postgres, &info, Some("1")).unwrap(),
             Some(TableGuard {
                 object: info.object.clone(),
                 identity: "1".into()

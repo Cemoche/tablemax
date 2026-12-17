@@ -2569,7 +2569,7 @@ impl MySession {
             let e = live(e);
             // ER_BAD_DB_ERROR, ER_NO_SUCH_TABLE.
             if matches!(e.code, Some(1049 | 1146)) {
-                return dml::check_identity(guard, None);
+                return dml::check_identity(Dialect::MySql, guard, None);
             }
             return Err(e);
         }
@@ -2577,15 +2577,11 @@ impl MySession {
             guard.object.schema.as_deref().unwrap_or_default(),
             guard.object.name.as_str(),
         );
-        // The same reads as `table_info`'s.
-        let kind: Vec<(String, Option<String>, Option<String>)> =
-            conn.exec(TABLE_KIND_SQL, at).await.map_err(live)?;
-        let Some((_, _, created)) = kind.into_iter().next() else {
-            return dml::check_identity(guard, None);
-        };
-        let rows: Vec<ColumnRow> = conn.exec(COLUMNS_SQL, at).await.map_err(live)?;
-        let found = identity_of(created.as_deref(), &identity_columns(&rows));
-        dml::check_identity(guard, Some(&found))
+        let rows: Vec<IdentityRow> = conn
+            .exec(IDENTITY_SQL, (at.0, at.1, at.0, at.1))
+            .await
+            .map_err(live)?;
+        dml::check_identity(Dialect::MySql, guard, identity_of_rows(rows).as_deref())
     }
 
     /// `apply_on` between `START TRANSACTION` and `COMMIT` / `ROLLBACK`, both sent with
@@ -3075,16 +3071,15 @@ const CATALOG_SQL: &str = "SELECT CAST(TABLE_NAME AS CHAR) AS t, CAST(TABLE_TYPE
 type IdentityColumn = (String, String, String);
 
 /// The identity of a table (`TableInfo::identity`, #791): a SHA-256, in hex, of its
-/// `CREATE_TIME` ([`TABLE_KIND_SQL`]) and its columns ([`IdentityColumn`]). MySQL and
-/// MariaDB expose no id of a table to a user without the `PROCESS` privilege
-/// (`INNODB_TABLES`), so this stands for one, read by the queries `table_info` sends anyway.
-/// A table created again under the same name has another `CREATE_TIME`, unless it was
-/// created in the same second (the column has a one-second resolution) with the same
-/// columns: that re-creation is not seen. Where the engine keeps no `CREATE_TIME` (it
-/// reads NULL) only the columns are compared. An `ALTER` that changes the columns, or that
-/// rebuilds the table (new `CREATE_TIME`), changes it too: such a commit is refused as if
-/// the table had been replaced (the strict side), while an `ALTER` of anything else (an
-/// index, a comment) is not seen.
+/// `CREATE_TIME` (as `UNIX_TIMESTAMP`, so the session's `time_zone` does not matter) and
+/// its columns ([`IdentityColumn`]). MySQL and MariaDB expose no id of a table to a user
+/// without the `PROCESS` privilege (`INNODB_TABLES`), so this stands for one. MySQL 8.4 and
+/// MariaDB 11.4 move `CREATE_TIME` on every `ALTER` (an index, a comment, a rename and back
+/// included) and on `OPTIMIZE TABLE`, not on `ANALYZE` or `TRUNCATE`: any such change since
+/// the read refuses the commit, as if the table had been replaced (the strict side). The one
+/// re-creation it does not see is one in the same second (the column has a one-second
+/// resolution) with the same columns. Where the engine keeps no `CREATE_TIME` (NULL) only
+/// the columns are compared.
 fn identity_of(created: Option<&str>, columns: &[IdentityColumn]) -> String {
     use sha2::{Digest, Sha256};
     use std::fmt::Write;
@@ -3096,6 +3091,26 @@ fn identity_of(created: Option<&str>, columns: &[IdentityColumn]) -> String {
             let _ = write!(s, "{b:02x}");
             s
         })
+}
+
+/// The identity of one table in one read ([`identity_of`] of the same values `table_info`
+/// reads with [`TABLE_KIND_SQL`] and [`COLUMNS_SQL`]); no row when the table is gone. Each
+/// view gets the database and the table as constants of its own (#523).
+const IDENTITY_SQL: &str = "SELECT CAST(UNIX_TIMESTAMP(t.CREATE_TIME) AS CHAR), \
+     CAST(c.COLUMN_NAME AS CHAR), CAST(c.COLUMN_TYPE AS CHAR), CAST(c.IS_NULLABLE AS CHAR) \
+     FROM information_schema.TABLES t JOIN information_schema.COLUMNS c \
+     ON c.TABLE_NAME = t.TABLE_NAME \
+     WHERE t.TABLE_SCHEMA = ? AND t.TABLE_NAME = ? AND c.TABLE_SCHEMA = ? AND c.TABLE_NAME = ? \
+     ORDER BY c.ORDINAL_POSITION";
+
+/// A row of [`IDENTITY_SQL`].
+type IdentityRow = (Option<String>, String, String, String);
+
+/// [`identity_of`] the rows of [`IDENTITY_SQL`]; `None` without rows (no such table).
+fn identity_of_rows(rows: Vec<IdentityRow>) -> Option<String> {
+    let created = rows.first()?.0.clone();
+    let columns: Vec<IdentityColumn> = rows.into_iter().map(|(_, n, t, null)| (n, t, null)).collect();
+    Some(identity_of(created.as_deref(), &columns))
 }
 
 /// A row of [`COLUMNS_SQL`].
@@ -3118,7 +3133,7 @@ fn identity_columns(rows: &[ColumnRow]) -> Vec<IdentityColumn> {
 
 /// The type, engine and creation time of one object (`table_info`).
 const TABLE_KIND_SQL: &str = "SELECT CAST(TABLE_TYPE AS CHAR), CAST(ENGINE AS CHAR), \
-     CAST(CREATE_TIME AS CHAR) FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?";
+     CAST(UNIX_TIMESTAMP(CREATE_TIME) AS CHAR) FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?";
 
 /// The columns of one table, in definition order (`table_info`).
 const COLUMNS_SQL: &str = "SELECT CAST(COLUMN_NAME AS CHAR), CAST(COLUMN_TYPE AS CHAR), \
@@ -4542,6 +4557,17 @@ impl Session for MySession {
             order_key: Vec::new(),
             identity,
         })
+    }
+
+    async fn table_identity(&self, obj: &ObjectRef) -> AppResult<Option<String>> {
+        let db = self.database_of(obj).await?;
+        let rows: Vec<IdentityRow> = self
+            .exec_rows(IDENTITY_SQL, (db.as_str(), obj.name.as_str(), db.as_str(), obj.name.as_str()))
+            .await?;
+        match identity_of_rows(rows) {
+            Some(identity) => Ok(Some(identity)),
+            None => Err(object_not_found(&db, &obj.name)),
+        }
     }
 
     async fn table_ddl(&self, obj: &ObjectRef) -> AppResult<String> {

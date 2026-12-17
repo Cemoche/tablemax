@@ -1282,7 +1282,7 @@ impl PgSession {
             if e.code() == Some(&SqlState::UNDEFINED_TABLE)
                 || e.code() == Some(&SqlState::INVALID_SCHEMA_NAME)
             {
-                return dml::check_identity(guard, None);
+                return dml::check_identity(Dialect::Postgres, guard, None);
             }
             return Err(self.map_live_err(e));
         }
@@ -1291,7 +1291,7 @@ impl PgSession {
             .await
             .map_err(|e| self.map_live_err(e))?
             .map(|r| r.get(0));
-        dml::check_identity(guard, found.map(|oid| oid.to_string()).as_deref())
+        dml::check_identity(Dialect::Postgres, guard, found.map(|oid| oid.to_string()).as_deref())
     }
 
     /// Ends the transaction a call opened. A `ROLLBACK` the server refused as cancelled
@@ -3057,6 +3057,11 @@ impl Session for PgSession {
         let _gate = self.gate.read().await;
         let rel = self.relation(obj).await?;
         self.table_info_of(&rel, obj).await
+    }
+
+    async fn table_identity(&self, obj: &ObjectRef) -> AppResult<Option<String>> {
+        let _gate = self.gate.read().await;
+        Ok(Some(self.relation(obj).await?.oid.to_string()))
     }
 
     async fn ddl_context(&self, obj: &ObjectRef) -> AppResult<DdlContext> {
