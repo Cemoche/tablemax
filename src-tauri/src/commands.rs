@@ -668,7 +668,9 @@ pub async fn changes_preview(
 /// workspace runs. `tab`: where the table tab was opened; `Invalid`
 /// (`manager::TAB_ON_OTHER_DATABASE`, nothing built or run) when the workspace switched to
 /// another database since, where the connection switches database (#725), and
-/// (`manager::TAB_ON_OTHER_TARGET`) when it reaches another server now (#768).
+/// (`manager::TAB_ON_OTHER_TARGET`) when it reaches another server now (#768). `identity`:
+/// the `TableInfo.identity` the tab read when its changes began; `Invalid`
+/// (`dml::TABLE_REPLACED`, nothing written) when the table is no longer that one (#791).
 #[tauri::command]
 pub async fn changes_apply(
     state: State<'_, SessionManager>,
@@ -677,6 +679,7 @@ pub async fn changes_apply(
     object: ObjectRef,
     changes: Vec<RowChange>,
     confirmed: bool,
+    identity: Option<String>,
 ) -> AppResult<ApplyOutcome> {
     state
         .changes_apply_on(
@@ -685,6 +688,7 @@ pub async fn changes_apply(
             &object,
             &changes,
             confirmed,
+            identity.as_deref(),
         )
         .await
 }

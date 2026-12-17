@@ -2447,6 +2447,63 @@ impl MySession {
         }))
     }
 
+    /// `Session::apply`, and with a `guard` `Session::apply_guarded` ([`Self::apply_tx`]).
+    async fn apply_with(
+        &self,
+        stmts: &[Statement],
+        expect_one: &[bool],
+        guard: Option<&dml::TableGuard>,
+    ) -> AppResult<ApplyOutcome> {
+        dml::check_apply_args(stmts, expect_one)?;
+        if self.lost.load(Ordering::SeqCst) {
+            return dml::lost_before_sending(Self::gone());
+        }
+        let mut held = self.inner.lock().await;
+        let inner = &mut *held;
+        // The same session guard as `run_bound` (unknown state, unsafe client charset).
+        self.recheck_session_state(inner).await?;
+        if stmts
+            .iter()
+            .any(|s| has_multiple_statements(&s.sql, inner.modes))
+        {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                "apply accepts exactly one statement per change",
+            ));
+        }
+        if let Some(e) = stmts.iter().find_map(|s| {
+            refusal(
+                &s.sql,
+                inner.modes,
+                inner.unsafe_charset.as_deref(),
+                inner.modes_unknown,
+            )
+        }) {
+            return Err(e);
+        }
+        let Some(conn) = inner.conn.as_mut() else {
+            return Err(Self::gone());
+        };
+        let my_seq = self.canceller.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.canceller.running.store(true, Ordering::SeqCst);
+        let out = self
+            .apply_on(conn, &mut inner.json_cache, stmts, expect_one, guard, my_seq)
+            .await;
+        self.canceller.running.store(false, Ordering::SeqCst);
+        // Still under the lock: a KILL in flight would hit the session's next statement. A
+        // cancel requested for this call already rolled it back (see `apply_tx`).
+        self.canceller.delivered(my_seq).await;
+        if let Err(e) = &out {
+            self.note_loss(e);
+        }
+        if self.lost.load(Ordering::SeqCst)
+            && let Some(c) = inner.conn.take()
+        {
+            let _ = c.disconnect().await;
+        }
+        out
+    }
+
     /// The transaction of `apply`, on the locked connection. `my_seq` is the canceller
     /// sequence of this call: a cancel requested for it rolls the whole transaction back,
     /// even if its `KILL QUERY` is not (yet) delivered (an interrupted `SLEEP()` returns
@@ -2457,6 +2514,7 @@ impl MySession {
         json_cache: &mut HashMap<(String, String), HashSet<String>>,
         stmts: &[Statement],
         expect_one: &[bool],
+        guard: Option<&dml::TableGuard>,
         my_seq: u64,
     ) -> AppResult<ApplyOutcome> {
         let live = |e: MyError| map_err(&e, true);
@@ -2476,7 +2534,7 @@ impl MySession {
             return dml::lost_before_sending(e);
         }
         let out = self
-            .apply_tx(conn, json_cache, stmts, expect_one, my_seq)
+            .apply_tx(conn, json_cache, stmts, expect_one, guard, my_seq)
             .await;
         // The transaction is over: no cancel is aimed at the restore (#815).
         self.stop_cancels(my_seq).await;
@@ -2495,14 +2553,49 @@ impl MySession {
         out
     }
 
+    /// Inside the commit's transaction: `guard.object` is still the table whose identity
+    /// ([`identity_of`]) the tab read (#791), else `Invalid` ([`dml::TABLE_REPLACED`]). A
+    /// statement naming the table takes its shared metadata lock first, which a statement
+    /// in a transaction keeps until the transaction ends: a `DROP`, a `RENAME` or an `ALTER`
+    /// waits for the commit from then on, so the identity read after it is the one of the
+    /// table the changes will reach. A table gone by then is refused the same way.
+    async fn check_table(conn: &mut Conn, guard: &dml::TableGuard) -> AppResult<()> {
+        let live = |e: MyError| map_err(&e, true);
+        let lock = format!(
+            "SELECT 1 FROM {} LIMIT 0",
+            qualified(Dialect::MySql, &guard.object)
+        );
+        if let Err(e) = conn.query_drop(lock).await {
+            let e = live(e);
+            // ER_BAD_DB_ERROR, ER_NO_SUCH_TABLE.
+            if matches!(e.code, Some(1049 | 1146)) {
+                return dml::check_identity(guard, None);
+            }
+            return Err(e);
+        }
+        let rows: Vec<IdentityRow> = conn
+            .exec(
+                IDENTITY_SQL,
+                (
+                    guard.object.schema.as_deref().unwrap_or_default(),
+                    guard.object.name.as_str(),
+                ),
+            )
+            .await
+            .map_err(live)?;
+        dml::check_identity(guard, identity_of(&rows).as_deref())
+    }
+
     /// `apply_on` between `START TRANSACTION` and `COMMIT` / `ROLLBACK`, both sent with
-    /// `AND NO CHAIN NO RELEASE` ([`COMMIT_NO_CHAIN`], [`MYSQL_ROLLBACK`]).
+    /// `AND NO CHAIN NO RELEASE` ([`COMMIT_NO_CHAIN`], [`MYSQL_ROLLBACK`]). With a `guard`,
+    /// [`Self::check_table`] first.
     async fn apply_tx(
         &self,
         conn: &mut Conn,
         json_cache: &mut HashMap<(String, String), HashSet<String>>,
         stmts: &[Statement],
         expect_one: &[bool],
+        guard: Option<&dml::TableGuard>,
         my_seq: u64,
     ) -> AppResult<ApplyOutcome> {
         let live = |e: MyError| map_err(&e, true);
@@ -2511,6 +2604,18 @@ impl MySession {
             let e = live(e);
             self.note_loss(&e);
             return dml::lost_before_sending(e);
+        }
+        if let Some(guard) = guard {
+            let mut checked = Self::check_table(conn, guard).await;
+            if checked.is_ok() && self.canceller.requested_seq.load(Ordering::SeqCst) == my_seq {
+                checked = Err(AppError::new(ErrorKind::Cancelled, "query cancelled"));
+            }
+            if let Err(e) = checked {
+                self.note_loss(&e);
+                self.rollback(conn, my_seq).await;
+                // No change was sent yet.
+                return dml::lost_before_sending(e);
+            }
         }
         let mut affected = Vec::with_capacity(stmts.len());
         for (i, stmt) in stmts.iter().enumerate() {
@@ -2962,6 +3067,45 @@ const CATALOG_SQL: &str = "SELECT CAST(TABLE_NAME AS CHAR) AS t, CAST(TABLE_TYPE
      FROM information_schema.COLUMNS \
      WHERE TABLE_SCHEMA = ? AND BINARY TABLE_SCHEMA = BINARY ? \
      ORDER BY BINARY t, pos";
+
+/// What `TableInfo::identity` is made of (#791): the table's `CREATE_TIME` and its columns
+/// (name, type, nullability) in order; no row when the table is gone. MySQL and MariaDB
+/// expose no id of a table to a user without the `PROCESS` privilege (`INNODB_TABLES`), so
+/// this stands for one ([`identity_of`] says what it misses).
+const IDENTITY_SQL: &str = "SELECT CAST(t.CREATE_TIME AS CHAR), CAST(c.COLUMN_NAME AS CHAR), \
+     CAST(c.COLUMN_TYPE AS CHAR), CAST(c.IS_NULLABLE AS CHAR) \
+     FROM information_schema.TABLES t LEFT JOIN information_schema.COLUMNS c \
+     ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME \
+     WHERE t.TABLE_SCHEMA = ? AND t.TABLE_NAME = ? ORDER BY c.ORDINAL_POSITION";
+
+/// A row of [`IDENTITY_SQL`].
+type IdentityRow = (Option<String>, Option<String>, Option<String>, Option<String>);
+
+/// The identity of a table from the rows of [`IDENTITY_SQL`] (`None`: no rows, the table
+/// is gone): a SHA-256 of them, in hex. A table created again under the same name has
+/// another `CREATE_TIME`, unless it was created in the same second (the column has a
+/// one-second resolution) with the same columns: that re-creation is not seen. Where the
+/// engine keeps no `CREATE_TIME` (it reads NULL) only the column list is compared. An
+/// `ALTER` that changes the column list, or that rebuilds the table (new `CREATE_TIME`),
+/// changes it too: such a commit is refused as if the table had been replaced (the
+/// strict side), while an `ALTER` of anything else (an index, a comment) is not seen.
+fn identity_of(rows: &[IdentityRow]) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    if rows.is_empty() {
+        return None;
+    }
+    // JSON: no two different lists serialize alike.
+    let json = serde_json::to_vec(rows).expect("strings always serialize");
+    Some(
+        Sha256::digest(&json)
+            .iter()
+            .fold(String::with_capacity(64), |mut s, b| {
+                let _ = write!(s, "{b:02x}");
+                s
+            }),
+    )
+}
 
 /// The type and engine of one object (`table_info`).
 const TABLE_KIND_SQL: &str = "SELECT CAST(TABLE_TYPE AS CHAR), CAST(ENGINE AS CHAR) \
@@ -4323,59 +4467,30 @@ impl Session for MySession {
     }
 
     async fn apply(&self, stmts: &[Statement], expect_one: &[bool]) -> AppResult<ApplyOutcome> {
-        dml::check_apply_args(stmts, expect_one)?;
-        if self.lost.load(Ordering::SeqCst) {
-            return dml::lost_before_sending(Self::gone());
-        }
-        let mut guard = self.inner.lock().await;
-        let inner = &mut *guard;
-        // The same session guard as `run_bound` (unknown state, unsafe client charset).
-        self.recheck_session_state(inner).await?;
-        if stmts
-            .iter()
-            .any(|s| has_multiple_statements(&s.sql, inner.modes))
-        {
-            return Err(AppError::new(
-                ErrorKind::Invalid,
-                "apply accepts exactly one statement per change",
-            ));
-        }
-        if let Some(e) = stmts.iter().find_map(|s| {
-            refusal(
-                &s.sql,
-                inner.modes,
-                inner.unsafe_charset.as_deref(),
-                inner.modes_unknown,
-            )
-        }) {
-            return Err(e);
-        }
-        let Some(conn) = inner.conn.as_mut() else {
-            return Err(Self::gone());
-        };
-        let my_seq = self.canceller.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        self.canceller.running.store(true, Ordering::SeqCst);
-        let out = self
-            .apply_on(conn, &mut inner.json_cache, stmts, expect_one, my_seq)
-            .await;
-        self.canceller.running.store(false, Ordering::SeqCst);
-        // Still under the lock: a KILL in flight would hit the session's next statement. A
-        // cancel requested for this call already rolled it back (see `apply_tx`).
-        self.canceller.delivered(my_seq).await;
-        if let Err(e) = &out {
-            self.note_loss(e);
-        }
-        if self.lost.load(Ordering::SeqCst)
-            && let Some(c) = inner.conn.take()
-        {
-            let _ = c.disconnect().await;
-        }
-        out
+        self.apply_with(stmts, expect_one, None).await
+    }
+
+    /// MySQL / MariaDB never skip a matched row: the probes are not needed (as in
+    /// `apply_probed`'s default).
+    async fn apply_guarded(
+        &self,
+        stmts: &[Statement],
+        expect_one: &[bool],
+        _probes: &[Option<Statement>],
+        guard: &dml::TableGuard,
+    ) -> AppResult<ApplyOutcome> {
+        self.apply_with(stmts, expect_one, Some(guard)).await
     }
 
     async fn table_info(&self, obj: &ObjectRef) -> AppResult<TableInfo> {
         let db = self.database_of(obj).await?;
         let (kind, engine) = self.kind_of(&db, &obj.name).await?;
+        // Before the rest: a change between this and the reads below makes the metadata
+        // newer than the identity, never older (a commit is then refused, never let through).
+        let rows: Vec<IdentityRow> = self
+            .exec_rows(IDENTITY_SQL, (db.as_str(), obj.name.as_str()))
+            .await?;
+        let identity = identity_of(&rows);
         let columns = self.columns_of(&db, &obj.name).await?;
         let indexes = self.indexes_of(&db, &obj.name).await?;
         let primary_key = indexes
@@ -4419,6 +4534,7 @@ impl Session for MySession {
             indexes,
             has_rowid: false,
             order_key: Vec::new(),
+            identity,
         })
     }
 
@@ -5351,6 +5467,32 @@ mod bulk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #791: the identity follows `CREATE_TIME` and every column's name, type and
+    /// nullability, in order; no rows (the table is gone) is none.
+    #[test]
+    fn identity_of_follows_creation_time_and_columns() {
+        let row = |t: Option<&str>, c: &str, ty: &str, n: &str| -> IdentityRow {
+            (t.map(Into::into), Some(c.into()), Some(ty.into()), Some(n.into()))
+        };
+        let t1 = Some("2026-12-17 10:00:00");
+        let base = vec![row(t1, "id", "int", "NO"), row(t1, "v", "varchar(20)", "YES")];
+        let id = identity_of(&base).expect("an identity");
+        assert_eq!(identity_of(&base.clone()), Some(id.clone()));
+        assert_eq!(identity_of(&[]), None);
+        let others = [
+            vec![row(Some("2026-12-17 10:00:01"), "id", "int", "NO"), row(Some("2026-12-17 10:00:01"), "v", "varchar(20)", "YES")],
+            vec![row(None, "id", "int", "NO"), row(None, "v", "varchar(20)", "YES")],
+            vec![row(t1, "id", "int", "NO"), row(t1, "v", "varchar(21)", "YES")],
+            vec![row(t1, "id", "int", "NO"), row(t1, "v", "varchar(20)", "NO")],
+            vec![row(t1, "v", "varchar(20)", "YES"), row(t1, "id", "int", "NO")],
+            vec![row(t1, "id", "int", "NO")],
+            vec![row(t1, "idv", "int", "NO"), row(t1, "", "varchar(20)", "YES")],
+        ];
+        for (i, other) in others.iter().enumerate() {
+            assert_ne!(identity_of(other).as_deref(), Some(id.as_str()), "{i}");
+        }
+    }
 
     /// Issue #668: the foreign key read is advisory. Its errors (a time limit, a denied
     /// view, any server error) leave nothing marked and the table opens; a lost connection

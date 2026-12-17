@@ -52,7 +52,7 @@ use crate::boards::{self, Board, BoardSaveOutcome, BoardSummary};
 use crate::driver::catalog::{CATALOG_TTL, Catalog, CatalogCache, DbRoutine};
 use crate::driver::ddl::{self, AlterOp, DdlContext, DdlPlan, StructureOutcome, StructurePreview};
 use crate::driver::dml::{
-    ApplyOutcome, RowChange, RowKey, STALE_ROW, build_cell_size, build_cell_value, build_change,
+    self, ApplyOutcome, RowChange, RowKey, STALE_ROW, TableGuard, build_cell_size, build_cell_value, build_change,
     build_probe, nothing_sent, render_preview, suggests_schema_change,
 };
 use crate::driver::cancel::StatementCancel;
@@ -126,6 +126,10 @@ pub const TAB_ON_OTHER_DATABASE: &str =
 /// workspace was connected again (#768). Nothing is built or run.
 pub const TAB_ON_OTHER_TARGET: &str =
     "the connection reaches another server since this tab was opened";
+/// A row commit whose call names no table identity (`TableInfo::identity` as the tab read
+/// it, #791) on an engine that has one: it cannot be checked, so nothing is built or run.
+pub const TABLE_NOT_IDENTIFIED: &str =
+    "this tab did not record which table it read: reload the table and make the changes again";
 /// A transfer job asked for on one database while the workspace switched to another, and
 /// the first one cannot be reconnected to by name (`SessionManager::open_job_session_on`).
 pub const DATABASE_SWITCHED: &str =
@@ -2761,7 +2765,40 @@ impl SessionManager {
         confirmed: bool,
     ) -> AppResult<ApplyOutcome> {
         let tab = self.tab_place_for_tests(workspace_id);
-        self.changes_apply_on(workspace_id, &tab, obj, changes, confirmed)
+        // The identity of the metadata the statements are built from: a tab that read the
+        // table through the cache, as tabs do.
+        self.apply_changes(workspace_id, &tab, obj, changes, confirmed, TabTable::OfMetadata)
+            .await
+    }
+
+    /// Tests: [`Self::changes_apply`] without the table check of #791, to see what the
+    /// database answers to statements built from stale metadata.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub async fn changes_apply_unchecked(
+        &self,
+        workspace_id: &str,
+        obj: &ObjectRef,
+        changes: &[RowChange],
+        confirmed: bool,
+    ) -> AppResult<ApplyOutcome> {
+        let tab = self.tab_place_for_tests(workspace_id);
+        self.apply_changes(workspace_id, &tab, obj, changes, confirmed, TabTable::Unchecked)
+            .await
+    }
+
+    /// Tests: [`Self::changes_apply_on`] on the workspace's current database and target,
+    /// with the table identity given (#791).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub async fn changes_apply_with_identity(
+        &self,
+        workspace_id: &str,
+        obj: &ObjectRef,
+        changes: &[RowChange],
+        confirmed: bool,
+        identity: Option<&str>,
+    ) -> AppResult<ApplyOutcome> {
+        let tab = self.tab_place_for_tests(workspace_id);
+        self.changes_apply_on(workspace_id, &tab, obj, changes, confirmed, identity)
             .await
     }
 
@@ -2812,6 +2849,15 @@ impl SessionManager {
     /// not the workspace's (the saved connection was edited to reach another server and the
     /// workspace connected again) is refused with `Invalid` ([`TAB_ON_OTHER_TARGET`]) at the
     /// same two points, on every engine (#768). `None` is refused.
+    ///
+    /// `identity` is the `TableInfo::identity` of the table as the tab read it when its
+    /// changes began (#791). Where the engine has identities: `None` is refused with
+    /// `Invalid` ([`TABLE_NOT_IDENTIFIED`]) and one that is not the cached metadata's (the
+    /// statements would be built for another table than the tab's) with `Invalid`
+    /// ([`dml::TABLE_REPLACED`]), nothing built or run; then the commit's own transaction
+    /// checks it again before any change (`Session::apply_guarded`): a table dropped and
+    /// created again under the same name since is refused the same way, nothing written, and
+    /// the table's cached metadata is dropped.
     pub async fn changes_apply_on(
         &self,
         workspace_id: &str,
@@ -2819,6 +2865,21 @@ impl SessionManager {
         obj: &ObjectRef,
         changes: &[RowChange],
         confirmed: bool,
+        identity: Option<&str>,
+    ) -> AppResult<ApplyOutcome> {
+        self.apply_changes(workspace_id, tab, obj, changes, confirmed, TabTable::Read(identity))
+            .await
+    }
+
+    /// [`Self::changes_apply_on`], the table named as `table` says.
+    async fn apply_changes(
+        &self,
+        workspace_id: &str,
+        tab: &TabPlace,
+        obj: &ObjectRef,
+        changes: &[RowChange],
+        confirmed: bool,
+        table: TabTable<'_>,
     ) -> AppResult<ApplyOutcome> {
         // Before the safe mode question: a commit for another database is never asked about.
         self.epoch_on(workspace_id, tab)?;
@@ -2844,6 +2905,13 @@ impl SessionManager {
         let (browse, info, stmts) = self
             .build_changes(workspace_id, tab, obj, changes)
             .await?;
+        let guard = match table {
+            TabTable::Read(identity) => table_guard(&info, identity)?,
+            #[cfg(any(test, feature = "test-hooks"))]
+            TabTable::OfMetadata => table_guard(&info, info.identity.as_deref())?,
+            #[cfg(any(test, feature = "test-hooks"))]
+            TabTable::Unchecked => None,
+        };
         let d = browse.dialect();
         let probes = changes
             .iter()
@@ -2852,9 +2920,24 @@ impl SessionManager {
         let expect_one: Vec<bool> = changes.iter().map(RowChange::expects_one_row).collect();
         // The database the statements were built for, while `browse` is the workspace's.
         let built_for = self.browse_database(workspace_id, browse.as_ref());
-        let mut outcome = self
-            .apply_on(workspace_id, &ctl, &browse, &stmts, &expect_one, &probes)
-            .await?;
+        let work = CommitWork {
+            stmts: &stmts,
+            expect_one: &expect_one,
+            probes: &probes,
+            guard: guard.as_ref(),
+        };
+        let run = |browse: Arc<dyn Session>| {
+            let (ctl, work) = (&ctl, &work);
+            async move {
+                let out = self.apply_on(workspace_id, ctl, &browse, work).await;
+                // Not the table the tab read: its cached metadata is not either.
+                if matches!(&out, Err(e) if e.message == dml::TABLE_REPLACED) {
+                    self.invalidate_table_info(workspace_id, obj);
+                }
+                out
+            }
+        };
+        let mut outcome = run(browse.clone()).await?;
         // Nothing reached the server: the same statements, once, on a fresh connection to
         // the same database, and only while the lost connection is still the workspace's
         // (a connection replaced meanwhile may point elsewhere: no retry then).
@@ -2865,9 +2948,7 @@ impl SessionManager {
             && fresh.dialect() == d
             && self.browse_database(workspace_id, fresh.as_ref()) == Some(database)
         {
-            outcome = self
-                .apply_on(workspace_id, &ctl, &fresh, &stmts, &expect_one, &probes)
-                .await?;
+            outcome = run(fresh).await?;
         }
         if outcome.error.as_ref().is_some_and(suggests_schema_change) {
             self.invalidate_table_info(workspace_id, obj);
@@ -2882,15 +2963,22 @@ impl SessionManager {
         workspace_id: &str,
         ctl: &ApplyCtl,
         browse: &Arc<dyn Session>,
-        stmts: &[Statement],
-        expect_one: &[bool],
-        probes: &[Option<Statement>],
+        work: &CommitWork<'_>,
     ) -> AppResult<ApplyOutcome> {
         *ctl.canceller.lock().unwrap_or_else(|e| e.into_inner()) = Some(browse.canceller());
         if ctl.cancel_requested.load(SeqCst) {
             return Err(AppError::new(ErrorKind::Cancelled, "commit cancelled"));
         }
-        let out = browse.apply_probed(stmts, expect_one, probes).await;
+        let CommitWork {
+            stmts,
+            expect_one,
+            probes,
+            guard,
+        } = *work;
+        let out = match guard {
+            Some(guard) => browse.apply_guarded(stmts, expect_one, probes, guard).await,
+            None => browse.apply_probed(stmts, expect_one, probes).await,
+        };
         let lost = match &out {
             Ok(o) => nothing_sent(o),
             Err(e) => e.kind == ErrorKind::ConnectionLost,
@@ -5286,6 +5374,47 @@ impl SessionManager {
     }
 }
 
+/// The table a row commit names (#791): the identity its tab read (`None`: none), or, for
+/// the test wrappers only, the one of the metadata the statements are built from.
+#[derive(Clone, Copy)]
+enum TabTable<'a> {
+    Read(Option<&'a str>),
+    #[cfg(any(test, feature = "test-hooks"))]
+    OfMetadata,
+    /// Tests only: no check at all (what the database answers to statements built from
+    /// stale metadata).
+    #[cfg(any(test, feature = "test-hooks"))]
+    Unchecked,
+}
+
+/// What one attempt of a row commit sends (`SessionManager::apply_on`): the statements,
+/// which of them must touch exactly one row, their probes, and the table check (#791).
+#[derive(Clone, Copy)]
+struct CommitWork<'a> {
+    stmts: &'a [Statement],
+    expect_one: &'a [bool],
+    probes: &'a [Option<Statement>],
+    guard: Option<&'a TableGuard>,
+}
+
+/// The check of a row commit's transaction (#791): `None` where the engine names no table
+/// identity (`info.identity`); else the identity the tab read (`identity`), which must be
+/// the cached metadata's, since the statements are built from it: `Invalid`
+/// ([`TABLE_NOT_IDENTIFIED`]) without one, ([`dml::TABLE_REPLACED`]) for another one.
+fn table_guard(info: &TableInfo, identity: Option<&str>) -> AppResult<Option<TableGuard>> {
+    let Some(read) = info.identity.as_deref() else {
+        return Ok(None);
+    };
+    match identity {
+        None => Err(AppError::new(ErrorKind::Invalid, TABLE_NOT_IDENTIFIED)),
+        Some(tab) if tab != read => Err(AppError::new(ErrorKind::Invalid, dml::TABLE_REPLACED)),
+        Some(tab) => Ok(Some(TableGuard {
+            object: info.object.clone(),
+            identity: tab.to_string(),
+        })),
+    }
+}
+
 /// A key delete whose outcome is unknown: cancelled, timed out or cut off after it may
 /// have reached the server.
 pub const KEY_DELETE_UNKNOWN: &str = "the delete was interrupted (cancelled, timed out or \
@@ -5602,6 +5731,41 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+
+    /// #791: the check a row commit makes — none where the engine names no identity; else
+    /// the tab's identity, which must be the cached metadata's.
+    #[test]
+    fn table_guard_wants_the_identity_of_the_metadata() {
+        let mut info = TableInfo {
+            object: ObjectRef {
+                schema: Some("public".into()),
+                name: "t".into(),
+            },
+            kind: ObjectKind::Table,
+            columns: vec![],
+            primary_key: vec![],
+            indexes: vec![],
+            foreign_keys: vec![],
+            row_key: None,
+            has_rowid: false,
+            order_key: vec![],
+            identity: None,
+        };
+        assert_eq!(table_guard(&info, None).unwrap(), None);
+        assert_eq!(table_guard(&info, Some("1")).unwrap(), None);
+        info.identity = Some("1".into());
+        let e = table_guard(&info, None).unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, TABLE_NOT_IDENTIFIED));
+        let e = table_guard(&info, Some("2")).unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, dml::TABLE_REPLACED));
+        assert_eq!(
+            table_guard(&info, Some("1")).unwrap(),
+            Some(TableGuard {
+                object: info.object.clone(),
+                identity: "1".into()
+            })
+        );
+    }
     use crate::driver::query::{FilterOp, Statement};
     use crate::driver::tls::{SslConfig, SslMode};
     use crate::driver::{Canceller, DbObject, ObjectKind, ObjectRef, SortDir};
@@ -6343,6 +6507,7 @@ mod tests {
                 foreign_keys: vec![],
                 row_key: Some(vec!["id".into()]),
                 has_rowid: false,
+                identity: None,
                 order_key: Vec::new(),
             }
         }
@@ -9063,6 +9228,7 @@ mod tests {
                         &items,
                         std::slice::from_ref(&change),
                         confirmed,
+                        None,
                     )
                     .await
                     .unwrap_err();
@@ -9084,7 +9250,7 @@ mod tests {
         // The tab of the database switched to gets as far as the safe mode question.
         let e = fx
             .mgr
-            .changes_apply_on("w1", &TabPlace::new(Some("other"), target), &items, &[change], false)
+            .changes_apply_on("w1", &TabPlace::new(Some("other"), target), &items, &[change], false, None)
             .await
             .unwrap_err();
         assert_eq!(e.kind, ErrorKind::ConfirmationRequired);
@@ -9186,6 +9352,7 @@ mod tests {
                             &items,
                             std::slice::from_ref(&change),
                             confirmed,
+                            None,
                         )
                         .await
                         .map(drop),
@@ -9224,7 +9391,7 @@ mod tests {
         let target = target_of(&fx.mgr, "w1");
         let e = fx
             .mgr
-            .changes_apply_on("w1", &TabPlace::new(database, Some(&target)), &items, &[change], false)
+            .changes_apply_on("w1", &TabPlace::new(database, Some(&target)), &items, &[change], false, None)
             .await
             .unwrap_err();
         assert_eq!(e.kind, ErrorKind::ConfirmationRequired);
@@ -9743,6 +9910,7 @@ mod tests {
                 foreign_keys: vec![],
                 row_key: None,
                 has_rowid: false,
+                identity: None,
                 order_key: Vec::new(),
             })
         }

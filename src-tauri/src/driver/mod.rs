@@ -453,6 +453,24 @@ pub trait Session: SessionBase {
         let _ = probes;
         self.apply(stmts, expect_one).await
     }
+    /// [`Self::apply_probed`] on the table `guard.object`, which must still be the table
+    /// whose `TableInfo::identity` the caller holds (#791): first thing in the transaction,
+    /// before any change, the table is locked against `DROP` / `ALTER` until the transaction
+    /// ends where the engine allows it, and its identity is read again; when it differs or
+    /// the table is gone, everything is rolled back and the result is `Invalid`
+    /// ([`dml::TABLE_REPLACED`]): nothing was written. A failure of that check is a failure
+    /// before any change was sent (`dml::lost_before_sending`). The default, for engines
+    /// whose `TableInfo` names no identity, refuses ([`dml::ROWS_NOT_EDITABLE`]).
+    async fn apply_guarded(
+        &self,
+        stmts: &[Statement],
+        expect_one: &[bool],
+        probes: &[Option<Statement>],
+        guard: &dml::TableGuard,
+    ) -> AppResult<ApplyOutcome> {
+        let _ = (stmts, expect_one, probes, guard);
+        Err(AppError::new(ErrorKind::Invalid, dml::ROWS_NOT_EDITABLE))
+    }
     /// Columns, keys, indexes and foreign keys of a table or view (`NotFound` if absent).
     async fn table_info(&self, obj: &ObjectRef) -> AppResult<TableInfo>;
     /// The `CREATE` statement(s) of a table or view (`NotFound` if absent).
