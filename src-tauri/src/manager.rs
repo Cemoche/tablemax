@@ -80,6 +80,7 @@ use crate::driver::{
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::flags;
 use crate::history::{self, HistoryEntry, NewHistoryEntry};
+use crate::keyring_sweep;
 use crate::import::{self, IMPORT_TTL, ImportPreview, ImportResult, LastPick, PendingImports};
 use crate::mongo_queries::{self, SavedMongoQuery};
 use crate::safety::{self, SafeMode};
@@ -1554,6 +1555,20 @@ impl SessionManager {
     pub async fn ssh_hosts(&self) -> AppResult<Vec<String>> {
         let config = self.ssh_config.clone();
         blocking(move || Ok(config.unwrap_or_else(|| Arc::new(user_config())).aliases())).await
+    }
+
+    /// The daily keyring cleanup (`keyring_sweep`): off the start path, one id at a time under
+    /// the identity lock a save or a delete holds. Never an error: `None` when the task
+    /// itself could not run.
+    pub async fn sweep_keyring(&self) -> Option<keyring_sweep::Report> {
+        let (st, sec, identity) = (self.store.clone(), self.secrets.clone(), self.identity.clone());
+        blocking(move || {
+            Ok(keyring_sweep::sweep_if_due(&st, sec.as_ref(), crate::updates::now_ms(), &keyring_sweep::LIMITS, || {
+                lock_identity(&identity)
+            }))
+        })
+        .await
+        .ok()
     }
 
     pub async fn delete_connection(&self, id: &str) -> AppResult<()> {
