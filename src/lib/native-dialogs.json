@@ -1,0 +1,8 @@
+{
+  "unresponsiveWindow": {
+    "title": "Window Not Responding",
+    "text": "This TableMax window did not answer its close request: it may be busy. Wait for it, or close it now and lose any unsaved changes in it?",
+    "wait": "Wait",
+    "close": "Close Window"
+  }
+}
