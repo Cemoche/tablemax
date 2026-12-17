@@ -228,7 +228,10 @@ function Invoke-Launch([string] $Exe, [int] $Attempt) {
   }
   # Close like a user (WM_CLOSE). close_gate holds the window back until the page has saved
   # its session and answered (window_close_confirmed), or closes it itself after its 2 s
-  # fallback, when the session may be lost; it says which on stderr.
+  # fallback when no page script runs (a blank window, nothing to save); it says which on
+  # stderr. A page script that runs and does not answer is never closed unasked (#795: the app
+  # asks its user natively after close_gate's UNRESPONSIVE_BOUND): the window stays and the
+  # wait below fails.
   $app.Refresh()
   $hwnd = $app.MainWindowHandle
   if ($hwnd -eq [IntPtr]::Zero) { throw 'the main window is gone before the close request' }

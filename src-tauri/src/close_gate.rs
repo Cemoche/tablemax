@@ -1,7 +1,17 @@
 //! Window close handshake, one gate per window (keyed by the window's label). A window's
 //! close is held until its page has flushed its session (event `session-flush-requested`,
 //! sent to that window only and answered by the command `window_close_confirmed`), or until
-//! [`CLOSE_FALLBACK`] elapsed: a stuck or crashed page never blocks closing.
+//! its bound elapsed: a stuck or crashed page never blocks closing.
+//!
+//! The bound depends on whether the window's page script runs (#795; `window_ready` says it
+//! started, a new page load says it is gone, [`CloseGate::page_script_started`]). A window
+//! whose page script does not run (a blank webview, #793) holds nothing to save: it closes
+//! after [`CLOSE_FALLBACK`]. One whose page script runs may only be busy (a long synchronous
+//! task) with pending changes it has not been able to ask about yet: it is never closed
+//! unasked. After [`UNRESPONSIVE_BOUND`] the app asks its user in a native dialog (Rust side,
+//! rfd, no webview permission): wait (the default button, and Escape), or close it now. "Wait"
+//! leaves the close requested (the page may still answer, or ask), and a new close request
+//! starts a new round.
 //!
 //! With pending grid changes the page first asks the user (`window_close_hold`: the
 //! fallback no longer closes), then confirms the close or cancels it
@@ -31,8 +41,76 @@ use std::time::{Duration, Instant};
 /// Event sent to a window when its close is requested (payload: [`FlushPayload`]).
 pub const FLUSH_EVENT: &str = "session-flush-requested";
 
-/// How long the frontend has to confirm (or hold) before the window closes anyway.
+/// How long the frontend has to confirm (or hold) before the window closes anyway, when its
+/// page script does not run (never started, or a new page load since): nothing there can
+/// answer, and nothing there has changes to lose.
 pub const CLOSE_FALLBACK: Duration = Duration::from_secs(2);
+
+/// How long a window whose page script runs has to confirm (or hold) before its user is
+/// asked, natively, whether to close it anyway ([`unresponsive_texts`]). Such a window is
+/// never closed without its page's answer or its user's (#795).
+pub const UNRESPONSIVE_BOUND: Duration = Duration::from_secs(10);
+
+/// The texts of the native dialogs, shared with the frontend's strings (`strings.ts` imports
+/// the same file, as `menu.rs` does with `macos-menu.json`).
+const NATIVE_DIALOGS: &str = include_str!("../../src/lib/native-dialogs.json");
+
+/// The native question about a window that did not answer within [`UNRESPONSIVE_BOUND`]:
+/// title, text, and its two buttons, "wait" (the default, and what Escape answers) and
+/// "close" (the window closes and its unsaved changes are lost).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UnresponsiveTexts {
+    pub title: String,
+    pub text: String,
+    pub wait: String,
+    pub close: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeDialogs {
+    unresponsive_window: UnresponsiveTexts,
+}
+
+/// [`UnresponsiveTexts`], read once from `src/lib/native-dialogs.json` (compiled in; a test
+/// reads it, so it cannot fail at run time).
+pub fn unresponsive_texts() -> &'static UnresponsiveTexts {
+    static TEXTS: std::sync::OnceLock<UnresponsiveTexts> = std::sync::OnceLock::new();
+    TEXTS.get_or_init(|| {
+        serde_json::from_str::<NativeDialogs>(NATIVE_DIALOGS)
+            .expect("src/lib/native-dialogs.json")
+            .unresponsive_window
+    })
+}
+
+/// What the user chose about a window that does not answer ([`CloseTarget::ask_unresponsive`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    /// Close it now ("close" button).
+    Close,
+    /// Keep waiting: the "wait" button, Escape, or the dialog closed otherwise.
+    Wait,
+    /// The question could not be shown (the app's event loop is gone): the window stays.
+    NotShown,
+}
+
+/// The buttons of the native question, "wait" FIRST: rfd makes the first button the default
+/// (macOS NSAlert, Windows TaskDialog `nDefaultButton: 0`), so an Enter typed into the frozen
+/// page just before it shows keeps the window instead of dropping its changes.
+pub fn unresponsive_buttons(texts: &UnresponsiveTexts) -> rfd::MessageButtons {
+    rfd::MessageButtons::OkCancelCustom(texts.wait.clone(), texts.close.clone())
+}
+
+/// What the dialog's result means: only the "close" button closes. Escape and a dialog
+/// closed otherwise come back from rfd as `Cancel` (GTK's delete response, Windows'
+/// `IDCANCEL`; macOS gives Escape to no custom button): they wait.
+pub fn unresponsive_choice(texts: &UnresponsiveTexts, result: &rfd::MessageDialogResult) -> Choice {
+    match result {
+        rfd::MessageDialogResult::Custom(label) if *label == texts.close => Choice::Close,
+        _ => Choice::Wait,
+    }
+}
 
 /// Payload of [`FLUSH_EVENT`] (mirrored by `FlushRequest` in `src/lib/windowClose.ts`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -86,6 +164,31 @@ pub fn answer_notice(label: &str, after: Duration, asked: bool) -> String {
     )
 }
 
+/// The stderr line written when the page script of `label` runs but did not answer its close
+/// request within [`UNRESPONSIVE_BOUND`]: its user is asked (#795). Matches neither the
+/// fallback's line nor the answer's (the smoke tests tell those apart).
+pub fn unresponsive_notice(label: &str) -> String {
+    format!(
+        "tablemax: window {label:?} did not respond to its close request within {}s while its page script runs, its user is asked",
+        UNRESPONSIVE_BOUND.as_secs()
+    )
+}
+
+/// The stderr line written when the question of [`unresponsive_notice`] was answered:
+/// `choice`, `after` the close request.
+pub fn unresponsive_answer_notice(label: &str, choice: Choice, after: Duration) -> String {
+    match choice {
+        Choice::Close => format!(
+            "tablemax: window {label:?} closed by its user {:.2}s after its close request, its page not responding",
+            after.as_secs_f64()
+        ),
+        Choice::Wait => format!("tablemax: window {label:?} kept open by its user, its page not responding"),
+        Choice::NotShown => format!(
+            "tablemax: window {label:?} stays open: the question about its page not responding could not be shown"
+        ),
+    }
+}
+
 /// The stderr line written when the page script of `label` started (`window_ready`, sent by
 /// `main.tsx` before React mounts: the script runs and its calls arrive, nothing more), `after`
 /// the app started. A window whose page never says so has no script running (a blank
@@ -121,6 +224,12 @@ enum Phase {
     Pending,
     /// Close held back while the frontend asks the user: the fallback does not close.
     Held,
+    /// The page script runs but did not answer within [`UNRESPONSIVE_BOUND`]: the user is
+    /// asked natively. The page can still answer (or hold) meanwhile.
+    Unresponsive,
+    /// The user chose to wait for a page that did not answer: the close stays requested (the
+    /// page can still answer or hold), and a new close request starts a new round.
+    Waited,
     /// The real close may go through.
     Allowed,
 }
@@ -145,6 +254,9 @@ struct Gate {
     requested: Instant,
     /// The page held this round's close to ask its user.
     asked: bool,
+    /// The window's page script ran when this round started: its bound is
+    /// [`UNRESPONSIVE_BOUND`] and its user is asked, else [`CLOSE_FALLBACK`] and it closes.
+    script_runs: bool,
 }
 
 #[derive(Debug, Default)]
@@ -158,6 +270,30 @@ struct State {
     terminate: Option<PendingTerminate>,
     /// The last termination id handed out: a deadline only answers its own request.
     last_terminate: u64,
+    /// The windows whose current page script runs (`window_ready` came, no page load since).
+    scripts: std::collections::HashSet<String>,
+}
+
+/// What a round's bound does when it elapses ([`CloseGate::bound_elapsed`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnBound {
+    /// Close the window: its page script does not run. How long after the request.
+    Close(Duration),
+    /// Ask the user: the page script runs but did not answer.
+    Ask,
+    /// Nothing: the round was answered, held, superseded, or is another window's.
+    Nothing,
+}
+
+/// What the user's answer about a page that does not respond does ([`CloseGate::user_answer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnUserAnswer {
+    /// Close the window, this long after its close request.
+    Close(Duration),
+    /// Keep it, its close still requested; this long after the request.
+    Wait(Duration),
+    /// Nothing: the page answered or held meanwhile, or the round is over.
+    Nothing,
 }
 
 /// A termination request of the system told to wait ([`TerminateReply::Later`]).
@@ -183,13 +319,21 @@ impl CloseGate {
     /// The window `label` was asked to close. The only call that starts tracking a window:
     /// `label` is the label of the window Tauri reports the event for.
     pub fn on_close_requested(&self, label: &str) -> CloseDecision {
+        self.close_requested(label).0
+    }
+
+    /// [`Self::on_close_requested`], with the bound of a new round ([`CLOSE_FALLBACK`] or
+    /// [`UNRESPONSIVE_BOUND`], by whether the page script runs).
+    fn close_requested(&self, label: &str) -> (CloseDecision, Duration) {
         let mut s = self.state();
         match s.gates.get(label).map(|g| g.phase) {
-            Some(Phase::Allowed) => CloseDecision::Allow,
-            Some(Phase::Pending) => CloseDecision::Defer { arm: None },
-            None | Some(Phase::Held) => {
+            Some(Phase::Allowed) => (CloseDecision::Allow, Duration::ZERO),
+            // Already waiting for the page, or asking its user: nothing new to send.
+            Some(Phase::Pending | Phase::Unresponsive) => (CloseDecision::Defer { arm: None }, Duration::ZERO),
+            None | Some(Phase::Held | Phase::Waited) => {
                 s.last_round += 1;
                 let round = s.last_round;
+                let script_runs = s.scripts.contains(label);
                 s.gates.insert(
                     label.to_owned(),
                     Gate {
@@ -197,11 +341,25 @@ impl CloseGate {
                         round,
                         requested: Instant::now(),
                         asked: false,
+                        script_runs,
                     },
                 );
-                CloseDecision::Defer { arm: Some(round) }
+                let bound = if script_runs { UNRESPONSIVE_BOUND } else { CLOSE_FALLBACK };
+                (CloseDecision::Defer { arm: Some(round) }, bound)
             }
         }
+    }
+
+    /// The page script of `label` started (`window_ready`): its closes now wait for its answer
+    /// or its user's, never closed unasked by [`CLOSE_FALLBACK`].
+    pub fn page_script_started(&self, label: &str) {
+        self.state().scripts.insert(label.to_owned());
+    }
+
+    /// A new page load started in `label` (`lib.rs`'s `page_started`): no script of it runs
+    /// until its own `window_ready`.
+    pub fn page_script_gone(&self, label: &str) {
+        self.state().scripts.remove(label);
     }
 
     /// The page of `label` asks its user before closing. True when a close of that window
@@ -209,7 +367,7 @@ impl CloseGate {
     /// (nothing pending, or already allowed).
     pub fn hold(&self, label: &str) -> bool {
         match self.state().gates.get_mut(label) {
-            Some(gate) if matches!(gate.phase, Phase::Pending | Phase::Held) => {
+            Some(gate) if matches!(gate.phase, Phase::Pending | Phase::Held | Phase::Unresponsive | Phase::Waited) => {
                 gate.phase = Phase::Held;
                 gate.asked = true;
                 true
@@ -242,7 +400,7 @@ impl CloseGate {
     /// the page answered, and whether it asked its user first.
     fn confirm_answer(&self, label: &str) -> Option<(Duration, bool)> {
         match self.state().gates.get_mut(label) {
-            Some(gate) if matches!(gate.phase, Phase::Pending | Phase::Held) => {
+            Some(gate) if matches!(gate.phase, Phase::Pending | Phase::Held | Phase::Unresponsive | Phase::Waited) => {
                 gate.phase = Phase::Allowed;
                 Some((gate.requested.elapsed(), gate.asked))
             }
@@ -252,26 +410,52 @@ impl CloseGate {
 
     /// The fallback timer of `round` fired for the window `label`. True when the caller must
     /// now close that window: only while that round is still pending there (not held,
-    /// cancelled, confirmed, superseded, or the round of another window).
+    /// cancelled, confirmed, superseded, or the round of another window), and only when the
+    /// page script did not run as the round started ([`Self::bound_elapsed`]).
     pub fn fallback(&self, label: &str, round: u64) -> bool {
-        self.fallback_after(label, round).is_some()
+        matches!(self.bound_elapsed(label, round), OnBound::Close(_))
     }
 
-    /// [`Self::fallback`], with how long after its close request the fallback fired.
-    fn fallback_after(&self, label: &str, round: u64) -> Option<Duration> {
+    /// The bound of `round` elapsed for the window `label`: close it (its page script did not
+    /// run), ask its user (it did), or nothing (the round is no longer pending).
+    pub fn bound_elapsed(&self, label: &str, round: u64) -> OnBound {
         match self.state().gates.get_mut(label) {
             Some(gate) if gate.phase == Phase::Pending && gate.round == round => {
-                gate.phase = Phase::Allowed;
-                Some(gate.requested.elapsed())
+                if gate.script_runs {
+                    gate.phase = Phase::Unresponsive;
+                    OnBound::Ask
+                } else {
+                    gate.phase = Phase::Allowed;
+                    OnBound::Close(gate.requested.elapsed())
+                }
             }
-            _ => None,
+            _ => OnBound::Nothing,
+        }
+    }
+
+    /// The user answered the question about `round` of `label` (`close`: close it now). Acts
+    /// only while that question still stands: a page that answered or held meanwhile wins.
+    pub fn user_answer(&self, label: &str, round: u64, close: bool) -> OnUserAnswer {
+        match self.state().gates.get_mut(label) {
+            Some(gate) if gate.phase == Phase::Unresponsive && gate.round == round => {
+                if close {
+                    gate.phase = Phase::Allowed;
+                    OnUserAnswer::Close(gate.requested.elapsed())
+                } else {
+                    gate.phase = Phase::Waited;
+                    OnUserAnswer::Wait(gate.requested.elapsed())
+                }
+            }
+            _ => OnUserAnswer::Nothing,
         }
     }
 
     /// The window `label` is gone: its gate is dropped. Its late timers and confirmations
     /// find nothing, and a window that carries the label later starts idle.
     pub fn forget(&self, label: &str) {
-        self.state().gates.remove(label);
+        let mut s = self.state();
+        s.gates.remove(label);
+        s.scripts.remove(label);
     }
 
     /// A termination request now waits for its answer: its id. `None` (and `answer` dropped
@@ -317,6 +501,9 @@ impl CloseGate {
 /// What the fallback timer runs when it fires.
 pub type Fallback = Box<dyn FnOnce() + Send>;
 
+/// What the native question about a page that does not respond calls with the user's answer.
+pub type UserAnswer = Box<dyn FnOnce(Choice) + Send>;
+
 /// The window side of the handshake.
 pub trait CloseTarget: Clone + Send + 'static {
     fn gate(&self) -> &CloseGate;
@@ -331,8 +518,21 @@ pub trait CloseTarget: Clone + Send + 'static {
     /// Puts the window in front of its user: unminimised, shown, focused (and the app shown,
     /// where an app can be hidden). Its page is about to ask a question in it.
     fn bring_to_front(&self);
-    /// Runs `fire` once [`CLOSE_FALLBACK`] elapsed, off the event loop.
-    fn after_fallback(&self, fire: Fallback);
+    /// Runs `fire` once `bound` elapsed ([`CLOSE_FALLBACK`] or [`UNRESPONSIVE_BOUND`]), off
+    /// the event loop.
+    fn after_bound(&self, bound: Duration, fire: Fallback);
+    /// Asks the user, natively, whether to close this window whose page does not answer
+    /// ([`unresponsive_texts`]); `answer` is called once. Never blocks.
+    fn ask_unresponsive(&self, answer: UserAnswer);
+    /// Says on stderr that this window's page did not answer within [`UNRESPONSIVE_BOUND`]
+    /// ([`unresponsive_notice`], best effort).
+    fn unresponsive(&self) {
+        notice(&unresponsive_notice(self.label()));
+    }
+    /// Says on stderr what the user answered ([`unresponsive_answer_notice`], best effort).
+    fn user_answered(&self, choice: Choice, after: Duration) {
+        notice(&unresponsive_answer_notice(self.label(), choice, after));
+    }
     /// Says on stderr that the fallback, not the page, closed this window, `after` its close
     /// request ([`fallback_notice`], best effort).
     fn fallback_closed(&self, after: Duration) {
@@ -362,13 +562,13 @@ pub fn on_quit_requested<T: CloseTarget>(target: &T) -> bool {
 }
 
 fn request_close<T: CloseTarget>(target: &T, payload: FlushPayload) -> bool {
-    match target.gate().on_close_requested(target.label()) {
-        CloseDecision::Allow => false,
-        CloseDecision::Defer { arm } => {
+    match target.gate().close_requested(target.label()) {
+        (CloseDecision::Allow, _) => false,
+        (CloseDecision::Defer { arm }, bound) => {
             if let Some(round) = arm {
                 target.request_flush(payload);
                 let t = target.clone();
-                target.after_fallback(Box::new(move || fallback_close(&t, round)));
+                target.after_bound(bound, Box::new(move || fallback_close(&t, round)));
             }
             true
         }
@@ -411,15 +611,43 @@ pub fn cancel_close<T: CloseTarget>(target: &T) -> bool {
     target.gate().cancel(target.label())
 }
 
-/// The fallback timer of `round` fired: closes the window that armed it, only while that
-/// round is still pending there (never while the user is asked, nor for an older round),
-/// then says so on stderr: a close that waited for the fallback is a page that did not
-/// answer. The close comes first: the fallback is the safety net of a frozen page, and
-/// nothing about reporting it may keep the window open.
+/// The bound of `round` elapsed, only while that round is still pending in the window that
+/// armed it (never while the user is asked, nor for an older round). A window whose page
+/// script did not run is closed, then that is said on stderr (the close comes first: the
+/// fallback is the safety net of a blank page, and nothing about reporting it may keep the
+/// window open). One whose page script runs is never closed unasked (#795): it comes to the
+/// front and its user is asked natively; a termination request of the system that waits is
+/// answered "cancel" at once, as when a page asks ([`hold_close`]).
 pub fn fallback_close<T: CloseTarget>(target: &T, round: u64) {
-    if let Some(after) = target.gate().fallback_after(target.label(), round) {
-        target.close();
-        target.fallback_closed(after);
+    match target.gate().bound_elapsed(target.label(), round) {
+        OnBound::Close(after) => {
+            target.close();
+            target.fallback_closed(after);
+        }
+        OnBound::Ask => {
+            target.unresponsive();
+            target.bring_to_front();
+            if let Some(answer) = target.gate().take_terminate(None) {
+                answer(false);
+            }
+            let t = target.clone();
+            target.ask_unresponsive(Box::new(move |choice| user_answered(&t, round, choice)));
+        }
+        OnBound::Nothing => {}
+    }
+}
+
+/// The user answered the question about `round` of `target` ([`fallback_close`]): closes the
+/// window when they chose to and the question still stood, then says so on stderr. A question
+/// that could not be shown keeps the window, as "wait" does (a new close request asks again).
+pub fn user_answered<T: CloseTarget>(target: &T, round: u64, choice: Choice) {
+    match target.gate().user_answer(target.label(), round, choice == Choice::Close) {
+        OnUserAnswer::Close(after) => {
+            target.close();
+            target.user_answered(Choice::Close, after);
+        }
+        OnUserAnswer::Wait(after) => target.user_answered(choice, after),
+        OnUserAnswer::Nothing => {}
     }
 }
 
@@ -494,10 +722,12 @@ pub enum TerminateReply {
 /// cancels the termination (the app stays; a log out or shut down is interrupted).
 pub type TerminateAnswer = Box<dyn FnOnce(bool) + Send>;
 
-/// How long a termination request waits at most. Longer than [`CLOSE_FALLBACK`]: a page that
-/// does not answer is closed by its fallback first, as for ⌘Q. Past it, no window's close got
-/// through and none asked (a close that does not go through): the request is cancelled and
-/// the windows come forward, so a log out is interrupted, never hung, and nothing is dropped
+/// How long a termination request waits at most. Longer than [`CLOSE_FALLBACK`]: a window
+/// whose page script does not run is closed by its fallback first, as for ⌘Q. Shorter than
+/// [`UNRESPONSIVE_BOUND`]: a page that runs but does not answer is never closed unasked
+/// (#795), so the request is cancelled at this deadline and the windows come forward; the
+/// native question about that page follows at its own bound. Past it, no window's close got
+/// through and none asked: a log out is interrupted, never hung, and nothing is dropped
 /// unasked.
 pub const TERMINATE_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -600,11 +830,41 @@ impl<R: tauri::Runtime> CloseTarget for tauri::Window<R> {
         let _ = tauri::Window::show(self);
         let _ = tauri::Window::set_focus(self);
     }
-    fn after_fallback(&self, fire: Fallback) {
+    fn after_bound(&self, bound: Duration, fire: Fallback) {
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(CLOSE_FALLBACK).await;
+            tokio::time::sleep(bound).await;
             fire();
         });
+    }
+    fn ask_unresponsive(&self, answer: UserAnswer) {
+        let texts = unresponsive_texts();
+        // Not attached to the window: the page may still answer and close it while the
+        // question shows, and a late answer then finds no question (`user_answer`).
+        let dialog = rfd::AsyncMessageDialog::new()
+            .set_level(rfd::MessageLevel::Warning)
+            .set_title(&texts.title)
+            .set_description(&texts.text)
+            .set_buttons(unresponsive_buttons(texts));
+        // Shown from the main thread (AppKit and GTK need it) and awaited on a thread of its
+        // own, as tauri-plugin-dialog does; the answer is taken once, also when the event loop
+        // is gone and the closure never runs.
+        let slot = std::sync::Arc::new(Mutex::new(Some(answer)));
+        let take = |slot: &Mutex<Option<UserAnswer>>| slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let shown = slot.clone();
+        let posted = self.run_on_main_thread(move || {
+            let pending = dialog.show();
+            std::thread::spawn(move || {
+                let result = tauri::async_runtime::block_on(pending);
+                if let Some(answer) = take(&shown) {
+                    answer(unresponsive_choice(unresponsive_texts(), &result));
+                }
+            });
+        });
+        if posted.is_err()
+            && let Some(answer) = take(&slot)
+        {
+            answer(Choice::NotShown);
+        }
     }
 }
 
@@ -750,6 +1010,16 @@ mod tests {
         fallback_delays: Arc<Mutex<Vec<Duration>>>,
         /// Each answer of the page, as reported: its delay, whether its user was asked.
         answers: Arc<Mutex<Vec<(Duration, bool)>>>,
+        /// The bound of each armed round, in order.
+        bounds: Arc<Mutex<Vec<Duration>>>,
+        /// Each native question about a page that does not respond, until answered.
+        questions: Arc<Mutex<Vec<Option<UserAnswer>>>>,
+        /// "Did not respond" lines.
+        unresponsive_lines: Arc<AtomicUsize>,
+        /// Each answer of the user, as reported (`Some`: closed after that delay).
+        user_answers: Arc<Mutex<Vec<Option<Duration>>>>,
+        /// Each answer of the user, as reported.
+        choices: Arc<Mutex<Vec<Choice>>>,
     }
 
     impl Default for FakeWindow {
@@ -777,8 +1047,19 @@ mod tests {
         fn bring_to_front(&self) {
             self.fronts.fetch_add(1, Ordering::SeqCst);
         }
-        fn after_fallback(&self, fire: Fallback) {
+        fn after_bound(&self, bound: Duration, fire: Fallback) {
+            self.bounds.lock().unwrap().push(bound);
             self.fallbacks.lock().unwrap().push(Some(fire));
+        }
+        fn ask_unresponsive(&self, answer: UserAnswer) {
+            self.questions.lock().unwrap().push(Some(answer));
+        }
+        fn unresponsive(&self) {
+            self.unresponsive_lines.fetch_add(1, Ordering::SeqCst);
+        }
+        fn user_answered(&self, choice: Choice, after: Duration) {
+            self.user_answers.lock().unwrap().push((choice == Choice::Close).then_some(after));
+            self.choices.lock().unwrap().push(choice);
         }
         fn fallback_closed(&self, after: Duration) {
             self.notices.fetch_add(1, Ordering::SeqCst);
@@ -805,7 +1086,28 @@ mod tests {
                 fronts: Arc::default(),
                 fallback_delays: Arc::default(),
                 answers: Arc::default(),
+                bounds: Arc::default(),
+                questions: Arc::default(),
+                unresponsive_lines: Arc::default(),
+                user_answers: Arc::default(),
+                choices: Arc::default(),
             }
+        }
+        /// The bound of each round armed so far.
+        fn bounds(&self) -> Vec<Duration> {
+            self.bounds.lock().unwrap().clone()
+        }
+        /// How many native questions were asked.
+        fn asked_natively(&self) -> usize {
+            self.questions.lock().unwrap().len()
+        }
+        /// The user answers the `n`-th native question (0-based); true: close the window.
+        fn answer_question(&self, n: usize, close: bool) {
+            self.answer_question_with(n, if close { Choice::Close } else { Choice::Wait });
+        }
+        fn answer_question_with(&self, n: usize, choice: Choice) {
+            let answer = self.questions.lock().unwrap()[n].take().expect("asked, not answered yet");
+            answer(choice);
         }
         /// Another window of the same app: its own label, the app's one gate.
         fn sibling(&self, label: &'static str) -> Self {
@@ -1836,6 +2138,260 @@ mod tests {
         assert_eq!(w.fronted(), 0);
         assert!(terminate_deadline(&gate, id, std::slice::from_ref(&w)));
         assert_eq!(w.fronted(), 1);
+    }
+
+    // ---- #795: a page whose script runs is never closed unasked ----
+
+    #[test]
+    fn a_page_that_never_started_closes_after_the_short_fallback() {
+        // The #793 path: a blank webview, nothing to answer, nothing to lose.
+        let w = FakeWindow::default();
+        assert!(on_close_requested(&w));
+        assert_eq!(w.bounds(), vec![CLOSE_FALLBACK]);
+        w.fire_fallback(0);
+        assert_eq!(w.counts(), (1, 1), "closed by the fallback");
+        assert_eq!(w.notices.load(Ordering::SeqCst), 1, "with the fallback's line");
+        assert_eq!(w.asked_natively(), 0);
+    }
+
+    #[test]
+    fn a_started_page_that_stays_silent_is_not_closed_but_its_user_is_asked() {
+        let w = FakeWindow::default();
+        w.gate.page_script_started(MAIN);
+        assert!(on_close_requested(&w));
+        assert_eq!(w.bounds(), vec![UNRESPONSIVE_BOUND], "not the 2 s fallback");
+        w.fire_fallback(0);
+        assert_eq!(w.counts(), (1, 0), "a busy page with pending edits is not closed unasked");
+        assert_eq!(w.notices.load(Ordering::SeqCst), 0, "no fallback line");
+        assert_eq!(w.unresponsive_lines.load(Ordering::SeqCst), 1);
+        assert_eq!(w.asked_natively(), 1);
+        assert_eq!(w.fronted(), 1, "the window comes forward with the question");
+        // A second click while the question shows sends nothing new.
+        assert!(on_close_requested(&w));
+        assert_eq!(w.counts(), (1, 0));
+        // "Close Window": closed, and said.
+        w.answer_question(0, true);
+        assert_eq!(w.counts(), (1, 1));
+        assert!(matches!(w.user_answers.lock().unwrap()[..], [Some(_)]));
+        assert_eq!(w.gate.on_close_requested(MAIN), CloseDecision::Allow);
+    }
+
+    #[test]
+    fn waiting_keeps_the_window_and_the_page_can_still_answer() {
+        let w = FakeWindow::default();
+        w.gate.page_script_started(MAIN);
+        on_close_requested(&w);
+        w.fire_fallback(0);
+        w.answer_question(0, false);
+        assert_eq!(w.counts(), (1, 0), "kept open");
+        assert!(matches!(w.user_answers.lock().unwrap()[..], [None]));
+        // The page, no longer busy, answers the request it got: the window closes.
+        confirm_close(&w);
+        assert_eq!(w.counts(), (1, 1));
+        assert_eq!(w.answers.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn after_waiting_a_new_close_request_starts_a_new_round() {
+        let w = FakeWindow::default();
+        w.gate.page_script_started(MAIN);
+        on_close_requested(&w);
+        w.fire_fallback(0);
+        w.answer_question(0, false);
+        assert!(on_close_requested(&w), "held again");
+        assert_eq!(w.counts(), (2, 0), "the page is asked again");
+        assert_eq!(w.bounds(), vec![UNRESPONSIVE_BOUND, UNRESPONSIVE_BOUND]);
+        w.fire_fallback(1);
+        assert_eq!(w.asked_natively(), 2, "and so is its user, at the bound");
+        w.answer_question(1, true);
+        assert_eq!(w.counts(), (2, 1));
+    }
+
+    #[test]
+    fn a_page_that_asks_while_the_native_question_shows_wins() {
+        let w = FakeWindow::default();
+        w.gate.page_script_started(MAIN);
+        on_close_requested(&w);
+        w.fire_fallback(0);
+        // The page woke up and asks about its pending changes.
+        assert!(hold_close(&w));
+        w.answer_question(0, true);
+        assert_eq!(w.counts(), (1, 0), "the late native answer closes nothing");
+        assert!(w.user_answers.lock().unwrap().is_empty());
+        // The page's own question decides: kept.
+        assert!(cancel_close(&w));
+        assert_eq!(w.counts(), (1, 0));
+    }
+
+    #[test]
+    fn an_answer_of_an_older_round_does_nothing() {
+        let w = FakeWindow::default();
+        w.gate.page_script_started(MAIN);
+        on_close_requested(&w);
+        w.fire_fallback(0);
+        confirm_close(&w);
+        assert_eq!(w.counts(), (1, 1));
+        w.answer_question(0, true);
+        assert_eq!(w.counts(), (1, 1), "no second close");
+    }
+
+    #[test]
+    fn a_new_page_load_takes_the_short_fallback_again() {
+        // A reload (or a crashed webview loaded again) whose script has not reported in.
+        let w = FakeWindow::default();
+        w.gate.page_script_started(MAIN);
+        w.gate.page_script_gone(MAIN);
+        on_close_requested(&w);
+        assert_eq!(w.bounds(), vec![CLOSE_FALLBACK]);
+        w.fire_fallback(0);
+        assert_eq!(w.counts(), (1, 1));
+        // A destroyed window forgets its script too: a window that reuses the label starts blank.
+        let w = FakeWindow::default();
+        w.gate.page_script_started(MAIN);
+        w.gate.forget(MAIN);
+        on_close_requested(&w);
+        assert_eq!(w.bounds(), vec![CLOSE_FALLBACK]);
+    }
+
+    #[test]
+    fn the_script_of_one_window_does_not_lengthen_another_s_bound() {
+        let w = FakeWindow::default();
+        let other = w.sibling(OTHER);
+        w.gate.page_script_started(MAIN);
+        on_close_requested(&other);
+        assert_eq!(other.bounds(), vec![CLOSE_FALLBACK]);
+    }
+
+    #[test]
+    fn asking_about_a_silent_page_cancels_a_waiting_termination() {
+        // As when a page asks: the system is not kept waiting on a user who may be away.
+        let gate = Arc::new(CloseGate::default());
+        let w = FakeWindow::labelled(MAIN, gate.clone());
+        gate.page_script_started(MAIN);
+        let answers = Arc::new(Mutex::new(Vec::new()));
+        let seen = answers.clone();
+        let reply = terminate_requested(
+            &gate,
+            std::slice::from_ref(&w),
+            true,
+            Box::new(move |ok| seen.lock().unwrap().push(ok)),
+        );
+        assert!(matches!(reply, TerminateReply::Later(_)));
+        w.fire_fallback(0);
+        assert_eq!(*answers.lock().unwrap(), vec![false]);
+        assert!(!gate.terminate_pending());
+        assert_eq!(w.counts(), (1, 0));
+    }
+
+    #[test]
+    fn the_unresponsive_bound_outlasts_the_termination_deadline() {
+        // A log out waits at most TERMINATE_DEADLINE: it is cancelled before the question.
+        assert!(UNRESPONSIVE_BOUND > TERMINATE_DEADLINE);
+        assert!(UNRESPONSIVE_BOUND > CLOSE_FALLBACK);
+        assert!(UNRESPONSIVE_BOUND <= Duration::from_secs(30));
+    }
+
+    #[test]
+    fn unresponsive_lines_match_neither_the_fallback_nor_the_answer() {
+        // The smoke tests tell a close by the fallback and a page's answer apart by these.
+        let after = Duration::from_millis(12_340);
+        for line in [
+            unresponsive_notice(MAIN),
+            unresponsive_answer_notice(MAIN, Choice::Close, after),
+            unresponsive_answer_notice(MAIN, Choice::Wait, after),
+            unresponsive_answer_notice(MAIN, Choice::NotShown, after),
+        ] {
+            assert!(!line.contains("closed by the fallback"), "{line}");
+            assert!(!line.contains("answered its close request"), "{line}");
+            assert!(!line.contains('\n'), "{line}");
+        }
+        assert_eq!(
+            unresponsive_notice(MAIN),
+            "tablemax: window \"main\" did not respond to its close request within 10s while its page script runs, its user is asked"
+        );
+        assert_eq!(
+            unresponsive_answer_notice(MAIN, Choice::Close, after),
+            "tablemax: window \"main\" closed by its user 12.34s after its close request, its page not responding"
+        );
+    }
+
+    #[test]
+    fn the_app_tells_the_gate_when_a_page_script_starts_and_goes() {
+        let commands = include_str!("commands.rs");
+        let ready = &commands[commands.find("pub async fn window_ready").unwrap()..];
+        let ready = &ready[..ready.find("\n}\n").unwrap()];
+        assert!(ready.contains("gate.page_script_started(window.label())"), "{ready}");
+        let lib = include_str!("lib.rs");
+        let started = &lib[lib.find("pub fn page_started").unwrap()..];
+        let started = &started[..started.find("\n}\n").unwrap()];
+        let gone = started.find("gate.page_script_gone(window.label())").expect(started);
+        assert!(gone < started.find("let Some(manager)").unwrap(), "before any early return: {started}");
+    }
+
+    #[test]
+    fn real_window_asks_natively_without_attaching_or_blocking() {
+        let body = real_window_method("ask_unresponsive");
+        assert!(body.contains("rfd::AsyncMessageDialog::new()"), "{body}");
+        assert!(body.contains(".set_buttons(unresponsive_buttons(texts))"), "{body}");
+        assert!(body.contains("self.run_on_main_thread("), "{body}");
+        assert!(body.contains("unresponsive_choice(unresponsive_texts(), &result)"), "{body}");
+        assert!(body.contains("answer(Choice::NotShown)"), "{body}");
+        assert!(!body.contains("set_parent("), "{body}");
+        assert!(!body.contains("blocking"), "{body}");
+    }
+
+    #[test]
+    fn the_question_s_texts_come_from_the_file_the_frontend_shares() {
+        let texts = unresponsive_texts();
+        let file: serde_json::Value = serde_json::from_str(include_str!("../../src/lib/native-dialogs.json")).unwrap();
+        let file = &file["unresponsiveWindow"];
+        assert_eq!(texts.title, file["title"].as_str().unwrap());
+        assert_eq!(texts.text, file["text"].as_str().unwrap());
+        assert_eq!(texts.wait, file["wait"].as_str().unwrap());
+        assert_eq!(texts.close, file["close"].as_str().unwrap());
+        for t in [&texts.title, &texts.text, &texts.wait, &texts.close] {
+            assert!(!t.trim().is_empty());
+        }
+        assert_ne!(texts.wait, texts.close, "the answer is told by its button's label");
+        let strings = include_str!("../../src/lib/strings.ts");
+        assert!(strings.contains("import nativeDialogs from \"./native-dialogs.json\";"));
+    }
+
+    #[test]
+    fn wait_is_the_default_button_and_only_close_closes() {
+        let texts = unresponsive_texts();
+        // rfd makes the first button the default (Enter): it must be "wait".
+        let rfd::MessageButtons::OkCancelCustom(first, second) = unresponsive_buttons(texts) else {
+            panic!("two custom buttons");
+        };
+        assert_eq!((first, second), (texts.wait.clone(), texts.close.clone()));
+        use rfd::MessageDialogResult as R;
+        assert_eq!(unresponsive_choice(texts, &R::Custom(texts.close.clone())), Choice::Close);
+        for waits in [
+            R::Custom(texts.wait.clone()),
+            // Escape, or the dialog closed otherwise (GTK's delete response, Windows' IDCANCEL).
+            R::Cancel,
+            R::Ok,
+            R::Yes,
+            R::No,
+            R::Custom("something else".into()),
+        ] {
+            assert_eq!(unresponsive_choice(texts, &waits), Choice::Wait, "{waits:?}");
+        }
+    }
+
+    #[test]
+    fn a_question_that_cannot_show_keeps_the_window_and_says_so() {
+        let w = FakeWindow::default();
+        w.gate.page_script_started(MAIN);
+        on_close_requested(&w);
+        w.fire_fallback(0);
+        w.answer_question_with(0, Choice::NotShown);
+        assert_eq!(w.counts(), (1, 0), "kept open");
+        assert_eq!(*w.choices.lock().unwrap(), vec![Choice::NotShown], "not reported as the user's choice");
+        // A new close request asks again.
+        on_close_requested(&w);
+        assert_eq!(w.counts(), (2, 0));
     }
 
     /// The body of `fn <name>(&self…)` in the `CloseTarget` of the real window.

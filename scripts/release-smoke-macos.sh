@@ -32,7 +32,11 @@
 #    showed its window and the texts of the dialogs on screen are recorded (info), with a
 #    second screenshot.
 #    A launch that close_gate's fallback closed (its stderr line) is tried once more, with an
-#    info line for the first attempt; the retry falling back too fails.
+#    info line for the first attempt; the retry falling back too fails. Since #795 that
+#    fallback closes only a window whose page script did not run at the close request (a
+#    blank webview); a page that runs and does not answer is never closed unasked (the app
+#    asks its user natively after close_gate's UNRESPONSIVE_BOUND), so its quit does not end
+#    the process and fails the check above.
 #    Last: no crash report in ~/Library/Logs/DiagnosticReports, no Rust panic in the output.
 # 5. The README's `xattr -dr com.apple.quarantine` removes the attribute from the copy.
 # Processes it started are stopped on the way out; the data directory is left in place.
