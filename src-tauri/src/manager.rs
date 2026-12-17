@@ -10717,7 +10717,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let queries = dir.path().join("queries");
         let mgr = manager(&dir, Arc::new(BrokenSecrets)).with_queries_dir(queries.clone());
-        let mut c = cfg(DriverKind::Postgres, PasswordMode::None);
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::Keyring);
         c.id = "c1".into();
         mgr.store.upsert(&c).unwrap();
         mgr.saved_query_write("c1", "q", "select 1").await.unwrap();
@@ -10789,7 +10789,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let queries = dir.path().join("queries");
         let mgr = manager(&dir, Arc::new(BrokenSecrets)).with_queries_dir(queries.clone());
-        let mut c = cfg(DriverKind::Postgres, PasswordMode::None);
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::Keyring);
         c.id = "c1".into();
         mgr.store.upsert(&c).unwrap();
         mgr.saved_query_write("c1", "old", "select 1")
