@@ -1362,6 +1362,25 @@ struct PgColumn {
     comment_literal: Option<String>,
 }
 
+/// `serial` / `bigserial` / `smallserial` for a column whose default is `nextval()` of a
+/// sequence it owns (`owned` lists those columns' names); `None` otherwise.
+fn serial_type(c: &PgColumn, owned: &[String]) -> Option<&'static str> {
+    let nextval = c
+        .info
+        .default
+        .as_deref()
+        .is_some_and(|d| d.starts_with("nextval("));
+    if !nextval || !owned.contains(&c.info.name) {
+        return None;
+    }
+    match c.info.type_name.as_str() {
+        "integer" => Some("serial"),
+        "bigint" => Some("bigserial"),
+        "smallint" => Some("smallserial"),
+        _ => None,
+    }
+}
+
 struct PgIndex {
     info: IndexInfo,
     partial: bool,
@@ -1662,11 +1681,28 @@ impl PgSession {
             return Ok(ddl);
         }
         let columns = self.columns(oid).await?;
+        // Columns whose `nextval()` default is their own sequence (what `serial` creates):
+        // written as `serial`, which makes the sequence again where the DDL is replayed.
+        let owned: Vec<String> = self
+            .client()?
+            .query(
+                "SELECT a.attname::text FROM pg_attribute a \
+                 WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped \
+                 AND a.attidentity = '' \
+                 AND pg_get_serial_sequence($1::oid::regclass::text, a.attname::text) IS NOT NULL",
+                &[&oid],
+            )
+            .await
+            .map_err(map_catalog_err)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
         let mut lines: Vec<String> = columns
             .iter()
             .map(|c| {
-                let mut l = format!("    {} {}", c.quoted, c.info.type_name);
-                if let Some(d) = &c.info.default {
+                let serial = serial_type(c, &owned);
+                let mut l = format!("    {} {}", c.quoted, serial.unwrap_or(&c.info.type_name));
+                if let (None, Some(d)) = (serial, &c.info.default) {
                     l.push_str(&format!(" DEFAULT {d}"));
                 }
                 if !c.info.nullable {

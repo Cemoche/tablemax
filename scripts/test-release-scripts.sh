@@ -1587,6 +1587,37 @@ else
   fail "ci.yml: the Hygiene job installs minisign for these tests"
 fi
 
+# --- end-to-end update test (scripts/update-e2e.sh, update-e2e.yml) -------------------
+
+E2E="$ROOT/scripts/update-e2e.sh"
+printf 'dGVzdCBwdWJsaWMga2V5\n' >"$TMP/e2e.key.pub"
+overlay="$(bash "$E2E" overlay 0.0.2 "$TMP/e2e.key.pub" 2>&1)"
+if [[ "$(jq -c . <<<"$overlay" 2>/dev/null)" == '{"version":"0.0.2","plugins":{"updater":{"pubkey":"dGVzdCBwdWJsaWMga2V5","endpoints":["http://127.0.0.1:8765/latest.json"],"dangerousInsecureTransportProtocol":true}}}' ]]; then
+  ok "update-e2e: the build overlay names the version, the test key and the loopback feed only"
+else
+  fail "update-e2e: the build overlay names the version, the test key and the loopback feed only ($overlay)"
+fi
+expect "update-e2e: overlay refuses a non-version" 1 "is not a version" bash "$E2E" overlay v1 "$TMP/e2e.key.pub"
+expect "update-e2e: feed refuses a directory without the AppImage" 1 "has no TableMax_0.0.2_amd64.AppImage" \
+  bash "$E2E" feed 0.0.2 "$TMP" "$TMP/e2e.key"
+expect "update-e2e: unknown command prints the usage" 2 "run-appimage" bash "$E2E" nope
+e2e_wf="$ROOT/.github/workflows/update-e2e.yml"
+if [[ -f "$e2e_wf" ]] && ! grep -q -E 'secrets\.|^[[:space:]]*environment:' "$e2e_wf"; then
+  ok "update-e2e.yml: no secret and no environment"
+else
+  fail "update-e2e.yml: no secret and no environment"
+fi
+if grep -rq --include='tauri*.conf.json' -i 'dangerous\|127\.0\.0\.1' "$ROOT/src-tauri"; then
+  fail "the committed Tauri configuration has no insecure transport and no loopback endpoint"
+else
+  ok "the committed Tauri configuration has no insecure transport and no loopback endpoint"
+fi
+if [[ "$(job_text build)" == *'grep -a -q TABLEMAX_UPDATE_E2E src-tauri/target/release/tablemax'* ]]; then
+  ok "release.yml: the Linux build checks that the release binary has no update test hook"
+else
+  fail "release.yml: the Linux build checks that the release binary has no update test hook"
+fi
+
 echo
 if [[ $failures -eq 0 ]]; then echo "all release script tests passed"; else
   echo "$failures release script test(s) failed"; exit 1

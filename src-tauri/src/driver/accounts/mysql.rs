@@ -1219,6 +1219,9 @@ pub(crate) async fn detail_capped(
                 for row in all_rows(&rs)? {
                     member_of.push(edge(row)?);
                 }
+                // `APPLICABLE_ROLES` shows what the account is granted, never who it is
+                // granted to: an empty `members` would read as "no account is a member".
+                roles_hidden = true;
             }
             None => roles_hidden = true,
         }
@@ -2267,10 +2270,19 @@ mod tests {
                     false
                 )]
             );
-            assert_eq!(
-                d.limitations,
-                [Limitation::OwnAccountOnly, Limitation::RoutinesHidden]
-            );
+            // MySQL: any account can have members, and `APPLICABLE_ROLES` lists none of
+            // them, so they are said to be hidden, not shown as none. MariaDB: only a role
+            // has members, and the own account is not one.
+            let expected: &[Limitation] = if version == MYSQL {
+                &[
+                    Limitation::OwnAccountOnly,
+                    Limitation::RolesHidden,
+                    Limitation::RoutinesHidden,
+                ]
+            } else {
+                &[Limitation::OwnAccountOnly, Limitation::RoutinesHidden]
+            };
+            assert_eq!(d.limitations, expected);
 
             // Any other account, existing or not, is not shown.
             for other in [
