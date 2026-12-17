@@ -40,8 +40,10 @@ function Get-ReadyReport([double] $Seconds, [int] $Timeout, [int] $WarnAfter, [s
 #   answered       the page answered (flushed its session, confirmed): ok
 #   answered-slow  the same, the window gone at or past the fallback's delay: ok and a warning
 #                  (the time measured the runner, not the page)
-#   fallback       the page script had started but did not answer; close_gate's fallback closed
-#                  the window: FAIL (a page that loses the unsaved-changes question)
+#   fallback       a page script started at some point, yet close_gate's fallback closed the
+#                  window: FAIL. Since #795 the fallback closes only a window whose page script
+#                  did not run at the close request (it started after it, or a new page load
+#                  replaced it), never a page that runs: either way not a clean close
 #   blank          no page script ever started and the fallback closed the window: nothing ran
 #                  to answer, nothing was there to ask about (info; the caller retries once)
 #   nolines        none of the close lines: FAIL at once (stderr not captured, an old build, or

@@ -124,6 +124,7 @@ use super::meta::{
 };
 use super::query::{SqlParam, Statement, is_binary};
 use super::readonly::MYSQL_ROLLBACK;
+use super::retry;
 use super::sql::{qualified, quote_ident};
 use super::tls::{
     SslConfig, SslMode, TlsState, certificate_error, load_files, native_roots, off_runtime,
@@ -144,9 +145,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a statement that returned while a `KILL QUERY` was in flight waits for it
 /// (see [`MyCanceller::delivered`]).
 const KILL_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
-/// A grid commit's `COMMIT`: a plain one follows the session's `completion_type`, which can
+/// A grid commit's (and a bulk import's) `COMMIT`: a plain one follows the session's `completion_type`, which can
 /// open a new transaction at once (`CHAIN`) or close the session (`RELEASE`) (#820).
-const COMMIT_NO_CHAIN: &str = "COMMIT AND NO CHAIN NO RELEASE";
+pub(super) const COMMIT_NO_CHAIN: &str = "COMMIT AND NO CHAIN NO RELEASE";
 const BINARY_CHARSET: u16 = 63;
 const HIDDEN_SCHEMAS: [&str; 4] = ["mysql", "information_schema", "performance_schema", "sys"];
 /// Session variable holding the SQL of a parameterized statement, and the statement name.
@@ -327,6 +328,11 @@ impl Canceller for MyCanceller {
     }
 }
 
+/// `sql` on an established session, its result dropped; the error mapped
+/// ([`map_err`]). What [`retry::until_through`] sends.
+async fn drop_on(conn: &mut Conn, sql: &str) -> AppResult<()> {
+    conn.query_drop(sql).await.map_err(|e| map_err(&e, true))
+}
 /// Server refusals met while connecting, by number (the text follows `lc_messages`, and the
 /// two servers number differently, so the union of both lists): none of them is fixed by a
 /// password, so they are `Connection`, not `Query` (nor `Auth`: no password prompt).
@@ -2199,8 +2205,8 @@ impl MySession {
     /// Neither the bound values (user data) nor the statement outlive a [`Self::run_prepared`]:
     /// cleared in one round trip (the variables first: a failed `DEALLOCATE` cannot skip
     /// them). `run_bound` runs it once the statement's cancel settled, so no `KILL QUERY`
-    /// is aimed at it (`apply` after each statement of its transaction); retried once for
-    /// one that still landed. Best effort.
+    /// is aimed at it (`apply` after each statement of its transaction); sent again while
+    /// a `KILL QUERY` still refuses it ([`retry::until_through`]). Best effort.
     async fn clear_prepared(conn: &mut Conn, params: usize, prepared: bool) {
         let clear: Vec<String> = std::iter::once(SQL_VAR.to_string())
             .chain(param_vars(params))
@@ -2210,13 +2216,7 @@ impl MySession {
         if prepared {
             sql.push_str(&format!("; DEALLOCATE PREPARE {STMT_NAME}"));
         }
-        for _ in 0..2 {
-            match conn.query_drop(sql.as_str()).await {
-                Ok(()) => return,
-                Err(e) if map_err(&e, true).kind == ErrorKind::ConnectionLost => return,
-                Err(_) => {}
-            }
-        }
+        let _ = retry::until_through(conn, &sql, |c, t| Box::pin(drop_on(c, t))).await;
     }
 
     /// Runs `sql` and reads everything it sends: every result set in order, then its final
@@ -2478,18 +2478,19 @@ impl MySession {
         let out = self
             .apply_tx(conn, json_cache, stmts, expect_one, my_seq)
             .await;
+        // The transaction is over: no cancel is aimed at the restore (#815).
+        self.stop_cancels(my_seq).await;
         let restore = format!(
             "SET SESSION innodb_lock_wait_timeout = {LOCK_WAIT_VAR}, {LOCK_WAIT_VAR} = NULL"
         );
-        // Retried once: a late `KILL QUERY` may interrupt the first attempt.
-        for _ in 0..2 {
-            if self.lost.load(Ordering::SeqCst) {
-                break;
-            }
-            match conn.query_drop(restore.as_str()).await {
-                Ok(()) => break,
-                Err(e) => self.note_loss(&live(e)),
-            }
+        if !self.lost.load(Ordering::SeqCst)
+            && let Err(e) =
+                retry::until_through(conn, &restore, |c, t| Box::pin(drop_on(c, t))).await
+        {
+            // Not restored: the session would keep the commit's short lock wait for the
+            // user's later statements. Lost, so `apply` drops the connection.
+            self.note_loss(&e);
+            self.lost.store(true, Ordering::SeqCst);
         }
         out
     }
@@ -2536,7 +2537,7 @@ impl MySession {
                 result = Err(AppError::new(ErrorKind::Cancelled, "query cancelled"));
             }
             if let Err(halt) = dml::record(i, expect_one[i], result, &mut affected) {
-                self.rollback(conn).await;
+                self.rollback(conn, my_seq).await;
                 return halt.into_result();
             }
         }
@@ -2544,25 +2545,35 @@ impl MySession {
             Ok(()) => Ok(dml::applied(affected)),
             Err(e) => {
                 let err = live(e);
-                self.rollback(conn).await;
+                self.rollback(conn, my_seq).await;
                 dml::commit_failed(affected, err)
             }
         }
     }
 
-    /// Retried once (a `KILL QUERY` that arrived late may interrupt the first attempt). An
-    /// open transaction must never outlive `apply`: if both attempts fail the session is
-    /// flagged lost, and `apply` then drops the connection (the server aborts the
-    /// transaction).
-    async fn rollback(&self, conn: &mut Conn) {
-        for _ in 0..2 {
-            match conn.query_drop(MYSQL_ROLLBACK).await {
-                Ok(()) => return,
-                Err(e) if map_err(&e, true).kind == ErrorKind::ConnectionLost => break,
-                Err(_) => {}
-            }
+    /// Ends `apply`'s transaction. Its statements are over, so cancels stop first
+    /// ([`Self::stop_cancels`]): the manager re-sends its cancel until `apply` returns, and
+    /// nothing is left for it to stop (#815; MySQL 8.4 and MariaDB 11.4 do not refuse a
+    /// `ROLLBACK` for a `KILL QUERY`, see [`retry`]). A `ROLLBACK` refused as cancelled all
+    /// the same is sent again ([`retry::until_through`]). An open transaction must never
+    /// outlive `apply`: when the `ROLLBACK` does not get through, the session is flagged
+    /// lost and `apply` drops the connection (the server aborts the transaction).
+    async fn rollback(&self, conn: &mut Conn, my_seq: u64) {
+        self.stop_cancels(my_seq).await;
+        let sent =
+            retry::until_through(conn, MYSQL_ROLLBACK, |c, t| Box::pin(drop_on(c, t))).await;
+        if sent.is_err() {
+            self.lost.store(true, Ordering::SeqCst);
         }
-        self.lost.store(true, Ordering::SeqCst);
+    }
+
+    /// Statement sequence `seq` sends nothing more a cancel should stop (only what ends
+    /// it: `ROLLBACK`, settings put back): `running` is cleared, so a cancel sends no
+    /// `KILL QUERY` any more, and one already on its way is waited for (bounded) before
+    /// anything else is sent. Whether a `KILL QUERY` was delivered for `seq`.
+    async fn stop_cancels(&self, seq: u64) -> bool {
+        self.canceller.running.store(false, Ordering::SeqCst);
+        self.canceller.delivered(seq).await
     }
 
     /// Bound-parameter metadata query under the connection lock.
@@ -2912,9 +2923,22 @@ struct MyIndex {
 // other table (`r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA`), even when that column has a
 // constant of its own (#523). MySQL 8 reads its data dictionary through indexes either way.
 
-/// Tables and views of a database (`list_objects`).
+/// Tables and views of a database (`list_objects`). The reader keeps `BASE TABLE`,
+/// MariaDB's `SYSTEM VERSIONED` (a table with history, #545) and `VIEW`; a sequence, a
+/// temporary table (MariaDB 11.2+ lists the session's own) and anything else stays out.
 const LIST_OBJECTS_SQL: &str = "SELECT CAST(TABLE_NAME AS CHAR), CAST(TABLE_TYPE AS CHAR) \
      FROM information_schema.TABLES WHERE TABLE_SCHEMA = ?";
+
+/// What the object list and the completion catalog show for a `TABLE_TYPE`: a table for a
+/// base or a system-versioned table, a view; `None` for anything else (`SEQUENCE`,
+/// `TEMPORARY`, `TEMPORARY SEQUENCE`, `SYSTEM VIEW`).
+fn listed_kind(table_type: &str) -> Option<ObjectKind> {
+    match table_type {
+        "BASE TABLE" | "SYSTEM VERSIONED" => Some(ObjectKind::Table),
+        "VIEW" => Some(ObjectKind::View),
+        _ => None,
+    }
+}
 
 /// The server's row estimate of one table (`count_rows`); NULL for a view.
 const TABLE_ROWS_SQL: &str = "SELECT TABLE_ROWS FROM information_schema.TABLES \
@@ -2924,13 +2948,14 @@ const TABLE_ROWS_SQL: &str = "SELECT TABLE_ROWS FROM information_schema.TABLES \
 /// (its type, no column), then one for each of its columns, in definition order. A union,
 /// not `TABLES LEFT JOIN COLUMNS` (which kept objects without columns, such as a view whose
 /// base table was dropped): MariaDB read the columns of every database for the inner side
-/// of that join. `COLUMNS` also lists the columns of objects that are neither a table nor a
-/// view (sequences, system-versioned tables): the reader drops those.
+/// of that join. Tables are `BASE TABLE`s and MariaDB's system-versioned tables (#545; their
+/// implicit `ROW_START` / `ROW_END` are not in `COLUMNS`). `COLUMNS` also lists the columns
+/// of objects that are neither a table nor a view (sequences): the reader drops those.
 const CATALOG_SQL: &str = "SELECT CAST(TABLE_NAME AS CHAR) AS t, CAST(TABLE_TYPE AS CHAR) AS ty, \
      NULL AS c, NULL AS ct, 0 AS pos \
      FROM information_schema.TABLES \
      WHERE TABLE_SCHEMA = ? AND BINARY TABLE_SCHEMA = BINARY ? \
-     AND TABLE_TYPE IN ('BASE TABLE', 'VIEW') \
+     AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED', 'VIEW') \
      UNION ALL \
      SELECT CAST(TABLE_NAME AS CHAR), NULL, CAST(COLUMN_NAME AS CHAR), \
      CAST(COLUMN_TYPE AS CHAR), ORDINAL_POSITION \
@@ -3075,10 +3100,45 @@ fn fk_can_use(i: &IndexInfo, usable: &[String], need: &FkNeed, strict: bool) -> 
             .all(|(u, c)| u.eq_ignore_ascii_case(c))
 }
 
-/// Functions and procedures of a database (`list_routines`).
+/// Functions and procedures of a database (`list_routines`), sorted by the reader
+/// ([`routines_of`]). No `ORDER BY`: with one (a filesort), MariaDB 11.4 fills `ROUTINES`
+/// from every row of `mysql.proc`; without, it reads that database's rows only, through the
+/// key of `mysql.proc` (#545, measured with the `Handler_read_%` counters; 10.11.2 is the
+/// first version that looks the database up at all, older ones read every row either way).
+/// MySQL 8 reads its data dictionary through an index either way.
 const ROUTINES_SQL: &str = "SELECT CAST(ROUTINE_NAME AS CHAR), CAST(ROUTINE_TYPE AS CHAR) \
-     FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ? \
-     ORDER BY ROUTINE_NAME";
+     FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ?";
+
+/// The routines of `db` from the rows of [`ROUTINES_SQL`] (name, `ROUTINE_TYPE`): a
+/// `PROCEDURE` is a procedure, anything else a function, as before #545 (MariaDB's
+/// `PACKAGE` and `PACKAGE BODY` too: #701). Sorted by name
+/// without regard to case, as `ORDER BY ROUTINE_NAME` did under the view's case-insensitive
+/// collation, then exactly, then procedures after functions: the same order whatever order
+/// the server sends.
+fn routines_of(db: &str, rows: Vec<(String, String)>) -> Vec<DbRoutine> {
+    let mut out: Vec<DbRoutine> = rows
+        .into_iter()
+        .map(|(name, ty)| DbRoutine {
+            schema: Some(db.to_string()),
+            name,
+            kind: if ty.eq_ignore_ascii_case("PROCEDURE") {
+                RoutineKind::Procedure
+            } else {
+                RoutineKind::Function
+            },
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| {
+                matches!(a.kind, RoutineKind::Procedure).cmp(&matches!(b.kind, RoutineKind::Procedure))
+            })
+    });
+    out
+}
 
 /// What a bound parameter of a [`one_database_reads`] statement is.
 #[doc(hidden)]
@@ -3169,6 +3229,64 @@ mod one_database_reads_tests {
             assert_eq!(fk.matches(part).count(), 1, "{part}");
         }
         assert_eq!(CATALOG_SQL.matches("JOIN").count(), 0);
+    }
+
+    /// #545: an `ORDER BY` on `ROUTINES` makes MariaDB read every row of `mysql.proc`.
+    #[test]
+    fn routines_read_is_not_sorted_by_the_server() {
+        for version in VERSIONS {
+            for (name, sql, _) in one_database_reads(version) {
+                if sql.contains("information_schema.ROUTINES") {
+                    assert!(!sql.contains("ORDER BY"), "{name}: {sql}");
+                }
+            }
+        }
+    }
+
+    /// The catalog and the object list keep tables (base and system-versioned) and views,
+    /// nothing else (#545).
+    #[test]
+    fn listed_kinds() {
+        assert_eq!(listed_kind("BASE TABLE"), Some(ObjectKind::Table));
+        assert_eq!(listed_kind("SYSTEM VERSIONED"), Some(ObjectKind::Table));
+        assert_eq!(listed_kind("VIEW"), Some(ObjectKind::View));
+        for other in ["SEQUENCE", "TEMPORARY", "TEMPORARY SEQUENCE", "SYSTEM VIEW", ""] {
+            assert_eq!(listed_kind(other), None, "{other}");
+        }
+        assert!(CATALOG_SQL.contains("TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED', 'VIEW')"));
+    }
+
+    /// Server types to the contract's kinds, and one order whatever order the rows come in.
+    #[test]
+    fn routines_mapped_and_sorted() {
+        let row = |n: &str, t: &str| (n.to_string(), t.to_string());
+        let rows = vec![
+            row("b_proc", "PROCEDURE"),
+            row("Same", "PROCEDURE"),
+            row("a_func", "FUNCTION"),
+            row("same", "FUNCTION"),
+            row("Same", "FUNCTION"),
+            row("lower", "procedure"),
+        ];
+        let want = [
+            ("a_func", RoutineKind::Function),
+            ("b_proc", RoutineKind::Procedure),
+            ("lower", RoutineKind::Procedure),
+            ("Same", RoutineKind::Function),
+            ("Same", RoutineKind::Procedure),
+            ("same", RoutineKind::Function),
+        ];
+        let mut reversed = rows.clone();
+        reversed.reverse();
+        for input in [rows, reversed] {
+            let got = routines_of("db", input);
+            let got: Vec<(&str, RoutineKind)> =
+                got.iter().map(|r| (r.name.as_str(), r.kind)).collect();
+            assert_eq!(got, want);
+        }
+        assert!(routines_of("db", vec![row("f", "FUNCTION")])
+            .iter()
+            .all(|r| r.schema.as_deref() == Some("db")));
     }
 }
 
@@ -4081,11 +4199,7 @@ impl SessionBase for MySession {
         let mut out: Vec<DbObject> = rows
             .into_iter()
             .filter_map(|(name, ty)| {
-                let kind = match ty.as_str() {
-                    "BASE TABLE" => ObjectKind::Table,
-                    "VIEW" => ObjectKind::View,
-                    _ => return None,
-                };
+                let kind = listed_kind(&ty)?;
                 Some(DbObject {
                     schema: Some(db.clone()),
                     name,
@@ -4153,11 +4267,9 @@ impl SessionBase for MySession {
         for (table, ty, column, col_type, _position) in rows {
             match (ty, column) {
                 (Some(ty), _) => {
-                    let kind = if ty == "VIEW" {
-                        ObjectKind::View
-                    } else {
-                        ObjectKind::Table
-                    };
+                    // The statement lists nothing else; a type it does not know is a table,
+                    // as before.
+                    let kind = listed_kind(&ty).unwrap_or(ObjectKind::Table);
                     listed = Some((table.clone(), kind));
                     grouped.push((table, kind, None));
                 }
@@ -4375,18 +4487,7 @@ impl Session for MySession {
         let rows: Vec<(String, String)> = self
             .exec_rows(ROUTINES_SQL, (db.clone(),))
             .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(name, ty)| DbRoutine {
-                schema: Some(db.clone()),
-                name,
-                kind: if ty.eq_ignore_ascii_case("PROCEDURE") {
-                    RoutineKind::Procedure
-                } else {
-                    RoutineKind::Function
-                },
-            })
-            .collect())
+        Ok(routines_of(&db, rows))
     }
 
     async fn stream_rows(&self, stmt: &Statement, out: super::RowSender) -> AppResult<u64> {
@@ -4420,6 +4521,7 @@ impl Session for MySession {
 
 /// Structure editing: `ddl_context` and `apply_ddl` (`mysql/structure.rs`).
 mod structure;
+pub(crate) use structure::fragment_refusal as structure_fragment_refusal;
 pub use structure::{
     AUTOCOMMIT_OFF, DDL_SYSTEM_TABLE, EMPTY_STRING_MODE, MSSQL_MODE, NOT_THIS_TABLE, NOT_UTF8,
     TABLE_IN_USE,
@@ -4806,8 +4908,8 @@ mod bulk {
     use mysql_async::{Error as MyError, Row, Value};
 
     use super::{
-        CONNECT_TIMEOUT, Inner, Modes, MySession, absorb_reread, from_rows, map_err,
-        read_session_modes, refusal, unsafe_client_charset,
+        CONNECT_TIMEOUT, Inner, Modes, MySession, absorb_reread, drop_on, from_rows, map_err,
+        read_session_modes, refusal, retry, unsafe_client_charset,
     };
     use crate::driver::Dialect;
     use crate::driver::bulk::{
@@ -5122,6 +5224,17 @@ mod bulk {
                 let _ = tokio::time::timeout(CONNECT_TIMEOUT, conn.disconnect()).await;
             }
         }
+
+        /// Held: `running` cleared and a `KILL QUERY` on its way waited for, so none
+        /// lands on the `ROLLBACK`. Back on: the same sequence, so a cancel asked for
+        /// this call (the manager keeps re-sending it) stops the diagnosis' statements.
+        async fn cancels(&mut self, on: bool) {
+            if on {
+                self.session.canceller.running.store(true, Ordering::SeqCst);
+            } else {
+                self.session.stop_cancels(self.my_seq).await;
+            }
+        }
     }
 
     impl MySession {
@@ -5200,30 +5313,24 @@ mod bulk {
         }
 
         /// Puts back the session's own lock wait and `sql_mode`, then re-reads its state.
-        /// Retried once: a late `KILL QUERY` may interrupt the first attempt.
+        /// Sent again while a late `KILL QUERY` refuses it ([`retry::until_through`]).
         async fn restore_session(&self, inner: &mut Inner) {
             let restore = format!(
                 "SET SESSION innodb_lock_wait_timeout = {SAVED_LOCK_WAIT}, \
                  SESSION sql_mode = {SAVED_SQL_MODE}, \
                  {SAVED_LOCK_WAIT} = NULL, {SAVED_SQL_MODE} = NULL"
             );
-            let mut restored = false;
-            for _ in 0..2 {
-                if self.lost.load(Ordering::SeqCst) {
-                    return;
-                }
-                let Some(conn) = inner.conn.as_mut() else {
-                    return;
-                };
-                match conn.query_drop(restore.as_str()).await {
-                    Ok(()) => {
-                        restored = true;
-                        break;
-                    }
-                    Err(e) => self.note_loss(&map_err(&e, true)),
-                }
+            if self.lost.load(Ordering::SeqCst) {
+                return;
             }
-            if !restored {
+            let Some(conn) = inner.conn.as_mut() else {
+                return;
+            };
+            let sent = retry::until_through(conn, &restore, |c, t| Box::pin(drop_on(c, t))).await;
+            if let Err(e) = &sent {
+                self.note_loss(e);
+            }
+            if sent.is_err() {
                 // The session would keep the import's strict mode and lock wait: it is
                 // not the session the caller had any more.
                 self.lost.store(true, Ordering::SeqCst);

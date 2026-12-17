@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { SettingsDialog } from "./features/settings/SettingsDialog";
 import { useFontShortcuts } from "./features/settings/useFontShortcuts";
+import { UpdateDialog } from "./features/updates/UpdateDialog";
+import { UpdateQuestion } from "./features/updates/UpdateQuestion";
 import { installBrowserKeyGuard, installContextMenuGuard } from "./lib/browserDefaults";
 import { useAction } from "./lib/keymap";
 import { isWindows } from "./lib/platform";
@@ -10,6 +12,7 @@ import { ConnectionForm } from "./features/connections/ConnectionForm";
 import { ImportDialog } from "./features/connections/ImportDialog";
 import { ConnectionList } from "./features/connections/ConnectionList";
 import { RepairNotice } from "./features/connections/RepairNotice";
+import { DataFolderNotice } from "./features/connections/DataFolderNotice";
 import { SessionSkippedNotice } from "./features/chrome/SessionSkippedNotice";
 import { WelcomePane } from "./features/connections/WelcomePane";
 import { flowPrompts, flowTarget, lowersSsl, useConnectFlow } from "./features/connections/useConnectFlow";
@@ -34,6 +37,7 @@ import { tabStops } from "./lib/useModalFocus";
 import { useConnections } from "./stores/connections";
 import { useFlags } from "./stores/flags";
 import { restoreSession, startSessionAutosave } from "./stores/session";
+import { useUpdates } from "./stores/updates";
 import { useWorkspaces } from "./stores/workspaces";
 
 type View = "connections" | "workspace";
@@ -198,7 +202,11 @@ function App() {
   // Mod+, opens the settings (a modifier combo, so it is fine while typing; not over a modal).
   useAction("settings.open", () => setSettingsOpen(true));
   // The macOS menu's "Settings…" (event `menu-action`): the same action, by its id.
-  useMenuActions({ "settings.open": () => setSettingsOpen(true) });
+  // "Check for Updates…" of the same menu: a manual check, answered in the update dialog.
+  useMenuActions({
+    "settings.open": () => setSettingsOpen(true),
+    "updates.check": () => void useUpdates.getState().checkNow({ dialog: true }),
+  });
   // The gears of the toolbar (connections screen) and of the sidebar footer.
   useOnRequest(
     useChrome((s) => s.settingsRequest),
@@ -296,7 +304,7 @@ function App() {
         void open(cfg, null, null, err);
         return;
       }
-      const message = isHostKeyChanged(err) ? strings.ssh.hostKeyChanged(err.message, err.host) : err.message;
+      const message = isHostKeyChanged(err) ? strings.ssh.hostKeyChanged(err.message, err.host, err.offending) : err.message;
       setConnectError({ connectionId, message });
     }
   };
@@ -329,6 +337,8 @@ function App() {
         connectError={shownConnectError}
         onEditConnection={(cfg) => showForm(cfg)}
       />
+      {/* Above every view: a data folder that cannot be written is said at start (#593). */}
+      <DataFolderNotice />
       <SessionSkippedNotice />
       <div className="flex min-h-0 flex-1">
         {workspaces.length > 0 && (
@@ -409,6 +419,9 @@ function App() {
         )}
       </div>
       {settingsOpen && <SettingsDialog onClose={() => setSettingsOpen(false)} />}
+      {/* After the settings: an update found by their Check Now shows above them. */}
+      <UpdateQuestion />
+      <UpdateDialog />
       {importDialog && <ImportDialog onClose={() => setImportDialog(false)} />}
       <ReconnectConfirm />
       <QueryTabConnectConfirm />

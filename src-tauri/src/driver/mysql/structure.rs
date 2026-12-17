@@ -68,8 +68,8 @@ use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Error as MyError, Row};
 
 use super::{
-    Inner, Modes, MySession, Tok, absorb_reread, extra_generated, extra_has, from_rows, lex,
-    map_err, refusal, unsafe_client_charset,
+    Inner, Modes, MySession, Tok, absorb_reread, drop_on, extra_generated, extra_has, from_rows,
+    lex, map_err, refusal, retry, unsafe_client_charset,
 };
 use crate::driver::ddl::mysql::{MyColumnDef, MyContext, unquote_mariadb_default};
 use crate::driver::ddl::{
@@ -759,6 +759,36 @@ fn clause_refusal(
     Some(UNKNOWN_CLAUSE)
 }
 
+/// Whether a top-level word of a column definition is an option the plan never writes
+/// there: the one rule of [`definition_refusal`] (commit) and of [`fragment_refusal`]
+/// (preview).
+fn denied_word(word: &str) -> bool {
+    DEFINITION_DENIED.contains(&word)
+}
+
+/// What [`shape_refusal`] would refuse in `text` as a typed type or default: a top-level
+/// word of [`DEFINITION_DENIED`], or a `CHECK` (the plan writes `NULL` / `NOT NULL` after
+/// a typed type and more after a default, so the one `CHECK` [`definition_refusal`] takes,
+/// last in the definition, can never come from a fragment). Read under every sql_mode
+/// quoting the session may have, since the fragment check does not know it; `ddl::fragment`
+/// asks it, so a preview refuses what the commit would (#606).
+pub(crate) fn fragment_refusal(text: &str) -> Option<&'static str> {
+    for mode in ["", "NO_BACKSLASH_ESCAPES", "ANSI_QUOTES", "ANSI_QUOTES,NO_BACKSLASH_ESCAPES"] {
+        let clauses = match top_level(text, Modes::from_sql_mode(mode)) {
+            Ok(clauses) => clauses,
+            Err(why) => return Some(why),
+        };
+        let refused = clauses
+            .iter()
+            .flat_map(|(_, words)| words)
+            .any(|w| denied_word(w) || w == "CHECK");
+        if refused {
+            return Some(OPTION_REFUSED);
+        }
+    }
+    None
+}
+
 /// A column definition the plan writes: no top-level word of [`DEFINITION_DENIED`], and a
 /// `CHECK` only as MariaDB's JSON check of the column itself, last (`column`: its final
 /// quoted name; an added column gets none).
@@ -767,7 +797,7 @@ fn definition_refusal(
     words: &[String],
     column: Option<&str>,
 ) -> Option<&'static str> {
-    if definition.is_empty() || words.iter().any(|w| DEFINITION_DENIED.contains(&w.as_str())) {
+    if definition.is_empty() || words.iter().any(|w| denied_word(w)) {
         return Some(OPTION_REFUSED);
     }
     let checks = words.iter().filter(|w| *w == "CHECK").count();
@@ -1702,6 +1732,9 @@ impl MySession {
             }
             Err(e) => Err(e),
         };
+        // Nothing a cancel should stop is sent any more: a `KILL QUERY` could only refuse
+        // the restore (#815). `structure_apply` ends the sequence again (a no-op then).
+        self.end_sequence(seq).await;
         self.restore_lock_wait(conn, state.lock_wait_timeout).await;
         out
     }
@@ -1749,23 +1782,21 @@ impl MySession {
         })
     }
 
-    /// Puts the session's own `lock_wait_timeout` back, retried once (a late `KILL QUERY`
-    /// may interrupt the first attempt). A session that keeps the short bound would make
-    /// every later statement of the user's fail early on a lock: when both attempts fail it
-    /// is marked lost, and `structure_apply` drops its connection.
+    /// Puts the session's own `lock_wait_timeout` back, sent again while a late `KILL QUERY`
+    /// refuses it ([`retry::until_through`]). A session that keeps the short bound would
+    /// make every later statement of the user's fail early on a lock: when it does not get
+    /// through it is marked lost, and `structure_apply` drops its connection.
     async fn restore_lock_wait(&self, conn: &mut Conn, secs: u64) {
-        let sql = format!("SET SESSION lock_wait_timeout = {secs}");
-        for _ in 0..2 {
-            if self.lost.load(Ordering::SeqCst) {
-                return;
-            }
-            match conn.query_drop(sql.as_str()).await {
-                Ok(()) => return,
-                Err(e) if map_err(&e, true).kind == ErrorKind::ConnectionLost => break,
-                Err(_) => {}
-            }
+        if self.lost.load(Ordering::SeqCst) {
+            return;
         }
-        self.lost.store(true, Ordering::SeqCst);
+        let sql = format!("SET SESSION lock_wait_timeout = {secs}");
+        if retry::until_through(conn, &sql, |c, t| Box::pin(drop_on(c, t)))
+            .await
+            .is_err()
+        {
+            self.lost.store(true, Ordering::SeqCst);
+        }
     }
 }
 

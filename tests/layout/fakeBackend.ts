@@ -23,6 +23,13 @@ export interface FakeScenario {
   openErrors?: Record<string, { kind: string; message: string; host?: string }>;
   /** Error message of `table_page` (a long one, to see where it wraps). */
   pageError?: string | null;
+  /** `data_folder_notice` answer (#593): `null` (the default) is a writable data folder. */
+  dataFolder?: { problem: string; folder: string } | null;
+  /**
+   * Updates (distribution plan, Task 13): `askNow` asks the question of the second launch;
+   * `available` is what a manual check finds (`null`, the default: up to date).
+   */
+  updates?: { askNow?: boolean; available?: Record<string, unknown> | null };
 }
 
 export const FAKE_MARKER = "tablemax-layout-fake-backend";
@@ -55,6 +62,7 @@ export function installFakeBackend(scenario: FakeScenario): void {
     interfaceScale: 1,
     dataFontSize: 13,
     useSystemTitleBar: false,
+    updateCheck: "ask",
     ...(s.settings ?? {}),
   };
   const connections: Json[] = (s.connections ?? []).map((c) => ({ ...c }));
@@ -154,6 +162,17 @@ export function installFakeBackend(scenario: FakeScenario): void {
     "plugin:event|unlisten": () => null,
     // Connections
     connections_list: () => connections,
+    data_folder_notice: () => s.dataFolder ?? null,
+    // Updates: no request is ever made by the fake.
+    update_status: () => ({
+      policy: settings.updateCheck,
+      lastCheck: null,
+      askNow: s.updates?.askNow === true,
+      currentVersion: "0.0.0-layout",
+    }),
+    update_check: () => s.updates?.available ?? null,
+    update_skip: () => null,
+    update_cancel: () => null,
     connections_repair_notice: () => ({ repaired: [], check: [], rebuilt: [] }),
     ssh_hosts_list: () => ["bastion", "build-server-with-a-rather-long-alias.internal.example.test"],
     connection_save: (a) => {

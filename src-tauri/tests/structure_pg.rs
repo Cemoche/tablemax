@@ -1327,6 +1327,116 @@ async fn a_statement_never_carries_a_second_one() {
     }
 }
 
+/// #606: what the commit's guard refuses inside a typed fragment (`USING` in a type,
+/// `CASCADE` / `RESTRICT`) is refused by the preview with the guard's own reason, so a
+/// change never previews fine and then fails at commit. Written in a string or a quoted
+/// name, the same words are text: the preview accepts, and the commit runs exactly the
+/// SQL it showed.
+#[tokio::test]
+async fn preview_refuses_what_the_commit_guard_refuses() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, name text)",
+            db.q("t")
+        ))
+        .await;
+        db.exec(&format!("CREATE TABLE {} (id int)", db.q("victim")))
+            .await;
+        let before = db.snapshot("t").await;
+        let ctx = db.s.ddl_context(&db.obj("t")).await.unwrap();
+        let t = db.q("t");
+        let default = |e: &str| {
+            alter(
+                "name",
+                ColumnPatch {
+                    default: Some(expr(e)),
+                    ..ColumnPatch::default()
+                },
+            )
+        };
+        let using = "a type change with USING";
+        let cascade = "CASCADE or RESTRICT";
+        // (change, preview's reason, the statement the plan would have written)
+        let cases = [
+            (
+                retype("name", "int USING 0"),
+                format!("type: {using}"),
+                Some(format!("ALTER TABLE {t} ALTER COLUMN \"name\" TYPE int USING 0")),
+            ),
+            (
+                retype("name", "int USING pg_catalog.length(name)"),
+                format!("type: {using}"),
+                Some(format!(
+                    "ALTER TABLE {t} ALTER COLUMN \"name\" TYPE int USING pg_catalog.length(name)"
+                )),
+            ),
+            (
+                default("'x' CASCADE"),
+                format!("default: {cascade}"),
+                Some(format!(
+                    "ALTER TABLE {t} ALTER COLUMN \"name\" SET DEFAULT 'x' CASCADE"
+                )),
+            ),
+            (
+                add("n", "int RESTRICT", true, ColumnDefault::None),
+                format!("type: {cascade}"),
+                Some(format!("ALTER TABLE {t} ADD COLUMN \"n\" int RESTRICT")),
+            ),
+            // A second statement after USING: refused at preview, never reaches the guard.
+            (
+                retype("name", &format!("int USING 0; DROP TABLE {}", db.q("victim"))),
+                "type: a ';' would end the statement".to_string(),
+                None,
+            ),
+        ];
+        for (op, reason, statement) in cases {
+            let e = db
+                .plan_on(&*db.s, "t", std::slice::from_ref(&op))
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{op:?}");
+            assert_eq!(e.message, format!("change 0: {reason}"), "{op:?}");
+            // The commit's guard refuses the statement with the same words.
+            if let Some(sql) = statement {
+                let plan = DdlPlan {
+                    statements: vec![sql.clone()],
+                    transactional: true,
+                    notes: vec![],
+                    rebuild: false,
+                };
+                let e = db.s.apply_ddl(&ctx, &plan).await.unwrap_err();
+                assert_eq!(e.kind, ErrorKind::Invalid, "{sql}");
+                let why = reason.split_once(": ").unwrap().1;
+                assert_eq!(e.message, format!("statement 0: {why}"), "{sql}");
+            }
+        }
+        assert!(db.exists("victim").await);
+        assert_eq!(db.snapshot("t").await, before);
+        // The same words as text: previewed, then run as previewed.
+        let ops = [
+            default("'CASCADE USING RESTRICT'"),
+            add("using", "text", true, expr("$$CASCADE$$")),
+        ];
+        let (_, preview) = db.plan("t", &ops).await;
+        let (ctx, plan) = db.plan("t", &ops).await;
+        assert_eq!(plan.statements, preview.statements);
+        let o = db.s.apply_ddl(&ctx, &plan).await.unwrap();
+        assert!(applied(&o), "{o:?}");
+        db.exec(&format!("INSERT INTO {} (id) VALUES (1)", db.q("t")))
+            .await;
+        assert_eq!(
+            text(
+                &*db.raw,
+                &format!("SELECT name || ' ' || \"using\" FROM {}", db.q("t"))
+            )
+            .await,
+            "CASCADE USING RESTRICT CASCADE"
+        );
+        assert_clean(&*db.s, "after the commit").await;
+    }
+}
+
 /// What cannot run inside a transaction, or is not a statement the generator writes, is
 /// refused before anything is sent; so is a plan that is not all or nothing.
 #[tokio::test]

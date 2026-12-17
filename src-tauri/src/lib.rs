@@ -11,6 +11,7 @@ pub mod manager;
 pub mod menu;
 pub mod migrate;
 pub mod mongo_queries;
+pub mod navigation;
 pub mod panics;
 pub mod peer;
 pub mod private_fs;
@@ -21,10 +22,12 @@ pub mod secrets;
 pub mod session_state;
 pub mod settings;
 pub mod ssh;
+pub mod stderr;
 pub mod store;
 pub mod terminate;
 pub mod traffic;
 pub mod transfer;
+pub mod updates;
 pub mod value;
 pub mod window_guard;
 pub mod window_show;
@@ -52,6 +55,9 @@ pub fn run() {
         // File pickers are opened from Rust only (`commands::file_pick`): no dialog
         // permission is granted to the webview.
         .plugin(tauri_plugin_dialog::init())
+        // Updates are checked, downloaded and installed from Rust only (`updates.rs`): no
+        // `updater:*` permission is granted to the webview, which uses the `update_*` commands.
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(setup)
         // Closing a window waits for its page to flush its session (`on_window_event`).
         .on_window_event(on_window_event)
@@ -64,6 +70,7 @@ pub fn run() {
             commands::connections_list,
             commands::connection_save,
             commands::connections_repair_notice,
+            commands::data_folder_notice,
             commands::connection_delete,
             commands::connection_test,
             commands::workspace_open,
@@ -157,6 +164,12 @@ pub fn run() {
             commands::window_close,
             commands::transfer_cancel,
             commands::export_start,
+            commands::update_status,
+            commands::update_check,
+            commands::update_download,
+            commands::update_cancel,
+            commands::update_install,
+            commands::update_skip,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -179,42 +192,56 @@ fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let moved_from = match migrate::migrate_data_dir(&dir, migrate::PREVIOUS_IDENTIFIERS) {
         Ok(migrate::Outcome::Moved { from, left, .. }) => {
             if left > 0 {
-                eprintln!(
+                stderr::notice(&format!(
                     "tablemax: moved data from {} ({left} entries already existed and stayed there)",
                     from.display()
-                );
+                ));
             }
             Some(from)
         }
         Ok(migrate::Outcome::NothingToDo) => None,
         Err(e) => {
-            eprintln!("tablemax: could not move the previous data directory: {e}");
+            stderr::notice(&format!("tablemax: could not move the previous data directory: {e}"));
             None
         }
     };
     // Owner-only data directory and files, whatever created them before (an earlier
     // version, the webview, a script) and after the move above, which keeps modes.
     for problem in private_fs::secure_data_dir(&dir) {
-        eprintln!("tablemax: could not make private: {problem}");
+        stderr::notice(&format!("tablemax: could not make private: {problem}"));
     }
     settings::remove_stale_temp_files(&dir);
-    let store = ConnectionStore::open(&dir.join("app.db"))?;
-    if let Some(from) = moved_from
-        && let Err(e) = migrate::rebase_sqlite_paths(&store, &from, &dir)
-    {
-        eprintln!("tablemax: could not update SQLite paths after the move: {}", e.message);
+    // A data folder that cannot be written (read-only, full disk, locked, unreadable
+    // store) does not stop the app (#593): the store opens read-only, or empty, refuses
+    // every change, and the first window says why (`data_folder_notice`).
+    let store = ConnectionStore::open_or_degraded(&dir.join("app.db"))?;
+    if let Some(problem) = store.problem() {
+        stderr::notice(&format!(
+            "tablemax: the data folder {} cannot be written ({problem:?}): nothing will be saved this session",
+            dir.display()
+        ));
     }
-    // Before any command: the saved queries of a connection delete the app did not
-    // live to finish go back to their connection, or away with it.
-    for problem in saved_queries::recover_parked(&dir.join("queries"), |id| store.exists(id)) {
-        eprintln!("tablemax: could not recover saved queries: {problem}");
+    // Both rewrite what the store lists: only on a store that can be written (an empty
+    // stand-in for an unreadable one would have every parked query deleted). They run
+    // at the next start that can.
+    if store.problem().is_none() {
+        if let Some(from) = moved_from
+            && let Err(e) = migrate::rebase_sqlite_paths(&store, &from, &dir)
+        {
+            stderr::notice(&format!("tablemax: could not update SQLite paths after the move: {}", e.message));
+        }
+        // Before any command: the saved queries of a connection delete the app did not
+        // live to finish go back to their connection, or away with it.
+        for problem in saved_queries::recover_parked(&dir.join("queries"), |id| store.exists(id)) {
+            stderr::notice(&format!("tablemax: could not recover saved queries: {problem}"));
+        }
     }
     let known_hosts = KnownHosts {
-        system: app
-            .path()
-            .home_dir()
-            .ok()
-            .map(|home| home.join(".ssh").join("known_hosts")),
+        // OpenSSH's own files, read only: ~/.ssh/known_hosts{,2} and
+        // /etc/ssh/ssh_known_hosts{,2}, unless the ssh config names others.
+        system: Some(ssh::known_hosts::SshFiles::defaults(
+            app.path().home_dir().ok().as_deref(),
+        )),
         app: dir.join("known_hosts"),
     };
     app.manage(
@@ -225,6 +252,21 @@ fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     app.manage(windows::WindowRegistry::default());
     // Windows are built hidden and shown when their page reports in (#804).
     app.manage(window_show::ShowGate::default());
+    // Updates: one more launch counted (the question comes from the second one), and
+    // the automatic checks, which make no request unless the user chose "auto".
+    let updates_path = dir.join(updates::STATE_FILE);
+    updates::record_launch(&updates_path);
+    let updates = Arc::new(updates::UpdateManager::new(
+        Arc::new(updates::PluginSource::new(app.handle().clone())),
+        updates_path,
+        app.package_info().version.to_string(),
+        updates::current_install_mode(app.handle()),
+    ));
+    app.manage(updates.clone());
+    start_auto_checks(app.handle().clone(), updates, dir.join("settings.json"));
+    // Debug builds only: the end-to-end update test (`updates::e2e`, `TABLEMAX_UPDATE_E2E=1`).
+    #[cfg(debug_assertions)]
+    updates::e2e::start_if_asked(app.handle(), &dir);
     // The main window, built here rather than by Tauri (`"create": false`), last so
     // its page finds the state managed: with the saved title bar from its first frame
     // (its page told which, `build_window`) and the saved interface size before the
@@ -242,10 +284,32 @@ fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The automatic update checks (`updates::run_auto_checks`), with the policy read from the
+/// settings file at each turn; a found update goes to every window as `update-available`.
+fn start_auto_checks(app: tauri::AppHandle, updates: Arc<updates::UpdateManager>, settings_path: std::path::PathBuf) {
+    tauri::async_runtime::spawn(updates::run_auto_checks(
+        updates,
+        move || {
+            let path = settings_path.clone();
+            async move {
+                tokio::task::spawn_blocking(move || settings::load(&path).update_check)
+                    .await
+                    .unwrap_or(settings::UpdateCheck::Off)
+            }
+        },
+        updates::now_ms,
+        move |info| {
+            use tauri::Emitter;
+            let _ = app.emit("update-available", info);
+        },
+    ));
+}
+
 /// What every window event does (`run`'s `on_window_event`; also `tests/macos_terminate.rs`).
 /// Closing a window waits for its page to flush its session (see `close_gate`, one gate per
-/// window); a 2 s fallback closes anyway, unless the page holds the close while it asks
-/// about pending grid changes. The registry follows the open windows and their focus; a
+/// window); a 2 s fallback closes anyway when no page script runs there, and a page that runs
+/// but does not answer gets a native question instead (#795), unless the page holds the close
+/// while it asks about pending grid changes. The registry follows the open windows and their focus; a
 /// destroyed window leaves neither an entry nor a gate behind, and what it held is closed:
 /// its workspaces, SQL sessions, transfers and tunnels.
 ///
@@ -317,9 +381,14 @@ fn releases_the_window(event: tauri::webview::PageLoadEvent) -> bool {
 /// ends uncommitted with its connection), transfers and tunnels are taken out of the manager at once,
 /// before the new page can open anything, then closed in a task, each within its bounds, as
 /// for a destroyed window. Other windows are untouched; a window that holds nothing (its
-/// first page) takes nothing. The page's own `window_ready` comes after and closes what the
+/// first page) takes nothing. Its close gate learns that no page script runs there. The page's own `window_ready` comes after and closes what the
 /// gone page's last requests opened after this.
 pub fn page_started<R: tauri::Runtime>(window: &tauri::Window<R>) {
+    // No script of the new page runs yet: until its `window_ready`, a close of this window
+    // takes the short fallback (#795).
+    if let Some(gate) = window.try_state::<close_gate::CloseGate>() {
+        gate.page_script_gone(window.label());
+    }
     let Some(manager) = window.try_state::<SessionManager>() else {
         return;
     };

@@ -14,8 +14,9 @@ const MAX_SESSION_BYTES: usize = 5 * 1024 * 1024;
 /// Layout version of the `session_state` row itself (the document has its own).
 const ROW_VERSION: i64 = 1;
 
-fn db_err(e: impl std::fmt::Display) -> AppError {
-    AppError::new(ErrorKind::Io, format!("session: {e}"))
+/// A refused write (read-only data folder, full disk: #593) is said plainly.
+fn db_err<E: std::fmt::Display + 'static>(e: E) -> AppError {
+    crate::store::data_folder::store_error("session", e)
 }
 
 pub fn save_session(store: &ConnectionStore, json: &str) -> AppResult<()> {

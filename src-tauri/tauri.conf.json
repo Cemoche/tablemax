@@ -25,6 +25,18 @@
       "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
     }
   },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEY2Mzc2NjMwQTRERUY2NDMKUldSRDl0NmtNR1kzOW1kN0IvNVhsOTJERlFVMjFZQ3o3c3Y0WmQrTkdDV25ObnNMZGJqbUV1K2wK",
+      "endpoints": [
+        "https://github.com/Cemoche/tablemax/releases/latest/download/latest.json"
+      ],
+      "requireSignedVersion": true,
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  },
   "bundle": {
     "active": true,
     "targets": [
@@ -37,6 +49,18 @@
     "category": "DeveloperTool",
     "shortDescription": "A free, fast desktop database client",
     "longDescription": "TableMax is a free, fast desktop database client for PostgreSQL, MySQL, MariaDB, SQLite and MongoDB (read only): browse schemas and tables in a virtualized grid, run SQL in an editor with syntax highlighting, connect over SSL/TLS or SSH tunnels, and confirm writes on production connections with safe mode. Passwords stay in the system keyring.",
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/share/doc/tablemax/JetBrainsMono-OFL.txt": "licenses/JetBrainsMono-OFL.txt"
+        }
+      },
+      "appimage": {
+        "files": {
+          "/usr/share/doc/tablemax/JetBrainsMono-OFL.txt": "licenses/JetBrainsMono-OFL.txt"
+        }
+      }
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

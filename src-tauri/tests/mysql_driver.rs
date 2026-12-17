@@ -258,6 +258,65 @@ async fn mysql_lists_databases_and_objects() {
     }
 }
 
+/// #545: a MariaDB system-versioned table (`TABLE_TYPE = 'SYSTEM VERSIONED'`) is a table
+/// in the object list, `table_info` and the completion catalog; a sequence
+/// (`TABLE_TYPE = 'SEQUENCE'`) stays out of all three. MySQL has neither: its list is
+/// unchanged.
+#[tokio::test]
+async fn mysql_system_versioned_table_is_a_table_and_a_sequence_is_not() {
+    for (url, kind) in targets() {
+        let (s, g) = open(&url, kind).await;
+        let n = &g.name;
+        s.execute(&format!("USE {}", quoted(n))).await.unwrap();
+        s.execute("CREATE TABLE plain (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        s.execute("CREATE VIEW v AS SELECT id FROM plain")
+            .await
+            .unwrap();
+        let mariadb = kind == DriverKind::MariaDb;
+        if mariadb {
+            s.execute("CREATE TABLE hist (id INT PRIMARY KEY, h INT) WITH SYSTEM VERSIONING")
+                .await
+                .unwrap();
+            s.execute("CREATE SEQUENCE seq").await.unwrap();
+        }
+        let obj = |name: &str, kind| DbObject {
+            schema: Some(n.clone()),
+            name: name.into(),
+            kind,
+        };
+        let mut want = vec![obj("plain", ObjectKind::Table), obj("v", ObjectKind::View)];
+        if mariadb {
+            want.insert(0, obj("hist", ObjectKind::Table));
+        }
+        assert_eq!(s.list_objects(Some(n)).await.unwrap(), want, "{kind:?}");
+
+        let catalog = s.catalog(Some(n)).await.unwrap();
+        let listed: Vec<(&str, ObjectKind)> = catalog
+            .tables
+            .iter()
+            .map(|t| (t.name.as_str(), t.kind))
+            .collect();
+        let want_listed: Vec<(&str, ObjectKind)> =
+            want.iter().map(|o| (o.name.as_str(), o.kind)).collect();
+        assert_eq!(listed, want_listed, "{kind:?}");
+
+        if mariadb {
+            let at = |name: &str| ObjectRef {
+                schema: Some(n.clone()),
+                name: name.into(),
+            };
+            let info = s.table_info(&at("hist")).await.unwrap();
+            assert_eq!(info.kind, ObjectKind::Table);
+            let cols: Vec<&str> = info.columns.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(cols, ["id", "h"]);
+            let e = s.table_info(&at("seq")).await.err().unwrap();
+            assert_eq!(e.kind, ErrorKind::NotFound);
+        }
+    }
+}
+
 #[tokio::test]
 async fn mysql_list_objects_without_database_is_invalid() {
     for (url, kind) in targets() {
@@ -2251,7 +2310,11 @@ async fn mysql_catalog_matches_the_outer_join_it_replaced() {
         let want = catalog_of(&before);
         let got = s.catalog(Some(n)).await.unwrap();
         assert_eq!(got.schema.as_deref(), Some(n.as_str()), "{kind:?}");
-        assert_eq!(got.tables, want, "{kind:?}");
+        // The statement it replaced left out the system-versioned table (#545): the same
+        // catalog apart from that one.
+        let without_hist: Vec<CatalogTable> =
+            got.tables.iter().filter(|t| t.name != "hist").cloned().collect();
+        assert_eq!(without_hist, want, "{kind:?}");
         assert_eq!(s.catalog(None).await.unwrap(), got, "{kind:?}");
 
         // The comparison covers the cases it is meant to.
@@ -2272,8 +2335,15 @@ async fn mysql_catalog_matches_the_outer_join_it_replaced() {
         assert_eq!(table("v").kind, ObjectKind::View, "{kind:?}");
         assert_eq!(table("broken").kind, ObjectKind::View, "{kind:?}");
         assert!(table("broken").columns.is_empty(), "{kind:?}");
-        for absent in ["seq", "hist", "tmp_only"] {
+        for absent in ["seq", "tmp_only"] {
             assert!(got.tables.iter().all(|t| t.name != absent), "{kind:?} {absent}");
+        }
+        // A system-versioned table is a table, with its declared columns only (#545).
+        if kind == DriverKind::MariaDb {
+            assert_eq!(table("hist").kind, ObjectKind::Table, "{kind:?}");
+            assert_eq!(names(table("hist")), ["id", "h"], "{kind:?}");
+        } else {
+            assert!(got.tables.iter().all(|t| t.name != "hist"), "{kind:?}");
         }
     }
 }
@@ -2392,8 +2462,13 @@ async fn mysql_one_database_reads_scan_that_database_only() {
                 notes.iter().all(|e| !e.contains("Scanned all databases")),
                 "{name}: {notes:?}"
             );
-            // Each view says how far it looks, so the check above is not empty; `ROUTINES`
-            // is read from `mysql.proc` and says nothing.
+            // `ROUTINES` is read from `mysql.proc` and says nothing of databases; sorted by
+            // the server (a filesort), it reads every row of `mysql.proc` (#545, counted in
+            // `mysql_routines_read_that_database_only`).
+            if sql.contains("information_schema.ROUTINES") {
+                assert!(notes.iter().all(|e| !e.contains("filesort")), "{name}: {notes:?}");
+            }
+            // Each view says how far it looks, so the check above is not empty.
             let views = sql.matches("information_schema.").count()
                 - sql.matches("information_schema.ROUTINES").count();
             let scoped = notes
@@ -2408,6 +2483,155 @@ async fn mysql_one_database_reads_scan_that_database_only() {
                  plans not checked, statements run"
             );
         }
+    }
+}
+
+/// The `Handler_read_%` counters of the session `s` that are not zero, by name.
+async fn handler_reads(s: &dyn Session) -> Vec<(String, u64)> {
+    let rs = s
+        .query(&Statement {
+            sql: "SHOW SESSION STATUS LIKE 'Handler_read%'".into(),
+            params: vec![],
+        })
+        .await
+        .unwrap();
+    rs.rows
+        .iter()
+        .filter_map(|r| {
+            let name = text_or_null(&r[0])?;
+            let value: u64 = text_or_null(&r[1])?.parse().ok()?;
+            (value > 0).then_some((name, value))
+        })
+        .collect()
+}
+
+/// #545: `list_routines` reads the routines of its database, not those of the server. Two
+/// other databases hold 40 procedures each, one sorted before and one after; the read may
+/// step through the rows of its own database only. No timing: the server's own counters.
+#[tokio::test]
+async fn mysql_routines_read_that_database_only() {
+    for (url, kind) in targets() {
+        let (s, g) = open(&url, kind).await;
+        let n = &g.name;
+        let others: Vec<TestDb> = [format!("s{n}"), format!("{n}z")]
+            .into_iter()
+            .map(|name| TestDb {
+                params: params_from_url(&url, kind),
+                name,
+            })
+            .collect();
+        for o in &others {
+            s.execute(&format!("CREATE DATABASE {}", quoted(&o.name)))
+                .await
+                .unwrap();
+            for k in 0..40 {
+                s.execute(&format!("CREATE PROCEDURE {}.pr{k}() SELECT 1", quoted(&o.name)))
+                    .await
+                    .unwrap();
+            }
+        }
+        s.execute(&format!("USE {}", quoted(n))).await.unwrap();
+        s.execute("CREATE PROCEDURE p_one() SELECT 1").await.unwrap();
+        s.execute("CREATE FUNCTION f_one() RETURNS INT DETERMINISTIC RETURN 1")
+            .await
+            .unwrap();
+
+        s.execute("FLUSH STATUS").await.unwrap();
+        let routines = s.list_routines(Some(n)).await.unwrap();
+        let reads = handler_reads(&*s).await;
+        let names: Vec<&str> = routines.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["f_one", "p_one"], "{kind:?}");
+        let count = |name: &str| {
+            reads
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map_or(0, |(_, v)| *v)
+        };
+        // MariaDB: one key lookup, then the rows of `n` (before #545: a full index scan,
+        // `Handler_read_first` and a `Handler_read_next` per routine of the server).
+        // MySQL 8: index reads in its data dictionary, a few rows either way.
+        assert!(count("Handler_read_next") < 10, "{kind:?}: {reads:?}");
+        if kind == DriverKind::MariaDb {
+            assert_eq!(count("Handler_read_first"), 0, "{kind:?}: {reads:?}");
+            assert_eq!(count("Handler_read_key"), 1, "{kind:?}: {reads:?}");
+        }
+    }
+}
+
+/// Open InnoDB transactions of connection `id`, as `admin` sees them
+/// (`information_schema.innodb_trx`, on both servers).
+async fn open_transactions(admin: &Arc<dyn Session>, id: i64) -> CellValue {
+    let sql = format!(
+        "select count(*) from information_schema.innodb_trx where trx_mysql_thread_id = {id}"
+    );
+    only(&admin.execute(&sql).await.unwrap().result.unwrap())[0].clone()
+}
+
+/// What `retry::until_through` and the drivers' rollbacks rely on, checked on the servers
+/// (#815): a `KILL QUERY` never refuses a `ROLLBACK`. Sent to the idle connection just
+/// before it, the `ROLLBACK` goes through; landing while a long `ROLLBACK` runs (its undo
+/// is not interruptible), the `ROLLBACK` still answers OK once done, and no transaction
+/// is left. Only a cancel that reaches a statement doing work gets 1317.
+#[tokio::test]
+async fn mysql_kill_query_never_refuses_a_rollback() {
+    on_all_targets(|url, kind| async move {
+        let (admin, g) = open(&url, kind).await;
+        let mut p = params_from_url(&url, kind);
+        p.database = Some(g.name.clone());
+        let s = connect_mysql(&p).await.unwrap();
+        s.execute("create table t (id int primary key auto_increment, v char(200)) engine=InnoDB")
+            .await
+            .unwrap();
+        let id = connection_id(&s).await;
+
+        // Sent while the connection is idle inside the transaction.
+        s.execute("start transaction").await.unwrap();
+        s.execute("insert into t (v) values ('a')").await.unwrap();
+        admin.execute(&format!("KILL QUERY {id}")).await.unwrap();
+        s.execute("ROLLBACK").await.unwrap();
+        assert_eq!(open_transactions(&admin, id).await, CellValue::Int(0), "{kind:?}");
+
+        // Landing while a long ROLLBACK runs (2^17 rows to take back).
+        s.execute("start transaction").await.unwrap();
+        s.execute("insert into t (v) values (repeat('x', 200))").await.unwrap();
+        for _ in 0..17 {
+            s.execute("insert into t (v) select v from t").await.unwrap();
+        }
+        let s2 = s.clone();
+        let rollback = tokio::spawn(async move { s2.execute("ROLLBACK").await });
+        wait_running(&admin, id, "ROLLBACK").await;
+        admin.execute(&format!("KILL QUERY {id}")).await.unwrap();
+        let out = rollback.await.unwrap();
+        assert!(out.is_ok(), "{kind:?}: {:?}", out.map(|_| ()));
+        assert_eq!(open_transactions(&admin, id).await, CellValue::Int(0), "{kind:?}");
+        let rows = s.execute("select count(*) from t").await.unwrap();
+        assert_eq!(only(&rows.result.unwrap())[0], CellValue::Int(0), "{kind:?}");
+        assert!(!s.is_lost());
+        s.close().await.unwrap();
+    })
+    .await;
+}
+
+/// A grid commit whose lock-wait restore fails for good (here the saved value was
+/// overwritten with text the server refuses, 1232, twice): the session would keep the
+/// commit's short `innodb_lock_wait_timeout` for the user's later statements, so it is
+/// flagged lost and its connection dropped (#815), the commit's own outcome kept.
+#[tokio::test]
+async fn mysql_apply_with_a_failed_lock_wait_restore_loses_the_session() {
+    for (url, kind) in targets() {
+        let (_admin, g) = open(&url, kind).await;
+        let mut p = params_from_url(&url, kind);
+        p.database = Some(g.name.clone());
+        let s = connect_mysql(&p).await.unwrap();
+        let spoil = Statement {
+            sql: "set @__tablemax_lock_wait = 'not a number'".into(),
+            params: vec![],
+        };
+        let out = s.apply(&[spoil], &[false]).await.unwrap();
+        assert!(out.applied, "{kind:?}: {out:?}");
+        assert!(s.is_lost(), "{kind:?}: kept with the commit's lock wait");
+        let e = s.execute("select 1").await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ConnectionLost, "{kind:?}");
     }
 }
 

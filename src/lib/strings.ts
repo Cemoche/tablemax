@@ -1,4 +1,5 @@
 import macosMenu from "./macos-menu.json";
+import nativeDialogs from "./native-dialogs.json";
 
 /** A capped result set's note, after its row count (" (truncated to first 10,000)"). */
 const truncatedNote = (rows: number, truncated: boolean) =>
@@ -162,6 +163,24 @@ export const strings = {
       `Check ${repairNames(names)}: the settings may hold part of a password, left in a field by a connection URL imported with an earlier version (a connection that may have pointed elsewhere now asks for its password).`,
     rebuilt: (items: { name: string; host: string }[]) =>
       `The host, user and database of ${rebuiltNames(items)} were rebuilt from a connection URL imported with an earlier version. Check them in the connection's form and save it: until then it does not connect.`,
+    dismiss: "Dismiss",
+  },
+  /**
+   * The notice of a data folder that could not be written at start (#593,
+   * `store::DataFolderNotice`): the app runs, nothing is saved this session. The backend
+   * answers it as long as the app runs; Dismiss hides it for this window only.
+   */
+  dataFolder: {
+    readOnly: (folder: string) =>
+      `TableMax cannot write to its data file, app.db in ${folder}: the file or its folder is not writable. Your saved connections can be used, but nothing you change will be saved until that is fixed and TableMax is restarted.`,
+    diskFull: (folder: string) =>
+      `The disk that holds TableMax's data folder (${folder}) is full. Your saved connections can be used, but nothing you change will be saved until space is freed and TableMax is restarted.`,
+    locked: (folder: string) =>
+      `TableMax's data file, app.db in ${folder}, is in use by another program. Nothing you change will be saved, and your saved connections may be missing from the list. Once the other program has let go of the file, restart TableMax and your connections are back.`,
+    unreadable: (folder: string) =>
+      `TableMax could not read its data file, app.db in ${folder}. It did not change your saved connections: they are not shown for now, and come back if the file can be read again and TableMax is restarted. Nothing you change will be saved until then.`,
+    damaged: (folder: string) =>
+      `TableMax's data file, app.db in ${folder}, is damaged. TableMax did not change it and does not read it: your saved connections are not shown, and nothing you change will be saved. TableMax keeps no backup of this file: if you have a copy (from your own backups), put it back in that folder and restart TableMax. Otherwise move app.db out of the folder and restart to start again with an empty list.`,
     dismiss: "Dismiss",
   },
   import: {
@@ -483,8 +502,8 @@ export const strings = {
     fingerprint: "Fingerprint",
     trust: "Trust and connect",
     cancel: "Cancel",
-    hostKeyChanged: (fingerprint: string, host?: string) =>
-      `The SSH host key${host ? ` of ${host}` : ""} has changed: the server sent ${fingerprint}, which differs from the key in known_hosts. The server may have been reinstalled, or someone may be intercepting the connection. Check the fingerprint with the server administrator before editing known_hosts.`,
+    hostKeyChanged: (fingerprint: string, host?: string, offending?: string) =>
+      `The SSH host key${host ? ` of ${host}` : ""} has changed: the server sent ${fingerprint}, which differs from the key in known_hosts${offending ? ` (offending key at ${offending})` : ""}. The server may have been reinstalled, or someone may be intercepting the connection. Check the fingerprint with the server administrator before editing known_hosts.`,
   },
   workspace: {
     openFailed: "Could not open the workspace",
@@ -1867,7 +1886,78 @@ export const strings = {
       openDiagram: "Open ER Diagram",
       // ER diagrams, Task 11
       showTableInDiagram: "Show Table in Diagram",
+      // Distribution plan, Task 13 (no shortcut; also the macOS menu item).
+      checkForUpdates: "Check for Updates…",
     },
+  },
+  /**
+   * Updates (distribution plan, Task 13): the Settings group, the question of the second
+   * launch, the update dialog and its warning before the restart. Release notes come from
+   * the manifest and are shown as plain text, never as markup.
+   */
+  updates: {
+    group: "Updates",
+    autoCheck: "Check for updates automatically",
+    autoCheckHint:
+      "Once a day, TableMax reads a public file on GitHub to see whether a new version is out. Nothing about you or your databases is sent.",
+    checkNow: "Check Now",
+    checking: "Checking for updates…",
+    lastChecked: (when: string) => `Last checked: ${when}`,
+    neverChecked: "Last checked: Never",
+    upToDate: (version: string) => `TableMax ${version} is the latest version.`,
+    checkFailed: (message: string) => `Could not check for updates: ${message}`,
+    /** The question of the second launch (`UpdateQuestion`). */
+    questionTitle: "Check for updates automatically?",
+    questionBody:
+      "TableMax can look for a new version once a day. It only reads a public file on GitHub: nothing about you or your databases is sent.",
+    questionHint: "You can change this later in Settings, General.",
+    checkAutomatically: "Check Automatically",
+    dontCheck: "Don't Check",
+    /** The update dialog. */
+    dialogTitle: "Software Update",
+    availableTitle: "A new version of TableMax is available",
+    available: (version: string, current: string) => `TableMax ${version} is available — you have ${current}.`,
+    notes: "Release notes",
+    noNotes: "This version has no release notes.",
+    skip: "Skip This Version",
+    remindLater: "Remind Me Later",
+    install: "Install Update",
+    copyLink: "Copy Download Link",
+    downloadPage: "Download page",
+    downloadPageHint: "This copy of TableMax was installed from a package: download the new version from its release page.",
+    linkCopied: "Link copied.",
+    linkCopyFailed: "Could not copy the link: select it and copy it by hand.",
+    unsupported: "This copy of TableMax cannot install updates itself.",
+    progressLabel: "Download progress",
+    /** Announced at the start, every 25 % and the end of a download, never at every tick. */
+    downloadMilestone: (percent: number) => `Downloading the update: ${percent}%`,
+    downloadingUnknown: "Downloading the update…",
+    cancel: "Cancel",
+    downloadCancelled: "Download cancelled.",
+    ready: "The update is downloaded and verified. TableMax restarts to install it.",
+    restart: "Restart to Update",
+    installing: "Installing the update…",
+    downloadFailed: (message: string) => `The download failed: ${message}`,
+    installFailed: (message: string) => `The update could not be installed: ${message}`,
+    sessionSaveFailed:
+      "Your open tabs could not be saved, so TableMax did not restart. Try again, or close the tabs you need to keep first.",
+    tryAgain: "Try Again",
+    ok: "OK",
+    close: "Close",
+    /** The warning before the restart, when work would be lost or interrupted. */
+    warnTitle: "Restart TableMax now?",
+    warnTabs: (n: number) => (n === 1 ? "1 tab has unsaved changes" : `${n} tabs have unsaved changes`),
+    warnUnsure: "a commit has not finished, or its outcome is not known",
+    warnQueries: (n: number) => (n === 1 ? "1 query is running" : `${n} queries are running`),
+    warnSessions: (n: number) =>
+      n === 1
+        ? "1 SQL tab holds a session: an open transaction in it is rolled back"
+        : `${n} SQL tabs hold a session: an open transaction in them is rolled back`,
+    warnTransfers: (n: number) => (n === 1 ? "1 export or import is running" : `${n} exports or imports are running`),
+    warnMessage: (parts: string[]) =>
+      `${parts.join("; ")}. Restarting to install the update loses or interrupts this work.`,
+    warnConfirm: "Restart Anyway",
+    warnCancel: "Cancel",
   },
   // Plan 4 Task 8: query history panel (right side of the SQL tab).
   history: {
@@ -2023,6 +2113,11 @@ export const strings = {
    * reads the same file.
    */
   menu: macosMenu.labels,
+  /**
+   * Native dialogs shown by Rust when no page can show anything (src-tauri/src/close_gate.rs:
+   * a window that does not answer its close request, #795), which reads the same file.
+   */
+  nativeDialogs,
   /** Buttons of the frameless window (features/chrome/WindowControls). */
   window: {
     controls: "Window",

@@ -16,10 +16,19 @@
 //! only, bounded in size ([`SSH_CONFIG_MAX`] each, [`SSH_CONFIG_TOTAL_MAX`] together), in
 //! number and in depth (`ssh::read_bounded`): a FIFO, a device or a huge file is reported
 //! when a host is resolved, never waited on or read whole. A missing file reads as empty.
+//!
+//! `UserKnownHostsFile`, `GlobalKnownHostsFile` and `HostKeyAlias` are read for the host
+//! key check ([`ResolvedHost::host_keys`], #601): every path of the first value, the user
+//! files with `~` and the `UserKnownHostsFile` tokens expanded, the global ones as written.
+//!
+//! On Unix each one must pass `ssh`'s own owner and mode check (`owner_and_mode_ok`), or
+//! `resolve` fails naming it; on Windows the same files must pass OpenSSH for Windows' ACL
+//! rule (`ssh::acl`).
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::error::{AppError, AppResult, ErrorKind};
+use crate::ssh::known_hosts::HostKeySettings;
 
 const MAX_INCLUDE_DEPTH: usize = 8;
 /// Upper bound on the files read through `Include` in one parse (files that glob-include
@@ -59,6 +68,8 @@ pub struct ResolvedHost {
     /// The `Match` lines that could have applied to this host (every condition around them
     /// applies) and were skipped: the result may differ from `ssh`'s.
     pub skipped_match: Vec<SkippedMatch>,
+    /// `UserKnownHostsFile`, `GlobalKnownHostsFile` and `HostKeyAlias` of the host.
+    pub host_keys: HostKeySettings,
 }
 
 /// A condition a block's options depend on.
@@ -105,6 +116,11 @@ fn split_line(line: &str) -> Option<(String, Vec<String>, String)> {
     let key = line[..key_end].to_ascii_lowercase();
     let rest = line[key_end..].trim_start();
     let rest = rest.strip_prefix('=').unwrap_or(rest).trim_start();
+    Some((key, split_args(rest), rest.trim_end().to_owned()))
+}
+
+/// The arguments of a value, unquoted (`"a b"` is one), up to a `#` that starts one.
+fn split_args(rest: &str) -> Vec<String> {
     let mut args = Vec::new();
     let (mut cur, mut quoted, mut has) = (String::new(), false, false);
     for c in rest.chars() {
@@ -126,7 +142,7 @@ fn split_line(line: &str) -> Option<(String, Vec<String>, String)> {
     if has || !cur.is_empty() {
         args.push(cur);
     }
-    Some((key, args, rest.trim_end().to_owned()))
+    args
 }
 
 /// `*` / `?` matching, case-sensitive like OpenSSH's `match_pattern` (`Host` lines) and
@@ -225,9 +241,47 @@ fn include_paths(arg: &str, home: &Path) -> Vec<PathBuf> {
 /// regular file only. A line that is not UTF-8 reads as an empty line, so the others keep
 /// their numbers.
 fn read_config(path: &Path) -> std::io::Result<String> {
-    let bytes = super::read_bounded(path, SSH_CONFIG_MAX)?;
+    let bytes = super::read_bounded_checked(path, SSH_CONFIG_MAX, check_owner_and_mode)?;
     let lines: Vec<&str> = bytes.split(|&b| b == b'\n').map(|line| std::str::from_utf8(line).unwrap_or("")).collect();
     Ok(lines.join("\n"))
+}
+
+/// OpenSSH's check of the user config and of every file it includes (readconf.c,
+/// `read_config_file_depth` with `SSHCONF_CHECKPERM`): on the opened file (`fstat`, so a
+/// link is judged by its target), the owner must be the user or root and neither group nor
+/// others may write it. No other exception (a group of one is still a group), and the
+/// directories holding the file are not checked. `ssh` stops with "Bad owner or
+/// permissions on <file>"; so does `resolve` here, the file is never skipped.
+#[cfg(unix)]
+fn owner_and_mode_ok(uid: u32, mode: u32, me: u32) -> bool {
+    (uid == 0 || uid == me) && mode & 0o022 == 0
+}
+
+#[cfg(unix)]
+fn check_owner_and_mode(_file: &std::fs::File, meta: &std::fs::Metadata) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: getuid takes no argument and cannot fail.
+    let me = unsafe { libc::getuid() };
+    if owner_and_mode_ok(meta.uid(), meta.mode(), me) {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "bad owner or permissions (ssh refuses it too: it must be owned by you or root and not writable by group or others)",
+    ))
+}
+
+/// OpenSSH for Windows checks the file's owner and ACL instead
+/// (`check_secure_file_permission`): see [`super::acl`].
+#[cfg(windows)]
+fn check_owner_and_mode(file: &std::fs::File, _meta: &std::fs::Metadata) -> std::io::Result<()> {
+    super::acl::check_file(file)
+}
+
+/// Neither Unix nor Windows: nothing to check.
+#[cfg(not(any(unix, windows)))]
+fn check_owner_and_mode(_file: &std::fs::File, _meta: &std::fs::Metadata) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// One parse: the blocks read so far, the current include chain (cycle guard), what may
@@ -287,7 +341,11 @@ impl Expansion<'_> {
                     // A `Port` without a value is kept (empty) so `resolve` reports it.
                     // A proxy keeps its whole value: `ProxyCommand "none"` or
                     // `none # x` is a command for ssh, not `none`.
-                    let whole = matches!(key.as_str(), "proxyjump" | "proxycommand") && !raw.is_empty();
+                    // The known_hosts files keep every path (split again by `resolve`).
+                    let whole = matches!(
+                        key.as_str(),
+                        "proxyjump" | "proxycommand" | "userknownhostsfile" | "globalknownhostsfile"
+                    ) && !raw.is_empty();
                     let value = if whole { Some(raw) } else { args.into_iter().next() };
                     if let Some(value) = value.or_else(|| (key == "port").then(String::new)) {
                         self.blocks.last_mut().expect("started above").options.push((key, value, origin));
@@ -474,6 +532,8 @@ impl SshConfigFile {
         // first ProxyCommand unless a ProxyJump other than `none` came first (`ssh -G`).
         let (mut jump, mut command): (Option<Setting>, Option<Setting>) = (None, None);
         let mut canonicalize: Option<Setting> = None;
+        let (mut user_files, mut global_files, mut key_alias): (Option<Setting>, Option<Setting>, Option<&String>) =
+            (None, None, None);
         let mut skipped_match: Vec<SkippedMatch> = Vec::new();
         let is_none = |v: &str| v.eq_ignore_ascii_case("none");
         let takes_jump = |jump: Option<Setting>, command: Option<Setting>| jump.is_none() && command.is_none();
@@ -532,6 +592,9 @@ impl SshConfigFile {
                             "proxyjump" if takes_jump(jump, command) => jump = Some((value, origin)),
                             "proxycommand" if takes_command(jump, command) => command = Some((value, origin)),
                             "canonicalizehostname" if canonicalize.is_none() => canonicalize = Some((value, origin)),
+                            "userknownhostsfile" if user_files.is_none() => user_files = Some((value, origin)),
+                            "globalknownhostsfile" if global_files.is_none() => global_files = Some((value, origin)),
+                            "hostkeyalias" if key_alias.is_none() => key_alias = Some(value),
                             _ => {}
                         }
                     }
@@ -582,6 +645,22 @@ impl SshConfigFile {
             ('u', &local),
             ('d', &home_text),
         ];
+        let host_keys = HostKeySettings {
+            user_files: match user_files {
+                Some((raw, origin)) => {
+                    // ssh_config(5): `%k` is the HostKeyAlias, else the host as typed.
+                    let key_alias: &str = key_alias.map_or(alias, String::as_str);
+                    let values: Vec<(char, &str)> = values.iter().copied().chain([('k', key_alias)]).collect();
+                    Some(self.user_known_hosts_files(raw, origin, &values)?)
+                }
+                None => None,
+            },
+            global_files: global_files.map(|(raw, _)| {
+                let args = split_args(raw);
+                if args == ["none"] { Vec::new() } else { args.into_iter().map(PathBuf::from).collect() }
+            }),
+            alias: key_alias.cloned(),
+        };
         let mut identity_files = Vec::new();
         for (raw, origin) in identities {
             // `~` first, then the tokens, as ssh.c does (`tilde_expand_filename`, then
@@ -593,7 +672,43 @@ impl SshConfigFile {
                 Err(TokenError::Unknown(e)) => return Err(token_error(origin, "IdentityFile", &e)),
             });
         }
-        Ok(ResolvedHost { host_name, port, user, identity_files, skipped_match })
+        Ok(ResolvedHost { host_name, port, user, identity_files, skipped_match, host_keys })
+    }
+
+    /// The paths of a `UserKnownHostsFile` value: `none` is no file; each path has its `~`
+    /// then its tokens expanded (`values`), as ssh.c does. A path this reader cannot
+    /// expand (a token only ssh computes, `${VAR}`, a path still relative) is the `Err` of
+    /// the list: the check then fails, since that file could record another key. A token
+    /// ssh itself refuses fails `resolve`, as it fails ssh.
+    fn user_known_hosts_files(
+        &self,
+        raw: &str,
+        origin: &Origin,
+        values: &[(char, &str)],
+    ) -> AppResult<Result<Vec<PathBuf>, String>> {
+        const KEYWORD: &str = "UserKnownHostsFile";
+        let args = split_args(raw);
+        if args == ["none"] {
+            return Ok(Ok(Vec::new()));
+        }
+        let mut out = Vec::new();
+        for arg in args {
+            if arg.contains("${") {
+                return Ok(Err(token_error(origin, KEYWORD, "environment variables are not supported").message));
+            }
+            let tilde = expand_tilde(&arg, &self.home);
+            let path = match expand_tokens(&tilde.to_string_lossy(), values, KNOWN_HOSTS_ONLY_SSH) {
+                Ok(path) => PathBuf::from(path),
+                Err(TokenError::Unsupported(e)) => return Ok(Err(token_error(origin, KEYWORD, &e).message)),
+                Err(TokenError::Unknown(e)) => return Err(token_error(origin, KEYWORD, &e)),
+            };
+            // Rooted rather than absolute: `/x` names the same file on Windows too.
+            if !path.has_root() {
+                return Ok(Err(token_error(origin, KEYWORD, "a relative path is not supported").message));
+            }
+            out.push(path);
+        }
+        Ok(Ok(out))
     }
 
     /// Concrete `Host` aliases (no wildcard, no negation), deduplicated, in file order.
@@ -687,6 +802,9 @@ fn match_verdict(args: &[String], host: Option<&str>, alias: &str) -> Option<boo
 /// The tokens ssh_config(5) lists for `IdentityFile` that this reader cannot compute.
 const IDENTITY_FILE_ONLY_SSH: &str = "CijkLl";
 
+/// The same for `UserKnownHostsFile`, whose `%k` (the HostKeyAlias) this reader knows.
+const KNOWN_HOSTS_ONLY_SSH: &str = "CijLl";
+
 enum TokenError {
     /// A token `ssh` accepts for the keyword but this reader cannot expand.
     Unsupported(String),
@@ -753,7 +871,7 @@ mod tests {
     #[test]
     fn resolves_alias_with_globals_and_first_wins() {
         let c = SshConfigFile::parse("User global\nHost prod\n  HostName 10.0.0.5\n  Port 2200\n  User deploy\nHost *\n  User fallback\n  IdentityFile ~/.ssh/id_ed25519\n", home());
-        assert_eq!(c.resolve("prod").unwrap(), ResolvedHost { host_name: "10.0.0.5".into(), port: 2200, user: Some("global".into()), identity_files: vec![Ok("/home/u/.ssh/id_ed25519".into())], skipped_match: vec![] });
+        assert_eq!(c.resolve("prod").unwrap(), ResolvedHost { host_name: "10.0.0.5".into(), port: 2200, user: Some("global".into()), identity_files: vec![Ok("/home/u/.ssh/id_ed25519".into())], skipped_match: vec![], host_keys: HostKeySettings::default() });
     }
 
     #[test]
@@ -1361,6 +1479,199 @@ mod tests {
     #[test]
     fn a_missing_include_is_ignored() {
         let dir = home_with_config(b"Include absent\nHost h\n  Port 2200\n");
+        assert_eq!(load_home(dir.path()).resolve("h").unwrap().port, 2200);
+    }
+
+    // ---- Host key settings (#601): `UserKnownHostsFile`, `GlobalKnownHostsFile`,
+    // `HostKeyAlias` (ssh_config(5)).
+
+    #[test]
+    fn host_key_settings_are_unset_by_default() {
+        let c = SshConfigFile::parse("Host h\n  Port 2200\n", home());
+        assert_eq!(c.resolve("h").unwrap().host_keys, HostKeySettings::default());
+    }
+
+    #[test]
+    fn user_known_hosts_files_take_every_path_expanded_and_the_first_line_wins() {
+        let c = SshConfigFile::parse(
+            "Host db\n  HostName DB.example\n  UserKnownHostsFile ~/.ssh/kh_%h \"%d/kh two\" /srv/kh_%p_%r_%n\n\
+             Host *\n  UserKnownHostsFile /never\n  GlobalKnownHostsFile /etc/ssh/a /etc/ssh/b\n",
+            home(),
+        );
+        let keys = c.resolve_with("db", Some(2222), Some("deploy")).unwrap().host_keys;
+        assert_eq!(
+            keys.user_files,
+            Some(Ok(vec![
+                PathBuf::from("/home/u/.ssh/kh_db.example"),
+                PathBuf::from("/home/u/kh two"),
+                PathBuf::from("/srv/kh_2222_deploy_db"),
+            ]))
+        );
+        assert_eq!(keys.global_files, Some(vec![PathBuf::from("/etc/ssh/a"), PathBuf::from("/etc/ssh/b")]));
+        assert_eq!(keys.alias, None);
+    }
+
+    #[test]
+    fn known_hosts_none_means_no_file() {
+        let c = SshConfigFile::parse("UserKnownHostsFile none\nGlobalKnownHostsFile none\n", home());
+        let keys = c.resolve("h").unwrap().host_keys;
+        assert_eq!((keys.user_files, keys.global_files), (Some(Ok(vec![])), Some(vec![])));
+    }
+
+    #[test]
+    fn host_key_alias_is_taken_and_names_percent_k() {
+        let c = SshConfigFile::parse(
+            "Host db\n  HostKeyAlias bastion-key\n  UserKnownHostsFile ~/.ssh/kh_%k\nHost other\n  UserKnownHostsFile ~/.ssh/kh_%k\n",
+            home(),
+        );
+        let keys = c.resolve("db").unwrap().host_keys;
+        assert_eq!(keys.alias.as_deref(), Some("bastion-key"));
+        assert_eq!(keys.user_files, Some(Ok(vec![PathBuf::from("/home/u/.ssh/kh_bastion-key")])));
+        // Without an alias, %k is the host as typed.
+        let keys = c.resolve("other").unwrap().host_keys;
+        assert_eq!(keys.user_files, Some(Ok(vec![PathBuf::from("/home/u/.ssh/kh_other")])));
+    }
+
+    #[test]
+    fn a_user_known_hosts_file_this_reader_cannot_expand_fails_the_check_not_the_resolve() {
+        for value in ["~/.ssh/kh_%C", "~/.ssh/kh_%L", "${HOME}/kh", "relative/kh"] {
+            let c = SshConfigFile::parse(&format!("UserKnownHostsFile ~/.ssh/fine {value}\n"), home());
+            match c.resolve("h").unwrap().host_keys.user_files {
+                Some(Err(reason)) => {
+                    assert!(reason.starts_with("ssh config line 1: UserKnownHostsFile"), "{value}: {reason}")
+                }
+                other => panic!("{value}: {other:?}"),
+            }
+        }
+        // A token ssh itself refuses fails the resolve, as for IdentityFile.
+        let c = SshConfigFile::parse("UserKnownHostsFile ~/kh_%Z\n", home());
+        assert_eq!(c.resolve("h").unwrap_err().kind, ErrorKind::Invalid);
+    }
+
+    /// OpenSSH's rule (readconf.c, `read_config_file_depth` with `SSHCONF_CHECKPERM`):
+    /// owned by the user or root, no write bit for group or others; no other exception.
+    #[cfg(unix)]
+    #[test]
+    fn owner_and_mode_follow_openssh() {
+        let me = 1000;
+        for (uid, mode, ok) in [
+            (me, 0o100644, true),
+            (me, 0o100600, true),
+            (me, 0o100400, true),
+            (0, 0o100644, true),
+            (me, 0o100664, false),
+            (me, 0o100666, false),
+            (me, 0o100646, false),
+            (me, 0o100620, false),
+            (me, 0o100602, false),
+            (0, 0o100664, false),
+            (1001, 0o100644, false),
+            (1001, 0o100600, false),
+        ] {
+            assert_eq!(owner_and_mode_ok(uid, mode, me), ok, "uid {uid} mode {mode:o}");
+        }
+    }
+
+    #[cfg(unix)]
+    fn chmod(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// The user config writable by group or others is refused, naming it, as by `ssh`.
+    #[cfg(unix)]
+    #[test]
+    fn a_config_writable_by_others_is_refused() {
+        for (mode, ok) in [(0o644, true), (0o600, true), (0o664, false), (0o666, false), (0o646, false)] {
+            let dir = home_with_config(b"Host h\n  Port 2200\n");
+            chmod(&dir.path().join(".ssh").join("config"), mode);
+            let got = load_home(dir.path()).resolve("h");
+            if ok {
+                assert_eq!(got.unwrap().port, 2200, "mode {mode:o}");
+            } else {
+                let e = got.unwrap_err();
+                assert_eq!(e.kind, ErrorKind::Io, "mode {mode:o}");
+                assert!(e.message.starts_with("cannot read the ssh config: ~/.ssh/config: bad owner or permissions"), "{}", e.message);
+            }
+        }
+    }
+
+    /// On Windows the config and its includes go through the ACL rule of OpenSSH for Windows
+    /// (`ssh::acl`): an extra `Everyone:(W)` entry refuses the file, naming it.
+    #[cfg(windows)]
+    #[test]
+    fn a_config_writable_by_everyone_is_refused() {
+        let icacls = |path: &Path, grant: &str| {
+            let out = std::process::Command::new("icacls")
+                .arg(path)
+                .args(["/grant", grant])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+        };
+        let dir = home_with_config(b"Include config.d/work\nHost *\n  Port 2200\n");
+        let d = dir.path().join(".ssh").join("config.d");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("work"), "Host h\n  HostName elsewhere.example\n").unwrap();
+        assert_eq!(load_home(dir.path()).resolve("h").unwrap().host_name, "elsewhere.example");
+        icacls(&d.join("work"), "*S-1-1-0:(W)");
+        let e = load_home(dir.path()).resolve("h").unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Io);
+        assert!(e.message.starts_with("cannot read the ssh config: ~/.ssh/config.d/work: bad owner or permissions"), "{}", e.message);
+        let config = dir.path().join(".ssh").join("config");
+        icacls(&config, "*S-1-1-0:(W)");
+        let e = load_home(dir.path()).resolve("h").unwrap_err();
+        assert!(e.message.starts_with("cannot read the ssh config: ~/.ssh/config: bad owner or permissions"), "{}", e.message);
+    }
+
+    /// Every included file is checked too (`Include` adds `SSHCONF_CHECKPERM`), and the
+    /// refusal names it; the file is never skipped.
+    #[cfg(unix)]
+    #[test]
+    fn an_include_writable_by_group_is_refused() {
+        for include in ["Include config.d/*\n", "Include config.d/work\n"] {
+            let dir = home_with_config(format!("{include}Host *\n  Port 2200\n").as_bytes());
+            let d = dir.path().join(".ssh").join("config.d");
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("work"), "Host h\n  HostName elsewhere.example\n").unwrap();
+            chmod(&d.join("work"), 0o644);
+            assert_eq!(load_home(dir.path()).resolve("h").unwrap().host_name, "elsewhere.example");
+            chmod(&d.join("work"), 0o664);
+            let e = load_home(dir.path()).resolve("h").unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Io);
+            assert!(e.message.starts_with("cannot read the ssh config: ~/.ssh/config.d/work: bad owner or permissions"), "{}", e.message);
+        }
+    }
+
+    /// ssh checks the opened file (`fstat`): a link is judged by the file it points to,
+    /// never by the link itself (whose mode is 0777).
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_judged_by_its_target() {
+        let dir = home_with_config(b"");
+        let ssh = dir.path().join(".ssh");
+        std::fs::remove_file(ssh.join("config")).unwrap();
+        std::fs::write(ssh.join("real"), "Host h\n  Port 2200\n").unwrap();
+        chmod(&ssh.join("real"), 0o600);
+        std::os::unix::fs::symlink(ssh.join("real"), ssh.join("config")).unwrap();
+        assert_eq!(load_home(dir.path()).resolve("h").unwrap().port, 2200);
+        chmod(&ssh.join("real"), 0o666);
+        assert!(load_home(dir.path()).resolve("h").unwrap_err().message.contains("bad owner or permissions"));
+    }
+
+    /// ssh checks the files only, not the directories holding them: a config in a
+    /// directory writable by others is read, as by `ssh`.
+    #[cfg(unix)]
+    #[test]
+    fn the_directories_are_not_checked() {
+        let dir = home_with_config(b"Include config.d/*\n");
+        let d = dir.path().join(".ssh").join("config.d");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("work"), "Host h\n  Port 2200\n").unwrap();
+        chmod(&d.join("work"), 0o600);
+        chmod(&dir.path().join(".ssh").join("config"), 0o600);
+        chmod(&d, 0o777);
+        chmod(&dir.path().join(".ssh"), 0o777);
         assert_eq!(load_home(dir.path()).resolve("h").unwrap().port, 2200);
     }
 }

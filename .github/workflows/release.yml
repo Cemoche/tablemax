@@ -10,12 +10,20 @@ name: Release
 # account, so not notarised): jobs build-macos and smoke-macos. Published as experimental:
 # the release notes and the README say so, with the Gatekeeper steps (Open Anyway) and how to
 # check the download against SHA256SUMS.
+# Update feed (tauri-plugin-updater): the publish job, the only one given the updater signing
+# key (GitHub environment `release`), signs the AppImage, the .deb, the Windows installer and
+# the macOS update archive (TableMax.app in a .tar.gz, made by build-macos), checks the
+# signatures against the public key committed in src-tauri/tauri.conf.json, and publishes
+# latest.json with them (scripts/release-updater.sh).
 # - tag v<version> (e.g. v0.2.0, v0.2.0-beta.1): build, test, publish a GitHub Release with
-#   the Linux packages, the Windows installer, the macOS DMG and SHA256SUMS; its text is the install and
-#   checksum notes followed by docs/release-notes/<version>.md (scripts/release-notes.sh),
-#   which must exist before the tag is pushed;
+#   the Linux packages, the Windows installer, the macOS DMG and update archive, latest.json
+#   and SHA256SUMS; its text is the install and checksum notes followed by
+#   docs/release-notes/<version>.md (scripts/release-notes.sh), which must exist before the
+#   tag is pushed;
 # - pull request touching the packaging, or a manual run: build and test only, the
-#   packages are kept as workflow artifacts for 14 days. On a pull request the macOS jobs
+#   packages are kept as workflow artifacts for 14 days; publish-dry-run signs them with a
+#   throwaway key and writes latest.json (an artifact), without any secret, and publishes
+#   nothing. On a pull request the macOS jobs
 #   (about 30 minutes of runner time) run only when the diff touches what can change the
 #   macOS app (scripts/release-macos-needed.sh) or the pull request has the label ci:macos;
 #   tags and manual runs always run them.
@@ -94,6 +102,16 @@ jobs:
           pinned="$(bash scripts/release-tools.sh env)" # fails the step, unlike a bare eval "$(…)"
           eval "$pinned"
           pnpm build:app 2>&1 | tee "$RUNNER_TEMP/build.log"
+      # The end-to-end update test's hook (src-tauri/src/updates/e2e.rs) exists in debug builds
+      # only: its variable's name must not be in the release binary (the Update e2e workflow
+      # checks that the debug binary has it, so this grep would see it).
+      - name: The release binary has no end-to-end update test hook
+        run: |
+          test -s src-tauri/target/release/tablemax
+          if grep -a -q TABLEMAX_UPDATE_E2E src-tauri/target/release/tablemax; then
+            echo "::error::the release binary contains the debug-only update test hook (TABLEMAX_UPDATE_E2E)"; exit 1
+          fi
+          echo "ok   no TABLEMAX_UPDATE_E2E in the release binary"
       # Not dist/: that is where Vite writes the frontend build (#60).
       - name: Collect the packages
         run: |
@@ -105,6 +123,8 @@ jobs:
           bash scripts/release-files.sh --platform linux packages "$dist"
       - name: No binary needs a glibc newer than Ubuntu 22.04's
         run: bash scripts/release-smoke.sh glibc "$GLIBC_FLOOR" packages/*.deb packages/*.AppImage
+      - name: The font licence is a readable file in the .deb and the AppImage
+        run: bash scripts/release-smoke.sh licence packages/*.deb packages/*.AppImage
       - name: The AppImage was made with the pinned tools only
         run: |
           bash scripts/release-tools.sh check-log "$RUNNER_TEMP/build.log"
@@ -388,21 +408,27 @@ jobs:
       # `-- --locked`: passed to both cargo builds, which fail rather than change Cargo.lock.
       - name: Build the app and the DMG
         run: pnpm tauri build --target universal-apple-darwin -- --locked
-      - name: Collect the DMG
+      # The update archive is the app the DMG holds, in a .tar.gz with TableMax.app/ at its
+      # root: what the updater downloads and unpacks in place of the installed app. The
+      # publish job signs it (bundle.createUpdaterArtifacts stays false: no key here).
+      - name: Collect the DMG and the update archive
         run: |
           version="$(jq -r .version src-tauri/tauri.conf.json)"
           mkdir -p packages
           cp "src-tauri/target/universal-apple-darwin/release/bundle/dmg/TableMax_${version}_universal.dmg" packages/
+          bash scripts/release-updater.sh app-tarball \
+            src-tauri/target/universal-apple-darwin/release/bundle/macos/TableMax.app \
+            "packages/TableMax_${version}_universal.app.tar.gz"
           ls -l packages
           echo "$(command -v bash): $(bash --version | head -1)"
           bash scripts/release-files.sh --platform macos --version "$version" packages
       # Provenance: this checksum is what a tester compares the downloaded DMG with.
-      - name: Checksum of the DMG
+      - name: Checksum of the DMG and the update archive
         run: |
-          sum="$(cd packages && shasum -a 256 -- *.dmg)"
+          sum="$(cd packages && shasum -a 256 -- *.dmg *.app.tar.gz)"
           echo "$sum"
           {
-            echo "### SHA-256 of the DMG"
+            echo "### SHA-256 of the DMG and the update archive"
             echo
             echo '```text'
             echo "$sum"
@@ -530,22 +556,142 @@ jobs:
             "an app changed after signing"
           exit "$status"
 
-  # Runs on a tag push only (not on a manual run, even one started on a tag ref), after every smoke test. It needs no secret besides the job token:
-  # nothing is signed here (no Windows code-signing certificate, no Apple Developer ID, no
-  # updater signature; the DMG was signed ad hoc by build-macos).
+  # The steps of publish that make the update feed, on a pull request's (or a manual run's)
+  # packages: the Tauri signer with a THROWAWAY key made in this job (no secret, no
+  # environment, the job token is read-only), minisign's check, latest.json (kept as the
+  # artifact tablemax-update-feed-dry-run and shown in the job summary) and the file list of
+  # a release. Nothing is published. The committed public key must refuse these signatures.
+  # When the pull request did not build the macOS app (build-macos skipped: not needed, no
+  # label ci:macos), stand-ins take the place of the DMG and of the app. A macOS build or
+  # smoke test that ran and failed, or was cancelled, skips this job: no stand-in then.
+  publish-dry-run:
+    name: Update feed dry run (throwaway key, nothing published)
+    needs: [smoke, smoke-windows, build-macos, smoke-macos]
+    if: ${{ !cancelled() && github.event_name != 'push' && needs.smoke.result == 'success' && needs.smoke-windows.result == 'success' && (needs.smoke-macos.result == 'success' || needs.build-macos.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tablemax-linux
+          path: packages
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tablemax-windows
+          path: packages
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ needs.smoke-macos.result == 'success' }}
+        with:
+          name: tablemax-macos
+          path: packages
+      - name: Stand-in macOS files (the macOS app was not built in this run)
+        if: ${{ needs.smoke-macos.result != 'success' }}
+        run: |
+          version="$(jq -r .version src-tauri/tauri.conf.json)"
+          echo "::notice::the macOS jobs did not run: stand-in DMG and app archive (the label ci:macos builds the real ones)"
+          printf 'stand-in DMG\n' >"packages/TableMax_${version}_universal.dmg"
+          mkdir -p "$RUNNER_TEMP/stand-in/TableMax.app/Contents"
+          printf 'stand-in app\n' >"$RUNNER_TEMP/stand-in/TableMax.app/Contents/Info.plist"
+          bash scripts/release-updater.sh app-tarball "$RUNNER_TEMP/stand-in/TableMax.app" \
+            "packages/TableMax_${version}_universal.app.tar.gz"
+      # Exact versions and no cache, as in publish (the job that gets the key).
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10.34.10
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.24.0
+      # The Tauri CLI only (it signs): no dependency script runs, as in publish.
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: System packages (minisign)
+        timeout-minutes: 6
+        run: bash scripts/ci-apt-install.sh minisign
+      - name: Sign with a throwaway key, verify, and check the committed key refuses the signatures
+        run: |
+          version="$(jq -r .version src-tauri/tauri.conf.json)"
+          files=("packages/TableMax_${version}_amd64.AppImage" "packages/TableMax_${version}_amd64.deb"
+                 "packages/TableMax_${version}_x64-setup.exe" "packages/TableMax_${version}_universal.app.tar.gz")
+          key="$RUNNER_TEMP/dry-run-updater.key"
+          # A new pair without password, for this run only. The CLI prints the private key: not
+          # shown (it would be harmless, but no log of this workflow shows one).
+          if ! node_modules/.bin/tauri signer generate --ci -p "" -w "$key" >/dev/null 2>&1 || [[ ! -s "$key.pub" ]]; then
+            echo "::error::tauri signer generate failed"; exit 1
+          fi
+          TAURI_SIGNING_PRIVATE_KEY="$(cat "$key")" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" \
+            bash scripts/release-updater.sh sign "$version" "${files[@]}"
+          rm -f "$key"
+          bash scripts/release-updater.sh verify "$(cat "$key.pub")" "$version" "${files[@]}"
+          committed="$(jq -r .plugins.updater.pubkey src-tauri/tauri.conf.json)"
+          if bash scripts/release-updater.sh verify "$committed" "$version" "${files[@]}" >"$RUNNER_TEMP/foreign.log" 2>&1; then
+            cat "$RUNNER_TEMP/foreign.log"
+            echo "::error::the committed public key accepted signatures of a throwaway key"; exit 1
+          fi
+          cat "$RUNNER_TEMP/foreign.log"
+          if [[ "$(grep -c '^FAIL .*: the signature does not match this file and this public key$' "$RUNNER_TEMP/foreign.log")" != 4 ]]; then
+            echo "::error::the committed public key refused the signatures, but not for the expected reason"; exit 1
+          fi
+          echo "ok   the committed public key refuses the throwaway signatures"
+      - name: Update manifest (latest.json) and the file list of a release
+        run: |
+          version="$(jq -r .version src-tauri/tauri.conf.json)"
+          notes="$(bash scripts/release-notes.sh check "$version")"
+          bash scripts/release-updater.sh manifest "$version" "$notes" \
+            "https://github.com/Cemoche/tablemax/releases/download/v$version" packages >"$RUNNER_TEMP/latest.json"
+          mkdir -p "$RUNNER_TEMP/signatures" feed
+          mv packages/*.sig "$RUNNER_TEMP/signatures/"
+          cp "$RUNNER_TEMP/latest.json" packages/latest.json
+          cp "$RUNNER_TEMP/latest.json" feed/latest.json
+          list="$(bash scripts/release-files.sh --version "$version" packages)"
+          mapfile -t files <<<"$list"
+          (cd packages && sha256sum -- "${files[@]##*/}" | tee SHA256SUMS)
+          bash scripts/release-files.sh --version "$version" packages
+          {
+            echo "### latest.json (dry run: throwaway key, nothing published)"
+            echo
+            echo '```json'
+            jq . feed/latest.json
+            echo '```'
+          } >>"$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tablemax-update-feed-dry-run
+          path: feed/
+          retention-days: 14
+          if-no-files-found: error
+
+  # Runs on a tag push only (not on a manual run, even one started on a tag ref), after every
+  # smoke test. The ONLY job given the updater signing key: the GitHub environment `release`
+  # (limited to v* tags) holds TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD,
+  # and only the two steps that need them get them, in their environment, never printed (README,
+  # "Cutting a release"). Nothing else is signed here (no Windows code-signing certificate, no
+  # Apple Developer ID; the DMG was signed ad hoc by build-macos).
   # On a tag the macOS jobs always run (the changes job says true for every event but a pull
   # request), and a job whose needs were skipped is skipped too: publish cannot run without a
   # tested DMG. The DMG is still checked by name below, with a readable error.
+  # Order: sign the update files, check the signatures against the public key the app checks
+  # (src-tauri/tauri.conf.json: a key that does not match it stops everything), write
+  # latest.json, SHA256SUMS, then a DRAFT release holding every file, made public at once.
   publish:
     name: Publish the GitHub Release
     needs: [smoke, smoke-windows, smoke-macos]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
+    environment: release
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # First: a re-run after a failure part-way must not make a second release for the tag.
+      - name: No release or draft exists for this tag yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release-check-absent.sh "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME"
       # The packages the smoke tests ran on, by artifact name: download-artifact fails when
       # a download does not match the digest recorded at upload (digest-mismatch: error, its
       # default).
@@ -571,10 +717,70 @@ jobs:
             exit 1
           fi
           echo "ok   $dmg ($(stat -c %s "$dmg") bytes)"
+      - name: The updater signing key is there
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          missing=()
+          [[ -n "$TAURI_SIGNING_PRIVATE_KEY" ]] || missing+=(TAURI_SIGNING_PRIVATE_KEY)
+          [[ -n "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" ]] || missing+=(TAURI_SIGNING_PRIVATE_KEY_PASSWORD)
+          if [[ ${#missing[@]} -gt 0 ]]; then
+            echo "::error::the GitHub environment 'release' has no secret ${missing[*]}: see https://github.com/Cemoche/tablemax#cutting-a-release-maintainers (README, Cutting a release); nothing is published"
+            exit 1
+          fi
+          echo "ok   the updater signing key and its password are set (values not shown)"
+      # The job that gets the key runs as little as signing needs: pnpm and Node at exact
+      # versions (no "latest 10.x / 22.x"), no cache restored from another run.
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10.34.10
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.24.0
+      # For the Tauri CLI, which signs (release-updater.sh runs node_modules/.bin/tauri
+      # directly, no package script). --ignore-scripts: no dependency script runs in the job
+      # that gets the key.
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: System packages (minisign)
+        timeout-minutes: 6
+        run: bash scripts/ci-apt-install.sh minisign
+      # Each signature is bound to the version (`version:<v>` in its signed comment).
+      - name: Sign the update files
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          version="$(bash scripts/release-check-version.sh "$GITHUB_REF_NAME")"
+          bash scripts/release-updater.sh sign "$version" \
+            "packages/TableMax_${version}_amd64.AppImage" "packages/TableMax_${version}_amd64.deb" \
+            "packages/TableMax_${version}_x64-setup.exe" "packages/TableMax_${version}_universal.app.tar.gz"
+      # The key the installed apps check is the one committed in tauri.conf.json: a private key
+      # that does not match it would publish updates every app refuses. Stops here if so.
+      - name: The signatures match the public key the app checks
+        run: |
+          version="$(bash scripts/release-check-version.sh "$GITHUB_REF_NAME")"
+          pubkey="$(jq -r .plugins.updater.pubkey src-tauri/tauri.conf.json)"
+          bash scripts/release-updater.sh verify "$pubkey" "$version" \
+            "packages/TableMax_${version}_amd64.AppImage" "packages/TableMax_${version}_amd64.deb" \
+            "packages/TableMax_${version}_x64-setup.exe" "packages/TableMax_${version}_universal.app.tar.gz"
+      # Its notes are the curated docs/release-notes/<version>.md, the "What's new" of the
+      # release: never commit titles (they name features hidden in the default build). The .sig
+      # files are not published: their text is in latest.json.
+      - name: Update manifest (latest.json)
+        run: |
+          version="$(bash scripts/release-check-version.sh "$GITHUB_REF_NAME")"
+          notes="$(bash scripts/release-notes.sh check "$version")"
+          bash scripts/release-updater.sh manifest "$version" "$notes" \
+            "https://github.com/Cemoche/tablemax/releases/download/v$version" packages >"$RUNNER_TEMP/latest.json"
+          mkdir -p "$RUNNER_TEMP/signatures"
+          mv packages/*.sig "$RUNNER_TEMP/signatures/"
+          mv "$RUNNER_TEMP/latest.json" packages/latest.json
+          jq . packages/latest.json
       - name: Checksums
         run: |
-          # The .deb, the AppImage, the Windows installer and the macOS DMG, named for the
-          # tag's version, and nothing else in packages/.
+          # The .deb, the AppImage, the Windows installer, the macOS DMG and update archive,
+          # named for the tag's version, and latest.json; nothing else in packages/.
           version="$(bash scripts/release-check-version.sh "$GITHUB_REF_NAME")"
           list="$(bash scripts/release-files.sh --version "$version" packages)"
           mapfile -t files <<<"$list"
@@ -585,7 +791,8 @@ jobs:
         run: |
           version="$(bash scripts/release-check-version.sh "$GITHUB_REF_NAME")"
           prerelease=()
-          if [[ "$version" == *-* ]]; then prerelease=(--prerelease); fi
+          latest=()
+          if [[ "$version" == *-* ]]; then prerelease=(--prerelease); else latest=(--latest); fi
           # The body: the install and checksum text, then the curated notes of
           # docs/release-notes/<version>.md (docs/release-notes/README.md), written to a file
           # by the script and passed with --notes-file: the notes never go through a command
@@ -593,9 +800,14 @@ jobs:
           # last release, features hidden in this build included.
           notes="$RUNNER_TEMP/release-notes.md"
           bash scripts/release-notes.sh body "$version" >"$notes"
-          # Checked again with SHA256SUMS in place: it must list the four packages and match
-          # them. A failure stops here, before anything is public.
+          # Checked again with SHA256SUMS in place: it must list the packages and latest.json
+          # and match them. A failure stops here, before anything is public.
           list="$(bash scripts/release-files.sh --version "$version" packages)"
           mapfile -t files <<<"$list"
-          gh release create "$GITHUB_REF_NAME" "${files[@]}" \
+          # A draft first: the release, and the latest.json the installed apps read through
+          # releases/latest/download/, become public only once every file is uploaded. A
+          # failure leaves a draft only, which stops a re-run at its first step
+          # (release-check-absent.sh says what to do with it).
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" --draft \
             --verify-tag --title "TableMax $version" --notes-file "$notes" "${prerelease[@]}"
+          gh release edit "$GITHUB_REF_NAME" --draft=false "${latest[@]}"

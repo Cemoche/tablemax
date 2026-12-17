@@ -94,6 +94,7 @@ jobs:
           cargo test --manifest-path src-tauri/Cargo.toml --test 'sqlserver_*'
       - name: Container logs on failure
         if: failure()
+        timeout-minutes: 2
         run: docker compose -p "$TABLEMAX_TEST_PROJECT" -f docker-compose.test.yml --profile sqlserver logs --tail 200
       - name: Stop the test stack
         if: always()
