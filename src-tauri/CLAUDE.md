@@ -227,7 +227,11 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   new calls are refused at once (`NotTried`). A `set` that succeeds after its timeout is undone;
   an undo that fails is remembered (in memory, until the app quits): the next call on that
   entry removes it first, else a `get` says what the keyring holds and `read_previous` reads
-  it as `Unreadable`. Callers serialize same-entry calls with the identity lock.
+  it as `Unreadable`. Across restarts (#895): `store::save_connection` marks every saved
+  entry whose set timed out (`keyring_typed_left`, migration 7: id + kind; a mark it cannot
+  write is said in the save's error), a successful save or delete of the entry clears it,
+  and a connect reads through `store::read_keyring_secret`, which removes a marked entry
+  first or refuses. Callers serialize same-entry calls with the identity lock.
   `testing::GatedSecretStore` (tests): a store that blocks until opened. `MemorySecretStore` (tests).
 - `keyring_sweep.rs` (#850) — the daily keyring cleanup, a spawned task started by the manager after the
   first successful keyring use (`with_keyring_sweep`, `keyring_used`; a locked Linux collection

@@ -187,10 +187,10 @@ pub fn os_keyring() -> Arc<BoundedSecretStore> {
 ///   fails, the entry is remembered: the next call on it removes it first; a `get` that
 ///   cannot is refused with a message saying what the keyring holds (as #751 does), and a
 ///   `read_previous` (a save about to replace it) reads it as `Unreadable`, nothing to put
-///   back. The mark lives in memory only, so it lasts until the app quits: it needs a set
-///   that succeeded and a delete that failed right after on a keyring that answered both,
-///   the id is already in `keyring_leftovers` (the timed-out write noted it), and this module
-///   never writes `app.db`;
+///   back. This mark lives in memory and this module never writes `app.db`: the save path
+///   (`store::save_connection`) records in `app.db` every saved entry whose set timed out
+///   (#895: the keyring may still apply it, even after the app quits), and a connect
+///   (`store::read_keyring_secret`) removes such an entry before any read, or refuses;
 /// - a late `delete` leaves the entry removed (the next connect asks for it);
 /// - late reads and failures are dropped (a read value is freed, never used).
 ///
@@ -243,7 +243,7 @@ fn secret_name(kind: SecretKind) -> &'static str {
     }
 }
 
-fn typed_left_error(kind: SecretKind) -> AppError {
+pub(crate) fn typed_left_error(kind: SecretKind) -> AppError {
     let name = secret_name(kind);
     AppError::new(
         ErrorKind::Secret,
@@ -469,6 +469,8 @@ pub mod testing {
         pub fail_deletes: AtomicBool,
         /// `get` panics (after the gate).
         pub panic_gets: AtomicBool,
+        /// Only `set` waits at the gate: reads and deletes answer at once.
+        pub sets_only: AtomicBool,
         pub sets: AtomicUsize,
         pub deletes: AtomicUsize,
     }
@@ -487,6 +489,13 @@ pub mod testing {
             self.opened.notify_all();
         }
 
+        /// The gate of a call other than `set`.
+        fn pass_other(&self) {
+            if !self.sets_only.load(SeqCst) {
+                self.pass();
+            }
+        }
+
         fn pass(&self) {
             let closed = self.closed.lock().unwrap();
             drop(self.opened.wait_while(closed, |c| *c).unwrap());
@@ -496,7 +505,7 @@ pub mod testing {
     impl SecretStore for GatedSecretStore {
         fn available(&self) -> bool {
             if !self.status_passes.load(SeqCst) {
-                self.pass();
+                self.pass_other();
             }
             true
         }
@@ -509,12 +518,12 @@ pub mod testing {
             self.inner.set(key, value)
         }
         fn get(&self, key: &SecretKey) -> AppResult<Option<String>> {
-            self.pass();
+            self.pass_other();
             assert!(!self.panic_gets.load(SeqCst), "injected panic");
             self.inner.get(key)
         }
         fn delete(&self, key: &SecretKey) -> AppResult<()> {
-            self.pass();
+            self.pass_other();
             self.deletes.fetch_add(1, SeqCst);
             if self.fail_deletes.load(SeqCst) {
                 return Err(AppError::new(ErrorKind::Secret, "keyring delete failed: refused"));
