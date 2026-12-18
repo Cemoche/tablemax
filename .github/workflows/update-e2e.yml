@@ -200,9 +200,11 @@ jobs:
   macos-result:
     name: macos result
     needs: macos
-    # A cancelled macos job (no runner) must not turn into a failure NOR a pass here: the job is
+    # A macos job that never got a runner must not turn into a failure NOR a pass here: the job is
     # skipped, so the merge queue re-runs the cancelled job instead of reading a false result.
-    if: ${{ always() && needs.macos.result != 'cancelled' }}
+    # Only a real outcome runs it: GitHub reports such a job as `abandoned` (not documented), not
+    # `cancelled`, so a `!= 'cancelled'` guard let it fail (#886).
+    if: ${{ always() && (needs.macos.result == 'success' || needs.macos.result == 'failure') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

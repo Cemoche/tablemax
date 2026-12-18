@@ -80,6 +80,7 @@ use crate::driver::{
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::flags;
 use crate::history::{self, HistoryEntry, NewHistoryEntry};
+use crate::keyring_sweep;
 use crate::import::{self, IMPORT_TTL, ImportPreview, ImportResult, LastPick, PendingImports};
 use crate::mongo_queries::{self, SavedMongoQuery};
 use crate::safety::{self, SafeMode};
@@ -828,6 +829,9 @@ pub struct SessionManager {
     /// its identity check ([`Self::bound_secret`]): a read never sees a connection half
     /// saved, its old identity with its new secret.
     identity: Arc<Mutex<()>>,
+    /// The keyring cleanup is armed (`with_keyring_sweep`) / has been started this run.
+    sweep_on_use: bool,
+    sweep_started: AtomicBool,
     /// Set once the saved connections were checked for a password in a saved field
     /// ([`Self::list_connections`]).
     leaks_repaired: Arc<Mutex<bool>>,
@@ -1342,6 +1346,8 @@ impl SessionManager {
             doc_reads: DocReads::default(),
             users_reads: UsersReads::default(),
             identity: Arc::default(),
+            sweep_on_use: false,
+            sweep_started: AtomicBool::new(false),
             leaks_repaired: Default::default(),
             widget_timeout: driver::readonly::WIDGET_TIMEOUT,
         }
@@ -1475,11 +1481,16 @@ impl SessionManager {
             self.secrets.clone(),
             self.identity.clone(),
         );
-        blocking(move || {
+        let wrote = password.is_some() || ssh_secret.is_some();
+        let saved = blocking(move || {
             let _identity = lock_identity(&identity);
             store::save_connection(&st, sec.as_ref(), cfg, password, ssh_secret)
         })
-        .await
+        .await;
+        if wrote && saved.is_ok() {
+            self.keyring_used();
+        }
+        saved
     }
 
     /// Reads the TablePlus export at `path` (decrypted with `password`) and keeps its
@@ -1554,6 +1565,43 @@ impl SessionManager {
     pub async fn ssh_hosts(&self) -> AppResult<Vec<String>> {
         let config = self.ssh_config.clone();
         blocking(move || Ok(config.unwrap_or_else(|| Arc::new(user_config())).aliases())).await
+    }
+
+    /// Arms the daily keyring cleanup (`keyring_sweep`): it then runs once per process, in the
+    /// background, after the first successful keyring use (see [`Self::keyring_used`]).
+    pub fn with_keyring_sweep(mut self) -> Self {
+        self.sweep_on_use = true;
+        self
+    }
+
+    /// Called after a save that wrote the keyring or a connect that read it: the collection
+    /// is unlocked by the user's own action, so the cleanup's deletes cannot open an unlock
+    /// prompt of their own (a locked Linux collection asks, unbounded). Starts the cleanup
+    /// once. It holds the identity lock for one entry at a time, never across the run. Never
+    /// an error; a failure is one stderr line with counts.
+    fn keyring_used(&self) {
+        if !self.sweep_on_use || self.sweep_started.swap(true, SeqCst) {
+            return;
+        }
+        let (st, sec, identity) = (self.store.clone(), self.secrets.clone(), self.identity.clone());
+        tauri::async_runtime::spawn(async move {
+            let report = blocking(move || {
+                Ok(keyring_sweep::sweep_if_due(&st, sec.as_ref(), crate::updates::now_ms(), &keyring_sweep::LIMITS, || {
+                    lock_identity(&identity)
+                }))
+            })
+            .await;
+            if let Ok(report) = report
+                && (report.failed > 0 || report.cut_short)
+            {
+                crate::stderr::notice(&format!(
+                    "tablemax: keyring cleanup: {} of {} removals failed{}",
+                    report.failed,
+                    report.calls,
+                    if report.cut_short { ", stopped early" } else { "" }
+                ));
+            }
+        });
     }
 
     pub async fn delete_connection(&self, id: &str) -> AppResult<()> {
@@ -1661,7 +1709,7 @@ impl SessionManager {
     ) -> AppResult<Option<Option<String>>> {
         let (store, secrets, cfg) = (self.store.clone(), self.secrets.clone(), cfg.clone());
         let identity = self.identity.clone();
-        blocking(move || {
+        let read = blocking(move || {
             let _identity = lock_identity(&identity);
             match store.get(&cfg.id) {
                 Ok(saved) if secret_follows(&saved, &cfg, kind) => {}
@@ -1671,7 +1719,11 @@ impl SessionManager {
             }
             secrets.get(&SecretKey::new(cfg.id, kind)).map(Some)
         })
-        .await
+        .await;
+        if matches!(read, Ok(Some(Some(_)))) {
+            self.keyring_used();
+        }
+        read
     }
 
     /// Opens the SSH tunnel of `cfg` to its DB `host:port`, or `None` without SSH.
@@ -2175,6 +2227,24 @@ impl SessionManager {
             .get(workspace_id)
             .ok_or_else(|| workspace_not_found(workspace_id))?;
         Ok(ws.traffic.totals())
+    }
+
+    /// The database the workspace is on, by name: the one it switched to, else its
+    /// connection's own (`None` when the connection names none, e.g. SQLite). Unlike
+    /// [`Self::workspace_database`], switching back to the connection's own database gives
+    /// the same answer as never switching.
+    pub fn workspace_database_name(&self, workspace_id: &str) -> AppResult<Option<String>> {
+        let st = self.state();
+        let ws = st
+            .workspaces
+            .get(workspace_id)
+            .ok_or_else(|| workspace_not_found(workspace_id))?;
+        Ok(ws.database.clone().or_else(|| {
+            ws.config
+                .database
+                .clone()
+                .filter(|db| !db.trim().is_empty())
+        }))
     }
 
     /// The workspace's switched-to database (`None`: the connection's own).
@@ -10738,6 +10808,29 @@ mod tests {
         mgr.delete_connection("c1").await.unwrap();
         assert!(mgr.list_connections().await.unwrap().is_empty());
         assert_eq!(std::fs::read_dir(&queries).unwrap().count(), 0);
+    }
+
+    /// #850: the keyring cleanup does not run at the start but after the first keyring use, so
+    /// a locked Secret Service collection is never asked to unlock by a sweep of its own.
+    #[tokio::test]
+    async fn the_keyring_sweep_waits_for_the_first_keyring_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(MemorySecretStore::new());
+        secrets.set(&SecretKey::new("orphan", SecretKind::DbPassword), "typed").unwrap();
+        let mgr = manager(&dir, secrets.clone()).with_keyring_sweep();
+        keyring_sweep::note_leftover(&mgr.store, "orphan", crate::updates::now_ms());
+        // A save that writes nothing to the keyring does not start it.
+        mgr.save_connection(cfg(DriverKind::Postgres, PasswordMode::Ask), None, None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(secrets.get(&SecretKey::new("orphan", SecretKind::DbPassword)).unwrap().is_some());
+        // One that does, does.
+        mgr.save_connection(cfg(DriverKind::Postgres, PasswordMode::Keyring), Some("pw".into()), None).await.unwrap();
+        let gone = async {
+            while secrets.get(&SecretKey::new("orphan", SecretKind::DbPassword)).unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), gone).await.expect("the sweep ran after the keyring was used");
     }
 
     /// A store that cannot be written (here: not even read, so it is an empty stand-in) refuses

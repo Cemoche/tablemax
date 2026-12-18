@@ -664,6 +664,62 @@ async fn ssh_user_from_config_alias() {
     fx.mgr.close_workspace(&ws.workspace_id).await.unwrap();
 }
 
+/// `test_connection` through the alias `tm-sshd` of an ssh config made of `extra` after
+/// the alias' HostName / Port / User (#681).
+async fn test_through_alias(extra: &str) -> AppResult<String> {
+    let (ssh_host, ssh_port) = ssh_addr();
+    let home = tempfile::tempdir().unwrap();
+    let config = SshConfigFile::parse(
+        &format!("Host tm-sshd\n  HostName {ssh_host}\n  Port {ssh_port}\n  User {SSH_USER}\n{extra}"),
+        home.path(),
+    );
+    let fx = fixture_with(config);
+    let ssh = SshSettings {
+        host: "tm-sshd".into(),
+        port: None,
+        user: None,
+        auth: SshAuth::Password,
+        key_file: None,
+        secret_mode: PasswordMode::Ask,
+    };
+    let (cfg, pw) = pg_over_ssh(ssh);
+    fx.mgr
+        .test_connection(&cfg, pw, Some(SSH_PASSWORD.into()), None)
+        .await
+}
+
+/// `StrictHostKeyChecking no` / `accept-new` and known_hosts files on `/dev/null` in the
+/// ssh config never skip the app's check: the unknown key is still asked about.
+#[tokio::test]
+async fn config_host_key_keywords_do_not_skip_the_check() {
+    for strict in ["no", "accept-new"] {
+        let e = test_through_alias(&format!(
+            "  StrictHostKeyChecking {strict}\n  UserKnownHostsFile /dev/null\n  GlobalKnownHostsFile /dev/null\n"
+        ))
+        .await
+        .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::HostKeyUnknown, "{strict}: {}", e.message);
+    }
+}
+
+/// What would make the app connect elsewhere or less securely than `ssh` is refused
+/// before any connection: a jump host, a proxy command, a `Match exec`, a
+/// `HostKeyAlgorithms` the app cannot meet.
+#[tokio::test]
+async fn config_proxy_exec_and_algorithms_are_refused() {
+    let table = [
+        ("  ProxyJump tm-sshd\n", "through ProxyJump"),
+        ("  ProxyCommand nc %h %p\n", "through ProxyCommand"),
+        ("Match originalhost tm-sshd exec \"true\"\n  IdentityFile ~/k\n", "`Match exec` runs a command"),
+        ("  HostKeyAlgorithms ssh-dss\n", "leaves no host key algorithm"),
+    ];
+    for (extra, expected) in table {
+        let e = test_through_alias(extra).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid, "{extra:?}: {}", e.message);
+        assert!(e.message.contains(expected), "{extra:?}: {}", e.message);
+    }
+}
+
 #[tokio::test]
 async fn test_connection_over_ssh_for_unsaved_config() {
     let fx = fixture();
