@@ -144,8 +144,9 @@ export function FilterBar({
       setMode(combine);
     }
   }
-  // Once the rebuild is committed, the bar's own apply no longer stands for the props.
-  useEffect(() => {
+  // Once the rebuild is committed, the bar's own apply no longer stands for the props. A layout
+  // effect: a passive one could run after an Apply click already set a fresh `own` key and null it.
+  useLayoutEffect(() => {
     if (seen !== own.current) own.current = null;
   }, [seen]);
   const { rows, blank, off, applied, dirty } = state;

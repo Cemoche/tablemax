@@ -19,7 +19,7 @@ import {
   sprites,
 } from "@glideapps/glide-data-grid";
 import "@glideapps/glide-data-grid/dist/index.css";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { toTsv } from "../../lib/copyFormats";
 import { type KeymapActionId, effectiveShortcuts } from "../../lib/keymap";
 import { isModKey } from "../../lib/platform";
@@ -345,8 +345,9 @@ export function DataGrid({
     setSelectionData(data);
     setSelection(EMPTY_SELECTION);
   }
-  // The anchor goes with the selection, once the reset above is committed.
-  useEffect(() => {
+  // The anchor goes with the selection, once the reset above is committed. A layout effect: a
+  // passive one could run a task after an async commit, and a Shift+click would extend from the old anchor.
+  useLayoutEffect(() => {
     anchor.current = null;
   }, [selectionData]);
   const [headerMenu, setHeaderMenu] = useState<{ col: number; x: number; y: number } | null>(null);
