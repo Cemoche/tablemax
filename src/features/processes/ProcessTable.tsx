@@ -4,6 +4,7 @@ import { strings } from "../../lib/strings";
 import { tip, tipIfCut } from "../../lib/tooltip";
 import type { ProcessInfo } from "../../lib/types";
 import { type ProcessColumn, type ProcessSort, oneLine, processCell } from "./processRows";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const S = strings.processes;
 
@@ -205,7 +206,7 @@ export function ProcessTable({ rows, matching, columns, sort, onSort, selection,
     else onSelection(only(id));
   };
   const pickRef = useRef(pick);
-  pickRef.current = pick;
+  useSyncRef(pickRef, pick);
   const onPick = useCallback((e: MouseEvent, id: number) => pickRef.current(e, id), []);
 
   return (

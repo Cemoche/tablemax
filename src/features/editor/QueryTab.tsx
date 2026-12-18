@@ -29,6 +29,7 @@ import { changesSchema } from "./schemaChange";
 import { ResultsPanel, type ShownRow } from "./ResultsPanel";
 import { type EditorSelection, type RunMode, SqlEditor, insertAtCursor } from "./SqlEditor";
 import { type Statement, delimiterAt, splitBatches, splitStatements, statementAt } from "./splitStatements";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const SAVE_DEBOUNCE_MS = 300;
 
@@ -288,7 +289,7 @@ export function QueryTab({ workspace, tab }: Props) {
     send(one ? [one] : []);
   };
   const runModeRef = useRef(runMode);
-  runModeRef.current = runMode;
+  useSyncRef(runModeRef, runMode);
 
   // ---- Sidebar requests: insert at the cursor (one undo step), run the whole tab. ----
   const insertSql = (sql: string) => {
@@ -299,7 +300,7 @@ export function QueryTab({ workspace, tab }: Props) {
     onChange(cur.slice(0, from) + sql + cur.slice(to));
   };
   const insertRef = useRef(insertSql);
-  insertRef.current = insertSql;
+  useSyncRef(insertRef, insertSql);
   // Taken from the store (not the rendered value), so a request is consumed once, also
   // when the tab mounts after it (a tab just opened) or effects run twice (StrictMode).
   const insertRequest = useChrome((s) => s.editorInserts[tabId]);
@@ -405,7 +406,7 @@ export function QueryTab({ workspace, tab }: Props) {
   // Split view: the panel shows in the focused pane only.
   const paneFocused = usePaneFocused();
   const paneFocusedRef = useRef(paneFocused);
-  paneFocusedRef.current = paneFocused;
+  useSyncRef(paneFocusedRef, paneFocused);
   const detailsShown = detailsOpen && runHasResults(run) && paneFocused;
   const [shownRow, setShownRow] = useState<ShownRow | null>(null);
   const detailsData = shownRow?.data ?? null;

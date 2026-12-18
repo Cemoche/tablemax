@@ -14,6 +14,7 @@ import {
 import { sslModesFor } from "../../lib/ssl";
 import { strings } from "../../lib/strings";
 import type { AppError, ConnectionConfig, SshAuth, SslMode } from "../../lib/types";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 export interface FlowSecrets {
   password: string | null;
@@ -213,9 +214,9 @@ export function useConnectFlow<C, T>(
   );
   const askedRef = useRef(0);
   const runRef = useRef(run);
-  runRef.current = run;
+  useSyncRef(runRef, run);
   const tlsRef = useRef(tls);
-  tlsRef.current = tls;
+  useSyncRef(tlsRef, tls);
   /** Resolves the prompt on screen with its answer, or null for Cancel. */
   const answerRef = useRef<((value: string | null) => void) | null>(null);
   /** Generation of the current flow; older flows are superseded. */

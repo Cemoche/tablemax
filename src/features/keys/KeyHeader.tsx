@@ -9,6 +9,7 @@ import type { KeyInfo } from "../../lib/types";
 import { usePaneFocused } from "../workspace/paneContext";
 import { keyLabel } from "./keyLabel";
 import { keyClipboardText } from "./keyName";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const h = strings.keyTab.header;
 
@@ -62,7 +63,7 @@ function useTtlCountdown(
   const deadline = ttl.t === "ms" ? loadedAt + ttl.ms : null;
   const [now, setNow] = useState(() => Date.now());
   const onExpiredRef = useRef(onExpired);
-  onExpiredRef.current = onExpired;
+  useSyncRef(onExpiredRef, onExpired);
   useEffect(() => {
     if (deadline === null) return;
     const reloadAt = Math.max(deadline, loadedAt + Math.max(EXPIRY_RELOAD_MIN_MS, floorMs));

@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { create } from "zustand";
 import { persistedWidth } from "../lib/persistedWidth";
+import { useSyncRef } from "../lib/useSyncRef";
 
 /** What a toolbar button asks the command palette to show. */
 export interface PaletteRequest {
@@ -239,7 +240,7 @@ export const useChrome = create<ChromeState>((set, get) => ({
 export function useOnRequest(value: number, fn: () => void): void {
   const seen = useRef(value);
   const fnRef = useRef(fn);
-  fnRef.current = fn;
+  useSyncRef(fnRef, fn);
   useEffect(() => {
     if (value === seen.current) return;
     seen.current = value;

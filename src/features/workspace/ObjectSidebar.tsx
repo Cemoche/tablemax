@@ -20,6 +20,7 @@ import { copyText } from "../sidebar/sqlActions";
 import { collectionTip, tipLabel, useStatsTip } from "../documents/statsTip";
 import { type TreeApi, treeRowHeight, useVirtualTree } from "../sidebar/virtualTree";
 import { StatusText } from "../chrome/StatusText";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 export { type TreeApi, treeRowHeight };
 
@@ -77,7 +78,7 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
   const [opened, setOpened] = useState<Record<string, DbObject>>({});
   const [columns, setColumns] = useState<Record<string, ColumnsState>>({});
   const columnsRef = useRef(columns);
-  columnsRef.current = columns;
+  useSyncRef(columnsRef, columns);
   /** Bumped by a reload or another schema: late answers of older loads are ignored. */
   const columnsGen = useRef(0);
   /** Keys whose columns are being loaded (this generation). */
@@ -90,7 +91,7 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
    */
   const [menu, setMenu] = useState<{ entry: Entry; anchor: MenuAnchor; row: number } | null>(null);
   const menuRef = useRef(menu);
-  menuRef.current = menu;
+  useSyncRef(menuRef, menu);
   /** The row last clicked; until another tab is shown, it wins over the active tab's object. */
   const [selected, setSelected] = useState<string | null>(null);
   const tree = useRef<TreeApi | null>(null);
@@ -167,7 +168,7 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
     restoreFocusOnClose("outside", () => tree.current?.focusKey(entryKey(open.entry), open.row));
   };
   const dropMenuRef = useRef(dropMenu);
-  dropMenuRef.current = dropMenu;
+  useSyncRef(dropMenuRef, dropMenu);
 
   // Another schema or database: nothing stays open, nothing is kept.
   useEffect(() => {

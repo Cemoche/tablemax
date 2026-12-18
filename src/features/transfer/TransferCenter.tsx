@@ -6,6 +6,7 @@ import { useDismissOnModalOpen } from "../../lib/transientOverlay";
 import { type Transfer, useTransfers } from "../../stores/transfers";
 import { ICON, iconButton, pillGroup } from "../chrome/toolbarStyles";
 import { TransferProgress } from "./TransferProgress";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const t = strings.transfer;
 
@@ -48,7 +49,7 @@ function Announcer({ transfers }: { transfers: Transfer[] }) {
 function Popover({ transfers, onClose }: { transfers: Transfer[]; onClose: (refocus: boolean) => void }) {
   const ref = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
-  close.current = onClose;
+  useSyncRef(close, onClose);
   useDismissOnModalOpen(ref, () => close.current(false), {
     returnTo: () => ref.current?.parentElement?.querySelector('[aria-haspopup="dialog"]'),
   });

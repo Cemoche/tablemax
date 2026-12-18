@@ -8,6 +8,7 @@ import { canRestoreTo, resolveOpener } from "../../lib/useRestoreFocus";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { guardFocusRestore } from "./focusActiveTab";
 import { tabKindLabel, tabTitle, tabsByMru } from "./tabInfo";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 /**
  * The keys (`KeyboardEvent.key`) of the modifiers a spec holds down while its key is
@@ -39,7 +40,7 @@ export function TabSwitcher({ workspace }: { workspace: Workspace }) {
   const [index, setIndex] = useState<number | null>(null);
   const indexRef = useRef<number | null>(null);
   const wsRef = useRef(workspace);
-  wsRef.current = workspace;
+  useSyncRef(wsRef, workspace);
   const { id } = workspace;
   /** The modifier keys whose release activates the selection (those of the opening spec). */
   const heldRef = useRef<string[]>([]);

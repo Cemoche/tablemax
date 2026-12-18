@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 /** Rows kept rendered above and below the visible ones. */
 export const OVERSCAN = 12;
@@ -118,9 +119,9 @@ export function useVirtualTree({ apiRef, count, rowHeight, keyAt, indexOfKey, se
     }
   };
   const focusRef = useRef(focusRow);
-  focusRef.current = focusRow;
+  useSyncRef(focusRef, focusRow);
   const keyIndexRef = useRef(indexOfKey);
-  keyIndexRef.current = indexOfKey;
+  useSyncRef(keyIndexRef, indexOfKey);
   useImperativeHandle(
     apiRef,
     () => ({

@@ -8,6 +8,7 @@ import type { QueryRun } from "../../stores/queryRuns";
 import { StatusText } from "../chrome/StatusText";
 import { ResultGrid } from "../grid/ResultGrid";
 import { type RowKey, useWindowedList } from "./useWindowedList";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 type View = "data" | "message";
 
@@ -286,7 +287,7 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
   const shownRow = pick && pick.data === shownData ? pick.row : null;
   if (run?.error && view === "message" && errorSeen !== run.id) setErrorSeen(run.id);
   const onShownRowRef = useRef(onShownRow);
-  onShownRowRef.current = onShownRow;
+  useSyncRef(onShownRowRef, onShownRow);
   useEffect(() => {
     onShownRowRef.current?.(shownData ? { data: shownData, row: shownRow } : null);
   }, [shownData, shownRow]);

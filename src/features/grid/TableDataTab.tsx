@@ -82,10 +82,12 @@ function CommitConfirmDialog({
   // What had the focus when the confirmation appeared (the toolbar's Commit, the grid…),
   // read before the dialog's own autofocus moves it (as useRestoreFocus does).
   const opener = useRef<Element | null>(null);
-  if (!confirm) {
-    opener.current = null;
-    return null;
-  }
+  // Forgotten once the dialog is gone (committed), so the next one captures its own.
+  useEffect(() => {
+    if (!confirm) opener.current = null;
+  }, [confirm]);
+  if (!confirm) return null;
+  // Set once per opening (the lazy-initialisation pattern React allows for a ref).
   opener.current ??= document.activeElement;
   const store = usePendingChanges.getState;
   return (

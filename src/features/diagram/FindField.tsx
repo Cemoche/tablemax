@@ -5,6 +5,7 @@ import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import { useDiagramViews } from "../../stores/diagramViews";
 import { TOOLBAR_BUTTON } from "./DiagramToolbar";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const P = strings.diagram.panel;
 
@@ -29,7 +30,7 @@ export function FindField({ tabId, query, onQuery, onEnter }: FindFieldProps) {
   const request = useDiagramViews((s) => s.views.get(tabId)?.findRequest ?? null);
   const seen = useRef(request?.n ?? 0);
   const onQueryRef = useRef(onQuery);
-  onQueryRef.current = onQuery;
+  useSyncRef(onQueryRef, onQuery);
   useEffect(() => {
     if (!request || request.n === seen.current) return;
     seen.current = request.n;

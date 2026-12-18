@@ -26,6 +26,7 @@ import {
 import { FilterSqlPreview, type SqlPreviewState } from "./FilterSqlPreview";
 import { type MenuEntry, MenuButton } from "./MenuButton";
 import { ROW_EXPORT_SHIPPED } from "./rowExport";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 interface Props {
   /** The bar's element id (the Filters button controls it). */
@@ -138,12 +139,15 @@ export function FilterBar({
   if (seen !== propsKey) {
     setSeen(propsKey);
     if (propsKey !== own.current) {
-      own.current = null;
       setState(rowsFrom(filters, columns));
       setErrors({});
       setMode(combine);
     }
   }
+  // Once the rebuild is committed, the bar's own apply no longer stands for the props.
+  useEffect(() => {
+    if (seen !== own.current) own.current = null;
+  }, [seen]);
   const { rows, blank, off, applied, dirty } = state;
 
   /** Where the focus goes after the next render (a row added, removed or started). */
@@ -164,7 +168,7 @@ export function FilterBar({
   }, [focusSeq]);
 
   const stateRef = useRef(state);
-  stateRef.current = state;
+  useSyncRef(stateRef, state);
   const startSeq = start?.seq;
   useEffect(() => {
     if (!start) return;
@@ -388,10 +392,11 @@ export function FilterBar({
     if (refocus) sqlButton.current?.focus();
   };
   // Hidden (Ctrl+F, Escape, Filters): the preview goes, so it does not come back on reopen.
-  if (!open && sql !== null) {
-    sqlRun.current++;
-    setSql(null);
-  }
+  if (!open && sql !== null) setSql(null);
+  // A layout effect: a preview still on its way must be ignored before it can resolve.
+  useLayoutEffect(() => {
+    if (!open) sqlRun.current++;
+  }, [open]);
 
   const rowNumber = (rowId: string) => rows.findIndex((r) => r.id === rowId) + 1;
   const optionItems = (): MenuEntry[] => {

@@ -2,6 +2,7 @@ import { useCallback, useMemo, useRef, useState } from "react";
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import type { DocumentPage, ObjectRef } from "../../lib/types";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 /** A document left out of the page (`ejson: null`) and asked for by the JSON or tree view. */
 export type LoadedDoc = { s: "loading" } | { s: "ready"; text: string } | { s: "failed"; message: string };
@@ -28,7 +29,7 @@ export function useLoadedDocs(workspaceId: string, object: ObjectRef, page: Docu
   const [state, setState] = useState<{ page: DocumentPage | null; map: Record<string, LoadedDoc> }>({ page, map: {} });
   const map = state.page === page ? state.map : NONE;
   const pageRef = useRef(page);
-  pageRef.current = page;
+  useSyncRef(pageRef, page);
   const load = useCallback(
     (id: string) => {
       if (id === "") return;

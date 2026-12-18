@@ -13,6 +13,7 @@ import { KeyDeleteDialog } from "./KeyDeleteDialog";
 import { KeyHeader, expiryReloadFloor, ttlOf } from "./KeyHeader";
 import { StringViewer } from "./StringViewer";
 import { keyLabel } from "./keyLabel";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const k = strings.keyTab;
 
@@ -63,9 +64,9 @@ export function KeyTab({ workspaceId, tabId, object }: Props) {
   const seq = useRef(0);
   const versions = useRef(0);
   const target = useRef({ workspaceId, object });
-  target.current = { workspaceId, object };
+  useSyncRef(target, { workspaceId, object });
   const shownState = useRef(state);
-  shownState.current = state;
+  useSyncRef(shownState, state);
   const workspace = useWorkspaces((s) => s.workspaces.find((w) => w.id === workspaceId));
   const root = useRef<HTMLDivElement>(null);
   /** The focus was in the tab's content before the last render replaced it. */

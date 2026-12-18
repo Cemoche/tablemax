@@ -1,6 +1,7 @@
 import { type RefObject, useEffect, useRef } from "react";
 import { onModalOpen } from "./useModalFocus";
 import { registerFocusHandoff } from "./useRestoreFocus";
+import { useSyncRef } from "./useSyncRef";
 
 /**
  * The shared rule for a transient overlay (context menu, popover, menu button's list): a
@@ -20,9 +21,9 @@ export function useDismissOnModalOpen(
   { active = true, returnTo }: { active?: boolean; returnTo?: () => Element | null | undefined } = {},
 ): void {
   const dismissRef = useRef(dismiss);
-  dismissRef.current = dismiss;
+  useSyncRef(dismissRef, dismiss);
   const returnRef = useRef(returnTo);
-  returnRef.current = returnTo;
+  useSyncRef(returnRef, returnTo);
   const first = useRef<Element | null | undefined>(undefined);
   if (first.current === undefined) first.current = document.activeElement;
   useEffect(() => {

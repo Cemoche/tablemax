@@ -13,6 +13,7 @@ import { cellText, engineReason, type GridCaps, gridEditingOn, insertValuesOf, p
 import type { MenuItem } from "./GridContextMenu";
 import { blockAt, type CellBlock } from "./gridSelection";
 import { useTableInfo } from "./useTableInfo";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 /**
  * A display row by identity (display indexes move with inserts, reloads and pages): an
@@ -152,7 +153,7 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload, ca
   );
   // The latest model, page and row ids, for actions resolving a record captured earlier.
   const latest = useRef({ model, result, rowIds });
-  latest.current = { model, result, rowIds };
+  useSyncRef(latest, { model, result, rowIds });
   const rowSignature = result ? `${pageId(result)}|${locked ? 1 : 0}|${rowIds.join("\u0000")}` : "";
 
   const store = usePendingChanges.getState;

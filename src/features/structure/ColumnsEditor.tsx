@@ -40,6 +40,7 @@ import {
 } from "./draft";
 import { shownMessage, shownName } from "./shownText";
 import { badge, pendingDelete, pendingEdit, pendingInsert, td, th } from "./tableStyles";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const s = strings.structure;
 const c = strings.structureEdit.columns;
@@ -632,7 +633,7 @@ export function ColumnsEditor({ tabId, object, info, dialect, editable, openRequ
   };
 
   const latest = useRef({ startEdit, finishEdit, toggleNull, undo, editing, moveTo, rows });
-  latest.current = { startEdit, finishEdit, toggleNull, undo, editing, moveTo, rows };
+  useSyncRef(latest, { startEdit, finishEdit, toggleNull, undo, editing, moveTo, rows });
   const h = useMemo<Handlers>(
     () => ({
       activate: (index, col) => {

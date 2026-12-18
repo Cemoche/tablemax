@@ -39,6 +39,7 @@ import { useFlags } from "./stores/flags";
 import { restoreSession, startSessionAutosave } from "./stores/session";
 import { useUpdates } from "./stores/updates";
 import { useWorkspaces } from "./stores/workspaces";
+import { useSyncRef } from "./lib/useSyncRef";
 
 type View = "connections" | "workspace";
 
@@ -173,7 +174,7 @@ function App() {
   const connectRequest = useWorkspaces((s) => s.connectRequest);
   /** Connection of the workspace on screen (null on the connections view), read when a connect fails. */
   const shownConnection = useRef<string | null>(null);
-  shownConnection.current = showWorkspace ? activeWorkspace.connectionId : null;
+  useSyncRef(shownConnection, showWorkspace ? activeWorkspace.connectionId : null);
   // Each open is bound to its connection; a newer open supersedes a pending one.
   const openFlow = useConnectFlow(
     async (s, cfg: ConnectionConfig) => {

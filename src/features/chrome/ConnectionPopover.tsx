@@ -5,6 +5,7 @@ import { useDismissOnModalOpen } from "../../lib/transientOverlay";
 import type { ConnectionConfig, Dialect } from "../../lib/types";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { TlsIndicator, liveSecurity, riskOf, sessionStateLabel } from "./TlsIndicator";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const p = strings.connectionPopover;
 
@@ -37,7 +38,7 @@ interface Props {
 export function ConnectionPopover({ workspace, cfg, align, onClose, onEditConnection }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
-  close.current = onClose;
+  useSyncRef(close, onClose);
   useDismissOnModalOpen(ref, () => close.current(false), {
     returnTo: () => ref.current?.parentElement?.querySelector('[aria-haspopup="dialog"]'),
   });

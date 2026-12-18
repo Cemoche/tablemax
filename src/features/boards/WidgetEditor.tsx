@@ -36,6 +36,7 @@ import {
   withXAxis,
 } from "./widgetForm";
 import { WidgetBody } from "./widgets/WidgetBody";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const S = strings.widgetEditor;
 
@@ -153,14 +154,14 @@ export function WidgetEditor({
 
   const [draft, setDraft] = useState(initial);
   const draftRef = useRef(draft);
-  draftRef.current = draft;
+  useSyncRef(draftRef, draft);
   /** What "unchanged" means: the widget the dialog opened with, then the one last saved. */
   const baseline = useRef(initial);
   /** An empty field says so once the user has been in it, not when the dialog opens. */
   const [touched, setTouched] = useState({ title: false, sql: false });
 
   const propsRef = useRef({ run, onSave, onCancel });
-  propsRef.current = { run, onSave, onCancel };
+  useSyncRef(propsRef, { run, onSave, onCancel });
   const alive = useRef(true);
   useEffect(() => {
     alive.current = true;

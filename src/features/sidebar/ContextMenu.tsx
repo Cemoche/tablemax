@@ -2,6 +2,7 @@ import { type KeyboardEvent, type RefObject, useEffect, useLayoutEffect, useRef,
 import { menuItems, moveMenuFocus } from "../../lib/menuFocus";
 import { useDismissOnModalOpen } from "../../lib/transientOverlay";
 import { FOCUSABLE, guardFocusRestore } from "../workspace/focusActiveTab";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 export interface MenuEntry {
   label: string;
@@ -108,7 +109,7 @@ export function ContextMenu({
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState(anchor);
   const closeRef = useRef(onClose);
-  closeRef.current = onClose;
+  useSyncRef(closeRef, onClose);
   useDismissOnModalOpen(ref, () => closeRef.current("modal"));
 
   // Keep the whole menu in the window (measured once it is laid out).
