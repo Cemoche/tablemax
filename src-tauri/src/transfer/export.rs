@@ -53,7 +53,7 @@ use crate::driver::sql::{qualified, quote_ident};
 use crate::driver::query::{self, Filter, FilterCombine, Statement};
 use crate::driver::{
     AnySession, ByteBudget, Canceller, Dialect, Held, ObjectKind, ObjectRef, PageRequest, RowBatch,
-    RowSender, STREAM_IN_FLIGHT_BYTES, STREAM_QUEUE, Session, SortDir,
+    RowSender, STREAM_IN_FLIGHT_BYTES, STREAM_QUEUE, Session, SortDir, StatementOutcome,
 };
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::manager::{CANCEL_RESEND_INTERVAL, CLOSE_TIMEOUT, SessionManager};
@@ -94,6 +94,12 @@ pub const RESULT_NOT_A_READ: &str =
 /// The export of a result whose statement is not one the tab's last run ran.
 pub const RESULT_NOT_RAN: &str =
     "this statement is not one the tab ran last: run it again, then export its result";
+/// The export of a result on MySQL / MariaDB while the tab's transaction is open: stopping
+/// the stream would close the connection and roll that transaction back unseen.
+pub const RESULT_IN_TRANSACTION: &str = "commit or roll back this tab's transaction first";
+/// MySQL without the PROCESS privilege: the tab's transaction state cannot be read.
+pub const RESULT_TRANSACTION_UNKNOWN: &str =
+    "this tab's transaction state cannot be read (MySQL needs the PROCESS privilege for it): its result cannot be exported";
 /// SQL INSERTs of a query result with no table named.
 pub const RESULT_TABLE_NEEDED: &str = "a table name is needed for SQL INSERT";
 /// SQL with DROP TABLE or CREATE TABLE of a query result: it has no table definition.
@@ -658,6 +664,11 @@ pub async fn check(
         if mgr.transfers().running(workspace_id) >= MAX_JOBS_PER_WORKSPACE {
             return Err(invalid(TOO_MANY_JOBS));
         }
+        if dialect == Dialect::MySql {
+            // Refused before the dialog inside the tab's transaction (checked again at the start).
+            let claim = mgr.claim_sql_session(session_id).await?;
+            probe_tab(&claim).await?;
+        }
         return Ok(());
     }
     plan(mgr, workspace_id, req).await.map(|_| ())
@@ -684,15 +695,18 @@ const RESULT_FILE_STEM: &str = "result";
 // ---------------------------------------------------------------------------------------
 
 /// Whether `sql` (the statement as the tab wrote it) is one of `ran` (the texts the tab's
-/// session last ran, as sent): the same text, or the same text with the automatic limit
-/// the editor adds (`src/features/editor/autoLimit.ts`: `LIMIT <n>`, or `TOP (<n>)` on
-/// SQL Server) inserted at one place. Anything else, however close, is refused: the export
-/// never runs a statement the tab did not run.
+/// session last ran, as sent, each followed by nothing but reads: `execute_batch`): the
+/// same text, or the same text with the automatic limit the editor adds
+/// (`src/features/editor/autoLimit.ts`) where it adds it: ` LIMIT <n>` after the last
+/// token of code (before trailing comments and a final `;`), or `LIMIT <n> ` before a
+/// top-level `OFFSET` that ends the statement. Anything else, however close (a LIMIT in a
+/// CTE or a subquery among them), is refused: the export never runs a statement the tab
+/// did not run.
 pub fn ran_by_tab(ran: &[String], sql: &str) -> bool {
     ran.iter().any(|sent| sent == sql || with_auto_limit(sent, sql))
 }
 
-/// `sent` is `written` with one automatic limit clause inserted.
+/// `sent` is `written` with the editor's automatic limit inserted where it inserts it.
 fn with_auto_limit(sent: &str, written: &str) -> bool {
     let (s, w) = (sent.as_bytes(), written.as_bytes());
     let Some(extra) = s.len().checked_sub(w.len()) else {
@@ -712,25 +726,99 @@ fn with_auto_limit(sent: &str, written: &str) -> bool {
     // `sent` after the clause is the rest of `written`.
     let lowest = w.len().saturating_sub(suffix);
     (lowest..=prefix.min(w.len())).any(|at| {
-        sent.is_char_boundary(at)
-            && sent.is_char_boundary(at + extra)
-            && is_limit_clause(&sent[at..at + extra])
+        if !(sent.is_char_boundary(at) && sent.is_char_boundary(at + extra) && written.is_char_boundary(at)) {
+            return false;
+        }
+        let clause = &sent[at..at + extra];
+        let rest = &written[at..];
+        match clause.strip_prefix(' ') {
+            // At the end of the statement: only comments and a final `;` after it.
+            Some(c) => limit_value(c) && at_end(rest),
+            // Before a top-level OFFSET that ends the statement.
+            None => clause
+                .strip_suffix(' ')
+                .is_some_and(limit_value)
+                && offset_to_end(rest),
+        }
     })
 }
 
-/// ` LIMIT <digits>`, `LIMIT <digits> ` or `TOP (<digits>) ` (what the editor inserts).
-fn is_limit_clause(text: &str) -> bool {
-    let t = text.trim_matches(' ');
-    if t.len() + 1 != text.len() {
+/// `LIMIT <digits>`.
+fn limit_value(text: &str) -> bool {
+    text.strip_prefix("LIMIT ")
+        .is_some_and(|d| !d.is_empty() && d.len() <= 12 && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The length of the comment `text` starts with (`--` or `#` to the end of the line,
+/// `/* … */`), if it starts with one.
+fn comment_len(text: &str) -> Option<usize> {
+    if text.starts_with("--") || text.starts_with('#') {
+        return Some(text.find('\n').map_or(text.len(), |i| i + 1));
+    }
+    if let Some(body) = text.strip_prefix("/*") {
+        return Some(body.find("*/").map_or(text.len(), |i| i + 4));
+    }
+    None
+}
+
+/// Nothing but whitespace, comments and at most one `;`.
+fn at_end(mut rest: &str) -> bool {
+    let mut semicolon = false;
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return true;
+        }
+        if let Some(n) = comment_len(rest) {
+            rest = &rest[n..];
+        } else if !semicolon && rest.starts_with(';') {
+            semicolon = true;
+            rest = &rest[1..];
+        } else {
+            return false;
+        }
+    }
+}
+
+/// `OFFSET …` to the end of the statement, outside any parenthesis it did not open
+/// (strings, quoted names and comments skipped).
+fn offset_to_end(rest: &str) -> bool {
+    let Some(head) = rest.get(..6) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case("OFFSET") || !rest[6..].starts_with(|c: char| c.is_whitespace()) {
         return false;
     }
-    let digits = |d: &str| !d.is_empty() && d.len() <= 12 && d.bytes().all(|b| b.is_ascii_digit());
-    if let Some(n) = t.strip_prefix("LIMIT ") {
-        return digits(n);
+    let mut depth = 0usize;
+    let mut i = 6;
+    while i < rest.len() {
+        let tail = &rest[i..];
+        if let Some(n) = comment_len(tail) {
+            i += n;
+            continue;
+        }
+        let c = tail.chars().next().expect("not at the end");
+        match c {
+            '\'' | '"' | '`' => match tail[1..].find(c) {
+                Some(j) => i += j + 2,
+                None => return false,
+            },
+            '(' => {
+                depth += 1;
+                i += 1;
+            }
+            ')' => match depth.checked_sub(1) {
+                Some(d) => {
+                    depth = d;
+                    i += 1;
+                }
+                None => return false,
+            },
+            ';' => return depth == 0 && at_end(tail),
+            _ => i += c.len_utf8(),
+        }
     }
-    t.strip_prefix("TOP (")
-        .and_then(|rest| rest.strip_suffix(')'))
-        .is_some_and(digits)
+    depth == 0
 }
 
 /// The columns chosen for a query result and how they are written, applied once the
@@ -936,12 +1024,139 @@ impl ResultPlan {
     }
 }
 
+/// Whether the tab's session is in a transaction, read on the server: PostgreSQL compares
+/// `now()` (its transaction's start) with `statement_timestamp()` (this statement's): equal
+/// only in a transaction of its own, and an aborted transaction refuses the read (counted as
+/// open); MariaDB `@@in_transaction`; MySQL a row of `information_schema.INNODB_TRX` for this
+/// connection (it needs the PROCESS privilege: without it the export is refused,
+/// [`RESULT_TRANSACTION_UNKNOWN`]). `None` on SQLite, where the job's own `BEGIN` tells.
+/// Run under the claim: nothing else runs on the session meanwhile.
+async fn tab_in_transaction(s: &dyn Session) -> AppResult<Option<bool>> {
+    let first = |out: StatementOutcome| out.result.and_then(|r| r.rows.into_iter().next()?.into_iter().next());
+    match s.dialect() {
+        Dialect::Postgres => Ok(Some(match s.execute("SELECT now() = statement_timestamp()").await {
+            Ok(out) => first(out) != Some(CellValue::Bool(true)),
+            Err(_) => true,
+        })),
+        Dialect::MySql => {
+            let probe = if s.server_version().contains("MariaDB") {
+                "SELECT @@in_transaction"
+            } else {
+                "SELECT COUNT(*) FROM information_schema.INNODB_TRX WHERE trx_mysql_thread_id = CONNECTION_ID()"
+            };
+            match s.execute(probe).await.map(first) {
+                Ok(Some(CellValue::Int(n))) => Ok(Some(n != 0)),
+                Ok(Some(CellValue::BigInt(n))) => Ok(Some(n != "0")),
+                _ => Err(invalid(RESULT_TRANSACTION_UNKNOWN)),
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The transaction state of the claimed tab session ([`tab_in_transaction`]). MySQL /
+/// MariaDB refuse the export inside a transaction ([`RESULT_IN_TRANSACTION`]): stopping a
+/// stream there closes the connection, which would roll the tab's transaction back unseen.
+async fn probe_tab(claim: &crate::manager::SqlClaim) -> AppResult<Option<bool>> {
+    let session = claim.session();
+    let in_tx = tab_in_transaction(&*session).await?;
+    if session.dialect() == Dialect::MySql && in_tx != Some(false) {
+        return Err(invalid(RESULT_IN_TRANSACTION));
+    }
+    Ok(in_tx)
+}
+
+/// How the export's read was wrapped on the tab's session ([`begin_tab_read`]).
+struct TabRead {
+    /// The export opened the transaction: it ends it ([`end_tab_read`]).
+    own: bool,
+    /// SQLite: `query_only` before the export, put back after it.
+    sqlite_query_only: Option<bool>,
+}
+
+/// Outside a transaction of the tab, the read runs in a read-only transaction of its own,
+/// as a table export does (PostgreSQL `BEGIN READ ONLY`, MySQL / MariaDB `START
+/// TRANSACTION READ ONLY`, SQLite a deferred transaction under `query_only`). Inside the
+/// tab's transaction (PostgreSQL, SQLite), it reads there, as the tab does; SQLite keeps
+/// `query_only` on for it all the same.
+async fn begin_tab_read(s: &dyn Session, in_tx: Option<bool>) -> AppResult<TabRead> {
+    let mut read = TabRead {
+        own: false,
+        sqlite_query_only: None,
+    };
+    match s.dialect() {
+        Dialect::Postgres if in_tx == Some(false) => {
+            s.execute("BEGIN READ ONLY").await?;
+            read.own = true;
+        }
+        Dialect::MySql => {
+            s.execute("START TRANSACTION READ ONLY").await?;
+            read.own = true;
+        }
+        Dialect::Sqlite => {
+            let out = s.execute("PRAGMA query_only").await?;
+            let was = out
+                .result
+                .and_then(|r| r.rows.into_iter().next()?.into_iter().next())
+                .is_some_and(|v| v == CellValue::Int(1));
+            s.execute("PRAGMA query_only = ON").await?;
+            read.sqlite_query_only = Some(was);
+            match s.execute("BEGIN").await {
+                Ok(_) => read.own = true,
+                // The tab's own transaction: read inside it.
+                Err(e) if e.message.contains("within a transaction") => {}
+                Err(e) => {
+                    end_tab_read(s, read).await;
+                    return Err(e);
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(read)
+}
+
+/// Ends what [`begin_tab_read`] began: its transaction rolled back (re-sent like a widget's,
+/// `readonly::rollback`), SQLite's `query_only` put back. A transaction that cannot be
+/// ended closes the session (its tab then reconnects) rather than leave the tab inside a
+/// read-only transaction.
+async fn end_tab_read(s: &dyn Session, read: TabRead) {
+    if read.own {
+        let end = match s.dialect() {
+            Dialect::MySql => MYSQL_ROLLBACK,
+            _ => "ROLLBACK",
+        };
+        let ended = tokio::time::timeout(
+            crate::driver::readonly::ROLLBACK_TIMEOUT,
+            crate::driver::readonly::rollback(s, end),
+        )
+        .await;
+        if !matches!(ended, Ok(Ok(()))) {
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, s.close()).await;
+            return;
+        }
+    }
+    if read.sqlite_query_only == Some(false) {
+        let _ = s.execute("PRAGMA query_only = OFF").await;
+    }
+}
+
+/// Aborts a task when dropped (also when the export's task panics or is dropped).
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Starts the export of a query result (`req.source` is [`ExportSource::SqlResult`]) to
 /// `target`: a job registered, the tab's session claimed (its batch slot: refused while a
 /// query runs there), the request checked again against what that session ran and against
-/// safe mode (nothing can change them while the claim lives), the part file created. Each
-/// of these errors is returned and leaves nothing behind. The job's task then runs the
-/// statement on the tab's session ([`run_result_job`]). Not written to the history.
+/// safe mode (nothing can change them while the claim lives), the tab's transaction state
+/// read ([`probe_tab`]), the part file created. Each of these errors is returned and leaves
+/// nothing behind. The job's task then runs the statement on the tab's session
+/// ([`run_result_job`]). Not written to the history.
 async fn start_result(
     mgr: &SessionManager,
     workspace_id: &str,
@@ -964,6 +1179,7 @@ async fn start_result(
         &req,
     )?;
     plan.check_safe_mode(mgr, confirmed).await?;
+    let in_tx = probe_tab(&claim).await?;
     let file = FileSink::create(target.clone(), &job).await?;
     let session = claim.session();
     job.set_canceller(session.canceller());
@@ -979,6 +1195,7 @@ async fn start_result(
     tokio::spawn(run_result_job(
         job,
         claim,
+        in_tx,
         file,
         plan,
         sink,
@@ -988,13 +1205,17 @@ async fn start_result(
     Ok(start)
 }
 
-/// The task of a query result's export: the statement streamed on the tab's session (no
-/// transaction of its own: it reads as the tab does, inside the tab's transaction when
-/// one is open), the file committed or abandoned, the tab's slot freed, then the one
-/// final event. `sql_cancel` on the tab cancels the job like `transfer_cancel`.
+/// The task of a query result's export: the statement streamed on the tab's session, in a
+/// read-only transaction of its own unless the tab has one open ([`begin_tab_read`]), the
+/// file committed or abandoned, the tab's slot freed, then the one final event. `sql_cancel`
+/// on the tab cancels the job like `transfer_cancel`. A connection the stopped stream closed
+/// (MySQL / MariaDB) leaves the tab's session lost, saying why
+/// (`manager::SESSION_CLOSED_BY_EXPORT`).
+#[allow(clippy::too_many_arguments)]
 async fn run_result_job(
     job: JobGuard,
     claim: crate::manager::SqlClaim,
+    in_tx: Option<bool>,
     file: FileSink,
     plan: ResultPlan,
     sink: EventSink,
@@ -1005,18 +1226,21 @@ async fn run_result_job(
     let last = FinalEvent::new(job, sink.clone(), rows.clone());
     let job = last.job();
     let claim = Arc::new(claim);
-    // `sql_cancel` on the tab raises the claim's flag: it cancels the job.
-    let watch = {
-        let (claim, transfers, job_id) = (claim.clone(), transfers.clone(), job.id.clone());
-        tokio::spawn(async move {
+    // `sql_cancel` on the tab raises the claim's flag: it cancels the job. The watch holds
+    // the claim weakly and stops with the task, so it never keeps the tab's slot.
+    let _watch = {
+        let (weak, transfers, job_id) = (Arc::downgrade(&claim), transfers.clone(), job.id.clone());
+        AbortOnDrop(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(CANCEL_POLL / 4).await;
+                let Some(claim) = weak.upgrade() else { return };
                 if claim.cancel_requested() {
+                    drop(claim);
                     let _ = transfers.cancel(&job_id).await;
                     return;
                 }
             }
-        })
+        }))
     };
     let session = claim.session();
     let mut run = Run {
@@ -1039,7 +1263,12 @@ async fn run_result_job(
         sql: plan.sql.clone(),
         params: Vec::new(),
     };
+    let mut read = None;
     let outcome = async {
+        if job.is_cancelled() || claim.cancel_requested() {
+            return Err(cancelled());
+        }
+        read = Some(begin_tab_read(&*session, in_tx).await?);
         if job.is_cancelled() || claim.cancel_requested() {
             return Err(cancelled());
         }
@@ -1057,8 +1286,18 @@ async fn run_result_job(
     }
     .await;
     drop(run);
+    // From here a cancel only raises the flag: a re-sent driver cancel must not interrupt
+    // the ROLLBACK.
     job.set_canceller(Arc::new(Idle));
-    watch.abort();
+    claim.set_in_statement(false);
+    if let Some(read) = read
+        && !session.is_lost()
+    {
+        end_tab_read(&*session, read).await;
+    }
+    if session.is_lost() {
+        claim.mark_closed();
+    }
     let stopped = job.is_cancelled() || claim.cancel_requested();
     // The tab may run again as soon as the final event is out.
     drop(claim);
@@ -2976,8 +3215,8 @@ mod result_tests {
         let sent = ran(&[
             "SELECT * FROM t LIMIT 300",
             "SELECT * FROM u LIMIT 300 OFFSET 5",
-            "SELECT TOP (300) * FROM v",
-            "SELECT * FROM w LIMIT 300 FOR UPDATE",
+            "SELECT * FROM x LIMIT 300; -- done",
+            "SELECT * FROM y LIMIT 300 /* note */",
             "select 1;",
         ]);
         // As sent, or as written before the automatic limit.
@@ -2985,7 +3224,8 @@ mod result_tests {
             "SELECT * FROM t LIMIT 300",
             "SELECT * FROM t",
             "SELECT * FROM u OFFSET 5",
-            "SELECT * FROM v",
+            "SELECT * FROM x; -- done",
+            "SELECT * FROM y /* note */",
             "select 1;",
         ] {
             assert!(ran_by_tab(&sent, ok), "{ok}");
@@ -3007,8 +3247,35 @@ mod result_tests {
         assert!(!ran_by_tab(&ran(&["SELECT a, b FROM t"]), "SELECT a FROM t"));
         assert!(!ran_by_tab(&ran(&["SELECT * FROM t LIMIT 1; DROP TABLE t"]), "SELECT * FROM t"));
         assert!(!ran_by_tab(&[], "SELECT 1"));
+        // Only where the editor puts it: never inside a CTE or a subquery, never before
+        // anything but the end or a top-level OFFSET, never TOP (no SQL Server export).
+        for (s, w) in [
+            (
+                "WITH c AS (SELECT * FROM t LIMIT 300) SELECT * FROM c",
+                "WITH c AS (SELECT * FROM t) SELECT * FROM c",
+            ),
+            ("SELECT * FROM (SELECT * FROM t LIMIT 300) x", "SELECT * FROM (SELECT * FROM t) x"),
+            (
+                "SELECT * FROM (SELECT * FROM t LIMIT 300 OFFSET 5) x",
+                "SELECT * FROM (SELECT * FROM t OFFSET 5) x",
+            ),
+            (
+                "SELECT * FROM (SELECT * FROM t LIMIT 300 OFFSET 5 /* ( */) x",
+                "SELECT * FROM (SELECT * FROM t OFFSET 5 /* ( */) x",
+            ),
+            ("SELECT * FROM t LIMIT 300 WHERE 1", "SELECT * FROM t WHERE 1"),
+            ("SELECT * FROM w LIMIT 300 FOR UPDATE", "SELECT * FROM w FOR UPDATE"),
+            ("SELECT TOP (300) * FROM v", "SELECT * FROM v"),
+            ("SELECT * FROM t LIMIT 300; SELECT 2", "SELECT * FROM t; SELECT 2"),
+        ] {
+            assert!(!ran_by_tab(&ran(&[s]), w), "{w:?}");
+        }
         // Multi-byte text around the clause.
         assert!(ran_by_tab(&ran(&["SELECT 'é' AS x LIMIT 10"]), "SELECT 'é' AS x"));
+        assert!(ran_by_tab(
+            &ran(&["SELECT * FROM t LIMIT 10 OFFSET (SELECT 1) ;"]),
+            "SELECT * FROM t OFFSET (SELECT 1) ;"
+        ));
     }
 
     fn request(sql: &str, format: ExportFormat) -> ExportRequest {

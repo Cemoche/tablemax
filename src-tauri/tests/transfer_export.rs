@@ -24,7 +24,7 @@ use tablemax_lib::driver::{
     ConnectParams, Dialect, DriverKind, ObjectRef, PageRequest, ResultSet, Session, SortDir,
 };
 use tablemax_lib::error::{AppResult, ErrorKind};
-use tablemax_lib::manager::{ExecEvent, SessionManager};
+use tablemax_lib::manager::{ExecEvent, SESSION_CLOSED_BY_EXPORT, SessionManager};
 use tablemax_lib::secrets::MemorySecretStore;
 use tablemax_lib::ssh::known_hosts::KnownHosts;
 use tablemax_lib::store::{ConnectionConfig, ConnectionStore, EnvTag, PasswordMode, SafeMode};
@@ -2059,8 +2059,10 @@ async fn export_result_reruns_on_the_tab_session() {
             )
             .await;
         assert_eq!(text, "name,id\none,1\n\\N,2\nthree,3\n", "{k:?}");
-        // The tab's slot is free again.
-        fx.run_in_tab(&sid, &["SELECT 1"]).await.unwrap();
+        // The tab's slot is free again, outside the export's read-only transaction: it writes.
+        fx.run_in_tab(&sid, &[&format!("INSERT INTO {tmp} VALUES (4, 'four')"), "SELECT 1"])
+            .await
+            .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
         // The statement must be one the tab's LAST run ran.
         let e = export::check(
             &fx.mgr,
@@ -2243,9 +2245,91 @@ async fn tab_is_busy_during_export_and_sql_cancel_stops_it() {
         match fx.run_in_tab(&sid, &["SELECT 1"]).await {
             Ok(()) => {}
             Err(e) if matches!(k, DriverKind::MySql | DriverKind::MariaDb) => {
-                assert_eq!(e.kind, ErrorKind::ConnectionLost, "{k:?}: {e:?}");
+                // Said as closed by the export, not as an internal error.
+                assert_eq!(
+                    (e.kind, e.message.as_str()),
+                    (ErrorKind::ConnectionLost, SESSION_CLOSED_BY_EXPORT),
+                    "{k:?}"
+                );
             }
             Err(e) => panic!("{k:?}: {e:?}"),
         }
+    }
+}
+
+/// Inside the tab's open transaction: MySQL / MariaDB refuse (a stopped stream would close
+/// the connection and roll it back unseen); PostgreSQL and SQLite read inside it (its
+/// uncommitted row is exported) and leave it open: the tab's COMMIT still commits.
+#[tokio::test]
+async fn export_result_and_the_tabs_transaction() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        fx.seed_items().await;
+        let items = fx.q("items");
+        let select = format!("SELECT id FROM {items} ORDER BY id");
+        let sid = fx
+            .tab(&["BEGIN", &format!("INSERT INTO {items} VALUES (7, 'plum', 1)"), &select])
+            .await;
+        let req = || ExportRequest {
+            source: result_source(&sid, &select, vec![]),
+            format: csv_lf(""),
+        };
+        if matches!(k, DriverKind::MySql | DriverKind::MariaDb) {
+            let e = export::check(&fx.mgr, &fx.ws, &req(), false).await.unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, export::RESULT_IN_TRANSACTION),
+                "{k:?}"
+            );
+            let (sink, _rx) = collector();
+            let e = export::start_export(&fx.mgr, &fx.ws, req(), None, false, fx.target("t.csv"), sink)
+                .await
+                .unwrap_err();
+            assert_eq!(e.message, export::RESULT_IN_TRANSACTION, "{k:?}");
+            assert!(names_in(fx.out.path()).is_empty(), "{k:?}");
+        } else {
+            let text = fx.export_text(req(), "t.csv").await;
+            assert_eq!(text, "id\n1\n2\n3\n4\n5\n6\n7\n", "{k:?}");
+        }
+        // The tab's transaction is still open: its COMMIT commits the row.
+        fx.run_in_tab(&sid, &["COMMIT"]).await.unwrap();
+        let n = fx.query(&format!("SELECT COUNT(*) FROM {items}")).await;
+        assert_eq!(n.rows[0][0], CellValue::Int(7), "{k:?}");
+    }
+}
+
+/// A statement stays exportable only while nothing but reads ran after it in its batch: a
+/// write (or a `SET` / `USE`) after it could change what it reads.
+#[tokio::test]
+async fn export_result_only_while_reads_follow() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        fx.seed_items().await;
+        let items = fx.q("items");
+        let first = format!("SELECT id FROM {items} WHERE qty > 0");
+        let second = format!("SELECT name FROM {items}");
+        let check = |sid: String, sql: String| {
+            let fx = &fx;
+            async move {
+                export::check(
+                    &fx.mgr,
+                    &fx.ws,
+                    &ExportRequest {
+                        source: result_source(&sid, &sql, vec![]),
+                        format: ExportFormat::Json {},
+                    },
+                    false,
+                )
+                .await
+            }
+        };
+        let sid = fx
+            .tab(&[&first, &format!("UPDATE {items} SET qty = 0 WHERE id = 1")])
+            .await;
+        let e = check(sid.clone(), first.clone()).await.unwrap_err();
+        assert_eq!(e.message, export::RESULT_NOT_RAN, "{k:?}");
+        fx.run_in_tab(&sid, &[&first, &second]).await.unwrap();
+        check(sid.clone(), first.clone()).await.unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        check(sid, second.clone()).await.unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
     }
 }

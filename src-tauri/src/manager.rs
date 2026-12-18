@@ -161,6 +161,10 @@ pub const NOT_THIS_WINDOW: &str = "This workspace is open in another window.";
 /// ([`SessionManager::quarantine`]).
 pub const SESSION_QUARANTINED: &str =
     "This SQL session was closed after an internal error; any open transaction was rolled back.";
+/// A call on a SQL tab session whose connection an export of its result closed when it
+/// stopped (MySQL / MariaDB close a stream they stop reading: `Session::stream_rows`).
+pub const SESSION_CLOSED_BY_EXPORT: &str =
+    "The export of this tab's result stopped and closed its connection: run again to reconnect.";
 /// `open_workspace_for` whose window was closed, or its page reloaded, while it connected.
 pub const WINDOW_CLOSED: &str = "the window was closed while the connection was opening";
 
@@ -604,6 +608,9 @@ struct SqlSession {
     /// is being closed and every later call on it but a close, a cancel included (there is
     /// nothing left to cancel), is `ConnectionLost`.
     lost: AtomicBool,
+    /// `lost` was set because an export of the tab's result closed the connection
+    /// ([`SqlClaim::mark_closed`]): the error says so ([`SESSION_CLOSED_BY_EXPORT`]).
+    closed_by_export: AtomicBool,
 }
 
 impl SqlSession {
@@ -618,6 +625,7 @@ impl SqlSession {
             listed: Mutex::new(processes::Listed::default()),
             ran: Mutex::new(Vec::new()),
             lost: AtomicBool::new(false),
+            closed_by_export: AtomicBool::new(false),
         }
     }
 
@@ -717,6 +725,13 @@ impl SqlClaim {
     /// Marks a statement in flight (or not): `sql_cancel` sends the driver's cancel only then.
     pub(crate) fn set_in_statement(&self, running: bool) {
         self.ctl.in_statement.store(running, SeqCst);
+    }
+
+    /// The export closed the session's connection: every later call on it is
+    /// `ConnectionLost` ([`SESSION_CLOSED_BY_EXPORT`]), and the tab opens a new one.
+    pub(crate) fn mark_closed(&self) {
+        self.entry.closed_by_export.store(true, SeqCst);
+        self.entry.lost.store(true, SeqCst);
     }
 }
 
@@ -1483,7 +1498,12 @@ impl SessionManager {
             .ok_or_else(|| session_not_found(session_id))?;
         if entry.lost.load(SeqCst) {
             // The page drops a lost session and opens a new one (`QueryTab`, boards).
-            return Err(AppError::new(ErrorKind::ConnectionLost, SESSION_QUARANTINED));
+            let message = if entry.closed_by_export.load(SeqCst) {
+                SESSION_CLOSED_BY_EXPORT
+            } else {
+                SESSION_QUARANTINED
+            };
+            return Err(AppError::new(ErrorKind::ConnectionLost, message));
         }
         Ok(entry)
     }
@@ -3552,7 +3572,14 @@ impl SessionManager {
                 cancelled = true;
                 break;
             }
-            entry.ran().push(sql.clone());
+            // Only a read followed by nothing but reads stays exportable: a statement that is
+            // not a read (a write, `SET search_path`, `USE`…) may change what the earlier
+            // ones would read if they ran again.
+            if safety::classify(entry.session.dialect(), sql) == safety::StatementClass::Read {
+                entry.ran().push(sql.clone());
+            } else {
+                entry.ran().clear();
+            }
             sink(ExecEvent::StatementStarted { index });
             let result = entry.session.execute_with_received(sql).await;
             ctl.in_statement.store(false, SeqCst);
