@@ -164,7 +164,7 @@ pub const SESSION_QUARANTINED: &str =
 /// A call on a SQL tab session whose connection an export of its result closed when it
 /// stopped (MySQL / MariaDB close a stream they stop reading: `Session::stream_rows`).
 pub const SESSION_CLOSED_BY_EXPORT: &str =
-    "The export of this tab's result stopped and closed its connection: run again to reconnect.";
+    "The export of this tab's result stopped and closed its connection: its temporary tables and session settings are gone too. Run again to reconnect.";
 /// `open_workspace_for` whose window was closed, or its page reloaded, while it connected.
 pub const WINDOW_CLOSED: &str = "the window was closed while the connection was opening";
 

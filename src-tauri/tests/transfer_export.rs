@@ -2333,3 +2333,97 @@ async fn export_result_only_while_reads_follow() {
         check(sid, second.clone()).await.unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
     }
 }
+
+/// MySQL / MariaDB: a bare `BEGIN` (no InnoDB work yet) and autocommit off count as a
+/// transaction (the OK packet's flags, no privilege needed): the export is refused, and
+/// the tab's transaction is untouched (its ROLLBACK still undoes its INSERT).
+#[tokio::test]
+async fn mysql_bare_begin_and_autocommit_off_refuse_the_export() {
+    for (url, kind) in mysql_targets() {
+        let fx = server_fixture(&url, kind).await;
+        fx.seed_items().await;
+        let items = fx.q("items");
+        let select = format!("SELECT id FROM {items} ORDER BY id");
+        let refused = |sid: String| {
+            let (fx, select) = (&fx, select.clone());
+            async move {
+                let req = || ExportRequest {
+                    source: result_source(&sid, &select, vec![]),
+                    format: csv_lf(""),
+                };
+                let e = export::check(&fx.mgr, &fx.ws, &req(), false).await.unwrap_err();
+                assert_eq!(e.message, export::RESULT_IN_TRANSACTION, "{kind:?}");
+                let (sink, _rx) = collector();
+                let e = export::start_export(&fx.mgr, &fx.ws, req(), None, false, fx.target("b.csv"), sink)
+                    .await
+                    .unwrap_err();
+                assert_eq!(e.message, export::RESULT_IN_TRANSACTION, "{kind:?}");
+            }
+        };
+        let sid = fx.tab(&["BEGIN", &select]).await;
+        refused(sid.clone()).await;
+        fx.run_in_tab(&sid, &[&format!("INSERT INTO {items} VALUES (8, 'fig', 1)"), "ROLLBACK"])
+            .await
+            .unwrap();
+        let n = fx.query(&format!("SELECT COUNT(*) FROM {items}")).await;
+        assert_eq!(n.rows[0][0], CellValue::Int(6), "{kind:?}: the BEGIN was not committed");
+        fx.run_in_tab(&sid, &["SET autocommit = 0", &select]).await.unwrap();
+        refused(sid.clone()).await;
+        fx.run_in_tab(&sid, &["ROLLBACK", "SET autocommit = 1"]).await.unwrap();
+        assert!(names_in(fx.out.path()).is_empty(), "{kind:?}");
+    }
+}
+
+/// PostgreSQL and SQLite read inside the tab's transaction under a savepoint: a cancelled
+/// export leaves that transaction usable, and its COMMIT keeps the row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_export_keeps_the_tabs_transaction() {
+    let mut fixtures = Vec::new();
+    for url in pg_urls() {
+        fixtures.push(server_fixture(&url, DriverKind::Postgres).await);
+    }
+    fixtures.push(sqlite_fixture().await);
+    for fx in fixtures {
+        let k = fx.kind;
+        fx.seed_items().await;
+        seed_endless(&fx).await;
+        let items = fx.q("items");
+        let written = format!("SELECT a, b FROM {}", fx.q("endless"));
+        let sid = fx
+            .tab(&[
+                "BEGIN",
+                &format!("INSERT INTO {items} VALUES (7, 'plum', 1)"),
+                &format!("{written} LIMIT 10"),
+            ])
+            .await;
+        let mut stall = stall();
+        let start = fx
+            .start(
+                ExportRequest {
+                    source: result_source(&sid, &written, vec![]),
+                    format: csv_lf(""),
+                },
+                &fx.target("e.csv"),
+                stall.sink.clone(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        tokio::time::timeout(WAIT, stall.stalled.recv()).await.unwrap();
+        stall.release.send(()).unwrap();
+        let _ = tokio::time::timeout(WAIT, fx.mgr.transfers().cancel(&start.job_id)).await.unwrap();
+        let last = tokio::time::timeout(WAIT, async {
+            loop {
+                let e = stall.events.recv().await.expect("a final event");
+                if !matches!(e, TransferEvent::Progress { .. }) {
+                    return e;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(last, TransferEvent::Cancelled { .. }), "{k:?}: {last:?}");
+        fx.run_in_tab(&sid, &["COMMIT"]).await.unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        let n = fx.query(&format!("SELECT COUNT(*) FROM {items}")).await;
+        assert_eq!(n.rows[0][0], CellValue::Int(7), "{k:?}: the tab's row is committed");
+    }
+}

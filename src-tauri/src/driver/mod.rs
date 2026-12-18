@@ -503,6 +503,13 @@ pub trait Session: SessionBase {
     async fn stream_rows(&self, _stmt: &Statement, _out: RowSender) -> AppResult<u64> {
         Err(not_supported())
     }
+    /// Whether the session is in a transaction, or may be, as the server says it (MySQL /
+    /// MariaDB: the status flags of the OK packet of a statement that does nothing, `DO 0`:
+    /// `SERVER_STATUS_IN_TRANS`, or autocommit off, where any statement opens one).
+    /// `None`: the driver cannot tell. Nothing else runs on the session meanwhile.
+    async fn transaction_open(&self) -> AppResult<Option<bool>> {
+        Ok(None)
+    }
     /// Writes every row of `rx` to `target` in one transaction, for a file import (see
     /// `bulk`): `prelude` (the caller's statements, one each, e.g. a `CREATE TABLE`) then
     /// multi-row `INSERT`s, every value a bound parameter, and one `COMMIT`. All or

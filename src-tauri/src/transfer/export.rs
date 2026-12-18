@@ -96,10 +96,9 @@ pub const RESULT_NOT_RAN: &str =
     "this statement is not one the tab ran last: run it again, then export its result";
 /// The export of a result on MySQL / MariaDB while the tab's transaction is open: stopping
 /// the stream would close the connection and roll that transaction back unseen.
-pub const RESULT_IN_TRANSACTION: &str = "commit or roll back this tab's transaction first";
-/// MySQL without the PROCESS privilege: the tab's transaction state cannot be read.
-pub const RESULT_TRANSACTION_UNKNOWN: &str =
-    "this tab's transaction state cannot be read (MySQL needs the PROCESS privilege for it): its result cannot be exported";
+/// Also with autocommit off (any statement opens one) and when the server does not say.
+pub const RESULT_IN_TRANSACTION: &str =
+    "commit or roll back this tab's transaction first (with autocommit off, turn it back on)";
 /// SQL INSERTs of a query result with no table named.
 pub const RESULT_TABLE_NEEDED: &str = "a table name is needed for SQL INSERT";
 /// SQL with DROP TABLE or CREATE TABLE of a query result: it has no table definition.
@@ -1027,10 +1026,9 @@ impl ResultPlan {
 /// Whether the tab's session is in a transaction, read on the server: PostgreSQL compares
 /// `now()` (its transaction's start) with `statement_timestamp()` (this statement's): equal
 /// only in a transaction of its own, and an aborted transaction refuses the read (counted as
-/// open); MariaDB `@@in_transaction`; MySQL a row of `information_schema.INNODB_TRX` for this
-/// connection (it needs the PROCESS privilege: without it the export is refused,
-/// [`RESULT_TRANSACTION_UNKNOWN`]). `None` on SQLite, where the job's own `BEGIN` tells.
-/// Run under the claim: nothing else runs on the session meanwhile.
+/// open); MySQL / MariaDB: the status flags of an OK packet (`Session::transaction_open`;
+/// autocommit off counts as open, and a server that does not say too). `None` on SQLite,
+/// where the job's own `BEGIN` tells. Run under the claim: nothing else runs meanwhile.
 async fn tab_in_transaction(s: &dyn Session) -> AppResult<Option<bool>> {
     let first = |out: StatementOutcome| out.result.and_then(|r| r.rows.into_iter().next()?.into_iter().next());
     match s.dialect() {
@@ -1038,18 +1036,7 @@ async fn tab_in_transaction(s: &dyn Session) -> AppResult<Option<bool>> {
             Ok(out) => first(out) != Some(CellValue::Bool(true)),
             Err(_) => true,
         })),
-        Dialect::MySql => {
-            let probe = if s.server_version().contains("MariaDB") {
-                "SELECT @@in_transaction"
-            } else {
-                "SELECT COUNT(*) FROM information_schema.INNODB_TRX WHERE trx_mysql_thread_id = CONNECTION_ID()"
-            };
-            match s.execute(probe).await.map(first) {
-                Ok(Some(CellValue::Int(n))) => Ok(Some(n != 0)),
-                Ok(Some(CellValue::BigInt(n))) => Ok(Some(n != "0")),
-                _ => Err(invalid(RESULT_TRANSACTION_UNKNOWN)),
-            }
-        }
+        Dialect::MySql => Ok(Some(s.transaction_open().await?.unwrap_or(true))),
         _ => Ok(None),
     }
 }
@@ -1070,6 +1057,10 @@ async fn probe_tab(claim: &crate::manager::SqlClaim) -> AppResult<Option<bool>> 
 struct TabRead {
     /// The export opened the transaction: it ends it ([`end_tab_read`]).
     own: bool,
+    /// Inside the tab's transaction, the read runs under [`EXPORT_SAVEPOINT`]: rolled back
+    /// to and released after it, so a stopped read (a cancelled query aborts a PostgreSQL
+    /// transaction) leaves the tab's transaction as it was.
+    savepoint: bool,
     /// SQLite: `query_only` before the export, put back after it.
     sqlite_query_only: Option<bool>,
 }
@@ -1082,12 +1073,17 @@ struct TabRead {
 async fn begin_tab_read(s: &dyn Session, in_tx: Option<bool>) -> AppResult<TabRead> {
     let mut read = TabRead {
         own: false,
+        savepoint: false,
         sqlite_query_only: None,
     };
     match s.dialect() {
         Dialect::Postgres if in_tx == Some(false) => {
             s.execute("BEGIN READ ONLY").await?;
             read.own = true;
+        }
+        Dialect::Postgres => {
+            s.execute(&format!("SAVEPOINT {EXPORT_SAVEPOINT}")).await?;
+            read.savepoint = true;
         }
         Dialect::MySql => {
             s.execute("START TRANSACTION READ ONLY").await?;
@@ -1103,8 +1099,14 @@ async fn begin_tab_read(s: &dyn Session, in_tx: Option<bool>) -> AppResult<TabRe
             read.sqlite_query_only = Some(was);
             match s.execute("BEGIN").await {
                 Ok(_) => read.own = true,
-                // The tab's own transaction: read inside it.
-                Err(e) if e.message.contains("within a transaction") => {}
+                // The tab's own transaction: read inside it, under a savepoint.
+                Err(e) if e.message.contains("within a transaction") => {
+                    if let Err(e) = s.execute(&format!("SAVEPOINT {EXPORT_SAVEPOINT}")).await {
+                        end_tab_read(s, read).await;
+                        return Err(e);
+                    }
+                    read.savepoint = true;
+                }
                 Err(e) => {
                     end_tab_read(s, read).await;
                     return Err(e);
@@ -1121,6 +1123,23 @@ async fn begin_tab_read(s: &dyn Session, in_tx: Option<bool>) -> AppResult<TabRe
 /// ended closes the session (its tab then reconnects) rather than leave the tab inside a
 /// read-only transaction.
 async fn end_tab_read(s: &dyn Session, read: TabRead) {
+    if read.savepoint {
+        for sql in [
+            format!("ROLLBACK TO SAVEPOINT {EXPORT_SAVEPOINT}"),
+            format!("RELEASE SAVEPOINT {EXPORT_SAVEPOINT}"),
+        ] {
+            let done = tokio::time::timeout(
+                crate::driver::readonly::ROLLBACK_TIMEOUT,
+                crate::driver::readonly::rollback(s, &sql),
+            )
+            .await;
+            if !matches!(done, Ok(Ok(()))) {
+                // Not confirmed: the tab's transaction may be aborted or under the savepoint.
+                let _ = tokio::time::timeout(CLOSE_TIMEOUT, s.close()).await;
+                return;
+            }
+        }
+    }
     if read.own {
         let end = match s.dialect() {
             Dialect::MySql => MYSQL_ROLLBACK,
@@ -1140,6 +1159,9 @@ async fn end_tab_read(s: &dyn Session, read: TabRead) {
         let _ = s.execute("PRAGMA query_only = OFF").await;
     }
 }
+
+/// The savepoint an export of a result reads under inside the tab's transaction.
+const EXPORT_SAVEPOINT: &str = "tablemax_export";
 
 /// Aborts a task when dropped (also when the export's task panics or is dropped).
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
