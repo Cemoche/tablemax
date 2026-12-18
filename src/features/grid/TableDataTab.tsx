@@ -429,7 +429,9 @@ function TableDataView({
     return w ? capabilitiesOf(w).documents : true;
   });
   const exportable = exportSupported(dialect) && !documents;
-  const exportFrom = exportTarget(workspaceId, object, e.info, columns);
+  // Read from the database: the window says the tab's pending changes are not in the file.
+  const pendingRows = usePendingChanges((st) => st.rowCount(tabId));
+  const exportFrom = exportTarget(workspaceId, object, e.info, columns, dialect, pendingRows);
   const shownNames = shownCols.map((i) => modelCols[i]).filter((n): n is string => n !== undefined);
   const openExport = useTransfers.getState().openExport;
   const exportAll = () =>
@@ -440,8 +442,17 @@ function TableDataView({
   const exportItems = (rows: number[]): MenuItem[] => {
     if (!exportable) return [];
     const m = strings.grid.menu;
-    const loaded = t.result;
-    const selected = e.model ? selectedRowsExport(exportFrom, e.model, rows, shownNames) : null;
+    // The page as shown: not while another one loads or after a failed load.
+    const loaded = !t.loading && !t.error ? t.result : null;
+    const selected =
+      e.model && t.result
+        ? selectedRowsExport(
+            exportFrom,
+            { rows: e.model.rows, columns: t.result.columns.map((c) => c.name), data: t.result.rows },
+            rows,
+            shownNames,
+          )
+        : null;
     return [
       { heading: m.export },
       { label: m.exportAll, ariaLabel: m.exportAllLabel, indent: true, onSelect: exportAll },

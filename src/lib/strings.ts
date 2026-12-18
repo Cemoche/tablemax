@@ -963,7 +963,12 @@ export const strings = {
       none: "no row selected",
       tooMany: "1,000 rows at most",
       cut: "a key value is only partly loaded",
+      nullKey: "a row's key is NULL",
+      looseKey: "its FLOAT key cannot find the rows again",
     },
+    /** The export window's note when the tab has pending changes: the file is read from the database. */
+    exportPendingNote: (n: number) =>
+      `Read from the database: this tab's ${n.toLocaleString("en-US")} pending ${n === 1 ? "change is" : "changes are"} not in the file.`,
     /** A value too long for a menu entry is cut with this suffix. */
     menuValueEllipsis: "…",
     headerMenuLabel: (column: string) => `Column ${column}`,

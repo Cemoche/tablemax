@@ -3257,3 +3257,46 @@ test("grid_menu_export_entries: Selected rows is off with its reason on a view; 
   act(() => useChrome.getState().requestExport("t1"));
   expect(useTransfers.getState().dialog).toBeNull();
 });
+
+test("export_pending_note: with pending row changes the window says the file is read from the database", async () => {
+  useTransfers.setState({ dialog: null });
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(3));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 3 });
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(grid?.editing?.model.cell(0, 3).editable).toBe(true));
+  act(() => grid!.editing!.onContextMenu(0, 3, 5, 5));
+  await userEvent.click(screen.getByRole("menuitem", { name: strings.grid.menu.exportAllLabel }));
+  expect(useTransfers.getState().dialog?.note).toBeUndefined();
+  // One edit and one row pending delete: two pending changes, not in the file.
+  act(() => grid!.editing!.onEdit(0, 3, "edited"));
+  act(() => pending().toggleDelete("t1", obj, key(1)));
+  // Export stays on while paging and filters are blocked: it reads the database.
+  act(() => grid!.editing!.onContextMenu(2, 3, 5, 5));
+  await userEvent.click(screen.getByRole("menuitem", { name: strings.grid.menu.exportAllLabel }));
+  expect(useTransfers.getState().dialog?.note).toBe(strings.grid.exportPendingNote(2));
+});
+
+test("export_current_page_only_once_loaded: no Current page… after a failed load", async () => {
+  vi.mocked(ipc.tablePage).mockResolvedValueOnce(lines(3)).mockRejectedValueOnce({ kind: "query", message: "boom" });
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 3 });
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(grid?.editing?.model.cell(0, 3).editable).toBe(true));
+  act(() => useChrome.getState().requestReload("t1"));
+  await screen.findByText(strings.grid.loadFailed);
+  act(() => grid!.editing!.onContextMenu(0, 3, 5, 5));
+  expect(screen.getByRole("menuitem", { name: strings.grid.menu.exportAllLabel })).toBeInTheDocument();
+  expect(screen.queryByRole("menuitem", { name: strings.grid.menu.exportPageLabel })).toBeNull();
+});
+
+test("export_request_before_mount_does_not_fire: only a request made while the tab is shown opens the window", async () => {
+  useTransfers.setState({ dialog: null });
+  useChrome.setState({ exports: {} });
+  act(() => useChrome.getState().requestExport("t1"));
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(grid?.editing?.model.cell(0, 3).editable).toBe(true));
+  expect(useTransfers.getState().dialog).toBeNull();
+  act(() => useChrome.getState().requestExport("t1"));
+  expect(useTransfers.getState().dialog?.source.kind).toBe("table");
+});

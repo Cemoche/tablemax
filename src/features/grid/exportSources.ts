@@ -1,5 +1,16 @@
 import { strings } from "../../lib/strings";
-import type { Filter, FilterCombine, ObjectKind, ObjectRef, PageRequest, RowKey, SortDir, TableInfo } from "../../lib/types";
+import type {
+  CellValue,
+  Dialect,
+  Filter,
+  FilterCombine,
+  ObjectKind,
+  ObjectRef,
+  PageRequest,
+  RowKey,
+  SortDir,
+  TableInfo,
+} from "../../lib/types";
 import type { ExportDialogRequest } from "../../stores/transfers";
 import { isTruncated } from "./editing";
 
@@ -22,6 +33,13 @@ export interface ExportTarget {
   /** null: the table's info is not loaded (neither DROP / CREATE nor rows by key then). */
   kind: ObjectKind | null;
   rowKey: string[] | null;
+  /**
+   * A key column whose loaded values may not find their row again (the backend's
+   * `query::loose_key`: a MySQL / MariaDB single-precision FLOAT).
+   */
+  looseKey: boolean;
+  /** Read from the database: the tab's pending changes are not in the file (the window says so). */
+  note?: string;
 }
 
 /** The grid's filters and order. */
@@ -31,19 +49,38 @@ export interface ExportView {
   sort: [string, SortDir] | null;
 }
 
+/** `query::mysql_single_float`: FLOAT, FLOAT(p…) or FLOAT UNSIGNED…, not DOUBLE. */
+const singleFloat = (type: string) => {
+  const t = type.trimStart().toLowerCase();
+  return t === "float" || t.startsWith("float(") || t.startsWith("float ");
+};
+
 /** The target from `table_info` (null while it loads: the grid's columns stand in). */
-export const exportTarget = (
+export function exportTarget(
   workspaceId: string,
   object: ObjectRef,
   info: TableInfo | null,
   gridColumns: string[],
-): ExportTarget => ({
-  workspaceId,
-  object,
-  columns: info ? info.columns.map((c) => c.name) : gridColumns,
-  kind: info?.kind ?? null,
-  rowKey: info?.rowKey ?? null,
-});
+  dialect: Dialect | null = null,
+  pendingRows = 0,
+): ExportTarget {
+  const rowKey = info?.rowKey ?? null;
+  const looseKey =
+    dialect === "mySql" &&
+    (rowKey ?? []).some((k) => {
+      const c = info?.columns.find((x) => x.name === k);
+      return c !== undefined && (singleFloat(c.typeName) || singleFloat(c.baseType));
+    });
+  return {
+    workspaceId,
+    object,
+    columns: info ? info.columns.map((c) => c.name) : gridColumns,
+    kind: info?.kind ?? null,
+    rowKey,
+    looseKey,
+    ...(pendingRows > 0 && { note: strings.grid.exportPendingNote(pendingRows) }),
+  };
+}
 
 /** The window's request: `shown` checked first (columns the table no longer has dropped). */
 function request(t: ExportTarget, source: ExportDialogRequest["source"], shown: string[], rowCount?: number): ExportDialogRequest {
@@ -57,6 +94,7 @@ function request(t: ExportTarget, source: ExportDialogRequest["source"], shown: 
     columns: [...first, ...t.columns.filter((c) => !first.includes(c))],
     checked: first,
     ...(rowCount !== undefined && { rowCount }),
+    ...(t.note !== undefined && { note: t.note }),
     tableSource: t.kind === "table",
   };
 }
@@ -73,34 +111,49 @@ export const tableExport = (t: ExportTarget, view: ExportView, shown: string[]):
 export const pageExport = (t: ExportTarget, page: PageRequest, shown: string[], rowCount: number): ExportDialogRequest =>
   request(t, { kind: "page", request: page, columns: [] }, shown, rowCount);
 
-/** What `selectedRowsExport` reads of the grid's model. */
-export interface SelectedRowsModel {
-  rowKeyAt: (row: number) => RowKey | null;
-  rowState: (row: number) => "insert" | "delete" | "failed" | null;
+/** What `selectedRowsExport` reads of the grid: what each display row is, and the loaded page. */
+export interface SelectedRowsGrid {
+  /** Per display row: a new row (not in the database, its commit failed or not), or a loaded one. */
+  rows: ({ kind: "insert" } | { kind: "row"; index: number })[];
+  /** The loaded page: its column names and rows (the values as loaded, under any pending edit). */
+  columns: string[];
+  data: CellValue[][];
 }
 
 /**
- * The selected rows, by their row key. New rows (not committed) are left out; refused with the
- * reason when the object is a view, has no row key, none of the rows is in the database, a key
- * value is only partly loaded, or more than `MAX_EXPORT_ROWS` rows are selected.
+ * The selected rows, read again by their row key as loaded (whatever the grid can edit). New
+ * rows are left out; refused with the reason when the object is a view, has no row key or a key
+ * the grid cannot give back exactly, none of the rows is in the database, a key value is NULL
+ * or only partly loaded, or more than `MAX_EXPORT_ROWS` rows are selected (the backend's
+ * `query::check_export_key` refuses the same).
  */
 export function selectedRowsExport(
   t: ExportTarget,
-  model: SelectedRowsModel,
+  grid: SelectedRowsGrid,
   rows: number[],
   shown: string[],
 ): ExportDialogRequest | { reason: string } {
   const r = strings.grid.exportReason;
   if (t.kind === "view") return { reason: r.view };
-  if (t.kind === null || t.rowKey === null) return { reason: r.noKey };
-  const loaded = [...rows].sort((a, b) => a - b).filter((row) => model.rowState(row) !== "insert");
+  if (t.kind === null || t.rowKey === null || t.rowKey.length === 0) return { reason: r.noKey };
+  if (t.looseKey) return { reason: r.looseKey };
+  const loaded = [...rows]
+    .sort((a, b) => a - b)
+    .map((row) => grid.rows[row])
+    .flatMap((d) => (d?.kind === "row" ? [d.index] : []));
   if (loaded.length === 0) return { reason: rows.length === 0 ? r.none : r.onlyNew };
   if (loaded.length > MAX_EXPORT_ROWS) return { reason: r.tooMany };
   const keys: RowKey[] = [];
-  for (const row of loaded) {
-    const key = model.rowKeyAt(row);
-    if (!key) return { reason: r.noKey };
-    if (key.some(([, v]) => isTruncated(v))) return { reason: r.cut };
+  for (const index of loaded) {
+    const values = grid.data[index];
+    const key: RowKey = [];
+    for (const name of t.rowKey) {
+      const v = values?.[grid.columns.indexOf(name)];
+      if (v === undefined) return { reason: r.noKey };
+      if (v.t === "null") return { reason: r.nullKey };
+      if (isTruncated(v)) return { reason: r.cut };
+      key.push([name, v]);
+    }
     keys.push(key);
   }
   return request(t, { kind: "rows", object: t.object, columns: [], keys }, shown, keys.length);

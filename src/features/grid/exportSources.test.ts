@@ -1,6 +1,10 @@
 import { expect, test } from "vitest";
 import { strings } from "../../lib/strings";
-import type { CellValue, Filter, PageRequest, RowKey, TableInfo } from "../../lib/types";
+import type { CellValue, Filter, PageRequest, ResultSet, RowKey, TableInfo } from "../../lib/types";
+import type { PendingTab } from "../../stores/pendingChanges";
+import { sqlCapabilities } from "../../stores/workspaces";
+import { col } from "../../test/tableInfo";
+import { type GridModel, buildGridModel } from "./editModel";
 import {
   type ExportTarget,
   MAX_EXPORT_ROWS,
@@ -14,7 +18,7 @@ const object = { schema: "public", name: "orders" };
 const info = (over: Partial<TableInfo> = {}): TableInfo => ({
   object,
   kind: "table",
-  columns: ["id", "status", "total", "note"].map((name) => ({ name }) as TableInfo["columns"][number]),
+  columns: [col("id", { typeName: "integer", baseType: "integer", nullable: false }), col("status"), col("total"), col("note")],
   primaryKey: ["id"],
   indexes: [],
   foreignKeys: [],
@@ -28,11 +32,28 @@ const f2: Filter = { column: "total", op: "gt", values: ["5"] };
 const int = (v: number): CellValue => ({ t: "int", v });
 const key = (id: number): RowKey => [["id", int(id)]];
 
-/** A page of loaded rows 0..n-1 (key = row + 1), with `inserts` new rows after them. */
-const model = (n: number, inserts = 0, keyOf: (row: number) => RowKey | null = (r) => key(r + 1)) => ({
-  rowKeyAt: (row: number) => (row < n ? keyOf(row) : null),
-  rowState: (row: number) => (row >= n && row < n + inserts ? ("insert" as const) : null),
+const text = (v: string): CellValue => ({ t: "text", v });
+const names = ["id", "status", "total", "note"];
+const row = (id: number): CellValue[] => [int(id), text("paid"), int(5), text("n")];
+const page = (rows: CellValue[][]): ResultSet => ({
+  columns: names.map((name) => ({ name, typeName: "x" })),
+  rows,
+  truncated: false,
 });
+/** What the table tab hands `selectedRowsExport`: the model's rows over the loaded page. */
+const gridOf = (m: GridModel, data: CellValue[][]) => ({ rows: m.rows, columns: names, data });
+/** Pending new rows `tempIds` (shown first), with apply errors by change id. */
+const pendingTab = (tempIds: string[], errors: Record<string, string> = {}): PendingTab =>
+  ({
+    edits: {},
+    inserts: tempIds.map((tempId) => ({ tempId, values: Object.create(null) })),
+    deletes: {},
+    errors,
+    error: null,
+    refusal: null,
+    outcomeUnknown: false,
+    object,
+  }) as unknown as PendingTab;
 
 test("table_export_keeps_filters_sort_and_shown_columns", () => {
   const req = tableExport(target(), { filters: [f1, f2], combine: "or", sort: ["total", "desc"] }, ["total", "id"]);
@@ -70,26 +91,67 @@ test("page_export_is_the_page_request", () => {
   expect(req.tableSource).toBe(true);
 });
 
-test("selected_rows_by_key_skip_inserts", () => {
-  // Rows 0..2 loaded, rows 3 and 4 new (not in the database yet): only the loaded ones go.
-  const req = selectedRowsExport(target(), model(3, 2), [4, 0, 2, 3], ["id"]);
+test("selected_rows_by_key_skip_inserts: new rows, committed or failed, are left out", () => {
+  // Display rows: 0 and 1 new (1's commit failed), then the loaded ids 1, 2, 3.
+  const pending = pendingTab(["a", "b"], { "insert:b": "duplicate key" });
+  const m = buildGridModel(page([row(1), row(2), row(3)]), info(), pending, false, sqlCapabilities("postgres"));
+  expect(m.rowState(1)).toBe("failed");
+  const req = selectedRowsExport(target(), gridOf(m, [row(1), row(2), row(3)]), [4, 0, 1, 2], ["id"]);
   if ("reason" in req) throw new Error(req.reason);
   expect(req.source).toEqual({ kind: "rows", object, columns: [], keys: [key(1), key(3)] });
   expect(req.rowCount).toBe(2);
   expect(req.checked).toEqual(["id"]);
 });
 
+test("selected rows are keyed as loaded, whether or not the grid can edit them", () => {
+  const caps = { ...sqlCapabilities("postgres"), gridEditing: false };
+  const data = [row(1), row(2)];
+  const m = buildGridModel(page(data), info(), undefined, false, caps);
+  expect(m.rowKeyAt(0)).toBeNull();
+  const req = selectedRowsExport(target(), gridOf(m, data), [0, 1], []);
+  expect("reason" in req ? req.reason : req.source).toEqual({ kind: "rows", object, columns: [], keys: [key(1), key(2)] });
+});
+
 test("selected_rows_reasons", () => {
   const r = strings.grid.exportReason;
-  expect(selectedRowsExport(target({ kind: "view", rowKey: null }), model(3), [0], [])).toEqual({ reason: r.view });
-  expect(selectedRowsExport(target({ rowKey: null }), model(3, 0, () => null), [0], [])).toEqual({ reason: r.noKey });
-  expect(selectedRowsExport(exportTarget("w1", object, null, ["id"]), model(3), [0], [])).toEqual({ reason: r.noKey });
-  expect(selectedRowsExport(target(), model(3, 2), [3, 4], [])).toEqual({ reason: r.onlyNew });
-  expect(selectedRowsExport(target(), model(3), [], [])).toEqual({ reason: r.none });
+  const data = [row(1), row(2), row(3)];
+  const grid = (d = data, pending?: PendingTab, inf = info()) =>
+    gridOf(buildGridModel(page(d), inf, pending, false, sqlCapabilities("postgres")), d);
+  expect(selectedRowsExport(target({ kind: "view", rowKey: null }), grid(), [0], [])).toEqual({ reason: r.view });
+  expect(selectedRowsExport(target({ rowKey: null }), grid(), [0], [])).toEqual({ reason: r.noKey });
+  expect(selectedRowsExport(exportTarget("w1", object, null, ["id"]), grid(), [0], [])).toEqual({ reason: r.noKey });
+  expect(selectedRowsExport(target(), grid(data, pendingTab(["a"], { "insert:a": "x" })), [0], [])).toEqual({ reason: r.onlyNew });
+  expect(selectedRowsExport(target(), grid(), [], [])).toEqual({ reason: r.none });
   const many = Array.from({ length: MAX_EXPORT_ROWS + 1 }, (_, i) => i);
-  expect(selectedRowsExport(target(), model(MAX_EXPORT_ROWS + 1), many, [])).toEqual({ reason: r.tooMany });
-  expect("reason" in selectedRowsExport(target(), model(MAX_EXPORT_ROWS + 1), many.slice(1), [])).toBe(false);
-  // A key value only partly loaded cannot find its row again.
-  const cut: RowKey = [["id", { t: "longText", v: { preview: "ab", len: 99 } } as CellValue]];
-  expect(selectedRowsExport(target(), model(3, 0, () => cut), [0], [])).toEqual({ reason: r.cut });
+  const big = many.map((i) => row(i + 1));
+  expect(selectedRowsExport(target(), grid(big), many, [])).toEqual({ reason: r.tooMany });
+  expect("reason" in selectedRowsExport(target(), grid(big), many.slice(1), [])).toBe(false);
+  // A key value only partly loaded cannot find its row again (the grid's own key is null there).
+  const cut: CellValue = { t: "longText", v: { preview: "ab", len: 99 } };
+  const cutRows = [[cut, text("paid"), int(5), text("n")]];
+  const textKey = info({ columns: [col("id"), col("status"), col("total"), col("note")] });
+  expect(selectedRowsExport(target({ columns: textKey.columns }), grid(cutRows, undefined, textKey), [0], [])).toEqual({
+    reason: r.cut,
+  });
+  // SQLite's rowid fallback: a NULL key value (the grid keys it [[id, NULL], [rowid, 7]]); the
+  // backend refuses both the NULL and the rowid pair.
+  const nullRows = [[{ t: "null" } as CellValue, text("paid"), int(5), text("n")]];
+  const withRowid = { ...page(nullRows), rowIds: { column: "rowid", values: [int(7)] } };
+  const m = buildGridModel(withRowid, info(), undefined, false, sqlCapabilities("sqlite"));
+  expect(m.rowKeyAt(0)).toEqual([["id", { t: "null" }], ["rowid", int(7)]]);
+  expect(selectedRowsExport(target(), gridOf(m, nullRows), [0], [])).toEqual({ reason: r.nullKey });
+  // A MySQL / MariaDB single-precision FLOAT key: the backend's UNRELIABLE_KEY, said up front.
+  const floatKey = info({ columns: [col("id", { typeName: "float", baseType: "float" }), col("status")] });
+  const loose = exportTarget("w1", object, floatKey, [], "mySql");
+  expect(selectedRowsExport(loose, grid(), [0], [])).toEqual({ reason: r.looseKey });
+  expect(exportTarget("w1", object, floatKey, [], "postgres").looseKey).toBe(false);
+  const dbl = info({ columns: [col("id", { typeName: "double", baseType: "double" })] });
+  expect(exportTarget("w1", object, dbl, [], "mySql").looseKey).toBe(false);
+});
+
+test("pending changes: the window is told they are not in the file", () => {
+  const t = exportTarget("w1", object, info(), [], "postgres", 3);
+  const req = tableExport(t, { filters: [], combine: "and", sort: null }, []);
+  expect(req.note).toBe(strings.grid.exportPendingNote(3));
+  expect(tableExport(target(), { filters: [], combine: "and", sort: null }, []).note).toBeUndefined();
 });

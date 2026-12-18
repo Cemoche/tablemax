@@ -292,3 +292,8 @@ test("when the job starts, focus moves to the progress section's Run in Backgrou
   const bg = await screen.findByRole("button", { name: T.runInBackground });
   await vi.waitFor(() => expect(bg).toHaveFocus());
 });
+
+test("a request's note is shown with the scope (a table tab's pending changes are not in the file)", () => {
+  dialog(tableRequest({ note: strings.grid.exportPendingNote(2) }));
+  expect(screen.getByText(strings.grid.exportPendingNote(2))).toBeInTheDocument();
+});

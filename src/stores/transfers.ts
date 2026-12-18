@@ -53,6 +53,8 @@ export interface ExportDialogRequest {
   checked: string[];
   /** Rows a `page` or `rows` source holds, when known (a page's size is not its count). */
   rowCount?: number;
+  /** Something the window must say about the rows (a table tab's pending changes are not in the file). */
+  note?: string;
   /** A table (not a view): DROP / CREATE TABLE can be written before the INSERTs. */
   tableSource: boolean;
 }
