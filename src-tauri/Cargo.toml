@@ -150,8 +150,9 @@ dispatch2 = "0.3"
 [dev-dependencies]
 # This crate itself, with its test-only hooks (`[features]` above).
 tablemax = { path = ".", features = ["test-hooks"] }
-# Tauri's mock runtime: the app `menu::install` builds off macOS has no menu (menu.rs tests).
-tauri = { version = "2", features = ["test"] }
+# Tauri's mock runtime: the app `menu::install` builds off macOS has no menu (menu.rs tests),
+# and `tests/mock_app.rs` (every system, #753). Pinned like the dependency above.
+tauri = { version = "=2.12.4", features = ["test"] }
 # The accelerator parser Tauri's menus use (already in the tree through tauri, same features).
 muda = { version = "0.20", default-features = false }
 tempfile = "3"
@@ -165,11 +166,6 @@ csv-core = "0.1"
 # Checks a MariaDB ed25519 login signature as the server does (mysql_auth_plugins.rs, #794);
 # already in the tree through russh. `hazmat`: the key pair from SHA-512 of a password.
 ed25519-dalek = { version = "3", default-features = false, features = ["hazmat"] }
-
-# `test`: the mock runtime, for `window_guard::tests::mock_app`. Tests only, and not on
-# Windows, where a test binary that builds a Tauri app does not start (see that module).
-[target.'cfg(not(windows))'.dev-dependencies]
-tauri = { version = "=2.12.4", features = ["test"] }
 
 # A real AppKit application on the main thread (macOS only, empty elsewhere): no libtest
 # harness, which keeps the main thread for itself.

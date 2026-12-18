@@ -212,3 +212,35 @@ test("export_dialog_request_opens_replaces_and_closes", () => {
   // Transfers are not touched by the window.
   expect(useTransfers.getState().transfers).toEqual([]);
 });
+
+test("import_dialog_request_replaces_the_export_window", () => {
+  const object = { schema: "public", name: "orders" };
+  const s = useTransfers.getState();
+  s.openExport({
+    workspaceId: "w1",
+    title: "orders",
+    source: { kind: "table", object, columns: [], filters: [], combine: "and", sort: null },
+    columns: ["id"],
+    checked: ["id"],
+    tableSource: true,
+  });
+  const before = useTransfers.getState().dialogKey;
+  s.openImport({ workspaceId: "w1", object });
+  // One transfer window at a time: the import window replaces the export one, fresh.
+  expect(useTransfers.getState().dialog).toBeNull();
+  expect(useTransfers.getState().importDialog).toEqual({ workspaceId: "w1", object });
+  expect(useTransfers.getState().dialogKey).not.toBe(before);
+  s.openExport({
+    workspaceId: "w1",
+    title: "orders",
+    source: { kind: "table", object, columns: [], filters: [], combine: "and", sort: null },
+    columns: ["id"],
+    checked: ["id"],
+    tableSource: true,
+  });
+  expect(useTransfers.getState().importDialog).toBeNull();
+  s.openImport({ workspaceId: "w1" });
+  s.closeDialog();
+  expect(useTransfers.getState().importDialog).toBeNull();
+  expect(useTransfers.getState().dialog).toBeNull();
+});

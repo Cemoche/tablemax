@@ -873,7 +873,7 @@ export type LineBreak = "crlf" | "lf";
  * transfer/export.rs ExportSource: what an export reads. `columns`: the exported columns by
  * name, in the file's order; empty = every column, in definition order. `table`: every row
  * through the grid's filters and order; `page`: exactly the page the grid shows; `rows`: the
- * selected rows, read again by their row key (1,000 at most).
+ * selected rows, read again by their row key (1,000 at most); `sqlResult`: a SQL tab's result.
  */
 export type ExportSource =
   | {
@@ -885,7 +885,13 @@ export type ExportSource =
       sort: [string, SortDir] | null;
     }
   | { kind: "page"; request: PageRequest; columns: string[] }
-  | { kind: "rows"; object: ObjectRef; columns: string[]; keys: RowKey[] };
+  | { kind: "rows"; object: ObjectRef; columns: string[]; keys: RowKey[] }
+  /**
+   * The whole result of a statement a SQL tab ran, run again on the tab's session
+   * (`sessionId`): `sql` as the tab wrote it (no automatic LIMIT), one the session's last run
+   * ran, and a read (the backend refuses anything else); `columns` by position in the result.
+   */
+  | { kind: "sqlResult"; sessionId: string; sql: string; columns: number[] };
 
 /**
  * transfer/export.rs ExportFormat. CSV: `delimiter` one character (`,` `;` tab `|`…),
@@ -940,6 +946,11 @@ export interface CsvPreview {
   headerIssues: CsvHeaderIssue[];
   problem: { line: number | null; message: string } | null;
   truncated: boolean;
+  /**
+   * The column type proposed for each field of a new table, in the workspace's dialect
+   * (transfer/infer.rs, read from the first 1,000 records).
+   */
+  inferred: string[];
 }
 
 /**
@@ -954,8 +965,19 @@ export interface CsvPick {
   preview: CsvPreview;
 }
 
-/** transfer/import.rs ImportTarget: where the rows go. */
-export type ImportTarget = { kind: "existing"; object: ObjectRef };
+/** transfer/ddl.rs NewColumn: a column of a table an import creates, its type as chosen (checked by the backend). */
+export interface ImportNewColumn {
+  name: string;
+  typeSql: string;
+}
+
+/**
+ * transfer/import.rs ImportTarget: where the rows go. `new`: a table the import creates
+ * (its name must be free; the mapping names `columns`; `idColumn` adds an `id` primary key first).
+ */
+export type ImportTarget =
+  | { kind: "existing"; object: ObjectRef }
+  | { kind: "new"; object: ObjectRef; columns: ImportNewColumn[]; idColumn: boolean };
 
 /** transfer/import.rs ColumnMapping: column `column` receives field `field` (0 = the first). */
 export interface ColumnMapping {

@@ -89,17 +89,50 @@ MSSQL_PROFILE=(--profile sqlserver)
 MSSQL_URLS="sqlserver://sa:Tablemax-test-1@127.0.0.1:${TABLEMAX_TEST_MSSQL_PORT}/tablemax_test"
 MSSQL_READER_URL="sqlserver://reader:Tablemax-test-1@127.0.0.1:${TABLEMAX_TEST_MSSQL_PORT}/tablemax_test"
 
+# `up -d --wait` (extra arguments, e.g. a profile, go before `up`). When it fails, say why
+# (state of every container, the log of each one that is not running, who listens on the
+# published host ports), then retry ONCE from clean containers and say so. #781: the mongo7
+# container once stopped with exit code 48 ("Address already in use", raised by mongod
+# itself, so a bind inside the container) in CI, and the next run passed; the cause could not
+# be reproduced (see the compose file), so the next occurrence must explain itself.
+compose_up() {
+  if "${COMPOSE[@]}" "$@" up -d --wait --build; then
+    return 0
+  fi
+  local stopped svc
+  {
+    echo "test-dbs: 'compose up --wait' failed; state of the containers:"
+    "${COMPOSE[@]}" ps -a || true
+    stopped="$("${COMPOSE[@]}" ps -a --format '{{.Service}} {{.State}}' 2>/dev/null \
+      | awk '$2 != "running" { print $1 }' || true)"
+    for svc in $stopped; do
+      echo "test-dbs: log of ${svc} (last 60 lines):"
+      "${COMPOSE[@]}" logs --no-color --tail 60 "$svc" || true
+    done
+    if command -v ss >/dev/null 2>&1; then
+      echo "test-dbs: listeners on the published host ports:"
+      ss -ltnp 2>/dev/null | grep -E ":(${TABLEMAX_TEST_PG_PORT}|${TABLEMAX_TEST_MYSQL_PORT}|${TABLEMAX_TEST_MARIADB_PORT}|${TABLEMAX_TEST_SSH_PORT}|${TABLEMAX_TEST_MONGO_PORT}|${TABLEMAX_TEST_CLICKHOUSE_PORT}|${TABLEMAX_TEST_CLICKHOUSE_TLS_PORT}|${TABLEMAX_TEST_REDIS_PORT}|${TABLEMAX_TEST_REDIS_TLS_PORT})\\b" || echo "(none)"
+    fi
+    echo "test-dbs: RETRYING ONCE after removing: ${stopped:-nothing stopped}"
+  } >&2
+  if [[ -n "$stopped" ]]; then
+    # shellcheck disable=SC2086 # the service names are split on purpose
+    "${COMPOSE[@]}" "$@" rm -sfv $stopped || true
+  fi
+  "${COMPOSE[@]}" "$@" up -d --wait --build
+}
+
 case "${1:-}" in
   up)
     bash scripts/test-secrets.sh
     if [[ "$SQLSERVER" == 1 ]]; then
-      "${COMPOSE[@]}" "${MSSQL_PROFILE[@]}" up -d --wait --build
+      compose_up "${MSSQL_PROFILE[@]}"
       # Databases, fixture schema and the reader login (tests/docker/mssql-init.sql);
       # idempotent. Errors go to stderr (-r0), the "Changed database context" notes nowhere.
       "${COMPOSE[@]}" exec -T mssql /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa \
         -P Tablemax-test-1 -b -r0 -i /mssql-init.sql >/dev/null
     else
-      "${COMPOSE[@]}" up -d --wait --build
+      compose_up
     fi
     # Client-certificate login role (see tests/docker/pg-ssl.sh); idempotent.
     "${COMPOSE[@]}" exec -T pg16 psql -q -U postgres -d postgres -c \
