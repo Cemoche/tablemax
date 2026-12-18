@@ -10,8 +10,10 @@
 //! A type is the only SQL text written as typed, so it is read against a grammar much
 //! narrower than the plan's character list (letters, digits, `_`, space, `(`, `)`, `,`,
 //! `.`, `[`, `]`): words of the dialect's own type vocabulary ([`type_words`]) separated by
-//! single spaces, at most one `(n)` / `(n,m)` after a word, and on PostgreSQL `[]` suffixes;
-//! at most [`MAX_TYPE_CHARS`] characters. No constraint, default, collation or clause can
+//! single spaces, at most one `(n)` / `(n,m)` after a word; at most [`MAX_TYPE_CHARS`]
+//! characters. No array type (`[]`): the value rules do not look inside an array, so
+//! `numeric(10,2)[]` would round its elements silently. No PostgreSQL `money`: its scale
+//! depends on the server's `lc_monetary`, and it rounds. No constraint, default, collation or clause can
 //! be written that way (no `DEFAULT`, `REFERENCES`, `AS`, `SELECT`…), nor a second column (no
 //! `,` outside the one argument list). The text is then also checked by the structure
 //! editor's type check (`ddl::fragment::check_type`), and written verbatim.
@@ -50,7 +52,7 @@ pub fn type_words(d: Dialect) -> &'static [&'static str] {
             "real", "double", "precision", "float", "float4", "float8", "text", "varchar",
             "character", "varying", "char", "boolean", "bool", "date", "timestamp",
             "timestamptz", "time", "timetz", "with", "without", "zone", "interval", "bytea",
-            "json", "jsonb", "uuid", "inet", "cidr", "macaddr", "money", "xml", "bit", "varbit",
+            "json", "jsonb", "uuid", "inet", "cidr", "macaddr", "xml", "bit", "varbit",
         ],
         // No TIMESTAMP: with `explicit_defaults_for_timestamp` off (MariaDB before 10.10),
         // its first column takes the current time for a NULL and on every update.
@@ -84,12 +86,11 @@ fn type_refusal(d: Dialect, ty: &str) -> Option<String> {
     let b = ty.as_bytes();
     let mut i = 0;
     let mut args_seen = false;
-    let mut arrays = false;
     let mut first = true;
     while i < b.len() {
         if !first {
             // One space between parts, nothing else.
-            if b[i] != b' ' || arrays {
+            if b[i] != b' ' {
                 return bad();
             }
             i += 1;
@@ -134,10 +135,6 @@ fn type_refusal(d: Dialect, ty: &str) -> Option<String> {
                 }
             }
         }
-        while d == Dialect::Postgres && ty[i..].starts_with("[]") {
-            arrays = true;
-            i += 2;
-        }
     }
     if let Err(e) = fragment::check_type(d, ty) {
         return Some(e.message);
@@ -180,10 +177,10 @@ pub fn create_table(
     if !matches!(d, Dialect::Postgres | Dialect::MySql | Dialect::Sqlite) {
         return Err(invalid(super::import::NOT_IMPORTABLE));
     }
-    if let Some(schema) = &object.schema
-        && schema.contains('\0')
-    {
-        return Err(invalid("the schema name contains a NUL character"));
+    // The schema is named by the user's workspace, but PostgreSQL would cut a name over 63
+    // bytes too (the table would then go into another schema): same rules as a table name.
+    if let Some(schema) = &object.schema {
+        crate::driver::ddl::check_name(d, "schema", schema).map_err(invalid)?;
     }
     crate::driver::ddl::check_name(d, "table", &object.name).map_err(invalid)?;
     if columns.is_empty() {
@@ -239,7 +236,10 @@ pub fn drop_table(d: Dialect, object: &ObjectRef) -> String {
 }
 
 /// The type a value is cast to (`ColumnInfo::base_type`): PostgreSQL without the
-/// modifiers in parentheses, lower case (`numeric(10,2)` → `numeric`); elsewhere as typed.
+/// modifiers in parentheses, lower case (`numeric(10,2)` → `numeric`), and like
+/// `format_type` writes the types whose bare spelling means a length of 1: `char(10)`,
+/// `character(10)` → `bpchar`, `bit(8)` → `"bit"` (`CAST(x AS character)` would cut the
+/// value; `bulk::check_target` refuses those spellings); elsewhere as typed.
 pub fn base_type(d: Dialect, type_sql: &str) -> String {
     if d != Dialect::Postgres {
         return type_sql.to_string();
@@ -254,7 +254,14 @@ pub fn base_type(d: Dialect, type_sql: &str) -> String {
             _ => {}
         }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    let base = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    match base.as_str() {
+        "character" | "char" | "nchar" | "national character" | "national char" => {
+            "bpchar".to_string()
+        }
+        "bit" => "\"bit\"".to_string(),
+        _ => base,
+    }
 }
 
 #[cfg(test)]
@@ -317,10 +324,17 @@ mod tests {
             assert_eq!(err(d, &obj("t"), &[], false), super::super::import::NO_MAPPING);
             let s = ObjectRef { schema: Some("s\0".into()), name: "t".into() };
             assert!(err(d, &s, &a, false).contains("NUL"));
+            let s = ObjectRef { schema: Some("s\n".into()), name: "t".into() };
+            assert!(err(d, &s, &a, false).contains("schema"));
         }
         // Length per engine: PostgreSQL would cut a longer name.
         assert!(err(pg, &obj(&"é".repeat(32)), &a, false).contains("63 bytes"));
         assert!(create_table(pg, &obj(&"x".repeat(63)), &a, false).is_ok());
+        // A schema PostgreSQL would cut: the table would land in another schema.
+        let long = ObjectRef { schema: Some("s".repeat(64)), name: "t".into() };
+        assert!(err(pg, &long, &a, false).contains("schema name is longer than 63 bytes"));
+        let fine = ObjectRef { schema: Some("s".repeat(63)), name: "t".into() };
+        assert!(create_table(pg, &fine, &a, false).is_ok());
         assert!(err(my, &obj(&"x".repeat(65)), &a, false).contains("64"));
         assert!(err(lite, &obj(&"x".repeat(256)), &a, false).contains("255"));
         // Unique without case, `id` reserved by the id column.
@@ -330,7 +344,7 @@ mod tests {
         assert!(create_table(my, &obj("t"), &[col("ID", "INT")], false).is_ok());
         // Types: the dialect's words only, one argument list, nothing else.
         for ok in ["integer", "numeric(10,2)", "numeric(10, 2)", "character varying(20)",
-                   "timestamp(3) with time zone", "double precision", "int[]", "text[][]", "TEXT"] {
+                   "timestamp(3) with time zone", "double precision", "TEXT", "timestamptz(0)"] {
             assert!(check_type(pg, ok).is_ok(), "{ok}");
         }
         for ok in ["INT", "int unsigned", "DECIMAL(65,30)", "DATETIME(6)", "LONGTEXT", "varchar(255)"] {
@@ -345,6 +359,8 @@ mod tests {
             "numeric(10,2)(3)", "numeric(1,2,3)", "numeric()", "numeric(a)", "text;",
             "text -- x", "text/*x*/", "int GENERATED ALWAYS AS (1) STORED", "serial",
             "text\u{0}", "\"text\"", "int[] x", "numeric(999999)",
+            // Arrays and money would round without the value rules seeing it.
+            "int[]", "text[][]", "numeric(10,2)[]", "money",
         ] {
             assert!(check_type(pg, bad).is_err(), "{bad:?}");
         }
@@ -364,7 +380,22 @@ mod tests {
         assert_eq!(base_type(pg, "numeric(10,2)"), "numeric");
         assert_eq!(base_type(pg, "Character Varying(20)"), "character varying");
         assert_eq!(base_type(pg, "timestamp(3) with time zone"), "timestamp with time zone");
-        assert_eq!(base_type(pg, "int[]"), "int[]");
+        assert_eq!(base_type(pg, "char(10)"), "bpchar");
+        assert_eq!(base_type(pg, "CHARACTER(3)"), "bpchar");
+        assert_eq!(base_type(pg, "bit(8)"), "\"bit\"");
+        assert_eq!(base_type(pg, "bit varying(8)"), "bit varying");
+        // What bulk accepts as a target's base type.
+        for ty in ["char(10)", "character(10)", "bit(8)", "varchar(5)", "numeric(10,2)"] {
+            let t = crate::driver::bulk::BulkTarget {
+                object: obj("t"),
+                columns: vec![crate::driver::bulk::BulkColumn {
+                    name: "c".into(),
+                    base_type: base_type(pg, ty),
+                    binary: false,
+                }],
+            };
+            assert!(crate::driver::bulk::check_target(pg, &t).is_ok(), "{ty}");
+        }
         assert_eq!(base_type(Dialect::MySql, "DECIMAL(10,2)"), "DECIMAL(10,2)");
     }
 

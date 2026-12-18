@@ -343,7 +343,8 @@ pub fn value_rule(d: Dialect, type_name: &str) -> ValueRule {
             "numeric" | "decimal" if !numbers.is_empty() => ValueRule::Decimal {
                 scale: numbers.get(1).copied().unwrap_or(0),
             },
-            "timestamp" | "time" | "interval" => ValueRule::Fraction {
+            // `timestamptz` / `timetz`: the aliases a user may type for a new table.
+            "timestamp" | "time" | "interval" | "timestamptz" | "timetz" => ValueRule::Fraction {
                 digits: numbers.first().copied().unwrap_or(6),
             },
             _ => ValueRule::Any,
@@ -1040,6 +1041,13 @@ fn failure_event(f: BulkFailure) -> TransferEvent {
     }
 }
 
+/// Whether a `CREATE TABLE` that ended with `e` may still have run on the server: it was
+/// interrupted (`KILL QUERY` of a cancel, a connection lost before its answer) rather than
+/// refused by the server.
+fn create_may_have_run(e: &AppError) -> bool {
+    matches!(e.kind, ErrorKind::Cancelled | ErrorKind::ConnectionLost) || bulk::outcome_unknown(e)
+}
+
 /// `note` added to the message of a `failed` event.
 fn with_note(event: TransferEvent, note: &str) -> TransferEvent {
     match event {
@@ -1111,12 +1119,23 @@ async fn run_job(
         None => (Vec::new(), None),
     };
     let mut created = false;
+    // The CREATE was interrupted (cancel, lost connection): the server may have run it.
+    let mut create_unknown = false;
     let outcome = if shared.is_cancelled() {
         drop(rx);
         Err(cancelled())
     } else {
         let ddl = match mysql_create {
-            Some(c) => session.execute(&c.sql).await.map(|_| created = true),
+            Some(c) => match session.execute(&c.sql).await {
+                Ok(_) => {
+                    created = true;
+                    Ok(())
+                }
+                Err(e) => {
+                    create_unknown = create_may_have_run(&e);
+                    Err(e)
+                }
+            },
             None => Ok(()),
         };
         match ddl {
@@ -1144,6 +1163,14 @@ async fn run_job(
     let unknown = matches!(&outcome, Err(e) if bulk::outcome_unknown(e));
     let mut note: Option<String> = None;
     let mut left_behind = false;
+    if let Some(c) = mysql_create.filter(|_| create_unknown) {
+        left_behind = true;
+        note = Some(format!(
+            "the table {} may have been created before the statement was interrupted: check \
+             the database and drop it if it is there",
+            shown(&c.object.name)
+        ));
+    }
     if let Some(c) = mysql_create.filter(|_| created && !succeeded) {
         let name = shown(&c.object.name);
         note = Some(if unknown {
@@ -1437,6 +1464,16 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_create_may_have_run() {
+        for kind in [ErrorKind::Cancelled, ErrorKind::ConnectionLost] {
+            assert!(create_may_have_run(&AppError::new(kind, "x")), "{kind:?}");
+        }
+        for kind in [ErrorKind::Query, ErrorKind::Invalid] {
+            assert!(!create_may_have_run(&AppError::new(kind, "x")), "{kind:?}: refused by the server");
+        }
+    }
+
+    #[test]
     fn notes_join_failure_messages() {
         let e = failed(0, AppError::new(ErrorKind::Query, "bad"));
         let TransferEvent::Failed { error, .. } = with_note(e, "dropped") else { panic!() };
@@ -1564,6 +1601,9 @@ mod tests {
         assert_eq!(value_rule(pg, "timestamp with time zone"), ValueRule::Fraction { digits: 6 });
         assert_eq!(value_rule(pg, "time(3) with time zone"), ValueRule::Fraction { digits: 3 });
         assert_eq!(value_rule(pg, "interval(2)"), ValueRule::Fraction { digits: 2 });
+        assert_eq!(value_rule(pg, "timestamptz(0)"), ValueRule::Fraction { digits: 0 });
+        assert_eq!(value_rule(pg, "TIMETZ(0)"), ValueRule::Fraction { digits: 0 });
+        assert_eq!(value_rule(pg, "timestamptz"), ValueRule::Fraction { digits: 6 });
         assert_eq!(value_rule(pg, "integer"), ValueRule::Any);
         assert_eq!(value_rule(pg, "text"), ValueRule::Any);
         let (int, num) = (

@@ -761,6 +761,32 @@ async fn pg_modifiers_that_would_round_are_refused() {
         ] {
             accepted_value(&fx, "vals", column, value).await;
         }
+        // A new table typed with the aliases: the same rules (#916 review).
+        for (ty, value) in [
+            ("timestamptz(0)", "2024-01-01 10:00:00.6+00"),
+            ("timetz(0)", "10:00:00.6+00"),
+        ] {
+            let pick = fx.pick_file("alias.csv", format!("c\n{value}\n").as_bytes()).await;
+            let req = fx.new_request("alias", &["c"], &[ty.to_string()], false);
+            let (line, error) = failure(fx.kind, fx.import(&pick.import_id, req).await);
+            assert_eq!(line, Some(2), "{ty}: {error:?}");
+            assert!(error.message.starts_with("line 2, column c: "), "{ty}: {}", error.message);
+            assert!(!fx.exists("alias").await, "{ty}");
+            let pick = fx.pick_file("alias.csv", b"c\n2024-01-01 10:00:00+00\n").await;
+            if ty == "timestamptz(0)" {
+                let req = fx.new_request("alias", &["c"], &[ty.to_string()], false);
+                assert_eq!(finished_rows(fx.kind, &fx.import(&pick.import_id, req).await), 1);
+                fx.run(&format!("DROP TABLE {}", fx.q("alias"))).await;
+            }
+        }
+        // Types whose values round where no rule looks: refused as types.
+        let pick = fx.pick_file("money.csv", b"c\n1.255\n").await;
+        for ty in ["money", "numeric(10,2)[]"] {
+            let req = fx.new_request("alias", &["c"], &[ty.to_string()], false);
+            let e = fx.start(&fx.ws, &pick.import_id, req, false).await.err().unwrap_or_else(|| panic!("{ty}: refused"));
+            assert_eq!(e.kind, ErrorKind::Invalid, "{ty}: {e:?}");
+            assert!(!fx.exists("alias").await, "{ty}");
+        }
     }
 }
 
