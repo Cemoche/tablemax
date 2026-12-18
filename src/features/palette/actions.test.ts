@@ -8,6 +8,7 @@ import { useChrome } from "../../stores/chrome";
 import { useDiagramViews } from "../../stores/diagramViews";
 import { useFlags } from "../../stores/flags";
 import { useGridViews } from "../../stores/gridViews";
+import { __resetTransfersForTests, useTransfers } from "../../stores/transfers";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { type QueryRun, useQueryRuns } from "../../stores/queryRuns";
 import type { Workspace } from "../../stores/workspaces";
@@ -770,4 +771,34 @@ test("palette_has_check_for_updates: everywhere, no shortcut, a manual check sho
   action?.run(ctx(null));
   expect(ipc.updateCheck).toHaveBeenCalledWith(true);
   expect(useUpdates.getState().dialog).toEqual({ kind: "checking" });
+});
+
+test("import_csv_action_when_grid_editing: a connected workspace whose connection imports", () => {
+  const t = strings.palette.action;
+  const ids = (c: ActionCtx) => visibleActions(c).map((a) => a.id);
+  __resetTransfersForTests();
+  // Not disconnected, not documents, not an engine the backend does not import, not read-only.
+  expect(ids(ctx(ws({ status: "disconnected" })))).not.toContain("transfer.importCsv");
+  expect(ids(ctx(ws({ dialect: null, capabilities: documentCapabilities })))).not.toContain("transfer.importCsv");
+  expect(ids(ctx(ws({ dialect: "sqlServer", capabilities: sqlCapabilities("sqlServer") })))).not.toContain(
+    "transfer.importCsv",
+  );
+  expect(
+    ids(ctx(ws({ dialect: "clickHouse", capabilities: sqlCapabilities("clickHouse") }))),
+  ).not.toContain("transfer.importCsv");
+  expect(
+    ids(ctx(ws({ capabilities: { ...sqlCapabilities("postgres"), gridEditing: false } }))),
+  ).not.toContain("transfer.importCsv");
+  for (const dialect of ["postgres", "mySql", "sqlite"] as const) {
+    expect(ids(ctx(ws({ dialect, capabilities: sqlCapabilities(dialect) })))).toContain("transfer.importCsv");
+  }
+  // From a query tab: the window asks for the table.
+  const fromQuery = find(ctx(ws()), "transfer.importCsv");
+  expect(fromQuery?.title).toBe(t.importCsv);
+  fromQuery?.run(ctx(ws()));
+  expect(useTransfers.getState().importDialog).toEqual({ workspaceId: "w1" });
+  // From a table tab: its table is preselected.
+  find(ctx(tableWs()), "transfer.importCsv")?.run(ctx(tableWs()));
+  expect(useTransfers.getState().importDialog).toEqual({ workspaceId: "w1", object: orders });
+  expect(isKeymapActionId("transfer.importCsv")).toBe(false);
 });

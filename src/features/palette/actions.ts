@@ -18,7 +18,8 @@ import { useUpdates } from "../../stores/updates";
 import { hasEditorCommand, runEditorCommand } from "../editor/editorCommands";
 import { setsOf } from "../editor/resultExport";
 import { showSidebarSegment } from "../../stores/sidebar";
-import { exportSupported } from "../transfer/exportSupport";
+import { exportSupported, importSupported } from "../transfer/exportSupport";
+import { useTransfers } from "../../stores/transfers";
 import { canGo, goBack, goForward } from "../workspace/navigation";
 import { tabsByMru } from "../workspace/tabInfo";
 
@@ -261,6 +262,21 @@ export const ACTIONS: Action[] = [
     run: (c) => {
       const q = queryTab(c);
       if (q) useChrome.getState().requestExport(q.id);
+    },
+  },
+  // Import / export, Task 12 (no shortcut): the CSV import window, on the active table tab's
+  // table when there is one; where the connection imports (as the sidebar's Import from CSV…).
+  {
+    id: "transfer.importCsv",
+    title: t.importCsv,
+    when: (c) =>
+      connected(c) && c.workspace !== null && importSupported(c.workspace.dialect, capabilitiesOf(c.workspace)),
+    run: (c) => {
+      if (!c.workspace) return;
+      const table = tableTab(c);
+      useTransfers
+        .getState()
+        .openImport(table ? { workspaceId: c.workspace.id, object: table.object } : { workspaceId: c.workspace.id });
     },
   },
   {

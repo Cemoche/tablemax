@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { toAppError } from "../lib/errors";
 import * as ipc from "../lib/ipc";
-import type { AppError, ExportSource, TransferEvent, TransferStart } from "../lib/types";
+import type { AppError, ExportSource, ObjectRef, TransferEvent, TransferStart } from "../lib/types";
 
 /** Finished transfers kept (newest); running ones are never dropped. */
 export const MAX_FINISHED_TRANSFERS = 20;
@@ -59,6 +59,15 @@ export interface ExportDialogRequest {
   tableSource: boolean;
 }
 
+/**
+ * A request for the CSV import window (Task 12): the workspace, and the table to preselect
+ * (from a table's menu or tab); without it the window asks for one.
+ */
+export interface ImportDialogRequest {
+  workspaceId: string;
+  object?: ObjectRef;
+}
+
 type ProgressData = Extract<TransferEvent, { event: "progress" }>["data"];
 
 interface TransfersState {
@@ -73,6 +82,10 @@ interface TransfersState {
   /** Changes at each `openExport`: a new request is a new window (fresh state). */
   dialogKey: number;
   openExport: (req: ExportDialogRequest) => void;
+  /** The import window's request; null: none. One transfer window at a time. */
+  importDialog: ImportDialogRequest | null;
+  openImport: (req: ImportDialogRequest) => void;
+  /** Closes the transfer window, export or import. */
   closeDialog: () => void;
 }
 
@@ -114,10 +127,12 @@ function prune(list: Transfer[]): Transfer[] {
 export const useTransfers = create<TransfersState>((set, get) => ({
   transfers: [],
   dialog: null,
+  importDialog: null,
   dialogKey: 0,
 
-  openExport: (req) => set((s) => ({ dialog: req, dialogKey: s.dialogKey + 1 })),
-  closeDialog: () => set({ dialog: null }),
+  openExport: (req) => set((s) => ({ dialog: req, importDialog: null, dialogKey: s.dialogKey + 1 })),
+  openImport: (req) => set((s) => ({ importDialog: req, dialog: null, dialogKey: s.dialogKey + 1 })),
+  closeDialog: () => set({ dialog: null, importDialog: null }),
 
   started: (meta, start) => {
     if (get().transfers.some((t) => t.jobId === start.jobId)) return;
@@ -224,5 +239,5 @@ export function __resetTransfersForTests() {
   pending.clear();
   if (timer) clearTimeout(timer);
   timer = null;
-  useTransfers.setState({ transfers: [], dialog: null });
+  useTransfers.setState({ transfers: [], dialog: null, importDialog: null });
 }

@@ -756,6 +756,8 @@ export const strings = {
       showInDiagram: "Show in Diagram",
       // Import / export, Task 8
       export: "Export…",
+      // Import / export, Task 12: a table only (a view takes no rows), where the grid edits.
+      importCsv: "Import from CSV…",
     },
     treeLabel: "Database objects",
     copyFailed: (message: string) => `Could not copy: ${message}`,
@@ -961,6 +963,10 @@ export const strings = {
       exportSelectedLabel: "Export the selected rows…",
       /** Selected rows… while it is off: the reason is part of the entry. */
       exportSelectedOff: (reason: string) => `Selected rows (${reason})`,
+      // Import / export, Task 12: the CSV import window on the tab's table.
+      import: "Import",
+      importCsv: "From CSV…",
+      importCsvLabel: "Import from CSV…",
     },
     /** Why the selected rows cannot be exported (they are read again by their row key). */
     exportReason: {
@@ -1926,6 +1932,8 @@ export const strings = {
       // Import / export, Task 9 (no shortcut): the active table tab's rows, through its filters.
       exportTable: "Export Table…",
       exportResult: "Export Result…",
+      // Import / export, Task 12 (no shortcut): into the active table tab's table, or one chosen.
+      importCsv: "Import CSV…",
     },
   },
   /**
@@ -3203,6 +3211,68 @@ export const strings = {
       cancel: "Cancel",
       failed: "The export could not start",
       transferTitle: (name: string) => `Export of ${name}`,
+    },
+    /** The CSV import window (import / export plan, Task 12). File names, headers, cells: data. */
+    import: {
+      title: "Import from CSV",
+      file: "File",
+      target: "Into table",
+      chooseTable: "Choose a table",
+      noTables: "This schema has no table to import into.",
+      loadingTables: "Loading the tables…",
+      tablesFailed: (message: string) => `Could not list the tables: ${message}`,
+      columnsFailed: (message: string) => `Could not read the table's columns: ${message}`,
+      options: "File options",
+      delimiter: "Delimiter",
+      delimiters: { comma: "Comma (,)", semicolon: "Semicolon (;)", tab: "Tab", pipe: "Pipe (|)", other: "Other" },
+      otherDelimiter: "Other delimiter",
+      quote: "Quote",
+      quotes: { double: "Double (\")", single: "Single (')" },
+      encoding: "Encoding",
+      encodings: { utf8: "UTF-8", windows1252: "Windows-1252" },
+      /** The encoding was assumed (the file is not certainly UTF-8): the preview tells. */
+      encodingUncertain: "Detected encoding is uncertain: check accented letters in the preview.",
+      header: "Column names on the first line",
+      nullText: "NULL written as",
+      nullTextHint: "Empty: an empty field is NULL",
+      match: "Match columns",
+      matchByName: "By name",
+      matchByPosition: "By position",
+      preview: "Preview",
+      /** The mapping list: one row per field of the file. */
+      columns: "Columns",
+      fieldColumn: "Field of the file",
+      sampleColumn: "First value",
+      targetColumn: "Into column",
+      /** A preview column's heading once its field goes to a column. */
+      mappedHeader: (field: string, column: string) => `${field} → ${column}`,
+      /** The preview grid's name. */
+      previewLabel: (rows: number) => `First ${rows.toLocaleString("en-US")} rows of the file`,
+      /** The select above each field of the file. */
+      fieldTarget: (field: string) => `Column for ${field}`,
+      doNotImport: "Do not import",
+      fieldsMapped: (n: number, total: number) => `${n} of ${total} fields imported`,
+      previewTruncated: "The preview stopped early: the file has long lines.",
+      headerIssue: (field: number, name: string) => `Field ${field} is shown as ${name}: its name is empty or repeated.`,
+      problem: "This file cannot be imported as read",
+      reading: "Reading the file…",
+      previewFailed: (message: string) => `Could not read the file: ${message}`,
+      noColumns: "Choose a column for at least one field.",
+      noTarget: "Choose the table to import into.",
+      /** Required columns (NOT NULL, no default, not auto-increment) that no field goes to: the insert would be refused. */
+      requiredUnmapped: (names: string[]) =>
+        names.length === 1
+          ? `Column ${names[0]} is required and not mapped`
+          : `Columns ${names.join(", ")} are required and not mapped`,
+      unsupported: "This connection cannot import CSV files.",
+      import: "Import",
+      importHint: "Import every row in one transaction: all or nothing",
+      starting: "Starting the import…",
+      cancel: "Cancel",
+      failed: "The import could not start",
+      /** The last import of this window failed: nothing was written, the file can be tried again. */
+      lastFailed: "The import failed: nothing was written",
+      transferTitle: (name: string) => `Import into ${name}`,
     },
     sizeUnits: ["B", "KB", "MB", "GB", "TB"],
     size: (value: string, unit: string) => `${value} ${unit}`,

@@ -2082,6 +2082,7 @@ test("cell_menu_items: Quick Look, Set value, copies, quick filters, the row act
     strings.grid.menu.exportAllLabel,
     strings.grid.menu.exportPageLabel,
     strings.grid.menu.exportSelectedLabel,
+    strings.grid.menu.importCsvLabel,
   ]);
   expect(screen.getByText(strings.grid.menu.setValue)).toBeInTheDocument();
   expect(screen.getByText(strings.grid.menu.copyRowsAs)).toBeInTheDocument();
@@ -3278,6 +3279,25 @@ test("grid_menu_export_entries: Selected rows is off with its reason on a view; 
   expect(screen.queryByRole("menuitem", { name: strings.grid.menu.exportAllLabel })).toBeNull();
   act(() => useChrome.getState().requestExport("t1"));
   expect(useTransfers.getState().dialog).toBeNull();
+});
+
+test("grid_menu_import_entry: a table of a connection that imports opens the CSV import window on it", async () => {
+  useTransfers.setState({ dialog: null, importDialog: null });
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  const { unmount } = render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(grid?.editing?.model.info?.kind).toBe("table"));
+  act(() => grid!.editing!.onContextMenu(0, null, 5, 5));
+  await userEvent.click(screen.getByRole("menuitem", { name: strings.grid.menu.importCsvLabel }));
+  expect(useTransfers.getState().importDialog).toEqual({ workspaceId: "w1", object: obj });
+  unmount();
+
+  // A view takes no rows.
+  vi.mocked(ipc.tableInfo).mockResolvedValue(tableInfo({ kind: "view", rowKey: null, primaryKey: [] }));
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(grid?.editing?.model.info?.kind).toBe("view"));
+  act(() => grid!.editing!.onContextMenu(0, null, 5, 5));
+  expect(screen.queryByRole("menuitem", { name: strings.grid.menu.importCsvLabel })).toBeNull();
 });
 
 test("export_pending_note: with pending row changes the window says the file is read from the database", async () => {

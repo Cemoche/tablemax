@@ -21,7 +21,7 @@ import { copyText } from "../sidebar/sqlActions";
 import { collectionTip, tipLabel, useStatsTip } from "../documents/statsTip";
 import { type TreeApi, treeRowHeight, useVirtualTree } from "../sidebar/virtualTree";
 import { StatusText } from "../chrome/StatusText";
-import { exportSupported } from "../transfer/exportSupport";
+import { exportSupported, importSupported } from "../transfer/exportSupport";
 
 export { type TreeApi, treeRowHeight };
 
@@ -398,6 +398,10 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
               },
             },
           ]
+        : []),
+      // Import / export (Task 12): a CSV file into a table (a view takes no rows).
+      ...(o.kind === "table" && importSupported(workspace.dialect, caps)
+        ? [{ label: S.menu.importCsv, run: () => useTransfers.getState().openImport({ workspaceId: id, object: ref }) }]
         : []),
       copyName,
       ...(scripts.length > 0 ? [{ heading: S.menu.copyScriptAs }, ...scripts] : []),
