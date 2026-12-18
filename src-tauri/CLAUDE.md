@@ -31,7 +31,8 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   statistics, fixed reads only; `explain.rs`: the explain of a page, one `explain` command;
   `export.rs`: the documents of a query to JSON / CSV for `transfer/documents.rs`).
   `mod.rs`: `connect_mongo`
-  runs `hello` and `buildInfo` on one explicit session kept out of the session pool until the
+  runs `hello` (`isMaster` when the server refuses it as an unknown command: MongoDB 4.4.0 and
+  4.4.1 have no `hello`, #774) and `buildInfo` on one explicit session kept out of the session pool until the
   connect is over (a refused server then gets no `endSessions`), under a time bound, and
   `check_hello` refuses a server older than 4.4 or announcing a `maxMessageSizeBytes` over
   48,000,000: it only stops us going on using such a server (the app's `hello`, the
