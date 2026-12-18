@@ -31,6 +31,7 @@ import { DocumentJsonView } from "./DocumentJsonView";
 import { DocumentTreeView } from "./DocumentTreeView";
 import { useLoadedDocs } from "./useLoadedDocs";
 import { cellTarget, type MenuRequest, ValueMenu } from "./ValueMenu";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const S = strings.documents;
 const nf = new Intl.NumberFormat("en-US");
@@ -158,7 +159,7 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
   const [exportOpen, setExportOpen] = useState(false);
   // The selected document, of the page it was selected on (a new page selects nothing).
   const pageRef = useRef(d.page);
-  pageRef.current = d.page;
+  useSyncRef(pageRef, d.page);
   const [selected, setSelected] = useState<{ page: unknown; row: number | null }>({ page: null, row: null });
   const row = selected.page === d.page ? selected.row : null;
   const onSelectRow = useCallback((r: number | null) => setSelected({ page: pageRef.current, row: r }), []);
@@ -254,7 +255,7 @@ export function DocumentTab({ workspaceId, tabId, object }: Props) {
     );
   };
   const fieldsRef = useRef<readonly string[]>([]);
-  fieldsRef.current = useMemo(() => [...(d.fields ?? []), ...d.columns], [d.fields, d.columns]);
+  useSyncRef(fieldsRef, useMemo(() => [...(d.fields ?? []), ...d.columns], [d.fields, d.columns]));
 
   const rows = d.page?.rows.length ?? 0;
   const threshold = useSettings((st) => st.settings.exactCountThreshold);

@@ -8,6 +8,7 @@ import { formatSize } from "../transfer/format";
 import { CHILD_PAGE, DocReader, shownText, type Span } from "./ejsonTree";
 import type { DocEntry } from "./useLoadedDocs";
 import type { MenuRequest } from "./ValueMenu";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const S = strings.documents;
 const INDENT = 14;
@@ -89,9 +90,10 @@ export function DocumentTreeView({ docs, resetKey, offset, onLoad, onMenu }: Pro
   const texts = useMemo(() => {
     const prev = prevTexts.current;
     const next = docs.map((d, i) => (d.text === null ? null : prev[i]?.src === d.text ? prev[i] : new DocReader(d.text)));
-    prevTexts.current = next;
     return next;
   }, [docs]);
+  // Committed after the render (a discarded render must not replace the readers kept).
+  useSyncRef(prevTexts, texts);
 
   const rows = useMemo(() => {
     const out: Row[] = [];

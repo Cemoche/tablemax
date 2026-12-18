@@ -39,6 +39,7 @@ import {
 } from "./bounds";
 import { formatShortcut, isMac } from "../../lib/platform";
 import { installLayoutTracker, keyPressOf } from "../../lib/shortcuts";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const S = strings.settings;
 const focusRing = "outline-none focus-visible:focus-ring";
@@ -252,12 +253,12 @@ function KeyboardRow({
   const [recording, setRecording] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const keymapRef = useRef(keymap);
-  keymapRef.current = keymap;
+  useSyncRef(keymapRef, keymap);
   /** The change buttons, to give the focus back after a combination is removed (#432). */
   const changeButtons = useRef<(HTMLButtonElement | null)[]>([]);
   // The recording listener lives across renders: it reads the latest naming.
   const ownerNameRef = useRef(ownerName);
-  ownerNameRef.current = ownerName;
+  useSyncRef(ownerNameRef, ownerName);
   const combos = effectiveShortcuts(id, keymap);
   const overridden = Object.prototype.hasOwnProperty.call(keymap, id) && !sameCombinations(combos, defaultShortcuts(id));
   // A saved binding another action now uses as well (a default added later, #90), else a

@@ -6,6 +6,7 @@ import { useModalFocus } from "../../lib/useModalFocus";
 import { cellContent } from "./cellContent";
 import { isTruncated } from "./editing";
 import { prettyJson } from "./prettyJson";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 /** What Quick Look shows of a value: the whole text, JSON indented; placeholders as such. */
 export function quickLookText(v: CellValue | "default"): { text: string; placeholder: boolean } {
@@ -49,7 +50,7 @@ export function QuickLook({ column, value, load, onClose }: Props) {
     truncated && load ? { s: "loading" } : null,
   );
   const loadRef = useRef(load);
-  loadRef.current = load;
+  useSyncRef(loadRef, load);
 
   useEffect(() => {
     bodyRef.current?.focus();

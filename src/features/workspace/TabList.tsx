@@ -6,6 +6,7 @@ import { useDismissOnModalOpen } from "../../lib/transientOverlay";
 import { type PaneIndex, type Workspace, paneTabs, useWorkspaces } from "../../stores/workspaces";
 import { pressTarget, restoreFocusOnClose } from "../sidebar/ContextMenu";
 import { tabKindLabel, tabSchema, tabTitle } from "./tabInfo";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 /**
  * The ⌄ button at the end of the tab bar: a filterable list of every tab of its pane (a
@@ -41,7 +42,7 @@ export function TabList({ workspace, pane = 0 }: { workspace: Workspace; pane?: 
     activateTab(workspace.id, tabId);
   };
   const closeRef = useRef(close);
-  closeRef.current = close;
+  useSyncRef(closeRef, close);
   useDismissOnModalOpen(root, () => closeRef.current(false), { active: open, returnTo: () => button.current });
 
   useEffect(() => {

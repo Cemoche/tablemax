@@ -91,7 +91,12 @@ interface Props {
  */
 export function ExportDialog({ request, onClose }: Props) {
   const ref = useRef<HTMLDivElement>(null);
-  useModalFocus(ref);
+  const busy = useRef(false);
+  // Escape closes (a running export goes on in the background), except while the save dialog
+  // is being opened: the topmost modal owns Escape, once per press.
+  useModalFocus(ref, undefined, () => {
+    if (!busy.current) onClose();
+  });
   const titleId = useId();
   const [prefs] = useState(loadExportPrefs);
   const [format, setFormat] = useState<ExportFormatKind>(prefs.format);
@@ -124,24 +129,6 @@ export function ExportDialog({ request, onClose }: Props) {
     return () => {
       live.current = false;
     };
-  }, []);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-  const busy = useRef(false);
-  const confirmingRef = useRef(false);
-  confirmingRef.current = confirming !== null;
-  useEffect(() => {
-    // Escape closes (a running export goes on in the background), except while the save
-    // dialog is being opened.
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.preventDefault();
-      e.stopPropagation();
-      // The confirmation on top answers its own Escape.
-      if (!e.repeat && !busy.current && !confirmingRef.current) onCloseRef.current();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
   }, []);
 
   const name = cutText(visibleName(request.title), 120);

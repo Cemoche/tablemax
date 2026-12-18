@@ -7,6 +7,7 @@ import { placeBeside } from "./layout";
 import { HEADER_H, MIN_W } from "./metrics";
 import { runLayout } from "./runLayout";
 import type { DiagramModel, Point, Size, Viewport } from "./types";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 export interface DiagramLayout {
   /** Box sizes by table id (empty until laid out). */
@@ -208,13 +209,13 @@ export function useDiagramLayout(
   const lastId = useRef(0);
   // Read by the effect at run time (not a reason to run again).
   const fontsRef = useRef(fonts);
-  fontsRef.current = fonts;
+  useSyncRef(fontsRef, fonts);
   const measureRef = useRef(measure);
-  measureRef.current = measure;
+  useSyncRef(measureRef, measure);
   // Read when a run needs it (not a reason to run again: another tab saving the same schema
   // leaves this tab's live layout alone).
   const savedRef = useRef(savedAt);
-  savedRef.current = savedAt;
+  useSyncRef(savedRef, savedAt);
 
   useEffect(() => {
     if (!model || !needed) return;
