@@ -776,7 +776,7 @@ impl Drop for FinalEvent {
 }
 
 /// A cancel that sends nothing: the job's statements are over.
-struct Idle;
+pub(super) struct Idle;
 
 #[async_trait]
 impl Canceller for Idle {

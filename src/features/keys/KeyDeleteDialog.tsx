@@ -47,7 +47,10 @@ interface Props {
  */
 export function KeyDeleteDialog({ workspace, object, onDone, onCancel }: Props) {
   const ref = useRef<HTMLDivElement>(null);
-  useModalFocus(ref);
+  // Escape is the topmost modal's; while the delete runs it is consumed and does nothing.
+  useModalFocus(ref, undefined, () => {
+    if (!sent.current) onCancel();
+  });
   const env = useLiveEnv(workspace);
   const titleId = useId();
   const targetId = useId();
@@ -62,20 +65,6 @@ export function KeyDeleteDialog({ workspace, object, onDone, onCancel }: Props) 
     return () => {
       live.current = false;
     };
-  }, []);
-  const onCancelRef = useRef(onCancel);
-  onCancelRef.current = onCancel;
-  useEffect(() => {
-    // On the document, stopped there, so Escape cancels even when the focus fell to the body
-    // and no window listener sees it (as ConfirmRunDialog).
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.preventDefault();
-      e.stopPropagation();
-      if (!e.repeat && !sent.current) onCancelRef.current();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
   }, []);
 
   /** The table tabs showing this key (`schema`, `name`: its exact bytes), in either pane. */

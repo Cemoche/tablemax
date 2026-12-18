@@ -123,7 +123,7 @@ socket2 = "0.6"
 # GetNamedPipeServerProcessId) and the name of Pageant's pipe (ssh/pageant.rs: GetUserNameEx,
 # GetUserName, CryptProtectMemory; FindWindow only to tell that an old Pageant runs); the
 # volume, file index and creation time of an opened SQLite file (driver/sqlite.rs
-# `file_identity`, #790: GetFileInformationByHandle).
+# `file_identity`, #790): GetFileInformationByHandle.
 # Already in the tree (0.61, through tauri's dependencies and others): no new crate, only
 # the bindings of these modules.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authentication_Identity", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_WindowsAndMessaging"] }
