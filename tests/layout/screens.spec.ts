@@ -327,6 +327,33 @@ const SCREENS: Screen[] = [
       await answered(page, "sql_execute");
     },
   },
+  ...(["CSV", "SQL"] as const).map(
+    (format): Screen => ({
+      name: `export window from the sidebar, long table name: ${format}`,
+      scenario: { connections: THREE },
+      open: async (page) => {
+        await openWorkspace(page, LONG_ROW);
+        await page.getByRole("treeitem", { name: /^table_an_extremely_long/ }).click({ button: "right" });
+        await page.getByRole("menuitem", { name: "Export…" }).click();
+        const dialog = page.getByRole("dialog", { name: "Export" });
+        await expect(dialog).toBeVisible();
+        await dialog.getByRole("radio", { name: format, exact: true }).check();
+        await expect(dialog.getByRole("checkbox", { name: "id", exact: true })).toBeVisible();
+      },
+    }),
+  ),
+  {
+    name: "CSV import window from the sidebar, long names",
+    scenario: { connections: THREE },
+    open: async (page) => {
+      await openWorkspace(page, LONG_ROW);
+      await page.getByRole("treeitem", { name: /^table_an_extremely_long/ }).click({ button: "right" });
+      await page.getByRole("menuitem", { name: "Import from CSV…" }).click();
+      const dialog = page.getByRole("dialog", { name: "Import from CSV" });
+      await expect(dialog).toBeVisible();
+      await expect(dialog.getByRole("combobox", { name: "Column for id" })).toHaveValue("id");
+    },
+  },
   {
     // The filter bar in a pane half as wide (#636): its hint line and footer.
     name: "workspace: split view, table with the filter bar open",

@@ -80,7 +80,8 @@ interface Props {
  */
 export function ProcessListDialog({ workspace, onClose }: Props) {
   const ref = useRef<HTMLDivElement>(null);
-  useModalFocus(ref);
+  // Escape is the topmost modal's (a confirmation opened over this one closes first).
+  useModalFocus(ref, undefined, onClose);
   const titleId = useId();
   const nameId = useId();
   const autoId = useId();
@@ -105,21 +106,6 @@ export function ProcessListDialog({ workspace, onClose }: Props) {
   const busyRef = useRef(false);
   const [result, setResult] = useState<KillResult | null>(null);
 
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-  useEffect(() => {
-    // On the document so Escape works wherever the focus is; only for the topmost dialog
-    // (a confirmation opened over this one closes first).
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented || e.repeat) return;
-      const modals = [...document.querySelectorAll('[aria-modal="true"]')].filter((el) => !el.closest("[hidden]"));
-      if (modals[modals.length - 1] !== ref.current) return;
-      e.preventDefault();
-      onCloseRef.current();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, []);
 
   const columns = useMemo(() => processColumns(workspace.dialect), [workspace.dialect]);
   const all = list?.processes;
