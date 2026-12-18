@@ -119,9 +119,12 @@ socket2 = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 # The owner and the ACL of the SSH config files (ssh/acl.rs, #839): GetSecurityInfo and the SID
-# calls, as OpenSSH for Windows reads them. Already in the tree (0.61, through tauri's
-# dependencies and others): no new crate, only the bindings of these four modules.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
+# calls, as OpenSSH for Windows reads them; who serves an SSH agent pipe (#455:
+# GetNamedPipeServerProcessId) and the name of Pageant's pipe (ssh/pageant.rs: GetUserNameEx,
+# GetUserName, CryptProtectMemory; FindWindow only to tell that an old Pageant runs).
+# Already in the tree (0.61, through tauri's dependencies and others): no new crate, only
+# the bindings of these modules.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authentication_Identity", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
 # Test-only: `Session::schema_graph_limited`, a schema graph read under limits a test

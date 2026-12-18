@@ -7,6 +7,7 @@ pub mod flags;
 pub mod history;
 pub mod import;
 pub mod ipc_boundary;
+pub mod keyring_sweep;
 pub mod manager;
 pub mod menu;
 pub mod migrate;
@@ -246,7 +247,9 @@ fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     };
     app.manage(
         SessionManager::new(Arc::new(store), Arc::new(KeyringSecretStore), known_hosts)
-            .with_queries_dir(dir.join("queries")),
+            .with_queries_dir(dir.join("queries"))
+            // The daily keyring cleanup, after the first keyring use (`keyring_sweep`).
+            .with_keyring_sweep(),
     );
     app.manage(close_gate::CloseGate::default());
     app.manage(windows::WindowRegistry::default());

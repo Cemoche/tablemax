@@ -105,12 +105,17 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   them, `HostKeyAlias`, the app file the only one written; a changed key names its
   `<file>:<line>`, shown to the user, never logged), MongoDB's loopback end of a tunnel (`socks.rs`), the
   SSH agent a tunnel authenticates with (`agent.rs`: `SSH_AUTH_SOCK` on Unix; on Windows
-  `SSH_AUTH_SOCK` when it names a pipe, the OpenSSH agent pipe, then Pageant; an agent only
-  ever falls back to another agent, never to a password or a key file).
+  `SSH_AUTH_SOCK` when it names a pipe, then the OpenSSH agent pipe, then Pageant's pipe
+  (`pageant.rs`: its per-user name computed as PuTTY does; the old window-message transport
+  is never used), each pipe's server checked before use (`pipe_owner_rule`: the user,
+  Administrators or SYSTEM, the user only for Pageant; a refusal ends the search, #455);
+  each agent request bounded, `tunnel::AGENT_REQUEST_TIMEOUT`; an agent only ever falls
+  back to another agent, never to a password or a key file).
   `acl.rs`: on Windows the config and every `Include`d file must pass OpenSSH for Windows'
   owner / ACL rule (owner the user, Administrators or SYSTEM; no write for any other
   trustee), read through the opened handle with `windows-sys`; the decision is plain data,
-  tested everywhere (#839).
+  tested everywhere (#839). It also reads who serves an agent pipe (`pipe_server`: owner
+  of the pipe object, user of the server process when readable).
   A tunnel is never a forwarder on a local port (#151, see "Loopback listeners").
 - `relay.rs` — the connections to a server that the app opens itself (`Route`: over TCP
   to count the bytes, or on an SSH channel) and the one-connection relay MySQL needs
@@ -213,6 +218,14 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   for modes elsewhere (Windows ACLs).
 - `secrets.rs` — `SecretStore` trait, `KeyringSecretStore` (OS keyring),
   `MemorySecretStore` (tests).
+- `keyring_sweep.rs` (#850) — the daily keyring cleanup, a spawned task started by the manager after the
+  first successful keyring use (`with_keyring_sweep`, `keyring_used`; a locked Linux collection
+  would otherwise open an unbounded unlock prompt), delete only (never a read: a read can prompt on macOS), best effort, bounded
+  (calls, time, failures in a row), at most once a day (`keyring_sweep` table, migration 6).
+  The `keyring` crate cannot list entries, so it deletes, for each id of the store (rows, and
+  `keyring_leftovers`: ids of deleted or never saved connections whose removal failed), the
+  kinds the row cannot hold (`owns_in_keyring`); the identity lock is taken per entry (row
+  re-read, delete, release), an unreadable row skipped, rows visited from a stored cursor. An entry of an id the store never knew is not reachable.
 - `migrate.rs` — moves the data directory of an earlier app identifier
   (`PREVIOUS_IDENTIFIERS`) at startup, before anything opens it; a new identifier change
   adds the old one at the front of that list. The keyring service name (`secrets::SERVICE`)

@@ -31,7 +31,7 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
   own pre-release, `release-notes.sh`: curated notes of a version,
   `release-smoke.sh`, `release-smoke-windows.ps1`, `release-smoke-macos.sh`, `release-files.sh`,
   `release-tools.sh`: pinned AppImage tools, `release-updater.sh`: update signatures and
-  `latest.json`, `release-macos-needed.sh`, `release-check-absent.sh`) and their tests
+  `latest.json`, `release-signer.sh`: the pinned Tauri signer of the sign job, `release-macos-needed.sh`, `release-check-absent.sh`) and their tests
   (`test-release-scripts.sh`), the end-to-end update test (`update-e2e.sh`, `update-e2e.ps1`), CI package install
   (`ci-apt-install.sh`: time-limited downloads, falls back to the main Ubuntu archive).
 - `tests/docker/` — test container files (PostgreSQL TLS entrypoint, test sshd, ClickHouse
@@ -45,8 +45,8 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
 - `.claude/` — shared Claude Code config: `settings.json`, `hooks/`, `skills/` (the workflow below).
   Nothing else in `.claude/` is tracked: `.gitignore` names the shared files one by one.
 - `.github/` — issue forms, PR template, CI (`workflows/ci.yml`), the release for Linux, Windows
-  and macOS and the signed update feed (`workflows/release.yml`; its `publish` job runs in the
-  environment `release` and waits for the owner's approval), Windows and macOS builds and
+  and macOS and the signed update feed (`workflows/release.yml`; its `sign` job, the only one
+  with the update key, runs in the environment `release` and waits for the owner's approval), Windows and macOS builds and
   tests (`workflows/portability.yml`, `workflows/frontend-windows.yml`, `workflows/ssh-agent.yml`),
   the end-to-end update test (`workflows/update-e2e.yml`).
 - `src-tauri/tauri.conf.json` — shared configuration, with the updater (`plugins.updater`:
