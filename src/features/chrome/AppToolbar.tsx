@@ -29,7 +29,7 @@ import { tableLabel } from "../workspace/tabInfo";
 import { ConnectionPopover } from "./ConnectionPopover";
 import { SafeModeMenu } from "./SafeModeMenu";
 import { StatusPill } from "./StatusPill";
-import { ICON, TRAFFIC_LIGHTS_INSET, iconButton, pillGroup } from "./toolbarStyles";
+import { ICON, TOOLBAR_COMPACT, TRAFFIC_LIGHTS_INSET, iconButton, iconButtonFrame, pillGroup } from "./toolbarStyles";
 import { TransferCenter } from "../transfer/TransferCenter";
 import { WindowControls } from "./WindowControls";
 import { toggleMaximize, useTrackMaximized } from "./windowState";
@@ -117,7 +117,7 @@ export function AppToolbar({ workspace, connectError = null, onEditConnection }:
   return (
     <header
       onMouseDown={onMouseDown}
-      className={`flex h-13 shrink-0 items-center gap-2 border-b border-sep bg-win ${lights ? TRAFFIC_LIGHTS_INSET : "px-2.5"} select-none`}
+      className={`flex h-13 shrink-0 items-center gap-2 ${TOOLBAR_COMPACT} border-b border-sep bg-win ${lights ? TRAFFIC_LIGHTS_INSET : "px-2.5"} select-none`}
     >
       {workspace ? (
         <WorkspaceTools workspace={workspace} connectError={connectError} onEditConnection={onEditConnection} />
@@ -412,7 +412,7 @@ function WorkspaceTools({
             aria-label={t.sql}
             {...sqlHint}
             onClick={() => requestQueryTab(workspace.id)}
-            className={`${iconButton} w-auto px-2.5 font-sans text-xs font-bold tracking-wide`}
+            className={`${iconButtonFrame} w-auto px-2.5 font-sans text-xs font-bold tracking-wide text-icon @max-[45rem]/toolbar:px-1.5`}
           >
             <span aria-hidden>{t.sqlText}</span>
           </button>

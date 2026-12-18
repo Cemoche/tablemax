@@ -148,6 +148,8 @@ test("the throughput slot shows the live rate of the workspace, in its accessibl
   );
   expect(slot()).toHaveAttribute("aria-hidden");
   expect(pill().querySelector("[aria-live]")).toBeNull();
+  // Gone from the collapsed pill (#636), which keeps its room for the tag.
+  expect(slot()).toHaveClass("@max-[12rem]/pill:hidden");
 });
 
 test("the accessible name holds still while the pill has focus (#112 review)", async () => {
@@ -620,4 +622,18 @@ test("session_tls_in_popover: the TLS row says what the open session negotiated 
   });
   // Unknown: the mode alone, as before.
   expect(await row(ws({ security: security("unknown") }))).toEqual({ text: strings.ssl.modes.prefer, img: null });
+});
+
+test("collapsed_pill: under 12rem the tag stays whole; the text and the rate go, the name keeps them (#636)", () => {
+  render(<StatusPill workspace={ws()} />);
+  const area = pill().parentElement as HTMLElement;
+  // The pill's own room decides (the toolbar gives way around it), not the window's.
+  expect(area).toHaveClass("@container/pill");
+  // The tag never shrinks and is checked whole by the layout suite (data-whole).
+  expect(pillTag()).toHaveClass("shrink-0");
+  expect(pillTag()).toHaveAttribute("data-whole", "");
+  // Collapsed: tight padding, the text visually hidden (still cut, so its tooltip shows), no rate.
+  expect(pill()).toHaveClass("@max-[12rem]/pill:px-1", "@max-[12rem]/pill:gap-1");
+  expect(pillText()).toHaveClass("@max-[12rem]/pill:sr-only");
+  expect(pill()).toHaveAccessibleName("LOCAL | PostgreSQL 16.4 : Demo : tablemax_demo : public.orders");
 });

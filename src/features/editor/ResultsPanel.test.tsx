@@ -88,3 +88,36 @@ test("status_finished_run_announces_the_last_statement_once_not_per_statement", 
   expect(regions()).toContain(strings.query.runFinished(strings.query.rowsAffected(2, 2, 3)));
   expect(regions().join("")).not.toContain(strings.query.rowsAffected(1, 1, 3));
 });
+
+// ---- Export of a result (import / export plan, Task 11) ----
+
+const rowsOutcome = (name: string) => ({
+  result: { columns: [{ name, typeName: "int4" }], rows: [[{ t: "int" as const, v: 1 }]], truncated: true },
+  rowsAffected: null,
+  elapsedMs: 2,
+});
+
+test("export_button_in_result_bar: the statement shown, a finished run of one set only", async () => {
+  const user = userEvent.setup();
+  const onExport = vi.fn();
+  const run = baseRun({
+    statements: ["select a LIMIT 300", "select b LIMIT 300"],
+    results: [
+      { index: 0, outcome: rowsOutcome("a") },
+      { index: 1, outcome: rowsOutcome("b") },
+    ],
+  });
+  const { rerender } = render(<ResultsPanel run={run} onExport={onExport} />);
+  await user.click(screen.getByRole("tab", { name: strings.query.resultTab(2) }));
+  await user.click(screen.getByRole("button", { name: strings.transfer.export.resultButton }));
+  expect(onExport).toHaveBeenCalledWith(1);
+  // While the run goes on, and for a statement that sent several sets (a CALL): no button.
+  rerender(<ResultsPanel run={{ ...run, running: true }} onExport={onExport} />);
+  expect(screen.queryByRole("button", { name: strings.transfer.export.resultButton })).toBeNull();
+  const call = baseRun({ results: [{ index: 0, outcome: { ...rowsOutcome("a"), more: [rowsOutcome("b").result] } }] });
+  rerender(<ResultsPanel run={call} onExport={onExport} />);
+  expect(screen.queryByRole("button", { name: strings.transfer.export.resultButton })).toBeNull();
+  // A connection that cannot export gives no handler: no button.
+  rerender(<ResultsPanel run={run} />);
+  expect(screen.queryByRole("button", { name: strings.transfer.export.resultButton })).toBeNull();
+});

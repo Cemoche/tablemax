@@ -165,6 +165,10 @@ pub const NOT_THIS_WINDOW: &str = "This workspace is open in another window.";
 /// ([`SessionManager::quarantine`]).
 pub const SESSION_QUARANTINED: &str =
     "This SQL session was closed after an internal error; any open transaction was rolled back.";
+/// A call on a SQL tab session whose connection an export of its result closed when it
+/// stopped (MySQL / MariaDB close a stream they stop reading: `Session::stream_rows`).
+pub const SESSION_CLOSED_BY_EXPORT: &str =
+    "The export of this tab's result stopped and closed its connection: its temporary tables and session settings are gone too. Run again to reconnect.";
 /// `open_workspace_for` whose window was closed, or its page reloaded, while it connected.
 pub const WINDOW_CLOSED: &str = "the window was closed while the connection was opening";
 
@@ -600,10 +604,17 @@ struct SqlSession {
     /// Process List: what the last `processes_list` on this session read, the only
     /// processes a kill through it may target. Short lock, never held across `.await`.
     listed: Mutex<processes::Listed>,
+    /// The texts of the statements the last batch ([`SessionManager::execute_batch`])
+    /// started, as they were sent: the only statements the export of a result may run
+    /// again ([`SqlClaim::ran`]). Short lock, never held across `.await`.
+    ran: Mutex<Vec<String>>,
     /// A command on this session panicked ([`SessionManager::quarantine`]): its connection
     /// is being closed and every later call on it but a close, a cancel included (there is
     /// nothing left to cancel), is `ConnectionLost`.
     lost: AtomicBool,
+    /// `lost` was set because an export of the tab's result closed the connection
+    /// ([`SqlClaim::mark_closed`]): the error says so ([`SESSION_CLOSED_BY_EXPORT`]).
+    closed_by_export: AtomicBool,
 }
 
 impl SqlSession {
@@ -616,8 +627,14 @@ impl SqlSession {
             resend_loops: AtomicUsize::new(0),
             board: None,
             listed: Mutex::new(processes::Listed::default()),
+            ran: Mutex::new(Vec::new()),
             lost: AtomicBool::new(false),
+            closed_by_export: AtomicBool::new(false),
         }
+    }
+
+    fn ran(&self) -> MutexGuard<'_, Vec<String>> {
+        self.ran.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn current(&self) -> MutexGuard<'_, Option<Arc<BatchCtl>>> {
@@ -648,23 +665,84 @@ impl Drop for EndBatch<'_> {
 /// (at most [`CANCEL_TIMEOUT`]) so it cannot hit the new batch. A cancel requested for the
 /// new batch meanwhile is recorded on its ctl, for the caller to honour.
 async fn begin_batch(entry: &SqlSession) -> AppResult<(Arc<BatchCtl>, EndBatch<'_>)> {
-    let ctl = Arc::new(BatchCtl::default());
-    {
-        let mut cur = entry.current();
-        if cur.is_some() {
-            return Err(AppError::new(
-                ErrorKind::Invalid,
-                "a query is already running",
-            ));
-        }
-        *cur = Some(ctl.clone());
-    }
+    let ctl = install_batch(entry)?;
     let end = EndBatch(entry, ctl.clone());
+    wait_resend_loops(entry).await;
+    Ok((ctl, end))
+}
+
+/// Installs a fresh batch ctl in the session's slot: refused while another batch holds it.
+fn install_batch(entry: &SqlSession) -> AppResult<Arc<BatchCtl>> {
+    let ctl = Arc::new(BatchCtl::default());
+    let mut cur = entry.current();
+    if cur.is_some() {
+        return Err(AppError::new(
+            ErrorKind::Invalid,
+            "a query is already running",
+        ));
+    }
+    *cur = Some(ctl.clone());
+    Ok(ctl)
+}
+
+/// Waits (at most [`CANCEL_TIMEOUT`]) for the cancel loops of earlier batches to end.
+async fn wait_resend_loops(entry: &SqlSession) {
     let deadline = Instant::now() + CANCEL_TIMEOUT;
     while entry.resend_loops.load(SeqCst) > 0 && Instant::now() < deadline {
         tokio::time::sleep(POLL).await;
     }
-    Ok((ctl, end))
+}
+
+/// A SQL tab's session claimed for one export of its result
+/// ([`SessionManager::claim_sql_session`]): its batch slot is held, so no batch runs there
+/// meanwhile and the statements its last batch ran ([`Self::ran`]) cannot change. `sql_cancel`
+/// on the session raises [`Self::cancel_requested`] and, while [`Self::set_in_statement`] says
+/// a statement runs, sends the driver's cancel. Dropping the claim frees the slot.
+pub(crate) struct SqlClaim {
+    entry: Arc<SqlSession>,
+    ctl: Arc<BatchCtl>,
+}
+
+impl SqlClaim {
+    pub(crate) fn session(&self) -> Arc<dyn Session> {
+        self.entry.session.clone()
+    }
+
+    pub(crate) fn workspace_id(&self) -> &str {
+        &self.entry.workspace_id
+    }
+
+    pub(crate) fn dialect(&self) -> Dialect {
+        self.entry.session.dialect()
+    }
+
+    /// The texts of the statements the session's last batch started, as sent.
+    pub(crate) fn ran(&self) -> Vec<String> {
+        self.entry.ran().clone()
+    }
+
+    /// `sql_cancel` was called on the session since the claim.
+    pub(crate) fn cancel_requested(&self) -> bool {
+        self.ctl.cancel_requested.load(SeqCst)
+    }
+
+    /// Marks a statement in flight (or not): `sql_cancel` sends the driver's cancel only then.
+    pub(crate) fn set_in_statement(&self, running: bool) {
+        self.ctl.in_statement.store(running, SeqCst);
+    }
+
+    /// The export closed the session's connection: every later call on it is
+    /// `ConnectionLost` ([`SESSION_CLOSED_BY_EXPORT`]), and the tab opens a new one.
+    pub(crate) fn mark_closed(&self) {
+        self.entry.closed_by_export.store(true, SeqCst);
+        self.entry.lost.store(true, SeqCst);
+    }
+}
+
+impl Drop for SqlClaim {
+    fn drop(&mut self) {
+        drop(EndBatch(&self.entry, self.ctl.clone()));
+    }
 }
 
 /// Frees a commit's cancel-loop slot when its loop ends (also when the call is dropped), so
@@ -1424,7 +1502,12 @@ impl SessionManager {
             .ok_or_else(|| session_not_found(session_id))?;
         if entry.lost.load(SeqCst) {
             // The page drops a lost session and opens a new one (`QueryTab`, boards).
-            return Err(AppError::new(ErrorKind::ConnectionLost, SESSION_QUARANTINED));
+            let message = if entry.closed_by_export.load(SeqCst) {
+                SESSION_CLOSED_BY_EXPORT
+            } else {
+                SESSION_QUARANTINED
+            };
+            return Err(AppError::new(ErrorKind::ConnectionLost, message));
         }
         Ok(entry)
     }
@@ -1721,7 +1804,8 @@ impl SessionManager {
                 Err(e) if e.kind == ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(e),
             }
-            secrets.get(&SecretKey::new(cfg.id, kind)).map(Some)
+            // A marked entry (#895) is removed first, or the read refused.
+            crate::store::read_keyring_secret(&store, secrets.as_ref(), &SecretKey::new(cfg.id, kind)).map(Some)
         })
         .await;
         if matches!(read, Ok(Some(Some(_)))) {
@@ -3618,6 +3702,7 @@ impl SessionManager {
         }
         // A cancel requested for this batch while it starts is honoured below.
         let (ctl, _end) = begin_batch(&entry).await?;
+        entry.ran().clear();
 
         let history_conn = self
             .state()
@@ -3634,6 +3719,14 @@ impl SessionManager {
                 ctl.in_statement.store(false, SeqCst);
                 cancelled = true;
                 break;
+            }
+            // Only a read followed by nothing but reads stays exportable: a statement that is
+            // not a read (a write, `SET search_path`, `USE`…) may change what the earlier
+            // ones would read if they ran again.
+            if safety::classify(entry.session.dialect(), sql) == safety::StatementClass::Read {
+                entry.ran().push(sql.clone());
+            } else {
+                entry.ran().clear();
             }
             sink(ExecEvent::StatementStarted { index });
             let result = entry.session.execute_with_received(sql).await;
@@ -3665,6 +3758,31 @@ impl SessionManager {
         sink(ExecEvent::BatchFinished { cancelled });
         self.flush_history(history_entries);
         Ok(())
+    }
+
+    /// Claims the SQL tab session `session_id` for the export of a result
+    /// (`transfer::export`): its batch slot, as a batch takes it (refused, `Invalid` "a query
+    /// is already running", while one runs there; a batch is refused while the claim lives).
+    /// A board session, an unknown or a lost one is refused as by [`Self::execute_batch`].
+    pub(crate) async fn claim_sql_session(&self, session_id: &str) -> AppResult<SqlClaim> {
+        let entry = self.sql_entry(session_id)?;
+        let ctl = install_batch(&entry)?;
+        // Built first: a claim dropped while it waits frees the slot.
+        let claim = SqlClaim { entry, ctl };
+        wait_resend_loops(&claim.entry).await;
+        Ok(claim)
+    }
+
+    /// The dialect and workspace of the SQL tab session `session_id`, and the texts its last
+    /// batch started, without claiming it: what an export of its result checks before its
+    /// save dialog opens.
+    pub(crate) fn sql_session_ran(
+        &self,
+        session_id: &str,
+    ) -> AppResult<(String, Dialect, Vec<String>)> {
+        let entry = self.sql_entry(session_id)?;
+        let ran = entry.ran().clone();
+        Ok((entry.workspace_id.clone(), entry.session.dialect(), ran))
     }
 
     /// Cancels the batch running on the session; `Ok(())` when idle or once the running
@@ -10913,6 +11031,32 @@ mod tests {
         assert_eq!(err.kind, ErrorKind::Secret);
         assert_eq!(mgr.list_connections().await.unwrap().len(), 1, "the row is kept");
         gate.open();
+    }
+
+    /// A keyring entry marked as possibly holding a value typed for a failed save (#895,
+    /// written by `store::save_connection`, see its tests): a connect, in a process that never
+    /// saw that save, removes it first and refuses while it cannot.
+    #[tokio::test]
+    async fn a_connect_refuses_a_marked_keyring_entry() {
+        use crate::secrets::testing::GatedSecretStore;
+        let gate = Arc::new(GatedSecretStore::new());
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(&dir, gate.clone());
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::Keyring);
+        c.host = "127.0.0.1".into();
+        c.port = 1;
+        let saved = mgr.save_connection(c, Some("tablemax".into()), None).await.unwrap();
+        ConnectionStore::open(&dir.path().join("app.db"))
+            .unwrap()
+            .with_conn(|c| {
+                c.execute("INSERT INTO keyring_typed_left(connection_id, kind) VALUES(?1, 'db_password')", [&saved.id])
+                    .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))
+            })
+            .unwrap();
+        gate.fail_deletes.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = mgr.test_connection(&saved, None, None, None).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Secret);
+        assert!(err.message.contains("save it again with the right password"), "{}", err.message);
     }
 
     #[tokio::test]

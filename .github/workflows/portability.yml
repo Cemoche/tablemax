@@ -136,7 +136,7 @@ jobs:
       - name: Unit tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib
       - name: Integration tests without a server
-        run: cargo test --manifest-path src-tauri/Cargo.toml --test sqlite_driver --test persistence --test tableplus_import --test safety
+        run: cargo test --manifest-path src-tauri/Cargo.toml --test sqlite_driver --test persistence --test tableplus_import --test safety --test mock_app
       - name: Real Credential Manager (ignored keyring tests)
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib secrets::tests -- --ignored
       # The panic boundary of the IPC on the real WebView2 runtime (#730). The hosted runner
@@ -184,7 +184,7 @@ jobs:
       - name: Build the tests
         id: build
         if: ${{ !cancelled() }}
-        run: cargo test --manifest-path src-tauri/Cargo.toml --no-run --lib --test sqlite_driver --test persistence --test tableplus_import --test safety --test ssh_agent_local --test macos_terminate --test ipc_real_runtime
+        run: cargo test --manifest-path src-tauri/Cargo.toml --no-run --lib --test sqlite_driver --test persistence --test tableplus_import --test safety --test mock_app --test ssh_agent_local --test macos_terminate --test ipc_real_runtime
       # macOS runners are the scarce ones (5 at a time for the whole account): once the
       # tests are built, every test step runs even when an earlier one failed, and cargo
       # goes on after a failing test binary, so that one run shows every failure.
@@ -192,7 +192,7 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib
       - name: Integration tests without a server
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: cargo test --manifest-path src-tauri/Cargo.toml --no-fail-fast --test sqlite_driver --test persistence --test tableplus_import --test safety
+        run: cargo test --manifest-path src-tauri/Cargo.toml --no-fail-fast --test sqlite_driver --test persistence --test tableplus_import --test safety --test mock_app
       # Dock ▸ Quit, Apple events and log out (#526): `applicationShouldTerminate:` added to
       # tao's delegate, asked by `terminate:` on a real AppKit app that Tauri builds. No
       # libtest harness (AppKit needs the main thread); it ends itself, or its watchdog does.

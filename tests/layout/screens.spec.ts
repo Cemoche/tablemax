@@ -343,6 +343,31 @@ const SCREENS: Screen[] = [
     }),
   ),
   {
+    name: "CSV import window from the sidebar, long names",
+    scenario: { connections: THREE },
+    open: async (page) => {
+      await openWorkspace(page, LONG_ROW);
+      await page.getByRole("treeitem", { name: /^table_an_extremely_long/ }).click({ button: "right" });
+      await page.getByRole("menuitem", { name: "Import from CSV…" }).click();
+      const dialog = page.getByRole("dialog", { name: "Import from CSV" });
+      await expect(dialog).toBeVisible();
+      await expect(dialog.getByRole("combobox", { name: "Column for id" })).toHaveValue("id");
+    },
+  },
+  {
+    // The filter bar in a pane half as wide (#636): its hint line and footer.
+    name: "workspace: split view, table with the filter bar open",
+    scenario: { connections: THREE },
+    open: async (page) => {
+      await tableTab(page);
+      await page.keyboard.press("ControlOrMeta+F");
+      await expect(page.getByRole("checkbox", { name: "Use condition 1" })).toBeVisible();
+      await page.getByRole("button", { name: "Split view" }).click();
+      await expect(page.locator("[data-pane]")).toHaveCount(2);
+      await expect(page.getByRole("checkbox", { name: "Use condition 1" })).toBeVisible();
+    },
+  },
+  {
     name: "workspace: split view, table and SQL editor",
     scenario: { connections: THREE },
     open: async (page) => {
@@ -361,7 +386,20 @@ const SCREENS: Screen[] = [
  * up (another size, another element) the screen's test or the count fails. `match` starts
  * with the exact size(s) of the defect.
  */
-const KNOWN: (Known & { counts: Record<string, number>; what: string })[] = [];
+const KNOWN: (Known & { counts: Record<string, number>; what: string })[] = [
+  {
+    // Seen by the `pane` rule of #636: the pane's scrolling tab content used to hide it.
+    match:
+      /^\[(800×600 @90%|1280×800 @130%|1024×700 @130%|800×600 @130%)\] pane: <button type=button> "(Run Current|More run options|Save|Beautify)"/,
+    issue: "#899",
+    what: "the SQL editor's toolbar sticks out of a narrow pane",
+    counts: {
+      "workspace: SQL editor tab with a result": 2,
+      "workspace: split view, table and SQL editor": 10,
+      "workspace: split view, table with the filter bar open": 10,
+    },
+  },
+];
 
 for (const screen of SCREENS) {
   test(screen.name, async ({ page }) => {

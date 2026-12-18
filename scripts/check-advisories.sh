@@ -11,8 +11,8 @@
 #         ignore list with reasons and dates in deny.toml; then the crates vendored under
 #         src-tauri/vendor, which cargo-deny skips (scripts/vendored-advisories.mjs: bson,
 #         #619 until #671; mongodb, #770 until #777). Needs the runner's cargo and node.
-#   npm:  pnpm audit --prod (the lockfile alone), ignore list in package.json
-#         (pnpm.auditConfig.ignoreGhsas), pnpm must be on the PATH.
+#   npm:  pnpm audit --prod (the lockfile alone), ignore list in pnpm-workspace.yaml
+#         (auditConfig.ignoreGhsas), pnpm must be on the PATH.
 # Needs no token.
 set -uo pipefail
 
@@ -85,7 +85,7 @@ npm() {
   echo "$out"
   if [[ $code -eq 0 ]]; then return 0; fi
   if grep -qE 'vulnerabilit(y|ies) found' <<<"$out"; then
-    bad "npm advisories" "pnpm audit --prod found vulnerabilities in pnpm-lock.yaml (see the log; fix them or list the GHSA ids in package.json pnpm.auditConfig with a reason and a date)"
+    bad "npm advisories" "pnpm audit --prod found vulnerabilities in pnpm-lock.yaml (see the log; fix them or list the GHSA ids in pnpm-workspace.yaml auditConfig with a reason and a date)"
   else
     bad "npm audit registry not reachable" "pnpm audit could not get an answer from the registry: rerun the job"
   fi

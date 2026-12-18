@@ -18,6 +18,15 @@ test("a run keeps the texts of its statements, in order, for the Message view (#
   expect(run().statements).toEqual(["select 1", "update t set a = 1"]);
 });
 
+test("run_keeps_statements_as_written: the texts sent and, for an export, the texts before the automatic LIMIT", () => {
+  useQueryRuns.getState().start("t1", ["select 1 LIMIT 300", "delete from t"], ["select 1", "delete from t"]);
+  expect(run().statements).toEqual(["select 1 LIMIT 300", "delete from t"]);
+  expect(run().written).toEqual(["select 1", "delete from t"]);
+  // Without them, the texts as sent.
+  useQueryRuns.getState().start("t1", ["select 2"]);
+  expect(run().written).toEqual(["select 2"]);
+});
+
 test("events accumulate results, then error with index, then finish", () => {
   useQueryRuns.getState().start("t1", ["a", "b", "c"]);
   ev({ event: "statementStarted", data: { index: 0 } });

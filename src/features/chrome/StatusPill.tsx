@@ -11,6 +11,12 @@ import { formatRate, useThroughput } from "./throughput";
 
 const s = strings.statusPill;
 
+/**
+ * The collapsed pill (#636), under 12rem of its area (`@container/pill`): 4 px on each side
+ * and 4 px between the tag, the TLS indicator and the dot, so the tag keeps its whole width.
+ */
+const COLLAPSED_PILL = "@max-[12rem]/pill:gap-1 @max-[12rem]/pill:px-1";
+
 type PillState = "connected" | "connecting" | "reconnecting" | "error" | "disconnected";
 
 /** Pill colors per state: the connection color once connected, state tokens otherwise. */
@@ -131,7 +137,10 @@ export function StatusPill({ workspace, connectError = null, onEditConnection }:
     // The pill takes the free space; the gutters on its sides stay a drag area of the title
     // bar (AppToolbar handles presses there). They give way first when the window is too
     // narrow for the whole toolbar (#623): the window buttons never leave the window.
-    <div data-pill-area="" className="relative flex min-w-0 flex-1 basis-48 justify-center">
+    // Then the text is cut (ellipsis); under 12rem the pill takes its collapsed form (#636):
+    // the tag, the TLS indicator and the state dot only, the text visually hidden (it stays
+    // in the name and in the tooltip) and no throughput slot. The tag is never cut.
+    <div data-pill-area="" className="@container/pill relative flex min-w-0 flex-1 basis-48 justify-center">
       <span aria-hidden data-pill-gutter="" className="w-4 min-w-0 shrink-[1000]" />
       <button
         ref={trigger}
@@ -145,18 +154,20 @@ export function StatusPill({ workspace, connectError = null, onEditConnection }:
         onClick={() => setOpen((o) => !o)}
         onFocus={() => setFocusedRate({ workspaceId: workspace.id, text: rateText })}
         onBlur={() => setFocusedRate(null)}
-        className={`relative flex h-8.5 w-full min-w-0 items-center justify-center gap-2 overflow-hidden rounded-full pl-4 font-mono text-sm font-medium whitespace-nowrap outline-none focus-visible:focus-ring ${counted ? "pr-22" : "pr-4"} ${look}`}
+        className={`relative flex h-8.5 w-full min-w-0 items-center justify-center-safe gap-2 overflow-hidden rounded-full pl-4 font-mono text-sm font-medium whitespace-nowrap outline-none focus-visible:focus-ring ${counted ? "pr-22" : "pr-4"} ${COLLAPSED_PILL} ${look}`}
       >
         <span
           data-pill-tag=""
-          className={`shrink-0 rounded-sm border border-current px-1.5 font-sans text-xs font-bold tracking-wide ${tagClass(envTag)}`}
+          // Never cut (#636): the layout suite checks that it is always shown whole.
+          data-whole=""
+          className={`shrink-0 rounded-sm border border-current px-1.5 font-sans text-xs font-bold tracking-wide @max-[12rem]/pill:px-1 ${tagClass(envTag)}`}
         >
           {tagLabel}
         </span>
         {/* Discreet and permanent (#602): an icon in the pill's own text colour, named above. */}
         {risk && <TlsIndicator risk={risk} tinted={false} />}
         {state !== "connected" && <span aria-hidden className={`size-2 shrink-0 rounded-full ${STATE_CLASS[state].dot}`} />}
-        <span data-pill-text="" className="min-w-0 truncate">
+        <span data-pill-text="" className="min-w-0 truncate @max-[12rem]/pill:sr-only">
           {text}
         </span>
         {counted && (
@@ -164,7 +175,7 @@ export function StatusPill({ workspace, connectError = null, onEditConnection }:
           <span
             data-throughput-slot=""
             aria-hidden
-            className="absolute right-4 w-[8ch] text-right text-xs tabular-nums"
+            className="absolute right-4 w-[8ch] text-right text-xs tabular-nums @max-[12rem]/pill:hidden"
           >
             {rateText}
           </span>
