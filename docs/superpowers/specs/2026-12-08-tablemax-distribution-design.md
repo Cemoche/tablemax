@@ -224,8 +224,11 @@ Manager ou Secret Service), mais il n'a jamais été compilé ni lancé ailleurs
     publication, dans un job à part qu'on peut relancer, jamais pour une version plus basse que
     celle du flux ; les paquets restent dans la release `v<version>` et signés par la clé du
     propriétaire (voir 16).
-16. **La signature des mises à jour se fait dans le seul job `publish`, sur un tag, dans
-    l'environnement GitHub `release`** (règle : tags `v*`), avec `pnpm tauri signer sign`. Les
+16. **La signature des mises à jour se fait dans le seul job `sign`, sur un tag, dans
+    l'environnement GitHub `release`** (règle : tags `v*`), avec le `cargo-tauri` précompilé,
+    épinglé par version et SHA-256 (amendement 2026-12-17, #859 : avant, le job `publish`
+    avec `pnpm tauri signer sign` ; `publish` n'a plus ni environnement ni clé et vérifie
+    les signatures). Les
     jobs de build n'ont jamais la clé (`createUpdaterArtifacts` reste `false` ; l'archive
     `.app.tar.gz` de macOS est faite par notre script, celui que le test de bout en bout utilise
     aussi). Avant publication, chaque signature est vérifiée avec `minisign` contre la clé
@@ -373,7 +376,7 @@ l'étape (aucun n'élargit ce que l'app envoie) :
   test de bout en bout) ; `update_install` arrête d'abord les transferts, car le plugin termine le
   processus sans passer par la sortie normale. **macOS** : relance par LaunchServices, avec
   l'environnement de launchd.
-- **Publication** : le job `publish` tourne dans l'environnement `release` (relecteur obligatoire
+- **Publication** : le job `sign` (amendement #859 : avant, `publish`) tourne dans l'environnement `release` (relecteur obligatoire
   sans contournement par les administrateurs ; tags `v*` couverts par un ensemble de règles) et
   attend l'approbation du propriétaire (Actions → le run → Review deployments) ; la release est créée
   en brouillon puis rendue publique quand tous les fichiers sont déposés.

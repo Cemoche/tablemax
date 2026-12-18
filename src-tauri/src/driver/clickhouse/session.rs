@@ -587,6 +587,7 @@ impl SessionBase for ClickHouseSession {
             foreign_keys: Vec::new(),
             row_key: None,
             has_rowid: false,
+            identity: None,
             order_key: Vec::new(),
         };
         let cap = filtered_count_cap(exact_threshold);

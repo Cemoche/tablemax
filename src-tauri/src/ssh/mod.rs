@@ -1,6 +1,8 @@
 pub mod acl;
 pub mod agent;
 pub mod config;
+#[cfg(any(windows, test))]
+pub(crate) mod pageant;
 pub mod known_hosts;
 pub mod socks;
 pub mod target;

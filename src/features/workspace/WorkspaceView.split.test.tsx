@@ -372,14 +372,14 @@ test("commit_shortcut_targets_the_focused_pane: Mod+S commits the focused pane's
   await user.keyboard("{Control>}s{/Control}");
   await waitFor(() => expect(usePendingChanges.getState().count("t1")).toBe(0));
   expect(ipc.changesApply).toHaveBeenCalledTimes(1);
-  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, users, [{ kind: "insert", values: [] }], false);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, users, [{ kind: "insert", values: [] }], null, false);
   expect(usePendingChanges.getState().count("t2")).toBe(1);
 
   await user.keyboard("[F6]");
   await user.keyboard("{Control>}s{/Control}");
   await waitFor(() => expect(usePendingChanges.getState().count("t2")).toBe(0));
   expect(ipc.changesApply).toHaveBeenCalledTimes(2);
-  expect(ipc.changesApply).toHaveBeenLastCalledWith("w1", null, null, orders, [{ kind: "insert", values: [] }], false);
+  expect(ipc.changesApply).toHaveBeenLastCalledWith("w1", null, null, orders, [{ kind: "insert", values: [] }], null, false);
 });
 
 test("only_focused_pane_shows_row_details; Ctrl+Space toggles the one switch once", async () => {
@@ -898,7 +898,7 @@ test("macOS: a press on a grid button of the other pane that moves no focus acts
   await user.keyboard("{Control>}s{/Control}");
   await waitFor(() => expect(usePendingChanges.getState().count("t1")).toBe(0));
   expect(ipc.changesApply).toHaveBeenCalledTimes(1);
-  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, users, expect.anything(), false);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, users, expect.anything(), null, false);
   expect(usePendingChanges.getState().count("t2")).toBe(1);
 });
 

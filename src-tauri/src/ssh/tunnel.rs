@@ -61,6 +61,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// `~/.ssh/config`, so this more precise error is the one the user sees.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Each request to the SSH agent (its identities, each signature) must be answered within
+/// this delay (#455): a locked or prompting agent ends the authentication with "ssh agent
+/// did not answer in time", and nothing more is asked on that connection. Below
+/// [`HANDSHAKE_TIMEOUT`], and long enough to confirm a key's use or touch a hardware key.
+pub const AGENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Most keys of the agent offered to the server, in the agent's order. Servers stop
 /// earlier anyway (OpenSSH's `MaxAuthTries` is 6 by default).
 pub const MAX_AGENT_KEYS: usize = 16;
@@ -79,7 +85,7 @@ pub enum SshAuthMaterial {
         passphrase: Option<String>,
     },
     /// The running agent (`ssh::agent`: `SSH_AUTH_SOCK` on Unix; on Windows also the
-    /// OpenSSH agent's pipe and Pageant).
+    /// OpenSSH agent's pipe and Pageant's pipe).
     Agent,
 }
 
@@ -210,7 +216,8 @@ impl client::Handler for TunnelHandler {
 enum Credentials {
     Password(String),
     Key(Box<PrivateKey>),
-    Agent(DynAgent),
+    /// The agent, and how long each request to it may take ([`AGENT_REQUEST_TIMEOUT`]).
+    Agent { agent: DynAgent, bound: Duration },
 }
 
 /// Reads and decodes the key at `path` (blocking: see [`credentials`]), the file read
@@ -610,7 +617,10 @@ async fn credentials(auth: &SshAuthMaterial) -> AppResult<Credentials> {
                 .await?;
             Ok(Credentials::Key(Box::new(key)))
         }
-        SshAuthMaterial::Agent => Ok(Credentials::Agent(connect_agent().await?)),
+        SshAuthMaterial::Agent => Ok(Credentials::Agent {
+            agent: connect_agent().await?,
+            bound: AGENT_REQUEST_TIMEOUT,
+        }),
     }
 }
 
@@ -639,7 +649,9 @@ async fn authenticate(
                 .map_err(|e| ssh_err(target, e))?
                 .success()
         }
-        Credentials::Agent(agent) => return agent_auth(h, target, agent, agent_signing).await,
+        Credentials::Agent { agent, bound } => {
+            return agent_auth(h, target, agent, bound, agent_signing).await;
+        }
     };
     if success {
         Ok(())
@@ -664,17 +676,19 @@ fn agent_keys(identities: Vec<AgentIdentity>) -> (Vec<PublicKey>, usize) {
 
 /// Offers the agent's keys one by one until the server accepts one. A key the agent cannot
 /// sign with (locked, confirmation refused, hardware key absent) is passed over for the
-/// next one. Stops when the server closes the connection (too many failures). The error
-/// never names a key: neither its comment nor its fingerprint.
+/// next one. Stops when the server closes the connection (too many failures), and when a
+/// request to the agent is not answered within `bound`. The error never names a key:
+/// neither its comment nor its fingerprint.
 async fn agent_auth(
     h: &mut Handle<TunnelHandler>,
     target: &SshTarget,
     mut agent: DynAgent,
+    bound: Duration,
     agent_signing: &AtomicBool,
 ) -> AppResult<()> {
-    let identities = agent
-        .request_identities()
+    let identities = tokio::time::timeout(bound, agent.request_identities())
         .await
+        .map_err(|_| auth_err(AGENT_SILENT))?
         .map_err(|_| auth_err("ssh agent not available"))?;
     let (keys, held) = agent_keys(identities);
     let hash = h
@@ -686,10 +700,12 @@ async fn agent_auth(
     let mut unsigned = false;
     for key in keys {
         offered += 1;
-        match offer_agent_key(h, target, key, hash, &mut agent, agent_signing).await {
+        match offer_agent_key(h, target, key, hash, &mut agent, bound, agent_signing).await {
             AgentAttempt::Accepted => return Ok(()),
             AgentAttempt::Refused => {}
             AgentAttempt::NotSigned => unsigned = true,
+            // A late answer would be read as the next request's: nothing more is asked.
+            AgentAttempt::Stalled => return Err(auth_err(AGENT_SILENT)),
         }
         if h.is_closed() {
             // OpenSSH closes after `MaxAuthTries` failures, russh after
@@ -724,7 +740,12 @@ enum AgentAttempt {
     Refused,
     /// The server would take it but the agent did not sign: nothing was sent.
     NotSigned,
+    /// The agent did not answer within its bound: nothing was sent.
+    Stalled,
 }
+
+/// The error of an agent request that was not answered in time.
+const AGENT_SILENT: &str = "ssh agent did not answer in time";
 
 /// Offers `key`. russh's session waits for the signature once the server said it would
 /// accept the key, and russh has no way to say "no signature": a failed signature is
@@ -737,6 +758,7 @@ async fn offer_agent_key(
     key: PublicKey,
     hash: Option<HashAlg>,
     agent: &mut DynAgent,
+    bound: Duration,
     agent_signing: &AtomicBool,
 ) -> AgentAttempt {
     let (not_signed, mut gave_up) = tokio::sync::oneshot::channel();
@@ -744,6 +766,7 @@ async fn offer_agent_key(
         agent,
         not_signed: Some(not_signed),
         signing: agent_signing,
+        bound,
     };
     let user = target.user.as_str();
     tokio::select! {
@@ -755,16 +778,22 @@ async fn offer_agent_key(
         },
         // russh enqueued the unsigned request before this is seen (same poll), and now
         // waits for an answer the server will never send.
-        Ok(()) = &mut gave_up => AgentAttempt::NotSigned,
+        Ok(stalled) = &mut gave_up => if stalled {
+            AgentAttempt::Stalled
+        } else {
+            AgentAttempt::NotSigned
+        },
     }
 }
 
 /// The agent as russh's signer, a signature that fails turned into "nothing to send"
-/// (see [`offer_agent_key`]); `signing` says whether the agent is being waited for.
+/// (see [`offer_agent_key`]); `signing` says whether the agent is being waited for, at most
+/// `bound` (the sender then says `true`: stalled).
 struct Unsigned<'a> {
     agent: &'a mut DynAgent,
-    not_signed: Option<tokio::sync::oneshot::Sender<()>>,
+    not_signed: Option<tokio::sync::oneshot::Sender<bool>>,
     signing: &'a AtomicBool,
+    bound: Duration,
 }
 
 impl russh::Signer for Unsigned<'_> {
@@ -777,19 +806,19 @@ impl russh::Signer for Unsigned<'_> {
         to_sign: Vec<u8>,
     ) -> Result<Vec<u8>, Self::Error> {
         self.signing.store(true, Ordering::SeqCst);
-        let signed =
-            russh::Signer::auth_sign(&mut *self.agent, key, hash_alg, to_sign.clone()).await;
+        let signing = russh::Signer::auth_sign(&mut *self.agent, key, hash_alg, to_sign.clone());
+        let signed = tokio::time::timeout(self.bound, signing).await;
         self.signing.store(false, Ordering::SeqCst);
-        match signed {
-            Ok(signed) => Ok(signed),
+        let stalled = match signed {
+            Ok(Ok(signed)) => return Ok(signed),
             // The agent's reason is not kept: it could name the key.
-            Err(_) => {
-                if let Some(not_signed) = self.not_signed.take() {
-                    let _ = not_signed.send(());
-                }
-                Ok(to_sign)
-            }
+            Ok(Err(_)) => false,
+            Err(_) => true,
+        };
+        if let Some(not_signed) = self.not_signed.take() {
+            let _ = not_signed.send(stalled);
         }
+        Ok(to_sign)
     }
 }
 
@@ -983,6 +1012,12 @@ async fn establish(
         let (check, host, port) = (check.clone(), target.host.clone(), target.port);
         blocking(move || Ok(check.host_key_algorithms(&host, port))).await?
     };
+    // A `HostKeyAlgorithms` of the ssh config that restricts the list is honoured.
+    let mut algorithms = preferred_host_key_algorithms(&recorded);
+    if let Some(spec) = &target.host_keys.algorithms {
+        algorithms = crate::ssh::config::restrict_host_key_algorithms(spec, algorithms)
+            .map_err(|reason| AppError::new(ErrorKind::Invalid, reason))?;
+    }
     let refusal = Arc::new(Mutex::new(None));
     let handler = TunnelHandler {
         host: target.host.clone(),
@@ -993,7 +1028,7 @@ async fn establish(
     };
     let config = Arc::new(client::Config {
         preferred: russh::Preferred {
-            key: Cow::Owned(preferred_host_key_algorithms(&recorded)),
+            key: Cow::Owned(algorithms),
             ..Default::default()
         },
         inactivity_timeout: None,
@@ -1006,9 +1041,7 @@ async fn establish(
     let opening = handshake(target, creds, config, handler, &refusal, &agent_signing);
     match tokio::time::timeout(deadline, opening).await {
         Ok(opened) => opened,
-        Err(_) if agent_signing.load(Ordering::SeqCst) => {
-            Err(auth_err("ssh agent did not answer in time"))
-        }
+        Err(_) if agent_signing.load(Ordering::SeqCst) => Err(auth_err(AGENT_SILENT)),
         Err(_) => Err(ssh_err(target, "the SSH server did not answer in time")),
     }
 }
@@ -2168,6 +2201,27 @@ mod tests {
         AgentClient::connect(ours).dynamic()
     }
 
+    /// An agent that reads one request and answers it with `reply` as it is (`None`:
+    /// never answers).
+    fn raw_agent(reply: Option<Vec<u8>>) -> DynAgent {
+        let (ours, mut theirs) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            let Ok(len) = theirs.read_u32().await else { return };
+            let mut body = vec![0u8; len as usize];
+            if theirs.read_exact(&mut body).await.is_err() {
+                return;
+            }
+            match reply {
+                Some(reply) => {
+                    let _ = theirs.write_all(&reply).await;
+                    std::future::pending::<()>().await;
+                }
+                None => std::future::pending().await,
+            }
+        });
+        AgentClient::connect(ours).dynamic()
+    }
+
     /// Opens a session to the test server with the fake agent's `keys`, the server taking
     /// `accepted` ones.
     async fn agent_login(
@@ -2176,13 +2230,25 @@ mod tests {
         max_auth_attempts: usize,
         deadline: Duration,
     ) -> (AppResult<Handle<TunnelHandler>>, TestServer) {
+        let agent = fake_agent(keys.to_vec()).await;
+        agent_login_with(agent, accepted, max_auth_attempts, AGENT_REQUEST_TIMEOUT, deadline).await
+    }
+
+    /// [`agent_login`] with any agent and any bound on each of its requests.
+    async fn agent_login_with(
+        agent: DynAgent,
+        accepted: &[&PrivateKey],
+        max_auth_attempts: usize,
+        bound: Duration,
+        deadline: Duration,
+    ) -> (AppResult<Handle<TunnelHandler>>, TestServer) {
         let server = TestServer {
             keys: accepted.iter().map(|k| k.public_key().clone()).collect(),
             ..Default::default()
         };
         let (addr, host_key) = ssh_server(server.clone(), max_auth_attempts).await;
         let dir = tempfile::tempdir().unwrap();
-        let creds = Credentials::Agent(fake_agent(keys.to_vec()).await);
+        let creds = Credentials::Agent { agent, bound };
         let res = establish(
             &target_at(addr, SshAuthMaterial::Agent),
             creds,
@@ -2291,6 +2357,65 @@ mod tests {
         )
         .await;
         assert_eq!(auth_message(res), "ssh agent did not answer in time");
+    }
+
+    /// A signature that does not come is bounded on its own (#455), well before the
+    /// handshake deadline, and no other key is offered on the agent's connection after it
+    /// (a late answer would be read as the next request's).
+    #[tokio::test]
+    async fn a_stalled_signature_is_bounded_and_ends_the_offers() {
+        let (stuck, next) = (ed25519(), ed25519());
+        let agent = fake_agent(vec![(stuck.clone(), Signs::Never), (next.clone(), Signs::Yes)]).await;
+        let started = std::time::Instant::now();
+        let (res, server) = agent_login_with(
+            agent,
+            &[&stuck, &next],
+            0,
+            Duration::from_millis(500),
+            HANDSHAKE_TIMEOUT,
+        )
+        .await;
+        assert_eq!(auth_message(res), "ssh agent did not answer in time");
+        assert!(started.elapsed() < Duration::from_secs(10), "bounded by the request, not the deadline");
+        assert_eq!(server.seen().offered, 1, "nothing offered after a stalled signature");
+    }
+
+    /// An agent that never lists its keys: bounded on its own too.
+    #[tokio::test]
+    async fn a_silent_identities_request_is_bounded() {
+        let started = std::time::Instant::now();
+        let (res, _) =
+            agent_login_with(raw_agent(None), &[], 0, Duration::from_millis(500), HANDSHAKE_TIMEOUT)
+                .await;
+        assert_eq!(auth_message(res), "ssh agent did not answer in time");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// A reply announcing more than the agent client reads (russh's `MAX_AGENT_FRAME_LEN`,
+    /// 256 KiB, as OpenSSH's client) is refused from its header, before anything of that
+    /// size is allocated or read: pinned here so that a russh bump that drops it fails.
+    #[tokio::test]
+    async fn an_oversized_agent_reply_is_refused() {
+        for announced in [256 * 1024 + 1_u32, u32::MAX] {
+            let mut reply = announced.to_be_bytes().to_vec();
+            reply.push(12); // IDENTITIES_ANSWER, then nothing more ever comes
+            let started = std::time::Instant::now();
+            let (res, _) = agent_login_with(
+                raw_agent(Some(reply)),
+                &[],
+                0,
+                AGENT_REQUEST_TIMEOUT,
+                HANDSHAKE_TIMEOUT,
+            )
+            .await;
+            assert_eq!(auth_message(res), "ssh agent not available", "{announced}");
+            assert!(started.elapsed() < Duration::from_secs(5), "refused at once: {announced}");
+        }
+    }
+
+    #[test]
+    fn the_agent_request_bound_fits_in_the_handshake() {
+        assert!(AGENT_REQUEST_TIMEOUT < HANDSHAKE_TIMEOUT);
     }
 
     /// A deadline error, and the server's end of the connection closed soon after (the
@@ -2415,7 +2540,10 @@ mod tests {
         ] {
             let creds = match auth {
                 SshAuthMaterial::Agent => {
-                    Credentials::Agent(fake_agent(vec![(accepted.clone(), Signs::Yes)]).await)
+                    Credentials::Agent {
+                        agent: fake_agent(vec![(accepted.clone(), Signs::Yes)]).await,
+                        bound: AGENT_REQUEST_TIMEOUT,
+                    }
                 }
                 _ => credentials(&auth).await.unwrap(),
             };

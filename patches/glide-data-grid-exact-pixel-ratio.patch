@@ -1,0 +1,867 @@
+diff --git a/dist/cjs/index.js b/dist/cjs/index.js
+index 32945957f6e07ef163129c8656fea520c2d5854e..63ac2c3bd385609a014846553859fdb428d20f8b 100644
+--- a/dist/cjs/index.js
++++ b/dist/cjs/index.js
+@@ -37,6 +37,8 @@ Object.defineProperty(exports, "getMiddleCenterBias", { enumerable: true, get: f
+ Object.defineProperty(exports, "roundedPoly", { enumerable: true, get: function () { return data_grid_lib_js_1.roundedPoly; } });
+ Object.defineProperty(exports, "roundedRect", { enumerable: true, get: function () { return data_grid_lib_js_1.roundedRect; } });
+ Object.defineProperty(exports, "drawTextCell", { enumerable: true, get: function () { return data_grid_lib_js_1.drawTextCellExternal; } });
++Object.defineProperty(exports, "canvasPixelRatio", { enumerable: true, get: function () { return data_grid_lib_js_1.canvasPixelRatio; } });
++Object.defineProperty(exports, "canvasBackingSize", { enumerable: true, get: function () { return data_grid_lib_js_1.canvasBackingSize; } });
+ var cell_set_js_1 = require("./internal/data-grid/cell-set.js");
+ Object.defineProperty(exports, "CellSet", { enumerable: true, get: function () { return cell_set_js_1.CellSet; } });
+ var styles_js_1 = require("./common/styles.js");
+diff --git a/dist/cjs/internal/data-grid/data-grid-sprites.js b/dist/cjs/internal/data-grid/data-grid-sprites.js
+index 097562c6354d0f991f1c436a016b1d7f88da75da..902ce68e20a802cdca4034018e91bb33090f8bf0 100644
+--- a/dist/cjs/internal/data-grid/data-grid-sprites.js
++++ b/dist/cjs/internal/data-grid/data-grid-sprites.js
+@@ -1,6 +1,7 @@
+ "use strict";
+ Object.defineProperty(exports, "__esModule", { value: true });
+ exports.SpriteManager = void 0;
++const data_grid_lib_js_1 = require("./render/data-grid-lib.js");
+ function getColors(variant, theme) {
+     if (variant === "normal") {
+         return [theme.bgIconHeader, theme.fgIconHeader];
+@@ -24,7 +25,8 @@ class SpriteManager {
+     }
+     drawSprite(sprite, variant, ctx, x, y, size, theme, alpha = 1) {
+         const [bgColor, fgColor] = getColors(variant, theme);
+-        const rSize = size * Math.ceil(window.devicePixelRatio);
++        // TableMax patch (#853): drawn at the exact ratio, like the canvas it goes on.
++        const rSize = Math.ceil(size * (0, data_grid_lib_js_1.canvasPixelRatio)());
+         const key = `${bgColor}_${fgColor}_${rSize}_${sprite}`;
+         let spriteCanvas = this.spriteMap.get(key);
+         if (spriteCanvas === undefined) {
+diff --git a/dist/cjs/internal/data-grid/render/data-grid-lib.js b/dist/cjs/internal/data-grid/render/data-grid-lib.js
+index 5f647daca5e1e101827f4868c8e06404765fae78..c0da734aad62b72b0ce5d8c2f324e3b2494107e0 100644
+--- a/dist/cjs/internal/data-grid/render/data-grid-lib.js
++++ b/dist/cjs/internal/data-grid/render/data-grid-lib.js
+@@ -644,4 +644,71 @@ function computeBounds(col, row, width, height, groupHeaderHeight, totalHeaderHe
+     return result;
+ }
+ exports.computeBounds = computeBounds;
++/**
++ * TableMax patch (#853): the pixel ratio of the grid's canvases is the window's exact
++ * `devicePixelRatio` (page zoom moves it: 1.3 at 130 %), up to `maxScaleFactor`. Rounding it UP,
++ * as Glide did, drew at 2× a canvas the compositor shows at 1.3×: resampled, its text looked
++ * pixelated.
++ */
++function canvasPixelRatio(maxScaleFactor) {
++    const dpr = typeof window === "undefined" ? 1 : window.devicePixelRatio;
++    const ratio = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
++    return Math.min(maxScaleFactor ?? ratio, ratio);
++}
++exports.canvasPixelRatio = canvasPixelRatio;
++/**
++ * TableMax patch (#853): clips to `rects` (CSS px, through the current transform) rounded to whole
++ * device pixels, outward or inward, and set in device space. A clip edge inside a device pixel is
++ * antialiased: what is drawn blends with what was there along it, so a partial redraw drifts
++ * from a fresh draw at a fractional ratio.
++ */
++function clipToDevicePixels(ctx, rects, outward) {
++    const t = ctx.getTransform();
++    const lo = outward ? Math.floor : Math.ceil;
++    const hi = outward ? Math.ceil : Math.floor;
++    const eps = outward ? 1e-3 : -1e-3;
++    ctx.setTransform(1, 0, 0, 1, 0, 0);
++    ctx.beginPath();
++    for (const r of rects) {
++        const x0 = lo(t.a * r.x + t.e + eps);
++        const y0 = lo(t.d * r.y + t.f + eps);
++        const x1 = hi(t.a * (r.x + r.width) + t.e - eps);
++        const y1 = hi(t.d * (r.y + r.height) + t.f - eps);
++        if (x1 > x0 && y1 > y0)
++            ctx.rect(x0, y0, x1 - x0, y1 - y0);
++    }
++    ctx.clip();
++    ctx.setTransform(t);
++}
++exports.clipToDevicePixels = clipToDevicePixels;
++/**
++ * TableMax patch (#853): redraw regions grown to whole device pixels. A region whose edge falls
++ * inside a device pixel is clipped with antialiasing, which blends the new drawing with the old
++ * one along that edge: a faint seam after a blit or a resize at a fractional ratio.
++ */
++function alignRegionsToDevicePixels(regions, dpr, width, height) {
++    if (regions.length === 0)
++        return regions;
++    return regions.map((r) => {
++        const x0 = Math.floor(r.x * dpr + 1e-3);
++        const y0 = Math.floor(r.y * dpr + 1e-3);
++        // Not past the painted area: a line drawn to a region's end would cover the last, partly
++        // painted device pixel fully, where a fresh draw covers it in part.
++        const x1 = Math.min(Math.ceil((r.x + r.width) * dpr - 1e-3) / dpr, width);
++        const y1 = Math.min(Math.ceil((r.y + r.height) * dpr - 1e-3) / dpr, height);
++        return { x: x0 / dpr, y: y0 / dpr, width: Math.max(0, x1 - x0 / dpr), height: Math.max(0, y1 - y0 / dpr) };
++    });
++}
++exports.alignRegionsToDevicePixels = alignRegionsToDevicePixels;
++/**
++ * TableMax patch (#853): the backing store of a canvas `css` CSS pixels long at `ratio`, in whole
++ * device pixels, and the CSS length that shows them one to one (`device / ratio`).
++ */
++function canvasBackingSize(css, ratio) {
++    if (!(css > 0))
++        return { device: 0, css: 0 };
++    const device = Math.max(1, Math.round(css * ratio));
++    return { device, css: device / ratio };
++}
++exports.canvasBackingSize = canvasBackingSize;
+ //# sourceMappingURL=data-grid-lib.js.map
+\ No newline at end of file
+diff --git a/dist/cjs/internal/data-grid/render/data-grid-render.blit.js b/dist/cjs/internal/data-grid/render/data-grid-render.blit.js
+index 98ebfa85006d6e623d84b2aa7e4e15c5f78e3de1..74757ae7a9c4b476af7bb8f7071e36b3c6f6107e 100644
+--- a/dist/cjs/internal/data-grid/render/data-grid-render.blit.js
++++ b/dist/cjs/internal/data-grid/render/data-grid-render.blit.js
+@@ -6,6 +6,22 @@ exports.computeCanBlit = exports.blitResizedCol = exports.blitLastFrame = void 0
+ const support_js_1 = require("../../../common/support.js");
+ const data_grid_lib_js_1 = require("./data-grid-lib.js");
+ const data_grid_render_walk_js_1 = require("./data-grid-render.walk.js");
++/**
++ * TableMax patch (#853): a blit at a fractional ratio. Copies only whole device pixels of the
++ * span [s, s + len - trimEnd) to [d, d + len - trimEnd) (d - s is whole) and returns the slivers of
++ * the destination [d, d + len) left out, which the caller redraws.
++ */
++function alignedBlitSpan(s, d, len, trimEnd) {
++    const shift = Math.round(d - s);
++    const s0 = Math.ceil(s - 1e-3);
++    const s1 = Math.floor(s + len - trimEnd + 1e-3);
++    const slivers = [
++        [d, s0 + shift],
++        [s1 + shift, d + len],
++    ].filter(([a, b]) => b - a > 1e-3);
++    return { s0, len: Math.max(0, s1 - s0), d0: s0 + shift, slivers };
++}
++const isWholeDevicePixels = (v) => Math.abs(v - Math.round(v)) < 1e-9;
+ function blitLastFrame(ctx, blitSource, blitSourceScroll, targetScroll, last, cellXOffset, cellYOffset, translateX, translateY, freezeTrailingRows, width, height, rows, totalHeaderHeight, dpr, mappedColumns, effectiveCols, getRowHeight, doubleBuffer) {
+     const drawRegions = [];
+     ctx.imageSmoothingEnabled = false;
+@@ -35,6 +51,14 @@ function blitLastFrame(ctx, blitSource, blitSourceScroll, targetScroll, last, ce
+     }
+     deltaX += translateX - last.translateX;
+     const stickyWidth = (0, data_grid_lib_js_1.getStickyWidth)(effectiveCols);
++    // TableMax patch (#853): a blit moves pixels by (CSS offset × ratio). When that is not a whole
++    // number of device pixels (exactly: 1e-6 px off already moves glyphs to another subpixel step), redraw all.
++    if (!isWholeDevicePixels(deltaX * dpr) || !isWholeDevicePixels(deltaY * dpr)) {
++        ctx.imageSmoothingEnabled = true;
++        return {
++            regions: [],
++        };
++    }
+     if (deltaX !== 0 && deltaY !== 0) {
+         return {
+             regions: [],
+@@ -116,21 +140,43 @@ function blitLastFrame(ctx, blitSource, blitSourceScroll, targetScroll, last, ce
+                 (targetScroll === undefined || blitSourceScroll?.[1] !== false)) {
+                 // When double buffering the freeze columns can be offset by a couple pixels vertically between the two
+                 // buffers. We don't want to redraw them so we need to make sure to copy them between the buffers.
+-                const w = stickyWidth * dpr;
+-                const h = height * dpr;
++                const w = Math.ceil(stickyWidth * dpr); // TableMax patch (#853): whole pixels
++                const h = Math.ceil(height * dpr);
+                 ctx.drawImage(blitSource, 0, 0, w, h, 0, 0, w, h);
+             }
+             if (freezeTrailingRowsHeight > 0 &&
+                 deltaX === 0 &&
+                 deltaY !== 0 &&
+                 (targetScroll === undefined || blitSourceScroll?.[0] !== false)) {
+-                const y = (height - freezeTrailingRowsHeight) * dpr;
+-                const w = width * dpr;
+-                const h = freezeTrailingRowsHeight * dpr;
++                const y = Math.floor((height - freezeTrailingRowsHeight) * dpr); // TableMax patch (#853): whole pixels
++                const w = Math.ceil(width * dpr);
++                const h = Math.ceil(freezeTrailingRowsHeight * dpr) + 1;
+                 ctx.drawImage(blitSource, 0, y, w, h, 0, y, w, h);
+             }
+         }
+-        ctx.drawImage(blitSource, args.sx, args.sy, args.sw, args.sh, args.dx, args.dy, args.dw, args.dh);
++        // TableMax patch (#853): whole device pixels only; the slivers left out are redrawn.
++        // A grid line within half a CSS px past the painted area is not drawn (Glide keeps lines
++        // up to the area's end), yet its stroke reaches into the last device pixels: at a fractional
++        // ratio, leave those pixels to the redraw rather than copy them without that line.
++        const trimEnd = Number.isInteger(dpr) ? 0 : 0.5 * dpr;
++        const spanX = alignedBlitSpan(args.sx, args.dx, args.sw, trimEnd);
++        const spanY = alignedBlitSpan(args.sy, args.dy, args.sh, trimEnd);
++        if (spanX.len > 0 && spanY.len > 0) {
++            ctx.drawImage(blitSource, spanX.s0, spanY.s0, spanX.len, spanY.len, spanX.d0, spanY.d0, spanX.len, spanY.len);
++        }
++        for (const [a, b] of spanX.slivers) {
++            const x0 = Math.floor(a / dpr) - 1;
++            drawRegions.push({ x: x0, y: 0, width: Math.ceil(b / dpr) + 1 - x0, height });
++        }
++        for (const [a, b] of spanY.slivers) {
++            const y0 = Math.floor(a / dpr) - 1;
++            drawRegions.push({ x: 0, y: y0, width, height: Math.ceil(b / dpr) + 1 - y0 });
++        }
++        // TableMax patch (#853): the sticky columns' boundary line is drawn again over the copy
++        // (overdrawStickyBoundaries); off whole pixels that darkens it. Redraw it once instead.
++        if (stickyWidth > 0 && !Number.isInteger(dpr)) {
++            drawRegions.push({ x: stickyWidth - 2, y: 0, width: 4, height });
++        }
+         ctx.scale(dpr, dpr);
+     }
+     ctx.imageSmoothingEnabled = true;
+diff --git a/dist/cjs/internal/data-grid/render/data-grid-render.cells.js b/dist/cjs/internal/data-grid/render/data-grid-render.cells.js
+index fe01463bf3572ff4125999720be937311b898924..345dd2bbc65756882db6ee2177a57512acca9f0f 100644
+--- a/dist/cjs/internal/data-grid/render/data-grid-render.cells.js
++++ b/dist/cjs/internal/data-grid/render/data-grid-render.cells.js
+@@ -230,9 +230,9 @@ function drawCells(ctx, effectiveColumns, allColumns, height, totalHeaderHeight,
+                 if (h !== rh - 1 || cellX + 1 <= clipX) {
+                     didDamageClip = true;
+                     ctx.save();
+-                    ctx.beginPath();
+-                    ctx.rect(cellX + 1, top, cellWidth - 1, h);
+-                    ctx.clip();
++                    // TableMax patch (#853): inward to whole device pixels: the cell's own pixels only,
++                    // none it shares with a grid line (which this redraw does not draw again).
++                    (0, data_grid_lib_js_1.clipToDevicePixels)(ctx, [{ x: cellX + 1, y: top, width: cellWidth - 1, height: h }], false);
+                 }
+                 // we also need to make sure to wipe the contents. Since the fill can do that lets repurpose
+                 // that call to avoid an extra draw call.
+diff --git a/dist/cjs/internal/data-grid/render/data-grid-render.js b/dist/cjs/internal/data-grid/render/data-grid-render.js
+index 8b74bab78f78ca2ad9ea23ebaf3387736f0fe2db..145893873f1e80e92aea01087434227bb59ed129 100644
+--- a/dist/cjs/internal/data-grid/render/data-grid-render.js
++++ b/dist/cjs/internal/data-grid/render/data-grid-render.js
+@@ -23,7 +23,9 @@ const data_grid_render_rings_js_1 = require("./data-grid.render.rings.js");
+ function clipHeaderDamage(ctx, effectiveColumns, width, groupHeaderHeight, totalHeaderHeight, translateX, translateY, cellYOffset, damage) {
+     if (damage === undefined || damage.size === 0)
+         return;
+-    ctx.beginPath();
++    // TableMax patch (#853): the rects are clipped in whole device pixels, inward (see clipToDevicePixels):
++    // the pixels a column header shares with a separator keep what the last full draw put there.
++    const rects = [];
+     (0, data_grid_render_walk_js_1.walkGroups)(effectiveColumns, width, translateX, groupHeaderHeight, (span, _group, x, y, w, h) => {
+         const hasItemInSpan = damage.hasItemInRectangle({
+             x: span[0],
+@@ -32,7 +34,7 @@ function clipHeaderDamage(ctx, effectiveColumns, width, groupHeaderHeight, total
+             height: 1,
+         });
+         if (hasItemInSpan) {
+-            ctx.rect(x, y, w, h);
++            rects.push({ x, y, width: w, height: h });
+         }
+     });
+     (0, data_grid_render_walk_js_1.walkColumns)(effectiveColumns, cellYOffset, translateX, translateY, totalHeaderHeight, (c, drawX, _colDrawY, clipX) => {
+@@ -40,10 +42,10 @@ function clipHeaderDamage(ctx, effectiveColumns, width, groupHeaderHeight, total
+         const finalX = drawX + diff + 1;
+         const finalWidth = c.width - diff - 1;
+         if (damage.has([c.sourceIndex, -1])) {
+-            ctx.rect(finalX, groupHeaderHeight, finalWidth, totalHeaderHeight - groupHeaderHeight);
++            rects.push({ x: finalX, y: groupHeaderHeight, width: finalWidth, height: totalHeaderHeight - groupHeaderHeight });
+         }
+     });
+-    ctx.clip();
++    (0, data_grid_lib_js_1.clipToDevicePixels)(ctx, rects, false);
+ }
+ function getLastRow(effectiveColumns, height, totalHeaderHeight, translateX, translateY, cellYOffset, rows, getRowHeight, freezeTrailingRows, hasAppendRow) {
+     let result = 0;
+@@ -58,43 +60,62 @@ function getLastRow(effectiveColumns, height, totalHeaderHeight, translateX, tra
+     return result;
+ }
+ function drawGrid(arg, lastArg) {
+-    const { canvasCtx, headerCanvasCtx, width, height, cellXOffset, cellYOffset, translateX, translateY, mappedColumns, enableGroups, freezeColumns, dragAndDropState, theme, drawFocus, headerHeight, groupHeaderHeight, disabledRows, rowHeight, verticalBorder, overrideCursor, isResizing, selection, fillHandle, freezeTrailingRows, rows, getCellContent, getGroupDetails, getRowThemeOverride, isFocused, drawHeaderCallback, prelightCells, drawCellCallback, highlightRegions, resizeCol, imageLoader, lastBlitData, hoverValues, hyperWrapping, hoverInfo, spriteManager, maxScaleFactor, hasAppendRow, touchMode, enqueue, renderStateProvider, getCellRenderer, renderStrategy, bufferACtx, bufferBCtx, damage, minimumCellWidth, } = arg;
++    // TableMax patch (#853): `let`: `damage` is dropped when a canvas was resized (below).
++    let { canvasCtx, headerCanvasCtx, width, height, cellXOffset, cellYOffset, translateX, translateY, mappedColumns, enableGroups, freezeColumns, dragAndDropState, theme, drawFocus, headerHeight, groupHeaderHeight, disabledRows, rowHeight, verticalBorder, overrideCursor, isResizing, selection, fillHandle, freezeTrailingRows, rows, getCellContent, getGroupDetails, getRowThemeOverride, isFocused, drawHeaderCallback, prelightCells, drawCellCallback, highlightRegions, resizeCol, imageLoader, lastBlitData, hoverValues, hyperWrapping, hoverInfo, spriteManager, maxScaleFactor, hasAppendRow, touchMode, enqueue, renderStateProvider, getCellRenderer, renderStrategy, bufferACtx, bufferBCtx, damage, minimumCellWidth, } = arg;
+     if (width === 0 || height === 0)
+         return;
+     const doubleBuffer = renderStrategy === "double-buffer";
+-    const dpr = Math.min(maxScaleFactor, Math.ceil(window.devicePixelRatio ?? 1));
++    // TableMax patch (#853): the exact ratio, the backing stores in whole device pixels, shown
++    // one to one (their CSS size is device / ratio).
++    const dpr = (0, data_grid_lib_js_1.canvasPixelRatio)(maxScaleFactor);
++    const backingW = (0, data_grid_lib_js_1.canvasBackingSize)(width, dpr);
++    const backingH = (0, data_grid_lib_js_1.canvasBackingSize)(height, dpr);
+     // if we are double buffering we need to make sure we can blit. If we can't we need to redraw the whole thing
+-    const canBlit = renderStrategy !== "direct" && (0, data_grid_render_blit_js_1.computeCanBlit)(arg, lastArg);
++    // TableMax patch (#853): at a fractional ratio blitLastFrame copies whole device pixels only.
++    let canBlit = renderStrategy !== "direct" && (0, data_grid_render_blit_js_1.computeCanBlit)(arg, lastArg);
++    let resized = false;
+     const canvas = canvasCtx.canvas;
+-    if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
+-        canvas.width = width * dpr;
+-        canvas.height = height * dpr;
+-        canvas.style.width = width + "px";
+-        canvas.style.height = height + "px";
++    if (canvas.width !== backingW.device || canvas.height !== backingH.device) {
++        resized = true;
++        canvas.width = backingW.device;
++        canvas.height = backingH.device;
++        canvas.style.width = backingW.css + "px";
++        canvas.style.height = backingH.css + "px";
+     }
+     const overlayCanvas = headerCanvasCtx.canvas;
+     const totalHeaderHeight = enableGroups ? groupHeaderHeight + headerHeight : headerHeight;
+     const overlayHeight = totalHeaderHeight + 1; // border
+-    if (overlayCanvas.width !== width * dpr || overlayCanvas.height !== overlayHeight * dpr) {
+-        overlayCanvas.width = width * dpr;
+-        overlayCanvas.height = overlayHeight * dpr;
+-        overlayCanvas.style.width = width + "px";
+-        overlayCanvas.style.height = overlayHeight + "px";
++    const overlayH = (0, data_grid_lib_js_1.canvasBackingSize)(overlayHeight, dpr);
++    if (overlayCanvas.width !== backingW.device || overlayCanvas.height !== overlayH.device) {
++        resized = true;
++        overlayCanvas.width = backingW.device;
++        overlayCanvas.height = overlayH.device;
++        overlayCanvas.style.width = backingW.css + "px";
++        overlayCanvas.style.height = overlayH.css + "px";
+     }
+     const bufferA = bufferACtx.canvas;
+     const bufferB = bufferBCtx.canvas;
+-    if (doubleBuffer && (bufferA.width !== width * dpr || bufferA.height !== height * dpr)) {
+-        bufferA.width = width * dpr;
+-        bufferA.height = height * dpr;
++    if (doubleBuffer && (bufferA.width !== backingW.device || bufferA.height !== backingH.device)) {
++        resized = true;
++        bufferA.width = backingW.device;
++        bufferA.height = backingH.device;
+         if (lastBlitData.current !== undefined)
+             lastBlitData.current.aBufferScroll = undefined;
+     }
+-    if (doubleBuffer && (bufferB.width !== width * dpr || bufferB.height !== height * dpr)) {
+-        bufferB.width = width * dpr;
+-        bufferB.height = height * dpr;
++    if (doubleBuffer && (bufferB.width !== backingW.device || bufferB.height !== backingH.device)) {
++        resized = true;
++        bufferB.width = backingW.device;
++        bufferB.height = backingH.device;
+         if (lastBlitData.current !== undefined)
+             lastBlitData.current.bBufferScroll = undefined;
+     }
++    // TableMax patch (#853): a canvas resized this frame was cleared (to black: it is opaque). When
++    // only the ratio changed (same CSS size), the arguments are the same as last frame's: no blit,
++    // no early return, no partial (damage) redraw; draw everything.
++    if (resized) {
++        canBlit = false;
++        damage = undefined;
++    }
+     const last = lastBlitData.current;
+     if (canBlit === true &&
+         cellXOffset === last?.cellXOffset &&
+@@ -143,6 +164,14 @@ function drawGrid(arg, lastArg) {
+         }
+     }
+     const drawHeaderTexture = () => {
++        // TableMax patch (#853): the whole header canvas starts as the header background. At a
++        // fractional ratio the header fill and the line under it each cover part of a device pixel,
++        // and over the canvas's initial black that pixel comes out darker than the line.
++        overlayCtx.save();
++        overlayCtx.setTransform(1, 0, 0, 1, 0, 0);
++        overlayCtx.fillStyle = theme.bgHeader;
++        overlayCtx.fillRect(0, 0, overlayCtx.canvas.width, overlayCtx.canvas.height);
++        overlayCtx.restore();
+         (0, data_grid_render_header_js_1.drawGridHeaders)(overlayCtx, effectiveCols, enableGroups, hoverInfo, width, translateX, headerHeight, groupHeaderHeight, dragAndDropState, isResizing, selection, theme, spriteManager, hoverValues, verticalBorder, getGroupDetails, damage, drawHeaderCallback, touchMode);
+         (0, data_grid_render_lines_js_1.drawGridLines)(overlayCtx, effectiveCols, cellYOffset, translateX, translateY, width, height, undefined, undefined, groupHeaderHeight, totalHeaderHeight, getRowHeight, getRowThemeOverride, verticalBorder, freezeTrailingRows, rows, theme, true);
+         overlayCtx.beginPath();
+@@ -239,6 +268,8 @@ function drawGrid(arg, lastArg) {
+         const resizedCol = canBlit;
+         drawRegions = (0, data_grid_render_blit_js_1.blitResizedCol)(last, cellXOffset, cellYOffset, translateX, translateY, width, height, totalHeaderHeight, effectiveCols, resizedCol);
+     }
++    // TableMax patch (#853): whole device pixels (no blended seam along a region's edge).
++    drawRegions = (0, data_grid_lib_js_1.alignRegionsToDevicePixels)(drawRegions, dpr, width, height);
+     (0, data_grid_render_lines_js_1.overdrawStickyBoundaries)(targetCtx, effectiveCols, width, height, freezeTrailingRows, rows, verticalBorder, getRowHeight, theme);
+     const highlightRedraw = (0, data_grid_render_rings_js_1.drawHighlightRings)(targetCtx, width, height, cellXOffset, cellYOffset, translateX, translateY, mappedColumns, freezeColumns, headerHeight, groupHeaderHeight, rowHeight, freezeTrailingRows, rows, highlightRegions, theme);
+     // the overdraw may have nuked out our focus ring right edge.
+@@ -247,16 +278,21 @@ function drawGrid(arg, lastArg) {
+         : undefined;
+     targetCtx.fillStyle = theme.bgCell;
+     if (drawRegions.length > 0) {
+-        targetCtx.beginPath();
+-        for (const r of drawRegions) {
+-            targetCtx.rect(r.x, r.y, r.width, r.height);
+-        }
+-        targetCtx.clip();
++        // TableMax patch (#853): the clip in whole device pixels, outward (the last, partly painted
++        // pixel included), set in device space: scaled, its edges are a hair off whole pixels at a
++        // fractional ratio and it gets antialiased.
++        (0, data_grid_lib_js_1.clipToDevicePixels)(targetCtx, drawRegions, true);
+         targetCtx.fill();
+         targetCtx.beginPath();
+     }
+     else {
+-        targetCtx.fillRect(0, 0, width, height);
++        // TableMax patch (#853): the whole backing store, in device space. Its last row / column
++        // (rounded up to a whole pixel) is only partly covered by the grid: under that part the
++        // background shows, not the canvas's initial black.
++        const scaled = targetCtx.getTransform();
++        targetCtx.setTransform(1, 0, 0, 1, 0, 0);
++        targetCtx.fillRect(0, 0, targetCtx.canvas.width, targetCtx.canvas.height);
++        targetCtx.setTransform(scaled);
+     }
+     const spans = (0, data_grid_render_cells_js_1.drawCells)(targetCtx, effectiveCols, mappedColumns, height, totalHeaderHeight, translateX, translateY, cellYOffset, rows, getRowHeight, getCellContent, getGroupDetails, getRowThemeOverride, disabledRows, isFocused, drawFocus, freezeTrailingRows, hasAppendRow, drawRegions, damage, selection, prelightCells, highlightRegions, imageLoader, spriteManager, hoverValues, hoverInfo, drawCellCallback, hyperWrapping, theme, enqueue, renderStateProvider, getCellRenderer, overrideCursor, minimumCellWidth);
+     (0, data_grid_render_lines_js_1.drawBlanks)(targetCtx, effectiveCols, mappedColumns, width, height, totalHeaderHeight, translateX, translateY, cellYOffset, rows, getRowHeight, getRowThemeOverride, selection.rows, disabledRows, freezeTrailingRows, hasAppendRow, drawRegions, damage, theme);
+diff --git a/dist/cjs/internal/data-grid/render/data-grid-render.lines.js b/dist/cjs/internal/data-grid/render/data-grid-render.lines.js
+index 023082eb90917a4c62839dbd6f78f5d1f1908d79..dc54cc60beb0b231a67b34a47d538ab7f656b51a 100644
+--- a/dist/cjs/internal/data-grid/render/data-grid-render.lines.js
++++ b/dist/cjs/internal/data-grid/render/data-grid-render.lines.js
+@@ -99,8 +99,14 @@ const getMinMaxXY = (drawRegions, width, height) => {
+             minX = Math.min(minX, r.x - 1);
+             maxX = Math.max(maxX, r.x + r.width + 1);
+             minY = Math.min(minY, r.y - 1);
+-            maxY = Math.max(maxY, r.y + r.height + 1);
++            // TableMax patch (#853): + 1.5, not + 1: horizontal lines are kept up to maxY - 1, and at a
++            // fractional ratio a line up to half a pixel under a region still touches its last row.
++            maxY = Math.max(maxY, r.y + r.height + 1.5);
+         }
++        // TableMax patch (#853): never past the painted area, as in a full draw: the last device
++        // pixel is only partly painted, and a line drawn on past it would cover it fully.
++        maxX = Math.min(maxX, width);
++        maxY = Math.min(maxY, height);
+     }
+     return { minX, maxX, minY, maxY };
+ };
+diff --git a/dist/dts/index.d.ts b/dist/dts/index.d.ts
+index 7c032e28f9ba3852ab8b9e43a6cb7cfab1c36094..14b415717d5635e86640182288e2fe61c0a60b7e 100644
+--- a/dist/dts/index.d.ts
++++ b/dist/dts/index.d.ts
+@@ -13,7 +13,7 @@ export { ImageOverlayEditor } from "./internal/data-grid-overlay-editor/private/
+ export { default as MarkdownDiv } from "./internal/markdown-div/markdown-div.js";
+ export { GrowingEntry as TextCellEntry } from "./internal/growing-entry/growing-entry.js";
+ export { parseToRgba, withAlpha, blend, interpolateColors, getLuminance } from "./internal/data-grid/color-parser.js";
+-export { measureTextCached, getMiddleCenterBias, roundedPoly, roundedRect, drawTextCellExternal as drawTextCell, } from "./internal/data-grid/render/data-grid-lib.js";
++export { measureTextCached, getMiddleCenterBias, roundedPoly, roundedRect, drawTextCellExternal as drawTextCell, canvasPixelRatio, canvasBackingSize, } from "./internal/data-grid/render/data-grid-lib.js";
+ export { CellSet } from "./internal/data-grid/cell-set.js";
+ export { getDataEditorTheme as getDefaultTheme, useTheme } from "./common/styles.js";
+ export { useColumnSizer } from "./data-editor/use-column-sizer.js";
+diff --git a/dist/dts/internal/data-grid/render/data-grid-lib.d.ts b/dist/dts/internal/data-grid/render/data-grid-lib.d.ts
+index 807c0ecacacb1b96059402c1bd0b30d736fc2697..bc2e59339074795fc660ee29755f28e736eae06b 100644
+--- a/dist/dts/internal/data-grid/render/data-grid-lib.d.ts
++++ b/dist/dts/internal/data-grid/render/data-grid-lib.d.ts
+@@ -30,6 +30,13 @@ export declare function getEffectiveColumns(columns: readonly MappedGridColumn[]
+ export declare function getColumnIndexForX(targetX: number, effectiveColumns: readonly MappedGridColumn[], translateX?: number): number;
+ export declare function getRowIndexForY(targetY: number, height: number, hasGroups: boolean, headerHeight: number, groupHeaderHeight: number, rows: number, rowHeight: number | ((index: number) => number), cellYOffset: number, translateY: number, freezeTrailingRows: number): number | undefined;
+ /** @category Drawing */
++/** TableMax patch (#853): the window's exact device pixel ratio (1 when unusable), up to `maxScaleFactor`. */
++export declare function canvasPixelRatio(maxScaleFactor?: number): number;
++/** TableMax patch (#853): a canvas length in whole device pixels, and the CSS length that shows them one to one. */
++export declare function canvasBackingSize(css: number, ratio: number): {
++    device: number;
++    css: number;
++};
+ export declare function measureTextCached(s: string, ctx: CanvasRenderingContext2D, font?: string, baseline?: "middle" | "alphabetic"): TextMetrics;
+ export declare function getMeasuredTextCache(s: string, font: string): TextMetrics | undefined;
+ /** @category Drawing */
+diff --git a/dist/esm/index.js b/dist/esm/index.js
+index 34a94ffec10b1dd3e5545948d88cb7a2032a342c..3eaea8673278768daf3aad0809cb867fc96c5abb 100644
+--- a/dist/esm/index.js
++++ b/dist/esm/index.js
+@@ -3,7 +3,7 @@ export { ImageOverlayEditor } from "./internal/data-grid-overlay-editor/private/
+ export { default as MarkdownDiv } from "./internal/markdown-div/markdown-div.js";
+ export { GrowingEntry as TextCellEntry } from "./internal/growing-entry/growing-entry.js";
+ export { parseToRgba, withAlpha, blend, interpolateColors, getLuminance } from "./internal/data-grid/color-parser.js";
+-export { measureTextCached, getMiddleCenterBias, roundedPoly, roundedRect, drawTextCellExternal as drawTextCell, } from "./internal/data-grid/render/data-grid-lib.js";
++export { measureTextCached, getMiddleCenterBias, roundedPoly, roundedRect, drawTextCellExternal as drawTextCell, canvasPixelRatio, canvasBackingSize, } from "./internal/data-grid/render/data-grid-lib.js";
+ export { CellSet } from "./internal/data-grid/cell-set.js";
+ export { getDataEditorTheme as getDefaultTheme, useTheme } from "./common/styles.js";
+ export { useColumnSizer } from "./data-editor/use-column-sizer.js";
+diff --git a/dist/esm/internal/data-grid/data-grid-sprites.js b/dist/esm/internal/data-grid/data-grid-sprites.js
+index a18000e2833524c92f86126a1141c071036535c7..78d17cd772f854a912752fec63ca0d8fc5a1829d 100644
+--- a/dist/esm/internal/data-grid/data-grid-sprites.js
++++ b/dist/esm/internal/data-grid/data-grid-sprites.js
+@@ -1,4 +1,5 @@
+ import {} from "./sprites.js";
++import { canvasPixelRatio } from "./render/data-grid-lib.js";
+ function getColors(variant, theme) {
+     if (variant === "normal") {
+         return [theme.bgIconHeader, theme.fgIconHeader];
+@@ -22,7 +23,8 @@ export class SpriteManager {
+     }
+     drawSprite(sprite, variant, ctx, x, y, size, theme, alpha = 1) {
+         const [bgColor, fgColor] = getColors(variant, theme);
+-        const rSize = size * Math.ceil(window.devicePixelRatio);
++        // TableMax patch (#853): drawn at the exact ratio, like the canvas it goes on.
++        const rSize = Math.ceil(size * canvasPixelRatio());
+         const key = `${bgColor}_${fgColor}_${rSize}_${sprite}`;
+         let spriteCanvas = this.spriteMap.get(key);
+         if (spriteCanvas === undefined) {
+diff --git a/dist/esm/internal/data-grid/render/data-grid-lib.js b/dist/esm/internal/data-grid/render/data-grid-lib.js
+index 352a4506a9e2e79c10ce70bc8b887388810415a4..4c85c54fc0c752b740e7b88281855f3c0cd6ada8 100644
+--- a/dist/esm/internal/data-grid/render/data-grid-lib.js
++++ b/dist/esm/internal/data-grid/render/data-grid-lib.js
+@@ -613,4 +613,67 @@ export function computeBounds(col, row, width, height, groupHeaderHeight, totalH
+     }
+     return result;
+ }
++/**
++ * TableMax patch (#853): the pixel ratio of the grid's canvases is the window's exact
++ * `devicePixelRatio` (page zoom moves it: 1.3 at 130 %), up to `maxScaleFactor`. Rounding it UP,
++ * as Glide did, drew at 2× a canvas the compositor shows at 1.3×: resampled, its text looked
++ * pixelated.
++ */
++export function canvasPixelRatio(maxScaleFactor) {
++    const dpr = typeof window === "undefined" ? 1 : window.devicePixelRatio;
++    const ratio = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
++    return Math.min(maxScaleFactor ?? ratio, ratio);
++}
++/**
++ * TableMax patch (#853): clips to `rects` (CSS px, through the current transform) rounded to whole
++ * device pixels, outward or inward, and set in device space. A clip edge inside a device pixel is
++ * antialiased: what is drawn blends with what was there along it, so a partial redraw drifts
++ * from a fresh draw at a fractional ratio.
++ */
++export function clipToDevicePixels(ctx, rects, outward) {
++    const t = ctx.getTransform();
++    const lo = outward ? Math.floor : Math.ceil;
++    const hi = outward ? Math.ceil : Math.floor;
++    const eps = outward ? 1e-3 : -1e-3;
++    ctx.setTransform(1, 0, 0, 1, 0, 0);
++    ctx.beginPath();
++    for (const r of rects) {
++        const x0 = lo(t.a * r.x + t.e + eps);
++        const y0 = lo(t.d * r.y + t.f + eps);
++        const x1 = hi(t.a * (r.x + r.width) + t.e - eps);
++        const y1 = hi(t.d * (r.y + r.height) + t.f - eps);
++        if (x1 > x0 && y1 > y0)
++            ctx.rect(x0, y0, x1 - x0, y1 - y0);
++    }
++    ctx.clip();
++    ctx.setTransform(t);
++}
++/**
++ * TableMax patch (#853): redraw regions grown to whole device pixels. A region whose edge falls
++ * inside a device pixel is clipped with antialiasing, which blends the new drawing with the old
++ * one along that edge: a faint seam after a blit or a resize at a fractional ratio.
++ */
++export function alignRegionsToDevicePixels(regions, dpr, width, height) {
++    if (regions.length === 0)
++        return regions;
++    return regions.map((r) => {
++        const x0 = Math.floor(r.x * dpr + 1e-3);
++        const y0 = Math.floor(r.y * dpr + 1e-3);
++        // Not past the painted area: a line drawn to a region's end would cover the last, partly
++        // painted device pixel fully, where a fresh draw covers it in part.
++        const x1 = Math.min(Math.ceil((r.x + r.width) * dpr - 1e-3) / dpr, width);
++        const y1 = Math.min(Math.ceil((r.y + r.height) * dpr - 1e-3) / dpr, height);
++        return { x: x0 / dpr, y: y0 / dpr, width: Math.max(0, x1 - x0 / dpr), height: Math.max(0, y1 - y0 / dpr) };
++    });
++}
++/**
++ * TableMax patch (#853): the backing store of a canvas `css` CSS pixels long at `ratio`, in whole
++ * device pixels, and the CSS length that shows them one to one (`device / ratio`).
++ */
++export function canvasBackingSize(css, ratio) {
++    if (!(css > 0))
++        return { device: 0, css: 0 };
++    const device = Math.max(1, Math.round(css * ratio));
++    return { device, css: device / ratio };
++}
+ //# sourceMappingURL=data-grid-lib.js.map
+\ No newline at end of file
+diff --git a/dist/esm/internal/data-grid/render/data-grid-render.blit.js b/dist/esm/internal/data-grid/render/data-grid-render.blit.js
+index ecf93adc100dd70f721384b796f1cde0412f4584..8024c4499d00a33094399160668316c131b7f01d 100644
+--- a/dist/esm/internal/data-grid/render/data-grid-render.blit.js
++++ b/dist/esm/internal/data-grid/render/data-grid-render.blit.js
+@@ -4,6 +4,22 @@ import { deepEqual } from "../../../common/support.js";
+ import {} from "../data-grid-types.js";
+ import { getStickyWidth, getFreezeTrailingHeight } from "./data-grid-lib.js";
+ import { walkColumns } from "./data-grid-render.walk.js";
++/**
++ * TableMax patch (#853): a blit at a fractional ratio. Copies only whole device pixels of the
++ * span [s, s + len - trimEnd) to [d, d + len - trimEnd) (d - s is whole) and returns the slivers of
++ * the destination [d, d + len) left out, which the caller redraws.
++ */
++function alignedBlitSpan(s, d, len, trimEnd) {
++    const shift = Math.round(d - s);
++    const s0 = Math.ceil(s - 1e-3);
++    const s1 = Math.floor(s + len - trimEnd + 1e-3);
++    const slivers = [
++        [d, s0 + shift],
++        [s1 + shift, d + len],
++    ].filter(([a, b]) => b - a > 1e-3);
++    return { s0, len: Math.max(0, s1 - s0), d0: s0 + shift, slivers };
++}
++const isWholeDevicePixels = (v) => Math.abs(v - Math.round(v)) < 1e-9;
+ export function blitLastFrame(ctx, blitSource, blitSourceScroll, targetScroll, last, cellXOffset, cellYOffset, translateX, translateY, freezeTrailingRows, width, height, rows, totalHeaderHeight, dpr, mappedColumns, effectiveCols, getRowHeight, doubleBuffer) {
+     const drawRegions = [];
+     ctx.imageSmoothingEnabled = false;
+@@ -33,6 +49,14 @@ export function blitLastFrame(ctx, blitSource, blitSourceScroll, targetScroll, l
+     }
+     deltaX += translateX - last.translateX;
+     const stickyWidth = getStickyWidth(effectiveCols);
++    // TableMax patch (#853): a blit moves pixels by (CSS offset × ratio). When that is not a whole
++    // number of device pixels (exactly: 1e-6 px off already moves glyphs to another subpixel step), redraw all.
++    if (!isWholeDevicePixels(deltaX * dpr) || !isWholeDevicePixels(deltaY * dpr)) {
++        ctx.imageSmoothingEnabled = true;
++        return {
++            regions: [],
++        };
++    }
+     if (deltaX !== 0 && deltaY !== 0) {
+         return {
+             regions: [],
+@@ -114,21 +138,43 @@ export function blitLastFrame(ctx, blitSource, blitSourceScroll, targetScroll, l
+                 (targetScroll === undefined || blitSourceScroll?.[1] !== false)) {
+                 // When double buffering the freeze columns can be offset by a couple pixels vertically between the two
+                 // buffers. We don't want to redraw them so we need to make sure to copy them between the buffers.
+-                const w = stickyWidth * dpr;
+-                const h = height * dpr;
++                const w = Math.ceil(stickyWidth * dpr); // TableMax patch (#853): whole pixels
++                const h = Math.ceil(height * dpr);
+                 ctx.drawImage(blitSource, 0, 0, w, h, 0, 0, w, h);
+             }
+             if (freezeTrailingRowsHeight > 0 &&
+                 deltaX === 0 &&
+                 deltaY !== 0 &&
+                 (targetScroll === undefined || blitSourceScroll?.[0] !== false)) {
+-                const y = (height - freezeTrailingRowsHeight) * dpr;
+-                const w = width * dpr;
+-                const h = freezeTrailingRowsHeight * dpr;
++                const y = Math.floor((height - freezeTrailingRowsHeight) * dpr); // TableMax patch (#853): whole pixels
++                const w = Math.ceil(width * dpr);
++                const h = Math.ceil(freezeTrailingRowsHeight * dpr) + 1;
+                 ctx.drawImage(blitSource, 0, y, w, h, 0, y, w, h);
+             }
+         }
+-        ctx.drawImage(blitSource, args.sx, args.sy, args.sw, args.sh, args.dx, args.dy, args.dw, args.dh);
++        // TableMax patch (#853): whole device pixels only; the slivers left out are redrawn.
++        // A grid line within half a CSS px past the painted area is not drawn (Glide keeps lines
++        // up to the area's end), yet its stroke reaches into the last device pixels: at a fractional
++        // ratio, leave those pixels to the redraw rather than copy them without that line.
++        const trimEnd = Number.isInteger(dpr) ? 0 : 0.5 * dpr;
++        const spanX = alignedBlitSpan(args.sx, args.dx, args.sw, trimEnd);
++        const spanY = alignedBlitSpan(args.sy, args.dy, args.sh, trimEnd);
++        if (spanX.len > 0 && spanY.len > 0) {
++            ctx.drawImage(blitSource, spanX.s0, spanY.s0, spanX.len, spanY.len, spanX.d0, spanY.d0, spanX.len, spanY.len);
++        }
++        for (const [a, b] of spanX.slivers) {
++            const x0 = Math.floor(a / dpr) - 1;
++            drawRegions.push({ x: x0, y: 0, width: Math.ceil(b / dpr) + 1 - x0, height });
++        }
++        for (const [a, b] of spanY.slivers) {
++            const y0 = Math.floor(a / dpr) - 1;
++            drawRegions.push({ x: 0, y: y0, width, height: Math.ceil(b / dpr) + 1 - y0 });
++        }
++        // TableMax patch (#853): the sticky columns' boundary line is drawn again over the copy
++        // (overdrawStickyBoundaries); off whole pixels that darkens it. Redraw it once instead.
++        if (stickyWidth > 0 && !Number.isInteger(dpr)) {
++            drawRegions.push({ x: stickyWidth - 2, y: 0, width: 4, height });
++        }
+         ctx.scale(dpr, dpr);
+     }
+     ctx.imageSmoothingEnabled = true;
+diff --git a/dist/esm/internal/data-grid/render/data-grid-render.cells.js b/dist/esm/internal/data-grid/render/data-grid-render.cells.js
+index 0f08841e6dd276040068b9221a8629c517c8ab00..ec5a451b8e39f2b4a68c937ba2ac4e3753ee9feb 100644
+--- a/dist/esm/internal/data-grid/render/data-grid-render.cells.js
++++ b/dist/esm/internal/data-grid/render/data-grid-render.cells.js
+@@ -2,7 +2,7 @@
+ /* eslint-disable unicorn/no-for-loop */
+ import { CompactSelection, GridColumnIcon, GridCellKind, isInnerOnlyCell, } from "../data-grid-types.js";
+ import { CellSet } from "../cell-set.js";
+-import { cellIsSelected, cellIsInRange, getFreezeTrailingHeight, drawLastUpdateUnderlay, } from "./data-grid-lib.js";
++import { cellIsSelected, cellIsInRange, clipToDevicePixels, getFreezeTrailingHeight, drawLastUpdateUnderlay, } from "./data-grid-lib.js";
+ import { mergeAndRealizeTheme } from "../../../common/styles.js";
+ import { blend } from "../color-parser.js";
+ import { intersectRect } from "../../../common/math.js";
+@@ -228,9 +228,9 @@ export function drawCells(ctx, effectiveColumns, allColumns, height, totalHeader
+                 if (h !== rh - 1 || cellX + 1 <= clipX) {
+                     didDamageClip = true;
+                     ctx.save();
+-                    ctx.beginPath();
+-                    ctx.rect(cellX + 1, top, cellWidth - 1, h);
+-                    ctx.clip();
++                    // TableMax patch (#853): inward to whole device pixels: the cell's own pixels only,
++                    // none it shares with a grid line (which this redraw does not draw again).
++                    clipToDevicePixels(ctx, [{ x: cellX + 1, y: top, width: cellWidth - 1, height: h }], false);
+                 }
+                 // we also need to make sure to wipe the contents. Since the fill can do that lets repurpose
+                 // that call to avoid an extra draw call.
+diff --git a/dist/esm/internal/data-grid/render/data-grid-render.js b/dist/esm/internal/data-grid/render/data-grid-render.js
+index cb74d4b15c17c54858a9ae5df0a20cd8d412e0c1..db2231f9cb5fb895b1d9811e678427becc4086ab 100644
+--- a/dist/esm/internal/data-grid/render/data-grid-render.js
++++ b/dist/esm/internal/data-grid/render/data-grid-render.js
+@@ -2,7 +2,7 @@
+ /* eslint-disable unicorn/no-for-loop */
+ import {} from "../data-grid-types.js";
+ import { CellSet } from "../cell-set.js";
+-import { getEffectiveColumns, rectBottomRight } from "./data-grid-lib.js";
++import { alignRegionsToDevicePixels, canvasBackingSize, canvasPixelRatio, clipToDevicePixels, getEffectiveColumns, rectBottomRight } from "./data-grid-lib.js";
+ import { blend } from "../color-parser.js";
+ import { assert } from "../../../common/support.js";
+ import { walkColumns, walkGroups, walkRowsInCol } from "./data-grid-render.walk.js";
+@@ -24,7 +24,9 @@ import { drawHighlightRings, drawFillHandle, drawColumnResizeOutline } from "./d
+ function clipHeaderDamage(ctx, effectiveColumns, width, groupHeaderHeight, totalHeaderHeight, translateX, translateY, cellYOffset, damage) {
+     if (damage === undefined || damage.size === 0)
+         return;
+-    ctx.beginPath();
++    // TableMax patch (#853): the rects are clipped in whole device pixels, inward (see clipToDevicePixels):
++    // the pixels a column header shares with a separator keep what the last full draw put there.
++    const rects = [];
+     walkGroups(effectiveColumns, width, translateX, groupHeaderHeight, (span, _group, x, y, w, h) => {
+         const hasItemInSpan = damage.hasItemInRectangle({
+             x: span[0],
+@@ -33,7 +35,7 @@ function clipHeaderDamage(ctx, effectiveColumns, width, groupHeaderHeight, total
+             height: 1,
+         });
+         if (hasItemInSpan) {
+-            ctx.rect(x, y, w, h);
++            rects.push({ x, y, width: w, height: h });
+         }
+     });
+     walkColumns(effectiveColumns, cellYOffset, translateX, translateY, totalHeaderHeight, (c, drawX, _colDrawY, clipX) => {
+@@ -41,10 +43,10 @@ function clipHeaderDamage(ctx, effectiveColumns, width, groupHeaderHeight, total
+         const finalX = drawX + diff + 1;
+         const finalWidth = c.width - diff - 1;
+         if (damage.has([c.sourceIndex, -1])) {
+-            ctx.rect(finalX, groupHeaderHeight, finalWidth, totalHeaderHeight - groupHeaderHeight);
++            rects.push({ x: finalX, y: groupHeaderHeight, width: finalWidth, height: totalHeaderHeight - groupHeaderHeight });
+         }
+     });
+-    ctx.clip();
++    clipToDevicePixels(ctx, rects, false);
+ }
+ function getLastRow(effectiveColumns, height, totalHeaderHeight, translateX, translateY, cellYOffset, rows, getRowHeight, freezeTrailingRows, hasAppendRow) {
+     let result = 0;
+@@ -59,43 +61,62 @@ function getLastRow(effectiveColumns, height, totalHeaderHeight, translateX, tra
+     return result;
+ }
+ export function drawGrid(arg, lastArg) {
+-    const { canvasCtx, headerCanvasCtx, width, height, cellXOffset, cellYOffset, translateX, translateY, mappedColumns, enableGroups, freezeColumns, dragAndDropState, theme, drawFocus, headerHeight, groupHeaderHeight, disabledRows, rowHeight, verticalBorder, overrideCursor, isResizing, selection, fillHandle, freezeTrailingRows, rows, getCellContent, getGroupDetails, getRowThemeOverride, isFocused, drawHeaderCallback, prelightCells, drawCellCallback, highlightRegions, resizeCol, imageLoader, lastBlitData, hoverValues, hyperWrapping, hoverInfo, spriteManager, maxScaleFactor, hasAppendRow, touchMode, enqueue, renderStateProvider, getCellRenderer, renderStrategy, bufferACtx, bufferBCtx, damage, minimumCellWidth, } = arg;
++    // TableMax patch (#853): `let`: `damage` is dropped when a canvas was resized (below).
++    let { canvasCtx, headerCanvasCtx, width, height, cellXOffset, cellYOffset, translateX, translateY, mappedColumns, enableGroups, freezeColumns, dragAndDropState, theme, drawFocus, headerHeight, groupHeaderHeight, disabledRows, rowHeight, verticalBorder, overrideCursor, isResizing, selection, fillHandle, freezeTrailingRows, rows, getCellContent, getGroupDetails, getRowThemeOverride, isFocused, drawHeaderCallback, prelightCells, drawCellCallback, highlightRegions, resizeCol, imageLoader, lastBlitData, hoverValues, hyperWrapping, hoverInfo, spriteManager, maxScaleFactor, hasAppendRow, touchMode, enqueue, renderStateProvider, getCellRenderer, renderStrategy, bufferACtx, bufferBCtx, damage, minimumCellWidth, } = arg;
+     if (width === 0 || height === 0)
+         return;
+     const doubleBuffer = renderStrategy === "double-buffer";
+-    const dpr = Math.min(maxScaleFactor, Math.ceil(window.devicePixelRatio ?? 1));
++    // TableMax patch (#853): the exact ratio, the backing stores in whole device pixels, shown
++    // one to one (their CSS size is device / ratio).
++    const dpr = canvasPixelRatio(maxScaleFactor);
++    const backingW = canvasBackingSize(width, dpr);
++    const backingH = canvasBackingSize(height, dpr);
+     // if we are double buffering we need to make sure we can blit. If we can't we need to redraw the whole thing
+-    const canBlit = renderStrategy !== "direct" && computeCanBlit(arg, lastArg);
++    // TableMax patch (#853): at a fractional ratio blitLastFrame copies whole device pixels only.
++    let canBlit = renderStrategy !== "direct" && computeCanBlit(arg, lastArg);
++    let resized = false;
+     const canvas = canvasCtx.canvas;
+-    if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
+-        canvas.width = width * dpr;
+-        canvas.height = height * dpr;
+-        canvas.style.width = width + "px";
+-        canvas.style.height = height + "px";
++    if (canvas.width !== backingW.device || canvas.height !== backingH.device) {
++        resized = true;
++        canvas.width = backingW.device;
++        canvas.height = backingH.device;
++        canvas.style.width = backingW.css + "px";
++        canvas.style.height = backingH.css + "px";
+     }
+     const overlayCanvas = headerCanvasCtx.canvas;
+     const totalHeaderHeight = enableGroups ? groupHeaderHeight + headerHeight : headerHeight;
+     const overlayHeight = totalHeaderHeight + 1; // border
+-    if (overlayCanvas.width !== width * dpr || overlayCanvas.height !== overlayHeight * dpr) {
+-        overlayCanvas.width = width * dpr;
+-        overlayCanvas.height = overlayHeight * dpr;
+-        overlayCanvas.style.width = width + "px";
+-        overlayCanvas.style.height = overlayHeight + "px";
++    const overlayH = canvasBackingSize(overlayHeight, dpr);
++    if (overlayCanvas.width !== backingW.device || overlayCanvas.height !== overlayH.device) {
++        resized = true;
++        overlayCanvas.width = backingW.device;
++        overlayCanvas.height = overlayH.device;
++        overlayCanvas.style.width = backingW.css + "px";
++        overlayCanvas.style.height = overlayH.css + "px";
+     }
+     const bufferA = bufferACtx.canvas;
+     const bufferB = bufferBCtx.canvas;
+-    if (doubleBuffer && (bufferA.width !== width * dpr || bufferA.height !== height * dpr)) {
+-        bufferA.width = width * dpr;
+-        bufferA.height = height * dpr;
++    if (doubleBuffer && (bufferA.width !== backingW.device || bufferA.height !== backingH.device)) {
++        resized = true;
++        bufferA.width = backingW.device;
++        bufferA.height = backingH.device;
+         if (lastBlitData.current !== undefined)
+             lastBlitData.current.aBufferScroll = undefined;
+     }
+-    if (doubleBuffer && (bufferB.width !== width * dpr || bufferB.height !== height * dpr)) {
+-        bufferB.width = width * dpr;
+-        bufferB.height = height * dpr;
++    if (doubleBuffer && (bufferB.width !== backingW.device || bufferB.height !== backingH.device)) {
++        resized = true;
++        bufferB.width = backingW.device;
++        bufferB.height = backingH.device;
+         if (lastBlitData.current !== undefined)
+             lastBlitData.current.bBufferScroll = undefined;
+     }
++    // TableMax patch (#853): a canvas resized this frame was cleared (to black: it is opaque). When
++    // only the ratio changed (same CSS size), the arguments are the same as last frame's: no blit,
++    // no early return, no partial (damage) redraw; draw everything.
++    if (resized) {
++        canBlit = false;
++        damage = undefined;
++    }
+     const last = lastBlitData.current;
+     if (canBlit === true &&
+         cellXOffset === last?.cellXOffset &&
+@@ -144,6 +165,14 @@ export function drawGrid(arg, lastArg) {
+         }
+     }
+     const drawHeaderTexture = () => {
++        // TableMax patch (#853): the whole header canvas starts as the header background. At a
++        // fractional ratio the header fill and the line under it each cover part of a device pixel,
++        // and over the canvas's initial black that pixel comes out darker than the line.
++        overlayCtx.save();
++        overlayCtx.setTransform(1, 0, 0, 1, 0, 0);
++        overlayCtx.fillStyle = theme.bgHeader;
++        overlayCtx.fillRect(0, 0, overlayCtx.canvas.width, overlayCtx.canvas.height);
++        overlayCtx.restore();
+         drawGridHeaders(overlayCtx, effectiveCols, enableGroups, hoverInfo, width, translateX, headerHeight, groupHeaderHeight, dragAndDropState, isResizing, selection, theme, spriteManager, hoverValues, verticalBorder, getGroupDetails, damage, drawHeaderCallback, touchMode);
+         drawGridLines(overlayCtx, effectiveCols, cellYOffset, translateX, translateY, width, height, undefined, undefined, groupHeaderHeight, totalHeaderHeight, getRowHeight, getRowThemeOverride, verticalBorder, freezeTrailingRows, rows, theme, true);
+         overlayCtx.beginPath();
+@@ -240,6 +269,8 @@ export function drawGrid(arg, lastArg) {
+         const resizedCol = canBlit;
+         drawRegions = blitResizedCol(last, cellXOffset, cellYOffset, translateX, translateY, width, height, totalHeaderHeight, effectiveCols, resizedCol);
+     }
++    // TableMax patch (#853): whole device pixels (no blended seam along a region's edge).
++    drawRegions = alignRegionsToDevicePixels(drawRegions, dpr, width, height);
+     overdrawStickyBoundaries(targetCtx, effectiveCols, width, height, freezeTrailingRows, rows, verticalBorder, getRowHeight, theme);
+     const highlightRedraw = drawHighlightRings(targetCtx, width, height, cellXOffset, cellYOffset, translateX, translateY, mappedColumns, freezeColumns, headerHeight, groupHeaderHeight, rowHeight, freezeTrailingRows, rows, highlightRegions, theme);
+     // the overdraw may have nuked out our focus ring right edge.
+@@ -248,16 +279,21 @@ export function drawGrid(arg, lastArg) {
+         : undefined;
+     targetCtx.fillStyle = theme.bgCell;
+     if (drawRegions.length > 0) {
+-        targetCtx.beginPath();
+-        for (const r of drawRegions) {
+-            targetCtx.rect(r.x, r.y, r.width, r.height);
+-        }
+-        targetCtx.clip();
++        // TableMax patch (#853): the clip in whole device pixels, outward (the last, partly painted
++        // pixel included), set in device space: scaled, its edges are a hair off whole pixels at a
++        // fractional ratio and it gets antialiased.
++        clipToDevicePixels(targetCtx, drawRegions, true);
+         targetCtx.fill();
+         targetCtx.beginPath();
+     }
+     else {
+-        targetCtx.fillRect(0, 0, width, height);
++        // TableMax patch (#853): the whole backing store, in device space. Its last row / column
++        // (rounded up to a whole pixel) is only partly covered by the grid: under that part the
++        // background shows, not the canvas's initial black.
++        const scaled = targetCtx.getTransform();
++        targetCtx.setTransform(1, 0, 0, 1, 0, 0);
++        targetCtx.fillRect(0, 0, targetCtx.canvas.width, targetCtx.canvas.height);
++        targetCtx.setTransform(scaled);
+     }
+     const spans = drawCells(targetCtx, effectiveCols, mappedColumns, height, totalHeaderHeight, translateX, translateY, cellYOffset, rows, getRowHeight, getCellContent, getGroupDetails, getRowThemeOverride, disabledRows, isFocused, drawFocus, freezeTrailingRows, hasAppendRow, drawRegions, damage, selection, prelightCells, highlightRegions, imageLoader, spriteManager, hoverValues, hoverInfo, drawCellCallback, hyperWrapping, theme, enqueue, renderStateProvider, getCellRenderer, overrideCursor, minimumCellWidth);
+     drawBlanks(targetCtx, effectiveCols, mappedColumns, width, height, totalHeaderHeight, translateX, translateY, cellYOffset, rows, getRowHeight, getRowThemeOverride, selection.rows, disabledRows, freezeTrailingRows, hasAppendRow, drawRegions, damage, theme);
+diff --git a/dist/esm/internal/data-grid/render/data-grid-render.lines.js b/dist/esm/internal/data-grid/render/data-grid-render.lines.js
+index 4d2fc07fad5fd99357604f2684387ee661b25dbd..36ffd2bb0948ac134f78188a487883861feb942a 100644
+--- a/dist/esm/internal/data-grid/render/data-grid-render.lines.js
++++ b/dist/esm/internal/data-grid/render/data-grid-render.lines.js
+@@ -96,8 +96,14 @@ const getMinMaxXY = (drawRegions, width, height) => {
+             minX = Math.min(minX, r.x - 1);
+             maxX = Math.max(maxX, r.x + r.width + 1);
+             minY = Math.min(minY, r.y - 1);
+-            maxY = Math.max(maxY, r.y + r.height + 1);
++            // TableMax patch (#853): + 1.5, not + 1: horizontal lines are kept up to maxY - 1, and at a
++            // fractional ratio a line up to half a pixel under a region still touches its last row.
++            maxY = Math.max(maxY, r.y + r.height + 1.5);
+         }
++        // TableMax patch (#853): never past the painted area, as in a full draw: the last device
++        // pixel is only partly painted, and a line drawn on past it would cover it fully.
++        maxX = Math.min(maxX, width);
++        maxY = Math.min(maxY, height);
+     }
+     return { minX, maxX, minY, maxY };
+ };

@@ -18,6 +18,7 @@ pub mod export;
 pub mod file;
 pub mod formats;
 pub mod image;
+pub mod import;
 pub mod jobs;
 
 use std::sync::Arc;

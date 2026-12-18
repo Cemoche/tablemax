@@ -109,6 +109,8 @@ pub struct HostKeySettings {
     pub global_files: Option<Vec<PathBuf>>,
     /// `HostKeyAlias`: the name the key is looked up and stored under.
     pub alias: Option<String>,
+    /// `HostKeyAlgorithms` as written (`ssh::config::restrict_host_key_algorithms`).
+    pub algorithms: Option<String>,
 }
 
 /// Paths only, no secret: `Clone` (and no `Debug` needed).

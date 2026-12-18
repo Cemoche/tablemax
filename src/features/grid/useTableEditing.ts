@@ -3,7 +3,7 @@ import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import type { EditValue, ObjectRef, ResultSet } from "../../lib/types";
-import { usePendingChanges } from "../../stores/pendingChanges";
+import { noteTableIdentity, usePendingChanges } from "../../stores/pendingChanges";
 import { effectiveShortcut } from "../../lib/keymap";
 import { useSettings } from "../../stores/settings";
 import { useTabDatabaseLock } from "../../stores/workspaces";
@@ -76,6 +76,12 @@ interface Args {
  */
 export function useTableEditing({ workspaceId, tabId, object, result, reload, caps }: Args) {
   const { info, error: infoError } = useTableInfo(workspaceId, object);
+  // Which table the rows on screen belong to (#791): the identity read with this page, just
+  // before its rows. The first change made on it binds it.
+  useEffect(() => {
+    noteTableIdentity(tabId, object, result?.tableIdentity ?? null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tabId, object.schema, object.name, result]);
   const pending = usePendingChanges((s) => s.tabs[tabId]);
   const count = usePendingChanges((s) => s.count(tabId));
   const rowCount = usePendingChanges((s) => s.rowCount(tabId));

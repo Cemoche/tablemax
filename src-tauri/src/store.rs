@@ -261,6 +261,18 @@ const MIGRATIONS: &[&str] = &[
          shown INTEGER NOT NULL DEFAULT 0,
          rebuilt_host TEXT
      );",
+    // 6: the keyring sweep (`keyring_sweep.rs`, #850): when it last ran and where the next run starts (one row), and the
+    // ids of connections deleted (or never saved) whose keyring entries may remain. Ids only,
+    // never a secret.
+    "CREATE TABLE IF NOT EXISTS keyring_sweep(
+         id INTEGER PRIMARY KEY CHECK (id = 1),
+         swept_at INTEGER NOT NULL,
+         cursor TEXT
+     );
+     CREATE TABLE IF NOT EXISTS keyring_leftovers(
+         connection_id TEXT PRIMARY KEY,
+         noted_at INTEGER NOT NULL
+     );",
 ];
 
 /// The `user_version` the migrations bring `app.db` to.
@@ -1465,6 +1477,16 @@ fn keeps_in_keyring(prev: &ConnectionConfig, kind: SecretKind) -> bool {
     }
 }
 
+/// Whether the row `cfg` uses an entry of `kind` in the keyring, strictly: only the secret of
+/// its own SSH auth method counts, where [`keeps_in_keyring`] also tolerates the other one
+/// (a save cleans that one up). What the keyring sweep (`keyring_sweep.rs`) never deletes.
+pub(crate) fn owns_in_keyring(cfg: &ConnectionConfig, kind: SecretKind) -> bool {
+    match kind {
+        SecretKind::DbPassword => keeps_in_keyring(cfg, kind),
+        _ => cfg.ssh.as_ref().is_some_and(|s| s.secret_mode == PasswordMode::Keyring && s.secret_kind() == Some(kind)),
+    }
+}
+
 /// Saves `cfg` (assigning an id when empty), its DB password per `password_mode` and
 /// its SSH secret per `ssh.secret_mode` (`SshPassword` for password auth,
 /// `SshPassphrase` for key auth; the other kind is removed, and both are removed
@@ -1548,6 +1570,8 @@ pub fn save_connection(
         }
     };
     let may_hold = |kind: SecretKind| stored.as_ref().is_none_or(|prev| keeps_in_keyring(prev, kind));
+    // What the next connect would really use (the wording of a restore that left a typed entry).
+    let owns = |kind: SecretKind| stored.as_ref().is_none_or(|prev| owns_in_keyring(prev, kind));
     if !fresh
         && (keeps_db || keeps_ssh)
         && let Some(stored) = &stored
@@ -1615,13 +1639,22 @@ pub fn save_connection(
             // Only the writes that took place are undone: a refused write left its entry
             // as it was (each backend replaces or removes an entry in one call that takes
             // effect or not), so it is not touched, never removed.
-            Err(e) => return Err(previous.restore(secrets, &done, fresh, e)),
+            // A write that timed out may still take effect when the keyring answers (#386):
+            // its id goes to the sweep too, row or no row.
+            Err(e) => {
+                if e.keyring == Some(crate::error::KeyringUnanswered::TimedOut) {
+                    crate::keyring_sweep::note_leftover(store, &cfg.id, crate::updates::now_ms());
+                }
+                note_unsaved(store, &cfg.id, fresh, &done);
+                return Err(previous.restore(secrets, &done, fresh, &owns, e));
+            }
         }
     }
     // Saved from its form: a connection the repair rebuilt was checked (#483); the row and
     // that flag go in one transaction.
     if let Err(e) = store.upsert_checked(&cfg) {
-        return Err(previous.restore(secrets, &done, fresh, e));
+        note_unsaved(store, &cfg.id, fresh, &done);
+        return Err(previous.restore(secrets, &done, fresh, &owns, e));
     }
     Ok(cfg)
 }
@@ -1704,10 +1737,19 @@ impl PreviousSecrets {
 
     /// Puts back the entry of each write in `done` (kind, `true` for a set, `false` for a
     /// removal), the writes that took place before the save failed with `cause`; no other
-    /// entry is touched. Returns the error to report: `cause` itself when every entry is as
+    /// entry is touched. `may_hold` says whether the row, which a failed save leaves as it was,
+    /// may hold a secret of that kind: only then does a typed value left in the keyring get
+    /// used by the next connect; otherwise the keyring sweep removes it (#850). Returns the error to report: `cause` itself when every entry is as
     /// before (or for a new connection, which has no row to use them), else a Secret error
     /// that says, per secret, what the keyring holds now. Names secrets, never values.
-    fn restore(&self, secrets: &dyn SecretStore, done: &[(SecretKind, bool)], fresh: bool, cause: AppError) -> AppError {
+    fn restore(
+        &self,
+        secrets: &dyn SecretStore,
+        done: &[(SecretKind, bool)],
+        fresh: bool,
+        may_hold: &dyn Fn(SecretKind) -> bool,
+        cause: AppError,
+    ) -> AppError {
         let mut said: Vec<String> = Vec::new();
         for (kind, was_set) in done {
             let key = SecretKey::new(self.id.clone(), *kind);
@@ -1733,8 +1775,11 @@ impl PreviousSecrets {
                 Restored::Removed => said.push(format!(
                     "the saved {name} of this connection could not be put back in the system keyring and was removed: type it again at the next connect"
                 )),
+                Restored::TypedLeft if may_hold(*kind) => said.push(format!(
+                    "the {name} of this connection could not be put back in the system keyring as it was: it now holds the {name} you just typed, which the next connect will send with the previous settings; open the connection's settings and save it again with the right {name}, or switch it to ask every time"
+                )),
                 Restored::TypedLeft => said.push(format!(
-                    "the {name} of this connection could not be put back in the system keyring as it was: it now holds the {name} you just typed, which the next connect will send with the previous settings; open the connection's settings and save it again, or switch it to ask every time"
+                    "the {name} of this connection could not be put back in the system keyring as it was: the {name} you just typed was left there. This connection does not use it (its settings are unchanged); the next cleanup of the system keyring removes it, or you can remove it in your system keyring manager"
                 )),
             }
         }
@@ -1742,6 +1787,14 @@ impl PreviousSecrets {
             return cause;
         }
         AppError::new(ErrorKind::Secret, format!("{}; {}", cause.message, said.join("; ")))
+    }
+}
+
+/// A new connection whose save failed after writing the keyring has no row: its id is kept for
+/// the keyring sweep, in case the restore could not remove what was written (#850).
+fn note_unsaved(store: &ConnectionStore, id: &str, fresh: bool, done: &[(SecretKind, bool)]) {
+    if fresh && !done.is_empty() {
+        crate::keyring_sweep::note_leftover(store, id, crate::updates::now_ms());
     }
 }
 
@@ -1769,12 +1822,17 @@ pub fn delete_connection(
             first_err.get_or_insert(e);
         }
     }
+    let left_behind = first_err.is_some();
     if let Some(e) = first_err
         && holds_secret
     {
         return Err(e);
     }
     store.delete(id)?;
+    // A removal that failed leaves an entry no row accounts for: the sweep retries it (#850).
+    if left_behind {
+        crate::keyring_sweep::note_leftover(store, id, crate::updates::now_ms());
+    }
     Ok(())
 }
 
@@ -2148,6 +2206,28 @@ mod tests {
         assert!(!message.contains("type it again"), "the next connect will not ask: {message}");
     }
 
+    /// #850: Ask -> Keyring whose row write fails and whose typed password cannot be removed:
+    /// the row stays Ask, so nothing uses the entry; the message does not tell the user to save
+    /// again (that no longer cleans it), it says it is left and will be removed.
+    #[test]
+    fn a_typed_password_left_for_a_row_that_does_not_use_it_is_said_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = Flaky::default();
+        let saved = save_connection(&store, &sec, cfg("a", PasswordMode::Ask), None, None).unwrap();
+        refuse_row_writes(&store);
+        let mut edited = saved.clone();
+        edited.password_mode = PasswordMode::Keyring;
+        // Writes: the typed password (kept), then its removal during the restore (refused).
+        sec.script(&[true, false]);
+        let message = save_connection(&store, &sec, edited, Some("new-db".into()), None).unwrap_err().message;
+        assert_eq!(sec.value(&saved.id, SecretKind::DbPassword).as_deref(), Some("new-db"));
+        assert!(!message.contains("new-db"), "no value: {message}");
+        assert!(!message.contains("save it again"), "{message}");
+        assert!(!message.contains("next connect will send"), "the row does not use it: {message}");
+        assert!(message.contains("next cleanup") && message.contains("keyring manager"), "{message}");
+    }
+
     #[test]
     fn an_unreadable_previous_secret_does_not_block_a_save() {
         let dir = tempfile::tempdir().unwrap();
@@ -2359,6 +2439,28 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    /// A keyring write that timed out may still take effect (#386): the sweep gets its id,
+    /// for a new connection (no row) as for a saved one.
+    #[test]
+    fn a_timed_out_keyring_write_is_noted_for_the_sweep() {
+        use crate::secrets::{BoundedSecretStore, testing::GatedSecretStore};
+        use std::sync::Arc;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let gate = Arc::new(GatedSecretStore::new());
+        gate.close();
+        let sec = BoundedSecretStore::with_timeouts(gate.clone(), Duration::from_millis(50), Duration::from_millis(50));
+        let err = save_connection(&store, &sec, cfg("x", PasswordMode::Keyring), Some("tablemax".into()), None).unwrap_err();
+        assert_eq!(err.keyring, Some(crate::error::KeyringUnanswered::TimedOut));
+        assert!(store.list().unwrap().is_empty());
+        let noted: i64 = store
+            .with_conn(|c| c.query_row("SELECT COUNT(*) FROM keyring_leftovers", [], |r| r.get(0)).map_err(|e| AppError::new(ErrorKind::Io, e.to_string())))
+            .unwrap();
+        assert_eq!(noted, 1);
+        gate.open();
     }
 
     #[test]
