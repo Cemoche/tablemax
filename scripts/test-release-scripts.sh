@@ -1897,6 +1897,19 @@ elif [[ "${GITHUB_ACTIONS:-}" == true ]]; then
 else
   echo "skip - update-e2e.ps1 argument tests (no pwsh here; CI runs them)"
 fi
+# Issue #876: no unbounded wait in the Windows script, and the workflow ends a hung job.
+if ! grep -n -E 'Start-Process[^#]*-Wait|\.WaitForExit\(\)' "$E2E_PS" >/dev/null; then
+  ok "update-e2e.ps1: no Start-Process -Wait and no WaitForExit() without a timeout"
+else
+  fail "update-e2e.ps1: no Start-Process -Wait and no WaitForExit() without a timeout"
+fi
+for needle in 'ScriptDeadline' 'Show-Running' 'Stop-Leftovers' 'Start-Transcript'; do
+  if grep -q "$needle" "$E2E_PS"; then ok "update-e2e.ps1 has: $needle"; else fail "update-e2e.ps1 has: $needle"; fi
+done
+for needle in 'if: always()' 'Kill leftover TableMax' 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9' \
+  'update-e2e-transcript.txt'; do
+  if grep -qF "$needle" "$ROOT/.github/workflows/update-e2e.yml"; then ok "update-e2e.yml has: $needle"; else fail "update-e2e.yml has: $needle"; fi
+done
 e2e_jobs="$(sed -n '/^jobs:/,$p' "$ROOT/.github/workflows/update-e2e.yml")"
 for needle in 'runs-on: windows-latest' 'build 0.0.1 nsis' 'scripts/update-e2e.ps1' 'runs-on: macos-latest' \
   'build 0.0.1 app' 'update-e2e.sh run-macos \' 'update-e2e.sh run-macos-refused' 'needs.macos.result'; do

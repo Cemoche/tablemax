@@ -476,8 +476,11 @@ test("a required column left unmapped is said and Import is off", async () => {
 test("Escape closes only the top dialog", async () => {
   const user = userEvent.setup();
   const { onClose, view } = await opened();
+  // Same tree as `dialog()` plus a dialog above it: the import window stays mounted (a
+  // remount would open it again, on top).
   view.rerender(
     <>
+      <button type="button">outside</button>
       <ImportCsvDialog request={{ workspaceId: "w", object: orders }} onClose={onClose} />
       <Above />
     </>,

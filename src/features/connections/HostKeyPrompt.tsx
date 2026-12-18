@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef } from "react";
+import { useId, useRef } from "react";
 import { strings } from "../../lib/strings";
 import { useModalFocus } from "../../lib/useModalFocus";
 
@@ -17,17 +17,7 @@ export function HostKeyPrompt({ host, fingerprint, onTrust, onCancel }: Props) {
   const titleId = useId();
   const hostId = useId();
   const explainId = useId();
-  useModalFocus(ref);
-  useEffect(() => {
-    // Taken (preventDefault): the connection form behind does not close on the same press.
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.preventDefault();
-      onCancel();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onCancel]);
+  useModalFocus(ref, undefined, onCancel);
   return (
     <div className="fixed inset-0 z-confirm flex items-center justify-center bg-bg/70">
       <div

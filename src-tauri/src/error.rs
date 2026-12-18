@@ -58,6 +58,19 @@ pub struct AppError {
     /// Never serialized: the frontend branches on `kind`.
     #[serde(skip)]
     pub sqlstate: Option<String>,
+    /// Set by `secrets::BoundedSecretStore` only (#386): why a keyring call has no answer.
+    /// For the backend only (a timed-out write may still take effect). Never serialized.
+    #[serde(skip)]
+    pub keyring: Option<KeyringUnanswered>,
+}
+
+/// Why a keyring call has no answer (#386).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyringUnanswered {
+    /// Sent, and the keyring did not answer in time: it may still take effect.
+    TimedOut,
+    /// Not sent: an earlier call is still unanswered. Nothing changed.
+    NotTried,
 }
 
 impl AppError {
@@ -70,7 +83,14 @@ impl AppError {
             offending: None,
             code: None,
             sqlstate: None,
+            keyring: None,
         }
+    }
+
+    /// The same error, marked as a keyring call without an answer.
+    pub fn with_keyring(mut self, why: KeyringUnanswered) -> Self {
+        self.keyring = Some(why);
+        self
     }
 
     pub fn with_code(mut self, code: u16) -> Self {

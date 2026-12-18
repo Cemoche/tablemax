@@ -409,9 +409,14 @@ open connection, `Ctrl+Shift+K` shows the list again.
   default to `verify-full` for remote hosts and `prefer` for local hosts or SSH tunnels.
 - **SSH tunnels**: password, private key (passphrase asked when the key is encrypted) or
   SSH agent: on Linux and macOS (where launchd provides it) the agent that `SSH_AUTH_SOCK`
-  names; on Windows `SSH_AUTH_SOCK` when it names a pipe, then the OpenSSH agent of Windows,
-  then Pageant (the first one that answers is used, and a missing agent never falls back to
-  a password or a key file). `~/.ssh/config` aliases are resolved (`HostName`, `User`, `Port`,
+  names; on Windows `SSH_AUTH_SOCK` when it names a pipe, then the OpenSSH agent of Windows
+  (or an agent of yours that uses its pipe, such as 1Password, Bitwarden or KeePassXC), then
+  Pageant (the first one that answers is used, and a missing agent never falls back to a
+  password or a key file). On Windows the program behind an agent pipe is checked before
+  anything is sent to it: it must run as you, an administrator or SYSTEM (Pageant: as you),
+  so another user of the machine cannot pose as your agent. Pageant 0.75 or later is
+  needed: older versions only answer through a window message, which cannot be checked
+  and is not used. A request the agent does not answer within 15 seconds ends the attempt. `~/.ssh/config` aliases are resolved (`HostName`, `User`, `Port`,
   `IdentityFile`). An unknown host key is shown as a `SHA256:…` fingerprint to confirm,
   then saved in the app's `known_hosts`; a changed key blocks the connection. A tunnel does
   not open a forwarding port on your machine for anyone to use: TableMax lets only its
@@ -631,7 +636,7 @@ last bullet).
 
 ## MongoDB (read only)
 
-TableMax reads MongoDB 4.4 and newer (an older server is refused with a message saying so).
+TableMax reads MongoDB 4.4 and newer, 4.4.0 included (checked on a real 4.4.0 server; an older server is refused with a message saying so).
 It writes nothing: no document, index or collection can be created, changed or deleted, and
 the collection tab carries a **Read only** badge.
 

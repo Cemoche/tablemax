@@ -97,7 +97,7 @@ test("a table tab records the workspace's target and names it in its commits", a
   expect(ws().tabs.find((t) => t.id === t1)).toMatchObject({ target: "server-1" });
   expect(edit(t1)).toBe(true);
   await pending().commit(t1, "w1", orders);
-  expect(ipc.changesApply).toHaveBeenCalledWith("w1", "app", "server-1", orders, expect.any(Array), false);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", "app", "server-1", orders, expect.any(Array), null, false);
 });
 
 test("connected again to another server: tabs with pending changes are kept but locked and commit nothing; the others close", async () => {
@@ -153,7 +153,7 @@ test("pointed back at the original server and connected again: the kept tab unlo
   // Nothing is locked any more: the workspace must not say so.
   expect(ws().notice ?? null).toBeNull();
   await expect(pending().commit(t1, "w2", orders)).resolves.toBe(true);
-  expect(ipc.changesApply).toHaveBeenCalledWith("w2", "app", "server-1", orders, expect.any(Array), false);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w2", "app", "server-1", orders, expect.any(Array), null, false);
 });
 
 test("a restored table tab with pending changes and no target: connected to the same server it stays unlocked and commits (#796)", async () => {
@@ -174,7 +174,7 @@ test("a restored table tab with pending changes and no target: connected to the 
   expect(ws().notice ?? null).toBeNull();
   expect(tabDatabaseLock(false, ws(), ws().tabs[0])).toBeNull();
   await expect(pending().commit("r1", "w2", orders)).resolves.toBe(true);
-  expect(ipc.changesApply).toHaveBeenCalledWith("w2", "app", "server-1", orders, expect.any(Array), false);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w2", "app", "server-1", orders, expect.any(Array), null, false);
 });
 
 test("connected again to another server without pending changes: the table tabs close and the workspace says why", async () => {
@@ -195,7 +195,7 @@ test("connected again to the same server: the tabs and their changes stay, unloc
   expect(ws().notice ?? null).toBeNull();
   expect(tabDatabaseLock(false, ws(), ws().tabs[0])).toBeNull();
   await expect(pending().commit(t1, "w2", orders)).resolves.toBe(true);
-  expect(ipc.changesApply).toHaveBeenCalledWith("w2", "app", "server-1", orders, expect.any(Array), false);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w2", "app", "server-1", orders, expect.any(Array), null, false);
 });
 
 test("a restored workspace (never connected in this session) gives its tabs the target it connects to", async () => {

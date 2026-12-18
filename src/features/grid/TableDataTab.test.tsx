@@ -319,6 +319,27 @@ test("a read-only table shows why and offers no + Row", async () => {
   await waitFor(() => expect(grid?.editing?.model.cell(0, 3).editable).toBe(false));
 });
 
+test("#791: the commit names the table the grid read; refused as replaced, the tab says so and keeps the changes", async () => {
+  // The metadata names another identity (a cache read before the table changed): the page's counts.
+  vi.mocked(ipc.tableInfo).mockResolvedValue(tableInfo({ identity: "oid-6" }));
+  vi.mocked(ipc.tablePage).mockResolvedValue({ ...lines(2), tableIdentity: "oid-7" });
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  vi.mocked(ipc.changesApply).mockRejectedValueOnce({
+    kind: "invalid",
+    message: "the table was dropped and created again, or changed, since this tab read it: nothing was written",
+  });
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(grid?.editing?.model.cell(1, 3).editable).toBe(true));
+  act(() => grid!.editing!.onEdit(1, 3, "changed"));
+  const changes = pending().toChanges("t1");
+  await act(() => pending().commit("t1", "w1", obj));
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, obj, changes, "oid-7", false);
+  expect(await screen.findByText(strings.grid.commitFailed(strings.grid.tableReplaced))).toBeInTheDocument();
+  expect(pending().count("t1")).toBe(1);
+  // The metadata is read again from the database, not from the cache.
+  await waitFor(() => expect(ipc.tableInfo).toHaveBeenLastCalledWith("w1", obj, true));
+});
+
 test("#725: while the workspace switches database the grid takes no edit and says why; a tab of another database stays locked", async () => {
   const tab = { id: "t1", kind: "table" as const, object: obj, title: obj.name, preview: false, database: "app" };
   useWorkspaces.setState({
@@ -388,7 +409,7 @@ test("editing through the grid, then commit applies the changes and reloads", as
   ]);
   expect(ipc.tablePage).toHaveBeenCalledTimes(1);
   await act(() => pending().commit("t1", "w1", obj));
-  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, obj, changes, false);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, obj, changes, null, false);
   await waitFor(() => expect(ipc.tablePage).toHaveBeenCalledTimes(2));
   expect(ipc.tableCount).toHaveBeenCalledTimes(2);
   expect(pending().count("t1")).toBe(0);
@@ -625,6 +646,7 @@ test("a commit and a reload with shifted rows keep the details on the same recor
     "w1", null, null,
     obj,
     [{ kind: "update", key: key(1), set: [["note", { t: "text", v: "note 1!" }]] }],
+    null,
     false,
   );
   await waitFor(() => expect(ipc.tablePage).toHaveBeenCalledTimes(2));
@@ -1837,7 +1859,7 @@ test("a protected connection asks to confirm the commit, showing one SQL per cha
   );
   await userEvent.click(screen.getByRole("button", { name: commitName }));
   const dialog = await screen.findByRole("dialog");
-  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, obj, changes, false);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, obj, changes, null, false);
   expect(ipc.changesPreview).toHaveBeenLastCalledWith("w1", null, null, obj, changes);
   expect(within(dialog).getByText(strings.safety.dialogIntro("Billing", "PROD"))).toBeInTheDocument();
   expect(within(dialog).getByText("UPDATE order_lines SET note = 'changed'")).toBeInTheDocument();
@@ -1848,7 +1870,7 @@ test("a protected connection asks to confirm the commit, showing one SQL per cha
   vi.mocked(ipc.changesApply).mockResolvedValueOnce(applied);
   await userEvent.click(within(dialog).getByRole("button", { name: strings.safety.confirmRun }));
   expect(ipc.changesApply).toHaveBeenCalledTimes(2);
-  expect(ipc.changesApply).toHaveBeenLastCalledWith("w1", null, null, obj, changes, true);
+  expect(ipc.changesApply).toHaveBeenLastCalledWith("w1", null, null, obj, changes, null, true);
   await waitFor(() => expect(pending().count("t1")).toBe(0));
   expect(screen.queryByRole("dialog")).toBeNull();
 });

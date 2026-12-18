@@ -988,22 +988,7 @@ test("toggleSidebar flips the app-level sidebar flag", () => {
 
 test("before its first connect a document workspace has the document capabilities", () => {
   restore();
-  expect(capabilitiesOf({ ...ws(), dialect: null })).toEqual({
-    keyValue: false,
-    sqlEditor: false,
-    gridEditing: false,
-    routines: false,
-    ddl: false,
-    foreignKeys: false,
-    documents: true,
-    databaseSwitch: false,
-    throughput: false,
-    structureEditing: false,
-    boards: false,
-    diagrams: false,
-    users: false,
-    processes: false,
-  });
+  expect(capabilitiesOf({ ...ws(), dialect: null })).toEqual(documentCapabilities);
 });
 
 test("capabilities_of_uses_kind_before_connect: Redis is key-value, MongoDB stays documents", () => {
@@ -1863,24 +1848,13 @@ test("the graph a diagram tab read is dropped with the tab, on every way it clos
 // ---- ClickHouse (plan 2026-12-08 ClickHouse, Task 10) ----
 
 test("clickhouse_capabilities_mirror_rust", () => {
-  // `driver::capabilities(ClickHouse)`: an allowlist of `sqlEditor`, `ddl` and `throughput`.
-  const expected: Capabilities = {
-    keyValue: false,
-    sqlEditor: true,
-    gridEditing: false,
-    routines: false,
-    ddl: true,
-    foreignKeys: false,
-    documents: false,
-    databaseSwitch: false,
-    throughput: true,
-    structureEditing: false,
-    boards: false,
-    diagrams: false,
-    users: false,
-    processes: false,
-  };
-  expect(sqlCapabilities("clickHouse")).toEqual(expected);
+  // `driver::capabilities(ClickHouse)`: an allowlist of `sqlEditor`, `ddl` and `throughput`; the
+  // whole row is in `src/lib/capabilities.json` (see capabilities.fixture.test.ts).
+  expect(Object.entries(sqlCapabilities("clickHouse")).filter(([, on]) => on).map(([k]) => k).sort()).toEqual([
+    "ddl",
+    "sqlEditor",
+    "throughput",
+  ]);
   expect(STRUCTURE_EDITING.clickHouse).toBe(false);
   expect(Object.keys(sqlCapabilities("clickHouse")).sort()).toEqual(Object.keys(sqlCapabilities("postgres")).sort());
 });
