@@ -7,7 +7,7 @@ connections column, tooltips), `connections`, `editor`, `grid`, `palette` (Open 
 `safety`, `settings`, `updates` (the question of the second launch, the update dialog and its
 warning before the restart; `stores/updates.ts`; every request is the backend's: the page only
 calls the `update_*` commands and shows the release notes as plain text, never as markup or a
-link), `sidebar`, `structure`, `transfer` (progress and the transfer center of exports and imports; `stores/transfers.ts` holds them per application, progress coalesced to one store update per 250 ms, a bounded history of finished jobs; names, paths and errors are data: text nodes cut with `tipIfCut`, never a link), `workspace` (tab bar, tab content).
+link), `sidebar`, `structure`, `transfer` (progress and the transfer center of exports and imports, the export window `ExportDialog` hosted once by `TransferDialogs` and opened through `useTransfers().openExport`; `stores/transfers.ts` holds them per application, progress coalesced to one store update per 250 ms, a bounded history of finished jobs; names, paths and errors are data: text nodes cut with `tipIfCut`, never a link), `workspace` (tab bar, tab content).
 The UI follows the redesign spec `docs/superpowers/specs/2026-10-19-tablemax-ui-redesign-design.md`
 (its dated amendments record what was built).
 
