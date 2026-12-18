@@ -560,6 +560,8 @@ pub fn new_table_info(d: Dialect, object: &ObjectRef, columns: &[NewColumn]) -> 
         row_key: None,
         has_rowid: false,
         order_key: vec![],
+        // A table this import creates: no identity was read for it (#791 binds a tab to one).
+        identity: None,
     }
 }
 
