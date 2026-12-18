@@ -776,7 +776,7 @@ impl Drop for FinalEvent {
 }
 
 /// A cancel that sends nothing: the job's statements are over.
-struct Idle;
+pub(super) struct Idle;
 
 #[async_trait]
 impl Canceller for Idle {
@@ -1454,6 +1454,7 @@ mod tests {
             foreign_keys: vec![],
             row_key: Some(vec!["id".into()]),
             has_rowid: false,
+            identity: None,
             order_key: Vec::new(),
         }
     }

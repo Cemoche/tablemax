@@ -7,7 +7,7 @@ connections column, tooltips), `connections`, `editor`, `grid`, `palette` (Open 
 `safety`, `settings`, `updates` (the question of the second launch, the update dialog and its
 warning before the restart; `stores/updates.ts`; every request is the backend's: the page only
 calls the `update_*` commands and shows the release notes as plain text, never as markup or a
-link), `sidebar`, `structure`, `transfer` (progress and the transfer center of exports and imports; `stores/transfers.ts` holds them per application, progress coalesced to one store update per 250 ms, a bounded history of finished jobs; names, paths and errors are data: text nodes cut with `tipIfCut`, never a link), `workspace` (tab bar, tab content).
+link), `sidebar`, `structure`, `transfer` (progress and the transfer center of exports and imports, the export window `ExportDialog` hosted once by `TransferDialogs` and opened through `useTransfers().openExport`; `stores/transfers.ts` holds them per application, progress coalesced to one store update per 250 ms, a bounded history of finished jobs; names, paths and errors are data: text nodes cut with `tipIfCut`, never a link), `workspace` (tab bar, tab content).
 The UI follows the redesign spec `docs/superpowers/specs/2026-10-19-tablemax-ui-redesign-design.md`
 (its dated amendments record what was built).
 
@@ -63,7 +63,12 @@ The UI follows the redesign spec `docs/superpowers/specs/2026-10-19-tablemax-ui-
   the user must act on now are `role="alert"`. Never `aria-live` on a large container, and never
   announce every tick of a progress counter: announce milestones (start, every 25 %, end).
 - Sizes follow spec §5.2 at 100 %; the interface size is the webview's native zoom
-  (`interfaceScale`), never CSS scaling.
+  (`interfaceScale`), never CSS scaling. Zoom moves `devicePixelRatio` (1.3 at 130 %): a canvas
+  draws at that exact ratio, its backing store in whole device pixels (the diagram's
+  `backingStore`; Glide through `patches/glide-data-grid-exact-pixel-ratio.patch`, #853: exact
+  ratio, last partial pixel row / column filled, blits only by whole device pixels). The patch is
+  pinned to Glide 6.0.3: a Glide bump fails `pnpm install` until it is carried over, and
+  `src/features/grid/gridPixelRatio.test.ts` and `tests/layout/gridPixelRatio.spec.ts` fail without it.
 
 ## Tooltips
 
