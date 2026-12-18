@@ -596,6 +596,10 @@ struct SqlSession {
     /// Process List: what the last `processes_list` on this session read, the only
     /// processes a kill through it may target. Short lock, never held across `.await`.
     listed: Mutex<processes::Listed>,
+    /// The texts of the statements the last batch ([`SessionManager::execute_batch`])
+    /// started, as they were sent: the only statements the export of a result may run
+    /// again ([`SqlClaim::ran`]). Short lock, never held across `.await`.
+    ran: Mutex<Vec<String>>,
     /// A command on this session panicked ([`SessionManager::quarantine`]): its connection
     /// is being closed and every later call on it but a close, a cancel included (there is
     /// nothing left to cancel), is `ConnectionLost`.
@@ -612,8 +616,13 @@ impl SqlSession {
             resend_loops: AtomicUsize::new(0),
             board: None,
             listed: Mutex::new(processes::Listed::default()),
+            ran: Mutex::new(Vec::new()),
             lost: AtomicBool::new(false),
         }
+    }
+
+    fn ran(&self) -> MutexGuard<'_, Vec<String>> {
+        self.ran.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn current(&self) -> MutexGuard<'_, Option<Arc<BatchCtl>>> {
@@ -644,23 +653,77 @@ impl Drop for EndBatch<'_> {
 /// (at most [`CANCEL_TIMEOUT`]) so it cannot hit the new batch. A cancel requested for the
 /// new batch meanwhile is recorded on its ctl, for the caller to honour.
 async fn begin_batch(entry: &SqlSession) -> AppResult<(Arc<BatchCtl>, EndBatch<'_>)> {
-    let ctl = Arc::new(BatchCtl::default());
-    {
-        let mut cur = entry.current();
-        if cur.is_some() {
-            return Err(AppError::new(
-                ErrorKind::Invalid,
-                "a query is already running",
-            ));
-        }
-        *cur = Some(ctl.clone());
-    }
+    let ctl = install_batch(entry)?;
     let end = EndBatch(entry, ctl.clone());
+    wait_resend_loops(entry).await;
+    Ok((ctl, end))
+}
+
+/// Installs a fresh batch ctl in the session's slot: refused while another batch holds it.
+fn install_batch(entry: &SqlSession) -> AppResult<Arc<BatchCtl>> {
+    let ctl = Arc::new(BatchCtl::default());
+    let mut cur = entry.current();
+    if cur.is_some() {
+        return Err(AppError::new(
+            ErrorKind::Invalid,
+            "a query is already running",
+        ));
+    }
+    *cur = Some(ctl.clone());
+    Ok(ctl)
+}
+
+/// Waits (at most [`CANCEL_TIMEOUT`]) for the cancel loops of earlier batches to end.
+async fn wait_resend_loops(entry: &SqlSession) {
     let deadline = Instant::now() + CANCEL_TIMEOUT;
     while entry.resend_loops.load(SeqCst) > 0 && Instant::now() < deadline {
         tokio::time::sleep(POLL).await;
     }
-    Ok((ctl, end))
+}
+
+/// A SQL tab's session claimed for one export of its result
+/// ([`SessionManager::claim_sql_session`]): its batch slot is held, so no batch runs there
+/// meanwhile and the statements its last batch ran ([`Self::ran`]) cannot change. `sql_cancel`
+/// on the session raises [`Self::cancel_requested`] and, while [`Self::set_in_statement`] says
+/// a statement runs, sends the driver's cancel. Dropping the claim frees the slot.
+pub(crate) struct SqlClaim {
+    entry: Arc<SqlSession>,
+    ctl: Arc<BatchCtl>,
+}
+
+impl SqlClaim {
+    pub(crate) fn session(&self) -> Arc<dyn Session> {
+        self.entry.session.clone()
+    }
+
+    pub(crate) fn workspace_id(&self) -> &str {
+        &self.entry.workspace_id
+    }
+
+    pub(crate) fn dialect(&self) -> Dialect {
+        self.entry.session.dialect()
+    }
+
+    /// The texts of the statements the session's last batch started, as sent.
+    pub(crate) fn ran(&self) -> Vec<String> {
+        self.entry.ran().clone()
+    }
+
+    /// `sql_cancel` was called on the session since the claim.
+    pub(crate) fn cancel_requested(&self) -> bool {
+        self.ctl.cancel_requested.load(SeqCst)
+    }
+
+    /// Marks a statement in flight (or not): `sql_cancel` sends the driver's cancel only then.
+    pub(crate) fn set_in_statement(&self, running: bool) {
+        self.ctl.in_statement.store(running, SeqCst);
+    }
+}
+
+impl Drop for SqlClaim {
+    fn drop(&mut self) {
+        drop(EndBatch(&self.entry, self.ctl.clone()));
+    }
 }
 
 /// Frees a commit's cancel-loop slot when its loop ends (also when the call is dropped), so
@@ -3471,6 +3534,7 @@ impl SessionManager {
         }
         // A cancel requested for this batch while it starts is honoured below.
         let (ctl, _end) = begin_batch(&entry).await?;
+        entry.ran().clear();
 
         let history_conn = self
             .state()
@@ -3488,6 +3552,7 @@ impl SessionManager {
                 cancelled = true;
                 break;
             }
+            entry.ran().push(sql.clone());
             sink(ExecEvent::StatementStarted { index });
             let result = entry.session.execute_with_received(sql).await;
             ctl.in_statement.store(false, SeqCst);
@@ -3518,6 +3583,31 @@ impl SessionManager {
         sink(ExecEvent::BatchFinished { cancelled });
         self.flush_history(history_entries);
         Ok(())
+    }
+
+    /// Claims the SQL tab session `session_id` for the export of a result
+    /// (`transfer::export`): its batch slot, as a batch takes it (refused, `Invalid` "a query
+    /// is already running", while one runs there; a batch is refused while the claim lives).
+    /// A board session, an unknown or a lost one is refused as by [`Self::execute_batch`].
+    pub(crate) async fn claim_sql_session(&self, session_id: &str) -> AppResult<SqlClaim> {
+        let entry = self.sql_entry(session_id)?;
+        let ctl = install_batch(&entry)?;
+        // Built first: a claim dropped while it waits frees the slot.
+        let claim = SqlClaim { entry, ctl };
+        wait_resend_loops(&claim.entry).await;
+        Ok(claim)
+    }
+
+    /// The dialect and workspace of the SQL tab session `session_id`, and the texts its last
+    /// batch started, without claiming it: what an export of its result checks before its
+    /// save dialog opens.
+    pub(crate) fn sql_session_ran(
+        &self,
+        session_id: &str,
+    ) -> AppResult<(String, Dialect, Vec<String>)> {
+        let entry = self.sql_entry(session_id)?;
+        let ran = entry.ran().clone();
+        Ok((entry.workspace_id.clone(), entry.session.dialect(), ran))
     }
 
     /// Cancels the batch running on the session; `Ok(())` when idle or once the running

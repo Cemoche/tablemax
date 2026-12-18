@@ -996,7 +996,7 @@ async fn csv_round_trip_is_identical() {
         };
         let (sink, mut rx) = collector();
         let database = fx.mgr.workspace_database(&fx.ws).unwrap();
-        export::start_export(&fx.mgr, &fx.ws, req, database, target.clone(), sink)
+        export::start_export(&fx.mgr, &fx.ws, req, database, false, target.clone(), sink)
             .await
             .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
         assert_eq!(finished_rows(k, &final_event(k, &mut rx).await), 4);

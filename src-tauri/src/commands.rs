@@ -843,7 +843,7 @@ pub async fn export_start(
         // A closed webview just drops the event; the job still ends and cleans up.
         let _ = on_event.send(event);
     });
-    export::start_export(&state, &workspace_id, request, database, target, sink)
+    export::start_export(&state, &workspace_id, request, database, confirmed, target, sink)
         .await
         .map(Some)
 }
