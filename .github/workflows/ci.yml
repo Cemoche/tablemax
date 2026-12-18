@@ -288,7 +288,7 @@ jobs:
       # The daily advisories.yml run on main catches the rest. scripts/check-advisories.sh holds
       # the pinned cargo-deny (version + SHA-256, like gitleaks above), no token, no third-party
       # action beyond the pnpm/action-setup the other jobs use. Ignored advisories, each with a
-      # reason and a date: deny.toml (Rust) and package.json pnpm.auditConfig (npm; the two
+      # reason and a date: deny.toml (Rust) and pnpm-workspace.yaml auditConfig (npm; the two
       # minimatch ids, 2026-12-14: reachable only through @linaria/utils, linaria's build
       # plugin, which our build never runs, and not in the built frontend).
       - name: Advisory check mode (hard on dependency changes)
@@ -301,7 +301,7 @@ jobs:
           mode=enforce
           if [[ "$EVENT" == pull_request ]]; then
             files="$(git diff --name-only "$BASE_SHA...$HEAD_SHA")"
-            if ! grep -qxE 'src-tauri/Cargo\.lock|src-tauri/Cargo\.toml|pnpm-lock\.yaml|package\.json|deny\.toml|scripts/check-advisories\.sh|scripts/vendored-advisories\.mjs' <<<"$files"; then
+            if ! grep -qxE 'src-tauri/Cargo\.lock|src-tauri/Cargo\.toml|pnpm-lock\.yaml|pnpm-workspace\.yaml|package\.json|deny\.toml|scripts/check-advisories\.sh|scripts/vendored-advisories\.mjs' <<<"$files"; then
               mode=warn
             fi
           fi
