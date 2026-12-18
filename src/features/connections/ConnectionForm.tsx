@@ -63,6 +63,7 @@ import { SshSection } from "./SshSection";
 import { SslSection } from "./SslSection";
 import { UrlImportDialog } from "./UrlImportDialog";
 import { flowTarget, lowersSsl, useConnectFlow, type FlowSecrets, type SecretPromptKind } from "./useConnectFlow";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 interface Props {
   /** null = new connection. */
@@ -252,7 +253,7 @@ export function ConnectionForm({
   // behind a workspace. A native select's open popup and the native file picker take the
   // key before the page.
   const close = useRef(onClose);
-  close.current = onClose;
+  useSyncRef(close, onClose);
   const closable = onClose !== undefined;
   useEffect(() => {
     if (!active || !closable) return;
@@ -289,13 +290,13 @@ export function ConnectionForm({
 
   const dirty = !sameDraft(cfg, baseline) || password !== "" || sshSecret !== "";
   const dirtyChange = useRef(onDirtyChange);
-  dirtyChange.current = onDirtyChange;
+  useSyncRef(dirtyChange, onDirtyChange);
   useEffect(() => dirtyChange.current?.(dirty), [dirty]);
 
   /** What a Test, Save or Connect of the draft is about (#597): its messages go when it changes. */
   const key = connectionKey(cfg);
   const staleRef = useRef(onStale);
-  staleRef.current = onStale;
+  useSyncRef(staleRef, onStale);
   /** A note set with a draft change takes the key of the draft it produced (`Notice`). */
   const adopt = useRef(false);
   const noteWithDraft = (tone: "ok" | "warn" | "error", text: string) => {

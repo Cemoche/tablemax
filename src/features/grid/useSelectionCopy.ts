@@ -11,6 +11,7 @@ import type { MenuItem } from "./GridContextMenu";
 import type { CopyNoticeState } from "./CopyNotice";
 import { type CutCell, PREVIEW_CHARS, SUPERSEDED, copyRefusal, loadWhole, writeWhenReady } from "./fullCopy";
 import type { CellBlock } from "./gridSelection";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 /** How to load the whole value of the cell at (row, col) of the model; null: it cannot be. */
 export type WholeLoader = (row: number, col: number) => (() => Promise<CellValue>) | null;
@@ -162,7 +163,7 @@ export function useSelectionCopy(
 
   // The grid's state now: a Copy anyway click reads it again, never the rows of its refusal.
   const modelRef = useRef(model);
-  modelRef.current = model;
+  useSyncRef(modelRef, model);
   /** Drops a Copy anyway offer (its rows are no longer what the user sees or selected). */
   const dropOffer = () => setNotice((n) => (n?.action ? null : n));
   useEffect(dropOffer, [model]);

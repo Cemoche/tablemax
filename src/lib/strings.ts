@@ -897,6 +897,11 @@ export const strings = {
       "This table was dropped and created again, or changed, since this tab read it: nothing was written. Discard the changes to reload it, then make them again.",
     databaseStructureChanged:
       "The database's structure changed since this tab read the table (a table, index or view was created, changed or dropped): nothing was written. Discard the changes to reload the table, then make them again.",
+    // #790: the saved connection now reaches another server (or another SQLite file).
+    serverChanged:
+      "This connection now reaches another server, or another database file, than the one this tab read the table on: nothing was written. Discard the changes to reload the table from this one, then make them again.",
+    serverRestarted:
+      "The server restarted, or this connection now reaches another server, since this tab read the table: nothing was written. Discard the changes to reload the table, then make them again.",
     tableNotIdentified:
       "This tab did not record which table its changes were made on: nothing was written. Discard the changes to reload the table, then make them again.",
     otherTableChanges: (table: string) =>

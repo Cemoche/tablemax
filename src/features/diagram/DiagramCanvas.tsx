@@ -34,6 +34,7 @@ import {
   zoomAt,
   zoomTo as zoomViewTo,
 } from "./viewport";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const K = strings.diagram.keyboard;
 
@@ -219,7 +220,7 @@ export function DiagramCanvas(props: DiagramCanvasProps) {
   const surfaceRef = useRef<CanvasSurface | null>(null);
   // The latest props, for handlers attached once.
   const cb = useRef(props);
-  cb.current = props;
+  useSyncRef(cb, props);
   const live = useRef<Live>({
     scene: props.scene,
     theme: props.theme,

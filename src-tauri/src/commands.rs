@@ -672,7 +672,9 @@ pub async fn changes_preview(
 /// another database since, where the connection switches database (#725), and
 /// (`manager::TAB_ON_OTHER_TARGET`) when it reaches another server now (#768). `identity`:
 /// the `TableInfo.identity` the tab read when its changes began; `Invalid`
-/// (`dml::TABLE_REPLACED`, nothing written) when the table is no longer that one (#791).
+/// (`dml::TABLE_REPLACED`, nothing written) when the table is no longer that one (#791), and
+/// (`dml::SERVER_CHANGED`) when the connection reaches another server, or another SQLite
+/// file, than the one it was read on (the server identity it carries, #790).
 #[tauri::command]
 pub async fn changes_apply(
     state: State<'_, SessionManager>,

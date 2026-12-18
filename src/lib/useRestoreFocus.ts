@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { guardFocusRestore } from "../features/workspace/focusActiveTab";
+import { useSyncRef } from "./useSyncRef";
 
 /**
  * Can the focus go back to `el`: an element still connected, not `<body>`, not natively
@@ -58,7 +59,7 @@ export function useRestoreFocus(
   const opener = useRef<Element | null | undefined>(undefined);
   if (opener.current === undefined) opener.current = resolveOpener();
   const targetRef = useRef(target);
-  targetRef.current = target;
+  useSyncRef(targetRef, target);
   useEffect(() => {
     const el = opener.current ?? null;
     return () => {

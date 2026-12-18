@@ -386,20 +386,7 @@ const SCREENS: Screen[] = [
  * up (another size, another element) the screen's test or the count fails. `match` starts
  * with the exact size(s) of the defect.
  */
-const KNOWN: (Known & { counts: Record<string, number>; what: string })[] = [
-  {
-    // Seen by the `pane` rule of #636: the pane's scrolling tab content used to hide it.
-    match:
-      /^\[(800×600 @90%|1280×800 @130%|1024×700 @130%|800×600 @130%)\] pane: <button type=button> "(Run Current|More run options|Save|Beautify)"/,
-    issue: "#899",
-    what: "the SQL editor's toolbar sticks out of a narrow pane",
-    counts: {
-      "workspace: SQL editor tab with a result": 2,
-      "workspace: split view, table and SQL editor": 10,
-      "workspace: split view, table with the filter bar open": 10,
-    },
-  },
-];
+const KNOWN: (Known & { counts: Record<string, number>; what: string })[] = [];
 
 for (const screen of SCREENS) {
   test(screen.name, async ({ page }) => {

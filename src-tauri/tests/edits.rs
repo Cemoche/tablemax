@@ -15,11 +15,12 @@ use std::time::Duration;
 use common::{mysql_urls, params_from_url, pg_urls, unique_schema};
 use tablemax_lib::driver::ddl::{AlterOp, ColumnPatch};
 use tablemax_lib::driver::dml::{
-    ApplyOutcome, EditValue, RowChange, RowKey, SKIPPED_ROW, STALE_ROW, TABLE_REPLACED, DATABASE_STRUCTURE_CHANGED,
-    build_change, build_probe, render_preview,
+    ApplyOutcome, EditValue, RowChange, RowKey, SERVER_CHANGED, SERVER_RESTARTED, SKIPPED_ROW, STALE_ROW,
+    TABLE_REPLACED, DATABASE_STRUCTURE_CHANGED, TableGuard, bind_server, build_change, build_probe,
+    render_preview, restart_bound_identity_of, server_part,
 };
 use tablemax_lib::driver::mysql::connect_mysql;
-use tablemax_lib::driver::postgres::connect_postgres;
+use tablemax_lib::driver::postgres::{connect_postgres, connect_postgres_without_control_data};
 use tablemax_lib::driver::query::{Filter, FilterCombine, FilterOp, SqlParam, Statement};
 use tablemax_lib::driver::sql::quote_ident;
 use tablemax_lib::driver::sqlite::connect_sqlite;
@@ -1131,6 +1132,183 @@ async fn a_table_created_again_under_the_same_name_refuses_the_commit() {
     }
 }
 
+/// `read` with its server part replaced: what a tab bound on another server holds (#790).
+fn on_another_server(read: &str) -> String {
+    let table = read.split_once('/').expect("a server part").1;
+    bind_server(Some("another-server"), table)
+}
+
+/// #790: every engine reads a server identity when the browse connection opens, and folds
+/// it into the table identity a tab binds. A tab bound on another server (the same saved
+/// connection reaching another one: forged here) is refused before the safe mode question,
+/// nothing written; the commit's own transaction refuses a guard read on another server
+/// too (the session's check, reached directly); the identity read on this server commits.
+#[tokio::test]
+async fn a_tab_bound_on_another_server_never_commits() {
+    for fx in all_fixtures().await {
+        let (t, k, obj) = (fx.q("srv"), fx.kind, fx.obj("srv"));
+        fx.run(&format!("CREATE TABLE {t} (id int PRIMARY KEY, v int)")).await;
+        fx.run(&format!("INSERT INTO {t} VALUES (1, 1)")).await;
+        let server = fx.raw.server_identity().map(str::to_string);
+        assert!(server.as_deref().is_some_and(|s| !s.is_empty()), "{k:?}: no server identity");
+        let read = page_identity(&fx, "srv").await.expect("an identity");
+        // The browse connection and the setup connection reach the same server.
+        assert_eq!(server_part(&read), server.as_deref(), "{k:?}");
+        let forged = on_another_server(&read);
+        let change = [update(int_key(1), &[("v", text("2"))])];
+        let e = fx
+            .mgr
+            .changes_apply_with_identity(&fx.ws, &obj, &change, false, Some(&forged))
+            .await
+            .unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, SERVER_CHANGED), "{k:?}");
+        assert_eq!(int(&cell(&fx.page("srv").await, 0, "v")), 1, "{k:?}: written");
+
+        // Inside the transaction: the session the commit runs on is not the guard's server.
+        let info = fx.mgr.table_info(&fx.ws, &obj).await.unwrap();
+        let stmt = build_change(fx.d(), &info, &change[0]).unwrap();
+        let guard = |identity: String| TableGuard {
+            object: info.object.clone(),
+            identity,
+        };
+        let e = fx
+            .raw
+            .apply_guarded(std::slice::from_ref(&stmt), &[true], &[None], &guard(forged.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, SERVER_CHANGED), "{k:?}");
+        assert_eq!(int(&cell(&fx.page("srv").await, 0, "v")), 1, "{k:?}: written");
+        let o = fx
+            .raw
+            .apply_guarded(std::slice::from_ref(&stmt), &[true], &[None], &guard(read.clone()))
+            .await
+            .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        assert!(o.applied, "{k:?}: {o:?}");
+
+        // The tab's own identity, read on this server, commits through the manager.
+        let o = fx
+            .mgr
+            .changes_apply_with_identity(&fx.ws, &obj, &[update(int_key(1), &[("v", text("3"))])], false, Some(&read))
+            .await
+            .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        assert!(o.applied, "{k:?}: {o:?}");
+        assert_eq!(int(&cell(&fx.page("srv").await, 0, "v")), 3, "{k:?}");
+    }
+}
+
+/// #790: the server identity is the server's, not the connection's: a second connection
+/// (as after a reconnect) reads the same one on every engine, MariaDB included (its
+/// identity names no host).
+#[tokio::test]
+async fn the_server_identity_is_the_same_on_every_connection_to_one_server() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        let again = match (&fx.params, fx.d()) {
+            (Some(p), Dialect::Postgres) => connect_postgres(p).await.unwrap(),
+            (Some(p), _) => connect_mysql(p).await.unwrap(),
+            (None, _) => connect_sqlite(&fx._dir.path().join("t.db")).await.unwrap(),
+        };
+        let first = fx.raw.server_identity().map(str::to_string);
+        assert!(first.is_some(), "{k:?}");
+        assert_eq!(again.server_identity(), first.as_deref(), "{k:?}");
+        let _ = again.close().await;
+    }
+}
+
+/// #790: the PostgreSQL fallback (the role may not run `pg_control_system()`): the server's
+/// start time and the database's oid, the same on every connection while the server runs;
+/// a tab bound before a restart (forged: another start) is refused inside the commit's
+/// transaction saying the server restarted or is another one, nothing written.
+#[tokio::test]
+async fn the_postgres_fallback_identity_refuses_after_a_restart() {
+    for url in pg_urls() {
+        let fx = pg_fixture(&url).await;
+        let p = fx.params.clone().expect("server params");
+        let (s1, s2) = (
+            connect_postgres_without_control_data(&p).await.unwrap(),
+            connect_postgres_without_control_data(&p).await.unwrap(),
+        );
+        let fallback = s1.server_identity().expect("a fallback identity").to_string();
+        assert_eq!(s2.server_identity(), Some(fallback.as_str()));
+        assert_ne!(fx.raw.server_identity(), Some(fallback.as_str()));
+        let (t, obj) = (fx.q("rs"), fx.obj("rs"));
+        fx.run(&format!("CREATE TABLE {t} (id int PRIMARY KEY, v int)")).await;
+        fx.run(&format!("INSERT INTO {t} VALUES (1, 1)")).await;
+        let info = s1.table_info(&obj).await.unwrap();
+        let read = info.identity.clone().expect("an identity");
+        assert_eq!(server_part(&read), Some(fallback.as_str()));
+        let stmt = build_change(fx.d(), &info, &update(int_key(1), &[("v", text("2"))])).unwrap();
+        let table = read.split_once('/').unwrap().1;
+        let before_restart = bind_server(Some(&restart_bound_identity_of("an earlier start")), table);
+        let guard = |identity: String| TableGuard {
+            object: info.object.clone(),
+            identity,
+        };
+        let e = s1
+            .apply_guarded(std::slice::from_ref(&stmt), &[true], &[None], &guard(before_restart))
+            .await
+            .unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, SERVER_RESTARTED));
+        assert_eq!(int(&cell(&fx.page("rs").await, 0, "v")), 1, "written");
+        let o = s2
+            .apply_guarded(std::slice::from_ref(&stmt), &[true], &[None], &guard(read))
+            .await
+            .unwrap();
+        assert!(o.applied, "{o:?}");
+        let _ = s1.close().await;
+        let _ = s2.close().await;
+    }
+}
+
+/// #790: a SQLite file replaced by another one at the same path (same table, same schema
+/// version) refuses a tab's commit, nothing written to either file: on the session still
+/// open on the old file (the file at the path is read again inside the transaction), and
+/// after a reconnect opened the new file. A tab that reads the new file commits into it.
+#[tokio::test]
+async fn a_sqlite_file_replaced_at_the_same_path_refuses_the_commit() {
+    let fx = sqlite_fixture().await;
+    let obj = fx.obj("f");
+    let create = "CREATE TABLE f (id int PRIMARY KEY, v int)";
+    fx.run(create).await;
+    fx.run("INSERT INTO f VALUES (1, 1)").await;
+    let read = page_identity(&fx, "f").await.expect("an identity");
+    // Another file, the same schema (its schema cookie is the same too), put at the path.
+    let path = fx._dir.path().join("t.db");
+    let other = fx._dir.path().join("other.db");
+    {
+        let c = rusqlite::Connection::open(&other).unwrap();
+        c.execute_batch(&format!("{create}; INSERT INTO f VALUES (1, 100);"))
+            .unwrap();
+    }
+    std::fs::rename(&other, &path).unwrap();
+    let change = [update(int_key(1), &[("v", text("2"))])];
+    let e = fx
+        .mgr
+        .changes_apply_with_identity(&fx.ws, &obj, &change, false, Some(&read))
+        .await
+        .unwrap_err();
+    assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, SERVER_CHANGED));
+    // A reconnect opens the new file: refused before anything.
+    fx.mgr.reconnect_workspace(&fx.ws).await.unwrap();
+    let e = fx
+        .mgr
+        .changes_apply_with_identity(&fx.ws, &obj, &change, false, Some(&read))
+        .await
+        .unwrap_err();
+    assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, SERVER_CHANGED));
+    assert_eq!(int(&cell(&fx.page("f").await, 0, "v")), 100, "the new file was written");
+    // The new file read: its own identity, which commits.
+    let now = page_identity(&fx, "f").await.expect("an identity");
+    assert_ne!(server_part(&now), server_part(&read));
+    let o = fx
+        .mgr
+        .changes_apply_with_identity(&fx.ws, &obj, &change, false, Some(&now))
+        .await
+        .unwrap();
+    assert!(o.applied, "{o:?}");
+    assert_eq!(int(&cell(&fx.page("f").await, 0, "v")), 2);
+}
+
 /// #791: the table untouched, the commit goes through, also on a fresh connection after a
 /// reconnect; a call naming no identity, or another one, is refused before anything runs.
 #[tokio::test]
@@ -1141,7 +1319,9 @@ async fn the_same_table_commits_and_a_wrong_identity_is_refused() {
         fx.run(&format!("INSERT INTO {t} VALUES (1, 1)")).await;
         let read = identity(&fx.mgr, &fx.ws, &obj).await.expect("an identity");
         let change = [update(int_key(1), &[("v", text("2"))])];
-        for (given, refusal) in [(None, TABLE_NOT_IDENTIFIED), (Some("not-it"), not_the_table(&fx))] {
+        // Another table on the same server (#790: the server part of the identity is kept).
+        let other = bind_server(server_part(&read), "not-it");
+        for (given, refusal) in [(None, TABLE_NOT_IDENTIFIED), (Some(other.as_str()), not_the_table(&fx))] {
             let e = fx
                 .mgr
                 .changes_apply_with_identity(&fx.ws, &obj, &change, false, given)

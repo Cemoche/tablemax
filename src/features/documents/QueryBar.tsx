@@ -16,6 +16,7 @@ import { type QueryDraft, type QueryField } from "../../stores/documentTabs";
 import { useSettings } from "../../stores/settings";
 import { CM_COMPLETION_KEYMAP, CM_DEFAULT_KEYMAP, EDITOR_REGION, editorFontStyle, editorThemeSpec, highlight } from "../editor/SqlEditor";
 import { queryCompletionSource } from "./queryCompletion";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const S = strings.documents;
 
@@ -109,12 +110,12 @@ const pressed = (e: KeyboardEvent, specs: readonly string[]) => specs.some((s) =
  */
 function JsonInput({ field, labelId, errorId, value, onChange, onRun, completion, focusRequest = 0, onView }: JsonInputProps) {
   const onViewRef = useRef(onView);
-  onViewRef.current = onView;
+  useSyncRef(onViewRef, onView);
   useEffect(() => () => onViewRef.current?.(null), []);
   const runRef = useRef(onRun);
-  runRef.current = onRun;
+  useSyncRef(runRef, onRun);
   const completionRef = useRef(completion);
-  completionRef.current = completion;
+  useSyncRef(completionRef, completion);
   const viewRef = useRef<EditorView | null>(null);
   // A text set from outside (Filter by this value, a recall, a header sort, Reset) shows at
   // once. The CodeMirror wrapper parks a new `value` while the user typed in the last 200
@@ -132,7 +133,7 @@ function JsonInput({ field, labelId, errorId, value, onChange, onRun, completion
   }, [value]);
   const keys = { run: useEffectiveShortcuts("editor.run"), complete: useEffectiveShortcuts("editor.complete") };
   const keysRef = useRef(keys);
-  keysRef.current = keys;
+  useSyncRef(keysRef, keys);
   // A modal opening over the bar closes an open completion (its popup would stay above it).
   useEffect(
     () =>
@@ -258,7 +259,7 @@ const ICON = { size: 14, strokeWidth: 1.6, "aria-hidden": true } as const;
 export function useHandOffFocus<T extends HTMLElement>(fallback: () => void) {
   const ref = useRef<T>(null);
   const fb = useRef(fallback);
-  fb.current = fallback;
+  useSyncRef(fb, fallback);
   useLayoutEffect(() => {
     const el = ref.current;
     return () => {

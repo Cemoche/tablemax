@@ -15,6 +15,7 @@ import type {
   TransferEvent,
 } from "../../lib/types";
 import { useModalFocus } from "../../lib/useModalFocus";
+import { useSyncRef } from "../../lib/useSyncRef";
 import { useChrome } from "../../stores/chrome";
 import { type ImportDialogRequest, transferListener, useTransfers } from "../../stores/transfers";
 import { useWorkspaces } from "../../stores/workspaces";
@@ -111,7 +112,7 @@ export function ImportCsvDialog({ request, onClose }: Props) {
   const live = useRef(true);
   const asked = useRef(false);
   const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
+  useSyncRef(onCloseRef, onClose);
 
   useEffect(() => {
     live.current = true;
@@ -391,12 +392,12 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
   // A running or finished import holds the file; a failed or cancelled one leaves it to the window.
   const holds = transfer !== undefined && (transfer.status === "running" || transfer.status === "finished");
   const handOff = useRef(onHandOff);
-  handOff.current = onHandOff;
+  useSyncRef(handOff, onHandOff);
   useEffect(() => handOff.current(holds), [holds]);
 
   const busy = useRef(false);
   const confirmingRef = useRef(false);
-  confirmingRef.current = confirming !== null;
+  useSyncRef(confirmingRef, confirming !== null);
 
   // Import unmounts when the job starts: focus goes to the progress section; back on the form
   // after a failure, to Import.

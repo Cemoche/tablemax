@@ -330,3 +330,20 @@ Le plan ne dépend d'aucune réponse ; chaque point a un choix par défaut (§6)
 - Les tailles exactes des lots et canaux tant que les bornes des Global Constraints du plan
   tiennent ; la façon de préparer une seule fois l'INSERT d'un lot plein dans chaque driver.
 - Le rechargement des onglets après un import (mécanisme existant de rechargement).
+
+## Amendement du 2026-12-18 : ce qui a été construit (PR #888, #889, #904, #909, #913, #916)
+
+- **Résultat SQL (§3)** : l'instruction n'est pas relue « dans la même transaction » telle
+  quelle. Hors transaction, elle est relue dans une transaction en lecture seule propre,
+  toujours annulée ; dans une transaction PostgreSQL / SQLite, sous un `SAVEPOINT` toujours
+  défait. MySQL / MariaDB refusent l'export dans une transaction ouverte ou avec autocommit
+  désactivé. Seule une instruction que l'onglet a lancée (ou la même sans son LIMIT
+  automatique) et classée `Read` est acceptée ; un export arrêté sur MySQL / MariaDB ferme la
+  connexion de l'onglet, qui se rouvre au lancement suivant.
+- **Fenêtre d'import (§3)** : la correspondance des colonnes est une liste verticale (champ,
+  première valeur, colonne cible) et non une rangée de sélecteurs au-dessus du fichier ; le menu
+  de la grille d'une table a aussi **Import → From CSV…**.
+- **Valeurs et types** : MySQL / MariaDB refusent les valeurs que la base changerait sans le
+  dire ; le type d'une nouvelle table est un texte libre limité au vocabulaire du moteur ;
+  `TIMESTAMP` n'est pas proposé sur MySQL ; la nouvelle table MySQL / MariaDB est supprimée
+  si l'import échoue (voir `docs/notes/import-export-01-followups.md`).

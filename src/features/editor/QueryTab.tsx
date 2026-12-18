@@ -1,5 +1,5 @@
 import type { EditorView } from "@codemirror/view";
-import { ChevronDown, CircleStop, Play, WandSparkles } from "lucide-react";
+import { ChevronDown, CircleStop, Play, Save, WandSparkles } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as ipc from "../../lib/ipc";
 import { isConfirmationRequired, parseConfirmationIndices, toAppError } from "../../lib/errors";
@@ -32,6 +32,7 @@ import { changesSchema } from "./schemaChange";
 import { ResultsPanel, type ShownRow } from "./ResultsPanel";
 import { type EditorSelection, type RunMode, SqlEditor, insertAtCursor } from "./SqlEditor";
 import { type Statement, delimiterAt, splitBatches, splitStatements, statementAt } from "./splitStatements";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const SAVE_DEBOUNCE_MS = 300;
 
@@ -42,6 +43,17 @@ const SAVE_DEBOUNCE_MS = 300;
 const btnBase =
   "flex h-6 shrink-0 items-center justify-center gap-1 rounded-md border border-pill-border bg-btn px-2 text-sm outline-none hover:bg-seg-sel focus-visible:focus-ring aria-expanded:bg-seg-sel disabled:text-icon-dim disabled:hover:bg-btn";
 const btn = `${btnBase} text-text`;
+
+/**
+ * The narrow forms of the toolbar (#899), decided by its own width (a container query on the
+ * bar, `@container/sqlbar`), not the window's: a split pane can be 136 px wide in a wide
+ * window. Under 32rem the text of Beautify, Save and Run Current (about 440 px with the
+ * limit menu) no longer fits: each shows its icon, its name stays as its accessible name
+ * (visually hidden) and in its tooltip. Narrower still, the bar's controls wrap onto a second
+ * row (the bar grows) instead of sticking out of the pane.
+ */
+const NARROW_LABEL = "@max-[32rem]/sqlbar:sr-only";
+const NARROW_ICON = "hidden shrink-0 @max-[32rem]/sqlbar:block";
 
 /** No element has the focus (its owner was just removed): a new editor may take it. */
 function focusIsIdle(): boolean {
@@ -299,7 +311,7 @@ export function QueryTab({ workspace, tab }: Props) {
     send(one ? [one] : []);
   };
   const runModeRef = useRef(runMode);
-  runModeRef.current = runMode;
+  useSyncRef(runModeRef, runMode);
 
   // ---- Sidebar requests: insert at the cursor (one undo step), run the whole tab. ----
   const insertSql = (sql: string) => {
@@ -310,7 +322,7 @@ export function QueryTab({ workspace, tab }: Props) {
     onChange(cur.slice(0, from) + sql + cur.slice(to));
   };
   const insertRef = useRef(insertSql);
-  insertRef.current = insertSql;
+  useSyncRef(insertRef, insertSql);
   // Taken from the store (not the rendered value), so a request is consumed once, also
   // when the tab mounts after it (a tab just opened) or effects run twice (StrictMode).
   const insertRequest = useChrome((s) => s.editorInserts[tabId]);
@@ -416,7 +428,7 @@ export function QueryTab({ workspace, tab }: Props) {
   // Split view: the panel shows in the focused pane only.
   const paneFocused = usePaneFocused();
   const paneFocusedRef = useRef(paneFocused);
-  paneFocusedRef.current = paneFocused;
+  useSyncRef(paneFocusedRef, paneFocused);
   const detailsShown = detailsOpen && runHasResults(run) && paneFocused;
   const [shownRow, setShownRow] = useState<ShownRow | null>(null);
   const detailsData = shownRow?.data ?? null;
@@ -452,7 +464,7 @@ export function QueryTab({ workspace, tab }: Props) {
         role="toolbar"
         aria-label={strings.query.toolbarLabel}
         onKeyDown={onToolbarKey}
-        className="flex h-9 shrink-0 items-center gap-1.5 border-b border-grid-sep bg-bottom px-2"
+        className="@container/sqlbar flex min-h-9 shrink-0 flex-wrap items-center gap-x-1.5 gap-y-1 border-b border-grid-sep bg-bottom px-2 py-1"
       >
         <MenuButton
           label={strings.query.limitButton(limitText)}
@@ -484,7 +496,7 @@ export function QueryTab({ workspace, tab }: Props) {
           onClick={() => runEditorCommand(tabId, "format")}
         >
           <WandSparkles aria-hidden size={14} strokeWidth={1.6} />
-          {strings.query.beautify}
+          <span className={NARROW_LABEL}>{strings.query.beautify}</span>
         </button>
         {/* Mounted empty: a live region announces what changes in it, not its own arrival. */}
         <span role="status" className="min-w-0 truncate text-sm text-warning">
@@ -515,7 +527,8 @@ export function QueryTab({ workspace, tab }: Props) {
           {...tip(strings.savedQueries.saveHint, formatShortcut(saveShortcut))}
           onClick={() => void save()}
         >
-          {strings.savedQueries.save}
+          <Save aria-hidden size={14} strokeWidth={1.6} className={NARROW_ICON} />
+          <span className={NARROW_LABEL}>{strings.savedQueries.save}</span>
         </button>
         {running && (
           <button type="button" className={`${btnBase} text-danger-text`} onClick={cancel}>
@@ -533,7 +546,7 @@ export function QueryTab({ workspace, tab }: Props) {
             disabled={running}
           >
             <Play aria-hidden size={13} strokeWidth={1.8} />
-            {strings.query.runCurrent}
+            <span className={NARROW_LABEL}>{strings.query.runCurrent}</span>
           </button>
           <MenuButton
             label={strings.query.runMenu}

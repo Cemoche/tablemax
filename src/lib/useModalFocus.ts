@@ -1,6 +1,7 @@
 import { type RefObject, useLayoutEffect, useRef } from "react";
 import { isComposing } from "./shortcuts";
 import { canRestoreTo, useRestoreFocus } from "./useRestoreFocus";
+import { useSyncRef } from "./useSyncRef";
 
 const CANDIDATES =
   'a[href], area[href], button, input, select, textarea, iframe, summary, [tabindex], [contenteditable]:not([contenteditable="false"])';
@@ -220,7 +221,7 @@ export function useModalFocus(
   onEscape?: () => void,
 ): void {
   const fallbackRef = useRef(fallback);
-  fallbackRef.current = fallback;
+  useSyncRef(fallbackRef, fallback);
   useRestoreFocus((opener) => {
     const top = traps[traps.length - 1];
     const topRoot = top?.ref.current;

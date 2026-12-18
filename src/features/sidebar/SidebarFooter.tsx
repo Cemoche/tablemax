@@ -10,6 +10,7 @@ import { useChrome } from "../../stores/chrome";
 import { type Workspace, capabilitiesOf, useQueryTabKind, useWorkspaces } from "../../stores/workspaces";
 import { databaseTip, tipLabel, useStatsTip } from "../documents/statsTip";
 import { ContextMenu, type MenuAnchor, restoreFocusOnClose } from "./ContextMenu";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const S = strings.sidebar;
 const T = strings.collectionStructure.tip;
@@ -44,7 +45,7 @@ function useDatabaseStatsTip(workspace: Workspace, picker: RefObject<HTMLSelectE
     );
   };
   const enterRef = useRef(enter);
-  enterRef.current = enter;
+  useSyncRef(enterRef, enter);
   const { leave } = tips;
   useEffect(() => {
     if (!on) return;

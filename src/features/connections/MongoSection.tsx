@@ -27,6 +27,7 @@ import {
 } from "./connectionDraft";
 import { SecretInput } from "./SecretInput";
 import { buttonClass, fieldBaseClass, fieldClass, iconButtonClass, inlineLabelClass, labelClass, rowClass } from "./formStyles";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 // The MongoDB lines of the connection form (plan mongodb-01 Task 6, spec §3 "Connexion"):
 // the URI kept in sync with the fields, other hosts and SRV, authentication, replica set,
@@ -200,7 +201,7 @@ export function MongoUriRow({ field }: { field: MongoUriField }) {
   const input = useRef<HTMLInputElement>(null);
   // The field as last drawn: real text, hidden part, what it shows.
   const drawn = useRef({ text: field.text, maskFrom: field.maskFrom, shown: maskUri(field.text, field.maskFrom) });
-  drawn.current = { text: field.text, maskFrom: field.maskFrom, shown: maskUri(field.text, field.maskFrom) };
+  useSyncRef(drawn, { text: field.text, maskFrom: field.maskFrom, shown: maskUri(field.text, field.maskFrom) });
   // An IME composition: the selection it replaces and the field before it.
   const composition = useRef<{ from: number; to: number; text: string; maskFrom: number | null; shown: string } | null>(null);
   // Whether the input event being handled is part of a composition (set by onInput).

@@ -14,6 +14,7 @@ import { cellText } from "./editing";
 import { lineCount, normalizeLineEnds, restoreLineEnds } from "./lineEnds";
 import type { FkLink } from "./fkLinks";
 import { prettyJson } from "./prettyJson";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 interface Props {
   workspaceId: string;
@@ -214,7 +215,7 @@ function DetailFrame({
   const max = cap === null ? ROW_DETAILS_MAX : Math.min(ROW_DETAILS_MAX, cap);
   const width = Math.min(stored, max);
   const onEscapeRef = useRef(onEscape);
-  onEscapeRef.current = onEscape;
+  useSyncRef(onEscapeRef, onEscape);
   // Going away with the focus inside (its × button, Ctrl+Space in a field): the focus would
   // fall to the page, so it goes back to the grid. Layout cleanup: the panel is still there.
   useLayoutEffect(() => {
@@ -509,7 +510,7 @@ export function DocumentDetailPanel(p: DocumentDetailProps) {
   const own = doc?.ejson ?? null;
   const wantsLoad = doc !== undefined && own === null && id !== "";
   const onWant = useRef(p.onWant);
-  onWant.current = p.onWant;
+  useSyncRef(onWant, p.onWant);
   useEffect(() => {
     if (wantsLoad) onWant.current(id);
   }, [wantsLoad, id, p.page]);
