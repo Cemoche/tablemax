@@ -5,7 +5,7 @@ import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
 import { tip, tipIfCut } from "../../lib/tooltip";
 import type { CsvPick, CsvPreview, CsvReadOptions, ImportRequest, ObjectRef, TransferEvent } from "../../lib/types";
-import { isTopModal, useModalFocus } from "../../lib/useModalFocus";
+import { useModalFocus } from "../../lib/useModalFocus";
 import { useChrome } from "../../stores/chrome";
 import { type ImportDialogRequest, transferListener, useTransfers } from "../../stores/transfers";
 import { useWorkspaces } from "../../stores/workspaces";
@@ -128,9 +128,9 @@ export function ImportCsvDialog({ request, onClose }: Props) {
 /** The file could not be picked (the connection cannot import, the file cannot be read). */
 function PickFailed({ message, onClose }: { message: string; onClose: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
-  useModalFocus(ref);
+  // Escape goes to the topmost modal only (#426): this one when nothing is above it.
+  useModalFocus(ref, undefined, onClose);
   const titleId = useId();
-  useEscape(onClose, () => false, ref);
   return (
     <div className="fixed inset-0 z-modal flex items-center justify-center bg-bg/70">
       <div
@@ -154,26 +154,6 @@ function PickFailed({ message, onClose }: { message: string; onClose: () => void
       </div>
     </div>
   );
-}
-
-/** Escape closes, unless `held()` (a start in flight, a question on top that answers it). */
-function useEscape(close: () => void, held: () => boolean, root: React.RefObject<Element | null>) {
-  const closeRef = useRef(close);
-  closeRef.current = close;
-  const heldRef = useRef(held);
-  heldRef.current = held;
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      // A dialog above this one answers Escape first.
-      if (!isTopModal(root.current)) return;
-      e.preventDefault();
-      e.stopPropagation();
-      if (!e.repeat && !heldRef.current()) closeRef.current();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, []);
 }
 
 /** The tabs open on `object` in the workspace (the ones an import into it must reload). */
@@ -201,7 +181,11 @@ interface WindowProps extends Props {
 
 function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
   const ref = useRef<HTMLDivElement>(null);
-  useModalFocus(ref);
+  // Escape goes to the topmost modal only (#426); while a start is in flight or the
+  // confirmation answers it, the press is taken and nothing closes.
+  useModalFocus(ref, undefined, () => {
+    if (!busy.current && !confirmingRef.current) onClose();
+  });
   const titleId = useId();
   const id = useId();
   const workspaceId = request.workspaceId;
@@ -347,7 +331,6 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
   const busy = useRef(false);
   const confirmingRef = useRef(false);
   confirmingRef.current = confirming !== null;
-  useEscape(onClose, () => busy.current || confirmingRef.current, ref);
 
   // Import unmounts when the job starts: focus goes to the progress section; back on the form
   // after a failure, to Import.
