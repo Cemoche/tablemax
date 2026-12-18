@@ -873,7 +873,7 @@ export type LineBreak = "crlf" | "lf";
  * transfer/export.rs ExportSource: what an export reads. `columns`: the exported columns by
  * name, in the file's order; empty = every column, in definition order. `table`: every row
  * through the grid's filters and order; `page`: exactly the page the grid shows; `rows`: the
- * selected rows, read again by their row key (1,000 at most).
+ * selected rows, read again by their row key (1,000 at most); `sqlResult`: a SQL tab's result.
  */
 export type ExportSource =
   | {
@@ -885,7 +885,13 @@ export type ExportSource =
       sort: [string, SortDir] | null;
     }
   | { kind: "page"; request: PageRequest; columns: string[] }
-  | { kind: "rows"; object: ObjectRef; columns: string[]; keys: RowKey[] };
+  | { kind: "rows"; object: ObjectRef; columns: string[]; keys: RowKey[] }
+  /**
+   * The whole result of a statement a SQL tab ran, run again on the tab's session
+   * (`sessionId`): `sql` as the tab wrote it (no automatic LIMIT), one the session's last run
+   * ran, and a read (the backend refuses anything else); `columns` by position in the result.
+   */
+  | { kind: "sqlResult"; sessionId: string; sql: string; columns: number[] };
 
 /**
  * transfer/export.rs ExportFormat. CSV: `delimiter` one character (`,` `;` tab `|`…),

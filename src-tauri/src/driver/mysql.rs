@@ -4464,6 +4464,24 @@ impl SessionBase for MySession {
 
 #[async_trait]
 impl Session for MySession {
+    async fn transaction_open(&self) -> AppResult<Option<bool>> {
+        use mysql_async::consts::StatusFlags;
+        let mut inner = self.inner.lock().await;
+        let Some(conn) = inner.conn.as_mut() else {
+            return Err(Self::gone());
+        };
+        if let Err(e) = conn.query_drop("DO 0").await {
+            let e = map_err(&e, true);
+            self.note_loss(&e);
+            return Err(e);
+        }
+        Ok(conn.last_ok_packet().map(|ok| {
+            let f = ok.status_flags();
+            f.contains(StatusFlags::SERVER_STATUS_IN_TRANS)
+                || !f.contains(StatusFlags::SERVER_STATUS_AUTOCOMMIT)
+        }))
+    }
+
     fn dialect(&self) -> Dialect {
         Dialect::MySql
     }

@@ -356,8 +356,17 @@ test("ExportRequest fixtures", () => {
     JSON.parse(
       '{"source":{"kind":"rows","object":{"schema":"app","name":"items"},"columns":["id"],"keys":[[["id",{"t":"int","v":1}]],[["id",{"t":"int","v":2}]]]},"format":{"kind":"sql","table":null,"rowsPerStatement":100,"dropTable":true,"createTable":true}}',
     ),
+    JSON.parse(
+      '{"source":{"kind":"sqlResult","sessionId":"s1","sql":"SELECT id, name FROM items","columns":[1,0]},"format":{"kind":"sql","table":{"schema":null,"name":"copy"},"rowsPerStatement":50,"dropTable":false,"createTable":false}}',
+    ),
   ];
-  const [table, page, rows] = requests;
+  const [table, page, rows, result] = requests;
+  if (result.source.kind === "sqlResult")
+    expect([result.source.sessionId, result.source.sql, result.source.columns]).toEqual([
+      "s1",
+      "SELECT id, name FROM items",
+      [1, 0],
+    ]);
   if (table.source.kind === "table") expect(table.source.sort).toEqual(["name", "desc"]);
   if (table.format.kind === "csv") expect([table.format.delimiter, table.format.nullText]).toEqual([";", "\\N"]);
   if (page.source.kind === "page") expect(page.source.request.offset).toBe(600);
@@ -367,6 +376,7 @@ test("ExportRequest fixtures", () => {
     ["table", "csv"],
     ["page", "json"],
     ["rows", "sql"],
+    ["sqlResult", "sql"],
   ]);
 });
 
