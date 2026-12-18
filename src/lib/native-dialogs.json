@@ -4,5 +4,13 @@
     "text": "This TableMax window did not answer its close request: it may be busy. Wait for it, or close it now and lose any unsaved changes in it?",
     "wait": "Wait",
     "close": "Close Window"
+  },
+  "setupFailure": {
+    "title": "TableMax Could Not Start",
+    "quit": "Quit",
+    "dataFolder": "TableMax could not find or create its data folder in your user profile. Check that your user folder exists and can be written, then open TableMax again.",
+    "webviewFolder": "TableMax could not open its window: the folder where the window keeps its data cannot be written. The disk may be full, or the folder read-only. Free some disk space or fix the folder's permissions, then open TableMax again.",
+    "webview": "TableMax could not open its window: the system's web view did not start. Install or repair the system's web view component (on Windows, the Microsoft Edge WebView2 Runtime), then open TableMax again.",
+    "internal": "TableMax could not start because of an internal error. Open TableMax again; if this keeps happening, please report it."
   }
 }

@@ -636,7 +636,7 @@ last bullet).
 
 ## MongoDB (read only)
 
-TableMax reads MongoDB 4.4 and newer (an older server is refused with a message saying so).
+TableMax reads MongoDB 4.4 and newer, 4.4.0 included (checked on a real 4.4.0 server; an older server is refused with a message saying so).
 It writes nothing: no document, index or collection can be created, changed or deleted, and
 the collection tab carries a **Read only** badge.
 
@@ -682,6 +682,96 @@ query or of the page to a JSON (relaxed or canonical Extended JSON) or CSV file.
 count is capped on large collections, and every read has a server-side time limit.
 MongoDB is read only in this version, so the confirmations of safe mode do not apply to it:
 **Confirm all queries** is not offered on a MongoDB connection.
+
+## Import and export
+
+TableMax writes a table, a filtered grid, a page, some selected rows or a whole query result
+to a file, and reads a CSV file into a table. Both run as background jobs: they stream, they
+can be cancelled, and they never hold a whole table or file in memory. They are offered on
+PostgreSQL, MySQL / MariaDB and SQLite; a MongoDB connection has neither (it is read only).
+**Transfers** in the toolbar lists the running and finished jobs of the workspace (at most
+4 running at a time per workspace), with Cancel and the path of a finished file.
+
+### Export
+
+Entries: **Export...** in the sidebar's menu of a table or view; **Export** in the filter
+bar and the **Export** group of the grid's menus (**All rows...**, **Current page...**,
+**Selected rows...**); **Export...** in a SQL tab's result bar; the palette actions
+**Export Table...** and **Export Result...**. None has a shortcut.
+
+- **What is exported**: a whole table or view; the rows the grid shows through its applied
+  filters and sort; the rows of the current page; or the whole result of a statement. Chosen
+  columns only, in the order you set (Alt+Up / Alt+Down).
+- **Selected rows** are read again from the database by their row key, so values are
+  complete. At most 1,000 rows can be selected for an export; the entry is off, and says
+  why, on a view, a table without a row key, with only new (uncommitted) rows selected, or
+  with more than 1,000 rows selected. Pending edits are not exported.
+- **A SQL result** is the statement run again as a stream on the tab's own session, without
+  the automatic `LIMIT`, so it goes past the 10,000 rows the tab keeps. Only a statement
+  the tab ran and that reads (`SELECT`, `WITH`, `VALUES`, `SHOW`...) is accepted; a write,
+  DDL, several statements or a statement the tab did not run is refused. The tab is busy
+  while it runs, and its Cancel stops the export. On MySQL / MariaDB the export is refused
+  while the tab has an open transaction (or autocommit is off): commit or roll back first.
+  A cancelled export there closes the tab's connection, and the tab reconnects on its next run.
+- **Formats**: CSV (delimiter `,` `;` Tab or `|`, header on or off, NULL written as empty,
+  `NULL` or `\N`, LF or CRLF, optional UTF-8 BOM); JSON (an array of objects); SQL (`INSERT`
+  statements, 1 to 1,000 rows each, with optional `CREATE TABLE` and, with it, `DROP TABLE IF
+  EXISTS`; for a view or a result you give the table name the INSERTs go to, and no `CREATE`
+  or `DROP` is written). Files are the same text as the grid's Copy formats, plus a final
+  line break. The last format and options are remembered.
+- **Values are whole**: text, JSON and binary are read in full. If a value cannot be read in
+  full the export fails; it never writes a cut value.
+- **Safe mode**: exporting a table never asks. Exporting a SQL result asks only on
+  **Confirm all queries**, because the statement is run again.
+
+### Import from CSV
+
+Entries: **Import from CSV...** in the sidebar's table menu, **Import** in the grid's menu of
+a table tab, the palette action **Import CSV...**. TableMax opens the file picker itself,
+detects the delimiter (`,` `;` Tab `|`) and the encoding, and shows a 100-row preview.
+
+- **File**: UTF-8 (BOM allowed) or Windows-1252; UTF-16 files are refused with a message.
+  You can change the delimiter, quote, encoding and header. A record is limited to 64 MiB and
+  16,384 fields. There is no limit on the file size or the number of rows.
+- **NULL text**: a field equal to this text (at most 64 characters; empty by default, so an
+  empty field is NULL) becomes NULL.
+- **Mapping**: each field of the file goes to a column of the table, or **Do not import**.
+  **By name** and **By position** fill it in; generated columns are never offered. Binary
+  columns take `0x<hex>`.
+- **New table**: choose **New table...** as the target. The name defaults to the file name;
+  each column has a name and a type guessed from the first 1,000 records (at most 16 MiB):
+  integers, decimals, dates and timestamps only when every value keeps its text exactly
+  (`007` and `+5` stay text). Types can be edited; **Detect types** and **All text** reset
+  them. **Add an id column** makes the table editable in the grid. An existing table or view
+  name is refused; nothing is replaced or appended.
+- **One transaction, all or nothing**: if a row is refused, nothing is written and the
+  message gives the line and column of the file (never the value); when the failure is a
+  conflict with a row of the same batch it gives a range of lines. Cancelling writes nothing.
+- **Values that would change are refused**: on MySQL / MariaDB an integer column takes only
+  `[+-]digits`, a decimal no more decimals than its scale, a `BIT` column only `0x<hex>`;
+  other values are refused with their line and column rather than converted silently.
+- **New table on failure**: on PostgreSQL and SQLite the `CREATE TABLE` is part of the
+  transaction and is rolled back with it. MySQL / MariaDB cannot roll a `CREATE TABLE` back:
+  TableMax drops the table it created, and says so; if the drop fails, or the outcome of the
+  commit is unknown, the table is left and the message tells you to check it.
+- **Refused up front**: views, sequences, engines without transactions, and on MySQL /
+  MariaDB tables with an `INSERT` trigger.
+- **Safe mode**: an import is a write. On a connection that confirms writes, the window shows
+  the statements (the `CREATE TABLE` first, then the first `INSERT`) and nothing is
+  connected or read beyond the preview until you confirm.
+- **Done**: the tabs of the table reload; for a new table the sidebar reloads.
+
+### Partial files and what stays on disk
+
+An export writes to a hidden file `.<name>.<8 hex>.tablemax-part` in the folder you chose,
+then renames it to the name you chose when it is complete. A cancelled or failed export, or
+quitting TableMax during an export, leaves no final file and removes the partial one; a file
+that already had that name is replaced only by the final rename. TableMax only opens the
+file dialogs itself: the app has no permission to read or write other paths, and nothing is
+sent anywhere but the database and the file you chose.
+
+Not yet: Excel files, exporting several tables at once, conflict handling on import (update
+or replace), other encodings, and MongoDB.
 
 ## Safe mode
 

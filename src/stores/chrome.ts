@@ -71,6 +71,9 @@ interface ChromeState {
   /** Requests to show a table tab's pending changes and their SQL. */
   previews: Record<string, number>;
   requestPreview: (tabId: string) => void;
+  /** The palette's Export Table…: the table tab opens the export window on its rows. */
+  exports: Record<string, number>;
+  requestExport: (tabId: string) => void;
   /**
    * The palette's Discard changes (#154): the toolbar asks first, as for the shortcut.
    * One counter for the window, so a tab switch never reads as a request.
@@ -170,6 +173,8 @@ export const useChrome = create<ChromeState>((set, get) => ({
   requestReload: (id) => set((s) => ({ reloads: bump(s.reloads, id) })),
   previews: {},
   requestPreview: (tabId) => set((s) => ({ previews: bump(s.previews, tabId) })),
+  exports: {},
+  requestExport: (tabId) => set((s) => ({ exports: bump(s.exports, tabId) })),
   discardRequest: null,
   requestDiscard: (tabId) => set((s) => ({ discardRequest: { tabId, seq: (s.discardRequest?.seq ?? 0) + 1 } })),
   paletteRequest: null,
@@ -221,10 +226,11 @@ export const useChrome = create<ChromeState>((set, get) => ({
     set((s) => (s.tableViews[tabId] === view ? s : { tableViews: { ...s.tableViews, [tabId]: view } })),
   forget: (id) =>
     set((s) =>
-      [s.reloads, s.previews, s.runRequests, s.editorInserts, s.tableViews].some((m) => id in m)
+      [s.reloads, s.previews, s.exports, s.runRequests, s.editorInserts, s.tableViews].some((m) => id in m)
         ? {
             reloads: without(s.reloads, id),
             previews: without(s.previews, id),
+            exports: without(s.exports, id),
             runRequests: without(s.runRequests, id),
             editorInserts: without(s.editorInserts, id),
             tableViews: without(s.tableViews, id),

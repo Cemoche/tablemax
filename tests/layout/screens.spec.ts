@@ -343,6 +343,31 @@ const SCREENS: Screen[] = [
     }),
   ),
   {
+    name: "CSV import window from the sidebar, long names",
+    scenario: { connections: THREE },
+    open: async (page) => {
+      await openWorkspace(page, LONG_ROW);
+      await page.getByRole("treeitem", { name: /^table_an_extremely_long/ }).click({ button: "right" });
+      await page.getByRole("menuitem", { name: "Import from CSV…" }).click();
+      const dialog = page.getByRole("dialog", { name: "Import from CSV" });
+      await expect(dialog).toBeVisible();
+      await expect(dialog.getByRole("combobox", { name: "Column for id" })).toHaveValue("id");
+    },
+  },
+  {
+    // The filter bar in a pane half as wide (#636): its hint line and footer.
+    name: "workspace: split view, table with the filter bar open",
+    scenario: { connections: THREE },
+    open: async (page) => {
+      await tableTab(page);
+      await page.keyboard.press("ControlOrMeta+F");
+      await expect(page.getByRole("checkbox", { name: "Use condition 1" })).toBeVisible();
+      await page.getByRole("button", { name: "Split view" }).click();
+      await expect(page.locator("[data-pane]")).toHaveCount(2);
+      await expect(page.getByRole("checkbox", { name: "Use condition 1" })).toBeVisible();
+    },
+  },
+  {
     name: "workspace: split view, table and SQL editor",
     scenario: { connections: THREE },
     open: async (page) => {

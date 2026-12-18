@@ -672,7 +672,9 @@ pub async fn changes_preview(
 /// another database since, where the connection switches database (#725), and
 /// (`manager::TAB_ON_OTHER_TARGET`) when it reaches another server now (#768). `identity`:
 /// the `TableInfo.identity` the tab read when its changes began; `Invalid`
-/// (`dml::TABLE_REPLACED`, nothing written) when the table is no longer that one (#791).
+/// (`dml::TABLE_REPLACED`, nothing written) when the table is no longer that one (#791), and
+/// (`dml::SERVER_CHANGED`) when the connection reaches another server, or another SQLite
+/// file, than the one it was read on (the server identity it carries, #790).
 #[tauri::command]
 pub async fn changes_apply(
     state: State<'_, SessionManager>,
@@ -847,7 +849,7 @@ pub async fn export_start(
         // A closed webview just drops the event; the job still ends and cleans up.
         let _ = on_event.send(event);
     });
-    export::start_export(&state, &workspace_id, request, database, target, sink)
+    export::start_export(&state, &workspace_id, request, database, confirmed, target, sink)
         .await
         .map(Some)
 }
@@ -863,14 +865,14 @@ pub async fn import_csv_pick(
     state: State<'_, SessionManager>,
     workspace_id: String,
 ) -> AppResult<Option<import::CsvPick>> {
-    import::check_workspace(&state, &workspace_id).await?;
+    let dialect = import::check_workspace(&state, &workspace_id).await?;
     // The database the file is picked on: the preview, the confirmation and the import
     // are refused once the workspace is on another one.
     let database = state.workspace_database_name(&workspace_id)?;
     let Some(path) = dialog::pick_open(&app).await? else {
         return Ok(None);
     };
-    import::pick_preview(&state.transfers(), &workspace_id, database, path)
+    import::pick_preview(&state.transfers(), &workspace_id, dialect, database, path)
         .await
         .map(Some)
 }
@@ -883,7 +885,8 @@ pub async fn import_csv_preview(
     import_id: String,
     options: CsvReadOptions,
 ) -> AppResult<CsvPreview> {
-    import::preview_again(&state.transfers(), &workspace_id, &import_id, options).await
+    let dialect = import::check_workspace(&state, &workspace_id).await?;
+    import::preview_again(&state.transfers(), &workspace_id, dialect, &import_id, options).await
 }
 
 /// The SQL the import's confirmation shows: its first `INSERT` (the file's first record),

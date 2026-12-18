@@ -756,6 +756,8 @@ export const strings = {
       showInDiagram: "Show in Diagram",
       // Import / export, Task 8
       export: "Export…",
+      // Import / export, Task 12: a table only (a view takes no rows), where the grid edits.
+      importCsv: "Import from CSV…",
     },
     treeLabel: "Database objects",
     copyFailed: (message: string) => `Could not copy: ${message}`,
@@ -895,6 +897,11 @@ export const strings = {
       "This table was dropped and created again, or changed, since this tab read it: nothing was written. Discard the changes to reload it, then make them again.",
     databaseStructureChanged:
       "The database's structure changed since this tab read the table (a table, index or view was created, changed or dropped): nothing was written. Discard the changes to reload the table, then make them again.",
+    // #790: the saved connection now reaches another server (or another SQLite file).
+    serverChanged:
+      "This connection now reaches another server, or another database file, than the one this tab read the table on: nothing was written. Discard the changes to reload the table from this one, then make them again.",
+    serverRestarted:
+      "The server restarted, or this connection now reaches another server, since this tab read the table: nothing was written. Discard the changes to reload the table, then make them again.",
     tableNotIdentified:
       "This tab did not record which table its changes were made on: nothing was written. Discard the changes to reload the table, then make them again.",
     otherTableChanges: (table: string) =>
@@ -951,7 +958,35 @@ export const strings = {
       restoreRow: "Restore row",
       restoreRows: (n: number) => `Restore ${n.toLocaleString("en-US")} rows`,
       openReferenced: "Open referenced row",
+      // Import / export, Task 9: the export window on the rows of the tab.
+      export: "Export",
+      exportAll: "All rows…",
+      exportAllLabel: "Export all rows…",
+      exportPage: "Current page…",
+      exportPageLabel: "Export the current page…",
+      exportSelected: "Selected rows…",
+      exportSelectedLabel: "Export the selected rows…",
+      /** Selected rows… while it is off: the reason is part of the entry. */
+      exportSelectedOff: (reason: string) => `Selected rows (${reason})`,
+      // Import / export, Task 12: the CSV import window on the tab's table.
+      import: "Import",
+      importCsv: "From CSV…",
+      importCsvLabel: "Import from CSV…",
     },
+    /** Why the selected rows cannot be exported (they are read again by their row key). */
+    exportReason: {
+      view: "not for a view",
+      noKey: "the table has no row key",
+      onlyNew: "new rows are not saved yet",
+      none: "no row selected",
+      tooMany: "1,000 rows at most",
+      cut: "a key value is only partly loaded",
+      nullKey: "a row's key is NULL",
+      looseKey: "its FLOAT key cannot find the rows again",
+    },
+    /** The export window's note when the tab has pending changes: the file is read from the database. */
+    exportPendingNote: (n: number) =>
+      `Read from the database: this tab's ${n.toLocaleString("en-US")} pending ${n === 1 ? "change is" : "changes are"} not in the file.`,
     /** A value too long for a menu entry is cut with this suffix. */
     menuValueEllipsis: "…",
     headerMenuLabel: (column: string) => `Column ${column}`,
@@ -1136,7 +1171,8 @@ export const strings = {
     clearAll: "Clear all conditions",
     hide: "Hide the filters",
     export: "Export",
-    exportUnavailable: "Export of the filtered rows is not available yet",
+    exportUnavailable: "Export is not available for this connection",
+    exportTitle: "Export the filtered rows",
     sql: "SQL",
     sqlTitle: "Show the SQL WHERE clause of the conditions",
     sqlPreviewLabel: "SQL of the conditions",
@@ -1898,6 +1934,11 @@ export const strings = {
       showTableInDiagram: "Show Table in Diagram",
       // Distribution plan, Task 13 (no shortcut; also the macOS menu item).
       checkForUpdates: "Check for Updates…",
+      // Import / export, Task 9 (no shortcut): the active table tab's rows, through its filters.
+      exportTable: "Export Table…",
+      exportResult: "Export Result…",
+      // Import / export, Task 12 (no shortcut): into the active table tab's table, or one chosen.
+      importCsv: "Import CSV…",
     },
   },
   /**
@@ -2125,7 +2166,8 @@ export const strings = {
   menu: macosMenu.labels,
   /**
    * Native dialogs shown by Rust when no page can show anything (src-tauri/src/close_gate.rs:
-   * a window that does not answer its close request, #795), which reads the same file.
+   * a window that does not answer its close request, #795; src-tauri/src/setup_failure.rs:
+   * a start that failed before any window, #736), which read the same file.
    */
   nativeDialogs,
   /** Buttons of the frameless window (features/chrome/WindowControls). */
@@ -3125,6 +3167,19 @@ export const strings = {
       /** `rows`: the page's row count when known; its size is not a count. */
       scopePage: (rows: string | null) => (rows === null ? "The page shown" : `The page shown (${rows})`),
       scopeRows: (rows: string) => `The selected rows (${rows})`,
+      /** A SQL tab's result (Task 11): its statement is run again, without the automatic LIMIT. */
+      scopeResult: (name: string) => `Every row of ${name}: the statement runs again, without the automatic LIMIT`,
+      /** The export window's name for a SQL tab's result: its statement's number in the run. */
+      resultTitle: (statement: number) => `the result of statement ${statement}`,
+      /** A column name the result gives twice, told apart by its position. */
+      resultColumn: (name: string, position: number) => `${name} (${position})`,
+      /** The results bar's button and its tooltip. */
+      resultButton: "Export…",
+      resultHint: "Export every row of this result to a file (the statement runs again)",
+      /** Why a result cannot be exported (said in the SQL tab's notice area). */
+      resultRunning: "Wait for the query to finish, then export its result.",
+      resultNoRows: "This statement returned no rows to export.",
+      resultSeveralSets: "A statement that returned several result sets cannot be exported.",
       format: "Format",
       formats: { csv: "CSV", json: "JSON", sql: "SQL" },
       options: "Options",
@@ -3162,6 +3217,88 @@ export const strings = {
       cancel: "Cancel",
       failed: "The export could not start",
       transferTitle: (name: string) => `Export of ${name}`,
+    },
+    /** The CSV import window (import / export plan, Task 12). File names, headers, cells: data. */
+    import: {
+      title: "Import from CSV",
+      file: "File",
+      target: "Into table",
+      chooseTable: "Choose a table",
+      noTables: "This schema has no table to import into.",
+      loadingTables: "Loading the tables…",
+      tablesFailed: (message: string) => `Could not list the tables: ${message}`,
+      columnsFailed: (message: string) => `Could not read the table's columns: ${message}`,
+      options: "File options",
+      delimiter: "Delimiter",
+      delimiters: { comma: "Comma (,)", semicolon: "Semicolon (;)", tab: "Tab", pipe: "Pipe (|)", other: "Other" },
+      otherDelimiter: "Other delimiter",
+      quote: "Quote",
+      quotes: { double: "Double (\")", single: "Single (')" },
+      encoding: "Encoding",
+      encodings: { utf8: "UTF-8", windows1252: "Windows-1252" },
+      /** The encoding was assumed (the file is not certainly UTF-8): the preview tells. */
+      encodingUncertain: "Detected encoding is uncertain: check accented letters in the preview.",
+      header: "Column names on the first line",
+      nullText: "NULL written as",
+      nullTextHint: "Empty: an empty field is NULL",
+      match: "Match columns",
+      matchByName: "By name",
+      matchByPosition: "By position",
+      preview: "Preview",
+      /** The mapping list: one row per field of the file. */
+      columns: "Columns",
+      fieldColumn: "Field of the file",
+      sampleColumn: "First value",
+      targetColumn: "Into column",
+      /** A preview column's heading once its field goes to a column. */
+      mappedHeader: (field: string, column: string) => `${field} → ${column}`,
+      /** The preview grid's name. */
+      previewLabel: (rows: number) => `First ${rows.toLocaleString("en-US")} rows of the file`,
+      /** The select above each field of the file. */
+      fieldTarget: (field: string) => `Column for ${field}`,
+      doNotImport: "Do not import",
+      fieldsMapped: (n: number, total: number) => `${n} of ${total} fields imported`,
+      previewTruncated: "The preview stopped early: the file has long lines.",
+      headerIssue: (field: number, name: string) => `Field ${field} is shown as ${name}: its name is empty or repeated.`,
+      problem: "This file cannot be imported as read",
+      reading: "Reading the file…",
+      previewFailed: (message: string) => `Could not read the file: ${message}`,
+      noColumns: "Choose a column for at least one field.",
+      noTarget: "Choose the table to import into.",
+      /** Required columns (NOT NULL, no default, not auto-increment) that no field goes to: the insert would be refused. */
+      requiredUnmapped: (names: string[]) =>
+        names.length === 1
+          ? `Column ${names[0]} is required and not mapped`
+          : `Columns ${names.join(", ")} are required and not mapped`,
+      unsupported: "This connection cannot import CSV files.",
+      import: "Import",
+      importHint: "Import every row in one transaction: all or nothing",
+      starting: "Starting the import…",
+      cancel: "Cancel",
+      failed: "The import could not start",
+      /** The last import of this window failed: nothing was written, the file can be tried again. */
+      lastFailed: "The import failed: nothing was written",
+      transferTitle: (name: string) => `Import into ${name}`,
+      /** The target list's entry for a table the import creates (Task 13). */
+      newTable: "New table…",
+      newTableName: "New table name",
+      noTableName: "Name the new table.",
+      /** The types of the new table's columns: as detected from the file, or text for all. */
+      types: "Column types",
+      detectTypes: "Detect types",
+      allText: "All text",
+      idColumn: "Add an id column",
+      idColumnHint: "An id primary key, numbered by the database, as the table's first column",
+      /** Next to the unchecked id column choice. */
+      idColumnNote: "Without a primary key, the table cannot be edited in the grid.",
+      newColumnName: (field: string) => `Column name for ${field}`,
+      newColumnType: (field: string) => `Column type for ${field}`,
+      importField: (field: string) => `Import ${field}`,
+      nameColumn: "Column name",
+      typeColumn: "Type",
+      emptyColumnName: "Every imported field needs a column name.",
+      /** The new table's types are checked by the database client before anything runs. */
+      typeHint: "A type of this database, such as integer or varchar(100)",
     },
     sizeUnits: ["B", "KB", "MB", "GB", "TB"],
     size: (value: string, unit: string) => `${value} ${unit}`,

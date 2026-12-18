@@ -436,6 +436,12 @@ mod tests {
         assert!(crate::history::list(store, "team", None, 10).unwrap().is_empty());
         assert!(crate::session_state::load_session(store).unwrap().is_none());
         assert!(crate::boards::list(store, "team").unwrap().is_empty());
+        // Migration 7's marks (#895): none, and a connect reads the keyring as before.
+        assert!(!crate::store::typed_left_marked(store, "team", SecretKind::DbPassword).unwrap());
+        let held = MemorySecretStore::new();
+        let key = SecretKey::new("team", SecretKind::DbPassword);
+        held.set(&key, "Tablemax-test-1").unwrap();
+        assert_eq!(crate::store::read_keyring_secret(store, &held, &key).unwrap().as_deref(), Some("Tablemax-test-1"));
         let sec = MemorySecretStore::new();
         let refused = [
             ("save", save_connection(store, &sec, cfg("New"), Some("tablemax".into()), None).map(|_| ())),

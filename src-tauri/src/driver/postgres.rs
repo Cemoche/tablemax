@@ -129,6 +129,8 @@ struct PgSession {
     structure_editing: bool,
     /// What the handshake negotiated (#612), see [`Watched`].
     tls_state: TlsState,
+    /// `Session::server_identity`, read once at connect ([`read_server_identity`], #790).
+    server: Option<String>,
 }
 
 struct PgCanceller {
@@ -873,7 +875,7 @@ impl Drop for AbortOnDrop {
 
 pub async fn connect_postgres(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
     let structure_editing = super::structure_editing_ready(super::DriverKind::Postgres);
-    open_postgres(p, structure_editing).await
+    open_postgres(p, structure_editing, true).await
 }
 
 /// Tests only: [`connect_postgres`] with structure editing on, whatever
@@ -883,10 +885,25 @@ pub async fn connect_postgres(p: &ConnectParams) -> AppResult<Arc<dyn Session>> 
 /// session the manager opens goes through [`connect_postgres`].
 #[doc(hidden)]
 pub async fn connect_postgres_editing_structure(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
-    open_postgres(p, true).await
+    open_postgres(p, true, true).await
 }
 
-async fn open_postgres(p: &ConnectParams, structure_editing: bool) -> AppResult<Arc<dyn Session>> {
+/// Tests only: [`connect_postgres`] whose server identity is read as when the role may not
+/// run `pg_control_system()` (the fallback of [`read_server_identity`], #790), without
+/// revoking anything on the shared test server. Nothing in the app calls it.
+#[doc(hidden)]
+pub async fn connect_postgres_without_control_data(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
+    let structure_editing = super::structure_editing_ready(super::DriverKind::Postgres);
+    open_postgres(p, structure_editing, false).await
+}
+
+/// `control_data`: whether the server identity may come from `pg_control_system()` (false
+/// only for [`connect_postgres_without_control_data`]).
+async fn open_postgres(
+    p: &ConnectParams,
+    structure_editing: bool,
+    control_data: bool,
+) -> AppResult<Arc<dyn Session>> {
     let tls = rustls_client_config_async(&p.ssl)
         .await?
         .map(|c| MakeRustlsConnect::new(Arc::unwrap_or_clone(c)));
@@ -938,11 +955,12 @@ async fn open_postgres(p: &ConnectParams, structure_editing: bool) -> AppResult<
             .query_one("SELECT current_setting('server_version')", &[])
             .await
             .map_err(map_err)?;
+        let server = read_server_identity(&client, control_data).await;
         let handle = guard.0.take().expect("connection task");
-        Ok::<_, AppError>((client, handle, row.get::<_, String>(0), cancel_to))
+        Ok::<_, AppError>((client, handle, row.get::<_, String>(0), cancel_to, server))
     })
     .await;
-    let (client, handle, version, routed_cancel) =
+    let (client, handle, version, routed_cancel, server) =
         opened.map_err(|_| AppError::new(ErrorKind::Connection, "connection timed out"))??;
     let cancel_to = match routed_cancel {
         Some(routed) => CancelTo::Routed(routed),
@@ -966,7 +984,59 @@ async fn open_postgres(p: &ConnectParams, structure_editing: bool) -> AppResult<
         gate: tokio::sync::RwLock::new(()),
         structure_editing,
         tls_state: TlsState::negotiated(p.ssl.mode, encrypted),
+        server,
     }))
+}
+
+/// The server identity of a session (`Session::server_identity`, #790), read once at
+/// connect, never failing it:
+/// - `system_identifier` of `pg_control_system()` (PostgreSQL 9.6+): a 64-bit number drawn
+///   by `initdb`, so another cluster (another host, a container replaced by a new
+///   `initdb`) has another one. It is the same on every physical replica of a cluster
+///   (streaming standbys, a promoted standby after a failover), and on a copy of the data
+///   directory: those are not told apart. The function has no ACL in the catalog, so
+///   every role may run it unless an administrator revoked it;
+/// - else (revoked, older server, a PostgreSQL-compatible engine without it): the server's
+///   start time (`pg_postmaster_start_time()`, as epoch seconds so the session time zone
+///   does not change it) and the current database's oid, which every role may read. A
+///   replaced server starts again, so it is seen; a restart of the same server is seen too
+///   and refuses the commit (fail-closed), saying the server restarted or is another one
+///   ([`dml::SERVER_RESTARTED`]);
+/// - else `None`: tabs bound on such a session are only compared with sessions that read
+///   none either (the saved connection's own target check, #768, still applies).
+///
+/// Failover: standbys share `system_identifier`, so a tab follows the primary to a promoted
+/// standby (the same data lineage). A pooler that moves transactions between several
+/// backend servers (pgbouncer in transaction mode over several hosts) is not seen: the
+/// identity is read once, on whichever backend served the connect.
+async fn read_server_identity(client: &Client, control_data: bool) -> Option<String> {
+    let system = if control_data {
+        client
+            .query_one("SELECT system_identifier::text FROM pg_control_system()", &[])
+            .await
+            .ok()
+            .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten())
+    } else {
+        None
+    };
+    if let Some(id) = system {
+        return Some(dml::server_identity_of(&format!("postgres:system:{id}")));
+    }
+    let row = client
+        .query_one(
+            "SELECT extract(epoch FROM pg_postmaster_start_time())::text, \
+             (SELECT oid::text FROM pg_database WHERE datname = current_database())",
+            &[],
+        )
+        .await
+        .ok()?;
+    let started: Option<String> = row.try_get(0).ok().flatten();
+    let database: Option<String> = row.try_get(1).ok().flatten();
+    Some(dml::restart_bound_identity_of(&format!(
+        "postgres:started:{}:{}",
+        started?,
+        database.unwrap_or_default()
+    )))
 }
 
 /// What [`PgSession::run`] got back.
@@ -1282,7 +1352,7 @@ impl PgSession {
             if e.code() == Some(&SqlState::UNDEFINED_TABLE)
                 || e.code() == Some(&SqlState::INVALID_SCHEMA_NAME)
             {
-                return dml::check_identity(Dialect::Postgres, guard, None);
+                return dml::check_identity(Dialect::Postgres, guard, self.server.as_deref(), None);
             }
             return Err(self.map_live_err(e));
         }
@@ -1291,7 +1361,8 @@ impl PgSession {
             .await
             .map_err(|e| self.map_live_err(e))?
             .map(|r| r.get(0));
-        dml::check_identity(Dialect::Postgres, guard, found.map(|oid| oid.to_string()).as_deref())
+        let found = found.map(|oid| oid.to_string());
+        dml::check_identity(Dialect::Postgres, guard, self.server.as_deref(), found.as_deref())
     }
 
     /// Ends the transaction a call opened. A `ROLLBACK` the server refused as cancelled
@@ -1924,7 +1995,7 @@ impl PgSession {
             row_key,
             has_rowid: false,
             order_key: Vec::new(),
-            identity: Some(rel.oid.to_string()),
+            identity: Some(dml::bind_server(self.server.as_deref(), &rel.oid.to_string())),
         })
     }
 }
@@ -3061,7 +3132,12 @@ impl Session for PgSession {
 
     async fn table_identity(&self, obj: &ObjectRef) -> AppResult<Option<String>> {
         let _gate = self.gate.read().await;
-        Ok(Some(self.relation(obj).await?.oid.to_string()))
+        let oid = self.relation(obj).await?.oid.to_string();
+        Ok(Some(dml::bind_server(self.server.as_deref(), &oid)))
+    }
+
+    fn server_identity(&self) -> Option<&str> {
+        self.server.as_deref()
     }
 
     async fn ddl_context(&self, obj: &ObjectRef) -> AppResult<DdlContext> {

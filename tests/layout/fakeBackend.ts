@@ -82,6 +82,27 @@ export function installFakeBackend(scenario: FakeScenario): void {
     binary: false,
     comment: i === 5 ? `A comment as long as the name: ${LONG}` : null,
   }));
+  /** The preview of the layout suite's CSV file: a few wide fields, the last ones long. */
+  const csvPreview = () => {
+    const headers = ["id", "name", "total", `note_${LONG}`, "created_at", "status"];
+    return {
+      options: { delimiter: ";", quote: '"', encoding: "windows1252", header: true },
+      headers,
+      rows: Array.from({ length: 30 }, (_, r) => [
+        String(r + 1),
+        `Customer ${r + 1}`,
+        `${r}.50`,
+        `${LONG} ${LONG}`,
+        "2026-12-18 10:00:00",
+        "paid",
+      ]),
+      lines: Array.from({ length: 30 }, (_, r) => r + 2),
+      sizeBytes: 123456,
+      headerIssues: [],
+      problem: null,
+      truncated: false,
+    };
+  };
   const cell = (r: number, c: number) =>
     c === 0
       ? { t: "int", v: r + 1 }
@@ -213,6 +234,15 @@ export function installFakeBackend(scenario: FakeScenario): void {
     workspace_throughput: () => null,
     file_pick: () => null,
     import_tableplus_discard: () => null,
+    // CSV import (Task 12): a picked file with a long name, long headers and long cells.
+    import_csv_pick: () => ({
+      importId: "imp1",
+      fileName: `orders_${LONG}.csv`,
+      encodingCertain: false,
+      preview: csvPreview(),
+    }),
+    import_csv_preview: (a) => ({ ...csvPreview(), options: a.options }),
+    import_csv_discard: () => null,
     // Browsing
     schemas_list: () => ["public", `schema_${LONG}`],
     databases_list: () => ["app", "postgres", `database_${LONG}`],

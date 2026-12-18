@@ -8,15 +8,6 @@ import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { TooltipLayer } from "../chrome/TooltipLayer";
 import { FilterBar } from "./FilterBar";
 
-// The Export button is hidden until the export of rows ships (rowExport.ts): these tests
-// describe it as it will be, so they turn the gate on; `export_hidden_until_it_ships` turns it off.
-const rowExport = vi.hoisted(() => ({ shipped: true }));
-vi.mock("./rowExport", () => ({
-  get ROW_EXPORT_SHIPPED() {
-    return rowExport.shipped;
-  },
-}));
-
 const cols = ["status", "total", "id", "notes"];
 const f = strings.filters;
 const none: WherePreview = { sql: "", display: "" };
@@ -25,7 +16,6 @@ let onClose: ReturnType<typeof vi.fn<() => void>>;
 let previewSql: ReturnType<typeof vi.fn<(filters: Filter[], combine: FilterCombine) => Promise<WherePreview>>>;
 
 beforeEach(() => {
-  rowExport.shipped = true;
   onApply = vi.fn<(filters: Filter[], combine: FilterCombine) => boolean>(() => true);
   onClose = vi.fn<() => void>();
   previewSql = vi.fn<(filters: Filter[], combine: FilterCombine) => Promise<WherePreview>>(async () => none);
@@ -42,9 +32,19 @@ interface SetupProps {
   dialect?: Dialect;
   focusSeq?: number;
   start?: { column: string; seq: number } | null;
+  onExport?: () => void;
 }
 
-function ui({ open = true, filters = [], combine = "and", dialect = "postgres", focusSeq = 0, start = null, blocked = null }: SetupProps = {}) {
+function ui({
+  open = true,
+  filters = [],
+  combine = "and",
+  dialect = "postgres",
+  focusSeq = 0,
+  start = null,
+  blocked = null,
+  onExport,
+}: SetupProps = {}) {
   return (
     <FilterBar
       id="fb"
@@ -59,6 +59,7 @@ function ui({ open = true, filters = [], combine = "and", dialect = "postgres", 
       previewSql={previewSql}
       focusSeq={focusSeq}
       start={start}
+      onExport={onExport}
     />
   );
 }
@@ -527,8 +528,16 @@ test("hint_line_follows_the_keymap: built from the effective shortcuts, a rebind
   ]) {
     expect(hints, text).toHaveTextContent(text);
   }
-  // The whole line is its tooltip (it is cut when the bar is narrow).
-  expect(hints).toHaveAttribute("data-tooltip", hints.textContent);
+  // One element per hint, each shown whole or not at all (#636): the 16 px line hides those
+  // that wrap. The whole list is the line's tooltip.
+  // An empty first item lets the first hint wrap away too (a flex line keeps its first item).
+  expect(hints.firstElementChild).toHaveAttribute("data-hint-spacer");
+  expect(hints.firstElementChild).toHaveClass("w-0", "-mr-3");
+  const items = Array.from(hints.children).slice(1);
+  expect(items).toHaveLength(10);
+  for (const item of items) expect(item).toHaveAttribute("data-whole", "or-none");
+  expect(hints).toHaveClass("flex-wrap", "overflow-hidden", "h-4");
+  expect(hints).toHaveAttribute("data-tooltip", items.map((i) => i.textContent).join(f.hintSeparator));
   act(() =>
     useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "filters.add": "Alt+N", "grid.filters": "Alt+S" } } }),
   );
@@ -580,17 +589,15 @@ test("clear_removes_all_filters: Clear applies no filter and leaves one blank ro
   expect(screen.getByRole("button", { name: f.clear })).toHaveAttribute("data-tooltip", f.clearTitle);
 });
 
-test("export_hidden_until_it_ships: a default build shows no Export button in the filter bar", async () => {
-  const actual = await vi.importActual<typeof import("./rowExport")>("./rowExport");
-  expect(actual.ROW_EXPORT_SHIPPED).toBe(false);
-  rowExport.shipped = false;
-  setup();
-  expect(screen.queryByRole("button", { name: f.export })).toBeNull();
-  expect(screen.queryByText(f.exportUnavailable)).toBeNull();
-  const buttons = within(screen.getByRole("group", { name: f.footer }))
-    .getAllByRole("button")
-    .map((b) => b.getAttribute("aria-label") ?? b.textContent);
-  expect(buttons).toEqual([f.options, f.sql, f.clear, f.applyAll, f.combineButton("AND")]);
+test("export_opens_the_dialog_with_filters: with onExport, Export is on and asks for the export", async () => {
+  const onExport = vi.fn<() => void>();
+  setup({ filters: [eq("status", "paid")], onExport });
+  const exp = screen.getByRole("button", { name: f.export });
+  expect(exp).not.toHaveAttribute("aria-disabled");
+  expect(exp).toHaveAttribute("data-tooltip", f.exportTitle);
+  await userEvent.click(exp);
+  expect(onExport).toHaveBeenCalledTimes(1);
+  expect(onApply).not.toHaveBeenCalled();
 });
 
 test("export_is_disabled_with_a_tooltip: focusable, says why, does nothing", async () => {

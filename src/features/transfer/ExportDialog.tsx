@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { toAppError } from "../../lib/errors";
+import { isConfirmationRequired, toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
@@ -7,6 +7,9 @@ import { tip, tipIfCut } from "../../lib/tooltip";
 import type { ExportFormat, ExportSource } from "../../lib/types";
 import { useModalFocus } from "../../lib/useModalFocus";
 import { type ExportDialogRequest, transferListener, useTransfers } from "../../stores/transfers";
+import { useWorkspaces } from "../../stores/workspaces";
+import { ConfirmRunDialog } from "../safety/ConfirmRunDialog";
+import { type LiveEnvSource, useLiveEnv } from "../workspace/useLiveEnv";
 import { StatusText } from "../chrome/StatusText";
 import { cutText, visibleName } from "../documents/fieldNames";
 import { type ColumnChoice, ColumnPicker } from "./ColumnPicker";
@@ -22,6 +25,9 @@ import {
 import { TransferProgress } from "./TransferProgress";
 
 const S = strings.transfer.export;
+
+/** The live environment of a workspace closed meanwhile: nothing to look up. */
+const NO_WORKSPACE: LiveEnvSource = { connectionId: "", envTag: "local", safeMode: null };
 
 const button =
   "rounded-md border border-pill-border bg-btn px-2.5 py-1 text-text outline-none hover:bg-seg-sel focus-visible:focus-ring aria-disabled:text-icon-dim aria-disabled:hover:bg-btn";
@@ -45,10 +51,23 @@ function scopeText(source: ExportSource, name: string, rowCount: number | undefi
       return S.scopePage(rowCount === undefined ? null : rows(rowCount));
     case "rows":
       return S.scopeRows(rows(rowCount ?? source.keys.length));
+    case "sqlResult":
+      return S.scopeResult(name);
   }
 }
 
-const objectOf = (source: ExportSource) => (source.kind === "page" ? source.request.object : source.object);
+/** The exported table or view; none for a query result. */
+const objectOf = (source: ExportSource) =>
+  source.kind === "page" ? source.request.object : source.kind === "sqlResult" ? null : source.object;
+
+/**
+ * The request's source with the chosen columns: names for a table, positions in the result for
+ * a query result (the window's labels tell apart a name the result gives twice).
+ */
+function withColumns(source: ExportSource, offered: string[], chosen: string[]): ExportSource {
+  if (source.kind === "sqlResult") return { ...source, columns: chosen.map((c) => offered.indexOf(c)) };
+  return { ...source, columns: chosen };
+}
 
 /** Rows per INSERT as typed: a whole number in range, else null. */
 function rowsPerStatement(text: string): number | null {
@@ -92,6 +111,10 @@ export function ExportDialog({ request, onClose }: Props) {
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [jobId, setJobId] = useState<string | null>(null);
+  /** A query result's statement safe mode asks about before it is run again. */
+  const [confirming, setConfirming] = useState<string | null>(null);
+  const workspace = useWorkspaces((s) => s.workspaces.find((w) => w.id === request.workspaceId));
+  const env = useLiveEnv(workspace ?? NO_WORKSPACE);
   const transfer = useTransfers((s) => (jobId ? s.transfers.find((t) => t.jobId === jobId) : undefined));
 
   // The Export button unmounts when the job starts: focus goes to the progress section.
@@ -127,23 +150,23 @@ export function ExportDialog({ request, onClose }: Props) {
     const object = objectOf(request.source);
     return {
       kind: "sql",
-      table: tableSource ? null : { schema: object.schema, name: targetTable.trim() },
+      table: tableSource ? null : { schema: object?.schema ?? null, name: targetTable.trim() },
       rowsPerStatement: rows ?? 1,
       dropTable: tableSource && sql.createTable && sql.dropTable,
       createTable: tableSource && sql.createTable,
     };
   };
 
-  const start = () => {
+  const start = (confirmed = false) => {
     if (busy.current || reason !== null) return;
     busy.current = true;
     setStarting(true);
     setError(null);
     saveExportPrefs({ format, csv, sql: { ...sql, rowsPerStatement: rows ?? prefs.sql.rowsPerStatement } });
     const workspaceId = request.workspaceId;
-    const source = { ...request.source, columns: chosen } as ExportSource;
+    const source = withColumns(request.source, request.columns, chosen);
     const listener = transferListener();
-    ipc.exportStart(workspaceId, { source, format: buildFormat() }, listener.onEvent).then(
+    ipc.exportStart(workspaceId, { source, format: buildFormat() }, listener.onEvent, confirmed).then(
       (started) => {
         busy.current = false;
         if (started) {
@@ -159,7 +182,10 @@ export function ExportDialog({ request, onClose }: Props) {
         busy.current = false;
         if (!live.current) return;
         setStarting(false);
-        setError(toAppError(e).message);
+        const err = toAppError(e);
+        // Safe mode asks before a query result is run again: the statement, then Export again.
+        if (isConfirmationRequired(err) && source.kind === "sqlResult") setConfirming(source.sql);
+        else setError(err.message);
       },
     );
   };
@@ -188,6 +214,7 @@ export function ExportDialog({ request, onClose }: Props) {
               <p className="truncate text-text-2" {...tipIfCut(scopeText(request.source, name, request.rowCount))}>
                 {scopeText(request.source, name, request.rowCount)}
               </p>
+              {request.note && <p className="text-warning">{request.note}</p>}
             </section>
             <fieldset className="flex min-w-0 flex-col gap-1">
               <legend className="mb-1 font-medium">{S.format}</legend>
@@ -240,7 +267,7 @@ export function ExportDialog({ request, onClose }: Props) {
                 type="button"
                 className={primary}
                 {...tip(reason ?? S.exportHint)}
-                {...softDisabled(starting || reason !== null, start)}
+                {...softDisabled(starting || reason !== null, () => start())}
               >
                 {S.export}
               </button>
@@ -248,6 +275,20 @@ export function ExportDialog({ request, onClose }: Props) {
           </>
         )}
       </div>
+      {confirming !== null && (
+        <ConfirmRunDialog
+          connectionName={workspace?.name ?? ""}
+          envTag={env.envTag}
+          safeMode={env.mode}
+          statements={[confirming]}
+          flagged={[0]}
+          onCancel={() => setConfirming(null)}
+          onRun={() => {
+            setConfirming(null);
+            start(true);
+          }}
+        />
+      )}
     </div>
   );
 }

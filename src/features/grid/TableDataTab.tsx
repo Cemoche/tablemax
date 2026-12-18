@@ -8,6 +8,7 @@ import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges, useTableRevision } from "../../stores/pendingChanges";
 import { useSettings } from "../../stores/settings";
+import { useTransfers } from "../../stores/transfers";
 import { capabilitiesOf, gridEditingOf, useWorkspaces } from "../../stores/workspaces";
 import { ConfirmRunDialog } from "../safety/ConfirmRunDialog";
 import { readOnlyReason } from "../structure/columnChecks";
@@ -16,6 +17,7 @@ import { IndexView } from "../structure/IndexView";
 import { planRemarks } from "../structure/notes";
 import { StructureChangesPanel } from "../structure/StructureChangesPanel";
 import { StructureTab } from "../structure/StructureTab";
+import { exportSupported, importSupported } from "../transfer/exportSupport";
 import { usePaneFocused } from "../workspace/paneContext";
 import { type LiveEnvSource, useLiveEnv } from "../workspace/useLiveEnv";
 import { Breadcrumb } from "./Breadcrumb";
@@ -24,6 +26,7 @@ import { CopyNotice } from "./CopyNotice";
 import { reconcileLayout } from "./columnLayout";
 import { DataGrid, type GridEditing } from "./DataGrid";
 import { isTruncated } from "./editing";
+import { exportTarget, pageExport, selectedRowsExport, tableExport } from "./exportSources";
 import { FilterBar } from "./FilterBar";
 import { GridContextMenu, type MenuItem, joinMenuGroups } from "./GridContextMenu";
 import { PendingChangesPanel } from "./PendingChangesPanel";
@@ -420,6 +423,88 @@ function TableDataView({
         : []),
     ];
   };
+  // Import / export, Task 9: the export window on every row through the filters and order,
+  // the page shown, or the selected rows (by row key), where the connection exports
+  // (`exportSupported`, as the sidebar's Export…; never documents).
+  const documents = useWorkspaces((st) => {
+    const w = st.workspaces.find((x) => x.id === workspaceId);
+    return w ? capabilitiesOf(w).documents : true;
+  });
+  const exportable = exportSupported(dialect) && !documents;
+  // Import / export, Task 12: a CSV file into this table (not a view), where the connection
+  // imports (as the sidebar's Import from CSV…).
+  const importsCsv = useWorkspaces((st) => {
+    const w = st.workspaces.find((x) => x.id === workspaceId);
+    return w ? importSupported(w.dialect, capabilitiesOf(w)) : false;
+  });
+  const importItems: MenuItem[] =
+    importsCsv && e.info?.kind === "table"
+      ? [
+          { heading: strings.grid.menu.import },
+          {
+            label: strings.grid.menu.importCsv,
+            ariaLabel: strings.grid.menu.importCsvLabel,
+            indent: true,
+            onSelect: () => useTransfers.getState().openImport({ workspaceId, object }),
+          },
+        ]
+      : [];
+  // Read from the database: the window says the tab's pending changes are not in the file.
+  const pendingRows = usePendingChanges((st) => st.rowCount(tabId));
+  const exportFrom = exportTarget(workspaceId, object, e.info, columns, dialect, pendingRows);
+  const shownNames = shownCols.map((i) => modelCols[i]).filter((n): n is string => n !== undefined);
+  const openExport = useTransfers.getState().openExport;
+  const exportAll = () =>
+    openExport(tableExport(exportFrom, { filters: t.filters, combine: t.combine, sort: t.sort }, shownNames));
+  useOnRequest(useChrome((s) => s.exports[tabId] ?? 0), () => {
+    if (exportable) exportAll();
+  });
+  const exportItems = (rows: number[]): MenuItem[] => {
+    if (!exportable) return [];
+    const m = strings.grid.menu;
+    // The page as shown: not while another one loads or after a failed load.
+    const loaded = !t.loading && !t.error ? t.result : null;
+    const selected =
+      e.model && t.result
+        ? selectedRowsExport(
+            exportFrom,
+            { rows: e.model.rows, columns: t.result.columns.map((c) => c.name), data: t.result.rows },
+            rows,
+            shownNames,
+          )
+        : null;
+    return [
+      { heading: m.export },
+      { label: m.exportAll, ariaLabel: m.exportAllLabel, indent: true, onSelect: exportAll },
+      ...(loaded
+        ? [
+            {
+              label: m.exportPage,
+              ariaLabel: m.exportPageLabel,
+              indent: true,
+              onSelect: () =>
+                openExport(
+                  pageExport(
+                    exportFrom,
+                    { object, limit: t.pageSize, offset: t.offset, sort: t.sort, filters: t.filters, combine: t.combine },
+                    shownNames,
+                    loaded.rows.length,
+                  ),
+                ),
+            },
+          ]
+        : []),
+      selected && !("reason" in selected)
+        ? { label: m.exportSelected, ariaLabel: m.exportSelectedLabel, indent: true, onSelect: () => openExport(selected) }
+        : {
+            label: m.exportSelectedOff(selected?.reason ?? strings.grid.exportReason.noKey),
+            indent: true,
+            disabled: true,
+            reachable: true,
+            onSelect: () => {},
+          },
+    ];
+  };
   const quickLookItems = (row: number, col: number): MenuItem[] => [
     { label: strings.grid.menu.quickLook, shortcut: "Enter", onSelect: () => setQuickLook({ row, col }) },
   ];
@@ -501,7 +586,13 @@ function TableDataView({
   const menuItems = target
     ? joinMenuGroups(
         target.col === null
-          ? [links.menuItems(target.row, target.col), copy.menuItems(target.block, shownCols), e.rowItems]
+          ? [
+              links.menuItems(target.row, target.col),
+              copy.menuItems(target.block, shownCols),
+              e.rowItems,
+              exportItems(target.block.rows),
+              importItems,
+            ]
           : [
               [...e.reasonItems, ...quickLookItems(target.row, target.col)],
               links.menuItems(target.row, target.col),
@@ -510,6 +601,8 @@ function TableDataView({
               quickFilterItems(target.row, target.col),
               sortItems(target.col),
               e.rowItems,
+              exportItems(target.block.rows),
+              importItems,
             ],
       )
     : [];
@@ -526,8 +619,11 @@ function TableDataView({
         <div className="flex h-full min-h-0 flex-col">
           <Breadcrumb workspaceId={workspaceId} tabId={tabId} object={object} filters={t.filters} combine={t.combine} />
           {/* Kept once opened, hidden while closed: rows typed but not applied come back (#103). */}
+          {/* In a pane too low for the bar and the bottom bar (a narrow split pane, where both
+              wrap onto several rows), the bar gives way and scrolls on its own instead of
+              spilling under the bottom bar (#636). */}
           {(filtersOpen || barMounted) && (
-            <div ref={filterBarRef} hidden={!filtersOpen}>
+            <div ref={filterBarRef} hidden={!filtersOpen} className="min-h-0 shrink overflow-y-auto">
               <FilterBar
                 id={filterBarId}
                 dialect={dialect}
@@ -543,6 +639,7 @@ function TableDataView({
                 focusSeq={filterFocus}
                 start={filterStart}
                 blocked={e.rowCount > 0 ? strings.grid.commitOrDiscardFirst : null}
+                onExport={exportable ? exportAll : undefined}
               />
             </div>
           )}
