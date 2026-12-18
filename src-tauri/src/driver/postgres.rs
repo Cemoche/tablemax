@@ -1204,6 +1204,96 @@ impl PgSession {
             .map_err(|e| self.map_live_err(e))
     }
 
+    /// `Session::apply_probed`, and with a `guard` `Session::apply_guarded`: the check
+    /// ([`Self::check_table`]) is the transaction's first statement, before any change.
+    async fn apply_checked(
+        &self,
+        stmts: &[Statement],
+        expect_one: &[bool],
+        probes: &[Option<Statement>],
+        guard: Option<&dml::TableGuard>,
+    ) -> AppResult<ApplyOutcome> {
+        dml::check_apply_args(stmts, expect_one)?;
+        let _gate = self.gate.write().await;
+
+        let client = match self.client() {
+            Ok(c) => c,
+            // Found closed before anything was sent.
+            Err(e) => return dml::lost_before_sending(e),
+        };
+        // The bound ends with the transaction (SET LOCAL).
+        let begin = format!(
+            "BEGIN; SET LOCAL lock_timeout = '{}s'",
+            dml::apply_lock_timeout_secs()
+        );
+        if let Err(e) = client.batch_execute(&begin).await {
+            let err = self.map_live_err(e);
+            self.rollback(&client).await;
+            // No change was sent yet.
+            return dml::lost_before_sending(err);
+        }
+        if let Some(guard) = guard
+            && let Err(e) = self.check_table(&client, guard).await
+        {
+            self.rollback(&client).await;
+            // No change was sent yet.
+            return dml::lost_before_sending(e);
+        }
+        let mut affected = Vec::with_capacity(stmts.len());
+        for (i, stmt) in stmts.iter().enumerate() {
+            let result = self.apply_one(&client, stmt).await;
+            let probe = probes.get(i).and_then(Option::as_ref);
+            let recorded = match probe.filter(|_| dml::untouched(expect_one[i], &result)) {
+                Some(p) => {
+                    let found = self.apply_one(&client, p).await.map(|n| n > 0);
+                    dml::record_probed(i, expect_one[i], result, found, &mut affected)
+                }
+                None => dml::record(i, expect_one[i], result, &mut affected),
+            };
+            if let Err(halt) = recorded {
+                self.rollback(&client).await;
+                return halt.into_result();
+            }
+        }
+        match client.batch_execute("COMMIT").await {
+            Ok(()) => Ok(dml::applied(affected)),
+            Err(e) => {
+                let err = self.map_live_err(e);
+                self.rollback(&client).await;
+                dml::commit_failed(affected, err)
+            }
+        }
+    }
+
+    /// Inside the commit's transaction: `guard.object` is still the relation whose
+    /// `pg_class.oid` the tab read (#791), else `Invalid` ([`dml::TABLE_REPLACED`]). A
+    /// statement naming the relation takes its `ACCESS SHARE` lock first, held until the
+    /// transaction ends: a `DROP`, a rename or any other `ALTER` that needs `ACCESS
+    /// EXCLUSIVE` waits for the commit from then on, and the oid read after it (catalog
+    /// reads see what was committed before the lock was granted) is the one the changes will
+    /// reach. A relation gone by then is refused the same way. An oid is only reused after
+    /// the server's 2^32 object ids wrap around; that is the one case it does not see.
+    async fn check_table(&self, client: &Client, guard: &dml::TableGuard) -> AppResult<()> {
+        let lock = format!(
+            "SELECT FROM {} WHERE false",
+            qualified(Dialect::Postgres, &guard.object)
+        );
+        if let Err(e) = client.batch_execute(&lock).await {
+            if e.code() == Some(&SqlState::UNDEFINED_TABLE)
+                || e.code() == Some(&SqlState::INVALID_SCHEMA_NAME)
+            {
+                return dml::check_identity(Dialect::Postgres, guard, None);
+            }
+            return Err(self.map_live_err(e));
+        }
+        let found: Option<u32> = client
+            .query_opt(PG_IDENTITY, &[&guard.object.schema, &guard.object.name])
+            .await
+            .map_err(|e| self.map_live_err(e))?
+            .map(|r| r.get(0));
+        dml::check_identity(Dialect::Postgres, guard, found.map(|oid| oid.to_string()).as_deref())
+    }
+
     /// Ends the transaction a call opened. A `ROLLBACK` the server refused as cancelled
     /// (57014) left the transaction open on a link that works: it is sent again, up to
     /// [`ROLLBACK_ATTEMPTS`] in all; any other failure is retried once. An open transaction
@@ -1404,6 +1494,12 @@ struct PgIndex {
 /// partitioned referencing table), then its own constraint ("constraint … requires it").
 /// Ties broken by name, schema and table: two reads give the same row (it is part of the
 /// structure context `apply_ddl` compares).
+/// The oid of a table, view or materialized view, found the way `relation` finds it: the
+/// identity of `TableInfo` (#791), read again by [`PgSession::check_table`].
+const PG_IDENTITY: &str = "SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+     WHERE c.relname = $2::text AND c.relkind IN ('r', 'p', 'v', 'm') \
+     AND CASE WHEN $1::text IS NULL THEN pg_table_is_visible(c.oid) ELSE n.nspname = $1::text END";
+
 const PG_INDEX_OWNER: &str = "SELECT o.kind, o.name, o.schema, o.rel FROM (\
      SELECT con.contype::text AS kind, con.conname::text AS name, \
        CASE WHEN con.conrelid <> ix.indrelid THEN cn.nspname::text END AS schema, \
@@ -1828,6 +1924,7 @@ impl PgSession {
             row_key,
             has_rowid: false,
             order_key: Vec::new(),
+            identity: Some(rel.oid.to_string()),
         })
     }
 }
@@ -2449,6 +2546,7 @@ mod ddl_tests {
             foreign_keys: vec![],
             row_key: Some(vec!["id".into()]),
             has_rowid: false,
+            identity: None,
             order_key: Vec::new(),
         }
     }
@@ -2941,54 +3039,29 @@ impl Session for PgSession {
         expect_one: &[bool],
         probes: &[Option<Statement>],
     ) -> AppResult<ApplyOutcome> {
-        dml::check_apply_args(stmts, expect_one)?;
-        let _gate = self.gate.write().await;
-        let client = match self.client() {
-            Ok(c) => c,
-            // Found closed before anything was sent.
-            Err(e) => return dml::lost_before_sending(e),
-        };
-        // The bound ends with the transaction (SET LOCAL).
-        let begin = format!(
-            "BEGIN; SET LOCAL lock_timeout = '{}s'",
-            dml::apply_lock_timeout_secs()
-        );
-        if let Err(e) = client.batch_execute(&begin).await {
-            let err = self.map_live_err(e);
-            self.rollback(&client).await;
-            // No change was sent yet.
-            return dml::lost_before_sending(err);
-        }
-        let mut affected = Vec::with_capacity(stmts.len());
-        for (i, stmt) in stmts.iter().enumerate() {
-            let result = self.apply_one(&client, stmt).await;
-            let probe = probes.get(i).and_then(Option::as_ref);
-            let recorded = match probe.filter(|_| dml::untouched(expect_one[i], &result)) {
-                Some(p) => {
-                    let found = self.apply_one(&client, p).await.map(|n| n > 0);
-                    dml::record_probed(i, expect_one[i], result, found, &mut affected)
-                }
-                None => dml::record(i, expect_one[i], result, &mut affected),
-            };
-            if let Err(halt) = recorded {
-                self.rollback(&client).await;
-                return halt.into_result();
-            }
-        }
-        match client.batch_execute("COMMIT").await {
-            Ok(()) => Ok(dml::applied(affected)),
-            Err(e) => {
-                let err = self.map_live_err(e);
-                self.rollback(&client).await;
-                dml::commit_failed(affected, err)
-            }
-        }
+        self.apply_checked(stmts, expect_one, probes, None).await
+    }
+
+    async fn apply_guarded(
+        &self,
+        stmts: &[Statement],
+        expect_one: &[bool],
+        probes: &[Option<Statement>],
+        guard: &dml::TableGuard,
+    ) -> AppResult<ApplyOutcome> {
+        self.apply_checked(stmts, expect_one, probes, Some(guard))
+            .await
     }
 
     async fn table_info(&self, obj: &ObjectRef) -> AppResult<TableInfo> {
         let _gate = self.gate.read().await;
         let rel = self.relation(obj).await?;
         self.table_info_of(&rel, obj).await
+    }
+
+    async fn table_identity(&self, obj: &ObjectRef) -> AppResult<Option<String>> {
+        let _gate = self.gate.read().await;
+        Ok(Some(self.relation(obj).await?.oid.to_string()))
     }
 
     async fn ddl_context(&self, obj: &ObjectRef) -> AppResult<DdlContext> {

@@ -1454,6 +1454,7 @@ mod tests {
             foreign_keys: vec![],
             row_key: Some(vec!["id".into()]),
             has_rowid: false,
+            identity: None,
             order_key: Vec::new(),
         }
     }

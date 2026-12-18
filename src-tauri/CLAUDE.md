@@ -52,7 +52,11 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `dml.rs`: row changes from the grid (`RowChange` → UPDATE/INSERT/DELETE, display-only
   preview, full cell value statements); `Session::apply` runs them in one transaction
   (`apply_probed`: an UPDATE / DELETE that touched no row is probed there, a row still
-  present was skipped by a trigger or rule). SQLite rows whose key holds NULL are found
+  present was skipped by a trigger or rule; `apply_guarded`, #791: first thing in that
+  transaction the table is locked against DROP / ALTER where the engine allows and its
+  `TableInfo::identity` read again — PostgreSQL `pg_class.oid`, MySQL / MariaDB `CREATE_TIME`
+  plus the column list, SQLite the schema cookie — and a table that is not the one the tab
+  read is refused, `dml::TABLE_REPLACED`). SQLite rows whose key holds NULL are found
   by their rowid (`query::rowid_fallback`: pages select it, `TablePage.row_ids` hands it
   over apart from the columns).
   `processes.rs`: server processes (Process List) through the `Session` trait: `list`
