@@ -36,8 +36,6 @@ the list below.
 - The process list.
 - Users and privileges.
 - Structure editing (the Structure view is read-only).
-- File import and export of tables, bulk insert. (MongoDB's **Export…** of documents, and
-  the transfer center it shows its progress in, ship with MongoDB.)
 - Multiple windows.
 
 Keep this list up to date: a PR that switches one of these on in the default build removes
