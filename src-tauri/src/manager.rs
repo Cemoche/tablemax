@@ -2961,6 +2961,10 @@ impl SessionManager {
     /// `Invalid` ([`TABLE_NOT_IDENTIFIED`]), and so is one that is not the metadata the
     /// statements are built from. Then the commit's own transaction checks it again before
     /// any change (`Session::apply_guarded`). Each refusal drops the table's cached metadata.
+    /// The identity carries the server identity of the session it was read on (#790,
+    /// `Session::server_identity`): at both points, a connection that reaches another server
+    /// now (the same saved connection resolved elsewhere, another SQLite file at the path)
+    /// is refused with `Invalid` ([`dml::SERVER_CHANGED`]), nothing written.
     pub async fn changes_apply_on(
         &self,
         workspace_id: &str,
@@ -3082,7 +3086,10 @@ impl SessionManager {
                 let d = b.dialect();
                 match b.table_identity(obj).await {
                     Ok(live) => Ok((d, live)),
-                    Err(e) if e.kind == ErrorKind::NotFound => Ok((d, Some(String::new()))),
+                    // No such table on this server: still compared as being on it (#790).
+                    Err(e) if e.kind == ErrorKind::NotFound => {
+                        Ok((d, Some(dml::bind_server(b.server_identity(), ""))))
+                    }
                     Err(e) => Err(e),
                 }
             })
@@ -3100,7 +3107,7 @@ impl SessionManager {
             self.invalidate_table_info(workspace_id, obj);
         }
         if live != identity {
-            return Err(dml::not_the_table_read(d));
+            return Err(dml::identity_mismatch(d, identity, &live));
         }
         Ok(())
     }
@@ -5599,7 +5606,7 @@ fn table_guard(
     };
     match identity {
         None => Err(AppError::new(ErrorKind::Invalid, TABLE_NOT_IDENTIFIED)),
-        Some(tab) if tab != read => Err(dml::not_the_table_read(d)),
+        Some(tab) if tab != read => Err(dml::identity_mismatch(d, tab, read)),
         Some(tab) => Ok(Some(TableGuard {
             object: info.object.clone(),
             identity: tab.to_string(),
