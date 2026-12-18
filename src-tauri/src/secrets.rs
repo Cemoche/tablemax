@@ -399,7 +399,7 @@ impl SecretStore for BoundedSecretStore {
                 }
             },
         )
-        .map_err(|e| when_late(e, "; if it answers later, the entry is removed and the next connect asks for it"))
+        .map_err(|e| when_late(e, &format!("; the next connect asks for the {}", secret_name(key.kind))))
     }
 
     fn get(&self, key: &SecretKey) -> AppResult<Option<String>> {
@@ -662,7 +662,7 @@ mod tests {
         gate.close();
         let e = s.set(&key, "typed").unwrap_err();
         assert_eq!((e.kind, e.keyring), (ErrorKind::Secret, Some(KeyringUnanswered::TimedOut)));
-        assert!(e.message.contains("the entry is removed"), "{}", e.message);
+        assert!(e.message.ends_with("; the next connect asks for the password"), "{}", e.message);
         assert!(!e.message.contains("typed\""));
         gate.open();
         settle(&s);

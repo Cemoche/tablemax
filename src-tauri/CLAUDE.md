@@ -229,8 +229,9 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   entry removes it first, else a `get` says what the keyring holds and `read_previous` reads
   it as `Unreadable`. Across restarts (#895): `store::save_connection` marks every saved
   entry whose set timed out (`keyring_typed_left`, migration 7: id + kind; a mark it cannot
-  write is said in the save's error), a successful save or delete of the entry clears it,
-  and a connect reads through `store::read_keyring_secret`, which removes a marked entry
+  write is said in the save's error, and so is one a successful save cannot clear), a
+  successful save, delete or start-up repair write of the entry clears it, a deleted row
+  drops its marks (and `drop_orphans` at start), and a connect reads through `store::read_keyring_secret`, which removes a marked entry
   first or refuses. Callers serialize same-entry calls with the identity lock.
   `testing::GatedSecretStore` (tests): a store that blocks until opened. `MemorySecretStore` (tests).
 - `keyring_sweep.rs` (#850) — the daily keyring cleanup, a spawned task started by the manager after the

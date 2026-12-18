@@ -527,6 +527,11 @@ impl ConnectionStore {
             "DELETE FROM mongo_queries WHERE connection_id NOT IN (SELECT id FROM connections)",
             [],
         );
+        // Marks of keyring entries (#895) of a connection whose row is gone.
+        let _ = conn.execute(
+            "DELETE FROM keyring_typed_left WHERE connection_id NOT IN (SELECT id FROM connections)",
+            [],
+        );
     }
 
     /// Runs `f` on the store's connection (blocking; callers use `spawn_blocking`).
@@ -1227,7 +1232,13 @@ fn scrub(cfg: &ConnectionConfig) -> (ConnectionConfig, Found) {
 /// Where a secret found in a saved field goes: the keyring under `mode` Keyring or None (a
 /// secret already stored there is kept), and the storage is then the keyring; without a
 /// keyring, or under Ask, it is dropped and asked at each connect.
-fn keep_found(secrets: &dyn SecretStore, key: &SecretKey, mode: PasswordMode, found: &str) -> PasswordMode {
+fn keep_found(
+    store: &ConnectionStore,
+    secrets: &dyn SecretStore,
+    key: &SecretKey,
+    mode: PasswordMode,
+    found: &str,
+) -> PasswordMode {
     if mode == PasswordMode::Ask || !secrets.available() {
         return PasswordMode::Ask;
     }
@@ -1235,8 +1246,14 @@ fn keep_found(secrets: &dyn SecretStore, key: &SecretKey, mode: PasswordMode, fo
         Ok(Some(_)) => PasswordMode::Keyring,
         // Read back before the row loses its copy: a locked or refusing keyring that says yes
         // without keeping it means the password is gone, and the connection asks for it.
+        // The entry now holds what the row says: its mark (#895) goes, or a connect would
+        // remove it; a mark that stays makes the connection ask.
         Ok(None) if secrets.set(key, found).is_ok() && secrets.get(key).ok().flatten().as_deref() == Some(found) => {
-            PasswordMode::Keyring
+            if clear_typed_left(store, &key.connection_id, key.kind) {
+                PasswordMode::Keyring
+            } else {
+                PasswordMode::Ask
+            }
         }
         _ => PasswordMode::Ask,
     }
@@ -1326,13 +1343,13 @@ pub fn repair_leaked_secrets(store: &ConnectionStore, secrets: &dyn SecretStore)
         if fixed.kind != DriverKind::Sqlite {
             if let Some(pw) = &found.db {
                 let key = SecretKey::new(fixed.id.clone(), SecretKind::DbPassword);
-                fixed.password_mode = keep_found(secrets, &key, fixed.password_mode, pw);
+                fixed.password_mode = keep_found(store, secrets, &key, fixed.password_mode, pw);
             }
             if let (Some(pw), Some(ssh)) = (&found.ssh, fixed.ssh.as_mut())
                 && ssh.auth == SshAuth::Password
             {
                 let key = SecretKey::new(fixed.id.clone(), SecretKind::SshPassword);
-                ssh.secret_mode = keep_found(secrets, &key, ssh.secret_mode, pw);
+                ssh.secret_mode = keep_found(store, secrets, &key, ssh.secret_mode, pw);
             }
         }
         store.upsert(&fixed)?;
@@ -1658,7 +1675,7 @@ pub fn save_connection(
                 let mut unmarked = false;
                 if e.keyring == Some(crate::error::KeyringUnanswered::TimedOut) {
                     crate::keyring_sweep::note_leftover(store, &cfg.id, crate::updates::now_ms());
-                    if value.is_some() && !fresh {
+                    if value.is_some() && stored.is_some() {
                         unmarked = mark_typed_left(store, &cfg.id, *kind).is_err();
                     }
                 }
@@ -1677,9 +1694,14 @@ pub fn save_connection(
         note_unsaved(store, &cfg.id, fresh, &done);
         return Err(previous.restore(secrets, &done, fresh, &owns, e));
     }
-    // Each entry this save wrote, removed or found empty holds what the row says (#895).
-    for kind in &kinds {
-        clear_typed_left(store, &cfg.id, *kind);
+    // Each entry this save wrote, removed or found empty holds what the row says (#895). A
+    // mark that cannot be cleared makes the next connect remove the entry: said to the user.
+    if let Some(kind) = kinds.iter().copied().find(|kind| !clear_typed_left(store, &cfg.id, *kind)) {
+        let name = secret_name(kind);
+        return Err(AppError::new(
+            ErrorKind::Io,
+            format!("The connection was saved, but TableMax could not record that the keyring now holds its {name}: the next connect removes it and asks for it. Type the {name} again then, or save the connection again"),
+        ));
     }
     Ok(cfg)
 }
@@ -1706,14 +1728,23 @@ fn mark_typed_left(store: &ConnectionStore, id: &str, kind: SecretKind) -> AppRe
 }
 
 /// The entry holds what the app believes (a value it saved, or nothing): its mark goes.
-/// Best effort: a mark left behind only makes the next connect remove the entry first.
-fn clear_typed_left(store: &ConnectionStore, id: &str, kind: SecretKind) {
-    let _ = store.with_conn(|c| {
+/// False when a mark is (or may be) left: the next connect then removes the entry first.
+fn clear_typed_left(store: &ConnectionStore, id: &str, kind: SecretKind) -> bool {
+    let cleared = store.with_conn(|c| {
         c.execute(
             "DELETE FROM keyring_typed_left WHERE connection_id = ?1 AND kind = ?2",
             params![id, kind.as_str()],
         )
         .map_err(io_err)
+    });
+    cleared.is_ok() || matches!(typed_left_marked(store, id, kind), Ok(false))
+}
+
+/// The marks of a connection whose row is gone (#895). Best effort: the next start drops
+/// what is left (`drop_orphans`).
+fn drop_typed_left(store: &ConnectionStore, id: &str) {
+    let _ = store.with_conn(|c| {
+        c.execute("DELETE FROM keyring_typed_left WHERE connection_id = ?1", params![id]).map_err(io_err)
     });
 }
 
@@ -1745,7 +1776,8 @@ pub fn read_keyring_secret(
     if let Err(e) = secrets.delete(key) {
         return Err(if e.keyring.is_some() { e } else { crate::secrets::typed_left_error(key.kind) });
     }
-    clear_typed_left(store, &key.connection_id, key.kind);
+    // A mark that stays only makes the next connect remove the entry again.
+    let _ = clear_typed_left(store, &key.connection_id, key.kind);
     Ok(None)
 }
 
@@ -1909,7 +1941,9 @@ pub fn delete_connection(
     let mut first_err: Option<AppError> = None;
     for kind in SecretKind::ALL {
         match secrets.delete(&SecretKey::new(id, kind)) {
-            Ok(()) => clear_typed_left(store, id, kind),
+            Ok(()) => {
+                let _ = clear_typed_left(store, id, kind);
+            }
             Err(e) => {
                 first_err.get_or_insert(e);
             }
@@ -1922,6 +1956,7 @@ pub fn delete_connection(
         return Err(e);
     }
     store.delete(id)?;
+    drop_typed_left(store, id);
     // A removal that failed leaves an entry no row accounts for: the sweep retries it (#850).
     if left_behind {
         crate::keyring_sweep::note_leftover(store, id, crate::updates::now_ms());
@@ -2558,56 +2593,71 @@ mod tests {
 
     // ---- #895: the mark of a late set whose undo failed survives a restart ----
 
-    /// A store over `gate` whose first call may take long and later ones time out fast.
-    fn late_sets(gate: &std::sync::Arc<crate::secrets::testing::GatedSecretStore>) -> crate::secrets::BoundedSecretStore {
-        use std::time::Duration;
-        crate::secrets::BoundedSecretStore::with_timeouts(gate.clone(), Duration::from_secs(60), Duration::from_millis(50))
+    /// A keyring without time limits whose `set` can act as one that timed out and then took
+    /// effect late with its undo failed: the value is written, the call returns `TimedOut`.
+    #[derive(Default)]
+    struct LateSets {
+        inner: MemorySecretStore,
+        /// `set` writes, then answers `TimedOut`.
+        late: std::sync::atomic::AtomicBool,
+        /// `delete` fails.
+        fail_deletes: std::sync::atomic::AtomicBool,
     }
 
-    /// Waits (bounded) until `gate` saw `n` deletes.
-    fn deletes_reach(gate: &crate::secrets::testing::GatedSecretStore, n: usize) {
-        use std::sync::atomic::Ordering::SeqCst;
-        let start = std::time::Instant::now();
-        while gate.deletes.load(SeqCst) < n {
-            assert!(start.elapsed() < std::time::Duration::from_secs(60), "the late set was never undone");
-            std::thread::sleep(std::time::Duration::from_millis(5));
+    impl LateSets {
+        fn flag(flag: &std::sync::atomic::AtomicBool, on: bool) {
+            flag.store(on, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl SecretStore for LateSets {
+        fn available(&self) -> bool {
+            true
+        }
+        fn set(&self, key: &SecretKey, value: &str) -> AppResult<()> {
+            self.inner.set(key, value)?;
+            if self.late.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(AppError::new(ErrorKind::Secret, "keyring set timed out")
+                    .with_keyring(crate::error::KeyringUnanswered::TimedOut));
+            }
+            Ok(())
+        }
+        fn get(&self, key: &SecretKey) -> AppResult<Option<String>> {
+            self.inner.get(key)
+        }
+        fn delete(&self, key: &SecretKey) -> AppResult<()> {
+            if self.fail_deletes.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(AppError::new(ErrorKind::Secret, "keyring delete failed: refused"));
+            }
+            self.inner.delete(key)
         }
     }
 
     /// A saved connection whose edit (to another host) timed out in its keyring set, which
-    /// then took effect late while its undo failed: the entry holds the value typed for the
-    /// edit, the row still the previous host. Returns the saved row.
-    fn typed_left_behind(
-        store: &ConnectionStore,
-        gate: &std::sync::Arc<crate::secrets::testing::GatedSecretStore>,
-    ) -> ConnectionConfig {
-        use std::sync::atomic::Ordering::SeqCst;
-        let sec = late_sets(gate);
-        let saved = save_connection(store, &sec, cfg("x", PasswordMode::Keyring), Some("old-pw".into()), None).unwrap();
-        gate.sets_only.store(true, SeqCst);
-        gate.fail_deletes.store(true, SeqCst);
-        gate.close();
+    /// took effect late while its undo failed: the entry holds the value typed for the edit,
+    /// the row still the previous host. Returns the saved row.
+    fn typed_left_behind(store: &ConnectionStore, sec: &LateSets) -> ConnectionConfig {
+        let saved = save_connection(store, sec, cfg("x", PasswordMode::Keyring), Some("old-pw".into()), None).unwrap();
+        LateSets::flag(&sec.late, true);
+        LateSets::flag(&sec.fail_deletes, true);
         let edit = ConnectionConfig { host: "other.example".into(), ..saved.clone() };
-        let err = save_connection(store, &sec, edit, Some("typed-pw".into()), None).unwrap_err();
+        let err = save_connection(store, sec, edit, Some("typed-pw".into()), None).unwrap_err();
         assert_eq!(err.keyring, Some(crate::error::KeyringUnanswered::TimedOut));
         assert!(!err.message.contains("could not record"), "{}", err.message);
-        gate.open();
-        deletes_reach(gate, 1);
+        LateSets::flag(&sec.late, false);
         let key = SecretKey::new(saved.id.clone(), SecretKind::DbPassword);
-        assert_eq!(gate.inner.get(&key).unwrap().as_deref(), Some("typed-pw"), "the undo failed");
+        assert_eq!(sec.inner.get(&key).unwrap().as_deref(), Some("typed-pw"));
         assert_eq!(store.get(&saved.id).unwrap().host, saved.host, "the row was not saved");
         saved
     }
 
     #[test]
     fn a_late_set_left_over_is_never_read_for_a_connect_after_a_restart() {
-        use std::sync::atomic::Ordering::SeqCst;
         let dir = tempfile::tempdir().unwrap();
-        let gate = std::sync::Arc::new(crate::secrets::testing::GatedSecretStore::new());
-        let saved = typed_left_behind(&open(&dir), &gate);
-        // Restart: a new store and a new keyring client (no memory of the late set).
+        let sec = LateSets::default();
+        let saved = typed_left_behind(&open(&dir), &sec);
+        // Restart: a new store (the keyring keeps its entries).
         let store = open(&dir);
-        let sec = late_sets(&gate);
         let key = SecretKey::new(saved.id.clone(), SecretKind::DbPassword);
         assert!(typed_left_marked(&store, &saved.id, SecretKind::DbPassword).unwrap());
         let e = read_keyring_secret(&store, &sec, &key).unwrap_err();
@@ -2616,69 +2666,139 @@ mod tests {
         assert!(!e.message.contains("typed-pw") && !e.message.contains("old-pw"));
         assert!(typed_left_marked(&store, &saved.id, SecretKind::DbPassword).unwrap(), "kept while it cannot be removed");
         // Once the entry can be removed, the connect removes it and finds nothing to send.
-        gate.fail_deletes.store(false, SeqCst);
+        LateSets::flag(&sec.fail_deletes, false);
         assert_eq!(read_keyring_secret(&store, &sec, &key).unwrap(), None);
-        assert_eq!(gate.inner.get(&key).unwrap(), None);
+        assert_eq!(sec.inner.get(&key).unwrap(), None);
         assert!(!typed_left_marked(&store, &saved.id, SecretKind::DbPassword).unwrap());
         // An unmarked entry is read as before.
         sec.set(&key, "new-pw").unwrap();
         assert_eq!(read_keyring_secret(&store, &sec, &key).unwrap().as_deref(), Some("new-pw"));
     }
 
+    /// The same through the real time limit: only the edit's set has the short limit (its
+    /// `read_previous` read a value under the long one), and the late set's undo fails.
+    #[test]
+    fn a_timed_out_set_whose_undo_fails_is_marked() {
+        use crate::secrets::{BoundedSecretStore, testing::GatedSecretStore};
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let gate = std::sync::Arc::new(GatedSecretStore::new());
+        let saved = save_connection(&store, gate.as_ref(), cfg("x", PasswordMode::Keyring), Some("old-pw".into()), None).unwrap();
+        let sec = BoundedSecretStore::with_timeouts(gate.clone(), Duration::from_secs(60), Duration::from_millis(50));
+        gate.sets_only.store(true, SeqCst);
+        gate.fail_deletes.store(true, SeqCst);
+        gate.close();
+        let edit = ConnectionConfig { host: "other.example".into(), ..saved.clone() };
+        let err = save_connection(&store, &sec, edit, Some("typed-pw".into()), None).unwrap_err();
+        assert_eq!(err.keyring, Some(crate::error::KeyringUnanswered::TimedOut));
+        assert!(err.message.contains("the next connect asks for the password"), "{}", err.message);
+        gate.open();
+        let start = Instant::now();
+        while gate.deletes.load(SeqCst) < 1 {
+            assert!(start.elapsed() < Duration::from_secs(60), "the late set was never undone");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let key = SecretKey::new(saved.id.clone(), SecretKind::DbPassword);
+        assert_eq!(gate.inner.get(&key).unwrap().as_deref(), Some("typed-pw"), "the undo failed");
+        // Restart, without time limits.
+        let store = open(&dir);
+        assert!(read_keyring_secret(&store, gate.as_ref(), &key).unwrap_err().message.contains("save it again"));
+    }
+
     #[test]
     fn a_save_that_settles_the_entry_clears_the_mark() {
-        use std::sync::atomic::Ordering::SeqCst;
         let dir = tempfile::tempdir().unwrap();
-        let gate = std::sync::Arc::new(crate::secrets::testing::GatedSecretStore::new());
-        let saved = typed_left_behind(&open(&dir), &gate);
+        let sec = LateSets::default();
+        let saved = typed_left_behind(&open(&dir), &sec);
         let store = open(&dir);
-        let sec = late_sets(&gate);
-        gate.fail_deletes.store(false, SeqCst);
+        LateSets::flag(&sec.fail_deletes, false);
         save_connection(&store, &sec, saved.clone(), Some("right-pw".into()), None).unwrap();
         assert!(!typed_left_marked(&store, &saved.id, SecretKind::DbPassword).unwrap());
         let key = SecretKey::new(saved.id.clone(), SecretKind::DbPassword);
         assert_eq!(read_keyring_secret(&store, &sec, &key).unwrap().as_deref(), Some("right-pw"));
         // A save that keeps the stored secret (none typed) settles nothing: the mark stays.
         let dir = tempfile::tempdir().unwrap();
-        let gate = std::sync::Arc::new(crate::secrets::testing::GatedSecretStore::new());
-        let saved = typed_left_behind(&open(&dir), &gate);
+        let sec = LateSets::default();
+        let saved = typed_left_behind(&open(&dir), &sec);
         let store = open(&dir);
-        let sec = late_sets(&gate);
         save_connection(&store, &sec, ConnectionConfig { name: "renamed".into(), ..saved.clone() }, None, None).unwrap();
         assert!(typed_left_marked(&store, &saved.id, SecretKind::DbPassword).unwrap());
     }
 
+    /// A mark that cannot be cleared after a save is said: the next connect removes the
+    /// secret just saved.
     #[test]
-    fn a_delete_clears_the_mark() {
-        use std::sync::atomic::Ordering::SeqCst;
+    fn a_mark_that_cannot_be_cleared_is_said() {
         let dir = tempfile::tempdir().unwrap();
-        let gate = std::sync::Arc::new(crate::secrets::testing::GatedSecretStore::new());
-        let saved = typed_left_behind(&open(&dir), &gate);
+        let sec = LateSets::default();
         let store = open(&dir);
-        let sec = late_sets(&gate);
-        gate.fail_deletes.store(false, SeqCst);
+        let saved = typed_left_behind(&store, &sec);
+        LateSets::flag(&sec.fail_deletes, false);
+        store
+            .with_conn(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER keep_marks BEFORE DELETE ON keyring_typed_left BEGIN SELECT RAISE(ABORT, 'kept'); END;",
+                )
+                .map_err(io_err)
+            })
+            .unwrap();
+        let err = save_connection(&store, &sec, saved.clone(), Some("right-pw".into()), None).unwrap_err();
+        assert!(err.message.starts_with("The connection was saved"), "{}", err.message);
+        assert!(err.message.contains("Type the password again"), "{}", err.message);
+        assert!(!err.message.contains("right-pw"));
+    }
+
+    #[test]
+    fn a_delete_clears_the_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        let sec = LateSets::default();
+        let saved = typed_left_behind(&open(&dir), &sec);
+        let store = open(&dir);
+        LateSets::flag(&sec.fail_deletes, false);
         delete_connection(&store, &sec, &saved.id).unwrap();
         assert!(!typed_left_marked(&store, &saved.id, SecretKind::DbPassword).unwrap());
+        // A row deleted while its removals fail (it holds no keyring secret) loses its marks
+        // too, and marks of an id without a row go at the next start.
+        let saved = typed_left_behind(&store, &sec);
+        let ask = ConnectionConfig { password_mode: PasswordMode::Ask, ..store.get(&saved.id).unwrap() };
+        store.upsert(&ask).unwrap();
+        LateSets::flag(&sec.fail_deletes, true);
+        delete_connection(&store, &sec, &saved.id).unwrap();
+        assert!(!typed_left_marked(&store, &saved.id, SecretKind::DbPassword).unwrap());
+        mark_typed_left(&store, "gone", SecretKind::DbPassword).unwrap();
+        drop(store);
+        assert!(!typed_left_marked(&open(&dir), "gone", SecretKind::DbPassword).unwrap());
+    }
+
+    /// Only an entry a row may use is marked: a new connection's timed-out set is not.
+    #[test]
+    fn a_new_connection_is_not_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let sec = LateSets::default();
+        LateSets::flag(&sec.late, true);
+        assert!(save_connection(&store, &sec, cfg("x", PasswordMode::Keyring), Some("typed-pw".into()), None).is_err());
+        let marks: i64 = store
+            .with_conn(|c| c.query_row("SELECT COUNT(*) FROM keyring_typed_left", [], |r| r.get(0)).map_err(io_err))
+            .unwrap();
+        assert_eq!(marks, 0);
     }
 
     /// Fail closed: a mark that cannot be written is said in the save's error.
     #[test]
     fn a_mark_that_cannot_be_written_is_said() {
-        use std::sync::atomic::Ordering::SeqCst;
         let dir = tempfile::tempdir().unwrap();
         let store = open(&dir);
-        let gate = std::sync::Arc::new(crate::secrets::testing::GatedSecretStore::new());
-        let sec = late_sets(&gate);
+        let sec = LateSets::default();
         let saved = save_connection(&store, &sec, cfg("x", PasswordMode::Keyring), Some("old-pw".into()), None).unwrap();
         store.with_conn(|c| c.execute_batch("DROP TABLE keyring_typed_left").map_err(io_err)).unwrap();
-        gate.sets_only.store(true, SeqCst);
-        gate.close();
+        LateSets::flag(&sec.late, true);
         let err = save_connection(&store, &sec, saved, Some("typed-pw".into()), None).unwrap_err();
         assert_eq!(err.kind, ErrorKind::Secret);
         assert!(err.message.contains("TableMax could not record that the keyring may still save this password"), "{}", err.message);
         assert!(!err.message.contains("typed-pw"));
-        gate.open();
-        deletes_reach(&gate, 1);
     }
 
     #[test]
