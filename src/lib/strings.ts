@@ -754,9 +754,12 @@ export const strings = {
       refresh: "Refresh",
       // ER diagrams, Task 11
       showInDiagram: "Show in Diagram",
+      // Import / export, Task 8
+      export: "Export…",
     },
     treeLabel: "Database objects",
     copyFailed: (message: string) => `Could not copy: ${message}`,
+    exportFailed: (message: string) => `Could not prepare the export: ${message}`,
     clipboardUnavailable: "the clipboard is not available",
   },
   /** The Items tab of a key-value workspace (Redis plan, Task 8): databases and the key tree. */
@@ -887,6 +890,13 @@ export const strings = {
     changeFailed: (n: number, message: string) => `Change ${n} failed: ${message}`,
     commitFailed: (message: string) => `Commit failed: ${message}`,
     commitCancelled: "The commit was cancelled: nothing was written.",
+    // #791: the table was dropped and created again (or changed) since the tab read it.
+    tableReplaced:
+      "This table was dropped and created again, or changed, since this tab read it: nothing was written. Discard the changes to reload it, then make them again.",
+    databaseStructureChanged:
+      "The database's structure changed since this tab read the table (a table, index or view was created, changed or dropped): nothing was written. Discard the changes to reload the table, then make them again.",
+    tableNotIdentified:
+      "This tab did not record which table its changes were made on: nothing was written. Discard the changes to reload the table, then make them again.",
     otherTableChanges: (table: string) =>
       `These changes belong to the table ${table}: nothing was written. Go back to it to commit them.`,
     nothingWritten: "Nothing was written; the changes are still pending.",
@@ -941,7 +951,31 @@ export const strings = {
       restoreRow: "Restore row",
       restoreRows: (n: number) => `Restore ${n.toLocaleString("en-US")} rows`,
       openReferenced: "Open referenced row",
+      // Import / export, Task 9: the export window on the rows of the tab.
+      export: "Export",
+      exportAll: "All rows…",
+      exportAllLabel: "Export all rows…",
+      exportPage: "Current page…",
+      exportPageLabel: "Export the current page…",
+      exportSelected: "Selected rows…",
+      exportSelectedLabel: "Export the selected rows…",
+      /** Selected rows… while it is off: the reason is part of the entry. */
+      exportSelectedOff: (reason: string) => `Selected rows (${reason})`,
     },
+    /** Why the selected rows cannot be exported (they are read again by their row key). */
+    exportReason: {
+      view: "not for a view",
+      noKey: "the table has no row key",
+      onlyNew: "new rows are not saved yet",
+      none: "no row selected",
+      tooMany: "1,000 rows at most",
+      cut: "a key value is only partly loaded",
+      nullKey: "a row's key is NULL",
+      looseKey: "its FLOAT key cannot find the rows again",
+    },
+    /** The export window's note when the tab has pending changes: the file is read from the database. */
+    exportPendingNote: (n: number) =>
+      `Read from the database: this tab's ${n.toLocaleString("en-US")} pending ${n === 1 ? "change is" : "changes are"} not in the file.`,
     /** A value too long for a menu entry is cut with this suffix. */
     menuValueEllipsis: "…",
     headerMenuLabel: (column: string) => `Column ${column}`,
@@ -1126,7 +1160,8 @@ export const strings = {
     clearAll: "Clear all conditions",
     hide: "Hide the filters",
     export: "Export",
-    exportUnavailable: "Export of the filtered rows is not available yet",
+    exportUnavailable: "Export is not available for this connection",
+    exportTitle: "Export the filtered rows",
     sql: "SQL",
     sqlTitle: "Show the SQL WHERE clause of the conditions",
     sqlPreviewLabel: "SQL of the conditions",
@@ -1888,6 +1923,9 @@ export const strings = {
       showTableInDiagram: "Show Table in Diagram",
       // Distribution plan, Task 13 (no shortcut; also the macOS menu item).
       checkForUpdates: "Check for Updates…",
+      // Import / export, Task 9 (no shortcut): the active table tab's rows, through its filters.
+      exportTable: "Export Table…",
+      exportResult: "Export Result…",
     },
   },
   /**
@@ -3104,6 +3142,67 @@ export const strings = {
       finished: (name: string) => `Transfer finished: ${name}`,
       cancelled: (name: string) => `Transfer cancelled: ${name}`,
       failed: (name: string) => `Transfer failed: ${name}`,
+    },
+    /** The export window (import / export plan, Task 8). Names in it are data: text only. */
+    export: {
+      title: "Export",
+      /** What is exported (the scope summary). */
+      scope: "Rows",
+      scopeTable: (name: string) => `Every row of ${name}`,
+      scopeTableFiltered: (name: string) => `The rows of ${name} that match the filters`,
+      /** `rows`: the page's row count when known; its size is not a count. */
+      scopePage: (rows: string | null) => (rows === null ? "The page shown" : `The page shown (${rows})`),
+      scopeRows: (rows: string) => `The selected rows (${rows})`,
+      /** A SQL tab's result (Task 11): its statement is run again, without the automatic LIMIT. */
+      scopeResult: (name: string) => `Every row of ${name}: the statement runs again, without the automatic LIMIT`,
+      /** The export window's name for a SQL tab's result: its statement's number in the run. */
+      resultTitle: (statement: number) => `the result of statement ${statement}`,
+      /** A column name the result gives twice, told apart by its position. */
+      resultColumn: (name: string, position: number) => `${name} (${position})`,
+      /** The results bar's button and its tooltip. */
+      resultButton: "Export…",
+      resultHint: "Export every row of this result to a file (the statement runs again)",
+      /** Why a result cannot be exported (said in the SQL tab's notice area). */
+      resultRunning: "Wait for the query to finish, then export its result.",
+      resultNoRows: "This statement returned no rows to export.",
+      resultSeveralSets: "A statement that returned several result sets cannot be exported.",
+      format: "Format",
+      formats: { csv: "CSV", json: "JSON", sql: "SQL" },
+      options: "Options",
+      delimiter: "Delimiter",
+      delimiters: { comma: "Comma (,)", semicolon: "Semicolon (;)", tab: "Tab", pipe: "Pipe (|)" },
+      header: "Column names on the first line",
+      nullText: "NULL written as",
+      nullTexts: { empty: "Empty", null: "NULL", backslashN: "\\N" },
+      lineBreak: "Line break",
+      lineBreaks: { crlf: "CRLF (Windows)", lf: "LF (macOS, Linux)" },
+      bom: "Byte order mark (BOM), for spreadsheets",
+      csvRule: "Cells are written as stored, including text that a spreadsheet may read as a formula (=, +, -, @).",
+      jsonHint: "An array of objects, one per row, with the column names as keys.",
+      rowsPerStatement: "Rows per INSERT",
+      rowsPerStatementHint: "Between 1 and 1,000",
+      dropTable: "DROP TABLE IF EXISTS first",
+      dropNeedsCreate: "Only with CREATE TABLE",
+      createTable: "CREATE TABLE first",
+      targetTable: "Table name in the INSERTs",
+      targetTableHint: "A view has no table to insert into: name one.",
+      needsTargetTable: "Name the table the INSERTs go to.",
+      badRowsPerStatement: "Rows per INSERT must be a whole number between 1 and 1,000.",
+      columns: "Columns",
+      columnsHint: (up: string, down: string) => `${up} and ${down} move the focused column.`,
+      /** Announced after a column moved: its new place in the file. */
+      moved: (name: string, position: number, total: number) => `${name} moved to position ${position} of ${total}`,
+      selectAll: "All",
+      selectNone: "None",
+      moveUp: (name: string) => `Move ${name} up`,
+      moveDown: (name: string) => `Move ${name} down`,
+      noColumns: "Choose at least one column.",
+      export: "Export…",
+      exportHint: "Choose the file, then export",
+      starting: "Choosing the file…",
+      cancel: "Cancel",
+      failed: "The export could not start",
+      transferTitle: (name: string) => `Export of ${name}`,
     },
     sizeUnits: ["B", "KB", "MB", "GB", "TB"],
     size: (value: string, unit: string) => `${value} ${unit}`,

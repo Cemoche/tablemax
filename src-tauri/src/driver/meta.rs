@@ -153,6 +153,15 @@ pub struct TableInfo {
     /// not sent to the frontend, so the wire does not change.
     #[serde(skip)]
     pub order_key: Vec<String>,
+    /// What tells this table from another one created later under the same name (#791),
+    /// read with the rest of the metadata: a table tab binds it to its pending row changes,
+    /// and the commit reads it again inside its transaction (`Session::apply_guarded`) and
+    /// writes nothing when it differs. PostgreSQL: `pg_class.oid`; MySQL / MariaDB:
+    /// `CREATE_TIME` and the column list; SQLite: the schema cookie of the table's database
+    /// (see each driver's `identity` for what it does not see). `None` on engines whose
+    /// grid has no commit.
+    #[serde(default)]
+    pub identity: Option<String>,
 }
 
 impl TableInfo {
@@ -413,6 +422,7 @@ mod tests {
             foreign_keys: vec![],
             row_key: Some(strings(&["a"])),
             has_rowid: false,
+            identity: None,
             order_key: Vec::new(),
         };
         assert!(info.editable());
