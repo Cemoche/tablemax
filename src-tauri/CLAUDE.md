@@ -4,16 +4,42 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
 
 ## Modules (`src/`)
 
-- `driver/` — `Session` / `Canceller` traits and one driver per engine: `postgres.rs`
+- `driver/` — the capability layer (`mod.rs`): `SessionBase` is what every session does
+  (list, count, cancel, close, lost), `Session` the SQL family, `DocumentSession` the
+  documents (MongoDB) and `KeyValueSession` the keys (Redis); `connect` returns an
+  `AnySession` of one family, and `capabilities(kind)` (`Capabilities`) tells the frontend
+  what to offer (MongoDB: `documents` only, every write and SQL capability off). A SQL entry
+  point of the manager reaches a session through `.sql()` and refuses the other families
+  (`Invalid`). `flags.rs`: the experimental engines (Redis, SQL Server, ClickHouse), each
+  refused unless `TABLEMAX_EXPERIMENTAL` names it; MongoDB is not one since #76.
+  `Session` / `Canceller` traits and one driver per engine: `postgres.rs`
   (tokio-postgres), `mysql.rs` (mysql_async, MySQL + MariaDB; `mysql/structure.rs`: its
   `ddl_context` / `apply_ddl`), `sqlite.rs` (rusqlite),
-  shared SQL helpers `sql.rs`, TLS settings `tls.rs`; `mongo/` (official `mongodb` crate,
-  read only, experimental; `options.rs`: client options and SSH refusals; `bson_value.rs`:
+  shared SQL helpers `sql.rs`, TLS settings `tls.rs`, `retry.rs` (`until_through`: a
+  `ROLLBACK` or a settings restore refused as cancelled by a late cancel is sent again for
+  up to `INTERRUPTED_BOUND`, then the caller closes the connection; MySQL / MariaDB grid
+  commits, imports and structure commits also stop their `KILL QUERY`s before it, #815);
+  `mongo/` (official `mongodb` crate,
+  read only, in every build: no write API is called, checked by source-scan tests in
+  `query.rs`, `info.rs` and `explain.rs`; `options.rs`: client options and SSH refusals; `bson_value.rs`:
   BSON → cells, relaxed / canonical / shell document formats; `input.rs`: query bar input,
   JSON5 read as Extended JSON, `$where` / `$function` / `$accumulator` refused, "filter by
   this value"; `query.rs`: the document reads of `DocumentSession` — a page of a `find`
   capped in documents and bytes, bounded count, sampled field names, one document by its
-  typed `_id` — each with a `maxTimeMS` and cancellable per collection). `keyvalue.rs`:
+  typed `_id` — each with a `maxTimeMS` and cancellable per collection; `info.rs`: collection
+  structure (statistics, indexes, validation, options, view pipeline) and database
+  statistics, fixed reads only; `explain.rs`: the explain of a page, one `explain` command;
+  `export.rs`: the documents of a query to JSON / CSV for `transfer/documents.rs`; a
+  cancelled export also sends `killSessions` of its own session, the one command besides
+  its `find`, #912).
+  `mod.rs`: `connect_mongo`
+  runs `hello` (`isMaster` when the server refuses it as an unknown command: MongoDB 4.4.0 and
+  4.4.1 have no `hello`, #774) and `buildInfo` on one explicit session kept out of the session pool until the
+  connect is over (a refused server then gets no `endSessions`), under a time bound, and
+  `check_hello` refuses a server older than 4.4 or announcing a `maxMessageSizeBytes` over
+  48,000,000: it only stops us going on using such a server (the app's `hello`, the
+  authentication replies and the monitors' heartbeats are read before it; what bounds every
+  read is the vendored driver's own cap, see "Vendored crates", #770). `keyvalue.rs`:
   the key-value family (`KeyValueSession`, its wire types); `redis/` (redis-rs without
   any TLS feature, experimental): `stream.rs` opens the stream itself (`Route`: TCP or an
   SSH channel, no listener; TLS by tokio-rustls, no `Prefer`) and checks every reply
@@ -21,14 +47,19 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `INFO` (version, cluster and sentinel refused), number of databases; `mod.rs`:
   `connect_redis`, `RedisSession` (one multiplexed connection, each browser call a
   pipeline that starts with `SELECT n`, bounded at 60 s; cancel and close abort the task
-  that drives it); `key.rs`: escaped key form, `db<n>` schemas; `command.rs`: console
+  that drives it); `key.rs`: escaped key form, `db<n>` schemas, search patterns, `redis-cli` quoting;
+  `keys.rs`: keyspace, key pages by bounded `SCAN` (never `KEYS`), key header, `UNLINK`; `command.rs`: console
   lines and command classes. `meta.rs`:
   table metadata (`TableInfo`: columns, keys, indexes, foreign keys, row key). `query.rs`: parameterized
   grid statements (`Statement`/`SqlParam`, filters, page and capped filtered count).
   `dml.rs`: row changes from the grid (`RowChange` → UPDATE/INSERT/DELETE, display-only
   preview, full cell value statements); `Session::apply` runs them in one transaction
   (`apply_probed`: an UPDATE / DELETE that touched no row is probed there, a row still
-  present was skipped by a trigger or rule). SQLite rows whose key holds NULL are found
+  present was skipped by a trigger or rule; `apply_guarded`, #791: first thing in that
+  transaction the table is locked against DROP / ALTER where the engine allows and its
+  `TableInfo::identity` read again — PostgreSQL `pg_class.oid`, MySQL / MariaDB `CREATE_TIME`
+  plus the column list, SQLite the schema cookie — and a table that is not the one the tab
+  read is refused, `dml::TABLE_REPLACED`). SQLite rows whose key holds NULL are found
   by their rowid (`query::rowid_fallback`: pages select it, `TablePage.row_ids` hands it
   over apart from the columns).
   `processes.rs`: server processes (Process List) through the `Session` trait: `list`
@@ -47,13 +78,20 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   keywords per engine; MySQL executable comments, hints and `INTO OUTFILE` refused), sends
   its settings around it (PostgreSQL: limits local to a `READ ONLY` transaction, nothing at
   session level; MySQL / MariaDB: session limit and read-only default, then a `READ ONLY`
-  transaction; SQLite: `query_only`), always ends with `ROLLBACK` (a failed one closes the
-  session as lost) and caps rows at `boards::MAX_WIDGET_ROWS`; `prepare` checks the
+  transaction; SQLite: `query_only`), always ends with `ROLLBACK` (one refused as cancelled
+  is sent again for up to `ROLLBACK_BOUND`; still failing, the session is closed as lost;
+  `run_marked` clears the caller's in-statement flag before it, so the manager's cancel
+  stops there, #688) and caps rows at `boards::MAX_WIDGET_ROWS`; `prepare` checks the
   settings once. The manager classifies the SQL first (`safety::classify`).
   `Session::stream_rows` (file exports): every row of one statement, values whole (bytes
-  too), sent in `RowBatch`es of `STREAM_BATCH_ROWS` through a bounded channel; reads only,
-  cancellable, and a reader that goes away stops the read on the server.
-  `bulk.rs` + `Session::insert_batches` (file imports; no command reaches it yet): rows from
+  too), sent in `RowBatch`es of at most `STREAM_BATCH_ROWS` rows or `STREAM_BATCH_BYTES`
+  (plus one row) through a `RowSender`: a channel bounded in batches and, for an export, in
+  bytes (`stream_budget::ByteBudget`, `STREAM_IN_FLIGHT_BYTES`, taken by the driver and given
+  back by the file's writer thread once the batch's text is written; a row larger than the
+  budget goes alone); reads only, cancellable, and a reader that goes away (channel or
+  budget closed) stops the read on the server. SQLite text that is not valid UTF-8 stops the
+  export (`Invalid`, naming the column, never the value) instead of becoming U+FFFD (#845).
+  `bulk.rs` + `Session::insert_batches` (file imports, `transfer/import.rs`): rows from
   a bounded channel written by multi-row `INSERT`s in one transaction, all or nothing.
   Values are always bound parameters, names quoted (`sql.rs`), a NUL byte in a name
   refused; batches bounded in rows and bytes (`BulkBatcher`, enforced), statements by the
@@ -70,7 +108,21 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `ALL_SQL`, tested to be a read that never names a password or hash column nor reads
   `*`: `accounts::secrets_in`, `safety::star_outside_count`).
 - `ssh/` — tunnels with russh (`tunnel.rs`), `~/.ssh/config` aliases (`config.rs`),
-  host key checks (`known_hosts.rs`), MongoDB's loopback end of a tunnel (`socks.rs`).
+  host key checks (`known_hosts.rs`: OpenSSH's user and global files as the config sets
+  them, `HostKeyAlias`, the app file the only one written; a changed key names its
+  `<file>:<line>`, shown to the user, never logged), MongoDB's loopback end of a tunnel (`socks.rs`), the
+  SSH agent a tunnel authenticates with (`agent.rs`: `SSH_AUTH_SOCK` on Unix; on Windows
+  `SSH_AUTH_SOCK` when it names a pipe, then the OpenSSH agent pipe, then Pageant's pipe
+  (`pageant.rs`: its per-user name computed as PuTTY does; the old window-message transport
+  is never used), each pipe's server checked before use (`pipe_owner_rule`: the user,
+  Administrators or SYSTEM, the user only for Pageant; a refusal ends the search, #455);
+  each agent request bounded, `tunnel::AGENT_REQUEST_TIMEOUT`; an agent only ever falls
+  back to another agent, never to a password or a key file).
+  `acl.rs`: on Windows the config and every `Include`d file must pass OpenSSH for Windows'
+  owner / ACL rule (owner the user, Administrators or SYSTEM; no write for any other
+  trustee), read through the opened handle with `windows-sys`; the decision is plain data,
+  tested everywhere (#839). It also reads who serves an agent pipe (`pipe_server`: owner
+  of the pipe object, user of the server process when readable).
   A tunnel is never a forwarder on a local port (#151, see "Loopback listeners").
 - `relay.rs` — the connections to a server that the app opens itself (`Route`: over TCP
   to count the bytes, or on an SSH channel) and the one-connection relay MySQL needs
@@ -85,12 +137,24 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   progress; `PartPaths`: a job's part files, removed at exit), `file.rs` (`FileSink`:
   hidden owner-only `.tablemax-part` file next to the chosen one, blocking writer thread,
   moved only at `commit`: renamed over a file the dialog confirmed replacing, hard-linked
-  otherwise so a file created meanwhile is kept), `dialog.rs` (native save / open dialogs
+  otherwise so a file created meanwhile is kept; `commit` gives up after `COMMIT_TIMEOUT` on
+  a disk that does not answer and tells the writer thread not to move the file, #845), `dialog.rs` (native save / open dialogs
   from Rust, safe suggested names), `formats.rs` (CSV / JSON / INSERT writers), `csv_in.rs`
   (CSV reading), `export.rs` (export of a table, filtered grid, page or selected rows:
   `check` refuses before the dialog, the job reads in one read-only transaction on its own
-  connection, always ends it, and abandons the file on any error or cancel; exactly one
-  final event, even after a panic). No command takes a path: files are chosen in dialogs opened by Rust, and
+  connection, always ends it, starts no statement once cancelled, and abandons the file
+  on any error or cancel; exactly one final event, even after a panic), `import.rs` (CSV
+  import into an existing table: the picked file behind an id bound to its workspace and to
+  the database it was picked on (refused once the workspace switched), one running import per
+  pick, preview, the confirmation's SQL; the request checked and safe mode applied before any
+  job or connection, then one transaction on the job's own connection; a reader thread with a
+  one-batch channel; values an engine would silently change (rounding, ENUM / SET indexes,
+  fractional seconds, two-digit years, out-of-range SQLite integers), read from the column's
+  full type, refused with line and column; a new table: `ddl.rs` writes its `CREATE TABLE`, names
+  quoted and checked like the structure editor's, types only from the dialect's type words,
+  `infer.rs` proposes types that keep the file's values; created inside the import's
+  transaction on PostgreSQL and SQLite, before it on MySQL / MariaDB and dropped again when the
+  import fails or is cancelled; a taken name is refused before anything). No command takes a path: files are chosen in dialogs opened by Rust, and
   requests use `deny_unknown_fields`. A table export or import runs on its own connection
   (`SessionManager::open_job_session`); closing a workspace cancels its jobs first.
 - `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,
@@ -109,7 +173,29 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   of its `ALL_SQL`), stopped by `users_cancel` with each statement's own cancel.
 - `store.rs` — `ConnectionStore`: local SQLite `app.db` (connections without secrets).
   Migrations are appended to `MIGRATIONS` (never edited or reordered) and stay additive;
-  a `user_version` higher than the build knows is left alone.
+  a `user_version` higher than the build knows is left alone. Pending migrations run in one
+  `BEGIN IMMEDIATE` transaction, which is also the start's write check (rolled back when
+  nothing is pending). `store/data_folder.rs` (#593): a store that cannot be written at start
+  (read-only folder or file, full disk, locked) is opened read-only (`open_or_degraded`:
+  tables of pending migrations as empty TEMP tables, `query_only`), one that cannot be read
+  is replaced by an empty one in memory; a file with a valid header but damaged pages is found at start by `find_damage` (`PRAGMA quick_check(1)` on its own read-only connection, before any write, interrupted after `CHECK_BUDGET`, #752) and opens as `StoreProblem::Damaged`: empty list, every change refused, file untouched, no backup kept; its lock waits are wall-clock bounded
+  (`wait_for_locks`: SQLite's `busy_timeout` counts only the pauses it asked for, which
+  last much longer on macOS and Windows) and each step is traced (`StartTrace`, logged when
+  the start is degraded); the file is never written, every change is refused
+  (`ensure_writable` before the keyring or any file next to the store), and
+  `data_folder_notice` answers every window, every time. A degraded read only adds whole new
+  tables, so a migration must only create tables and indexes (a test enforces it). Store write errors go through `data_folder::store_error` (plain read-only / disk-full
+  refusals).
+- `setup_failure.rs` (#736) — a start that fails after the data folder (state, window config,
+  main window build, a contained panic in `setup`): `setup` returns `Ok` (an `Err` makes Tauri
+  panic, silently), shows one native message naming the cause (`cause`: a plain function; fixed
+  texts in `src/lib/native-dialogs.json`, `setupFailure`, never a path or an error's text) through
+  the `FailureDialog` seam (`NativeDialog`: rfd, non-blocking on the main thread, no parent),
+  then exits with `EXIT_CODE` (1) once it is dismissed. A failed window build checks the
+  webview's data folder (`check_folder` on `app_local_data_dir`, the folder Tauri gives the
+  webview on Linux and Windows) to name it; it is not checked before the build (WebKitGTK builds
+  its window over an unwritable folder). A new fallible step of `start` maps its error to a
+  `Step` (`tests::the_setup_hook_reports_every_failure`).
 - `boards.rs` — metrics boards: wire types, shared limits (`src/lib/board-limits.json`),
   validation of a whole board (every widget query one read in the connection's dialect
   with the check `board_query` repeats, `check_widget_sql`; bounds, overlaps; SQL Server
@@ -136,6 +222,16 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   statement that changes rows). The questions `sqlcmd` can ask a real server are in
   `tests/docker/mssql-lexing-probe.sql` (SQL Server workflow, run for every change under
   `safety/`): a rule is relaxed only with a probe line that asserts what it relies on.
+  `safety/clickhouse.rs`: the ClickHouse reader (one statement, lexed four ways: comments
+  nested or not, heredocs as strings or not; reads = `SELECT` / `WITH` / `SHOW` /
+  `DESCRIBE` / `EXISTS` / `EXPLAIN` of a query; a table function outside
+  `LOCAL_TABLE_FUNCTIONS`, a listed scalar such as `file`, or a setting outside
+  `HARMLESS_SETTINGS` is a write) and `clickhouse_output` (where a `FORMAT` clause is or
+  goes). Its rules and what `readonly = 1` does not stop are in its module docs. Its
+  lexer reads every text as the server does or stops: the tests hold a port of the
+  server's lexer (`safety/clickhouse/server_lexer.rs`, from ClickHouse's
+  `src/Parsers/Lexer.cpp`) and check both against generated texts and the cases shared
+  with the frontend (`tests/fixtures/clickhouse-lexer-cases.json`).
 - `settings.rs` — user settings in `<app_data_dir>/settings.json` (versioned, written
   atomically and owner-only, read field by field, values clamped, unsafe editor font
   family reset to "", keymap entries with an unknown action id or an invalid shortcut
@@ -144,14 +240,54 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   oversized file aside as `settings.json.invalid` and never replaces a file it cannot read).
 - `private_fs.rs` — owner-only files (0600) and folders (0700) of the data directory on
   Unix, mode given at creation (`O_EXCL`), never written or chmodded through a symlink;
-  `secure_data_dir` tightens the data directory and `PRIVATE_FILES` at startup. No-ops
+  `secure_data_dir` tightens the data directory and `PRIVATE_FILES` at startup. Every
+  mode change goes through `restrict_mode` (open `O_NOFOLLOW`, then `fchmod`; a link is
+  refused); no path-based `set_permissions` in app code (a source-scan test). No-ops
   for modes elsewhere (Windows ACLs).
-- `secrets.rs` — `SecretStore` trait, `KeyringSecretStore` (OS keyring),
-  `MemorySecretStore` (tests).
+- `secrets.rs` — `SecretStore` trait; the OS keyring (private `OsKeyring`) is reachable only
+  through `os_keyring()`, one `BoundedSecretStore` per process (#386): every call on its own
+  thread, the caller waiting at most `FIRST_CALL_TIMEOUT` (90 s: until an answer proved the
+  collection open, a successful set or a read that returned a value, again after a timeout,
+  and always on macOS, where each item can prompt) or `CALL_TIMEOUT` (15 s); `available()`,
+  reads of nothing, deletes and errors never shorten the limit. A timeout is a
+  `Secret` error marked `AppError::keyring` = `KeyringUnanswered::TimedOut` (a write may still
+  take effect: `store::save_connection` notes the id for the sweep); while it is unanswered,
+  new calls are refused at once (`NotTried`). A `set` that succeeds after its timeout is undone;
+  an undo that fails is remembered (in memory, until the app quits): the next call on that
+  entry removes it first, else a `get` says what the keyring holds and `read_previous` reads
+  it as `Unreadable`. Across restarts (#895): `store::save_connection` marks every saved
+  entry whose set timed out (`keyring_typed_left`, migration 7: id + kind; a mark it cannot
+  write is said in the save's error, and so is one a successful save cannot clear), a
+  successful save, delete or start-up repair write of the entry clears it, a deleted row
+  drops its marks (and `drop_orphans` at start), and a connect reads through `store::read_keyring_secret`, which removes a marked entry
+  first or refuses. Callers serialize same-entry calls with the identity lock.
+  `testing::GatedSecretStore` (tests): a store that blocks until opened. `MemorySecretStore` (tests).
+- `keyring_sweep.rs` (#850) — the daily keyring cleanup, a spawned task started by the manager after the
+  first successful keyring use (`with_keyring_sweep`, `keyring_used`; a locked Linux collection
+  would otherwise open an unbounded unlock prompt), delete only (never a read: a read can prompt on macOS), best effort, bounded
+  (calls, time, failures in a row), at most once a day (`keyring_sweep` table, migration 6).
+  The `keyring` crate cannot list entries, so it deletes, for each id of the store (rows, and
+  `keyring_leftovers`: ids of deleted or never saved connections whose removal failed), the
+  kinds the row cannot hold (`owns_in_keyring`); the identity lock is taken per entry (row
+  re-read, delete, release), an unreadable row skipped, rows visited from a stored cursor. An entry of an id the store never knew is not reachable.
 - `migrate.rs` — moves the data directory of an earlier app identifier
   (`PREVIOUS_IDENTIFIERS`) at startup, before anything opens it; a new identifier change
   adds the old one at the front of that list. The keyring service name (`secrets::SERVICE`)
   does not follow the identifier.
+- `updates.rs` — updates (spec distribution §3 D and §6): the policy (`settings::UpdateCheck`:
+  `ask` by default, `auto`, `off`; `auto_check_due`, `should_ask`), `UpdateState` in
+  `updates.json`, `InstallMode` (in place, a download page for the `.deb`, unsupported with a
+  reason), the `UpdateSource` trait (`PluginSource` over `tauri-plugin-updater`, a fake in the
+  tests) and `UpdateManager` (the found update, verified bytes, a cancellable download of at
+  most 200 MiB and 30 min). **The updater plugin is called from Rust only**: no `updater:*`
+  permission, `capabilities/default.json` stays `["core:default"]`, the frontend uses the
+  `update_*` commands. The only requests are the plugin's `GET` of the one manifest and, after
+  the user's "Install Update", of a package under the release's address
+  (`package_url_allowed`); a signature (against `plugins.updater.pubkey`, and carrying the
+  announced version: `requireSignedVersion`) is checked at download and at install. Nothing
+  restarts on its own. `updates/e2e.rs` is a hook compiled in debug builds only (never in a
+  release binary: `release.yml` greps for its variable); the test feed's key and plain-HTTP
+  endpoint come from a build overlay, never from a committed file.
 - `menu.rs` — the macOS application menu (`macos_menu_spec`: data, tested on every system;
   labels and keys in `src/lib/macos-menu.json`, shared with the frontend). `install`
   registers it on macOS only. An item of ours sends `menu-action` (a keymap action id) to
@@ -170,6 +306,9 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   and parameters are the frontend contract.
 - `error.rs` — `AppError`; `value.rs` — typed cell values.
 - `windows.rs` — `WindowRegistry` (open windows, last focused, labels `main`, `window-1`…).
+  `window_show.rs` — every window is built hidden (`commands::build_window`) and shown when its
+  page script reports in (`window_ready`), or after `SHOW_FALLBACK` (10 s) with the system
+  decorations if it was frameless, so it can be closed without its page (#804; `ShowGate`).
   `window_guard.rs` — the window guard in front of the whole command table: a workspace
   belongs to the window that opened it (`SessionManager::open_workspace_for`, closed with
   its window by `close_owned_by`), and a call whose JSON arguments contain, anywhere, the id
@@ -180,6 +319,28 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   kind of session or job kept anywhere else must register there or extend
   `SessionManager::ids_of_other_windows`. A workspace is inserted in one place only
   (`Opening::settle`, with its owner).
+  `ipc_boundary.rs` — the panic boundary around the guard (#579): every call is answered;
+  one whose command panics is rejected with `AppError::internal()` (`Io`, fixed
+  `INTERNAL_ERROR`, never the panic's text), and `SessionManager::quarantine` marks what it
+  named lost (browse connections rebuilt, SQL sessions closed, later calls on them
+  `ConnectionLost`). A `JoinError` becomes an `AppError` through `From` (same fixed text;
+  `error::tests::no_join_error_is_formatted_into_an_error` scans the sources), except a grid
+  commit's, which is `COMMIT_INTERRUPTED` (outcome unknown). Work a command spawns and does
+  not wait for must report its own failure (transfers: `FinalEvent`); `plugin:*` commands do
+  not go through it (#723).
+  `panics.rs` — panics outside that boundary (#723): `install_hook` (first thing in `run()`)
+  writes one fixed line per panic, thread and location, never the payload (debug builds also
+  keep the previous hook); `contain` runs each main-thread hook (`setup`, `on_window_event`,
+  `on_page_load`, `on_run_event`, `on_menu_event`) under `catch_unwind` with a fixed
+  fallback, so a panic there no longer ends the process. A new hook goes through it
+  (`panics::tests::every_main_thread_hook_is_contained` scans the sources). It relies on `ipc::Invoke` / `webview::InvokeRequest`, which
+  Tauri does not promise to keep: re-check it with any tauri upgrade.
+  `navigation.rs` — where a window's page may navigate (#748): only within the app's own
+  origin (`tauri://localhost`, or `http(s)://tauri.localhost` on Windows) and the `devUrl` in
+  a dev build; everything else refused, outside links included (no opener in the app), and
+  every new-window request refused. Every window is built by `commands::build_window`, which
+  installs it (`navigation::tests::every_window_is_built_guarded`); the real-runtime proof is
+  `tests/navigation_real_runtime.rs`.
 
 A new command = function in `commands.rs` + entry in `tauri::generate_handler!` in
 `lib.rs` + wrapper in `src/lib/ipc.ts` + types in `src/lib/types.ts` (and
@@ -190,6 +351,42 @@ bytes body) is refused unless it is in `window_guard::RAW_BODY_COMMANDS`, where 
 only when neither its body nor its headers carry a workspace, session or job id
 (`window_guard::tests::every_registered_command_is_guarded` fails otherwise). tauri is
 pinned to an exact version in `Cargo.toml` because of that guard.
+
+## Vendored crates (`vendor/`)
+
+Three crates are copies used through `[patch.crates-io]` in `Cargo.toml`, each the published
+`.crate` with a small patch whose every hunk is marked, described in one module that lists the
+files it touches; the header of each copy's `Cargo.toml` says what else was left out.
+cargo-deny does not check a path dependency: `scripts/vendored-advisories.mjs` does (its
+`VENDORED` list must match the copies, a test checks it).
+
+- `vendor/bson` 2.15.0 (#619, `TableMax (#619)`, `src/nesting.rs`): a nesting limit when
+  decoding. Dropped for a bson 3.x release with its own limit (#671).
+- `vendor/mongodb` 3.9.1 (#770, `TableMax (#770)`, `src/tablemax.rs`): no reply read past the
+  driver's own 48 MiB whatever a handshake announces (capped where the limit is stored and
+  where a reply is read), reply bodies and documents set aside by the bytes received, never
+  by the length announced. `tests/mongo_reply_size.rs` checks it. `TableMax (#784)`: a member
+  listing over 50 hosts, or taking the topology past 100 servers, is a server in error and adds
+  nothing; SRV polling ignores an answer over 100 hosts; `tests/mongo_topology_bound.rs`. Dropped once a released
+  driver bounds this itself (#777). At a driver bump before that: download the new `.crate`,
+  check its SHA-256 against the checksum crates.io lists (the one `Cargo.lock` had), replace
+  `src/` (without its `#[cfg(test)]`-only files) and `README.md`, rewrite `Cargo.toml` the
+  same way (no dev-dependencies, no mail addresses), re-apply every marked hunk (a diff of the
+  old copy against the old published `src/` gives them), update `VENDORED`, and run
+  `tests/mongo_reply_size.rs` and the MongoDB suites. Never run rustfmt over a copy.
+- `vendor/mongodb` also (#783, `TableMax (#783)`, `client/auth/scram.rs`): a SCRAM iteration count over 1,000,000 is refused (`tests/mongo_scram_iterations.rs`); dropped with the copy (#777).
+- `vendor/mysql_common` 0.37.3 (#794, `TableMax (#794)`, `AuthSwitchRequest::plugin_data` in
+  `src/packets/mod.rs`; `src/lib.rs` also allows its warnings with `#![allow(warnings)]`): the
+  last byte of a MariaDB ed25519 nonce is no longer dropped when it is zero (the nonce is raw
+  bytes, so one login in 256 was refused with the right password). It is upstream's own fix,
+  commits 279a781 and 0c1e03d of blackbeam/rust_mysql_common (the copy equals 0c1e03d minus the
+  `Sha256Password` variant, which 0.37.3 does not have). `tests/mysql_auth_plugins.rs` checks it.
+  Dropped once `mysql_async` uses `mysql_common` 0.38.2 or later (#798; 0.38.0 has no fix, 0.38.1
+  breaks `caching_sha2_password` switches). At a bump before that: download the new `.crate`,
+  check its SHA-256 against the one crates.io lists, replace `src/` and the licence files,
+  rewrite `Cargo.toml` the same way (no dev-dependencies, build script or mail addresses),
+  re-apply the marked hunk and `#![allow(warnings)]`, update `VENDORED`, and run
+  `tests/mysql_auth_plugins.rs`. Never run rustfmt over a copy.
 
 ## Errors
 
@@ -303,6 +500,13 @@ What these rules do not cover (say it again in a PR that touches them):
   URL is a failure. CI runs them in `.github/workflows/sqlserver.yml` (pull requests that
   touch SQL Server paths), not in the ordinary Backend job. A test that writes creates its
   own schema `t_<random>` in `tablemax_test` and drops it at the end.
+- A PostgreSQL with French messages (`pg16fr`: Debian image, `lc_messages = fr_FR.UTF-8`,
+  `tests/docker/pg-locale`) is NOT in the `TABLEMAX_TEST_PG_URLS` matrix: its URL is
+  `TABLEMAX_TEST_PG_LOCALE_URL` (printed by `scripts/test-dbs.sh env` while it runs). A test
+  that needs a translated server starts with
+  `let Some(url) = common::pg_locale_url() else { return };` and skips with a message
+  without it (`pg_errors_are_classified_on_a_french_server`,
+  `session_timeout_on_a_french_server_is_a_timeout`).
 - Run everything: `pnpm test:rust`. One file, containers already up:
   `eval "$(scripts/test-dbs.sh env)" && cargo test --manifest-path src-tauri/Cargo.toml --test postgres_driver`.
   Unit tests only (no Docker): `cargo test --manifest-path src-tauri/Cargo.toml --lib`.
@@ -312,6 +516,10 @@ What these rules do not cover (say it again in a PR that touches them):
   long run ignored, command in the file's header). Both only err on the closed side: a
   shape they newly accept goes into the file's generators first, a divergence it reports
   goes into its `CORPUS` with the fix, and what is refused on purpose into `KNOWN_REFUSALS`.
+- `tests/clickhouse_safety_fuzz.rs` does the same for the ClickHouse classifier: every
+  text it calls a read must run for a `readonly = 1` user (created per test with every
+  grant, the harmless settings changeable) without a `READONLY` error, change nothing when
+  the read/write user runs it, and accept `FORMAT` where `clickhouse_output` puts it.
 - Adding a server version = one service in `docker-compose.test.yml` + one URL in the
   `PG_URLS` / `MYSQL_URLS` list of `scripts/test-dbs.sh`.
 - A test that must weaken a limit of the code (a cap, a time bound) passes it as a
@@ -320,6 +528,20 @@ What these rules do not cover (say it again in a PR that touches them):
   dev-dependency on itself, so a release build never has it (example: the ER graph readers'
   `Session::schema_graph_limited` with a `driver::graph::GraphLimits`), rather than a
   thread-local or process-wide override that would ship in release builds.
+- A unit test in `src/` never builds a Tauri app on Windows: `tauri::test::mock_builder()`
+  with a window (or `run`'s builder, `generate_context!`, the `Wry` runtime) links tauri's
+  Windows menu code, whose Common Controls v6 imports only the app binary's manifest selects
+  (tauri-build embeds it in binaries only), so the whole lib test binary does not start there
+  (`STATUS_ENTRYPOINT_NOT_FOUND`, no test runs; #737, #753). The lib's unit-test harness cannot
+  get the manifest: `cargo:rustc-link-arg-tests` reaches integration test targets only, and
+  `rustc-link-arg` (all targets) would also hit the app binary, which already embeds one.
+  Keep the decision in a plain function tested on every system; a test that needs an app goes
+  into an integration test binary (`tests/mock_app.rs`: `page_started`, the window guard in a
+  mock app; `tests/ipc_real_runtime.rs`, #730), which gets the manifest from `build.rs`
+  (`tests/windows-test.manifest`). A unit test that builds an app (menu, terminate, the
+  `ipc_boundary` ones) sits in a module gated right above its `mod` line by
+  `#[cfg(not(windows))]` (or a Linux / macOS `target_os`); `tests::mock_apps_stay_off_windows`
+  (`lib.rs`) checks it.
 - `pnpm lint` runs clippy on all targets (tests included) with `-D warnings`, as CI does: fix
   warnings instead of silencing them.
 - Tauri permissions (`capabilities/default.json`) stay at `core:default`: file pickers are

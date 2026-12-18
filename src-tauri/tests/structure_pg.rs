@@ -1327,6 +1327,116 @@ async fn a_statement_never_carries_a_second_one() {
     }
 }
 
+/// #606: what the commit's guard refuses inside a typed fragment (`USING` in a type,
+/// `CASCADE` / `RESTRICT`) is refused by the preview with the guard's own reason, so a
+/// change never previews fine and then fails at commit. Written in a string or a quoted
+/// name, the same words are text: the preview accepts, and the commit runs exactly the
+/// SQL it showed.
+#[tokio::test]
+async fn preview_refuses_what_the_commit_guard_refuses() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, name text)",
+            db.q("t")
+        ))
+        .await;
+        db.exec(&format!("CREATE TABLE {} (id int)", db.q("victim")))
+            .await;
+        let before = db.snapshot("t").await;
+        let ctx = db.s.ddl_context(&db.obj("t")).await.unwrap();
+        let t = db.q("t");
+        let default = |e: &str| {
+            alter(
+                "name",
+                ColumnPatch {
+                    default: Some(expr(e)),
+                    ..ColumnPatch::default()
+                },
+            )
+        };
+        let using = "a type change with USING";
+        let cascade = "CASCADE or RESTRICT";
+        // (change, preview's reason, the statement the plan would have written)
+        let cases = [
+            (
+                retype("name", "int USING 0"),
+                format!("type: {using}"),
+                Some(format!("ALTER TABLE {t} ALTER COLUMN \"name\" TYPE int USING 0")),
+            ),
+            (
+                retype("name", "int USING pg_catalog.length(name)"),
+                format!("type: {using}"),
+                Some(format!(
+                    "ALTER TABLE {t} ALTER COLUMN \"name\" TYPE int USING pg_catalog.length(name)"
+                )),
+            ),
+            (
+                default("'x' CASCADE"),
+                format!("default: {cascade}"),
+                Some(format!(
+                    "ALTER TABLE {t} ALTER COLUMN \"name\" SET DEFAULT 'x' CASCADE"
+                )),
+            ),
+            (
+                add("n", "int RESTRICT", true, ColumnDefault::None),
+                format!("type: {cascade}"),
+                Some(format!("ALTER TABLE {t} ADD COLUMN \"n\" int RESTRICT")),
+            ),
+            // A second statement after USING: refused at preview, never reaches the guard.
+            (
+                retype("name", &format!("int USING 0; DROP TABLE {}", db.q("victim"))),
+                "type: a ';' would end the statement".to_string(),
+                None,
+            ),
+        ];
+        for (op, reason, statement) in cases {
+            let e = db
+                .plan_on(&*db.s, "t", std::slice::from_ref(&op))
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{op:?}");
+            assert_eq!(e.message, format!("change 0: {reason}"), "{op:?}");
+            // The commit's guard refuses the statement with the same words.
+            if let Some(sql) = statement {
+                let plan = DdlPlan {
+                    statements: vec![sql.clone()],
+                    transactional: true,
+                    notes: vec![],
+                    rebuild: false,
+                };
+                let e = db.s.apply_ddl(&ctx, &plan).await.unwrap_err();
+                assert_eq!(e.kind, ErrorKind::Invalid, "{sql}");
+                let why = reason.split_once(": ").unwrap().1;
+                assert_eq!(e.message, format!("statement 0: {why}"), "{sql}");
+            }
+        }
+        assert!(db.exists("victim").await);
+        assert_eq!(db.snapshot("t").await, before);
+        // The same words as text: previewed, then run as previewed.
+        let ops = [
+            default("'CASCADE USING RESTRICT'"),
+            add("using", "text", true, expr("$$CASCADE$$")),
+        ];
+        let (_, preview) = db.plan("t", &ops).await;
+        let (ctx, plan) = db.plan("t", &ops).await;
+        assert_eq!(plan.statements, preview.statements);
+        let o = db.s.apply_ddl(&ctx, &plan).await.unwrap();
+        assert!(applied(&o), "{o:?}");
+        db.exec(&format!("INSERT INTO {} (id) VALUES (1)", db.q("t")))
+            .await;
+        assert_eq!(
+            text(
+                &*db.raw,
+                &format!("SELECT name || ' ' || \"using\" FROM {}", db.q("t"))
+            )
+            .await,
+            "CASCADE USING RESTRICT CASCADE"
+        );
+        assert_clean(&*db.s, "after the commit").await;
+    }
+}
+
 /// What cannot run inside a transaction, or is not a statement the generator writes, is
 /// refused before anything is sent; so is a plan that is not all or nothing.
 #[tokio::test]
@@ -1891,5 +2001,72 @@ async fn structure_editing_stays_off_until_activated() {
         assert_eq!(app.apply_ddl(&ctx, &plan).await.unwrap_err().message, off);
         assert_eq!(db.snapshot("t").await, before);
         app.close().await.unwrap();
+    }
+}
+
+/// Issue #687: the plan of dropping a UNIQUE constraint says how many partitions carry a
+/// copy (all levels), a table with no partition or no partitioning says 0, and the server
+/// drops every copy with the parent's constraint but refuses to drop one on a partition.
+#[tokio::test]
+async fn dropping_a_constraint_of_a_partitioned_table_counts_the_partitions() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        for sql in [
+            "CREATE TABLE {pt} (id int, k int, a int, CONSTRAINT pt_a_key UNIQUE (a, k)) PARTITION BY RANGE (k)",
+            "CREATE TABLE {pt1} PARTITION OF {pt} FOR VALUES FROM (0) TO (10)",
+            "CREATE TABLE {pt2} PARTITION OF {pt} FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (k)",
+            "CREATE TABLE {pt2a} PARTITION OF {pt2} FOR VALUES FROM (10) TO (15)",
+            "CREATE TABLE {p0} (id int, k int, a int, CONSTRAINT p0_a_key UNIQUE (a, k)) PARTITION BY RANGE (k)",
+            "CREATE TABLE {plain} (id int, a int, CONSTRAINT plain_a_key UNIQUE (a))",
+        ] {
+            let mut sql = sql.to_string();
+            for n in ["pt", "pt1", "pt2", "pt2a", "p0", "plain"] {
+                sql = sql.replace(&format!("{{{n}}}"), &db.q(n));
+            }
+            db.exec(&sql).await;
+        }
+        let noted = |table: &'static str, index: &'static str| {
+            let db = &db;
+            async move {
+                let (_, plan) = db.plan(table, &[drop_index(index)]).await;
+                plan.notes
+                    .into_iter()
+                    .find_map(|n| match n {
+                        DdlNote::ConstraintDropped { partitions, .. } => Some(partitions),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("no ConstraintDropped note on {table}"))
+            }
+        };
+        // Two partitions and one sub-partition: every level counts.
+        assert_eq!(noted("pt", "pt_a_key").await, 3);
+        assert_eq!(noted("p0", "p0_a_key").await, 0);
+        assert_eq!(noted("plain", "plain_a_key").await, 0);
+
+        // On a partition the copy is the parent's: the editor refuses it with the reason
+        // before any SQL, and the server refuses it too.
+        let info = db.raw.table_info(&db.obj("pt1")).await.unwrap();
+        let copy = info.indexes.iter().find(|i| i.name == "pt1_a_k_key").unwrap();
+        assert_eq!(copy.owner.as_ref().map(|o| o.kind), Some(IndexOwnerKind::ParentIndex));
+        let e = db
+            .plan_on(&*db.s, "pt1", &[drop_index("pt1_a_k_key")])
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid, "{e:?}");
+        assert!(e.message.contains("is part of index"), "{e:?}");
+        let e = db
+            .raw
+            .execute(&format!("ALTER TABLE {} DROP CONSTRAINT pt1_a_k_key", db.q("pt1")))
+            .await
+            .unwrap_err();
+        assert!(e.message.contains("cannot drop inherited constraint"), "{e:?}");
+
+        // The commit drops the constraint and its index on all three descendants.
+        let o = db.commit("pt", &[drop_index("pt_a_key")]).await.unwrap();
+        assert!(applied(&o), "{o:?}");
+        for t in ["pt", "pt1", "pt2", "pt2a"] {
+            let info = db.raw.table_info(&db.obj(t)).await.unwrap();
+            assert!(info.indexes.is_empty(), "{t}: {:?}", info.indexes);
+        }
     }
 }

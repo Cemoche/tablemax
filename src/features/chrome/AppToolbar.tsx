@@ -15,14 +15,21 @@ import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { runHasResults, useQueryRuns } from "../../stores/queryRuns";
 import { engineReason } from "../grid/editing";
-import { type Workspace, canCommitChanges, capabilitiesOf, useQueryTabKind, useWorkspaces } from "../../stores/workspaces";
+import {
+  type Workspace,
+  canCommitChanges,
+  capabilitiesOf,
+  useQueryTabKind,
+  useTabDatabaseLock,
+  useWorkspaces,
+} from "../../stores/workspaces";
 import { focusActiveTab } from "../workspace/focusActiveTab";
 import { ConfirmDialog } from "../workspace/ConfirmDialog";
 import { tableLabel } from "../workspace/tabInfo";
 import { ConnectionPopover } from "./ConnectionPopover";
 import { SafeModeMenu } from "./SafeModeMenu";
 import { StatusPill } from "./StatusPill";
-import { ICON, TRAFFIC_LIGHTS_INSET, iconButton, pillGroup } from "./toolbarStyles";
+import { ICON, TOOLBAR_COMPACT, TRAFFIC_LIGHTS_INSET, iconButton, iconButtonFrame, pillGroup } from "./toolbarStyles";
 import { TransferCenter } from "../transfer/TransferCenter";
 import { WindowControls } from "./WindowControls";
 import { toggleMaximize, useTrackMaximized } from "./windowState";
@@ -110,7 +117,7 @@ export function AppToolbar({ workspace, connectError = null, onEditConnection }:
   return (
     <header
       onMouseDown={onMouseDown}
-      className={`flex h-13 shrink-0 items-center gap-2 border-b border-sep bg-win ${lights ? TRAFFIC_LIGHTS_INSET : "px-2.5"} select-none`}
+      className={`flex h-13 shrink-0 items-center gap-2 ${TOOLBAR_COMPACT} border-b border-sep bg-win ${lights ? TRAFFIC_LIGHTS_INSET : "px-2.5"} select-none`}
     >
       {workspace ? (
         <WorkspaceTools workspace={workspace} connectError={connectError} onEditConnection={onEditConnection} />
@@ -263,7 +270,10 @@ function WorkspaceTools({
   // their tooltip says why; Discard is never gated (changes held must always be droppable) (strings.grid.readOnlyEngine, as the grid's banner does).
   const editsOff = table !== null && !canCommitChanges(workspace);
   const reason = engineReason(caps);
-  const commitOff = editsOff || otherCommitting || count === 0 || busy || outcomeUnknown || editorOpen || awaitingSql;
+  // The workspace switches database, or the tab shows another one (#725): Commit is off and says why.
+  const databaseLock = useTabDatabaseLock(workspace.id, table?.id ?? "");
+  const commitOff =
+    editsOff || otherCommitting || databaseLock !== null || count === 0 || busy || outcomeUnknown || editorOpen || awaitingSql;
 
   return (
     <>
@@ -341,10 +351,14 @@ function WorkspaceTools({
           type="button"
           aria-label={t.commit}
           aria-describedby={
-            [count > 0 ? countId : "", editsOff || otherCommitting ? reasonId : ""].filter(Boolean).join(" ") || undefined
+            [count > 0 ? countId : "", editsOff || otherCommitting || databaseLock !== null ? reasonId : ""]
+              .filter(Boolean)
+              .join(" ") || undefined
           }
           {...(editsOff
             ? tip(reason)
+            : databaseLock !== null
+            ? tip(databaseLock)
             : otherCommitting
             ? tip(strings.grid.otherTabCommitting)
             : awaitingSql
@@ -374,9 +388,9 @@ function WorkspaceTools({
             {strings.grid.pendingCount(count)}
           </span>
         )}
-        {(editsOff || otherCommitting) && (
+        {(editsOff || otherCommitting || databaseLock !== null) && (
           <span id={reasonId} hidden>
-            {editsOff ? reason : strings.grid.otherTabCommitting}
+            {editsOff ? reason : (databaseLock ?? strings.grid.otherTabCommitting)}
           </span>
         )}
       </Group>
@@ -398,7 +412,7 @@ function WorkspaceTools({
             aria-label={t.sql}
             {...sqlHint}
             onClick={() => requestQueryTab(workspace.id)}
-            className={`${iconButton} w-auto px-2.5 font-sans text-xs font-bold tracking-wide`}
+            className={`${iconButtonFrame} w-auto px-2.5 font-sans text-xs font-bold tracking-wide text-icon @max-[45rem]/toolbar:px-1.5`}
           >
             <span aria-hidden>{t.sqlText}</span>
           </button>

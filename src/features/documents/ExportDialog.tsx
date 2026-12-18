@@ -53,7 +53,11 @@ interface Props {
  */
 export function ExportDialog({ workspaceId, object, query, offset, pageRows, columns, onClose }: Props) {
   const ref = useRef<HTMLDivElement>(null);
-  useModalFocus(ref);
+  // Escape closes (a running export goes on in the background), except while the save dialog
+  // is being opened (the press is consumed all the same).
+  useModalFocus(ref, undefined, () => {
+    if (!busy.current) onClose();
+  });
   const titleId = useId();
   const [scope, setScope] = useState<"all" | "page">("all");
   const [format, setFormat] = useState<FormatKind>("jsonRelaxed");
@@ -69,21 +73,7 @@ export function ExportDialog({ workspaceId, object, query, offset, pageRows, col
       live.current = false;
     };
   }, []);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
   const busy = useRef(false);
-  useEffect(() => {
-    // Escape closes (a running export goes on in the background), except while the save
-    // dialog is being opened.
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.preventDefault();
-      e.stopPropagation();
-      if (!e.repeat && !busy.current) onCloseRef.current();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, []);
 
   const csv = format === "csv";
   const chosen = columns.filter((c) => fields.has(c));
@@ -131,7 +121,7 @@ export function ExportDialog({ workspaceId, object, query, offset, pageRows, col
     });
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg/70">
+    <div className="fixed inset-0 z-modal flex items-center justify-center bg-bg/70">
       <div
         ref={ref}
         role="dialog"

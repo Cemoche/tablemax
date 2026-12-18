@@ -4,7 +4,7 @@
 //! end) and server checks (`$currentOp` of idle cursors) as `root`. Exports run as the
 //! `documents_export` command runs them after its save dialog
 //! (`transfer::documents::start_job`), into a temporary folder.
-//! Needs `TABLEMAX_EXPERIMENTAL=mongodb` and the test stack (`scripts/test-dbs.sh env`).
+//! Needs the test stack (`scripts/test-dbs.sh env`).
 mod common;
 
 use std::path::Path;
@@ -16,7 +16,7 @@ use common::{mongo_params, mongo_reader_url, mongo_urls};
 use mongodb::bson::spec::BinarySubtype;
 use mongodb::bson::{Binary, Bson, DateTime, Decimal128, Document, doc, oid::ObjectId};
 use tablemax_lib::driver::mongo::explain::ExplainResult;
-use tablemax_lib::driver::mongo::export::{DocExportFormat, ExportScope};
+use tablemax_lib::driver::mongo::export::{DocExportFormat, ExportScope, ExportSummary};
 use tablemax_lib::driver::mongo::query::DocumentQuery;
 use tablemax_lib::driver::{self, DocumentSession, ObjectRef};
 use tablemax_lib::error::ErrorKind;
@@ -99,8 +99,9 @@ impl Scratch {
             .unwrap();
     }
 
-    /// The cursors left open on the server on this collection, by any user.
-    async fn open_cursors(&self) -> usize {
+    /// The cursors left open on the server on this collection, by any user: their
+    /// `$currentOp` entries.
+    async fn cursors(&self) -> Vec<Document> {
         let ns = format!("{DB}.{}", self.name);
         let mut cursor = self
             .client
@@ -111,23 +112,31 @@ impl Scratch {
             ])
             .await
             .unwrap();
-        let mut n = 0;
+        let mut found = Vec::new();
         while cursor.advance().await.unwrap() {
-            n += 1;
+            found.push(cursor.deserialize_current().unwrap());
         }
-        n
+        found
+    }
+
+    async fn open_cursors(&self) -> usize {
+        self.cursors().await.len()
     }
 
     /// Waits until no cursor of this collection is open (the driver kills a dropped one in
-    /// the background); panics after 10 s.
-    async fn no_cursor_left(&self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+    /// the background); panics after 10 s, naming what is left and `step`.
+    async fn no_cursor_left(&self, step: &str) {
+        let start = Instant::now();
         loop {
-            let open = self.open_cursors().await;
-            if open == 0 {
+            let open = self.cursors().await;
+            if open.is_empty() {
+                eprintln!("{step}: no cursor left after {:?}", start.elapsed());
                 return;
             }
-            assert!(Instant::now() < deadline, "{open} cursor(s) still open");
+            if start.elapsed() > Duration::from_secs(10) {
+                let seen: Vec<String> = open.iter().map(describe).collect();
+                panic!("{step}: {} cursor(s) still open: {seen:#?}", open.len());
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
@@ -497,7 +506,7 @@ async fn export_json_all_streams() {
         assert_eq!(mode & 0o077, 0, "owner-only file: {mode:o}");
     }
     s.close().await.unwrap();
-    scratch.no_cursor_left().await;
+    scratch.no_cursor_left("finished export").await;
     scratch.remove().await;
 }
 
@@ -691,7 +700,7 @@ async fn export_cancel_leaves_no_file_and_no_cursor() {
     // …and dropping it (the job's cancel) closes that cursor.
     export.abort();
     let _ = export.await;
-    scratch.no_cursor_left().await;
+    scratch.no_cursor_left("aborted export").await;
 
     // Through the job: cancelled, no file, no part file, no cursor.
     let dir = tempfile::tempdir().unwrap();
@@ -729,11 +738,117 @@ async fn export_cancel_leaves_no_file_and_no_cursor() {
     let done = events.last().await;
     assert!(matches!(done, TransferEvent::Cancelled { .. }), "{done:?}");
     assert!(names(dir.path()).is_empty(), "{:?}", names(dir.path()));
-    scratch.no_cursor_left().await;
+    scratch.no_cursor_left("cancelled job").await;
 
     // The session is still usable.
     let page = s.find_page(&o, &q("{a: 1}", ""), 0, 10, &[]).await.unwrap();
     assert_eq!(page.rows.len(), 1);
+    s.close().await.unwrap();
+    scratch.remove().await;
+}
+
+/// The identifying fields of a `$currentOp` cursor entry, for a failure message.
+fn describe(op: &Document) -> String {
+    let pick = |k: &str| op.get(k).map(|v| v.to_string()).unwrap_or_default();
+    let cursor = op.get_document("cursor").ok();
+    let from_cursor = |k: &str| {
+        cursor
+            .and_then(|c| c.get(k))
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+    };
+    format!(
+        "type {} active {} opid {} client {} appName {} users {} cursorId {} \
+         nDocsReturned {} lastAccess {} command {} originatingCommand {}",
+        pick("type"),
+        pick("active"),
+        pick("opid"),
+        pick("client"),
+        pick("appName"),
+        pick("effectiveUsers"),
+        from_cursor("cursorId"),
+        from_cursor("nDocsReturned"),
+        from_cursor("lastAccessDate"),
+        pick("command"),
+        from_cursor("originatingCommand"),
+    )
+}
+
+/// An export that stops reading (its channel is drained elsewhere) of `scratch` for `query`.
+fn spawn_export(
+    s: &Arc<dyn DocumentSession>,
+    o: &ObjectRef,
+    query: &DocumentQuery,
+) -> tokio::task::JoinHandle<tablemax_lib::error::AppResult<ExportSummary>> {
+    let (tx, mut rx) = mpsc::channel(1);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let (s, o, query) = (s.clone(), o.clone(), query.clone());
+    tokio::spawn(async move {
+        s.export(
+            &o,
+            &query,
+            ExportScope::All {},
+            &DocExportFormat::JsonRelaxed {},
+            tx,
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await
+    })
+}
+
+/// `$expr` costing the server `n` additions per document: a slow first batch.
+fn slow_query(n: u32) -> DocumentQuery {
+    q(
+        &format!(
+            "{{$expr: {{$gte: [{{$reduce: {{input: {{$range: [0, {n}]}}, initialValue: '$a', \
+             in: {{$add: ['$$value', '$$this']}}}}}}, 0]}}}}"
+        ),
+        "",
+    )
+}
+
+/// Cancelled before the driver holds its cursor (#912): there is then no cursor for the
+/// driver to kill, while the server finishes the `find` (a closed connection does not stop
+/// it) and opens the cursor anyway, left for the server's ten-minute timeout. The export's
+/// session kill (`killSessions`) stops the `find` and closes any cursor it opened.
+#[tokio::test]
+async fn export_cancelled_before_its_cursor_leaves_no_cursor() {
+    let scratch = Scratch::new("early").await;
+    scratch.fill(20_000).await;
+    let s = reader().await;
+    let o = scratch.obj();
+
+    // While the `find` runs on the server (its first batch takes about a second here).
+    let export = spawn_export(&s, &o, &slow_query(3000));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    export.abort();
+    let _ = export.await;
+    // Long enough for the `find` to have finished and opened its cursor, were it left alone.
+    let end = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < end {
+        let open = scratch.cursors().await;
+        let seen: Vec<String> = open.iter().map(describe).collect();
+        assert!(open.is_empty(), "cancelled during its find: {seen:#?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // The moment its `find` answers (the cursor shows on the server, the answer still on
+    // its way): a window a few milliseconds wide, tried several times.
+    let quick = slow_query(300);
+    for _ in 0..10 {
+        let export = spawn_export(&s, &o, &quick);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while scratch.open_cursors().await == 0 {
+            if export.is_finished() {
+                panic!("the export ended first: {:?}", export.await.unwrap());
+            }
+            assert!(Instant::now() < deadline, "the export's cursor never showed");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        export.abort();
+        let _ = export.await;
+        scratch.no_cursor_left("cancelled as its find answers").await;
+    }
     s.close().await.unwrap();
     scratch.remove().await;
 }

@@ -6,7 +6,7 @@
 use rusqlite::params;
 use serde::Serialize;
 
-use crate::error::{AppError, AppResult, ErrorKind};
+use crate::error::{AppError, AppResult};
 use crate::store::ConnectionStore;
 
 /// Entries kept per connection; the oldest are deleted beyond it.
@@ -36,8 +36,9 @@ pub struct NewHistoryEntry {
     pub error: Option<String>,
 }
 
-fn db_err(e: impl std::fmt::Display) -> AppError {
-    AppError::new(ErrorKind::Io, format!("history: {e}"))
+/// A refused write (read-only data folder, full disk: #593) is said plainly.
+fn db_err<E: std::fmt::Display + 'static>(e: E) -> AppError {
+    crate::store::data_folder::store_error("history", e)
 }
 
 /// Milliseconds since the Unix epoch, now.

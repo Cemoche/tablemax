@@ -266,6 +266,10 @@ fn check_svg(bytes: &[u8]) -> AppResult<()> {
     {
         return Err(svg_refused(format!("control character at byte {at}")));
     }
+    // XML forbids these two code points everywhere: the written file would not parse.
+    if let Some((at, _)) = text.char_indices().find(|&(_, c)| c == '\u{FFFE}' || c == '\u{FFFF}') {
+        return Err(svg_refused(format!("a character not allowed in XML at byte {at}")));
+    }
     SvgScan {
         s: bytes,
         at: 0,
@@ -410,6 +414,10 @@ impl<'a> SvgScan<'a> {
             }
             return Ok(());
         }
+        // `]]>` is not allowed in XML text, though no CDATA section is open.
+        if let Some(i) = memchr::memmem::find(text, b"]]>") {
+            return Err(svg_refused(format!("]]> in the text at byte {}", from + i)));
+        }
         check_entities(text, from)
     }
 
@@ -473,6 +481,7 @@ impl<'a> SvgScan<'a> {
             Root::Inside => {}
             Root::After => return Err(svg_refused("there is markup after the <svg> element")),
         }
+        let mut seen: Vec<&str> = Vec::new();
         loop {
             let spaced = self.skip_space() > 0;
             match self.rest().first() {
@@ -493,17 +502,24 @@ impl<'a> SvgScan<'a> {
                     }
                     return Ok(());
                 }
-                Some(_) if spaced => self.attribute()?,
+                Some(_) if spaced => self.attribute(&mut seen)?,
                 _ => return Err(self.malformed()),
             }
         }
     }
 
-    fn attribute(&mut self) -> AppResult<()> {
+    fn attribute(&mut self, seen: &mut Vec<&'a str>) -> AppResult<()> {
         let name = self.name();
         if name.is_empty() {
             return Err(self.malformed());
         }
+        if seen.contains(&name) {
+            return Err(svg_refused(format!(
+                "an element repeats the attribute {}",
+                shown(name)
+            )));
+        }
+        seen.push(name);
         let lower = name.to_ascii_lowercase();
         if lower.starts_with("on") {
             return Err(svg_refused(format!(
@@ -707,7 +723,7 @@ where
         }
     })
     .await
-    .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))??;
+    .map_err(AppError::from)??;
     Ok(Some(SavedFile {
         file_name,
         bytes: written,
@@ -978,6 +994,25 @@ mod tests {
              <desc>Échelle 1, 日本語</desc>\n\
              </svg>\n",
         );
+    }
+
+    /// What would make the written file invalid XML, whatever it draws.
+    #[test]
+    fn svg_that_is_not_valid_xml_is_refused() {
+        let svg = |inner: &str| {
+            format!("<svg xmlns=\"http://www.w3.org/2000/svg\">{inner}</svg>")
+        };
+        svg_refused_with(&svg("<text>a]]>b</text>"), "]]>");
+        svg_ok(&svg("<text>a]] b ]> c</text>"));
+        svg_refused_with(&svg("<text>a\u{FFFE}b</text>"), "not allowed in XML");
+        svg_refused_with(&svg("<text>a\u{FFFF}b</text>"), "not allowed in XML");
+        svg_ok(&svg("<text>a\u{FFFD}b</text>"));
+        svg_refused_with(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1\" width=\"2\"/>",
+            "repeats the attribute",
+        );
+        svg_refused_with(&svg("<rect x=\"1\" y=\"2\" x=\"3\"/>"), "repeats the attribute");
+        svg_ok(&svg("<rect x=\"1\" y=\"2\"/><rect x=\"1\" y=\"2\"/>"));
     }
 
     #[test]

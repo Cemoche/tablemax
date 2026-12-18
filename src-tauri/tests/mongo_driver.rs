@@ -1,6 +1,6 @@
 //! MongoDB driver integration tests against the test server(s) (`TABLEMAX_TEST_MONGO_URLS`,
 //! user `root`; `TABLEMAX_TEST_MONGO_READER_URL`, user `reader`). The test sshd reaches
-//! the server as `mongo7:27017`. Needs `TABLEMAX_EXPERIMENTAL=mongodb` (`test-dbs.sh env`).
+//! the server as `mongo7:27017`. No experimental flag: MongoDB is in every build (#76).
 mod common;
 
 use std::sync::Arc;
@@ -18,6 +18,7 @@ use tablemax_lib::driver::{
     self, AnySession, ConnectParams, DbObject, DocumentSession, ObjectKind, ObjectRef, RowCount,
 };
 use tablemax_lib::error::{AppResult, ErrorKind};
+use tablemax_lib::flags::AppFlags;
 use tablemax_lib::ssh::known_hosts::KnownHosts;
 use tablemax_lib::ssh::tunnel::{HostKeyPolicy, SshAuthMaterial, SshTarget, open_tunnel};
 use tablemax_lib::store::MongoSettings;
@@ -91,6 +92,19 @@ async fn connects_and_reports_version() {
         assert!(s.is_lost());
         let e = s.list_schemas().await.unwrap_err();
         assert_eq!(e.kind, ErrorKind::ConnectionLost);
+    }
+}
+
+/// The default build connects (#76): every experimental flag off, as a user's app runs
+/// without `TABLEMAX_EXPERIMENTAL`, and the variable is not read on this path.
+#[tokio::test]
+async fn mongo_connects_without_flag() {
+    for url in mongo_urls() {
+        let p = mongo_params(&url);
+        let any = driver::connect_with(&p, AppFlags::default()).await.unwrap();
+        let s = any.documents().unwrap().clone();
+        assert!(!s.list_schemas().await.unwrap().is_empty());
+        s.close().await.unwrap();
     }
 }
 
@@ -224,6 +238,7 @@ async fn through_ssh_tunnel() {
         port,
         user: "tunnel".into(),
         auth: SshAuthMaterial::Password("tunnel-pass".into()),
+        host_keys: Default::default(),
     };
     let dir = tempfile::tempdir().unwrap();
     let policy = |accept| HostKeyPolicy {

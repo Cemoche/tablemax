@@ -7,6 +7,7 @@ import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import type { ObjectRef } from "../../lib/types";
 import { useModalFocus } from "../../lib/useModalFocus";
+import { usePendingChanges } from "../../stores/pendingChanges";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
 import { tagDotClass } from "../chrome/swatch";
 import { useLiveEnv } from "../workspace/useLiveEnv";
@@ -46,7 +47,10 @@ interface Props {
  */
 export function KeyDeleteDialog({ workspace, object, onDone, onCancel }: Props) {
   const ref = useRef<HTMLDivElement>(null);
-  useModalFocus(ref);
+  // Escape is the topmost modal's; while the delete runs it is consumed and does nothing.
+  useModalFocus(ref, undefined, () => {
+    if (!sent.current) onCancel();
+  });
   const env = useLiveEnv(workspace);
   const titleId = useId();
   const targetId = useId();
@@ -62,23 +66,31 @@ export function KeyDeleteDialog({ workspace, object, onDone, onCancel }: Props) 
       live.current = false;
     };
   }, []);
-  const onCancelRef = useRef(onCancel);
-  onCancelRef.current = onCancel;
-  useEffect(() => {
-    // On the document, stopped there, so Escape cancels even when the focus fell to the body
-    // and no window listener sees it (as ConfirmRunDialog).
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.preventDefault();
-      e.stopPropagation();
-      if (!e.repeat && !sent.current) onCancelRef.current();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, []);
+
+  /** The table tabs showing this key (`schema`, `name`: its exact bytes), in either pane. */
+  const keyTabs = () => {
+    const tabs = useWorkspaces.getState().workspaces.find((w) => w.id === workspace.id)?.tabs ?? [];
+    return tabs.filter((t) => t.kind === "table" && t.object.schema === object.schema && t.object.name === object.name);
+  };
+  const dirtyTabs = () => keyTabs().filter((t) => usePendingChanges.getState().count(t.id) > 0);
+  /** Tabs of the key with pending changes: asked about BEFORE the delete is sent (#812). */
+  const [asking, setAsking] = useState<{ tabs: number; changes: number } | null>(null);
 
   const confirm = () => {
     if (sent.current) return;
+    if (asking === null) {
+      const dirty = dirtyTabs();
+      if (dirty.length > 0) {
+        const { count } = usePendingChanges.getState();
+        setAsking({ tabs: dirty.length, changes: dirty.reduce((n, t) => n + count(t.id), 0) });
+        return;
+      }
+    } else {
+      // Discard chosen: those tabs close now, with their changes; Cancel never reaches here.
+      const ids = dirtyTabs().map((t) => t.id);
+      for (const id of ids) usePendingChanges.getState().drop(id);
+      useWorkspaces.getState().closeTabs(workspace.id, ids);
+    }
     sent.current = true;
     setRunning(true);
     setError(null);
@@ -87,13 +99,9 @@ export function KeyDeleteDialog({ workspace, object, onDone, onCancel }: Props) 
     ipc.keyDelete(workspace.id, target, true).then(
       (existed) => {
         // Gone either way: its tab, in whichever pane, has nothing left to show.
-        const store = useWorkspaces.getState();
-        const tabs = store.workspaces.find((w) => w.id === workspace.id)?.tabs ?? [];
-        for (const t of tabs) {
-          if (t.kind === "table" && t.object.schema === target.schema && t.object.name === target.name) {
-            store.closeTab(workspace.id, t.id);
-          }
-        }
+        // The tabs with pending changes were asked about before the delete (#812): what is
+        // left of the key's tabs is clean, or a tab that began editing meanwhile (asked once).
+        useWorkspaces.getState().closeTabs(workspace.id, keyTabs().map((t) => t.id));
         onDone(existed);
       },
       (e: unknown) => {
@@ -114,7 +122,7 @@ export function KeyDeleteDialog({ workspace, object, onDone, onCancel }: Props) 
   const shown = whole ?? keyLabel(object.name);
   const command = d.unlink(whole === null ? shown : quoteArg(whole));
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg/70">
+    <div className="fixed inset-0 z-modal flex items-center justify-center bg-bg/70">
       <div
         ref={ref}
         role="dialog"
@@ -146,6 +154,11 @@ export function KeyDeleteDialog({ workspace, object, onDone, onCancel }: Props) 
           {cut && <p className="text-muted">{d.nameCut(object.name.length)}</p>}
         </div>
         <p className="text-muted">{d.irreversible}</p>
+        {asking !== null && (
+          <p role="alert" className="rounded-sm border-l-4 border-warning bg-warning/15 px-2 py-1">
+            {d.discardAsk(shown, asking.tabs, asking.changes)}
+          </p>
+        )}
         <p role="status" className="text-muted">
           {running ? d.running : ""}
         </p>
@@ -170,7 +183,7 @@ export function KeyDeleteDialog({ workspace, object, onDone, onCancel }: Props) 
             {...softDisabled(running, confirm)}
             className={`${btnBase} bg-danger-strong text-danger-contrast`}
           >
-            {d.confirm}
+            {asking === null ? d.confirm : d.discardConfirm}
           </button>
         </div>
       </div>

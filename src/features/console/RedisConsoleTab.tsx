@@ -47,6 +47,7 @@ import {
   schemaName,
   useConsoleRun,
 } from "./useConsoleRun";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const S = strings.console;
 const SAVE_DEBOUNCE_MS = 300;
@@ -115,9 +116,9 @@ interface EditorProps {
 /** The console's CodeMirror editor: the SQL editor's theme, keymap and focus scope, without SQL. */
 function ConsoleEditor({ value, onChange, onRun, onView }: EditorProps) {
   const runRef = useRef(onRun);
-  runRef.current = onRun;
+  useSyncRef(runRef, onRun);
   const viewCb = useRef(onView);
-  viewCb.current = onView;
+  useSyncRef(viewCb, onView);
   const viewRef = useRef<EditorView | null>(null);
   useEffect(() => () => viewCb.current(null), []);
   const keys = {
@@ -127,7 +128,7 @@ function ConsoleEditor({ value, onChange, onRun, onView }: EditorProps) {
     complete: useEffectiveShortcuts("editor.complete"),
   };
   const keysRef = useRef(keys);
-  keysRef.current = keys;
+  useSyncRef(keysRef, keys);
   // A modal opening over the editor closes an open completion (its popup would stay above it).
   useEffect(
     () =>
@@ -429,7 +430,7 @@ export function RedisConsoleTab({ workspace, tab }: Props) {
   const [notice, setNotice] = useState<string | null>(null);
   const paneFocused = usePaneFocused();
   const paneFocusedRef = useRef(paneFocused);
-  paneFocusedRef.current = paneFocused;
+  useSyncRef(paneFocusedRef, paneFocused);
 
   const flush = useCallback(() => {
     if (saveTimer.current) {
@@ -494,7 +495,7 @@ export function RedisConsoleTab({ workspace, tab }: Props) {
     void consoleRun.run(lines, from);
   };
   const runModeRef = useRef(runMode);
-  runModeRef.current = runMode;
+  useSyncRef(runModeRef, runMode);
   const runFromKeys = (mode: RunMode) => {
     if (paneFocusedRef.current && focusInPane()) runModeRef.current(mode);
   };
@@ -511,7 +512,7 @@ export function RedisConsoleTab({ workspace, tab }: Props) {
     onChange(textRef.current + commands);
   };
   const insertRef = useRef(insert);
-  insertRef.current = insert;
+  useSyncRef(insertRef, insert);
   const insertRequest = useChrome((s) => s.editorInserts[tabId]);
   useEffect(() => {
     const commands = useChrome.getState().takeInsert(tabId);

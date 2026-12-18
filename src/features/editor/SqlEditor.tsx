@@ -25,6 +25,7 @@ import { isComment, tokenize } from "./sqlLexer";
 import type { Dialect } from "../../lib/types";
 import { useSettings } from "../../stores/settings";
 import { isValidFontFamily } from "../settings/bounds";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 export type RunMode = "current" | "all";
 export interface EditorSelection {
@@ -300,16 +301,16 @@ export function SqlEditor({
 }: Props) {
   // Latest callbacks and inputs, so the extensions never have to be rebuilt for them.
   const runRef = useRef(onRun);
-  runRef.current = onRun;
+  useSyncRef(runRef, onRun);
   const completionRef = useRef(completionSource);
-  completionRef.current = completionSource;
+  useSyncRef(completionRef, completionSource);
   const noticeRef = useRef(onNotice);
-  noticeRef.current = onNotice;
+  useSyncRef(noticeRef, onNotice);
   const viewCbRef = useRef(onView);
-  viewCbRef.current = onView;
+  useSyncRef(viewCbRef, onView);
   useEffect(() => () => viewCbRef.current?.(null), []);
   const dialectRef = useRef(dialect);
-  dialectRef.current = dialect;
+  useSyncRef(dialectRef, dialect);
   // The effective combinations, read by the keymap below through a ref: a keymap change
   // in the settings applies at once without rebuilding the extensions.
   const keys = {
@@ -320,7 +321,7 @@ export function SqlEditor({
     complete: useEffectiveShortcuts("editor.complete"),
   };
   const keysRef = useRef(keys);
-  keysRef.current = keys;
+  useSyncRef(keysRef, keys);
 
   const viewRef = useRef<EditorView | null>(null);
   // A modal opening over the editor (Save query, the palette…) closes an open completion:

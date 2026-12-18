@@ -32,11 +32,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           check-latest: true # jsdom needs Node >= 22.22; a cached older 22.x would fail
@@ -55,11 +55,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           check-latest: true
@@ -70,7 +70,7 @@ jobs:
         run: echo "version=$(pnpm exec playwright --version | awk '{ print $2 }')" >>"$GITHUB_OUTPUT"
       - name: Browser cache
         id: browsers
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-chromium-shell
@@ -96,7 +96,8 @@ jobs:
           CI: "true"
       - name: Playwright report and traces
         if: failure()
-        uses: actions/upload-artifact@v7
+        timeout-minutes: 2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: layout-report
           path: target/layout/
@@ -122,13 +123,14 @@ jobs:
       TABLEMAX_TEST_REDIS_PORT: "63791"
       TABLEMAX_TEST_REDIS_TLS_PORT: "63792"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: System packages (Tauri, test tools)
         timeout-minutes: 12
         run: |
           bash scripts/ci-apt-install.sh \
             libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
-            libayatana-appindicator3-dev librsvg2-dev jq openssl openssh-client sqlite3
+            libayatana-appindicator3-dev librsvg2-dev jq openssl openssh-client sqlite3 \
+            xvfb xauth
       - uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0 (branch)
         with:
           components: clippy
@@ -146,11 +148,36 @@ jobs:
         run: |
           eval "$(scripts/test-dbs.sh env)"
           cargo test --manifest-path src-tauri/Cargo.toml
+      # The two tests that open a real window (wry + WebKitGTK) are opt-in: without a display
+      # they print a skip line and pass, so `cargo test` above proves nothing about them (#730).
+      # Xvfb is the display; xauth is what xvfb-run needs (the apt helper installs no
+      # recommended packages).
+      - name: Real-runtime tests (IPC panic boundary, navigation) under Xvfb
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        env:
+          TABLEMAX_REAL_RUNTIME: "1"
+        run: >
+          xvfb-run -a cargo test --manifest-path src-tauri/Cargo.toml
+          --test ipc_real_runtime --test navigation_real_runtime -- --nocapture
+      # A full disk or memory stops the job without a word: say what was left.
+      - name: Runner disk, memory and containers
+        if: always()
+        timeout-minutes: 2
+        run: |
+          df -h /
+          free -m
+          docker stats --no-stream --format 'table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}'
+      # Bounded: a docker daemon that does not answer must not hold the job until its timeout.
       - name: Container logs on failure
         if: failure()
+        # A stuck `docker compose logs` must not hold the job to its time limit (the test
+        # output above would be lost with it).
+        timeout-minutes: 3
         run: docker compose -p "$TABLEMAX_TEST_PROJECT" -f docker-compose.test.yml logs --tail 200
       - name: Stop the test databases
         if: always()
+        timeout-minutes: 3
         run: bash scripts/test-dbs.sh down
 
   hygiene:
@@ -158,9 +185,9 @@ jobs:
     # (src/lib/keymap.test.ts, frontend job) and cargo test (settings.rs, backend job).
     name: Hygiene (Claude hooks, GitHub bootstrap, release scripts, secrets)
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10 # 5 before minisign; its install can wait on a slow mirror (ci-apt-install.sh)
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Every commit: the secret scans below read each commit of the pull request (or of
           # the push), not only the final tree. No token is left behind in .git/config.
@@ -170,10 +197,18 @@ jobs:
         run: bash scripts/test-claude-hooks.sh
       - name: GitHub bootstrap script (fake gh, no network)
         run: bash scripts/test-github-bootstrap.sh
-      - name: Release scripts (version check, glibc floor)
+      # minisign: the update feed tests check signatures with it, as the Release workflow does.
+      - name: System packages (minisign)
+        timeout-minutes: 5
+        run: bash scripts/ci-apt-install.sh minisign
+      - name: Release scripts (version check, glibc floor, update feed)
         run: bash scripts/test-release-scripts.sh
       - name: apt guard script test
         run: bash scripts/test-ci-apt-guard.sh
+      - name: Pinned actions check test
+        run: bash scripts/test-check-pinned-actions.sh
+      - name: Every action pinned by commit sha
+        run: bash scripts/check-pinned-actions.sh
       - name: Secret check tests
         run: bash scripts/test-check-no-secrets.sh
       - name: No secrets in tracked files
@@ -253,7 +288,7 @@ jobs:
       # The daily advisories.yml run on main catches the rest. scripts/check-advisories.sh holds
       # the pinned cargo-deny (version + SHA-256, like gitleaks above), no token, no third-party
       # action beyond the pnpm/action-setup the other jobs use. Ignored advisories, each with a
-      # reason and a date: deny.toml (Rust) and package.json pnpm.auditConfig (npm; the two
+      # reason and a date: deny.toml (Rust) and pnpm-workspace.yaml auditConfig (npm; the two
       # minimatch ids, 2026-12-14: reachable only through @linaria/utils, linaria's build
       # plugin, which our build never runs, and not in the built frontend).
       - name: Advisory check mode (hard on dependency changes)
@@ -266,7 +301,7 @@ jobs:
           mode=enforce
           if [[ "$EVENT" == pull_request ]]; then
             files="$(git diff --name-only "$BASE_SHA...$HEAD_SHA")"
-            if ! grep -qxE 'src-tauri/Cargo\.lock|src-tauri/Cargo\.toml|pnpm-lock\.yaml|package\.json|deny\.toml|scripts/check-advisories\.sh|scripts/vendored-advisories\.mjs' <<<"$files"; then
+            if ! grep -qxE 'src-tauri/Cargo\.lock|src-tauri/Cargo\.toml|pnpm-lock\.yaml|pnpm-workspace\.yaml|package\.json|deny\.toml|scripts/check-advisories\.sh|scripts/vendored-advisories\.mjs' <<<"$files"; then
               mode=warn
             fi
           fi

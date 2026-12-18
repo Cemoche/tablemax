@@ -60,6 +60,8 @@ on:
       - "src-tauri/src/terminate.rs"
       - "src-tauri/src/terminate/**"
       - "src-tauri/tests/macos_terminate.rs"
+      # The real-runtime IPC test both jobs run (#730).
+      - "src-tauri/tests/ipc_real_runtime.rs"
       - "package.json"
       - "pnpm-lock.yaml"
   push:
@@ -104,7 +106,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0 (branch)
         with:
           components: clippy
@@ -125,7 +127,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0 (branch)
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -134,9 +136,17 @@ jobs:
       - name: Unit tests
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib
       - name: Integration tests without a server
-        run: cargo test --manifest-path src-tauri/Cargo.toml --test sqlite_driver --test persistence --test tableplus_import --test safety
+        run: cargo test --manifest-path src-tauri/Cargo.toml --test sqlite_driver --test persistence --test tableplus_import --test safety --test mock_app
       - name: Real Credential Manager (ignored keyring tests)
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib secrets::tests -- --ignored
+      # The panic boundary of the IPC on the real WebView2 runtime (#730). The hosted runner
+      # has a desktop session, so a window opens; no libtest harness, the test ends itself and
+      # its own 30 s bound fails it, this limit only catches a hang before that.
+      - name: Real WebView2 runtime (IPC panic boundary)
+        timeout-minutes: 10
+        env:
+          TABLEMAX_REAL_RUNTIME: "1"
+        run: cargo test --manifest-path src-tauri/Cargo.toml --test ipc_real_runtime -- --nocapture
 
   macos:
     # Clippy, then the same tests as rust-tests-windows, on one runner (#653: a job needs one
@@ -154,7 +164,7 @@ jobs:
     env:
       TABLEMAX_TEST_AGENT_KEY_COMMENT: tablemax-ci
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0 (branch)
         with:
           components: clippy
@@ -174,7 +184,7 @@ jobs:
       - name: Build the tests
         id: build
         if: ${{ !cancelled() }}
-        run: cargo test --manifest-path src-tauri/Cargo.toml --no-run --lib --test sqlite_driver --test persistence --test tableplus_import --test safety --test ssh_agent_local --test macos_terminate
+        run: cargo test --manifest-path src-tauri/Cargo.toml --no-run --lib --test sqlite_driver --test persistence --test tableplus_import --test safety --test mock_app --test ssh_agent_local --test macos_terminate --test ipc_real_runtime
       # macOS runners are the scarce ones (5 at a time for the whole account): once the
       # tests are built, every test step runs even when an earlier one failed, and cargo
       # goes on after a failing test binary, so that one run shows every failure.
@@ -182,7 +192,7 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml --lib
       - name: Integration tests without a server
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        run: cargo test --manifest-path src-tauri/Cargo.toml --no-fail-fast --test sqlite_driver --test persistence --test tableplus_import --test safety
+        run: cargo test --manifest-path src-tauri/Cargo.toml --no-fail-fast --test sqlite_driver --test persistence --test tableplus_import --test safety --test mock_app
       # Dock ▸ Quit, Apple events and log out (#526): `applicationShouldTerminate:` added to
       # tao's delegate, asked by `terminate:` on a real AppKit app that Tauri builds. No
       # libtest harness (AppKit needs the main thread); it ends itself, or its watchdog does.
@@ -190,6 +200,15 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         timeout-minutes: 5
         run: cargo test --manifest-path src-tauri/Cargo.toml --test macos_terminate
+      # The panic boundary of the IPC on the real WKWebView runtime (#730), in the runner's
+      # desktop session like the AppKit test above. No libtest harness; bounded by its own
+      # 30 s and by this limit.
+      - name: Real WKWebView runtime (IPC panic boundary)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 5
+        env:
+          TABLEMAX_REAL_RUNTIME: "1"
+        run: cargo test --manifest-path src-tauri/Cargo.toml --test ipc_real_runtime -- --nocapture
       # The keyring crate (4.2: apple-native-keyring-store, feature "keychain") passes the
       # default keychain of the user domain to every call it makes. The tests get a keychain
       # of their own: created for this job under RUNNER_TEMP (create-keychain also adds it

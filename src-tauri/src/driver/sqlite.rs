@@ -12,7 +12,7 @@
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -28,8 +28,8 @@ use super::graph::{
     SchemaGraph, schema_not_found, text_bytes,
 };
 use super::meta::{
-    ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, non_null_default,
-    object_not_found, sort_indexes,
+    ColumnInfo, FkNeed, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, mark_fk_owners,
+    non_null_default, object_not_found, sort_indexes,
 };
 use super::query::{SqlParam, Statement, is_binary};
 use super::sql::{qualified, quote_ident};
@@ -44,6 +44,11 @@ struct SqliteSession {
     conn: Arc<Mutex<Option<Connection>>>,
     interrupt: Arc<InterruptHandle>,
     version: String,
+    /// The file opened (the path as given), whose identity a guarded commit reads again.
+    file: PathBuf,
+    /// `Session::server_identity`: the [`file_identity`] of `file` once SQLite opened it
+    /// (#790).
+    server: Option<String>,
 }
 
 struct SqliteCanceller(Arc<InterruptHandle>);
@@ -119,15 +124,20 @@ async fn open_sqlite(path: &Path, mode: OpenFlags) -> AppResult<Arc<dyn Session>
         conn.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
             .map_err(|e| AppError::new(ErrorKind::Connection, e.to_string()))?;
         let interrupt = Arc::new(conn.get_interrupt_handle());
+        // The file SQLite just opened (the query above read it): what a commit compares
+        // the file at the same path with (#790).
+        let server = file_identity(&open_path);
         let session: Arc<dyn Session> = Arc::new(SqliteSession {
             conn: Arc::new(Mutex::new(Some(conn))),
             interrupt,
             version: rusqlite::version().to_string(),
+            file: open_path,
+            server,
         });
         Ok(session)
     })
     .await
-    .map_err(|e| AppError::new(ErrorKind::Connection, e.to_string()))?
+    .map_err(AppError::from)?
 }
 
 impl SqliteSession {
@@ -161,7 +171,7 @@ impl SqliteSession {
             }
         })
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+        .map_err(AppError::from)?
     }
 }
 
@@ -247,17 +257,94 @@ fn read_rows(
     })
 }
 
+/// The identity of the database file at `path` (`Session::server_identity`, #790): its
+/// device and inode (Unix) or its volume serial number and file index (Windows), and its
+/// creation time where the file system keeps one (Linux `statx`, macOS, Windows). Another
+/// file put at the same path (moved, copied or restored over a deleted one) has another
+/// inode / file index, or, when the file system hands the same inode number out again,
+/// another creation time. Not seen: a file overwritten in place (same inode, same creation
+/// time), and on Linux file systems without a creation time an inode number reused at once;
+/// ReFS file ids wider than 64 bits are cut to the 64 the call returns. A network file
+/// system can refuse wrongly (an NFS remount gives another device; CIFS mounted with
+/// `noserverino` makes inode numbers up). `None` when it cannot be read (an in-memory
+/// database, a file gone): such sessions are only compared with sessions that read none.
+///
+/// On Unix it is read by PATH (`stat`), never through a descriptor: closing any descriptor
+/// of a file releases every POSIX lock the process holds on it, SQLite's own included
+/// ("How To Corrupt An SQLite Database File" §2.2), which would let another program write
+/// in the middle of a commit. Windows locks are not released by closing another handle.
+fn file_identity(path: &Path) -> Option<String> {
+    let what = path_identity(path)?;
+    Some(dml::server_identity_of(&format!("sqlite:file:{what}")))
+}
+
+#[cfg(unix)]
+fn path_identity(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    let created = m
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().to_string())
+        .unwrap_or_default();
+    Some(format!("{}:{}:{created}", m.dev(), m.ino()))
+}
+
+#[cfg(windows)]
+fn path_identity(path: &Path) -> Option<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let file = std::fs::File::open(path).ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is the open `file`'s, and `info` a valid out-parameter.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    let created = (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
+        | u64::from(info.ftCreationTime.dwLowDateTime);
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Some(format!("{}:{index}:{created}", info.dwVolumeSerialNumber))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn path_identity(_: &Path) -> Option<String> {
+    None
+}
+
 /// The transaction of `apply` (see the module docs); `probes` as in `apply_probed`.
+///
+/// With a `guard` (`Session::apply_guarded`), once `BEGIN IMMEDIATE` holds the database's
+/// write lock, the [`file_identity`] of `file` (the path the session opened) is read again
+/// and must be the server the guard was read on (#790): a file replaced at that path, even
+/// while this session stays open on the old one, refuses the commit. Then the table's
+/// identity ([`identity`]) is read: no other connection can change its schema until the
+/// transaction ends, so nothing is left between the check and the changes.
 fn apply_tx(
     c: &Connection,
     stmts: &[Statement],
     expect_one: &[bool],
     probes: &[Option<Statement>],
+    guard: Option<(&dml::TableGuard, &Path)>,
 ) -> AppResult<ApplyOutcome> {
     let rollback = || {
         let _ = c.execute_batch("ROLLBACK");
     };
     c.execute_batch("BEGIN IMMEDIATE").map_err(map_err)?;
+    if let Some((guard, file)) = guard {
+        let schema = guard.object.schema.as_deref().unwrap_or("main");
+        let server = file_identity(file);
+        let checked = identity(c, schema).and_then(|found| {
+            dml::check_identity(Dialect::Sqlite, guard, server.as_deref(), Some(&found))
+        });
+        if let Err(e) = checked {
+            rollback();
+            return dml::lost_before_sending(e);
+        }
+    }
     let mut affected = Vec::with_capacity(stmts.len());
     for (i, stmt) in stmts.iter().enumerate() {
         let result = c
@@ -335,6 +422,9 @@ fn primary_key_of(c: &Connection, schema: &str, table: &str) -> AppResult<Vec<St
 
 fn table_info_of(c: &Connection, schema: &str, name: &str) -> AppResult<TableInfo> {
     let (kind, _) = object_of(c, schema, name)?;
+    // Before the rest: a schema change between this and the reads below makes the metadata
+    // newer than the identity, never older (a commit is then refused, never let through).
+    let identity = identity(c, schema)?;
     let without_rowid: bool = c
         .query_row(
             "SELECT wr FROM pragma_table_list WHERE schema = ?1 AND name = ?2",
@@ -464,6 +554,12 @@ fn table_info_of(c: &Connection, schema: &str, name: &str) -> AppResult<TableInf
             owner: None,
         });
     }
+    if kind == ObjectKind::Table {
+        let needs = parent_key_needs(c, schema, name)?;
+        mark_fk_owners(&mut indexes, needs, |i, need| {
+            parent_key_index(i, &need.columns, &partial)
+        });
+    }
     sort_indexes(&mut indexes);
     let row_key = derive_row_key(
         &primary_key,
@@ -541,7 +637,97 @@ fn table_info_of(c: &Connection, schema: &str, name: &str) -> AppResult<TableInf
         row_key,
         has_rowid,
         order_key: Vec::new(),
+        identity: Some(identity),
     })
+}
+
+/// The identity of a table of `schema` (`TableInfo::identity`, #791): the schema cookie of
+/// that database (`PRAGMA schema_version`). SQLite keeps nothing that tells a table from one
+/// created again under the same name: `sqlite_schema` holds its name, its `CREATE` text and
+/// its root page, and a table dropped and created again with the same text usually gets
+/// the same root page back (from the free list), while `VACUUM` renumbers root pages of
+/// tables that did not change. The cookie moves with every schema change of the database
+/// file (`VACUUM` included), so it is exact for a re-created table and strict for the
+/// rest: any `CREATE`, `DROP`, `ALTER` or `VACUUM` in that database between the read and
+/// the commit refuses the commit, whichever table it touched.
+fn identity(c: &Connection, schema: &str) -> AppResult<String> {
+    let sql = format!(
+        "PRAGMA {}.schema_version",
+        quote_ident(Dialect::Sqlite, schema)
+    );
+    c.query_row(&sql, [], |r| r.get::<_, i64>(0))
+        .map(|v| v.to_string())
+        .map_err(map_err)
+}
+
+/// The foreign keys of schema `schema` (this table's own included: a self-reference) whose
+/// parent is table `name`, with the parent key columns they name (issue #668). SQLite wants
+/// that key to be the parent's primary key or to have a UNIQUE index, and finds out only when
+/// a row is written ("foreign key mismatch", <https://www.sqlite.org/foreignkeys.html> §3):
+/// `DROP INDEX` of that index succeeds and breaks every later write of both tables while
+/// `foreign_keys` is on. One statement over the schema's tables, the names bound; a key
+/// that names no parent column (the parent's primary key, never an index we drop) is left
+/// out. Keys are named like `table_info_of` names them (`<table>_<columns>_fkey`).
+fn parent_key_needs(c: &Connection, schema: &str, name: &str) -> AppResult<Vec<FkNeed>> {
+    let q = quote_ident(Dialect::Sqlite, schema);
+    let mut stmt = c
+        .prepare(&format!(
+            "SELECT m.name, f.id, f.\"from\", f.\"to\" FROM {q}.sqlite_schema m \
+             JOIN pragma_foreign_key_list(m.name, ?1) f \
+             WHERE m.type = 'table' AND f.\"table\" = ?2 COLLATE NOCASE \
+             ORDER BY m.name, f.id, f.seq LIMIT 100000"
+        ))
+        .map_err(map_err)?;
+    type Row = (String, i64, String, Option<String>);
+    let rows: Vec<Row> = stmt
+        .query_map([schema, name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .map_err(map_err)?
+        .collect::<Result<_, _>>()
+        .map_err(map_err)?;
+    // (child, id), its referencing columns and the parent columns (None: a primary key).
+    type Key = (String, i64, Vec<String>, Option<Vec<String>>);
+    let mut keys: Vec<Key> = Vec::new();
+    for (child, id, from, to) in rows {
+        if keys.last().is_none_or(|k| k.0 != child || k.1 != id) {
+            keys.push((child, id, Vec::new(), Some(Vec::new())));
+        }
+        let key = keys.last_mut().expect("pushed above");
+        key.2.push(from);
+        match (to, key.3.as_mut()) {
+            (Some(to), Some(cols)) => cols.push(to),
+            _ => key.3 = None,
+        }
+    }
+    Ok(keys
+        .into_iter()
+        .filter_map(|(child, _, from, to)| {
+            let to = to?;
+            let constraint = format!("{child}_{}_fkey", from.join("_"));
+            let table = (!child.eq_ignore_ascii_case(name)).then(|| ObjectRef {
+                schema: Some(schema.to_string()),
+                name: child,
+            });
+            Some(FkNeed {
+                constraint,
+                table,
+                columns: to,
+                referenced: true,
+            })
+        })
+        .collect())
+}
+
+/// Index `i` can be the parent key of a foreign key on `cols` (SQLite's rule: a UNIQUE,
+/// non-partial index on exactly those columns, in any order). Its collation is not
+/// compared: an index whose collation SQLite would not take counts as able, so that the
+/// view never refuses a drop SQLite would not mind (see [`mark_fk_owners`]).
+fn parent_key_index(i: &IndexInfo, cols: &[String], partial: &[String]) -> bool {
+    i.unique
+        && !partial.contains(&i.name)
+        && i.columns.len() == cols.len()
+        && cols
+            .iter()
+            .all(|c| i.columns.iter().any(|ic| ic.eq_ignore_ascii_case(c)))
 }
 
 /// The table/view statement, then its indexes and triggers, each ending with `;`.
@@ -1097,7 +1283,7 @@ impl SessionBase for SqliteSession {
             Ok(())
         })
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+        .map_err(AppError::from)?
     }
 
     async fn catalog(&self, schema: Option<&str>) -> AppResult<Catalog> {
@@ -1137,6 +1323,45 @@ impl SessionBase for SqliteSession {
 
     async fn list_databases(&self) -> AppResult<Vec<String>> {
         self.list_schemas().await
+    }
+}
+
+impl SqliteSession {
+    /// `Session::apply_probed`, and with a `guard` `Session::apply_guarded` ([`apply_tx`]).
+    async fn apply_checked(
+        &self,
+        stmts: &[Statement],
+        expect_one: &[bool],
+        probes: &[Option<Statement>],
+        guard: Option<&dml::TableGuard>,
+    ) -> AppResult<ApplyOutcome> {
+        dml::check_apply_args(stmts, expect_one)?;
+        let (stmts, expect_one, probes) = (stmts.to_vec(), expect_one.to_vec(), probes.to_vec());
+        let guard = guard.cloned();
+        let file = self.file.clone();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut held = conn
+                .lock()
+                .map_err(|_| AppError::new(ErrorKind::ConnectionLost, "connection poisoned"))?;
+            let Some(c) = held.as_ref() else {
+                return Err(AppError::new(ErrorKind::ConnectionLost, "session closed"));
+            };
+            let out = apply_tx(c, &stmts, &expect_one, &probes, guard.as_ref().map(|g| (g, file.as_path())));
+            // Still inside the transaction (the ROLLBACK failed): close the connection,
+            // which rolls it back, rather than leave it open on the session.
+            if !c.is_autocommit() {
+                drop(held.take());
+            }
+            out
+        })
+        .await
+        // The task panicked (or was stopped) somewhere in the transaction: whether the
+        // COMMIT ran is unknown, the commit-failure model's `Connection` /
+        // `COMMIT_INTERRUPTED`, never "failed, nothing written". The connection's lock is
+        // poisoned by the panic: every later call on this session is `ConnectionLost`, and
+        // dropping the session rolls back a transaction still open.
+        .map_err(|_| AppError::new(ErrorKind::Connection, dml::COMMIT_INTERRUPTED))?
     }
 }
 
@@ -1188,33 +1413,46 @@ impl Session for SqliteSession {
         expect_one: &[bool],
         probes: &[Option<Statement>],
     ) -> AppResult<ApplyOutcome> {
-        dml::check_apply_args(stmts, expect_one)?;
-        let (stmts, expect_one, probes) = (stmts.to_vec(), expect_one.to_vec(), probes.to_vec());
-        let conn = self.conn.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut guard = conn
-                .lock()
-                .map_err(|_| AppError::new(ErrorKind::ConnectionLost, "connection poisoned"))?;
-            let Some(c) = guard.as_ref() else {
-                return Err(AppError::new(ErrorKind::ConnectionLost, "session closed"));
-            };
-            let out = apply_tx(c, &stmts, &expect_one, &probes);
-            // Still inside the transaction (the ROLLBACK failed): close the connection,
-            // which rolls it back, rather than leave it open on the session.
-            if !c.is_autocommit() {
-                drop(guard.take());
-            }
-            out
-        })
-        .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+        self.apply_checked(stmts, expect_one, probes, None).await
+    }
+
+    async fn apply_guarded(
+        &self,
+        stmts: &[Statement],
+        expect_one: &[bool],
+        probes: &[Option<Statement>],
+        guard: &dml::TableGuard,
+    ) -> AppResult<ApplyOutcome> {
+        self.apply_checked(stmts, expect_one, probes, Some(guard))
+            .await
     }
 
     async fn table_info(&self, obj: &ObjectRef) -> AppResult<TableInfo> {
         let schema = obj.schema.clone().unwrap_or_else(|| "main".into());
         let name = obj.name.clone();
-        self.with_conn(move |c| table_info_of(c, &schema, &name))
-            .await
+        let mut info = self
+            .with_conn(move |c| table_info_of(c, &schema, &name))
+            .await?;
+        info.identity = info
+            .identity
+            .map(|table| dml::bind_server(self.server.as_deref(), &table));
+        Ok(info)
+    }
+
+    fn server_identity(&self) -> Option<&str> {
+        self.server.as_deref()
+    }
+
+    async fn table_identity(&self, obj: &ObjectRef) -> AppResult<Option<String>> {
+        let schema = obj.schema.clone().unwrap_or_else(|| "main".into());
+        let name = obj.name.clone();
+        let table = self
+            .with_conn(move |c| {
+                object_of(c, &schema, &name)?;
+                identity(c, &schema)
+            })
+            .await?;
+        Ok(Some(dml::bind_server(self.server.as_deref(), &table)))
     }
 
     async fn table_ddl(&self, obj: &ObjectRef) -> AppResult<String> {
@@ -1349,11 +1587,21 @@ mod stream {
     use crate::error::{AppError, AppResult, ErrorKind};
     use crate::value::{CellValue, bytes_whole};
 
-    /// A value for a file: text whole and every byte of a blob.
-    fn whole_cell(v: ValueRef<'_>) -> CellValue {
+    /// A value for a file: text whole and every byte of a blob. Text that is not valid
+    /// UTF-8 (SQLite stores whatever bytes it was given) is refused, naming the column and
+    /// never the value: every format would otherwise write U+FFFD for it, a silent change
+    /// of the data (an SQL file could not replay it as text either).
+    fn whole_cell(v: ValueRef<'_>, column: &str) -> AppResult<CellValue> {
         match v {
-            ValueRef::Blob(b) => bytes_whole(b),
-            v => cell(v, true),
+            ValueRef::Blob(b) => Ok(bytes_whole(b)),
+            ValueRef::Text(t) if std::str::from_utf8(t).is_err() => Err(AppError::new(
+                ErrorKind::Invalid,
+                format!(
+                    "column {column} holds text that is not valid UTF-8: the export would \
+                     change it, so it was stopped"
+                ),
+            )),
+            v => Ok(cell(v, true)),
         }
     }
 
@@ -1378,15 +1626,16 @@ mod stream {
             .collect();
         let n = columns.len();
         let send = |batch: RowBatch| out.blocking_send(batch).map_err(|_| stream_cancelled());
-        send(RowBatch::Columns(columns))?;
+        send(RowBatch::Columns(columns.clone()))?;
         let mut buf = RowBuffer::default();
         let mut rows = prepared
             .query(rusqlite::params_from_iter(stmt.params.iter()))
             .map_err(map_err)?;
         while let Some(row) = rows.next().map_err(map_err)? {
             let mut cells = Vec::with_capacity(n);
-            for i in 0..n {
-                cells.push(whole_cell(row.get_ref(i).map_err(map_err)?));
+            for (i, column) in columns.iter().enumerate() {
+                let value = row.get_ref(i).map_err(map_err)?;
+                cells.push(whole_cell(value, &column.name)?);
             }
             if let Some(batch) = buf.push(cells) {
                 send(batch)?;
@@ -1403,6 +1652,38 @@ mod stream {
             refuse_unless_read(Dialect::Sqlite, &stmt.sql)?;
             let stmt = stmt.clone();
             self.with_conn(move |c| stream_on(c, &stmt, &out)).await
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn run(sql: &str) -> AppResult<u64> {
+            let c = Connection::open_in_memory().unwrap();
+            c.execute_batch(
+                "CREATE TABLE t (id INTEGER, body TEXT);\
+                 INSERT INTO t VALUES (1, 'ok'), (2, CAST(X'C328' AS TEXT)), (3, 'after');",
+            )
+            .unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            let stmt = Statement {
+                sql: sql.into(),
+                params: vec![],
+            };
+            let n = stream_on(&c, &stmt, &RowSender::from(tx));
+            while rx.try_recv().is_ok() {}
+            n
+        }
+
+        #[test]
+        fn text_that_is_not_utf8_stops_the_export() {
+            // Control: the same table without the bad row streams whole.
+            assert_eq!(run("SELECT * FROM t WHERE id <> 2").unwrap(), 2);
+            let e = run("SELECT * FROM t").unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid);
+            assert!(e.message.contains("column body"), "{}", e.message);
+            assert!(e.message.contains("UTF-8"), "{}", e.message);
         }
     }
 }
@@ -1616,7 +1897,7 @@ mod bulk {
             drop(exec);
             let served = worker
                 .await
-                .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
+                .map_err(AppError::from)?;
             match (out, served) {
                 // The connection was closed or poisoned: nothing ran.
                 (Err(_), Err(e)) => Err(e),
@@ -1629,6 +1910,56 @@ mod bulk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The probe of [`reading_the_file_identity_keeps_the_write_lock`], run in ANOTHER
+    /// process (POSIX locks are per process: a connection of the same process is kept out
+    /// by SQLite's own bookkeeping, never by the file lock): prints whether it could write
+    /// the database named by `TABLEMAX_LOCK_PROBE`. Does nothing without it.
+    #[test]
+    #[ignore = "run by reading_the_file_identity_keeps_the_write_lock in a child process"]
+    fn lock_probe() {
+        let Some(path) = std::env::var_os("TABLEMAX_LOCK_PROBE") else {
+            return;
+        };
+        let c = Connection::open(path).unwrap();
+        c.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let wrote = c.execute_batch("INSERT INTO t VALUES (2)").is_ok();
+        println!("LOCK-PROBE:{}", if wrote { "WROTE" } else { "BLOCKED" });
+    }
+
+    /// Whether another process can write `path` now ([`lock_probe`]).
+    fn another_process_writes(path: &Path) -> bool {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "driver::sqlite::tests::lock_probe", "--ignored", "--nocapture"])
+            .env("TABLEMAX_LOCK_PROBE", path)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("LOCK-PROBE:"), "the probe did not run: {text}");
+        text.contains("LOCK-PROBE:WROTE")
+    }
+
+    /// #790: reading a file's identity never releases this process's locks on it. On Unix,
+    /// closing any descriptor of a file drops every POSIX lock the process holds on it
+    /// (SQLite's own included, "How To Corrupt An SQLite Database File" §2.2): the write
+    /// lock `BEGIN IMMEDIATE` holds (rollback journal, the default) must still keep another
+    /// process out after the identity was read, at open and inside the commit.
+    #[test]
+    fn reading_the_file_identity_keeps_the_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock.db");
+        let a = Connection::open(&path).unwrap();
+        a.execute_batch("PRAGMA journal_mode = DELETE; CREATE TABLE t (v int);")
+            .unwrap();
+        a.execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (1);").unwrap();
+        assert!(!another_process_writes(&path), "the write lock is not held to begin with");
+        let first = file_identity(&path);
+        assert!(first.is_some());
+        assert_eq!(file_identity(&path), first);
+        assert!(!another_process_writes(&path), "reading the identity released the write lock");
+        a.execute_batch("COMMIT").unwrap();
+        assert!(another_process_writes(&path), "the probe cannot write at all");
+    }
 
     fn names(cols: Vec<CatalogColumn>) -> Vec<String> {
         cols.into_iter().map(|c| c.name).collect()

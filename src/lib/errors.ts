@@ -103,6 +103,70 @@ export function isStructureChanged(e: AppError): boolean {
 }
 
 /**
+ * A row commit refused inside its transaction, nothing written: the table is not the one the
+ * tab read (dropped and created again under the same name, or changed) (#791).
+ * (Message: `TABLE_REPLACED` in src-tauri/src/driver/dml.rs.)
+ */
+export function isTableReplaced(e: AppError): boolean {
+  return (
+    e.kind === "invalid" &&
+    e.message === "the table was dropped and created again, or changed, since this tab read it: nothing was written"
+  );
+}
+
+/**
+ * SQLite's `isTableReplaced`: its table identity is the schema version of the whole database
+ * file, so any table, index or view created, changed or dropped since the tab read the table
+ * refuses the commit, nothing written (#791).
+ * (Message: `DATABASE_STRUCTURE_CHANGED` in src-tauri/src/driver/dml.rs.)
+ */
+export function isDatabaseStructureChanged(e: AppError): boolean {
+  return (
+    e.kind === "invalid" &&
+    e.message ===
+      "the database's structure changed since this tab read the table (a table, index or view was created, changed or dropped): nothing was written"
+  );
+}
+
+/**
+ * A row commit refused before any change, nothing written: the connection now reaches
+ * another server (or another SQLite file at the same path) than the one the tab read the
+ * table on (#790). (Message: `SERVER_CHANGED` in src-tauri/src/driver/dml.rs.)
+ */
+export function isServerChanged(e: AppError): boolean {
+  return (
+    e.kind === "invalid" &&
+    e.message ===
+      "the connection reaches another server, or another database file, than the one this tab read the table on: nothing was written"
+  );
+}
+
+/**
+ * `isServerChanged` where the server identity changes with a restart too (PostgreSQL when the
+ * role may not read `pg_control_system()`): the server restarted, or the connection reaches
+ * another one; nothing written (#790). (Message: `SERVER_RESTARTED` in
+ * src-tauri/src/driver/dml.rs.)
+ */
+export function isServerRestarted(e: AppError): boolean {
+  return (
+    e.kind === "invalid" &&
+    e.message ===
+      "the server restarted, or the connection reaches another server, since this tab read the table: nothing was written"
+  );
+}
+
+/**
+ * A row commit that named no table identity on an engine that has them: nothing was built or
+ * run (#791). (Message: `TABLE_NOT_IDENTIFIED` in src-tauri/src/manager.rs.)
+ */
+export function isTableNotIdentified(e: AppError): boolean {
+  return (
+    e.kind === "invalid" &&
+    e.message === "this tab did not record which table it read: reload the table and make the changes again"
+  );
+}
+
+/**
  * The statement indices a `confirmationRequired` message names. Tolerant: an
  * unparsable message (or an out-of-range index) means every statement needs it.
  */

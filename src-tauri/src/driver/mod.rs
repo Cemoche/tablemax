@@ -15,9 +15,11 @@ pub mod processes;
 pub mod query;
 pub mod readonly;
 pub mod redis;
+pub mod retry;
 pub mod sql;
 pub mod sqlite;
 pub mod sqlserver;
+pub mod stream_budget;
 pub mod tls;
 
 use std::path::PathBuf;
@@ -269,39 +271,69 @@ pub enum RowBatch {
     Rows(Vec<Vec<CellValue>>),
 }
 
-/// Where [`Session::stream_rows`] sends its batches. A bounded channel: when it is full the
-/// driver waits (and the server with it), so a slow reader slows the read down instead of
-/// filling memory.
-pub type RowSender = tokio::sync::mpsc::Sender<RowBatch>;
+pub use stream_budget::{ByteBudget, Held, RowSender};
 
-/// Rows per `RowBatch::Rows`.
+/// Rows per `RowBatch::Rows`, at most.
 pub const STREAM_BATCH_ROWS: usize = 256;
-/// Batches a stream's channel holds: with `STREAM_BATCH_ROWS`, what may wait in memory
-/// between the driver and its reader.
+/// Bytes per `RowBatch::Rows` (cells as held, `stream_budget::row_bytes`): a batch closes
+/// at `STREAM_BATCH_ROWS` rows or once it holds this much, whichever comes first, so one
+/// batch holds at most this plus one row. The same bound as an import's batches
+/// (`bulk::MAX_BATCH_BYTES`).
+pub const STREAM_BATCH_BYTES: usize = 4 * 1024 * 1024;
+/// Batches a stream's channel holds.
 pub const STREAM_QUEUE: usize = 4;
+/// Bytes a file export keeps in flight, from the channel to the file's writer thread
+/// ([`ByteBudget`]): eight full batches, room for the channel's `STREAM_QUEUE` and the
+/// text of those being written; twice `value::MAX_EDIT_BYTES`, so any value the grid can
+/// load for editing travels without the oversized rule (a larger row goes alone).
+pub const STREAM_IN_FLIGHT_BYTES: usize = 8 * STREAM_BATCH_BYTES;
 
-/// Groups the rows of a stream into `RowBatch::Rows` of `STREAM_BATCH_ROWS` and counts them.
-#[derive(Default)]
+/// Groups the rows of a stream into `RowBatch::Rows` of at most `STREAM_BATCH_ROWS` rows
+/// and about `STREAM_BATCH_BYTES` bytes, and counts them.
 pub(crate) struct RowBuffer {
     rows: Vec<Vec<CellValue>>,
     count: u64,
+    /// Bytes of `rows`.
+    bytes: usize,
+    /// Bytes at which a batch closes.
+    max_bytes: usize,
+}
+
+impl Default for RowBuffer {
+    fn default() -> Self {
+        RowBuffer {
+            rows: Vec::new(),
+            count: 0,
+            bytes: 0,
+            max_bytes: STREAM_BATCH_BYTES,
+        }
+    }
 }
 
 impl RowBuffer {
-    /// Adds a row; returns the batch to send once it is full.
+    /// A buffer whose batches close at `max_bytes` (tests).
+    #[cfg(test)]
+    pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
+        RowBuffer {
+            max_bytes,
+            ..RowBuffer::default()
+        }
+    }
+
+    /// Adds a row; returns the batch to send once it is full (in rows or in bytes).
     pub(crate) fn push(&mut self, row: Vec<CellValue>) -> Option<RowBatch> {
+        self.bytes += stream_budget::row_bytes(&row);
         self.rows.push(row);
         self.count += 1;
-        (self.rows.len() == STREAM_BATCH_ROWS).then(|| {
-            RowBatch::Rows(std::mem::replace(
-                &mut self.rows,
-                Vec::with_capacity(STREAM_BATCH_ROWS),
-            ))
+        (self.rows.len() == STREAM_BATCH_ROWS || self.bytes >= self.max_bytes).then(|| {
+            self.bytes = 0;
+            RowBatch::Rows(std::mem::take(&mut self.rows))
         })
     }
 
     /// The last, partial batch (`None` when nothing is left).
     pub(crate) fn rest(&mut self) -> Option<RowBatch> {
+        self.bytes = 0;
         (!self.rows.is_empty()).then(|| RowBatch::Rows(std::mem::take(&mut self.rows)))
     }
 
@@ -421,6 +453,40 @@ pub trait Session: SessionBase {
         let _ = probes;
         self.apply(stmts, expect_one).await
     }
+    /// What tells the server this session reached from another one the same saved
+    /// connection may reach later (#790), read once when the session opened
+    /// ([`dml::server_identity_of`] of what the engine says about itself; see each driver for
+    /// what it reads and misses). `None` where nothing could be read or the engine has no
+    /// table identities. Drivers fold it into every table identity they report
+    /// ([`dml::bind_server`]), and `apply_guarded` refuses a guard read on another server.
+    fn server_identity(&self) -> Option<&str> {
+        None
+    }
+    /// The identity of `obj` now (`TableInfo::identity`, #791): `Ok(None)` on engines that
+    /// have none, `NotFound` when there is no such table. Read by a table page just before
+    /// its rows, and by a commit before its safe mode question.
+    async fn table_identity(&self, obj: &ObjectRef) -> AppResult<Option<String>> {
+        let _ = obj;
+        Ok(None)
+    }
+    /// [`Self::apply_probed`] on the table `guard.object`, which must still be the table
+    /// whose `TableInfo::identity` the caller holds (#791): first thing in the transaction,
+    /// before any change, the table is locked against `DROP` / `ALTER` until the transaction
+    /// ends where the engine allows it, and its identity is read again; when it differs or
+    /// the table is gone, everything is rolled back and the result is `Invalid`
+    /// ([`dml::not_the_table_read`]): nothing was written. A failure of that check is a failure
+    /// before any change was sent (`dml::lost_before_sending`). The default, for engines
+    /// whose `TableInfo` names no identity, refuses ([`dml::ROWS_NOT_EDITABLE`]).
+    async fn apply_guarded(
+        &self,
+        stmts: &[Statement],
+        expect_one: &[bool],
+        probes: &[Option<Statement>],
+        guard: &dml::TableGuard,
+    ) -> AppResult<ApplyOutcome> {
+        let _ = (stmts, expect_one, probes, guard);
+        Err(AppError::new(ErrorKind::Invalid, dml::ROWS_NOT_EDITABLE))
+    }
     /// Columns, keys, indexes and foreign keys of a table or view (`NotFound` if absent).
     async fn table_info(&self, obj: &ObjectRef) -> AppResult<TableInfo>;
     /// The `CREATE` statement(s) of a table or view (`NotFound` if absent).
@@ -457,8 +523,9 @@ pub trait Session: SessionBase {
         (Err(not_supported()), 0)
     }
     /// Runs one statement and sends its rows to `out` as they are read, for a file export:
-    /// `RowBatch::Columns` once, then `RowBatch::Rows` of at most `STREAM_BATCH_ROWS` rows.
-    /// No row limit, every value whole (text, JSON and bytes: `CellValue::Bytes.hex_preview`
+    /// `RowBatch::Columns` once, then `RowBatch::Rows` of at most `STREAM_BATCH_ROWS` rows
+    /// and about `STREAM_BATCH_BYTES` bytes (`RowBuffer`), each sent through `out`, which may
+    /// also wait for the batch's bytes in the reader's budget. No row limit, every value whole (text, JSON and bytes: `CellValue::Bytes.hex_preview`
     /// holds all `len * 2` digits). Returns the number of rows. A cancel through
     /// `canceller()` ends it as `Cancelled`; so does a receiver that goes away (the read
     /// stops on the server, no lock or transaction left; the session stays usable, except
@@ -469,6 +536,13 @@ pub trait Session: SessionBase {
     /// `Invalid`, refused before anything runs. Nothing else runs on the session meanwhile.
     async fn stream_rows(&self, _stmt: &Statement, _out: RowSender) -> AppResult<u64> {
         Err(not_supported())
+    }
+    /// Whether the session is in a transaction, or may be, as the server says it (MySQL /
+    /// MariaDB: the status flags of the OK packet of a statement that does nothing, `DO 0`:
+    /// `SERVER_STATUS_IN_TRANS`, or autocommit off, where any statement opens one).
+    /// `None`: the driver cannot tell. Nothing else runs on the session meanwhile.
+    async fn transaction_open(&self) -> AppResult<Option<bool>> {
+        Ok(None)
     }
     /// Writes every row of `rx` to `target` in one transaction, for a file import (see
     /// `bulk`): `prelude` (the caller's statements, one each, e.g. a `CREATE TABLE`) then
@@ -845,10 +919,8 @@ pub async fn connect_with(
     flags: crate::flags::AppFlags,
 ) -> AppResult<AnySession> {
     let session = match params.kind {
-        DriverKind::MongoDb => {
-            crate::flags::ensure_mongodb_enabled(flags.mongodb)?;
-            return mongo::connect_mongo(params).await;
-        }
+        // In every build since #76: no flag.
+        DriverKind::MongoDb => return mongo::connect_mongo(params).await,
         DriverKind::Redis => {
             crate::flags::ensure_redis_enabled(flags.redis)?;
             return self::redis::connect_redis(params).await;
@@ -971,8 +1043,8 @@ mod tests {
         assert_eq!(err.kind, ErrorKind::Invalid);
         assert_eq!(err.message, "the SQL Server driver is not built yet");
         let others = crate::flags::AppFlags {
-            mongodb: true,
             redis: true,
+            clickhouse: true,
             ..off
         };
         let err = connect_with(&params, others)
@@ -1043,7 +1115,6 @@ mod tests {
         let off = crate::flags::AppFlags::default();
         let others = crate::flags::AppFlags {
             sqlserver: true,
-            mongodb: true,
             redis: true,
             ..off
         };
@@ -1062,17 +1133,12 @@ mod tests {
         }
     }
 
-    /// With the flag on and no session yet (until Task 7 of the plan), connecting is
-    /// refused with an explanation: no panic, nothing dialed.
+    /// With the flag on, connecting reaches the driver, which dials: nothing listens on
+    /// port 1, so a `Connection` error, no panic, no secret in the message.
     #[tokio::test]
-    async fn connect_clickhouse_is_explained_until_complete() {
+    async fn connect_clickhouse_dials_with_the_flag() {
+        crate::driver::tls::install_crypto_provider();
         let params = clickhouse_params();
-        let err = clickhouse::connect_clickhouse(&params)
-            .await
-            .err()
-            .expect("no ClickHouse session yet");
-        assert_eq!(err.kind, ErrorKind::Invalid);
-        assert_eq!(err.message, "the ClickHouse driver is not complete yet");
         let on = crate::flags::AppFlags {
             clickhouse: true,
             ..Default::default()
@@ -1080,154 +1146,123 @@ mod tests {
         let err = connect_with(&params, on)
             .await
             .err()
-            .expect("no ClickHouse session yet");
-        assert_eq!(err.kind, ErrorKind::Invalid);
-        assert_eq!(err.message, "the ClickHouse driver is not complete yet");
+            .expect("nothing listens on port 1");
+        assert_eq!(err.kind, ErrorKind::Connection, "{}", err.message);
         assert!(!err.message.contains("s3cret-value"));
+    }
+
+    /// Every driver kind, by an exhaustive match: a new `DriverKind` does not compile here
+    /// until it is listed, then `capabilities_match_the_shared_fixture` asks for its row.
+    fn all_kinds() -> Vec<DriverKind> {
+        let all = [
+            DriverKind::Postgres,
+            DriverKind::MySql,
+            DriverKind::MariaDb,
+            DriverKind::Sqlite,
+            DriverKind::SqlServer,
+            DriverKind::ClickHouse,
+            DriverKind::MongoDb,
+            DriverKind::Redis,
+        ];
+        for kind in all {
+            match kind {
+                DriverKind::Postgres
+                | DriverKind::MySql
+                | DriverKind::MariaDb
+                | DriverKind::Sqlite
+                | DriverKind::SqlServer
+                | DriverKind::ClickHouse
+                | DriverKind::MongoDb
+                | DriverKind::Redis => {}
+            }
+        }
+        all.to_vec()
+    }
+
+    /// `src/lib/capabilities.json`: `capabilities(kind)` on the wire for every kind. The
+    /// frontend test `src/stores/capabilities.fixture.test.ts` checks its mirror
+    /// (`sqlCapabilities`, `documentCapabilities`, `keyValueCapabilities`) against the
+    /// same file, so a capability added on one side only fails a test until the other
+    /// follows. After a change on purpose, rewrite the file with
+    /// `TABLEMAX_UPDATE_CAPABILITIES_FIXTURE=1 cargo test --lib capabilities_match_the_shared_fixture`.
+    #[test]
+    fn capabilities_match_the_shared_fixture() {
+        let mut ours = serde_json::Map::new();
+        for kind in all_kinds() {
+            let name = serde_json::to_value(kind).unwrap();
+            ours.insert(
+                name.as_str().unwrap().to_string(),
+                serde_json::to_value(capabilities(kind)).unwrap(),
+            );
+        }
+        let ours = serde_json::Value::Object(ours);
+        if std::env::var_os("TABLEMAX_UPDATE_CAPABILITIES_FIXTURE").is_some() {
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../src/lib/capabilities.json");
+            std::fs::write(path, serde_json::to_string_pretty(&ours).unwrap() + "\n").unwrap();
+        }
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../src/lib/capabilities.json")).unwrap();
+        assert_eq!(
+            ours, fixture,
+            "driver::capabilities differs from src/lib/capabilities.json: regenerate it with \
+             TABLEMAX_UPDATE_CAPABILITIES_FIXTURE=1 and make the frontend mirror in src/stores/workspaces.ts follow"
+        );
+        // Every wire key is a boolean, and `Default` offers nothing.
+        for caps in ours.as_object().unwrap().values() {
+            assert!(caps.as_object().unwrap().values().all(serde_json::Value::is_boolean));
+        }
+        let nothing = serde_json::to_value(Capabilities::default()).unwrap();
+        assert!(nothing.as_object().unwrap().values().all(|v| *v == serde_json::Value::Bool(false)));
     }
 
     #[test]
     fn capabilities_per_kind() {
-        let sql_but_switch = Capabilities {
-            key_value: false,
-            sql_editor: true,
-            grid_editing: true,
-            routines: true,
-            ddl: true,
-            foreign_keys: true,
-            documents: false,
-            database_switch: false,
-            throughput: true,
-            structure_editing: false,
-            boards: false,
-            diagrams: true,
-            users: false,
-            processes: false,
+        // The flags that are on, named for the engines that are an allowlist over nothing:
+        // a capability another plan adds stays off there without a line here. (The full
+        // rows are in `src/lib/capabilities.json`, see the test above.)
+        let on = |kind: DriverKind| -> Vec<String> {
+            let wire = serde_json::to_value(capabilities(kind)).unwrap();
+            let mut on: Vec<String> = wire
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(_, v)| **v == serde_json::Value::Bool(true))
+                .map(|(k, _)| k.clone())
+                .collect();
+            on.sort_unstable();
+            on
         };
+        // SQL Server offers what PostgreSQL does and nothing else.
         assert_eq!(
-            capabilities(DriverKind::Postgres),
-            Capabilities {
-                database_switch: true,
-                structure_editing: structure_editing_ready(DriverKind::Postgres),
-                ..sql_but_switch
-            }
+            on(DriverKind::SqlServer),
+            ["databaseSwitch", "ddl", "foreignKeys", "gridEditing", "routines", "sqlEditor", "throughput"]
         );
+        // ClickHouse: the SQL editor, DDL text and the byte counter.
+        assert_eq!(on(DriverKind::ClickHouse), ["ddl", "sqlEditor", "throughput"]);
+        // MongoDB: documents only. Redis: keys and a console; its own stream is counted (#112).
+        assert_eq!(on(DriverKind::MongoDb), ["documents"]);
+        assert_eq!(on(DriverKind::Redis), ["keyValue", "throughput"]);
+        // A file has no network traffic to count (#112); PostgreSQL alone switches database.
+        assert!(!capabilities(DriverKind::Sqlite).throughput);
+        assert!(capabilities(DriverKind::Postgres).database_switch);
         for kind in [DriverKind::MySql, DriverKind::MariaDb] {
+            assert!(!capabilities(kind).database_switch, "{kind:?}");
+        }
+        for kind in all_kinds() {
             assert_eq!(
-                capabilities(kind),
-                Capabilities {
-                    structure_editing: structure_editing_ready(kind),
-                    ..sql_but_switch
-                },
+                capabilities(kind).structure_editing,
+                structure_editing_ready(kind),
                 "{kind:?}"
             );
         }
-        // SQL Server offers what PostgreSQL does and nothing else: the flags that are on
-        // are named here, so a capability another plan adds stays off without a line here.
-        let sql_server = serde_json::to_value(capabilities(DriverKind::SqlServer)).unwrap();
-        let sql_server = sql_server.as_object().unwrap();
-        assert!(sql_server.values().all(serde_json::Value::is_boolean));
-        let mut on: Vec<&str> = sql_server
-            .iter()
-            .filter(|(_, v)| **v == serde_json::Value::Bool(true))
-            .map(|(k, _)| k.as_str())
-            .collect();
-        on.sort_unstable();
-        assert_eq!(
-            on,
-            [
-                "databaseSwitch",
-                "ddl",
-                "foreignKeys",
-                "gridEditing",
-                "routines",
-                "sqlEditor",
-                "throughput"
-            ]
-        );
         assert!(!structure_editing_ready(DriverKind::SqlServer));
-        // ClickHouse: the SQL editor, DDL text and the byte counter, nothing else. Also
-        // an allowlist: `diagrams`, `boards`, `users`, `processes`… stay off.
-        let clickhouse = serde_json::to_value(capabilities(DriverKind::ClickHouse)).unwrap();
-        let clickhouse = clickhouse.as_object().unwrap();
-        assert!(clickhouse.values().all(serde_json::Value::is_boolean));
-        let mut on: Vec<&str> = clickhouse
-            .iter()
-            .filter(|(_, v)| **v == serde_json::Value::Bool(true))
-            .map(|(k, _)| k.as_str())
-            .collect();
-        on.sort_unstable();
-        assert_eq!(on, ["ddl", "sqlEditor", "throughput"]);
-        let ch = capabilities(DriverKind::ClickHouse);
-        assert!(!ch.grid_editing && !ch.routines && !ch.foreign_keys);
-        assert!(!ch.documents && !ch.database_switch && !ch.key_value);
         assert!(!structure_editing_ready(DriverKind::ClickHouse));
-        // `Default` offers nothing.
-        let nothing = serde_json::to_value(Capabilities::default()).unwrap();
-        let nothing = nothing.as_object().unwrap();
-        assert!(nothing.values().all(|v| *v == serde_json::Value::Bool(false)));
-        // A file has no network traffic to count (#112).
-        assert_eq!(
-            capabilities(DriverKind::Sqlite),
-            Capabilities {
-                throughput: false,
-                structure_editing: structure_editing_ready(DriverKind::Sqlite),
-                ..sql_but_switch
-            }
-        );
-        let only_documents = Capabilities {
-            key_value: false,
-            sql_editor: false,
-            grid_editing: false,
-            routines: false,
-            ddl: false,
-            foreign_keys: false,
-            documents: true,
-            database_switch: false,
-            throughput: false,
-            structure_editing: false,
-            boards: false,
-            diagrams: false,
-            users: false,
-            processes: false,
-        };
-        assert_eq!(capabilities(DriverKind::MongoDb), only_documents);
         assert!(!structure_editing_ready(DriverKind::MongoDb));
-        // Redis: keys and a console; its own stream is counted (#112).
-        let only_keys = Capabilities {
-            key_value: true,
-            sql_editor: false,
-            grid_editing: false,
-            routines: false,
-            ddl: false,
-            foreign_keys: false,
-            documents: false,
-            database_switch: false,
-            throughput: true,
-            structure_editing: false,
-            boards: false,
-            diagrams: false,
-            users: false,
-            processes: false,
-        };
-        assert_eq!(capabilities(DriverKind::Redis), only_keys);
         assert!(!structure_editing_ready(DriverKind::Redis));
         assert_eq!(DriverKind::Redis.dialect(), None);
         assert_eq!(
             serde_json::to_value(DriverKind::Redis).unwrap(),
             serde_json::json!("redis")
-        );
-        let wire = serde_json::to_value(capabilities(DriverKind::Postgres)).unwrap();
-        assert_eq!(
-            wire,
-            serde_json::json!({
-                "keyValue": false,
-                "sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
-                "foreignKeys": true, "documents": false, "databaseSwitch": true,
-                "throughput": true, "boards": false, "diagrams": true,
-                "structureEditing": structure_editing_ready(DriverKind::Postgres),
-                "users": false, "processes": false
-            })
         );
         let wire = serde_json::to_value(capabilities(DriverKind::Redis)).unwrap();
         assert_eq!(wire["keyValue"], true);
@@ -1370,7 +1405,7 @@ mod tests {
             sql: "SELECT 1".into(),
             params: vec![],
         };
-        let err = StubDocuments.stream_rows(&stmt, tx).await.unwrap_err();
+        let err = StubDocuments.stream_rows(&stmt, tx.into()).await.unwrap_err();
         assert_eq!(err.kind, ErrorKind::Invalid);
         assert!(
             err.message.contains("not supported by this connection"),
@@ -1429,7 +1464,7 @@ mod tests {
 
         let (tx, mut rx) = tokio::sync::mpsc::channel(STREAM_QUEUE);
         assert_eq!(
-            buf.finish(&tx).await.unwrap(),
+            buf.finish(&tx.clone().into()).await.unwrap(),
             2 * STREAM_BATCH_ROWS as u64 + 3
         );
         let last = rx.recv().await.unwrap();
@@ -1438,7 +1473,7 @@ mod tests {
             RowBatch::Rows((2 * STREAM_BATCH_ROWS as i64..).take(3).map(row).collect())
         );
         // Nothing left: no empty batch.
-        assert_eq!(RowBuffer::default().finish(&tx).await.unwrap(), 0);
+        assert_eq!(RowBuffer::default().finish(&tx.clone().into()).await.unwrap(), 0);
         drop(tx);
         assert!(rx.recv().await.is_none());
 
@@ -1448,9 +1483,33 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(STREAM_QUEUE);
         drop(rx);
         assert_eq!(
-            buf.finish(&tx).await.unwrap_err().kind,
+            buf.finish(&tx.into()).await.unwrap_err().kind,
             ErrorKind::Cancelled
         );
+    }
+
+    /// Wide rows close a batch on bytes, long before `STREAM_BATCH_ROWS`; a row larger
+    /// than the limit is a batch alone.
+    #[test]
+    fn row_buffer_closes_batches_on_bytes() {
+        let wide = |n: usize| vec![CellValue::Int(1), CellValue::Text("x".repeat(n))];
+        let one = stream_budget::row_bytes(&wide(1000));
+        let mut buf = RowBuffer::with_max_bytes(3 * one);
+        assert!(buf.push(wide(1000)).is_none());
+        assert!(buf.push(wide(1000)).is_none());
+        let Some(RowBatch::Rows(rows)) = buf.push(wide(1000)) else {
+            panic!("the third row fills the bytes");
+        };
+        assert_eq!(rows.len(), 3);
+        let Some(RowBatch::Rows(rows)) = buf.push(wide(100_000)) else {
+            panic!("an oversized row closes its batch at once");
+        };
+        assert_eq!(rows.len(), 1);
+        assert!(buf.rest().is_none());
+        assert_eq!(buf.count(), 4);
+        // The production limit: a batch of 10 MB values holds one row.
+        let mut buf = RowBuffer::default();
+        assert!(buf.push(wide(10 << 20)).is_some());
     }
 
     /// A key-value session that implements nothing: the trait's default bodies.

@@ -3,7 +3,7 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{params_from_url, percent_decode, pg_urls, ssl, tls_file, unique_schema};
+use common::{params_from_url, percent_decode, pg_locale_url, pg_urls, ssl, tls_file, unique_schema};
 use tablemax_lib::driver::postgres::connect_postgres;
 use tablemax_lib::driver::query::{
     Filter, FilterCombine, FilterOp, SqlParam, Statement, build_filtered_count, build_page,
@@ -240,6 +240,76 @@ async fn pg_fetch_page_sort_desc_and_count() {
     }
 }
 
+/// The startup answer of a server that refuses the login with SQLSTATE 28000, raised from
+/// `routine` (what PostgreSQL sends: `ErrorResponse`, severity FATAL, then it closes).
+fn refused_login_reply(routine: &str, message: &str) -> Vec<u8> {
+    let mut fields = Vec::new();
+    for (code, value) in [
+        (b'S', "FATAL"),
+        (b'V', "FATAL"),
+        (b'C', "28000"),
+        (b'M', message),
+        (b'F', "auth.c"),
+        (b'R', routine),
+    ] {
+        fields.push(code);
+        fields.extend_from_slice(value.as_bytes());
+        fields.push(0);
+    }
+    fields.push(0);
+    let mut reply = vec![b'E'];
+    reply.extend_from_slice(&(fields.len() as u32 + 4).to_be_bytes());
+    reply.extend_from_slice(&fields);
+    reply
+}
+
+/// A server whose `pg_hba.conf` has no line for the client (or a `reject` line) answers
+/// the startup with 28000 from `ClientAuthentication`, before any password exchange (#717):
+/// a connection error with the server's text and what to check, never the password
+/// prompt. A failed authentication method (LDAP, PAM… `auth_failed`) stays `Auth`. The
+/// test stack's server cannot be given such a rule without changing the configuration the
+/// other tests share, so a fake server answers here; `pg_client_cert_auth` meets a real
+/// refusal of the same family (a required client certificate).
+#[tokio::test]
+async fn pg_access_rule_refusal_is_not_a_password_prompt() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let hba = "no pg_hba.conf entry for host \"172.17.0.1\", user \"app\", database \"shop\", \
+               no encryption";
+    for (routine, message, kind) in [
+        ("ClientAuthentication", hba, ErrorKind::Connection),
+        (
+            "auth_failed",
+            "LDAP authentication failed for user \"app\"",
+            ErrorKind::Auth,
+        ),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reply = refused_login_reply(routine, message);
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            // The startup message (TLS off: no SSL request first), then the refusal.
+            let len = s.read_u32().await.unwrap();
+            let mut body = vec![0u8; len as usize - 4];
+            s.read_exact(&mut body).await.unwrap();
+            s.write_all(&reply).await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+        let mut p = params_from_url(
+            &format!("postgres://app:tablemax@127.0.0.1:{port}/shop"),
+            DriverKind::Postgres,
+        );
+        p.ssl = ssl(SslMode::Disable, None);
+        let err = connect_postgres(&p).await.err().expect("must fail");
+        server.await.unwrap();
+        assert_eq!(err.kind, kind, "{routine}: {}", err.message);
+        assert!(err.message.starts_with(message), "{}", err.message);
+        if kind == ErrorKind::Connection {
+            assert!(err.message.contains("not a password"), "{}", err.message);
+        }
+    }
+}
+
 #[tokio::test]
 async fn pg_wrong_password_is_auth_error() {
     for url in pg_urls() {
@@ -342,6 +412,132 @@ async fn pg_execute_rejects_multiple_statements() {
             .unwrap();
         assert_eq!(e.kind, ErrorKind::Invalid);
         assert!(s.list_objects(Some(n)).await.unwrap().is_empty());
+    }
+}
+
+/// The refusal of several statements is recognised from the SQLSTATE and the server
+/// routine, not from the message text, and a missing table or a syntax error carry their
+/// SQLSTATE (#441). The matrix's image (`postgres:16-alpine`) ships no translated message
+/// catalogue, so every message here is English: the language independence is proved by
+/// [`pg_errors_are_classified_on_a_french_server`] (#715), the classifier's unit tests
+/// (`driver::postgres`) cover the codes on their own.
+#[tokio::test]
+async fn pg_multiple_statements_refusal_is_recognised_by_code_and_routine() {
+    for url in pg_urls() {
+        let (s, g) = open(&url).await;
+        let n = &g.name;
+        let missing = s
+            .execute(&format!("select * from \"{n}\".nope"))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(missing.kind, ErrorKind::Query);
+        assert_eq!(missing.sqlstate.as_deref(), Some("42P01"));
+
+        let e = s.execute("select 1; select 2").await.err().unwrap();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Invalid, "execute accepts exactly one statement")
+        );
+        // A plain syntax error stays the server's own error.
+        let e = s.execute("selec 1").await.err().unwrap();
+        assert_eq!((e.kind, e.sqlstate.as_deref()), (ErrorKind::Query, Some("42601")));
+        let _ = s.close().await;
+    }
+}
+
+/// The same classification on a server whose messages really are in French (`pg16fr`, #715;
+/// skipped with a message when `TABLEMAX_TEST_PG_LOCALE_URL` is not set): the codes and the
+/// driver's own wording do not move, the server's text is its own.
+#[tokio::test]
+async fn pg_errors_are_classified_on_a_french_server() {
+    let Some(url) = pg_locale_url() else { return };
+    let (s, g) = open(&url).await;
+    let n = &g.name;
+    // The server really speaks French, else the rest proves nothing.
+    let missing = s
+        .execute(&format!("select * from \"{n}\".nope"))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(missing.kind, ErrorKind::Query);
+    assert_eq!(missing.sqlstate.as_deref(), Some("42P01"));
+    assert!(
+        missing.message.contains("n'existe pas"),
+        "the server answered in English: {}",
+        missing.message
+    );
+
+    let e = s.execute("select 1; select 2").await.err().unwrap();
+    assert_eq!(
+        (e.kind, e.message.as_str()),
+        (ErrorKind::Invalid, "execute accepts exactly one statement")
+    );
+    let e = s.execute("select 1, 2; select 3").await.err().unwrap();
+    assert_eq!(e.kind, ErrorKind::Invalid, "{e:?}");
+
+    let e = s.execute("selec 1").await.err().unwrap();
+    assert_eq!((e.kind, e.sqlstate.as_deref()), (ErrorKind::Query, Some("42601")));
+    assert!(e.message.contains("syntaxe"), "{}", e.message);
+    let _ = s.close().await;
+}
+
+/// A table the role may not read: the server's refusal (42501) stays a query error, as on
+/// MySQL / MariaDB (1142): `Auth` would read as a refused login and ask for the password.
+#[tokio::test]
+async fn pg_permission_denied_is_a_query_error_with_its_sqlstate() {
+    for url in pg_urls() {
+        let (s, g) = open(&url).await;
+        let n = &g.name;
+        let role = format!("{n}_np");
+        s.execute(&format!("create table \"{n}\".secret(a int)"))
+            .await
+            .unwrap();
+        s.execute(&format!("create role \"{role}\" nologin"))
+            .await
+            .unwrap();
+        s.execute(&format!("grant usage on schema \"{n}\" to \"{role}\""))
+            .await
+            .unwrap();
+        s.execute(&format!("set role \"{role}\"")).await.unwrap();
+        let denied = s
+            .execute(&format!("select * from \"{n}\".secret"))
+            .await
+            .err()
+            .unwrap();
+        s.execute("reset role").await.unwrap();
+        s.execute(&format!("drop owned by \"{role}\"")).await.unwrap();
+        s.execute(&format!("drop role \"{role}\"")).await.unwrap();
+        assert_eq!(denied.kind, ErrorKind::Query, "{}", denied.message);
+        assert_eq!(denied.sqlstate.as_deref(), Some("42501"));
+        assert!(!denied.message.is_empty());
+        let _ = s.close().await;
+    }
+}
+
+/// The lookups of a table dropped since the sidebar listed it are `NotFound`. These go
+/// through the existence lookups, which already returned `NotFound`: the `NotFound` rule of
+/// `map_catalog_err` itself is covered by a unit test (`driver::postgres`), a drop between
+/// a lookup and the catalog read being a race a test cannot pin.
+#[tokio::test]
+async fn pg_lookups_of_a_dropped_table_are_not_found() {
+    for url in pg_urls() {
+        let (s, g) = open(&url).await;
+        let n = &g.name;
+        s.execute(&format!("create table \"{n}\".gone(a int)"))
+            .await
+            .unwrap();
+        let obj = ObjectRef {
+            schema: Some(n.clone()),
+            name: "gone".into(),
+        };
+        s.table_info(&obj).await.unwrap();
+        s.execute(&format!("drop table \"{n}\".gone")).await.unwrap();
+        assert_eq!(s.table_info(&obj).await.unwrap_err().kind, ErrorKind::NotFound);
+        assert_eq!(s.table_ddl(&obj).await.unwrap_err().kind, ErrorKind::NotFound);
+        let e = s.count_rows(&obj, 1000).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::NotFound);
+        let _ = s.close().await;
     }
 }
 
@@ -455,10 +651,13 @@ async fn pg_client_cert_auth() {
             CellValue::Text("certuser".into())
         );
         s.close().await.unwrap();
-        // Without the certificate the cert-only role cannot log in.
+        // Without the certificate the cert-only role cannot log in: the access rules
+        // refuse it (28000), which no password can fix, so not `Auth` (#717).
         p.ssl.cert_file = None;
         p.ssl.key_file = None;
-        assert!(connect_postgres(&p).await.is_err());
+        let err = connect_postgres(&p).await.err().expect("must fail");
+        assert_eq!(err.kind, ErrorKind::Connection, "{}", err.message);
+        assert!(err.message.contains("pg_hba.conf"), "{}", err.message);
     }
 }
 

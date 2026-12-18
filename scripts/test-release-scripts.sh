@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Tests for scripts/release-check-version.sh, the glibc check of scripts/release-smoke.sh,
 # scripts/release-files.sh, scripts/release-bump.sh, scripts/release-check-order.sh,
-# scripts/release-notes.sh, scripts/release-tools.sh and the logic of
-# scripts/release-smoke-macos.sh (against stubs of the macOS tools).
+# scripts/release-notes.sh, scripts/release-tools.sh, scripts/release-updater.sh (keys made
+# at run time), scripts/release-signer.sh (no download: a local archive) and the shape of the
+# signing jobs of release.yml, scripts/release-update-feed.sh (fixture manifests, fake gh), scripts/release-check-absent.sh (fake gh) and the logic of scripts/release-smoke-macos.sh (against stubs of the macOS
+# tools).
 # Usage: bash scripts/test-release-scripts.sh
-#   (needs jq, dpkg-deb, objdump, objcopy, readelf, curl; no network: file:// URLs only)
+#   (needs jq, dpkg-deb, objdump, objcopy, readelf, curl, minisign; no network: file:// URLs
+#   only)
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -104,14 +107,29 @@ expect "a package with no ELF file is an error" 1 "no ELF file found" \
   bash "$SMOKE" glibc 99.0 "$TMP/empty.deb"
 expect "unknown subcommand prints usage" 2 "Usage:" bash "$SMOKE" nope
 
+# --- font licence in the packages (#384) ---------------------------------------------
+mkdir -p "$TMP/lic/DEBIAN" "$TMP/lic/usr/share/doc/tablemax"
+cp "$TMP/deb/DEBIAN/control" "$TMP/lic/DEBIAN/control"
+echo "SIL OPEN FONT LICENSE Version 1.1" >"$TMP/lic/usr/share/doc/tablemax/JetBrainsMono-OFL.txt"
+dpkg-deb -b --root-owner-group "$TMP/lic" "$TMP/lic.deb" >/dev/null
+expect "licence: a .deb holding the OFL text passes" 0 "JetBrainsMono-OFL.txt is present and readable" \
+  bash "$SMOKE" licence "$TMP/lic.deb"
+expect "licence: a .deb without the file fails" 1 "is missing, empty or not the OFL text" \
+  bash "$SMOKE" licence "$TMP/empty.deb"
+: >"$TMP/lic/usr/share/doc/tablemax/JetBrainsMono-OFL.txt"
+dpkg-deb -b --root-owner-group "$TMP/lic" "$TMP/lic-empty.deb" >/dev/null
+expect "licence: an empty file fails" 1 "is missing, empty or not the OFL text" \
+  bash "$SMOKE" licence "$TMP/lic-empty.deb"
+
 # --- release file list ---------------------------------------------------------------
 
 FILES="$ROOT/scripts/release-files.sh"
 mk() { mkdir -p "$1"; shift; local f; for f in "$@"; do : >"$f"; done; }
-# rel <dir> [<extra file name>...]: the four packages of a release, plus the extra files.
+# rel <dir> [<extra file name>...]: the five packages of a release, plus the extra files.
 rel() {
   local dir="$1" f; shift
-  mk "$dir" "$dir/T_1_amd64.deb" "$dir/T_1_amd64.AppImage" "$dir/T_1_x64-setup.exe" "$dir/T_1_universal.dmg"
+  mk "$dir" "$dir/T_1_amd64.deb" "$dir/T_1_amd64.AppImage" "$dir/T_1_x64-setup.exe" "$dir/T_1_universal.dmg" \
+    "$dir/T_1_universal.app.tar.gz"
   for f in "$@"; do : >"$dir/$f"; done
 }
 # sums <dir> <file name>...: writes <dir>/SHA256SUMS over these files, as the publish job does.
@@ -120,14 +138,15 @@ sums() { local dir="$1"; shift; (cd "$dir" && sha256sum -- "$@" >SHA256SUMS); }
 rel "$TMP/rel-ok"
 printf 'deb\n' >"$TMP/rel-ok/T_1_amd64.deb"; printf 'appimage\n' >"$TMP/rel-ok/T_1_amd64.AppImage"
 printf 'installer\n' >"$TMP/rel-ok/T_1_x64-setup.exe"; printf 'dmg\n' >"$TMP/rel-ok/T_1_universal.dmg"
+printf 'app archive\n' >"$TMP/rel-ok/T_1_universal.app.tar.gz"
 expect "one .deb and one AppImage are listed" 0 "T_1_amd64.AppImage" bash "$FILES" "$TMP/rel-ok"
 expect "release-files: one setup.exe is listed" 0 "T_1_x64-setup.exe" bash "$FILES" "$TMP/rel-ok"
 expect "release-files: one universal dmg is listed" 0 "T_1_universal.dmg" bash "$FILES" "$TMP/rel-ok"
 listed="$(bash "$FILES" "$TMP/rel-ok" 2>&1)"
-if [[ "$listed" == "$TMP/rel-ok/T_1_amd64.deb"$'\n'"$TMP/rel-ok/T_1_amd64.AppImage"$'\n'"$TMP/rel-ok/T_1_x64-setup.exe"$'\n'"$TMP/rel-ok/T_1_universal.dmg" ]]; then
-  ok "the list is the four packages, one path per line"
+if [[ "$listed" == "$TMP/rel-ok/T_1_amd64.deb"$'\n'"$TMP/rel-ok/T_1_amd64.AppImage"$'\n'"$TMP/rel-ok/T_1_x64-setup.exe"$'\n'"$TMP/rel-ok/T_1_universal.dmg"$'\n'"$TMP/rel-ok/T_1_universal.app.tar.gz" ]]; then
+  ok "the list is the five packages, one path per line"
 else
-  fail "the list is the four packages, one path per line (got: $listed)"
+  fail "the list is the five packages, one path per line (got: $listed)"
 fi
 
 mk "$TMP/rel-two-exe" "$TMP/rel-two-exe/T.deb" "$TMP/rel-two-exe/T.AppImage" \
@@ -151,9 +170,23 @@ expect "release-files: missing dmg is refused" 1 "expected 1 macOS DMG (*_univer
 rel "$TMP/rel-arm-dmg" T_1_aarch64.dmg
 expect "release-files: a DMG that is not the universal one is refused" 1 "unexpected entries in $TMP/rel-arm-dmg: T_1_aarch64.dmg" \
   bash "$FILES" "$TMP/rel-arm-dmg"
-rel "$TMP/rel-app-tgz" T_1_universal.app.tar.gz
-expect "release-files: an app archive (not published yet) is refused" 1 "unexpected entries in $TMP/rel-app-tgz: T_1_universal.app.tar.gz" \
+rel "$TMP/rel-app-tgz" T_2_universal.app.tar.gz
+expect "release-files: two app archives are refused" 1 "expected 1 macOS update archive (*_universal.app.tar.gz) in $TMP/rel-app-tgz, found 2" \
   bash "$FILES" "$TMP/rel-app-tgz"
+rel "$TMP/rel-no-tgz"; rm "$TMP/rel-no-tgz/T_1_universal.app.tar.gz"
+expect "release-files: a missing app archive is refused" 1 "expected 1 macOS update archive (*_universal.app.tar.gz) in $TMP/rel-no-tgz, found 0" \
+  bash "$FILES" "$TMP/rel-no-tgz"
+# The update feed (scripts/release-updater.sh): latest.json is published, the signatures are
+# not (their text is in latest.json).
+rel "$TMP/rel-feed" latest.json
+expect "release_files_accepts_tarball_and_manifest" 0 \
+  "$TMP/rel-feed/T_1_universal.app.tar.gz"$'\n'"$TMP/rel-feed/latest.json" bash "$FILES" "$TMP/rel-feed"
+rel "$TMP/rel-sig" latest.json T_1_amd64.AppImage.sig
+expect "release-files: a signature file is refused" 1 "unexpected entries in $TMP/rel-sig: T_1_amd64.AppImage.sig" \
+  bash "$FILES" "$TMP/rel-sig"
+rel "$TMP/rel-feed-other" latest.json other.json
+expect "release-files: another JSON file is refused" 1 "unexpected entries in $TMP/rel-feed-other: other.json" \
+  bash "$FILES" "$TMP/rel-feed-other"
 rel "$TMP/rel-exe" tablemax.exe
 expect "an .exe that is not the installer is refused" 1 "unexpected entries in $TMP/rel-exe: tablemax.exe" \
   bash "$FILES" "$TMP/rel-exe"
@@ -195,8 +228,8 @@ fi
 weird="$TMP/rel dir \$(touch pwned) * ; x"
 rel "$weird"
 mapfile -t lines < <(cd "$TMP/rel-meta-cwd" && bash "$FILES" "$weird" 2>&1)
-if [[ ${#lines[@]} -eq 4 && -f "${lines[0]}" && -f "${lines[1]}" && "${lines[2]}" == "$weird/T_1_x64-setup.exe" \
-   && "${lines[3]}" == "$weird/T_1_universal.dmg" \
+if [[ ${#lines[@]} -eq 5 && -f "${lines[0]}" && -f "${lines[1]}" && "${lines[2]}" == "$weird/T_1_x64-setup.exe" \
+   && "${lines[3]}" == "$weird/T_1_universal.dmg" && "${lines[4]}" == "$weird/T_1_universal.app.tar.gz" \
    && -z "$(ls -A "$TMP/rel-meta-cwd")" ]]; then
   ok "a directory name with spaces and shell metacharacters is listed as it is"
 else
@@ -205,13 +238,22 @@ fi
 
 # SHA256SUMS, when it is there, must cover every package (the Windows installer and the DMG
 # included).
-sums "$TMP/rel-ok" T_1_amd64.deb T_1_amd64.AppImage T_1_x64-setup.exe T_1_universal.dmg
-expect "SHA256SUMS is listed when present" 0 "$TMP/rel-ok/T_1_universal.dmg"$'\n'"$TMP/rel-ok/SHA256SUMS" \
+sums "$TMP/rel-ok" T_1_amd64.deb T_1_amd64.AppImage T_1_x64-setup.exe T_1_universal.dmg T_1_universal.app.tar.gz
+expect "SHA256SUMS is listed when present" 0 "$TMP/rel-ok/T_1_universal.app.tar.gz"$'\n'"$TMP/rel-ok/SHA256SUMS" \
   bash "$FILES" "$TMP/rel-ok"
-cp -r "$TMP/rel-ok" "$TMP/rel-sums-linux"; sums "$TMP/rel-sums-linux" T_1_amd64.deb T_1_amd64.AppImage T_1_universal.dmg
+cp -r "$TMP/rel-ok" "$TMP/rel-sums-feed"; printf '{}\n' >"$TMP/rel-sums-feed/latest.json"
+expect "a SHA256SUMS without latest.json is refused" 1 \
+  "SHA256SUMS does not list exactly the packages" bash "$FILES" "$TMP/rel-sums-feed"
+sums "$TMP/rel-sums-feed" T_1_amd64.deb T_1_amd64.AppImage T_1_x64-setup.exe T_1_universal.dmg T_1_universal.app.tar.gz latest.json
+expect "SHA256SUMS covers latest.json, listed after it" 0 "$TMP/rel-sums-feed/latest.json"$'\n'"$TMP/rel-sums-feed/SHA256SUMS" \
+  bash "$FILES" "$TMP/rel-sums-feed"
+cp -r "$TMP/rel-ok" "$TMP/rel-sums-tgz"; sums "$TMP/rel-sums-tgz" T_1_amd64.deb T_1_amd64.AppImage T_1_x64-setup.exe T_1_universal.dmg
+expect "a SHA256SUMS without the app archive is refused" 1 \
+  "SHA256SUMS does not list exactly the packages" bash "$FILES" "$TMP/rel-sums-tgz"
+cp -r "$TMP/rel-ok" "$TMP/rel-sums-linux"; sums "$TMP/rel-sums-linux" T_1_amd64.deb T_1_amd64.AppImage T_1_universal.dmg T_1_universal.app.tar.gz
 expect "a SHA256SUMS without the Windows installer is refused" 1 \
   "SHA256SUMS does not list exactly the packages" bash "$FILES" "$TMP/rel-sums-linux"
-cp -r "$TMP/rel-ok" "$TMP/rel-sums-nodmg"; sums "$TMP/rel-sums-nodmg" T_1_amd64.deb T_1_amd64.AppImage T_1_x64-setup.exe
+cp -r "$TMP/rel-ok" "$TMP/rel-sums-nodmg"; sums "$TMP/rel-sums-nodmg" T_1_amd64.deb T_1_amd64.AppImage T_1_x64-setup.exe T_1_universal.app.tar.gz
 expect "a SHA256SUMS without the DMG is refused" 1 \
   "SHA256SUMS does not list exactly the packages" bash "$FILES" "$TMP/rel-sums-nodmg"
 cp -r "$TMP/rel-ok" "$TMP/rel-sums-dmg-old"; printf 'changed\n' >"$TMP/rel-sums-dmg-old/T_1_universal.dmg"
@@ -221,7 +263,7 @@ cp -r "$TMP/rel-ok" "$TMP/rel-sums-old"; printf 'changed\n' >"$TMP/rel-sums-old/
 expect "a SHA256SUMS that does not match a package is refused" 1 "T_1_x64-setup.exe: FAILED" \
   bash "$FILES" "$TMP/rel-sums-old"
 cp -r "$TMP/rel-ok" "$TMP/rel-sums-twice"
-sums "$TMP/rel-sums-twice" T_1_amd64.deb T_1_amd64.AppImage T_1_x64-setup.exe T_1_x64-setup.exe T_1_universal.dmg
+sums "$TMP/rel-sums-twice" T_1_amd64.deb T_1_amd64.AppImage T_1_x64-setup.exe T_1_x64-setup.exe T_1_universal.dmg T_1_universal.app.tar.gz
 expect "a SHA256SUMS that lists a package twice is refused" 1 \
   "SHA256SUMS does not list exactly the packages" bash "$FILES" "$TMP/rel-sums-twice"
 cp -r "$TMP/rel-ok" "$TMP/rel-sums-empty"; : >"$TMP/rel-sums-empty/SHA256SUMS"
@@ -231,16 +273,17 @@ expect "an empty SHA256SUMS is refused" 1 "SHA256SUMS does not list exactly the 
 # A line that is a bare file name (no hash) is still "listed" by name; only sha256sum --strict
 # refuses it, without --strict the line is skipped and the package it named goes unchecked.
 cp -r "$TMP/rel-ok" "$TMP/rel-sums-bare"
-(cd "$TMP/rel-sums-bare" && sha256sum -- T_1_amd64.AppImage T_1_x64-setup.exe T_1_universal.dmg >SHA256SUMS \
+(cd "$TMP/rel-sums-bare" && sha256sum -- T_1_amd64.AppImage T_1_x64-setup.exe T_1_universal.dmg T_1_universal.app.tar.gz >SHA256SUMS \
   && echo T_1_amd64.deb >>SHA256SUMS)
 expect "a SHA256SUMS line that is a bare file name without a hash is refused" 1 \
   "SHA256SUMS does not match the packages" bash "$FILES" "$TMP/rel-sums-bare"
 
 # --version: the exact names of the tag's version, not any name with the right ending.
 mk "$TMP/rel-named" "$TMP/rel-named/TableMax_1.2.3_amd64.deb" "$TMP/rel-named/TableMax_1.2.3_amd64.AppImage" \
-  "$TMP/rel-named/TableMax_1.2.3_x64-setup.exe" "$TMP/rel-named/TableMax_1.2.3_universal.dmg"
+  "$TMP/rel-named/TableMax_1.2.3_x64-setup.exe" "$TMP/rel-named/TableMax_1.2.3_universal.dmg" \
+  "$TMP/rel-named/TableMax_1.2.3_universal.app.tar.gz"
 mk "$TMP/rel-named-win" "$TMP/rel-named-win/TableMax_1.2.3_x64-setup.exe"
-mk "$TMP/rel-named-mac" "$TMP/rel-named-mac/TableMax_1.2.3_universal.dmg"
+mk "$TMP/rel-named-mac" "$TMP/rel-named-mac/TableMax_1.2.3_universal.dmg" "$TMP/rel-named-mac/TableMax_1.2.3_universal.app.tar.gz"
 expect "--version accepts the exact names" 0 "TableMax_1.2.3_x64-setup.exe" bash "$FILES" --version 1.2.3 "$TMP/rel-named"
 expect "--version accepts the exact DMG name" 0 "TableMax_1.2.3_universal.dmg" bash "$FILES" --version 1.2.3 "$TMP/rel-named"
 cp -r "$TMP/rel-named" "$TMP/rel-named-dmg-old"
@@ -251,13 +294,18 @@ cp -r "$TMP/rel-named" "$TMP/rel-named-dmg-name"
 mv "$TMP/rel-named-dmg-name/TableMax_1.2.3_universal.dmg" "$TMP/rel-named-dmg-name/tablemax_1.2.3_universal.dmg"
 expect "--version refuses a DMG with another name" 1 "has no TableMax_1.2.3_universal.dmg" \
   bash "$FILES" --version 1.2.3 "$TMP/rel-named-dmg-name"
+cp -r "$TMP/rel-named" "$TMP/rel-named-tgz-old"
+mv "$TMP/rel-named-tgz-old/TableMax_1.2.3_universal.app.tar.gz" "$TMP/rel-named-tgz-old/TableMax_1.2.2_universal.app.tar.gz"
+expect "--version refuses an app archive of another version" 1 "has no TableMax_1.2.3_universal.app.tar.gz" \
+  bash "$FILES" --version 1.2.3 "$TMP/rel-named-tgz-old"
 expect "--version refuses files of another version" 1 "has no TableMax_1.2.4_amd64.deb" \
   bash "$FILES" --version 1.2.4 "$TMP/rel-named"
 expect "--version refuses names that only end right" 1 "has no TableMax_1_amd64.AppImage" \
   bash "$FILES" --version 1 "$TMP/rel-ok"
 expect "--platform windows --version checks the installer only" 0 "TableMax_1.2.3_x64-setup.exe" \
   bash "$FILES" --platform windows --version 1.2.3 "$TMP/rel-named-win"
-expect "--platform macos --version checks the DMG only" 0 "TableMax_1.2.3_universal.dmg" \
+expect "--platform macos --version checks the DMG and the app archive" 0 \
+  "TableMax_1.2.3_universal.dmg"$'\n'"$TMP/rel-named-mac/TableMax_1.2.3_universal.app.tar.gz" \
   bash "$FILES" --platform macos --version 1.2.3 "$TMP/rel-named-mac"
 expect "--platform macos --version refuses a DMG of another version" 1 "has no TableMax_1.2.4_universal.dmg" \
   bash "$FILES" --platform macos --version 1.2.4 "$TMP/rel-named-mac"
@@ -267,7 +315,7 @@ expect "--version without a usable value prints usage" 2 "Usage:" bash "$FILES" 
 mk "$TMP/rel-linux" "$TMP/rel-linux/T_1_amd64.deb" "$TMP/rel-linux/T_1_amd64.AppImage"
 expect "--platform linux lists the .deb and the AppImage without an installer" 0 \
   "$TMP/rel-linux/T_1_amd64.deb"$'\n'"$TMP/rel-linux/T_1_amd64.AppImage" bash "$FILES" --platform linux "$TMP/rel-linux"
-expect "--platform linux refuses a Windows installer and a DMG" 1 "unexpected entries in $TMP/rel-ok: SHA256SUMS T_1_universal.dmg T_1_x64-setup.exe" \
+expect "--platform linux refuses a Windows installer, a DMG and an app archive" 1 "unexpected entries in $TMP/rel-ok: SHA256SUMS T_1_universal.app.tar.gz T_1_universal.dmg T_1_x64-setup.exe" \
   bash "$FILES" --platform linux "$TMP/rel-ok"
 mk "$TMP/rel-linux-vite" "$TMP/rel-linux-vite/T.deb" "$TMP/rel-linux-vite/T.AppImage" "$TMP/rel-linux-vite/index.html"
 expect "--platform linux refuses a frontend build next to the packages (#60)" 1 "unexpected entries" \
@@ -275,11 +323,19 @@ expect "--platform linux refuses a frontend build next to the packages (#60)" 1 
 mk "$TMP/rel-windows" "$TMP/rel-windows/T_1_x64-setup.exe"
 expect "--platform windows lists the installer alone" 0 "$TMP/rel-windows/T_1_x64-setup.exe" \
   bash "$FILES" --platform windows "$TMP/rel-windows"
-expect "--platform windows refuses the Linux packages and the DMG" 1 "unexpected entries in $TMP/rel-msi: T_1_amd64.AppImage T_1_amd64.deb T_1_universal.dmg T_1_x64_en-US.msi" \
+expect "--platform windows refuses the Linux packages and the DMG" 1 "unexpected entries in $TMP/rel-msi: T_1_amd64.AppImage T_1_amd64.deb T_1_universal.app.tar.gz T_1_universal.dmg T_1_x64_en-US.msi" \
   bash "$FILES" --platform windows "$TMP/rel-msi"
-mk "$TMP/rel-macos" "$TMP/rel-macos/T_1_universal.dmg"
-expect "--platform macos lists the DMG alone" 0 "$TMP/rel-macos/T_1_universal.dmg" \
+mk "$TMP/rel-macos" "$TMP/rel-macos/T_1_universal.dmg" "$TMP/rel-macos/T_1_universal.app.tar.gz"
+expect "--platform macos lists the DMG and the app archive" 0 \
+  "$TMP/rel-macos/T_1_universal.dmg"$'\n'"$TMP/rel-macos/T_1_universal.app.tar.gz" \
   bash "$FILES" --platform macos "$TMP/rel-macos"
+mk "$TMP/rel-macos-dmg-only" "$TMP/rel-macos-dmg-only/T_1_universal.dmg"
+expect "--platform macos refuses a build without its app archive" 1 "expected 1 macOS update archive" \
+  bash "$FILES" --platform macos "$TMP/rel-macos-dmg-only"
+mk "$TMP/rel-macos-feed" "$TMP/rel-macos-feed/T_1_universal.dmg" "$TMP/rel-macos-feed/T_1_universal.app.tar.gz" \
+  "$TMP/rel-macos-feed/latest.json"
+expect "--platform macos refuses latest.json (the publish job writes it)" 1 "unexpected entries in $TMP/rel-macos-feed: latest.json" \
+  bash "$FILES" --platform macos "$TMP/rel-macos-feed"
 rel "$TMP/rel-macos-mixed"
 expect "--platform macos refuses the Linux packages and the installer" 1 "unexpected entries in $TMP/rel-macos-mixed: T_1_amd64.AppImage T_1_amd64.deb T_1_x64-setup.exe" \
   bash "$FILES" --platform macos "$TMP/rel-macos-mixed"
@@ -860,7 +916,13 @@ echo $$ >"$STUB_STATE/app.pid"
 mkdir -p "$HOME/Library/Application Support/io.github.cemoche.tablemax"
 echo db >"$HOME/Library/Application Support/io.github.cemoche.tablemax/app.db"
 [ "${STUB_APP_PANIC:-0}" = 1 ] && echo "thread 'main' panicked at src/lib.rs:1:1:" >&2
+# The page script starts at once (commands.rs window_ready), unless it never does.
+[ "${STUB_APP_NO_SCRIPT:-0}" = 1 ] || echo "tablemax: page script of window \"main\" started 0.40s after the app started" >&2
 trap 'exit 0' TERM
+# The page answers its close request (close_gate's line), unless it is silent.
+if [ "${STUB_APP_SILENT:-0}" != 1 ]; then
+  trap 'echo "tablemax: window \"main\" answered its close request after 0.05s" >&2; exit 0' TERM
+fi
 # Falls back on its first launch only (a slow page, once).
 if [ "${STUB_APP_FALLBACK_ONCE:-0}" = 1 ] && [ ! -e "$STUB_STATE/fell" ]; then
   : >"$STUB_STATE/fell"
@@ -967,7 +1029,7 @@ for needle in "ok   TableMax_1.2.3_universal.dmg attached read-only" \
   "ok   the arm64 slice links 3 libraries, all under /System/Library or /usr/lib" \
   "ok   the x86_64 slice has no LC_RPATH" "ok   no other Mach-O file in the bundle" \
   "info designated requirement: cdhash H\"0123456789abcdef0123456789abcdef01234567\"" "info spctl --assess --type execute, the quarantined copy" \
-  "window shown" "ok   still running 1s after its window showed" "ok   screenshot $M/shots/arm64.png (1920x1080)" \
+  "window shown" "page script started" "ok   still running 1s after its window showed" "ok   screenshot $M/shots/arm64.png (1920x1080)" \
   "after AppleScript quit" "ok   data written:" "ok   menu 'Quit TableMax'" \
   "before close_gate's 2s fallback" "ok   first launch: the app's stdout and stderr go to the files the panic check reads (lsof)" \
   "info macOS showed no window of the quarantined copy, and started no process of it" \
@@ -1077,8 +1139,14 @@ mac_expect "macOS smoke: a window closed by close_gate's fallback fails" 1 \
   "FAIL close_gate's fallback closed a window: tablemax: window \"main\" did not answer its close request within 2s, closed by the fallback" \
   STUB_APP_FALLBACK=1 -- "$DMG" 1.2.3 1
 mac_expect "macOS smoke: a menu Quit that waits for close_gate's fallback fails" 1 \
-  "at or past close_gate's 2s fallback" STUB_MENU_QUIT_DELAY=2.3 -- "$DMG" 1.2.3 1
+  "at or past close_gate's 2s fallback" STUB_MENU_QUIT_DELAY=2.3 STUB_APP_SILENT=1 -- "$DMG" 1.2.3 1
+mac_expect "macOS smoke: a slow menu Quit whose page answered passes, with a warning" 0 \
+  "info warning: the app ended 2s or more after the menu click although its page answered" \
+  STUB_MENU_QUIT_DELAY=2.3 -- "$DMG" 1.2.3 1
 
+mac_expect "macOS smoke: a page script that never starts is waited for, bounded, and said" 0 \
+  "info first launch: page script did not start within 1s of open" \
+  STUB_APP_NO_SCRIPT=1 TABLEMAX_SMOKE_READY_TIMEOUT=1 -- "$DMG" 1.2.3 1
 mac_expect "macOS smoke: a retry after the fallback passes, and says so" 0 \
   "info first launch: closed by close_gate's fallback on the first attempt" STUB_APP_FALLBACK_ONCE=1 -- "$DMG" 1.2.3 1
 mac_expect "macOS smoke: a fallback on the retry too fails" 1 \
@@ -1095,6 +1163,8 @@ expect "macOS needed: only scripts/release-notes.sh -> false" 0 "false" needed $
 expect "macOS needed: src-tauri/Cargo.toml -> true" 0 "true" needed $'src/App.tsx\nsrc-tauri/Cargo.toml\n'
 expect "macOS needed: src-tauri/icons/x.png -> true" 0 "true" needed $'src-tauri/icons/x.png\n'
 expect "macOS needed: vite.config.ts -> false" 0 "false" needed $'vite.config.ts\n'
+expect "macOS needed: scripts/release-updater.sh (build-macos makes the update archive) -> true" 0 "true" \
+  needed $'scripts/release-updater.sh\n'
 expect "macOS needed: an empty list -> false" 0 "false" needed ''
 expect "macOS needed: a look-alike path -> false" 0 "false" needed $'docs/src-tauri/Cargo.toml\nsrc-tauri/src/lib.rs\n'
 
@@ -1112,6 +1182,61 @@ if grep -q 'closed by the fallback' "$ROOT/src-tauri/src/close_gate.rs"; then
   ok "release-smoke-macos.sh looks for a line close_gate.rs still prints ('closed by the fallback')"
 else
   fail "release-smoke-macos.sh looks for a line close_gate.rs still prints ('closed by the fallback')"
+fi
+# release-smoke-windows.ps1 decides from the app's stderr lines (#607), with the patterns and
+# decisions of release-smoke-windows-verdict.ps1: each pattern is in a line close_gate.rs's unit
+# tests pin (written there with escaped quotes).
+WIN="$ROOT/scripts/release-smoke-windows.ps1"
+VERDICT="$ROOT/scripts/release-smoke-windows-verdict.ps1"
+for var in ReadyLine AnsweredLine FallbackLine; do
+  pattern="$(sed -n "s/^\\\$$var = '\\(.*\\)'\$/\\1/p" "$VERDICT")"
+  escaped="${pattern//\"/\\\"}"
+  if [[ -n "$pattern" ]] && grep -qF -- "$escaped" "$ROOT/src-tauri/src/close_gate.rs"; then
+    ok "release-smoke-windows-verdict.ps1 \$$var ('$pattern') is a line close_gate.rs prints"
+  else
+    fail "release-smoke-windows-verdict.ps1 \$$var ('$pattern') is a line close_gate.rs prints"
+  fi
+done
+if grep -qF -- 'Start-Process -FilePath $Exe -PassThru -RedirectStandardError $err' "$WIN" \
+  && grep -qF -- ". (Join-Path \$PSScriptRoot 'release-smoke-windows-verdict.ps1')" "$WIN"; then
+  ok "release-smoke-windows.ps1 starts the app with its stderr in a file and decides with the verdict functions"
+else
+  fail "release-smoke-windows.ps1 starts the app with its stderr in a file and decides with the verdict functions"
+fi
+# The verdict functions on fixture logs (scripts/test-release-smoke-windows.ps1). pwsh ships on
+# GitHub's Ubuntu runners: in CI a missing pwsh is a failure, never a silent skip.
+if command -v pwsh >/dev/null 2>&1; then
+  if out="$(pwsh -NoProfile -File "$ROOT/scripts/test-release-smoke-windows.ps1" 2>&1)"; then
+    ok "release-smoke-windows verdicts on fixture logs (pwsh): $(grep -c '^ok   - ' <<<"$out") checks"
+  else
+    fail "release-smoke-windows verdicts on fixture logs (pwsh)"
+    printf '%s\n' "$out" | sed 's/^/       /'
+  fi
+elif [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+  fail "pwsh is missing on this CI runner: the release-smoke-windows verdict tests cannot run"
+else
+  echo "SKIP - release-smoke-windows verdicts on fixture logs: pwsh is not installed here (CI runs them)"
+fi
+# The app builds its windows hidden and shows them when the page script starts, or after its
+# fallback (#804): both smoke tests know that fallback, print its line, and wait for a window
+# longer than it.
+show_fallback="$(sed -n 's/^pub const SHOW_FALLBACK: Duration = Duration::from_secs(\([0-9]*\));/\1/p' "$ROOT/src-tauri/src/window_show.rs")"
+win_show="$(sed -n 's/^\$ShowFallback = \([0-9]*\)$/\1/p' "$WIN")"
+win_wait="$(sed -n 's/^\$WindowTimeout = \([0-9]*\)$/\1/p' "$WIN")"
+mac_wait="$(sed -n 's/^WINDOW_TIMEOUT=\([0-9]*\)$/\1/p' "$MAC")"
+mac_show="$(sed -n 's/^SHOW_FALLBACK=\([0-9]*\) .*/\1/p' "$MAC")"
+if [[ -n "$show_fallback" && "$win_show" == "$show_fallback" && "$mac_show" == "$show_fallback" \
+   && -n "$win_wait" && -n "$mac_wait" && win_wait -gt show_fallback && mac_wait -gt show_fallback ]]; then
+  ok "smoke tests: SHOW_FALLBACK is the app's ${show_fallback}s and they wait longer for a window (Windows ${win_wait}s, macOS ${mac_wait}s)"
+else
+  fail "smoke tests: SHOW_FALLBACK '$show_fallback' (Windows '$win_show', macOS '$mac_show') below the window waits (Windows '$win_wait', macOS '$mac_wait')"
+fi
+if grep -qF 'window shown by the fallback' "$ROOT/src-tauri/src/window_show.rs" \
+  && grep -qF "\$ShownByFallbackLine = 'window shown by the fallback'" "$WIN" \
+  && grep -qF "grep -q 'window shown by the fallback'" "$MAC"; then
+  ok "smoke tests look for the show-fallback line window_show.rs prints ('window shown by the fallback')"
+else
+  fail "smoke tests look for the show-fallback line window_show.rs prints ('window shown by the fallback')"
 fi
 conf="$ROOT/src-tauri/tauri.macos.conf.json"
 const() { sed -n -e "s/^$1=\"\([^\"]*\)\".*/\1/p" -e "s/^$1=\([^\" ][^ ]*\).*/\1/p" "$MAC"; }
@@ -1134,13 +1259,15 @@ done
 
 # --- macOS publication (release.yml publish, README) ----------------------------------
 
-# publish runs after the macOS smoke tests and downloads the DMG they tested.
+# sign and publish run after the macOS smoke tests and download the DMG they tested.
 publish_job="$(sed -n '/^  publish:$/,$p' "$ROOT/.github/workflows/release.yml")"
-if [[ "$publish_job" == *"needs: [smoke, smoke-windows, smoke-macos]"* && "$publish_job" == *"name: tablemax-macos"* \
+sign_job="$(sed -n '/^  sign:$/,/^  publish:$/p' "$ROOT/.github/workflows/release.yml")"
+if [[ "$publish_job" == *"needs: [smoke, smoke-windows, smoke-macos, sign]"* && "$publish_job" == *"name: tablemax-macos"* \
+   && "$sign_job" == *"needs: [smoke, smoke-windows, smoke-macos]"* && "$sign_job" == *"name: tablemax-macos"* \
    && "$publish_job" == *'dmg="packages/TableMax_${version}_universal.dmg"'* ]]; then
-  ok "release.yml: publish needs smoke-macos, downloads tablemax-macos and checks the DMG"
+  ok "release.yml: sign and publish need smoke-macos, download tablemax-macos; publish checks the DMG"
 else
-  fail "release.yml: publish needs smoke-macos, downloads tablemax-macos and checks the DMG"
+  fail "release.yml: sign and publish need smoke-macos, download tablemax-macos; publish checks the DMG"
 fi
 build_macos_job="$(sed -n '/^  build-macos:$/,/^  smoke-macos:$/p' "$ROOT/.github/workflows/release.yml")"
 if [[ "$build_macos_job" == *'bash scripts/release-files.sh --platform macos --version "$version" packages'* ]]; then
@@ -1155,6 +1282,654 @@ if [[ "$(grep -c 'xattr' "$ROOT/README.md")" == 1 && "$readme_flat" == *"$xattr_
   ok "README: xattr appears once, with its warning"
 else
   fail "README: xattr appears once, with its warning"
+fi
+
+# --- update feed (scripts/release-updater.sh) -----------------------------------------
+# Keys made here with minisign (the format of the Tauri signer: its .sig is the base64 of a
+# minisign signature, its public key the base64 of a minisign public key file), in $TMP:
+# never committed. The Tauri signer itself is stubbed; the sign-dry-run job of release.yml
+# runs the real one (scripts/release-signer.sh) with a throwaway key.
+
+UPD="$ROOT/scripts/release-updater.sh"
+F="$TMP/feed"
+mkdir -p "$F/bin" "$F/keys" "$F/rel"
+# job_text <job id>: the lines of one job of release.yml, up to the next job.
+job_text() {
+  awk -v job="  $1:" '$0 == job { f = 1; print; next } f && /^  [a-z][a-z0-9-]*:$/ { f = 0 } f' \
+    "$ROOT/.github/workflows/release.yml"
+}
+
+# app-tarball: TableMax.app/ at the root of the archive, links kept as links.
+mkdir -p "$F/app/TableMax.app/Contents/MacOS" "$F/app/TableMax.app/Contents/Frameworks"
+printf 'binary\n' >"$F/app/TableMax.app/Contents/MacOS/tablemax"
+printf 'plist\n' >"$F/app/TableMax.app/Contents/Info.plist"
+ln -s ../MacOS/tablemax "$F/app/TableMax.app/Contents/Frameworks/link"
+mkdir -p "$F/app/NotAnApp"
+if out="$(bash "$UPD" app-tarball "$F/app/TableMax.app/" "$F/app.tar.gz" 2>&1)"; then
+  entries="$(tar -tzf "$F/app.tar.gz")"
+  mkdir -p "$F/untar" && tar -xzf "$F/app.tar.gz" -C "$F/untar"
+  if [[ -n "$entries" ]] && ! grep -qv '^TableMax\.app/' <<<"$entries" \
+     && grep -qx 'TableMax.app/Contents/MacOS/tablemax' <<<"$entries" \
+     && [[ -L "$F/untar/TableMax.app/Contents/Frameworks/link" ]] \
+     && [[ "$(cat "$F/untar/TableMax.app/Contents/Frameworks/link")" == binary ]]; then
+    ok "app_tarball_has_app_at_root"
+  else
+    fail "app_tarball_has_app_at_root (entries: $entries)"
+  fi
+else
+  fail "app_tarball_has_app_at_root (exit $?, output: $out)"
+fi
+expect "app-tarball refuses a directory that is not an app bundle" 1 "is not an app bundle" \
+  bash "$UPD" app-tarball "$F/app/NotAnApp" "$F/x.tar.gz"
+expect "app-tarball refuses a missing app" 1 "no such app bundle" \
+  bash "$UPD" app-tarball "$F/app/Missing.app" "$F/x.tar.gz"
+
+# sign: the key comes from the environment only, and its absence is explained.
+cat >"$F/bin/tauri" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" >>"$PNPM_ARGS_LOG"
+if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then echo "(key in the environment)" >>"$PNPM_ARGS_LOG"; fi
+if [[ "${STUB_SIGNER_FAILS:-}" == 1 ]]; then echo "stub signer: failed to decode secret key"; exit 1; fi
+last="${*: -1}"
+printf 'c2lnbmF0dXJl' >"$last.sig"
+EOF
+chmod +x "$F/bin/tauri"
+export RELEASE_UPDATER_TAURI="$F/bin/tauri"
+printf 'appimage\n' >"$F/rel/TableMax_1.2.3_amd64.AppImage"
+printf 'deb\n' >"$F/rel/TableMax_1.2.3_amd64.deb"
+printf 'installer\n' >"$F/rel/TableMax_1.2.3_x64-setup.exe"
+printf 'app archive\n' >"$F/rel/TableMax_1.2.3_universal.app.tar.gz"
+fake_key="fake-updater-key-value-for-tests"
+export PNPM_ARGS_LOG="$F/pnpm-args.log"
+mkdir -p "$F/sign" && cp "$F/rel/TableMax_1.2.3_amd64.deb" "$F/sign/"
+: >"$PNPM_ARGS_LOG"
+expect "sign_refuses_without_key" 1 "the updater signing key is a secret of the GitHub environment 'release'" \
+  env -u TAURI_SIGNING_PRIVATE_KEY -u TAURI_SIGNING_PRIVATE_KEY_PASSWORD PATH="$F/bin:$PATH" \
+  bash "$UPD" sign 1.2.3 "$F/sign/TableMax_1.2.3_amd64.deb"
+out="$(env -u TAURI_SIGNING_PRIVATE_KEY_PASSWORD TAURI_SIGNING_PRIVATE_KEY="$fake_key" PATH="$F/bin:$PATH" \
+  bash "$UPD" sign 1.2.3 "$F/sign/TableMax_1.2.3_amd64.deb" 2>&1)"; rc=$?
+if [[ $rc -eq 1 && "$out" == *"TAURI_SIGNING_PRIVATE_KEY_PASSWORD is not set"* && "$out" != *"$fake_key"* \
+   && ! -s "$PNPM_ARGS_LOG" ]]; then
+  ok "sign refuses a key without its password variable, and prints neither"
+else
+  fail "sign refuses a key without its password variable, and prints neither (exit $rc, output: $out)"
+fi
+out="$(cd "$F" && TAURI_SIGNING_PRIVATE_KEY="$fake_key" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" PATH="$F/bin:$PATH" \
+  bash "$UPD" sign 1.2.3 sign/TableMax_1.2.3_amd64.deb 2>&1)"; rc=$?
+args="$(cat "$PNPM_ARGS_LOG")"
+want="signer"$'\n'"sign"$'\n'"--app-version"$'\n'"1.2.3"$'\n'"$F/sign/TableMax_1.2.3_amd64.deb"$'\n'"(key in the environment)"
+if [[ $rc -eq 0 && "$out" == "signed sign/TableMax_1.2.3_amd64.deb" && "$args" == "$want" \
+   && -s "$F/sign/TableMax_1.2.3_amd64.deb.sig" ]]; then
+  ok "sign runs the Tauri signer bound to the version, on the absolute path, the key in the environment only"
+else
+  fail "sign runs the Tauri signer bound to the version, on the absolute path, the key in the environment only (exit $rc, output: $out, args: $args)"
+fi
+out="$(STUB_SIGNER_FAILS=1 TAURI_SIGNING_PRIVATE_KEY="$fake_key" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" PATH="$F/bin:$PATH" \
+  bash "$UPD" sign 1.2.3 "$F/sign/TableMax_1.2.3_amd64.deb" 2>&1)"; rc=$?
+if [[ $rc -eq 1 && "$out" == *"the Tauri signer failed on $F/sign/TableMax_1.2.3_amd64.deb (exit 1;"* \
+   && "$out" != *"stub signer"* && "$out" != *"$fake_key"* && ! -e "$F/sign/TableMax_1.2.3_amd64.deb.sig" ]]; then
+  ok "sign fails with a fixed message and the exit code, not the signer's output, without a stale signature"
+else
+  fail "sign fails with a fixed message and the exit code, not the signer's output, without a stale signature (exit $rc, output: $out)"
+fi
+expect "sign refuses a missing Tauri CLI" 1 "no Tauri CLI at $F/bin/none" env RELEASE_UPDATER_TAURI="$F/bin/none" \
+  TAURI_SIGNING_PRIVATE_KEY="$fake_key" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" bash "$UPD" sign 1.2.3 "$F/sign/TableMax_1.2.3_amd64.deb"
+expect "sign refuses a missing file" 1 "no such file" env TAURI_SIGNING_PRIVATE_KEY="$fake_key" \
+  TAURI_SIGNING_PRIVATE_KEY_PASSWORD="" PATH="$F/bin:$PATH" bash "$UPD" sign 1.2.3 "$F/sign/nope.deb"
+unset PNPM_ARGS_LOG RELEASE_UPDATER_TAURI
+
+if ! command -v minisign >/dev/null; then
+  fail "minisign is needed by the update feed tests (apt-get install minisign)"
+else
+  minisign -G -W -p "$F/keys/a.pub" -s "$F/keys/a.key" >/dev/null
+  minisign -G -W -p "$F/keys/b.pub" -s "$F/keys/b.key" >/dev/null
+  PUB_A="$(base64 -w0 "$F/keys/a.pub")"
+  PUB_B="$(base64 -w0 "$F/keys/b.pub")"
+  # msign <key> <file> <version>: <file>.sig as the Tauri signer writes it.
+  msign() {
+    local comment
+    printf -v comment 'timestamp:1765000000\tfile:%s\tversion:%s' "${2##*/}" "$3"
+    minisign -S -s "$1" -m "$2" -x "$2.minisig" -t "$comment" >/dev/null
+    base64 -w0 "$2.minisig" >"$2.sig"
+    rm -f "$2.minisig"
+  }
+  files=("$F/rel/TableMax_1.2.3_amd64.AppImage" "$F/rel/TableMax_1.2.3_amd64.deb"
+         "$F/rel/TableMax_1.2.3_x64-setup.exe" "$F/rel/TableMax_1.2.3_universal.app.tar.gz")
+  for f in "${files[@]}"; do msign "$F/keys/a.key" "$f" 1.2.3; done
+
+  out="$(bash "$UPD" verify "$PUB_A" 1.2.3 "${files[@]}" 2>&1)"; rc=$?
+  if [[ $rc -eq 0 && "$(grep -c '^ok   TableMax_1.2.3_.*: signature verified, version 1.2.3$' <<<"$out")" == 4 ]]; then
+    ok "verify_accepts_matching_key"
+  else
+    fail "verify_accepts_matching_key (exit $rc, output: $out)"
+  fi
+  expect "verify_rejects_foreign_key" 1 \
+    "FAIL TableMax_1.2.3_amd64.AppImage: the signature does not match this file and this public key" \
+    bash "$UPD" verify "$PUB_B" 1.2.3 "${files[@]}"
+  mkdir -p "$F/tampered" && cp "$F/rel/"* "$F/tampered/"
+  printf 'x' >>"$F/tampered/TableMax_1.2.3_amd64.deb"
+  out="$(bash "$UPD" verify "$PUB_A" 1.2.3 "$F/tampered/TableMax_1.2.3_amd64.AppImage" "$F/tampered/TableMax_1.2.3_amd64.deb" 2>&1)"; rc=$?
+  if [[ $rc -eq 1 && "$out" == *"ok   TableMax_1.2.3_amd64.AppImage"* \
+     && "$out" == *"FAIL TableMax_1.2.3_amd64.deb: the signature does not match this file and this public key"* ]]; then
+    ok "verify_rejects_tampered_file"
+  else
+    fail "verify_rejects_tampered_file (exit $rc, output: $out)"
+  fi
+  mkdir -p "$F/oldver" && cp "$F/rel/TableMax_1.2.3_amd64.deb" "$F/oldver/"
+  msign "$F/keys/a.key" "$F/oldver/TableMax_1.2.3_amd64.deb" 1.2.2
+  expect "verify refuses a file signed for another version" 1 "FAIL TableMax_1.2.3_amd64.deb: signed for another version" \
+    bash "$UPD" verify "$PUB_A" 1.2.3 "$F/oldver/TableMax_1.2.3_amd64.deb"
+  mkdir -p "$F/nosig" && cp "$F/rel/TableMax_1.2.3_amd64.deb" "$F/nosig/"
+  expect "verify refuses a file without its .sig" 1 "FAIL TableMax_1.2.3_amd64.deb: no TableMax_1.2.3_amd64.deb.sig" \
+    bash "$UPD" verify "$PUB_A" 1.2.3 "$F/nosig/TableMax_1.2.3_amd64.deb"
+  mkdir -p "$F/badsig" && cp "$F/rel/TableMax_1.2.3_amd64.deb" "$F/badsig/"
+  printf 'not base64!\n' >"$F/badsig/TableMax_1.2.3_amd64.deb.sig"
+  expect "verify refuses a .sig that is not base64" 1 "is not one line of base64" \
+    bash "$UPD" verify "$PUB_A" 1.2.3 "$F/badsig/TableMax_1.2.3_amd64.deb"
+  expect "verify refuses a public key that is not a minisign one" 1 "is not the base64 of a minisign public key" \
+    bash "$UPD" verify "$(printf 'hello\n' | base64 -w0)" 1.2.3 "${files[@]}"
+  expect "verify refuses an empty public key" 1 "is not the base64 of a minisign public key" \
+    bash "$UPD" verify "" 1.2.3 "${files[@]}"
+  # The committed key parses, and a file signed by another key fails against it.
+  committed="$(jq -r .plugins.updater.pubkey "$ROOT/src-tauri/tauri.conf.json")"
+  expect "verify reads the committed public key, and refuses a file it did not sign" 1 \
+    "FAIL TableMax_1.2.3_amd64.deb: the signature does not match this file and this public key" \
+    bash "$UPD" verify "$committed" 1.2.3 "$F/rel/TableMax_1.2.3_amd64.deb"
+
+  # manifest: five platform keys, signatures copied from the .sig files, notes as text.
+  printf '## What'"'"'s new\n\n- "quoted" text, $(touch pwned) and a \\ backslash\n' >"$F/notes.md"
+  base="https://github.com/Cemoche/tablemax/releases/download/v1.2.3"
+  if (cd "$F" && bash "$UPD" manifest 1.2.3 "$F/notes.md" "$base/" "$F/rel" >"$F/latest.json" 2>"$F/manifest.err"); then
+    if jq -e --rawfile notes "$F/notes.md" --arg base "$base" \
+         --rawfile s0 "$F/rel/TableMax_1.2.3_amd64.AppImage.sig" --rawfile s1 "$F/rel/TableMax_1.2.3_amd64.deb.sig" \
+         --rawfile s2 "$F/rel/TableMax_1.2.3_x64-setup.exe.sig" --rawfile s3 "$F/rel/TableMax_1.2.3_universal.app.tar.gz.sig" '
+         (keys == ["notes", "platforms", "pub_date", "version"])
+         and .version == "1.2.3" and .notes == $notes
+         and (.pub_date | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+         and (.platforms | keys) == ["darwin-aarch64", "darwin-x86_64", "linux-x86_64-appimage", "linux-x86_64-deb", "windows-x86_64-nsis"]
+         and .platforms["linux-x86_64-appimage"] == {url: ($base + "/TableMax_1.2.3_amd64.AppImage"), signature: $s0}
+         and .platforms["linux-x86_64-deb"] == {url: ($base + "/TableMax_1.2.3_amd64.deb"), signature: $s1}
+         and .platforms["windows-x86_64-nsis"] == {url: ($base + "/TableMax_1.2.3_x64-setup.exe"), signature: $s2}
+         and .platforms["darwin-aarch64"] == {url: ($base + "/TableMax_1.2.3_universal.app.tar.gz"), signature: $s3}
+         and .platforms["darwin-x86_64"] == .platforms["darwin-aarch64"]' "$F/latest.json" >/dev/null \
+       && [[ ! -e "$F/pwned" ]]; then
+      ok "manifest_lists_five_platform_keys"
+    else
+      fail "manifest_lists_five_platform_keys (got: $(cat "$F/latest.json"))"
+    fi
+  else
+    fail "manifest_lists_five_platform_keys (error: $(cat "$F/manifest.err"))"
+  fi
+  mkdir -p "$F/nosig-rel" && cp "$F/rel/"* "$F/nosig-rel/" && rm "$F/nosig-rel/TableMax_1.2.3_x64-setup.exe.sig"
+  expect "manifest_refuses_missing_signature" 1 "has no signature TableMax_1.2.3_x64-setup.exe.sig" \
+    bash "$UPD" manifest 1.2.3 "$F/notes.md" "$base" "$F/nosig-rel"
+  mkdir -p "$F/nofile-rel" && cp "$F/rel/"* "$F/nofile-rel/" && rm "$F/nofile-rel/TableMax_1.2.3_universal.app.tar.gz"
+  expect "manifest refuses a missing update file" 1 "has no TableMax_1.2.3_universal.app.tar.gz" \
+    bash "$UPD" manifest 1.2.3 "$F/notes.md" "$base" "$F/nofile-rel"
+  expect "manifest refuses files of another version" 1 "has no TableMax_1.2.4_amd64.AppImage" \
+    bash "$UPD" manifest 1.2.4 "$F/notes.md" "$base" "$F/rel"
+  cp -r "$F/rel" "$F/badsig-rel" && printf 'not base64!\n' >"$F/badsig-rel/TableMax_1.2.3_amd64.deb.sig"
+  expect "manifest refuses a .sig that is not base64" 1 "TableMax_1.2.3_amd64.deb.sig is not one line of base64" \
+    bash "$UPD" manifest 1.2.3 "$F/notes.md" "$base" "$F/badsig-rel"
+  expect "manifest refuses a base URL that is not http(s)" 1 "is not an http(s) URL" \
+    bash "$UPD" manifest 1.2.3 "$F/notes.md" "file:///tmp" "$F/rel"
+  expect "manifest refuses a missing notes file" 1 "no such notes file" \
+    bash "$UPD" manifest 1.2.3 "$F/nope.md" "$base" "$F/rel"
+fi
+
+# The configuration: the owner's public key, one HTTPS endpoint, no updater artifacts from the
+# bundler (the sign job signs), the plugin not yet registered in the app (Task 12).
+conf="$ROOT/src-tauri/tauri.conf.json"
+pub_text="$(jq -r .plugins.updater.pubkey "$conf" | base64 -d 2>/dev/null)"
+if [[ "$pub_text" == "untrusted comment: minisign public key: F6376630A4DEF643"$'\n'RW* ]]; then
+  ok "plugins.updater.pubkey is the owner's minisign public key (F6376630A4DEF643)"
+else
+  fail "plugins.updater.pubkey is the owner's minisign public key (F6376630A4DEF643)"
+fi
+if jq -e '.plugins.updater.endpoints == ["https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json"]
+          and .plugins.updater.windows == {installMode: "passive"}
+          and .plugins.updater.requireSignedVersion == true
+          and ((.plugins.updater | keys) == ["endpoints", "pubkey", "requireSignedVersion", "windows"])' "$conf" >/dev/null; then
+  ok "plugins.updater: one HTTPS endpoint (latest.json of the release update-feed), signed version required (sign --app-version), no other option"
+else
+  fail "plugins.updater: one HTTPS endpoint (latest.json of the release update-feed), signed version required (sign --app-version), no other option"
+fi
+if ! grep -l 'createUpdaterArtifacts\|dangerous' "$ROOT"/src-tauri/tauri*.conf.json >/dev/null 2>&1; then
+  ok "no committed Tauri configuration sets createUpdaterArtifacts or a dangerous* option"
+else
+  fail "no committed Tauri configuration sets createUpdaterArtifacts or a dangerous* option"
+fi
+
+# The signing key reaches one job only: sign, on a tag, in the environment `release`.
+WF="$ROOT/.github/workflows/release.yml"
+# The code of each job, without comment lines (a comment saying "no pnpm" is not a pnpm step).
+job_code() { job_text "$1" | grep -v '^[[:space:]]*#'; }
+sign_only="$(job_code sign)"
+publish_only="$(job_code publish)"
+sign_dry="$(job_code sign-dry-run)"
+dry_run="$(job_code publish-dry-run)"
+all_secrets="$(grep -c 'secrets\.' "$WF")"
+if [[ "$sign_only" == *"environment: release"* && "$sign_only" == *"secrets.TAURI_SIGNING_PRIVATE_KEY }}"* \
+   && "$sign_only" == *"secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}"* \
+   && "$(grep -c 'secrets\.' <<<"$sign_only")" == "$all_secrets" \
+   && "$(grep -c '^ *environment:' "$WF")" == 1 \
+   && "$sign_only" == *"if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"* ]]; then
+  ok "release.yml: only sign (tag push, environment release) reads a secret; no other job has an environment"
+else
+  fail "release.yml: only sign (tag push, environment release) reads a secret; no other job has an environment"
+fi
+# sign installs only the signer: no Node, no pnpm, no dependency, no apt package (root package
+# scripts), no cache, no Rust toolchain, a read-only token not kept in .git/config, and hands
+# on the signatures only. sign-dry-run installs the same.
+shape_ok() { # $1 = job text
+  [[ -n "$1" && "$1" != *"setup-node"* && "$1" != *"pnpm"* && "$1" != *"npm "* && "$1" != *"npx"* \
+     && "$1" != *"node_modules"* && "$1" != *"cache"* && "$1" != *"rust-toolchain"* \
+     && "$1" != *"cargo install"* && "$1" != *"contents: write"* \
+     && "$1" == *"persist-credentials: false"* && "$1" =~ permissions:[[:space:]]+contents:\ read \
+     && "$1" == *'bash scripts/release-signer.sh install "$RUNNER_TEMP/signer"'* \
+     && "$1" != *"apt-get"* && "$1" != *"ci-apt-install"* && "$1" != *"minisign"* \
+     && "$1" != *"release-updater.sh verify"* && "$1" == *'RELEASE_UPDATER_TAURI="$'* \
+     && "$(grep -c 'actions/upload-artifact@' <<<"$1")" -ge 1 ]]
+}
+if shape_ok "$sign_only" && [[ "$(grep -c 'actions/upload-artifact@' <<<"$sign_only")" == 1 \
+   && "$sign_only" == *"name: tablemax-update-signatures"* && "$sign_only" == *"path: signatures/"* \
+   && "$sign_only" == *'mv packages/*.sig signatures/'* ]]; then
+  ok "release.yml: sign installs only the pinned signer (no Node, pnpm, dependency, apt package, cache), read-only token, uploads the signatures only"
+else
+  fail "release.yml: sign installs only the pinned signer (no Node, pnpm, dependency, apt package, cache), read-only token, uploads the signatures only"
+fi
+if shape_ok "$sign_dry" && [[ "$sign_dry" != *"secrets."* && "$sign_dry" != *"environment:"* \
+   && "$sign_dry" == *"signer generate --ci"* && "$sign_dry" == *"name: tablemax-update-signatures-dry-run"* \
+   && "$sign_dry" == *"github.event_name != 'push'"* \
+   && "$sign_dry" == *"needs.build-macos.result == 'skipped'"* \
+   && "$sign_dry" != *"needs.smoke-macos.result == 'skipped'"* ]]; then
+  ok "release.yml: sign-dry-run has sign's shape, a throwaway key, no secret or environment; stand-ins only when macOS was not built"
+else
+  fail "release.yml: sign-dry-run has sign's shape, a throwaway key, no secret or environment; stand-ins only when macOS was not built"
+fi
+# publish: no environment, no secret, no signer; it takes the four signatures of sign.
+if [[ -n "$publish_only" && "$publish_only" != *"secrets."* && "$publish_only" != *"environment:"* \
+   && "$publish_only" != *"release-updater.sh sign"* && "$publish_only" != *"release-signer.sh install"* \
+   && "$publish_only" != *"pnpm"* && "$publish_only" != *"setup-node"* \
+   && "$publish_only" == *"persist-credentials: false"* && "$publish_only" == *"contents: write"* \
+   && "$publish_only" == *"name: tablemax-update-signatures"* && "$publish_only" == *"ci-apt-install.sh minisign"* \
+   && "$publish_only" == *'release-signer.sh take "$version" signatures packages'* ]]; then
+  ok "release.yml: publish has no environment, secret or signer, and takes the signatures of sign"
+else
+  fail "release.yml: publish has no environment, secret or signer, and takes the signatures of sign"
+fi
+if [[ -n "$dry_run" && "$dry_run" != *"secrets."* && "$dry_run" != *"environment:"* \
+   && "$dry_run" != *"gh release"* && "$dry_run" != *"contents: write"* && "$dry_run" != *"pnpm"* \
+   && "$dry_run" == *"needs: [smoke-macos, sign-dry-run]"* \
+   && "$dry_run" == *"name: tablemax-update-signatures-dry-run"* \
+   && "$dry_run" == *'release-signer.sh take "$version" signatures packages'* \
+   && "$dry_run" == *"ci-apt-install.sh minisign"* && "$dry_run" == *'release-updater.sh verify "$PUBKEY"'* \
+   && "$dry_run" == *'release-updater.sh verify "$committed"'* ]]; then
+  ok "release.yml: publish-dry-run takes the dry-run signatures and checks them again, without secret, environment or publication"
+else
+  fail "release.yml: publish-dry-run takes the dry-run signatures and checks them again, without secret, environment or publication"
+fi
+# Every action of the workflow is pinned to a full commit SHA.
+unpinned="$(grep -E '^\s*-?\s*uses:' "$WF" | grep -vE 'uses: [A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}( |$)' || true)"
+if [[ -z "$unpinned" && "$(grep -cE '^\s*-?\s*uses:' "$WF")" -gt 0 ]]; then
+  ok "release.yml: every uses: is pinned to a commit SHA"
+else
+  fail "release.yml: every uses: is pinned to a commit SHA ($unpinned)"
+fi
+# In sign: the key checked, then the signing, then the upload. In publish: the signatures
+# verified against the committed key before the manifest, the manifest before
+# the release, the release a draft until every file is up.
+in_order() { # $1 = job text, then the steps in order
+  local text="$1" step line prev=0; shift
+  for step in "$@"; do
+    line="$(grep -nF -- "$step" <<<"$text" | head -1 | cut -d: -f1)"
+    if [[ -z "$line" || "$line" -le "$prev" ]]; then return 1; fi
+    prev="$line"
+  done
+}
+if in_order "$sign_only" 'The updater signing key is there' 'release-updater.sh sign' 'actions/upload-artifact@'; then
+  ok "release.yml: sign checks the key is there, signs, then hands on the signatures"
+else
+  fail "release.yml: sign checks the key is there, signs, then hands on the signatures"
+fi
+# publish runs only when sign succeeded: it needs sign, and its condition has no status
+# function that would let it run after a failed or skipped sign.
+publish_if="$(grep -E '^    if:' <<<"$publish_only")"
+needs_sign_re='^    needs: \[(.*, )?sign(, .*)?\]$'
+if [[ "$(grep -E '^    needs:' <<<"$publish_only")" =~ $needs_sign_re && "$publish_if" == "    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')" \
+   && "$publish_if" != *"always()"* && "$publish_if" != *"cancelled()"* && "$publish_if" != *"failure()"* ]]; then
+  ok "release.yml: publish needs sign, and its if: has no always() / !cancelled() / failure()"
+else
+  fail "release.yml: publish needs sign, and its if: has no always() / !cancelled() / failure() ($publish_if)"
+fi
+if in_order "$publish_only" 'release-check-absent.sh' 'release-signer.sh take' \
+     'jq -r .plugins.updater.pubkey src-tauri/tauri.conf.json' 'release-updater.sh verify "$pubkey"' \
+     'release-updater.sh manifest' 'gh release create' '--draft=false' \
+   && grep -qE 'gh release create .* --draft \\$' <<<"$publish_only"; then
+  ok "release.yml: publish verifies the signatures against the committed key, writes latest.json, then publishes a draft"
+else
+  fail "release.yml: publish verifies the signatures against the committed key, writes latest.json, then publishes a draft"
+fi
+# release-check-absent.sh: publish starts only when no release nor draft exists for the tag.
+# A fake gh runs the script's own jq filter on a fixture list of releases.
+ABSENT="$ROOT/scripts/release-check-absent.sh"
+mkdir -p "$F/gh"
+cat >"$F/gh/gh" <<'EOF'
+#!/usr/bin/env bash
+[[ "${FAKE_GH_FAILS:-}" == 1 ]] && { echo "HTTP 502" >&2; exit 1; }
+[[ "$1 $2" == "api repos/o/r/releases?per_page=100" ]] || { echo "unexpected gh call: $*" >&2; exit 3; }
+while [[ $# -gt 0 && "$1" != --jq ]]; do shift; done
+jq -r "$2" "$FAKE_GH_RELEASES"
+EOF
+chmod +x "$F/gh/gh"
+printf '[{"tag_name":"v1.2.2","draft":false,"html_url":"https://example.com/r/1"}]\n' >"$F/releases-other.json"
+printf '[{"tag_name":"v1.2.2","draft":false,"html_url":"https://example.com/r/1"},{"tag_name":"v1.2.3","draft":true,"html_url":"https://example.com/r/2"}]\n' >"$F/releases-draft.json"
+printf '[{"tag_name":"v1.2.3","draft":false,"html_url":"https://example.com/r/3"}]\n' >"$F/releases-pub.json"
+expect "release-check-absent: no release for the tag passes" 0 "ok   no release or draft for v1.2.3 yet" \
+  env PATH="$F/gh:$PATH" FAKE_GH_RELEASES="$F/releases-other.json" bash "$ABSENT" o/r v1.2.3
+expect "release-check-absent: a draft left by a failed publish stops a re-run" 1 "draft https://example.com/r/2" \
+  env PATH="$F/gh:$PATH" FAKE_GH_RELEASES="$F/releases-draft.json" bash "$ABSENT" o/r v1.2.3
+expect "release-check-absent: a published release for the tag stops it" 1 "release https://example.com/r/3" \
+  env PATH="$F/gh:$PATH" FAKE_GH_RELEASES="$F/releases-pub.json" bash "$ABSENT" o/r v1.2.3
+expect "release-check-absent: a list that cannot be read stops it" 2 "could not list the releases" \
+  env PATH="$F/gh:$PATH" FAKE_GH_FAILS=1 bash "$ABSENT" o/r v1.2.3
+expect "release-check-absent: a tag with a quote is refused" 2 "Usage:" \
+  env PATH="$F/gh:$PATH" FAKE_GH_RELEASES="$F/releases-other.json" bash "$ABSENT" o/r 'v1" or true'
+# publish: release-check-absent.sh is its first step after the checkout.
+first_run="$(grep -nE '^      - (name|uses|run):' <<<"$publish_only" | sed -n 2p)"
+absent_line="$(grep -nF 'release-check-absent.sh' <<<"$publish_only" | head -1 | cut -d: -f1)"
+second_step="$(grep -nE '^      - (name|uses|run):' <<<"$publish_only" | sed -n 3p | cut -d: -f1)"
+if [[ "$first_run" == *"No release or draft exists for this tag yet"* && -n "$absent_line" \
+   && "$absent_line" -lt "$second_step" ]]; then
+  ok "release.yml: publish first checks that no release or draft exists for the tag"
+else
+  fail "release.yml: publish first checks that no release or draft exists for the tag"
+fi
+
+# release-signer.sh: the signer of sign, pinned to the Tauri CLI of pnpm-lock.yaml.
+SIGNER="$ROOT/scripts/release-signer.sh"
+lock_cli="$(awk '/^      .@tauri-apps\/cli.:$/ { f = 1; next } f && /version:/ { print $2; exit }' "$ROOT/pnpm-lock.yaml")"
+if [[ -n "$lock_cli" && "$(bash "$SIGNER" version)" == "$lock_cli" ]]; then
+  ok "release-signer: pins the Tauri CLI version of pnpm-lock.yaml ($lock_cli)"
+else
+  fail "release-signer: pins the Tauri CLI version of pnpm-lock.yaml (signer $(bash "$SIGNER" version), lock '$lock_cli')"
+fi
+if grep -qE '^SHA256="[0-9a-f]{64}"$' "$SIGNER" && grep -qF -- "--proto '=https'" "$SIGNER" \
+   && grep -qE '^URL="https://github\.com/tauri-apps/tauri/releases/download/tauri-cli-v\$\{VERSION\}/' "$SIGNER"; then
+  ok "release-signer: downloads the Tauri release over HTTPS only, checked against a pinned SHA-256"
+else
+  fail "release-signer: downloads the Tauri release over HTTPS only, checked against a pinned SHA-256"
+fi
+S="$TMP/signer"
+mkdir -p "$S/fake/x"
+printf '#!/bin/sh\necho "tauri-cli %s"\n' "$lock_cli" >"$S/fake/x/cargo-tauri"
+chmod +x "$S/fake/x/cargo-tauri"
+tar -czf "$S/fake.tgz" -C "$S/fake/x" cargo-tauri
+expect "release-signer: an archive without the pinned SHA-256 is refused" 1 "does not have the pinned SHA-256" \
+  env RELEASE_SIGNER_ARCHIVE="$S/fake.tgz" bash "$SIGNER" install "$S/bin"
+if [[ ! -e "$S/bin/cargo-tauri" ]]; then ok "release-signer: nothing installed from a refused archive"; else
+  fail "release-signer: nothing installed from a refused archive"; fi
+# take: the four signatures of the version, and nothing else.
+take_fixture() { # $1 = dir: packages/ with the update files, sigs/ with their four .sig
+  mkdir -p "$1/packages" "$1/sigs"
+  local n
+  for n in TableMax_1.2.3_amd64.AppImage TableMax_1.2.3_amd64.deb TableMax_1.2.3_x64-setup.exe \
+    TableMax_1.2.3_universal.app.tar.gz; do
+    printf 'file\n' >"$1/packages/$n"
+    printf 'c2lnbmF0dXJl' >"$1/sigs/$n.sig"
+  done
+}
+take_fixture "$S/t1"
+out="$(bash "$SIGNER" take 1.2.3 "$S/t1/sigs" "$S/t1/packages" 2>&1)"; rc=$?
+if [[ $rc -eq 0 && "$(grep -c '^ok   ' <<<"$out")" == 4 && "$(find "$S/t1/packages" -name '*.sig' | wc -l)" == 4 \
+   && -z "$(ls -A "$S/t1/sigs")" ]]; then
+  ok "release-signer take: moves the four signatures next to their files"
+else
+  fail "release-signer take: moves the four signatures next to their files (exit $rc, output: $out)"
+fi
+take_fixture "$S/t2" && printf 'x' >"$S/t2/sigs/extra.sh"
+expect "release-signer take: refuses anything else in the artifact" 1 "unexpected entry in the signatures artifact: extra.sh" \
+  bash "$SIGNER" take 1.2.3 "$S/t2/sigs" "$S/t2/packages"
+if [[ -z "$(find "$S/t2/packages" -name '*.sig')" ]]; then ok "release-signer take: moves nothing when it refuses"; else
+  fail "release-signer take: moves nothing when it refuses"; fi
+take_fixture "$S/t3" && rm "$S/t3/sigs/TableMax_1.2.3_amd64.deb.sig"
+expect "release-signer take: refuses a missing signature" 1 "has no TableMax_1.2.3_amd64.deb.sig" \
+  bash "$SIGNER" take 1.2.3 "$S/t3/sigs" "$S/t3/packages"
+take_fixture "$S/t4" && rm "$S/t4/sigs/TableMax_1.2.3_amd64.deb.sig" \
+  && ln -s "$S/t4/packages/TableMax_1.2.3_amd64.deb" "$S/t4/sigs/TableMax_1.2.3_amd64.deb.sig"
+expect "release-signer take: refuses a signature that is a link" 1 "has no TableMax_1.2.3_amd64.deb.sig" \
+  bash "$SIGNER" take 1.2.3 "$S/t4/sigs" "$S/t4/packages"
+take_fixture "$S/t5"
+expect "release-signer take: refuses signatures of another version" 1 "unexpected entry in the signatures artifact" \
+  bash "$SIGNER" take 1.2.4 "$S/t5/sigs" "$S/t5/packages"
+take_fixture "$S/t6" && rm "$S/t6/packages/TableMax_1.2.3_x64-setup.exe"
+expect "release-signer take: refuses a signature without its file" 1 "has no TableMax_1.2.3_x64-setup.exe for the signature" \
+  bash "$SIGNER" take 1.2.3 "$S/t6/sigs" "$S/t6/packages"
+
+# release-update-feed.sh: the fixed feed (release update-feed) every release updates, which
+# never goes backward. Fixture manifests; a fake gh records what publish would change.
+FEED="$ROOT/scripts/release-update-feed.sh"
+for pair in "0.2.0-beta.2 0.2.0-beta.3 -1" "0.2.0-beta.10 0.2.0-beta.9 1" "0.2.0-beta.3 0.2.0 -1" \
+  "0.3.0 0.2.9 1" "0.2.10 0.2.9 1" "0.2.0 0.2.0 0" "1.0.0-alpha 1.0.0-alpha.1 -1" \
+  "1.0.0-alpha.beta 1.0.0-beta -1" "1.0.0-1 1.0.0-alpha -1" "1.0.0-rc.1 1.0.0-beta.11 1"; do
+  read -r a b want <<<"$pair"
+  expect "update feed: compare $a $b is $want (SemVer precedence)" 0 "$want" bash "$FEED" compare "$a" "$b"
+done
+mkdir -p "$F/feed"
+for v in 0.2.0-beta.2 0.2.0-beta.3 0.2.1 0.3.0; do
+  printf '{"version":"%s","platforms":{}}\n' "$v" >"$F/feed/$v.json"
+done
+printf 'not json\n' >"$F/feed/garbage.json"
+expect "update feed: no feed yet is an upload" 0 "upload 0.2.0-beta.2: no feed yet" \
+  bash "$FEED" decide "$F/feed/0.2.0-beta.2.json" -
+expect "update feed: the next beta replaces the beta (a beta install is offered the next beta)" 0 \
+  "upload 0.2.0-beta.3: newer than the feed's 0.2.0-beta.2" \
+  bash "$FEED" decide "$F/feed/0.2.0-beta.3.json" "$F/feed/0.2.0-beta.2.json"
+expect "update feed: a stable after the betas replaces them" 0 "upload 0.3.0: newer than the feed's 0.2.0-beta.3" \
+  bash "$FEED" decide "$F/feed/0.3.0.json" "$F/feed/0.2.0-beta.3.json"
+expect "update feed: a 0.2.x patch after 0.3.0 leaves the feed at 0.3.0 (never backward)" 0 \
+  "keep 0.3.0: 0.2.1 is lower than the feed's 0.3.0, the feed never goes backward" \
+  bash "$FEED" decide "$F/feed/0.2.1.json" "$F/feed/0.3.0.json"
+expect "update feed: a beta of a lower version after a stable leaves the feed alone" 0 "keep 0.3.0" \
+  bash "$FEED" decide "$F/feed/0.2.0-beta.3.json" "$F/feed/0.3.0.json"
+expect "update feed: the same version again (a re-run) is uploaded" 0 "upload 0.3.0: the feed's version already" \
+  bash "$FEED" decide "$F/feed/0.3.0.json" "$F/feed/0.3.0.json"
+expect "update feed: an unreadable current feed is replaced" 0 "upload 0.3.0: the current feed has no readable version" \
+  bash "$FEED" decide "$F/feed/0.3.0.json" "$F/feed/garbage.json"
+expect "update feed: a new manifest without a version is refused" 1 "has no valid version" \
+  bash "$FEED" decide "$F/feed/garbage.json" -
+expect "update feed: the dry run says what publish would upload" 0 \
+  "dry run: would upload latest.json to the release update-feed with --clobber (upload 0.3.0: newer than the feed's 0.2.1)" \
+  bash "$FEED" plan "$F/feed/0.3.0.json" "file://$F/feed/0.2.1.json"
+expect "update feed: the dry run says when the feed would be left alone" 0 "dry run: would leave the feed alone (keep 0.3.0" \
+  bash "$FEED" plan "$F/feed/0.2.1.json" "file://$F/feed/0.3.0.json"
+# publish against a fake gh: FAKE_FEED_CURRENT = the feed's latest.json ("none": the release
+# does not exist; "empty": it exists without latest.json); FAKE_FEED_NEXT=1: a latest.json.next
+# left by an earlier run; FAKE_FEED_FAIL = a call that fails. Every call is logged.
+mkdir -p "$F/feedgh"
+cat >"$F/feedgh/gh" <<'EOF2'
+#!/usr/bin/env bash
+echo "$*" >>"$FAKE_GH_LOG"
+[[ -n "${FAKE_FEED_FAIL:-}" && "$*" == *"$FAKE_FEED_FAIL"* ]] && { echo "HTTP 502" >&2; exit 1; }
+case "$*" in
+  "api repos/o/r/releases/tags/update-feed")
+    [[ "$FAKE_FEED_CURRENT" == none ]] && ! grep -q '^release create' "$FAKE_GH_LOG" &&
+      { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+    assets='[]'
+    [[ "$FAKE_FEED_CURRENT" != empty && "$FAKE_FEED_CURRENT" != none ]] && assets='[{"name":"latest.json","id":11}]'
+    if [[ "${FAKE_FEED_NEXT:-}" == 1 ]] || grep -q '^release upload' "$FAKE_GH_LOG"; then
+      assets="$(jq -c '. + [{"name":"latest.json.next","id":22}]' <<<"$assets")"
+    fi
+    echo "{\"assets\":$assets}" ;;
+  "release create update-feed "*) ;;
+  "release download update-feed "*)
+    while [[ $# -gt 0 && "$1" != --dir ]]; do shift; done
+    cp "$FAKE_FEED_CURRENT" "$2/latest.json" ;;
+  "release upload update-feed "*/latest.json.next" --repo o/r") ;;
+  "api -X DELETE repos/o/r/releases/assets/11" | "api -X DELETE repos/o/r/releases/assets/22") ;;
+  "api -X PATCH repos/o/r/releases/assets/22 -f name=latest.json") ;;
+  *) echo "unexpected gh call: $*" >&2; exit 3 ;;
+esac
+EOF2
+chmod +x "$F/feedgh/gh"
+mkdir -p "$F/feed/new"
+cp "$F/feed/0.2.1.json" "$F/feed/new/latest.json"
+feed_publish() { # $1 = FAKE_FEED_CURRENT, then extra arguments of publish
+  local cur="$1"; shift
+  : >"$F/feed/gh.log"
+  env PATH="$F/feedgh:$PATH" FAKE_GH_LOG="$F/feed/gh.log" FAKE_FEED_CURRENT="$cur" \
+    bash "$FEED" publish o/r "$F/feed/new/latest.json" "$@"
+}
+feed_calls() { grep -v '^api repos/o/r/releases/tags/update-feed$\|^release download' "$F/feed/gh.log" | sed 's#update-feed .*/latest.json.next#update-feed <tmp>/latest.json.next#' | paste -sd ';'; }
+expect "update feed publish: keeps a higher feed" 0 "keep 0.3.0" feed_publish "$F/feed/0.3.0.json"
+if [[ -z "$(feed_calls)" ]]; then ok "update feed publish: nothing changed when the feed is higher"; else
+  fail "update feed publish: nothing changed when the feed is higher ($(feed_calls))"; fi
+expect "update feed publish: replaces a lower feed" 0 "ok   the release update-feed serves latest.json 0.2.1" \
+  feed_publish "$F/feed/0.2.0-beta.3.json" 0.2.1
+want_calls="release upload update-feed <tmp>/latest.json.next --repo o/r;api -X DELETE repos/o/r/releases/assets/11;api -X PATCH repos/o/r/releases/assets/22 -f name=latest.json"
+if [[ "$(feed_calls)" == "$want_calls" ]]; then
+  ok "update feed publish: uploads latest.json.next, then deletes the old feed, then renames (no --clobber)"
+else fail "update feed publish: uploads latest.json.next, then deletes the old feed, then renames ($(feed_calls))"; fi
+expect "update feed publish: a file that does not announce the tag's version is refused" 1 "announces 0.2.1, not 0.2.2" \
+  feed_publish "$F/feed/0.2.0-beta.3.json" 0.2.2
+export FAKE_FEED_FAIL="release upload"
+expect "update feed publish: a failed upload leaves the old feed in place" 1 "the feed is unchanged" \
+  feed_publish "$F/feed/0.2.0-beta.3.json"
+unset FAKE_FEED_FAIL
+if ! grep -q 'DELETE' "$F/feed/gh.log"; then ok "update feed publish: nothing deleted when the upload failed"; else
+  fail "update feed publish: nothing deleted when the upload failed ($(feed_calls))"; fi
+export FAKE_FEED_NEXT=1
+expect "update feed publish: a re-run removes a left-over latest.json.next first" 0 "removing latest.json.next left by an earlier run" \
+  feed_publish "$F/feed/0.2.0-beta.3.json"
+unset FAKE_FEED_NEXT
+if [[ "$(feed_calls)" == "api -X DELETE repos/o/r/releases/assets/22;$want_calls" ]]; then
+  ok "update feed publish: the re-run then replaces the feed as usual"
+else fail "update feed publish: the re-run then replaces the feed as usual ($(feed_calls))"; fi
+export FAKE_FEED_NEXT=1
+expect "update feed publish: a re-run after a lost feed (rename not done) uploads again" 0 "upload 0.2.1: no feed yet" \
+  feed_publish empty
+unset FAKE_FEED_NEXT
+expect "update feed publish: creates the release once when it is missing" 0 "serves latest.json 0.2.1" feed_publish none
+if grep -q '^release create update-feed --repo o/r --title Update feed --prerelease' "$F/feed/gh.log"; then
+  ok "update feed publish: the feed's release is created as a pre-release (never GitHub's latest)"
+else fail "update feed publish: the feed's release is created as a pre-release ($(cat "$F/feed/gh.log"))"; fi
+expect "update feed: pre-release identifiers compare in ASCII whatever the locale" 0 "1" \
+  env LC_ALL=en_US.UTF-8 bash "$FEED" compare 1.0.0-alpha 1.0.0-Beta
+update_feed_job="$(job_text update-feed)"
+if [[ "$update_feed_job" == *"needs: [publish]"* && "$update_feed_job" == *"contents: write"* \
+   && "$update_feed_job" == *"group: update-feed"* && "$update_feed_job" == *"cancel-in-progress: false"* \
+   && "$update_feed_job" != *"environment:"* && "$update_feed_job" != *"secrets."* \
+   && "$update_feed_job" == *"if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')"* \
+   && "$update_feed_job" == *'gh release download "$GITHUB_REF_NAME"'* && "$update_feed_job" == *'sha256sum -c -'* \
+   && "$update_feed_job" == *'release-update-feed.sh publish "$GITHUB_REPOSITORY" "$RUNNER_TEMP/new/latest.json" "$version"'* \
+   && "$publish_only" != *'release-update-feed.sh publish'* ]]; then
+  ok "release.yml: the job update-feed (after publish, tag push only, job token, one at a time) copies the public latest.json to the feed"
+else
+  fail "release.yml: the job update-feed (after publish, tag push only, job token, one at a time) copies the public latest.json to the feed"
+fi
+if [[ "$dry_run" == *'release-update-feed.sh plan feed/latest.json'* && "$dry_run" != *'release-update-feed.sh publish'* ]]; then
+  ok "release.yml: the dry run only plans the feed update"
+else
+  fail "release.yml: the dry run only plans the feed update"
+fi
+if [[ "$(grep -c 'release-update-feed.sh publish' "$ROOT/.github/workflows/release.yml")" == 1 ]]; then
+  ok "release.yml: only one step (job update-feed) writes the update feed"
+else fail "release.yml: only one step (job update-feed) writes the update feed"; fi
+
+build_macos_only="$(job_text build-macos)"
+if [[ "$build_macos_only" == *'release-updater.sh app-tarball'* ]]; then
+  ok "release.yml: build-macos makes the update archive"
+else
+  fail "release.yml: build-macos makes the update archive"
+fi
+if grep -q 'ci-apt-install.sh minisign' "$ROOT/.github/workflows/ci.yml"; then
+  ok "ci.yml: the Hygiene job installs minisign for these tests"
+else
+  fail "ci.yml: the Hygiene job installs minisign for these tests"
+fi
+
+# --- end-to-end update test (scripts/update-e2e.sh, update-e2e.yml) -------------------
+
+E2E="$ROOT/scripts/update-e2e.sh"
+printf 'dGVzdCBwdWJsaWMga2V5\n' >"$TMP/e2e.key.pub"
+overlay="$(bash "$E2E" overlay 0.0.2 "$TMP/e2e.key.pub" 2>&1)"
+if [[ "$(jq -c . <<<"$overlay" 2>/dev/null)" == '{"version":"0.0.2","plugins":{"updater":{"pubkey":"dGVzdCBwdWJsaWMga2V5","endpoints":["http://127.0.0.1:8765/latest.json"],"dangerousInsecureTransportProtocol":true}}}' ]]; then
+  ok "update-e2e: the build overlay names the version, the test key and the loopback feed only"
+else
+  fail "update-e2e: the build overlay names the version, the test key and the loopback feed only ($overlay)"
+fi
+expect "update-e2e: overlay refuses a non-version" 1 "is not a version" bash "$E2E" overlay v1 "$TMP/e2e.key.pub"
+expect "update-e2e: feed refuses a directory without an update package" 1 "has no update package of 0.0.2" \
+  bash "$E2E" feed 0.0.2 "$TMP" "$TMP/e2e.key"
+expect "update-e2e: unknown command prints the usage" 2 "run-appimage" bash "$E2E" nope
+expect "update-e2e: the usage names run-macos" 2 "run-macos <old.app>" bash "$E2E" nope
+expect "update-e2e: run-macos with three arguments prints the usage" 2 "run-macos" bash "$E2E" run-macos a b c
+expect "update-e2e: run-macos-refused with five arguments prints the usage" 2 "run-macos" \
+  bash "$E2E" run-macos-refused a b c d e
+if [[ "$(uname -s)" != Darwin ]]; then
+  expect "update-e2e: run-macos refuses to run off macOS" 1 "runs on macOS only" \
+    bash "$E2E" run-macos "$TMP/TableMax.app" "$TMP" 0.0.2 10
+fi
+# scripts/update-e2e.ps1 (Windows): its argument checks run on any system with pwsh, which
+# ships on GitHub's Ubuntu runners (a missing pwsh in CI is a failure, as above).
+E2E_PS="$ROOT/scripts/update-e2e.ps1"
+if command -v pwsh >/dev/null 2>&1; then
+  mkdir -p "$TMP/e2e-ps-feed" "$TMP/e2e-ps-empty"
+  printf '{}\n' >"$TMP/e2e-ps-feed/latest.json"
+  printf 'not an installer\n' >"$TMP/e2e-ps-setup.exe"
+  printf '%s\n' 'param([string] $Path)' '$errors = $null' \
+    '$null = [System.Management.Automation.Language.Parser]::ParseFile($Path, [ref]$null, [ref]$errors)' \
+    '$errors | ForEach-Object { $_.ToString() }' >"$TMP/e2e-ps-parse.ps1"
+  ps_errors="$(pwsh -NoProfile -File "$TMP/e2e-ps-parse.ps1" -Path "$E2E_PS" 2>&1)"
+  if [[ -z "$ps_errors" ]]; then ok "update-e2e.ps1 parses"; else fail "update-e2e.ps1 parses ($ps_errors)"; fi
+  expect "update-e2e.ps1 refuses a non-version" 2 "'v2' is not a version" \
+    pwsh -NoProfile -File "$E2E_PS" -Installer "$TMP/e2e-ps-setup.exe" -Feed "$TMP/e2e-ps-feed" -Expected v2 -TimeoutSeconds 10
+  expect "update-e2e.ps1 refuses a missing installer" 2 "no such installer" \
+    pwsh -NoProfile -File "$E2E_PS" -Installer "$TMP/none.exe" -Feed "$TMP/e2e-ps-feed" -Expected 0.0.2 -TimeoutSeconds 10
+  expect "update-e2e.ps1 refuses a feed without latest.json" 2 "has no latest.json" \
+    pwsh -NoProfile -File "$E2E_PS" -Installer "$TMP/e2e-ps-setup.exe" -Feed "$TMP/e2e-ps-empty" -Expected 0.0.2 -TimeoutSeconds 10
+  if [[ "$(uname -s)" != MINGW* && "$(uname -s)" != MSYS* ]]; then
+    expect "update-e2e.ps1 refuses to run off Windows" 1 "runs on Windows only" \
+      pwsh -NoProfile -File "$E2E_PS" -Installer "$TMP/e2e-ps-setup.exe" -Feed "$TMP/e2e-ps-feed" -Expected 0.0.2 -TimeoutSeconds 10
+  fi
+elif [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+  fail "pwsh is missing on this CI runner: the update-e2e.ps1 tests cannot run"
+else
+  echo "skip - update-e2e.ps1 argument tests (no pwsh here; CI runs them)"
+fi
+# Issue #876: no unbounded wait in the Windows script, and the workflow ends a hung job.
+if ! grep -n -E 'Start-Process[^#]*-Wait|\.WaitForExit\(\)' "$E2E_PS" >/dev/null; then
+  ok "update-e2e.ps1: no Start-Process -Wait and no WaitForExit() without a timeout"
+else
+  fail "update-e2e.ps1: no Start-Process -Wait and no WaitForExit() without a timeout"
+fi
+for needle in 'ScriptDeadline' 'Show-Running' 'Stop-Leftovers' 'Start-Transcript'; do
+  if grep -q "$needle" "$E2E_PS"; then ok "update-e2e.ps1 has: $needle"; else fail "update-e2e.ps1 has: $needle"; fi
+done
+for needle in 'if: always()' 'Kill leftover TableMax' 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9' \
+  'update-e2e-transcript.txt'; do
+  if grep -qF "$needle" "$ROOT/.github/workflows/update-e2e.yml"; then ok "update-e2e.yml has: $needle"; else fail "update-e2e.yml has: $needle"; fi
+done
+e2e_jobs="$(sed -n '/^jobs:/,$p' "$ROOT/.github/workflows/update-e2e.yml")"
+for needle in 'runs-on: windows-latest' 'build 0.0.1 nsis' 'scripts/update-e2e.ps1' 'runs-on: macos-latest' \
+  'build 0.0.1 app' 'update-e2e.sh run-macos \' 'update-e2e.sh run-macos-refused' 'needs.macos.result'; do
+  if [[ "$e2e_jobs" == *"$needle"* ]]; then ok "update-e2e.yml has: $needle"; else fail "update-e2e.yml has: $needle"; fi
+done
+e2e_wf="$ROOT/.github/workflows/update-e2e.yml"
+if [[ -f "$e2e_wf" ]] && ! grep -q -E 'secrets\.|^[[:space:]]*environment:' "$e2e_wf"; then
+  ok "update-e2e.yml: no secret and no environment"
+else
+  fail "update-e2e.yml: no secret and no environment"
+fi
+if grep -rq --include='tauri*.conf.json' -i 'dangerous\|127\.0\.0\.1' "$ROOT/src-tauri"; then
+  fail "the committed Tauri configuration has no insecure transport and no loopback endpoint"
+else
+  ok "the committed Tauri configuration has no insecure transport and no loopback endpoint"
+fi
+if [[ "$(job_text build)" == *'grep -a -q TABLEMAX_UPDATE_E2E src-tauri/target/release/tablemax'* ]]; then
+  ok "release.yml: the Linux build checks that the release binary has no update test hook"
+else
+  fail "release.yml: the Linux build checks that the release binary has no update test hook"
 fi
 
 echo

@@ -117,6 +117,20 @@ interface Screen {
 
 const SCREENS: Screen[] = [
   {
+    name: "data folder that cannot be written: notice above the welcome pane (#593)",
+    scenario: {
+      dataFolder: {
+        problem: "locked",
+        folder:
+          "/srv/shared/teams/analytics-and-reporting/very-long-folder-name-for-the-data-of-the-application/tablemax",
+      },
+    },
+    open: async (page) => {
+      await expect(page.getByRole("status").filter({ hasText: "app.db" })).toBeVisible();
+      await expect(page.getByRole("region", { name: "Welcome" })).toBeVisible();
+    },
+  },
+  {
     name: "welcome pane and empty connection list",
     open: async (page) => {
       await expect(page.getByRole("region", { name: "Welcome" })).toBeVisible();
@@ -205,6 +219,54 @@ const SCREENS: Screen[] = [
     }),
   ),
   {
+    name: "update question of the second launch",
+    scenario: { updates: { askNow: true } },
+    open: async (page) => {
+      await expect(page.getByRole("dialog", { name: "Check for updates automatically?" })).toBeVisible();
+    },
+  },
+  {
+    name: "update dialog: a new version with long release notes, from Settings' Check Now",
+    scenario: {
+      updates: {
+        available: {
+          version: "10.20.30-beta.4",
+          currentVersion: "0.0.0-layout",
+          date: null,
+          notes: Array.from(
+            { length: 60 },
+            (_, i) => `- Change ${i + 1}: <b>${LONG_NAME}</b> **not markdown** [link](https://example.test)`,
+          ).join("\n"),
+          install: { kind: "inPlace" },
+        },
+      },
+    },
+    open: async (page) => {
+      await page.getByRole("button", { name: "Settings" }).click();
+      await page.getByRole("button", { name: "Check Now" }).click();
+      await expect(page.getByRole("dialog", { name: "A new version of TableMax is available" })).toBeVisible();
+    },
+  },
+  {
+    name: "update dialog: a package install offers its download page",
+    scenario: {
+      updates: {
+        available: {
+          version: "10.20.30",
+          currentVersion: "0.0.0-layout",
+          date: null,
+          notes: "Fixes.",
+          install: { kind: "downloadPage", url: "https://github.com/Cemoche/tablemax/releases/tag/v10.20.30" },
+        },
+      },
+    },
+    open: async (page) => {
+      await page.getByRole("button", { name: "Settings" }).click();
+      await page.getByRole("button", { name: "Check Now" }).click();
+      await expect(page.getByRole("button", { name: "Copy Download Link" })).toBeVisible();
+    },
+  },
+  {
     name: "secret prompt",
     scenario: { connections: THREE, openErrors: { "c-long": { kind: "auth", message: "password required" } } },
     open: async (page) => {
@@ -263,6 +325,46 @@ const SCREENS: Screen[] = [
       await page.keyboard.type("select * from wide_table");
       await page.keyboard.press("ControlOrMeta+Enter");
       await answered(page, "sql_execute");
+    },
+  },
+  ...(["CSV", "SQL"] as const).map(
+    (format): Screen => ({
+      name: `export window from the sidebar, long table name: ${format}`,
+      scenario: { connections: THREE },
+      open: async (page) => {
+        await openWorkspace(page, LONG_ROW);
+        await page.getByRole("treeitem", { name: /^table_an_extremely_long/ }).click({ button: "right" });
+        await page.getByRole("menuitem", { name: "Export…" }).click();
+        const dialog = page.getByRole("dialog", { name: "Export" });
+        await expect(dialog).toBeVisible();
+        await dialog.getByRole("radio", { name: format, exact: true }).check();
+        await expect(dialog.getByRole("checkbox", { name: "id", exact: true })).toBeVisible();
+      },
+    }),
+  ),
+  {
+    name: "CSV import window from the sidebar, long names",
+    scenario: { connections: THREE },
+    open: async (page) => {
+      await openWorkspace(page, LONG_ROW);
+      await page.getByRole("treeitem", { name: /^table_an_extremely_long/ }).click({ button: "right" });
+      await page.getByRole("menuitem", { name: "Import from CSV…" }).click();
+      const dialog = page.getByRole("dialog", { name: "Import from CSV" });
+      await expect(dialog).toBeVisible();
+      await expect(dialog.getByRole("combobox", { name: "Column for id" })).toHaveValue("id");
+    },
+  },
+  {
+    // The filter bar in a pane half as wide (#636): its hint line and footer.
+    name: "workspace: split view, table with the filter bar open",
+    scenario: { connections: THREE },
+    open: async (page) => {
+      await tableTab(page);
+      await page.keyboard.press("ControlOrMeta+F");
+      await expect(page.getByRole("checkbox", { name: "Use condition 1" })).toBeVisible();
+      await page.getByRole("button", { name: "Split view" }).click();
+      await expect(page.locator("[data-pane]")).toHaveCount(2);
+      await expect(page.getByRole("checkbox", { name: "Use condition 1" })).toBeVisible();
     },
   },
   {

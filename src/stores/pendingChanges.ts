@@ -10,7 +10,17 @@ import {
   revertEntry,
 } from "../features/structure/draft";
 import { shownName } from "../features/structure/shownText";
-import { isConfirmationRequired, isStructureChanged, parseConfirmationIndices, toAppError } from "../lib/errors";
+import {
+  isConfirmationRequired,
+  isDatabaseStructureChanged,
+  isServerChanged,
+  isServerRestarted,
+  isStructureChanged,
+  isTableNotIdentified,
+  isTableReplaced,
+  parseConfirmationIndices,
+  toAppError,
+} from "../lib/errors";
 import * as ipc from "../lib/ipc";
 import { dict, hasKey } from "../lib/records";
 import { strings } from "../lib/strings";
@@ -69,6 +79,17 @@ export interface PendingTab {
    * another table after a foreign key jump).
    */
   object: ObjectRef | null;
+  /**
+   * The identity of `object` read with the page the first change was made on
+   * (`noteTableIdentity`), sent with the commit: the backend writes nothing when the table is
+   * no longer that one (#791). Absent or null: none known.
+   */
+  identity?: string | null;
+  /**
+   * The last commit was refused because the table is not the one the tab read (#791): the
+   * table's metadata is read again at once, and discarding the changes reloads the page.
+   */
+  replaced?: boolean;
   /**
    * Pending structure changes of `object` (absent: none). A tab holds row changes or
    * structure changes, never both (spec D3); the errors, refusal and outcome above serve
@@ -166,6 +187,36 @@ export interface TabPlace {
   title: string;
   /** Its pane in a split workspace (0 without a split). */
   pane: number;
+  /** The database a table tab was opened on (null: none known), sent with its commits (#725). */
+  database: string | null;
+  /** The target (`WorkspaceInfo.target`) a table tab was opened on (null: none known), sent with its commits (#768). */
+  target: string | null;
+  /**
+   * Why the tab takes no edit and no commit now (its workspace switches database, or it shows
+   * another database or server than the workspace: `tabDatabaseLock`), else null.
+   */
+  lock: string | null;
+}
+
+/**
+ * The identity of the table each table tab shows, read with the page on screen
+ * (`ResultSet.tableIdentity`, `noteTableIdentity`, #791): the first change of the tab binds it.
+ */
+const shownTables = new Map<string, { object: ObjectRef; identity: string | null }>();
+
+/**
+ * Records which table (`identity`, read with the page) the rows `tabId` shows for `object`
+ * belong to; null: none known. The first change made in the tab binds it, and its commit
+ * sends it (#791).
+ */
+export function noteTableIdentity(tabId: string, object: ObjectRef, identity: string | null): void {
+  shownTables.set(tabId, { object, identity });
+}
+
+/** The identity noted for `tabId` when it is for `object`, else null. */
+function shownIdentity(tabId: string, object: ObjectRef | null): string | null {
+  const shown = shownTables.get(tabId);
+  return object && shown && sameObject(shown.object, object) ? shown.identity : null;
 }
 
 /**
@@ -177,6 +228,16 @@ let placeOfTab: (tabId: string) => TabPlace | null | undefined = () => undefined
 export function setTabLookup(lookup: (tabId: string) => TabPlace | null | undefined): void {
   placeOfTab = lookup;
 }
+/**
+ * The database a table tab's commits and previews name (#725): the one it was opened on; null
+ * for a tab the workspaces store does not know (the backend then refuses it on a connection
+ * that switches database).
+ */
+export const tabDatabase = (tabId: string): string | null => placeOfTab(tabId)?.database ?? null;
+/** The target a table tab's commits and previews name (#768): the one it was opened on. */
+export const tabTarget = (tabId: string): string | null => placeOfTab(tabId)?.target ?? null;
+/** Why the tab takes no edit and no commit now (see `TabPlace.lock`), else null. */
+const tabLock = (tabId: string): string | null => placeOfTab(tabId)?.lock ?? null;
 const inWorkspace = (tabId: string, workspaceId: string) => {
   const place = placeOfTab(tabId);
   return place === undefined || (place !== null && place.workspaceId === workspaceId);
@@ -450,6 +511,8 @@ export const usePendingChanges = create<PendingState>((set, get) => {
     object?: ObjectRef,
   ) => {
     if (locked(tabId) || (object && !sameTable(tabId, object))) return false;
+    const lock = tabLock(tabId);
+    if (lock !== null) return refuseEdit(tabId, lock);
     if (structureCount(tab(tabId)) > 0) return refuseEdit(tabId, strings.structureEdit.store.structureChangesFirst);
     // No row change is taken for a table whose structure is being committed in another tab:
     // it would be written for columns that may be renamed or gone once that commit ends.
@@ -462,7 +525,9 @@ export const usePendingChanges = create<PendingState>((set, get) => {
       for (const id of touched) delete errors[id];
       const empty = changeCount(next) === 0;
       const bound = empty ? null : (next.object ?? object ?? null);
-      const tabs = { ...s.tabs, [tabId]: { ...next, errors, error: null, refusal: null, object: bound } };
+      // The first change binds the table as the page on screen showed it (#791).
+      const identity = empty ? null : next.object ? (next.identity ?? null) : shownIdentity(tabId, bound);
+      const tabs = { ...s.tabs, [tabId]: { ...next, errors, error: null, refusal: null, object: bound, identity } };
       return { tabs, blocked: empty ? { ...s.blocked, [tabId]: false } : s.blocked };
     });
     return true;
@@ -511,6 +576,8 @@ export const usePendingChanges = create<PendingState>((set, get) => {
     object?: ObjectRef,
   ) => {
     if (locked(tabId) || (object && !sameTable(tabId, object))) return false;
+    const lock = tabLock(tabId);
+    if (lock !== null) return refuseEdit(tabId, lock);
     if (changeCount(tab(tabId)) > 0) return refuseEdit(tabId, strings.structureEdit.store.rowChangesFirst);
     set((s) => {
       const t = s.tabs[tabId] ?? EMPTY;
@@ -607,9 +674,14 @@ export const usePendingChanges = create<PendingState>((set, get) => {
       if (refused && entry) fail(entry.id, refused.reason);
       else fail(null, message);
     };
+    // The database and server the tab was opened on: the backend refuses the commit elsewhere.
+    const database = tabDatabase(tabId);
+    const target = tabTarget(tabId);
+    // The table the changes were made on: the backend refuses the commit into another one.
+    const identity = tab(tabId).identity ?? null;
     setCommitting(true);
     try {
-      const outcome = await ipc.changesApply(workspaceId, object, changes, confirmed);
+      const outcome = await ipc.changesApply(workspaceId, database, target, object, changes, identity, confirmed);
       if (outcome.applied) {
         if (gone()) return true;
         clear(tabId);
@@ -632,7 +704,7 @@ export const usePendingChanges = create<PendingState>((set, get) => {
         if (gone()) return false;
         let statements: string[];
         try {
-          statements = await ipc.changesPreview(workspaceId, object, changes);
+          statements = await ipc.changesPreview(workspaceId, database, target, object, changes);
         } catch (pe) {
           const perr = toAppError(pe);
           failWith(perr, strings.grid.confirmPreviewFailed(perr.message));
@@ -652,6 +724,31 @@ export const usePendingChanges = create<PendingState>((set, get) => {
       }
       if (err.kind === "cancelled") {
         fail(null, strings.grid.commitCancelled);
+        return false;
+      }
+      const notTheTable = isServerChanged(err)
+        ? strings.grid.serverChanged
+        : isServerRestarted(err)
+        ? strings.grid.serverRestarted
+        : isTableReplaced(err)
+        ? strings.grid.tableReplaced
+        : isDatabaseStructureChanged(err)
+          ? strings.grid.databaseStructureChanged
+          : isTableNotIdentified(err)
+            ? strings.grid.tableNotIdentified
+            : null;
+      if (notTheTable !== null) {
+        // Nothing was written; the changes stay (like a commit for another database). The
+        // table's metadata is read again, and discarding reloads the page (`discard`).
+        fail(null, notTheTable);
+        set((s) => {
+          const t = s.tabs[tabId];
+          const key = tableKey(workspaceId, object);
+          return {
+            tabs: t ? { ...s.tabs, [tabId]: { ...t, replaced: true } } : s.tabs,
+            revisions: { ...s.revisions, [key]: (s.revisions[key] ?? 0) + 1 },
+          };
+        });
         return false;
       }
       if (UNKNOWN_OUTCOME.has(err.kind)) {
@@ -711,9 +808,11 @@ export const usePendingChanges = create<PendingState>((set, get) => {
       if (refused) failCommit(tabId, refused.entry.id, refused.reason);
       else failCommit(tabId, null, message);
     };
+    const database = tabDatabase(tabId);
+    const target = tabTarget(tabId);
     holdCommitSlot(tabId, workspaceId, true);
     try {
-      const outcome = await ipc.structureApply(workspaceId, object, ops, confirmed, approved);
+      const outcome = await ipc.structureApply(workspaceId, database, target, object, ops, confirmed, approved);
       if (outcome.applied || outcome.committed > 0) {
         bumpRevision();
         if (outcome.applied) {
@@ -754,7 +853,7 @@ export const usePendingChanges = create<PendingState>((set, get) => {
         if (gone()) return false;
         let preview: StructurePreview;
         try {
-          preview = await ipc.structurePreview(workspaceId, object, ops);
+          preview = await ipc.structurePreview(workspaceId, database, target, object, ops);
         } catch (pe) {
           const perr = toAppError(pe);
           dropReview(tabId);
@@ -938,13 +1037,16 @@ export const usePendingChanges = create<PendingState>((set, get) => {
     discard: (tabId) => {
       if (locked(tabId)) return false;
       const unknown = tab(tabId).outcomeUnknown;
+      const replaced = tab(tabId).replaced === true;
       clear(tabId);
-      // The page shown may predate what the lost commit wrote: reload it to check.
-      if (unknown) set((s) => ({ applied: { ...s.applied, [tabId]: (s.applied[tabId] ?? 0) + 1 } }));
+      // The page shown may predate what the lost commit wrote: reload it to check. Or its rows
+      // are those of a table that is gone (#791): reload them from the one there now.
+      if (unknown || replaced) set((s) => ({ applied: { ...s.applied, [tabId]: (s.applied[tabId] ?? 0) + 1 } }));
       return true;
     },
 
-    drop: (tabId) =>
+    drop: (tabId) => {
+      shownTables.delete(tabId);
       set((s) => {
         const omit = <T,>(r: Record<string, T>) => {
           const c = { ...r };
@@ -968,7 +1070,8 @@ export const usePendingChanges = create<PendingState>((set, get) => {
           structureCommits: omit(s.structureCommits),
           structureReviews: omit(s.structureReviews),
         };
-      }),
+      });
+    },
 
     changeList: (tabId) => {
       const t = tab(tabId);
@@ -1036,6 +1139,9 @@ export const usePendingChanges = create<PendingState>((set, get) => {
         return false;
       };
       if (bound && !sameObject(bound, object)) return refuse(strings.grid.otherTableChanges(bound.name));
+      // A switch runs, or the tab shows another database than the workspace (#725).
+      const lock = tabLock(tabId);
+      if (lock !== null) return refuse(lock);
       const other = get().committingIn[workspaceId];
       if (other !== undefined && other !== tabId) return refuse(strings.grid.otherTabCommitting);
       if (entries.length > 0) {
@@ -1054,6 +1160,11 @@ export const usePendingChanges = create<PendingState>((set, get) => {
       const c = get().confirming[tabId];
       if (!c || get().committing[tabId] === true) return false;
       omitConfirm(tabId);
+      const lock = tabLock(tabId);
+      if (lock !== null) {
+        set((s) => ({ tabs: { ...s.tabs, [tabId]: { ...tab(tabId), errors: {}, error: null, refusal: lock } } }));
+        return false;
+      }
       // Another tab of the workspace started committing meanwhile: close and say why.
       const other = get().committingIn[c.workspaceId];
       if (other !== undefined && other !== tabId) {

@@ -27,6 +27,7 @@ import {
   hexOf,
   utf8Text,
 } from "./stringFormat";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const v = strings.keyTab.viewer;
 const FORMATS: readonly StringFormat[] = ["text", "json", "hex"];
@@ -147,7 +148,7 @@ export function StringViewer({ workspaceId, object, version }: Props) {
   /** The key whose whole value was loaded: its Refresh reads the whole value again. */
   const wholeOf = useRef<string | null>(null);
   const target = useRef({ workspaceId, object });
-  target.current = { workspaceId, object };
+  useSyncRef(target, { workspaceId, object });
   const tabsId = useId();
 
   const load = (full: boolean) => {
@@ -178,7 +179,7 @@ export function StringViewer({ workspaceId, object, version }: Props) {
     );
   };
   const loadRef = useRef(load);
-  loadRef.current = load;
+  useSyncRef(loadRef, load);
   useEffect(() => {
     loadRef.current(wholeOf.current === key);
     // Closed, refreshed or on another key: a late answer is dropped.

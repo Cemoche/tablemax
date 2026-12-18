@@ -49,6 +49,10 @@ pub struct PgContext {
     /// so [`statement_refusal`] refuses a `DROP INDEX` of one, and [`plan`] drops a UNIQUE
     /// or EXCLUDE one with its constraint.
     pub constraint_indexes: Vec<String>,
+    /// How many partitions, at every level, the table has when it is partitioned (0 when it
+    /// is not, or has none): its UNIQUE and EXCLUDE constraints have a copy on each, and
+    /// `DROP CONSTRAINT` drops those with it (`ConstraintDropped::partitions`).
+    pub partitions: u32,
     /// CHECK constraints of the table (`contype = 'c'`) with the columns each one uses
     /// (`conkey`): `DROP COLUMN` drops every one that uses the column, without `CASCADE`.
     pub checks: Vec<PgCheck>,
@@ -140,6 +144,7 @@ pub fn plan(info: &TableInfo, ctx: &PgContext, ops: &[AlterOp]) -> AppResult<Ddl
                     index: name.to_string(),
                     constraint: o.name.clone(),
                     exclusion: o.kind == IndexOwnerKind::Exclusion,
+                    partitions: ctx.partitions,
                 });
             }
             None if !constraint_index => {
@@ -715,13 +720,10 @@ impl Shape<'_> {
                 Lexed::Punct(')' | ']') => {
                     depth = depth.checked_sub(1).ok_or(NOT_GENERATED)?;
                 }
-                Lexed::Word(w)
-                    if w.eq_ignore_ascii_case("CASCADE") || w.eq_ignore_ascii_case("RESTRICT") =>
-                {
-                    return Err("CASCADE or RESTRICT");
-                }
-                Lexed::Word(w) if is_type && w.eq_ignore_ascii_case("USING") => {
-                    return Err("a type change with USING");
+                Lexed::Word(w) => {
+                    if let Some(reason) = fragment_word_refusal(w, is_type) {
+                        return Err(reason);
+                    }
                 }
                 _ => {}
             }
@@ -732,6 +734,43 @@ impl Shape<'_> {
         }
         Ok(())
     }
+}
+
+/// Why a bare word of a typed fragment is refused, if it is: `CASCADE` or `RESTRICT`
+/// anywhere (they would act on what depends on the column; the plan never writes them),
+/// `USING` in a type (spec D7: a type change is the server's assignment cast, never a
+/// user expression that runs over every row). The one rule of the commit's guard
+/// ([`statement_refusal`]) and of the preview's fragment check ([`fragment_refusal`]).
+fn fragment_word_refusal(word: &str, is_type: bool) -> Option<&'static str> {
+    if word.eq_ignore_ascii_case("CASCADE") || word.eq_ignore_ascii_case("RESTRICT") {
+        Some("CASCADE or RESTRICT")
+    } else if is_type && word.eq_ignore_ascii_case("USING") {
+        Some("a type change with USING")
+    } else {
+        None
+    }
+}
+
+/// What [`statement_refusal`] would refuse in `text` as a typed fragment (`is_type`: a
+/// type, else a default), read alone under both values of `standard_conforming_strings`:
+/// `ddl::fragment` asks it, so a preview refuses what the commit would (#606). Every
+/// fragment is checked as a type when `is_type`, whichever clause writes it (`ADD COLUMN`
+/// included), which is stricter than the guard, never looser.
+pub(crate) fn fragment_refusal(text: &str, is_type: bool) -> Option<&'static str> {
+    for backslash_quotes in [false, true] {
+        let tokens = match lex(text, backslash_quotes) {
+            Ok(tokens) => tokens,
+            Err(reason) => return Some(reason),
+        };
+        let refused = tokens.iter().find_map(|t| match t {
+            Lexed::Word(w) => fragment_word_refusal(w, is_type),
+            _ => None,
+        });
+        if refused.is_some() {
+            return refused;
+        }
+    }
+    None
 }
 
 /// The column's name once the renames have run.
@@ -1022,6 +1061,7 @@ mod tests {
             foreign_keys: vec![],
             row_key: Some(vec!["id".into()]),
             has_rowid: false,
+            identity: None,
             order_key: Vec::new(),
         }
     }
@@ -1441,6 +1481,22 @@ mod tests {
                 index: "t_email_key".into(),
                 constraint: "t_email_key".into(),
                 exclusion: false,
+                partitions: 0,
+            }]
+        );
+        // A partitioned table: the note carries the number of partitions (issue #687).
+        let partitioned = PgContext {
+            partitions: 4,
+            ..ctx()
+        };
+        let p = plan(&table(), &partitioned, &ops[1..]).expect("plan");
+        assert_eq!(
+            p.notes,
+            [DdlNote::ConstraintDropped {
+                index: "t_email_key".into(),
+                constraint: "t_email_key".into(),
+                exclusion: false,
+                partitions: 4,
             }]
         );
     }
@@ -1500,6 +1556,7 @@ mod tests {
                 index: "t_name_idx".into(),
                 constraint: "t_name_excl".into(),
                 exclusion: true,
+                partitions: 0,
             }]
         );
         for sql in &p.statements {

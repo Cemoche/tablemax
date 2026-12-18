@@ -9,11 +9,11 @@ import { tip, tipIfCut } from "../../lib/tooltip";
 import type { ColumnInfo, DbObject, DbRoutine } from "../../lib/types";
 import { useCatalog } from "../../stores/catalog";
 import { useChrome, useOnRequest } from "../../stores/chrome";
-import { useFlags } from "../../stores/flags";
 import { useSettings } from "../../stores/settings";
 import { useSidebar } from "../../stores/sidebar";
 import { useDiagramViews } from "../../stores/diagramViews";
 import { type Workspace, capabilitiesOf, sqlDialect, useWorkspaces } from "../../stores/workspaces";
+import { useTransfers } from "../../stores/transfers";
 import { ContextMenu, type MenuAnchor, type MenuItem, restoreFocusOnClose } from "../sidebar/ContextMenu";
 import { ObjectIcon } from "../sidebar/ObjectIcon";
 import { SidebarSearch, nameMatches } from "../sidebar/SidebarSearch";
@@ -21,6 +21,8 @@ import { copyText } from "../sidebar/sqlActions";
 import { collectionTip, tipLabel, useStatsTip } from "../documents/statsTip";
 import { type TreeApi, treeRowHeight, useVirtualTree } from "../sidebar/virtualTree";
 import { StatusText } from "../chrome/StatusText";
+import { exportSupported, importSupported } from "../transfer/exportSupport";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 export { type TreeApi, treeRowHeight };
 
@@ -78,7 +80,7 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
   const [opened, setOpened] = useState<Record<string, DbObject>>({});
   const [columns, setColumns] = useState<Record<string, ColumnsState>>({});
   const columnsRef = useRef(columns);
-  columnsRef.current = columns;
+  useSyncRef(columnsRef, columns);
   /** Bumped by a reload or another schema: late answers of older loads are ignored. */
   const columnsGen = useRef(0);
   /** Keys whose columns are being loaded (this generation). */
@@ -91,10 +93,12 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
    */
   const [menu, setMenu] = useState<{ entry: Entry; anchor: MenuAnchor; row: number } | null>(null);
   const menuRef = useRef(menu);
-  menuRef.current = menu;
+  useSyncRef(menuRef, menu);
   /** The row last clicked; until another tab is shown, it wins over the active tab's object. */
   const [selected, setSelected] = useState<string | null>(null);
   const tree = useRef<TreeApi | null>(null);
+  /** Counts the Export… requests: a late table_info reply of an older one is dropped. */
+  const exportRequest = useRef(0);
   const { id, currentSchema, database, activeTabId } = workspace;
   const caps = capabilitiesOf(workspace);
   const { match, showTables, showViews } = useSidebar(
@@ -168,7 +172,7 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
     restoreFocusOnClose("outside", () => tree.current?.focusKey(entryKey(open.entry), open.row));
   };
   const dropMenuRef = useRef(dropMenu);
-  dropMenuRef.current = dropMenu;
+  useSyncRef(dropMenuRef, dropMenu);
 
   // Another schema or database: nothing stays open, nothing is kept.
   useEffect(() => {
@@ -368,6 +372,38 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
             },
           ]
         : []),
+      // Import / export (Task 8): every row and every column of the table or view.
+      ...(exportSupported(workspace.dialect) && !caps.documents
+        ? [
+            {
+              label: S.menu.export,
+              run: () => {
+                setNotice(null);
+                // Only the latest Export… answers: an older, slower reply is dropped.
+                const request = ++exportRequest.current;
+                ipc
+                  .tableInfo(id, ref, false)
+                  .then((info) => {
+                    if (request !== exportRequest.current) return;
+                    const names = info.columns.map((c) => c.name);
+                    useTransfers.getState().openExport({
+                      workspaceId: id,
+                      title: o.name,
+                      source: { kind: "table", object: ref, columns: [], filters: [], combine: "and", sort: null },
+                      columns: names,
+                      checked: names,
+                      tableSource: info.kind === "table",
+                    });
+                  })
+                  .catch((e: unknown) => request === exportRequest.current && setNotice(S.exportFailed(toAppError(e).message)));
+              },
+            },
+          ]
+        : []),
+      // Import / export (Task 12): a CSV file into a table (a view takes no rows).
+      ...(o.kind === "table" && importSupported(workspace.dialect, caps)
+        ? [{ label: S.menu.importCsv, run: () => useTransfers.getState().openImport({ workspaceId: id, object: ref }) }]
+        : []),
       copyName,
       ...(scripts.length > 0 ? [{ heading: S.menu.copyScriptAs }, ...scripts] : []),
       refreshItem,
@@ -446,13 +482,12 @@ interface ObjectTip {
  * (`useStatsTip`: after the tooltip's delay, one read at a time, kept briefly). Leaving the
  * row cancels the read, unless a tab of that collection is open: the cancel of a
  * collection's reads would stop its tab's too (that read then ends at its time limit).
- * Nothing without the `mongodb` flag and the documents capability.
+ * Nothing without the documents capability.
  */
 function useObjectStatsTip(workspace: Workspace): ObjectTip | undefined {
-  const mongodb = useFlags((f) => f.mongodb);
   const tips = useStatsTip();
   const { id } = workspace;
-  if (!mongodb || !capabilitiesOf(workspace).documents) return undefined;
+  if (!capabilitiesOf(workspace).documents) return undefined;
   const key = (o: DbObject) => JSON.stringify([id, o.schema, o.name]);
   return {
     label: (o) => tipLabel(o.name, tips.text(key(o))),

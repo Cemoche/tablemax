@@ -11,6 +11,7 @@ import { ConfirmDialog } from "../workspace/ConfirmDialog";
 import { BOARD_VERSION, MAX_NAME_CHARS } from "./limits";
 import { inUnfocusedPane } from "../workspace/focusActiveTab";
 import { MAX_BOARDS_LISTED, listedRows, loadBoard, readBoard, readSummaries, summaryOf } from "./boardRead";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const S = strings.boards;
 const iconButton =
@@ -90,7 +91,7 @@ export function BoardList({ connectionId, selectedId, onSelect, onBoards, reload
     };
   }, []);
   const callbacks = useRef({ onSelect, onBoards });
-  callbacks.current = { onSelect, onBoards };
+  useSyncRef(callbacks, { onSelect, onBoards });
   const select = (board: BoardSummary | null) => {
     if (alive.current) callbacks.current.onSelect(board);
   };

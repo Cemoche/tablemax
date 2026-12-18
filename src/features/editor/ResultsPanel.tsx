@@ -3,11 +3,14 @@ import { type KeyboardEvent, useEffect, useId, useLayoutEffect, useMemo, useRef,
 import { useEffectiveShortcut } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
+import { tip } from "../../lib/tooltip";
 import { type Dialect, MAX_RESULT_ROWS, MAX_RESULT_SETS, type ResultSet, type StatementOutcome } from "../../lib/types";
 import type { QueryRun } from "../../stores/queryRuns";
 import { StatusText } from "../chrome/StatusText";
 import { ResultGrid } from "../grid/ResultGrid";
+import { setsOf } from "./resultExport";
 import { type RowKey, useWindowedList } from "./useWindowedList";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 type View = "data" | "message";
 
@@ -205,10 +208,6 @@ function MessageView({
   );
 }
 
-/** Every result set of a statement: `result`, then the ones it sent after it (a MySQL CALL, #36). */
-function setsOf(outcome: StatementOutcome): ResultSet[] {
-  return outcome.result ? [outcome.result, ...(outcome.more ?? [])] : [];
-}
 
 /** One result set the Data view can show: set `set` (0-based) of the `of` that statement `index` returned. */
 interface ShownSet {
@@ -239,6 +238,11 @@ interface Props {
   focusRequest?: number;
   /** The connection's dialect: the results' cell menu copies rows as SQL INSERT in it. */
   dialect?: Dialect;
+  /**
+   * Export… in the Data view's bar (import / export plan, Task 11): the whole result of the
+   * statement shown (`index`), run again. Absent: no button (a connection that cannot export).
+   */
+  onExport?: (index: number) => void;
 }
 
 /**
@@ -248,7 +252,7 @@ interface Props {
  * nothing went wrong, else Message (statements without rows, an error or a cancel are only
  * seen there); a tab chosen by hand stays until the next run. Only the set shown has a grid.
  */
-export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, dialect }: Props) {
+export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, dialect, onExport }: Props) {
   // Both choices hold for the run they were made in only.
   const [selected, setSelected] = useState<{ run: number; index: number; set: number } | null>(null);
   const [chosen, setChosen] = useState<{ run: number; view: View } | null>(null);
@@ -286,7 +290,7 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
   const shownRow = pick && pick.data === shownData ? pick.row : null;
   if (run?.error && view === "message" && errorSeen !== run.id) setErrorSeen(run.id);
   const onShownRowRef = useRef(onShownRow);
-  onShownRowRef.current = onShownRow;
+  useSyncRef(onShownRowRef, onShownRow);
   useEffect(() => {
     onShownRowRef.current?.(shownData ? { data: shownData, row: shownRow } : null);
   }, [shownData, shownRow]);
@@ -416,9 +420,22 @@ export function ResultsPanel({ run, onShownRow, onToggleDetails, focusRequest, d
           );
         })}
         {view === "data" && active && result && (
-          <span className="ml-auto truncate text-sm text-text-2">
-            {setHeader ?? strings.query.resultHeader(result.rows.length, active.outcome.elapsedMs, result.truncated)}
-          </span>
+          <div className="ml-auto flex min-w-0 items-center gap-2">
+            <span className="truncate text-sm text-text-2">
+              {setHeader ?? strings.query.resultHeader(result.rows.length, active.outcome.elapsedMs, result.truncated)}
+            </span>
+            {/* One set of a finished run: a statement that sent several (a CALL) is not run again. */}
+            {onExport && !run.running && active.of === 1 && (
+              <button
+                type="button"
+                className={headerButton}
+                {...tip(strings.transfer.export.resultHint)}
+                onClick={() => onExport(active.index)}
+              >
+                {strings.transfer.export.resultButton}
+              </button>
+            )}
+          </div>
         )}
         {view === "message" && (
           <div className="ml-auto flex min-w-0 items-center gap-2">

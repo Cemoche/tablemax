@@ -31,6 +31,7 @@ import { useBoardRunner, useWidgetRun } from "./useBoardRunner";
 import { WidgetEditor } from "./WidgetEditor";
 import { sameWidget } from "./widgetForm";
 import { WidgetFrame } from "./WidgetFrame";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const S = strings.boards;
 const E = S.edit;
@@ -131,7 +132,7 @@ function Boards({ workspace, tab }: { workspace: Workspace; tab: BoardTabData })
     [setBoardTabBoard, wsId, tabId],
   );
   const goneRef = useRef(gone);
-  goneRef.current = gone;
+  useSyncRef(goneRef, gone);
   const onBoards = useCallback(
     (list: BoardSummary[] | null) => {
       // A read that ends after the tab was closed tells nobody.
@@ -473,13 +474,13 @@ function LiveBoard({ workspace, tabId, board, update, save, saveError }: LiveBoa
   // ---- Adding, editing, duplicating, deleting widgets ----
   const [editing, setEditing] = useState<Editing | null>(null);
   const editingRef = useRef(editing);
-  editingRef.current = editing;
+  useSyncRef(editingRef, editing);
   const [deleting, setDeleting] = useState<Widget | null>(null);
   /** Why the last duplicate was not made (the board filled up in another tab). */
   const [editProblem, setEditProblem] = useState<string | null>(null);
   const addButton = useRef<HTMLButtonElement>(null);
   const boardRef = useRef(board);
-  boardRef.current = board;
+  useSyncRef(boardRef, board);
   /**
    * Add, Duplicate and Delete move other widgets (a copy pushes them down, a deletion lets
    * them float up): not while the layout is locked. Edit keeps every place and size.

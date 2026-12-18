@@ -1,11 +1,95 @@
 # Distribution 01 manual check (for a human)
 
-Plan: `docs/superpowers/plans/2026-12-08-tablemax-distribution-01.md`. Task 16 completes this
-file (Linux updates, the keychain after an update, the Windows part); the sections below come
-from the pull requests that could not be checked without the hardware.
+Plan: `docs/superpowers/plans/2026-12-08-tablemax-distribution-01.md`. Three parts, by who
+can do them: **Linux (the owner)**, **a human with a Mac**, **a human with a Windows PC**.
+The Mac sections written by the macOS tasks come first; the rest was added by Task 16.
 
 **Nothing in this file has been verified on real hardware yet.** Tick the boxes as you go
-and note what you saw.
+and note what you saw. What CI already proves is said at the start of each part, so that a
+box here is only what CI cannot see: the end-to-end update runs (`update-e2e.yml`) replace
+the app with a feed served on `127.0.0.1` and a throwaway key, in a debug build with a test
+hook, never through the dialog and never from a real release.
+
+## Linux (the owner)
+
+CI: `Update e2e / linux` updates a debug AppImage 0.0.1 to 0.0.2 from a local signed feed
+and refuses a 0.0.2 signed by another key (#198). Not covered: the real release, the dialog,
+the `.deb`.
+
+- [ ] L1. **AppImage, real update, N to N+1.** Needs two published releases with the update
+  feed: install N (an AppImage of the first release that has Updates, by hand: older ones
+  cannot update themselves), start it. Settings → General → Updates → **Check Now**: the
+  dialog "A new version of TableMax is available" names N+1 and N, shows the release notes as
+  plain text (no formatting, no links). **Install Update**: a progress bar, then **Restart to
+  Update**; TableMax restarts as N+1 (Settings → General shows the version) and the
+  AppImage file is the N+1 one. With a table tab holding an unsaved change, **Restart to
+  Update** first lists it and installs nothing until you confirm; **Cancel** keeps everything.
+  Note how long the restart took and whether the tabs came back.
+- [ ] L2. **AppImage in a read-only folder.** Put N in a folder you cannot write to and
+  check: the dialog gives the reason ("TableMax cannot replace its AppImage…") and no
+  **Install Update** button.
+- [ ] L3. **`.deb` announces the version, installs nothing.** `sudo apt install` the N
+  `.deb`, **Check Now**: the dialog names N+1, shows the release page address as selectable
+  text and **Copy Download Link** (paste it somewhere: `…/releases/tag/vN+1`), no
+  **Install Update** button; nothing was downloaded (no new file in `~/Downloads`, no
+  traffic to the asset host if you watch with `ss` or a proxy).
+- [ ] L4. **What is sent.** With the default setting (Ask), start TableMax for the first
+  time and watch its network (for example `strace -f -e trace=connect -o log tablemax`, or
+  your firewall's log): no connection to GitHub at the first launch. At the second launch the
+  question "Check for updates automatically?" appears once; Escape closes it; the next
+  launch asks again. **Don't Check**: no more question, no request until **Check Now**.
+  **Check Now** makes one request to `github.com` (then its CDN) and none other.
+- [ ] L5. **Auto.** Choose **Check Automatically**, restart: within about 15 s one request;
+  restart again at once: none (a check at most every 24 h); the "Last checked" date is the
+  first check's.
+- [ ] L6. **A refused package.** (Only with a test feed: `scripts/update-e2e.sh` shows how
+  to make one.) A feed signed by another key: the dialog shows an error with **Try Again**,
+  nothing is installed.
+
+## For a human with a Mac: the menu, the window and the keys (Tasks 7 and 8)
+
+CI: the menu's content and keys are unit tests (`menu_spec_has_no_close_window_accelerator`,
+`menu_accelerators_never_shadow_a_mac_default`); `release-smoke-macos.sh` quits the app
+through the menu item and an AppleScript `quit`; the traffic lights, the clipboard and
+the full screen are not seen by any test.
+
+- [ ] M1. **Keys.** In a query tab: type, select, ⌘C, ⌘V, ⌘X, ⌘A, ⌘Z and ⇧⌘Z work (the Edit
+  menu is ours: without it, WKWebView ignores them). In a table, try ⌘C on selected cells.
+  Note every key that does nothing.
+- [ ] M2. **⌘W closes the tab, not the window.** With two tabs open, ⌘W closes one (the menu
+  has no "Close Window" item on purpose). Note what ⌘W does when no tab is left.
+- [ ] M3. **⌘Q saves the session.** Open two tabs, ⌘Q, start again: both are back. The
+  window's red button, with nothing pending, does the same.
+- [ ] M4. **Native traffic lights.** At the top left, the three native buttons; the toolbar
+  leaves room for them; no TableMax buttons for minimise / maximise / close on the right.
+  Red closes, yellow minimises (the Dock shows the window), green zooms. Note what a
+  double-click on an empty part of the title bar does.
+- [ ] M5. **Full screen.** The green button's full-screen action (or fn-F, or Window ▸ Enter
+  Full Screen if the menu has it: note whether it does): the window fills the screen, the
+  toolbar stays usable, the traffic lights show on mouse-over at the top; leaving it restores
+  the window.
+- [ ] M6. **Focus after an outside click** (#158). Click the desktop or another app, then the
+  TableMax window: the first click focuses it and a second is not needed to type in the
+  editor.
+- [ ] M7. **System title bar.** Settings → General → "Use the system title bar" on and off
+  (it takes effect at the next start): the standard title bar appears and goes away, the
+  traffic lights stay native.
+- [ ] M8. **Check for Updates….** TableMax ▸ Check for Updates… (right after About): a check
+  runs; the dialog or "TableMax <v> is the latest version.".
+- [ ] M9. **The SSH agent of launchd.** `ssh-add -l` in Terminal lists a key (add one with
+  `ssh-add <key>` if it prints "The agent has no identities"). Create a connection with an
+  SSH tunnel, authentication **SSH agent**, to a host you can reach with that key: it
+  connects without asking for a password or a passphrase. Remove the key from the agent
+  (`ssh-add -D`) and connect again: the connection fails with an error, and TableMax does
+  not ask for a password instead (agent authentication never falls back to a weaker one).
+- [ ] M10. **A real update, N to N+1** (needs two releases with the update feed). Install N in
+  Applications (as in the first part, steps 1 to 5; Gatekeeper's questions are expected for
+  the first install), start it, save a PostgreSQL password. **Check Now** → **Install
+  Update** → **Restart to Update**: TableMax quits and comes back as N+1 on its own. Note
+  whether the relaunch needed a Gatekeeper question, the Keychain dialog (step 9a above), and that the
+  old copy is gone from Applications. From the disk image (without moving the app) the dialog
+  must say "Move TableMax to the Applications folder to update it" and offer no button.
+
 
 ## For a human with a Mac: install from the DMG, Gatekeeper, first launch, uninstall (#193)
 
@@ -132,7 +216,7 @@ designated requirement is the hash of that build), so macOS asks once per saved 
 after each update. The passwords are kept (step 9a).
 
 Not covered here: notarisation and a Developer ID signature (the project has no Apple
-account), the keychain question after an update beyond step 9a (Task 16).
+account). The keychain question after an update is step 9a above and M10.
 
 ## For a human with a Mac: every way of quitting asks first (#526)
 
@@ -234,3 +318,55 @@ stderr.
 
 Not covered on purpose: Force Quit and `kill` end the process without any handler, as on
 every system; the session keeps its 1 s autosave.
+
+## For a human with a Windows PC (Tasks 5 and 6, and the updates)
+
+CI: the installer is installed silently, started, closed and uninstalled on Windows Server
+2022 and 2025 (`scripts/release-smoke-windows.ps1`: uninstall entry with the right
+`DisplayVersion`, per-user install location and no machine-wide entry, main window shown,
+clean exit, `app.db` kept); the real Credential Manager and the OpenSSH agent service are
+tested by `portability.yml` and `ssh-agent.yml`; `Update e2e / windows` updates a debug 0.0.1
+to 0.0.2 through the installer (the app runs it as `/P /UPDATE /R`) and finds the installed
+app at 0.0.2. Not covered: SmartScreen, a Windows 10 (the runners are newer), a user
+without administrator rights, Pageant, the keyboard, the real update through the dialog.
+Note the Windows version (10 or 11) and whether the account is a standard user.
+
+- [ ] W1. **Download and SmartScreen.** In Edge or Chrome, download `TableMax_<v>_x64-setup.exe`
+  and `SHA256SUMS` of a published release as the README's Windows section says: the browser may
+  warn about an uncommon file (**Keep**); the PowerShell check prints `True`; running the
+  installer shows "Windows protected your PC" with **More info** and **Run anyway**. Compare
+  with the README's words and note any difference (the dialog's exact texts).
+- [ ] W2. **Install without administrator rights.** From a standard user account, or an
+  account that is not an administrator: no UAC prompt, TableMax in
+  `%LOCALAPPDATA%\TableMax`, a Start menu shortcut, and it starts. Settings → Apps → Installed
+  apps lists it with the version.
+- [ ] W3. **First launch.** The window shows within a few seconds, with TableMax's own title
+  bar and window buttons (the main window has no system decorations on Windows); no WebView2 installer ran if the machine already
+  had the runtime (note it if one did).
+- [ ] W4. **Credential Manager.** Save a connection with a password. Control Panel →
+  Credential Manager → Windows Credentials → Generic Credentials lists an entry named
+  `<connection id>:<kind>.dev.tablemax.app`. Delete the connection in TableMax: the entry is
+  gone.
+- [ ] W5. **SSH agent.** A tunnel with authentication **SSH agent**, three cases, to a host
+  you can reach with the key: (a) the OpenSSH Authentication Agent service started
+  (`Start-Service ssh-agent`, `ssh-add <key>`): connects; (b) the service stopped and Pageant
+  0.75 or later running with the key loaded, no `SSH_AUTH_SOCK`: connects (Pageant's pipe is
+  found on its own); a Pageant older than 0.75 alone: the error ends with "update it to
+  Pageant 0.75 or later"; (c) no agent at all: the error says "ssh agent not available
+  (tried: OpenSSH agent, Pageant)" (with `SSH_AUTH_SOCK` set to a pipe, it is listed first)
+  and TableMax does not offer a password in its place; (d) the service stopped and an agent
+  of yours on `\\.\pipe\openssh-ssh-agent` (1Password, Bitwarden, KeePassXC), no
+  `SSH_AUTH_SOCK`: connects.
+- [ ] W6. **AltGr in the editor.** On a keyboard layout with an AltGr key (German, French,
+  Polish…): in the SQL editor AltGr+E types `€` (or the layout's own character), `{`, `[`
+  and `\` can be typed; no editor shortcut fires. In a grid cell being edited the same keys
+  type their characters (a known limit: AltGr characters do not start type-to-edit in a cell
+  that is not being edited; double-click first).
+- [ ] W7. **A real update, N to N+1, in passive mode** (needs two releases with the update
+  feed). Install N, start it, **Check Now** → **Install Update** → **Restart to Update**: a
+  small installer window with a progress bar and no question appears (no UAC), TableMax closes
+  and comes back by itself as N+1 (the CI test saw the installer relaunch the app). Note how
+  long it took, whether a SmartScreen question came back, and that connections, tabs and saved passwords are intact.
+- [ ] W8. **Uninstall.** Settings → Apps → Installed apps → TableMax → Uninstall: the
+  uninstaller offers "Delete the application data"; without it `%APPDATA%\io.github.cemoche.tablemax\`
+  stays; the Credential Manager entries stay (as the README says).

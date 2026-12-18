@@ -9,10 +9,10 @@
 # Usage: MODE=enforce|warn bash scripts/check-advisories.sh rust|npm
 #   rust: cargo-deny (pinned by version and SHA-256, like gitleaks in ci.yml), RustSec,
 #         ignore list with reasons and dates in deny.toml; then the crates vendored under
-#         src-tauri/vendor, which cargo-deny skips (scripts/vendored-advisories.mjs, #619,
-#         until #671). Needs the runner's cargo and node.
-#   npm:  pnpm audit --prod (the lockfile alone), ignore list in package.json
-#         (pnpm.auditConfig.ignoreGhsas), pnpm must be on the PATH.
+#         src-tauri/vendor, which cargo-deny skips (scripts/vendored-advisories.mjs: bson,
+#         #619 until #671; mongodb, #770 until #777). Needs the runner's cargo and node.
+#   npm:  pnpm audit --prod (the lockfile alone), ignore list in pnpm-workspace.yaml
+#         (auditConfig.ignoreGhsas), pnpm must be on the PATH.
 # Needs no token.
 set -uo pipefail
 
@@ -57,10 +57,10 @@ rust() {
   return "$status"
 }
 
-# The crates copied under src-tauri/vendor (#619) are path dependencies: cargo-deny does not
+# The crates copied under src-tauri/vendor (#619, #770) are path dependencies: cargo-deny does not
 # match them against RustSec. scripts/vendored-advisories.mjs reads the database it just
 # fetched (default db-path, $CARGO_HOME/advisory-dbs) for advisories covering their version.
-# Goes away with the last vendored crate (#671).
+# Goes away with the last vendored crate (#671, #777).
 vendored() {
   local db out
   db="$(find "${CARGO_HOME:-$HOME/.cargo}/advisory-dbs" -mindepth 1 -maxdepth 1 -type d -name 'advisory-db-*' 2>/dev/null | head -n 1)"
@@ -85,7 +85,7 @@ npm() {
   echo "$out"
   if [[ $code -eq 0 ]]; then return 0; fi
   if grep -qE 'vulnerabilit(y|ies) found' <<<"$out"; then
-    bad "npm advisories" "pnpm audit --prod found vulnerabilities in pnpm-lock.yaml (see the log; fix them or list the GHSA ids in package.json pnpm.auditConfig with a reason and a date)"
+    bad "npm advisories" "pnpm audit --prod found vulnerabilities in pnpm-lock.yaml (see the log; fix them or list the GHSA ids in pnpm-workspace.yaml auditConfig with a reason and a date)"
   else
     bad "npm audit registry not reachable" "pnpm audit could not get an answer from the registry: rerun the job"
   fi

@@ -83,8 +83,8 @@ import type {
 } from "./types";
 import type { SessionSecurity, TlsState } from "./types";
 import { RESIZE_DIRECTIONS, type ResizeDirection } from "./types";
-import type { ExportRequest, TransferEvent, TransferStart } from "./types";
-import type { RepairNotice } from "./types";
+import type { CsvPick, ExportRequest, ImportRequest, TransferEvent, TransferStart } from "./types";
+import type { DataFolderNotice, RepairNotice } from "./types";
 import type {
   AlterOp,
   ColumnPatch,
@@ -95,6 +95,7 @@ import type {
   TableAction,
 } from "./types";
 import type { WindowReady } from "./types";
+import type { InstallMode, UpdateCheck, UpdateEvent, UpdateInfo, UpdateStatus } from "./types";
 
 // Literal fixtures copied from the Rust serde tests (value.rs, manager.rs).
 test("CellValue fixtures", () => {
@@ -316,6 +317,48 @@ test("DocExportRequest fixtures", () => {
   expect(formats.map((f) => f.kind)).toEqual(["jsonRelaxed", "jsonCanonical", "csv"]);
 });
 
+// transfer/import.rs ImportRequest and CsvPick: the same JSON as its Rust tests
+// requests_reject_unknown_fields and pick_serde_shape.
+test("ImportRequest and CsvPick fixtures", () => {
+  const request: ImportRequest = JSON.parse(
+    '{"options":{"delimiter":";","quote":"\\"","encoding":"windows1252","header":true},"nullText":"\\\\N","target":{"kind":"existing","object":{"schema":"public","name":"items"}},"mapping":[{"column":"id","field":0},{"column":"name","field":2}]}',
+  );
+  expect(request.options).toEqual({ delimiter: ";", quote: '"', encoding: "windows1252", header: true });
+  expect(request.nullText).toBe("\\N");
+  expect(request.target).toEqual({ kind: "existing", object: { schema: "public", name: "items" } });
+  expect(request.mapping[1]).toEqual({ column: "name", field: 2 });
+  const pick: CsvPick = JSON.parse(
+    '{"importId":"i","fileName":"items.csv","encodingCertain":true,"preview":{"options":{"delimiter":",","quote":"\\"","encoding":"utf8","header":true},"headers":["id"],"rows":[["1"]],"lines":[2],"sizeBytes":5,"headerIssues":[],"problem":null,"truncated":false,"inferred":["integer"]}}',
+  );
+  expect(Object.keys(pick)).toEqual(["importId", "fileName", "encodingCertain", "preview"]);
+  expect(Object.keys(pick.preview)).toEqual([
+    "options",
+    "headers",
+    "rows",
+    "lines",
+    "sizeBytes",
+    "headerIssues",
+    "problem",
+    "truncated",
+    "inferred",
+  ]);
+  expect(pick.preview.lines).toEqual([2]);
+  expect(pick.preview.inferred).toEqual(["integer"]);
+  // transfer/import.rs new_table_requests: a new table.
+  const created: ImportRequest = JSON.parse(
+    '{"options":{"delimiter":",","quote":"\\"","encoding":"utf8","header":true},"nullText":"","target":{"kind":"new","object":{"schema":"public","name":"people"},"columns":[{"name":"name","typeSql":"text"},{"name":"age","typeSql":"integer"}],"idColumn":true},"mapping":[{"column":"name","field":0},{"column":"age","field":1}]}',
+  );
+  expect(created.target).toEqual({
+    kind: "new",
+    object: { schema: "public", name: "people" },
+    columns: [
+      { name: "name", typeSql: "text" },
+      { name: "age", typeSql: "integer" },
+    ],
+    idColumn: true,
+  });
+});
+
 // transfer/export.rs ExportRequest: the same JSON as its Rust test request_shapes.
 test("ExportRequest fixtures", () => {
   const requests: ExportRequest[] = [
@@ -328,8 +371,17 @@ test("ExportRequest fixtures", () => {
     JSON.parse(
       '{"source":{"kind":"rows","object":{"schema":"app","name":"items"},"columns":["id"],"keys":[[["id",{"t":"int","v":1}]],[["id",{"t":"int","v":2}]]]},"format":{"kind":"sql","table":null,"rowsPerStatement":100,"dropTable":true,"createTable":true}}',
     ),
+    JSON.parse(
+      '{"source":{"kind":"sqlResult","sessionId":"s1","sql":"SELECT id, name FROM items","columns":[1,0]},"format":{"kind":"sql","table":{"schema":null,"name":"copy"},"rowsPerStatement":50,"dropTable":false,"createTable":false}}',
+    ),
   ];
-  const [table, page, rows] = requests;
+  const [table, page, rows, result] = requests;
+  if (result.source.kind === "sqlResult")
+    expect([result.source.sessionId, result.source.sql, result.source.columns]).toEqual([
+      "s1",
+      "SELECT id, name FROM items",
+      [1, 0],
+    ]);
   if (table.source.kind === "table") expect(table.source.sort).toEqual(["name", "desc"]);
   if (table.format.kind === "csv") expect([table.format.delimiter, table.format.nullText]).toEqual([";", "\\N"]);
   if (page.source.kind === "page") expect(page.source.request.offset).toBe(600);
@@ -339,18 +391,21 @@ test("ExportRequest fixtures", () => {
     ["table", "csv"],
     ["page", "json"],
     ["rows", "sql"],
+    ["sqlResult", "sql"],
   ]);
 });
 
 test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
   const info: WorkspaceInfo = JSON.parse(
     '{"workspaceId":"w","connectionId":"c","dialect":"sqlite","serverVersion":"3","database":null,' +
-      '"security":{"tls":"notApplicable","sshTunnel":false},' +
+      '"security":{"tls":"notApplicable","sshTunnel":false},"target":"0f3a",' +
       '"capabilities":{"keyValue":false,"sqlEditor":true,"gridEditing":true,"routines":true,"ddl":true,"foreignKeys":true,' +
       '"documents":false,"databaseSwitch":false,"throughput":false,"structureEditing":false,"boards":false,"diagrams":false,' +
       '"users":false,"processes":false}}',
   );
   expect(info.dialect).toBe("sqlite");
+  // #768: the opaque target a table tab records and sends back with its commits.
+  expect(info.target).toBe("0f3a");
   const caps: Capabilities = info.capabilities;
   expect(caps).toEqual({
     keyValue: false,
@@ -402,6 +457,14 @@ test("RepairNotice: connection names only (store::RepairNotice, #483)", () => {
   const n: RepairNotice = JSON.parse('{"repaired":["Prod"],"check":[],"rebuilt":[{"name":"Prod","host":"db.example.com"}]}');
   expect(Object.keys(n).sort()).toEqual(["check", "rebuilt", "repaired"]);
   expect(Object.keys(n.rebuilt[0]).sort()).toEqual(["host", "name"]);
+});
+
+test("DataFolderNotice: problem and folder (store::DataFolderNotice, #593)", () => {
+  // Literal JSON as store::data_folder serialises it (`notice_serde_shape`).
+  const n: DataFolderNotice = JSON.parse('{"problem":"diskFull","folder":"/home/demo/.local/share/app"}');
+  expect(Object.keys(n).sort()).toEqual(["folder", "problem"]);
+  const problems: DataFolderNotice["problem"][] = ["readOnly", "diskFull", "locked", "unreadable", "damaged"];
+  expect(problems).toContain(n.problem);
 });
 
 // Literal JSON of ConnectionConfig with SSL and SSH, as store.rs serialises it
@@ -467,8 +530,12 @@ test("TableInfo", () => {
       "definition":null,"owner":null}],
     "foreignKeys":[{"name":"f","columns":["parent_id"],"refSchema":null,"refTable":"parent",
       "refColumns":["id"],"onUpdate":"NO ACTION","onDelete":"CASCADE"}],
-    "rowKey":["id"],"hasRowid":false
+    "rowKey":["id"],"hasRowid":false,"identity":"16384"
   }`);
+  expect(t.identity).toBe("16384");
+  // driver/query.rs TablePage: the rows, flattened, and the table's identity read just before them (#791).
+  const page: ResultSet = JSON.parse('{"columns":[],"rows":[],"truncated":false,"tableIdentity":"16384"}');
+  expect(page.tableIdentity).toBe("16384");
   expect(t.columns[0].baseType).toBe("numeric");
   expect(t.columns.map((c) => c.binary)).toEqual([false, true]);
   expect(t.foreignKeys[0].onDelete).toBe("CASCADE");
@@ -527,7 +594,8 @@ test("Settings", () => {
   const s: Settings = JSON.parse(`{
     "version":1,"theme":"dark","editorFontFamily":"","editorFontSize":13,"pageSize":300,
     "exactCountThreshold":500000,"autoLimitDefault":false,"autoLimitValue":1000,
-    "keymap":{"run":"Mod-Enter"},"interfaceScale":1.15,"dataFontSize":14,"useSystemTitleBar":true
+    "keymap":{"run":"Mod-Enter"},"interfaceScale":1.15,"dataFontSize":14,"useSystemTitleBar":true,
+    "updateCheck":"auto"
   }`);
   expect(s.theme).toBe("dark");
   expect(s.keymap.run).toBe("Mod-Enter");
@@ -545,9 +613,40 @@ test("Settings", () => {
     "keymap",
     "pageSize",
     "theme",
+    "updateCheck",
     "useSystemTitleBar",
     "version",
   ]);
+  expect(s.updateCheck).toBe("auto");
+});
+
+// updates.rs UpdateStatus, UpdateInfo, InstallMode, UpdateEvent (updates::tests::wire_shapes).
+test("Updates", () => {
+  const policies: UpdateCheck[] = JSON.parse('["ask","auto","off"]');
+  expect(policies).toHaveLength(3);
+  const status: UpdateStatus = JSON.parse('{"policy":"ask","lastCheck":5,"askNow":true,"currentVersion":"0.2.0"}');
+  expect(Object.keys(status).sort()).toEqual(["askNow", "currentVersion", "lastCheck", "policy"]);
+  expect(status.askNow).toBe(true);
+  const info: UpdateInfo = JSON.parse(`{"version":"0.3.0","currentVersion":"0.2.0","date":null,"notes":"n",
+    "install":{"kind":"downloadPage","url":"https://github.com/Cemoche/tablemax/releases/tag/v0.3.0"}}`);
+  expect(Object.keys(info).sort()).toEqual(["currentVersion", "date", "install", "notes", "version"]);
+  const modes: InstallMode[] = [
+    JSON.parse('{"kind":"inPlace"}'),
+    info.install,
+    JSON.parse('{"kind":"unsupported","reason":"r"}'),
+  ];
+  const describe = (m: InstallMode) => (m.kind === "downloadPage" ? m.url : m.kind === "unsupported" ? m.reason : m.kind);
+  expect(modes.map(describe)).toEqual(["inPlace", "https://github.com/Cemoche/tablemax/releases/tag/v0.3.0", "r"]);
+  const events: UpdateEvent[] = [
+    JSON.parse('{"event":"progress","data":{"downloaded":300000,"total":600100}}'),
+    JSON.parse('{"event":"progress","data":{"downloaded":5,"total":null}}'),
+    JSON.parse('{"event":"ready"}'),
+    JSON.parse('{"event":"failed","data":{"error":{"kind":"connection","message":"x"}}}'),
+    JSON.parse('{"event":"cancelled"}'),
+  ];
+  const label = (e: UpdateEvent) =>
+    e.event === "progress" ? `${e.data.downloaded}/${e.data.total}` : e.event === "failed" ? e.data.error.kind : e.event;
+  expect(events.map(label)).toEqual(["300000/600100", "5/null", "ready", "connection", "cancelled"]);
 });
 
 // store.rs SafeMode and ConnectionConfig.safeMode (safety.rs serde_names), error.rs
@@ -704,8 +803,8 @@ test("sql_server_shapes", () => {
   const dialects: Record<Dialect, true> = { postgres: true, mySql: true, sqlite: true, sqlServer: true, clickHouse: true };
   expect(Object.keys(kinds)).toContain("sqlServer");
   expect(Object.keys(dialects)).toContain("sqlServer");
-  const flags: AppFlags = JSON.parse('{"mongodb":false,"sqlserver":true}');
-  expect(flags).toEqual({ mongodb: false, sqlserver: true });
+  const flags: AppFlags = JSON.parse('{"sqlserver":true}');
+  expect(flags).toEqual({ sqlserver: true });
 });
 
 // Literal JSON as store.rs (MongoSettings) and flags.rs (AppFlags) serialise it.
@@ -722,13 +821,14 @@ test("MongoDB connection settings and app flags", () => {
   expect(c.kind).toBe("mongoDb");
   expect(c.mongo?.authMechanism).toBe("scramSha256");
   expect(c.mongo?.options[0]).toEqual(["appName", "tm"]);
-  const flags: AppFlags = JSON.parse('{"mongodb":false,"clickhouse":true}');
-  expect(flags.mongodb).toBe(false);
+  const flags: AppFlags = JSON.parse('{"sqlserver":false,"redis":false,"clickhouse":true}');
   expect(flags.clickhouse).toBe(true);
+  // MongoDB is not a flag since #76 (flags.rs `mongodb_is_not_a_flag`).
+  expect(Object.keys(flags)).not.toContain("mongodb");
   // Every flag is required: a missing one is a type error, not `undefined` at run time.
   // @ts-expect-error the other flags are missing
-  const partial: AppFlags = { mongodb: false };
-  expect(partial.mongodb).toBe(false);
+  const partial: AppFlags = { clickhouse: false };
+  expect(partial.clickhouse).toBe(false);
 });
 
 // commands.rs ResizeDirection (window_start_resize; resize_direction_serde on the Rust side).
@@ -775,7 +875,7 @@ test("Redis driver kind, capabilities, settings and app flags", () => {
   expect(c.kind).toBe(kind);
   const settings: RedisSettings | null | undefined = c.redis;
   expect(settings).toEqual({ separator: "/" });
-  const flags: AppFlags = JSON.parse('{"mongodb":false,"redis":true}');
+  const flags: AppFlags = JSON.parse('{"redis":true}');
   expect(flags.redis).toBe(true);
 });
 
@@ -897,7 +997,7 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
       {"kind":"valuesConverted","columns":["c"]},
       {"kind":"constraintsAffected","names":["t_f_fkey","t_f_check"]},
       {"kind":"sequenceTypeKept","column":"id","sequence":"t_id_seq","typeName":"integer"},
-      {"kind":"constraintDropped","index":"t_a_key","constraint":"t_a_key","exclusion":false}
+      {"kind":"constraintDropped","index":"t_a_key","constraint":"t_a_key","exclusion":false,"partitions":3}
     ]
   }`);
   expect(preview.statements).toEqual([`ALTER TABLE "t" DROP COLUMN "f"`]);
@@ -924,7 +1024,7 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
   ]);
   const dropped = notes[6];
   if (dropped.kind === "constraintDropped") {
-    expect([dropped.index, dropped.constraint, dropped.exclusion]).toEqual(["t_a_key", "t_a_key", false]);
+    expect([dropped.index, dropped.constraint, dropped.exclusion, dropped.partitions]).toEqual(["t_a_key", "t_a_key", false, 3]);
   }
   const failed: StructureOutcome = JSON.parse(
     '{"applied":false,"failedIndex":1,"error":{"kind":"query","message":"boom"},"committed":0}',
@@ -933,6 +1033,15 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
   expect(failed.error?.kind).toBe("query");
   const done: StructureOutcome = JSON.parse('{"applied":true,"failedIndex":null,"error":null,"committed":0}');
   expect(done).toEqual({ applied: true, failedIndex: null, error: null, committed: 0 });
+});
+
+// error.rs host_is_serialized_only_when_set (the same literal JSON).
+test("a changed host key carries the offending known_hosts line", () => {
+  const e: AppError = JSON.parse(
+    '{"kind":"hostKeyChanged","message":"SHA256:x","host":"db.example:22","offending":"/home/demo/.ssh/known_hosts:3"}',
+  );
+  expect(Object.keys(e).sort()).toEqual(["host", "kind", "message", "offending"]);
+  expect(e.offending).toBe("/home/demo/.ssh/known_hosts:3");
 });
 
 // manager.rs structure_refusals_name_nothing_and_keep_their_wire_shape (the same literal JSON).

@@ -15,6 +15,7 @@ use crate::driver::catalog::{Catalog, DbRoutine};
 use crate::driver::ddl::{AlterOp, StructureOutcome, StructurePreview};
 use crate::driver::dml::{ApplyOutcome, RowChange, RowKey};
 use crate::driver::graph::SchemaGraph;
+use crate::driver::keyvalue::{DbKeyspace, KeyInfo, KeyScan, KeyScanPage};
 use crate::driver::meta::TableInfo;
 use crate::driver::mongo::bson_value::DocFormat;
 use crate::driver::mongo::explain::ExplainResult;
@@ -26,14 +27,17 @@ use crate::driver::{DbObject, ObjectRef, PageRequest, RowCount};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::history::HistoryEntry;
 use crate::import::{ImportPreview, ImportResult};
-use crate::manager::{ExecEvent, SessionManager, WorkspaceInfo};
+use crate::manager::{ExecEvent, SessionManager, TabPlace, WorkspaceInfo};
 use crate::mongo_queries::SavedMongoQuery;
 use crate::saved_queries::SavedQuery;
-use crate::settings::{self, Settings};
+use crate::settings::{self, Settings, UpdateCheck};
+use crate::updates::{self, UpdateEvent, UpdateInfo, UpdateManager, UpdateStatus};
 use crate::store::ConnectionConfig;
 use crate::traffic::Throughput;
 use crate::transfer::documents::{self, DocExportRequest};
+use crate::transfer::csv_in::{CsvPreview, CsvReadOptions};
 use crate::transfer::export::{self, ExportRequest};
+use crate::transfer::import;
 use crate::transfer::{EventSink, TransferEvent, TransferStart, dialog};
 use crate::value::CellValue;
 
@@ -50,6 +54,13 @@ pub async fn connections_repair_notice(
     state: State<'_, SessionManager>,
 ) -> AppResult<crate::store::RepairNotice> {
     state.repair_notice().await
+}
+
+/// The notice of a data folder that could not be written at start (#593): `None` when it is
+/// writable; the same answer every time it is asked.
+#[tauri::command]
+pub fn data_folder_notice(state: State<'_, SessionManager>) -> Option<crate::store::DataFolderNotice> {
+    state.data_folder_notice()
 }
 
 #[tauri::command]
@@ -215,7 +226,7 @@ async fn pick_file(app: &AppHandle, purpose: FilePurpose) -> AppResult<Option<St
     }
     let picked = tokio::task::spawn_blocking(move || dialog.blocking_pick_file())
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
+        .map_err(AppError::from)?;
     picked
         .map(|p| {
             p.into_path()
@@ -305,7 +316,7 @@ pub async fn table_count(
     let path = settings_path(&app)?;
     let settings = tokio::task::spawn_blocking(move || settings::load(&path))
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
+        .map_err(AppError::from)?;
     state
         .table_count_with_id(
             &workspace_id,
@@ -363,7 +374,7 @@ pub async fn documents_filter_with(
         crate::driver::mongo::input::filter_with(&filter, &path, &value)
     })
     .await
-    .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+    .map_err(AppError::from)?
 }
 
 /// One page of a collection or view of documents: `limit` documents from `offset` of what
@@ -404,7 +415,7 @@ pub async fn documents_count(
     let path = settings_path(&app)?;
     let settings = tokio::task::spawn_blocking(move || settings::load(&path))
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
+        .map_err(AppError::from)?;
     state
         .documents_count(
             &workspace_id,
@@ -423,6 +434,48 @@ pub async fn documents_fields(
     object: ObjectRef,
 ) -> AppResult<Vec<String>> {
     state.documents_fields(&workspace_id, &object).await
+}
+
+/// The logical databases of a key-value workspace (`db0`…) and their key counts.
+#[tauri::command]
+pub async fn keyspace_list(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+) -> AppResult<Vec<DbKeyspace>> {
+    state.keyspace_list(&workspace_id).await
+}
+
+/// One bounded `SCAN` step of `schema` (`db<n>`): go on with the page's cursor until
+/// `"0"`. Never `KEYS`.
+#[tauri::command]
+pub async fn keys_scan(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    schema: String,
+    scan: KeyScan,
+) -> AppResult<KeyScanPage> {
+    state.keys_scan(&workspace_id, &schema, &scan).await
+}
+
+/// Type, TTL, size, encoding and memory of a key (`object.name`: the escaped key).
+#[tauri::command]
+pub async fn key_info(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    object: ObjectRef,
+) -> AppResult<KeyInfo> {
+    state.key_info(&workspace_id, &object).await
+}
+
+/// Deletes one key (`UNLINK`) under safe mode; `false` when it did not exist.
+#[tauri::command]
+pub async fn key_delete(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    object: ObjectRef,
+    confirmed: bool,
+) -> AppResult<bool> {
+    state.key_delete(&workspace_id, &object, confirmed).await
 }
 
 /// The whole document whose `_id` is `id` (canonical Extended JSON, as a page's `ids`
@@ -595,32 +648,52 @@ pub async fn table_ddl(
 
 /// One SQL text per change, values as escaped literals: for display, never executed.
 /// `Invalid` "change <index>: …" (0-based) for the first change that cannot be built.
+/// `tab`: where the table tab was opened (`WorkspaceInfo.database` and `.target` then);
+/// `Invalid` (`manager::TAB_ON_OTHER_DATABASE`) when the workspace switched to another
+/// database since, (`manager::TAB_ON_OTHER_TARGET`) when it reaches another server now (#768).
 #[tauri::command]
 pub async fn changes_preview(
     state: State<'_, SessionManager>,
     workspace_id: String,
+    tab: TabPlace,
     object: ObjectRef,
     changes: Vec<RowChange>,
 ) -> AppResult<Vec<String>> {
     state
-        .changes_preview(&workspace_id, &object, &changes)
+        .changes_preview_on(&workspace_id, &tab, &object, &changes)
         .await
 }
 
 /// All changes in one transaction on the browse connection (all or nothing). Without
 /// `confirmed`, refused with `ConfirmationRequired` on a connection whose safe mode wants
 /// writes confirmed (nothing built or run); `Invalid` while another commit of the
-/// workspace runs.
+/// workspace runs. `tab`: where the table tab was opened; `Invalid`
+/// (`manager::TAB_ON_OTHER_DATABASE`, nothing built or run) when the workspace switched to
+/// another database since, where the connection switches database (#725), and
+/// (`manager::TAB_ON_OTHER_TARGET`) when it reaches another server now (#768). `identity`:
+/// the `TableInfo.identity` the tab read when its changes began; `Invalid`
+/// (`dml::TABLE_REPLACED`, nothing written) when the table is no longer that one (#791), and
+/// (`dml::SERVER_CHANGED`) when the connection reaches another server, or another SQLite
+/// file, than the one it was read on (the server identity it carries, #790).
 #[tauri::command]
 pub async fn changes_apply(
     state: State<'_, SessionManager>,
     workspace_id: String,
+    tab: TabPlace,
     object: ObjectRef,
     changes: Vec<RowChange>,
     confirmed: bool,
+    identity: Option<String>,
 ) -> AppResult<ApplyOutcome> {
     state
-        .changes_apply(&workspace_id, &object, &changes, confirmed)
+        .changes_apply_on(
+            &workspace_id,
+            &tab,
+            &object,
+            &changes,
+            confirmed,
+            identity.as_deref(),
+        )
         .await
 }
 
@@ -635,15 +708,18 @@ pub async fn changes_cancel(
 
 /// The exact SQL a structure commit of `ops` would run on the table as it is now, planned
 /// by the backend; never executed. `Invalid` "change <index>: …" (0-based) for the first
-/// change that does not apply.
+/// change that does not apply. `tab`: as for `changes_preview`.
 #[tauri::command]
 pub async fn structure_preview(
     state: State<'_, SessionManager>,
     workspace_id: String,
+    tab: TabPlace,
     object: ObjectRef,
     ops: Vec<AlterOp>,
 ) -> AppResult<StructurePreview> {
-    state.structure_preview(&workspace_id, &object, &ops).await
+    state
+        .structure_preview_on(&workspace_id, &tab, &object, &ops)
+        .await
 }
 
 /// Plans `ops` again on the table as it is now and runs them on the browse connection.
@@ -654,18 +730,27 @@ pub async fn structure_preview(
 /// nothing runs. Required with `confirmed`; accepted absent otherwise for now (the commit
 /// then runs unchecked against what was shown), until the Structure view's panel always
 /// sends it (Task 13) and it becomes mandatory. `Invalid` while another commit of the
-/// workspace runs or while it reconnects; cancelled by `changes_cancel`.
+/// workspace runs, while it reconnects or switches database; cancelled by `changes_cancel`.
+/// `tab`: as for `changes_apply` (nothing read or run for another database or server).
 #[tauri::command]
 pub async fn structure_apply(
     state: State<'_, SessionManager>,
     workspace_id: String,
+    tab: TabPlace,
     object: ObjectRef,
     ops: Vec<AlterOp>,
     confirmed: bool,
     approved: Option<StructurePreview>,
 ) -> AppResult<StructureOutcome> {
     state
-        .structure_apply(&workspace_id, &object, &ops, confirmed, approved.as_ref())
+        .structure_apply_on(
+            &workspace_id,
+            &tab,
+            &object,
+            &ops,
+            confirmed,
+            approved.as_ref(),
+        )
         .await
 }
 
@@ -764,9 +849,89 @@ pub async fn export_start(
         // A closed webview just drops the event; the job still ends and cleans up.
         let _ = on_event.send(event);
     });
-    export::start_export(&state, &workspace_id, request, database, target, sink)
+    export::start_export(&state, &workspace_id, request, database, confirmed, target, sink)
         .await
         .map(Some)
+}
+
+/// Opens the native open dialog (from Rust: no path ever comes from the webview) for a CSV
+/// file to import into a table of `workspace_id`, and previews it with the detected
+/// options. The path stays in the backend behind `importId`, usable by this workspace's
+/// window only, for `transfer::jobs::PICK_TTL`. Refused before the dialog when the
+/// connection cannot import; `None` when the dialog is cancelled.
+#[tauri::command]
+pub async fn import_csv_pick(
+    app: AppHandle,
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+) -> AppResult<Option<import::CsvPick>> {
+    let dialect = import::check_workspace(&state, &workspace_id).await?;
+    // The database the file is picked on: the preview, the confirmation and the import
+    // are refused once the workspace is on another one.
+    let database = state.workspace_database_name(&workspace_id)?;
+    let Some(path) = dialog::pick_open(&app).await? else {
+        return Ok(None);
+    };
+    import::pick_preview(&state.transfers(), &workspace_id, dialect, database, path)
+        .await
+        .map(Some)
+}
+
+/// The preview of the picked file read with `options`. `NotFound` when the pick expired.
+#[tauri::command]
+pub async fn import_csv_preview(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    import_id: String,
+    options: CsvReadOptions,
+) -> AppResult<CsvPreview> {
+    let dialect = import::check_workspace(&state, &workspace_id).await?;
+    import::preview_again(&state.transfers(), &workspace_id, dialect, &import_id, options).await
+}
+
+/// The SQL the import's confirmation shows: its first `INSERT` (the file's first record),
+/// then a comment for the other rows. For display only.
+#[tauri::command]
+pub async fn import_csv_sql_preview(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    import_id: String,
+    request: import::ImportRequest,
+) -> AppResult<Vec<String>> {
+    import::sql_preview(&state, &workspace_id, &import_id, &request).await
+}
+
+/// Imports the picked file into a table, in one transaction on the job's own connection.
+/// Refused before anything when the request is invalid, and with `ConfirmationRequired`
+/// (`"0"`) on a connection whose safe mode confirms writes unless `confirmed`. Otherwise the
+/// job has started: its events arrive on `on_event`, and `transfer_cancel(jobId)` stops it
+/// (nothing written).
+#[tauri::command]
+pub async fn import_csv_start(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    import_id: String,
+    request: import::ImportRequest,
+    confirmed: bool,
+    on_event: Channel<TransferEvent>,
+) -> AppResult<TransferStart> {
+    let sink: EventSink = Arc::new(move |event| {
+        // A closed webview just drops the event; the job still ends and cleans up.
+        let _ = on_event.send(event);
+    });
+    import::start_import(&state, &workspace_id, &import_id, request, confirmed, sink).await
+}
+
+/// Forgets the picked file (the import window closed without importing). An unknown or
+/// expired id is a no-op.
+#[tauri::command]
+pub async fn import_csv_discard(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    import_id: String,
+) -> AppResult<()> {
+    import::discard(&state.transfers(), &workspace_id, &import_id);
+    Ok(())
 }
 
 /// Refuses diagram commands while they are experimental (`enabled` is
@@ -879,7 +1044,7 @@ pub async fn settings_get(app: AppHandle) -> AppResult<Settings> {
     let path = settings_path(&app)?;
     tokio::task::spawn_blocking(move || settings::load(&path))
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))
+        .map_err(AppError::from)
 }
 
 /// Saves the settings and returns the stored value (out-of-range numbers clamped, an
@@ -894,13 +1059,101 @@ pub async fn settings_set(app: AppHandle, settings: Settings) -> AppResult<Setti
         Ok(clamped)
     })
     .await
-    .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+    .map_err(AppError::from)?
 }
 
 /// The app version, from the package info.
 #[tauri::command]
 pub fn app_version(app: AppHandle) -> String {
     app.package_info().version.to_string()
+}
+
+// ---- Updates (updates.rs): the plugin is called from Rust only ----
+
+/// The update policy saved in the settings.
+async fn update_policy(app: &AppHandle) -> AppResult<UpdateCheck> {
+    let path = settings_path(app)?;
+    Ok(tokio::task::spawn_blocking(move || settings::load(&path).update_check).await?)
+}
+
+/// The policy, the last check, whether to ask about automatic checks now, the running
+/// version. No request is made.
+#[tauri::command]
+pub async fn update_status(app: AppHandle, updates: State<'_, Arc<UpdateManager>>) -> AppResult<UpdateStatus> {
+    let policy = update_policy(&app).await?;
+    Ok(updates.status(policy).await)
+}
+
+/// `manual`: the user asked ("Check Now"): reads the manifest whatever the policy, a
+/// failure rejects with `connection`, a skipped version is returned. Otherwise only when
+/// an automatic check is due (policy `auto`, last check a day old): no request under
+/// `ask` or `off`, failures logged, `null`. `null` also when TableMax is up to date.
+#[tauri::command]
+pub async fn update_check(
+    app: AppHandle,
+    updates: State<'_, Arc<UpdateManager>>,
+    manual: bool,
+) -> AppResult<Option<UpdateInfo>> {
+    if manual {
+        return updates.check(true, updates::now_ms()).await;
+    }
+    let policy = update_policy(&app).await?;
+    Ok(updates.auto_check(policy, updates::now_ms()).await)
+}
+
+/// Downloads the update the last check found (an install that updates in place only),
+/// verified against the public key before it is kept; events on `on_event`. Resolves after
+/// the last one (`ready`, `failed` or `cancelled`); rejects with `invalid` (no event) when
+/// there is nothing to download or a download runs.
+#[tauri::command]
+pub async fn update_download(updates: State<'_, Arc<UpdateManager>>, on_event: Channel<UpdateEvent>) -> AppResult<()> {
+    updates
+        .download(move |event| {
+            // A closed webview just drops the event.
+            let _ = on_event.send(event);
+        })
+        .await
+}
+
+/// Stops the running update download (it reports `cancelled`); nothing when none runs.
+#[tauri::command]
+pub fn update_cancel(updates: State<'_, Arc<UpdateManager>>) {
+    updates.cancel();
+}
+
+/// Installs the downloaded update (its signature checked again), then restarts the app on
+/// Linux and macOS; on Windows the installer closes the app and starts it again. Rejects
+/// with `invalid` when no update is downloaded or this install cannot update itself. The
+/// page warns about pending work and flushes its session before it calls this. On Windows
+/// the running transfers are shut down (part files removed) right before the installer
+/// starts, as an exit would.
+#[tauri::command]
+pub async fn update_install(app: AppHandle, updates: State<'_, Arc<UpdateManager>>) -> AppResult<()> {
+    let updates = Arc::clone(&updates);
+    let before = app.clone();
+    tokio::task::spawn_blocking(move || {
+        updates.install(move || {
+            // Windows: the installer ends the process with `exit(0)`, without `RunEvent::Exit`
+            // (`lib::on_run_event`): no partial export file may outlive the app.
+            if cfg!(windows)
+                && let Some(manager) = before.try_state::<SessionManager>()
+            {
+                manager.transfers().shutdown();
+            }
+        })
+    })
+    .await??;
+    #[cfg(not(windows))]
+    app.request_restart();
+    #[cfg(windows)]
+    let _ = app;
+    Ok(())
+}
+
+/// Automatic checks no longer announce `version` (a manual check still shows it).
+#[tauri::command]
+pub async fn update_skip(updates: State<'_, Arc<UpdateManager>>, version: String) -> AppResult<()> {
+    updates.skip(version).await
 }
 
 /// Sets the title of the calling window (`TableMax — <connection> [PROD]`). Done here
@@ -972,15 +1225,33 @@ pub struct WindowReady {
 /// The page of the calling window loaded: it holds nothing yet, so whatever the backend
 /// still holds for that window was opened by a page that is gone (a reload, a crashed
 /// webview) and is closed first: workspaces, SQL sessions, transfers, tunnels. Call it
-/// once per page load, before anything opens a workspace.
+/// once per page load, before anything opens a workspace (`src/lib/pageLoad.ts`). The
+/// backend already released the window when the new page started (`lib.rs`,
+/// `on_page_load`), so this closes only what the gone page's last requests opened after
+/// that; it is also how the page learns its window.
 #[tauri::command]
 pub async fn window_ready(
     window: tauri::Window,
     state: State<'_, SessionManager>,
 ) -> AppResult<WindowReady> {
+    // First: the window was built hidden and shows now that its page runs (#804), not after
+    // the closes below.
+    crate::window_show::page_ready(&window);
+    // From now on a close of this window waits for its page or its user, never closed unasked
+    // by the short fallback (#795).
+    if let Some(gate) = window.try_state::<crate::close_gate::CloseGate>() {
+        gate.page_script_started(window.label());
+    }
     // Every close is attempted and bounded; a failed one has nobody left to be shown to,
     // and its workspace is out of the manager either way.
     let _ = state.close_owned_by(window.label()).await;
+    // The page script runs and its calls arrive (not more: `main.tsx` sends this before React
+    // mounts). A smoke test reads it to tell a blank webview from a page that did not answer
+    // its close request (#607).
+    crate::stderr::notice(&crate::close_gate::page_script_notice(
+        window.label(),
+        crate::close_gate::since_app_start(),
+    ));
     Ok(WindowReady {
         label: window.label().to_string(),
         open_connection: None,
@@ -1284,23 +1555,60 @@ pub fn window_frame_scripts(frame: WindowFrame) -> Vec<String> {
 
 /// Builds a window from `config`, its page told which frame it has (`window_frame_scripts`).
 /// Every window goes through here, so none shows two title bars or none at all (#153), nor
-/// our window buttons beside the traffic lights (#158).
+/// our window buttons beside the traffic lights (#158), and none navigates away from the
+/// app's page nor opens another window (`navigation`, #748; refusals logged). It is built
+/// hidden and shown when its page script reports in (`window_ready`), or by the fallback
+/// with a frame that can be closed (`window_show`, #804): never a white frameless window
+/// without a close button.
 pub fn build_window<R: tauri::Runtime, M: Manager<R>>(
     manager: &M,
     config: &tauri::utils::config::WindowConfig,
 ) -> tauri::Result<tauri::WebviewWindow<R>> {
-    let mut builder = tauri::WebviewWindowBuilder::from_config(manager, config)?;
-    for script in window_frame_scripts(window_frame(config, cfg!(target_os = "macos"))) {
+    build_window_watched(manager, config, std::sync::Arc::new(crate::navigation::log_refusal))
+}
+
+/// [`build_window`], with `watch` told every navigation decision of the window (the
+/// real-runtime test records them; `build_window` logs the refusals).
+pub fn build_window_watched<R: tauri::Runtime, M: Manager<R>>(
+    manager: &M,
+    config: &tauri::utils::config::WindowConfig,
+    watch: crate::navigation::Watcher,
+) -> tauri::Result<tauri::WebviewWindow<R>> {
+    let mut config = config.clone();
+    // Without the gate (an app that does not manage it) nothing would ever show the window:
+    // it is then built as configured.
+    let gate = manager.try_state::<crate::window_show::ShowGate>();
+    if let Some(gate) = &gate {
+        config.visible = false;
+        // Before the build: the page may report in before `build` returns.
+        gate.created(&config.label, window_frame(&config, cfg!(target_os = "macos")) == WindowFrame::Frameless);
+    }
+    let origins = crate::navigation::AppOrigins::for_window(manager.config(), &config);
+    let mut builder = tauri::WebviewWindowBuilder::from_config(manager, &config)?;
+    for script in window_frame_scripts(window_frame(&config, cfg!(target_os = "macos"))) {
         builder = builder.initialization_script(script);
     }
-    builder.build()
+    match crate::navigation::guard(builder, origins, watch).build() {
+        Ok(window) => {
+            if gate.is_some() {
+                crate::window_show::arm_fallback(manager.app_handle(), &config.label);
+            }
+            Ok(window)
+        }
+        Err(e) => {
+            if let Some(gate) = &gate {
+                gate.forget(&config.label);
+            }
+            Err(e)
+        }
+    }
 }
 
 /// At startup, before the page shows: the saved interface size (no visible zoom jump; the
 /// frontend still applies later changes with `window_set_zoom`).
 pub fn apply_window_zoom(window: &tauri::WebviewWindow, settings: &Settings) {
     if let Err(e) = window.set_zoom(f64::from(settings::clamp_interface_scale(settings.interface_scale))) {
-        eprintln!("tablemax: could not apply the interface size: {e}");
+        crate::stderr::notice(&format!("tablemax: could not apply the interface size: {e}"));
     }
 }
 
