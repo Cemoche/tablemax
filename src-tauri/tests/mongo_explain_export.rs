@@ -854,18 +854,81 @@ async fn export_cancelled_before_its_cursor_leaves_no_cursor() {
 }
 
 /// A replica set started on demand (#915), without authentication:
-/// `TABLEMAX_TEST_MONGO_RS` = `<set name>/<host:port>,<host:port>,…`. Absent: `None`, with a
-/// message (the test skips; the test stack has no replica set).
+/// `TABLEMAX_TEST_MONGO_RS` = `<set name>/<host:port>,<host:port>,…`. Unset or empty: `None`,
+/// with a message (the test skips; the test stack has no replica set). Set to anything else
+/// that is not of that shape: a panic, so a run that asked for the replica set never passes
+/// without it.
 fn mongo_rs() -> Option<(String, Vec<String>)> {
-    let raw = std::env::var("TABLEMAX_TEST_MONGO_RS").unwrap_or_default();
-    let Some((set, hosts)) = raw.split_once('/') else {
+    mongo_rs_from(std::env::var("TABLEMAX_TEST_MONGO_RS").ok().as_deref())
+}
+
+fn mongo_rs_from(raw: Option<&str>) -> Option<(String, Vec<String>)> {
+    let raw = raw.unwrap_or_default().trim();
+    if raw.is_empty() {
         eprintln!(
             "skipped: TABLEMAX_TEST_MONGO_RS is not set (a replica set started by hand, \
              `<set>/<host:port>,…`, members reachable under those names)"
         );
         return None;
+    }
+    let shape = "`<set name>/<host:port>,<host:port>,…`";
+    let (set, hosts) = raw
+        .split_once('/')
+        .unwrap_or_else(|| panic!("TABLEMAX_TEST_MONGO_RS='{raw}' is not {shape}"));
+    let hosts: Vec<String> = hosts.split(',').map(|h| h.trim().to_string()).collect();
+    let well_formed = |h: &String| {
+        h.rsplit_once(':')
+            .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
     };
-    Some((set.to_string(), hosts.split(',').map(str::to_string).collect()))
+    assert!(
+        !set.is_empty() && hosts.len() >= 2 && hosts.iter().all(well_formed),
+        "TABLEMAX_TEST_MONGO_RS='{raw}' is not {shape} (two members or more)"
+    );
+    Some((set.to_string(), hosts))
+}
+
+#[test]
+fn the_replica_set_variable_skips_only_when_unset() {
+    assert!(mongo_rs_from(None).is_none());
+    assert!(mongo_rs_from(Some("")).is_none());
+    let (set, hosts) = mongo_rs_from(Some("rs0/h1.test:27017,h2.test:27018")).unwrap();
+    assert_eq!((set.as_str(), hosts.len()), ("rs0", 2));
+    for bad in ["1", "rs0", "rs0/h1.test", "/h1.test:1,h2.test:2", "rs0/h1.test:x,h2.test:2"] {
+        let raw = bad.to_string();
+        assert!(
+            std::panic::catch_unwind(move || mongo_rs_from(Some(&raw))).is_err(),
+            "{bad} must panic"
+        );
+    }
+}
+
+/// The vendored driver's `TableMax (#915)` hunk, which the export's kill relies on: a session
+/// records the server of its latest operation. Runs on the ordinary stack (a standalone).
+#[tokio::test]
+async fn a_session_records_the_server_of_its_find() {
+    let scratch = Scratch::new("session_server").await;
+    scratch.fill(10).await;
+    let mut session = scratch.client.start_session().await.unwrap();
+    assert!(session.tablemax_last_server().is_none(), "nothing sent yet");
+    let mut cursor = scratch
+        .coll()
+        .find(doc! {})
+        .batch_size(2)
+        .session(&mut session)
+        .await
+        .unwrap();
+    let url = url::Url::parse(&mongo_urls()[0]).unwrap();
+    let expected = mongodb::options::ServerAddress::Tcp {
+        host: url.host_str().unwrap().to_string(),
+        port: url.port(),
+    };
+    assert_eq!(session.tablemax_last_server(), Some(&expected), "after the find");
+    // Its `getMore`s go to the same server: still that one.
+    while cursor.advance(&mut session).await.unwrap() {}
+    assert_eq!(session.tablemax_last_server(), Some(&expected), "after its getMores");
+    drop(cursor);
+    drop(session);
+    scratch.remove().await;
 }
 
 /// The `$currentOp` entries on `ns` of one member (connected to directly): its operations

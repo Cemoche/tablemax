@@ -473,9 +473,13 @@ impl ExportCursor {
 /// (#915). Address unknown (no operation was sent): the client's read preference, as before.
 ///
 /// Limits: a kill that overtakes a `find` already written but not yet started on the server
-/// (a sub-millisecond window) finds nothing to kill. A server that left the topology cannot be
-/// selected: the kill is sent again until [`KILL_SESSION_HOLD`] (its cursor went with it, or
-/// comes back with it).
+/// (a sub-millisecond window) finds nothing to kill. When the pinned server cannot be selected
+/// (it left the topology, is unreachable, or the `find` failed at connection checkout after
+/// its server was selected) every kill fails, so it is sent again every
+/// [`KILL_SESSION_BOUND`] + [`KILL_SESSION_RETRY`] (about 15 s) and the session is held out of
+/// the pool up to [`KILL_SESSION_HOLD`] (31 min). A `find` the driver retried on another member
+/// (a retryable read error) leaves the first member's operation, if it still runs, unkilled:
+/// only the latest server is recorded.
 struct ExportSession {
     admin: Database,
     session: Option<Box<ClientSession>>,
