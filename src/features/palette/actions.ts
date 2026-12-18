@@ -11,10 +11,12 @@ import {
 } from "../../stores/workspaces";
 import { useCatalog } from "../../stores/catalog";
 import { useChrome } from "../../stores/chrome";
+import { useQueryRuns } from "../../stores/queryRuns";
 import { useDiagramViews } from "../../stores/diagramViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { useUpdates } from "../../stores/updates";
 import { hasEditorCommand, runEditorCommand } from "../editor/editorCommands";
+import { setsOf } from "../editor/resultExport";
 import { showSidebarSegment } from "../../stores/sidebar";
 import { exportSupported } from "../transfer/exportSupport";
 import { canGo, goBack, goForward } from "../workspace/navigation";
@@ -242,6 +244,23 @@ export const ACTIONS: Action[] = [
     run: (c) => {
       const table = tableTab(c);
       if (table) useChrome.getState().requestExport(table.id);
+    },
+  },
+  // Import / export, Task 11 (no shortcut): the whole result shown in the active SQL tab, its
+  // statement run again; while a finished run of the tab has a result of one set.
+  {
+    id: "transfer.exportResult",
+    title: t.exportResult,
+    when: (c) => {
+      const q = connected(c) ? queryTab(c) : null;
+      if (q === null || c.workspace === null) return false;
+      if (!exportSupported(c.workspace.dialect) || capabilitiesOf(c.workspace).documents) return false;
+      const run = useQueryRuns.getState().runs[q.id];
+      return !!run && !run.running && run.results.some((r) => setsOf(r.outcome).length === 1);
+    },
+    run: (c) => {
+      const q = queryTab(c);
+      if (q) useChrome.getState().requestExport(q.id);
     },
   },
   {

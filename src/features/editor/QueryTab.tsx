@@ -10,12 +10,14 @@ import { strings } from "../../lib/strings";
 import { onToolbarKey } from "../../lib/toolbarKeys";
 import { tip } from "../../lib/tooltip";
 import { autoLimitTexts, limitMenuValues, useAutoLimit, useAutoLimitOf } from "../../stores/autoLimit";
-import { useChrome } from "../../stores/chrome";
+import { useChrome, useOnRequest } from "../../stores/chrome";
+import { useTransfers } from "../../stores/transfers";
 import { buildGridModel } from "../grid/editModel";
 import { MenuButton } from "../grid/MenuButton";
 import { RowDetailPanel } from "../grid/RowDetailPanel";
 import { ConfirmRunDialog } from "../safety/ConfirmRunDialog";
 import { refreshSidebar } from "../sidebar/SidebarFooter";
+import { exportSupported } from "../transfer/exportSupport";
 import { usePaneFocused } from "../workspace/paneContext";
 import { useLiveEnv } from "../workspace/useLiveEnv";
 import { runHasResults, useQueryRuns } from "../../stores/queryRuns";
@@ -25,6 +27,7 @@ import { type Tab, type Workspace, capabilitiesOf, sqlDialect, useWorkspaces } f
 import { useCatalogCompletion } from "./useCatalogCompletion";
 import { ConfirmDialog, NameDialog } from "./Dialogs";
 import { runEditorCommand } from "./editorCommands";
+import { resultExport, setsOf } from "./resultExport";
 import { changesSchema } from "./schemaChange";
 import { ResultsPanel, type ShownRow } from "./ResultsPanel";
 import { type EditorSelection, type RunMode, SqlEditor, insertAtCursor } from "./SqlEditor";
@@ -90,7 +93,7 @@ export function QueryTab({ workspace, tab }: Props) {
   const selRef = useRef<EditorSelection>({ from: 0, to: 0, head: 0 });
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** A batch the backend refused until confirmed; Run resends these exact texts (as shown). */
-  const [pending, setPending] = useState<{ stmts: string[]; flagged: number[] } | null>(null);
+  const [pending, setPending] = useState<{ stmts: string[]; written: string[]; flagged: number[] } | null>(null);
   const run = useQueryRuns((s) => s.runs[tabId]);
   const running = run?.running ?? false;
   const limit = useAutoLimitOf(tabId);
@@ -185,13 +188,16 @@ export function QueryTab({ workspace, tab }: Props) {
     }
   };
 
-  /** `stmts`: the texts to send, Auto LIMIT already applied (`autoLimitTexts`). */
-  const execute = async (stmts: string[], confirmed = false) => {
+  /**
+   * `stmts`: the texts to send, Auto LIMIT already applied (`autoLimitTexts`); `written`: the
+   * same texts before it (what an export of a result runs again, `QueryRun.written`).
+   */
+  const execute = async (stmts: string[], confirmed = false, written: string[] = stmts) => {
     const runs = useQueryRuns.getState();
     if (stmts.length === 0 || runs.runs[tabId]?.running) return;
     flush();
     const previous = runs.runs[tabId];
-    runs.start(tabId, stmts);
+    runs.start(tabId, stmts, written);
     let sessionId = currentSessionId(wsId, tabId);
     try {
       if (!sessionId) {
@@ -249,7 +255,7 @@ export function QueryTab({ workspace, tab }: Props) {
         }
         // Nothing ran: put the previous results back and ask first.
         useQueryRuns.getState().restore(tabId, previous);
-        setPending({ stmts, flagged: parseConfirmationIndices(err.message, stmts.length) });
+        setPending({ stmts, written, flagged: parseConfirmationIndices(err.message, stmts.length) });
         return;
       }
       useQueryRuns.getState().preflightFailed(tabId, err);
@@ -259,7 +265,12 @@ export function QueryTab({ workspace, tab }: Props) {
 
   const runMode = (mode: RunMode) => {
     // Auto LIMIT is applied once, here: the texts sent are the ones a confirmation shows and resends.
-    const send = (stmts: Statement[]) => void execute(autoLimitTexts(tabId, stmts, dialect));
+    const send = (stmts: Statement[]) =>
+      void execute(
+        autoLimitTexts(tabId, stmts, dialect),
+        false,
+        stmts.map((s) => s.text),
+      );
     if (dialect === "sqlServer") {
       // The unit sent is the batch, whole (the text between two GO lines, as SSMS does):
       // T-SQL needs no `;` between statements, and variables live for a batch. Each text is
@@ -417,6 +428,24 @@ export function QueryTab({ workspace, tab }: Props) {
   const [gridFocus, setGridFocus] = useState(0);
   const toggleDetails = useCallback(() => useChrome.getState().toggleRowDetails(), []);
 
+  // ---- Export of a result (import / export plan, Task 11): the whole result, run again. ----
+  const exportable = exportSupported(dialect) && !capabilitiesOf(workspace).documents;
+  const exportResult = (index: number) => {
+    const req = resultExport(wsId, currentSessionId(wsId, tabId), useQueryRuns.getState().runs[tabId], index);
+    if ("reason" in req) setNotice(req.reason);
+    else useTransfers.getState().openExport(req);
+  };
+  // The palette's Export Result…: the result on screen, else the run's first one.
+  useOnRequest(useChrome((s) => s.exports[tabId] ?? 0), () => {
+    const now = useQueryRuns.getState().runs[tabId];
+    if (!exportable || !now) return;
+    const shown = shownRow?.data;
+    const at =
+      now.results.find((r) => shown !== undefined && setsOf(r.outcome).includes(shown)) ??
+      now.results.find((r) => setsOf(r.outcome).length > 0);
+    if (at) exportResult(at.index);
+  });
+
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div
@@ -559,6 +588,7 @@ export function QueryTab({ workspace, tab }: Props) {
               onShownRow={setShownRow}
               onToggleDetails={toggleDetails}
               focusRequest={gridFocus}
+              onExport={exportable ? exportResult : undefined}
             />
           </div>
         </div>
@@ -612,9 +642,9 @@ export function QueryTab({ workspace, tab }: Props) {
           flagged={pending.flagged}
           onCancel={() => setPending(null)}
           onRun={() => {
-            const { stmts } = pending;
+            const { stmts, written } = pending;
             setPending(null);
-            void execute(stmts, true);
+            void execute(stmts, true, written);
           }}
         />
       )}

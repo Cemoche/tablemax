@@ -1918,6 +1918,7 @@ export const strings = {
       checkForUpdates: "Check for Updates…",
       // Import / export, Task 9 (no shortcut): the active table tab's rows, through its filters.
       exportTable: "Export Table…",
+      exportResult: "Export Result…",
     },
   },
   /**
@@ -3145,6 +3146,19 @@ export const strings = {
       /** `rows`: the page's row count when known; its size is not a count. */
       scopePage: (rows: string | null) => (rows === null ? "The page shown" : `The page shown (${rows})`),
       scopeRows: (rows: string) => `The selected rows (${rows})`,
+      /** A SQL tab's result (Task 11): its statement is run again, without the automatic LIMIT. */
+      scopeResult: (name: string) => `Every row of ${name}: the statement runs again, without the automatic LIMIT`,
+      /** The export window's name for a SQL tab's result: its statement's number in the run. */
+      resultTitle: (statement: number) => `the result of statement ${statement}`,
+      /** A column name the result gives twice, told apart by its position. */
+      resultColumn: (name: string, position: number) => `${name} (${position})`,
+      /** The results bar's button and its tooltip. */
+      resultButton: "Export…",
+      resultHint: "Export every row of this result to a file (the statement runs again)",
+      /** Why a result cannot be exported (said in the SQL tab's notice area). */
+      resultRunning: "Wait for the query to finish, then export its result.",
+      resultNoRows: "This statement returned no rows to export.",
+      resultSeveralSets: "A statement that returned several result sets cannot be exported.",
       format: "Format",
       formats: { csv: "CSV", json: "JSON", sql: "SQL" },
       options: "Options",
