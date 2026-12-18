@@ -14,6 +14,12 @@ export interface QueryRun {
   running: boolean;
   /** The texts of the batch's statements as sent, in order (the Message view shows them, #156). */
   statements: string[];
+  /**
+   * The same statements as written in the editor, before the automatic LIMIT: what an export
+   * of a result runs again (the backend accepts only a statement the tab's last run ran).
+   * Absent: as sent.
+   */
+  written?: string[];
   results: StatementResult[];
   /** `index` is null for errors not tied to a statement (e.g. a rejected batch). */
   error: { index: number | null; kind: ErrorKind; message: string } | null;
@@ -22,7 +28,8 @@ export interface QueryRun {
 
 interface QueryRunsState {
   runs: Record<string, QueryRun>;
-  start: (tabId: string, statements: string[]) => void;
+  /** `written`: the statements before the automatic LIMIT (default: as sent). */
+  start: (tabId: string, statements: string[], written?: string[]) => void;
   applyEvent: (tabId: string, e: ExecEvent) => void;
   /** The execute call itself rejected (unknown session, query already running...). */
   preflightFailed: (tabId: string, error: AppError) => void;
@@ -57,11 +64,19 @@ export const useQueryRuns = create<QueryRunsState>((set) => {
 
   return {
     runs: {},
-    start: (tabId, statements) =>
+    start: (tabId, statements, written = statements) =>
       set((s) => ({
         runs: {
           ...s.runs,
-          [tabId]: { id: ++lastRunId, running: true, statements, results: [], error: null, cancelled: false },
+          [tabId]: {
+            id: ++lastRunId,
+            running: true,
+            statements,
+            written,
+            results: [],
+            error: null,
+            cancelled: false,
+          },
         },
       })),
     applyEvent: (tabId, e) =>

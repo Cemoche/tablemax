@@ -753,13 +753,12 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
   const dialogRef = useRef<HTMLDivElement>(null);
   // Tab stays inside, even after a press on the background; the hidden sections stay
   // mounted (their drafts survive a switch) and are skipped.
-  useModalFocus(dialogRef);
+  // Escape is the topmost modal's, even when the focus left the dialog.
+  useModalFocus(dialogRef, undefined, onClose);
   const error = useSettings((s) => s.error);
   const [version, setVersion] = useState<string | null>(null);
   const [section, setSection] = useState<SectionId>("general");
   const closeRef = useRef<HTMLButtonElement>(null);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
   const domId = useId();
   const tabId = (s: SectionId) => `${domId}-tab-${s}`;
   const panelId = (s: SectionId) => `${domId}-panel-${s}`;
@@ -771,17 +770,8 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
       .appVersion()
       .then((v) => live && setVersion(v))
       .catch(() => {});
-    // On the document so Escape works even when focus left the dialog.
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        onCloseRef.current();
-      }
-    };
-    document.addEventListener("keydown", onKey);
     return () => {
       live = false;
-      document.removeEventListener("keydown", onKey);
     };
   }, []);
 

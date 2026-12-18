@@ -9,6 +9,7 @@ import { useDiagramViews } from "../../stores/diagramViews";
 import { useFlags } from "../../stores/flags";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
+import { type QueryRun, useQueryRuns } from "../../stores/queryRuns";
 import type { Workspace } from "../../stores/workspaces";
 import { documentCapabilities, keyValueCapabilities, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { registerEditorCommands } from "../editor/editorCommands";
@@ -310,6 +311,76 @@ test("Discard, Preview and Reload tab are table tab entries of a connected works
   const off = ids(ctx(tableWs({ status: "disconnected" })));
   for (const id of ["grid.discard", "grid.preview", "tab.reload"]) expect(off).not.toContain(id);
   expect(ids(ctx(tableWs()))).toEqual(expect.arrayContaining(["grid.discard", "grid.preview", "tab.reload"]));
+});
+
+test("export_table_action_only_on_sql_table_tabs: a table tab of a connected workspace whose connection exports", () => {
+  const t = strings.palette.action;
+  const ids = (c: ActionCtx) => visibleActions(c).map((a) => a.id);
+  // A query tab, a disconnected workspace: no Export Table….
+  expect(ids(ctx(ws()))).not.toContain("transfer.exportTable");
+  expect(ids(ctx(tableWs({ status: "disconnected" })))).not.toContain("transfer.exportTable");
+  // Documents (MongoDB) and connections the backend does not export: none.
+  expect(ids(ctx(tableWs({ dialect: null, capabilities: documentCapabilities })))).not.toContain("transfer.exportTable");
+  expect(ids(ctx(tableWs({ dialect: "sqlServer", capabilities: sqlCapabilities("sqlServer") })))).not.toContain(
+    "transfer.exportTable",
+  );
+  for (const dialect of ["postgres", "mySql", "sqlite"] as const) {
+    expect(ids(ctx(tableWs({ dialect, capabilities: sqlCapabilities(dialect) })))).toContain("transfer.exportTable");
+  }
+  // It asks the table tab, which opens the export window on its rows (TableDataTab).
+  useChrome.setState({ exports: {} });
+  const action = find(ctx(tableWs()), "transfer.exportTable");
+  expect(action?.title).toBe(t.exportTable);
+  action?.run(ctx(tableWs()));
+  expect(useChrome.getState().exports.t1).toBe(1);
+  // No shortcut (plan: palette actions without one).
+  expect(isKeymapActionId("transfer.exportTable")).toBe(false);
+});
+
+test("export_result_action_when_a_result_is_shown: a finished run of the active SQL tab with a result", () => {
+  const t = strings.palette.action;
+  const ids = (c: ActionCtx) => visibleActions(c).map((a) => a.id);
+  const outcome = {
+    result: { columns: [{ name: "a", typeName: "int4" }], rows: [], truncated: false },
+    rowsAffected: null,
+    elapsedMs: 1,
+  };
+  const runOf = (over: Partial<QueryRun>): QueryRun => ({
+    id: 1,
+    running: false,
+    statements: ["select a"],
+    results: [{ index: 0, outcome }],
+    error: null,
+    cancelled: false,
+    ...over,
+  });
+  const queryId = ws().activeTabId ?? "";
+  useQueryRuns.setState({ runs: {} });
+  // No run yet: nothing to export.
+  expect(ids(ctx(ws()))).not.toContain("transfer.exportResult");
+  useQueryRuns.setState({ runs: { [queryId]: runOf({}) } });
+  expect(ids(ctx(ws()))).toContain("transfer.exportResult");
+  // Running, or only statements without rows: none.
+  useQueryRuns.setState({ runs: { [queryId]: runOf({ running: true }) } });
+  expect(ids(ctx(ws()))).not.toContain("transfer.exportResult");
+  useQueryRuns.setState({
+    runs: { [queryId]: runOf({ results: [{ index: 0, outcome: { result: null, rowsAffected: 1, elapsedMs: 1 } }] }) },
+  });
+  expect(ids(ctx(ws()))).not.toContain("transfer.exportResult");
+  // Connections the backend does not export, or a disconnected workspace: none.
+  useQueryRuns.setState({ runs: { [queryId]: runOf({}) } });
+  expect(ids(ctx(ws({ dialect: "sqlServer", capabilities: sqlCapabilities("sqlServer") })))).not.toContain(
+    "transfer.exportResult",
+  );
+  expect(ids(ctx(ws({ status: "disconnected" })))).not.toContain("transfer.exportResult");
+  // It asks the SQL tab, which opens the export window on the result shown (QueryTab).
+  useChrome.setState({ exports: {} });
+  const action = find(ctx(ws()), "transfer.exportResult");
+  expect(action?.title).toBe(t.exportResult);
+  action?.run(ctx(ws()));
+  expect(useChrome.getState().exports[queryId]).toBe(1);
+  expect(isKeymapActionId("transfer.exportResult")).toBe(false);
+  useQueryRuns.setState({ runs: {} });
 });
 
 // ---- Process list entry point (process list plan, Task 5) ----

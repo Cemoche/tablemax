@@ -3,7 +3,7 @@ import { useEffect, useId, useRef } from "react";
 import { hasHidden } from "../../lib/hiddenChars";
 import { safeModeBannerText } from "../../lib/safeMode";
 import { strings } from "../../lib/strings";
-import { isTopModal, useModalFocus } from "../../lib/useModalFocus";
+import { useModalFocus } from "../../lib/useModalFocus";
 import type { EnvTag, SafeMode } from "../../lib/types";
 import { tagDotClass } from "../chrome/swatch";
 import { InertSql } from "./InertSql";
@@ -52,25 +52,13 @@ export function ConfirmRunDialog({
   onCancel,
 }: Props) {
   const dialogRef = useRef<HTMLDivElement>(null);
-  useModalFocus(dialogRef);
+  // Escape is the topmost modal's (`useModalFocus`: the window's close question may open above
+  // this one, #495), wherever the focus is, once per press.
+  useModalFocus(dialogRef, undefined, onCancel);
   const cancelRef = useRef<HTMLButtonElement>(null);
-  const onCancelRef = useRef(onCancel);
-  onCancelRef.current = onCancel;
 
   useEffect(() => {
     cancelRef.current?.focus();
-    // On the document so Escape cancels even when focus fell to the body (a click on the
-    // overlay); stopped there so window listeners never see it.
-    const onKey = (e: KeyboardEvent) => {
-      // Only the topmost question answers (the window's close question may open above this
-      // one, #495), and a held key acts once: its repeats never cancel a question.
-      if (e.key === "Escape" && isTopModal(dialogRef.current)) {
-        e.stopPropagation();
-        if (!e.repeat) onCancelRef.current();
-      }
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
   }, []);
 
   const titleId = useId();

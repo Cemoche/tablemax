@@ -658,7 +658,56 @@ fn http_message(status: u16, body: &[u8]) -> String {
 /// The stream under hyper: plain, or TLS (both boxed: the two differ in size).
 enum Stream {
     Plain(Box<ServerStream>),
-    Tls(Box<TlsStream<ServerStream>>),
+    Tls(Box<TlsStream<Heard>>),
+}
+
+/// The stream under TLS, noting whether the server ever sent a byte: a handshake that ends
+/// on its time limit without one is a plain port that never answered the ClientHello (#894:
+/// ClickHouse's HTTP port reads some hellos as the start of a request line and waits for its
+/// end, until its `http_receive_timeout`, 30 s on 25.8).
+struct Heard {
+    io: ServerStream,
+    any: bool,
+}
+
+impl AsyncRead for Heard {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        ready!(Pin::new(&mut this.io).poll_read(cx, buf))?;
+        this.any |= buf.filled().len() > before;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Heard {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
 }
 
 macro_rules! on_stream {
@@ -1159,10 +1208,15 @@ impl HttpClient {
         let stream = match &inner.tls {
             None => Stream::Plain(Box::new(stream)),
             Some((connector, name)) => {
-                let handshake = connector.connect(name.clone(), stream);
-                match tokio::time::timeout(t.tls, handshake).await {
+                let mut handshake = connector.connect(name.clone(), Heard { io: stream, any: false });
+                match tokio::time::timeout(t.tls, &mut handshake).await {
                     Ok(Ok(tls)) => Stream::Tls(Box::new(tls)),
                     Ok(Err(e)) => return Err(tls_failed(&e, &inner.label)),
+                    // Not one byte back for the ClientHello: no TLS server is there (a TLS
+                    // server answers at once, a plain one only when it chooses to, #894).
+                    Err(_) if handshake.get_ref().is_some_and(|s| !s.any) => {
+                        return Err(tls::tls_unavailable());
+                    }
                     Err(_) => {
                         return Err(AppError::new(
                             ErrorKind::Connection,
@@ -1439,7 +1493,8 @@ fn answered_with_tls(label: &str) -> AppError {
 /// (`CertificateUntrusted`, one text per cause; `Connection` with `TLS_SIGNATURE_INVALID` for
 /// a signature that does not verify), an answer that is not TLS (a TLS mode pointed at a plain
 /// HTTP port: ClickHouse answers `HTTP/1.1 400`) is `tls::tls_unavailable()`, the rest a
-/// `Connection` error.
+/// `Connection` error. A plain port that answers nothing within [`Timeouts::tls`] is
+/// `tls::tls_unavailable()` too, in `HttpClient::open` ([`Heard`]).
 fn tls_failed(e: &io::Error, label: &str) -> AppError {
     if let Some(refusal) = tls::certificate_error(e) {
         return refusal;

@@ -403,6 +403,44 @@ mod tests {
         }
     }
 
+    /// A PostgreSQL entry with a password, which goes to the keyring.
+    fn server_entry(name: &str) -> ImportedConnection {
+        let config: ConnectionConfig = serde_json::from_value(serde_json::json!({
+            "id": "", "name": name, "color": "swatch-1", "envTag": "local", "kind": "postgres",
+            "host": "db.example.com", "port": 5432, "user": "u", "database": "d", "sqlitePath": null,
+            "passwordMode": "keyring", "group": null,
+        }))
+        .unwrap();
+        ImportedConnection { config, password: Some("tablemax".into()), ssh_secret: None }
+    }
+
+    /// A keyring that hangs (#386), whether its status call answers or not: the import
+    /// completes, every entry saved in Ask mode with the fallback warning.
+    #[test]
+    fn import_completes_with_the_fallback_when_the_keyring_hangs() {
+        use crate::secrets::BoundedSecretStore;
+        use crate::secrets::testing::GatedSecretStore;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        for status_passes in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = ConnectionStore::open(&dir.path().join("app.db")).unwrap();
+            let gate = Arc::new(GatedSecretStore::new());
+            gate.status_passes.store(status_passes, std::sync::atomic::Ordering::SeqCst);
+            gate.close();
+            let short = Duration::from_millis(50);
+            let secrets = BoundedSecretStore::with_timeouts(gate.clone(), short, short);
+            let started = Instant::now();
+            let result = commit_entries(&store, &secrets, vec![server_entry("a"), server_entry("b")]);
+            assert!(started.elapsed() < Duration::from_secs(60), "returned, not hung");
+            assert_eq!(result.saved.len(), 2, "status answers: {status_passes}");
+            assert!(result.saved.iter().all(|c| c.password_mode == PasswordMode::Ask));
+            assert_eq!(result.warnings.len(), 2);
+            assert!(result.warnings.iter().all(|w| w.message == KEYRING_FALLBACK));
+            gate.open();
+        }
+    }
+
     #[test]
     fn discard_drops_the_pending_import() {
         let pending = PendingImports::new(IMPORT_TTL);
