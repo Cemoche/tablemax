@@ -520,7 +520,9 @@ mod tests {
     }
 
     /// Every unit test that builds a Tauri app sits in a module kept off Windows, where it
-    /// would stop the whole lib test binary from starting (see `mock_app` below, #753).
+    /// would stop the whole lib test binary from starting: the lib's unit-test harness gets
+    /// no Common Controls v6 manifest (#753). The ones that matter run on every system as
+    /// integration tests (`tests/mock_app.rs`).
     #[test]
     fn mock_apps_stay_off_windows() {
         const KEPT_OFF: [&str; 3] = [
@@ -559,93 +561,5 @@ mod tests {
             }
         }
         assert!(seen >= 4, "{seen}");
-    }
-
-    // ---- A page that starts, in a Tauri app (mock runtime) ----
-    //
-    // Not on Windows, like `window_guard::tests::mock_app`: a test binary that builds a Tauri
-    // app (Tauri's mock builder and a `WebviewWindowBuilder`) links tauri's Windows menu code
-    // (muda), which imports entry points such as `SetWindowSubclass` by name from
-    // comctl32.dll. Only Common Controls version 6 exports them by name, and only the
-    // manifest tauri-build embeds in the app binary (`rustc-link-arg-bins`, tauri 2.12)
-    // selects it: the lib test binary has none, so Windows refuses to start it
-    // (STATUS_ENTRYPOINT_NOT_FOUND) and no lib unit test runs at all. The decision above runs
-    // on every system; this checks the glue (window → state → take → close task) on Linux
-    // and macOS. Follow-up: #753.
-    #[cfg(not(windows))]
-    mod mock_app {
-        use serde_json::json;
-
-        use super::*;
-        use crate::secrets::MemorySecretStore;
-        use crate::store::ConnectionConfig;
-        use crate::windows::MAIN;
-
-        const OTHER: &str = "window-1";
-
-        /// Saves a SQLite connection on a file of its own and opens it for `label`.
-        async fn hold(mgr: &SessionManager, dir: &tempfile::TempDir, label: &str) -> String {
-            let path = dir.path().join(format!("{label}.db"));
-            rusqlite::Connection::open(&path).unwrap();
-            let config: ConnectionConfig = serde_json::from_value(json!({
-                "id": "", "name": label, "color": "#888", "envTag": "local", "kind": "sqlite",
-                "host": "", "port": 0, "user": "", "database": null,
-                "sqlitePath": path.to_string_lossy(), "passwordMode": "none", "group": null,
-            }))
-            .unwrap();
-            let saved = mgr.save_connection(config, None, None).await.unwrap();
-            let ws = mgr.open_workspace_for(label, &saved.id, None, None, None).await.unwrap();
-            mgr.open_sql_session(&ws.workspace_id).await.unwrap();
-            saved.id
-        }
-
-        /// A new page in a window of a real Tauri app (mock runtime): what the window held is
-        /// out of the manager as soon as `page_started` returns (before the new page can run
-        /// anything), the other window keeps its workspace, and the connection opens again for
-        /// the new page. A second start, or the first page of a window that holds nothing, does
-        /// nothing.
-        #[test]
-        fn a_new_page_releases_what_its_window_held() {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            let dir = tempfile::tempdir().unwrap();
-            let store = ConnectionStore::open(&dir.path().join("app.db")).unwrap();
-            let known_hosts = KnownHosts {
-                system: None,
-                app: dir.path().join("known_hosts"),
-            };
-            let mgr = SessionManager::new(Arc::new(store), Arc::new(MemorySecretStore::new()), known_hosts);
-            let (ours, theirs) = runtime.block_on(async {
-                (hold(&mgr, &dir, MAIN).await, hold(&mgr, &dir, OTHER).await)
-            });
-            let app = tauri::test::mock_builder()
-                .build(tauri::test::mock_context(tauri::test::noop_assets()))
-                .unwrap();
-            app.manage(mgr);
-            let window = |label: &str| {
-                tauri::WebviewWindowBuilder::new(&app, label, Default::default())
-                    .build()
-                    .unwrap()
-            };
-            let (main, _other) = (window(MAIN), window(OTHER));
-            let mgr = app.state::<SessionManager>();
-
-            page_started(&main.as_ref().window());
-            assert_eq!(mgr.owner_of_connection(&ours), None);
-            assert!(mgr.ids_of_other_windows(OTHER).is_empty(), "nothing of main is left");
-            assert_eq!(mgr.owner_of_connection(&theirs).as_deref(), Some(OTHER));
-            assert!(!mgr.ids_of_other_windows(MAIN).is_empty(), "the other window keeps its own");
-
-            // Again, and a window that never held anything: nothing to take.
-            page_started(&main.as_ref().window());
-            page_started(&window("window-2").as_ref().window());
-            assert_eq!(mgr.owner_of_connection(&theirs).as_deref(), Some(OTHER));
-
-            // The new page opens the connection again.
-            let again = runtime.block_on(mgr.open_workspace_for(MAIN, &ours, None, None, None));
-            assert!(again.is_ok(), "{:?}", again.err());
-        }
     }
 }
