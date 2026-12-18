@@ -138,7 +138,11 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   job or connection, then one transaction on the job's own connection; a reader thread with a
   one-batch channel; values an engine would silently change (rounding, ENUM / SET indexes,
   fractional seconds, two-digit years, out-of-range SQLite integers), read from the column's
-  full type, refused with line and column). No command takes a path: files are chosen in dialogs opened by Rust, and
+  full type, refused with line and column; a new table: `ddl.rs` writes its `CREATE TABLE`, names
+  quoted and checked like the structure editor's, types only from the dialect's type words,
+  `infer.rs` proposes types that keep the file's values; created inside the import's
+  transaction on PostgreSQL and SQLite, before it on MySQL / MariaDB and dropped again when the
+  import fails or is cancelled; a taken name is refused before anything). No command takes a path: files are chosen in dialogs opened by Rust, and
   requests use `deny_unknown_fields`. A table export or import runs on its own connection
   (`SessionManager::open_job_session`); closing a workspace cancels its jobs first.
 - `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,

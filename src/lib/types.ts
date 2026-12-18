@@ -933,6 +933,11 @@ export interface CsvPreview {
   headerIssues: CsvHeaderIssue[];
   problem: { line: number | null; message: string } | null;
   truncated: boolean;
+  /**
+   * The column type proposed for each field of a new table, in the workspace's dialect
+   * (transfer/infer.rs, read from the first 1,000 records).
+   */
+  inferred: string[];
 }
 
 /**
@@ -947,8 +952,19 @@ export interface CsvPick {
   preview: CsvPreview;
 }
 
-/** transfer/import.rs ImportTarget: where the rows go. */
-export type ImportTarget = { kind: "existing"; object: ObjectRef };
+/** transfer/ddl.rs NewColumn: a column of a table an import creates, its type as chosen (checked by the backend). */
+export interface ImportNewColumn {
+  name: string;
+  typeSql: string;
+}
+
+/**
+ * transfer/import.rs ImportTarget: where the rows go. `new`: a table the import creates
+ * (its name must be free; the mapping names `columns`; `idColumn` adds an `id` primary key first).
+ */
+export type ImportTarget =
+  | { kind: "existing"; object: ObjectRef }
+  | { kind: "new"; object: ObjectRef; columns: ImportNewColumn[]; idColumn: boolean };
 
 /** transfer/import.rs ColumnMapping: column `column` receives field `field` (0 = the first). */
 export interface ColumnMapping {

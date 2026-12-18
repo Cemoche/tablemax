@@ -1,5 +1,5 @@
 //! CSV import into an existing table (plan `2026-12-08-tablemax-import-export-01.md`,
-//! Task 10): the file chosen in the native open dialog, its preview, the SQL the
+//! Task 10) or a new one (Task 13): the file chosen in the native open dialog, its preview, the SQL the
 //! confirmation shows, and the import job.
 //!
 //! - **No path from the webview.** `import_csv_pick` opens the dialog from Rust; the chosen
@@ -53,6 +53,16 @@
 //!     significant digits or out of the float range: refused. Other values keep SQLite's own typing (text stays text).
 //!
 //!   A refusal names the line and the column, never the value.
+//! - **A new table** (`ImportTarget::New`, Task 13): its `CREATE TABLE` comes from
+//!   [`super::ddl::create_table`] (names quoted and checked, types from the dialect's type
+//!   vocabulary only) and is shown first in the confirmation's SQL; a name that exists (table
+//!   or view) is refused before anything, on the browse connection and again on the job's.
+//!   PostgreSQL and SQLite create the table inside the import's transaction (the prelude of
+//!   `insert_batches`): a failure or a cancel leaves no table. MySQL / MariaDB commit a
+//!   `CREATE TABLE` at once: it runs on the job's connection before the rows, and a failed or
+//!   cancelled import drops that table (only one this job created); the failure says so, or
+//!   says the table is left when the drop fails or the outcome is unknown. The value rules
+//!   apply to the chosen types like to an existing table's.
 //! - **Messages without values** of our own; a database's own message (which may quote the
 //!   refused value) is cut by `driver::bulk` to `bulk::MAX_MESSAGE_BYTES`.
 
@@ -64,6 +74,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
 use super::csv_in::{self, CsvPreview, CsvReadOptions, CsvRecords, Record};
+use super::ddl::{self, NewColumn};
+use super::infer::{self, KindReader};
 use super::export::{FinalEvent, Idle, failed, strict};
 use super::jobs::{Job, JobGuard, JobKind, Picked, Throttle, Transfers};
 use super::{EventSink, TransferEvent, TransferStart};
@@ -71,7 +83,7 @@ use crate::driver::bulk::{
     self, BulkBatcher, BulkColumn, BulkFailure, BulkItem, BulkRow, BulkTarget,
 };
 use crate::driver::dml::render_preview;
-use crate::driver::meta::TableInfo;
+use crate::driver::meta::{ColumnInfo, TableInfo};
 use crate::driver::{AnySession, Dialect, ObjectKind, ObjectRef, Session};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::manager::{CLOSE_TIMEOUT, SessionManager};
@@ -85,6 +97,8 @@ pub const MAX_NULL_TEXT_CHARS: usize = super::export::MAX_NULL_TEXT_CHARS;
 pub const IMPORT_QUEUE: usize = 1;
 /// A value longer than this is shortened in the SQL preview (display only).
 pub const SQL_PREVIEW_VALUE_CHARS: usize = 1_000;
+/// How long the `DROP TABLE` of a MySQL / MariaDB table created by a failed import may take.
+const DROP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Characters of a column name quoted in a message.
 const NAME_CHARS: usize = 64;
 
@@ -123,6 +137,23 @@ pub enum ImportTarget {
         #[serde(deserialize_with = "strict::object")]
         object: ObjectRef,
     },
+    /// A table this import creates (`CREATE TABLE`, [`super::ddl::create_table`]); the
+    /// mapping names its `columns`. A name that exists is refused before anything.
+    New {
+        #[serde(deserialize_with = "strict::object")]
+        object: ObjectRef,
+        columns: Vec<NewColumn>,
+        /// An `id` primary key column first, filled by the database.
+        id_column: bool,
+    },
+}
+
+impl ImportTarget {
+    pub fn object(&self) -> &ObjectRef {
+        match self {
+            ImportTarget::Existing { object } | ImportTarget::New { object, .. } => object,
+        }
+    }
 }
 
 /// The column `column` receives field `field` of each record (0 = the first).
@@ -195,9 +226,9 @@ fn importable(browse: &AnySession) -> AppResult<Dialect> {
     }
 }
 
-/// Refuses a workspace that cannot import, before the open dialog.
-pub async fn check_workspace(mgr: &SessionManager, workspace_id: &str) -> AppResult<()> {
-    importable(&mgr.browse_any(workspace_id).await?).map(|_| ())
+/// Refuses a workspace that cannot import, before the open dialog: its dialect otherwise.
+pub async fn check_workspace(mgr: &SessionManager, workspace_id: &str) -> AppResult<Dialect> {
+    importable(&mgr.browse_any(workspace_id).await?)
 }
 
 async fn blocking<T: Send + 'static>(
@@ -477,6 +508,79 @@ pub struct Plan {
     pub rules: Vec<ValueRule>,
     pub null_text: String,
     pub options: CsvReadOptions,
+    /// The table the import creates first (`ImportTarget::New`).
+    pub create: Option<NewTable>,
+}
+
+/// A table an import creates: its name and its `CREATE TABLE`.
+#[derive(Debug, Clone)]
+pub struct NewTable {
+    pub object: ObjectRef,
+    pub sql: String,
+}
+
+/// The message of a `New` target whose name is taken.
+pub fn already_exists(object: &ObjectRef) -> String {
+    format!("table {} already exists", shown(&object.name))
+}
+
+/// `Invalid` ([`already_exists`]) when `found` (a `table_info` of the new table's name)
+/// found something; `Ok` when it is `NotFound`; any other error as is.
+fn refuse_existing<T>(object: &ObjectRef, found: AppResult<T>) -> AppResult<()> {
+    match found {
+        Ok(_) => Err(invalid(already_exists(object))),
+        Err(e) if e.kind == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// The new table of `columns`, as [`plan`] reads a table.
+pub fn new_table_info(d: Dialect, object: &ObjectRef, columns: &[NewColumn]) -> TableInfo {
+    TableInfo {
+        object: object.clone(),
+        kind: ObjectKind::Table,
+        columns: columns
+            .iter()
+            .map(|c| ColumnInfo {
+                name: c.name.clone(),
+                type_name: c.type_sql.clone(),
+                base_type: ddl::base_type(d, &c.type_sql),
+                nullable: true,
+                default: None,
+                auto_increment: false,
+                generated: false,
+                binary: crate::driver::query::is_binary(d, &c.type_sql),
+                comment: None,
+            })
+            .collect(),
+        primary_key: vec![],
+        indexes: vec![],
+        foreign_keys: vec![],
+        row_key: None,
+        has_rowid: false,
+        order_key: vec![],
+    }
+}
+
+/// The plan of an import into the new table `req` describes (no database read: the name
+/// is checked apart). `Invalid` for what [`ddl::create_table`] or [`plan`] refuse.
+pub fn plan_new(d: Dialect, req: &ImportRequest, header_len: usize) -> AppResult<Plan> {
+    let ImportTarget::New {
+        object,
+        columns,
+        id_column,
+    } = &req.target
+    else {
+        return Err(invalid("not a new table"));
+    };
+    let d = importable_dialect(d)?;
+    let sql = ddl::create_table(d, object, columns, *id_column)?;
+    let mut p = plan(d, req, &new_table_info(d, object, columns), header_len)?;
+    p.create = Some(NewTable {
+        object: object.clone(),
+        sql,
+    });
+    Ok(p)
 }
 
 /// Checks `req` against the table (`info`) and a file of `header_len` fields: see the
@@ -546,6 +650,7 @@ pub fn plan(d: Dialect, req: &ImportRequest, info: &TableInfo, header_len: usize
         rules,
         null_text: req.null_text.clone(),
         options: req.options.clone(),
+        create: None,
     })
 }
 
@@ -607,12 +712,20 @@ pub async fn prepare(
     let path = &picked.path;
     let d = importable(&mgr.browse_any(workspace_id).await?)?;
     req.options.check()?;
-    let ImportTarget::Existing { object } = &req.target;
     let (header_len, size) = header_of(path, &req.options).await?;
-    let info = mgr.table_info(workspace_id, object).await?;
+    let plan = match &req.target {
+        ImportTarget::Existing { object } => {
+            let info = mgr.table_info(workspace_id, object).await?;
+            plan(d, req, &info, header_len)?
+        }
+        ImportTarget::New { object, .. } => {
+            let p = plan_new(d, req, header_len)?;
+            refuse_existing(object, mgr.table_info(workspace_id, object).await)?;
+            p
+        }
+    };
     // The browse connection may have switched while the table was read.
     same_database(mgr, workspace_id, &picked)?;
-    let plan = plan(d, req, &info, header_len)?;
     Ok((picked, plan, size))
 }
 
@@ -646,6 +759,7 @@ async fn header_of(path: &Path, options: &CsvReadOptions) -> AppResult<(usize, u
 pub async fn pick_preview(
     transfers: &Transfers,
     workspace_id: &str,
+    dialect: Dialect,
     database: Option<String>,
     path: PathBuf,
 ) -> AppResult<CsvPick> {
@@ -653,7 +767,8 @@ pub async fn pick_preview(
     let (detection, preview) = blocking(move || {
         let head = csv_in::read_head(&read)?;
         let detection = csv_in::detect(&head);
-        let preview = csv_in::preview(&read, &detection.options, PREVIEW_ROWS)?;
+        let mut preview = csv_in::preview(&read, &detection.options, PREVIEW_ROWS)?;
+        preview.inferred = inferred_types(&read, &detection.options, dialect, preview.headers.len());
         Ok((detection, preview))
     })
     .await?;
@@ -671,12 +786,42 @@ pub async fn pick_preview(
 pub async fn preview_again(
     transfers: &Transfers,
     workspace_id: &str,
+    dialect: Dialect,
     import_id: &str,
     options: CsvReadOptions,
 ) -> AppResult<CsvPreview> {
     let path = transfers.pick(workspace_id, import_id)?.path;
     options.check()?;
-    blocking(move || csv_in::preview(&path, &options, PREVIEW_ROWS)).await
+    blocking(move || {
+        let mut preview = csv_in::preview(&path, &options, PREVIEW_ROWS)?;
+        preview.inferred = inferred_types(&path, &options, dialect, preview.headers.len());
+        Ok(preview)
+    })
+    .await
+}
+
+/// NULL texts the import window offers: ignored when proposing types (the NULL text is
+/// chosen after the preview).
+const INFER_NULLS: [&str; 3] = ["", "\\N", "NULL"];
+
+/// The column type proposed for each of the `fields` fields of the file (`infer`): read
+/// from its first [`infer::INFER_RECORDS`] records, at most [`infer::INFER_INPUT_BYTES`]
+/// of the file; a record that cannot be read ends the reading (the import reports it).
+/// Blocking.
+fn inferred_types(path: &Path, options: &CsvReadOptions, d: Dialect, fields: usize) -> Vec<String> {
+    let mut reader = KindReader::new(fields, &INFER_NULLS);
+    if let Ok(mut records) = CsvRecords::open(path, options) {
+        for _ in 0..infer::INFER_RECORDS {
+            match records.next_record() {
+                Ok(Some(r)) => reader.push(&r.fields),
+                _ => break,
+            }
+            if records.bytes_read() >= infer::INFER_INPUT_BYTES {
+                break;
+            }
+        }
+    }
+    reader.kinds().iter().map(|k| infer::type_sql(d, k)).collect()
 }
 
 /// The first record of the file (`None` for a file without one), read like the import
@@ -713,7 +858,9 @@ pub async fn sql_preview(
     let path = picked.path;
     let name = shown(&file_name(&path));
     let Some(record) = first_record(&path, &plan.options).await? else {
-        return Ok(vec![format!("-- {name} has no row to import")]);
+        let mut out: Vec<String> = plan.create.iter().map(|c| c.sql.clone()).collect();
+        out.push(format!("-- {name} has no row to import"));
+        return Ok(out);
     };
     let mut row = plan.row(record).map_err(|f| f.error)?;
     let mut cut = false;
@@ -727,7 +874,18 @@ pub async fn sql_preview(
         AnySession::Sql(s) if plan.dialect == Dialect::MySql => s.backslash_escapes().await,
         _ => true,
     };
-    let mut out = vec![render_preview(plan.dialect, &stmt, escapes)];
+    let mut out = Vec::new();
+    if let Some(create) = &plan.create {
+        out.push(create.sql.clone());
+        if plan.dialect == Dialect::MySql {
+            out.push(format!(
+                "-- MySQL / MariaDB commit a CREATE TABLE at once: if the import fails or is \
+                 cancelled, {} runs",
+                ddl::drop_table(plan.dialect, &create.object)
+            ));
+        }
+    }
+    out.push(render_preview(plan.dialect, &stmt, escapes));
     if cut {
         out.push(format!(
             "-- values longer than {SQL_PREVIEW_VALUE_CHARS} characters are shortened in this preview"
@@ -783,10 +941,18 @@ pub async fn start_import(
         .open_job_session_on(workspace_id, database.as_deref())
         .await?;
     let planned = async {
-        let ImportTarget::Existing { object } = &req.target;
-        let info = session.table_info(object).await?;
         let (header_len, _) = header_of(&path, &req.options).await?;
-        plan(session.dialect(), &req, &info, header_len)
+        match &req.target {
+            ImportTarget::Existing { object } => {
+                let info = session.table_info(object).await?;
+                plan(session.dialect(), &req, &info, header_len)
+            }
+            ImportTarget::New { object, .. } => {
+                let p = plan_new(session.dialect(), &req, header_len)?;
+                refuse_existing(object, session.table_info(object).await)?;
+                Ok(p)
+            }
+        }
     };
     let plan = match planned.await {
         Ok(plan) => plan,
@@ -874,6 +1040,21 @@ fn failure_event(f: BulkFailure) -> TransferEvent {
     }
 }
 
+/// `note` added to the message of a `failed` event.
+fn with_note(event: TransferEvent, note: &str) -> TransferEvent {
+    match event {
+        TransferEvent::Failed {
+            rows,
+            line,
+            mut error,
+        } => {
+            error.message = format!("{}; {note}", error.message);
+            TransferEvent::Failed { rows, line, error }
+        }
+        other => other,
+    }
+}
+
 fn warning_note(count: u64, samples: &[String]) -> String {
     let noun = if count == 1 { "value was" } else { "values were" };
     let mut note = format!("{count} {noun} adjusted by the server");
@@ -921,17 +1102,75 @@ async fn run_job(
         }
     };
     let is_cancelled = || shared.is_cancelled();
+    // A new table: PostgreSQL and SQLite create it inside the import's transaction (the
+    // prelude: all or nothing); MySQL / MariaDB commit a CREATE TABLE at once, so it runs
+    // first, and the table is dropped again below if the import does not succeed.
+    let (prelude, mysql_create) = match &plan.create {
+        Some(c) if plan.dialect == Dialect::MySql => (Vec::new(), Some(c)),
+        Some(c) => (vec![c.sql.clone()], None),
+        None => (Vec::new(), None),
+    };
+    let mut created = false;
     let outcome = if shared.is_cancelled() {
+        drop(rx);
         Err(cancelled())
     } else {
-        session
-            .insert_batches(&[], &plan.target, rx, &is_cancelled, &progress)
-            .await
+        let ddl = match mysql_create {
+            Some(c) => session.execute(&c.sql).await.map(|_| created = true),
+            None => Ok(()),
+        };
+        match ddl {
+            Ok(()) if !shared.is_cancelled() => {
+                session
+                    .insert_batches(&prelude, &plan.target, rx, &is_cancelled, &progress)
+                    .await
+            }
+            // The reader stops at its next send.
+            Ok(()) => {
+                drop(rx);
+                Err(cancelled())
+            }
+            Err(e) => {
+                drop(rx);
+                Err(e)
+            }
+        }
     };
     // The reader stops at its next send (the channel is gone) or its next record.
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, reader).await;
-    // From here a cancel only raises the flag: nothing runs on the connection any more.
+    // From here a cancel only raises the flag: nothing it could interrupt runs any more.
     shared.set_canceller(Arc::new(Idle));
+    let succeeded = matches!(&outcome, Ok(o) if o.failure.is_none());
+    let unknown = matches!(&outcome, Err(e) if bulk::outcome_unknown(e));
+    let mut note: Option<String> = None;
+    let mut left_behind = false;
+    if let Some(c) = mysql_create.filter(|_| created && !succeeded) {
+        let name = shown(&c.object.name);
+        note = Some(if unknown {
+            left_behind = true;
+            format!("the table {name} created for this import was left in place")
+        } else {
+            let sql = ddl::drop_table(plan.dialect, &c.object);
+            match tokio::time::timeout(DROP_TIMEOUT, session.execute(&sql)).await {
+                Ok(Ok(_)) => format!("the table {name} created for this import was dropped"),
+                Ok(Err(e)) => {
+                    left_behind = true;
+                    format!(
+                        "the table {name} created for this import could not be dropped ({}): \
+                         drop it by hand",
+                        e.message
+                    )
+                }
+                Err(_) => {
+                    left_behind = true;
+                    format!(
+                        "the table {name} created for this import could not be dropped (no \
+                         answer): drop it by hand"
+                    )
+                }
+            }
+        });
+    }
     close(session).await;
     let event = match outcome {
         Ok(o) => match o.failure {
@@ -957,6 +1196,18 @@ async fn run_job(
             TransferEvent::Cancelled { rows: 0 }
         }
         Err(e) => failed(0, e),
+    };
+    let event = match (event, note) {
+        (event, None) => event,
+        // Cancelled and dropped: nothing is left, as for any cancel.
+        (TransferEvent::Cancelled { rows }, Some(_)) if !left_behind => {
+            TransferEvent::Cancelled { rows }
+        }
+        (TransferEvent::Cancelled { .. }, Some(note)) => failed(
+            0,
+            AppError::new(ErrorKind::Query, format!("import cancelled; {note}")),
+        ),
+        (event, Some(note)) => with_note(event, &note),
     };
     // A failed or cancelled import frees its pick before telling the window: a retry sent
     // as soon as the event arrives is not refused as running.
@@ -1094,7 +1345,9 @@ mod tests {
         });
         let req: ImportRequest = serde_json::from_value(good.clone()).unwrap();
         assert_eq!(req.mapping[1], ColumnMapping { column: "name".into(), field: 2 });
-        let ImportTarget::Existing { object } = &req.target;
+        let ImportTarget::Existing { object } = &req.target else {
+            panic!("an existing table")
+        };
         assert_eq!(object.name, "items");
         assert_eq!(req.options.delimiter, ';');
         // A path slipped in anywhere is refused, as is any other unknown field.
@@ -1112,6 +1365,82 @@ mod tests {
         let mut v = good.clone();
         v["target"]["kind"] = "file".into();
         assert!(serde_json::from_value::<ImportRequest>(v).is_err());
+    }
+
+    #[test]
+    fn new_table_requests() {
+        let v = serde_json::json!({
+            "options": {"delimiter": ",", "quote": "\"", "encoding": "utf8", "header": true},
+            "nullText": "",
+            "target": {"kind": "new", "object": {"schema": "public", "name": "people"},
+                "columns": [{"name": "name", "typeSql": "text"}, {"name": "age", "typeSql": "integer"}],
+                "idColumn": true},
+            "mapping": [{"column": "name", "field": 0}, {"column": "age", "field": 1}]
+        });
+        let req: ImportRequest = serde_json::from_value(v.clone()).unwrap();
+        let ImportTarget::New { columns, id_column, .. } = &req.target else {
+            panic!("a new table")
+        };
+        assert!(*id_column);
+        assert_eq!(columns[1], NewColumn { name: "age".into(), type_sql: "integer".into() });
+        for pointer in ["/target", "/target/columns/0"] {
+            let mut bad = v.clone();
+            bad.pointer_mut(pointer).unwrap().as_object_mut().unwrap().insert("path".into(), "x".into());
+            assert!(serde_json::from_value::<ImportRequest>(bad).is_err(), "{pointer}");
+        }
+        let mut no_id = v.clone();
+        no_id["target"].as_object_mut().unwrap().remove("idColumn");
+        assert!(serde_json::from_value::<ImportRequest>(no_id).is_err());
+
+        let p = plan_new(Dialect::Postgres, &req, 2).unwrap();
+        let create = p.create.as_ref().unwrap();
+        assert!(create.sql.starts_with("CREATE TABLE \"public\".\"people\" (\n  \"id\" bigint"), "{}", create.sql);
+        assert_eq!(p.fields, [0, 1]);
+        assert_eq!(p.target.columns[1].base_type, "integer");
+        // The mapping names the new columns, never the id column.
+        let mut r = req.clone();
+        r.mapping.push(ColumnMapping { column: "id".into(), field: 0 });
+        assert!(plan_new(Dialect::Postgres, &r, 2).unwrap_err().message.contains("no column id"));
+        // A bad type or name is refused before anything.
+        let mut r = req.clone();
+        if let ImportTarget::New { columns, .. } = &mut r.target {
+            columns[1].type_sql = "integer DEFAULT 1".into();
+        }
+        assert_eq!(plan_new(Dialect::Postgres, &r, 2).unwrap_err().kind, ErrorKind::Invalid);
+        // The value rules follow the chosen types.
+        let mut r = req.clone();
+        if let ImportTarget::New { columns, .. } = &mut r.target {
+            columns[1].type_sql = "INT".into();
+        }
+        let p = plan_new(Dialect::MySql, &r, 2).unwrap();
+        assert_eq!(p.rules[1], ValueRule::Integer);
+        let rec = Record { line: 3, fields: vec!["Ann".into(), "1.5".into()] };
+        assert!(p.row(rec).unwrap_err().error.message.contains("line 3, column age"));
+        // Binary columns are known from the type.
+        let info = new_table_info(Dialect::MySql, &ObjectRef { schema: None, name: "t".into() },
+            &[NewColumn { name: "b".into(), type_sql: "VARBINARY(8)".into() }]);
+        assert!(info.columns[0].binary);
+        for d in [Dialect::SqlServer, Dialect::ClickHouse] {
+            assert_eq!(plan_new(d, &req, 2).unwrap_err().message, NOT_IMPORTABLE);
+        }
+        assert!(plan_new(Dialect::Postgres, &request(&[("id", 0)]), 2).is_err());
+    }
+
+    #[test]
+    fn existing_names_are_refused() {
+        let o = ObjectRef { schema: None, name: "t".into() };
+        let e = refuse_existing(&o, Ok(())).unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, "table t already exists"));
+        assert!(refuse_existing::<()>(&o, Err(AppError::new(ErrorKind::NotFound, "x"))).is_ok());
+        let other = refuse_existing::<()>(&o, Err(AppError::new(ErrorKind::ConnectionLost, "x")));
+        assert_eq!(other.unwrap_err().kind, ErrorKind::ConnectionLost);
+    }
+
+    #[test]
+    fn notes_join_failure_messages() {
+        let e = failed(0, AppError::new(ErrorKind::Query, "bad"));
+        let TransferEvent::Failed { error, .. } = with_note(e, "dropped") else { panic!() };
+        assert_eq!(error.message, "bad; dropped");
     }
 
     #[test]
@@ -1377,6 +1706,7 @@ mod tests {
                 header_issues: vec![],
                 problem: None,
                 truncated: false,
+                inferred: vec!["integer".into()],
             },
         };
         let v = serde_json::to_value(pick).unwrap();
@@ -1385,7 +1715,7 @@ mod tests {
             serde_json::json!({"importId": "i", "fileName": "items.csv", "encodingCertain": true,
                 "preview": {"options": {"delimiter": ",", "quote": "\"", "encoding": "utf8", "header": true},
                 "headers": ["id"], "rows": [["1"]], "lines": [2], "sizeBytes": 5,
-                "headerIssues": [], "problem": null, "truncated": false}})
+                "headerIssues": [], "problem": null, "truncated": false, "inferred": ["integer"]}})
         );
     }
 }

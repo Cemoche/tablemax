@@ -3266,6 +3266,26 @@ export const strings = {
       /** The last import of this window failed: nothing was written, the file can be tried again. */
       lastFailed: "The import failed: nothing was written",
       transferTitle: (name: string) => `Import into ${name}`,
+      /** The target list's entry for a table the import creates (Task 13). */
+      newTable: "New table…",
+      newTableName: "New table name",
+      noTableName: "Name the new table.",
+      /** The types of the new table's columns: as detected from the file, or text for all. */
+      types: "Column types",
+      detectTypes: "Detect types",
+      allText: "All text",
+      idColumn: "Add an id column",
+      idColumnHint: "An id primary key, numbered by the database, as the table's first column",
+      /** Next to the unchecked id column choice. */
+      idColumnNote: "Without a primary key, the table cannot be edited in the grid.",
+      newColumnName: (field: string) => `Column name for ${field}`,
+      newColumnType: (field: string) => `Column type for ${field}`,
+      importField: (field: string) => `Import ${field}`,
+      nameColumn: "Column name",
+      typeColumn: "Type",
+      emptyColumnName: "Every imported field needs a column name.",
+      /** The new table's types are checked by the database client before anything runs. */
+      typeHint: "A type of this database, such as integer or varchar(100)",
     },
     sizeUnits: ["B", "KB", "MB", "GB", "TB"],
     size: (value: string, unit: string) => `${value} ${unit}`,
