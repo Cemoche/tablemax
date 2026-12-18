@@ -211,7 +211,7 @@ const startCommit = async (onClose = vi.fn()) => {
   return onClose;
 };
 
-const escape = () => fireEvent.keyDown(window, { key: "Escape" });
+const escape = () => fireEvent.keyDown(document.body, { key: "Escape" });
 
 test("Escape in the same tick as the Import click, and Cancel, do nothing while the commit runs", async () => {
   const onClose = await startCommit();

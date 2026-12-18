@@ -2229,6 +2229,24 @@ impl SessionManager {
         Ok(ws.traffic.totals())
     }
 
+    /// The database the workspace is on, by name: the one it switched to, else its
+    /// connection's own (`None` when the connection names none, e.g. SQLite). Unlike
+    /// [`Self::workspace_database`], switching back to the connection's own database gives
+    /// the same answer as never switching.
+    pub fn workspace_database_name(&self, workspace_id: &str) -> AppResult<Option<String>> {
+        let st = self.state();
+        let ws = st
+            .workspaces
+            .get(workspace_id)
+            .ok_or_else(|| workspace_not_found(workspace_id))?;
+        Ok(ws.database.clone().or_else(|| {
+            ws.config
+                .database
+                .clone()
+                .filter(|db| !db.trim().is_empty())
+        }))
+    }
+
     /// The workspace's switched-to database (`None`: the connection's own).
     pub fn workspace_database(&self, workspace_id: &str) -> AppResult<Option<String>> {
         let st = self.state();
@@ -10630,6 +10648,38 @@ mod tests {
         fn delete(&self, _: &SecretKey) -> AppResult<()> {
             Err(AppError::new(ErrorKind::Secret, "no keyring"))
         }
+    }
+
+    /// A keyring that stops answering (#386): connect, save and delete return a Secret error
+    /// after the time limit instead of hanging; the first one waits, the next are refused
+    /// at once until the keyring answers.
+    #[tokio::test]
+    async fn keyring_commands_return_when_the_keyring_hangs() {
+        use crate::secrets::BoundedSecretStore;
+        use crate::secrets::testing::GatedSecretStore;
+        let gate = Arc::new(GatedSecretStore::new());
+        // The save below must succeed (long first limit); the calls after it must time out.
+        let (long, short) = (Duration::from_secs(60), Duration::from_millis(50));
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(&dir, Arc::new(BoundedSecretStore::with_timeouts(gate.clone(), long, short)));
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::Keyring);
+        c.host = "127.0.0.1".into();
+        c.port = 1;
+        let saved = mgr.save_connection(c, Some("tablemax".into()), None).await.unwrap();
+        gate.close();
+        let limit = Duration::from_secs(60);
+        let err = tokio::time::timeout(limit, mgr.test_connection(&saved, None, None, None)).await.expect("connect returned").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Secret);
+        assert!(err.message.contains("timed out"), "{}", err.message);
+        let err = tokio::time::timeout(limit, mgr.save_connection(saved.clone(), Some("typed".into()), None))
+            .await
+            .expect("save returned")
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Secret);
+        let err = tokio::time::timeout(limit, mgr.delete_connection(&saved.id)).await.expect("delete returned").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Secret);
+        assert_eq!(mgr.list_connections().await.unwrap().len(), 1, "the row is kept");
+        gate.open();
     }
 
     #[tokio::test]
