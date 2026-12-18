@@ -63,6 +63,7 @@ import type { ResizeDirection } from "./types";
 import type { WindowReady } from "./types";
 import type { AlterOp, StructureOutcome, StructurePreview, TableAction } from "./types";
 import type { DocExportRequest, ExplainResult, ExportRequest, TransferEvent, TransferStart } from "./types";
+import type { CsvPick, CsvPreview, CsvReadOptions, ImportRequest } from "./types";
 import type { DataFolderNotice, RepairNotice } from "./types";
 import type { UpdateEvent, UpdateInfo, UpdateStatus } from "./types";
 
@@ -350,6 +351,12 @@ export const changesPreview = (
  * rejected with confirmationRequired (message: the change indices, "0,1") before anything
  * is built or run; re-send it with `confirmed = true` once the user confirmed. Only one
  * commit per workspace: another one while it runs rejects with invalid.
+ *
+ * `identity`: the `TableInfo.identity` of the table the changes were made on (null: none
+ * known). The backend checks it inside the commit's transaction and rejects with invalid
+ * (`isTableReplaced`, nothing written) when the table was dropped and created again under the
+ * same name since, or (MySQL / MariaDB, SQLite) changed; null is rejected on an engine that
+ * has identities (`isTableNotIdentified`) (#791).
  */
 export const changesApply = (
   workspaceId: string,
@@ -357,8 +364,9 @@ export const changesApply = (
   target: string | null,
   object: ObjectRef,
   changes: RowChange[],
+  identity: string | null,
   confirmed = false,
-) => invoke<ApplyOutcome>("changes_apply", { workspaceId, tab: { database, target }, object, changes, confirmed });
+) => invoke<ApplyOutcome>("changes_apply", { workspaceId, tab: { database, target }, object, changes, confirmed, identity });
 
 /** Cancels the workspace's commit in flight (no-op when none): it rejects with cancelled. */
 export const changesCancel = (workspaceId: string) =>
@@ -476,6 +484,45 @@ export const exportStart = (
   channel.onmessage = onEvent;
   return invoke<TransferStart | null>("export_start", { workspaceId, request, confirmed, onEvent: channel });
 };
+
+/**
+ * Opens the native open dialog (from the backend: no path goes through the webview) for a
+ * CSV file to import into a table of the workspace, and previews it with the detected
+ * options. Resolves `null` when the dialog is cancelled. The file stays usable by its
+ * `importId`, for this workspace only, for 10 minutes.
+ */
+export const importCsvPick = (workspaceId: string) =>
+  invoke<CsvPick | null>("import_csv_pick", { workspaceId });
+
+/** The preview of the picked file read with other options. */
+export const importCsvPreview = (workspaceId: string, importId: string, options: CsvReadOptions) =>
+  invoke<CsvPreview>("import_csv_preview", { workspaceId, importId, options });
+
+/** The SQL the import's confirmation shows: its first INSERT, then a comment for the rest. */
+export const importCsvSqlPreview = (workspaceId: string, importId: string, request: ImportRequest) =>
+  invoke<string[]>("import_csv_sql_preview", { workspaceId, importId, request });
+
+/**
+ * Imports the picked file in one transaction. Rejects before anything runs when the request
+ * is refused, and with `confirmationRequired` on a connection whose safe mode confirms
+ * writes: call again with `confirmed = true` once the user confirmed. The job's events then
+ * arrive on `onEvent` (possibly before the promise resolves).
+ */
+export const importCsvStart = (
+  workspaceId: string,
+  importId: string,
+  request: ImportRequest,
+  onEvent: (e: TransferEvent) => void,
+  confirmed = false,
+) => {
+  const channel = new Channel<TransferEvent>();
+  channel.onmessage = onEvent;
+  return invoke<TransferStart>("import_csv_start", { workspaceId, importId, request, confirmed, onEvent: channel });
+};
+
+/** Forgets the picked file (the import window closed without importing). */
+export const importCsvDiscard = (workspaceId: string, importId: string) =>
+  invoke<void>("import_csv_discard", { workspaceId, importId });
 
 /**
  * The ER graph of `schema` (null = the engine's default), read on the dedicated SQL session

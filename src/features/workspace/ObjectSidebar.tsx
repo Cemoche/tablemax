@@ -13,6 +13,7 @@ import { useSettings } from "../../stores/settings";
 import { useSidebar } from "../../stores/sidebar";
 import { useDiagramViews } from "../../stores/diagramViews";
 import { type Workspace, capabilitiesOf, sqlDialect, useWorkspaces } from "../../stores/workspaces";
+import { useTransfers } from "../../stores/transfers";
 import { ContextMenu, type MenuAnchor, type MenuItem, restoreFocusOnClose } from "../sidebar/ContextMenu";
 import { ObjectIcon } from "../sidebar/ObjectIcon";
 import { SidebarSearch, nameMatches } from "../sidebar/SidebarSearch";
@@ -20,6 +21,7 @@ import { copyText } from "../sidebar/sqlActions";
 import { collectionTip, tipLabel, useStatsTip } from "../documents/statsTip";
 import { type TreeApi, treeRowHeight, useVirtualTree } from "../sidebar/virtualTree";
 import { StatusText } from "../chrome/StatusText";
+import { exportSupported } from "../transfer/exportSupport";
 
 export { type TreeApi, treeRowHeight };
 
@@ -94,6 +96,8 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
   /** The row last clicked; until another tab is shown, it wins over the active tab's object. */
   const [selected, setSelected] = useState<string | null>(null);
   const tree = useRef<TreeApi | null>(null);
+  /** Counts the Export… requests: a late table_info reply of an older one is dropped. */
+  const exportRequest = useRef(0);
   const { id, currentSchema, database, activeTabId } = workspace;
   const caps = capabilitiesOf(workspace);
   const { match, showTables, showViews } = useSidebar(
@@ -363,6 +367,34 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
                 if (schema === null) return;
                 const tabId = useWorkspaces.getState().openDiagramTab(id, schema);
                 useDiagramViews.getState().focusTable(tabId, o.name, true);
+              },
+            },
+          ]
+        : []),
+      // Import / export (Task 8): every row and every column of the table or view.
+      ...(exportSupported(workspace.dialect) && !caps.documents
+        ? [
+            {
+              label: S.menu.export,
+              run: () => {
+                setNotice(null);
+                // Only the latest Export… answers: an older, slower reply is dropped.
+                const request = ++exportRequest.current;
+                ipc
+                  .tableInfo(id, ref, false)
+                  .then((info) => {
+                    if (request !== exportRequest.current) return;
+                    const names = info.columns.map((c) => c.name);
+                    useTransfers.getState().openExport({
+                      workspaceId: id,
+                      title: o.name,
+                      source: { kind: "table", object: ref, columns: [], filters: [], combine: "and", sort: null },
+                      columns: names,
+                      checked: names,
+                      tableSource: info.kind === "table",
+                    });
+                  })
+                  .catch((e: unknown) => request === exportRequest.current && setNotice(S.exportFailed(toAppError(e).message)));
               },
             },
           ]

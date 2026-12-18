@@ -22,12 +22,16 @@ test("the commit and preview commands always send the tab's database and target"
   for (const [database, target] of [["app", "server-1"], [null, null]] as const) {
     invoke.mockClear();
     await changesPreview("w1", database, target, object, changes);
-    await changesApply("w1", database, target, object, changes, true);
+    await changesApply("w1", database, target, object, changes, database === null ? null : "oid-1", true);
     await structurePreview("w1", database, target, object, ops);
     await structureApply("w1", database, target, object, ops, false, approved);
     expect(invoke.mock.calls).toEqual([
       ["changes_preview", { workspaceId: "w1", tab: { database, target }, object, changes }],
-      ["changes_apply", { workspaceId: "w1", tab: { database, target }, object, changes, confirmed: true }],
+      [
+        "changes_apply",
+        // #791: the table's identity as the tab read it, always sent (null: none known).
+        { workspaceId: "w1", tab: { database, target }, object, changes, confirmed: true, identity: database === null ? null : "oid-1" },
+      ],
       ["structure_preview", { workspaceId: "w1", tab: { database, target }, object, ops }],
       ["structure_apply", { workspaceId: "w1", tab: { database, target }, object, ops, confirmed: false, approved }],
     ]);
