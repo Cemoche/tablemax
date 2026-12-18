@@ -25,7 +25,6 @@ import {
 } from "./filterDrafts";
 import { FilterSqlPreview, type SqlPreviewState } from "./FilterSqlPreview";
 import { type MenuEntry, MenuButton } from "./MenuButton";
-import { ROW_EXPORT_SHIPPED } from "./rowExport";
 
 interface Props {
   /** The bar's element id (the Filters button controls it). */
@@ -52,6 +51,11 @@ interface Props {
    * Clear are off, with this as their tooltip.
    */
   blocked?: string | null;
+  /**
+   * Export opens the export window on the rows the applied filters give (import / export
+   * plan, Task 9). Absent (a connection that cannot export): Export stays off, with a tooltip.
+   */
+  onExport?: () => void;
 }
 
 const f = strings.filters;
@@ -103,7 +107,7 @@ const without = <T,>(s: Set<T>, v: T) => {
  * The filter bar above the grid (spec §2.3, #103). One row per condition:
  * `[✓] [column] [operator] [value…] [Apply] [−] [+]` (checkbox Ctrl+B, Apply Enter: this
  * condition alone, − Ctrl+Shift+I, + Ctrl+I). Under the rows one footer line:
- * `[⚙] [Export] [SQL]` (Export once it ships, `rowExport.ts`), the shortcut hints (from the
+ * `[⚙] [Export] [SQL]`, the shortcut hints (from the
  * live keymap), `[Clear] [Apply All ⌄]`;
  * the ⌄ menu applies with AND (Ctrl+Enter) or OR (Ctrl+Shift+Enter). Ctrl+↑ / Ctrl+↓ move
  * between rows, the jump keys to the row's column and operator; Escape hides the bar.
@@ -123,6 +127,7 @@ export function FilterBar({
   focusSeq,
   start = null,
   blocked = null,
+  onExport,
 }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const uid = useId();
@@ -353,7 +358,7 @@ export function FilterBar({
   const shortcut = (action: KeymapActionId) => effectiveShortcut(action, keymap);
   const hint = (label: string, action: KeymapActionId) => tip(label, formatShortcut(shortcut(action)));
   const h = f.hints;
-  const hints = [
+  const hintItems = [
     f.hint(h.show, formatShortcut(shortcut("grid.filters"))),
     f.hint(h.hide, formatShortcut("Escape")),
     f.hint(h.insert, formatShortcut(shortcut("filters.add"))),
@@ -364,7 +369,8 @@ export function FilterBar({
     f.hint(h.down, formatShortcut(shortcut("filters.down"))),
     f.hint(h.column, formatShortcut(shortcut("filters.column"))),
     f.hint(h.operator, formatShortcut(shortcut("filters.operator"))),
-  ].join(f.hintSeparator);
+  ];
+  const hints = hintItems.join(f.hintSeparator);
 
   // The SQL preview: what Apply All would apply (checked, touched rows, the current join).
   const sqlButton = useRef<HTMLButtonElement>(null);
@@ -615,7 +621,8 @@ export function FilterBar({
           </div>
         );
       })}
-      <div role="group" aria-label={f.footer} className="flex h-[30px] min-w-0 items-center gap-1.5">
+      {/* In a narrow pane the footer's controls wrap onto a second line (#636). */}
+      <div role="group" aria-label={f.footer} className="flex min-h-[30px] min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
         <MenuButton
           label={f.options}
           title={f.options}
@@ -626,23 +633,20 @@ export function FilterBar({
         >
           <SlidersHorizontal aria-hidden size={14} strokeWidth={1.6} />
         </MenuButton>
-        {/* Not shown until the export of rows ships (rowExport.ts); then focusable, its
-            tooltip says why it is off, it does nothing, until the import-export plan wires it. */}
-        {ROW_EXPORT_SHIPPED && (
-          <>
-            <button
-              type="button"
-              className={button}
-              {...softDisabled(true)}
-              {...tip(f.exportUnavailable)}
-              aria-describedby={`${uid}-export`}
-            >
-              {f.export}
-            </button>
-            <span id={`${uid}-export`} hidden>
-              {f.exportUnavailable}
-            </span>
-          </>
+        {/* Off (focusable, its tooltip says why) where the connection cannot export. */}
+        <button
+          type="button"
+          className={button}
+          {...softDisabled(!onExport, () => onExport?.())}
+          {...tip(onExport ? f.exportTitle : f.exportUnavailable)}
+          aria-describedby={onExport ? undefined : `${uid}-export`}
+        >
+          {f.export}
+        </button>
+        {!onExport && (
+          <span id={`${uid}-export`} hidden>
+            {f.exportUnavailable}
+          </span>
         )}
         {previewSql && (
           <div className="relative">
@@ -660,12 +664,21 @@ export function FilterBar({
             {sql && <FilterSqlPreview state={sql} onClose={closeSql} />}
           </div>
         )}
+        {/* One line of whole hints (#636): what does not fit wraps onto a second line, which
+            the 16 px box hides; a hint is never cut. The tooltip lists them all. The line
+            starts with an empty item (its gap taken back), so even the first hint wraps away
+            when it does not fit: a flex line always keeps its first item, however wide. */}
         <p
           data-testid="filter-hints"
           {...tip(hints)}
-          className="min-w-0 flex-1 truncate px-1 text-xs whitespace-pre text-text-2"
+          className="flex h-4 min-w-0 flex-1 basis-0 flex-wrap gap-x-3 overflow-hidden px-1 text-xs leading-4 text-text-2"
         >
-          {hints}
+          <span aria-hidden data-hint-spacer="" className="-mr-3 h-4 w-0 shrink-0" />
+          {hintItems.map((text) => (
+            <span key={text} data-whole="or-none" className="shrink-0 whitespace-pre">
+              {text}
+            </span>
+          ))}
         </p>
         <button
           type="button"

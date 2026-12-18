@@ -100,7 +100,7 @@ test("a table tab records the database it was opened on and names it in its comm
   expect(edit(t1)).toBe(true);
   const changes = pending().toChanges(t1);
   await expect(pending().commit(t1, "w1", obj)).resolves.toBe(true);
-  expect(ipc.changesApply).toHaveBeenCalledWith("w1", "app", null, obj, changes, false);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", "app", null, obj, changes, null, false);
   // A protected connection: the confirmation's preview and the confirmed commit name it too.
   expect(edit(t1, "c")).toBe(false); // locked until the reload lands
   pending().pageSettled(t1, pending().epochOf(t1), true);
@@ -110,7 +110,7 @@ test("a table tab records the database it was opened on and names it in its comm
   await pending().commit(t1, "w1", obj);
   expect(ipc.changesPreview).toHaveBeenCalledWith("w1", "app", null, obj, pending().toChanges(t1));
   await pending().confirmCommit(t1);
-  expect(ipc.changesApply).toHaveBeenLastCalledWith("w1", "app", null, obj, expect.any(Array), true);
+  expect(ipc.changesApply).toHaveBeenLastCalledWith("w1", "app", null, obj, expect.any(Array), null, true);
 });
 
 test("a structure commit names the tab's database too", async () => {
@@ -221,7 +221,7 @@ test("a table tab that recorded no database names none: the backend decides", as
   });
   expect(edit("t9")).toBe(true);
   await pending().commit("t9", "w1", obj);
-  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, obj, expect.any(Array), false);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, obj, expect.any(Array), null, false);
 });
 
 test("a reconnect that lands on the configured database does not relabel a tab opened on another: it stays on its database, locked, and commits nothing", async () => {

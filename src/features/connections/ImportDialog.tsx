@@ -62,7 +62,6 @@ export function ImportDialog({ onClose }: Props) {
   /** The previewed import not committed yet (discarded on close). */
   const pending = useRef<string | null>(null);
   const ref = useRef<HTMLFormElement>(null);
-  useModalFocus(ref);
   const mounted = useRef(true);
 
   const discard = (importId: string | null) => void ipc.importTablePlusDiscard(importId).catch(() => {});
@@ -74,6 +73,7 @@ export function ImportDialog({ onClose }: Props) {
     pending.current = null;
     onClose();
   };
+  useModalFocus(ref, undefined, close);
 
   useEffect(() => {
     mounted.current = true;
@@ -84,16 +84,6 @@ export function ImportDialog({ onClose }: Props) {
     };
   }, []);
 
-  useEffect(() => {
-    // Taken (preventDefault): the connection form behind does not close on the same press.
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.preventDefault();
-      close();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  });
 
   /** Reads the export: the last picked file again with `reusePick`, else a new pick. */
   const read = async (reusePick: boolean) => {

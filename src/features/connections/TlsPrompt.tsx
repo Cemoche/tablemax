@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef } from "react";
+import { useId, useRef } from "react";
 import { strings } from "../../lib/strings";
 import { useModalFocus } from "../../lib/useModalFocus";
 import type { TlsProblem } from "./useConnectFlow";
@@ -22,17 +22,7 @@ interface Props {
  */
 export function TlsPrompt({ problem, message, onLower, onProvideCa, onCancel }: Props) {
   const ref = useRef<HTMLDivElement>(null);
-  useModalFocus(ref);
-  useEffect(() => {
-    // Taken (preventDefault): the connection form behind does not close on the same press.
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.preventDefault();
-      onCancel();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onCancel]);
+  useModalFocus(ref, undefined, onCancel);
   const titleId = useId();
   const messageId = useId();
   const explainId = useId();

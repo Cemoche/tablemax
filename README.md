@@ -636,7 +636,7 @@ last bullet).
 
 ## MongoDB (read only)
 
-TableMax reads MongoDB 4.4 and newer (an older server is refused with a message saying so).
+TableMax reads MongoDB 4.4 and newer, 4.4.0 included (checked on a real 4.4.0 server; an older server is refused with a message saying so).
 It writes nothing: no document, index or collection can be created, changed or deleted, and
 the collection tab carries a **Read only** badge.
 

@@ -1,0 +1,20 @@
+# pnpm settings. pnpm 11 and later do not read the `pnpm` field of package.json (they refuse to
+# install with ERR_PNPM_VERIFY_DEPS_BEFORE_RUN); pnpm 10 (CI, the dev container) reads both.
+# The lockfile's `overrides` and `patchedDependencies` blocks come from here.
+
+overrides:
+  "@babel/core>semver": ^6.3.2
+
+# Keyed on the exact version: a Glide bump fails the install until the patch is carried over.
+patchedDependencies:
+  "@glideapps/glide-data-grid@6.0.3": patches/glide-data-grid-exact-pixel-ratio.patch
+
+# Advisories pnpm audit ignores (scripts/check-advisories.sh), each with a reason and a date:
+# the two minimatch ids, 2026-12-14, reachable only through @linaria/utils, linaria's build
+# plugin, which our build never runs, and not in the built frontend.
+# `auditConfig` is the name pnpm 10 reads; pnpm 11.15+ also has `audit.ignore` and pnpm 12.28
+# warns that pnpm 13 will not read `auditConfig`: rename it when CI moves to pnpm 11 or later.
+auditConfig:
+  ignoreGhsas:
+    - GHSA-g3hv-75wg-m249
+    - GHSA-c859-jr93-m5j4

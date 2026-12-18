@@ -26,7 +26,7 @@ use super::query::{
     rowid_name, sqlite_without_affinity,
 };
 use super::sql::{qualified, quote_ident, quote_literal, reserve_value};
-use super::{Dialect, ObjectKind};
+use super::{Dialect, ObjectKind, ObjectRef};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::value::{BYTES_PREVIEW, CellValue, decode_hex};
 
@@ -38,6 +38,54 @@ pub const STALE_ROW: &str = "the row was deleted or its key changed since it was
 /// `RAISE(IGNORE)`).
 pub const SKIPPED_ROW: &str =
     "the database skipped the change (a trigger or a rule left the row as it was)";
+
+/// A commit refused inside its own transaction, before any change was sent, because the
+/// table it names is not the one whose metadata the tab read (#791): dropped and created
+/// again under the same name, dropped, or, where the engine cannot tell that from an
+/// `ALTER` (MySQL / MariaDB, SQLite: see each driver's `identity`), changed. Kind
+/// `Invalid`; nothing was written.
+pub const TABLE_REPLACED: &str =
+    "the table was dropped and created again, or changed, since this tab read it: nothing was written";
+
+/// What `Session::apply_guarded` checks before any change: `object` (schema included, as
+/// `TableInfo.object` names it) is still the table whose `TableInfo.identity` is `identity`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableGuard {
+    pub object: ObjectRef,
+    pub identity: String,
+}
+
+/// SQLite's [`TABLE_REPLACED`]: its identity is the schema cookie of the whole database
+/// file (`sqlite::identity`), so what is known is only that the database's structure
+/// changed, whichever table, index, view or trigger it was. Kind `Invalid`; nothing written.
+pub const DATABASE_STRUCTURE_CHANGED: &str = "the database's structure changed since this tab read the table (a table, index or view was created, changed or dropped): nothing was written";
+
+/// The refusal of a commit whose table is not the one the tab read, as `d` can say it:
+/// [`DATABASE_STRUCTURE_CHANGED`] on SQLite, [`TABLE_REPLACED`] elsewhere.
+pub fn not_the_table_read(d: Dialect) -> AppError {
+    let message = if d == Dialect::Sqlite {
+        DATABASE_STRUCTURE_CHANGED
+    } else {
+        TABLE_REPLACED
+    };
+    AppError::new(ErrorKind::Invalid, message)
+}
+
+/// Whether `e` is a [`not_the_table_read`] refusal.
+pub fn is_not_the_table_read(e: &AppError) -> bool {
+    e.kind == ErrorKind::Invalid
+        && (e.message == TABLE_REPLACED || e.message == DATABASE_STRUCTURE_CHANGED)
+}
+
+/// `Invalid` ([`not_the_table_read`] of `d`) unless `found`, the identity read inside the
+/// commit's transaction (`None`: no such table any more), is the guard's.
+pub(crate) fn check_identity(d: Dialect, guard: &TableGuard, found: Option<&str>) -> AppResult<()> {
+    if found == Some(guard.identity.as_str()) {
+        Ok(())
+    } else {
+        Err(not_the_table_read(d))
+    }
+}
 
 /// How long `Session::apply` lets a change wait for a row lock held by another session
 /// (PostgreSQL `lock_timeout`, MySQL/MariaDB `innodb_lock_wait_timeout`, spec §4): past
@@ -1009,6 +1057,28 @@ pub(crate) fn commit_failed(affected: Vec<u64>, e: AppError) -> AppResult<ApplyO
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #791: only the very identity read passes; a table gone (`None`) never does.
+    #[test]
+    fn check_identity_passes_only_the_same_table() {
+        let guard = TableGuard {
+            object: ObjectRef {
+                schema: Some("public".into()),
+                name: "t".into(),
+            },
+            identity: "16384".into(),
+        };
+        assert!(check_identity(Dialect::Postgres, &guard, Some("16384")).is_ok());
+        for found in [Some("16385"), Some(""), None] {
+            let e = check_identity(Dialect::Postgres, &guard, found).unwrap_err();
+            assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, TABLE_REPLACED));
+            assert!(is_not_the_table_read(&e));
+            // SQLite says what it knows: the database's structure changed.
+            let e = check_identity(Dialect::Sqlite, &guard, found).unwrap_err();
+            assert_eq!(e.message, DATABASE_STRUCTURE_CHANGED);
+            assert!(is_not_the_table_read(&e));
+        }
+    }
     use crate::driver::ObjectRef;
 
     fn column(name: &str, type_name: &str, base_type: &str) -> ColumnInfo {
@@ -1051,6 +1121,7 @@ mod tests {
             foreign_keys: vec![],
             row_key: Some(vec!["id".into(), "code".into()]),
             has_rowid: false,
+            identity: None,
             order_key: Vec::new(),
         }
     }

@@ -85,6 +85,11 @@ export async function layoutFindings(app: App): Promise<string[]> {
       await settle(page);
       const report: LayoutReport = await page.evaluate(checkLayout);
       const at = `${w}×${h} @${Math.round(scale * 100)}%`;
+      // LAYOUT_SHOTS=<dir>: a screenshot of every size, for a pull request's before / after.
+      if (process.env.LAYOUT_SHOTS) {
+        const name = `${test.info().title}-${w}x${h}-${Math.round(scale * 100)}`.replace(/[^\w.-]+/g, "-");
+        await page.screenshot({ path: `${process.env.LAYOUT_SHOTS}/${name}.png` });
+      }
       if (report.checked === 0) all.push(`[${at}] no visible control on this screen: did it open?`);
       for (const f of report.findings) all.push(`[${at}] ${f.rule}: ${f.element} ${f.detail}`);
       if (process.env.LAYOUT_DEBUG) console.log(`${at}: ${report.checked} controls`);

@@ -1,5 +1,5 @@
-import { useEffect, useId, useRef } from "react";
-import { isTopModal, useModalFocus } from "../../lib/useModalFocus";
+import { useId, useRef } from "react";
+import { useModalFocus } from "../../lib/useModalFocus";
 
 interface Props {
   title: string;
@@ -41,19 +41,9 @@ export function ConfirmDialog({
   const ref = useRef<HTMLDivElement>(null);
   const titleId = useId();
   const messageId = useId();
-  useModalFocus(ref, fallbackFocus);
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      // Only the topmost question answers: Escape never cancels two stacked ones at once.
-      if (e.key === "Escape" && isTopModal(ref.current)) {
-        e.preventDefault();
-        // A held key acts once: its repeats never cancel a question they just opened.
-        if (!e.repeat) onCancel();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onCancel]);
+  // Escape is the topmost modal's (`useModalFocus`), once per press: a held key's repeats
+  // never cancel a question they just opened.
+  useModalFocus(ref, fallbackFocus, onCancel);
   return (
     <div className={`fixed inset-0 ${system ? "z-system" : "z-confirm"} flex items-center justify-center bg-bg/70`}>
       <div
