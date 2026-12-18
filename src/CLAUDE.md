@@ -84,6 +84,15 @@ The UI follows the redesign spec `docs/superpowers/specs/2026-10-19-tablemax-ui-
   from another is ABOVE it by layer, never by a bigger number. The shared primitives
   (ConfirmDialog, ContextMenu, GridContextMenu, MenuButton, TooltipLayer, ResizeHandles) carry
   their layer: their users add none.
+- Escape in a modal (#426): the TOPMOST open modal owns it, wherever the focus is. A dialog never
+  listens for Escape itself: it passes `onEscape` to `useModalFocus(ref, fallback, onEscape)`
+  (`useFocusTrap(ref, active, onEscape)`), which runs one document listener for the top trap, once
+  per press; a busy dialog's handler does nothing and the press is still consumed. A menu or
+  popover inside a modal keeps its own Escape only on its element (React `onKeyDown`, prevent or
+  stop) or in the capture phase (a document listener registered after the trap opened never sees
+  the key; an open `role="menu"` is left the key). The top is the last OPENED trap, not the one
+  drawn on top (an async `z-modal` opened over a `z-confirm` gets the key), and a nested dialog
+  mounted in the same commit as its parent becomes the top (its effect runs first: the parent is).
 - A new dialog uses `z-modal`, a toolbar or page popover `z-popover`, a nested question
   `z-confirm`. A raw `z-50` / `-z-10` / `z-[n]` / `z-(--x)` / inline `zIndex` / CSS `z-index` is
   refused by `src/styles/zIndex.test.ts`, except the LOCAL cases of its allow-list (a sticky
