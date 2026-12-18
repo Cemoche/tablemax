@@ -2233,6 +2233,24 @@ impl SessionManager {
         Ok(ws.traffic.totals())
     }
 
+    /// The database the workspace is on, by name: the one it switched to, else its
+    /// connection's own (`None` when the connection names none, e.g. SQLite). Unlike
+    /// [`Self::workspace_database`], switching back to the connection's own database gives
+    /// the same answer as never switching.
+    pub fn workspace_database_name(&self, workspace_id: &str) -> AppResult<Option<String>> {
+        let st = self.state();
+        let ws = st
+            .workspaces
+            .get(workspace_id)
+            .ok_or_else(|| workspace_not_found(workspace_id))?;
+        Ok(ws.database.clone().or_else(|| {
+            ws.config
+                .database
+                .clone()
+                .filter(|db| !db.trim().is_empty())
+        }))
+    }
+
     /// The workspace's switched-to database (`None`: the connection's own).
     pub fn workspace_database(&self, workspace_id: &str) -> AppResult<Option<String>> {
         let st = self.state();

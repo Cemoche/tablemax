@@ -83,7 +83,7 @@ import type {
 } from "./types";
 import type { SessionSecurity, TlsState } from "./types";
 import { RESIZE_DIRECTIONS, type ResizeDirection } from "./types";
-import type { ExportRequest, TransferEvent, TransferStart } from "./types";
+import type { CsvPick, ExportRequest, ImportRequest, TransferEvent, TransferStart } from "./types";
 import type { DataFolderNotice, RepairNotice } from "./types";
 import type {
   AlterOp,
@@ -315,6 +315,33 @@ test("DocExportRequest fixtures", () => {
   expect(requests[1].scope).toEqual({ kind: "page", offset: 50, limit: 25 });
   const formats: DocExportFormat[] = [{ kind: "jsonRelaxed" }, { kind: "jsonCanonical" }, { kind: "csv", fields: [] }];
   expect(formats.map((f) => f.kind)).toEqual(["jsonRelaxed", "jsonCanonical", "csv"]);
+});
+
+// transfer/import.rs ImportRequest and CsvPick: the same JSON as its Rust tests
+// requests_reject_unknown_fields and pick_serde_shape.
+test("ImportRequest and CsvPick fixtures", () => {
+  const request: ImportRequest = JSON.parse(
+    '{"options":{"delimiter":";","quote":"\\"","encoding":"windows1252","header":true},"nullText":"\\\\N","target":{"kind":"existing","object":{"schema":"public","name":"items"}},"mapping":[{"column":"id","field":0},{"column":"name","field":2}]}',
+  );
+  expect(request.options).toEqual({ delimiter: ";", quote: '"', encoding: "windows1252", header: true });
+  expect(request.nullText).toBe("\\N");
+  expect(request.target).toEqual({ kind: "existing", object: { schema: "public", name: "items" } });
+  expect(request.mapping[1]).toEqual({ column: "name", field: 2 });
+  const pick: CsvPick = JSON.parse(
+    '{"importId":"i","fileName":"items.csv","encodingCertain":true,"preview":{"options":{"delimiter":",","quote":"\\"","encoding":"utf8","header":true},"headers":["id"],"rows":[["1"]],"lines":[2],"sizeBytes":5,"headerIssues":[],"problem":null,"truncated":false}}',
+  );
+  expect(Object.keys(pick)).toEqual(["importId", "fileName", "encodingCertain", "preview"]);
+  expect(Object.keys(pick.preview)).toEqual([
+    "options",
+    "headers",
+    "rows",
+    "lines",
+    "sizeBytes",
+    "headerIssues",
+    "problem",
+    "truncated",
+  ]);
+  expect(pick.preview.lines).toEqual([2]);
 });
 
 // transfer/export.rs ExportRequest: the same JSON as its Rust test request_shapes.

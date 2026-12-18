@@ -88,7 +88,7 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   budget goes alone); reads only, cancellable, and a reader that goes away (channel or
   budget closed) stops the read on the server. SQLite text that is not valid UTF-8 stops the
   export (`Invalid`, naming the column, never the value) instead of becoming U+FFFD (#845).
-  `bulk.rs` + `Session::insert_batches` (file imports; no command reaches it yet): rows from
+  `bulk.rs` + `Session::insert_batches` (file imports, `transfer/import.rs`): rows from
   a bounded channel written by multi-row `INSERT`s in one transaction, all or nothing.
   Values are always bound parameters, names quoted (`sql.rs`), a NUL byte in a name
   refused; batches bounded in rows and bytes (`BulkBatcher`, enforced), statements by the
@@ -109,12 +109,17 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   them, `HostKeyAlias`, the app file the only one written; a changed key names its
   `<file>:<line>`, shown to the user, never logged), MongoDB's loopback end of a tunnel (`socks.rs`), the
   SSH agent a tunnel authenticates with (`agent.rs`: `SSH_AUTH_SOCK` on Unix; on Windows
-  `SSH_AUTH_SOCK` when it names a pipe, the OpenSSH agent pipe, then Pageant; an agent only
-  ever falls back to another agent, never to a password or a key file).
+  `SSH_AUTH_SOCK` when it names a pipe, then the OpenSSH agent pipe, then Pageant's pipe
+  (`pageant.rs`: its per-user name computed as PuTTY does; the old window-message transport
+  is never used), each pipe's server checked before use (`pipe_owner_rule`: the user,
+  Administrators or SYSTEM, the user only for Pageant; a refusal ends the search, #455);
+  each agent request bounded, `tunnel::AGENT_REQUEST_TIMEOUT`; an agent only ever falls
+  back to another agent, never to a password or a key file).
   `acl.rs`: on Windows the config and every `Include`d file must pass OpenSSH for Windows'
   owner / ACL rule (owner the user, Administrators or SYSTEM; no write for any other
   trustee), read through the opened handle with `windows-sys`; the decision is plain data,
-  tested everywhere (#839).
+  tested everywhere (#839). It also reads who serves an agent pipe (`pipe_server`: owner
+  of the pipe object, user of the server process when readable).
   A tunnel is never a forwarder on a local port (#151, see "Loopback listeners").
 - `relay.rs` — the connections to a server that the app opens itself (`Route`: over TCP
   to count the bytes, or on an SSH channel) and the one-connection relay MySQL needs
@@ -135,7 +140,14 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   (CSV reading), `export.rs` (export of a table, filtered grid, page or selected rows:
   `check` refuses before the dialog, the job reads in one read-only transaction on its own
   connection, always ends it, starts no statement once cancelled, and abandons the file
-  on any error or cancel; exactly one final event, even after a panic). No command takes a path: files are chosen in dialogs opened by Rust, and
+  on any error or cancel; exactly one final event, even after a panic), `import.rs` (CSV
+  import into an existing table: the picked file behind an id bound to its workspace and to
+  the database it was picked on (refused once the workspace switched), one running import per
+  pick, preview, the confirmation's SQL; the request checked and safe mode applied before any
+  job or connection, then one transaction on the job's own connection; a reader thread with a
+  one-batch channel; values an engine would silently change (rounding, ENUM / SET indexes,
+  fractional seconds, two-digit years, out-of-range SQLite integers), read from the column's
+  full type, refused with line and column). No command takes a path: files are chosen in dialogs opened by Rust, and
   requests use `deny_unknown_fields`. A table export or import runs on its own connection
   (`SessionManager::open_job_session`); closing a workspace cancels its jobs first.
 - `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,
