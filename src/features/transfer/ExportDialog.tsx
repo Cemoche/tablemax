@@ -198,6 +198,7 @@ export function ExportDialog({ request, onClose }: Props) {
               <p className="truncate text-text-2" {...tipIfCut(scopeText(request.source, name, request.rowCount))}>
                 {scopeText(request.source, name, request.rowCount)}
               </p>
+              {request.note && <p className="text-warning">{request.note}</p>}
             </section>
             <fieldset className="flex min-w-0 flex-col gap-1">
               <legend className="mb-1 font-medium">{S.format}</legend>

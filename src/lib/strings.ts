@@ -951,7 +951,31 @@ export const strings = {
       restoreRow: "Restore row",
       restoreRows: (n: number) => `Restore ${n.toLocaleString("en-US")} rows`,
       openReferenced: "Open referenced row",
+      // Import / export, Task 9: the export window on the rows of the tab.
+      export: "Export",
+      exportAll: "All rows…",
+      exportAllLabel: "Export all rows…",
+      exportPage: "Current page…",
+      exportPageLabel: "Export the current page…",
+      exportSelected: "Selected rows…",
+      exportSelectedLabel: "Export the selected rows…",
+      /** Selected rows… while it is off: the reason is part of the entry. */
+      exportSelectedOff: (reason: string) => `Selected rows (${reason})`,
     },
+    /** Why the selected rows cannot be exported (they are read again by their row key). */
+    exportReason: {
+      view: "not for a view",
+      noKey: "the table has no row key",
+      onlyNew: "new rows are not saved yet",
+      none: "no row selected",
+      tooMany: "1,000 rows at most",
+      cut: "a key value is only partly loaded",
+      nullKey: "a row's key is NULL",
+      looseKey: "its FLOAT key cannot find the rows again",
+    },
+    /** The export window's note when the tab has pending changes: the file is read from the database. */
+    exportPendingNote: (n: number) =>
+      `Read from the database: this tab's ${n.toLocaleString("en-US")} pending ${n === 1 ? "change is" : "changes are"} not in the file.`,
     /** A value too long for a menu entry is cut with this suffix. */
     menuValueEllipsis: "…",
     headerMenuLabel: (column: string) => `Column ${column}`,
@@ -1136,7 +1160,8 @@ export const strings = {
     clearAll: "Clear all conditions",
     hide: "Hide the filters",
     export: "Export",
-    exportUnavailable: "Export of the filtered rows is not available yet",
+    exportUnavailable: "Export is not available for this connection",
+    exportTitle: "Export the filtered rows",
     sql: "SQL",
     sqlTitle: "Show the SQL WHERE clause of the conditions",
     sqlPreviewLabel: "SQL of the conditions",
@@ -1898,6 +1923,8 @@ export const strings = {
       showTableInDiagram: "Show Table in Diagram",
       // Distribution plan, Task 13 (no shortcut; also the macOS menu item).
       checkForUpdates: "Check for Updates…",
+      // Import / export, Task 9 (no shortcut): the active table tab's rows, through its filters.
+      exportTable: "Export Table…",
     },
   },
   /**
