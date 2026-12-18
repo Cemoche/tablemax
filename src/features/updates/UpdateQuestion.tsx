@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef } from "react";
 import { strings } from "../../lib/strings";
-import { isTopModal, useModalFocus } from "../../lib/useModalFocus";
+import { useModalFocus } from "../../lib/useModalFocus";
 import { useUpdates } from "../../stores/updates";
 
 const U = strings.updates;
@@ -28,18 +28,8 @@ function Question() {
   const ref = useRef<HTMLDivElement>(null);
   const titleId = useId();
   const bodyId = useId();
-  useModalFocus(ref);
-  useEffect(() => {
-    // Capture: a dialog under it (Settings) never takes the same Escape.
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || !isTopModal(ref.current)) return;
-      e.preventDefault();
-      e.stopPropagation();
-      if (!e.repeat) useUpdates.getState().dismissQuestion();
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, []);
+  // Escape is the topmost modal's: the dialog under it (Settings) never takes the same press.
+  useModalFocus(ref, undefined, () => useUpdates.getState().dismissQuestion());
   const answer = (policy: "auto" | "off") => void useUpdates.getState().answerQuestion(policy).catch(() => {});
   return (
     <div className="fixed inset-0 z-modal flex items-center justify-center bg-bg/70">

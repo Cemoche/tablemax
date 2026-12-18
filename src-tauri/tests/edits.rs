@@ -15,8 +15,8 @@ use std::time::Duration;
 use common::{mysql_urls, params_from_url, pg_urls, unique_schema};
 use tablemax_lib::driver::ddl::{AlterOp, ColumnPatch};
 use tablemax_lib::driver::dml::{
-    ApplyOutcome, EditValue, RowChange, RowKey, SKIPPED_ROW, STALE_ROW, build_change, build_probe,
-    render_preview,
+    ApplyOutcome, EditValue, RowChange, RowKey, SKIPPED_ROW, STALE_ROW, TABLE_REPLACED, DATABASE_STRUCTURE_CHANGED,
+    build_change, build_probe, render_preview,
 };
 use tablemax_lib::driver::mysql::connect_mysql;
 use tablemax_lib::driver::postgres::connect_postgres;
@@ -31,7 +31,7 @@ use tablemax_lib::error::ErrorKind;
 use tablemax_lib::manager::{SessionManager, TabPlace};
 use tablemax_lib::manager::{
     COMMIT_ALREADY_RUNNING, DATABASE_CHANGED_DURING_READ, RECONNECT_DURING_COMMIT, SWITCH_RUNNING,
-    TAB_ON_OTHER_DATABASE, TAB_ON_OTHER_TARGET,
+    TAB_ON_OTHER_DATABASE, TAB_ON_OTHER_TARGET, TABLE_NOT_IDENTIFIED,
 };
 use tablemax_lib::secrets::MemorySecretStore;
 use tablemax_lib::ssh::known_hosts::KnownHosts;
@@ -79,6 +79,8 @@ struct Fx {
     ws: String,
     /// Setup connection (DDL, seeding, concurrent writes by "someone else").
     raw: Arc<dyn Session>,
+    /// Where `raw` connects (a server engine), for more connections.
+    params: Option<ConnectParams>,
     schema: String,
     _cleanup: Option<Cleanup>,
     _dir: tempfile::TempDir,
@@ -150,6 +152,7 @@ async fn pg_fixture(url: &str) -> Fx {
         mgr,
         ws,
         raw,
+        params: Some(params.clone()),
         _cleanup: Some(Cleanup {
             params,
             sql: format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"),
@@ -181,6 +184,7 @@ async fn mysql_fixture(url: &str, kind: DriverKind) -> Fx {
         mgr,
         ws,
         raw,
+        params: Some(params.clone()),
         _cleanup: Some(Cleanup {
             params,
             sql: format!("DROP DATABASE IF EXISTS `{schema}`"),
@@ -211,6 +215,7 @@ async fn sqlite_fixture() -> Fx {
         mgr,
         ws,
         raw,
+        params: None,
         schema: "main".into(),
         _cleanup: None,
         _dir: dir,
@@ -333,6 +338,11 @@ impl Fx {
             other => panic!("not editable as text: {other:?}"),
         }
     }
+}
+
+/// The identity a table tab reading `obj` now binds (`TableInfo::identity`, #791).
+async fn identity(mgr: &SessionManager, ws: &str, obj: &ObjectRef) -> Option<String> {
+    mgr.table_info(ws, obj).await.unwrap().identity.clone()
 }
 
 fn col(rs: &ResultSet, name: &str) -> usize {
@@ -983,12 +993,21 @@ async fn schema_change_invalidates_cached_table_info() {
         let before = fx.mgr.table_info(&fx.ws, &obj).await.unwrap();
         assert!(before.column("w").is_some(), "{k:?}");
         fx.run(&format!("ALTER TABLE {t} DROP COLUMN w")).await;
-        // Built from the stale metadata: the database rejects the dropped column.
-        let o = fx
-            .apply("sc", vec![update(int_key(1), &[("w", text("2"))])])
+        let changed = fx
+            .mgr
+            .changes_apply(&fx.ws, &obj, &[update(int_key(1), &[("w", text("2"))])], false)
             .await;
-        assert!(!o.applied, "{k:?}");
-        assert_eq!(o.error.expect("error").kind, ErrorKind::Query, "{k:?}");
+        if fx.d() == Dialect::Postgres {
+            // The same relation (#791): built from the stale metadata, the database rejects
+            // the dropped column.
+            let o = changed.unwrap();
+            assert!(!o.applied, "{k:?}");
+            assert_eq!(o.error.expect("error").kind, ErrorKind::Query, "{k:?}");
+        } else {
+            // MySQL / MariaDB, SQLite: an ALTER of the column list reads as another table.
+            let e = changed.unwrap_err();
+            assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, not_the_table(&fx)), "{k:?}");
+        }
         let after = fx.mgr.table_info(&fx.ws, &obj).await.unwrap();
         assert!(after.column("w").is_none(), "{k:?}: cache not invalidated");
 
@@ -999,6 +1018,328 @@ async fn schema_change_invalidates_cached_table_info() {
         assert!(!o.applied, "{k:?}");
         let kept = fx.mgr.table_info(&fx.ws, &obj).await.unwrap();
         assert!(Arc::ptr_eq(&after, &kept), "{k:?}");
+    }
+}
+
+/// The refusal of a commit whose table is not the one the tab read (#791), as the engine
+/// says it: SQLite only knows that the database's structure changed.
+fn not_the_table(fx: &Fx) -> &'static str {
+    if fx.d() == Dialect::Sqlite {
+        DATABASE_STRUCTURE_CHANGED
+    } else {
+        TABLE_REPLACED
+    }
+}
+
+/// The table's first page through the manager with the identity read with it (#791).
+async fn page_identity(fx: &Fx, name: &str) -> Option<String> {
+    fx.mgr
+        .table_page_keyed(
+            &fx.ws,
+            &PageRequest {
+                object: fx.obj(name),
+                limit: 300,
+                offset: 0,
+                sort: None,
+                filters: vec![],
+                combine: FilterCombine::And,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{:?} page {name}: {e:?}", fx.kind))
+        .table_identity
+}
+
+/// #791: a tab's pending changes never reach a table dropped and created again under the
+/// same name (an UPDATE / DELETE by a key the new table also has, an INSERT): refused before
+/// the safe mode question by the identity read then, and inside the commit's transaction
+/// when the metadata the statements are built from still names the old table; nothing
+/// written, the cached metadata dropped, and a tab that reads the table again commits. A
+/// page carries the identity read with it.
+#[tokio::test]
+async fn a_table_created_again_under_the_same_name_refuses_the_commit() {
+    for fx in all_fixtures().await {
+        let (t, k, obj) = (fx.q("re"), fx.kind, fx.obj("re"));
+        let create = format!("CREATE TABLE {t} (id int PRIMARY KEY, v varchar(20))");
+        fx.run(&create).await;
+        fx.run(&format!("INSERT INTO {t} VALUES (1, 'a'), (2, 'b')")).await;
+        // The tab reads the table (and its rows) and makes its changes.
+        let read = identity(&fx.mgr, &fx.ws, &obj).await.expect("an identity");
+        assert_eq!(page_identity(&fx, "re").await.as_deref(), Some(read.as_str()), "{k:?}");
+        let page = fx.page("re").await;
+        let changes = vec![
+            update(key(&page, 0, &["id"]), &[("v", text("x"))]),
+            RowChange::Delete {
+                key: key(&page, 1, &["id"]),
+            },
+            RowChange::Insert {
+                values: set(&[("id", text("3")), ("v", text("c"))]),
+            },
+        ];
+        // Someone else replaces it: same name, same columns, overlapping keys. MySQL and
+        // MariaDB keep `CREATE_TIME` to the second only: a re-creation within the same
+        // second with the same columns is the case their identity does not see.
+        fx.run(&format!("DROP TABLE {t}")).await;
+        if fx.d() == Dialect::MySql {
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+        fx.run(&create).await;
+        fx.run(&format!("INSERT INTO {t} VALUES (1, 'n1'), (2, 'n2')")).await;
+        // The metadata still cached names the old table: built from it, the commit's own
+        // transaction refuses (`changes_apply` names the identity of that metadata).
+        let e = fx.mgr.changes_apply(&fx.ws, &obj, &changes, false).await.unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, not_the_table(&fx)), "{k:?}");
+        // The tab's identity: refused before anything, the safe mode question included.
+        let e = fx
+            .mgr
+            .changes_apply_with_identity(&fx.ws, &obj, &changes, false, Some(&read))
+            .await
+            .unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, not_the_table(&fx)), "{k:?}");
+        let rows = fx.page("re").await;
+        let values: Vec<String> = (0..rows.rows.len())
+            .map(|r| as_str(&cell(&rows, r, "v")).to_string())
+            .collect();
+        assert_eq!(values, ["n1", "n2"], "{k:?}: the new table was written");
+        // The cached metadata was dropped: read again, it names the new table, as a page does.
+        let now = identity(&fx.mgr, &fx.ws, &obj).await.expect("an identity");
+        assert_ne!(now, read, "{k:?}");
+        assert_eq!(page_identity(&fx, "re").await.as_deref(), Some(now.as_str()), "{k:?}");
+        // A tab that read the new table commits into it.
+        fx.mgr
+            .changes_apply_with_identity(&fx.ws, &obj, &changes, false, Some(&now))
+            .await
+            .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        let rows = fx.page("re").await;
+        let values: Vec<String> = (0..rows.rows.len())
+            .map(|r| as_str(&cell(&rows, r, "v")).to_string())
+            .collect();
+        assert_eq!(values, ["x", "c"], "{k:?}");
+
+        // Dropped and not created again: refused the same way, at both points.
+        let read = identity(&fx.mgr, &fx.ws, &obj).await;
+        fx.run(&format!("DROP TABLE {t}")).await;
+        let change = [update(int_key(1), &[("v", text("y"))])];
+        let e = fx.mgr.changes_apply(&fx.ws, &obj, &change, false).await.unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, not_the_table(&fx)), "{k:?}");
+        let e = fx
+            .mgr
+            .changes_apply_with_identity(&fx.ws, &obj, &change, false, read.as_deref())
+            .await
+            .unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, not_the_table(&fx)), "{k:?}");
+    }
+}
+
+/// #791: the table untouched, the commit goes through, also on a fresh connection after a
+/// reconnect; a call naming no identity, or another one, is refused before anything runs.
+#[tokio::test]
+async fn the_same_table_commits_and_a_wrong_identity_is_refused() {
+    for fx in all_fixtures().await {
+        let (t, k, obj) = (fx.q("same"), fx.kind, fx.obj("same"));
+        fx.run(&format!("CREATE TABLE {t} (id int PRIMARY KEY, v int)")).await;
+        fx.run(&format!("INSERT INTO {t} VALUES (1, 1)")).await;
+        let read = identity(&fx.mgr, &fx.ws, &obj).await.expect("an identity");
+        let change = [update(int_key(1), &[("v", text("2"))])];
+        for (given, refusal) in [(None, TABLE_NOT_IDENTIFIED), (Some("not-it"), not_the_table(&fx))] {
+            let e = fx
+                .mgr
+                .changes_apply_with_identity(&fx.ws, &obj, &change, false, given)
+                .await
+                .unwrap_err();
+            assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, refusal), "{k:?}");
+        }
+        let o = fx
+            .mgr
+            .changes_apply_with_identity(&fx.ws, &obj, &change, false, Some(&read))
+            .await
+            .unwrap();
+        assert!(o.applied, "{k:?}: {o:?}");
+        assert_eq!(int(&cell(&fx.page("same").await, 0, "v")), 2, "{k:?}");
+        // Read again, untouched: the same identity.
+        fx.mgr.invalidate_table_info(&fx.ws, &obj);
+        assert_eq!(identity(&fx.mgr, &fx.ws, &obj).await.as_deref(), Some(read.as_str()), "{k:?}");
+        // A reconnect gives a fresh connection: the same table still commits.
+        fx.mgr.reconnect_workspace(&fx.ws).await.unwrap();
+        let o = fx
+            .mgr
+            .changes_apply_with_identity(&fx.ws, &obj, &[update(int_key(1), &[("v", text("3"))])], false, Some(&read))
+            .await
+            .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        assert!(o.applied, "{k:?}: {o:?}");
+        assert_eq!(int(&cell(&fx.page("same").await, 0, "v")), 3, "{k:?}");
+    }
+}
+
+/// #791, decided: an ALTER that keeps the table (a column added, an index created).
+/// PostgreSQL keeps the relation's oid, so the commit goes through (its statements name only
+/// the columns they change). MySQL / MariaDB move `CREATE_TIME` on every ALTER, and SQLite's
+/// schema cookie moves with any schema change: refused, nothing written.
+#[tokio::test]
+async fn an_alter_since_the_read() {
+    for fx in all_fixtures().await {
+        let (t, k, obj) = (fx.q("alt"), fx.kind, fx.obj("alt"));
+        fx.run(&format!("CREATE TABLE {t} (id int PRIMARY KEY, v int)")).await;
+        fx.run(&format!("INSERT INTO {t} VALUES (1, 1)")).await;
+        let index = fx.pick(
+            "CREATE INDEX alt_v ON {t} (v)",
+            "CREATE INDEX alt_v ON {t} (v)",
+            "CREATE INDEX alt_v ON alt (v)",
+        );
+        for (i, alter) in [format!("ALTER TABLE {t} ADD COLUMN w int"), index.replace("{t}", &t)]
+            .into_iter()
+            .enumerate()
+        {
+            let read = identity(&fx.mgr, &fx.ws, &obj).await;
+            if fx.d() == Dialect::MySql {
+                // A new `CREATE_TIME` needs another second.
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+            }
+            fx.run(&alter).await;
+            let out = fx
+                .mgr
+                .changes_apply_with_identity(
+                    &fx.ws,
+                    &obj,
+                    &[update(int_key(1), &[("v", text(&(10 + i).to_string()))])],
+                    false,
+                    read.as_deref(),
+                )
+                .await;
+            let v = int(&cell(&fx.page("alt").await, 0, "v"));
+            if fx.d() == Dialect::Postgres {
+                assert!(out.unwrap().applied, "{k:?} {alter}");
+                assert_eq!(v, 10 + i as i64, "{k:?} {alter}");
+            } else {
+                let e = out.unwrap_err();
+                assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, not_the_table(&fx)), "{k:?} {alter}");
+                assert_eq!(v, 1, "{k:?} {alter}");
+            }
+        }
+    }
+}
+
+/// #791, SQLite: the identity is the database file's schema cookie. DDL on another table
+/// refuses the commit, saying the database's structure changed; a TEMP table or an ATTACH
+/// in the browse session changes nothing of the main database's schema and does not.
+#[tokio::test]
+async fn sqlite_schema_changes_elsewhere_in_the_file() {
+    let fx = sqlite_fixture().await;
+    let obj = fx.obj("t");
+    fx.run("CREATE TABLE t (id int PRIMARY KEY, v int)").await;
+    fx.run("INSERT INTO t VALUES (1, 1)").await;
+    let read = identity(&fx.mgr, &fx.ws, &obj).await;
+    fx.run("CREATE TABLE other (a int)").await;
+    let e = fx
+        .mgr
+        .changes_apply_with_identity(&fx.ws, &obj, &[update(int_key(1), &[("v", text("2"))])], false, read.as_deref())
+        .await
+        .unwrap_err();
+    assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, DATABASE_STRUCTURE_CHANGED));
+    assert_eq!(int(&cell(&fx.page("t").await, 0, "v")), 1);
+
+    let read = identity(&fx.mgr, &fx.ws, &obj).await;
+    let browse = fx.mgr.browse(&fx.ws).await.unwrap();
+    browse.execute("CREATE TEMP TABLE scratch (a int)").await.unwrap();
+    browse.execute("ATTACH DATABASE ':memory:' AS aux").await.unwrap();
+    browse.execute("CREATE TABLE aux.more (a int)").await.unwrap();
+    let o = fx
+        .mgr
+        .changes_apply_with_identity(&fx.ws, &obj, &[update(int_key(1), &[("v", text("3"))])], false, read.as_deref())
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(o.applied, "{o:?}");
+    assert_eq!(int(&cell(&fx.page("t").await, 0, "v")), 3);
+}
+
+/// #791: once the commit's transaction checked the table, a DROP from another connection
+/// waits until the commit ends (PostgreSQL: the commit's `ACCESS SHARE` lock; MySQL /
+/// MariaDB: its metadata lock). SQLite has no row lock to hold a commit open with, and its
+/// `BEGIN IMMEDIATE` keeps every other writer out anyway.
+#[tokio::test]
+async fn a_drop_from_another_connection_waits_for_the_commit() {
+    for fx in all_fixtures().await {
+        if fx.d() == Dialect::Sqlite {
+            continue;
+        }
+        let (t, k, obj) = (fx.q("dw"), fx.kind, fx.obj("dw"));
+        fx.run(&format!("CREATE TABLE {t} (id int PRIMARY KEY, v int)")).await;
+        fx.run(&format!("INSERT INTO {t} VALUES (1, 1), (2, 2)")).await;
+        let read = identity(&fx.mgr, &fx.ws, &obj).await;
+        // Someone else holds row 1: the commit checks the table, writes row 2, then waits.
+        fx.run(fx.pick("BEGIN", "START TRANSACTION", "")).await;
+        fx.run(&format!("UPDATE {t} SET v = 10 WHERE id = 1")).await;
+        let (mgr, ws, o) = (fx.mgr.clone(), fx.ws.clone(), obj.clone());
+        let changes = vec![
+            update(int_key(2), &[("v", text("20"))]),
+            update(int_key(1), &[("v", text("11"))]),
+        ];
+        let commit = tokio::spawn(async move {
+            mgr.changes_apply_with_identity(&ws, &o, &changes, false, read.as_deref())
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!commit.is_finished(), "{k:?}: the commit must wait for the row");
+        let params = fx.params.clone().expect("a server");
+        let dropper = match fx.kind {
+            DriverKind::Postgres => connect_postgres(&params).await,
+            _ => connect_mysql(&params).await,
+        }
+        .unwrap();
+        let drop_sql = format!("DROP TABLE {t}");
+        let dropping = {
+            let dropper = dropper.clone();
+            tokio::spawn(async move { dropper.execute(&drop_sql).await })
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!dropping.is_finished(), "{k:?}: the DROP must wait for the commit");
+        fx.run("ROLLBACK").await;
+        let applied = tokio::time::timeout(WAIT, commit)
+            .await
+            .expect("the commit ends")
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        assert!(applied.applied, "{k:?}: {applied:?}");
+        tokio::time::timeout(WAIT, dropping)
+            .await
+            .expect("the DROP ends after the commit")
+            .unwrap()
+            .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        let _ = dropper.close().await;
+    }
+}
+
+/// #791: on a connection whose safe mode asks before writes, a commit for a table that is
+/// not the one the tab read is refused before the question: nothing to confirm.
+#[tokio::test]
+async fn a_replaced_table_is_refused_before_the_safe_mode_question() {
+    for url in pg_urls() {
+        let fx = pg_fixture(&url).await;
+        let params = fx.params.clone().expect("a server");
+        let mut cfg = config(DriverKind::Postgres, Some(&params), None);
+        cfg.env_tag = EnvTag::Prod;
+        let ws = open(&fx.mgr, cfg, params.password.clone()).await;
+        let (t, obj) = (fx.q("sm"), fx.obj("sm"));
+        fx.run(&format!("CREATE TABLE {t} (id int PRIMARY KEY, v int)")).await;
+        fx.run(&format!("INSERT INTO {t} VALUES (1, 1)")).await;
+        let read = identity(&fx.mgr, &ws, &obj).await;
+        let change = [update(int_key(1), &[("v", text("2"))])];
+        // Untouched: the question comes.
+        let e = fx
+            .mgr
+            .changes_apply_with_identity(&ws, &obj, &change, false, read.as_deref())
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ConfirmationRequired);
+        fx.run(&format!("DROP TABLE {t}")).await;
+        fx.run(&format!("CREATE TABLE {t} (id int PRIMARY KEY, v int)")).await;
+        let e = fx
+            .mgr
+            .changes_apply_with_identity(&ws, &obj, &change, false, read.as_deref())
+            .await
+            .unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, TABLE_REPLACED));
+        let _ = fx.mgr.close_workspace(&ws).await;
     }
 }
 
@@ -2222,9 +2563,13 @@ async fn localized_schema_change_errors_invalidate_cached_table_info() {
         let before = fx.mgr.table_info(&fx.ws, &obj).await.unwrap();
         assert!(before.column("w").is_some(), "{k:?}");
         fx.run(&format!("ALTER TABLE {t} DROP COLUMN w")).await;
+        // Without the table check (#791), which refuses this on MySQL / MariaDB and SQLite
+        // before the database is asked: what the database says is what is tested here.
         let o = fx
-            .apply("lsc", vec![update(int_key(1), &[("w", text("2"))])])
-            .await;
+            .mgr
+            .changes_apply_unchecked(&fx.ws, &obj, &[update(int_key(1), &[("w", text("2"))])], false)
+            .await
+            .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
         assert!(!o.applied, "{k:?}");
         let e = o.error.expect("error");
         assert_eq!(e.kind, ErrorKind::Query, "{k:?}");
@@ -2801,7 +3146,7 @@ async fn a_commit_for_the_database_switched_from_is_refused() {
         let mut refusals = Vec::new();
         for tab in [Some(a.as_str()), None] {
             refusals.push(
-                mgr.changes_apply_on(&ws, &TabPlace::new(tab, target), &obj, &set_v("2"), true)
+                mgr.changes_apply_on(&ws, &TabPlace::new(tab, target), &obj, &set_v("2"), true, None)
                     .await
                     .map(drop),
             );
@@ -2824,8 +3169,9 @@ async fn a_commit_for_the_database_switched_from_is_refused() {
         let (va, vb) = (v_in(&params, &a).await, v_in(&params, &b).await);
         // The tab of database B: its commit is applied there, its structure commit gets past
         // the database check (PostgreSQL structure editing decides the rest).
+        let id = identity(&mgr, &ws, &obj).await;
         let applied = mgr
-            .changes_apply_on(&ws, &TabPlace::new(Some(b.as_str()), target), &obj, &set_v("3"), true)
+            .changes_apply_on(&ws, &TabPlace::new(Some(b.as_str()), target), &obj, &set_v("3"), true, id.as_deref())
             .await;
         let vb_after = v_in(&params, &b).await;
         let structure = mgr
@@ -3253,8 +3599,9 @@ async fn a_commit_prepared_on_another_server_is_refused() {
     save_port(p2.port).await.unwrap();
     let reconnected = mgr.reconnect_workspace(&ws1).await.unwrap();
     assert_eq!(reconnected.target, tab_target);
+    let id = identity(&mgr, &ws1, &obj).await;
     let kept = mgr
-        .changes_apply_on(&ws1, &TabPlace::new(tab_db.as_deref(), Some(&tab_target)), &obj, &set_v("r"), true)
+        .changes_apply_on(&ws1, &TabPlace::new(tab_db.as_deref(), Some(&tab_target)), &obj, &set_v("r"), true, id.as_deref())
         .await;
     mgr.close_workspace(&ws1).await.unwrap();
     assert!(kept.unwrap().applied);
@@ -3270,7 +3617,7 @@ async fn a_commit_prepared_on_another_server_is_refused() {
     for target in [Some(tab_target.as_str()), None] {
         let db = tab_db.as_deref();
         refusals.push(
-            mgr.changes_apply_on(&ws2, &TabPlace::new(db, target), &obj, &set_v("x"), true)
+            mgr.changes_apply_on(&ws2, &TabPlace::new(db, target), &obj, &set_v("x"), true, None)
                 .await
                 .map(drop),
         );
@@ -3292,8 +3639,9 @@ async fn a_commit_prepared_on_another_server_is_refused() {
     }
     let untouched = mysql_v(&p2, &schema).await;
     // A tab opened on this workspace commits here.
+    let id = identity(&mgr, &ws2, &obj).await;
     let applied = mgr
-        .changes_apply_on(&ws2, &TabPlace::new(tab_db.as_deref(), Some(&again.target)), &obj, &set_v("x"), true)
+        .changes_apply_on(&ws2, &TabPlace::new(tab_db.as_deref(), Some(&again.target)), &obj, &set_v("x"), true, id.as_deref())
         .await;
     mgr.close_workspace(&ws2).await.unwrap();
     for (i, r) in refusals.into_iter().enumerate() {
@@ -3313,6 +3661,7 @@ async fn a_commit_prepared_on_another_server_is_refused() {
     save_port(p1.port).await.unwrap();
     let back = open_saved().await.unwrap();
     assert_eq!(back.target, tab_target);
+    let id = identity(&mgr, &back.workspace_id, &obj).await;
     let r = mgr
         .changes_apply_on(
             &back.workspace_id,
@@ -3320,6 +3669,7 @@ async fn a_commit_prepared_on_another_server_is_refused() {
             &obj,
             &set_v("y"),
             true,
+            id.as_deref(),
         )
         .await;
     let _ = mgr.close_workspace(&back.workspace_id).await;

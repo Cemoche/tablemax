@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { serverText, strings } from "../../lib/strings";
 import { useModalFocus } from "../../lib/useModalFocus";
 import type { SecretPromptKind } from "./useConnectFlow";
@@ -19,17 +19,7 @@ export function SecretPrompt({ kind, connectionName, error, okLabel, onSubmit, o
   const text = strings.secretPrompt[kind];
   const [secret, setSecret] = useState("");
   const ref = useRef<HTMLFormElement>(null);
-  useModalFocus(ref);
-  useEffect(() => {
-    // Taken (preventDefault): the connection form behind does not close on the same press.
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.preventDefault();
-      onCancel();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onCancel]);
+  useModalFocus(ref, undefined, onCancel);
   const submit = (e: FormEvent) => {
     e.preventDefault();
     onSubmit(secret);
