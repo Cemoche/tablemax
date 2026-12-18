@@ -617,8 +617,11 @@ function TableDataView({
         <div className="flex h-full min-h-0 flex-col">
           <Breadcrumb workspaceId={workspaceId} tabId={tabId} object={object} filters={t.filters} combine={t.combine} />
           {/* Kept once opened, hidden while closed: rows typed but not applied come back (#103). */}
+          {/* In a pane too low for the bar and the bottom bar (a narrow split pane, where both
+              wrap onto several rows), the bar gives way and scrolls on its own instead of
+              spilling under the bottom bar (#636). */}
           {(filtersOpen || barMounted) && (
-            <div ref={filterBarRef} hidden={!filtersOpen}>
+            <div ref={filterBarRef} hidden={!filtersOpen} className="min-h-0 shrink overflow-y-auto">
               <FilterBar
                 id={filterBarId}
                 dialect={dialect}

@@ -399,14 +399,6 @@ const KNOWN: (Known & { counts: Record<string, number>; what: string })[] = [
       "workspace: split view, table with the filter bar open": 10,
     },
   },
-  {
-    // Under ~682 CSS px only (800×600 at 130 %): below the 960×600 window minimum today.
-    match:
-      /^\[800×600 @130%\] (pane: <input type=text> "Value 1"|covered: <button type=button> "(Clear|Apply All)")/,
-    issue: "#902",
-    what: "the filter bar in a 136 px split pane: value field out of the pane, footer under the bottom bar",
-    counts: { "workspace: split view, table with the filter bar open": 3 },
-  },
 ];
 
 for (const screen of SCREENS) {
