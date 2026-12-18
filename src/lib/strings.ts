@@ -2161,7 +2161,8 @@ export const strings = {
   menu: macosMenu.labels,
   /**
    * Native dialogs shown by Rust when no page can show anything (src-tauri/src/close_gate.rs:
-   * a window that does not answer its close request, #795), which reads the same file.
+   * a window that does not answer its close request, #795; src-tauri/src/setup_failure.rs:
+   * a start that failed before any window, #736), which read the same file.
    */
   nativeDialogs,
   /** Buttons of the frameless window (features/chrome/WindowControls). */
