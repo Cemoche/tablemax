@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{mysql_urls, params_from_url, ssl, tls_file, unique_schema};
-use tablemax_lib::driver::catalog::{CatalogColumn, CatalogTable};
+use mysql_async::prelude::Queryable;
+use tablemax_lib::driver::catalog::{CatalogColumn, CatalogTable, RoutineKind};
 use tablemax_lib::driver::mysql::{ReadParam, connect_mysql, integer_type, one_database_reads};
 use tablemax_lib::driver::query::{
     Filter, FilterCombine, FilterOp, SqlParam, Statement, build_filtered_count, build_page,
@@ -2556,6 +2557,68 @@ async fn mysql_routines_read_that_database_only() {
             assert_eq!(count("Handler_read_key"), 1, "{kind:?}: {reads:?}");
         }
     }
+}
+
+/// #701: a MariaDB package and its body each add a `ROUTINES` row (`PACKAGE`, `PACKAGE BODY`);
+/// neither is a function or a procedure, so `list_routines` leaves them out. Created through
+/// `mysql_async` under `sql_mode=ORACLE` set for that connection only (the single-statement
+/// guard of `execute` refuses the package syntax).
+#[tokio::test]
+async fn mariadb_packages_are_not_listed_as_routines() {
+    let Some((url, kind)) = targets().into_iter().find(|(_, k)| *k == DriverKind::MariaDb) else {
+        return;
+    };
+    let (s, g) = open(&url, kind).await;
+    let n = &g.name;
+    let p = params_from_url(&url, kind);
+    let opts = mysql_async::OptsBuilder::default()
+        .ip_or_hostname(p.host.clone())
+        .tcp_port(p.port)
+        .user(Some(p.user.clone()))
+        .pass(p.password.clone())
+        .db_name(Some(n.clone()))
+        .prefer_socket(false);
+    let mut conn = mysql_async::Conn::new(opts).await.unwrap();
+    conn.query_drop("SET SESSION sql_mode = 'ORACLE'").await.unwrap();
+    conn.query_drop("CREATE PACKAGE pk AS FUNCTION one RETURN INT; END")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE PACKAGE BODY pk AS FUNCTION one RETURN INT AS BEGIN RETURN 1; END; END")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE PROCEDURE p_one() AS BEGIN NULL; END").await.unwrap();
+    conn.disconnect().await.unwrap();
+    s.execute(&format!("USE {}", quoted(n))).await.unwrap();
+    s.execute("CREATE FUNCTION f_one() RETURNS INT DETERMINISTIC RETURN 1")
+        .await
+        .unwrap();
+
+    // The server does list both rows: the test would pass for nothing otherwise.
+    let rs = s
+        .execute(&format!(
+            "SELECT ROUTINE_TYPE FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = '{n}' \
+             AND ROUTINE_NAME = 'pk' ORDER BY ROUTINE_TYPE"
+        ))
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(rs.rows.len(), 2, "{:?}", rs.rows);
+
+    let got: Vec<(String, RoutineKind)> = s
+        .list_routines(Some(n))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.name, r.kind))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("f_one".to_string(), RoutineKind::Function),
+            ("p_one".to_string(), RoutineKind::Procedure)
+        ]
+    );
 }
 
 /// Open InnoDB transactions of connection `id`, as `admin` sees them

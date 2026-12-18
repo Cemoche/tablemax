@@ -3110,22 +3110,28 @@ const ROUTINES_SQL: &str = "SELECT CAST(ROUTINE_NAME AS CHAR), CAST(ROUTINE_TYPE
      FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ?";
 
 /// The routines of `db` from the rows of [`ROUTINES_SQL`] (name, `ROUTINE_TYPE`): a
-/// `PROCEDURE` is a procedure, anything else a function, as before #545 (MariaDB's
-/// `PACKAGE` and `PACKAGE BODY` too: #701). Sorted by name
-/// without regard to case, as `ORDER BY ROUTINE_NAME` did under the view's case-insensitive
+/// `PROCEDURE` is a procedure, a `FUNCTION` (aggregates included) a function. Any other type
+/// is left out (#701): MariaDB's `PACKAGE` and `PACKAGE BODY` rows are neither callable
+/// nor openable as a routine, and an unknown future type must not show up as a function.
+/// Sorted by name without regard to case, as `ORDER BY ROUTINE_NAME` did under the view's case-insensitive
 /// collation, then exactly, then procedures after functions: the same order whatever order
 /// the server sends.
 fn routines_of(db: &str, rows: Vec<(String, String)>) -> Vec<DbRoutine> {
     let mut out: Vec<DbRoutine> = rows
         .into_iter()
-        .map(|(name, ty)| DbRoutine {
-            schema: Some(db.to_string()),
-            name,
-            kind: if ty.eq_ignore_ascii_case("PROCEDURE") {
+        .filter_map(|(name, ty)| {
+            let kind = if ty.eq_ignore_ascii_case("PROCEDURE") {
                 RoutineKind::Procedure
-            } else {
+            } else if ty.eq_ignore_ascii_case("FUNCTION") {
                 RoutineKind::Function
-            },
+            } else {
+                return None;
+            };
+            Some(DbRoutine {
+                schema: Some(db.to_string()),
+                name,
+                kind,
+            })
         })
         .collect();
     out.sort_by(|a, b| {
@@ -3284,6 +3290,17 @@ mod one_database_reads_tests {
                 got.iter().map(|r| (r.name.as_str(), r.kind)).collect();
             assert_eq!(got, want);
         }
+        // #701: packages and unknown types are skipped, never mapped to a function.
+        let skipped = vec![
+            row("pk", "PACKAGE"),
+            row("pk", "PACKAGE BODY"),
+            row("x", "SOMETHING NEW"),
+            row("e", ""),
+            row("f", "function"),
+        ];
+        let got = routines_of("db", skipped);
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].name.as_str(), got[0].kind), ("f", RoutineKind::Function));
         assert!(routines_of("db", vec![row("f", "FUNCTION")])
             .iter()
             .all(|r| r.schema.as_deref() == Some("db")));
