@@ -9,6 +9,9 @@
 //! accepted, as `ssh` does for a config file (a key file is stricter). Only "allow" entries
 //! count: a "deny" entry is not interpreted, so a write grant that a deny entry cancels is
 //! still refused (the safe side).
+//!
+//! The same reading of SIDs tells who serves an SSH agent pipe (`pipe_server`, #455); the
+//! rule for a pipe is `ssh::agent::pipe_owner_rule`.
 
 #[cfg(any(windows, test))]
 use std::io;
@@ -102,6 +105,17 @@ pub(crate) fn check_file(file: &std::fs::File) -> io::Result<()> {
     decide(owner, allowed.as_deref()).map_err(refusal_error)
 }
 
+/// Who serves the named pipe of the client handle `pipe`: the owner of the pipe object
+/// (set by the process that created its first instance), and the user of the server
+/// process when this process may read its token (`None` otherwise, as for a service
+/// running as SYSTEM).
+#[cfg(windows)]
+pub(crate) fn pipe_server(
+    pipe: std::os::windows::io::RawHandle,
+) -> io::Result<(Trustee, Option<Trustee>)> {
+    imp::pipe_server(pipe)
+}
+
 #[cfg(windows)]
 mod imp {
     use std::ffi::c_void;
@@ -111,14 +125,19 @@ mod imp {
     use std::ptr::{addr_of, null_mut};
 
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
-    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::Authorization::{
+        GetSecurityInfo, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
+    };
     use windows_sys::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, CreateWellKnownSid, DACL_SECURITY_INFORMATION,
         EqualSid, GetAce, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSID, TOKEN_QUERY,
         TOKEN_USER, TokenUser, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid,
         WinLocalSystemSid,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
 
     use super::{Ace, Trustee};
 
@@ -200,26 +219,103 @@ mod imp {
         }
     }
 
-    /// The owner of `file` and the trustees of the allow entries of its DACL (`None` when
-    /// it has none).
-    pub(super) fn read(file: &File) -> io::Result<(Trustee, Option<Vec<Ace>>)> {
-        let user = current_user()?;
-        let admins = well_known(WinBuiltinAdministratorsSid)?;
-        let system = well_known(WinLocalSystemSid)?;
-        let who = |sid: PSID| {
-            // SAFETY: `sid` points to a valid SID inside the security descriptor held by the
-            // caller; the others are our own buffers.
+    /// The SIDs the rule knows by name.
+    struct Known {
+        user: SidBuf,
+        admins: SidBuf,
+        system: SidBuf,
+    }
+
+    impl Known {
+        fn load() -> io::Result<Self> {
+            Ok(Known {
+                user: current_user()?,
+                admins: well_known(WinBuiltinAdministratorsSid)?,
+                system: well_known(WinLocalSystemSid)?,
+            })
+        }
+
+        /// `sid` must point to a valid SID.
+        fn who(&self, sid: PSID) -> Trustee {
+            // SAFETY: `sid` is valid (the caller's contract); the others are our own buffers.
             let is = |other: &SidBuf| unsafe { EqualSid(sid, other.psid()) } != 0;
-            if is(&user) {
+            if is(&self.user) {
                 Trustee::User
-            } else if is(&admins) {
+            } else if is(&self.admins) {
                 Trustee::Administrators
-            } else if is(&system) {
+            } else if is(&self.system) {
                 Trustee::System
             } else {
                 Trustee::Other
             }
+        }
+    }
+
+    /// The user of the process `pid`, if this process may open it and read its token.
+    fn process_user(pid: u32) -> io::Result<SidBuf> {
+        // SAFETY: plain call; a null handle is the failure.
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut token: HANDLE = null_mut();
+        // SAFETY: `process` is open; `token` is only read on success.
+        let opened = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) };
+        let error = io::Error::last_os_error();
+        // SAFETY: `process` was opened above and is closed once.
+        unsafe { CloseHandle(process) };
+        if opened == 0 {
+            return Err(error);
+        }
+        let user = token_user(token);
+        // SAFETY: `token` was opened above and is closed once.
+        unsafe { CloseHandle(token) };
+        user
+    }
+
+    pub(super) fn pipe_server(pipe: HANDLE) -> io::Result<(Trustee, Option<Trustee>)> {
+        let known = Known::load()?;
+        let mut owner: PSID = null_mut();
+        let mut descriptor: *mut c_void = null_mut();
+        // SAFETY: the handle of an open pipe (opened for reading, so with READ_CONTROL);
+        // every out pointer is valid for its write.
+        let rc = unsafe {
+            GetSecurityInfo(
+                pipe,
+                SE_KERNEL_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut descriptor,
+            )
         };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        // The owner points into this block: it lives to the end of the function.
+        let _descriptor = Descriptor(descriptor);
+        let owner = if owner.is_null() {
+            Trustee::Other
+        } else {
+            known.who(owner)
+        };
+        let mut pid = 0u32;
+        // SAFETY: `pipe` is the client end of a named pipe; `pid` is written on success.
+        let process = if unsafe { GetNamedPipeServerProcessId(pipe, &mut pid) } != 0 {
+            process_user(pid).ok().map(|sid| known.who(sid.psid()))
+        } else {
+            None
+        };
+        Ok((owner, process))
+    }
+
+    /// The owner of `file` and the trustees of the allow entries of its DACL (`None` when
+    /// it has none).
+    pub(super) fn read(file: &File) -> io::Result<(Trustee, Option<Vec<Ace>>)> {
+        let known = Known::load()?;
+        let who = |sid: PSID| known.who(sid);
 
         let mut owner: PSID = null_mut();
         let mut dacl: *mut ACL = null_mut();

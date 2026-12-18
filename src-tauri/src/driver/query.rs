@@ -802,6 +802,10 @@ pub struct TablePage {
     pub result: ResultSet,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub row_ids: Option<RowIds>,
+    /// The table's identity (`TableInfo::identity`, #791) read just before the rows: what a
+    /// table tab binds its changes to. Absent on engines without one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table_identity: Option<String>,
 }
 
 /// The alias of the rowid [`build_page`] selects after the columns. Only a name for the
@@ -816,6 +820,7 @@ pub fn split_row_ids(d: Dialect, info: &TableInfo, mut rs: ResultSet) -> TablePa
         return TablePage {
             result: rs,
             row_ids: None,
+            table_identity: None,
         };
     };
     rs.columns.pop();
@@ -830,6 +835,7 @@ pub fn split_row_ids(d: Dialect, info: &TableInfo, mut rs: ResultSet) -> TablePa
             column: name.to_string(),
             values,
         }),
+        table_identity: None,
     }
 }
 
@@ -1574,6 +1580,7 @@ mod tests {
             foreign_keys: vec![],
             row_key: Some(vec!["id".into()]),
             has_rowid: false,
+            identity: None,
             order_key: Vec::new(),
         }
     }

@@ -1330,6 +1330,7 @@ mod tests {
             row_key: None,
             has_rowid: false,
             order_key: vec![],
+            identity: None,
         }
     }
 

@@ -351,6 +351,12 @@ export const changesPreview = (
  * rejected with confirmationRequired (message: the change indices, "0,1") before anything
  * is built or run; re-send it with `confirmed = true` once the user confirmed. Only one
  * commit per workspace: another one while it runs rejects with invalid.
+ *
+ * `identity`: the `TableInfo.identity` of the table the changes were made on (null: none
+ * known). The backend checks it inside the commit's transaction and rejects with invalid
+ * (`isTableReplaced`, nothing written) when the table was dropped and created again under the
+ * same name since, or (MySQL / MariaDB, SQLite) changed; null is rejected on an engine that
+ * has identities (`isTableNotIdentified`) (#791).
  */
 export const changesApply = (
   workspaceId: string,
@@ -358,8 +364,9 @@ export const changesApply = (
   target: string | null,
   object: ObjectRef,
   changes: RowChange[],
+  identity: string | null,
   confirmed = false,
-) => invoke<ApplyOutcome>("changes_apply", { workspaceId, tab: { database, target }, object, changes, confirmed });
+) => invoke<ApplyOutcome>("changes_apply", { workspaceId, tab: { database, target }, object, changes, confirmed, identity });
 
 /** Cancels the workspace's commit in flight (no-op when none): it rejects with cancelled. */
 export const changesCancel = (workspaceId: string) =>

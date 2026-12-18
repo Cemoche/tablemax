@@ -1748,6 +1748,7 @@ mod tests {
             foreign_keys: Vec::new(),
             row_key,
             has_rowid,
+            identity: None,
             order_key: Vec::new(),
         }
     }

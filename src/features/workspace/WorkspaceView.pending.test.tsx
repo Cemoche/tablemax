@@ -81,7 +81,7 @@ test("Ctrl+S commits the pending changes of the active table tab", async () => {
   render(<View />);
   await userEvent.keyboard("{Control>}s{/Control}");
   await waitFor(() =>
-    expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, object, [{ kind: "insert", values: [] }], false),
+    expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, object, [{ kind: "insert", values: [] }], null, false),
   );
   await waitFor(() => expect(usePendingChanges.getState().count("t1")).toBe(0));
 });
