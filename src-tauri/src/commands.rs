@@ -35,7 +35,9 @@ use crate::updates::{self, UpdateEvent, UpdateInfo, UpdateManager, UpdateStatus}
 use crate::store::ConnectionConfig;
 use crate::traffic::Throughput;
 use crate::transfer::documents::{self, DocExportRequest};
+use crate::transfer::csv_in::{CsvPreview, CsvReadOptions};
 use crate::transfer::export::{self, ExportRequest};
+use crate::transfer::import;
 use crate::transfer::{EventSink, TransferEvent, TransferStart, dialog};
 use crate::value::CellValue;
 
@@ -668,7 +670,9 @@ pub async fn changes_preview(
 /// workspace runs. `tab`: where the table tab was opened; `Invalid`
 /// (`manager::TAB_ON_OTHER_DATABASE`, nothing built or run) when the workspace switched to
 /// another database since, where the connection switches database (#725), and
-/// (`manager::TAB_ON_OTHER_TARGET`) when it reaches another server now (#768).
+/// (`manager::TAB_ON_OTHER_TARGET`) when it reaches another server now (#768). `identity`:
+/// the `TableInfo.identity` the tab read when its changes began; `Invalid`
+/// (`dml::TABLE_REPLACED`, nothing written) when the table is no longer that one (#791).
 #[tauri::command]
 pub async fn changes_apply(
     state: State<'_, SessionManager>,
@@ -677,6 +681,7 @@ pub async fn changes_apply(
     object: ObjectRef,
     changes: Vec<RowChange>,
     confirmed: bool,
+    identity: Option<String>,
 ) -> AppResult<ApplyOutcome> {
     state
         .changes_apply_on(
@@ -685,6 +690,7 @@ pub async fn changes_apply(
             &object,
             &changes,
             confirmed,
+            identity.as_deref(),
         )
         .await
 }
@@ -841,9 +847,88 @@ pub async fn export_start(
         // A closed webview just drops the event; the job still ends and cleans up.
         let _ = on_event.send(event);
     });
-    export::start_export(&state, &workspace_id, request, database, target, sink)
+    export::start_export(&state, &workspace_id, request, database, confirmed, target, sink)
         .await
         .map(Some)
+}
+
+/// Opens the native open dialog (from Rust: no path ever comes from the webview) for a CSV
+/// file to import into a table of `workspace_id`, and previews it with the detected
+/// options. The path stays in the backend behind `importId`, usable by this workspace's
+/// window only, for `transfer::jobs::PICK_TTL`. Refused before the dialog when the
+/// connection cannot import; `None` when the dialog is cancelled.
+#[tauri::command]
+pub async fn import_csv_pick(
+    app: AppHandle,
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+) -> AppResult<Option<import::CsvPick>> {
+    import::check_workspace(&state, &workspace_id).await?;
+    // The database the file is picked on: the preview, the confirmation and the import
+    // are refused once the workspace is on another one.
+    let database = state.workspace_database_name(&workspace_id)?;
+    let Some(path) = dialog::pick_open(&app).await? else {
+        return Ok(None);
+    };
+    import::pick_preview(&state.transfers(), &workspace_id, database, path)
+        .await
+        .map(Some)
+}
+
+/// The preview of the picked file read with `options`. `NotFound` when the pick expired.
+#[tauri::command]
+pub async fn import_csv_preview(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    import_id: String,
+    options: CsvReadOptions,
+) -> AppResult<CsvPreview> {
+    import::preview_again(&state.transfers(), &workspace_id, &import_id, options).await
+}
+
+/// The SQL the import's confirmation shows: its first `INSERT` (the file's first record),
+/// then a comment for the other rows. For display only.
+#[tauri::command]
+pub async fn import_csv_sql_preview(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    import_id: String,
+    request: import::ImportRequest,
+) -> AppResult<Vec<String>> {
+    import::sql_preview(&state, &workspace_id, &import_id, &request).await
+}
+
+/// Imports the picked file into a table, in one transaction on the job's own connection.
+/// Refused before anything when the request is invalid, and with `ConfirmationRequired`
+/// (`"0"`) on a connection whose safe mode confirms writes unless `confirmed`. Otherwise the
+/// job has started: its events arrive on `on_event`, and `transfer_cancel(jobId)` stops it
+/// (nothing written).
+#[tauri::command]
+pub async fn import_csv_start(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    import_id: String,
+    request: import::ImportRequest,
+    confirmed: bool,
+    on_event: Channel<TransferEvent>,
+) -> AppResult<TransferStart> {
+    let sink: EventSink = Arc::new(move |event| {
+        // A closed webview just drops the event; the job still ends and cleans up.
+        let _ = on_event.send(event);
+    });
+    import::start_import(&state, &workspace_id, &import_id, request, confirmed, sink).await
+}
+
+/// Forgets the picked file (the import window closed without importing). An unknown or
+/// expired id is a no-op.
+#[tauri::command]
+pub async fn import_csv_discard(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    import_id: String,
+) -> AppResult<()> {
+    import::discard(&state.transfers(), &workspace_id, &import_id);
+    Ok(())
 }
 
 /// Refuses diagram commands while they are experimental (`enabled` is

@@ -1639,7 +1639,12 @@ pub fn save_connection(
             // Only the writes that took place are undone: a refused write left its entry
             // as it was (each backend replaces or removes an entry in one call that takes
             // effect or not), so it is not touched, never removed.
+            // A write that timed out may still take effect when the keyring answers (#386):
+            // its id goes to the sweep too, row or no row.
             Err(e) => {
+                if e.keyring == Some(crate::error::KeyringUnanswered::TimedOut) {
+                    crate::keyring_sweep::note_leftover(store, &cfg.id, crate::updates::now_ms());
+                }
                 note_unsaved(store, &cfg.id, fresh, &done);
                 return Err(previous.restore(secrets, &done, fresh, &owns, e));
             }
@@ -2434,6 +2439,28 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    /// A keyring write that timed out may still take effect (#386): the sweep gets its id,
+    /// for a new connection (no row) as for a saved one.
+    #[test]
+    fn a_timed_out_keyring_write_is_noted_for_the_sweep() {
+        use crate::secrets::{BoundedSecretStore, testing::GatedSecretStore};
+        use std::sync::Arc;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(&dir);
+        let gate = Arc::new(GatedSecretStore::new());
+        gate.close();
+        let sec = BoundedSecretStore::with_timeouts(gate.clone(), Duration::from_millis(50), Duration::from_millis(50));
+        let err = save_connection(&store, &sec, cfg("x", PasswordMode::Keyring), Some("tablemax".into()), None).unwrap_err();
+        assert_eq!(err.keyring, Some(crate::error::KeyringUnanswered::TimedOut));
+        assert!(store.list().unwrap().is_empty());
+        let noted: i64 = store
+            .with_conn(|c| c.query_row("SELECT COUNT(*) FROM keyring_leftovers", [], |r| r.get(0)).map_err(|e| AppError::new(ErrorKind::Io, e.to_string())))
+            .unwrap();
+        assert_eq!(noted, 1);
+        gate.open();
     }
 
     #[test]

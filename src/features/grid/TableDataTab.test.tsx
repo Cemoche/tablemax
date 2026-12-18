@@ -11,6 +11,7 @@ import { useFlags } from "../../stores/flags";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
+import { useTransfers } from "../../stores/transfers";
 import { type Workspace, clickHouseCapabilities, documentCapabilities, keyValueCapabilities, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { tableInfo } from "../../test/tableInfo";
 import type { DataGridProps } from "./DataGrid";
@@ -318,6 +319,27 @@ test("a read-only table shows why and offers no + Row", async () => {
   await waitFor(() => expect(grid?.editing?.model.cell(0, 3).editable).toBe(false));
 });
 
+test("#791: the commit names the table the grid read; refused as replaced, the tab says so and keeps the changes", async () => {
+  // The metadata names another identity (a cache read before the table changed): the page's counts.
+  vi.mocked(ipc.tableInfo).mockResolvedValue(tableInfo({ identity: "oid-6" }));
+  vi.mocked(ipc.tablePage).mockResolvedValue({ ...lines(2), tableIdentity: "oid-7" });
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  vi.mocked(ipc.changesApply).mockRejectedValueOnce({
+    kind: "invalid",
+    message: "the table was dropped and created again, or changed, since this tab read it: nothing was written",
+  });
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(grid?.editing?.model.cell(1, 3).editable).toBe(true));
+  act(() => grid!.editing!.onEdit(1, 3, "changed"));
+  const changes = pending().toChanges("t1");
+  await act(() => pending().commit("t1", "w1", obj));
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, obj, changes, "oid-7", false);
+  expect(await screen.findByText(strings.grid.commitFailed(strings.grid.tableReplaced))).toBeInTheDocument();
+  expect(pending().count("t1")).toBe(1);
+  // The metadata is read again from the database, not from the cache.
+  await waitFor(() => expect(ipc.tableInfo).toHaveBeenLastCalledWith("w1", obj, true));
+});
+
 test("#725: while the workspace switches database the grid takes no edit and says why; a tab of another database stays locked", async () => {
   const tab = { id: "t1", kind: "table" as const, object: obj, title: obj.name, preview: false, database: "app" };
   useWorkspaces.setState({
@@ -387,7 +409,7 @@ test("editing through the grid, then commit applies the changes and reloads", as
   ]);
   expect(ipc.tablePage).toHaveBeenCalledTimes(1);
   await act(() => pending().commit("t1", "w1", obj));
-  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, obj, changes, false);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, obj, changes, null, false);
   await waitFor(() => expect(ipc.tablePage).toHaveBeenCalledTimes(2));
   expect(ipc.tableCount).toHaveBeenCalledTimes(2);
   expect(pending().count("t1")).toBe(0);
@@ -624,6 +646,7 @@ test("a commit and a reload with shifted rows keep the details on the same recor
     "w1", null, null,
     obj,
     [{ kind: "update", key: key(1), set: [["note", { t: "text", v: "note 1!" }]] }],
+    null,
     false,
   );
   await waitFor(() => expect(ipc.tablePage).toHaveBeenCalledTimes(2));
@@ -1836,7 +1859,7 @@ test("a protected connection asks to confirm the commit, showing one SQL per cha
   );
   await userEvent.click(screen.getByRole("button", { name: commitName }));
   const dialog = await screen.findByRole("dialog");
-  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, obj, changes, false);
+  expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, obj, changes, null, false);
   expect(ipc.changesPreview).toHaveBeenLastCalledWith("w1", null, null, obj, changes);
   expect(within(dialog).getByText(strings.safety.dialogIntro("Billing", "PROD"))).toBeInTheDocument();
   expect(within(dialog).getByText("UPDATE order_lines SET note = 'changed'")).toBeInTheDocument();
@@ -1847,7 +1870,7 @@ test("a protected connection asks to confirm the commit, showing one SQL per cha
   vi.mocked(ipc.changesApply).mockResolvedValueOnce(applied);
   await userEvent.click(within(dialog).getByRole("button", { name: strings.safety.confirmRun }));
   expect(ipc.changesApply).toHaveBeenCalledTimes(2);
-  expect(ipc.changesApply).toHaveBeenLastCalledWith("w1", null, null, obj, changes, true);
+  expect(ipc.changesApply).toHaveBeenLastCalledWith("w1", null, null, obj, changes, null, true);
   await waitFor(() => expect(pending().count("t1")).toBe(0));
   expect(screen.queryByRole("dialog")).toBeNull();
 });
@@ -2031,7 +2054,7 @@ test("a tab keeps Structure when it is shown again (a workspace or tab switch un
   expect(await screen.findByTestId("structure")).toBeVisible();
 });
 
-test("cell_menu_items: Quick Look, Set value, copies, quick filters and the row actions", async () => {
+test("cell_menu_items: Quick Look, Set value, copies, quick filters, the row actions and Export", async () => {
   vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
   vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
   render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
@@ -2056,6 +2079,10 @@ test("cell_menu_items: Quick Look, Set value, copies, quick filters and the row 
     strings.grid.menu.addRow,
     strings.grid.menu.duplicateRow,
     strings.grid.menu.deleteRow,
+    strings.grid.menu.exportAllLabel,
+    strings.grid.menu.exportPageLabel,
+    strings.grid.menu.exportSelectedLabel,
+    strings.grid.menu.importCsvLabel,
   ]);
   expect(screen.getByText(strings.grid.menu.setValue)).toBeInTheDocument();
   expect(screen.getByText(strings.grid.menu.copyRowsAs)).toBeInTheDocument();
@@ -3178,4 +3205,140 @@ test("a connection without a SQL editor gets the read-only text without the poin
   render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
   expect(await screen.findByText(strings.grid.readOnlyEngineNoSql)).toBeInTheDocument();
   expect(screen.queryByText(engine)).toBeNull();
+});
+
+// Import / export, Task 9: the export window on the tab's rows.
+test("grid_menu_export_entries: all rows through the filters, the page shown, the selected rows by key", async () => {
+  useTransfers.setState({ dialog: null });
+  const filters = [
+    { column: "note", op: "eq" as const, values: ["a"] },
+    { column: "line", op: "gt" as const, values: ["0"] },
+  ];
+  useGridViews.getState().setView("t1", { filters, combine: "or", sort: ["line", "desc"] });
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(3));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 3 });
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(grid?.editing?.model.cell(0, 3).editable).toBe(true));
+  const m = strings.grid.menu;
+  const dialog = () => useTransfers.getState().dialog;
+
+  act(() => grid!.editing!.onContextMenu(2, 3, 5, 5, { rows: [0, 2], cols: [3] }));
+  await userEvent.click(screen.getByRole("menuitem", { name: m.exportSelectedLabel }));
+  expect(dialog()?.source).toEqual({ kind: "rows", object: obj, columns: [], keys: [key(0), key(2)] });
+  expect(dialog()?.rowCount).toBe(2);
+  // The grid's columns, in its order, are the ones checked.
+  expect(dialog()?.checked).toEqual(names);
+  expect(dialog()?.tableSource).toBe(true);
+
+  act(() => grid!.editing!.onContextMenu(1, null, 5, 5));
+  await userEvent.click(screen.getByRole("menuitem", { name: m.exportPageLabel }));
+  expect(dialog()?.source).toEqual({
+    kind: "page",
+    request: { object: obj, limit: 300, offset: 0, sort: ["line", "desc"], filters, combine: "or" },
+    columns: [],
+  });
+  expect(dialog()?.rowCount).toBe(3);
+
+  act(() => grid!.editing!.onContextMenu(1, 3, 5, 5));
+  await userEvent.click(screen.getByRole("menuitem", { name: m.exportAllLabel }));
+  expect(dialog()?.source).toEqual({ kind: "table", object: obj, columns: [], filters, combine: "or", sort: ["line", "desc"] });
+  expect(dialog()?.rowCount).toBeUndefined();
+
+  // The filter bar's Export: the same rows as All rows….
+  useTransfers.setState({ dialog: null });
+  await userEvent.click(screen.getByRole("button", { name: strings.filters.export }));
+  expect(dialog()?.source.kind).toBe("table");
+
+  // The palette's Export Table… reaches the tab through the chrome store.
+  useTransfers.setState({ dialog: null });
+  act(() => useChrome.getState().requestExport("t1"));
+  expect(dialog()?.source).toEqual({ kind: "table", object: obj, columns: [], filters, combine: "or", sort: ["line", "desc"] });
+});
+
+test("grid_menu_export_entries: Selected rows is off with its reason on a view; no Export where the connection cannot export", async () => {
+  useTransfers.setState({ dialog: null });
+  vi.mocked(ipc.tableInfo).mockResolvedValue(tableInfo({ kind: "view", rowKey: null, primaryKey: [] }));
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  const { unmount } = render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(grid?.editing?.model.info?.kind).toBe("view"));
+  act(() => grid!.editing!.onContextMenu(0, null, 5, 5));
+  const off = screen.getByRole("menuitem", { name: strings.grid.menu.exportSelectedOff(strings.grid.exportReason.view) });
+  expect(off).toHaveAttribute("aria-disabled", "true");
+  await userEvent.click(off);
+  expect(useTransfers.getState().dialog).toBeNull();
+  unmount();
+
+  useWorkspaces.setState({
+    workspaces: [workspaceOf({ dialect: "clickHouse", capabilities: clickHouseCapabilities })],
+  });
+  vi.mocked(ipc.tableInfo).mockResolvedValue(tableInfo());
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="clickHouse" />);
+  await waitFor(() => expect(grid).not.toBeNull());
+  act(() => grid!.editing?.onContextMenu(0, null, 5, 5));
+  expect(screen.queryByRole("menuitem", { name: strings.grid.menu.exportAllLabel })).toBeNull();
+  act(() => useChrome.getState().requestExport("t1"));
+  expect(useTransfers.getState().dialog).toBeNull();
+});
+
+test("grid_menu_import_entry: a table of a connection that imports opens the CSV import window on it", async () => {
+  useTransfers.setState({ dialog: null, importDialog: null });
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  const { unmount } = render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(grid?.editing?.model.info?.kind).toBe("table"));
+  act(() => grid!.editing!.onContextMenu(0, null, 5, 5));
+  await userEvent.click(screen.getByRole("menuitem", { name: strings.grid.menu.importCsvLabel }));
+  expect(useTransfers.getState().importDialog).toEqual({ workspaceId: "w1", object: obj });
+  unmount();
+
+  // A view takes no rows.
+  vi.mocked(ipc.tableInfo).mockResolvedValue(tableInfo({ kind: "view", rowKey: null, primaryKey: [] }));
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(grid?.editing?.model.info?.kind).toBe("view"));
+  act(() => grid!.editing!.onContextMenu(0, null, 5, 5));
+  expect(screen.queryByRole("menuitem", { name: strings.grid.menu.importCsvLabel })).toBeNull();
+});
+
+test("export_pending_note: with pending row changes the window says the file is read from the database", async () => {
+  useTransfers.setState({ dialog: null });
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(3));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 3 });
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(grid?.editing?.model.cell(0, 3).editable).toBe(true));
+  act(() => grid!.editing!.onContextMenu(0, 3, 5, 5));
+  await userEvent.click(screen.getByRole("menuitem", { name: strings.grid.menu.exportAllLabel }));
+  expect(useTransfers.getState().dialog?.note).toBeUndefined();
+  // One edit and one row pending delete: two pending changes, not in the file.
+  act(() => grid!.editing!.onEdit(0, 3, "edited"));
+  act(() => pending().toggleDelete("t1", obj, key(1)));
+  // Export stays on while paging and filters are blocked: it reads the database.
+  act(() => grid!.editing!.onContextMenu(2, 3, 5, 5));
+  await userEvent.click(screen.getByRole("menuitem", { name: strings.grid.menu.exportAllLabel }));
+  expect(useTransfers.getState().dialog?.note).toBe(strings.grid.exportPendingNote(2));
+});
+
+test("export_current_page_only_once_loaded: no Current page… after a failed load", async () => {
+  vi.mocked(ipc.tablePage).mockResolvedValueOnce(lines(3)).mockRejectedValueOnce({ kind: "query", message: "boom" });
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 3 });
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(grid?.editing?.model.cell(0, 3).editable).toBe(true));
+  act(() => useChrome.getState().requestReload("t1"));
+  await screen.findByText(strings.grid.loadFailed);
+  act(() => grid!.editing!.onContextMenu(0, 3, 5, 5));
+  expect(screen.getByRole("menuitem", { name: strings.grid.menu.exportAllLabel })).toBeInTheDocument();
+  expect(screen.queryByRole("menuitem", { name: strings.grid.menu.exportPageLabel })).toBeNull();
+});
+
+test("export_request_before_mount_does_not_fire: only a request made while the tab is shown opens the window", async () => {
+  useTransfers.setState({ dialog: null });
+  useChrome.setState({ exports: {} });
+  act(() => useChrome.getState().requestExport("t1"));
+  vi.mocked(ipc.tablePage).mockResolvedValue(lines(2));
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(grid?.editing?.model.cell(0, 3).editable).toBe(true));
+  expect(useTransfers.getState().dialog).toBeNull();
+  act(() => useChrome.getState().requestExport("t1"));
+  expect(useTransfers.getState().dialog?.source.kind).toBe("table");
 });

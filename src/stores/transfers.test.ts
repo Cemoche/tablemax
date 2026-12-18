@@ -187,3 +187,60 @@ test("a second started with the same job id changes nothing", () => {
   expect(useTransfers.getState().transfers).toHaveLength(1);
   expect(get()?.title).toBe("Export orders");
 });
+
+test("export_dialog_request_opens_replaces_and_closes", () => {
+  const object = { schema: "public", name: "orders" };
+  const req = {
+    workspaceId: "w1",
+    title: "orders",
+    source: { kind: "table" as const, object, columns: [], filters: [], combine: "and" as const, sort: null },
+    columns: ["id", "total"],
+    checked: ["id", "total"],
+    tableSource: true,
+  };
+  const s = useTransfers.getState();
+  expect(s.dialog).toBeNull();
+  s.openExport(req);
+  const first = useTransfers.getState().dialogKey;
+  expect(useTransfers.getState().dialog).toEqual(req);
+  // A second request replaces the first, as a new window (new key).
+  s.openExport({ ...req, title: "users" });
+  expect(useTransfers.getState().dialog?.title).toBe("users");
+  expect(useTransfers.getState().dialogKey).not.toBe(first);
+  s.closeDialog();
+  expect(useTransfers.getState().dialog).toBeNull();
+  // Transfers are not touched by the window.
+  expect(useTransfers.getState().transfers).toEqual([]);
+});
+
+test("import_dialog_request_replaces_the_export_window", () => {
+  const object = { schema: "public", name: "orders" };
+  const s = useTransfers.getState();
+  s.openExport({
+    workspaceId: "w1",
+    title: "orders",
+    source: { kind: "table", object, columns: [], filters: [], combine: "and", sort: null },
+    columns: ["id"],
+    checked: ["id"],
+    tableSource: true,
+  });
+  const before = useTransfers.getState().dialogKey;
+  s.openImport({ workspaceId: "w1", object });
+  // One transfer window at a time: the import window replaces the export one, fresh.
+  expect(useTransfers.getState().dialog).toBeNull();
+  expect(useTransfers.getState().importDialog).toEqual({ workspaceId: "w1", object });
+  expect(useTransfers.getState().dialogKey).not.toBe(before);
+  s.openExport({
+    workspaceId: "w1",
+    title: "orders",
+    source: { kind: "table", object, columns: [], filters: [], combine: "and", sort: null },
+    columns: ["id"],
+    checked: ["id"],
+    tableSource: true,
+  });
+  expect(useTransfers.getState().importDialog).toBeNull();
+  s.openImport({ workspaceId: "w1" });
+  s.closeDialog();
+  expect(useTransfers.getState().importDialog).toBeNull();
+  expect(useTransfers.getState().dialog).toBeNull();
+});

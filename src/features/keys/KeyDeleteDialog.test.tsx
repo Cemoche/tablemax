@@ -1,7 +1,9 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useRef } from "react";
 import { beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
+import { useModalFocus } from "../../lib/useModalFocus";
 import { TIP_ATTR } from "../../lib/tooltip";
 import type { ConnectionConfig, ObjectRef } from "../../lib/types";
 import { useConnections } from "../../stores/connections";
@@ -308,4 +310,27 @@ test("only clean tabs: no question, the delete is sent and the tabs close after 
   await act(async () => gate.resolve(true));
   await waitFor(() => expect(onDone).toHaveBeenCalled());
   expect(tabIds()).toEqual(["o1"]);
+});
+
+test("a delete in flight over another modal consumes Escape: the modal below stays open", async () => {
+  const flight = deferred<boolean>();
+  vi.mocked(ipc.keyDelete).mockReturnValue(flight.promise);
+  const below = vi.fn();
+  const workspace = ws();
+  useWorkspaces.setState({ workspaces: [workspace], activeWorkspaceId: workspace.id });
+  function Below() {
+    const ref = useRef<HTMLDivElement>(null);
+    useModalFocus(ref, undefined, below);
+    return <div ref={ref} role="dialog" aria-modal="true" aria-label="below" />;
+  }
+  render(
+    <>
+      <Below />
+      <KeyDeleteDialog workspace={workspace} object={KEY} onDone={vi.fn()} onCancel={vi.fn()} />
+    </>,
+  );
+  fireEvent.click(confirmButton());
+  fireEvent.keyDown(document.body, { key: "Escape" });
+  expect(below).not.toHaveBeenCalled();
+  await act(async () => flight.resolve(true));
 });
