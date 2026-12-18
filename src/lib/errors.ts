@@ -129,6 +129,19 @@ export function isDatabaseStructureChanged(e: AppError): boolean {
 }
 
 /**
+ * A row commit refused before any change, nothing written: the connection now reaches
+ * another server (or another SQLite file at the same path) than the one the tab read the
+ * table on (#790). (Message: `SERVER_CHANGED` in src-tauri/src/driver/dml.rs.)
+ */
+export function isServerChanged(e: AppError): boolean {
+  return (
+    e.kind === "invalid" &&
+    e.message ===
+      "the connection reaches another server, or another database file, than the one this tab read the table on: nothing was written"
+  );
+}
+
+/**
  * A row commit that named no table identity on an engine that has them: nothing was built or
  * run (#791). (Message: `TABLE_NOT_IDENTIFIED` in src-tauri/src/manager.rs.)
  */

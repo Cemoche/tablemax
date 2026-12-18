@@ -119,9 +119,11 @@ socket2 = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 # The owner and the ACL of the SSH config files (ssh/acl.rs, #839): GetSecurityInfo and the SID
-# calls, as OpenSSH for Windows reads them. Already in the tree (0.61, through tauri's
-# dependencies and others): no new crate, only the bindings of these four modules.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
+# calls, as OpenSSH for Windows reads them; the volume, file index and creation time of an
+# opened SQLite file (driver/sqlite.rs `file_identity`, #790): GetFileInformationByHandle.
+# Already in the tree (0.61, through tauri's dependencies and others): no new crate, only
+# the bindings of these modules.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
 
 [features]
 # Test-only: `Session::schema_graph_limited`, a schema graph read under limits a test

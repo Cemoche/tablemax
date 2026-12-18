@@ -355,7 +355,9 @@ export const changesPreview = (
  * known). The backend checks it inside the commit's transaction and rejects with invalid
  * (`isTableReplaced`, nothing written) when the table was dropped and created again under the
  * same name since, or (MySQL / MariaDB, SQLite) changed; null is rejected on an engine that
- * has identities (`isTableNotIdentified`) (#791).
+ * has identities (`isTableNotIdentified`) (#791). It also names the server it was read on: a
+ * connection that reaches another server (or another SQLite file) now rejects with invalid
+ * (`isServerChanged`, nothing written) (#790).
  */
 export const changesApply = (
   workspaceId: string,

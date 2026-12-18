@@ -12,7 +12,7 @@
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -44,6 +44,11 @@ struct SqliteSession {
     conn: Arc<Mutex<Option<Connection>>>,
     interrupt: Arc<InterruptHandle>,
     version: String,
+    /// The file opened (the path as given), whose identity a guarded commit reads again.
+    file: PathBuf,
+    /// `Session::server_identity`: the [`file_identity`] of `file` once SQLite opened it
+    /// (#790).
+    server: Option<String>,
 }
 
 struct SqliteCanceller(Arc<InterruptHandle>);
@@ -119,10 +124,15 @@ async fn open_sqlite(path: &Path, mode: OpenFlags) -> AppResult<Arc<dyn Session>
         conn.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
             .map_err(|e| AppError::new(ErrorKind::Connection, e.to_string()))?;
         let interrupt = Arc::new(conn.get_interrupt_handle());
+        // The file SQLite just opened (the query above read it): what a commit compares
+        // the file at the same path with (#790).
+        let server = file_identity(&open_path);
         let session: Arc<dyn Session> = Arc::new(SqliteSession {
             conn: Arc::new(Mutex::new(Some(conn))),
             interrupt,
             version: rusqlite::version().to_string(),
+            file: open_path,
+            server,
         });
         Ok(session)
     })
@@ -247,27 +257,83 @@ fn read_rows(
     })
 }
 
+/// The identity of the database file at `path` (`Session::server_identity`, #790), read
+/// from a handle opened on it: its device and inode (Unix) or its volume serial number and
+/// file index (Windows), and its creation time where the file system keeps one (Linux
+/// `statx`, macOS, Windows). Another file put at the same path (moved, copied or restored
+/// over a deleted one) has another inode / file index, or, when the file system hands the
+/// same inode number out again, another creation time. Not seen: a file overwritten in
+/// place (same inode, same creation time), and on Linux file systems without a creation
+/// time an inode number reused at once; ReFS file ids wider than 64 bits are cut to the
+/// 64 the call returns. `None` when it cannot be opened (an in-memory database, a file
+/// gone): such sessions are only compared with sessions that read none either.
+fn file_identity(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let what = handle_identity(&file)?;
+    Some(dml::server_identity_of(&format!("sqlite:file:{what}")))
+}
+
+#[cfg(unix)]
+fn handle_identity(file: &std::fs::File) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = file.metadata().ok()?;
+    let created = m
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().to_string())
+        .unwrap_or_default();
+    Some(format!("{}:{}:{created}", m.dev(), m.ino()))
+}
+
+#[cfg(windows)]
+fn handle_identity(file: &std::fs::File) -> Option<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is the open `file`'s, and `info` a valid out-parameter.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    let created = (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
+        | u64::from(info.ftCreationTime.dwLowDateTime);
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Some(format!("{}:{index}:{created}", info.dwVolumeSerialNumber))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn handle_identity(_: &std::fs::File) -> Option<String> {
+    None
+}
+
 /// The transaction of `apply` (see the module docs); `probes` as in `apply_probed`.
 ///
-/// With a `guard` (`Session::apply_guarded`), the table's identity ([`identity`]) is read
-/// once `BEGIN IMMEDIATE` holds the database's write lock: no other connection can change
-/// its schema until the transaction ends, so nothing is left between the check and the
-/// changes.
+/// With a `guard` (`Session::apply_guarded`), once `BEGIN IMMEDIATE` holds the database's
+/// write lock, the [`file_identity`] of `file` (the path the session opened) is read again
+/// and must be the server the guard was read on (#790): a file replaced at that path, even
+/// while this session stays open on the old one, refuses the commit. Then the table's
+/// identity ([`identity`]) is read: no other connection can change its schema until the
+/// transaction ends, so nothing is left between the check and the changes.
 fn apply_tx(
     c: &Connection,
     stmts: &[Statement],
     expect_one: &[bool],
     probes: &[Option<Statement>],
-    guard: Option<&dml::TableGuard>,
+    guard: Option<(&dml::TableGuard, &Path)>,
 ) -> AppResult<ApplyOutcome> {
     let rollback = || {
         let _ = c.execute_batch("ROLLBACK");
     };
     c.execute_batch("BEGIN IMMEDIATE").map_err(map_err)?;
-    if let Some(guard) = guard {
+    if let Some((guard, file)) = guard {
         let schema = guard.object.schema.as_deref().unwrap_or("main");
-        let checked = identity(c, schema)
-            .and_then(|found| dml::check_identity(Dialect::Sqlite, guard, Some(&found)));
+        let server = file_identity(file);
+        let checked = identity(c, schema).and_then(|found| {
+            dml::check_identity(Dialect::Sqlite, guard, server.as_deref(), Some(&found))
+        });
         if let Err(e) = checked {
             rollback();
             return dml::lost_before_sending(e);
@@ -1266,6 +1332,7 @@ impl SqliteSession {
         dml::check_apply_args(stmts, expect_one)?;
         let (stmts, expect_one, probes) = (stmts.to_vec(), expect_one.to_vec(), probes.to_vec());
         let guard = guard.cloned();
+        let file = self.file.clone();
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let mut held = conn
@@ -1274,7 +1341,7 @@ impl SqliteSession {
             let Some(c) = held.as_ref() else {
                 return Err(AppError::new(ErrorKind::ConnectionLost, "session closed"));
             };
-            let out = apply_tx(c, &stmts, &expect_one, &probes, guard.as_ref());
+            let out = apply_tx(c, &stmts, &expect_one, &probes, guard.as_ref().map(|g| (g, file.as_path())));
             // Still inside the transaction (the ROLLBACK failed): close the connection,
             // which rolls it back, rather than leave it open on the session.
             if !c.is_autocommit() {
@@ -1357,18 +1424,29 @@ impl Session for SqliteSession {
     async fn table_info(&self, obj: &ObjectRef) -> AppResult<TableInfo> {
         let schema = obj.schema.clone().unwrap_or_else(|| "main".into());
         let name = obj.name.clone();
-        self.with_conn(move |c| table_info_of(c, &schema, &name))
-            .await
+        let mut info = self
+            .with_conn(move |c| table_info_of(c, &schema, &name))
+            .await?;
+        info.identity = info
+            .identity
+            .map(|table| dml::bind_server(self.server.as_deref(), &table));
+        Ok(info)
+    }
+
+    fn server_identity(&self) -> Option<&str> {
+        self.server.as_deref()
     }
 
     async fn table_identity(&self, obj: &ObjectRef) -> AppResult<Option<String>> {
         let schema = obj.schema.clone().unwrap_or_else(|| "main".into());
         let name = obj.name.clone();
-        self.with_conn(move |c| {
-            object_of(c, &schema, &name)?;
-            identity(c, &schema).map(Some)
-        })
-        .await
+        let table = self
+            .with_conn(move |c| {
+                object_of(c, &schema, &name)?;
+                identity(c, &schema)
+            })
+            .await?;
+        Ok(Some(dml::bind_server(self.server.as_deref(), &table)))
     }
 
     async fn table_ddl(&self, obj: &ObjectRef) -> AppResult<String> {

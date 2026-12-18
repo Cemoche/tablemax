@@ -71,19 +71,82 @@ pub fn not_the_table_read(d: Dialect) -> AppError {
     AppError::new(ErrorKind::Invalid, message)
 }
 
-/// Whether `e` is a [`not_the_table_read`] refusal.
+/// Whether `e` is a [`not_the_table_read`] or a [`SERVER_CHANGED`] refusal: either way
+/// the table the tab read is not the one the commit would reach.
 pub fn is_not_the_table_read(e: &AppError) -> bool {
     e.kind == ErrorKind::Invalid
-        && (e.message == TABLE_REPLACED || e.message == DATABASE_STRUCTURE_CHANGED)
+        && (e.message == TABLE_REPLACED
+            || e.message == DATABASE_STRUCTURE_CHANGED
+            || e.message == SERVER_CHANGED)
 }
 
-/// `Invalid` ([`not_the_table_read`] of `d`) unless `found`, the identity read inside the
-/// commit's transaction (`None`: no such table any more), is the guard's.
-pub(crate) fn check_identity(d: Dialect, guard: &TableGuard, found: Option<&str>) -> AppResult<()> {
-    if found == Some(guard.identity.as_str()) {
-        Ok(())
+/// A commit refused before any change was sent because the connection it would run on
+/// reaches another server, or another SQLite file, than the one the tab read the table on
+/// (#790): the same saved connection resolved elsewhere (DNS, an SSH alias, a replaced
+/// container behind a forwarded port, another file at the same path). Kind `Invalid`;
+/// nothing was written.
+pub const SERVER_CHANGED: &str = "the connection reaches another server, or another database file, than the one this tab read the table on: nothing was written";
+
+/// The [`SERVER_CHANGED`] refusal.
+pub fn server_changed() -> AppError {
+    AppError::new(ErrorKind::Invalid, SERVER_CHANGED)
+}
+
+/// What a session reports as `TableInfo::identity` and `Session::table_identity` (#790):
+/// the server identity read when it opened (`Session::server_identity`, `None`: none could
+/// be read) and the table's own identity (#791), as `<server>/<table>`. A server identity
+/// never holds a `/` ([`server_identity_of`]), so [`server_part`] gets it back.
+pub fn bind_server(server: Option<&str>, table: &str) -> String {
+    format!("{}/{table}", server.unwrap_or_default())
+}
+
+/// The server part of a [`bind_server`] identity (empty: none was read); `None` for an
+/// identity without one, which no session reports.
+pub fn server_part(identity: &str) -> Option<&str> {
+    identity.split_once('/').map(|(server, _)| server)
+}
+
+/// A server identity as sessions keep it (#790): a SHA-256, in hex, of what the engine
+/// says about itself (`what`, engine-specific, see each driver), so it never holds a `/`
+/// whatever the engine returned.
+pub fn server_identity_of(what: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    Sha256::digest(what.as_bytes())
+        .iter()
+        .fold(String::with_capacity(64), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
+
+/// The refusal for a commit bound to `bound` while the identity read now is `live`, both
+/// [`bind_server`] identities that differ: [`SERVER_CHANGED`] when their servers differ,
+/// else [`not_the_table_read`] of `d`.
+pub fn identity_mismatch(d: Dialect, bound: &str, live: &str) -> AppError {
+    if server_part(bound) != server_part(live) {
+        server_changed()
     } else {
-        Err(not_the_table_read(d))
+        not_the_table_read(d)
+    }
+}
+
+/// Inside the commit's transaction: `Invalid` unless `server`, the identity of the server
+/// the commit runs on, is the one the guard was read on ([`SERVER_CHANGED`], checked
+/// first), and `found`, the table's own identity read there (`None`: no such table any
+/// more), is the guard's ([`not_the_table_read`] of `d`).
+pub(crate) fn check_identity(
+    d: Dialect,
+    guard: &TableGuard,
+    server: Option<&str>,
+    found: Option<&str>,
+) -> AppResult<()> {
+    if server_part(&guard.identity) != Some(server.unwrap_or_default()) {
+        return Err(server_changed());
+    }
+    match found {
+        Some(table) if bind_server(server, table) == guard.identity => Ok(()),
+        _ => Err(not_the_table_read(d)),
     }
 }
 
@@ -1066,18 +1129,63 @@ mod tests {
                 schema: Some("public".into()),
                 name: "t".into(),
             },
-            identity: "16384".into(),
+            identity: bind_server(Some("s1"), "16384"),
         };
-        assert!(check_identity(Dialect::Postgres, &guard, Some("16384")).is_ok());
+        let s1 = Some("s1");
+        assert!(check_identity(Dialect::Postgres, &guard, s1, Some("16384")).is_ok());
         for found in [Some("16385"), Some(""), None] {
-            let e = check_identity(Dialect::Postgres, &guard, found).unwrap_err();
+            let e = check_identity(Dialect::Postgres, &guard, s1, found).unwrap_err();
             assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, TABLE_REPLACED));
             assert!(is_not_the_table_read(&e));
             // SQLite says what it knows: the database's structure changed.
-            let e = check_identity(Dialect::Sqlite, &guard, found).unwrap_err();
+            let e = check_identity(Dialect::Sqlite, &guard, s1, found).unwrap_err();
             assert_eq!(e.message, DATABASE_STRUCTURE_CHANGED);
             assert!(is_not_the_table_read(&e));
         }
+    }
+
+    /// #790: the server is checked first: another one (or none read where one was) refuses
+    /// with SERVER_CHANGED, whatever the table's own identity says.
+    #[test]
+    fn check_identity_wants_the_server_the_table_was_read_on() {
+        let guard = |identity: String| TableGuard {
+            object: ObjectRef {
+                schema: None,
+                name: "t".into(),
+            },
+            identity,
+        };
+        let on_s1 = guard(bind_server(Some("s1"), "7"));
+        for server in [Some("s2"), None, Some("")] {
+            for found in [Some("7"), Some("8"), None] {
+                let e = check_identity(Dialect::MySql, &on_s1, server, found).unwrap_err();
+                assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, SERVER_CHANGED));
+                assert!(is_not_the_table_read(&e));
+            }
+        }
+        // No server identity read on either side: only the table is compared.
+        let on_none = guard(bind_server(None, "7"));
+        assert!(check_identity(Dialect::Sqlite, &on_none, None, Some("7")).is_ok());
+        let e = check_identity(Dialect::Sqlite, &on_none, Some("s1"), Some("7")).unwrap_err();
+        assert_eq!(e.message, SERVER_CHANGED);
+        // An identity without a server part is never accepted.
+        let bare = guard("7".into());
+        let e = check_identity(Dialect::Postgres, &bare, None, Some("7")).unwrap_err();
+        assert_eq!(e.message, SERVER_CHANGED);
+    }
+
+    #[test]
+    fn identity_mismatch_names_the_server_first() {
+        let (a, b) = (bind_server(Some("s1"), "1"), bind_server(Some("s2"), "1"));
+        assert_eq!(identity_mismatch(Dialect::Postgres, &a, &b).message, SERVER_CHANGED);
+        let c = bind_server(Some("s1"), "2");
+        assert_eq!(identity_mismatch(Dialect::Postgres, &a, &c).message, TABLE_REPLACED);
+        assert_eq!(identity_mismatch(Dialect::Sqlite, &a, &c).message, DATABASE_STRUCTURE_CHANGED);
+        // A server identity never holds the separator.
+        let s = server_identity_of("pg:system:7/8");
+        assert!(!s.contains('/'));
+        assert_eq!(server_part(&bind_server(Some(&s), "1")), Some(s.as_str()));
+        assert_ne!(server_identity_of("a"), server_identity_of("b"));
     }
     use crate::driver::ObjectRef;
 

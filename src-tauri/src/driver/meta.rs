@@ -158,8 +158,9 @@ pub struct TableInfo {
     /// and the commit reads it again inside its transaction (`Session::apply_guarded`) and
     /// writes nothing when it differs. PostgreSQL: `pg_class.oid`; MySQL / MariaDB:
     /// `CREATE_TIME` and the column list; SQLite: the schema cookie of the table's database
-    /// (see each driver's `identity` for what it does not see). `None` on engines whose
-    /// grid has no commit.
+    /// (see each driver's `identity` for what it does not see), after the server identity of
+    /// the session that read it (`dml::bind_server`, #790). `None` on engines whose grid has
+    /// no commit.
     #[serde(default)]
     pub identity: Option<String>,
 }

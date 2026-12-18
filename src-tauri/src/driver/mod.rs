@@ -453,6 +453,15 @@ pub trait Session: SessionBase {
         let _ = probes;
         self.apply(stmts, expect_one).await
     }
+    /// What tells the server this session reached from another one the same saved
+    /// connection may reach later (#790), read once when the session opened
+    /// ([`dml::server_identity_of`] of what the engine says about itself; see each driver for
+    /// what it reads and misses). `None` where nothing could be read or the engine has no
+    /// table identities. Drivers fold it into every table identity they report
+    /// ([`dml::bind_server`]), and `apply_guarded` refuses a guard read on another server.
+    fn server_identity(&self) -> Option<&str> {
+        None
+    }
     /// The identity of `obj` now (`TableInfo::identity`, #791): `Ok(None)` on engines that
     /// have none, `NotFound` when there is no such table. Read by a table page just before
     /// its rows, and by a commit before its safe mode question.
