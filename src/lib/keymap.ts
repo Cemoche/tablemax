@@ -46,6 +46,23 @@ export function shadowingAction(
   );
 }
 
+/** The scopes whose actions never act while a data grid has the focus. */
+const NOT_IN_GRID: readonly ShortcutScope[] = [...FOCUS_SCOPES, "connectionList"];
+
+/**
+ * Is `e` the combination of an action that can act while a data grid has the focus (global,
+ * table tab, SQL tab: not the editor's, the filter bar's or the connection list's)? Matched
+ * like `useShortcut` matches it (`matchCombination`): a letter or digit whose character is no
+ * Latin letter goes by its position (`e.code`), so macOS's Option+L is Alt+L whatever
+ * character Option composes ("¬", or "@" on a German layout). #378: such a press runs its
+ * action and never starts a cell edit.
+ */
+export function isGridShortcut(e: KeyboardEvent, keymap: Record<string, string>): boolean {
+  return KEYMAP_ACTIONS.some(
+    (a) => !NOT_IN_GRID.includes(a.scope) && effectiveShortcuts(a.id, keymap).some((spec) => matchCombination(e, spec)),
+  );
+}
+
 /** `effectiveShortcut` with the keymap of the settings store; re-renders when it changes. */
 export function useEffectiveShortcut(id: KeymapActionId): string {
   return useSettings((s) => effectiveShortcut(id, s.settings.keymap));
