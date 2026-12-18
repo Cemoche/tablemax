@@ -29,9 +29,12 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   typed `_id` — each with a `maxTimeMS` and cancellable per collection; `info.rs`: collection
   structure (statistics, indexes, validation, options, view pipeline) and database
   statistics, fixed reads only; `explain.rs`: the explain of a page, one `explain` command;
-  `export.rs`: the documents of a query to JSON / CSV for `transfer/documents.rs`).
+  `export.rs`: the documents of a query to JSON / CSV for `transfer/documents.rs`; a
+  cancelled export also sends `killSessions` of its own session, the one command besides
+  its `find`, #912).
   `mod.rs`: `connect_mongo`
-  runs `hello` and `buildInfo` on one explicit session kept out of the session pool until the
+  runs `hello` (`isMaster` when the server refuses it as an unknown command: MongoDB 4.4.0 and
+  4.4.1 have no `hello`, #774) and `buildInfo` on one explicit session kept out of the session pool until the
   connect is over (a refused server then gets no `endSessions`), under a time bound, and
   `check_hello` refuses a server older than 4.4 or announcing a `maxMessageSizeBytes` over
   48,000,000: it only stops us going on using such a server (the app's `hello`, the
@@ -147,7 +150,11 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   job or connection, then one transaction on the job's own connection; a reader thread with a
   one-batch channel; values an engine would silently change (rounding, ENUM / SET indexes,
   fractional seconds, two-digit years, out-of-range SQLite integers), read from the column's
-  full type, refused with line and column). No command takes a path: files are chosen in dialogs opened by Rust, and
+  full type, refused with line and column; a new table: `ddl.rs` writes its `CREATE TABLE`, names
+  quoted and checked like the structure editor's, types only from the dialect's type words,
+  `infer.rs` proposes types that keep the file's values; created inside the import's
+  transaction on PostgreSQL and SQLite, before it on MySQL / MariaDB and dropped again when the
+  import fails or is cancelled; a taken name is refused before anything). No command takes a path: files are chosen in dialogs opened by Rust, and
   requests use `deny_unknown_fields`. A table export or import runs on its own connection
   (`SessionManager::open_job_session`); closing a workspace cancels its jobs first.
 - `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,
@@ -520,13 +527,16 @@ What these rules do not cover (say it again in a PR that touches them):
   with a window (or `run`'s builder, `generate_context!`, the `Wry` runtime) links tauri's
   Windows menu code, whose Common Controls v6 imports only the app binary's manifest selects
   (tauri-build embeds it in binaries only), so the whole lib test binary does not start there
-  (`STATUS_ENTRYPOINT_NOT_FOUND`, no test runs; #737, #753). Keep the decision in a plain
-  function tested on every system, and put the app test in a module gated right above its
-  `mod` line by `#[cfg(not(windows))]` (or a Linux / macOS `target_os`), as `window_guard.rs`
-  and `lib.rs` do; `tests::mock_apps_stay_off_windows` (`lib.rs`) checks it.
-  The one app test that runs on Windows is `tests/ipc_real_runtime.rs` (#730): integration
-  test binaries get the manifest from `build.rs` (`tests/windows-test.manifest`), the lib's
-  unit test binary does not.
+  (`STATUS_ENTRYPOINT_NOT_FOUND`, no test runs; #737, #753). The lib's unit-test harness cannot
+  get the manifest: `cargo:rustc-link-arg-tests` reaches integration test targets only, and
+  `rustc-link-arg` (all targets) would also hit the app binary, which already embeds one.
+  Keep the decision in a plain function tested on every system; a test that needs an app goes
+  into an integration test binary (`tests/mock_app.rs`: `page_started`, the window guard in a
+  mock app; `tests/ipc_real_runtime.rs`, #730), which gets the manifest from `build.rs`
+  (`tests/windows-test.manifest`). A unit test that builds an app (menu, terminate, the
+  `ipc_boundary` ones) sits in a module gated right above its `mod` line by
+  `#[cfg(not(windows))]` (or a Linux / macOS `target_os`); `tests::mock_apps_stay_off_windows`
+  (`lib.rs`) checks it.
 - `pnpm lint` runs clippy on all targets (tests included) with `-D warnings`, as CI does: fix
   warnings instead of silencing them.
 - Tauri permissions (`capabilities/default.json`) stay at `core:default`: file pickers are

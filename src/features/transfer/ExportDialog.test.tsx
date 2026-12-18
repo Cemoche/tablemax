@@ -1,4 +1,4 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
@@ -63,7 +63,7 @@ test("defaults_to_csv_with_checked_columns", async () => {
   expect(screen.getByLabelText(S.formats.csv)).toBeChecked();
   expect(screen.getByRole("checkbox", { name: "total" })).not.toBeChecked();
   await user.click(screen.getByRole("button", { name: S.export }));
-  expect(ipc.exportStart).toHaveBeenCalledWith("w", expect.anything(), expect.any(Function));
+  expect(ipc.exportStart).toHaveBeenCalledWith("w", expect.anything(), expect.any(Function), false);
   expect(sent()).toEqual({
     source: { kind: "table", object: orders, columns: ["id", "note"], filters: [], combine: "and", sort: null },
     format: { kind: "csv", delimiter: ",", header: true, nullText: "", lineBreak: "lf", bom: false },
@@ -291,4 +291,82 @@ test("when the job starts, focus moves to the progress section's Run in Backgrou
   await user.click(screen.getByRole("button", { name: S.export }));
   const bg = await screen.findByRole("button", { name: T.runInBackground });
   await vi.waitFor(() => expect(bg).toHaveFocus());
+});
+
+test("a request's note is shown with the scope (a table tab's pending changes are not in the file)", () => {
+  dialog(tableRequest({ note: strings.grid.exportPendingNote(2) }));
+  expect(screen.getByText(strings.grid.exportPendingNote(2))).toBeInTheDocument();
+});
+
+// ---- The result of a SQL tab (Task 11) ----
+
+const resultRequest = (over: Partial<ExportDialogRequest> = {}): ExportDialogRequest => ({
+  workspaceId: "w",
+  title: "the result of statement 2",
+  source: { kind: "sqlResult", sessionId: "s1", sql: "select a.id, b.id, a.name from a join b using (k)", columns: [] },
+  columns: ["id (1)", "id (2)", "name"],
+  checked: ["id (1)", "id (2)", "name"],
+  tableSource: false,
+  ...over,
+});
+
+test("confirmation_then_export: safe mode asks with the statement, then the export is sent confirmed", async () => {
+  const user = userEvent.setup();
+  vi.mocked(ipc.exportStart)
+    .mockRejectedValueOnce({ kind: "confirmationRequired", message: "0" })
+    .mockResolvedValueOnce(null);
+  dialog(resultRequest());
+  expect(screen.getByText(S.scopeResult("the result of statement 2"))).toBeInTheDocument();
+  // Columns go by position: the labels that tell a repeated name apart never reach the file.
+  await user.click(screen.getByRole("checkbox", { name: "id (1)" }));
+  await user.click(screen.getByRole("button", { name: S.export }));
+  expect(sent().source).toEqual({
+    kind: "sqlResult",
+    sessionId: "s1",
+    sql: "select a.id, b.id, a.name from a join b using (k)",
+    columns: [1, 2],
+  });
+  expect(vi.mocked(ipc.exportStart).mock.calls[0][3]).toBe(false);
+  // The statement that runs again, in the safe-mode confirmation; no error said.
+  const confirm = await screen.findByRole("dialog", { name: strings.safety.dialogTitle });
+  expect(confirm).toHaveTextContent("select a.id, b.id, a.name from a join b using (k)");
+  expect(screen.queryByRole("alert")).toBeNull();
+  await user.click(within(confirm).getByRole("button", { name: strings.safety.confirmRun }));
+  expect(ipc.exportStart).toHaveBeenCalledTimes(2);
+  expect(vi.mocked(ipc.exportStart).mock.calls[1][3]).toBe(true);
+  expect(sent(1).source).toEqual(sent(0).source);
+  expect(screen.queryByRole("dialog", { name: strings.safety.dialogTitle })).toBeNull();
+});
+
+test("a refused confirmation sends nothing more and keeps the window", async () => {
+  const user = userEvent.setup();
+  vi.mocked(ipc.exportStart).mockRejectedValueOnce({ kind: "confirmationRequired", message: "0" });
+  const { onClose } = dialog(resultRequest());
+  await user.click(screen.getByRole("button", { name: S.export }));
+  const confirm = await screen.findByRole("dialog", { name: strings.safety.dialogTitle });
+  await user.click(within(confirm).getByRole("button", { name: strings.safety.confirmCancel }));
+  expect(ipc.exportStart).toHaveBeenCalledTimes(1);
+  expect(onClose).not.toHaveBeenCalled();
+  expect(screen.getByRole("dialog", { name: S.title })).toBeInTheDocument();
+});
+
+test("sql_format_needs_a_table_name: a result has no table, no DROP / CREATE", async () => {
+  const user = userEvent.setup();
+  vi.mocked(ipc.exportStart).mockResolvedValue(null);
+  dialog(resultRequest());
+  await user.click(screen.getByLabelText(S.formats.sql));
+  expect(screen.queryByLabelText(S.createTable)).toBeNull();
+  expect(screen.queryByLabelText(S.dropTable)).toBeNull();
+  await user.click(screen.getByRole("button", { name: S.export }));
+  expect(ipc.exportStart).not.toHaveBeenCalled();
+  expect(screen.getByText(S.needsTargetTable)).toBeInTheDocument();
+  await user.type(screen.getByLabelText(S.targetTable), "copy");
+  await user.click(screen.getByRole("button", { name: S.export }));
+  expect(sent().format).toEqual({
+    kind: "sql",
+    table: { schema: null, name: "copy" },
+    rowsPerStatement: 100,
+    dropTable: false,
+    createTable: false,
+  });
 });

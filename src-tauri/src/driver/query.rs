@@ -844,7 +844,7 @@ pub fn split_row_ids(d: Dialect, info: &TableInfo, mut rs: ResultSet) -> TablePa
 /// `AggregateFunction(…)`): what the drivers use to set `ColumnInfo::binary` (PostgreSQL
 /// also resolves domains). A ClickHouse `String` holding bytes is not a binary type: its
 /// cells say so one by one.
-pub(super) fn is_binary(d: Dialect, type_name: &str) -> bool {
+pub(crate) fn is_binary(d: Dialect, type_name: &str) -> bool {
     let t = type_name.trim().to_ascii_lowercase();
     match d {
         Dialect::Postgres => t == "bytea",

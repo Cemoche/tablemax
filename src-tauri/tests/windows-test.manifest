@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<!-- Embedded in the integration test binaries on Windows (src-tauri/build.rs): the one test
-     that opens a real window (ipc_real_runtime, #730) needs Common Controls version 6, which
+<!-- Embedded in the integration test binaries on Windows (src-tauri/build.rs): the tests
+     that open a real window (ipc_real_runtime, #730) or build a mock app (mock_app, #753) need Common Controls version 6, which
      tauri-build embeds in the app binary only. Without it the test does not start
      (STATUS_ENTRYPOINT_NOT_FOUND). -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
