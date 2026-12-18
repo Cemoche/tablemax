@@ -11,7 +11,7 @@
 # run it with APT_INSTALL_SUDO="" (and APT_GUARD_SUDO=""). The fallback then also rewrites the
 # image's own sources (security.ubuntu.com, ports mirrors) to archive.ubuntu.com, and a mirror
 # that is mid-sync (404 on a package) is retried after a pause, with fresh package lists.
-# Test knobs: APT_SOURCES_DIR, APT_SOURCES_LIST, APT_INSTALL_PAUSE (see test-ci-apt-install.sh).
+# Test knobs: APT_MIRRORS_FILE, APT_SOURCES_DIR, APT_SOURCES_LIST, APT_MIRRORS_FILE, APT_INSTALL_PAUSE (see test-ci-apt-install.sh).
 set -euo pipefail
 
 if (( $# == 0 )); then
@@ -26,6 +26,7 @@ sudo_cmd="${APT_INSTALL_SUDO-sudo}"
 pause="${APT_INSTALL_PAUSE:-10}"
 sources_dir="${APT_SOURCES_DIR:-/etc/apt/sources.list.d}"
 sources_list="${APT_SOURCES_LIST:-/etc/apt/sources.list}"
+mirrors_file="${APT_MIRRORS_FILE:-/etc/apt/apt-mirrors.txt}"
 
 opts=(-o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
 
@@ -36,9 +37,9 @@ fetch() {
 
 if ! fetch "$@"; then
   echo "::warning::slow or failing Ubuntu mirror on this runner, retrying on archive.ubuntu.com"
-  if [[ -f /etc/apt/apt-mirrors.txt ]]; then
+  if [[ -f "$mirrors_file" ]]; then
     printf 'http://archive.ubuntu.com/ubuntu/\tpriority:1\nhttp://azure.archive.ubuntu.com/ubuntu/\tpriority:2\n' |
-      $sudo_cmd tee /etc/apt/apt-mirrors.txt >/dev/null
+      $sudo_cmd tee "$mirrors_file" >/dev/null
   fi
   # Containers: the image's own sources (deb822 and classic), not the runner's mirror list.
   shopt -s nullglob

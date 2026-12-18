@@ -30,9 +30,9 @@ chmod +x "$TMP/bin/apt-get"
 
 export PATH="$TMP/bin:$PATH" FAKE_APT_LOG="$TMP/log" FAKE_APT_DIR="$TMP"
 export APT_INSTALL_SUDO="" APT_GUARD_SUDO="" APT_INSTALL_PAUSE=0 APT_GUARD_PAUSE=0
-export APT_SOURCES_DIR="$TMP/sources.list.d" APT_SOURCES_LIST="$TMP/sources.list"
+export APT_MIRRORS_FILE="$TMP/apt-mirrors.txt" APT_SOURCES_DIR="$TMP/sources.list.d" APT_SOURCES_LIST="$TMP/sources.list"
 reset() {
-  : >"$TMP/log"; rm -f "$TMP/need-archive"; echo 0 >"$TMP/fail-downloads"
+  : >"$TMP/log"; : >"$APT_MIRRORS_FILE"; rm -f "$TMP/need-archive"; echo 0 >"$TMP/fail-downloads"
   printf 'URIs: http://archive.ubuntu.com/ubuntu/\nURIs: http://security.ubuntu.com/ubuntu/\n' >"$APT_SOURCES_DIR/ubuntu.sources"
   echo 'deb http://security.ubuntu.com/ubuntu noble-security main' >"$APT_SOURCES_LIST"
 }
