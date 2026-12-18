@@ -16,6 +16,7 @@ import { usePendingChanges } from "../../stores/pendingChanges";
 import { useUpdates } from "../../stores/updates";
 import { hasEditorCommand, runEditorCommand } from "../editor/editorCommands";
 import { showSidebarSegment } from "../../stores/sidebar";
+import { exportSupported } from "../transfer/exportSupport";
 import { canGo, goBack, goForward } from "../workspace/navigation";
 import { tabsByMru } from "../workspace/tabInfo";
 
@@ -226,6 +227,21 @@ export const ACTIONS: Action[] = [
     run: (c) => {
       const p = pendingTab(c);
       if (p) useChrome.getState().requestPreview(p.id);
+    },
+  },
+  // Import / export, Task 9 (no shortcut): the active table tab's rows through its filters and
+  // order, in the export window; where the connection exports (as the sidebar's Export…).
+  {
+    id: "transfer.exportTable",
+    title: t.exportTable,
+    when: (c) =>
+      tableTab(c) !== null &&
+      c.workspace !== null &&
+      exportSupported(c.workspace.dialect) &&
+      !capabilitiesOf(c.workspace).documents,
+    run: (c) => {
+      const table = tableTab(c);
+      if (table) useChrome.getState().requestExport(table.id);
     },
   },
   {

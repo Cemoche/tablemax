@@ -312,6 +312,30 @@ test("Discard, Preview and Reload tab are table tab entries of a connected works
   expect(ids(ctx(tableWs()))).toEqual(expect.arrayContaining(["grid.discard", "grid.preview", "tab.reload"]));
 });
 
+test("export_table_action_only_on_sql_table_tabs: a table tab of a connected workspace whose connection exports", () => {
+  const t = strings.palette.action;
+  const ids = (c: ActionCtx) => visibleActions(c).map((a) => a.id);
+  // A query tab, a disconnected workspace: no Export Table….
+  expect(ids(ctx(ws()))).not.toContain("transfer.exportTable");
+  expect(ids(ctx(tableWs({ status: "disconnected" })))).not.toContain("transfer.exportTable");
+  // Documents (MongoDB) and connections the backend does not export: none.
+  expect(ids(ctx(tableWs({ dialect: null, capabilities: documentCapabilities })))).not.toContain("transfer.exportTable");
+  expect(ids(ctx(tableWs({ dialect: "sqlServer", capabilities: sqlCapabilities("sqlServer") })))).not.toContain(
+    "transfer.exportTable",
+  );
+  for (const dialect of ["postgres", "mySql", "sqlite"] as const) {
+    expect(ids(ctx(tableWs({ dialect, capabilities: sqlCapabilities(dialect) })))).toContain("transfer.exportTable");
+  }
+  // It asks the table tab, which opens the export window on its rows (TableDataTab).
+  useChrome.setState({ exports: {} });
+  const action = find(ctx(tableWs()), "transfer.exportTable");
+  expect(action?.title).toBe(t.exportTable);
+  action?.run(ctx(tableWs()));
+  expect(useChrome.getState().exports.t1).toBe(1);
+  // No shortcut (plan: palette actions without one).
+  expect(isKeymapActionId("transfer.exportTable")).toBe(false);
+});
+
 // ---- Process list entry point (process list plan, Task 5) ----
 
 /** A connection that lists its server's processes, and the same one without it. */

@@ -25,7 +25,6 @@ import {
 } from "./filterDrafts";
 import { FilterSqlPreview, type SqlPreviewState } from "./FilterSqlPreview";
 import { type MenuEntry, MenuButton } from "./MenuButton";
-import { ROW_EXPORT_SHIPPED } from "./rowExport";
 
 interface Props {
   /** The bar's element id (the Filters button controls it). */
@@ -52,6 +51,11 @@ interface Props {
    * Clear are off, with this as their tooltip.
    */
   blocked?: string | null;
+  /**
+   * Export opens the export window on the rows the applied filters give (import / export
+   * plan, Task 9). Absent (a connection that cannot export): Export stays off, with a tooltip.
+   */
+  onExport?: () => void;
 }
 
 const f = strings.filters;
@@ -103,7 +107,7 @@ const without = <T,>(s: Set<T>, v: T) => {
  * The filter bar above the grid (spec §2.3, #103). One row per condition:
  * `[✓] [column] [operator] [value…] [Apply] [−] [+]` (checkbox Ctrl+B, Apply Enter: this
  * condition alone, − Ctrl+Shift+I, + Ctrl+I). Under the rows one footer line:
- * `[⚙] [Export] [SQL]` (Export once it ships, `rowExport.ts`), the shortcut hints (from the
+ * `[⚙] [Export] [SQL]`, the shortcut hints (from the
  * live keymap), `[Clear] [Apply All ⌄]`;
  * the ⌄ menu applies with AND (Ctrl+Enter) or OR (Ctrl+Shift+Enter). Ctrl+↑ / Ctrl+↓ move
  * between rows, the jump keys to the row's column and operator; Escape hides the bar.
@@ -123,6 +127,7 @@ export function FilterBar({
   focusSeq,
   start = null,
   blocked = null,
+  onExport,
 }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const uid = useId();
@@ -626,23 +631,20 @@ export function FilterBar({
         >
           <SlidersHorizontal aria-hidden size={14} strokeWidth={1.6} />
         </MenuButton>
-        {/* Not shown until the export of rows ships (rowExport.ts); then focusable, its
-            tooltip says why it is off, it does nothing, until the import-export plan wires it. */}
-        {ROW_EXPORT_SHIPPED && (
-          <>
-            <button
-              type="button"
-              className={button}
-              {...softDisabled(true)}
-              {...tip(f.exportUnavailable)}
-              aria-describedby={`${uid}-export`}
-            >
-              {f.export}
-            </button>
-            <span id={`${uid}-export`} hidden>
-              {f.exportUnavailable}
-            </span>
-          </>
+        {/* Off (focusable, its tooltip says why) where the connection cannot export. */}
+        <button
+          type="button"
+          className={button}
+          {...softDisabled(!onExport, () => onExport?.())}
+          {...tip(onExport ? f.exportTitle : f.exportUnavailable)}
+          aria-describedby={onExport ? undefined : `${uid}-export`}
+        >
+          {f.export}
+        </button>
+        {!onExport && (
+          <span id={`${uid}-export`} hidden>
+            {f.exportUnavailable}
+          </span>
         )}
         {previewSql && (
           <div className="relative">
