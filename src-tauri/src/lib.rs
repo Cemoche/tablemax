@@ -39,7 +39,7 @@ use std::sync::Arc;
 use tauri::Manager;
 
 use crate::manager::SessionManager;
-use crate::secrets::KeyringSecretStore;
+use crate::secrets::os_keyring;
 use crate::ssh::known_hosts::KnownHosts;
 use crate::store::ConnectionStore;
 use crate::window_guard::GuardedCommands;
@@ -251,7 +251,7 @@ fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         app: dir.join("known_hosts"),
     };
     app.manage(
-        SessionManager::new(Arc::new(store), Arc::new(KeyringSecretStore), known_hosts)
+        SessionManager::new(Arc::new(store), os_keyring(), known_hosts)
             .with_queries_dir(dir.join("queries"))
             // The daily keyring cleanup, after the first keyring use (`keyring_sweep`).
             .with_keyring_sweep(),

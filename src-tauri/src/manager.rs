@@ -10650,6 +10650,38 @@ mod tests {
         }
     }
 
+    /// A keyring that stops answering (#386): connect, save and delete return a Secret error
+    /// after the time limit instead of hanging; the first one waits, the next are refused
+    /// at once until the keyring answers.
+    #[tokio::test]
+    async fn keyring_commands_return_when_the_keyring_hangs() {
+        use crate::secrets::BoundedSecretStore;
+        use crate::secrets::testing::GatedSecretStore;
+        let gate = Arc::new(GatedSecretStore::new());
+        // The save below must succeed (long first limit); the calls after it must time out.
+        let (long, short) = (Duration::from_secs(60), Duration::from_millis(50));
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(&dir, Arc::new(BoundedSecretStore::with_timeouts(gate.clone(), long, short)));
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::Keyring);
+        c.host = "127.0.0.1".into();
+        c.port = 1;
+        let saved = mgr.save_connection(c, Some("tablemax".into()), None).await.unwrap();
+        gate.close();
+        let limit = Duration::from_secs(60);
+        let err = tokio::time::timeout(limit, mgr.test_connection(&saved, None, None, None)).await.expect("connect returned").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Secret);
+        assert!(err.message.contains("timed out"), "{}", err.message);
+        let err = tokio::time::timeout(limit, mgr.save_connection(saved.clone(), Some("typed".into()), None))
+            .await
+            .expect("save returned")
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Secret);
+        let err = tokio::time::timeout(limit, mgr.delete_connection(&saved.id)).await.expect("delete returned").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Secret);
+        assert_eq!(mgr.list_connections().await.unwrap().len(), 1, "the row is kept");
+        gate.open();
+    }
+
     #[tokio::test]
     async fn sqlite_works_without_a_keyring() {
         let fx = fixture();
