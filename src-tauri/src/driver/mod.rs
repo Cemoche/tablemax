@@ -1135,148 +1135,118 @@ mod tests {
         assert!(!err.message.contains("s3cret-value"));
     }
 
+    /// Every driver kind, by an exhaustive match: a new `DriverKind` does not compile here
+    /// until it is listed, then `capabilities_match_the_shared_fixture` asks for its row.
+    fn all_kinds() -> Vec<DriverKind> {
+        let all = [
+            DriverKind::Postgres,
+            DriverKind::MySql,
+            DriverKind::MariaDb,
+            DriverKind::Sqlite,
+            DriverKind::SqlServer,
+            DriverKind::ClickHouse,
+            DriverKind::MongoDb,
+            DriverKind::Redis,
+        ];
+        for kind in all {
+            match kind {
+                DriverKind::Postgres
+                | DriverKind::MySql
+                | DriverKind::MariaDb
+                | DriverKind::Sqlite
+                | DriverKind::SqlServer
+                | DriverKind::ClickHouse
+                | DriverKind::MongoDb
+                | DriverKind::Redis => {}
+            }
+        }
+        all.to_vec()
+    }
+
+    /// `src/lib/capabilities.json`: `capabilities(kind)` on the wire for every kind. The
+    /// frontend test `src/stores/capabilities.fixture.test.ts` checks its mirror
+    /// (`sqlCapabilities`, `documentCapabilities`, `keyValueCapabilities`) against the
+    /// same file, so a capability added on one side only fails a test until the other
+    /// follows. After a change on purpose, rewrite the file with
+    /// `TABLEMAX_UPDATE_CAPABILITIES_FIXTURE=1 cargo test --lib capabilities_match_the_shared_fixture`.
+    #[test]
+    fn capabilities_match_the_shared_fixture() {
+        let mut ours = serde_json::Map::new();
+        for kind in all_kinds() {
+            let name = serde_json::to_value(kind).unwrap();
+            ours.insert(
+                name.as_str().unwrap().to_string(),
+                serde_json::to_value(capabilities(kind)).unwrap(),
+            );
+        }
+        let ours = serde_json::Value::Object(ours);
+        if std::env::var_os("TABLEMAX_UPDATE_CAPABILITIES_FIXTURE").is_some() {
+            let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../src/lib/capabilities.json");
+            std::fs::write(path, serde_json::to_string_pretty(&ours).unwrap() + "\n").unwrap();
+        }
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../src/lib/capabilities.json")).unwrap();
+        assert_eq!(
+            ours, fixture,
+            "driver::capabilities differs from src/lib/capabilities.json: regenerate it with \
+             TABLEMAX_UPDATE_CAPABILITIES_FIXTURE=1 and make the frontend mirror in src/stores/workspaces.ts follow"
+        );
+        // Every wire key is a boolean, and `Default` offers nothing.
+        for caps in ours.as_object().unwrap().values() {
+            assert!(caps.as_object().unwrap().values().all(serde_json::Value::is_boolean));
+        }
+        let nothing = serde_json::to_value(Capabilities::default()).unwrap();
+        assert!(nothing.as_object().unwrap().values().all(|v| *v == serde_json::Value::Bool(false)));
+    }
+
     #[test]
     fn capabilities_per_kind() {
-        let sql_but_switch = Capabilities {
-            key_value: false,
-            sql_editor: true,
-            grid_editing: true,
-            routines: true,
-            ddl: true,
-            foreign_keys: true,
-            documents: false,
-            database_switch: false,
-            throughput: true,
-            structure_editing: false,
-            boards: false,
-            diagrams: true,
-            users: false,
-            processes: false,
+        // The flags that are on, named for the engines that are an allowlist over nothing:
+        // a capability another plan adds stays off there without a line here. (The full
+        // rows are in `src/lib/capabilities.json`, see the test above.)
+        let on = |kind: DriverKind| -> Vec<String> {
+            let wire = serde_json::to_value(capabilities(kind)).unwrap();
+            let mut on: Vec<String> = wire
+                .as_object()
+                .unwrap()
+                .iter()
+                .filter(|(_, v)| **v == serde_json::Value::Bool(true))
+                .map(|(k, _)| k.clone())
+                .collect();
+            on.sort_unstable();
+            on
         };
+        // SQL Server offers what PostgreSQL does and nothing else.
         assert_eq!(
-            capabilities(DriverKind::Postgres),
-            Capabilities {
-                database_switch: true,
-                structure_editing: structure_editing_ready(DriverKind::Postgres),
-                ..sql_but_switch
-            }
+            on(DriverKind::SqlServer),
+            ["databaseSwitch", "ddl", "foreignKeys", "gridEditing", "routines", "sqlEditor", "throughput"]
         );
+        // ClickHouse: the SQL editor, DDL text and the byte counter.
+        assert_eq!(on(DriverKind::ClickHouse), ["ddl", "sqlEditor", "throughput"]);
+        // MongoDB: documents only. Redis: keys and a console; its own stream is counted (#112).
+        assert_eq!(on(DriverKind::MongoDb), ["documents"]);
+        assert_eq!(on(DriverKind::Redis), ["keyValue", "throughput"]);
+        // A file has no network traffic to count (#112); PostgreSQL alone switches database.
+        assert!(!capabilities(DriverKind::Sqlite).throughput);
+        assert!(capabilities(DriverKind::Postgres).database_switch);
         for kind in [DriverKind::MySql, DriverKind::MariaDb] {
+            assert!(!capabilities(kind).database_switch, "{kind:?}");
+        }
+        for kind in all_kinds() {
             assert_eq!(
-                capabilities(kind),
-                Capabilities {
-                    structure_editing: structure_editing_ready(kind),
-                    ..sql_but_switch
-                },
+                capabilities(kind).structure_editing,
+                structure_editing_ready(kind),
                 "{kind:?}"
             );
         }
-        // SQL Server offers what PostgreSQL does and nothing else: the flags that are on
-        // are named here, so a capability another plan adds stays off without a line here.
-        let sql_server = serde_json::to_value(capabilities(DriverKind::SqlServer)).unwrap();
-        let sql_server = sql_server.as_object().unwrap();
-        assert!(sql_server.values().all(serde_json::Value::is_boolean));
-        let mut on: Vec<&str> = sql_server
-            .iter()
-            .filter(|(_, v)| **v == serde_json::Value::Bool(true))
-            .map(|(k, _)| k.as_str())
-            .collect();
-        on.sort_unstable();
-        assert_eq!(
-            on,
-            [
-                "databaseSwitch",
-                "ddl",
-                "foreignKeys",
-                "gridEditing",
-                "routines",
-                "sqlEditor",
-                "throughput"
-            ]
-        );
         assert!(!structure_editing_ready(DriverKind::SqlServer));
-        // ClickHouse: the SQL editor, DDL text and the byte counter, nothing else. Also
-        // an allowlist: `diagrams`, `boards`, `users`, `processes`… stay off.
-        let clickhouse = serde_json::to_value(capabilities(DriverKind::ClickHouse)).unwrap();
-        let clickhouse = clickhouse.as_object().unwrap();
-        assert!(clickhouse.values().all(serde_json::Value::is_boolean));
-        let mut on: Vec<&str> = clickhouse
-            .iter()
-            .filter(|(_, v)| **v == serde_json::Value::Bool(true))
-            .map(|(k, _)| k.as_str())
-            .collect();
-        on.sort_unstable();
-        assert_eq!(on, ["ddl", "sqlEditor", "throughput"]);
-        let ch = capabilities(DriverKind::ClickHouse);
-        assert!(!ch.grid_editing && !ch.routines && !ch.foreign_keys);
-        assert!(!ch.documents && !ch.database_switch && !ch.key_value);
         assert!(!structure_editing_ready(DriverKind::ClickHouse));
-        // `Default` offers nothing.
-        let nothing = serde_json::to_value(Capabilities::default()).unwrap();
-        let nothing = nothing.as_object().unwrap();
-        assert!(nothing.values().all(|v| *v == serde_json::Value::Bool(false)));
-        // A file has no network traffic to count (#112).
-        assert_eq!(
-            capabilities(DriverKind::Sqlite),
-            Capabilities {
-                throughput: false,
-                structure_editing: structure_editing_ready(DriverKind::Sqlite),
-                ..sql_but_switch
-            }
-        );
-        let only_documents = Capabilities {
-            key_value: false,
-            sql_editor: false,
-            grid_editing: false,
-            routines: false,
-            ddl: false,
-            foreign_keys: false,
-            documents: true,
-            database_switch: false,
-            throughput: false,
-            structure_editing: false,
-            boards: false,
-            diagrams: false,
-            users: false,
-            processes: false,
-        };
-        assert_eq!(capabilities(DriverKind::MongoDb), only_documents);
         assert!(!structure_editing_ready(DriverKind::MongoDb));
-        // Redis: keys and a console; its own stream is counted (#112).
-        let only_keys = Capabilities {
-            key_value: true,
-            sql_editor: false,
-            grid_editing: false,
-            routines: false,
-            ddl: false,
-            foreign_keys: false,
-            documents: false,
-            database_switch: false,
-            throughput: true,
-            structure_editing: false,
-            boards: false,
-            diagrams: false,
-            users: false,
-            processes: false,
-        };
-        assert_eq!(capabilities(DriverKind::Redis), only_keys);
         assert!(!structure_editing_ready(DriverKind::Redis));
         assert_eq!(DriverKind::Redis.dialect(), None);
         assert_eq!(
             serde_json::to_value(DriverKind::Redis).unwrap(),
             serde_json::json!("redis")
-        );
-        let wire = serde_json::to_value(capabilities(DriverKind::Postgres)).unwrap();
-        assert_eq!(
-            wire,
-            serde_json::json!({
-                "keyValue": false,
-                "sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
-                "foreignKeys": true, "documents": false, "databaseSwitch": true,
-                "throughput": true, "boards": false, "diagrams": true,
-                "structureEditing": structure_editing_ready(DriverKind::Postgres),
-                "users": false, "processes": false
-            })
         );
         let wire = serde_json::to_value(capabilities(DriverKind::Redis)).unwrap();
         assert_eq!(wire["keyValue"], true);
