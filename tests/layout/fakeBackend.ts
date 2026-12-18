@@ -265,6 +265,8 @@ export function installFakeBackend(scenario: FakeScenario): void {
       rowKey: ["id"],
       hasRowid: false,
     }),
+    // The SQL the pending changes of a table tab would run (shown under the grid once a cell is edited).
+    changes_preview: () => ["UPDATE wide_table SET col_1 = 'edited' WHERE id = 1;"],
     table_page: (a) => {
       if (s.pageError) reject("query", s.pageError);
       const req = a.request as { limit: number; offset: number };

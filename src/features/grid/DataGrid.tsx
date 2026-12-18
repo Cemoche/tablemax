@@ -21,8 +21,8 @@ import {
 import "@glideapps/glide-data-grid/dist/index.css";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toTsv } from "../../lib/copyFormats";
-import { type KeymapActionId, effectiveShortcuts } from "../../lib/keymap";
-import { isModKey } from "../../lib/platform";
+import { type KeymapActionId, effectiveShortcuts, isGridShortcut } from "../../lib/keymap";
+import { isMac, isModKey } from "../../lib/platform";
 import { matchCombination, typesCharacter } from "../../lib/shortcuts";
 import { strings } from "../../lib/strings";
 import { onModalOpen } from "../../lib/useModalFocus";
@@ -726,9 +726,16 @@ export function DataGrid({
     };
     // Glide starts a cell edit with any printable key typed without Ctrl / Cmd, Alt+F's "f"
     // or Ctrl+Alt+F taken for AltGr included (#102): only a character meant as text does.
-    // The key still reaches the window's shortcuts.
+    // Nor a character of a bound shortcut (#378): macOS's Option+letter types one ("@" for
+    // Option+L on a German layout), but bound to an action it runs that action instead. An
+    // AltGr character off macOS stays text. The key still reaches the window's shortcuts
+    // (Glide stops it only when it starts an edit). Glide calls this only while no cell
+    // editor is open: in the editor, Option characters are typed as usual.
     const raw = e.rawEvent as unknown as KeyboardEvent | undefined;
-    if (raw && !e.ctrlKey && !e.metaKey && e.key.length === 1 && !typesCharacter(raw)) e.cancel();
+    if (raw && !e.ctrlKey && !e.metaKey && e.key.length === 1) {
+      const altGr = !isMac() && typeof raw.getModifierState === "function" && raw.getModifierState("AltGraph");
+      if (!typesCharacter(raw) || (!altGr && isGridShortcut(raw, keymapRef.current))) e.cancel();
+    }
     // The keypad's Enter is Enter too (#105, #122).
     if (plain && (code === "Enter" || code === "NumpadEnter")) {
       const cur = selectionRef.current.current?.cell;

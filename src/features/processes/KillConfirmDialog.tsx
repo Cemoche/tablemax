@@ -1,4 +1,4 @@
-import { type KeyboardEvent, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { type KeyboardEvent, useId, useRef, useState } from "react";
 import { safeModeBannerText } from "../../lib/safeMode";
 import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
@@ -59,7 +59,8 @@ export function KillConfirmDialog({
   onCancel,
 }: Props) {
   const ref = useRef<HTMLDivElement>(null);
-  useModalFocus(ref);
+  // Escape is the topmost modal's, once per press (its repeats never reach the dialog behind).
+  useModalFocus(ref, undefined, onCancel);
   const titleId = useId();
   const consequenceId = useId();
   const n = targets.length;
@@ -74,23 +75,6 @@ export function KillConfirmDialog({
     onConfirm();
   };
 
-  const onCancelRef = useRef(onCancel);
-  useLayoutEffect(() => {
-    onCancelRef.current = onCancel;
-  });
-  useEffect(() => {
-    // On the document so Escape cancels wherever the focus is; only for the topmost dialog,
-    // and once per press (its repeats never reach the dialog behind).
-    const onKey = (e: globalThis.KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented) return;
-      const modals = [...document.querySelectorAll('[aria-modal="true"]')].filter((el) => !el.closest("[hidden]"));
-      if (modals[modals.length - 1] !== ref.current) return;
-      e.preventDefault();
-      if (!e.repeat) onCancelRef.current();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, []);
 
   return (
     <div className="fixed inset-0 z-confirm flex items-center justify-center bg-bg/70">
