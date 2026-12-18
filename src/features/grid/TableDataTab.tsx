@@ -17,7 +17,7 @@ import { IndexView } from "../structure/IndexView";
 import { planRemarks } from "../structure/notes";
 import { StructureChangesPanel } from "../structure/StructureChangesPanel";
 import { StructureTab } from "../structure/StructureTab";
-import { exportSupported } from "../transfer/exportSupport";
+import { exportSupported, importSupported } from "../transfer/exportSupport";
 import { usePaneFocused } from "../workspace/paneContext";
 import { type LiveEnvSource, useLiveEnv } from "../workspace/useLiveEnv";
 import { Breadcrumb } from "./Breadcrumb";
@@ -429,6 +429,24 @@ function TableDataView({
     return w ? capabilitiesOf(w).documents : true;
   });
   const exportable = exportSupported(dialect) && !documents;
+  // Import / export, Task 12: a CSV file into this table (not a view), where the connection
+  // imports (as the sidebar's Import from CSV…).
+  const importsCsv = useWorkspaces((st) => {
+    const w = st.workspaces.find((x) => x.id === workspaceId);
+    return w ? importSupported(w.dialect, capabilitiesOf(w)) : false;
+  });
+  const importItems: MenuItem[] =
+    importsCsv && e.info?.kind === "table"
+      ? [
+          { heading: strings.grid.menu.import },
+          {
+            label: strings.grid.menu.importCsv,
+            ariaLabel: strings.grid.menu.importCsvLabel,
+            indent: true,
+            onSelect: () => useTransfers.getState().openImport({ workspaceId, object }),
+          },
+        ]
+      : [];
   // Read from the database: the window says the tab's pending changes are not in the file.
   const pendingRows = usePendingChanges((st) => st.rowCount(tabId));
   const exportFrom = exportTarget(workspaceId, object, e.info, columns, dialect, pendingRows);
@@ -571,6 +589,7 @@ function TableDataView({
               copy.menuItems(target.block, shownCols),
               e.rowItems,
               exportItems(target.block.rows),
+              importItems,
             ]
           : [
               [...e.reasonItems, ...quickLookItems(target.row, target.col)],
@@ -581,6 +600,7 @@ function TableDataView({
               sortItems(target.col),
               e.rowItems,
               exportItems(target.block.rows),
+              importItems,
             ],
       )
     : [];

@@ -120,6 +120,7 @@ test("object_context_menu_actions: the items, in order, and what each does", asy
     M.openNewTab,
     M.openStructure,
     M.export,
+    M.importCsv,
     M.copyName,
     M.copyCreate,
     M.copySelectTop,
@@ -379,6 +380,32 @@ test("export_entry_for_tables_and_views", async () => {
   await userEvent.click(within(await openMenu(/orders/)).getByRole("menuitem", { name: M.export }));
   expect(await screen.findByText(S.exportFailed("no rights"))).toBeInTheDocument();
   expect(useTransfers.getState().dialog).toBeNull();
+});
+
+test("import_entry_for_editable_tables_only", async () => {
+  __resetTransfersForTests();
+  // A table of a connection that imports: the CSV import window, the table preselected.
+  let view = render(<ObjectSidebar workspace={workspace} />);
+  await userEvent.click(within(await openMenu(/orders/)).getByRole("menuitem", { name: M.importCsv }));
+  expect(useTransfers.getState().importDialog).toEqual({
+    workspaceId: "w1",
+    object: { schema: "public", name: "orders" },
+  });
+  useTransfers.getState().closeDialog();
+  // A view takes no rows.
+  expect(within(await openMenu(/active_users/)).queryByRole("menuitem", { name: M.importCsv })).toBeNull();
+  view.unmount();
+  // No grid editing, documents, engines the backend does not import: no entry.
+  for (const w of [
+    { ...workspace, capabilities: { ...sqlCapabilities("postgres"), gridEditing: false } },
+    { ...workspace, dialect: null, capabilities: NO_SQL },
+    { ...workspace, dialect: "sqlServer" as const, capabilities: sqlCapabilities("sqlServer") },
+    { ...workspace, dialect: "clickHouse" as const, capabilities: sqlCapabilities("clickHouse") },
+  ]) {
+    view = render(<ObjectSidebar workspace={w} />);
+    expect(within(await openMenu(/orders/)).queryByRole("menuitem", { name: M.importCsv })).toBeNull();
+    view.unmount();
+  }
 });
 
 test("the toolbar's Reload reloads the objects", async () => {
