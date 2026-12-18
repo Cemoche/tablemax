@@ -77,7 +77,8 @@ pub fn is_not_the_table_read(e: &AppError) -> bool {
     e.kind == ErrorKind::Invalid
         && (e.message == TABLE_REPLACED
             || e.message == DATABASE_STRUCTURE_CHANGED
-            || e.message == SERVER_CHANGED)
+            || e.message == SERVER_CHANGED
+            || e.message == SERVER_RESTARTED)
 }
 
 /// A commit refused before any change was sent because the connection it would run on
@@ -87,9 +88,36 @@ pub fn is_not_the_table_read(e: &AppError) -> bool {
 /// nothing was written.
 pub const SERVER_CHANGED: &str = "the connection reaches another server, or another database file, than the one this tab read the table on: nothing was written";
 
+/// [`SERVER_CHANGED`] when the server identity is one a restart changes too (the
+/// PostgreSQL fallback, [`restart_bound_identity_of`]): which of the two happened cannot be
+/// told. Kind `Invalid`; nothing was written.
+pub const SERVER_RESTARTED: &str = "the server restarted, or the connection reaches another server, since this tab read the table: nothing was written";
+
 /// The [`SERVER_CHANGED`] refusal.
 pub fn server_changed() -> AppError {
     AppError::new(ErrorKind::Invalid, SERVER_CHANGED)
+}
+
+/// What starts a [`restart_bound_identity_of`] identity.
+const RESTART_BOUND: &str = "restart-";
+
+/// [`server_identity_of`] for an identity a restart of the same server changes too (the
+/// PostgreSQL fallback, which counts the server's start time): a mismatch between two of
+/// them is refused with [`SERVER_RESTARTED`].
+pub fn restart_bound_identity_of(what: &str) -> String {
+    format!("{RESTART_BOUND}{}", server_identity_of(what))
+}
+
+/// The refusal for a commit whose server (`bound`, as read with the table) is not the one
+/// reached now (`live`): [`SERVER_RESTARTED`] when both identities change with a restart,
+/// else [`SERVER_CHANGED`].
+fn server_mismatch(bound: Option<&str>, live: Option<&str>) -> AppError {
+    let restart = |s: Option<&str>| s.is_some_and(|s| s.starts_with(RESTART_BOUND));
+    if restart(bound) && restart(live) {
+        AppError::new(ErrorKind::Invalid, SERVER_RESTARTED)
+    } else {
+        server_changed()
+    }
 }
 
 /// What a session reports as `TableInfo::identity` and `Session::table_identity` (#790):
@@ -125,7 +153,7 @@ pub fn server_identity_of(what: &str) -> String {
 /// else [`not_the_table_read`] of `d`.
 pub fn identity_mismatch(d: Dialect, bound: &str, live: &str) -> AppError {
     if server_part(bound) != server_part(live) {
-        server_changed()
+        server_mismatch(server_part(bound), server_part(live))
     } else {
         not_the_table_read(d)
     }
@@ -141,8 +169,9 @@ pub(crate) fn check_identity(
     server: Option<&str>,
     found: Option<&str>,
 ) -> AppResult<()> {
-    if server_part(&guard.identity) != Some(server.unwrap_or_default()) {
-        return Err(server_changed());
+    let bound = server_part(&guard.identity);
+    if bound != Some(server.unwrap_or_default()) {
+        return Err(server_mismatch(bound, server));
     }
     match found {
         Some(table) if bind_server(server, table) == guard.identity => Ok(()),
@@ -1186,6 +1215,30 @@ mod tests {
         assert!(!s.contains('/'));
         assert_eq!(server_part(&bind_server(Some(&s), "1")), Some(s.as_str()));
         assert_ne!(server_identity_of("a"), server_identity_of("b"));
+    }
+
+    /// #790: two identities that change with a restart (the PostgreSQL fallback) say the
+    /// server may have restarted; any other pair says another server.
+    #[test]
+    fn a_restart_bound_identity_says_the_server_may_have_restarted() {
+        let (r1, r2) = (restart_bound_identity_of("a"), restart_bound_identity_of("b"));
+        assert!(!r1.contains('/'));
+        let s = server_identity_of("c");
+        let on = |server: &str| bind_server(Some(server), "1");
+        assert_eq!(identity_mismatch(Dialect::Postgres, &on(&r1), &on(&r2)).message, SERVER_RESTARTED);
+        assert_eq!(identity_mismatch(Dialect::Postgres, &on(&r1), &on(&s)).message, SERVER_CHANGED);
+        assert_eq!(identity_mismatch(Dialect::Postgres, &on(&s), &on(&r1)).message, SERVER_CHANGED);
+        let guard = TableGuard {
+            object: ObjectRef {
+                schema: None,
+                name: "t".into(),
+            },
+            identity: on(&r1),
+        };
+        let e = check_identity(Dialect::Postgres, &guard, Some(&r2), Some("1")).unwrap_err();
+        assert_eq!(e.message, SERVER_RESTARTED);
+        assert!(is_not_the_table_read(&e));
+        assert!(check_identity(Dialect::Postgres, &guard, Some(&r1), Some("1")).is_ok());
     }
     use crate::driver::ObjectRef;
 

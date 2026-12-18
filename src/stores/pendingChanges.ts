@@ -14,6 +14,7 @@ import {
   isConfirmationRequired,
   isDatabaseStructureChanged,
   isServerChanged,
+  isServerRestarted,
   isStructureChanged,
   isTableNotIdentified,
   isTableReplaced,
@@ -727,6 +728,8 @@ export const usePendingChanges = create<PendingState>((set, get) => {
       }
       const notTheTable = isServerChanged(err)
         ? strings.grid.serverChanged
+        : isServerRestarted(err)
+        ? strings.grid.serverRestarted
         : isTableReplaced(err)
         ? strings.grid.tableReplaced
         : isDatabaseStructureChanged(err)

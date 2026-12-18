@@ -15,12 +15,12 @@ use std::time::Duration;
 use common::{mysql_urls, params_from_url, pg_urls, unique_schema};
 use tablemax_lib::driver::ddl::{AlterOp, ColumnPatch};
 use tablemax_lib::driver::dml::{
-    ApplyOutcome, EditValue, RowChange, RowKey, SERVER_CHANGED, SKIPPED_ROW, STALE_ROW, TABLE_REPLACED,
-    DATABASE_STRUCTURE_CHANGED, TableGuard, bind_server, build_change, build_probe, render_preview,
-    server_part,
+    ApplyOutcome, EditValue, RowChange, RowKey, SERVER_CHANGED, SERVER_RESTARTED, SKIPPED_ROW, STALE_ROW,
+    TABLE_REPLACED, DATABASE_STRUCTURE_CHANGED, TableGuard, bind_server, build_change, build_probe,
+    render_preview, restart_bound_identity_of, server_part,
 };
 use tablemax_lib::driver::mysql::connect_mysql;
-use tablemax_lib::driver::postgres::connect_postgres;
+use tablemax_lib::driver::postgres::{connect_postgres, connect_postgres_without_control_data};
 use tablemax_lib::driver::query::{Filter, FilterCombine, FilterOp, SqlParam, Statement};
 use tablemax_lib::driver::sql::quote_ident;
 use tablemax_lib::driver::sqlite::connect_sqlite;
@@ -1193,6 +1193,70 @@ async fn a_tab_bound_on_another_server_never_commits() {
             .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
         assert!(o.applied, "{k:?}: {o:?}");
         assert_eq!(int(&cell(&fx.page("srv").await, 0, "v")), 3, "{k:?}");
+    }
+}
+
+/// #790: the server identity is the server's, not the connection's: a second connection
+/// (as after a reconnect) reads the same one on every engine, MariaDB included (its
+/// identity names no host).
+#[tokio::test]
+async fn the_server_identity_is_the_same_on_every_connection_to_one_server() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        let again = match (&fx.params, fx.d()) {
+            (Some(p), Dialect::Postgres) => connect_postgres(p).await.unwrap(),
+            (Some(p), _) => connect_mysql(p).await.unwrap(),
+            (None, _) => connect_sqlite(&fx._dir.path().join("t.db")).await.unwrap(),
+        };
+        let first = fx.raw.server_identity().map(str::to_string);
+        assert!(first.is_some(), "{k:?}");
+        assert_eq!(again.server_identity(), first.as_deref(), "{k:?}");
+        let _ = again.close().await;
+    }
+}
+
+/// #790: the PostgreSQL fallback (the role may not run `pg_control_system()`): the server's
+/// start time and the database's oid, the same on every connection while the server runs;
+/// a tab bound before a restart (forged: another start) is refused inside the commit's
+/// transaction saying the server restarted or is another one, nothing written.
+#[tokio::test]
+async fn the_postgres_fallback_identity_refuses_after_a_restart() {
+    for url in pg_urls() {
+        let fx = pg_fixture(&url).await;
+        let p = fx.params.clone().expect("server params");
+        let (s1, s2) = (
+            connect_postgres_without_control_data(&p).await.unwrap(),
+            connect_postgres_without_control_data(&p).await.unwrap(),
+        );
+        let fallback = s1.server_identity().expect("a fallback identity").to_string();
+        assert_eq!(s2.server_identity(), Some(fallback.as_str()));
+        assert_ne!(fx.raw.server_identity(), Some(fallback.as_str()));
+        let (t, obj) = (fx.q("rs"), fx.obj("rs"));
+        fx.run(&format!("CREATE TABLE {t} (id int PRIMARY KEY, v int)")).await;
+        fx.run(&format!("INSERT INTO {t} VALUES (1, 1)")).await;
+        let info = s1.table_info(&obj).await.unwrap();
+        let read = info.identity.clone().expect("an identity");
+        assert_eq!(server_part(&read), Some(fallback.as_str()));
+        let stmt = build_change(fx.d(), &info, &update(int_key(1), &[("v", text("2"))])).unwrap();
+        let table = read.split_once('/').unwrap().1;
+        let before_restart = bind_server(Some(&restart_bound_identity_of("an earlier start")), table);
+        let guard = |identity: String| TableGuard {
+            object: info.object.clone(),
+            identity,
+        };
+        let e = s1
+            .apply_guarded(std::slice::from_ref(&stmt), &[true], &[None], &guard(before_restart))
+            .await
+            .unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, SERVER_RESTARTED));
+        assert_eq!(int(&cell(&fx.page("rs").await, 0, "v")), 1, "written");
+        let o = s2
+            .apply_guarded(std::slice::from_ref(&stmt), &[true], &[None], &guard(read))
+            .await
+            .unwrap();
+        assert!(o.applied, "{o:?}");
+        let _ = s1.close().await;
+        let _ = s2.close().await;
     }
 }
 

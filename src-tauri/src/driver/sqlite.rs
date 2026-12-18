@@ -257,26 +257,31 @@ fn read_rows(
     })
 }
 
-/// The identity of the database file at `path` (`Session::server_identity`, #790), read
-/// from a handle opened on it: its device and inode (Unix) or its volume serial number and
-/// file index (Windows), and its creation time where the file system keeps one (Linux
-/// `statx`, macOS, Windows). Another file put at the same path (moved, copied or restored
-/// over a deleted one) has another inode / file index, or, when the file system hands the
-/// same inode number out again, another creation time. Not seen: a file overwritten in
-/// place (same inode, same creation time), and on Linux file systems without a creation
-/// time an inode number reused at once; ReFS file ids wider than 64 bits are cut to the
-/// 64 the call returns. `None` when it cannot be opened (an in-memory database, a file
-/// gone): such sessions are only compared with sessions that read none either.
+/// The identity of the database file at `path` (`Session::server_identity`, #790): its
+/// device and inode (Unix) or its volume serial number and file index (Windows), and its
+/// creation time where the file system keeps one (Linux `statx`, macOS, Windows). Another
+/// file put at the same path (moved, copied or restored over a deleted one) has another
+/// inode / file index, or, when the file system hands the same inode number out again,
+/// another creation time. Not seen: a file overwritten in place (same inode, same creation
+/// time), and on Linux file systems without a creation time an inode number reused at once;
+/// ReFS file ids wider than 64 bits are cut to the 64 the call returns. A network file
+/// system can refuse wrongly (an NFS remount gives another device; CIFS mounted with
+/// `noserverino` makes inode numbers up). `None` when it cannot be read (an in-memory
+/// database, a file gone): such sessions are only compared with sessions that read none.
+///
+/// On Unix it is read by PATH (`stat`), never through a descriptor: closing any descriptor
+/// of a file releases every POSIX lock the process holds on it, SQLite's own included
+/// ("How To Corrupt An SQLite Database File" §2.2), which would let another program write
+/// in the middle of a commit. Windows locks are not released by closing another handle.
 fn file_identity(path: &Path) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    let what = handle_identity(&file)?;
+    let what = path_identity(path)?;
     Some(dml::server_identity_of(&format!("sqlite:file:{what}")))
 }
 
 #[cfg(unix)]
-fn handle_identity(file: &std::fs::File) -> Option<String> {
+fn path_identity(path: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
-    let m = file.metadata().ok()?;
+    let m = std::fs::metadata(path).ok()?;
     let created = m
         .created()
         .ok()
@@ -287,11 +292,12 @@ fn handle_identity(file: &std::fs::File) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn handle_identity(file: &std::fs::File) -> Option<String> {
+fn path_identity(path: &Path) -> Option<String> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
     };
+    let file = std::fs::File::open(path).ok()?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: the handle is the open `file`'s, and `info` a valid out-parameter.
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
@@ -305,7 +311,7 @@ fn handle_identity(file: &std::fs::File) -> Option<String> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn handle_identity(_: &std::fs::File) -> Option<String> {
+fn path_identity(_: &Path) -> Option<String> {
     None
 }
 
@@ -1904,6 +1910,56 @@ mod bulk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The probe of [`reading_the_file_identity_keeps_the_write_lock`], run in ANOTHER
+    /// process (POSIX locks are per process: a connection of the same process is kept out
+    /// by SQLite's own bookkeeping, never by the file lock): prints whether it could write
+    /// the database named by `TABLEMAX_LOCK_PROBE`. Does nothing without it.
+    #[test]
+    #[ignore = "run by reading_the_file_identity_keeps_the_write_lock in a child process"]
+    fn lock_probe() {
+        let Some(path) = std::env::var_os("TABLEMAX_LOCK_PROBE") else {
+            return;
+        };
+        let c = Connection::open(path).unwrap();
+        c.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let wrote = c.execute_batch("INSERT INTO t VALUES (2)").is_ok();
+        println!("LOCK-PROBE:{}", if wrote { "WROTE" } else { "BLOCKED" });
+    }
+
+    /// Whether another process can write `path` now ([`lock_probe`]).
+    fn another_process_writes(path: &Path) -> bool {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "driver::sqlite::tests::lock_probe", "--ignored", "--nocapture"])
+            .env("TABLEMAX_LOCK_PROBE", path)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("LOCK-PROBE:"), "the probe did not run: {text}");
+        text.contains("LOCK-PROBE:WROTE")
+    }
+
+    /// #790: reading a file's identity never releases this process's locks on it. On Unix,
+    /// closing any descriptor of a file drops every POSIX lock the process holds on it
+    /// (SQLite's own included, "How To Corrupt An SQLite Database File" §2.2): the write
+    /// lock `BEGIN IMMEDIATE` holds (rollback journal, the default) must still keep another
+    /// process out after the identity was read, at open and inside the commit.
+    #[test]
+    fn reading_the_file_identity_keeps_the_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock.db");
+        let a = Connection::open(&path).unwrap();
+        a.execute_batch("PRAGMA journal_mode = DELETE; CREATE TABLE t (v int);")
+            .unwrap();
+        a.execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (1);").unwrap();
+        assert!(!another_process_writes(&path), "the write lock is not held to begin with");
+        let first = file_identity(&path);
+        assert!(first.is_some());
+        assert_eq!(file_identity(&path), first);
+        assert!(!another_process_writes(&path), "reading the identity released the write lock");
+        a.execute_batch("COMMIT").unwrap();
+        assert!(another_process_writes(&path), "the probe cannot write at all");
+    }
 
     fn names(cols: Vec<CatalogColumn>) -> Vec<String> {
         cols.into_iter().map(|c| c.name).collect()

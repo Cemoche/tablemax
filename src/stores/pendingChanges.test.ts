@@ -263,6 +263,18 @@ test("a commit refused because the connection reaches another server keeps the c
   expect(s().applied[T]).toBe(1);
 });
 
+test("a commit refused because the server may have restarted says so", async () => {
+  noteTableIdentity(T, obj, "restart-1/17");
+  s().toggleDelete(T, obj, key(1));
+  vi.mocked(ipc.changesApply).mockRejectedValueOnce({
+    kind: "invalid",
+    message: "the server restarted, or the connection reaches another server, since this tab read the table: nothing was written",
+  });
+  await expect(s().commit(T, "w1", obj)).resolves.toBe(false);
+  expect(s().tabs[T]?.error).toBe(strings.grid.serverRestarted);
+  expect(s().count(T)).toBe(1);
+});
+
 test("a commit refused for naming no identity says so", async () => {
   s().toggleDelete(T, obj, key(1));
   vi.mocked(ipc.changesApply).mockRejectedValueOnce({ kind: "invalid", message: TABLE_NOT_IDENTIFIED });

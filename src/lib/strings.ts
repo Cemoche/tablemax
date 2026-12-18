@@ -895,6 +895,8 @@ export const strings = {
     // #790: the saved connection now reaches another server (or another SQLite file).
     serverChanged:
       "This connection now reaches another server, or another database file, than the one this tab read the table on: nothing was written. Discard the changes to reload the table from this one, then make them again.",
+    serverRestarted:
+      "The server restarted, or this connection now reaches another server, since this tab read the table: nothing was written. Discard the changes to reload the table, then make them again.",
     tableNotIdentified:
       "This tab did not record which table its changes were made on: nothing was written. Discard the changes to reload the table, then make them again.",
     otherTableChanges: (table: string) =>

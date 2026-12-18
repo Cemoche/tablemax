@@ -800,25 +800,33 @@ async fn open_session(p: &ConnectParams) -> AppResult<MySession> {
 /// connect, never failing it:
 /// - MySQL: `@@global.server_uuid`, drawn on the first start of a data directory and kept in
 ///   its `auto.cnf`: another server or a container replaced with a new data directory has
-///   another one. A copy of the data directory with its `auto.cnf` (a cloned volume, a
-///   restored file backup) keeps it, and is not told apart;
-/// - MariaDB, which has no `server_uuid`: `@@global.server_id`, `@@global.port` and
-///   `@@global.hostname`, the identity MariaDB's own tools use. `server_id` is 1 unless
-///   replication sets it, so in practice this is the host name and the port: a replaced
-///   container gets another host name (Docker names it after the container), another
-///   machine has another one; two servers with the same host name, port and `server_id`
-///   (containers given the same explicit `hostname`, copies of one VM) are not told apart;
+///   another one, while a container recreated on the same volume keeps it. A copy of the
+///   data directory with its `auto.cnf` (a cloned volume, a restored file backup) keeps it
+///   too, and is not told apart;
+/// - MariaDB, which has no `server_uuid`: `@@global.server_id` and `@@global.port`. Not the
+///   host name: it is the machine's (in Docker the container id), so recreating a container
+///   on the same volume, restarting a pod or renaming a VM would refuse as "another server"
+///   although the data is the same. The trade-off: `server_id` is 1 unless replication sets
+///   it, so two MariaDB servers on the same port usually read alike and are told apart only
+///   where replication gave them different `server_id`s; the table identity (#791:
+///   `CREATE_TIME` and the columns) still refuses a table that is not the one read;
 /// - either query refused (a MySQL-compatible engine without them): the other one, else
 ///   `None` (tabs bound on such a session are only compared with sessions that read none
 ///   either; the saved connection's own target check, #768, still applies).
+///
+/// Failover and proxies: a replica has its own `server_uuid` (MySQL) or, in a replication
+/// setup, its own `server_id` (MariaDB), so a tab bound on the primary is refused after a
+/// failover, through MySQL Router or not. A proxy that moves transactions between backends
+/// (ProxySQL) is not seen: the identity is read once, on the backend that served the
+/// connect.
 async fn read_server_identity(conn: &mut Conn, mariadb: bool) -> Option<String> {
     const MYSQL: &str = "SELECT @@global.server_uuid";
     const MARIADB: &str =
-        "SELECT CONCAT_WS(':', @@global.server_id, @@global.port, @@global.hostname)";
+        "SELECT CONCAT_WS(':', @@global.server_id, @@global.port)";
     let order = if mariadb { [MARIADB, MYSQL] } else { [MYSQL, MARIADB] };
     for sql in order {
         if let Ok(Some(found)) = query_first_string(conn, sql).await {
-            let engine = if sql == MYSQL { "mysql:uuid" } else { "mariadb:host" };
+            let engine = if sql == MYSQL { "mysql:uuid" } else { "mariadb:id-port" };
             return Some(dml::server_identity_of(&format!("{engine}:{found}")));
         }
     }

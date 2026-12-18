@@ -875,7 +875,7 @@ impl Drop for AbortOnDrop {
 
 pub async fn connect_postgres(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
     let structure_editing = super::structure_editing_ready(super::DriverKind::Postgres);
-    open_postgres(p, structure_editing).await
+    open_postgres(p, structure_editing, true).await
 }
 
 /// Tests only: [`connect_postgres`] with structure editing on, whatever
@@ -885,10 +885,25 @@ pub async fn connect_postgres(p: &ConnectParams) -> AppResult<Arc<dyn Session>> 
 /// session the manager opens goes through [`connect_postgres`].
 #[doc(hidden)]
 pub async fn connect_postgres_editing_structure(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
-    open_postgres(p, true).await
+    open_postgres(p, true, true).await
 }
 
-async fn open_postgres(p: &ConnectParams, structure_editing: bool) -> AppResult<Arc<dyn Session>> {
+/// Tests only: [`connect_postgres`] whose server identity is read as when the role may not
+/// run `pg_control_system()` (the fallback of [`read_server_identity`], #790), without
+/// revoking anything on the shared test server. Nothing in the app calls it.
+#[doc(hidden)]
+pub async fn connect_postgres_without_control_data(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
+    let structure_editing = super::structure_editing_ready(super::DriverKind::Postgres);
+    open_postgres(p, structure_editing, false).await
+}
+
+/// `control_data`: whether the server identity may come from `pg_control_system()` (false
+/// only for [`connect_postgres_without_control_data`]).
+async fn open_postgres(
+    p: &ConnectParams,
+    structure_editing: bool,
+    control_data: bool,
+) -> AppResult<Arc<dyn Session>> {
     let tls = rustls_client_config_async(&p.ssl)
         .await?
         .map(|c| MakeRustlsConnect::new(Arc::unwrap_or_clone(c)));
@@ -940,7 +955,7 @@ async fn open_postgres(p: &ConnectParams, structure_editing: bool) -> AppResult<
             .query_one("SELECT current_setting('server_version')", &[])
             .await
             .map_err(map_err)?;
-        let server = read_server_identity(&client).await;
+        let server = read_server_identity(&client, control_data).await;
         let handle = guard.0.take().expect("connection task");
         Ok::<_, AppError>((client, handle, row.get::<_, String>(0), cancel_to, server))
     })
@@ -985,15 +1000,25 @@ async fn open_postgres(p: &ConnectParams, structure_editing: bool) -> AppResult<
 ///   start time (`pg_postmaster_start_time()`, as epoch seconds so the session time zone
 ///   does not change it) and the current database's oid, which every role may read. A
 ///   replaced server starts again, so it is seen; a restart of the same server is seen too
-///   and refuses the commit (fail-closed);
+///   and refuses the commit (fail-closed), saying the server restarted or is another one
+///   ([`dml::SERVER_RESTARTED`]);
 /// - else `None`: tabs bound on such a session are only compared with sessions that read
 ///   none either (the saved connection's own target check, #768, still applies).
-async fn read_server_identity(client: &Client) -> Option<String> {
-    let system = client
-        .query_one("SELECT system_identifier::text FROM pg_control_system()", &[])
-        .await
-        .ok()
-        .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten());
+///
+/// Failover: standbys share `system_identifier`, so a tab follows the primary to a promoted
+/// standby (the same data lineage). A pooler that moves transactions between several
+/// backend servers (pgbouncer in transaction mode over several hosts) is not seen: the
+/// identity is read once, on whichever backend served the connect.
+async fn read_server_identity(client: &Client, control_data: bool) -> Option<String> {
+    let system = if control_data {
+        client
+            .query_one("SELECT system_identifier::text FROM pg_control_system()", &[])
+            .await
+            .ok()
+            .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten())
+    } else {
+        None
+    };
     if let Some(id) = system {
         return Some(dml::server_identity_of(&format!("postgres:system:{id}")));
     }
@@ -1007,7 +1032,7 @@ async fn read_server_identity(client: &Client) -> Option<String> {
         .ok()?;
     let started: Option<String> = row.try_get(0).ok().flatten();
     let database: Option<String> = row.try_get(1).ok().flatten();
-    Some(dml::server_identity_of(&format!(
+    Some(dml::restart_bound_identity_of(&format!(
         "postgres:started:{}:{}",
         started?,
         database.unwrap_or_default()
