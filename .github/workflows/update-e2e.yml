@@ -18,6 +18,8 @@ on:
       - src-tauri/Cargo.toml
       - src-tauri/tauri*.conf.json
       - scripts/release-updater.sh
+      - scripts/ci-apt-*.sh
+      - scripts/test-ci-apt-install.sh
       - scripts/update-e2e*
       - .github/workflows/update-e2e.yml
   workflow_dispatch:
