@@ -371,7 +371,7 @@ async fn query(s: &dyn Session, sql: Option<&str>) -> AppResult<Option<Statement
 /// caller then closes the session. An answered `ROLLBACK` always ends the transaction
 /// (PostgreSQL answers it with ReadyForQuery `I`, MySQL / MariaDB clear
 /// `SERVER_STATUS_IN_TRANS`), so nothing more is checked after it.
-async fn rollback(s: &dyn Session, end: &str) -> AppResult<()> {
+pub(crate) async fn rollback(s: &dyn Session, end: &str) -> AppResult<()> {
     let mut link = s;
     retry::until_through(&mut link, end, |s, sql| {
         Box::pin(async move { s.execute(sql).await.map(|_| ()) })

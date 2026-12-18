@@ -3,7 +3,7 @@ import { StatusText } from "../chrome/StatusText";
 import { strings } from "../../lib/strings";
 import type { UpdateInfo } from "../../lib/types";
 import { onUpdateAvailable } from "../../lib/updateEvents";
-import { isTopModal, useModalFocus } from "../../lib/useModalFocus";
+import { useModalFocus } from "../../lib/useModalFocus";
 import { ConfirmDialog } from "../workspace/ConfirmDialog";
 import {
   type DownloadState,
@@ -79,7 +79,6 @@ export function UpdateDialog() {
 function Dialog({ dialog }: { dialog: UpdateDialogState }) {
   const ref = useRef<HTMLDivElement>(null);
   const titleId = useId();
-  useModalFocus(ref);
   const [warn, setWarn] = useState<string | null>(null);
   const store = useUpdates.getState;
 
@@ -88,19 +87,9 @@ function Dialog({ dialog }: { dialog: UpdateDialogState }) {
       if (dialog.download.kind !== "installing") store().remindLater();
     } else store().close();
   };
-  const dismissRef = useRef(dismiss);
-  dismissRef.current = dismiss;
-  useEffect(() => {
-    // Capture: the dialog under it (Settings, after Check Now) never takes the same Escape.
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || !isTopModal(ref.current)) return;
-      e.preventDefault();
-      e.stopPropagation();
-      if (!e.repeat) dismissRef.current();
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, []);
+  // Escape is the topmost modal's: the dialog under it (Settings, after Check Now) never
+  // takes the same press.
+  useModalFocus(ref, undefined, dismiss);
 
   const restart = () => {
     const work = pendingWork();

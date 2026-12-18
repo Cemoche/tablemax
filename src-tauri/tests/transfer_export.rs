@@ -24,10 +24,10 @@ use tablemax_lib::driver::{
     ConnectParams, Dialect, DriverKind, ObjectRef, PageRequest, ResultSet, Session, SortDir,
 };
 use tablemax_lib::error::{AppResult, ErrorKind};
-use tablemax_lib::manager::SessionManager;
+use tablemax_lib::manager::{ExecEvent, SESSION_CLOSED_BY_EXPORT, SessionManager};
 use tablemax_lib::secrets::MemorySecretStore;
 use tablemax_lib::ssh::known_hosts::KnownHosts;
-use tablemax_lib::store::{ConnectionConfig, ConnectionStore, EnvTag, PasswordMode};
+use tablemax_lib::store::{ConnectionConfig, ConnectionStore, EnvTag, PasswordMode, SafeMode};
 use tablemax_lib::transfer::export::{self, ExportFormat, ExportRequest, ExportSource};
 use tablemax_lib::transfer::formats::{
     CsvEncoder, CsvOptions, JsonArrayWriter, LineBreak, MYSQL_FOOTER,
@@ -357,7 +357,7 @@ impl Fx {
     ) -> AppResult<TransferStart> {
         let database = self.mgr.workspace_database(&self.ws)?;
         export::check(&self.mgr, &self.ws, &req, false).await?;
-        export::start_export(&self.mgr, &self.ws, req, database, target.to_path_buf(), sink).await
+        export::start_export(&self.mgr, &self.ws, req, database, false, target.to_path_buf(), sink).await
     }
 
     /// Runs an export to its end: the final event (checked to be the only one), and the
@@ -1970,7 +1970,7 @@ async fn database_switch_during_the_dialog_does_not_change_the_export() {
         fx.mgr.switch_database(&fx.ws, &other_db).await.unwrap();
         let target = fx.target("same.csv");
         let (sink, mut rx) = collector();
-        export::start_export(&fx.mgr, &fx.ws, req, database, target.clone(), sink)
+        export::start_export(&fx.mgr, &fx.ws, req, database, false, target.clone(), sink)
             .await
             .unwrap();
         let last = loop {
@@ -1985,5 +1985,445 @@ async fn database_switch_during_the_dialog_does_not_change_the_export() {
         let own = p.database.clone().unwrap();
         fx.mgr.switch_database(&fx.ws, &own).await.unwrap();
         fx.mgr.close_workspace(&fx.ws).await.unwrap();
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The result of a SQL tab (Task 11)
+// ---------------------------------------------------------------------------------------
+
+impl Fx {
+    /// A SQL tab's session that ran `statements` (confirmed, as after the dialog).
+    async fn tab(&self, statements: &[&str]) -> String {
+        let sid = self.mgr.open_sql_session(&self.ws).await.unwrap();
+        self.run_in_tab(&sid, statements).await.unwrap();
+        sid
+    }
+
+    /// Runs a batch in the tab `sid`: the batch's refusal or its first statement's error.
+    async fn run_in_tab(&self, sid: &str, statements: &[&str]) -> AppResult<()> {
+        let failed = Arc::new(Mutex::new(None));
+        let f = failed.clone();
+        self.mgr
+            .execute_batch(sid, s(statements), true, move |e| {
+                if let ExecEvent::StatementFailed { error, .. } = e {
+                    *f.lock().unwrap() = Some(error);
+                }
+            })
+            .await?;
+        let failed = failed.lock().unwrap().take();
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+fn result_source(sid: &str, sql: &str, columns: Vec<usize>) -> ExportSource {
+    ExportSource::SqlResult {
+        session_id: sid.into(),
+        sql: sql.into(),
+        columns,
+    }
+}
+
+/// A temporary table exists on the tab's session only: the export reads it there, with the
+/// statement as written (the tab ran it with a LIMIT), columns by position, and the tab runs
+/// again right after.
+#[tokio::test]
+async fn export_result_reruns_on_the_tab_session() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        let text = fx.pick("text", "varchar(20)", "TEXT");
+        // PostgreSQL and SQLite keep temporary tables in a schema of their own; MySQL /
+        // MariaDB in the test database (the connection may have none selected).
+        let my_tmp = fx.q("tmp_r");
+        let tmp = fx.pick("tmp_r", &my_tmp, "tmp_r").to_string();
+        let query = format!("SELECT id, name FROM {tmp} ORDER BY id");
+        let sid = fx
+            .tab(&[
+                &format!("CREATE TEMPORARY TABLE {tmp} (id int, name {text})"),
+                &format!("INSERT INTO {tmp} VALUES (1, 'one'), (2, NULL), (3, 'three')"),
+                &format!("{query} LIMIT 1"),
+            ])
+            .await;
+        // Not there for another connection.
+        assert!(fx.raw.execute(&query).await.is_err(), "{k:?}");
+        let text = fx
+            .export_text(
+                ExportRequest {
+                    source: result_source(&sid, &query, vec![1, 0]),
+                    format: csv_lf("\\N"),
+                },
+                "r.csv",
+            )
+            .await;
+        assert_eq!(text, "name,id\none,1\n\\N,2\nthree,3\n", "{k:?}");
+        // The tab's slot is free again, outside the export's read-only transaction: it writes.
+        fx.run_in_tab(&sid, &[&format!("INSERT INTO {tmp} VALUES (4, 'four')"), "SELECT 1"])
+            .await
+            .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        // The statement must be one the tab's LAST run ran.
+        let e = export::check(
+            &fx.mgr,
+            &fx.ws,
+            &ExportRequest {
+                source: result_source(&sid, &query, vec![]),
+                format: ExportFormat::Json {},
+            },
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, export::RESULT_NOT_RAN), "{k:?}");
+    }
+}
+
+/// The whole result, past the grid's cap and the tab's automatic LIMIT.
+#[tokio::test]
+async fn export_result_without_cap() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        fx.seed_big().await;
+        let written = format!("SELECT id, label FROM {} ORDER BY id", fx.q("big"));
+        let sid = fx.tab(&[&format!("{written} LIMIT 300")]).await;
+        let target = fx.target("big.json");
+        let (last, _) = fx
+            .export(
+                ExportRequest {
+                    source: result_source(&sid, &written, vec![]),
+                    format: ExportFormat::Json {},
+                },
+                &target,
+            )
+            .await;
+        assert_eq!(finished_rows(&last), BIG_ROWS as u64, "{k:?}");
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+        assert_eq!(rows.len(), BIG_ROWS, "{k:?}");
+        assert_eq!(rows[BIG_ROWS - 1]["label"], format!("row {BIG_ROWS}"), "{k:?}");
+    }
+}
+
+/// A write the tab ran (and the user confirmed then) is never run again: refused before the
+/// dialog and at the start, nothing executed, no file.
+#[tokio::test]
+async fn export_result_refuses_writes() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        fx.seed_items().await;
+        let delete = format!("DELETE FROM {} WHERE id = 1", fx.q("items"));
+        let sid = fx.tab(&[&delete]).await;
+        // Put the row back: a second DELETE would remove it again.
+        fx.run(&format!("INSERT INTO {} VALUES (1, 'apple', 5)", fx.q("items"))).await;
+        let req = || ExportRequest {
+            source: result_source(&sid, &delete, vec![]),
+            format: ExportFormat::Json {},
+        };
+        let e = export::check(&fx.mgr, &fx.ws, &req(), true).await.unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, export::RESULT_NOT_A_READ), "{k:?}");
+        let (sink, _rx) = collector();
+        let e = export::start_export(&fx.mgr, &fx.ws, req(), None, true, fx.target("w.json"), sink)
+            .await
+            .unwrap_err();
+        assert_eq!(e.message, export::RESULT_NOT_A_READ, "{k:?}");
+        let n = fx.query(&format!("SELECT COUNT(*) FROM {}", fx.q("items"))).await;
+        assert_eq!(n.rows[0][0], CellValue::Int(6), "{k:?}: nothing deleted");
+        assert!(names_in(fx.out.path()).is_empty(), "{k:?}");
+        assert_eq!(fx.mgr.transfers().running(&fx.ws), 0, "{k:?}");
+    }
+}
+
+/// Under "confirm every statement" the export asks (`ConfirmationRequired`, "0"), before the
+/// dialog and at the start; confirmed, it runs.
+#[tokio::test]
+async fn export_result_asks_under_confirm_all() {
+    let fx = sqlite_fixture().await;
+    fx.seed_items().await;
+    let mut cfg = config(DriverKind::Sqlite, None, fx.path.as_ref().map(|p| p.to_string_lossy().into_owned()));
+    cfg.safe_mode = Some(SafeMode::ConfirmAll);
+    let ws = open(&fx.mgr, cfg, None).await;
+    let sid = fx.mgr.open_sql_session(&ws).await.unwrap();
+    let sql = format!("SELECT id FROM {} ORDER BY id", fx.q("items"));
+    fx.mgr
+        .execute_batch(&sid, vec![sql.clone()], true, |_| {})
+        .await
+        .unwrap();
+    let req = || ExportRequest {
+        source: result_source(&sid, &sql, vec![]),
+        format: csv_lf(""),
+    };
+    let e = export::check(&fx.mgr, &ws, &req(), false).await.unwrap_err();
+    assert_eq!((e.kind, e.message.as_str()), (ErrorKind::ConfirmationRequired, "0"));
+    let target = fx.target("ids.csv");
+    let (sink, mut rx) = collector();
+    let e = export::start_export(&fx.mgr, &ws, req(), None, false, target.clone(), sink.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::ConfirmationRequired);
+    assert!(names_in(fx.out.path()).is_empty());
+    export::check(&fx.mgr, &ws, &req(), true).await.unwrap();
+    export::start_export(&fx.mgr, &ws, req(), None, true, target.clone(), sink)
+        .await
+        .unwrap();
+    let last = tokio::time::timeout(WAIT, async {
+        loop {
+            let e = rx.recv().await.expect("a final event");
+            if !matches!(e, TransferEvent::Progress { .. }) {
+                return e;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(finished_rows(&last), 6);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "id\n1\n2\n3\n4\n5\n6\n");
+    // Another workspace's session is not this workspace's to export.
+    let e = export::check(&fx.mgr, &fx.ws, &req(), true).await.unwrap_err();
+    assert_eq!(e.kind, ErrorKind::NotFound);
+}
+
+/// While the export runs, the tab is busy (a batch is refused); the tab's Cancel
+/// (`sql_cancel`) stops the export: `cancelled`, no file, and the tab runs again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tab_is_busy_during_export_and_sql_cancel_stops_it() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        seed_endless(&fx).await;
+        let written = format!("SELECT a, b FROM {}", fx.q("endless"));
+        let sid = fx.tab(&[&format!("{written} LIMIT 10")]).await;
+        let target = fx.target("endless.csv");
+        let mut stall = stall();
+        fx.start(
+            ExportRequest {
+                source: result_source(&sid, &written, vec![]),
+                format: csv_lf(""),
+            },
+            &target,
+            stall.sink.clone(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        tokio::time::timeout(WAIT, stall.stalled.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{k:?}: no progress"));
+        let e = fx.run_in_tab(&sid, &["SELECT 1"]).await.unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, "a query is already running"), "{k:?}");
+        // A second export of the same tab is refused the same way.
+        let (sink, _rx) = collector();
+        let e = fx
+            .start(
+                ExportRequest {
+                    source: result_source(&sid, &written, vec![]),
+                    format: csv_lf(""),
+                },
+                &fx.target("again.csv"),
+                sink,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.message, "a query is already running", "{k:?}");
+
+        stall.release.send(()).unwrap();
+        let _ = tokio::time::timeout(WAIT, fx.mgr.cancel(&sid)).await.unwrap();
+        let last = tokio::time::timeout(WAIT, async {
+            loop {
+                let e = stall.events.recv().await.expect("a final event");
+                if !matches!(e, TransferEvent::Progress { .. }) {
+                    return e;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{k:?}: the export did not stop"));
+        assert!(matches!(last, TransferEvent::Cancelled { .. }), "{k:?}: {last:?}");
+        assert!(names_in(fx.out.path()).is_empty(), "{k:?}: no file, no part file");
+        assert_eq!(fx.mgr.transfers().running(&fx.ws), 0, "{k:?}");
+        // The tab is free again. A MySQL / MariaDB stream stopped mid-read closes its
+        // connection (`Session::stream_rows`): the tab then reopens a session, as after any
+        // lost connection.
+        match fx.run_in_tab(&sid, &["SELECT 1"]).await {
+            Ok(()) => {}
+            Err(e) if matches!(k, DriverKind::MySql | DriverKind::MariaDb) => {
+                // Said as closed by the export, not as an internal error.
+                assert_eq!(
+                    (e.kind, e.message.as_str()),
+                    (ErrorKind::ConnectionLost, SESSION_CLOSED_BY_EXPORT),
+                    "{k:?}"
+                );
+            }
+            Err(e) => panic!("{k:?}: {e:?}"),
+        }
+    }
+}
+
+/// Inside the tab's open transaction: MySQL / MariaDB refuse (a stopped stream would close
+/// the connection and roll it back unseen); PostgreSQL and SQLite read inside it (its
+/// uncommitted row is exported) and leave it open: the tab's COMMIT still commits.
+#[tokio::test]
+async fn export_result_and_the_tabs_transaction() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        fx.seed_items().await;
+        let items = fx.q("items");
+        let select = format!("SELECT id FROM {items} ORDER BY id");
+        let sid = fx
+            .tab(&["BEGIN", &format!("INSERT INTO {items} VALUES (7, 'plum', 1)"), &select])
+            .await;
+        let req = || ExportRequest {
+            source: result_source(&sid, &select, vec![]),
+            format: csv_lf(""),
+        };
+        if matches!(k, DriverKind::MySql | DriverKind::MariaDb) {
+            let e = export::check(&fx.mgr, &fx.ws, &req(), false).await.unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, export::RESULT_IN_TRANSACTION),
+                "{k:?}"
+            );
+            let (sink, _rx) = collector();
+            let e = export::start_export(&fx.mgr, &fx.ws, req(), None, false, fx.target("t.csv"), sink)
+                .await
+                .unwrap_err();
+            assert_eq!(e.message, export::RESULT_IN_TRANSACTION, "{k:?}");
+            assert!(names_in(fx.out.path()).is_empty(), "{k:?}");
+        } else {
+            let text = fx.export_text(req(), "t.csv").await;
+            assert_eq!(text, "id\n1\n2\n3\n4\n5\n6\n7\n", "{k:?}");
+        }
+        // The tab's transaction is still open: its COMMIT commits the row.
+        fx.run_in_tab(&sid, &["COMMIT"]).await.unwrap();
+        let n = fx.query(&format!("SELECT COUNT(*) FROM {items}")).await;
+        assert_eq!(n.rows[0][0], CellValue::Int(7), "{k:?}");
+    }
+}
+
+/// A statement stays exportable only while nothing but reads ran after it in its batch: a
+/// write (or a `SET` / `USE`) after it could change what it reads.
+#[tokio::test]
+async fn export_result_only_while_reads_follow() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        fx.seed_items().await;
+        let items = fx.q("items");
+        let first = format!("SELECT id FROM {items} WHERE qty > 0");
+        let second = format!("SELECT name FROM {items}");
+        let check = |sid: String, sql: String| {
+            let fx = &fx;
+            async move {
+                export::check(
+                    &fx.mgr,
+                    &fx.ws,
+                    &ExportRequest {
+                        source: result_source(&sid, &sql, vec![]),
+                        format: ExportFormat::Json {},
+                    },
+                    false,
+                )
+                .await
+            }
+        };
+        let sid = fx
+            .tab(&[&first, &format!("UPDATE {items} SET qty = 0 WHERE id = 1")])
+            .await;
+        let e = check(sid.clone(), first.clone()).await.unwrap_err();
+        assert_eq!(e.message, export::RESULT_NOT_RAN, "{k:?}");
+        fx.run_in_tab(&sid, &[&first, &second]).await.unwrap();
+        check(sid.clone(), first.clone()).await.unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        check(sid, second.clone()).await.unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+    }
+}
+
+/// MySQL / MariaDB: a bare `BEGIN` (no InnoDB work yet) and autocommit off count as a
+/// transaction (the OK packet's flags, no privilege needed): the export is refused, and
+/// the tab's transaction is untouched (its ROLLBACK still undoes its INSERT).
+#[tokio::test]
+async fn mysql_bare_begin_and_autocommit_off_refuse_the_export() {
+    for (url, kind) in mysql_targets() {
+        let fx = server_fixture(&url, kind).await;
+        fx.seed_items().await;
+        let items = fx.q("items");
+        let select = format!("SELECT id FROM {items} ORDER BY id");
+        let refused = |sid: String| {
+            let (fx, select) = (&fx, select.clone());
+            async move {
+                let req = || ExportRequest {
+                    source: result_source(&sid, &select, vec![]),
+                    format: csv_lf(""),
+                };
+                let e = export::check(&fx.mgr, &fx.ws, &req(), false).await.unwrap_err();
+                assert_eq!(e.message, export::RESULT_IN_TRANSACTION, "{kind:?}");
+                let (sink, _rx) = collector();
+                let e = export::start_export(&fx.mgr, &fx.ws, req(), None, false, fx.target("b.csv"), sink)
+                    .await
+                    .unwrap_err();
+                assert_eq!(e.message, export::RESULT_IN_TRANSACTION, "{kind:?}");
+            }
+        };
+        let sid = fx.tab(&["BEGIN", &select]).await;
+        refused(sid.clone()).await;
+        fx.run_in_tab(&sid, &[&format!("INSERT INTO {items} VALUES (8, 'fig', 1)"), "ROLLBACK"])
+            .await
+            .unwrap();
+        let n = fx.query(&format!("SELECT COUNT(*) FROM {items}")).await;
+        assert_eq!(n.rows[0][0], CellValue::Int(6), "{kind:?}: the BEGIN was not committed");
+        fx.run_in_tab(&sid, &["SET autocommit = 0", &select]).await.unwrap();
+        refused(sid.clone()).await;
+        fx.run_in_tab(&sid, &["ROLLBACK", "SET autocommit = 1"]).await.unwrap();
+        assert!(names_in(fx.out.path()).is_empty(), "{kind:?}");
+    }
+}
+
+/// PostgreSQL and SQLite read inside the tab's transaction under a savepoint: a cancelled
+/// export leaves that transaction usable, and its COMMIT keeps the row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_export_keeps_the_tabs_transaction() {
+    let mut fixtures = Vec::new();
+    for url in pg_urls() {
+        fixtures.push(server_fixture(&url, DriverKind::Postgres).await);
+    }
+    fixtures.push(sqlite_fixture().await);
+    for fx in fixtures {
+        let k = fx.kind;
+        fx.seed_items().await;
+        seed_endless(&fx).await;
+        let items = fx.q("items");
+        let written = format!("SELECT a, b FROM {}", fx.q("endless"));
+        let sid = fx
+            .tab(&[
+                "BEGIN",
+                &format!("INSERT INTO {items} VALUES (7, 'plum', 1)"),
+                &format!("{written} LIMIT 10"),
+            ])
+            .await;
+        let mut stall = stall();
+        let start = fx
+            .start(
+                ExportRequest {
+                    source: result_source(&sid, &written, vec![]),
+                    format: csv_lf(""),
+                },
+                &fx.target("e.csv"),
+                stall.sink.clone(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        tokio::time::timeout(WAIT, stall.stalled.recv()).await.unwrap();
+        stall.release.send(()).unwrap();
+        let _ = tokio::time::timeout(WAIT, fx.mgr.transfers().cancel(&start.job_id)).await.unwrap();
+        let last = tokio::time::timeout(WAIT, async {
+            loop {
+                let e = stall.events.recv().await.expect("a final event");
+                if !matches!(e, TransferEvent::Progress { .. }) {
+                    return e;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(last, TransferEvent::Cancelled { .. }), "{k:?}: {last:?}");
+        fx.run_in_tab(&sid, &["COMMIT"]).await.unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        let n = fx.query(&format!("SELECT COUNT(*) FROM {items}")).await;
+        assert_eq!(n.rows[0][0], CellValue::Int(7), "{k:?}: the tab's row is committed");
     }
 }

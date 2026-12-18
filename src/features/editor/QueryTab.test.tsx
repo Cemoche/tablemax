@@ -12,6 +12,7 @@ import { useChrome } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { useQueryRuns } from "../../stores/queryRuns";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
+import { useTransfers } from "../../stores/transfers";
 import { type Workspace, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import type { DataGridProps } from "../grid/DataGrid";
 import { runEditorCommand } from "./editorCommands";
@@ -1405,6 +1406,46 @@ describe("SQL Server: GO batches, T-SQL statements and the automatic TOP", () =>
     await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(1));
     expect(sent()).toEqual(["DECLARE @x int = 1", "SELECT @x", "GO\nselect 2"]);
   });
+});
+
+// ---- Export of a result (import / export plan, Task 11) ----
+
+test("export_result_skips_auto_limit: the result bar's Export… opens the window on the statement as written", async () => {
+  autoLimitSettings(true, 50);
+  useTransfers.setState({ dialog: null });
+  await setup("update t set a = 1; select * from t");
+  await runAll();
+  await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
+  expect(vi.mocked(ipc.sqlExecute).mock.calls[0][1]).toEqual(["update t set a = 1", "select * from t LIMIT 50"]);
+  expect(useQueryRuns.getState().runs.t1.written).toEqual(["update t set a = 1", "select * from t"]);
+  act(() => {
+    emit({ event: "statementFinished", data: { index: 0, outcome: { result: null, rowsAffected: 2, elapsedMs: 1 } } });
+    emit({ event: "statementFinished", data: { index: 1, outcome: { result: rs(3, true), rowsAffected: null, elapsedMs: 1 } } });
+    emit({ event: "batchFinished", data: { cancelled: false } });
+    resolveExec();
+  });
+  await userEvent.click(await screen.findByRole("button", { name: strings.transfer.export.resultButton }));
+  const req = useTransfers.getState().dialog;
+  expect(req?.source).toEqual({ kind: "sqlResult", sessionId: "s1", sql: "select * from t", columns: [] });
+  expect(req).toMatchObject({ workspaceId: "w1", columns: ["a"], checked: ["a"], tableSource: false });
+  expect(req?.title).toBe(strings.transfer.export.resultTitle(2));
+  // The palette's Export Result… asks the tab, which opens the window on the result shown.
+  act(() => useTransfers.setState({ dialog: null }));
+  act(() => useChrome.getState().requestExport("t1"));
+  expect(useTransfers.getState().dialog?.source).toEqual(req?.source);
+});
+
+test("a confirmed run keeps the statements as written for a later export", async () => {
+  autoLimitSettings(true, 50);
+  await setup("select * from t; delete from t");
+  vi.mocked(ipc.sqlExecute).mockRejectedValueOnce({ kind: "confirmationRequired", message: "1" });
+  await runAll();
+  const dialog = await screen.findByRole("dialog");
+  await userEvent.click(within(dialog).getByRole("button", { name: "Run" }));
+  await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(2));
+  expect(useQueryRuns.getState().runs.t1.statements).toEqual(["select * from t LIMIT 50", "delete from t"]);
+  expect(useQueryRuns.getState().runs.t1.written).toEqual(["select * from t", "delete from t"]);
+  act(() => resolveExec());
 });
 
 test("narrow_toolbar: under 32rem of the bar Beautify, Save and Run Current show their icon and keep their name (#899)", async () => {

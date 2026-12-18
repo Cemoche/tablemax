@@ -480,6 +480,12 @@ export interface ResultSet {
   truncated: boolean;
   /** Table pages only (`table_page`), when some rows may need it: see RowIds. */
   rowIds?: RowIds;
+  /**
+   * Table pages only (`table_page`): the table's identity read just before the rows (#791),
+   * which a table tab binds to the changes made on this page and sends with their commit.
+   * Absent on engines without one.
+   */
+  tableIdentity?: string;
 }
 
 /**
@@ -637,6 +643,13 @@ export interface TableInfo {
   /** Columns identifying one row (primary key, else a unique NOT NULL index, never a partial or expression one); null = read-only. */
   rowKey: string[] | null;
   hasRowid: boolean;
+  /**
+   * What tells this table from another one created later under the same name (#791), as read
+   * with this metadata. A table tab binds the one of its page (`ResultSet.tableIdentity`). Null
+   * on engines without commits; always sent by the backend (optional only for older test
+   * fixtures).
+   */
+  identity?: string | null;
 }
 
 /** driver/dml.rs EditValue: `default` is the column's default (left out of an INSERT, DEFAULT in an UPDATE). */
@@ -860,7 +873,7 @@ export type LineBreak = "crlf" | "lf";
  * transfer/export.rs ExportSource: what an export reads. `columns`: the exported columns by
  * name, in the file's order; empty = every column, in definition order. `table`: every row
  * through the grid's filters and order; `page`: exactly the page the grid shows; `rows`: the
- * selected rows, read again by their row key (1,000 at most).
+ * selected rows, read again by their row key (1,000 at most); `sqlResult`: a SQL tab's result.
  */
 export type ExportSource =
   | {
@@ -872,7 +885,13 @@ export type ExportSource =
       sort: [string, SortDir] | null;
     }
   | { kind: "page"; request: PageRequest; columns: string[] }
-  | { kind: "rows"; object: ObjectRef; columns: string[]; keys: RowKey[] };
+  | { kind: "rows"; object: ObjectRef; columns: string[]; keys: RowKey[] }
+  /**
+   * The whole result of a statement a SQL tab ran, run again on the tab's session
+   * (`sessionId`): `sql` as the tab wrote it (no automatic LIMIT), one the session's last run
+   * ran, and a read (the backend refuses anything else); `columns` by position in the result.
+   */
+  | { kind: "sqlResult"; sessionId: string; sql: string; columns: number[] };
 
 /**
  * transfer/export.rs ExportFormat. CSV: `delimiter` one character (`,` `;` tab `|`…),
@@ -889,6 +908,93 @@ export type ExportFormat =
 export interface ExportRequest {
   source: ExportSource;
   format: ExportFormat;
+}
+
+/** transfer/csv_in.rs CsvEncoding: the text encoding of a CSV file. */
+export type CsvEncoding = "utf8" | "windows1252";
+
+/**
+ * transfer/csv_in.rs CsvReadOptions: how a CSV file is read. `delimiter`: one ASCII
+ * character other than the quote, a letter or a digit (tab accepted); `quote`: `"` or `'`;
+ * `header`: the first record holds the column names.
+ */
+export interface CsvReadOptions {
+  delimiter: string;
+  quote: string;
+  encoding: CsvEncoding;
+  header: boolean;
+}
+
+/** transfer/csv_in.rs HeaderIssue: a header name a preview shows as `column_<n>`. */
+export interface CsvHeaderIssue {
+  field: number;
+  kind: "empty" | "duplicate";
+  name: string;
+}
+
+/**
+ * transfer/csv_in.rs CsvPreview: the first records of a file, for display (fields cut to
+ * 1,000 characters). `lines`: the file line each row starts on; `problem`: the first thing
+ * an import would fail on; `truncated`: the preview stopped at its read budget.
+ */
+export interface CsvPreview {
+  options: CsvReadOptions;
+  headers: string[];
+  rows: string[][];
+  lines: number[];
+  sizeBytes: number;
+  headerIssues: CsvHeaderIssue[];
+  problem: { line: number | null; message: string } | null;
+  truncated: boolean;
+  /**
+   * The column type proposed for each field of a new table, in the workspace's dialect
+   * (transfer/infer.rs, read from the first 1,000 records).
+   */
+  inferred: string[];
+}
+
+/**
+ * transfer/import.rs CsvPick (`importCsvPick`): the picked file, behind an opaque id (its
+ * path stays in the backend), with a first preview. `encodingCertain` is false when
+ * Windows-1252 was assumed.
+ */
+export interface CsvPick {
+  importId: string;
+  fileName: string;
+  encodingCertain: boolean;
+  preview: CsvPreview;
+}
+
+/** transfer/ddl.rs NewColumn: a column of a table an import creates, its type as chosen (checked by the backend). */
+export interface ImportNewColumn {
+  name: string;
+  typeSql: string;
+}
+
+/**
+ * transfer/import.rs ImportTarget: where the rows go. `new`: a table the import creates
+ * (its name must be free; the mapping names `columns`; `idColumn` adds an `id` primary key first).
+ */
+export type ImportTarget =
+  | { kind: "existing"; object: ObjectRef }
+  | { kind: "new"; object: ObjectRef; columns: ImportNewColumn[]; idColumn: boolean };
+
+/** transfer/import.rs ColumnMapping: column `column` receives field `field` (0 = the first). */
+export interface ColumnMapping {
+  column: string;
+  field: number;
+}
+
+/**
+ * transfer/import.rs ImportRequest (`importCsvStart`, `importCsvSqlPreview`). `nullText`: a
+ * field equal to it is NULL (64 characters at most; empty: an empty field is NULL).
+ * Columns not in `mapping` get their default.
+ */
+export interface ImportRequest {
+  options: CsvReadOptions;
+  nullText: string;
+  target: ImportTarget;
+  mapping: ColumnMapping[];
 }
 
 // ---- Key-value family (driver/keyvalue.rs): Redis keys, values and console ----

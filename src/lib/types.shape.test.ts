@@ -83,7 +83,7 @@ import type {
 } from "./types";
 import type { SessionSecurity, TlsState } from "./types";
 import { RESIZE_DIRECTIONS, type ResizeDirection } from "./types";
-import type { ExportRequest, TransferEvent, TransferStart } from "./types";
+import type { CsvPick, ExportRequest, ImportRequest, TransferEvent, TransferStart } from "./types";
 import type { DataFolderNotice, RepairNotice } from "./types";
 import type {
   AlterOp,
@@ -317,6 +317,48 @@ test("DocExportRequest fixtures", () => {
   expect(formats.map((f) => f.kind)).toEqual(["jsonRelaxed", "jsonCanonical", "csv"]);
 });
 
+// transfer/import.rs ImportRequest and CsvPick: the same JSON as its Rust tests
+// requests_reject_unknown_fields and pick_serde_shape.
+test("ImportRequest and CsvPick fixtures", () => {
+  const request: ImportRequest = JSON.parse(
+    '{"options":{"delimiter":";","quote":"\\"","encoding":"windows1252","header":true},"nullText":"\\\\N","target":{"kind":"existing","object":{"schema":"public","name":"items"}},"mapping":[{"column":"id","field":0},{"column":"name","field":2}]}',
+  );
+  expect(request.options).toEqual({ delimiter: ";", quote: '"', encoding: "windows1252", header: true });
+  expect(request.nullText).toBe("\\N");
+  expect(request.target).toEqual({ kind: "existing", object: { schema: "public", name: "items" } });
+  expect(request.mapping[1]).toEqual({ column: "name", field: 2 });
+  const pick: CsvPick = JSON.parse(
+    '{"importId":"i","fileName":"items.csv","encodingCertain":true,"preview":{"options":{"delimiter":",","quote":"\\"","encoding":"utf8","header":true},"headers":["id"],"rows":[["1"]],"lines":[2],"sizeBytes":5,"headerIssues":[],"problem":null,"truncated":false,"inferred":["integer"]}}',
+  );
+  expect(Object.keys(pick)).toEqual(["importId", "fileName", "encodingCertain", "preview"]);
+  expect(Object.keys(pick.preview)).toEqual([
+    "options",
+    "headers",
+    "rows",
+    "lines",
+    "sizeBytes",
+    "headerIssues",
+    "problem",
+    "truncated",
+    "inferred",
+  ]);
+  expect(pick.preview.lines).toEqual([2]);
+  expect(pick.preview.inferred).toEqual(["integer"]);
+  // transfer/import.rs new_table_requests: a new table.
+  const created: ImportRequest = JSON.parse(
+    '{"options":{"delimiter":",","quote":"\\"","encoding":"utf8","header":true},"nullText":"","target":{"kind":"new","object":{"schema":"public","name":"people"},"columns":[{"name":"name","typeSql":"text"},{"name":"age","typeSql":"integer"}],"idColumn":true},"mapping":[{"column":"name","field":0},{"column":"age","field":1}]}',
+  );
+  expect(created.target).toEqual({
+    kind: "new",
+    object: { schema: "public", name: "people" },
+    columns: [
+      { name: "name", typeSql: "text" },
+      { name: "age", typeSql: "integer" },
+    ],
+    idColumn: true,
+  });
+});
+
 // transfer/export.rs ExportRequest: the same JSON as its Rust test request_shapes.
 test("ExportRequest fixtures", () => {
   const requests: ExportRequest[] = [
@@ -329,8 +371,17 @@ test("ExportRequest fixtures", () => {
     JSON.parse(
       '{"source":{"kind":"rows","object":{"schema":"app","name":"items"},"columns":["id"],"keys":[[["id",{"t":"int","v":1}]],[["id",{"t":"int","v":2}]]]},"format":{"kind":"sql","table":null,"rowsPerStatement":100,"dropTable":true,"createTable":true}}',
     ),
+    JSON.parse(
+      '{"source":{"kind":"sqlResult","sessionId":"s1","sql":"SELECT id, name FROM items","columns":[1,0]},"format":{"kind":"sql","table":{"schema":null,"name":"copy"},"rowsPerStatement":50,"dropTable":false,"createTable":false}}',
+    ),
   ];
-  const [table, page, rows] = requests;
+  const [table, page, rows, result] = requests;
+  if (result.source.kind === "sqlResult")
+    expect([result.source.sessionId, result.source.sql, result.source.columns]).toEqual([
+      "s1",
+      "SELECT id, name FROM items",
+      [1, 0],
+    ]);
   if (table.source.kind === "table") expect(table.source.sort).toEqual(["name", "desc"]);
   if (table.format.kind === "csv") expect([table.format.delimiter, table.format.nullText]).toEqual([";", "\\N"]);
   if (page.source.kind === "page") expect(page.source.request.offset).toBe(600);
@@ -340,6 +391,7 @@ test("ExportRequest fixtures", () => {
     ["table", "csv"],
     ["page", "json"],
     ["rows", "sql"],
+    ["sqlResult", "sql"],
   ]);
 });
 
@@ -478,8 +530,12 @@ test("TableInfo", () => {
       "definition":null,"owner":null}],
     "foreignKeys":[{"name":"f","columns":["parent_id"],"refSchema":null,"refTable":"parent",
       "refColumns":["id"],"onUpdate":"NO ACTION","onDelete":"CASCADE"}],
-    "rowKey":["id"],"hasRowid":false
+    "rowKey":["id"],"hasRowid":false,"identity":"16384"
   }`);
+  expect(t.identity).toBe("16384");
+  // driver/query.rs TablePage: the rows, flattened, and the table's identity read just before them (#791).
+  const page: ResultSet = JSON.parse('{"columns":[],"rows":[],"truncated":false,"tableIdentity":"16384"}');
+  expect(page.tableIdentity).toBe("16384");
   expect(t.columns[0].baseType).toBe("numeric");
   expect(t.columns.map((c) => c.binary)).toEqual([false, true]);
   expect(t.foreignKeys[0].onDelete).toBe("CASCADE");

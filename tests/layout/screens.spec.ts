@@ -327,6 +327,33 @@ const SCREENS: Screen[] = [
       await answered(page, "sql_execute");
     },
   },
+  ...(["CSV", "SQL"] as const).map(
+    (format): Screen => ({
+      name: `export window from the sidebar, long table name: ${format}`,
+      scenario: { connections: THREE },
+      open: async (page) => {
+        await openWorkspace(page, LONG_ROW);
+        await page.getByRole("treeitem", { name: /^table_an_extremely_long/ }).click({ button: "right" });
+        await page.getByRole("menuitem", { name: "Export…" }).click();
+        const dialog = page.getByRole("dialog", { name: "Export" });
+        await expect(dialog).toBeVisible();
+        await dialog.getByRole("radio", { name: format, exact: true }).check();
+        await expect(dialog.getByRole("checkbox", { name: "id", exact: true })).toBeVisible();
+      },
+    }),
+  ),
+  {
+    name: "CSV import window from the sidebar, long names",
+    scenario: { connections: THREE },
+    open: async (page) => {
+      await openWorkspace(page, LONG_ROW);
+      await page.getByRole("treeitem", { name: /^table_an_extremely_long/ }).click({ button: "right" });
+      await page.getByRole("menuitem", { name: "Import from CSV…" }).click();
+      const dialog = page.getByRole("dialog", { name: "Import from CSV" });
+      await expect(dialog).toBeVisible();
+      await expect(dialog.getByRole("combobox", { name: "Column for id" })).toHaveValue("id");
+    },
+  },
   {
     // The filter bar in a pane half as wide (#636): its hint line and footer.
     name: "workspace: split view, table with the filter bar open",
@@ -359,16 +386,7 @@ const SCREENS: Screen[] = [
  * up (another size, another element) the screen's test or the count fails. `match` starts
  * with the exact size(s) of the defect.
  */
-const KNOWN: (Known & { counts: Record<string, number>; what: string })[] = [
-  {
-    // Under ~682 CSS px only (800×600 at 130 %): below the 960×600 window minimum today.
-    match:
-      /^\[800×600 @130%\] (pane: <input type=text> "Value 1"|covered: <button type=button> "(Clear|Apply All)")/,
-    issue: "#902",
-    what: "the filter bar in a 136 px split pane: value field out of the pane, footer under the bottom bar",
-    counts: { "workspace: split view, table with the filter bar open": 3 },
-  },
-];
+const KNOWN: (Known & { counts: Record<string, number>; what: string })[] = [];
 
 for (const screen of SCREENS) {
   test(screen.name, async ({ page }) => {

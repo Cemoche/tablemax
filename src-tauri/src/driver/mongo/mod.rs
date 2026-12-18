@@ -40,6 +40,15 @@ pub const MIN_WIRE_VERSION: i32 = 9;
 /// MongoDB error codes this driver branches on.
 pub(crate) const UNAUTHORIZED: i32 = 13;
 const AUTHENTICATION_FAILED: i32 = 18;
+/// `CommandNotFound`: what MongoDB 4.4.0 and 4.4.1 answer to `hello` (it exists from 4.4.2;
+/// checked on a real 4.4.0 server, #774).
+const COMMAND_NOT_FOUND: i32 = 59;
+
+/// Whether the server refused the app's `hello` as an unknown command, so the legacy
+/// `isMaster` (same fields, answered by every version) is sent instead.
+fn hello_is_unknown(e: &mongodb::error::Error) -> bool {
+    matches!(e.kind.as_ref(), mongodb::error::ErrorKind::Command(c) if c.code == COMMAND_NOT_FOUND)
+}
 
 fn too_old(found: Option<i64>) -> AppError {
     let found = found.map_or_else(String::new, |v| format!(" (it reports wire version {v})"));
@@ -281,9 +290,14 @@ pub async fn connect_mongo(p: &ConnectParams) -> AppResult<AnySession> {
     let password = p.password.as_deref();
     let mut session = client.start_session().await.ok();
     let version = tokio::time::timeout(bound, async {
-        let hello = connect_command(&admin, doc! { "hello": 1 }, &mut session)
-            .await
-            .map_err(|e| map_connect_command_error(&e, password))?;
+        let hello = match connect_command(&admin, doc! { "hello": 1 }, &mut session).await {
+            // MongoDB 4.4.0 / 4.4.1 have no `hello`: `isMaster` carries the same fields.
+            Err(e) if hello_is_unknown(&e) => {
+                connect_command(&admin, doc! { "isMaster": 1 }, &mut session).await
+            }
+            other => other,
+        }
+        .map_err(|e| map_connect_command_error(&e, password))?;
         check_hello(&hello)?;
         let info = connect_command(&admin, doc! { "buildInfo": 1 }, &mut session)
             .await
@@ -783,6 +797,25 @@ mod tests {
     /// ignores included, failed commands it reads again from a decoded value) stops at
     /// `MAX_NESTING` levels with an error (#619): our copy of the crate is the one built
     /// (`[patch.crates-io]`). On the 2 MiB stack of a test thread.
+    #[test]
+    fn only_command_not_found_makes_the_connect_fall_back_to_is_master() {
+        use mongodb::error::{CommandError, Error, ErrorKind as K};
+        let failed = |code: i32, name: &str| {
+            let c: CommandError = mongodb::bson::from_document(
+                doc! { "code": code, "codeName": name, "errmsg": "no such command: 'hello'" },
+            )
+            .unwrap();
+            Error::from(K::Command(c))
+        };
+        assert!(hello_is_unknown(&failed(59, "CommandNotFound")));
+        assert!(!hello_is_unknown(&failed(UNAUTHORIZED, "Unauthorized")));
+        assert!(!hello_is_unknown(&failed(AUTHENTICATION_FAILED, "AuthenticationFailed")));
+        assert!(!hello_is_unknown(&Error::custom("no such command")));
+        // `isMaster` answers with the fields `check_hello` reads: a 4.4.0 reply passes.
+        let reply = doc! { "ismaster": true, "maxWireVersion": 9, "maxMessageSizeBytes": 48_000_000 };
+        assert!(check_hello(&reply).is_ok());
+    }
+
     #[test]
     fn bson_decoding_is_bounded_on_every_path() {
         use mongodb::bson::nesting::{MAX_NESTING, NESTING_ERROR};

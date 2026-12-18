@@ -7,7 +7,7 @@ connections column, tooltips), `connections`, `editor`, `grid`, `palette` (Open 
 `safety`, `settings`, `updates` (the question of the second launch, the update dialog and its
 warning before the restart; `stores/updates.ts`; every request is the backend's: the page only
 calls the `update_*` commands and shows the release notes as plain text, never as markup or a
-link), `sidebar`, `structure`, `transfer` (progress and the transfer center of exports and imports; `stores/transfers.ts` holds them per application, progress coalesced to one store update per 250 ms, a bounded history of finished jobs; names, paths and errors are data: text nodes cut with `tipIfCut`, never a link), `workspace` (tab bar, tab content).
+link), `sidebar`, `structure`, `transfer` (progress and the transfer center of exports and imports, the export window `ExportDialog` and the CSV import window `ImportCsvDialog` hosted once by `TransferDialogs` and opened through `useTransfers().openExport` / `openImport` (one at a time; the import window asks the backend for the file first and forgets it on close unless an import holds it); `stores/transfers.ts` holds them per application, progress coalesced to one store update per 250 ms, a bounded history of finished jobs; names, paths and errors are data: text nodes cut with `tipIfCut`, never a link), `workspace` (tab bar, tab content).
 The UI follows the redesign spec `docs/superpowers/specs/2026-10-19-tablemax-ui-redesign-design.md`
 (its dated amendments record what was built).
 
@@ -63,7 +63,12 @@ The UI follows the redesign spec `docs/superpowers/specs/2026-10-19-tablemax-ui-
   the user must act on now are `role="alert"`. Never `aria-live` on a large container, and never
   announce every tick of a progress counter: announce milestones (start, every 25 %, end).
 - Sizes follow spec §5.2 at 100 %; the interface size is the webview's native zoom
-  (`interfaceScale`), never CSS scaling.
+  (`interfaceScale`), never CSS scaling. Zoom moves `devicePixelRatio` (1.3 at 130 %): a canvas
+  draws at that exact ratio, its backing store in whole device pixels (the diagram's
+  `backingStore`; Glide through `patches/glide-data-grid-exact-pixel-ratio.patch`, #853: exact
+  ratio, last partial pixel row / column filled, blits only by whole device pixels). The patch is
+  pinned to Glide 6.0.3: a Glide bump fails `pnpm install` until it is carried over, and
+  `src/features/grid/gridPixelRatio.test.ts` and `tests/layout/gridPixelRatio.spec.ts` fail without it.
 
 ## Tooltips
 
@@ -84,6 +89,15 @@ The UI follows the redesign spec `docs/superpowers/specs/2026-10-19-tablemax-ui-
   from another is ABOVE it by layer, never by a bigger number. The shared primitives
   (ConfirmDialog, ContextMenu, GridContextMenu, MenuButton, TooltipLayer, ResizeHandles) carry
   their layer: their users add none.
+- Escape in a modal (#426): the TOPMOST open modal owns it, wherever the focus is. A dialog never
+  listens for Escape itself: it passes `onEscape` to `useModalFocus(ref, fallback, onEscape)`
+  (`useFocusTrap(ref, active, onEscape)`), which runs one document listener for the top trap, once
+  per press; a busy dialog's handler does nothing and the press is still consumed. A menu or
+  popover inside a modal keeps its own Escape only on its element (React `onKeyDown`, prevent or
+  stop) or in the capture phase (a document listener registered after the trap opened never sees
+  the key; an open `role="menu"` is left the key). The top is the last OPENED trap, not the one
+  drawn on top (an async `z-modal` opened over a `z-confirm` gets the key), and a nested dialog
+  mounted in the same commit as its parent becomes the top (its effect runs first: the parent is).
 - A new dialog uses `z-modal`, a toolbar or page popover `z-popover`, a nested question
   `z-confirm`. A raw `z-50` / `-z-10` / `z-[n]` / `z-(--x)` / inline `zIndex` / CSS `z-index` is
   refused by `src/styles/zIndex.test.ts`, except the LOCAL cases of its allow-list (a sticky
