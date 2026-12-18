@@ -38,7 +38,9 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
 - `tests/docker/` — test container files (PostgreSQL TLS entrypoint, test sshd, ClickHouse
   server and user settings, Redis configuration).
 - `tests/layout/` — layout suite (#590): Playwright, the built frontend in Chromium with a fake
-  backend (`fakeBackend.ts`), one geometry check (`geometry.ts`) on every screen of `screens.spec.ts`.
+  backend (`fakeBackend.ts`), one geometry check (`geometry.ts`) on every screen of `screens.spec.ts`
+  (a control out of its workspace pane, text marked `data-whole` shown in part: #636).
+  `LAYOUT_SHOTS=<dir>` saves a screenshot of every size (a pull request's before / after).
   Browser once: `pnpm exec playwright install --with-deps --only-shell chromium`.
 - `tests/fixtures/` — cases shared by the Rust and the frontend tests
   (`clickhouse-lexer-cases.json`: how ClickHouse's own lexer reads tricky texts).

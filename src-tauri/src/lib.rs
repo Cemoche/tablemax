@@ -22,6 +22,7 @@ pub mod saved_queries;
 pub mod secrets;
 pub mod session_state;
 pub mod settings;
+pub mod setup_failure;
 pub mod ssh;
 pub mod stderr;
 pub mod store;
@@ -40,6 +41,7 @@ use tauri::Manager;
 
 use crate::manager::SessionManager;
 use crate::secrets::os_keyring;
+use crate::setup_failure::{SetupError, Step};
 use crate::ssh::known_hosts::KnownHosts;
 use crate::store::ConnectionStore;
 use crate::window_guard::GuardedCommands;
@@ -184,15 +186,47 @@ pub fn run() {
         });
 }
 
-/// `setup`'s hook: [`start`], contained (`panics`). A panic there is the start's failure: the
-/// app cannot run without the state it manages, and Tauri ends it (no window, nothing to lose).
+/// `setup`'s hook: [`start`], contained (`panics`). A failure there, a panic included, ends the
+/// start (#736): no window exists yet, so a native message names the cause
+/// (`setup_failure`), then the process exits with `setup_failure::EXIT_CODE` once the user
+/// dismisses it. The hook itself returns `Ok`: an `Err` makes Tauri panic, which ended the app
+/// without a word.
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    panics::contain("app setup", || Err("the app could not start".into()), || start(app))
+    let started = panics::contain("app setup", || Err(SetupError::panicked()), || start(app));
+    if let Err(error) = started {
+        // A panic after the window was built leaves it (and its show fallback) behind the
+        // dialog: no window outlives a failed start.
+        panics::contain(
+            "app setup failure windows",
+            || (),
+            || {
+                for window in app.webview_windows().into_values() {
+                    let _ = window.destroy();
+                }
+            },
+        );
+        setup_failure::report(&error, || webview_folder_check(app), &setup_failure::NativeDialog);
+    }
+    Ok(())
+}
+
+/// Whether the webview's data folder can be written (`setup_failure::check_folder`): on Linux
+/// and Windows the app's local data directory, which Tauri gives the webview of a window that
+/// sets none. macOS's WKWebView keeps its data where the system decides: nothing to check.
+fn webview_folder_check(app: &tauri::App) -> setup_failure::FolderCheck {
+    if cfg!(any(target_os = "linux", target_os = "windows")) {
+        match app.path().app_local_data_dir() {
+            Ok(dir) => setup_failure::check_folder(&dir),
+            Err(_) => setup_failure::FolderCheck::NotChecked,
+        }
+    } else {
+        setup_failure::FolderCheck::NotChecked
+    }
 }
 
 /// What the app does before its first window: its data directory, its state, its main window.
-fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    let dir = app.path().app_data_dir()?;
+fn start(app: &mut tauri::App) -> Result<(), SetupError> {
+    let dir = app.path().app_data_dir().map_err(SetupError::at(Step::DataFolder))?;
     // Before anything opens the data: an install from an earlier identifier keeps its
     // connections, settings and queries. A failure leaves the old directory intact.
     let moved_from = match migrate::migrate_data_dir(&dir, migrate::PREVIOUS_IDENTIFIERS) {
@@ -220,7 +254,7 @@ fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // A data folder that cannot be written (read-only, full disk, locked, unreadable
     // store) does not stop the app (#593): the store opens read-only, or empty, refuses
     // every change, and the first window says why (`data_folder_notice`).
-    let store = ConnectionStore::open_or_degraded(&dir.join("app.db"))?;
+    let store = ConnectionStore::open_or_degraded(&dir.join("app.db")).map_err(SetupError::at(Step::State))?;
     if let Some(problem) = store.problem() {
         stderr::notice(&format!(
             "tablemax: the data folder {} cannot be written ({problem:?}): nothing will be saved this session",
@@ -260,18 +294,16 @@ fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     app.manage(windows::WindowRegistry::default());
     // Windows are built hidden and shown when their page reports in (#804).
     app.manage(window_show::ShowGate::default());
-    // Updates: one more launch counted (the question comes from the second one), and
-    // the automatic checks, which make no request unless the user chose "auto".
+    // Updates: the manager (its state is read on demand). The launch count and the automatic
+    // checks wait for the window (below): a failed start counts no launch and makes no request.
     let updates_path = dir.join(updates::STATE_FILE);
-    updates::record_launch(&updates_path);
     let updates = Arc::new(updates::UpdateManager::new(
         Arc::new(updates::PluginSource::new(app.handle().clone())),
-        updates_path,
+        updates_path.clone(),
         app.package_info().version.to_string(),
         updates::current_install_mode(app.handle()),
     ));
     app.manage(updates.clone());
-    start_auto_checks(app.handle().clone(), updates, dir.join("settings.json"));
     // Debug builds only: the end-to-end update test (`updates::e2e`, `TABLEMAX_UPDATE_E2E=1`).
     #[cfg(debug_assertions)]
     updates::e2e::start_if_asked(app.handle(), &dir);
@@ -282,10 +314,14 @@ fn start(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // fallback (`window_show`).
     let saved = settings::load(&dir.join("settings.json"));
     let config = commands::main_window_config(&app.config().app.windows, &saved)
-        .ok_or("tauri.conf.json has no window labelled \"main\"")?;
-    let main = commands::build_window(app.handle(), &config)?;
+        .ok_or_else(|| SetupError::new(Step::WindowConfig, "tauri.conf.json has no window labelled \"main\""))?;
+    let main = commands::build_window(app.handle(), &config).map_err(SetupError::at(Step::Window))?;
     app.state::<windows::WindowRegistry>().opened(main.label());
     commands::apply_window_zoom(&main, &saved);
+    // The start succeeded: one more launch counted (the question comes from the second one),
+    // and the automatic checks, which make no request unless the user chose "auto".
+    updates::record_launch(&updates_path);
+    start_auto_checks(app.handle().clone(), updates, dir.join("settings.json"));
     // On macOS the Dock's Quit, Apple events, log out, restart and shut down ask the
     // pages first, as ⌘Q does (`terminate.rs`); elsewhere this does nothing.
     terminate::install(app.handle());
@@ -453,6 +489,10 @@ fn exit_held_on_panic(code: Option<i32>) -> bool {
 
 /// [`on_run_event`]'s body: whether to hold the event (an exit request), and what it does.
 fn run_event<R: tauri::Runtime>(app: &tauri::AppHandle<R>, event: &tauri::RunEvent) -> bool {
+    // The failure dialog is up (#736): ⌘Q or the Dock's Quit must not end the process with 0.
+    if matches!(event, tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit) {
+        setup_failure::exit_if_failed();
+    }
     let mut held = false;
     if let tauri::RunEvent::ExitRequested { code, .. } = event {
         let open = windows::open_windows(app);

@@ -186,6 +186,16 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `data_folder_notice` answers every window, every time. A degraded read only adds whole new
   tables, so a migration must only create tables and indexes (a test enforces it). Store write errors go through `data_folder::store_error` (plain read-only / disk-full
   refusals).
+- `setup_failure.rs` (#736) — a start that fails after the data folder (state, window config,
+  main window build, a contained panic in `setup`): `setup` returns `Ok` (an `Err` makes Tauri
+  panic, silently), shows one native message naming the cause (`cause`: a plain function; fixed
+  texts in `src/lib/native-dialogs.json`, `setupFailure`, never a path or an error's text) through
+  the `FailureDialog` seam (`NativeDialog`: rfd, non-blocking on the main thread, no parent),
+  then exits with `EXIT_CODE` (1) once it is dismissed. A failed window build checks the
+  webview's data folder (`check_folder` on `app_local_data_dir`, the folder Tauri gives the
+  webview on Linux and Windows) to name it; it is not checked before the build (WebKitGTK builds
+  its window over an unwritable folder). A new fallible step of `start` maps its error to a
+  `Step` (`tests::the_setup_hook_reports_every_failure`).
 - `boards.rs` — metrics boards: wire types, shared limits (`src/lib/board-limits.json`),
   validation of a whole board (every widget query one read in the connection's dialect
   with the check `board_query` repeats, `check_widget_sql`; bounds, overlaps; SQL Server
@@ -245,7 +255,12 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   new calls are refused at once (`NotTried`). A `set` that succeeds after its timeout is undone;
   an undo that fails is remembered (in memory, until the app quits): the next call on that
   entry removes it first, else a `get` says what the keyring holds and `read_previous` reads
-  it as `Unreadable`. Callers serialize same-entry calls with the identity lock.
+  it as `Unreadable`. Across restarts (#895): `store::save_connection` marks every saved
+  entry whose set timed out (`keyring_typed_left`, migration 7: id + kind; a mark it cannot
+  write is said in the save's error, and so is one a successful save cannot clear), a
+  successful save, delete or start-up repair write of the entry clears it, a deleted row
+  drops its marks (and `drop_orphans` at start), and a connect reads through `store::read_keyring_secret`, which removes a marked entry
+  first or refuses. Callers serialize same-entry calls with the identity lock.
   `testing::GatedSecretStore` (tests): a store that blocks until opened. `MemorySecretStore` (tests).
 - `keyring_sweep.rs` (#850) — the daily keyring cleanup, a spawned task started by the manager after the
   first successful keyring use (`with_keyring_sweep`, `keyring_used`; a locked Linux collection

@@ -1804,7 +1804,8 @@ impl SessionManager {
                 Err(e) if e.kind == ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(e),
             }
-            secrets.get(&SecretKey::new(cfg.id, kind)).map(Some)
+            // A marked entry (#895) is removed first, or the read refused.
+            crate::store::read_keyring_secret(&store, secrets.as_ref(), &SecretKey::new(cfg.id, kind)).map(Some)
         })
         .await;
         if matches!(read, Ok(Some(Some(_)))) {
@@ -2960,6 +2961,10 @@ impl SessionManager {
     /// `Invalid` ([`TABLE_NOT_IDENTIFIED`]), and so is one that is not the metadata the
     /// statements are built from. Then the commit's own transaction checks it again before
     /// any change (`Session::apply_guarded`). Each refusal drops the table's cached metadata.
+    /// The identity carries the server identity of the session it was read on (#790,
+    /// `Session::server_identity`): at both points, a connection that reaches another server
+    /// now (the same saved connection resolved elsewhere, another SQLite file at the path)
+    /// is refused with `Invalid` ([`dml::SERVER_CHANGED`]), nothing written.
     pub async fn changes_apply_on(
         &self,
         workspace_id: &str,
@@ -3081,7 +3086,10 @@ impl SessionManager {
                 let d = b.dialect();
                 match b.table_identity(obj).await {
                     Ok(live) => Ok((d, live)),
-                    Err(e) if e.kind == ErrorKind::NotFound => Ok((d, Some(String::new()))),
+                    // No such table on this server: still compared as being on it (#790).
+                    Err(e) if e.kind == ErrorKind::NotFound => {
+                        Ok((d, Some(dml::bind_server(b.server_identity(), ""))))
+                    }
                     Err(e) => Err(e),
                 }
             })
@@ -3099,7 +3107,7 @@ impl SessionManager {
             self.invalidate_table_info(workspace_id, obj);
         }
         if live != identity {
-            return Err(dml::not_the_table_read(d));
+            return Err(dml::identity_mismatch(d, identity, &live));
         }
         Ok(())
     }
@@ -5598,7 +5606,7 @@ fn table_guard(
     };
     match identity {
         None => Err(AppError::new(ErrorKind::Invalid, TABLE_NOT_IDENTIFIED)),
-        Some(tab) if tab != read => Err(dml::not_the_table_read(d)),
+        Some(tab) if tab != read => Err(dml::identity_mismatch(d, tab, read)),
         Some(tab) => Ok(Some(TableGuard {
             object: info.object.clone(),
             identity: tab.to_string(),
@@ -11023,6 +11031,32 @@ mod tests {
         assert_eq!(err.kind, ErrorKind::Secret);
         assert_eq!(mgr.list_connections().await.unwrap().len(), 1, "the row is kept");
         gate.open();
+    }
+
+    /// A keyring entry marked as possibly holding a value typed for a failed save (#895,
+    /// written by `store::save_connection`, see its tests): a connect, in a process that never
+    /// saw that save, removes it first and refuses while it cannot.
+    #[tokio::test]
+    async fn a_connect_refuses_a_marked_keyring_entry() {
+        use crate::secrets::testing::GatedSecretStore;
+        let gate = Arc::new(GatedSecretStore::new());
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(&dir, gate.clone());
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::Keyring);
+        c.host = "127.0.0.1".into();
+        c.port = 1;
+        let saved = mgr.save_connection(c, Some("tablemax".into()), None).await.unwrap();
+        ConnectionStore::open(&dir.path().join("app.db"))
+            .unwrap()
+            .with_conn(|c| {
+                c.execute("INSERT INTO keyring_typed_left(connection_id, kind) VALUES(?1, 'db_password')", [&saved.id])
+                    .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))
+            })
+            .unwrap();
+        gate.fail_deletes.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = mgr.test_connection(&saved, None, None, None).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Secret);
+        assert!(err.message.contains("save it again with the right password"), "{}", err.message);
     }
 
     #[tokio::test]

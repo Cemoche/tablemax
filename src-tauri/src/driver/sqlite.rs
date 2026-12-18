@@ -12,7 +12,7 @@
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -44,6 +44,11 @@ struct SqliteSession {
     conn: Arc<Mutex<Option<Connection>>>,
     interrupt: Arc<InterruptHandle>,
     version: String,
+    /// The file opened (the path as given), whose identity a guarded commit reads again.
+    file: PathBuf,
+    /// `Session::server_identity`: the [`file_identity`] of `file` once SQLite opened it
+    /// (#790).
+    server: Option<String>,
 }
 
 struct SqliteCanceller(Arc<InterruptHandle>);
@@ -119,10 +124,15 @@ async fn open_sqlite(path: &Path, mode: OpenFlags) -> AppResult<Arc<dyn Session>
         conn.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
             .map_err(|e| AppError::new(ErrorKind::Connection, e.to_string()))?;
         let interrupt = Arc::new(conn.get_interrupt_handle());
+        // The file SQLite just opened (the query above read it): what a commit compares
+        // the file at the same path with (#790).
+        let server = file_identity(&open_path);
         let session: Arc<dyn Session> = Arc::new(SqliteSession {
             conn: Arc::new(Mutex::new(Some(conn))),
             interrupt,
             version: rusqlite::version().to_string(),
+            file: open_path,
+            server,
         });
         Ok(session)
     })
@@ -247,27 +257,89 @@ fn read_rows(
     })
 }
 
+/// The identity of the database file at `path` (`Session::server_identity`, #790): its
+/// device and inode (Unix) or its volume serial number and file index (Windows), and its
+/// creation time where the file system keeps one (Linux `statx`, macOS, Windows). Another
+/// file put at the same path (moved, copied or restored over a deleted one) has another
+/// inode / file index, or, when the file system hands the same inode number out again,
+/// another creation time. Not seen: a file overwritten in place (same inode, same creation
+/// time), and on Linux file systems without a creation time an inode number reused at once;
+/// ReFS file ids wider than 64 bits are cut to the 64 the call returns. A network file
+/// system can refuse wrongly (an NFS remount gives another device; CIFS mounted with
+/// `noserverino` makes inode numbers up). `None` when it cannot be read (an in-memory
+/// database, a file gone): such sessions are only compared with sessions that read none.
+///
+/// On Unix it is read by PATH (`stat`), never through a descriptor: closing any descriptor
+/// of a file releases every POSIX lock the process holds on it, SQLite's own included
+/// ("How To Corrupt An SQLite Database File" §2.2), which would let another program write
+/// in the middle of a commit. Windows locks are not released by closing another handle.
+fn file_identity(path: &Path) -> Option<String> {
+    let what = path_identity(path)?;
+    Some(dml::server_identity_of(&format!("sqlite:file:{what}")))
+}
+
+#[cfg(unix)]
+fn path_identity(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    let created = m
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().to_string())
+        .unwrap_or_default();
+    Some(format!("{}:{}:{created}", m.dev(), m.ino()))
+}
+
+#[cfg(windows)]
+fn path_identity(path: &Path) -> Option<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let file = std::fs::File::open(path).ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is the open `file`'s, and `info` a valid out-parameter.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    let created = (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
+        | u64::from(info.ftCreationTime.dwLowDateTime);
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Some(format!("{}:{index}:{created}", info.dwVolumeSerialNumber))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn path_identity(_: &Path) -> Option<String> {
+    None
+}
+
 /// The transaction of `apply` (see the module docs); `probes` as in `apply_probed`.
 ///
-/// With a `guard` (`Session::apply_guarded`), the table's identity ([`identity`]) is read
-/// once `BEGIN IMMEDIATE` holds the database's write lock: no other connection can change
-/// its schema until the transaction ends, so nothing is left between the check and the
-/// changes.
+/// With a `guard` (`Session::apply_guarded`), once `BEGIN IMMEDIATE` holds the database's
+/// write lock, the [`file_identity`] of `file` (the path the session opened) is read again
+/// and must be the server the guard was read on (#790): a file replaced at that path, even
+/// while this session stays open on the old one, refuses the commit. Then the table's
+/// identity ([`identity`]) is read: no other connection can change its schema until the
+/// transaction ends, so nothing is left between the check and the changes.
 fn apply_tx(
     c: &Connection,
     stmts: &[Statement],
     expect_one: &[bool],
     probes: &[Option<Statement>],
-    guard: Option<&dml::TableGuard>,
+    guard: Option<(&dml::TableGuard, &Path)>,
 ) -> AppResult<ApplyOutcome> {
     let rollback = || {
         let _ = c.execute_batch("ROLLBACK");
     };
     c.execute_batch("BEGIN IMMEDIATE").map_err(map_err)?;
-    if let Some(guard) = guard {
+    if let Some((guard, file)) = guard {
         let schema = guard.object.schema.as_deref().unwrap_or("main");
-        let checked = identity(c, schema)
-            .and_then(|found| dml::check_identity(Dialect::Sqlite, guard, Some(&found)));
+        let server = file_identity(file);
+        let checked = identity(c, schema).and_then(|found| {
+            dml::check_identity(Dialect::Sqlite, guard, server.as_deref(), Some(&found))
+        });
         if let Err(e) = checked {
             rollback();
             return dml::lost_before_sending(e);
@@ -1266,6 +1338,7 @@ impl SqliteSession {
         dml::check_apply_args(stmts, expect_one)?;
         let (stmts, expect_one, probes) = (stmts.to_vec(), expect_one.to_vec(), probes.to_vec());
         let guard = guard.cloned();
+        let file = self.file.clone();
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let mut held = conn
@@ -1274,7 +1347,7 @@ impl SqliteSession {
             let Some(c) = held.as_ref() else {
                 return Err(AppError::new(ErrorKind::ConnectionLost, "session closed"));
             };
-            let out = apply_tx(c, &stmts, &expect_one, &probes, guard.as_ref());
+            let out = apply_tx(c, &stmts, &expect_one, &probes, guard.as_ref().map(|g| (g, file.as_path())));
             // Still inside the transaction (the ROLLBACK failed): close the connection,
             // which rolls it back, rather than leave it open on the session.
             if !c.is_autocommit() {
@@ -1357,18 +1430,29 @@ impl Session for SqliteSession {
     async fn table_info(&self, obj: &ObjectRef) -> AppResult<TableInfo> {
         let schema = obj.schema.clone().unwrap_or_else(|| "main".into());
         let name = obj.name.clone();
-        self.with_conn(move |c| table_info_of(c, &schema, &name))
-            .await
+        let mut info = self
+            .with_conn(move |c| table_info_of(c, &schema, &name))
+            .await?;
+        info.identity = info
+            .identity
+            .map(|table| dml::bind_server(self.server.as_deref(), &table));
+        Ok(info)
+    }
+
+    fn server_identity(&self) -> Option<&str> {
+        self.server.as_deref()
     }
 
     async fn table_identity(&self, obj: &ObjectRef) -> AppResult<Option<String>> {
         let schema = obj.schema.clone().unwrap_or_else(|| "main".into());
         let name = obj.name.clone();
-        self.with_conn(move |c| {
-            object_of(c, &schema, &name)?;
-            identity(c, &schema).map(Some)
-        })
-        .await
+        let table = self
+            .with_conn(move |c| {
+                object_of(c, &schema, &name)?;
+                identity(c, &schema)
+            })
+            .await?;
+        Ok(Some(dml::bind_server(self.server.as_deref(), &table)))
     }
 
     async fn table_ddl(&self, obj: &ObjectRef) -> AppResult<String> {
@@ -1826,6 +1910,56 @@ mod bulk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The probe of [`reading_the_file_identity_keeps_the_write_lock`], run in ANOTHER
+    /// process (POSIX locks are per process: a connection of the same process is kept out
+    /// by SQLite's own bookkeeping, never by the file lock): prints whether it could write
+    /// the database named by `TABLEMAX_LOCK_PROBE`. Does nothing without it.
+    #[test]
+    #[ignore = "run by reading_the_file_identity_keeps_the_write_lock in a child process"]
+    fn lock_probe() {
+        let Some(path) = std::env::var_os("TABLEMAX_LOCK_PROBE") else {
+            return;
+        };
+        let c = Connection::open(path).unwrap();
+        c.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let wrote = c.execute_batch("INSERT INTO t VALUES (2)").is_ok();
+        println!("LOCK-PROBE:{}", if wrote { "WROTE" } else { "BLOCKED" });
+    }
+
+    /// Whether another process can write `path` now ([`lock_probe`]).
+    fn another_process_writes(path: &Path) -> bool {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "driver::sqlite::tests::lock_probe", "--ignored", "--nocapture"])
+            .env("TABLEMAX_LOCK_PROBE", path)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("LOCK-PROBE:"), "the probe did not run: {text}");
+        text.contains("LOCK-PROBE:WROTE")
+    }
+
+    /// #790: reading a file's identity never releases this process's locks on it. On Unix,
+    /// closing any descriptor of a file drops every POSIX lock the process holds on it
+    /// (SQLite's own included, "How To Corrupt An SQLite Database File" §2.2): the write
+    /// lock `BEGIN IMMEDIATE` holds (rollback journal, the default) must still keep another
+    /// process out after the identity was read, at open and inside the commit.
+    #[test]
+    fn reading_the_file_identity_keeps_the_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock.db");
+        let a = Connection::open(&path).unwrap();
+        a.execute_batch("PRAGMA journal_mode = DELETE; CREATE TABLE t (v int);")
+            .unwrap();
+        a.execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (1);").unwrap();
+        assert!(!another_process_writes(&path), "the write lock is not held to begin with");
+        let first = file_identity(&path);
+        assert!(first.is_some());
+        assert_eq!(file_identity(&path), first);
+        assert!(!another_process_writes(&path), "reading the identity released the write lock");
+        a.execute_batch("COMMIT").unwrap();
+        assert!(another_process_writes(&path), "the probe cannot write at all");
+    }
 
     fn names(cols: Vec<CatalogColumn>) -> Vec<String> {
         cols.into_iter().map(|c| c.name).collect()

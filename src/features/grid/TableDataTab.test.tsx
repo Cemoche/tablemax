@@ -744,7 +744,10 @@ test("sql_preview: the filter bar's SQL asks the backend for the page's WHERE of
   const one = [{ column: "line", op: "eq" as const, values: ["1"] }];
   useGridViews.getState().setView("t1", { filters: one });
   render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
-  await screen.findByRole("region", { name: strings.filters.barLabel });
+  const bar = await screen.findByRole("region", { name: strings.filters.barLabel });
+  // In a pane too low for it and the bottom bar, the bar scrolls on its own instead of
+  // spilling under the bottom bar (#636).
+  expect(bar.parentElement).toHaveClass("min-h-0", "shrink", "overflow-y-auto");
   await userEvent.click(screen.getByRole("button", { name: strings.filters.sql }));
   const dialog = await screen.findByRole("dialog", { name: strings.filters.sqlPreviewLabel });
   expect(ipc.filtersPreviewSql).toHaveBeenCalledWith("w1", obj, one, "and");
