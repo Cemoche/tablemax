@@ -4,6 +4,7 @@ import { beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import type { CsvPick, CsvPreview, ImportRequest, ObjectRef, TableInfo, TransferEvent } from "../../lib/types";
+import { useCatalog } from "../../stores/catalog";
 import { useChrome } from "../../stores/chrome";
 import { type ImportDialogRequest, __resetTransfersForTests, useTransfers } from "../../stores/transfers";
 import { type Workspace, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
@@ -43,6 +44,7 @@ const preview = (over: Partial<CsvPreview> = {}): CsvPreview => ({
   headerIssues: [],
   problem: null,
   truncated: false,
+  inferred: ["integer", "text", "numeric"],
   ...over,
 });
 
@@ -527,4 +529,133 @@ test("the tabs reloaded are those of the database the import started on", async 
   useWorkspaces.setState({ workspaces: [workspace({ database: "other" })] });
   act(() => h.emit({ event: "finished", data: { rows: 2, bytes: 40, notes: [] } }));
   expect(useChrome.getState().reloads.t1).toBe(1);
+});
+
+// ---- Task 13: a new table ----
+
+/** The window with "New table…" chosen. */
+async function newTable() {
+  const user = userEvent.setup();
+  await opened();
+  await user.selectOptions(screen.getByLabelText(S.target), S.newTable);
+  return user;
+}
+
+test("new_table_columns_from_header_and_types", async () => {
+  await newTable();
+  // The file's name without its extension, the header's names, the detected types.
+  expect(screen.getByLabelText(S.newTableName)).toHaveValue("orders-2026");
+  expect(screen.getByLabelText(S.newColumnName("ID"))).toHaveValue("ID");
+  expect(screen.getByLabelText(S.newColumnName("Total"))).toHaveValue("Total");
+  expect(screen.getByLabelText(S.newColumnType("ID"))).toHaveValue("integer");
+  expect(screen.getByLabelText(S.newColumnType("NAME"))).toHaveValue("text");
+  expect(screen.getByLabelText(S.newColumnType("Total"))).toHaveValue("numeric");
+  for (const h of ["ID", "NAME", "Total"]) expect(screen.getByLabelText(S.importField(h))).toBeChecked();
+  // No existing column is read and no column mapping is offered.
+  expect(screen.queryByLabelText(S.fieldTarget("ID"))).toBeNull();
+  expect(screen.queryByRole("radio", { name: S.matchByName })).toBeNull();
+  expect(screen.getByText(S.fieldsMapped(3, 3))).toBeInTheDocument();
+});
+
+test("all_text_toggle", async () => {
+  const user = await newTable();
+  expect(screen.getByRole("radio", { name: S.detectTypes })).toBeChecked();
+  await user.click(screen.getByRole("radio", { name: S.allText }));
+  for (const h of ["ID", "NAME", "Total"]) expect(screen.getByLabelText(S.newColumnType(h))).toHaveValue("text");
+  await user.click(screen.getByRole("radio", { name: S.detectTypes }));
+  expect(screen.getByLabelText(S.newColumnType("ID"))).toHaveValue("integer");
+  // The text type is the dialect's.
+  useWorkspaces.setState({ workspaces: [workspace({ dialect: "mySql", capabilities: sqlCapabilities("mySql") })] });
+  await user.click(screen.getByRole("radio", { name: S.allText }));
+  expect(screen.getByLabelText(S.newColumnType("ID"))).toHaveValue("LONGTEXT");
+});
+
+test("id_column_note", async () => {
+  const user = await newTable();
+  const box = screen.getByRole("checkbox", { name: S.idColumn });
+  expect(box).not.toBeChecked();
+  expect(screen.getByText(S.idColumnNote)).toBeInTheDocument();
+  expect(box).toHaveAccessibleDescription(S.idColumnNote);
+  await user.click(box);
+  expect(screen.queryByText(S.idColumnNote)).toBeNull();
+});
+
+test("new_table_request_shape", async () => {
+  const h = started();
+  const refresh = vi.fn().mockResolvedValue(null);
+  useCatalog.setState({ refreshCatalog: refresh });
+  const user = await newTable();
+  const name = screen.getByLabelText(S.newTableName);
+  await user.clear(name);
+  await user.type(name, "orders new");
+  await user.click(screen.getByLabelText(S.importField("NAME")));
+  await user.clear(screen.getByLabelText(S.newColumnName("Total")));
+  await user.type(screen.getByLabelText(S.newColumnName("Total")), "amount");
+  await user.clear(screen.getByLabelText(S.newColumnType("Total")));
+  await user.type(screen.getByLabelText(S.newColumnType("Total")), "numeric(12,2)");
+  await user.click(screen.getByRole("checkbox", { name: S.idColumn }));
+  expect(screen.getByText(S.fieldsMapped(2, 3))).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: S.import }));
+  expect(sent()).toEqual({
+    options: { delimiter: ";", quote: '"', encoding: "windows1252", header: true },
+    nullText: "",
+    target: {
+      kind: "new",
+      object: { schema: "public", name: "orders new" },
+      columns: [
+        { name: "ID", typeSql: "integer" },
+        { name: "amount", typeSql: "numeric(12,2)" },
+      ],
+      idColumn: true,
+    },
+    mapping: [
+      { column: "ID", field: 0 },
+      { column: "amount", field: 2 },
+    ],
+  } satisfies ImportRequest);
+  // Done: the sidebar and the catalog show the new table; no tab of another table reloads.
+  await screen.findByRole("button", { name: T.runInBackground });
+  act(() => h.emit({ event: "finished", data: { rows: 2, bytes: 40, notes: [] } }));
+  expect(refresh).toHaveBeenCalledWith("w", "public");
+  expect(useChrome.getState().reloads.w).toBe(1);
+  expect(useChrome.getState().reloads.t1).toBeUndefined();
+});
+
+test("a new table needs a name and a named column", async () => {
+  const user = await newTable();
+  await user.clear(screen.getByLabelText(S.newColumnName("ID")));
+  await user.click(screen.getByRole("button", { name: S.import }));
+  expect(screen.getByText(S.emptyColumnName)).toBeInTheDocument();
+  await user.clear(screen.getByLabelText(S.newTableName));
+  expect(screen.getByText(S.noTableName)).toBeInTheDocument();
+  expect(ipc.importCsvStart).not.toHaveBeenCalled();
+});
+
+test("new table: the confirmation shows the CREATE TABLE, then imports", async () => {
+  started();
+  vi.mocked(ipc.importCsvStart).mockRejectedValueOnce({ kind: "confirmationRequired", message: "0" });
+  vi.mocked(ipc.importCsvSqlPreview).mockResolvedValue([
+    'CREATE TABLE "public"."orders-2026" (\n  "ID" integer\n)',
+    'INSERT INTO "public"."orders-2026" ("ID") VALUES (\'1\');',
+    "-- and the other rows of orders-2026.csv in the same transaction",
+  ]);
+  useWorkspaces.setState({ workspaces: [workspace({ envTag: "prod" })] });
+  const user = await newTable();
+  await user.click(screen.getByRole("button", { name: S.import }));
+  const confirm = await screen.findByRole("dialog", { name: strings.safety.dialogTitle });
+  expect(ipc.importCsvSqlPreview).toHaveBeenCalledWith("w", "imp1", sent(0));
+  expect(sent(0).target.kind).toBe("new");
+  expect(confirm).toHaveTextContent("CREATE TABLE");
+  expect(confirm).toHaveTextContent("INSERT INTO");
+  await user.click(within(confirm).getByRole("button", { name: strings.safety.confirmRun }));
+  expect(vi.mocked(ipc.importCsvStart).mock.calls[1][4]).toBe(true);
+  expect(sent(1)).toEqual(sent(0));
+});
+
+test("a name already taken is said by the backend, the window stays", async () => {
+  vi.mocked(ipc.importCsvStart).mockRejectedValue({ kind: "invalid", message: "table orders-2026 already exists" });
+  const user = await newTable();
+  await user.click(screen.getByRole("button", { name: S.import }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("table orders-2026 already exists");
+  expect(screen.getByLabelText(S.newTableName)).toBeInTheDocument();
 });

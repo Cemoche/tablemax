@@ -208,6 +208,10 @@ pub struct CsvPreview {
     /// ([`PREVIEW_INPUT_BYTES`] of the file read, or the size of what it keeps): the file
     /// may hold more, and what was not read was not checked.
     pub truncated: bool,
+    /// The column type proposed for each field of a new table, in the workspace's dialect
+    /// (`transfer::infer`, read from the first records of the file; filled by the import
+    /// commands, empty here).
+    pub inferred: Vec<String>,
 }
 
 fn invalid(message: impl Into<String>) -> AppError {
@@ -837,6 +841,7 @@ fn preview_reader<R: Read>(
         header_issues: Vec::new(),
         problem: None,
         truncated: false,
+        inferred: Vec::new(),
     };
     let source = Budget {
         inner: reader,
@@ -1282,6 +1287,7 @@ mod tests {
                 ],
                 "problem": {"line": 2, "message": "line 2: 2 fields, expected 3"},
                 "truncated": false,
+                "inferred": [],
             })
         );
         assert_eq!(

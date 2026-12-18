@@ -4,7 +4,16 @@ import * as ipc from "../../lib/ipc";
 import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
 import { tip, tipIfCut } from "../../lib/tooltip";
-import type { CsvPick, CsvPreview, CsvReadOptions, ImportRequest, ObjectRef, TransferEvent } from "../../lib/types";
+import type {
+  CsvPick,
+  CsvPreview,
+  CsvReadOptions,
+  Dialect,
+  ImportRequest,
+  ImportTarget,
+  ObjectRef,
+  TransferEvent,
+} from "../../lib/types";
 import { useModalFocus } from "../../lib/useModalFocus";
 import { useChrome } from "../../stores/chrome";
 import { type ImportDialogRequest, transferListener, useTransfers } from "../../stores/transfers";
@@ -13,6 +22,7 @@ import { StatusText } from "../chrome/StatusText";
 import { fieldBaseClass } from "../connections/formStyles";
 import { cutText, visibleName } from "../documents/fieldNames";
 import { ConfirmRunDialog } from "../safety/ConfirmRunDialog";
+import { refreshSidebar } from "../sidebar/SidebarFooter";
 import { type LiveEnvSource, useLiveEnv } from "../workspace/useLiveEnv";
 import { type FieldMapping, type MatchColumn, matchByName, matchByPosition } from "./columnMatch";
 import { formatSize } from "./format";
@@ -50,6 +60,32 @@ const QUOTES: [string, string][] = [
 const CELL_CHARS = 200;
 
 type MatchMode = "name" | "position";
+type TypeMode = "detect" | "text";
+
+/** The target list's value of "New table…" (a table key is a JSON array: never equal). */
+const NEW_TABLE = "new";
+
+/** The text type of each dialect (All text; the backend's `infer::text_type`). */
+const TEXT_TYPE: Partial<Record<Dialect, string>> = { postgres: "text", mySql: "LONGTEXT", sqlite: "TEXT" };
+/** Types offered while typing one (any type of the dialect's vocabulary is accepted by the backend). */
+const TYPE_SUGGESTIONS: Partial<Record<Dialect, string[]>> = {
+  postgres: ["text", "integer", "bigint", "numeric", "date", "timestamp", "boolean", "varchar(255)", "double precision", "jsonb", "uuid"],
+  mySql: ["LONGTEXT", "INT", "BIGINT", "DECIMAL(10,2)", "DATE", "DATETIME", "DATETIME(6)", "VARCHAR(255)", "DOUBLE", "JSON"],
+  sqlite: ["TEXT", "INTEGER", "NUMERIC", "REAL", "BLOB"],
+};
+
+/** A field of the file as a column of the new table. */
+interface NewField {
+  include: boolean;
+  name: string;
+  type: string;
+}
+
+/** The file name without its extension: the new table's proposed name. */
+const tableNameOf = (fileName: string) => {
+  const dot = fileName.lastIndexOf(".");
+  return dot > 0 ? fileName.slice(0, dot) : fileName;
+};
 
 interface Props {
   request: ImportDialogRequest;
@@ -247,6 +283,7 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
   const [tables, setTables] = useState<ObjectRef[] | null>(null);
   const [tablesError, setTablesError] = useState<string | null>(null);
   const [target, setTarget] = useState<ObjectRef | null>(request.object ?? null);
+  const [newTable, setNewTable] = useState(false);
   const [columns, setColumns] = useState<MatchColumn[] | null>(null);
   const [columnsError, setColumnsError] = useState<string | null>(null);
 
@@ -309,7 +346,36 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
     setManual({ key: autoKey, mapping: next });
   };
   const targets = (columns ?? []).filter((c) => !c.generated);
-  const mappedCount = mapping.filter((c) => c !== null).length;
+
+  // ---- A new table: a column per field, named after the header, typed as detected ----
+  const dialect = workspace?.dialect ?? null;
+  const textType = (dialect && TEXT_TYPE[dialect]) ?? "text";
+  const [newName, setNewName] = useState(() => tableNameOf(pick.fileName));
+  const [idColumn, setIdColumn] = useState(false);
+  const [typeMode, setTypeMode] = useState<TypeMode>("detect");
+  const fieldsKey = headersKey(preview);
+  const typesKey = JSON.stringify([fieldsKey, typeMode, preview.inferred ?? []]);
+  const [edits, setEdits] = useState<{ key: string; list: Partial<NewField>[] } | null>(null);
+  const [typeEdits, setTypeEdits] = useState<{ key: string; list: (string | undefined)[] } | null>(null);
+  const newFields: NewField[] = preview.headers.map((h, i) => {
+    const edit = edits?.key === fieldsKey ? edits.list[i] : undefined;
+    const typed = typeEdits?.key === typesKey ? typeEdits.list[i] : undefined;
+    const proposed = typeMode === "detect" ? (preview.inferred?.[i] ?? textType) : textType;
+    return { include: edit?.include ?? true, name: edit?.name ?? h, type: typed ?? proposed };
+  });
+  const editField = (field: number, patch: Partial<NewField>) => {
+    const list = edits?.key === fieldsKey ? [...edits.list] : [];
+    list[field] = { ...list[field], ...patch };
+    setEdits({ key: fieldsKey, list });
+  };
+  const editType = (field: number, type: string) => {
+    const list = typeEdits?.key === typesKey ? [...typeEdits.list] : [];
+    list[field] = type;
+    setTypeEdits({ key: typesKey, list });
+  };
+  const included = newFields.flatMap((f, field) => (f.include ? [{ ...f, field }] : []));
+
+  const mappedCount = newTable ? included.length : mapping.filter((c) => c !== null).length;
 
   // ---- Import ----
   const [nullText, setNullText] = useState("");
@@ -344,29 +410,52 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
   /** Why Import is off, said under the preview (a read error is said where it happened). */
   const mappedColumns = new Set(mapping);
   const missing = (columns ?? []).filter((c) => c.required && !mappedColumns.has(c.name)).map((c) => visibleName(c.name));
-  const reason =
-    target === null
+  const reason = newTable
+    ? newName.trim() === ""
+      ? S.noTableName
+      : included.length === 0
+        ? S.noColumns
+        : included.some((f) => f.name.trim() === "")
+          ? S.emptyColumnName
+          : null
+    : target === null
       ? S.noTarget
       : mappedCount === 0 && columns !== null
         ? S.noColumns
         : missing.length > 0
           ? S.requiredUnmapped(missing)
           : null;
-  const ready = reason === null && columns !== null && !columnsError && !previewError && !reading;
+  const ready = newTable
+    ? reason === null && !previewError && !reading
+    : reason === null && columns !== null && !columnsError && !previewError && !reading;
+  /** The table the import goes into: the chosen one, or the new one (in the listed schema). */
+  const destination: ObjectRef | null = newTable ? { schema, name: newName } : target;
 
-  const buildRequest = (object: ObjectRef): ImportRequest => ({
-    options,
-    nullText,
-    target: { kind: "existing", object },
-    mapping: mapping.flatMap((column, field) => (column === null ? [] : [{ column, field }])),
-  });
+  const buildRequest = (object: ObjectRef): ImportRequest => {
+    if (!newTable) {
+      return {
+        options,
+        nullText,
+        target: { kind: "existing", object },
+        mapping: mapping.flatMap((column, field) => (column === null ? [] : [{ column, field }])),
+      };
+    }
+    const created: ImportTarget = {
+      kind: "new",
+      object,
+      columns: included.map((f) => ({ name: f.name, typeSql: f.type })),
+      idColumn,
+    };
+    return { options, nullText, target: created, mapping: included.map((f) => ({ column: f.name, field: f.field })) };
+  };
 
   const start = (confirmed = false) => {
-    if (busy.current || !ready || target === null) return;
+    if (busy.current || !ready || destination === null) return;
     busy.current = true;
     setStarting(true);
     setError(null);
-    const object = target;
+    const object = destination;
+    const creates = newTable;
     // The database the import runs on: a switch while it runs must not change the tabs reloaded.
     const database = useWorkspaces.getState().workspaces.find((x) => x.id === workspaceId)?.database ?? null;
     const req = buildRequest(object);
@@ -374,8 +463,15 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
     const listener = transferListener();
     const onEvent = (e: TransferEvent) => {
       listener.onEvent(e);
-      // The rows are in: the tabs on the table show them (even with the window closed).
-      if (e.event === "finished") reloadTabsOf(workspaceId, object, database);
+      // The rows are in: the tabs on the table show them (even with the window closed); a new
+      // table appears in the sidebar and the catalog.
+      if (e.event !== "finished") return;
+      if (!creates) {
+        reloadTabsOf(workspaceId, object, database);
+        return;
+      }
+      const ws = useWorkspaces.getState().workspaces.find((x) => x.id === workspaceId);
+      if (ws?.status === "connected") refreshSidebar(ws);
     };
     ipc.importCsvStart(workspaceId, importId, req, onEvent, confirmed).then(
       (started) => {
@@ -413,6 +509,16 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
       },
     );
   };
+
+  /** The column field `i` goes to (null: not imported). */
+  const columnOf = (i: number): string | null =>
+    newTable ? (newFields[i]?.include ? newFields[i].name : null) : (mapping[i] ?? null);
+  const previewHeading = (i: number, h: string) => {
+    const column = columnOf(i);
+    return column === null ? visibleName(h) : S.mappedHeader(visibleName(h), visibleName(column));
+  };
+  /** The statements of the confirmation that run (its comments do not). */
+  const flagged = (confirming ?? []).flatMap((sql, i) => (sql.startsWith("--") ? [] : [i]));
 
   const uncertain = !pick.encodingCertain && options.encoding === detected.encoding;
   const fileName = pick.fileName;
@@ -452,8 +558,12 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
                   id={`${id}-target`}
                   className={wideSelect}
                   autoFocus
-                  value={target ? tableKey(target) : ""}
-                  onChange={(e) => setTarget(tables?.find((t) => tableKey(t) === e.target.value) ?? null)}
+                  value={newTable ? NEW_TABLE : target ? tableKey(target) : ""}
+                  onChange={(e) => {
+                    const choice = e.target.value;
+                    setNewTable(choice === NEW_TABLE);
+                    setTarget(tables?.find((t) => tableKey(t) === choice) ?? null);
+                  }}
                 >
                   <option value="">{tables === null ? S.loadingTables : S.chooseTable}</option>
                   {(tables ?? []).map((t) => (
@@ -461,9 +571,54 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
                       {visibleName(t.name)}
                     </option>
                   ))}
+                  <option value={NEW_TABLE}>{S.newTable}</option>
                 </select>
+                {newTable && (
+                  <input
+                    aria-label={S.newTableName}
+                    className={text}
+                    value={newName}
+                    onChange={(e) => setNewName(e.target.value)}
+                  />
+                )}
               </div>
             </div>
+            {newTable && (
+              <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
+                <div role="radiogroup" aria-labelledby={`${id}-types`} className="flex items-center gap-3">
+                  <span id={`${id}-types`} className="font-medium">
+                    {S.types}
+                  </span>
+                  {(["detect", "text"] as const).map((m) => (
+                    <label key={m} className="flex items-center gap-1.5">
+                      <input
+                        type="radio"
+                        name={`${id}-types`}
+                        className={check}
+                        checked={typeMode === m}
+                        onChange={() => setTypeMode(m)}
+                      />
+                      {m === "detect" ? S.detectTypes : S.allText}
+                    </label>
+                  ))}
+                </div>
+                <label className="flex items-center gap-2" {...tip(S.idColumnHint)}>
+                  <input
+                    type="checkbox"
+                    className={check}
+                    checked={idColumn}
+                    aria-describedby={idColumn ? undefined : `${id}-idnote`}
+                    onChange={(e) => setIdColumn(e.target.checked)}
+                  />
+                  {S.idColumn}
+                </label>
+                {!idColumn && (
+                  <p id={`${id}-idnote`} className="text-text-2">
+                    {S.idColumnNote}
+                  </p>
+                )}
+              </div>
+            )}
             {tablesError && <p className="text-danger-text">{tablesError}</p>}
             {tables !== null && tables.length === 0 && !tablesError && <p className="text-text-2">{S.noTables}</p>}
 
@@ -559,6 +714,7 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
             </fieldset>
 
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+              {!newTable && (
               <div role="radiogroup" aria-labelledby={`${id}-match`} className="flex items-center gap-3">
                 <span id={`${id}-match`} className="font-medium">
                   {S.match}
@@ -576,6 +732,7 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
                   </label>
                 ))}
               </div>
+              )}
               <p className="text-text-2">{S.fieldsMapped(mappedCount, preview.headers.length)}</p>
             </div>
 
@@ -591,9 +748,23 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
                       <th scope="col" className="w-[30%] border-b border-sep px-2 py-1 font-normal">
                         {S.sampleColumn}
                       </th>
-                      <th scope="col" className="border-b border-sep px-2 py-1 font-normal">
-                        {S.targetColumn}
-                      </th>
+                      {newTable ? (
+                        <>
+                          <th scope="col" className="w-8 border-b border-sep px-2 py-1 font-normal">
+                            <span className="sr-only">{S.import}</span>
+                          </th>
+                          <th scope="col" className="border-b border-sep px-2 py-1 font-normal">
+                            {S.nameColumn}
+                          </th>
+                          <th scope="col" className="w-[20%] border-b border-sep px-2 py-1 font-normal">
+                            {S.typeColumn}
+                          </th>
+                        </>
+                      ) : (
+                        <th scope="col" className="border-b border-sep px-2 py-1 font-normal">
+                          {S.targetColumn}
+                        </th>
+                      )}
                     </tr>
                   </thead>
                   <tbody>
@@ -608,6 +779,38 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
                           <td className="truncate px-2 py-0.5 font-mono text-text-2" {...tipIfCut(sample)}>
                             {sample}
                           </td>
+                          {newTable ? (
+                            <>
+                              <td className="px-2 py-0.5">
+                                <input
+                                  type="checkbox"
+                                  aria-label={S.importField(h)}
+                                  className={check}
+                                  checked={newFields[i].include}
+                                  onChange={(e) => editField(i, { include: e.target.checked })}
+                                />
+                              </td>
+                              <td className="px-2 py-0.5">
+                                <input
+                                  aria-label={S.newColumnName(h)}
+                                  className={cellSelect}
+                                  value={newFields[i].name}
+                                  onChange={(e) => editField(i, { name: e.target.value })}
+                                />
+                              </td>
+                              <td className="px-2 py-0.5">
+                                <input
+                                  aria-label={S.newColumnType(h)}
+                                  className={cellSelect}
+                                  list={`${id}-typelist`}
+                                  spellCheck={false}
+                                  value={newFields[i].type}
+                                  {...tip(S.typeHint)}
+                                  onChange={(e) => editType(i, e.target.value)}
+                                />
+                              </td>
+                            </>
+                          ) : (
                           <td className="px-2 py-0.5">
                             <select
                               aria-label={S.fieldTarget(h)}
@@ -623,11 +826,19 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
                               ))}
                             </select>
                           </td>
+                          )}
                         </tr>
                       );
                     })}
                   </tbody>
                 </table>
+                {newTable && (
+                  <datalist id={`${id}-typelist`}>
+                    {((dialect && TYPE_SUGGESTIONS[dialect]) ?? []).map((t) => (
+                      <option key={t} value={t} />
+                    ))}
+                  </datalist>
+                )}
               </div>
             </section>
 
@@ -642,9 +853,9 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
                           key={i}
                           scope="col"
                           className="max-w-48 truncate border-b border-sep px-1.5 py-1 text-left font-mono font-semibold"
-                          {...tipIfCut(mapping[i] === null ? visibleName(h) : S.mappedHeader(visibleName(h), visibleName(mapping[i] ?? "")))}
+                          {...tipIfCut(previewHeading(i, h))}
                         >
-                          {mapping[i] === null ? visibleName(h) : S.mappedHeader(visibleName(h), visibleName(mapping[i] ?? ""))}
+                          {previewHeading(i, h)}
                         </th>
                       ))}
                     </tr>
@@ -657,7 +868,7 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
                           return (
                             <td
                               key={c}
-                              className={`max-w-48 truncate px-1.5 py-0.5 font-mono ${mapping[c] === null ? "text-text-2" : ""}`}
+                              className={`max-w-48 truncate px-1.5 py-0.5 font-mono ${columnOf(c) === null ? "text-text-2" : ""}`}
                               {...tipIfCut(cell)}
                             >
                               {cell}
@@ -728,7 +939,7 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
           envTag={env.envTag}
           safeMode={env.mode}
           statements={confirming}
-          flagged={[0]}
+          flagged={flagged}
           onCancel={() => setConfirming(null)}
           onRun={() => {
             setConfirming(null);

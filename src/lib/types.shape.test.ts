@@ -328,7 +328,7 @@ test("ImportRequest and CsvPick fixtures", () => {
   expect(request.target).toEqual({ kind: "existing", object: { schema: "public", name: "items" } });
   expect(request.mapping[1]).toEqual({ column: "name", field: 2 });
   const pick: CsvPick = JSON.parse(
-    '{"importId":"i","fileName":"items.csv","encodingCertain":true,"preview":{"options":{"delimiter":",","quote":"\\"","encoding":"utf8","header":true},"headers":["id"],"rows":[["1"]],"lines":[2],"sizeBytes":5,"headerIssues":[],"problem":null,"truncated":false}}',
+    '{"importId":"i","fileName":"items.csv","encodingCertain":true,"preview":{"options":{"delimiter":",","quote":"\\"","encoding":"utf8","header":true},"headers":["id"],"rows":[["1"]],"lines":[2],"sizeBytes":5,"headerIssues":[],"problem":null,"truncated":false,"inferred":["integer"]}}',
   );
   expect(Object.keys(pick)).toEqual(["importId", "fileName", "encodingCertain", "preview"]);
   expect(Object.keys(pick.preview)).toEqual([
@@ -340,8 +340,23 @@ test("ImportRequest and CsvPick fixtures", () => {
     "headerIssues",
     "problem",
     "truncated",
+    "inferred",
   ]);
   expect(pick.preview.lines).toEqual([2]);
+  expect(pick.preview.inferred).toEqual(["integer"]);
+  // transfer/import.rs new_table_requests: a new table.
+  const created: ImportRequest = JSON.parse(
+    '{"options":{"delimiter":",","quote":"\\"","encoding":"utf8","header":true},"nullText":"","target":{"kind":"new","object":{"schema":"public","name":"people"},"columns":[{"name":"name","typeSql":"text"},{"name":"age","typeSql":"integer"}],"idColumn":true},"mapping":[{"column":"name","field":0},{"column":"age","field":1}]}',
+  );
+  expect(created.target).toEqual({
+    kind: "new",
+    object: { schema: "public", name: "people" },
+    columns: [
+      { name: "name", typeSql: "text" },
+      { name: "age", typeSql: "integer" },
+    ],
+    idColumn: true,
+  });
 });
 
 // transfer/export.rs ExportRequest: the same JSON as its Rust test request_shapes.

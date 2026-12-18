@@ -23,6 +23,7 @@ use tablemax_lib::secrets::MemorySecretStore;
 use tablemax_lib::ssh::known_hosts::KnownHosts;
 use tablemax_lib::store::{ConnectionConfig, ConnectionStore, EnvTag, PasswordMode};
 use tablemax_lib::transfer::csv_in::{CsvEncoding, CsvReadOptions};
+use tablemax_lib::transfer::ddl::NewColumn;
 use tablemax_lib::transfer::export::{self, ExportFormat, ExportRequest, ExportSource};
 use tablemax_lib::transfer::formats::LineBreak;
 use tablemax_lib::transfer::import::{
@@ -342,7 +343,7 @@ impl Fx {
         let path = self.files.path().join(name);
         std::fs::write(&path, bytes).unwrap();
         let database = self.mgr.workspace_database_name(ws).unwrap();
-        import::pick_preview(&self.mgr.transfers(), ws, database, path)
+        import::pick_preview(&self.mgr.transfers(), ws, self.d(), database, path)
             .await
             .unwrap_or_else(|e| panic!("{:?}: {e:?}", self.kind))
     }
@@ -508,7 +509,7 @@ async fn imports_csv_into_existing_table() {
             assert_eq!(fx.count("items", cond).await, n, "{k:?}: {cond}");
         }
         // A finished import forgets its file.
-        let err = import::preview_again(&fx.mgr.transfers(), &fx.ws, &pick.import_id, utf8_commas())
+        let err = import::preview_again(&fx.mgr.transfers(), &fx.ws, fx.d(), &pick.import_id, utf8_commas())
             .await
             .unwrap_err();
         assert_eq!(err.kind, ErrorKind::NotFound, "{k:?}");
@@ -578,7 +579,7 @@ async fn type_error_reports_line_and_writes_nothing() {
         assert!(error.message.len() <= 1_100, "{k:?}: bounded");
         assert_eq!(fx.count("nums", "1 = 1").await, 0, "{k:?}");
         // A failed import keeps its file for another try.
-        import::preview_again(&fx.mgr.transfers(), &fx.ws, &pick.import_id, utf8_commas())
+        import::preview_again(&fx.mgr.transfers(), &fx.ws, fx.d(), &pick.import_id, utf8_commas())
             .await
             .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
     }
@@ -759,6 +760,32 @@ async fn pg_modifiers_that_would_round_are_refused() {
             ("t0", "100000"),
         ] {
             accepted_value(&fx, "vals", column, value).await;
+        }
+        // A new table typed with the aliases: the same rules (#916 review).
+        for (ty, value) in [
+            ("timestamptz(0)", "2024-01-01 10:00:00.6+00"),
+            ("timetz(0)", "10:00:00.6+00"),
+        ] {
+            let pick = fx.pick_file("alias.csv", format!("c\n{value}\n").as_bytes()).await;
+            let req = fx.new_request("alias", &["c"], &[ty.to_string()], false);
+            let (line, error) = failure(fx.kind, fx.import(&pick.import_id, req).await);
+            assert_eq!(line, Some(2), "{ty}: {error:?}");
+            assert!(error.message.starts_with("line 2, column c: "), "{ty}: {}", error.message);
+            assert!(!fx.exists("alias").await, "{ty}");
+            let pick = fx.pick_file("alias.csv", b"c\n2024-01-01 10:00:00+00\n").await;
+            if ty == "timestamptz(0)" {
+                let req = fx.new_request("alias", &["c"], &[ty.to_string()], false);
+                assert_eq!(finished_rows(fx.kind, &fx.import(&pick.import_id, req).await), 1);
+                fx.run(&format!("DROP TABLE {}", fx.q("alias"))).await;
+            }
+        }
+        // Types whose values round where no rule looks: refused as types.
+        let pick = fx.pick_file("money.csv", b"c\n1.255\n").await;
+        for ty in ["money", "numeric(10,2)[]"] {
+            let req = fx.new_request("alias", &["c"], &[ty.to_string()], false);
+            let e = fx.start(&fx.ws, &pick.import_id, req, false).await.err().unwrap_or_else(|| panic!("{ty}: refused"));
+            assert_eq!(e.kind, ErrorKind::Invalid, "{ty}: {e:?}");
+            assert!(!fx.exists("alias").await, "{ty}");
         }
     }
 }
@@ -1000,7 +1027,7 @@ async fn csv_round_trip_is_identical() {
             .await
             .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
         assert_eq!(finished_rows(k, &final_event(k, &mut rx).await), 4);
-        let pick = import::pick_preview(&fx.mgr.transfers(), &fx.ws, database_of(&fx), target)
+        let pick = import::pick_preview(&fx.mgr.transfers(), &fx.ws, fx.d(), database_of(&fx), target)
             .await
             .unwrap();
         let mapping: Vec<(&str, usize)> = ["id", "name", "qty", "note", "data"]
@@ -1055,12 +1082,12 @@ async fn expired_pick_is_not_found() {
         let theirs = fx.pick_for(&prod, "nums.csv", b"id,label\n1,a\n").await;
         not_found(fx.start(&fx.ws, &theirs.import_id, req.clone(), true).await.err().unwrap());
         not_found(
-            import::preview_again(&fx.mgr.transfers(), &fx.ws, &theirs.import_id, utf8_commas())
+            import::preview_again(&fx.mgr.transfers(), &fx.ws, fx.d(), &theirs.import_id, utf8_commas())
                 .await
                 .unwrap_err(),
         );
         import::discard(&fx.mgr.transfers(), &fx.ws, &theirs.import_id);
-        import::preview_again(&fx.mgr.transfers(), &prod, &theirs.import_id, utf8_commas())
+        import::preview_again(&fx.mgr.transfers(), &prod, fx.d(), &theirs.import_id, utf8_commas())
             .await
             .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
         // A discarded pick is gone.
@@ -1089,5 +1116,211 @@ async fn expired_pick_is_not_found() {
         assert_eq!(beyond.message, "field 3 is beyond the file's 2 fields", "{k:?}");
         assert_eq!(fx.mgr.transfers().running(&fx.ws), 0, "{k:?}");
         assert_eq!(fx.count("nums", "1 = 1").await, 0, "{k:?}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Task 13: a new table
+// ---------------------------------------------------------------------------------------
+
+const PEOPLE_CSV: &str = "name,qty,big,price,day,at\n\
+Ann,1,3000000000,12.50,2024-02-29,2024-01-01 10:00:00\n\
+Bob,\\N,-4,-3.25,2024-03-01,2024-01-02 11:30:00.5\n";
+
+impl Fx {
+    /// A request for the new table `table`: every field of the file under `names`, with
+    /// `types`.
+    fn new_request(&self, table: &str, names: &[&str], types: &[String], id_column: bool) -> ImportRequest {
+        ImportRequest {
+            options: utf8_commas(),
+            null_text: "\\N".into(),
+            target: ImportTarget::New {
+                object: self.obj(table),
+                columns: names
+                    .iter()
+                    .zip(types)
+                    .map(|(n, t)| NewColumn { name: (*n).into(), type_sql: t.clone() })
+                    .collect(),
+                id_column,
+            },
+            mapping: names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| ColumnMapping { column: (*n).into(), field: i })
+                .collect(),
+        }
+    }
+
+    async fn exists(&self, table: &str) -> bool {
+        match self.raw.table_info(&self.obj(table)).await {
+            Ok(_) => true,
+            Err(e) if e.kind == ErrorKind::NotFound => false,
+            Err(e) => panic!("{:?}: {e:?}", self.kind),
+        }
+    }
+}
+
+const PEOPLE: [&str; 6] = ["name", "qty", "big", "price", "day", "at"];
+
+#[tokio::test]
+async fn import_into_new_table_creates_and_fills() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        let pick = fx.pick_file("people.csv", PEOPLE_CSV.as_bytes()).await;
+        let expected: Vec<&str> = match k {
+            DriverKind::Postgres => vec!["text", "integer", "bigint", "numeric", "date", "timestamp"],
+            DriverKind::Sqlite => vec!["TEXT", "INTEGER", "INTEGER", "NUMERIC", "TEXT", "TEXT"],
+            _ => vec!["LONGTEXT", "INT", "BIGINT", "DECIMAL(4,2)", "DATE", "DATETIME(6)"],
+        };
+        assert_eq!(pick.preview.inferred, expected, "{k:?}");
+        let req = fx.new_request("people", &PEOPLE, &pick.preview.inferred, false);
+        let sql = import::sql_preview(&fx.mgr, &fx.ws, &pick.import_id, &req)
+            .await
+            .unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        assert!(sql[0].starts_with("CREATE TABLE"), "{k:?}: {sql:?}");
+        assert_eq!(sql.iter().any(|l| l.contains("DROP TABLE")), fx.mysql(), "{k:?}: {sql:?}");
+        assert!(!fx.exists("people").await, "{k:?}: the preview creates nothing");
+        let last = fx.import(&pick.import_id, req).await;
+        assert_eq!(finished_rows(k, &last), 2, "{k:?}");
+        let t = fx.q("people");
+        assert_eq!(
+            fx.rows(&format!("SELECT name, qty, big FROM {t} ORDER BY name")).await,
+            vec![
+                vec![Some("Ann".into()), Some("1".into()), Some("3000000000".into())],
+                vec![Some("Bob".into()), None, Some("-4".into())],
+            ],
+            "{k:?}"
+        );
+        for cond in ["price = 12.5 AND day = '2024-02-29'", "price = -3.25 AND qty IS NULL"] {
+            assert_eq!(fx.count("people", cond).await, 1, "{k:?}: {cond}");
+        }
+        let info = fx.raw.table_info(&fx.obj("people")).await.unwrap();
+        let types: Vec<String> = info.columns.iter().map(|c| c.type_name.to_lowercase()).collect();
+        assert_eq!(types.len(), 6, "{k:?}");
+        assert!(types[1].contains("int"), "{k:?}: {types:?}");
+        assert_eq!(info.row_key, None, "{k:?}: no id column asked");
+    }
+}
+
+#[tokio::test]
+async fn id_column_makes_the_table_editable() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        let pick = fx.pick_file("people.csv", PEOPLE_CSV.as_bytes()).await;
+        let text = fx.pick("text", "LONGTEXT", "TEXT").to_string();
+        let req = fx.new_request("people", &PEOPLE, &vec![text; 6], true);
+        assert_eq!(finished_rows(k, &fx.import(&pick.import_id, req).await), 2, "{k:?}");
+        let info = fx.raw.table_info(&fx.obj("people")).await.unwrap();
+        assert_eq!(info.row_key, Some(vec!["id".to_string()]), "{k:?}");
+        assert_eq!(info.columns[0].name, "id", "{k:?}");
+        assert_eq!(fx.count("people", "id IS NOT NULL").await, 2, "{k:?}");
+        // All text: the values exactly as written.
+        assert_eq!(fx.count("people", "price = '12.50'").await, 1, "{k:?}");
+    }
+}
+
+#[tokio::test]
+async fn new_table_rolled_back_on_error() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        let int = fx.pick("integer", "INT", "INTEGER").to_string();
+        let text = fx.pick("text", "LONGTEXT", "TEXT").to_string();
+        // A record the reader refuses (one field too many), on every engine.
+        let pick = fx.pick_file("bad.csv", b"a,b\n1,x\n2,y\n3,z,extra\n").await;
+        let req = fx.new_request("bad", &["a", "b"], &[int.clone(), text.clone()], true);
+        let (line, error) = failure(k, fx.import(&pick.import_id, req).await);
+        assert_eq!(line, Some(4), "{k:?}: {error:?}");
+        assert!(!fx.exists("bad").await, "{k:?}: the new table is gone");
+        assert_eq!(error.message.contains("was dropped"), fx.mysql(), "{k:?}: {}", error.message);
+        if fx.params.is_none() {
+            continue;
+        }
+        // A value the database refuses, after a full batch was written.
+        let mut csv = String::from("a,b\n");
+        for i in 1..=600 {
+            csv.push_str(&format!("{i},row\n"));
+        }
+        csv.push_str("3000000000,row\n");
+        let pick = fx.pick_file("big.csv", csv.as_bytes()).await;
+        let req = fx.new_request("big", &["a", "b"], &[int.clone(), text.clone()], false);
+        let (line, error) = failure(k, fx.import(&pick.import_id, req).await);
+        assert_eq!(line, Some(602), "{k:?}: {error:?}");
+        assert!(!fx.exists("big").await, "{k:?}: the new table is gone");
+        // The name is free again: a retry with a wider type works.
+        let req = fx.new_request("big", &["a", "b"], &[fx.pick("bigint", "BIGINT", "").to_string(), text.clone()], false);
+        assert_eq!(finished_rows(k, &fx.import(&pick.import_id, req).await), 601, "{k:?}");
+    }
+}
+
+#[tokio::test]
+async fn existing_name_is_refused() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        fx.create_nums().await;
+        fx.run(&format!("INSERT INTO {} (id, label) VALUES (7, 'kept')", fx.q("nums"))).await;
+        fx.run(&format!("CREATE VIEW {} AS SELECT id FROM {}", fx.q("v"), fx.q("nums"))).await;
+        let pick = fx.pick_file("nums.csv", b"id,label\n1,a\n").await;
+        let text = fx.pick("text", "LONGTEXT", "TEXT").to_string();
+        for name in ["nums", "v"] {
+            let req = fx.new_request(name, &["id", "label"], &[text.clone(), text.clone()], false);
+            let e = import::sql_preview(&fx.mgr, &fx.ws, &pick.import_id, &req).await.unwrap_err();
+            assert_eq!((e.kind, e.message.clone()), (ErrorKind::Invalid, format!("table {name} already exists")), "{k:?}");
+            let e = fx.start(&fx.ws, &pick.import_id, req, true).await.err().unwrap_or_else(|| panic!("{k:?}: refused"));
+            assert_eq!(e.message, format!("table {name} already exists"), "{k:?}");
+        }
+        assert_eq!(fx.mgr.transfers().running(&fx.ws), 0, "{k:?}");
+        assert_eq!(
+            fx.rows(&format!("SELECT id, label FROM {}", fx.q("nums"))).await,
+            vec![vec![Some("7".into()), Some("kept".into())]],
+            "{k:?}: no append, no replace"
+        );
+    }
+}
+
+#[tokio::test]
+async fn new_table_needs_confirmation_on_prod() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        let prod = fx.open_prod().await;
+        let pick = fx.pick_for(&prod, "p.csv", b"a\n1\n").await;
+        let text = fx.pick("text", "LONGTEXT", "TEXT").to_string();
+        let req = fx.new_request("p", &["a"], &[text], false);
+        let e = fx.start(&prod, &pick.import_id, req.clone(), false).await.err().unwrap_or_else(|| panic!("{k:?}: asks"));
+        assert_eq!(e.kind, ErrorKind::ConfirmationRequired, "{k:?}");
+        assert!(!fx.exists("p").await, "{k:?}: nothing created before the confirmation");
+        let sql = import::sql_preview(&fx.mgr, &prod, &pick.import_id, &req).await.unwrap();
+        assert!(sql[0].starts_with("CREATE TABLE"), "{k:?}: the confirmation shows the DDL");
+        let (_, mut rx) = fx.start(&prod, &pick.import_id, req, true).await.unwrap();
+        assert_eq!(finished_rows(k, &final_event(k, &mut rx).await), 1, "{k:?}");
+        assert!(fx.exists("p").await, "{k:?}");
+    }
+}
+
+#[tokio::test]
+async fn hostile_names_are_quoted_or_refused() {
+    for fx in all_fixtures().await {
+        let k = fx.kind;
+        let text = fx.pick("text", "LONGTEXT", "TEXT").to_string();
+        let table = "we\"ird`b[r]ack'; DROP TABLE x;--";
+        let cols = ["\"", "`", "select", "a]b", "it's"];
+        let pick = fx.pick_file("h.csv", b"h1,h2,h3,h4,h5\n1,2,3,4,5\n").await;
+        let req = fx.new_request(table, &cols, &vec![text.clone(); 5], false);
+        assert_eq!(finished_rows(k, &fx.import(&pick.import_id, req).await), 1, "{k:?}");
+        let info = fx.raw.table_info(&fx.obj(table)).await.unwrap_or_else(|e| panic!("{k:?}: {e:?}"));
+        assert_eq!(info.columns.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), cols, "{k:?}");
+        // Refused before anything: NUL, a name PostgreSQL would cut, a type that is not one.
+        let pick = fx.pick_file("h2.csv", b"a\n1\n").await;
+        for (name, col, ty) in [
+            ("t\0x", "a", text.as_str()),
+            ("t", "a\0", text.as_str()),
+            (&"x".repeat(256) as &str, "a", text.as_str()),
+            ("t", "a", "int DEFAULT 1"),
+            ("t", "a", "int) AS SELECT 1"),
+        ] {
+            let req = fx.new_request(name, &[col], &[ty.to_string()], false);
+            let e = fx.start(&fx.ws, &pick.import_id, req, false).await.err().unwrap_or_else(|| panic!("{k:?}: refused"));
+            assert_eq!(e.kind, ErrorKind::Invalid, "{k:?}: {name:.20} {col} {ty}: {e:?}");
+        }
+        assert!(!fx.exists("t").await, "{k:?}");
     }
 }
