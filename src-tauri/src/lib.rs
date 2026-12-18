@@ -40,7 +40,7 @@ use std::sync::Arc;
 use tauri::Manager;
 
 use crate::manager::SessionManager;
-use crate::secrets::KeyringSecretStore;
+use crate::secrets::os_keyring;
 use crate::setup_failure::{SetupError, Step};
 use crate::ssh::known_hosts::KnownHosts;
 use crate::store::ConnectionStore;
@@ -167,6 +167,11 @@ pub fn run() {
             commands::window_close,
             commands::transfer_cancel,
             commands::export_start,
+            commands::import_csv_pick,
+            commands::import_csv_preview,
+            commands::import_csv_sql_preview,
+            commands::import_csv_start,
+            commands::import_csv_discard,
             commands::update_status,
             commands::update_check,
             commands::update_download,
@@ -280,7 +285,7 @@ fn start(app: &mut tauri::App) -> Result<(), SetupError> {
         app: dir.join("known_hosts"),
     };
     app.manage(
-        SessionManager::new(Arc::new(store), Arc::new(KeyringSecretStore), known_hosts)
+        SessionManager::new(Arc::new(store), os_keyring(), known_hosts)
             .with_queries_dir(dir.join("queries"))
             // The daily keyring cleanup, after the first keyring use (`keyring_sweep`).
             .with_keyring_sweep(),

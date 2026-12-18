@@ -52,7 +52,11 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `dml.rs`: row changes from the grid (`RowChange` → UPDATE/INSERT/DELETE, display-only
   preview, full cell value statements); `Session::apply` runs them in one transaction
   (`apply_probed`: an UPDATE / DELETE that touched no row is probed there, a row still
-  present was skipped by a trigger or rule). SQLite rows whose key holds NULL are found
+  present was skipped by a trigger or rule; `apply_guarded`, #791: first thing in that
+  transaction the table is locked against DROP / ALTER where the engine allows and its
+  `TableInfo::identity` read again — PostgreSQL `pg_class.oid`, MySQL / MariaDB `CREATE_TIME`
+  plus the column list, SQLite the schema cookie — and a table that is not the one the tab
+  read is refused, `dml::TABLE_REPLACED`). SQLite rows whose key holds NULL are found
   by their rowid (`query::rowid_fallback`: pages select it, `TablePage.row_ids` hands it
   over apart from the columns).
   `processes.rs`: server processes (Process List) through the `Session` trait: `list`
@@ -84,7 +88,7 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   budget goes alone); reads only, cancellable, and a reader that goes away (channel or
   budget closed) stops the read on the server. SQLite text that is not valid UTF-8 stops the
   export (`Invalid`, naming the column, never the value) instead of becoming U+FFFD (#845).
-  `bulk.rs` + `Session::insert_batches` (file imports; no command reaches it yet): rows from
+  `bulk.rs` + `Session::insert_batches` (file imports, `transfer/import.rs`): rows from
   a bounded channel written by multi-row `INSERT`s in one transaction, all or nothing.
   Values are always bound parameters, names quoted (`sql.rs`), a NUL byte in a name
   refused; batches bounded in rows and bytes (`BulkBatcher`, enforced), statements by the
@@ -136,7 +140,14 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   (CSV reading), `export.rs` (export of a table, filtered grid, page or selected rows:
   `check` refuses before the dialog, the job reads in one read-only transaction on its own
   connection, always ends it, starts no statement once cancelled, and abandons the file
-  on any error or cancel; exactly one final event, even after a panic). No command takes a path: files are chosen in dialogs opened by Rust, and
+  on any error or cancel; exactly one final event, even after a panic), `import.rs` (CSV
+  import into an existing table: the picked file behind an id bound to its workspace and to
+  the database it was picked on (refused once the workspace switched), one running import per
+  pick, preview, the confirmation's SQL; the request checked and safe mode applied before any
+  job or connection, then one transaction on the job's own connection; a reader thread with a
+  one-batch channel; values an engine would silently change (rounding, ENUM / SET indexes,
+  fractional seconds, two-digit years, out-of-range SQLite integers), read from the column's
+  full type, refused with line and column). No command takes a path: files are chosen in dialogs opened by Rust, and
   requests use `deny_unknown_fields`. A table export or import runs on its own connection
   (`SessionManager::open_job_session`); closing a workspace cancels its jobs first.
 - `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,
@@ -226,8 +237,19 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   mode change goes through `restrict_mode` (open `O_NOFOLLOW`, then `fchmod`; a link is
   refused); no path-based `set_permissions` in app code (a source-scan test). No-ops
   for modes elsewhere (Windows ACLs).
-- `secrets.rs` — `SecretStore` trait, `KeyringSecretStore` (OS keyring),
-  `MemorySecretStore` (tests).
+- `secrets.rs` — `SecretStore` trait; the OS keyring (private `OsKeyring`) is reachable only
+  through `os_keyring()`, one `BoundedSecretStore` per process (#386): every call on its own
+  thread, the caller waiting at most `FIRST_CALL_TIMEOUT` (90 s: until an answer proved the
+  collection open, a successful set or a read that returned a value, again after a timeout,
+  and always on macOS, where each item can prompt) or `CALL_TIMEOUT` (15 s); `available()`,
+  reads of nothing, deletes and errors never shorten the limit. A timeout is a
+  `Secret` error marked `AppError::keyring` = `KeyringUnanswered::TimedOut` (a write may still
+  take effect: `store::save_connection` notes the id for the sweep); while it is unanswered,
+  new calls are refused at once (`NotTried`). A `set` that succeeds after its timeout is undone;
+  an undo that fails is remembered (in memory, until the app quits): the next call on that
+  entry removes it first, else a `get` says what the keyring holds and `read_previous` reads
+  it as `Unreadable`. Callers serialize same-entry calls with the identity lock.
+  `testing::GatedSecretStore` (tests): a store that blocks until opened. `MemorySecretStore` (tests).
 - `keyring_sweep.rs` (#850) — the daily keyring cleanup, a spawned task started by the manager after the
   first successful keyring use (`with_keyring_sweep`, `keyring_used`; a locked Linux collection
   would otherwise open an unbounded unlock prompt), delete only (never a read: a read can prompt on macOS), best effort, bounded
