@@ -52,7 +52,11 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `dml.rs`: row changes from the grid (`RowChange` → UPDATE/INSERT/DELETE, display-only
   preview, full cell value statements); `Session::apply` runs them in one transaction
   (`apply_probed`: an UPDATE / DELETE that touched no row is probed there, a row still
-  present was skipped by a trigger or rule). SQLite rows whose key holds NULL are found
+  present was skipped by a trigger or rule; `apply_guarded`, #791: first thing in that
+  transaction the table is locked against DROP / ALTER where the engine allows and its
+  `TableInfo::identity` read again — PostgreSQL `pg_class.oid`, MySQL / MariaDB `CREATE_TIME`
+  plus the column list, SQLite the schema cookie — and a table that is not the one the tab
+  read is refused, `dml::TABLE_REPLACED`). SQLite rows whose key holds NULL are found
   by their rowid (`query::rowid_fallback`: pages select it, `TablePage.row_ids` hands it
   over apart from the columns).
   `processes.rs`: server processes (Process List) through the `Session` trait: `list`
@@ -105,12 +109,17 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   them, `HostKeyAlias`, the app file the only one written; a changed key names its
   `<file>:<line>`, shown to the user, never logged), MongoDB's loopback end of a tunnel (`socks.rs`), the
   SSH agent a tunnel authenticates with (`agent.rs`: `SSH_AUTH_SOCK` on Unix; on Windows
-  `SSH_AUTH_SOCK` when it names a pipe, the OpenSSH agent pipe, then Pageant; an agent only
-  ever falls back to another agent, never to a password or a key file).
+  `SSH_AUTH_SOCK` when it names a pipe, then the OpenSSH agent pipe, then Pageant's pipe
+  (`pageant.rs`: its per-user name computed as PuTTY does; the old window-message transport
+  is never used), each pipe's server checked before use (`pipe_owner_rule`: the user,
+  Administrators or SYSTEM, the user only for Pageant; a refusal ends the search, #455);
+  each agent request bounded, `tunnel::AGENT_REQUEST_TIMEOUT`; an agent only ever falls
+  back to another agent, never to a password or a key file).
   `acl.rs`: on Windows the config and every `Include`d file must pass OpenSSH for Windows'
   owner / ACL rule (owner the user, Administrators or SYSTEM; no write for any other
   trustee), read through the opened handle with `windows-sys`; the decision is plain data,
-  tested everywhere (#839).
+  tested everywhere (#839). It also reads who serves an agent pipe (`pipe_server`: owner
+  of the pipe object, user of the server process when readable).
   A tunnel is never a forwarder on a local port (#151, see "Loopback listeners").
 - `relay.rs` — the connections to a server that the app opens itself (`Route`: over TCP
   to count the bytes, or on an SSH channel) and the one-connection relay MySQL needs
@@ -218,8 +227,19 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   mode change goes through `restrict_mode` (open `O_NOFOLLOW`, then `fchmod`; a link is
   refused); no path-based `set_permissions` in app code (a source-scan test). No-ops
   for modes elsewhere (Windows ACLs).
-- `secrets.rs` — `SecretStore` trait, `KeyringSecretStore` (OS keyring),
-  `MemorySecretStore` (tests).
+- `secrets.rs` — `SecretStore` trait; the OS keyring (private `OsKeyring`) is reachable only
+  through `os_keyring()`, one `BoundedSecretStore` per process (#386): every call on its own
+  thread, the caller waiting at most `FIRST_CALL_TIMEOUT` (90 s: until an answer proved the
+  collection open, a successful set or a read that returned a value, again after a timeout,
+  and always on macOS, where each item can prompt) or `CALL_TIMEOUT` (15 s); `available()`,
+  reads of nothing, deletes and errors never shorten the limit. A timeout is a
+  `Secret` error marked `AppError::keyring` = `KeyringUnanswered::TimedOut` (a write may still
+  take effect: `store::save_connection` notes the id for the sweep); while it is unanswered,
+  new calls are refused at once (`NotTried`). A `set` that succeeds after its timeout is undone;
+  an undo that fails is remembered (in memory, until the app quits): the next call on that
+  entry removes it first, else a `get` says what the keyring holds and `read_previous` reads
+  it as `Unreadable`. Callers serialize same-entry calls with the identity lock.
+  `testing::GatedSecretStore` (tests): a store that blocks until opened. `MemorySecretStore` (tests).
 - `keyring_sweep.rs` (#850) — the daily keyring cleanup, a spawned task started by the manager after the
   first successful keyring use (`with_keyring_sweep`, `keyring_used`; a locked Linux collection
   would otherwise open an unbounded unlock prompt), delete only (never a read: a read can prompt on macOS), best effort, bounded

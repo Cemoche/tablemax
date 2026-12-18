@@ -4,8 +4,10 @@ name: SSH agent
 # Windows: the OpenSSH agent service (its named pipe). The macOS half (ssh-agent,
 # SSH_AUTH_SOCK) is in the macos job of portability.yml, so that it takes no
 # macOS runner of its own (5 for the whole account).
-# Pageant is not tested here (no PuTTY on the runners): its place in the order is a unit
-# test, a real try is a manual check.
+# Pageant is not tested here (no PuTTY on the runners): its pipe name and its place in the
+# order are unit tests, a real try is a manual check. The check of who serves an agent pipe
+# runs against the real service here (its pipe must pass) and against pipes this process
+# creates in the lib unit tests of the "Rust tests on Windows" job (ssh::agent).
 #
 # When it runs: only on pull requests that touch the agent code (src-tauri/src/ssh), its
 # test, the Rust dependencies or this file, and by hand. Later, its steps fold into the
