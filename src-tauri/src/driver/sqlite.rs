@@ -248,16 +248,31 @@ fn read_rows(
 }
 
 /// The transaction of `apply` (see the module docs); `probes` as in `apply_probed`.
+///
+/// With a `guard` (`Session::apply_guarded`), the table's identity ([`identity`]) is read
+/// once `BEGIN IMMEDIATE` holds the database's write lock: no other connection can change
+/// its schema until the transaction ends, so nothing is left between the check and the
+/// changes.
 fn apply_tx(
     c: &Connection,
     stmts: &[Statement],
     expect_one: &[bool],
     probes: &[Option<Statement>],
+    guard: Option<&dml::TableGuard>,
 ) -> AppResult<ApplyOutcome> {
     let rollback = || {
         let _ = c.execute_batch("ROLLBACK");
     };
     c.execute_batch("BEGIN IMMEDIATE").map_err(map_err)?;
+    if let Some(guard) = guard {
+        let schema = guard.object.schema.as_deref().unwrap_or("main");
+        let checked = identity(c, schema)
+            .and_then(|found| dml::check_identity(Dialect::Sqlite, guard, Some(&found)));
+        if let Err(e) = checked {
+            rollback();
+            return dml::lost_before_sending(e);
+        }
+    }
     let mut affected = Vec::with_capacity(stmts.len());
     for (i, stmt) in stmts.iter().enumerate() {
         let result = c
@@ -335,6 +350,9 @@ fn primary_key_of(c: &Connection, schema: &str, table: &str) -> AppResult<Vec<St
 
 fn table_info_of(c: &Connection, schema: &str, name: &str) -> AppResult<TableInfo> {
     let (kind, _) = object_of(c, schema, name)?;
+    // Before the rest: a schema change between this and the reads below makes the metadata
+    // newer than the identity, never older (a commit is then refused, never let through).
+    let identity = identity(c, schema)?;
     let without_rowid: bool = c
         .query_row(
             "SELECT wr FROM pragma_table_list WHERE schema = ?1 AND name = ?2",
@@ -547,7 +565,27 @@ fn table_info_of(c: &Connection, schema: &str, name: &str) -> AppResult<TableInf
         row_key,
         has_rowid,
         order_key: Vec::new(),
+        identity: Some(identity),
     })
+}
+
+/// The identity of a table of `schema` (`TableInfo::identity`, #791): the schema cookie of
+/// that database (`PRAGMA schema_version`). SQLite keeps nothing that tells a table from one
+/// created again under the same name: `sqlite_schema` holds its name, its `CREATE` text and
+/// its root page, and a table dropped and created again with the same text usually gets
+/// the same root page back (from the free list), while `VACUUM` renumbers root pages of
+/// tables that did not change. The cookie moves with every schema change of the database
+/// file (`VACUUM` included), so it is exact for a re-created table and strict for the
+/// rest: any `CREATE`, `DROP`, `ALTER` or `VACUUM` in that database between the read and
+/// the commit refuses the commit, whichever table it touched.
+fn identity(c: &Connection, schema: &str) -> AppResult<String> {
+    let sql = format!(
+        "PRAGMA {}.schema_version",
+        quote_ident(Dialect::Sqlite, schema)
+    );
+    c.query_row(&sql, [], |r| r.get::<_, i64>(0))
+        .map(|v| v.to_string())
+        .map_err(map_err)
 }
 
 /// The foreign keys of schema `schema` (this table's own included: a self-reference) whose
@@ -1216,6 +1254,44 @@ impl SessionBase for SqliteSession {
     }
 }
 
+impl SqliteSession {
+    /// `Session::apply_probed`, and with a `guard` `Session::apply_guarded` ([`apply_tx`]).
+    async fn apply_checked(
+        &self,
+        stmts: &[Statement],
+        expect_one: &[bool],
+        probes: &[Option<Statement>],
+        guard: Option<&dml::TableGuard>,
+    ) -> AppResult<ApplyOutcome> {
+        dml::check_apply_args(stmts, expect_one)?;
+        let (stmts, expect_one, probes) = (stmts.to_vec(), expect_one.to_vec(), probes.to_vec());
+        let guard = guard.cloned();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut held = conn
+                .lock()
+                .map_err(|_| AppError::new(ErrorKind::ConnectionLost, "connection poisoned"))?;
+            let Some(c) = held.as_ref() else {
+                return Err(AppError::new(ErrorKind::ConnectionLost, "session closed"));
+            };
+            let out = apply_tx(c, &stmts, &expect_one, &probes, guard.as_ref());
+            // Still inside the transaction (the ROLLBACK failed): close the connection,
+            // which rolls it back, rather than leave it open on the session.
+            if !c.is_autocommit() {
+                drop(held.take());
+            }
+            out
+        })
+        .await
+        // The task panicked (or was stopped) somewhere in the transaction: whether the
+        // COMMIT ran is unknown, the commit-failure model's `Connection` /
+        // `COMMIT_INTERRUPTED`, never "failed, nothing written". The connection's lock is
+        // poisoned by the panic: every later call on this session is `ConnectionLost`, and
+        // dropping the session rolls back a transaction still open.
+        .map_err(|_| AppError::new(ErrorKind::Connection, dml::COMMIT_INTERRUPTED))?
+    }
+}
+
 #[async_trait]
 impl Session for SqliteSession {
     fn dialect(&self) -> Dialect {
@@ -1264,31 +1340,18 @@ impl Session for SqliteSession {
         expect_one: &[bool],
         probes: &[Option<Statement>],
     ) -> AppResult<ApplyOutcome> {
-        dml::check_apply_args(stmts, expect_one)?;
-        let (stmts, expect_one, probes) = (stmts.to_vec(), expect_one.to_vec(), probes.to_vec());
-        let conn = self.conn.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut guard = conn
-                .lock()
-                .map_err(|_| AppError::new(ErrorKind::ConnectionLost, "connection poisoned"))?;
-            let Some(c) = guard.as_ref() else {
-                return Err(AppError::new(ErrorKind::ConnectionLost, "session closed"));
-            };
-            let out = apply_tx(c, &stmts, &expect_one, &probes);
-            // Still inside the transaction (the ROLLBACK failed): close the connection,
-            // which rolls it back, rather than leave it open on the session.
-            if !c.is_autocommit() {
-                drop(guard.take());
-            }
-            out
-        })
-        .await
-        // The task panicked (or was stopped) somewhere in the transaction: whether the
-        // COMMIT ran is unknown, the commit-failure model's `Connection` /
-        // `COMMIT_INTERRUPTED`, never "failed, nothing written". The connection's lock is
-        // poisoned by the panic: every later call on this session is `ConnectionLost`, and
-        // dropping the session rolls back a transaction still open.
-        .map_err(|_| AppError::new(ErrorKind::Connection, dml::COMMIT_INTERRUPTED))?
+        self.apply_checked(stmts, expect_one, probes, None).await
+    }
+
+    async fn apply_guarded(
+        &self,
+        stmts: &[Statement],
+        expect_one: &[bool],
+        probes: &[Option<Statement>],
+        guard: &dml::TableGuard,
+    ) -> AppResult<ApplyOutcome> {
+        self.apply_checked(stmts, expect_one, probes, Some(guard))
+            .await
     }
 
     async fn table_info(&self, obj: &ObjectRef) -> AppResult<TableInfo> {
@@ -1296,6 +1359,16 @@ impl Session for SqliteSession {
         let name = obj.name.clone();
         self.with_conn(move |c| table_info_of(c, &schema, &name))
             .await
+    }
+
+    async fn table_identity(&self, obj: &ObjectRef) -> AppResult<Option<String>> {
+        let schema = obj.schema.clone().unwrap_or_else(|| "main".into());
+        let name = obj.name.clone();
+        self.with_conn(move |c| {
+            object_of(c, &schema, &name)?;
+            identity(c, &schema).map(Some)
+        })
+        .await
     }
 
     async fn table_ddl(&self, obj: &ObjectRef) -> AppResult<String> {

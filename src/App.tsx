@@ -31,6 +31,7 @@ import { QueryTabConnectConfirm } from "./features/workspace/QueryTabConnectConf
 import { ReconnectConfirm } from "./features/workspace/ReconnectConfirm";
 import { ConfirmDialog } from "./features/workspace/ConfirmDialog";
 import { WorkspaceView } from "./features/workspace/WorkspaceView";
+import { TransferDialogs } from "./features/transfer/TransferDialogs";
 import { strings } from "./lib/strings";
 import type { AppError, ConnectionConfig } from "./lib/types";
 import { tabStops } from "./lib/useModalFocus";
@@ -423,6 +424,7 @@ function App() {
       <UpdateQuestion />
       <UpdateDialog />
       {importDialog && <ImportDialog onClose={() => setImportDialog(false)} />}
+      <TransferDialogs />
       <ReconnectConfirm />
       <QueryTabConnectConfirm />
       {discardAsk && (
