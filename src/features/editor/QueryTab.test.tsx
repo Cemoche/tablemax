@@ -944,9 +944,9 @@ test("toolbar_actions_and_shortcuts: limit, Beautify and Run Current ⌄ act and
   expect(limitButton()).toHaveFocus();
 });
 
-test("the toolbar is 36 px high, under the tab", async () => {
+test("the toolbar is 36 px high at least, under the tab (it wraps taller only in a pane too narrow for one row, #899)", async () => {
   await setup("select 1");
-  expect(screen.getByRole("toolbar", { name: strings.query.toolbarLabel })).toHaveClass("h-9");
+  expect(screen.getByRole("toolbar", { name: strings.query.toolbarLabel })).toHaveClass("min-h-9");
 });
 
 test("results_tabs_data_message: Data for rows, Message for statements without rows, errors and cancels", async () => {
@@ -1446,4 +1446,29 @@ test("a confirmed run keeps the statements as written for a later export", async
   expect(useQueryRuns.getState().runs.t1.statements).toEqual(["select * from t LIMIT 50", "delete from t"]);
   expect(useQueryRuns.getState().runs.t1.written).toEqual(["select * from t", "delete from t"]);
   act(() => resolveExec());
+});
+
+test("narrow_toolbar: under 32rem of the bar Beautify, Save and Run Current show their icon and keep their name (#899)", async () => {
+  await setup("select 1");
+  const toolbar = screen.getByRole("toolbar", { name: strings.query.toolbarLabel });
+  // The bar's own width decides (a split pane is narrow in a wide window), not the window's;
+  // narrower than the icons need, it wraps instead of sticking out of the pane.
+  expect(toolbar).toHaveClass("@container/sqlbar", "flex-wrap");
+  for (const [name, hint] of [
+    [strings.query.beautify, strings.query.beautifyHint],
+    [strings.savedQueries.save, strings.savedQueries.saveHint],
+    [strings.query.runCurrent, strings.query.runCurrentHint],
+  ]) {
+    const button = within(toolbar).getByRole("button", { name });
+    // The name stays the label (visually hidden when narrow), the tooltip stays too.
+    expect(button).toHaveAccessibleName(name);
+    expect(button).toHaveAttribute("data-tooltip", hint);
+    expect(within(button).getByText(name)).toHaveClass("@max-[32rem]/sqlbar:sr-only");
+    const icon = button.querySelector("svg");
+    expect(icon).not.toBeNull();
+    expect(icon).toHaveAttribute("aria-hidden", "true");
+  }
+  // Save's icon exists only for the narrow form: hidden while wide, shown when narrow.
+  const saveIcon = within(toolbar).getByRole("button", { name: strings.savedQueries.save }).querySelector("svg");
+  expect(saveIcon).toHaveClass("hidden", "@max-[32rem]/sqlbar:block");
 });
