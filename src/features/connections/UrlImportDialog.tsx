@@ -1,5 +1,5 @@
 import { Eye } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 import { importConnectionUrl } from "../../lib/connectionUrl";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
@@ -38,20 +38,10 @@ export function UrlImportDialog({
 }: Props) {
   const [text, setText] = useState("");
   const ref = useRef<HTMLFormElement>(null);
-  useModalFocus(ref);
+  useModalFocus(ref, undefined, onCancel);
   // Masked by default: a pasted URL may carry user:password@. Local state: it dies with the dialog.
   const [revealed, setRevealed] = useState(false);
   const fieldId = useId();
-  useEffect(() => {
-    // Taken (preventDefault): the connection form behind does not close on the same press.
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.preventDefault();
-      onCancel();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onCancel]);
 
   const parsed = useMemo(() => {
     if (!text.trim()) return null;
