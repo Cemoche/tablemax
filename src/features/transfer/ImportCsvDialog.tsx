@@ -5,7 +5,7 @@ import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
 import { tip, tipIfCut } from "../../lib/tooltip";
 import type { CsvPick, CsvPreview, CsvReadOptions, ImportRequest, ObjectRef, TransferEvent } from "../../lib/types";
-import { useModalFocus } from "../../lib/useModalFocus";
+import { isTopModal, useModalFocus } from "../../lib/useModalFocus";
 import { useChrome } from "../../stores/chrome";
 import { type ImportDialogRequest, transferListener, useTransfers } from "../../stores/transfers";
 import { useWorkspaces } from "../../stores/workspaces";
@@ -130,7 +130,7 @@ function PickFailed({ message, onClose }: { message: string; onClose: () => void
   const ref = useRef<HTMLDivElement>(null);
   useModalFocus(ref);
   const titleId = useId();
-  useEscape(onClose, () => false);
+  useEscape(onClose, () => false, ref);
   return (
     <div className="fixed inset-0 z-modal flex items-center justify-center bg-bg/70">
       <div
@@ -157,7 +157,7 @@ function PickFailed({ message, onClose }: { message: string; onClose: () => void
 }
 
 /** Escape closes, unless `held()` (a start in flight, a question on top that answers it). */
-function useEscape(close: () => void, held: () => boolean) {
+function useEscape(close: () => void, held: () => boolean, root: React.RefObject<Element | null>) {
   const closeRef = useRef(close);
   closeRef.current = close;
   const heldRef = useRef(held);
@@ -165,6 +165,8 @@ function useEscape(close: () => void, held: () => boolean) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      // A dialog above this one answers Escape first.
+      if (!isTopModal(root.current)) return;
       e.preventDefault();
       e.stopPropagation();
       if (!e.repeat && !heldRef.current()) closeRef.current();
@@ -175,16 +177,19 @@ function useEscape(close: () => void, held: () => boolean) {
 }
 
 /** The tabs open on `object` in the workspace (the ones an import into it must reload). */
-function reloadTabsOf(workspaceId: string, object: ObjectRef) {
+function reloadTabsOf(workspaceId: string, object: ObjectRef, database: string | null) {
   const w = useWorkspaces.getState().workspaces.find((x) => x.id === workspaceId);
   if (!w) return;
   for (const t of w.tabs) {
     if (t.kind !== "table" || t.object.name !== object.name || (t.object.schema ?? null) !== (object.schema ?? null))
       continue;
-    if (t.database !== undefined && t.database !== w.database) continue;
+    if (t.database !== undefined && t.database !== database) continue;
     useChrome.getState().requestReload(t.id);
   }
 }
+
+/** The option value of a table: schema and name, so same-named tables of two schemas stay apart. */
+const tableKey = (o: ObjectRef) => JSON.stringify([o.schema ?? null, o.name]);
 
 const headersKey = (p: CsvPreview) => JSON.stringify(p.headers);
 
@@ -203,7 +208,8 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
   const importId = pick.importId;
   const workspace = useWorkspaces((s) => s.workspaces.find((w) => w.id === workspaceId));
   const env = useLiveEnv(workspace ?? NO_WORKSPACE);
-  const schema = workspace?.currentSchema ?? request.object?.schema ?? null;
+  // The table asked for decides the schema listed (a tab on audit.orders while public is current).
+  const schema = request.object ? request.object.schema : (workspace?.currentSchema ?? null);
   const live = useRef(true);
   useEffect(() => {
     live.current = true;
@@ -268,7 +274,7 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
         const found = list.filter((o) => o.kind === "table").map((o) => ({ schema: o.schema, name: o.name }));
         // The table asked for stays offered even when it is not in the listed schema.
         const asked = request.object;
-        if (asked && !found.some((t) => t.name === asked.name)) found.unshift(asked);
+        if (asked && !found.some((t) => tableKey(t) === tableKey(asked))) found.unshift(asked);
         setTables(found);
       },
       (e: unknown) => {
@@ -289,7 +295,11 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
     let stale = false;
     ipc.tableInfo(workspaceId, target, false).then(
       (info) => {
-        if (!stale) setColumns(info.columns.map((c) => ({ name: c.name, generated: c.generated })));
+        if (!stale) setColumns(info.columns.map((c) => ({
+              name: c.name,
+              generated: c.generated,
+              required: !c.generated && c.nullable === false && c.default === null && !c.autoIncrement,
+            })));
       },
       (e: unknown) => {
         if (!stale) setColumnsError(S.columnsFailed(toAppError(e).message));
@@ -337,7 +347,7 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
   const busy = useRef(false);
   const confirmingRef = useRef(false);
   confirmingRef.current = confirming !== null;
-  useEscape(onClose, () => busy.current || confirmingRef.current);
+  useEscape(onClose, () => busy.current || confirmingRef.current, ref);
 
   // Import unmounts when the job starts: focus goes to the progress section; back on the form
   // after a failure, to Import.
@@ -349,7 +359,16 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
   }, [showProgress, ended !== null]);
 
   /** Why Import is off, said under the preview (a read error is said where it happened). */
-  const reason = target === null ? S.noTarget : mappedCount === 0 && columns !== null ? S.noColumns : null;
+  const mappedColumns = new Set(mapping);
+  const missing = (columns ?? []).filter((c) => c.required && !mappedColumns.has(c.name)).map((c) => visibleName(c.name));
+  const reason =
+    target === null
+      ? S.noTarget
+      : mappedCount === 0 && columns !== null
+        ? S.noColumns
+        : missing.length > 0
+          ? S.requiredUnmapped(missing)
+          : null;
   const ready = reason === null && columns !== null && !columnsError && !previewError && !reading;
 
   const buildRequest = (object: ObjectRef): ImportRequest => ({
@@ -365,13 +384,15 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
     setStarting(true);
     setError(null);
     const object = target;
+    // The database the import runs on: a switch while it runs must not change the tabs reloaded.
+    const database = useWorkspaces.getState().workspaces.find((x) => x.id === workspaceId)?.database ?? null;
     const req = buildRequest(object);
     const name = cutText(visibleName(object.name), 120);
     const listener = transferListener();
     const onEvent = (e: TransferEvent) => {
       listener.onEvent(e);
       // The rows are in: the tabs on the table show them (even with the window closed).
-      if (e.event === "finished") reloadTabsOf(workspaceId, object);
+      if (e.event === "finished") reloadTabsOf(workspaceId, object, database);
     };
     ipc.importCsvStart(workspaceId, importId, req, onEvent, confirmed).then(
       (started) => {
@@ -448,12 +469,12 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
                   id={`${id}-target`}
                   className={wideSelect}
                   autoFocus
-                  value={target?.name ?? ""}
-                  onChange={(e) => setTarget(tables?.find((t) => t.name === e.target.value) ?? null)}
+                  value={target ? tableKey(target) : ""}
+                  onChange={(e) => setTarget(tables?.find((t) => tableKey(t) === e.target.value) ?? null)}
                 >
                   <option value="">{tables === null ? S.loadingTables : S.chooseTable}</option>
                   {(tables ?? []).map((t) => (
-                    <option key={`${t.schema ?? ""}.${t.name}`} value={t.name}>
+                    <option key={tableKey(t)} value={tableKey(t)}>
                       {visibleName(t.name)}
                     </option>
                   ))}
@@ -529,7 +550,11 @@ function ImportWindow({ request, pick, onClose, onHandOff }: WindowProps) {
                     type="checkbox"
                     className={check}
                     checked={options.header}
-                    onChange={(e) => setOption({ header: e.target.checked })}
+                    onChange={(e) => {
+                      // Without a header the fields are column_1…n: only the position can match them.
+                      if (!e.target.checked) setMatchMode("position");
+                      setOption({ header: e.target.checked });
+                    }}
                   />
                   {S.header}
                 </label>

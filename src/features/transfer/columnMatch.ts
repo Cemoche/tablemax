@@ -2,6 +2,8 @@
 export interface MatchColumn {
   name: string;
   generated: boolean;
+  /** NOT NULL, no default and not auto-increment: an insert without it is refused. */
+  required?: boolean;
 }
 
 /** One target per file field: a column name, or null (Do not import). */

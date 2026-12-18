@@ -7,7 +7,22 @@ import type { CsvPick, CsvPreview, ImportRequest, ObjectRef, TableInfo, Transfer
 import { useChrome } from "../../stores/chrome";
 import { type ImportDialogRequest, __resetTransfersForTests, useTransfers } from "../../stores/transfers";
 import { type Workspace, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
+import { useRef } from "react";
+import { useModalFocus } from "../../lib/useModalFocus";
 import { ImportCsvDialog } from "./ImportCsvDialog";
+
+/** The option value of a table of the list (schema and name). */
+const key = (o: ObjectRef) => JSON.stringify([o.schema, o.name]);
+
+function Above() {
+  const ref = useRef<HTMLDivElement>(null);
+  useModalFocus(ref);
+  return (
+    <div ref={ref} role="dialog" aria-modal="true" aria-label="above">
+      <button type="button">inside</button>
+    </div>
+  );
+}
 
 vi.mock("../../lib/ipc");
 
@@ -155,7 +170,7 @@ test("preview_and_detected_options", async () => {
   expect(screen.getByText("orders-2026.csv")).toBeInTheDocument();
   // The tables of the schema (no view), the one asked for preselected.
   const target = screen.getByLabelText(S.target);
-  expect(target).toHaveValue("orders");
+  expect(target).toHaveValue(key(orders));
   expect(within(target).queryByRole("option", { name: "active_orders" })).toBeNull();
   expect(ipc.objectsList).toHaveBeenCalledWith("w", "public");
   // The preview: read-only text, the fields matched by name (generated columns never offered).
@@ -417,4 +432,96 @@ test("without a preselected table the window asks for one", async () => {
   await waitFor(() => expect(screen.getByLabelText(S.fieldTarget("ID"))).toHaveValue("id"));
   await user.click(screen.getByRole("button", { name: S.import }));
   expect(sent().target).toEqual({ kind: "existing", object: users });
+});
+
+const requiredInfo = (object: ObjectRef = orders): TableInfo => {
+  const base = info(object) as unknown as { columns: Record<string, unknown>[] };
+  const col = (name: string, over: Record<string, unknown>) => ({
+    name,
+    generated: false,
+    nullable: true,
+    default: null,
+    autoIncrement: false,
+    ...over,
+  });
+  return {
+    ...base,
+    columns: [
+      col("id", { nullable: false, autoIncrement: true }),
+      col("name", {}),
+      col("total", {}),
+      col("note", { nullable: false }),
+      col("created", { nullable: false, default: "now()" }),
+    ],
+  } as unknown as TableInfo;
+};
+
+test("a required column left unmapped is said and Import is off", async () => {
+  const user = userEvent.setup();
+  started();
+  vi.mocked(ipc.tableInfo).mockImplementation(async (_w, o) => requiredInfo(o));
+  await opened();
+  expect(screen.getByText(S.requiredUnmapped(["note"]))).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: S.import }));
+  expect(ipc.importCsvStart).not.toHaveBeenCalled();
+  // Mapping it clears the warning; auto-increment and defaulted columns never warned.
+  await user.selectOptions(screen.getByLabelText(S.fieldTarget("Total")), "note");
+  expect(screen.queryByText(S.requiredUnmapped(["note"]))).toBeNull();
+  await user.click(screen.getByRole("button", { name: S.import }));
+  expect(ipc.importCsvStart).toHaveBeenCalledTimes(1);
+});
+
+test("Escape closes only the top dialog", async () => {
+  const user = userEvent.setup();
+  const { onClose, view } = await opened();
+  view.rerender(
+    <>
+      <ImportCsvDialog request={{ workspaceId: "w", object: orders }} onClose={onClose} />
+      <Above />
+    </>,
+  );
+  await user.keyboard("{Escape}");
+  expect(onClose).not.toHaveBeenCalled();
+});
+
+test("unchecking Header matches by position", async () => {
+  const user = userEvent.setup();
+  await opened();
+  vi.mocked(ipc.importCsvPreview).mockResolvedValue(
+    preview({
+      options: { delimiter: ";", quote: '"', encoding: "windows1252", header: false },
+      headers: ["column_1", "column_2", "column_3"],
+    }),
+  );
+  await user.click(screen.getByLabelText(S.header));
+  expect(screen.getByRole("radio", { name: S.matchByPosition })).toBeChecked();
+  await waitFor(() => expect(screen.getByLabelText(S.fieldTarget("column_1"))).toHaveValue("id"));
+  expect(screen.getByLabelText(S.fieldTarget("column_2"))).toHaveValue("name");
+});
+
+test("a tab on another schema lists and targets that schema", async () => {
+  const user = userEvent.setup();
+  started();
+  const audit = { schema: "audit", name: "orders" };
+  vi.mocked(ipc.objectsList).mockImplementation(async (_w, schema) => [
+    { schema: schema ?? null, name: "orders", kind: "table" },
+  ]);
+  await opened({ workspaceId: "w", object: audit });
+  expect(ipc.objectsList).toHaveBeenCalledWith("w", "audit");
+  expect(ipc.tableInfo).toHaveBeenCalledWith("w", audit, false);
+  expect(screen.getByLabelText(S.target)).toHaveValue(key(audit));
+  await user.click(screen.getByRole("button", { name: S.import }));
+  expect(sent().target).toEqual({ kind: "existing", object: audit });
+});
+
+test("the tabs reloaded are those of the database the import started on", async () => {
+  const user = userEvent.setup();
+  const h = started();
+  await opened();
+  await user.click(screen.getByRole("button", { name: S.import }));
+  await screen.findByRole("button", { name: T.runInBackground });
+  // The database is switched while the import runs in the background.
+  useWorkspaces.setState({ workspaces: [workspace({ database: "other" })] });
+  act(() => h.emit({ event: "finished", data: { rows: 2, bytes: 40, notes: [] } }));
+  expect(useChrome.getState().reloads.t1).toBe(1);
 });

@@ -3252,6 +3252,11 @@ export const strings = {
       previewFailed: (message: string) => `Could not read the file: ${message}`,
       noColumns: "Choose a column for at least one field.",
       noTarget: "Choose the table to import into.",
+      /** Required columns (NOT NULL, no default, not auto-increment) that no field goes to: the insert would be refused. */
+      requiredUnmapped: (names: string[]) =>
+        names.length === 1
+          ? `Column ${names[0]} is required and not mapped`
+          : `Columns ${names.join(", ")} are required and not mapped`,
       unsupported: "This connection cannot import CSV files.",
       import: "Import",
       importHint: "Import every row in one transaction: all or nothing",
