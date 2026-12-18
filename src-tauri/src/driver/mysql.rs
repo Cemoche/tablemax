@@ -226,6 +226,8 @@ struct MySession {
     structure_editing: bool,
     /// What the handshake negotiated (#612), see [`open_session_conn`].
     tls: TlsState,
+    /// `Session::server_identity`, read once at connect ([`read_server_identity`], #790).
+    server: Option<String>,
 }
 
 struct MyCanceller {
@@ -756,6 +758,7 @@ async fn open_session(p: &ConnectParams) -> AppResult<MySession> {
     };
     let conn_id = conn.id();
     let version = version.unwrap_or_default();
+    let server = read_server_identity(&mut conn, version.contains("MariaDB")).await;
     let (modes, unsafe_charset) = match read_session_modes(&mut conn).await {
         Ok(v) => v,
         Err(e) => {
@@ -789,7 +792,45 @@ async fn open_session(p: &ConnectParams) -> AppResult<MySession> {
         }),
         version,
         tls,
+        server,
     })
+}
+
+/// The server identity of a session (`Session::server_identity`, #790), read once at
+/// connect, never failing it:
+/// - MySQL: `@@global.server_uuid`, drawn on the first start of a data directory and kept in
+///   its `auto.cnf`: another server or a container replaced with a new data directory has
+///   another one, while a container recreated on the same volume keeps it. A copy of the
+///   data directory with its `auto.cnf` (a cloned volume, a restored file backup) keeps it
+///   too, and is not told apart;
+/// - MariaDB, which has no `server_uuid`: `@@global.server_id` and `@@global.port`. Not the
+///   host name: it is the machine's (in Docker the container id), so recreating a container
+///   on the same volume, restarting a pod or renaming a VM would refuse as "another server"
+///   although the data is the same. The trade-off: `server_id` is 1 unless replication sets
+///   it, so two MariaDB servers on the same port usually read alike and are told apart only
+///   where replication gave them different `server_id`s; the table identity (#791:
+///   `CREATE_TIME` and the columns) still refuses a table that is not the one read;
+/// - either query refused (a MySQL-compatible engine without them): the other one, else
+///   `None` (tabs bound on such a session are only compared with sessions that read none
+///   either; the saved connection's own target check, #768, still applies).
+///
+/// Failover and proxies: a replica has its own `server_uuid` (MySQL) or, in a replication
+/// setup, its own `server_id` (MariaDB), so a tab bound on the primary is refused after a
+/// failover, through MySQL Router or not. A proxy that moves transactions between backends
+/// (ProxySQL) is not seen: the identity is read once, on the backend that served the
+/// connect.
+async fn read_server_identity(conn: &mut Conn, mariadb: bool) -> Option<String> {
+    const MYSQL: &str = "SELECT @@global.server_uuid";
+    const MARIADB: &str =
+        "SELECT CONCAT_WS(':', @@global.server_id, @@global.port)";
+    let order = if mariadb { [MARIADB, MYSQL] } else { [MYSQL, MARIADB] };
+    for sql in order {
+        if let Ok(Some(found)) = query_first_string(conn, sql).await {
+            let engine = if sql == MYSQL { "mysql:uuid" } else { "mariadb:id-port" };
+            return Some(dml::server_identity_of(&format!("{engine}:{found}")));
+        }
+    }
+    None
 }
 
 /// One significant token of the multi-statement lexer: whitespace and comments are not
@@ -2559,7 +2600,11 @@ impl MySession {
     /// in a transaction keeps until the transaction ends: a `DROP`, a `RENAME` or an `ALTER`
     /// waits for the commit from then on, so the identity read after it is the one of the
     /// table the changes will reach. A table gone by then is refused the same way.
-    async fn check_table(conn: &mut Conn, guard: &dml::TableGuard) -> AppResult<()> {
+    async fn check_table(
+        conn: &mut Conn,
+        guard: &dml::TableGuard,
+        server: Option<&str>,
+    ) -> AppResult<()> {
         let live = |e: MyError| map_err(&e, true);
         let lock = format!(
             "SELECT 1 FROM {} LIMIT 0",
@@ -2569,7 +2614,7 @@ impl MySession {
             let e = live(e);
             // ER_BAD_DB_ERROR, ER_NO_SUCH_TABLE.
             if matches!(e.code, Some(1049 | 1146)) {
-                return dml::check_identity(Dialect::MySql, guard, None);
+                return dml::check_identity(Dialect::MySql, guard, server, None);
             }
             return Err(e);
         }
@@ -2581,7 +2626,7 @@ impl MySession {
             .exec(IDENTITY_SQL, (at.0, at.1, at.0, at.1))
             .await
             .map_err(live)?;
-        dml::check_identity(Dialect::MySql, guard, identity_of_rows(rows).as_deref())
+        dml::check_identity(Dialect::MySql, guard, server, identity_of_rows(rows).as_deref())
     }
 
     /// `apply_on` between `START TRANSACTION` and `COMMIT` / `ROLLBACK`, both sent with
@@ -2604,7 +2649,7 @@ impl MySession {
             return dml::lost_before_sending(e);
         }
         if let Some(guard) = guard {
-            let mut checked = Self::check_table(conn, guard).await;
+            let mut checked = Self::check_table(conn, guard, self.server.as_deref()).await;
             if checked.is_ok() && self.canceller.requested_seq.load(Ordering::SeqCst) == my_seq {
                 checked = Err(AppError::new(ErrorKind::Cancelled, "query cancelled"));
             }
@@ -4547,7 +4592,10 @@ impl Session for MySession {
         // let through).
         let (kind, engine, created) = self.kind_of(&db, &obj.name).await?;
         let (columns, counted) = self.columns_of(&db, &obj.name).await?;
-        let identity = Some(identity_of(created.as_deref(), &counted));
+        let identity = Some(dml::bind_server(
+            self.server.as_deref(),
+            &identity_of(created.as_deref(), &counted),
+        ));
         let indexes = self.indexes_of(&db, &obj.name).await?;
         let primary_key = indexes
             .iter()
@@ -4594,13 +4642,17 @@ impl Session for MySession {
         })
     }
 
+    fn server_identity(&self) -> Option<&str> {
+        self.server.as_deref()
+    }
+
     async fn table_identity(&self, obj: &ObjectRef) -> AppResult<Option<String>> {
         let db = self.database_of(obj).await?;
         let rows: Vec<IdentityRow> = self
             .exec_rows(IDENTITY_SQL, (db.as_str(), obj.name.as_str(), db.as_str(), obj.name.as_str()))
             .await?;
         match identity_of_rows(rows) {
-            Some(identity) => Ok(Some(identity)),
+            Some(identity) => Ok(Some(dml::bind_server(self.server.as_deref(), &identity))),
             None => Err(object_not_found(&db, &obj.name)),
         }
     }
