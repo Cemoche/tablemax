@@ -29,7 +29,9 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   typed `_id` — each with a `maxTimeMS` and cancellable per collection; `info.rs`: collection
   structure (statistics, indexes, validation, options, view pipeline) and database
   statistics, fixed reads only; `explain.rs`: the explain of a page, one `explain` command;
-  `export.rs`: the documents of a query to JSON / CSV for `transfer/documents.rs`).
+  `export.rs`: the documents of a query to JSON / CSV for `transfer/documents.rs`; a
+  cancelled export also sends `killSessions` of its own session, the one command besides
+  its `find`, #912).
   `mod.rs`: `connect_mongo`
   runs `hello` and `buildInfo` on one explicit session kept out of the session pool until the
   connect is over (a refused server then gets no `endSessions`), under a time bound, and
