@@ -214,12 +214,14 @@ test("engine_read_only_reason_wins: without gridEditing the engine reason comes 
 });
 
 test("sql_capabilities_keep_existing_reasons: with gridEditing the view, then the key, then nothing", () => {
-  for (const dialect of ["postgres", "mySql", "sqlite", "sqlServer"] as const) {
+  for (const dialect of ["postgres", "mySql", "sqlite"] as const) {
     const caps = sqlCapabilities(dialect);
     expect(readOnlyReason(tableInfo(), caps)).toBeNull();
     expect(readOnlyReason(tableInfo({ kind: "view", rowKey: null, primaryKey: [] }), caps)).toBe(strings.grid.readOnlyView);
     expect(readOnlyReason(tableInfo({ rowKey: null, primaryKey: [] }), caps)).toBe(strings.grid.readOnlyNoKey);
   }
+  // SQL Server has no row edits until Task 13 of its plan: the engine reason.
+  expect(readOnlyReason(tableInfo(), sqlCapabilities("sqlServer"))).toBe(engine);
   expect(readOnlyReason(null, sql)).toBeNull();
 });
 
