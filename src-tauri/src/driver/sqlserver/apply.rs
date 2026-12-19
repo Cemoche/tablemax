@@ -40,20 +40,23 @@
 //!
 //! First thing in the transaction, before any change, the table is locked against `DROP` and
 //! `ALTER` (both need a schema modification lock, `Sch-M`, which waits for every other lock
-//! on the table) until the transaction ends, then its identity (`meta.rs`: `object_id` plus
-//! `create_date`) is read again:
+//! on the table, intent locks included) until the transaction ends, then its identity
+//! (`meta.rs`: `object_id` plus `create_date`) is read again:
 //!
-//! - `SELECT TOP (1) … WITH (REPEATABLEREAD, READPAST)` reads one row that no other
-//!   transaction holds (`READPAST`: a locked first row does not make every commit wait
-//!   for it): its shared row lock and the intent-shared lock on the table above it are
-//!   held until the transaction ends. Other sessions can still read and write every other
-//!   row; a write to that one row waits for the commit.
-//! - When that read finds no row (an empty table, every row locked by others or hidden by
-//!   row-level security), nothing would be held: `SELECT TOP (1) … WITH (TABLOCK, UPDLOCK,
-//!   HOLDLOCK)` takes an exclusive lock on the whole table instead (SQL Server turns a
-//!   table-level `UPDLOCK` into `X`), held until the transaction ends. Two commits on an
-//!   empty table then wait for each other instead of deadlocking; meanwhile other sessions'
-//!   reads wait too, except under row versioning (`READ_COMMITTED_SNAPSHOT`).
+//! `SELECT TOP (1) … WITH (REPEATABLEREAD, READPAST)` reads at most one row that no other
+//! transaction holds (`READPAST`: a locked first row does not make every commit wait for
+//! it). `REPEATABLEREAD` keeps every lock of that read until the transaction ends: the
+//! intent-shared (`IS`) lock on the table, which is taken and kept even when the read finds
+//! no row (an empty table, every row locked by others or hidden by row-level security), and
+//! the shared lock of the row it read, if any. Other sessions can still read and write every
+//! other row; a write to that one row waits for the commit.
+//!
+//! Nothing stronger is taken on an empty table (#949): an earlier version then added
+//! `WITH (TABLOCK, UPDLOCK, HOLDLOCK)`, an `X` table lock, on top of the `IS` already held.
+//! Two commits that both passed the first read each held an `IS` and asked to convert it to
+//! `X`, which is incompatible with the other's `IS`: a conversion deadlock (error 1205).
+//! `IS` is compatible with the `IS` / `IX` of other commits, so two commits on an empty
+//! table neither wait for each other nor deadlock in the guard.
 //!
 //! What it misses: a change the identity does not cover (`meta.rs`, "Table identity": a
 //! constraint, a default, a trigger, an index) passes, and the statements then run against
@@ -106,7 +109,6 @@ pub fn guard_sql(guard: &TableGuard) -> (String, Vec<crate::driver::query::SqlPa
     let sql = format!(
         "DECLARE @tablemax_guard int; \
          SELECT TOP (1) @tablemax_guard = 1 FROM {table} WITH (REPEATABLEREAD, READPAST); \
-         IF @@ROWCOUNT = 0 SELECT TOP (1) @tablemax_guard = 1 FROM {table} WITH (TABLOCK, UPDLOCK, HOLDLOCK); \
          {object_sql}"
     );
     (sql, params)
@@ -360,7 +362,9 @@ mod tests {
         };
         let (sql, params) = guard_sql(&guard);
         assert!(sql.contains("FROM [s]]x].[t] WITH (REPEATABLEREAD, READPAST)"), "{sql}");
-        assert!(sql.contains("FROM [s]]x].[t] WITH (TABLOCK, UPDLOCK, HOLDLOCK)"), "{sql}");
+        // #949: no second, stronger table lock (its conversion from the read's IS deadlocked).
+        assert_eq!(sql.matches("FROM [s]]x].[t]").count(), 1, "{sql}");
+        assert!(!sql.contains("TABLOCK") && !sql.contains("UPDLOCK"), "{sql}");
         assert!(sql.ends_with(meta::OBJECT_SQL), "{sql}");
         assert_eq!(
             params,
