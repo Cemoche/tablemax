@@ -764,6 +764,69 @@ export const strings = {
     exportFailed: (message: string) => `Could not prepare the export: ${message}`,
     clipboardUnavailable: "the clipboard is not available",
   },
+  /**
+   * Truncate… and Drop… of a table in the sidebar (plan 2026-12-08 structure editing, Task 16):
+   * the menu entries and their dialog. Names given as arguments are already made visible
+   * (`shownName`).
+   */
+  tableActions: {
+    menu: { truncate: "Truncate…", drop: "Drop…" },
+    title: { truncate: "Truncate table", drop: "Drop table" },
+    intro: {
+      truncate: (table: string) => `Every row of ${table} is deleted. The table, its columns and its indexes stay.`,
+      drop: (table: string) =>
+        `The table ${table} is deleted, with every row, index and trigger it has. This cannot be undone.`,
+    },
+    connection: (connection: string, tag: string) => `Connection ${connection} · ${tag}`,
+    optionsLabel: "Options",
+    options: {
+      cascade: "Cascade",
+      restartIdentity: "Restart identity",
+      resetAutoincrement: "Reset AUTOINCREMENT",
+    },
+    sqlLabel: "SQL that will run",
+    previewLoading: "Preparing the SQL…",
+    previewFailed: (message: string) => `Could not prepare the SQL: ${message}`,
+    tableUnread: (message: string) => `Could not read the table: ${message}`,
+    notesLabel: "What else happens",
+    notes: {
+      cascadeTruncate:
+        "Cascade: every table with a foreign key to this one is emptied too, and the tables that reference those, and so on. They are not listed here.",
+      cascadeDrop:
+        "Cascade: every object that depends on this table is dropped too (views, foreign keys of other tables, child tables…). They are not listed here.",
+      autoIncrementReset: "The AUTO_INCREMENT counter starts again from its first value.",
+      deleteTriggersSkipped: "No ON DELETE trigger runs for the deleted rows.",
+      deleteTriggersFire:
+        "SQLite deletes the rows one by one: the table's DELETE triggers run, and the ON DELETE actions of foreign keys that reference it apply.",
+      referencedBy: (tables: string) =>
+        `Foreign keys of these tables reference it: their ON DELETE actions apply when foreign keys are enforced, otherwise their rows are left pointing at nothing: ${tables}`,
+      viewsBroken: (names: string) => `These views use the table and fail once it is gone: ${names}`,
+    },
+    typeName: (table: string) => `Type ${table} to confirm`,
+    typeNameLabel: "Table name to confirm",
+    pendingChanges: "A tab of this table has pending changes: commit or discard them first.",
+    safeModeQuestion: (tag: string, mode: string) =>
+      `This connection is tagged ${tag} and its safe mode asks to confirm writes (${mode}). Press Run again to run it.`,
+    run: { truncate: "Truncate", drop: "Drop" },
+    runOn: (tag: string) => `Run on ${tag}`,
+    running: "Running…",
+    cancel: "Cancel",
+    stop: "Stop",
+    cancelled: "Stopped: nothing was changed.",
+    tableChanged: "The table changed since this SQL was prepared, so nothing ran. Review the new SQL, then run again.",
+    tableReplaced:
+      "The table was dropped and created again, or changed, since this window read it: nothing ran. Close this window and open it again.",
+    databaseStructureChanged:
+      "The database's structure changed since this window read the table: nothing ran. Close this window and open it again.",
+    serverChanged:
+      "The connection now reaches another server or database file than the one this window read the table on: nothing ran.",
+    serverRestarted:
+      "The server restarted, or the connection reaches another server, since this window read the table: nothing ran. Close this window and open it again.",
+    tableNotIdentified: "The table could not be identified: nothing ran. Close this window and open it again.",
+    failed: (message: string) => `The statement failed: ${message}`,
+    outcomeUnknown: (message: string) => `The connection failed while the statement ran: ${message}`,
+    unknownError: "unknown error",
+  },
   /** The Items tab of a key-value workspace (Redis plan, Task 8): databases and the key tree. */
   keySidebar: {
     label: "Keys",

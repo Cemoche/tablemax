@@ -382,6 +382,36 @@ test("export_entry_for_tables_and_views", async () => {
   expect(useTransfers.getState().dialog).toBeNull();
 });
 
+test("menu_offers_truncate_and_drop_for_tables_with_the_capability", async () => {
+  const T = strings.tableActions.menu;
+  // Off on every engine today: the default menu has neither entry.
+  let view = render(<ObjectSidebar workspace={workspace} />);
+  let menu = await openMenu(/orders/);
+  expect(within(menu).queryByRole("menuitem", { name: T.truncate })).toBeNull();
+  expect(within(menu).queryByRole("menuitem", { name: T.drop })).toBeNull();
+  view.unmount();
+
+  const editing = { ...workspace, capabilities: { ...sqlCapabilities("postgres"), structureEditing: true } };
+  useWorkspaces.setState({ workspaces: [editing] });
+  vi.mocked(ipc.tableInfo).mockResolvedValue({ identity: "oid:1" } as never);
+  vi.mocked(ipc.tableActionPreview).mockResolvedValue({ statements: ['DROP TABLE "public"."orders"'], transactional: true, notes: [] });
+  view = render(<ObjectSidebar workspace={editing} />);
+  // A view or a function gets neither.
+  menu = await openMenu(/active_users/);
+  expect(within(menu).queryByRole("menuitem", { name: T.drop })).toBeNull();
+  fireEvent.keyDown(menu, { key: "Escape" });
+  menu = await openMenu(/orders/);
+  const labels = within(menu).getAllByRole("menuitem").map((i) => i.getAttribute("aria-label") ?? i.textContent);
+  expect(labels.slice(-3)).toEqual([T.truncate, T.drop, M.refresh]);
+  await userEvent.click(within(menu).getByRole("menuitem", { name: T.drop }));
+  const dialog = await screen.findByRole("dialog", { name: strings.tableActions.title.drop });
+  expect(await within(dialog).findByText('DROP TABLE "public"."orders"')).toBeInTheDocument();
+  expect(ipc.tableActionPreview).toHaveBeenCalledWith("w1", null, null, { schema: "public", name: "orders" }, { kind: "drop" });
+  await userEvent.click(within(dialog).getByRole("button", { name: strings.tableActions.cancel }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  view.unmount();
+});
+
 test("import_entry_for_editable_tables_only", async () => {
   __resetTransfersForTests();
   // A table of a connection that imports: the CSV import window, the table preselected.

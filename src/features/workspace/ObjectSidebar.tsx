@@ -22,6 +22,7 @@ import { collectionTip, tipLabel, useStatsTip } from "../documents/statsTip";
 import { type TreeApi, treeRowHeight, useVirtualTree } from "../sidebar/virtualTree";
 import { StatusText } from "../chrome/StatusText";
 import { exportSupported, importSupported } from "../transfer/exportSupport";
+import { TableActionDialog, type TableActionKind } from "../structure/TableActionDialog";
 import { useSyncRef } from "../../lib/useSyncRef";
 
 export { type TreeApi, treeRowHeight };
@@ -96,6 +97,8 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
   useSyncRef(menuRef, menu);
   /** The row last clicked; until another tab is shown, it wins over the active tab's object. */
   const [selected, setSelected] = useState<string | null>(null);
+  /** The open Truncate… / Drop… dialog (structure editing, Task 16). */
+  const [tableAction, setTableAction] = useState<{ object: DbObject; kind: TableActionKind } | null>(null);
   const tree = useRef<TreeApi | null>(null);
   /** Counts the Export… requests: a late table_info reply of an older one is dropped. */
   const exportRequest = useRef(0);
@@ -406,6 +409,13 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
         : []),
       copyName,
       ...(scripts.length > 0 ? [{ heading: S.menu.copyScriptAs }, ...scripts] : []),
+      // Structure editing (Task 16): a table only, where the engine edits structure.
+      ...(caps.structureEditing && o.kind === "table" && workspace.dialect !== null
+        ? [
+            { label: strings.tableActions.menu.truncate, run: () => setTableAction({ object: o, kind: "truncate" }) },
+            { label: strings.tableActions.menu.drop, run: () => setTableAction({ object: o, kind: "drop" }) },
+          ]
+        : []),
       refreshItem,
     ];
   };
@@ -463,6 +473,15 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
             const { entry, row } = menu;
             restoreFocusOnClose(reason, () => tree.current?.focusKey(entryKey(entry), row), pressed);
           }}
+        />
+      )}
+      {tableAction && workspace.dialect !== null && (
+        <TableActionDialog
+          workspaceId={id}
+          object={{ schema: tableAction.object.schema, name: tableAction.object.name }}
+          kind={tableAction.kind}
+          dialect={workspace.dialect}
+          onClose={() => setTableAction(null)}
         />
       )}
     </section>
