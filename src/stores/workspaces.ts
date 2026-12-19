@@ -375,6 +375,12 @@ interface WorkspacesState {
    */
   closeTabs: (wsId: string, tabIds: string[]) => void;
   /**
+   * Closes every table tab of the workspace that shows `object`, in either pane (the table was
+   * dropped: plan 2026-12-08 structure editing, Task 16). Same rules as `closeTabs`: a tab with
+   * pending changes asks first, a tab whose commit runs stays.
+   */
+  closeTableTabs: (wsId: string, object: ObjectRef) => void;
+  /**
    * Renames a tab to `title` trimmed; false (and nothing changes) when that is empty, or for
    * a board tab (named after its board, which is renamed in the board list).
    */
@@ -1804,6 +1810,12 @@ export const useWorkspaces = create<WorkspacesState>((set, get) => {
     },
 
     closeTabs: (wsId, tabIds) => closeTabsAsking(wsId, tabIds),
+    closeTableTabs: (wsId, object) => {
+      const ws = get().workspaces.find((w) => w.id === wsId);
+      if (!ws) return;
+      const ids = ws.tabs.filter((t) => t.kind === "table" && sameObject(t.object, object)).map((t) => t.id);
+      if (ids.length > 0) closeTabsAsking(wsId, ids);
+    },
 
     renameTab: (wsId, tabId, title) => {
       const name = title.trim();
