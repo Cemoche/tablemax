@@ -1113,6 +1113,50 @@ async fn cancel_while_waiting_for_the_lock_changes_nothing() {
     }
 }
 
+/// #560 gate 8: the session's own `statement_timeout` stops the commit with the same
+/// SQLSTATE as a cancel (57014), but no cancel was sent: a refusal that is not applied,
+/// never `Cancelled`, and the session clean.
+#[tokio::test]
+async fn statement_timeout_is_not_reported_as_a_cancel() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, v int)",
+            db.q("t")
+        ))
+        .await;
+        db.exec(&format!("INSERT INTO {} VALUES (1, 1)", db.q("t")))
+            .await;
+        let before = db.snapshot("t").await;
+        let writer = connect_postgres(&db.params).await.unwrap();
+        writer.execute("BEGIN").await.unwrap();
+        writer
+            .execute(&format!(
+                "SELECT v FROM {} WHERE id = 1 FOR UPDATE",
+                db.q("t")
+            ))
+            .await
+            .unwrap();
+        let s = db.editing_session().await;
+        let (ctx, plan) = db.plan_on(&*s, "t", &upgrading_ops()).await.unwrap();
+        // Shorter than the lock bound: the timeout fires while the commit waits for it.
+        s.execute("SET statement_timeout = '300ms'").await.unwrap();
+        let o = tokio::time::timeout(WAIT, s.apply_ddl(&ctx, &plan))
+            .await
+            .expect("the timeout is bounded")
+            .expect("a timeout is an outcome, not an error");
+        assert!(!o.applied, "{o:?}");
+        let e = o.error.unwrap();
+        assert_eq!(e.kind, ErrorKind::Query, "{e:?}");
+        assert!(e.message.contains("statement_timeout"), "{}", e.message);
+        s.execute("RESET statement_timeout").await.unwrap();
+        assert_clean(&*s, "after the timeout").await;
+        writer.execute("ROLLBACK").await.unwrap();
+        assert_eq!(db.snapshot("t").await, before);
+        s.close().await.unwrap();
+    }
+}
+
 /// A cancel at any moment of a commit: rolled back and `Cancelled`, or the `COMMIT` went
 /// through and the commit is applied. Never `Cancelled` with the change made, never
 /// applied with nothing changed, and the session clean either way.

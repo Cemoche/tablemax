@@ -1868,20 +1868,42 @@ async fn failed(
             Err(_) => Err(AppError::new(ErrorKind::Connection, CANCEL_UNREAD)),
         },
         ErrorKind::Cancelled => Ok(not_applied(k, done, cancelled())),
+        _ => Ok(not_applied(k, done, server_refusal(code, err, done))),
+    }
+}
+
+/// Said after the server's text of a statement refused for a privilege (1142
+/// ER_TABLEACCESS_DENIED, 1044 ER_DBACCESS_DENIED, 1227 ER_SPECIFIC_ACCESS_DENIED).
+pub(crate) const DDL_PRIVILEGE: &str =
+    "Changing the structure of a table takes the ALTER privilege on it (DROP to truncate or drop it).";
+/// Said after the server's text of a statement stopped by the server's time limit (3024
+/// ER_QUERY_TIMEOUT, MySQL `max_execution_time`; 1969 ER_STATEMENT_TIMEOUT, MariaDB
+/// `max_statement_time`): no cancel of this app, a limit of the session or the account.
+pub(crate) const DDL_TIME_LIMIT: &str =
+    "The server's time limit for a statement stopped it (max_execution_time / max_statement_time): no cancel was sent from this app.";
+
+/// A statement the server refused (`code`: its error number, `done`: statements applied
+/// before it), as the outcome reports it (#560 gate 8): the lock wait bound
+/// ([`TABLE_IN_USE`]), a privilege, the server's time limit; any other refusal is the
+/// server's text, bounded.
+fn server_refusal(code: Option<u16>, err: AppError, done: usize) -> AppError {
+    let with = |hint: &str| {
+        let e = bounded(err.clone());
+        AppError::new(ErrorKind::Query, format!("{}\n{hint}", e.message))
+    };
+    match code {
         // ER_LOCK_WAIT_TIMEOUT: the metadata lock did not come within the bound.
-        _ if code == Some(1205) => Ok(not_applied(
-            k,
-            done,
-            AppError::new(
-                ErrorKind::Query,
-                if done == 0 {
-                    TABLE_IN_USE
-                } else {
-                    TABLE_IN_USE_PARTIAL
-                },
-            ),
-        )),
-        _ => Ok(not_applied(k, done, bounded(err))),
+        Some(1205) => AppError::new(
+            ErrorKind::Query,
+            if done == 0 {
+                TABLE_IN_USE
+            } else {
+                TABLE_IN_USE_PARTIAL
+            },
+        ),
+        Some(1142 | 1044 | 1227) => with(DDL_PRIVILEGE),
+        Some(3024 | 1969) => with(DDL_TIME_LIMIT),
+        _ => bounded(err),
     }
 }
 
@@ -1889,6 +1911,30 @@ async fn failed(
 mod tests {
     use super::*;
     use crate::driver::meta::{ColumnInfo, IndexInfo};
+
+    /// #560 gate 8: refusals by error number.
+    #[test]
+    fn refusals_are_told_apart_by_error_number() {
+        let server = |code: u16| AppError::new(ErrorKind::Query, "server text").with_code(code);
+        let r = server_refusal(Some(1205), server(1205), 0);
+        assert_eq!((r.kind, r.message.as_str()), (ErrorKind::Query, TABLE_IN_USE));
+        assert_eq!(server_refusal(Some(1205), server(1205), 1).message, TABLE_IN_USE_PARTIAL);
+        for code in [1142, 1044, 1227] {
+            let r = server_refusal(Some(code), server(code), 0);
+            assert_eq!(r.kind, ErrorKind::Query);
+            assert_eq!(r.message, format!("server text\n{DDL_PRIVILEGE}"), "{code}");
+        }
+        for code in [3024, 1969] {
+            let r = server_refusal(Some(code), server(code), 0);
+            assert_eq!(r.message, format!("server text\n{DDL_TIME_LIMIT}"), "{code}");
+        }
+        let long = AppError::new(ErrorKind::Query, "x".repeat(MAX_ERROR_CHARS + 50));
+        let r = server_refusal(Some(1142), long, 0);
+        assert!(r.message.ends_with(DDL_PRIVILEGE));
+        assert!(r.message.chars().count() <= MAX_ERROR_CHARS + 2 + DDL_PRIVILEGE.len());
+        assert_eq!(server_refusal(Some(1064), server(1064), 0).message, "server text");
+        assert_eq!(server_refusal(None, server(1), 0).message, "server text");
+    }
 
     /// MySQL 8.4's `SHOW CREATE TABLE` of a table with most column attributes.
     const MYSQL_CREATE: &str = r"CREATE TABLE `t` (
