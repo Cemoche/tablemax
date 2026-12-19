@@ -11,24 +11,37 @@
 //!
 //! **The commit** ([`apply`]) runs on one hold of the connection, nothing else on it:
 //! 1. checks before anything is sent (`Invalid`): a SQLite context of a table, a
-//!    transactional plan with statements, each statement starting with a keyword the
-//!    generator writes (`CREATE`, `DROP`, `ALTER`, `INSERT`, `DELETE`: never a pragma,
-//!    transaction control, `ATTACH` or `VACUUM`); no transaction open on the session
-//!    ([`DDL_TX_OPEN`]); `writable_schema` off;
+//!    transactional plan with statements, each of a shape the generator writes for this
+//!    table and this kind of plan ([`shape_refusal`]: a direct plan only `ALTER TABLE` of
+//!    the table and `CREATE` / `DROP INDEX` in its schema; a rebuild also the drops and
+//!    re-creations of dependents, the temporary table, the `sqlite_sequence` copy and
+//!    `DROP TABLE` of the table itself — never a pragma, transaction control, `ATTACH`,
+//!    `VACUUM` or another table); no transaction open on the session ([`DDL_TX_OPEN`]);
+//!    `writable_schema` off;
 //! 2. the pragmas read (`foreign_keys`, `legacy_alter_table`, `busy_timeout`); a rebuild
 //!    with foreign keys on turns them off and reads them back (0, or nothing starts);
 //!    `legacy_alter_table` off; `busy_timeout` = `ddl::ddl_lock_timeout_secs` (the wait for
 //!    another connection's write lock is bounded);
 //! 3. `BEGIN IMMEDIATE` (the database's write lock: no other connection changes the schema
-//!    until the end), then the context is read again, the file identity included, and must
-//!    equal the one the plan was written from (`ddl::plan` is a pure function of it):
-//!    otherwise [`STRUCTURE_CHANGED`], rolled back, nothing run. The AUTOINCREMENT counter
-//!    is left out of that comparison (writers move it; the plan copies the
-//!    `sqlite_sequence` row in SQL and never reads it);
+//!    until the end), then the file identity of the session's path is read (a `stat`, never
+//!    an open: #790; read only now, since another program may replace the file while we
+//!    wait for its lock) and the context is read again; both must equal what the plan was
+//!    written from (`ddl::plan` is a pure function of the context): otherwise
+//!    [`STRUCTURE_CHANGED`], rolled back, nothing run. The AUTOINCREMENT counter is left
+//!    out of that comparison (writers move it; the plan copies the `sqlite_sequence` row in
+//!    SQL and never reads it). A rebuild is also refused while a TEMP trigger of this
+//!    connection is on the table (`temp.sqlite_schema`): the `DROP TABLE` would drop it
+//!    without a word, and it is not in the context;
 //! 4. each statement prepared alone (`prepare` refuses a second statement), none may
-//!    return a row; the first refusal is the outcome `{ applied: false, failed_index }`;
-//! 5. a rebuild: `PRAGMA "<schema>".foreign_key_check`, any row (in any table of the
-//!    schema) fails the commit, the message naming up to five of them;
+//!    return a row; the first refusal is the outcome `{ applied: false, failed_index }`
+//!    (a `RENAME` that fails on a view or trigger that was already broken says so);
+//! 5. a rebuild: `PRAGMA "<schema>".foreign_key_check("<t>")` of the table under its
+//!    final name (its own keys, self-references included) and of each table whose keys
+//!    reference it (`SqliteContext::referenced_by`, checked under the lock): any row fails
+//!    the commit, the message naming up to five of them. Targeted, not the whole schema:
+//!    an old orphan of an unrelated table does not block the commit, and the check does not
+//!    scan every child of the schema under the write lock. A violation that was already
+//!    there between these tables does fail it (fails closed);
 //! 6. `COMMIT`;
 //! 7. on every path: `ROLLBACK` while a transaction is open, then `busy_timeout`,
 //!    `legacy_alter_table` and `foreign_keys` set back to what step 2 read (never a fixed
@@ -39,16 +52,22 @@
 //! An interrupt (`canceller()`, `changes_cancel`) stops the running statement: everything
 //! is rolled back and the result is `Cancelled`. Once `COMMIT` went through, the result
 //! is the applied outcome whatever came after.
+//!
+//! A rebuild drops and re-creates every trigger that names the table, those of other
+//! tables included: SQLite fires the triggers of one event in an order of its own (the most
+//! recently created first, in practice), so the relative order of a re-created trigger
+//! and one left in place may change.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OptionalExtension};
 
-use super::{map_err, table_info_of};
+use super::{file_identity, map_err, table_info_of};
 use crate::driver::dml;
 use crate::driver::retry::{INTERRUPTED_BOUND, INTERRUPTED_PAUSE, OTHER_FAILURES};
 use crate::driver::ddl::sqlite::{
-    DependentKind, SqliteContext, SqliteDependent, SqliteReference,
+    DependentKind, SqliteContext, SqliteDependent, SqliteReference, TEMP_SUFFIX,
 };
 use crate::driver::ddl::{
     self, DDL_TX_OPEN, DdlContext, DdlPlan, DialectContext, STRUCTURE_CHANGED, StructureOutcome,
@@ -60,8 +79,6 @@ use crate::error::{AppError, AppResult, ErrorKind};
 /// How many rows of `foreign_key_check` a failed rebuild names.
 const VIOLATIONS_SHOWN: usize = 5;
 
-/// The first keywords of the statements `ddl::sqlite::plan` writes.
-const PLAN_KEYWORDS: [&str; 5] = ["CREATE", "DROP", "ALTER", "INSERT", "DELETE"];
 
 fn q(name: &str) -> String {
     quote_ident(Dialect::Sqlite, name)
@@ -192,20 +209,88 @@ fn check_plan(ctx: &DdlContext, plan: &DdlPlan) -> AppResult<()> {
     if plan.statements.is_empty() {
         return Err(invalid("nothing to change"));
     }
+    let schema = ctx.info.object.schema.as_deref().unwrap_or("main");
     for (i, sql) in plan.statements.iter().enumerate() {
-        let word: String = sql
-            .trim_start()
-            .chars()
-            .take_while(char::is_ascii_alphabetic)
-            .collect::<String>()
-            .to_ascii_uppercase();
-        if !PLAN_KEYWORDS.contains(&word.as_str()) {
-            return Err(invalid(format!(
-                "statement {i}: not a statement of a structure commit"
-            )));
+        if let Some(why) = shape_refusal(sql, plan.rebuild, schema, &ctx.info.object.name) {
+            return Err(invalid(format!("statement {i}: {why}")));
         }
     }
     Ok(())
+}
+
+/// Why `sql` is not a statement `ddl::sqlite::plan` writes for table `table` of `schema`
+/// in a plan that rebuilds it (`rebuild`) or not; `None` when it is one. Prefixes as the
+/// generator writes them (names quoted, keywords upper case); the stored SQL of a
+/// re-created dependent is only known by its head: `CREATE [TEMP] [UNIQUE] INDEX | VIEW |
+/// TRIGGER` (its text comes from the context, which is checked under the lock).
+fn shape_refusal(sql: &str, rebuild: bool, schema: &str, table: &str) -> Option<&'static str> {
+    let s = q(schema);
+    let t = q(table);
+    let target = format!("{s}.{t}");
+    let tmp = format!("{s}.{}{TEMP_SUFFIX}", &t[..t.len() - 1]);
+    let starts = |prefix: String| sql.starts_with(&prefix);
+    let either = starts(format!("ALTER TABLE {target} "))
+        || starts(format!("DROP INDEX {s}."))
+        || starts(format!("CREATE INDEX {s}."))
+        || starts(format!("CREATE UNIQUE INDEX {s}."));
+    if either {
+        return None;
+    }
+    if !rebuild {
+        return Some("not a statement of a structure commit without rebuild");
+    }
+    let rebuild_only = starts(format!("DROP TRIGGER {s}."))
+        || starts(format!("DROP VIEW {s}."))
+        || starts(format!("CREATE TABLE {tmp}"))
+        || starts(format!("INSERT OR ABORT INTO {tmp}"))
+        || starts(format!("ALTER TABLE {tmp}"))
+        || starts(format!("DELETE FROM {s}.\"sqlite_sequence\" WHERE name = "))
+        || starts(format!("INSERT INTO {s}.\"sqlite_sequence\" (name, seq) SELECT "))
+        || sql == format!("DROP TABLE {target}")
+        || recreated_dependent(sql);
+    if rebuild_only {
+        None
+    } else {
+        Some("not a statement of a table rebuild")
+    }
+}
+
+/// Whether `sql` starts as the stored SQL of an index, view or trigger does.
+fn recreated_dependent(sql: &str) -> bool {
+    let mut words = sql
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_uppercase);
+    if words.next().as_deref() != Some("CREATE") {
+        return false;
+    }
+    let mut word = words.next();
+    if matches!(word.as_deref(), Some("TEMP" | "TEMPORARY")) {
+        word = words.next();
+    }
+    if word.as_deref() == Some("UNIQUE") {
+        return words.next().as_deref() == Some("INDEX");
+    }
+    matches!(word.as_deref(), Some("INDEX" | "VIEW" | "TRIGGER"))
+}
+
+/// The name the table has once `plan` ran: the target of its last `ALTER TABLE <table>
+/// RENAME TO "<name>"`, else its name now.
+fn final_name(plan: &DdlPlan, schema: &str, table: &str) -> String {
+    let prefix = format!("ALTER TABLE {}.{} RENAME TO ", q(schema), q(table));
+    plan.statements
+        .iter()
+        .rev()
+        .find_map(|sql| sql.strip_prefix(&prefix))
+        .and_then(unquote)
+        .unwrap_or_else(|| table.to_string())
+}
+
+/// `"a""b"` → `a"b`; `None` for anything else.
+fn unquote(quoted: &str) -> Option<String> {
+    let inner = quoted.strip_prefix('"')?.strip_suffix('"')?;
+    let name = inner.replace("\"\"", "\"");
+    (q(&name) == quoted).then_some(name)
 }
 
 fn pragma(c: &Connection, name: &str) -> AppResult<i64> {
@@ -226,16 +311,38 @@ fn run_one(c: &Connection, sql: &str) -> AppResult<()> {
     }
 }
 
-/// `PRAGMA "<schema>".foreign_key_check`: up to [`VIOLATIONS_SHOWN`] rows written out,
-/// and how many there are.
-fn foreign_key_violations(c: &Connection, schema: &str) -> AppResult<(Vec<String>, usize)> {
+/// `PRAGMA "<schema>".foreign_key_check("<t>")` of each of `tables` (ASCII case ignored,
+/// once each): up to [`VIOLATIONS_SHOWN`] rows written out, and how many there are.
+fn foreign_key_violations(
+    c: &Connection,
+    schema: &str,
+    tables: &[String],
+) -> AppResult<(Vec<String>, usize)> {
+    let mut seen: Vec<String> = Vec::new();
+    let (mut shown, mut count) = (Vec::new(), 0usize);
+    for table in tables {
+        if seen.iter().any(|t| t.eq_ignore_ascii_case(table)) {
+            continue;
+        }
+        seen.push(table.clone());
+        check_one(c, schema, table, &mut shown, &mut count)?;
+    }
+    Ok((shown, count))
+}
+
+fn check_one(
+    c: &Connection,
+    schema: &str,
+    table: &str,
+    shown: &mut Vec<String>,
+    count: &mut usize,
+) -> AppResult<()> {
     let mut stmt = c
-        .prepare(&format!("PRAGMA {}.foreign_key_check", q(schema)))
+        .prepare(&format!("PRAGMA {}.foreign_key_check({})", q(schema), q(table)))
         .map_err(map_err)?;
     let mut rows = stmt.query([]).map_err(map_err)?;
-    let (mut shown, mut count) = (Vec::new(), 0usize);
     while let Some(r) = rows.next().map_err(map_err)? {
-        count += 1;
+        *count += 1;
         if shown.len() < VIOLATIONS_SHOWN {
             let table: String = r.get(0).map_err(map_err)?;
             let rowid: Option<i64> = r.get(1).map_err(map_err)?;
@@ -248,7 +355,7 @@ fn foreign_key_violations(c: &Connection, schema: &str) -> AppResult<(Vec<String
             ));
         }
     }
-    Ok((shown, count))
+    Ok(())
 }
 
 fn not_applied(failed_index: Option<usize>, error: AppError) -> StructureOutcome {
@@ -270,6 +377,40 @@ fn failed(failed_index: Option<usize>, e: AppError) -> AppResult<StructureOutcom
     }
 }
 
+/// The refusal of a rebuild of a table that a TEMP trigger of this connection is on.
+const TEMP_TRIGGER: &str = "a TEMP trigger of this connection is on the table: rebuilding it would drop that trigger; drop it first";
+
+/// Whether a TEMP trigger of this connection is on a table named `table` (its
+/// `temp.sqlite_schema.tbl_name` does not say the schema: any one counts).
+fn temp_trigger_on(c: &Connection, table: &str) -> AppResult<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM temp.sqlite_schema \
+         WHERE type = 'trigger' AND tbl_name = ?1 COLLATE NOCASE)",
+        [table],
+        |r| r.get(0),
+    )
+    .map_err(map_err)
+}
+
+/// A failed `ALTER TABLE … RENAME` that SQLite blames on a view or trigger (SQLite checks
+/// every view and trigger of the schema when a table or column is renamed): says that the
+/// object was broken before this commit, which is what usually happened.
+fn explain_rename_failure(sql: &str, e: AppError) -> AppError {
+    let rename = sql.starts_with("ALTER TABLE ") && sql.contains(" RENAME ");
+    let blamed = e.message.contains("error in view") || e.message.contains("error in trigger");
+    if e.kind == ErrorKind::Query && rename && blamed {
+        AppError {
+            message: format!(
+                "{}\nThat view or trigger is already broken (it names something that no longer exists): fix or drop it, then commit again.",
+                e.message
+            ),
+            ..e
+        }
+    } else {
+        e
+    }
+}
+
 /// The settings a commit changes, as it found them (step 2).
 struct Saved {
     foreign_keys: bool,
@@ -277,14 +418,14 @@ struct Saved {
     busy_timeout: i64,
 }
 
-/// `Session::apply_ddl` on `c` (see the module docs). `server`: the file identity read
-/// again now. `Ok(true)` in the second place: the connection must be closed (a transaction
-/// or a setting could not be put back).
+/// `Session::apply_ddl` on `c` (see the module docs). `file`: the path the session opened,
+/// whose identity is read again under the write lock. `true` in the second place: the
+/// connection must be closed (a transaction or a setting could not be put back).
 pub(super) fn apply(
     c: &Connection,
     ctx: &DdlContext,
     plan: &DdlPlan,
-    server: Option<&str>,
+    file: &Path,
 ) -> (AppResult<StructureOutcome>, bool) {
     if let Err(e) = check_plan(ctx, plan) {
         return (Err(e), false);
@@ -296,7 +437,7 @@ pub(super) fn apply(
         Ok(saved) => saved,
         Err(e) => return (Err(e), false),
     };
-    let result = set_and_run(c, ctx, plan, server, &saved);
+    let result = set_and_run(c, ctx, plan, file, &saved);
     let rolled_back = until_through(|| {
         if !c.is_autocommit() {
             c.execute_batch("ROLLBACK").map_err(map_err)?;
@@ -371,7 +512,7 @@ fn set_and_run(
     c: &Connection,
     ctx: &DdlContext,
     plan: &DdlPlan,
-    server: Option<&str>,
+    file: &Path,
     saved: &Saved,
 ) -> AppResult<StructureOutcome> {
     if plan.rebuild && saved.foreign_keys {
@@ -404,7 +545,10 @@ fn set_and_run(
         return failed(None, e);
     }
     let schema = ctx.info.object.schema.as_deref().unwrap_or("main");
-    let mut now = match context_of(c, schema, &ctx.info.object.name, server) {
+    let name = ctx.info.object.name.as_str();
+    // Under the write lock: a file replaced at the path while we waited for it is seen.
+    let server = file_identity(file);
+    let mut now = match context_of(c, schema, name, server.as_deref()) {
         Ok(now) => now,
         Err(e) if e.kind == ErrorKind::NotFound => return Err(invalid(STRUCTURE_CHANGED)),
         Err(e) => return failed(None, e),
@@ -417,13 +561,30 @@ fn set_and_run(
     if now != *ctx {
         return Err(invalid(STRUCTURE_CHANGED));
     }
+    if plan.rebuild && schema != "temp" {
+        match temp_trigger_on(c, name) {
+            Ok(false) => {}
+            Ok(true) => return Err(invalid(TEMP_TRIGGER)),
+            Err(e) => return failed(None, e),
+        }
+    }
     for (i, sql) in plan.statements.iter().enumerate() {
         if let Err(e) = run_one(c, sql) {
-            return failed(Some(i), e);
+            return failed(Some(i), explain_rename_failure(sql, e));
         }
     }
     if plan.rebuild {
-        let (shown, count) = match foreign_key_violations(c, schema) {
+        let DialectContext::Sqlite(lite) = &ctx.dialect else {
+            return Err(ddl::not_available());
+        };
+        let mut tables = vec![final_name(plan, schema, name)];
+        tables.extend(
+            lite.referenced_by
+                .iter()
+                .filter(|r| !r.table.eq_ignore_ascii_case(name))
+                .map(|r| r.table.clone()),
+        );
+        let (shown, count) = match foreign_key_violations(c, schema, &tables) {
             Ok(found) => found,
             Err(e) => return failed(None, e),
         };

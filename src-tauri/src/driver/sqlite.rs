@@ -1366,9 +1366,8 @@ impl SqliteSession {
             let Some(c) = held.as_ref() else {
                 return Err(AppError::new(ErrorKind::ConnectionLost, "session closed"));
             };
-            // Read again now, under the lock: a file replaced at the path refuses (#790).
-            let server = file_identity(&file);
-            let (out, close) = structure::apply(c, &ctx, &plan, server.as_deref());
+            // The file identity is read again under the write lock, inside (#790).
+            let (out, close) = structure::apply(c, &ctx, &plan, &file);
             if close {
                 drop(held.take());
             }

@@ -433,6 +433,88 @@ async fn rebuild_rolls_back_on_foreign_key_violation() {
     assert!(message.contains("rowid 2") && message.contains("\"p\""), "{message}");
     assert_eq!(db.snapshot(&["p", "child_tbl"]), before);
     assert_eq!(db.session_pragma("foreign_keys").await, "Int(1)");
+    // Rebuilt and renamed in one commit: checked under its new name.
+    let (plan, out) = db
+        .commit("child_tbl", &[retype("v", "TEXT"), rename_table("kids")])
+        .await;
+    assert!(plan.rebuild);
+    let o = out.unwrap();
+    assert!(!o.applied, "{o:?}");
+    assert!(o.error.unwrap().message.contains("\"kids\""));
+    assert_eq!(db.snapshot(&["p", "child_tbl"]), before);
+}
+
+#[tokio::test]
+async fn orphan_in_an_unrelated_table_does_not_block_a_rebuild() {
+    let db = db("PRAGMA foreign_keys = OFF;
+         CREATE TABLE p (id INTEGER PRIMARY KEY);
+         CREATE TABLE c (id INTEGER PRIMARY KEY, p_id INT REFERENCES p (id));
+         CREATE TABLE u (id INTEGER PRIMARY KEY, v INT);
+         CREATE TABLE broken (x INT REFERENCES p (nope));
+         INSERT INTO c VALUES (1, 99);
+         INSERT INTO u VALUES (1, 1);")
+    .await;
+    let (plan, out) = db.commit("u", &[retype("v", "TEXT")]).await;
+    assert!(plan.rebuild);
+    assert_applied(&out);
+    assert_eq!(db.rows("SELECT typeof(v) FROM u"), vec![vec!["t:text"]]);
+}
+
+/// The table rebuilt is the PARENT: its new type stops a child value from matching.
+#[tokio::test]
+async fn parent_side_violation_is_refused() {
+    let db = db("CREATE TABLE p (id INTEGER PRIMARY KEY, code INTEGER UNIQUE);
+         CREATE TABLE c (id INTEGER PRIMARY KEY, p_code TEXT REFERENCES p (code));
+         INSERT INTO p VALUES (1, 7);
+         INSERT INTO c VALUES (1, '007');")
+    .await;
+    assert!(dump(&db.raw, "PRAGMA foreign_key_check").is_empty(), "consistent before");
+    let before = db.snapshot(&["p", "c"]);
+    let (plan, out) = db.commit("p", &[retype("code", "TEXT")]).await;
+    assert!(plan.rebuild);
+    let o = out.unwrap();
+    assert!(!o.applied && o.failed_index.is_none(), "{o:?}");
+    let message = o.error.unwrap().message;
+    assert!(message.contains("\"c\" rowid 1") && message.contains("\"p\""), "{message}");
+    assert_eq!(db.snapshot(&["p", "c"]), before);
+}
+
+/// A TEMP trigger of the session on the table is not in the context and the rebuild's
+/// DROP TABLE would drop it without a word.
+#[tokio::test]
+async fn temp_trigger_on_the_table_refuses_a_rebuild() {
+    let db = db("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);
+         CREATE TABLE log (x);")
+    .await;
+    db.s.execute("CREATE TEMP TRIGGER tt AFTER INSERT ON main.t BEGIN INSERT INTO log VALUES (1); END")
+        .await
+        .unwrap();
+    let before = db.snapshot(&["t"]);
+    let (_, out) = db.commit("t", &[retype("v", "BLOB")]).await;
+    let e = out.unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Invalid);
+    assert!(e.message.contains("TEMP trigger"), "{}", e.message);
+    assert_eq!(db.snapshot(&["t"]), before);
+    // A direct plan keeps it (SQLite's own ALTER carries it).
+    let (_, out) = db.commit("t", &[add("w", "TEXT", true, ColumnDefault::None)]).await;
+    assert_applied(&out);
+    db.s.execute("INSERT INTO t (id) VALUES (1)").await.unwrap();
+    assert_eq!(db.rows("SELECT count(*) FROM log"), vec![vec!["i:1"]]);
+}
+
+#[tokio::test]
+async fn rename_blocked_by_a_broken_view_says_so() {
+    let db = db("CREATE TABLE t (id INTEGER PRIMARY KEY);
+         CREATE TABLE x (a);
+         CREATE VIEW bv AS SELECT a FROM x;
+         PRAGMA legacy_alter_table = ON;
+         DROP TABLE x;")
+    .await;
+    let (_, out) = db.commit("t", &[rename_table("t2")]).await;
+    let o = out.unwrap();
+    assert!(!o.applied && o.failed_index == Some(0), "{o:?}");
+    let message = o.error.unwrap().message;
+    assert!(message.contains("already broken"), "{message}");
 }
 
 #[tokio::test]
@@ -636,6 +718,32 @@ async fn writer_holding_the_database_ends_the_commit_at_the_bound() {
     assert_applied(&db.s.apply_ddl(&ctx, &plan).await);
 }
 
+/// #790, the review of #925: the file replaced at the path WHILE the commit waits for
+/// another connection's write lock (an editor's atomic save) is seen under the lock.
+#[tokio::test]
+async fn file_replaced_while_waiting_for_the_lock_is_refused() {
+    let db = db("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);").await;
+    let (ctx, plan) = db.plan("t", &[retype("v", "BLOB")]).await;
+    let other = db.path.with_file_name("other.db");
+    {
+        let c = Connection::open(&other).unwrap();
+        c.execute_batch("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);")
+            .unwrap();
+    }
+    let writer = Connection::open(&db.path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let path = db.path.clone();
+    let saver = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        // A rename opens no file: no SQLite lock is dropped.
+        std::fs::rename(&other, &path).unwrap();
+        writer.execute_batch("ROLLBACK").unwrap();
+    });
+    let e = db.s.apply_ddl(&ctx, &plan).await.unwrap_err();
+    saver.join().unwrap();
+    assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, STRUCTURE_CHANGED));
+}
+
 /// The last guard: a plan holds only statements of the generator's kinds, one each.
 #[tokio::test]
 async fn statements_outside_the_plan_shapes_are_refused_before_anything_runs() {
@@ -657,9 +765,34 @@ async fn statements_outside_the_plan_shapes_are_refused_before_anything_runs() {
         assert_eq!(e.kind, ErrorKind::Invalid, "{sql}");
         assert_eq!(db.snapshot(&["t"]), before, "{sql}");
     }
+    // Statements of the right kind on another table, or of a rebuild in a direct plan.
+    let (direct_ctx, direct) = db.plan("t", &[add_index("t_v", &["v"], false)]).await;
+    assert!(!direct.rebuild);
+    let refused = [
+        (true, r#"DROP TABLE "main"."keep""#),
+        (true, r#"ALTER TABLE "main"."keep" RENAME TO "gone""#),
+        (true, r#"INSERT OR ABORT INTO "main"."keep" (x) SELECT 1"#),
+        (true, r#"DELETE FROM "main"."keep""#),
+        (false, r#"DROP TABLE "main"."t""#),
+        (false, r#"DROP VIEW "main"."v""#),
+        (false, r#"CREATE TABLE "main"."t__tablemax_new" (x)"#),
+    ];
+    for (rebuild, sql) in refused {
+        let (ctx, mut plan) = if rebuild {
+            (ctx.clone(), good.clone())
+        } else {
+            (direct_ctx.clone(), direct.clone())
+        };
+        plan.statements.insert(0, sql.into());
+        let e = db.s.apply_ddl(&ctx, &plan).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid, "{sql}");
+        assert!(e.message.starts_with("statement 0: "), "{sql}: {}", e.message);
+        assert_eq!(db.snapshot(&["t"]), before, "{sql}");
+    }
+    assert_eq!(db.rows("SELECT name FROM sqlite_schema WHERE name = 'keep'").len(), 1);
     // A second statement in one text never runs (and the first is rolled back).
     let mut plan = good.clone();
-    plan.statements = vec!["DROP TABLE keep; DROP TABLE t".into()];
+    plan.statements = vec![r#"CREATE INDEX "main"."i" ON "t" ("v"); DROP TABLE keep"#.into()];
     let o = db.s.apply_ddl(&ctx, &plan).await.unwrap();
     assert!(!o.applied && o.failed_index == Some(0), "{o:?}");
     assert_eq!(db.snapshot(&["t"]), before);
