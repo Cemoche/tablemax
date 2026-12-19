@@ -878,12 +878,10 @@ pub fn capabilities(kind: DriverKind) -> Capabilities {
         },
         // What PostgreSQL offers, named one by one: a capability another plan adds stays
         // off on SQL Server until that plan's own SQL Server task turns it on here.
-        // Row editing too: Task 13 of the SQL Server plan builds `Session::apply` and turns
-        // `grid_editing` on (here and in `sqlCapabilities`); until then the grid is
-        // read-only on a connected SQL Server.
+        // Row editing: `sqlserver/apply.rs` (Task 13 of the SQL Server plan).
         DriverKind::SqlServer => Capabilities {
             sql_editor: true,
-            grid_editing: false,
+            grid_editing: true,
             routines: true,
             ddl: true,
             foreign_keys: true,
@@ -1257,11 +1255,10 @@ mod tests {
             on.sort_unstable();
             on
         };
-        // SQL Server offers what PostgreSQL does and nothing else, without row editing
-        // until Task 13 of its plan.
+        // SQL Server offers what PostgreSQL does and nothing else (rows editable: Task 13).
         assert_eq!(
             on(DriverKind::SqlServer),
-            ["databaseSwitch", "ddl", "foreignKeys", "routines", "sqlEditor", "throughput"]
+            ["databaseSwitch", "ddl", "foreignKeys", "gridEditing", "routines", "sqlEditor", "throughput"]
         );
         // ClickHouse: the SQL editor, DDL text and the byte counter.
         assert_eq!(on(DriverKind::ClickHouse), ["ddl", "sqlEditor", "throughput"]);

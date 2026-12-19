@@ -214,14 +214,12 @@ test("engine_read_only_reason_wins: without gridEditing the engine reason comes 
 });
 
 test("sql_capabilities_keep_existing_reasons: with gridEditing the view, then the key, then nothing", () => {
-  for (const dialect of ["postgres", "mySql", "sqlite"] as const) {
+  for (const dialect of ["postgres", "mySql", "sqlite", "sqlServer"] as const) {
     const caps = sqlCapabilities(dialect);
     expect(readOnlyReason(tableInfo(), caps)).toBeNull();
     expect(readOnlyReason(tableInfo({ kind: "view", rowKey: null, primaryKey: [] }), caps)).toBe(strings.grid.readOnlyView);
     expect(readOnlyReason(tableInfo({ rowKey: null, primaryKey: [] }), caps)).toBe(strings.grid.readOnlyNoKey);
   }
-  // SQL Server has no row edits until Task 13 of its plan: the engine reason.
-  expect(readOnlyReason(tableInfo(), sqlCapabilities("sqlServer"))).toBe(engine);
   expect(readOnlyReason(null, sql)).toBeNull();
 });
 
@@ -249,4 +247,17 @@ test("without gridEditing a row has no key, an issue naming the engine, and no c
   expect(rowKeyIssue(tableInfo({ rowKey: null }), columns, row, ch)).toBe(engine);
   expect(cellEditability(tableInfo(), "note", text("x"), ch)).toEqual({ editable: false, reason: engine });
   expect(cellEditability(tableInfo(), "nope", null, ch)).toEqual({ editable: false, reason: engine });
+});
+
+test("sql_server_identity_cells_are_read_only", () => {
+  // tableInfo(): `id` is an auto-increment column.
+  const sqlServer = { ...sqlCapabilities("sqlServer"), identityReadOnly: true };
+  expect(cellEditability(tableInfo(), "id", int(1), sqlServer)).toEqual({
+    editable: false,
+    reason: strings.grid.identityColumn,
+  });
+  expect(cellEditability(tableInfo(), "id", null, sqlServer).editable).toBe(false);
+  expect(cellEditability(tableInfo(), "note", text("x"), sqlServer)).toEqual({ editable: true });
+  // Elsewhere a serial / AUTO_INCREMENT value can be written.
+  expect(cellEditability(tableInfo(), "id", int(1), sql)).toEqual({ editable: true });
 });

@@ -15,8 +15,8 @@
 //!   grid's parameterized statements; `value.rs`: values as cells.
 //! - `meta.rs`: table metadata and identity (#791), the completion catalog, routines and
 //!   row counts, from the `sys.` catalog views (Task 11).
-//! - Built by later tasks, `Invalid` "… not built yet" until then: `ddl.rs` (Task 12),
-//!   `apply.rs` (Task 13).
+//! - `ddl.rs`: `CREATE` statements from the catalog (Task 12).
+//! - `apply.rs`: the grid's row changes in one transaction, probed and guarded (Task 13).
 //!
 //! [`SqlServerSession`] implements `SessionBase` and `Session` by delegating each method to
 //! its file, so the tasks that build them do not touch this one.
@@ -48,6 +48,7 @@ use super::{
     Session, SessionBase, StatementOutcome,
 };
 use crate::error::AppResult;
+pub use apply::guard_sql;
 pub use connect::{ServerInfo, connect};
 
 /// A live SQL Server session: one TDS connection (`conn.rs`) and what the server is.
@@ -174,6 +175,25 @@ impl Session for SqlServerSession {
         apply::apply(self, stmts, expect_one).await
     }
 
+    async fn apply_probed(
+        &self,
+        stmts: &[Statement],
+        expect_one: &[bool],
+        probes: &[Option<Statement>],
+    ) -> AppResult<ApplyOutcome> {
+        apply::apply_checked(self, stmts, expect_one, probes, None).await
+    }
+
+    async fn apply_guarded(
+        &self,
+        stmts: &[Statement],
+        expect_one: &[bool],
+        probes: &[Option<Statement>],
+        guard: &super::dml::TableGuard,
+    ) -> AppResult<ApplyOutcome> {
+        apply::apply_checked(self, stmts, expect_one, probes, Some(guard)).await
+    }
+
     async fn table_info(&self, obj: &ObjectRef) -> AppResult<TableInfo> {
         meta::table_info(self, obj).await
     }
@@ -209,11 +229,10 @@ mod tests {
     use crate::driver::query::SqlParam;
     use crate::error::ErrorKind;
 
-    /// Every method a later task builds answers `Invalid` with its own text, without
-    /// sending anything: the fake server would have to answer otherwise, and the session
-    /// is still usable after them.
+    /// What is not offered for SQL Server answers without sending anything: the fake
+    /// server would have to answer otherwise, and the session is still usable after.
     #[tokio::test]
-    async fn methods_not_built_yet_are_explained() {
+    async fn methods_not_offered_send_nothing() {
         let (session, server) = fake::session().await;
         let script = fake::Script::run(server, vec![fake::done_answer()]);
         let obj = ObjectRef {
@@ -225,12 +244,6 @@ mod tests {
             params: vec![SqlParam::Text("x".into())],
         };
         let s: &dyn Session = &session;
-        let not_built = |r: AppResult<()>, text: &str| {
-            let e = r.unwrap_err();
-            assert_eq!(e.kind, ErrorKind::Invalid);
-            assert_eq!(e.message, text);
-            assert!(e.message.ends_with("not built yet"));
-        };
         // A grid statement whose cancel was requested before does not run.
         let cancel = StatementCancel::default();
         cancel.request();
@@ -238,7 +251,6 @@ mod tests {
             s.query_cancellable(&stmt, &cancel).await.unwrap_err().kind,
             ErrorKind::Cancelled
         );
-        not_built(s.apply(std::slice::from_ref(&stmt), &[true]).await.map(drop), apply::APPLY_NOT_BUILT);
         // Not offered for SQL Server: the trait's own refusals.
         assert_eq!(s.schema_graph(None).await.unwrap_err().kind, ErrorKind::Invalid);
         assert_eq!(s.ddl_context(&obj).await.unwrap_err().kind, ErrorKind::Invalid);
