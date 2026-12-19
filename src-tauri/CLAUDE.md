@@ -14,7 +14,9 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   refused unless `TABLEMAX_EXPERIMENTAL` names it; MongoDB is not one since #76.
   `Session` / `Canceller` traits and one driver per engine: `postgres.rs`
   (tokio-postgres), `mysql.rs` (mysql_async, MySQL + MariaDB; `mysql/structure.rs`: its
-  `ddl_context` / `apply_ddl`), `sqlite.rs` (rusqlite),
+  `ddl_context` / `apply_ddl`), `sqlite.rs` (rusqlite; `sqlite/structure.rs`: its
+  `ddl_context` / `apply_ddl`, the table rebuild with `foreign_keys` off around it and
+  `foreign_key_check` before `COMMIT`, the context read again under `BEGIN IMMEDIATE`),
   shared SQL helpers `sql.rs`, TLS settings `tls.rs`, `retry.rs` (`until_through`: a
   `ROLLBACK` or a settings restore refused as cancelled by a late cancel is sent again for
   up to `INTERRUPTED_BOUND`, then the caller closes the connection; MySQL / MariaDB grid
