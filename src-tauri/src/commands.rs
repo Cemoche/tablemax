@@ -727,9 +727,8 @@ pub async fn structure_preview(
 /// wants writes confirmed (nothing read or run). `approved`: the preview the user was shown
 /// (`structure_preview`, sent back whole: statements, notes, transactional); when the
 /// preview planned now differs in any field, `Invalid` (`manager::STRUCTURE_CHANGED`) and
-/// nothing runs. Required with `confirmed`; accepted absent otherwise for now (the commit
-/// then runs unchecked against what was shown), until the Structure view's panel always
-/// sends it (Task 13) and it becomes mandatory. `Invalid` while another commit of the
+/// nothing runs. Required, confirmed or not (`Invalid` `manager::STRUCTURE_APPROVAL_MISSING`
+/// before anything is read, #560). `Invalid` while another commit of the
 /// workspace runs, while it reconnects or switches database; cancelled by `changes_cancel`.
 /// `tab`: as for `changes_apply` (nothing read or run for another database or server).
 #[tauri::command]

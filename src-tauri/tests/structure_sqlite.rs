@@ -781,7 +781,10 @@ async fn file_replaced_while_waiting_for_the_lock_is_refused() {
 #[tokio::test]
 async fn statements_outside_the_plan_shapes_are_refused_before_anything_runs() {
     let db = db("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);
-         CREATE TABLE keep (x);")
+         CREATE TABLE keep (x);
+         CREATE INDEX keep_x ON keep (x);
+         CREATE TRIGGER keep_tr AFTER INSERT ON keep BEGIN SELECT 1; END;
+         CREATE VIEW keep_v AS SELECT x FROM keep;")
     .await;
     let (ctx, good) = db.plan("t", &[retype("v", "BLOB")]).await;
     let before = db.snapshot(&["t"]);
@@ -809,6 +812,20 @@ async fn statements_outside_the_plan_shapes_are_refused_before_anything_runs() {
         (false, r#"DROP TABLE "main"."t""#),
         (false, r#"DROP VIEW "main"."v""#),
         (false, r#"CREATE TABLE "main"."t__tablemax_new" (x)"#),
+        // #560 gate 7: every statement names this table, even of an allowed kind.
+        (false, r#"DROP INDEX "main"."keep_x""#),
+        (true, r#"DROP INDEX "main"."keep_x""#),
+        (false, r#"CREATE INDEX "main"."i2" ON "keep" ("x")"#),
+        (false, r#"CREATE UNIQUE INDEX "main"."i2" ON "keep" ("x")"#),
+        (true, r#"DROP TRIGGER "main"."keep_tr""#),
+        (true, r#"DROP VIEW "main"."keep_v""#),
+        (true, r#"CREATE TRIGGER "main"."x" AFTER INSERT ON keep BEGIN DELETE FROM keep; END"#),
+        (true, r#"CREATE VIEW "main"."x" AS SELECT * FROM keep"#),
+        (true, r#"DELETE FROM "main"."sqlite_sequence" WHERE name = 'keep'"#),
+        (true, r#"INSERT INTO "main"."sqlite_sequence" (name, seq) SELECT 'keep', 0"#),
+        (true, r#"CREATE TABLE "main"."keep__tablemax_new" (x)"#),
+        (true, r#"ALTER TABLE "main"."t__tablemax_new" RENAME TO "keep""#),
+        (true, r#"INSERT OR ABORT INTO "main"."t__tablemax_new" ("v") SELECT "x" FROM "main"."keep""#),
     ];
     for (rebuild, sql) in refused {
         let (ctx, mut plan) = if rebuild {
@@ -823,6 +840,10 @@ async fn statements_outside_the_plan_shapes_are_refused_before_anything_runs() {
         assert_eq!(db.snapshot(&["t"]), before, "{sql}");
     }
     assert_eq!(db.rows("SELECT name FROM sqlite_schema WHERE name = 'keep'").len(), 1);
+    assert_eq!(
+        db.rows("SELECT name FROM sqlite_schema WHERE name IN ('keep_x', 'keep_tr', 'keep_v')").len(),
+        3
+    );
     // A second statement in one text never runs (and the first is rolled back).
     let mut plan = good.clone();
     plan.statements = vec![r#"CREATE INDEX "main"."i" ON "t" ("v"); DROP TABLE keep"#.into()];

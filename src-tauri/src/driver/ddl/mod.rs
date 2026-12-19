@@ -1136,6 +1136,85 @@ mod tests {
         );
     }
 
+    /// One note of every kind, as `tests/fixtures/structure/ddl-notes.json` writes them: the
+    /// changes panel's test (`src/features/structure/notes.test.ts`) checks that each has
+    /// its own words (#560 gate 7). A new kind fails to compile here until it is added to the
+    /// list, then fails the comparison until it is in the fixture.
+    #[test]
+    fn every_note_kind_is_in_the_shared_fixture() {
+        let notes = vec![
+            DdlNote::TableRebuild,
+            DdlNote::NonTransactional,
+            DdlNote::NotStrictSqlMode,
+            DdlNote::IndexesAffected {
+                names: vec!["t_a_idx".into()],
+            },
+            DdlNote::ValuesConverted {
+                columns: vec!["a".into()],
+            },
+            DdlNote::ConstraintsAffected {
+                names: vec!["t_a_fkey".into()],
+            },
+            DdlNote::ConstraintDropped {
+                index: "t_a_key".into(),
+                constraint: "t_a_key".into(),
+                exclusion: false,
+                partitions: 0,
+            },
+            DdlNote::SequenceTypeKept {
+                column: "id".into(),
+                sequence: "t_id_seq".into(),
+                type_name: "integer".into(),
+            },
+            DdlNote::Cascade,
+            DdlNote::AutoIncrementReset,
+            DdlNote::DeleteTriggersSkipped,
+            DdlNote::ReferencedBy {
+                tables: vec!["child".into()],
+            },
+            DdlNote::ViewsBroken {
+                names: vec!["v".into()],
+            },
+            DdlNote::DeleteTriggersFire,
+            DdlNote::TableLocked {
+                waits: LockWaits::ReadsAndWrites,
+            },
+            DdlNote::TableRewrite {
+                reason: RewriteReason::TypeChange,
+                names: vec!["a".into()],
+            },
+        ];
+        let mut covered = std::collections::BTreeSet::new();
+        for note in &notes {
+            // Exhaustive on purpose: no `_` arm.
+            let kind = match note {
+                DdlNote::TableRebuild => 0,
+                DdlNote::NonTransactional => 1,
+                DdlNote::NotStrictSqlMode => 2,
+                DdlNote::IndexesAffected { .. } => 3,
+                DdlNote::ValuesConverted { .. } => 4,
+                DdlNote::ConstraintsAffected { .. } => 5,
+                DdlNote::ConstraintDropped { .. } => 6,
+                DdlNote::SequenceTypeKept { .. } => 7,
+                DdlNote::Cascade => 8,
+                DdlNote::AutoIncrementReset => 9,
+                DdlNote::DeleteTriggersSkipped => 10,
+                DdlNote::ReferencedBy { .. } => 11,
+                DdlNote::ViewsBroken { .. } => 12,
+                DdlNote::DeleteTriggersFire => 13,
+                DdlNote::TableLocked { .. } => 14,
+                DdlNote::TableRewrite { .. } => 15,
+            };
+            covered.insert(kind);
+        }
+        assert_eq!(covered.len(), 16, "one note of each kind");
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/structure/ddl-notes.json"
+        ))
+        .unwrap();
+        assert_eq!(serde_json::to_value(&notes).unwrap(), fixture);
+    }
+
     /// Each engine (and `table_action`) tests its own refusal until its task writes it.
     #[test]
     fn not_available_is_invalid() {
