@@ -344,9 +344,9 @@ const SCREENS: Screen[] = [
   ),
   ...(["Truncate", "Drop"] as const).map(
     (action): Screen => ({
-      // Structure editing, Task 16: off on every engine in a default build, on in this scenario.
+      // Structure editing (Task 16; on in a default build since #560).
       name: `${action} table dialog from the sidebar, long table name`,
-      scenario: { connections: THREE, structureEditing: true },
+      scenario: { connections: THREE },
       open: async (page) => {
         await openWorkspace(page, LONG_ROW);
         await page.getByRole("treeitem", { name: /^table_an_extremely_long/ }).click({ button: "right" });
@@ -358,6 +358,21 @@ const SCREENS: Screen[] = [
       },
     }),
   ),
+  {
+    // Structure editing (#560): the editable columns, a pending new column and the structure
+    // changes panel with its SQL and long notes (never seen on screen before the activation).
+    name: "table Structure view with a pending column and the structure changes panel",
+    scenario: { connections: THREE },
+    open: async (page) => {
+      await tableTab(page);
+      await page.getByRole("tab", { name: "Structure" }).click();
+      await page.getByRole("button", { name: "+ Column" }).click();
+      await answered(page, "structure_preview");
+      const panel = page.getByRole("region", { name: /^Structure changes/ });
+      await expect(panel).toBeVisible();
+      await expect(panel.getByRole("list", { name: "Statements the commit will run" })).toBeVisible();
+    },
+  },
   {
     name: "CSV import window from the sidebar, long names",
     scenario: { connections: THREE },

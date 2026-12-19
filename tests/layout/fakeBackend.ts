@@ -30,7 +30,10 @@ export interface FakeScenario {
    * `available` is what a manual check finds (`null`, the default: up to date).
    */
   updates?: { askNow?: boolean; available?: Record<string, unknown> | null };
-  /** The connection edits structure (off on every engine in a default build): Truncate… / Drop…. */
+  /**
+   * The connection edits structure (on for PostgreSQL, MySQL, MariaDB and SQLite in a default
+   * build since #560: the Structure and Index views, Truncate… / Drop…); `false` turns it off.
+   */
   structureEditing?: boolean;
 }
 
@@ -130,7 +133,7 @@ export function installFakeBackend(scenario: FakeScenario): void {
     documents: false,
     databaseSwitch: true,
     throughput: false,
-    structureEditing: s.structureEditing === true,
+    structureEditing: s.structureEditing !== false,
     boards: false,
     diagrams: false,
     users: false,
@@ -279,6 +282,25 @@ export function installFakeBackend(scenario: FakeScenario): void {
         ],
         transactional: true,
         notes: action.cascade ? [{ kind: "cascade" }] : [{ kind: "deleteTriggersSkipped" }],
+      };
+    },
+    // The SQL of the pending structure changes of a table tab: long statements and every
+    // long note the changes panel can show at once.
+    structure_preview: (a) => {
+      const o = a.object as { schema: string | null; name: string };
+      const name = `"${o.schema ?? "public"}"."${o.name}"`;
+      return {
+        statements: [
+          `ALTER TABLE ${name} ALTER COLUMN "col_5" TYPE bigint, ADD COLUMN "column_31_${LONG}" character varying(255)`,
+          `CREATE INDEX "${o.name}_${LONG}_idx" ON ${name} ("col_5", "column_31_${LONG}")`,
+        ],
+        transactional: true,
+        notes: [
+          { kind: "tableRewrite", reason: "typeChange", names: ["col_5"] },
+          { kind: "tableRewrite", reason: "indexBuild", names: [`${o.name}_${LONG}_idx`] },
+          { kind: "tableLocked", waits: "readsAndWrites" },
+          { kind: "childrenAffected", tables: [`public.${LONG}_2026`, `public.${LONG}_2027`], count: 24 },
+        ],
       };
     },
     // The SQL the pending changes of a table tab would run (shown under the grid once a cell is edited).

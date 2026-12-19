@@ -1548,6 +1548,8 @@ test("sql_server_capabilities_and_dbo_default", async () => {
 test("capability mirrors: structure editing follows STRUCTURE_EDITING, never on documents", () => {
   // Mirror of `driver::structure_editing_ready` (`capabilities_per_kind` in Rust).
   for (const d of ["postgres", "mySql", "sqlite"] as const) {
+    // On since the activation PR (#560), with `structure_editing_is_on_for_the_step_1_engines`.
+    expect(STRUCTURE_EDITING[d]).toBe(true);
     expect(sqlCapabilities(d).structureEditing).toBe(STRUCTURE_EDITING[d]);
     expect(capabilitiesOf({ dialect: d, capabilities: undefined }).structureEditing).toBe(STRUCTURE_EDITING[d]);
   }

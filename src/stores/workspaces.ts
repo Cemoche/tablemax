@@ -501,22 +501,18 @@ const opening = new Map<string, Promise<void>>();
 const reconnecting = new Map<string, Promise<void>>();
 
 /**
- * Structure editing per dialect (mirror of `driver::structure_editing_ready`): each entry
- * turns on with the task that ships its driver (plan 2026-12-08 structure editing: Task 8
- * PostgreSQL, Task 9 MySQL and MariaDB, Task 10 SQLite). One entry per line, kept apart by
- * the comment lines, so those tasks merge without conflicts.
+ * Structure editing per dialect (mirror of `driver::structure_editing_ready`): on for
+ * PostgreSQL, MySQL / MariaDB and SQLite since the activation PR (#560; manual check
+ * `docs/notes/structure-editing-01-manual-check.md`), off for the experimental engines.
  */
 export const STRUCTURE_EDITING: Record<Dialect, boolean> = {
   // SQL Server (plan 2026-12-08 SQL Server step 1): its structure is read-only.
   sqlServer: false,
   // ClickHouse (plan 2026-12-08 ClickHouse step 1): read-only structure.
   clickHouse: false,
-  // Task 8
-  postgres: false,
-  // Task 9
-  mySql: false,
-  // Task 10
-  sqlite: false,
+  postgres: true,
+  mySql: true,
+  sqlite: true,
 };
 
 /** Dialects whose connection moves to another database of the server (the others use the schema). */
@@ -679,10 +675,13 @@ export function gridEditingOf(w: Pick<Workspace, "capabilities" | "dialect" | "k
 
 /**
  * Whether the table changes of `w` (rows, or the structure) can be committed at all: Mod+S
- * and the toolbar's Commit act only where the connection edits rows or tables.
+ * and the toolbar's Commit act only where the connection edits rows or tables. Fails closed
+ * like `gridEditingOf`: capabilities never reported say no, whatever the dialect's mirror
+ * (which turns structure editing on since #560).
  */
 export function canCommitChanges(w: Pick<Workspace, "capabilities" | "dialect" | "kind"> | null | undefined): boolean {
-  return w ? gridEditingOf(w) || capabilitiesOf(w).structureEditing : false;
+  if (!w || !w.capabilities) return false;
+  return gridEditingOf(w) || capabilitiesOf(w).structureEditing === true;
 }
 
 /**
