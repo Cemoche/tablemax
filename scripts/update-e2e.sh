@@ -202,14 +202,10 @@ run_container() { # $1 = mode (positive|refused), $2 = old AppImage, $3 = feed d
     sleep 0.2
   done
   status=0
-  docker run --rm --network host -v "$dir:/pkg:ro" -v "$feed:/feed:ro" -v "$SELF:/e2e.sh:ro" "$IMAGE" bash -euo pipefail -c "
+  docker run --rm --network host -v "$dir:/pkg:ro" -v "$feed:/feed:ro" -v "$SELF:/e2e.sh:ro" -v "$ROOT/scripts:/scripts:ro" "$IMAGE" bash -euo pipefail -c "
     export DEBIAN_FRONTEND=noninteractive
-    # A mirror can be mid-sync: retry the install up to 3 times.
-    for attempt in 1 2 3; do
-      if apt-get update -qq && apt-get install -y -qq --no-install-recommends xvfb xauth ca-certificates $libs >/dev/null; then break; fi
-      [[ \$attempt -lt 3 ]] || { echo 'apt-get failed 3 times' >&2; exit 1; }
-      sleep 10
-    done
+    # A mirror can be mid-sync (404): bounded retries, then the main archive (ci-apt-install.sh).
+    APT_INSTALL_SUDO= APT_GUARD_SUDO= bash /scripts/ci-apt-install.sh xvfb xauth ca-certificates $libs >/dev/null
     cp '/pkg/$name' /tmp/app.AppImage
     bash /e2e.sh run-here '$mode' /tmp/app.AppImage /feed '$version' '$seconds'
   " || status=$?
