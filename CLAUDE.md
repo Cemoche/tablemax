@@ -34,7 +34,7 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
   `release-tools.sh`: pinned AppImage tools, `release-updater.sh`: update signatures and
   `latest.json`, `release-signer.sh`: the pinned Tauri signer of the sign job, `release-macos-needed.sh`, `release-check-absent.sh`) and their tests
   (`test-release-scripts.sh`), the end-to-end update test (`update-e2e.sh`, `update-e2e.ps1`), CI package install
-  (`ci-apt-install.sh`: time-limited downloads, falls back to the main Ubuntu archive).
+  (`ci-apt-install.sh`: time-limited downloads, falls back to the main Ubuntu archive; also run inside the e2e and smoke containers with `APT_INSTALL_SUDO=`).
 - `tests/docker/` — test container files (PostgreSQL TLS entrypoint, test sshd, ClickHouse
   server and user settings, Redis configuration).
 - `tests/layout/` — layout suite (#590): Playwright, the built frontend in Chromium with a fake

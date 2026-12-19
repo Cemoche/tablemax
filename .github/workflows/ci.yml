@@ -203,6 +203,8 @@ jobs:
         run: bash scripts/ci-apt-install.sh minisign
       - name: Release scripts (version check, glibc floor, update feed)
         run: bash scripts/test-release-scripts.sh
+      - name: apt install script test (container mode, fake apt-get)
+        run: bash scripts/test-ci-apt-install.sh
       - name: apt guard script test
         run: bash scripts/test-ci-apt-guard.sh
       - name: Pinned actions check test
