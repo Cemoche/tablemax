@@ -115,6 +115,8 @@ pub fn run() {
             commands::changes_cancel,
             commands::structure_preview,
             commands::structure_apply,
+            commands::table_action_preview,
+            commands::table_action_apply,
             commands::cell_value,
             commands::sql_session_open,
             commands::sql_session_close,

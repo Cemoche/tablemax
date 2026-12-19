@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{mysql_urls, params_from_url, pg_urls, unique_schema};
-use tablemax_lib::driver::ddl::{AlterOp, ColumnPatch};
+use tablemax_lib::driver::ddl::{AlterOp, ColumnPatch, StructurePreview, TableAction};
 use tablemax_lib::driver::dml::{
     ApplyOutcome, EditValue, RowChange, RowKey, SERVER_CHANGED, SERVER_RESTARTED, SKIPPED_ROW, STALE_ROW,
     TABLE_REPLACED, DATABASE_STRUCTURE_CHANGED, TableGuard, bind_server, build_change, build_probe,
@@ -1520,6 +1520,88 @@ async fn a_replaced_table_is_refused_before_the_safe_mode_question() {
             .unwrap_err();
         assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, TABLE_REPLACED));
         let _ = fx.mgr.close_workspace(&ws).await;
+    }
+}
+
+/// #791 / #790 for Truncate / Drop table, on every engine (PostgreSQL, MySQL, MariaDB,
+/// SQLite): a tab's table identity names the table it read. A table dropped and created
+/// again under the same name, a tab bound on another server and a tab that sent no identity
+/// are refused with the grid commit's messages before the safe mode question, whatever the
+/// confirmation, and nothing is run: the table keeps its rows. The tab's own identity gets
+/// past the checks (the structure editing capability is off here: the answer is then the
+/// capability's refusal, not an identity one).
+#[tokio::test]
+async fn a_recreated_table_or_another_server_refuses_truncate_and_drop() {
+    for fx in all_fixtures().await {
+        let (t, k, obj) = (fx.q("ta"), fx.kind, fx.obj("ta"));
+        let create = format!("CREATE TABLE {t} (id int PRIMARY KEY, v int)");
+        fx.run(&create).await;
+        fx.run(&format!("INSERT INTO {t} VALUES (1, 1)")).await;
+        let read = identity(&fx.mgr, &fx.ws, &obj).await.expect("an identity");
+        let shown = StructurePreview {
+            statements: vec![format!("DROP TABLE {t}")],
+            transactional: true,
+            notes: vec![],
+        };
+        let actions = [
+            TableAction::Truncate {
+                cascade: false,
+                restart_identity: false,
+            },
+            TableAction::Drop { cascade: false },
+        ];
+        let apply = |action: &TableAction, confirmed: bool, identity: Option<&str>| {
+            let (fx, obj, shown) = (&fx, &obj, &shown);
+            let action = action.clone();
+            let identity = identity.map(str::to_string);
+            async move {
+                fx.mgr
+                    .table_action_apply(&fx.ws, obj, &action, confirmed, identity.as_deref(), Some(shown))
+                    .await
+            }
+        };
+
+        // Another server: the identity the tab holds names a server this is not.
+        let forged = on_another_server(&read);
+        for action in &actions {
+            for confirmed in [false, true] {
+                let e = apply(action, confirmed, Some(&forged)).await.unwrap_err();
+                assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, SERVER_CHANGED), "{k:?} {action:?}");
+            }
+            // No identity at all.
+            let e = apply(action, true, None).await.unwrap_err();
+            assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, TABLE_NOT_IDENTIFIED), "{k:?}");
+            // The tab's own identity: past both checks, stopped by the capability.
+            let e = apply(action, true, Some(&read)).await.unwrap_err();
+            assert_eq!(e.message, tablemax_lib::driver::ddl::not_available().message, "{k:?} {action:?}");
+        }
+        assert_eq!(int(&cell(&fx.page("ta").await, 0, "v")), 1, "{k:?}: the table was written");
+
+        // Dropped and created again under the same name (MySQL and MariaDB keep
+        // `CREATE_TIME` to the second only).
+        fx.run(&format!("DROP TABLE {t}")).await;
+        if fx.d() == Dialect::MySql {
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+        fx.run(&create).await;
+        fx.run(&format!("INSERT INTO {t} VALUES (1, 100), (2, 200)")).await;
+        for action in &actions {
+            for confirmed in [false, true] {
+                let e = apply(action, confirmed, Some(&read)).await.unwrap_err();
+                assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, not_the_table(&fx)), "{k:?} {action:?}");
+            }
+        }
+        let rows = fx.page("ta").await;
+        assert_eq!(rows.rows.len(), 2, "{k:?}: the new table lost rows or is gone");
+        assert_eq!(int(&cell(&rows, 0, "v")), 100, "{k:?}");
+
+        // Dropped and not created again: refused the same way.
+        let now = identity(&fx.mgr, &fx.ws, &obj).await.expect("an identity");
+        fx.run(&format!("DROP TABLE {t}")).await;
+        for action in &actions {
+            let e = apply(action, true, Some(&now)).await.unwrap_err();
+            assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, not_the_table(&fx)), "{k:?} {action:?}");
+        }
     }
 }
 
@@ -3374,6 +3456,91 @@ async fn a_commit_for_the_database_switched_from_is_refused() {
         assert_eq!(vb_after, CellValue::Int(3));
         assert_eq!(va_after, CellValue::Int(1));
         if let Err(e) = structure {
+            assert_ne!(e.message, TAB_ON_OTHER_DATABASE);
+        }
+        drop(cleanups);
+    }
+}
+
+/// #725 for Truncate / Drop table: after a switch from A to B, the preview and the apply from
+/// a table opened on A (or naming no database) are refused before anything is read or run,
+/// so the same-named table of B keeps its rows and still exists.
+#[tokio::test]
+async fn a_truncate_or_drop_for_the_database_switched_from_is_refused() {
+    for url in pg_urls() {
+        let params = params_from_url(&url, DriverKind::Postgres);
+        let admin = connect_postgres(&params).await.unwrap();
+        let (a, b, cleanups) = two_databases(&params, admin.as_ref()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(&dir);
+        let mut pa = params.clone();
+        pa.database = Some(a.clone());
+        let ws = open(
+            &mgr,
+            config(DriverKind::Postgres, Some(&pa), None),
+            pa.password.clone(),
+        )
+        .await;
+        let obj = ObjectRef {
+            schema: Some("public".into()),
+            name: "r46".into(),
+        };
+        let shown = StructurePreview {
+            statements: vec!["TRUNCATE TABLE \"public\".\"r46\"".into()],
+            transactional: true,
+            notes: vec![],
+        };
+        let truncate = TableAction::Truncate {
+            cascade: false,
+            restart_identity: false,
+        };
+        let drop_table = TableAction::Drop { cascade: false };
+        let switched = mgr.switch_database(&ws, &b).await.unwrap();
+        let target = Some(switched.target.as_str());
+        let mut refusals = Vec::new();
+        for tab in [Some(a.as_str()), None] {
+            let place = TabPlace::new(tab, target);
+            for action in [&truncate, &drop_table] {
+                refusals.push(
+                    mgr.table_action_preview_on(&ws, &place, &obj, action)
+                        .await
+                        .map(drop),
+                );
+                for confirmed in [true, false] {
+                    refusals.push(
+                        mgr.table_action_apply_on(
+                            &ws,
+                            &place,
+                            &obj,
+                            action,
+                            confirmed,
+                            Some("x/1"),
+                            Some(&shown),
+                        )
+                        .await
+                        .map(drop),
+                    );
+                }
+            }
+        }
+        let (va, vb) = (v_in(&params, &a).await, v_in(&params, &b).await);
+        // The tab of database B gets past the database check.
+        let on_b = mgr
+            .table_action_preview_on(&ws, &TabPlace::new(Some(b.as_str()), target), &obj, &truncate)
+            .await;
+        let _ = mgr.close_workspace(&ws).await;
+        let _ = admin.close().await;
+        for (i, r) in refusals.into_iter().enumerate() {
+            let e = r.expect_err("a call for database A must be refused");
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, TAB_ON_OTHER_DATABASE),
+                "call {i}"
+            );
+        }
+        assert_eq!(vb, CellValue::Int(1), "database B lost its row or its table");
+        assert_eq!(va, CellValue::Int(1));
+        if let Err(e) = on_b {
             assert_ne!(e.message, TAB_ON_OTHER_DATABASE);
         }
         drop(cleanups);
