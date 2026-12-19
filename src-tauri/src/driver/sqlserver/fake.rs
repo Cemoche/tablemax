@@ -178,6 +178,24 @@ pub(crate) fn open_int_set(values: &[i32]) -> Vec<u8> {
     out
 }
 
+/// The end of a response a server interrupted: DONE with its ERROR bit, end of message.
+pub(crate) fn interrupted_answer() -> Vec<u8> {
+    packet(4, &done(0x02, 0))
+}
+
+/// Rows of an `int` column in a packet that is not the message's last (the metadata
+/// already sent).
+pub(crate) fn more_rows(values: &[i32]) -> Vec<u8> {
+    let mut tokens = Vec::new();
+    for v in values {
+        tokens.extend_from_slice(&[0xD1, 4]);
+        tokens.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut out = packet(4, &tokens);
+    out[1] = 0x00;
+    out
+}
+
 /// The acknowledgement of an attention: DONE with its ATTN bit.
 pub(crate) fn attention_ack() -> Vec<u8> {
     packet(4, &done(0x20, 0))

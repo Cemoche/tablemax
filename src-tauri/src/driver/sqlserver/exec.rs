@@ -384,12 +384,22 @@ mod tests {
         assert_eq!(script.finish().await.len(), 2);
     }
 
-    /// The server reads the request, then waits; once it gets an attention it sends the
-    /// acknowledgement (`ack`) or nothing.
+    /// The server reads the request, sends `before`, then waits; once it gets an attention
+    /// it sends the acknowledgement (`ack`) or nothing.
     async fn attention_server(
-        mut far: tokio::io::DuplexStream,
+        far: tokio::io::DuplexStream,
         before: Vec<u8>,
         ack: bool,
+    ) -> tokio::task::JoinHandle<(tokio::io::DuplexStream, Vec<u8>)> {
+        let after = if ack { fake::attention_ack() } else { Vec::new() };
+        answering_attention(far, before, after).await
+    }
+
+    /// [`attention_server`] that answers the attention with `after`.
+    async fn answering_attention(
+        mut far: tokio::io::DuplexStream,
+        before: Vec<u8>,
+        after: Vec<u8>,
     ) -> tokio::task::JoinHandle<(tokio::io::DuplexStream, Vec<u8>)> {
         tokio::spawn(async move {
             let mut kinds = Vec::new();
@@ -398,9 +408,7 @@ mod tests {
             far.write_all(&before).await.unwrap();
             let (kind, _) = fake::read_message(&mut far).await.unwrap();
             kinds.push(kind);
-            if ack {
-                far.write_all(&fake::attention_ack()).await.unwrap();
-            }
+            far.write_all(&after).await.unwrap();
             (far, kinds)
         })
     }
@@ -427,6 +435,56 @@ mod tests {
         assert!(!session.is_lost());
         let script = Script::run(far, vec![fake::int_sets_answer(&[&[1]])]);
         assert_eq!(ints(session.execute("SELECT 1").await.unwrap().result.as_ref().unwrap()), [1]);
+        script.finish().await;
+    }
+
+    /// SQL Server ends an interrupted `WAITFOR` with a DONE of its own (ERROR bit), then
+    /// sends the acknowledgement as the next message (captured on SQL Server 2022, #330).
+    #[tokio::test]
+    async fn ack_in_a_message_of_its_own_keeps_the_session() {
+        let (session, far) = fake::session().await;
+        let session = Arc::new(session);
+        let mut after = fake::interrupted_answer();
+        after.extend(fake::attention_ack());
+        let server = answering_attention(far, Vec::new(), after).await;
+        let running = {
+            let session = session.clone();
+            tokio::spawn(async move { session.execute("WAITFOR DELAY '00:01:00'").await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        session.canceller().cancel().await.unwrap();
+        assert_eq!(running.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+        let (far, _) = server.await.unwrap();
+        assert!(!session.is_lost());
+        // The acknowledgement was read: the next answer is the next statement's own.
+        let script = Script::run(far, vec![fake::int_sets_answer(&[&[5]])]);
+        assert_eq!(ints(session.execute("SELECT 5").await.unwrap().result.as_ref().unwrap()), [5]);
+        script.finish().await;
+    }
+
+    /// Rows still on their way when the attention leaves come before its acknowledgement, in
+    /// the same message: they are skipped whole packets at a time.
+    #[tokio::test]
+    async fn rows_in_flight_before_the_ack_are_skipped() {
+        let (session, far) = fake::session().await;
+        let session = Arc::new(session);
+        let mut after = Vec::new();
+        for _ in 0..200 {
+            after.extend(fake::more_rows(&[7; 300]));
+        }
+        after.extend(fake::attention_ack());
+        let server = answering_attention(far, fake::open_int_set(&[1, 2, 3]), after).await;
+        let running = {
+            let session = session.clone();
+            tokio::spawn(async move { session.execute("SELECT n FROM big").await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        session.canceller().cancel().await.unwrap();
+        assert_eq!(running.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+        let (far, _) = server.await.unwrap();
+        assert!(!session.is_lost());
+        let script = Script::run(far, vec![fake::int_sets_answer(&[&[6]])]);
+        assert_eq!(ints(session.execute("SELECT 6").await.unwrap().result.as_ref().unwrap()), [6]);
         script.finish().await;
     }
 
