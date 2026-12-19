@@ -21,6 +21,8 @@ use tablemax_lib::driver::ddl::{
     self, AlterOp, ColumnDefault, ColumnPatch, DDL_TX_OPEN, DdlContext, DdlNote, DdlPlan,
     NewColumn, NewIndex, STRUCTURE_CHANGED, StructureOutcome, set_ddl_lock_timeout_secs,
 };
+use tablemax_lib::driver::ddl::TableAction;
+use tablemax_lib::driver::ddl::table_action::plan_table_action;
 use tablemax_lib::driver::sqlite::{connect_sqlite, connect_sqlite_editing_structure};
 use tablemax_lib::driver::{
     DriverKind, ObjectRef, Session, capabilities, structure_editing_ready,
@@ -803,6 +805,34 @@ async fn statements_outside_the_plan_shapes_are_refused_before_anything_runs() {
     let mut plan = good;
     plan.statements.clear();
     assert_eq!(db.s.apply_ddl(&ctx, &plan).await.unwrap_err().kind, ErrorKind::Invalid);
+}
+
+/// Task 11's truncate and drop reach `apply_ddl` as their exact plans.
+#[tokio::test]
+async fn table_actions_run_as_planned() {
+    let db = db("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT);
+         CREATE TABLE other (x);
+         INSERT INTO t (v) VALUES ('a'), ('b');
+         INSERT INTO other VALUES (1);")
+    .await;
+    let truncate = TableAction::Truncate {
+        cascade: false,
+        restart_identity: true,
+    };
+    let ctx = db.s.ddl_context(&obj("t")).await.unwrap();
+    let plan = plan_table_action(&ctx, &truncate).unwrap();
+    assert_applied(&db.s.apply_ddl(&ctx, &plan).await);
+    assert_eq!(db.rows("SELECT count(*) FROM t"), vec![vec!["i:0"]]);
+    assert!(dump(&db.raw, "SELECT 1 FROM sqlite_sequence WHERE name = 't'").is_empty());
+    // A drop plan edited to name another table is refused, nothing dropped.
+    let ctx = db.s.ddl_context(&obj("t")).await.unwrap();
+    let mut plan = plan_table_action(&ctx, &TableAction::Drop { cascade: false }).unwrap();
+    let real = plan.clone();
+    plan.statements = vec![r#"DROP TABLE "main"."other""#.into()];
+    assert_eq!(db.s.apply_ddl(&ctx, &plan).await.unwrap_err().kind, ErrorKind::Invalid);
+    assert_eq!(db.rows("SELECT count(*) FROM other"), vec![vec!["i:1"]]);
+    assert_applied(&db.s.apply_ddl(&ctx, &real).await);
+    assert!(dump(&db.raw, "SELECT 1 FROM sqlite_schema WHERE name = 't'").is_empty());
 }
 
 #[tokio::test]

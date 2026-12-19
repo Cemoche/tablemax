@@ -16,7 +16,8 @@
 //!    the table and `CREATE` / `DROP INDEX` in its schema; a rebuild also the drops and
 //!    re-creations of dependents, the temporary table, the `sqlite_sequence` copy and
 //!    `DROP TABLE` of the table itself — never a pragma, transaction control, `ATTACH`,
-//!    `VACUUM` or another table); no transaction open on the session ([`DDL_TX_OPEN`]);
+//!    `VACUUM` or another table), or exactly the plan of a truncate or drop of the table
+//!    (`ddl::table_action::action_of_plan`); no transaction open on the session ([`DDL_TX_OPEN`]);
 //!    `writable_schema` off;
 //! 2. the pragmas read (`foreign_keys`, `legacy_alter_table`, `busy_timeout`); a rebuild
 //!    with foreign keys on turns them off and reads them back (0, or nothing starts);
@@ -208,6 +209,11 @@ fn check_plan(ctx: &DdlContext, plan: &DdlPlan) -> AppResult<()> {
     }
     if plan.statements.is_empty() {
         return Err(invalid("nothing to change"));
+    }
+    // A truncate or a drop of this very table (Task 11): accepted only as the exact plan
+    // the generator writes for this context, its own allow-list.
+    if ddl::table_action::action_of_plan(ctx, plan).is_some() {
+        return Ok(());
     }
     let schema = ctx.info.object.schema.as_deref().unwrap_or("main");
     for (i, sql) in plan.statements.iter().enumerate() {
