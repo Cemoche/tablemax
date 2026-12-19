@@ -108,12 +108,13 @@ async fn orders(url: &str) -> (Raw, String, String) {
     let mut admin = raw(url).await;
     let name = format!("t_{}", uuid::Uuid::new_v4().simple());
     let q = quote_ident(Dialect::SqlServer, &name);
+    // CREATE SCHEMA must be alone in its batch.
+    run(&mut admin, &format!("CREATE SCHEMA {q}")).await;
     run(
         &mut admin,
         &format!(
-            "CREATE SCHEMA {q}; \
-             EXEC (N'CREATE TABLE {q}.orders (id int IDENTITY PRIMARY KEY, note nvarchar(50) NULL); \
-                   INSERT INTO {q}.orders (note) VALUES (N''a''), (N''b'');')"
+            "CREATE TABLE {q}.orders (id int IDENTITY PRIMARY KEY, note nvarchar(50) NULL); \
+             INSERT INTO {q}.orders (note) VALUES (N'a'), (N'b');"
         ),
     )
     .await;
