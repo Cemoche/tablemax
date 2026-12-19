@@ -18,7 +18,8 @@
 //! middle of the copy can leave a partial result, as with any other client.
 
 use super::{
-    AlterOp, ColumnDefault, ColumnPatch, DdlNote, DdlPlan, NewColumn, NewIndex, shown,
+    AlterOp, ColumnDefault, ColumnPatch, DdlNote, DdlPlan, LockWaits, NewColumn, NewIndex,
+    RewriteReason, shown,
 };
 use crate::driver::meta::TableInfo;
 use crate::driver::mysql::{Modes, has_multiple_statements};
@@ -217,6 +218,9 @@ pub fn plan(info: &TableInfo, ctx: &MyContext, ops: &[AlterOp]) -> AppResult<Ddl
     let mut add_indexes = Vec::new();
     let mut rename_table = Vec::new();
     let mut retyped = false;
+    // (table position, final name) of the columns whose type / nullability change.
+    let mut type_changes: Vec<(usize, String)> = Vec::new();
+    let mut null_changes: Vec<(usize, String)> = Vec::new();
     for (i, op) in ops.iter().enumerate() {
         match op {
             AlterOp::DropIndex { name } => drop_indexes.push((index_at(name), name.as_str())),
@@ -231,6 +235,13 @@ pub fn plan(info: &TableInfo, ctx: &MyContext, ops: &[AlterOp]) -> AppResult<Ddl
                     alter_column(def, patch, ctx).map_err(|e| change_error(i, e.message))?;
                 alter_columns.push((column_at(name), clause));
                 retyped |= patch.type_name.is_some() || patch.nullable.is_some();
+                let shown_as = patch.name.clone().unwrap_or_else(|| name.clone());
+                if patch.type_name.is_some() {
+                    type_changes.push((column_at(name), shown_as.clone()));
+                }
+                if patch.nullable.is_some() {
+                    null_changes.push((column_at(name), shown_as));
+                }
             }
             AlterOp::AddColumn { column } => add_columns.push(format!(
                 "ADD COLUMN {} {}",
@@ -271,6 +282,39 @@ pub fn plan(info: &TableInfo, ctx: &MyContext, ops: &[AlterOp]) -> AppResult<Ddl
     if !affected.is_empty() {
         notes.push(DdlNote::IndexesAffected { names: affected });
     }
+    type_changes.sort_by_key(|(at, _)| *at);
+    null_changes.sort_by_key(|(at, _)| *at);
+    let names = |v: &[(usize, String)]| v.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>();
+    let mut long = Vec::new();
+    if !type_changes.is_empty() {
+        long.push((RewriteReason::TypeChange, names(&type_changes)));
+    }
+    if !null_changes.is_empty() {
+        long.push((RewriteReason::Nullability, names(&null_changes)));
+    }
+    if !drop_columns.is_empty() && !instant_drop_column(ctx) {
+        let dropped = drop_columns.iter().map(|(_, n)| n.to_string()).collect();
+        long.push((RewriteReason::DropColumn, dropped));
+    }
+    if !add_indexes.is_empty() {
+        let built = ops
+            .iter()
+            .filter_map(|op| match op {
+                AlterOp::AddIndex { index } => Some(index.name.clone()),
+                _ => None,
+            })
+            .collect();
+        long.push((RewriteReason::IndexBuild, built));
+    }
+    if !type_changes.is_empty() && !copy_without_lock(ctx) {
+        notes.push(DdlNote::TableLocked {
+            waits: LockWaits::Writes,
+        });
+    }
+    notes.extend(
+        long.into_iter()
+            .map(|(reason, names)| DdlNote::TableRewrite { reason, names }),
+    );
 
     let clauses: Vec<String> = drop_indexes
         .iter()
@@ -302,6 +346,26 @@ pub fn plan(info: &TableInfo, ctx: &MyContext, ops: &[AlterOp]) -> AppResult<Ddl
         notes,
         rebuild: false,
     })
+}
+
+/// The `ALTER` names no `ALGORITHM` / `LOCK` (`driver/mysql/structure.rs`): the server
+/// takes the most concurrent algorithm and the least restrictive lock it supports for the
+/// operation. What the preview says from that (`DdlNote::TableRewrite`, `TableLocked`): a
+/// type change copies the table (InnoDB cannot change a type in place), and the copy keeps
+/// writers waiting (`LOCK=SHARED`) except on MariaDB 11.2 and later, where a copy runs with
+/// `LOCK=NONE` by default; a nullability change rebuilds it; a dropped column rebuilds it
+/// unless the server drops columns instantly ([`instant_drop_column`]); an index build reads
+/// it whole (writers go on). Said as "may": another engine than InnoDB, or a server's
+/// `alter_algorithm` / `old_mode`, changes what happens, and the context does not hold them.
+fn copy_without_lock(ctx: &MyContext) -> bool {
+    ctx.mariadb && ctx.version >= (11, 2, 0)
+}
+
+/// The server drops a column without rebuilding the table (`ALGORITHM=INSTANT`): MariaDB
+/// from 10.4. MySQL 8 drops columns instantly too, but only up to a number of row versions
+/// per table, past which it rebuilds: still noted ("may").
+fn instant_drop_column(ctx: &MyContext) -> bool {
+    ctx.mariadb && ctx.version >= (10, 4, 0)
 }
 
 /// The full definition of `def` after `patch` (the text after the column name of a
@@ -921,6 +985,110 @@ mod tests {
             .to_string()
     }
 
+    /// `notes` without the rewrite and lock notes.
+    fn without_long(notes: Vec<DdlNote>) -> Vec<DdlNote> {
+        notes
+            .into_iter()
+            .filter(|n| {
+                !matches!(
+                    n,
+                    DdlNote::TableRewrite { .. } | DdlNote::TableLocked { .. }
+                )
+            })
+            .collect()
+    }
+
+    /// Gate 1 of #560: what may copy, rebuild or read the whole table, and who waits.
+    #[test]
+    fn long_steps_are_noted_with_who_waits() {
+        let columns = vec![col("id", "int"), col("a", "int"), col("b", "varchar(10)")];
+        let info = table("db", "t", vec![index("b_idx", &["b"], false)]);
+        let rewrite = |reason, names: &[&str]| DdlNote::TableRewrite {
+            reason,
+            names: names.iter().map(|n| n.to_string()).collect(),
+        };
+        let writers = DdlNote::TableLocked {
+            waits: LockWaits::Writes,
+        };
+        let notes = |ctx: &MyContext, ops: &[AlterOp]| {
+            plan(&info, &with(ctx, columns.clone()), ops).unwrap().notes
+        };
+        let retyped = [alter(
+            "a",
+            ColumnPatch {
+                name: Some("a2".into()),
+                type_name: Some("bigint".into()),
+                ..ColumnPatch::default()
+            },
+        )];
+        // A copy: writers wait, except on MariaDB 11.2+ (LOCK=NONE by default).
+        assert_eq!(
+            notes(&my84(), &retyped),
+            [writers.clone(), rewrite(RewriteReason::TypeChange, &["a2"])]
+        );
+        let maria = |version| MyContext {
+            mariadb: true,
+            version,
+            ..MyContext::default()
+        };
+        assert_eq!(
+            notes(&maria((11, 1, 9)), &retyped),
+            [writers.clone(), rewrite(RewriteReason::TypeChange, &["a2"])]
+        );
+        assert_eq!(
+            notes(&maria114(), &retyped),
+            [rewrite(RewriteReason::TypeChange, &["a2"])]
+        );
+        // Nullability either way rebuilds (writers go on).
+        for null in [true, false] {
+            assert_eq!(
+                notes(&my84(), &[alter("b", nullable(null))]),
+                [rewrite(RewriteReason::Nullability, &["b"])]
+            );
+        }
+        // A dropped column: instant on MariaDB 10.4+, "may" rebuild elsewhere.
+        let drop = [AlterOp::DropColumn { name: "a".into() }];
+        assert_eq!(
+            notes(&my84(), &drop),
+            [rewrite(RewriteReason::DropColumn, &["a"])]
+        );
+        assert_eq!(
+            notes(&maria((10, 3, 39)), &drop),
+            [rewrite(RewriteReason::DropColumn, &["a"])]
+        );
+        assert!(notes(&maria((10, 4, 0)), &drop).is_empty());
+        // An index build reads the table, in the order they were added.
+        assert_eq!(
+            notes(
+                &my84(),
+                &[
+                    AlterOp::AddIndex {
+                        index: new_index("z_idx", &["a"], false)
+                    },
+                    AlterOp::AddIndex {
+                        index: new_index("a_key", &["id"], true)
+                    },
+                ]
+            ),
+            [rewrite(RewriteReason::IndexBuild, &["z_idx", "a_key"])]
+        );
+        // Changes of the catalog alone: no note.
+        for op in [
+            alter("a", comment("k")),
+            alter("a", rename("c")),
+            alter("a", default_to(expr("1"))),
+            AlterOp::DropIndex {
+                name: "b_idx".into(),
+            },
+            AlterOp::RenameTable { name: "t2".into() },
+            AlterOp::AddColumn {
+                column: new_column("d", "int", true, ColumnDefault::None, None),
+            },
+        ] {
+            assert!(notes(&my84(), std::slice::from_ref(&op)).is_empty(), "{op:?}");
+        }
+    }
+
     /// The `Invalid` message refusing the plan.
     fn refused(info: &TableInfo, ctx: &MyContext, ops: &[AlterOp]) -> String {
         let err = plan(info, ctx, ops).expect_err("refused");
@@ -1035,7 +1203,7 @@ mod tests {
         assert_eq!(planned.statements, [expected]);
         assert!(!planned.transactional);
         assert!(!planned.rebuild);
-        assert_eq!(planned.notes, []);
+        assert_eq!(without_long(planned.notes), []);
 
         // Same statement in another order of the changes (adds keep their own order).
         let shuffled = [
@@ -1720,7 +1888,9 @@ mod tests {
         );
         let strict = with(&my84(), columns);
         let info = table("db", "t", vec![]);
-        let notes = |ctx: &MyContext, ops: &[AlterOp]| plan(&info, ctx, ops).unwrap().notes;
+        // The notes this test is about (the rewrite and lock notes have their own test).
+        let notes =
+            |ctx: &MyContext, ops: &[AlterOp]| without_long(plan(&info, ctx, ops).unwrap().notes);
 
         assert_eq!(
             notes(&lax, &[alter("a", retype("tinyint"))]),
@@ -1855,7 +2025,7 @@ mod tests {
         );
         // The index dropped on purpose is not "affected".
         assert_eq!(
-            dropped.notes,
+            without_long(dropped.notes),
             [DdlNote::IndexesAffected {
                 names: vec!["a_idx".into(), "ab_key".into()]
             }]
@@ -1866,13 +2036,15 @@ mod tests {
             ..ctx.clone()
         };
         assert_eq!(
-            plan(
-                &info,
-                &lax,
-                &[drop_column("b"), alter("a", nullable(false))]
-            )
-            .unwrap()
-            .notes,
+            without_long(
+                plan(
+                    &info,
+                    &lax,
+                    &[drop_column("b"), alter("a", nullable(false))]
+                )
+                .unwrap()
+                .notes
+            ),
             [
                 DdlNote::NotStrictSqlMode,
                 DdlNote::IndexesAffected {

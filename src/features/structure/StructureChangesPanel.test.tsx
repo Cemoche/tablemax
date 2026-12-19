@@ -355,6 +355,40 @@ test("notes_are_explained", async () => {
   expect(screen.queryByText(c.allOrNothing)).toBeNull();
 });
 
+test("locks_and_rewrites_are_said", async () => {
+  vi.mocked(ipc.structurePreview).mockResolvedValue(
+    plan(SQL, [
+      { kind: "tableLocked", waits: "readsAndWrites" },
+      { kind: "tableLocked", waits: "writes" },
+      { kind: "tableRewrite", reason: "typeChange", names: ["price", "qty"] },
+      { kind: "tableRewrite", reason: "nullability", names: ["note"] },
+      { kind: "tableRewrite", reason: "addedDefault", names: ["created"] },
+      { kind: "tableRewrite", reason: "indexBuild", names: ["order_lines_qty_idx"] },
+      { kind: "tableRewrite", reason: "dropColumn", names: ["old"] },
+    ]),
+  );
+  twoChanges();
+  render(<Panel />);
+  const notes = within(await screen.findByRole("list", { name: c.notesLabel })).getAllByRole("listitem");
+  expect(notes).toHaveLength(7);
+  expect(notes[0]).toHaveTextContent(c.notes.tableLocked("readsAndWrites"));
+  expect(notes[0]).toHaveTextContent("neither read nor change");
+  expect(notes[1]).toHaveTextContent(c.notes.tableLocked("writes"));
+  expect(notes[1]).toHaveTextContent("can read the table");
+  expect(notes[2]).toHaveTextContent(
+    c.notes.tableRewrite("typeChange", `${shownName("price")}${c.notes.nameSeparator}${shownName("qty")}`),
+  );
+  expect(notes[2]).toHaveTextContent("rewrite the whole table");
+  expect(notes[3]).toHaveTextContent(c.notes.tableRewrite("nullability", shownName("note")));
+  expect(notes[4]).toHaveTextContent(c.notes.tableRewrite("addedDefault", shownName("created")));
+  expect(notes[5]).toHaveTextContent(c.notes.tableRewrite("indexBuild", shownName("order_lines_qty_idx")));
+  expect(notes[6]).toHaveTextContent(c.notes.tableRewrite("dropColumn", shownName("old")));
+  for (const note of notes) expect(note.textContent).not.toContain(c.notes.unknown("tableRewrite"));
+  // A reason or a lock this version does not know is still said, never hidden.
+  expect(c.notes.tableRewrite("later", "x")).toContain("x");
+  expect(c.notes.tableLocked("later")).toContain("wait");
+});
+
 test("dropped_constraints_are_named", async () => {
   const many = Array.from({ length: MAX_NOTE_NAMES + 2 }, (_, i) => `chk_${i}`);
   vi.mocked(ipc.structurePreview).mockResolvedValue(

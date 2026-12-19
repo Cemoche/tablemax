@@ -4745,12 +4745,13 @@ impl Session for MySession {
         self.structure_context(obj).await
     }
 
-    async fn apply_ddl(
+    async fn apply_ddl_cancellable(
         &self,
         ctx: &super::ddl::DdlContext,
         plan: &super::ddl::DdlPlan,
+        cancel: &StatementCancel,
     ) -> AppResult<super::ddl::StructureOutcome> {
-        self.structure_apply(ctx, plan).await
+        self.structure_apply(ctx, plan, cancel).await
     }
 }
 

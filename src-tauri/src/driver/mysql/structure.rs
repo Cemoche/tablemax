@@ -58,7 +58,17 @@
 //!    again (`Cancelled`, or an unknown outcome when it cannot be confirmed); a lost
 //!    connection leaves the outcome unknown (`Err(ConnectionLost)`). A plan of several
 //!    statements must carry `DdlNote::NonTransactional`; statement k failing after k
-//!    applied is the outcome `{ applied: false, failed_index: k, committed: k }`.
+//!    applied is the outcome `{ applied: false, failed_index: k, committed: k }`. The
+//!    user's Cancel (`StatementCancel`, which a `KILL QUERY` landing between two statements
+//!    does not stop) is checked before each step: nothing more is sent, `Cancelled`
+//!    before the first statement, else that same not-applied outcome. The `ALTER` names no
+//!    `ALGORITHM` or `LOCK`: their defaults already take the most concurrent algorithm and
+//!    the least restrictive lock the server supports for the operation, while an explicit
+//!    `LOCK=NONE` refuses the whole statement where it is not supported (tables of other
+//!    engines than InnoDB, a column type change, which needs a copy, on most servers),
+//!    which the context cannot tell; the preview says instead what may copy or lock the
+//!    table (`ddl::mysql::plan`). A metadata lock wait is bounded by `lock_wait_timeout`;
+//!    the `ALTER` itself has no time bound: it runs until it ends or is cancelled.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
@@ -76,6 +86,7 @@ use crate::driver::ddl::{
     self, DDL_TX_OPEN, DdlContext, DdlNote, DdlPlan, DialectContext, STRUCTURE_CHANGED,
     StructureOutcome, TableAction,
 };
+use crate::driver::cancel::StatementCancel;
 use crate::driver::meta::TableInfo;
 use crate::driver::sql::{qualified, quote_ident};
 use crate::driver::{Dialect, ObjectKind, ObjectRef, Session};
@@ -1525,6 +1536,13 @@ impl MySession {
         self.canceller.requested_seq.load(Ordering::SeqCst) == seq
     }
 
+    /// The commit must stop before its next step: a `KILL QUERY` was asked for its
+    /// sequence, or the user's Cancel (`Session::apply_ddl_cancellable`) is requested — a
+    /// `KILL QUERY` that came while no statement ran met nothing.
+    fn stopped(&self, stop: &Stop<'_>) -> bool {
+        self.cancel_requested(stop.seq) || stop.cancel.is_requested()
+    }
+
     /// The session state, read under the caller's hold of the lock and kept as the guard's
     /// state (`absorb_reread`). Refused: an unreadable state (never a fallback), a character
     /// set that is not UTF-8, and the sql_mode flags of [`refused_sql_mode`].
@@ -1627,6 +1645,7 @@ impl MySession {
         &self,
         ctx: &DdlContext,
         plan: &DdlPlan,
+        cancel: &StatementCancel,
     ) -> AppResult<StructureOutcome> {
         if !self.structure_editing {
             return Err(ddl::not_available());
@@ -1645,6 +1664,9 @@ impl MySession {
         if self.lost.load(Ordering::SeqCst) {
             return Err(Self::gone());
         }
+        if cancel.is_requested() {
+            return Err(cancelled());
+        }
         let mut guard = self.inner.lock().await;
         let inner = &mut *guard;
         self.recheck_session_state(inner).await?;
@@ -1655,7 +1677,8 @@ impl MySession {
             target: &target,
             action: ddl::table_action::action_of_plan(ctx, plan),
         };
-        let out = self.apply_locked(inner, &expect, plan, seq).await;
+        let stop = Stop { seq, cancel };
+        let out = self.apply_locked(inner, &expect, plan, &stop).await;
         // A KILL delivered after the statements ran changes nothing: an applied change is
         // reported applied (`Session::apply_ddl`: a late cancel never hides a change).
         self.end_sequence(seq).await;
@@ -1679,8 +1702,9 @@ impl MySession {
         inner: &mut Inner,
         expect: &Expect<'_>,
         plan: &DdlPlan,
-        seq: u64,
+        stop: &Stop<'_>,
     ) -> AppResult<StructureOutcome> {
+        let seq = stop.seq;
         let state = self.state_on(inner).await?;
         // The literals of the plan were written for the context's session state.
         if state.sql_mode != expect.want.sql_mode
@@ -1712,7 +1736,7 @@ impl MySession {
                 return Err(invalid(why));
             }
         }
-        if self.cancel_requested(seq) {
+        if self.stopped(stop) {
             return Err(cancelled());
         }
         let charset = inner.unsafe_charset.clone();
@@ -1733,7 +1757,7 @@ impl MySession {
             .map_err(|e| map_err(&e, true));
         let out = match bound {
             Ok(()) => {
-                self.alter_on(conn, &reader, expect, &state, plan, seq)
+                self.alter_on(conn, &reader, expect, &state, plan, stop)
                     .await
             }
             Err(e) => Err(e),
@@ -1753,7 +1777,7 @@ impl MySession {
         expect: &Expect<'_>,
         state: &SessionState,
         plan: &DdlPlan,
-        seq: u64,
+        stop: &Stop<'_>,
     ) -> AppResult<StructureOutcome> {
         // The status flags of the `SET`'s OK packet: the session's transaction state now.
         match conn.last_ok_packet().map(|ok| ok.status_flags()) {
@@ -1767,12 +1791,12 @@ impl MySession {
             None => return Err(invalid(STATE_UNKNOWN)),
         }
         unchanged(conn, reader, expect, state).await?;
-        if self.cancel_requested(seq) {
+        if self.stopped(stop) {
             return Err(cancelled());
         }
         let mut done = 0;
         for (k, sql) in plan.statements.iter().enumerate() {
-            if k > 0 && self.cancel_requested(seq) {
+            if k > 0 && self.stopped(stop) {
                 return Ok(not_applied(k, done, cancelled()));
             }
             if let Err(e) = conn.query_drop(sql.as_str()).await {
@@ -1804,6 +1828,12 @@ impl MySession {
             self.lost.store(true, Ordering::SeqCst);
         }
     }
+}
+
+/// What stops a commit between its steps: its canceller sequence and the user's Cancel.
+struct Stop<'a> {
+    seq: u64,
+    cancel: &'a StatementCancel,
 }
 
 /// What a commit expects to find: the context's table and the generator's context.

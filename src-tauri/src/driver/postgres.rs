@@ -2033,11 +2033,16 @@ impl PgSession {
 //    the lock, whatever the session's default isolation), `SET LOCAL lock_timeout`
 //    (`ddl::ddl_lock_timeout_secs`) and `SET LOCAL idle_in_transaction_session_timeout`
 //    ([`DDL_IDLE_LIMIT_SECS`]: a client that vanishes mid-commit, asleep or cut off, does
-//    not keep the table locked for longer). No `statement_timeout` is set: the session's
-//    own (the role's, the database's) stays in force, and a long rewrite is legitimate and
-//    cancelled from the interface. All of it ends with the transaction.
-// 4. `LOCK TABLE … IN ACCESS EXCLUSIVE MODE`, before any statement of the plan: they then
-//    all run under the strongest lock they need instead of upgrading a weaker one taken
+//    not keep the table locked for longer), and `statement_timeout`
+//    (`ddl::ddl_statement_timeout_ms`, unless the session's own is shorter: a rewrite or an
+//    index build keeps the table locked, so it is bounded). All of it ends with the
+//    transaction. A statement stopped by that bound is a refusal (`Query`, the bound said),
+//    told from a cancel by the cancels asked or sent since the commit started.
+// 4. `LOCK TABLE … IN <mode> MODE`, before any statement of the plan, `<mode>` the
+//    strongest lock any of them needs (`ddl::postgres::lock_of`): `SHARE` for index builds
+//    only (readers go on), `SHARE UPDATE EXCLUSIVE` for comments only, `SHARE ROW
+//    EXCLUSIVE` for both, `ACCESS EXCLUSIVE` as soon as an `ALTER TABLE` or a `DROP INDEX`
+//    is in the plan. They then all run under it instead of upgrading a weaker one taken
 //    earlier (a comment or `CREATE INDEX` before `RENAME TO` would, and can deadlock with
 //    a writer). A writer holding the table makes the commit end at `lock_timeout`, with
 //    nothing done; writers waiting behind the lock queue resume when it ends.
@@ -2052,7 +2057,9 @@ impl PgSession {
 //
 // Outcomes (the trait's obligations): a server refusal at any step is `Ok`, not applied
 // (`failed_index`: the plan's statement, `None` for a step of the frame), its text bounded
-// ([`server_text`]); a cancel before `COMMIT` answered is rolled back, `Err(Cancelled)`;
+// ([`server_text`]); a cancel before `COMMIT` answered is rolled back, `Err(Cancelled)`,
+// and so is the user's Cancel (`StatementCancel`) seen between two steps (a cancel request
+// that reaches the backend while it waits for the next statement does nothing);
 // a link lost before `COMMIT` was sent is `Ok`, not applied (the server rolls back an
 // unfinished transaction); lost while `COMMIT` was on its way, `Err(ConnectionLost)`: the
 // outcome is unknown. `COMMIT` answered OK is the applied outcome, whatever cancel came
@@ -2162,13 +2169,42 @@ fn schema_kind(schema: &str) -> SchemaKind {
     }
 }
 
-/// What opens a structure commit's transaction (step 3).
-fn ddl_begin_sql(lock_timeout_secs: u64) -> String {
+/// What opens a structure commit's transaction (step 3). `statement_timeout_ms` replaces the
+/// session's own `statement_timeout` for the transaction only when that one is off (0) or
+/// longer (`pg_settings.setting` is in milliseconds for it).
+fn ddl_begin_sql(lock_timeout_secs: u64, statement_timeout_ms: u64) -> String {
     format!(
         "BEGIN ISOLATION LEVEL READ COMMITTED; \
          SET LOCAL lock_timeout = '{lock_timeout_secs}s'; \
-         SET LOCAL idle_in_transaction_session_timeout = '{DDL_IDLE_LIMIT_SECS}s'"
+         SET LOCAL idle_in_transaction_session_timeout = '{DDL_IDLE_LIMIT_SECS}s'; \
+         SELECT pg_catalog.set_config('statement_timeout', \
+           CASE WHEN s.setting::pg_catalog.int8 OPERATOR(pg_catalog.=) 0 \
+             OR s.setting::pg_catalog.int8 OPERATOR(pg_catalog.>) {statement_timeout_ms} \
+           THEN '{statement_timeout_ms}' ELSE s.setting END, true) \
+         FROM pg_catalog.pg_settings s \
+         WHERE s.name OPERATOR(pg_catalog.=) 'statement_timeout'"
     )
+}
+
+/// A statement of a structure commit stopped by the statement time bound (the commit's own,
+/// [`ddl::ddl_statement_timeout_ms`], or the session's shorter one), not by a cancel of the
+/// user's: a refusal, rolled back, with the bound said.
+fn statement_timed_out(e: AppError) -> AppError {
+    let secs = ddl::ddl_statement_timeout_ms().div_ceil(1000);
+    AppError {
+        kind: ErrorKind::Query,
+        message: format!(
+            "{}\nA statement of a structure commit may run for at most {secs} s (or the \
+             session's own statement_timeout when it is shorter): nothing was applied.",
+            e.message
+        ),
+        ..e
+    }
+}
+
+/// The result of a structure commit stopped by the user's Cancel between two of its steps.
+fn ddl_cancelled() -> AppError {
+    AppError::new(ErrorKind::Cancelled, "commit cancelled")
 }
 
 /// The checks of step 1: nothing is sent when one fails.
@@ -2291,6 +2327,20 @@ impl DdlFailure {
         }
     }
 
+    /// A step stopped as cancelled (57014) while nobody asked for a cancel (`cancel_asked`:
+    /// the user's Cancel was requested, or a cancel request was sent for this session since
+    /// the commit started) was stopped by the statement time bound: a refusal, not a cancel.
+    /// The server's text cannot tell them apart (it is translated, and a bound that fires
+    /// while a message is parsed reads as a user's request).
+    fn timed_out_unless(self, cancel_asked: bool) -> Self {
+        match self {
+            DdlFailure::Cancelled(e) if !cancel_asked => {
+                DdlFailure::Refused(statement_timed_out(e))
+            }
+            other => other,
+        }
+    }
+
     /// An error of the context read of step 5 (already mapped by `map_err`).
     fn of_read(e: AppError) -> Self {
         match e.kind {
@@ -2394,6 +2444,33 @@ impl Drop for DdlTx<'_> {
     }
 }
 
+/// What tells a structure commit's steps that the user cancelled it.
+struct DdlStop<'a> {
+    /// The user's Cancel (`Session::apply_ddl_cancellable`).
+    cancel: &'a StatementCancel,
+    /// [`PgSession::cancels`] when the commit started.
+    sent: u64,
+    session: &'a PgSession,
+}
+
+impl DdlStop<'_> {
+    /// The user asked to cancel the commit: nothing more is sent but its `ROLLBACK`.
+    fn requested(&self) -> bool {
+        self.cancel.is_requested()
+    }
+
+    /// A cancel was asked for, or a cancel request sent for this session, since the commit
+    /// started: a step stopped as cancelled was stopped by it, not by the time bound.
+    fn asked(&self) -> bool {
+        self.requested() || self.session.cancels.load(Ordering::SeqCst) != self.sent
+    }
+
+    /// How the step that returned `e` failed (a statement timeout told from a cancel).
+    fn failure(&self, e: &tokio_postgres::Error) -> DdlFailure {
+        DdlFailure::of(e).timed_out_unless(self.asked())
+    }
+}
+
 impl PgSession {
     /// The structure editing context of `obj`, under a gate the caller holds.
     async fn ddl_context_held(&self, obj: &ObjectRef) -> AppResult<DdlContext> {
@@ -2466,13 +2543,23 @@ impl PgSession {
         }
     }
 
-    /// `Session::apply_ddl` (see the notes above).
-    async fn run_ddl(&self, ctx: &DdlContext, plan: &DdlPlan) -> AppResult<StructureOutcome> {
+    /// `Session::apply_ddl_cancellable` (see the notes above).
+    async fn run_ddl(
+        &self,
+        ctx: &DdlContext,
+        plan: &DdlPlan,
+        cancel: &StatementCancel,
+    ) -> AppResult<StructureOutcome> {
         check_ddl_commit(ctx, plan)?;
         // Cancel requests this session sent so far: a 57014 of the steps with none sent
         // since is the server's own limit, not the user's Cancel (#560 gate 8).
         let cancels = self.cancels.load(Ordering::SeqCst);
         let _gate = self.gate.write().await;
+        // Cancel requests sent for this session from now on (the manager's, `close`).
+        let sent = self.cancels.load(Ordering::SeqCst);
+        if cancel.is_requested() {
+            return Err(ddl_cancelled());
+        }
         let Ok(client) = self.client() else {
             return failed_before_commit(None, DdlFailure::Lost);
         };
@@ -2515,25 +2602,41 @@ impl PgSession {
             session: self,
             open: true,
         };
-        let result = self.ddl_in_tx(&client, ctx, plan).await;
+        let stop = DdlStop {
+            cancel,
+            sent,
+            session: self,
+        };
+        let result = self.ddl_in_tx(&client, ctx, plan, &stop).await;
         tx.open = false;
         let user_cancel = self.cancels.load(Ordering::SeqCst) != cancels;
         not_a_cancel_unless_sent(result, user_cancel)
     }
 
     /// Steps 3 to 7, on the session's client, inside the commit's transaction from step 3.
+    /// Between two steps, a Cancel the user asked for (which a backend waiting for its
+    /// client's next message ignores) rolls back and ends the commit, `Cancelled`, before
+    /// the next one is sent.
     async fn ddl_in_tx(
         &self,
         client: &Client,
         ctx: &DdlContext,
         plan: &DdlPlan,
+        stop: &DdlStop<'_>,
     ) -> AppResult<StructureOutcome> {
-        let begin = ddl_begin_sql(ddl::ddl_lock_timeout_secs());
+        let begin = ddl_begin_sql(
+            ddl::ddl_lock_timeout_secs(),
+            ddl::ddl_statement_timeout_ms(),
+        );
         if let Err(e) = client.batch_execute(&begin).await {
-            return self.abandon_ddl(client, None, DdlFailure::of(&e)).await;
+            return self.abandon_ddl(client, None, stop.failure(&e)).await;
+        }
+        if stop.requested() {
+            return self.cancel_ddl(client).await;
         }
         let table = qualified(Dialect::Postgres, &ctx.info.object);
-        let lock = format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE");
+        let mode = ddl::postgres::lock_of(&plan.statements).mode();
+        let lock = format!("LOCK TABLE {table} IN {mode} MODE");
         if let Err(e) = client.batch_execute(&lock).await {
             let gone = [SqlState::UNDEFINED_TABLE, SqlState::INVALID_SCHEMA_NAME];
             if e.code().is_some_and(|code| gone.contains(code)) {
@@ -2541,7 +2644,10 @@ impl PgSession {
                 self.rollback(client).await;
                 return Err(structure_changed());
             }
-            return self.abandon_ddl(client, None, DdlFailure::of(&e)).await;
+            return self.abandon_ddl(client, None, stop.failure(&e)).await;
+        }
+        if stop.requested() {
+            return self.cancel_ddl(client).await;
         }
         match self.ddl_context_held(&ctx.info.object).await {
             Ok(now) if now == *ctx => {}
@@ -2553,12 +2659,21 @@ impl PgSession {
                 self.rollback(client).await;
                 return Err(structure_changed());
             }
-            Err(e) => return self.abandon_ddl(client, None, DdlFailure::of_read(e)).await,
+            Err(e) => {
+                let failure = DdlFailure::of_read(e).timed_out_unless(stop.asked());
+                return self.abandon_ddl(client, None, failure).await;
+            }
         }
         for (i, sql) in plan.statements.iter().enumerate() {
-            if let Err(e) = client.execute(sql.as_str(), &[]).await {
-                return self.abandon_ddl(client, Some(i), DdlFailure::of(&e)).await;
+            if stop.requested() {
+                return self.cancel_ddl(client).await;
             }
+            if let Err(e) = client.execute(sql.as_str(), &[]).await {
+                return self.abandon_ddl(client, Some(i), stop.failure(&e)).await;
+            }
+        }
+        if stop.requested() {
+            return self.cancel_ddl(client).await;
         }
         match client.batch_execute("COMMIT").await {
             Ok(()) => Ok(StructureOutcome {
@@ -2568,11 +2683,18 @@ impl PgSession {
                 committed: 0,
             }),
             Err(e) => {
-                let failure = DdlFailure::of(&e);
+                let failure = stop.failure(&e);
                 self.end_failed_ddl(client, &failure).await;
                 failed_at_commit(failure)
             }
         }
+    }
+
+    /// Ends the transaction of a commit the user cancelled between two steps: rolled back,
+    /// `Cancelled`.
+    async fn cancel_ddl(&self, client: &Client) -> AppResult<StructureOutcome> {
+        self.rollback(client).await;
+        Err(ddl_cancelled())
     }
 
     /// Ends the transaction of a commit whose step failed before `COMMIT`: its result.
@@ -2884,12 +3006,45 @@ mod ddl_tests {
 
     #[test]
     fn the_frame_is_local_to_the_transaction() {
-        assert_eq!(
-            ddl_begin_sql(5),
-            "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = '5s'; \
-             SET LOCAL idle_in_transaction_session_timeout = '30s'"
+        let sql = ddl_begin_sql(5, 600_000);
+        assert!(
+            sql.starts_with(
+                "BEGIN ISOLATION LEVEL READ COMMITTED; SET LOCAL lock_timeout = '5s'; \
+                 SET LOCAL idle_in_transaction_session_timeout = '30s'; "
+            ),
+            "{sql}"
         );
-        assert!(!ddl_begin_sql(1).contains("statement_timeout"));
+        // The statement bound is set local (`set_config(…, true)`), and only lowers the
+        // session's own.
+        assert!(sql.contains("set_config('statement_timeout',"), "{sql}");
+        assert!(sql.contains("THEN '600000' ELSE s.setting END, true)"), "{sql}");
+        assert!(sql.contains("OPERATOR(pg_catalog.>) 600000"), "{sql}");
+        assert!(!sql.contains("SET statement_timeout"), "{sql}");
+    }
+
+    /// A step stopped as cancelled is the time bound's refusal unless a cancel was asked.
+    #[test]
+    fn a_cancel_nobody_asked_for_is_the_statement_bound() {
+        let cancelled = || {
+            DdlFailure::Cancelled(
+                AppError::new(ErrorKind::Cancelled, "canceling statement").with_sqlstate("57014"),
+            )
+        };
+        let DdlFailure::Refused(e) = cancelled().timed_out_unless(false) else {
+            panic!("not a refusal");
+        };
+        assert_eq!(e.kind, ErrorKind::Query);
+        assert!(e.message.starts_with("canceling statement\n"), "{}", e.message);
+        assert!(e.message.contains("at most 600 s"), "{}", e.message);
+        assert_eq!(e.sqlstate.as_deref(), Some("57014"));
+        assert!(matches!(
+            cancelled().timed_out_unless(true),
+            DdlFailure::Cancelled(_)
+        ));
+        assert!(matches!(
+            DdlFailure::Lost.timed_out_unless(false),
+            DdlFailure::Lost
+        ));
     }
 
     #[test]
@@ -3257,11 +3412,16 @@ impl Session for PgSession {
         self.ddl_context_held(obj).await
     }
 
-    async fn apply_ddl(&self, ctx: &DdlContext, plan: &DdlPlan) -> AppResult<StructureOutcome> {
+    async fn apply_ddl_cancellable(
+        &self,
+        ctx: &DdlContext,
+        plan: &DdlPlan,
+        cancel: &StatementCancel,
+    ) -> AppResult<StructureOutcome> {
         if !self.structure_editing {
             return Err(ddl::not_available());
         }
-        self.run_ddl(ctx, plan).await
+        self.run_ddl(ctx, plan, cancel).await
     }
 
     async fn table_ddl(&self, obj: &ObjectRef) -> AppResult<String> {

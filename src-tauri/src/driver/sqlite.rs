@@ -1355,8 +1355,9 @@ impl SqliteSession {
         &self,
         ctx: &super::ddl::DdlContext,
         plan: &super::ddl::DdlPlan,
+        cancel: &StatementCancel,
     ) -> AppResult<super::ddl::StructureOutcome> {
-        let (ctx, plan) = (ctx.clone(), plan.clone());
+        let (ctx, plan, cancel) = (ctx.clone(), plan.clone(), cancel.clone());
         let file = self.file.clone();
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
@@ -1367,7 +1368,7 @@ impl SqliteSession {
                 return Err(AppError::new(ErrorKind::ConnectionLost, "session closed"));
             };
             // The file identity is read again under the write lock, inside (#790).
-            let (out, close) = structure::apply(c, &ctx, &plan, &file);
+            let (out, close) = structure::apply(c, &ctx, &plan, &file, &cancel);
             if close {
                 drop(held.take());
             }
@@ -1505,15 +1506,16 @@ impl Session for SqliteSession {
             .await
     }
 
-    async fn apply_ddl(
+    async fn apply_ddl_cancellable(
         &self,
         ctx: &super::ddl::DdlContext,
         plan: &super::ddl::DdlPlan,
+        cancel: &StatementCancel,
     ) -> AppResult<super::ddl::StructureOutcome> {
         if !self.structure_editing {
             return Err(super::ddl::not_available());
         }
-        self.run_ddl(ctx, plan).await
+        self.run_ddl(ctx, plan, cancel).await
     }
 
     async fn table_identity(&self, obj: &ObjectRef) -> AppResult<Option<String>> {

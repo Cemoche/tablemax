@@ -337,6 +337,10 @@ struct Workspace {
 struct ApplyCtl {
     /// Cancel was requested: the transaction must not start, or is being interrupted.
     cancel_requested: AtomicBool,
+    /// The same request, as a structure commit's driver sees it between two statements
+    /// (`Session::apply_ddl_cancellable`): a cancel request that reaches the server while
+    /// no statement runs does nothing there.
+    statement: StatementCancel,
     /// The browse connection's canceller, once the commit knows its connection.
     canceller: Mutex<Option<Arc<dyn Canceller>>>,
     /// The commit returned (applied, failed, cancelled or errored).
@@ -3201,6 +3205,7 @@ impl SessionManager {
             return Ok(());
         };
         ctl.cancel_requested.store(true, SeqCst);
+        ctl.statement.request();
         if ctl.cancelling.swap(true, SeqCst) {
             // Another loop is already re-sending for this commit: wait for its outcome.
             while ctl.cancelling.load(SeqCst) && !ctl.finished.load(SeqCst) {
@@ -5741,7 +5746,10 @@ impl SessionManager {
         if ctl.cancel_requested.load(SeqCst) {
             return Err(AppError::new(ErrorKind::Cancelled, "commit cancelled"));
         }
-        match browse.apply_ddl(&ctx, &plan).await {
+        match browse
+            .apply_ddl_cancellable(&ctx, &plan, &ctl.statement)
+            .await
+        {
             Ok(outcome) => Ok(outcome),
             // A cancel interrupted the statement (MySQL / MariaDB `KILL QUERY`): the outcome
             // is unknown, but the link is good, so the browse connection is not lost.
@@ -6768,6 +6776,8 @@ mod tests {
             StatementInterrupted,
             /// Waits for its canceller, then `Cancelled`.
             UntilCancelled,
+            /// Ignores its canceller; waits for the requested cancel, then `Cancelled`.
+            UntilRequested,
             Panics,
         }
 
@@ -6872,10 +6882,11 @@ mod tests {
                 }
                 Ok(ctx)
             }
-            async fn apply_ddl(
+            async fn apply_ddl_cancellable(
                 &self,
                 ctx: &DdlContext,
                 plan: &DdlPlan,
+                cancel: &StatementCancel,
             ) -> AppResult<StructureOutcome> {
                 self.applied.lock().unwrap().push(plan.statements.clone());
                 self.planned_on.lock().unwrap().push(ctx.clone());
@@ -6905,6 +6916,15 @@ mod tests {
                         ErrorKind::Connection,
                         ddl::TRUNCATE_INTERRUPTED,
                     )),
+                    // A backend between two statements: the cancel request does nothing,
+                    // only the requested cancel stops the commit.
+                    Apply::UntilRequested => {
+                        self.waiting.store(true, SeqCst);
+                        while !cancel.is_requested() {
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                        }
+                        Err(AppError::new(ErrorKind::Cancelled, "commit cancelled"))
+                    }
                     Apply::UntilCancelled => {
                         self.waiting.store(true, SeqCst);
                         while self.cancels.load(SeqCst) == 0 {
@@ -7457,6 +7477,21 @@ mod tests {
             assert!(!slot_free(&fx));
             fx.mgr.changes_cancel(WS).await.unwrap();
             assert_eq!(task.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+            assert!(slot_free(&fx));
+        }
+
+        /// Gate 2 of #560: the Cancel reaches the driver as a requested cancel too, which it
+        /// checks between two statements (where a cancel request to the server does nothing).
+        #[tokio::test]
+        async fn changes_cancel_is_requested_for_the_driver_between_statements() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            s.set(Apply::UntilRequested);
+            let task = start_commit(&fx);
+            until(|| s.waiting.load(SeqCst)).await;
+            fx.mgr.changes_cancel(WS).await.unwrap();
+            let e = task.await.unwrap().unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Cancelled);
             assert!(slot_free(&fx));
         }
 

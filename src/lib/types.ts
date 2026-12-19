@@ -755,7 +755,19 @@ export type DdlNote =
   | { kind: "viewsBroken"; names: string[] }
   /** Table actions, SQLite truncate: DELETE FROM fires the table's DELETE triggers (TRUNCATE elsewhere
    * does not) and applies ON DELETE actions of referencing foreign keys. Shown for every SQLite truncate. */
-  | { kind: "deleteTriggersFire" };
+  | { kind: "deleteTriggersFire" }
+  /** Who waits for the table while a long step of the commit runs (with a `tableRewrite` note):
+   * "readsAndWrites" (PostgreSQL ACCESS EXCLUSIVE) or "writes" (readers go on). */
+  | { kind: "tableLocked"; waits: LockWaits }
+  /** The commit may read or rewrite the whole table; `names`: the columns (indexes, for an
+   * index build) concerned. */
+  | { kind: "tableRewrite"; reason: RewriteReason; names: string[] };
+
+/** Who waits for a table a structure commit holds (`DdlNote` "tableLocked"). */
+export type LockWaits = "readsAndWrites" | "writes";
+
+/** Why a structure commit may read or rewrite the whole table (`DdlNote` "tableRewrite"). */
+export type RewriteReason = "typeChange" | "nullability" | "addedDefault" | "indexBuild" | "dropColumn";
 
 /** The exact SQL a structure commit runs (never executed by the preview). */
 export interface StructurePreview {
