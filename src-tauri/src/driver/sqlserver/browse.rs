@@ -18,16 +18,33 @@
 //! what the user has a permission on. A database that is not `ONLINE` (offline, restoring,
 //! recovering, suspect) or in `SINGLE_USER` mode is left out without being touched.
 //!
+//! Each read is also bounded in time ([`BROWSE_TIMEOUT`], the bound of Redis's browser
+//! calls): a server, or a network path, that stops answering mid-response would otherwise
+//! hold the call, and the session's lock, until the OS drops the TCP connection. Past it
+//! the call is dropped, which makes the session lost and closes its stream (the response
+//! may be half read, `conn.rs`), and the read is `ConnectionLost` [`NO_ANSWER`]: the
+//! manager rebuilds the browse connection on the next call (#932).
+//!
 //! Lists hold at most [`MAX_BROWSE_ROWS`] names (the first by name); the trait's return
 //! types have no truncation flag (candidate issue in the PR).
 
+use std::time::Duration;
+
 use super::SqlServerSession;
+use super::conn::Rows;
 use crate::driver::query::SqlParam;
 use crate::driver::{DbObject, ObjectKind};
 use crate::error::{AppError, AppResult, ErrorKind};
 
 /// Lock wait bound of a catalog read, in milliseconds.
 pub const CATALOG_LOCK_TIMEOUT_MS: u32 = 5000;
+
+/// Time bound of one browse read, the request and its whole response.
+pub const BROWSE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A browse read that ran past [`BROWSE_TIMEOUT`].
+pub const NO_ANSWER: &str =
+    "SQL Server did not answer within 60 s; the connection was closed";
 
 /// Names a browse list holds at most.
 pub const MAX_BROWSE_ROWS: usize = 100_000;
@@ -75,9 +92,20 @@ fn text(row: &tiberius::Row, i: usize) -> AppResult<String> {
     }
 }
 
+/// The rows of a catalog read, at most [`MAX_BROWSE_ROWS`], within [`BROWSE_TIMEOUT`].
+async fn read(s: &SqlServerSession, sql: &str, params: &[SqlParam]) -> AppResult<Rows> {
+    match tokio::time::timeout(BROWSE_TIMEOUT, s.rows_capped(sql, params, MAX_BROWSE_ROWS))
+        .await
+    {
+        Ok(rows) => rows,
+        // The call was dropped unfinished: the session is lost and its stream closed.
+        Err(_) => Err(AppError::new(ErrorKind::ConnectionLost, NO_ANSWER)),
+    }
+}
+
 /// The first column of each row, sorted by name (byte order, like the other drivers).
 async fn names(s: &SqlServerSession, sql: &str) -> AppResult<Vec<String>> {
-    let rows = s.rows_capped(sql, &[], MAX_BROWSE_ROWS).await?;
+    let rows = read(s, sql, &[]).await?;
     let mut out = rows
         .rows
         .iter()
@@ -103,18 +131,8 @@ pub(crate) async fn list_objects(
     schema: Option<&str>,
 ) -> AppResult<Vec<DbObject>> {
     let rows = match schema {
-        Some(name) => {
-            s.rows_capped(
-                LIST_OBJECTS,
-                &[SqlParam::Text(name.to_string())],
-                MAX_BROWSE_ROWS,
-            )
-            .await?
-        }
-        None => {
-            s.rows_capped(LIST_DEFAULT_SCHEMA_OBJECTS, &[], MAX_BROWSE_ROWS)
-                .await?
-        }
+        Some(name) => read(s, LIST_OBJECTS, &[SqlParam::Text(name.to_string())]).await?,
+        None => read(s, LIST_DEFAULT_SCHEMA_OBJECTS, &[]).await?,
     };
     let mut out = rows
         .rows
@@ -140,6 +158,7 @@ pub(crate) async fn list_objects(
 mod tests {
     use super::*;
     use crate::driver::sqlserver::fake::{self, Script};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const ALL: [&str; 4] = [
         LIST_DATABASES,
@@ -204,5 +223,54 @@ mod tests {
         assert!(e.message.contains("(error 1222"), "{}", e.message);
         assert!(!session.conn_is_lost());
         script.finish().await;
+    }
+
+    /// A server that stops answering after the first bytes of each browse response: every
+    /// read ends at the bound with `ConnectionLost`, the session lost, its lock released
+    /// and its stream closed (#932).
+    #[tokio::test]
+    async fn a_server_that_stops_answering_ends_the_read_at_the_bound() {
+        type Read = for<'a> fn(
+            &'a SqlServerSession,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = AppResult<()>> + Send + 'a>,
+        >;
+        let reads: [Read; 4] = [
+            |s| Box::pin(async move { list_databases(s).await.map(drop) }),
+            |s| Box::pin(async move { list_schemas(s).await.map(drop) }),
+            |s| Box::pin(async move { list_objects(s, Some("dbo")).await.map(drop) }),
+            |s| Box::pin(async move { list_objects(s, None).await.map(drop) }),
+        ];
+        for read in reads {
+            let (session, mut server) = fake::session().await;
+            tokio::time::pause();
+            let serve = tokio::spawn(async move {
+                fake::read_message(&mut server).await.unwrap();
+                // A header announcing 100 bytes, then 10 of them, then nothing.
+                let mut half = vec![4u8, 1, 0, 100, 0, 0, 1, 0];
+                half.extend_from_slice(&[0xFD; 10]);
+                server.write_all(&half).await.unwrap();
+                server
+            });
+            let started = tokio::time::Instant::now();
+            let e = read(&session).await.unwrap_err();
+            let took = started.elapsed();
+            assert_eq!(e.kind, ErrorKind::ConnectionLost, "{}", e.message);
+            assert_eq!(e.message, NO_ANSWER);
+            assert!(took >= BROWSE_TIMEOUT && took < BROWSE_TIMEOUT + Duration::from_secs(1));
+            assert!(session.conn_is_lost());
+            assert!(session.client_is_released(), "the lock is not held");
+            tokio::time::resume();
+            let mut server = serve.await.unwrap();
+            let mut rest = Vec::new();
+            tokio::time::timeout(Duration::from_secs(1), server.read_to_end(&mut rest))
+                .await
+                .expect("the client closed its end")
+                .unwrap();
+            assert_eq!(
+                list_schemas(&session).await.unwrap_err().kind,
+                ErrorKind::ConnectionLost
+            );
+        }
     }
 }

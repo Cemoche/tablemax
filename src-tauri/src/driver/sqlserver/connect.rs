@@ -118,6 +118,22 @@ pub(crate) struct TlsSettings {
 pub(crate) enum Trust {
     /// Not at all (`trust_cert`): `disable`, `prefer`, `require`. The modes that encrypt
     /// without verifying.
+    ///
+    /// Known gap (#933, until tiberius-ng changes): unlike the other engines' `NoVerify`
+    /// (`driver/tls.rs`), which accepts any certificate but still verifies the handshake
+    /// signature (CertificateVerify, `TLS_SIGNATURE_INVALID`), tiberius-ng 0.13.2's
+    /// `trust_cert` verifier (`NoCertVerifier`, `client/tls_stream/rustls_tls_stream.rs`)
+    /// accepts the signature without checking it, so these modes do not prove the server
+    /// holds the key of the certificate it sent, and `TLS_SIGNATURE_INVALID` is never
+    /// reported on SQL Server. The driver cannot supply its own verifier: tiberius-ng builds
+    /// the rustls `ClientConfig` itself (`TrustConfig` is crate-private; no setter takes a
+    /// `ClientConfig` or a `ServerCertVerifier`; `tls_crypto_provider` is refused with
+    /// `trust_cert`) and runs the TLS handshake itself, inside the TDS pre-login packets, so
+    /// the caller cannot hand it a TLS stream either. What these modes promise is unchanged
+    /// (encryption without identity: an interceptor can send a certificate of its own with a
+    /// valid signature anyway); `verifyFull` uses rustls' own verifier and checks both.
+    /// Not vendored for this: a copy of the TDS client for a check that adds no protection
+    /// against an interceptor in these modes; to revisit when tiberius-ng takes a verifier.
     AnyCertificate,
     /// Against the system's roots, the name being the host the user typed (`verifyFull`
     /// without a CA file); `ring` and TLS 1.2 pinned for the session.
