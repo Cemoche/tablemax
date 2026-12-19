@@ -1,0 +1,16 @@
+# Dependabot bumps the GitHub Actions that the workflows pin by commit sha (issue #447).
+# It rewrites `uses: owner/repo@<sha> # vX.Y.Z` to the new sha and updates the version comment
+# on the same line. scripts/check-pinned-actions.sh (Hygiene job) refuses any unpinned `uses:`.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      github-actions:
+        patterns: ["*"]
+    ignore:
+      # Pinned on purpose to the branch of the Rust version the project builds with
+      # (`# 1.96.0 (branch)`): a Rust bump is a deliberate change, not a weekly PR.
+      - dependency-name: "dtolnay/rust-toolchain"

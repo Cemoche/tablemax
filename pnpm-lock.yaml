@@ -4,6 +4,14 @@ settings:
   autoInstallPeers: true
   excludeLinksFromLockfile: false
 
+overrides:
+  '@babel/core>semver': ^6.3.2
+
+patchedDependencies:
+  '@glideapps/glide-data-grid@6.0.3':
+    hash: 4efc1e2409f78410ac7b6c9dc5dcd5251f186f0540558cbabae8d8dfaaee7bd4
+    path: patches/glide-data-grid-exact-pixel-ratio.patch
+
 importers:
 
   .:
@@ -34,7 +42,7 @@ importers:
         version: 5.3.0
       '@glideapps/glide-data-grid':
         specifier: ^6.0.3
-        version: 6.0.3(lodash@4.18.1)(marked@4.3.0)(react-dom@19.3.1(react@19.3.1))(react-responsive-carousel@3.2.23)(react@19.3.1)
+        version: 6.0.3(patch_hash=4efc1e2409f78410ac7b6c9dc5dcd5251f186f0540558cbabae8d8dfaaee7bd4)(lodash@4.18.1)(marked@4.3.0)(react-dom@19.3.1(react@19.3.1))(react-responsive-carousel@3.2.23)(react@19.3.1)
       '@lezer/highlight':
         specifier: ^1.2.5
         version: 1.2.5
@@ -1537,8 +1545,8 @@ packages:
   scheduler@0.28.0:
     resolution: {integrity: sha512-juorfCmIkIw8tT+p5BXSm6PJjQF/ycEYmKyzURCIt/RaZIhL+PulbQ9Yu2z1HdOJDdqDTlxA1+xKBmHXJsczAw==}
 
-  semver@6.3.1:
-    resolution: {integrity: sha512-BR7VvDCVHO+q2xBEWskxS6DJE1qRnb7DxzUrogb71CWoSficBxYsiAGd+Kl0mmq/MprG9yArRkyrQxTO6XjMzA==}
+  semver@6.3.2:
+    resolution: {integrity: sha512-GYrCADwpu6yV5OAvchkQ27Z5wwMxWAEMg5NNWjyHh/5DboFFqbdbvYNIvZouQpxXyeMPoTOh0vdPYKlf0ZswdQ==}
     hasBin: true
 
   source-map-js@1.2.2:
@@ -1821,7 +1829,7 @@ snapshots:
       debug: 4.4.3
       gensync: 1.0.0-beta.2
       json5: 2.2.3
-      semver: 6.3.1
+      semver: 6.3.2
     transitivePeerDependencies:
       - supports-color
 
@@ -1839,7 +1847,7 @@ snapshots:
       '@babel/helper-validator-option': 7.29.7
       browserslist: 4.29.3
       lru-cache: 5.1.1
-      semver: 6.3.1
+      semver: 6.3.2
 
   '@babel/helper-globals@7.29.7': {}
 
@@ -2033,7 +2041,7 @@ snapshots:
 
   '@fontsource/jetbrains-mono@5.3.0': {}
 
-  '@glideapps/glide-data-grid@6.0.3(lodash@4.18.1)(marked@4.3.0)(react-dom@19.3.1(react@19.3.1))(react-responsive-carousel@3.2.23)(react@19.3.1)':
+  '@glideapps/glide-data-grid@6.0.3(patch_hash=4efc1e2409f78410ac7b6c9dc5dcd5251f186f0540558cbabae8d8dfaaee7bd4)(lodash@4.18.1)(marked@4.3.0)(react-dom@19.3.1(react@19.3.1))(react-responsive-carousel@3.2.23)(react@19.3.1)':
     dependencies:
       '@linaria/react': 4.5.4(react@19.3.1)
       canvas-hypertxt: 1.0.3
@@ -3062,7 +3070,7 @@ snapshots:
 
   scheduler@0.28.0: {}
 
-  semver@6.3.1: {}
+  semver@6.3.2: {}
 
   source-map-js@1.2.2: {}
 

@@ -8,7 +8,7 @@ import { strings } from "../../lib/strings";
 import type { ColumnDefault, ObjectRef } from "../../lib/types";
 import { canRestoreTo } from "../../lib/useRestoreFocus";
 import { useChrome, useOnRequest } from "../../stores/chrome";
-import { refusedEntry, structureSignature, tabDatabase, usePendingChanges } from "../../stores/pendingChanges";
+import { refusedEntry, structureSignature, tabDatabase, tabTarget, usePendingChanges } from "../../stores/pendingChanges";
 import { InertSql } from "../safety/InertSql";
 import { focusActiveTab, guardFocusRestore } from "../workspace/focusActiveTab";
 import { usePaneFocused } from "../workspace/paneContext";
@@ -136,7 +136,7 @@ export function StructureChangesPanel({ workspaceId, tabId, object }: Props) {
       const target = { schema, name };
       // Through a promise chain: whatever the call does, the failure is shown, not thrown.
       Promise.resolve()
-        .then(() => ipc.structurePreview(workspaceId, tabDatabase(tabId), target, entries.map((e) => e.op)))
+        .then(() => ipc.structurePreview(workspaceId, tabDatabase(tabId), tabTarget(tabId), target, entries.map((e) => e.op)))
         .then(
         (preview) => {
           if (mine !== seq.current) return;

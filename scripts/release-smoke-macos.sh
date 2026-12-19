@@ -18,19 +18,25 @@
 #    as built (never downloaded, so without the quarantine attribute) and of a copy carrying
 #    the quarantine attribute a browser download sets.
 # 4. Only when 1 and 2 passed: the app is opened (`open`, like a double click); a window
-#    within 30 s (System Events, which needs the Accessibility permission GitHub's macOS
+#    within 30 s (the app builds it hidden and shows it when its page script starts, or after
+#    its SHOW_FALLBACK, #804; System Events, which needs the Accessibility permission GitHub's macOS
 #    runners give osascript); its stdout and stderr in the files read below (lsof); still
 #    running <seconds> (default 20) later; screenshot
 #    (screencapture); AppleScript `quit` -> the process ends within 10 s (an Apple event,
 #    which goes through close_gate since #526, terminate.rs). app.db exists. Second launch:
 #    the menu item "Quit TableMax" (ours, which menu.rs sends through close_gate) -> the
-#    process ends before close_gate's 2 s fallback. Neither launch's stderr may hold
+#    process ends before close_gate's 2 s fallback, or later with close_gate's "answered its
+#    close request" line on its stderr (a warning: the runner was slow, #607). Neither launch's stderr may hold
 #    close_gate's "closed by the fallback" line: the page answered both flush requests
 #    (whether it wrote anything, and the pending-changes question, are not visible here). The quarantined copy is opened as a user would: whether macOS
 #    showed its window and the texts of the dialogs on screen are recorded (info), with a
 #    second screenshot.
 #    A launch that close_gate's fallback closed (its stderr line) is tried once more, with an
-#    info line for the first attempt; the retry falling back too fails.
+#    info line for the first attempt; the retry falling back too fails. Since #795 that
+#    fallback closes only a window whose page script did not run at the close request (a
+#    blank webview); a page that runs and does not answer is never closed unasked (the app
+#    asks its user natively after close_gate's UNRESPONSIVE_BOUND), so its quit does not end
+#    the process and fails the check above.
 #    Last: no crash report in ~/Library/Logs/DiagnosticReports, no Rust panic in the output.
 # 5. The README's `xattr -dr com.apple.quarantine` removes the attribute from the copy.
 # Processes it started are stopped on the way out; the data directory is left in place.
@@ -41,6 +47,9 @@ IDENTIFIER=io.github.cemoche.tablemax # identifier: names the data directory
 MIN_MACOS=13.3                        # bundle.macOS.minimumSystemVersion, tauri.macos.conf.json
 QUIT_ITEM="Quit TableMax"             # labels.quit in src/lib/macos-menu.json
 CLOSE_FALLBACK=2                      # seconds: CLOSE_FALLBACK in src-tauri/src/close_gate.rs
+READY_TIMEOUT="${TABLEMAX_SMOKE_READY_TIMEOUT:-60}" # seconds after open for the page script's stderr line (#607)
+READY_WARN_AFTER=20                   # later than this: a warning annotation (a slow first start)
+SHOW_FALLBACK=10                      # seconds: SHOW_FALLBACK in src-tauri/src/window_show.rs (WINDOW_TIMEOUT stays above it)
 WINDOW_TIMEOUT=30
 EXIT_TIMEOUT=10
 GATEKEEPER_WAIT=20
@@ -487,12 +496,44 @@ launch() {
   fi
   IFS='|' read -r count title size <<<"$win"
   ok "$1: window shown $(since "$start")s after open (System Events: $count window(s), the first named '$title', $size)"
+  if grep -q 'window shown by the fallback' "$WORK/$1.err" 2>/dev/null; then
+    info "$1: page script not started within ${SHOW_FALLBACK}s: the app's fallback showed the window (#804)"
+  fi
   capture_check "$1"
+  wait_page_script "$1" "$start"
+  return 0
+}
+
+# wait_page_script <name> <start>: waits at most READY_TIMEOUT s after open for the page
+# script's stderr line (commands.rs `window_ready`, sent before React mounts) and says how long
+# it took, with a warning annotation past READY_WARN_AFTER s: a slow first start is told apart
+# from a page that never started, before the app is asked to quit. None within the bound: an
+# info line; the quit then goes to close_gate's fallback (its line is checked by the caller).
+wait_page_script() {
+  local line="" t
+  while less_than "$(since "$2")" "$READY_TIMEOUT"; do
+    line="$(grep -m1 'page script of window "main" started' "$WORK/$1.err" 2>/dev/null)"
+    [[ -n "$line" ]] && break
+    alive "$PID" || break
+    sleep 0.25
+  done
+  if [[ -n "$line" ]]; then
+    t="$(since "$2")"
+    ok "$1: page script started ${t}s after open: $line"
+    if ! less_than "$t" "$READY_WARN_AFTER"; then
+      echo "::warning title=Slow page start::macOS: $1: the page script started ${t}s after open, more than ${READY_WARN_AFTER}s"
+    fi
+  else
+    info "$1: page script did not start within ${READY_TIMEOUT}s of open (no 'page script of window \"main\" started' line on its stderr)"
+  fi
 }
 
 # fell_back <name>: close_gate printed its "closed by the fallback" line in that launch's
 # stderr (close_gate.rs). This line, not the measured time, is the authoritative signal.
 fell_back() { grep -q 'closed by the fallback' "$WORK/$1.err" 2>/dev/null; }
+# answered <name>: close_gate printed its "answered its close request" line (the page
+# flushed and confirmed) in that launch's stderr.
+answered() { grep -q 'window "main" answered its close request' "$WORK/$1.err" 2>/dev/null; }
 
 # first_cycle <name>: launch, up for <seconds>, screenshot, AppleScript quit. Returns 0 (clean),
 # 1 (a FAIL was printed) or 3 (closed by close_gate's fallback: nothing judged yet, the caller
@@ -535,7 +576,7 @@ first_cycle() {
 second_cycle() {
   local out rc start elapsed
   launch "$1" || return 1
-  sleep "$SECONDS_UP" # the page registers its flush listener
+  sleep "$SECONDS_UP"
   if ! alive "$PID"; then
     fail "second launch: the app ended before the menu Quit"
     show_output "$1"
@@ -557,6 +598,10 @@ second_cycle() {
     return 3
   elif less_than "$elapsed" "$CLOSE_FALLBACK"; then
     ok "menu '$QUIT_ITEM': the app ended ${elapsed}s after the click, before close_gate's ${CLOSE_FALLBACK}s fallback (our item goes through close_gate; the page answered its flush request)"
+  elif answered "$1"; then
+    # The page's own line says it answered: the time measured the runner, not the page (#607).
+    ok "menu '$QUIT_ITEM': the app ended ${elapsed}s after the click; the page answered its flush request (close_gate's line)"
+    info "warning: the app ended ${CLOSE_FALLBACK}s or more after the menu click although its page answered: a slow runner"
   else
     fail "menu '$QUIT_ITEM': the app ended ${elapsed}s after the click, at or past close_gate's ${CLOSE_FALLBACK}s fallback: the page did not answer its flush request in time"
     return 1

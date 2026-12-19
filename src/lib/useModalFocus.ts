@@ -1,5 +1,7 @@
 import { type RefObject, useLayoutEffect, useRef } from "react";
+import { isComposing } from "./shortcuts";
 import { canRestoreTo, useRestoreFocus } from "./useRestoreFocus";
+import { useSyncRef } from "./useSyncRef";
 
 const CANDIDATES =
   'a[href], area[href], button, input, select, textarea, iframe, summary, [tabindex], [contenteditable]:not([contenteditable="false"])';
@@ -33,6 +35,8 @@ export function tabStops(root: HTMLElement): HTMLElement[] {
 interface Trap {
   ref: RefObject<HTMLElement | null>;
   initial: HTMLElement | null;
+  /** What Escape does for this modal (the latest one the dialog passed); none: Escape is not its. */
+  onEscape: (() => void) | null;
 }
 
 /** The open traps, oldest first: only the last one (the topmost dialog) handles Tab. */
@@ -47,6 +51,35 @@ const openListeners = new Set<() => void>();
 export function isTopModal(root: Element | null): boolean {
   const top = traps[traps.length - 1];
   return !top || top.ref.current === root;
+}
+
+/**
+ * The one Escape rule of every modal (#426): the TOPMOST trap owns the key, wherever the focus
+ * is (the body after a press on the overlay included). One press runs exactly one handler, the
+ * top one's, and a modal whose handler does nothing (busy) still consumes it, so the modal
+ * below never closes on the same press. A document listener in the bubble phase, taking the key
+ * from the window listeners after it. A menu or popover inside the modal keeps its own Escape
+ * only on its element (a React `onKeyDown` that stops or prevents it) or in the capture phase;
+ * a document listener it registers after the trap opened never sees the key (an open
+ * `role="menu"` is the exception: the modal leaves the key to it). A key already taken, an IME
+ * composition, a trap under `[hidden]` and a held key's repeats never close a modal. The top
+ * is the last OPENED trap, not the one drawn on top. Installed while a trap is open.
+ */
+function onEscapeKey(e: KeyboardEvent): void {
+  if (e.key !== "Escape" || e.defaultPrevented || isComposing(e)) return;
+  const top = [...traps].reverse().find((t) => !t.ref.current?.closest("[hidden]"));
+  if (!top?.onEscape) return;
+  // A modal that does not trap the focus (not ours to know) shown over it answers its own Escape.
+  const untrapped = [...document.querySelectorAll('[aria-modal="true"]')].some(
+    (el) => !el.closest("[hidden]") && !traps.some((t) => t.ref.current === el),
+  );
+  if (untrapped) return;
+  // An open menu (a context menu listens on the document or the window, after this listener)
+  // is above the modal: its Escape closes it first, the modal stays.
+  if (document.querySelector('[role="menu"]:not([hidden])')) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  if (!e.repeat) top.onEscape();
 }
 
 /** Focuses the first of `order` that takes the focus (one laid out invisible does not). */
@@ -117,19 +150,33 @@ export function onModalOpen(listener: () => void): () => void {
 }
 
 /**
+ * Tells the listeners of `onModalOpen` that a dialog (or an overlay that takes the keys, such
+ * as the tab switcher's list) has just opened. `useFocusTrap` does it for every modal.
+ */
+export function notifyModalOpen(): void {
+  for (const listener of [...openListeners]) listener();
+}
+
+/**
  * Keeps Tab and Shift+Tab inside `ref` while `active`: a `document` listener, so it also
  * works when the focus fell to the body (a press on the dialog's background) or stayed on
  * the page behind; from there it enters at the element the dialog focused first. With
  * modals stacked, only the last opened one acts. Tab with Ctrl, Alt or Meta and a Tab
  * already handled (`defaultPrevented`) are left alone.
  */
-export function useFocusTrap(ref: RefObject<HTMLElement | null>, active = true): void {
+export function useFocusTrap(ref: RefObject<HTMLElement | null>, active = true, onEscape?: () => void): void {
+  // The latest handler, kept for the trap without re-running its effect (set after render).
+  const escapeRef = useRef(onEscape);
+  useLayoutEffect(() => {
+    escapeRef.current = onEscape;
+  });
+  const hasEscape = onEscape !== undefined;
   // A layout effect: the trap holds before the first paint, and is gone from the stack
   // before a closing dialog's focus restore (a passive cleanup) looks at it.
   useLayoutEffect(() => {
     if (!active) return;
     const root = ref.current;
-    const trap: Trap = { ref, initial: null };
+    const trap: Trap = { ref, initial: null, onEscape: hasEscape ? () => escapeRef.current?.() : null };
     // The element the dialog focuses first: already focused (autoFocus runs before layout
     // effects), else the first one focused inside it (a focus effect of the dialog).
     const now = document.activeElement;
@@ -138,8 +185,9 @@ export function useFocusTrap(ref: RefObject<HTMLElement | null>, active = true):
       if (trap.initial === null && e.target instanceof HTMLElement && e.target !== root) trap.initial = e.target;
     };
     root?.addEventListener("focusin", onFocusIn);
+    if (traps.length === 0) document.addEventListener("keydown", onEscapeKey);
     traps.push(trap);
-    for (const listener of [...openListeners]) listener();
+    notifyModalOpen();
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Tab" || e.defaultPrevented || e.ctrlKey || e.altKey || e.metaKey) return;
       if (traps[traps.length - 1] !== trap || !ref.current) return;
@@ -151,8 +199,9 @@ export function useFocusTrap(ref: RefObject<HTMLElement | null>, active = true):
       document.removeEventListener("keydown", onKey);
       root?.removeEventListener("focusin", onFocusIn);
       traps.splice(traps.indexOf(trap), 1);
+      if (traps.length === 0) document.removeEventListener("keydown", onEscapeKey);
     };
-  }, [ref, active]);
+  }, [ref, active, hasEscape]);
 }
 
 /**
@@ -161,11 +210,18 @@ export function useFocusTrap(ref: RefObject<HTMLElement | null>, active = true):
  * (`useRestoreFocus`). With another dialog still open, the focus never goes behind it: the
  * opener if it is inside that dialog, else that dialog's entry point. With none, an opener
  * that is gone (a closed palette's field) gives way to `fallback` (where the caller wants it).
- * The dialog still chooses its own first focus (`autoFocus` or an effect) and its own Escape.
+ * The dialog still chooses its own first focus (`autoFocus` or an effect). Escape is the
+ * topmost modal's, wherever the focus is: `onEscape` runs for it (doing nothing while busy is
+ * fine: the press is consumed all the same), once per press; without it, Escape is not the
+ * dialog's. No dialog listens for Escape itself.
  */
-export function useModalFocus(ref: RefObject<HTMLElement | null>, fallback?: () => Element | null | undefined): void {
+export function useModalFocus(
+  ref: RefObject<HTMLElement | null>,
+  fallback?: () => Element | null | undefined,
+  onEscape?: () => void,
+): void {
   const fallbackRef = useRef(fallback);
-  fallbackRef.current = fallback;
+  useSyncRef(fallbackRef, fallback);
   useRestoreFocus((opener) => {
     const top = traps[traps.length - 1];
     const topRoot = top?.ref.current;
@@ -178,5 +234,5 @@ export function useModalFocus(ref: RefObject<HTMLElement | null>, fallback?: () 
     const other = fallbackRef.current?.();
     return canRestoreTo(other) ? other : null;
   });
-  useFocusTrap(ref);
+  useFocusTrap(ref, true, onEscape);
 }

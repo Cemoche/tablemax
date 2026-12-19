@@ -3,8 +3,12 @@ import { useEffectiveShortcut } from "../../lib/keymap";
 import { isMac } from "../../lib/platform";
 import { isModalOpen, matchCombination } from "../../lib/shortcuts";
 import { strings } from "../../lib/strings";
+import { notifyModalOpen } from "../../lib/useModalFocus";
+import { canRestoreTo, resolveOpener } from "../../lib/useRestoreFocus";
 import { type Workspace, useWorkspaces } from "../../stores/workspaces";
+import { guardFocusRestore } from "./focusActiveTab";
 import { tabKindLabel, tabTitle, tabsByMru } from "./tabInfo";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 /**
  * The keys (`KeyboardEvent.key`) of the modifiers a spec holds down while its key is
@@ -36,10 +40,15 @@ export function TabSwitcher({ workspace }: { workspace: Workspace }) {
   const [index, setIndex] = useState<number | null>(null);
   const indexRef = useRef<number | null>(null);
   const wsRef = useRef(workspace);
-  wsRef.current = workspace;
+  useSyncRef(wsRef, workspace);
   const { id } = workspace;
   /** The modifier keys whose release activates the selection (those of the opening spec). */
   const heldRef = useRef<string[]>([]);
+  /**
+   * Where the focus was when the list opened, by the same handoff as the dialogs (#802): the
+   * trigger of a popover the list closed, not that popover's own item.
+   */
+  const openerRef = useRef<Element | null>(null);
 
   useEffect(() => {
     const set = (i: number | null) => {
@@ -64,6 +73,11 @@ export function TabSwitcher({ workspace }: { workspace: Workspace }) {
         } else if (e.code === "Escape") {
           e.preventDefault();
           set(null);
+          // Cancelled: the focus a closed popover lost goes back to where it came from.
+          const opener = openerRef.current;
+          openerRef.current = null;
+          const now = document.activeElement;
+          if ((!now || now === document.body) && canRestoreTo(opener)) guardFocusRestore(() => opener.focus());
         }
         return;
       }
@@ -78,7 +92,12 @@ export function TabSwitcher({ workspace }: { workspace: Workspace }) {
       heldRef.current = heldModifiers(fwd ? nextSpec : prevSpec);
       // Nothing held to release: no list to cycle (index and heldRef stay unused), switch now.
       if (heldRef.current.length === 0) activateTab(id, tabs[target].id);
-      else set(target);
+      else {
+        // Its list is drawn over the page: no menu or popover stays open beside it.
+        openerRef.current = resolveOpener();
+        notifyModalOpen();
+        set(target);
+      }
     };
     const onKeyUp = (e: KeyboardEvent) => {
       const cur = indexRef.current;
@@ -102,7 +121,7 @@ export function TabSwitcher({ workspace }: { workspace: Workspace }) {
   if (index === null) return null;
   const tabs = tabsByMru(workspace);
   return (
-    <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center">
+    <div className="pointer-events-none fixed inset-0 z-modal flex items-center justify-center">
       <ul
         role="listbox"
         aria-label={strings.workspace.tabSwitcherLabel}

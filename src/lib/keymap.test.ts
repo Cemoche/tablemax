@@ -29,10 +29,15 @@ import {
   shadowingAction,
   isValidShortcut,
   withCombination,
+  withoutCombination,
   useAction,
   useEffectiveShortcut,
+  useEffectiveShortcuts,
 } from "./keymap";
-import { __setNonLatinLayoutForTests, fieldKeepsKey, matchShortcut } from "./shortcuts";
+import { cleanKeymap } from "../features/settings/bounds";
+import { ariaShortcut, formatShortcut } from "./platform";
+import { __setNonLatinLayoutForTests, fieldKeepsKey, matchCombination, matchShortcut } from "./shortcuts";
+import { tip } from "./tooltip";
 import { specEditsText } from "./textEditingKeys";
 
 beforeEach(() => {
@@ -113,6 +118,7 @@ test("the defaults are the combinations the code binds today", () => {
     "pane.focusNext": "F6",
     "pane.focusPrevious": "Shift+F6",
     "processes.open": "Mod+.",
+    "documents.cycleView": "Alt+V",
   });
   const scope = (id: KeymapActionId) => KEYMAP_ACTIONS.find((a) => a.id === id)?.scope;
   expect(scope("query.new")).toBe("global");
@@ -221,14 +227,36 @@ test("hidden_actions: an action whose feature no engine offers is not listed, an
   expect(actionCapability("processes.open")).toBe("processes");
   expect(isActionListed("processes.open", () => false)).toBe(false);
   expect(isActionListed("processes.open", (cap) => cap === "processes")).toBe(true);
-  // It is the only action behind a capability: every other one is listed whatever is offered.
-  expect(KEYMAP_ACTIONS.filter((a) => actionCapability(a.id) !== null).map((a) => a.id)).toEqual(["processes.open"]);
-  expect(KEYMAP_ACTIONS.filter((a) => !isActionListed(a.id, () => false)).map((a) => a.id)).toEqual(["processes.open"]);
+  // The documents view switch (#738) is behind the MongoDB flag's capability. These are the only
+  // actions behind a capability: every other one is listed whatever is offered.
+  expect(actionCapability("documents.cycleView")).toBe("documents");
+  expect(KEYMAP_ACTIONS.filter((a) => actionCapability(a.id) !== null).map((a) => a.id)).toEqual([
+    "processes.open",
+    "documents.cycleView",
+  ]);
+  expect(KEYMAP_ACTIONS.filter((a) => !isActionListed(a.id, () => false)).map((a) => a.id)).toEqual([
+    "processes.open",
+    "documents.cycleView",
+  ]);
   // Hidden, it keeps Mod+.: a binding made now would collide with it once the feature ships.
   for (const mac of [false, true]) {
     expect(conflictFor("history.toggle", "Mod+.", {}, mac), `mac=${mac}`).toBe("processes.open");
     expect(conflictAnywhere("history.toggle", "Mod+.", {}), `mac=${mac}`).toBe("processes.open");
   }
+});
+
+test("documents.cycleView (#738): Alt+V, Mod+Alt+V on macOS, in the table tab scope, conflicting with nothing", () => {
+  expect(KEYMAP_ACTIONS.find((a) => a.id === "documents.cycleView")?.scope).toBe("tableTab");
+  expect(effectiveShortcuts("documents.cycleView", {}, false)).toEqual(["Alt+V"]);
+  expect(effectiveShortcuts("documents.cycleView", {}, true)).toEqual(["Mod+Alt+V"]);
+  for (const mac of [false, true]) {
+    const [spec] = effectiveShortcuts("documents.cycleView", {}, mac);
+    expect(conflictFor("documents.cycleView", spec, {}, mac), `mac=${mac}`).toBeNull();
+    expect(builtinKeyFor("documents.cycleView", spec, mac), `mac=${mac}`).toBeNull();
+    expect(editorKeyFor("documents.cycleView", spec, mac), `mac=${mac}`).toBe(false);
+  }
+  // Hidden while MongoDB is off, but its keys stay reserved.
+  expect(conflictFor("tab.next", "Alt+V", {}, false)).toBe("documents.cycleView");
 });
 
 test("shift_f6_is_valid (#264): Shift with a function key is a shortcut, and F6 / Shift+F6 match", () => {
@@ -260,6 +288,20 @@ test("ctrl_brackets_and_pageup_cycle_tabs: the tab actions also answer to Mod+[ 
   // Without Shift, Mod+[ is not the previous workspace (Mod+Shift+[).
   expect(conflictFor("workspace.previous", "Mod+Shift+[", {}, false)).toBeNull();
   expect(conflictFor("query.new", "Mod+[", {}, false)).toBe("tab.previous");
+});
+
+test("no_shortcut: useAction on an empty entry binds nothing and does not throw (#432)", () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "workspace.next": "" } } });
+  const handler = vi.fn();
+  const { result } = renderHook(() => ({ keys: useEffectiveShortcuts("workspace.next"), key: useEffectiveShortcut("workspace.next") }));
+  renderHook(() => useAction("workspace.next", handler));
+  const press = (init: KeyboardEventInit) => window.dispatchEvent(new KeyboardEvent("keydown", init));
+  press({ code: "BracketRight", ctrlKey: true, shiftKey: true });
+  press({ code: "PageDown", ctrlKey: true, shiftKey: true });
+  press({ key: "" });
+  expect(handler).not.toHaveBeenCalled();
+  expect(result.current).toEqual({ keys: [], key: "" });
 });
 
 test("useAction binds every effective combination of an action", () => {
@@ -390,7 +432,7 @@ test("effectiveShortcut takes a valid override and falls back on unknown or inva
   expect(effectiveShortcut("query.new", {})).toBe("Mod+T");
   expect(effectiveShortcut("query.new", { "query.new": "Mod+Shift+N" })).toBe("Mod+Shift+N");
   expect(effectiveShortcut("query.new", { "query.new": "Mod-N" })).toBe("Mod+T");
-  expect(effectiveShortcut("query.new", { "query.new": "" })).toBe("Mod+T");
+  expect(effectiveShortcut("query.new", { "query.new": "" })).toBe(""); // no shortcut (#432), not the default
   expect(effectiveShortcut("query.new", { "query.newer": "Mod+N" })).toBe("Mod+T");
   expect(effectiveShortcut("query.new", { "query.new": 42 } as unknown as Record<string, string>)).toBe("Mod+T");
   // An inherited property is not an override.
@@ -400,7 +442,7 @@ test("effectiveShortcut takes a valid override and falls back on unknown or inva
 test("single_alternate_entry: an entry lists the action's combinations, main one first, separated by spaces (#156)", () => {
   expect(keymapEntrySpecs("Mod+K")).toEqual(["Mod+K"]);
   expect(keymapEntrySpecs("Ctrl+Tab Mod+J Mod+PageDown")).toEqual(["Ctrl+Tab", "Mod+J", "Mod+PageDown"]);
-  for (const bad of ["", " ", "Mod+K ", " Mod+K", "Mod+K  Mod+J", "Mod+K Mod-J", "Mod+K,Mod+J", "Mod+J Mod+J", "Mod+Shift+J Shift+Mod+J", 42, null]) {
+  for (const bad of [" ", "Mod+K ", " Mod+K", "Mod+K  Mod+J", "Mod+K Mod-J", "Mod+K,Mod+J", "Mod+J Mod+J", "Mod+Shift+J Shift+Mod+J", 42, null]) {
     expect(keymapEntrySpecs(bad), JSON.stringify(bad)).toBeNull();
   }
   const fkeys = (n: number) => Array.from({ length: n }, (_, i) => `F${i + 1}`).join(" ");
@@ -573,6 +615,7 @@ test("grid_keys (#149): Glide's own keys are refused to the actions a focused gr
     "grid.previousPage",
     "grid.nextPage",
     "tab.reload",
+    "documents.cycleView",
   ]);
   // No default is a grid key for its action (Back is Alt+←, Previous page Ctrl+←).
   for (const mac of [false, true]) {
@@ -1247,4 +1290,54 @@ test("defaults_left_to_fields (#377): which default combinations a text field ke
     "A default combination is a key text fields edit with: it will not act while a field has the focus. Decide: pick another default, or read it where no field has the focus (the component's own keydown, skipInEditable) and add it to DEFAULTS_LEFT_TO_FIELDS with the reason.",
   ).toEqual([]);
   expect([...kept].sort()).toEqual(Object.keys(DEFAULTS_LEFT_TO_FIELDS).sort());
+});
+
+test("remove_one_combination: withoutCombination drops one of several and keeps the rest (#432)", () => {
+  // An alternate goes, the main one stays; the entry lists what is left.
+  expect(withoutCombination({}, "tab.next", 1, false)).toEqual({ "tab.next": "Ctrl+Tab Mod+PageDown" });
+  // The main one goes: the next one becomes the main combination.
+  expect(effectiveShortcuts("tab.next", withoutCombination({}, "tab.next", 0, false), false)).toEqual(["Mod+]", "Mod+PageDown"]);
+  // Removing again, from a saved entry; other actions untouched.
+  expect(withoutCombination({ "tab.next": "Ctrl+Tab Mod+PageDown", "query.new": "Mod+N" }, "tab.next", 1, false)).toEqual({
+    "tab.next": "Ctrl+Tab",
+    "query.new": "Mod+N",
+  });
+  // The merge with the defaults does not bring the removed one back: the entry wins over them.
+  const next = withoutCombination({}, "tab.next", 2, false);
+  expect(effectiveShortcuts("tab.next", next, false)).toEqual(["Ctrl+Tab", "Mod+]"]);
+  // It survives the validation a save and a reload go through (the stored string stays a valid entry).
+  expect(keymapEntrySpecs(next["tab.next"])).toEqual(["Ctrl+Tab", "Mod+]"]);
+  // An entry saved before #432 (one combination for all) loads as it did.
+  expect(effectiveShortcuts("tab.next", { "tab.next": "Alt+N" }, false)).toEqual(["Alt+N"]);
+  // A bad index changes nothing.
+  expect(withoutCombination({}, "tab.next", 7, false)).toEqual({});
+  // Re-adding is a rebind of the remaining list: Reset (deleting the entry) restores all defaults.
+  expect(effectiveShortcuts("tab.next", {}, false)).toHaveLength(3);
+});
+
+test("no_shortcut: an empty entry means no shortcut, which is not the defaults (#432)", () => {
+  expect(keymapEntrySpecs("")).toEqual([]);
+  expect(keymapEntrySpecs(" ")).toBeNull();
+  // Removing the last combination leaves the empty entry, not a deleted key.
+  const none = withoutCombination({ "query.new": "Mod+Shift+N" }, "query.new", 0, false);
+  expect(none).toEqual({ "query.new": "" });
+  expect(withoutCombination({}, "query.new", 0, false)).toEqual({ "query.new": "" });
+  // No entry: the defaults. Empty entry: nothing.
+  expect(effectiveShortcuts("query.new", {}, false)).not.toEqual([]);
+  expect(effectiveShortcuts("query.new", none, false)).toEqual([]);
+  expect(effectiveShortcut("query.new", none, false)).toBe("");
+  expect(alternateShortcuts("tab.next", { "tab.next": "" }, false)).toEqual([]);
+  // A saved keymap with an empty entry survives the clean-up the store applies on load.
+  expect(cleanKeymap({ "query.new": "", nope: "", "tab.next": " " })).toEqual({ "query.new": "" });
+  // An action with no shortcut conflicts with nothing, and frees its old keys.
+  expect(conflictFor("tab.close", "Mod+Shift+N", none, false)).toBeNull();
+  expect(conflictFor("tab.close", "Mod+T", none, false)).toBeNull(); // the old default is free
+  // Recording a combination on it makes that its only one.
+  expect(withCombination(none, "query.new", 0, "Mod+Shift+N", false)).toEqual({ "query.new": "Mod+Shift+N" });
+  // Nothing matches an empty spec, whatever the event, and nothing is displayed or announced.
+  expect(matchCombination(new KeyboardEvent("keydown", { key: "" }), "")).toBe(false);
+  expect(matchCombination(new KeyboardEvent("keydown", { key: "a" }), "")).toBe(false);
+  expect(formatShortcut("")).toBe("");
+  expect(ariaShortcut("")).toBeUndefined();
+  expect(tip("Label", formatShortcut(""))).toEqual({ "data-tooltip": "Label" });
 });

@@ -1,6 +1,6 @@
 [package]
 name = "tablemax"
-version = "0.2.0-beta.1"
+version = "0.2.0-beta.2"
 description = "TableMax, a free desktop database client"
 authors = ["Cem Yildirim and the TableMax contributors"]
 license = "GPL-3.0-or-later"
@@ -21,6 +21,19 @@ tauri-build = { version = "2", features = [] }
 # purpose, in both places, and re-run `window_guard::tests` (they drive Tauri's IPC entry).
 tauri = { version = "=2.12.4", features = [] }
 tauri-plugin-dialog = "2.8"
+# The question about a window that does not answer (`close_gate`, #795): asked through rfd
+# itself, not the dialog plugin, which reports Escape as the second button (Close) and so
+# cannot have "Wait" both as the default button and as Escape. Same version and features
+# as the plugin's (gtk3 is the plugin's default backend; TaskDialog on Windows).
+rfd = { version = "0.16", default-features = false, features = ["gtk3", "common-controls-v6"] }
+# Updates (updates.rs), called from Rust only: no `updater:*` permission for the webview.
+# Default features: rustls with ring (no aws-lc, no OpenSSL; re-check `cargo tree`),
+# system-proxy, and zip (the macOS archive needs it).
+tauri-plugin-updater = "2"
+# The announced version checked before it goes into a URL, and the release date written as
+# RFC 3339 (updates.rs). Both already in the tree through the updater plugin.
+semver = "1"
+time = { version = "0.3", default-features = false, features = ["formatting"] }
 # `rc`: a cached catalog is returned to the frontend as the shared `Arc` it is kept in.
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
@@ -65,6 +78,11 @@ russh = { version = "0.66.1", default-features = false, features = [
     "key-encryption",
     "hash-sha1",
 ] }
+# The PKCS#8 types russh's key errors carry, and the encryption scheme of an encrypted
+# PKCS#8 key read before decryption (ssh/tunnel.rs `load_key`, #583): the version and
+# features russh 0.66 already uses (`key-encryption` turns `encryption` on), nothing new in
+# the tree. No decryption is done with it.
+pkcs8 = { version = "0.11", default-features = false, features = ["std", "encryption"] }
 aes = "0.9.3"
 cbc = { version = "0.2.1", features = ["alloc"] }
 hmac = "0.13.0"
@@ -90,12 +108,25 @@ bytes = "1"
 # Redis (driver/redis/): no TLS feature of redis-rs; the app opens the stream itself (TCP,
 # or an SSH channel) and puts TLS on it with the tokio-rustls above (ring only, like the rest).
 redis = { version = "1.8", default-features = false, features = ["tokio-comp"] }
+# Wipes a private key file's text and a passphrase copy on drop (ssh/mod.rs, ssh/tunnel.rs, #685); already in the tree.
+zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
 # O_NOFOLLOW / O_NONBLOCK for reading settings.json through one handle (#53); already in the tree.
 libc = "0.2"
 # Asks a descriptor of this process for its socket addresses (peer.rs); already in the tree.
 socket2 = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+# The owner and the ACL of the SSH config files (ssh/acl.rs, #839): GetSecurityInfo and the SID
+# calls, as OpenSSH for Windows reads them; who serves an SSH agent pipe (#455:
+# GetNamedPipeServerProcessId) and the name of Pageant's pipe (ssh/pageant.rs: GetUserNameEx,
+# GetUserName, CryptProtectMemory; FindWindow only to tell that an old Pageant runs); the
+# volume, file index and creation time of an opened SQLite file (driver/sqlite.rs
+# `file_identity`, #790): GetFileInformationByHandle.
+# Already in the tree (0.61, through tauri's dependencies and others): no new crate, only
+# the bindings of these modules.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authentication_Identity", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
 # Test-only: `Session::schema_graph_limited`, a schema graph read under limits a test
@@ -121,8 +152,9 @@ dispatch2 = "0.3"
 [dev-dependencies]
 # This crate itself, with its test-only hooks (`[features]` above).
 tablemax = { path = ".", features = ["test-hooks"] }
-# Tauri's mock runtime: the app `menu::install` builds off macOS has no menu (menu.rs tests).
-tauri = { version = "2", features = ["test"] }
+# Tauri's mock runtime: the app `menu::install` builds off macOS has no menu (menu.rs tests),
+# and `tests/mock_app.rs` (every system, #753). Pinned like the dependency above.
+tauri = { version = "=2.12.4", features = ["test"] }
 # The accelerator parser Tauri's menus use (already in the tree through tauri, same features).
 muda = { version = "0.20", default-features = false }
 tempfile = "3"
@@ -133,16 +165,27 @@ tokio = { version = "1", features = ["time", "test-util"] }
 socket2 = "0.6"
 # The parser of the `csv` crate: the CSV reader is compared with it in a test.
 csv-core = "0.1"
-
-# `test`: the mock runtime, for `window_guard::tests::mock_app`. Tests only, and not on
-# Windows, where a test binary that builds a Tauri app does not start (see that module).
-[target.'cfg(not(windows))'.dev-dependencies]
-tauri = { version = "=2.12.4", features = ["test"] }
+# Checks a MariaDB ed25519 login signature as the server does (mysql_auth_plugins.rs, #794);
+# already in the tree through russh. `hazmat`: the key pair from SHA-512 of a password.
+ed25519-dalek = { version = "3", default-features = false, features = ["hazmat"] }
 
 # A real AppKit application on the main thread (macOS only, empty elsewhere): no libtest
 # harness, which keeps the main thread for itself.
 [[test]]
 name = "macos_terminate"
+harness = false
+
+# Linux, Windows and macOS, opt-in (TABLEMAX_REAL_RUNTIME=1, a display): the panic boundary
+# on the real runtime (#579; WebKitGTK, WebView2, WKWebView). GTK and AppKit need the main
+# thread, which the libtest harness keeps.
+[[test]]
+name = "ipc_real_runtime"
+harness = false
+
+# Linux, opt-in (TABLEMAX_REAL_RUNTIME=1, a display): the navigation handler on the real
+# WebKitGTK runtime (#748). Same reason for no harness.
+[[test]]
+name = "navigation_real_runtime"
 harness = false
 
 # Small, fast release binary (https://tauri.app/concept/size/#cargo-configuration).
@@ -155,5 +198,18 @@ strip = true
 # bson 2.15.0 with a nesting limit when decoding (#619): a MongoDB server could end the app
 # with one deeply nested reply (the crate recursed once per level). What changed and when to
 # drop the copy: `vendor/bson/Cargo.toml` and `vendor/bson/src/nesting.rs`.
+#
+# mongodb 3.9.1 with a bound on the size of a reply it reads and on the memory it sets aside
+# for it (#770): a MongoDB server could make the app hold up to 2 GiB per connection. What
+# changed and when to drop the copy (#777): `vendor/mongodb/Cargo.toml` and
+# `vendor/mongodb/src/tablemax.rs`.
+#
+# mysql_common 0.37.3 with upstream's fix of `AuthSwitchRequest::plugin_data` backported
+# (#794): it dropped the last byte of a MariaDB ed25519 nonce when it was zero, and one
+# ed25519 login in 256 was refused with the right password. mysql_async (pinned above) needs
+# 0.37; the fix is in mysql_common 0.38.2 and later (0.38.0 has none, 0.38.1 is partial).
+# What changed and when to drop the copy: `vendor/mysql_common/Cargo.toml`.
 [patch.crates-io]
 bson = { path = "vendor/bson" }
+mongodb = { path = "vendor/mongodb" }
+mysql_common = { path = "vendor/mysql_common" }

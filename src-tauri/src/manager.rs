@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -52,12 +52,13 @@ use crate::boards::{self, Board, BoardSaveOutcome, BoardSummary};
 use crate::driver::catalog::{CATALOG_TTL, Catalog, CatalogCache, DbRoutine};
 use crate::driver::ddl::{self, AlterOp, DdlContext, DdlPlan, StructureOutcome, StructurePreview};
 use crate::driver::dml::{
-    ApplyOutcome, RowChange, RowKey, STALE_ROW, build_cell_size, build_cell_value, build_change,
+    self, ApplyOutcome, RowChange, RowKey, STALE_ROW, TableGuard, build_cell_size, build_cell_value, build_change,
     build_probe, nothing_sent, render_preview, suggests_schema_change,
 };
 use crate::driver::cancel::StatementCancel;
+use crate::driver::keyvalue::{DbKeyspace, KeyInfo, KeyScan, KeyScanPage, KeyValueSession};
+use crate::driver::redis::key as redis_key;
 use crate::driver::tls::TlsState;
-use crate::driver::keyvalue::KeyValueSession;
 use crate::driver::graph::SchemaGraph;
 use crate::driver::processes::{
     self, KillAction, KillOutcome, KillOutcomeKind, KillStatement, KillTarget, ProcessList,
@@ -79,6 +80,7 @@ use crate::driver::{
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::flags;
 use crate::history::{self, HistoryEntry, NewHistoryEntry};
+use crate::keyring_sweep;
 use crate::import::{self, IMPORT_TTL, ImportPreview, ImportResult, LastPick, PendingImports};
 use crate::mongo_queries::{self, SavedMongoQuery};
 use crate::safety::{self, SafeMode};
@@ -92,7 +94,7 @@ use crate::ssh::tunnel::{self, HostKeyPolicy, SshTunnel};
 use crate::store::{
     self, ConnectionConfig, ConnectionStore, PasswordMode, SshSettings, secret_follows,
 };
-use crate::traffic::{RateWindow, Throughput, Traffic};
+use crate::traffic::{RateWindow, Throughput, Totals, Traffic};
 use crate::transfer::jobs::Transfers;
 use crate::value::{CellValue, MAX_EDIT_BYTES, filtered_count_cap};
 
@@ -118,6 +120,16 @@ pub const DATABASE_CHANGED_DURING_READ: &str =
 /// changes were made for the table of that database (#725). Nothing is built or run.
 pub const TAB_ON_OTHER_DATABASE: &str =
     "the workspace switched to another database since this tab was opened";
+/// A table tab's commit or preview (`changes_*_on`, `structure_*_on`) whose target
+/// (`WorkspaceInfo.target` when it was opened) is not the workspace's: the saved connection
+/// was edited to reach another server, account or file since the tab was opened, and the
+/// workspace was connected again (#768). Nothing is built or run.
+pub const TAB_ON_OTHER_TARGET: &str =
+    "the connection reaches another server since this tab was opened";
+/// A row commit whose call names no table identity (`TableInfo::identity` as the tab read
+/// it, #791) on an engine that has one: it cannot be checked, so nothing is built or run.
+pub const TABLE_NOT_IDENTIFIED: &str =
+    "this tab did not record which table it read: reload the table and make the changes again";
 /// A transfer job asked for on one database while the workspace switched to another, and
 /// the first one cannot be reconnected to by name (`SessionManager::open_job_session_on`).
 pub const DATABASE_SWITCHED: &str =
@@ -149,6 +161,14 @@ pub const OPEN_IN_OTHER_WINDOW: &str = "This connection is open in another windo
 /// A command on a workspace, a SQL session or a transfer of another window. Fixed text: it
 /// names neither that window nor its connection, and repeats no id.
 pub const NOT_THIS_WINDOW: &str = "This workspace is open in another window.";
+/// A call on a SQL session that a panicking command left in quarantine
+/// ([`SessionManager::quarantine`]).
+pub const SESSION_QUARANTINED: &str =
+    "This SQL session was closed after an internal error; any open transaction was rolled back.";
+/// A call on a SQL tab session whose connection an export of its result closed when it
+/// stopped (MySQL / MariaDB close a stream they stop reading: `Session::stream_rows`).
+pub const SESSION_CLOSED_BY_EXPORT: &str =
+    "The export of this tab's result stopped and closed its connection: its temporary tables and session settings are gone too. Run again to reconnect.";
 /// `open_workspace_for` whose window was closed, or its page reloaded, while it connected.
 pub const WINDOW_CLOSED: &str = "the window was closed while the connection was opening";
 
@@ -170,6 +190,34 @@ pub struct WorkspaceInfo {
     /// What the browse connection really negotiated (#612), refreshed by every open,
     /// reconnect and database switch.
     pub security: SessionSecurity,
+    /// The opaque name of the server account the workspace reaches (`store::target_id` of
+    /// the config it was opened with; #768): a table tab records it and sends it back with
+    /// its commits, refused once the workspace reaches another target.
+    pub target: String,
+}
+
+/// Where a table tab was opened (#725, #768), sent back with its commits and previews
+/// (`changes_*_on`, `structure_*_on`): the workspace's `WorkspaceInfo.database` and
+/// `WorkspaceInfo.target` at that time. A commit for another place is refused
+/// ([`TAB_ON_OTHER_DATABASE`], [`TAB_ON_OTHER_TARGET`]) before anything is built or run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct TabPlace {
+    /// `None`: no database was known; refused once the workspace knows its own, where the
+    /// connection switches database.
+    pub database: Option<String>,
+    /// `None`: no target was known; always refused.
+    pub target: Option<String>,
+}
+
+impl TabPlace {
+    /// A place from borrowed parts (tests and callers that hold them apart).
+    pub fn new(database: Option<&str>, target: Option<&str>) -> Self {
+        Self {
+            database: database.map(str::to_string),
+            target: target.map(str::to_string),
+        }
+    }
 }
 
 /// The transport of a workspace's browse connection as it was opened (#612): what its
@@ -355,7 +403,16 @@ impl Workspace {
     /// caller that names none is refused once the workspace knows its database. Only where
     /// the connection switches database (`Capabilities::database_switch`): elsewhere the
     /// browse connection never leaves the database it opened on.
-    fn check_tab_database(&self, database: Option<&str>) -> AppResult<()> {
+    ///
+    /// Before that, on every engine: `Invalid` ([`TAB_ON_OTHER_TARGET`]) when `target` (the
+    /// `WorkspaceInfo.target` the tab was opened on) is not the workspace's (#768): the saved
+    /// connection was edited to reach another server and the workspace connected again, so
+    /// the same database name may stand for another server's data. `None` is refused.
+    fn check_tab_place(&self, tab: &TabPlace) -> AppResult<()> {
+        let (database, target) = (tab.database.as_deref(), tab.target.as_deref());
+        if target != Some(store::target_id(&self.config).as_str()) {
+            return Err(AppError::new(ErrorKind::Invalid, TAB_ON_OTHER_TARGET));
+        }
         if driver::capabilities(self.config.kind).database_switch
             && database != self.current_database()
         {
@@ -547,6 +604,17 @@ struct SqlSession {
     /// Process List: what the last `processes_list` on this session read, the only
     /// processes a kill through it may target. Short lock, never held across `.await`.
     listed: Mutex<processes::Listed>,
+    /// The texts of the statements the last batch ([`SessionManager::execute_batch`])
+    /// started, as they were sent: the only statements the export of a result may run
+    /// again ([`SqlClaim::ran`]). Short lock, never held across `.await`.
+    ran: Mutex<Vec<String>>,
+    /// A command on this session panicked ([`SessionManager::quarantine`]): its connection
+    /// is being closed and every later call on it but a close, a cancel included (there is
+    /// nothing left to cancel), is `ConnectionLost`.
+    lost: AtomicBool,
+    /// `lost` was set because an export of the tab's result closed the connection
+    /// ([`SqlClaim::mark_closed`]): the error says so ([`SESSION_CLOSED_BY_EXPORT`]).
+    closed_by_export: AtomicBool,
 }
 
 impl SqlSession {
@@ -559,7 +627,14 @@ impl SqlSession {
             resend_loops: AtomicUsize::new(0),
             board: None,
             listed: Mutex::new(processes::Listed::default()),
+            ran: Mutex::new(Vec::new()),
+            lost: AtomicBool::new(false),
+            closed_by_export: AtomicBool::new(false),
         }
+    }
+
+    fn ran(&self) -> MutexGuard<'_, Vec<String>> {
+        self.ran.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn current(&self) -> MutexGuard<'_, Option<Arc<BatchCtl>>> {
@@ -590,23 +665,84 @@ impl Drop for EndBatch<'_> {
 /// (at most [`CANCEL_TIMEOUT`]) so it cannot hit the new batch. A cancel requested for the
 /// new batch meanwhile is recorded on its ctl, for the caller to honour.
 async fn begin_batch(entry: &SqlSession) -> AppResult<(Arc<BatchCtl>, EndBatch<'_>)> {
-    let ctl = Arc::new(BatchCtl::default());
-    {
-        let mut cur = entry.current();
-        if cur.is_some() {
-            return Err(AppError::new(
-                ErrorKind::Invalid,
-                "a query is already running",
-            ));
-        }
-        *cur = Some(ctl.clone());
-    }
+    let ctl = install_batch(entry)?;
     let end = EndBatch(entry, ctl.clone());
+    wait_resend_loops(entry).await;
+    Ok((ctl, end))
+}
+
+/// Installs a fresh batch ctl in the session's slot: refused while another batch holds it.
+fn install_batch(entry: &SqlSession) -> AppResult<Arc<BatchCtl>> {
+    let ctl = Arc::new(BatchCtl::default());
+    let mut cur = entry.current();
+    if cur.is_some() {
+        return Err(AppError::new(
+            ErrorKind::Invalid,
+            "a query is already running",
+        ));
+    }
+    *cur = Some(ctl.clone());
+    Ok(ctl)
+}
+
+/// Waits (at most [`CANCEL_TIMEOUT`]) for the cancel loops of earlier batches to end.
+async fn wait_resend_loops(entry: &SqlSession) {
     let deadline = Instant::now() + CANCEL_TIMEOUT;
     while entry.resend_loops.load(SeqCst) > 0 && Instant::now() < deadline {
         tokio::time::sleep(POLL).await;
     }
-    Ok((ctl, end))
+}
+
+/// A SQL tab's session claimed for one export of its result
+/// ([`SessionManager::claim_sql_session`]): its batch slot is held, so no batch runs there
+/// meanwhile and the statements its last batch ran ([`Self::ran`]) cannot change. `sql_cancel`
+/// on the session raises [`Self::cancel_requested`] and, while [`Self::set_in_statement`] says
+/// a statement runs, sends the driver's cancel. Dropping the claim frees the slot.
+pub(crate) struct SqlClaim {
+    entry: Arc<SqlSession>,
+    ctl: Arc<BatchCtl>,
+}
+
+impl SqlClaim {
+    pub(crate) fn session(&self) -> Arc<dyn Session> {
+        self.entry.session.clone()
+    }
+
+    pub(crate) fn workspace_id(&self) -> &str {
+        &self.entry.workspace_id
+    }
+
+    pub(crate) fn dialect(&self) -> Dialect {
+        self.entry.session.dialect()
+    }
+
+    /// The texts of the statements the session's last batch started, as sent.
+    pub(crate) fn ran(&self) -> Vec<String> {
+        self.entry.ran().clone()
+    }
+
+    /// `sql_cancel` was called on the session since the claim.
+    pub(crate) fn cancel_requested(&self) -> bool {
+        self.ctl.cancel_requested.load(SeqCst)
+    }
+
+    /// Marks a statement in flight (or not): `sql_cancel` sends the driver's cancel only then.
+    pub(crate) fn set_in_statement(&self, running: bool) {
+        self.ctl.in_statement.store(running, SeqCst);
+    }
+
+    /// The export closed the session's connection: every later call on it is
+    /// `ConnectionLost` ([`SESSION_CLOSED_BY_EXPORT`]), and the tab opens a new one.
+    pub(crate) fn mark_closed(&self) {
+        self.entry.closed_by_export.store(true, SeqCst);
+        self.entry.lost.store(true, SeqCst);
+    }
+}
+
+impl Drop for SqlClaim {
+    fn drop(&mut self) {
+        drop(EndBatch(&self.entry, self.ctl.clone()));
+    }
 }
 
 /// Frees a commit's cancel-loop slot when its loop ends (also when the call is dropped), so
@@ -775,6 +911,9 @@ pub struct SessionManager {
     /// its identity check ([`Self::bound_secret`]): a read never sees a connection half
     /// saved, its old identity with its new secret.
     identity: Arc<Mutex<()>>,
+    /// The keyring cleanup is armed (`with_keyring_sweep`) / has been started this run.
+    sweep_on_use: bool,
+    sweep_started: AtomicBool,
     /// Set once the saved connections were checked for a password in a saved field
     /// ([`Self::list_connections`]).
     leaks_repaired: Arc<Mutex<bool>>,
@@ -806,7 +945,7 @@ where
 {
     tokio::task::spawn_blocking(f)
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+        .map_err(AppError::from)?
 }
 
 /// Connects with `cfg`, through `tunnel` when there is one (`host` stays the DB host as
@@ -852,13 +991,13 @@ fn weaker_than_shown(ws: &Workspace, session: &dyn Session) -> bool {
     session.tls_state().is_weaker_than(ws.tls)
 }
 
-/// The checks of the experimental engines (SQL Server, ClickHouse, MongoDB, Redis) on
-/// `cfg`: its flag in `flags`, then what its driver does not take. To save, to test and
-/// to open. Other drivers pass.
+/// The engine checks on `cfg`: for the experimental engines (SQL Server, ClickHouse, Redis)
+/// their flag in `flags`, then what the driver does not take (those and MongoDB). To save,
+/// to test and to open. Other drivers pass.
 fn check_config(cfg: &ConnectionConfig, flags: flags::AppFlags) -> AppResult<()> {
     check_sqlserver_config_with(cfg, flags.sqlserver)?;
     check_clickhouse_config_with(cfg, flags.clickhouse)?;
-    check_mongo_config_with(cfg, flags.mongodb)?;
+    check_mongo_config(cfg)?;
     check_redis_config_with(cfg, flags.redis)?;
     // Every engine: a host that is not one (a typed URL with its password, #483) is never
     // saved, tested nor dialed. After the engines' own checks, which say more (`srv\INSTANCE`).
@@ -871,16 +1010,11 @@ fn check_config(cfg: &ConnectionConfig, flags: flags::AppFlags) -> AppResult<()>
 /// [`check_config`] before anything is read or contacted to connect with `cfg` (the
 /// keyring, an SSH server, the database). Provisional: a SQL Server connection is
 /// refused here too while its driver is not built (`sqlserver::not_built`), so a tunnel
-/// never opens for it; the task that builds the driver removes that. The same for a
-/// ClickHouse connection while its driver has no session (`clickhouse::not_complete`,
-/// removed by Task 7 of the ClickHouse plan).
+/// never opens for it; the task that builds the driver removes that.
 fn check_connectable(cfg: &ConnectionConfig, flags: flags::AppFlags) -> AppResult<()> {
     check_config(cfg, flags)?;
     if cfg.kind == DriverKind::SqlServer {
         return Err(driver::sqlserver::not_built());
-    }
-    if cfg.kind == DriverKind::ClickHouse {
-        return Err(driver::clickhouse::not_complete());
     }
     Ok(())
 }
@@ -993,14 +1127,13 @@ fn check_clickhouse_config_with(cfg: &ConnectionConfig, enabled: bool) -> AppRes
     Ok(())
 }
 
-/// Refuses a MongoDB connection (to save or to open) while the feature is off
-/// (`enabled`), with an SSL mode the driver does not offer, or without its MongoDB
-/// settings. Other drivers pass.
-fn check_mongo_config_with(cfg: &ConnectionConfig, enabled: bool) -> AppResult<()> {
+/// Refuses a MongoDB connection (to save or to open) with an SSL mode the driver does not
+/// offer, or without its MongoDB settings. No experimental flag since #76. Other drivers
+/// pass.
+fn check_mongo_config(cfg: &ConnectionConfig) -> AppResult<()> {
     if cfg.kind != DriverKind::MongoDb {
         return Ok(());
     }
-    crate::flags::ensure_mongodb_enabled(enabled)?;
     if !driver::tls::ssl_modes_for(cfg.kind).contains(&cfg.ssl.mode) {
         return Err(AppError::new(
             ErrorKind::Invalid,
@@ -1061,13 +1194,13 @@ fn check_redis_config_with(cfg: &ConnectionConfig, enabled: bool) -> AppResult<(
     Ok(())
 }
 
-/// Before an SSH tunnel opens for a MongoDB connection: [`check_mongo_config_with`], then
+/// Before an SSH tunnel opens for a MongoDB connection: [`check_mongo_config`], then
 /// what a tunnel cannot carry (`mongo::options::check_tunnel`). Other drivers pass.
-fn check_mongo_tunnel_with(cfg: &ConnectionConfig, enabled: bool) -> AppResult<()> {
+fn check_mongo_tunnel(cfg: &ConnectionConfig) -> AppResult<()> {
     if cfg.kind != DriverKind::MongoDb {
         return Ok(());
     }
-    check_mongo_config_with(cfg, enabled)?;
+    check_mongo_config(cfg)?;
     driver::mongo::options::check_tunnel(&connect_params(cfg, None, None))
 }
 
@@ -1094,9 +1227,9 @@ fn current_database_sql(kind: DriverKind) -> Option<&'static str> {
 }
 
 /// The database a freshly opened browse connection is on: the configured one, else (for
-/// PostgreSQL and SQL Server, see [`current_database_sql`]) asked from the server. Best
-/// effort: `None` when unknown. Redis: the schema of its logical database (`db3`, `db0`
-/// when none is set), the one the workspace opens on.
+/// PostgreSQL and SQL Server, see [`current_database_sql`], and ClickHouse, through a read
+/// of its own) asked from the server. Best effort: `None` when unknown. Redis: the schema of
+/// its logical database (`db3`, `db0` when none is set), the one the workspace opens on.
 async fn opened_database(cfg: &ConnectionConfig, browse: &AnySession) -> Option<String> {
     use crate::value::CellValue;
     if cfg.kind == DriverKind::Redis {
@@ -1105,6 +1238,18 @@ async fn opened_database(cfg: &ConnectionConfig, browse: &AnySession) -> Option<
     }
     if let Some(db) = non_empty(cfg.database.as_deref()) {
         return Some(db.to_string());
+    }
+    if cfg.kind == DriverKind::ClickHouse {
+        // A read of TableMax's own: `execute` is the SQL tab's, with its settings.
+        let stmt = driver::query::Statement {
+            sql: driver::clickhouse::meta::CURRENT_DATABASE_SQL.into(),
+            params: Vec::new(),
+        };
+        let rs = browse.sql().ok()?.query(&stmt).await.ok()?;
+        return match rs.rows.into_iter().next()?.into_iter().next()? {
+            CellValue::Text(s) => Some(s),
+            _ => None,
+        };
     }
     let out = browse
         .sql()
@@ -1192,7 +1337,7 @@ async fn close_bounded(session: AnySession) -> AppResult<()> {
     let close = tokio::spawn(async move { session.base().close().await });
     match tokio::time::timeout(CLOSE_TIMEOUT, close).await {
         Ok(Ok(closed)) => closed,
-        Ok(Err(e)) => Err(AppError::new(ErrorKind::Io, e.to_string())),
+        Ok(Err(e)) => Err(e.into()),
         Err(_) => Ok(()),
     }
 }
@@ -1283,6 +1428,8 @@ impl SessionManager {
             doc_reads: DocReads::default(),
             users_reads: UsersReads::default(),
             identity: Arc::default(),
+            sweep_on_use: false,
+            sweep_started: AtomicBool::new(false),
             leaks_repaired: Default::default(),
             widget_timeout: driver::readonly::WIDGET_TIMEOUT,
         }
@@ -1347,11 +1494,22 @@ impl SessionManager {
 
     /// A SQL session of either kind (query or board): for cancel and close only.
     fn any_entry(&self, session_id: &str) -> AppResult<Arc<SqlSession>> {
-        self.state()
+        let entry = self
+            .state()
             .sessions
             .get(session_id)
             .cloned()
-            .ok_or_else(|| session_not_found(session_id))
+            .ok_or_else(|| session_not_found(session_id))?;
+        if entry.lost.load(SeqCst) {
+            // The page drops a lost session and opens a new one (`QueryTab`, boards).
+            let message = if entry.closed_by_export.load(SeqCst) {
+                SESSION_CLOSED_BY_EXPORT
+            } else {
+                SESSION_QUARANTINED
+            };
+            return Err(AppError::new(ErrorKind::ConnectionLost, message));
+        }
+        Ok(entry)
     }
 
     /// Runs `f` on the store once the saved connections were repaired of any password found
@@ -1386,6 +1544,12 @@ impl SessionManager {
         self.after_leak_repair(|store| store.list()).await
     }
 
+    /// The notice of a data folder that could not be written at start (#593): the same
+    /// answer every time it is asked.
+    pub fn data_folder_notice(&self) -> Option<store::DataFolderNotice> {
+        self.store.notice()
+    }
+
     /// The notice of the start-up repair, due once (the first window that asks gets it).
     pub async fn repair_notice(&self) -> AppResult<store::RepairNotice> {
         self.after_leak_repair(|store| store.take_repair_notice()).await
@@ -1404,11 +1568,16 @@ impl SessionManager {
             self.secrets.clone(),
             self.identity.clone(),
         );
-        blocking(move || {
+        let wrote = password.is_some() || ssh_secret.is_some();
+        let saved = blocking(move || {
             let _identity = lock_identity(&identity);
             store::save_connection(&st, sec.as_ref(), cfg, password, ssh_secret)
         })
-        .await
+        .await;
+        if wrote && saved.is_ok() {
+            self.keyring_used();
+        }
+        saved
     }
 
     /// Reads the TablePlus export at `path` (decrypted with `password`) and keeps its
@@ -1485,10 +1654,50 @@ impl SessionManager {
         blocking(move || Ok(config.unwrap_or_else(|| Arc::new(user_config())).aliases())).await
     }
 
+    /// Arms the daily keyring cleanup (`keyring_sweep`): it then runs once per process, in the
+    /// background, after the first successful keyring use (see [`Self::keyring_used`]).
+    pub fn with_keyring_sweep(mut self) -> Self {
+        self.sweep_on_use = true;
+        self
+    }
+
+    /// Called after a save that wrote the keyring or a connect that read it: the collection
+    /// is unlocked by the user's own action, so the cleanup's deletes cannot open an unlock
+    /// prompt of their own (a locked Linux collection asks, unbounded). Starts the cleanup
+    /// once. It holds the identity lock for one entry at a time, never across the run. Never
+    /// an error; a failure is one stderr line with counts.
+    fn keyring_used(&self) {
+        if !self.sweep_on_use || self.sweep_started.swap(true, SeqCst) {
+            return;
+        }
+        let (st, sec, identity) = (self.store.clone(), self.secrets.clone(), self.identity.clone());
+        tauri::async_runtime::spawn(async move {
+            let report = blocking(move || {
+                Ok(keyring_sweep::sweep_if_due(&st, sec.as_ref(), crate::updates::now_ms(), &keyring_sweep::LIMITS, || {
+                    lock_identity(&identity)
+                }))
+            })
+            .await;
+            if let Ok(report) = report
+                && (report.failed > 0 || report.cut_short)
+            {
+                crate::stderr::notice(&format!(
+                    "tablemax: keyring cleanup: {} of {} removals failed{}",
+                    report.failed,
+                    report.calls,
+                    if report.cut_short { ", stopped early" } else { "" }
+                ));
+            }
+        });
+    }
+
     pub async fn delete_connection(&self, id: &str) -> AppResult<()> {
         let (st, sec, id) = (self.store.clone(), self.secrets.clone(), id.to_string());
         let (queries, identity) = (self.queries_dir.clone(), self.identity.clone());
         blocking(move || {
+            // A store that cannot be written refuses first: moving the queries aside before
+            // that refusal, on an empty stand-in that lists no connection, deleted them (#593).
+            st.ensure_writable()?;
             // Saved queries may hold sensitive values like the history: they go with
             // the connection. Their folder is moved aside first (a failure there keeps
             // everything, so the user can retry), then the connection is deleted. The
@@ -1587,7 +1796,7 @@ impl SessionManager {
     ) -> AppResult<Option<Option<String>>> {
         let (store, secrets, cfg) = (self.store.clone(), self.secrets.clone(), cfg.clone());
         let identity = self.identity.clone();
-        blocking(move || {
+        let read = blocking(move || {
             let _identity = lock_identity(&identity);
             match store.get(&cfg.id) {
                 Ok(saved) if secret_follows(&saved, &cfg, kind) => {}
@@ -1595,9 +1804,14 @@ impl SessionManager {
                 Err(e) if e.kind == ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(e),
             }
-            secrets.get(&SecretKey::new(cfg.id, kind)).map(Some)
+            // A marked entry (#895) is removed first, or the read refused.
+            crate::store::read_keyring_secret(&store, secrets.as_ref(), &SecretKey::new(cfg.id, kind)).map(Some)
         })
-        .await
+        .await;
+        if matches!(read, Ok(Some(Some(_)))) {
+            self.keyring_used();
+        }
+        read
     }
 
     /// Opens the SSH tunnel of `cfg` to its DB `host:port`, or `None` without SSH.
@@ -1615,7 +1829,7 @@ impl SessionManager {
         let Some(ssh) = ssh_of(cfg) else {
             return Ok(None);
         };
-        check_mongo_tunnel_with(cfg, self.flags.mongodb)?;
+        check_mongo_tunnel(cfg)?;
         with_ssh_timeout(async {
             let secret = self.resolve_ssh_secret(cfg, ssh, ssh_secret).await?;
             let (config, ssh) = (self.ssh_config.clone(), ssh.clone());
@@ -1858,6 +2072,7 @@ impl SessionManager {
             server_version: browse.base().server_version(),
             database,
             security: SessionSecurity::of(&browse, tunnel.is_some()),
+            target: store::target_id(&config),
         };
         let tls = info.security.tls;
         let unclaimed = opening.settle(
@@ -1933,7 +2148,7 @@ impl SessionManager {
         });
         let mut first_err = None;
         while let Some(done) = closing.join_next().await {
-            let closed = done.unwrap_or_else(|e| Err(AppError::new(ErrorKind::Io, e.to_string())));
+            let closed = done.unwrap_or_else(|e| Err(e.into()));
             if let Err(e) = closed {
                 first_err.get_or_insert(e);
             }
@@ -2052,6 +2267,7 @@ impl SessionManager {
             server_version: browse.base().server_version(),
             security,
             database,
+            target: store::target_id(&config),
         })
     }
 
@@ -2067,6 +2283,17 @@ impl SessionManager {
     /// traffic is not counted (SQLite, MongoDB, a Unix-socket host) or no rate is known
     /// yet: the first call only takes a reference, and so does a call after a long pause.
     pub fn workspace_throughput(&self, workspace_id: &str) -> AppResult<Option<Throughput>> {
+        self.workspace_throughput_at(workspace_id, std::time::Instant::now())
+    }
+
+    /// [`Self::workspace_throughput`] with the clock given by the caller (tests drive the
+    /// window with synthetic instants instead of sleeping).
+    #[doc(hidden)]
+    pub fn workspace_throughput_at(
+        &self,
+        workspace_id: &str,
+        now: std::time::Instant,
+    ) -> AppResult<Option<Throughput>> {
         let mut st = self.state();
         let ws = st
             .workspaces
@@ -2076,7 +2303,36 @@ impl SessionManager {
             return Ok(None);
         }
         let totals = ws.traffic.totals();
-        Ok(ws.rate.sample(std::time::Instant::now(), totals))
+        Ok(ws.rate.sample(now, totals))
+    }
+
+    /// Bytes counted so far for the workspace (tests assert on counts, not on time).
+    #[doc(hidden)]
+    pub fn workspace_traffic_totals(&self, workspace_id: &str) -> AppResult<Totals> {
+        let st = self.state();
+        let ws = st
+            .workspaces
+            .get(workspace_id)
+            .ok_or_else(|| workspace_not_found(workspace_id))?;
+        Ok(ws.traffic.totals())
+    }
+
+    /// The database the workspace is on, by name: the one it switched to, else its
+    /// connection's own (`None` when the connection names none, e.g. SQLite). Unlike
+    /// [`Self::workspace_database`], switching back to the connection's own database gives
+    /// the same answer as never switching.
+    pub fn workspace_database_name(&self, workspace_id: &str) -> AppResult<Option<String>> {
+        let st = self.state();
+        let ws = st
+            .workspaces
+            .get(workspace_id)
+            .ok_or_else(|| workspace_not_found(workspace_id))?;
+        Ok(ws.database.clone().or_else(|| {
+            ws.config
+                .database
+                .clone()
+                .filter(|db| !db.trim().is_empty())
+        }))
     }
 
     /// The workspace's switched-to database (`None`: the connection's own).
@@ -2283,13 +2539,17 @@ impl SessionManager {
     /// the same state-lock step, `Invalid` ([`TAB_ON_OTHER_DATABASE`]) when `database` (the
     /// one the tab was opened on) is not the workspace's (#725). The epoch then keeps the
     /// read on that database ([`Self::browse_any_at`]).
-    fn epoch_on(&self, workspace_id: &str, database: Option<&str>) -> AppResult<u64> {
+    fn epoch_on(
+        &self,
+        workspace_id: &str,
+        tab: &TabPlace,
+    ) -> AppResult<u64> {
         let st = self.state();
         let ws = st
             .workspaces
             .get(workspace_id)
             .ok_or_else(|| workspace_not_found(workspace_id))?;
-        ws.check_tab_database(database)?;
+        ws.check_tab_place(tab)?;
         Ok(ws.database_epoch)
     }
 
@@ -2399,6 +2659,96 @@ impl SessionManager {
         .await
     }
 
+    /// The logical databases of a key-value workspace and their key counts.
+    pub async fn keyspace_list(&self, workspace_id: &str) -> AppResult<Vec<DbKeyspace>> {
+        self.on_key_value(workspace_id, |kv| async move { kv.keyspace().await })
+            .await
+    }
+
+    /// One bounded `SCAN` step of `schema` (`db<n>`); see `driver::redis::keys`.
+    pub async fn keys_scan(
+        &self,
+        workspace_id: &str,
+        schema: &str,
+        scan: &KeyScan,
+    ) -> AppResult<KeyScanPage> {
+        let db = redis_key::schema_db(schema)?;
+        self.on_key_value(workspace_id, |kv| async move { kv.scan_keys(db, scan).await })
+            .await
+    }
+
+    /// The header of a key (`object`: schema `db<n>`, name the escaped key).
+    pub async fn key_info(&self, workspace_id: &str, object: &ObjectRef) -> AppResult<KeyInfo> {
+        let (db, key) = key_of(object)?;
+        let key = &key;
+        self.on_key_value(workspace_id, |kv| async move { kv.key_info(db, key).await })
+            .await
+    }
+
+    /// Deletes one key (`UNLINK`), `true` when it existed.
+    ///
+    /// Refused with `Invalid` on a workspace that is not key-value, before anything else.
+    /// Safe mode, before anything is sent: the delete is a write; unless `confirmed`, a
+    /// workspace whose effective mode wants writes confirmed is refused with
+    /// `ConfirmationRequired` `"0"`. Runs once on the browse connection, never replayed: a
+    /// cancel, a timeout or a lost connection is [`KEY_DELETE_UNKNOWN`] (`ConnectionLost`),
+    /// in the reply and in the history. One history
+    /// entry, `UNLINK <key quoted like redis-cli>`, with the error if any.
+    pub async fn key_delete(
+        &self,
+        workspace_id: &str,
+        object: &ObjectRef,
+        confirmed: bool,
+    ) -> AppResult<bool> {
+        let (kind, conn_id) = {
+            let st = self.state();
+            let ws = st
+                .workspaces
+                .get(workspace_id)
+                .ok_or_else(|| workspace_not_found(workspace_id))?;
+            (ws.config.kind, ws.config.id.clone())
+        };
+        if !driver::capabilities(kind).key_value {
+            return Err(AppError::new(
+                ErrorKind::Invalid,
+                "deleting a key is not supported by this connection",
+            ));
+        }
+        let (db, key) = key_of(object)?;
+        if !confirmed {
+            let mode = self.workspace_safe_mode(workspace_id).await?;
+            if !safety::needs_confirmation(mode, &[safety::StatementClass::Write]).is_empty() {
+                return Err(AppError::new(ErrorKind::ConfirmationRequired, "0"));
+            }
+        }
+        let browse = self.browse_any(workspace_id).await?;
+        let started = std::time::Instant::now();
+        let result = match browse.key_value() {
+            Ok(kv) => kv.delete_key(db, &key).await,
+            Err(e) => Err(e),
+        };
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        // A cancel, a lost connection, or any failure that stopped the session (the 60 s
+        // bound closes it) may come after the server ran the command: unknown outcome.
+        let result = result.map_err(|e| {
+            let stopped = browse.base().is_lost();
+            if !(stopped || matches!(e.kind, ErrorKind::Cancelled | ErrorKind::ConnectionLost)) {
+                return e;
+            }
+            self.mark_browse_lost(workspace_id, browse.base());
+            AppError::new(ErrorKind::ConnectionLost, KEY_DELETE_UNKNOWN)
+        });
+        self.flush_history(vec![NewHistoryEntry {
+            connection_id: conn_id,
+            sql: format!("UNLINK {}", redis_key::quote_arg(&key)),
+            executed_at: history::now_ms(),
+            elapsed_ms: Some(elapsed_ms),
+            rows: result.as_ref().ok().map(|removed| u64::from(*removed)),
+            error: result.as_ref().err().map(|e| e.message.clone()),
+        }]);
+        result
+    }
+
     /// The metadata of a table or view, read once through the browse connection and
     /// cached until [`Self::invalidate_table_info`] or the workspace closes. A read that
     /// was in flight when an invalidation happened is returned but not cached (it may
@@ -2448,12 +2798,12 @@ impl SessionManager {
     async fn build_changes(
         &self,
         workspace_id: &str,
-        database: Option<&str>,
+        tab: &TabPlace,
         obj: &ObjectRef,
         changes: &[RowChange],
     ) -> AppResult<(Arc<dyn Session>, Arc<TableInfo>, Vec<Statement>)> {
         // The metadata and the connection of one database (#542), the tab's (#725).
-        let epoch = self.epoch_on(workspace_id, database)?;
+        let epoch = self.epoch_on(workspace_id, tab)?;
         let info = self.table_info(workspace_id, obj).await?;
         let browse = self
             .browse_any_at(workspace_id, epoch)
@@ -2480,8 +2830,8 @@ impl SessionManager {
         obj: &ObjectRef,
         changes: &[RowChange],
     ) -> AppResult<Vec<String>> {
-        let database = self.tab_database_for_tests(workspace_id);
-        self.changes_preview_on(workspace_id, database.as_deref(), obj, changes)
+        let tab = self.tab_place_for_tests(workspace_id);
+        self.changes_preview_on(workspace_id, &tab, obj, changes)
             .await
     }
 
@@ -2491,12 +2841,12 @@ impl SessionManager {
     pub async fn changes_preview_on(
         &self,
         workspace_id: &str,
-        database: Option<&str>,
+        tab: &TabPlace,
         obj: &ObjectRef,
         changes: &[RowChange],
     ) -> AppResult<Vec<String>> {
         let (browse, _, stmts) = self
-            .build_changes(workspace_id, database, obj, changes)
+            .build_changes(workspace_id, tab, obj, changes)
             .await?;
         let d = browse.dialect();
         // MySQL / MariaDB under a known NO_BACKSLASH_ESCAPES: `\` is shown single (#44).
@@ -2516,19 +2866,55 @@ impl SessionManager {
         changes: &[RowChange],
         confirmed: bool,
     ) -> AppResult<ApplyOutcome> {
-        let database = self.tab_database_for_tests(workspace_id);
-        self.changes_apply_on(workspace_id, database.as_deref(), obj, changes, confirmed)
+        let tab = self.tab_place_for_tests(workspace_id);
+        // The identity of the metadata the statements are built from: a tab that read the
+        // table through the cache, as tabs do.
+        self.apply_changes(workspace_id, &tab, obj, changes, confirmed, TabTable::OfMetadata)
             .await
     }
 
-    /// The database a table tab opened now would name (`WorkspaceInfo.database`), for the
-    /// test wrappers of the `*_on` commits.
+    /// Tests: [`Self::changes_apply`] without the table check of #791, to see what the
+    /// database answers to statements built from stale metadata.
     #[cfg(any(test, feature = "test-hooks"))]
-    fn tab_database_for_tests(&self, workspace_id: &str) -> Option<String> {
+    pub async fn changes_apply_unchecked(
+        &self,
+        workspace_id: &str,
+        obj: &ObjectRef,
+        changes: &[RowChange],
+        confirmed: bool,
+    ) -> AppResult<ApplyOutcome> {
+        let tab = self.tab_place_for_tests(workspace_id);
+        self.apply_changes(workspace_id, &tab, obj, changes, confirmed, TabTable::Unchecked)
+            .await
+    }
+
+    /// Tests: [`Self::changes_apply_on`] on the workspace's current database and target,
+    /// with the table identity given (#791).
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub async fn changes_apply_with_identity(
+        &self,
+        workspace_id: &str,
+        obj: &ObjectRef,
+        changes: &[RowChange],
+        confirmed: bool,
+        identity: Option<&str>,
+    ) -> AppResult<ApplyOutcome> {
+        let tab = self.tab_place_for_tests(workspace_id);
+        self.changes_apply_on(workspace_id, &tab, obj, changes, confirmed, identity)
+            .await
+    }
+
+    /// The database and target a table tab opened now would name (`WorkspaceInfo.database`
+    /// and `.target`), for the test wrappers of the `*_on` commits.
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn tab_place_for_tests(&self, workspace_id: &str) -> TabPlace {
         self.state()
             .workspaces
             .get(workspace_id)
-            .and_then(|ws| ws.current_database().map(str::to_string))
+            .map_or_else(TabPlace::default, |ws| TabPlace {
+                database: ws.current_database().map(str::to_string),
+                target: Some(store::target_id(&ws.config)),
+            })
     }
 
     /// Applies `changes` in one transaction on the browse connection (the only write path
@@ -2560,16 +2946,55 @@ impl SessionManager {
     /// safe mode question and again in the step that takes the commit slot, so nothing is
     /// built or run for the same-named table of the database switched to (#725). `None`
     /// names no database and is refused once the workspace knows its own.
+    ///
+    /// `target` is the `WorkspaceInfo.target` the tab was opened on: a commit whose target is
+    /// not the workspace's (the saved connection was edited to reach another server and the
+    /// workspace connected again) is refused with `Invalid` ([`TAB_ON_OTHER_TARGET`]) at the
+    /// same two points, on every engine (#768). `None` is refused.
+    ///
+    /// `identity` is the table's identity as the tab read it with the page its changes were
+    /// made on (`TablePage.table_identity`, #791). Where the engine has identities, before
+    /// the safe mode question, it is compared with the table's identity read now
+    /// ([`Self::check_table_now`]): another one, or no such table, is refused with `Invalid`
+    /// ([`dml::not_the_table_read`]: [`dml::TABLE_REPLACED`], on SQLite
+    /// [`dml::DATABASE_STRUCTURE_CHANGED`]), nothing built or run. `None` is refused with
+    /// `Invalid` ([`TABLE_NOT_IDENTIFIED`]), and so is one that is not the metadata the
+    /// statements are built from. Then the commit's own transaction checks it again before
+    /// any change (`Session::apply_guarded`). Each refusal drops the table's cached metadata.
+    /// The identity carries the server identity of the session it was read on (#790,
+    /// `Session::server_identity`): at both points, a connection that reaches another server
+    /// now (the same saved connection resolved elsewhere, another SQLite file at the path)
+    /// is refused with `Invalid` ([`dml::SERVER_CHANGED`]), nothing written.
     pub async fn changes_apply_on(
         &self,
         workspace_id: &str,
-        database: Option<&str>,
+        tab: &TabPlace,
         obj: &ObjectRef,
         changes: &[RowChange],
         confirmed: bool,
+        identity: Option<&str>,
+    ) -> AppResult<ApplyOutcome> {
+        self.apply_changes(workspace_id, tab, obj, changes, confirmed, TabTable::Read(identity))
+            .await
+    }
+
+    /// [`Self::changes_apply_on`], the table named as `table` says.
+    async fn apply_changes(
+        &self,
+        workspace_id: &str,
+        tab: &TabPlace,
+        obj: &ObjectRef,
+        changes: &[RowChange],
+        confirmed: bool,
+        table: TabTable<'_>,
     ) -> AppResult<ApplyOutcome> {
         // Before the safe mode question: a commit for another database is never asked about.
-        self.epoch_on(workspace_id, database)?;
+        let epoch = self.epoch_on(workspace_id, tab)?;
+        // Nor one for a table that is not the one the tab read (#791).
+        if let TabTable::Read(Some(identity)) = table {
+            self.check_table_now(workspace_id, epoch, obj, identity)
+                .await?;
+        }
         if !confirmed && !changes.is_empty() {
             let mode = self.workspace_safe_mode(workspace_id).await?;
             let classes = vec![safety::StatementClass::Write; changes.len()];
@@ -2582,7 +3007,7 @@ impl SessionManager {
                 ));
             }
         }
-        let ctl = self.take_commit_slot(workspace_id, database)?;
+        let ctl = self.take_commit_slot(workspace_id, tab)?;
         // Only now: the slot holds this call's ctl, so the guard uninstalls only its own.
         let _end = EndApply {
             mgr: self,
@@ -2590,9 +3015,16 @@ impl SessionManager {
             ctl: ctl.clone(),
         };
         let (browse, info, stmts) = self
-            .build_changes(workspace_id, database, obj, changes)
+            .build_changes(workspace_id, tab, obj, changes)
             .await?;
         let d = browse.dialect();
+        let guard = match table {
+            TabTable::Read(identity) => table_guard(d, &info, identity)?,
+            #[cfg(any(test, feature = "test-hooks"))]
+            TabTable::OfMetadata => table_guard(d, &info, info.identity.as_deref())?,
+            #[cfg(any(test, feature = "test-hooks"))]
+            TabTable::Unchecked => None,
+        };
         let probes = changes
             .iter()
             .map(|c| build_probe(d, &info, c))
@@ -2600,9 +3032,24 @@ impl SessionManager {
         let expect_one: Vec<bool> = changes.iter().map(RowChange::expects_one_row).collect();
         // The database the statements were built for, while `browse` is the workspace's.
         let built_for = self.browse_database(workspace_id, browse.as_ref());
-        let mut outcome = self
-            .apply_on(workspace_id, &ctl, &browse, &stmts, &expect_one, &probes)
-            .await?;
+        let work = CommitWork {
+            stmts: &stmts,
+            expect_one: &expect_one,
+            probes: &probes,
+            guard: guard.as_ref(),
+        };
+        let run = |browse: Arc<dyn Session>| {
+            let (ctl, work) = (&ctl, &work);
+            async move {
+                let out = self.apply_on(workspace_id, ctl, &browse, work).await;
+                // Not the table the tab read: its cached metadata is not either.
+                if matches!(&out, Err(e) if dml::is_not_the_table_read(e)) {
+                    self.invalidate_table_info(workspace_id, obj);
+                }
+                out
+            }
+        };
+        let mut outcome = run(browse.clone()).await?;
         // Nothing reached the server: the same statements, once, on a fresh connection to
         // the same database, and only while the lost connection is still the workspace's
         // (a connection replaced meanwhile may point elsewhere: no retry then).
@@ -2613,14 +3060,56 @@ impl SessionManager {
             && fresh.dialect() == d
             && self.browse_database(workspace_id, fresh.as_ref()) == Some(database)
         {
-            outcome = self
-                .apply_on(workspace_id, &ctl, &fresh, &stmts, &expect_one, &probes)
-                .await?;
+            outcome = run(fresh).await?;
         }
         if outcome.error.as_ref().is_some_and(suggests_schema_change) {
             self.invalidate_table_info(workspace_id, obj);
         }
         Ok(outcome)
+    }
+
+    /// A row commit's table, read now on the browse connection of `epoch` before the safe
+    /// mode question (#791): `Invalid` ([`dml::not_the_table_read`]) when it is not
+    /// `identity` any more or is gone, its cached metadata dropped; a cached metadata of
+    /// another identity than `identity` (read before the table changed) is dropped too, so
+    /// the statements are built from the table the tab read. Nothing on engines without
+    /// identities. The commit's transaction checks again (`Session::apply_guarded`).
+    async fn check_table_now(
+        &self,
+        workspace_id: &str,
+        epoch: u64,
+        obj: &ObjectRef,
+        identity: &str,
+    ) -> AppResult<()> {
+        let (d, live) = self
+            .on_browse_at(workspace_id, epoch, |b| async move {
+                let d = b.dialect();
+                match b.table_identity(obj).await {
+                    Ok(live) => Ok((d, live)),
+                    // No such table on this server: still compared as being on it (#790).
+                    Err(e) if e.kind == ErrorKind::NotFound => {
+                        Ok((d, Some(dml::bind_server(b.server_identity(), ""))))
+                    }
+                    Err(e) => Err(e),
+                }
+            })
+            .await?;
+        let Some(live) = live else {
+            return Ok(());
+        };
+        let key = (obj.schema.clone(), obj.name.clone());
+        let stale = self.state().workspaces.get(workspace_id).is_some_and(|ws| {
+            ws.table_info
+                .get(&key)
+                .is_some_and(|info| info.identity.as_deref() != Some(identity))
+        });
+        if live != identity || stale {
+            self.invalidate_table_info(workspace_id, obj);
+        }
+        if live != identity {
+            return Err(dml::identity_mismatch(d, identity, &live));
+        }
+        Ok(())
     }
 
     /// One attempt of [`Self::changes_apply`] on `browse`: the commit's cancel goes to it
@@ -2630,15 +3119,22 @@ impl SessionManager {
         workspace_id: &str,
         ctl: &ApplyCtl,
         browse: &Arc<dyn Session>,
-        stmts: &[Statement],
-        expect_one: &[bool],
-        probes: &[Option<Statement>],
+        work: &CommitWork<'_>,
     ) -> AppResult<ApplyOutcome> {
         *ctl.canceller.lock().unwrap_or_else(|e| e.into_inner()) = Some(browse.canceller());
         if ctl.cancel_requested.load(SeqCst) {
             return Err(AppError::new(ErrorKind::Cancelled, "commit cancelled"));
         }
-        let out = browse.apply_probed(stmts, expect_one, probes).await;
+        let CommitWork {
+            stmts,
+            expect_one,
+            probes,
+            guard,
+        } = *work;
+        let out = match guard {
+            Some(guard) => browse.apply_guarded(stmts, expect_one, probes, guard).await,
+            None => browse.apply_probed(stmts, expect_one, probes).await,
+        };
         let lost = match &out {
             Ok(o) => nothing_sent(o),
             Err(e) => e.kind == ErrorKind::ConnectionLost,
@@ -2766,7 +3262,12 @@ impl SessionManager {
             async move {
                 let d = browse.dialect();
                 let stmt = build_page(d, &info, req)?;
-                Ok(split_row_ids(d, &info, browse.query(&stmt).await?))
+                // Just before the rows: a table replaced in between gives rows of the new
+                // table under the old identity, which a commit refuses, never the reverse.
+                let identity = browse.table_identity(&info.object).await?;
+                let mut page = split_row_ids(d, &info, browse.query(&stmt).await?);
+                page.table_identity = identity;
+                Ok(page)
             }
         })
         .await
@@ -2899,9 +3400,19 @@ impl SessionManager {
         };
         ctl.cancel.request();
         if ctl.cancelling.swap(true, SeqCst) {
+            // Another loop is already re-sending for this count: wait for its outcome,
+            // never `Ok` while the count runs (#733).
+            while ctl.cancelling.load(SeqCst) && !ctl.finished.load(SeqCst) {
+                tokio::time::sleep(POLL).await;
+            }
+            if !ctl.finished.load(SeqCst) {
+                return Err(AppError::new(ErrorKind::Connection, CANCEL_TIMED_OUT));
+            }
             return Ok(());
         }
         let ctl = &*ctl;
+        // Frees the loop slot when the loop ends, so a later press re-sends.
+        let _end = EndCancelLoop(&ctl.cancelling);
         resend_cancel(&ctl.finished, move || async move {
             ctl.cancel.send().await.map(|_| ())
         })
@@ -3191,6 +3702,7 @@ impl SessionManager {
         }
         // A cancel requested for this batch while it starts is honoured below.
         let (ctl, _end) = begin_batch(&entry).await?;
+        entry.ran().clear();
 
         let history_conn = self
             .state()
@@ -3207,6 +3719,14 @@ impl SessionManager {
                 ctl.in_statement.store(false, SeqCst);
                 cancelled = true;
                 break;
+            }
+            // Only a read followed by nothing but reads stays exportable: a statement that is
+            // not a read (a write, `SET search_path`, `USE`…) may change what the earlier
+            // ones would read if they ran again.
+            if safety::classify(entry.session.dialect(), sql) == safety::StatementClass::Read {
+                entry.ran().push(sql.clone());
+            } else {
+                entry.ran().clear();
             }
             sink(ExecEvent::StatementStarted { index });
             let result = entry.session.execute_with_received(sql).await;
@@ -3238,6 +3758,31 @@ impl SessionManager {
         sink(ExecEvent::BatchFinished { cancelled });
         self.flush_history(history_entries);
         Ok(())
+    }
+
+    /// Claims the SQL tab session `session_id` for the export of a result
+    /// (`transfer::export`): its batch slot, as a batch takes it (refused, `Invalid` "a query
+    /// is already running", while one runs there; a batch is refused while the claim lives).
+    /// A board session, an unknown or a lost one is refused as by [`Self::execute_batch`].
+    pub(crate) async fn claim_sql_session(&self, session_id: &str) -> AppResult<SqlClaim> {
+        let entry = self.sql_entry(session_id)?;
+        let ctl = install_batch(&entry)?;
+        // Built first: a claim dropped while it waits frees the slot.
+        let claim = SqlClaim { entry, ctl };
+        wait_resend_loops(&claim.entry).await;
+        Ok(claim)
+    }
+
+    /// The dialect and workspace of the SQL tab session `session_id`, and the texts its last
+    /// batch started, without claiming it: what an export of its result checks before its
+    /// save dialog opens.
+    pub(crate) fn sql_session_ran(
+        &self,
+        session_id: &str,
+    ) -> AppResult<(String, Dialect, Vec<String>)> {
+        let entry = self.sql_entry(session_id)?;
+        let ran = entry.ran().clone();
+        Ok((entry.workspace_id.clone(), entry.session.dialect(), ran))
     }
 
     /// Cancels the batch running on the session; `Ok(())` when idle or once the running
@@ -4060,6 +4605,7 @@ impl SessionManager {
             server_version: fresh.base().server_version(),
             database: Some(database.to_string()),
             security,
+            target: store::target_id(&r.config),
         })
     }
 }
@@ -4152,6 +4698,15 @@ impl UsersRead {
         if let Some(statement) = &slot.statement {
             statement.request();
         }
+    }
+
+    /// Whether a statement of the read runs on the connection now (armed), as opposed to
+    /// waiting for it.
+    fn holds_connection(&self) -> bool {
+        self.slot()
+            .statement
+            .as_ref()
+            .is_some_and(StatementCancel::is_armed)
     }
 
     /// Interrupts the statement of the read while it holds the connection; nothing is sent
@@ -4389,9 +4944,9 @@ impl SessionManager {
     /// statement a read runs is interrupted by its own cancel, armed by the driver only
     /// while it holds the browse connection alone, so a page, count or commit of the same
     /// connection is never hit; one still waiting behind them does not start. Re-sent every
-    /// [`CANCEL_RESEND_INTERVAL`] until the reads return, for at most [`CANCEL_TIMEOUT`]: an
-    /// error when one still runs then (e.g. still queued behind a commit; it stops once it
-    /// gets the connection). `Ok` when none runs: a read that starts afterwards is not
+    /// [`CANCEL_RESEND_INTERVAL`] until the reads return, for at most [`CANCEL_TIMEOUT`]. `Ok`
+    /// also when one still runs then (e.g. still queued behind a commit: the cancel is
+    /// recorded, it stops once it gets the connection, #605), and when none runs: a read that starts afterwards is not
     /// stopped. `NotFound` for a workspace that is not open.
     pub async fn users_cancel(&self, workspace_id: &str) -> AppResult<()> {
         if !self.state().workspaces.contains_key(workspace_id) {
@@ -4407,11 +4962,20 @@ impl SessionManager {
                 move || async move { read.send_cancel().await },
             )
         });
-        futures_util::future::join_all(loops)
-            .await
-            .into_iter()
-            .collect::<AppResult<Vec<()>>>()
-            .map(|_| ())
+        let outcomes = futures_util::future::join_all(loops).await;
+        // At the deadline a read may still be queued behind a long commit: the cancel is
+        // recorded (`request_cancel`), the read stops by itself when it gets the
+        // connection and never starts its statement. That is not a failure of the cancel
+        // (#605): `Ok`, as when the reads had returned. A statement that holds the
+        // connection and ignored the cancel is still an error.
+        for (read, outcome) in reads.iter().zip(outcomes) {
+            if let Err(e) = outcome
+                && read.holds_connection()
+            {
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// Users reads of the workspace in flight (tests).
@@ -4443,6 +5007,30 @@ impl SessionManager {
             .is_some_and(|ws| !ws.reconnecting && std::ptr::addr_eq(ws.browse.base(), browse))
     }
 
+    /// The database epoch and the target of the workspace, for [`Self::users_still_on`].
+    fn users_place(&self, workspace_id: &str) -> AppResult<(u64, String)> {
+        let st = self.state();
+        let ws = st
+            .workspaces
+            .get(workspace_id)
+            .ok_or_else(|| workspace_not_found(workspace_id))?;
+        Ok((ws.database_epoch, store::target_id(&ws.config)))
+    }
+
+    /// `ConnectionLost` ([`USERS_CONNECTION_CHANGED`]) unless the workspace is still on the
+    /// database and the target of `place` (the same rule as a grid commit's
+    /// [`Workspace::check_tab_place`], with the epoch rather than the name).
+    fn users_still_on(&self, workspace_id: &str, place: &(u64, String)) -> AppResult<()> {
+        let now = self.users_place(workspace_id).ok();
+        if now.as_ref() == Some(place) {
+            return Ok(());
+        }
+        Err(AppError::new(
+            ErrorKind::ConnectionLost,
+            USERS_CONNECTION_CHANGED,
+        ))
+    }
+
     /// Runs `read` (a function of `driver::accounts`) on the browse connection seen through
     /// [`AccountReads`], with the rules of the block's docs.
     async fn on_browse_accounts<T, F, Fut>(&self, workspace_id: &str, read: F) -> AppResult<T>
@@ -4451,9 +5039,21 @@ impl SessionManager {
         Fut: Future<Output = AppResult<T>>,
     {
         let end = EndUsersRead::begin(&self.users_reads, workspace_id);
+        // Where the read starts: the database (its epoch) and the server account (#605). The
+        // retry runs only while the workspace is still there.
+        let place = self.users_place(workspace_id)?;
         let mut again = false;
         loop {
+            if again {
+                self.users_still_on(workspace_id, &place)?;
+            }
             let browse = self.browse(workspace_id).await?;
+            if again {
+                // The rebuilt connection is the workspace's now: it must be the same
+                // database and server as the first attempt's (a switch or a reconnect to
+                // another target may have landed while it was rebuilt).
+                self.users_still_on(workspace_id, &place)?;
+            }
             let out = read(AccountReads {
                 browse: browse.clone(),
                 read: end.read.clone(),
@@ -4514,6 +5114,56 @@ impl SessionManager {
         self.state()
             .owner_of_connection(connection_id)
             .map(str::to_string)
+    }
+
+    /// The open workspaces and SQL sessions a call names: those whose id is a string of
+    /// `args`, at any depth, as the window guard reads them (`window_guard::any_string`;
+    /// it already refused another window's ids). Kept by `ipc_boundary` for
+    /// [`Self::quarantine`] in case the command panics: bounded by what is open, whatever
+    /// the size of `args`, and read without holding the state lock.
+    pub fn ids_named(&self, args: &serde_json::Value) -> Vec<String> {
+        let open: HashSet<String> = {
+            let st = self.state();
+            st.workspaces.keys().chain(st.sessions.keys()).cloned().collect()
+        };
+        let Some(longest) = open.iter().map(String::len).max() else {
+            return Vec::new();
+        };
+        let mut named = HashSet::new();
+        crate::window_guard::any_string(args, |text| {
+            if text.len() <= longest
+                && let Some(id) = open.get(text)
+            {
+                named.insert(id.clone());
+            }
+            false
+        });
+        named.into_iter().collect()
+    }
+
+    /// After a command panicked (`ipc_boundary`): what it was working on may be left
+    /// half-changed (a driver connection in the middle of a reply, a statement whose outcome
+    /// is unknown), and nothing of it is trusted again. Of `named` ([`Self::ids_named`]),
+    /// every workspace still open gets its browse connection marked lost (the next read
+    /// rebuilds it, as after a lost connection), and every SQL session still open is marked
+    /// lost at once (every later call on it but a close, a cancel included, is
+    /// `ConnectionLost`, [`SESSION_QUARANTINED`]; the page then opens a new one) and is
+    /// closed by the returned future (cancel, then close, each bounded), which the caller
+    /// runs off the answer path.
+    pub fn quarantine(&self, named: &[String]) -> impl Future<Output = ()> + Send + 'static {
+        let lost: Vec<Arc<SqlSession>> = {
+            let mut st = self.state();
+            for id in named {
+                if let Some(ws) = st.workspaces.get_mut(id) {
+                    ws.browse_lost = true;
+                }
+            }
+            named.iter().filter_map(|id| st.sessions.get(id).cloned()).collect()
+        };
+        for entry in &lost {
+            entry.lost.store(true, SeqCst);
+        }
+        board_sessions::shut_down(lost)
     }
 
     /// Every id the window `label` must not use: the open workspaces of the other windows,
@@ -4705,6 +5355,14 @@ async fn plan_ddl(
     Ok((ctx, plan))
 }
 
+/// The table identity a [`DdlRun`] holds the commit to.
+enum Identity<'a> {
+    /// A structure commit: the table is read again, nothing to compare.
+    Unchecked,
+    /// A table action: the tab's identity, `None` when it sent none (refused).
+    Required(Option<&'a str>),
+}
+
 /// One structure commit for [`SessionManager::run_ddl`].
 struct DdlRun<'a> {
     request: DdlRequest<'a>,
@@ -4712,14 +5370,23 @@ struct DdlRun<'a> {
     writes: usize,
     confirmed: bool,
     approved: Option<&'a StructurePreview>,
-    /// The database the table tab was opened on (#725).
-    database: Option<&'a str>,
+    /// Where the table tab was opened: database (#725) and target (#768).
+    tab: &'a TabPlace,
+    /// The table's identity as the tab read it (#791, #790: it carries the server's): required
+    /// by a table action, which refuses a table that is not that one and a connection that
+    /// reaches another server (`None` is then refused, [`TABLE_NOT_IDENTIFIED`]). Structure
+    /// commits re-read the table and name none.
+    identity: Identity<'a>,
     /// The tables whose cached metadata goes after the attempt.
     forget: Vec<ObjectRef>,
     /// Forget every cached table of the workspace (a `CASCADE` table action).
     forget_all: bool,
     /// The message of an outcome left open by a failed connection.
     unknown: &'static str,
+    /// The refusal of a call without the approved preview it must carry.
+    approval_missing: &'static str,
+    /// The approved preview is required whether confirmed or not (a table action).
+    approval_always: bool,
 }
 
 /// `table_action_apply` without the preview the user confirmed in the dialog: a truncate or
@@ -4747,11 +5414,11 @@ impl SessionManager {
     pub async fn structure_preview_on(
         &self,
         workspace_id: &str,
-        database: Option<&str>,
+        tab: &TabPlace,
         obj: &ObjectRef,
         ops: &[AlterOp],
     ) -> AppResult<StructurePreview> {
-        let epoch = self.epoch_on(workspace_id, database)?;
+        let epoch = self.epoch_on(workspace_id, tab)?;
         let (_, plan) = self
             .on_browse_at(workspace_id, epoch, |b| async move {
                 plan_structure(b.as_ref(), obj, ops).await
@@ -4768,8 +5435,8 @@ impl SessionManager {
         obj: &ObjectRef,
         ops: &[AlterOp],
     ) -> AppResult<StructurePreview> {
-        let database = self.tab_database_for_tests(workspace_id);
-        self.structure_preview_on(workspace_id, database.as_deref(), obj, ops)
+        let tab = self.tab_place_for_tests(workspace_id);
+        self.structure_preview_on(workspace_id, &tab, obj, ops)
             .await
     }
 
@@ -4783,8 +5450,8 @@ impl SessionManager {
         confirmed: bool,
         approved: Option<&StructurePreview>,
     ) -> AppResult<StructureOutcome> {
-        let database = self.tab_database_for_tests(workspace_id);
-        self.structure_apply_on(workspace_id, database.as_deref(), obj, ops, confirmed, approved)
+        let tab = self.tab_place_for_tests(workspace_id);
+        self.structure_apply_on(workspace_id, &tab, obj, ops, confirmed, approved)
             .await
     }
 
@@ -4826,6 +5493,9 @@ impl SessionManager {
     ///   names another one than the workspace's is refused with `Invalid`
     ///   ([`TAB_ON_OTHER_DATABASE`]) before anything else (safe mode question included) and
     ///   again in the step that takes the slot: nothing is read or run (#725).
+    /// - The target: `target` is the `WorkspaceInfo.target` the tab was opened on; another
+    ///   one than the workspace's is refused with `Invalid` ([`TAB_ON_OTHER_TARGET`]) at the
+    ///   same points (#768).
     /// - [`Self::changes_cancel`] interrupts it: the read of the table (which may wait
     ///   behind a lock), or the running statement; a cancel that came before the statements
     ///   stops the commit there, whatever the read answered. The result is `Cancelled`.
@@ -4841,18 +5511,12 @@ impl SessionManager {
     pub async fn structure_apply_on(
         &self,
         workspace_id: &str,
-        database: Option<&str>,
+        tab: &TabPlace,
         obj: &ObjectRef,
         ops: &[AlterOp],
         confirmed: bool,
         approved: Option<&StructurePreview>,
     ) -> AppResult<StructureOutcome> {
-        if confirmed && approved.is_none() {
-            return Err(AppError::new(
-                ErrorKind::Invalid,
-                STRUCTURE_APPROVAL_MISSING,
-            ));
-        }
         let renamed = ops.iter().filter_map(|op| match op {
             AlterOp::RenameTable { name } => Some(ObjectRef {
                 schema: obj.schema.clone(),
@@ -4866,10 +5530,13 @@ impl SessionManager {
             writes: ops.len(),
             confirmed,
             approved,
-            database,
+            tab,
+            identity: Identity::Unchecked,
             forget,
             forget_all: false,
             unknown: STRUCTURE_OUTCOME_UNKNOWN,
+            approval_missing: STRUCTURE_APPROVAL_MISSING,
+            approval_always: false,
         };
         self.run_ddl(workspace_id, obj, run).await
     }
@@ -4885,11 +5552,11 @@ impl SessionManager {
     pub async fn table_action_preview_on(
         &self,
         workspace_id: &str,
-        database: Option<&str>,
+        tab: &TabPlace,
         obj: &ObjectRef,
         action: &ddl::TableAction,
     ) -> AppResult<StructurePreview> {
-        let epoch = self.epoch_on(workspace_id, database)?;
+        let epoch = self.epoch_on(workspace_id, tab)?;
         let (_, plan) = self
             .on_browse_at(workspace_id, epoch, |b| async move {
                 plan_ddl(b.as_ref(), obj, DdlRequest::Action(action)).await
@@ -4906,8 +5573,8 @@ impl SessionManager {
         obj: &ObjectRef,
         action: &ddl::TableAction,
     ) -> AppResult<StructurePreview> {
-        let database = self.tab_database_for_tests(workspace_id);
-        self.table_action_preview_on(workspace_id, database.as_deref(), obj, action)
+        let tab = self.tab_place_for_tests(workspace_id);
+        self.table_action_preview_on(workspace_id, &tab, obj, action)
             .await
     }
 
@@ -4923,27 +5590,24 @@ impl SessionManager {
     ///   when the plan made now differs in any field, nothing run).
     /// - Unknown outcome ([`TABLE_ACTION_OUTCOME_UNKNOWN`]) when the connection fails while
     ///   the statement runs: never reported as "not changed".
+    #[allow(clippy::too_many_arguments)]
     pub async fn table_action_apply_on(
         &self,
         workspace_id: &str,
-        database: Option<&str>,
+        tab: &TabPlace,
         obj: &ObjectRef,
         action: &ddl::TableAction,
         confirmed: bool,
+        identity: Option<&str>,
         approved: Option<&StructurePreview>,
     ) -> AppResult<StructureOutcome> {
-        if approved.is_none() {
-            return Err(AppError::new(
-                ErrorKind::Invalid,
-                TABLE_ACTION_APPROVAL_MISSING,
-            ));
-        }
         let run = DdlRun {
             request: DdlRequest::Action(action),
             writes: 1,
             confirmed,
             approved,
-            database,
+            tab,
+            identity: Identity::Required(identity),
             forget: vec![obj.clone()],
             forget_all: matches!(
                 action,
@@ -4951,6 +5615,8 @@ impl SessionManager {
                     | ddl::TableAction::Drop { cascade: true }
             ),
             unknown: TABLE_ACTION_OUTCOME_UNKNOWN,
+            approval_missing: TABLE_ACTION_APPROVAL_MISSING,
+            approval_always: true,
         };
         self.run_ddl(workspace_id, obj, run).await
     }
@@ -4963,15 +5629,17 @@ impl SessionManager {
         obj: &ObjectRef,
         action: &ddl::TableAction,
         confirmed: bool,
+        identity: Option<&str>,
         approved: Option<&StructurePreview>,
     ) -> AppResult<StructureOutcome> {
-        let database = self.tab_database_for_tests(workspace_id);
+        let tab = self.tab_place_for_tests(workspace_id);
         self.table_action_apply_on(
             workspace_id,
-            database.as_deref(),
+            &tab,
             obj,
             action,
             confirmed,
+            identity,
             approved,
         )
         .await
@@ -4990,14 +5658,33 @@ impl SessionManager {
             writes,
             confirmed,
             approved,
-            database,
+            tab,
+            identity,
             forget,
             forget_all,
             unknown,
+            approval_missing,
+            approval_always,
         } = run;
-        // Before anything is read: the tab's database is the workspace's (#725); checked
-        // again by `take_commit_slot` right before the statement.
-        self.epoch_on(workspace_id, database)?;
+        // Before anything is read: the tab's database and target are the workspace's (#725,
+        // #768); checked again by `take_commit_slot` right before the statement.
+        let epoch = self.epoch_on(workspace_id, tab)?;
+        // Like a row commit (#791, #790): before the safe mode question, the table is read
+        // now and must be the one the tab read, on the server it read it on.
+        if (confirmed || approval_always) && approved.is_none() {
+            return Err(AppError::new(ErrorKind::Invalid, approval_missing));
+        }
+        let identity = match identity {
+            Identity::Unchecked => None,
+            Identity::Required(None) => {
+                return Err(AppError::new(ErrorKind::Invalid, TABLE_NOT_IDENTIFIED));
+            }
+            Identity::Required(Some(identity)) => {
+                self.check_table_now(workspace_id, epoch, obj, identity)
+                    .await?;
+                Some(identity)
+            }
+        };
         if !confirmed {
             let mode = self.workspace_safe_mode(workspace_id).await?;
             let classes = vec![safety::StatementClass::Write; writes];
@@ -5010,7 +5697,7 @@ impl SessionManager {
                 ));
             }
         }
-        let ctl = self.take_commit_slot(workspace_id, database)?;
+        let ctl = self.take_commit_slot(workspace_id, tab)?;
         // Only now: the slot holds this call's ctl, so the guard uninstalls only its own.
         let _end = EndApply {
             mgr: self,
@@ -5042,6 +5729,17 @@ impl SessionManager {
                 return Err(e);
             }
         };
+        // The table the plan was made from is the one the tab read: the driver's commit
+        // compares its own re-read (under the table lock) with this very context.
+        if let Some(identity) = identity
+            && ctx.info.identity.as_deref() != Some(identity)
+        {
+            self.invalidate_table_info(workspace_id, obj);
+            return Err(match ctx.info.identity.as_deref() {
+                Some(live) => dml::identity_mismatch(browse.dialect(), identity, live),
+                None => dml::not_the_table_read(browse.dialect()),
+            });
+        }
         // Everything the user was shown: the statements, their notes, all-or-nothing.
         if approved.is_some_and(|seen| plan.preview() != *seen) {
             return Err(AppError::new(ErrorKind::Invalid, STRUCTURE_CHANGED));
@@ -5084,11 +5782,12 @@ impl SessionManager {
     /// never overlap (#542). And ([`TAB_ON_OTHER_DATABASE`]) when `database`, the one the
     /// commit's tab was opened on, is not the workspace's (#725): read in the same step, so
     /// a switch that ended just before cannot let a commit built for the old database
-    /// through ([`Workspace::check_tab_database`]).
+    /// through; and ([`TAB_ON_OTHER_TARGET`]) when `target` is not the workspace's (#768)
+    /// ([`Workspace::check_tab_place`]).
     fn take_commit_slot(
         &self,
         workspace_id: &str,
-        database: Option<&str>,
+        tab: &TabPlace,
     ) -> AppResult<Arc<ApplyCtl>> {
         let ctl = Arc::new(ApplyCtl::default());
         let mut st = self.state();
@@ -5108,10 +5807,69 @@ impl SessionManager {
             return Err(AppError::new(ErrorKind::Invalid, SWITCH_RUNNING));
         }
         // The commit was built for the table of the database its tab shows (#725).
-        ws.check_tab_database(database)?;
+        ws.check_tab_place(tab)?;
         ws.applying = Some(ctl.clone());
         Ok(ctl)
     }
+}
+
+/// The table a row commit names (#791): the identity its tab read (`None`: none), or, for
+/// the test wrappers only, the one of the metadata the statements are built from.
+#[derive(Clone, Copy)]
+enum TabTable<'a> {
+    Read(Option<&'a str>),
+    #[cfg(any(test, feature = "test-hooks"))]
+    OfMetadata,
+    /// Tests only: no check at all (what the database answers to statements built from
+    /// stale metadata).
+    #[cfg(any(test, feature = "test-hooks"))]
+    Unchecked,
+}
+
+/// What one attempt of a row commit sends (`SessionManager::apply_on`): the statements,
+/// which of them must touch exactly one row, their probes, and the table check (#791).
+#[derive(Clone, Copy)]
+struct CommitWork<'a> {
+    stmts: &'a [Statement],
+    expect_one: &'a [bool],
+    probes: &'a [Option<Statement>],
+    guard: Option<&'a TableGuard>,
+}
+
+/// The check of a row commit's transaction (#791): `None` where the engine names no table
+/// identity (`info.identity`); else the identity the tab read (`identity`), which must be
+/// the cached metadata's, since the statements are built from it: `Invalid`
+/// ([`TABLE_NOT_IDENTIFIED`]) without one, ([`dml::not_the_table_read`]) for another one.
+fn table_guard(
+    d: Dialect,
+    info: &TableInfo,
+    identity: Option<&str>,
+) -> AppResult<Option<TableGuard>> {
+    let Some(read) = info.identity.as_deref() else {
+        return Ok(None);
+    };
+    match identity {
+        None => Err(AppError::new(ErrorKind::Invalid, TABLE_NOT_IDENTIFIED)),
+        Some(tab) if tab != read => Err(dml::identity_mismatch(d, tab, read)),
+        Some(tab) => Ok(Some(TableGuard {
+            object: info.object.clone(),
+            identity: tab.to_string(),
+        })),
+    }
+}
+
+/// A key delete whose outcome is unknown: cancelled, timed out or cut off after it may
+/// have reached the server.
+pub const KEY_DELETE_UNKNOWN: &str = "the delete was interrupted (cancelled, timed out or \
+     connection lost): the key may or may not be deleted; refresh to see";
+
+/// The database and exact bytes of a key: `object.schema` is `db<n>`, `object.name` the
+/// escaped key (`driver::redis::key`).
+fn key_of(object: &ObjectRef) -> AppResult<(u32, Vec<u8>)> {
+    let schema = object.schema.as_deref().ok_or_else(|| {
+        AppError::new(ErrorKind::Invalid, "a key needs its database (db0, db1, …)")
+    })?;
+    Ok((redis_key::schema_db(schema)?, redis_key::unescape(&object.name)?))
 }
 
 fn history_entry(
@@ -5403,6 +6161,9 @@ mod tests {
     mod window_owners;
     /// Users and privileges: `manager/tests/users.rs`.
     mod users;
+    /// A command that panics (`ipc_boundary`, #579): `manager/tests/panics.rs`.
+    #[cfg(not(windows))]
+    mod panics;
 
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -5413,6 +6174,43 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+
+    /// #791: the check a row commit makes — none where the engine names no identity; else
+    /// the tab's identity, which must be the cached metadata's.
+    #[test]
+    fn table_guard_wants_the_identity_of_the_metadata() {
+        let mut info = TableInfo {
+            object: ObjectRef {
+                schema: Some("public".into()),
+                name: "t".into(),
+            },
+            kind: ObjectKind::Table,
+            columns: vec![],
+            primary_key: vec![],
+            indexes: vec![],
+            foreign_keys: vec![],
+            row_key: None,
+            has_rowid: false,
+            order_key: vec![],
+            identity: None,
+        };
+        assert_eq!(table_guard(Dialect::Postgres, &info, None).unwrap(), None);
+        assert_eq!(table_guard(Dialect::Postgres, &info, Some("1")).unwrap(), None);
+        info.identity = Some("1".into());
+        let e = table_guard(Dialect::Postgres, &info, None).unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, TABLE_NOT_IDENTIFIED));
+        let e = table_guard(Dialect::Postgres, &info, Some("2")).unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, dml::TABLE_REPLACED));
+        let e = table_guard(Dialect::Sqlite, &info, Some("2")).unwrap_err();
+        assert_eq!(e.message, dml::DATABASE_STRUCTURE_CHANGED);
+        assert_eq!(
+            table_guard(Dialect::Postgres, &info, Some("1")).unwrap(),
+            Some(TableGuard {
+                object: info.object.clone(),
+                identity: "1".into()
+            })
+        );
+    }
     use crate::driver::query::{FilterOp, Statement};
     use crate::driver::tls::{SslConfig, SslMode};
     use crate::driver::{Canceller, DbObject, ObjectKind, ObjectRef, SortDir};
@@ -5800,6 +6598,108 @@ mod tests {
         b.unwrap();
     }
 
+    /// A canceller the server refuses, counting its tries.
+    struct RefusingCanceller(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl Canceller for RefusingCanceller {
+        async fn cancel(&self) -> AppResult<()> {
+            self.0.fetch_add(1, SeqCst);
+            Err(AppError::new(ErrorKind::Connection, "server refused the cancel"))
+        }
+    }
+
+    /// Installs a count `id` that runs until `finished` is set, armed with `canceller`.
+    fn fake_running_count(
+        fx: &Fx,
+        ws: &str,
+        id: &str,
+        canceller: Arc<dyn Canceller>,
+    ) -> Arc<CountCtl> {
+        let ctl = Arc::new(CountCtl::default());
+        ctl.cancel.arm(canceller).unwrap();
+        fx.mgr
+            .state()
+            .workspaces
+            .get_mut(ws)
+            .unwrap()
+            .counts
+            .running
+            .insert(id.to_string(), ctl.clone());
+        ctl
+    }
+
+    /// The four states of a Stop on a slow count (#733): a count that outlives every
+    /// cancel is the timed-out error each time (a second press after a timed-out one
+    /// re-sends; two presses at once share one loop), a refused cancel carries the
+    /// server's reason, and `Ok` only once the count ended.
+    #[tokio::test]
+    async fn count_cancel_is_an_error_while_the_count_still_runs() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await.workspace_id;
+        let sends = Arc::new(AtomicUsize::new(0));
+        let ctl = fake_running_count(
+            &fx,
+            &ws,
+            "slow",
+            Arc::new(CountingCanceller(sends.clone(), Duration::ZERO)),
+        );
+        tokio::time::pause();
+        let timed_out = |r: AppResult<()>| {
+            let e = r.unwrap_err();
+            assert_eq!(
+                (e.kind, e.message),
+                (ErrorKind::Connection, CANCEL_TIMED_OUT.to_string())
+            );
+        };
+        for press in 1..=2 {
+            let before = sends.load(SeqCst);
+            let start = tokio::time::Instant::now();
+            timed_out(fx.mgr.table_count_cancel(&ws, "slow").await);
+            assert!(start.elapsed() >= CANCEL_TIMEOUT, "press {press}");
+            let n = sends.load(SeqCst) - before;
+            assert!((40..=60).contains(&n), "press {press}: re-sent, got {n}");
+        }
+        let before = sends.load(SeqCst);
+        let (a, b) = tokio::join!(
+            fx.mgr.table_count_cancel(&ws, "slow"),
+            fx.mgr.table_count_cancel(&ws, "slow")
+        );
+        timed_out(a);
+        timed_out(b);
+        let n = sends.load(SeqCst) - before;
+        assert!((40..=60).contains(&n), "one loop for both, got {n}");
+        // The count ends while two presses wait: both are Ok.
+        let ends = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            ctl.finished.store(true, SeqCst);
+        };
+        let (a, b, ()) = tokio::join!(
+            fx.mgr.table_count_cancel(&ws, "slow"),
+            fx.mgr.table_count_cancel(&ws, "slow"),
+            ends
+        );
+        a.unwrap();
+        b.unwrap();
+        // A press once it ended is a quiet Ok.
+        fx.mgr.table_count_cancel(&ws, "slow").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn count_cancel_refused_by_the_server_says_why() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await.workspace_id;
+        let tries = Arc::new(AtomicUsize::new(0));
+        fake_running_count(&fx, &ws, "slow", Arc::new(RefusingCanceller(tries.clone())));
+        tokio::time::pause();
+        let e = fx.mgr.table_count_cancel(&ws, "slow").await.unwrap_err();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Connection, "server refused the cancel")
+        );
+        assert!(tries.load(SeqCst) > 1, "re-sent until the deadline");
+    }
+
     /// One commit per workspace: a second one is refused while the first runs, and the
     /// refused call leaves the running commit's ctl in place (still cancellable).
     #[tokio::test]
@@ -5882,6 +6782,9 @@ mod tests {
         /// counts its `ddl_context` calls and keeps the statements of each `apply_ddl` call.
         struct DdlSession {
             ctx: Mutex<DdlContext>,
+            /// When set, the identity `ddl_context` reports (`table_identity` keeps the
+            /// context's): the table replaced between the two reads.
+            context_identity: Mutex<Option<String>>,
             /// Held by a test to keep a `ddl_context` call in flight.
             hold: Arc<tokio::sync::Mutex<()>>,
             reads: AtomicUsize,
@@ -5964,10 +6867,17 @@ mod tests {
             async fn list_routines(&self, _: Option<&str>) -> AppResult<Vec<DbRoutine>> {
                 Ok(vec![])
             }
+            async fn table_identity(&self, _: &ObjectRef) -> AppResult<Option<String>> {
+                Ok(self.ctx.lock().unwrap().info.identity.clone())
+            }
             async fn ddl_context(&self, _: &ObjectRef) -> AppResult<DdlContext> {
                 self.reads.fetch_add(1, SeqCst);
                 let _hold = self.hold.lock().await;
-                Ok(self.ctx.lock().unwrap().clone())
+                let mut ctx = self.ctx.lock().unwrap().clone();
+                if let Some(identity) = self.context_identity.lock().unwrap().clone() {
+                    ctx.info.identity = Some(identity);
+                }
+                Ok(ctx)
             }
             async fn apply_ddl(
                 &self,
@@ -6058,6 +6968,7 @@ mod tests {
                 foreign_keys: vec![],
                 row_key: Some(vec!["id".into()]),
                 has_rowid: false,
+                identity: None,
                 order_key: Vec::new(),
             }
         }
@@ -6066,12 +6977,16 @@ mod tests {
         fn ddl_workspace(fx: &Fx) -> Arc<DdlSession> {
             let session = Arc::new(DdlSession {
                 ctx: Mutex::new(DdlContext {
-                    info: items_info(),
+                    info: TableInfo {
+                        identity: Some(TAB_IDENTITY.into()),
+                        ..items_info()
+                    },
                     dialect: DialectContext::Postgres(PgContext {
                         constraint_indexes: vec!["items_pkey".into()],
                         ..PgContext::default()
                     }),
                 }),
+                context_identity: Mutex::new(None),
                 hold: Arc::default(),
                 reads: AtomicUsize::new(0),
                 applied: Mutex::new(Vec::new()),
@@ -6178,7 +7093,11 @@ mod tests {
                 let mut st = fx.mgr.state();
                 let ws = st.workspaces.get_mut(WS).unwrap();
                 for name in names {
-                    ws.table_info.insert(key(name), Arc::new(items_info()));
+                    let info = TableInfo {
+                        identity: Some(TAB_IDENTITY.into()),
+                        ..items_info()
+                    };
+                    ws.table_info.insert(key(name), Arc::new(info));
                 }
             }
             let catalog = Arc::new(Catalog {
@@ -6257,14 +7176,19 @@ mod tests {
                 );
             };
             let (table, ops, approved) = (items(), two_ops(), approval(&shown));
+            let target = target_of(&fx.mgr, WS);
+            let target = Some(target.as_str());
             for tab in [Some("a"), None] {
-                let p = fx.mgr.structure_preview_on(WS, tab, &table, &ops).await;
+                let p = fx
+                    .mgr
+                    .structure_preview_on(WS, &TabPlace::new(tab, target), &table, &ops)
+                    .await;
                 refused(p.map(drop), "preview");
                 for (confirmed, tag) in [(true, EnvTag::Local), (false, EnvTag::Prod)] {
                     configure(&fx, |c| c.env_tag = tag);
                     let c = fx
                         .mgr
-                        .structure_apply_on(WS, tab, &table, &ops, confirmed, Some(&approved))
+                        .structure_apply_on(WS, &TabPlace::new(tab, target), &table, &ops, confirmed, Some(&approved))
                         .await;
                     refused(c.map(drop), "commit");
                 }
@@ -6277,7 +7201,7 @@ mod tests {
                 .mgr
                 .structure_apply_on(
                     WS,
-                    Some("b"),
+                    &TabPlace::new(Some("b"), target),
                     &items(),
                     &two_ops(),
                     true,
@@ -6822,6 +7746,8 @@ mod tests {
 
         // ---- Table actions (Task 11): truncate and drop through the same path.
 
+        /// The identity the fake table carries and the tab "read".
+        const TAB_IDENTITY: &str = "srv/1";
         const DROP: ddl::TableAction = ddl::TableAction::Drop { cascade: false };
         const TRUNCATE_CASCADE: ddl::TableAction = ddl::TableAction::Truncate {
             cascade: true,
@@ -6842,7 +7768,7 @@ mod tests {
             approved: Option<&StructurePreview>,
         ) -> AppResult<StructureOutcome> {
             fx.mgr
-                .table_action_apply(WS, &items(), action, confirmed, approved)
+                .table_action_apply(WS, &items(), action, confirmed, Some(TAB_IDENTITY), approved)
                 .await
         }
 
@@ -6874,6 +7800,64 @@ mod tests {
             assert!(o.applied, "{o:?}");
             assert_eq!(s.applied(), vec![shown.statements.clone()]);
             assert!(!cached(&fx, "items") && !catalog_cached(&fx));
+            assert!(slot_free(&fx));
+        }
+
+        /// #791 / #790 for table actions: a table that is not the one the tab read (dropped
+        /// and created again), another server, or no identity at all is refused before the
+        /// safe mode question, with the grid commit's messages; nothing is read, run or
+        /// forgotten. The plan made from the context is checked too.
+        #[tokio::test]
+        async fn table_action_refuses_another_table_or_server() {
+            for action in [DROP, TRUNCATE_CASCADE] {
+                let fx = fixture();
+                let s = ddl_workspace(&fx);
+                prod(&fx);
+                seed_caches(&fx, &["items"]);
+                let seen = action_seen(&fx, &action).await;
+                let run = |identity: Option<&'static str>, confirmed: bool| {
+                    let (fx, action, seen) = (&fx, &action, &seen);
+                    async move {
+                        fx.mgr
+                            .table_action_apply(WS, &items(), action, confirmed, identity, Some(seen))
+                            .await
+                    }
+                };
+                for confirmed in [false, true] {
+                    // Recreated: same server, other table part.
+                    let e = run(Some("srv/0"), confirmed).await.unwrap_err();
+                    assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, dml::TABLE_REPLACED));
+                    // Another server.
+                    let e = run(Some("other/1"), confirmed).await.unwrap_err();
+                    assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, dml::SERVER_CHANGED));
+                    // Not identified.
+                    let e = run(None, confirmed).await.unwrap_err();
+                    assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, TABLE_NOT_IDENTIFIED));
+                }
+                assert_eq!(s.reads(), 1, "only the preview read the table");
+                assert!(s.applied().is_empty());
+                assert!(slot_free(&fx));
+                // The refusal drops the table's cached metadata, like a refused row commit.
+                assert!(!cached(&fx, "items"));
+                // The table the tab read, confirmed: runs.
+                let o = run(Some(TAB_IDENTITY), true).await.unwrap();
+                assert!(o.applied, "{o:?}");
+                assert_eq!(s.applied().len(), 1);
+            }
+        }
+
+        /// The table replaced between the identity check and the context read: the plan is
+        /// made from the new table, refused, nothing run.
+        #[tokio::test]
+        async fn table_action_refuses_a_context_of_another_table() {
+            let fx = fixture();
+            let s = ddl_workspace(&fx);
+            let seen = action_seen(&fx, &DROP).await;
+            // `table_identity` answers the tab's identity, `ddl_context` another one.
+            *s.context_identity.lock().unwrap() = Some("srv/2".into());
+            let e = act(&fx, &DROP, true, Some(&seen)).await.unwrap_err();
+            assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, dml::TABLE_REPLACED));
+            assert!(s.applied().is_empty());
             assert!(slot_free(&fx));
         }
 
@@ -7024,7 +8008,7 @@ mod tests {
             let mgr = fx.mgr.clone();
             let approved = seen.clone();
             let task = tokio::spawn(async move {
-                mgr.table_action_apply(WS, &items(), &DROP, false, Some(&approved))
+                mgr.table_action_apply(WS, &items(), &DROP, false, Some(TAB_IDENTITY), Some(&approved))
                     .await
             });
             until(|| s.waiting.load(SeqCst)).await;
@@ -7893,12 +8877,13 @@ mod tests {
                 tls: crate::driver::tls::TlsState::NotApplicable,
                 ssh_tunnel: false,
             },
+            target: "t".into(),
         })
         .unwrap();
         assert_eq!(
             info,
             serde_json::json!({"workspaceId": "w", "connectionId": "c", "dialect": "sqlite", "serverVersion": "3", "database": null,
-                "security": {"tls": "notApplicable", "sshTunnel": false},
+                "security": {"tls": "notApplicable", "sshTunnel": false}, "target": "t",
                 "capabilities": {"keyValue": false, "sqlEditor": true, "gridEditing": true, "routines": true, "ddl": true,
                     "foreignKeys": true, "documents": false, "databaseSwitch": false,
                     "throughput": false, "boards": false, "diagrams": true,
@@ -8899,7 +9884,7 @@ mod tests {
         let fx = fixture();
         insert_catalog_workspace(&fx, "w1");
         fx.mgr.state().workspaces.get_mut("w1").unwrap().switching = true;
-        let e = fx.mgr.take_commit_slot("w1", None).err().unwrap();
+        let e = fx.mgr.take_commit_slot("w1", &TabPlace::new(None, None)).err().unwrap();
         assert_eq!(
             (e.kind, e.message.as_str()),
             (ErrorKind::Invalid, SWITCH_RUNNING)
@@ -8927,8 +9912,14 @@ mod tests {
             .get_mut("w1")
             .unwrap()
             .opened_database = Some("a".into());
+        let target = target_of(&fx.mgr, "w1");
+        let target = Some(target.as_str());
         let refused = |tab: Option<&str>| {
-            let e = fx.mgr.take_commit_slot("w1", tab).err().expect("refused");
+            let e = fx
+                .mgr
+                .take_commit_slot("w1", &TabPlace::new(tab, target))
+                .err()
+                .expect("refused");
             assert_eq!(
                 (e.kind, e.message.as_str()),
                 (ErrorKind::Invalid, TAB_ON_OTHER_DATABASE),
@@ -8937,7 +9928,7 @@ mod tests {
             assert!(fx.mgr.state().workspaces["w1"].applying.is_none());
         };
         let taken = |tab: Option<&str>| {
-            fx.mgr.take_commit_slot("w1", tab).expect("taken");
+            fx.mgr.take_commit_slot("w1", &TabPlace::new(tab, target)).expect("taken");
             fx.mgr.state().workspaces.get_mut("w1").unwrap().applying = None;
         };
         refused(Some("b"));
@@ -8949,8 +9940,12 @@ mod tests {
         taken(Some("other"));
         // Where the connection never switches database, the tab's is not compared.
         fx.mgr.state().workspaces.get_mut("w1").unwrap().config.kind = DriverKind::MySql;
+        let target = target_of(&fx.mgr, "w1");
         for tab in [Some("a"), Some("b"), None] {
-            taken(tab);
+            fx.mgr
+                .take_commit_slot("w1", &TabPlace::new(tab, Some(&target)))
+                .expect("taken");
+            fx.mgr.state().workspaces.get_mut("w1").unwrap().applying = None;
         }
     }
 
@@ -8968,11 +9963,20 @@ mod tests {
         let change = RowChange::Delete {
             key: RowKey(vec![("id".into(), CellValue::Int(1))]),
         };
+        let target = target_of(&fx.mgr, "w1");
+        let target = Some(target.as_str());
         for tab in [None, Some("a")] {
             for confirmed in [false, true] {
                 let e = fx
                     .mgr
-                    .changes_apply_on("w1", tab, &items, std::slice::from_ref(&change), confirmed)
+                    .changes_apply_on(
+                        "w1",
+                        &TabPlace::new(tab, target),
+                        &items,
+                        std::slice::from_ref(&change),
+                        confirmed,
+                        None,
+                    )
                     .await
                     .unwrap_err();
                 assert_eq!(
@@ -8983,7 +9987,7 @@ mod tests {
             }
             let e = fx
                 .mgr
-                .changes_preview_on("w1", tab, &items, std::slice::from_ref(&change))
+                .changes_preview_on("w1", &TabPlace::new(tab, target), &items, std::slice::from_ref(&change))
                 .await
                 .unwrap_err();
             assert_eq!(e.message, TAB_ON_OTHER_DATABASE, "{tab:?}");
@@ -8993,7 +9997,148 @@ mod tests {
         // The tab of the database switched to gets as far as the safe mode question.
         let e = fx
             .mgr
-            .changes_apply_on("w1", Some("other"), &items, &[change], false)
+            .changes_apply_on("w1", &TabPlace::new(Some("other"), target), &items, &[change], false, None)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ConfirmationRequired);
+    }
+
+    /// The `WorkspaceInfo.target` a tab of workspace `id` records when it opens (#768).
+    fn target_of(mgr: &SessionManager, id: &str) -> String {
+        crate::store::target_id(&mgr.state().workspaces[id].config)
+    }
+
+    /// #768: the commit slot is taken only for a tab opened on the workspace's target, on
+    /// every engine and whatever the database: a tab whose target is another one (the
+    /// saved connection was edited to another server and the workspace opened again) or
+    /// none is refused in the step that takes it. The target is the config's: TLS
+    /// settings, the name or the tag do not change it.
+    #[test]
+    fn the_commit_slot_is_refused_for_a_tab_of_another_target() {
+        let fx = fixture();
+        insert_catalog_workspace(&fx, "w1");
+        let before = target_of(&fx.mgr, "w1");
+        let edit = |f: fn(&mut ConnectionConfig)| {
+            f(&mut fx.mgr.state().workspaces.get_mut("w1").unwrap().config)
+        };
+        edit(|c| c.port = c.port.wrapping_add(1));
+        let now = target_of(&fx.mgr, "w1");
+        assert_ne!(before, now);
+        for kind in [DriverKind::Postgres, DriverKind::MySql, DriverKind::MariaDb] {
+            fx.mgr.state().workspaces.get_mut("w1").unwrap().config.kind = kind;
+            let now = target_of(&fx.mgr, "w1");
+            let database = fx.mgr.state().workspaces["w1"]
+                .current_database()
+                .map(str::to_string);
+            for target in [Some(before.as_str()), None] {
+                let e = fx
+                    .mgr
+                    .take_commit_slot("w1", &TabPlace::new(database.as_deref(), target))
+                    .err()
+                    .expect("refused");
+                assert_eq!(
+                    (e.kind, e.message.as_str()),
+                    (ErrorKind::Invalid, TAB_ON_OTHER_TARGET),
+                    "{kind:?} {target:?}"
+                );
+                assert!(fx.mgr.state().workspaces["w1"].applying.is_none());
+            }
+            fx.mgr
+                .take_commit_slot("w1", &TabPlace::new(database.as_deref(), Some(&now)))
+                .expect("taken");
+            fx.mgr.state().workspaces.get_mut("w1").unwrap().applying = None;
+        }
+        edit(|c| {
+            c.kind = DriverKind::Sqlite;
+            c.sqlite_path = Some("/tmp/a.db".into());
+        });
+        let a = target_of(&fx.mgr, "w1");
+        edit(|c| c.sqlite_path = Some("/tmp/b.db".into()));
+        let e = fx.mgr.take_commit_slot("w1", &TabPlace::new(None, Some(&a))).err().unwrap();
+        assert_eq!(e.message, TAB_ON_OTHER_TARGET);
+        // Same target: TLS, name and tag do not count.
+        let b = target_of(&fx.mgr, "w1");
+        edit(|c| {
+            c.ssl.mode = crate::driver::tls::SslMode::VerifyFull;
+            c.name = "renamed".into();
+            c.env_tag = EnvTag::Prod;
+        });
+        fx.mgr.take_commit_slot("w1", &TabPlace::new(None, Some(&b))).expect("taken");
+    }
+
+    /// #768: a row or structure commit or preview of a tab opened on another target than the
+    /// workspace's is refused before anything is read, and before the safe mode question of
+    /// a protected connection, whatever database it names.
+    #[tokio::test]
+    async fn a_commit_for_another_target_is_refused_before_anything_is_read() {
+        let fx = fixture();
+        let calls = insert_catalog_workspace(&fx, "w1");
+        let other = {
+            let mut c = fx.mgr.state().workspaces["w1"].config.clone();
+            c.host = "elsewhere.example.com".into();
+            crate::store::target_id(&c)
+        };
+        fx.mgr.state().workspaces.get_mut("w1").unwrap().config.env_tag = EnvTag::Prod;
+        let database = fx.mgr.state().workspaces["w1"]
+            .current_database()
+            .map(str::to_string);
+        let database = database.as_deref();
+        let items = obj(Some("public"), "items");
+        let change = RowChange::Delete {
+            key: RowKey(vec![("id".into(), CellValue::Int(1))]),
+        };
+        let ops = [AlterOp::DropColumn { name: "x".into() }];
+        for target in [Some(other.as_str()), None] {
+            let mut answers = Vec::new();
+            for confirmed in [false, true] {
+                answers.push(
+                    fx.mgr
+                        .changes_apply_on(
+                            "w1",
+                            &TabPlace::new(database, target),
+                            &items,
+                            std::slice::from_ref(&change),
+                            confirmed,
+                            None,
+                        )
+                        .await
+                        .map(drop),
+                );
+                answers.push(
+                    fx.mgr
+                        .structure_apply_on("w1", &TabPlace::new(database, target), &items, &ops, confirmed, None)
+                        .await
+                        .map(drop),
+                );
+            }
+            answers.push(
+                fx.mgr
+                    .changes_preview_on("w1", &TabPlace::new(database, target), &items, std::slice::from_ref(&change))
+                    .await
+                    .map(drop),
+            );
+            answers.push(
+                fx.mgr
+                    .structure_preview_on("w1", &TabPlace::new(database, target), &items, &ops)
+                    .await
+                    .map(drop),
+            );
+            for (i, a) in answers.into_iter().enumerate() {
+                let e = a.expect_err("refused");
+                assert_eq!(
+                    (e.kind, e.message.as_str()),
+                    (ErrorKind::Invalid, TAB_ON_OTHER_TARGET),
+                    "{target:?} call {i}"
+                );
+            }
+        }
+        assert_eq!(calls.load(SeqCst), 0, "nothing was read");
+        assert!(fx.mgr.state().workspaces["w1"].applying.is_none());
+        // The tab of the workspace's target gets as far as the safe mode question.
+        let target = target_of(&fx.mgr, "w1");
+        let e = fx
+            .mgr
+            .changes_apply_on("w1", &TabPlace::new(database, Some(&target)), &items, &[change], false, None)
             .await
             .unwrap_err();
         assert_eq!(e.kind, ErrorKind::ConfirmationRequired);
@@ -9512,6 +10657,7 @@ mod tests {
                 foreign_keys: vec![],
                 row_key: None,
                 has_rowid: false,
+                identity: None,
                 order_key: Vec::new(),
             })
         }
@@ -10305,10 +11451,13 @@ mod tests {
         assert_eq!(err.message, "password required");
     }
 
-    /// Secret store that counts reads.
+    /// Secret store that counts reads. `gets` counts the reads a connect makes (the
+    /// stored secret leaves the keyring); `previous_reads` counts the reads a save makes
+    /// to be able to put the entries back when it fails (#751), which are never sent.
     struct CountingSecrets {
         inner: MemorySecretStore,
         gets: AtomicUsize,
+        previous_reads: AtomicUsize,
     }
 
     impl SecretStore for CountingSecrets {
@@ -10322,6 +11471,10 @@ mod tests {
             self.gets.fetch_add(1, Ordering::SeqCst);
             self.inner.get(k)
         }
+        fn read_previous(&self, k: &SecretKey) -> AppResult<crate::secrets::Stored> {
+            self.previous_reads.fetch_add(1, Ordering::SeqCst);
+            self.inner.read_previous(k)
+        }
         fn delete(&self, k: &SecretKey) -> AppResult<()> {
             self.inner.delete(k)
         }
@@ -10332,6 +11485,7 @@ mod tests {
         let secrets = Arc::new(CountingSecrets {
             inner: MemorySecretStore::new(),
             gets: AtomicUsize::new(0),
+            previous_reads: AtomicUsize::new(0),
         });
         let dir = tempfile::tempdir().unwrap();
         let mgr = manager(&dir, secrets.clone());
@@ -10391,6 +11545,64 @@ mod tests {
         fn delete(&self, _: &SecretKey) -> AppResult<()> {
             Err(AppError::new(ErrorKind::Secret, "no keyring"))
         }
+    }
+
+    /// A keyring that stops answering (#386): connect, save and delete return a Secret error
+    /// after the time limit instead of hanging; the first one waits, the next are refused
+    /// at once until the keyring answers.
+    #[tokio::test]
+    async fn keyring_commands_return_when_the_keyring_hangs() {
+        use crate::secrets::BoundedSecretStore;
+        use crate::secrets::testing::GatedSecretStore;
+        let gate = Arc::new(GatedSecretStore::new());
+        // The save below must succeed (long first limit); the calls after it must time out.
+        let (long, short) = (Duration::from_secs(60), Duration::from_millis(50));
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(&dir, Arc::new(BoundedSecretStore::with_timeouts(gate.clone(), long, short)));
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::Keyring);
+        c.host = "127.0.0.1".into();
+        c.port = 1;
+        let saved = mgr.save_connection(c, Some("tablemax".into()), None).await.unwrap();
+        gate.close();
+        let limit = Duration::from_secs(60);
+        let err = tokio::time::timeout(limit, mgr.test_connection(&saved, None, None, None)).await.expect("connect returned").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Secret);
+        assert!(err.message.contains("timed out"), "{}", err.message);
+        let err = tokio::time::timeout(limit, mgr.save_connection(saved.clone(), Some("typed".into()), None))
+            .await
+            .expect("save returned")
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Secret);
+        let err = tokio::time::timeout(limit, mgr.delete_connection(&saved.id)).await.expect("delete returned").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Secret);
+        assert_eq!(mgr.list_connections().await.unwrap().len(), 1, "the row is kept");
+        gate.open();
+    }
+
+    /// A keyring entry marked as possibly holding a value typed for a failed save (#895,
+    /// written by `store::save_connection`, see its tests): a connect, in a process that never
+    /// saw that save, removes it first and refuses while it cannot.
+    #[tokio::test]
+    async fn a_connect_refuses_a_marked_keyring_entry() {
+        use crate::secrets::testing::GatedSecretStore;
+        let gate = Arc::new(GatedSecretStore::new());
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = manager(&dir, gate.clone());
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::Keyring);
+        c.host = "127.0.0.1".into();
+        c.port = 1;
+        let saved = mgr.save_connection(c, Some("tablemax".into()), None).await.unwrap();
+        ConnectionStore::open(&dir.path().join("app.db"))
+            .unwrap()
+            .with_conn(|c| {
+                c.execute("INSERT INTO keyring_typed_left(connection_id, kind) VALUES(?1, 'db_password')", [&saved.id])
+                    .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))
+            })
+            .unwrap();
+        gate.fail_deletes.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = mgr.test_connection(&saved, None, None, None).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Secret);
+        assert!(err.message.contains("save it again with the right password"), "{}", err.message);
     }
 
     #[tokio::test]
@@ -10476,6 +11688,7 @@ mod tests {
         let secrets = Arc::new(CountingSecrets {
             inner: MemorySecretStore::new(),
             gets: AtomicUsize::new(0),
+            previous_reads: AtomicUsize::new(0),
         });
         let dir = tempfile::tempdir().unwrap();
         let mgr = manager(&dir, secrets.clone());
@@ -10529,7 +11742,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let queries = dir.path().join("queries");
         let mgr = manager(&dir, Arc::new(BrokenSecrets)).with_queries_dir(queries.clone());
-        let mut c = cfg(DriverKind::Postgres, PasswordMode::None);
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::Keyring);
         c.id = "c1".into();
         mgr.store.upsert(&c).unwrap();
         mgr.saved_query_write("c1", "q", "select 1").await.unwrap();
@@ -10552,6 +11765,71 @@ mod tests {
         assert_eq!(std::fs::read_dir(&queries).unwrap().count(), 0);
     }
 
+    /// #850: the keyring cleanup does not run at the start but after the first keyring use, so
+    /// a locked Secret Service collection is never asked to unlock by a sweep of its own.
+    #[tokio::test]
+    async fn the_keyring_sweep_waits_for_the_first_keyring_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(MemorySecretStore::new());
+        secrets.set(&SecretKey::new("orphan", SecretKind::DbPassword), "typed").unwrap();
+        let mgr = manager(&dir, secrets.clone()).with_keyring_sweep();
+        keyring_sweep::note_leftover(&mgr.store, "orphan", crate::updates::now_ms());
+        // A save that writes nothing to the keyring does not start it.
+        mgr.save_connection(cfg(DriverKind::Postgres, PasswordMode::Ask), None, None).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(secrets.get(&SecretKey::new("orphan", SecretKind::DbPassword)).unwrap().is_some());
+        // One that does, does.
+        mgr.save_connection(cfg(DriverKind::Postgres, PasswordMode::Keyring), Some("pw".into()), None).await.unwrap();
+        let gone = async {
+            while secrets.get(&SecretKey::new("orphan", SecretKind::DbPassword)).unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), gone).await.expect("the sweep ran after the keyring was used");
+    }
+
+    /// A store that cannot be written (here: not even read, so it is an empty stand-in) refuses
+    /// the delete BEFORE the saved queries of the connection are moved aside: they were
+    /// deleted for a connection the stand-in did not list (#593).
+    #[tokio::test]
+    async fn a_refused_delete_leaves_the_saved_queries_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let queries = dir.path().join("queries");
+        std::fs::write(
+            dir.path().join("app.db"),
+            b"not a database at all, and long enough to be read as one",
+        )
+        .unwrap();
+        let store = ConnectionStore::open_or_degraded(&dir.path().join("app.db")).unwrap();
+        assert!(store.problem().is_some());
+        let known_hosts = KnownHosts { system: None, app: dir.path().join("known_hosts") };
+        let mgr = SessionManager::new(Arc::new(store), Arc::new(MemorySecretStore::new()), known_hosts)
+            .with_ssh_config(SshConfigFile::default())
+            .with_queries_dir(queries.clone());
+        saved_queries::write(&queries, "c1", "q", "select 1").unwrap();
+        saved_queries::write(&queries, "c1", "other", "select 2").unwrap();
+        let tree = |q: &Path| -> Vec<(String, Vec<u8>)> {
+            let mut v = Vec::new();
+            for d in std::fs::read_dir(q).unwrap() {
+                let d = d.unwrap();
+                for f in std::fs::read_dir(d.path()).unwrap() {
+                    let f = f.unwrap();
+                    v.push((
+                        format!("{}/{}", d.file_name().to_string_lossy(), f.file_name().to_string_lossy()),
+                        std::fs::read(f.path()).unwrap(),
+                    ));
+                }
+            }
+            v.sort();
+            v
+        };
+        let before = tree(&queries);
+        assert_eq!(before.len(), 2);
+        let err = mgr.delete_connection("c1").await.unwrap_err();
+        assert_eq!(err.message, store::data_folder::NOT_SAVED_READ_ONLY);
+        assert_eq!(tree(&queries), before, "the saved queries are as they were");
+    }
+
     /// The app died during a delete (folder moved aside, row kept), a query was saved
     /// since, then a new delete fails: the old and the new queries are both kept.
     #[tokio::test]
@@ -10559,7 +11837,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let queries = dir.path().join("queries");
         let mgr = manager(&dir, Arc::new(BrokenSecrets)).with_queries_dir(queries.clone());
-        let mut c = cfg(DriverKind::Postgres, PasswordMode::None);
+        let mut c = cfg(DriverKind::Postgres, PasswordMode::Keyring);
         c.id = "c1".into();
         mgr.store.upsert(&c).unwrap();
         mgr.saved_query_write("c1", "old", "select 1")
@@ -10588,6 +11866,7 @@ mod tests {
         let secrets = Arc::new(CountingSecrets {
             inner: MemorySecretStore::new(),
             gets: AtomicUsize::new(0),
+            previous_reads: AtomicUsize::new(0),
         });
         let dir = tempfile::tempdir().unwrap();
         let mgr = manager(&dir, secrets.clone());
@@ -10664,6 +11943,7 @@ mod tests {
         Arc::new(CountingSecrets {
             inner: MemorySecretStore::new(),
             gets: AtomicUsize::new(0),
+            previous_reads: AtomicUsize::new(0),
         })
     }
 
@@ -10711,6 +11991,11 @@ mod tests {
             (ErrorKind::Auth, "password required")
         );
         assert_eq!(secrets.gets.load(Ordering::SeqCst), 0, "keyring never read");
+        // The second save read the entries it was about to change, to put them back if it
+        // failed: one per secret kind it writes or removes. Only the password is set; the
+        // row had no tunnel, so no SSH secret is removed (#778). The first save, of a new id,
+        // read none. Never sent anywhere.
+        assert_eq!(secrets.previous_reads.load(Ordering::SeqCst), 1, "one save-side read per kind");
     }
 
     /// Same for the SSH secret: once the saved connection points at another SSH server,
@@ -10741,6 +12026,9 @@ mod tests {
         mgr.save_connection(moved, None, Some("other-pw".into()))
             .await
             .unwrap();
+        // The save of the moved connection read its previous entries (SSH password set,
+        // passphrase removed; the row kept no DB password, #778), on the save-side counter only.
+        assert_eq!(secrets.previous_reads.load(Ordering::SeqCst), 2, "one save-side read per kind");
         assert_eq!(
             mgr.resolve_ssh_secret(&opened, &tunnel, None)
                 .await
@@ -10998,6 +12286,7 @@ mod tests {
         let secrets = Arc::new(CountingSecrets {
             inner: MemorySecretStore::new(),
             gets: AtomicUsize::new(0),
+            previous_reads: AtomicUsize::new(0),
         });
         let dir = tempfile::tempdir().unwrap();
         let mgr = manager(&dir, secrets.clone()).with_flags(flags);
@@ -11084,7 +12373,7 @@ mod tests {
         );
         // The other flags do not open SQL Server.
         let (_dir, _secrets, mgr) = flagged(flags_with(|f| {
-            f.mongodb = true;
+            f.clickhouse = true;
             f.redis = true;
         }));
         let saved = mgr.save_connection(sqlserver_cfg(), None, None).await;
@@ -11268,26 +12557,26 @@ mod tests {
         // The other flags do not open ClickHouse.
         let (_dir, _secrets, mgr) = flagged(flags_with(|f| {
             f.sqlserver = true;
-            f.mongodb = true;
             f.redis = true;
         }));
         let saved = mgr.save_connection(ch(), None, None).await;
         experimental(saved.unwrap_err());
     }
 
-    /// With the flag on and no session yet: a ClickHouse connection is saved and listed
-    /// (not with `prefer`), but testing or opening it answers "not complete yet" before
-    /// the keyring is read and before an SSH server is contacted (that would be a
-    /// Connection error here). So no ClickHouse session exists, and no statement of one
-    /// can reach safe mode before the dialect and its classification do (Tasks 3 and 4).
+    /// With the flag on, a ClickHouse connection is saved and listed (not with `prefer`),
+    /// and testing or opening it reaches the driver: nothing listens on port 1, so that is
+    /// a Connection error (no longer the provisional "not complete yet" refusal). The
+    /// stored password is read from the keyring to connect, like any other engine's.
     #[tokio::test]
-    async fn clickhouse_with_the_flag_is_saved_but_does_not_connect_yet() {
+    async fn clickhouse_with_the_flag_is_saved_and_dialed() {
         let (_dir, secrets, mgr) = flagged(flags_with(|f| f.clickhouse = true));
-        let not_complete = |err: AppError| {
-            assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
-            assert_eq!(err.message, "the ClickHouse driver is not complete yet");
+        let ch = || {
+            let mut c = clickhouse_cfg(SslMode::Disable);
+            c.host = "127.0.0.1".into();
+            c.port = 1;
+            c.password_mode = PasswordMode::Keyring;
+            c
         };
-        let ch = || clickhouse_cfg(SslMode::VerifyCa);
         let saved = mgr
             .save_connection(ch(), Some("pw".into()), None)
             .await
@@ -11303,37 +12592,19 @@ mod tests {
         assert!(err.message.contains("TLS modes"), "{}", err.message);
         assert_eq!(mgr.list_connections().await.unwrap().len(), 1);
 
+        let dialed = |err: AppError| {
+            assert_eq!(err.kind, ErrorKind::Connection, "{}", err.message);
+        };
         let tested = mgr
             .test_connection(&ch(), Some("pw".into()), None, None)
             .await;
-        not_complete(tested.unwrap_err());
-        let mut over_ssh = ch();
-        over_ssh.ssh = Some(unreachable_ssh());
-        let tested = mgr
-            .test_connection(&over_ssh, Some("pw".into()), Some("ssh-pw".into()), None)
-            .await;
-        not_complete(tested.unwrap_err());
-        let opened = mgr
-            .open_workspace(&saved.id, Some("pw".into()), None, None)
-            .await;
-        not_complete(opened.unwrap_err());
-
+        dialed(tested.unwrap_err());
         let reads = secrets.gets.load(Ordering::SeqCst);
-        for (id, ssh) in [("direct", false), ("tunnelled", true)] {
-            let stored = stored_clickhouse(&mgr, &secrets, id, ssh);
-            let opened = mgr
-                .open_workspace(id, None, Some("ssh-pw".into()), None)
-                .await;
-            not_complete(opened.unwrap_err());
-            let tested = mgr
-                .test_connection(&stored, None, Some("ssh-pw".into()), None)
-                .await;
-            not_complete(tested.unwrap_err());
-        }
-        assert_eq!(
-            secrets.gets.load(Ordering::SeqCst),
-            reads,
-            "keyring never read"
+        let opened = mgr.open_workspace(&saved.id, None, None, None).await;
+        dialed(opened.unwrap_err());
+        assert!(
+            secrets.gets.load(Ordering::SeqCst) > reads,
+            "the stored password is read to connect"
         );
     }
 
@@ -11415,25 +12686,21 @@ mod tests {
 
     #[test]
     fn mongo_config_checks() {
-        let ok = mongo_cfg(SslMode::Disable);
-        let err = check_mongo_config_with(&ok, false).unwrap_err();
-        assert_eq!(err.kind, ErrorKind::Invalid);
-        assert!(err.message.contains("experimental"), "{}", err.message);
         for mode in [SslMode::Disable, SslMode::Require, SslMode::VerifyFull] {
-            check_mongo_config_with(&mongo_cfg(mode), true).unwrap();
+            check_mongo_config(&mongo_cfg(mode)).unwrap();
         }
         for mode in [SslMode::Prefer, SslMode::VerifyCa] {
-            let err = check_mongo_config_with(&mongo_cfg(mode), true).unwrap_err();
+            let err = check_mongo_config(&mongo_cfg(mode)).unwrap_err();
             assert_eq!(err.kind, ErrorKind::Invalid, "{mode:?}");
             assert!(err.message.contains("TLS modes"), "{}", err.message);
         }
         let mut no_settings = mongo_cfg(SslMode::Disable);
         no_settings.mongo = None;
-        let err = check_mongo_config_with(&no_settings, true).unwrap_err();
+        let err = check_mongo_config(&no_settings).unwrap_err();
         assert_eq!(err.kind, ErrorKind::Invalid);
         assert!(err.message.contains("MongoDB settings"), "{}", err.message);
-        // Other drivers are not concerned, flag or not.
-        check_mongo_config_with(&cfg(DriverKind::Postgres, PasswordMode::Ask), false).unwrap();
+        // Other drivers are not concerned.
+        check_mongo_config(&cfg(DriverKind::Postgres, PasswordMode::Ask)).unwrap();
     }
 
     fn redis_cfg() -> ConnectionConfig {
@@ -11539,28 +12806,21 @@ mod tests {
         assert_eq!(listed[0].id, saved.id);
     }
 
-    /// The same for MongoDB.
+    /// MongoDB is in every build (#76): with every experimental flag off, a MongoDB
+    /// connection is saved and listed, and a test goes as far as dialing the server
+    /// (nothing listens on port 1: a Connection error, not an `Invalid` refusal).
     #[tokio::test]
-    async fn mongo_save_is_refused_without_the_flag() {
+    async fn mongo_is_saved_and_tested_without_any_flag() {
         let (_dir, _secrets, mgr) = flagged(flags::AppFlags::default());
-        let experimental = |err: AppError| {
-            assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
-            assert!(
-                err.message.contains("MongoDB support is experimental"),
-                "{}",
-                err.message
-            );
+        let mongo = || {
+            let mut c = mongo_cfg(SslMode::Disable);
+            c.host = "127.0.0.1".into();
+            c.port = 1;
+            // Answer in half a second rather than the 10 s default.
+            c.mongo.as_mut().unwrap().options =
+                vec![("serverSelectionTimeoutMS".into(), "500".into())];
+            c
         };
-        let mongo = || mongo_cfg(SslMode::Disable);
-        let saved = mgr.save_connection(mongo(), Some("pw".into()), None).await;
-        experimental(saved.unwrap_err());
-        assert!(mgr.list_connections().await.unwrap().is_empty());
-        let tested = mgr
-            .test_connection(&mongo(), Some("pw".into()), None, None)
-            .await;
-        experimental(tested.unwrap_err());
-
-        let (_dir, _secrets, mgr) = flagged(flags_with(|f| f.mongodb = true));
         let saved = mgr
             .save_connection(mongo(), Some("pw".into()), None)
             .await
@@ -11568,13 +12828,23 @@ mod tests {
         let listed = mgr.list_connections().await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, saved.id);
+        let tested = mgr
+            .test_connection(&mongo(), Some("pw".into()), None, None)
+            .await
+            .unwrap_err();
+        assert_ne!(tested.kind, ErrorKind::Invalid, "{}", tested.message);
+        assert!(
+            !tested.message.contains("experimental"),
+            "{}",
+            tested.message
+        );
     }
 
     /// #762: a save with an option outside the allow-list stores nothing; every allowed
     /// key saves; a row already holding another key still lists and opens its options.
     #[tokio::test]
     async fn mongo_save_refuses_options_outside_the_allow_list() {
-        let (_dir, _secrets, mgr) = flagged(flags_with(|f| f.mongodb = true));
+        let (_dir, _secrets, mgr) = flagged(flags::AppFlags::default());
         let with = |options: Vec<(String, String)>| {
             let mut c = mongo_cfg(SslMode::Disable);
             c.mongo.as_mut().unwrap().options = options;
@@ -11628,14 +12898,12 @@ mod tests {
     fn mongo_tunnel_checks() {
         let mut c = mongo_cfg(SslMode::Require);
         c.ssh = Some(unreachable_ssh());
-        check_mongo_tunnel_with(&c, true).unwrap();
-        let err = check_mongo_tunnel_with(&c, false).unwrap_err();
-        assert!(err.message.contains("experimental"), "{}", err.message);
+        check_mongo_tunnel(&c).unwrap();
         c.ssl.mode = SslMode::VerifyFull;
-        let err = check_mongo_tunnel_with(&c, true).unwrap_err();
+        let err = check_mongo_tunnel(&c).unwrap_err();
         assert_eq!(err.kind, ErrorKind::Invalid);
         assert!(err.message.contains("SSH tunnel"), "{}", err.message);
-        check_mongo_tunnel_with(&cfg(DriverKind::Postgres, PasswordMode::Ask), false).unwrap();
+        check_mongo_tunnel(&cfg(DriverKind::Postgres, PasswordMode::Ask)).unwrap();
     }
 
     /// A refused MongoDB connection never reaches the SSH server (here: nothing listens
@@ -12145,6 +13413,178 @@ mod tests {
     impl DocumentSession for NonSqlStub {}
     impl KeyValueSession for NonSqlStub {}
 
+    #[tokio::test]
+    async fn key_delete_on_sqlite_is_not_supported() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await;
+        let key = ObjectRef {
+            schema: Some("db0".into()),
+            name: "k".into(),
+        };
+        for confirmed in [false, true] {
+            let e = fx
+                .mgr
+                .key_delete(&ws.workspace_id, &key, confirmed)
+                .await
+                .unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
+        }
+        let e = fx.mgr.keyspace_list(&ws.workspace_id).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+    }
+
+    /// The delete of a key goes through safe mode before anything reaches the session:
+    /// on a prod connection, `ConfirmationRequired` "0" unless confirmed; names that are
+    /// not a database or an escaped key are `Invalid` first.
+    #[tokio::test]
+    async fn key_delete_follows_safe_mode() {
+        let fx = fixture();
+        let mut prod = redis_cfg();
+        prod.env_tag = EnvTag::Prod;
+        let mut local = redis_cfg();
+        local.env_tag = EnvTag::Local;
+        for (ws, config) in [("prod", prod), ("local", local)] {
+            fx.mgr.state().workspaces.insert(
+                ws.into(),
+                Workspace {
+                    config,
+                    browse: AnySession::KeyValue(Arc::new(NonSqlStub)),
+                    ..counted_stub(Arc::default(), false)
+                },
+            );
+        }
+        let key = |schema: Option<&str>, name: &str| ObjectRef {
+            schema: schema.map(String::from),
+            name: name.into(),
+        };
+        let k = key(Some("db2"), "a\\x00b");
+        let e = fx.mgr.key_delete("prod", &k, false).await.unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::ConfirmationRequired, "0"));
+        // Confirmed (prod) or unprotected (local): it reaches the session, whose stub
+        // keeps the trait's default refusal.
+        for (ws, confirmed) in [("prod", true), ("local", false)] {
+            let e = fx.mgr.key_delete(ws, &k, confirmed).await.unwrap_err();
+            assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, "not available yet"));
+        }
+        for bad in [key(None, "k"), key(Some("x"), "k"), key(Some("db1"), "bad\\q")] {
+            let e = fx.mgr.key_delete("prod", &bad, true).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{bad:?}");
+            let e = fx.mgr.key_info("prod", &bad).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{bad:?}");
+        }
+        let scan = KeyScan {
+            cursor: "0".into(),
+            search: String::new(),
+            kind: None,
+        };
+        let e = fx.mgr.keys_scan("prod", "DB1", &scan).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+        for ws in ["prod", "local"] {
+            fx.mgr.close_workspace(ws).await.unwrap();
+        }
+    }
+
+    /// A key-value session whose `UNLINK` never answers until the test lets it end with
+    /// `error`, the session then lost or not.
+    struct HangingDelete {
+        gate: tokio::sync::Notify,
+        error: AppError,
+        lost: AtomicBool,
+        loses: bool,
+    }
+
+    #[async_trait]
+    impl SessionBase for HangingDelete {
+        fn server_version(&self) -> String {
+            "stub 1".into()
+        }
+        async fn list_schemas(&self) -> AppResult<Vec<String>> {
+            Ok(vec!["db0".into()])
+        }
+        async fn list_objects(&self, _schema: Option<&str>) -> AppResult<Vec<DbObject>> {
+            Ok(Vec::new())
+        }
+        async fn count_rows(&self, _obj: &ObjectRef, _exact: u64) -> AppResult<RowCount> {
+            Ok(RowCount::Exact(0))
+        }
+        fn canceller(&self) -> Arc<dyn Canceller> {
+            NonSqlStub.canceller()
+        }
+        async fn close(&self) -> AppResult<()> {
+            Ok(())
+        }
+        fn is_lost(&self) -> bool {
+            self.lost.load(SeqCst)
+        }
+        async fn catalog(&self, schema: Option<&str>) -> AppResult<Catalog> {
+            NonSqlStub.catalog(schema).await
+        }
+        async fn list_databases(&self) -> AppResult<Vec<String>> {
+            self.list_schemas().await
+        }
+    }
+
+    #[async_trait]
+    impl KeyValueSession for HangingDelete {
+        async fn delete_key(&self, _db: u32, _key: &[u8]) -> AppResult<bool> {
+            self.gate.notified().await;
+            self.lost.store(self.loses, SeqCst);
+            Err(self.error.clone())
+        }
+    }
+
+    /// A delete interrupted after it was sent (a cancel by a close or a reconnect, the
+    /// 60 s bound, a lost connection) is "outcome unknown", never "cancelled" (which reads
+    /// as "not deleted"); a refusal that kept the session is told as it is.
+    #[tokio::test]
+    async fn an_interrupted_delete_has_an_unknown_outcome() {
+        let cases = [
+            (AppError::new(ErrorKind::Cancelled, "query cancelled"), true, true),
+            (
+                AppError::new(ErrorKind::Query, "the Redis server did not answer within 60 s"),
+                true,
+                true,
+            ),
+            (AppError::new(ErrorKind::ConnectionLost, "lost"), true, true),
+            (AppError::new(ErrorKind::Query, "NOPERM no permissions"), false, false),
+        ];
+        for (i, (error, loses, unknown)) in cases.into_iter().enumerate() {
+            let fx = fixture();
+            let stub = Arc::new(HangingDelete {
+                gate: tokio::sync::Notify::new(),
+                error: error.clone(),
+                lost: AtomicBool::new(false),
+                loses,
+            });
+            let ws = format!("w{i}");
+            fx.mgr.state().workspaces.insert(
+                ws.clone(),
+                Workspace {
+                    config: redis_cfg(),
+                    browse: AnySession::KeyValue(stub.clone()),
+                    ..counted_stub(Arc::default(), false)
+                },
+            );
+            let key = ObjectRef {
+                schema: Some("db0".into()),
+                name: "k".into(),
+            };
+            let mgr = fx.mgr.clone();
+            let (w, k) = (ws.clone(), key.clone());
+            let call = tokio::spawn(async move { mgr.key_delete(&w, &k, true).await });
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!call.is_finished(), "UNLINK is not answered");
+            stub.gate.notify_one();
+            let e = call.await.unwrap().unwrap_err();
+            if unknown {
+                assert_eq!((e.kind, e.message.as_str()), (ErrorKind::ConnectionLost, KEY_DELETE_UNKNOWN));
+                assert!(fx.mgr.state().workspaces[&ws].browse_lost);
+            } else {
+                assert_eq!((e.kind, e.message), (error.kind, error.message));
+            }
+        }
+    }
+
     /// Every manager entry point a command reaches with a `workspace_id` (the commands of
     /// `commands.rs` that take one, plus the transfer jobs' `open_job_session`), on a
     /// key-value (Redis) and on a document (MongoDB) workspace: what any session does
@@ -12223,7 +13663,7 @@ mod tests {
                 ("structure_preview", m.structure_preview(ws, &key, &ops).await.unwrap_err()),
                 ("structure_apply", m.structure_apply(ws, &key, &ops, true, None).await.unwrap_err()),
                 ("table_action_preview", m.table_action_preview(ws, &key, &drop).await.unwrap_err()),
-                ("table_action_apply", m.table_action_apply(ws, &key, &drop, true, Some(&approved)).await.unwrap_err()),
+                ("table_action_apply", m.table_action_apply(ws, &key, &drop, true, Some("srv/1"), Some(&approved)).await.unwrap_err()),
                 ("cell_value", m.cell_value(ws, &key, &row, "v").await.unwrap_err()),
                 ("routines_list", m.routines_list(ws, None).await.unwrap_err()),
                 ("sql_session_open", m.open_sql_session_on(ws, None).await.unwrap_err()),

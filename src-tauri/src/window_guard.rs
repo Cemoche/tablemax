@@ -67,29 +67,38 @@ pub fn check(manager: &SessionManager, label: &str, args: &Value) -> AppResult<(
         return Ok(());
     };
     let is_foreign = |text: &str| text.len() <= longest && foreign.contains(text);
+    if any_string(args, is_foreign) {
+        return Err(AppError::new(
+            ErrorKind::OpenInOtherWindow,
+            NOT_THIS_WINDOW,
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `f` holds for a string of `args`: a value, an object key or an array item, at
+/// any depth. Stops at the first one. Also how `ipc_boundary` reads what a call names.
+pub(crate) fn any_string(args: &Value, mut f: impl FnMut(&str) -> bool) -> bool {
     // A stack, not recursion: the depth of the arguments is the caller's choice.
     let mut pending = vec![args];
     while let Some(value) = pending.pop() {
         let found = match value {
-            Value::String(text) => is_foreign(text),
+            Value::String(text) => f(text),
             Value::Array(items) => {
                 pending.extend(items);
                 false
             }
             Value::Object(fields) => {
                 pending.extend(fields.values());
-                fields.keys().any(|key| is_foreign(key))
+                fields.keys().any(|key| f(key))
             }
             Value::Null | Value::Bool(_) | Value::Number(_) => false,
         };
         if found {
-            return Err(AppError::new(
-                ErrorKind::OpenInOtherWindow,
-                NOT_THIS_WINDOW,
-            ));
+            return true;
         }
     }
-    Ok(())
+    false
 }
 
 /// The rule for a bytes body: only the commands of `allowed` may be called with one.
@@ -132,9 +141,11 @@ where
     }
 }
 
-/// [`tauri::Builder::invoke_handler`] behind the window guard.
+/// [`tauri::Builder::invoke_handler`] behind the window guard and the panic boundary.
 pub trait GuardedCommands<R: Runtime> {
-    /// Registers `commands` (a `tauri::generate_handler!` table) behind [`guarded`].
+    /// Registers `commands` (a `tauri::generate_handler!` table) behind [`guarded`], itself
+    /// behind [`crate::ipc_boundary::answered`]: every call is answered, even when its
+    /// command panics.
     fn guarded_invoke_handler<F>(self, commands: F) -> Self
     where
         F: Fn(Invoke<R>) -> bool + Send + Sync + 'static;
@@ -145,7 +156,7 @@ impl<R: Runtime> GuardedCommands<R> for tauri::Builder<R> {
     where
         F: Fn(Invoke<R>) -> bool + Send + Sync + 'static,
     {
-        self.invoke_handler(guarded(commands))
+        self.invoke_handler(crate::ipc_boundary::answered(guarded(commands)))
     }
 }
 
@@ -619,122 +630,5 @@ pub async fn table_page(state: State<'_, SessionManager>, workspace_id: String, 
         // `ipc::Invoke`, which Tauri does not promise to keep.
         let manifest = include_str!("../Cargo.toml");
         assert_eq!(manifest.matches("\ntauri = { version = \"=").count(), 2, "exact, twice");
-    }
-
-    // ---- The guard in a Tauri app (mock runtime): invoke → window label → refusal ----
-    //
-    // Not on Windows: a test binary that builds a Tauri app imports entry points of the
-    // Common Controls library version 6, which only the manifest tauri-build embeds in the
-    // app binary selects; without it the test binary does not start at all
-    // (STATUS_ENTRYPOINT_NOT_FOUND). The guard and Tauri's IPC entry are the same code on
-    // every platform, and Linux and macOS run this.
-    #[cfg(not(windows))]
-    mod mock_app {
-        use super::*;
-
-        /// Stands for any command: it answers with the id it was handed.
-        #[tauri::command]
-        fn probe(workspace_id: String) -> String {
-            workspace_id
-        }
-
-        /// Stands for a command with a request struct.
-        #[derive(Debug, Deserialize)]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        struct ProbeRequest {
-            workspace_id: String,
-            limit: u32,
-        }
-
-        #[tauri::command]
-        fn probe_request(request: ProbeRequest) -> String {
-            format!("{}:{}", request.workspace_id, request.limit)
-        }
-
-        fn invoke(
-            window: &tauri::WebviewWindow<tauri::test::MockRuntime>,
-            cmd: &str,
-            body: InvokeBody,
-        ) -> Result<String, Value> {
-            let request = tauri::webview::InvokeRequest {
-                cmd: cmd.into(),
-                callback: tauri::ipc::CallbackFn(0),
-                error: tauri::ipc::CallbackFn(1),
-                url: if cfg!(any(windows, target_os = "android")) {
-                    "http://tauri.localhost"
-                } else {
-                    "tauri://localhost"
-                }
-                .parse()
-                .unwrap(),
-                body,
-                headers: Default::default(),
-                invoke_key: tauri::test::INVOKE_KEY.to_string(),
-            };
-            tauri::test::get_ipc_response(window, request).map(|body| body.deserialize().unwrap())
-        }
-
-        /// Two windows of a real Tauri app (mock runtime), commands registered behind the
-        /// guard as in `lib.rs`: the caller is the window the call came from, a foreign id is
-        /// refused before the command runs, and a bytes body is refused.
-        #[test]
-        fn guard_in_a_tauri_app() {
-            // The fixture needs a runtime; the IPC calls below are synchronous.
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            let Fx {
-                _dir,
-                mgr,
-                main,
-                other,
-            } = runtime.block_on(fixture());
-            let app = tauri::test::mock_builder()
-                .guarded_invoke_handler(tauri::generate_handler![probe, probe_request])
-                .build(tauri::test::mock_context(tauri::test::noop_assets()))
-                .unwrap();
-            app.manage(mgr);
-            let window = |label: &str| {
-                tauri::WebviewWindowBuilder::new(&app, label, Default::default())
-                    .build()
-                    .unwrap()
-            };
-            let (main_window, other_window) = (window(MAIN), window(OTHER));
-            let refused = json!({ "kind": "openInOtherWindow", "message": NOT_THIS_WINDOW });
-
-            for (caller, own, foreign) in [(&main_window, &main, &other), (&other_window, &other, &main)] {
-                let ws = |held: &Held| json!({ "workspaceId": held.workspace });
-                assert_eq!(
-                    invoke(caller, "probe", InvokeBody::Json(ws(own))).as_ref(),
-                    Ok(&own.workspace)
-                );
-                assert_eq!(invoke(caller, "probe", InvokeBody::Json(ws(foreign))), Err(refused.clone()));
-                // A request struct, as an object and as an array of its fields.
-                for (form, held, expected) in [
-                    (json!({ "workspaceId": own.workspace, "limit": 3 }), own, None),
-                    (json!([own.workspace, 3]), own, None),
-                    (json!({ "workspaceId": foreign.workspace, "limit": 3 }), foreign, Some(&refused)),
-                    (json!([foreign.workspace, 3]), foreign, Some(&refused)),
-                ] {
-                    let answer = invoke(caller, "probe_request", InvokeBody::Json(json!({ "request": form })));
-                    match expected {
-                        None => assert_eq!(answer, Ok(format!("{}:3", held.workspace))),
-                        Some(refusal) => assert_eq!(answer.as_ref(), Err(refusal)),
-                    }
-                }
-                // A bytes body: refused by the guard, with its own error.
-                assert_eq!(
-                    invoke(caller, "probe", InvokeBody::Raw(foreign.workspace.clone().into_bytes())),
-                    Err(json!({ "kind": "invalid", "message": RAW_BODY_REFUSED }))
-                );
-            }
-            // An id that names nothing open reaches the command, which answers it.
-            assert_eq!(
-                invoke(&main_window, "probe", InvokeBody::Json(json!({ "workspaceId": "nope" }))),
-                Ok("nope".to_string())
-            );
-            drop((main, other));
-        }
     }
 }

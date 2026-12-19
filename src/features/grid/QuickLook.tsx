@@ -1,4 +1,4 @@
-import { type KeyboardEvent, useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { toAppError } from "../../lib/errors";
 import { strings } from "../../lib/strings";
 import type { CellValue } from "../../lib/types";
@@ -6,6 +6,7 @@ import { useModalFocus } from "../../lib/useModalFocus";
 import { cellContent } from "./cellContent";
 import { isTruncated } from "./editing";
 import { prettyJson } from "./prettyJson";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 /** What Quick Look shows of a value: the whole text, JSON indented; placeholders as such. */
 export function quickLookText(v: CellValue | "default"): { text: string; placeholder: boolean } {
@@ -41,7 +42,7 @@ interface Props {
  */
 export function QuickLook({ column, value, load, onClose }: Props) {
   const dialogRef = useRef<HTMLDivElement>(null);
-  useModalFocus(dialogRef);
+  useModalFocus(dialogRef, undefined, onClose);
   const titleId = useId();
   const bodyRef = useRef<HTMLPreElement>(null);
   const truncated = value !== "default" && isTruncated(value);
@@ -49,7 +50,7 @@ export function QuickLook({ column, value, load, onClose }: Props) {
     truncated && load ? { s: "loading" } : null,
   );
   const loadRef = useRef(load);
-  loadRef.current = load;
+  useSyncRef(loadRef, load);
 
   useEffect(() => {
     bodyRef.current?.focus();
@@ -77,16 +78,8 @@ export function QuickLook({ column, value, load, onClose }: Props) {
           ? strings.grid.quickLook.partial
           : null;
 
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopPropagation();
-      onClose();
-    }
-  };
-
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg/70" onKeyDown={onKeyDown}>
+    <div className="fixed inset-0 z-modal flex items-center justify-center bg-bg/70">
       <div
         ref={dialogRef}
         role="dialog"

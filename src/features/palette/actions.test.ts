@@ -8,7 +8,9 @@ import { useChrome } from "../../stores/chrome";
 import { useDiagramViews } from "../../stores/diagramViews";
 import { useFlags } from "../../stores/flags";
 import { useGridViews } from "../../stores/gridViews";
+import { __resetTransfersForTests, useTransfers } from "../../stores/transfers";
 import { usePendingChanges } from "../../stores/pendingChanges";
+import { type QueryRun, useQueryRuns } from "../../stores/queryRuns";
 import type { Workspace } from "../../stores/workspaces";
 import { documentCapabilities, keyValueCapabilities, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { registerEditorCommands } from "../editor/editorCommands";
@@ -57,8 +59,9 @@ beforeEach(() => {
 
 test("an action whose when() is false is hidden", () => {
   const t = strings.palette.action;
-  // Without a workspace only "New connection", "Show connections" and "Open SQLite file…" remain.
-  expect(titles(ctx(null))).toEqual([t.newConnection, t.showConnections, t.openSqliteFile]);
+  // Without a workspace only "New connection", "Show connections", "Open SQLite file…" and
+  // "Check for Updates…" remain.
+  expect(titles(ctx(null))).toEqual([t.newConnection, t.showConnections, t.openSqliteFile, t.checkForUpdates]);
   // "Change database" is PostgreSQL only.
   expect(titles(ctx(ws()))).toContain(t.changeDatabase);
   expect(titles(ctx(ws({ dialect: "sqlite" })))).not.toContain(t.changeDatabase);
@@ -309,6 +312,76 @@ test("Discard, Preview and Reload tab are table tab entries of a connected works
   const off = ids(ctx(tableWs({ status: "disconnected" })));
   for (const id of ["grid.discard", "grid.preview", "tab.reload"]) expect(off).not.toContain(id);
   expect(ids(ctx(tableWs()))).toEqual(expect.arrayContaining(["grid.discard", "grid.preview", "tab.reload"]));
+});
+
+test("export_table_action_only_on_sql_table_tabs: a table tab of a connected workspace whose connection exports", () => {
+  const t = strings.palette.action;
+  const ids = (c: ActionCtx) => visibleActions(c).map((a) => a.id);
+  // A query tab, a disconnected workspace: no Export Table….
+  expect(ids(ctx(ws()))).not.toContain("transfer.exportTable");
+  expect(ids(ctx(tableWs({ status: "disconnected" })))).not.toContain("transfer.exportTable");
+  // Documents (MongoDB) and connections the backend does not export: none.
+  expect(ids(ctx(tableWs({ dialect: null, capabilities: documentCapabilities })))).not.toContain("transfer.exportTable");
+  expect(ids(ctx(tableWs({ dialect: "sqlServer", capabilities: sqlCapabilities("sqlServer") })))).not.toContain(
+    "transfer.exportTable",
+  );
+  for (const dialect of ["postgres", "mySql", "sqlite"] as const) {
+    expect(ids(ctx(tableWs({ dialect, capabilities: sqlCapabilities(dialect) })))).toContain("transfer.exportTable");
+  }
+  // It asks the table tab, which opens the export window on its rows (TableDataTab).
+  useChrome.setState({ exports: {} });
+  const action = find(ctx(tableWs()), "transfer.exportTable");
+  expect(action?.title).toBe(t.exportTable);
+  action?.run(ctx(tableWs()));
+  expect(useChrome.getState().exports.t1).toBe(1);
+  // No shortcut (plan: palette actions without one).
+  expect(isKeymapActionId("transfer.exportTable")).toBe(false);
+});
+
+test("export_result_action_when_a_result_is_shown: a finished run of the active SQL tab with a result", () => {
+  const t = strings.palette.action;
+  const ids = (c: ActionCtx) => visibleActions(c).map((a) => a.id);
+  const outcome = {
+    result: { columns: [{ name: "a", typeName: "int4" }], rows: [], truncated: false },
+    rowsAffected: null,
+    elapsedMs: 1,
+  };
+  const runOf = (over: Partial<QueryRun>): QueryRun => ({
+    id: 1,
+    running: false,
+    statements: ["select a"],
+    results: [{ index: 0, outcome }],
+    error: null,
+    cancelled: false,
+    ...over,
+  });
+  const queryId = ws().activeTabId ?? "";
+  useQueryRuns.setState({ runs: {} });
+  // No run yet: nothing to export.
+  expect(ids(ctx(ws()))).not.toContain("transfer.exportResult");
+  useQueryRuns.setState({ runs: { [queryId]: runOf({}) } });
+  expect(ids(ctx(ws()))).toContain("transfer.exportResult");
+  // Running, or only statements without rows: none.
+  useQueryRuns.setState({ runs: { [queryId]: runOf({ running: true }) } });
+  expect(ids(ctx(ws()))).not.toContain("transfer.exportResult");
+  useQueryRuns.setState({
+    runs: { [queryId]: runOf({ results: [{ index: 0, outcome: { result: null, rowsAffected: 1, elapsedMs: 1 } }] }) },
+  });
+  expect(ids(ctx(ws()))).not.toContain("transfer.exportResult");
+  // Connections the backend does not export, or a disconnected workspace: none.
+  useQueryRuns.setState({ runs: { [queryId]: runOf({}) } });
+  expect(ids(ctx(ws({ dialect: "sqlServer", capabilities: sqlCapabilities("sqlServer") })))).not.toContain(
+    "transfer.exportResult",
+  );
+  expect(ids(ctx(ws({ status: "disconnected" })))).not.toContain("transfer.exportResult");
+  // It asks the SQL tab, which opens the export window on the result shown (QueryTab).
+  useChrome.setState({ exports: {} });
+  const action = find(ctx(ws()), "transfer.exportResult");
+  expect(action?.title).toBe(t.exportResult);
+  action?.run(ctx(ws()));
+  expect(useChrome.getState().exports[queryId]).toBe(1);
+  expect(isKeymapActionId("transfer.exportResult")).toBe(false);
+  useQueryRuns.setState({ runs: {} });
 });
 
 // ---- Process list entry point (process list plan, Task 5) ----
@@ -683,4 +756,49 @@ test("New SQL query on a disconnected workspace opens no tab and offers to conne
   expect(useWorkspaces.getState().workspaces[0].tabs).toHaveLength(off.tabs.length);
   expect(useWorkspaces.getState().queryTabAsk).toEqual({ wsId: "w1", request: {} });
   expect(useWorkspaces.getState().connectRequest).toBeNull();
+});
+
+test("palette_has_check_for_updates: everywhere, no shortcut, a manual check shown in the update dialog", async () => {
+  const ipc = await import("../../lib/ipc");
+  const { __resetUpdatesForTests, useUpdates } = await import("../../stores/updates");
+  __resetUpdatesForTests();
+  vi.mocked(ipc.updateCheck).mockReturnValue(new Promise(() => {}));
+  const t = strings.palette.action;
+  for (const c of [ctx(null), ctx(ws())]) expect(titles(c)).toContain(t.checkForUpdates);
+  const action = ACTIONS.find((a) => a.title === t.checkForUpdates);
+  expect(action?.id).toBe("updates.check");
+  expect(isKeymapActionId("updates.check")).toBe(false);
+  action?.run(ctx(null));
+  expect(ipc.updateCheck).toHaveBeenCalledWith(true);
+  expect(useUpdates.getState().dialog).toEqual({ kind: "checking" });
+});
+
+test("import_csv_action_when_grid_editing: a connected workspace whose connection imports", () => {
+  const t = strings.palette.action;
+  const ids = (c: ActionCtx) => visibleActions(c).map((a) => a.id);
+  __resetTransfersForTests();
+  // Not disconnected, not documents, not an engine the backend does not import, not read-only.
+  expect(ids(ctx(ws({ status: "disconnected" })))).not.toContain("transfer.importCsv");
+  expect(ids(ctx(ws({ dialect: null, capabilities: documentCapabilities })))).not.toContain("transfer.importCsv");
+  expect(ids(ctx(ws({ dialect: "sqlServer", capabilities: sqlCapabilities("sqlServer") })))).not.toContain(
+    "transfer.importCsv",
+  );
+  expect(
+    ids(ctx(ws({ dialect: "clickHouse", capabilities: sqlCapabilities("clickHouse") }))),
+  ).not.toContain("transfer.importCsv");
+  expect(
+    ids(ctx(ws({ capabilities: { ...sqlCapabilities("postgres"), gridEditing: false } }))),
+  ).not.toContain("transfer.importCsv");
+  for (const dialect of ["postgres", "mySql", "sqlite"] as const) {
+    expect(ids(ctx(ws({ dialect, capabilities: sqlCapabilities(dialect) })))).toContain("transfer.importCsv");
+  }
+  // From a query tab: the window asks for the table.
+  const fromQuery = find(ctx(ws()), "transfer.importCsv");
+  expect(fromQuery?.title).toBe(t.importCsv);
+  fromQuery?.run(ctx(ws()));
+  expect(useTransfers.getState().importDialog).toEqual({ workspaceId: "w1" });
+  // From a table tab: its table is preselected.
+  find(ctx(tableWs()), "transfer.importCsv")?.run(ctx(tableWs()));
+  expect(useTransfers.getState().importDialog).toEqual({ workspaceId: "w1", object: orders });
+  expect(isKeymapActionId("transfer.importCsv")).toBe(false);
 });

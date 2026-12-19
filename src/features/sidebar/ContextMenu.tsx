@@ -1,6 +1,8 @@
 import { type KeyboardEvent, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { menuItems, moveMenuFocus } from "../../lib/menuFocus";
+import { useDismissOnModalOpen } from "../../lib/transientOverlay";
 import { FOCUSABLE, guardFocusRestore } from "../workspace/focusActiveTab";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 export interface MenuEntry {
   label: string;
@@ -14,8 +16,11 @@ export type MenuItem = MenuEntry | { heading: string };
 
 const isEntry = (i: MenuItem): i is MenuEntry => "run" in i;
 
-/** Why a menu closed. */
-export type MenuCloseReason = "escape" | "item" | "tab" | "outside";
+/**
+ * Why a menu closed. "modal": a dialog opened over it (`useDismissOnModalOpen`); the dialog
+ * holds the focus and gives it back to the menu's opener when it closes, so nothing restores it.
+ */
+export type MenuCloseReason = "escape" | "item" | "tab" | "outside" | "modal";
 
 /**
  * Gives the focus back to the menu's trigger: after Escape, Tab (the menu took it: it must
@@ -104,7 +109,8 @@ export function ContextMenu({
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState(anchor);
   const closeRef = useRef(onClose);
-  closeRef.current = onClose;
+  useSyncRef(closeRef, onClose);
+  useDismissOnModalOpen(ref, () => closeRef.current("modal"));
 
   // Keep the whole menu in the window (measured once it is laid out).
   useLayoutEffect(() => {

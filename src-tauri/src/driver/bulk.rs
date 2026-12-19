@@ -50,7 +50,10 @@ use std::time::Duration;
 use async_trait::async_trait;
 
 use super::dml;
+use super::mysql::COMMIT_NO_CHAIN;
 use super::query::{Builder, Statement};
+use super::readonly::MYSQL_ROLLBACK;
+use super::retry;
 use super::sql::{qualified, quote_ident};
 use super::{Dialect, ObjectRef};
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -562,11 +565,17 @@ pub fn tx_script(d: Dialect) -> AppResult<TxScript> {
         Dialect::SqlServer => (vec!["BEGIN TRANSACTION".to_string()], vec![]),
         Dialect::ClickHouse => return Err(invalid(BULK_NOT_SUPPORTED)),
     };
+    // MySQL / MariaDB: a plain COMMIT / ROLLBACK follows the session's `completion_type`
+    // (CHAIN opens a new transaction, RELEASE drops the connection, #826).
+    let (commit, rollback) = match d {
+        Dialect::MySql => (COMMIT_NO_CHAIN, MYSQL_ROLLBACK),
+        _ => ("COMMIT", "ROLLBACK"),
+    };
     Ok(TxScript {
         begin,
         after_prelude,
-        commit: "COMMIT".to_string(),
-        rollback: "ROLLBACK".to_string(),
+        commit: commit.to_string(),
+        rollback: rollback.to_string(),
     })
 }
 
@@ -600,21 +609,29 @@ pub trait TxExec: Send {
     /// The transaction could not be rolled back: the connection must go AT ONCE, so that
     /// the server ends the transaction (the session is lost). Nothing is sent after it.
     async fn abandon(&mut self) {}
+    /// `false` before a `ROLLBACK`, `true` once it went through (a diagnosis may follow):
+    /// while held, the driver's canceller sends nothing, and a cancel already on its way
+    /// has reached the server or given up: past the statements, a cancel could only reach
+    /// the `ROLLBACK` (#815).
+    async fn cancels(&mut self, _on: bool) {}
 }
 
-/// Rolls back, retried twice (a cancel is re-sent while the import ends, and a late one
-/// may interrupt an attempt). Returns whether the transaction is ended. An open
-/// transaction must never outlive the insert: if every attempt fails the connection is
-/// abandoned, and nothing more may be sent on it (a statement sent now could run inside
-/// the transaction, or commit it: MySQL's `START TRANSACTION` does).
+/// Rolls back. Cancels are held meanwhile ([`TxExec::cancels`]): one re-sent while the
+/// import ends could only reach the `ROLLBACK`. A `ROLLBACK` refused as cancelled (a
+/// PostgreSQL cancel request does that, 57014) is sent again ([`retry::until_through`]).
+/// Returns whether the transaction is ended. An open transaction must never outlive the
+/// insert: when the `ROLLBACK` does not get through the connection is abandoned, and
+/// nothing more may be sent on it (a statement sent now could run inside the transaction,
+/// or commit it: MySQL's `START TRANSACTION` does).
 async fn rollback<E: TxExec>(exec: &mut E, script: &TxScript) -> bool {
-    for _ in 0..3 {
-        if exec.batch(&script.rollback).await.is_ok() {
-            return true;
-        }
+    exec.cancels(false).await;
+    let sent = retry::until_through(exec, &script.rollback, |e, sql| e.batch(sql)).await;
+    if sent.is_err() {
+        exec.abandon().await;
+        return false;
     }
-    exec.abandon().await;
-    false
+    exec.cancels(true).await;
+    true
 }
 
 /// Ends the transaction because of `cause`. `Err` when the rollback could not be
@@ -1033,12 +1050,26 @@ mod tests {
         limits: Option<BulkLimits>,
         warnings: BulkWarnings,
         abandoned: bool,
+        /// `ROLLBACK`s refused as cancelled (1317, 57014) before one goes through.
+        refused_rollbacks: usize,
+        /// The calls to [`TxExec::cancels`], with whether cancels were held when each
+        /// `ROLLBACK` was sent (`rollback held` / `rollback live`).
+        cancel_log: Vec<String>,
+        held: bool,
     }
 
     #[async_trait]
     impl TxExec for Mock {
         async fn batch(&mut self, sql: &str) -> AppResult<()> {
             self.log.push(format!("batch {sql}"));
+            if sql == "ROLLBACK" {
+                let held = if self.held { "held" } else { "live" };
+                self.cancel_log.push(format!("rollback {held}"));
+                if self.refused_rollbacks > 0 {
+                    self.refused_rollbacks -= 1;
+                    return Err(AppError::new(ErrorKind::Cancelled, "query interrupted"));
+                }
+            }
             match self.bad_batches.iter().find(|(s, _)| s == sql) {
                 Some((_, e)) => Err(e.clone()),
                 None => Ok(()),
@@ -1088,6 +1119,11 @@ mod tests {
 
         async fn abandon(&mut self) {
             self.abandoned = true;
+        }
+
+        async fn cancels(&mut self, on: bool) {
+            self.held = !on;
+            self.cancel_log.push(format!("cancels {}", if on { "on" } else { "off" }));
         }
     }
 
@@ -1667,9 +1703,11 @@ mod tests {
         // MySQL: the prelude's DDL committed, the transaction is opened again.
         opening.push("batch START TRANSACTION".into());
         let mut expected = opening.clone();
-        expected.extend(["run 1,2,3".to_string(), "batch ROLLBACK".to_string()]);
+        let end = format!("batch {}", script.rollback);
+        expected.extend(["run 1,2,3".to_string(), end.clone()]);
         expected.extend(opening);
-        expected.extend(["run 1", "run 2", "batch ROLLBACK"].map(String::from));
+        expected.extend(["run 1", "run 2"].map(String::from));
+        expected.push(end);
         assert_eq!(mock.log, expected);
         // Without a prelude nothing follows `begin`.
         let mut plain = Mock::default();
@@ -1710,10 +1748,17 @@ mod tests {
             tx_script(Dialect::Sqlite).unwrap().begin,
             ["BEGIN IMMEDIATE"]
         );
-        for d in [Dialect::Postgres, Dialect::MySql, Dialect::Sqlite] {
+        for d in [Dialect::Postgres, Dialect::Sqlite, Dialect::SqlServer] {
             let s = tx_script(d).unwrap();
             assert_eq!((s.commit.as_str(), s.rollback.as_str()), ("COMMIT", "ROLLBACK"));
         }
+        assert_eq!(
+            (my.commit.as_str(), my.rollback.as_str()),
+            (
+                "COMMIT AND NO CHAIN NO RELEASE",
+                "ROLLBACK AND NO CHAIN NO RELEASE"
+            )
+        );
     }
 
     #[tokio::test]
@@ -1795,6 +1840,72 @@ mod tests {
         assert_eq!(mock.log.last().map(String::as_str), Some("batch ROLLBACK"));
     }
 
+    /// Late cancels can refuse several `ROLLBACK`s in a row (MySQL / MariaDB 1317,
+    /// PostgreSQL 57014: the transaction stays open). Cancels are held from the first
+    /// `ROLLBACK` on, a refused one is sent again, and the insert ends as it would have
+    /// (rolled back, the failing line found): nothing abandoned (#815).
+    #[tokio::test(start_paused = true)]
+    async fn rollbacks_refused_as_cancelled_are_sent_again() {
+        for refused in [1, 3, 5] {
+            let mut mock = Mock {
+                bad_values: vec!["3".into()],
+                refused_rollbacks: refused,
+                ..Mock::default()
+            };
+            let out = bulk(
+                &mut mock,
+                &[],
+                &one_column(),
+                vec![Ok(rows(1, 1)), Ok(rows(2, 3))],
+            )
+            .await
+            .unwrap();
+            assert_eq!(out.failure.expect("a failure").line, Some(3), "{refused}");
+            assert!(!mock.abandoned, "{refused} refused");
+            let rollbacks = mock.log.iter().filter(|l| *l == "batch ROLLBACK").count();
+            // The first one, sent again `refused` times; then the diagnosis' own.
+            assert_eq!(rollbacks, refused + 2, "{:?}", mock.log);
+            // Every ROLLBACK goes out with cancels held; they are back on in between, for
+            // the diagnosis.
+            assert!(
+                mock.cancel_log.iter().all(|l| l != "rollback live"),
+                "{:?}",
+                mock.cancel_log
+            );
+            let mut expected = vec!["cancels off".to_string()];
+            expected.extend(std::iter::repeat_n("rollback held".to_string(), refused + 1));
+            expected.extend(
+                ["cancels on", "cancels off", "rollback held", "cancels on"].map(String::from),
+            );
+            assert_eq!(mock.cancel_log, expected, "{refused} refused");
+        }
+    }
+
+    /// Refused as cancelled for longer than `retry::INTERRUPTED_BOUND`: the rollback is
+    /// not confirmed, the connection is abandoned, nothing more is sent.
+    #[tokio::test(start_paused = true)]
+    async fn rollback_refused_past_the_bound_abandons_the_connection() {
+        let mut mock = Mock {
+            refused_rollbacks: usize::MAX,
+            ..Mock::default()
+        };
+        let started = tokio::time::Instant::now();
+        let reader = BulkFailure {
+            line: Some(2),
+            lines: None,
+            error: AppError::new(ErrorKind::Invalid, "bad line"),
+        };
+        let err = bulk(&mut mock, &[], &one_column(), vec![Ok(rows(1, 1)), Err(reader)])
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() >= retry::INTERRUPTED_BOUND);
+        assert!(outcome_unknown(&err), "{err:?}");
+        assert!(err.message.starts_with(ROLLBACK_UNCONFIRMED), "{}", err.message);
+        assert!(mock.abandoned);
+        assert_eq!(mock.log.last().map(String::as_str), Some("batch ROLLBACK"));
+        assert_ne!(mock.cancel_log.last().map(String::as_str), Some("cancels on"));
+    }
+
     /// A rollback that fails: the connection is abandoned and NOTHING more is sent on it.
     /// No diagnosis: its `begin` would run inside the open transaction (on MySQL,
     /// `START TRANSACTION` commits it). And the answer is not "nothing was written".
@@ -1824,7 +1935,6 @@ mod tests {
             "run 2,3",
             "batch ROLLBACK",
             "batch ROLLBACK",
-            "batch ROLLBACK",
         ];
         assert_eq!(mock.log, stopped);
 
@@ -1844,7 +1954,7 @@ mod tests {
         assert!(outcome_unknown(&err), "{err:?}");
         assert!(mock.abandoned);
         assert_eq!(mock.log.last().map(String::as_str), Some("batch ROLLBACK"));
-        assert_eq!(mock.log.len(), 5, "{:?}", mock.log);
+        assert_eq!(mock.log.len(), 4, "{:?}", mock.log);
 
         let mut mock = Mock {
             bad_batches: vec![
@@ -1880,7 +1990,8 @@ mod tests {
         assert_eq!(err.kind, ErrorKind::ConnectionLost);
         assert!(!outcome_unknown(&err));
         assert!(mock.abandoned);
-        assert_eq!(mock.log, stopped);
+        // A lost link is not sent the `ROLLBACK` again.
+        assert_eq!(mock.log, stopped[..stopped.len() - 1]);
     }
 
     /// The diagnosis' own transaction is never kept: if it cannot be rolled back, the
@@ -1943,7 +2054,6 @@ mod tests {
                 "batch BEGIN IMMEDIATE",
                 "run 1",
                 "run 2",
-                "batch ROLLBACK",
                 "batch ROLLBACK",
                 "batch ROLLBACK",
             ]

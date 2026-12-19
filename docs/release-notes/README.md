@@ -29,13 +29,13 @@ the list below.
 
 ## Do not announce (hidden in the default build, as of 0.2.0-beta.1)
 
-- MongoDB, Redis, SQL Server and ClickHouse connections (experimental engines).
+- Redis, SQL Server and ClickHouse connections (experimental engines). MongoDB (read only)
+  is in the default build since #76.
 - ER diagrams.
 - Metrics boards.
 - The process list.
 - Users and privileges.
 - Structure editing (the Structure view is read-only).
-- File import and export, the transfer center, bulk insert.
 - Multiple windows.
 
 Keep this list up to date: a PR that switches one of these on in the default build removes

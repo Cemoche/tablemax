@@ -12,12 +12,15 @@
 //! next to the chosen one and renames it only once complete ([`file`]).
 
 pub mod csv_in;
+pub mod ddl;
 pub mod dialog;
 pub mod documents;
 pub mod export;
 pub mod file;
 pub mod formats;
 pub mod image;
+pub mod import;
+pub mod infer;
 pub mod jobs;
 
 use std::sync::Arc;

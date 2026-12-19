@@ -669,6 +669,7 @@ async fn ssh_child() {
         port,
         user: "tunnel".into(),
         auth: SshAuthMaterial::Password("tunnel-pass".into()),
+        host_keys: Default::default(),
     };
     let policy = |accept| HostKeyPolicy {
         known_hosts: KnownHosts {
@@ -1288,6 +1289,42 @@ async fn credentials_travel_in_headers_and_never_in_clear_with_tls() {
     assert_eq!(&hello[..2], b"\x16\x03", "a TLS ClientHello first");
     let hello = String::from_utf8_lossy(hello);
     assert!(!hello.contains("fake-secret") && !hello.to_ascii_lowercase().contains("x-clickhouse"));
+}
+
+/// A TLS mode pointed at a plain HTTP port whose server reads the ClientHello as the start
+/// of a request line and waits for the rest (ClickHouse does that for about one hello in a
+/// few dozen, until its `http_receive_timeout`, #894): not one byte comes back before the
+/// handshake limit, and that is said as the TLS-unavailable text, within the limit. A server
+/// that answers late, but within the limit, still gets the answer's own mapping.
+#[tokio::test]
+async fn a_plain_port_silent_after_the_client_hello_is_tls_unavailable() {
+    let silent = fake(|mut s, _| async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        let _ = s.read(&mut buf).await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    })
+    .await;
+    let late = fake(|mut s, _| async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        let _ = s.read(&mut buf).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let _ = s
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: Close\r\n\r\n")
+            .await;
+    })
+    .await;
+    let limit = Duration::from_secs(1);
+    let tls_client = |port| {
+        let mut t = fake_target(port);
+        t.tls = rustls_client_config(&ssl(SslMode::Require, None)).unwrap();
+        HttpClient::with_timeouts(t, Timeouts { tls: limit, ..Timeouts::default() }).unwrap()
+    };
+    for port in [silent, late] {
+        let start = Instant::now();
+        let e = send_err(&tls_client(port), &req("SELECT 1")).await;
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::TlsUnavailable, TLS_UNAVAILABLE));
+        assert!(start.elapsed() < limit + Duration::from_secs(2), "{:?}", start.elapsed());
+    }
 }
 
 /// A server that sends the password back in its error: it is taken out.

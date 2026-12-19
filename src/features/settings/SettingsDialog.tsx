@@ -18,6 +18,7 @@ import {
   textFieldKeyFor,
   useEffectiveShortcut,
   withCombination,
+  withoutCombination,
 } from "../../lib/keymap";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
@@ -25,6 +26,8 @@ import { useModalFocus } from "../../lib/useModalFocus";
 import type { Settings, ThemeSetting } from "../../lib/types";
 import { useFlags } from "../../stores/flags";
 import { useSettings } from "../../stores/settings";
+import { type CheckOutcome, useUpdates } from "../../stores/updates";
+import { StatusText } from "../chrome/StatusText";
 import { engineOffers, useWorkspaces } from "../../stores/workspaces";
 import {
   INTERFACE_SCALE_PERCENTS,
@@ -36,6 +39,7 @@ import {
 } from "./bounds";
 import { formatShortcut, isMac } from "../../lib/platform";
 import { installLayoutTracker, keyPressOf } from "../../lib/shortcuts";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const S = strings.settings;
 const focusRing = "outline-none focus-visible:focus-ring";
@@ -249,10 +253,12 @@ function KeyboardRow({
   const [recording, setRecording] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const keymapRef = useRef(keymap);
-  keymapRef.current = keymap;
+  useSyncRef(keymapRef, keymap);
+  /** The change buttons, to give the focus back after a combination is removed (#432). */
+  const changeButtons = useRef<(HTMLButtonElement | null)[]>([]);
   // The recording listener lives across renders: it reads the latest naming.
   const ownerNameRef = useRef(ownerName);
-  ownerNameRef.current = ownerName;
+  useSyncRef(ownerNameRef, ownerName);
   const combos = effectiveShortcuts(id, keymap);
   const overridden = Object.prototype.hasOwnProperty.call(keymap, id) && !sameCombinations(combos, defaultShortcuts(id));
   // A saved binding another action now uses as well (a default added later, #90), else a
@@ -334,7 +340,7 @@ function KeyboardRow({
       }
       setRecording(null);
       setError(null);
-      if (sameCombination(spec, list[at])) return;
+      if (list[at] !== undefined && sameCombination(spec, list[at])) return;
       void update({ keymap: withCombination(current, id, at, spec) });
     };
     document.addEventListener("keydown", onKey, true);
@@ -358,16 +364,53 @@ function KeyboardRow({
     void update({ keymap: next });
   };
 
+  // A combination goes on its own (#432); the last one leaves the action with no shortcut
+  // (an empty entry, not an absent one); Reset is the way back to the defaults.
+  const remove = (at: number) => {
+    const next = withoutCombination(keymap, id, at);
+    if (next === keymap) return;
+    setError(null);
+    setRecording(null);
+    void update({ keymap: next });
+    // The row keeps one button per combination: focus the one now in the removed one's place.
+    const focusAt = Math.max(0, Math.min(at, combos.length - 2));
+    requestAnimationFrame(() => changeButtons.current[focusAt]?.focus());
+  };
+
   return (
     <li className="flex flex-col gap-1 py-1">
       <div className="flex items-center justify-between gap-4">
         <span className="min-w-0">{label}</span>
         <span className="flex items-center gap-2">
           <span className="flex flex-wrap justify-end gap-1">
-            {combos.map((spec, i) => (
+            {combos.length === 0 && (
               <button
-                // One button per position: the main combination, then each alternate.
-                key={i}
+                ref={(el) => {
+                  changeButtons.current[0] = el;
+                }}
+                type="button"
+                aria-label={S.setShortcutFor(label)}
+                {...tip(S.changeShortcutHint)}
+                className={smallButton}
+                onClick={() => {
+                  setError(null);
+                  setRecording(0);
+                }}
+                onBlur={() => {
+                  setRecording(null);
+                  setError(null);
+                }}
+              >
+                {recording === 0 ? S.recording : <span className="text-text-2">{S.noShortcut}</span>}
+              </button>
+            )}
+            {combos.map((spec, i) => (
+              // One group per position: the main combination, then each alternate.
+              <span key={i} className="flex items-center gap-0.5">
+              <button
+                ref={(el) => {
+                  changeButtons.current[i] = el;
+                }}
                 type="button"
                 aria-label={S.changeShortcutFor(label, formatShortcut(spec))}
                 // The combination the collision note is about (#41), and the text-field notes (#377).
@@ -403,6 +446,16 @@ function KeyboardRow({
                   </kbd>
                 )}
               </button>
+              <button
+                type="button"
+                aria-label={S.removeShortcutFor(label, formatShortcut(spec))}
+                {...tip(S.removeShortcutHint)}
+                className={smallButton}
+                onClick={() => remove(i)}
+              >
+                <span aria-hidden="true">×</span>
+              </button>
+              </span>
             ))}
           </span>
           {overridden && (
@@ -556,6 +609,74 @@ function KeymapGroup({
   );
 }
 
+/**
+ * General → Updates: the automatic check ("auto" checked; "ask" and "off" not; a change
+ * answers the question of the second launch too), Check Now, and when the last check was.
+ * An update found opens the update dialog over the settings.
+ */
+function UpdatesGroup() {
+  const U = strings.updates;
+  const policy = useSettings((s) => s.settings.updateCheck);
+  const update = useSettings((s) => s.update);
+  const lastCheck = useUpdates((s) => s.status?.lastCheck ?? null);
+  const [checking, setChecking] = useState(false);
+  const [result, setResult] = useState<CheckOutcome | null>(null);
+  useEffect(() => {
+    void useUpdates
+      .getState()
+      .loadStatus()
+      .catch(() => {});
+  }, []);
+  const checkNow = async () => {
+    setChecking(true);
+    setResult(null);
+    try {
+      setResult(await useUpdates.getState().checkNow({ dialog: false }));
+    } finally {
+      setChecking(false);
+    }
+  };
+  const said = checking ? U.checking : result?.kind === "upToDate" ? U.upToDate(result.version) : null;
+  return (
+    <Group title={U.group}>
+      <Row>
+        <label className="flex h-7 items-center gap-2">
+          <input
+            type="checkbox"
+            checked={policy === "auto"}
+            aria-describedby="settings-update-check-hint"
+            onChange={(e) => {
+              useUpdates.getState().dismissQuestion();
+              void update({ updateCheck: e.target.checked ? "auto" : "off" });
+            }}
+            className={focusRing}
+          />
+          {U.autoCheck}
+        </label>
+        <p id="settings-update-check-hint" className={hint}>
+          {U.autoCheckHint}
+        </p>
+      </Row>
+      <Row>
+        <div className="flex flex-wrap items-center gap-3">
+          <button type="button" className={button} onClick={() => void checkNow()}>
+            {U.checkNow}
+          </button>
+          <span className={hint}>
+            {lastCheck === null ? U.neverChecked : U.lastChecked(new Date(lastCheck).toLocaleString())}
+          </span>
+        </div>
+        <StatusText text={said} className={hint} />
+        {result?.kind === "failed" && (
+          <p role="alert" className="break-words text-sm text-danger-text">
+            {U.checkFailed(result.message)}
+          </p>
+        )}
+      </Row>
+    </Group>
+  );
+}
+
 function SectionContent({ section, version }: { section: SectionId; version: string | null }) {
   const settings = useSettings((s) => s.settings);
   const update = useSettings((s) => s.update);
@@ -580,6 +701,7 @@ function SectionContent({ section, version }: { section: SectionId; version: str
               </p>
             </Row>
           </Group>
+          <UpdatesGroup />
           <Group title={S.about}>
             <p>
               {S.version}: {version ?? S.versionUnknown}
@@ -632,13 +754,12 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
   const dialogRef = useRef<HTMLDivElement>(null);
   // Tab stays inside, even after a press on the background; the hidden sections stay
   // mounted (their drafts survive a switch) and are skipped.
-  useModalFocus(dialogRef);
+  // Escape is the topmost modal's, even when the focus left the dialog.
+  useModalFocus(dialogRef, undefined, onClose);
   const error = useSettings((s) => s.error);
   const [version, setVersion] = useState<string | null>(null);
   const [section, setSection] = useState<SectionId>("general");
   const closeRef = useRef<HTMLButtonElement>(null);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
   const domId = useId();
   const tabId = (s: SectionId) => `${domId}-tab-${s}`;
   const panelId = (s: SectionId) => `${domId}-panel-${s}`;
@@ -650,17 +771,8 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
       .appVersion()
       .then((v) => live && setVersion(v))
       .catch(() => {});
-    // On the document so Escape works even when focus left the dialog.
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        onCloseRef.current();
-      }
-    };
-    document.addEventListener("keydown", onKey);
     return () => {
       live = false;
-      document.removeEventListener("keydown", onKey);
     };
   }, []);
 
@@ -683,7 +795,7 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg/70">
+    <div className="fixed inset-0 z-modal flex items-center justify-center bg-bg/70">
       <div
         ref={dialogRef}
         role="dialog"

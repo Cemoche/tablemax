@@ -85,7 +85,7 @@ pub async fn check(
     let req = req.clone();
     tokio::task::spawn_blocking(move || check_request(&req))
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+        .map_err(AppError::from)?
 }
 
 /// The name the save dialog proposes (the collection's) and the file kind.
@@ -207,7 +207,7 @@ async fn read_and_write(
         let mut throttle = Throttle::new();
         while let Some(chunk) = rx.recv().await {
             bytes += chunk.len() as u64;
-            write_unless_cancelled(job, file, chunk).await?;
+            write_unless_cancelled(job, file, chunk, None).await?;
             if throttle.due() {
                 sink(TransferEvent::Progress {
                     rows: rows.load(SeqCst),

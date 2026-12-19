@@ -63,12 +63,20 @@ import type { ResizeDirection } from "./types";
 import type { WindowReady } from "./types";
 import type { AlterOp, StructureOutcome, StructurePreview, TableAction } from "./types";
 import type { DocExportRequest, ExplainResult, ExportRequest, TransferEvent, TransferStart } from "./types";
-import type { RepairNotice } from "./types";
+import type { CsvPick, CsvPreview, CsvReadOptions, ImportRequest } from "./types";
+import type { DataFolderNotice, RepairNotice } from "./types";
+import type { UpdateEvent, UpdateInfo, UpdateStatus } from "./types";
 
 export const connectionsList = () => invoke<ConnectionConfig[]>("connections_list");
 
 /** The notice of the start-up repair of saved connections (#483): due once, to the first window that asks. */
 export const connectionsRepairNotice = () => invoke<RepairNotice>("connections_repair_notice");
+
+/**
+ * The notice of a data folder that could not be written at start (#593): the same answer
+ * every time it is asked; `null` when the folder is writable.
+ */
+export const dataFolderNotice = () => invoke<DataFolderNotice | null>("data_folder_notice");
 
 export const connectionSave = (
   config: ConnectionConfig,
@@ -321,13 +329,17 @@ export const tableDdl = (workspaceId: string, object: ObjectRef) =>
  * (`Workspace.database` then; null when none was known), always sent. Where the connection
  * switches database, the backend rejects with invalid (TAB_ON_OTHER_DATABASE) when the
  * workspace is on another one, before anything is built or run (#725).
+ * `target`: the `WorkspaceInfo.target` the tab was opened on (null: none known); on every
+ * engine the backend rejects with invalid (TAB_ON_OTHER_TARGET) when the workspace reaches
+ * another server now, or when it is null (#768). Both go as `tab` (commands.rs `TabPlace`).
  */
 export const changesPreview = (
   workspaceId: string,
   database: string | null,
+  target: string | null,
   object: ObjectRef,
   changes: RowChange[],
-) => invoke<string[]>("changes_preview", { workspaceId, database, object, changes });
+) => invoke<string[]>("changes_preview", { workspaceId, tab: { database, target }, object, changes });
 
 /**
  * Applies every change in one transaction on the browse connection (all or nothing).
@@ -339,14 +351,24 @@ export const changesPreview = (
  * rejected with confirmationRequired (message: the change indices, "0,1") before anything
  * is built or run; re-send it with `confirmed = true` once the user confirmed. Only one
  * commit per workspace: another one while it runs rejects with invalid.
+ *
+ * `identity`: the `TableInfo.identity` of the table the changes were made on (null: none
+ * known). The backend checks it inside the commit's transaction and rejects with invalid
+ * (`isTableReplaced`, nothing written) when the table was dropped and created again under the
+ * same name since, or (MySQL / MariaDB, SQLite) changed; null is rejected on an engine that
+ * has identities (`isTableNotIdentified`) (#791). It also names the server it was read on: a
+ * connection that reaches another server (or another SQLite file) now rejects with invalid
+ * (`isServerChanged`, nothing written) (#790).
  */
 export const changesApply = (
   workspaceId: string,
   database: string | null,
+  target: string | null,
   object: ObjectRef,
   changes: RowChange[],
+  identity: string | null,
   confirmed = false,
-) => invoke<ApplyOutcome>("changes_apply", { workspaceId, database, object, changes, confirmed });
+) => invoke<ApplyOutcome>("changes_apply", { workspaceId, tab: { database, target }, object, changes, confirmed, identity });
 
 /** Cancels the workspace's commit in flight (no-op when none): it rejects with cancelled. */
 export const changesCancel = (workspaceId: string) =>
@@ -363,9 +385,10 @@ export const changesCancel = (workspaceId: string) =>
 export const structurePreview = (
   workspaceId: string,
   database: string | null,
+  target: string | null,
   object: ObjectRef,
   ops: AlterOp[],
-) => invoke<StructurePreview>("structure_preview", { workspaceId, database, object, ops });
+) => invoke<StructurePreview>("structure_preview", { workspaceId, tab: { database, target }, object, ops });
 
 /**
  * Plans `ops` again on the structure read now and runs them on the browse connection (all
@@ -385,46 +408,57 @@ export const structurePreview = (
 export const structureApply = (
   workspaceId: string,
   database: string | null,
+  target: string | null,
   object: ObjectRef,
   ops: AlterOp[],
   confirmed: boolean,
   approved: StructurePreview,
-) => invoke<StructureOutcome>("structure_apply", { workspaceId, database, object, ops, confirmed, approved });
+) => invoke<StructureOutcome>("structure_apply", { workspaceId, tab: { database, target }, object, ops, confirmed, approved });
 
 /**
  * The exact SQL that truncating or dropping the table would run, planned on the table read
  * from the database now (a view is refused); never executed. Rejects with invalid for a
- * view, a system table or an option the engine does not have, or (#725) when the workspace is
- * no longer on `database`: the one the table tab was opened on, or, from the sidebar, the
- * workspace's current one read when the dialog opened (not at confirm time). `tableActionApply`
- * sends the same value and is refused the same way, right before the statement.
+ * view, a system table or an option the engine does not have, or (#725, #768) when the workspace
+ * is no longer on `database` / reaches another `target` than the table tab was opened on (or,
+ * from the sidebar, the workspace's `database` and `target` read when the dialog opened, not at
+ * confirm time). `tableActionApply` sends the same values and is refused the same way, right
+ * before the statement.
  */
 export const tableActionPreview = (
   workspaceId: string,
   database: string | null,
+  target: string | null,
   object: ObjectRef,
   action: TableAction,
-) => invoke<StructurePreview>("table_action_preview", { workspaceId, database, object, action });
+) => invoke<StructurePreview>("table_action_preview", { workspaceId, tab: { database, target }, object, action });
 
 /**
  * Truncates or drops the table; rejects like `structureApply`. `approved` (the whole
  * `tableActionPreview()` result the dialog showed) is required, confirmed or not: when the
  * plan made now differs in any field, nothing runs (invalid, `isStructureChanged`).
  * connectionLost / connection: outcome unknown, the table may or may not have changed.
+ *
+ * `identity`: the `TableInfo.identity` the tab read, as for `changesApply` (required: null is
+ * rejected, `isTableNotIdentified`). Rejects with invalid, nothing run, when the table was
+ * dropped and created again since (`isTableReplaced`) or the connection reaches another server
+ * (`isServerChanged`) (#791, #790), before the safe mode question.
  */
 export const tableActionApply = (
   workspaceId: string,
   database: string | null,
+  target: string | null,
   object: ObjectRef,
   action: TableAction,
   confirmed: boolean,
+  identity: string | null,
   approved: StructurePreview,
 ) => invoke<StructureOutcome>("table_action_apply", {
     workspaceId,
-    database,
+    tab: { database, target },
     object,
     action,
     confirmed,
+    identity,
     approved,
   });
 
@@ -489,6 +523,45 @@ export const exportStart = (
 };
 
 /**
+ * Opens the native open dialog (from the backend: no path goes through the webview) for a
+ * CSV file to import into a table of the workspace, and previews it with the detected
+ * options. Resolves `null` when the dialog is cancelled. The file stays usable by its
+ * `importId`, for this workspace only, for 10 minutes.
+ */
+export const importCsvPick = (workspaceId: string) =>
+  invoke<CsvPick | null>("import_csv_pick", { workspaceId });
+
+/** The preview of the picked file read with other options. */
+export const importCsvPreview = (workspaceId: string, importId: string, options: CsvReadOptions) =>
+  invoke<CsvPreview>("import_csv_preview", { workspaceId, importId, options });
+
+/** The SQL the import's confirmation shows: its first INSERT, then a comment for the rest. */
+export const importCsvSqlPreview = (workspaceId: string, importId: string, request: ImportRequest) =>
+  invoke<string[]>("import_csv_sql_preview", { workspaceId, importId, request });
+
+/**
+ * Imports the picked file in one transaction. Rejects before anything runs when the request
+ * is refused, and with `confirmationRequired` on a connection whose safe mode confirms
+ * writes: call again with `confirmed = true` once the user confirmed. The job's events then
+ * arrive on `onEvent` (possibly before the promise resolves).
+ */
+export const importCsvStart = (
+  workspaceId: string,
+  importId: string,
+  request: ImportRequest,
+  onEvent: (e: TransferEvent) => void,
+  confirmed = false,
+) => {
+  const channel = new Channel<TransferEvent>();
+  channel.onmessage = onEvent;
+  return invoke<TransferStart>("import_csv_start", { workspaceId, importId, request, confirmed, onEvent: channel });
+};
+
+/** Forgets the picked file (the import window closed without importing). */
+export const importCsvDiscard = (workspaceId: string, importId: string) =>
+  invoke<void>("import_csv_discard", { workspaceId, importId });
+
+/**
  * The ER graph of `schema` (null = the engine's default), read on the dedicated SQL session
  * `sessionId` as its batch: `sqlCancel(sessionId)` stops it (rejects with `cancelled`), a
  * batch already running there makes it reject with `invalid`. Catalog reads only.
@@ -496,7 +569,7 @@ export const exportStart = (
 export const schemaGraph = (sessionId: string, schema: string | null) =>
   invoke<SchemaGraph>("schema_graph", { sessionId, schema });
 
-/** Longest suggested name `diagramExportSave` sends, in characters (the backend keeps as many). */
+/** Longest suggested name `diagramExportSave` sends, in characters (the backend then keeps at most 200 bytes of it). */
 export const DIAGRAM_EXPORT_NAME_MAX_CHARS = 120;
 
 /**
@@ -508,13 +581,18 @@ export const DIAGRAM_EXPORT_NAME_MAX_CHARS = 120;
  * Rejects with `invalid` while a save dialog of this command is open in the window, or while
  * the `diagrams` experimental flag is off.
  */
-export const diagramExportSave = (format: ImageFormat, name: string, bytes: Uint8Array) =>
-  invoke<SavedFile | null>("diagram_export_save", bytes, {
-    headers: {
-      "x-tablemax-format": format,
-      "x-tablemax-name": encodeURIComponent(Array.from(name).slice(0, DIAGRAM_EXPORT_NAME_MAX_CHARS).join("")),
-    },
+export const diagramExportSave = async (format: ImageFormat, name: string, bytes: Uint8Array) => {
+  let encoded: string;
+  try {
+    encoded = encodeURIComponent(Array.from(name).slice(0, DIAGRAM_EXPORT_NAME_MAX_CHARS).join(""));
+  } catch {
+    // A lone surrogate cannot be encoded: reject like every other call, never throw.
+    throw { kind: "invalid", message: "the file name is not valid text" };
+  }
+  return invoke<SavedFile | null>("diagram_export_save", bytes, {
+    headers: { "x-tablemax-format": format, "x-tablemax-name": encoded },
   });
+};
 
 /** Sets the calling window's title (no JS permission needed: done in Rust). */
 export const windowSetTitle = (title: string) => invoke<void>("window_set_title", { title });
@@ -532,6 +610,42 @@ export const appFlags = () => invoke<AppFlags>("app_flags");
 
 /** The app version (from the package info). */
 export const appVersion = () => invoke<string>("app_version");
+
+// ---- Updates (updates.rs): the plugin is called from Rust, never from the webview ----
+
+/** The update policy, the last check, whether to ask about automatic checks now. No request. */
+export const updateStatus = () => invoke<UpdateStatus>("update_status");
+
+/**
+ * `manual` ("Check Now"): reads the public manifest whatever the policy; rejects with
+ * `connection` when it cannot. Otherwise only when an automatic check is due (policy "auto",
+ * last check a day old): no request under "ask" or "off". `null`: up to date (or, automatic,
+ * a skipped version).
+ */
+export const updateCheck = (manual: boolean) => invoke<UpdateInfo | null>("update_check", { manual });
+
+/**
+ * Downloads the update the last check found (installs that update in place only), checked
+ * against the public key before it is kept. Resolves after the last event (`ready`,
+ * `failed` or `cancelled`); rejects with `invalid` when there is nothing to download.
+ */
+export const updateDownload = (onEvent: (e: UpdateEvent) => void) => {
+  const channel = new Channel<UpdateEvent>();
+  channel.onmessage = onEvent;
+  return invoke<void>("update_download", { onEvent: channel });
+};
+
+/** Stops the running update download (it reports `cancelled`). */
+export const updateCancel = () => invoke<void>("update_cancel");
+
+/**
+ * Installs the downloaded update, then restarts the app (on Windows the installer does).
+ * Warn about pending work and flush the session before calling it.
+ */
+export const updateInstall = () => invoke<void>("update_install");
+
+/** Automatic checks no longer announce `version`. */
+export const updateSkip = (version: string) => invoke<void>("update_skip", { version });
 
 // ---- History, session and saved queries ----
 

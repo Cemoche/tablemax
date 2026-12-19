@@ -22,22 +22,27 @@ const changes: RowChange[] = [{ kind: "insert", values: [] }];
 const ops: AlterOp[] = [{ kind: "dropColumn", name: "note" }];
 const approved: StructurePreview = { statements: ["ALTER"], transactional: true, notes: [] };
 
-// #725: commands.rs changes_* / structure_* take `database: Option<String>`, the database the
-// table tab was opened on. The key is always sent: a string, or null when none is known.
-test("the commit and preview commands always send the tab's database", async () => {
-  for (const database of ["app", null]) {
+// #725 / #768: commands.rs changes_* / structure_* take `tab: TabPlace { database, target }`,
+// the database and the target (WorkspaceInfo.target) the table tab was opened on. Both keys
+// are always sent: a string, or null when none is known.
+test("the commit and preview commands always send the tab's database and target", async () => {
+  for (const [database, target] of [["app", "server-1"], [null, null]] as const) {
     invoke.mockClear();
-    await changesPreview("w1", database, object, changes);
-    await changesApply("w1", database, object, changes, true);
-    await structurePreview("w1", database, object, ops);
-    await structureApply("w1", database, object, ops, false, approved);
+    await changesPreview("w1", database, target, object, changes);
+    await changesApply("w1", database, target, object, changes, database === null ? null : "oid-1", true);
+    await structurePreview("w1", database, target, object, ops);
+    await structureApply("w1", database, target, object, ops, false, approved);
     expect(invoke.mock.calls).toEqual([
-      ["changes_preview", { workspaceId: "w1", database, object, changes }],
-      ["changes_apply", { workspaceId: "w1", database, object, changes, confirmed: true }],
-      ["structure_preview", { workspaceId: "w1", database, object, ops }],
-      ["structure_apply", { workspaceId: "w1", database, object, ops, confirmed: false, approved }],
+      ["changes_preview", { workspaceId: "w1", tab: { database, target }, object, changes }],
+      [
+        "changes_apply",
+        // #791: the table's identity as the tab read it, always sent (null: none known).
+        { workspaceId: "w1", tab: { database, target }, object, changes, confirmed: true, identity: database === null ? null : "oid-1" },
+      ],
+      ["structure_preview", { workspaceId: "w1", tab: { database, target }, object, ops }],
+      ["structure_apply", { workspaceId: "w1", tab: { database, target }, object, ops, confirmed: false, approved }],
     ]);
-    for (const [, args] of invoke.mock.calls) expect(Object.keys(args)).toContain("database");
+    for (const [, args] of invoke.mock.calls) expect(Object.keys(args.tab).sort()).toEqual(["database", "target"]);
   }
 });
 
@@ -46,11 +51,12 @@ test("the truncate / drop commands always send the database the dialog opened on
   const action: TableAction = { kind: "drop", cascade: false };
   for (const database of ["app", null]) {
     invoke.mockClear();
-    await tableActionPreview("w1", database, object, action);
-    await tableActionApply("w1", database, object, action, true, approved);
+    await tableActionPreview("w1", database, "t1", object, action);
+    await tableActionApply("w1", database, "t1", object, action, true, "srv/1", approved);
+    const tab = { database, target: "t1" };
     expect(invoke.mock.calls).toEqual([
-      ["table_action_preview", { workspaceId: "w1", database, object, action }],
-      ["table_action_apply", { workspaceId: "w1", database, object, action, confirmed: true, approved }],
+      ["table_action_preview", { workspaceId: "w1", tab, object, action }],
+      ["table_action_apply", { workspaceId: "w1", tab, object, action, confirmed: true, identity: "srv/1", approved }],
     ]);
   }
 });

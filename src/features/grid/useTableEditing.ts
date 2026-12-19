@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import type { EditValue, ObjectRef, ResultSet } from "../../lib/types";
-import { usePendingChanges } from "../../stores/pendingChanges";
+import { noteTableIdentity, usePendingChanges } from "../../stores/pendingChanges";
 import { effectiveShortcut } from "../../lib/keymap";
 import { useSettings } from "../../stores/settings";
 import { useTabDatabaseLock } from "../../stores/workspaces";
@@ -13,6 +13,7 @@ import { cellText, engineReason, type GridCaps, gridEditingOn, insertValuesOf, p
 import type { MenuItem } from "./GridContextMenu";
 import { blockAt, type CellBlock } from "./gridSelection";
 import { useTableInfo } from "./useTableInfo";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 /**
  * A display row by identity (display indexes move with inserts, reloads and pages): an
@@ -76,6 +77,14 @@ interface Args {
  */
 export function useTableEditing({ workspaceId, tabId, object, result, reload, caps }: Args) {
   const { info, error: infoError } = useTableInfo(workspaceId, object);
+  // Which table the rows on screen belong to (#791): the identity read with this page, just
+  // before its rows. The first change made on it binds it. Noted in the commit that shows the
+  // page (#923): a passive effect runs later, and a change made in between (the grid's own
+  // effects, a click right after the paint) bound no identity, so its commit was refused.
+  useLayoutEffect(() => {
+    noteTableIdentity(tabId, object, result?.tableIdentity ?? null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tabId, object.schema, object.name, result]);
   const pending = usePendingChanges((s) => s.tabs[tabId]);
   const count = usePendingChanges((s) => s.count(tabId));
   const rowCount = usePendingChanges((s) => s.rowCount(tabId));
@@ -152,7 +161,7 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload, ca
   );
   // The latest model, page and row ids, for actions resolving a record captured earlier.
   const latest = useRef({ model, result, rowIds });
-  latest.current = { model, result, rowIds };
+  useSyncRef(latest, { model, result, rowIds });
   const rowSignature = result ? `${pageId(result)}|${locked ? 1 : 0}|${rowIds.join("\u0000")}` : "";
 
   const store = usePendingChanges.getState;

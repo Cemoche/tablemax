@@ -62,18 +62,20 @@ pub fn open_filters() -> &'static [DialogFilter] {
 }
 
 /// Names Windows keeps for devices, whatever their extension (`CON.csv` is the console).
-/// Windows also reserves the superscript forms (`COM¹`, `LPT³`…).
-const WINDOWS_DEVICES: [&str; 28] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "COM¹",
-    "COM²", "COM³", "LPT¹", "LPT²", "LPT³",
+/// Windows also reserves the superscript forms (`COM¹`, `LPT³`…) and, in Microsoft's naming
+/// rules, `COM0` and `LPT0`; `CONIN$` and `CONOUT$` are the console's handles, kept out as a
+/// conservative choice.
+const WINDOWS_DEVICES: [&str; 32] = [
+    "CON", "PRN", "AUX", "NUL", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+    "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
+    "LPT9", "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³", "CONIN$", "CONOUT$",
 ];
 
 /// The file name the save dialog proposes for `stem` (a table name, …): characters that
 /// are not allowed in a file name on some system (`/ \ : * ? " < > |`, controls) and a
 /// leading dot (a hidden file) become `_`; format characters (bidirectional overrides such
 /// as U+202E, which would show the name in another order, zero-width characters) are left
-/// out; a name Windows keeps for a device (`CON`, `NUL`, `COM1`…, `LPT9`, also before a
+/// out; a name Windows keeps for a device (`CON`, `NUL`, `COM0`…`COM9`, `LPT0`…`LPT9`, `CONIN$`, `CONOUT$`, also before a
 /// dot) gets a leading `_`. At most [`MAX_NAME_CHARS`] characters and [`MAX_NAME_BYTES`]
 /// bytes, then the extension of `kind`. An empty stem gives `export`.
 pub fn suggested_name(stem: &str, kind: SaveKind) -> String {
@@ -155,7 +157,7 @@ async fn save_dialog(
     let dialog = dialog.set_file_name(suggested_name(stem, kind));
     let picked = tokio::task::spawn_blocking(move || dialog.blocking_save_file())
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
+        .map_err(AppError::from)?;
     into_path(picked)
 }
 
@@ -168,7 +170,7 @@ pub async fn pick_open(app: &AppHandle) -> AppResult<Option<PathBuf>> {
     }
     let picked = tokio::task::spawn_blocking(move || dialog.blocking_pick_file())
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
+        .map_err(AppError::from)?;
     into_path(picked)
 }
 
@@ -209,6 +211,13 @@ mod tests {
                 format!("_{device}.backup.sql")
             );
         }
+        for device in ["COM0", "lpt0", "CONIN$", "conout$"] {
+            assert_eq!(
+                suggested_name(device, SaveKind::Csv),
+                format!("_{device}.csv")
+            );
+        }
+        assert_eq!(suggested_name("COM0.x", SaveKind::Csv), "_COM0.x.csv");
         assert_eq!(suggested_name("CONSOLE", SaveKind::Csv), "CONSOLE.csv");
         assert_eq!(suggested_name("COM10", SaveKind::Csv), "COM10.csv");
         let long = "é".repeat(200);

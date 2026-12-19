@@ -825,6 +825,66 @@ async fn a_plan_for_another_table_is_refused_before_anything_is_sent() {
     }
 }
 
+/// #606: a typed type or default holding a column option the plan never writes (`FIRST`,
+/// `REFERENCES … ON DELETE CASCADE`, `CHECK`) is refused by the preview with the reason
+/// the commit's guard gives, never shown and then refused at commit. Inside a string they
+/// are text: the commit runs exactly the SQL the preview showed.
+#[tokio::test]
+async fn preview_refuses_what_the_commit_guard_refuses() {
+    const OPTION: &str = "a structure commit holds an option the plan never writes";
+    for (url, kind) in targets() {
+        let fx = fixture(&url, kind).await;
+        fx.run("CREATE TABLE t (id int PRIMARY KEY, a int)").await;
+        fx.run("CREATE TABLE p (id int PRIMARY KEY)").await;
+        let before = fx.show("t").await;
+        let ctx = fx.context("t").await;
+        let t = format!("`{}`.`t`", fx.db);
+        let cases = [
+            (
+                add("n", "int FIRST", ColumnDefault::None),
+                "type",
+                format!("ALTER TABLE {t} ADD COLUMN `n` int FIRST NULL"),
+            ),
+            (
+                add("n", "int REFERENCES p (id) ON DELETE CASCADE", ColumnDefault::None),
+                "type",
+                format!("ALTER TABLE {t} ADD COLUMN `n` int REFERENCES p (id) ON DELETE CASCADE NULL"),
+            ),
+            (
+                add("n", "int", expr("0 CHECK (1 > 0)")),
+                "default",
+                format!("ALTER TABLE {t} ADD COLUMN `n` int NULL DEFAULT 0 CHECK (1 > 0)"),
+            ),
+        ];
+        for (op, what, sql) in cases {
+            let e = ddl::plan(&ctx, std::slice::from_ref(&op)).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{kind:?} {op:?}");
+            assert_eq!(e.message, format!("change 0: {what}: {OPTION}"), "{kind:?}");
+            let plan = DdlPlan {
+                statements: vec![sql.clone()],
+                transactional: false,
+                notes: vec![],
+                rebuild: false,
+            };
+            assert_refused(fx.s.apply_ddl(&ctx, &plan).await, OPTION, &sql);
+        }
+        assert_eq!(fx.show("t").await, before, "{kind:?}");
+        // The same words as text: previewed, then run as previewed.
+        let ops = [add("n", "varchar(40)", expr("'FIRST CHECK CASCADE'"))];
+        let (_, preview) = fx.plan("t", &ops).await;
+        let (ctx, plan) = fx.plan("t", &ops).await;
+        assert_eq!(plan.statements, preview.statements, "{kind:?}");
+        let out = fx.s.apply_ddl(&ctx, &plan).await.unwrap();
+        assert!(out.applied && out.error.is_none(), "{kind:?}: {out:?}");
+        fx.run("INSERT INTO t (id) VALUES (1)").await;
+        assert_eq!(
+            text(&fx.value("SELECT n FROM t").await),
+            "FIRST CHECK CASCADE",
+            "{kind:?}"
+        );
+    }
+}
+
 /// Several statements run only when the plan says they are not all or nothing; statement
 /// k failing after k applied is a partial outcome, never "nothing written".
 #[tokio::test]
@@ -1318,5 +1378,201 @@ async fn views_are_refused() {
         assert!(e.message.contains("is a view"), "{kind:?} {e:?}");
         let (_, plan) = fx.plan("t", &[alter("a", comment("k"))]).await;
         assert_refused(fx.s.apply_ddl(&view, &plan).await, "only a table can be altered", "view");
+    }
+}
+
+/// Issue #668: InnoDB needs an index on both sides of a foreign key (the referencing
+/// columns, the referenced ones), first columns in key order, no prefix length, and refuses
+/// `DROP INDEX` of the last index that can serve. The table info names the key of the only
+/// such index (`IndexInfo.owner`, `ForeignKey`), whichever table or database the key is in,
+/// and the structure editor refuses that drop before anything is sent. An index another one
+/// can replace is not marked and is dropped; when a commit drops both, the server refuses
+/// it and the outcome says so, nothing applied. A plain index is not marked.
+#[tokio::test]
+async fn an_index_a_foreign_key_needs_is_named_and_kept() {
+    use tablemax_lib::driver::meta::{IndexOwner, IndexOwnerKind};
+    for (url, kind) in targets() {
+        let fx = fixture(&url, kind).await;
+        let other = unique_schema();
+        let _drop_other = DropDb {
+            params: params_from_url(&url, kind),
+            name: other.clone(),
+        };
+        fx.run(&format!("CREATE DATABASE `{other}`")).await;
+        for sql in [
+            "CREATE TABLE p (id int PRIMARY KEY, code int, a int, b int, s varchar(20), \
+             note int, UNIQUE KEY uc (code), UNIQUE KEY uab (a, b), UNIQUE KEY us (s), \
+             KEY plain (note))",
+            // The referencing index InnoDB creates takes the constraint's name.
+            "CREATE TABLE c (id int PRIMARY KEY, pcode int, x int, \
+             CONSTRAINT fk_c FOREIGN KEY (pcode) REFERENCES p (code))",
+            // Two indexes can serve: neither is needed alone.
+            "CREATE TABLE c2 (id int PRIMARY KEY, pcode int, x int, KEY k1 (pcode), \
+             KEY k2 (pcode, x), CONSTRAINT fk_c2 FOREIGN KEY (pcode) REFERENCES p (code))",
+            // A prefix index cannot serve: the full index is needed.
+            "CREATE TABLE c3 (id int PRIMARY KEY, s varchar(20), KEY ks (s(5)), \
+             CONSTRAINT fk_c3 FOREIGN KEY (s) REFERENCES p (s))",
+            "CREATE TABLE tree (id int PRIMARY KEY, code int, parent int, UNIQUE KEY ucode (code), \
+             CONSTRAINT fk_tree FOREIGN KEY (parent) REFERENCES tree (code))",
+            // A referenced key beside a longer index that starts with it: MariaDB uses the
+            // longer one, MySQL 8.4 (`restrict_fk_on_non_standard_key`) only a whole UNIQUE key.
+            "CREATE TABLE p2 (id int PRIMARY KEY, code int, a int, UNIQUE KEY uc2 (code), \
+             KEY kca (code, a))",
+            "CREATE TABLE c4 (id int PRIMARY KEY, pcode int, \
+             CONSTRAINT fk_c4 FOREIGN KEY (pcode) REFERENCES p2 (code))",
+        ] {
+            fx.run(sql).await;
+        }
+        fx.run(&format!(
+            "CREATE TABLE `{other}`.cx (id int PRIMARY KEY, a int, b int, \
+             CONSTRAINT fk_x FOREIGN KEY (a, b) REFERENCES `{}`.p (a, b))",
+            fx.db
+        ))
+        .await;
+        let owner = |db: Option<&str>, t: Option<&str>, c: &str| {
+            Some(IndexOwner {
+                kind: IndexOwnerKind::ForeignKey,
+                name: c.into(),
+                table: t.map(|t| ObjectRef {
+                    schema: Some(db.unwrap_or(&fx.db).to_string()),
+                    name: t.into(),
+                }),
+            })
+        };
+        let of = |info: &tablemax_lib::driver::meta::TableInfo, n: &str| {
+            info.indexes
+                .iter()
+                .find(|i| i.name == n)
+                .unwrap_or_else(|| panic!("{kind:?}: no index {n}: {info:?}"))
+                .owner
+                .clone()
+        };
+        let p = fx.admin.table_info(&fx.obj("p")).await.unwrap();
+        assert_eq!(of(&p, "uc"), owner(None, Some("c"), "fk_c"), "{kind:?}");
+        // A key of another database: MySQL reads it from its data dictionary; MariaDB
+        // would open every table of the server for it, so it is left to the server there.
+        let uab = if fx.mariadb() { None } else { owner(Some(&other), Some("cx"), "fk_x") };
+        assert_eq!(of(&p, "uab"), uab, "{kind:?}");
+        assert_eq!(of(&p, "us"), owner(None, Some("c3"), "fk_c3"), "{kind:?}");
+        assert_eq!(of(&p, "plain"), None, "{kind:?}");
+        let c = fx.admin.table_info(&fx.obj("c")).await.unwrap();
+        assert_eq!(of(&c, "fk_c"), owner(None, None, "fk_c"), "{kind:?}");
+        let c2 = fx.admin.table_info(&fx.obj("c2")).await.unwrap();
+        assert_eq!((of(&c2, "k1"), of(&c2, "k2")), (None, None), "{kind:?}");
+        let c3 = fx.admin.table_info(&fx.obj("c3")).await.unwrap();
+        assert_eq!(of(&c3, "fk_c3"), owner(None, None, "fk_c3"), "{kind:?}");
+        assert_eq!(of(&c3, "ks"), None, "{kind:?}");
+        let p2 = fx.admin.table_info(&fx.obj("p2")).await.unwrap();
+        let mysql = !fx.mariadb();
+        let uc2 = if mysql { owner(None, Some("c4"), "fk_c4") } else { None };
+        assert_eq!(of(&p2, "uc2"), uc2, "{kind:?}");
+        assert_eq!(of(&p2, "kca"), None, "{kind:?}");
+        let tree = fx.admin.table_info(&fx.obj("tree")).await.unwrap();
+        assert_eq!(of(&tree, "ucode"), owner(None, None, "fk_tree"), "{kind:?}");
+        assert_eq!(of(&tree, "fk_tree"), owner(None, None, "fk_tree"), "{kind:?}");
+
+        // Refused before anything is sent, naming the key and its table.
+        let drop = |n: &str| AlterOp::DropIndex { name: n.into() };
+        for (table, index, why) in [
+            ("p", "uc", "is needed by the foreign key \"fk_c\" of table \"c\"".to_string()),
+            ("c", "fk_c", "is needed by the foreign key \"fk_c\" of this table".to_string()),
+            ("tree", "ucode", "is needed by the foreign key \"fk_tree\" of this table".to_string()),
+        ] {
+            let ctx = fx.context(table).await;
+            let e = ddl::plan(&ctx, &[drop(index)]).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid, "{kind:?}");
+            assert_eq!(e.message, format!("change 0: index \"{index}\" {why}"), "{kind:?}");
+        }
+
+        // The other database's key: refused here on MySQL, by the server on MariaDB (1553,
+        // reported as the server says it, nothing applied).
+        if fx.mariadb() {
+            let out = fx.commit("p", &[drop("uab")]).await;
+            assert!(!out.applied && out.committed == 0, "{kind:?}: {out:?}");
+            let e = out.error.expect("the server's refusal");
+            assert_eq!(e.kind, ErrorKind::Query, "{kind:?}: {e:?}");
+            assert!(e.message.contains("uab"), "{kind:?}: {e:?}");
+            assert!(fx.show("p").await.contains("UNIQUE KEY `uab`"));
+        } else {
+            let e = ddl::plan(&fx.context("p").await, &[drop("uab")]).unwrap_err();
+            assert_eq!(
+                e.message,
+                format!(
+                    "change 0: index \"uab\" is needed by the foreign key \"fk_x\" of table \
+                     \"{other}\".\"cx\""
+                )
+            );
+        }
+
+        // Both replaceable indexes in one commit: the server refuses, said as it says it.
+        let out = fx.commit("c2", &[drop("k1"), drop("k2")]).await;
+        assert!(!out.applied && out.committed == 0, "{kind:?}: {out:?}");
+        let e = out.error.expect("the server's refusal");
+        assert_eq!(e.kind, ErrorKind::Query, "{kind:?}: {e:?}");
+        assert!(e.message.contains("k1") || e.message.contains("k2"), "{kind:?}: {e:?}");
+        let show = fx.show("c2").await;
+        assert!(show.contains("KEY `k1`") && show.contains("KEY `k2`"), "{show}");
+        // One of them goes; the other is then the one the key needs.
+        fx.applied("c2", &[drop("k1")]).await;
+        let c2 = fx.admin.table_info(&fx.obj("c2")).await.unwrap();
+        assert_eq!(of(&c2, "k2"), owner(None, None, "fk_c2"), "{kind:?}");
+        // A plain index goes.
+        fx.applied("p", &[drop("plain")]).await;
+        // MariaDB takes the drop of uc2 (kca serves); MySQL would refuse it, and so do we.
+        if mysql {
+            let e = ddl::plan(&fx.context("p2").await, &[drop("uc2")]).unwrap_err();
+            assert_eq!(
+                e.message,
+                "change 0: index \"uc2\" is needed by the foreign key \"fk_c4\" of table \"c4\""
+            );
+        } else {
+            fx.applied("p2", &[drop("uc2")]).await;
+        }
+    }
+}
+
+/// What a second `table_info` of a table sends on MySQL: the object's kind, its columns,
+/// its indexes, what needs them (issue #668), its foreign keys.
+const TABLE_OPEN_STATEMENTS: i64 = 5;
+
+/// Issue #668: a table open (`table_info`, the grid's read) sends a fixed number of
+/// statements, the foreign key read included, whatever the number of keys and indexes: one
+/// more than before #668, never one per index or per key. Counted with the session's
+/// `Questions` on a second open (the first one also fills the session's caches).
+#[tokio::test]
+async fn a_table_open_sends_a_fixed_number_of_statements() {
+    for (url, kind) in targets() {
+        let fx = fixture(&url, kind).await;
+        fx.run("CREATE TABLE p (id int PRIMARY KEY, code int, UNIQUE KEY uc (code), KEY k1 (id, code))")
+            .await;
+        fx.run("CREATE TABLE c (id int PRIMARY KEY, a int, b int, \
+                CONSTRAINT f1 FOREIGN KEY (a) REFERENCES p (code), \
+                CONSTRAINT f2 FOREIGN KEY (b) REFERENCES p (code))")
+            .await;
+        let questions = async || {
+            let rs = fx
+                .admin
+                .query_full(&Statement {
+                    sql: "SHOW SESSION STATUS LIKE 'Questions'".into(),
+                    params: vec![],
+                })
+                .await
+                .unwrap();
+            text(&rs.rows[0][1]).parse::<i64>().unwrap()
+        };
+        // What reading the counter itself adds, measured the same way.
+        let a = questions().await;
+        let overhead = questions().await - a;
+        let mut sent = Vec::new();
+        for table in ["p", "c", "p"] {
+            fx.admin.table_info(&fx.obj(table)).await.unwrap();
+            let before = questions().await;
+            fx.admin.table_info(&fx.obj(table)).await.unwrap();
+            sent.push(questions().await - before - overhead);
+        }
+        // The same count for a referenced table and a referencing one, pinned as the
+        // server counts it (MariaDB also reads its JSON checks in `columns_of`, yet its
+        // `Questions` gives the same number: pinned as measured, not derived).
+        assert_eq!(sent, vec![TABLE_OPEN_STATEMENTS; 3], "{kind:?}");
     }
 }

@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import { type MenuActionId, onMenuAction } from "./macosMenu";
 import { isModalOpen } from "./shortcuts";
+import { useSyncRef } from "./useSyncRef";
 
 /**
  * Runs the handler of each action the macOS menu asks for (`onMenuAction`), as the action's
@@ -10,7 +11,7 @@ import { isModalOpen } from "./shortcuts";
  */
 export function useMenuActions(handlers: Record<MenuActionId, () => void>): void {
   const latest = useRef(handlers);
-  latest.current = handlers;
+  useSyncRef(latest, handlers);
   useEffect(() => {
     let live = true;
     let stop: (() => void) | undefined;

@@ -3,14 +3,13 @@ import { useEffectiveShortcut } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
 import { tip, tipIfCut } from "../../lib/tooltip";
-import type { SchemaGraph } from "../../lib/types";
 import { useChrome } from "../../stores/chrome";
 import { diagramLayoutKey, pointsOf, sizesOfLayout, useDiagramLayouts } from "../../stores/diagramLayouts";
 import { DEFAULT_DIAGRAM_VIEW, useDiagramViews } from "../../stores/diagramViews";
 import { type Tab, type Workspace, capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
 import { focusActiveTab } from "../workspace/focusActiveTab";
 import { usePaneFocused } from "../workspace/paneContext";
-import { DiagramCanvas, type DiagramCanvasHandle } from "./DiagramCanvas";
+import { DiagramCanvas, type DiagramCanvasHandle, ZOOM_STEP } from "./DiagramCanvas";
 import { DiagramPanel, nodeLabel, PanelToggle } from "./DiagramPanel";
 import { matchesOf, neighbourModel, nodesById, relationsOf } from "./find";
 import { FindField, NeighboursControls } from "./FindField";
@@ -18,10 +17,10 @@ import { useDiagramTheme } from "./diagramTheme";
 import { DiagramToolbar } from "./DiagramToolbar";
 import { ExportMenu, exportFileName } from "./ExportMenu";
 import { type DrawState, IDLE_STATE, safeLabel } from "./draw";
-import { buildModel } from "./model";
 import { buildScene } from "./scene";
 import type { DiagramModel, DiagramNode, Point, Viewport } from "./types";
 import { type SavedPlaces, useDiagramLayout } from "./useDiagramLayout";
+import { useDiagramModel } from "./useDiagramModel";
 import { useSchemaGraph } from "./useSchemaGraph";
 
 const S = strings.diagram.tab;
@@ -34,8 +33,8 @@ export type DiagramTabData = Extract<Tab, { kind: "diagram" }>;
 const button =
   "rounded-sm border border-border px-3 py-1 hover:bg-surface-2 outline-none focus-visible:focus-ring";
 
-/** The factor of the toolbar's zoom buttons (and of Task 12's + and - keys). */
-export const ZOOM_STEP = 1.25;
+/** The factor of the toolbar's zoom buttons (and of the canvas's + and - keys). */
+export { ZOOM_STEP };
 /** The zoom level is said this long after it last changed (not on every wheel tick). */
 const ANNOUNCE_MS = 400;
 
@@ -67,22 +66,6 @@ export function DiagramTab({ workspace, tab }: { workspace: Workspace; tab: Diag
       schema={tab.schema}
     />
   );
-}
-
-const models = new WeakMap<SchemaGraph, { all?: DiagramModel; keys?: DiagramModel }>();
-
-/**
- * The model of a graph read, made once per graph and "Keys only" choice: the same object when
- * the tab is shown again (the graph is kept per tab), so its layout is found again too.
- */
-export function modelOf(graph: SchemaGraph, keysOnly: boolean): DiagramModel {
-  let entry = models.get(graph);
-  if (!entry) {
-    entry = {};
-    models.set(graph, entry);
-  }
-  if (keysOnly) return (entry.keys ??= buildModel(graph, { keysOnly: true }));
-  return (entry.all ??= buildModel(graph, { keysOnly: false }));
 }
 
 /** A table of `m` by id, as the panel names it. */
@@ -138,7 +121,9 @@ function SchemaDiagram({
 
   const graph = !read.loading && !read.error && !read.cancelled ? read.graph : null;
   const empty = graph !== null && graph.tables.length === 0;
-  const fullModel = useMemo(() => (graph && !empty ? modelOf(graph, keysOnly) : null), [graph, empty, keysOnly]);
+  // Built in slices at the caps (#800): null meanwhile, the tab says "Laying out…".
+  const built = useDiagramModel(graph && !empty ? graph : null, keysOnly);
+  const fullModel = built.model;
   // The neighbours view (Task 11): its own model, kept per model, focus and depth (so its layout
   // is found again), laid out by itself and never saved. A focus the model does not have
   // (a table dropped since) shows every table.
@@ -174,9 +159,9 @@ function SchemaDiagram({
           ? "reading"
           : empty
             ? "empty"
-            : layout.failed
+            : layout.failed || built.failed
               ? "layoutFailed"
-              : layout.cancelled
+              : layout.cancelled || built.cancelled
                 ? "layoutCancelled"
                 : scene
                   ? "ready"
@@ -310,6 +295,8 @@ function SchemaDiagram({
     },
     [fullModel, openTableTab, workspaceId],
   );
+  /** A letter typed on the canvas: the find field takes it, and the focus. */
+  const onFind = useCallback((text: string) => useDiagramViews.getState().requestFind(tabId, text), [tabId]);
   const onNeighbours = useCallback((id: string) => useDiagramViews.getState().focusTable(tabId, id, true), [tabId]);
   const onToggleNeighbours = useCallback(() => {
     const v = useDiagramViews.getState().getView(tabId);
@@ -391,7 +378,7 @@ function SchemaDiagram({
 
   const ready = phase === "ready";
   const counts = graph ? S.counts(graph.tables.length, graph.links.length) : "";
-  const label = graph ? strings.diagram.scene.canvasLabel(graph.tables.length, graph.links.length) : "";
+  const label = graph ? strings.diagram.keyboard.area(safeLabel(schema), graph.tables.length, graph.links.length) : "";
   const status =
     phase === "reading"
       ? S.reading
@@ -419,9 +406,9 @@ function SchemaDiagram({
     phase === "reading"
       ? { label: S.cancel, run: read.cancel }
       : phase === "laying"
-        ? { label: S.cancel, run: layout.cancel }
+        ? { label: S.cancel, run: built.building ? built.cancel : layout.cancel }
         : phase === "layoutFailed" || phase === "layoutCancelled"
-          ? { label: S.retry, run: layout.retry }
+          ? { label: S.retry, run: built.failed || built.cancelled ? built.retry : layout.retry }
           : phase === "empty"
             ? { label: S.reload, run: read.retry }
             : { label: S.retry, run: read.retry };
@@ -520,6 +507,7 @@ function SchemaDiagram({
             onMove={onMove}
             onMoveEnd={onMoveEnd}
             onViewport={onViewport}
+            onFind={onFind}
           />
          </div>
           {panelShown && (

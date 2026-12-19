@@ -436,6 +436,7 @@ test("the widgets only ever use the board commands: an inventory of the backend 
     connectionId: "c1",
     dialect: "postgres" as const,
     serverVersion: "16",
+    target: "server-1",
     database: "other",
     capabilities: BOARDS,
   };
@@ -690,6 +691,7 @@ test("a database switch asks for the confirmation again: a text confirmed on one
     connectionId: "c1",
     dialect: "postgres",
     serverVersion: "16",
+    target: "server-1",
     database: "other",
     capabilities: BOARDS,
   });
@@ -760,6 +762,7 @@ test("a database switch while the board tab is in the background closes its sess
     connectionId: "c1",
     dialect: "postgres",
     serverVersion: "16",
+    target: "server-1",
     database: "other",
     capabilities: BOARDS,
   });

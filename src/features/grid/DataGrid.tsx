@@ -19,12 +19,13 @@ import {
   sprites,
 } from "@glideapps/glide-data-grid";
 import "@glideapps/glide-data-grid/dist/index.css";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { toTsv } from "../../lib/copyFormats";
-import { type KeymapActionId, effectiveShortcuts } from "../../lib/keymap";
-import { isModKey } from "../../lib/platform";
+import { type KeymapActionId, effectiveShortcuts, isGridShortcut } from "../../lib/keymap";
+import { isMac, isModKey } from "../../lib/platform";
 import { matchCombination, typesCharacter } from "../../lib/shortcuts";
 import { strings } from "../../lib/strings";
+import { onModalOpen } from "../../lib/useModalFocus";
 import type { CellValue, ResultSet, SortDir } from "../../lib/types";
 import { useGridViews } from "../../stores/gridViews";
 import { useSettings } from "../../stores/settings";
@@ -59,6 +60,7 @@ import { QuickLook } from "./QuickLook";
 import { PREVIEW_CHARS, copyRefusal } from "./fullCopy";
 import { isTruncated } from "./editing";
 import { NOTICE_MS } from "./useSelectionCopy";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 /** Spec §5.2 at 100 %: rows 26 (they grow with a larger data font), header 30, numbers 46 (wider for long numbers: rowNumberWidth). */
 const MIN_ROW_HEIGHT = 26;
@@ -291,7 +293,7 @@ export function DataGrid({
   const { theme, muted: mutedOverride, edit: editThemes, rows: rowThemes, rowNumbers } = g;
   const keymap = useSettings((s) => s.settings.keymap);
   const keymapRef = useRef(keymap);
-  keymapRef.current = keymap;
+  useSyncRef(keymapRef, keymap);
   const names = useMemo(() => data.columns.map((c) => c.name), [data.columns]);
   const keys = useMemo(() => columnKeys(names), [names]);
   const { layout, update: updateLayout, reset: resetLayout } = useColumnLayout(layoutKey, keys);
@@ -301,29 +303,33 @@ export function DataGrid({
     [layout.order, layout.hidden, keys],
   );
   const shownRef = useRef(shownCols);
-  shownRef.current = shownCols;
+  useSyncRef(shownRef, shownCols);
   /** The data column shown at display column `col`. */
   const dataCol = useCallback((col: number) => shownRef.current[col] ?? col, []);
 
   const editingRef = useRef(editing);
-  editingRef.current = editing;
+  useSyncRef(editingRef, editing);
   /** The cell menu: the table grid's (editing), else a read-only grid's own. */
   const menuRef = useRef<((row: number, col: number | null, x: number, y: number, s: CellBlock | null) => void) | null>(
     null,
   );
-  menuRef.current =
+  useSyncRef(
+    menuRef,
     editing?.onContextMenu ??
-    (onContextMenu ? (row, col, x, y, s) => onContextMenu(row, col, x, y, s, shownRef.current) : null);
+      (onContextMenu ? (row, col, x, y, s) => onContextMenu(row, col, x, y, s, shownRef.current) : null),
+  );
   /** The cell last activated (Alt+Enter / double click): the one the editor opens on (display col). */
   const activated = useRef<Item | null>(null);
   /** Cancels the open cell editor (set while one is open). */
   const closeEditor = useRef<(() => void) | null>(null);
+  /** Commits what the open cell editor holds, as Glide's press outside the editor does (#743). */
+  const commitEditor = useRef<(() => void) | null>(null);
   /** The record and (data) column the open editor edits (captured when it opened). */
   const editorTarget = useRef<{ id: string | null; col: number } | null>(null);
   /** Controlled: reports the selected row and follows the selected record (table grids). */
   const [selection, setSelection] = useState<GridSelection>(EMPTY_SELECTION);
   const selectionRef = useRef(selection);
-  selectionRef.current = selection;
+  useSyncRef(selectionRef, selection);
   /** Where Shift+click on a row number extends from. */
   const anchor = useRef<number | null>(null);
   const gridRef = useRef<DataEditorRef>(null);
@@ -338,8 +344,12 @@ export function DataGrid({
   if (!editing && selectionData !== data) {
     setSelectionData(data);
     setSelection(EMPTY_SELECTION);
-    anchor.current = null;
   }
+  // The anchor goes with the selection, once the reset above is committed. A layout effect: a
+  // passive one could run a task after an async commit, and a Shift+click would extend from the old anchor.
+  useLayoutEffect(() => {
+    anchor.current = null;
+  }, [selectionData]);
   const [headerMenu, setHeaderMenu] = useState<{ col: number; x: number; y: number } | null>(null);
   const [quickLook, setQuickLook] = useState<{ row: number; col: number } | null>(null);
   /** A column border is being dragged (Glide's resize start … end). */
@@ -354,6 +364,25 @@ export function DataGrid({
     shown.current = { data, signature };
     closeEditor.current?.();
   }, [data, signature]);
+
+  // A dialog opening (Open anything, Settings…) closes an open cell editor the way a press
+  // outside it does (Glide's own path: the typed text is committed into the pending changes,
+  // never lost). Glide draws the editor in a portal above every layer, so it would stay over
+  // the dialog. Glide refocuses the grid when it closes: the focus the dialog already holds
+  // is put back once it is done.
+  useEffect(
+    () =>
+      onModalOpen(() => {
+        const commit = commitEditor.current;
+        if (!commit) return;
+        const held = document.activeElement;
+        commit();
+        setTimeout(() => {
+          if (held instanceof HTMLElement && held.isConnected && held.closest('[aria-modal="true"]')) held.focus();
+        }, 0);
+      }),
+    [],
+  );
 
   // Widths from the loaded page (not its pending edits: the columns do not jump while typing),
   // measured again once the data font changed or loaded.
@@ -402,7 +431,7 @@ export function DataGrid({
     gridRef.current?.focus();
   }, [focusRequest]);
   const onSelectedRowsRef = useRef(onSelectedRows);
-  onSelectedRowsRef.current = onSelectedRows;
+  useSyncRef(onSelectedRowsRef, onSelectedRows);
   useEffect(() => onSelectedRowsRef.current?.(highlighted.size), [highlighted.size]);
   // Row numbers drawn by our marker renderer (right-aligned, interface font, #102); it reads
   // the selection and colours of the last render.
@@ -416,14 +445,14 @@ export function DataGrid({
     failed: () => false,
     failedText: "",
   });
-  rowNumberStyle.current = {
+  useSyncRef(rowNumberStyle, {
     selected: (row) => highlighted.has(row),
     // A failed row's number is red (#129): its one cue on an inserted or deleted row.
     failed: (row) => (editing?.model.rowError(row) ?? null) !== null,
     // New rows are not counted: the loaded rows keep their numbers on the page.
     number: editing?.model.rowNumber,
     ...rowNumbers,
-  };
+  });
   const renderers = useMemo(() => gridRenderers(() => rowNumberStyle.current), []);
   // What Glide's DataEditor adds to its core, which takes no other renderers.
   const imageWindowLoader = useMemo(() => new ImageWindowLoaderImpl(), []);
@@ -562,7 +591,9 @@ export function DataGrid({
       const Editor: ProvideEditorComponent<GridCell> = (p) => {
         const value = p.value as TextCell;
         const finish = useRef(p.onFinishedEditing);
-        finish.current = p.onFinishedEditing;
+        useSyncRef(finish, p.onFinishedEditing);
+        /** The value as last typed (null until the first keystroke). */
+        const typed = useRef<GridCell | null>(null);
         // A typed character replaces the value: nothing to load then.
         const load =
           p.initialValue === undefined && at && ed.model.cell(at[1], col).truncated
@@ -572,14 +603,19 @@ export function DataGrid({
           <CellEditorOverlay
             value={value.data}
             load={load}
-            onChange={(text) => p.onChange({ ...value, data: text })}
+            onChange={(text) => {
+              typed.current = { ...value, data: text };
+              p.onChange({ ...value, data: text });
+            }}
             onMount={() => {
               const target = at ? { id: ed.rowIdAt(at[1]), col } : null;
               editorTarget.current = target;
               closeEditor.current = () => finish.current(undefined);
+              commitEditor.current = () => finish.current(typed.current ?? undefined);
               editingRef.current?.onEditorOpen(true);
               return () => {
                 closeEditor.current = null;
+                commitEditor.current = null;
                 editingRef.current?.onEditorOpen(false);
                 // After Glide reported the edit (if any) for this editor.
                 setTimeout(() => {
@@ -596,7 +632,7 @@ export function DataGrid({
   );
 
   const onSelectionChangeRef = useRef(onSelectionChange);
-  onSelectionChangeRef.current = onSelectionChange;
+  useSyncRef(onSelectionChangeRef, onSelectionChange);
   useEffect(() => onSelectionChangeRef.current?.(), [selection]);
 
   const select = (s: GridSelection) => {
@@ -674,7 +710,7 @@ export function DataGrid({
     void writeTsv();
   };
   const copyCellsRef = useRef(copyCells);
-  copyCellsRef.current = copyCells;
+  useSyncRef(copyCellsRef, copyCells);
 
   // The keys of an action, auto-repeats included (a held key is swallowed, not repeated).
   const isAction = (id: KeymapActionId, e: GridKeyEventArgs) =>
@@ -697,9 +733,16 @@ export function DataGrid({
     };
     // Glide starts a cell edit with any printable key typed without Ctrl / Cmd, Alt+F's "f"
     // or Ctrl+Alt+F taken for AltGr included (#102): only a character meant as text does.
-    // The key still reaches the window's shortcuts.
+    // Nor a character of a bound shortcut (#378): macOS's Option+letter types one ("@" for
+    // Option+L on a German layout), but bound to an action it runs that action instead. An
+    // AltGr character off macOS stays text. The key still reaches the window's shortcuts
+    // (Glide stops it only when it starts an edit). Glide calls this only while no cell
+    // editor is open: in the editor, Option characters are typed as usual.
     const raw = e.rawEvent as unknown as KeyboardEvent | undefined;
-    if (raw && !e.ctrlKey && !e.metaKey && e.key.length === 1 && !typesCharacter(raw)) e.cancel();
+    if (raw && !e.ctrlKey && !e.metaKey && e.key.length === 1) {
+      const altGr = !isMac() && typeof raw.getModifierState === "function" && raw.getModifierState("AltGraph");
+      if (!typesCharacter(raw) || (!altGr && isGridShortcut(raw, keymapRef.current))) e.cancel();
+    }
     // The keypad's Enter is Enter too (#105, #122).
     if (plain && (code === "Enter" || code === "NumpadEnter")) {
       const cur = selectionRef.current.current?.cell;
@@ -766,7 +809,7 @@ export function DataGrid({
   // (no DOM text selected) writes nothing. The copy, if any, is written by onCopyCells.
   const wrapRef = useRef<HTMLDivElement>(null);
   const clipRef = useRef<(e: ClipboardEvent) => void>(() => {});
-  clipRef.current = (e: ClipboardEvent) => {
+  useSyncRef(clipRef, (e: ClipboardEvent) => {
     if (!wrapRef.current?.contains(document.activeElement)) return;
     const rowCount = model ? model.rows.length : data.rows.length;
     const b = copyBlock(selectionRef.current, rowCount, shownRef.current.length);
@@ -780,7 +823,7 @@ export function DataGrid({
     window.getSelection()?.removeAllRanges();
     if (onCopyCells) onCopyCells(block);
     else copyCells(block);
-  };
+  });
   useEffect(() => {
     const onClip = (e: ClipboardEvent) => clipRef.current(e);
     window.addEventListener("copy", onClip, true);

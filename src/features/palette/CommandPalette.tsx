@@ -8,6 +8,7 @@ import { isModalOpen } from "../../lib/shortcuts";
 import { strings } from "../../lib/strings";
 import type { ConnectionConfig } from "../../lib/types";
 import { useFocusTrap } from "../../lib/useModalFocus";
+import { resolveOpener } from "../../lib/useRestoreFocus";
 import { catalogKey, useCatalog } from "../../stores/catalog";
 import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
@@ -75,7 +76,8 @@ export function CommandPalette(props: Props) {
   const subRequest = useRef(0);
 
   const openPalette = (m: Mode) => {
-    returnFocus.current = document.activeElement;
+    // An open menu's item is about to vanish: its own opener is the element to come back to.
+    returnFocus.current = resolveOpener();
     setQuery("");
     setSub(null);
     setSubError(null);
@@ -250,7 +252,8 @@ function PaletteBody({
   const catalogLoading = useCatalog((s) => (key ? s.loading[key] === true : false));
   // Tab stays in the palette (the shell gives the focus back on close); mounted only while open.
   const dialogRef = useRef<HTMLDivElement>(null);
-  useFocusTrap(dialogRef);
+  // Escape is the topmost modal's, wherever the focus is: back out of a sub-list, else close.
+  useFocusTrap(dialogRef, true, () => (sub ? back() : close()));
 
   // The catalog loads once per (workspace, schema); only a connected workspace has one.
   useEffect(() => {
@@ -304,12 +307,7 @@ function PaletteBody({
   const run = (fn: () => void) => () => closeAfter(fn);
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopPropagation();
-      if (sub) back();
-      else close();
-    } else if (e.key === "Backspace" && sub && query === "") {
+    if (e.key === "Backspace" && sub && query === "") {
       e.preventDefault();
       back();
     }
@@ -454,7 +452,7 @@ function PaletteBody({
                 }}
               >
                 <span>{a.title}</span>
-                {isKeymapActionId(a.id) && (
+                {isKeymapActionId(a.id) && effectiveShortcut(a.id, keymap) !== "" && (
                   <kbd className={`font-mono ${hintClass}`}>
                     {formatShortcut(effectiveShortcut(a.id, keymap))}
                   </kbd>
@@ -475,7 +473,7 @@ function PaletteBody({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-bg/70 pt-[15vh]"
+      className="fixed inset-0 z-modal flex items-start justify-center bg-bg/70 pt-[15vh]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) close();
       }}

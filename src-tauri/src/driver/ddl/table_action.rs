@@ -374,6 +374,7 @@ mod tests {
             foreign_keys: vec![],
             row_key: None,
             has_rowid: false,
+            identity: None,
             order_key: Vec::new(),
         }
     }

@@ -4,7 +4,7 @@
 //! end) and server checks (`$currentOp` of idle cursors) as `root`. Exports run as the
 //! `documents_export` command runs them after its save dialog
 //! (`transfer::documents::start_job`), into a temporary folder.
-//! Needs `TABLEMAX_EXPERIMENTAL=mongodb` and the test stack (`scripts/test-dbs.sh env`).
+//! Needs the test stack (`scripts/test-dbs.sh env`).
 mod common;
 
 use std::path::Path;
@@ -16,7 +16,7 @@ use common::{mongo_params, mongo_reader_url, mongo_urls};
 use mongodb::bson::spec::BinarySubtype;
 use mongodb::bson::{Binary, Bson, DateTime, Decimal128, Document, doc, oid::ObjectId};
 use tablemax_lib::driver::mongo::explain::ExplainResult;
-use tablemax_lib::driver::mongo::export::{DocExportFormat, ExportScope};
+use tablemax_lib::driver::mongo::export::{DocExportFormat, ExportScope, ExportSummary};
 use tablemax_lib::driver::mongo::query::DocumentQuery;
 use tablemax_lib::driver::{self, DocumentSession, ObjectRef};
 use tablemax_lib::error::ErrorKind;
@@ -99,8 +99,9 @@ impl Scratch {
             .unwrap();
     }
 
-    /// The cursors left open on the server on this collection, by any user.
-    async fn open_cursors(&self) -> usize {
+    /// The cursors left open on the server on this collection, by any user: their
+    /// `$currentOp` entries.
+    async fn cursors(&self) -> Vec<Document> {
         let ns = format!("{DB}.{}", self.name);
         let mut cursor = self
             .client
@@ -111,23 +112,31 @@ impl Scratch {
             ])
             .await
             .unwrap();
-        let mut n = 0;
+        let mut found = Vec::new();
         while cursor.advance().await.unwrap() {
-            n += 1;
+            found.push(cursor.deserialize_current().unwrap());
         }
-        n
+        found
+    }
+
+    async fn open_cursors(&self) -> usize {
+        self.cursors().await.len()
     }
 
     /// Waits until no cursor of this collection is open (the driver kills a dropped one in
-    /// the background); panics after 10 s.
-    async fn no_cursor_left(&self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+    /// the background); panics after 10 s, naming what is left and `step`.
+    async fn no_cursor_left(&self, step: &str) {
+        let start = Instant::now();
         loop {
-            let open = self.open_cursors().await;
-            if open == 0 {
+            let open = self.cursors().await;
+            if open.is_empty() {
+                eprintln!("{step}: no cursor left after {:?}", start.elapsed());
                 return;
             }
-            assert!(Instant::now() < deadline, "{open} cursor(s) still open");
+            if start.elapsed() > Duration::from_secs(10) {
+                let seen: Vec<String> = open.iter().map(describe).collect();
+                panic!("{step}: {} cursor(s) still open: {seen:#?}", open.len());
+            }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
@@ -497,7 +506,7 @@ async fn export_json_all_streams() {
         assert_eq!(mode & 0o077, 0, "owner-only file: {mode:o}");
     }
     s.close().await.unwrap();
-    scratch.no_cursor_left().await;
+    scratch.no_cursor_left("finished export").await;
     scratch.remove().await;
 }
 
@@ -691,7 +700,7 @@ async fn export_cancel_leaves_no_file_and_no_cursor() {
     // …and dropping it (the job's cancel) closes that cursor.
     export.abort();
     let _ = export.await;
-    scratch.no_cursor_left().await;
+    scratch.no_cursor_left("aborted export").await;
 
     // Through the job: cancelled, no file, no part file, no cursor.
     let dir = tempfile::tempdir().unwrap();
@@ -729,11 +738,303 @@ async fn export_cancel_leaves_no_file_and_no_cursor() {
     let done = events.last().await;
     assert!(matches!(done, TransferEvent::Cancelled { .. }), "{done:?}");
     assert!(names(dir.path()).is_empty(), "{:?}", names(dir.path()));
-    scratch.no_cursor_left().await;
+    scratch.no_cursor_left("cancelled job").await;
 
     // The session is still usable.
     let page = s.find_page(&o, &q("{a: 1}", ""), 0, 10, &[]).await.unwrap();
     assert_eq!(page.rows.len(), 1);
     s.close().await.unwrap();
     scratch.remove().await;
+}
+
+/// The identifying fields of a `$currentOp` cursor entry, for a failure message.
+fn describe(op: &Document) -> String {
+    let pick = |k: &str| op.get(k).map(|v| v.to_string()).unwrap_or_default();
+    let cursor = op.get_document("cursor").ok();
+    let from_cursor = |k: &str| {
+        cursor
+            .and_then(|c| c.get(k))
+            .map(|v| v.to_string())
+            .unwrap_or_default()
+    };
+    format!(
+        "type {} active {} opid {} client {} appName {} users {} cursorId {} \
+         nDocsReturned {} lastAccess {} command {} originatingCommand {}",
+        pick("type"),
+        pick("active"),
+        pick("opid"),
+        pick("client"),
+        pick("appName"),
+        pick("effectiveUsers"),
+        from_cursor("cursorId"),
+        from_cursor("nDocsReturned"),
+        from_cursor("lastAccessDate"),
+        pick("command"),
+        from_cursor("originatingCommand"),
+    )
+}
+
+/// An export that stops reading (its channel is drained elsewhere) of `scratch` for `query`.
+fn spawn_export(
+    s: &Arc<dyn DocumentSession>,
+    o: &ObjectRef,
+    query: &DocumentQuery,
+) -> tokio::task::JoinHandle<tablemax_lib::error::AppResult<ExportSummary>> {
+    let (tx, mut rx) = mpsc::channel(1);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let (s, o, query) = (s.clone(), o.clone(), query.clone());
+    tokio::spawn(async move {
+        s.export(
+            &o,
+            &query,
+            ExportScope::All {},
+            &DocExportFormat::JsonRelaxed {},
+            tx,
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await
+    })
+}
+
+/// `$expr` costing the server `n` additions per document: a slow first batch.
+fn slow_query(n: u32) -> DocumentQuery {
+    q(
+        &format!(
+            "{{$expr: {{$gte: [{{$reduce: {{input: {{$range: [0, {n}]}}, initialValue: '$a', \
+             in: {{$add: ['$$value', '$$this']}}}}}}, 0]}}}}"
+        ),
+        "",
+    )
+}
+
+/// Cancelled before the driver holds its cursor (#912): there is then no cursor for the
+/// driver to kill, while the server finishes the `find` (a closed connection does not stop
+/// it) and opens the cursor anyway, left for the server's ten-minute timeout. The export's
+/// session kill (`killSessions`) stops the `find` and closes any cursor it opened.
+#[tokio::test]
+async fn export_cancelled_before_its_cursor_leaves_no_cursor() {
+    let scratch = Scratch::new("early").await;
+    scratch.fill(20_000).await;
+    let s = reader().await;
+    let o = scratch.obj();
+
+    // While the `find` runs on the server (its first batch takes about a second here).
+    let export = spawn_export(&s, &o, &slow_query(3000));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    export.abort();
+    let _ = export.await;
+    // Long enough for the `find` to have finished and opened its cursor, were it left alone.
+    let end = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < end {
+        let open = scratch.cursors().await;
+        let seen: Vec<String> = open.iter().map(describe).collect();
+        assert!(open.is_empty(), "cancelled during its find: {seen:#?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // The moment its `find` answers (the cursor shows on the server, the answer still on
+    // its way): a window a few milliseconds wide, tried several times.
+    let quick = slow_query(300);
+    for _ in 0..10 {
+        let export = spawn_export(&s, &o, &quick);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while scratch.open_cursors().await == 0 {
+            if export.is_finished() {
+                panic!("the export ended first: {:?}", export.await.unwrap());
+            }
+            assert!(Instant::now() < deadline, "the export's cursor never showed");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        export.abort();
+        let _ = export.await;
+        scratch.no_cursor_left("cancelled as its find answers").await;
+    }
+    s.close().await.unwrap();
+    scratch.remove().await;
+}
+
+/// A replica set started on demand (#915), without authentication:
+/// `TABLEMAX_TEST_MONGO_RS` = `<set name>/<host:port>,<host:port>,…`. Unset or empty: `None`,
+/// with a message (the test skips; the test stack has no replica set). Set to anything else
+/// that is not of that shape: a panic, so a run that asked for the replica set never passes
+/// without it.
+fn mongo_rs() -> Option<(String, Vec<String>)> {
+    mongo_rs_from(std::env::var("TABLEMAX_TEST_MONGO_RS").ok().as_deref())
+}
+
+fn mongo_rs_from(raw: Option<&str>) -> Option<(String, Vec<String>)> {
+    let raw = raw.unwrap_or_default().trim();
+    if raw.is_empty() {
+        eprintln!(
+            "skipped: TABLEMAX_TEST_MONGO_RS is not set (a replica set started by hand, \
+             `<set>/<host:port>,…`, members reachable under those names)"
+        );
+        return None;
+    }
+    let shape = "`<set name>/<host:port>,<host:port>,…`";
+    let (set, hosts) = raw
+        .split_once('/')
+        .unwrap_or_else(|| panic!("TABLEMAX_TEST_MONGO_RS='{raw}' is not {shape}"));
+    let hosts: Vec<String> = hosts.split(',').map(|h| h.trim().to_string()).collect();
+    let well_formed = |h: &String| {
+        h.rsplit_once(':')
+            .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
+    };
+    assert!(
+        !set.is_empty() && hosts.len() >= 2 && hosts.iter().all(well_formed),
+        "TABLEMAX_TEST_MONGO_RS='{raw}' is not {shape} (two members or more)"
+    );
+    Some((set.to_string(), hosts))
+}
+
+#[test]
+fn the_replica_set_variable_skips_only_when_unset() {
+    assert!(mongo_rs_from(None).is_none());
+    assert!(mongo_rs_from(Some("")).is_none());
+    let (set, hosts) = mongo_rs_from(Some("rs0/h1.test:27017,h2.test:27018")).unwrap();
+    assert_eq!((set.as_str(), hosts.len()), ("rs0", 2));
+    for bad in ["1", "rs0", "rs0/h1.test", "/h1.test:1,h2.test:2", "rs0/h1.test:x,h2.test:2"] {
+        let raw = bad.to_string();
+        assert!(
+            std::panic::catch_unwind(move || mongo_rs_from(Some(&raw))).is_err(),
+            "{bad} must panic"
+        );
+    }
+}
+
+/// The vendored driver's `TableMax (#915)` hunk, which the export's kill relies on: a session
+/// records the server of its latest operation. Runs on the ordinary stack (a standalone).
+#[tokio::test]
+async fn a_session_records_the_server_of_its_find() {
+    let scratch = Scratch::new("session_server").await;
+    scratch.fill(10).await;
+    let mut session = scratch.client.start_session().await.unwrap();
+    assert!(session.tablemax_last_server().is_none(), "nothing sent yet");
+    let mut cursor = scratch
+        .coll()
+        .find(doc! {})
+        .batch_size(2)
+        .session(&mut session)
+        .await
+        .unwrap();
+    let url = url::Url::parse(&mongo_urls()[0]).unwrap();
+    let expected = mongodb::options::ServerAddress::Tcp {
+        host: url.host_str().unwrap().to_string(),
+        port: url.port(),
+    };
+    assert_eq!(session.tablemax_last_server(), Some(&expected), "after the find");
+    // Its `getMore`s go to the same server: still that one.
+    while cursor.advance(&mut session).await.unwrap() {}
+    assert_eq!(session.tablemax_last_server(), Some(&expected), "after its getMores");
+    drop(cursor);
+    drop(session);
+    scratch.remove().await;
+}
+
+/// The `$currentOp` entries on `ns` of one member (connected to directly): its operations
+/// in progress and its idle cursors.
+async fn ops_on(member: &mongodb::Client, ns: &str) -> Vec<Document> {
+    let mut cursor = member
+        .database("admin")
+        .aggregate([
+            doc! {"$currentOp": {"allUsers": true, "idleCursors": true}},
+            doc! {"$match": {"ns": ns}},
+        ])
+        .await
+        .unwrap();
+    let mut found = Vec::new();
+    while cursor.advance().await.unwrap() {
+        found.push(cursor.deserialize_current().unwrap());
+    }
+    found
+}
+
+/// On a replica set read with `readPreference=secondary` (#915): the `find` of an export runs
+/// on one of the two secondaries; cancelled while it runs, its `killSessions` must reach that
+/// member, not whichever secondary the read preference picks again (one time in two, before
+/// #915, the kill killed nothing and the cursor stayed for ten minutes).
+#[tokio::test]
+async fn replica_set_export_cancel_kills_on_the_finds_member() {
+    let Some((set, hosts)) = mongo_rs() else {
+        return;
+    };
+    let seeds = hosts.join(",");
+    let writer = mongodb::Client::with_uri_str(format!(
+        "mongodb://{seeds}/?replicaSet={set}&w={}",
+        hosts.len()
+    ))
+    .await
+    .unwrap();
+    let name = format!("t_{}_rs", random_hex());
+    let ns = format!("{DB}.{name}");
+    let coll = writer.database(DB).collection::<Document>(&name);
+    let docs: Vec<Document> = (0..20_000)
+        .map(|i| doc! {"_id": i, "a": i, "pad": "padding"})
+        .collect();
+    coll.insert_many(docs).await.unwrap();
+    let mut members = Vec::new();
+    for h in &hosts {
+        let c = mongodb::Client::with_uri_str(format!("mongodb://{h}/?directConnection=true"))
+            .await
+            .unwrap();
+        members.push((h.clone(), c));
+    }
+
+    let (first, rest) = hosts[0].rsplit_once(':').unwrap();
+    let mut p = common::mongo_params(&format!("mongodb://{first}:{rest}/"));
+    if let Some(m) = p.mongo.as_mut() {
+        m.extra_hosts = hosts[1..].to_vec();
+        m.replica_set = Some(set.clone());
+        m.options = vec![("readPreference".into(), "secondary".into())];
+    }
+    let s = driver::connect(&p).await.unwrap().documents().unwrap().clone();
+    let o = obj(&name);
+
+    let mut ran_on = std::collections::BTreeSet::new();
+    for round in 0..8 {
+        let export = spawn_export(&s, &o, &slow_query(3000));
+        // Wait until the `find` runs on some member, then cancel it there.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let member = 'found: loop {
+            for (h, c) in &members {
+                if !ops_on(c, &ns).await.is_empty() {
+                    break 'found h.clone();
+                }
+            }
+            if export.is_finished() {
+                panic!("the export ended first: {:?}", export.await.unwrap());
+            }
+            assert!(Instant::now() < deadline, "the export's find never showed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        export.abort();
+        let _ = export.await;
+        ran_on.insert(member.clone());
+        // Long enough for the `find` to have finished and opened its cursor, were it left
+        // alone (its first batch takes about a second), and for the driver's own
+        // `killCursors` of a cursor it built just before the cancel.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        for (h, c) in &members {
+            let left: Vec<String> = ops_on(c, &ns).await.iter().map(describe).collect();
+            assert!(
+                left.is_empty(),
+                "round {round}: find on {member}, left on {h}: {left:#?}"
+            );
+        }
+    }
+    eprintln!("the export's finds ran on {ran_on:?}");
+    // `secondary`: never on the primary (the first member, priority 2 in the test set).
+    let primary = writer
+        .database("admin")
+        .run_command(doc! {"hello": 1})
+        .await
+        .unwrap();
+    let primary = primary.get_str("primary").unwrap().to_string();
+    assert!(!ran_on.contains(&primary), "a find ran on the primary {primary}");
+    s.close().await.unwrap();
+    coll.drop().await.unwrap();
+    writer.shutdown().immediate(true).await;
+    for (_, c) in members {
+        c.shutdown().immediate(true).await;
+    }
 }

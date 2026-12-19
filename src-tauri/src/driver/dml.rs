@@ -26,7 +26,7 @@ use super::query::{
     rowid_name, sqlite_without_affinity,
 };
 use super::sql::{qualified, quote_ident, quote_literal, reserve_value};
-use super::{Dialect, ObjectKind};
+use super::{Dialect, ObjectKind, ObjectRef};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::value::{BYTES_PREVIEW, CellValue, decode_hex};
 
@@ -38,6 +38,146 @@ pub const STALE_ROW: &str = "the row was deleted or its key changed since it was
 /// `RAISE(IGNORE)`).
 pub const SKIPPED_ROW: &str =
     "the database skipped the change (a trigger or a rule left the row as it was)";
+
+/// A commit refused inside its own transaction, before any change was sent, because the
+/// table it names is not the one whose metadata the tab read (#791): dropped and created
+/// again under the same name, dropped, or, where the engine cannot tell that from an
+/// `ALTER` (MySQL / MariaDB, SQLite: see each driver's `identity`), changed. Kind
+/// `Invalid`; nothing was written.
+pub const TABLE_REPLACED: &str =
+    "the table was dropped and created again, or changed, since this tab read it: nothing was written";
+
+/// What `Session::apply_guarded` checks before any change: `object` (schema included, as
+/// `TableInfo.object` names it) is still the table whose `TableInfo.identity` is `identity`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableGuard {
+    pub object: ObjectRef,
+    pub identity: String,
+}
+
+/// SQLite's [`TABLE_REPLACED`]: its identity is the schema cookie of the whole database
+/// file (`sqlite::identity`), so what is known is only that the database's structure
+/// changed, whichever table, index, view or trigger it was. Kind `Invalid`; nothing written.
+pub const DATABASE_STRUCTURE_CHANGED: &str = "the database's structure changed since this tab read the table (a table, index or view was created, changed or dropped): nothing was written";
+
+/// The refusal of a commit whose table is not the one the tab read, as `d` can say it:
+/// [`DATABASE_STRUCTURE_CHANGED`] on SQLite, [`TABLE_REPLACED`] elsewhere.
+pub fn not_the_table_read(d: Dialect) -> AppError {
+    let message = if d == Dialect::Sqlite {
+        DATABASE_STRUCTURE_CHANGED
+    } else {
+        TABLE_REPLACED
+    };
+    AppError::new(ErrorKind::Invalid, message)
+}
+
+/// Whether `e` is a [`not_the_table_read`] or a [`SERVER_CHANGED`] refusal: either way
+/// the table the tab read is not the one the commit would reach.
+pub fn is_not_the_table_read(e: &AppError) -> bool {
+    e.kind == ErrorKind::Invalid
+        && (e.message == TABLE_REPLACED
+            || e.message == DATABASE_STRUCTURE_CHANGED
+            || e.message == SERVER_CHANGED
+            || e.message == SERVER_RESTARTED)
+}
+
+/// A commit refused before any change was sent because the connection it would run on
+/// reaches another server, or another SQLite file, than the one the tab read the table on
+/// (#790): the same saved connection resolved elsewhere (DNS, an SSH alias, a replaced
+/// container behind a forwarded port, another file at the same path). Kind `Invalid`;
+/// nothing was written.
+pub const SERVER_CHANGED: &str = "the connection reaches another server, or another database file, than the one this tab read the table on: nothing was written";
+
+/// [`SERVER_CHANGED`] when the server identity is one a restart changes too (the
+/// PostgreSQL fallback, [`restart_bound_identity_of`]): which of the two happened cannot be
+/// told. Kind `Invalid`; nothing was written.
+pub const SERVER_RESTARTED: &str = "the server restarted, or the connection reaches another server, since this tab read the table: nothing was written";
+
+/// The [`SERVER_CHANGED`] refusal.
+pub fn server_changed() -> AppError {
+    AppError::new(ErrorKind::Invalid, SERVER_CHANGED)
+}
+
+/// What starts a [`restart_bound_identity_of`] identity.
+const RESTART_BOUND: &str = "restart-";
+
+/// [`server_identity_of`] for an identity a restart of the same server changes too (the
+/// PostgreSQL fallback, which counts the server's start time): a mismatch between two of
+/// them is refused with [`SERVER_RESTARTED`].
+pub fn restart_bound_identity_of(what: &str) -> String {
+    format!("{RESTART_BOUND}{}", server_identity_of(what))
+}
+
+/// The refusal for a commit whose server (`bound`, as read with the table) is not the one
+/// reached now (`live`): [`SERVER_RESTARTED`] when both identities change with a restart,
+/// else [`SERVER_CHANGED`].
+fn server_mismatch(bound: Option<&str>, live: Option<&str>) -> AppError {
+    let restart = |s: Option<&str>| s.is_some_and(|s| s.starts_with(RESTART_BOUND));
+    if restart(bound) && restart(live) {
+        AppError::new(ErrorKind::Invalid, SERVER_RESTARTED)
+    } else {
+        server_changed()
+    }
+}
+
+/// What a session reports as `TableInfo::identity` and `Session::table_identity` (#790):
+/// the server identity read when it opened (`Session::server_identity`, `None`: none could
+/// be read) and the table's own identity (#791), as `<server>/<table>`. A server identity
+/// never holds a `/` ([`server_identity_of`]), so [`server_part`] gets it back.
+pub fn bind_server(server: Option<&str>, table: &str) -> String {
+    format!("{}/{table}", server.unwrap_or_default())
+}
+
+/// The server part of a [`bind_server`] identity (empty: none was read); `None` for an
+/// identity without one, which no session reports.
+pub fn server_part(identity: &str) -> Option<&str> {
+    identity.split_once('/').map(|(server, _)| server)
+}
+
+/// A server identity as sessions keep it (#790): a SHA-256, in hex, of what the engine
+/// says about itself (`what`, engine-specific, see each driver), so it never holds a `/`
+/// whatever the engine returned.
+pub fn server_identity_of(what: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write;
+    Sha256::digest(what.as_bytes())
+        .iter()
+        .fold(String::with_capacity(64), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
+
+/// The refusal for a commit bound to `bound` while the identity read now is `live`, both
+/// [`bind_server`] identities that differ: [`SERVER_CHANGED`] when their servers differ,
+/// else [`not_the_table_read`] of `d`.
+pub fn identity_mismatch(d: Dialect, bound: &str, live: &str) -> AppError {
+    if server_part(bound) != server_part(live) {
+        server_mismatch(server_part(bound), server_part(live))
+    } else {
+        not_the_table_read(d)
+    }
+}
+
+/// Inside the commit's transaction: `Invalid` unless `server`, the identity of the server
+/// the commit runs on, is the one the guard was read on ([`SERVER_CHANGED`], checked
+/// first), and `found`, the table's own identity read there (`None`: no such table any
+/// more), is the guard's ([`not_the_table_read`] of `d`).
+pub(crate) fn check_identity(
+    d: Dialect,
+    guard: &TableGuard,
+    server: Option<&str>,
+    found: Option<&str>,
+) -> AppResult<()> {
+    let bound = server_part(&guard.identity);
+    if bound != Some(server.unwrap_or_default()) {
+        return Err(server_mismatch(bound, server));
+    }
+    match found {
+        Some(table) if bind_server(server, table) == guard.identity => Ok(()),
+        _ => Err(not_the_table_read(d)),
+    }
+}
 
 /// How long `Session::apply` lets a change wait for a row lock held by another session
 /// (PostgreSQL `lock_timeout`, MySQL/MariaDB `innodb_lock_wait_timeout`, spec §4): past
@@ -1009,6 +1149,97 @@ pub(crate) fn commit_failed(affected: Vec<u64>, e: AppError) -> AppResult<ApplyO
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #791: only the very identity read passes; a table gone (`None`) never does.
+    #[test]
+    fn check_identity_passes_only_the_same_table() {
+        let guard = TableGuard {
+            object: ObjectRef {
+                schema: Some("public".into()),
+                name: "t".into(),
+            },
+            identity: bind_server(Some("s1"), "16384"),
+        };
+        let s1 = Some("s1");
+        assert!(check_identity(Dialect::Postgres, &guard, s1, Some("16384")).is_ok());
+        for found in [Some("16385"), Some(""), None] {
+            let e = check_identity(Dialect::Postgres, &guard, s1, found).unwrap_err();
+            assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, TABLE_REPLACED));
+            assert!(is_not_the_table_read(&e));
+            // SQLite says what it knows: the database's structure changed.
+            let e = check_identity(Dialect::Sqlite, &guard, s1, found).unwrap_err();
+            assert_eq!(e.message, DATABASE_STRUCTURE_CHANGED);
+            assert!(is_not_the_table_read(&e));
+        }
+    }
+
+    /// #790: the server is checked first: another one (or none read where one was) refuses
+    /// with SERVER_CHANGED, whatever the table's own identity says.
+    #[test]
+    fn check_identity_wants_the_server_the_table_was_read_on() {
+        let guard = |identity: String| TableGuard {
+            object: ObjectRef {
+                schema: None,
+                name: "t".into(),
+            },
+            identity,
+        };
+        let on_s1 = guard(bind_server(Some("s1"), "7"));
+        for server in [Some("s2"), None, Some("")] {
+            for found in [Some("7"), Some("8"), None] {
+                let e = check_identity(Dialect::MySql, &on_s1, server, found).unwrap_err();
+                assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, SERVER_CHANGED));
+                assert!(is_not_the_table_read(&e));
+            }
+        }
+        // No server identity read on either side: only the table is compared.
+        let on_none = guard(bind_server(None, "7"));
+        assert!(check_identity(Dialect::Sqlite, &on_none, None, Some("7")).is_ok());
+        let e = check_identity(Dialect::Sqlite, &on_none, Some("s1"), Some("7")).unwrap_err();
+        assert_eq!(e.message, SERVER_CHANGED);
+        // An identity without a server part is never accepted.
+        let bare = guard("7".into());
+        let e = check_identity(Dialect::Postgres, &bare, None, Some("7")).unwrap_err();
+        assert_eq!(e.message, SERVER_CHANGED);
+    }
+
+    #[test]
+    fn identity_mismatch_names_the_server_first() {
+        let (a, b) = (bind_server(Some("s1"), "1"), bind_server(Some("s2"), "1"));
+        assert_eq!(identity_mismatch(Dialect::Postgres, &a, &b).message, SERVER_CHANGED);
+        let c = bind_server(Some("s1"), "2");
+        assert_eq!(identity_mismatch(Dialect::Postgres, &a, &c).message, TABLE_REPLACED);
+        assert_eq!(identity_mismatch(Dialect::Sqlite, &a, &c).message, DATABASE_STRUCTURE_CHANGED);
+        // A server identity never holds the separator.
+        let s = server_identity_of("pg:system:7/8");
+        assert!(!s.contains('/'));
+        assert_eq!(server_part(&bind_server(Some(&s), "1")), Some(s.as_str()));
+        assert_ne!(server_identity_of("a"), server_identity_of("b"));
+    }
+
+    /// #790: two identities that change with a restart (the PostgreSQL fallback) say the
+    /// server may have restarted; any other pair says another server.
+    #[test]
+    fn a_restart_bound_identity_says_the_server_may_have_restarted() {
+        let (r1, r2) = (restart_bound_identity_of("a"), restart_bound_identity_of("b"));
+        assert!(!r1.contains('/'));
+        let s = server_identity_of("c");
+        let on = |server: &str| bind_server(Some(server), "1");
+        assert_eq!(identity_mismatch(Dialect::Postgres, &on(&r1), &on(&r2)).message, SERVER_RESTARTED);
+        assert_eq!(identity_mismatch(Dialect::Postgres, &on(&r1), &on(&s)).message, SERVER_CHANGED);
+        assert_eq!(identity_mismatch(Dialect::Postgres, &on(&s), &on(&r1)).message, SERVER_CHANGED);
+        let guard = TableGuard {
+            object: ObjectRef {
+                schema: None,
+                name: "t".into(),
+            },
+            identity: on(&r1),
+        };
+        let e = check_identity(Dialect::Postgres, &guard, Some(&r2), Some("1")).unwrap_err();
+        assert_eq!(e.message, SERVER_RESTARTED);
+        assert!(is_not_the_table_read(&e));
+        assert!(check_identity(Dialect::Postgres, &guard, Some(&r1), Some("1")).is_ok());
+    }
     use crate::driver::ObjectRef;
 
     fn column(name: &str, type_name: &str, base_type: &str) -> ColumnInfo {
@@ -1051,6 +1282,7 @@ mod tests {
             foreign_keys: vec![],
             row_key: Some(vec!["id".into(), "code".into()]),
             has_rowid: false,
+            identity: None,
             order_key: Vec::new(),
         }
     }

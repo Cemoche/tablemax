@@ -4,7 +4,10 @@ Stack: React 19, TypeScript, Zustand 5 (stores in `src/stores/`), Tailwind 4, Gl
 Grid (canvas), CodeMirror 6, icons from `lucide-react` (plus our own SVGs). Feature code
 lives in `src/features/<area>/`: `chrome` (toolbar, status pill, window controls, open
 connections column, tooltips), `connections`, `editor`, `grid`, `palette` (Open anything),
-`safety`, `settings`, `sidebar`, `structure`, `transfer` (progress and the transfer center of exports and imports; `stores/transfers.ts` holds them per application, progress coalesced to one store update per 250 ms, a bounded history of finished jobs; names, paths and errors are data: text nodes cut with `tipIfCut`, never a link), `workspace` (tab bar, tab content).
+`safety`, `settings`, `updates` (the question of the second launch, the update dialog and its
+warning before the restart; `stores/updates.ts`; every request is the backend's: the page only
+calls the `update_*` commands and shows the release notes as plain text, never as markup or a
+link), `sidebar`, `structure`, `transfer` (progress and the transfer center of exports and imports, the export window `ExportDialog` and the CSV import window `ImportCsvDialog` hosted once by `TransferDialogs` and opened through `useTransfers().openExport` / `openImport` (one at a time; the import window asks the backend for the file first and forgets it on close unless an import holds it); `stores/transfers.ts` holds them per application, progress coalesced to one store update per 250 ms, a bounded history of finished jobs; names, paths and errors are data: text nodes cut with `tipIfCut`, never a link), `workspace` (tab bar, tab content).
 The UI follows the redesign spec `docs/superpowers/specs/2026-10-19-tablemax-ui-redesign-design.md`
 (its dated amendments record what was built).
 
@@ -60,7 +63,12 @@ The UI follows the redesign spec `docs/superpowers/specs/2026-10-19-tablemax-ui-
   the user must act on now are `role="alert"`. Never `aria-live` on a large container, and never
   announce every tick of a progress counter: announce milestones (start, every 25 %, end).
 - Sizes follow spec §5.2 at 100 %; the interface size is the webview's native zoom
-  (`interfaceScale`), never CSS scaling.
+  (`interfaceScale`), never CSS scaling. Zoom moves `devicePixelRatio` (1.3 at 130 %): a canvas
+  draws at that exact ratio, its backing store in whole device pixels (the diagram's
+  `backingStore`; Glide through `patches/glide-data-grid-exact-pixel-ratio.patch`, #853: exact
+  ratio, last partial pixel row / column filled, blits only by whole device pixels). The patch is
+  pinned to Glide 6.0.3: a Glide bump fails `pnpm install` until it is carried over, and
+  `src/features/grid/gridPixelRatio.test.ts` and `tests/layout/gridPixelRatio.spec.ts` fail without it.
 
 ## Tooltips
 
@@ -81,10 +89,36 @@ The UI follows the redesign spec `docs/superpowers/specs/2026-10-19-tablemax-ui-
   from another is ABOVE it by layer, never by a bigger number. The shared primitives
   (ConfirmDialog, ContextMenu, GridContextMenu, MenuButton, TooltipLayer, ResizeHandles) carry
   their layer: their users add none.
-- A new dialog uses `z-modal`, a nested question `z-confirm`. A raw `z-50` / `-z-10` / `z-[n]` /
-  `z-(--x)` / inline `zIndex` / CSS `z-index` is refused by `src/styles/zIndex.test.ts`, except
-  the local cases of its allow-list (a sticky header, a drag handle inside a pane), the 15 LEGACY
-  overlays still on a raw number (to migrate: issue #708), and the Glide portal in `index.html`.
+- Escape in a modal (#426): the TOPMOST open modal owns it, wherever the focus is. A dialog never
+  listens for Escape itself: it passes `onEscape` to `useModalFocus(ref, fallback, onEscape)`
+  (`useFocusTrap(ref, active, onEscape)`), which runs one document listener for the top trap, once
+  per press; a busy dialog's handler does nothing and the press is still consumed. A menu or
+  popover inside a modal keeps its own Escape only on its element (React `onKeyDown`, prevent or
+  stop) or in the capture phase (a document listener registered after the trap opened never sees
+  the key; an open `role="menu"` is left the key). The top is the last OPENED trap, not the one
+  drawn on top (an async `z-modal` opened over a `z-confirm` gets the key), and a nested dialog
+  mounted in the same commit as its parent becomes the top (its effect runs first: the parent is).
+- A new dialog uses `z-modal`, a toolbar or page popover `z-popover`, a nested question
+  `z-confirm`. A raw `z-50` / `-z-10` / `z-[n]` / `z-(--x)` / inline `zIndex` / CSS `z-index` is
+  refused by `src/styles/zIndex.test.ts`, except the LOCAL cases of its allow-list (a sticky
+  header, a drag handle inside a pane: each with its reason, none ever compared with an
+  overlay) and the Glide portal in `index.html`. The allow-list has no LEGACY part any more (#708).
+- Decisions (#708, #743). The Open anything palette is a dialog: `z-modal`. A context menu is
+  dismissed by any outside press, Escape and Tab, and ALSO by any dialog opening: every
+  transient overlay (context menus, popovers, menu buttons' lists) calls
+  `useDismissOnModalOpen` (`src/lib/transientOverlay.ts`), which listens to `onModalOpen`
+  (fired by `useFocusTrap`, so by every `useModalFocus` dialog and the palette; the tab switcher
+  fires it with `notifyModalOpen`). A new menu or popover uses it. It closes without moving the
+  focus (the dialog holds it) and registers a focus handoff: the dialog's `useRestoreFocus`
+  (and the palette) read the opener with `resolveOpener()`, which swaps a menu item that is
+  about to vanish for the element the menu took the focus from. Tooltips hide on any key press
+  and on a press; an SQL completion closes on `onModalOpen`; an open grid cell editor (Glide's
+  portal, 9999) is cancelled the same way (`DataGrid`). CodeMirror's `.cm-tooltip` (500) and
+  `.cm-panels` (300), and Glide's overlay portal (9999), are inside the editor and the grid and
+  sit above every layer on purpose, as the editors they belong to. The cell editor and the
+  focus after it are not verified in a real window. The #425 acceptance "ConfirmDialog over Quick Look / Settings" is asserted by layer
+  (`src/styles/stackingOrder.test.tsx`, `zLayer`); jsdom has no layout, so the visual check stays
+  manual.
 
 ## Keyboard shortcuts
 
@@ -96,6 +130,11 @@ The UI follows the redesign spec `docs/superpowers/specs/2026-10-19-tablemax-ui-
   of `src/lib/keymap-actions.json` **and** of `KEYMAP_ACTION_IDS` in
   `src-tauri/src/settings.rs` (both sides test their list against that file). A §5.3 row is
   pinned by `src/lib/shortcutParity.test.ts`.
+- The macOS application menu is data shared with Rust: labels, accelerators and the action each
+  item sends are in `src/lib/macos-menu.json` (read by `src/lib/macosMenu.ts` and by
+  `src-tauri/src/menu.rs`, which test each other's lists). An item sends `menu-action` with
+  either a keymap action id or one of `PAGE_COMMAND_IDS` (commands of the page that have no
+  shortcut, such as `updates.check`); the menu has no "Close Window" item (⌘W is the tab's).
 - No Ctrl+Alt default off macOS (it is AltGr there). A shortcut never steals a key from a
   text field or the editor when that is not its scope; a focus region marked
   `data-shortcut-scope` makes its scope's actions win inside it.

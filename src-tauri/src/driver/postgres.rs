@@ -2,7 +2,9 @@
 //!
 //! TLS: `Disable` connects with `NoTls`; `Prefer` lets the server decline TLS; every other
 //! mode requires it, the certificate checks living in the rustls config (see `tls`).
-//! `host` is always the TLS/display name. The cancel token reuses the same TLS connector.
+//! `host` is always the TLS/display name. The cancel token reuses the same TLS connector,
+//! and a session that negotiated TLS sends its cancel requests over TLS only, whatever its
+//! mode (#664, [`TlsOnly`]): a `Prefer` session's cancel never falls back to clear text.
 //!
 //! Routed connection (`ConnectParams::route`): through an SSH tunnel (#151), or direct
 //! with its bytes counted (#112), the driver does not let tokio-postgres dial. It takes
@@ -127,14 +129,188 @@ struct PgSession {
     structure_editing: bool,
     /// What the handshake negotiated (#612), see [`Watched`].
     tls_state: TlsState,
+    /// `Session::server_identity`, read once at connect ([`read_server_identity`], #790).
+    server: Option<String>,
 }
 
 struct PgCanceller {
     token: CancelToken,
     tls: Option<MakeRustlsConnect>,
     to: CancelTo,
+    /// The session negotiated TLS: its cancel requests go over TLS only (#664).
+    tls_only: bool,
     /// The session's [`PgSession::cancels`].
     sent: Arc<AtomicU64>,
+}
+
+/// Whether a session in `state` must send its cancel requests over TLS only (#664). The
+/// cancel request carries the backend's pid and secret key; tokio-postgres opens its
+/// connection with the session's SSL mode, so under `Prefer` it would go on in clear text
+/// when the server (or anyone on the path) answers "N". A session that negotiated TLS,
+/// whatever its mode, never lets that happen; a session in clear text keeps a clear cancel.
+/// The verification level is the session's own: the cancel uses its connector and TLS name.
+fn cancel_needs_tls(state: TlsState) -> bool {
+    match state {
+        TlsState::Unverified | TlsState::VerifiedCa | TlsState::Verified => true,
+        TlsState::Off | TlsState::Unknown | TlsState::NotApplicable => false,
+    }
+}
+
+/// The text of a cancel refused because the server did not accept TLS on its connection.
+const CANCEL_NEEDS_TLS: &str = "cancel request not sent: the server did not accept TLS on \
+     the cancel connection and this session is encrypted; the statement is still running";
+
+/// The SSL request (length 8, code 80877103), the only bytes a TLS-only cancel connection
+/// may send before the server agreed to TLS.
+const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
+
+/// Where a TLS-only cancel connection stands ([`TlsOnly`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TlsPhase {
+    /// This many bytes of the SSL request written.
+    Request(usize),
+    /// The SSL request is written: the server's one-byte answer comes next.
+    Answer,
+    /// The server answered "S": the TLS handshake and the request run over TLS.
+    Tls,
+}
+
+/// A cancel connection's stream that refuses to carry anything in clear text but the SSL
+/// request: tokio-postgres' `CancelToken` keeps the session's SSL mode (no way to change
+/// it), so under `Prefer` an "N" answer would make it write the cancel request in clear.
+/// Here that answer fails the read, so the request is never written. Every other byte goes
+/// through the TLS session that rustls runs over this stream.
+struct TlsOnly<S> {
+    io: S,
+    phase: TlsPhase,
+}
+
+fn tls_refused() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::ConnectionRefused, CANCEL_NEEDS_TLS)
+}
+
+impl<S> TlsOnly<S> {
+    fn new(io: S) -> Self {
+        TlsOnly {
+            io,
+            phase: TlsPhase::Request(0),
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for TlsOnly<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.phase {
+            TlsPhase::Tls => Pin::new(&mut self.io).poll_read(cx, buf),
+            TlsPhase::Request(_) => Poll::Ready(Err(tls_refused())),
+            TlsPhase::Answer => {
+                if buf.remaining() == 0 {
+                    return Poll::Ready(Ok(()));
+                }
+                // One byte only: nothing past the answer is read in clear text.
+                let mut byte = [0u8; 1];
+                let mut one = ReadBuf::new(&mut byte);
+                ready!(Pin::new(&mut self.io).poll_read(cx, &mut one))?;
+                match one.filled() {
+                    // The peer closed instead of agreeing to TLS: same meaning, same text,
+                    // as an "N" answer.
+                    [] => Poll::Ready(Err(tls_refused())),
+                    [b'S'] => {
+                        self.phase = TlsPhase::Tls;
+                        buf.put_slice(&byte);
+                        Poll::Ready(Ok(()))
+                    }
+                    _ => Poll::Ready(Err(tls_refused())),
+                }
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for TlsOnly<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.phase {
+            TlsPhase::Tls => Pin::new(&mut self.io).poll_write(cx, buf),
+            TlsPhase::Answer => Poll::Ready(Err(tls_refused())),
+            TlsPhase::Request(done) => {
+                let want = &SSL_REQUEST[done..];
+                let len = buf.len().min(want.len());
+                if buf[..len] != want[..len] {
+                    return Poll::Ready(Err(tls_refused()));
+                }
+                let n = ready!(Pin::new(&mut self.io).poll_write(cx, &buf[..len]))?;
+                let done = done + n;
+                self.phase = if done == SSL_REQUEST.len() {
+                    TlsPhase::Answer
+                } else {
+                    TlsPhase::Request(done)
+                };
+                Poll::Ready(Ok(n))
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+/// A cancel connection's stream: as opened, or [`TlsOnly`].
+enum CancelStream<S> {
+    Any(S),
+    TlsOnly(TlsOnly<S>),
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for CancelStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            CancelStream::Any(s) => Pin::new(s).poll_read(cx, buf),
+            CancelStream::TlsOnly(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for CancelStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            CancelStream::Any(s) => Pin::new(s).poll_write(cx, buf),
+            CancelStream::TlsOnly(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            CancelStream::Any(s) => Pin::new(s).poll_flush(cx),
+            CancelStream::TlsOnly(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            CancelStream::Any(s) => Pin::new(s).poll_shutdown(cx),
+            CancelStream::TlsOnly(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
 }
 
 /// Where a session's cancel requests go (see the module docs).
@@ -242,6 +418,13 @@ impl Canceller for PgCanceller {
                     self.send_on(relay::connect_server(host, *port).await?, host)
                         .await
                 }
+                // Unreachable today: the client crate cannot do TLS on a Unix socket, so a
+                // session there is never encrypted. Kept (failing closed) as a guard against
+                // a future change, not for a reachable case: tokio-postgres' own cancel
+                // cannot be held to TLS.
+                CancelTo::Socket if self.tls_only => {
+                    Err(AppError::new(ErrorKind::Connection, CANCEL_NEEDS_TLS))
+                }
                 CancelTo::Socket => {
                     let sent = match &self.tls {
                         Some(tls) => self.token.cancel_query(tls.clone()).await,
@@ -258,50 +441,215 @@ impl Canceller for PgCanceller {
 }
 
 impl PgCanceller {
-    /// Sends the cancel request on `stream` (TLS as the session negotiated it, `host` the
-    /// server name) and returns once the server has closed it ([`UntilClosed`]).
+    /// Sends the cancel request on `stream` (TLS with the session's connector, `host` the
+    /// server name; TLS only when the session negotiated it, [`TlsOnly`]) and returns once
+    /// the server has closed it ([`UntilClosed`]).
     async fn send_on<S>(&self, stream: S, host: &str) -> AppResult<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let tls_only = self.tls_only;
+        if tls_only && self.tls.is_none() {
+            // Encrypted without a connector cannot be: refused rather than sent in clear.
+            return Err(AppError::new(ErrorKind::Connection, CANCEL_NEEDS_TLS));
+        }
         let stream = UntilClosed {
-            io: stream,
+            io: if tls_only {
+                CancelStream::TlsOnly(TlsOnly::new(stream))
+            } else {
+                CancelStream::Any(stream)
+            },
             write_shut: false,
         };
         let sent = match &self.tls {
             Some(tls) => {
-                let tls = MakeTlsConnect::<UntilClosed<S>>::make_tls_connect(&mut tls.clone(), host)
-                    .unwrap_or_else(|never| match never {});
+                let tls = MakeTlsConnect::<UntilClosed<CancelStream<S>>>::make_tls_connect(
+                    &mut tls.clone(),
+                    host,
+                )
+                .unwrap_or_else(|never| match never {});
                 self.token.cancel_query_raw(stream, tls).await
             }
             None => self.token.cancel_query_raw(stream, NoTls).await,
         };
-        sent.map_err(cancel_failed)
+        sent.map_err(|e| {
+            if tls_only && refused_by_guard(&e) {
+                AppError::new(ErrorKind::Connection, CANCEL_NEEDS_TLS)
+            } else {
+                cancel_failed(e)
+            }
+        })
     }
+}
+
+/// The cancel failed because [`TlsOnly`] refused to go on without TLS.
+fn refused_by_guard(e: &tokio_postgres::Error) -> bool {
+    let mut cause = std::error::Error::source(e);
+    while let Some(c) = cause {
+        if c.downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::ConnectionRefused)
+            && c.to_string() == CANCEL_NEEDS_TLS
+        {
+            return true;
+        }
+        cause = c.source();
+    }
+    false
 }
 
 fn cancel_failed(e: tokio_postgres::Error) -> AppError {
     AppError::new(ErrorKind::Connection, with_causes(&e))
 }
 
-/// Maps a server error; `None` when the error did not come from the server.
-fn map_db_error(e: &tokio_postgres::Error) -> Option<AppError> {
-    let db = e.as_db_error()?;
-    let code = db.code();
-    let kind = if *code == SqlState::INVALID_PASSWORD
-        || *code == SqlState::INVALID_AUTHORIZATION_SPECIFICATION
-    {
+/// Where a server error was met: a connection exception (class 08) is a failed attempt
+/// while connecting, and a link gone on an open session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Connect,
+    Live,
+}
+
+/// The kind of a server error, from its SQLSTATE alone: the message follows the server's
+/// `lc_messages` and may be in any language (#441). The kinds are the ones the MySQL /
+/// MariaDB driver gives the same situations:
+/// - 28P01 invalid password: `Auth` (the login prompt);
+/// - 28000 invalid authorization: while connecting `Connection`, on an open session
+///   `Query`. The server's access rules refused the login (pg_hba.conf: no entry, a
+///   `reject` line, a required client certificate; a role that may not log in), which no
+///   password fixes (#717). The same code for a failed authentication method (LDAP, PAM…)
+///   is told apart by its routine: [`server_kind`];
+/// - 57014 query canceled (a cancel request or `statement_timeout`): `Cancelled`;
+/// - 3D000 unknown database: `NotFound`;
+/// - 57P01 admin shutdown, 57P02 crash shutdown, 57P05 idle session timeout, 25P03 idle in
+///   transaction timeout, class 08 connection exception: while connecting, class 08 is
+///   `Connection` and the others `ConnectionLost`; on an open session they are
+///   `ConnectionLost` only when the error ends the session, that is its severity is FATAL
+///   or PANIC (like MySQL's 1053 / 4031). The server also sends these codes as a plain
+///   ERROR on a healthy session (`postgres_fdw` / `dblink` failing to reach a remote
+///   server, a bind error 08P01): that stays `Query`, with the server's text. `severity`
+///   is the non-localised `V` field (`DbError::parsed_severity`, PostgreSQL 9.6+); the `S`
+///   field is translated by the server, so it is not read. With no `V` field (older
+///   servers) the severity is unknown: 57P01 / 57P02, which were `ConnectionLost` before
+///   #441, keep that, and the other codes are `Query`;
+/// - 53300 too many connections, 57P03 cannot connect now (only met while connecting):
+///   `Connection`;
+/// - everything else, `Query`: 42501 insufficient privilege (as MySQL's 1142: `Auth` would
+///   read as a refused login), class 23 integrity violations, 42P01 / 42703 / 3F000 /
+///   42704 undefined objects in a user's statement (as MySQL's 1146 / 1054; the catalog
+///   reads make them `NotFound`, [`map_catalog_err`]), 42601 syntax error, 40001 / 40P01
+///   serialization failure and deadlock, 55P03 lock not available, 25006 read-only
+///   transaction. The backend reads those from `AppError::sqlstate`.
+fn kind_of(code: &SqlState, severity: Option<Severity>, phase: Phase) -> ErrorKind {
+    let ends_session = matches!(severity, Some(Severity::Fatal | Severity::Panic));
+    let one_of = |codes: &[SqlState]| codes.contains(code);
+    if *code == SqlState::INVALID_PASSWORD {
         ErrorKind::Auth
+    } else if *code == SqlState::INVALID_AUTHORIZATION_SPECIFICATION {
+        match phase {
+            Phase::Connect => ErrorKind::Connection,
+            Phase::Live => ErrorKind::Query,
+        }
     } else if *code == SqlState::QUERY_CANCELED {
         ErrorKind::Cancelled
     } else if *code == SqlState::INVALID_CATALOG_NAME {
         ErrorKind::NotFound
-    } else if *code == SqlState::ADMIN_SHUTDOWN || *code == SqlState::CRASH_SHUTDOWN {
-        ErrorKind::ConnectionLost
+    } else if one_of(&[SqlState::ADMIN_SHUTDOWN, SqlState::CRASH_SHUTDOWN]) {
+        // `ConnectionLost` before #441 whatever the severity: kept when it is unknown.
+        if ends_session || severity.is_none() || phase == Phase::Connect {
+            ErrorKind::ConnectionLost
+        } else {
+            ErrorKind::Query
+        }
+    } else if one_of(&[
+        SqlState::IDLE_SESSION_TIMEOUT,
+        SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
+    ]) {
+        if ends_session || phase == Phase::Connect {
+            ErrorKind::ConnectionLost
+        } else {
+            ErrorKind::Query
+        }
+    } else if code.code().starts_with("08") {
+        match phase {
+            Phase::Connect => ErrorKind::Connection,
+            Phase::Live if ends_session => ErrorKind::ConnectionLost,
+            Phase::Live => ErrorKind::Query,
+        }
+    } else if one_of(&[SqlState::TOO_MANY_CONNECTIONS, SqlState::CANNOT_CONNECT_NOW]) {
+        ErrorKind::Connection
     } else {
         ErrorKind::Query
-    };
-    Some(AppError::new(kind, db.message()).with_sqlstate(code.code()))
+    }
+}
+
+/// The server routine that reports a failed authentication method (`auth.c`). For a
+/// password check (scram-sha-256, md5, password) it raises 28P01; for the others 28000:
+/// LDAP, RADIUS, PAM and BSD check a password the user typed, so asking again may help;
+/// peer, ident, cert and GSSAPI cannot be told apart from those by code or routine and are
+/// asked again too, as before #717.
+const AUTH_FAILED_ROUTINE: &str = "auth_failed";
+
+/// The server routine that applies the access rules before any password exchange: no
+/// pg_hba.conf entry, a `reject` line, a client certificate a rule requires (28000).
+const ACCESS_RULES_ROUTINE: &str = "ClientAuthentication";
+
+/// Added to the server's text of a refusal by [`ACCESS_RULES_ROUTINE`]. The server's text
+/// already names the host it saw, the user, the database and the encryption (no secret).
+const ACCESS_RULES_HINT: &str = "refused by the server's access rules (pg_hba.conf), not a \
+     password: a rule there must allow this host, user, database and encryption (TLS)";
+
+/// [`kind_of`], plus the one case its code cannot settle: a 28000 from
+/// [`AUTH_FAILED_ROUTINE`] is a login a password may fix, `Auth`. Routines are source
+/// names the server never translates (as [`is_multiple_commands`] reads them).
+fn server_kind(
+    code: &SqlState,
+    severity: Option<Severity>,
+    routine: Option<&str>,
+    phase: Phase,
+) -> ErrorKind {
+    if *code == SqlState::INVALID_AUTHORIZATION_SPECIFICATION && routine == Some(AUTH_FAILED_ROUTINE)
+    {
+        ErrorKind::Auth
+    } else {
+        kind_of(code, severity, phase)
+    }
+}
+
+/// The text of a server error: the server's message, plus what to check when the access
+/// rules refused the login (in any language: the hint follows the routine).
+fn login_text(code: &SqlState, routine: Option<&str>, message: &str) -> String {
+    if *code == SqlState::INVALID_AUTHORIZATION_SPECIFICATION && routine == Some(ACCESS_RULES_ROUTINE)
+    {
+        format!("{message} ({ACCESS_RULES_HINT})")
+    } else {
+        message.to_string()
+    }
+}
+
+/// Maps a server error; `None` when the error did not come from the server. The text is
+/// the server's message as it sent it ([`login_text`]); the SQLSTATE stays in the backend.
+fn map_db_error(e: &tokio_postgres::Error, phase: Phase) -> Option<AppError> {
+    let db = e.as_db_error()?;
+    let code = db.code();
+    let kind = server_kind(code, db.parsed_severity(), db.routine(), phase);
+    Some(AppError::new(kind, login_text(code, db.routine(), db.message())).with_sqlstate(code.code()))
+}
+
+/// The server routine that refuses several statements in one `Parse` message.
+const PARSE_ROUTINE: &str = "exec_parse_message";
+
+/// `prepare` refused several statements (nothing ran). The server gives that refusal the
+/// SQLSTATE of any syntax error (42601) and no position: what tells it apart is the routine
+/// that raised it, a source name the server never translates (its message is translated).
+/// A server that does not send the routine gets the plain syntax error.
+fn is_multiple_commands(code: &SqlState, routine: Option<&str>) -> bool {
+    *code == SqlState::SYNTAX_ERROR && routine == Some(PARSE_ROUTINE)
+}
+
+/// [`is_multiple_commands`] of a driver error.
+fn multiple_commands(e: &tokio_postgres::Error) -> bool {
+    e.as_db_error()
+        .is_some_and(|db| is_multiple_commands(db.code(), db.routine()))
 }
 
 /// `e` followed by its sources: tokio-postgres' own message omits the cause (e.g. which
@@ -330,7 +678,7 @@ fn refused_tls(e: &tokio_postgres::Error) -> bool {
 }
 
 fn map_connect_err(e: tokio_postgres::Error) -> AppError {
-    map_db_error(&e)
+    map_db_error(&e, Phase::Connect)
         .or_else(|| certificate_error(&e))
         .or_else(|| refused_tls(&e).then(tls_unavailable))
         .unwrap_or_else(|| AppError::new(ErrorKind::Connection, with_causes(&e)))
@@ -338,16 +686,43 @@ fn map_connect_err(e: tokio_postgres::Error) -> AppError {
 
 /// Error during a call on a live session: a non-server error means the link is gone.
 fn map_err(e: tokio_postgres::Error) -> AppError {
-    map_db_error(&e).unwrap_or_else(|| AppError::new(ErrorKind::ConnectionLost, e.to_string()))
+    map_db_error(&e, Phase::Live)
+        .unwrap_or_else(|| AppError::new(ErrorKind::ConnectionLost, e.to_string()))
 }
 
-/// [`map_err`], with a missing relation (42P01) or schema (3F000) as `NotFound`, like a
-/// missing object in the catalog lookups.
+/// The SQLSTATEs of an object that does not exist (anymore) when a catalog read names it:
+/// 42P01 undefined table, 3F000 invalid schema name, 42704 undefined object.
+const MISSING_OBJECT: [SqlState; 3] = [
+    SqlState::UNDEFINED_TABLE,
+    SqlState::INVALID_SCHEMA_NAME,
+    SqlState::UNDEFINED_OBJECT,
+];
+
+fn names_a_missing_object(code: Option<&SqlState>) -> bool {
+    code.is_some_and(|c| MISSING_OBJECT.contains(c))
+}
+
+/// [`map_err`] for a catalog read (structure, DDL, sidebar lists): an object dropped
+/// meanwhile is `NotFound`, the kind of every other missing object there, with the
+/// server's message. A user's statement keeps `Query` for the same codes ([`kind_of`]).
+fn map_catalog_err(e: tokio_postgres::Error) -> AppError {
+    let code = e.code().cloned();
+    catalog_kind(map_err(e), code.as_ref())
+}
+
+/// The `NotFound` rule of [`map_catalog_err`], on an already mapped error.
+fn catalog_kind(err: AppError, code: Option<&SqlState>) -> AppError {
+    if names_a_missing_object(code) {
+        AppError { kind: ErrorKind::NotFound, ..err }
+    } else {
+        err
+    }
+}
+
+/// [`map_catalog_err`] for a read about `obj`: a missing object is named like the
+/// catalog lookups name it.
 fn map_missing(e: tokio_postgres::Error, obj: &ObjectRef) -> AppError {
-    let missing = e
-        .code()
-        .is_some_and(|c| *c == SqlState::UNDEFINED_TABLE || *c == SqlState::INVALID_SCHEMA_NAME);
-    if missing {
+    if names_a_missing_object(e.code()) {
         object_not_found(obj.schema.as_deref().unwrap_or("public"), &obj.name)
     } else {
         map_err(e)
@@ -500,7 +875,7 @@ impl Drop for AbortOnDrop {
 
 pub async fn connect_postgres(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
     let structure_editing = super::structure_editing_ready(super::DriverKind::Postgres);
-    open_postgres(p, structure_editing).await
+    open_postgres(p, structure_editing, true).await
 }
 
 /// Tests only: [`connect_postgres`] with structure editing on, whatever
@@ -510,10 +885,25 @@ pub async fn connect_postgres(p: &ConnectParams) -> AppResult<Arc<dyn Session>> 
 /// session the manager opens goes through [`connect_postgres`].
 #[doc(hidden)]
 pub async fn connect_postgres_editing_structure(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
-    open_postgres(p, true).await
+    open_postgres(p, true, true).await
 }
 
-async fn open_postgres(p: &ConnectParams, structure_editing: bool) -> AppResult<Arc<dyn Session>> {
+/// Tests only: [`connect_postgres`] whose server identity is read as when the role may not
+/// run `pg_control_system()` (the fallback of [`read_server_identity`], #790), without
+/// revoking anything on the shared test server. Nothing in the app calls it.
+#[doc(hidden)]
+pub async fn connect_postgres_without_control_data(p: &ConnectParams) -> AppResult<Arc<dyn Session>> {
+    let structure_editing = super::structure_editing_ready(super::DriverKind::Postgres);
+    open_postgres(p, structure_editing, false).await
+}
+
+/// `control_data`: whether the server identity may come from `pg_control_system()` (false
+/// only for [`connect_postgres_without_control_data`]).
+async fn open_postgres(
+    p: &ConnectParams,
+    structure_editing: bool,
+    control_data: bool,
+) -> AppResult<Arc<dyn Session>> {
     let tls = rustls_client_config_async(&p.ssl)
         .await?
         .map(|c| MakeRustlsConnect::new(Arc::unwrap_or_clone(c)));
@@ -565,11 +955,12 @@ async fn open_postgres(p: &ConnectParams, structure_editing: bool) -> AppResult<
             .query_one("SELECT current_setting('server_version')", &[])
             .await
             .map_err(map_err)?;
+        let server = read_server_identity(&client, control_data).await;
         let handle = guard.0.take().expect("connection task");
-        Ok::<_, AppError>((client, handle, row.get::<_, String>(0), cancel_to))
+        Ok::<_, AppError>((client, handle, row.get::<_, String>(0), cancel_to, server))
     })
     .await;
-    let (client, handle, version, routed_cancel) =
+    let (client, handle, version, routed_cancel, server) =
         opened.map_err(|_| AppError::new(ErrorKind::Connection, "connection timed out"))??;
     let cancel_to = match routed_cancel {
         Some(routed) => CancelTo::Routed(routed),
@@ -593,7 +984,59 @@ async fn open_postgres(p: &ConnectParams, structure_editing: bool) -> AppResult<
         gate: tokio::sync::RwLock::new(()),
         structure_editing,
         tls_state: TlsState::negotiated(p.ssl.mode, encrypted),
+        server,
     }))
+}
+
+/// The server identity of a session (`Session::server_identity`, #790), read once at
+/// connect, never failing it:
+/// - `system_identifier` of `pg_control_system()` (PostgreSQL 9.6+): a 64-bit number drawn
+///   by `initdb`, so another cluster (another host, a container replaced by a new
+///   `initdb`) has another one. It is the same on every physical replica of a cluster
+///   (streaming standbys, a promoted standby after a failover), and on a copy of the data
+///   directory: those are not told apart. The function has no ACL in the catalog, so
+///   every role may run it unless an administrator revoked it;
+/// - else (revoked, older server, a PostgreSQL-compatible engine without it): the server's
+///   start time (`pg_postmaster_start_time()`, as epoch seconds so the session time zone
+///   does not change it) and the current database's oid, which every role may read. A
+///   replaced server starts again, so it is seen; a restart of the same server is seen too
+///   and refuses the commit (fail-closed), saying the server restarted or is another one
+///   ([`dml::SERVER_RESTARTED`]);
+/// - else `None`: tabs bound on such a session are only compared with sessions that read
+///   none either (the saved connection's own target check, #768, still applies).
+///
+/// Failover: standbys share `system_identifier`, so a tab follows the primary to a promoted
+/// standby (the same data lineage). A pooler that moves transactions between several
+/// backend servers (pgbouncer in transaction mode over several hosts) is not seen: the
+/// identity is read once, on whichever backend served the connect.
+async fn read_server_identity(client: &Client, control_data: bool) -> Option<String> {
+    let system = if control_data {
+        client
+            .query_one("SELECT system_identifier::text FROM pg_control_system()", &[])
+            .await
+            .ok()
+            .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten())
+    } else {
+        None
+    };
+    if let Some(id) = system {
+        return Some(dml::server_identity_of(&format!("postgres:system:{id}")));
+    }
+    let row = client
+        .query_one(
+            "SELECT extract(epoch FROM pg_postmaster_start_time())::text, \
+             (SELECT oid::text FROM pg_database WHERE datname = current_database())",
+            &[],
+        )
+        .await
+        .ok()?;
+    let started: Option<String> = row.try_get(0).ok().flatten();
+    let database: Option<String> = row.try_get(1).ok().flatten();
+    Some(dml::restart_bound_identity_of(&format!(
+        "postgres:started:{}:{}",
+        started?,
+        database.unwrap_or_default()
+    )))
 }
 
 /// What [`PgSession::run`] got back.
@@ -630,13 +1073,11 @@ impl PgSession {
                     .collect(),
             ),
             Err(e) => {
-                if let Some(db) = e.as_db_error()
-                    && *db.code() == SqlState::SYNTAX_ERROR
-                {
+                if e.code() == Some(&SqlState::SYNTAX_ERROR) {
                     // 42601 never falls back: simple_query could only succeed here for
-                    // multi-command input. Keyed on SQLSTATE, so localized servers work;
-                    // nothing has been executed.
-                    return Err(if db.message().contains("multiple commands") {
+                    // multi-command input. Keyed on SQLSTATE and routine, so localized
+                    // servers work; nothing has been executed.
+                    return Err(if multiple_commands(&e) {
                         AppError::new(ErrorKind::Invalid, "execute accepts exactly one statement")
                     } else {
                         self.map_live_err(e)
@@ -737,7 +1178,7 @@ impl PgSession {
     /// A call on a live session failed: a non-server error is a lost link only when the
     /// client is closed (a parameter the server would not accept fails client-side).
     fn map_live_err(&self, e: tokio_postgres::Error) -> AppError {
-        match map_db_error(&e) {
+        match map_db_error(&e, Phase::Live) {
             Some(err) => err,
             None if self.client().is_err() => {
                 AppError::new(ErrorKind::ConnectionLost, e.to_string())
@@ -831,6 +1272,97 @@ impl PgSession {
             .execute_raw(stmt.sql.as_str(), bound(stmt))
             .await
             .map_err(|e| self.map_live_err(e))
+    }
+
+    /// `Session::apply_probed`, and with a `guard` `Session::apply_guarded`: the check
+    /// ([`Self::check_table`]) is the transaction's first statement, before any change.
+    async fn apply_checked(
+        &self,
+        stmts: &[Statement],
+        expect_one: &[bool],
+        probes: &[Option<Statement>],
+        guard: Option<&dml::TableGuard>,
+    ) -> AppResult<ApplyOutcome> {
+        dml::check_apply_args(stmts, expect_one)?;
+        let _gate = self.gate.write().await;
+
+        let client = match self.client() {
+            Ok(c) => c,
+            // Found closed before anything was sent.
+            Err(e) => return dml::lost_before_sending(e),
+        };
+        // The bound ends with the transaction (SET LOCAL).
+        let begin = format!(
+            "BEGIN; SET LOCAL lock_timeout = '{}s'",
+            dml::apply_lock_timeout_secs()
+        );
+        if let Err(e) = client.batch_execute(&begin).await {
+            let err = self.map_live_err(e);
+            self.rollback(&client).await;
+            // No change was sent yet.
+            return dml::lost_before_sending(err);
+        }
+        if let Some(guard) = guard
+            && let Err(e) = self.check_table(&client, guard).await
+        {
+            self.rollback(&client).await;
+            // No change was sent yet.
+            return dml::lost_before_sending(e);
+        }
+        let mut affected = Vec::with_capacity(stmts.len());
+        for (i, stmt) in stmts.iter().enumerate() {
+            let result = self.apply_one(&client, stmt).await;
+            let probe = probes.get(i).and_then(Option::as_ref);
+            let recorded = match probe.filter(|_| dml::untouched(expect_one[i], &result)) {
+                Some(p) => {
+                    let found = self.apply_one(&client, p).await.map(|n| n > 0);
+                    dml::record_probed(i, expect_one[i], result, found, &mut affected)
+                }
+                None => dml::record(i, expect_one[i], result, &mut affected),
+            };
+            if let Err(halt) = recorded {
+                self.rollback(&client).await;
+                return halt.into_result();
+            }
+        }
+        match client.batch_execute("COMMIT").await {
+            Ok(()) => Ok(dml::applied(affected)),
+            Err(e) => {
+                let err = self.map_live_err(e);
+                self.rollback(&client).await;
+                dml::commit_failed(affected, err)
+            }
+        }
+    }
+
+    /// Inside the commit's transaction: `guard.object` is still the relation whose
+    /// `pg_class.oid` the tab read (#791), else `Invalid` ([`dml::TABLE_REPLACED`]). A
+    /// statement naming the relation takes its `ACCESS SHARE` lock first, held until the
+    /// transaction ends: a `DROP`, a rename or any other `ALTER` that needs `ACCESS
+    /// EXCLUSIVE` waits for the commit from then on, and the oid read after it (catalog
+    /// reads see what was committed before the lock was granted) is the one the changes will
+    /// reach. A relation gone by then is refused the same way. An oid is only reused after
+    /// the server's 2^32 object ids wrap around; that is the one case it does not see.
+    async fn check_table(&self, client: &Client, guard: &dml::TableGuard) -> AppResult<()> {
+        let lock = format!(
+            "SELECT FROM {} WHERE false",
+            qualified(Dialect::Postgres, &guard.object)
+        );
+        if let Err(e) = client.batch_execute(&lock).await {
+            if e.code() == Some(&SqlState::UNDEFINED_TABLE)
+                || e.code() == Some(&SqlState::INVALID_SCHEMA_NAME)
+            {
+                return dml::check_identity(Dialect::Postgres, guard, self.server.as_deref(), None);
+            }
+            return Err(self.map_live_err(e));
+        }
+        let found: Option<u32> = client
+            .query_opt(PG_IDENTITY, &[&guard.object.schema, &guard.object.name])
+            .await
+            .map_err(|e| self.map_live_err(e))?
+            .map(|r| r.get(0));
+        let found = found.map(|oid| oid.to_string());
+        dml::check_identity(Dialect::Postgres, guard, self.server.as_deref(), found.as_deref())
     }
 
     /// Ends the transaction a call opened. A `ROLLBACK` the server refused as cancelled
@@ -991,6 +1523,25 @@ struct PgColumn {
     comment_literal: Option<String>,
 }
 
+/// `serial` / `bigserial` / `smallserial` for a column whose default is `nextval()` of a
+/// sequence it owns (`owned` lists those columns' names); `None` otherwise.
+fn serial_type(c: &PgColumn, owned: &[String]) -> Option<&'static str> {
+    let nextval = c
+        .info
+        .default
+        .as_deref()
+        .is_some_and(|d| d.starts_with("nextval("));
+    if !nextval || !owned.contains(&c.info.name) {
+        return None;
+    }
+    match c.info.type_name.as_str() {
+        "integer" => Some("serial"),
+        "bigint" => Some("bigserial"),
+        "smallint" => Some("smallserial"),
+        _ => None,
+    }
+}
+
 struct PgIndex {
     info: IndexInfo,
     partial: bool,
@@ -1014,6 +1565,12 @@ struct PgIndex {
 /// partitioned referencing table), then its own constraint ("constraint … requires it").
 /// Ties broken by name, schema and table: two reads give the same row (it is part of the
 /// structure context `apply_ddl` compares).
+/// The oid of a table, view or materialized view, found the way `relation` finds it: the
+/// identity of `TableInfo` (#791), read again by [`PgSession::check_table`].
+const PG_IDENTITY: &str = "SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+     WHERE c.relname = $2::text AND c.relkind IN ('r', 'p', 'v', 'm') \
+     AND CASE WHEN $1::text IS NULL THEN pg_table_is_visible(c.oid) ELSE n.nspname = $1::text END";
+
 const PG_INDEX_OWNER: &str = "SELECT o.kind, o.name, o.schema, o.rel FROM (\
      SELECT con.contype::text AS kind, con.conname::text AS name, \
        CASE WHEN con.conrelid <> ix.indrelid THEN cn.nspname::text END AS schema, \
@@ -1098,7 +1655,7 @@ impl PgSession {
                 &[&obj.schema, &obj.name],
             )
             .await
-            .map_err(map_err)?
+            .map_err(map_catalog_err)?
             .ok_or_else(|| match &obj.schema {
                 Some(schema) => object_not_found(schema, &obj.name),
                 None => AppError::new(
@@ -1147,7 +1704,7 @@ impl PgSession {
                 &[&oid],
             )
             .await
-            .map_err(map_err)?;
+            .map_err(map_catalog_err)?;
         Ok(rows
             .iter()
             .map(|r| {
@@ -1206,7 +1763,7 @@ impl PgSession {
                 &[&oid],
             )
             .await
-            .map_err(map_err)?;
+            .map_err(map_catalog_err)?;
         let mut out: Vec<PgIndex> = rows
             .iter()
             .map(|r| PgIndex {
@@ -1254,7 +1811,7 @@ impl PgSession {
                 &[&oid],
             )
             .await
-            .map_err(map_err)?;
+            .map_err(map_catalog_err)?;
         Ok(rows
             .iter()
             .map(|r| ForeignKeyInfo {
@@ -1276,7 +1833,7 @@ impl PgSession {
                 .client()?
                 .query_one("SELECT pg_get_viewdef($1::oid, true)", &[&oid])
                 .await
-                .map_err(map_err)?;
+                .map_err(map_catalog_err)?;
             let def: String = row.get(0);
             if rel.relkind == "v" {
                 return Ok(format!("CREATE VIEW {} AS\n{def}", rel.qualified));
@@ -1291,11 +1848,28 @@ impl PgSession {
             return Ok(ddl);
         }
         let columns = self.columns(oid).await?;
+        // Columns whose `nextval()` default is their own sequence (what `serial` creates):
+        // written as `serial`, which makes the sequence again where the DDL is replayed.
+        let owned: Vec<String> = self
+            .client()?
+            .query(
+                "SELECT a.attname::text FROM pg_attribute a \
+                 WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped \
+                 AND a.attidentity = '' \
+                 AND pg_get_serial_sequence($1::oid::regclass::text, a.attname::text) IS NOT NULL",
+                &[&oid],
+            )
+            .await
+            .map_err(map_catalog_err)?
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
         let mut lines: Vec<String> = columns
             .iter()
             .map(|c| {
-                let mut l = format!("    {} {}", c.quoted, c.info.type_name);
-                if let Some(d) = &c.info.default {
+                let serial = serial_type(c, &owned);
+                let mut l = format!("    {} {}", c.quoted, serial.unwrap_or(&c.info.type_name));
+                if let (None, Some(d)) = (serial, &c.info.default) {
                     l.push_str(&format!(" DEFAULT {d}"));
                 }
                 if !c.info.nullable {
@@ -1326,7 +1900,7 @@ impl PgSession {
                 &[&oid],
             )
             .await
-            .map_err(map_err)?;
+            .map_err(map_catalog_err)?;
         for r in &constraints {
             lines.push(format!(
                 "    CONSTRAINT {} {}",
@@ -1340,7 +1914,7 @@ impl PgSession {
                 .client()?
                 .query_one("SELECT pg_get_partkeydef($1::oid)", &[&oid])
                 .await
-                .map_err(map_err)?;
+                .map_err(map_catalog_err)?;
             if let Some(key) = row.get::<_, Option<String>>(0) {
                 ddl.push_str(&format!(" PARTITION BY {key}"));
             }
@@ -1358,7 +1932,7 @@ impl PgSession {
                 &[&oid],
             )
             .await
-            .map_err(map_err)?;
+            .map_err(map_catalog_err)?;
         let mut comments = Vec::new();
         if let Some(lit) = table_comment.get::<_, Option<String>>(0) {
             comments.push(format!("COMMENT ON TABLE {} IS {lit};", rel.qualified));
@@ -1421,6 +1995,7 @@ impl PgSession {
             row_key,
             has_rowid: false,
             order_key: Vec::new(),
+            identity: Some(dml::bind_server(self.server.as_deref(), &rel.oid.to_string())),
         })
     }
 }
@@ -1509,6 +2084,19 @@ const DDL_IDLE_LIMIT_SECS: u64 = 30;
 /// The longest part (message, detail, hint) of a server error a structure commit reports,
 /// in characters: a cast or CHECK error can quote a value of any size.
 const MAX_SERVER_TEXT_CHARS: usize = 512;
+
+/// How many partitions, at every level, a partitioned table has (`relkind` `p`; 0 for any
+/// other table): a UNIQUE or EXCLUDE constraint of the table has a copy on each of them and
+/// is dropped from them with it. One row, one count: never a list.
+const DDL_PARTITIONS_SQL: &str = "WITH RECURSIVE d(oid) AS (\
+       SELECT i.inhrelid FROM pg_catalog.pg_inherits i \
+       JOIN pg_catalog.pg_class p ON p.oid OPERATOR(pg_catalog.=) i.inhparent \
+       WHERE i.inhparent OPERATOR(pg_catalog.=) $1 \
+       AND p.relkind OPERATOR(pg_catalog.=) 'p'::pg_catalog.\"char\" \
+     UNION ALL \
+       SELECT i.inhrelid FROM pg_catalog.pg_inherits i \
+       JOIN d ON i.inhparent OPERATOR(pg_catalog.=) d.oid) \
+     SELECT pg_catalog.count(*)::pg_catalog.int8 FROM d";
 
 /// The indexes of a primary key, unique or exclusion constraint of the table.
 const DDL_CONSTRAINT_INDEXES_SQL: &str = "SELECT i.relname::pg_catalog.text \
@@ -1784,14 +2372,19 @@ impl PgSession {
         let constraint_indexes = client
             .query(DDL_CONSTRAINT_INDEXES_SQL, &[&rel.oid])
             .await
-            .map_err(map_err)?
+            .map_err(map_catalog_err)?
             .iter()
             .map(|r| r.get(0))
             .collect();
+        let partitions: i64 = client
+            .query_one(DDL_PARTITIONS_SQL, &[&rel.oid])
+            .await
+            .map_err(map_err)?
+            .get(0);
         let checks = client
             .query(DDL_CHECKS_SQL, &[&rel.oid])
             .await
-            .map_err(map_err)?
+            .map_err(map_catalog_err)?
             .iter()
             .map(|r| PgCheck {
                 name: r.get(0),
@@ -1801,7 +2394,7 @@ impl PgSession {
         let owned_sequences = client
             .query(DDL_OWNED_SEQUENCES_SQL, &[&rel.oid])
             .await
-            .map_err(map_err)?
+            .map_err(map_catalog_err)?
             .iter()
             .map(|r| PgOwnedSequence {
                 column: r.get(0),
@@ -1813,6 +2406,7 @@ impl PgSession {
             info,
             dialect: DialectContext::Postgres(PgContext {
                 constraint_indexes,
+                partitions: u32::try_from(partitions).unwrap_or(u32::MAX),
                 checks,
                 owned_sequences,
             }),
@@ -1829,7 +2423,7 @@ impl PgSession {
                 let row = client
                     .query_opt(DDL_OWN_TEMP_SQL, &[&schema])
                     .await
-                    .map_err(map_err)?;
+                    .map_err(map_catalog_err)?;
                 row.and_then(|r| r.get::<_, Option<String>>(0)).as_deref() == Some("true")
             }
         };
@@ -2028,6 +2622,7 @@ mod ddl_tests {
             foreign_keys: vec![],
             row_key: Some(vec!["id".into()]),
             has_rowid: false,
+            identity: None,
             order_key: Vec::new(),
         }
     }
@@ -2198,6 +2793,7 @@ mod ddl_tests {
     fn context_queries_name_the_catalog() {
         for sql in [
             DDL_CONSTRAINT_INDEXES_SQL,
+            DDL_PARTITIONS_SQL,
             DDL_CHECKS_SQL,
             DDL_OWNED_SEQUENCES_SQL,
             DDL_OWN_TEMP_SQL,
@@ -2387,7 +2983,7 @@ impl SessionBase for PgSession {
                 &[&schema],
             )
             .await
-            .map_err(map_err)?;
+            .map_err(map_catalog_err)?;
         let mut out: Vec<DbObject> = rows
             .iter()
             .map(|r| {
@@ -2443,6 +3039,7 @@ impl SessionBase for PgSession {
             token: self.cancel.clone(),
             tls: self.tls.clone(),
             to: self.cancel_to.clone(),
+            tls_only: cancel_needs_tls(self.tls_state),
             sent: self.cancels.clone(),
         })
     }
@@ -2484,7 +3081,7 @@ impl SessionBase for PgSession {
                 &[&schema],
             )
             .await
-            .map_err(map_err)?;
+            .map_err(map_catalog_err)?;
         Ok(group_rows(
             Some(schema),
             rows.iter().map(|r| {
@@ -2556,54 +3153,34 @@ impl Session for PgSession {
         expect_one: &[bool],
         probes: &[Option<Statement>],
     ) -> AppResult<ApplyOutcome> {
-        dml::check_apply_args(stmts, expect_one)?;
-        let _gate = self.gate.write().await;
-        let client = match self.client() {
-            Ok(c) => c,
-            // Found closed before anything was sent.
-            Err(e) => return dml::lost_before_sending(e),
-        };
-        // The bound ends with the transaction (SET LOCAL).
-        let begin = format!(
-            "BEGIN; SET LOCAL lock_timeout = '{}s'",
-            dml::apply_lock_timeout_secs()
-        );
-        if let Err(e) = client.batch_execute(&begin).await {
-            let err = self.map_live_err(e);
-            self.rollback(&client).await;
-            // No change was sent yet.
-            return dml::lost_before_sending(err);
-        }
-        let mut affected = Vec::with_capacity(stmts.len());
-        for (i, stmt) in stmts.iter().enumerate() {
-            let result = self.apply_one(&client, stmt).await;
-            let probe = probes.get(i).and_then(Option::as_ref);
-            let recorded = match probe.filter(|_| dml::untouched(expect_one[i], &result)) {
-                Some(p) => {
-                    let found = self.apply_one(&client, p).await.map(|n| n > 0);
-                    dml::record_probed(i, expect_one[i], result, found, &mut affected)
-                }
-                None => dml::record(i, expect_one[i], result, &mut affected),
-            };
-            if let Err(halt) = recorded {
-                self.rollback(&client).await;
-                return halt.into_result();
-            }
-        }
-        match client.batch_execute("COMMIT").await {
-            Ok(()) => Ok(dml::applied(affected)),
-            Err(e) => {
-                let err = self.map_live_err(e);
-                self.rollback(&client).await;
-                dml::commit_failed(affected, err)
-            }
-        }
+        self.apply_checked(stmts, expect_one, probes, None).await
+    }
+
+    async fn apply_guarded(
+        &self,
+        stmts: &[Statement],
+        expect_one: &[bool],
+        probes: &[Option<Statement>],
+        guard: &dml::TableGuard,
+    ) -> AppResult<ApplyOutcome> {
+        self.apply_checked(stmts, expect_one, probes, Some(guard))
+            .await
     }
 
     async fn table_info(&self, obj: &ObjectRef) -> AppResult<TableInfo> {
         let _gate = self.gate.read().await;
         let rel = self.relation(obj).await?;
         self.table_info_of(&rel, obj).await
+    }
+
+    async fn table_identity(&self, obj: &ObjectRef) -> AppResult<Option<String>> {
+        let _gate = self.gate.read().await;
+        let oid = self.relation(obj).await?.oid.to_string();
+        Ok(Some(dml::bind_server(self.server.as_deref(), &oid)))
+    }
+
+    fn server_identity(&self) -> Option<&str> {
+        self.server.as_deref()
     }
 
     async fn ddl_context(&self, obj: &ObjectRef) -> AppResult<DdlContext> {
@@ -2656,7 +3233,7 @@ impl Session for PgSession {
                 &[&schema],
             )
             .await
-            .map_err(map_err)?;
+            .map_err(map_catalog_err)?;
         Ok(rows
             .iter()
             .map(|r| DbRoutine {
@@ -2719,12 +3296,12 @@ mod stream {
     use std::pin::Pin;
 
     use futures_util::{Stream, StreamExt};
-    use tokio_postgres::error::SqlState;
     use tokio_postgres::types::Type;
     use tokio_postgres::{Client, SimpleQueryMessage};
 
     use super::{
-        PgSession, bound, cell_from_text, column_metas, decode_bytea_escape, map_err, text_wrapper,
+        PgSession, bound, cell_from_text, column_metas, decode_bytea_escape, map_err,
+        multiple_commands, text_wrapper,
     };
     use crate::driver::query::Statement;
     use crate::driver::{
@@ -2763,13 +3340,6 @@ mod stream {
             });
         }
         Ok(row)
-    }
-
-    /// `prepare` refused several statements (42601, nothing ran).
-    fn multiple_commands(e: &tokio_postgres::Error) -> bool {
-        e.as_db_error().is_some_and(|db| {
-            *db.code() == SqlState::SYNTAX_ERROR && db.message().contains("multiple commands")
-        })
     }
 
     impl PgSession {
@@ -3118,11 +3688,46 @@ use super::graph::{
 /// schema, i.e. the first schema of its `search_path` that exists and that the role may
 /// use (NULL when there is none), where the server would create an unqualified table. It
 /// is the read's default schema: a bare name goes through the search path here as it does
-/// in `relation`, instead of meaning `public`. Names qualified: the session's
-/// `search_path` still applies here.
+/// in `relation`, instead of meaning `public`. Third column: the session's own
+/// `statement_timeout` ([`statement_timeout_of`]), which bounds the message that opens the
+/// read's transaction (#717). Names qualified: the session's `search_path` still applies
+/// here.
 const GRAPH_TX_PROBE: &str =
     "SELECT pg_catalog.now() OPERATOR(pg_catalog.=) pg_catalog.statement_timestamp(), \
-     pg_catalog.current_schema()";
+     pg_catalog.current_schema(), pg_catalog.current_setting('statement_timeout')";
+
+/// The session's `statement_timeout`, read after [`GRAPH_TX_PROBE`] was stopped as
+/// cancelled: was it the session's limit (#717)?
+const GRAPH_TIMEOUT_PROBE: &str = "SELECT pg_catalog.current_setting('statement_timeout')";
+
+/// A `statement_timeout` as `current_setting` / `SHOW` give it: an integer in the largest
+/// unit that divides it (`2ms`, `30s`, `5min`, `1h`, `1d`; no unit: milliseconds), `0`
+/// (`Duration::ZERO`) when there is none. `None` when it does not read so.
+fn statement_timeout_of(text: &str) -> Option<Duration> {
+    let text = text.trim();
+    let digits = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
+    let (n, unit) = text.split_at(digits);
+    let n: u64 = n.parse().ok()?;
+    let ms: u64 = match unit {
+        "" | "ms" => 1,
+        "s" => 1_000,
+        "min" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return None,
+    };
+    Some(Duration::from_millis(n.checked_mul(ms)?))
+}
+
+/// The limit a statement run under the session's `statement_timeout` is judged against:
+/// none (`Duration::MAX`, never a timeout) when the setting is 0.
+fn graph_limit_of(session: Duration) -> Duration {
+    if session.is_zero() {
+        Duration::MAX
+    } else {
+        session
+    }
+}
 
 /// One row when the schema exists: its number of tables, counted up to `$2` (the table
 /// cap + 1) and no further.
@@ -3240,14 +3845,26 @@ const GRAPH_TIMEOUT_SETTING: &str = "statement_timeout";
 /// How a statement of the read failed, from the server's SQLSTATE and message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GraphFailure {
-    /// Stopped at the statement timeout: 57014 with the server's (English) wording, or,
-    /// on a server that words it otherwise, once the limit has passed.
+    /// Stopped at the statement timeout: 57014 met once the limit it ran under has passed
+    /// (in any language), or with the server's English wording.
     TimedOut,
     /// 25P02 inside the read's own transaction: the server stopped an earlier statement
     /// and that error did not reach this side.
     Interrupted,
     /// Anything else, a cancel request included: mapped like every other call.
     Other,
+}
+
+/// The only reading of a server message's text left in this driver (#441). A cancel
+/// request and `statement_timeout` raise the same SQLSTATE (57014) from the same server
+/// routine; only the wording differs ("canceling statement due to statement timeout" /
+/// "… due to user request"), and it follows `lc_messages`. So it is a hint, never the
+/// only test: [`graph_failure`] also takes a 57014 met once the limit has passed as the
+/// timeout, which holds in any language. That limit is the one the statement ran under:
+/// the session's own for the probe and the message that opens the transaction (#717), the
+/// one the server confirmed for the others.
+fn says_statement_timeout(message: &str) -> bool {
+    message.contains("statement timeout")
 }
 
 fn graph_failure(
@@ -3259,7 +3876,7 @@ fn graph_failure(
     match code {
         Some(c)
             if *c == SqlState::QUERY_CANCELED
-                && (message.contains("statement timeout") || elapsed >= limit) =>
+                && (says_statement_timeout(message) || elapsed >= limit) =>
         {
             GraphFailure::TimedOut
         }
@@ -3358,12 +3975,21 @@ impl PgSession {
         let time = read.limits().time;
         let _gate = self.gate.write().await;
         let client = self.client()?;
-        // The session's own statement timeout, if any, already bounds the probe.
-        let timing = (Instant::now(), time);
-        let probe = client
-            .simple_query(GRAPH_TX_PROBE)
-            .await
-            .map_err(|e| self.graph_err(schema.unwrap_or("(default)"), e, timing, false))?;
+        // The session's own statement timeout, if any, bounds the probe: unknown until it
+        // answers, so read after a cancel, to tell its timeout from a cancel request.
+        let started = Instant::now();
+        let probe = match client.simple_query(GRAPH_TX_PROBE).await {
+            Ok(probe) => probe,
+            Err(e) => {
+                let limit = if e.code() == Some(&SqlState::QUERY_CANCELED) {
+                    self.session_graph_limit(&client).await
+                } else {
+                    None
+                };
+                let timing = (started, limit.unwrap_or(time));
+                return Err(self.graph_err(schema.unwrap_or("(default)"), e, timing, false));
+            }
+        };
         let row = probe.iter().find_map(|m| match m {
             SimpleQueryMessage::Row(r) => Some(r),
             _ => None,
@@ -3376,13 +4002,19 @@ impl PgSession {
             ));
         }
         let current = row.and_then(|r| r.try_get(1).ok().flatten());
+        // The limit of the message that opens the transaction; the read's own when the
+        // server did not say (as before #717).
+        let session_limit = row
+            .and_then(|r| r.try_get(2).ok().flatten())
+            .and_then(statement_timeout_of)
+            .map_or(time, graph_limit_of);
         let schema = schema.or(current).ok_or_else(graph::no_default_schema)?;
         read.set_schema(schema);
         let mut tx = GraphTx {
             session: self,
             open: true,
         };
-        let result = self.graph_tx(&client, read).await;
+        let result = self.graph_tx(&client, read, session_limit).await;
         if result.is_err() {
             self.rollback(&client).await;
         }
@@ -3390,16 +4022,35 @@ impl PgSession {
         result
     }
 
+    /// The session's `statement_timeout` as a limit ([`graph_limit_of`]); `None` when it
+    /// cannot be read.
+    async fn session_graph_limit(&self, client: &Client) -> Option<Duration> {
+        let rows = client.simple_query(GRAPH_TIMEOUT_PROBE).await.ok()?;
+        rows.iter()
+            .find_map(|m| match m {
+                SimpleQueryMessage::Row(r) => r.try_get(0).ok().flatten(),
+                _ => None,
+            })
+            .and_then(statement_timeout_of)
+            .map(graph_limit_of)
+    }
+
     /// `BEGIN` with the read's settings, the four statements, `COMMIT`. On an error the
-    /// caller rolls back.
-    async fn graph_tx(&self, client: &Client, read: &mut GraphRead) -> AppResult<SchemaGraph> {
+    /// caller rolls back. `session_limit`: the session's own statement timeout, under which
+    /// the opening message runs.
+    async fn graph_tx(
+        &self,
+        client: &Client,
+        read: &mut GraphRead,
+        session_limit: Duration,
+    ) -> AppResult<SchemaGraph> {
         let schema = read.schema().to_string();
         let time = read.limits().time;
         let started = Instant::now();
         let begun = client
             .simple_query(&graph_begin_sql(time))
             .await
-            .map_err(|e| self.graph_err(&schema, e, (started, time), true))?;
+            .map_err(|e| self.graph_err(&schema, e, (started, session_limit), true))?;
         // The limit the server took: the read's, or a smaller one of the role or database.
         let timeout = begun
             .iter()
@@ -3622,10 +4273,14 @@ mod graph_tests {
                 assert!(sql[i + 1..].starts_with("pg_catalog."), "{sql}");
             }
         }
-        assert_eq!(
-            safety::classify(Dialect::Postgres, GRAPH_TX_PROBE),
-            StatementClass::Read
-        );
+        for probe in [GRAPH_TX_PROBE, GRAPH_TIMEOUT_PROBE] {
+            assert_eq!(safety::classify(Dialect::Postgres, probe), StatementClass::Read);
+            // The session's own limit, which bounds the probe and the read's BEGIN (#717).
+            assert!(
+                probe.contains("pg_catalog.current_setting('statement_timeout')"),
+                "{probe}"
+            );
+        }
     }
 
     #[test]
@@ -3709,6 +4364,427 @@ mod tests {
     use super::*;
     use crate::driver::DriverKind;
     use crate::driver::tls::SslConfig;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// #664: the cancel is held to TLS exactly when the session negotiated it, for every
+    /// mode and handshake outcome, and never for a state that is not TLS.
+    #[test]
+    fn cancel_needs_tls_follows_the_negotiated_state() {
+        use SslMode::*;
+        for mode in [Disable, Prefer, Require, VerifyCa, VerifyFull] {
+            for encrypted in [false, true] {
+                let state = TlsState::negotiated(mode, encrypted);
+                assert_eq!(cancel_needs_tls(state), encrypted, "{mode:?} encrypted={encrypted}");
+            }
+        }
+        for state in [TlsState::Off, TlsState::Unknown, TlsState::NotApplicable] {
+            assert!(!cancel_needs_tls(state), "{state:?}");
+        }
+        for state in [TlsState::Unverified, TlsState::VerifiedCa, TlsState::Verified] {
+            assert!(cancel_needs_tls(state), "{state:?}");
+        }
+    }
+
+    /// The server declines TLS: only the SSL request went out, the answer fails the read
+    /// and nothing more can be written.
+    #[tokio::test]
+    async fn tls_only_stream_sends_nothing_after_a_refusal() {
+        let (ours, mut server) = tokio::io::duplex(64);
+        let mut s = TlsOnly::new(ours);
+        s.write_all(&SSL_REQUEST).await.unwrap();
+        s.flush().await.unwrap();
+        server.write_all(b"N").await.unwrap();
+        let mut answer = [0u8; 1];
+        let refused = s.read_exact(&mut answer).await.unwrap_err();
+        assert_eq!(refused.to_string(), CANCEL_NEEDS_TLS);
+        assert!(s.write_all(&[0, 0, 0, 16, 4, 210, 22, 46]).await.is_err());
+        drop(s);
+        let mut seen = Vec::new();
+        server.read_to_end(&mut seen).await.unwrap();
+        assert_eq!(seen, SSL_REQUEST);
+    }
+
+    /// Nothing but the SSL request goes out before the server's answer: a cancel request
+    /// written first (a `Disable` mode) is refused, unsent.
+    #[tokio::test]
+    async fn tls_only_stream_refuses_anything_but_the_ssl_request_first() {
+        let (ours, mut server) = tokio::io::duplex(64);
+        let mut s = TlsOnly::new(ours);
+        assert!(s.write_all(&[0, 0, 0, 16, 4, 210, 22, 46]).await.is_err());
+        drop(s);
+        let mut seen = Vec::new();
+        server.read_to_end(&mut seen).await.unwrap();
+        assert!(seen.is_empty(), "{seen:?}");
+    }
+
+    /// An old server answers the SSL request with an ErrorResponse ('E'): refused, with the
+    /// fixed text, and nothing more goes out.
+    #[tokio::test]
+    async fn tls_only_stream_refuses_an_error_response_answer() {
+        let (ours, mut server) = tokio::io::duplex(64);
+        let mut s = TlsOnly::new(ours);
+        s.write_all(&SSL_REQUEST).await.unwrap();
+        server.write_all(b"Eoops").await.unwrap();
+        let mut answer = [0u8; 1];
+        let refused = s.read_exact(&mut answer).await.unwrap_err();
+        assert_eq!(refused.to_string(), CANCEL_NEEDS_TLS);
+        assert!(s.write_all(&[0, 0, 0, 16, 4, 210, 22, 46]).await.is_err());
+        drop(s);
+        let mut seen = Vec::new();
+        server.read_to_end(&mut seen).await.unwrap();
+        assert_eq!(seen, SSL_REQUEST);
+    }
+
+    /// The peer closes instead of answering: refused with the same fixed text as "N".
+    #[tokio::test]
+    async fn tls_only_stream_refuses_eof_in_the_answer_phase() {
+        let (ours, mut server) = tokio::io::duplex(64);
+        let mut s = TlsOnly::new(ours);
+        s.write_all(&SSL_REQUEST).await.unwrap();
+        let mut sent = [0u8; 8];
+        server.read_exact(&mut sent).await.unwrap();
+        drop(server);
+        let mut answer = [0u8; 1];
+        let refused = s.read_exact(&mut answer).await.unwrap_err();
+        assert_eq!(refused.to_string(), CANCEL_NEEDS_TLS);
+        assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+    }
+
+    /// "N" is refused with the fixed text.
+    #[tokio::test]
+    async fn tls_only_stream_refuses_an_n_answer() {
+        let (ours, mut server) = tokio::io::duplex(64);
+        let mut s = TlsOnly::new(ours);
+        s.write_all(&SSL_REQUEST).await.unwrap();
+        server.write_all(b"N").await.unwrap();
+        let mut answer = [0u8; 1];
+        let refused = s.read_exact(&mut answer).await.unwrap_err();
+        assert_eq!(refused.to_string(), CANCEL_NEEDS_TLS);
+    }
+
+    /// "S" followed in the SAME read by extra bytes: the guard reads exactly one byte, so
+    /// the rest stays unread for the TLS layer (here it is the next thing a read returns).
+    /// That is the safe outcome: no byte injected in clear text before the handshake is
+    /// taken as protocol data, the class of CVE-2021-23222 (the guard never hands rustls
+    /// anything beyond the "S" before the handshake runs).
+    #[tokio::test]
+    async fn tls_only_stream_reads_one_byte_of_the_answer() {
+        let (ours, mut server) = tokio::io::duplex(64);
+        let mut s = TlsOnly::new(ours);
+        s.write_all(&SSL_REQUEST).await.unwrap();
+        server.write_all(b"Sextra").await.unwrap();
+        let mut first = [0u8; 16];
+        let n = s.read(&mut first).await.unwrap();
+        assert_eq!(&first[..n], b"S", "exactly the answer byte");
+        let mut rest = [0u8; 5];
+        s.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"extra");
+    }
+
+    /// A write while the server's answer is awaited is refused, and nothing reaches it.
+    #[tokio::test]
+    async fn tls_only_stream_refuses_a_write_in_the_answer_phase() {
+        let (ours, mut server) = tokio::io::duplex(64);
+        let mut s = TlsOnly::new(ours);
+        s.write_all(&SSL_REQUEST).await.unwrap();
+        assert!(s.write_all(b"more").await.is_err());
+        drop(s);
+        let mut seen = Vec::new();
+        server.read_to_end(&mut seen).await.unwrap();
+        assert_eq!(seen, SSL_REQUEST);
+    }
+
+    /// A first write that is not a prefix of the SSL request is refused before any byte
+    /// goes out, also when it starts like it and then differs.
+    #[tokio::test]
+    async fn tls_only_stream_refuses_a_non_prefix_write_before_sending() {
+        for bad in [&[0u8, 0, 0, 8, 4, 210, 22, 46][..], &[0u8, 0, 0, 9][..], b"x"] {
+            let (ours, mut server) = tokio::io::duplex(64);
+            let mut s = TlsOnly::new(ours);
+            assert!(s.write_all(bad).await.is_err(), "{bad:?}");
+            drop(s);
+            let mut seen = Vec::new();
+            server.read_to_end(&mut seen).await.unwrap();
+            assert!(seen.is_empty(), "{bad:?} reached the inner stream: {seen:?}");
+        }
+    }
+
+    /// The server accepts TLS: from its "S" on, bytes pass both ways untouched.
+    #[tokio::test]
+    async fn tls_only_stream_passes_through_once_the_server_accepts() {
+        let (ours, mut server) = tokio::io::duplex(64);
+        let mut s = TlsOnly::new(ours);
+        s.write_all(&SSL_REQUEST).await.unwrap();
+        server.write_all(b"Shello").await.unwrap();
+        let mut answer = [0u8; 1];
+        s.read_exact(&mut answer).await.unwrap();
+        assert_eq!(&answer, b"S");
+        let mut rest = [0u8; 5];
+        s.read_exact(&mut rest).await.unwrap();
+        assert_eq!(&rest, b"hello");
+        s.write_all(b"tls records").await.unwrap();
+        drop(s);
+        let mut seen = Vec::new();
+        server.read_to_end(&mut seen).await.unwrap();
+        assert_eq!(&seen[8..], b"tls records");
+    }
+
+    /// Every SQLSTATE the driver maps, in both phases (#441): read from the code alone.
+    #[test]
+    fn server_errors_are_classified_by_sqlstate() {
+        use ErrorKind::*;
+        let cases: &[(&str, ErrorKind, ErrorKind)] = &[
+            // (SQLSTATE, while connecting, on an open session) for a plain ERROR
+            ("28P01", Auth, Auth),
+            // Refused by the server's access rules: no password helps (#717). An
+            // authentication method that failed is told apart by its routine
+            // (`login_refusals_are_told_apart_by_routine`).
+            ("28000", Connection, Query),
+            ("57014", Cancelled, Cancelled),
+            ("3D000", NotFound, NotFound),
+            ("57P01", ConnectionLost, Query),
+            ("57P02", ConnectionLost, Query),
+            ("57P05", ConnectionLost, Query),
+            ("25P03", ConnectionLost, Query),
+            ("08000", Connection, Query),
+            ("08003", Connection, Query),
+            ("08006", Connection, Query),
+            ("08001", Connection, Query),
+            ("08004", Connection, Query),
+            ("08P01", Connection, Query),
+            ("53300", Connection, Connection),
+            ("57P03", Connection, Connection),
+            // Query, as on MySQL / MariaDB; the backend reads the SQLSTATE where it matters.
+            ("42501", Query, Query),
+            ("23505", Query, Query),
+            ("23503", Query, Query),
+            ("23502", Query, Query),
+            ("23514", Query, Query),
+            ("42P01", Query, Query),
+            ("42703", Query, Query),
+            ("3F000", Query, Query),
+            ("42704", Query, Query),
+            ("42601", Query, Query),
+            ("40001", Query, Query),
+            ("40P01", Query, Query),
+            ("55P03", Query, Query),
+            ("25006", Query, Query),
+            ("25P02", Query, Query),
+            ("XX000", Query, Query),
+        ];
+        for (state, connect, live) in cases {
+            let code = SqlState::from_code(state);
+            assert_eq!(
+                kind_of(&code, Some(Severity::Error), Phase::Connect),
+                *connect,
+                "{state} connecting"
+            );
+            assert_eq!(
+                kind_of(&code, Some(Severity::Error), Phase::Live),
+                *live,
+                "{state} live, ERROR"
+            );
+        }
+    }
+
+    /// The codes that can end a session end it only when the server says FATAL / PANIC
+    /// (the non-localised severity): the same codes come as a plain ERROR from a foreign
+    /// server (`postgres_fdw`, `dblink`) while the session is healthy.
+    #[test]
+    fn session_ending_codes_need_a_fatal_severity() {
+        use ErrorKind::*;
+        let codes = [
+            "57P01", "57P02", "57P05", "25P03", "08000", "08003", "08006", "08001", "08004",
+            "08P01",
+        ];
+        for state in codes {
+            let code = SqlState::from_code(state);
+            for fatal in [Severity::Fatal, Severity::Panic] {
+                assert_eq!(
+                    kind_of(&code, Some(fatal), Phase::Live),
+                    ConnectionLost,
+                    "{state} {fatal:?}"
+                );
+            }
+            for plain in [Severity::Error, Severity::Warning] {
+                assert_eq!(kind_of(&code, Some(plain), Phase::Live), Query, "{state} {plain:?}");
+            }
+            // Connecting: unchanged by the severity.
+            let connecting = kind_of(&code, None, Phase::Connect);
+            for sev in [Some(Severity::Fatal), Some(Severity::Error)] {
+                assert_eq!(kind_of(&code, sev, Phase::Connect), connecting, "{state} connecting");
+            }
+        }
+    }
+
+    /// No non-localised severity (a server older than 9.6): the codes that ended the
+    /// session before #441 still do, the ones added by #441 are plain `Query`.
+    #[test]
+    fn unknown_severity_keeps_the_previous_mapping() {
+        use ErrorKind::*;
+        for (state, live) in [
+            ("57P01", ConnectionLost),
+            ("57P02", ConnectionLost),
+            ("57P05", Query),
+            ("25P03", Query),
+            ("08006", Query),
+            ("08P01", Query),
+        ] {
+            let code = SqlState::from_code(state);
+            assert_eq!(kind_of(&code, None, Phase::Live), live, "{state} without severity");
+        }
+    }
+
+    /// A catalog read names a vanished object `NotFound`, keeps the server's text, and
+    /// leaves other errors as they were mapped.
+    #[test]
+    fn catalog_reads_make_missing_objects_not_found() {
+        for state in ["42P01", "3F000", "42704"] {
+            let code = SqlState::from_code(state);
+            let err = catalog_kind(AppError::new(ErrorKind::Query, "gone"), Some(&code));
+            assert_eq!(err.kind, ErrorKind::NotFound, "{state}");
+            assert_eq!(err.message, "gone");
+        }
+        for state in ["42703", "42501", "57014"] {
+            let code = SqlState::from_code(state);
+            let err = catalog_kind(AppError::new(ErrorKind::Query, "x"), Some(&code));
+            assert_eq!(err.kind, ErrorKind::Query, "{state}");
+        }
+        assert_eq!(
+            catalog_kind(AppError::new(ErrorKind::ConnectionLost, "x"), None).kind,
+            ErrorKind::ConnectionLost
+        );
+    }
+
+    #[test]
+    fn login_refusals_are_auth_in_any_phase() {
+        use ErrorKind::*;
+        // A login refusal stays `Auth` (it drives the password prompt) in both phases, and
+        // a privilege refusal never becomes one.
+        for phase in [Phase::Connect, Phase::Live] {
+            assert_eq!(kind_of(&SqlState::INVALID_PASSWORD, None, phase), Auth);
+            assert_ne!(kind_of(&SqlState::INSUFFICIENT_PRIVILEGE, None, phase), Auth);
+        }
+    }
+
+    /// 28000 is one code for a refusal of the access rules (pg_hba.conf: no entry, a
+    /// `reject` line, a required client certificate; a role that may not log in) and for an
+    /// authentication method that failed (LDAP, PAM, RADIUS, BSD: a password the user typed;
+    /// also peer, ident, cert, GSSAPI). Only the second can be fixed by typing the password
+    /// again: the server raises it from `auth_failed`, the first from `ClientAuthentication`
+    /// or `InitializeSessionUserId`. Routines are source names, never translated (#717).
+    #[test]
+    fn login_refusals_are_told_apart_by_routine() {
+        use ErrorKind::*;
+        let rules = SqlState::INVALID_AUTHORIZATION_SPECIFICATION;
+        let fatal = Some(Severity::Fatal);
+        for phase in [Phase::Connect, Phase::Live] {
+            assert_eq!(server_kind(&rules, fatal, Some("auth_failed"), phase), Auth);
+            // A wrong password (scram-sha-256, md5, password) is 28P01 from any routine.
+            for routine in [Some("auth_failed"), Some("ClientAuthentication"), None] {
+                let code = SqlState::INVALID_PASSWORD;
+                assert_eq!(server_kind(&code, fatal, routine, phase), Auth, "{routine:?}");
+            }
+        }
+        for routine in [
+            Some("ClientAuthentication"),
+            Some("InitializeSessionUserId"),
+            Some("anything_else"),
+            None,
+        ] {
+            assert_eq!(
+                server_kind(&rules, fatal, routine, Phase::Connect),
+                Connection,
+                "{routine:?}"
+            );
+        }
+        // Other codes keep their mapping whatever the routine.
+        let canceled = SqlState::QUERY_CANCELED;
+        assert_eq!(server_kind(&canceled, None, Some("auth_failed"), Phase::Live), Cancelled);
+    }
+
+    /// A refusal of the access rules keeps the server's text, which names the host, user,
+    /// database and encryption it saw (no secret), and says what to check; other errors
+    /// keep the server's text alone.
+    #[test]
+    fn access_rule_refusal_says_what_to_check() {
+        let rules = SqlState::INVALID_AUTHORIZATION_SPECIFICATION;
+        let said = "no pg_hba.conf entry for host \"10.0.0.7\", user \"app\", database \"shop\", \
+                    no encryption";
+        let text = login_text(&rules, Some("ClientAuthentication"), said);
+        assert!(text.starts_with(said), "{text}");
+        assert!(text.contains("pg_hba.conf"), "{text}");
+        assert!(text.contains("not a password"), "{text}");
+        // In any language: the hint follows the routine, not the words.
+        let fr = "aucune entrée dans pg_hba.conf pour l'hôte « 10.0.0.7 »";
+        assert!(login_text(&rules, Some("ClientAuthentication"), fr).starts_with(fr));
+        assert_ne!(login_text(&rules, Some("ClientAuthentication"), fr), fr);
+        for (code, routine) in [
+            (rules.clone(), Some("auth_failed")),
+            (rules.clone(), Some("InitializeSessionUserId")),
+            (rules.clone(), None),
+            (SqlState::INVALID_PASSWORD, Some("ClientAuthentication")),
+        ] {
+            assert_eq!(login_text(&code, routine, "x"), "x", "{code:?} {routine:?}");
+        }
+    }
+
+    /// `current_setting('statement_timeout')` / `SHOW` give the value in the largest unit
+    /// that divides it (`2ms`, `30s`, `5min`, `1h`, `1d`), `0` when there is none.
+    #[test]
+    fn session_statement_timeout_is_read_with_its_unit() {
+        for (text, ms) in [
+            ("0", Some(0)),
+            ("2ms", Some(2)),
+            ("1500ms", Some(1500)),
+            ("30s", Some(30_000)),
+            ("5min", Some(300_000)),
+            ("1h", Some(3_600_000)),
+            ("1d", Some(86_400_000)),
+            ("250", Some(250)),
+            (" 7s ", Some(7000)),
+            ("", None),
+            ("ms", None),
+            ("5 parsecs", None),
+            ("-1s", None),
+        ] {
+            assert_eq!(
+                statement_timeout_of(text),
+                ms.map(Duration::from_millis),
+                "{text:?}"
+            );
+        }
+        // 0 lifts the limit: never a timeout, however long the statement took.
+        assert_eq!(graph_limit_of(Duration::ZERO), Duration::MAX);
+        assert_eq!(graph_limit_of(Duration::from_millis(2)), Duration::from_millis(2));
+    }
+
+    /// The several-statements refusal is told apart from other syntax errors by the
+    /// server routine, whatever language the message is in.
+    #[test]
+    fn multiple_commands_is_read_from_code_and_routine() {
+        let syntax = SqlState::SYNTAX_ERROR;
+        assert!(is_multiple_commands(&syntax, Some("exec_parse_message")));
+        // A parser error: same SQLSTATE, another routine.
+        assert!(!is_multiple_commands(&syntax, Some("scanner_yyerror")));
+        assert!(!is_multiple_commands(&syntax, Some("base_yyerror")));
+        // No routine sent (a server that omits it): the plain syntax error.
+        assert!(!is_multiple_commands(&syntax, None));
+        // The routine with another code is not this refusal.
+        let other = SqlState::INDETERMINATE_DATATYPE;
+        assert!(!is_multiple_commands(&other, Some("exec_parse_message")));
+    }
+
+    #[test]
+    fn catalog_reads_name_missing_objects() {
+        for state in ["42P01", "3F000", "42704"] {
+            assert!(names_a_missing_object(Some(&SqlState::from_code(state))), "{state}");
+        }
+        for state in ["42703", "42501", "42601", "57014"] {
+            assert!(!names_a_missing_object(Some(&SqlState::from_code(state))), "{state}");
+        }
+        assert!(!names_a_missing_object(None));
+    }
 
     /// PostgreSQL 18 virtual generated columns (`attgenerated = 'v'`) read VIRTUAL in the
     /// DDL; the test matrix has no PostgreSQL 18 (`tests/table_info.rs` skips there).

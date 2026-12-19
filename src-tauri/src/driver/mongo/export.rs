@@ -8,8 +8,9 @@
 //! `$merge`; the query bar's text is parsed as data (`$where`, `$function`, `$accumulator`
 //! refused). Before it, like a page, the session asks once per collection whether the
 //! object is a plain collection (`MongoSession::plain_collection`: a `listCollections` of that
-//! one name, kept for the session), which decides the `{_id: 1}` sort.
-//! `tests::sends_only_the_find` pins every method this file calls (an allow-list).
+//! one name, kept for the session), which decides the `{_id: 1}` sort. A cancelled export
+//! also sends `killSessions` of its own session (see Cancel below), which kills, never
+//! writes. `tests::sends_only_the_find` pins every method this file calls (an allow-list).
 //!
 //! Streamed and bounded in bytes, never in documents: one cursor read in batches of at most
 //! [`EXPORT_BATCH_DOCS`] documents (and the server's 16 MiB per batch), each document handed
@@ -23,7 +24,17 @@
 //! while the export waits for the disk. The cursor is kept alive by its `getMore`s (no
 //! `noCursorTimeout`). Cancel: dropping the export's future (the job's cancel, the
 //! workspace closing, `out` closing) drops the cursor, which the driver kills on the
-//! server (`killCursors`).
+//! server (`killCursors`). That alone leaves a cursor open when the future is dropped
+//! before the driver built the cursor, while the `find` runs or after it answered: the
+//! server finishes the `find` whatever happens to the connection and opens the cursor,
+//! which no one kills before the server's ten-minute idle timeout (#912). So the `find`
+//! and its `getMore`s run in an explicit session of their own, and a future dropped before
+//! the cursor is exhausted sends `killSessions` for it (`ExportSession`: the server kills
+//! the session's operation in progress and closes its cursors; a user may always kill its
+//! own sessions; the session goes back to the pool only once the kill is answered). The
+//! kill goes to the server the `find` was sent to (#915), not wherever the read preference
+//! would pick again. A server without sessions gets the `find` in no session, with only the
+//! driver's `killCursors`.
 //!
 //! Formats. JSON: an array, one document per line, in relaxed or canonical Extended JSON
 //! (canonical keeps every type: Int64, Decimal128, dates, ObjectId, binary read back as
@@ -45,8 +56,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::time::Duration;
 
+use mongodb::action::Find;
 use mongodb::bson::spec::BinarySubtype;
-use mongodb::bson::{Bson, Document, RawDocumentBuf};
+use mongodb::bson::{Bson, Document, RawDocument, RawDocumentBuf, doc};
+use mongodb::options::{SelectionCriteria, ServerAddress};
+use mongodb::{ClientSession, Collection, Cursor, Database, ServerInfo, SessionCursor};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
@@ -74,6 +88,13 @@ pub const MAX_CSV_FIELDS: usize = MAX_COLUMNS;
 /// `maxTimeMS` of the export's cursor when the query bar gives none: one hour of the
 /// server's work, the bar's own maximum.
 pub const EXPORT_MAX_TIME_MS: u64 = MAX_TIME_MS_LIMIT;
+
+/// How long one `killSessions` of a cancelled export may take before it is sent again.
+const KILL_SESSION_BOUND: Duration = Duration::from_secs(10);
+/// Pause between two `killSessions` that got no answer.
+const KILL_SESSION_RETRY: Duration = Duration::from_secs(5);
+/// Longest a cancelled export's session is held out of the pool waiting for an answer.
+const KILL_SESSION_HOLD: Duration = Duration::from_secs(31 * 60);
 
 /// What is exported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -385,6 +406,181 @@ async fn writer_thread(
         .map_err(|_| AppError::new(ErrorKind::Io, "writing the export failed"))?
 }
 
+/// The export's `find`, the one command it sends (the page's builder, its batch size).
+fn find_of<'a>(coll: &'a Collection<RawDocumentBuf>, spec: &FindSpec) -> Find<'a, RawDocumentBuf> {
+    coll.find(spec.filter.clone())
+        .with_options(spec.find_options(EXPORT_BATCH_DOCS))
+}
+
+/// The server has no sessions (no `logicalSessionTimeoutMinutes`): the driver refuses an
+/// explicit one before sending anything.
+fn is_sessionless(e: &mongodb::error::Error) -> bool {
+    matches!(
+        e.kind.as_ref(),
+        mongodb::error::ErrorKind::SessionsNotSupported
+    )
+}
+
+/// The export's cursor, in its explicit session, or in none on a server without sessions.
+/// The cursor is dropped before its session (field order).
+enum ExportCursor {
+    InSession(SessionCursor<RawDocumentBuf>, ExportSession),
+    Plain(Cursor<RawDocumentBuf>),
+}
+
+impl ExportCursor {
+    async fn advance(&mut self) -> mongodb::error::Result<bool> {
+        match self {
+            Self::InSession(cursor, session) => cursor.advance(session.get()).await,
+            Self::Plain(cursor) => cursor.advance().await,
+        }
+    }
+
+    fn current(&self) -> &RawDocument {
+        match self {
+            Self::InSession(cursor, _) => cursor.current(),
+            Self::Plain(cursor) => cursor.current(),
+        }
+    }
+
+    /// The cursor is exhausted: the server closed it itself, nothing to kill.
+    fn exhausted(&mut self) {
+        if let Self::InSession(_, session) = self {
+            session.disarm();
+        }
+    }
+}
+
+/// The export's own server session. Dropped armed, that is when the export's future is
+/// dropped (cancel) or the read ends before the cursor is exhausted, it sends `killSessions`
+/// of its id in a task of its own: the server kills the session's operation in progress and
+/// closes its cursors. That covers what the driver's own `killCursors` misses: a `find`
+/// still running or answered, its cursor not built yet (#912).
+///
+/// The session goes back to the driver's pool (from which every implicit session of the
+/// other reads is taken, most recent first) only once the kill's outcome is known
+/// ([`kill_answered`]): a kill still on its way would otherwise stop an unrelated read that
+/// took the same id. Without an answer (no reply within [`KILL_SESSION_BOUND`], a network
+/// error) the kill is sent again until one comes, the session held all along; after
+/// [`KILL_SESSION_HOLD`] it is let go, by then too old for the pool to keep it (the server's
+/// default session timeout, 30 minutes) and far past any delayed kill. A client shut down
+/// ends the wait at once.
+///
+/// The kill goes to the server selected for the session's latest operation, the `find` or
+/// its `getMore`s (recorded by the driver before the command is sent, `TableMax (#915)` in
+/// `vendor/mongodb`): with `secondary` / `nearest` on a replica set, or several `mongos`,
+/// the read preference would pick again and could reach another member, which kills nothing
+/// (#915). Address unknown (no operation was sent): the client's read preference, as before.
+///
+/// Limits: a kill that overtakes a `find` already written but not yet started on the server
+/// (a sub-millisecond window) finds nothing to kill. When the pinned server cannot be selected
+/// (it left the topology, is unreachable, or the `find` failed at connection checkout after
+/// its server was selected) every kill fails, so it is sent again every
+/// [`KILL_SESSION_BOUND`] + [`KILL_SESSION_RETRY`] (about 15 s) and the session is held out of
+/// the pool up to [`KILL_SESSION_HOLD`] (31 min). A `find` the driver retried on another member
+/// (a retryable read error) leaves the first member's operation, if it still runs, unkilled:
+/// only the latest server is recorded.
+struct ExportSession {
+    admin: Database,
+    session: Option<Box<ClientSession>>,
+    armed: bool,
+}
+
+impl ExportSession {
+    fn new(db: &Database, session: ClientSession) -> Self {
+        Self {
+            admin: db.client().database("admin"),
+            session: Some(Box::new(session)),
+            armed: true,
+        }
+    }
+
+    fn get(&mut self) -> &mut ClientSession {
+        self.session
+            .as_deref_mut()
+            .expect("the session is only taken when dropped")
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// The command sent for `lsid` (the session's id document, `{id: <UUID>}`).
+    fn command(lsid: Document) -> Document {
+        doc! { "killSessions": [lsid] }
+    }
+}
+
+impl Drop for ExportSession {
+    fn drop(&mut self) {
+        let Some(session) = self.session.take() else {
+            return;
+        };
+        if !self.armed {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let admin = self.admin.clone();
+        let lsid = session.id().clone();
+        let criteria = kill_criteria(
+            session.tablemax_last_server().cloned(),
+            admin.selection_criteria().cloned(),
+        );
+        runtime.spawn(async move {
+            let held_since = tokio::time::Instant::now();
+            loop {
+                let mut kill = admin.run_command(ExportSession::command(lsid.clone()));
+                if let Some(criteria) = criteria.clone() {
+                    kill = kill.selection_criteria(criteria);
+                }
+                let answer = tokio::time::timeout(KILL_SESSION_BOUND, kill).await.ok();
+                if answer.as_ref().is_some_and(kill_answered)
+                    || held_since.elapsed() >= KILL_SESSION_HOLD
+                {
+                    break;
+                }
+                tokio::time::sleep(KILL_SESSION_RETRY).await;
+            }
+            drop(session);
+        });
+    }
+}
+
+/// Where a cancelled export's `killSessions` goes: exactly the server at `address` (the one
+/// its session's last operation was sent to) when it is known, else `fallback` (the
+/// client's read preference).
+fn kill_criteria(
+    address: Option<ServerAddress>,
+    fallback: Option<SelectionCriteria>,
+) -> Option<SelectionCriteria> {
+    match address {
+        Some(address) => Some(SelectionCriteria::Predicate(Arc::new(
+            move |server: &ServerInfo| same_server(server.address(), &address),
+        ))),
+        None => fallback,
+    }
+}
+
+/// Whether `candidate` is the server at `pinned` (the driver's own equality: same host, same
+/// port, 27017 when none is written).
+fn same_server(candidate: &ServerAddress, pinned: &ServerAddress) -> bool {
+    candidate == pinned
+}
+
+/// Whether the outcome of a `killSessions` is known, so its session may go back to the
+/// pool: the server answered (done, or refused it: nothing will be killed), or the client
+/// is shut down (no pool to go back to). A network error leaves it unknown: the command may
+/// have reached the server.
+fn kill_answered(answer: &mongodb::error::Result<Document>) -> bool {
+    use mongodb::error::ErrorKind as K;
+    match answer {
+        Ok(_) => true,
+        Err(e) => matches!(e.kind.as_ref(), K::Command(_) | K::Shutdown),
+    }
+}
+
 /// How the read of the cursor ended.
 enum ReadEnd {
     /// Every document was handed over, then the end.
@@ -432,12 +628,24 @@ impl MongoSession {
             let failed = |e: mongodb::error::Error| read_error(&e, c.max_time);
             let read = async move {
                 if let Some(spec) = spec {
-                    let mut cursor = db
-                        .collection::<RawDocumentBuf>(&name)
-                        .find(spec.filter.clone())
-                        .with_options(spec.find_options(EXPORT_BATCH_DOCS))
+                    let coll = db.collection::<RawDocumentBuf>(&name);
+                    let session = db
+                        .client()
+                        .start_session()
+                        .causal_consistency(false)
                         .await
                         .map_err(failed)?;
+                    // Armed before the `find` is sent: see `ExportSession`.
+                    let mut session = ExportSession::new(&db, session);
+                    let mut cursor = match find_of(&coll, &spec).session(session.get()).await {
+                        Ok(cursor) => ExportCursor::InSession(cursor, session),
+                        Err(e) if is_sessionless(&e) => {
+                            session.disarm();
+                            drop(session);
+                            ExportCursor::Plain(find_of(&coll, &spec).await.map_err(failed)?)
+                        }
+                        Err(e) => return Err(failed(e)),
+                    };
                     while cursor.advance().await.map_err(failed)? {
                         let raw = cursor.current().to_raw_document_buf();
                         let need = raw.as_bytes().len().clamp(1, MAX_QUEUED_BYTES);
@@ -450,6 +658,7 @@ impl MongoSession {
                             return Ok(ReadEnd::WriterGone);
                         }
                     }
+                    cursor.exhausted();
                 }
                 Ok::<_, AppError>(match tx.send(Item::End).await {
                     Ok(()) => ReadEnd::Done,
@@ -502,33 +711,47 @@ mod tests {
     }
 
     /// Every method `export.rs` calls. The driver's: `collection`, `find`, `with_options`,
-    /// `advance`, `current` (the cursor); the session's `plain_collection` (a cached
+    /// `advance`, `current` (the cursor); `client`, `start_session`, `causal_consistency`,
+    /// `session`, `id`, `tablemax_last_server` (the export's own session and its server);
+    /// `database`, `selection_criteria`, `run_command` (its `killSessions`, #912), `address`
+    /// (of a server it may go to, #915); the session's `plain_collection` (a cached
     /// `listCollections`), `run`, `db_of`. The rest are std / bson / tokio accessors.
     const ALLOWED_METHODS: &[&str] = &[
         "acquire_many_owned",
+        "address",
         "advance",
         "all",
         "any",
         "as_bytes",
+        "as_deref_mut",
+        "as_ref",
         "as_str",
         "blocking_recv",
         "blocking_send",
+        "causal_consistency",
         "clamp",
+        "client",
         "clone",
         "cloned",
         "collect",
         "collection",
         "contains",
         "current",
+        "database",
         "db_of",
+        "disarm",
         "document",
+        "elapsed",
         "end",
+        "exhausted",
+        "expect",
         "extend_from_slice",
         "find",
         "find_options",
         "flush",
         "get",
         "header",
+        "id",
         "insert",
         "into",
         "into_canonical_extjson",
@@ -536,6 +759,7 @@ mod tests {
         "is_empty",
         "is_err",
         "is_none",
+        "is_some_and",
         "iter",
         "keys",
         "len",
@@ -543,16 +767,23 @@ mod tests {
         "map_err",
         "min",
         "name",
+        "ok",
         "plain_collection",
         "push",
         "push_str",
         "run",
+        "run_command",
         "saturating_add",
+        "selection_criteria",
         "send",
+        "session",
         "spawn",
         "stack_size",
         "start",
+        "start_session",
         "store",
+        "tablemax_last_server",
+        "take",
         "timestamp_millis",
         "to_hex",
         "to_raw_document_buf",
@@ -565,12 +796,60 @@ mod tests {
     ];
 
     #[test]
+    fn a_session_goes_back_only_once_its_kill_is_answered() {
+        use mongodb::error::{CommandError, Error, ErrorKind as K};
+        let refused: CommandError = mongodb::bson::from_document(
+            doc! {"code": 13, "codeName": "Unauthorized", "errmsg": "not authorized"},
+        )
+        .unwrap();
+        assert!(kill_answered(&Ok(doc! {"ok": 1})));
+        assert!(kill_answered(&Err(Error::from(K::Command(refused)))));
+        assert!(kill_answered(&Err(Error::from(K::Shutdown))));
+        // The command may have reached the server: hold the session.
+        let lost = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset");
+        assert!(!kill_answered(&Err(Error::from(K::Io(Arc::new(lost))))));
+        // Held past the server's default session timeout, the pool drops it.
+        assert!(KILL_SESSION_HOLD > Duration::from_secs(30 * 60));
+    }
+
+    #[test]
+    fn the_kill_goes_to_the_finds_server() {
+        use mongodb::options::ReadPreference;
+        let at = |s: &str| ServerAddress::parse(s).unwrap();
+        let secondary: SelectionCriteria = ReadPreference::Secondary {
+            options: Default::default(),
+        }
+        .into();
+        // Known: a predicate, whatever the client's read preference.
+        let pinned = kill_criteria(Some(at("db2.test:27018")), Some(secondary.clone()));
+        assert!(matches!(pinned, Some(SelectionCriteria::Predicate(_))));
+        let pinned = kill_criteria(Some(at("db2.test:27018")), None);
+        assert!(matches!(pinned, Some(SelectionCriteria::Predicate(_))));
+        // That predicate selects exactly the find's server.
+        assert!(same_server(&at("db2.test:27018"), &at("db2.test:27018")));
+        assert!(same_server(&at("db2.test"), &at("db2.test:27017")));
+        assert!(!same_server(&at("db1.test:27018"), &at("db2.test:27018")));
+        assert!(!same_server(&at("db2.test:27019"), &at("db2.test:27018")));
+        // Unknown (nothing sent): the client's read preference, as before #915.
+        assert_eq!(kill_criteria(None, Some(secondary.clone())), Some(secondary));
+        assert!(kill_criteria(None, None).is_none());
+    }
+
+    #[test]
     fn sends_only_the_find() {
         let source = include_str!("export.rs");
         let code = &source[..source.find("#[cfg(test)]").unwrap()];
         assert_eq!(code.matches(".find(").count(), 1);
         assert_eq!(code.matches(".find(spec.filter.clone())").count(), 1);
         assert_eq!(code.matches(".with_options(spec.find_options(EXPORT_BATCH_DOCS))").count(), 1);
+        // The other command: the cancelled export's `killSessions`.
+        assert_eq!(code.matches(".run_command(").count(), 1);
+        assert_eq!(code.matches(".run_command(ExportSession::command(lsid.clone()))").count(), 1);
+        let lsid = doc! {"id": Binary { subtype: BinarySubtype::Uuid, bytes: vec![7; 16] }};
+        assert_eq!(
+            ExportSession::command(lsid.clone()),
+            doc! {"killSessions": [lsid]}
+        );
         // Every method the file calls is on this list: a new driver call fails here first.
         let called = crate::driver::mongo::explain::tests::method_calls(code);
         let allowed: std::collections::BTreeSet<String> =

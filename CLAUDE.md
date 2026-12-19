@@ -1,7 +1,8 @@
 # TableMax — rules for Claude agents
 
-TableMax is a free, fast desktop database client (PostgreSQL, MySQL, MariaDB, SQLite) built
-with Tauri 2, React 19 + TypeScript and Rust. Linux first (Ubuntu, Wayland), code kept
+TableMax is a free, fast desktop database client (PostgreSQL, MySQL, MariaDB, SQLite; MongoDB
+read only) built with Tauri 2, React 19 + TypeScript and Rust. Redis, SQL Server and
+ClickHouse are experimental (`src-tauri/src/flags.rs`, `TABLEMAX_EXPERIMENTAL`). Linux first (Ubuntu, Wayland), code kept
 portable to macOS and Windows. Three developers work on it, each with Claude Code agents:
 the work lives in GitHub issues, one issue per branch, worktree and pull request.
 
@@ -20,23 +21,41 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
   announced (`README.md`).
 - `docs/research/` — background research (TablePlus behaviour, `.tableplusconnection` format).
 - `docs/notes/` — plan follow-ups (`plan-NN-followups.md`), manual checks (`plan-NN-manual-check.md`),
-  the UI redesign's (`ui-redesign-followups.md`, `ui-redesign-manual-check.md`), `team-setup.md`.
-- `scripts/` — test stack (`test-dbs.sh`, `test-secrets.sh`), `demo-db.sh`, team tooling
+  the UI redesign's (`ui-redesign-followups.md`, `ui-redesign-manual-check.md`), distribution's
+  (`distribution-01-followups.md`, `distribution-01-manual-check.md`: Linux, Mac and Windows
+  checks a human must do, updates included), `team-setup.md`,
+  import and export step 1's (`import-export-01-followups.md`, `import-export-01-manual-check.md`).
+- `scripts/` — test stack (`test-dbs.sh`, `test-secrets.sh`), `demo-db.sh` (seeds from
+  `scripts/demo/`, MongoDB's `shop` from `mongo.js`), team tooling
   (`plan-to-issues.mjs`, `github-bootstrap.sh`, `check-no-secrets.sh`), release checks
   (`release-bump.sh`, `release-check-version.sh`, `release-check-order.sh`: no stable after its
   own pre-release, `release-notes.sh`: curated notes of a version,
   `release-smoke.sh`, `release-smoke-windows.ps1`, `release-smoke-macos.sh`, `release-files.sh`,
-  `release-tools.sh`: pinned AppImage tools) and their tests, CI package install
-  (`ci-apt-install.sh`: time-limited downloads, falls back to the main Ubuntu archive).
+  `release-tools.sh`: pinned AppImage tools, `release-updater.sh`: update signatures and
+  `latest.json`, `release-signer.sh`: the pinned Tauri signer of the sign job, `release-macos-needed.sh`, `release-check-absent.sh`) and their tests
+  (`test-release-scripts.sh`), the end-to-end update test (`update-e2e.sh`, `update-e2e.ps1`), CI package install
+  (`ci-apt-install.sh`: time-limited downloads, falls back to the main Ubuntu archive; also run inside the e2e and smoke containers with `APT_INSTALL_SUDO=`).
 - `tests/docker/` — test container files (PostgreSQL TLS entrypoint, test sshd, ClickHouse
   server and user settings, Redis configuration).
 - `tests/layout/` — layout suite (#590): Playwright, the built frontend in Chromium with a fake
-  backend (`fakeBackend.ts`), one geometry check (`geometry.ts`) on every screen of `screens.spec.ts`.
+  backend (`fakeBackend.ts`), one geometry check (`geometry.ts`) on every screen of `screens.spec.ts`
+  (a control out of its workspace pane, text marked `data-whole` shown in part: #636).
+  `LAYOUT_SHOTS=<dir>` saves a screenshot of every size (a pull request's before / after).
   Browser once: `pnpm exec playwright install --with-deps --only-shell chromium`.
+- `tests/fixtures/` — cases shared by the Rust and the frontend tests
+  (`clickhouse-lexer-cases.json`: how ClickHouse's own lexer reads tricky texts).
 - `docker-compose.test.yml` — test databases and sshd.
 - `.claude/` — shared Claude Code config: `settings.json`, `hooks/`, `skills/` (the workflow below).
   Nothing else in `.claude/` is tracked: `.gitignore` names the shared files one by one.
-- `.github/` — issue forms, PR template, CI (`workflows/ci.yml`), Linux and Windows release, macOS build (`workflows/release.yml`).
+- `.github/` — issue forms, PR template, CI (`workflows/ci.yml`), the release for Linux, Windows
+  and macOS and the signed update feed (`workflows/release.yml`; its `sign` job, the only one
+  with the update key, runs in the environment `release` and waits for the owner's approval), Windows and macOS builds and
+  tests (`workflows/portability.yml`, `workflows/frontend-windows.yml`, `workflows/ssh-agent.yml`),
+  the end-to-end update test (`workflows/update-e2e.yml`).
+- `src-tauri/tauri.conf.json` — shared configuration, with the updater (`plugins.updater`:
+  public key, one HTTPS endpoint); `tauri.windows.conf.json` (NSIS, per-user install, WebView2
+  bootstrapper) and `tauri.macos.conf.json` (app and DMG, ad hoc signature, macOS 13.3, overlay
+  title bar) are merged over it on their system.
 
 ## Commands
 
@@ -135,7 +154,9 @@ Small commits, local until you push the branch. Stage files by name (no `git add
   to the frontend after saving.
 - Nothing from TablePlus: no code, name, icon or asset. Reading its export format for
   import is interoperability (see `docs/research/`), not copying.
-- No remote content in the app; Tauri capabilities (`src-tauri/capabilities/`) stay minimal
+- No remote content in the app; the only request outside the user's databases is the update
+  check and download from GitHub Releases, made from Rust and only with the user's consent
+  (README "Updates"; spec distribution §6). Tauri capabilities (`src-tauri/capabilities/`) stay minimal
   — add a permission only when a feature needs it, and say why in the PR.
 - The UI never freezes: database I/O is async and cancellable, grids are virtualized.
 - No write to a `prod`-tagged database without confirmation when safe mode is on.

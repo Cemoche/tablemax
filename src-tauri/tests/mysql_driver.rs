@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::{mysql_urls, params_from_url, ssl, tls_file, unique_schema};
-use tablemax_lib::driver::catalog::{CatalogColumn, CatalogTable};
+use mysql_async::prelude::Queryable;
+use tablemax_lib::driver::catalog::{CatalogColumn, CatalogTable, RoutineKind};
 use tablemax_lib::driver::mysql::{ReadParam, connect_mysql, integer_type, one_database_reads};
 use tablemax_lib::driver::query::{
     Filter, FilterCombine, FilterOp, SqlParam, Statement, build_filtered_count, build_page,
@@ -258,6 +259,65 @@ async fn mysql_lists_databases_and_objects() {
     }
 }
 
+/// #545: a MariaDB system-versioned table (`TABLE_TYPE = 'SYSTEM VERSIONED'`) is a table
+/// in the object list, `table_info` and the completion catalog; a sequence
+/// (`TABLE_TYPE = 'SEQUENCE'`) stays out of all three. MySQL has neither: its list is
+/// unchanged.
+#[tokio::test]
+async fn mysql_system_versioned_table_is_a_table_and_a_sequence_is_not() {
+    for (url, kind) in targets() {
+        let (s, g) = open(&url, kind).await;
+        let n = &g.name;
+        s.execute(&format!("USE {}", quoted(n))).await.unwrap();
+        s.execute("CREATE TABLE plain (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        s.execute("CREATE VIEW v AS SELECT id FROM plain")
+            .await
+            .unwrap();
+        let mariadb = kind == DriverKind::MariaDb;
+        if mariadb {
+            s.execute("CREATE TABLE hist (id INT PRIMARY KEY, h INT) WITH SYSTEM VERSIONING")
+                .await
+                .unwrap();
+            s.execute("CREATE SEQUENCE seq").await.unwrap();
+        }
+        let obj = |name: &str, kind| DbObject {
+            schema: Some(n.clone()),
+            name: name.into(),
+            kind,
+        };
+        let mut want = vec![obj("plain", ObjectKind::Table), obj("v", ObjectKind::View)];
+        if mariadb {
+            want.insert(0, obj("hist", ObjectKind::Table));
+        }
+        assert_eq!(s.list_objects(Some(n)).await.unwrap(), want, "{kind:?}");
+
+        let catalog = s.catalog(Some(n)).await.unwrap();
+        let listed: Vec<(&str, ObjectKind)> = catalog
+            .tables
+            .iter()
+            .map(|t| (t.name.as_str(), t.kind))
+            .collect();
+        let want_listed: Vec<(&str, ObjectKind)> =
+            want.iter().map(|o| (o.name.as_str(), o.kind)).collect();
+        assert_eq!(listed, want_listed, "{kind:?}");
+
+        if mariadb {
+            let at = |name: &str| ObjectRef {
+                schema: Some(n.clone()),
+                name: name.into(),
+            };
+            let info = s.table_info(&at("hist")).await.unwrap();
+            assert_eq!(info.kind, ObjectKind::Table);
+            let cols: Vec<&str> = info.columns.iter().map(|c| c.name.as_str()).collect();
+            assert_eq!(cols, ["id", "h"]);
+            let e = s.table_info(&at("seq")).await.err().unwrap();
+            assert_eq!(e.kind, ErrorKind::NotFound);
+        }
+    }
+}
+
 #[tokio::test]
 async fn mysql_list_objects_without_database_is_invalid() {
     for (url, kind) in targets() {
@@ -365,6 +425,53 @@ async fn mysql_unknown_database_is_not_found() {
         params.database = Some("does_not_exist_zz".into());
         let err = connect_mysql(&params).await.err().expect("must fail");
         assert_eq!(err.kind, ErrorKind::NotFound, "{}", err.message);
+    }
+}
+
+/// #714: a server refusal met while connecting is a `Connection` error, not a `Query`: a
+/// user over its `MAX_USER_CONNECTIONS` (1203 on MySQL, 1226 on MariaDB), and an account
+/// with no right on the database it connects to (1044). Only the throwaway account is
+/// limited: the global `max_connections` is shared with every other test, so 1040 is
+/// covered by the unit tests and the fake server (`mysql_auth_plugins.rs`).
+#[tokio::test]
+async fn mysql_refusals_while_connecting_are_connection_errors() {
+    for (url, kind) in targets() {
+        let root = connect_mysql(&params_from_url(&url, kind)).await.unwrap();
+        let user = TestUser {
+            root: params_from_url(&url, kind),
+            name: format!("l_{}", &unique_schema()[2..14]),
+        };
+        root.execute(&format!(
+            "CREATE USER '{}'@'%' IDENTIFIED BY 'limit-pass-1' WITH MAX_USER_CONNECTIONS 1",
+            user.name
+        ))
+        .await
+        .unwrap();
+        let mut p = params_from_url(&url, kind);
+        let database = p.database.clone();
+        p.user = user.name.clone();
+        p.password = Some("limit-pass-1".into());
+        p.database = None;
+        let first = connect_mysql(&p).await.unwrap();
+        let second = connect_mysql(&p).await.err().expect("over the limit");
+        assert_eq!(second.kind, ErrorKind::Connection, "{}", second.message);
+        assert!(
+            matches!(second.code, Some(1203 | 1226)),
+            "{:?} {}",
+            second.code,
+            second.message
+        );
+        first.close().await.unwrap();
+        // The same account, no longer over its limit, has no right on the test database.
+        p.database = database;
+        let denied = connect_mysql(&p).await.err().expect("no grant");
+        assert_eq!(denied.kind, ErrorKind::Connection, "{}", denied.message);
+        assert_eq!(denied.code, Some(1044), "{}", denied.message);
+        // Its password is right: a wrong one is still an authentication error.
+        p.password = Some("definitely-wrong".into());
+        let wrong = connect_mysql(&p).await.err().expect("wrong password");
+        assert_eq!(wrong.kind, ErrorKind::Auth, "{}", wrong.message);
+        root.close().await.unwrap();
     }
 }
 
@@ -2204,7 +2311,11 @@ async fn mysql_catalog_matches_the_outer_join_it_replaced() {
         let want = catalog_of(&before);
         let got = s.catalog(Some(n)).await.unwrap();
         assert_eq!(got.schema.as_deref(), Some(n.as_str()), "{kind:?}");
-        assert_eq!(got.tables, want, "{kind:?}");
+        // The statement it replaced left out the system-versioned table (#545): the same
+        // catalog apart from that one.
+        let without_hist: Vec<CatalogTable> =
+            got.tables.iter().filter(|t| t.name != "hist").cloned().collect();
+        assert_eq!(without_hist, want, "{kind:?}");
         assert_eq!(s.catalog(None).await.unwrap(), got, "{kind:?}");
 
         // The comparison covers the cases it is meant to.
@@ -2225,8 +2336,15 @@ async fn mysql_catalog_matches_the_outer_join_it_replaced() {
         assert_eq!(table("v").kind, ObjectKind::View, "{kind:?}");
         assert_eq!(table("broken").kind, ObjectKind::View, "{kind:?}");
         assert!(table("broken").columns.is_empty(), "{kind:?}");
-        for absent in ["seq", "hist", "tmp_only"] {
+        for absent in ["seq", "tmp_only"] {
             assert!(got.tables.iter().all(|t| t.name != absent), "{kind:?} {absent}");
+        }
+        // A system-versioned table is a table, with its declared columns only (#545).
+        if kind == DriverKind::MariaDb {
+            assert_eq!(table("hist").kind, ObjectKind::Table, "{kind:?}");
+            assert_eq!(names(table("hist")), ["id", "h"], "{kind:?}");
+        } else {
+            assert!(got.tables.iter().all(|t| t.name != "hist"), "{kind:?}");
         }
     }
 }
@@ -2345,8 +2463,13 @@ async fn mysql_one_database_reads_scan_that_database_only() {
                 notes.iter().all(|e| !e.contains("Scanned all databases")),
                 "{name}: {notes:?}"
             );
-            // Each view says how far it looks, so the check above is not empty; `ROUTINES`
-            // is read from `mysql.proc` and says nothing.
+            // `ROUTINES` is read from `mysql.proc` and says nothing of databases; sorted by
+            // the server (a filesort), it reads every row of `mysql.proc` (#545, counted in
+            // `mysql_routines_read_that_database_only`).
+            if sql.contains("information_schema.ROUTINES") {
+                assert!(notes.iter().all(|e| !e.contains("filesort")), "{name}: {notes:?}");
+            }
+            // Each view says how far it looks, so the check above is not empty.
             let views = sql.matches("information_schema.").count()
                 - sql.matches("information_schema.ROUTINES").count();
             let scoped = notes
@@ -2361,5 +2484,283 @@ async fn mysql_one_database_reads_scan_that_database_only() {
                  plans not checked, statements run"
             );
         }
+    }
+}
+
+/// The `Handler_read_%` counters of the session `s` that are not zero, by name.
+async fn handler_reads(s: &dyn Session) -> Vec<(String, u64)> {
+    let rs = s
+        .query(&Statement {
+            sql: "SHOW SESSION STATUS LIKE 'Handler_read%'".into(),
+            params: vec![],
+        })
+        .await
+        .unwrap();
+    rs.rows
+        .iter()
+        .filter_map(|r| {
+            let name = text_or_null(&r[0])?;
+            let value: u64 = text_or_null(&r[1])?.parse().ok()?;
+            (value > 0).then_some((name, value))
+        })
+        .collect()
+}
+
+/// #545: `list_routines` reads the routines of its database, not those of the server. Two
+/// other databases hold 40 procedures each, one sorted before and one after; the read may
+/// step through the rows of its own database only. No timing: the server's own counters.
+#[tokio::test]
+async fn mysql_routines_read_that_database_only() {
+    for (url, kind) in targets() {
+        let (s, g) = open(&url, kind).await;
+        let n = &g.name;
+        let others: Vec<TestDb> = [format!("s{n}"), format!("{n}z")]
+            .into_iter()
+            .map(|name| TestDb {
+                params: params_from_url(&url, kind),
+                name,
+            })
+            .collect();
+        for o in &others {
+            s.execute(&format!("CREATE DATABASE {}", quoted(&o.name)))
+                .await
+                .unwrap();
+            for k in 0..40 {
+                s.execute(&format!("CREATE PROCEDURE {}.pr{k}() SELECT 1", quoted(&o.name)))
+                    .await
+                    .unwrap();
+            }
+        }
+        s.execute(&format!("USE {}", quoted(n))).await.unwrap();
+        s.execute("CREATE PROCEDURE p_one() SELECT 1").await.unwrap();
+        s.execute("CREATE FUNCTION f_one() RETURNS INT DETERMINISTIC RETURN 1")
+            .await
+            .unwrap();
+
+        s.execute("FLUSH STATUS").await.unwrap();
+        let routines = s.list_routines(Some(n)).await.unwrap();
+        let reads = handler_reads(&*s).await;
+        let names: Vec<&str> = routines.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["f_one", "p_one"], "{kind:?}");
+        let count = |name: &str| {
+            reads
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map_or(0, |(_, v)| *v)
+        };
+        // MariaDB: one key lookup, then the rows of `n` (before #545: a full index scan,
+        // `Handler_read_first` and a `Handler_read_next` per routine of the server).
+        // MySQL 8: index reads in its data dictionary, a few rows either way.
+        assert!(count("Handler_read_next") < 10, "{kind:?}: {reads:?}");
+        if kind == DriverKind::MariaDb {
+            assert_eq!(count("Handler_read_first"), 0, "{kind:?}: {reads:?}");
+            assert_eq!(count("Handler_read_key"), 1, "{kind:?}: {reads:?}");
+        }
+    }
+}
+
+/// #701: a MariaDB package and its body each add a `ROUTINES` row (`PACKAGE`, `PACKAGE BODY`);
+/// neither is a function or a procedure, so `list_routines` leaves them out. Created through
+/// `mysql_async` under `sql_mode=ORACLE` set for that connection only (the single-statement
+/// guard of `execute` refuses the package syntax).
+#[tokio::test]
+async fn mariadb_packages_are_not_listed_as_routines() {
+    let Some((url, kind)) = targets().into_iter().find(|(_, k)| *k == DriverKind::MariaDb) else {
+        return;
+    };
+    let (s, g) = open(&url, kind).await;
+    let n = &g.name;
+    let p = params_from_url(&url, kind);
+    let opts = mysql_async::OptsBuilder::default()
+        .ip_or_hostname(p.host.clone())
+        .tcp_port(p.port)
+        .user(Some(p.user.clone()))
+        .pass(p.password.clone())
+        .db_name(Some(n.clone()))
+        .prefer_socket(false);
+    let mut conn = mysql_async::Conn::new(opts).await.unwrap();
+    conn.query_drop("SET SESSION sql_mode = 'ORACLE'").await.unwrap();
+    conn.query_drop("CREATE PACKAGE pk AS FUNCTION one RETURN INT; END")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE PACKAGE BODY pk AS FUNCTION one RETURN INT AS BEGIN RETURN 1; END; END")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE PROCEDURE p_one() AS BEGIN NULL; END").await.unwrap();
+    conn.disconnect().await.unwrap();
+    s.execute(&format!("USE {}", quoted(n))).await.unwrap();
+    s.execute("CREATE FUNCTION f_one() RETURNS INT DETERMINISTIC RETURN 1")
+        .await
+        .unwrap();
+
+    // The server does list both rows: the test would pass for nothing otherwise.
+    let rs = s
+        .execute(&format!(
+            "SELECT ROUTINE_TYPE FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = '{n}' \
+             AND ROUTINE_NAME = 'pk' ORDER BY ROUTINE_TYPE"
+        ))
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    assert_eq!(rs.rows.len(), 2, "{:?}", rs.rows);
+
+    let got: Vec<(String, RoutineKind)> = s
+        .list_routines(Some(n))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.name, r.kind))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("f_one".to_string(), RoutineKind::Function),
+            ("p_one".to_string(), RoutineKind::Procedure)
+        ]
+    );
+}
+
+/// Open InnoDB transactions of connection `id`, as `admin` sees them
+/// (`information_schema.innodb_trx`, on both servers).
+async fn open_transactions(admin: &Arc<dyn Session>, id: i64) -> CellValue {
+    let sql = format!(
+        "select count(*) from information_schema.innodb_trx where trx_mysql_thread_id = {id}"
+    );
+    only(&admin.execute(&sql).await.unwrap().result.unwrap())[0].clone()
+}
+
+/// What `retry::until_through` and the drivers' rollbacks rely on, checked on the servers
+/// (#815): a `KILL QUERY` never refuses a `ROLLBACK`. Sent to the idle connection just
+/// before it, the `ROLLBACK` goes through; landing while a long `ROLLBACK` runs (its undo
+/// is not interruptible), the `ROLLBACK` still answers OK once done, and no transaction
+/// is left. Only a cancel that reaches a statement doing work gets 1317.
+#[tokio::test]
+async fn mysql_kill_query_never_refuses_a_rollback() {
+    on_all_targets(|url, kind| async move {
+        let (admin, g) = open(&url, kind).await;
+        let mut p = params_from_url(&url, kind);
+        p.database = Some(g.name.clone());
+        let s = connect_mysql(&p).await.unwrap();
+        s.execute("create table t (id int primary key auto_increment, v char(200)) engine=InnoDB")
+            .await
+            .unwrap();
+        let id = connection_id(&s).await;
+
+        // Sent while the connection is idle inside the transaction.
+        s.execute("start transaction").await.unwrap();
+        s.execute("insert into t (v) values ('a')").await.unwrap();
+        admin.execute(&format!("KILL QUERY {id}")).await.unwrap();
+        s.execute("ROLLBACK").await.unwrap();
+        assert_eq!(open_transactions(&admin, id).await, CellValue::Int(0), "{kind:?}");
+
+        // Landing while a long ROLLBACK runs (2^17 rows to take back).
+        s.execute("start transaction").await.unwrap();
+        s.execute("insert into t (v) values (repeat('x', 200))").await.unwrap();
+        for _ in 0..17 {
+            s.execute("insert into t (v) select v from t").await.unwrap();
+        }
+        let s2 = s.clone();
+        let rollback = tokio::spawn(async move { s2.execute("ROLLBACK").await });
+        wait_running(&admin, id, "ROLLBACK").await;
+        admin.execute(&format!("KILL QUERY {id}")).await.unwrap();
+        let out = rollback.await.unwrap();
+        assert!(out.is_ok(), "{kind:?}: {:?}", out.map(|_| ()));
+        assert_eq!(open_transactions(&admin, id).await, CellValue::Int(0), "{kind:?}");
+        let rows = s.execute("select count(*) from t").await.unwrap();
+        assert_eq!(only(&rows.result.unwrap())[0], CellValue::Int(0), "{kind:?}");
+        assert!(!s.is_lost());
+        s.close().await.unwrap();
+    })
+    .await;
+}
+
+/// A grid commit whose lock-wait restore fails for good (here the saved value was
+/// overwritten with text the server refuses, 1232, twice): the session would keep the
+/// commit's short `innodb_lock_wait_timeout` for the user's later statements, so it is
+/// flagged lost and its connection dropped (#815), the commit's own outcome kept.
+#[tokio::test]
+async fn mysql_apply_with_a_failed_lock_wait_restore_loses_the_session() {
+    for (url, kind) in targets() {
+        let (_admin, g) = open(&url, kind).await;
+        let mut p = params_from_url(&url, kind);
+        p.database = Some(g.name.clone());
+        let s = connect_mysql(&p).await.unwrap();
+        let spoil = Statement {
+            sql: "set @__tablemax_lock_wait = 'not a number'".into(),
+            params: vec![],
+        };
+        let out = s.apply(&[spoil], &[false]).await.unwrap();
+        assert!(out.applied, "{kind:?}: {out:?}");
+        assert!(s.is_lost(), "{kind:?}: kept with the commit's lock wait");
+        let e = s.execute("select 1").await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ConnectionLost, "{kind:?}");
+    }
+}
+
+/// `completion_type` turns a plain `COMMIT` / `ROLLBACK` into `AND CHAIN` (1: a new
+/// transaction opens at once) or `RELEASE` (2: the server closes the session). A grid
+/// commit ends its own transaction whatever the session's value: the session is left
+/// outside any transaction and open, after a `COMMIT` and after a `ROLLBACK` (#820).
+#[tokio::test]
+async fn mysql_apply_ignores_completion_type() {
+    for (url, kind) in targets() {
+        let (s, g) = open(&url, kind).await;
+        let n = &g.name;
+        s.execute(&format!("create table `{n}`.t(a int primary key)"))
+            .await
+            .unwrap();
+        let insert = |v: i64| tablemax_lib::driver::query::Statement {
+            sql: format!("insert into `{n}`.t values ({v})"),
+            params: vec![],
+        };
+        // The probe sees an open transaction.
+        s.execute("START TRANSACTION").await.unwrap();
+        assert!(mysql_in_transaction(s.as_ref(), kind).await, "{url}");
+        s.execute("ROLLBACK").await.unwrap();
+        assert!(!mysql_in_transaction(s.as_ref(), kind).await, "{url}");
+        for completion_type in [0, 1, 2] {
+            let label = format!("{url} completion_type = {completion_type}");
+            s.execute(&format!("SET SESSION completion_type = {completion_type}"))
+                .await
+                .unwrap_or_else(|e| panic!("{label}: {}", e.message));
+            // COMMIT.
+            let fresh = 10 * completion_type;
+            assert!(s.apply(&[insert(fresh)], &[false]).await.unwrap().applied, "{label}");
+            assert!(!s.is_lost(), "{label}: commit");
+            assert!(!mysql_in_transaction(s.as_ref(), kind).await, "{label}: commit");
+            // ROLLBACK: the second row is a duplicate.
+            let out = s
+                .apply(&[insert(fresh + 1), insert(fresh)], &[false, false])
+                .await;
+            assert!(!out.is_ok_and(|o| o.applied), "{label}: duplicate");
+            assert!(!s.is_lost(), "{label}: rollback");
+            assert!(!mysql_in_transaction(s.as_ref(), kind).await, "{label}: rollback");
+        }
+        let rs = s
+            .execute(&format!("select count(*) from `{n}`.t"))
+            .await
+            .unwrap();
+        assert_eq!(only(rs.result.as_ref().unwrap())[0], CellValue::Int(3), "{url}");
+    }
+}
+
+/// Whether the session is inside a transaction, asked on the session itself. MariaDB has
+/// `@@in_transaction`. MySQL refuses to change the characteristics of the next transaction
+/// while one is open (error 1568); outside one, `SET TRANSACTION ISOLATION LEVEL
+/// REPEATABLE READ` only restates the default. (`information_schema.innodb_trx` does not
+/// list a transaction that wrote nothing.)
+async fn mysql_in_transaction(s: &dyn Session, kind: DriverKind) -> bool {
+    let mariadb = kind == DriverKind::MariaDb;
+    let sql = if mariadb {
+        "SELECT @@in_transaction"
+    } else {
+        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+    };
+    match s.execute(sql).await {
+        Ok(rs) if mariadb => only(rs.result.as_ref().unwrap())[0] != CellValue::Int(0),
+        Ok(_) => false,
+        Err(e) if e.message.contains("while a transaction is in progress") => true,
+        Err(e) => panic!("{sql}: {}", e.message),
     }
 }

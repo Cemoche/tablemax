@@ -23,6 +23,13 @@ export interface FakeScenario {
   openErrors?: Record<string, { kind: string; message: string; host?: string }>;
   /** Error message of `table_page` (a long one, to see where it wraps). */
   pageError?: string | null;
+  /** `data_folder_notice` answer (#593): `null` (the default) is a writable data folder. */
+  dataFolder?: { problem: string; folder: string } | null;
+  /**
+   * Updates (distribution plan, Task 13): `askNow` asks the question of the second launch;
+   * `available` is what a manual check finds (`null`, the default: up to date).
+   */
+  updates?: { askNow?: boolean; available?: Record<string, unknown> | null };
 }
 
 export const FAKE_MARKER = "tablemax-layout-fake-backend";
@@ -55,6 +62,7 @@ export function installFakeBackend(scenario: FakeScenario): void {
     interfaceScale: 1,
     dataFontSize: 13,
     useSystemTitleBar: false,
+    updateCheck: "ask",
     ...(s.settings ?? {}),
   };
   const connections: Json[] = (s.connections ?? []).map((c) => ({ ...c }));
@@ -74,6 +82,27 @@ export function installFakeBackend(scenario: FakeScenario): void {
     binary: false,
     comment: i === 5 ? `A comment as long as the name: ${LONG}` : null,
   }));
+  /** The preview of the layout suite's CSV file: a few wide fields, the last ones long. */
+  const csvPreview = () => {
+    const headers = ["id", "name", "total", `note_${LONG}`, "created_at", "status"];
+    return {
+      options: { delimiter: ";", quote: '"', encoding: "windows1252", header: true },
+      headers,
+      rows: Array.from({ length: 30 }, (_, r) => [
+        String(r + 1),
+        `Customer ${r + 1}`,
+        `${r}.50`,
+        `${LONG} ${LONG}`,
+        "2026-12-18 10:00:00",
+        "paid",
+      ]),
+      lines: Array.from({ length: 30 }, (_, r) => r + 2),
+      sizeBytes: 123456,
+      headerIssues: [],
+      problem: null,
+      truncated: false,
+    };
+  };
   const cell = (r: number, c: number) =>
     c === 0
       ? { t: "int", v: r + 1 }
@@ -135,7 +164,7 @@ export function installFakeBackend(scenario: FakeScenario): void {
 
   const answers: Record<string, (a: Json) => unknown> = {
     // Window and app
-    app_flags: () => ({ mongodb: false, sqlserver: false, redis: false, clickhouse: false }),
+    app_flags: () => ({ sqlserver: false, redis: false, clickhouse: false }),
     app_version: () => "0.0.0-layout",
     window_ready: () => ({ label: "main", openConnection: null }),
     window_is_maximized: () => false,
@@ -154,6 +183,17 @@ export function installFakeBackend(scenario: FakeScenario): void {
     "plugin:event|unlisten": () => null,
     // Connections
     connections_list: () => connections,
+    data_folder_notice: () => s.dataFolder ?? null,
+    // Updates: no request is ever made by the fake.
+    update_status: () => ({
+      policy: settings.updateCheck,
+      lastCheck: null,
+      askNow: s.updates?.askNow === true,
+      currentVersion: "0.0.0-layout",
+    }),
+    update_check: () => s.updates?.available ?? null,
+    update_skip: () => null,
+    update_cancel: () => null,
     connections_repair_notice: () => ({ repaired: [], check: [], rebuilt: [] }),
     ssh_hosts_list: () => ["bastion", "build-server-with-a-rather-long-alias.internal.example.test"],
     connection_save: (a) => {
@@ -187,12 +227,22 @@ export function installFakeBackend(scenario: FakeScenario): void {
         serverVersion: "PostgreSQL 17.2",
         database: cfg!.database ?? "app",
         security: { tls: "unknown", sshTunnel: false },
+        target: `target-${a.connectionId}`,
       };
     },
     workspace_close: () => null,
     workspace_throughput: () => null,
     file_pick: () => null,
     import_tableplus_discard: () => null,
+    // CSV import (Task 12): a picked file with a long name, long headers and long cells.
+    import_csv_pick: () => ({
+      importId: "imp1",
+      fileName: `orders_${LONG}.csv`,
+      encodingCertain: false,
+      preview: csvPreview(),
+    }),
+    import_csv_preview: (a) => ({ ...csvPreview(), options: a.options }),
+    import_csv_discard: () => null,
     // Browsing
     schemas_list: () => ["public", `schema_${LONG}`],
     databases_list: () => ["app", "postgres", `database_${LONG}`],
@@ -215,6 +265,8 @@ export function installFakeBackend(scenario: FakeScenario): void {
       rowKey: ["id"],
       hasRowid: false,
     }),
+    // The SQL the pending changes of a table tab would run (shown under the grid once a cell is edited).
+    changes_preview: () => ["UPDATE wide_table SET col_1 = 'edited' WHERE id = 1;"],
     table_page: (a) => {
       if (s.pageError) reject("query", s.pageError);
       const req = a.request as { limit: number; offset: number };

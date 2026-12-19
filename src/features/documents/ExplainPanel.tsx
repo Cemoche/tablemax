@@ -9,6 +9,7 @@ import { tip } from "../../lib/tooltip";
 import type { AppError, DocumentQuery, ExplainResult, ObjectRef } from "../../lib/types";
 import { formatSize } from "../transfer/format";
 import { visibleName } from "./fieldNames";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const S = strings.documents.explain;
 const nf = new Intl.NumberFormat("en-US");
@@ -64,7 +65,7 @@ export function ExplainPanel({ workspaceId, object, query, offset, limit, onClos
   const [state, setState] = useState<State>({ status: "running" });
   const request = useRef(0);
   const args = useRef({ workspaceId, object, query, offset, limit });
-  args.current = { workspaceId, object, query, offset, limit };
+  useSyncRef(args, { workspaceId, object, query, offset, limit });
 
   const run = useCallback(() => {
     const id = ++request.current;

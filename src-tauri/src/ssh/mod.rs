@@ -1,5 +1,8 @@
+pub mod acl;
 pub mod agent;
 pub mod config;
+#[cfg(any(windows, test))]
+pub(crate) mod pageant;
 pub mod known_hosts;
 pub mod socks;
 pub mod target;
@@ -9,16 +12,29 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
+use zeroize::Zeroizing;
+
 /// Reads the text file `path` (a private key) through one handle, at most `max` bytes, as
 /// [`read_bounded`] does; content that is not UTF-8 is an error.
-pub(crate) fn read_text_file(path: &Path, max: u64) -> io::Result<String> {
-    // The same error as `std::fs::read_to_string`.
-    String::from_utf8(read_bounded(path, max)?).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "stream did not contain valid UTF-8",
-        )
-    })
+///
+/// The text is a secret: it is held in a [`Zeroizing`] buffer from the read on, sized from
+/// the file's length so the buffer does not grow (a grown `Vec` leaves its old block
+/// behind, unwiped), and wiped when dropped, on every path (the error ones too).
+pub(crate) fn read_text_file(path: &Path, max: u64) -> io::Result<Zeroizing<String>> {
+    let mut bytes = Zeroizing::new(Vec::new());
+    read_bounded_into(path, max, |_, _| Ok(()), &mut bytes)?;
+    // Moves the buffer, no copy; the emptied `Zeroizing<Vec>` left behind holds nothing.
+    match String::from_utf8(std::mem::take(&mut *bytes)) {
+        Ok(text) => Ok(Zeroizing::new(text)),
+        Err(e) => {
+            drop(Zeroizing::new(e.into_bytes()));
+            // The same error as `std::fs::read_to_string`.
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "stream did not contain valid UTF-8",
+            ))
+        }
+    }
 }
 
 /// Reads the file `path` (a `known_hosts`, an ssh config) through one handle, at most
@@ -30,22 +46,53 @@ pub(crate) fn read_text_file(path: &Path, max: u64) -> io::Result<String> {
 /// whole. Symbolic links are followed: `~/.ssh` is often a set of links. A missing file is
 /// the open's `NotFound` error, for the caller to read as "nothing recorded" or not.
 pub(crate) fn read_bounded(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    read_bounded_into(path, max, |_, _| Ok(()), &mut bytes)?;
+    Ok(bytes)
+}
+
+/// [`read_bounded`], with `check` run on the opened handle and its metadata (`fstat`: the
+/// file a link points to) before anything is read; its error is returned as is. For
+/// config text, which is not secret.
+pub(crate) fn read_bounded_checked(
+    path: &Path,
+    max: u64,
+    check: impl FnOnce(&File, &std::fs::Metadata) -> io::Result<()>,
+) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    read_bounded_into(path, max, check, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// [`read_bounded_checked`] into `bytes` (empty), reserved from the file's length up
+/// front. On an error `bytes` is cleared, not wiped: the caller that holds a secret
+/// passes a [`Zeroizing`] one.
+fn read_bounded_into(
+    path: &Path,
+    max: u64,
+    check: impl FnOnce(&File, &std::fs::Metadata) -> io::Result<()>,
+    bytes: &mut Vec<u8>,
+) -> io::Result<()> {
     let mut file = open_nonblocking(path)?;
-    if !file.metadata()?.is_file() {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "not a regular file",
         ));
     }
-    let mut bytes = Vec::new();
-    (&mut file).take(max + 1).read_to_end(&mut bytes)?;
+    check(&file, &meta)?;
+    // One byte more than the file: `read_to_end` then sees the end without growing.
+    let want = meta.len().min(max).saturating_add(1);
+    bytes.reserve_exact(usize::try_from(want).unwrap_or(0));
+    (&mut file).take(max + 1).read_to_end(bytes)?;
     if bytes.len() as u64 > max {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("larger than {}", size_label(max)),
         ));
     }
-    Ok(bytes)
+    Ok(())
 }
 
 /// `max` as an error says it: whole MiB when it is one, bytes otherwise.
@@ -83,7 +130,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f");
         std::fs::write(&path, "line 1\nline 2\n").unwrap();
-        assert_eq!(read_text_file(&path, 64).unwrap(), "line 1\nline 2\n");
+        assert_eq!(read_text_file(&path, 64).unwrap().as_str(), "line 1\nline 2\n");
         // Exactly at the bound is fine.
         assert_eq!(read_text_file(&path, 14).unwrap().len(), 14);
     }
@@ -154,6 +201,6 @@ mod tests {
         std::fs::write(&real, "text").unwrap();
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        assert_eq!(read_text_file(&link, 64).unwrap(), "text");
+        assert_eq!(read_text_file(&link, 64).unwrap().as_str(), "text");
     }
 }
