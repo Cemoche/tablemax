@@ -41,8 +41,9 @@ pub const SKIPPED_ROW: &str =
 
 /// A commit refused inside its own transaction, before any change was sent, because the
 /// table it names is not the one whose metadata the tab read (#791): dropped and created
-/// again under the same name, dropped, or, where the engine cannot tell that from an
-/// `ALTER` (MySQL / MariaDB, SQLite: see each driver's `identity`), changed. Kind
+/// again under the same name, dropped, or changed: an `ALTER` the identity covers (MySQL /
+/// MariaDB, SQLite: any; PostgreSQL: one that changes the column list, #945; see each
+/// driver's `identity`). Kind
 /// `Invalid`; nothing was written.
 pub const TABLE_REPLACED: &str =
     "the table was dropped and created again, or changed, since this tab read it: nothing was written";

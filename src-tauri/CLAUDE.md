@@ -60,7 +60,10 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   (`apply_probed`: an UPDATE / DELETE that touched no row is probed there, a row still
   present was skipped by a trigger or rule; `apply_guarded`, #791: first thing in that
   transaction the table is locked against DROP / ALTER where the engine allows and its
-  `TableInfo::identity` read again — PostgreSQL `pg_class.oid`, MySQL / MariaDB `CREATE_TIME`
+  `TableInfo::identity` read again — PostgreSQL `pg_class.oid` plus a SHA-256 of the live
+  column list in `attnum` order (name, type, typmod, not null, collation, identity,
+  generated: a rename, retype, added or dropped column is refused, an index is not; #945),
+  MySQL / MariaDB `CREATE_TIME`
   plus the column list, SQLite the schema cookie, SQL Server `object_id` plus a hash of
   `create_date` and the column list (`sqlserver/meta.rs`; never `modify_date`, which an index
   moves; its server identity is `@@SERVERNAME`, `sqlserver/connect.rs`; its lock: one row read
