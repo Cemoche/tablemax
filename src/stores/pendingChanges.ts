@@ -213,8 +213,11 @@ export function noteTableIdentity(tabId: string, object: ObjectRef, identity: st
   shownTables.set(tabId, { object, identity });
 }
 
-/** The identity noted for `tabId` when it is for `object`, else null. */
-function shownIdentity(tabId: string, object: ObjectRef | null): string | null {
+/**
+ * The identity noted for `tabId` when it is for `object`, else null: what the first change
+ * made in the tab now would bind.
+ */
+export function shownTableIdentity(tabId: string, object: ObjectRef | null): string | null {
   const shown = shownTables.get(tabId);
   return object && shown && sameObject(shown.object, object) ? shown.identity : null;
 }
@@ -526,7 +529,7 @@ export const usePendingChanges = create<PendingState>((set, get) => {
       const empty = changeCount(next) === 0;
       const bound = empty ? null : (next.object ?? object ?? null);
       // The first change binds the table as the page on screen showed it (#791).
-      const identity = empty ? null : next.object ? (next.identity ?? null) : shownIdentity(tabId, bound);
+      const identity = empty ? null : next.object ? (next.identity ?? null) : shownTableIdentity(tabId, bound);
       const tabs = { ...s.tabs, [tabId]: { ...next, errors, error: null, refusal: null, object: bound, identity } };
       return { tabs, blocked: empty ? { ...s.blocked, [tabId]: false } : s.blocked };
     });

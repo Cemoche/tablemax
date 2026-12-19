@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useEffect } from "react";
 import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { CAPTURE_PHASE_ACTIONS, KEYMAP_ACTIONS } from "../../lib/keymap";
@@ -9,7 +10,7 @@ import type { CellValue, ForeignKeyInfo, ResultSet, RowKey, StructurePreview } f
 import { useChrome } from "../../stores/chrome";
 import { useFlags } from "../../stores/flags";
 import { useGridViews } from "../../stores/gridViews";
-import { usePendingChanges } from "../../stores/pendingChanges";
+import { shownTableIdentity, usePendingChanges } from "../../stores/pendingChanges";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { useTransfers } from "../../stores/transfers";
 import { type Workspace, clickHouseCapabilities, documentCapabilities, keyValueCapabilities, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
@@ -23,9 +24,12 @@ import { COPY_LOAD_MAX_CHARS } from "./fullCopy";
 
 vi.mock("../../lib/ipc");
 let grid: DataGridProps | null = null;
+/** Called from the grid's own effect after each render it commits (an edit the grid makes at once). */
+let onGridShown: ((p: DataGridProps) => void) | null = null;
 vi.mock("./DataGrid", () => ({
   DataGrid: (p: DataGridProps) => {
     grid = p;
+    useEffect(() => onGridShown?.(p));
     return <div data-testid="grid" />;
   },
 }));
@@ -114,6 +118,7 @@ const workspaceOf = (over: Partial<Workspace> = {}): Workspace => ({
 beforeEach(() => {
   vi.resetAllMocks();
   grid = null;
+  onGridShown = null;
   useWorkspaces.setState({ workspaces: [workspaceOf()], activeWorkspaceId: "w1", switchingDatabase: {} });
   structureMounts = 0;
   useGridViews.setState({ views: {}, trails: {}, layouts: {} });
@@ -329,8 +334,11 @@ test("#791: the commit names the table the grid read; refused as replaced, the t
     message: "the table was dropped and created again, or changed, since this tab read it: nothing was written",
   });
   render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
-  await waitFor(() => expect(grid?.editing?.model.cell(1, 3).editable).toBe(true));
+  // The page and the identity it was read with (#923: not a render that has not noted it yet).
+  await waitFor(() => expect(shownTableIdentity("t1", obj)).toBe("oid-7"));
+  expect(grid?.editing?.model.cell(1, 3).editable).toBe(true);
   act(() => grid!.editing!.onEdit(1, 3, "changed"));
+  expect(pending().tabs.t1?.identity).toBe("oid-7");
   const changes = pending().toChanges("t1");
   await act(() => pending().commit("t1", "w1", obj));
   expect(ipc.changesApply).toHaveBeenCalledWith("w1", null, null, obj, changes, "oid-7", false);
@@ -338,6 +346,22 @@ test("#791: the commit names the table the grid read; refused as replaced, the t
   expect(pending().count("t1")).toBe(1);
   // The metadata is read again from the database, not from the cache.
   await waitFor(() => expect(ipc.tableInfo).toHaveBeenLastCalledWith("w1", obj, true));
+});
+
+test("#923: a change made as soon as the grid shows the page binds the identity read with that page", async () => {
+  vi.mocked(ipc.tablePage).mockResolvedValue({ ...lines(2), tableIdentity: "oid-7" });
+  vi.mocked(ipc.tableCount).mockResolvedValue({ t: "exact", v: 2 });
+  vi.mocked(ipc.changesApply).mockResolvedValue({ applied: true, affected: [1], failedIndex: null, error: null });
+  // The grid edits from its own effect, the first moment its cell is editable: before any
+  // later effect of the tab has run (a click between the page's paint and those effects).
+  onGridShown = (p) => {
+    if (p.editing?.model.cell(1, 3).editable && pending().count("t1") === 0) p.editing.onEdit(1, 3, "changed");
+  };
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="postgres" />);
+  await waitFor(() => expect(pending().count("t1")).toBe(1));
+  expect(pending().tabs.t1?.identity).toBe("oid-7");
+  await act(() => pending().commit("t1", "w1", obj));
+  expect(vi.mocked(ipc.changesApply).mock.calls[0][5]).toBe("oid-7");
 });
 
 test("#725: while the workspace switches database the grid takes no edit and says why; a tab of another database stays locked", async () => {
