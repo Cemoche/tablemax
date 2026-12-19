@@ -5,20 +5,28 @@
 //! 1. The TLS mode becomes tiberius settings ([`tls_settings`], the table of the plan's
 //!    Global Constraints). In `verifyFull` the CA file, when there is one, is read and
 //!    checked before anything is dialed: at most [`MAX_CA_FILE_BYTES`], one certificate
-//!    ([`check_ca_certificate`]).
+//!    ([`check_ca_certificate`]). tiberius-ng 0.13.2 takes a CA only as a path, which it
+//!    reads again during the handshake: it gets the path of a private copy of the bytes
+//!    that were checked ([`CaCopy`]), removed after the login, never the user's file.
 //! 2. The stream comes from the connection's route (`ConnectParams::route`, #151): an SSH
 //!    channel through a tunnel, a counted TCP stream otherwise; without a route, a direct
 //!    one with a fresh counter. The driver never dials by itself and never listens.
 //! 3. tiberius logs in on that stream (pre-login, TLS, login), under the stream guard
 //!    (`guard.rs`) that bounds what the not-yet-trusted server may send. TLS checks the
-//!    host the user typed (`ConnectParams::host`), through a tunnel too.
+//!    host the user typed (`ConnectParams::host`), through a tunnel too. In `verifyFull`
+//!    tiberius reads files during the handshake (the CA copy, or the system's roots through
+//!    `rustls-native-certs`, at every connect: it takes no root store of ours), so that
+//!    login runs on a blocking-pool thread ([`off_workers`]), never on the runtime's
+//!    workers.
 //! 4. The server's version and edition are read ([`check_server`]): below SQL Server 2012
 //!    (major 11) or on Azure Synapse / Fabric warehouses, the session is refused.
 //! 5. The session options the driver relies on are set ([`SESSION_OPTIONS`]).
 //!
 //! Dropping the returned future at any point closes the stream: nothing keeps running.
 
-use std::io::Read;
+use std::future::Future;
+use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -205,6 +213,82 @@ fn read_ca_file(path: &str) -> AppResult<Vec<u8>> {
     Ok(bytes)
 }
 
+/// A private copy of a checked CA file, the path tiberius-ng reads: owner-only, created
+/// new (`O_EXCL`, never through a link) in the temporary folder under a random name with
+/// the original's extension (tiberius picks PEM or DER from it). Removed when dropped,
+/// which [`connect`] does on a blocking thread.
+pub(crate) struct CaCopy {
+    path: PathBuf,
+}
+
+impl CaCopy {
+    /// Writes `bytes` to a new copy. Blocking.
+    pub(crate) fn write(bytes: &[u8], extension: &str) -> AppResult<CaCopy> {
+        let path = std::env::temp_dir().join(format!(
+            "tablemax-ca-{}.{extension}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let cannot = |e: std::io::Error| invalid(format!("cannot copy the CA file: {e}"));
+        let mut file = crate::private_fs::create_new_private_file(&path).map_err(cannot)?;
+        let copy = CaCopy { path };
+        file.write_all(bytes).map_err(cannot)?;
+        file.flush().map_err(cannot)?;
+        Ok(copy)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for CaCopy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+impl std::fmt::Debug for CaCopy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CaCopy")
+    }
+}
+
+/// Reads the CA file at `path` once, checks it and copies the bytes read ([`CaCopy`]).
+/// Blocking.
+fn copy_checked_ca(path: &str) -> AppResult<CaCopy> {
+    let bytes = read_ca_file(path)?;
+    check_ca_certificate(path, &bytes)?;
+    CaCopy::write(&bytes, &ca_extension(path)?)
+}
+
+/// Runs `fut` on a thread of the blocking pool (`Handle::block_on`), so the blocking
+/// file reads inside it do not stall the runtime's workers. Dropping the returned future
+/// stops `fut` at its next await point and drops it there (its stream closes with it).
+/// Needs a runtime that drives its I/O and timers from its own threads (the app's
+/// multi-thread runtime; a current-thread one while it is being driven).
+pub(crate) async fn off_workers<T: Send + 'static>(
+    fut: impl Future<Output = T> + Send + 'static,
+) -> AppResult<T> {
+    let handle = tokio::runtime::Handle::current();
+    let (keep, stop) = tokio::sync::oneshot::channel::<()>();
+    let task = tokio::task::spawn_blocking(move || {
+        handle.block_on(async move {
+            tokio::select! {
+                biased;
+                _ = stop => None,
+                out = fut => Some(out),
+            }
+        })
+    });
+    let out = task.await;
+    drop(keep);
+    // A join error carries the panic message: never forward it.
+    match out {
+        Ok(Some(out)) => Ok(out),
+        _ => Err(AppError::new(ErrorKind::Io, "the SQL Server login stopped")),
+    }
+}
+
 /// The length of the DER value starting `bytes` (tag, length, content), when it is a
 /// SEQUENCE with a definite length.
 fn der_length(bytes: &[u8]) -> Option<usize> {
@@ -352,6 +436,8 @@ pub(crate) struct Login {
     port: u16,
     database: Option<String>,
     tls: TlsSettings,
+    /// The file tiberius reads for `Trust::CaFile`, kept until the handshake is over.
+    ca_copy: Option<CaCopy>,
 }
 
 impl std::fmt::Debug for Login {
@@ -369,8 +455,13 @@ impl std::fmt::Debug for Login {
 impl Login {
     /// The configuration for `p` under `tls`. Only `verifyFull` pins a provider: tiberius
     /// refuses one with `trust_cert`, and the other modes take the process's own (ring,
-    /// the only one in the build).
-    pub(crate) fn new(p: &ConnectParams, tls: &TlsSettings) -> AppResult<Login> {
+    /// the only one in the build). `Trust::CaFile` takes the CA from `ca_copy`, the copy of
+    /// that file's checked bytes, never from the file itself.
+    pub(crate) fn new(
+        p: &ConnectParams,
+        tls: &TlsSettings,
+        ca_copy: Option<CaCopy>,
+    ) -> AppResult<Login> {
         let mut config = Config::new();
         config.host(&p.host);
         config.port(p.port);
@@ -387,7 +478,10 @@ impl Login {
         match &tls.trust {
             Trust::AnyCertificate => config.trust_cert(),
             Trust::SystemRoots => {}
-            Trust::CaFile(path) => config.trust_cert_ca(path),
+            Trust::CaFile(_) => match &ca_copy {
+                Some(copy) => config.trust_cert_ca(copy.path().display()),
+                None => return Err(invalid("the CA file was not read")),
+            },
         }
         if tls.trust != Trust::AnyCertificate {
             config
@@ -403,6 +497,7 @@ impl Login {
             port: p.port,
             database,
             tls: tls.clone(),
+            ca_copy: ca_copy.filter(|_| matches!(tls.trust, Trust::CaFile(_))),
         })
     }
 }
@@ -410,15 +505,14 @@ impl Login {
 /// Opens a SQL Server session with `p` (see the module docs).
 pub async fn connect(p: &ConnectParams) -> AppResult<Arc<SqlServerSession>> {
     let tls = tls_settings(&p.ssl)?;
-    if let Trust::CaFile(path) = &tls.trust {
-        let path = path.clone();
-        off_runtime(move || {
-            let bytes = read_ca_file(&path)?;
-            check_ca_certificate(&path, &bytes)
-        })
-        .await?;
-    }
-    let login = Login::new(p, &tls)?;
+    let ca_copy = match &tls.trust {
+        Trust::CaFile(path) => {
+            let path = path.clone();
+            Some(off_runtime(move || copy_checked_ca(&path)).await?)
+        }
+        _ => None,
+    };
+    let login = Login::new(p, &tls, ca_copy)?;
     let route = p.route().unwrap_or_else(|| Route {
         host: p.host.clone(),
         port: p.port,
@@ -470,9 +564,21 @@ pub(crate) async fn open(
     // The modes that do not pin a provider take the process's (ring), installed here.
     install_crypto_provider();
     let guarded = Guarded::new(stream, watch.clone());
-    let mut client = Client::connect(login.config, guarded.compat())
-        .await
-        .map_err(|e| errors::connect_error(e, &ctx))?;
+    let Login {
+        config, ca_copy, ..
+    } = login;
+    let logged_in = if ctx.mode == SslMode::VerifyFull {
+        // tiberius reads the CA copy or the system's roots during this handshake.
+        off_workers(async move {
+            let client = Client::connect(config, guarded.compat()).await;
+            drop(ca_copy);
+            client
+        })
+        .await?
+    } else {
+        Client::connect(config, guarded.compat()).await
+    };
+    let mut client = logged_in.map_err(|e| errors::connect_error(e, &ctx))?;
     watch.logged_in();
     let tls = negotiated_tls(ctx.mode, watch.server_encryption());
     let server = set_up(&mut client).await?;
@@ -622,7 +728,8 @@ mod tests {
             (SslMode::VerifyFull, Some("/ca.der"), false, true),
         ] {
             let p = params(mode, ca);
-            let login = Login::new(&p, &tls_settings(&p.ssl).unwrap()).unwrap();
+            let copy = ca.map(|_| CaCopy::write(&pem(1), "der").unwrap());
+            let login = Login::new(&p, &tls_settings(&p.ssl).unwrap(), copy).unwrap();
             let debug = format!("{:?}", login.config);
             assert_eq!(debug.contains("TrustAll"), trust_all, "{mode:?}: {debug}");
             assert_eq!(
@@ -663,7 +770,7 @@ mod tests {
     #[test]
     fn connect_params_never_print_the_password() {
         let p = params(SslMode::VerifyFull, None);
-        let login = Login::new(&p, &tls_settings(&p.ssl).unwrap()).unwrap();
+        let login = Login::new(&p, &tls_settings(&p.ssl).unwrap(), None).unwrap();
         for out in [
             format!("{p:?}"),
             format!("{login:?}"),
@@ -789,6 +896,109 @@ mod tests {
         assert_eq!(read_ca_file(ok.to_str().unwrap()).unwrap(), pem(1));
     }
 
+    /// #934: tiberius gets a private copy of the bytes that were read and checked: a file
+    /// replaced after the check (here by one over the size bound) is not what it reads,
+    /// and the copy is gone once dropped.
+    #[test]
+    fn tiberius_reads_a_private_copy_of_the_checked_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("ca.CRT");
+        std::fs::write(&original, pem(1)).unwrap();
+        let bytes = read_ca_file(original.to_str().unwrap()).unwrap();
+        let copy = CaCopy::write(&bytes, &ca_extension(original.to_str().unwrap()).unwrap())
+            .unwrap();
+        std::fs::write(&original, vec![b'a'; MAX_CA_FILE_BYTES as usize + 1]).unwrap();
+        assert_eq!(std::fs::read(copy.path()).unwrap(), pem(1));
+        assert_eq!(copy.path().extension().unwrap(), "crt");
+        assert_ne!(copy.path().parent(), original.parent());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(copy.path()).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "owner-only");
+        }
+        // The configuration names the copy, never the user's file.
+        let p = params(SslMode::VerifyFull, original.to_str());
+        let path = copy.path().to_path_buf();
+        let login = Login::new(&p, &tls_settings(&p.ssl).unwrap(), Some(copy)).unwrap();
+        let debug = format!("{:?}", login.config);
+        assert!(debug.contains(path.to_str().unwrap()), "{debug}");
+        assert!(!debug.contains(original.to_str().unwrap()), "{debug}");
+        drop(login);
+        assert!(!path.exists(), "removed with the login");
+        // Without its copy, a CA file mode is refused rather than read by path.
+        let e = Login::new(&p, &tls_settings(&p.ssl).unwrap(), None).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+    }
+
+    #[test]
+    fn the_copied_file_is_the_one_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.pem");
+        std::fs::write(&big, vec![b'a'; MAX_CA_FILE_BYTES as usize + 1]).unwrap();
+        let e = copy_checked_ca(big.to_str().unwrap()).unwrap_err();
+        assert!(e.message.contains("larger than 1 MiB"), "{}", e.message);
+        let two = dir.path().join("two.pem");
+        std::fs::write(&two, pem(2)).unwrap();
+        let e = copy_checked_ca(two.to_str().unwrap()).unwrap_err();
+        assert!(e.message.starts_with(CA_ONE_CERTIFICATE), "{}", e.message);
+    }
+
+    /// #934: a blocking read inside the login does not stall the runtime: on a
+    /// current-thread runtime, another task keeps running while it blocks.
+    #[tokio::test]
+    async fn the_verified_login_runs_off_the_runtime_workers() {
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticker = {
+            let ticks = ticks.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    ticks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+        };
+        let seen = off_workers({
+            let ticks = ticks.clone();
+            async move {
+                let before = ticks.load(std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(300));
+                ticks.load(std::sync::atomic::Ordering::SeqCst) - before
+            }
+        })
+        .await
+        .unwrap();
+        ticker.abort();
+        assert!(seen >= 5, "the runtime ran {seen} ticks while the login blocked");
+    }
+
+    /// Dropping the connect future stops the login off the workers too, and drops it
+    /// (with its stream and its CA copy).
+    #[tokio::test]
+    async fn a_dropped_login_off_the_workers_is_dropped() {
+        struct Dropped(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                let _ = self.0.take().unwrap().send(());
+            }
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let held = Dropped(Some(tx));
+        let login = off_workers(async move {
+            let _held = held;
+            std::future::pending::<()>().await;
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), login)
+                .await
+                .is_err()
+        );
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("the login was dropped")
+            .unwrap();
+    }
+
     /// A CA file that is refused stops the connection before anything is dialed: port 1
     /// of 127.0.0.1 would answer with a Connection error.
     #[tokio::test]
@@ -823,7 +1033,7 @@ mod tests {
         let (near, far) = tokio::io::duplex(1 << 20);
         let server = tokio::spawn(serve(far));
         let p = params(mode, None);
-        let login = Login::new(&p, &tls_settings(&p.ssl).unwrap()).unwrap();
+        let login = Login::new(&p, &tls_settings(&p.ssl).unwrap(), None).unwrap();
         let watch = Arc::new(Watch::default());
         let opened = within_timeout(&watch, open(login, Box::new(near), watch.clone())).await;
         // The server ends once the client closed its end; a silent one is stopped.
