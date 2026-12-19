@@ -127,7 +127,7 @@ async fn generated_ddl_recreates_the_table() {
                    CONSTRAINT fk_parent FOREIGN KEY (parent_id) REFERENCES {qa}.parent (id)
                      ON DELETE CASCADE ON UPDATE NO ACTION,
                    CONSTRAINT fk_code FOREIGN KEY (parent_code) REFERENCES {qa}.parent (code)
-                     ON DELETE SET NULL ON UPDATE CASCADE
+                     ON DELETE NO ACTION ON UPDATE CASCADE
                  );
                  CREATE NONCLUSTERED INDEX ix_filtered ON {qa}.[rich ]]t] (qty DESC, line)
                    INCLUDE (label, price) WHERE qty > 10;
@@ -149,7 +149,7 @@ async fn generated_ddl_recreates_the_table() {
             "[version] rowversion NOT NULL",
             "CONSTRAINT [pk_rich] PRIMARY KEY CLUSTERED ([id], [line] DESC)",
             "CONSTRAINT [ck_qty] CHECK ([qty]>(0))",
-            "ON DELETE SET NULL ON UPDATE CASCADE",
+            "ON DELETE NO ACTION ON UPDATE CASCADE",
             "INCLUDE ([label], [price]) WHERE ([qty]>(10))",
             "CREATE UNIQUE NONCLUSTERED INDEX [ux_label]",
             "DISABLE;",
