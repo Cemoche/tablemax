@@ -1306,7 +1306,7 @@ enum Literal {
 
 /// The rebuild's temporary table: `<table>__tablemax_new`, else with `_2`, `_3`… the first
 /// name `names` does not hold (ASCII case ignored).
-fn temp_name(table: &str, names: &[String]) -> String {
+pub(crate) fn temp_name(table: &str, names: &[String]) -> String {
     let base = format!("{table}{TEMP_SUFFIX}");
     let taken = |n: &str| names.iter().any(|x| same(x, n));
     if !taken(&base) {
@@ -1381,7 +1381,12 @@ fn read_head(sql: &str, toks: &[Tok], kind: DependentKind) -> Result<Head, Strin
 /// The stored text of the dependent `name` with the schema `schema` on its name, so that it
 /// is created there again: the qualifier the text has is replaced, else `"schema".` goes
 /// before the name. Nothing else changes.
-fn recreate(sql: &str, kind: DependentKind, name: &str, schema: &str) -> AppResult<String> {
+pub(crate) fn recreate(
+    sql: &str,
+    kind: DependentKind,
+    name: &str,
+    schema: &str,
+) -> AppResult<String> {
     let unreadable = |why: String| {
         invalid(format!(
             "the definition of {} {} cannot be read: {why}",

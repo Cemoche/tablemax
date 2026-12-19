@@ -12,11 +12,13 @@
 //! **The commit** ([`apply`]) runs on one hold of the connection, nothing else on it:
 //! 1. checks before anything is sent (`Invalid`): a SQLite context of a table, a
 //!    transactional plan with statements, each of a shape the generator writes for this
-//!    table and this kind of plan ([`shape_refusal`]: a direct plan only `ALTER TABLE` of
-//!    the table and `CREATE` / `DROP INDEX` in its schema; a rebuild also the drops and
-//!    re-creations of dependents, the temporary table, the `sqlite_sequence` copy and
-//!    `DROP TABLE` of the table itself — never a pragma, transaction control, `ATTACH`,
-//!    `VACUUM` or another table), or exactly the plan of a truncate or drop of the table
+//!    table and this kind of plan ([`Allowed`], each naming the table, #560: a direct plan
+//!    only `ALTER TABLE` of the table, `DROP INDEX` of one of its indexes and `CREATE INDEX
+//!    … ON` it; a rebuild also the re-creation of a dependent of the context exactly as the
+//!    generator writes it and the drop of a view or trigger re-created in the same plan,
+//!    its temporary table, the `sqlite_sequence` copy of its row and `DROP TABLE` of the
+//!    table itself — never a pragma, transaction control, `ATTACH`, `VACUUM` or another
+//!    table), or exactly the plan of a truncate or drop of the table
 //!    (`ddl::table_action::action_of_plan`); no transaction open on the session ([`DDL_TX_OPEN`]);
 //!    `writable_schema` off;
 //! 2. the pragmas read (`foreign_keys`, `legacy_alter_table`, `busy_timeout`); a rebuild
@@ -68,12 +70,12 @@ use super::{file_identity, map_err, table_info_of};
 use crate::driver::dml;
 use crate::driver::retry::{INTERRUPTED_BOUND, INTERRUPTED_PAUSE, OTHER_FAILURES};
 use crate::driver::ddl::sqlite::{
-    DependentKind, SqliteContext, SqliteDependent, SqliteReference, TEMP_SUFFIX,
+    DependentKind, SqliteContext, SqliteDependent, SqliteReference,
 };
 use crate::driver::ddl::{
     self, DDL_TX_OPEN, DdlContext, DdlPlan, DialectContext, STRUCTURE_CHANGED, StructureOutcome,
 };
-use crate::driver::sql::quote_ident;
+use crate::driver::sql::{quote_ident, quote_literal};
 use crate::driver::{Dialect, ObjectKind};
 use crate::error::{AppError, AppResult, ErrorKind};
 
@@ -215,69 +217,157 @@ fn check_plan(ctx: &DdlContext, plan: &DdlPlan) -> AppResult<()> {
     if ddl::table_action::action_of_plan(ctx, plan).is_some() {
         return Ok(());
     }
-    let schema = ctx.info.object.schema.as_deref().unwrap_or("main");
+    let DialectContext::Sqlite(lite) = &ctx.dialect else {
+        return Err(ddl::not_available());
+    };
+    let allowed = Allowed::of(ctx, lite, plan);
     for (i, sql) in plan.statements.iter().enumerate() {
-        if let Some(why) = shape_refusal(sql, plan.rebuild, schema, &ctx.info.object.name) {
+        if let Some(why) = allowed.refusal(sql, plan.rebuild) {
             return Err(invalid(format!("statement {i}: {why}")));
         }
     }
     Ok(())
 }
 
-/// Why `sql` is not a statement `ddl::sqlite::plan` writes for table `table` of `schema`
-/// in a plan that rebuilds it (`rebuild`) or not; `None` when it is one. Prefixes as the
-/// generator writes them (names quoted, keywords upper case); the stored SQL of a
-/// re-created dependent is only known by its head: `CREATE [TEMP] [UNIQUE] INDEX | VIEW |
-/// TRIGGER` (its text comes from the context, which is checked under the lock).
-fn shape_refusal(sql: &str, rebuild: bool, schema: &str, table: &str) -> Option<&'static str> {
-    let s = q(schema);
-    let t = q(table);
-    let target = format!("{s}.{t}");
-    let tmp = format!("{s}.{}{TEMP_SUFFIX}", &t[..t.len() - 1]);
-    let starts = |prefix: String| sql.starts_with(&prefix);
-    let either = starts(format!("ALTER TABLE {target} "))
-        || starts(format!("DROP INDEX {s}."))
-        || starts(format!("CREATE INDEX {s}."))
-        || starts(format!("CREATE UNIQUE INDEX {s}."));
-    if either {
-        return None;
+/// The statements `ddl::sqlite::plan` writes for the table of a context, each naming that
+/// table (#560 gate 7): the allow-list [`Allowed::refusal`] checks a plan against before
+/// anything is sent. Keywords and quoting as the generator writes them.
+struct Allowed {
+    /// `"<schema>".` of every object name.
+    s: String,
+    /// `"<schema>"."<table>"`.
+    target: String,
+    /// `"<table>"`, as `CREATE INDEX … ON` names it.
+    bare: String,
+    /// `"<schema>"."<the rebuild's temporary table>"` (`ddl::sqlite::temp_name`).
+    tmp: String,
+    /// The two `sqlite_sequence` statements of a rebuild of an AUTOINCREMENT table.
+    seq_delete: String,
+    seq_insert: String,
+    /// `DROP INDEX` of each index of the table.
+    drop_indexes: Vec<String>,
+    /// Each dependent re-created by this very plan (its stored SQL, schema-qualified as
+    /// the generator writes it), with its `DROP` (views and triggers).
+    recreated: Vec<String>,
+    drops: Vec<String>,
+}
+
+impl Allowed {
+    fn of(ctx: &DdlContext, lite: &SqliteContext, plan: &DdlPlan) -> Self {
+        let schema = ctx.info.object.schema.as_deref().unwrap_or("main");
+        let table = ctx.info.object.name.as_str();
+        let s = format!("{}.", q(schema));
+        let temp = ddl::sqlite::temp_name(table, &lite.names);
+        let sequence = format!("{s}\"sqlite_sequence\"");
+        let literal = |text: &str| quote_literal(Dialect::Sqlite, text, false);
+        let mut recreated = Vec::new();
+        let mut drops = Vec::new();
+        for d in &lite.dependents {
+            let Some(stored) = d.sql.as_deref() else {
+                continue;
+            };
+            let Ok(text) = ddl::sqlite::recreate(stored, d.kind, &d.name, schema) else {
+                continue;
+            };
+            if !plan.statements.contains(&text) {
+                continue;
+            }
+            match d.kind {
+                DependentKind::Trigger => drops.push(format!("DROP TRIGGER {s}{}", q(&d.name))),
+                DependentKind::View => drops.push(format!("DROP VIEW {s}{}", q(&d.name))),
+                DependentKind::Index => {}
+            }
+            recreated.push(text);
+        }
+        Allowed {
+            target: format!("{s}{}", q(table)),
+            bare: q(table),
+            tmp: format!("{s}{}", q(&temp)),
+            seq_delete: format!("DELETE FROM {sequence} WHERE name = {}", literal(&temp)),
+            seq_insert: format!(
+                "INSERT INTO {sequence} (name, seq) SELECT {}, seq FROM {sequence} WHERE name = {}",
+                literal(&temp),
+                literal(table)
+            ),
+            drop_indexes: ctx
+                .info
+                .indexes
+                .iter()
+                .map(|ix| format!("DROP INDEX {s}{}", q(&ix.name)))
+                .collect(),
+            recreated,
+            drops,
+            s,
+        }
     }
-    if !rebuild {
-        return Some("not a statement of a structure commit without rebuild");
+
+    /// Why `sql` is not a statement of a plan (`rebuild` or not) for this table; `None`
+    /// when it is one.
+    fn refusal(&self, sql: &str, rebuild: bool) -> Option<&'static str> {
+        let target = &self.target;
+        let either = sql.starts_with(&format!("ALTER TABLE {target} "))
+            || self.drop_indexes.iter().any(|d| d == sql)
+            || self.creates_an_index(sql);
+        if either {
+            return None;
+        }
+        if !rebuild {
+            return Some("not a statement of a structure commit of this table without rebuild");
+        }
+        let tmp = &self.tmp;
+        let new_table = sql
+            .strip_prefix(&format!("CREATE TABLE {tmp}"))
+            .is_some_and(|rest| rest.starts_with([' ', '(']));
+        let copy = sql.starts_with(&format!("INSERT OR ABORT INTO {tmp} ("))
+            && sql.ends_with(&format!(" FROM {target}"));
+        let rebuild_only = new_table
+            || copy
+            || sql == format!("ALTER TABLE {tmp} RENAME TO {}", self.bare)
+            || sql == format!("DROP TABLE {target}")
+            || sql == self.seq_delete
+            || sql == self.seq_insert
+            || self.drops.iter().any(|d| d == sql)
+            || self.recreated.iter().any(|r| r == sql);
+        if rebuild_only {
+            None
+        } else {
+            Some("not a statement of a rebuild of this table")
+        }
     }
-    let rebuild_only = starts(format!("DROP TRIGGER {s}."))
-        || starts(format!("DROP VIEW {s}."))
-        || starts(format!("CREATE TABLE {tmp}"))
-        || starts(format!("INSERT OR ABORT INTO {tmp}"))
-        || starts(format!("ALTER TABLE {tmp}"))
-        || starts(format!("DELETE FROM {s}.\"sqlite_sequence\" WHERE name = "))
-        || starts(format!("INSERT INTO {s}.\"sqlite_sequence\" (name, seq) SELECT "))
-        || sql == format!("DROP TABLE {target}")
-        || recreated_dependent(sql);
-    if rebuild_only {
-        None
-    } else {
-        Some("not a statement of a table rebuild")
+
+    /// `CREATE [UNIQUE] INDEX "<schema>"."<name>" ON "<table>" (`…: a new index of this
+    /// table (the rest is checked by the server: one statement, columns of the table).
+    fn creates_an_index(&self, sql: &str) -> bool {
+        let rest = sql
+            .strip_prefix("CREATE UNIQUE INDEX ")
+            .or_else(|| sql.strip_prefix("CREATE INDEX "));
+        let Some(rest) = rest.and_then(|r| r.strip_prefix(self.s.as_str())) else {
+            return false;
+        };
+        let Some(after) = quoted_prefix(rest) else {
+            return false;
+        };
+        after.starts_with(&format!(" ON {} (", self.bare))
     }
 }
 
-/// Whether `sql` starts as the stored SQL of an index, view or trigger does.
-fn recreated_dependent(sql: &str) -> bool {
-    let mut words = sql
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .filter(|w| !w.is_empty())
-        .map(str::to_ascii_uppercase);
-    if words.next().as_deref() != Some("CREATE") {
-        return false;
+/// What follows the double-quoted name at the start of `text` (`""` inside it), if it
+/// starts with one.
+fn quoted_prefix(text: &str) -> Option<&str> {
+    text.strip_prefix('"')?;
+    let bytes = text.as_bytes();
+    let mut i = 1;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            if bytes.get(i + 1) == Some(&b'"') {
+                i += 2;
+                continue;
+            }
+            return Some(&text[i + 1..]);
+        }
+        i += 1;
     }
-    let mut word = words.next();
-    if matches!(word.as_deref(), Some("TEMP" | "TEMPORARY")) {
-        word = words.next();
-    }
-    if word.as_deref() == Some("UNIQUE") {
-        return words.next().as_deref() == Some("INDEX");
-    }
-    matches!(word.as_deref(), Some("INDEX" | "VIEW" | "TRIGGER"))
+    None
 }
 
 /// The name the table has once `plan` ran: the target of its last `ALTER TABLE <table>
