@@ -195,31 +195,31 @@ pub(crate) const ALL_SQL: &[&str] = &[
     PARTITION_ROWS_SQL,
 ];
 
-fn unexpected() -> AppError {
+pub(crate) fn unexpected() -> AppError {
     AppError::new(
         ErrorKind::Query,
         "SQL Server sent an unexpected value in a catalog row",
     )
 }
 
-fn opt_text(row: &tiberius::Row, i: usize) -> AppResult<Option<String>> {
+pub(crate) fn opt_text(row: &tiberius::Row, i: usize) -> AppResult<Option<String>> {
     row.try_get::<&str, _>(i)
         .map(|v| v.map(String::from))
         .map_err(|_| unexpected())
 }
 
-fn text(row: &tiberius::Row, i: usize) -> AppResult<String> {
+pub(crate) fn text(row: &tiberius::Row, i: usize) -> AppResult<String> {
     opt_text(row, i)?.ok_or_else(unexpected)
 }
 
-fn int(row: &tiberius::Row, i: usize) -> AppResult<i32> {
+pub(crate) fn int(row: &tiberius::Row, i: usize) -> AppResult<i32> {
     match row.try_get::<i32, _>(i) {
         Ok(Some(v)) => Ok(v),
         _ => Err(unexpected()),
     }
 }
 
-fn opt_int(row: &tiberius::Row, i: usize) -> AppResult<Option<i32>> {
+pub(crate) fn opt_int(row: &tiberius::Row, i: usize) -> AppResult<Option<i32>> {
     row.try_get::<i32, _>(i).map_err(|_| unexpected())
 }
 
@@ -235,7 +235,7 @@ pub(crate) struct Resolved {
 
 impl Resolved {
     /// `[schema].[name]`.
-    fn qualified(&self) -> String {
+    pub(crate) fn qualified(&self) -> String {
         qualified(
             Dialect::SqlServer,
             &ObjectRef {
@@ -269,7 +269,7 @@ pub(crate) fn object_statement(obj: &ObjectRef) -> (&'static str, Vec<SqlParam>)
 }
 
 /// Resolves `obj` to the table or view the catalog has (`NotFound` when there is none).
-async fn resolve(s: &SqlServerSession, obj: &ObjectRef) -> AppResult<Resolved> {
+pub(crate) async fn resolve(s: &SqlServerSession, obj: &ObjectRef) -> AppResult<Resolved> {
     let (sql, params) = object_statement(obj);
     let rows = read(s, sql, &params).await?;
     let row = rows.rows.first().ok_or_else(|| not_found(obj))?;
@@ -458,7 +458,7 @@ pub(crate) struct IndexRow {
     pub descending: bool,
 }
 
-fn index_row(row: &tiberius::Row) -> AppResult<IndexRow> {
+pub(crate) fn index_row(row: &tiberius::Row) -> AppResult<IndexRow> {
     Ok(IndexRow {
         name: text(row, 0)?,
         index_id: int(row, 1)?,
