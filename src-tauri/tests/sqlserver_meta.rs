@@ -137,12 +137,11 @@ async fn alias_type_keeps_its_name_and_base() {
     for url in &urls {
         let mut c = raw(url).await;
         let (name, q) = schema(&mut c).await;
+        // Two batches: a batch is compiled before its first statement creates the type.
+        run(&mut c, &format!("CREATE TYPE {q}.phone FROM varchar(20) NULL")).await;
         run(
             &mut c,
-            &format!(
-                "CREATE TYPE {q}.phone FROM varchar(20) NULL;
-                 CREATE TABLE {q}.t (id int NOT NULL PRIMARY KEY, p {q}.phone, s sysname NULL)"
-            ),
+            &format!("CREATE TABLE {q}.t (id int NOT NULL PRIMARY KEY, p {q}.phone, s sysname NULL)"),
         )
         .await;
         let s = session(url).await;
