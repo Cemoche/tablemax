@@ -16,7 +16,7 @@ use tokio::time::Instant;
 use super::{MAX_JOBS_PER_WORKSPACE, PROGRESS_EVERY};
 use crate::driver::Canceller;
 use crate::error::{AppError, AppResult, ErrorKind};
-use crate::manager::{CANCEL_RESEND_INTERVAL, CANCEL_TIMEOUT};
+use crate::manager::{CANCEL_RESEND_INTERVAL, CANCEL_TIMEOUT, record_cancel_answer};
 
 /// How long a file picked for an import stays usable by its id.
 pub const PICK_TTL: Duration = Duration::from_secs(10 * 60);
@@ -24,6 +24,8 @@ pub const PICK_TTL: Duration = Duration::from_secs(10 * 60);
 pub const TOO_MANY_JOBS: &str = "too many transfers running in this workspace";
 /// `pick` with an unknown, expired or forgotten id.
 pub const PICK_EXPIRED: &str = "the picked file expired, pick it again";
+/// `claim_pick` while another import of the same pick runs (a double click, a retry).
+pub const IMPORT_RUNNING: &str = "an import of this file is running";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -180,21 +182,20 @@ async fn cancel_job(job: &Job) -> AppResult<()> {
     let _end = EndLoop(job);
     let mut finished = job.finished.subscribe();
     let deadline = Instant::now() + CANCEL_TIMEOUT;
-    let mut last_err = None;
+    // The driver's last answer; `None` until it answered once.
+    let mut last: Option<AppResult<()>> = None;
     while !*finished.borrow() {
         let now = Instant::now();
         if now >= deadline {
-            return last_err.map_or(Ok(()), Err);
+            return last.unwrap_or(Ok(()));
         }
         if let Some(canceller) = job.canceller() {
-            last_err = match tokio::time::timeout(deadline - now, canceller.cancel()).await {
-                Ok(Ok(())) => None,
-                Ok(Err(e)) => Some(e),
-                Err(_) => Some(AppError::new(
-                    ErrorKind::Connection,
-                    "cancel request timed out",
-                )),
-            };
+            // A re-send in flight at the deadline is no answer, and must not turn a
+            // delivered cancel into an error (#642).
+            record_cancel_answer(
+                &mut last,
+                tokio::time::timeout(deadline - now, canceller.cancel()).await,
+            );
         }
         let next = (now + CANCEL_RESEND_INTERVAL).min(deadline);
         let _ = tokio::time::timeout_at(next, finished.wait_for(|done| *done)).await;
@@ -202,10 +203,24 @@ async fn cancel_job(job: &Job) -> AppResult<()> {
     Ok(())
 }
 
-/// A file picked for an import, usable by its id for [`PICK_TTL`].
+/// A file picked for an import, usable by its id for [`PICK_TTL`] after its last use, from
+/// the workspace it was picked for only.
 struct Pick {
     path: PathBuf,
+    workspace_id: String,
+    database: Option<String>,
     at: Instant,
+    /// An import of it runs ([`Transfers::claim_pick`]): it does not expire meanwhile.
+    busy: bool,
+}
+
+/// What a pick gives: the file, and the database the workspace was on when it was picked
+/// (`SessionManager::workspace_database`): the preview, the confirmation and the import
+/// are all about that database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picked {
+    pub path: PathBuf,
+    pub database: Option<String>,
 }
 
 /// The running transfers of every workspace, and the files picked for an import.
@@ -239,10 +254,22 @@ impl Transfers {
         })
     }
 
+    /// The jobs of `workspace_id` running now: a start can be refused before its file is
+    /// chosen when [`MAX_JOBS_PER_WORKSPACE`] are ([`Self::begin`] still decides).
+    pub fn running(&self, workspace_id: &str) -> usize {
+        lock(&self.jobs)
+            .values()
+            .filter(|j| j.workspace_id == workspace_id)
+            .count()
+    }
+
     /// Cancels the job: raises its flag, then sends its driver cancel and re-sends it every
     /// [`CANCEL_RESEND_INTERVAL`] until the job ends, for at most [`CANCEL_TIMEOUT`]
     /// (like `changes_cancel`). An unknown or finished job is `Ok`. At the deadline the
-    /// flag stays raised; the last canceller error, if any, is returned.
+    /// flag stays raised (an export then ends `cancelled`, its file abandoned) and the
+    /// driver's last answer is returned: its error, or `Ok` when it accepted the cancel.
+    /// A re-send cut by the deadline is not an answer; a first send that never answered
+    /// is "cancel request timed out".
     pub async fn cancel(&self, job_id: &str) -> AppResult<()> {
         let job = lock(&self.jobs).get(job_id).cloned();
         match job {
@@ -297,36 +324,83 @@ impl Transfers {
         }
     }
 
-    /// Keeps a file picked in the open dialog and returns its opaque id.
-    pub fn remember_pick(&self, path: PathBuf) -> String {
+    /// Keeps a file picked in the open dialog for `workspace_id`, then on `database`, and
+    /// returns its opaque id. The id is bound to that workspace: the window guard lets only
+    /// the window that owns the workspace name it, so no other window can use the file even
+    /// with the id.
+    pub fn remember_pick(&self, workspace_id: &str, database: Option<String>, path: PathBuf) -> String {
         let id = uuid::Uuid::new_v4().to_string();
         self.live_picks().insert(
             id.clone(),
             Pick {
                 path,
+                workspace_id: workspace_id.to_string(),
+                database,
                 at: Instant::now(),
+                busy: false,
             },
         );
         id
     }
 
-    /// The file picked under `id`; `NotFound` ([`PICK_EXPIRED`]) when unknown, forgotten
-    /// or older than [`PICK_TTL`].
-    pub fn pick(&self, id: &str) -> AppResult<PathBuf> {
-        self.live_picks()
-            .get(id)
-            .map(|p| p.path.clone())
-            .ok_or_else(|| AppError::new(ErrorKind::NotFound, PICK_EXPIRED))
+    /// The file picked under `id` for `workspace_id`, its time started again; `NotFound`
+    /// ([`PICK_EXPIRED`]) when unknown, forgotten, unused for [`PICK_TTL`] or picked for
+    /// another workspace.
+    pub fn pick(&self, workspace_id: &str, id: &str) -> AppResult<Picked> {
+        let mut picks = self.live_picks();
+        let pick = picks
+            .get_mut(id)
+            .filter(|p| p.workspace_id == workspace_id)
+            .ok_or_else(|| AppError::new(ErrorKind::NotFound, PICK_EXPIRED))?;
+        pick.at = Instant::now();
+        Ok(Picked {
+            path: pick.path.clone(),
+            database: pick.database.clone(),
+        })
     }
 
-    pub fn forget_pick(&self, id: &str) {
-        self.live_picks().remove(id);
+    /// [`Self::pick`] for an import that starts: marks the pick in use, so a second start
+    /// of it is refused (`Invalid`, [`IMPORT_RUNNING`]) until [`Self::release_pick`] (the
+    /// import failed or was cancelled) or [`Self::forget_pick`] (it succeeded).
+    pub fn claim_pick(&self, workspace_id: &str, id: &str) -> AppResult<Picked> {
+        let mut picks = self.live_picks();
+        let pick = picks
+            .get_mut(id)
+            .filter(|p| p.workspace_id == workspace_id)
+            .ok_or_else(|| AppError::new(ErrorKind::NotFound, PICK_EXPIRED))?;
+        if pick.busy {
+            return Err(AppError::new(ErrorKind::Invalid, IMPORT_RUNNING));
+        }
+        pick.busy = true;
+        pick.at = Instant::now();
+        Ok(Picked {
+            path: pick.path.clone(),
+            database: pick.database.clone(),
+        })
+    }
+
+    /// Ends a [`Self::claim_pick`]: the pick can be imported again, for [`PICK_TTL`].
+    pub fn release_pick(&self, workspace_id: &str, id: &str) {
+        let mut picks = self.live_picks();
+        if let Some(pick) = picks.get_mut(id).filter(|p| p.workspace_id == workspace_id) {
+            pick.busy = false;
+            pick.at = Instant::now();
+        }
+    }
+
+    /// Forgets the file picked under `id` for `workspace_id` (another workspace's pick is
+    /// left alone).
+    pub fn forget_pick(&self, workspace_id: &str, id: &str) {
+        let mut picks = self.live_picks();
+        if picks.get(id).is_some_and(|p| p.workspace_id == workspace_id) {
+            picks.remove(id);
+        }
     }
 
     /// The picks still usable (expired ones are dropped first).
     fn live_picks(&self) -> MutexGuard<'_, HashMap<String, Pick>> {
         let mut picks = lock(&self.picks);
-        picks.retain(|_, p| p.at.elapsed() < PICK_TTL);
+        picks.retain(|_, p| p.busy || p.at.elapsed() < PICK_TTL);
         picks
     }
 }
@@ -418,6 +492,9 @@ mod tests {
         );
         let other = t.begin("w2", JobKind::Import).unwrap();
         assert_eq!((other.workspace_id.as_str(), other.kind), ("w2", JobKind::Import));
+        assert_eq!(t.running("w1"), MAX_JOBS_PER_WORKSPACE);
+        assert_eq!(t.running("w2"), 1);
+        assert_eq!(t.running("w3"), 0);
         // A job that ends frees its place.
         let ended = held.pop().unwrap();
         let ended_job = Arc::clone(&ended);
@@ -455,6 +532,79 @@ mod tests {
         t.cancel(&job.id).await.unwrap();
         t.cancel("unknown").await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// A driver cancel that answers after `takes` with `answer`, `calls` counting the sends.
+    struct SlowCanceller {
+        takes: Duration,
+        answer: fn() -> AppResult<()>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl Canceller for SlowCanceller {
+        async fn cancel(&self) -> AppResult<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(self.takes).await;
+            (self.answer)()
+        }
+    }
+
+    /// Installs a [`SlowCanceller`] on a job that never ends by itself (its statement goes
+    /// on after the cancel, as a MySQL read does while the client reads what the server
+    /// already sent); returns the job's guard and the call count.
+    fn slow_cancel(
+        t: &Transfers,
+        takes: Duration,
+        answer: fn() -> AppResult<()>,
+    ) -> (JobGuard, Arc<AtomicUsize>) {
+        let guard = t.begin("w", JobKind::Export).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        guard.set_canceller(Arc::new(SlowCanceller {
+            takes,
+            answer,
+            calls: calls.clone(),
+        }));
+        (guard, calls)
+    }
+
+    /// The cancel was delivered, but the job is still ending at the deadline, and the
+    /// re-send in flight then is cut by the deadline itself: that cut is not an answer of
+    /// the driver, so the cancel is not reported as failed (#642: the job ends `cancelled`
+    /// on its own; an error would show "cancel request timed out" for a cancel that worked).
+    #[tokio::test(start_paused = true)]
+    async fn a_resend_cut_by_the_deadline_is_not_a_failure() {
+        let t = Transfers::new();
+        // 150 ms per send: one of them is in flight at the 5 s deadline.
+        let (guard, calls) = slow_cancel(&t, Duration::from_millis(150), || Ok(()));
+        assert!(!CANCEL_TIMEOUT.as_millis().is_multiple_of(150));
+        let started = Instant::now();
+        t.cancel(&guard.id).await.unwrap();
+        assert_eq!(started.elapsed(), CANCEL_TIMEOUT);
+        assert!(calls.load(Ordering::SeqCst) > 1);
+        assert!(guard.is_cancelled() && !guard.is_finished());
+    }
+
+    /// A driver that never answered, or whose last answer was a failure, is reported.
+    #[tokio::test(start_paused = true)]
+    async fn an_undelivered_cancel_is_reported() {
+        let t = Transfers::new();
+        // The first send never answers before the deadline.
+        let (guard, calls) = slow_cancel(&t, 2 * CANCEL_TIMEOUT, || Ok(()));
+        let err = t.cancel(&guard.id).await.unwrap_err();
+        assert_eq!(
+            (err.kind, err.message.as_str()),
+            (ErrorKind::Connection, "cancel request timed out")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(guard.is_cancelled() && !guard.is_finished());
+        // Every send refused, the last one cut by the deadline: the refusal is reported.
+        let (guard, _) = slow_cancel(&t, Duration::from_millis(150), || {
+            Err(AppError::new(ErrorKind::Connection, "refused"))
+        });
+        let err = t.cancel(&guard.id).await.unwrap_err();
+        assert_eq!(err.message, "refused");
+        assert!(guard.is_cancelled() && !guard.is_finished());
     }
 
     #[tokio::test(start_paused = true)]
@@ -526,22 +676,75 @@ mod tests {
     async fn pick_ids_expire() {
         let t = Transfers::new();
         let path = PathBuf::from("/data/in.csv");
-        let id = t.remember_pick(path.clone());
-        assert_eq!(t.pick(&id).unwrap(), path);
+        let id = t.remember_pick("w", None, path.clone());
+        assert_eq!(t.pick("w", &id).unwrap().path, path);
         tokio::time::advance(PICK_TTL - Duration::from_secs(1)).await;
-        assert_eq!(t.pick(&id).unwrap(), path);
-        tokio::time::advance(Duration::from_secs(1)).await;
-        let err = t.pick(&id).unwrap_err();
+        assert_eq!(t.pick("w", &id).unwrap().path, path);
+        // That use started its time again: it expires PICK_TTL after it.
+        tokio::time::advance(PICK_TTL - Duration::from_secs(1)).await;
+        assert_eq!(t.pick("w", &id).unwrap().path, path);
+        tokio::time::advance(PICK_TTL).await;
+        let err = t.pick("w", &id).unwrap_err();
         assert_eq!(
             (err.kind, err.message.as_str()),
             (ErrorKind::NotFound, PICK_EXPIRED)
         );
-        let other = t.remember_pick(PathBuf::from("/data/other.csv"));
+        let other = t.remember_pick("w", None, PathBuf::from("/data/other.csv"));
         assert_ne!(other, id);
-        t.forget_pick(&other);
-        t.forget_pick("unknown");
-        assert_eq!(t.pick(&other).unwrap_err().kind, ErrorKind::NotFound);
-        assert_eq!(t.pick("unknown").unwrap_err().kind, ErrorKind::NotFound);
+        t.forget_pick("w", &other);
+        t.forget_pick("w", "unknown");
+        assert_eq!(t.pick("w", &other).unwrap_err().kind, ErrorKind::NotFound);
+        assert_eq!(t.pick("w", "unknown").unwrap_err().kind, ErrorKind::NotFound);
+    }
+
+    /// Each use of a pick starts its time again: a user working in the import window does
+    /// not lose the file.
+    #[tokio::test(start_paused = true)]
+    async fn using_a_pick_refreshes_it() {
+        let t = Transfers::new();
+        let id = t.remember_pick("w", None, PathBuf::from("/data/in.csv"));
+        for _ in 0..3 {
+            tokio::time::advance(PICK_TTL - Duration::from_secs(1)).await;
+            t.pick("w", &id).unwrap();
+        }
+    }
+
+    /// A claimed pick refuses a second claim until released; it does not expire while
+    /// claimed; another workspace cannot claim or release it.
+    #[tokio::test(start_paused = true)]
+    async fn a_claimed_pick_is_imported_once() {
+        let t = Transfers::new();
+        let id = t.remember_pick("w", None, PathBuf::from("/data/in.csv"));
+        assert_eq!(t.claim_pick("w2", &id).unwrap_err().kind, ErrorKind::NotFound);
+        t.claim_pick("w", &id).unwrap();
+        let err = t.claim_pick("w", &id).unwrap_err();
+        assert_eq!((err.kind, err.message.as_str()), (ErrorKind::Invalid, IMPORT_RUNNING));
+        t.release_pick("w2", &id);
+        assert_eq!(t.claim_pick("w", &id).unwrap_err().message, IMPORT_RUNNING);
+        tokio::time::advance(PICK_TTL * 3).await;
+        t.release_pick("w", &id);
+        t.claim_pick("w", &id).unwrap();
+        t.forget_pick("w", &id);
+        assert_eq!(t.claim_pick("w", &id).unwrap_err().kind, ErrorKind::NotFound);
+    }
+
+    /// A pick belongs to the workspace it was made for: another workspace (so another
+    /// window's) neither reads nor forgets it, and gets the same answer as for an unknown
+    /// id.
+    #[tokio::test(start_paused = true)]
+    async fn picks_belong_to_their_workspace() {
+        let t = Transfers::new();
+        let path = PathBuf::from("/data/in.csv");
+        let id = t.remember_pick("w1", Some("db1".into()), path.clone());
+        let err = t.pick("w2", &id).unwrap_err();
+        assert_eq!(
+            (err.kind, err.message.as_str()),
+            (ErrorKind::NotFound, PICK_EXPIRED)
+        );
+        t.forget_pick("w2", &id);
+        assert_eq!(t.pick("w1", &id).unwrap(), Picked { path, database: Some("db1".into()) });
+        t.forget_pick("w1", &id);
+        assert_eq!(t.pick("w1", &id).unwrap_err().kind, ErrorKind::NotFound);
     }
 
     #[tokio::test(start_paused = true)]

@@ -192,6 +192,14 @@ test("actions show their effective shortcut: a custom one replaces the default",
   expect(item(strings.palette.action.reloadCatalog).querySelector("kbd")).toBeNull();
 });
 
+test("no_shortcut: an action whose entry is empty shows no key in the palette (#432)", async () => {
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "query.new": "" } } });
+  await openActions();
+  const dialog = await screen.findByRole("dialog");
+  const row = within(dialog).getByText(strings.palette.action.newQuery).closest("[cmdk-item]") as HTMLElement;
+  expect(row.querySelector("kbd")).toBeNull();
+});
+
 test("Escape closes and Mod+P toggles", async () => {
   const user = await open(MOD_P);
   await screen.findByRole("dialog");
@@ -605,4 +613,16 @@ test("the window's close question closes an open palette (its backdrop would cov
   });
   await waitFor(() => expect(screen.queryByRole("dialog", { name: strings.palette.label })).toBeNull());
   act(() => useWindowClose.getState().cancel());
+});
+
+test("status_loading_databases_message_is_a_status_region", async () => {
+  vi.mocked(ipc.databasesList).mockReturnValue(new Promise(() => {}));
+  await open(MOD_K);
+  expect(await screen.findByText(strings.palette.loading)).toHaveAttribute("role", "status");
+});
+
+test("status_empty_palette_message_is_a_status_region", async () => {
+  const user = await open(MOD_P);
+  await user.type(await screen.findByRole("combobox"), "zzzzqqqq-nothing");
+  expect(await screen.findByText(strings.palette.empty)).toHaveAttribute("role", "status");
 });

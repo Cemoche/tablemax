@@ -1,5 +1,5 @@
 import type { EditorView } from "@codemirror/view";
-import { ChevronDown, CircleStop, Play, WandSparkles } from "lucide-react";
+import { ChevronDown, CircleStop, Play, Save, WandSparkles } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as ipc from "../../lib/ipc";
 import { isConfirmationRequired, parseConfirmationIndices, toAppError } from "../../lib/errors";
@@ -10,12 +10,14 @@ import { strings } from "../../lib/strings";
 import { onToolbarKey } from "../../lib/toolbarKeys";
 import { tip } from "../../lib/tooltip";
 import { autoLimitTexts, limitMenuValues, useAutoLimit, useAutoLimitOf } from "../../stores/autoLimit";
-import { useChrome } from "../../stores/chrome";
+import { useChrome, useOnRequest } from "../../stores/chrome";
+import { useTransfers } from "../../stores/transfers";
 import { buildGridModel } from "../grid/editModel";
 import { MenuButton } from "../grid/MenuButton";
 import { RowDetailPanel } from "../grid/RowDetailPanel";
 import { ConfirmRunDialog } from "../safety/ConfirmRunDialog";
 import { refreshSidebar } from "../sidebar/SidebarFooter";
+import { exportSupported } from "../transfer/exportSupport";
 import { usePaneFocused } from "../workspace/paneContext";
 import { useLiveEnv } from "../workspace/useLiveEnv";
 import { runHasResults, useQueryRuns } from "../../stores/queryRuns";
@@ -25,10 +27,12 @@ import { type Tab, type Workspace, capabilitiesOf, sqlDialect, useWorkspaces } f
 import { useCatalogCompletion } from "./useCatalogCompletion";
 import { ConfirmDialog, NameDialog } from "./Dialogs";
 import { runEditorCommand } from "./editorCommands";
+import { resultExport, setsOf } from "./resultExport";
 import { changesSchema } from "./schemaChange";
 import { ResultsPanel, type ShownRow } from "./ResultsPanel";
 import { type EditorSelection, type RunMode, SqlEditor, insertAtCursor } from "./SqlEditor";
 import { type Statement, delimiterAt, splitBatches, splitStatements, statementAt } from "./splitStatements";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const SAVE_DEBOUNCE_MS = 300;
 
@@ -39,6 +43,17 @@ const SAVE_DEBOUNCE_MS = 300;
 const btnBase =
   "flex h-6 shrink-0 items-center justify-center gap-1 rounded-md border border-pill-border bg-btn px-2 text-sm outline-none hover:bg-seg-sel focus-visible:focus-ring aria-expanded:bg-seg-sel disabled:text-icon-dim disabled:hover:bg-btn";
 const btn = `${btnBase} text-text`;
+
+/**
+ * The narrow forms of the toolbar (#899), decided by its own width (a container query on the
+ * bar, `@container/sqlbar`), not the window's: a split pane can be 136 px wide in a wide
+ * window. Under 32rem the text of Beautify, Save and Run Current (about 440 px with the
+ * limit menu) no longer fits: each shows its icon, its name stays as its accessible name
+ * (visually hidden) and in its tooltip. Narrower still, the bar's controls wrap onto a second
+ * row (the bar grows) instead of sticking out of the pane.
+ */
+const NARROW_LABEL = "@max-[32rem]/sqlbar:sr-only";
+const NARROW_ICON = "hidden shrink-0 @max-[32rem]/sqlbar:block";
 
 /** No element has the focus (its owner was just removed): a new editor may take it. */
 function focusIsIdle(): boolean {
@@ -90,7 +105,7 @@ export function QueryTab({ workspace, tab }: Props) {
   const selRef = useRef<EditorSelection>({ from: 0, to: 0, head: 0 });
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** A batch the backend refused until confirmed; Run resends these exact texts (as shown). */
-  const [pending, setPending] = useState<{ stmts: string[]; flagged: number[] } | null>(null);
+  const [pending, setPending] = useState<{ stmts: string[]; written: string[]; flagged: number[] } | null>(null);
   const run = useQueryRuns((s) => s.runs[tabId]);
   const running = run?.running ?? false;
   const limit = useAutoLimitOf(tabId);
@@ -110,10 +125,19 @@ export function QueryTab({ workspace, tab }: Props) {
   // The sidebar's History reloads when a run ends (and once more when the backend's write
   // of the batch has surely landed).
   const wasRunning = useRef(running);
+  // A cancel that did not stop the statement (refused, or still running at the backend's
+  // deadline) is said in the notice area while that run lasts (#437).
+  const cancelNotice = useRef<string | null>(null);
   useEffect(() => {
     const ended = wasRunning.current && !running;
     wasRunning.current = running;
     if (!ended) return;
+    // A cancel failure was about the run that just ended.
+    if (cancelNotice.current !== null) {
+      const stale = cancelNotice.current;
+      cancelNotice.current = null;
+      setNotice((n) => (n === stale ? null : n));
+    }
     const bump = () => useChrome.getState().bumpHistory(connectionId);
     bump();
     const t = setTimeout(bump, HISTORY_SETTLE_MS);
@@ -176,13 +200,16 @@ export function QueryTab({ workspace, tab }: Props) {
     }
   };
 
-  /** `stmts`: the texts to send, Auto LIMIT already applied (`autoLimitTexts`). */
-  const execute = async (stmts: string[], confirmed = false) => {
+  /**
+   * `stmts`: the texts to send, Auto LIMIT already applied (`autoLimitTexts`); `written`: the
+   * same texts before it (what an export of a result runs again, `QueryRun.written`).
+   */
+  const execute = async (stmts: string[], confirmed = false, written: string[] = stmts) => {
     const runs = useQueryRuns.getState();
     if (stmts.length === 0 || runs.runs[tabId]?.running) return;
     flush();
     const previous = runs.runs[tabId];
-    runs.start(tabId, stmts);
+    runs.start(tabId, stmts, written);
     let sessionId = currentSessionId(wsId, tabId);
     try {
       if (!sessionId) {
@@ -240,7 +267,7 @@ export function QueryTab({ workspace, tab }: Props) {
         }
         // Nothing ran: put the previous results back and ask first.
         useQueryRuns.getState().restore(tabId, previous);
-        setPending({ stmts, flagged: parseConfirmationIndices(err.message, stmts.length) });
+        setPending({ stmts, written, flagged: parseConfirmationIndices(err.message, stmts.length) });
         return;
       }
       useQueryRuns.getState().preflightFailed(tabId, err);
@@ -250,7 +277,12 @@ export function QueryTab({ workspace, tab }: Props) {
 
   const runMode = (mode: RunMode) => {
     // Auto LIMIT is applied once, here: the texts sent are the ones a confirmation shows and resends.
-    const send = (stmts: Statement[]) => void execute(autoLimitTexts(tabId, stmts, dialect));
+    const send = (stmts: Statement[]) =>
+      void execute(
+        autoLimitTexts(tabId, stmts, dialect),
+        false,
+        stmts.map((s) => s.text),
+      );
     if (dialect === "sqlServer") {
       // The unit sent is the batch, whole (the text between two GO lines, as SSMS does):
       // T-SQL needs no `;` between statements, and variables live for a batch. Each text is
@@ -279,7 +311,7 @@ export function QueryTab({ workspace, tab }: Props) {
     send(one ? [one] : []);
   };
   const runModeRef = useRef(runMode);
-  runModeRef.current = runMode;
+  useSyncRef(runModeRef, runMode);
 
   // ---- Sidebar requests: insert at the cursor (one undo step), run the whole tab. ----
   const insertSql = (sql: string) => {
@@ -290,7 +322,7 @@ export function QueryTab({ workspace, tab }: Props) {
     onChange(cur.slice(0, from) + sql + cur.slice(to));
   };
   const insertRef = useRef(insertSql);
-  insertRef.current = insertSql;
+  useSyncRef(insertRef, insertSql);
   // Taken from the store (not the rendered value), so a request is consumed once, also
   // when the tab mounts after it (a tab just opened) or effects run twice (StrictMode).
   const insertRequest = useChrome((s) => s.editorInserts[tabId]);
@@ -377,7 +409,16 @@ export function QueryTab({ workspace, tab }: Props) {
 
   const cancel = () => {
     const sid = currentSessionId(wsId, tabId);
-    if (sid) void ipc.sqlCancel(sid)?.catch(() => {});
+    const runId = useQueryRuns.getState().runs[tabId]?.id;
+    if (!sid) return;
+    void ipc.sqlCancel(sid)?.catch((e: unknown) => {
+      // Answered after the run ended (or for another one): nothing left to stop.
+      const now = useQueryRuns.getState().runs[tabId];
+      if (now?.id !== runId || !now.running || currentSessionId(wsId, tabId) !== sid) return;
+      const text = strings.query.cancelFailed(toAppError(e).message);
+      cancelNotice.current = text;
+      setNotice(text);
+    });
   };
 
   // ---- Row details (#115): the window's one panel, showing the results grid's row, read-only. ----
@@ -387,17 +428,35 @@ export function QueryTab({ workspace, tab }: Props) {
   // Split view: the panel shows in the focused pane only.
   const paneFocused = usePaneFocused();
   const paneFocusedRef = useRef(paneFocused);
-  paneFocusedRef.current = paneFocused;
+  useSyncRef(paneFocusedRef, paneFocused);
   const detailsShown = detailsOpen && runHasResults(run) && paneFocused;
   const [shownRow, setShownRow] = useState<ShownRow | null>(null);
   const detailsData = shownRow?.data ?? null;
   const detailsModel = useMemo(
-    () => (detailsData ? buildGridModel(detailsData, null, undefined, false) : null),
+    () => (detailsData ? buildGridModel(detailsData, null, undefined, false, null) : null),
     [detailsData],
   );
   /** Bumped to put the focus back in the results grid (Escape in the row details). */
   const [gridFocus, setGridFocus] = useState(0);
   const toggleDetails = useCallback(() => useChrome.getState().toggleRowDetails(), []);
+
+  // ---- Export of a result (import / export plan, Task 11): the whole result, run again. ----
+  const exportable = exportSupported(dialect) && !capabilitiesOf(workspace).documents;
+  const exportResult = (index: number) => {
+    const req = resultExport(wsId, currentSessionId(wsId, tabId), useQueryRuns.getState().runs[tabId], index);
+    if ("reason" in req) setNotice(req.reason);
+    else useTransfers.getState().openExport(req);
+  };
+  // The palette's Export Result…: the result on screen, else the run's first one.
+  useOnRequest(useChrome((s) => s.exports[tabId] ?? 0), () => {
+    const now = useQueryRuns.getState().runs[tabId];
+    if (!exportable || !now) return;
+    const shown = shownRow?.data;
+    const at =
+      now.results.find((r) => shown !== undefined && setsOf(r.outcome).includes(shown)) ??
+      now.results.find((r) => setsOf(r.outcome).length > 0);
+    if (at) exportResult(at.index);
+  });
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -405,7 +464,7 @@ export function QueryTab({ workspace, tab }: Props) {
         role="toolbar"
         aria-label={strings.query.toolbarLabel}
         onKeyDown={onToolbarKey}
-        className="flex h-9 shrink-0 items-center gap-1.5 border-b border-grid-sep bg-bottom px-2"
+        className="@container/sqlbar flex min-h-9 shrink-0 flex-wrap items-center gap-x-1.5 gap-y-1 border-b border-grid-sep bg-bottom px-2 py-1"
       >
         <MenuButton
           label={strings.query.limitButton(limitText)}
@@ -437,7 +496,7 @@ export function QueryTab({ workspace, tab }: Props) {
           onClick={() => runEditorCommand(tabId, "format")}
         >
           <WandSparkles aria-hidden size={14} strokeWidth={1.6} />
-          {strings.query.beautify}
+          <span className={NARROW_LABEL}>{strings.query.beautify}</span>
         </button>
         {/* Mounted empty: a live region announces what changes in it, not its own arrival. */}
         <span role="status" className="min-w-0 truncate text-sm text-warning">
@@ -468,7 +527,8 @@ export function QueryTab({ workspace, tab }: Props) {
           {...tip(strings.savedQueries.saveHint, formatShortcut(saveShortcut))}
           onClick={() => void save()}
         >
-          {strings.savedQueries.save}
+          <Save aria-hidden size={14} strokeWidth={1.6} className={NARROW_ICON} />
+          <span className={NARROW_LABEL}>{strings.savedQueries.save}</span>
         </button>
         {running && (
           <button type="button" className={`${btnBase} text-danger-text`} onClick={cancel}>
@@ -486,7 +546,7 @@ export function QueryTab({ workspace, tab }: Props) {
             disabled={running}
           >
             <Play aria-hidden size={13} strokeWidth={1.8} />
-            {strings.query.runCurrent}
+            <span className={NARROW_LABEL}>{strings.query.runCurrent}</span>
           </button>
           <MenuButton
             label={strings.query.runMenu}
@@ -541,6 +601,7 @@ export function QueryTab({ workspace, tab }: Props) {
               onShownRow={setShownRow}
               onToggleDetails={toggleDetails}
               focusRequest={gridFocus}
+              onExport={exportable ? exportResult : undefined}
             />
           </div>
         </div>
@@ -594,9 +655,9 @@ export function QueryTab({ workspace, tab }: Props) {
           flagged={pending.flagged}
           onCancel={() => setPending(null)}
           onRun={() => {
-            const { stmts } = pending;
+            const { stmts, written } = pending;
             setPending(null);
-            void execute(stmts, true);
+            void execute(stmts, true, written);
           }}
         />
       )}

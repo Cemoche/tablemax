@@ -1,7 +1,9 @@
 // The pure keymap registry: a leaf module (strings and platform only, no store or feature),
 // so the settings store and bounds.ts can use it. React hooks live in ./keymap.
-import { isMac } from "./platform";
+import { isMac, isWindows } from "./platform";
 import { strings } from "./strings";
+import { type TextOs, specEditsText } from "./textEditingKeys";
+import type { Capabilities } from "./types";
 
 /**
  * Where a shortcut acts (orchestrator ruling a, controller ruling B-R1):
@@ -59,6 +61,15 @@ type Spec = {
    * the results grid takes.
    */
   alsoIn?: readonly ShortcutScope[];
+  /**
+   * The capability of the feature the action belongs to. While no engine of this build offers
+   * it (`isActionListed`), Settings does not list the action and the README does not document
+   * it: a default build shows no trace of a feature it does not have (release audit of
+   * v0.2.0-beta.1). Its combinations stay reserved all the same (`conflictFor` still finds
+   * them, Settings names their owner as a later feature): a binding made meanwhile would
+   * collide with the action the day its feature ships.
+   */
+  capability?: keyof Capabilities;
 };
 
 const SPECS = {
@@ -176,7 +187,20 @@ const SPECS = {
   // grid, editor or clipboard key uses it (keymap.test.ts). WorkspaceView binds it only on a
   // connected workspace whose connection lists its processes; under a modal it does nothing,
   // so ⌘. never opens it from a dialog a macOS user means to cancel.
-  "processes.open": { scope: "global", defaultShortcut: "Mod+." },
+  // Not listed while no engine offers the Process List (capabilities.processes).
+  "processes.open": { scope: "global", defaultShortcut: "Mod+.", capability: "processes" },
+  // #738: the Table / JSON / Tree switch of a MongoDB collection tab, one key that cycles
+  // forward (the arrows of the focused switch go back). Alt+V off macOS (V for
+  // View; Alt+1 / 2 / 3 are the Data / Structure / Index views, Alt+R, Alt+F, Alt+C, Alt+O are
+  // taken), Mod+Alt+V on macOS where Option+V types a character. No browser default uses
+  // Alt+V in WebKitGTK, WKWebView or WebView2 (Alt+letter only opens a menu the webview does
+  // not have).
+  "documents.cycleView": {
+    scope: "tableTab",
+    defaultShortcut: "Alt+V",
+    mac: { defaultShortcut: "Mod+Alt+V" },
+    capability: "documents",
+  },
 } as const satisfies Record<keyof typeof strings.keymap, Spec>;
 
 export type KeymapActionId = keyof typeof SPECS;
@@ -196,6 +220,21 @@ export const KEYMAP_ACTIONS: readonly KeymapAction[] = (Object.keys(SPECS) as Ke
   scope: SPECS[id].scope,
   defaultShortcut: SPECS[id].defaultShortcut,
 }));
+
+/** The capability whose feature action `id` belongs to (`Spec.capability`), or null. */
+export function actionCapability(id: KeymapActionId): keyof Capabilities | null {
+  return (SPECS[id] as Spec).capability ?? null;
+}
+
+/**
+ * Is action `id` shown to the user (Settings' Keymap section, the README's table): it belongs
+ * to no feature behind a capability, or `offered(capability)` says that an engine of this
+ * build offers it (`engineOffers` in stores/workspaces).
+ */
+export function isActionListed(id: KeymapActionId, offered: (capability: keyof Capabilities) => boolean): boolean {
+  const capability = actionCapability(id);
+  return capability === null || offered(capability);
+}
 
 /** The defaults off macOS (Linux, Windows); `defaultShortcut()` gives each platform's. */
 export const DEFAULT_KEYMAP: Record<KeymapActionId, string> = Object.fromEntries(
@@ -286,6 +325,7 @@ const sortedSpec = (spec: string): string => {
  */
 export function keymapEntrySpecs(entry: unknown): string[] | null {
   if (typeof entry !== "string") return null;
+  if (entry === "") return []; // no shortcut (#432); an absent entry is the defaults
   const specs = entry.split(" ");
   if (specs.length > KEYMAP_COMBOS_MAX || !specs.every(isValidShortcut)) return null;
   return new Set(specs.map(sortedSpec)).size === specs.length ? specs : null;
@@ -306,7 +346,7 @@ export function effectiveShortcuts(id: KeymapActionId, keymap: Record<string, st
 
 /** The main combination `id` uses: the first of `effectiveShortcuts`. */
 export function effectiveShortcut(id: KeymapActionId, keymap: Record<string, string>, mac: boolean = isMac()): string {
-  return effectiveShortcuts(id, keymap, mac)[0];
+  return effectiveShortcuts(id, keymap, mac)[0] ?? ""; // "" = no shortcut (#432)
 }
 
 /**
@@ -399,11 +439,31 @@ export function withCombination(
   spec: string,
   mac: boolean = isMac(),
 ): Record<string, string> {
-  const specs = effectiveShortcuts(id, keymap, mac).map((s, i) => (i === index ? spec : s));
+  const current = effectiveShortcuts(id, keymap, mac);
+  // An action with no shortcut (#432) takes the recorded one as its only combination.
+  const specs = current.length === 0 && index === 0 ? [spec] : current.map((s, i) => (i === index ? spec : s));
   const next = { ...keymap };
   if (sameCombinations(specs, defaultShortcuts(id, mac), mac)) delete next[id];
   else next[id] = specs.join(" ");
   return next;
+}
+
+/**
+ * The keymap with combination `index` of `id` removed and the others kept (#432): the entry
+ * lists what is left, and an entry always wins over the defaults, so the removed default
+ * does not come back. Removing the last one leaves the empty entry: the action has no
+ * shortcut, which is not the same as no entry (the defaults); Reset deletes the entry. An
+ * index outside the list returns the keymap as it was.
+ */
+export function withoutCombination(
+  keymap: Record<string, string>,
+  id: KeymapActionId,
+  index: number,
+  mac: boolean = isMac(),
+): Record<string, string> {
+  const specs = effectiveShortcuts(id, keymap, mac);
+  if (index < 0 || index >= specs.length) return keymap;
+  return { ...keymap, [id]: specs.filter((_, i) => i !== index).join(" ") };
 }
 
 /**
@@ -485,6 +545,7 @@ export const CAPTURE_PHASE_ACTIONS: readonly KeymapActionId[] = [
   "nav.forward",
   "grid.columns",
   "tab.reload",
+  "documents.cycleView",
 ];
 
 /** The actions that read their keys before Glide does. */
@@ -629,4 +690,21 @@ export function builtinKeyFor(id: KeymapActionId, spec: string, mac: boolean = i
 export function builtinKeyAnywhere(id: KeymapActionId, spec: string): BuiltinKeyOwner | null {
   const mac = isMac();
   return builtinKeyFor(id, spec, mac) ?? builtinKeyFor(id, spec, !mac);
+}
+
+/**
+ * Does action `id` on `spec` stay out of text fields on this platform (#377)? `spec` is a key a
+ * text field edits with (`specEditsText`: Ctrl / ⌘ + A C V X Z, word and line moves, macOS's
+ * Emacs keys…), which the dispatcher leaves to a focused field whatever the binding: `always`,
+ * or `layout` for an AltGr character off macOS (only where the layout types one there).
+ * Settings says so under the row. Not for the editor's and the filter bar's own actions: their
+ * region reads its keys itself, in its own fields. Null for an invalid spec.
+ */
+export function textFieldKeyFor(
+  id: KeymapActionId,
+  spec: string,
+  os: TextOs = isMac() ? "mac" : isWindows() ? "windows" : "linux",
+): "always" | "layout" | null {
+  if (!isValidShortcut(spec) || FOCUS_SCOPES.includes(SPECS[id].scope)) return null;
+  return specEditsText(spec, os);
 }

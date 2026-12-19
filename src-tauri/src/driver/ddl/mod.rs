@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use super::meta::{ColumnInfo, TableInfo};
+use super::meta::{ColumnInfo, IndexOwner, IndexOwnerKind, TableInfo};
 use super::{Dialect, ObjectKind};
 use crate::error::{AppError, AppResult, ErrorKind};
 
@@ -42,6 +42,61 @@ pub fn ddl_lock_timeout_secs() -> u64 {
 #[doc(hidden)]
 pub fn set_ddl_lock_timeout_secs(secs: u64) {
     LOCK_TIMEOUT_SECS.store(secs.max(1), Ordering::Relaxed);
+}
+
+/// How long one statement of a PostgreSQL structure commit may run (`SET LOCAL
+/// statement_timeout`, or the session's own limit when it is shorter): 10 minutes. A type
+/// change rewrites the table and an index build reads all of it, under a lock that keeps
+/// writers (and for a rewrite readers) waiting the whole time; past this bound the commit
+/// is rolled back rather than keep the table out of reach for an unbounded time. A change
+/// that needs longer belongs to a maintenance window (or `CREATE INDEX CONCURRENTLY`, which
+/// the editor never writes). The interface's Cancel stops it sooner.
+pub const DDL_STATEMENT_TIMEOUT_SECS: u64 = 600;
+
+static STATEMENT_TIMEOUT_MS: AtomicU64 = AtomicU64::new(DDL_STATEMENT_TIMEOUT_SECS * 1000);
+
+/// The statement time bound of a structure commit, in milliseconds
+/// ([`DDL_STATEMENT_TIMEOUT_SECS`]).
+pub fn ddl_statement_timeout_ms() -> u64 {
+    STATEMENT_TIMEOUT_MS.load(Ordering::Relaxed)
+}
+
+/// Tests only (never in a release build): shortens the statement time bound.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn set_ddl_statement_timeout_ms(ms: u64) {
+    STATEMENT_TIMEOUT_MS.store(ms.max(1), Ordering::Relaxed);
+}
+
+/// Who waits while a commit holds its table ([`DdlNote::TableLocked`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LockWaits {
+    /// Readers and writers (PostgreSQL `ACCESS EXCLUSIVE`).
+    ReadsAndWrites,
+    /// Writers only: reads go on (PostgreSQL `SHARE` / `SHARE ROW EXCLUSIVE`, MySQL /
+    /// MariaDB `LOCK=SHARED`).
+    Writes,
+}
+
+/// Why a commit may read or rewrite the whole table ([`DdlNote::TableRewrite`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RewriteReason {
+    /// A column changes type: PostgreSQL rewrites the table and its indexes (unless the old
+    /// type is binary coercible to the new one), MySQL / MariaDB copy it.
+    TypeChange,
+    /// PostgreSQL `SET NOT NULL` reads every row to check it; MySQL / MariaDB rebuild the
+    /// table when a column's nullability changes either way.
+    Nullability,
+    /// PostgreSQL: an added column whose default is not a constant (a volatile function such
+    /// as `clock_timestamp()`, or a serial type) is computed for every row: a rewrite.
+    AddedDefault,
+    /// A new index reads the whole table to build it.
+    IndexBuild,
+    /// MySQL / MariaDB: dropping a column rebuilds the table on servers without an instant
+    /// drop.
+    DropColumn,
 }
 
 /// The default of a column, as the interface edits it.
@@ -172,6 +227,83 @@ pub enum DdlNote {
     NotStrictSqlMode,
     /// Indexes the commit drops along with a dropped column.
     IndexesAffected { names: Vec<String> },
+    /// SQLite: the copy of the rebuild stores the values of these retyped columns as their
+    /// new type converts them (type affinity: `'007'` becomes `7` under INTEGER, a REAL
+    /// becomes text with 15 significant digits under TEXT, a large integer loses precision
+    /// under REAL), and a value a STRICT type cannot store fails the commit. Listed for an
+    /// affinity change, and for any type change of a key column.
+    ValuesConverted { columns: Vec<String> },
+    /// Foreign keys and CHECK constraints of the table that the commit drops along with a
+    /// dropped column (PostgreSQL drops them without `CASCADE` and without a word).
+    ConstraintsAffected { names: Vec<String> },
+    /// The index of a UNIQUE (or EXCLUDE) constraint of the table is dropped with its
+    /// constraint (PostgreSQL `ALTER TABLE … DROP CONSTRAINT`): the constraint goes too,
+    /// and on a partitioned table its copy and index on each of the `partitions` partitions
+    /// (every level; 0: the table is not partitioned or has none).
+    ConstraintDropped {
+        index: String,
+        constraint: String,
+        exclusion: bool,
+        partitions: u32,
+    },
+    /// A serial column changes type and the sequence it owns keeps its own (PostgreSQL:
+    /// `ALTER COLUMN … TYPE` changes an identity's sequence, never a serial's): new values
+    /// still stop at the maximum of `type_name`.
+    SequenceTypeKept {
+        column: String,
+        sequence: String,
+        type_name: String,
+    },
+    /// PostgreSQL: the table has inheritance children or partitions, and the commit changes
+    /// columns (drops, adds, renames, type, nullability or default changes). `ALTER TABLE`
+    /// without `ONLY` makes the same change on every descendant table, at every level: a
+    /// dropped column goes from each child that only inherited it, a type change rewrites
+    /// each child. `tables` names the first [`postgres::CHILDREN_NAMED`] of them
+    /// (`schema.name`, ordered by schema then name), `count` is how many there are in all.
+    /// MySQL, MariaDB and SQLite have no table inheritance (a MySQL / MariaDB partition is
+    /// part of its table, not a table of its own), so only PostgreSQL emits it.
+    ChildrenAffected { tables: Vec<String>, count: u32 },
+    /// Table actions (`table_action`), PostgreSQL: the user chose `CASCADE`. A drop also
+    /// drops every object that depends on the table, recursively: views, foreign keys of
+    /// other tables, inheritance children (the whole child table, not only its link to the
+    /// parent), columns of other tables typed with its row type, and so on. A truncate
+    /// also empties every table that references this one, transitively. The preview names
+    /// none of them (naming them is issue #729).
+    Cascade,
+    /// Table actions, MySQL / MariaDB: `TRUNCATE TABLE` puts the `AUTO_INCREMENT` counter
+    /// back to its start value (there is no option to keep it).
+    AutoIncrementReset,
+    /// Table actions, PostgreSQL and MySQL / MariaDB: `TRUNCATE` removes the rows without
+    /// running the table's `ON DELETE` triggers (audit or cleanup triggers do not run).
+    DeleteTriggersSkipped,
+    /// Table actions, SQLite: foreign keys of these tables reference this one. When the
+    /// connection enforces foreign keys, the rows deleted (by `DELETE FROM`, or by the
+    /// implicit delete of `DROP TABLE`) apply those keys' `ON DELETE` actions (`CASCADE`
+    /// deletes the referencing rows) or fail the statement; when it does not, the
+    /// referencing rows are left pointing at nothing.
+    ReferencedBy { tables: Vec<String> },
+    /// Table actions, SQLite drop: these views name the table and fail once it is gone
+    /// (SQLite drops the table anyway).
+    ViewsBroken { names: Vec<String> },
+    /// Table actions, SQLite truncate: the statement is `DELETE FROM`, which (unlike
+    /// `TRUNCATE` elsewhere) fires the table's `DELETE` triggers, and applies the `ON DELETE`
+    /// actions of the foreign keys that reference it when foreign keys are enforced. SQLite
+    /// erases the table without visiting rows (the "truncate optimization") only when the
+    /// table has no triggers (`lang_delete`, section 4; `foreignkeys`, section 4.3); with
+    /// triggers every row is deleted one by one and they run. The context does not say
+    /// whether the table has a `DELETE` trigger, so the note is emitted for every SQLite
+    /// truncate.
+    DeleteTriggersFire,
+    /// The commit keeps the table out of reach of other sessions (`waits`) while a long step
+    /// runs (with a [`DdlNote::TableRewrite`]): PostgreSQL takes the weakest lock its
+    /// statements need, before the first one; MySQL / MariaDB a shared lock for a copy.
+    TableLocked { waits: LockWaits },
+    /// The commit may read or rewrite the whole table (`reason`), which takes a while on a
+    /// large one: `names` are the columns (or indexes, for an index build) concerned.
+    TableRewrite {
+        reason: RewriteReason,
+        names: Vec<String>,
+    },
 }
 
 /// The SQL of a commit, as the interface shows it before running it, and as it sends it
@@ -207,7 +339,10 @@ pub struct DdlPlan {
     pub transactional: bool,
     pub notes: Vec<DdlNote>,
     /// SQLite: the plan rebuilds the table, so `apply_ddl` turns `foreign_keys` off around
-    /// it and checks the foreign keys before COMMIT.
+    /// it and checks the foreign keys before COMMIT. `statements` never hold what must run
+    /// outside the transaction: every SQLite plan follows the "Execution protocol" of
+    /// `ddl::sqlite` (pragmas read and set before `BEGIN`, `legacy_alter_table` off, restored
+    /// on every exit path).
     pub rebuild: bool,
 }
 
@@ -289,7 +424,9 @@ const MYSQL_MAX_COMMENT_CHARS: usize = 1024;
 ///   not) and no other added index takes, at least one column, and only columns of the
 ///   table after the commit's renames, additions and drops, each once;
 /// - a dropped index exists, is not the primary key's, nor on SQLite a
-///   `sqlite_autoindex_…` (it belongs to a constraint), and is dropped once;
+///   `sqlite_autoindex_…` (it belongs to a constraint), nor one a primary key, a foreign
+///   key or a parent index needs (`IndexInfo::owner`; the index of a UNIQUE or EXCLUDE
+///   constraint of the table is dropped with its constraint), and is dropped once;
 /// - one table rename at most, to another name.
 pub fn validate(info: &TableInfo, d: Dialect, ops: &[AlterOp]) -> AppResult<()> {
     let invalid = |message: String| AppError::new(ErrorKind::Invalid, message);
@@ -507,6 +644,9 @@ impl<'a> Commit<'a> {
                         "index {n} belongs to a UNIQUE or PRIMARY KEY constraint of the table"
                     ));
                 }
+                if let Some(owner) = index.owner.as_ref().filter(|o| !o.drops_with_constraint()) {
+                    return Err(owner_refusal(&n, owner, self.info.object.schema.as_deref()));
+                }
                 Ok(())
             }
             AlterOp::RenameTable { name } => {
@@ -610,10 +750,46 @@ fn same_name(d: Dialect, a: &str, b: &str) -> bool {
     }
 }
 
+/// Why index `n` (already [`shown`]) cannot be dropped here: what needs it (issue #639).
+/// `own_schema`: the schema of the index's table; another table is shown with its schema
+/// when that differs.
+fn owner_refusal(n: &str, owner: &IndexOwner, own_schema: Option<&str>) -> String {
+    let c = shown(&owner.name);
+    let table = |t: &Option<super::ObjectRef>| match t {
+        Some(t) if t.schema.is_some() && t.schema.as_deref() != own_schema => format!(
+            "table {}.{}",
+            shown(t.schema.as_deref().unwrap_or_default()),
+            shown(&t.name)
+        ),
+        Some(t) => format!("table {}", shown(&t.name)),
+        None => "this table".to_string(),
+    };
+    match owner.kind {
+        IndexOwnerKind::PrimaryKey => {
+            format!("index {n} belongs to the PRIMARY KEY constraint {c} of the table")
+        }
+        IndexOwnerKind::Unique => {
+            format!("index {n} belongs to the UNIQUE constraint {c} of the table")
+        }
+        IndexOwnerKind::Exclusion => {
+            format!("index {n} belongs to the EXCLUDE constraint {c} of the table")
+        }
+        IndexOwnerKind::ForeignKey => format!(
+            "index {n} is needed by the foreign key {c} of {}",
+            table(&owner.table)
+        ),
+        IndexOwnerKind::ParentIndex => format!(
+            "index {n} is part of index {c} of the partitioned {}",
+            table(&owner.table)
+        ),
+    }
+}
+
 /// How a name appears in a message: quoted, at most [`SHOWN_NAME_CHARS`] characters (`…`
 /// after a longer one), control and format characters escaped (`\u{202e}`). A name that is
 /// only looked up is never length-checked, so a message stays short whatever it holds.
-fn shown(name: &str) -> String {
+/// Drivers use it too for the names in their structure messages.
+pub(crate) fn shown(name: &str) -> String {
     let mut out = String::from("\"");
     for (k, c) in name.chars().enumerate() {
         if k == SHOWN_NAME_CHARS {
@@ -632,7 +808,7 @@ fn shown(name: &str) -> String {
 
 /// A column, index or table name the commit gives (`what` names it in the reason; the name
 /// itself is never echoed).
-fn check_name(d: Dialect, what: &str, name: &str) -> Result<(), String> {
+pub(crate) fn check_name(d: Dialect, what: &str, name: &str) -> Result<(), String> {
     if name.trim().is_empty() {
         return Err(format!("{what} name is empty"));
     }
@@ -694,6 +870,19 @@ pub fn plan(ctx: &DdlContext, ops: &[AlterOp]) -> AppResult<DdlPlan> {
     }
 }
 
+/// The refusal of a structure commit whose table (or session) is no longer the one its plan
+/// was written for: nothing ran. `SessionManager::structure_apply` returns it when the
+/// preview it plans differs from the approved one, and `Session::apply_ddl` when the
+/// structure it reads again under the table's lock differs from the context it was given.
+pub const STRUCTURE_CHANGED: &str =
+    "the table changed since this commit was reviewed: review the changes again";
+
+/// MySQL / MariaDB: a `KILL QUERY` (the app's Cancel) interrupted a `TRUNCATE`. The rows may
+/// already be gone and reading the table back cannot tell; the connection itself is still
+/// good (`KILL QUERY` ends the statement, not the link).
+pub const TRUNCATE_INTERRUPTED: &str = "the statement was interrupted: the table may or may not \
+     have been emptied, reload it to check";
+
 /// The refusal of a connection (or engine) that cannot edit structure yet.
 pub fn not_available() -> AppError {
     AppError::new(
@@ -701,6 +890,11 @@ pub fn not_available() -> AppError {
         "structure editing is not available for this connection",
     )
 }
+
+/// The refusal of a structure commit on a session with an open transaction: the DDL would
+/// commit it (MySQL / MariaDB) or run inside it. Nothing ran.
+pub const DDL_TX_OPEN: &str =
+    "a transaction is open on this connection: commit or roll it back first";
 
 #[cfg(test)]
 mod tests {
@@ -835,6 +1029,63 @@ mod tests {
             DdlNote::IndexesAffected {
                 names: vec!["i".into()],
             },
+            DdlNote::ValuesConverted {
+                columns: vec!["c".into()],
+            },
+            DdlNote::ConstraintsAffected {
+                names: vec!["t_f_fkey".into(), "t_f_check".into()],
+            },
+            DdlNote::SequenceTypeKept {
+                column: "id".into(),
+                sequence: "t_id_seq".into(),
+                type_name: "integer".into(),
+            },
+            DdlNote::ConstraintDropped {
+                index: "t_a_key".into(),
+                constraint: "t_a_key".into(),
+                exclusion: false,
+                partitions: 3,
+            },
+            DdlNote::ChildrenAffected {
+                tables: vec!["public.t_2026".into()],
+                count: 2,
+            },
+            DdlNote::Cascade,
+            DdlNote::AutoIncrementReset,
+            DdlNote::DeleteTriggersSkipped,
+            DdlNote::ReferencedBy {
+                tables: vec!["child".into()],
+            },
+            DdlNote::ViewsBroken {
+                names: vec!["v".into()],
+            },
+            DdlNote::DeleteTriggersFire,
+            DdlNote::TableLocked {
+                waits: LockWaits::ReadsAndWrites,
+            },
+            DdlNote::TableLocked {
+                waits: LockWaits::Writes,
+            },
+            DdlNote::TableRewrite {
+                reason: RewriteReason::TypeChange,
+                names: vec!["c".into()],
+            },
+            DdlNote::TableRewrite {
+                reason: RewriteReason::Nullability,
+                names: vec!["c".into()],
+            },
+            DdlNote::TableRewrite {
+                reason: RewriteReason::AddedDefault,
+                names: vec!["c".into()],
+            },
+            DdlNote::TableRewrite {
+                reason: RewriteReason::IndexBuild,
+                names: vec!["i".into()],
+            },
+            DdlNote::TableRewrite {
+                reason: RewriteReason::DropColumn,
+                names: vec!["f".into()],
+            },
         ];
         let plan = DdlPlan {
             statements: vec!["ALTER TABLE \"t\" DROP COLUMN \"f\"".into()],
@@ -849,7 +1100,27 @@ mod tests {
                 {"kind": "tableRebuild"},
                 {"kind": "nonTransactional"},
                 {"kind": "notStrictSqlMode"},
-                {"kind": "indexesAffected", "names": ["i"]}
+                {"kind": "indexesAffected", "names": ["i"]},
+                {"kind": "valuesConverted", "columns": ["c"]},
+                {"kind": "constraintsAffected", "names": ["t_f_fkey", "t_f_check"]},
+                {"kind": "sequenceTypeKept", "column": "id", "sequence": "t_id_seq",
+                    "typeName": "integer"},
+                {"kind": "constraintDropped", "index": "t_a_key", "constraint": "t_a_key",
+                    "exclusion": false, "partitions": 3},
+                {"kind": "childrenAffected", "tables": ["public.t_2026"], "count": 2},
+                {"kind": "cascade"},
+                {"kind": "autoIncrementReset"},
+                {"kind": "deleteTriggersSkipped"},
+                {"kind": "referencedBy", "tables": ["child"]},
+                {"kind": "viewsBroken", "names": ["v"]},
+                {"kind": "deleteTriggersFire"},
+                {"kind": "tableLocked", "waits": "readsAndWrites"},
+                {"kind": "tableLocked", "waits": "writes"},
+                {"kind": "tableRewrite", "reason": "typeChange", "names": ["c"]},
+                {"kind": "tableRewrite", "reason": "nullability", "names": ["c"]},
+                {"kind": "tableRewrite", "reason": "addedDefault", "names": ["c"]},
+                {"kind": "tableRewrite", "reason": "indexBuild", "names": ["i"]},
+                {"kind": "tableRewrite", "reason": "dropColumn", "names": ["f"]}
             ]
         });
         assert_eq!(serde_json::to_value(plan.preview()).unwrap(), preview_wire);
@@ -877,6 +1148,90 @@ mod tests {
             serde_json::to_value(&done).unwrap(),
             json!({"applied": true, "failedIndex": null, "error": null, "committed": 0})
         );
+    }
+
+    /// One note of every kind, as `tests/fixtures/structure/ddl-notes.json` writes them: the
+    /// changes panel's test (`src/features/structure/notes.test.ts`) checks that each has
+    /// its own words (#560 gate 7). A new kind fails to compile here until it is added to the
+    /// list, then fails the comparison until it is in the fixture.
+    #[test]
+    fn every_note_kind_is_in_the_shared_fixture() {
+        let notes = vec![
+            DdlNote::TableRebuild,
+            DdlNote::NonTransactional,
+            DdlNote::NotStrictSqlMode,
+            DdlNote::IndexesAffected {
+                names: vec!["t_a_idx".into()],
+            },
+            DdlNote::ValuesConverted {
+                columns: vec!["a".into()],
+            },
+            DdlNote::ConstraintsAffected {
+                names: vec!["t_a_fkey".into()],
+            },
+            DdlNote::ConstraintDropped {
+                index: "t_a_key".into(),
+                constraint: "t_a_key".into(),
+                exclusion: false,
+                partitions: 0,
+            },
+            DdlNote::SequenceTypeKept {
+                column: "id".into(),
+                sequence: "t_id_seq".into(),
+                type_name: "integer".into(),
+            },
+            DdlNote::Cascade,
+            DdlNote::AutoIncrementReset,
+            DdlNote::DeleteTriggersSkipped,
+            DdlNote::ReferencedBy {
+                tables: vec!["child".into()],
+            },
+            DdlNote::ViewsBroken {
+                names: vec!["v".into()],
+            },
+            DdlNote::DeleteTriggersFire,
+            DdlNote::TableLocked {
+                waits: LockWaits::ReadsAndWrites,
+            },
+            DdlNote::TableRewrite {
+                reason: RewriteReason::TypeChange,
+                names: vec!["a".into()],
+            },
+            DdlNote::ChildrenAffected {
+                tables: vec!["public.t_2026".into()],
+                count: 2,
+            },
+        ];
+        let mut covered = std::collections::BTreeSet::new();
+        for note in &notes {
+            // Exhaustive on purpose: no `_` arm.
+            let kind = match note {
+                DdlNote::TableRebuild => 0,
+                DdlNote::NonTransactional => 1,
+                DdlNote::NotStrictSqlMode => 2,
+                DdlNote::IndexesAffected { .. } => 3,
+                DdlNote::ValuesConverted { .. } => 4,
+                DdlNote::ConstraintsAffected { .. } => 5,
+                DdlNote::ConstraintDropped { .. } => 6,
+                DdlNote::SequenceTypeKept { .. } => 7,
+                DdlNote::Cascade => 8,
+                DdlNote::AutoIncrementReset => 9,
+                DdlNote::DeleteTriggersSkipped => 10,
+                DdlNote::ReferencedBy { .. } => 11,
+                DdlNote::ViewsBroken { .. } => 12,
+                DdlNote::DeleteTriggersFire => 13,
+                DdlNote::TableLocked { .. } => 14,
+                DdlNote::TableRewrite { .. } => 15,
+                DdlNote::ChildrenAffected { .. } => 16,
+            };
+            covered.insert(kind);
+        }
+        assert_eq!(covered.len(), 17, "one note of each kind");
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/structure/ddl-notes.json"
+        ))
+        .unwrap();
+        assert_eq!(serde_json::to_value(&notes).unwrap(), fixture);
     }
 
     /// Each engine (and `table_action`) tests its own refusal until its task writes it.
@@ -919,6 +1274,7 @@ mod tests {
             unique: primary,
             primary,
             definition: None,
+            owner: None,
         }
     }
 
@@ -947,6 +1303,7 @@ mod tests {
             foreign_keys: vec![],
             row_key: Some(vec!["id".into()]),
             has_rowid: false,
+            identity: None,
             order_key: Vec::new(),
         }
     }
@@ -1276,6 +1633,79 @@ mod tests {
              constraint of the table",
         );
         ok(Postgres, &lite, &[drop_index("sqlite_autoindex_t_1")]);
+    }
+
+    /// An index a primary key, a foreign key or a parent index needs (issue #639) is not
+    /// dropped, on any engine, even with a valid change before it: the commit is refused
+    /// before any SQL is written. The index of a UNIQUE or EXCLUDE constraint of the table
+    /// passes (the generator drops the constraint).
+    #[test]
+    fn index_a_key_or_parent_needs_is_not_dropped() {
+        use crate::driver::meta::{IndexOwner, IndexOwnerKind as K};
+        let owned = |name: &str, kind: K, owner: &str, table: Option<(&str, &str)>| IndexInfo {
+            owner: Some(IndexOwner {
+                kind,
+                name: owner.into(),
+                table: table.map(|(s, t)| ObjectRef {
+                    schema: Some(s.into()),
+                    name: t.into(),
+                }),
+            }),
+            ..index(name, &["b"], false)
+        };
+        let t = TableInfo {
+            indexes: vec![
+                owned("t_b_key", K::Unique, "t_b_key", None),
+                owned("t_b_excl", K::Exclusion, "t_b_excl", None),
+                owned("t_b_pk", K::PrimaryKey, "t_b_pk", None),
+                owned("t_b_uidx", K::ForeignKey, "child_b_fkey", Some(("other", "child"))),
+                owned("t_b_here", K::ForeignKey, "line_b_fkey", Some(("s", "line"))),
+                owned("t1_b_idx", K::ParentIndex, "t_b_idx", Some(("s", "t"))),
+                owned("t_b_self", K::ForeignKey, "t_b_fkey", None),
+                index("t_a_idx", &["a"], false),
+            ],
+            ..table()
+        };
+        assert_eq!(t.object.schema.as_deref(), Some("s"));
+        for d in ALL {
+            for (name, why) in [
+                (
+                    "t_b_pk",
+                    "index \"t_b_pk\" belongs to the PRIMARY KEY constraint \"t_b_pk\" of the table",
+                ),
+                (
+                    "t_b_uidx",
+                    "index \"t_b_uidx\" is needed by the foreign key \"child_b_fkey\" of table \
+                     \"other\".\"child\"",
+                ),
+                (
+                    "t_b_here",
+                    "index \"t_b_here\" is needed by the foreign key \"line_b_fkey\" of table \
+                     \"line\"",
+                ),
+                (
+                    "t1_b_idx",
+                    "index \"t1_b_idx\" is part of index \"t_b_idx\" of the partitioned table \
+                     \"t\"",
+                ),
+                (
+                    "t_b_self",
+                    "index \"t_b_self\" is needed by the foreign key \"t_b_fkey\" of this table",
+                ),
+            ] {
+                refused(
+                    d,
+                    &t,
+                    &[drop_index("t_a_idx"), drop_index(name)],
+                    &format!("change 1: {why}"),
+                );
+            }
+            ok(
+                d,
+                &t,
+                &[drop_index("t_a_idx"), drop_index("t_b_key"), drop_index("t_b_excl")],
+            );
+        }
     }
 
     #[test]

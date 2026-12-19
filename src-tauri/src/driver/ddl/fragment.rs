@@ -19,6 +19,12 @@
 //! here) and `$`, `[`, `]` outside quotes (MySQL 9 dollar-quoted strings, MariaDB
 //! `SQL_MODE=MSSQL` bracket names), on SQLite `$`, `@`, `:`, `#`, `?` outside quotes
 //! (parameters; `$a(…)` swallows text up to its `)`).
+//!
+//! Last, what the commit's statement guard refuses inside a fragment is refused here with
+//! the guard's own words, by the guard's own function (`commit_refusal`): a preview never
+//! shows SQL that the commit then refuses (#606). PostgreSQL: `CASCADE` / `RESTRICT`
+//! anywhere, `USING` in a type; MySQL / MariaDB: a column option the plan never writes
+//! (`FIRST`, `AFTER`, `REFERENCES`, `CHECK`, `PRIMARY`…).
 
 use crate::driver::Dialect;
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -30,17 +36,18 @@ pub const MAX_FRAGMENT_CHARS: usize = 256;
 /// A column type as typed (`numeric(12, 2)`, `enum('a','b')`, `timestamp with time zone`):
 /// see the module documentation. `Invalid` "type: <reason>".
 pub fn check_type(d: Dialect, text: &str) -> AppResult<()> {
-    check("type", d, text)
+    check("type", d, text, true)
 }
 
 /// A column default as typed, an SQL expression (`0`, `'it''s'`, `now()`): same rules as
 /// [`check_type`]. `Invalid` "default: <reason>".
 pub fn check_default(d: Dialect, text: &str) -> AppResult<()> {
-    check("default", d, text)
+    check("default", d, text, false)
 }
 
-fn check(what: &str, d: Dialect, text: &str) -> AppResult<()> {
-    match refusal(d, text) {
+fn check(what: &str, d: Dialect, text: &str, is_type: bool) -> AppResult<()> {
+    let refused = refusal(d, text).or_else(|| commit_refusal(d, text, is_type).map(Into::into));
+    match refused {
         None => Ok(()),
         Some(reason) => Err(AppError::new(
             ErrorKind::Invalid,
@@ -83,6 +90,19 @@ fn refusal(d: Dialect, text: &str) -> Option<String> {
         Dialect::ClickHouse => return Some("cannot be read in this SQL dialect yet".into()),
     };
     outside_quotes(d, text, chars).then(|| reason.into())
+}
+
+/// What the commit's statement guard of `d` would refuse in this fragment, asked of the
+/// guard's own rule so the preview (which plans through here) and the commit cannot
+/// disagree (#606): PostgreSQL `ddl::postgres::fragment_refusal` (`CASCADE` / `RESTRICT`,
+/// `USING` in a type), MySQL / MariaDB `mysql::structure::fragment_refusal` (a column
+/// option the plan never writes). SQLite has no such guard.
+fn commit_refusal(d: Dialect, text: &str, is_type: bool) -> Option<&'static str> {
+    match d {
+        Dialect::Postgres => super::postgres::fragment_refusal(text, is_type),
+        Dialect::MySql => crate::driver::mysql::structure_fragment_refusal(text),
+        _ => None,
+    }
 }
 
 /// Whether one of `chars` stands outside every string and quoted name under some reading of
@@ -137,7 +157,7 @@ const FORMAT_CHARS: &[(char, char)] = &[
 
 /// A control character (Cc: NUL, tab, line feed, VT, CR, NEL…), a line or paragraph
 /// separator (U+2028, U+2029) or a format character ([`FORMAT_CHARS`]).
-pub(super) fn is_control_or_format(c: char) -> bool {
+pub(crate) fn is_control_or_format(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{2028}' | '\u{2029}')
         || FORMAT_CHARS
@@ -388,6 +408,66 @@ mod tests {
             (Dialect::Postgres, "$$a; b$$"),
         ] {
             assert_eq!(message(check_default(d, text)), Ok(()), "{d:?}: {text:?}");
+        }
+    }
+
+    /// What the commit's statement guard refuses inside a typed fragment is refused here,
+    /// with its wording, so the preview says it and the commit never meets it (#606):
+    /// PostgreSQL `CASCADE` / `RESTRICT` anywhere and `USING` in a type; MySQL / MariaDB a
+    /// column option the plan never writes (`FIRST`, `REFERENCES`, `CHECK`…). Inside a
+    /// string or a quoted name they are text.
+    #[test]
+    fn fragment_refuses_what_the_commit_guard_refuses() {
+        let pg = Dialect::Postgres;
+        for (what, r) in [
+            ("type", check_type(pg, "int CASCADE")),
+            ("type", check_type(pg, "int restrict")),
+            ("default", check_default(pg, "0 CASCADE")),
+            ("default", check_default(pg, "(RESTRICT)")),
+        ] {
+            assert_eq!(message(r), Err(format!("{what}: CASCADE or RESTRICT")));
+        }
+        for t in [
+            "int USING 0",
+            "int using (\"name\"::int)",
+            "integer USING pg_catalog.length(name)",
+        ] {
+            assert_eq!(
+                message(check_type(pg, t)),
+                Err("type: a type change with USING".into()),
+                "{t:?}"
+            );
+        }
+        for (what, r) in [
+            ("default", check_default(pg, "'CASCADE'")),
+            ("default", check_default(pg, "'x USING y'")),
+            ("default", check_default(pg, "$$RESTRICT$$")),
+            ("type", check_type(pg, "\"cascade\"")),
+            ("type", check_type(pg, "\"using\"")),
+        ] {
+            assert_eq!(message(r), Ok(()), "{what}");
+        }
+        let option = "a structure commit holds an option the plan never writes";
+        let my = Dialect::MySql;
+        for (what, r) in [
+            ("type", check_type(my, "int FIRST")),
+            ("type", check_type(my, "int AFTER `id`")),
+            ("type", check_type(my, "int REFERENCES p (id) ON DELETE CASCADE")),
+            ("type", check_type(my, "int CHECK (1 > 0)")),
+            ("type", check_type(my, "int primary key")),
+            ("default", check_default(my, "0 CHECK (1 > 0)")),
+            ("default", check_default(my, "0 COLUMN_FORMAT FIXED")),
+        ] {
+            assert_eq!(message(r), Err(format!("{what}: {option}")));
+        }
+        for r in [
+            check_type(my, "enum('FIRST','CHECK')"),
+            check_type(my, "varchar(10) CHARACTER SET utf8mb4"),
+            check_default(my, "'REFERENCES'"),
+            check_default(my, "(convert('a' using utf8mb4))"),
+            check_type(my, "int unsigned"),
+        ] {
+            assert_eq!(message(r), Ok(()));
         }
     }
 

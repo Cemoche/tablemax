@@ -1,5 +1,5 @@
 import { Eye } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 import { importConnectionUrl } from "../../lib/connectionUrl";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
@@ -8,8 +8,6 @@ import type { ConnectionConfig } from "../../lib/types";
 import { SecretInput } from "./SecretInput";
 
 interface Props {
-  /** MongoDB URIs are taken (experimental flag on, #70). */
-  mongodb?: boolean;
   /**
    * SQL Server URLs are taken (experimental flag on). Off, they are not a valid URL, as
    * before the driver existed: nothing names it until the connection form offers it.
@@ -21,38 +19,39 @@ interface Props {
    * and a `unix:` URL keeps that answer too (its own message comes with Redis).
    */
   redis?: boolean;
+  /**
+   * `clickhouse://` URLs are taken (experimental flag on, plan ClickHouse step 1). Off, they
+   * are not a valid URL, as before the driver existed: nothing names ClickHouse without its flag.
+   */
+  clickhouse?: boolean;
   onResult: (config: Partial<ConnectionConfig>, password: string | null, sslExplicit: boolean) => void;
   onCancel: () => void;
 }
 
 /** Modal to paste a connection URL; shows what the parser warns about before opening the form. */
-export function UrlImportDialog({ onResult, onCancel, mongodb = false, sqlserver = false, redis = false }: Props) {
+export function UrlImportDialog({
+  onResult,
+  onCancel,
+  sqlserver = false,
+  redis = false,
+  clickhouse = false,
+}: Props) {
   const [text, setText] = useState("");
   const ref = useRef<HTMLFormElement>(null);
-  useModalFocus(ref);
+  useModalFocus(ref, undefined, onCancel);
   // Masked by default: a pasted URL may carry user:password@. Local state: it dies with the dialog.
   const [revealed, setRevealed] = useState(false);
   const fieldId = useId();
-  useEffect(() => {
-    // Taken (preventDefault): the connection form behind does not close on the same press.
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      e.preventDefault();
-      onCancel();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [onCancel]);
 
   const parsed = useMemo(() => {
     if (!text.trim()) return null;
     // The same answer as a URL pasted in the form's Host field (ConnectionForm).
-    return importConnectionUrl(text, { mongodb, sqlserver, redis });
-  }, [text, mongodb, sqlserver, redis]);
+    return importConnectionUrl(text, { sqlserver, redis, clickhouse });
+  }, [text, sqlserver, redis, clickhouse]);
   const ok = parsed && "ok" in parsed ? parsed.ok : null;
 
   return (
-    <div className="fixed inset-0 z-10 flex items-center justify-center bg-bg/70">
+    <div className="fixed inset-0 z-modal flex items-center justify-center bg-bg/70">
       <form
         ref={ref}
         role="dialog"

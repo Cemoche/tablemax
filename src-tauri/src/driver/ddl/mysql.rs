@@ -17,7 +17,10 @@
 //! Non-transactional engines (MyISAM, Aria) give no crash guarantee: a server crash in the
 //! middle of the copy can leave a partial result, as with any other client.
 
-use super::{AlterOp, ColumnDefault, ColumnPatch, DdlNote, DdlPlan, NewColumn, NewIndex};
+use super::{
+    AlterOp, ColumnDefault, ColumnPatch, DdlNote, DdlPlan, LockWaits, NewColumn, NewIndex,
+    RewriteReason, shown,
+};
 use crate::driver::meta::TableInfo;
 use crate::driver::mysql::{Modes, has_multiple_statements};
 use crate::driver::sql::{qualified, quote_ident, quote_literal};
@@ -51,6 +54,20 @@ pub struct MyContext {
     /// The session's sql_mode has `STRICT_TRANS_TABLES` or `STRICT_ALL_TABLES`; without it a
     /// type or nullability change may truncate values silently (note `NotStrictSqlMode`).
     pub strict: bool,
+    /// The session's whole `sql_mode` and `character_set_client` when the context was read,
+    /// which `backslash_escapes` and `strict` come from. Not read by the generator:
+    /// `apply_ddl` reads both again under the lock that runs the `ALTER` and refuses when
+    /// either differs. Other flags change what the statement means too (`ANSI_QUOTES` makes
+    /// a typed `"x"` a column name, `PIPES_AS_CONCAT`, MariaDB's `EMPTY_STRING_IS_NULL`…),
+    /// so the whole text is compared, not the two flags.
+    pub sql_mode: String,
+    /// See `sql_mode`; all three are UTF-8 (`utf8mb4`, `utf8mb3`, `utf8`) or the context is
+    /// refused: the catalog text read for the plan would be converted otherwise.
+    pub client_charset: String,
+    /// `character_set_connection`, see `client_charset`.
+    pub connection_charset: String,
+    /// `character_set_results` (`None`: NULL, no conversion), see `client_charset`.
+    pub results_charset: Option<String>,
     /// One definition per column of the table, in table order: what a `MODIFY` / `CHANGE`
     /// must restate so that nothing is lost.
     pub columns: Vec<MyColumnDef>,
@@ -64,6 +81,10 @@ impl Default for MyContext {
             version: (0, 0, 0),
             backslash_escapes: true,
             strict: true,
+            sql_mode: "STRICT_TRANS_TABLES".into(),
+            client_charset: "utf8mb4".into(),
+            connection_charset: "utf8mb4".into(),
+            results_charset: Some("utf8mb4".into()),
             columns: Vec::new(),
         }
     }
@@ -98,12 +119,15 @@ pub struct MyColumnDef {
     /// reports one. A literal never goes there: MariaDB's `'0x41'` default on a VARBINARY is
     /// the 4-character text, and restated bare it would become the single byte `A`.
     ///
-    /// Task 9, per server: MariaDB `COLUMN_DEFAULT` SQL NULL → `None`; `NULL` → `NULL`
-    /// expression; a quoted literal → [`unquote_mariadb_default`] (literal); anything else →
-    /// expression. MySQL SQL NULL → `None`; `EXTRA` with `DEFAULT_GENERATED` → expression
-    /// (with MySQL's `\'` inside expressions read back to `'`); a BIT column's `b'…'` →
-    /// expression; anything else → literal, raw (a number is then restated `'0'`, the form of
-    /// MySQL's own `SHOW CREATE TABLE`).
+    /// Per server (`driver/mysql/structure.rs`, `catalog_default`): MariaDB `COLUMN_DEFAULT`
+    /// SQL NULL → `None`; `NULL` → `None` (MariaDB writes it for every nullable column
+    /// without a default; restated, a change to NOT NULL would fail); a quoted literal →
+    /// [`unquote_mariadb_default`] (literal); anything else → expression. MySQL SQL NULL →
+    /// `None`; `EXTRA` with `DEFAULT_GENERATED` → expression (MySQL escapes it: `\\` and
+    /// `\'` read back to `\` and `'`, any other escape refuses the `MODIFY`); a BIT column's
+    /// `b'…'` → expression; a BINARY / VARBINARY column's `0x…` (how MySQL 8 reports their
+    /// defaults) → expression; anything else → literal, raw (a number is then restated
+    /// `'0'`, the form of MySQL's own `SHOW CREATE TABLE`).
     pub default: Option<String>,
     /// `default` is an expression (see `default`): restated `DEFAULT (expr)`, except the
     /// `CURRENT_TIMESTAMP` family, `NULL`, numbers, `b'…'` and `0x…`, restated bare.
@@ -115,9 +139,12 @@ pub struct MyColumnDef {
     pub auto_increment: bool,
     /// `EXTRA` has `INVISIBLE`.
     pub invisible: bool,
-    /// `CHARACTER_SET_NAME` (text columns): restated while the type stays textual.
+    /// `CHARACTER_SET_NAME` (text columns): restated while the type stays textual. The
+    /// driver keeps it only when `SHOW CREATE TABLE` prints it: MySQL 8 records a character
+    /// set given explicitly, so restating the table's default would print it from then on.
     pub charset: Option<String>,
-    /// `COLLATION_NAME` (text columns): restated while the type stays textual.
+    /// `COLLATION_NAME` (text columns): restated while the type stays textual; kept by the
+    /// driver only when `SHOW CREATE TABLE` prints it, like `charset`.
     pub collation: Option<String>,
     /// `COLUMN_COMMENT` (`""`: none), raw: quoted with the session's mode like a literal.
     pub comment: String,
@@ -191,6 +218,9 @@ pub fn plan(info: &TableInfo, ctx: &MyContext, ops: &[AlterOp]) -> AppResult<Ddl
     let mut add_indexes = Vec::new();
     let mut rename_table = Vec::new();
     let mut retyped = false;
+    // (table position, final name) of the columns whose type / nullability change.
+    let mut type_changes: Vec<(usize, String)> = Vec::new();
+    let mut null_changes: Vec<(usize, String)> = Vec::new();
     for (i, op) in ops.iter().enumerate() {
         match op {
             AlterOp::DropIndex { name } => drop_indexes.push((index_at(name), name.as_str())),
@@ -200,11 +230,18 @@ pub fn plan(info: &TableInfo, ctx: &MyContext, ops: &[AlterOp]) -> AppResult<Ddl
                     .columns
                     .iter()
                     .find(|c| c.name == *name)
-                    .ok_or_else(|| change_error(i, format!("unknown column {name}")))?;
+                    .ok_or_else(|| change_error(i, format!("unknown column {}", shown(name))))?;
                 let clause =
                     alter_column(def, patch, ctx).map_err(|e| change_error(i, e.message))?;
                 alter_columns.push((column_at(name), clause));
                 retyped |= patch.type_name.is_some() || patch.nullable.is_some();
+                let shown_as = patch.name.clone().unwrap_or_else(|| name.clone());
+                if patch.type_name.is_some() {
+                    type_changes.push((column_at(name), shown_as.clone()));
+                }
+                if patch.nullable.is_some() {
+                    null_changes.push((column_at(name), shown_as));
+                }
             }
             AlterOp::AddColumn { column } => add_columns.push(format!(
                 "ADD COLUMN {} {}",
@@ -245,6 +282,39 @@ pub fn plan(info: &TableInfo, ctx: &MyContext, ops: &[AlterOp]) -> AppResult<Ddl
     if !affected.is_empty() {
         notes.push(DdlNote::IndexesAffected { names: affected });
     }
+    type_changes.sort_by_key(|(at, _)| *at);
+    null_changes.sort_by_key(|(at, _)| *at);
+    let names = |v: &[(usize, String)]| v.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>();
+    let mut long = Vec::new();
+    if !type_changes.is_empty() {
+        long.push((RewriteReason::TypeChange, names(&type_changes)));
+    }
+    if !null_changes.is_empty() {
+        long.push((RewriteReason::Nullability, names(&null_changes)));
+    }
+    if !drop_columns.is_empty() && !instant_drop_column(ctx) {
+        let dropped = drop_columns.iter().map(|(_, n)| n.to_string()).collect();
+        long.push((RewriteReason::DropColumn, dropped));
+    }
+    if !add_indexes.is_empty() {
+        let built = ops
+            .iter()
+            .filter_map(|op| match op {
+                AlterOp::AddIndex { index } => Some(index.name.clone()),
+                _ => None,
+            })
+            .collect();
+        long.push((RewriteReason::IndexBuild, built));
+    }
+    if !type_changes.is_empty() && !copy_without_lock(ctx) {
+        notes.push(DdlNote::TableLocked {
+            waits: LockWaits::Writes,
+        });
+    }
+    notes.extend(
+        long.into_iter()
+            .map(|(reason, names)| DdlNote::TableRewrite { reason, names }),
+    );
 
     let clauses: Vec<String> = drop_indexes
         .iter()
@@ -278,6 +348,26 @@ pub fn plan(info: &TableInfo, ctx: &MyContext, ops: &[AlterOp]) -> AppResult<Ddl
     })
 }
 
+/// The `ALTER` names no `ALGORITHM` / `LOCK` (`driver/mysql/structure.rs`): the server
+/// takes the most concurrent algorithm and the least restrictive lock it supports for the
+/// operation. What the preview says from that (`DdlNote::TableRewrite`, `TableLocked`): a
+/// type change copies the table (InnoDB cannot change a type in place), and the copy keeps
+/// writers waiting (`LOCK=SHARED`) except on MariaDB 11.2 and later, where a copy runs with
+/// `LOCK=NONE` by default; a nullability change rebuilds it; a dropped column rebuilds it
+/// unless the server drops columns instantly ([`instant_drop_column`]); an index build reads
+/// it whole (writers go on). Said as "may": another engine than InnoDB, or a server's
+/// `alter_algorithm` / `old_mode`, changes what happens, and the context does not hold them.
+fn copy_without_lock(ctx: &MyContext) -> bool {
+    ctx.mariadb && ctx.version >= (11, 2, 0)
+}
+
+/// The server drops a column without rebuilding the table (`ALGORITHM=INSTANT`): MariaDB
+/// from 10.4. MySQL 8 drops columns instantly too, but only up to a number of row versions
+/// per table, past which it rebuilds: still noted ("may").
+fn instant_drop_column(ctx: &MyContext) -> bool {
+    ctx.mariadb && ctx.version >= (10, 4, 0)
+}
+
 /// The full definition of `def` after `patch` (the text after the column name of a
 /// `MODIFY` / `CHANGE`): `<type> [CHARACTER SET x] [COLLATE y] {NULL | NOT NULL}
 /// [DEFAULT …] [ON UPDATE …] [AUTO_INCREMENT] [INVISIBLE] [COMMENT '…'] [CHECK (…)]`, each
@@ -306,19 +396,19 @@ pub fn column_definition(
     if def.generated {
         return Err(invalid(format!(
             "generated column {} cannot be modified yet",
-            def.name
+            shown(&def.name)
         )));
     }
     if def.srid.is_some() {
         return Err(invalid(format!(
             "column {} has an SRID and cannot be modified yet",
-            def.name
+            shown(&def.name)
         )));
     }
     if let Some(attribute) = &def.unsupported_attribute {
         return Err(invalid(format!(
             "column {} has {attribute} and cannot be modified yet",
-            def.name
+            shown(&def.name)
         )));
     }
     if def
@@ -328,7 +418,7 @@ pub fn column_definition(
     {
         return Err(invalid(format!(
             "column {} has an ON UPDATE clause that cannot be restated yet",
-            def.name
+            shown(&def.name)
         )));
     }
     let restated_literal = def
@@ -344,7 +434,7 @@ pub fn column_definition(
         return Err(invalid(format!(
             "column {} has a NUL character in its default or comment, which cannot be \
              restated yet",
-            def.name
+            shown(&def.name)
         )));
     }
     // Spliced verbatim, as validated: trimming could turn `int --\u{A0}` into a comment.
@@ -374,7 +464,7 @@ pub fn column_definition(
             return Err(invalid(format!(
                 "column {} has a backslash in its type or default, which cannot be restated \
                  under NO_BACKSLASH_ESCAPES yet",
-                def.name
+                shown(&def.name)
             )));
         }
     }
@@ -785,6 +875,7 @@ mod tests {
             unique,
             primary: name == "PRIMARY",
             definition: None,
+            owner: None,
         }
     }
 
@@ -801,6 +892,7 @@ mod tests {
             foreign_keys: vec![],
             row_key: None,
             has_rowid: false,
+            identity: None,
             order_key: Vec::new(),
         }
     }
@@ -891,6 +983,110 @@ mod tests {
         full.strip_prefix("ALTER TABLE `db`.`t` ")
             .unwrap_or_else(|| panic!("{full}"))
             .to_string()
+    }
+
+    /// `notes` without the rewrite and lock notes.
+    fn without_long(notes: Vec<DdlNote>) -> Vec<DdlNote> {
+        notes
+            .into_iter()
+            .filter(|n| {
+                !matches!(
+                    n,
+                    DdlNote::TableRewrite { .. } | DdlNote::TableLocked { .. }
+                )
+            })
+            .collect()
+    }
+
+    /// Gate 1 of #560: what may copy, rebuild or read the whole table, and who waits.
+    #[test]
+    fn long_steps_are_noted_with_who_waits() {
+        let columns = vec![col("id", "int"), col("a", "int"), col("b", "varchar(10)")];
+        let info = table("db", "t", vec![index("b_idx", &["b"], false)]);
+        let rewrite = |reason, names: &[&str]| DdlNote::TableRewrite {
+            reason,
+            names: names.iter().map(|n| n.to_string()).collect(),
+        };
+        let writers = DdlNote::TableLocked {
+            waits: LockWaits::Writes,
+        };
+        let notes = |ctx: &MyContext, ops: &[AlterOp]| {
+            plan(&info, &with(ctx, columns.clone()), ops).unwrap().notes
+        };
+        let retyped = [alter(
+            "a",
+            ColumnPatch {
+                name: Some("a2".into()),
+                type_name: Some("bigint".into()),
+                ..ColumnPatch::default()
+            },
+        )];
+        // A copy: writers wait, except on MariaDB 11.2+ (LOCK=NONE by default).
+        assert_eq!(
+            notes(&my84(), &retyped),
+            [writers.clone(), rewrite(RewriteReason::TypeChange, &["a2"])]
+        );
+        let maria = |version| MyContext {
+            mariadb: true,
+            version,
+            ..MyContext::default()
+        };
+        assert_eq!(
+            notes(&maria((11, 1, 9)), &retyped),
+            [writers.clone(), rewrite(RewriteReason::TypeChange, &["a2"])]
+        );
+        assert_eq!(
+            notes(&maria114(), &retyped),
+            [rewrite(RewriteReason::TypeChange, &["a2"])]
+        );
+        // Nullability either way rebuilds (writers go on).
+        for null in [true, false] {
+            assert_eq!(
+                notes(&my84(), &[alter("b", nullable(null))]),
+                [rewrite(RewriteReason::Nullability, &["b"])]
+            );
+        }
+        // A dropped column: instant on MariaDB 10.4+, "may" rebuild elsewhere.
+        let drop = [AlterOp::DropColumn { name: "a".into() }];
+        assert_eq!(
+            notes(&my84(), &drop),
+            [rewrite(RewriteReason::DropColumn, &["a"])]
+        );
+        assert_eq!(
+            notes(&maria((10, 3, 39)), &drop),
+            [rewrite(RewriteReason::DropColumn, &["a"])]
+        );
+        assert!(notes(&maria((10, 4, 0)), &drop).is_empty());
+        // An index build reads the table, in the order they were added.
+        assert_eq!(
+            notes(
+                &my84(),
+                &[
+                    AlterOp::AddIndex {
+                        index: new_index("z_idx", &["a"], false)
+                    },
+                    AlterOp::AddIndex {
+                        index: new_index("a_key", &["id"], true)
+                    },
+                ]
+            ),
+            [rewrite(RewriteReason::IndexBuild, &["z_idx", "a_key"])]
+        );
+        // Changes of the catalog alone: no note.
+        for op in [
+            alter("a", comment("k")),
+            alter("a", rename("c")),
+            alter("a", default_to(expr("1"))),
+            AlterOp::DropIndex {
+                name: "b_idx".into(),
+            },
+            AlterOp::RenameTable { name: "t2".into() },
+            AlterOp::AddColumn {
+                column: new_column("d", "int", true, ColumnDefault::None, None),
+            },
+        ] {
+            assert!(notes(&my84(), std::slice::from_ref(&op)).is_empty(), "{op:?}");
+        }
     }
 
     /// The `Invalid` message refusing the plan.
@@ -1007,7 +1203,7 @@ mod tests {
         assert_eq!(planned.statements, [expected]);
         assert!(!planned.transactional);
         assert!(!planned.rebuild);
-        assert_eq!(planned.notes, []);
+        assert_eq!(without_long(planned.notes), []);
 
         // Same statement in another order of the changes (adds keep their own order).
         let shuffled = [
@@ -1423,11 +1619,11 @@ mod tests {
                 &ctx,
                 &[alter("a", comment("k")), alter("total", comment("sum"))]
             ),
-            "change 1: generated column total cannot be modified yet"
+            "change 1: generated column \"total\" cannot be modified yet"
         );
         assert_eq!(
             refused(&info, &ctx, &[alter("pos", nullable(true))]),
-            "change 0: column pos has an SRID and cannot be modified yet"
+            "change 0: column \"pos\" has an SRID and cannot be modified yet"
         );
         assert_eq!(
             refused(
@@ -1442,11 +1638,11 @@ mod tests {
                     }
                 )]
             ),
-            "change 0: generated column total cannot be modified yet"
+            "change 0: generated column \"total\" cannot be modified yet"
         );
         let err = column_definition(&total, &ColumnPatch::default(), &ctx).unwrap_err();
         assert_eq!(err.kind, ErrorKind::Invalid);
-        assert_eq!(err.message, "generated column total cannot be modified yet");
+        assert_eq!(err.message, "generated column \"total\" cannot be modified yet");
 
         // Renamed alone or dropped: allowed.
         assert_eq!(
@@ -1487,7 +1683,7 @@ mod tests {
                 &with(&old, vec![total]),
                 &[alter("total", rename("sum"))]
             ),
-            "change 0: generated column total cannot be modified yet"
+            "change 0: generated column \"total\" cannot be modified yet"
         );
     }
 
@@ -1656,12 +1852,12 @@ mod tests {
             );
             assert_eq!(
                 refused(&info, &no_escapes, &[alter("choice", comment("k"))]),
-                "change 0: column choice has a backslash in its type or default, \
+                "change 0: column \"choice\" has a backslash in its type or default, \
                  which cannot be restated under NO_BACKSLASH_ESCAPES yet"
             );
             assert_eq!(
                 refused(&info, &no_escapes, &[alter("joined", nullable(false))]),
-                "change 0: column joined has a backslash in its type or default, \
+                "change 0: column \"joined\" has a backslash in its type or default, \
                  which cannot be restated under NO_BACKSLASH_ESCAPES yet"
             );
             // What replaces the catalog text is not restated: allowed.
@@ -1692,7 +1888,9 @@ mod tests {
         );
         let strict = with(&my84(), columns);
         let info = table("db", "t", vec![]);
-        let notes = |ctx: &MyContext, ops: &[AlterOp]| plan(&info, ctx, ops).unwrap().notes;
+        // The notes this test is about (the rewrite and lock notes have their own test).
+        let notes =
+            |ctx: &MyContext, ops: &[AlterOp]| without_long(plan(&info, ctx, ops).unwrap().notes);
 
         assert_eq!(
             notes(&lax, &[alter("a", retype("tinyint"))]),
@@ -1827,7 +2025,7 @@ mod tests {
         );
         // The index dropped on purpose is not "affected".
         assert_eq!(
-            dropped.notes,
+            without_long(dropped.notes),
             [DdlNote::IndexesAffected {
                 names: vec!["a_idx".into(), "ab_key".into()]
             }]
@@ -1838,13 +2036,15 @@ mod tests {
             ..ctx.clone()
         };
         assert_eq!(
-            plan(
-                &info,
-                &lax,
-                &[drop_column("b"), alter("a", nullable(false))]
-            )
-            .unwrap()
-            .notes,
+            without_long(
+                plan(
+                    &info,
+                    &lax,
+                    &[drop_column("b"), alter("a", nullable(false))]
+                )
+                .unwrap()
+                .notes
+            ),
             [
                 DdlNote::NotStrictSqlMode,
                 DdlNote::IndexesAffected {
@@ -2230,7 +2430,7 @@ mod tests {
             &maria114(),
             vec![checked.clone(), spatial, odd_update, nul.clone()],
         );
-        let check_refused = "change 0: column a has a CHECK constraint and cannot be modified yet";
+        let check_refused = "change 0: column \"a\" has a CHECK constraint and cannot be modified yet";
         for (ops, message) in [
             (vec![alter("a", comment("k"))], check_refused),
             (
@@ -2246,15 +2446,15 @@ mod tests {
             ),
             (
                 vec![alter("g", comment("k"))],
-                "change 0: column g has an SRID and cannot be modified yet",
+                "change 0: column \"g\" has an SRID and cannot be modified yet",
             ),
             (
                 vec![alter("u", comment("k"))],
-                "change 0: column u has an ON UPDATE clause that cannot be restated yet",
+                "change 0: column \"u\" has an ON UPDATE clause that cannot be restated yet",
             ),
             (
                 vec![alter("n", comment("k"))],
-                "change 0: column n has a NUL character in its default or comment, \
+                "change 0: column \"n\" has a NUL character in its default or comment, \
                  which cannot be restated yet",
             ),
         ] {
@@ -2430,7 +2630,7 @@ mod tests {
                 &ctx,
                 &[alter("a", comment("k")), alter("nope", comment("k"))]
             ),
-            "change 1: unknown column nope"
+            "change 1: unknown column \"nope\""
         );
         assert_eq!(refused(&info, &ctx, &[]), "nothing to change");
     }

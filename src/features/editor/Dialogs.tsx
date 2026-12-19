@@ -1,4 +1,4 @@
-import { type FormEvent, type KeyboardEvent, type ReactNode, useId, useRef, useState } from "react";
+import { type FormEvent, type ReactNode, useId, useRef, useState } from "react";
 import { useModalFocus } from "../../lib/useModalFocus";
 
 /**
@@ -24,27 +24,19 @@ function Modal({
   const titleId = useId();
   const bodyId = useId();
   const ref = useRef<HTMLFormElement>(null);
-  useModalFocus(ref);
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopPropagation();
-      onCancel();
-    }
-  };
+  useModalFocus(ref, undefined, onCancel);
   const submit = (e: FormEvent) => {
     e.preventDefault();
     onSubmit();
   };
   return (
-    <div className="fixed inset-0 z-20 flex items-center justify-center bg-bg/70">
+    <div className="fixed inset-0 z-modal flex items-center justify-center bg-bg/70">
       <form
         ref={ref}
         role={role}
         aria-modal="true"
         aria-labelledby={titleId}
         aria-describedby={body ? bodyId : undefined}
-        onKeyDown={onKeyDown}
         onSubmit={submit}
         className="w-96 rounded-md border border-border bg-surface p-4 shadow-lg"
       >

@@ -46,18 +46,20 @@ jobs:
       TABLEMAX_TEST_MONGO_PORT: "27117"
       TABLEMAX_TEST_CLICKHOUSE_PORT: "18123"
       TABLEMAX_TEST_CLICKHOUSE_TLS_PORT: "18443"
+      TABLEMAX_TEST_REDIS_PORT: "63791"
+      TABLEMAX_TEST_REDIS_TLS_PORT: "63792"
       TABLEMAX_TEST_SQLSERVER: "1"
       TABLEMAX_TEST_MSSQL_PORT: "14331"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: System packages (Tauri, test tools)
         timeout-minutes: 12
         run: |
           bash scripts/ci-apt-install.sh \
             libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
             libayatana-appindicator3-dev librsvg2-dev jq openssl openssh-client sqlite3
-      - uses: dtolnay/rust-toolchain@1.96.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0 (branch)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
           # A cache saved by a pull request run serves that pull request only and counts
@@ -92,6 +94,7 @@ jobs:
           cargo test --manifest-path src-tauri/Cargo.toml --test 'sqlserver_*'
       - name: Container logs on failure
         if: failure()
+        timeout-minutes: 2
         run: docker compose -p "$TABLEMAX_TEST_PROJECT" -f docker-compose.test.yml --profile sqlserver logs --tail 200
       - name: Stop the test stack
         if: always()

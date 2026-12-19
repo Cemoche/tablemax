@@ -12,12 +12,14 @@ import type {
   BoardSummary,
   Catalog,
   CellValue,
+  CollectionInfo,
   CommandCheck,
   ConnectionConfig,
   ConsoleEvent,
   DbKeyspace,
   DbObject,
   DbRoutine,
+  DbStats,
   DocFormat,
   DocumentPage,
   DocumentQuery,
@@ -25,6 +27,7 @@ import type {
   FilePurpose,
   Filter,
   FilterCombine,
+  ImageFormat,
   ImportPreview,
   ImportResult,
   KeyInfo,
@@ -36,6 +39,7 @@ import type {
   RowChange,
   RowCount,
   RowKey,
+  SavedFile,
   SchemaGraph,
   Settings,
   StringValue,
@@ -47,16 +51,32 @@ import type {
   WherePreview,
   WorkspaceInfo,
   HistoryEntry,
+  SavedMongoQuery,
   SavedQuery,
   KillAction,
   KillOutcome,
+  KillStatement,
+  KillTarget,
   ProcessList,
 } from "./types";
 import type { ResizeDirection } from "./types";
 import type { WindowReady } from "./types";
 import type { AlterOp, StructureOutcome, StructurePreview, TableAction } from "./types";
+import type { DocExportRequest, ExplainResult, ExportRequest, TransferEvent, TransferStart } from "./types";
+import type { CsvPick, CsvPreview, CsvReadOptions, ImportRequest } from "./types";
+import type { DataFolderNotice, RepairNotice } from "./types";
+import type { UpdateEvent, UpdateInfo, UpdateStatus } from "./types";
 
 export const connectionsList = () => invoke<ConnectionConfig[]>("connections_list");
+
+/** The notice of the start-up repair of saved connections (#483): due once, to the first window that asks. */
+export const connectionsRepairNotice = () => invoke<RepairNotice>("connections_repair_notice");
+
+/**
+ * The notice of a data folder that could not be written at start (#593): the same answer
+ * every time it is asked; `null` when the folder is writable.
+ */
+export const dataFolderNotice = () => invoke<DataFolderNotice | null>("data_folder_notice");
 
 export const connectionSave = (
   config: ConnectionConfig,
@@ -225,6 +245,75 @@ export const documentGet = (
 export const documentsCancel = (workspaceId: string, object: ObjectRef) =>
   invoke<void>("documents_cancel", { workspaceId, object });
 
+/**
+ * How the server runs the page `documentsPage(workspaceId, object, query, offset, limit)`
+ * reads: the explain (executionStats) of that same find. One of the collection's reads:
+ * `documentsCancel(workspaceId, object)` stops it.
+ */
+export const documentsExplain = (workspaceId: string, object: ObjectRef, query: DocumentQuery, offset: number, limit: number) =>
+  invoke<ExplainResult>("documents_explain", { workspaceId, object, query, offset, limit });
+
+/**
+ * Exports the documents of a query (all, or the page shown) as JSON or CSV: the backend
+ * checks the request (rejects before any dialog), opens the native save dialog itself, then
+ * starts the job. Resolves null when the dialog is cancelled, else the started transfer; its
+ * events arrive on `onEvent` (possibly before the promise resolves), `transferCancel` stops it.
+ */
+export const documentsExport = (workspaceId: string, request: DocExportRequest, onEvent: (e: TransferEvent) => void) => {
+  const channel = new Channel<TransferEvent>();
+  channel.onmessage = onEvent;
+  return invoke<TransferStart | null>("documents_export", { workspaceId, request, onEvent: channel });
+};
+
+/**
+ * The structure of a collection or view: indexes with their size and usage, validation,
+ * options or view definition, statistics. A part the account may not read is listed in
+ * `unavailable` (the rest is still there). One of the collection's reads:
+ * `documentsCancel(workspaceId, object)` stops it. Rejects with notFound when the
+ * collection does not exist, invalid for a name with a NUL.
+ */
+export const collectionInfo = (workspaceId: string, object: ObjectRef) =>
+  invoke<CollectionInfo>("collection_info", { workspaceId, object });
+
+/**
+ * The statistics of a database; null when the account may not read them. Stopped by
+ * `documentsCancel(workspaceId, { schema: database, name: "" })`.
+ */
+export const databaseStats = (workspaceId: string, database: string) =>
+  invoke<DbStats | null>("database_stats", { workspaceId, database });
+
+/**
+ * The recent and favorite queries of `collection` in `database`, most recently used first.
+ * `workspaceId` must be open on `connectionId` (else invalid): a workspace reaches its own
+ * connection's queries only.
+ */
+export const mongoQueriesList = (
+  workspaceId: string,
+  connectionId: string,
+  database: string,
+  collection: string,
+) => invoke<SavedMongoQuery[]>("mongo_queries_list", { workspaceId, connectionId, database, collection });
+
+/**
+ * Names saved query `id` as a favorite (saved or renamed; trimmed, 1 to 120 characters,
+ * unique in its collection: else invalid "favorite name: …"), or makes it a recent query
+ * again with `null`.
+ */
+export const mongoQueryFavorite = (
+  workspaceId: string,
+  connectionId: string,
+  id: number,
+  name: string | null,
+) => invoke<void>("mongo_query_favorite", { workspaceId, connectionId, id, name });
+
+/** Deletes the recent queries of `collection` in `database`; favorites stay. */
+export const mongoQueriesClear = (
+  workspaceId: string,
+  connectionId: string,
+  database: string,
+  collection: string,
+) => invoke<void>("mongo_queries_clear", { workspaceId, connectionId, database, collection });
+
 /** Cached per workspace; `refresh` re-reads it from the database. */
 export const tableInfo = (workspaceId: string, object: ObjectRef, refresh: boolean) =>
   invoke<TableInfo>("table_info", { workspaceId, object, refresh });
@@ -235,9 +324,22 @@ export const tableDdl = (workspaceId: string, object: ObjectRef) =>
 /**
  * The SQL of each change, with literals inlined (display only, never run). Rejects with
  * invalid "change <i>: <reason>" (0-based) for a change that cannot be built.
+ *
+ * `database`, here and in the three calls below: the database the table tab was opened on
+ * (`Workspace.database` then; null when none was known), always sent. Where the connection
+ * switches database, the backend rejects with invalid (TAB_ON_OTHER_DATABASE) when the
+ * workspace is on another one, before anything is built or run (#725).
+ * `target`: the `WorkspaceInfo.target` the tab was opened on (null: none known); on every
+ * engine the backend rejects with invalid (TAB_ON_OTHER_TARGET) when the workspace reaches
+ * another server now, or when it is null (#768). Both go as `tab` (commands.rs `TabPlace`).
  */
-export const changesPreview = (workspaceId: string, object: ObjectRef, changes: RowChange[]) =>
-  invoke<string[]>("changes_preview", { workspaceId, object, changes });
+export const changesPreview = (
+  workspaceId: string,
+  database: string | null,
+  target: string | null,
+  object: ObjectRef,
+  changes: RowChange[],
+) => invoke<string[]>("changes_preview", { workspaceId, tab: { database, target }, object, changes });
 
 /**
  * Applies every change in one transaction on the browse connection (all or nothing).
@@ -249,13 +351,24 @@ export const changesPreview = (workspaceId: string, object: ObjectRef, changes: 
  * rejected with confirmationRequired (message: the change indices, "0,1") before anything
  * is built or run; re-send it with `confirmed = true` once the user confirmed. Only one
  * commit per workspace: another one while it runs rejects with invalid.
+ *
+ * `identity`: the `TableInfo.identity` of the table the changes were made on (null: none
+ * known). The backend checks it inside the commit's transaction and rejects with invalid
+ * (`isTableReplaced`, nothing written) when the table was dropped and created again under the
+ * same name since, or (MySQL / MariaDB, SQLite) changed; null is rejected on an engine that
+ * has identities (`isTableNotIdentified`) (#791). It also names the server it was read on: a
+ * connection that reaches another server (or another SQLite file) now rejects with invalid
+ * (`isServerChanged`, nothing written) (#790).
  */
 export const changesApply = (
   workspaceId: string,
+  database: string | null,
+  target: string | null,
   object: ObjectRef,
   changes: RowChange[],
+  identity: string | null,
   confirmed = false,
-) => invoke<ApplyOutcome>("changes_apply", { workspaceId, object, changes, confirmed });
+) => invoke<ApplyOutcome>("changes_apply", { workspaceId, tab: { database, target }, object, changes, confirmed, identity });
 
 /** Cancels the workspace's commit in flight (no-op when none): it rejects with cancelled. */
 export const changesCancel = (workspaceId: string) =>
@@ -269,8 +382,13 @@ export const changesCancel = (workspaceId: string) =>
  * the database now; never executed. Rejects with invalid "change <i>: <reason>" (index in
  * `ops`), or invalid for the whole list ("nothing to change", a view).
  */
-export const structurePreview = (workspaceId: string, object: ObjectRef, ops: AlterOp[]) =>
-  invoke<StructurePreview>("structure_preview", { workspaceId, object, ops });
+export const structurePreview = (
+  workspaceId: string,
+  database: string | null,
+  target: string | null,
+  object: ObjectRef,
+  ops: AlterOp[],
+) => invoke<StructurePreview>("structure_preview", { workspaceId, tab: { database, target }, object, ops });
 
 /**
  * Plans `ops` again on the structure read now and runs them on the browse connection (all
@@ -283,29 +401,66 @@ export const structurePreview = (workspaceId: string, object: ObjectRef, ops: Al
  * received: statements, notes, transactional). The backend compares it with the preview of
  * the plan it makes now and, when they differ in any field (another statement, a warning
  * that appeared, no longer all or nothing), runs nothing and rejects with invalid
- * (`isStructureChanged`): the table changed since the preview, show the new one. The backend
- * requires it with `confirmed` and still accepts an unconfirmed call without it; this
- * wrapper does not: the store sends the plan shown with every commit.
+ * (`isStructureChanged`): the table changed since the preview, show the new one. Required:
+ * the backend refuses a call without it, confirmed or not (#560); the store sends the plan
+ * shown with every commit.
  */
 export const structureApply = (
   workspaceId: string,
+  database: string | null,
+  target: string | null,
   object: ObjectRef,
   ops: AlterOp[],
   confirmed: boolean,
   approved: StructurePreview,
-) => invoke<StructureOutcome>("structure_apply", { workspaceId, object, ops, confirmed, approved });
+) => invoke<StructureOutcome>("structure_apply", { workspaceId, tab: { database, target }, object, ops, confirmed, approved });
 
-/** The exact SQL that truncating or dropping the table would run; never executed. */
-export const tableActionPreview = (workspaceId: string, object: ObjectRef, action: TableAction) =>
-  invoke<StructurePreview>("table_action_preview", { workspaceId, object, action });
-
-/** Truncates or drops the table; rejects like `structureApply`. */
-export const tableActionApply = (
+/**
+ * The exact SQL that truncating or dropping the table would run, planned on the table read
+ * from the database now (a view is refused); never executed. Rejects with invalid for a
+ * view, a system table or an option the engine does not have, or (#725, #768) when the workspace
+ * is no longer on `database` / reaches another `target` than the table tab was opened on (or,
+ * from the sidebar, the workspace's `database` and `target` read when the dialog opened, not at
+ * confirm time). `tableActionApply` sends the same values and is refused the same way, right
+ * before the statement.
+ */
+export const tableActionPreview = (
   workspaceId: string,
+  database: string | null,
+  target: string | null,
   object: ObjectRef,
   action: TableAction,
-  confirmed = false,
-) => invoke<StructureOutcome>("table_action_apply", { workspaceId, object, action, confirmed });
+) => invoke<StructurePreview>("table_action_preview", { workspaceId, tab: { database, target }, object, action });
+
+/**
+ * Truncates or drops the table; rejects like `structureApply`. `approved` (the whole
+ * `tableActionPreview()` result the dialog showed) is required, confirmed or not: when the
+ * plan made now differs in any field, nothing runs (invalid, `isStructureChanged`).
+ * connectionLost / connection: outcome unknown, the table may or may not have changed.
+ *
+ * `identity`: the `TableInfo.identity` the tab read, as for `changesApply` (required: null is
+ * rejected, `isTableNotIdentified`). Rejects with invalid, nothing run, when the table was
+ * dropped and created again since (`isTableReplaced`) or the connection reaches another server
+ * (`isServerChanged`) (#791, #790), before the safe mode question.
+ */
+export const tableActionApply = (
+  workspaceId: string,
+  database: string | null,
+  target: string | null,
+  object: ObjectRef,
+  action: TableAction,
+  confirmed: boolean,
+  identity: string | null,
+  approved: StructurePreview,
+) => invoke<StructureOutcome>("table_action_apply", {
+    workspaceId,
+    tab: { database, target },
+    object,
+    action,
+    confirmed,
+    identity,
+    approved,
+  });
 
 // ---- end of structure editing
 
@@ -350,12 +505,94 @@ export const sqlCancel = (sessionId: string) => invoke<void>("sql_cancel", { ses
 export const transferCancel = (jobId: string) => invoke<void>("transfer_cancel", { jobId });
 
 /**
+ * Exports rows to a file: the backend checks the request (rejects before any dialog when it
+ * would refuse it), opens the native save dialog itself (no path goes through the webview),
+ * then starts the job. Resolves `null` when the dialog is cancelled, else the started
+ * transfer; its events then arrive on `onEvent` (possibly before the promise resolves:
+ * keep them until the job id is known). `confirmed`: for a SQL result's export only.
+ */
+export const exportStart = (
+  workspaceId: string,
+  request: ExportRequest,
+  onEvent: (e: TransferEvent) => void,
+  confirmed = false,
+) => {
+  const channel = new Channel<TransferEvent>();
+  channel.onmessage = onEvent;
+  return invoke<TransferStart | null>("export_start", { workspaceId, request, confirmed, onEvent: channel });
+};
+
+/**
+ * Opens the native open dialog (from the backend: no path goes through the webview) for a
+ * CSV file to import into a table of the workspace, and previews it with the detected
+ * options. Resolves `null` when the dialog is cancelled. The file stays usable by its
+ * `importId`, for this workspace only, for 10 minutes.
+ */
+export const importCsvPick = (workspaceId: string) =>
+  invoke<CsvPick | null>("import_csv_pick", { workspaceId });
+
+/** The preview of the picked file read with other options. */
+export const importCsvPreview = (workspaceId: string, importId: string, options: CsvReadOptions) =>
+  invoke<CsvPreview>("import_csv_preview", { workspaceId, importId, options });
+
+/** The SQL the import's confirmation shows: its first INSERT, then a comment for the rest. */
+export const importCsvSqlPreview = (workspaceId: string, importId: string, request: ImportRequest) =>
+  invoke<string[]>("import_csv_sql_preview", { workspaceId, importId, request });
+
+/**
+ * Imports the picked file in one transaction. Rejects before anything runs when the request
+ * is refused, and with `confirmationRequired` on a connection whose safe mode confirms
+ * writes: call again with `confirmed = true` once the user confirmed. The job's events then
+ * arrive on `onEvent` (possibly before the promise resolves).
+ */
+export const importCsvStart = (
+  workspaceId: string,
+  importId: string,
+  request: ImportRequest,
+  onEvent: (e: TransferEvent) => void,
+  confirmed = false,
+) => {
+  const channel = new Channel<TransferEvent>();
+  channel.onmessage = onEvent;
+  return invoke<TransferStart>("import_csv_start", { workspaceId, importId, request, confirmed, onEvent: channel });
+};
+
+/** Forgets the picked file (the import window closed without importing). */
+export const importCsvDiscard = (workspaceId: string, importId: string) =>
+  invoke<void>("import_csv_discard", { workspaceId, importId });
+
+/**
  * The ER graph of `schema` (null = the engine's default), read on the dedicated SQL session
  * `sessionId` as its batch: `sqlCancel(sessionId)` stops it (rejects with `cancelled`), a
  * batch already running there makes it reject with `invalid`. Catalog reads only.
  */
 export const schemaGraph = (sessionId: string, schema: string | null) =>
   invoke<SchemaGraph>("schema_graph", { sessionId, schema });
+
+/** Longest suggested name `diagramExportSave` sends, in characters (the backend then keeps at most 200 bytes of it). */
+export const DIAGRAM_EXPORT_NAME_MAX_CHARS = 120;
+
+/**
+ * Saves a rendered diagram image: `bytes` (a PNG or an SVG, 256 MiB at most) go as the raw
+ * body, the format and the suggested file name (no extension, no path: the backend makes it
+ * a plain file name ending in `.png` / `.svg`) as headers. The backend checks the image
+ * before anything else (rejects with `invalid`), then opens the native save dialog over this
+ * window. Resolves `null` when the dialog is cancelled, else the saved file's name and size.
+ * Rejects with `invalid` while a save dialog of this command is open in the window, or while
+ * the `diagrams` experimental flag is off.
+ */
+export const diagramExportSave = async (format: ImageFormat, name: string, bytes: Uint8Array) => {
+  let encoded: string;
+  try {
+    encoded = encodeURIComponent(Array.from(name).slice(0, DIAGRAM_EXPORT_NAME_MAX_CHARS).join(""));
+  } catch {
+    // A lone surrogate cannot be encoded: reject like every other call, never throw.
+    throw { kind: "invalid", message: "the file name is not valid text" };
+  }
+  return invoke<SavedFile | null>("diagram_export_save", bytes, {
+    headers: { "x-tablemax-format": format, "x-tablemax-name": encoded },
+  });
+};
 
 /** Sets the calling window's title (no JS permission needed: done in Rust). */
 export const windowSetTitle = (title: string) => invoke<void>("window_set_title", { title });
@@ -373,6 +610,42 @@ export const appFlags = () => invoke<AppFlags>("app_flags");
 
 /** The app version (from the package info). */
 export const appVersion = () => invoke<string>("app_version");
+
+// ---- Updates (updates.rs): the plugin is called from Rust, never from the webview ----
+
+/** The update policy, the last check, whether to ask about automatic checks now. No request. */
+export const updateStatus = () => invoke<UpdateStatus>("update_status");
+
+/**
+ * `manual` ("Check Now"): reads the public manifest whatever the policy; rejects with
+ * `connection` when it cannot. Otherwise only when an automatic check is due (policy "auto",
+ * last check a day old): no request under "ask" or "off". `null`: up to date (or, automatic,
+ * a skipped version).
+ */
+export const updateCheck = (manual: boolean) => invoke<UpdateInfo | null>("update_check", { manual });
+
+/**
+ * Downloads the update the last check found (installs that update in place only), checked
+ * against the public key before it is kept. Resolves after the last event (`ready`,
+ * `failed` or `cancelled`); rejects with `invalid` when there is nothing to download.
+ */
+export const updateDownload = (onEvent: (e: UpdateEvent) => void) => {
+  const channel = new Channel<UpdateEvent>();
+  channel.onmessage = onEvent;
+  return invoke<void>("update_download", { onEvent: channel });
+};
+
+/** Stops the running update download (it reports `cancelled`). */
+export const updateCancel = () => invoke<void>("update_cancel");
+
+/**
+ * Installs the downloaded update, then restarts the app (on Windows the installer does).
+ * Warn about pending work and flush the session before calling it.
+ */
+export const updateInstall = () => invoke<void>("update_install");
+
+/** Automatic checks no longer announce `version`. */
+export const updateSkip = (version: string) => invoke<void>("update_skip", { version });
 
 // ---- History, session and saved queries ----
 
@@ -417,7 +690,8 @@ export const boardGet = (boardId: string) => invoke<Board>("board_get", { boardI
 
 /**
  * Validates and saves the whole board (an empty `id` creates it). `changed`: it was saved
- * elsewhere since it was read; nothing was written and `v` is the saved version.
+ * elsewhere since it was read; nothing was written and `v` is the saved version. A
+ * refusal (`invalid`) about one widget carries its id in `widgetId`.
  */
 export const boardSave = (board: Board) => invoke<BoardSaveOutcome>("board_save", { board });
 
@@ -425,15 +699,21 @@ export const boardDelete = (boardId: string) => invoke<void>("board_delete", { b
 
 /**
  * Opens a dedicated read-only session for a board tab (on the workspace's current
- * database); close it with `sqlSessionClose`, cancel a query with `sqlCancel`.
+ * database); close it with `sqlSessionClose`, cancel a query with `sqlCancel`. Nothing but
+ * `boardQuery` runs on it. The backend closes it with the workspace, on a reconnect and on
+ * a database switch.
  */
 export const boardSessionOpen = (workspaceId: string) =>
   invoke<string>("board_session_open", { workspaceId });
 
 /**
  * Runs one widget query on a board session (one read statement, read-only transaction,
- * capped rows, server time limit). Safe mode `confirmAll`: rejects with
- * `confirmationRequired` unless `confirmed`.
+ * capped rows and cells, server time limit). Rejects with: `invalid` when it will not run
+ * as it is (checked like a saved widget, or refused by the database as a write);
+ * `confirmationRequired` under safe mode `confirmAll` unless `confirmed` (which covers
+ * this text only); `query` for a time limit (`WIDGET_TIMED_OUT`), a query already running
+ * on the session, or any other database error; `connectionLost` / `notFound` when the
+ * session is gone; `cancelled` after `sqlCancel`.
  */
 export const boardQuery = (sessionId: string, sql: string, confirmed = false) =>
   invoke<StatementOutcome>("board_query", { sessionId, sql, confirmed });
@@ -466,6 +746,13 @@ export const usersList = (workspaceId: string) => invoke<AccountList>("users_lis
 /** Attributes, role memberships and privileges of one account; `notFound` when it is gone. */
 export const userDetail = (workspaceId: string, account: AccountRef) =>
   invoke<AccountDetail>("user_detail", { workspaceId, account });
+
+/**
+ * Stops the workspace's `usersList` / `userDetail` in flight: they reject with `cancelled`.
+ * Only their own statement is interrupted, never a page, count or commit of the connection.
+ * Resolves when none runs; rejects with `notFound` once the workspace is closed.
+ */
+export const usersCancel = (workspaceId: string) => invoke<void>("users_cancel", { workspaceId });
 
 // ---- Key-value connections (Redis): keys, values, console ----
 // A key is an ObjectRef { schema: "db<n>", name: <escaped key> } (see types.ts). The
@@ -544,7 +831,8 @@ export const windowCloseCancelled = () => invoke<void>("window_close_cancelled")
 /**
  * This page loaded: the backend closes whatever it still holds for this window (the
  * workspaces of a page that was reloaded) and answers with the window's label. Call it
- * once per page load, before anything opens a workspace. No label is sent: Rust takes the
+ * once per page load, before anything opens a workspace: through `pageReady` (`pageLoad.ts`),
+ * except Reload window, which closes before it reloads. No label is sent: Rust takes the
  * window from Tauri.
  */
 export const windowReady = () => invoke<WindowReady>("window_ready");
@@ -585,17 +873,23 @@ export const windowClose = () => invoke<void>("window_close");
 export const processesList = (sessionId: string) =>
   invoke<ProcessList>("processes_list", { sessionId });
 
-/** The exact statements `processesKill` would send, one per id (display only, nothing sent). */
-export const processesKillSql = (sessionId: string, ids: number[], action: KillAction) =>
-  invoke<string[]>("processes_kill_sql", { sessionId, ids, action });
+/**
+ * The exact statements `processesKill` would send, one per target with its id (display only,
+ * nothing sent). Rejects (invalid) for a target the last list of this session did not show.
+ */
+export const processesKillSql = (sessionId: string, targets: KillTarget[], action: KillAction) =>
+  invoke<KillStatement[]>("processes_kill_sql", { sessionId, targets, action });
 
 /**
- * Kills each id, independently (one outcome per id, with its error). Unconfirmed on a
+ * Kills each target, independently (one outcome per target). `approved`: the `sql` of the
+ * statements the confirmation showed for exactly these targets, in order (required with
+ * `confirmed`; other statements reject with invalid, nothing sent). Unconfirmed on a
  * connection whose safe mode asks for it: rejects with confirmationRequired, nothing sent.
  */
 export const processesKill = (
   sessionId: string,
-  ids: number[],
+  targets: KillTarget[],
   action: KillAction,
   confirmed: boolean,
-) => invoke<KillOutcome[]>("processes_kill", { sessionId, ids, action, confirmed });
+  approved: string[] | null,
+) => invoke<KillOutcome[]>("processes_kill", { sessionId, targets, action, confirmed, approved });

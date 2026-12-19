@@ -12,9 +12,9 @@
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use async_trait::async_trait;
 use rusqlite::types::{ToSqlOutput, ValueRef};
@@ -24,12 +24,12 @@ use super::cancel::StatementCancel;
 use super::catalog::{Catalog, CatalogColumn, DbRoutine, group_rows};
 use super::dml::{self, ApplyOutcome};
 use super::graph::{
-    self, GraphBuilder, GraphColumn, GraphLink, GraphNote, SchemaGraph, check_table_count,
-    schema_not_found,
+    self, GraphBuilder, GraphCap, GraphColumn, GraphLimits, GraphLink, GraphNote, GraphRead,
+    SchemaGraph, schema_not_found, text_bytes,
 };
 use super::meta::{
-    ColumnInfo, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, non_null_default,
-    object_not_found, sort_indexes,
+    ColumnInfo, FkNeed, ForeignKeyInfo, IndexInfo, TableInfo, derive_row_key, mark_fk_owners,
+    non_null_default, object_not_found, sort_indexes,
 };
 use super::query::{SqlParam, Statement, is_binary};
 use super::sql::{qualified, quote_ident};
@@ -44,6 +44,14 @@ struct SqliteSession {
     conn: Arc<Mutex<Option<Connection>>>,
     interrupt: Arc<InterruptHandle>,
     version: String,
+    /// The file opened (the path as given), whose identity a guarded commit reads again.
+    file: PathBuf,
+    /// `Session::server_identity`: the [`file_identity`] of `file` once SQLite opened it
+    /// (#790).
+    server: Option<String>,
+    /// Whether `ddl_context` and `apply_ddl` answer (`structure`): the driver kind's
+    /// `structure_editing_ready`, or a test session ([`connect_sqlite_editing_structure`]).
+    structure_editing: bool,
 }
 
 struct SqliteCanceller(Arc<InterruptHandle>);
@@ -62,13 +70,47 @@ fn map_err(e: rusqlite::Error) -> AppError {
     {
         return AppError::new(ErrorKind::Cancelled, "query cancelled");
     }
-    AppError::new(ErrorKind::Query, e.to_string())
+    // The extended result code (`SQLITE_READONLY_…`): its low byte is the primary code.
+    let code = match &e {
+        rusqlite::Error::SqliteFailure(f, _) => u16::try_from(f.extended_code).ok(),
+        _ => None,
+    };
+    let error = AppError::new(ErrorKind::Query, e.to_string());
+    match code {
+        Some(code) => error.with_code(code),
+        None => error,
+    }
 }
 
 pub async fn connect_sqlite(path: &Path) -> AppResult<Arc<dyn Session>> {
+    let structure_editing = super::structure_editing_ready(super::DriverKind::Sqlite);
+    open_sqlite(path, OpenFlags::SQLITE_OPEN_READ_WRITE, structure_editing).await
+}
+
+/// Tests only: [`connect_sqlite`] with structure editing on, whatever
+/// `structure_editing_ready` says, so the integration tests reach `ddl_context` and
+/// `apply_ddl` before the SQLite arm is turned on (by its own pull request, with the
+/// interface). An explicit constructor, not a switch: nothing in the app calls it, every
+/// session the manager opens goes through [`connect_sqlite`].
+#[doc(hidden)]
+pub async fn connect_sqlite_editing_structure(path: &Path) -> AppResult<Arc<dyn Session>> {
+    open_sqlite(path, OpenFlags::SQLITE_OPEN_READ_WRITE, true).await
+}
+
+/// [`connect_sqlite`], the file opened read-only (`SQLITE_OPEN_READONLY`): nothing sent on
+/// this session can write it, whatever its pragmas say (metrics board sessions).
+pub async fn connect_sqlite_read_only(path: &Path) -> AppResult<Arc<dyn Session>> {
+    open_sqlite(path, OpenFlags::SQLITE_OPEN_READ_ONLY, false).await
+}
+
+async fn open_sqlite(
+    path: &Path,
+    mode: OpenFlags,
+    structure_editing: bool,
+) -> AppResult<Arc<dyn Session>> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let flags = mode | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         // The bundled SQLite is built with SQLITE_USE_URI, so a user path starting with
         // `file:` would be read as a URI. A `./` prefix makes it a plain relative path.
         let open_path = if path.to_string_lossy().starts_with("file:") {
@@ -100,15 +142,21 @@ pub async fn connect_sqlite(path: &Path) -> AppResult<Arc<dyn Session>> {
         conn.query_row("SELECT count(*) FROM sqlite_schema", [], |_| Ok(()))
             .map_err(|e| AppError::new(ErrorKind::Connection, e.to_string()))?;
         let interrupt = Arc::new(conn.get_interrupt_handle());
+        // The file SQLite just opened (the query above read it): what a commit compares
+        // the file at the same path with (#790).
+        let server = file_identity(&open_path);
         let session: Arc<dyn Session> = Arc::new(SqliteSession {
             conn: Arc::new(Mutex::new(Some(conn))),
             interrupt,
             version: rusqlite::version().to_string(),
+            file: open_path,
+            server,
+            structure_editing,
         });
         Ok(session)
     })
     .await
-    .map_err(|e| AppError::new(ErrorKind::Connection, e.to_string()))?
+    .map_err(AppError::from)?
 }
 
 impl SqliteSession {
@@ -142,7 +190,7 @@ impl SqliteSession {
             }
         })
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+        .map_err(AppError::from)?
     }
 }
 
@@ -200,7 +248,6 @@ fn read_rows(
 ) -> AppResult<ResultSet> {
     let columns: Vec<ColumnMeta> = stmt
         .columns()
-        .iter()
         .map(|c| ColumnMeta {
             name: c.name().to_string(),
             type_name: c.decl_type().unwrap_or("").to_string(),
@@ -229,12 +276,94 @@ fn read_rows(
     })
 }
 
-/// The transaction of `apply` (see the module docs).
-fn apply_tx(c: &Connection, stmts: &[Statement], expect_one: &[bool]) -> AppResult<ApplyOutcome> {
+/// The identity of the database file at `path` (`Session::server_identity`, #790): its
+/// device and inode (Unix) or its volume serial number and file index (Windows), and its
+/// creation time where the file system keeps one (Linux `statx`, macOS, Windows). Another
+/// file put at the same path (moved, copied or restored over a deleted one) has another
+/// inode / file index, or, when the file system hands the same inode number out again,
+/// another creation time. Not seen: a file overwritten in place (same inode, same creation
+/// time), and on Linux file systems without a creation time an inode number reused at once;
+/// ReFS file ids wider than 64 bits are cut to the 64 the call returns. A network file
+/// system can refuse wrongly (an NFS remount gives another device; CIFS mounted with
+/// `noserverino` makes inode numbers up). `None` when it cannot be read (an in-memory
+/// database, a file gone): such sessions are only compared with sessions that read none.
+///
+/// On Unix it is read by PATH (`stat`), never through a descriptor: closing any descriptor
+/// of a file releases every POSIX lock the process holds on it, SQLite's own included
+/// ("How To Corrupt An SQLite Database File" §2.2), which would let another program write
+/// in the middle of a commit. Windows locks are not released by closing another handle.
+fn file_identity(path: &Path) -> Option<String> {
+    let what = path_identity(path)?;
+    Some(dml::server_identity_of(&format!("sqlite:file:{what}")))
+}
+
+#[cfg(unix)]
+fn path_identity(path: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    let created = m
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().to_string())
+        .unwrap_or_default();
+    Some(format!("{}:{}:{created}", m.dev(), m.ino()))
+}
+
+#[cfg(windows)]
+fn path_identity(path: &Path) -> Option<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let file = std::fs::File::open(path).ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is the open `file`'s, and `info` a valid out-parameter.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    let created = (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
+        | u64::from(info.ftCreationTime.dwLowDateTime);
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Some(format!("{}:{index}:{created}", info.dwVolumeSerialNumber))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn path_identity(_: &Path) -> Option<String> {
+    None
+}
+
+/// The transaction of `apply` (see the module docs); `probes` as in `apply_probed`.
+///
+/// With a `guard` (`Session::apply_guarded`), once `BEGIN IMMEDIATE` holds the database's
+/// write lock, the [`file_identity`] of `file` (the path the session opened) is read again
+/// and must be the server the guard was read on (#790): a file replaced at that path, even
+/// while this session stays open on the old one, refuses the commit. Then the table's
+/// identity ([`identity`]) is read: no other connection can change its schema until the
+/// transaction ends, so nothing is left between the check and the changes.
+fn apply_tx(
+    c: &Connection,
+    stmts: &[Statement],
+    expect_one: &[bool],
+    probes: &[Option<Statement>],
+    guard: Option<(&dml::TableGuard, &Path)>,
+) -> AppResult<ApplyOutcome> {
     let rollback = || {
         let _ = c.execute_batch("ROLLBACK");
     };
     c.execute_batch("BEGIN IMMEDIATE").map_err(map_err)?;
+    if let Some((guard, file)) = guard {
+        let schema = guard.object.schema.as_deref().unwrap_or("main");
+        let server = file_identity(file);
+        let checked = identity(c, schema).and_then(|found| {
+            dml::check_identity(Dialect::Sqlite, guard, server.as_deref(), Some(&found))
+        });
+        if let Err(e) = checked {
+            rollback();
+            return dml::lost_before_sending(e);
+        }
+    }
     let mut affected = Vec::with_capacity(stmts.len());
     for (i, stmt) in stmts.iter().enumerate() {
         let result = c
@@ -242,7 +371,18 @@ fn apply_tx(c: &Connection, stmts: &[Statement], expect_one: &[bool]) -> AppResu
             .and_then(|mut p| p.execute(rusqlite::params_from_iter(stmt.params.iter())))
             .map(|n| n as u64)
             .map_err(map_err);
-        if let Err(halt) = dml::record(i, expect_one[i], result, &mut affected) {
+        let probe = probes.get(i).and_then(Option::as_ref);
+        let recorded = match probe.filter(|_| dml::untouched(expect_one[i], &result)) {
+            Some(p) => {
+                let found = c
+                    .prepare(&p.sql)
+                    .and_then(|mut q| q.exists(rusqlite::params_from_iter(p.params.iter())))
+                    .map_err(map_err);
+                dml::record_probed(i, expect_one[i], result, found, &mut affected)
+            }
+            None => dml::record(i, expect_one[i], result, &mut affected),
+        };
+        if let Err(halt) = recorded {
             rollback();
             return halt.into_result();
         }
@@ -301,6 +441,9 @@ fn primary_key_of(c: &Connection, schema: &str, table: &str) -> AppResult<Vec<St
 
 fn table_info_of(c: &Connection, schema: &str, name: &str) -> AppResult<TableInfo> {
     let (kind, _) = object_of(c, schema, name)?;
+    // Before the rest: a schema change between this and the reads below makes the metadata
+    // newer than the identity, never older (a commit is then refused, never let through).
+    let identity = identity(c, schema)?;
     let without_rowid: bool = c
         .query_row(
             "SELECT wr FROM pragma_table_list WHERE schema = ?1 AND name = ?2",
@@ -416,6 +559,7 @@ fn table_info_of(c: &Connection, schema: &str, name: &str) -> AppResult<TableInf
             unique,
             primary: origin == "pk",
             definition,
+            owner: None,
         });
     }
     // A rowid alias primary key has no index of its own: list it like the others.
@@ -426,6 +570,13 @@ fn table_info_of(c: &Connection, schema: &str, name: &str) -> AppResult<TableInf
             unique: true,
             primary: true,
             definition: None,
+            owner: None,
+        });
+    }
+    if kind == ObjectKind::Table {
+        let needs = parent_key_needs(c, schema, name)?;
+        mark_fk_owners(&mut indexes, needs, |i, need| {
+            parent_key_index(i, &need.columns, &partial)
         });
     }
     sort_indexes(&mut indexes);
@@ -505,7 +656,97 @@ fn table_info_of(c: &Connection, schema: &str, name: &str) -> AppResult<TableInf
         row_key,
         has_rowid,
         order_key: Vec::new(),
+        identity: Some(identity),
     })
+}
+
+/// The identity of a table of `schema` (`TableInfo::identity`, #791): the schema cookie of
+/// that database (`PRAGMA schema_version`). SQLite keeps nothing that tells a table from one
+/// created again under the same name: `sqlite_schema` holds its name, its `CREATE` text and
+/// its root page, and a table dropped and created again with the same text usually gets
+/// the same root page back (from the free list), while `VACUUM` renumbers root pages of
+/// tables that did not change. The cookie moves with every schema change of the database
+/// file (`VACUUM` included), so it is exact for a re-created table and strict for the
+/// rest: any `CREATE`, `DROP`, `ALTER` or `VACUUM` in that database between the read and
+/// the commit refuses the commit, whichever table it touched.
+fn identity(c: &Connection, schema: &str) -> AppResult<String> {
+    let sql = format!(
+        "PRAGMA {}.schema_version",
+        quote_ident(Dialect::Sqlite, schema)
+    );
+    c.query_row(&sql, [], |r| r.get::<_, i64>(0))
+        .map(|v| v.to_string())
+        .map_err(map_err)
+}
+
+/// The foreign keys of schema `schema` (this table's own included: a self-reference) whose
+/// parent is table `name`, with the parent key columns they name (issue #668). SQLite wants
+/// that key to be the parent's primary key or to have a UNIQUE index, and finds out only when
+/// a row is written ("foreign key mismatch", <https://www.sqlite.org/foreignkeys.html> §3):
+/// `DROP INDEX` of that index succeeds and breaks every later write of both tables while
+/// `foreign_keys` is on. One statement over the schema's tables, the names bound; a key
+/// that names no parent column (the parent's primary key, never an index we drop) is left
+/// out. Keys are named like `table_info_of` names them (`<table>_<columns>_fkey`).
+fn parent_key_needs(c: &Connection, schema: &str, name: &str) -> AppResult<Vec<FkNeed>> {
+    let q = quote_ident(Dialect::Sqlite, schema);
+    let mut stmt = c
+        .prepare(&format!(
+            "SELECT m.name, f.id, f.\"from\", f.\"to\" FROM {q}.sqlite_schema m \
+             JOIN pragma_foreign_key_list(m.name, ?1) f \
+             WHERE m.type = 'table' AND f.\"table\" = ?2 COLLATE NOCASE \
+             ORDER BY m.name, f.id, f.seq LIMIT 100000"
+        ))
+        .map_err(map_err)?;
+    type Row = (String, i64, String, Option<String>);
+    let rows: Vec<Row> = stmt
+        .query_map([schema, name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .map_err(map_err)?
+        .collect::<Result<_, _>>()
+        .map_err(map_err)?;
+    // (child, id), its referencing columns and the parent columns (None: a primary key).
+    type Key = (String, i64, Vec<String>, Option<Vec<String>>);
+    let mut keys: Vec<Key> = Vec::new();
+    for (child, id, from, to) in rows {
+        if keys.last().is_none_or(|k| k.0 != child || k.1 != id) {
+            keys.push((child, id, Vec::new(), Some(Vec::new())));
+        }
+        let key = keys.last_mut().expect("pushed above");
+        key.2.push(from);
+        match (to, key.3.as_mut()) {
+            (Some(to), Some(cols)) => cols.push(to),
+            _ => key.3 = None,
+        }
+    }
+    Ok(keys
+        .into_iter()
+        .filter_map(|(child, _, from, to)| {
+            let to = to?;
+            let constraint = format!("{child}_{}_fkey", from.join("_"));
+            let table = (!child.eq_ignore_ascii_case(name)).then(|| ObjectRef {
+                schema: Some(schema.to_string()),
+                name: child,
+            });
+            Some(FkNeed {
+                constraint,
+                table,
+                columns: to,
+                referenced: true,
+            })
+        })
+        .collect())
+}
+
+/// Index `i` can be the parent key of a foreign key on `cols` (SQLite's rule: a UNIQUE,
+/// non-partial index on exactly those columns, in any order). Its collation is not
+/// compared: an index whose collation SQLite would not take counts as able, so that the
+/// view never refuses a drop SQLite would not mind (see [`mark_fk_owners`]).
+fn parent_key_index(i: &IndexInfo, cols: &[String], partial: &[String]) -> bool {
+    i.unique
+        && !partial.contains(&i.name)
+        && i.columns.len() == cols.len()
+        && cols
+            .iter()
+            .all(|c| i.columns.iter().any(|ic| ic.eq_ignore_ascii_case(c)))
 }
 
 /// The table/view statement, then its indexes and triggers, each ending with `;`.
@@ -541,11 +782,13 @@ fn table_ddl_of(c: &Connection, schema: &str, name: &str) -> AppResult<String> {
 // virtual tables, and the shadow tables of virtual tables (`pragma_table_list` types
 // `table`, `virtual`, `shadow`).
 
-/// One row: whether the schema exists, and how many tables it has.
+/// One row: whether the schema exists, and how many tables it has, counted up to `?2`
+/// (the table cap + 1) and no further.
 const GRAPH_COUNT_SQL: &str = "SELECT \
      (SELECT count(*) FROM pragma_database_list AS d WHERE d.name = ?1), \
-     (SELECT count(*) FROM pragma_table_list AS t \
-       WHERE t.schema = ?1 AND t.type <> 'view' AND substr(t.name, 1, 7) <> 'sqlite_')";
+     (SELECT count(*) FROM (SELECT 1 FROM pragma_table_list AS t \
+       WHERE t.schema = ?1 AND t.type <> 'view' AND substr(t.name, 1, 7) <> 'sqlite_' \
+       LIMIT ?2))";
 
 /// The tables: name, type, WITHOUT ROWID.
 const GRAPH_TABLES_SQL: &str = "SELECT t.name, t.type, t.wr \
@@ -597,44 +840,6 @@ const GRAPH_SQL: [&str; 6] = [
     GRAPH_LINKS_SQL,
 ];
 
-/// What one graph read keeps and how long it runs at most. Past the table count the read
-/// stops before any column is read (`graph::check_table_count`); past any other limit it
-/// is refused (`Invalid`, or `Query` for the time) rather than cut short: the graph has no
-/// way to say that columns, keys or links are missing, and a diagram that silently lacks
-/// relationships would be wrong.
-#[derive(Debug, Clone, Copy)]
-struct GraphLimits {
-    tables: usize,
-    /// Column rows, all tables together.
-    columns: usize,
-    /// Parts of unique indexes.
-    key_parts: usize,
-    /// Columns of foreign keys.
-    link_parts: usize,
-    /// Bytes of names and types the read may hold, every copy counted: a name may be as
-    /// long as SQLite allows, and a table's name is repeated in each of its links and
-    /// keys ([`GraphReader::charge`]).
-    text_bytes: usize,
-    /// SQLite has no statement timeout, and the session sets no limit of its own that
-    /// could be stricter: the read checks this before each statement and at each row
-    /// ([`GraphReader::check_time`]).
-    time: Duration,
-}
-
-impl GraphLimits {
-    /// The limits of a read started now on this thread (`graph::max_graph_tables`).
-    fn current() -> Self {
-        Self {
-            tables: graph::max_graph_tables(),
-            columns: 200_000,
-            key_parts: 200_000,
-            link_parts: 200_000,
-            text_bytes: 32 << 20,
-            time: Duration::from_secs(30),
-        }
-    }
-}
-
 /// Longest SQLite message kept in a note (it quotes text of the file, like a module name).
 const GRAPH_NOTE_CHARS: usize = 200;
 
@@ -666,13 +871,18 @@ fn graph_text(v: ValueRef<'_>) -> Cow<'_, str> {
     }
 }
 
-/// The state of one graph read: its limits and what is left of them.
+/// The state of one graph read on a connection: the read's limits, deadline and budget
+/// ([`GraphRead`]: the same for every engine). SQLite has no statement timeout and the
+/// session no limit of its own that could be stricter: the read checks its deadline
+/// before each statement and at each row. Nothing more is needed inside a statement: none
+/// of them reads table data, a step only walks the schema SQLite already holds in memory,
+/// and the wait on a file locked by another program is the connection's busy timeout. A
+/// statement that would still hang is stopped by the interrupt (`canceller()`), as for
+/// every other read of this driver.
 struct GraphReader<'a> {
     c: &'a Connection,
-    schema: &'a str,
-    limits: GraphLimits,
-    deadline: Instant,
-    text_left: usize,
+    schema: String,
+    read: GraphRead,
 }
 
 /// The parts of a unique index while its rows are read: (position, column; `None` = the
@@ -689,106 +899,64 @@ struct GraphRawLink {
 }
 
 impl<'a> GraphReader<'a> {
-    fn new(c: &'a Connection, schema: &'a str, limits: GraphLimits, deadline: Instant) -> Self {
+    fn new(c: &'a Connection, read: GraphRead) -> Self {
         Self {
             c,
-            schema,
-            limits,
-            deadline,
-            text_left: limits.text_bytes,
+            schema: read.schema().to_string(),
+            read,
         }
     }
 
-    fn too_large(&self, what: &str, max: usize) -> AppError {
-        AppError::new(
-            ErrorKind::Invalid,
-            format!(
-                "schema {} has more than {max} {what}; diagrams cannot show it",
-                self.schema
-            ),
-        )
-    }
-
-    /// Called before each statement and at each row. Nothing more is needed inside a
-    /// statement: none of them reads table data, a step only walks the schema SQLite
-    /// already holds in memory, and the wait on a file locked by another program is the
-    /// connection's busy timeout. A statement that would still hang is stopped by the
-    /// interrupt (`canceller()`), as for every other read of this driver.
-    fn check_time(&self) -> AppResult<()> {
-        if Instant::now() >= self.deadline {
-            return Err(AppError::new(
-                ErrorKind::Query,
-                format!(
-                    "reading schema {} took more than {} s",
-                    self.schema,
-                    self.limits.time.as_secs()
-                ),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Counts `bytes` of text against the limit, BEFORE they are allocated: an owned copy
-    /// read from the file ([`Self::keep`]), and every further copy this read or the
-    /// builder makes of one (the table's name in each link and key, a link's name, a key
-    /// spelled again). So what the read holds never passes the limit, whatever the file
-    /// repeats.
-    fn charge(&mut self, bytes: usize) -> AppResult<()> {
-        match self.text_left.checked_sub(bytes) {
-            Some(left) => {
-                self.text_left = left;
-                Ok(())
-            }
-            None => Err(self.too_large("bytes of names", self.limits.text_bytes)),
-        }
-    }
-
-    /// An owned copy of a name the graph keeps.
+    /// An owned copy of a name the graph keeps, charged first.
     fn keep(&mut self, v: ValueRef<'_>) -> AppResult<String> {
-        let text = graph_text(v);
-        self.charge(text.len())?;
-        Ok(text.into_owned())
+        self.read.keep(&graph_text(v))
     }
 
-    /// Runs `sql` and gives each row to `each`, which may keep text. More than `max` rows
-    /// is an error (`what` names them); the statement asks for one row more than `max`.
+    /// Runs `sql` and gives each row to `each`, which may keep text and counts what it
+    /// reads. The statement asks for one row more than `cap` allows; a row past it is
+    /// refused as one too many of `cap` (none should come: `each` counts first).
     fn rows<P: rusqlite::Params>(
         &mut self,
         sql: &str,
         params: P,
-        what: &str,
-        max: usize,
+        cap: GraphCap,
         mut each: impl FnMut(&mut Self, &rusqlite::Row<'_>) -> AppResult<()>,
     ) -> AppResult<()> {
-        self.check_time()?;
+        self.read.check_time()?;
         let c = self.c;
         let mut stmt = c.prepare(sql).map_err(map_err)?;
         let mut rows = stmt.query(params).map_err(map_err)?;
+        let max = self.read.limits().of(cap);
         let mut n = 0usize;
         while let Some(row) = rows.next().map_err(map_err)? {
             n += 1;
             if n > max {
-                return Err(self.too_large(what, max));
+                return Err(graph::too_large(&self.schema, cap, max));
             }
-            self.check_time()?;
+            self.read.check_time()?;
             each(self, row)?;
         }
         Ok(())
     }
 
-    /// `None`: no such schema. Else its number of tables.
+    /// `None`: no such schema. Else its number of tables, up to the cap + 1.
     fn count(&mut self) -> AppResult<Option<u64>> {
-        self.check_time()?;
+        self.read.check_time()?;
+        let limit = row_limit(self.read.limits().tables);
         let (known, tables): (i64, i64) = self
             .c
-            .query_row(GRAPH_COUNT_SQL, [self.schema], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row(
+                GRAPH_COUNT_SQL,
+                rusqlite::params![self.schema, limit],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .map_err(map_err)?;
         Ok((known > 0).then_some(tables.max(0) as u64))
     }
 
+    /// A column of a `pragma_table_xinfo` row from `at`, counted and its text charged.
     fn column(&mut self, row: &rusqlite::Row<'_>, at: usize) -> AppResult<GraphRawColumn> {
+        self.read.count(GraphCap::Columns, 1)?;
         Ok(GraphRawColumn {
             cid: row.get(at).map_err(map_err)?,
             name: self.keep(row.get_ref(at + 1).map_err(map_err)?)?,
@@ -802,14 +970,11 @@ impl<'a> GraphReader<'a> {
     /// module is not loaded): it stays in the graph without columns. A database error
     /// other than SQLITE_ERROR (interrupted, busy, I/O, corrupt, out of memory) fails
     /// the read, like `object_columns` for the catalog.
-    fn virtual_columns(
-        &mut self,
-        name: &str,
-        left: usize,
-    ) -> AppResult<Result<Vec<GraphRawColumn>, String>> {
-        self.check_time()?;
-        let (c, schema) = (self.c, self.schema);
-        let limit = (left as i64).saturating_add(1);
+    fn virtual_columns(&mut self, name: &str) -> AppResult<Result<Vec<GraphRawColumn>, String>> {
+        self.read.check_time()?;
+        let (c, schema) = (self.c, self.schema.clone());
+        let left = self.read.limits().columns - self.read.used(GraphCap::Columns);
+        let limit = row_limit(left);
         // Outer error: SQLite's; inner: this read's own (a limit).
         let read = (|| -> rusqlite::Result<AppResult<Vec<GraphRawColumn>>> {
             let mut stmt = c.prepare(GRAPH_VIRTUAL_COLUMNS_SQL)?;
@@ -825,9 +990,6 @@ impl<'a> GraphReader<'a> {
         })();
         match read {
             Ok(Err(e)) => Err(e),
-            Ok(Ok(columns)) if columns.len() > left => {
-                Err(self.too_large("columns", self.limits.columns))
-            }
             Ok(Ok(columns)) => Ok(Ok(columns)),
             Err(rusqlite::Error::SqliteFailure(f, msg))
                 if f.extended_code & 0xff != rusqlite::ffi::SQLITE_ERROR =>
@@ -838,18 +1000,18 @@ impl<'a> GraphReader<'a> {
         }
     }
 
-    /// The whole graph, after [`Self::count`] passed the table limit.
+    /// The whole graph, after [`Self::count`] passed the table limit. Counts as every
+    /// engine does: columns, then key columns (primary and unique), then foreign keys and
+    /// their columns.
     fn graph(&mut self) -> AppResult<SchemaGraph> {
-        let schema = self.schema;
-        let limits = self.limits;
-        let row_limit = |max: usize| (max as i64).saturating_add(1);
+        let schema = self.schema.clone();
+        let limits = *self.read.limits();
 
         let mut tables: Vec<GraphRawTable> = Vec::new();
         self.rows(
             GRAPH_TABLES_SQL,
             rusqlite::params![schema, row_limit(limits.tables)],
-            "tables",
-            limits.tables,
+            GraphCap::Tables,
             |r, row| {
                 let name = r.keep(row.get_ref(0).map_err(map_err)?)?;
                 let is_virtual = graph_text(row.get_ref(1).map_err(map_err)?) == "virtual";
@@ -874,29 +1036,24 @@ impl<'a> GraphReader<'a> {
             Ok(by_name.get(&*name).copied())
         };
 
-        let mut columns = 0usize;
         self.rows(
             GRAPH_COLUMNS_SQL,
             rusqlite::params![schema, row_limit(limits.columns)],
-            "columns",
-            limits.columns,
+            GraphCap::Columns,
             |r, row| {
-                columns += 1;
-                if let Some(i) = at(row)? {
-                    tables[i].columns.push(r.column(row, 1)?);
+                match at(row)? {
+                    Some(i) => tables[i].columns.push(r.column(row, 1)?),
+                    None => r.read.count(GraphCap::Columns, 1)?,
                 }
                 Ok(())
             },
         )?;
         let mut notes = Vec::new();
         for t in tables.iter_mut().filter(|t| t.is_virtual) {
-            match self.virtual_columns(&t.name, limits.columns - columns)? {
-                Ok(read) => {
-                    columns += read.len();
-                    t.columns = read;
-                }
+            match self.virtual_columns(&t.name)? {
+                Ok(read) => t.columns = read,
                 Err(message) => {
-                    self.charge(t.name.len() + message.len())?;
+                    self.read.charge(t.name.len() + message.len())?;
                     notes.push(GraphNote::ColumnsUnreadable {
                         table: t.name.to_string(),
                         message,
@@ -904,15 +1061,22 @@ impl<'a> GraphReader<'a> {
                 }
             }
         }
+        // The primary keys are key columns too (here they come with the columns).
+        let pk_columns = tables
+            .iter()
+            .flat_map(|t| &t.columns)
+            .filter(|c| c.pk > 0)
+            .count();
+        self.read.count(GraphCap::KeyColumns, pk_columns)?;
 
         // (table, index of the table's list).
         let mut keys: BTreeMap<(usize, i64), GraphRawKey> = BTreeMap::new();
         self.rows(
             GRAPH_KEYS_SQL,
-            rusqlite::params![schema, row_limit(limits.key_parts)],
-            "unique key columns",
-            limits.key_parts,
+            rusqlite::params![schema, row_limit(limits.key_columns)],
+            GraphCap::KeyColumns,
             |r, row| {
+                r.read.count(GraphCap::KeyColumns, 1)?;
                 let Some(i) = at(row)? else { return Ok(()) };
                 let index: i64 = row.get(1).map_err(map_err)?;
                 let seqno: i64 = row.get(2).map_err(map_err)?;
@@ -929,19 +1093,23 @@ impl<'a> GraphReader<'a> {
         let mut links: BTreeMap<(usize, i64), GraphRawLink> = BTreeMap::new();
         self.rows(
             GRAPH_LINKS_SQL,
-            rusqlite::params![schema, row_limit(limits.link_parts)],
-            "foreign key columns",
-            limits.link_parts,
+            rusqlite::params![schema, row_limit(limits.link_columns)],
+            GraphCap::LinkColumns,
             |r, row| {
-                let Some(i) = at(row)? else { return Ok(()) };
                 let id: i64 = row.get(1).map_err(map_err)?;
+                let key = at(row)?.map(|i| (i, id));
+                if key.is_none_or(|k| !links.contains_key(&k)) {
+                    r.read.count(GraphCap::Links, 1)?;
+                }
+                r.read.count(GraphCap::LinkColumns, 1)?;
+                let Some(key) = key else { return Ok(()) };
                 let seq: i64 = row.get(2).map_err(map_err)?;
                 let from = r.keep(row.get_ref(4).map_err(map_err)?)?;
                 let to = match row.get_ref(5).map_err(map_err)? {
                     ValueRef::Null => None,
                     v => Some(r.keep(v)?),
                 };
-                let link = match links.entry((i, id)) {
+                let link = match links.entry(key) {
                     Entry::Occupied(e) => e.into_mut(),
                     Entry::Vacant(e) => e.insert(GraphRawLink {
                         ref_table: r.keep(row.get_ref(3).map_err(map_err)?)?,
@@ -954,30 +1122,17 @@ impl<'a> GraphReader<'a> {
                 Ok(())
             },
         )?;
-        self.check_time()?;
+        self.read.check_time()?;
 
-        // From here on names are only copied: each copy is charged before it is made.
-        let bytes = |names: &[String]| names.iter().map(String::len).sum::<usize>();
-        // The longest primary key: what a reference written without columns may copy.
-        let longest_key = tables
-            .iter()
-            .map(|t| {
-                let key = t.columns.iter().filter(|c| c.pk > 0);
-                key.map(|c| c.name.len()).sum::<usize>()
-            })
-            .max()
-            .unwrap_or(0);
-
+        // From here on names are only copied: each copy is charged before it is made, by
+        // this reader for its own and by the builder for the builder's.
         // Identifiers compare without ASCII case in SQLite: a reference written in
         // another case than its table resolves.
-        let mut b = GraphBuilder::new(schema, true);
+        let mut b = GraphBuilder::new(&mut self.read, true);
         for ((i, _), mut parts) in keys {
             parts.sort_by_key(|p| p.0);
             if let Some(columns) = parts.into_iter().map(|p| p.1).collect::<Option<Vec<_>>>() {
-                // The builder holds the table's name with each key, and spells the key
-                // again as the table does.
-                self.charge(tables[i].name.len() + bytes(&columns))?;
-                b.key(&tables[i].name, false, columns);
+                b.key(&tables[i].name, false, columns)?;
             }
         }
         for ((i, _), mut l) in links {
@@ -994,15 +1149,13 @@ impl<'a> GraphReader<'a> {
             // SQLite keeps no name for a foreign key: `<table>_<columns>_fkey`, as in
             // `table_info`. Each link holds its table's name twice (`table` and this
             // name), which a long name with many foreign keys multiplies.
-            let name_len = table.len() + 1 + bytes(&columns) + columns.len().saturating_sub(1) + 5;
-            self.charge(table.len() + name_len)?;
-            // `REFERENCES parent` without columns: left empty, the builder copies the
-            // parent's primary key (unknown when the parent does not exist).
-            if implicit {
-                self.charge(longest_key)?;
-            }
+            let name_len =
+                table.len() + 1 + text_bytes(&columns) + columns.len().saturating_sub(1) + 5;
+            b.read().charge(table.len() + name_len)?;
             let name = format!("{table}_{}_fkey", columns.join("_"));
             debug_assert_eq!(name.len(), name_len);
+            // `REFERENCES parent` without columns: left empty, the builder copies the
+            // parent's primary key (unknown when the parent does not exist).
             b.link(GraphLink {
                 name,
                 table: table.to_string(),
@@ -1013,7 +1166,7 @@ impl<'a> GraphReader<'a> {
                 ref_columns,
                 on_update: l.on_update,
                 on_delete: l.on_delete,
-            });
+            })?;
         }
         for mut t in tables {
             t.columns.sort_by_key(|c| c.cid);
@@ -1024,15 +1177,10 @@ impl<'a> GraphReader<'a> {
                 .map(|c| (c.pk, c.name.as_str()))
                 .collect();
             pk.sort();
-            // The graph's own copy of the table's name; the key's copy of its columns,
-            // and what the builder holds with a key (as above).
-            let key_bytes: usize = pk.iter().map(|(_, n)| n.len()).sum();
-            self.charge(t.name.len())?;
-            if !pk.is_empty() {
-                self.charge(t.name.len() + 2 * key_bytes)?;
-            }
+            // This reader's copy of the key's columns (the builder charges its own).
+            b.read().charge(pk.iter().map(|(_, n)| n.len()).sum())?;
             let primary_key: Vec<String> = pk.into_iter().map(|(_, n)| n.to_string()).collect();
-            b.table(&t.name);
+            b.table(&t.name)?;
             // As in `table_info`: `INTEGER PRIMARY KEY` on a rowid table is the rowid
             // (never NULL), and WITHOUT ROWID tables enforce NOT NULL on their key.
             let rowid_alias = !t.is_virtual && !t.without_rowid && primary_key.len() == 1;
@@ -1047,23 +1195,33 @@ impl<'a> GraphReader<'a> {
                         type_name: c.type_name,
                         nullable: !not_null,
                     },
-                );
+                )?;
             }
             if !primary_key.is_empty() {
-                b.key(&t.name, true, primary_key);
+                b.key(&t.name, true, primary_key)?;
             }
         }
         for n in notes {
             b.note(n);
         }
-        Ok(b.finish())
+        b.finish()
     }
+}
+
+/// The row limit a statement gets to tell `max` rows from more.
+fn row_limit(max: usize) -> i64 {
+    i64::try_from(GraphLimits::rows_past(max)).unwrap_or(i64::MAX)
 }
 
 #[async_trait]
 impl SessionBase for SqliteSession {
     fn server_version(&self) -> String {
         self.version.clone()
+    }
+
+    /// A local file: no network, nothing to encrypt.
+    fn tls_state(&self) -> super::tls::TlsState {
+        super::tls::TlsState::NotApplicable
     }
 
     async fn list_schemas(&self) -> AppResult<Vec<String>> {
@@ -1144,7 +1302,7 @@ impl SessionBase for SqliteSession {
             Ok(())
         })
         .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+        .map_err(AppError::from)?
     }
 
     async fn catalog(&self, schema: Option<&str>) -> AppResult<Catalog> {
@@ -1187,6 +1345,78 @@ impl SessionBase for SqliteSession {
     }
 }
 
+mod structure;
+
+impl SqliteSession {
+    /// `Session::apply_ddl` ([`structure::apply`]) on one hold of the connection; a
+    /// transaction or a setting that could not be put back closes the connection (the
+    /// session is then lost).
+    async fn run_ddl(
+        &self,
+        ctx: &super::ddl::DdlContext,
+        plan: &super::ddl::DdlPlan,
+        cancel: &StatementCancel,
+    ) -> AppResult<super::ddl::StructureOutcome> {
+        let (ctx, plan, cancel) = (ctx.clone(), plan.clone(), cancel.clone());
+        let file = self.file.clone();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut held = conn
+                .lock()
+                .map_err(|_| AppError::new(ErrorKind::ConnectionLost, "connection poisoned"))?;
+            let Some(c) = held.as_ref() else {
+                return Err(AppError::new(ErrorKind::ConnectionLost, "session closed"));
+            };
+            // The file identity is read again under the write lock, inside (#790).
+            let (out, close) = structure::apply(c, &ctx, &plan, &file, &cancel);
+            if close {
+                drop(held.take());
+            }
+            out
+        })
+        .await
+        // A panic inside the commit: whether COMMIT ran is unknown (see `apply_checked`).
+        .map_err(|_| AppError::new(ErrorKind::Connection, dml::COMMIT_INTERRUPTED))?
+    }
+
+    /// `Session::apply_probed`, and with a `guard` `Session::apply_guarded` ([`apply_tx`]).
+    async fn apply_checked(
+        &self,
+        stmts: &[Statement],
+        expect_one: &[bool],
+        probes: &[Option<Statement>],
+        guard: Option<&dml::TableGuard>,
+    ) -> AppResult<ApplyOutcome> {
+        dml::check_apply_args(stmts, expect_one)?;
+        let (stmts, expect_one, probes) = (stmts.to_vec(), expect_one.to_vec(), probes.to_vec());
+        let guard = guard.cloned();
+        let file = self.file.clone();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut held = conn
+                .lock()
+                .map_err(|_| AppError::new(ErrorKind::ConnectionLost, "connection poisoned"))?;
+            let Some(c) = held.as_ref() else {
+                return Err(AppError::new(ErrorKind::ConnectionLost, "session closed"));
+            };
+            let out = apply_tx(c, &stmts, &expect_one, &probes, guard.as_ref().map(|g| (g, file.as_path())));
+            // Still inside the transaction (the ROLLBACK failed): close the connection,
+            // which rolls it back, rather than leave it open on the session.
+            if !c.is_autocommit() {
+                drop(held.take());
+            }
+            out
+        })
+        .await
+        // The task panicked (or was stopped) somewhere in the transaction: whether the
+        // COMMIT ran is unknown, the commit-failure model's `Connection` /
+        // `COMMIT_INTERRUPTED`, never "failed, nothing written". The connection's lock is
+        // poisoned by the panic: every later call on this session is `ConnectionLost`, and
+        // dropping the session rolls back a transaction still open.
+        .map_err(|_| AppError::new(ErrorKind::Connection, dml::COMMIT_INTERRUPTED))?
+    }
+}
+
 #[async_trait]
 impl Session for SqliteSession {
     fn dialect(&self) -> Dialect {
@@ -1226,33 +1456,78 @@ impl Session for SqliteSession {
     }
 
     async fn apply(&self, stmts: &[Statement], expect_one: &[bool]) -> AppResult<ApplyOutcome> {
-        dml::check_apply_args(stmts, expect_one)?;
-        let (stmts, expect_one) = (stmts.to_vec(), expect_one.to_vec());
-        let conn = self.conn.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut guard = conn
-                .lock()
-                .map_err(|_| AppError::new(ErrorKind::ConnectionLost, "connection poisoned"))?;
-            let Some(c) = guard.as_ref() else {
-                return Err(AppError::new(ErrorKind::ConnectionLost, "session closed"));
-            };
-            let out = apply_tx(c, &stmts, &expect_one);
-            // Still inside the transaction (the ROLLBACK failed): close the connection,
-            // which rolls it back, rather than leave it open on the session.
-            if !c.is_autocommit() {
-                drop(guard.take());
-            }
-            out
-        })
-        .await
-        .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+        self.apply_probed(stmts, expect_one, &[]).await
+    }
+
+    async fn apply_probed(
+        &self,
+        stmts: &[Statement],
+        expect_one: &[bool],
+        probes: &[Option<Statement>],
+    ) -> AppResult<ApplyOutcome> {
+        self.apply_checked(stmts, expect_one, probes, None).await
+    }
+
+    async fn apply_guarded(
+        &self,
+        stmts: &[Statement],
+        expect_one: &[bool],
+        probes: &[Option<Statement>],
+        guard: &dml::TableGuard,
+    ) -> AppResult<ApplyOutcome> {
+        self.apply_checked(stmts, expect_one, probes, Some(guard))
+            .await
     }
 
     async fn table_info(&self, obj: &ObjectRef) -> AppResult<TableInfo> {
         let schema = obj.schema.clone().unwrap_or_else(|| "main".into());
         let name = obj.name.clone();
-        self.with_conn(move |c| table_info_of(c, &schema, &name))
+        let mut info = self
+            .with_conn(move |c| table_info_of(c, &schema, &name))
+            .await?;
+        info.identity = info
+            .identity
+            .map(|table| dml::bind_server(self.server.as_deref(), &table));
+        Ok(info)
+    }
+
+    fn server_identity(&self) -> Option<&str> {
+        self.server.as_deref()
+    }
+
+    async fn ddl_context(&self, obj: &ObjectRef) -> AppResult<super::ddl::DdlContext> {
+        if !self.structure_editing {
+            return Err(super::ddl::not_available());
+        }
+        let schema = obj.schema.clone().unwrap_or_else(|| "main".into());
+        let name = obj.name.clone();
+        let server = self.server.clone();
+        self.with_conn(move |c| structure::context_of(c, &schema, &name, server.as_deref()))
             .await
+    }
+
+    async fn apply_ddl_cancellable(
+        &self,
+        ctx: &super::ddl::DdlContext,
+        plan: &super::ddl::DdlPlan,
+        cancel: &StatementCancel,
+    ) -> AppResult<super::ddl::StructureOutcome> {
+        if !self.structure_editing {
+            return Err(super::ddl::not_available());
+        }
+        self.run_ddl(ctx, plan, cancel).await
+    }
+
+    async fn table_identity(&self, obj: &ObjectRef) -> AppResult<Option<String>> {
+        let schema = obj.schema.clone().unwrap_or_else(|| "main".into());
+        let name = obj.name.clone();
+        let table = self
+            .with_conn(move |c| {
+                object_of(c, &schema, &name)?;
+                identity(c, &schema)
+            })
+            .await?;
+        Ok(Some(dml::bind_server(self.server.as_deref(), &table)))
     }
 
     async fn table_ddl(&self, obj: &ObjectRef) -> AppResult<String> {
@@ -1305,12 +1580,22 @@ impl Session for SqliteSession {
         self.stream_with(stmt, out).await
     }
 
-    /// Two blocking calls: the schema and its number of tables, checked against the cap
-    /// here (`graph::max_graph_tables` belongs to the calling thread), then everything
-    /// else. An interrupt (`canceller()`) ends the statement in flight as `Cancelled`.
+    /// Two blocking calls: the schema and its number of tables, then everything else. An
+    /// interrupt (`canceller()`) ends the statement in flight as `Cancelled`.
     async fn schema_graph(&self, schema: Option<&str>) -> AppResult<SchemaGraph> {
-        self.schema_graph_within(schema.unwrap_or("main"), GraphLimits::current())
-            .await
+        let mut read = GraphRead::new(GraphLimits::DEFAULT);
+        self.read_schema_graph(schema, &mut read).await
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    async fn schema_graph_limited(
+        &self,
+        schema: Option<&str>,
+        limits: GraphLimits,
+    ) -> (AppResult<SchemaGraph>, usize) {
+        let mut read = GraphRead::new(limits);
+        let graph = self.read_schema_graph(schema, &mut read).await;
+        (graph, read.name_bytes())
     }
 
     async fn insert_batches(
@@ -1327,21 +1612,34 @@ impl Session for SqliteSession {
 }
 
 impl SqliteSession {
-    async fn schema_graph_within(
+    /// `Session::schema_graph` under `read` (`None` reads `main`). The read goes to each
+    /// blocking call and back, so what it used is known whatever the outcome.
+    async fn read_schema_graph(
         &self,
-        schema: &str,
-        limits: GraphLimits,
+        schema: Option<&str>,
+        read: &mut GraphRead,
     ) -> AppResult<SchemaGraph> {
-        let deadline = Instant::now() + limits.time;
-        let name = schema.to_string();
-        let tables = self
-            .with_conn(move |c| GraphReader::new(c, &name, limits, deadline).count())
-            .await?
-            .ok_or_else(|| schema_not_found(schema))?;
-        check_table_count(schema, tables)?;
-        let name = schema.to_string();
-        self.with_conn(move |c| GraphReader::new(c, &name, limits, deadline).graph())
-            .await
+        let schema = schema.unwrap_or("main");
+        read.set_schema(schema);
+        let mut taken = std::mem::replace(read, GraphRead::new(*read.limits()));
+        let (count, back) = self
+            .with_conn(move |c| {
+                let mut r = GraphReader::new(c, taken);
+                Ok((r.count(), r.read))
+            })
+            .await?;
+        *read = back;
+        let tables = count?.ok_or_else(|| schema_not_found(schema))?;
+        read.count_tables(tables)?;
+        taken = std::mem::replace(read, GraphRead::new(*read.limits()));
+        let (graph, back) = self
+            .with_conn(move |c| {
+                let mut r = GraphReader::new(c, taken);
+                Ok((r.graph(), r.read))
+            })
+            .await?;
+        *read = back;
+        graph
     }
 }
 
@@ -1364,11 +1662,21 @@ mod stream {
     use crate::error::{AppError, AppResult, ErrorKind};
     use crate::value::{CellValue, bytes_whole};
 
-    /// A value for a file: text whole and every byte of a blob.
-    fn whole_cell(v: ValueRef<'_>) -> CellValue {
+    /// A value for a file: text whole and every byte of a blob. Text that is not valid
+    /// UTF-8 (SQLite stores whatever bytes it was given) is refused, naming the column and
+    /// never the value: every format would otherwise write U+FFFD for it, a silent change
+    /// of the data (an SQL file could not replay it as text either).
+    fn whole_cell(v: ValueRef<'_>, column: &str) -> AppResult<CellValue> {
         match v {
-            ValueRef::Blob(b) => bytes_whole(b),
-            v => cell(v, true),
+            ValueRef::Blob(b) => Ok(bytes_whole(b)),
+            ValueRef::Text(t) if std::str::from_utf8(t).is_err() => Err(AppError::new(
+                ErrorKind::Invalid,
+                format!(
+                    "column {column} holds text that is not valid UTF-8: the export would \
+                     change it, so it was stopped"
+                ),
+            )),
+            v => Ok(cell(v, true)),
         }
     }
 
@@ -1386,7 +1694,6 @@ mod stream {
         }
         let columns: Vec<ColumnMeta> = prepared
             .columns()
-            .iter()
             .map(|c| ColumnMeta {
                 name: c.name().to_string(),
                 type_name: c.decl_type().unwrap_or("").to_string(),
@@ -1394,15 +1701,16 @@ mod stream {
             .collect();
         let n = columns.len();
         let send = |batch: RowBatch| out.blocking_send(batch).map_err(|_| stream_cancelled());
-        send(RowBatch::Columns(columns))?;
+        send(RowBatch::Columns(columns.clone()))?;
         let mut buf = RowBuffer::default();
         let mut rows = prepared
             .query(rusqlite::params_from_iter(stmt.params.iter()))
             .map_err(map_err)?;
         while let Some(row) = rows.next().map_err(map_err)? {
             let mut cells = Vec::with_capacity(n);
-            for i in 0..n {
-                cells.push(whole_cell(row.get_ref(i).map_err(map_err)?));
+            for (i, column) in columns.iter().enumerate() {
+                let value = row.get_ref(i).map_err(map_err)?;
+                cells.push(whole_cell(value, &column.name)?);
             }
             if let Some(batch) = buf.push(cells) {
                 send(batch)?;
@@ -1419,6 +1727,38 @@ mod stream {
             refuse_unless_read(Dialect::Sqlite, &stmt.sql)?;
             let stmt = stmt.clone();
             self.with_conn(move |c| stream_on(c, &stmt, &out)).await
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn run(sql: &str) -> AppResult<u64> {
+            let c = Connection::open_in_memory().unwrap();
+            c.execute_batch(
+                "CREATE TABLE t (id INTEGER, body TEXT);\
+                 INSERT INTO t VALUES (1, 'ok'), (2, CAST(X'C328' AS TEXT)), (3, 'after');",
+            )
+            .unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            let stmt = Statement {
+                sql: sql.into(),
+                params: vec![],
+            };
+            let n = stream_on(&c, &stmt, &RowSender::from(tx));
+            while rx.try_recv().is_ok() {}
+            n
+        }
+
+        #[test]
+        fn text_that_is_not_utf8_stops_the_export() {
+            // Control: the same table without the bad row streams whole.
+            assert_eq!(run("SELECT * FROM t WHERE id <> 2").unwrap(), 2);
+            let e = run("SELECT * FROM t").unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Invalid);
+            assert!(e.message.contains("column body"), "{}", e.message);
+            assert!(e.message.contains("UTF-8"), "{}", e.message);
         }
     }
 }
@@ -1632,7 +1972,7 @@ mod bulk {
             drop(exec);
             let served = worker
                 .await
-                .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?;
+                .map_err(AppError::from)?;
             match (out, served) {
                 // The connection was closed or poisoned: nothing ran.
                 (Err(_), Err(e)) => Err(e),
@@ -1645,6 +1985,56 @@ mod bulk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The probe of [`reading_the_file_identity_keeps_the_write_lock`], run in ANOTHER
+    /// process (POSIX locks are per process: a connection of the same process is kept out
+    /// by SQLite's own bookkeeping, never by the file lock): prints whether it could write
+    /// the database named by `TABLEMAX_LOCK_PROBE`. Does nothing without it.
+    #[test]
+    #[ignore = "run by reading_the_file_identity_keeps_the_write_lock in a child process"]
+    fn lock_probe() {
+        let Some(path) = std::env::var_os("TABLEMAX_LOCK_PROBE") else {
+            return;
+        };
+        let c = Connection::open(path).unwrap();
+        c.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let wrote = c.execute_batch("INSERT INTO t VALUES (2)").is_ok();
+        println!("LOCK-PROBE:{}", if wrote { "WROTE" } else { "BLOCKED" });
+    }
+
+    /// Whether another process can write `path` now ([`lock_probe`]).
+    fn another_process_writes(path: &Path) -> bool {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "driver::sqlite::tests::lock_probe", "--ignored", "--nocapture"])
+            .env("TABLEMAX_LOCK_PROBE", path)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("LOCK-PROBE:"), "the probe did not run: {text}");
+        text.contains("LOCK-PROBE:WROTE")
+    }
+
+    /// #790: reading a file's identity never releases this process's locks on it. On Unix,
+    /// closing any descriptor of a file drops every POSIX lock the process holds on it
+    /// (SQLite's own included, "How To Corrupt An SQLite Database File" §2.2): the write
+    /// lock `BEGIN IMMEDIATE` holds (rollback journal, the default) must still keep another
+    /// process out after the identity was read, at open and inside the commit.
+    #[test]
+    fn reading_the_file_identity_keeps_the_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock.db");
+        let a = Connection::open(&path).unwrap();
+        a.execute_batch("PRAGMA journal_mode = DELETE; CREATE TABLE t (v int);")
+            .unwrap();
+        a.execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (1);").unwrap();
+        assert!(!another_process_writes(&path), "the write lock is not held to begin with");
+        let first = file_identity(&path);
+        assert!(first.is_some());
+        assert_eq!(file_identity(&path), first);
+        assert!(!another_process_writes(&path), "reading the identity released the write lock");
+        a.execute_batch("COMMIT").unwrap();
+        assert!(another_process_writes(&path), "the probe cannot write at all");
+    }
 
     fn names(cols: Vec<CatalogColumn>) -> Vec<String> {
         cols.into_iter().map(|c| c.name).collect()
@@ -1705,8 +2095,15 @@ mod tests {
 
     // ---- schema graph ----
 
+    /// A read of `main` under `limits`, starting now.
+    fn read_of(limits: GraphLimits) -> GraphRead {
+        let mut read = GraphRead::new(limits);
+        read.set_schema("main");
+        read
+    }
+
     fn graph_of(c: &Connection, limits: GraphLimits) -> AppResult<SchemaGraph> {
-        let mut r = GraphReader::new(c, "main", limits, Instant::now() + limits.time);
+        let mut r = GraphReader::new(c, read_of(limits));
         r.count()?;
         r.graph()
     }
@@ -1760,27 +2157,46 @@ mod tests {
     #[test]
     fn graph_limits_refuse_instead_of_truncating() {
         let c = graph_db();
-        let all = GraphLimits::current();
-        let g = graph_of(&c, all).unwrap();
+        let all = GraphLimits::DEFAULT;
+        let mut r = GraphReader::new(&c, read_of(all));
+        r.count().unwrap();
+        let g = r.graph().unwrap();
         // p, q, the virtual table and its five shadow tables.
         assert_eq!(g.tables.len(), 8);
         assert_eq!((g.links.len(), g.notes.len()), (1, 0));
-        // Exactly what the schema holds passes.
-        let columns: usize = g.tables.iter().map(|t| t.columns.len()).sum();
         let of_ft = g.tables.iter().find(|t| t.name == "ft").unwrap();
         assert_eq!(of_ft.columns.len(), 2);
-        let exact = GraphLimits {
-            columns,
-            key_parts: 2,
-            link_parts: 2,
-            tables: 8,
-            ..all
-        };
+        // What the schema holds, as the read counted it: every column (the virtual
+        // table's too), every key column (primary keys and `UNIQUE (a, b)`), one foreign
+        // key of two columns.
+        let columns: usize = g.tables.iter().map(|t| t.columns.len()).sum();
+        let pk: usize = g.tables.iter().map(|t| t.primary_key.len()).sum();
+        let used = |cap| r.read.used(cap);
+        assert_eq!(used(GraphCap::Columns), columns);
+        assert_eq!(used(GraphCap::KeyColumns), pk + 2);
+        assert_eq!((used(GraphCap::Links), used(GraphCap::LinkColumns)), (1, 2));
+        // Exactly that passes; one less of any is refused, never cut.
+        let mut exact = all;
+        for cap in [
+            GraphCap::Columns,
+            GraphCap::KeyColumns,
+            GraphCap::Links,
+            GraphCap::LinkColumns,
+        ] {
+            match cap {
+                GraphCap::Columns => exact.columns = used(cap),
+                GraphCap::KeyColumns => exact.key_columns = used(cap),
+                GraphCap::Links => exact.links = used(cap),
+                _ => exact.link_columns = used(cap),
+            }
+        }
+        exact.tables = 8;
+        exact.name_bytes = r.read.name_bytes();
         assert_eq!(graph_of(&c, exact).unwrap(), g);
         let refused = |limits: GraphLimits, what: &str| {
             let e = graph_of(&c, limits).unwrap_err();
             assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
-            assert!(e.message.contains(what), "{}", e.message);
+            assert!(e.message.contains(what), "{what}: {}", e.message);
         };
         // One short: the ordinary tables (one grouped statement) fit, the virtual
         // table's columns, read after them, count too.
@@ -1788,40 +2204,59 @@ mod tests {
         refused(
             GraphLimits {
                 columns: short,
-                ..all
+                ..exact
             },
-            &format!("more than {short} columns"),
-        );
-        refused(GraphLimits { columns: 5, ..all }, "more than 5 columns");
-        refused(
-            GraphLimits {
-                key_parts: 1,
-                ..all
-            },
-            "more than 1 unique key columns",
+            &format!("more than {short} columns;"),
         );
         refused(
             GraphLimits {
-                link_parts: 1,
-                ..all
+                columns: 5,
+                ..exact
             },
-            "more than 1 foreign key columns",
+            "more than 5 columns;",
         );
-        refused(GraphLimits { tables: 7, ..all }, "more than 7 tables");
+        let short = exact.key_columns - 1;
         refused(
             GraphLimits {
-                text_bytes: 40,
-                ..all
+                key_columns: short,
+                ..exact
             },
-            "bytes of names",
+            &format!("more than {short} key columns;"),
+        );
+        // Fewer than the primary keys alone: refused before the unique keys are read.
+        refused(
+            GraphLimits {
+                key_columns: 1,
+                ..exact
+            },
+            "more than 1 key columns;",
+        );
+        refused(
+            GraphLimits { links: 0, ..exact },
+            "more than 0 foreign keys;",
+        );
+        refused(
+            GraphLimits {
+                link_columns: 1,
+                ..exact
+            },
+            "more than 1 foreign key columns;",
+        );
+        refused(GraphLimits { tables: 7, ..exact }, "more than 7 tables;");
+        refused(
+            GraphLimits {
+                name_bytes: exact.name_bytes - 1,
+                ..exact
+            },
+            "bytes of names;",
         );
     }
 
     /// The graph of `c` under `limits`, and the bytes of text the read charged.
     fn charged_graph(c: &Connection, limits: GraphLimits) -> (AppResult<SchemaGraph>, usize) {
-        let mut r = GraphReader::new(c, "main", limits, Instant::now() + limits.time);
+        let mut r = GraphReader::new(c, read_of(limits));
         let g = r.count().and_then(|_| r.graph());
-        (g, limits.text_bytes - r.text_left)
+        (g, r.read.name_bytes())
     }
 
     /// Bytes of every name and type a graph holds.
@@ -1900,7 +2335,7 @@ mod tests {
     /// charge that the limit refuses.
     #[test]
     fn graph_charges_every_copy_of_a_name() {
-        let all = GraphLimits::current();
+        let all = GraphLimits::DEFAULT;
         let (_dir, repeated) = repeated_name_db(4096, 100);
         for c in [&graph_db(), &repeated] {
             let (g, charged) = charged_graph(c, all);
@@ -1912,13 +2347,13 @@ mod tests {
             );
             // Exactly the charge passes, one byte less is refused.
             let fits = GraphLimits {
-                text_bytes: charged,
+                name_bytes: charged,
                 ..all
             };
             let (again, same) = charged_graph(c, fits);
             assert_eq!((again.unwrap(), same), (g, charged));
             let short = GraphLimits {
-                text_bytes: charged - 1,
+                name_bytes: charged - 1,
                 ..all
             };
             let (refused, held) = charged_graph(c, short);
@@ -1946,25 +2381,25 @@ mod tests {
     #[test]
     fn graph_refuses_a_name_repeated_by_a_thousand_links() {
         let (_dir, c) = repeated_name_db(64 << 10, 1000);
-        let all = GraphLimits::current();
+        let all = GraphLimits::DEFAULT;
         let (refused, held) = charged_graph(&c, all);
         let e = refused.unwrap_err();
         assert_eq!(e.kind, ErrorKind::Invalid, "{}", e.message);
         assert_eq!(
             e.message,
-            "schema main has more than 33554432 bytes of names; diagrams cannot show it"
+            "schema main has more than 33554432 bytes of names; diagrams show up to 33554432"
         );
-        assert!(held <= all.text_bytes, "{held}");
+        assert!(held <= all.name_bytes, "{held}");
         // What it would take: more than the limit, less than the sum of what is charged.
         let room = GraphLimits {
-            text_bytes: 1 << 30,
+            name_bytes: 1 << 30,
             ..all
         };
         let (g, charged) = charged_graph(&c, room);
         let wanted = graph_bytes(&g.unwrap());
         assert!(wanted > 2 * 1000 * (64 << 10), "{wanted}");
         assert!(
-            charged >= wanted && wanted > all.text_bytes,
+            charged >= wanted && wanted > all.name_bytes,
             "{charged} {wanted}"
         );
     }
@@ -1973,26 +2408,21 @@ mod tests {
     fn graph_read_stops_at_its_deadline() {
         let c = graph_db();
         let limits = GraphLimits {
-            time: Duration::ZERO,
-            ..GraphLimits::current()
+            time: std::time::Duration::ZERO,
+            ..GraphLimits::DEFAULT
         };
-        let deadline = Instant::now();
-        let e = GraphReader::new(&c, "main", limits, deadline)
-            .count()
-            .unwrap_err();
+        let e = GraphReader::new(&c, read_of(limits)).count().unwrap_err();
         assert_eq!(e.kind, ErrorKind::Query, "{}", e.message);
-        assert!(e.message.contains("took more than 0 s"), "{}", e.message);
-        let e = GraphReader::new(&c, "main", limits, deadline)
-            .graph()
-            .unwrap_err();
+        assert_eq!(e.message, "reading schema main timed out");
+        let e = GraphReader::new(&c, read_of(limits)).graph().unwrap_err();
         assert_eq!(e.kind, ErrorKind::Query, "{}", e.message);
         // Nothing is left open on the connection.
         assert!(c.is_autocommit());
-        assert!(graph_of(&c, GraphLimits::current()).is_ok());
+        assert!(graph_of(&c, GraphLimits::DEFAULT).is_ok());
         // Checked before each statement, not only at a row: a schema without a single
         // table, whose statements return no row, stops as well.
         let empty = Connection::open_in_memory().unwrap();
-        let e = GraphReader::new(&empty, "main", limits, deadline)
+        let e = GraphReader::new(&empty, read_of(limits))
             .graph()
             .unwrap_err();
         assert_eq!(e.kind, ErrorKind::Query, "{}", e.message);
@@ -2001,20 +2431,20 @@ mod tests {
     #[test]
     fn graph_read_is_interrupted_and_leaves_nothing_open() {
         let c = graph_db();
-        let all = GraphLimits::current();
+        let all = GraphLimits::DEFAULT;
         {
             // While a statement runs, an interrupt also ends the ones started after it.
             let mut running = c.prepare("SELECT 1 UNION ALL SELECT 2").unwrap();
             let mut rows = running.query([]).unwrap();
             rows.next().unwrap();
             c.get_interrupt_handle().interrupt();
-            let mut r = GraphReader::new(&c, "main", all, Instant::now() + all.time);
+            let mut r = GraphReader::new(&c, read_of(all));
             let e = r.count().unwrap_err();
             assert_eq!(e.kind, ErrorKind::Cancelled, "{}", e.message);
             let e = r.graph().unwrap_err();
             assert_eq!(e.kind, ErrorKind::Cancelled, "{}", e.message);
             // Not swallowed as "this virtual table cannot be read" either.
-            let e = r.virtual_columns("ft", 100).unwrap_err();
+            let e = r.virtual_columns("ft").unwrap_err();
             assert_eq!(e.kind, ErrorKind::Cancelled, "{}", e.message);
         }
         assert!(c.is_autocommit());

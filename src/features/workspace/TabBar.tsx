@@ -35,7 +35,8 @@ const S = strings.workspace;
 const focusRing = "outline-none focus-visible:focus-ring";
 /** Tab capsules and the rename field fill the bar's height: the ring goes inside them. */
 const focusRingInset = "outline-none focus-visible:focus-ring-inset";
-const iconButton = `flex size-7 shrink-0 items-center justify-center rounded-md text-icon hover:bg-tab aria-disabled:text-icon-dim aria-disabled:hover:bg-transparent ${focusRing}`;
+// A pane too narrow for the whole bar squeezes these buttons a little (never under 24 px, #623).
+const iconButton = `flex size-7 min-w-6 shrink items-center justify-center rounded-md text-icon hover:bg-tab aria-disabled:text-icon-dim aria-disabled:hover:bg-transparent ${focusRing}`;
 /**
  * The split button while the workspace is split (`aria-pressed`): filled and outlined, so the
  * pressed state is a shape and not only a colour. A border, always there (transparent when
@@ -67,7 +68,7 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
   const closeTab = useWorkspaces((s) => s.closeTab);
   const closeOtherTabs = useWorkspaces((s) => s.closeOtherTabs);
   const pinTab = useWorkspaces((s) => s.pinTab);
-  const openQueryTab = useWorkspaces((s) => s.openQueryTab);
+  const requestQueryTab = useWorkspaces((s) => s.requestQueryTab);
   const toggleSplit = useWorkspaces((s) => s.toggleSplit);
   const moveTabToOtherPane = useWorkspaces((s) => s.moveTabToOtherPane);
   const committing = usePendingChanges((s) => s.committing);
@@ -170,7 +171,7 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
   };
 
   const menuItems = (tabId: string): MenuItem[] => [
-    ...(queryTabs ? [{ label: S.tabMenu.newTab, run: () => own(() => openQueryTab(id)) }] : []),
+    ...(queryTabs ? [{ label: S.tabMenu.newTab, run: () => own(() => requestQueryTab(id)) }] : []),
     ...(committing[tabId] === true ? [] : [{ label: S.tabMenu.close, run: () => close(tabId) }]),
     ...(tabs.length > 1
       ? [
@@ -283,7 +284,7 @@ export function TabBar({ workspace, pane = 0 }: { workspace: Workspace; pane?: P
                     {...tip(busy ? strings.grid.closeWhileCommitting : S.closeTab(tabTitle(t, workspace)))}
                     // Still hovered for its reason while a commit runs; does nothing (review #109).
                     {...softDisabled(busy, () => closeTab(id, t.id))}
-                    className={`absolute left-1.5 z-10 flex size-5 items-center justify-center rounded-full text-icon aria-disabled:opacity-40 ${
+                    className={`absolute left-1 z-10 flex size-6 items-center justify-center rounded-full text-icon aria-disabled:opacity-40 ${
                       active
                         ? // A lone tab spans the bar, its × on hover or focus only (#103, #104).
                           `${tabs.length > 1 ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-has-[:focus-visible]:opacity-100"} hover:bg-tab`

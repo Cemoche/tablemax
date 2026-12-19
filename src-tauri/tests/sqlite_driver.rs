@@ -385,3 +385,195 @@ async fn sqlite_filters_combined_with_or() {
         );
     }
 }
+
+/// The SQLite this build runs is the bundled one, at 3.54.0 or later (RUSTSEC-2026-0459:
+/// older versions can return uninitialised memory for a file whose `-wal` has another
+/// page size). The library linked at run time must be the one whose header was compiled
+/// in: a system SQLite linked instead would fail here.
+#[tokio::test]
+async fn runs_the_bundled_sqlite_3_54_or_later() {
+    let (_d, s) = open().await;
+    let rs = s
+        .execute("SELECT sqlite_version(), sqlite_source_id()")
+        .await
+        .unwrap()
+        .result
+        .unwrap();
+    let CellValue::Text(version) = &rs.rows[0][0] else {
+        panic!("sqlite_version() is not text: {:?}", rs.rows[0][0]);
+    };
+    let parts: Vec<u32> = version.split('.').map(|p| p.parse().unwrap()).collect();
+    assert!(
+        parts[..2] >= [3, 54][..],
+        "SQLite {version} is older than 3.54.0"
+    );
+    assert_eq!(s.server_version(), *version);
+    assert_eq!(
+        rusqlite::version_number(),
+        rusqlite::ffi::SQLITE_VERSION_NUMBER
+    );
+    let CellValue::Text(source_id) = &rs.rows[0][1] else {
+        panic!("sqlite_source_id() is not text");
+    };
+    let compiled = rusqlite::ffi::SQLITE_SOURCE_ID.to_str().unwrap();
+    assert_eq!(
+        source_id, compiled,
+        "a SQLite other than the bundled one is linked"
+    );
+}
+
+/// Writes a database in WAL mode with page size `page_size` and rows `<tag>-<n>`; returns
+/// the main file once checkpointed (`checkpoint`), or the `-wal` file of later rewrites,
+/// still un-checkpointed.
+fn wal_mode_file(dir: &std::path::Path, tag: &str, page_size: u32, checkpoint: bool) -> Vec<u8> {
+    let path = dir.join(format!("{tag}.db"));
+    let c = rusqlite::Connection::open(&path).unwrap();
+    c.execute_batch(&format!(
+        "PRAGMA page_size = {page_size}; PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+         CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);"
+    ))
+    .unwrap();
+    let tx = c.unchecked_transaction().unwrap();
+    for n in 1..=200 {
+        tx.execute(
+            "INSERT INTO t(id, v) VALUES (?1, ?2)",
+            rusqlite::params![n, format!("{tag}-{n}-{}", "x".repeat(40))],
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+    if checkpoint {
+        std::fs::read(&path).unwrap()
+    } else {
+        // Same-length rewrites: the log holds table pages only, never page 1, so the
+        // page size in force is the main file's while the log's frames have another.
+        c.execute(
+            "UPDATE t SET v = upper(substr(v, 1, 5)) || substr(v, 6)",
+            [],
+        )
+        .unwrap();
+        // Read while the connection is open: closing would checkpoint and delete it.
+        std::fs::read(dir.join(format!("{tag}.db-wal"))).unwrap()
+    }
+}
+
+/// RUSTSEC-2026-0459: a database opened with a sibling `-wal` whose page size differs.
+/// Opening and reading it gives an error or real rows of one of the two files, never
+/// other bytes (before SQLite 3.54 they could be uninitialised process memory).
+/// Uninitialised memory is not observable on demand: these pairs read the same on 3.53.2
+/// (no stray bytes shown), so this pins the outcome on such files and the version test
+/// above is the proof of the fix.
+#[tokio::test]
+async fn a_wal_with_another_page_size_never_reads_stray_memory() {
+    for (main_size, wal_size) in [(4096, 1024), (1024, 65536), (65536, 512)] {
+        let dir = tempfile::tempdir().unwrap();
+        let main = wal_mode_file(dir.path(), "alpha", main_size, true);
+        let wal = wal_mode_file(dir.path(), "bravo", wal_size, false);
+        let path = dir.path().join("crafted.db");
+        std::fs::write(&path, main).unwrap();
+        std::fs::write(dir.path().join("crafted.db-wal"), wal).unwrap();
+        let Ok(s) = connect_sqlite(&path).await else {
+            continue;
+        };
+        let Ok(out) = s.execute("SELECT id, v FROM t ORDER BY id").await else {
+            continue;
+        };
+        for row in out.result.unwrap().rows {
+            let (CellValue::Int(n), CellValue::Text(v)) = (&row[0], &row[1]) else {
+                panic!("{main_size}/{wal_size}: unexpected row {row:?}");
+            };
+            let tail = format!("-{n}-{}", "x".repeat(40));
+            assert!(
+                ["alpha", "bravo", "BRAVO"]
+                    .iter()
+                    .any(|t| v == &format!("{t}{tail}")),
+                "{main_size}/{wal_size}: row {n} reads stray bytes: {v:?}"
+            );
+        }
+    }
+}
+
+/// Issue #668: a UNIQUE index that is the parent key of a foreign key is the only thing
+/// that makes the key work. SQLite drops it without a word and every later write of the
+/// child fails with "foreign key mismatch" (foreign keys on): the table info names the key
+/// (`IndexInfo.owner`, `ForeignKey`) and the structure editor refuses the drop. An index
+/// another one can replace, a child-side index and a plain index are not marked.
+#[tokio::test]
+async fn an_index_a_foreign_key_needs_is_named_and_kept() {
+    use tablemax_lib::driver::Dialect;
+    use tablemax_lib::driver::ddl::{self, AlterOp};
+    use tablemax_lib::driver::meta::{IndexOwner, IndexOwnerKind};
+    let (dir, s) = open().await;
+    for sql in [
+        "CREATE TABLE p (id INTEGER PRIMARY KEY, code int, a int, b int, k int, n int)",
+        "CREATE UNIQUE INDEX uc ON p(code)",
+        // Composite key, columns in another order than the key's.
+        "CREATE UNIQUE INDEX uba ON p(b, a)",
+        // Two unique indexes on k: either serves alone.
+        "CREATE UNIQUE INDEX uk1 ON p(k)",
+        "CREATE UNIQUE INDEX uk2 ON p(k)",
+        // A partial unique index cannot be a parent key.
+        "CREATE UNIQUE INDEX un_part ON p(n) WHERE n > 0",
+        "CREATE UNIQUE INDEX un ON p(n)",
+        "CREATE INDEX plain ON p(a)",
+        "CREATE TABLE c (id INTEGER PRIMARY KEY, pcode int REFERENCES P(CODE), a int, b int, \
+         k int REFERENCES p(k), n int REFERENCES p(n), pid int REFERENCES p, \
+         FOREIGN KEY (a, b) REFERENCES p(a, b))",
+        "CREATE INDEX c_pcode ON c(pcode)",
+        "CREATE TABLE tree (id INTEGER PRIMARY KEY, code int, parent int REFERENCES tree(code))",
+        "CREATE UNIQUE INDEX tcode ON tree(code)",
+    ] {
+        s.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let owner = |t: Option<&str>, c: &str| {
+        Some(IndexOwner {
+            kind: IndexOwnerKind::ForeignKey,
+            name: c.into(),
+            table: t.map(|t| ObjectRef {
+                schema: Some("main".into()),
+                name: t.into(),
+            }),
+        })
+    };
+    let info = s.table_info(&obj("p")).await.unwrap();
+    let of = |n: &str| info.indexes.iter().find(|i| i.name == n).unwrap().owner.clone();
+    assert_eq!(of("uc"), owner(Some("c"), "c_pcode_fkey"));
+    assert_eq!(of("uba"), owner(Some("c"), "c_a_b_fkey"));
+    assert_eq!(of("un"), owner(Some("c"), "c_n_fkey"));
+    for n in ["uk1", "uk2", "un_part", "plain"] {
+        assert_eq!(of(n), None, "{n}");
+    }
+    // The child side: indexes are optional there.
+    let child = s.table_info(&obj("c")).await.unwrap();
+    assert!(child.indexes.iter().all(|i| i.owner.is_none()), "{child:?}");
+    // A self-reference names the table's own key.
+    let tree = s.table_info(&obj("tree")).await.unwrap();
+    let tcode = tree.indexes.iter().find(|i| i.name == "tcode").unwrap();
+    assert_eq!(tcode.owner, owner(None, "tree_parent_fkey"));
+
+    // The structure editor refuses the drop, naming the key and its table; the others pass.
+    let drop = |n: &str| AlterOp::DropIndex { name: n.into() };
+    let e = ddl::validate(&info, Dialect::Sqlite, &[drop("uc")]).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Invalid);
+    assert_eq!(
+        e.message,
+        "change 0: index \"uc\" is needed by the foreign key \"c_pcode_fkey\" of table \"c\""
+    );
+    let e = ddl::validate(&tree, Dialect::Sqlite, &[drop("tcode")]).unwrap_err();
+    assert_eq!(
+        e.message,
+        "change 0: index \"tcode\" is needed by the foreign key \"tree_parent_fkey\" of this table"
+    );
+    ddl::validate(&info, Dialect::Sqlite, &[drop("uk1"), drop("plain"), drop("un_part")]).unwrap();
+
+    // Why: SQLite itself takes the drop, and the key then fails at the next write.
+    let raw = rusqlite::Connection::open(dir.path().join("t.db")).unwrap();
+    raw.execute_batch("PRAGMA foreign_keys = ON; INSERT INTO p (id, code) VALUES (1, 10)")
+        .unwrap();
+    raw.execute_batch("DROP INDEX uc").unwrap();
+    let e = raw
+        .execute_batch("INSERT INTO c (id, pcode) VALUES (1, 10)")
+        .unwrap_err();
+    assert!(e.to_string().contains("foreign key mismatch"), "{e}");
+}

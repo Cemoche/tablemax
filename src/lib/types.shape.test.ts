@@ -14,11 +14,15 @@ import type {
   Catalog,
   Capabilities,
   CellValue,
+  CollectionInfo,
   CommandCheck,
   CommandClass,
   ConnectionConfig,
   ConsoleEvent,
   DbKeyspace,
+  DbStats,
+  DocExportFormat,
+  DocExportRequest,
   DocFormat,
   DocumentPage,
   DocumentQuery,
@@ -26,6 +30,7 @@ import type {
   Dialect,
   DriverKind,
   ErrorKind,
+  ExplainResult,
   ExecEvent,
   FilePurpose,
   HistoryEntry,
@@ -46,19 +51,25 @@ import type {
   RespReply,
   KillAction,
   KillOutcome,
+  KillOutcomeKind,
+  KillStatement,
+  KillTarget,
   ProcessInfo,
   ProcessList,
   ResultSet,
   RowChange,
+  SavedMongoQuery,
   SavedQuery,
   Settings,
   RowCount,
   SafeMode,
+  SavedFile,
   SchemaGraph,
   SshAuth,
   SslMode,
   StatementOutcome,
   StringValue,
+  IndexOwnerKind,
   TableInfo,
   Throughput,
   ValuePage,
@@ -70,8 +81,10 @@ import type {
   WorkspaceInfo,
   XAxis,
 } from "./types";
+import type { SessionSecurity, TlsState } from "./types";
 import { RESIZE_DIRECTIONS, type ResizeDirection } from "./types";
-import type { TransferEvent, TransferStart } from "./types";
+import type { CsvPick, ExportRequest, ImportRequest, TransferEvent, TransferStart } from "./types";
+import type { DataFolderNotice, RepairNotice } from "./types";
 import type {
   AlterOp,
   ColumnPatch,
@@ -82,6 +95,7 @@ import type {
   TableAction,
 } from "./types";
 import type { WindowReady } from "./types";
+import type { InstallMode, UpdateCheck, UpdateEvent, UpdateInfo, UpdateStatus } from "./types";
 
 // Literal fixtures copied from the Rust serde tests (value.rs, manager.rs).
 test("CellValue fixtures", () => {
@@ -135,6 +149,64 @@ test("DocumentQuery and DocumentPage fixtures", () => {
     columnsCapped: false,
   } satisfies DocumentPage);
   expect(page.rows[0]).toHaveLength(page.columns.length);
+});
+
+// Literal JSON from the Rust serde test collection_info_wire_names (driver/mongo/info.rs).
+test("CollectionInfo and DbStats fixtures", () => {
+  const info: CollectionInfo = JSON.parse(
+    String.raw`{"kind":"table","stats":{"count":4,"size":400,"avgObjSize":100,"storageSize":4096,"nindexes":2,"totalIndexSize":8192,"capped":false},"indexes":[{"name":"a_1","keysEjson":"{\"a\": 1}","kind":"regular","unique":true,"sparse":false,"hidden":false,"ttlSeconds":60,"partialFilterEjson":null,"collationEjson":null,"sizeBytes":4096,"ops":null,"since":null,"idIndex":false,"cut":false}],"indexesCapped":false,"validatorEjson":null,"validatorCut":false,"validationLevel":"strict","validationAction":null,"optionsEjson":"{}","optionsCut":false,"viewOn":null,"pipelineEjson":null,"pipelineCut":false,"unavailable":[{"part":"indexUsage","refused":true,"message":"no"}]}`,
+  );
+  expect(info).toEqual({
+    kind: "table",
+    stats: {
+      count: 4,
+      size: 400,
+      avgObjSize: 100,
+      storageSize: 4096,
+      nindexes: 2,
+      totalIndexSize: 8192,
+      capped: false,
+    },
+    indexes: [
+      {
+        name: "a_1",
+        keysEjson: '{"a": 1}',
+        kind: "regular",
+        unique: true,
+        sparse: false,
+        hidden: false,
+        ttlSeconds: 60,
+        partialFilterEjson: null,
+        collationEjson: null,
+        sizeBytes: 4096,
+        ops: null,
+        since: null,
+        idIndex: false,
+        cut: false,
+      },
+    ],
+    indexesCapped: false,
+    validatorEjson: null,
+    validatorCut: false,
+    validationLevel: "strict",
+    validationAction: null,
+    optionsEjson: "{}",
+    optionsCut: false,
+    viewOn: null,
+    pipelineEjson: null,
+    pipelineCut: false,
+    unavailable: [{ part: "indexUsage", refused: true, message: "no" }],
+  } satisfies CollectionInfo);
+
+  const stats: DbStats = JSON.parse(
+    `{"collections":3,"dataSize":10,"storageSize":null,"indexes":4}`,
+  );
+  expect(stats).toEqual({
+    collections: 3,
+    dataSize: 10,
+    storageSize: null,
+    indexes: 4,
+  } satisfies DbStats);
 });
 
 test("ExecEvent fixtures", () => {
@@ -191,14 +263,149 @@ test("TransferEvent and TransferStart fixtures", () => {
   expect(Object.keys(start)).toEqual(["jobId", "fileName", "path"]);
 });
 
+// Literal JSON of the Rust serde test explain_wire_names (driver/mongo/explain.rs).
+test("ExplainResult fixture", () => {
+  const r: ExplainResult = JSON.parse(
+    '{"summary":{"returned":1,"docsExamined":2,"keysExamined":null,"millis":3,"indexes":["a_1"],"collectionScan":false,"inMemorySort":true,"summarised":true},"plan":[{"depth":0,"stage":"IXSCAN","index":"a_1"}],"planCut":false,"textsCut":false,"rawEjson":"{}","rawCut":false,"replyBytes":5,"stopped":null}',
+  );
+  expect(r).toEqual({
+    summary: {
+      returned: 1,
+      docsExamined: 2,
+      keysExamined: null,
+      millis: 3,
+      indexes: ["a_1"],
+      collectionScan: false,
+      inMemorySort: true,
+      summarised: true,
+    },
+    plan: [{ depth: 0, stage: "IXSCAN", index: "a_1" }],
+    planCut: false,
+    textsCut: false,
+    rawEjson: "{}",
+    rawCut: false,
+    replyBytes: 5,
+    stopped: null,
+  } satisfies ExplainResult);
+});
+
+// The JSON the Rust tests export_wire_names (driver/mongo/export.rs) and
+// requests_take_no_path_and_are_checked (transfer/documents.rs) read.
+test("DocExportRequest fixtures", () => {
+  const requests: DocExportRequest[] = [
+    {
+      object: { schema: "db", name: "orders" },
+      query: { filter: "{a: 1}", project: "", sort: "", collation: "", hint: "", skip: null, limit: null, maxTimeMs: null },
+      scope: { kind: "all" },
+      format: { kind: "csv", fields: ["_id", "a"] },
+    },
+    {
+      object: { schema: null, name: "orders" },
+      query: { filter: "", project: "", sort: "", collation: "", hint: "", skip: null, limit: null, maxTimeMs: null },
+      scope: { kind: "page", offset: 50, limit: 25 },
+      format: { kind: "jsonCanonical" },
+    },
+  ];
+  expect(JSON.parse(JSON.stringify(requests[0]))).toEqual({
+    object: { schema: "db", name: "orders" },
+    query: { filter: "{a: 1}", project: "", sort: "", collation: "", hint: "", skip: null, limit: null, maxTimeMs: null },
+    scope: { kind: "all" },
+    format: { kind: "csv", fields: ["_id", "a"] },
+  });
+  expect(requests[1].scope).toEqual({ kind: "page", offset: 50, limit: 25 });
+  const formats: DocExportFormat[] = [{ kind: "jsonRelaxed" }, { kind: "jsonCanonical" }, { kind: "csv", fields: [] }];
+  expect(formats.map((f) => f.kind)).toEqual(["jsonRelaxed", "jsonCanonical", "csv"]);
+});
+
+// transfer/import.rs ImportRequest and CsvPick: the same JSON as its Rust tests
+// requests_reject_unknown_fields and pick_serde_shape.
+test("ImportRequest and CsvPick fixtures", () => {
+  const request: ImportRequest = JSON.parse(
+    '{"options":{"delimiter":";","quote":"\\"","encoding":"windows1252","header":true},"nullText":"\\\\N","target":{"kind":"existing","object":{"schema":"public","name":"items"}},"mapping":[{"column":"id","field":0},{"column":"name","field":2}]}',
+  );
+  expect(request.options).toEqual({ delimiter: ";", quote: '"', encoding: "windows1252", header: true });
+  expect(request.nullText).toBe("\\N");
+  expect(request.target).toEqual({ kind: "existing", object: { schema: "public", name: "items" } });
+  expect(request.mapping[1]).toEqual({ column: "name", field: 2 });
+  const pick: CsvPick = JSON.parse(
+    '{"importId":"i","fileName":"items.csv","encodingCertain":true,"preview":{"options":{"delimiter":",","quote":"\\"","encoding":"utf8","header":true},"headers":["id"],"rows":[["1"]],"lines":[2],"sizeBytes":5,"headerIssues":[],"problem":null,"truncated":false,"inferred":["integer"]}}',
+  );
+  expect(Object.keys(pick)).toEqual(["importId", "fileName", "encodingCertain", "preview"]);
+  expect(Object.keys(pick.preview)).toEqual([
+    "options",
+    "headers",
+    "rows",
+    "lines",
+    "sizeBytes",
+    "headerIssues",
+    "problem",
+    "truncated",
+    "inferred",
+  ]);
+  expect(pick.preview.lines).toEqual([2]);
+  expect(pick.preview.inferred).toEqual(["integer"]);
+  // transfer/import.rs new_table_requests: a new table.
+  const created: ImportRequest = JSON.parse(
+    '{"options":{"delimiter":",","quote":"\\"","encoding":"utf8","header":true},"nullText":"","target":{"kind":"new","object":{"schema":"public","name":"people"},"columns":[{"name":"name","typeSql":"text"},{"name":"age","typeSql":"integer"}],"idColumn":true},"mapping":[{"column":"name","field":0},{"column":"age","field":1}]}',
+  );
+  expect(created.target).toEqual({
+    kind: "new",
+    object: { schema: "public", name: "people" },
+    columns: [
+      { name: "name", typeSql: "text" },
+      { name: "age", typeSql: "integer" },
+    ],
+    idColumn: true,
+  });
+});
+
+// transfer/export.rs ExportRequest: the same JSON as its Rust test request_shapes.
+test("ExportRequest fixtures", () => {
+  const requests: ExportRequest[] = [
+    JSON.parse(
+      '{"source":{"kind":"table","object":{"schema":"public","name":"items"},"columns":["id","name"],"filters":[{"column":"id","op":"gt","values":["5"]}],"combine":"or","sort":["name","desc"]},"format":{"kind":"csv","delimiter":";","header":true,"nullText":"\\\\N","lineBreak":"lf","bom":true}}',
+    ),
+    JSON.parse(
+      '{"source":{"kind":"page","request":{"object":{"schema":null,"name":"items"},"limit":300,"offset":600,"sort":null,"filters":[],"combine":"and"},"columns":[]},"format":{"kind":"json"}}',
+    ),
+    JSON.parse(
+      '{"source":{"kind":"rows","object":{"schema":"app","name":"items"},"columns":["id"],"keys":[[["id",{"t":"int","v":1}]],[["id",{"t":"int","v":2}]]]},"format":{"kind":"sql","table":null,"rowsPerStatement":100,"dropTable":true,"createTable":true}}',
+    ),
+    JSON.parse(
+      '{"source":{"kind":"sqlResult","sessionId":"s1","sql":"SELECT id, name FROM items","columns":[1,0]},"format":{"kind":"sql","table":{"schema":null,"name":"copy"},"rowsPerStatement":50,"dropTable":false,"createTable":false}}',
+    ),
+  ];
+  const [table, page, rows, result] = requests;
+  if (result.source.kind === "sqlResult")
+    expect([result.source.sessionId, result.source.sql, result.source.columns]).toEqual([
+      "s1",
+      "SELECT id, name FROM items",
+      [1, 0],
+    ]);
+  if (table.source.kind === "table") expect(table.source.sort).toEqual(["name", "desc"]);
+  if (table.format.kind === "csv") expect([table.format.delimiter, table.format.nullText]).toEqual([";", "\\N"]);
+  if (page.source.kind === "page") expect(page.source.request.offset).toBe(600);
+  if (rows.source.kind === "rows") expect(rows.source.keys[1]).toEqual([["id", { t: "int", v: 2 }]]);
+  if (rows.format.kind === "sql") expect(rows.format.rowsPerStatement).toBe(100);
+  expect(requests.map((r) => [r.source.kind, r.format.kind])).toEqual([
+    ["table", "csv"],
+    ["page", "json"],
+    ["rows", "sql"],
+    ["sqlResult", "sql"],
+  ]);
+});
+
 test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
   const info: WorkspaceInfo = JSON.parse(
     '{"workspaceId":"w","connectionId":"c","dialect":"sqlite","serverVersion":"3","database":null,' +
+      '"security":{"tls":"notApplicable","sshTunnel":false},"target":"0f3a",' +
       '"capabilities":{"keyValue":false,"sqlEditor":true,"gridEditing":true,"routines":true,"ddl":true,"foreignKeys":true,' +
       '"documents":false,"databaseSwitch":false,"throughput":false,"structureEditing":false,"boards":false,"diagrams":false,' +
       '"users":false,"processes":false}}',
   );
   expect(info.dialect).toBe("sqlite");
+  // #768: the opaque target a table tab records and sends back with its commits.
+  expect(info.target).toBe("0f3a");
   const caps: Capabilities = info.capabilities;
   expect(caps).toEqual({
     keyValue: false,
@@ -220,6 +427,11 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
   const docs: WorkspaceInfo = { ...info, dialect: null, capabilities: { ...caps, documents: true } };
   expect(docs.dialect).toBeNull();
   expect(info.database).toBeNull();
+  const security: SessionSecurity = info.security;
+  expect(security).toEqual({ tls: "notApplicable", sshTunnel: false });
+  // Every TlsState of driver/tls.rs (its serde test negotiated_state_follows_the_handshake_not_the_mode).
+  const states: TlsState[] = ["verified", "verifiedCa", "unverified", "off", "notApplicable", "unknown"];
+  expect(states).toHaveLength(6);
   const n: RowCount = { t: "estimate", v: 5 };
   expect(n.t).toBe("estimate");
   const c: ConnectionConfig = {
@@ -239,6 +451,20 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
     ssh: null,
   };
   expect(Object.keys(c)).toContain("envTag");
+});
+
+test("RepairNotice: connection names only (store::RepairNotice, #483)", () => {
+  const n: RepairNotice = JSON.parse('{"repaired":["Prod"],"check":[],"rebuilt":[{"name":"Prod","host":"db.example.com"}]}');
+  expect(Object.keys(n).sort()).toEqual(["check", "rebuilt", "repaired"]);
+  expect(Object.keys(n.rebuilt[0]).sort()).toEqual(["host", "name"]);
+});
+
+test("DataFolderNotice: problem and folder (store::DataFolderNotice, #593)", () => {
+  // Literal JSON as store::data_folder serialises it (`notice_serde_shape`).
+  const n: DataFolderNotice = JSON.parse('{"problem":"diskFull","folder":"/home/demo/.local/share/app"}');
+  expect(Object.keys(n).sort()).toEqual(["folder", "problem"]);
+  const problems: DataFolderNotice["problem"][] = ["readOnly", "diskFull", "locked", "unreadable", "damaged"];
+  expect(problems).toContain(n.problem);
 });
 
 // Literal JSON of ConnectionConfig with SSL and SSH, as store.rs serialises it
@@ -296,15 +522,27 @@ test("TableInfo", () => {
       {"name":"data","typeName":"bytea","baseType":"bytea","nullable":true,"default":null,
       "autoIncrement":false,"generated":false,"binary":true,"comment":null}],
     "primaryKey":["id"],
-    "indexes":[{"name":"order_pkey","columns":["id"],"unique":true,"primary":true,"definition":null}],
+    "indexes":[{"name":"order_pkey","columns":["id"],"unique":true,"primary":true,"definition":null,
+      "owner":{"kind":"primaryKey","name":"order_pkey","table":null}},
+      {"name":"order_no_uidx","columns":["no"],"unique":true,"primary":false,"definition":null,
+      "owner":{"kind":"foreignKey","name":"line_no_fkey","table":{"schema":"sales","name":"line"}}},
+      {"name":"order_amount_idx","columns":["amount"],"unique":false,"primary":false,
+      "definition":null,"owner":null}],
     "foreignKeys":[{"name":"f","columns":["parent_id"],"refSchema":null,"refTable":"parent",
       "refColumns":["id"],"onUpdate":"NO ACTION","onDelete":"CASCADE"}],
-    "rowKey":["id"],"hasRowid":false
+    "rowKey":["id"],"hasRowid":false,"identity":"16384"
   }`);
+  expect(t.identity).toBe("16384");
+  // driver/query.rs TablePage: the rows, flattened, and the table's identity read just before them (#791).
+  const page: ResultSet = JSON.parse('{"columns":[],"rows":[],"truncated":false,"tableIdentity":"16384"}');
+  expect(page.tableIdentity).toBe("16384");
   expect(t.columns[0].baseType).toBe("numeric");
   expect(t.columns.map((c) => c.binary)).toEqual([false, true]);
   expect(t.foreignKeys[0].onDelete).toBe("CASCADE");
   expect(t.rowKey).toEqual(["id"]);
+  const kinds: IndexOwnerKind[] = ["primaryKey", "unique", "exclusion", "foreignKey", "parentIndex"];
+  expect(t.indexes.map((i) => i.owner?.kind ?? null)).toEqual([kinds[0], kinds[3], null]);
+  expect(t.indexes[1].owner?.table).toEqual({ schema: "sales", name: "line" });
 });
 
 // driver/query.rs Filter / FilterOp and driver/mod.rs PageRequest (query.rs serde_shapes).
@@ -356,7 +594,8 @@ test("Settings", () => {
   const s: Settings = JSON.parse(`{
     "version":1,"theme":"dark","editorFontFamily":"","editorFontSize":13,"pageSize":300,
     "exactCountThreshold":500000,"autoLimitDefault":false,"autoLimitValue":1000,
-    "keymap":{"run":"Mod-Enter"},"interfaceScale":1.15,"dataFontSize":14,"useSystemTitleBar":true
+    "keymap":{"run":"Mod-Enter"},"interfaceScale":1.15,"dataFontSize":14,"useSystemTitleBar":true,
+    "updateCheck":"auto"
   }`);
   expect(s.theme).toBe("dark");
   expect(s.keymap.run).toBe("Mod-Enter");
@@ -374,9 +613,40 @@ test("Settings", () => {
     "keymap",
     "pageSize",
     "theme",
+    "updateCheck",
     "useSystemTitleBar",
     "version",
   ]);
+  expect(s.updateCheck).toBe("auto");
+});
+
+// updates.rs UpdateStatus, UpdateInfo, InstallMode, UpdateEvent (updates::tests::wire_shapes).
+test("Updates", () => {
+  const policies: UpdateCheck[] = JSON.parse('["ask","auto","off"]');
+  expect(policies).toHaveLength(3);
+  const status: UpdateStatus = JSON.parse('{"policy":"ask","lastCheck":5,"askNow":true,"currentVersion":"0.2.0"}');
+  expect(Object.keys(status).sort()).toEqual(["askNow", "currentVersion", "lastCheck", "policy"]);
+  expect(status.askNow).toBe(true);
+  const info: UpdateInfo = JSON.parse(`{"version":"0.3.0","currentVersion":"0.2.0","date":null,"notes":"n",
+    "install":{"kind":"downloadPage","url":"https://github.com/Cemoche/tablemax/releases/tag/v0.3.0"}}`);
+  expect(Object.keys(info).sort()).toEqual(["currentVersion", "date", "install", "notes", "version"]);
+  const modes: InstallMode[] = [
+    JSON.parse('{"kind":"inPlace"}'),
+    info.install,
+    JSON.parse('{"kind":"unsupported","reason":"r"}'),
+  ];
+  const describe = (m: InstallMode) => (m.kind === "downloadPage" ? m.url : m.kind === "unsupported" ? m.reason : m.kind);
+  expect(modes.map(describe)).toEqual(["inPlace", "https://github.com/Cemoche/tablemax/releases/tag/v0.3.0", "r"]);
+  const events: UpdateEvent[] = [
+    JSON.parse('{"event":"progress","data":{"downloaded":300000,"total":600100}}'),
+    JSON.parse('{"event":"progress","data":{"downloaded":5,"total":null}}'),
+    JSON.parse('{"event":"ready"}'),
+    JSON.parse('{"event":"failed","data":{"error":{"kind":"connection","message":"x"}}}'),
+    JSON.parse('{"event":"cancelled"}'),
+  ];
+  const label = (e: UpdateEvent) =>
+    e.event === "progress" ? `${e.data.downloaded}/${e.data.total}` : e.event === "failed" ? e.data.error.kind : e.event;
+  expect(events.map(label)).toEqual(["300000/600100", "5/null", "ready", "connection", "cancelled"]);
 });
 
 // store.rs SafeMode and ConnectionConfig.safeMode (safety.rs serde_names), error.rs
@@ -400,7 +670,32 @@ test("Safe mode", () => {
   expect(e.kind).toBe(kind);
 });
 
+// Literal JSON from the Rust serde test saved_mongo_query_wire_shape (mongo_queries.rs).
+test("SavedMongoQuery (mongo_queries_list)", () => {
+  const entry: SavedMongoQuery = JSON.parse(
+    '{"id":3,"query":{"filter":"{a: 1}","project":"","sort":"","collation":"","hint":"","skip":null,"limit":null,"maxTimeMs":null},"favoriteName":"Été","usedAt":1760000000000}',
+  );
+  expect(entry).toEqual({
+    id: 3,
+    query: { filter: "{a: 1}", project: "", sort: "", collation: "", hint: "", skip: null, limit: null, maxTimeMs: null },
+    favoriteName: "Été",
+    usedAt: 1760000000000,
+  } satisfies SavedMongoQuery);
+  const recent: SavedMongoQuery = { ...entry, favoriteName: null };
+  expect(recent.favoriteName).toBeNull();
+});
+
 // error.rs open_in_other_window_kind_serde, commands.rs window_wire_shapes.
+// driver/tls.rs certificate_tests (#588): fixed messages, no other field.
+test("certificateUntrusted and tlsUnavailable", () => {
+  const kinds: ErrorKind[] = ["certificateUntrusted", "tlsUnavailable"];
+  for (const kind of kinds) {
+    const e = JSON.parse(`{"kind":"${kind}","message":"x"}`);
+    expect(e.kind).toBe(kind);
+    expect(Object.keys(e)).toEqual(["kind", "message"]);
+  }
+});
+
 test("openInOtherWindow and WindowReady", () => {
   const kind: ErrorKind = "openInOtherWindow";
   const e = JSON.parse('{"kind":"openInOtherWindow","message":"This connection is open in another window."}');
@@ -472,6 +767,13 @@ test("SchemaGraph (schema_graph)", () => {
   expect(note).toEqual({ kind: "columnsUnreadable", table: "vt", message: "no such module: m" });
 });
 
+// transfer/image.rs saved_file_serde_shape (diagram_export_save).
+test("SavedFile (diagram_export_save)", () => {
+  const saved: SavedFile = JSON.parse('{"fileName":"shop-diagram.png","bytes":1234}');
+  expect(Object.keys(saved)).toEqual(["fileName", "bytes"]);
+  expect(saved).toEqual({ fileName: "shop-diagram.png", bytes: 1234 });
+});
+
 // driver/mod.rs DriverKind::SqlServer and Dialect::SqlServer (both "sqlServer" on the wire),
 // flags.rs AppFlags.sqlserver.
 test("sql_server_shapes", () => {
@@ -501,8 +803,8 @@ test("sql_server_shapes", () => {
   const dialects: Record<Dialect, true> = { postgres: true, mySql: true, sqlite: true, sqlServer: true, clickHouse: true };
   expect(Object.keys(kinds)).toContain("sqlServer");
   expect(Object.keys(dialects)).toContain("sqlServer");
-  const flags: AppFlags = JSON.parse('{"mongodb":false,"sqlserver":true}');
-  expect(flags).toEqual({ mongodb: false, sqlserver: true });
+  const flags: AppFlags = JSON.parse('{"sqlserver":true}');
+  expect(flags).toEqual({ sqlserver: true });
 });
 
 // Literal JSON as store.rs (MongoSettings) and flags.rs (AppFlags) serialise it.
@@ -519,13 +821,14 @@ test("MongoDB connection settings and app flags", () => {
   expect(c.kind).toBe("mongoDb");
   expect(c.mongo?.authMechanism).toBe("scramSha256");
   expect(c.mongo?.options[0]).toEqual(["appName", "tm"]);
-  const flags: AppFlags = JSON.parse('{"mongodb":false,"clickhouse":true}');
-  expect(flags.mongodb).toBe(false);
+  const flags: AppFlags = JSON.parse('{"sqlserver":false,"redis":false,"clickhouse":true}');
   expect(flags.clickhouse).toBe(true);
+  // MongoDB is not a flag since #76 (flags.rs `mongodb_is_not_a_flag`).
+  expect(Object.keys(flags)).not.toContain("mongodb");
   // Every flag is required: a missing one is a type error, not `undefined` at run time.
   // @ts-expect-error the other flags are missing
-  const partial: AppFlags = { mongodb: false };
-  expect(partial.mongodb).toBe(false);
+  const partial: AppFlags = { clickhouse: false };
+  expect(partial.clickhouse).toBe(false);
 });
 
 // commands.rs ResizeDirection (window_start_resize; resize_direction_serde on the Rust side).
@@ -572,7 +875,7 @@ test("Redis driver kind, capabilities, settings and app flags", () => {
   expect(c.kind).toBe(kind);
   const settings: RedisSettings | null | undefined = c.redis;
   expect(settings).toEqual({ separator: "/" });
-  const flags: AppFlags = JSON.parse('{"mongodb":false,"redis":true}');
+  const flags: AppFlags = JSON.parse('{"redis":true}');
   expect(flags.redis).toBe(true);
 });
 
@@ -690,14 +993,82 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
       {"kind":"tableRebuild"},
       {"kind":"nonTransactional"},
       {"kind":"notStrictSqlMode"},
-      {"kind":"indexesAffected","names":["i"]}
+      {"kind":"indexesAffected","names":["i"]},
+      {"kind":"valuesConverted","columns":["c"]},
+      {"kind":"constraintsAffected","names":["t_f_fkey","t_f_check"]},
+      {"kind":"sequenceTypeKept","column":"id","sequence":"t_id_seq","typeName":"integer"},
+      {"kind":"constraintDropped","index":"t_a_key","constraint":"t_a_key","exclusion":false,"partitions":3},
+      {"kind":"cascade"},
+      {"kind":"autoIncrementReset"},
+      {"kind":"deleteTriggersSkipped"},
+      {"kind":"referencedBy","tables":["child"]},
+      {"kind":"viewsBroken","names":["v"]},
+      {"kind":"deleteTriggersFire"},
+      {"kind":"tableLocked","waits":"readsAndWrites"},
+      {"kind":"tableLocked","waits":"writes"},
+      {"kind":"tableRewrite","reason":"typeChange","names":["c"]},
+      {"kind":"tableRewrite","reason":"nullability","names":["c"]},
+      {"kind":"tableRewrite","reason":"addedDefault","names":["c"]},
+      {"kind":"tableRewrite","reason":"indexBuild","names":["i"]},
+      {"kind":"tableRewrite","reason":"dropColumn","names":["f"]},
+      {"kind":"childrenAffected","tables":["public.t_2026"],"count":2}
     ]
   }`);
   expect(preview.statements).toEqual([`ALTER TABLE "t" DROP COLUMN "f"`]);
   const notes: DdlNote[] = preview.notes;
   const affected = notes[3];
   if (affected.kind === "indexesAffected") expect(affected.names).toEqual(["i"]);
-  expect(notes.map((n) => n.kind)).toEqual(["tableRebuild", "nonTransactional", "notStrictSqlMode", "indexesAffected"]);
+  const converted = notes[4];
+  if (converted.kind === "valuesConverted") expect(converted.columns).toEqual(["c"]);
+  const constraints = notes[5];
+  if (constraints.kind === "constraintsAffected") expect(constraints.names).toEqual(["t_f_fkey", "t_f_check"]);
+  const sequence = notes[6];
+  if (sequence.kind === "sequenceTypeKept") {
+    expect([sequence.column, sequence.sequence, sequence.typeName]).toEqual(["id", "t_id_seq", "integer"]);
+  }
+  expect(notes.map((n) => n.kind)).toEqual([
+    "tableRebuild",
+    "nonTransactional",
+    "notStrictSqlMode",
+    "indexesAffected",
+    "valuesConverted",
+    "constraintsAffected",
+    "sequenceTypeKept",
+    "constraintDropped",
+    "cascade",
+    "autoIncrementReset",
+    "deleteTriggersSkipped",
+    "referencedBy",
+    "viewsBroken",
+    "deleteTriggersFire",
+    "tableLocked",
+    "tableLocked",
+    "tableRewrite",
+    "tableRewrite",
+    "tableRewrite",
+    "tableRewrite",
+    "tableRewrite",
+    "childrenAffected",
+  ]);
+  const locked = notes[14];
+  if (locked.kind === "tableLocked") expect(locked.waits).toBe("readsAndWrites");
+  expect(notes.slice(16, 21).map((n) => (n.kind === "tableRewrite" ? n.reason : null))).toEqual([
+    "typeChange",
+    "nullability",
+    "addedDefault",
+    "indexBuild",
+    "dropColumn",
+  ]);
+  const rewrite = notes[19];
+  if (rewrite.kind === "tableRewrite") expect(rewrite.names).toEqual(["i"]);
+  const referenced = notes[11];
+  if (referenced.kind === "referencedBy") expect(referenced.tables).toEqual(["child"]);
+  const broken = notes[12];
+  if (broken.kind === "viewsBroken") expect(broken.names).toEqual(["v"]);
+  const dropped = notes[6];
+  if (dropped.kind === "constraintDropped") {
+    expect([dropped.index, dropped.constraint, dropped.exclusion, dropped.partitions]).toEqual(["t_a_key", "t_a_key", false, 3]);
+  }
   const failed: StructureOutcome = JSON.parse(
     '{"applied":false,"failedIndex":1,"error":{"kind":"query","message":"boom"},"committed":0}',
   );
@@ -705,6 +1076,15 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
   expect(failed.error?.kind).toBe("query");
   const done: StructureOutcome = JSON.parse('{"applied":true,"failedIndex":null,"error":null,"committed":0}');
   expect(done).toEqual({ applied: true, failedIndex: null, error: null, committed: 0 });
+});
+
+// error.rs host_is_serialized_only_when_set (the same literal JSON).
+test("a changed host key carries the offending known_hosts line", () => {
+  const e: AppError = JSON.parse(
+    '{"kind":"hostKeyChanged","message":"SHA256:x","host":"db.example:22","offending":"/home/demo/.ssh/known_hosts:3"}',
+  );
+  expect(Object.keys(e).sort()).toEqual(["host", "kind", "message", "offending"]);
+  expect(e.offending).toBe("/home/demo/.ssh/known_hosts:3");
 });
 
 // manager.rs structure_refusals_name_nothing_and_keep_their_wire_shape (the same literal JSON).
@@ -759,6 +1139,10 @@ test("Metrics boards", () => {
   expect(saved.v.widgets).toHaveLength(2);
   const summary: BoardSummary = JSON.parse('{"id":"7f0c","name":"Magento","widgetCount":2,"updatedAt":1765190000000}');
   expect(summary.widgetCount).toBe(2);
+  // error.rs widget_id_is_serialized_only_when_set (the same literal JSON).
+  const refused: AppError = JSON.parse('{"kind":"invalid","message":"widget \\"Sales\\": not a read","widgetId":"a1"}');
+  expect(refused.widgetId).toBe("a1");
+  expect(refused.message).toBe('widget "Sales": not a read');
 });
 
 // driver/accounts/mod.rs account_types_wire_shape (literal JSON as serialised).
@@ -826,21 +1210,26 @@ test("Users and privileges: AccountList, AccountDetail and AccountRef", () => {
 });
 
 // driver/processes.rs process_types_wire_shape (literal JSON as serialised).
-test("ProcessList, ProcessInfo, KillAction and KillOutcome (Process List)", () => {
+test("ProcessList, ProcessInfo, KillAction, KillTarget, KillStatement and KillOutcome (Process List)", () => {
   const list: ProcessList = JSON.parse(
-    '{"processes":[{"id":1234,"user":"app","host":"10.0.0.5:51234","database":"shop",' +
-      '"application":"TableMax","state":"active","wait":"Lock: relation","seconds":12,' +
-      '"transactionSeconds":30,"query":"select pg_sleep(30)","idle":false,"background":false}],' +
-      '"truncated":true}',
+    '{"processes":[{"id":1234,"started":1765200000123456,"user":"app","host":"10.0.0.5:51234",' +
+      '"database":"shop","application":"TableMax","state":"active","wait":"Lock: relation",' +
+      '"seconds":12,"transactionSeconds":30,"query":"select pg_sleep(30)","idle":false,' +
+      '"running":true,"background":false}],"truncated":true}',
   );
   expect(list.truncated).toBe(true);
   expect(list.processes[0].transactionSeconds).toBe(30);
+  // Microseconds since the epoch stay exact in a number until the year 2255.
+  expect(list.processes[0].started).toBe(1765200000123456);
+  expect(list.processes[0].running).toBe(true);
   const bare: ProcessInfo = JSON.parse(
-    '{"id":7,"user":null,"host":null,"database":null,"application":null,"state":null,' +
-      '"wait":null,"seconds":null,"transactionSeconds":null,"query":null,"idle":true,"background":true}',
+    '{"id":7,"started":null,"user":null,"host":null,"database":null,"application":null,' +
+      '"state":null,"wait":null,"seconds":null,"transactionSeconds":null,"query":null,' +
+      '"idle":true,"running":false,"background":true}',
   );
   const keys: (keyof ProcessInfo)[] = [
     "id",
+    "started",
     "user",
     "host",
     "database",
@@ -851,16 +1240,28 @@ test("ProcessList, ProcessInfo, KillAction and KillOutcome (Process List)", () =
     "transactionSeconds",
     "query",
     "idle",
+    "running",
     "background",
   ];
   expect(Object.keys(bare)).toEqual(keys);
   expect(bare.query).toBeNull();
   const actions: KillAction[] = JSON.parse('["query","connection"]');
   expect(actions).toEqual(["query", "connection"]);
+  // What `processesKillSql` / `processesKill` send: the two numbers, nothing else.
+  const target: KillTarget = { id: 1234, started: 1765200000123456 };
+  expect(JSON.stringify(target)).toBe('{"id":1234,"started":1765200000123456}');
+  const mysqlTarget: KillTarget = { id: 9, started: null };
+  expect(JSON.stringify(mysqlTarget)).toBe('{"id":9,"started":null}');
+  const statement: KillStatement = JSON.parse('{"id":9,"sql":"KILL QUERY 9","background":true}');
+  expect(Object.keys(statement)).toEqual(["id", "sql", "background"]);
   const outcome: KillOutcome = JSON.parse(
-    '{"id":1234,"sql":"KILL QUERY 1234","error":"no such process (it may have ended)"}',
+    '{"id":1234,"sql":"KILL QUERY 1234","kind":"notFound","error":"no such process (it may have ended)"}',
   );
-  expect(Object.keys(outcome)).toEqual(["id", "sql", "error"]);
-  const sent: KillOutcome = { id: 5, sql: "SELECT pg_cancel_backend(5)", error: null };
+  expect(Object.keys(outcome)).toEqual(["id", "sql", "kind", "error"]);
+  const kinds: KillOutcomeKind[] = JSON.parse(
+    '["killed","notFound","notPermitted","notAClient","lost","notSent","failed"]',
+  );
+  expect(kinds).toHaveLength(7);
+  const sent: KillOutcome = { id: 5, sql: "SELECT pg_cancel_backend(5)", kind: "killed", error: null };
   expect(sent.error).toBeNull();
 });

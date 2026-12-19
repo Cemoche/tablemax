@@ -23,6 +23,7 @@ import {
   defaultKeyValueSchema,
   defaultSchema,
   documentCapabilities,
+  engineOffers,
   keyValueCapabilities,
   sqlCapabilities,
   useWorkspaces,
@@ -53,10 +54,12 @@ const PG_CAPS: Capabilities = { ...sqlCapabilities("postgres") };
 /** The backend's WorkspaceInfo; capabilities follow the dialect unless given. */
 const info = (over: Partial<WorkspaceInfo> = {}): WorkspaceInfo => ({
   workspaceId: "w1",
+  security: { tls: "unknown" as const, sshTunnel: false },
   connectionId: "c1",
   dialect: "postgres",
   serverVersion: "16",
   database: null,
+  target: "server-1",
   capabilities: { ...PG_CAPS, databaseSwitch: (over.dialect ?? "postgres") === "postgres" },
   ...over,
 });
@@ -69,6 +72,8 @@ beforeEach(() => {
     closeRequest: null,
     connectRequest: null,
     reconnectAsk: null,
+    queryTabAsk: null,
+    queryTabPending: null,
   });
   useQueryRuns.setState({ runs: {} });
   usePendingChanges.setState({
@@ -145,6 +150,24 @@ test("opening the same table twice activates the existing tab", async () => {
   openTableTab(id, { schema: "public", name: "users" });
   expect(ws().tabs).toHaveLength(2);
   expect(ws().activeTabId).toBe(ws().tabs[0].id);
+});
+
+test("closeTableTabs closes every tab of the dropped table and only those", async () => {
+  const id = await open();
+  const { openTableTab, openQueryTab, closeTableTabs } = useWorkspaces.getState();
+  openTableTab(id, { schema: "public", name: "users" });
+  openTableTab(id, { schema: "public", name: "orders" });
+  openTableTab(id, { schema: "audit", name: "users" });
+  openQueryTab(id);
+  closeTableTabs(id, { schema: "public", name: "users" });
+  expect(ws().tabs.map((t) => (t.kind === "table" ? `${t.object.schema}.${t.object.name}` : t.kind))).toEqual([
+    "public.orders",
+    "audit.users",
+    "query",
+  ]);
+  // Nothing of the table left: no-op.
+  closeTableTabs(id, { schema: "public", name: "users" });
+  expect(ws().tabs).toHaveLength(3);
 });
 
 test("can open 200 tabs without limit", async () => {
@@ -336,6 +359,9 @@ test("navigateTableTab changes the object and title of a table tab, in place", a
     object: { schema: "sales", name: "customers" },
     title: "customers",
     preview: false,
+    // The database and the target it was opened on stay its own (#725, #768).
+    database: null,
+    target: "server-1",
   });
   expect(useGridViews.getState().getTrail(table.id)).toEqual(trail);
   // Query tabs have no object: unchanged.
@@ -591,7 +617,13 @@ test("openWorkspace connects a disconnected workspace in place, keeping its tabs
     activeTabId: "t1",
     mru: ["t1", "t2"],
   });
-  expect(ws().tabs).toEqual(restored().tabs);
+  // Restored tabs record no database nor target: they take the ones the workspace connected
+  // to (#725, #768); a tab that recorded them keeps them (workspaces.switchTabs.test.ts,
+  // workspaces.otherServer.test.ts).
+  expect(ws().tabs).toEqual(
+    restored().tabs.map((t) => (t.kind === "table" ? { ...t, database: ws().database, target: "server-1" } : t)),
+  );
+  expect(ws().tabs.find((t) => t.kind === "table")).toHaveProperty("database");
   expect(useWorkspaces.getState().activeWorkspaceId).toBe("w1");
   // Numbering carries over to the new id.
   useWorkspaces.getState().openQueryTab("w1");
@@ -719,6 +751,149 @@ test("a connected workspace never requests a connect", async () => {
   expect(useWorkspaces.getState().connectRequest).toBeNull();
 });
 
+// ---- #371: a SQL tab asked for on a disconnected workspace ----
+
+test("requestQueryTab on a connected workspace opens the tab at once, no offer, no connect", async () => {
+  const id = await open();
+  useWorkspaces.getState().requestQueryTab(id, { sql: "select 2" });
+  expect(ws().tabs[ws().tabs.length - 1]).toMatchObject({ kind: "query", sql: "select 2" });
+  expect(useWorkspaces.getState().queryTabAsk).toBeNull();
+  expect(useWorkspaces.getState().connectRequest).toBeNull();
+});
+
+test("requestQueryTab on a disconnected workspace opens no tab and offers to connect; nothing connects yet", () => {
+  restore();
+  useWorkspaces.getState().requestQueryTab("restored:1", { sql: "select 2" });
+  expect(ws().tabs).toHaveLength(2);
+  expect(useWorkspaces.getState().queryTabAsk).toEqual({ wsId: "restored:1", request: { sql: "select 2" } });
+  expect(useWorkspaces.getState().connectRequest).toBeNull();
+});
+
+test("accepting the offer requests the normal connect; the tab asked for waits for it", () => {
+  restore();
+  useWorkspaces.getState().requestQueryTab("restored:1", { sql: "select 2", savedName: "q", run: true });
+  useWorkspaces.getState().confirmQueryTab();
+  expect(useWorkspaces.getState().queryTabAsk).toBeNull();
+  expect(useWorkspaces.getState().connectRequest).toEqual({ workspaceId: "restored:1" });
+  expect(useWorkspaces.getState().queryTabPending).toEqual({
+    connectionId: "c1",
+    request: { sql: "select 2", savedName: "q", run: true },
+  });
+  expect(ws().tabs).toHaveLength(2);
+});
+
+test("cancelling the offer drops the request: no tab, no connect", () => {
+  restore();
+  useWorkspaces.getState().requestQueryTab("restored:1");
+  useWorkspaces.getState().cancelQueryTab();
+  expect(useWorkspaces.getState().queryTabAsk).toBeNull();
+  expect(useWorkspaces.getState().connectRequest).toBeNull();
+  expect(ws().tabs).toHaveLength(2);
+});
+
+/** Restored, the offer accepted with `request`, then connected (w1). */
+const acceptedThenConnected = async (request: Parameters<ReturnType<typeof useWorkspaces.getState>["requestQueryTab"]>[1]) => {
+  restore();
+  useWorkspaces.setState({ queryTabPending: null });
+  useChrome.setState({ runRequests: {} });
+  useWorkspaces.getState().requestQueryTab("restored:1", request);
+  useWorkspaces.getState().confirmQueryTab();
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue(info());
+  vi.mocked(ipc.schemasList).mockResolvedValue(["audit"]);
+  await useWorkspaces.getState().openWorkspace("c1");
+  expect(ws()).toMatchObject({ id: "w1", status: "connected" });
+};
+const lastTab = () => ws().tabs[ws().tabs.length - 1];
+
+test("a successful connect opens the tab asked for, on screen, and runs it; then the request is gone", async () => {
+  await acceptedThenConnected({ sql: "select 3", run: true });
+  useWorkspaces.getState().settleQueryTab("c1", true);
+  expect(lastTab()).toMatchObject({ kind: "query", sql: "select 3" });
+  expect(ws().activeTabId).toBe(lastTab().id);
+  expect(useChrome.getState().runRequests[lastTab().id]).toBe(1);
+  expect(useWorkspaces.getState().queryTabPending).toBeNull();
+  // Settling again (another connect later) opens nothing more.
+  useWorkspaces.getState().settleQueryTab("c1", true);
+  expect(ws().tabs).toHaveLength(3);
+});
+
+test("a saved query asked for opens linked to its name", async () => {
+  await acceptedThenConnected({ sql: "select 4", savedName: "Saved" });
+  useWorkspaces.getState().settleQueryTab("c1", true);
+  expect(lastTab()).toMatchObject({ kind: "query", title: "Saved", savedName: "Saved", sql: "select 4" });
+  expect(useChrome.getState().runRequests).toEqual({});
+});
+
+test("a failed, cancelled or superseded connect drops the request: nothing opens, even on a later connect", async () => {
+  await acceptedThenConnected({ sql: "select 3", run: true });
+  useWorkspaces.getState().settleQueryTab("c1", false);
+  expect(useWorkspaces.getState().queryTabPending).toBeNull();
+  useWorkspaces.getState().settleQueryTab("c1", true);
+  expect(ws().tabs).toHaveLength(2);
+  expect(useChrome.getState().runRequests).toEqual({});
+});
+
+test("another connection's connect leaves the request alone", async () => {
+  await acceptedThenConnected({ sql: "select 3" });
+  useWorkspaces.getState().settleQueryTab("c2", true);
+  expect(useWorkspaces.getState().queryTabPending).not.toBeNull();
+  expect(ws().tabs).toHaveLength(2);
+});
+
+test("connected while the user went to another workspace: the tab opens with its text but does not run", async () => {
+  await acceptedThenConnected({ sql: "select 3", run: true });
+  useWorkspaces.setState((s) => ({ workspaces: [...s.workspaces, { ...ws(), id: "w2", connectionId: "c2" }], activeWorkspaceId: "w2" }));
+  useWorkspaces.getState().settleQueryTab("c1", true);
+  expect(lastTab()).toMatchObject({ kind: "query", sql: "select 3" });
+  expect(useChrome.getState().runRequests).toEqual({});
+});
+
+test("closing the workspace while it connects drops the request and the offer", async () => {
+  restore();
+  useWorkspaces.getState().requestQueryTab("restored:1", { sql: "select 3", run: true });
+  useWorkspaces.getState().confirmQueryTab();
+  await useWorkspaces.getState().closeWorkspace("restored:1");
+  expect(useWorkspaces.getState().queryTabPending).toBeNull();
+  restore();
+  useWorkspaces.getState().requestQueryTab("restored:1");
+  await useWorkspaces.getState().closeWorkspace("restored:1");
+  expect(useWorkspaces.getState().queryTabAsk).toBeNull();
+});
+
+test("an offer still open when the workspace connects another way follows it: accepting opens the tab", async () => {
+  restore();
+  useWorkspaces.getState().requestQueryTab("restored:1", { sql: "select 5" });
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue(info());
+  vi.mocked(ipc.schemasList).mockResolvedValue(["audit"]);
+  await useWorkspaces.getState().openWorkspace("c1");
+  expect(useWorkspaces.getState().queryTabAsk?.wsId).toBe("w1");
+  useWorkspaces.getState().confirmQueryTab();
+  expect(lastTab()).toMatchObject({ kind: "query", sql: "select 5" });
+  expect(useWorkspaces.getState().connectRequest).toBeNull();
+});
+
+test("a run asked for where no tab can open runs nothing, never the active SQL tab", async () => {
+  const id = await open();
+  useWorkspaces.getState().openQueryTab(id, "select 1");
+  const active = ws().activeTabId!;
+  useChrome.setState({ runRequests: {} });
+  // A ClickHouse workspace without its SQL editor opens no query tab (fail closed).
+  useWorkspaces.setState((s) => ({
+    workspaces: s.workspaces.map((w) => ({ ...w, kind: "clickHouse" as const, capabilities: { ...PG_CAPS, sqlEditor: false } })),
+  }));
+  useWorkspaces.getState().requestQueryTab(id, { sql: "select 2", run: true });
+  expect(ws().activeTabId).toBe(active);
+  expect(useChrome.getState().runRequests).toEqual({});
+});
+
+test("splitting a disconnected workspace opens an empty pane, not a dead SQL tab", () => {
+  restore();
+  useWorkspaces.getState().splitPane("restored:1", "right");
+  expect(ws().split).not.toBeNull();
+  expect(ws().tabs).toHaveLength(2);
+  expect(useWorkspaces.getState().queryTabAsk).toBeNull();
+});
+
 test("restoreWorkspaces skips a connection already open and keeps the active workspace", async () => {
   const id = await open();
   useWorkspaces.getState().restoreWorkspaces(
@@ -831,22 +1006,7 @@ test("toggleSidebar flips the app-level sidebar flag", () => {
 
 test("before its first connect a document workspace has the document capabilities", () => {
   restore();
-  expect(capabilitiesOf({ ...ws(), dialect: null })).toEqual({
-    keyValue: false,
-    sqlEditor: false,
-    gridEditing: false,
-    routines: false,
-    ddl: false,
-    foreignKeys: false,
-    documents: true,
-    databaseSwitch: false,
-    throughput: false,
-    structureEditing: false,
-    boards: false,
-    diagrams: false,
-    users: false,
-    processes: false,
-  });
+  expect(capabilitiesOf({ ...ws(), dialect: null })).toEqual(documentCapabilities);
 });
 
 test("capabilities_of_uses_kind_before_connect: Redis is key-value, MongoDB stays documents", () => {
@@ -1709,24 +1869,13 @@ test("the graph a diagram tab read is dropped with the tab, on every way it clos
 // ---- ClickHouse (plan 2026-12-08 ClickHouse, Task 10) ----
 
 test("clickhouse_capabilities_mirror_rust", () => {
-  // `driver::capabilities(ClickHouse)`: an allowlist of `sqlEditor`, `ddl` and `throughput`.
-  const expected: Capabilities = {
-    keyValue: false,
-    sqlEditor: true,
-    gridEditing: false,
-    routines: false,
-    ddl: true,
-    foreignKeys: false,
-    documents: false,
-    databaseSwitch: false,
-    throughput: true,
-    structureEditing: false,
-    boards: false,
-    diagrams: false,
-    users: false,
-    processes: false,
-  };
-  expect(sqlCapabilities("clickHouse")).toEqual(expected);
+  // `driver::capabilities(ClickHouse)`: an allowlist of `sqlEditor`, `ddl` and `throughput`; the
+  // whole row is in `src/lib/capabilities.json` (see capabilities.fixture.test.ts).
+  expect(Object.entries(sqlCapabilities("clickHouse")).filter(([, on]) => on).map(([k]) => k).sort()).toEqual([
+    "ddl",
+    "sqlEditor",
+    "throughput",
+  ]);
   expect(STRUCTURE_EDITING.clickHouse).toBe(false);
   expect(Object.keys(sqlCapabilities("clickHouse")).sort()).toEqual(Object.keys(sqlCapabilities("postgres")).sort());
 });
@@ -1764,4 +1913,41 @@ test("a ClickHouse workspace offers nothing without the clickhouse flag (restore
   );
   useWorkspaces.getState().openQueryTab(w.id);
   expect(useWorkspaces.getState().workspaces[0].tabs).toHaveLength(1);
+});
+
+test("engine_offers: what the engines this build connects to offer, experimental ones by their flag, and open workspaces", () => {
+  const off = { sqlserver: false, redis: false, clickhouse: false };
+  expect(engineOffers("sqlEditor", off, [])).toBe(true);
+  expect(engineOffers("databaseSwitch", off, [])).toBe(true);
+  // Off for every engine of this build: nothing offers it, flags or not.
+  for (const cap of ["processes", "users", "boards"] as const) {
+    expect(engineOffers(cap, off, []), cap).toBe(false);
+    expect(engineOffers(cap, { sqlserver: true, redis: true, clickhouse: true }, []), cap).toBe(false);
+  }
+  // MongoDB is in every build (#76); the experimental engines count only with their flag.
+  expect(engineOffers("documents", off, [])).toBe(true);
+  expect(engineOffers("keyValue", off, [])).toBe(false);
+  expect(engineOffers("keyValue", { ...off, redis: true }, [])).toBe(true);
+  // An open workspace counts with what its connection reported.
+  const reported = { dialect: "postgres" as const, kind: "postgres" as const, capabilities: { ...PG_CAPS, processes: true } };
+  expect(engineOffers("processes", off, [reported])).toBe(true);
+  expect(engineOffers("processes", off, [{ ...reported, capabilities: PG_CAPS }])).toBe(false);
+});
+
+test("the session's negotiated TLS state is kept on open, refreshed by a reconnect and a database switch, dropped on a failed one (#612)", async () => {
+  const off = { tls: "off" as const, sshTunnel: false };
+  const tls = { tls: "unverified" as const, sshTunnel: false };
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue(info({ security: off }));
+  vi.mocked(ipc.schemasList).mockResolvedValue(["public"]);
+  const id = await open();
+  expect(ws().security).toEqual(off);
+  vi.mocked(ipc.workspaceReconnect).mockResolvedValue(info({ security: tls }));
+  await useWorkspaces.getState().reconnectWorkspace(id);
+  expect(ws().security).toEqual(tls);
+  vi.mocked(ipc.workspaceSwitchDatabase).mockResolvedValue(info({ database: "other", security: off }));
+  await useWorkspaces.getState().switchDatabase(id, "other");
+  expect(ws().security).toEqual(off);
+  vi.mocked(ipc.workspaceReconnect).mockRejectedValue({ kind: "connection", message: "refused" });
+  await expect(useWorkspaces.getState().reconnectWorkspace(id)).rejects.toMatchObject({ message: "refused" });
+  expect(ws()).toMatchObject({ status: "disconnected", security: null });
 });

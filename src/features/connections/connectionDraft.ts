@@ -5,9 +5,10 @@ import {
   isSshPassphraseRequired,
   isSshPasswordRequired,
 } from "../../lib/errors";
-import { splitCommaPort } from "../../lib/connectionUrl";
-import { MONGO_REPEATABLE_OPTION, mongoUriPassword } from "../../lib/mongoUri";
+import { HOST_REFUSED, splitCommaPort } from "../../lib/connectionUrl";
+import { MONGO_REPEATABLE_OPTION, mongoUriPassword, mongoUriPendingPassword } from "../../lib/mongoUri";
 import { redisDbIndex } from "../../lib/redisUrl";
+import { bracket } from "../../lib/urlParts";
 import { defaultSslMode, defaultSslModeFor, isLocalHost, sslModesFor } from "../../lib/ssl";
 import { strings } from "../../lib/strings";
 import {
@@ -19,6 +20,7 @@ import {
   type PasswordMode,
   type RedisSettings,
   type SshSettings,
+  type SslConfig,
   type SslMode,
 } from "../../lib/types";
 
@@ -33,7 +35,10 @@ const DEFAULT_PORT: Record<DriverKind, number> = {
   redis: 6379,
 };
 
-/** Does the driver take a client certificate and key? MongoDB and SQL Server take a CA file only. */
+/**
+ * Does the driver take a client certificate and key? MongoDB and SQL Server take a CA file
+ * only. ClickHouse takes both (spec §4: its TLS is the shared `tls::rustls_client_config`).
+ */
 export const takesClientCert = (kind: DriverKind): boolean => {
   switch (kind) {
     case "postgres":
@@ -41,13 +46,41 @@ export const takesClientCert = (kind: DriverKind): boolean => {
     case "mariaDb":
     case "sqlite":
     case "redis":
+    case "clickHouse":
       return true;
     case "sqlServer":
-    case "clickHouse": // the connection form (Task 12) decides; a CA file only until then
     case "mongoDb":
       return false;
   }
 };
+
+/**
+ * The port of ClickHouse's HTTP interface for a TLS mode (spec §4): 8123 for HTTP, 8443
+ * for HTTPS. A new ClickHouse connection's port follows its mode while it is one of these
+ * (`withClickHousePort`).
+ */
+export const clickHousePortFor = (mode: SslMode): number => (mode === "disable" ? 8123 : 8443);
+
+/** 9000 and 9440: the ports of ClickHouse's native protocol, which TableMax does not speak (spec K1). */
+export const isNativeClickHousePort = (port: number): boolean => port === 9000 || port === 9440;
+
+/**
+ * `next`, the draft after an edit of `prev`, with a ClickHouse port that follows the TLS
+ * mode (spec §4): when the edit changed the mode (picked, or the default following host and
+ * SSH) and the port was the previous mode's default, it becomes the new mode's; switching
+ * to ClickHouse gives the port of the mode it lands on. A port the user typed (in this edit,
+ * or any port that is not the previous mode's default) is never changed, and the port
+ * never changes the mode. Other drivers are left alone.
+ */
+export function withClickHousePort(prev: ConnectionConfig, next: ConnectionConfig): ConnectionConfig {
+  if (next.kind !== "clickHouse") return next;
+  const port = clickHousePortFor(next.ssl.mode);
+  if (next.port === port) return next;
+  // Switching to ClickHouse: `driverPatch` gave the HTTP port.
+  if (prev.kind !== "clickHouse") return next.port === DEFAULT_PORT.clickHouse ? { ...next, port } : next;
+  if (next.port !== prev.port || next.ssl.mode === prev.ssl.mode) return next;
+  return next.port === clickHousePortFor(prev.ssl.mode) ? { ...next, port } : next;
+}
 
 export const blankConnection = (): ConnectionConfig => ({
   id: "",
@@ -112,12 +145,13 @@ export function redisProblem(c: ConnectionConfig): string | null {
  * backend forces "none" too). A stored verify-ca on MySQL/MariaDB (unsupported there)
  * shows as verify-full, the closest stricter mode, instead of a blank select. A MongoDB
  * connection always has its MongoDB settings (the backend refuses one without), a Redis
- * one its Redis settings (the defaults when it was stored without).
+ * one its Redis settings (the defaults when it was stored without). A stored ClickHouse
+ * prefer is disable (`storedClickHouse`).
  */
 export const normalize = (c: ConnectionConfig): ConnectionConfig => {
   const withMongo = c.kind === "mongoDb" && !c.mongo ? { ...c, mongo: blankMongo() } : c;
   const withRedis = withMongo.kind === "redis" && !withMongo.redis ? { ...withMongo, redis: blankRedis() } : withMongo;
-  const out = withSslMode(withRedis, true);
+  const out = withSslMode(storedClickHouse(withRedis), true);
   const noPassword = out.kind === "sqlite" && out.passwordMode !== "none";
   return noPassword ? { ...out, passwordMode: "none" } : out;
 };
@@ -146,9 +180,18 @@ export function sqliteFileDraft(path: string): ConnectionConfig {
 function passwordModeFor(c: ConnectionConfig, kind: DriverKind): PasswordMode {
   if (kind === "sqlite") return "none";
   if (kind === "redis") return c.kind === "redis" ? c.passwordMode : "none";
-  const hadNone = (c.kind === "sqlite" || c.kind === "redis") && c.passwordMode === "none";
+  // ClickHouse offers "none" too (its `default` user often has no password), and keeps it.
+  if (kind === "clickHouse" && c.kind === "clickHouse") return c.passwordMode;
+  const hadNone = (c.kind === "sqlite" || c.kind === "redis" || c.kind === "clickHouse") && c.passwordMode === "none";
   return hadNone ? "keyring" : c.passwordMode;
 }
+
+/**
+ * The engines whose form offers the "none" storage (no password): SQLite (always none),
+ * Redis and ClickHouse. The others' storage is the keyring or "ask".
+ */
+export const offersNoPassword = (kind: DriverKind): boolean =>
+  kind === "sqlite" || kind === "redis" || kind === "clickHouse";
 
 /** The changes of switching `c` to the `kind` driver. */
 export const driverPatch = (c: ConnectionConfig, kind: DriverKind): Partial<ConnectionConfig> => ({
@@ -169,7 +212,7 @@ export const driverPatch = (c: ConnectionConfig, kind: DriverKind): Partial<Conn
  * The SSL mode a connection starts with (and follows until the user picks one): SQL
  * drivers as `defaultSslMode`; MongoDB, which has no opportunistic TLS, disable on a local
  * host or through SSH and verify-full for a remote host or an SRV record (spec §5); Redis
- * the same without SRV (`defaultSslModeFor`).
+ * and ClickHouse the same without SRV (`defaultSslModeFor`, mirror of `tls::default_ssl_mode_for`).
  */
 export function defaultModeFor(c: ConnectionConfig): SslMode {
   if (c.kind !== "mongoDb") return defaultSslModeFor(c.kind, c.host, c.ssh !== null);
@@ -191,9 +234,10 @@ function mongoMode(c: ConnectionConfig, mode: SslMode): SslMode {
  * `c` with the SSL mode of the user's `choice` (null: none, the default for its host and
  * SSH tunnel), as its driver supports it: verify-full instead of verify-ca on MySQL/MariaDB
  * (the closest stricter mode); MongoDB as `mongoMode`; Redis, which has no prefer, the
- * default for its host instead. The choice outlives what the driver or the tunnel make of
- * it: a verify-full that is require through SSH is verify-full again once the tunnel is
- * removed.
+ * default for its host instead, and so does ClickHouse (a prefer carried over from another
+ * driver must not land on plain HTTP: review of #558; a stored one is `storedClickHouse`'s).
+ * The choice outlives what the driver or the tunnel make of it: a verify-full that is
+ * require through SSH is verify-full again once the tunnel is removed.
  */
 export function withSslChoice(c: ConnectionConfig, choice: SslMode | null): ConnectionConfig {
   const mode = choice ?? defaultModeFor(c);
@@ -202,11 +246,30 @@ export function withSslChoice(c: ConnectionConfig, choice: SslMode | null): Conn
       ? mongoMode(c, mode)
       : sslModesFor(c.kind).includes(mode)
         ? mode
-        : c.kind === "redis"
+        : c.kind === "redis" || c.kind === "clickHouse"
           ? defaultModeFor(c)
           : "verifyFull";
   return allowed === c.ssl.mode ? c : { ...c, ssl: { ...c.ssl, mode: allowed } };
 }
+
+/**
+ * A STORED ClickHouse config with prefer (written by hand: the backend refuses it) as the
+ * disable the plan says it is (HTTP or HTTPS is the port, there is nothing to fall back to;
+ * on a remote host the form then shows its clear-text warning, and its port is kept). Not
+ * for a prefer carried over from another driver by a switch, which `withSslChoice` makes
+ * the host's default.
+ */
+function storedClickHouse(c: ConnectionConfig): ConnectionConfig {
+  return c.kind === "clickHouse" && c.ssl.mode === "prefer" ? { ...c, ssl: { ...c.ssl, mode: "disable" } } : c;
+}
+
+/**
+ * The form's draft after an edit `p` of `prev`, under the user's SSL `choice`: the mode as
+ * the driver supports it (`withSslChoice`), then a ClickHouse port that follows it
+ * (`withClickHousePort`).
+ */
+export const editDraft = (prev: ConnectionConfig, p: Partial<ConnectionConfig>, choice: SslMode | null): ConnectionConfig =>
+  withClickHousePort(prev, withSslChoice({ ...prev, ...p }, choice));
 
 /** `withSslChoice` with the mode `c` holds as the choice (`picked`), or none. */
 export const withSslMode = (c: ConnectionConfig, picked: boolean): ConnectionConfig =>
@@ -221,32 +284,13 @@ export const withSslMode = (c: ConnectionConfig, picked: boolean): ConnectionCon
  */
 export function sslModePicked(c: ConnectionConfig | null, sslExplicit: boolean): boolean {
   if (!c) return false;
-  return sslExplicit || c.ssl.mode !== defaultModeFor(c);
+  const stored = storedClickHouse(c);
+  return sslExplicit || stored.ssl.mode !== defaultModeFor(stored);
 }
 
 /** The user's SSL choice for `withSslChoice` in a config loaded into the form (`sslModePicked`). */
 export const sslChoiceOf = (c: ConnectionConfig | null, sslExplicit: boolean): SslMode | null =>
-  c && sslModePicked(c, sslExplicit) ? c.ssl.mode : null;
-
-/**
- * The engines whose Host is checked as text: a server name or an IP address, nothing else.
- * SQL Server and Redis (#297: no Unix socket yet, so no "/" either); the other engines
- * join here (#483: PostgreSQL's Host may be a socket path, which starts with "/").
- */
-const hostIsCheckedAsText = (kind: DriverKind): boolean => {
-  switch (kind) {
-    case "sqlServer":
-    case "redis":
-      return true;
-    case "postgres":
-    case "mySql":
-    case "mariaDb":
-    case "sqlite":
-    case "clickHouse":
-    case "mongoDb":
-      return false;
-  }
-};
+  c && sslModePicked(c, sslExplicit) ? storedClickHouse(c).ssl.mode : null;
 
 /** `server,` with no port after the comma (yet). */
 const TRAILING_COMMA = /\s*,\s*$/;
@@ -278,8 +322,13 @@ function sqlServerHostProblem(host: string): string | null {
 export function hostProblem(c: ConnectionConfig): string | null {
   if (c.kind === "sqlite") return null;
   const host = c.host.trim();
-  if (hostIsCheckedAsText(c.kind) && /[@/\s]/.test(host)) return strings.form.hostOnly;
-  return c.kind === "sqlServer" ? sqlServerHostProblem(host) : null;
+  // PostgreSQL's Host may be the directory of its Unix socket: a path, never a user info.
+  if (c.kind === "postgres" && host.startsWith("/")) return /[@\p{Cc}]/u.test(host) ? strings.form.hostOnly : null;
+  if (/[@/\s]/.test(host)) return strings.form.hostOnly;
+  // SQL Server's own syntaxes first (`srv\INSTANCE` says to give the port), then what no
+  // engine's Host holds: a backslash, ";", "?", "#", "=", "&" or a control character (#483).
+  const sqlServer = c.kind === "sqlServer" ? sqlServerHostProblem(host) : null;
+  return sqlServer ?? (HOST_REFUSED.test(host) ? strings.form.hostOnly : null);
 }
 
 /**
@@ -334,18 +383,84 @@ export function errorText(err: AppError): string {
   return err.message;
 }
 
+/** Longest host shown, in characters (a saved host is free text). */
+const HOST_SHOWN_MAX = 64;
+/** Hosts of a replica set named before "+N". */
+const HOSTS_SHOWN = 2;
+
+const validPort = (port: unknown): number | null =>
+  typeof port === "number" && Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+
+/**
+ * One saved host as [host, port | null] for display, or null when nothing safe is left.
+ * A host saved before validation existed may be a whole URI: the scheme, the user info
+ * (everything up to the last "@", password included), the path and the options are dropped,
+ * and a "user:word" with no "@" is refused, not printed.
+ */
+function shownHost(raw: unknown): [string, number | null] | null {
+  if (typeof raw !== "string") return null;
+  let s = raw.trim().replace(/^[a-z][a-z0-9+.-]*:\/\//i, "");
+  const at = s.lastIndexOf("@");
+  if (at >= 0) s = s.slice(at + 1);
+  s = s.split(/[/?#,\s]/)[0] ?? "";
+  let host = s;
+  let port: number | null = null;
+  const bracketed = /^\[([^\]]+)\](?::(\d{1,5}))?$/.exec(s);
+  if (bracketed) {
+    host = bracketed[1];
+    port = bracketed[2] ? validPort(Number(bracketed[2])) : null;
+  } else {
+    const colons = s.split(":").length - 1;
+    if (colons === 1) {
+      const [h, tail] = s.split(":");
+      if (!/^\d{1,5}$/.test(tail)) return null;
+      host = h;
+      port = validPort(Number(tail));
+    } else if (/[[\]]/.test(s)) return null;
+  }
+  if (!host) return null;
+  if (host.length > HOST_SHOWN_MAX) host = `${host.slice(0, HOST_SHOWN_MAX)}…`;
+  return [host, port];
+}
+
+const hostText = ([host, port]: [string, number | null]) => `${bracket(host)}${port === null ? "" : `:${port}`}`;
+
+/**
+ * Where a saved connection points, for a label: `host:port`; the SRV name alone for a MongoDB
+ * `+srv` connection (DNS gives host and port); IPv6 in brackets; the first two hosts of a MongoDB
+ * replica set then `+N`. No port that is missing, zero or out of range. Never the user info of
+ * a host that was saved as a URI. "" when there is nothing to show (SQLite, an empty host).
+ */
+export function connectionEndpoint(c: ConnectionConfig): string {
+  if (c.kind === "sqlite") return "";
+  const srv = c.kind === "mongoDb" && c.mongo?.srv === true;
+  const first = shownHost(c.host);
+  const hosts = first ? [hostText([first[0], srv ? null : (first[1] ?? validPort(c.port))])] : [];
+  if (c.kind === "mongoDb" && !srv) {
+    for (const extra of c.mongo?.extraHosts ?? []) {
+      const h = shownHost(extra);
+      if (h) hosts.push(hostText(h));
+    }
+  }
+  const more = hosts.length - HOSTS_SHOWN;
+  const shown = hosts.slice(0, HOSTS_SHOWN).join(", ");
+  return more > 0 ? `${shown} ${strings.connections.moreHosts(more)}` : shown;
+}
+
 /**
  * The subtitle of a connection row: `tag : host:port : database` (no database part when
- * there is none), `tag : path` for SQLite. A Redis database is named as in the sidebar: `db3`.
+ * there is none; no port for MongoDB +srv connections), `tag : path` for SQLite.
+ * A Redis database is named as in the sidebar: `db3`.
  */
 export function connectionSubtitle(c: ConnectionConfig): string {
   const tag = strings.env[c.envTag] ?? c.envTag;
   const sep = strings.connections.subtitleSeparator;
   const index = c.kind === "redis" && c.database ? redisDbIndex(c.database) : null;
+  const endpoint = connectionEndpoint(c);
   const where =
     c.kind === "sqlite"
       ? [c.sqlitePath]
-      : [`${c.host}:${c.port}`, index === null ? c.database : `db${index}`];
+      : [endpoint, index === null ? c.database : `db${index}`];
   return [tag, ...where.filter((p): p is string => !!p)].join(sep);
 }
 
@@ -383,6 +498,9 @@ export function withUrlImport(
   } else if (c.kind === "redis") {
     next.redis = null;
     if (next.passwordMode === "none" && next.kind !== "sqlite") next.passwordMode = "keyring";
+  } else if (c.kind === "clickHouse" && next.passwordMode === "none" && !offersNoPassword(next.kind)) {
+    // A ClickHouse draft without a password becomes an engine whose form has no "none".
+    next.passwordMode = "keyring";
   }
   if (next.name.trim()) return next;
   const name =
@@ -430,6 +548,133 @@ export function takeUriPassword(text: string): { text: string; password: string 
   return { text: text.slice(0, span.start) + text.slice(span.end), password };
 }
 
+export const URI_MASK = "•";
+
+/**
+ * The hidden part of the URI field's text (#651), as [start, end): from after the ":" of a
+ * password still waiting for its "@" to the end of the text. `maskFrom` is where the hidden
+ * part of this text started after the last edit: once hidden, a part stays hidden (digits typed
+ * there later included, and while it is empty) while its ":" is there and no "@" ended it; else
+ * `mongoUriPendingPassword` decides (a never hidden `host:27017` stays in clear).
+ */
+export function uriHiddenSpan(text: string, maskFrom: number | null): { start: number; end: number } | null {
+  if (mongoUriPassword(text)) return null;
+  const sticky = maskFrom !== null && maskFrom > 0 && maskFrom <= text.length && text[maskFrom - 1] === ":" ? maskFrom : null;
+  // The earlier of the two: a ":" typed in the credentials before a hidden part starts the
+  // password there (the first ":" of the user info), so the text between the two is hidden too.
+  // A ":" elsewhere (after a "/", "?" or "#", in an IPv6 "[…]", in the scheme) is no such
+  // start: the rule finds none, and the hidden part stays where it was.
+  const rule = mongoUriPendingPassword(text)?.start ?? null;
+  const start = sticky === null ? rule : rule === null ? sticky : Math.min(sticky, rule);
+  return start === null ? null : { start, end: text.length };
+}
+
+/** The URI field's text as shown: the hidden part a dot per UTF-16 unit, so positions match. */
+export function maskUri(text: string, maskFrom: number | null): string {
+  const span = uriHiddenSpan(text, maskFrom);
+  return span ? text.slice(0, span.start) + URI_MASK.repeat(span.end - span.start) + text.slice(span.end) : text;
+}
+
+const isLow = (c: number) => c >= 0xdc00 && c <= 0xdfff;
+const isHigh = (c: number) => c >= 0xd800 && c <= 0xdbff;
+
+/** `i` moved off the middle of a surrogate pair of `text`, towards `dir`. */
+function codePointBoundary(text: string, i: number, dir: -1 | 1): number {
+  if (i > 0 && i < text.length && isLow(text.charCodeAt(i)) && isHigh(text.charCodeAt(i - 1))) return i + (dir < 0 ? -1 : 1);
+  return i;
+}
+
+/** One edit of the URI field's real text: [start, end) replaced by `insert`. */
+export interface UriEdit {
+  start: number;
+  end: number;
+  insert: string;
+}
+
+/**
+ * An edit of the URI field, applied to its real text (#651). The edit is known exactly (the
+ * selection and the event's data), never guessed from the field's text. Its ends move outwards
+ * to code-point boundaries (a dot is one UTF-16 unit: the caret can sit inside a pair). An
+ * edit that removes the ":" before a hidden part removes the hidden part with it: shown again,
+ * it would read as a host name, in clear. Returns the text, the new `maskFrom` and the caret.
+ */
+export function applyUriEdit(
+  before: string,
+  maskFrom: number | null,
+  edit: UriEdit,
+): { text: string; maskFrom: number | null; caret: number } {
+  const start = codePointBoundary(before, Math.max(0, Math.min(edit.start, before.length)), -1);
+  // A caret inside a pair goes before it; a range takes the whole pairs it cuts.
+  let end = edit.end <= edit.start ? start : codePointBoundary(before, Math.max(start, Math.min(edit.end, before.length)), 1);
+  const span = uriHiddenSpan(before, maskFrom);
+  let from: number | null = null;
+  if (span) {
+    if (start < span.start && end >= span.start) end = Math.max(end, span.end);
+    else if (end < span.start) from = span.start + edit.insert.length - (end - start);
+    else from = span.start;
+  }
+  const text = before.slice(0, start) + edit.insert + before.slice(end);
+  return { text, maskFrom: uriHiddenSpan(text, from)?.start ?? null, caret: start + edit.insert.length };
+}
+
+const dots = (text: string) => text.split(URI_MASK).length - 1;
+
+/**
+ * The last check of an edit of the URI field (#651), whatever computed it: the real text gains
+ * no "•" the edit did not insert (a dot read back as text), and what is shown keeps one
+ * character per real one (positions match). False: the edit is refused.
+ */
+export function uriEditIsSafe(before: string, after: string, insert: string, shown: string): boolean {
+  return dots(after) <= dots(before) + dots(insert) && shown.length === after.length;
+}
+
+/** Where an edit of `inputType` at the selection [from, to) of `text` applies; null when it is not one handled here. */
+export function uriEditOf(
+  text: string,
+  from: number,
+  to: number,
+  inputType: string,
+  data: string | null,
+): UriEdit | null {
+  const word = /[\p{L}\p{N}_]/u;
+  const cut = (start: number, end: number): UriEdit => ({ start, end, insert: "" });
+  switch (inputType) {
+    case "insertText":
+    case "insertFromPaste":
+    case "insertFromYank":
+      return data === null ? null : { start: from, end: to, insert: data.replace(/[\r\n]+/g, "") };
+    case "deleteByCut":
+    case "deleteContent":
+      return cut(from, to);
+    case "deleteContentBackward":
+      return from < to ? cut(from, to) : cut(codePointBoundary(text, Math.max(0, from - 1), -1), from);
+    case "deleteContentForward":
+      return from < to ? cut(from, to) : cut(from, codePointBoundary(text, Math.min(text.length, to + 1), 1));
+    case "deleteWordBackward": {
+      if (from < to) return cut(from, to);
+      let i = from;
+      while (i > 0 && !word.test(text[i - 1])) i--;
+      while (i > 0 && word.test(text[i - 1])) i--;
+      return cut(codePointBoundary(text, i, -1), from);
+    }
+    case "deleteWordForward": {
+      if (from < to) return cut(from, to);
+      let i = to;
+      while (i < text.length && !word.test(text[i])) i++;
+      while (i < text.length && word.test(text[i])) i++;
+      return cut(to, codePointBoundary(text, i, 1));
+    }
+    case "deleteSoftLineBackward":
+    case "deleteHardLineBackward":
+      return cut(0, to);
+    case "deleteSoftLineForward":
+    case "deleteHardLineForward":
+      return cut(from, text.length);
+    default:
+      return null;
+  }
+}
+
 const WRAPPED = /^\s*(?:(?:export\s+)?[A-Za-z_][A-Za-z0-9_]*\s*=\s*)?(["'`]?)(mongodb(?:\+srv)?:\/\/[^\s"'`]*)\1\s*;?\s*$/i;
 
 /**
@@ -467,6 +712,42 @@ function canonical(v: unknown): string {
 
 /** Do two drafts hold the same settings (key order and null / absent fields aside)? */
 export const sameDraft = (a: ConnectionConfig, b: ConnectionConfig): boolean => canonical(a) === canonical(b);
+
+/**
+ * What a Test, Save or Connect of `c` is about (#597): every setting that reaches the
+ * server, as a comparable text. Not the ones that stay in the app (id, name, colour, tag,
+ * group, safe mode). A message about an attempt holds the key of the draft it was made
+ * with, and goes when the draft no longer has it.
+ */
+export function connectionKey(c: ConnectionConfig): string {
+  const { id: _id, name: _name, color: _color, envTag: _tag, group: _group, safeMode: _safe, ...sent } = c;
+  return canonical(sent);
+}
+
+/** TLS modes, weakest first (`store.rs` `tls_rank`). */
+const TLS_RANK: Record<SslMode, number> = { disable: 0, prefer: 1, require: 2, verifyCa: 3, verifyFull: 4 };
+
+/**
+ * Whether `next` accepts a server that `stored` refused: a weaker mode, or another CA file
+ * while `stored` verifies certificates. Mirror of `store.rs` `tls_weaker`, which decides;
+ * the form only uses it to say why the password is asked again (#597).
+ */
+export const tlsWeaker = (stored: SslConfig, next: SslConfig): boolean =>
+  TLS_RANK[next.mode] < TLS_RANK[stored.mode] ||
+  (TLS_RANK[stored.mode] >= TLS_RANK.verifyCa && (next.caFile ?? null) !== (stored.caFile ?? null));
+
+/**
+ * The same login on the same servers: driver, host, port and user, and for MongoDB the
+ * whole topology and the way the password is sent (SRV or not, the other hosts, the
+ * authentication mechanism: PLAIN sends it in clear). A password typed for one is kept by
+ * an Import from URL… that leaves them as they are (#597), dropped otherwise: it must not
+ * go unseen to another server, nor in another way.
+ */
+export function sameAccount(a: ConnectionConfig, b: ConnectionConfig): boolean {
+  const mongo = (c: ConnectionConfig) =>
+    c.mongo ? canonical([c.mongo.srv, c.mongo.extraHosts, c.mongo.authMechanism]) : "null";
+  return a.kind === b.kind && a.host === b.host && a.port === b.port && a.user === b.user && mongo(a) === mongo(b);
+}
 
 /**
  * `draft` moved onto `stored`, the connection as saved now (changed behind the form, the

@@ -11,17 +11,24 @@ import {
   conflictFor,
   defaultShortcuts,
   effectiveShortcuts,
+  isActionListed,
   isValidShortcut,
   sameCombination,
   sameCombinations,
+  textFieldKeyFor,
   useEffectiveShortcut,
   withCombination,
+  withoutCombination,
 } from "../../lib/keymap";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import { useModalFocus } from "../../lib/useModalFocus";
 import type { Settings, ThemeSetting } from "../../lib/types";
+import { useFlags } from "../../stores/flags";
 import { useSettings } from "../../stores/settings";
+import { type CheckOutcome, useUpdates } from "../../stores/updates";
+import { StatusText } from "../chrome/StatusText";
+import { engineOffers, useWorkspaces } from "../../stores/workspaces";
 import {
   INTERFACE_SCALE_PERCENTS,
   type NumericSettingKey,
@@ -32,6 +39,7 @@ import {
 } from "./bounds";
 import { formatShortcut, isMac } from "../../lib/platform";
 import { installLayoutTracker, keyPressOf } from "../../lib/shortcuts";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const S = strings.settings;
 const focusRing = "outline-none focus-visible:focus-ring";
@@ -229,14 +237,28 @@ const BUILTIN_OWNERS: Record<BuiltinKeyOwner, string> = {
  * alternates) is a button that records a new one in its place, the others kept (#156); Reset
  * brings every default back.
  */
-function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
+function KeyboardRow({
+  id,
+  label,
+  ownerName,
+}: {
+  id: KeymapActionId;
+  label: string;
+  /** How a refusal names the action that holds a combination (`KeymapSection`). */
+  ownerName: (other: KeymapActionId) => string;
+}) {
   const keymap = useSettings((s) => s.settings.keymap);
   const update = useSettings((s) => s.update);
   /** The combination being recorded (its index in the row), or null. */
   const [recording, setRecording] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const keymapRef = useRef(keymap);
-  keymapRef.current = keymap;
+  useSyncRef(keymapRef, keymap);
+  /** The change buttons, to give the focus back after a combination is removed (#432). */
+  const changeButtons = useRef<(HTMLButtonElement | null)[]>([]);
+  // The recording listener lives across renders: it reads the latest naming.
+  const ownerNameRef = useRef(ownerName);
+  useSyncRef(ownerNameRef, ownerName);
   const combos = effectiveShortcuts(id, keymap);
   const overridden = Object.prototype.hasOwnProperty.call(keymap, id) && !sameCombinations(combos, defaultShortcuts(id));
   // A saved binding another action now uses as well (a default added later, #90), else a
@@ -245,7 +267,7 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
   const owners: ((spec: string) => string | null)[] = [
     (spec) => {
       const other = conflictFor(id, spec, keymap);
-      return other !== null ? strings.keymap[other] : null;
+      return other !== null ? ownerName(other) : null;
     },
     (spec) => {
       const builtin = builtinKeyFor(id, spec);
@@ -262,6 +284,15 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
     }
   }
   const collisionId = useId();
+  // The custom combinations a text field edits with (#377): they act outside text fields
+  // only (`always`), or not in them on the layouts where AltGr types there (`layout`).
+  const fieldKeys = (kind: "always" | "layout") =>
+    overridden ? combos.filter((spec) => textFieldKeyFor(id, spec) === kind) : [];
+  const alwaysField = fieldKeys("always");
+  const layoutField = fieldKeys("layout");
+  const noteId = useId();
+  const layoutNoteId = useId();
+  const keysText = (specs: string[]) => specs.map((spec) => formatShortcut(spec)).join(", ");
 
   useEffect(() => {
     if (recording === null) return;
@@ -293,7 +324,7 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
       const current = keymapRef.current;
       const other = conflictAnywhere(id, spec, current);
       if (other !== null) {
-        setError(S.shortcutConflict(strings.keymap[other]));
+        setError(S.shortcutConflict(ownerNameRef.current(other)));
         return;
       }
       const builtin = builtinKeyAnywhere(id, spec);
@@ -309,7 +340,7 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
       }
       setRecording(null);
       setError(null);
-      if (sameCombination(spec, list[at])) return;
+      if (list[at] !== undefined && sameCombination(spec, list[at])) return;
       void update({ keymap: withCombination(current, id, at, spec) });
     };
     document.addEventListener("keydown", onKey, true);
@@ -326,11 +357,24 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
         .map((spec) => conflictAnywhere(id, spec, next))
         .find((o) => o !== null) ?? null;
     if (other !== null) {
-      setError(S.shortcutConflict(strings.keymap[other]));
+      setError(S.shortcutConflict(ownerName(other)));
       return;
     }
     setError(null);
     void update({ keymap: next });
+  };
+
+  // A combination goes on its own (#432); the last one leaves the action with no shortcut
+  // (an empty entry, not an absent one); Reset is the way back to the defaults.
+  const remove = (at: number) => {
+    const next = withoutCombination(keymap, id, at);
+    if (next === keymap) return;
+    setError(null);
+    setRecording(null);
+    void update({ keymap: next });
+    // The row keeps one button per combination: focus the one now in the removed one's place.
+    const focusAt = Math.max(0, Math.min(at, combos.length - 2));
+    requestAnimationFrame(() => changeButtons.current[focusAt]?.focus());
   };
 
   return (
@@ -339,14 +383,48 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
         <span className="min-w-0">{label}</span>
         <span className="flex items-center gap-2">
           <span className="flex flex-wrap justify-end gap-1">
-            {combos.map((spec, i) => (
+            {combos.length === 0 && (
               <button
-                // One button per position: the main combination, then each alternate.
-                key={i}
+                ref={(el) => {
+                  changeButtons.current[0] = el;
+                }}
+                type="button"
+                aria-label={S.setShortcutFor(label)}
+                {...tip(S.changeShortcutHint)}
+                className={smallButton}
+                onClick={() => {
+                  setError(null);
+                  setRecording(0);
+                }}
+                onBlur={() => {
+                  setRecording(null);
+                  setError(null);
+                }}
+              >
+                {recording === 0 ? S.recording : <span className="text-text-2">{S.noShortcut}</span>}
+              </button>
+            )}
+            {combos.map((spec, i) => (
+              // One group per position: the main combination, then each alternate.
+              <span key={i} className="flex items-center gap-0.5">
+              <button
+                ref={(el) => {
+                  changeButtons.current[i] = el;
+                }}
                 type="button"
                 aria-label={S.changeShortcutFor(label, formatShortcut(spec))}
-                // The combination the collision note is about (#41).
-                aria-describedby={i === collidingAt && collision && !error ? collisionId : undefined}
+                // The combination the collision note is about (#41), and the text-field notes (#377).
+                aria-describedby={
+                  error
+                    ? undefined
+                    : [
+                        i === collidingAt && collision ? collisionId : null,
+                        alwaysField.includes(spec) ? noteId : null,
+                        layoutField.includes(spec) ? layoutNoteId : null,
+                      ]
+                        .filter((x) => x !== null)
+                        .join(" ") || undefined
+                }
                 {...tip(S.changeShortcutHint)}
                 className={smallButton}
                 onClick={() => {
@@ -368,6 +446,16 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
                   </kbd>
                 )}
               </button>
+              <button
+                type="button"
+                aria-label={S.removeShortcutFor(label, formatShortcut(spec))}
+                {...tip(S.removeShortcutHint)}
+                className={smallButton}
+                onClick={() => remove(i)}
+              >
+                <span aria-hidden="true">×</span>
+              </button>
+              </span>
             ))}
           </span>
           {overridden && (
@@ -392,6 +480,16 @@ function KeyboardRow({ id, label }: { id: KeymapActionId; label: string }) {
           {S.shortcutCollision(collision)}
         </p>
       )}
+      {alwaysField.length > 0 && !error && (
+        <p id={noteId} role="status" className={hint}>
+          {S.textFieldKeyNote(keysText(alwaysField))}
+        </p>
+      )}
+      {layoutField.length > 0 && !error && (
+        <p id={layoutNoteId} role="status" className={hint}>
+          {S.textFieldKeyLayoutNote(keysText(layoutField))}
+        </p>
+      )}
     </li>
   );
 }
@@ -412,7 +510,7 @@ function FontsSection() {
             role="radiogroup"
             aria-labelledby={`${themeId}-label`}
             aria-describedby={`${themeId}-hint`}
-            className="flex h-7 items-center gap-4"
+            className="flex min-h-7 flex-wrap items-center gap-x-4 gap-y-1"
           >
             {THEMES.map((t) => (
               <label key={t.value} className="flex items-center gap-1.5">
@@ -465,20 +563,37 @@ function FontsSection() {
   );
 }
 
-/** Every shortcut, grouped by where it acts; each can be changed or reset (spec §5.3). */
+/**
+ * Every shortcut, grouped by where it acts; each can be changed or reset (spec §5.3). The
+ * actions of a feature no engine of this build offers are left out (`isActionListed`); their
+ * combinations stay taken, and a refusal names their owner as a later feature, not the action.
+ */
 function KeymapSection() {
+  const flags = useFlags();
+  const workspaces = useWorkspaces((s) => s.workspaces);
+  const listed = KEYMAP_ACTIONS.filter((a) => isActionListed(a.id, (cap) => engineOffers(cap, flags, workspaces)));
+  const shown = new Set(listed.map((a) => a.id));
+  const ownerName = (other: KeymapActionId) => (shown.has(other) ? strings.keymap[other] : S.reservedKeysOwner);
   return (
     <>
       {SCOPES.map((scope) => {
-        const actions = KEYMAP_ACTIONS.filter((a) => a.scope === scope);
+        const actions = listed.filter((a) => a.scope === scope);
         if (actions.length === 0) return null;
-        return <KeymapGroup key={scope} title={S.scopes[scope]} actions={actions} />;
+        return <KeymapGroup key={scope} title={S.scopes[scope]} actions={actions} ownerName={ownerName} />;
       })}
     </>
   );
 }
 
-function KeymapGroup({ title, actions }: { title: string; actions: typeof KEYMAP_ACTIONS }) {
+function KeymapGroup({
+  title,
+  actions,
+  ownerName,
+}: {
+  title: string;
+  actions: typeof KEYMAP_ACTIONS;
+  ownerName: (other: KeymapActionId) => string;
+}) {
   const id = useId();
   return (
     <div role="group" aria-labelledby={id} className="flex flex-col">
@@ -487,10 +602,78 @@ function KeymapGroup({ title, actions }: { title: string; actions: typeof KEYMAP
       </h3>
       <ul className="flex flex-col divide-y divide-grid-sep">
         {actions.map((a) => (
-          <KeyboardRow key={a.id} id={a.id} label={a.label} />
+          <KeyboardRow key={a.id} id={a.id} label={a.label} ownerName={ownerName} />
         ))}
       </ul>
     </div>
+  );
+}
+
+/**
+ * General → Updates: the automatic check ("auto" checked; "ask" and "off" not; a change
+ * answers the question of the second launch too), Check Now, and when the last check was.
+ * An update found opens the update dialog over the settings.
+ */
+function UpdatesGroup() {
+  const U = strings.updates;
+  const policy = useSettings((s) => s.settings.updateCheck);
+  const update = useSettings((s) => s.update);
+  const lastCheck = useUpdates((s) => s.status?.lastCheck ?? null);
+  const [checking, setChecking] = useState(false);
+  const [result, setResult] = useState<CheckOutcome | null>(null);
+  useEffect(() => {
+    void useUpdates
+      .getState()
+      .loadStatus()
+      .catch(() => {});
+  }, []);
+  const checkNow = async () => {
+    setChecking(true);
+    setResult(null);
+    try {
+      setResult(await useUpdates.getState().checkNow({ dialog: false }));
+    } finally {
+      setChecking(false);
+    }
+  };
+  const said = checking ? U.checking : result?.kind === "upToDate" ? U.upToDate(result.version) : null;
+  return (
+    <Group title={U.group}>
+      <Row>
+        <label className="flex h-7 items-center gap-2">
+          <input
+            type="checkbox"
+            checked={policy === "auto"}
+            aria-describedby="settings-update-check-hint"
+            onChange={(e) => {
+              useUpdates.getState().dismissQuestion();
+              void update({ updateCheck: e.target.checked ? "auto" : "off" });
+            }}
+            className={focusRing}
+          />
+          {U.autoCheck}
+        </label>
+        <p id="settings-update-check-hint" className={hint}>
+          {U.autoCheckHint}
+        </p>
+      </Row>
+      <Row>
+        <div className="flex flex-wrap items-center gap-3">
+          <button type="button" className={button} onClick={() => void checkNow()}>
+            {U.checkNow}
+          </button>
+          <span className={hint}>
+            {lastCheck === null ? U.neverChecked : U.lastChecked(new Date(lastCheck).toLocaleString())}
+          </span>
+        </div>
+        <StatusText text={said} className={hint} />
+        {result?.kind === "failed" && (
+          <p role="alert" className="break-words text-sm text-danger-text">
+            {U.checkFailed(result.message)}
+          </p>
+        )}
+      </Row>
+    </Group>
   );
 }
 
@@ -518,6 +701,7 @@ function SectionContent({ section, version }: { section: SectionId; version: str
               </p>
             </Row>
           </Group>
+          <UpdatesGroup />
           <Group title={S.about}>
             <p>
               {S.version}: {version ?? S.versionUnknown}
@@ -570,13 +754,12 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
   const dialogRef = useRef<HTMLDivElement>(null);
   // Tab stays inside, even after a press on the background; the hidden sections stay
   // mounted (their drafts survive a switch) and are skipped.
-  useModalFocus(dialogRef);
+  // Escape is the topmost modal's, even when the focus left the dialog.
+  useModalFocus(dialogRef, undefined, onClose);
   const error = useSettings((s) => s.error);
   const [version, setVersion] = useState<string | null>(null);
   const [section, setSection] = useState<SectionId>("general");
   const closeRef = useRef<HTMLButtonElement>(null);
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
   const domId = useId();
   const tabId = (s: SectionId) => `${domId}-tab-${s}`;
   const panelId = (s: SectionId) => `${domId}-panel-${s}`;
@@ -588,17 +771,8 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
       .appVersion()
       .then((v) => live && setVersion(v))
       .catch(() => {});
-    // On the document so Escape works even when focus left the dialog.
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        onCloseRef.current();
-      }
-    };
-    document.addEventListener("keydown", onKey);
     return () => {
       live = false;
-      document.removeEventListener("keydown", onKey);
     };
   }, []);
 
@@ -621,7 +795,7 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg/70">
+    <div className="fixed inset-0 z-modal flex items-center justify-center bg-bg/70">
       <div
         ref={dialogRef}
         role="dialog"

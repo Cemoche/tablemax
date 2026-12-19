@@ -12,6 +12,7 @@ import { useChrome } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { useQueryRuns } from "../../stores/queryRuns";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
+import { useTransfers } from "../../stores/transfers";
 import { type Workspace, sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
 import type { DataGridProps } from "../grid/DataGrid";
 import { runEditorCommand } from "./editorCommands";
@@ -196,6 +197,32 @@ test("cancel button calls sqlCancel while running and disappears on batchFinishe
   act(() => emit({ event: "batchFinished", data: { cancelled: true } }));
   expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
   expect(screen.getByText("Cancelled")).toBeInTheDocument();
+});
+
+test("a cancel that fails is said in the tab while the query still runs, and goes when the run ends (#437)", async () => {
+  await setup("select pg_sleep(60)");
+  await runAll();
+  const status = within(screen.getByRole("toolbar", { name: strings.query.toolbarLabel })).getByRole("status");
+  const timedOut = { kind: "connection", message: "cancel timed out: the statement is still running" };
+  vi.mocked(ipc.sqlCancel).mockRejectedValueOnce(timedOut);
+  await userEvent.click(await screen.findByRole("button", { name: strings.query.cancel }));
+  await waitFor(() => expect(status).toHaveTextContent(strings.query.cancelFailed(timedOut.message)));
+  // Still running: Cancel stays.
+  expect(screen.getByRole("button", { name: strings.query.cancel })).toBeInTheDocument();
+  // The statement ends on its own: the failure no longer holds.
+  act(() => emit({ event: "batchFinished", data: { cancelled: false } }));
+  expect(status).toBeEmptyDOMElement();
+});
+
+test("a cancel failure answered after the run ended is not shown (#437)", async () => {
+  await setup("select pg_sleep(60)");
+  await runAll();
+  let reject: (e: unknown) => void = () => {};
+  vi.mocked(ipc.sqlCancel).mockReturnValueOnce(new Promise((_, r) => (reject = r)));
+  await userEvent.click(await screen.findByRole("button", { name: strings.query.cancel }));
+  act(() => emit({ event: "batchFinished", data: { cancelled: true } }));
+  await act(async () => reject({ kind: "connection", message: "cancel request timed out" }));
+  expect(screen.queryByText(/cancel request timed out/)).toBeNull();
 });
 
 test("Ctrl+Enter runs the statement under the cursor, Ctrl+Shift+Enter everything", async () => {
@@ -917,9 +944,9 @@ test("toolbar_actions_and_shortcuts: limit, Beautify and Run Current ⌄ act and
   expect(limitButton()).toHaveFocus();
 });
 
-test("the toolbar is 36 px high, under the tab", async () => {
+test("the toolbar is 36 px high at least, under the tab (it wraps taller only in a pane too narrow for one row, #899)", async () => {
   await setup("select 1");
-  expect(screen.getByRole("toolbar", { name: strings.query.toolbarLabel })).toHaveClass("h-9");
+  expect(screen.getByRole("toolbar", { name: strings.query.toolbarLabel })).toHaveClass("min-h-9");
 });
 
 test("results_tabs_data_message: Data for rows, Message for statements without rows, errors and cancels", async () => {
@@ -1333,7 +1360,9 @@ describe("SQL Server: GO batches, T-SQL statements and the automatic TOP", () =>
   test("a GO count over 1000 runs nothing and says why", async () => {
     await setup("select 1\nGO 1001\nselect 2", "sqlServer");
     await runAll();
-    expect(screen.getByRole("status")).toHaveTextContent(strings.sqlServer.editor.goCountTooLarge);
+    // The results panel has status regions of its own: this one is the toolbar's span.
+    const toolbarStatus = () => screen.getAllByRole("status").find((el) => el.tagName === "SPAN");
+    expect(toolbarStatus()).toHaveTextContent(strings.sqlServer.editor.goCountTooLarge);
     expect(ipc.sqlExecute).not.toHaveBeenCalled();
     expect(ipc.sqlSessionOpen).not.toHaveBeenCalled();
     await userEvent.clear(screen.getByLabelText("SQL editor"));
@@ -1341,7 +1370,7 @@ describe("SQL Server: GO batches, T-SQL statements and the automatic TOP", () =>
     await runAll();
     await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(1));
     expect(sent()).toEqual(["select 1"]);
-    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+    expect(toolbarStatus()).toBeEmptyDOMElement();
   });
 
   test("the automatic TOP goes on a batch that is one SELECT, and the confirmation shows the text that runs", async () => {
@@ -1377,4 +1406,69 @@ describe("SQL Server: GO batches, T-SQL statements and the automatic TOP", () =>
     await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(1));
     expect(sent()).toEqual(["DECLARE @x int = 1", "SELECT @x", "GO\nselect 2"]);
   });
+});
+
+// ---- Export of a result (import / export plan, Task 11) ----
+
+test("export_result_skips_auto_limit: the result bar's Export… opens the window on the statement as written", async () => {
+  autoLimitSettings(true, 50);
+  useTransfers.setState({ dialog: null });
+  await setup("update t set a = 1; select * from t");
+  await runAll();
+  await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalled());
+  expect(vi.mocked(ipc.sqlExecute).mock.calls[0][1]).toEqual(["update t set a = 1", "select * from t LIMIT 50"]);
+  expect(useQueryRuns.getState().runs.t1.written).toEqual(["update t set a = 1", "select * from t"]);
+  act(() => {
+    emit({ event: "statementFinished", data: { index: 0, outcome: { result: null, rowsAffected: 2, elapsedMs: 1 } } });
+    emit({ event: "statementFinished", data: { index: 1, outcome: { result: rs(3, true), rowsAffected: null, elapsedMs: 1 } } });
+    emit({ event: "batchFinished", data: { cancelled: false } });
+    resolveExec();
+  });
+  await userEvent.click(await screen.findByRole("button", { name: strings.transfer.export.resultButton }));
+  const req = useTransfers.getState().dialog;
+  expect(req?.source).toEqual({ kind: "sqlResult", sessionId: "s1", sql: "select * from t", columns: [] });
+  expect(req).toMatchObject({ workspaceId: "w1", columns: ["a"], checked: ["a"], tableSource: false });
+  expect(req?.title).toBe(strings.transfer.export.resultTitle(2));
+  // The palette's Export Result… asks the tab, which opens the window on the result shown.
+  act(() => useTransfers.setState({ dialog: null }));
+  act(() => useChrome.getState().requestExport("t1"));
+  expect(useTransfers.getState().dialog?.source).toEqual(req?.source);
+});
+
+test("a confirmed run keeps the statements as written for a later export", async () => {
+  autoLimitSettings(true, 50);
+  await setup("select * from t; delete from t");
+  vi.mocked(ipc.sqlExecute).mockRejectedValueOnce({ kind: "confirmationRequired", message: "1" });
+  await runAll();
+  const dialog = await screen.findByRole("dialog");
+  await userEvent.click(within(dialog).getByRole("button", { name: "Run" }));
+  await waitFor(() => expect(ipc.sqlExecute).toHaveBeenCalledTimes(2));
+  expect(useQueryRuns.getState().runs.t1.statements).toEqual(["select * from t LIMIT 50", "delete from t"]);
+  expect(useQueryRuns.getState().runs.t1.written).toEqual(["select * from t", "delete from t"]);
+  act(() => resolveExec());
+});
+
+test("narrow_toolbar: under 32rem of the bar Beautify, Save and Run Current show their icon and keep their name (#899)", async () => {
+  await setup("select 1");
+  const toolbar = screen.getByRole("toolbar", { name: strings.query.toolbarLabel });
+  // The bar's own width decides (a split pane is narrow in a wide window), not the window's;
+  // narrower than the icons need, it wraps instead of sticking out of the pane.
+  expect(toolbar).toHaveClass("@container/sqlbar", "flex-wrap");
+  for (const [name, hint] of [
+    [strings.query.beautify, strings.query.beautifyHint],
+    [strings.savedQueries.save, strings.savedQueries.saveHint],
+    [strings.query.runCurrent, strings.query.runCurrentHint],
+  ]) {
+    const button = within(toolbar).getByRole("button", { name });
+    // The name stays the label (visually hidden when narrow), the tooltip stays too.
+    expect(button).toHaveAccessibleName(name);
+    expect(button).toHaveAttribute("data-tooltip", hint);
+    expect(within(button).getByText(name)).toHaveClass("@max-[32rem]/sqlbar:sr-only");
+    const icon = button.querySelector("svg");
+    expect(icon).not.toBeNull();
+    expect(icon).toHaveAttribute("aria-hidden", "true");
+  }
+  // Save's icon exists only for the narrow form: hidden while wide, shown when narrow.
+  const saveIcon = within(toolbar).getByRole("button", { name: strings.savedQueries.save }).querySelector("svg");
+  expect(saveIcon).toHaveClass("hidden", "@max-[32rem]/sqlbar:block");
 });

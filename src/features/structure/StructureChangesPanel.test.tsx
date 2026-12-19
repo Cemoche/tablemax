@@ -11,6 +11,7 @@ import { tableInfo } from "../../test/tableInfo";
 import { PaneContext } from "../workspace/paneContext";
 import { addColumn, addIndex, patchColumn, renameTable, toggleDropColumn, toggleDropIndex, updateAddedIndex } from "./draft";
 import { MAX_NOTE_NAMES } from "./notes";
+import { shownName } from "./shownText";
 import { StructureChangesPanel } from "./StructureChangesPanel";
 import { LABEL_MAX, fingerprint } from "../keys/keyLabel";
 
@@ -119,7 +120,7 @@ test("lists_changes_with_the_sql_of_the_commit", async () => {
   expect(screen.getByText(c.sqlPending)).toBeInTheDocument();
   await waitFor(() => expect(statements()).toEqual(SQL));
   expect(ipc.structurePreview).toHaveBeenCalledTimes(1);
-  expect(ipc.structurePreview).toHaveBeenCalledWith("w1", obj, ops());
+  expect(ipc.structurePreview).toHaveBeenCalledWith("w1", null, null, obj, ops());
   expect(screen.getByText(c.allOrNothing)).toBeInTheDocument();
   expect(screen.getByText(c.sqlReady(2))).toHaveAttribute("role", "status");
   expect(screen.queryByText(c.sqlPending)).toBeNull();
@@ -170,7 +171,7 @@ test("a draft edited after the preview shows no stale SQL and lets no commit out
   const sent = ops();
   await act(() => pending().commit("t1", "w1", obj));
   expect(ipc.structureApply).toHaveBeenCalledTimes(1);
-  expect(ipc.structureApply).toHaveBeenCalledWith("w1", obj, sent, false, plan(fresh));
+  expect(ipc.structureApply).toHaveBeenCalledWith("w1", null, null, obj, sent, false, plan(fresh));
 });
 
 test("an answer for an older draft is ignored", async () => {
@@ -268,7 +269,7 @@ test("undo_removes_one_change", async () => {
   expect(changes()).toHaveLength(1);
   // The SQL follows the changes left.
   await waitFor(() => expect(statements()).toEqual(["ALTER TABLE one"]));
-  expect(ipc.structurePreview).toHaveBeenLastCalledWith("w1", obj, ops());
+  expect(ipc.structurePreview).toHaveBeenLastCalledWith("w1", null, null, obj, ops());
   // Nothing can be undone while a commit runs or waits for its confirmation.
   act(() => usePendingChanges.setState({ committing: { t1: true } }));
   const off = screen.getByRole("button", { name: c.undoLabel(c.badge.alterColumn, "note") });
@@ -328,6 +329,7 @@ test("notes_are_explained", async () => {
         { kind: "notStrictSqlMode" },
         { kind: "indexesAffected", names: ["order_lines_data_idx", "x".repeat(1 << 20)] },
         { kind: "indexesAffected", names: many },
+        { kind: "valuesConverted", columns: ["note", "price"] },
         // A kind from a newer backend: said as such, never hidden (it is part of the plan).
         { kind: "somethingNew" } as unknown as DdlNote,
       ],
@@ -337,8 +339,9 @@ test("notes_are_explained", async () => {
   twoChanges();
   render(<Panel />);
   const notes = within(await screen.findByRole("list", { name: c.notesLabel })).getAllByRole("listitem");
-  expect(notes).toHaveLength(6);
-  expect(notes[5]).toHaveTextContent(c.notes.unknown("somethingNew"));
+  expect(notes).toHaveLength(7);
+  expect(notes[6]).toHaveTextContent(c.notes.unknown("somethingNew"));
+  expect(notes[5]).toHaveTextContent(c.notes.valuesConverted(`${shownName("note")}, ${shownName("price")}`));
   expect(notes[0]).toHaveTextContent(c.notes.tableRebuild);
   expect(notes[1]).toHaveTextContent(c.notes.nonTransactional);
   expect(notes[2]).toHaveTextContent(c.notes.notStrictSqlMode);
@@ -350,6 +353,120 @@ test("notes_are_explained", async () => {
   expect(notes[4]).toHaveTextContent(c.notes.moreNames(5));
   // Not one transaction: the panel does not claim all or nothing.
   expect(screen.queryByText(c.allOrNothing)).toBeNull();
+});
+
+test("locks_and_rewrites_are_said", async () => {
+  vi.mocked(ipc.structurePreview).mockResolvedValue(
+    plan(SQL, [
+      { kind: "tableLocked", waits: "readsAndWrites" },
+      { kind: "tableLocked", waits: "writes" },
+      { kind: "tableRewrite", reason: "typeChange", names: ["price", "qty"] },
+      { kind: "tableRewrite", reason: "nullability", names: ["note"] },
+      { kind: "tableRewrite", reason: "addedDefault", names: ["created"] },
+      { kind: "tableRewrite", reason: "indexBuild", names: ["order_lines_qty_idx"] },
+      { kind: "tableRewrite", reason: "dropColumn", names: ["old"] },
+    ]),
+  );
+  twoChanges();
+  render(<Panel />);
+  const notes = within(await screen.findByRole("list", { name: c.notesLabel })).getAllByRole("listitem");
+  expect(notes).toHaveLength(7);
+  expect(notes[0]).toHaveTextContent(c.notes.tableLocked("readsAndWrites"));
+  expect(notes[0]).toHaveTextContent("neither read nor change");
+  expect(notes[1]).toHaveTextContent(c.notes.tableLocked("writes"));
+  expect(notes[1]).toHaveTextContent("can read the table");
+  expect(notes[2]).toHaveTextContent(
+    c.notes.tableRewrite("typeChange", `${shownName("price")}${c.notes.nameSeparator}${shownName("qty")}`),
+  );
+  expect(notes[2]).toHaveTextContent("rewrite the whole table");
+  expect(notes[3]).toHaveTextContent(c.notes.tableRewrite("nullability", shownName("note")));
+  expect(notes[4]).toHaveTextContent(c.notes.tableRewrite("addedDefault", shownName("created")));
+  expect(notes[5]).toHaveTextContent(c.notes.tableRewrite("indexBuild", shownName("order_lines_qty_idx")));
+  expect(notes[6]).toHaveTextContent(c.notes.tableRewrite("dropColumn", shownName("old")));
+  for (const note of notes) expect(note.textContent).not.toContain(c.notes.unknown("tableRewrite"));
+  // A reason or a lock this version does not know is still said, never hidden.
+  expect(c.notes.tableRewrite("later", "x")).toContain("x");
+  expect(c.notes.tableLocked("later")).toContain("wait");
+});
+
+test("dropped_constraints_are_named", async () => {
+  const many = Array.from({ length: MAX_NOTE_NAMES + 2 }, (_, i) => `chk_${i}`);
+  vi.mocked(ipc.structurePreview).mockResolvedValue(
+    plan(SQL, [
+      { kind: "constraintsAffected", names: ["order_lines_order_fkey", "order_lines_qty_check"] },
+      { kind: "constraintsAffected", names: many },
+    ]),
+  );
+  twoChanges();
+  render(<Panel />);
+  const notes = within(await screen.findByRole("list", { name: c.notesLabel })).getAllByRole("listitem");
+  expect(notes).toHaveLength(2);
+  expect(notes[0]).toHaveTextContent(
+    c.notes.constraintsAffected(`order_lines_order_fkey${c.notes.nameSeparator}order_lines_qty_check`),
+  );
+  expect(notes[1]).toHaveTextContent(`chk_${MAX_NOTE_NAMES - 1}`);
+  expect(notes[1]).not.toHaveTextContent(`chk_${MAX_NOTE_NAMES},`);
+  expect(notes[1]).toHaveTextContent(c.notes.moreNames(2));
+  expect(screen.queryByText(c.notes.unknown("constraintsAffected"))).toBeNull();
+});
+
+test("kept_sequence_type_is_said", async () => {
+  vi.mocked(ipc.structurePreview).mockResolvedValue(
+    plan(SQL, [{ kind: "sequenceTypeKept", column: "id", sequence: "order_lines_id_seq", typeName: "integer" }]),
+  );
+  twoChanges();
+  render(<Panel />);
+  const notes = within(await screen.findByRole("list", { name: c.notesLabel })).getAllByRole("listitem");
+  expect(notes).toHaveLength(1);
+  expect(notes[0]).toHaveTextContent(c.notes.sequenceTypeKept("id", "order_lines_id_seq", "integer"));
+});
+
+test("a dropped constraint is said", async () => {
+  vi.mocked(ipc.structurePreview).mockResolvedValue(
+    plan(SQL, [{ kind: "constraintDropped", index: "orders_status_key", constraint: "orders_status_key", exclusion: false, partitions: 0 }]),
+  );
+  twoChanges();
+  render(<Panel />);
+  const notes = within(await screen.findByRole("list", { name: c.notesLabel })).getAllByRole("listitem");
+  expect(notes).toHaveLength(1);
+  expect(notes[0]).toHaveTextContent(c.notes.constraintDropped("orders_status_key", "orders_status_key", false));
+  expect(notes[0]).toHaveTextContent("UNIQUE constraint orders_status_key");
+  expect(notes[0]).not.toHaveTextContent("partition");
+});
+
+test("a dropped constraint of a partitioned table says its copies go too", async () => {
+  vi.mocked(ipc.structurePreview).mockResolvedValue(
+    plan(SQL, [
+      { kind: "constraintDropped", index: "orders_status_key", constraint: "orders_status_key", exclusion: false, partitions: 1200 },
+    ]),
+  );
+  twoChanges();
+  render(<Panel />);
+  const notes = within(await screen.findByRole("list", { name: c.notesLabel })).getAllByRole("listitem");
+  expect(notes).toHaveLength(1);
+  expect(notes[0]).toHaveTextContent("dropped from all 1,200 partitions of the table too (sub-partitions included)");
+  expect(c.notes.constraintDropped("i", "c", true, 1)).toContain("the 1 partition of the table too");
+  expect(c.notes.constraintDropped("i", "c", true, 1)).not.toContain("1 partitions");
+});
+
+test("the children a column change reaches are named, the rest counted", async () => {
+  const tables = Array.from({ length: MAX_NOTE_NAMES }, (_, i) => `public.orders_${i}`);
+  vi.mocked(ipc.structurePreview).mockResolvedValue(
+    plan(SQL, [
+      { kind: "childrenAffected", tables: ["public.orders_2026"], count: 1 },
+      { kind: "childrenAffected", tables, count: MAX_NOTE_NAMES + 5 },
+    ]),
+  );
+  twoChanges();
+  render(<Panel />);
+  const notes = within(await screen.findByRole("list", { name: c.notesLabel })).getAllByRole("listitem");
+  expect(notes).toHaveLength(2);
+  expect(notes[0]).toHaveTextContent(c.notes.childrenAffected("public.orders_2026", 1));
+  expect(notes[0]).toHaveTextContent("the 1 table that inherits from this one");
+  expect(notes[1]).toHaveTextContent(`all ${MAX_NOTE_NAMES + 5} tables`);
+  expect(notes[1]).toHaveTextContent(`public.orders_${MAX_NOTE_NAMES - 1}`);
+  expect(notes[1]).toHaveTextContent(c.notes.moreNames(5));
+  expect(screen.queryByText(c.notes.unknown("childrenAffected"))).toBeNull();
 });
 
 test("copy_sql", async () => {
@@ -571,6 +688,6 @@ test("ops sent for the preview are the draft's, in commit order", async () => {
   twoChanges();
   render(<Panel />);
   await waitFor(() => expect(ipc.structurePreview).toHaveBeenCalledTimes(1));
-  const sent = vi.mocked(ipc.structurePreview).mock.calls[0][2] as AlterOp[];
+  const sent = vi.mocked(ipc.structurePreview).mock.calls[0][4] as AlterOp[];
   expect(sent.map((o) => o.kind)).toEqual(["dropColumn", "alterColumn"]);
 });

@@ -32,9 +32,19 @@ interface SetupProps {
   dialect?: Dialect;
   focusSeq?: number;
   start?: { column: string; seq: number } | null;
+  onExport?: () => void;
 }
 
-function ui({ open = true, filters = [], combine = "and", dialect = "postgres", focusSeq = 0, start = null, blocked = null }: SetupProps = {}) {
+function ui({
+  open = true,
+  filters = [],
+  combine = "and",
+  dialect = "postgres",
+  focusSeq = 0,
+  start = null,
+  blocked = null,
+  onExport,
+}: SetupProps = {}) {
   return (
     <FilterBar
       id="fb"
@@ -49,6 +59,7 @@ function ui({ open = true, filters = [], combine = "and", dialect = "postgres", 
       previewSql={previewSql}
       focusSeq={focusSeq}
       start={start}
+      onExport={onExport}
     />
   );
 }
@@ -366,6 +377,14 @@ test("the operators follow the column: ILIKE on PostgreSQL only, four for Any co
   expect(optionValues(op(1))).toEqual(["=", "contains", "not contains", "LIKE"]);
 });
 
+test("ClickHouse offers ILIKE on a column and applies it as an ilike filter", async () => {
+  setup({ dialect: "clickHouse" });
+  expect(optionValues(op(1))).toContain("ILIKE");
+  await userEvent.selectOptions(op(1), "ILIKE");
+  await userEvent.type(value(1), "%Paris%{Enter}");
+  expect(onApply).toHaveBeenLastCalledWith([{ column: "status", op: "ilike", values: ["%Paris%"] }], "and");
+});
+
 test("value fields per operator: two for BETWEEN, a list for IN, none for IS NULL", async () => {
   setup();
   await userEvent.selectOptions(column(1), "total");
@@ -509,8 +528,16 @@ test("hint_line_follows_the_keymap: built from the effective shortcuts, a rebind
   ]) {
     expect(hints, text).toHaveTextContent(text);
   }
-  // The whole line is its tooltip (it is cut when the bar is narrow).
-  expect(hints).toHaveAttribute("data-tooltip", hints.textContent);
+  // One element per hint, each shown whole or not at all (#636): the 16 px line hides those
+  // that wrap. The whole list is the line's tooltip.
+  // An empty first item lets the first hint wrap away too (a flex line keeps its first item).
+  expect(hints.firstElementChild).toHaveAttribute("data-hint-spacer");
+  expect(hints.firstElementChild).toHaveClass("w-0", "-mr-3");
+  const items = Array.from(hints.children).slice(1);
+  expect(items).toHaveLength(10);
+  for (const item of items) expect(item).toHaveAttribute("data-whole", "or-none");
+  expect(hints).toHaveClass("flex-wrap", "overflow-hidden", "h-4");
+  expect(hints).toHaveAttribute("data-tooltip", items.map((i) => i.textContent).join(f.hintSeparator));
   act(() =>
     useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "filters.add": "Alt+N", "grid.filters": "Alt+S" } } }),
   );
@@ -560,6 +587,17 @@ test("clear_removes_all_filters: Clear applies no filter and leaves one blank ro
   expect(value(1)).toHaveValue("");
   expect(column(1)).toHaveFocus();
   expect(screen.getByRole("button", { name: f.clear })).toHaveAttribute("data-tooltip", f.clearTitle);
+});
+
+test("export_opens_the_dialog_with_filters: with onExport, Export is on and asks for the export", async () => {
+  const onExport = vi.fn<() => void>();
+  setup({ filters: [eq("status", "paid")], onExport });
+  const exp = screen.getByRole("button", { name: f.export });
+  expect(exp).not.toHaveAttribute("aria-disabled");
+  expect(exp).toHaveAttribute("data-tooltip", f.exportTitle);
+  await userEvent.click(exp);
+  expect(onExport).toHaveBeenCalledTimes(1);
+  expect(onApply).not.toHaveBeenCalled();
 });
 
 test("export_is_disabled_with_a_tooltip: focusable, says why, does nothing", async () => {

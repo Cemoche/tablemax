@@ -1,15 +1,19 @@
 import { ChevronDown, Plus } from "lucide-react";
-import { useRef, useState } from "react";
+import { type RefObject, useEffect, useRef, useState } from "react";
 import { useEffectiveShortcut } from "../../lib/keymap";
 import { formatShortcut } from "../../lib/platform";
+import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import { useCatalog } from "../../stores/catalog";
 import { useChrome } from "../../stores/chrome";
-import { type Workspace, useQueryTabKind, useWorkspaces } from "../../stores/workspaces";
+import { type Workspace, capabilitiesOf, useQueryTabKind, useWorkspaces } from "../../stores/workspaces";
+import { databaseTip, tipLabel, useStatsTip } from "../documents/statsTip";
 import { ContextMenu, type MenuAnchor, restoreFocusOnClose } from "./ContextMenu";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const S = strings.sidebar;
+const T = strings.collectionStructure.tip;
 
 const iconButton =
   "flex h-6.5 w-7 items-center justify-center text-icon outline-none hover:bg-seg-sel disabled:text-icon-dim focus-visible:focus-ring-inset";
@@ -18,6 +22,38 @@ const iconButton =
 export function refreshSidebar(ws: Workspace) {
   useChrome.getState().requestReload(ws.id);
   void useCatalog.getState().refreshCatalog(ws.id, ws.currentSchema);
+}
+
+/**
+ * A document workspace's database picker shows the selected database's statistics in its
+ * tooltip, read when the pointer (or the focus) rests on it (`useStatsTip`) and cancelled
+ * when it leaves (the database's reads are its own: no tab shares them). Another database
+ * picked meanwhile cancels the read of the previous one and reads the new one when the
+ * picker still has the pointer or the focus. Nothing without the documents capability.
+ */
+function useDatabaseStatsTip(workspace: Workspace, picker: RefObject<HTMLSelectElement | null>) {
+  const tips = useStatsTip();
+  const { id, currentSchema: db } = workspace;
+  const on = capabilitiesOf(workspace).documents && !!db;
+  const key = JSON.stringify([id, db]);
+  const enter = () => {
+    if (!on || !db) return;
+    tips.enter(
+      key,
+      () => ipc.databaseStats(id, db).then(databaseTip),
+      () => void ipc.documentsCancel(id, { schema: db, name: "" }).catch(() => {}),
+    );
+  };
+  const enterRef = useRef(enter);
+  useSyncRef(enterRef, enter);
+  const { leave } = tips;
+  useEffect(() => {
+    if (!on) return;
+    if (picker.current?.matches(":hover, :focus")) enterRef.current();
+    return () => leave(key);
+  }, [on, key, leave, picker]);
+  if (!on || !db) return undefined;
+  return { label: tipLabel(T.database(db), tips.text(key)), enter, leave: () => leave(key) };
 }
 
 /**
@@ -33,8 +69,10 @@ export function SidebarFooter({ workspace, schemaPicker = true }: { workspace: W
   const newQueryLabel = queryKind === "console" ? strings.console.newConsole : S.newQuery;
   const [menu, setMenu] = useState<MenuAnchor | null>(null);
   const more = useRef<HTMLButtonElement>(null);
-  const newQuery = () => useWorkspaces.getState().openQueryTab(workspace.id);
+  const newQuery = () => useWorkspaces.getState().requestQueryTab(workspace.id);
   const newQueryKey = formatShortcut(useEffectiveShortcut("query.new"));
+  const picker = useRef<HTMLSelectElement>(null);
+  const dbTip = useDatabaseStatsTip(workspace, picker);
 
   return (
     <div className="flex h-10 shrink-0 items-center gap-1.5 border-t border-sep px-2">
@@ -62,8 +100,13 @@ export function SidebarFooter({ workspace, schemaPicker = true }: { workspace: W
       </div>
       {schemaPicker && (
         <select
+          ref={picker}
           aria-label={S.schema}
-          {...tip(S.schema)}
+          {...tip(dbTip?.label ?? S.schema)}
+          onPointerEnter={dbTip?.enter}
+          onPointerLeave={dbTip?.leave}
+          onFocus={dbTip?.enter}
+          onBlur={dbTip?.leave}
           value={workspace.currentSchema ?? ""}
           disabled={workspace.schemas.length === 0}
           onChange={(e) => setSchema(workspace.id, e.target.value)}

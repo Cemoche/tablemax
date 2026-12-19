@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync,
   writeFileSync,
@@ -12,12 +12,15 @@ import { afterAll, describe, expect, it } from "vitest";
 const tmp = realpathSync(mkdtempSync(join(tmpdir(), "tablemax-test-dbs-")));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 
+/** @param {string} cwd @param {string[]} args */
 const git = (cwd, ...args) =>
   execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd, stdio: "pipe" });
+/** @param {string} name */
 const which = (name) => execFileSync("bash", ["-c", `command -v ${name}`], { encoding: "utf8" }).trim();
 
 // A PATH holding the tools the script needs, with no docker, or with a fake one that
 // reports a running pg16 container whose compose working_dir is `stackDir` ("" = none).
+/** @param {string} name @param {string} [stackDir] */
 function pathWith(name, stackDir) {
   const bin = join(tmp, `bin-${name}`);
   mkdirSync(bin, { recursive: true });
@@ -31,16 +34,25 @@ function pathWith(name, stackDir) {
   }
   return bin;
 }
+/** @param {string} root @param {string} bin */
 const env = (root, bin) =>
   execFileSync(which("bash"), [join(root, "scripts/test-dbs.sh"), "env"], {
     cwd: tmp,
     encoding: "utf8",
     env: { ...process.env, PATH: bin },
   });
+/** The first capture group of `re` in `text`; fails the test when there is no match. */
+const capture = (/** @type {RegExp} */ re, /** @type {string} */ text) => {
+  const match = re.exec(text);
+  if (!match) throw new Error(`${re} does not match`);
+  return match[1];
+};
+/** @param {string} out */
 const dirs = (out) => ({
-  tls: /TABLEMAX_TEST_TLS_DIR=(.*)/.exec(out)[1],
-  ssh: /TABLEMAX_TEST_SSH_DIR=(.*)/.exec(out)[1],
+  tls: capture(/TABLEMAX_TEST_TLS_DIR=(.*)/, out),
+  ssh: capture(/TABLEMAX_TEST_SSH_DIR=(.*)/, out),
 });
+/** @param {string} root */
 const secretsOf = (root) => ({ tls: join(root, ".test-secrets/tls"), ssh: join(root, ".test-secrets/ssh") });
 
 // test-dbs.sh is a bash script for Docker on Linux/macOS dev machines; not meant to run on Windows.
@@ -86,7 +98,7 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh env", () => {
   });
 
   // ClickHouse: two URLs over HTTP (owner and read-only user) and the HTTPS host port.
-  const clickhouseEnv = (ports) => {
+  const clickhouseEnv = (/** @type {Record<string, number | string>} */ ports) => {
     const { TABLEMAX_TEST_CLICKHOUSE_PORT: _http, TABLEMAX_TEST_CLICKHOUSE_TLS_PORT: _tls, ...rest } =
       process.env;
     return execFileSync(which("bash"), [join(main, "scripts/test-dbs.sh"), "env"], {
@@ -115,10 +127,84 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh env", () => {
     expect(out).toContain("export TABLEMAX_TEST_CLICKHOUSE_TLS_PORT=19443\n");
   });
 
-  it("switches the experimental ClickHouse flag on, beside MongoDB", () => {
-    const flags = /TABLEMAX_EXPERIMENTAL=(.*)/.exec(clickhouseEnv({}))[1].split(",");
-    expect(flags).toContain("mongodb");
+  // Redis: the owner and the read-only user on the plain port, the TLS port's URL.
+  const redisEnv = (/** @type {Record<string, number | string>} */ ports) => {
+    const { TABLEMAX_TEST_REDIS_PORT: _plain, TABLEMAX_TEST_REDIS_TLS_PORT: _tls, ...rest } =
+      process.env;
+    return execFileSync(which("bash"), [join(main, "scripts/test-dbs.sh"), "env"], {
+      cwd: tmp,
+      encoding: "utf8",
+      env: { ...rest, ...ports, PATH: noDocker },
+    });
+  };
+
+  it("prints the three Redis variables with the default ports", () => {
+    expect(redisEnv({}).split("\n").filter((line) => line.includes("REDIS"))).toEqual([
+      "export TABLEMAX_TEST_REDIS_URLS='redis://default:tablemax@127.0.0.1:63791/0'",
+      "export TABLEMAX_TEST_REDIS_READER_URL='redis://reader:tablemax@127.0.0.1:63791/0'",
+      "export TABLEMAX_TEST_REDIS_TLS_URL='rediss://default:tablemax@127.0.0.1:63792/0'",
+    ]);
+  });
+
+  it("prints the Redis variables with the chosen ports and switches its flag on", () => {
+    const out = redisEnv({ TABLEMAX_TEST_REDIS_PORT: "64791", TABLEMAX_TEST_REDIS_TLS_PORT: "64792" });
+    expect(out).toContain("@127.0.0.1:64791/0'\n");
+    expect(out).toContain("rediss://default:tablemax@127.0.0.1:64792/0'\n");
+    expect(out).not.toMatch(/:6379[12]\//);
+    expect(capture(/TABLEMAX_EXPERIMENTAL=(.*)/, out).split(",")).toContain("redis");
+  });
+
+  it("switches the experimental ClickHouse flag on; MongoDB is no longer a flag (#76)", () => {
+    const flags = capture(/TABLEMAX_EXPERIMENTAL=(.*)/, clickhouseEnv({})).split(",");
+    expect(flags).not.toContain("mongodb");
     expect(flags).toContain("clickhouse");
+  });
+});
+
+// #781: a failed `up --wait` explains itself (state, log of the stopped service) and is
+// retried once from clean containers.
+describe.skipIf(onWindows)("scripts/test-dbs.sh when up --wait fails", () => {
+  if (onWindows) return;
+  const root = join(tmp, "retry");
+  const bin = join(tmp, "bin-retry");
+  const log = join(tmp, "retry-docker.log");
+  const marker = join(tmp, "retry-first-up-done");
+  mkdirSync(join(root, "scripts"), { recursive: true });
+  cpSync(join(import.meta.dirname, "test-dbs.sh"), join(root, "scripts/test-dbs.sh"));
+  writeFileSync(join(root, "scripts/test-secrets.sh"), "exit 0\n");
+  mkdirSync(bin, { recursive: true });
+  for (const tool of ["bash", "git", "head", "dirname", "awk", "touch"]) symlinkSync(which(tool), join(bin, tool));
+  // `up` fails the first time only; `ps` reports mongo7 as exited, `logs` prints its error.
+  writeFileSync(
+    join(bin, "docker"),
+    `#!/bin/bash
+echo "$*" >> '${log}'
+case "$*" in
+  *" up -d "*) if [ -e '${marker}' ]; then exit 0; fi; touch '${marker}'; exit 1;;
+  *" ps -a --format "*) printf 'pg16 running\\nmongo7 exited\\n';;
+  *" logs "*) echo "Error setting up listener: Address already in use";;
+esac
+exit 0
+`,
+  );
+  chmodSync(join(bin, "docker"), 0o755);
+
+  it("prints the log of the stopped service, removes it and starts once more", () => {
+    rmSync(marker, { force: true });
+    writeFileSync(log, "");
+    const result = spawnSync(which("bash"), [join(root, "scripts/test-dbs.sh"), "up"], {
+      cwd: tmp,
+      encoding: "utf8",
+      env: { ...process.env, PATH: bin },
+    });
+    expect(result.status).toBe(0);
+    expect(result.stderr).toContain("log of mongo7");
+    expect(result.stderr).toContain("Address already in use");
+    expect(result.stderr).toContain("RETRYING ONCE after removing: mongo7");
+    const calls = readFileSync(log, "utf8").split("\n").filter((line) => line.startsWith("compose "));
+    const ups = calls.filter((call) => / up -d /.test(call));
+    expect(ups).toHaveLength(2);
+    expect(calls.some((call) => / rm -sfv mongo7$/.test(call))).toBe(true);
   });
 });
 
@@ -138,7 +224,7 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh and SQL Server on demand", () =>
   chmodSync(join(bin, "docker"), 0o755);
 
   // Runs one sub-command; `vars` replaces every TABLEMAX_TEST_* of the caller.
-  const run = (command, vars = {}) => {
+  const run = (/** @type {string} */ command, /** @type {Record<string, string | undefined>} */ vars = {}) => {
     const clean = Object.fromEntries(
       Object.entries(process.env).filter(([name]) => !name.startsWith("TABLEMAX_TEST_")),
     );
@@ -172,8 +258,8 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh and SQL Server on demand", () =>
 
   it("env switches the experimental SQL Server flag on, asked or not", () => {
     for (const vars of [{}, { TABLEMAX_TEST_SQLSERVER: "1" }]) {
-      const flags = /TABLEMAX_EXPERIMENTAL=(.*)/.exec(run("env", vars).out)[1].split(",");
-      expect(flags).toContain("mongodb");
+      const flags = capture(/TABLEMAX_EXPERIMENTAL=(.*)/, run("env", vars).out).split(",");
+      expect(flags).not.toContain("mongodb");
       expect(flags).toContain("sqlserver");
     }
   });
@@ -188,6 +274,7 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh and SQL Server on demand", () =>
   it("up and env refuse a value other than 1 instead of reading it as no", () => {
     for (const value of ["0", "true", "yes", " 1"]) {
       for (const command of ["up", "env"]) {
+        /** @type {any} the error thrown by execFileSync (status, stdout, stderr) */
         let error;
         try {
           run(command, { TABLEMAX_TEST_SQLSERVER: value });

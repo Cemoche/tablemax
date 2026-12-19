@@ -2,8 +2,12 @@ import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
-import { KEYMAP_ACTIONS, useAction } from "../../lib/keymap";
+import { KEYMAP_ACTIONS, actionCapability, useAction } from "../../lib/keymap";
+import { formatShortcut } from "../../lib/platform";
 import { strings } from "../../lib/strings";
+import type { Workspace } from "../../stores/workspaces";
+import { sqlCapabilities, useWorkspaces } from "../../stores/workspaces";
+import { useFlags } from "../../stores/flags";
 import { DEFAULT_SETTINGS, useSettings } from "../../stores/settings";
 import { SettingsDialog } from "./SettingsDialog";
 
@@ -20,6 +24,8 @@ beforeEach(() => {
   platform.mac = false;
   delete document.documentElement.dataset.theme;
   useSettings.setState({ settings: DEFAULT_SETTINGS, confirmed: DEFAULT_SETTINGS, loaded: true, error: null });
+  useFlags.setState({ sqlserver: false, redis: false, clickhouse: false });
+  useWorkspaces.setState({ workspaces: [] });
   vi.mocked(ipc.settingsSet).mockImplementation(async (s) => s);
   vi.mocked(ipc.appVersion).mockResolvedValue("1.2.3");
 });
@@ -398,13 +404,37 @@ const shortcutOf = (label: string) => screen.getByText(label).closest("li")?.que
 test("lists every keymap action with the platform's modifier names", async () => {
   setup();
   await openSection(SEC.keymap);
-  for (const a of KEYMAP_ACTIONS) expect(screen.getByText(a.label)).toBeInTheDocument();
+  // Every action but those of a feature no engine of this build offers (hidden_actions_not_listed).
+  for (const a of KEYMAP_ACTIONS) if (actionCapability(a.id) === null) expect(screen.getByText(a.label)).toBeInTheDocument();
   // jsdom is not macOS: Mod reads Ctrl.
   expect(shortcutOf(strings.keymap["editor.run"])).toBe("Ctrl+Enter");
   expect(shortcutOf(strings.keymap["editor.runAll"])).toBe("Ctrl+Shift+Enter");
   expect(shortcutOf(strings.keymap["settings.open"])).toBe("Ctrl+,");
   expect(shortcutOf(strings.keymap["query.new"])).toBe("Ctrl+T");
   expect(screen.getByRole("dialog").textContent).not.toMatch(/Mod/);
+});
+
+test("hidden_actions_not_listed: the Keymap section leaves out the actions of a feature no engine offers, until one does", async () => {
+  const label = strings.keymap["processes.open"];
+  const { unmount } = render(<SettingsDialog onClose={vi.fn()} />);
+  await openSection(SEC.keymap);
+  expect(screen.queryByText(label)).toBeNull();
+  expect(screen.getByRole("dialog").textContent).not.toContain("Ctrl+.");
+  unmount();
+  // A connection that reports the capability (a later build) brings the action back.
+  const ws = { id: "w1", dialect: "postgres", kind: "postgres", capabilities: { ...sqlCapabilities("postgres"), processes: true } };
+  useWorkspaces.setState({ workspaces: [ws as unknown as Workspace] });
+  await setupKeymap();
+  expect(shortcutOf(label)).toBe("Ctrl+.");
+});
+
+test("hidden_action_keeps_its_key: its combination is refused to another action without naming the hidden action", async () => {
+  await setupKeymap();
+  await userEvent.click(changeButton(paletteLabel));
+  await userEvent.keyboard("{Control>}.{/Control}");
+  expect(screen.getByText(strings.settings.shortcutConflict(strings.settings.reservedKeysOwner))).toBeInTheDocument();
+  expect(screen.getByRole("dialog").textContent).not.toContain(strings.keymap["processes.open"]);
+  expect(ipc.settingsSet).not.toHaveBeenCalled();
 });
 
 test("the keyboard list shows a custom combination, and the default for an invalid entry", async () => {
@@ -951,6 +981,40 @@ test("single_alternate_rebind: one combination of a row is recorded on its own, 
   expect(shortcutsOf(label)).toEqual(["Ctrl+Tab", "Ctrl+]", "Ctrl+PageDown"]);
 });
 
+const removeButton = (label: string, keys: string) =>
+  screen.queryByRole("button", { name: strings.settings.removeShortcutFor(label, keys) });
+
+test("remove_combination: each combination of an action can be removed on its own (#432)", async () => {
+  await setupKeymap();
+  const label = strings.keymap["tab.next"];
+  // Named with the action and the combination; keyboard reachable (a real button).
+  expect(removeButton(label, "Ctrl+]")).toBeInTheDocument();
+  await userEvent.click(removeButton(label, "Ctrl+]") as HTMLElement);
+  expect(ipc.settingsSet).toHaveBeenLastCalledWith({ ...DEFAULT_SETTINGS, keymap: { "tab.next": "Ctrl+Tab Mod+PageDown" } });
+  expect(shortcutsOf(label)).toEqual(["Ctrl+Tab", "Ctrl+PageDown"]);
+  // The focus lands on a combination still there.
+  await vi.waitFor(() => expect(changeButton(label, 1)).toHaveFocus());
+  // Remove the main one with the keyboard: the other becomes the only one, and has no remove control.
+  (removeButton(label, "Ctrl+Tab") as HTMLElement).focus();
+  await userEvent.keyboard("{Enter}");
+  expect(ipc.settingsSet).toHaveBeenLastCalledWith({ ...DEFAULT_SETTINGS, keymap: { "tab.next": "Mod+PageDown" } });
+  expect(shortcutsOf(label)).toEqual(["Ctrl+PageDown"]);
+  // The last one can go too: the entry is empty (not deleted, which would mean the defaults).
+  await userEvent.click(removeButton(label, "Ctrl+PageDown") as HTMLElement);
+  expect(ipc.settingsSet).toHaveBeenLastCalledWith({ ...DEFAULT_SETTINGS, keymap: { "tab.next": "" } });
+  expect(screen.getByRole("button", { name: strings.settings.setShortcutFor(label) })).toHaveTextContent(strings.settings.noShortcut);
+  await vi.waitFor(() => expect(screen.getByRole("button", { name: strings.settings.setShortcutFor(label) })).toHaveFocus());
+  // A combination can be recorded on it again.
+  await userEvent.click(screen.getByRole("button", { name: strings.settings.setShortcutFor(label) }));
+  await userEvent.keyboard("{Alt>}m{/Alt}");
+  expect(ipc.settingsSet).toHaveBeenLastCalledWith({ ...DEFAULT_SETTINGS, keymap: { "tab.next": "Alt+M" } });
+  await userEvent.click(removeButton(label, "Alt+M") as HTMLElement);
+  // Reset brings every default back.
+  await userEvent.click(queryReset(label) as HTMLElement);
+  expect(ipc.settingsSet).toHaveBeenLastCalledWith({ ...DEFAULT_SETTINGS, keymap: {} });
+  expect(shortcutsOf(label)).toEqual(["Ctrl+Tab", "Ctrl+]", "Ctrl+PageDown"]);
+});
+
 test("single_alternate_rebind: a combination the action already has is refused (#156)", async () => {
   await setupKeymap();
   const label = strings.keymap["editor.format"];
@@ -1010,4 +1074,113 @@ test("closing the dialog gives the focus back to the element that opened it", as
   unmount();
   expect(opener).toHaveFocus();
   opener.remove();
+});
+
+test("text_field_key_note (#377): a binding text fields edit with is saved, and the row says it acts outside them only", async () => {
+  await setupKeymap();
+  const rowDetails = strings.keymap["grid.rowDetails"];
+  const row = screen.getByText(rowDetails).closest("li") as HTMLElement;
+  expect(within(row).queryByRole("status")).toBeNull();
+  await userEvent.click(changeButton(rowDetails));
+  await userEvent.keyboard("{Control>}a{/Control}");
+  expect(ipc.settingsSet).toHaveBeenCalledWith({ ...DEFAULT_SETTINGS, keymap: { "grid.rowDetails": "Mod+A" } });
+  expect(within(row).getByRole("status")).toHaveTextContent(strings.settings.textFieldKeyNote("Ctrl+A"));
+  // A combination no field edits with: no note.
+  await userEvent.click(changeButton(rowDetails));
+  await userEvent.keyboard("{Control>}{Shift>}y{/Shift}{/Control}");
+  expect(within(row).queryByRole("status")).toBeNull();
+});
+
+test("text_field_key_note (#377): macOS's Emacs Ctrl+B gets the note there, not elsewhere", async () => {
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "grid.addRow": "Ctrl+B" } }, confirmed: DEFAULT_SETTINGS });
+  platform.mac = true;
+  const { unmount } = render(<SettingsDialog onClose={() => {}} />);
+  await openSection(SEC.keymap);
+  const label = strings.keymap["grid.addRow"];
+  let row = screen.getByText(label).closest("li") as HTMLElement;
+  expect(within(row).getByRole("status")).toHaveTextContent(strings.settings.textFieldKeyNote(formatShortcut("Ctrl+B", true)));
+  unmount();
+  platform.mac = false;
+  await setupKeymap();
+  row = screen.getByText(label).closest("li") as HTMLElement;
+  expect(within(row).queryByRole("status")).toBeNull();
+});
+
+test("text_field_key_note (#377): no note for the filter bar's keys, which the bar reads in its own fields", async () => {
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "filters.add": "Mod+ArrowLeft" } }, confirmed: DEFAULT_SETTINGS });
+  await setupKeymap();
+  const row = screen.getByText(strings.keymap["filters.add"]).closest("li") as HTMLElement;
+  expect(within(row).queryByRole("status")).toBeNull();
+});
+
+test("text_field_key_note (#377): every text-field combination of a row is named, and an AltGr one says it depends on the layout", async () => {
+  useSettings.setState({
+    settings: { ...DEFAULT_SETTINGS, keymap: { "grid.addRow": "Mod+A Mod+Z Ctrl+Alt+E" } },
+    confirmed: DEFAULT_SETTINGS,
+  });
+  await setupKeymap();
+  const row = screen.getByText(strings.keymap["grid.addRow"]).closest("li") as HTMLElement;
+  const notes = within(row).getAllByRole("status");
+  // Ctrl+A is also the grid's select all: both notes show.
+  expect(notes.map((n) => n.textContent)).toEqual([
+    strings.settings.shortcutCollision(strings.settings.gridKeysOwner),
+    strings.settings.textFieldKeyNote("Ctrl+A, Ctrl+Z"),
+    strings.settings.textFieldKeyLayoutNote("Ctrl+Alt+E"),
+  ]);
+  // Each combination's button is described by its notes.
+  const buttons = within(row).getAllByRole("button", { name: /Change shortcut/ });
+  expect(buttons[0].getAttribute("aria-describedby")).toBe(`${notes[0].id} ${notes[1].id}`);
+  expect(buttons[1].getAttribute("aria-describedby")).toBe(notes[1].id);
+  expect(buttons[2].getAttribute("aria-describedby")).toBe(notes[2].id);
+});
+
+test("settings_updates_group_reflects_and_sets_policy: auto is checked, ask and off are not; a change saves the policy", async () => {
+  const { __resetUpdatesForTests, useUpdates } = await import("../../stores/updates");
+  __resetUpdatesForTests();
+  const U = strings.updates;
+  vi.mocked(ipc.updateStatus).mockResolvedValue({ policy: "ask", lastCheck: null, askNow: true, currentVersion: "1.2.3" });
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, updateCheck: "ask" } });
+  setup();
+  const group = screen.getByRole("region", { name: U.group });
+  const box = within(group).getByRole("checkbox", { name: U.autoCheck });
+  expect(box).not.toBeChecked();
+  expect(box).toHaveAccessibleDescription(U.autoCheckHint);
+  expect(await within(group).findByText(U.neverChecked)).toBeInTheDocument();
+  // The question of the second launch is answered by the setting too.
+  useUpdates.setState({ question: true });
+  await userEvent.click(box);
+  expect(box).toBeChecked();
+  expect(vi.mocked(ipc.settingsSet).mock.calls.slice(-1)[0]?.[0].updateCheck).toBe("auto");
+  expect(useUpdates.getState().question).toBe(false);
+  await userEvent.click(box);
+  expect(box).not.toBeChecked();
+  expect(vi.mocked(ipc.settingsSet).mock.calls.slice(-1)[0]?.[0].updateCheck).toBe("off");
+  act(() => useSettings.setState({ settings: { ...DEFAULT_SETTINGS, updateCheck: "auto" } }));
+  expect(box).toBeChecked();
+  act(() => useSettings.setState({ settings: { ...DEFAULT_SETTINGS, updateCheck: "off" } }));
+  expect(box).not.toBeChecked();
+});
+
+test("check_now_shows_up_to_date: Check Now reads the manifest, says the version is the latest and when it checked", async () => {
+  const { __resetUpdatesForTests, useUpdates } = await import("../../stores/updates");
+  __resetUpdatesForTests();
+  const U = strings.updates;
+  vi.mocked(ipc.updateStatus).mockResolvedValue({ policy: "off", lastCheck: null, askNow: false, currentVersion: "1.2.3" });
+  let answer!: (v: null) => void;
+  vi.mocked(ipc.updateCheck).mockReturnValue(new Promise((r) => (answer = r)));
+  setup();
+  const group = screen.getByRole("region", { name: U.group });
+  await userEvent.click(within(group).getByRole("button", { name: U.checkNow }));
+  expect(ipc.updateCheck).toHaveBeenCalledWith(true);
+  expect(await within(group).findByText(U.checking)).toBeInTheDocument();
+  vi.mocked(ipc.updateStatus).mockResolvedValue({ policy: "off", lastCheck: 1_700_000_000_000, askNow: false, currentVersion: "1.2.3" });
+  await act(async () => answer(null));
+  expect(await within(group).findByRole("status")).toHaveTextContent(U.upToDate("1.2.3"));
+  expect(await within(group).findByText(/^Last checked: (?!Never)/)).toBeInTheDocument();
+  // Up to date: no dialog over the settings.
+  expect(useUpdates.getState().dialog).toBeNull();
+
+  vi.mocked(ipc.updateCheck).mockRejectedValue({ kind: "connection", message: "offline" });
+  await userEvent.click(within(group).getByRole("button", { name: U.checkNow }));
+  expect(await within(group).findByRole("alert")).toHaveTextContent(U.checkFailed("offline"));
 });

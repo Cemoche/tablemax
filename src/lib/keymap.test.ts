@@ -5,6 +5,8 @@ import fixture from "./keymap-actions.json";
 import {
   DEFAULT_KEYMAP,
   KEYMAP_ACTIONS,
+  actionCapability,
+  isActionListed,
   type KeymapActionId,
   SKIP_IN_EDITOR_ACTIONS,
   actionsAlsoIn,
@@ -14,6 +16,7 @@ import {
   alternateShortcuts,
   conflictFor,
   defaultShortcut,
+  defaultShortcuts,
   editorKeyFor,
   effectiveShortcut,
   effectiveShortcuts,
@@ -26,10 +29,16 @@ import {
   shadowingAction,
   isValidShortcut,
   withCombination,
+  withoutCombination,
   useAction,
   useEffectiveShortcut,
+  useEffectiveShortcuts,
 } from "./keymap";
-import { matchShortcut } from "./shortcuts";
+import { cleanKeymap } from "../features/settings/bounds";
+import { ariaShortcut, formatShortcut } from "./platform";
+import { __setNonLatinLayoutForTests, fieldKeepsKey, matchCombination, matchShortcut } from "./shortcuts";
+import { tip } from "./tooltip";
+import { specEditsText } from "./textEditingKeys";
 
 beforeEach(() => {
   useSettings.setState({ settings: DEFAULT_SETTINGS, confirmed: DEFAULT_SETTINGS });
@@ -109,6 +118,7 @@ test("the defaults are the combinations the code binds today", () => {
     "pane.focusNext": "F6",
     "pane.focusPrevious": "Shift+F6",
     "processes.open": "Mod+.",
+    "documents.cycleView": "Alt+V",
   });
   const scope = (id: KeymapActionId) => KEYMAP_ACTIONS.find((a) => a.id === id)?.scope;
   expect(scope("query.new")).toBe("global");
@@ -212,6 +222,43 @@ test("processes_open_key_is_free: Mod+. is no other action's key in any scope, n
   expect(matchShortcut(period, "Mod+.")).toBe(true);
 });
 
+test("hidden_actions: an action whose feature no engine offers is not listed, and still reserves its keys", () => {
+  // The Process List is off for every engine of this build (capabilities.processes).
+  expect(actionCapability("processes.open")).toBe("processes");
+  expect(isActionListed("processes.open", () => false)).toBe(false);
+  expect(isActionListed("processes.open", (cap) => cap === "processes")).toBe(true);
+  // The documents view switch (#738) is behind the MongoDB flag's capability. These are the only
+  // actions behind a capability: every other one is listed whatever is offered.
+  expect(actionCapability("documents.cycleView")).toBe("documents");
+  expect(KEYMAP_ACTIONS.filter((a) => actionCapability(a.id) !== null).map((a) => a.id)).toEqual([
+    "processes.open",
+    "documents.cycleView",
+  ]);
+  expect(KEYMAP_ACTIONS.filter((a) => !isActionListed(a.id, () => false)).map((a) => a.id)).toEqual([
+    "processes.open",
+    "documents.cycleView",
+  ]);
+  // Hidden, it keeps Mod+.: a binding made now would collide with it once the feature ships.
+  for (const mac of [false, true]) {
+    expect(conflictFor("history.toggle", "Mod+.", {}, mac), `mac=${mac}`).toBe("processes.open");
+    expect(conflictAnywhere("history.toggle", "Mod+.", {}), `mac=${mac}`).toBe("processes.open");
+  }
+});
+
+test("documents.cycleView (#738): Alt+V, Mod+Alt+V on macOS, in the table tab scope, conflicting with nothing", () => {
+  expect(KEYMAP_ACTIONS.find((a) => a.id === "documents.cycleView")?.scope).toBe("tableTab");
+  expect(effectiveShortcuts("documents.cycleView", {}, false)).toEqual(["Alt+V"]);
+  expect(effectiveShortcuts("documents.cycleView", {}, true)).toEqual(["Mod+Alt+V"]);
+  for (const mac of [false, true]) {
+    const [spec] = effectiveShortcuts("documents.cycleView", {}, mac);
+    expect(conflictFor("documents.cycleView", spec, {}, mac), `mac=${mac}`).toBeNull();
+    expect(builtinKeyFor("documents.cycleView", spec, mac), `mac=${mac}`).toBeNull();
+    expect(editorKeyFor("documents.cycleView", spec, mac), `mac=${mac}`).toBe(false);
+  }
+  // Hidden while MongoDB is off, but its keys stay reserved.
+  expect(conflictFor("tab.next", "Alt+V", {}, false)).toBe("documents.cycleView");
+});
+
 test("shift_f6_is_valid (#264): Shift with a function key is a shortcut, and F6 / Shift+F6 match", () => {
   expect(isValidShortcut("Shift+F6")).toBe(true);
   expect(isValidShortcut("F6")).toBe(true);
@@ -241,6 +288,20 @@ test("ctrl_brackets_and_pageup_cycle_tabs: the tab actions also answer to Mod+[ 
   // Without Shift, Mod+[ is not the previous workspace (Mod+Shift+[).
   expect(conflictFor("workspace.previous", "Mod+Shift+[", {}, false)).toBeNull();
   expect(conflictFor("query.new", "Mod+[", {}, false)).toBe("tab.previous");
+});
+
+test("no_shortcut: useAction on an empty entry binds nothing and does not throw (#432)", () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "workspace.next": "" } } });
+  const handler = vi.fn();
+  const { result } = renderHook(() => ({ keys: useEffectiveShortcuts("workspace.next"), key: useEffectiveShortcut("workspace.next") }));
+  renderHook(() => useAction("workspace.next", handler));
+  const press = (init: KeyboardEventInit) => window.dispatchEvent(new KeyboardEvent("keydown", init));
+  press({ code: "BracketRight", ctrlKey: true, shiftKey: true });
+  press({ code: "PageDown", ctrlKey: true, shiftKey: true });
+  press({ key: "" });
+  expect(handler).not.toHaveBeenCalled();
+  expect(result.current).toEqual({ keys: [], key: "" });
 });
 
 test("useAction binds every effective combination of an action", () => {
@@ -371,7 +432,7 @@ test("effectiveShortcut takes a valid override and falls back on unknown or inva
   expect(effectiveShortcut("query.new", {})).toBe("Mod+T");
   expect(effectiveShortcut("query.new", { "query.new": "Mod+Shift+N" })).toBe("Mod+Shift+N");
   expect(effectiveShortcut("query.new", { "query.new": "Mod-N" })).toBe("Mod+T");
-  expect(effectiveShortcut("query.new", { "query.new": "" })).toBe("Mod+T");
+  expect(effectiveShortcut("query.new", { "query.new": "" })).toBe(""); // no shortcut (#432), not the default
   expect(effectiveShortcut("query.new", { "query.newer": "Mod+N" })).toBe("Mod+T");
   expect(effectiveShortcut("query.new", { "query.new": 42 } as unknown as Record<string, string>)).toBe("Mod+T");
   // An inherited property is not an override.
@@ -381,7 +442,7 @@ test("effectiveShortcut takes a valid override and falls back on unknown or inva
 test("single_alternate_entry: an entry lists the action's combinations, main one first, separated by spaces (#156)", () => {
   expect(keymapEntrySpecs("Mod+K")).toEqual(["Mod+K"]);
   expect(keymapEntrySpecs("Ctrl+Tab Mod+J Mod+PageDown")).toEqual(["Ctrl+Tab", "Mod+J", "Mod+PageDown"]);
-  for (const bad of ["", " ", "Mod+K ", " Mod+K", "Mod+K  Mod+J", "Mod+K Mod-J", "Mod+K,Mod+J", "Mod+J Mod+J", "Mod+Shift+J Shift+Mod+J", 42, null]) {
+  for (const bad of [" ", "Mod+K ", " Mod+K", "Mod+K  Mod+J", "Mod+K Mod-J", "Mod+K,Mod+J", "Mod+J Mod+J", "Mod+Shift+J Shift+Mod+J", 42, null]) {
     expect(keymapEntrySpecs(bad), JSON.stringify(bad)).toBeNull();
   }
   const fkeys = (n: number) => Array.from({ length: n }, (_, i) => `F${i + 1}`).join(" ");
@@ -554,6 +615,7 @@ test("grid_keys (#149): Glide's own keys are refused to the actions a focused gr
     "grid.previousPage",
     "grid.nextPage",
     "tab.reload",
+    "documents.cycleView",
   ]);
   // No default is a grid key for its action (Back is Alt+←, Previous page Ctrl+←).
   for (const mac of [false, true]) {
@@ -850,4 +912,432 @@ test("shadowingAction: only a focus region's own actions shadow, and only on the
   editor.el.parentElement?.setAttribute("data-shortcut-scope", "nonsense");
   expect(focusScopeOf(editor.el)).toBeNull();
   editor.remove();
+});
+
+/** A keydown on `el` with extra fields jsdom's constructor does not take (keyCode, AltGraph). */
+const keydownWith = (
+  el: HTMLElement,
+  init: KeyboardEventInit,
+  extra: { keyCode?: number; altGraph?: boolean } = {},
+) => {
+  const e = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+  if (extra.keyCode !== undefined) Object.defineProperty(e, "keyCode", { value: extra.keyCode });
+  if (extra.altGraph) Object.defineProperty(e, "getModifierState", { value: (k: string) => k === "AltGraph" });
+  el.dispatchEvent(e);
+  return e;
+};
+
+/** The text fields of #377: an input, a textarea, a contenteditable (and an element inside one). */
+function textFields(): { el: HTMLElement; remove: () => void }[] {
+  const ce = inRegion(null, "div");
+  ce.el.setAttribute("contenteditable", "true");
+  const span = document.createElement("span");
+  ce.el.appendChild(span);
+  return [inRegion(null, "input"), inRegion(null, "textarea"), ce, { el: span, remove: () => {} }];
+}
+
+test("text_editing_keys_stay_in_fields (#377): a rebound action without skipInEditable leaves Ctrl+A to a text field", () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "grid.rowDetails": "Mod+A" } } });
+  const rowDetails = vi.fn();
+  // As useRowDetail binds it: no skipInEditable.
+  renderHook(() => useAction("grid.rowDetails", rowDetails));
+  const fields = textFields();
+  for (const f of fields) {
+    const e = keydown(f.el, { code: "KeyA", key: "a", ctrlKey: true });
+    expect(e.defaultPrevented, f.el.tagName).toBe(false);
+  }
+  expect(rowDetails).not.toHaveBeenCalled();
+  // Outside a field the binding acts: on a button, a checkbox, a range.
+  const button = inRegion(null, "button");
+  keydown(button.el, { code: "KeyA", key: "a", ctrlKey: true });
+  const checkbox = inRegion(null, "input");
+  (checkbox.el as HTMLInputElement).type = "checkbox";
+  keydown(checkbox.el, { code: "KeyA", key: "a", ctrlKey: true });
+  const range = inRegion(null, "input");
+  (range.el as HTMLInputElement).type = "range";
+  keydown(range.el, { code: "KeyA", key: "a", ctrlKey: true });
+  expect(rowDetails).toHaveBeenCalledTimes(3);
+  for (const r of [...fields, button, checkbox, range]) r.remove();
+});
+
+test("text_editing_keys_stay_in_fields (#377): every text key of Linux / Windows, and the free ones still act", () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  const fired = vi.fn();
+  const textKeys: [string, KeyboardEventInit][] = [
+    ["Mod+C", { code: "KeyC", key: "c", ctrlKey: true }],
+    ["Mod+V", { code: "KeyV", key: "v", ctrlKey: true }],
+    ["Mod+X", { code: "KeyX", key: "x", ctrlKey: true }],
+    ["Mod+Z", { code: "KeyZ", key: "z", ctrlKey: true }],
+    ["Mod+Shift+Z", { code: "KeyZ", key: "Z", ctrlKey: true, shiftKey: true }],
+    ["Mod+ArrowLeft", { code: "ArrowLeft", key: "ArrowLeft", ctrlKey: true }],
+    ["Mod+Shift+ArrowRight", { code: "ArrowRight", key: "ArrowRight", ctrlKey: true, shiftKey: true }],
+    ["Mod+Backspace", { code: "Backspace", key: "Backspace", ctrlKey: true }],
+    ["Mod+Delete", { code: "Delete", key: "Delete", ctrlKey: true }],
+  ];
+  for (const [spec] of textKeys) {
+    useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "query.new": spec } } });
+    const { unmount } = renderHook(() => useAction("query.new", fired));
+    const input = inRegion(null, "input");
+    const init = textKeys.find(([s]) => s === spec)![1];
+    keydown(input.el, init);
+    expect(fired, spec).not.toHaveBeenCalled();
+    const outside = inRegion(null, "div");
+    keydown(outside.el, init);
+    expect(fired, spec).toHaveBeenCalledTimes(1);
+    fired.mockClear();
+    unmount();
+    input.remove();
+    outside.remove();
+  }
+  // Keys no field edits with keep acting there: the defaults Ctrl+W, Ctrl+S, Ctrl+Shift+F…
+  useSettings.setState({ settings: DEFAULT_SETTINGS });
+  const close = vi.fn();
+  renderHook(() => useAction("tab.close", close));
+  const input = inRegion(null, "input");
+  const e = keydown(input.el, { code: "KeyW", key: "w", ctrlKey: true });
+  expect(close).toHaveBeenCalledTimes(1);
+  expect(e.defaultPrevented).toBe(true);
+  input.remove();
+});
+
+test("text_editing_keys_layouts (#377): AZERTY's A key and a Russian layout's A position are Ctrl+A in a field too", () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "grid.rowDetails": "Mod+A" } } });
+  const rowDetails = vi.fn();
+  renderHook(() => useAction("grid.rowDetails", rowDetails));
+  const input = inRegion(null, "input");
+  // AZERTY: the A key sits at US Q.
+  keydown(input.el, { code: "KeyQ", key: "a", ctrlKey: true });
+  // Russian: the A position types "ф".
+  __setNonLatinLayoutForTests(true);
+  keydown(input.el, { code: "KeyA", key: "ф", ctrlKey: true });
+  expect(rowDetails).not.toHaveBeenCalled();
+  const outside = inRegion(null, "div");
+  keydown(outside.el, { code: "KeyA", key: "ф", ctrlKey: true });
+  expect(rowDetails).toHaveBeenCalledTimes(1);
+  input.remove();
+  outside.remove();
+});
+
+test("altgr_in_fields (#377): a character typed with AltGr never fires a Ctrl+Alt binding in a field", () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "query.new": "Ctrl+Alt+E" } } });
+  const fired = vi.fn();
+  renderHook(() => useAction("query.new", fired));
+  const input = inRegion(null, "input");
+  // Windows reports AltGr as Ctrl + Alt (+ AltGraph): AltGr+E types "€" on AZERTY / QWERTZ.
+  const e = keydownWith(input.el, { code: "KeyE", key: "€", ctrlKey: true, altKey: true }, { altGraph: true });
+  expect(e.defaultPrevented).toBe(false);
+  // And without the AltGraph state, a non-ASCII character is AltGr's too.
+  keydownWith(input.el, { code: "KeyE", key: "€", ctrlKey: true, altKey: true });
+  expect(fired).not.toHaveBeenCalled();
+  // A real Ctrl+Alt+E (US layout, no character) acts, in the field and outside.
+  keydown(input.el, { code: "KeyE", key: "e", ctrlKey: true, altKey: true });
+  expect(fired).toHaveBeenCalledTimes(1);
+  input.remove();
+});
+
+test("composition_never_fires (#377): a press of an IME composition triggers no action, in a field or not", () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  const fired = vi.fn();
+  renderHook(() => useAction("tab.close", fired));
+  const div = inRegion(null, "div");
+  const input = inRegion(null, "input");
+  for (const el of [div.el, input.el]) {
+    expect(keydown(el, { code: "KeyW", key: "w", ctrlKey: true, isComposing: true }).defaultPrevented).toBe(false);
+    expect(keydownWith(el, { code: "KeyW", key: "Process", ctrlKey: true }, { keyCode: 229 }).defaultPrevented).toBe(false);
+  }
+  expect(fired).not.toHaveBeenCalled();
+  div.remove();
+  input.remove();
+});
+
+test("read_only_fields (#377): a read-only field keeps its moves, select all and copy, not its edits", () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "grid.rowDetails": "Mod+A", "query.new": "Mod+Z" } } });
+  const rowDetails = vi.fn();
+  const fired = vi.fn();
+  renderHook(() => {
+    useAction("grid.rowDetails", rowDetails);
+    useAction("query.new", fired);
+  });
+  const input = inRegion(null, "input");
+  (input.el as HTMLInputElement).readOnly = true;
+  keydown(input.el, { code: "KeyA", key: "a", ctrlKey: true });
+  keydown(input.el, { code: "KeyZ", key: "z", ctrlKey: true });
+  expect(rowDetails).not.toHaveBeenCalled();
+  expect(fired).toHaveBeenCalledTimes(1);
+  input.remove();
+});
+
+test("text_editing_keys_mac (#377): ⌘A, ⌥←, ⌘⌫, the Emacs keys and Option's characters stay in a field on macOS", () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+  const fired = vi.fn();
+  const textKeys: [string, KeyboardEventInit][] = [
+    ["Mod+A", { code: "KeyA", key: "a", metaKey: true }],
+    ["Mod+Shift+Z", { code: "KeyZ", key: "z", metaKey: true, shiftKey: true }],
+    ["Mod+ArrowUp", { code: "ArrowUp", key: "ArrowUp", metaKey: true }],
+    ["Mod+Backspace", { code: "Backspace", key: "Backspace", metaKey: true }],
+    ["Alt+ArrowLeft", { code: "ArrowLeft", key: "ArrowLeft", altKey: true }],
+    ["Alt+Backspace", { code: "Backspace", key: "Backspace", altKey: true }],
+    ["Ctrl+E", { code: "KeyE", key: "e", ctrlKey: true }],
+    ["Ctrl+Shift+A", { code: "KeyA", key: "A", ctrlKey: true, shiftKey: true }],
+    ["Ctrl+K", { code: "KeyK", key: "k", ctrlKey: true }],
+    // Option+C types "ç".
+    ["Alt+C", { code: "KeyC", key: "ç", altKey: true }],
+  ];
+  for (const [spec, init] of textKeys) {
+    useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "database.open": spec } } });
+    const { unmount } = renderHook(() => useAction("database.open", fired));
+    const textarea = inRegion(null, "textarea");
+    keydown(textarea.el, init);
+    expect(fired, spec).not.toHaveBeenCalled();
+    const outside = inRegion(null, "div");
+    keydown(outside.el, init);
+    expect(fired, spec).toHaveBeenCalledTimes(1);
+    fired.mockClear();
+    unmount();
+    textarea.remove();
+    outside.remove();
+  }
+  // Ctrl+E is no text key off macOS: it acts in a field there.
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "database.open": "Ctrl+E" } } });
+  renderHook(() => useAction("database.open", fired));
+  const input = inRegion(null, "input");
+  keydown(input.el, { code: "KeyE", key: "e", ctrlKey: true });
+  expect(fired).toHaveBeenCalledTimes(1);
+  input.remove();
+});
+
+test("text_field_specs (#377): specEditsText names the bindings text fields keep, AltGr ones by layout", () => {
+  for (const spec of ["Mod+A", "Mod+Z", "Mod+Y", "Mod+ArrowLeft", "Mod+Backspace", "Alt+Backspace"]) {
+    expect(specEditsText(spec, "windows"), spec).toBe("always");
+  }
+  // AltGr off macOS: a character only on the layouts that put one there.
+  expect(specEditsText("Ctrl+Alt+E", "windows")).toBe("layout");
+  expect(specEditsText("Ctrl+Alt+E", "linux")).toBe("layout");
+  // Ctrl+Y is Windows' redo, not Linux's (Ctrl+Shift+Z); Alt+Backspace Windows' old undo.
+  expect(specEditsText("Mod+Y", "linux")).toBeNull();
+  expect(specEditsText("Alt+Backspace", "linux")).toBeNull();
+  for (const spec of ["Mod+W", "Mod+S", "Mod+Shift+F", "Ctrl+Space", "Alt+1", "Alt+ArrowLeft", "Ctrl+E", "F6", "Mod+Shift+C"]) {
+    expect(specEditsText(spec, "linux"), spec).toBeNull();
+  }
+  for (const spec of ["Mod+A", "Mod+ArrowLeft", "Alt+ArrowLeft", "Alt+1", "Alt+C", "Ctrl+E", "Ctrl+K", "Mod+Backspace", "Mod+Ctrl+Space"]) {
+    expect(specEditsText(spec, "mac"), spec).toBe("always");
+  }
+  for (const spec of ["Mod+W", "Mod+Y", "Mod+Alt+F", "Ctrl+Space", "Mod+Shift+C", "Ctrl+Tab"]) {
+    expect(specEditsText(spec, "mac"), spec).toBeNull();
+  }
+});
+
+test("dead_keys_in_fields (#377): a dead key bound as a shortcut types its accent in a field, and acts outside", () => {
+  const cases: [string, string, KeyboardEventInit, boolean][] = [
+    // macOS Option+E: the acute accent's dead key.
+    ["MacIntel", "Alt+E", { code: "KeyE", key: "Dead", altKey: true }, false],
+    // Windows AltGr dead key (Ctrl + Alt + AltGraph), e.g. AltGr+7 = "`" on Polish / Czech layouts.
+    ["Win32", "Ctrl+Alt+7", { code: "Digit7", key: "Dead", ctrlKey: true, altKey: true }, true],
+  ];
+  for (const [platform, spec, init, altGraph] of cases) {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "query.new": spec } } });
+    const fired = vi.fn();
+    const { unmount } = renderHook(() => useAction("query.new", fired));
+    for (const tag of ["input", "textarea"]) {
+      const f = inRegion(null, tag);
+      expect(keydownWith(f.el, init, { altGraph }).defaultPrevented, `${spec} ${tag}`).toBe(false);
+      f.remove();
+    }
+    const ce = inRegion(null, "div");
+    ce.el.setAttribute("contenteditable", "true");
+    keydownWith(ce.el, init, { altGraph });
+    expect(fired, spec).not.toHaveBeenCalled();
+    keydownWith(ce.el.parentElement as HTMLElement, init, { altGraph });
+    expect(fired, spec).toHaveBeenCalledTimes(1);
+    ce.remove();
+    unmount();
+  }
+});
+
+test("ctrl_y_and_windows_keys (#377): Ctrl+Y and Alt+Backspace stay in a field on Windows only", () => {
+  for (const [platform, kept] of [["Win32", true], ["Linux x86_64", false]] as const) {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    useSettings.setState({ settings: { ...DEFAULT_SETTINGS, keymap: { "query.new": "Mod+Y", "database.open": "Alt+Backspace" } } });
+    const fired = vi.fn();
+    const { unmount } = renderHook(() => {
+      useAction("query.new", fired);
+      useAction("database.open", fired);
+    });
+    const input = inRegion(null, "input");
+    keydown(input.el, { code: "KeyY", key: "y", ctrlKey: true });
+    keydown(input.el, { code: "Backspace", key: "Backspace", altKey: true });
+    expect(fired, platform).toHaveBeenCalledTimes(kept ? 0 : 2);
+    input.remove();
+    unmount();
+  }
+});
+
+/** The US key and code of a grammar key, for a synthetic keydown. */
+const US_PUNCT_CODES: Record<string, string> = {
+  ",": "Comma", ".": "Period", "/": "Slash", ";": "Semicolon", "-": "Minus", "=": "Equal",
+  "[": "BracketLeft", "]": "BracketRight", "\\": "Backslash", "`": "Backquote",
+};
+function keydownOf(spec: string, os: "mac" | "windows" | "linux"): KeyboardEventInit {
+  const parts = spec.split("+");
+  const key = parts.pop() as string;
+  const mac = os === "mac";
+  const mod = (m: string) => parts.includes(m);
+  const init: KeyboardEventInit = {
+    ctrlKey: mod("Ctrl") || (!mac && mod("Mod")),
+    metaKey: mod("Meta") || (mac && mod("Mod")),
+    altKey: mod("Alt"),
+    shiftKey: mod("Shift"),
+  };
+  if (/^[A-Z]$/.test(key)) return { ...init, key: key.toLowerCase(), code: `Key${key}` };
+  if (/^[0-9]$/.test(key)) return { ...init, key, code: `Digit${key}` };
+  if (key in US_PUNCT_CODES) return { ...init, key, code: US_PUNCT_CODES[key] };
+  if (key === "Space") return { ...init, key: " ", code: "Space" };
+  return { ...init, key, code: key };
+}
+
+/**
+ * The default combinations a text field keeps for itself (#377), by platform, with why
+ * nothing is lost: each must already be read where no text field has the focus. Keys are
+ * pressed as on a US layout (macOS's Alt+1 / 2 / 3 type "¡ ™ £" on others, but the view keys
+ * are skipInEditable).
+ */
+const DEFAULTS_LEFT_TO_FIELDS: Record<string, string> = {
+  "linux grid.deleteRows Mod+Backspace":
+    "DataGrid's own keydown: acts only while the grid (a canvas, no text field) has the focus",
+  "linux grid.previousPage Mod+ArrowLeft":
+    "DataGrid's own keydown: acts only while the grid (a canvas, no text field) has the focus",
+  "linux grid.nextPage Mod+ArrowRight":
+    "DataGrid's own keydown: acts only while the grid (a canvas, no text field) has the focus",
+  "linux filters.up Mod+ArrowUp":
+    "FilterBar's own onKeyDown: the bar reads it in its fields before any window listener",
+  "linux filters.down Mod+ArrowDown":
+    "FilterBar's own onKeyDown: the bar reads it in its fields before any window listener",
+  "linux grid.discard Mod+Shift+Backspace":
+    "AppToolbar binds it with skipInEditable: never in a field anyway",
+  "windows grid.deleteRows Mod+Backspace":
+    "DataGrid's own keydown: acts only while the grid (a canvas, no text field) has the focus",
+  "windows grid.previousPage Mod+ArrowLeft":
+    "DataGrid's own keydown: acts only while the grid (a canvas, no text field) has the focus",
+  "windows grid.nextPage Mod+ArrowRight":
+    "DataGrid's own keydown: acts only while the grid (a canvas, no text field) has the focus",
+  "windows filters.up Mod+ArrowUp":
+    "FilterBar's own onKeyDown: the bar reads it in its fields before any window listener",
+  "windows filters.down Mod+ArrowDown":
+    "FilterBar's own onKeyDown: the bar reads it in its fields before any window listener",
+  "windows grid.discard Mod+Shift+Backspace":
+    "AppToolbar binds it with skipInEditable: never in a field anyway",
+  "mac grid.deleteRows Mod+Backspace":
+    "DataGrid's own keydown: acts only while the grid (a canvas, no text field) has the focus",
+  "mac grid.previousPage Mod+ArrowLeft":
+    "DataGrid's own keydown: acts only while the grid (a canvas, no text field) has the focus",
+  "mac grid.nextPage Mod+ArrowRight":
+    "DataGrid's own keydown: acts only while the grid (a canvas, no text field) has the focus",
+  "mac filters.up Mod+ArrowUp":
+    "FilterBar's own onKeyDown: the bar reads it in its fields before any window listener",
+  "mac filters.down Mod+ArrowDown":
+    "FilterBar's own onKeyDown: the bar reads it in its fields before any window listener",
+  "mac grid.discard Mod+Shift+Backspace":
+    "AppToolbar binds it with skipInEditable: never in a field anyway",
+  "mac nav.back Alt+ArrowLeft":
+    "navigation.ts binds it with skipInEditable: never in a field anyway",
+  "mac nav.forward Alt+ArrowRight":
+    "navigation.ts binds it with skipInEditable: never in a field anyway",
+  "mac filters.column Mod+ArrowLeft":
+    "FilterBar's own onKeyDown: the bar reads it in its fields before any window listener",
+  "mac filters.operator Mod+ArrowRight":
+    "FilterBar's own onKeyDown: the bar reads it in its fields before any window listener",
+};
+
+test("defaults_left_to_fields (#377): which default combinations a text field keeps, on every platform and field kind", () => {
+  const kinds: [string, () => HTMLElement][] = [
+    ["input", () => document.createElement("input")],
+    ["textarea", () => document.createElement("textarea")],
+    ["select", () => document.createElement("select")],
+    ["read-only input", () => Object.assign(document.createElement("input"), { readOnly: true })],
+    [
+      "contenteditable",
+      () => {
+        const d = document.createElement("div");
+        d.setAttribute("contenteditable", "true");
+        return d;
+      },
+    ],
+  ];
+  const kept = new Set<string>();
+  for (const os of ["linux", "windows", "mac"] as const) {
+    for (const a of KEYMAP_ACTIONS) {
+      for (const spec of defaultShortcuts(a.id, os === "mac")) {
+        for (const [, make] of kinds) {
+          const el = make();
+          document.body.appendChild(el);
+          const e = new KeyboardEvent("keydown", { bubbles: true, ...keydownOf(spec, os) });
+          Object.defineProperty(e, "target", { value: el });
+          if (fieldKeepsKey(e, os)) kept.add(`${os} ${a.id} ${spec}`);
+          el.remove();
+        }
+      }
+    }
+  }
+  const unexpected = [...kept].filter((k) => !(k in DEFAULTS_LEFT_TO_FIELDS));
+  expect(
+    unexpected,
+    "A default combination is a key text fields edit with: it will not act while a field has the focus. Decide: pick another default, or read it where no field has the focus (the component's own keydown, skipInEditable) and add it to DEFAULTS_LEFT_TO_FIELDS with the reason.",
+  ).toEqual([]);
+  expect([...kept].sort()).toEqual(Object.keys(DEFAULTS_LEFT_TO_FIELDS).sort());
+});
+
+test("remove_one_combination: withoutCombination drops one of several and keeps the rest (#432)", () => {
+  // An alternate goes, the main one stays; the entry lists what is left.
+  expect(withoutCombination({}, "tab.next", 1, false)).toEqual({ "tab.next": "Ctrl+Tab Mod+PageDown" });
+  // The main one goes: the next one becomes the main combination.
+  expect(effectiveShortcuts("tab.next", withoutCombination({}, "tab.next", 0, false), false)).toEqual(["Mod+]", "Mod+PageDown"]);
+  // Removing again, from a saved entry; other actions untouched.
+  expect(withoutCombination({ "tab.next": "Ctrl+Tab Mod+PageDown", "query.new": "Mod+N" }, "tab.next", 1, false)).toEqual({
+    "tab.next": "Ctrl+Tab",
+    "query.new": "Mod+N",
+  });
+  // The merge with the defaults does not bring the removed one back: the entry wins over them.
+  const next = withoutCombination({}, "tab.next", 2, false);
+  expect(effectiveShortcuts("tab.next", next, false)).toEqual(["Ctrl+Tab", "Mod+]"]);
+  // It survives the validation a save and a reload go through (the stored string stays a valid entry).
+  expect(keymapEntrySpecs(next["tab.next"])).toEqual(["Ctrl+Tab", "Mod+]"]);
+  // An entry saved before #432 (one combination for all) loads as it did.
+  expect(effectiveShortcuts("tab.next", { "tab.next": "Alt+N" }, false)).toEqual(["Alt+N"]);
+  // A bad index changes nothing.
+  expect(withoutCombination({}, "tab.next", 7, false)).toEqual({});
+  // Re-adding is a rebind of the remaining list: Reset (deleting the entry) restores all defaults.
+  expect(effectiveShortcuts("tab.next", {}, false)).toHaveLength(3);
+});
+
+test("no_shortcut: an empty entry means no shortcut, which is not the defaults (#432)", () => {
+  expect(keymapEntrySpecs("")).toEqual([]);
+  expect(keymapEntrySpecs(" ")).toBeNull();
+  // Removing the last combination leaves the empty entry, not a deleted key.
+  const none = withoutCombination({ "query.new": "Mod+Shift+N" }, "query.new", 0, false);
+  expect(none).toEqual({ "query.new": "" });
+  expect(withoutCombination({}, "query.new", 0, false)).toEqual({ "query.new": "" });
+  // No entry: the defaults. Empty entry: nothing.
+  expect(effectiveShortcuts("query.new", {}, false)).not.toEqual([]);
+  expect(effectiveShortcuts("query.new", none, false)).toEqual([]);
+  expect(effectiveShortcut("query.new", none, false)).toBe("");
+  expect(alternateShortcuts("tab.next", { "tab.next": "" }, false)).toEqual([]);
+  // A saved keymap with an empty entry survives the clean-up the store applies on load.
+  expect(cleanKeymap({ "query.new": "", nope: "", "tab.next": " " })).toEqual({ "query.new": "" });
+  // An action with no shortcut conflicts with nothing, and frees its old keys.
+  expect(conflictFor("tab.close", "Mod+Shift+N", none, false)).toBeNull();
+  expect(conflictFor("tab.close", "Mod+T", none, false)).toBeNull(); // the old default is free
+  // Recording a combination on it makes that its only one.
+  expect(withCombination(none, "query.new", 0, "Mod+Shift+N", false)).toEqual({ "query.new": "Mod+Shift+N" });
+  // Nothing matches an empty spec, whatever the event, and nothing is displayed or announced.
+  expect(matchCombination(new KeyboardEvent("keydown", { key: "" }), "")).toBe(false);
+  expect(matchCombination(new KeyboardEvent("keydown", { key: "a" }), "")).toBe(false);
+  expect(formatShortcut("")).toBe("");
+  expect(ariaShortcut("")).toBeUndefined();
+  expect(tip("Label", formatShortcut(""))).toEqual({ "data-tooltip": "Label" });
 });

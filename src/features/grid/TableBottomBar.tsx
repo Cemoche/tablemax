@@ -1,4 +1,4 @@
-import { ChevronLeft, ChevronRight, CircleStop, Search, Settings2 } from "lucide-react";
+import { ArrowDownAZ, ChevronLeft, ChevronRight, CircleStop, type LucideIcon, Rows3, Search, Settings2, TableProperties } from "lucide-react";
 import { type KeyboardEvent, type RefObject, useEffect, useRef, useState } from "react";
 import { type KeymapActionId, useAction, useEffectiveShortcut } from "../../lib/keymap";
 import { ariaShortcut, formatShortcut } from "../../lib/platform";
@@ -104,11 +104,20 @@ const ICON = { size: 15, strokeWidth: 1.6, "aria-hidden": true } as const;
  */
 const filtersControl =
   "flex h-6.5 shrink-0 items-center justify-center gap-1 rounded-md border border-pill-border bg-btn px-2 text-sm text-text outline-none hover:bg-seg-sel focus-visible:focus-ring aria-expanded:border-accent-strong aria-expanded:bg-accent-strong aria-expanded:text-accent-contrast aria-expanded:hover:bg-accent-strong";
-const VIEW_TEXT: Record<TableView, { label: string; hint: string }> = {
-  data: { label: strings.grid.view.data, hint: strings.grid.view.dataHint },
-  structure: { label: strings.grid.view.structure, hint: strings.grid.view.structureHint },
-  index: { label: strings.grid.view.index, hint: strings.grid.view.indexHint },
+const VIEW_TEXT: Record<TableView, { label: string; hint: string; icon: LucideIcon }> = {
+  data: { label: strings.grid.view.data, hint: strings.grid.view.dataHint, icon: Rows3 },
+  structure: { label: strings.grid.view.structure, hint: strings.grid.view.structureHint, icon: TableProperties },
+  index: { label: strings.grid.view.index, hint: strings.grid.view.indexHint, icon: ArrowDownAZ },
 };
+
+/**
+ * The narrow form of the bar (#636), decided by its own width (a container query on the
+ * bar, `@container/bottom-bar`), not the window's: a split pane can be 136 px wide in a wide
+ * window. Under 14rem the text of the view switch (176 px) no longer fits: each view shows
+ * its icon, its name stays as its accessible name (visually hidden) and in its tooltip.
+ */
+const NARROW_LABEL = "@max-[14rem]/bottom-bar:sr-only";
+const NARROW_ICON = "hidden shrink-0 @max-[14rem]/bottom-bar:block";
 
 /**
  * The bar under the grid (spec §2.3): [Data | Structure | Index] · + Row · centred, the
@@ -167,9 +176,14 @@ export function TableBottomBar({ view, onView, tabsRef, panelIds, data, add }: P
     <div
       role="group"
       aria-label={g.bottomBar}
-      className="grid h-10.5 shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-2 border-t border-sep bg-bottom px-2 text-sm text-text"
+      // One 42 px row while the three groups fit side by side (the two outer ones take the
+      // same width, so the counter stays centred); in a narrow pane they wrap onto rows of
+      // their own instead of lying over each other.
+      // A pane narrower still (#636): the switch turns to icons and each group wraps its own
+      // controls, so nothing ever sticks out of the pane.
+      className="@container/bottom-bar flex min-h-10.5 shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-t border-sep bg-bottom px-2 py-2 text-sm text-text"
     >
-      <div className="flex min-w-0 items-center gap-2">
+      <div className="flex min-w-0 grow basis-64 flex-wrap items-center gap-x-2 gap-y-1">
         <div ref={tabsRef} role="tablist" aria-label={v.label} className="flex h-6.5 shrink-0 rounded-md border border-pill-border bg-btn p-px">
           {VIEWS.map((k) => (
             <button
@@ -188,9 +202,10 @@ export function TableBottomBar({ view, onView, tabsRef, panelIds, data, add }: P
               onKeyDown={onTabKey}
               // The ring sits inside the segment; on the selected fill its inner band reads 3:1
               // (black 3.62 / white 5.40 on --accent-strong, #135) where the accent barely shows.
-              className="rounded-[5px] px-2.5 text-text outline-none aria-selected:bg-accent-strong aria-selected:text-accent-contrast focus-visible:focus-ring-inset"
+              className="flex items-center rounded-[5px] px-2.5 text-text outline-none aria-selected:bg-accent-strong aria-selected:text-accent-contrast focus-visible:focus-ring-inset @max-[14rem]/bottom-bar:px-1.5"
             >
-              {VIEW_TEXT[k].label}
+              <ViewIcon view={k} />
+              <span className={NARROW_LABEL}>{VIEW_TEXT[k].label}</span>
             </button>
           ))}
         </div>
@@ -222,7 +237,7 @@ export function TableBottomBar({ view, onView, tabsRef, panelIds, data, add }: P
       </div>
       {data ? (
         // The Stop sits outside the counter's box (absolute): the counter does not move.
-        <div className="relative flex min-w-0 items-center justify-center">
+        <div className="relative mx-auto flex max-w-full min-w-0 items-center justify-center">
           <span
             data-testid="footer-range"
             aria-live="polite"
@@ -245,12 +260,15 @@ export function TableBottomBar({ view, onView, tabsRef, panelIds, data, add }: P
             </button>
           )}
         </div>
-      ) : (
-        <span />
-      )}
+      ) : null}
       {data && <DataControls data={data} shortcut={shortcut} />}
     </div>
   );
+}
+
+function ViewIcon({ view }: { view: TableView }) {
+  const Icon = VIEW_TEXT[view].icon;
+  return <Icon data-view-icon={view} className={NARROW_ICON} {...ICON} />;
 }
 
 function DataControls({
@@ -281,7 +299,7 @@ function DataControls({
     </button>
   );
   return (
-    <div className="flex min-w-0 items-center justify-end gap-2">
+    <div className="flex min-w-0 grow basis-64 flex-wrap items-center justify-end gap-x-2 gap-y-1">
       <button
         ref={filters.ref}
         type="button"

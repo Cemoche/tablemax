@@ -1,0 +1,3 @@
+tab	nl	bs	nul	bsN	bad	empty	quote	cr	ctl	utf
+String	String	String	String	String	String	String	String	String	String	String
+a\tb	a\nb	a\\b	a\0b	\\N	�		it\'s	x\ry	\b\t\n\f\r	é€😀

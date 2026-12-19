@@ -1,9 +1,9 @@
 import { TriangleAlert } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useEffect, useId, useRef } from "react";
 import { hasHidden } from "../../lib/hiddenChars";
 import { safeModeBannerText } from "../../lib/safeMode";
 import { strings } from "../../lib/strings";
-import { isTopModal, useModalFocus } from "../../lib/useModalFocus";
+import { useModalFocus } from "../../lib/useModalFocus";
 import type { EnvTag, SafeMode } from "../../lib/types";
 import { tagDotClass } from "../chrome/swatch";
 import { InertSql } from "./InertSql";
@@ -52,35 +52,27 @@ export function ConfirmRunDialog({
   onCancel,
 }: Props) {
   const dialogRef = useRef<HTMLDivElement>(null);
-  useModalFocus(dialogRef);
+  // Escape is the topmost modal's (`useModalFocus`: the window's close question may open above
+  // this one, #495), wherever the focus is, once per press.
+  useModalFocus(dialogRef, undefined, onCancel);
   const cancelRef = useRef<HTMLButtonElement>(null);
-  const onCancelRef = useRef(onCancel);
-  onCancelRef.current = onCancel;
 
   useEffect(() => {
     cancelRef.current?.focus();
-    // On the document so Escape cancels even when focus fell to the body (a click on the
-    // overlay); stopped there so window listeners never see it.
-    const onKey = (e: KeyboardEvent) => {
-      // Only the topmost question answers (the window's close question may open above this
-      // one, #495), and a held key acts once: its repeats never cancel a question.
-      if (e.key === "Escape" && isTopModal(dialogRef.current)) {
-        e.stopPropagation();
-        if (!e.repeat) onCancelRef.current();
-      }
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
   }, []);
 
+  const titleId = useId();
+  const introId = useId();
+  const modeId = useId();
   const tag = envTag.toUpperCase();
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-bg/70">
+    <div className="fixed inset-0 z-modal flex items-center justify-center bg-bg/70">
       <div
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
-        aria-labelledby="confirm-run-title"
+        aria-labelledby={titleId}
+        aria-describedby={safeMode ? `${introId} ${modeId}` : introId}
         // A key held down answers nothing: the Enter (or Space) that asked for the run and is
         // still down when the question opens neither cancels nor runs it by its repeats.
         onKeyDown={(e) => {
@@ -88,12 +80,12 @@ export function ConfirmRunDialog({
         }}
         className="flex max-h-[80vh] w-[40rem] max-w-[90vw] flex-col gap-3 rounded-md border border-border bg-surface p-4 shadow-lg"
       >
-        <h2 id="confirm-run-title" className="flex items-center gap-2 font-semibold">
+        <h2 id={titleId} className="flex items-center gap-2 font-semibold">
           <span aria-hidden className={`size-2 rounded-full ${tagDotClass(envTag)}`} />
           {strings.safety.dialogTitle}
         </h2>
-        <p className="text-muted">{strings.safety.dialogIntro(connectionName, tag)}</p>
-        {safeMode && <p className="text-muted">{strings.safety.bannerMode(safeModeBannerText(safeMode))}</p>}
+        <p id={introId} className="text-muted">{strings.safety.dialogIntro(connectionName, tag)}</p>
+        {safeMode && <p id={modeId} className="text-muted">{strings.safety.bannerMode(safeModeBannerText(safeMode))}</p>}
         {note && <p className="text-muted">{note}</p>}
         {statements.some(hasHidden) && (
           <p data-hidden-chars-note className="text-warning">

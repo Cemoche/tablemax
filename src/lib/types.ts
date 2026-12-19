@@ -37,7 +37,14 @@ export type ErrorKind =
    * Safe mode: nothing of the batch ran; message = the indices of the statements to
    * confirm, comma-separated ("1", "0,2"). Re-run it with `confirmed`.
    */
-  | "confirmationRequired";
+  | "confirmationRequired"
+  /**
+   * The server's TLS certificate failed verification; message = a fixed text per cause
+   * (`CERT_*` in src-tauri/src/driver/tls.rs), never a host name (#588).
+   */
+  | "certificateUntrusted"
+  /** The SSL mode asks for TLS and the server offers none; message = a fixed text (#588). */
+  | "tlsUnavailable";
 
 export interface AppError {
   kind: ErrorKind;
@@ -47,6 +54,16 @@ export interface AppError {
    * ~/.ssh/config) whose key was checked. Absent on every other error.
    */
   host?: string;
+  /**
+   * hostKeyChanged only: the known_hosts entry holding the conflicting key, "<file>:<line>"
+   * (OpenSSH's "Offending key in …"). Absent on every other error.
+   */
+  offending?: string;
+  /**
+   * An `invalid` board save (`boardSave`) only: the id of the widget the message is
+   * about (for two widgets that overlap, the later one). Absent on every other error.
+   */
+  widgetId?: string;
 }
 
 export type CellValue =
@@ -163,6 +180,166 @@ export interface DocumentPage {
   columnsCapped: boolean;
 }
 
+/**
+ * One index of a collection (driver/mongo/info.rs IndexInfoDoc). Texts come from the
+ * server: show them as text, cut ones flagged by `cut`.
+ */
+export interface IndexInfoDoc {
+  name: string;
+  /** The key document on one line, keys in their order. */
+  keysEjson: string;
+  /** "regular", "text", "2dsphere", "2d", "hashed", "wildcard", another server word, or
+   * "compound (<kinds>)". */
+  kind: string;
+  unique: boolean;
+  sparse: boolean;
+  hidden: boolean;
+  /** TTL index: `expireAfterSeconds`. */
+  ttlSeconds: number | null;
+  partialFilterEjson: string | null;
+  collationEjson: string | null;
+  /** Bytes on disk; null without statistics (see `CollectionInfo.unavailable`). */
+  sizeBytes: number | null;
+  /** Accesses since `since`; null without usage statistics (never read it as 0). */
+  ops: number | null;
+  /** ISO 8601 (UTC). */
+  since: string | null;
+  /** The `_id_` index. */
+  idIndex: boolean;
+  /** A text of it (name, keys, filter, collation) was cut. */
+  cut: boolean;
+}
+
+/** Statistics of a collection (driver/mongo/info.rs CollStats); null: not given. */
+export interface CollStats {
+  count: number | null;
+  /** Bytes of uncompressed data. */
+  size: number | null;
+  avgObjSize: number | null;
+  /** Bytes on disk. */
+  storageSize: number | null;
+  nindexes: number | null;
+  totalIndexSize: number | null;
+  capped: boolean;
+}
+
+/** A part of `CollectionInfo` that can be missing (driver/mongo/info.rs InfoPart). */
+export type InfoPart = "options" | "indexes" | "stats" | "indexUsage";
+
+/** Why a part is missing: refused to this account, or failed / not on this server. */
+export interface Unavailable {
+  part: InfoPart;
+  refused: boolean;
+  /** The server's reason, short. */
+  message: string;
+}
+
+/** The structure of a collection or view (driver/mongo/info.rs CollectionInfo). */
+export interface CollectionInfo {
+  kind: ObjectKind;
+  /** null for a view, or when missing (`unavailable`). */
+  stats: CollStats | null;
+  /** In the server's order; empty for a view. */
+  indexes: IndexInfoDoc[];
+  /** The server listed more than 64 indexes: the rest are not here. */
+  indexesCapped: boolean;
+  /** Indented JSON; null without a validator. */
+  validatorEjson: string | null;
+  validatorCut: boolean;
+  validationLevel: string | null;
+  validationAction: string | null;
+  /** The other options, indented JSON; "{}" without any, "" when the options are missing. */
+  optionsEjson: string;
+  optionsCut: boolean;
+  /** A view: what it reads. */
+  viewOn: string | null;
+  /** A view: its pipeline, indented JSON. */
+  pipelineEjson: string | null;
+  pipelineCut: boolean;
+  unavailable: Unavailable[];
+}
+
+/**
+ * What running a page's find cost (driver/mongo/explain.rs ExplainSummary); each count is
+ * null when the server gave none that is plausible.
+ */
+export interface ExplainSummary {
+  returned: number | null;
+  docsExamined: number | null;
+  keysExamined: number | null;
+  millis: number | null;
+  /** The indexes the winning plan reads, in plan order; empty: none. */
+  indexes: string[];
+  /** A stage reads the whole collection (COLLSCAN). */
+  collectionScan: boolean;
+  /** A stage sorts in memory (SORT): no index gives the order. */
+  inMemorySort: boolean;
+  /** A winning plan was read; false: the indexes and flags above say nothing. */
+  summarised: boolean;
+}
+
+/** One stage of the winning plan, in plan order; `depth`: stages above it. */
+export interface PlanStage {
+  depth: number;
+  stage: string;
+  index: string | null;
+}
+
+/** The explain of a page (`documentsExplain`). Server texts: shown as text only. */
+export interface ExplainResult {
+  summary: ExplainSummary;
+  plan: PlanStage[];
+  /** The plan has more than what is listed. */
+  planCut: boolean;
+  /** A stage or index name was cut. */
+  textsCut: boolean;
+  /** The server's reply, indented relaxed Extended JSON; null when too large. */
+  rawEjson: string | null;
+  rawCut: boolean;
+  replyBytes: number;
+  /** The server stopped the run (its time limit…): why. The counts are partial. */
+  stopped: string | null;
+}
+
+/** driver/mongo/export.rs ExportScope: every document of the query, or the page shown. */
+export type DocExportScope = { kind: "all" } | { kind: "page"; offset: number; limit: number };
+
+/**
+ * driver/mongo/export.rs DocExportFormat. CSV: the columns, top-level field names in file
+ * order (a sub-document or array is written as JSON in its cell).
+ */
+export type DocExportFormat = { kind: "jsonRelaxed" } | { kind: "jsonCanonical" } | { kind: "csv"; fields: string[] };
+
+/** transfer/documents.rs DocExportRequest (`documentsExport`). No path: Rust opens the save dialog. */
+export interface DocExportRequest {
+  object: ObjectRef;
+  query: DocumentQuery;
+  scope: DocExportScope;
+  format: DocExportFormat;
+}
+
+/** Statistics of a database (driver/mongo/info.rs DbStats); null: not given. */
+export interface DbStats {
+  collections: number | null;
+  dataSize: number | null;
+  storageSize: number | null;
+  indexes: number | null;
+}
+
+/**
+ * A recent or favorite query of a collection (mongo_queries.rs SavedMongoQuery), kept in
+ * the local app.db per connection + database + collection.
+ */
+export interface SavedMongoQuery {
+  id: number;
+  /** The query bar as the user typed it; run as typed text (the backend checks it again). */
+  query: DocumentQuery;
+  /** null: a recent query. */
+  favoriteName: string | null;
+  /** Milliseconds since the Unix epoch of its last run; the last one run is the highest. */
+  usedAt: number;
+}
+
 /** Redis-only connection settings (store.rs RedisSettings); no secret fields. */
 export interface RedisSettings {
   /** Splits key names into the sidebar's namespace tree; "" = a flat list. Default ":". */
@@ -171,7 +348,6 @@ export interface RedisSettings {
 
 /** Feature flags of the running app (flags.rs AppFlags). */
 export interface AppFlags {
-  mongodb: boolean;
   sqlserver: boolean;
   redis: boolean;
   clickhouse: boolean;
@@ -182,6 +358,34 @@ export interface AppFlags {
  * `color` stores a swatch id "swatch-1".."swatch-6" (see SWATCHES), which maps to the
  * CSS variable `--swatch-N` in styles/tokens.css. `id` is "" for a not-yet-saved connection.
  */
+/**
+ * The one-time notice of the start-up repair of saved connections that held a password in a
+ * saved field (#483, `store::RepairNotice`): connection names only, never a value.
+ */
+export interface RepairNotice {
+  /** A password stored in clear in their settings was moved to the keyring or removed. */
+  repaired: string[];
+  /** Their settings may hold part of a password: to check by hand. */
+  check: string[];
+  /**
+   * Host, user and database rebuilt from an earlier cut-short import (also in `repaired`):
+   * not opened until saved again from their form.
+   */
+  rebuilt: { name: string; host: string }[];
+}
+
+/**
+ * Why the app's data folder could not be written at start (#593, `store::StoreProblem`):
+ * the app runs without saving anything this session.
+ */
+export type StoreProblem = "readOnly" | "diskFull" | "locked" | "unreadable" | "damaged";
+
+/** The one-time notice of that problem (`store::DataFolderNotice`), with the folder it is about. */
+export interface DataFolderNotice {
+  problem: StoreProblem;
+  folder: string;
+}
+
 export interface ConnectionConfig {
   id: string;
   name: string;
@@ -274,6 +478,24 @@ export interface ResultSet {
   rows: CellValue[][];
   /** The statement produced more than MAX_RESULT_ROWS rows; only the first ones are here. */
   truncated: boolean;
+  /** Table pages only (`table_page`), when some rows may need it: see RowIds. */
+  rowIds?: RowIds;
+  /**
+   * Table pages only (`table_page`): the table's identity read just before the rows (#791),
+   * which a table tab binds to the changes made on this page and sends with their commit.
+   * Absent on engines without one.
+   */
+  tableIdentity?: string;
+}
+
+/**
+ * The rowid of each row of a table page, apart from its columns: a SQLite table whose row
+ * key may hold NULL (a primary key that is not an INTEGER PRIMARY KEY can). A row with a
+ * NULL key value is found by it: its RowKey ends with `[column, value]`.
+ */
+export interface RowIds {
+  column: string;
+  values: CellValue[];
 }
 
 export interface StatementOutcome {
@@ -377,6 +599,27 @@ export interface IndexInfo {
    * ADD PRIMARY KEY` for the primary key), INVISIBLE / IGNORED kept, COMMENT and WITH PARSER left out.
    */
   definition: string | null;
+  /**
+   * What needs the index, so that `DROP INDEX` alone is refused (driver/meta.rs IndexOwner);
+   * null: nothing does, or the engine does not say. PostgreSQL: what the catalog says; MySQL /
+   * MariaDB and SQLite: `foreignKey` only, on the one index of the table a foreign key can use (#668).
+   */
+  owner: IndexOwner | null;
+}
+
+/**
+ * Why the server refuses `DROP INDEX` of an index: its own PRIMARY KEY, UNIQUE or EXCLUDE
+ * constraint; a foreign key (of any table) that references it; or, on a partition, the
+ * index of the partitioned table it is attached to (`parentIndex`).
+ */
+export type IndexOwnerKind = "primaryKey" | "unique" | "exclusion" | "foreignKey" | "parentIndex";
+
+export interface IndexOwner {
+  kind: IndexOwnerKind;
+  /** The constraint's name, or the parent index's. */
+  name: string;
+  /** The table of the foreign key or of the parent index; null: the index's own table. */
+  table: ObjectRef | null;
 }
 
 export interface ForeignKeyInfo {
@@ -400,6 +643,13 @@ export interface TableInfo {
   /** Columns identifying one row (primary key, else a unique NOT NULL index, never a partial or expression one); null = read-only. */
   rowKey: string[] | null;
   hasRowid: boolean;
+  /**
+   * What tells this table from another one created later under the same name (#791), as read
+   * with this metadata. A table tab binds the one of its page (`ResultSet.tableIdentity`). Null
+   * on engines without commits; always sent by the backend (optional only for older test
+   * fixtures).
+   */
+  identity?: string | null;
 }
 
 /** driver/dml.rs EditValue: `default` is the column's default (left out of an INSERT, DEFAULT in an UPDATE). */
@@ -479,7 +729,49 @@ export type DdlNote =
   /** MySQL / MariaDB without a strict sql_mode: a type change may truncate values silently. */
   | { kind: "notStrictSqlMode" }
   /** Indexes the commit drops along with a dropped column. */
-  | { kind: "indexesAffected"; names: string[] };
+  | { kind: "indexesAffected"; names: string[] }
+  /** Foreign keys and CHECK constraints the commit drops along with a dropped column (PostgreSQL). */
+  | { kind: "constraintsAffected"; names: string[] }
+  /** A serial column changes type; the sequence it owns keeps its own type (PostgreSQL). */
+  | { kind: "sequenceTypeKept"; column: string; sequence: string; typeName: string }
+  /** SQLite rebuild: these retyped columns' values are stored as their new type converts them
+   * (type affinity), and a value a STRICT type cannot store fails the commit. */
+  | { kind: "valuesConverted"; columns: string[] }
+  /** The index of a UNIQUE (or EXCLUDE) constraint is dropped with its constraint (PostgreSQL DROP CONSTRAINT), and its copy on each of `partitions` partitions of a partitioned table (0: none). */
+  | { kind: "constraintDropped"; index: string; constraint: string; exclusion: boolean; partitions: number }
+  /** PostgreSQL: the commit changes columns of a table with inheritance children or partitions, and
+   * ALTER TABLE makes the same change on every one of them (every level). `tables`: the first 20,
+   * `schema.name`; `count`: all of them. MySQL, MariaDB and SQLite have no table inheritance. */
+  | { kind: "childrenAffected"; tables: string[]; count: number }
+  /** Table actions, PostgreSQL: CASCADE chosen. Drop: also drops every object that depends on the
+   * table, recursively (views, foreign keys of other tables, inheritance children, columns typed
+   * with its row type ...). Truncate: also empties every table that references it, transitively.
+   * The preview names none of them. */
+  | { kind: "cascade" }
+  /** Table actions, MySQL / MariaDB: TRUNCATE resets AUTO_INCREMENT to its start value. */
+  | { kind: "autoIncrementReset" }
+  /** Table actions, PostgreSQL and MySQL / MariaDB: TRUNCATE runs no ON DELETE trigger. */
+  | { kind: "deleteTriggersSkipped" }
+  /** Table actions, SQLite: foreign keys of these tables reference it (their ON DELETE actions
+   * apply when foreign keys are enforced; otherwise their rows are left orphaned). */
+  | { kind: "referencedBy"; tables: string[] }
+  /** Table actions, SQLite drop: these views name the table and fail once it is gone. */
+  | { kind: "viewsBroken"; names: string[] }
+  /** Table actions, SQLite truncate: DELETE FROM fires the table's DELETE triggers (TRUNCATE elsewhere
+   * does not) and applies ON DELETE actions of referencing foreign keys. Shown for every SQLite truncate. */
+  | { kind: "deleteTriggersFire" }
+  /** Who waits for the table while a long step of the commit runs (with a `tableRewrite` note):
+   * "readsAndWrites" (PostgreSQL ACCESS EXCLUSIVE) or "writes" (readers go on). */
+  | { kind: "tableLocked"; waits: LockWaits }
+  /** The commit may read or rewrite the whole table; `names`: the columns (indexes, for an
+   * index build) concerned. */
+  | { kind: "tableRewrite"; reason: RewriteReason; names: string[] };
+
+/** Who waits for a table a structure commit holds (`DdlNote` "tableLocked"). */
+export type LockWaits = "readsAndWrites" | "writes";
+
+/** Why a structure commit may read or rewrite the whole table (`DdlNote` "tableRewrite"). */
+export type RewriteReason = "typeChange" | "nullability" | "addedDefault" | "indexBuild" | "dropColumn";
 
 /** The exact SQL a structure commit runs (never executed by the preview). */
 export interface StructurePreview {
@@ -548,6 +840,27 @@ export interface WorkspaceInfo {
   serverVersion: string;
   /** Database the browse connection is on; null when unknown or not applicable. */
   database: string | null;
+  /** What the browse connection really negotiated (#612); refreshed by every (re)connect. */
+  security: SessionSecurity;
+  /**
+   * Opaque name of the server account the workspace reaches (host, port, user, database,
+   * SQLite file, SSH server: the saved connection's target, #597). A table tab records it and
+   * sends it back with its commits: the backend refuses them once it changed (#768).
+   */
+  target: string;
+}
+
+/**
+ * What an open session's handshake negotiated (driver/tls.rs `TlsState`, #612): TLS with a
+ * verified certificate (`verifiedCa`: its chain only, not the host name), TLS accepting any certificate, clear text, no network (SQLite), or
+ * not reported by the driver (the configured mode's wording applies then).
+ */
+export type TlsState = "verified" | "verifiedCa" | "unverified" | "off" | "notApplicable" | "unknown";
+
+/** manager.rs `SessionSecurity`: the TLS state, and whether the session went through the SSH tunnel. */
+export interface SessionSecurity {
+  tls: TlsState;
+  sshTunnel: boolean;
 }
 
 /** What a page learns when it loads (commands.rs WindowReady, `windowReady`). */
@@ -584,6 +897,137 @@ export interface TransferStart {
   jobId: string;
   fileName: string;
   path: string;
+}
+
+/** transfer/formats.rs LineBreak: the line break after each CSV record. */
+export type LineBreak = "crlf" | "lf";
+
+/**
+ * transfer/export.rs ExportSource: what an export reads. `columns`: the exported columns by
+ * name, in the file's order; empty = every column, in definition order. `table`: every row
+ * through the grid's filters and order; `page`: exactly the page the grid shows; `rows`: the
+ * selected rows, read again by their row key (1,000 at most); `sqlResult`: a SQL tab's result.
+ */
+export type ExportSource =
+  | {
+      kind: "table";
+      object: ObjectRef;
+      columns: string[];
+      filters: Filter[];
+      combine: FilterCombine;
+      sort: [string, SortDir] | null;
+    }
+  | { kind: "page"; request: PageRequest; columns: string[] }
+  | { kind: "rows"; object: ObjectRef; columns: string[]; keys: RowKey[] }
+  /**
+   * The whole result of a statement a SQL tab ran, run again on the tab's session
+   * (`sessionId`): `sql` as the tab wrote it (no automatic LIMIT), one the session's last run
+   * ran, and a read (the backend refuses anything else); `columns` by position in the result.
+   */
+  | { kind: "sqlResult"; sessionId: string; sql: string; columns: number[] };
+
+/**
+ * transfer/export.rs ExportFormat. CSV: `delimiter` one character (`,` `;` tab `|`…),
+ * `nullText` what NULL is written as (64 characters at most). SQL: `table` the table the
+ * INSERTs name when not the exported one, `rowsPerStatement` 1–1000, `createTable` the
+ * exported object's own DDL first (not with another `table`).
+ */
+export type ExportFormat =
+  | { kind: "csv"; delimiter: string; header: boolean; nullText: string; lineBreak: LineBreak; bom: boolean }
+  | { kind: "json" }
+  | { kind: "sql"; table: ObjectRef | null; rowsPerStatement: number; dropTable: boolean; createTable: boolean };
+
+/** transfer/export.rs ExportRequest (`exportStart`). No path: Rust opens the save dialog. */
+export interface ExportRequest {
+  source: ExportSource;
+  format: ExportFormat;
+}
+
+/** transfer/csv_in.rs CsvEncoding: the text encoding of a CSV file. */
+export type CsvEncoding = "utf8" | "windows1252";
+
+/**
+ * transfer/csv_in.rs CsvReadOptions: how a CSV file is read. `delimiter`: one ASCII
+ * character other than the quote, a letter or a digit (tab accepted); `quote`: `"` or `'`;
+ * `header`: the first record holds the column names.
+ */
+export interface CsvReadOptions {
+  delimiter: string;
+  quote: string;
+  encoding: CsvEncoding;
+  header: boolean;
+}
+
+/** transfer/csv_in.rs HeaderIssue: a header name a preview shows as `column_<n>`. */
+export interface CsvHeaderIssue {
+  field: number;
+  kind: "empty" | "duplicate";
+  name: string;
+}
+
+/**
+ * transfer/csv_in.rs CsvPreview: the first records of a file, for display (fields cut to
+ * 1,000 characters). `lines`: the file line each row starts on; `problem`: the first thing
+ * an import would fail on; `truncated`: the preview stopped at its read budget.
+ */
+export interface CsvPreview {
+  options: CsvReadOptions;
+  headers: string[];
+  rows: string[][];
+  lines: number[];
+  sizeBytes: number;
+  headerIssues: CsvHeaderIssue[];
+  problem: { line: number | null; message: string } | null;
+  truncated: boolean;
+  /**
+   * The column type proposed for each field of a new table, in the workspace's dialect
+   * (transfer/infer.rs, read from the first 1,000 records).
+   */
+  inferred: string[];
+}
+
+/**
+ * transfer/import.rs CsvPick (`importCsvPick`): the picked file, behind an opaque id (its
+ * path stays in the backend), with a first preview. `encodingCertain` is false when
+ * Windows-1252 was assumed.
+ */
+export interface CsvPick {
+  importId: string;
+  fileName: string;
+  encodingCertain: boolean;
+  preview: CsvPreview;
+}
+
+/** transfer/ddl.rs NewColumn: a column of a table an import creates, its type as chosen (checked by the backend). */
+export interface ImportNewColumn {
+  name: string;
+  typeSql: string;
+}
+
+/**
+ * transfer/import.rs ImportTarget: where the rows go. `new`: a table the import creates
+ * (its name must be free; the mapping names `columns`; `idColumn` adds an `id` primary key first).
+ */
+export type ImportTarget =
+  | { kind: "existing"; object: ObjectRef }
+  | { kind: "new"; object: ObjectRef; columns: ImportNewColumn[]; idColumn: boolean };
+
+/** transfer/import.rs ColumnMapping: column `column` receives field `field` (0 = the first). */
+export interface ColumnMapping {
+  column: string;
+  field: number;
+}
+
+/**
+ * transfer/import.rs ImportRequest (`importCsvStart`, `importCsvSqlPreview`). `nullText`: a
+ * field equal to it is NULL (64 characters at most; empty: an empty field is NULL).
+ * Columns not in `mapping` get their default.
+ */
+export interface ImportRequest {
+  options: CsvReadOptions;
+  nullText: string;
+  target: ImportTarget;
+  mapping: ColumnMapping[];
 }
 
 // ---- Key-value family (driver/keyvalue.rs): Redis keys, values and console ----
@@ -712,7 +1156,53 @@ export interface Settings {
   dataFontSize: number;
   /** Native window decorations instead of the frameless window (applied at startup). */
   useSystemTitleBar: boolean;
+  /** When to look for updates (updates.rs); a file without it reads "ask". */
+  updateCheck: UpdateCheck;
 }
+
+// ---- Updates (updates.rs) ----
+
+/**
+ * settings.rs UpdateCheck. "ask" (default): no automatic check until the user answers the
+ * question of the second launch; "auto": at most once a day; "off": never automatically.
+ * A manual check works under every value.
+ */
+export type UpdateCheck = "ask" | "auto" | "off";
+
+/** `updateStatus`: no request is made. `lastCheck`: ms since the Unix epoch. */
+export interface UpdateStatus {
+  policy: UpdateCheck;
+  lastCheck: number | null;
+  /** Ask "Check for updates automatically?" now (policy "ask", second launch or later). */
+  askNow: boolean;
+  currentVersion: string;
+}
+
+/**
+ * What this install can do with an update: replace itself (`inPlace`), send the user to the
+ * release page (`downloadPage`, a `.deb`), or nothing (`unsupported`, with the reason).
+ */
+export type InstallMode =
+  | { kind: "inPlace" }
+  | { kind: "downloadPage"; url: string }
+  | { kind: "unsupported"; reason: string };
+
+/** An update found by a check (`updateCheck`, event `update-available`). Notes: plain text. */
+export interface UpdateInfo {
+  version: string;
+  currentVersion: string;
+  /** RFC 3339, when the manifest gives one. */
+  date: string | null;
+  notes: string;
+  install: InstallMode;
+}
+
+/** A download's events: `progress`, then exactly one of `ready`, `failed`, `cancelled`. */
+export type UpdateEvent =
+  | { event: "progress"; data: { downloaded: number; total: number | null } }
+  | { event: "ready" }
+  | { event: "failed"; data: { error: AppError } }
+  | { event: "cancelled" };
 
 // ---- Query history and saved queries (history.rs / saved_queries.rs) ----
 
@@ -809,6 +1299,18 @@ export interface SchemaGraph {
   /** Sorted by table, then name. */
   links: GraphLink[];
   notes: GraphNote[];
+}
+
+/** transfer/image.rs ImageFormat: the format of a diagram image (`diagramExportSave`). */
+export type ImageFormat = "png" | "svg";
+
+/**
+ * transfer/image.rs SavedFile: the file `diagramExportSave` wrote, for display only: its
+ * name (not the folder) and its size in bytes.
+ */
+export interface SavedFile {
+  fileName: string;
+  bytes: number;
 }
 
 // ---- Metrics boards (boards.rs) ----
@@ -968,6 +1470,12 @@ export type ResizeDirection = (typeof RESIZE_DIRECTIONS)[number];
 export interface ProcessInfo {
   /** PostgreSQL pid, MySQL / MariaDB thread id (at most 2^53 − 1). */
   id: number;
+  /**
+   * PostgreSQL: when the session started (µs since the epoch), the identity a kill checks;
+   * null when the account may not read it (that process cannot be killed). Always null on
+   * MySQL / MariaDB, which give no start time.
+   */
+  started: number | null;
   user: string | null;
   /** `address:port` of the client; null for a local socket or a background process. */
   host: string | null;
@@ -985,6 +1493,8 @@ export interface ProcessInfo {
   /** The statement text, cut like a cell. */
   query: string | null;
   idle: boolean;
+  /** A statement is executing now (what Kill Query can stop); false when idle in a transaction. */
+  running: boolean;
   /** Not a client session (PostgreSQL background worker, MySQL system thread). */
   background: boolean;
 }
@@ -999,9 +1509,31 @@ export interface ProcessList {
 /** Stop the running statement (the session stays) or the whole connection. */
 export type KillAction = "query" | "connection";
 
-/** One kill: the exact statement sent and its error (null: signal sent / thread killed). */
+/** One process to kill, as the list showed it: its id and its start (`ProcessInfo.started`). */
+export interface KillTarget {
+  id: number;
+  started: number | null;
+}
+
+/** The statement a kill would send for one target, for the confirmation (`processesKillSql`). */
+export interface KillStatement {
+  id: number;
+  sql: string;
+  /** Not a client session (replication, autovacuum, the event scheduler…): worth a warning. */
+  background: boolean;
+}
+
+/**
+ * What came of one kill. `notSent`: nothing left for it (the list's own session, not in the
+ * last list read on this session, or the run stopped before it); `lost`: in flight when the
+ * session was cancelled or lost, it may have reached the server.
+ */
+export type KillOutcomeKind = "killed" | "notFound" | "notPermitted" | "notAClient" | "lost" | "notSent" | "failed";
+
+/** One kill: the exact statement sent and what came of it (`error` null exactly when killed). */
 export interface KillOutcome {
   id: number;
   sql: string;
+  kind: KillOutcomeKind;
   error: string | null;
 }

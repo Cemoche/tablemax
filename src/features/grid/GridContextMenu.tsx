@@ -1,9 +1,11 @@
 import { Check } from "lucide-react";
 import { type KeyboardEvent, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { menuItems, moveMenuFocus } from "../../lib/menuFocus";
+import { useDismissOnModalOpen } from "../../lib/transientOverlay";
 import { softDisabled } from "../../lib/softDisabled";
 import { ariaShortcut, formatShortcut } from "../../lib/platform";
 import { type MenuCloseReason, pressTarget, restoreFocusOnClose } from "../sidebar/ContextMenu";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 export interface MenuEntry {
   /** What the entry shows. */
@@ -60,7 +62,7 @@ export function GridContextMenu({ x, y, label, items, onClose }: Props) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ x, y });
   const closeRef = useRef(onClose);
-  closeRef.current = onClose;
+  useSyncRef(closeRef, onClose);
   /** What had the focus when the menu opened (the grid's canvas). */
   const opener = useRef<Element | null>(null);
   if (opener.current === null) opener.current = document.activeElement;
@@ -78,7 +80,8 @@ export function GridContextMenu({ x, y, label, items, onClose }: Props) {
     );
   };
   const closeOn = useRef(close);
-  closeOn.current = close;
+  useSyncRef(closeOn, close);
+  useDismissOnModalOpen(ref, () => closeRef.current("modal"), { returnTo: () => opener.current });
 
   useLayoutEffect(() => {
     const el = ref.current;
@@ -122,7 +125,7 @@ export function GridContextMenu({ x, y, label, items, onClose }: Props) {
       aria-label={label}
       onKeyDown={onKeyDown}
       style={{ left: pos.x, top: pos.y }}
-      className="fixed z-50 flex max-h-[calc(100vh-8px)] min-w-52 flex-col overflow-y-auto rounded-lg border border-pill-border bg-pill py-1 text-text shadow-lg"
+      className="fixed z-modal-popover flex max-h-[calc(100vh-8px)] min-w-52 flex-col overflow-y-auto rounded-lg border border-pill-border bg-pill py-1 text-text shadow-lg"
     >
       {items.map((item, i) => {
         if (item === "separator") {

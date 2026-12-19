@@ -1,17 +1,19 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
 import type { EditValue, ObjectRef, ResultSet } from "../../lib/types";
-import { usePendingChanges } from "../../stores/pendingChanges";
+import { noteTableIdentity, usePendingChanges } from "../../stores/pendingChanges";
 import { effectiveShortcut } from "../../lib/keymap";
 import { useSettings } from "../../stores/settings";
+import { useTabDatabaseLock } from "../../stores/workspaces";
 import type { GridEditing, RowsAction } from "./DataGrid";
 import { buildGridModel, type GridModel, type MenuAction, menuActions } from "./editModel";
-import { cellText, insertValuesOf, parseEditorInput, readOnlyReason } from "./editing";
+import { cellText, engineReason, type GridCaps, gridEditingOn, insertValuesOf, parseEditorInput, readOnlyReason } from "./editing";
 import type { MenuItem } from "./GridContextMenu";
 import { blockAt, type CellBlock } from "./gridSelection";
 import { useTableInfo } from "./useTableInfo";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 /**
  * A display row by identity (display indexes move with inserts, reloads and pages): an
@@ -61,6 +63,11 @@ interface Args {
   result: ResultSet | null;
   /** Reloads the page and the count (after a successful commit). */
   reload: () => void;
+  /**
+   * The workspace's capabilities (`gridEditing`): without it, or while they are unknown (null),
+   * the table is read-only for the engine and no edit reaches the pending changes store.
+   */
+  caps: GridCaps;
 }
 
 /**
@@ -68,8 +75,16 @@ interface Args {
  * pending changes, the grid's editing callbacks, the context menu, the commit and its
  * errors. Shared by the grid and the panels of the tab.
  */
-export function useTableEditing({ workspaceId, tabId, object, result, reload }: Args) {
+export function useTableEditing({ workspaceId, tabId, object, result, reload, caps }: Args) {
   const { info, error: infoError } = useTableInfo(workspaceId, object);
+  // Which table the rows on screen belong to (#791): the identity read with this page, just
+  // before its rows. The first change made on it binds it. Noted in the commit that shows the
+  // page (#923): a passive effect runs later, and a change made in between (the grid's own
+  // effects, a click right after the paint) bound no identity, so its commit was refused.
+  useLayoutEffect(() => {
+    noteTableIdentity(tabId, object, result?.tableIdentity ?? null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tabId, object.schema, object.name, result]);
   const pending = usePendingChanges((s) => s.tabs[tabId]);
   const count = usePendingChanges((s) => s.count(tabId));
   const rowCount = usePendingChanges((s) => s.rowCount(tabId));
@@ -79,8 +94,16 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload }: 
   /** A commit the protected connection wants confirmed (the tab shows the dialog). */
   const confirm = usePendingChanges((s) => s.confirming[tabId] ?? null);
   const appliedSeq = usePendingChanges((s) => s.applied[tabId] ?? 0);
-  /** Edits are refused: a commit runs, waits for its confirmation, or its reload has not landed. */
-  const locked = committing || awaitingReload || confirm !== null;
+  /**
+   * The workspace switches database, or the tab shows another database than the workspace
+   * (#725): no edit and no commit, said in the tab.
+   */
+  const databaseLock = useTabDatabaseLock(workspaceId, tabId);
+  /**
+   * Edits are refused: a commit runs, waits for its confirmation, or its reload has not
+   * landed; or the database lock above.
+   */
+  const locked = committing || awaitingReload || confirm !== null || databaseLock !== null;
   /**
    * The open context menu, bound to its record (and the rows of its copy block) by
    * identity: it follows the record when rows are added above it, and closes when the
@@ -105,12 +128,9 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload }: 
    */
   const [selected, setSelected] = useState<RowRef | null>(null);
 
-  const editable = info !== null && readOnlyReason(info) === null;
-  const readOnly = infoError
-    ? strings.grid.infoFailed(infoError.message)
-    : info
-      ? readOnlyReason(info)
-      : null;
+  const tableReason = readOnlyReason(info, caps);
+  const editable = info !== null && tableReason === null;
+  const readOnly = databaseLock ?? (infoError ? strings.grid.infoFailed(infoError.message) : tableReason);
 
   // False once unmounted: the tab may show another table by then (the table view is keyed
   // by its object), so a load that finishes late must not add a change for it.
@@ -131,8 +151,8 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload }: 
   }, [appliedSeq, reload]);
 
   const model = useMemo(
-    () => (result ? buildGridModel(result, info, pending, locked) : null),
-    [result, info, pending, locked],
+    () => (result ? buildGridModel(result, info, pending, locked, caps) : null),
+    [result, info, pending, locked, caps],
   );
   /** Identity of every display row (with the page and the lock: the row signature). */
   const rowIds = useMemo(
@@ -141,7 +161,7 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload }: 
   );
   // The latest model, page and row ids, for actions resolving a record captured earlier.
   const latest = useRef({ model, result, rowIds });
-  latest.current = { model, result, rowIds };
+  useSyncRef(latest, { model, result, rowIds });
   const rowSignature = result ? `${pageId(result)}|${locked ? 1 : 0}|${rowIds.join("\u0000")}` : "";
 
   const store = usePendingChanges.getState;
@@ -158,7 +178,7 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload }: 
     const { model, result } = latest.current;
     const r = model?.rows[row];
     const name = model?.columns[col];
-    if (!model || !r || name === undefined || !result) return;
+    if (!model || !model.editable || !r || name === undefined || !result) return;
     if (r.kind === "insert") store().setInsertCell(tabId, r.tempId, name, value);
     else if (r.key) store().setCell(tabId, object, r.key, name, value, result.rows[r.index], model.columns);
   };
@@ -167,7 +187,10 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload }: 
     const { model } = latest.current;
     const key = model?.rowKeyAt(row);
     const name = model?.columns[col];
-    if (!key || name === undefined) throw { kind: "invalid", message: strings.grid.nullKey };
+    // Without grid editing a row has no key: say so (full values come with the engine's own reads).
+    if (!key || name === undefined) {
+      throw { kind: "invalid", message: gridEditingOn(caps) ? strings.grid.nullKey : engineReason(caps) };
+    }
     return cellText(await ipc.cellValue(workspaceId, object, key, name));
   };
 
@@ -175,7 +198,7 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload }: 
   const duplicate = async (row: number) => {
     const { model, result } = latest.current;
     const r = model?.rows[row];
-    if (!model || !r || !info || !result) return;
+    if (!model || !model.editable || !r || !info || !result) return;
     if (r.kind === "insert") {
       store().addInsert(tabId, object, r.values);
       return;
@@ -207,7 +230,7 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload }: 
   const runAction = (a: MenuAction, row: number, col: number | null) => {
     const { model } = latest.current;
     const r = model?.rows[row];
-    if (!model || !r) return;
+    if (!model || !model.editable || !r) return;
     const name = col === null ? undefined : model.columns[col];
     switch (a) {
       case "setNull":
@@ -248,7 +271,7 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload }: 
    */
   const deleteRows = (rows: number[]) => {
     const { model } = latest.current;
-    if (!model || model.locked || !editable) return;
+    if (!model || model.locked || !model.editable) return;
     const targets = rows
       .map((r) => model.rows[r])
       .filter((r): r is NonNullable<typeof r> => r !== undefined && (r.kind === "insert" || r.key !== null));
@@ -265,7 +288,7 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload }: 
   /** The grid keys on the selected rows: Delete / grid.deleteRows, grid.duplicateRows. */
   const rowsAction = (action: RowsAction, rows: number[]) => {
     const { model, result } = latest.current;
-    if (!model || model.locked || !editable) return;
+    if (!model || model.locked || !model.editable) return;
     if (action === "delete") {
       deleteRows(rows);
       return;
@@ -311,7 +334,9 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload }: 
           });
         },
         onActivate: (row, col) => setHint(model.cell(row, col).reason),
-        onEditorOpen: (open) => store().setEditorOpen(tabId, open),
+        onEditorOpen: (open) => {
+          if (model.editable) store().setEditorOpen(tabId, open);
+        },
         selectedRow,
         onSelect: select,
         rowSignature,
@@ -469,6 +494,8 @@ export function useTableEditing({ workspaceId, tabId, object, result, reload }: 
     /** A context-menu action on a cell or row. */
     runAction,
     // Commit, Cancel and Discard are the toolbar's (#103), straight on the store.
-    addRow: () => store().addInsert(tabId, object),
+    addRow: () => {
+      if (editable) store().addInsert(tabId, object);
+    },
   };
 }

@@ -32,11 +32,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           version: 10
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
           check-latest: true # jsdom needs Node >= 22.22; a cached older 22.x would fail
@@ -44,7 +44,65 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm test
       - name: Type check (the TypeScript half of pnpm lint)
-        run: pnpm exec tsc --noEmit && pnpm exec tsc -p tsconfig.node.json --noEmit
+        run: pnpm exec tsc --noEmit && pnpm exec tsc -p tsconfig.node.json --noEmit && pnpm exec tsc -p tsconfig.scripts.json
+
+  layout:
+    # The built frontend in a real browser engine, with a fake backend (tests/layout/, #590):
+    # geometry only (squeezed, clipped, covered or overlapping controls), no screenshot. Linux
+    # only; Chromium's headless shell (WebKit, the engine of the Linux and macOS webviews,
+    # needs GStreamer and more system packages: not added yet).
+    name: Layout (built frontend in Chromium)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          check-latest: true
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Playwright version (browser cache key)
+        id: playwright
+        run: echo "version=$(pnpm exec playwright --version | awk '{ print $2 }')" >>"$GITHUB_OUTPUT"
+      - name: Browser cache
+        id: browsers
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.playwright.outputs.version }}-chromium-shell
+      - name: Chromium headless shell and its system libraries
+        # Long enough for the guard's 3 tries on a slow package mirror (a 4-minute limit cut the
+        # first try while it was still downloading fonts).
+        timeout-minutes: 12
+        env:
+          CACHED: ${{ steps.browsers.outputs.cache-hit }}
+        run: |
+          # Playwright's dependency install starts with an apt update of EVERY source of the
+          # image: disable the third-party ones first and retry (scripts/ci-apt-guard.sh).
+          if [[ "$CACHED" == "true" ]]; then
+            bash scripts/ci-apt-guard.sh -- pnpm exec playwright install-deps chromium
+          else
+            bash scripts/ci-apt-guard.sh -- pnpm exec playwright install --with-deps --only-shell chromium
+          fi
+      - name: Type check of the suite
+        run: pnpm exec tsc -p tests/layout/tsconfig.json
+      - name: Build and run the layout suite
+        run: pnpm test:layout
+        env:
+          CI: "true"
+      - name: Playwright report and traces
+        if: failure()
+        timeout-minutes: 2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: layout-report
+          path: target/layout/
+          retention-days: 7
+          if-no-files-found: ignore
 
   backend:
     name: Backend (clippy, cargo test with test databases)
@@ -62,34 +120,64 @@ jobs:
       TABLEMAX_TEST_MONGO_PORT: "27117"
       TABLEMAX_TEST_CLICKHOUSE_PORT: "18123"
       TABLEMAX_TEST_CLICKHOUSE_TLS_PORT: "18443"
+      TABLEMAX_TEST_REDIS_PORT: "63791"
+      TABLEMAX_TEST_REDIS_TLS_PORT: "63792"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: System packages (Tauri, test tools)
         timeout-minutes: 12
         run: |
           bash scripts/ci-apt-install.sh \
             libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev \
-            libayatana-appindicator3-dev librsvg2-dev jq openssl openssh-client sqlite3
-      - uses: dtolnay/rust-toolchain@1.96.0
+            libayatana-appindicator3-dev librsvg2-dev jq openssl openssh-client sqlite3 \
+            xvfb xauth
+      - uses: dtolnay/rust-toolchain@3cfd829add0beb9cf7406e52147d74ad3db19d01 # 1.96.0 (branch)
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: src-tauri
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Clippy, tests included (the Rust half of pnpm lint)
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+      - name: Clippy, the shipped configuration (no test-hooks feature)
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --lib --bins -- -D warnings
       - name: Start the test databases and sshd
         run: bash scripts/test-dbs.sh up
       - name: cargo test (same as pnpm test:rust)
         run: |
           eval "$(scripts/test-dbs.sh env)"
           cargo test --manifest-path src-tauri/Cargo.toml
+      # The two tests that open a real window (wry + WebKitGTK) are opt-in: without a display
+      # they print a skip line and pass, so `cargo test` above proves nothing about them (#730).
+      # Xvfb is the display; xauth is what xvfb-run needs (the apt helper installs no
+      # recommended packages).
+      - name: Real-runtime tests (IPC panic boundary, navigation) under Xvfb
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        env:
+          TABLEMAX_REAL_RUNTIME: "1"
+        run: >
+          xvfb-run -a cargo test --manifest-path src-tauri/Cargo.toml
+          --test ipc_real_runtime --test navigation_real_runtime -- --nocapture
+      # A full disk or memory stops the job without a word: say what was left.
+      - name: Runner disk, memory and containers
+        if: always()
+        timeout-minutes: 2
+        run: |
+          df -h /
+          free -m
+          docker stats --no-stream --format 'table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}'
+      # Bounded: a docker daemon that does not answer must not hold the job until its timeout.
       - name: Container logs on failure
         if: failure()
+        # A stuck `docker compose logs` must not hold the job to its time limit (the test
+        # output above would be lost with it).
+        timeout-minutes: 3
         run: docker compose -p "$TABLEMAX_TEST_PROJECT" -f docker-compose.test.yml logs --tail 200
       - name: Stop the test databases
         if: always()
+        timeout-minutes: 3
         run: bash scripts/test-dbs.sh down
 
   hygiene:
@@ -97,14 +185,140 @@ jobs:
     # (src/lib/keymap.test.ts, frontend job) and cargo test (settings.rs, backend job).
     name: Hygiene (Claude hooks, GitHub bootstrap, release scripts, secrets)
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10 # 5 before minisign; its install can wait on a slow mirror (ci-apt-install.sh)
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Every commit: the secret scans below read each commit of the pull request (or of
+          # the push), not only the final tree. No token is left behind in .git/config.
+          fetch-depth: 0
+          persist-credentials: false
       - name: Claude Code hook tests
         run: bash scripts/test-claude-hooks.sh
       - name: GitHub bootstrap script (fake gh, no network)
         run: bash scripts/test-github-bootstrap.sh
-      - name: Release scripts (version check, glibc floor)
+      # minisign: the update feed tests check signatures with it, as the Release workflow does.
+      - name: System packages (minisign)
+        timeout-minutes: 5
+        run: bash scripts/ci-apt-install.sh minisign
+      - name: Release scripts (version check, glibc floor, update feed)
         run: bash scripts/test-release-scripts.sh
+      - name: apt install script test (container mode, fake apt-get)
+        run: bash scripts/test-ci-apt-install.sh
+      - name: apt guard script test
+        run: bash scripts/test-ci-apt-guard.sh
+      - name: Pinned actions check test
+        run: bash scripts/test-check-pinned-actions.sh
+      - name: Every action pinned by commit sha
+        run: bash scripts/check-pinned-actions.sh
+      - name: Secret check tests
+        run: bash scripts/test-check-no-secrets.sh
       - name: No secrets in tracked files
         run: bash scripts/check-no-secrets.sh
+      # The commits this run brings: the pull request's own commits (not those of main merged
+      # into it), or the commits of a push to main.
+      - name: Commit range
+        id: range
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
+        run: |
+          case "$EVENT" in
+            pull_request)
+              base="$(git merge-base refs/remotes/origin/main "$HEAD_SHA" 2>/dev/null \
+                || git merge-base "$BASE_SHA" "$HEAD_SHA")"
+              range="$BASE_SHA..$HEAD_SHA"
+              if git rev-parse -q --verify refs/remotes/origin/main >/dev/null; then
+                range="$range --not refs/remotes/origin/main"
+              fi ;;
+            push)
+              if [[ -n "$BEFORE" ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+                range="$BEFORE..$SHA"; base="$BEFORE"
+              else
+                range="-1 $SHA"; base="$SHA^"
+              fi ;;
+            *) range="refs/remotes/origin/main..HEAD"; base="$(git merge-base refs/remotes/origin/main HEAD)" ;;
+          esac
+          # The guard's own files changed: say so on the run, the owner must OK it explicitly.
+          guard=(scripts/check-no-secrets.sh scripts/check-no-secrets.allow scripts/check-no-secrets.files
+                 .gitleaks.toml .claude/hooks/check-secrets.sh .gitignore)
+          changed="$(git diff --numstat "$base" "${HEAD_SHA:-$SHA}" -- "${guard[@]}" 2>/dev/null \
+            | awk '{ printf "%s%s (+%s -%s)", sep, $3, $1, $2; sep = ", " }')" || changed=""
+          if [[ -n "$changed" ]]; then
+            echo "::warning title=Secret guard changed::$changed (needs the owner's explicit OK before merge)"
+          fi
+          # shellcheck disable=SC2086 # the range is several git arguments
+          count="$(git rev-list --count $range)"
+          echo "$count commit(s): $range"
+          if [[ "$count" -gt 0 ]]; then echo "range=$range" >>"$GITHUB_OUTPUT"; fi
+      # Commit messages and file names too; an author or committer mail that is not a no-reply
+      # address is only a warning here (outside contributors use their own mail legitimately).
+      - name: No secrets in the commits of the range (rules above, pinned fixtures)
+        if: steps.range.outputs.range != ''
+        env:
+          RANGE: ${{ steps.range.outputs.range }}
+        run: |
+          read -r -a revs <<<"$RANGE"
+          bash scripts/check-no-secrets.sh --commits "${revs[@]}"
+      # gitleaks' default rules (provider tokens, generic keys) on the same commits, with the
+      # narrow exceptions of .gitleaks.toml. The release tarball is pinned by version and
+      # SHA-256 (taken from the release's checksums file), like scripts/release-tools.sh pins
+      # the AppImage tools: a moved or replaced download fails here. Needs no token.
+      - name: Gitleaks on the commits of the range
+        if: steps.range.outputs.range != ''
+        env:
+          RANGE: ${{ steps.range.outputs.range }}
+          GITLEAKS_VERSION: 8.30.1
+          GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          dir="$(mktemp -d)"
+          tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 --proto '=https' --proto-redir '=https' \
+            -o "$dir/$tarball" "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$tarball" \
+            || { echo "::error::gitleaks download failed (network?): rerun the job"; exit 1; }
+          echo "$GITLEAKS_SHA256  $dir/$tarball" | sha256sum --check --strict -
+          tar -xzf "$dir/$tarball" -C "$dir" gitleaks
+          "$dir/gitleaks" git --config .gitleaks.toml --log-opts="$RANGE" \
+            --redact --no-banner --verbose .
+      # A NEW security advisory in the dependencies. The advisory databases float: an advisory
+      # published tomorrow must not turn every open pull request red, so the check FAILS only
+      # when the pull request changes the dependency files (it may have brought the advisory),
+      # and on a push to main. Any other pull request gets ::warning annotations and passes.
+      # The daily advisories.yml run on main catches the rest. scripts/check-advisories.sh holds
+      # the pinned cargo-deny (version + SHA-256, like gitleaks above), no token, no third-party
+      # action beyond the pnpm/action-setup the other jobs use. Ignored advisories, each with a
+      # reason and a date: deny.toml (Rust) and pnpm-workspace.yaml auditConfig (npm; the two
+      # minimatch ids, 2026-12-14: reachable only through @linaria/utils, linaria's build
+      # plugin, which our build never runs, and not in the built frontend).
+      - name: Advisory check mode (hard on dependency changes)
+        id: advisory-mode
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          mode=enforce
+          if [[ "$EVENT" == pull_request ]]; then
+            files="$(git diff --name-only "$BASE_SHA...$HEAD_SHA")"
+            if ! grep -qxE 'src-tauri/Cargo\.lock|src-tauri/Cargo\.toml|pnpm-lock\.yaml|pnpm-workspace\.yaml|package\.json|deny\.toml|scripts/check-advisories\.sh|scripts/vendored-advisories\.mjs' <<<"$files"; then
+              mode=warn
+            fi
+          fi
+          echo "advisory check: $mode"
+          echo "mode=$mode" >>"$GITHUB_OUTPUT"
+      - name: Rust advisories (cargo-deny, RustSec)
+        timeout-minutes: 3
+        env:
+          MODE: ${{ steps.advisory-mode.outputs.mode }}
+        run: bash scripts/check-advisories.sh rust
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+      - name: npm advisories (pnpm audit --prod)
+        timeout-minutes: 3
+        env:
+          MODE: ${{ steps.advisory-mode.outputs.mode }}
+        run: bash scripts/check-advisories.sh npm

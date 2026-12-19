@@ -1,12 +1,14 @@
 import { type FormEvent, type ReactNode, type RefObject, useEffect, useId, useRef, useState } from "react";
 import { strings } from "../../lib/strings";
+import { useDismissOnModalOpen } from "../../lib/transientOverlay";
 import { LIMIT_MAX, LIMIT_MIN } from "./usePagedTable";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const p = strings.grid.pagePopover;
 
 /** The popovers of the bottom bar: above their trigger, the bar's look. */
 export const popoverBox =
-  "absolute bottom-full z-30 mb-1.5 rounded-lg border border-pill-border bg-pill p-2 text-sm text-text shadow-lg outline-none";
+  "absolute bottom-full z-popover mb-1.5 rounded-lg border border-pill-border bg-pill p-2 text-sm text-text shadow-lg outline-none";
 export const popoverField =
   "h-6 w-28 rounded-md border border-pill-border bg-search px-1.5 text-right font-mono text-sm text-text outline-none focus-visible:focus-ring-inset aria-invalid:border-danger";
 export const popoverButton =
@@ -19,7 +21,11 @@ export const popoverButton =
  */
 export function useDismiss(ref: RefObject<HTMLElement | null>, onClose: (refocus: boolean) => void) {
   const close = useRef(onClose);
-  close.current = onClose;
+  useSyncRef(close, onClose);
+  // A dialog opening closes the popover; the focus goes back to its trigger when the dialog closes.
+  useDismissOnModalOpen(ref, () => close.current(false), {
+    returnTo: () => ref.current?.parentElement?.querySelector('[aria-haspopup="dialog"]'),
+  });
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented) return;

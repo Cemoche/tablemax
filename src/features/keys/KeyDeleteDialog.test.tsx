@@ -1,10 +1,13 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useRef } from "react";
 import { beforeEach, expect, test, vi } from "vitest";
 import * as ipc from "../../lib/ipc";
 import { strings } from "../../lib/strings";
+import { useModalFocus } from "../../lib/useModalFocus";
 import { TIP_ATTR } from "../../lib/tooltip";
 import type { ConnectionConfig, ObjectRef } from "../../lib/types";
 import { useConnections } from "../../stores/connections";
+import { usePendingChanges } from "../../stores/pendingChanges";
 import { type Tab, type Workspace, keyValueCapabilities, useWorkspaces } from "../../stores/workspaces";
 import { DELETE_NAME_SHOWN, KeyDeleteDialog } from "./KeyDeleteDialog";
 import { keyLabel } from "./keyLabel";
@@ -234,4 +237,100 @@ test("bidi_and_invisible_characters_are_drawn_as_bytes in the key and the comman
   fireEvent.click(confirmButton());
   await waitFor(() => expect(tabIds()).toEqual(["t2"]));
   expect(vi.mocked(ipc.keyDelete).mock.calls[0][1]).toEqual(spoofed);
+});
+
+test("is named by its title and described by the target sentence, not the command", () => {
+  mount();
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).toHaveAccessibleName(d.title);
+  const description = dialog.getAttribute("aria-describedby");
+  expect(description).toBeTruthy();
+  expect(dialog).toHaveAccessibleDescription(expect.stringContaining("db3"));
+  expect(dialog).not.toHaveAccessibleDescription(expect.stringContaining("UNLINK"));
+});
+
+// #772 / #812: tabs of the deleted key with pending changes are asked about BEFORE the delete.
+const dirty = (tabId: string, object: ObjectRef) =>
+  usePendingChanges.getState().setCell(tabId, object, [["id", { t: "int", v: 1 }]], "v", { t: "text", v: "b" }, [{ t: "int", v: 1 }, { t: "text", v: "a" }], ["id", "v"]);
+const OTHER: ObjectRef = { schema: "db3", name: "other" };
+const mountDirty = (dirtyIds: string[]) => {
+  vi.mocked(ipc.keyDelete).mockResolvedValue(true);
+  const tabs = [keyTab("t1", KEY), keyTab("t2", KEY), keyTab("t3", KEY), keyTab("o1", OTHER)];
+  const view = mount(ws({ tabs, activeTabId: "t1", mru: ["t1", "t2", "t3", "o1"] }));
+  for (const id of dirtyIds) dirty(id, KEY);
+  dirty("o1", OTHER);
+  return view;
+};
+const discardButton = () => screen.getByRole("button", { name: d.discardConfirm });
+
+test("dirty tabs: the question names the key and the tab count BEFORE any delete; Cancel deletes nothing and closes nothing", () => {
+  const { onCancel, onDone } = mountDirty(["t1", "t2"]);
+  fireEvent.click(confirmButton());
+  expect(screen.getByRole("alert")).toHaveTextContent(d.discardAsk("shop:cart:42", 2, 2));
+  expect(ipc.keyDelete).not.toHaveBeenCalled();
+  fireEvent.click(cancelButton());
+  expect(onCancel).toHaveBeenCalled();
+  expect(onDone).not.toHaveBeenCalled();
+  expect(ipc.keyDelete).not.toHaveBeenCalled();
+  expect(tabIds()).toEqual(["t1", "t2", "t3", "o1"]);
+  expect(usePendingChanges.getState().count("t1")).toBe(1);
+  expect(usePendingChanges.getState().count("t2")).toBe(1);
+});
+
+test("dirty tabs: Discard closes them (and the clean one) and sends the delete once; the other key's tab stays", async () => {
+  const { onDone } = mountDirty(["t1", "t2"]);
+  fireEvent.click(confirmButton());
+  fireEvent.click(discardButton());
+  await waitFor(() => expect(onDone).toHaveBeenCalled());
+  expect(ipc.keyDelete).toHaveBeenCalledTimes(1);
+  expect(tabIds()).toEqual(["o1"]);
+  expect(useWorkspaces.getState().closeRequest).toBeNull();
+  expect(usePendingChanges.getState().count("o1")).toBe(1);
+});
+
+test("a single dirty tab: the question counts one tab; Discard deletes and closes it", async () => {
+  const { onDone } = mountDirty(["t2"]);
+  fireEvent.click(confirmButton());
+  expect(screen.getByRole("alert")).toHaveTextContent(d.discardAsk("shop:cart:42", 1, 1));
+  fireEvent.click(discardButton());
+  await waitFor(() => expect(onDone).toHaveBeenCalled());
+  expect(ipc.keyDelete).toHaveBeenCalledTimes(1);
+  expect(tabIds()).toEqual(["o1"]);
+});
+
+test("only clean tabs: no question, the delete is sent and the tabs close after it succeeded", async () => {
+  const gate = deferred<boolean>();
+  vi.mocked(ipc.keyDelete).mockReturnValue(gate.promise);
+  const tabs = [keyTab("t1", KEY), keyTab("t2", KEY), keyTab("o1", OTHER)];
+  const { onDone } = mount(ws({ tabs, activeTabId: "t1", mru: ["t1", "t2", "o1"] }));
+  fireEvent.click(confirmButton());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(ipc.keyDelete).toHaveBeenCalledTimes(1);
+  expect(tabIds()).toEqual(["t1", "t2", "o1"]);
+  await act(async () => gate.resolve(true));
+  await waitFor(() => expect(onDone).toHaveBeenCalled());
+  expect(tabIds()).toEqual(["o1"]);
+});
+
+test("a delete in flight over another modal consumes Escape: the modal below stays open", async () => {
+  const flight = deferred<boolean>();
+  vi.mocked(ipc.keyDelete).mockReturnValue(flight.promise);
+  const below = vi.fn();
+  const workspace = ws();
+  useWorkspaces.setState({ workspaces: [workspace], activeWorkspaceId: workspace.id });
+  function Below() {
+    const ref = useRef<HTMLDivElement>(null);
+    useModalFocus(ref, undefined, below);
+    return <div ref={ref} role="dialog" aria-modal="true" aria-label="below" />;
+  }
+  render(
+    <>
+      <Below />
+      <KeyDeleteDialog workspace={workspace} object={KEY} onDone={vi.fn()} onCancel={vi.fn()} />
+    </>,
+  );
+  fireEvent.click(confirmButton());
+  fireEvent.keyDown(document.body, { key: "Escape" });
+  expect(below).not.toHaveBeenCalled();
+  await act(async () => flight.resolve(true));
 });

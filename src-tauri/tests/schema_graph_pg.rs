@@ -3,19 +3,19 @@
 //! Every test creates its own schema (and role) under a unique name: the server is shared.
 
 mod common;
+#[path = "common/pg_refuser.rs"]
+mod pg_refuser;
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, Instant};
 
-use common::{params_from_url, pg_urls, unique_schema};
-use tablemax_lib::driver::graph::{
-    GraphColumn, GraphLink, GraphTable, SchemaGraph, set_max_graph_tables_for_this_thread,
-};
-use tablemax_lib::driver::postgres::{
-    GraphLimits, connect_postgres, set_graph_limits_for_this_thread,
-};
+use common::{params_from_url, pg_locale_url, pg_urls, unique_schema};
+use pg_refuser::{Refused, Refuser};
+use tablemax_lib::driver::graph::{GraphColumn, GraphLimits, GraphLink, GraphTable, SchemaGraph};
+use tablemax_lib::driver::postgres::{ROLLBACK_ATTEMPTS, connect_postgres};
 use tablemax_lib::driver::{ConnectParams, DriverKind, Session};
-use tablemax_lib::error::ErrorKind;
+use tablemax_lib::error::{AppError, ErrorKind};
 use tablemax_lib::value::CellValue;
 
 /// Runs `sql` on a throwaway connection when dropped (cleanup even if an assertion fails).
@@ -93,7 +93,13 @@ async fn scalar(s: &Arc<dyn Session>, sql: &str) -> String {
 
 async fn open_named(url: &str, schema: String) -> Db {
     let params = params_from_url(url, DriverKind::Postgres);
-    let s = connect_postgres(&params).await.unwrap();
+    open_on(&params, params.clone(), schema).await
+}
+
+/// [`open_named`] with the session connected through `session` (the watch and the
+/// cleanup connect through `params`).
+async fn open_on(session: &ConnectParams, params: ConnectParams, schema: String) -> Db {
+    let s = connect_postgres(session).await.unwrap();
     let watch = connect_postgres(&params).await.unwrap();
     let cleanup = Cleanup {
         params: params.clone(),
@@ -122,6 +128,14 @@ impl Db {
             .schema_graph(Some(&self.schema))
             .await
             .unwrap_or_else(|e| panic!("schema_graph: {:?} {}", e.kind, e.message))
+    }
+
+    /// The read under `limits` (`Session::schema_graph_limited`, a test-only path).
+    async fn graph_within(&self, limits: GraphLimits) -> Result<SchemaGraph, AppError> {
+        self.s
+            .schema_graph_limited(Some(&self.schema), limits)
+            .await
+            .0
     }
 
     /// `pg_stat_activity.state` of the session: `idle` when no transaction is open.
@@ -917,7 +931,7 @@ async fn default_schema_follows_the_search_path() {
         run(&db.s, "SET search_path TO ''").await;
         let err = db.s.schema_graph(None).await.unwrap_err();
         assert_eq!(err.kind, ErrorKind::NotFound, "{}", err.message);
-        assert_eq!(err.message, "no schema found in the search path");
+        assert_eq!(err.message, "no default schema on this session");
         assert_eq!(table_names(&db.graph().await), ["here"]);
         assert_eq!(db.state().await, "idle");
         db.close().await;
@@ -941,25 +955,34 @@ async fn cap_is_checked_before_reading_columns() {
             ],
         )
         .await;
-        set_max_graph_tables_for_this_thread(Some(3));
-        assert_eq!(table_names(&db.graph().await), ["a", "b", "c"]);
+        let three = GraphLimits {
+            tables: 3,
+            ..GraphLimits::DEFAULT
+        };
+        assert_eq!(
+            table_names(&db.graph_within(three).await.unwrap()),
+            ["a", "b", "c"]
+        );
 
         run(&db.s, "CREATE TABLE d (id integer PRIMARY KEY)").await;
         // Any column read would be refused as one too many: the table count answers first.
-        set_graph_limits_for_this_thread(Some(GraphLimits {
-            columns: 0,
-            ..GraphLimits::default()
-        }));
-        let err = db.s.schema_graph(Some(&db.schema)).await.unwrap_err();
-        set_graph_limits_for_this_thread(None);
+        let err = db
+            .graph_within(GraphLimits {
+                columns: 0,
+                ..three
+            })
+            .await
+            .unwrap_err();
         assert_eq!(err.kind, ErrorKind::Invalid);
         assert_eq!(
             err.message,
-            format!("schema {} has 4 tables; diagrams show up to 3", db.schema)
+            format!(
+                "schema {} has more than 3 tables; diagrams show up to 3",
+                db.schema
+            )
         );
         assert_eq!(db.state().await, "idle");
 
-        set_max_graph_tables_for_this_thread(None);
         assert_eq!(db.graph().await.tables.len(), 4);
         db.close().await;
     }
@@ -980,15 +1003,16 @@ async fn row_limits_refuse_the_schema_instead_of_truncating() {
             ],
         )
         .await;
-        // 6 columns, 3 unique keys, 2 foreign keys.
+        // 6 columns, 3 key columns (2 primary keys and `UNIQUE (x)`), 2 foreign keys of
+        // one column each.
         let roomy = GraphLimits {
             columns: 6,
-            keys: 3,
+            key_columns: 3,
             links: 2,
-            ..GraphLimits::default()
+            link_columns: 2,
+            ..GraphLimits::DEFAULT
         };
-        set_graph_limits_for_this_thread(Some(roomy));
-        let g = db.graph().await;
+        let g = db.graph_within(roomy).await.unwrap();
         assert_eq!((g.tables.len(), g.links.len()), (2, 2));
 
         for (limits, what) in [
@@ -999,11 +1023,23 @@ async fn row_limits_refuse_the_schema_instead_of_truncating() {
                 },
                 "5 columns",
             ),
-            (GraphLimits { keys: 2, ..roomy }, "2 unique keys"),
+            (
+                GraphLimits {
+                    key_columns: 2,
+                    ..roomy
+                },
+                "2 key columns",
+            ),
             (GraphLimits { links: 1, ..roomy }, "1 foreign keys"),
+            (
+                GraphLimits {
+                    link_columns: 1,
+                    ..roomy
+                },
+                "1 foreign key columns",
+            ),
         ] {
-            set_graph_limits_for_this_thread(Some(limits));
-            let err = db.s.schema_graph(Some(&db.schema)).await.unwrap_err();
+            let err = db.graph_within(limits).await.unwrap_err();
             assert_eq!(err.kind, ErrorKind::Invalid, "{what}: {}", err.message);
             assert!(
                 err.message
@@ -1014,7 +1050,6 @@ async fn row_limits_refuse_the_schema_instead_of_truncating() {
             // The transaction of the refused read is over.
             assert_eq!(db.state().await, "idle", "{what}");
         }
-        set_graph_limits_for_this_thread(None);
         assert_eq!(db.graph().await, g);
         db.close().await;
     }
@@ -1387,15 +1422,11 @@ async fn session_settings_survive_the_read() {
     }
 }
 
-/// Each statement is bounded by the server: past the timeout the read fails as a query
-/// error (not as a cancellation, and never as "current transaction is aborted"), and
-/// leaves neither a transaction nor its settings.
-///
-/// The outcome does not depend on the moment the 1 ms timer fires. The column statement
-/// sends 16,000 rows, which no server does in a millisecond, so one statement at least is
-/// stopped; and each statement is one request read to its end, so the server's error
-/// always comes back with the statement it stopped. Repeated, since a timer that fired
-/// as a statement ended used to lose its error.
+/// The read's time limit (here 1 ms through the test-only path): past it the read fails
+/// as a query error (not as a cancellation, and never as "current transaction is
+/// aborted"), wherever it was noticed (this side's deadline before a statement, or the
+/// server's statement timeout, which the read sets to the same limit), and leaves neither
+/// a transaction nor its settings.
 #[tokio::test]
 async fn statement_timeout_bounds_the_read() {
     for url in pg_urls() {
@@ -1409,12 +1440,12 @@ async fn statement_timeout_bounds_the_read() {
             start.elapsed()
         );
 
-        set_graph_limits_for_this_thread(Some(GraphLimits {
-            statement_timeout: Duration::from_millis(1),
-            ..GraphLimits::default()
-        }));
+        let tiny = GraphLimits {
+            time: Duration::from_millis(1),
+            ..GraphLimits::DEFAULT
+        };
         for round in 0..40 {
-            let err = db.s.schema_graph(Some(&db.schema)).await.unwrap_err();
+            let err = db.graph_within(tiny).await.unwrap_err();
             assert_eq!(err.kind, ErrorKind::Query, "round {round}: {}", err.message);
             assert_eq!(
                 err.message,
@@ -1423,7 +1454,6 @@ async fn statement_timeout_bounds_the_read() {
             );
             assert_eq!(db.state().await, "idle", "round {round}");
         }
-        set_graph_limits_for_this_thread(None);
         assert_eq!(db.settings().await, before);
         // The same session reads the same schema within the ordinary bound.
         let g = db.graph().await;
@@ -1437,18 +1467,29 @@ async fn statement_timeout_bounds_the_read() {
 /// session's): the smaller one bounds the read. With 30 s this read would succeed.
 /// Whatever statement the session's limit stops, the probe and `BEGIN` included, the
 /// read reports a timeout. Nothing else runs on this session once its limit is set.
+///
+/// Here the server stops the read, never this side: the outcome does not depend on the
+/// moment its 2 ms timer fires. The column statement sends 16,000 rows, which no server
+/// does in 2 ms, so one statement at least is stopped; and each statement is one request
+/// read to its end, so the server's error always comes back with the statement it
+/// stopped. Repeated, since a timer that fired as a statement ended used to lose its
+/// error.
 #[tokio::test]
 async fn stricter_session_timeout_is_kept() {
     for url in pg_urls() {
         let db = open(&url).await;
         create_wide_tables(&db.s).await;
         run(&db.s, "SET statement_timeout = 2").await;
-        let err = db.s.schema_graph(Some(&db.schema)).await.unwrap_err();
-        assert_eq!(err.kind, ErrorKind::Query, "{}", err.message);
-        assert_eq!(
-            err.message,
-            format!("reading schema {} timed out", db.schema)
-        );
+        for round in 0..40 {
+            let err = db.s.schema_graph(Some(&db.schema)).await.unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Query, "round {round}: {}", err.message);
+            assert_eq!(
+                err.message,
+                format!("reading schema {} timed out", db.schema),
+                "round {round}"
+            );
+            assert_eq!(db.state().await, "idle", "round {round}");
+        }
         db.close().await;
     }
 }
@@ -1495,6 +1536,194 @@ async fn cancel_leaves_no_transaction_behind() {
         assert_eq!(db.graph().await.tables.len(), 40);
         db.close().await;
     }
+}
+
+/// A `ROLLBACK` refused as cancelled leaves the transaction open on a link that works:
+/// the read sends it again and keeps the session (its backend, its settings), even when
+/// late cancel requests refuse several in a row (#676). Only when every attempt is
+/// refused does the connection go, so that the transaction never outlives the read.
+#[tokio::test]
+async fn cancelled_rollbacks_are_sent_again() {
+    for url in pg_urls() {
+        let params = params_from_url(&url, DriverKind::Postgres);
+        let relay = Refuser::start(&params, Refused::Rollback).await;
+        let db = open_on(&relay.params(&params), params, unique_schema()).await;
+        run(&db.s, "CREATE TABLE t (id integer PRIMARY KEY)").await;
+        let before = db.settings().await;
+        // One table more than the read may count: it fails inside its transaction.
+        let no_table = GraphLimits {
+            tables: 0,
+            ..GraphLimits::DEFAULT
+        };
+
+        for refused in [1, 2, ROLLBACK_ATTEMPTS - 1] {
+            relay.refuse(refused);
+            let err = db.graph_within(no_table).await.unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
+            assert_eq!(relay.left(), 0, "{refused} refused");
+            assert!(!db.s.is_lost(), "{refused} refused");
+            assert_eq!(db.state().await, "idle", "{refused} refused");
+            assert_eq!(scalar(&db.s, "SELECT pg_backend_pid()").await, db.pid);
+            assert_eq!(db.settings().await, before);
+            assert_eq!(table_names(&db.graph().await), ["t"]);
+        }
+
+        // Every attempt refused: the connection goes, and the server ends the transaction.
+        relay.refuse(ROLLBACK_ATTEMPTS + 1);
+        let err = db.graph_within(no_table).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Invalid, "{}", err.message);
+        assert_eq!(relay.left(), 1, "one ROLLBACK per attempt");
+        assert!(db.s.is_lost());
+        let err = db.s.execute("SELECT 1").await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::ConnectionLost, "{}", err.message);
+        // Server side: the dropped session's backend is gone, so no transaction outlives
+        // the call (polled, the backend exits just after the client closes).
+        let mut gone = false;
+        for _ in 0..100 {
+            let rows = scalar(
+                &db.watch,
+                &format!("SELECT count(*) FROM pg_stat_activity WHERE pid = {}", db.pid),
+            )
+            .await;
+            if rows == "0" {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(gone, "backend {} still in pg_stat_activity after 5 s", db.pid);
+        db.close().await;
+    }
+}
+
+/// A read refused as cancelled although this side sent no cancel request was not
+/// cancelled by anyone here: PostgreSQL reports its own statement timeout so when the
+/// timeout fires while a statement is parsed (#686), and a request of an earlier call can
+/// land late (#676). The read runs once more, on the same session. A cancel this side
+/// asked for is never run again.
+#[tokio::test]
+async fn a_cancel_nobody_asked_for_runs_the_read_again() {
+    for url in pg_urls() {
+        let params = params_from_url(&url, DriverKind::Postgres);
+        for what in [Refused::Probe, Refused::Begin] {
+            let relay = Refuser::start(&params, what).await;
+            let db = open_on(&relay.params(&params), params.clone(), unique_schema()).await;
+            run(&db.s, "CREATE TABLE t (id integer PRIMARY KEY)").await;
+            let before = db.settings().await;
+
+            relay.refuse(1);
+            let graph = db.s.schema_graph(Some(&db.schema)).await.unwrap();
+            assert_eq!(table_names(&graph), ["t"]);
+            assert_eq!(relay.left(), 0);
+            assert!(!db.s.is_lost());
+            assert_eq!(db.state().await, "idle");
+            assert_eq!(scalar(&db.s, "SELECT pg_backend_pid()").await, db.pid);
+            assert_eq!(db.settings().await, before);
+
+            // Run again once, not more.
+            relay.refuse(3);
+            let err = db.s.schema_graph(Some(&db.schema)).await.unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Cancelled, "{}", err.message);
+            assert_eq!(relay.left(), 1, "two attempts");
+            assert_eq!(db.state().await, "idle");
+
+            // A cancel asked for while the statement runs ends the read, at once.
+            relay.refuse(1);
+            relay.hold.held.store(true, SeqCst);
+            let (s, schema) = (db.s.clone(), db.schema.clone());
+            let read = tokio::spawn(async move { s.schema_graph(Some(&schema)).await });
+            relay.hold.seen.notified().await;
+            // Through the relay to the server, where the backend is idle: discarded there.
+            db.s.canceller().cancel().await.unwrap();
+            relay.hold.release.notify_one();
+            let err = read.await.unwrap().unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Cancelled, "{}", err.message);
+            assert_eq!(relay.left(), 0);
+            relay.hold.held.store(false, SeqCst);
+            assert_eq!(db.state().await, "idle");
+            assert_eq!(table_names(&db.graph().await), ["t"]);
+            db.close().await;
+        }
+    }
+}
+
+/// The session's own `statement_timeout` stops the read's probe or its BEGIN (both run
+/// under it, before the read sets its own limit) on a server whose messages are not in
+/// English (#717): the read reports a timeout, as with an English server, and is not run
+/// again. The decision compares the time taken with the session's limit, never the words.
+/// Before that limit, the same reply is a cancel nobody asked for (#686): run once more.
+/// A real French server runs the same check in
+/// [`session_timeout_on_a_french_server_is_a_timeout`] (#715).
+#[tokio::test]
+async fn session_timeout_worded_in_another_language_is_a_timeout() {
+    for url in pg_urls() {
+        let params = params_from_url(&url, DriverKind::Postgres);
+        for what in [Refused::Probe, Refused::Begin] {
+            let relay = Refuser::start(&params, what).await;
+            relay.hold.translated.store(true, SeqCst);
+            let db = open_on(&relay.params(&params), params.clone(), unique_schema()).await;
+            run(&db.s, "CREATE TABLE t (id integer PRIMARY KEY)").await;
+            // Long enough for the read's statements on a loaded machine: they run under it.
+            run(&db.s, "SET statement_timeout = '3s'").await;
+
+            // Answered once the session's limit has passed, as the server would.
+            relay.refuse(1);
+            relay.hold.held.store(true, SeqCst);
+            let (s, schema) = (db.s.clone(), db.schema.clone());
+            let read = tokio::spawn(async move { s.schema_graph(Some(&schema)).await });
+            relay.hold.seen.notified().await;
+            tokio::time::sleep(Duration::from_millis(3200)).await;
+            relay.hold.release.notify_one();
+            let err = read.await.unwrap().unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Query, "{}", err.message);
+            assert_eq!(err.message, format!("reading schema {} timed out", db.schema));
+            assert_eq!(relay.left(), 0);
+            relay.hold.held.store(false, SeqCst);
+            assert_eq!(db.state().await, "idle");
+
+            // Answered at once: not the session's timeout, the read runs again.
+            relay.refuse(1);
+            let graph = db.s.schema_graph(Some(&db.schema)).await.unwrap();
+            assert_eq!(table_names(&graph), ["t"]);
+            assert_eq!(relay.left(), 0);
+            assert_eq!(db.state().await, "idle");
+            db.close().await;
+        }
+    }
+}
+
+/// [`session_timeout_worded_in_another_language_is_a_timeout`] against a server that really
+/// speaks French (`pg16fr`, #715; skipped with a message when `TABLEMAX_TEST_PG_LOCALE_URL`
+/// is not set), no relay: a statement stopped by the session's `statement_timeout` is
+/// worded by the server in French, and the read still reports a timeout, never run again.
+#[tokio::test]
+async fn session_timeout_on_a_french_server_is_a_timeout() {
+    let Some(url) = pg_locale_url() else { return };
+    let db = open(&url).await;
+    create_wide_tables(&db.s).await;
+    // The server's own wording of a timeout is French (and 57014), else this proves nothing.
+    run(&db.s, "SET statement_timeout = 100").await;
+    let own = db.s.execute("SELECT pg_sleep(5)").await.unwrap_err();
+    assert_eq!(own.sqlstate.as_deref(), Some("57014"), "{}", own.message);
+    assert!(
+        own.message.contains("annulation"),
+        "the server answered in English: {}",
+        own.message
+    );
+    assert_eq!(db.state().await, "idle");
+
+    run(&db.s, "SET statement_timeout = 2").await;
+    for round in 0..10 {
+        let err = db.s.schema_graph(Some(&db.schema)).await.unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Query, "round {round}: {}", err.message);
+        assert_eq!(
+            err.message,
+            format!("reading schema {} timed out", db.schema),
+            "round {round}"
+        );
+        assert_eq!(db.state().await, "idle", "round {round}");
+    }
+    db.close().await;
 }
 
 /// The session may be one where the user left a transaction open: the read never joins

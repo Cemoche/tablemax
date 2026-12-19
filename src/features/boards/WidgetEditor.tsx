@@ -4,12 +4,11 @@ import { type FormEvent, type KeyboardEvent, useEffect, useId, useLayoutEffect, 
 import { isConfirmationRequired, isRefusalOfWidget, toAppError } from "../../lib/errors";
 import { useEffectiveShortcut } from "../../lib/keymap";
 import { ariaShortcut, formatShortcut } from "../../lib/platform";
-import { isModalOpenOver } from "../../lib/shortcuts";
 import { softDisabled } from "../../lib/softDisabled";
 import { strings } from "../../lib/strings";
 import { tip } from "../../lib/tooltip";
 import type { AppError, StatementOutcome, Widget, WidgetKind, XAxis } from "../../lib/types";
-import { isTopModal, useModalFocus } from "../../lib/useModalFocus";
+import { useModalFocus } from "../../lib/useModalFocus";
 import { type Workspace, sqlDialect } from "../../stores/workspaces";
 import { safeLabel } from "../diagram/draw";
 import { SqlEditor } from "../editor/SqlEditor";
@@ -37,6 +36,7 @@ import {
   withXAxis,
 } from "./widgetForm";
 import { WidgetBody } from "./widgets/WidgetBody";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 const S = strings.widgetEditor;
 
@@ -146,20 +146,22 @@ export function WidgetEditor({
   otherWidgets = 0,
 }: WidgetEditorProps) {
   const dialogRef = useRef<HTMLFormElement>(null);
-  useModalFocus(dialogRef);
+  // Escape is the topmost modal's (a question or confirmation over this dialog answers its own);
+  // a key the editor or a tooltip took (completion, selection) never gets here.
+  useModalFocus(dialogRef, undefined, () => requestClose());
   const uid = useId();
   const id = (name: string) => `${uid}-${name}`;
 
   const [draft, setDraft] = useState(initial);
   const draftRef = useRef(draft);
-  draftRef.current = draft;
+  useSyncRef(draftRef, draft);
   /** What "unchanged" means: the widget the dialog opened with, then the one last saved. */
   const baseline = useRef(initial);
   /** An empty field says so once the user has been in it, not when the dialog opens. */
   const [touched, setTouched] = useState({ title: false, sql: false });
 
   const propsRef = useRef({ run, onSave, onCancel });
-  propsRef.current = { run, onSave, onCancel };
+  useSyncRef(propsRef, { run, onSave, onCancel });
   const alive = useRef(true);
   useEffect(() => {
     alive.current = true;
@@ -323,24 +325,6 @@ export function WidgetEditor({
     else if (sameWidget(draftRef.current, baseline.current)) propsRef.current.onCancel();
     else setAsking("discard");
   };
-  const closeRef = useRef(requestClose);
-  closeRef.current = requestClose;
-
-  useEffect(() => {
-    const onKey = (e: globalThis.KeyboardEvent) => {
-      // Already taken: the editor closed its completion or dropped a selection, a tooltip closed.
-      if (e.key !== "Escape" || e.defaultPrevented) return;
-      // A dialog over this one (its question, its confirmation, the window's close question)
-      // answers its own Escape: only the topmost dialog does.
-      const form = dialogRef.current;
-      if (!form || !isTopModal(form) || isModalOpenOver(form)) return;
-      // Taken: nothing behind the dialog closes on the same press.
-      e.preventDefault();
-      if (!e.repeat) closeRef.current();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
 
   const onFormKeyDown = (e: KeyboardEvent<HTMLFormElement>) => {
     if (e.key !== "Enter") return;
@@ -377,7 +361,7 @@ export function WidgetEditor({
       : [...REFRESH_CHOICES, draft.refreshSecs];
 
   return (
-    <div className="fixed inset-0 z-20 flex items-center justify-center bg-bg/70">
+    <div className="fixed inset-0 z-modal flex items-center justify-center bg-bg/70">
       <form
         ref={dialogRef}
         role="dialog"

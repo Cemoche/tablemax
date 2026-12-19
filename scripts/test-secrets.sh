@@ -10,7 +10,7 @@
 #   ca.pem / ca.key                 test CA
 #   server.pem / server.key         server cert signed by the CA; SAN = SERVER_NAMES below
 #                                   (localhost, pg16, mysql8, mariadb11, mongo7, mssql,
-#                                   clickhouse25; deliberately NO IP:127.0.0.1, so
+#                                   clickhouse25, redis7; deliberately NO IP:127.0.0.1, so
 #                                   connecting to 127.0.0.1 with verify-full must fail);
 #                                   re-issued by the same CA when its SAN lacks one of
 #                                   them (material from before a service was added)
@@ -27,7 +27,8 @@
 #   id_rsa_pem_enc    RSA 2048 in the legacy encrypted PEM format (Proc-Type: 4,ENCRYPTED,
 #                     DEK-Info: AES-128-CBC), passphrase `key-pass`
 #   id_ecdsa          ECDSA P-256, no passphrase
-#   authorized_keys   the client public keys (mounted into the sshd container)
+#   authorized_keys   the client public keys, plus those of FIXTURE_KEYS (mounted into the
+#                     sshd container)
 #   host/ssh_host_ed25519_key[.pub], host/ssh_host_ecdsa_key[.pub]
 #                     host keys of the test sshd, generated once so their fingerprints
 #                     survive image rebuilds (the app's known_hosts entry stays valid)
@@ -40,10 +41,13 @@ TLS_DIR=.test-secrets/tls
 TLS_FILES=(ca.pem ca.key server.pem server.key foreign-ca.pem foreign-ca.key client.pem client.key)
 # DNS names of the server certificate: localhost (the host ports) and every compose service
 # that offers TLS (the test sshd reaches them by these names). A new service = one name here.
-SERVER_NAMES=(localhost pg16 mysql8 mariadb11 mongo7 mssql clickhouse25)
+SERVER_NAMES=(localhost pg16 mysql8 mariadb11 mongo7 mssql clickhouse25 redis7)
 SSH_DIR=.test-secrets/ssh
 HOST_DIR=$SSH_DIR/host
 CLIENT_KEYS=(id_ed25519 id_ed25519_enc id_rsa_pem id_rsa_pem_enc id_ecdsa)
+# Committed fake keys of a shape that must be tested on every run (README there): their public
+# keys are authorized too. A missing file is skipped (the tests that use it then fail to log in).
+FIXTURE_KEYS=(src-tauri/tests/fixtures/ssh-keys/ecdsa-p256-short-scalar.pub)
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -125,7 +129,10 @@ ssh_material() {
   ssh_key "$SSH_DIR" id_ecdsa '' -t ecdsa -b 256
   ssh_key "$HOST_DIR" ssh_host_ed25519_key '' -t ed25519
   ssh_key "$HOST_DIR" ssh_host_ecdsa_key '' -t ecdsa -b 256
-  for k in "${CLIENT_KEYS[@]}"; do cat "$SSH_DIR/$k.pub"; done > "$TMP/authorized_keys"
+  {
+    for k in "${CLIENT_KEYS[@]}"; do cat "$SSH_DIR/$k.pub"; done
+    for k in "${FIXTURE_KEYS[@]}"; do if [[ -f $k ]]; then cat "$k"; fi; done
+  } > "$TMP/authorized_keys"
   install -m 0644 "$TMP/authorized_keys" "$SSH_DIR/authorized_keys"
 }
 

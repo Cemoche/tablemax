@@ -17,6 +17,7 @@ import {
   type Tab,
   type Workspace,
   focusedPane,
+  documentCapabilities,
   keyValueCapabilities,
   normalizeSplit,
   paneActiveTabId,
@@ -48,23 +49,16 @@ const cfg: ConnectionConfig = {
 
 const PG_CAPS: Capabilities = { ...sqlCapabilities("postgres") };
 
-const DOC_CAPS: Capabilities = {
-  ...PG_CAPS,
-  sqlEditor: false,
-  gridEditing: false,
-  routines: false,
-  ddl: false,
-  foreignKeys: false,
-  documents: true,
-  databaseSwitch: false,
-};
+const DOC_CAPS: Capabilities = { ...documentCapabilities };
 
 const info = (over: Partial<WorkspaceInfo> = {}): WorkspaceInfo => ({
   workspaceId: "w1",
+  security: { tls: "unknown" as const, sshTunnel: false },
   connectionId: "c1",
   dialect: "postgres",
   serverVersion: "16",
   database: null,
+  target: "server-1",
   capabilities: PG_CAPS,
   ...over,
 });

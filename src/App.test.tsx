@@ -64,9 +64,11 @@ const session: SessionSnapshot = {
 
 const info = {
   workspaceId: "w1",
+  security: { tls: "unknown" as const, sshTunnel: false },
   connectionId: "c1",
   dialect: "postgres" as const,
   serverVersion: "16",
+  target: "server-1",
   database: "app",
   capabilities: sqlCapabilities("postgres"),
 };
@@ -77,8 +79,8 @@ beforeEach(() => {
   unhandled.length = 0;
   proc.on("unhandledRejection", onUnhandled);
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
-  useFlags.setState({ mongodb: false, sqlserver: false, redis: false });
-  useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null, connectRequest: null });
+  useFlags.setState({ sqlserver: false, redis: false, clickhouse: false });
+  useWorkspaces.setState({ workspaces: [], activeWorkspaceId: null, connectRequest: null, queryTabAsk: null, queryTabPending: null });
   useConnections.setState({ items: [] });
   vi.mocked(ipc.connectionsList).mockResolvedValue([cfg()]);
   vi.mocked(ipc.sessionLoad).mockResolvedValue(JSON.stringify(session));
@@ -179,6 +181,142 @@ test("a connect error is shown in the disconnected workspace", async () => {
   expect(reconnect()).toBeInTheDocument();
 });
 
+describe("a SQL tab asked for on a disconnected workspace offers to connect first (#371)", () => {
+  const sqlButton = () => screen.getByRole("button", { name: strings.toolbar.sql });
+  const wsTabs = () => useWorkspaces.getState().workspaces[0].tabs.length;
+  const offer = () => screen.queryByRole("dialog", { name: strings.workspace.connectForTabTitle });
+
+  test("Cancel opens no tab, connects nothing and puts the focus back on the button", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("tab", { name: "users" });
+    await user.click(sqlButton());
+    const ask = await screen.findByRole("dialog", { name: strings.workspace.connectForTabTitle });
+    expect(ask).toHaveTextContent(strings.workspace.connectForTabMessage("Prod PG"));
+    expect(wsTabs()).toBe(2);
+    expect(ipc.workspaceOpen).not.toHaveBeenCalled();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(offer()).toBeNull());
+    expect(sqlButton()).toHaveFocus();
+    expect(wsTabs()).toBe(2);
+    expect(ipc.workspaceOpen).not.toHaveBeenCalled();
+  });
+
+  test("Connect runs the normal connect flow (its password prompt), then opens the new tab", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("tab", { name: "users" });
+    await user.keyboard("{Control>}t{/Control}");
+    const ask = await screen.findByRole("dialog", { name: strings.workspace.connectForTabTitle });
+    vi.mocked(ipc.workspaceOpen).mockRejectedValueOnce(passwordRequired).mockResolvedValueOnce(info);
+    await user.click(within(ask).getByRole("button", { name: strings.workspace.connectForTabOk }));
+    const prompt = await screen.findByRole("dialog", { name: strings.secretPrompt.password.title });
+    expect(wsTabs()).toBe(2);
+    await user.type(within(prompt).getByLabelText(strings.secretPrompt.password.label), "pw");
+    await user.click(within(prompt).getByRole("button", { name: strings.secretPrompt.ok }));
+    expect(await screen.findByRole("tab", { name: "Query 2" })).toHaveAttribute("aria-selected", "true");
+    expect(wsTabs()).toBe(3);
+    expect(useWorkspaces.getState().workspaces[0]).toMatchObject({ id: "w1", status: "connected" });
+  });
+
+  test("a cancelled prompt drops the request: no tab now, none on a later connect", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("tab", { name: "users" });
+    await user.click(sqlButton());
+    vi.mocked(ipc.workspaceOpen).mockRejectedValueOnce(passwordRequired);
+    await user.click(within(offer()!).getByRole("button", { name: strings.workspace.connectForTabOk }));
+    const prompt = await screen.findByRole("dialog", { name: strings.secretPrompt.password.title });
+    await user.click(within(prompt).getByRole("button", { name: strings.secretPrompt.cancel }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(wsTabs()).toBe(2);
+    // Connecting later for another reason opens nothing extra.
+    vi.mocked(ipc.workspaceOpen).mockResolvedValueOnce(info);
+    await user.click(reconnect()!);
+    expect(await screen.findByText("table data in w1")).toBeInTheDocument();
+    expect(wsTabs()).toBe(2);
+  });
+
+  test("a connect superseded by another connect of the workspace drops the request", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("tab", { name: "users" });
+    await user.click(sqlButton());
+    vi.mocked(ipc.workspaceOpen).mockRejectedValueOnce(passwordRequired);
+    await user.click(within(offer()!).getByRole("button", { name: strings.workspace.connectForTabOk }));
+    await screen.findByRole("dialog", { name: strings.secretPrompt.password.title });
+    // Another connect of it (its Reconnect, a tab activated) supersedes the one at its prompt.
+    vi.mocked(ipc.workspaceOpen).mockResolvedValueOnce(info);
+    const id = useWorkspaces.getState().workspaces[0].id;
+    act(() => useWorkspaces.getState().requestConnect(id));
+    expect(await screen.findByText("table data in w1")).toBeInTheDocument();
+    expect(useWorkspaces.getState().queryTabPending).toBeNull();
+    expect(wsTabs()).toBe(2);
+  });
+
+  test("the offer closes when its workspace is closed", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("tab", { name: "users" });
+    await user.click(sqlButton());
+    expect(offer()).not.toBeNull();
+    await act(() => useWorkspaces.getState().closeWorkspace(useWorkspaces.getState().workspaces[0].id));
+    expect(offer()).toBeNull();
+    expect(useWorkspaces.getState().queryTabAsk).toBeNull();
+  });
+
+  test("a failed connect shows its error in the workspace and opens no tab", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("tab", { name: "users" });
+    await user.click(sqlButton());
+    vi.mocked(ipc.workspaceOpen).mockRejectedValueOnce({ kind: "connection", message: "connection refused" });
+    await user.click(within(offer()!).getByRole("button", { name: strings.workspace.connectForTabOk }));
+    expect(await screen.findByText("connection refused")).toBeInTheDocument();
+    expect(wsTabs()).toBe(2);
+    expect(useWorkspaces.getState().workspaces[0].status).toBe("disconnected");
+    vi.mocked(ipc.workspaceOpen).mockResolvedValueOnce(info);
+    await user.click(reconnect()!);
+    expect(await screen.findByText("table data in w1")).toBeInTheDocument();
+    expect(wsTabs()).toBe(2);
+  });
+});
+
+const fire = (target: EventTarget, ev: Event) => {
+  act(() => {
+    target.dispatchEvent(ev);
+  });
+  return ev.defaultPrevented;
+};
+const keyEvent = (init: KeyboardEventInit) => new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+const menuEvent = () => new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
+
+test("browser_defaults_linux: WebKitGTK has no browser keys, nothing cancelled; its context menu (Reload) is", async () => {
+  render(<App />);
+  await screen.findByRole("tab", { name: "users" });
+  expect(fire(document.body, keyEvent({ key: "F5", code: "F5" }))).toBe(false);
+  expect(fire(tab("users"), menuEvent())).toBe(true);
+});
+
+test("browser_defaults_windows: WebView2's own keys are cancelled, the app's shortcuts on them still act", async () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+  const user = userEvent.setup();
+  render(<App />);
+  await screen.findByRole("tab", { name: "users" });
+  vi.mocked(ipc.workspaceOpen).mockResolvedValueOnce(info);
+  await user.click(tab("users"));
+  expect(await screen.findByText("table data in w1")).toBeInTheDocument();
+  expect(fire(document.body, keyEvent({ key: "F5", code: "F5" }))).toBe(true);
+  expect(fire(document.body, keyEvent({ key: "j", code: "KeyJ", ctrlKey: true }))).toBe(true);
+  expect(fire(document.body, keyEvent({ key: "c", code: "KeyC", ctrlKey: true }))).toBe(false);
+  expect(fire(tab("users"), menuEvent())).toBe(true);
+  // Ctrl+Shift+R is the app's Reconnect and WebView2's hard reload: the first acts, not the second.
+  vi.mocked(ipc.workspaceReconnect).mockResolvedValueOnce(info);
+  expect(fire(document.body, keyEvent({ key: "R", code: "KeyR", ctrlKey: true, shiftKey: true }))).toBe(true);
+  expect(ipc.workspaceReconnect).toHaveBeenCalledWith("w1");
+  expect(await screen.findByText("table data in w1")).toBeInTheDocument();
+});
+
 test("Ctrl+Shift+R reconnects a connected workspace in place, tabs kept (#123)", async () => {
   const user = userEvent.setup();
   render(<App />);
@@ -253,14 +391,34 @@ test("a reconnect that meets a changed host key shows the warning, not the bare 
 test("a reconnect whose secret is gone runs the connect flow, which asks for it (#123)", async () => {
   const user = await connectedApp();
   vi.mocked(ipc.workspaceReconnect).mockRejectedValueOnce(passwordRequired);
-  vi.mocked(ipc.workspaceOpen).mockRejectedValueOnce(passwordRequired).mockResolvedValueOnce({ ...info, workspaceId: "w2" });
+  vi.mocked(ipc.workspaceOpen).mockResolvedValueOnce({ ...info, workspaceId: "w2" });
   await user.keyboard("{Control>}{Shift>}r{/Shift}{/Control}");
+  // The flow starts at the prompt: no attempt without the secret first (#597).
   const prompt = await screen.findByRole("dialog", { name: strings.secretPrompt.password.title });
+  expect(ipc.workspaceOpen).toHaveBeenCalledTimes(1);
   await user.type(within(prompt).getByLabelText(strings.secretPrompt.password.label), "pw");
   await user.click(within(prompt).getByRole("button", { name: strings.secretPrompt.ok }));
   expect(await screen.findByText("table data in w2")).toBeInTheDocument();
   expect(ipc.workspaceOpen).toHaveBeenLastCalledWith("c1", "pw", null, null);
+  expect(ipc.workspaceOpen).toHaveBeenCalledTimes(2);
   expect(screen.queryByText(passwordRequired.message)).toBeNull();
+});
+
+test("a reconnect refused by the server asks for the password at once: the refused one is not tried again (#597)", async () => {
+  const user = await connectedApp();
+  const refused = { kind: "auth", message: 'password authentication failed for user "app"' };
+  vi.mocked(ipc.workspaceReconnect).mockRejectedValueOnce(refused);
+  vi.mocked(ipc.workspaceOpen).mockResolvedValueOnce({ ...info, workspaceId: "w2" });
+  await user.keyboard("{Control>}{Shift>}r{/Shift}{/Control}");
+  const prompt = await screen.findByRole("dialog", { name: strings.secretPrompt.password.title });
+  expect(within(prompt).getByText(refused.message)).toBeInTheDocument();
+  // Only the first open of the test ran: no automatic login with the refused password.
+  expect(ipc.workspaceOpen).toHaveBeenCalledTimes(1);
+  await user.type(within(prompt).getByLabelText(strings.secretPrompt.password.label), "new-pw");
+  await user.click(within(prompt).getByRole("button", { name: strings.secretPrompt.ok }));
+  expect(await screen.findByText("table data in w2")).toBeInTheDocument();
+  expect(ipc.workspaceOpen).toHaveBeenLastCalledWith("c1", "new-pw", null, null);
+  expect(ipc.workspaceOpen).toHaveBeenCalledTimes(2);
 });
 
 test("a restored workspace whose connection was deleted says so and offers Close, not a dead Reconnect", async () => {
@@ -344,6 +502,86 @@ test("a changed SSH host key on a restored connection opened from the list is sh
   ).toBeInTheDocument();
 });
 
+describe("a connection refused for its TLS, opened from the list (#588)", () => {
+  const UNTRUSTED =
+    "The server's certificate is not issued by an authority this computer trusts (it may be self-signed).";
+  const NO_TLS = "The server, or something on the network path, refused an encrypted connection (TLS).";
+  const remote = cfg({ host: "db.example.test", passwordMode: "keyring", ssl: { ...cfg().ssl, mode: "verifyFull" } });
+
+  /** The connection list on screen (the restored workspace stays behind it). */
+  const showList = async () => {
+    vi.mocked(ipc.connectionsList).mockResolvedValue([remote]);
+    const user = userEvent.setup();
+    render(<App />);
+    await screen.findByRole("tab", { name: "users" });
+    await user.click(screen.getByRole("button", { name: strings.connectionsColumn.connections }));
+    return user;
+  };
+
+  test("Connect without verifying saves Require (with the password the save asks for) and opens once more", async () => {
+    const user = await showList();
+    vi.mocked(ipc.workspaceOpen)
+      .mockRejectedValueOnce({ kind: "certificateUntrusted", message: UNTRUSTED })
+      .mockResolvedValueOnce(info);
+    // A weaker mode does not take the stored password along (#597): the save wants it again.
+    vi.mocked(ipc.connectionSave).mockRejectedValueOnce(passwordRequired).mockImplementationOnce(async (c) => c);
+    await user.dblClick(listRow("Prod PG"));
+    const dialog = await screen.findByRole("dialog", { name: strings.tls.certificateTitle });
+    expect(within(dialog).getByText(UNTRUSTED)).toBeInTheDocument();
+    expect(ipc.connectionSave).not.toHaveBeenCalled();
+    await user.click(within(dialog).getByRole("button", { name: strings.tls.connectUnverified }));
+    const prompt = await screen.findByRole("dialog", { name: strings.secretPrompt.password.title });
+    // Asked once, saying why (#597); the answer goes to the save, then to the open.
+    expect(within(prompt).getByText(strings.form.passwordWeakerTls)).toBeInTheDocument();
+    await user.type(within(prompt).getByLabelText(strings.secretPrompt.password.label), "pw");
+    await user.click(within(prompt).getByRole("button", { name: strings.secretPrompt.ok }));
+    expect(await screen.findByText("table data in w1")).toBeInTheDocument();
+    const saves = vi.mocked(ipc.connectionSave).mock.calls;
+    expect(saves).toHaveLength(2);
+    expect(saves[1][0]).toEqual({ ...remote, ssl: { ...remote.ssl, mode: "require" } });
+    expect(saves[1].slice(1)).toEqual(["pw", null]);
+    expect(useConnections.getState().items[0].ssl.mode).toBe("require");
+    expect(ipc.workspaceOpen).toHaveBeenCalledTimes(2);
+    expect(ipc.workspaceOpen).toHaveBeenLastCalledWith("c1", "pw", null, null);
+  });
+
+  test("a server without TLS: Cancel changes nothing; Connect without encryption saves Disable", async () => {
+    const user = await showList();
+    vi.mocked(ipc.workspaceOpen).mockRejectedValueOnce({ kind: "tlsUnavailable", message: NO_TLS });
+    await user.dblClick(listRow("Prod PG"));
+    let dialog = await screen.findByRole("dialog", { name: strings.tls.unavailableTitle });
+    await user.keyboard("{Enter}"); // Cancel has the focus
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(ipc.connectionSave).not.toHaveBeenCalled();
+    expect(ipc.workspaceOpen).toHaveBeenCalledTimes(1);
+
+    vi.mocked(ipc.workspaceOpen)
+      .mockRejectedValueOnce({ kind: "tlsUnavailable", message: NO_TLS })
+      .mockResolvedValueOnce(info);
+    vi.mocked(ipc.connectionSave).mockImplementationOnce(async (c) => c);
+    await user.dblClick(listRow("Prod PG"));
+    dialog = await screen.findByRole("dialog", { name: strings.tls.unavailableTitle });
+    await user.click(within(dialog).getByRole("button", { name: strings.tls.connectUnencrypted }));
+    expect(await screen.findByText("table data in w1")).toBeInTheDocument();
+    expect(vi.mocked(ipc.connectionSave).mock.calls[0][0].ssl.mode).toBe("disable");
+    expect(ipc.workspaceOpen).toHaveBeenCalledTimes(3);
+  });
+
+  test("Provide the CA certificate opens the connection's form with its CA… button focused", async () => {
+    const user = await showList();
+    vi.mocked(ipc.workspaceOpen).mockRejectedValueOnce({ kind: "certificateUntrusted", message: UNTRUSTED });
+    await user.dblClick(listRow("Prod PG"));
+    const dialog = await screen.findByRole("dialog", { name: strings.tls.certificateTitle });
+    await user.click(within(dialog).getByRole("button", { name: strings.tls.provideCa }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: strings.ssl.browseFor(strings.ssl.caFile) })).toHaveFocus(),
+    );
+    expect((screen.getByLabelText("SSL mode") as HTMLSelectElement).value).toBe("verifyFull");
+    expect(ipc.connectionSave).not.toHaveBeenCalled();
+    expect(ipc.workspaceOpen).toHaveBeenCalledTimes(1);
+  });
+});
+
 test("prod_title_kept: no environment banner, the pill badge and the window title say PROD", async () => {
   vi.mocked(ipc.windowSetTitle).mockResolvedValue(undefined);
   render(<App />);
@@ -404,29 +642,29 @@ test("SQL Server is offered only when the backend says its experimental flag is 
     await screen.findByLabelText(strings.form.driver);
     return unmount;
   };
-  // The flags not read yet (the mock answers nothing): the stable engines only.
+  // The flags not read yet (the mock answers nothing): the stable engines only (MongoDB is one, #76).
   let close = await openForm();
-  expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite"]);
+  expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "mongoDb"]);
   close();
   // Off, with another experimental engine on.
-  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true, sqlserver: false, redis: false, clickhouse: false });
+  vi.mocked(ipc.appFlags).mockResolvedValue({ sqlserver: false, redis: false, clickhouse: false });
   close = await openForm();
   await waitFor(() => expect(drivers()).toContain("mongoDb"));
   expect(drivers()).not.toContain("sqlServer");
   close();
   // A backend that does not know the flag yet answers without it: off.
-  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, redis: false } as never);
+  vi.mocked(ipc.appFlags).mockResolvedValue({ redis: false } as never);
   close = await openForm();
-  expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite"]);
+  expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "mongoDb"]);
   close();
   // A failed read leaves it off.
   vi.mocked(ipc.appFlags).mockRejectedValue({ kind: "io", message: "no backend" });
   close = await openForm();
-  expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite"]);
+  expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "mongoDb"]);
   close();
-  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, sqlserver: true, redis: false, clickhouse: false });
+  vi.mocked(ipc.appFlags).mockResolvedValue({ sqlserver: true, redis: false, clickhouse: false });
   await openForm();
-  await waitFor(() => expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer"]));
+  await waitFor(() => expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "sqlServer", "mongoDb"]));
   // And its URL is taken by Import from URL… (off, the dialog refuses it: UrlImportDialog.test.tsx).
   await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
   const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
@@ -435,7 +673,7 @@ test("SQL Server is offered only when the backend says its experimental flag is 
   expect(within(dialog).getByRole("button", { name: strings.url.open })).toBeEnabled();
 });
 
-test("the experimental flags come from the backend: MongoDB is offered only when it is on (#70)", async () => {
+test("mongo_visible_without_flag: MongoDB is offered in every build, before the flags arrive, without them, on a failed read (#76)", async () => {
   const user = userEvent.setup();
   vi.mocked(ipc.sessionLoad).mockResolvedValue(null);
   const drivers = () =>
@@ -443,9 +681,22 @@ test("the experimental flags come from the backend: MongoDB is offered only when
   const { unmount } = render(<App />);
   await screen.findByRole("option", { name: "Prod PG" });
   await user.keyboard("{Control>}n{/Control}");
-  expect(drivers()).not.toContain("mongoDb");
+  expect(drivers()).toContain("mongoDb");
   unmount();
-  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true, sqlserver: false, redis: false, clickhouse: false });
+  vi.mocked(ipc.appFlags).mockRejectedValue({ kind: "io", message: "no flags" });
+  const failed = render(<App />);
+  await screen.findByRole("option", { name: "Prod PG" });
+  await waitFor(() => expect(ipc.appFlags).toHaveBeenCalled());
+  await user.keyboard("{Control>}n{/Control}");
+  expect(drivers()).toContain("mongoDb");
+  // Its URI is taken by Import from URL… with every experimental flag off.
+  await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
+  const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
+  await user.type(within(dialog).getByLabelText(strings.url.label), "mongodb://app@db.example.com/shop");
+  expect(within(dialog).queryByRole("alert")).toBeNull();
+  expect(within(dialog).getByRole("button", { name: strings.url.open })).toBeEnabled();
+  failed.unmount();
+  vi.mocked(ipc.appFlags).mockResolvedValue({ sqlserver: false, redis: false, clickhouse: false });
   render(<App />);
   await screen.findByRole("option", { name: "Prod PG" });
   await waitFor(() => expect(ipc.appFlags).toHaveBeenCalled());
@@ -468,8 +719,8 @@ test("Redis is offered only when the backend says its experimental flag is on; o
   // No answer, an answer without the flag, the other flags alone, a failed read: no Redis anywhere.
   const off: (() => void)[] = [
     () => {},
-    () => vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, sqlserver: false, redis: false, clickhouse: false }),
-    () => vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: true, sqlserver: true, redis: false, clickhouse: false }),
+    () => vi.mocked(ipc.appFlags).mockResolvedValue({ sqlserver: false, redis: false, clickhouse: false }),
+    () => vi.mocked(ipc.appFlags).mockResolvedValue({ sqlserver: true, redis: false, clickhouse: false }),
     () => vi.mocked(ipc.appFlags).mockRejectedValue({ kind: "io", message: "no flags" }),
   ];
   for (const [i, arrange] of off.entries()) {
@@ -486,10 +737,52 @@ test("Redis is offered only when the backend says its experimental flag is on; o
     unmount();
     vi.mocked(ipc.appFlags).mockClear();
   }
-  vi.mocked(ipc.appFlags).mockResolvedValue({ mongodb: false, sqlserver: false, redis: true, clickhouse: false });
+  vi.mocked(ipc.appFlags).mockResolvedValue({ sqlserver: false, redis: true, clickhouse: false });
   await openForm();
   await waitFor(() => expect(drivers()).toContain("redis"));
-  expect(drivers()).not.toContain("mongoDb");
+  expect(drivers()).toContain("mongoDb");
+});
+
+test("ClickHouse is offered only when the backend says its experimental flag is on; off before it answers and on a failed read", async () => {
+  const user = userEvent.setup();
+  vi.mocked(ipc.sessionLoad).mockResolvedValue(null);
+  const drivers = () =>
+    [...(screen.getByLabelText(strings.form.driver) as HTMLSelectElement).options].map((o) => o.value);
+  const openForm = async () => {
+    const view = render(<App />);
+    await screen.findByRole("option", { name: "Prod PG" });
+    await waitFor(() => expect(ipc.appFlags).toHaveBeenCalled());
+    await user.keyboard("{Control>}n{/Control}");
+    return view;
+  };
+  // No answer yet, an answer without the flag, the other flags alone, a failed read: no ClickHouse anywhere.
+  const off: (() => void)[] = [
+    () => {},
+    () => vi.mocked(ipc.appFlags).mockResolvedValue({ redis: false, sqlserver: false } as never),
+    () => vi.mocked(ipc.appFlags).mockResolvedValue({ sqlserver: true, redis: true, clickhouse: false }),
+    () => vi.mocked(ipc.appFlags).mockRejectedValue({ kind: "io", message: "no flags" }),
+  ];
+  for (const [i, arrange] of off.entries()) {
+    arrange();
+    const { unmount } = await openForm();
+    expect(drivers(), `${i}`).not.toContain("clickHouse");
+    expect(document.body.textContent, `${i}`).not.toMatch(/clickhouse/i);
+    await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
+    const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
+    await user.type(within(dialog).getByLabelText(strings.url.label), "clickhouse://localhost");
+    expect(within(dialog).getByRole("alert"), `${i}`).toHaveTextContent(strings.url.invalid);
+    expect(document.body.textContent, `${i}`).not.toMatch(/clickhouse/i);
+    unmount();
+    vi.mocked(ipc.appFlags).mockClear();
+  }
+  vi.mocked(ipc.appFlags).mockResolvedValue({ sqlserver: false, redis: false, clickhouse: true });
+  await openForm();
+  await waitFor(() => expect(drivers()).toEqual(["postgres", "mySql", "mariaDb", "sqlite", "clickHouse", "mongoDb"]));
+  await user.click(screen.getByRole("button", { name: strings.form.importUrl }));
+  const dialog = screen.getByRole("dialog", { name: strings.url.dialogTitle });
+  await user.type(within(dialog).getByLabelText(strings.url.label), "clickhouse://analyst@ch.example.com/events");
+  expect(within(dialog).queryByRole("alert")).toBeNull();
+  expect(within(dialog).getByRole("button", { name: strings.url.open })).toBeEnabled();
 });
 
 test("the row menu's Edit… opens the connection's form; Create connection… a new one", async () => {

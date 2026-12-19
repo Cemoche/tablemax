@@ -222,6 +222,18 @@ test("a workspace notice is shown until dismissed", async () => {
   expect(useWorkspaces.getState().workspaces[0].notice).toBeNull();
 });
 
+test("the workspace notice is announced: its status region exists before the text (#796)", async () => {
+  renderLive({});
+  const regions = screen.getAllByRole("status");
+  const notice = strings.workspace.otherServer(1);
+  act(() => useWorkspaces.setState((s) => ({ workspaces: s.workspaces.map((w) => ({ ...w, notice })) })));
+  const filled = screen.getAllByRole("status").filter((r) => r.textContent === notice);
+  // The element that carries the text was in the DOM, empty, before the text arrived.
+  expect(filled).toHaveLength(1);
+  expect(filled[0]).toHaveAccessibleName(strings.workspace.noticeLabel);
+  expect(regions).toContain(filled[0]);
+});
+
 /** A connection without SQL (e.g. a document database). */
 const NO_SQL: Capabilities = { ...documentCapabilities };
 
@@ -238,6 +250,19 @@ test("with the SQL capabilities the sidebar's new SQL tab button and Mod+T stay"
   expect(tabs()).toHaveLength(1);
   await userEvent.click(screen.getByRole("button", { name: strings.sidebar.newQuery }));
   expect(tabs()).toHaveLength(2);
+});
+
+test("Mod+T and Mod+E on a disconnected workspace open no tab and offer to connect (#371)", () => {
+  for (const code of ["KeyT", "KeyE"]) {
+    renderLive({ status: "disconnected" });
+    const before = tabs().length;
+    useWorkspaces.setState({ queryTabAsk: null, connectRequest: null });
+    press({ code });
+    expect(tabs()).toHaveLength(before);
+    expect(useWorkspaces.getState().queryTabAsk).toEqual({ wsId: "w1", request: {} });
+    expect(useWorkspaces.getState().connectRequest).toBeNull();
+  }
+  useWorkspaces.setState({ queryTabAsk: null });
 });
 
 test("Mod+E opens the SQL editor in a new SQL tab", () => {
@@ -411,6 +436,22 @@ test("without the redis flag a Redis workspace shows nothing of the console: no 
   // The flag arriving (App asks the backend at start) shows the console without a remount.
   act(() => useFlags.setState({ redis: true }));
   expect(screen.getByTestId("console")).toBeInTheDocument();
+});
+
+test("tab_content_error_is_contained: a tab whose content throws (a table tab on a SQL workspace that lost its dialect) shows an error panel with Close tab, not a blank window", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  const tab = { id: "t1", kind: "table" as const, object: { schema: "app", name: "users" }, title: "users", preview: false };
+  // SQL capabilities without a dialect: `sqlDialect` throws while the table tab renders. (A
+  // MongoDB collection no longer does: it has its own tab since Task 7.)
+  renderLive({ dialect: null, kind: "postgres", capabilities: sqlCapabilities("postgres"), tabs: [tab], activeTabId: "t1", mru: ["t1"] });
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent(strings.workspace.tabFailed);
+  expect(alert).toHaveTextContent("SQL component on a connection without SQL");
+  // The window around the tab is still drawn.
+  expect(screen.getByRole("tablist", { name: strings.workspace.tabsLabel })).toBeInTheDocument();
+  await userEvent.click(screen.getByRole("button", { name: strings.workspace.tabFailedClose }));
+  expect(tabs()).toEqual([]);
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 
 test("key_value_table_tab_renders_key_tab: the table tab of a key-value workspace is the key's tab, before any dialect; no other workspace shows it", async () => {
@@ -603,4 +644,9 @@ test("diagram_tab_renders_its_content", async () => {
   expect(screen.getByRole("button", { name: strings.session.reconnect })).toBeInTheDocument();
   expect(screen.queryByText(d.reading)).toBeNull();
   expect(ipc.sqlSessionOpen).not.toHaveBeenCalled();
+});
+
+test("status_connecting_message_is_a_status_region", () => {
+  render(<WorkspaceView workspace={{ ...workspace, status: "connecting", tabs: [], activeTabId: null, mru: [] }} />);
+  expect(screen.getByText(strings.session.connecting)).toHaveAttribute("role", "status");
 });

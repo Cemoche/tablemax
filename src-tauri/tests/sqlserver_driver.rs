@@ -13,7 +13,7 @@
 //!   everywhere.
 mod common;
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use common::{mssql_params, mssql_reader_url, mssql_urls, ssl};
@@ -33,6 +33,13 @@ use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 const DB: &str = "tablemax_test";
 /// The password of the logins the tests create (fake, documented with the others).
 const TEST_PASSWORD: &str = "Tablemax-test-1";
+
+/// The catalog of the test server is shared by the tests of this file, which run at the
+/// same time: `catalog_reads_do_not_wait_forever_on_a_lock` holds an uncommitted
+/// `CREATE TABLE` (its catalog rows locked), and a browse of another test would then end
+/// in its lock timeout (error 1222). That test takes this lock for writing, every test
+/// that browses and expects rows takes it for reading.
+static CATALOG: LazyLock<tokio::sync::RwLock<()>> = LazyLock::new(Default::default);
 
 async fn connect(p: &ConnectParams) -> AppResult<Arc<SqlServerSession>> {
     sqlserver::connect(p).await
@@ -162,6 +169,7 @@ async fn connects_and_reports_version() {
 #[tokio::test]
 async fn lists_databases_schemas_and_objects() {
     let Some(urls) = mssql_urls() else { return };
+    let _catalog = CATALOG.read().await;
     for url in &urls {
         let s = connect(&mssql_params(url, ssl(SslMode::Require, None)))
             .await
@@ -214,6 +222,7 @@ async fn lists_databases_schemas_and_objects() {
 #[tokio::test]
 async fn restricted_login_lists_accessible_databases() {
     let Some(_) = mssql_urls() else { return };
+    let _catalog = CATALOG.read().await;
     let Some(reader) = mssql_reader_url() else { return };
     let s = connect(&mssql_params(&reader, ssl(SslMode::Require, None)))
         .await
@@ -238,6 +247,7 @@ async fn restricted_login_lists_accessible_databases() {
 #[tokio::test]
 async fn login_without_view_any_database_gets_a_partial_list() {
     let Some(urls) = mssql_urls() else { return };
+    let _catalog = CATALOG.read().await;
     let login = format!("t_{}", unique());
     let mut admin = raw(&urls[0], "master").await;
     run(
@@ -277,6 +287,7 @@ async fn login_without_view_any_database_gets_a_partial_list() {
 #[tokio::test]
 async fn tls_modes() {
     let Some(urls) = mssql_urls() else { return };
+    let _catalog = CATALOG.read().await;
     for url in &urls {
         for (mode, ca) in [
             (SslMode::Disable, None),
@@ -388,6 +399,7 @@ async fn ca_file_with_two_certificates_is_explained() {
 #[tokio::test]
 async fn through_ssh_tunnel() {
     let Some(_) = mssql_urls() else { return };
+    let _catalog = CATALOG.read().await;
     let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
     cmd.args(["ssh_tunnel_child", "--exact", "--ignored", "--nocapture"]);
     let out = cmd.output().unwrap();
@@ -417,6 +429,7 @@ async fn ssh_tunnel_child() {
         port,
         user: "tunnel".into(),
         auth: SshAuthMaterial::Password("tunnel-pass".into()),
+        host_keys: Default::default(),
     };
     let dir = tempfile::tempdir().unwrap();
     let policy = |accept| HostKeyPolicy {
@@ -526,6 +539,7 @@ async fn session_options_match_odbc_defaults() {
 #[tokio::test]
 async fn catalog_lock_timeout_stays_in_the_statement() {
     let Some(urls) = mssql_urls() else { return };
+    let _catalog = CATALOG.read().await;
     let s = connect(&mssql_params(&urls[0], ssl(SslMode::Require, None)))
         .await
         .unwrap();
@@ -546,6 +560,7 @@ async fn catalog_lock_timeout_stays_in_the_statement() {
 #[tokio::test]
 async fn catalog_reads_do_not_wait_forever_on_a_lock() {
     let Some(urls) = mssql_urls() else { return };
+    let _catalog = CATALOG.write().await;
     let schema = format!("t_{}", unique());
     let mut admin = raw(&urls[0], DB).await;
     run(&mut admin, &format!("CREATE SCHEMA {}", q(&schema))).await;
@@ -587,6 +602,7 @@ async fn catalog_reads_do_not_wait_forever_on_a_lock() {
 #[tokio::test]
 async fn odd_names_are_data() {
     let Some(urls) = mssql_urls() else { return };
+    let _catalog = CATALOG.read().await;
     let r = unique();
     let odd_schema = format!("t_{r}]x'y\"z\nw");
     let long_schema = format!("t_{r}{}", "s".repeat(128 - 2 - 32));
@@ -671,6 +687,7 @@ async fn odd_names_are_data() {
 #[tokio::test]
 async fn offline_and_single_user_databases_do_not_hang_the_list() {
     let Some(urls) = mssql_urls() else { return };
+    let _catalog = CATALOG.read().await;
     let r = unique();
     let offline = format!("t_off_{r}");
     let single = format!("t_single_{r}");

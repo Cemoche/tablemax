@@ -6,7 +6,7 @@
 use rusqlite::params;
 use serde::Serialize;
 
-use crate::error::{AppError, AppResult, ErrorKind};
+use crate::error::{AppError, AppResult};
 use crate::store::ConnectionStore;
 
 /// Entries kept per connection; the oldest are deleted beyond it.
@@ -36,8 +36,9 @@ pub struct NewHistoryEntry {
     pub error: Option<String>,
 }
 
-fn db_err(e: impl std::fmt::Display) -> AppError {
-    AppError::new(ErrorKind::Io, format!("history: {e}"))
+/// A refused write (read-only data folder, full disk: #593) is said plainly.
+fn db_err<E: std::fmt::Display + 'static>(e: E) -> AppError {
+    crate::store::data_folder::store_error("history", e)
 }
 
 /// Milliseconds since the Unix epoch, now.
@@ -78,7 +79,7 @@ pub fn record_many(
         return Ok(());
     }
     store.with_conn(|conn| {
-        let tx = conn.unchecked_transaction().map_err(db_err)?;
+        let tx = ConnectionStore::write_tx(conn)?;
         let mut touched: Vec<&str> = Vec::new();
         for e in &entries {
             if only_existing {
@@ -203,4 +204,49 @@ pub fn clear(store: &ConnectionStore, connection_id: &str) -> AppResult<()> {
         .map_err(db_err)?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(sql: &str) -> NewHistoryEntry {
+        NewHistoryEntry {
+            connection_id: "c".into(),
+            sql: sql.into(),
+            executed_at: 1,
+            elapsed_ms: None,
+            rows: None,
+            error: None,
+        }
+    }
+
+    fn rows(store: &ConnectionStore) -> i64 {
+        store
+            .with_conn(|c| {
+                c.query_row("SELECT COUNT(*) FROM query_history", [], |r| r.get(0))
+                    .map_err(db_err)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_failing_entry_undoes_the_ones_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ConnectionStore::open(&dir.path().join("app.db")).unwrap();
+        store
+            .with_conn(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER no_boom BEFORE INSERT ON query_history WHEN NEW.sql = 'boom'
+                     BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+                )
+                .map_err(db_err)
+            })
+            .unwrap();
+        let err = record_many(&store, vec![entry("select 1"), entry("boom")], false);
+        assert!(err.is_err());
+        assert_eq!(rows(&store), 0, "the first insert was rolled back");
+        record_many(&store, vec![entry("select 1"), entry("select 2")], false).unwrap();
+        assert_eq!(rows(&store), 2);
+    }
 }

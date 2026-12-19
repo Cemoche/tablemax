@@ -14,9 +14,11 @@ built and smoke-tested by `.github/workflows/release.yml`:
 | [Windows](#windows) 10 (version 1809 or later) and 11, x64 | `TableMax_<version>_x64-setup.exe` (releases after 0.1.0) |
 | [Linux](#linux) x86_64: Ubuntu 22.04, Debian 12 and newer | `TableMax_<version>_amd64.deb` |
 | [Linux](#linux) x86_64: other distributions | `TableMax_<version>_amd64.AppImage` |
-| macOS | not available yet ([#20](https://github.com/Cemoche/tablemax/issues/20)) |
+| [macOS](#macos) 13.3 or later, Apple Silicon and Intel (experimental) | `TableMax_<version>_universal.dmg` (releases after 0.1.0) |
 
-Each release also has `SHA256SUMS`, the SHA-256 of every package, to check a download.
+Each release also has `SHA256SUMS`, the SHA-256 of every package, to check a download:
+`sha256sum -c SHA256SUMS --ignore-missing` on Linux, `shasum -a 256 -c SHA256SUMS --ignore-missing`
+on macOS, `Get-FileHash` on Windows (below).
 
 ### Windows
 
@@ -67,6 +69,61 @@ TableMax → Uninstall. What stays behind:
   connections in TableMax before uninstalling, or remove the entries ending in
   `.dev.tablemax.app` by hand in the Credential Manager.
 
+### macOS
+
+**Experimental.** `TableMax_<version>_universal.dmg` holds one app for Apple Silicon and Intel
+Macs, for **macOS 13.3 or later**. It has been checked by automated tests only (on macOS 15
+and 26 runners), not yet by a person on a real Mac.
+
+**The app is signed ad hoc and not notarised.** TableMax has no Apple Developer ID, so macOS
+cannot check who made it, and refuses its first launch. Check the file first, then get past
+that refusal once.
+
+1. Download the DMG and `SHA256SUMS` from the same release.
+2. Check the download. In Terminal, in the folder of the two files (`cd ~/Downloads`):
+
+   ```bash
+   shasum -a 256 -c SHA256SUMS --ignore-missing
+   ```
+
+   It must print `TableMax_<version>_universal.dmg: OK` (macOS has no `sha256sum`). `FAILED`
+   or an error: delete the file and download it again, from the Releases page only. `OK`
+   means that the file is the one published on that page, complete and unchanged; it is not
+   a signature and does not say who built it.
+3. Open the DMG and drag TableMax onto Applications **first**, then eject the DMG and start
+   TableMax from Applications. Started from the DMG window or from Downloads, macOS runs it
+   from a read-only temporary copy.
+4. macOS refuses the first launch with a message that Apple could not check TableMax for
+   malware. Close the message (**Done** or **OK**); never choose **Move to Trash**. Then:
+   - **macOS 13 Ventura and 14 Sonoma**: in Finder ▸ Applications, Control-click TableMax ▸
+     **Open**, then **Open** in the dialog. Or System Settings ▸ Privacy & Security ▸
+     **Open Anyway**.
+   - **macOS 15 Sequoia and later**: Control-click no longer helps. After that one refused
+     launch, open System Settings ▸ Privacy & Security; in its Security section, next to the
+     line about TableMax, choose **Open Anyway**, enter your login password, then **Open**.
+
+   From then on TableMax opens without a question. A Mac managed by an organisation may hide
+   **Open Anyway**: ask its administrator.
+
+   A fallback, when Open Anyway is not available: in Terminal,
+   `xattr -dr com.apple.quarantine /Applications/TableMax.app`, then open TableMax. Only for a
+   DMG you downloaded from the Releases page and checked against SHA256SUMS: this skips
+   Apple's malware check for TableMax only. Prefer Open Anyway.
+
+Where things are:
+
+- App data (connections, `settings.json`, the app's `known_hosts`, saved queries):
+  `~/Library/Application Support/io.github.cemoche.tablemax/`.
+- Saved passwords: the login Keychain, service `dev.tablemax.app` (search for it in Keychain
+  Access). Deleting a connection in TableMax deletes its passwords.
+- **After each update, macOS asks again** whether TableMax may use each saved password:
+  enter your login password and choose **Always Allow**. The passwords are kept, not lost:
+  with an ad hoc signature every new build is another app for the Keychain.
+
+Uninstall: quit TableMax and drag it from Applications to the Bin. Your data and your saved
+passwords stay, so that a reinstall finds your connections; to remove them too, delete the
+folder above and the `dev.tablemax.app` entries in Keychain Access.
+
 ### Linux
 
 The Linux packages are built on Ubuntu 22.04, so they run on **Ubuntu 22.04, Debian 12 and
@@ -85,6 +142,75 @@ newer** (glibc 2.35), and each release is smoke-tested on Ubuntu 24.04.
   or dark Adwaita theme from the desktop's `color-scheme` setting, and the app's "System"
   theme follows that; `APPIMAGE_GTK_THEME=Adwaita:dark` forces dark.
 - Check a download: `sha256sum -c SHA256SUMS --ignore-missing`.
+
+### Updates
+
+TableMax can look for a new version, download it and install it. **It never does so without
+you:** by default it makes no request at all until you agree.
+
+**What leaves your machine.** A check is one `GET` of a public file,
+`https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json`, which every
+release updates, beta or stable: betas get updates too, and a beta is offered to a stable
+install when it is newer ([the update feed](#cutting-a-release-maintainers)). The address is the
+same for everyone, with no query and no cookie. The request carries two headers,
+`User-Agent: tauri-plugin-updater/<version>` (the version of the updater library, not of
+TableMax) and `Accept`; it carries neither TableMax's version, nor your system, nor any
+identifier: the comparison of versions is done on your machine. GitHub sees your IP address
+and that user agent, as for any download. Nothing about your connections, databases or queries
+is ever sent. The request comes from the Rust side of the app, never from the window. Only
+when you press **Install Update** does a second `GET` fetch the package named in that file
+(a file of the same release on `github.com`, over HTTPS).
+
+**When.** The setting is in Settings → General → Updates.
+
+- **Ask** (the default): nothing is requested on its own. At the second launch, TableMax asks
+  once, "Check for updates automatically?", and says what is sent. **Check Automatically**
+  switches to Auto, **Don't Check** to Off. Closing the question with Escape answers nothing:
+  it is asked again at the next launch, and until you answer no automatic request is made.
+- **Auto** (the checkbox "Check for updates automatically"): 15 seconds after the launch, then
+  at most once every 24 hours, counted from the last attempt (a failed one included).
+- **Off**: never.
+- **Check Now** (Settings → General → Updates; "Check for Updates…" in the command palette
+  and, on macOS, in the TableMax menu) always makes a check, whatever the setting.
+
+**Installing.** An available version opens a dialog with its version, release notes (shown as
+plain text) and three choices: **Skip This Version**, **Remind Me Later** and **Install
+Update**. The download shows its progress and can be cancelled; it is stopped if the file is
+larger than 200 MiB or takes longer than 30 minutes. When it is done, **Restart to Update**
+installs it. **Nothing restarts without that click.** If tabs have unsaved changes, a query is
+running, an SQL tab holds a session (an open transaction in it would be rolled back) or an
+export or import is running, TableMax says so first and waits for your answer; it saves your open tabs before it restarts.
+
+**Why you can trust the file.** Every update file is signed by the project (minisign) with a
+key that is never in the repository and that only the release job can use. TableMax checks the
+signature against the public key built into the app when the download ends and again just
+before installing, and installs nothing that does not match. A version that is not newer than
+the running one is never offered, and a package whose signature does not carry the version the
+manifest announces is refused, so an old signed package cannot be replayed. These signatures
+are not code signatures: Windows and macOS do not see them (see
+[Windows](#windows) and [macOS](#macos) for what they say about the installer and the app).
+
+**By system.**
+
+- **Windows**: the installer runs in passive mode (a progress bar, no questions), still for
+  your user only, without administrator rights. It closes TableMax and starts it again when it
+  is done.
+- **macOS**: TableMax cannot replace itself while it runs from a disk image or from the
+  temporary read-only location macOS uses for a freshly downloaded app: it says "Move TableMax
+  to the Applications folder to update it". After each update macOS asks again for access to each saved
+  password (the app is signed ad hoc): see [macOS](#macos).
+- **Linux, AppImage**: the AppImage file is replaced in place, so the file and its folder must
+  be writable; otherwise the dialog says that TableMax cannot replace it.
+- **Linux, `.deb`**: TableMax tells you that a new version exists and shows its release page
+  with a **Copy Download Link** button; it does not install anything. A `.deb` is owned by
+  `apt`, and installing one behind its back with `dpkg` does not resolve dependencies and can
+  leave the package half configured; an apt repository, which would update it, is planned.
+- A development build, an `.rpm` or an MSI cannot update itself: the dialog says why.
+
+**The first version that has this feature must be installed by hand.** An older TableMax has
+no updater and cannot update itself to it: download the package of that version from the
+[Releases page](https://github.com/Cemoche/tablemax/releases) once; later versions come
+through the dialog.
 
 ### Build the packages yourself
 
@@ -116,23 +242,111 @@ against the new CLI and that line is updated.
 With Claude Code: **`/release [version]`** (or "make a release") runs the steps below, proposes
 the version from the commits since the last tag, and asks before pushing the tag. By hand:
 
-1. `bash scripts/release-bump.sh <version>` sets the version in `package.json`,
-   `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock`; commit it
-   through a normal issue and PR (that PR also runs the Release build and smoke tests).
-2. Once it is merged: `git tag -a v<version> origin/main -m "TableMax <version>" && git push origin v<version>`
+1. Choose the version. After a pre-release `X.Y.Z-beta.N`, the stable release is `X.Y.(Z+1)`
+   (or higher), never `X.Y.Z`: dpkg ranks `0.2.0-beta.1` above `0.2.0`
+   (`dpkg --compare-versions 0.2.0-beta.1 gt 0.2.0` is true), so apt would not upgrade a beta
+   install to a `0.2.0` `.deb`. `release-bump.sh` refuses a stable `X.Y.Z` once a `vX.Y.Z-*`
+   tag exists (run `git fetch origin --tags` first), and so does the Release workflow on the
+   tag (`scripts/release-check-order.sh`).
+2. `bash scripts/release-bump.sh <version>` sets the version in `package.json`,
+   `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml` and `src-tauri/Cargo.lock`. In the same
+   change, write the release notes `docs/release-notes/<version>.md`: what users get, in
+   English, and only what the default build **shows**; never a feature behind an
+   experimental flag or a switched-off capability (the rule and the "do not announce" list:
+   [docs/release-notes/README.md](docs/release-notes/README.md)).
+   `bash scripts/release-notes.sh body <version>` prints the release text as it will be
+   published. Commit both through a normal issue and PR (that PR also runs the Release build
+   and smoke tests).
+3. Once it is merged, before tagging: the exact commit to tag needs a green **CI** run, a
+   green **Portability** run and a green **Frontend on Windows** run. A run on `main` is
+   cancelled while queued when a newer push supersedes it, so check that commit's own runs,
+   not the PR's: `gh run list --commit <sha> --workflow ci.yml` (and `--workflow
+   portability.yml`, `--workflow frontend-windows.yml`) must show a `success`. Cancelled or missing: re-run it on that commit (`gh run rerun <run id>`) and
+   wait for green.
+4. Before the tag, list what it will publish: the five packages (`.deb`, AppImage, the
+   **unsigned** Windows installer, the macOS DMG: **macOS experimental, unsigned**, i.e. signed
+   ad hoc and not notarised, and the macOS update archive `TableMax_<version>_universal.app.tar.gz`),
+   the update manifest `latest.json` and `SHA256SUMS`. Then
+   `git tag -a v<version> <sha> -m "TableMax <version>" && git push origin v<version>`
    (`v<version>-beta.1` and the like make a prerelease).
-3. The Release workflow checks that the tag matches the three versions, builds on Ubuntu
-   22.04 and on Windows, smoke-tests the packages (Ubuntu 24.04; the installer on Windows
-   Server 2022 and 2025: install, start, close, uninstall) and, when every smoke test passed,
-   publishes the GitHub Release with the `.deb`, the AppImage, the Windows installer,
-   `SHA256SUMS` (the three of them) and generated notes. It takes about 20 minutes.
-   A failed run publishes nothing: fix, delete the tag, tag again. Then check the published
-   files: `gh release download v<version>` and `sha256sum -c SHA256SUMS` (three `OK` lines).
+5. The Release workflow checks, in its first minute, that the tag matches the four version
+   files, that the version has release notes and that no pre-release of it was tagged if it is
+   a stable version; builds on Ubuntu 22.04, on Windows and on macOS (universal),
+   smoke-tests the packages (Ubuntu 24.04; the installer on Windows Server 2022 and 2025:
+   install, start, close, uninstall; the DMG on an Apple Silicon and an Intel macOS runner:
+   mount, signature and architectures checked, start, quit) and, when every smoke test
+   passed **and the owner approved the deployment** (below), signs the update files, checks the signatures against the public key of
+   `src-tauri/tauri.conf.json`, writes `latest.json` and publishes the GitHub Release with the
+   `.deb`, the AppImage, the Windows installer, the DMG, the update archive, `latest.json`,
+   `SHA256SUMS` (the six of them) and, as its text, the install and checksum notes followed
+   by `docs/release-notes/<version>.md` (no generated list of PR titles). The release is
+   created as a draft and made public once every file is uploaded. It takes about
+   35 minutes (the macOS build is the longest). A failed run publishes nothing (at most a
+   draft: delete it): fix, delete the tag, tag again. Then check the published files:
+   `gh release download v<version>` and `sha256sum -c SHA256SUMS` (six `OK` lines), and
+   `curl -sL https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json | jq -r .version`
+   (its version, beta or stable, unless a higher version was already published: the feed never
+   goes backward).
 
-The Windows installer is published **unsigned**: there is no code-signing certificate, the
-workflow uses no secret besides its job token, and no update signature or update manifest
-is made yet. The release notes say so and give the SmartScreen steps and the checksum check
-of [Download › Windows](#windows); read them on the published release.
+   **The sign job waits for the owner's approval.** It runs in the GitHub environment
+   `release`, which holds the update key and has a required reviewer (the owner, with no
+   administrator bypass); the publish job runs only after it. Once the smoke tests are green
+   the run stops at "Waiting": the owner opens Actions → the run → **Review deployments**,
+   ticks `release` and chooses **Approve and deploy**. Until then nothing is signed or
+   published; the tags `v*` are also covered by a ruleset that restricts creating, updating
+   and deleting them (administrators can bypass it). `/release` checks both settings before
+   it tags.
+
+**The update feed.** `latest.json` is what installed apps will read (tauri-plugin-updater,
+endpoint `https://github.com/Cemoche/tablemax/releases/download/update-feed/latest.json` in
+`src-tauri/tauri.conf.json`; what the app does with it is described in
+[Download › Updates](#updates)). GitHub's
+`releases/latest/` never points at a pre-release, so the feed has a fixed home instead: the
+release `update-feed` (a pre-release itself, holding `latest.json` only), to which the job
+`update-feed`, after `publish`, copies the new `latest.json` from the public versioned release
+(`scripts/release-update-feed.sh`; re-runnable on its own with "Re-run failed jobs"; the pull
+request dry run says what it would upload). Keep the repository setting "immutable releases"
+off: it would forbid replacing that asset. Every
+release updates it, beta or stable, but never backward: a version lower than the feed's (a
+0.2.x patch after 0.3.0) leaves it alone. Its tag is outside the `v*` tag rules; the feed is
+trusted for nothing but the version it announces: the app downloads packages only from
+`releases/download/v<version>/` (`package_url_allowed`), installs them only with the owner's
+signature for that version (`requireSignedVersion`) and never offers a lower version, so a
+tampered feed can stop updates (deleting it, or announcing a version that does not exist) but
+cannot install anything. For each platform it
+gives the URL of the release's file and its signature, made with the updater key
+(`scripts/release-updater.sh`): the AppImage, the `.deb`, the Windows installer and, for both
+Mac architectures, the universal app archive. Its `notes` are
+`docs/release-notes/<version>.md`. An app installs an update only if its signature matches
+the public key it was built with, `plugins.updater.pubkey`.
+
+- The private key and its password are secrets of the GitHub environment **`release`**
+  (`TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`), which only `v*` tags
+  can use, after the reviewer's approval; the owner created the pair once with `pnpm tauri signer generate -w <file>` (a
+  strong password) and keeps a backup of both, off GitHub, in a password manager. The key
+  is never committed, printed or given to a pull request: only the `sign` job, on a tag,
+  gets it. Two of its steps name the secrets, but the key is available to the whole job, so
+  that job runs nothing else than the pinned artifact actions, the repository's scripts and
+  the signer (the prebuilt Tauri CLI, pinned by version and SHA-256 in
+  `scripts/release-signer.sh`): no Node, no pnpm, no project dependency, no apt package. It
+  hands on the four signatures only, which `publish` checks with minisign against the
+  committed public key before anything is public. If the secrets are missing, `sign` stops at
+  "The updater signing key is there" and nothing is published; set them with
+  `gh secret set TAURI_SIGNING_PRIVATE_KEY --env release --repo Cemoche/tablemax < <key file>`
+  and `gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD --env release --repo Cemoche/tablemax`.
+- Losing the private key means installed apps can no longer be updated (they would need a
+  manual install of a build with a new public key); a leaked key means rotating it the same
+  way. Changing `plugins.updater.pubkey` is that rotation: never do it to make a release pass.
+- Pull requests that touch the release files run `sign-dry-run` and `publish-dry-run`
+  instead: the same two jobs, with a throwaway key made in `sign-dry-run` and no environment, `latest.json` kept as the artifact
+  `tablemax-update-feed-dry-run`, nothing published.
+
+The Windows installer is published **unsigned** and the macOS app **signed ad hoc, not
+notarised**: there is no code-signing certificate and no Apple Developer ID (the updater
+signatures above are not code signatures: Windows and macOS do not see them). The release
+notes say so and give the SmartScreen and Gatekeeper steps and the checksum
+checks of [Download › Windows](#windows) and [Download › macOS](#macos); read them on the
+published release.
 
 Runtime notes (Linux; for Windows see [Download › Windows](#windows)): saving passwords in
 the keyring needs a Secret Service provider
@@ -158,6 +372,13 @@ pnpm test         # frontend tests (vitest)
 pnpm test:rust    # starts test databases, runs cargo tests
 pnpm lint         # tsc (src + configs) + clippy --all-targets
 ```
+
+### Experimental (developers)
+
+Engines and features still in development are switched off in released builds.
+`TABLEMAX_EXPERIMENTAL=<name>[,<name>…]` turns one on for the contributors working on it
+(`src-tauri/src/flags.rs` lists the names). They are unfinished and may break: never use them
+with data you care about.
 
 ## Contributing
 
@@ -187,28 +408,33 @@ open connection, `Ctrl+Shift+K` shows the list again.
   (chain and host name). Optional CA, client certificate and key files. New connections
   default to `verify-full` for remote hosts and `prefer` for local hosts or SSH tunnels.
 - **SSH tunnels**: password, private key (passphrase asked when the key is encrypted) or
-  SSH agent. `~/.ssh/config` aliases are resolved (`HostName`, `User`, `Port`,
+  SSH agent: on Linux and macOS (where launchd provides it) the agent that `SSH_AUTH_SOCK`
+  names; on Windows `SSH_AUTH_SOCK` when it names a pipe, then the OpenSSH agent of Windows
+  (or an agent of yours that uses its pipe, such as 1Password, Bitwarden or KeePassXC), then
+  Pageant (the first one that answers is used, and a missing agent never falls back to a
+  password or a key file). On Windows the program behind an agent pipe is checked before
+  anything is sent to it: it must run as you, an administrator or SYSTEM (Pageant: as you),
+  so another user of the machine cannot pose as your agent. Pageant 0.75 or later is
+  needed: older versions only answer through a window message, which cannot be checked
+  and is not used. A request the agent does not answer within 15 seconds ends the attempt. `~/.ssh/config` aliases are resolved (`HostName`, `User`, `Port`,
   `IdentityFile`). An unknown host key is shown as a `SHA256:…` fingerprint to confirm,
   then saved in the app's `known_hosts`; a changed key blocks the connection. A tunnel does
   not open a forwarding port on your machine for anyone to use: TableMax lets only its
   own connections through it, so that other programs and other users of the machine
   do not get to the database host that way. PostgreSQL uses no local port at all.
-  MySQL and MariaDB use one for the instant each connection is made, and MongoDB keeps
-  one for as long as the connection is open, protected by a secret: on both, a
-  connection is only served when it comes from TableMax's own process. That check is
+  MySQL and MariaDB use one for the instant each connection is made, protected by a
+  secret: a connection is only served when it comes from TableMax's own process. That check is
   tested on Linux, macOS and Windows; through a real SSH server, on Linux only. It
   stops other users of the machine; a program running as you could in theory still get
   one of its own connections accepted (on Linux, by handing TableMax a socket over the
-  session bus), and any local program can slow these connections down.
-- **MongoDB** (experimental, shown only with `TABLEMAX_EXPERIMENTAL=mongodb`): MongoDB
-  4.4 or newer (older servers are refused with an explanation). TLS modes `disable`,
-  `require` and `verify-full`, checked against the bundled Mozilla roots or the CA file
-  (not the system store: a server signed by a company CA needs its CA file). Through an
-  SSH tunnel only one host, without `mongodb+srv://`, `replicaSet` or `verify-full`.
+  session bus), and any local program can slow these connections down. MongoDB keeps
+  such a port open for as long as its tunnel is open, protected the same way; its secret
+  crosses the loopback interface in clear text (readable by a program allowed to capture
+  packets).
 - **Groups**: connections can be filed under a group; groups fold in the connection list.
 - **URLs**: "Copy URL" in the form (never includes the password) and "Import from URL…" in the form
   (`postgresql://`, `mysql://`, `mariadb://`, `sqlite://`; `sslmode`, `ssh`, `ssh-auth`
-  parameters).
+  parameters; `mongodb://` and `mongodb+srv://`, see [MongoDB](#mongodb-read-only)).
 - **Import connections…** (on the connections screen): reads a `.tableplusconnection` file
   with its export password, lists its connections (duplicates of existing ones are
   unchecked) and imports the chosen ones. Exports do not carry SSH key paths, SSL
@@ -408,6 +634,145 @@ last bullet).
   session's client character set is `big5`, `cp932`, `gb18030`, `gbk` or `sjis` (run
   `SET NAMES utf8mb4` to go back).
 
+## MongoDB (read only)
+
+TableMax reads MongoDB 4.4 and newer, 4.4.0 included (checked on a real 4.4.0 server; an older server is refused with a message saying so).
+It writes nothing: no document, index or collection can be created, changed or deleted, and
+the collection tab carries a **Read only** badge.
+
+**Connecting.** Pick the MongoDB driver in the form, or paste a `mongodb://` or
+`mongodb+srv://` URI in **URI**, in **Import from URL…** or in Host: the URI and the fields
+stay in sync, and the password goes to the Password field (then the keyring), never into
+the saved URI. A URI option that holds a secret or that TableMax does not support
+(an authentication mechanism other than SCRAM or PLAIN, `authMechanismProperties`, a client
+certificate, a proxy, `tlsAllowInvalidHostnames`, automatic encryption) makes the import
+impossible and is named; an option it does not use is dropped and named. Authentication: the server's default, SCRAM-SHA-1, SCRAM-SHA-256 or
+LDAP (PLAIN, on `$external`); the auth database is **Auth database**, else the URI's
+database, else `admin`. One host connects directly; an SRV record, several hosts or a
+replica set name discover the replica set. Reads prefer the primary (`primaryPreferred`)
+unless the URI says otherwise.
+
+**TLS.** Three modes: **Disable**, **Require** (encrypted, certificate not checked) and
+**Verify-full** (chain and host name). New connections use Verify-full for a remote host or
+an SRV record, Disable for a local host or through SSH. Certificates are checked against the
+Mozilla root list built into TableMax, not the system's store: a server whose certificate
+comes from a company's own CA needs that CA's file in **CA…**. Client certificates are not
+supported.
+
+**SSH.** A tunnel leads to one host: through SSH, an SRV record, other hosts and a replica
+set are refused, and so is Verify-full (use Require, or Disable: the tunnel encrypts the
+way to the SSH server). See the tunnel note in [Connections](#connections).
+
+**A collection tab.** The sidebar lists the collections and views of the database chosen
+at its foot; resting the pointer on one of them, or on the database, shows its statistics. Opening a collection shows its documents, sorted by
+`_id` unless you sort (a view keeps its own order). The query bar takes a **Filter** and,
+under **Options**, **Project**, **Sort**, **Collation**, **Hint**, **Skip**, **Limit** and
+**Max time (ms)** (60 000 when empty), written in JSON5 and read as Extended JSON
+(`{ status: 'paid' }`, `{ _id: { $oid: '…' } }`); `$where`, `$function` and `$accumulator`
+are refused. **Find** runs it, **Cancel** stops it on the server. The documents show as a
+**Table**, as **JSON** or as a **Tree** with the BSON type of each value; `Ctrl+I` opens the
+selected document whole, and a value's menu filters by it. **History** keeps the last 20
+queries of each collection and your named favorites (**Clear history** deletes the recent
+ones). **Structure** (`Alt+2`) shows the statistics, the indexes (TTL, partial, unique,
+size and usage), the validation rules, the options or a view's pipeline. **Explain** shows
+how the server runs the query of the page, and **Export…** writes the documents of the
+query or of the page to a JSON (relaxed or canonical Extended JSON) or CSV file.
+
+**Limits.** A page stops at a size limit (a very large document is loaded on demand), the
+count is capped on large collections, and every read has a server-side time limit.
+MongoDB is read only in this version, so the confirmations of safe mode do not apply to it:
+**Confirm all queries** is not offered on a MongoDB connection.
+
+## Import and export
+
+TableMax writes a table, a filtered grid, a page, some selected rows or a whole query result
+to a file, and reads a CSV file into a table. Both run as background jobs: they stream, they
+can be cancelled, and they never hold a whole table or file in memory. They are offered on
+PostgreSQL, MySQL / MariaDB and SQLite; a MongoDB connection has neither (it is read only).
+**Transfers** in the toolbar lists the running and finished jobs of the workspace (at most
+4 running at a time per workspace), with Cancel and the path of a finished file.
+
+### Export
+
+Entries: **Export...** in the sidebar's menu of a table or view; **Export** in the filter
+bar and the **Export** group of the grid's menus (**All rows...**, **Current page...**,
+**Selected rows...**); **Export...** in a SQL tab's result bar; the palette actions
+**Export Table...** and **Export Result...**. None has a shortcut.
+
+- **What is exported**: a whole table or view; the rows the grid shows through its applied
+  filters and sort; the rows of the current page; or the whole result of a statement. Chosen
+  columns only, in the order you set (Alt+Up / Alt+Down).
+- **Selected rows** are read again from the database by their row key, so values are
+  complete. At most 1,000 rows can be selected for an export; the entry is off, and says
+  why, on a view, a table without a row key, with only new (uncommitted) rows selected, or
+  with more than 1,000 rows selected. Pending edits are not exported.
+- **A SQL result** is the statement run again as a stream on the tab's own session, without
+  the automatic `LIMIT`, so it goes past the 10,000 rows the tab keeps. Only a statement
+  the tab ran and that reads (`SELECT`, `WITH`, `VALUES`, `SHOW`...) is accepted; a write,
+  DDL, several statements or a statement the tab did not run is refused. The tab is busy
+  while it runs, and its Cancel stops the export. On MySQL / MariaDB the export is refused
+  while the tab has an open transaction (or autocommit is off): commit or roll back first.
+  A cancelled export there closes the tab's connection, and the tab reconnects on its next run.
+- **Formats**: CSV (delimiter `,` `;` Tab or `|`, header on or off, NULL written as empty,
+  `NULL` or `\N`, LF or CRLF, optional UTF-8 BOM); JSON (an array of objects); SQL (`INSERT`
+  statements, 1 to 1,000 rows each, with optional `CREATE TABLE` and, with it, `DROP TABLE IF
+  EXISTS`; for a view or a result you give the table name the INSERTs go to, and no `CREATE`
+  or `DROP` is written). Files are the same text as the grid's Copy formats, plus a final
+  line break. The last format and options are remembered.
+- **Values are whole**: text, JSON and binary are read in full. If a value cannot be read in
+  full the export fails; it never writes a cut value.
+- **Safe mode**: exporting a table never asks. Exporting a SQL result asks only on
+  **Confirm all queries**, because the statement is run again.
+
+### Import from CSV
+
+Entries: **Import from CSV...** in the sidebar's table menu, **Import** in the grid's menu of
+a table tab, the palette action **Import CSV...**. TableMax opens the file picker itself,
+detects the delimiter (`,` `;` Tab `|`) and the encoding, and shows a 100-row preview.
+
+- **File**: UTF-8 (BOM allowed) or Windows-1252; UTF-16 files are refused with a message.
+  You can change the delimiter, quote, encoding and header. A record is limited to 64 MiB and
+  16,384 fields. There is no limit on the file size or the number of rows.
+- **NULL text**: a field equal to this text (at most 64 characters; empty by default, so an
+  empty field is NULL) becomes NULL.
+- **Mapping**: each field of the file goes to a column of the table, or **Do not import**.
+  **By name** and **By position** fill it in; generated columns are never offered. Binary
+  columns take `0x<hex>`.
+- **New table**: choose **New table...** as the target. The name defaults to the file name;
+  each column has a name and a type guessed from the first 1,000 records (at most 16 MiB):
+  integers, decimals, dates and timestamps only when every value keeps its text exactly
+  (`007` and `+5` stay text). Types can be edited; **Detect types** and **All text** reset
+  them. **Add an id column** makes the table editable in the grid. An existing table or view
+  name is refused; nothing is replaced or appended.
+- **One transaction, all or nothing**: if a row is refused, nothing is written and the
+  message gives the line and column of the file (never the value); when the failure is a
+  conflict with a row of the same batch it gives a range of lines. Cancelling writes nothing.
+- **Values that would change are refused**: on MySQL / MariaDB an integer column takes only
+  `[+-]digits`, a decimal no more decimals than its scale, a `BIT` column only `0x<hex>`;
+  other values are refused with their line and column rather than converted silently.
+- **New table on failure**: on PostgreSQL and SQLite the `CREATE TABLE` is part of the
+  transaction and is rolled back with it. MySQL / MariaDB cannot roll a `CREATE TABLE` back:
+  TableMax drops the table it created, and says so; if the drop fails, or the outcome of the
+  commit is unknown, the table is left and the message tells you to check it.
+- **Refused up front**: views, sequences, engines without transactions, and on MySQL /
+  MariaDB tables with an `INSERT` trigger.
+- **Safe mode**: an import is a write. On a connection that confirms writes, the window shows
+  the statements (the `CREATE TABLE` first, then the first `INSERT`) and nothing is
+  connected or read beyond the preview until you confirm.
+- **Done**: the tabs of the table reload; for a new table the sidebar reloads.
+
+### Partial files and what stays on disk
+
+An export writes to a hidden file `.<name>.<8 hex>.tablemax-part` in the folder you chose,
+then renames it to the name you chose when it is complete. A cancelled or failed export, or
+quitting TableMax during an export, leaves no final file and removes the partial one; a file
+that already had that name is replaced only by the final rename. TableMax only opens the
+file dialogs itself: the app has no permission to read or write other paths, and nothing is
+sent anywhere but the database and the file you chose.
+
+Not yet: Excel files, exporting several tables at once, conflict handling on import (update
+or replace), other encodings, and MongoDB.
+
 ## Safe mode
 
 Each connection has a safe mode, set in its form or from the toolbar: **Off**, **Confirm
@@ -442,7 +807,7 @@ The other way round, a name can ask for a confirmation it does not need: in Post
 ## Settings and keyboard shortcuts
 
 **Settings** (`Ctrl+,`, or the button at the bottom of the open connections column) has
-five sections: **General** (system title bar, version), **Table** (page size, exact count
+five sections: **General** (system title bar, [updates](#updates), version), **Table** (page size, exact count
 threshold), **Editor** (Auto LIMIT), **Fonts & Themes** (System / Light / Dark, **Interface
 size** 90 % to 130 %, data and editor font sizes, editor font) and **Keymap**, where the
 shortcuts below can be changed (press one of an action's combinations, then the new one:
@@ -481,7 +846,6 @@ differences are in the last column.
 | | `Ctrl+Shift+H` | Show the query history | |
 | | `Ctrl+R` | Reload the sidebar and the table data | |
 | | `Ctrl+Shift+R` | Reconnect the connection shown (connects a disconnected one) | |
-| | `Ctrl+.` | Process list of the connection's server (where available) | |
 | | `Ctrl+=` (`Ctrl+Shift+=`, `Ctrl+Num +`) / `Ctrl+-` (`Ctrl+Num −`) | Larger / smaller data and editor fonts | |
 | Workspace | `Ctrl+Shift+D` | Split the workspace into two panes, or close the split | |
 | | `F6` | Next pane | |
@@ -494,6 +858,7 @@ differences are in the last column.
 | | `Alt+R` | Reload this table's data | `⌘+⌥+R` |
 | | `Ctrl+F` | Show or hide the filter bar | |
 | | `Alt+F` | Columns | `⌘+⌥+F` |
+| | `Alt+V` | Documents tab (MongoDB): switch the view, Table / JSON / Tree | `⌘+⌥+V` |
 | | `Ctrl+I` | Add a row | |
 | Table grid | `Enter` / `Alt+Enter` | Quick Look / edit the cell | |
 | | `Ctrl+Shift+C` | Copy the selected cells | |
@@ -539,7 +904,9 @@ Fedora/RHEL hosts work as is.
 MariaDB 11.4 (33062), MongoDB 7.0 (27117; users `root` and `reader`, read only on
 `tablemax_test`), ClickHouse 25.8 (HTTP on 18123, HTTPS on 18443 with the test
 certificate; users `tablemax` and `reader`, `readonly = 1` with `SELECT` on
-`tablemax_test`) and a test sshd (2222, user `tunnel`) via `docker-compose.test.yml`
+`tablemax_test`), Redis 7 (63791, TLS on 63792 with the test certificate; users `default`
+and `reader`, read only without the dangerous commands; `tests/docker/redis.conf`) and a
+test sshd (2222, user `tunnel`) via `docker-compose.test.yml`
 (project `tablemax-test`). `up` first runs `scripts/test-secrets.sh`, which generates the
 throwaway TLS certificates and SSH keys into `.test-secrets/` (gitignored; existing keys
 are kept, missing ones are added). `scripts/test-dbs.sh env` prints the `TABLEMAX_TEST_*`
@@ -564,14 +931,15 @@ tests only; starting it accepts its licence terms (`ACCEPT_EULA=Y` in
 Each checkout has its own `.test-secrets/`. To run the tests of two worktrees at the same
 time, give the second one its own compose project and host ports (the defaults are
 `tablemax-test`, 54321, 33061, 33062, 2222 and 27117, then 18123 and 18443 for
-ClickHouse; plus `TABLEMAX_TEST_MSSQL_PORT`, default 14331, when both run SQL Server), and
-keep them set for every command:
+ClickHouse, 63791 and 63792 for Redis; plus `TABLEMAX_TEST_MSSQL_PORT`, default 14331, when
+both run SQL Server), and keep them set for every command:
 
 ```bash
 export TABLEMAX_TEST_PROJECT=tablemax-test-b TABLEMAX_TEST_PG_PORT=55321 \
   TABLEMAX_TEST_MYSQL_PORT=34061 TABLEMAX_TEST_MARIADB_PORT=34062 TABLEMAX_TEST_SSH_PORT=3222 \
   TABLEMAX_TEST_MONGO_PORT=27217 \
-  TABLEMAX_TEST_CLICKHOUSE_PORT=19123 TABLEMAX_TEST_CLICKHOUSE_TLS_PORT=19443
+  TABLEMAX_TEST_CLICKHOUSE_PORT=19123 TABLEMAX_TEST_CLICKHOUSE_TLS_PORT=19443 \
+  TABLEMAX_TEST_REDIS_PORT=64791 TABLEMAX_TEST_REDIS_TLS_PORT=64792
 pnpm test:rust               # `env` then exports URLs with these ports
 scripts/test-dbs.sh down     # stops this project only
 ```

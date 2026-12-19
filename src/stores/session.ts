@@ -11,6 +11,7 @@
  * bad shape) is ignored, and is not overwritten before the user changes something.
  * Quitting with pending grid changes asks first (they would be lost).
  */
+import { create } from "zustand";
 import { isBoardId } from "../features/boards/useBoardDocument";
 import { LIMIT_MAX, LIMIT_MIN } from "../features/grid/usePagedTable";
 import { SETTINGS_BOUNDS } from "../features/settings/bounds";
@@ -18,12 +19,14 @@ import { tableLabel } from "../features/workspace/tabInfo";
 import { toAppError } from "../lib/errors";
 import * as ipc from "../lib/ipc";
 import { flushPending } from "../lib/pendingFlush";
+import { takeSessionSkip } from "../lib/skipSession";
 import { strings } from "../lib/strings";
 import { type FlushRequest, onFlushRequested } from "../lib/windowClose";
-import type { Dialect, DriverKind, Filter, FilterOp, ObjectRef, SortDir } from "../lib/types";
+import type { Dialect, DocumentQuery, DriverKind, Filter, FilterOp, ObjectRef, SortDir } from "../lib/types";
 import { useAutoLimit } from "./autoLimit";
 import { useConnections } from "./connections";
 import { useConsoleRuns } from "./consoleRuns";
+import { type DocView, EMPTY_QUERY, useDocumentTabs } from "./documentTabs";
 import { type GridView, type TrailEntry, useGridViews } from "./gridViews";
 import { usePendingChanges } from "./pendingChanges";
 import { useQueryRuns } from "./queryRuns";
@@ -71,6 +74,11 @@ export type SessionTab = (
    * `view` / `trail` / `ahead` (optional, #37): its grid view when not the default one,
    * the tables left by following foreign keys (oldest first) and those Back left, for
    * Forward (the next one last).
+   * `documentQuery` (optional, MongoDB plan Task 7): a collection tab's query (the last one
+   * it ran), kept like a table tab's filters: its texts as typed (they may hold values the
+   * user typed, as a SQL tab's text and a table's filters do, #373). Never its results.
+   * `documentView` (optional, MongoDB plan Task 8): the view of its documents, when not the
+   * table.
    */
   | {
       kind: "table";
@@ -80,6 +88,8 @@ export type SessionTab = (
       view?: SessionGridView;
       trail?: SessionTrailEntry[];
       ahead?: SessionTrailEntry[];
+      documentQuery?: DocumentQuery;
+      documentView?: "json" | "tree";
     }
   /**
    * `savedName` (optional, Plan 4 Task 8): the saved query the tab is linked to.
@@ -212,6 +222,10 @@ export interface SnapshotSources {
   ahead?: Record<string, TrailEntry[]>;
   /** Row limits picked per tab id (autoLimit: rows, or null for No limit). */
   autoLimit?: Record<string, number | null>;
+  /** The queries collection tabs ran, per tab id (documentTabs). */
+  documentQueries?: Record<string, DocumentQuery>;
+  /** The view of each collection tab, per tab id (documentTabs); absent: the table. */
+  documentViews?: Record<string, DocView>;
   /** The saved connections: a workspace of one deleted since is left out. */
   connectionIds?: ReadonlySet<string>;
 }
@@ -229,6 +243,35 @@ function sessionView(v: GridView): SessionGridView {
     ...(v.limit !== undefined ? { limit: v.limit } : {}),
     ...(v.startOffset ? { startOffset: v.startOffset } : {}),
   };
+}
+
+/**
+ * A collection tab's query whose texts are longer than this in all (UTF-16 units) is not
+ * written to the session: the file is rewritten at every save, and the backend reads 1 MiB
+ * per input. The tab then comes back with an empty query.
+ */
+export const SESSION_DOCUMENT_QUERY_MAX = 64 * 1024;
+
+const DOCUMENT_TEXTS = ["filter", "project", "sort", "collation", "hint"] as const;
+const DOCUMENT_NUMBERS = ["skip", "limit", "maxTimeMs"] as const;
+
+/** The stored form of a collection tab's query: fields picked one by one, none when empty or too long. */
+function storableQuery(q: DocumentQuery | undefined): DocumentQuery | null {
+  if (!q) return null;
+  const out: DocumentQuery = { ...EMPTY_QUERY };
+  let size = 0;
+  for (const k of DOCUMENT_TEXTS) {
+    if (typeof q[k] !== "string") return null;
+    out[k] = q[k];
+    size += q[k].length;
+  }
+  for (const k of DOCUMENT_NUMBERS) {
+    const v = q[k];
+    if (v !== null && !(Number.isSafeInteger(v) && v >= 0)) return null;
+    out[k] = v;
+  }
+  if (size > SESSION_DOCUMENT_QUERY_MAX) return null;
+  return JSON.stringify(out) === JSON.stringify(EMPTY_QUERY) ? null : out;
 }
 
 /** Nothing the user chose: the page size the grid latched alone is not stored. */
@@ -252,6 +295,8 @@ export function snapshot(
     const view = sources.views?.[t.id];
     const trail = steps(sources.trails?.[t.id]);
     const ahead = steps(sources.ahead?.[t.id]);
+    const documentQuery = storableQuery(sources.documentQueries?.[t.id]);
+    const documentView = sources.documentViews?.[t.id];
     return {
       kind: "table",
       object: objectRef(t.object),
@@ -260,6 +305,8 @@ export function snapshot(
       ...(view && !isDefaultView(view) ? { view: sessionView(view) } : {}),
       ...(trail.length > 0 ? { trail } : {}),
       ...(ahead.length > 0 ? { ahead } : {}),
+      ...(documentQuery ? { documentQuery } : {}),
+      ...(documentView === "json" || documentView === "tree" ? { documentView } : {}),
     };
   };
   const diagramTab = (t: Extract<Tab, { kind: "diagram" }>): SessionTab => ({
@@ -388,6 +435,15 @@ function parseTrail(v: unknown): SessionTrailEntry[] | null {
   return trail;
 }
 
+/** A stored collection query, or null when it is not one this version can send (the tab comes back without it). */
+function parseDocumentQuery(v: unknown): DocumentQuery | null {
+  if (!isObj(v)) return null;
+  const q: Record<string, unknown> = {};
+  for (const k of DOCUMENT_TEXTS) q[k] = v[k] ?? "";
+  for (const k of DOCUMENT_NUMBERS) q[k] = v[k] ?? null;
+  return storableQuery(q as unknown as DocumentQuery);
+}
+
 function parseTab(v: unknown): SessionTab | null {
   if (!isObj(v)) return null;
   if (v.kind === "table") {
@@ -398,6 +454,8 @@ function parseTab(v: unknown): SessionTab | null {
     const view = v.view === undefined ? null : parseView(v.view);
     const trail = v.trail === undefined ? null : parseTrail(v.trail);
     const ahead = v.ahead === undefined ? null : parseTrail(v.ahead);
+    const documentQuery = v.documentQuery === undefined ? null : parseDocumentQuery(v.documentQuery);
+    const documentView = v.documentView === "json" || v.documentView === "tree" ? v.documentView : null;
     return {
       kind: "table",
       object,
@@ -406,6 +464,8 @@ function parseTab(v: unknown): SessionTab | null {
       ...(view ? { view } : {}),
       ...(trail && trail.length > 0 ? { trail } : {}),
       ...(ahead && ahead.length > 0 ? { ahead } : {}),
+      ...(documentQuery ? { documentQuery } : {}),
+      ...(documentView ? { documentView } : {}),
     };
   }
   if (v.kind === "query") {
@@ -538,6 +598,8 @@ const gridView = (v: SessionGridView): GridView => ({
 interface RestoredTabState {
   grids: Map<string, { view: GridView; trail: TrailEntry[]; ahead: TrailEntry[] }>;
   autoLimit: Map<string, number | null>;
+  documentQueries: Map<string, DocumentQuery>;
+  documentViews: Map<string, DocView>;
 }
 
 /** Disconnected workspaces for `snap`; connections deleted since are dropped. */
@@ -549,6 +611,8 @@ function restoredWorkspaces(
   const workspaces: Workspace[] = [];
   const grids: RestoredTabState["grids"] = new Map();
   const autoLimit: RestoredTabState["autoLimit"] = new Map();
+  const documentQueries: RestoredTabState["documentQueries"] = new Map();
+  const documentViews: RestoredTabState["documentViews"] = new Map();
   snap.workspaces.forEach((sw, i) => {
     const cfg = items.find((c) => c.id === sw.connectionId);
     if (!cfg) return;
@@ -564,6 +628,8 @@ function restoredWorkspaces(
             ahead: steps(t.ahead),
           });
         }
+        if (t.documentQuery) documentQueries.set(id, t.documentQuery);
+        if (t.documentView) documentViews.set(id, t.documentView);
         return {
           id,
           kind: "table",
@@ -632,7 +698,7 @@ function restoredWorkspaces(
     // A split with an empty pane, or active tabs outside their pane, is repaired here.
     workspaces.push(normalizeSplit(ws));
   });
-  return { workspaces, activeId, grids, autoLimit };
+  return { workspaces, activeId, grids, autoLimit, documentQueries, documentViews };
 }
 
 /**
@@ -651,6 +717,9 @@ function applyRestored(r: ReturnType<typeof restoredWorkspaces>) {
   if (overrides.length > 0) {
     useAutoLimit.setState((s) => ({ override: { ...s.override, ...Object.fromEntries(overrides) } }));
   }
+  // Collection tabs (MongoDB): the query each one shows and runs once connected.
+  for (const [id, query] of r.documentQueries) if (open.has(id)) useDocumentTabs.getState().restore(id, query);
+  for (const [id, view] of r.documentViews) if (open.has(id)) useDocumentTabs.getState().setDocView(id, view);
 }
 
 /**
@@ -694,6 +763,38 @@ let lastJson: string | null = null;
 /** Schedules a save (the running autosave's debounce); null while none runs. */
 let scheduleSave: (() => void) | null = null;
 
+/**
+ * "Reload without session" (#700, #735): this window started without the saved session, so it
+ * writes no session at all (no autosave, no close flush, no write on unmount or unload): the
+ * skipped one stays on disk as it is, for the other windows and the next start, which restore it.
+ * The one stored session is shared by every window, so writing this window's tabs would replace
+ * it. `saveThisWindowSession` is the user's knowing choice to replace it after all.
+ */
+export const useSessionSkipped = create<{ skipped: boolean }>(() => ({ skipped: false }));
+
+/** Writes the session now (the running autosave's flush); null while none runs. */
+let flushNow: (() => Promise<boolean>) | null = null;
+
+/**
+ * Pushes the pending editor text into the store and writes the session now, waiting for the
+ * write: what a window close does before it confirms, and what the update install does before
+ * the app restarts. False when the write failed (true when there was nothing to write, or in a
+ * window started without the session, which writes none).
+ */
+export async function flushSession(): Promise<boolean> {
+  if (flushNow) return flushNow();
+  flushPending();
+  return true;
+}
+
+/** The user chose to save this window's tabs in place of the skipped session. */
+export function saveThisWindowSession(): void {
+  if (!useSessionSkipped.getState().skipped) return;
+  useSessionSkipped.setState({ skipped: false });
+  lastJson = null;
+  scheduleSave?.();
+}
+
 /** The live sources of the snapshot. */
 function liveSources(): SnapshotSources {
   const grid = useGridViews.getState();
@@ -702,6 +803,8 @@ function liveSources(): SnapshotSources {
     trails: grid.trails,
     ahead: grid.ahead,
     autoLimit: useAutoLimit.getState().override,
+    documentQueries: useDocumentTabs.getState().queries,
+    documentViews: useDocumentTabs.getState().docViews,
     connectionIds: new Set(useConnections.getState().items.map((c) => c.id)),
   };
 }
@@ -720,8 +823,12 @@ export async function restoreSession(): Promise<void> {
   let changed = false;
   try {
     let text: string | null = null;
+    // "Reload without the session": start empty, and write nothing while this page lives, so
+    // the saved session stays on disk untouched (`useSessionSkipped`).
+    const skip = takeSessionSkip();
+    useSessionSkipped.setState({ skipped: skip });
     try {
-      text = await ipc.sessionLoad();
+      if (!skip) text = await ipc.sessionLoad();
     } catch {
       // Unreadable: start empty.
     }
@@ -746,7 +853,7 @@ export async function restoreSession(): Promise<void> {
  * whose query (or console batch, on a key-value workspace) is still running, and the imports
  * and exports in flight of those workspaces.
  */
-export function windowCloseTotals(): Omit<WindowCloseRequest, "quitting" | "saveFailed"> {
+export function windowCloseTotals(): Omit<WindowCloseRequest, "quitting" | "systemRequest" | "saveFailed"> {
   const pending = usePendingChanges.getState();
   const runs = useQueryRuns.getState().runs;
   // A console (key-value workspace) is a query tab too: its running batch is interrupted alike.
@@ -804,7 +911,8 @@ export function startSessionAutosave(): () => void {
   const save = (): Promise<void> => {
     if (timer) clearTimeout(timer);
     timer = null;
-    if (!ready) return Promise.resolve();
+    // Not before the restore, nor in a window started without the session (#735).
+    if (!ready || useSessionSkipped.getState().skipped) return Promise.resolve();
     const json = currentJson();
     if (json === lastJson) return Promise.resolve();
     lastJson = json;
@@ -831,6 +939,15 @@ export function startSessionAutosave(): () => void {
   };
   scheduleSave = schedule;
 
+  /** `flushSession`: the editor text into the store, then the write, awaited; false if it failed. */
+  const flushAll = async (): Promise<boolean> => {
+    flushPending();
+    await save();
+    if (inflight) await inflight;
+    return !writeFailed;
+  };
+  flushNow = flushAll;
+
   const unsubscribers = [
     useWorkspaces.subscribe((s, prev) => {
       if (!ready) return;
@@ -843,6 +960,10 @@ export function startSessionAutosave(): () => void {
     }),
     useAutoLimit.subscribe((s, prev) => {
       if (ready && s.override !== prev.override) schedule();
+    }),
+    // The queries collection tabs ran (not their pages: they are never stored).
+    useDocumentTabs.subscribe((s, prev) => {
+      if (ready && (s.queries !== prev.queries || s.docViews !== prev.docViews)) schedule();
     }),
     // A deleted connection's workspace leaves the session (its tab text with it).
     useConnections.subscribe((s, prev) => {
@@ -870,7 +991,11 @@ export function startSessionAutosave(): () => void {
     if (store.request) {
       // A question is open: hold again, open nothing and confirm nothing. A quit that arrives
       // meanwhile turns the question into the quit one.
-      if (request.quitting && !store.request.quitting) useWindowClose.setState({ request: { ...store.request, quitting: true } });
+      if (request.quitting && (!store.request.quitting || (request.systemRequest && !store.request.systemRequest))) {
+        useWindowClose.setState({
+          request: { ...store.request, quitting: true, systemRequest: request.systemRequest === true },
+        });
+      }
       try {
         await ipc.windowCloseHold();
       } catch {
@@ -894,7 +1019,12 @@ export function startSessionAutosave(): () => void {
     }
     if (!held) return "unheld";
     const asked = totals ?? { count: 0, tabs: 0, unsure: true, tables: [], queries: 0, transfers: 0, unchecked: true };
-    const discard = await useWindowClose.getState().ask({ ...asked, quitting: request.quitting, saveFailed: false });
+    const discard = await useWindowClose.getState().ask({
+      ...asked,
+      quitting: request.quitting,
+      systemRequest: request.systemRequest === true,
+      saveFailed: false,
+    });
     if (discard) {
       discarded = true;
       return "quit";
@@ -919,10 +1049,7 @@ export function startSessionAutosave(): () => void {
     if (decision === "stay") return;
     let failed = false;
     const flush = (async () => {
-      flushPending();
-      await save();
-      if (inflight) await inflight;
-      failed = writeFailed;
+      failed = !(await flushAll());
     })().catch(() => {
       // Closing matters more than the save.
       failed = true;
@@ -943,6 +1070,7 @@ export function startSessionAutosave(): () => void {
       const again = await useWindowClose.getState().ask({
         ...(totals ?? { count: 0, tabs: 0, unsure: true, tables: [], queries: 0, transfers: 0, unchecked: true }),
         quitting: request.quitting,
+        systemRequest: request.systemRequest === true,
         saveFailed: true,
       });
       if (!again) {
@@ -974,8 +1102,11 @@ export function startSessionAutosave(): () => void {
     unlisten?.();
     for (const unsubscribe of unsubscribers) unsubscribe();
     if (scheduleSave === schedule) scheduleSave = null;
+    if (flushNow === flushAll) flushNow = null;
     window.removeEventListener("beforeunload", onUnload);
-    if (timer) clearTimeout(timer);
+    // A change planned for the next second is written now, not dropped: the tree may be
+    // unmounting because the window crashed (RootErrorBoundary), and nothing else saves it.
+    if (timer) void save();
     timer = null;
   };
 }

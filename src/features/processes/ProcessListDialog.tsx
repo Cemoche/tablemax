@@ -8,7 +8,7 @@ import { useModalFocus } from "../../lib/useModalFocus";
 import type { Workspace } from "../../stores/workspaces";
 import { useLiveEnv } from "../workspace/useLiveEnv";
 import { KillConfirmDialog } from "./KillConfirmDialog";
-import { type KillLine, type KillRequest, killReport, statementsMatch } from "./processKill";
+import { type KillLine, type KillRequest, killReport, killTarget, statementsMatch } from "./processKill";
 import {
   type ProcessSort,
   databasesOf,
@@ -80,7 +80,8 @@ interface Props {
  */
 export function ProcessListDialog({ workspace, onClose }: Props) {
   const ref = useRef<HTMLDivElement>(null);
-  useModalFocus(ref);
+  // Escape is the topmost modal's (a confirmation opened over this one closes first).
+  useModalFocus(ref, undefined, onClose);
   const titleId = useId();
   const nameId = useId();
   const autoId = useId();
@@ -105,21 +106,6 @@ export function ProcessListDialog({ workspace, onClose }: Props) {
   const busyRef = useRef(false);
   const [result, setResult] = useState<KillResult | null>(null);
 
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-  useEffect(() => {
-    // On the document so Escape works wherever the focus is; only for the topmost dialog
-    // (a confirmation opened over this one closes first).
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented || e.repeat) return;
-      const modals = [...document.querySelectorAll('[aria-modal="true"]')].filter((el) => !el.closest("[hidden]"));
-      if (modals[modals.length - 1] !== ref.current) return;
-      e.preventDefault();
-      onCloseRef.current();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, []);
 
   const columns = useMemo(() => processColumns(workspace.dialect), [workspace.dialect]);
   const all = list?.processes;
@@ -173,11 +159,8 @@ export function ProcessListDialog({ workspace, onClose }: Props) {
     busyRef.current = true;
     setBusy(true);
     try {
-      const preview = await killSql(
-        targets.map((p) => p.id),
-        action,
-      );
-      // One statement per process, naming it, or what would run cannot be shown: then
+      const preview = await killSql(targets.map(killTarget), action);
+      // One statement per process, with its id, or what would run cannot be shown: then
       // nothing is asked.
       if (!statementsMatch(targets, preview.statements)) throw { kind: "invalid", message: S.kill.previewMismatch };
       // A confirmation opens: the reason an earlier one could not is out of date.
@@ -234,7 +217,7 @@ export function ProcessListDialog({ workspace, onClose }: Props) {
   const failed = result?.state === "done" ? result.lines.filter((l) => l.error !== null) : [];
 
   return (
-    <div className="fixed inset-0 z-30 flex items-center justify-center bg-bg/70">
+    <div className="fixed inset-0 z-modal flex items-center justify-center bg-bg/70">
       <div
         ref={ref}
         role="dialog"

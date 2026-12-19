@@ -5,18 +5,25 @@ import { toAppError } from "../../lib/errors";
 import * as ipc from "../../lib/ipc";
 import { firstRowsSql } from "../../lib/sqlIdent";
 import { strings } from "../../lib/strings";
-import { tipIfCut } from "../../lib/tooltip";
+import { tip, tipIfCut } from "../../lib/tooltip";
 import type { ColumnInfo, DbObject, DbRoutine } from "../../lib/types";
 import { useCatalog } from "../../stores/catalog";
 import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useSettings } from "../../stores/settings";
 import { useSidebar } from "../../stores/sidebar";
+import { useDiagramViews } from "../../stores/diagramViews";
 import { type Workspace, capabilitiesOf, sqlDialect, useWorkspaces } from "../../stores/workspaces";
+import { useTransfers } from "../../stores/transfers";
 import { ContextMenu, type MenuAnchor, type MenuItem, restoreFocusOnClose } from "../sidebar/ContextMenu";
 import { ObjectIcon } from "../sidebar/ObjectIcon";
 import { SidebarSearch, nameMatches } from "../sidebar/SidebarSearch";
 import { copyText } from "../sidebar/sqlActions";
+import { collectionTip, tipLabel, useStatsTip } from "../documents/statsTip";
 import { type TreeApi, treeRowHeight, useVirtualTree } from "../sidebar/virtualTree";
+import { StatusText } from "../chrome/StatusText";
+import { exportSupported, importSupported } from "../transfer/exportSupport";
+import { TableActionDialog, type TableActionKind } from "../structure/TableActionDialog";
+import { useSyncRef } from "../../lib/useSyncRef";
 
 export { type TreeApi, treeRowHeight };
 
@@ -74,7 +81,7 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
   const [opened, setOpened] = useState<Record<string, DbObject>>({});
   const [columns, setColumns] = useState<Record<string, ColumnsState>>({});
   const columnsRef = useRef(columns);
-  columnsRef.current = columns;
+  useSyncRef(columnsRef, columns);
   /** Bumped by a reload or another schema: late answers of older loads are ignored. */
   const columnsGen = useRef(0);
   /** Keys whose columns are being loaded (this generation). */
@@ -87,10 +94,14 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
    */
   const [menu, setMenu] = useState<{ entry: Entry; anchor: MenuAnchor; row: number } | null>(null);
   const menuRef = useRef(menu);
-  menuRef.current = menu;
+  useSyncRef(menuRef, menu);
   /** The row last clicked; until another tab is shown, it wins over the active tab's object. */
   const [selected, setSelected] = useState<string | null>(null);
+  /** The open Truncate… / Drop… dialog (structure editing, Task 16). */
+  const [tableAction, setTableAction] = useState<{ object: DbObject; kind: TableActionKind } | null>(null);
   const tree = useRef<TreeApi | null>(null);
+  /** Counts the Export… requests: a late table_info reply of an older one is dropped. */
+  const exportRequest = useRef(0);
   const { id, currentSchema, database, activeTabId } = workspace;
   const caps = capabilitiesOf(workspace);
   const { match, showTables, showViews } = useSidebar(
@@ -98,6 +109,7 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
   );
   const fontSize = useSettings((s) => s.settings.dataFontSize);
   const rowHeight = treeRowHeight(fontSize);
+  const objectTip = useObjectStatsTip(workspace);
 
   // The toolbar's Reload (Mod+R) and the footer's Refresh reload the lists; they rebuild
   // the catalog themselves.
@@ -163,7 +175,7 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
     restoreFocusOnClose("outside", () => tree.current?.focusKey(entryKey(open.entry), open.row));
   };
   const dropMenuRef = useRef(dropMenu);
-  dropMenuRef.current = dropMenu;
+  useSyncRef(dropMenuRef, dropMenu);
 
   // Another schema or database: nothing stays open, nothing is kept.
   useEffect(() => {
@@ -349,8 +361,61 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
           if (ws?.activeTabId) useChrome.getState().setTableView(ws.activeTabId, "structure");
         },
       },
+      // ER diagrams (Task 11): the diagram of the table's schema, on the table and its neighbours.
+      ...(caps.diagrams && o.kind === "table" && (o.schema ?? currentSchema) !== null
+        ? [
+            {
+              label: S.menu.showInDiagram,
+              run: () => {
+                const schema = o.schema ?? currentSchema;
+                if (schema === null) return;
+                const tabId = useWorkspaces.getState().openDiagramTab(id, schema);
+                useDiagramViews.getState().focusTable(tabId, o.name, true);
+              },
+            },
+          ]
+        : []),
+      // Import / export (Task 8): every row and every column of the table or view.
+      ...(exportSupported(workspace.dialect) && !caps.documents
+        ? [
+            {
+              label: S.menu.export,
+              run: () => {
+                setNotice(null);
+                // Only the latest Export… answers: an older, slower reply is dropped.
+                const request = ++exportRequest.current;
+                ipc
+                  .tableInfo(id, ref, false)
+                  .then((info) => {
+                    if (request !== exportRequest.current) return;
+                    const names = info.columns.map((c) => c.name);
+                    useTransfers.getState().openExport({
+                      workspaceId: id,
+                      title: o.name,
+                      source: { kind: "table", object: ref, columns: [], filters: [], combine: "and", sort: null },
+                      columns: names,
+                      checked: names,
+                      tableSource: info.kind === "table",
+                    });
+                  })
+                  .catch((e: unknown) => request === exportRequest.current && setNotice(S.exportFailed(toAppError(e).message)));
+              },
+            },
+          ]
+        : []),
+      // Import / export (Task 12): a CSV file into a table (a view takes no rows).
+      ...(o.kind === "table" && importSupported(workspace.dialect, caps)
+        ? [{ label: S.menu.importCsv, run: () => useTransfers.getState().openImport({ workspaceId: id, object: ref }) }]
+        : []),
       copyName,
       ...(scripts.length > 0 ? [{ heading: S.menu.copyScriptAs }, ...scripts] : []),
+      // Structure editing (Task 16): a table only, where the engine edits structure.
+      ...(caps.structureEditing && o.kind === "table" && workspace.dialect !== null
+        ? [
+            { label: strings.tableActions.menu.truncate, run: () => setTableAction({ object: o, kind: "truncate" }) },
+            { label: strings.tableActions.menu.drop, run: () => setTableAction({ object: o, kind: "drop" }) },
+          ]
+        : []),
       refreshItem,
     ];
   };
@@ -373,10 +438,10 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
           {notice}
         </p>
       )}
-      {loading && <p className="px-3 py-1 text-text-2">{S.loading}</p>}
-      {!loading && !error && nothingShown && (
-        <p className="px-3 py-1 text-text-2">{nothing ? S.empty : S.noMatch}</p>
-      )}
+      <StatusText
+        text={loading ? S.loading : !error && nothingShown ? (nothing ? S.empty : S.noMatch) : null}
+        className="px-3 py-1 text-text-2"
+      />
       <Tree
         apiRef={tree}
         rows={rows}
@@ -396,6 +461,7 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
           setSelected(entryKey(entry));
           setMenu({ entry, anchor, row });
         }}
+        objectTip={objectTip}
       />
       {menu && (
         <ContextMenu
@@ -409,8 +475,57 @@ export function ObjectSidebar({ workspace }: { workspace: Workspace }) {
           }}
         />
       )}
+      {tableAction && workspace.dialect !== null && (
+        <TableActionDialog
+          workspaceId={id}
+          object={{ schema: tableAction.object.schema, name: tableAction.object.name }}
+          kind={tableAction.kind}
+          dialect={workspace.dialect}
+          onClose={() => setTableAction(null)}
+        />
+      )}
     </section>
   );
+}
+
+/** The statistics tooltip of a tree's objects (document collections and views). */
+interface ObjectTip {
+  label: (object: DbObject) => string;
+  enter: (object: DbObject) => void;
+  leave: (object: DbObject) => void;
+}
+
+/**
+ * A document workspace's collections and views show their statistics in their tooltip (the
+ * Structure tab's numbers without opening a tab), read when the pointer rests on the row
+ * (`useStatsTip`: after the tooltip's delay, one read at a time, kept briefly). Leaving the
+ * row cancels the read, unless a tab of that collection is open: the cancel of a
+ * collection's reads would stop its tab's too (that read then ends at its time limit).
+ * Nothing without the documents capability.
+ */
+function useObjectStatsTip(workspace: Workspace): ObjectTip | undefined {
+  const tips = useStatsTip();
+  const { id } = workspace;
+  if (!capabilitiesOf(workspace).documents) return undefined;
+  const key = (o: DbObject) => JSON.stringify([id, o.schema, o.name]);
+  return {
+    label: (o) => tipLabel(o.name, tips.text(key(o))),
+    enter: (o) => {
+      const object = { schema: o.schema, name: o.name };
+      tips.enter(
+        key(o),
+        () => ipc.collectionInfo(id, object).then(collectionTip),
+        () => {
+          const ws = useWorkspaces.getState().workspaces.find((w) => w.id === id);
+          const open = ws?.tabs.some(
+            (t) => t.kind === "table" && t.object.schema === o.schema && t.object.name === o.name,
+          );
+          if (!open) void ipc.documentsCancel(id, object).catch(() => {});
+        },
+      );
+    },
+    leave: (o) => tips.leave(key(o)),
+  };
 }
 
 interface TreeProps {
@@ -428,6 +543,8 @@ interface TreeProps {
    */
   onSelect: (entry: Entry, permanent: boolean) => void;
   onMenu: (entry: Entry, anchor: MenuAnchor, row: number) => void;
+  /** Objects' tooltips with their statistics; without it, the name when it is cut. */
+  objectTip?: ObjectTip;
 }
 
 /** Level, set size, position and parent row of each row (the tree is virtualized). */
@@ -483,7 +600,7 @@ const isChild = (r: Row | undefined) => r?.type === "column" || r?.type === "col
  * stop (roving tabindex); Up / Down, Home / End, Right (expand, then first child), Left
  * (collapse, or back to the section), Enter (open), Space (preview), Shift+F10 (menu).
  */
-function Tree({ apiRef, rows, rowHeight, fontSize, selectedKey, onToggle, onToggleObject, onSelect, onMenu }: TreeProps) {
+function Tree({ apiRef, rows, rowHeight, fontSize, selectedKey, onToggle, onToggleObject, onSelect, onMenu, objectTip }: TreeProps) {
   const meta = useMemo(() => rowMeta(rows), [rows]);
   const { scroller, indices, focusRow, moveFocus, rowProps, onScroll, height } = useVirtualTree({
     apiRef,
@@ -609,13 +726,22 @@ function Tree({ apiRef, rows, rowHeight, fontSize, selectedKey, onToggle, onTogg
     }
     const name = entryName(row);
     const selected = selectedKey === entryKey(row);
+    const stats = row.type === "object" ? objectTip : undefined;
     return (
       <div
         key={rowKey(row)}
         {...common}
         aria-label={name}
         aria-selected={selected}
-        {...tipIfCut(name)}
+        {...(stats && row.type === "object" ? tip(stats.label(row.object)) : tipIfCut(name))}
+        onPointerEnter={stats && row.type === "object" ? () => stats.enter(row.object) : undefined}
+        onPointerLeave={stats && row.type === "object" ? () => stats.leave(row.object) : undefined}
+        // The tree's own focus tracking (`rowProps`) first, then the tooltip's read.
+        onFocus={() => {
+          common.onFocus();
+          if (stats && row.type === "object") stats.enter(row.object);
+        }}
+        onBlur={stats && row.type === "object" ? () => stats.leave(row.object) : undefined}
         data-object-row={row.type === "object" ? name : undefined}
         onClick={() => onSelect(row, false)}
         onDoubleClick={(e) => {

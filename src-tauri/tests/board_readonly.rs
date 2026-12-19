@@ -6,14 +6,20 @@
 //! Requires the test databases: `eval "$(bash scripts/test-dbs.sh env)"`.
 
 mod common;
+#[path = "common/pg_refuser.rs"]
+mod pg_refuser;
+#[path = "common/stall_relay.rs"]
+mod stall_relay;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{mysql_urls, params_from_url, pg_urls};
+use pg_refuser::{Refused, Refuser};
 use tablemax_lib::boards::{MAX_WIDGET_ROWS, NOT_A_READ};
 use tablemax_lib::driver::readonly::{
-    IDLE_LIMIT_FLOOR, NO_EXECUTABLE_COMMENTS, WIDGET_TIMEOUT, prepare, run,
+    IDLE_LIMIT_FLOOR, NO_EXECUTABLE_COMMENTS, ROLLBACK_BOUND, ROLLBACK_TIMEOUT, WIDGET_TIMEOUT,
+    prepare, run,
 };
 use tablemax_lib::driver::tls::SslConfig;
 use tablemax_lib::driver::{ConnectParams, DriverKind, Session, StatementOutcome};
@@ -827,5 +833,181 @@ async fn cancel_rolls_back_and_session_survives() {
             .run_ok(&format!("SELECT count(*) FROM {}", t.table))
             .await;
         assert_eq!(int(&first(&out)), 3, "{}", t.label);
+    }
+}
+
+/// A `ROLLBACK` that gets no reply (a stalled link: no answer, no error) ends the run
+/// within [`ROLLBACK_TIMEOUT`] and the close's bound: the session is closed and the run
+/// reports `ConnectionLost`, and the server, whose connection closes with it, ends the
+/// transaction (#821).
+#[tokio::test]
+async fn rollback_without_reply_is_bounded() {
+    let mut servers: Vec<(String, ConnectParams)> = pg_urls()
+        .into_iter()
+        .map(|u| (format!("pg {u}"), params_from_url(&u, DriverKind::Postgres)))
+        .collect();
+    for (i, url) in mysql_urls().into_iter().enumerate() {
+        let kind = if i == 0 {
+            DriverKind::MySql
+        } else {
+            DriverKind::MariaDb
+        };
+        servers.push((format!("{kind:?} {url}"), params_from_url(&url, kind)));
+    }
+    for (label, server) in servers {
+        let relay = stall_relay::Staller::start(&server, b"ROLLBACK").await;
+        let board = connect(&relay.params(&server)).await;
+        prepare(board.as_ref(), WIDGET_TIMEOUT)
+            .await
+            .unwrap_or_else(|e| panic!("{label}: prepare: {}", e.message));
+        let pg = server.kind == DriverKind::Postgres;
+        let me = board
+            .execute(if pg {
+                "SELECT pg_backend_pid()"
+            } else {
+                "SELECT CONNECTION_ID()"
+            })
+            .await
+            .unwrap();
+        let me = int(&first(&me));
+        relay.arm();
+        let started = Instant::now();
+        let res = tokio::time::timeout(
+            4 * ROLLBACK_TIMEOUT,
+            run(board.as_ref(), "SELECT 1", WIDGET_TIMEOUT),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{label}: the run never ended"));
+        let took = started.elapsed();
+        let e = res.expect_err(&label);
+        assert_eq!(e.kind, ErrorKind::ConnectionLost, "{label}: {}", e.message);
+        assert!(took >= ROLLBACK_TIMEOUT, "{label}: {took:?}");
+        assert!(took < 3 * ROLLBACK_TIMEOUT, "{label}: {took:?}");
+        assert!(board.is_lost(), "{label}");
+        assert_eq!(relay.stalled(), 1, "{label}");
+        // The server's side of the connection goes away with its transaction.
+        let plain = connect(&server).await;
+        let gone = if pg {
+            format!("SELECT count(*) FROM pg_stat_activity WHERE pid = {me}")
+        } else {
+            format!("SELECT count(*) FROM information_schema.processlist WHERE id = {me}")
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = int(&first(&plain.execute(&gone).await.unwrap()));
+            if left == 0 {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{label}: server session {me} still there");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _ = plain.close().await;
+    }
+}
+
+/// One value read on `s` outside `readonly` (`execute`), as text.
+async fn scalar(s: &Arc<dyn Session>, sql: &str) -> String {
+    text(&first(&s.execute(sql).await.unwrap()))
+}
+
+/// Late cancels can refuse several `ROLLBACK`s of a widget in a row (#688). PostgreSQL
+/// (a relay has the server refuse the `ROLLBACK`s with 57014, the transaction still
+/// open): the `ROLLBACK` is sent again and the session kept, same backend, out of the
+/// read-only transaction; refused for longer than `ROLLBACK_BOUND`, the session is closed
+/// and its backend leaves the server, so no transaction outlives the widget.
+#[tokio::test]
+async fn refused_rollbacks_never_leave_the_transaction_open() {
+    for url in pg_urls() {
+        let params = params_from_url(&url, DriverKind::Postgres);
+        let relay = Refuser::start(&params, Refused::RollbackByServer).await;
+        let board = connect(&relay.params(&params)).await;
+        let watch = connect(&params).await;
+        let pid = scalar(&board, "SELECT pg_backend_pid()::text").await;
+        for refused in [3, 5] {
+            relay.refuse(refused);
+            let out = run(board.as_ref(), "SELECT 1", WIDGET_TIMEOUT).await;
+            assert_eq!(int(&first(&out.unwrap())), 1, "{refused} refused");
+            assert_eq!(relay.left(), 0, "{refused} refused");
+            assert!(!board.is_lost(), "{refused} refused");
+            assert_eq!(scalar(&board, "SELECT pg_backend_pid()::text").await, pid);
+            // Outside the read-only transaction: the session's default again.
+            assert_eq!(scalar(&board, "SHOW transaction_read_only").await, "off");
+        }
+
+        relay.refuse(usize::MAX);
+        let started = Instant::now();
+        let e = run(board.as_ref(), "SELECT 1", WIDGET_TIMEOUT).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::ConnectionLost, "{}", e.message);
+        assert!(started.elapsed() >= ROLLBACK_BOUND, "{:?}", started.elapsed());
+        assert_eq!(
+            board.execute("SELECT 1").await.unwrap_err().kind,
+            ErrorKind::ConnectionLost
+        );
+        let mut gone = false;
+        for _ in 0..100 {
+            let sql = format!("SELECT count(*)::text FROM pg_stat_activity WHERE pid = {pid}");
+            if scalar(&watch, &sql).await == "0" {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(gone, "backend {pid} still in pg_stat_activity after 5 s");
+        let _ = watch.close().await;
+    }
+}
+
+/// MySQL / MariaDB: `completion_type` turns a plain `ROLLBACK` into `ROLLBACK AND CHAIN`
+/// (1: a new transaction opens at once) or `ROLLBACK RELEASE` (2: the server closes the
+/// session). Whatever the session's value, a run ends outside any transaction, on a
+/// session that is still open (#820).
+#[tokio::test]
+async fn rollback_ignores_completion_type() {
+    for t in targets(WIDGET_TIMEOUT).await {
+        if !t.is_mysql_family() {
+            continue;
+        }
+        // The probe sees an open transaction.
+        t.board.execute("START TRANSACTION").await.unwrap();
+        assert!(in_transaction(&t).await, "{}", t.label);
+        t.board.execute("ROLLBACK").await.unwrap();
+        assert!(!in_transaction(&t).await, "{}", t.label);
+        for completion_type in [0, 1, 2] {
+            let label = format!("{} completion_type = {completion_type}", t.label);
+            t.board
+                .execute(&format!("SET SESSION completion_type = {completion_type}"))
+                .await
+                .unwrap_or_else(|e| panic!("{label}: {}", e.message));
+            let out = t
+                .run_ok(&format!("SELECT count(*) FROM {}", t.table))
+                .await;
+            assert_eq!(int(&first(&out)), 3, "{label}");
+            assert!(!t.board.is_lost(), "{label}");
+            assert!(!in_transaction(&t).await, "{label}");
+            // Still open: the next run gets its rows.
+            let out = t
+                .run_ok(&format!("SELECT count(*) FROM {}", t.table))
+                .await;
+            assert_eq!(int(&first(&out)), 3, "{label}");
+        }
+    }
+}
+
+/// Whether the board session is inside a transaction, asked on the session itself.
+/// MariaDB has `@@in_transaction`. MySQL refuses to change the characteristics of the next
+/// transaction while one is open (error 1568); outside one, `SET TRANSACTION READ ONLY` is
+/// what the next run asks for anyway. (`information_schema.innodb_trx` does not list a
+/// read-only transaction that wrote nothing.)
+async fn in_transaction(t: &Target) -> bool {
+    let sql = if t.is(DriverKind::MariaDb) {
+        "SELECT @@in_transaction"
+    } else {
+        "SET TRANSACTION READ ONLY"
+    };
+    match t.board.execute(sql).await {
+        Ok(out) if t.is(DriverKind::MariaDb) => int(&first(&out)) != 0,
+        Ok(_) => false,
+        Err(e) if e.message.contains("while a transaction is in progress") => true,
+        Err(e) => panic!("{}: {sql}: {}", t.label, e.message),
     }
 }

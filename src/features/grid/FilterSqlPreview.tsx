@@ -51,7 +51,7 @@ export function FilterSqlPreview({ state, onClose }: { state: SqlPreviewState; o
       aria-label={f.sqlPreviewLabel}
       tabIndex={-1}
       onKeyDown={onKeyDown}
-      className="absolute top-full left-0 z-40 mt-1 flex w-[32rem] max-w-[80vw] flex-col gap-2 rounded-lg border border-pill-border bg-pill p-2 text-sm text-text shadow-lg outline-none"
+      className="absolute top-full left-0 z-popover mt-1 flex w-[32rem] max-w-[80vw] flex-col gap-2 rounded-lg border border-pill-border bg-pill p-2 text-sm text-text shadow-lg outline-none"
     >
       {state.status === "loading" && <p role="status">{f.sqlLoading}</p>}
       {state.status === "error" && (

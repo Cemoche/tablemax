@@ -12,7 +12,14 @@ import { usePendingChanges } from "../../stores/pendingChanges";
 import { useQueryRuns } from "../../stores/queryRuns";
 import { useTransfers } from "../../stores/transfers";
 import { DEFAULT_SETTINGS, __resetSettingsQueueForTests, useSettings } from "../../stores/settings";
-import { type Workspace, documentCapabilities, keyValueCapabilities, useWorkspaces } from "../../stores/workspaces";
+import {
+  type Workspace,
+  clickHouseCapabilities,
+  documentCapabilities,
+  keyValueCapabilities,
+  sqlCapabilities,
+  useWorkspaces,
+} from "../../stores/workspaces";
 import { onWindowResized } from "../../lib/windowResize";
 import { SYSTEM_TITLE_BAR_GLOBAL, TRAFFIC_LIGHTS_GLOBAL } from "../../lib/windowFrame";
 import { expectSoftDisabled } from "../../test/softDisabled";
@@ -56,6 +63,7 @@ const ws = (over: Partial<Workspace> = {}): Workspace => ({
   color: "swatch-2",
   envTag: "prod",
   dialect: "postgres",
+  capabilities: sqlCapabilities("postgres"),
   status: "connected",
   serverVersion: "16.4",
   database: "shop",
@@ -175,6 +183,50 @@ test("commit_group_follows_pending_changes", async () => {
   act(() => usePendingChanges.setState({ committing: { t1: true } }));
   expect(button(t.commit)).toHaveAttribute("aria-disabled", "true");
   expect(screen.queryByRole("button", { name: t.discard })).toBeNull();
+});
+
+test("without grid editing the commit group is off, says why in its tooltip, and acts on nothing", async () => {
+  const user = userEvent.setup();
+  const commit = vi.fn();
+  const discard = vi.fn();
+  usePendingChanges.setState({ commit, discard });
+  useFlags.setState({ clickhouse: true });
+  onTestFinished(() => useFlags.setState({ clickhouse: false }));
+  setup(ws({ dialect: "clickHouse", kind: "clickHouse", capabilities: { ...clickHouseCapabilities } }));
+  // Even a draft already in the store (cannot exist for such a table today) must stay droppable.
+  act(() => {
+    usePendingChanges.getState().addInsert("t1", obj);
+  });
+  for (const name of [t.preview, t.commit]) {
+    const b = screen.getByRole("button", { name });
+    expect(b).toHaveAttribute("aria-disabled", "true");
+    expect(b).toHaveAttribute("data-tooltip", strings.grid.readOnlyEngine);
+    await user.click(b);
+  }
+  // Discard is never gated by the engine: whatever is held can be dropped.
+  const discardButton = screen.getByRole("button", { name: t.discard });
+  expect(discardButton).not.toHaveAttribute("aria-disabled");
+  await user.click(discardButton);
+  expect(discard).toHaveBeenCalledWith("t1");
+  // The reason is also read by assistive tech with the Commit button.
+  const commitButton = screen.getByRole("button", { name: t.commit });
+  expect(commitButton).toHaveAccessibleDescription(expect.stringContaining(strings.grid.readOnlyEngine));
+  expect(commit).not.toHaveBeenCalled();
+  expect(useChrome.getState().previews.t1).toBeUndefined();
+});
+
+test("without a SQL editor (documents, keys) the Commit tooltip does not point to one", () => {
+  setup(ws({ dialect: null, kind: "redis", capabilities: { ...keyValueCapabilities } }));
+  expect(screen.getByRole("button", { name: t.commit })).toHaveAttribute("data-tooltip", strings.grid.readOnlyEngineNoSql);
+  expect(strings.grid.readOnlyEngineNoSql).not.toContain("SQL editor");
+});
+
+test("a workspace whose capabilities are not known yet has the commit group off (fail closed)", () => {
+  setup(ws({ capabilities: undefined }));
+  act(() => {
+    usePendingChanges.getState().addInsert("t1", obj);
+  });
+  expect(screen.getByRole("button", { name: t.commit })).toHaveAttribute("aria-disabled", "true");
 });
 
 test("structure changes commit only once their SQL is shown: Commit is off until then, and says why", async () => {
@@ -532,7 +584,7 @@ test("the space around the status pill moves and maximizes the window", async ()
   const area = pill.parentElement as HTMLElement;
   expect(area).toHaveAttribute("data-pill-area");
   expect(area.className).toContain("flex-1");
-  expect(area.className).toMatch(/\bpx-\d/);
+  expect(area.querySelectorAll("[data-pill-gutter]")).toHaveLength(2);
   await user.dblClick(area);
   expect(ipc.windowStartDrag).toHaveBeenCalledTimes(1);
   expect(ipc.windowToggleMaximize).toHaveBeenCalledTimes(1);
@@ -658,6 +710,17 @@ test("no traffic light space off macOS, nor under the macOS system title bar", a
     expect(ipc.windowIsFullscreen).not.toHaveBeenCalled();
     view.unmount();
   }
+});
+
+test("the SQL button on a disconnected workspace opens no tab and offers to connect (#371)", async () => {
+  const user = userEvent.setup();
+  setup(ws({ status: "disconnected" }));
+  const before = useWorkspaces.getState().workspaces[0].tabs.length;
+  await user.click(screen.getByRole("button", { name: t.sql }));
+  expect(useWorkspaces.getState().workspaces[0].tabs).toHaveLength(before);
+  expect(useWorkspaces.getState().queryTabAsk).toEqual({ wsId: "w1", request: {} });
+  expect(useWorkspaces.getState().connectRequest).toBeNull();
+  useWorkspaces.setState({ queryTabAsk: null });
 });
 
 test("toolbar buttons run their actions", async () => {
@@ -854,6 +917,36 @@ test("Ctrl+Shift+R reconnects the disconnected workspace on screen (#90)", async
   // Alt+R: no table tab is loaded in a disconnected workspace.
   await userEvent.setup().keyboard("{Alt>}r{/Alt}");
   expect(useChrome.getState().reloads).toEqual({});
+});
+
+test("on a document workspace a saved Confirm all queries is not shown as active (#754)", async () => {
+  const user = userEvent.setup();
+  useConnections.setState({ items: [cfg({ kind: "mongoDb", safeMode: "confirmAll" })] });
+  setup(ws({ dialect: null, kind: "mongoDb", capabilities: documentCapabilities, safeMode: "confirmAll" }));
+  const button = screen.getByRole("button", { name: t.safeModeNotApplicable });
+  expect(screen.queryByRole("button", { name: t.safeMode(strings.safety.bannerModeConfirmAll) })).toBeNull();
+  await user.click(button);
+  const menu = screen.getByRole("menu", { name: t.safeModeMenu });
+  const items = within(menu).getAllByRole("menuitemradio");
+  const all = items[3];
+  expect(all).toHaveAttribute("aria-disabled", "true");
+  expect(all).toHaveAttribute("aria-checked", "false");
+  expect(all.getAttribute("aria-describedby")).toBeTruthy();
+  expect(document.getElementById(all.getAttribute("aria-describedby") ?? "")?.textContent).toBe(
+    strings.safety.confirmAllNotApplicable,
+  );
+  await user.click(all);
+  expect(ipc.connectionSave).not.toHaveBeenCalled();
+});
+
+test("on a document workspace the other levels still save", async () => {
+  const user = userEvent.setup();
+  vi.mocked(ipc.connectionSave).mockImplementation(async (c) => c);
+  useConnections.setState({ items: [cfg({ kind: "mongoDb" })] });
+  setup(ws({ dialect: null, kind: "mongoDb", capabilities: documentCapabilities }));
+  await user.click(screen.getByRole("button", { name: t.safeMode(strings.safety.bannerModeConfirmWrites) }));
+  await user.click(within(screen.getByRole("menu")).getByRole("menuitemradio", { name: strings.safety.modeOff }));
+  expect(ipc.connectionSave).toHaveBeenCalledWith({ ...cfg({ kind: "mongoDb" }), safeMode: "off" }, null, null);
 });
 
 test("the safe mode menu shows the enforced mode and saves the connection's level", async () => {

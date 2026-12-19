@@ -1,4 +1,4 @@
-import { type ReactNode, type RefObject, useEffect, useId, useRef, useState } from "react";
+import { type ReactNode, type RefObject, useEffect, useId, useMemo, useRef, useState } from "react";
 import * as ipc from "../../lib/ipc";
 import { useAction } from "../../lib/keymap";
 import { isDisabled } from "../../lib/softDisabled";
@@ -8,13 +8,16 @@ import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useGridViews } from "../../stores/gridViews";
 import { usePendingChanges, useTableRevision } from "../../stores/pendingChanges";
 import { useSettings } from "../../stores/settings";
-import { capabilitiesOf, useWorkspaces } from "../../stores/workspaces";
+import { useTransfers } from "../../stores/transfers";
+import { capabilitiesOf, gridEditingOf, useWorkspaces } from "../../stores/workspaces";
 import { ConfirmRunDialog } from "../safety/ConfirmRunDialog";
+import { readOnlyReason } from "../structure/columnChecks";
 import { addColumn, addIndex, columnNamesAfter } from "../structure/draft";
 import { IndexView } from "../structure/IndexView";
 import { planRemarks } from "../structure/notes";
 import { StructureChangesPanel } from "../structure/StructureChangesPanel";
 import { StructureTab } from "../structure/StructureTab";
+import { exportSupported, importSupported } from "../transfer/exportSupport";
 import { usePaneFocused } from "../workspace/paneContext";
 import { type LiveEnvSource, useLiveEnv } from "../workspace/useLiveEnv";
 import { Breadcrumb } from "./Breadcrumb";
@@ -23,6 +26,7 @@ import { CopyNotice } from "./CopyNotice";
 import { reconcileLayout } from "./columnLayout";
 import { DataGrid, type GridEditing } from "./DataGrid";
 import { isTruncated } from "./editing";
+import { exportTarget, pageExport, selectedRowsExport, tableExport } from "./exportSources";
 import { FilterBar } from "./FilterBar";
 import { GridContextMenu, type MenuItem, joinMenuGroups } from "./GridContextMenu";
 import { PendingChangesPanel } from "./PendingChangesPanel";
@@ -81,10 +85,12 @@ function CommitConfirmDialog({
   // What had the focus when the confirmation appeared (the toolbar's Commit, the grid…),
   // read before the dialog's own autofocus moves it (as useRestoreFocus does).
   const opener = useRef<Element | null>(null);
-  if (!confirm) {
-    opener.current = null;
-    return null;
-  }
+  // Forgotten once the dialog is gone (committed), so the next one captures its own.
+  useEffect(() => {
+    if (!confirm) opener.current = null;
+  }, [confirm]);
+  if (!confirm) return null;
+  // Set once per opening (the lazy-initialisation pattern React allows for a ref).
   opener.current ??= document.activeElement;
   const store = usePendingChanges.getState;
   return (
@@ -144,7 +150,7 @@ export function TableDataTab(props: Props) {
           hidden={view !== "structure"}
           className="min-h-0 flex-1"
         >
-          <StructureTab workspaceId={props.workspaceId} object={props.object} dialect={props.dialect} />
+          <StructureTab workspaceId={props.workspaceId} tabId={props.tabId} object={props.object} dialect={props.dialect} />
         </div>
       )}
       {seen.index && (
@@ -155,7 +161,7 @@ export function TableDataTab(props: Props) {
           hidden={view !== "index"}
           className="min-h-0 flex-1"
         >
-          <IndexView workspaceId={props.workspaceId} object={props.object} />
+          <IndexView workspaceId={props.workspaceId} tabId={props.tabId} object={props.object} />
         </div>
       )}
     </>
@@ -214,7 +220,13 @@ function TableDataView({
   const t = usePagedTable(workspaceId, object, tabId, pageSizeSetting);
   // The toolbar's Reload (and Mod+R) reload this tab's page like its own Reload button.
   useOnRequest(useChrome((s) => s.reloads[tabId] ?? 0), t.reload);
-  const e = useTableEditing({ workspaceId, tabId, object, result: t.result, reload: t.reload });
+  // Rows are editable only when the workspace's connection reported `gridEditing` (never the
+  // dialect alone; unknown: off). A boolean selector, so the object below is stable.
+  const gridEditing = useWorkspaces((st) => gridEditingOf(st.workspaces.find((w) => w.id === workspaceId)));
+  const sqlEditor = useWorkspaces((st) => st.workspaces.find((w) => w.id === workspaceId)?.capabilities?.sqlEditor);
+  const caps = useMemo(() => ({ gridEditing, sqlEditor }), [gridEditing, sqlEditor]);
+  const e = useTableEditing({ workspaceId, tabId, object, result: t.result, reload: t.reload, caps });
+  const cancelFailure = usePendingChanges((st) => st.cancelFailures[tabId]);
   // The table's structure changed (a structure commit in this tab, or in another tab or pane
   // showing the table): the page shown has the old columns, so it is loaded again. Not over
   // pending row changes (they belong to the rows shown), nor after a commit whose outcome is
@@ -236,7 +248,12 @@ function TableDataView({
     if (!onSelectRow || !t.result || !takeJumpSelection(tabId, t.resultKey)) return;
     if (t.result.rows.length === 1) onSelectRow(0);
   }, [onSelectRow, t.result, t.resultKey, tabId]);
-  const copy = useSelectionCopy(e.model, dialect, object);
+  // A truncated cell of a copy is loaded whole by its row key (#436); a row without one cannot be.
+  const copy = useSelectionCopy(e.model, dialect, object, (row, col) => {
+    const key = e.model?.rowKeyAt(row);
+    const name = e.model?.columns[col];
+    return key && name !== undefined ? () => ipc.cellValue(workspaceId, object, key, name) : null;
+  });
   const rows = t.result?.rows.length ?? 0;
   const from = t.offset + 1;
   const columns = (e.info?.columns ?? t.result?.columns ?? []).map((c) => c.name);
@@ -406,6 +423,88 @@ function TableDataView({
         : []),
     ];
   };
+  // Import / export, Task 9: the export window on every row through the filters and order,
+  // the page shown, or the selected rows (by row key), where the connection exports
+  // (`exportSupported`, as the sidebar's Export…; never documents).
+  const documents = useWorkspaces((st) => {
+    const w = st.workspaces.find((x) => x.id === workspaceId);
+    return w ? capabilitiesOf(w).documents : true;
+  });
+  const exportable = exportSupported(dialect) && !documents;
+  // Import / export, Task 12: a CSV file into this table (not a view), where the connection
+  // imports (as the sidebar's Import from CSV…).
+  const importsCsv = useWorkspaces((st) => {
+    const w = st.workspaces.find((x) => x.id === workspaceId);
+    return w ? importSupported(w.dialect, capabilitiesOf(w)) : false;
+  });
+  const importItems: MenuItem[] =
+    importsCsv && e.info?.kind === "table"
+      ? [
+          { heading: strings.grid.menu.import },
+          {
+            label: strings.grid.menu.importCsv,
+            ariaLabel: strings.grid.menu.importCsvLabel,
+            indent: true,
+            onSelect: () => useTransfers.getState().openImport({ workspaceId, object }),
+          },
+        ]
+      : [];
+  // Read from the database: the window says the tab's pending changes are not in the file.
+  const pendingRows = usePendingChanges((st) => st.rowCount(tabId));
+  const exportFrom = exportTarget(workspaceId, object, e.info, columns, dialect, pendingRows);
+  const shownNames = shownCols.map((i) => modelCols[i]).filter((n): n is string => n !== undefined);
+  const openExport = useTransfers.getState().openExport;
+  const exportAll = () =>
+    openExport(tableExport(exportFrom, { filters: t.filters, combine: t.combine, sort: t.sort }, shownNames));
+  useOnRequest(useChrome((s) => s.exports[tabId] ?? 0), () => {
+    if (exportable) exportAll();
+  });
+  const exportItems = (rows: number[]): MenuItem[] => {
+    if (!exportable) return [];
+    const m = strings.grid.menu;
+    // The page as shown: not while another one loads or after a failed load.
+    const loaded = !t.loading && !t.error ? t.result : null;
+    const selected =
+      e.model && t.result
+        ? selectedRowsExport(
+            exportFrom,
+            { rows: e.model.rows, columns: t.result.columns.map((c) => c.name), data: t.result.rows },
+            rows,
+            shownNames,
+          )
+        : null;
+    return [
+      { heading: m.export },
+      { label: m.exportAll, ariaLabel: m.exportAllLabel, indent: true, onSelect: exportAll },
+      ...(loaded
+        ? [
+            {
+              label: m.exportPage,
+              ariaLabel: m.exportPageLabel,
+              indent: true,
+              onSelect: () =>
+                openExport(
+                  pageExport(
+                    exportFrom,
+                    { object, limit: t.pageSize, offset: t.offset, sort: t.sort, filters: t.filters, combine: t.combine },
+                    shownNames,
+                    loaded.rows.length,
+                  ),
+                ),
+            },
+          ]
+        : []),
+      selected && !("reason" in selected)
+        ? { label: m.exportSelected, ariaLabel: m.exportSelectedLabel, indent: true, onSelect: () => openExport(selected) }
+        : {
+            label: m.exportSelectedOff(selected?.reason ?? strings.grid.exportReason.noKey),
+            indent: true,
+            disabled: true,
+            reachable: true,
+            onSelect: () => {},
+          },
+    ];
+  };
   const quickLookItems = (row: number, col: number): MenuItem[] => [
     { label: strings.grid.menu.quickLook, shortcut: "Enter", onSelect: () => setQuickLook({ row, col }) },
   ];
@@ -463,8 +562,11 @@ function TableDataView({
       .editStructure(tabId, object, [], (d) =>
         view === "structure" && tableInfo ? addColumn(d, dialect, columnNamesAfter(tableInfo, d)).draft : addIndex(d).draft,
       );
+  // The Structure view keeps views and system tables read-only (`readOnlyReason`): no
+  // + Column there either. A table without a key is altered like any other.
+  const columnsReadOnly = view === "structure" && tableInfo !== null && readOnlyReason(tableInfo, dialect) !== null;
   const structureAdd =
-    structureEditing && tableInfo && !active
+    structureEditing && tableInfo && !active && !columnsReadOnly
       ? {
           label: addText.add,
           // Off while row changes are pending: the tooltip says why.
@@ -484,7 +586,13 @@ function TableDataView({
   const menuItems = target
     ? joinMenuGroups(
         target.col === null
-          ? [links.menuItems(target.row, target.col), copy.menuItems(target.block, shownCols), e.rowItems]
+          ? [
+              links.menuItems(target.row, target.col),
+              copy.menuItems(target.block, shownCols),
+              e.rowItems,
+              exportItems(target.block.rows),
+              importItems,
+            ]
           : [
               [...e.reasonItems, ...quickLookItems(target.row, target.col)],
               links.menuItems(target.row, target.col),
@@ -493,6 +601,8 @@ function TableDataView({
               quickFilterItems(target.row, target.col),
               sortItems(target.col),
               e.rowItems,
+              exportItems(target.block.rows),
+              importItems,
             ],
       )
     : [];
@@ -509,8 +619,11 @@ function TableDataView({
         <div className="flex h-full min-h-0 flex-col">
           <Breadcrumb workspaceId={workspaceId} tabId={tabId} object={object} filters={t.filters} combine={t.combine} />
           {/* Kept once opened, hidden while closed: rows typed but not applied come back (#103). */}
+          {/* In a pane too low for the bar and the bottom bar (a narrow split pane, where both
+              wrap onto several rows), the bar gives way and scrolls on its own instead of
+              spilling under the bottom bar (#636). */}
           {(filtersOpen || barMounted) && (
-            <div ref={filterBarRef} hidden={!filtersOpen}>
+            <div ref={filterBarRef} hidden={!filtersOpen} className="min-h-0 shrink overflow-y-auto">
               <FilterBar
                 id={filterBarId}
                 dialect={dialect}
@@ -526,6 +639,7 @@ function TableDataView({
                 focusSeq={filterFocus}
                 start={filterStart}
                 blocked={e.rowCount > 0 ? strings.grid.commitOrDiscardFirst : null}
+                onExport={exportable ? exportAll : undefined}
               />
             </div>
           )}
@@ -592,6 +706,7 @@ function TableDataView({
                     onQuickLook={(row, col) => setQuickLook({ row, col })}
                     onRowsAction={e.rowsAction}
                     onCopyCells={copy.copyCells}
+                    onSelectionChange={copy.selectionChanged}
                     onSelectedRows={setSelectedRows}
                     focusRequest={gridFocus}
                   />
@@ -650,6 +765,12 @@ function TableDataView({
           {e.failure}
         </div>
       )}
+      {/* A cancel that did not stop the running commit (#437), in every view, until it ends. */}
+      {cancelFailure && (
+        <div role="alert" className="shrink-0 break-words border-t border-border px-3 py-1 text-sm text-danger-text">
+          {cancelFailure}
+        </div>
+      )}
       <TableBottomBar
         view={view}
         onView={onView}
@@ -670,6 +791,11 @@ function TableDataView({
                       ? strings.grid.rowsSelected(selectedRows, e.model?.rows.length ?? rows)
                       : t.offset === 0 && !t.hasNext && t.rowCount?.t === "exact"
                         ? strings.grid.rowCount(rows)
+                        : t.countStopError && t.countState === "slow"
+                          ? strings.grid.countStillRunning(
+                              strings.grid.footerRange(from, from + rows - 1, formatRowCount(t.rowCount, true)),
+                              t.countStopError.message,
+                            )
                         : t.countState === "cancelled" && t.rowCount?.t !== "exact"
                           ? strings.grid.countCancelled(
                               strings.grid.footerRange(from, from + rows - 1, formatRowCount(t.rowCount, true)),

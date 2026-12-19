@@ -7,17 +7,23 @@
 //! confirmed by the save dialog, and the final rename replaces it. One that did not exist
 //! then is never replaced: the part is hard-linked to the chosen name, which fails when
 //! a file appeared there meanwhile (another export of the same table, …).
+//!
+//! [`write_whole`] writes bytes already in memory (a diagram image) the same way, in one
+//! blocking call: same part file, same move.
 
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use super::jobs::{Job, PartPaths};
+use crate::driver::Held;
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::private_fs;
 
@@ -25,7 +31,14 @@ use crate::private_fs;
 pub const CHUNK_BYTES: usize = 64 * 1024;
 /// Pieces waiting for the writer thread.
 pub const CHUNK_QUEUE: usize = 8;
+/// How long [`FileSink::commit`] waits for the writer thread (flush, `sync_all`, move)
+/// before it gives up on a disk that does not answer.
+pub const COMMIT_TIMEOUT: Duration = Duration::from_secs(300);
 const PART_SUFFIX: &str = ".tablemax-part";
+/// Most bytes of the target's name the part file's name keeps: the dot, the tag and the
+/// suffix (24 bytes) come on top, and the whole must fit the 255-byte name limit of common
+/// file systems. A name the user typed in the dialog can be longer than that.
+const PART_NAME_BYTES: usize = 200;
 
 /// The part file of `target`: hidden, in the same folder (so the final move stays on one
 /// file system), with a random 8-hex-digit tag.
@@ -35,7 +48,17 @@ pub fn part_path(target: &Path) -> AppResult<PathBuf> {
         .ok_or_else(|| AppError::new(ErrorKind::Invalid, "the chosen file has no name"))?;
     let tag = uuid::Uuid::new_v4().simple().to_string();
     let mut part = OsString::from(".");
-    part.push(name);
+    if name.len() > PART_NAME_BYTES {
+        // Only the hidden part file gets a shorter name; the target keeps the typed one.
+        let lossy = name.to_string_lossy();
+        let mut cut = PART_NAME_BYTES;
+        while !lossy.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        part.push(&lossy[..cut]);
+    } else {
+        part.push(name);
+    }
     part.push(format!(".{}{PART_SUFFIX}", &tag[..8]));
     Ok(target.with_file_name(part))
 }
@@ -48,18 +71,37 @@ fn writer_gone() -> AppError {
     AppError::new(ErrorKind::Io, "the file writer stopped")
 }
 
+fn timed_out() -> AppError {
+    AppError::new(
+        ErrorKind::Io,
+        "could not save the file: the disk did not answer in time, the export was stopped",
+    )
+}
+
 fn cancelled() -> AppError {
     AppError::new(ErrorKind::Cancelled, "export cancelled")
 }
 
-fn appeared(target: &Path) -> AppError {
-    let name = target
+fn shown_name(target: &Path) -> String {
+    target
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn appeared(target: &Path) -> AppError {
+    let name = shown_name(target);
     AppError::new(
         ErrorKind::Io,
         format!("could not save the file: {name} was created meanwhile, it was kept"),
+    )
+}
+
+fn exists(target: &Path) -> AppError {
+    let name = shown_name(target);
+    AppError::new(
+        ErrorKind::Io,
+        format!("could not save the file: {name} already exists, it was kept"),
     )
 }
 
@@ -101,8 +143,66 @@ fn finish(part: &Path, target: &Path, how: Finish) -> AppResult<()> {
     Ok(())
 }
 
+/// Creates `part` for `target` (exclusive, never through a link, 0600 on Unix) and says how
+/// it will become `target`: a file there now was confirmed by the save dialog (see
+/// [`Finish`]), unless `confirmed` is false (a name the dialog never showed): then a file
+/// there is kept and nothing is created. Blocking.
+fn create_part(part: &Path, target: &Path, confirmed: bool) -> AppResult<(File, Finish)> {
+    let how = match fs::symlink_metadata(target) {
+        Ok(_) if confirmed => Finish::Replace,
+        Ok(_) => return Err(exists(target)),
+        Err(_) => Finish::Keep,
+    };
+    let file = private_fs::create_new_private_file(part)
+        .map_err(|e| io_err("could not create the file", e))?;
+    Ok((file, how))
+}
+
+/// Writes `bytes` to `target` through a part file (created like [`FileSink`]'s, written,
+/// `sync_all`, then moved by the same rule as [`FileSink::commit`]); returns the bytes
+/// written. Blocking: call it through `spawn_blocking`. On any error the part file is
+/// removed, and a file that was at `target` is left as it was.
+pub fn write_whole(target: &Path, bytes: &[u8]) -> AppResult<u64> {
+    write_whole_then(target, bytes, true, || {})
+}
+
+/// [`write_whole`] to a name the save dialog did not show (the chosen name with an
+/// extension added): a file already there is never replaced (`Io`).
+pub fn write_whole_new(target: &Path, bytes: &[u8]) -> AppResult<u64> {
+    write_whole_then(target, bytes, false, || {})
+}
+
+/// [`write_whole`] (`confirmed`) or [`write_whole_new`], running `before_move` once the
+/// part is complete (tests use it to make a file appear meanwhile).
+fn write_whole_then(
+    target: &Path,
+    bytes: &[u8],
+    confirmed: bool,
+    before_move: impl FnOnce(),
+) -> AppResult<u64> {
+    let part = part_path(target)?;
+    let (file, how) = create_part(&part, target, confirmed)?;
+    let moved = write_and_sync(file, bytes).and_then(|()| {
+        before_move();
+        finish(&part, target, how)
+    });
+    if let Err(e) = moved {
+        let _ = fs::remove_file(&part);
+        return Err(e);
+    }
+    Ok(bytes.len() as u64)
+}
+
+/// Writes `bytes`, syncs and closes `file`.
+fn write_and_sync(mut file: File, bytes: &[u8]) -> AppResult<()> {
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| io_err("could not write the file", e))
+}
+
 enum Cmd {
-    Chunk(Vec<u8>),
+    /// Bytes to write, and the stream budget they hold: given back once written.
+    Chunk(Vec<u8>, Option<Held>),
     Commit,
 }
 
@@ -114,15 +214,19 @@ fn write_all(
     part: &Path,
     target: &Path,
     how: Finish,
+    abandoned: &AtomicBool,
 ) -> AppResult<Option<u64>> {
     let mut out = BufWriter::with_capacity(CHUNK_BYTES, file);
     let mut written = 0u64;
     while let Some(cmd) = rx.blocking_recv() {
         match cmd {
-            Cmd::Chunk(bytes) => {
+            Cmd::Chunk(bytes, held) => {
                 out.write_all(&bytes)
                     .map_err(|e| io_err("could not write the file", e))?;
                 written += bytes.len() as u64;
+                // In the file's buffer or on disk now: the bytes in flight go back.
+                drop(bytes);
+                drop(held);
             }
             Cmd::Commit => {
                 let file = out
@@ -131,6 +235,11 @@ fn write_all(
                 file.sync_all()
                     .map_err(|e| io_err("could not write the file", e))?;
                 drop(file);
+                // The commit gave up on this thread while the disk did not answer: the
+                // export was reported as failed, so the file must not appear now.
+                if abandoned.load(Ordering::SeqCst) {
+                    return Err(timed_out());
+                }
                 finish(part, target, how)?;
                 return Ok(Some(written));
             }
@@ -146,6 +255,8 @@ struct Writer {
     how: Finish,
     parts: PartPaths,
     failure: Arc<Mutex<Option<AppError>>>,
+    /// Set when the commit stopped waiting for this thread.
+    abandoned: Arc<AtomicBool>,
 }
 
 impl Writer {
@@ -153,7 +264,14 @@ impl Writer {
     /// a `write` that finds the channel closed reports it. The part file is gone (moved or
     /// removed) when it returns, and no longer registered on the job.
     fn run(self, file: File, mut rx: mpsc::Receiver<Cmd>) -> AppResult<u64> {
-        let outcome = write_all(file, &mut rx, &self.part, &self.target, self.how);
+        let outcome = write_all(
+            file,
+            &mut rx,
+            &self.part,
+            &self.target,
+            self.how,
+            &self.abandoned,
+        );
         if let Err(e) = &outcome {
             *self.failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.clone());
         }
@@ -176,6 +294,7 @@ pub struct FileSink {
     tx: mpsc::Sender<Cmd>,
     writer: JoinHandle<AppResult<u64>>,
     failure: Arc<Mutex<Option<AppError>>>,
+    abandoned: Arc<AtomicBool>,
 }
 
 impl FileSink {
@@ -193,15 +312,10 @@ impl FileSink {
         // Registered first: an app exit while the file is being created still removes it.
         parts.add(part.clone());
         let (open, look) = (part.clone(), target.clone());
-        let opened = tokio::task::spawn_blocking(move || {
-            let replace = fs::symlink_metadata(&look).is_ok();
-            private_fs::create_new_private_file(&open)
-                .map(|file| (file, replace))
-                .map_err(|e| io_err("could not create the file", e))
-        })
-        .await
-        .unwrap_or_else(|e| Err(AppError::new(ErrorKind::Io, e.to_string())));
-        let (file, replace) = match opened {
+        let opened = tokio::task::spawn_blocking(move || create_part(&open, &look, true))
+            .await
+            .unwrap_or_else(|e| Err(e.into()));
+        let (file, how) = match opened {
             Ok(opened) => opened,
             Err(e) => {
                 parts.remove(&part);
@@ -218,25 +332,34 @@ impl FileSink {
         }
         let (tx, rx) = mpsc::channel(CHUNK_QUEUE);
         let failure = Arc::new(Mutex::new(None));
+        let abandoned = Arc::new(AtomicBool::new(false));
         let writer = Writer {
             part,
             target,
-            how: if replace { Finish::Replace } else { Finish::Keep },
+            how,
             parts,
             failure: failure.clone(),
+            abandoned: abandoned.clone(),
         };
         let writer = tokio::task::spawn_blocking(move || writer.run(file, rx));
         Ok(FileSink {
             tx,
             writer,
             failure,
+            abandoned,
         })
     }
 
     /// Queues `chunk` (waits while [`CHUNK_QUEUE`] chunks are pending). A failed writer
     /// thread is reported here as `Io` (possibly one call after the failing write).
     pub async fn write(&self, chunk: Vec<u8>) -> AppResult<()> {
-        if self.tx.send(Cmd::Chunk(chunk)).await.is_ok() {
+        self.write_holding(chunk, None).await
+    }
+
+    /// [`Self::write`], keeping `held` (bytes of a stream budget) until the chunk is
+    /// written: what the chunk was made from counts as in flight until then.
+    pub async fn write_holding(&self, chunk: Vec<u8>, held: Option<Held>) -> AppResult<()> {
+        if self.tx.send(Cmd::Chunk(chunk, held)).await.is_ok() {
             return Ok(());
         }
         Err(self
@@ -250,13 +373,33 @@ impl FileSink {
     /// Writes what is queued, flushes, syncs and moves the part file to the chosen name;
     /// returns the bytes written. On error the part file is removed.
     pub async fn commit(self) -> AppResult<u64> {
-        let FileSink { tx, writer, .. } = self;
-        // A closed channel means the writer already failed: its error comes from `writer`.
-        let _ = tx.send(Cmd::Commit).await;
-        drop(tx);
-        writer
-            .await
-            .map_err(|e| AppError::new(ErrorKind::Io, e.to_string()))?
+        self.commit_within(COMMIT_TIMEOUT).await
+    }
+
+    /// [`Self::commit`], giving up after `limit` (`Io`, "did not answer"): a disk that hangs
+    /// in `sync_all` must not hold the export's final event back for ever. The writer
+    /// thread cannot be stopped; it is told not to move the file if it ever gets there,
+    /// and its part file stays registered on the job (removed at exit).
+    pub async fn commit_within(self, limit: Duration) -> AppResult<u64> {
+        let FileSink {
+            tx,
+            writer,
+            abandoned,
+            ..
+        } = self;
+        let work = async {
+            // A closed channel means the writer already failed: its error comes from `writer`.
+            let _ = tx.send(Cmd::Commit).await;
+            drop(tx);
+            writer.await.map_err(AppError::from)?
+        };
+        match tokio::time::timeout(limit, work).await {
+            Ok(done) => done,
+            Err(_) => {
+                abandoned.store(true, Ordering::SeqCst);
+                Err(timed_out())
+            }
+        }
     }
 
     /// Stops writing and waits until the part file is removed.
@@ -308,6 +451,25 @@ mod tests {
         );
     }
 
+    /// A name the user typed in the dialog can be as long as the file system allows: the
+    /// hidden part file adds a dot, a tag and a suffix, and must still fit 255 bytes.
+    #[test]
+    fn part_path_of_a_long_name_still_fits_the_file_system() {
+        for name in [
+            format!("{}.csv", "a".repeat(251)),
+            format!("{}.csv", "é".repeat(125)),
+            format!("{}.csv", "😀".repeat(63)),
+        ] {
+            assert!(name.len() > 250, "{}", name.len());
+            let target = Path::new("/d").join(&name);
+            let part = part_path(&target).unwrap();
+            let got = part.file_name().unwrap().to_str().unwrap();
+            assert!(got.len() <= 255, "{} bytes", got.len());
+            assert!(got.starts_with('.') && got.ends_with(PART_SUFFIX), "{got}");
+            assert_eq!(part.parent(), target.parent());
+        }
+    }
+
     #[tokio::test]
     async fn part_file_is_renamed_on_commit() {
         let dir = tempfile::tempdir().unwrap();
@@ -326,6 +488,40 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), "a,b\r\n1,2\r\n");
         assert_eq!(names(dir.path()), vec!["out.csv"]);
         assert!(job.part_paths().list().is_empty(), "no part left to clean up");
+    }
+
+    /// A writer thread stuck in the disk (here: asleep) does not hold `commit` for ever, and
+    /// the file it would move later is not moved.
+    #[tokio::test]
+    async fn commit_gives_up_on_a_hung_disk() {
+        let (tx, mut rx) = mpsc::channel(CHUNK_QUEUE);
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let flag = abandoned.clone();
+        let writer = tokio::task::spawn_blocking(move || {
+            // Takes the commit order, then hangs the way a `sync_all` can.
+            let _ = rx.blocking_recv();
+            std::thread::sleep(Duration::from_millis(600));
+            if flag.load(Ordering::SeqCst) {
+                Err(timed_out())
+            } else {
+                Ok(1)
+            }
+        });
+        let sink = FileSink {
+            tx,
+            writer,
+            failure: Arc::new(Mutex::new(None)),
+            abandoned: abandoned.clone(),
+        };
+        let started = std::time::Instant::now();
+        let e = sink
+            .commit_within(Duration::from_millis(100))
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Io);
+        assert!(e.message.contains("did not answer"), "{}", e.message);
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(abandoned.load(Ordering::SeqCst), "the thread is told");
     }
 
     #[cfg(unix)]
@@ -429,6 +625,134 @@ mod tests {
         assert_eq!(fs::read_to_string(&target).unwrap(), "second");
         assert_eq!(names(dir.path()), vec!["items.csv"], "no part left");
         assert!(job.part_paths().list().is_empty());
+    }
+
+    #[test]
+    fn write_whole_replaces_only_at_rename_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("shop-diagram.png");
+        assert_eq!(write_whole(&target, b"first").unwrap(), 5);
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        assert_eq!(names(dir.path()), vec!["shop-diagram.png"]);
+
+        // A file the dialog confirmed replacing stays as it was until the final move.
+        let mut before_move = None;
+        let written = write_whole_then(&target, b"second", true, || {
+            before_move = Some((fs::read(&target).unwrap(), names(dir.path())));
+        });
+        assert_eq!(written.unwrap(), 6);
+        let (old, listed) = before_move.unwrap();
+        assert_eq!(old, b"first");
+        assert_eq!(listed.len(), 2, "the complete part, next to the old file: {listed:?}");
+        assert!(listed.iter().any(|n| is_part_of(n, "shop-diagram.png")), "{listed:?}");
+        assert_eq!(fs::read(&target).unwrap(), b"second");
+        assert_eq!(names(dir.path()), vec!["shop-diagram.png"]);
+
+        // No file under the chosen name when the dialog closed, one created meanwhile: it is
+        // kept, the part removed.
+        let late = dir.path().join("late.svg");
+        let err = write_whole_then(&late, b"mine", true, || fs::write(&late, "theirs").unwrap())
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Io);
+        assert_eq!(
+            err.message,
+            "could not save the file: late.svg was created meanwhile, it was kept"
+        );
+        assert_eq!(fs::read_to_string(&late).unwrap(), "theirs");
+        assert_eq!(names(dir.path()), vec!["late.svg", "shop-diagram.png"]);
+
+        // The move fails (a folder has that name): the folder and what it holds are intact,
+        // and no part is left.
+        let busy = dir.path().join("busy.png");
+        fs::create_dir(&busy).unwrap();
+        fs::write(busy.join("inside.txt"), "kept").unwrap();
+        let err = write_whole(&busy, b"image").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Io, "{}", err.message);
+        assert!(err.message.starts_with("could not save the file: "), "{}", err.message);
+        assert_eq!(fs::read_to_string(busy.join("inside.txt")).unwrap(), "kept");
+        assert_eq!(names(dir.path()), vec!["busy.png", "late.svg", "shop-diagram.png"]);
+    }
+
+    /// A name the dialog did not show never replaces a file, whether it was there before or
+    /// appeared meanwhile.
+    #[test]
+    fn write_whole_new_never_replaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("x.html.png");
+        assert_eq!(write_whole_new(&target, b"png").unwrap(), 3);
+        assert_eq!(fs::read(&target).unwrap(), b"png");
+        let err = write_whole_new(&target, b"other").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Io);
+        assert_eq!(err.message, "could not save the file: x.html.png already exists, it was kept");
+        assert_eq!(fs::read(&target).unwrap(), b"png");
+        let late = dir.path().join("y.svg");
+        let err = write_whole_then(&late, b"mine", false, || fs::write(&late, "theirs").unwrap())
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Io);
+        assert_eq!(fs::read_to_string(&late).unwrap(), "theirs");
+        assert_eq!(names(dir.path()), vec!["x.html.png", "y.svg"], "no part left");
+    }
+
+    #[test]
+    fn write_whole_reports_an_unusable_folder_without_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = dir.path().join("gone").join("x.png");
+        let err = write_whole(&gone, b"image").unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Io);
+        assert!(err.message.starts_with("could not create the file: "), "{}", err.message);
+        let shown = dir.path().to_string_lossy();
+        assert!(!err.message.contains(shown.as_ref()), "{}", err.message);
+        assert!(err.message.len() < 200, "{}", err.message);
+        assert_eq!(write_whole(Path::new("/"), b"x").unwrap_err().kind, ErrorKind::Invalid);
+        assert!(names(dir.path()).is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let ro = dir.path().join("read-only");
+            fs::create_dir(&ro).unwrap();
+            fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+            let probe = ro.join("probe");
+            if fs::write(&probe, "").is_ok() {
+                eprintln!("skipped: running as root, mode 555 does not deny writes");
+                let _ = fs::remove_file(&probe);
+            } else {
+                let err = write_whole(&ro.join("x.png"), b"image").unwrap_err();
+                assert_eq!(err.kind, ErrorKind::Io);
+                assert!(err.message.starts_with("could not create the file: "), "{}", err.message);
+                assert!(names(&ro).is_empty());
+            }
+            fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    /// A link at the chosen name is replaced by the file (the dialog confirmed replacing
+    /// it): what it points to is never written.
+    #[cfg(unix)]
+    #[test]
+    fn write_whole_never_writes_through_a_link() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("victim.txt");
+        fs::write(&victim, "kept").unwrap();
+        let target = dir.path().join("x.png");
+        symlink(&victim, &target).unwrap();
+        write_whole(&target, b"image").unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "kept");
+        let meta = fs::symlink_metadata(&target).unwrap();
+        assert!(meta.file_type().is_file(), "the link itself was replaced");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&target).unwrap(), b"image");
+
+        let nowhere = outside.path().join("nowhere.png");
+        let dangling = dir.path().join("y.svg");
+        symlink(&nowhere, &dangling).unwrap();
+        write_whole(&dangling, b"<svg/>").unwrap();
+        assert!(fs::symlink_metadata(&nowhere).is_err(), "nothing created through the link");
+        assert_eq!(fs::read(&dangling).unwrap(), b"<svg/>");
+        assert_eq!(names(dir.path()), vec!["x.png", "y.svg"]);
+        assert_eq!(names(outside.path()), vec!["victim.txt"]);
     }
 
     #[tokio::test]

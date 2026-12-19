@@ -11,9 +11,15 @@ import {
 } from "../../stores/workspaces";
 import { useCatalog } from "../../stores/catalog";
 import { useChrome } from "../../stores/chrome";
+import { useQueryRuns } from "../../stores/queryRuns";
+import { useDiagramViews } from "../../stores/diagramViews";
 import { usePendingChanges } from "../../stores/pendingChanges";
+import { useUpdates } from "../../stores/updates";
 import { hasEditorCommand, runEditorCommand } from "../editor/editorCommands";
+import { setsOf } from "../editor/resultExport";
 import { showSidebarSegment } from "../../stores/sidebar";
+import { exportSupported, importSupported } from "../transfer/exportSupport";
+import { useTransfers } from "../../stores/transfers";
 import { canGo, goBack, goForward } from "../workspace/navigation";
 import { tabsByMru } from "../workspace/tabInfo";
 
@@ -77,7 +83,7 @@ export const ACTIONS: Action[] = [
     // On a key-value workspace (Redis) a query tab is the command console.
     titleFor: (c) => (c.workspace && queryTabKind(c.workspace) === "console" ? strings.console.newConsole : t.newQuery),
     when: (c) => c.workspace !== null && queryTabKind(c.workspace) !== null,
-    run: (c) => c.workspace && useWorkspaces.getState().openQueryTab(c.workspace.id),
+    run: (c) => c.workspace && useWorkspaces.getState().requestQueryTab(c.workspace.id),
   },
   {
     id: "tab.close",
@@ -110,6 +116,13 @@ export const ACTIONS: Action[] = [
   { id: "connection.open", title: t.showConnections, run: (c) => c.showConnections() },
   // #117: the welcome pane's Open SQLite file…, from anywhere (no shortcut).
   { id: "connection.openSqliteFile", title: t.openSqliteFile, run: (c) => c.openSqliteFile() },
+  // Distribution plan, Task 13: a manual update check, from anywhere (no shortcut; also the
+  // macOS menu's item). Its answer shows in the update dialog.
+  {
+    id: "updates.check",
+    title: t.checkForUpdates,
+    run: () => void useUpdates.getState().checkNow({ dialog: true }),
+  },
   {
     id: "schema.change",
     title: t.changeSchema,
@@ -219,6 +232,53 @@ export const ACTIONS: Action[] = [
       if (p) useChrome.getState().requestPreview(p.id);
     },
   },
+  // Import / export, Task 9 (no shortcut): the active table tab's rows through its filters and
+  // order, in the export window; where the connection exports (as the sidebar's Export…).
+  {
+    id: "transfer.exportTable",
+    title: t.exportTable,
+    when: (c) =>
+      tableTab(c) !== null &&
+      c.workspace !== null &&
+      exportSupported(c.workspace.dialect) &&
+      !capabilitiesOf(c.workspace).documents,
+    run: (c) => {
+      const table = tableTab(c);
+      if (table) useChrome.getState().requestExport(table.id);
+    },
+  },
+  // Import / export, Task 11 (no shortcut): the whole result shown in the active SQL tab, its
+  // statement run again; while a finished run of the tab has a result of one set.
+  {
+    id: "transfer.exportResult",
+    title: t.exportResult,
+    when: (c) => {
+      const q = connected(c) ? queryTab(c) : null;
+      if (q === null || c.workspace === null) return false;
+      if (!exportSupported(c.workspace.dialect) || capabilitiesOf(c.workspace).documents) return false;
+      const run = useQueryRuns.getState().runs[q.id];
+      return !!run && !run.running && run.results.some((r) => setsOf(r.outcome).length === 1);
+    },
+    run: (c) => {
+      const q = queryTab(c);
+      if (q) useChrome.getState().requestExport(q.id);
+    },
+  },
+  // Import / export, Task 12 (no shortcut): the CSV import window, on the active table tab's
+  // table when there is one; where the connection imports (as the sidebar's Import from CSV…).
+  {
+    id: "transfer.importCsv",
+    title: t.importCsv,
+    when: (c) =>
+      connected(c) && c.workspace !== null && importSupported(c.workspace.dialect, capabilitiesOf(c.workspace)),
+    run: (c) => {
+      if (!c.workspace) return;
+      const table = tableTab(c);
+      useTransfers
+        .getState()
+        .openImport(table ? { workspaceId: c.workspace.id, object: table.object } : { workspaceId: c.workspace.id });
+    },
+  },
   {
     id: "tab.reload",
     title: t.reloadTab,
@@ -303,6 +363,28 @@ export const ACTIONS: Action[] = [
     run: (c) => {
       const w = c.workspace;
       if (w && w.currentSchema !== null) useWorkspaces.getState().openDiagramTab(w.id, w.currentSchema);
+    },
+  },
+  // Task 11: the diagram of the active table's schema, on that table and its neighbours.
+  {
+    id: "diagram.showTable",
+    title: t.showTableInDiagram,
+    when: (c) => {
+      const tab = tableTab(c);
+      if (!tab || !c.workspace || !capabilitiesOf(c.workspace).diagrams) return false;
+      // Diagrams have tables only: not on a view's tab (when the catalog says what it is; a
+      // table the diagram does not have is said there anyway).
+      const schema = tab.object.schema ?? c.workspace.currentSchema;
+      const known = useCatalog.getState().catalogs[c.workspace.id]?.[schema ?? ""]?.catalog.tables;
+      const kind = known?.find((t) => t.name === tab.object.name)?.kind;
+      return kind === undefined || kind === "table";
+    },
+    run: (c) => {
+      const tab = tableTab(c);
+      const schema = tab?.object.schema ?? c.workspace?.currentSchema ?? null;
+      if (!c.workspace || !tab || schema === null) return;
+      const diagram = useWorkspaces.getState().openDiagramTab(c.workspace.id, schema);
+      useDiagramViews.getState().focusTable(diagram, tab.object.name, true);
     },
   },
 ];

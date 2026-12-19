@@ -7,10 +7,18 @@
 # (HKCU\...\Uninstall\TableMax: DisplayVersion = <v>, InstallLocation under %LOCALAPPDATA%,
 # UninstallString = <InstallLocation>\uninstall.exe) and that no machine-wide (HKLM) entry
 # exists; starts the executable found in InstallLocation; expects its main window "TableMax"
-# within 30 s and the app still running <Seconds> later; saves a screenshot of the screen;
-# asks the window to close as a user would and expects the window gone before close_gate's
-# 2 s fallback (the frontend answered its session flush) and the app exited within 10 s;
-# expects %APPDATA%\io.github.cemoche.tablemax\app.db; uninstalls silently and expects the
+# within 30 s (the app builds it hidden and shows it when its page script starts, or after its
+# 10 s fallback with the system title bar, #804: .NET's MainWindowHandle sees visible windows
+# only); waits at most 60 s after the launch for its page script's stderr line and
+# says how long it took (a warning past 20 s); expects the app still running <Seconds> later;
+# saves a screenshot of the screen; asks the window to close as a user would and expects the
+# app exited within 10 s and the window closed by its page's answer, not by close_gate's 2 s
+# fallback, read from the app's own stderr lines (close_gate.rs), not from the time it took
+# (#607; decisions in release-smoke-windows-verdict.ps1). A launch whose page script never
+# started (a blank webview: nothing ran to answer) is tried once more on a fresh WebView2
+# profile (a first launch again), with a GitHub annotation; its screenshot is kept as
+# <file>.attempt1.png; a second one fails. Expects
+# %APPDATA%\io.github.cemoche.tablemax\app.db; uninstalls silently and expects the
 # executable and the uninstall entry gone and app.db kept. Prints the WebView2 Runtime
 # version. One line per check, "ok   ..." or "FAIL ..." (as scripts/release-smoke.sh), then
 # exit code 0 when every check passed, 1 otherwise. Windows only; refuses to run when
@@ -33,6 +41,22 @@ $UninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$Prod
 $MachineUninstallKeys = @("HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$ProductName",
   "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\$ProductName")
 $CloseFallback = 2       # seconds: CLOSE_FALLBACK in src-tauri/src/close_gate.rs
+# How long after the launch the page script may take to start (its stderr line): the runners'
+# first starts took 3.6 s (windows-2025) and 7.5 s (windows-2022); later than $ReadyWarnAfter is a
+# warning, none within $ReadyTimeout is a blank window (#793).
+$ReadyTimeout = 60
+$ReadyWarnAfter = 20
+# The decisions and the app's stderr patterns ($ReadyLine, $AnsweredLine, $FallbackLine).
+. (Join-Path $PSScriptRoot 'release-smoke-windows-verdict.ps1')
+# Who runs this, for the annotations.
+$script:Where = if ($env:ImageOS) { "Windows ($env:ImageOS)" } else { 'Windows' }
+$script:readyFound = @()
+# Where the app's stdout and stderr go, one pair of files per launch.
+$script:Work = Join-Path ([IO.Path]::GetTempPath()) "tablemax-smoke-$PID"
+# The window shows when its page script starts, or at the app's fallback: SHOW_FALLBACK in
+# src-tauri/src/window_show.rs, which prints $ShownByFallbackLine. $WindowTimeout stays above it.
+$ShowFallback = 10
+$ShownByFallbackLine = 'window shown by the fallback'
 $WindowTimeout = 30
 $ExitTimeout = 10
 $InstallTimeout = 300    # the installer may download the WebView2 bootstrapper
@@ -101,10 +125,148 @@ function Save-Screenshot([string] $Path) {
   return "$($bounds.Width)x$($bounds.Height)"
 }
 
+# The lines the app wrote on stderr in launch $Attempt (close_gate.rs, commands.rs), also while
+# it runs (Read-SharedLines).
+function Get-AppErr([int] $Attempt) { Read-SharedLines (Join-Path $script:Work "app-$Attempt.err") }
+
+# Prints lines of the verdict functions (release-smoke-windows-verdict.ps1); a FAIL line counts
+# as a failed check.
+function Write-Verdict([string[]] $Lines) {
+  foreach ($line in $Lines) {
+    Write-Output $line
+    if ($line -like 'FAIL *') { $script:SoftFailures++ }
+  }
+}
+
+# Prints the app's stderr of launch $Attempt (info lines: it holds no user data in a fresh
+# profile), and what runs of WebView2, for a launch that went wrong.
+function Show-AppDiagnostics([int] $Attempt) {
+  $lines = @(Get-AppErr $Attempt)
+  if ($lines.Count -eq 0) { Info 'app stderr: (empty)' }
+  foreach ($line in $lines) { Info "app stderr: $line" }
+  $webviews = @(Get-Process -Name 'msedgewebview2' -ErrorAction SilentlyContinue).Count
+  $updaters = @(Get-Process -Name 'MicrosoftEdgeUpdate' -ErrorAction SilentlyContinue).Count
+  $runtime = Get-WebView2Version
+  Info "msedgewebview2 processes: $webviews, MicrosoftEdgeUpdate processes: $updaters, WebView2 Runtime now: $runtime"
+}
+
+# The WebView2 profile of the app is removed, so that the next launch starts as a first launch
+# does (a new user's): Tauri gives WebView2 the app's local data directory
+# (%LOCALAPPDATA%\<identifier>), where WebView2 keeps its profile in EBWebView. Waits for the
+# WebView2 processes of the previous launch to let go of its files.
+function Reset-WebViewProfile {
+  $profileDir = Join-Path (Join-Path $env:LOCALAPPDATA $Identifier) 'EBWebView'
+  if (-not (Test-Path -LiteralPath $profileDir)) {
+    Info "retry: no WebView2 profile at $profileDir to remove"
+    return
+  }
+  $removed = Wait-Until {
+    Remove-Item -LiteralPath $profileDir -Recurse -Force -ErrorAction SilentlyContinue
+    -not (Test-Path -LiteralPath $profileDir)
+  } 30
+  if ($removed) {
+    Info "retry: removed the WebView2 profile $profileDir, the retry starts as a first launch"
+  } else {
+    Write-Output "::warning title=WebView2 profile kept::could not remove $profileDir within 30s: the retry runs on the first launch's profile"
+    Info "retry: could not remove the WebView2 profile $profileDir within 30s: the retry runs on the first launch's profile"
+  }
+}
+
+# One launch: start the app with its stdout and stderr in files; expect its main window within
+# $WindowTimeout; wait (at most $ReadyTimeout after the launch) for its page script's line
+# (commands.rs `window_ready`, sent before React mounts: the script runs and its calls arrive)
+# and say how long it took; then the app still running $Seconds later, the screenshot, the
+# close like a user (WM_CLOSE) and the app gone within $ExitTimeout. Once the app is gone, its
+# whole stderr decides (Get-LaunchVerdict): which path closed the window is read from
+# close_gate's line, never guessed from the time. Sets $script:LaunchOutcome to the verdict's
+# kind ('blank': no page script started; the caller retries once); throws on a failure that
+# stops the run. Its lines are printed, not returned: the caller does not capture its output.
+function Invoke-Launch([string] $Exe, [int] $Attempt) {
+  $err = Join-Path $script:Work "app-$Attempt.err"
+  $out = Join-Path $script:Work "app-$Attempt.out"
+  $clock = [Diagnostics.Stopwatch]::StartNew()
+  $script:app = Start-Process -FilePath $Exe -PassThru -RedirectStandardError $err -RedirectStandardOutput $out
+  $app = $script:app
+  $null = $app.Handle
+  $shown = Wait-Until {
+    $app.Refresh()
+    $app.HasExited -or ($app.MainWindowHandle -ne [IntPtr]::Zero -and $app.MainWindowTitle -eq $ProductName)
+  } $WindowTimeout
+  if ($app.HasExited) { Show-AppDiagnostics $Attempt; throw "the app exited with $($app.ExitCode) before showing its window" }
+  if (-not $shown) {
+    throw "no main window titled '$ProductName' within ${WindowTimeout}s (main window title: '$($app.MainWindowTitle)')"
+  }
+  Ok ("main window '$ProductName' shown after {0:N1}s" -f $clock.Elapsed.TotalSeconds)
+  if (@(Get-AppErr $Attempt | Where-Object { $_ -match $ShownByFallbackLine }).Count -gt 0) {
+    Info "page script not started within ${ShowFallback}s: the app's fallback showed the window, with the system title bar (#804)"
+  }
+
+  # The page script's line, before anything else is judged: a slow first start is told apart
+  # from a page that never started.
+  $startLine = $null
+  $started = Wait-Until {
+    $app.Refresh()
+    $script:readyFound = @(Get-AppErr $Attempt | Where-Object { $_ -match $ReadyLine })
+    $app.HasExited -or $script:readyFound.Count -gt 0 -or $clock.Elapsed.TotalSeconds -ge $ReadyTimeout
+  } ($ReadyTimeout + 1)
+  $readyAfter = -1
+  if ($started -and $script:readyFound.Count -gt 0) {
+    $readyAfter = $clock.Elapsed.TotalSeconds
+    $startLine = $script:readyFound[0]
+  }
+  Write-Verdict (Get-ReadyReport $readyAfter $ReadyTimeout $ReadyWarnAfter $script:Where $startLine)
+
+  Start-Sleep -Seconds $Seconds
+  $app.Refresh()
+  if ($app.HasExited) { Show-AppDiagnostics $Attempt; throw "the app exited with $($app.ExitCode) within ${Seconds}s of showing its window" }
+  Ok "app still running ${Seconds}s after showing its window"
+
+  if ($Screenshot) {
+    $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Screenshot)
+    $size = Save-Screenshot $path
+    Ok "screenshot $path ($size)"
+  }
+  # Close like a user (WM_CLOSE). close_gate holds the window back until the page has saved
+  # its session and answered (window_close_confirmed), or closes it itself after its 2 s
+  # fallback when no page script runs (a blank window, nothing to save); it says which on
+  # stderr. A page script that runs and does not answer is never closed unasked (#795: the app
+  # asks its user natively after close_gate's UNRESPONSIVE_BOUND): the window stays and the
+  # wait below fails.
+  $app.Refresh()
+  $hwnd = $app.MainWindowHandle
+  if ($hwnd -eq [IntPtr]::Zero) { throw 'the main window is gone before the close request' }
+  $clock.Restart()
+  if (-not $app.CloseMainWindow()) { throw 'could not send the close message to the main window' }
+  while ([TableMaxSmoke.User32]::IsWindow($hwnd) -and $clock.Elapsed.TotalSeconds -lt $ExitTimeout) {
+    Start-Sleep -Milliseconds 10
+  }
+  $closedAfter = $clock.Elapsed.TotalSeconds
+  if ([TableMaxSmoke.User32]::IsWindow($hwnd)) {
+    Show-AppDiagnostics $Attempt
+    throw "the main window was still open ${ExitTimeout}s after it was asked to close"
+  }
+  $left = [Math]::Max(0, $ExitTimeout * 1000 - [int] $clock.ElapsedMilliseconds)
+  if (-not $app.WaitForExit($left)) {
+    Show-AppDiagnostics $Attempt
+    throw "the app was still running ${ExitTimeout}s after its window was asked to close"
+  }
+  $app.WaitForExit()
+  $exited = $clock.Elapsed.TotalSeconds
+  if ($app.ExitCode -ne 0) { Show-AppDiagnostics $Attempt; throw "the app exited with $($app.ExitCode) after its window was asked to close" }
+
+  # The app is gone: its stderr is complete.
+  $verdict = Get-LaunchVerdict @(Get-AppErr $Attempt) $closedAfter $CloseFallback $script:Where
+  Write-Verdict $verdict.Output
+  if ($verdict.Kind -notin 'answered', 'answered-slow') { Show-AppDiagnostics $Attempt }
+  Ok ('app exited (code 0) {0:N2}s after the close request' -f $exited)
+  $script:LaunchOutcome = $verdict.Kind
+}
+
 $status = 0
 $installed = $false   # the installer ran: uninstall on the way out unless done
 $uninstalled = $false
-$app = $null
+$script:app = $null
+$script:LaunchOutcome = $null
 $uninstaller = $null
 try {
   if (-not $IsWindows) { throw 'this smoke test runs on Windows only' }
@@ -118,6 +280,7 @@ try {
   if ($machine.Count -gt 0) { throw "$ProductName is already installed for all users ($($machine -join ', '))" }
   Add-Type -Namespace TableMaxSmoke -Name User32 -MemberDefinition `
     '[DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);'
+  New-Item -ItemType Directory -Force -Path $script:Work | Out-Null
   $data = Join-Path $env:APPDATA $Identifier
   if (Test-Path -LiteralPath $data) { Info "data directory $data existed before this run" }
 
@@ -161,59 +324,22 @@ try {
   $webview = Get-WebView2Version
   if ($webview) { Info "WebView2 Runtime $webview" } else { Info 'WebView2 Runtime: no EdgeUpdate registry entry found' }
 
-  # Start: main window, still running after $Seconds.
-  $clock = [Diagnostics.Stopwatch]::StartNew()
-  $app = Start-Process -FilePath $exe -PassThru
-  $null = $app.Handle
-  $shown = Wait-Until {
-    $app.Refresh()
-    $app.HasExited -or ($app.MainWindowHandle -ne [IntPtr]::Zero -and $app.MainWindowTitle -eq $ProductName)
-  } $WindowTimeout
-  if ($app.HasExited) { throw "the app exited with $($app.ExitCode) before showing its window" }
-  if (-not $shown) {
-    throw "no main window titled '$ProductName' within ${WindowTimeout}s (main window title: '$($app.MainWindowTitle)')"
+  # Start, wait, screenshot, close, exit: one launch (Invoke-Launch). A launch whose page script
+  # never started (a blank WebView2, seen on windows-2022, #793) is tried once more, on a fresh
+  # WebView2 profile so that the retry is a first launch too; a second one fails.
+  Invoke-Launch $exe 1
+  if ($script:LaunchOutcome -eq 'blank') {
+    if ($Screenshot) {
+      $shot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Screenshot)
+      if (Test-Path -LiteralPath $shot) {
+        Move-Item -Force -LiteralPath $shot -Destination ([IO.Path]::ChangeExtension($shot, '.attempt1.png'))
+        Info "retry: the first launch's screenshot is kept as $([IO.Path]::ChangeExtension($shot, '.attempt1.png'))"
+      }
+    }
+    Reset-WebViewProfile
+    Invoke-Launch $exe 2
+    Write-Verdict (Get-RetryVerdict $script:LaunchOutcome $ReadyTimeout $script:Where)
   }
-  Ok ("main window '$ProductName' shown after {0:N1}s" -f $clock.Elapsed.TotalSeconds)
-  Start-Sleep -Seconds $Seconds
-  $app.Refresh()
-  if ($app.HasExited) { throw "the app exited with $($app.ExitCode) within ${Seconds}s of showing its window" }
-  Ok "app still running ${Seconds}s after showing its window"
-
-  if ($Screenshot) {
-    $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Screenshot)
-    $size = Save-Screenshot $path
-    Ok "screenshot $path ($size)"
-  }
-
-  # Close like a user (WM_CLOSE). close_gate holds the window back until the frontend has
-  # saved its session and answered (window_close_confirmed), or closes it itself after its
-  # 2 s fallback, when the session may be lost. The window's lifetime tells the two apart;
-  # the process exit (WebView2 shutdown included) is checked on its own.
-  $app.Refresh()
-  $hwnd = $app.MainWindowHandle
-  if ($hwnd -eq [IntPtr]::Zero) { throw 'the main window is gone before the close request' }
-  $clock.Restart()
-  if (-not $app.CloseMainWindow()) { throw 'could not send the close message to the main window' }
-  while ([TableMaxSmoke.User32]::IsWindow($hwnd) -and $clock.Elapsed.TotalSeconds -lt $ExitTimeout) {
-    Start-Sleep -Milliseconds 10
-  }
-  $closedAfter = $clock.Elapsed.TotalSeconds
-  if ([TableMaxSmoke.User32]::IsWindow($hwnd)) {
-    throw "the main window was still open ${ExitTimeout}s after it was asked to close"
-  }
-  $closed = 'main window closed {0:N2}s after the close request' -f $closedAfter
-  if ($closedAfter -ge $CloseFallback) {
-    Fail "$closed, at or past close_gate's ${CloseFallback}s fallback: the frontend did not answer its session flush in time"
-  } else {
-    Ok "$closed, before close_gate's ${CloseFallback}s fallback (the frontend answered its session flush)"
-  }
-  $left = [Math]::Max(0, $ExitTimeout * 1000 - [int] $clock.ElapsedMilliseconds)
-  if (-not $app.WaitForExit($left)) {
-    throw "the app was still running ${ExitTimeout}s after its window was asked to close"
-  }
-  $app.WaitForExit()
-  if ($app.ExitCode -ne 0) { throw "the app exited with $($app.ExitCode) after its window was asked to close" }
-  Ok ('app exited (code 0) {0:N2}s after the close request' -f $clock.Elapsed.TotalSeconds)
 
   $db = Join-Path $data 'app.db'
   if (-not (Test-Path -LiteralPath $db -PathType Leaf)) { throw "no $db after a run of the app" }
@@ -235,8 +361,8 @@ try {
   Write-Output "FAIL $($_.Exception.Message)"
   $status = 1
 } finally {
-  if ($app -and -not $app.HasExited) {
-    try { $app.Kill($true); Info 'stopped the app' } catch { Info "could not stop the app: $($_.Exception.Message)" }
+  if ($script:app -and -not $script:app.HasExited) {
+    try { $script:app.Kill($true); Info 'stopped the app' } catch { Info "could not stop the app: $($_.Exception.Message)" }
   }
   if ($installed -and -not $uninstalled -and $uninstaller -and (Test-Path -LiteralPath $uninstaller)) {
     try {

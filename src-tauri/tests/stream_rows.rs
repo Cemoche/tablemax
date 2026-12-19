@@ -33,6 +33,8 @@ use tokio::task::JoinHandle;
 const ROWS: usize = 25_000;
 /// Long enough for a slow CI runner, far too short to read 625 million rows.
 const DEADLINE: Duration = Duration::from_secs(30);
+/// How soon a statement whose reader went away must be gone from the server.
+const STATEMENT_STOPS: Duration = Duration::from_secs(5);
 
 // ---------------------------------------------------------------------------------------
 // Fixtures
@@ -265,6 +267,61 @@ impl Fx {
         }
     }
 
+    /// After a reader went away. PostgreSQL and SQLite: the session is released and
+    /// usable. MySQL / MariaDB: its connection was closed unread (#646): the session is
+    /// lost and the server no longer has the connection (so no lock, no transaction).
+    async fn assert_after_reader_gone(&self, id: Option<CellValue>) {
+        let k = self.kind;
+        if !matches!(k, DriverKind::MySql | DriverKind::MariaDb) {
+            self.assert_released(id).await;
+            return self.assert_usable().await;
+        }
+        let e = self
+            .s
+            .query(&plain("SELECT 1".into()))
+            .await
+            .expect_err("the session is lost");
+        assert_eq!(e.kind, ErrorKind::ConnectionLost, "{k:?}");
+        let id = sql_int(&id.expect("connection id"));
+        let o = self.other().await;
+        // The statement stops within a few seconds of the reader leaving (the close stops
+        // it at its next write, the KILL in any phase), not when the result would end.
+        let stopped = tokio::time::timeout(STATEMENT_STOPS, async {
+            loop {
+                let rs = o
+                    .query(&plain(format!(
+                        "SELECT COUNT(*) FROM information_schema.PROCESSLIST \
+                         WHERE ID = {id} AND INFO IS NOT NULL"
+                    )))
+                    .await
+                    .unwrap();
+                if rs.rows[0][0] == CellValue::Int(0) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        assert!(stopped.is_ok(), "{k:?}: the statement still runs on the server");
+        let gone = tokio::time::timeout(DEADLINE, async {
+            loop {
+                let rs = o
+                    .query(&plain(format!(
+                        "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID = {id}"
+                    )))
+                    .await
+                    .unwrap();
+                if rs.rows[0][0] == CellValue::Int(0) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        assert!(gone.is_ok(), "{k:?}: the server still has the connection");
+        o.close().await.unwrap();
+    }
+
     /// The session answers a plain query, then streams `big` whole.
     async fn assert_usable(&self) {
         let k = self.kind;
@@ -394,7 +451,7 @@ fn spawn_stream(
 ) -> (JoinHandle<AppResult<u64>>, mpsc::Receiver<RowBatch>) {
     let (tx, rx) = mpsc::channel(cap);
     let s = s.clone();
-    let task = tokio::spawn(async move { s.stream_rows(&stmt, tx).await });
+    let task = tokio::spawn(async move { s.stream_rows(&stmt, tx.into()).await });
     (task, rx)
 }
 
@@ -778,8 +835,7 @@ async fn stream_is_incremental() {
         }
         drop(rx);
         ends_cancelled(k, task, "reader gone").await;
-        fx.assert_released(id).await;
-        fx.assert_usable().await;
+        fx.assert_after_reader_gone(id).await;
     }
 }
 
@@ -921,7 +977,7 @@ async fn cancel_with_params_clears_the_bound_values() {
 // Multi-threaded like the app: a cancel's own connection (TLS, auth) must not starve
 // the driver task that reads up to the server's error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dropped_receiver_stops_and_session_survives() {
+async fn dropped_receiver_stops_the_statement() {
     for fx in all_fixtures().await {
         let k = fx.kind;
         let id = fx.backend_id().await;
@@ -930,8 +986,7 @@ async fn dropped_receiver_stops_and_session_survives() {
         // Gone with 12 GB left to read: the driver stops the statement instead.
         drop(rx);
         ends_cancelled(k, task, "reader gone").await;
-        fx.assert_released(id).await;
-        fx.assert_usable().await;
+        fx.assert_after_reader_gone(id).await;
     }
 }
 

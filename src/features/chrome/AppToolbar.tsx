@@ -14,14 +14,22 @@ import { useChrome, useOnRequest } from "../../stores/chrome";
 import { useConnections } from "../../stores/connections";
 import { usePendingChanges } from "../../stores/pendingChanges";
 import { runHasResults, useQueryRuns } from "../../stores/queryRuns";
-import { type Workspace, capabilitiesOf, useQueryTabKind, useWorkspaces } from "../../stores/workspaces";
+import { engineReason } from "../grid/editing";
+import {
+  type Workspace,
+  canCommitChanges,
+  capabilitiesOf,
+  useQueryTabKind,
+  useTabDatabaseLock,
+  useWorkspaces,
+} from "../../stores/workspaces";
 import { focusActiveTab } from "../workspace/focusActiveTab";
 import { ConfirmDialog } from "../workspace/ConfirmDialog";
 import { tableLabel } from "../workspace/tabInfo";
 import { ConnectionPopover } from "./ConnectionPopover";
 import { SafeModeMenu } from "./SafeModeMenu";
 import { StatusPill } from "./StatusPill";
-import { ICON, TRAFFIC_LIGHTS_INSET, iconButton, pillGroup } from "./toolbarStyles";
+import { ICON, TOOLBAR_COMPACT, TRAFFIC_LIGHTS_INSET, iconButton, iconButtonFrame, pillGroup } from "./toolbarStyles";
 import { TransferCenter } from "../transfer/TransferCenter";
 import { WindowControls } from "./WindowControls";
 import { toggleMaximize, useTrackMaximized } from "./windowState";
@@ -109,7 +117,7 @@ export function AppToolbar({ workspace, connectError = null, onEditConnection }:
   return (
     <header
       onMouseDown={onMouseDown}
-      className={`flex h-13 shrink-0 items-center gap-2 border-b border-sep bg-win ${lights ? TRAFFIC_LIGHTS_INSET : "px-2.5"} select-none`}
+      className={`flex h-13 shrink-0 items-center gap-2 ${TOOLBAR_COMPACT} border-b border-sep bg-win ${lights ? TRAFFIC_LIGHTS_INSET : "px-2.5"} select-none`}
     >
       {workspace ? (
         <WorkspaceTools workspace={workspace} connectError={connectError} onEditConnection={onEditConnection} />
@@ -148,7 +156,7 @@ function WorkspaceTools({
   const cfg = useConnections((s) => s.items.find((c) => c.id === workspace.connectionId));
   const toggleSidebar = useWorkspaces((s) => s.toggleSidebar);
   const sidebarVisible = useWorkspaces((s) => s.sidebarVisible);
-  const openQueryTab = useWorkspaces((s) => s.openQueryTab);
+  const requestQueryTab = useWorkspaces((s) => s.requestQueryTab);
   const connected = workspace.status === "connected";
   const caps = capabilitiesOf(workspace);
   const tab = workspace.tabs.find((x) => x.id === workspace.activeTabId) ?? null;
@@ -258,7 +266,14 @@ function WorkspaceTools({
   const awaitingSql = usePendingChanges(
     (s) => table !== null && s.tabs[table.id]?.structure !== undefined && s.structureReview(table.id, workspace.id) === null,
   );
-  const commitOff = otherCommitting || count === 0 || busy || outcomeUnknown || editorOpen || awaitingSql;
+  // The connection edits neither rows nor tables (ClickHouse): Commit and Preview stay off and
+  // their tooltip says why; Discard is never gated (changes held must always be droppable) (strings.grid.readOnlyEngine, as the grid's banner does).
+  const editsOff = table !== null && !canCommitChanges(workspace);
+  const reason = engineReason(caps);
+  // The workspace switches database, or the tab shows another one (#725): Commit is off and says why.
+  const databaseLock = useTabDatabaseLock(workspace.id, table?.id ?? "");
+  const commitOff =
+    editsOff || otherCommitting || databaseLock !== null || count === 0 || busy || outcomeUnknown || editorOpen || awaitingSql;
 
   return (
     <>
@@ -326,8 +341,8 @@ function WorkspaceTools({
         <button
           type="button"
           aria-label={t.preview}
-          {...previewHint}
-          {...softDisabled(count === 0, () => table && useChrome.getState().requestPreview(table.id))}
+          {...(editsOff ? tip(reason) : previewHint)}
+          {...softDisabled(editsOff || count === 0, () => table && useChrome.getState().requestPreview(table.id))}
           className={iconButton}
         >
           <Eye aria-hidden {...ICON} />
@@ -336,9 +351,15 @@ function WorkspaceTools({
           type="button"
           aria-label={t.commit}
           aria-describedby={
-            [count > 0 ? countId : "", otherCommitting ? reasonId : ""].filter(Boolean).join(" ") || undefined
+            [count > 0 ? countId : "", editsOff || otherCommitting || databaseLock !== null ? reasonId : ""]
+              .filter(Boolean)
+              .join(" ") || undefined
           }
-          {...(otherCommitting
+          {...(editsOff
+            ? tip(reason)
+            : databaseLock !== null
+            ? tip(databaseLock)
+            : otherCommitting
             ? tip(strings.grid.otherTabCommitting)
             : awaitingSql
               ? tip(strings.structureEdit.changes.previewFirst)
@@ -367,9 +388,9 @@ function WorkspaceTools({
             {strings.grid.pendingCount(count)}
           </span>
         )}
-        {otherCommitting && (
+        {(editsOff || otherCommitting || databaseLock !== null) && (
           <span id={reasonId} hidden>
-            {strings.grid.otherTabCommitting}
+            {editsOff ? reason : (databaseLock ?? strings.grid.otherTabCommitting)}
           </span>
         )}
       </Group>
@@ -390,8 +411,8 @@ function WorkspaceTools({
             type="button"
             aria-label={t.sql}
             {...sqlHint}
-            onClick={() => openQueryTab(workspace.id)}
-            className={`${iconButton} w-auto px-2.5 font-sans text-xs font-bold tracking-wide`}
+            onClick={() => requestQueryTab(workspace.id)}
+            className={`${iconButtonFrame} w-auto px-2.5 font-sans text-xs font-bold tracking-wide text-icon @max-[45rem]/toolbar:px-1.5`}
           >
             <span aria-hidden>{t.sqlText}</span>
           </button>
@@ -402,7 +423,7 @@ function WorkspaceTools({
             type="button"
             aria-label={strings.console.openConsole}
             {...consoleHint}
-            onClick={() => openQueryTab(workspace.id)}
+            onClick={() => requestQueryTab(workspace.id)}
             className={iconButton}
           >
             <SquareTerminal aria-hidden {...ICON} />

@@ -6,7 +6,7 @@
 mod common;
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{mysql_urls, params_from_url, pg_urls};
 use tablemax_lib::driver::DriverKind;
@@ -15,7 +15,7 @@ use tablemax_lib::manager::{ExecEvent, SessionManager};
 use tablemax_lib::secrets::MemorySecretStore;
 use tablemax_lib::ssh::known_hosts::KnownHosts;
 use tablemax_lib::store::{ConnectionConfig, ConnectionStore, EnvTag, PasswordMode};
-use tablemax_lib::traffic::{MIN_SPAN, RATE_WINDOW};
+use tablemax_lib::traffic::{Throughput, Totals};
 
 const WAIT: Duration = Duration::from_secs(15);
 
@@ -103,22 +103,71 @@ async fn assert_cancels(mgr: &Arc<SessionManager>, sid: &str, sleep_sql: &str) {
     tokio::time::timeout(WAIT, started.notified())
         .await
         .expect("statement never started");
-    // Let the statement reach the server before cancelling.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    tokio::time::timeout(WAIT, mgr.cancel(sid))
-        .await
-        .expect("cancel timed out")
-        .unwrap();
-    tokio::time::timeout(WAIT, batch)
-        .await
-        .expect("batch did not stop")
-        .unwrap()
-        .unwrap();
+    // The statement may not have reached the server yet when the cancel arrives (a busy
+    // machine): ask again until the batch ends, within a deadline, instead of guessing a delay.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !batch.is_finished() {
+        assert!(tokio::time::Instant::now() < deadline, "batch did not stop");
+        tokio::time::timeout(WAIT, mgr.cancel(sid))
+            .await
+            .expect("cancel timed out")
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    batch.await.unwrap().unwrap();
     assert_eq!(*events.lock().unwrap(), ["started0", "failed0:Cancelled", "batch:true"]);
 }
 
-/// The rate after a query moved `BIG` bytes on the browse connection, then on a SQL
-/// session; then idle, back to exactly 0; then a cancel on the counted SQL session.
+/// One reading of the workspace traffic on a synthetic clock: the counted totals just
+/// before and just after the call, and the rate it returned.
+struct Reading {
+    before: Totals,
+    after: Totals,
+    rate: Option<Throughput>,
+}
+
+/// Samples the workspace rate at `base + at`. The window never sees the wall clock: the
+/// test decides how much time "passed", so a busy machine cannot slide it.
+fn sample(mgr: &SessionManager, id: &str, base: Instant, at: Duration) -> Reading {
+    let before = mgr.workspace_traffic_totals(id).unwrap();
+    let rate = mgr.workspace_throughput_at(id, base + at).unwrap();
+    let after = mgr.workspace_traffic_totals(id).unwrap();
+    Reading { before, after, rate }
+}
+
+/// The rate is the bytes counted since the reference sample over the span between them:
+/// `rate * span` lies between what was counted from the reference's last totals to this
+/// sample's first totals, and from the reference's first totals to this sample's last
+/// (a byte of slack per second for the rounding of the rate).
+#[track_caller]
+fn assert_rate_matches_counts(what: &str, reference: &Reading, now: &Reading, span_s: u64) {
+    let rate = now.rate.unwrap_or_else(|| panic!("{what}: a rate"));
+    let check = |dir: &str, per_sec: u64, lo: u64, hi: u64| {
+        let bytes = per_sec * span_s;
+        assert!(
+            bytes + span_s >= lo && bytes <= hi + span_s,
+            "{what}: {dir} {per_sec}/s over {span_s} s is outside the counted {lo}..={hi} ({rate:?})"
+        );
+    };
+    check(
+        "read",
+        rate.read_per_sec,
+        now.before.read - reference.after.read,
+        now.after.read - reference.before.read,
+    );
+    check(
+        "written",
+        rate.written_per_sec,
+        now.before.written - reference.after.written,
+        now.after.written - reference.before.written,
+    );
+}
+
+/// What the status pill relies on, on a synthetic clock and the counted totals: a query that
+/// brings `BIG` bytes back is counted (browse connection, then a SQL session's), the rate
+/// is those counted bytes over the window, and it falls back to exactly what was moved
+/// (0 when idle) once the window rolls past the traffic; then a cancel on the counted SQL
+/// session.
 async fn assert_counted(url: &str, kind: DriverKind, big_value_sql: &str, sleep_sql: &str) {
     let dir = tempfile::tempdir().unwrap();
     let mgr = Arc::new(manager(&dir));
@@ -127,37 +176,42 @@ async fn assert_counted(url: &str, kind: DriverKind, big_value_sql: &str, sleep_
     let ws = mgr.open_workspace(&saved.id, None, None, None).await.unwrap();
     assert!(ws.capabilities.throughput, "{kind:?}");
     let id = ws.workspace_id.as_str();
-    assert_eq!(
-        mgr.workspace_throughput(id).unwrap(),
-        None,
-        "{kind:?}: the first call only takes a reference"
-    );
+    let base = Instant::now();
+    let sec = Duration::from_secs;
 
-    // Browse connection.
-    let out = mgr.browse(id).await.unwrap().execute(big_value_sql).await;
-    out.unwrap();
-    tokio::time::sleep(MIN_SPAN + Duration::from_millis(100)).await;
-    let rate = mgr.workspace_throughput(id).unwrap().expect("a rate");
-    // BIG bytes over a span of at most a few seconds.
-    assert!(rate.read_per_sec >= BIG / 4, "{kind:?}: {rate:?}");
-    assert!(rate.written_per_sec > 0, "{kind:?}: {rate:?}");
+    let r0 = sample(&mgr, id, base, sec(0));
+    assert_eq!(r0.rate, None, "{kind:?}: the first call only takes a reference");
 
-    // A SQL session's connection is counted into the same workspace traffic.
+    // Browse connection: BIG bytes come back, and something was sent to ask for them.
+    mgr.browse(id).await.unwrap().execute(big_value_sql).await.unwrap();
+    let r1 = sample(&mgr, id, base, sec(1));
+    let moved_read = r1.after.read - r0.before.read;
+    assert!(moved_read >= BIG, "{kind:?}: {moved_read} bytes counted, expected at least {BIG}");
+    assert!(r1.after.written > r0.before.written, "{kind:?}: nothing counted as written");
+    let rate = r1.rate.expect("a rate");
+    assert!(rate.read_per_sec > 0 && rate.written_per_sec > 0, "{kind:?}: {rate:?}");
+    assert_rate_matches_counts(&format!("{kind:?} browse"), &r0, &r1, 1);
+
+    // A SQL session's connection is counted into the same workspace traffic. The reference
+    // for the next rate is the sample taken once the session is open.
     let sid = mgr.open_sql_session(id).await.unwrap();
-    tokio::time::sleep(RATE_WINDOW + Duration::from_millis(200)).await;
-    mgr.workspace_throughput(id).unwrap();
+    let r2 = sample(&mgr, id, base, sec(3));
     run(&mgr, &sid, big_value_sql).await;
-    tokio::time::sleep(MIN_SPAN + Duration::from_millis(100)).await;
-    let rate = mgr.workspace_throughput(id).unwrap().expect("a rate");
-    assert!(rate.read_per_sec >= BIG / 4, "{kind:?} SQL session: {rate:?}");
+    let r3 = sample(&mgr, id, base, sec(5));
+    let moved_read = r3.after.read - r2.before.read;
+    assert!(moved_read >= BIG, "{kind:?} SQL session: {moved_read} bytes counted");
+    assert!(r3.rate.expect("a rate").read_per_sec > 0, "{kind:?} SQL session");
+    assert_rate_matches_counts(&format!("{kind:?} SQL session"), &r2, &r3, 2);
 
-    // Idle: no traffic at all within the window.
-    for _ in 0..3 {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        mgr.workspace_throughput(id).unwrap();
+    // Idle: the window rolls past the query and the rate is what was counted since, which
+    // is nothing: exactly 0 (a stray byte from the server would show in the counts and
+    // bound the rate the same way).
+    let r4 = sample(&mgr, id, base, sec(7));
+    assert_rate_matches_counts(&format!("{kind:?} idle"), &r3, &r4, 2);
+    if r4.after == r3.after {
+        let idle = r4.rate.expect("a rate");
+        assert_eq!((idle.read_per_sec, idle.written_per_sec), (0, 0), "{kind:?}");
     }
-    let idle = mgr.workspace_throughput(id).unwrap().expect("a rate");
-    assert_eq!((idle.read_per_sec, idle.written_per_sec), (0, 0), "{kind:?}");
 
     assert_cancels(&mgr, &sid, sleep_sql).await;
     run(&mgr, &sid, "SELECT 1").await;
@@ -222,8 +276,8 @@ async fn postgres_verify_full_on_the_counted_stream() {
             .open_workspace(&saved.id, None, None, None)
             .await
             .expect_err("wrong name");
-        assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
-        assert!(e.message.contains("not valid for name"), "{}", e.message);
+        assert_eq!(e.kind, ErrorKind::CertificateUntrusted, "{}", e.message);
+        assert_eq!(e.message, tablemax_lib::driver::tls::CERT_WRONG_HOST);
     }
 }
 
@@ -254,6 +308,6 @@ async fn mysql_verify_full_through_the_relay() {
         .open_workspace(&saved.id, None, None, None)
         .await
         .expect_err("wrong name");
-    assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
-    assert!(e.message.contains("not valid for name"), "{}", e.message);
+    assert_eq!(e.kind, ErrorKind::CertificateUntrusted, "{}", e.message);
+    assert_eq!(e.message, tablemax_lib::driver::tls::CERT_WRONG_HOST);
 }
