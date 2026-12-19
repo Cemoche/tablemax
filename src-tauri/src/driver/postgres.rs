@@ -1012,7 +1012,7 @@ async fn open_postgres(
 async fn read_server_identity(client: &Client, control_data: bool) -> Option<String> {
     let system = if control_data {
         client
-            .query_one("SELECT system_identifier::text FROM pg_catalog.pg_control_system()", &[])
+            .query_one("SELECT system_identifier::pg_catalog.text FROM pg_catalog.pg_control_system()", &[])
             .await
             .ok()
             .and_then(|r| r.try_get::<_, Option<String>>(0).ok().flatten())
@@ -1024,8 +1024,9 @@ async fn read_server_identity(client: &Client, control_data: bool) -> Option<Str
     }
     let row = client
         .query_one(
-            "SELECT extract(epoch FROM pg_catalog.pg_postmaster_start_time())::text, \
-             (SELECT oid::text FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database())",
+            "SELECT extract(epoch FROM pg_catalog.pg_postmaster_start_time())::pg_catalog.text, \
+             (SELECT oid::pg_catalog.text FROM pg_catalog.pg_database \
+             WHERE datname OPERATOR(pg_catalog.=) pg_catalog.current_database())",
             &[],
         )
         .await
@@ -1414,7 +1415,7 @@ fn text_wrapper(sql: &str, n: usize) -> String {
     let aliases: Vec<String> = (1..=n).map(|i| format!("c{i}")).collect();
     let cells: Vec<String> = aliases
         .iter()
-        .map(|c| format!("CASE WHEN pg_catalog.num_nulls(q.{c}) = 0 THEN pg_catalog.format('%s', q.{c}) END"))
+        .map(|c| format!("CASE WHEN pg_catalog.num_nulls(q.{c}) OPERATOR(pg_catalog.=) 0 THEN pg_catalog.format('%s', q.{c}) END"))
         .collect();
     // The outer query only projects: rows keep the inner ORDER BY (a plain subquery scan).
     // The SQL sits on its own lines so a trailing `--` comment cannot swallow the paren.
@@ -1567,29 +1568,35 @@ struct PgIndex {
 /// structure context `apply_ddl` compares).
 /// The oid of a table, view or materialized view, found the way `relation` finds it: the
 /// identity of `TableInfo` (#791), read again by [`PgSession::check_table`].
-const PG_IDENTITY: &str = "SELECT c.oid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-     WHERE c.relname = $2::text AND c.relkind IN ('r', 'p', 'v', 'm') \
-     AND CASE WHEN $1::text IS NULL THEN pg_catalog.pg_table_is_visible(c.oid) ELSE n.nspname = $1::text END";
+const PG_IDENTITY: &str = "SELECT c.oid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace \
+     WHERE c.relname OPERATOR(pg_catalog.=) $2::pg_catalog.text \
+     AND c.relkind OPERATOR(pg_catalog.=) ANY (ARRAY['r', 'p', 'v', 'm']::pg_catalog.\"char\"[]) \
+     AND CASE WHEN $1::pg_catalog.text IS NULL THEN pg_catalog.pg_table_is_visible(c.oid) \
+     ELSE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.text END";
 
 const PG_INDEX_OWNER: &str = "SELECT o.kind, o.name, o.schema, o.rel FROM (\
-     SELECT con.contype::text AS kind, con.conname::text AS name, \
-       CASE WHEN con.conrelid <> ix.indrelid THEN cn.nspname::text END AS schema, \
-       CASE WHEN con.conrelid <> ix.indrelid THEN cr.relname::text END AS rel, \
-       CASE WHEN con.contype = 'f' THEN 1 ELSE 2 END AS rank \
+     SELECT con.contype::pg_catalog.text AS kind, con.conname::pg_catalog.text AS name, \
+       CASE WHEN con.conrelid OPERATOR(pg_catalog.<>) ix.indrelid \
+         THEN cn.nspname::pg_catalog.text END AS schema, \
+       CASE WHEN con.conrelid OPERATOR(pg_catalog.<>) ix.indrelid \
+         THEN cr.relname::pg_catalog.text END AS rel, \
+       CASE WHEN con.contype OPERATOR(pg_catalog.=) 'f' THEN 1 ELSE 2 END AS rank \
      FROM pg_catalog.pg_constraint con \
-     JOIN pg_catalog.pg_class cr ON cr.oid = con.conrelid \
-     JOIN pg_catalog.pg_namespace cn ON cn.oid = cr.relnamespace \
-     WHERE con.conindid = ix.indexrelid \
-       AND (con.contype IN ('p', 'u', 'x') AND con.conrelid = ix.indrelid \
-         OR con.contype = 'f' AND con.conparentid = 0) \
+     JOIN pg_catalog.pg_class cr ON cr.oid OPERATOR(pg_catalog.=) con.conrelid \
+     JOIN pg_catalog.pg_namespace cn ON cn.oid OPERATOR(pg_catalog.=) cr.relnamespace \
+     WHERE con.conindid OPERATOR(pg_catalog.=) ix.indexrelid \
+       AND (con.contype OPERATOR(pg_catalog.=) ANY (ARRAY['p', 'u', 'x']::pg_catalog.\"char\"[]) \
+           AND con.conrelid OPERATOR(pg_catalog.=) ix.indrelid \
+         OR con.contype OPERATOR(pg_catalog.=) 'f' AND con.conparentid OPERATOR(pg_catalog.=) 0) \
      UNION ALL \
-     SELECT 'I', pi.relname::text, pn.nspname::text, pr.relname::text, 0 \
+     SELECT 'I', pi.relname::pg_catalog.text, pn.nspname::pg_catalog.text, \
+       pr.relname::pg_catalog.text, 0 \
      FROM pg_catalog.pg_inherits inh \
-     JOIN pg_catalog.pg_class pi ON pi.oid = inh.inhparent \
-     JOIN pg_catalog.pg_index pix ON pix.indexrelid = pi.oid \
-     JOIN pg_catalog.pg_class pr ON pr.oid = pix.indrelid \
-     JOIN pg_catalog.pg_namespace pn ON pn.oid = pr.relnamespace \
-     WHERE inh.inhrelid = ix.indexrelid) o \
+     JOIN pg_catalog.pg_class pi ON pi.oid OPERATOR(pg_catalog.=) inh.inhparent \
+     JOIN pg_catalog.pg_index pix ON pix.indexrelid OPERATOR(pg_catalog.=) pi.oid \
+     JOIN pg_catalog.pg_class pr ON pr.oid OPERATOR(pg_catalog.=) pix.indrelid \
+     JOIN pg_catalog.pg_namespace pn ON pn.oid OPERATOR(pg_catalog.=) pr.relnamespace \
+     WHERE inh.inhrelid OPERATOR(pg_catalog.=) ix.indexrelid) o \
      ORDER BY o.rank, o.name, o.schema, o.rel LIMIT 1";
 
 /// The [`IndexOwner`] of one row of [`PG_INDEX_OWNER`] (all `None`: nothing needs the index).
@@ -1617,7 +1624,8 @@ fn index_owner(
 /// Keeps a constraint unless it is a per-partition copy of one declared on this same
 /// table (an FK to a partitioned table has one such row per referenced partition).
 const PG_OWN_CONSTRAINT: &str = "NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint p \
-     WHERE p.oid = con.conparentid AND p.conrelid = con.conrelid)";
+     WHERE p.oid OPERATOR(pg_catalog.=) con.conparentid \
+     AND p.conrelid OPERATOR(pg_catalog.=) con.conrelid)";
 
 fn pg_action(code: &str) -> String {
     match code {
@@ -1646,12 +1654,14 @@ impl PgSession {
         let row = self
             .client()?
             .query_opt(
-                "SELECT c.oid, c.relkind::text, pg_catalog.format('%I.%I', n.nspname, c.relname), \
-                 n.nspname::text \
-                 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE c.relname = $2::text AND c.relkind IN ('r', 'p', 'v', 'm') \
-                 AND CASE WHEN $1::text IS NULL THEN pg_catalog.pg_table_is_visible(c.oid) \
-                 ELSE n.nspname = $1::text END",
+                "SELECT c.oid, c.relkind::pg_catalog.text, pg_catalog.format('%I.%I', n.nspname, c.relname), \
+                 n.nspname::pg_catalog.text \
+                 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n \
+                 ON n.oid OPERATOR(pg_catalog.=) c.relnamespace \
+                 WHERE c.relname OPERATOR(pg_catalog.=) $2::pg_catalog.text \
+                 AND c.relkind OPERATOR(pg_catalog.=) ANY (ARRAY['r', 'p', 'v', 'm']::pg_catalog.\"char\"[]) \
+                 AND CASE WHEN $1::pg_catalog.text IS NULL THEN pg_catalog.pg_table_is_visible(c.oid) \
+                 ELSE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.text END",
                 &[&obj.schema, &obj.name],
             )
             .await
@@ -1675,31 +1685,39 @@ impl PgSession {
         let rows = self
             .client()?
             .query(
-                "SELECT a.attname::text, pg_catalog.quote_ident(a.attname), \
+                "SELECT a.attname::pg_catalog.text, pg_catalog.quote_ident(a.attname), \
                  pg_catalog.format_type(a.atttypid, a.atttypmod), a.attnotnull, \
-                 pg_catalog.pg_get_expr(d.adbin, d.adrelid), a.attidentity::text, a.attgenerated::text, \
+                 pg_catalog.pg_get_expr(d.adbin, d.adrelid), a.attidentity::pg_catalog.text, \
+                 a.attgenerated::pg_catalog.text, \
                  pg_catalog.col_description(a.attrelid, a.attnum), \
                  pg_catalog.quote_literal(pg_catalog.col_description(a.attrelid, a.attnum)), \
                  COALESCE(e.base_type, b.base_type), b.is_bytea \
                  FROM pg_catalog.pg_attribute a \
-                 LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+                 LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid OPERATOR(pg_catalog.=) a.attrelid \
+                   AND d.adnum OPERATOR(pg_catalog.=) a.attnum \
                  CROSS JOIN LATERAL (WITH RECURSIVE ty(oid, base) AS ( \
-                    SELECT t.oid, t.typbasetype FROM pg_catalog.pg_type t WHERE t.oid = a.atttypid \
+                    SELECT t.oid, t.typbasetype FROM pg_catalog.pg_type t WHERE t.oid OPERATOR(pg_catalog.=) a.atttypid \
                     UNION ALL \
-                    SELECT t.oid, t.typbasetype FROM pg_catalog.pg_type t JOIN ty ON t.oid = ty.base \
-                  ) SELECT pg_catalog.format_type(pg_catalog.max(ty.oid) FILTER (WHERE ty.base = 0), -1) AS base_type, \
-                    pg_catalog.bool_or(ty.oid = 'pg_catalog.bytea'::pg_catalog.regtype) AS is_bytea FROM ty) b \
+                    SELECT t.oid, t.typbasetype FROM pg_catalog.pg_type t JOIN ty ON t.oid OPERATOR(pg_catalog.=) ty.base \
+                  ) SELECT pg_catalog.format_type(pg_catalog.max(ty.oid) \
+                    FILTER (WHERE ty.base OPERATOR(pg_catalog.=) 0), -1) AS base_type, \
+                    pg_catalog.bool_or(ty.oid OPERATOR(pg_catalog.=) 'pg_catalog.bytea'::pg_catalog.regtype) \
+                    AS is_bytea FROM ty) b \
                  CROSS JOIN LATERAL (WITH RECURSIVE el(oid, base) AS ( \
                     SELECT dom.oid, dom.typbasetype FROM pg_catalog.pg_type arr \
-                    JOIN pg_catalog.pg_type dom ON dom.oid = arr.typelem AND dom.typtype = 'd' \
-                    WHERE arr.oid = a.atttypid AND arr.typlen = -1 \
+                    JOIN pg_catalog.pg_type dom ON dom.oid OPERATOR(pg_catalog.=) arr.typelem \
+                      AND dom.typtype OPERATOR(pg_catalog.=) 'd' \
+                    WHERE arr.oid OPERATOR(pg_catalog.=) a.atttypid AND arr.typlen OPERATOR(pg_catalog.=) -1 \
                     UNION ALL \
-                    SELECT t.oid, t.typbasetype FROM pg_catalog.pg_type t JOIN el ON t.oid = el.base \
-                  ) SELECT (SELECT pg_catalog.format_type(r.oid, -1) || '[]' FROM pg_catalog.pg_type r \
-                    WHERE r.typcategory <> 'A' \
-                    AND r.oid = (SELECT pg_catalog.max(el.oid) FILTER (WHERE el.base = 0) FROM el) \
+                    SELECT t.oid, t.typbasetype FROM pg_catalog.pg_type t JOIN el ON t.oid OPERATOR(pg_catalog.=) el.base \
+                  ) SELECT (SELECT (pg_catalog.format_type(r.oid, -1) OPERATOR(pg_catalog.||) '[]') \
+                    FROM pg_catalog.pg_type r \
+                    WHERE r.typcategory OPERATOR(pg_catalog.<>) 'A' \
+                    AND r.oid OPERATOR(pg_catalog.=) (SELECT pg_catalog.max(el.oid) \
+                      FILTER (WHERE el.base OPERATOR(pg_catalog.=) 0) FROM el) \
                   ) AS base_type) e \
-                 WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped \
+                 WHERE a.attrelid OPERATOR(pg_catalog.=) $1 AND a.attnum OPERATOR(pg_catalog.>) 0 \
+                 AND NOT a.attisdropped \
                  ORDER BY a.attnum",
                 &[&oid],
             )
@@ -1746,20 +1764,25 @@ impl PgSession {
         let rows = self
             .client()?
             .query(
-                &format!("SELECT i.relname::text, ix.indisunique, ix.indisprimary, \
+                &format!("SELECT i.relname::pg_catalog.text, ix.indisunique, ix.indisprimary, \
                  pg_catalog.pg_get_indexdef(ix.indexrelid), ix.indpred IS NOT NULL, \
-                 ARRAY(SELECT COALESCE(a.attname::text, pg_catalog.pg_get_indexdef(ix.indexrelid, s.k, true)) \
+                 ARRAY(SELECT COALESCE(a.attname::pg_catalog.text, \
+                     pg_catalog.pg_get_indexdef(ix.indexrelid, s.k, true)) \
                    FROM pg_catalog.generate_series(1, ix.indnkeyatts::int) AS s(k) \
-                   LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = ix.indrelid \
-                     AND a.attnum = ix.indkey[s.k - 1] AND a.attnum > 0 \
+                   LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) ix.indrelid \
+                     AND a.attnum OPERATOR(pg_catalog.=) ix.indkey[s.k OPERATOR(pg_catalog.-) 1] \
+                     AND a.attnum OPERATOR(pg_catalog.>) 0 \
                    ORDER BY s.k), \
-                 EXISTS (SELECT 1 FROM pg_catalog.pg_constraint con WHERE con.conindid = ix.indexrelid \
-                   AND con.conrelid = ix.indrelid AND con.contype IN ('p', 'u', 'x')), \
+                 EXISTS (SELECT 1 FROM pg_catalog.pg_constraint con \
+                   WHERE con.conindid OPERATOR(pg_catalog.=) ix.indexrelid \
+                   AND con.conrelid OPERATOR(pg_catalog.=) ix.indrelid \
+                   AND con.contype OPERATOR(pg_catalog.=) ANY (ARRAY['p', 'u', 'x']::pg_catalog.\"char\"[])), \
                  ix.indisvalid AND ix.indislive, ix.indexprs IS NOT NULL, \
                  own.kind, own.name, own.schema, own.rel \
-                 FROM pg_catalog.pg_index ix JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid \
+                 FROM pg_catalog.pg_index ix \
+                 JOIN pg_catalog.pg_class i ON i.oid OPERATOR(pg_catalog.=) ix.indexrelid \
                  LEFT JOIN LATERAL ({PG_INDEX_OWNER}) own ON true \
-                 WHERE ix.indrelid = $1"),
+                 WHERE ix.indrelid OPERATOR(pg_catalog.=) $1"),
                 &[&oid],
             )
             .await
@@ -1795,17 +1818,22 @@ impl PgSession {
             .client()?
             .query(
                 &format!(
-                    "SELECT con.conname::text, \
-                     ARRAY(SELECT a.attname::text FROM pg_catalog.unnest(con.conkey) WITH ORDINALITY AS u(n, o) \
-                       JOIN pg_catalog.pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = u.n ORDER BY u.o), \
-                     rn.nspname::text, rc.relname::text, \
-                     ARRAY(SELECT a.attname::text FROM pg_catalog.unnest(con.confkey) WITH ORDINALITY AS u(n, o) \
-                       JOIN pg_catalog.pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = u.n ORDER BY u.o), \
-                     con.confupdtype::text, con.confdeltype::text \
+                    "SELECT con.conname::pg_catalog.text, \
+                     ARRAY(SELECT a.attname::pg_catalog.text \
+                       FROM pg_catalog.unnest(con.conkey) WITH ORDINALITY AS u(n, o) \
+                       JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) con.conrelid \
+                         AND a.attnum OPERATOR(pg_catalog.=) u.n ORDER BY u.o), \
+                     rn.nspname::pg_catalog.text, rc.relname::pg_catalog.text, \
+                     ARRAY(SELECT a.attname::pg_catalog.text \
+                       FROM pg_catalog.unnest(con.confkey) WITH ORDINALITY AS u(n, o) \
+                       JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) con.confrelid \
+                         AND a.attnum OPERATOR(pg_catalog.=) u.n ORDER BY u.o), \
+                     con.confupdtype::pg_catalog.text, con.confdeltype::pg_catalog.text \
                      FROM pg_catalog.pg_constraint con \
-                     JOIN pg_catalog.pg_class rc ON rc.oid = con.confrelid \
-                     JOIN pg_catalog.pg_namespace rn ON rn.oid = rc.relnamespace \
-                     WHERE con.conrelid = $1 AND con.contype = 'f' AND {PG_OWN_CONSTRAINT} \
+                     JOIN pg_catalog.pg_class rc ON rc.oid OPERATOR(pg_catalog.=) con.confrelid \
+                     JOIN pg_catalog.pg_namespace rn ON rn.oid OPERATOR(pg_catalog.=) rc.relnamespace \
+                     WHERE con.conrelid OPERATOR(pg_catalog.=) $1 \
+                     AND con.contype OPERATOR(pg_catalog.=) 'f' AND {PG_OWN_CONSTRAINT} \
                      ORDER BY con.conname"
                 ),
                 &[&oid],
@@ -1831,7 +1859,7 @@ impl PgSession {
         if rel.relkind == "v" || rel.relkind == "m" {
             let row = self
                 .client()?
-                .query_one("SELECT pg_catalog.pg_get_viewdef($1::oid, true)", &[&oid])
+                .query_one("SELECT pg_catalog.pg_get_viewdef($1::pg_catalog.oid, true)", &[&oid])
                 .await
                 .map_err(map_catalog_err)?;
             let def: String = row.get(0);
@@ -1853,10 +1881,12 @@ impl PgSession {
         let owned: Vec<String> = self
             .client()?
             .query(
-                "SELECT a.attname::text FROM pg_catalog.pg_attribute a \
-                 WHERE a.attrelid = $1 AND a.attnum > 0 AND NOT a.attisdropped \
-                 AND a.attidentity = '' \
-                 AND pg_catalog.pg_get_serial_sequence($1::oid::regclass::text, a.attname::text) IS NOT NULL",
+                "SELECT a.attname::pg_catalog.text FROM pg_catalog.pg_attribute a \
+                 WHERE a.attrelid OPERATOR(pg_catalog.=) $1 AND a.attnum OPERATOR(pg_catalog.>) 0 \
+                 AND NOT a.attisdropped AND a.attidentity OPERATOR(pg_catalog.=) '' \
+                 AND pg_catalog.pg_get_serial_sequence( \
+                   $1::pg_catalog.oid::pg_catalog.regclass::pg_catalog.text, \
+                   a.attname::pg_catalog.text) IS NOT NULL",
                 &[&oid],
             )
             .await
@@ -1892,10 +1922,14 @@ impl PgSession {
                 &format!(
                     "SELECT pg_catalog.quote_ident(con.conname), pg_catalog.pg_get_constraintdef(con.oid, true) \
                      FROM pg_catalog.pg_constraint con \
-                     WHERE con.conrelid = $1 AND con.contype IN ('p', 'u', 'x', 'c', 'f') \
+                     WHERE con.conrelid OPERATOR(pg_catalog.=) $1 \
+                     AND con.contype OPERATOR(pg_catalog.=) \
+                       ANY (ARRAY['p', 'u', 'x', 'c', 'f']::pg_catalog.\"char\"[]) \
                      AND {PG_OWN_CONSTRAINT} \
-                     ORDER BY CASE con.contype WHEN 'p' THEN 0 WHEN 'u' THEN 1 WHEN 'x' THEN 2 \
-                     WHEN 'c' THEN 3 ELSE 4 END, con.conname"
+                     ORDER BY CASE WHEN con.contype OPERATOR(pg_catalog.=) 'p' THEN 0 \
+                     WHEN con.contype OPERATOR(pg_catalog.=) 'u' THEN 1 \
+                     WHEN con.contype OPERATOR(pg_catalog.=) 'x' THEN 2 \
+                     WHEN con.contype OPERATOR(pg_catalog.=) 'c' THEN 3 ELSE 4 END, con.conname"
                 ),
                 &[&oid],
             )
@@ -1912,7 +1946,7 @@ impl PgSession {
         if rel.relkind == "p" {
             let row = self
                 .client()?
-                .query_one("SELECT pg_catalog.pg_get_partkeydef($1::oid)", &[&oid])
+                .query_one("SELECT pg_catalog.pg_get_partkeydef($1::pg_catalog.oid)", &[&oid])
                 .await
                 .map_err(map_catalog_err)?;
             if let Some(key) = row.get::<_, Option<String>>(0) {
@@ -1928,7 +1962,7 @@ impl PgSession {
         let table_comment = self
             .client()?
             .query_one(
-                "SELECT pg_catalog.quote_literal(pg_catalog.obj_description($1::oid, 'pg_class'))",
+                "SELECT pg_catalog.quote_literal(pg_catalog.obj_description($1::pg_catalog.oid, 'pg_class'))",
                 &[&oid],
             )
             .await
@@ -2007,9 +2041,11 @@ impl PgSession {
 // it: the constraint indexes, the CHECK constraints and the serial sequences (the queries
 // added here qualify every catalog relation, function, type and operator with `pg_catalog`,
 // so no schema of the session's `search_path` can stand in for them; `table_info`'s own
-// queries qualify every catalog relation and function, issue #560 gate 6: the transaction
-// cannot pin `search_path`, since the user's types and defaults resolve through it as in
-// the preview). A system table (`pg_catalog`,
+// queries qualify every catalog relation and function, issue #560 gate 6, and every
+// operator (`OPERATOR(pg_catalog.=)`, `IN` written `= ANY`, `LIKE` as `~~`) and cast type
+// (`::pg_catalog.text`), issue #928: neither can pin `search_path`, since the server
+// deparses the user's types, defaults and expressions against it, as in the preview, and
+// these reads share the session with whatever else runs on it). A system table (`pg_catalog`,
 // `information_schema`, `pg_toast*`) or another session's temporary table is refused
 // ([`DDL_SYSTEM_TABLE`]). It is read on
 // this session, and read again by the commit inside its own transaction: the texts the
@@ -2977,6 +3013,21 @@ mod ddl_tests {
         }
     }
 
+    /// Issue #928: the shared table queries name their operators and cast types in
+    /// `pg_catalog` too (`tests/structure_pg.rs` shadows every one on a real server).
+    #[test]
+    fn table_queries_name_catalog_operators_and_types() {
+        for sql in [PG_IDENTITY, PG_INDEX_OWNER, PG_OWN_CONSTRAINT] {
+            for bare in [
+                " = ", " <> ", " > ", " < ", " || ", " IN (", "LIKE", "::text", "::oid",
+                "::regclass", "::name", "::\"char\"",
+            ] {
+                assert!(!sql.contains(bare), "{bare} in {sql}");
+            }
+            assert!(sql.contains("OPERATOR(pg_catalog.=)"), "{sql}");
+        }
+    }
+
     #[test]
     fn only_a_transactional_plan_of_a_postgres_table_runs() {
         let drop = format!("ALTER TABLE {T} DROP COLUMN \"b\"");
@@ -3151,9 +3202,11 @@ impl SessionBase for PgSession {
         let rows = self
             .client()?
             .query(
-                "SELECT nspname::text FROM pg_catalog.pg_namespace \
-                 WHERE nspname NOT IN ('pg_catalog', 'information_schema') \
-                 AND nspname NOT LIKE 'pg\\_toast%' AND nspname NOT LIKE 'pg\\_temp\\_%' \
+                "SELECT nspname::pg_catalog.text FROM pg_catalog.pg_namespace \
+                 WHERE nspname OPERATOR(pg_catalog.<>) \
+                   ALL (ARRAY['pg_catalog', 'information_schema']::pg_catalog.name[]) \
+                 AND nspname OPERATOR(pg_catalog.!~~) 'pg\\_toast%' \
+                 AND nspname OPERATOR(pg_catalog.!~~) 'pg\\_temp\\_%' \
                  ORDER BY nspname",
                 &[],
             )
@@ -3168,9 +3221,10 @@ impl SessionBase for PgSession {
         let rows = self
             .client()?
             .query(
-                "SELECT c.relname::text, c.relkind::text FROM pg_catalog.pg_class c \
-                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE n.nspname = $1::text AND c.relkind IN ('r', 'p', 'v', 'm')",
+                "SELECT c.relname::pg_catalog.text, c.relkind::pg_catalog.text FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace \
+                 WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.text \
+                 AND c.relkind OPERATOR(pg_catalog.=) ANY (ARRAY['r', 'p', 'v', 'm']::pg_catalog.\"char\"[])",
                 &[&schema],
             )
             .await
@@ -3200,7 +3254,8 @@ impl SessionBase for PgSession {
         let row = self
             .client()?
             .query_opt(
-                "SELECT c.reltuples::float8 FROM pg_catalog.pg_class c WHERE c.oid = $1::text::regclass",
+                "SELECT c.reltuples::pg_catalog.float8 FROM pg_catalog.pg_class c \
+                 WHERE c.oid OPERATOR(pg_catalog.=) $1::pg_catalog.text::pg_catalog.regclass",
                 &[&q],
             )
             .await
@@ -3214,7 +3269,7 @@ impl SessionBase for PgSession {
         }
         let row = self
             .client()?
-            .query_one(&format!("SELECT COUNT(*) FROM {q}"), &[])
+            .query_one(&format!("SELECT pg_catalog.count(*) FROM {q}"), &[])
             .await
             .map_err(|e| map_missing(e, obj))?;
         let n: i64 = row.get(0);
@@ -3262,12 +3317,14 @@ impl SessionBase for PgSession {
         let rows = self
             .client()?
             .query(
-                "SELECT c.relname::text, c.relkind::text, a.attname::text, \
-                 pg_catalog.format_type(a.atttypid, a.atttypmod)::text \
-                 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                 LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 \
-                 AND NOT a.attisdropped \
-                 WHERE n.nspname = $1::text AND c.relkind IN ('r', 'p', 'v', 'm') \
+                "SELECT c.relname::pg_catalog.text, c.relkind::pg_catalog.text, a.attname::pg_catalog.text, \
+                 pg_catalog.format_type(a.atttypid, a.atttypmod) \
+                 FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace \
+                 LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.oid \
+                 AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped \
+                 WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.text \
+                 AND c.relkind OPERATOR(pg_catalog.=) ANY (ARRAY['r', 'p', 'v', 'm']::pg_catalog.\"char\"[]) \
                  ORDER BY c.relname, c.oid, a.attnum",
                 &[&schema],
             )
@@ -3296,7 +3353,7 @@ impl SessionBase for PgSession {
         let rows = self
             .client()?
             .query(
-                "SELECT datname::text FROM pg_catalog.pg_database \
+                "SELECT datname::pg_catalog.text FROM pg_catalog.pg_database \
                  WHERE NOT datistemplate AND datallowconn ORDER BY datname",
                 &[],
             )
@@ -3419,12 +3476,16 @@ impl Session for PgSession {
         let rows = self
             .client()?
             .query(
-                "SELECT DISTINCT n.nspname::text, p.proname::text, p.prokind::text \
-                 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
-                 WHERE p.prokind IN ('f', 'p') \
-                 AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
-                 AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp\\_%' \
-                 AND ($1::text IS NULL OR n.nspname = $1::text) \
+                "SELECT DISTINCT n.nspname::pg_catalog.text, p.proname::pg_catalog.text, \
+                 p.prokind::pg_catalog.text \
+                 FROM pg_catalog.pg_proc p \
+                 JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) p.pronamespace \
+                 WHERE p.prokind OPERATOR(pg_catalog.=) ANY (ARRAY['f', 'p']::pg_catalog.\"char\"[]) \
+                 AND n.nspname OPERATOR(pg_catalog.<>) \
+                   ALL (ARRAY['pg_catalog', 'information_schema']::pg_catalog.name[]) \
+                 AND n.nspname OPERATOR(pg_catalog.!~~) 'pg\\_toast%' \
+                 AND n.nspname OPERATOR(pg_catalog.!~~) 'pg\\_temp\\_%' \
+                 AND ($1::pg_catalog.text IS NULL OR n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.text) \
                  ORDER BY 1, 2, 3",
                 &[&schema],
             )
@@ -5044,8 +5105,10 @@ mod tests {
         assert_eq!(
             text_wrapper("SELECT a, b FROM t", 2),
             "WITH q(c1, c2) AS (\nSELECT a, b FROM t\n) SELECT \
-             CASE WHEN pg_catalog.num_nulls(q.c1) = 0 THEN pg_catalog.format('%s', q.c1) END, \
-             CASE WHEN pg_catalog.num_nulls(q.c2) = 0 THEN pg_catalog.format('%s', q.c2) END FROM q"
+             CASE WHEN pg_catalog.num_nulls(q.c1) OPERATOR(pg_catalog.=) 0 \
+             THEN pg_catalog.format('%s', q.c1) END, \
+             CASE WHEN pg_catalog.num_nulls(q.c2) OPERATOR(pg_catalog.=) 0 \
+             THEN pg_catalog.format('%s', q.c2) END FROM q"
         );
     }
 

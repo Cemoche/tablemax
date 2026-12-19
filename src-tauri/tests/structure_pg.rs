@@ -2543,5 +2543,76 @@ async fn catalog_shadows_on_the_search_path_change_no_metadata() {
             .await
             .unwrap();
         assert_eq!(read(&db, schema).await, before, "shadowed by temporary tables");
+
+        // Issue #928: operators and type names resolve through the path too. Every binary
+        // operator of `pg_catalog` gets a twin in the shadow schema, same name and argument
+        // types (so it is found first and preferred), that answers the opposite (a boolean)
+        // or NULL; and the type names the queries cast to become one-character domains
+        // there (an explicit cast to `varchar(1)` truncates silently).
+        db.exec(&format!(
+            "DO $do$ DECLARE o record; BEGIN \
+             FOR o IN SELECT p.oid, p.oprname, p.oprleft::pg_catalog.regtype AS l, \
+               p.oprright::pg_catalog.regtype AS r, p.oprresult::pg_catalog.regtype AS res \
+             FROM pg_catalog.pg_operator p \
+             JOIN pg_catalog.pg_type lt ON lt.oid = p.oprleft \
+             JOIN pg_catalog.pg_type rt ON rt.oid = p.oprright \
+             JOIN pg_catalog.pg_type ot ON ot.oid = p.oprresult \
+             WHERE p.oprnamespace = 'pg_catalog'::pg_catalog.regnamespace \
+               AND lt.typtype <> 'p' AND rt.typtype <> 'p' AND ot.typtype <> 'p' LOOP \
+               EXECUTE pg_catalog.format('CREATE FUNCTION %I.%I(%s, %s) RETURNS %s LANGUAGE sql AS %L', \
+                 '{shadow}', 'op_' || o.oid, o.l, o.r, o.res, \
+                 CASE WHEN o.res = 'pg_catalog.bool'::pg_catalog.regtype \
+                 THEN pg_catalog.format('SELECT NOT ($1 OPERATOR(pg_catalog.%s) $2)', o.oprname) \
+                 ELSE pg_catalog.format('SELECT NULL::%s', o.res) END); \
+               EXECUTE pg_catalog.format('CREATE OPERATOR %I.%s (LEFTARG = %s, RIGHTARG = %s, FUNCTION = %I.%I)', \
+                 '{shadow}', o.oprname, o.l, o.r, '{shadow}', 'op_' || o.oid); \
+             END LOOP; END $do$"
+        ))
+        .await;
+        for ty in [
+            "text",
+            "name",
+            "\"char\"",
+            "oid",
+            "int2",
+            "int4",
+            "int8",
+            "bool",
+            "regclass",
+            "regtype",
+            "regproc",
+            "regnamespace",
+        ] {
+            db.exec(&format!(
+                "CREATE DOMAIN \"{shadow}\".{ty} AS pg_catalog.varchar(1)"
+            ))
+            .await;
+        }
+        // The server itself deparses a user's expression or type against the path: a
+        // built-in operator or type that a shadow hides is written qualified (the right
+        // SQL for that path). Only that difference is allowed.
+        assert!(!before.contains("pg_catalog."), "{before}");
+        let after = read(&db, schema).await;
+        assert_eq!(
+            unqualified_catalog(&after),
+            before,
+            "shadowed operators or types in {shadow}"
+        );
     }
+}
+
+/// `text` without the qualification the deparser adds to a shadowed built-in:
+/// `OPERATOR(pg_catalog.>)` → `>`, `pg_catalog.text` → `text`.
+fn unqualified_catalog(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("OPERATOR(pg_catalog.") {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at + "OPERATOR(pg_catalog.".len()..];
+        let end = tail.find(')').expect("closing parenthesis");
+        out.push_str(&tail[..end]);
+        rest = &tail[end + 1..];
+    }
+    out.push_str(rest);
+    out.replace("pg_catalog.", "")
 }
