@@ -19,9 +19,14 @@ export function cellText(v: CellValue): string {
 
 /**
  * What the grid asks of the workspace's capabilities: `gridEditing` only. Null / undefined
- * (the capabilities are not known yet) is "off": editing fails closed.
+ * (the capabilities are not known yet) is "off": editing fails closed. `identityReadOnly`:
+ * auto-increment columns cannot be written (SQL Server identity columns: the server
+ * generates them and refuses an update).
  */
-export type GridCaps = (Pick<Capabilities, "gridEditing"> & Partial<Pick<Capabilities, "sqlEditor">>) | null | undefined;
+export type GridCaps =
+  | (Pick<Capabilities, "gridEditing"> & Partial<Pick<Capabilities, "sqlEditor">> & { identityReadOnly?: boolean })
+  | null
+  | undefined;
 
 /** The workspace's rows can be edited from the grid; anything else than a clear yes is no. */
 export const gridEditingOn = (caps: GridCaps): boolean => caps?.gridEditing === true;
@@ -113,6 +118,7 @@ export function cellEditability(
   const c = info.columns.find((x) => x.name === column);
   if (!c) return { editable: false, reason: strings.grid.readOnlyNoKey };
   if (c.generated) return { editable: false, reason: strings.grid.generatedColumn };
+  if (c.autoIncrement && caps?.identityReadOnly) return { editable: false, reason: strings.grid.identityColumn };
   if (c.binary || value?.t === "bytes") {
     return { editable: false, reason: strings.grid.binaryReadOnly };
   }

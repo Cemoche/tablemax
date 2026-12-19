@@ -10,6 +10,15 @@ const SCHEMA_VERBS = new Set(["CREATE", "ALTER", "DROP", "RENAME"]);
  * SQL tab created a function or dropped a table (#40).
  */
 export function changesSchema(sql: string, dialect: Dialect): boolean {
-  const first = tokenize(sql, dialect).find((t) => !isComment(t));
-  return SCHEMA_VERBS.has(wordOf(sql, first));
+  const tokens = tokenize(sql, dialect).filter((t) => !isComment(t));
+  if (dialect === "sqlServer") {
+    // A T-SQL "statement" here is a whole GO batch, whose statements need no `;` between
+    // them (`SET NOCOUNT ON CREATE TABLE …`): any CREATE, ALTER or DROP keyword of the
+    // batch, or a call of `sp_rename`. Strings, comments and [bracketed] names are not words.
+    return tokens.some((t) => T_SQL_SCHEMA_WORDS.has(wordOf(sql, t)));
+  }
+  return SCHEMA_VERBS.has(wordOf(sql, tokens[0]));
 }
+
+/** SQL Server: words that change the schema wherever they stand in a batch. */
+const T_SQL_SCHEMA_WORDS = new Set(["CREATE", "ALTER", "DROP", "SP_RENAME"]);
