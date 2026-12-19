@@ -401,9 +401,9 @@ export const structurePreview = (
  * received: statements, notes, transactional). The backend compares it with the preview of
  * the plan it makes now and, when they differ in any field (another statement, a warning
  * that appeared, no longer all or nothing), runs nothing and rejects with invalid
- * (`isStructureChanged`): the table changed since the preview, show the new one. The backend
- * requires it with `confirmed` and still accepts an unconfirmed call without it; this
- * wrapper does not: the store sends the plan shown with every commit.
+ * (`isStructureChanged`): the table changed since the preview, show the new one. Required:
+ * the backend refuses a call without it, confirmed or not (#560); the store sends the plan
+ * shown with every commit.
  */
 export const structureApply = (
   workspaceId: string,

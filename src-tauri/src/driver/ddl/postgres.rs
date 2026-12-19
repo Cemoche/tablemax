@@ -1,8 +1,10 @@
 //! PostgreSQL ALTER generation (spec §4). The plan holds only DDL: `apply_ddl`
-//! (`driver/postgres.rs`) runs it in one transaction, after `LOCK TABLE … IN ACCESS
-//! EXCLUSIVE MODE` under `lock_timeout` ([`super::ddl_lock_timeout_secs`]), and nothing in
-//! it refuses a transaction block (no `CONCURRENTLY`). Statements come in a fixed order,
-//! whatever the order of the changes:
+//! (`driver/postgres.rs`) runs it in one transaction, after `LOCK TABLE … IN <mode> MODE`
+//! ([`lock_of`]: the weakest mode that covers every statement) under `lock_timeout`
+//! ([`super::ddl_lock_timeout_secs`]), and nothing in it refuses a transaction block (no
+//! `CONCURRENTLY`). The notes say what may read or rewrite the whole table
+//! (`DdlNote::TableRewrite`) and who waits meanwhile (`DdlNote::TableLocked`). Statements
+//! come in a fixed order, whatever the order of the changes:
 //!
 //! 1. dropped indexes: `DROP INDEX "s"."i"`, or `ALTER TABLE … DROP CONSTRAINT "c"` (never
 //!    `CASCADE`) for the index of a UNIQUE or EXCLUDE constraint `c` of the table
@@ -33,7 +35,10 @@
 //! them (never trimmed or rewritten: the check holds for that exact text only). Nothing
 //! read from the server is written into a statement except identifiers, quoted.
 
-use super::{AlterOp, ColumnDefault, ColumnPatch, DdlNote, DdlPlan, NewColumn, NewIndex};
+use super::{
+    AlterOp, ColumnDefault, ColumnPatch, DdlNote, DdlPlan, LockWaits, NewColumn, NewIndex,
+    RewriteReason,
+};
 use crate::driver::meta::{IndexInfo, IndexOwnerKind, TableInfo};
 use crate::driver::sql::{qualified, quote_ident, quote_literal};
 use crate::driver::{Dialect, ObjectRef};
@@ -275,6 +280,34 @@ pub fn plan(info: &TableInfo, ctx: &PgContext, ops: &[AlterOp]) -> AppResult<Ddl
     if !constraints.is_empty() {
         notes.push(DdlNote::ConstraintsAffected { names: constraints });
     }
+    let mut long = Vec::new();
+    let columns_where = |pick: &dyn Fn(&ColumnPatch) -> bool| -> Vec<String> {
+        altered
+            .iter()
+            .filter(|(_, patch)| pick(patch))
+            .map(|(name, patch)| final_name(name, patch).to_string())
+            .collect()
+    };
+    let retyped = columns_where(&|p| p.type_name.is_some());
+    if !retyped.is_empty() {
+        long.push((RewriteReason::TypeChange, retyped));
+    }
+    let not_null = columns_where(&|p| p.nullable == Some(false));
+    if !not_null.is_empty() {
+        long.push((RewriteReason::Nullability, not_null));
+    }
+    let computed: Vec<String> = added_columns
+        .iter()
+        .filter(|c| computed_for_every_row(c))
+        .map(|c| c.name.clone())
+        .collect();
+    if !computed.is_empty() {
+        long.push((RewriteReason::AddedDefault, computed));
+    }
+    if !added_indexes.is_empty() {
+        let names = added_indexes.iter().map(|i| i.name.clone()).collect();
+        long.push((RewriteReason::IndexBuild, names));
+    }
     for (name, patch) in &altered {
         if patch.type_name.is_none() {
             continue;
@@ -287,6 +320,17 @@ pub fn plan(info: &TableInfo, ctx: &PgContext, ops: &[AlterOp]) -> AppResult<Ddl
             });
         }
     }
+    // Who waits is said only with a long step: a lock held for a change of the catalog
+    // alone ends as soon as it is granted (its wait bounded by the lock timeout).
+    if !long.is_empty()
+        && let Some(waits) = lock_of(&statements).waits()
+    {
+        notes.push(DdlNote::TableLocked { waits });
+    }
+    notes.extend(
+        long.into_iter()
+            .map(|(reason, names)| DdlNote::TableRewrite { reason, names }),
+    );
 
     // Every column change but a comment recurses to the descendant tables (no `ONLY`).
     let columns_change = !dropped_columns.is_empty()
@@ -307,6 +351,138 @@ pub fn plan(info: &TableInfo, ctx: &PgContext, ops: &[AlterOp]) -> AppResult<Ddl
         notes,
         rebuild: false,
     })
+}
+
+/// The table lock a PostgreSQL structure commit takes before its first statement: the
+/// strongest one any statement of the plan needs, so that no statement upgrades a weaker
+/// lock taken earlier (an upgrade can deadlock with a writer). The modes and what each
+/// statement takes are those of the PostgreSQL documentation ("Table-Level Locks",
+/// `ALTER TABLE`, `CREATE INDEX`, `DROP INDEX`, `COMMENT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgLock {
+    /// `COMMENT ON` only: other schema changes and `VACUUM` wait, reads and writes go on.
+    ShareUpdateExclusive,
+    /// `CREATE INDEX` (without `CONCURRENTLY`) only: writers wait, readers go on.
+    Share,
+    /// `CREATE INDEX` and `COMMENT ON` together: the weakest mode that conflicts with every
+    /// mode either conflicts with (writers wait, readers go on), so neither needs more.
+    ShareRowExclusive,
+    /// Any `ALTER TABLE` action the editor writes, `DROP INDEX` (which locks its table
+    /// `ACCESS EXCLUSIVE`), a truncate or a drop: nobody else reads or writes the table.
+    AccessExclusive,
+}
+
+impl PgLock {
+    /// The mode as `LOCK TABLE … IN <mode> MODE` names it.
+    pub fn mode(self) -> &'static str {
+        match self {
+            PgLock::ShareUpdateExclusive => "SHARE UPDATE EXCLUSIVE",
+            PgLock::Share => "SHARE",
+            PgLock::ShareRowExclusive => "SHARE ROW EXCLUSIVE",
+            PgLock::AccessExclusive => "ACCESS EXCLUSIVE",
+        }
+    }
+
+    /// Who waits for the table while it is held (`None`: no read or write).
+    pub fn waits(self) -> Option<LockWaits> {
+        match self {
+            PgLock::ShareUpdateExclusive => None,
+            PgLock::Share | PgLock::ShareRowExclusive => Some(LockWaits::Writes),
+            PgLock::AccessExclusive => Some(LockWaits::ReadsAndWrites),
+        }
+    }
+}
+
+/// [`PgLock`] of a plan's statements, read from the shapes the generator writes (the commit
+/// checks every statement against them first, `statement_refusal`): `CREATE [UNIQUE] INDEX`
+/// takes `SHARE`, `COMMENT ON COLUMN` `SHARE UPDATE EXCLUSIVE`, both together `SHARE ROW
+/// EXCLUSIVE`; any other statement (or none) `ACCESS EXCLUSIVE`, which fails closed.
+pub fn lock_of(statements: &[String]) -> PgLock {
+    let (mut index, mut comment) = (false, false);
+    for sql in statements {
+        if sql.starts_with("CREATE INDEX ") || sql.starts_with("CREATE UNIQUE INDEX ") {
+            index = true;
+        } else if sql.starts_with("COMMENT ON COLUMN ") {
+            comment = true;
+        } else {
+            return PgLock::AccessExclusive;
+        }
+    }
+    match (index, comment) {
+        (true, true) => PgLock::ShareRowExclusive,
+        (true, false) => PgLock::Share,
+        (false, true) => PgLock::ShareUpdateExclusive,
+        (false, false) => PgLock::AccessExclusive,
+    }
+}
+
+/// Whether the server computes an added column's default for every existing row, which
+/// rewrites the table (`ALTER TABLE`, Notes): a serial type (its `nextval` default), or a
+/// default that is not plainly a constant or one of the stable functions evaluated once for
+/// the statement. The volatility of any other expression is not known here: it is noted
+/// ("may"), never assumed away. A domain type with constraints also rewrites the table and
+/// is not seen (the type is not resolved).
+fn computed_for_every_row(column: &NewColumn) -> bool {
+    let type_name = column.type_name.trim().to_ascii_lowercase();
+    if matches!(
+        type_name.as_str(),
+        "serial" | "serial2" | "serial4" | "serial8" | "smallserial" | "bigserial"
+    ) {
+        return true;
+    }
+    match &column.default {
+        ColumnDefault::None | ColumnDefault::Null => false,
+        ColumnDefault::Expression(expr) => !constant_default(expr),
+    }
+}
+
+/// A default the server evaluates once for the statement: `NULL`, `TRUE` / `FALSE`, a
+/// number, a string (with a `::type` cast or not), or a call of a stable function of the
+/// current time or role.
+fn constant_default(expr: &str) -> bool {
+    let e = expr.trim().to_ascii_lowercase();
+    const ONCE: [&str; 14] = [
+        "null",
+        "true",
+        "false",
+        "now()",
+        "current_timestamp",
+        "current_date",
+        "current_time",
+        "localtimestamp",
+        "localtime",
+        "transaction_timestamp()",
+        "statement_timestamp()",
+        "current_user",
+        "session_user",
+        "current_role",
+    ];
+    if ONCE.contains(&e.as_str()) {
+        return true;
+    }
+    let (value, cast) = match e.find("::") {
+        Some(at) => (&e[..at], Some(&e[at + 2..])),
+        None => (e.as_str(), None),
+    };
+    let value = value.trim();
+    if cast.is_some_and(|c| {
+        c.trim().is_empty()
+            || !c
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || " _(),".contains(ch))
+    }) {
+        return false;
+    }
+    let is_string = value.len() >= 2
+        && value.starts_with('\'')
+        && value.ends_with('\'')
+        && !value[1..value.len() - 1].replace("''", "").contains('\'');
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    let is_number = !digits.is_empty()
+        && digits.chars().all(|ch| ch.is_ascii_digit() || ch == '.')
+        && digits.chars().filter(|ch| *ch == '.').count() <= 1
+        && digits.chars().any(|ch| ch.is_ascii_digit());
+    is_string || is_number
 }
 
 /// Why `sql` is not a statement [`plan`] writes for the table of `info` (`ctx` its context),
@@ -1153,7 +1329,19 @@ mod tests {
         .expect("plan");
         assert!(plan.transactional);
         assert!(!plan.rebuild);
-        assert!(plan.notes.is_empty());
+        // Only the index build is said (with `DROP INDEX`, under ACCESS EXCLUSIVE).
+        assert_eq!(
+            plan.notes,
+            [
+                DdlNote::TableLocked {
+                    waits: LockWaits::ReadsAndWrites
+                },
+                DdlNote::TableRewrite {
+                    reason: RewriteReason::IndexBuild,
+                    names: vec!["t_price_idx".into()],
+                },
+            ]
+        );
         // Nothing that refuses to run inside a transaction block.
         assert!(plan.statements.iter().all(|s| !s.contains("CONCURRENTLY")));
     }
@@ -1537,8 +1725,14 @@ mod tests {
             assert!(p.notes.is_empty(), "{op:?}: {:?}", p.notes);
         }
         // No descendant: no note.
-        let p = plan(&table(), &ctx(), &reaching[..1]).expect("plan");
-        assert!(p.notes.is_empty(), "{:?}", p.notes);
+        for op in &reaching {
+            let p = plan(&table(), &ctx(), std::slice::from_ref(op)).expect("plan");
+            assert!(
+                !p.notes.iter().any(|n| matches!(n, DdlNote::ChildrenAffected { .. })),
+                "{op:?}: {:?}",
+                p.notes
+            );
+        }
     }
 
     /// The index of a UNIQUE constraint is dropped as its constraint, with a note saying so.
@@ -2058,7 +2252,12 @@ mod tests {
                 ..ColumnPatch::default()
             },
         );
-        assert!(notes(&[retype]).is_empty());
+        // (Only the rewrite of the type change is said.)
+        assert!(
+            notes(&[retype])
+                .iter()
+                .all(|n| matches!(n, DdlNote::TableRewrite { .. } | DdlNote::TableLocked { .. })),
+        );
     }
 
     /// A serial column's sequence keeps its type when the column's changes (an identity's
@@ -2089,8 +2288,12 @@ mod tests {
             sequence: "t_id_seq".into(),
             type_name: "integer".into(),
         };
-        assert_eq!(notes(&[retype(None)]), [kept("id")]);
-        assert_eq!(notes(&[retype(Some("key"))]), [kept("key")]);
+        // The sequence note, then the rewrite's (`long_steps_are_noted_with_who_waits`).
+        let sequence_notes =
+            |ops: &[AlterOp]| -> Vec<DdlNote> { notes(ops).into_iter().take(1).collect() };
+        assert_eq!(sequence_notes(&[retype(None)]), [kept("id")]);
+        assert_eq!(sequence_notes(&[retype(Some("key"))]), [kept("key")]);
+        assert_eq!(notes(&[retype(None)]).len(), 3);
         // No type change, or another column: nothing to say.
         let comment = alter(
             "id",
@@ -2107,7 +2310,11 @@ mod tests {
                 ..ColumnPatch::default()
             },
         );
-        assert!(notes(&[other]).is_empty());
+        assert!(
+            !notes(&[other])
+                .iter()
+                .any(|n| matches!(n, DdlNote::SequenceTypeKept { .. }))
+        );
     }
 
     // ---- statement_refusal: the guard of apply_ddl ----
@@ -2313,5 +2520,190 @@ mod tests {
         let hidden = "ALTER TABLE \"public\".\"t\" ALTER COLUMN \"name\" SET DEFAULT \
                       'a\\', OWNER TO CURRENT_USER, ALTER COLUMN \"name\" SET DEFAULT 'b'";
         assert!(statement_refusal(&table(), &ctx(), hidden).is_some());
+    }
+
+    /// Gate 1 of #560: each plan takes the weakest lock its statements need, never weaker.
+    #[test]
+    fn each_plan_takes_the_weakest_lock_it_needs() {
+        let comment = alter(
+            "note",
+            ColumnPatch {
+                comment: Some("c".into()),
+                ..ColumnPatch::default()
+            },
+        );
+        let index = add_index("t_price_idx", &["price"], false);
+        let unique = add_index("t_note_key", &["note"], true);
+        let lock = |ops: &[AlterOp]| lock_of(&statements(ops));
+        assert_eq!(lock(std::slice::from_ref(&index)), PgLock::Share);
+        assert_eq!(lock(&[index.clone(), unique.clone()]), PgLock::Share);
+        assert_eq!(
+            lock(std::slice::from_ref(&comment)),
+            PgLock::ShareUpdateExclusive
+        );
+        assert_eq!(
+            lock(&[comment.clone(), index.clone()]),
+            PgLock::ShareRowExclusive
+        );
+        // Every ALTER TABLE action, DROP INDEX and a rename: nobody else reads or writes.
+        for op in [
+            add("c", "int", true, ColumnDefault::None),
+            AlterOp::DropColumn {
+                name: "email".into(),
+            },
+            AlterOp::DropIndex {
+                name: "t_name_idx".into(),
+            },
+            AlterOp::DropIndex {
+                name: "t_email_key".into(),
+            },
+            AlterOp::RenameTable { name: "t2".into() },
+            alter(
+                "price",
+                ColumnPatch {
+                    default: expr("1"),
+                    ..ColumnPatch::default()
+                },
+            ),
+        ] {
+            assert_eq!(
+                lock(&[op.clone(), index.clone(), comment.clone()]),
+                PgLock::AccessExclusive,
+                "{op:?}"
+            );
+        }
+        // Anything else fails closed.
+        assert_eq!(lock_of(&[]), PgLock::AccessExclusive);
+        assert_eq!(
+            lock_of(&["TRUNCATE \"public\".\"t\"".into()]),
+            PgLock::AccessExclusive
+        );
+        assert_eq!(PgLock::Share.mode(), "SHARE");
+        assert_eq!(PgLock::ShareRowExclusive.mode(), "SHARE ROW EXCLUSIVE");
+        assert_eq!(PgLock::ShareUpdateExclusive.mode(), "SHARE UPDATE EXCLUSIVE");
+        assert_eq!(PgLock::AccessExclusive.mode(), "ACCESS EXCLUSIVE");
+    }
+
+    /// Gate 1 of #560: a step that reads or rewrites the whole table is noted, with who
+    /// waits for it; a change of the catalog alone is not.
+    #[test]
+    fn long_steps_are_noted_with_who_waits() {
+        let notes = |ops: &[AlterOp]| plan(&table(), &ctx(), ops).expect("plan").notes;
+        let rewrite = |reason, names: &[&str]| DdlNote::TableRewrite {
+            reason,
+            names: names.iter().map(|n| n.to_string()).collect(),
+        };
+        let everyone = DdlNote::TableLocked {
+            waits: LockWaits::ReadsAndWrites,
+        };
+        let writers = DdlNote::TableLocked {
+            waits: LockWaits::Writes,
+        };
+        let retype = |name: &str, new_name: Option<&str>| {
+            alter(
+                name,
+                ColumnPatch {
+                    name: new_name.map(Into::into),
+                    type_name: Some("bigint".into()),
+                    ..ColumnPatch::default()
+                },
+            )
+        };
+        assert_eq!(
+            notes(&[retype("price", Some("cost"))]),
+            [everyone.clone(), rewrite(RewriteReason::TypeChange, &["cost"])]
+        );
+        let not_null = |nullable| {
+            alter(
+                "email",
+                ColumnPatch {
+                    nullable: Some(nullable),
+                    ..ColumnPatch::default()
+                },
+            )
+        };
+        assert_eq!(
+            notes(&[not_null(false)]),
+            [everyone.clone(), rewrite(RewriteReason::Nullability, &["email"])]
+        );
+        // DROP NOT NULL changes the catalog only.
+        assert!(notes(&[not_null(true)]).is_empty());
+        assert_eq!(
+            notes(&[add_index("t_price_idx", &["price"], false)]),
+            [writers.clone(), rewrite(RewriteReason::IndexBuild, &["t_price_idx"])]
+        );
+        // With a comment: still only writers wait.
+        assert_eq!(
+            notes(&[
+                add_index("t_price_idx", &["price"], false),
+                alter(
+                    "note",
+                    ColumnPatch {
+                        comment: Some("c".into()),
+                        ..ColumnPatch::default()
+                    },
+                ),
+            ]),
+            [writers, rewrite(RewriteReason::IndexBuild, &["t_price_idx"])]
+        );
+        // With an ALTER TABLE, the index is built under ACCESS EXCLUSIVE.
+        assert_eq!(
+            notes(&[
+                add_index("t_price_idx", &["price"], false),
+                AlterOp::RenameTable { name: "t2".into() },
+            ]),
+            [everyone.clone(), rewrite(RewriteReason::IndexBuild, &["t_price_idx"])]
+        );
+        // Added columns: a constant default or a stable function is stored once; anything
+        // else, or a serial type, may be computed for every row.
+        for constant in [
+            "0", "-1.5", "'x'", "'it''s'::text", "'a'::character varying(10)", "NULL",
+            "true", "now()", "CURRENT_TIMESTAMP", " current_date ",
+        ] {
+            let op = add("c", "text", true, ColumnDefault::Expression(constant.into()));
+            assert!(notes(&[op]).is_empty(), "{constant}");
+        }
+        assert!(notes(&[add("c", "int", true, ColumnDefault::Null)]).is_empty());
+        for volatile in ["clock_timestamp()", "random()", "gen_random_uuid()", "1e3", "'a' || 'b'"] {
+            let op = add("c", "text", true, ColumnDefault::Expression(volatile.into()));
+            assert_eq!(
+                notes(&[op]),
+                [everyone.clone(), rewrite(RewriteReason::AddedDefault, &["c"])],
+                "{volatile}"
+            );
+        }
+        assert_eq!(
+            notes(&[add("c", "BigSerial", false, ColumnDefault::None)]),
+            [everyone.clone(), rewrite(RewriteReason::AddedDefault, &["c"])]
+        );
+        // Catalog-only changes: no note.
+        for op in [
+            AlterOp::DropColumn {
+                name: "note".into(),
+            },
+            AlterOp::RenameTable { name: "t2".into() },
+            AlterOp::DropIndex {
+                name: "t_name_idx".into(),
+            },
+            add("c", "int", true, ColumnDefault::None),
+        ] {
+            assert!(notes(std::slice::from_ref(&op)).is_empty(), "{op:?}");
+        }
+        // All of them at once: one lock note, then each reason in a fixed order.
+        assert_eq!(
+            notes(&[
+                add_index("t_price_idx", &["price"], false),
+                add("c", "int", true, ColumnDefault::Expression("random()".into())),
+                not_null(false),
+                retype("price", None),
+            ]),
+            [
+                everyone,
+                rewrite(RewriteReason::TypeChange, &["price"]),
+                rewrite(RewriteReason::Nullability, &["email"]),
+                rewrite(RewriteReason::AddedDefault, &["c"]),
+                rewrite(RewriteReason::IndexBuild, &["t_price_idx"]),
+            ]
+        );
     }
 }

@@ -1,0 +1,19 @@
+[
+  { "kind": "tableRebuild" },
+  { "kind": "nonTransactional" },
+  { "kind": "notStrictSqlMode" },
+  { "kind": "indexesAffected", "names": ["t_a_idx"] },
+  { "kind": "valuesConverted", "columns": ["a"] },
+  { "kind": "constraintsAffected", "names": ["t_a_fkey"] },
+  { "kind": "constraintDropped", "index": "t_a_key", "constraint": "t_a_key", "exclusion": false, "partitions": 0 },
+  { "kind": "sequenceTypeKept", "column": "id", "sequence": "t_id_seq", "typeName": "integer" },
+  { "kind": "cascade" },
+  { "kind": "autoIncrementReset" },
+  { "kind": "deleteTriggersSkipped" },
+  { "kind": "referencedBy", "tables": ["child"] },
+  { "kind": "viewsBroken", "names": ["v"] },
+  { "kind": "deleteTriggersFire" },
+  { "kind": "tableLocked", "waits": "readsAndWrites" },
+  { "kind": "tableRewrite", "reason": "typeChange", "names": ["a"] },
+  { "kind": "childrenAffected", "tables": ["public.t_2026"], "count": 2 }
+]

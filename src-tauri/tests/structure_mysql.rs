@@ -10,9 +10,10 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use common::{mysql_urls, params_from_url, unique_schema};
+use tablemax_lib::driver::cancel::StatementCancel;
 use tablemax_lib::driver::ddl::{
     self, AlterOp, ColumnDefault, ColumnPatch, DDL_TX_OPEN, DdlContext, DdlNote, DdlPlan,
-    NewColumn, NewIndex, STRUCTURE_CHANGED, StructureOutcome,
+    NewColumn, NewIndex, RewriteReason, STRUCTURE_CHANGED, StructureOutcome,
 };
 use tablemax_lib::driver::mysql::{
     AUTOCOMMIT_OFF, DDL_SYSTEM_TABLE, EMPTY_STRING_MODE, MSSQL_MODE, NOT_THIS_TABLE, NOT_UTF8,
@@ -739,6 +740,58 @@ async fn failed_alter_changes_nothing() {
     }
 }
 
+/// #560 gate 8: a statement refused for a privilege says which one it takes; on MariaDB,
+/// one stopped by the session's `max_statement_time` (1969) says it was the server's time
+/// limit, never a cancel. Nothing changed either way.
+#[tokio::test]
+async fn privilege_and_time_limit_refusals_say_so() {
+    let _bound = LOCK_BOUND.lock().await;
+    ddl::set_ddl_lock_timeout_secs(ddl::DDL_LOCK_TIMEOUT_SECS);
+    for (url, kind) in targets() {
+        let fx = fixture(&url, kind).await;
+        fx.run("CREATE TABLE t (id int)").await;
+        let show = fx.show("t").await;
+        let ops = [add("n", "int", ColumnDefault::None)];
+        // A user that reads the table but may not alter it.
+        // MySQL user names stop at 32 characters.
+        let user: String = format!("r{}", fx.db.chars().rev().take(16).collect::<String>());
+        let host_user = format!("'{user}'@'%'");
+        fx.run(&format!("DROP USER IF EXISTS {host_user}")).await;
+        fx.run(&format!("CREATE USER {host_user} IDENTIFIED BY 'tablemax'")).await;
+        fx.run(&format!("GRANT SELECT ON `{}`.* TO {host_user}", fx.db)).await;
+        let mut params = fx.params.clone();
+        params.user = user.clone();
+        params.password = Some("tablemax".into());
+        let reader = connect_mysql_editing_structure(&params).await.unwrap();
+        let ctx = reader.ddl_context(&fx.obj("t")).await.unwrap();
+        let plan = ddl::plan(&ctx, &ops).unwrap();
+        let out = reader.apply_ddl(&ctx, &plan).await.unwrap();
+        reader.close().await.unwrap();
+        fx.run(&format!("DROP USER {host_user}")).await;
+        assert!(!out.applied, "{kind:?} {out:?}");
+        let e = out.error.unwrap();
+        assert_eq!(e.kind, ErrorKind::Query, "{kind:?}");
+        assert!(e.message.contains("ALTER privilege"), "{kind:?}: {}", e.message);
+        assert_eq!(fx.show("t").await, show);
+        if !fx.mariadb() {
+            continue;
+        }
+        // MariaDB's `max_statement_time` also stops DDL: the ALTER waits on a lock past it.
+        fx.s.execute("SET SESSION max_statement_time = 0.5")
+            .await
+            .unwrap();
+        let blocker = fx.blocker("t").await;
+        let out = fx.commit("t", &ops).await;
+        blocker.execute("ROLLBACK").await.unwrap();
+        fx.s.execute("SET SESSION max_statement_time = 0").await.unwrap();
+        assert!(!out.applied, "{kind:?} {out:?}");
+        let e = out.error.unwrap();
+        assert_eq!(e.kind, ErrorKind::Query, "{kind:?} {e:?}");
+        assert!(e.message.contains("time limit"), "{kind:?}: {}", e.message);
+        assert_eq!(fx.show("t").await, show);
+    }
+}
+
 /// An index may name a column renamed by the same `ALTER`.
 #[tokio::test]
 async fn index_may_name_a_column_renamed_in_the_same_alter() {
@@ -1055,6 +1108,50 @@ async fn cancel_during_a_long_alter() {
         }
         assert!(!fx.s.is_lost());
         assert_eq!(text(&fx.value("SELECT COUNT(*) FROM t").await), "300000");
+    }
+}
+
+/// Gate 2 of #560: the user's Cancel, requested while no statement runs (a `KILL QUERY`
+/// then meets nothing), keeps the `ALTER` from being sent; gate 1: the preview says the
+/// type change copies the table.
+#[tokio::test]
+async fn requested_cancel_sends_no_alter() {
+    for (url, kind) in targets() {
+        let fx = fixture(&url, kind).await;
+        fx.run("CREATE TABLE t (id int PRIMARY KEY, a int)").await;
+        let before = fx.show("t").await;
+        let (ctx, plan) = fx
+            .plan(
+                "t",
+                &[alter(
+                    "a",
+                    ColumnPatch {
+                        type_name: Some("bigint".into()),
+                        ..ColumnPatch::default()
+                    },
+                )],
+            )
+            .await;
+        assert!(
+            plan.notes.contains(&DdlNote::TableRewrite {
+                reason: RewriteReason::TypeChange,
+                names: vec!["a".into()],
+            }),
+            "{kind:?} {:?}",
+            plan.notes
+        );
+        let cancel = StatementCancel::default();
+        cancel.request();
+        let e = fx
+            .s
+            .apply_ddl_cancellable(&ctx, &plan, &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Cancelled, "{kind:?} {e:?}");
+        assert_eq!(fx.show("t").await, before, "{kind:?}");
+        assert!(!fx.s.is_lost());
+        // The session is as it was: the same plan goes through without a cancel.
+        assert!(fx.s.apply_ddl(&ctx, &plan).await.unwrap().applied, "{kind:?}");
     }
 }
 

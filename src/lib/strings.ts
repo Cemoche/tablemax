@@ -1530,6 +1530,30 @@ export const strings = {
           `These column changes are also made on ${
             count === 1 ? "the 1 table that inherits" : `all ${count.toLocaleString("en-US")} tables that inherit`
           } from this one (inheritance children and partitions, at every level): ${tables}`,
+        /** Who waits for the table while the commit's long step runs (`waits` of the note). */
+        tableLocked: (waits: string) =>
+          waits === "writes"
+            ? "Until the commit ends, other sessions can read the table but their changes to it wait."
+            : waits === "readsAndWrites"
+              ? "Until the commit ends, other sessions can neither read nor change the table: their queries wait."
+              : "Until the commit ends, other sessions may have to wait for the table.",
+        /** Why the commit may read or rewrite the whole table (`reason` of the note). */
+        tableRewrite: (reason: string, names: string) => {
+          switch (reason) {
+            case "typeChange":
+              return `Changing the type of these columns may rewrite the whole table and its indexes, which takes a while on a large table: ${names}`;
+            case "nullability":
+              return `Changing whether these columns accept NULL reads (or rebuilds) the whole table, which takes a while on a large table: ${names}`;
+            case "addedDefault":
+              return `The default of these new columns may be computed for every existing row (a volatile default such as clock_timestamp() or random(), or a serial type), which rewrites the whole table: ${names}`;
+            case "indexBuild":
+              return `Building these indexes reads the whole table, which takes a while on a large table: ${names}`;
+            case "dropColumn":
+              return `Dropping these columns may rebuild the whole table, depending on the server version: ${names}`;
+            default:
+              return `The commit may read or rewrite the whole table: ${names}`;
+          }
+        },
         /** A note of a kind this version cannot explain: said, with its kind, never hidden. */
         unknown: (kind: string) => `The database reports something this version cannot explain (${kind}).`,
         /** The names past the ones listed. */

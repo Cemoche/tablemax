@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use rusqlite::types::ValueRef;
+use tablemax_lib::driver::cancel::StatementCancel;
 use tablemax_lib::driver::ddl::{
     self, AlterOp, ColumnDefault, ColumnPatch, DDL_TX_OPEN, DdlContext, DdlNote, DdlPlan,
     NewColumn, NewIndex, STRUCTURE_CHANGED, StructureOutcome, set_ddl_lock_timeout_secs,
@@ -545,6 +546,36 @@ async fn foreign_keys_restored_after_success_and_failure() {
     }
 }
 
+/// Gate 2 of #560: the user's Cancel, requested while the commit waits for the write lock
+/// (an interrupt then would stop the wait, here none is sent), stops it before its first
+/// statement once the lock is granted: rolled back, `Cancelled`, settings restored. Gate 1:
+/// the rebuild is said in the preview.
+#[tokio::test]
+async fn cancel_between_steps_runs_no_statement() {
+    let db = db("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);
+         INSERT INTO t VALUES (1, 'a');")
+    .await;
+    db.s.execute("PRAGMA foreign_keys = ON").await.unwrap();
+    let before = db.snapshot(&["t"]);
+    let (ctx, plan) = db.plan("t", &[retype("v", "INTEGER")]).await;
+    assert!(plan.rebuild);
+    assert!(plan.notes.contains(&DdlNote::TableRebuild), "{:?}", plan.notes);
+    db.raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let cancel = StatementCancel::default();
+    let (s, c) = (db.s.clone(), cancel.clone());
+    let commit = tokio::spawn(async move { s.apply_ddl_cancellable(&ctx, &plan, &c).await });
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    cancel.request();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    db.raw.execute_batch("COMMIT").unwrap();
+    let e = commit.await.unwrap().unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Cancelled, "{e:?}");
+    assert_eq!(db.snapshot(&["t"]), before);
+    assert_eq!(db.session_pragma("foreign_keys").await, "Int(1)");
+    db.s.execute("BEGIN").await.unwrap();
+    db.s.execute("ROLLBACK").await.unwrap();
+}
+
 #[tokio::test]
 async fn failure_rolls_back_every_statement() {
     let db = db("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT, w INT);
@@ -750,7 +781,10 @@ async fn file_replaced_while_waiting_for_the_lock_is_refused() {
 #[tokio::test]
 async fn statements_outside_the_plan_shapes_are_refused_before_anything_runs() {
     let db = db("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);
-         CREATE TABLE keep (x);")
+         CREATE TABLE keep (x);
+         CREATE INDEX keep_x ON keep (x);
+         CREATE TRIGGER keep_tr AFTER INSERT ON keep BEGIN SELECT 1; END;
+         CREATE VIEW keep_v AS SELECT x FROM keep;")
     .await;
     let (ctx, good) = db.plan("t", &[retype("v", "BLOB")]).await;
     let before = db.snapshot(&["t"]);
@@ -778,6 +812,20 @@ async fn statements_outside_the_plan_shapes_are_refused_before_anything_runs() {
         (false, r#"DROP TABLE "main"."t""#),
         (false, r#"DROP VIEW "main"."v""#),
         (false, r#"CREATE TABLE "main"."t__tablemax_new" (x)"#),
+        // #560 gate 7: every statement names this table, even of an allowed kind.
+        (false, r#"DROP INDEX "main"."keep_x""#),
+        (true, r#"DROP INDEX "main"."keep_x""#),
+        (false, r#"CREATE INDEX "main"."i2" ON "keep" ("x")"#),
+        (false, r#"CREATE UNIQUE INDEX "main"."i2" ON "keep" ("x")"#),
+        (true, r#"DROP TRIGGER "main"."keep_tr""#),
+        (true, r#"DROP VIEW "main"."keep_v""#),
+        (true, r#"CREATE TRIGGER "main"."x" AFTER INSERT ON keep BEGIN DELETE FROM keep; END"#),
+        (true, r#"CREATE VIEW "main"."x" AS SELECT * FROM keep"#),
+        (true, r#"DELETE FROM "main"."sqlite_sequence" WHERE name = 'keep'"#),
+        (true, r#"INSERT INTO "main"."sqlite_sequence" (name, seq) SELECT 'keep', 0"#),
+        (true, r#"CREATE TABLE "main"."keep__tablemax_new" (x)"#),
+        (true, r#"ALTER TABLE "main"."t__tablemax_new" RENAME TO "keep""#),
+        (true, r#"INSERT OR ABORT INTO "main"."t__tablemax_new" ("v") SELECT "x" FROM "main"."keep""#),
     ];
     for (rebuild, sql) in refused {
         let (ctx, mut plan) = if rebuild {
@@ -792,6 +840,10 @@ async fn statements_outside_the_plan_shapes_are_refused_before_anything_runs() {
         assert_eq!(db.snapshot(&["t"]), before, "{sql}");
     }
     assert_eq!(db.rows("SELECT name FROM sqlite_schema WHERE name = 'keep'").len(), 1);
+    assert_eq!(
+        db.rows("SELECT name FROM sqlite_schema WHERE name IN ('keep_x', 'keep_tr', 'keep_v')").len(),
+        3
+    );
     // A second statement in one text never runs (and the first is rolled back).
     let mut plan = good.clone();
     plan.statements = vec![r#"CREATE INDEX "main"."i" ON "t" ("v"); DROP TABLE keep"#.into()];

@@ -53,6 +53,10 @@ export function noteText(note: DdlNote): string {
       if (count > shown.length) shown.push(c.notes.moreNames(count - shown.length));
       return c.notes.childrenAffected(shown.join(c.notes.nameSeparator), count);
     }
+    case "tableLocked":
+      return c.notes.tableLocked(String(note.waits));
+    case "tableRewrite":
+      return c.notes.tableRewrite(String(note.reason), listedNames(note.names));
     // Table actions (Task 11 / Task 16). `cascade` alone does not say which action: the dialog
     // words it with `tableActionNoteText`; here it reads as the drop's, the wider one.
     case "cascade":

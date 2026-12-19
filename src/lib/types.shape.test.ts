@@ -998,13 +998,20 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
       {"kind":"constraintsAffected","names":["t_f_fkey","t_f_check"]},
       {"kind":"sequenceTypeKept","column":"id","sequence":"t_id_seq","typeName":"integer"},
       {"kind":"constraintDropped","index":"t_a_key","constraint":"t_a_key","exclusion":false,"partitions":3},
-      {"kind":"childrenAffected","tables":["public.t_2026"],"count":2},
       {"kind":"cascade"},
       {"kind":"autoIncrementReset"},
       {"kind":"deleteTriggersSkipped"},
       {"kind":"referencedBy","tables":["child"]},
       {"kind":"viewsBroken","names":["v"]},
-      {"kind":"deleteTriggersFire"}
+      {"kind":"deleteTriggersFire"},
+      {"kind":"tableLocked","waits":"readsAndWrites"},
+      {"kind":"tableLocked","waits":"writes"},
+      {"kind":"tableRewrite","reason":"typeChange","names":["c"]},
+      {"kind":"tableRewrite","reason":"nullability","names":["c"]},
+      {"kind":"tableRewrite","reason":"addedDefault","names":["c"]},
+      {"kind":"tableRewrite","reason":"indexBuild","names":["i"]},
+      {"kind":"tableRewrite","reason":"dropColumn","names":["f"]},
+      {"kind":"childrenAffected","tables":["public.t_2026"],"count":2}
     ]
   }`);
   expect(preview.statements).toEqual([`ALTER TABLE "t" DROP COLUMN "f"`]);
@@ -1028,14 +1035,32 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
     "constraintsAffected",
     "sequenceTypeKept",
     "constraintDropped",
-    "childrenAffected",
     "cascade",
     "autoIncrementReset",
     "deleteTriggersSkipped",
     "referencedBy",
     "viewsBroken",
     "deleteTriggersFire",
+    "tableLocked",
+    "tableLocked",
+    "tableRewrite",
+    "tableRewrite",
+    "tableRewrite",
+    "tableRewrite",
+    "tableRewrite",
+    "childrenAffected",
   ]);
+  const locked = notes[14];
+  if (locked.kind === "tableLocked") expect(locked.waits).toBe("readsAndWrites");
+  expect(notes.slice(16, 21).map((n) => (n.kind === "tableRewrite" ? n.reason : null))).toEqual([
+    "typeChange",
+    "nullability",
+    "addedDefault",
+    "indexBuild",
+    "dropColumn",
+  ]);
+  const rewrite = notes[19];
+  if (rewrite.kind === "tableRewrite") expect(rewrite.names).toEqual(["i"]);
   const referenced = notes[11];
   if (referenced.kind === "referencedBy") expect(referenced.tables).toEqual(["child"]);
   const broken = notes[12];

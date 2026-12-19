@@ -44,6 +44,61 @@ pub fn set_ddl_lock_timeout_secs(secs: u64) {
     LOCK_TIMEOUT_SECS.store(secs.max(1), Ordering::Relaxed);
 }
 
+/// How long one statement of a PostgreSQL structure commit may run (`SET LOCAL
+/// statement_timeout`, or the session's own limit when it is shorter): 10 minutes. A type
+/// change rewrites the table and an index build reads all of it, under a lock that keeps
+/// writers (and for a rewrite readers) waiting the whole time; past this bound the commit
+/// is rolled back rather than keep the table out of reach for an unbounded time. A change
+/// that needs longer belongs to a maintenance window (or `CREATE INDEX CONCURRENTLY`, which
+/// the editor never writes). The interface's Cancel stops it sooner.
+pub const DDL_STATEMENT_TIMEOUT_SECS: u64 = 600;
+
+static STATEMENT_TIMEOUT_MS: AtomicU64 = AtomicU64::new(DDL_STATEMENT_TIMEOUT_SECS * 1000);
+
+/// The statement time bound of a structure commit, in milliseconds
+/// ([`DDL_STATEMENT_TIMEOUT_SECS`]).
+pub fn ddl_statement_timeout_ms() -> u64 {
+    STATEMENT_TIMEOUT_MS.load(Ordering::Relaxed)
+}
+
+/// Tests only (never in a release build): shortens the statement time bound.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn set_ddl_statement_timeout_ms(ms: u64) {
+    STATEMENT_TIMEOUT_MS.store(ms.max(1), Ordering::Relaxed);
+}
+
+/// Who waits while a commit holds its table ([`DdlNote::TableLocked`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LockWaits {
+    /// Readers and writers (PostgreSQL `ACCESS EXCLUSIVE`).
+    ReadsAndWrites,
+    /// Writers only: reads go on (PostgreSQL `SHARE` / `SHARE ROW EXCLUSIVE`, MySQL /
+    /// MariaDB `LOCK=SHARED`).
+    Writes,
+}
+
+/// Why a commit may read or rewrite the whole table ([`DdlNote::TableRewrite`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RewriteReason {
+    /// A column changes type: PostgreSQL rewrites the table and its indexes (unless the old
+    /// type is binary coercible to the new one), MySQL / MariaDB copy it.
+    TypeChange,
+    /// PostgreSQL `SET NOT NULL` reads every row to check it; MySQL / MariaDB rebuild the
+    /// table when a column's nullability changes either way.
+    Nullability,
+    /// PostgreSQL: an added column whose default is not a constant (a volatile function such
+    /// as `clock_timestamp()`, or a serial type) is computed for every row: a rewrite.
+    AddedDefault,
+    /// A new index reads the whole table to build it.
+    IndexBuild,
+    /// MySQL / MariaDB: dropping a column rebuilds the table on servers without an instant
+    /// drop.
+    DropColumn,
+}
+
 /// The default of a column, as the interface edits it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", content = "v", rename_all = "camelCase")]
@@ -239,6 +294,16 @@ pub enum DdlNote {
     /// whether the table has a `DELETE` trigger, so the note is emitted for every SQLite
     /// truncate.
     DeleteTriggersFire,
+    /// The commit keeps the table out of reach of other sessions (`waits`) while a long step
+    /// runs (with a [`DdlNote::TableRewrite`]): PostgreSQL takes the weakest lock its
+    /// statements need, before the first one; MySQL / MariaDB a shared lock for a copy.
+    TableLocked { waits: LockWaits },
+    /// The commit may read or rewrite the whole table (`reason`), which takes a while on a
+    /// large one: `names` are the columns (or indexes, for an index build) concerned.
+    TableRewrite {
+        reason: RewriteReason,
+        names: Vec<String>,
+    },
 }
 
 /// The SQL of a commit, as the interface shows it before running it, and as it sends it
@@ -995,6 +1060,32 @@ mod tests {
                 names: vec!["v".into()],
             },
             DdlNote::DeleteTriggersFire,
+            DdlNote::TableLocked {
+                waits: LockWaits::ReadsAndWrites,
+            },
+            DdlNote::TableLocked {
+                waits: LockWaits::Writes,
+            },
+            DdlNote::TableRewrite {
+                reason: RewriteReason::TypeChange,
+                names: vec!["c".into()],
+            },
+            DdlNote::TableRewrite {
+                reason: RewriteReason::Nullability,
+                names: vec!["c".into()],
+            },
+            DdlNote::TableRewrite {
+                reason: RewriteReason::AddedDefault,
+                names: vec!["c".into()],
+            },
+            DdlNote::TableRewrite {
+                reason: RewriteReason::IndexBuild,
+                names: vec!["i".into()],
+            },
+            DdlNote::TableRewrite {
+                reason: RewriteReason::DropColumn,
+                names: vec!["f".into()],
+            },
         ];
         let plan = DdlPlan {
             statements: vec!["ALTER TABLE \"t\" DROP COLUMN \"f\"".into()],
@@ -1022,7 +1113,14 @@ mod tests {
                 {"kind": "deleteTriggersSkipped"},
                 {"kind": "referencedBy", "tables": ["child"]},
                 {"kind": "viewsBroken", "names": ["v"]},
-                {"kind": "deleteTriggersFire"}
+                {"kind": "deleteTriggersFire"},
+                {"kind": "tableLocked", "waits": "readsAndWrites"},
+                {"kind": "tableLocked", "waits": "writes"},
+                {"kind": "tableRewrite", "reason": "typeChange", "names": ["c"]},
+                {"kind": "tableRewrite", "reason": "nullability", "names": ["c"]},
+                {"kind": "tableRewrite", "reason": "addedDefault", "names": ["c"]},
+                {"kind": "tableRewrite", "reason": "indexBuild", "names": ["i"]},
+                {"kind": "tableRewrite", "reason": "dropColumn", "names": ["f"]}
             ]
         });
         assert_eq!(serde_json::to_value(plan.preview()).unwrap(), preview_wire);
@@ -1050,6 +1148,90 @@ mod tests {
             serde_json::to_value(&done).unwrap(),
             json!({"applied": true, "failedIndex": null, "error": null, "committed": 0})
         );
+    }
+
+    /// One note of every kind, as `tests/fixtures/structure/ddl-notes.json` writes them: the
+    /// changes panel's test (`src/features/structure/notes.test.ts`) checks that each has
+    /// its own words (#560 gate 7). A new kind fails to compile here until it is added to the
+    /// list, then fails the comparison until it is in the fixture.
+    #[test]
+    fn every_note_kind_is_in_the_shared_fixture() {
+        let notes = vec![
+            DdlNote::TableRebuild,
+            DdlNote::NonTransactional,
+            DdlNote::NotStrictSqlMode,
+            DdlNote::IndexesAffected {
+                names: vec!["t_a_idx".into()],
+            },
+            DdlNote::ValuesConverted {
+                columns: vec!["a".into()],
+            },
+            DdlNote::ConstraintsAffected {
+                names: vec!["t_a_fkey".into()],
+            },
+            DdlNote::ConstraintDropped {
+                index: "t_a_key".into(),
+                constraint: "t_a_key".into(),
+                exclusion: false,
+                partitions: 0,
+            },
+            DdlNote::SequenceTypeKept {
+                column: "id".into(),
+                sequence: "t_id_seq".into(),
+                type_name: "integer".into(),
+            },
+            DdlNote::Cascade,
+            DdlNote::AutoIncrementReset,
+            DdlNote::DeleteTriggersSkipped,
+            DdlNote::ReferencedBy {
+                tables: vec!["child".into()],
+            },
+            DdlNote::ViewsBroken {
+                names: vec!["v".into()],
+            },
+            DdlNote::DeleteTriggersFire,
+            DdlNote::TableLocked {
+                waits: LockWaits::ReadsAndWrites,
+            },
+            DdlNote::TableRewrite {
+                reason: RewriteReason::TypeChange,
+                names: vec!["a".into()],
+            },
+            DdlNote::ChildrenAffected {
+                tables: vec!["public.t_2026".into()],
+                count: 2,
+            },
+        ];
+        let mut covered = std::collections::BTreeSet::new();
+        for note in &notes {
+            // Exhaustive on purpose: no `_` arm.
+            let kind = match note {
+                DdlNote::TableRebuild => 0,
+                DdlNote::NonTransactional => 1,
+                DdlNote::NotStrictSqlMode => 2,
+                DdlNote::IndexesAffected { .. } => 3,
+                DdlNote::ValuesConverted { .. } => 4,
+                DdlNote::ConstraintsAffected { .. } => 5,
+                DdlNote::ConstraintDropped { .. } => 6,
+                DdlNote::SequenceTypeKept { .. } => 7,
+                DdlNote::Cascade => 8,
+                DdlNote::AutoIncrementReset => 9,
+                DdlNote::DeleteTriggersSkipped => 10,
+                DdlNote::ReferencedBy { .. } => 11,
+                DdlNote::ViewsBroken { .. } => 12,
+                DdlNote::DeleteTriggersFire => 13,
+                DdlNote::TableLocked { .. } => 14,
+                DdlNote::TableRewrite { .. } => 15,
+                DdlNote::ChildrenAffected { .. } => 16,
+            };
+            covered.insert(kind);
+        }
+        assert_eq!(covered.len(), 17, "one note of each kind");
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/structure/ddl-notes.json"
+        ))
+        .unwrap();
+        assert_eq!(serde_json::to_value(&notes).unwrap(), fixture);
     }
 
     /// Each engine (and `table_action`) tests its own refusal until its task writes it.
