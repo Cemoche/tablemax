@@ -483,3 +483,108 @@ async fn killed_session_is_lost() {
         assert!(s.is_lost());
     }
 }
+
+// --- Diagnostic (temporary): what the server sends after an attention ------------------
+
+/// A TCP stream that records the bytes read while `on` is set.
+struct Recorder {
+    inner: TcpStream,
+    log: Arc<std::sync::Mutex<Vec<u8>>>,
+    on: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl tokio::io::AsyncRead for Recorder {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let r = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if self.on.load(std::sync::atomic::Ordering::SeqCst) {
+            self.log.lock().unwrap().extend_from_slice(&buf.filled()[before..]);
+        }
+        r
+    }
+}
+
+impl tokio::io::AsyncWrite for Recorder {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ")
+}
+
+#[tokio::test]
+async fn attention_wire_probe() {
+    let Some(urls) = mssql_urls() else { return };
+    let url = &urls[0];
+    let p = common::params_from_url(url, DriverKind::SqlServer);
+    let mut report = String::new();
+    for sql in ["WAITFOR DELAY '00:00:10'", "SELECT TOP (10000000) a.object_id FROM sys.all_objects a CROSS JOIN sys.all_objects b CROSS JOIN sys.all_objects c"] {
+        let mut config = tiberius::Config::new();
+        config.host(&p.host);
+        config.port(p.port);
+        config.database("tablemax_test");
+        config.authentication(tiberius::AuthMethod::sql_server(
+            &p.user,
+            p.password.as_deref().unwrap_or_default(),
+        ));
+        config.encryption(tiberius::EncryptionLevel::Off);
+        config.trust_cert();
+        let tcp = TcpStream::connect((p.host.as_str(), p.port)).await.unwrap();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let on = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rec = Recorder { inner: tcp, log: log.clone(), on: on.clone() };
+        let mut c = tiberius::Client::connect(config, rec.compat_write()).await.unwrap();
+        {
+            use futures_util::TryStreamExt;
+            let run = async {
+                let mut st = c.simple_query(sql).await?;
+                while st.try_next().await?.is_some() {}
+                Ok::<_, tiberius::error::Error>(())
+            };
+            let _ = tokio::time::timeout(Duration::from_millis(300), run).await;
+        }
+        on.store(true, std::sync::atomic::Ordering::SeqCst);
+        let started = Instant::now();
+        let r = tokio::time::timeout(Duration::from_secs(10), c.cancel_query()).await;
+        let took = started.elapsed();
+        let got = std::mem::take(&mut *log.lock().unwrap());
+        report.push_str(&format!(
+            "\n[{}] cancel_query -> {:?} in {:?}; {} bytes read after the attention; first 200: {}; last 200: {}\n",
+            &sql[..20],
+            r.map(|x| x.map_err(|e| e.to_string())),
+            took,
+            got.len(),
+            hex(&got[..got.len().min(200)]),
+            hex(&got[got.len().saturating_sub(200)..])
+        ));
+        let r2 = tokio::time::timeout(Duration::from_secs(5), async {
+            c.simple_query("SELECT 42").await?.into_results().await
+        })
+        .await;
+        let got = std::mem::take(&mut *log.lock().unwrap());
+        report.push_str(&format!("  then SELECT 42 -> {:?}; bytes: {}\n", r2.map(|x| x.map(|v| v.len()).map_err(|e| e.to_string())), hex(&got[..got.len().min(300)])));
+    }
+    panic!("attention probe (diagnostic, temporary):{report}");
+}
