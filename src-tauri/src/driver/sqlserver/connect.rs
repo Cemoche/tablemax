@@ -39,7 +39,7 @@ use super::conn::TdsClient;
 use super::errors::{self, ConnectContext};
 use super::guard::{Guarded, Io, Watch};
 use super::SqlServerSession;
-use crate::driver::ConnectParams;
+use crate::driver::{ConnectParams, dml};
 use crate::driver::tls::{SslConfig, SslMode, TlsState, install_crypto_provider, off_runtime};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::relay::Route;
@@ -98,9 +98,32 @@ pub const SESSION_OPTIONS: &str = "SET ANSI_NULLS ON; SET ANSI_NULL_DFLT_ON ON; 
      SET CONCAT_NULL_YIELDS_NULL ON; SET NUMERIC_ROUNDABORT OFF; SET QUOTED_IDENTIFIER ON; \
      SET IMPLICIT_TRANSACTIONS OFF; SET CURSOR_CLOSE_ON_COMMIT OFF";
 
-/// Read before anything else, so an old server or another dialect is refused first.
-const SERVER_QUERY: &str = "SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128)), \
-     CAST(SERVERPROPERTY('EngineEdition') AS int)";
+/// Read before anything else, so an old server or another dialect is refused first. The
+/// third column is what the server identity is made of ([`server_identity`]).
+pub(crate) const SERVER_QUERY: &str = "SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128)), \
+     CAST(SERVERPROPERTY('EngineEdition') AS int), \
+     CAST(COALESCE(@@SERVERNAME, SERVERPROPERTY('ServerName')) AS nvarchar(256))";
+
+/// The server identity of a session (`Session::server_identity`, #790), from what
+/// [`SERVER_QUERY`] read: `@@SERVERNAME`, the name SQL Server recorded for itself at setup
+/// (`sys.servers`, id 0; `SERVERPROPERTY('ServerName')`, machine and instance, when it was
+/// dropped). It stays with the server's `master` database: renaming the machine, recreating
+/// a container on the same data volume or restarting keeps it, while another installation
+/// has its own (Docker: the container's host name when its volume was first set up; Azure
+/// SQL Database: the logical server's name).
+///
+/// What it misses: two servers set up under the same host name (containers given the same
+/// `hostname`, cloned virtual machines, an image shipped with its data) read alike and are
+/// told apart only by the table identity (#791: `object_id` and `create_date`); a replica or
+/// a failover partner has its own name, so a tab bound on the primary is refused after a
+/// failover through a listener. Not the machine name alone: it changes with a recreated
+/// container, which would refuse as "another server" the same data. Nothing read (a server
+/// that answers `NULL` for both): `None`, as on the other engines.
+pub(crate) fn server_identity(name: Option<&str>) -> Option<String> {
+    name.map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(|n| dml::server_identity_of(&format!("sqlserver:servername:{n}")))
+}
 
 fn invalid(message: impl Into<String>) -> AppError {
     AppError::new(ErrorKind::Invalid, message)
@@ -581,8 +604,8 @@ pub(crate) async fn open(
     let mut client = logged_in.map_err(|e| errors::connect_error(e, &ctx))?;
     watch.logged_in();
     let tls = negotiated_tls(ctx.mode, watch.server_encryption());
-    let server = set_up(&mut client).await?;
-    Ok(SqlServerSession::new(client, server, tls))
+    let (server, identity) = set_up(&mut client).await?;
+    Ok(SqlServerSession::new(client, server, tls).with_server_identity(identity))
 }
 
 /// What a login in `mode` negotiated, given the server's pre-login encryption flag (#612).
@@ -597,7 +620,7 @@ pub(crate) fn negotiated_tls(mode: SslMode, server_encryption: Option<u8>) -> Tl
 }
 
 /// Reads and checks the server, then sets [`SESSION_OPTIONS`].
-async fn set_up(client: &mut TdsClient) -> AppResult<ServerInfo> {
+async fn set_up(client: &mut TdsClient) -> AppResult<(ServerInfo, Option<String>)> {
     let row = client
         .simple_query(SERVER_QUERY)
         .await
@@ -611,6 +634,10 @@ async fn set_up(client: &mut TdsClient) -> AppResult<ServerInfo> {
     let edition = row
         .as_ref()
         .and_then(|r| r.try_get::<i32, _>(1).ok().flatten());
+    let identity = server_identity(
+        row.as_ref()
+            .and_then(|r| r.try_get::<&str, _>(2).ok().flatten()),
+    );
     let server = check_server(version, edition)?;
     client
         .simple_query(SESSION_OPTIONS)
@@ -619,7 +646,7 @@ async fn set_up(client: &mut TdsClient) -> AppResult<ServerInfo> {
         .into_results()
         .await
         .map_err(errors::setup_error)?;
-    Ok(server)
+    Ok((server, identity))
 }
 
 #[cfg(test)]
@@ -651,6 +678,18 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn server_identity_is_the_recorded_name() {
+        let a = server_identity(Some("mssql-a")).unwrap();
+        assert_eq!(a, dml::server_identity_of("sqlserver:servername:mssql-a"));
+        assert_eq!(server_identity(Some(" mssql-a ")), Some(a.clone()));
+        assert_ne!(server_identity(Some("mssql-b")), Some(a.clone()));
+        assert!(!a.contains('/'));
+        assert_eq!(server_identity(None), None);
+        assert_eq!(server_identity(Some("  ")), None);
+        assert!(SERVER_QUERY.contains("@@SERVERNAME"));
+    }
+
     use crate::driver::DriverKind;
     use crate::driver::sqlserver::fake;
 
