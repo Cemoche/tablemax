@@ -852,3 +852,189 @@ async fn export_cancelled_before_its_cursor_leaves_no_cursor() {
     s.close().await.unwrap();
     scratch.remove().await;
 }
+
+/// A replica set started on demand (#915), without authentication:
+/// `TABLEMAX_TEST_MONGO_RS` = `<set name>/<host:port>,<host:port>,…`. Unset or empty: `None`,
+/// with a message (the test skips; the test stack has no replica set). Set to anything else
+/// that is not of that shape: a panic, so a run that asked for the replica set never passes
+/// without it.
+fn mongo_rs() -> Option<(String, Vec<String>)> {
+    mongo_rs_from(std::env::var("TABLEMAX_TEST_MONGO_RS").ok().as_deref())
+}
+
+fn mongo_rs_from(raw: Option<&str>) -> Option<(String, Vec<String>)> {
+    let raw = raw.unwrap_or_default().trim();
+    if raw.is_empty() {
+        eprintln!(
+            "skipped: TABLEMAX_TEST_MONGO_RS is not set (a replica set started by hand, \
+             `<set>/<host:port>,…`, members reachable under those names)"
+        );
+        return None;
+    }
+    let shape = "`<set name>/<host:port>,<host:port>,…`";
+    let (set, hosts) = raw
+        .split_once('/')
+        .unwrap_or_else(|| panic!("TABLEMAX_TEST_MONGO_RS='{raw}' is not {shape}"));
+    let hosts: Vec<String> = hosts.split(',').map(|h| h.trim().to_string()).collect();
+    let well_formed = |h: &String| {
+        h.rsplit_once(':')
+            .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok())
+    };
+    assert!(
+        !set.is_empty() && hosts.len() >= 2 && hosts.iter().all(well_formed),
+        "TABLEMAX_TEST_MONGO_RS='{raw}' is not {shape} (two members or more)"
+    );
+    Some((set.to_string(), hosts))
+}
+
+#[test]
+fn the_replica_set_variable_skips_only_when_unset() {
+    assert!(mongo_rs_from(None).is_none());
+    assert!(mongo_rs_from(Some("")).is_none());
+    let (set, hosts) = mongo_rs_from(Some("rs0/h1.test:27017,h2.test:27018")).unwrap();
+    assert_eq!((set.as_str(), hosts.len()), ("rs0", 2));
+    for bad in ["1", "rs0", "rs0/h1.test", "/h1.test:1,h2.test:2", "rs0/h1.test:x,h2.test:2"] {
+        let raw = bad.to_string();
+        assert!(
+            std::panic::catch_unwind(move || mongo_rs_from(Some(&raw))).is_err(),
+            "{bad} must panic"
+        );
+    }
+}
+
+/// The vendored driver's `TableMax (#915)` hunk, which the export's kill relies on: a session
+/// records the server of its latest operation. Runs on the ordinary stack (a standalone).
+#[tokio::test]
+async fn a_session_records_the_server_of_its_find() {
+    let scratch = Scratch::new("session_server").await;
+    scratch.fill(10).await;
+    let mut session = scratch.client.start_session().await.unwrap();
+    assert!(session.tablemax_last_server().is_none(), "nothing sent yet");
+    let mut cursor = scratch
+        .coll()
+        .find(doc! {})
+        .batch_size(2)
+        .session(&mut session)
+        .await
+        .unwrap();
+    let url = url::Url::parse(&mongo_urls()[0]).unwrap();
+    let expected = mongodb::options::ServerAddress::Tcp {
+        host: url.host_str().unwrap().to_string(),
+        port: url.port(),
+    };
+    assert_eq!(session.tablemax_last_server(), Some(&expected), "after the find");
+    // Its `getMore`s go to the same server: still that one.
+    while cursor.advance(&mut session).await.unwrap() {}
+    assert_eq!(session.tablemax_last_server(), Some(&expected), "after its getMores");
+    drop(cursor);
+    drop(session);
+    scratch.remove().await;
+}
+
+/// The `$currentOp` entries on `ns` of one member (connected to directly): its operations
+/// in progress and its idle cursors.
+async fn ops_on(member: &mongodb::Client, ns: &str) -> Vec<Document> {
+    let mut cursor = member
+        .database("admin")
+        .aggregate([
+            doc! {"$currentOp": {"allUsers": true, "idleCursors": true}},
+            doc! {"$match": {"ns": ns}},
+        ])
+        .await
+        .unwrap();
+    let mut found = Vec::new();
+    while cursor.advance().await.unwrap() {
+        found.push(cursor.deserialize_current().unwrap());
+    }
+    found
+}
+
+/// On a replica set read with `readPreference=secondary` (#915): the `find` of an export runs
+/// on one of the two secondaries; cancelled while it runs, its `killSessions` must reach that
+/// member, not whichever secondary the read preference picks again (one time in two, before
+/// #915, the kill killed nothing and the cursor stayed for ten minutes).
+#[tokio::test]
+async fn replica_set_export_cancel_kills_on_the_finds_member() {
+    let Some((set, hosts)) = mongo_rs() else {
+        return;
+    };
+    let seeds = hosts.join(",");
+    let writer = mongodb::Client::with_uri_str(format!(
+        "mongodb://{seeds}/?replicaSet={set}&w={}",
+        hosts.len()
+    ))
+    .await
+    .unwrap();
+    let name = format!("t_{}_rs", random_hex());
+    let ns = format!("{DB}.{name}");
+    let coll = writer.database(DB).collection::<Document>(&name);
+    let docs: Vec<Document> = (0..20_000)
+        .map(|i| doc! {"_id": i, "a": i, "pad": "padding"})
+        .collect();
+    coll.insert_many(docs).await.unwrap();
+    let mut members = Vec::new();
+    for h in &hosts {
+        let c = mongodb::Client::with_uri_str(format!("mongodb://{h}/?directConnection=true"))
+            .await
+            .unwrap();
+        members.push((h.clone(), c));
+    }
+
+    let (first, rest) = hosts[0].rsplit_once(':').unwrap();
+    let mut p = common::mongo_params(&format!("mongodb://{first}:{rest}/"));
+    if let Some(m) = p.mongo.as_mut() {
+        m.extra_hosts = hosts[1..].to_vec();
+        m.replica_set = Some(set.clone());
+        m.options = vec![("readPreference".into(), "secondary".into())];
+    }
+    let s = driver::connect(&p).await.unwrap().documents().unwrap().clone();
+    let o = obj(&name);
+
+    let mut ran_on = std::collections::BTreeSet::new();
+    for round in 0..8 {
+        let export = spawn_export(&s, &o, &slow_query(3000));
+        // Wait until the `find` runs on some member, then cancel it there.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let member = 'found: loop {
+            for (h, c) in &members {
+                if !ops_on(c, &ns).await.is_empty() {
+                    break 'found h.clone();
+                }
+            }
+            if export.is_finished() {
+                panic!("the export ended first: {:?}", export.await.unwrap());
+            }
+            assert!(Instant::now() < deadline, "the export's find never showed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        export.abort();
+        let _ = export.await;
+        ran_on.insert(member.clone());
+        // Long enough for the `find` to have finished and opened its cursor, were it left
+        // alone (its first batch takes about a second), and for the driver's own
+        // `killCursors` of a cursor it built just before the cancel.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        for (h, c) in &members {
+            let left: Vec<String> = ops_on(c, &ns).await.iter().map(describe).collect();
+            assert!(
+                left.is_empty(),
+                "round {round}: find on {member}, left on {h}: {left:#?}"
+            );
+        }
+    }
+    eprintln!("the export's finds ran on {ran_on:?}");
+    // `secondary`: never on the primary (the first member, priority 2 in the test set).
+    let primary = writer
+        .database("admin")
+        .run_command(doc! {"hello": 1})
+        .await
+        .unwrap();
+    let primary = primary.get_str("primary").unwrap().to_string();
+    assert!(!ran_on.contains(&primary), "a find ran on the primary {primary}");
+    s.close().await.unwrap();
+    coll.drop().await.unwrap();
+    writer.shutdown().immediate(true).await;
+    for (_, c) in members {
+        c.shutdown().immediate(true).await;
+    }
+}

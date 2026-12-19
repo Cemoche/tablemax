@@ -30,7 +30,8 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   structure (statistics, indexes, validation, options, view pipeline) and database
   statistics, fixed reads only; `explain.rs`: the explain of a page, one `explain` command;
   `export.rs`: the documents of a query to JSON / CSV for `transfer/documents.rs`; a
-  cancelled export also sends `killSessions` of its own session, the one command besides
+  cancelled export also sends `killSessions` of its own session to the server of its `find`
+  (#915), the one command besides
   its `find`, #912).
   `mod.rs`: `connect_mongo`
   runs `hello` (`isMaster` when the server refuses it as an unknown command: MongoDB 4.4.0 and
@@ -375,6 +376,17 @@ cargo-deny does not check a path dependency: `scripts/vendored-advisories.mjs` d
   old copy against the old published `src/` gives them), update `VENDORED`, and run
   `tests/mongo_reply_size.rs` and the MongoDB suites. Never run rustfmt over a copy.
 - `vendor/mongodb` also (#783, `TableMax (#783)`, `client/auth/scram.rs`): a SCRAM iteration count over 1,000,000 is refused (`tests/mongo_scram_iterations.rs`); dropped with the copy (#777).
+- `vendor/mongodb` also (#915, `TableMax (#915)`, `client/session.rs`, `client/executor.rs`): a
+  session records the server selected for its latest operation
+  (`ClientSession::tablemax_last_server`), so a cancelled export pins its `killSessions` to the
+  server of its `find` (`driver/mongo/export.rs`). Checked in CI by
+  `tests/mongo_explain_export.rs::a_session_records_the_server_of_its_find` (none before the
+  first operation, the standalone's address after a `find` and its `getMore`s); end to end by
+  `replica_set_export_cancel_kills_on_the_finds_member` in the same file, which needs a replica
+  set started by hand (`TABLEMAX_TEST_MONGO_RS=<set>/<host:port>,…`, members reachable under
+  those names, e.g. three `mongo:7.0 --replSet` on host ports and `rs.initiate`; unset: skipped,
+  malformed: a panic). At a bump: re-apply the hunk inside the retry loop, right after server
+  selection (or use the driver's own accessor if it gained one), and run both tests.
 - `vendor/mysql_common` 0.37.3 (#794, `TableMax (#794)`, `AuthSwitchRequest::plugin_data` in
   `src/packets/mod.rs`; `src/lib.rs` also allows its warnings with `#![allow(warnings)]`): the
   last byte of a MariaDB ed25519 nonce is no longer dropped when it is zero (the nonce is raw

@@ -31,9 +31,10 @@
 //! and its `getMore`s run in an explicit session of their own, and a future dropped before
 //! the cursor is exhausted sends `killSessions` for it (`ExportSession`: the server kills
 //! the session's operation in progress and closes its cursors; a user may always kill its
-//! own sessions; the session goes back to the pool only once the kill is answered). A
-//! server without sessions gets the `find` in no session, with only the driver's
-//! `killCursors`.
+//! own sessions; the session goes back to the pool only once the kill is answered). The
+//! kill goes to the server the `find` was sent to (#915), not wherever the read preference
+//! would pick again. A server without sessions gets the `find` in no session, with only the
+//! driver's `killCursors`.
 //!
 //! Formats. JSON: an array, one document per line, in relaxed or canonical Extended JSON
 //! (canonical keeps every type: Int64, Decimal128, dates, ObjectId, binary read back as
@@ -58,7 +59,8 @@ use std::time::Duration;
 use mongodb::action::Find;
 use mongodb::bson::spec::BinarySubtype;
 use mongodb::bson::{Bson, Document, RawDocument, RawDocumentBuf, doc};
-use mongodb::{ClientSession, Collection, Cursor, Database, SessionCursor};
+use mongodb::options::{SelectionCriteria, ServerAddress};
+use mongodb::{ClientSession, Collection, Cursor, Database, ServerInfo, SessionCursor};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
@@ -464,11 +466,20 @@ impl ExportCursor {
 /// default session timeout, 30 minutes) and far past any delayed kill. A client shut down
 /// ends the wait at once.
 ///
-/// Limits: the kill is sent with the client's read preference, as the `find` is, but not
-/// pinned to the server the `find` used: with `secondary` / `nearest` on a replica set, or
-/// several `mongos`, it can land elsewhere and kill nothing (then only the driver's
-/// `killCursors` acts, as before). A kill that overtakes a `find` already written but not
-/// yet started on the server (a sub-millisecond window) finds nothing to kill.
+/// The kill goes to the server selected for the session's latest operation, the `find` or
+/// its `getMore`s (recorded by the driver before the command is sent, `TableMax (#915)` in
+/// `vendor/mongodb`): with `secondary` / `nearest` on a replica set, or several `mongos`,
+/// the read preference would pick again and could reach another member, which kills nothing
+/// (#915). Address unknown (no operation was sent): the client's read preference, as before.
+///
+/// Limits: a kill that overtakes a `find` already written but not yet started on the server
+/// (a sub-millisecond window) finds nothing to kill. When the pinned server cannot be selected
+/// (it left the topology, is unreachable, or the `find` failed at connection checkout after
+/// its server was selected) every kill fails, so it is sent again every
+/// [`KILL_SESSION_BOUND`] + [`KILL_SESSION_RETRY`] (about 15 s) and the session is held out of
+/// the pool up to [`KILL_SESSION_HOLD`] (31 min). A `find` the driver retried on another member
+/// (a retryable read error) leaves the first member's operation, if it still runs, unkilled:
+/// only the latest server is recorded.
 struct ExportSession {
     admin: Database,
     session: Option<Box<ClientSession>>,
@@ -513,7 +524,10 @@ impl Drop for ExportSession {
         };
         let admin = self.admin.clone();
         let lsid = session.id().clone();
-        let criteria = admin.selection_criteria().cloned();
+        let criteria = kill_criteria(
+            session.tablemax_last_server().cloned(),
+            admin.selection_criteria().cloned(),
+        );
         runtime.spawn(async move {
             let held_since = tokio::time::Instant::now();
             loop {
@@ -532,6 +546,27 @@ impl Drop for ExportSession {
             drop(session);
         });
     }
+}
+
+/// Where a cancelled export's `killSessions` goes: exactly the server at `address` (the one
+/// its session's last operation was sent to) when it is known, else `fallback` (the
+/// client's read preference).
+fn kill_criteria(
+    address: Option<ServerAddress>,
+    fallback: Option<SelectionCriteria>,
+) -> Option<SelectionCriteria> {
+    match address {
+        Some(address) => Some(SelectionCriteria::Predicate(Arc::new(
+            move |server: &ServerInfo| same_server(server.address(), &address),
+        ))),
+        None => fallback,
+    }
+}
+
+/// Whether `candidate` is the server at `pinned` (the driver's own equality: same host, same
+/// port, 27017 when none is written).
+fn same_server(candidate: &ServerAddress, pinned: &ServerAddress) -> bool {
+    candidate == pinned
 }
 
 /// Whether the outcome of a `killSessions` is known, so its session may go back to the
@@ -677,11 +712,13 @@ mod tests {
 
     /// Every method `export.rs` calls. The driver's: `collection`, `find`, `with_options`,
     /// `advance`, `current` (the cursor); `client`, `start_session`, `causal_consistency`,
-    /// `session`, `id` (the export's own session); `database`, `selection_criteria`,
-    /// `run_command` (its `killSessions`, #912); the session's `plain_collection` (a cached
+    /// `session`, `id`, `tablemax_last_server` (the export's own session and its server);
+    /// `database`, `selection_criteria`, `run_command` (its `killSessions`, #912), `address`
+    /// (of a server it may go to, #915); the session's `plain_collection` (a cached
     /// `listCollections`), `run`, `db_of`. The rest are std / bson / tokio accessors.
     const ALLOWED_METHODS: &[&str] = &[
         "acquire_many_owned",
+        "address",
         "advance",
         "all",
         "any",
@@ -745,6 +782,7 @@ mod tests {
         "start",
         "start_session",
         "store",
+        "tablemax_last_server",
         "take",
         "timestamp_millis",
         "to_hex",
@@ -772,6 +810,29 @@ mod tests {
         assert!(!kill_answered(&Err(Error::from(K::Io(Arc::new(lost))))));
         // Held past the server's default session timeout, the pool drops it.
         assert!(KILL_SESSION_HOLD > Duration::from_secs(30 * 60));
+    }
+
+    #[test]
+    fn the_kill_goes_to_the_finds_server() {
+        use mongodb::options::ReadPreference;
+        let at = |s: &str| ServerAddress::parse(s).unwrap();
+        let secondary: SelectionCriteria = ReadPreference::Secondary {
+            options: Default::default(),
+        }
+        .into();
+        // Known: a predicate, whatever the client's read preference.
+        let pinned = kill_criteria(Some(at("db2.test:27018")), Some(secondary.clone()));
+        assert!(matches!(pinned, Some(SelectionCriteria::Predicate(_))));
+        let pinned = kill_criteria(Some(at("db2.test:27018")), None);
+        assert!(matches!(pinned, Some(SelectionCriteria::Predicate(_))));
+        // That predicate selects exactly the find's server.
+        assert!(same_server(&at("db2.test:27018"), &at("db2.test:27018")));
+        assert!(same_server(&at("db2.test"), &at("db2.test:27017")));
+        assert!(!same_server(&at("db1.test:27018"), &at("db2.test:27018")));
+        assert!(!same_server(&at("db2.test:27019"), &at("db2.test:27018")));
+        // Unknown (nothing sent): the client's read preference, as before #915.
+        assert_eq!(kill_criteria(None, Some(secondary.clone())), Some(secondary));
+        assert!(kill_criteria(None, None).is_none());
     }
 
     #[test]
