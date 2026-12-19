@@ -62,7 +62,9 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   transaction the table is locked against DROP / ALTER where the engine allows and its
   `TableInfo::identity` read again — PostgreSQL `pg_class.oid`, MySQL / MariaDB `CREATE_TIME`
   plus the column list, SQLite the schema cookie, SQL Server `object_id` plus `create_date`
-  (`sqlserver/meta.rs`; its server identity is `@@SERVERNAME`, `sqlserver/connect.rs`) — and a table that is not the one the tab
+  (`sqlserver/meta.rs`; its server identity is `@@SERVERNAME`, `sqlserver/connect.rs`; its
+  lock: one row read `REPEATABLEREAD`, or the table `TABLOCK, HOLDLOCK` when that finds none,
+  `sqlserver/apply.rs`) — and a table that is not the one the tab
   read is refused, `dml::TABLE_REPLACED`). SQLite rows whose key holds NULL are found
   by their rowid (`query::rowid_fallback`: pages select it, `TablePage.row_ids` hands it
   over apart from the columns).
