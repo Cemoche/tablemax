@@ -578,8 +578,8 @@ async fn column_changes_are_refused_index_changes_are_not() {
     }
 }
 
-/// Review of #944: two commits on an empty table (the guard's exclusive table lock) end
-/// clearly: the second waits for the first, then commits too.
+/// Review of #944, #949: two commits on an empty table both commit (the guard's intent lock
+/// does not make either wait for the other, and no lock conversion can deadlock them).
 #[tokio::test]
 async fn concurrent_commits_on_an_empty_table_both_end() {
     let Some(urls) = mssql_urls() else { return };
@@ -618,9 +618,33 @@ async fn concurrent_commits_on_an_empty_table_both_end() {
     }
 }
 
+/// Runs the guard's statement (`sqlserver::guard_sql`) on `c`; the rows it returns (the
+/// table's row in `sys.objects`).
+async fn run_guard(c: &mut Raw, g: &TableGuard) -> Result<usize, tiberius::error::Error> {
+    let (sql, params) = sqlserver::guard_sql(g);
+    let bound: Vec<&dyn tiberius::ToSql> = params
+        .iter()
+        .map(|p| match p {
+            tablemax_lib::driver::query::SqlParam::Text(t) => t as &dyn tiberius::ToSql,
+            tablemax_lib::driver::query::SqlParam::Bytes(b) => b as &dyn tiberius::ToSql,
+        })
+        .collect();
+    Ok(c.query(sql.as_str(), &bound).await?.into_first_result().await?.len())
+}
+
+/// A batch that must stop on a lock wait: error 1222 after `SET LOCK_TIMEOUT 500`.
+async fn waits(c: &mut Raw, sql: &str) {
+    let done = match c.simple_query(format!("SET LOCK_TIMEOUT 500; {sql}")).await {
+        Ok(stream) => stream.into_results().await.map(drop),
+        Err(e) => Err(e),
+    };
+    let e = done.expect_err(sql);
+    assert!(e.to_string().contains("1222"), "{sql}: {e}");
+}
+
 /// The guard's statement (`sqlserver::guard_sql`), run first in a transaction, holds the
-/// table against `DROP` until the transaction ends: with a row (`REPEATABLEREAD`) and on an
-/// empty table (`TABLOCK, HOLDLOCK`).
+/// table against `DROP` until the transaction ends: with a row and on an empty table (the
+/// intent-shared table lock of its `REPEATABLEREAD` read, held even when it reads no row).
 #[tokio::test]
 async fn guard_holds_the_table_against_drop() {
     let Some(urls) = mssql_urls() else { return };
@@ -631,36 +655,69 @@ async fn guard_holds_the_table_against_drop() {
         let s = session(url).await;
         for table in ["orders", "empty"] {
             let info = s.table_info(&f.obj(table)).await.unwrap();
-            let (sql, params) = sqlserver::guard_sql(&guard(&info));
             let mut guarded = raw(url).await;
             run(&mut guarded, "BEGIN TRANSACTION").await;
-            let bound: Vec<&dyn tiberius::ToSql> = params
-                .iter()
-                .map(|p| match p {
-                    tablemax_lib::driver::query::SqlParam::Text(t) => t as &dyn tiberius::ToSql,
-                    tablemax_lib::driver::query::SqlParam::Bytes(b) => b as &dyn tiberius::ToSql,
-                })
-                .collect();
-            let found = guarded
-                .query(sql.as_str(), &bound)
+            let found = run_guard(&mut guarded, &guard(&info)).await.unwrap();
+            assert_eq!(found, 1, "{table}: the table's row in sys.objects");
+            let mut other = raw(url).await;
+            waits(&mut other, &format!("DROP TABLE {}.{table}", f.q)).await;
+            run(&mut guarded, "ROLLBACK TRANSACTION").await;
+        }
+        f.drop_all().await;
+    }
+}
+
+/// #949: on an empty table the guard holds only an intent-shared table lock, so a second
+/// transaction's guard passes while the first is open, and both then insert and commit.
+/// Both guards pass before either changes anything: the interleaving that deadlocked (error
+/// 1205) when an empty table made each guard convert its lock to `X`. DROP and ALTER still
+/// wait meanwhile.
+#[tokio::test]
+async fn two_guards_on_an_empty_table_neither_wait_nor_deadlock() {
+    let Some(urls) = mssql_urls() else { return };
+    for url in &urls {
+        let mut f = Fixture::new(url).await;
+        f.run("CREATE TABLE $s.empty (id int IDENTITY NOT NULL PRIMARY KEY, note nvarchar(20) NULL)").await;
+        let s = session(url).await;
+        let g = guard(&s.table_info(&f.obj("empty")).await.unwrap());
+        let table = format!("{}.empty", f.q);
+        let (mut a, mut b) = (raw(url).await, raw(url).await);
+        for c in [&mut a, &mut b] {
+            run(c, "SET LOCK_TIMEOUT 5000; BEGIN TRANSACTION").await;
+        }
+        assert_eq!(run_guard(&mut a, &g).await.unwrap(), 1);
+        let second = run_guard(&mut b, &g).await;
+        assert_eq!(
+            second.as_ref().ok(),
+            Some(&1),
+            "a second guard on an empty table must not wait for the first: {second:?}"
+        );
+        let object = table.replace('\'', "''");
+        for c in [&mut a, &mut b] {
+            let modes: Vec<String> = c
+                .simple_query(format!(
+                    "SELECT request_mode FROM sys.dm_tran_locks WHERE request_session_id = @@SPID \
+                     AND resource_type = N'OBJECT' AND resource_database_id = DB_ID() \
+                     AND resource_associated_entity_id = OBJECT_ID(N'{object}')"
+                ))
                 .await
                 .unwrap()
                 .into_first_result()
                 .await
-                .unwrap();
-            assert_eq!(found.len(), 1, "{table}: the table's row in sys.objects");
-            let mut other = raw(url).await;
-            let dropped = match other
-                .simple_query(format!("SET LOCK_TIMEOUT 500; DROP TABLE {}.{table}", f.q))
-                .await
-            {
-                Ok(stream) => stream.into_results().await.map(drop),
-                Err(e) => Err(e),
-            };
-            let e = dropped.expect_err("the DROP waits for the guard's transaction");
-            assert!(e.to_string().contains("1222"), "{table}: {e}");
-            run(&mut guarded, "ROLLBACK TRANSACTION").await;
+                .unwrap()
+                .iter()
+                .map(|r| r.get::<&str, _>(0).unwrap_or_default().to_owned())
+                .collect();
+            assert_eq!(modes, ["IS"], "the guard's table lock on an empty table");
         }
+        let mut other = raw(url).await;
+        waits(&mut other, &format!("DROP TABLE {table}")).await;
+        waits(&mut other, &format!("ALTER TABLE {table} ADD extra int NULL")).await;
+        run(&mut a, &format!("INSERT INTO {table} (note) VALUES (N'a')")).await;
+        run(&mut b, &format!("INSERT INTO {table} (note) VALUES (N'b')")).await;
+        run(&mut a, "COMMIT TRANSACTION").await;
+        run(&mut b, "COMMIT TRANSACTION").await;
+        assert_eq!(f.scalar("SELECT COUNT(*) FROM $s.empty").await, 2);
         f.drop_all().await;
     }
 }
