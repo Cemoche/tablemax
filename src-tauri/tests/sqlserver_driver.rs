@@ -477,7 +477,8 @@ async fn ssh_tunnel_child() {
     let e = connect(&via(SslMode::VerifyFull, Some("ca.pem"), "127.0.0.1"))
         .await
         .expect_err("127.0.0.1 is not in the certificate");
-    assert!(e.message.contains("\"127.0.0.1\""), "{}", e.message);
+    assert_eq!(e.kind, ErrorKind::CertificateUntrusted, "{}", e.message);
+    assert_eq!(e.message, tls::CERT_WRONG_HOST);
     tunnel.close().await;
     assert_eq!(listening_ports(), [0u16; 0]);
 }
