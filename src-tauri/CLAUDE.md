@@ -60,12 +60,16 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   (`apply_probed`: an UPDATE / DELETE that touched no row is probed there, a row still
   present was skipped by a trigger or rule; `apply_guarded`, #791: first thing in that
   transaction the table is locked against DROP / ALTER where the engine allows and its
-  `TableInfo::identity` read again — PostgreSQL `pg_class.oid`, MySQL / MariaDB `CREATE_TIME`
+  `TableInfo::identity` read again — PostgreSQL `pg_class.oid` plus a SHA-256 of the live
+  column list in `attnum` order (name, type, typmod, not null, collation, identity,
+  generated: a rename, retype, added or dropped column is refused, an index is not; #945),
+  MySQL / MariaDB `CREATE_TIME`
   plus the column list, SQLite the schema cookie, SQL Server `object_id` plus a hash of
   `create_date` and the column list (`sqlserver/meta.rs`; never `modify_date`, which an index
-  moves; its server identity is `@@SERVERNAME`, `sqlserver/connect.rs`; its lock: one row read
-  `REPEATABLEREAD, READPAST`, or an `X` table lock (`TABLOCK, UPDLOCK, HOLDLOCK`) when that
-  finds none, `sqlserver/apply.rs`) — and a table that is not the one the tab
+  moves; its server identity is `@@SERVERNAME`, `sqlserver/connect.rs`; its lock: one read of at most
+  one row `REPEATABLEREAD, READPAST`, whose intent-shared table lock is held even on an empty
+  table; never a stronger table lock on top, which deadlocked two commits, #949,
+  `sqlserver/apply.rs`) — and a table that is not the one the tab
   read is refused, `dml::TABLE_REPLACED`). SQLite rows whose key holds NULL are found
   by their rowid (`query::rowid_fallback`: pages select it, `TablePage.row_ids` hands it
   over apart from the columns).

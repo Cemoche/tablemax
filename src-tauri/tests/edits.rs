@@ -998,17 +998,9 @@ async fn schema_change_invalidates_cached_table_info() {
             .mgr
             .changes_apply(&fx.ws, &obj, &[update(int_key(1), &[("w", text("2"))])], false)
             .await;
-        if fx.d() == Dialect::Postgres {
-            // The same relation (#791): built from the stale metadata, the database rejects
-            // the dropped column.
-            let o = changed.unwrap();
-            assert!(!o.applied, "{k:?}");
-            assert_eq!(o.error.expect("error").kind, ErrorKind::Query, "{k:?}");
-        } else {
-            // MySQL / MariaDB, SQLite: an ALTER of the column list reads as another table.
-            let e = changed.unwrap_err();
-            assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, not_the_table(&fx)), "{k:?}");
-        }
+        // An ALTER of the column list reads as another table (#791, PostgreSQL #945).
+        let e = changed.unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, not_the_table(&fx)), "{k:?}");
         let after = fx.mgr.table_info(&fx.ws, &obj).await.unwrap();
         assert!(after.column("w").is_none(), "{k:?}: cache not invalidated");
 
@@ -1352,9 +1344,10 @@ async fn the_same_table_commits_and_a_wrong_identity_is_refused() {
 }
 
 /// #791, decided: an ALTER that keeps the table (a column added, an index created).
-/// PostgreSQL keeps the relation's oid, so the commit goes through (its statements name only
-/// the columns they change). MySQL / MariaDB move `CREATE_TIME` on every ALTER, and SQLite's
-/// schema cookie moves with any schema change: refused, nothing written.
+/// PostgreSQL's identity is the oid plus the column list (#945): an index created commits,
+/// a column added is refused like on the other engines. MySQL / MariaDB move `CREATE_TIME`
+/// on every ALTER, and SQLite's schema cookie moves with any schema change: refused,
+/// nothing written.
 #[tokio::test]
 async fn an_alter_since_the_read() {
     for fx in all_fixtures().await {
@@ -1387,7 +1380,7 @@ async fn an_alter_since_the_read() {
                 )
                 .await;
             let v = int(&cell(&fx.page("alt").await, 0, "v"));
-            if fx.d() == Dialect::Postgres {
+            if fx.d() == Dialect::Postgres && alter.contains("INDEX") {
                 assert!(out.unwrap().applied, "{k:?} {alter}");
                 assert_eq!(v, 10 + i as i64, "{k:?} {alter}");
             } else {
@@ -1395,6 +1388,59 @@ async fn an_alter_since_the_read() {
                 assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, not_the_table(&fx)), "{k:?} {alter}");
                 assert_eq!(v, 1, "{k:?} {alter}");
             }
+        }
+    }
+}
+
+/// #945: a PostgreSQL ALTER that keeps the relation's oid but changes its column list
+/// between the tab's read and the commit — two columns swapped by renames (`first_name` ↔
+/// `last_name`, then the key `id` ↔ `legacy_id`), a column retyped under its name — is
+/// refused with `TABLE_REPLACED`, nothing written: the statements built from the tab's
+/// metadata would write the other column, or the other row.
+#[tokio::test]
+async fn pg_a_column_swap_or_retype_since_the_read_is_refused() {
+    for url in pg_urls() {
+        let fx = pg_fixture(&url).await;
+        let (t, k, obj) = (fx.q("swap"), fx.kind, fx.obj("swap"));
+        fx.run(&format!(
+            "CREATE TABLE {t} (id int PRIMARY KEY, legacy_id int, first_name text, last_name text)"
+        ))
+        .await;
+        fx.run(&format!(
+            "INSERT INTO {t} VALUES (1, 2, 'Ada', 'Lovelace'), (2, 1, 'Alan', 'Turing')"
+        ))
+        .await;
+        let swap = |a: &str, b: &str| {
+            format!(
+                "DO $$ BEGIN \
+                 ALTER TABLE {t} RENAME COLUMN {a} TO swap_tmp; \
+                 ALTER TABLE {t} RENAME COLUMN {b} TO {a}; \
+                 ALTER TABLE {t} RENAME COLUMN swap_tmp TO {b}; \
+                 END $$"
+            )
+        };
+        for alter in [
+            swap("first_name", "last_name"),
+            swap("id", "legacy_id"),
+            format!("ALTER TABLE {t} ALTER COLUMN first_name TYPE varchar(40)"),
+        ] {
+            fx.mgr.invalidate_table_info(&fx.ws, &obj);
+            let read = identity(&fx.mgr, &fx.ws, &obj).await.expect("an identity");
+            let before = fx.page("swap").await.rows;
+            fx.run(&alter).await;
+            let e = fx
+                .mgr
+                .changes_apply_with_identity(
+                    &fx.ws,
+                    &obj,
+                    &[update(int_key(1), &[("first_name", text("Grace"))])],
+                    false,
+                    Some(&read),
+                )
+                .await
+                .expect_err(&format!("{k:?} {alter}: committed"));
+            assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, TABLE_REPLACED), "{k:?} {alter}");
+            assert_eq!(fx.page("swap").await.rows, before, "{k:?} {alter}: something was written");
         }
     }
 }
