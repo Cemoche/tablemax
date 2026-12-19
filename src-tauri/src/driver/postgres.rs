@@ -1337,12 +1337,14 @@ impl PgSession {
     }
 
     /// Inside the commit's transaction: `guard.object` is still the relation whose
-    /// `pg_class.oid` the tab read (#791), else `Invalid` ([`dml::TABLE_REPLACED`]). A
+    /// `pg_class.oid` and column list ([`table_identity_of`], #945) the tab read (#791),
+    /// else `Invalid` ([`dml::TABLE_REPLACED`]). A
     /// statement naming the relation takes its `ACCESS SHARE` lock first, held until the
     /// transaction ends: a `DROP`, a rename or any other `ALTER` that needs `ACCESS
     /// EXCLUSIVE` waits for the commit from then on, and the oid read after it (catalog
     /// reads see what was committed before the lock was granted) is the one the changes will
-    /// reach. A relation gone by then is refused the same way. An oid is only reused after
+    /// reach (a column renamed, retyped, added or dropped is refused). A relation gone by
+    /// then is refused the same way. An oid is only reused after
     /// the server's 2^32 object ids wrap around; that is the one case it does not see.
     async fn check_table(&self, client: &Client, guard: &dml::TableGuard) -> AppResult<()> {
         let lock = format!(
@@ -1362,7 +1364,14 @@ impl PgSession {
             .await
             .map_err(|e| self.map_live_err(e))?
             .map(|r| r.get(0));
-        let found = found.map(|oid| oid.to_string());
+        let found = match found {
+            Some(oid) => Some(
+                table_identity_of(client, oid)
+                    .await
+                    .map_err(|e| self.map_live_err(e))?,
+            ),
+            None => None,
+        };
         dml::check_identity(Dialect::Postgres, guard, self.server.as_deref(), found.as_deref())
     }
 
@@ -1567,12 +1576,42 @@ struct PgIndex {
 /// Ties broken by name, schema and table: two reads give the same row (it is part of the
 /// structure context `apply_ddl` compares).
 /// The oid of a table, view or materialized view, found the way `relation` finds it: the
-/// identity of `TableInfo` (#791), read again by [`PgSession::check_table`].
+/// first part of the identity of `TableInfo` (#791, [`table_identity_of`]), read again by
+/// [`PgSession::check_table`].
 const PG_IDENTITY: &str = "SELECT c.oid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace \
      WHERE c.relname OPERATOR(pg_catalog.=) $2::pg_catalog.text \
      AND c.relkind OPERATOR(pg_catalog.=) ANY (ARRAY['r', 'p', 'v', 'm']::pg_catalog.\"char\"[]) \
      AND CASE WHEN $1::pg_catalog.text IS NULL THEN pg_catalog.pg_table_is_visible(c.oid) \
      ELSE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.text END";
+
+/// The live column list of the relation `$1` (an oid), in `attnum` order, dropped and
+/// system columns left out: per column its name, type oid, typmod, not-null flag,
+/// collation, identity and generation kinds, each `%L`-quoted or numeric so that no two
+/// lists read the same. What a column rename, `ALTER COLUMN … TYPE`, `ADD` / `DROP COLUMN`,
+/// `SET` / `DROP NOT NULL`, identity or generation change moves; not an index, a
+/// constraint other than NOT NULL, a default, a rewrite (`relfilenode`) or statistics.
+const PG_COLUMN_LIST: &str = "SELECT COALESCE(pg_catalog.string_agg(pg_catalog.format(\
+     '%L %s %s %s %s %L %L', a.attname, a.atttypid, a.atttypmod, a.attnotnull, a.attcollation, \
+     a.attidentity::pg_catalog.text, a.attgenerated::pg_catalog.text), ',' ORDER BY a.attnum), '') \
+     FROM pg_catalog.pg_attribute a \
+     WHERE a.attrelid OPERATOR(pg_catalog.=) $1::pg_catalog.oid \
+     AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped";
+
+/// The table's own part of `TableInfo::identity` (#791, #945): `<oid>:<sha256>`, the
+/// SHA-256 (hex) of its [`PG_COLUMN_LIST`]. An oid alone survives `ALTER TABLE`: two
+/// columns swapped by renames would let a pending commit write the other column, or reach
+/// the other row through its key. `table_info` reads it before the columns (a change
+/// between them makes the metadata newer than the identity: the commit is refused, never
+/// let through); [`PgSession::check_table`] reads it again after the table's lock.
+async fn table_identity_of(client: &Client, oid: u32) -> Result<String, tokio_postgres::Error> {
+    let list: String = client.query_one(PG_COLUMN_LIST, &[&oid]).await?.get(0);
+    Ok(column_identity(oid, &list))
+}
+
+/// [`table_identity_of`] from the column list read.
+fn column_identity(oid: u32, columns: &str) -> String {
+    format!("{oid}:{}", dml::server_identity_of(columns))
+}
 
 const PG_INDEX_OWNER: &str = "SELECT o.kind, o.name, o.schema, o.rel FROM (\
      SELECT con.contype::pg_catalog.text AS kind, con.conname::pg_catalog.text AS name, \
@@ -1991,6 +2030,10 @@ impl PgSession {
     /// `table_info` of a relation already looked up, under a gate the caller holds (shared
     /// with `ddl_context`, which must read the table with the very same code).
     async fn table_info_of(&self, rel: &PgRel, obj: &ObjectRef) -> AppResult<TableInfo> {
+        // The identity first (`table_identity_of`).
+        let identity = table_identity_of(&*self.client()?, rel.oid)
+            .await
+            .map_err(map_catalog_err)?;
         let columns: Vec<ColumnInfo> = self
             .columns(rel.oid)
             .await?
@@ -2029,7 +2072,7 @@ impl PgSession {
             row_key,
             has_rowid: false,
             order_key: Vec::new(),
-            identity: Some(dml::bind_server(self.server.as_deref(), &rel.oid.to_string())),
+            identity: Some(dml::bind_server(self.server.as_deref(), &identity)),
         })
     }
 }
@@ -3423,8 +3466,11 @@ impl Session for PgSession {
 
     async fn table_identity(&self, obj: &ObjectRef) -> AppResult<Option<String>> {
         let _gate = self.gate.read().await;
-        let oid = self.relation(obj).await?.oid.to_string();
-        Ok(Some(dml::bind_server(self.server.as_deref(), &oid)))
+        let oid = self.relation(obj).await?.oid;
+        let identity = table_identity_of(&*self.client()?, oid)
+            .await
+            .map_err(map_catalog_err)?;
+        Ok(Some(dml::bind_server(self.server.as_deref(), &identity)))
     }
 
     fn server_identity(&self) -> Option<&str> {
@@ -5041,6 +5087,20 @@ mod tests {
             assert!(!names_a_missing_object(Some(&SqlState::from_code(state))), "{state}");
         }
         assert!(!names_a_missing_object(None));
+    }
+
+    /// #945: the table identity is the oid then a SHA-256 of the column list, so a column
+    /// list that changes under the same oid gives another identity.
+    #[test]
+    fn table_identity_is_the_oid_and_the_column_list() {
+        let a = column_identity(16384, "'id' 23 -1 true 0 '' '','v' 23 -1 false 0 '' ''");
+        let (oid, hash) = a.split_once(':').expect("oid:hash");
+        assert_eq!(oid, "16384");
+        assert_eq!(hash.len(), 64);
+        assert!(!a.contains('/'), "the server part's separator");
+        assert_ne!(a, column_identity(16384, "'v' 23 -1 true 0 '' '','id' 23 -1 false 0 '' ''"));
+        assert_ne!(a, column_identity(16385, "'id' 23 -1 true 0 '' '','v' 23 -1 false 0 '' ''"));
+        assert_eq!(a, column_identity(16384, "'id' 23 -1 true 0 '' '','v' 23 -1 false 0 '' ''"));
     }
 
     /// PostgreSQL 18 virtual generated columns (`attgenerated = 'v'`) read VIRTUAL in the
