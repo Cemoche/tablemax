@@ -468,6 +468,11 @@ impl Client {
                 }
             };
 
+            // TableMax (#915): remember where this session's operation goes.
+            if let Some(s) = session.as_ref_mut_option() {
+                s.tablemax_last_server = Some(server.address.clone());
+            }
+
             let is_transaction_op = session.in_transaction() && !is_commit_or_abort(op);
 
             let mut connection =

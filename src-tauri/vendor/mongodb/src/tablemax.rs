@@ -41,6 +41,11 @@
 // `cmap/conn/stream_description.rs`, `cmap/conn/wire/message.rs`, `bson_util.rs`.
 // Marked "TableMax (#784)": this file, `sdam/description/topology.rs` (`update`, `sync_hosts`).
 // Also "TableMax (#783)" (`client/auth/scram.rs`): a SCRAM iteration count over 1,000,000 is refused.
+// Also "TableMax (#915)" (`client/session.rs`, `client/executor.rs`): a session records the
+// address of the server selected for its latest operation, before its command is sent, and
+// `ClientSession::tablemax_last_server` reads it. A cancelled export (`driver/mongo/export.rs`)
+// sends its `killSessions` to that server only: the published driver exposes a cursor's server
+// only once the cursor is built, too late for a `find` cancelled while it runs.
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 

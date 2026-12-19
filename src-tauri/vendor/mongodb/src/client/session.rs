@@ -108,6 +108,8 @@ pub struct ClientSession {
     pub(crate) transaction: Transaction,
     pub(crate) snapshot_time: Option<Timestamp>,
     pub(crate) operation_time: Option<Timestamp>,
+    // TableMax (#915): the server selected for this session's latest operation.
+    pub(crate) tablemax_last_server: Option<ServerAddress>,
     #[cfg(test)]
     pub(crate) convenient_transaction_timeout: Option<Duration>,
     #[cfg(test)]
@@ -249,6 +251,8 @@ impl ClientSession {
             transaction: Default::default(),
             snapshot_time,
             operation_time: None,
+            // TableMax (#915)
+            tablemax_last_server: None,
             #[cfg(test)]
             convenient_transaction_timeout: None,
             #[cfg(test)]
@@ -264,6 +268,13 @@ impl ClientSession {
     /// The id of this session.
     pub fn id(&self) -> &Document {
         &self.server_session.id
+    }
+
+    /// TableMax (#915): the address of the server selected for this session's latest
+    /// operation (recorded before its command is sent), if any. A cancelled export pins its
+    /// `killSessions` to it (`crate::tablemax`).
+    pub fn tablemax_last_server(&self) -> Option<&ServerAddress> {
+        self.tablemax_last_server.as_ref()
     }
 
     /// Whether this session was created implicitly by the driver or explcitly by the user.
@@ -415,6 +426,8 @@ impl From<DroppedClientSession> for ClientSession {
             transaction: dropped_session.transaction,
             snapshot_time: dropped_session.snapshot_time,
             operation_time: dropped_session.operation_time,
+            // TableMax (#915)
+            tablemax_last_server: None,
             #[cfg(test)]
             convenient_transaction_timeout: None,
             #[cfg(test)]
