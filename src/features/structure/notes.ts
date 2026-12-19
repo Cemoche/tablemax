@@ -45,6 +45,18 @@ export function noteText(note: DdlNote): string {
         note.exclusion === true,
         typeof note.partitions === "number" ? note.partitions : 0,
       );
+    case "cascade":
+      return c.notes.cascade;
+    case "autoIncrementReset":
+      return c.notes.autoIncrementReset;
+    case "deleteTriggersSkipped":
+      return c.notes.deleteTriggersSkipped;
+    case "referencedBy":
+      return c.notes.referencedBy(listedNames(note.tables));
+    case "viewsBroken":
+      return c.notes.viewsBroken(listedNames(note.names));
+    case "deleteTriggersFire":
+      return c.notes.deleteTriggersFire;
     default:
       return c.notes.unknown(shownName(String((note as { kind: unknown }).kind)));
   }

@@ -1462,6 +1462,21 @@ export const strings = {
                 partitions === 1 ? "the 1 partition" : `all ${partitions.toLocaleString("en-US")} partitions`
               } of the table too (sub-partitions included).`
             : ""),
+        /** Table actions, PostgreSQL: the user chose CASCADE (what it reaches is not listed yet, #729). */
+        cascade:
+          "CASCADE reaches beyond this table: a drop also drops everything that depends on it (views, foreign keys of other tables, inheritance children), and a truncate also empties every table that references it. They are not listed here.",
+        /** Table actions, MySQL / MariaDB truncate. */
+        autoIncrementReset: "Truncating puts the AUTO_INCREMENT counter back to its start value.",
+        /** Table actions, PostgreSQL and MySQL / MariaDB truncate. */
+        deleteTriggersSkipped: "TRUNCATE removes the rows without running the table's ON DELETE triggers.",
+        /** Table actions, SQLite: foreign keys of other tables reference this one. */
+        referencedBy: (tables: string) =>
+          `Foreign keys of these tables reference this one: when foreign keys are enforced, their ON DELETE actions apply to the deleted rows (or stop the statement); otherwise their rows are left pointing at nothing: ${tables}`,
+        /** Table actions, SQLite drop: views that name the table. */
+        viewsBroken: (names: string) => `These views use the table and stop working once it is dropped: ${names}`,
+        /** Table actions, SQLite truncate: DELETE FROM runs the triggers. */
+        deleteTriggersFire:
+          "SQLite has no TRUNCATE: the rows are removed with DELETE FROM, which runs the table's DELETE triggers and the ON DELETE actions of the foreign keys that reference it.",
         /** A note of a kind this version cannot explain: said, with its kind, never hidden. */
         unknown: (kind: string) => `The database reports something this version cannot explain (${kind}).`,
         /** The names past the ones listed. */
