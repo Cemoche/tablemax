@@ -289,6 +289,7 @@ export function installFakeBackend(scenario: FakeScenario): void {
       const set = resultSet(200);
       return { ...set, rows: set.rows.slice(req.offset, req.offset + req.limit) };
     },
+    table_page_cancel: () => null,
     table_count: () => ({ t: "exact", v: 200 }),
     table_count_cancel: () => null,
     filters_preview_sql: () => ({ sql: "", display: "" }),

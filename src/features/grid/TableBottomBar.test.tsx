@@ -185,6 +185,28 @@ test("count_cancel: a slow count offers Stop next to the counter; it calls back 
   expect(screen.getByRole("button", { name: strings.filters.button(0) })).toHaveFocus();
 });
 
+test("page_cancel: a slow page offers Stop loading next to the counter, in place of the count's Stop (#946)", async () => {
+  const stopPage = vi.fn();
+  const stopCount = vi.fn();
+  const { rerender } = render(
+    <>
+      <TableBottomBar view="data" onView={vi.fn()} panelIds={ids} data={data({ counter: g.loading, stopPage, stopCount })} />
+      <TooltipLayer />
+    </>,
+  );
+  const stop = screen.getByRole("button", { name: g.pageStop });
+  expect(stop).toHaveAttribute("data-tooltip", g.pageStopHint);
+  expect(screen.queryByRole("button", { name: g.countStop })).toBeNull();
+  expect(screen.getByTestId("footer-range").nextElementSibling).toBe(stop);
+  await userEvent.click(stop);
+  expect(stopPage).toHaveBeenCalledTimes(1);
+  expect(stopCount).not.toHaveBeenCalled();
+  // The page ended (the count still runs long): the count's Stop is back.
+  rerender(<TableBottomBar view="data" onView={vi.fn()} panelIds={ids} data={data({ stopCount })} />);
+  expect(screen.queryByRole("button", { name: g.pageStop })).toBeNull();
+  expect(screen.getByRole("button", { name: g.countStop })).toBeInTheDocument();
+});
+
 test("a read-only table has no + Row; the structure view shows only the view switch", () => {
   const { rerender } = render(
     <TableBottomBar view="data" onView={vi.fn()} panelIds={ids} data={data({ addRow: undefined })} />,
