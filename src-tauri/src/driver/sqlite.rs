@@ -49,6 +49,9 @@ struct SqliteSession {
     /// `Session::server_identity`: the [`file_identity`] of `file` once SQLite opened it
     /// (#790).
     server: Option<String>,
+    /// Whether `ddl_context` and `apply_ddl` answer (`structure`): the driver kind's
+    /// `structure_editing_ready`, or a test session ([`connect_sqlite_editing_structure`]).
+    structure_editing: bool,
 }
 
 struct SqliteCanceller(Arc<InterruptHandle>);
@@ -80,16 +83,31 @@ fn map_err(e: rusqlite::Error) -> AppError {
 }
 
 pub async fn connect_sqlite(path: &Path) -> AppResult<Arc<dyn Session>> {
-    open_sqlite(path, OpenFlags::SQLITE_OPEN_READ_WRITE).await
+    let structure_editing = super::structure_editing_ready(super::DriverKind::Sqlite);
+    open_sqlite(path, OpenFlags::SQLITE_OPEN_READ_WRITE, structure_editing).await
+}
+
+/// Tests only: [`connect_sqlite`] with structure editing on, whatever
+/// `structure_editing_ready` says, so the integration tests reach `ddl_context` and
+/// `apply_ddl` before the SQLite arm is turned on (by its own pull request, with the
+/// interface). An explicit constructor, not a switch: nothing in the app calls it, every
+/// session the manager opens goes through [`connect_sqlite`].
+#[doc(hidden)]
+pub async fn connect_sqlite_editing_structure(path: &Path) -> AppResult<Arc<dyn Session>> {
+    open_sqlite(path, OpenFlags::SQLITE_OPEN_READ_WRITE, true).await
 }
 
 /// [`connect_sqlite`], the file opened read-only (`SQLITE_OPEN_READONLY`): nothing sent on
 /// this session can write it, whatever its pragmas say (metrics board sessions).
 pub async fn connect_sqlite_read_only(path: &Path) -> AppResult<Arc<dyn Session>> {
-    open_sqlite(path, OpenFlags::SQLITE_OPEN_READ_ONLY).await
+    open_sqlite(path, OpenFlags::SQLITE_OPEN_READ_ONLY, false).await
 }
 
-async fn open_sqlite(path: &Path, mode: OpenFlags) -> AppResult<Arc<dyn Session>> {
+async fn open_sqlite(
+    path: &Path,
+    mode: OpenFlags,
+    structure_editing: bool,
+) -> AppResult<Arc<dyn Session>> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let flags = mode | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -133,6 +151,7 @@ async fn open_sqlite(path: &Path, mode: OpenFlags) -> AppResult<Arc<dyn Session>
             version: rusqlite::version().to_string(),
             file: open_path,
             server,
+            structure_editing,
         });
         Ok(session)
     })
@@ -1326,7 +1345,40 @@ impl SessionBase for SqliteSession {
     }
 }
 
+mod structure;
+
 impl SqliteSession {
+    /// `Session::apply_ddl` ([`structure::apply`]) on one hold of the connection; a
+    /// transaction or a setting that could not be put back closes the connection (the
+    /// session is then lost).
+    async fn run_ddl(
+        &self,
+        ctx: &super::ddl::DdlContext,
+        plan: &super::ddl::DdlPlan,
+    ) -> AppResult<super::ddl::StructureOutcome> {
+        let (ctx, plan) = (ctx.clone(), plan.clone());
+        let file = self.file.clone();
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut held = conn
+                .lock()
+                .map_err(|_| AppError::new(ErrorKind::ConnectionLost, "connection poisoned"))?;
+            let Some(c) = held.as_ref() else {
+                return Err(AppError::new(ErrorKind::ConnectionLost, "session closed"));
+            };
+            // Read again now, under the lock: a file replaced at the path refuses (#790).
+            let server = file_identity(&file);
+            let (out, close) = structure::apply(c, &ctx, &plan, server.as_deref());
+            if close {
+                drop(held.take());
+            }
+            out
+        })
+        .await
+        // A panic inside the commit: whether COMMIT ran is unknown (see `apply_checked`).
+        .map_err(|_| AppError::new(ErrorKind::Connection, dml::COMMIT_INTERRUPTED))?
+    }
+
     /// `Session::apply_probed`, and with a `guard` `Session::apply_guarded` ([`apply_tx`]).
     async fn apply_checked(
         &self,
@@ -1441,6 +1493,28 @@ impl Session for SqliteSession {
 
     fn server_identity(&self) -> Option<&str> {
         self.server.as_deref()
+    }
+
+    async fn ddl_context(&self, obj: &ObjectRef) -> AppResult<super::ddl::DdlContext> {
+        if !self.structure_editing {
+            return Err(super::ddl::not_available());
+        }
+        let schema = obj.schema.clone().unwrap_or_else(|| "main".into());
+        let name = obj.name.clone();
+        let server = self.server.clone();
+        self.with_conn(move |c| structure::context_of(c, &schema, &name, server.as_deref()))
+            .await
+    }
+
+    async fn apply_ddl(
+        &self,
+        ctx: &super::ddl::DdlContext,
+        plan: &super::ddl::DdlPlan,
+    ) -> AppResult<super::ddl::StructureOutcome> {
+        if !self.structure_editing {
+            return Err(super::ddl::not_available());
+        }
+        self.run_ddl(ctx, plan).await
     }
 
     async fn table_identity(&self, obj: &ObjectRef) -> AppResult<Option<String>> {
