@@ -14,8 +14,16 @@ export function changesSchema(sql: string, dialect: Dialect): boolean {
   if (dialect === "sqlServer") {
     // A T-SQL "statement" here is a whole GO batch, whose statements need no `;` between
     // them (`SET NOCOUNT ON CREATE TABLE …`): any CREATE, ALTER or DROP keyword of the
-    // batch, or a call of `sp_rename`. Strings, comments and [bracketed] names are not words.
-    return tokens.some((t) => T_SQL_SCHEMA_WORDS.has(wordOf(sql, t)));
+    // batch, a call of `sp_rename`, or `SELECT … INTO`. Strings, comments and [bracketed] names are not words.
+    // `SELECT … INTO t` creates a table: an INTO not right after INSERT or MERGE (`OUTPUT …
+    // INTO`, `FETCH … INTO` refresh for nothing, which is harmless).
+    return tokens.some((t, i) => {
+      const w = wordOf(sql, t);
+      if (T_SQL_SCHEMA_WORDS.has(w)) return true;
+      if (w !== "INTO") return false;
+      const before = wordOf(sql, tokens[i - 1]);
+      return before !== "INSERT" && before !== "MERGE";
+    });
   }
   return SCHEMA_VERBS.has(wordOf(sql, tokens[0]));
 }

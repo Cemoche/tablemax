@@ -35,6 +35,11 @@ test("sql_server_batch_changes_the_schema_wherever_its_ddl_stands", () => {
   expect(changesSchema("/* DROP TABLE t */ SELECT [drop] FROM t -- ALTER", "sqlServer")).toBe(false);
   expect(changesSchema("UPDATE t SET dropped = 1", "sqlServer")).toBe(false);
   expect(changesSchema("CREATE INDEX i ON t (DROP_EXISTING)", "sqlServer")).toBe(true);
+  // SELECT … INTO creates a table; INSERT INTO and MERGE INTO do not.
+  expect(changesSchema("SELECT * INTO dbo.copy FROM dbo.t", "sqlServer")).toBe(true);
+  expect(changesSchema("SELECT a, b\nINTO #tmp\nFROM t", "sqlServer")).toBe(true);
+  expect(changesSchema("INSERT INTO t (a) SELECT a FROM u", "sqlServer")).toBe(false);
+  expect(changesSchema("MERGE INTO t USING u ON t.a = u.a WHEN MATCHED THEN UPDATE SET b = 1;", "sqlServer")).toBe(false);
   // Other dialects still read the first word only.
   expect(changesSchema("SELECT 1; DROP TABLE t", "postgres")).toBe(false);
 });
