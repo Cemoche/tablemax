@@ -7401,10 +7401,10 @@ mod tests {
                 (ErrorKind::Invalid, STRUCTURE_APPROVAL_MISSING)
             );
             assert!(s.applied().is_empty());
-            let now = preview(&fx, &ops).await;
-            let o = commit(&fx, &ops, false, Some(&approval(&now))).await.unwrap();
+            let now = seen(&fx, &ops).await;
+            let o = commit(&fx, &ops, false, Some(&now)).await.unwrap();
             assert!(o.applied);
-            assert_eq!(s.applied(), vec![now]);
+            assert_eq!(s.applied(), vec![now.statements]);
         }
 
         #[tokio::test]
@@ -7487,7 +7487,7 @@ mod tests {
             let fx = fixture();
             let s = ddl_workspace(&fx);
             s.set(Apply::UntilRequested);
-            let task = start_commit(&fx);
+            let task = start_commit(&fx, &s);
             until(|| s.waiting.load(SeqCst)).await;
             fx.mgr.changes_cancel(WS).await.unwrap();
             let e = task.await.unwrap().unwrap_err();

@@ -1176,6 +1176,13 @@ mod tests {
                 names: vec!["v".into()],
             },
             DdlNote::DeleteTriggersFire,
+            DdlNote::TableLocked {
+                waits: LockWaits::ReadsAndWrites,
+            },
+            DdlNote::TableRewrite {
+                reason: RewriteReason::TypeChange,
+                names: vec!["a".into()],
+            },
         ];
         let mut covered = std::collections::BTreeSet::new();
         for note in &notes {
@@ -1195,10 +1202,12 @@ mod tests {
                 DdlNote::ReferencedBy { .. } => 11,
                 DdlNote::ViewsBroken { .. } => 12,
                 DdlNote::DeleteTriggersFire => 13,
+                DdlNote::TableLocked { .. } => 14,
+                DdlNote::TableRewrite { .. } => 15,
             };
             covered.insert(kind);
         }
-        assert_eq!(covered.len(), 14, "one note of each kind");
+        assert_eq!(covered.len(), 16, "one note of each kind");
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/structure/ddl-notes.json"
         ))

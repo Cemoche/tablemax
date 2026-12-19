@@ -12,7 +12,7 @@ const notes = fixture as DdlNote[];
 
 describe("noteText", () => {
   it("covers every backend note kind", () => {
-    expect(notes.length).toBe(14);
+    expect(notes.length).toBe(16);
     expect(new Set(notes.map((n) => n.kind)).size).toBe(notes.length);
   });
 

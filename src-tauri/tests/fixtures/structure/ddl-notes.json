@@ -12,5 +12,7 @@
   { "kind": "deleteTriggersSkipped" },
   { "kind": "referencedBy", "tables": ["child"] },
   { "kind": "viewsBroken", "names": ["v"] },
-  { "kind": "deleteTriggersFire" }
+  { "kind": "deleteTriggersFire" },
+  { "kind": "tableLocked", "waits": "readsAndWrites" },
+  { "kind": "tableRewrite", "reason": "typeChange", "names": ["a"] }
 ]
