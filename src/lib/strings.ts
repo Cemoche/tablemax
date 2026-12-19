@@ -1462,6 +1462,11 @@ export const strings = {
                 partitions === 1 ? "the 1 partition" : `all ${partitions.toLocaleString("en-US")} partitions`
               } of the table too (sub-partitions included).`
             : ""),
+        /** Column changes on a PostgreSQL table reach its inheritance children and partitions too. */
+        childrenAffected: (tables: string, count: number) =>
+          `These column changes are also made on ${
+            count === 1 ? "the 1 table that inherits" : `all ${count.toLocaleString("en-US")} tables that inherit`
+          } from this one (inheritance children and partitions, at every level): ${tables}`,
         /** A note of a kind this version cannot explain: said, with its kind, never hidden. */
         unknown: (kind: string) => `The database reports something this version cannot explain (${kind}).`,
         /** The names past the ones listed. */

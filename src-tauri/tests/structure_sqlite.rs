@@ -947,3 +947,20 @@ async fn structure_editing_stays_off_until_activated() {
     assert_eq!(db.snapshot(&["t"]), before);
     app.close().await.unwrap();
 }
+
+/// Issue #560, gate 5: SQLite's own tables are refused by the structure context itself
+/// (so by every preview and commit, table actions included), whatever their case.
+#[tokio::test]
+async fn sqlite_internal_tables_have_no_structure_context() {
+    let db = db("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v INT);
+         INSERT INTO t (v) VALUES (1);
+         CREATE INDEX t_v ON t (v);
+         ANALYZE;")
+    .await;
+    for name in ["sqlite_sequence", "sqlite_stat1", "SQLITE_schema", "sqlite_master"] {
+        let e = db.s.ddl_context(&obj(name)).await.unwrap_err();
+        assert_eq!(e.kind, tablemax_lib::error::ErrorKind::Invalid, "{name}");
+        assert!(e.message.contains("internal table of SQLite"), "{name}: {}", e.message);
+    }
+    db.s.ddl_context(&obj("t")).await.expect("a user table has one");
+}

@@ -97,6 +97,15 @@ pub(super) fn context_of(
     name: &str,
     server: Option<&str>,
 ) -> AppResult<DdlContext> {
+    // SQLite's own tables (`sqlite_schema`, `sqlite_sequence`, `sqlite_stat1`…) are never
+    // edited, truncated or dropped (issue #560, gate 5); the generators refuse them too.
+    // The `temp` schema is always this connection's own: SQLite has no other session's.
+    if name.len() >= 7 && name.as_bytes()[..7].eq_ignore_ascii_case(b"sqlite_") {
+        return Err(invalid(format!(
+            "{} is an internal table of SQLite: its structure cannot be changed",
+            ddl::shown(name)
+        )));
+    }
     let mut info = table_info_of(c, schema, name)?;
     info.identity = info.identity.map(|t| dml::bind_server(server, &t));
     let s = q(schema);

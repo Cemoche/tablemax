@@ -59,7 +59,17 @@ pub struct PgContext {
     /// Sequences owned by a column of the table through a serial default (`pg_depend`
     /// `deptype = 'a'`; an identity's sequence, `'i'`, follows its column's type).
     pub owned_sequences: Vec<PgOwnedSequence>,
+    /// The tables that inherit from this one, at every level (inheritance children and
+    /// partitions, `pg_inherits` followed down): the first [`CHILDREN_NAMED`], each
+    /// `schema.name`, ordered by schema then name. `ALTER TABLE` without `ONLY` changes
+    /// their columns too ([`DdlNote::ChildrenAffected`]).
+    pub children: Vec<String>,
+    /// How many such tables there are in all.
+    pub children_count: u32,
 }
+
+/// How many descendant tables a `ChildrenAffected` note names; the rest are counted.
+pub const CHILDREN_NAMED: usize = 20;
 
 /// A CHECK constraint of the table.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -83,7 +93,8 @@ pub struct PgOwnedSequence {
 /// documentation; one transaction, no rebuild. Notes what PostgreSQL changes without a
 /// word: the indexes (`IndexesAffected`), foreign keys and CHECK constraints
 /// (`ConstraintsAffected`) it drops along with a dropped column, and the sequence a serial
-/// column keeps at its old type when the column's type changes (`SequenceTypeKept`).
+/// column keeps at its old type when the column's type changes (`SequenceTypeKept`), and the
+/// descendant tables its column changes reach too (`ChildrenAffected`).
 pub fn plan(info: &TableInfo, ctx: &PgContext, ops: &[AlterOp]) -> AppResult<DdlPlan> {
     let mut dropped_indexes: Vec<&str> = Vec::new();
     let mut dropped_columns: Vec<&str> = Vec::new();
@@ -275,6 +286,19 @@ pub fn plan(info: &TableInfo, ctx: &PgContext, ops: &[AlterOp]) -> AppResult<Ddl
                 type_name: owned.type_name.clone(),
             });
         }
+    }
+
+    // Every column change but a comment recurses to the descendant tables (no `ONLY`).
+    let columns_change = !dropped_columns.is_empty()
+        || !added_columns.is_empty()
+        || altered.iter().any(|(_, p)| {
+            p.name.is_some() || p.type_name.is_some() || p.nullable.is_some() || p.default.is_some()
+        });
+    if columns_change && ctx.children_count > 0 {
+        notes.push(DdlNote::ChildrenAffected {
+            tables: ctx.children.iter().take(CHILDREN_NAMED).cloned().collect(),
+            count: ctx.children_count,
+        });
     }
 
     Ok(DdlPlan {
@@ -1454,6 +1478,67 @@ mod tests {
                 "CREATE INDEX \"t_price_idx\" ON \"sales\".\"t\" (\"price\")",
             ]
         );
+    }
+
+    /// Column changes on a table with descendants name them (issue #560, gate 4): every
+    /// column change but a comment, the first `CHILDREN_NAMED` named and all counted.
+    #[test]
+    fn column_changes_name_the_children_they_reach() {
+        let children: Vec<String> = (0..25).map(|i| format!("public.t_{i:02}")).collect();
+        let parent = PgContext {
+            children: children[..CHILDREN_NAMED].to_vec(),
+            children_count: 25,
+            ..ctx()
+        };
+        let note = DdlNote::ChildrenAffected {
+            tables: children[..CHILDREN_NAMED].to_vec(),
+            count: 25,
+        };
+        let patch = |p: ColumnPatch| AlterOp::AlterColumn {
+            name: "price".into(),
+            patch: p,
+        };
+        let reaching = [
+            AlterOp::DropColumn {
+                name: "note".into(),
+            },
+            patch(ColumnPatch {
+                type_name: Some("bigint".into()),
+                ..ColumnPatch::default()
+            }),
+            patch(ColumnPatch {
+                name: Some("cost".into()),
+                ..ColumnPatch::default()
+            }),
+            patch(ColumnPatch {
+                nullable: Some(false),
+                ..ColumnPatch::default()
+            }),
+            patch(ColumnPatch {
+                default: Some(ColumnDefault::Null),
+                ..ColumnPatch::default()
+            }),
+            add("x", "int", true, ColumnDefault::None),
+        ];
+        for op in &reaching {
+            let p = plan(&table(), &parent, std::slice::from_ref(op)).expect("plan");
+            assert!(p.notes.contains(&note), "{op:?}: {:?}", p.notes);
+        }
+        // A comment, an index or a table rename stays on the parent: no note.
+        let staying = [
+            patch(ColumnPatch {
+                comment: Some("c".into()),
+                ..ColumnPatch::default()
+            }),
+            AlterOp::RenameTable { name: "u".into() },
+        ];
+        for op in &staying {
+            let p = plan(&table(), &parent, std::slice::from_ref(op)).expect("plan");
+            assert!(p.notes.is_empty(), "{op:?}: {:?}", p.notes);
+        }
+        // No descendant: no note.
+        let p = plan(&table(), &ctx(), &reaching[..1]).expect("plan");
+        assert!(p.notes.is_empty(), "{:?}", p.notes);
     }
 
     /// The index of a UNIQUE constraint is dropped as its constraint, with a note saying so.

@@ -415,6 +415,26 @@ test("a dropped constraint of a partitioned table says its copies go too", async
   expect(c.notes.constraintDropped("i", "c", true, 1)).not.toContain("1 partitions");
 });
 
+test("the children a column change reaches are named, the rest counted", async () => {
+  const tables = Array.from({ length: MAX_NOTE_NAMES }, (_, i) => `public.orders_${i}`);
+  vi.mocked(ipc.structurePreview).mockResolvedValue(
+    plan(SQL, [
+      { kind: "childrenAffected", tables: ["public.orders_2026"], count: 1 },
+      { kind: "childrenAffected", tables, count: MAX_NOTE_NAMES + 5 },
+    ]),
+  );
+  twoChanges();
+  render(<Panel />);
+  const notes = within(await screen.findByRole("list", { name: c.notesLabel })).getAllByRole("listitem");
+  expect(notes).toHaveLength(2);
+  expect(notes[0]).toHaveTextContent(c.notes.childrenAffected("public.orders_2026", 1));
+  expect(notes[0]).toHaveTextContent("the 1 table that inherits from this one");
+  expect(notes[1]).toHaveTextContent(`all ${MAX_NOTE_NAMES + 5} tables`);
+  expect(notes[1]).toHaveTextContent(`public.orders_${MAX_NOTE_NAMES - 1}`);
+  expect(notes[1]).toHaveTextContent(c.notes.moreNames(5));
+  expect(screen.queryByText(c.notes.unknown("childrenAffected"))).toBeNull();
+});
+
 test("copy_sql", async () => {
   const user = userEvent.setup();
   const writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();

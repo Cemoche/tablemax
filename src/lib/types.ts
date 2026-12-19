@@ -739,6 +739,10 @@ export type DdlNote =
   | { kind: "valuesConverted"; columns: string[] }
   /** The index of a UNIQUE (or EXCLUDE) constraint is dropped with its constraint (PostgreSQL DROP CONSTRAINT), and its copy on each of `partitions` partitions of a partitioned table (0: none). */
   | { kind: "constraintDropped"; index: string; constraint: string; exclusion: boolean; partitions: number }
+  /** PostgreSQL: the commit changes columns of a table with inheritance children or partitions, and
+   * ALTER TABLE makes the same change on every one of them (every level). `tables`: the first 20,
+   * `schema.name`; `count`: all of them. MySQL, MariaDB and SQLite have no table inheritance. */
+  | { kind: "childrenAffected"; tables: string[]; count: number }
   /** Table actions, PostgreSQL: CASCADE chosen. Drop: also drops every object that depends on the
    * table, recursively (views, foreign keys of other tables, inheritance children, columns typed
    * with its row type ...). Truncate: also empties every table that references it, transitively.
