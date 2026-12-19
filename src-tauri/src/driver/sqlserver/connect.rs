@@ -961,8 +961,13 @@ mod tests {
         let path = copy.path().to_path_buf();
         let login = Login::new(&p, &tls_settings(&p.ssl).unwrap(), Some(copy)).unwrap();
         let debug = format!("{:?}", login.config);
-        assert!(debug.contains(path.to_str().unwrap()), "{debug}");
-        assert!(!debug.contains(original.to_str().unwrap()), "{debug}");
+        // `Debug` escapes backslashes (Windows paths), so look for the escaped form.
+        let escaped = |p: &std::path::Path| {
+            let quoted = format!("{p:?}");
+            quoted[1..quoted.len() - 1].to_string()
+        };
+        assert!(debug.contains(&escaped(&path)), "{debug}");
+        assert!(!debug.contains(&escaped(&original)), "{debug}");
         drop(login);
         assert!(!path.exists(), "removed with the login");
         // Without its copy, a CA file mode is refused rather than read by path.
