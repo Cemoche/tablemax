@@ -4637,7 +4637,9 @@ pub const USERS_CONNECTION_CHANGED: &str =
 /// allowlist: any other engine, and any engine added later, is refused until listed here.
 fn users_readable(kind: DriverKind) -> AppResult<()> {
     match kind {
-        DriverKind::Postgres | DriverKind::MySql | DriverKind::MariaDb => Ok(()),
+        DriverKind::Postgres | DriverKind::MySql | DriverKind::MariaDb | DriverKind::SqlServer => {
+            Ok(())
+        }
         DriverKind::Sqlite => Err(AppError::new(ErrorKind::Invalid, accounts::NO_USERS)),
         _ => Err(AppError::new(ErrorKind::Invalid, USERS_NOT_SUPPORTED)),
     }
@@ -4810,6 +4812,7 @@ impl AccountReads {
         let all: &[&str] = match self.browse.dialect() {
             Dialect::Postgres => accounts::postgres::ALL_SQL,
             Dialect::MySql => accounts::mysql::ALL_SQL,
+            Dialect::SqlServer => accounts::sqlserver::ALL_SQL,
             _ => &[],
         };
         all.contains(&sql)
@@ -4898,7 +4901,7 @@ impl Session for AccountReads {
 ///
 /// - Refused with `Invalid` by the workspace's engine before the connection is used at all
 ///   ([`users_readable`]): SQLite ([`accounts::NO_USERS`]), and every engine but PostgreSQL,
-///   MySQL and MariaDB ([`USERS_NOT_SUPPORTED`]), documents and keys included.
+///   MySQL, MariaDB and SQL Server ([`USERS_NOT_SUPPORTED`]), documents and keys included.
 /// - Read only: the driver sees the connection through [`AccountReads`], which sends the
 ///   statements of its engine's `ALL_SQL` and nothing else. An account reaches SQL only as
 ///   bound parameters (inside the driver); an impossible one is refused first

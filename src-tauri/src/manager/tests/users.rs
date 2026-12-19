@@ -373,10 +373,12 @@ async fn users_are_refused_by_engine_before_the_connection_is_used() {
     for kind in all {
         // A new engine fails to compile here until it is placed on one side.
         let refused = match kind {
-            DriverKind::Postgres | DriverKind::MySql | DriverKind::MariaDb => None,
+            DriverKind::Postgres
+            | DriverKind::MySql
+            | DriverKind::MariaDb
+            | DriverKind::SqlServer => None,
             DriverKind::Sqlite => Some(accounts::NO_USERS),
-            DriverKind::SqlServer
-            | DriverKind::ClickHouse
+            DriverKind::ClickHouse
             | DriverKind::MongoDb
             | DriverKind::Redis => Some(USERS_NOT_SUPPORTED),
         };

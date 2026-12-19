@@ -93,7 +93,7 @@ fn text(row: &tiberius::Row, i: usize) -> AppResult<String> {
 }
 
 /// The rows of a catalog read, at most [`MAX_BROWSE_ROWS`], within [`BROWSE_TIMEOUT`].
-async fn read(s: &SqlServerSession, sql: &str, params: &[SqlParam]) -> AppResult<Rows> {
+pub(crate) async fn read(s: &SqlServerSession, sql: &str, params: &[SqlParam]) -> AppResult<Rows> {
     match tokio::time::timeout(BROWSE_TIMEOUT, s.rows_capped(sql, params, MAX_BROWSE_ROWS))
         .await
     {

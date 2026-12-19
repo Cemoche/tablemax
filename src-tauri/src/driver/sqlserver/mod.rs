@@ -11,7 +11,9 @@
 //! - `errors.rs`: tiberius errors as `AppError`s, never with the password.
 //! - `browse.rs`: databases, schemas, tables and views, each read bounded in time.
 //! - Built by later tasks, `Invalid` "… not built yet" until then: `exec.rs` and
-//!   `value.rs` (Task 10), `meta.rs` (Task 11), `ddl.rs` (Task 12), `apply.rs` (Task 13).
+//!   `value.rs` (Task 10), `ddl.rs` (Task 12), `apply.rs` (Task 13).
+//! - `meta.rs`: table metadata and identity (#791), the completion catalog, routines and
+//!   row counts, from the `sys.` catalog views (Task 11).
 //!
 //! [`SqlServerSession`] implements `SessionBase` and `Session` by delegating each method to
 //! its file, so the tasks that build them do not touch this one.
@@ -51,6 +53,8 @@ pub struct SqlServerSession {
     server: ServerInfo,
     /// What the login negotiated (#612), see [`connect::negotiated_tls`].
     tls: super::tls::TlsState,
+    /// `Session::server_identity` (#790), read at connect ([`connect::server_identity`]).
+    server_identity: Option<String>,
 }
 
 /// No secret is kept after the login; the connection's state only.
@@ -73,7 +77,14 @@ impl SqlServerSession {
             conn: conn::Conn::new(client),
             server,
             tls,
+            server_identity: None,
         }
+    }
+
+    /// The session with the server identity read at connect.
+    pub(crate) fn with_server_identity(mut self, identity: Option<String>) -> SqlServerSession {
+        self.server_identity = identity;
+        self
     }
 
     /// What the session is connected to (version, edition).
@@ -160,6 +171,14 @@ impl Session for SqlServerSession {
         meta::table_info(self, obj).await
     }
 
+    fn server_identity(&self) -> Option<&str> {
+        self.server_identity.as_deref()
+    }
+
+    async fn table_identity(&self, obj: &ObjectRef) -> AppResult<Option<String>> {
+        meta::table_identity(self, obj).await
+    }
+
     async fn table_ddl(&self, obj: &ObjectRef) -> AppResult<String> {
         ddl::table_ddl(self, obj).await
     }
@@ -222,11 +241,7 @@ mod tests {
             ErrorKind::Cancelled
         );
         not_built(s.apply(std::slice::from_ref(&stmt), &[true]).await.map(drop), apply::APPLY_NOT_BUILT);
-        not_built(s.table_info(&obj).await.map(drop), meta::TABLE_INFO_NOT_BUILT);
         not_built(s.table_ddl(&obj).await.map(drop), ddl::DDL_NOT_BUILT);
-        not_built(s.list_routines(None).await.map(drop), meta::ROUTINES_NOT_BUILT);
-        not_built(s.catalog(None).await.map(drop), meta::CATALOG_NOT_BUILT);
-        not_built(s.count_rows(&obj, 10).await.map(drop), meta::COUNT_NOT_BUILT);
         // Not offered for SQL Server: the trait's own refusals.
         assert_eq!(s.schema_graph(None).await.unwrap_err().kind, ErrorKind::Invalid);
         assert_eq!(s.ddl_context(&obj).await.unwrap_err().kind, ErrorKind::Invalid);
