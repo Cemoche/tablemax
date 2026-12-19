@@ -1,7 +1,7 @@
 //! Accounts, roles and privileges of a server, read only (users and privileges, étape 1).
 //!
 //! Functions on `&dyn Session`, like `catalog` and `dml`: `list_accounts` and
-//! `account_detail` dispatch on the session's dialect to `postgres` or `mysql` (MySQL and
+//! `account_detail` dispatch on the session's dialect to `postgres`, `sqlserver` or `mysql` (MySQL and
 //! MariaDB, told apart by `server_version()`); SQLite has no users. Each engine file only
 //! reads catalogs, binds every account, role or host name as a parameter, and lists each
 //! statement it runs in its `ALL_SQL`: the tests below check that every one is a read and
@@ -15,6 +15,7 @@ use crate::error::{AppError, AppResult, ErrorKind};
 
 pub mod mysql;
 pub mod postgres;
+pub mod sqlserver;
 
 /// Privilege rows kept in one `AccountDetail`; past it, `truncated` is set.
 pub const MAX_PRIVILEGE_ROWS: usize = 5000;
@@ -154,8 +155,9 @@ pub async fn list_accounts(s: &dyn Session) -> AppResult<AccountList> {
     match s.dialect() {
         Dialect::Postgres => postgres::list(s).await,
         Dialect::MySql => mysql::list(s).await,
+        Dialect::SqlServer => sqlserver::list(s).await,
         Dialect::Sqlite => Err(no_users()),
-        Dialect::SqlServer | Dialect::ClickHouse => Err(super::not_supported()),
+        Dialect::ClickHouse => Err(super::not_supported()),
     }
 }
 
@@ -165,8 +167,9 @@ pub async fn account_detail(s: &dyn Session, a: &AccountRef) -> AppResult<Accoun
     match s.dialect() {
         Dialect::Postgres => postgres::detail(s, a).await,
         Dialect::MySql => mysql::detail(s, a).await,
+        Dialect::SqlServer => sqlserver::detail(s, a).await,
         Dialect::Sqlite => Err(no_users()),
-        Dialect::SqlServer | Dialect::ClickHouse => Err(super::not_supported()),
+        Dialect::ClickHouse => Err(super::not_supported()),
     }
 }
 
@@ -187,6 +190,21 @@ pub(crate) const MYSQL_SECRET_WORDS: &[&str] = &[
     "show create user",
 ];
 
+/// The same for `sqlserver::ALL_SQL`: `sys.sql_logins` holds `password_hash`, the old
+/// compatibility views `syslogins` / `sysxlogins` a `password` column, `LOGINPROPERTY` reads
+/// `PasswordHash`, and the password functions compare or hash one.
+#[cfg(test)]
+pub(crate) const SQLSERVER_SECRET_WORDS: &[&str] = &[
+    "password_hash",
+    "password",
+    "sql_logins",
+    "syslogins",
+    "sysxlogins",
+    "loginproperty",
+    "pwdcompare",
+    "pwdencrypt",
+];
+
 /// What in `sql` could read or print a password or its hash: the secret words of its
 /// dialect (whole words, any case, a run of whitespace read as one space, wherever they
 /// are: code, strings, comments), then `"*"` for any `*` but `count(*)`
@@ -196,7 +214,8 @@ pub(crate) fn secrets_in(dialect: Dialect, sql: &str) -> Vec<&'static str> {
     let words = match dialect {
         Dialect::Postgres => PG_SECRET_WORDS,
         Dialect::MySql => MYSQL_SECRET_WORDS,
-        Dialect::Sqlite | Dialect::SqlServer | Dialect::ClickHouse => &[],
+        Dialect::SqlServer => SQLSERVER_SECRET_WORDS,
+        Dialect::Sqlite | Dialect::ClickHouse => &[],
     };
     let text = sql
         .split_whitespace()
@@ -209,7 +228,13 @@ pub(crate) fn secrets_in(dialect: Dialect, sql: &str) -> Vec<&'static str> {
         .copied()
         .filter(|w| contains_word(&text, w))
         .collect();
-    if crate::safety::star_outside_count(dialect, sql) {
+    // The shared lexer has no T-SQL reading (it fails closed): a SQL Server statement has
+    // no `*` at all, `COUNT(*)` included.
+    let star = match dialect {
+        Dialect::SqlServer => sql.contains('*'),
+        _ => crate::safety::star_outside_count(dialect, sql),
+    };
+    if star {
         found.push("*");
     }
     found
@@ -514,6 +539,19 @@ mod tests {
             my("SELECT JSON_VALUE(Priv, '$.auth_or[0].plugin.x') FROM mysql.global_priv"),
             ["priv"]
         );
+        let ms = |sql| secrets_in(Dialect::SqlServer, sql);
+        assert_eq!(
+            ms("SELECT name, password_hash FROM sys.sql_logins"),
+            ["password_hash", "sql_logins"]
+        );
+        assert_eq!(ms("SELECT LOGINPROPERTY(name, 'PasswordHash') FROM sys.server_principals"), ["loginproperty"]);
+        assert_eq!(ms("SELECT name, password FROM master.dbo.syslogins"), ["password", "syslogins"]);
+        assert_eq!(ms("SELECT PWDCOMPARE(N'x', 0x01)"), ["pwdcompare"]);
+        assert_eq!(ms("SELECT * FROM sys.database_principals"), ["*"]);
+        assert_eq!(ms("SELECT COUNT(*) FROM sys.database_principals"), ["*"]);
+        assert!(ms("SELECT dp.name, sp.is_disabled FROM sys.database_principals AS dp \
+                    JOIN sys.server_principals AS sp ON sp.sid = dp.sid")
+            .is_empty());
         // Columns about the password (not the password), one key of `Priv`, privilege
         // tables and a count are fine.
         assert!(
@@ -531,6 +569,7 @@ mod tests {
         let engines = [
             (Dialect::Postgres, postgres::ALL_SQL),
             (Dialect::MySql, mysql::ALL_SQL),
+            (Dialect::SqlServer, sqlserver::ALL_SQL),
         ];
         for (dialect, all_sql) in engines {
             for sql in all_sql {

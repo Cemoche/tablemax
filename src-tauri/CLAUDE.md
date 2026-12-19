@@ -61,7 +61,8 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   present was skipped by a trigger or rule; `apply_guarded`, #791: first thing in that
   transaction the table is locked against DROP / ALTER where the engine allows and its
   `TableInfo::identity` read again — PostgreSQL `pg_class.oid`, MySQL / MariaDB `CREATE_TIME`
-  plus the column list, SQLite the schema cookie — and a table that is not the one the tab
+  plus the column list, SQLite the schema cookie, SQL Server `object_id` plus `create_date`
+  (`sqlserver/meta.rs`; its server identity is `@@SERVERNAME`, `sqlserver/connect.rs`) — and a table that is not the one the tab
   read is refused, `dml::TABLE_REPLACED`). SQLite rows whose key holds NULL are found
   by their rowid (`query::rowid_fallback`: pages select it, `TablePage.row_ids` hands it
   over apart from the columns).
@@ -107,7 +108,8 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   base table on a transactional engine without an `INSERT` trigger (fails closed). The
   caller applies safe mode first.
   `accounts/`: users, roles and privileges, read only (`list_accounts`, `account_detail`
-  dispatch by dialect to `postgres.rs` / `mysql.rs`; every statement in the file's
+  dispatch by dialect to `postgres.rs` / `mysql.rs` / `sqlserver.rs` (the current database's
+  users and roles; logins and server roles are not read); every statement in the file's
   `ALL_SQL`, tested to be a read that never names a password or hash column nor reads
   `*`: `accounts::secrets_in`, `safety::star_outside_count`).
 - `ssh/` — tunnels with russh (`tunnel.rs`), `~/.ssh/config` aliases (`config.rs`),
