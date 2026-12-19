@@ -558,12 +558,13 @@ middle (`1–300 of 1,250 rows`, `415 rows`, or `1 of 415 rows selected`), **Fil
 - **Copy**: `Ctrl+C` or `Ctrl+Shift+C` copies the selected cells as TSV; right-click →
   **Copy rows** / **Copy rows as** TSV, CSV, CSV with a header, JSON, Markdown or SQL
   `INSERT`, or **Copy selected cells** (shown values, pending edits included).
-- **Structure** (read-only): **Columns** (type, nullable, default, auto-increment or
-  generated, comment; primary and foreign key columns marked), **Foreign keys** (columns →
-  referenced table and columns, `ON UPDATE` / `ON DELETE`; the table name opens it in a new
-  tab) and **DDL** (highlighted, **Copy** button). **Index** lists the indexes (columns,
-  unique, type and condition of a partial index; MySQL gives no type or condition).
-  **Refresh** reloads them from the database.
+- **Structure**: **Columns** (type, nullable, default, auto-increment or generated,
+  comment; primary and foreign key columns marked), **Foreign keys** (columns → referenced
+  table and columns, `ON UPDATE` / `ON DELETE`; the table name opens it in a new tab) and
+  **DDL** (highlighted, **Copy** button). **Index** lists the indexes (columns, unique, type
+  and condition of a partial index; MySQL gives no type or condition). **Refresh** reloads
+  them from the database. On PostgreSQL, MySQL, MariaDB and SQLite the columns, the indexes
+  and the table name can be edited: see [Editing a table's structure](#editing-a-tables-structure).
 
 ### Known limit: MySQL `TIMESTAMP` keys when daylight saving time ends
 
@@ -584,6 +585,140 @@ affected. TableMax does not set the session time zone, so a session follows the 
 server use a time zone without daylight saving time (`UTC`). Background:
 [`docs/notes/plan-03-followups.md`](docs/notes/plan-03-followups.md) (Behaviour changes,
 last bullet).
+
+## Editing a table's structure
+
+On PostgreSQL, MySQL, MariaDB and SQLite, a table's columns, indexes and name can be changed
+from its tab, and a table can be emptied or dropped from the sidebar. Views, system tables
+(PostgreSQL `pg_catalog`, `information_schema`, `pg_toast*`; MySQL / MariaDB `mysql`,
+`information_schema`, `performance_schema`, `sys`; SQLite `sqlite_*`) and MongoDB stay
+read-only, with a line that says why.
+
+- **Columns** (Structure view, `Alt+2`): double-click a cell, or press `Enter` or `F2`, to
+  edit a name, type, default or comment in place (`Enter` keeps it, `Escape` cancels);
+  `Space` switches **Nullable**; `Alt+Enter` lists the engine's types, or the usual defaults.
+  A type is typed freely; a default is a SQL expression as you would write it (`0`, `'abc'`,
+  `now()`). **+ Column** (or `Ctrl+I`) adds a column; `Delete` or `Ctrl+Backspace` drops the
+  selected column, and the same key brings it back. A primary key column, the last column of
+  a table, and the type or default of a generated column cannot be changed here. SQLite has
+  no column comments.
+- **Table name**: the field at the top of the Structure view (`Enter` or leaving the field
+  records the rename, `Escape` puts the name back).
+- **Indexes** (Index view, `Alt+3`): **+ Index** (or `Ctrl+I`) adds one: a name (proposed
+  from the table and the columns until you type one), the columns in order, unique or not.
+  **Drop** / **Restore** on an existing index. The primary key's index, an index a foreign key
+  needs, and on SQLite an index made by a `UNIQUE` constraint (`sqlite_autoindex_…`) cannot be
+  dropped; dropping the index of a PostgreSQL `UNIQUE` or `EXCLUDE` constraint drops the
+  constraint, and the preview says so.
+
+Changes are not written right away. Like row edits they are **pending**: highlighted in the
+view, counted on the toolbar's **Commit**, listed in the **Structure changes** panel below the
+tab with an **Undo** per change. A tab holds either row changes or structure changes, never
+both (the second kind waits until the first is committed or discarded). Under the list, the
+panel shows **the exact SQL the commit will run**, written by the backend from the table as
+the database describes it at that moment (never from text the page writes), with **Copy
+SQL**, and the notes of the database: what is rebuilt, rewritten or locked, what goes along
+with a dropped column, what may change stored values. **Commit** (`Ctrl+S`) is off until
+that SQL is on screen. **Discard** (`Ctrl+Shift+Backspace`, asks first) drops the changes.
+
+What runs is what was shown. The commit plans the SQL again from the table as it is then; if
+the statements or the notes differ in anything from the preview (another session changed the
+table meanwhile), nothing runs and the new SQL is shown to review. A refused change says why
+on its line ("change 2: …"). A commit that fails leaves nothing applied (except on MySQL /
+MariaDB, see below), the changes stay pending and the server's message is shown. After a
+commit the structure, the indexes, the DDL and the rows are read again, and a renamed table
+keeps its tabs. **Cancel** on the toolbar stops a commit that runs: the statement running is
+interrupted, and a cancel that lands between two statements is seen before the next one, so
+nothing more starts. If the connection drops during a commit, the outcome is unknown: the
+structure is read again; check it before committing again.
+
+**Safe mode**: every structure change is a write. On a connection that confirms writes (a
+`prod` connection by default) the commit asks first, in the dialog that lists every statement
+and the notes; nothing is read or run until you choose **Run**.
+
+### What each engine does
+
+- **PostgreSQL**: all the statements in one transaction, all or nothing. Before the first one
+  the table is locked once, in the weakest mode that covers them all: an index build alone
+  (`SHARE`) lets other sessions read the table, comments alone (`SHARE UPDATE EXCLUSIVE`) let
+  them read and write; anything else (`ALTER TABLE`, `DROP INDEX`) takes `ACCESS EXCLUSIVE`:
+  other sessions neither read nor write the table until the commit ends. The lock is waited
+  for **5 s** at most (`lock_timeout`), then the commit fails with nothing done; each
+  statement runs for **10 minutes** at most (`statement_timeout`, or your role's own limit
+  when it is shorter), then everything is rolled back. The structure is read again under the
+  lock, so a table changed meanwhile is refused, not altered. A type change is written
+  without `USING`: the server converts the values with its assignment cast and refuses a
+  value that does not fit instead of cutting it. The notes say when a change may rewrite or
+  scan the whole table (a type change, `SET NOT NULL`, a new column whose default is computed
+  per row such as `clock_timestamp()` or a serial type, an index build) and who waits
+  meanwhile; when a dropped column takes foreign keys, `CHECK` constraints or indexes with
+  it; when a serial column's sequence keeps its old type; and when the table has inheritance
+  children or partitions, which receive the same column changes. `DROP COLUMN` has no
+  `CASCADE`: a view that uses the column makes the commit fail with the server's message.
+  Indexes are never built `CONCURRENTLY` (that cannot run in a transaction).
+- **MySQL and MariaDB**: their DDL is not transactional, so a commit is **one `ALTER TABLE`**
+  holding every change: it succeeds or fails as a whole (atomic on InnoDB from MySQL 8.0 and
+  MariaDB 10.6; a failed `ALTER` leaves the table as it was on older servers too, but a server
+  crash during the copy of a MyISAM or Aria table can leave it half done). `MODIFY` restates
+  the whole column definition, read at commit time, so nothing you did not change is lost; a
+  column with an attribute TableMax cannot restate is refused instead. The statement names no
+  `ALGORITHM` or `LOCK`: the server picks the most concurrent way it supports. The notes say
+  what may copy or rebuild the table (a type change, a nullability change, a dropped column on
+  servers that cannot drop it instantly, an index build) and that writers wait during a copy
+  (not on MariaDB 11.2 and later). Without a strict `sql_mode`, a type or nullability change
+  may cut values silently: the preview says so and the change is marked. The wait for the
+  table's metadata lock is bounded at **5 s** (`lock_wait_timeout`); the `ALTER` itself has no
+  time bound and runs until it ends or you cancel it (the server then rolls it back).
+- **SQLite**: plain `ALTER TABLE` statements when SQLite has one for every change (rename a
+  table or a column, add a nullable column or one with a constant default, drop a simple
+  column, add or drop an index). Anything else (a type, nullability or default change, a
+  column SQLite's `ALTER` refuses) **rebuilds the table**, in one transaction, following
+  SQLite's documented procedure: a new table is created from the stored `CREATE TABLE` with
+  only the changed columns rewritten (constraints, `COLLATE`, `CHECK`, `AUTOINCREMENT`,
+  `WITHOUT ROWID` and `STRICT` stay), the rows and their rowids are copied (a row that does
+  not fit fails the commit; none is dropped or replaced), the `AUTOINCREMENT` counter is kept,
+  the old table is dropped and the new one renamed, then its indexes, views and triggers are
+  created again. Foreign keys are turned off around the rebuild and checked before `COMMIT`
+  for the table and the tables that reference it: a key no longer met fails the commit,
+  rolled back whole. The preview says the table is rebuilt and which retyped columns have
+  their values converted (`'007'` becomes `7` in an `INTEGER` column). The database's write
+  lock is waited for **5 s** at most.
+
+### Truncate and drop
+
+Right-click a table in the sidebar: **Truncate…** empties it, **Drop…** deletes it. The
+window shows the connection and its tag, the options of the engine (PostgreSQL **Cascade**
+and **Restart identity**; SQLite **Reset AUTOINCREMENT**, when the table has a counter; none
+on MySQL / MariaDB), the exact SQL that will run and what else happens:
+
+| | Truncate | Drop |
+|---|---|---|
+| PostgreSQL | `TRUNCATE TABLE … [RESTART IDENTITY] [CASCADE]`, in a transaction; no `ON DELETE` trigger runs | `DROP TABLE … [CASCADE]`, in a transaction |
+| MySQL / MariaDB | `TRUNCATE TABLE …`: cannot be undone, resets `AUTO_INCREMENT`, no trigger runs, refused when another table's foreign key references it | `DROP TABLE …`: cannot be undone |
+| SQLite | `DELETE FROM …` (SQLite has no `TRUNCATE`): `DELETE` triggers run and the `ON DELETE` actions of foreign keys that reference it apply | `DROP TABLE …`; the preview names the views that will fail once it is gone |
+
+**Cascade** reaches every table that references this one (truncate) or every object that
+depends on it (drop), transitively; the window says so but does not list them yet. A drop
+asks you to type the table's name. Both are always confirmed in this window, whatever the
+safe mode, and a protected connection asks once more (**Run on <tag>**). **Stop** interrupts a
+running statement (a MySQL / MariaDB `TRUNCATE` interrupted may or may not have emptied the
+table: reload it to check). The actions are refused while a tab of the table has pending
+changes, and when the table is no longer the one the tab read (dropped and created again,
+another server or file behind the same connection): nothing runs. After a drop, the table's
+tabs close; after a truncate, they reload.
+
+### Known limits of structure editing
+
+- Not yet: foreign keys, primary keys and `CHECK` constraints; creating a table; column
+  order; index methods, partial and expression indexes; table comments and options; a `USING`
+  expression for a PostgreSQL type change.
+- PostgreSQL **Cascade** does not name the objects it reaches, and truncating an inheritance
+  parent also empties its children without a note (#729).
+- MySQL / MariaDB: if another connection's `ALTER` of the same table is already waiting for
+  its lock when you commit, your `ALTER` runs after it with the column definitions read before
+  it, and can undo that change without a warning (nothing holds the definition between the
+  read and the `ALTER`).
+- Long rewrites hold the table: on a large production table prefer a maintenance window.
 
 ## SQL editor
 
@@ -778,8 +913,9 @@ or replace), other encodings, and MongoDB.
 Each connection has a safe mode, set in its form or from the toolbar: **Off**, **Confirm
 writes** or **Confirm all queries**. A connection tagged `prod` uses **Confirm writes**
 unless you choose another one. The statements that need a confirmation are shown in a
-dialog and nothing of the batch is sent until you confirm; grid commits go through the same
-dialog.
+dialog and nothing of the batch is sent until you confirm; grid commits and structure commits
+go through the same dialog (truncating or dropping a table is always confirmed in its own
+window).
 
 With **Confirm writes**, a statement runs without asking only when TableMax is sure that it
 reads: `SELECT`, `WITH`, `VALUES`, `SHOW`, and `EXPLAIN` without `ANALYZE`. Everything else
