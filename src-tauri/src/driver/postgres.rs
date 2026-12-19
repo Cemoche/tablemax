@@ -2295,8 +2295,7 @@ fn refusal_text(db: &DbError) -> String {
 enum DdlFailure {
     /// The server refused the step (its bounded error); the connection is still usable.
     Refused(AppError),
-    /// A 57014 stopped the step: a cancel request, or the session's own `statement_timeout`
-    /// (told apart afterwards by `not_a_cancel_unless_sent`).
+    /// A cancel request (or the session's own `statement_timeout`) stopped the step.
     Cancelled(AppError),
     /// The connection is gone, or its state can no longer be known.
     Lost,
@@ -2395,37 +2394,6 @@ fn failed_at_commit(failure: DdlFailure) -> AppResult<StructureOutcome> {
 
 fn structure_changed() -> AppError {
     AppError::new(ErrorKind::Invalid, ddl::STRUCTURE_CHANGED)
-}
-
-/// Said after the server's text of a structure commit stopped by a 57014 that no cancel of
-/// this app caused: the session's (or the role's, the database's) `statement_timeout`, or
-/// another session's `pg_cancel_backend`.
-pub(crate) const DDL_STATEMENT_TIMEOUT: &str = "The server stopped the statement: no cancel \
-     was sent from this app, so the session's statement_timeout (or another session) ended it. \
-     Nothing was changed.";
-
-/// A commit rolled back by a 57014 (`Cancelled`) is the user's Cancel only when this
-/// session sent a cancel request during it (`user_cancel`); otherwise it is a refusal of
-/// the server, not applied: the session's `statement_timeout` (PostgreSQL reports both
-/// with the same SQLSTATE, and only the text, which follows `lc_messages`, differs).
-fn not_a_cancel_unless_sent(
-    result: AppResult<StructureOutcome>,
-    user_cancel: bool,
-) -> AppResult<StructureOutcome> {
-    match result {
-        Err(e)
-            if !user_cancel
-                && e.kind == ErrorKind::Cancelled
-                && e.sqlstate.as_deref() == Some(SqlState::QUERY_CANCELED.code()) =>
-        {
-            let message = format!("{}\n{DDL_STATEMENT_TIMEOUT}", e.message);
-            Ok(not_applied(
-                None,
-                AppError::new(ErrorKind::Query, message).with_sqlstate(SqlState::QUERY_CANCELED.code()),
-            ))
-        }
-        other => other,
-    }
 }
 
 /// A structure commit's transaction: if the call is dropped while it is open (its task
@@ -2551,9 +2519,6 @@ impl PgSession {
         cancel: &StatementCancel,
     ) -> AppResult<StructureOutcome> {
         check_ddl_commit(ctx, plan)?;
-        // Cancel requests this session sent so far: a 57014 of the steps with none sent
-        // since is the server's own limit, not the user's Cancel (#560 gate 8).
-        let cancels = self.cancels.load(Ordering::SeqCst);
         let _gate = self.gate.write().await;
         // Cancel requests sent for this session from now on (the manager's, `close`).
         let sent = self.cancels.load(Ordering::SeqCst);
@@ -2609,8 +2574,7 @@ impl PgSession {
         };
         let result = self.ddl_in_tx(&client, ctx, plan, &stop).await;
         tx.open = false;
-        let user_cancel = self.cancels.load(Ordering::SeqCst) != cancels;
-        not_a_cancel_unless_sent(result, user_cancel)
+        result
     }
 
     /// Steps 3 to 7, on the session's client, inside the commit's transaction from step 3.
@@ -3105,36 +3069,6 @@ mod ddl_tests {
         );
         assert_eq!(
             failed_at_commit(DdlFailure::Lost).unwrap_err().kind,
-            ErrorKind::ConnectionLost
-        );
-    }
-
-    /// #560 gate 8: a 57014 with no cancel sent by this session is the server's own limit.
-    #[test]
-    fn a_57014_without_a_cancel_sent_is_a_refusal() {
-        let stopped = || {
-            Err(AppError::new(ErrorKind::Cancelled, "canceling statement due to statement timeout")
-                .with_sqlstate("57014"))
-        };
-        let e = not_a_cancel_unless_sent(stopped(), true).unwrap_err();
-        assert_eq!(e.kind, ErrorKind::Cancelled);
-        let o = not_a_cancel_unless_sent(stopped(), false).unwrap();
-        assert!(!o.applied && o.failed_index.is_none(), "{o:?}");
-        let e = o.error.unwrap();
-        assert_eq!(e.kind, ErrorKind::Query);
-        assert_eq!(e.sqlstate.as_deref(), Some("57014"));
-        assert!(e.message.starts_with("canceling statement due to statement timeout\n"));
-        assert!(e.message.ends_with(DDL_STATEMENT_TIMEOUT));
-        // A cancel made on this side (no SQLSTATE: the commit's own check) stays a cancel.
-        let own = Err(AppError::new(ErrorKind::Cancelled, "commit cancelled"));
-        assert_eq!(
-            not_a_cancel_unless_sent(own, false).unwrap_err().kind,
-            ErrorKind::Cancelled
-        );
-        // Anything else is left as it is.
-        let lost = Err(AppError::new(ErrorKind::ConnectionLost, "x").with_sqlstate("57014"));
-        assert_eq!(
-            not_a_cancel_unless_sent(lost, false).unwrap_err().kind,
             ErrorKind::ConnectionLost
         );
     }
