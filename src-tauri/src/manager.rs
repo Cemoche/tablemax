@@ -5275,9 +5275,9 @@ type Closing<'a> = std::pin::Pin<Box<dyn Future<Output = AppResult<()>> + Send +
 /// the call says was approved (another statement, another note, no longer all or nothing):
 /// the table or the session changed since it was shown. Nothing ran.
 pub const STRUCTURE_CHANGED: &str = ddl::STRUCTURE_CHANGED;
-/// A `confirmed` `structure_apply` that does not say which preview was confirmed.
+/// A `structure_apply` that does not say which preview was approved (#560 gate 3).
 pub const STRUCTURE_APPROVAL_MISSING: &str =
-    "a confirmed structure commit must carry the statements that were approved";
+    "a structure commit must carry the statements that were approved";
 /// `structure_apply` whose connection failed while its statements ran: the commit is
 /// neither known applied nor known failed.
 pub const STRUCTURE_OUTCOME_UNKNOWN: &str = "the connection was lost during the structure commit: \
@@ -5385,8 +5385,6 @@ struct DdlRun<'a> {
     unknown: &'static str,
     /// The refusal of a call without the approved preview it must carry.
     approval_missing: &'static str,
-    /// The approved preview is required whether confirmed or not (a table action).
-    approval_always: bool,
 }
 
 /// `table_action_apply` without the preview the user confirmed in the dialog: a truncate or
@@ -5475,11 +5473,9 @@ impl SessionManager {
     ///   When the preview of the plan made now differs from `approved` in any field, the
     ///   commit is refused with `Invalid` ([`STRUCTURE_CHANGED`]) and nothing runs: the same
     ///   SQL text with a warning the user never saw is not what was approved. `approved` is
-    ///   only compared, never run. A `confirmed` call must carry it
-    ///   ([`STRUCTURE_APPROVAL_MISSING`], before anything is read). A call that needs no
-    ///   confirmation may leave it out **for now** and then runs the plan of the table as it
-    ///   is, unchecked against what the Structure view's panel showed: the panel (Task 13 of
-    ///   the plan) always sends it, and once it does this becomes mandatory for every call.
+    ///   only compared, never run. Every call must carry it, confirmed or not
+    ///   ([`STRUCTURE_APPROVAL_MISSING`], before anything is read: #560 gate 3); the
+    ///   Structure view's panel always sends the preview it shows.
     ///   The preview itself rather than a hash of it: it is short, the comparison is exact
     ///   with no encoding to agree on between the two sides, and what is compared is what
     ///   was on screen, not a token standing for it.
@@ -5536,7 +5532,6 @@ impl SessionManager {
             forget_all: false,
             unknown: STRUCTURE_OUTCOME_UNKNOWN,
             approval_missing: STRUCTURE_APPROVAL_MISSING,
-            approval_always: false,
         };
         self.run_ddl(workspace_id, obj, run).await
     }
@@ -5616,7 +5611,6 @@ impl SessionManager {
             ),
             unknown: TABLE_ACTION_OUTCOME_UNKNOWN,
             approval_missing: TABLE_ACTION_APPROVAL_MISSING,
-            approval_always: true,
         };
         self.run_ddl(workspace_id, obj, run).await
     }
@@ -5664,14 +5658,13 @@ impl SessionManager {
             forget_all,
             unknown,
             approval_missing,
-            approval_always,
         } = run;
         // Before anything is read: the tab's database and target are the workspace's (#725,
         // #768); checked again by `take_commit_slot` right before the statement.
         let epoch = self.epoch_on(workspace_id, tab)?;
         // Like a row commit (#791, #790): before the safe mode question, the table is read
         // now and must be the one the tab read, on the server it read it on.
-        if (confirmed || approval_always) && approved.is_none() {
+        if approved.is_none() {
             return Err(AppError::new(ErrorKind::Invalid, approval_missing));
         }
         let identity = match identity {
@@ -7049,6 +7042,17 @@ mod tests {
             }
         }
 
+        /// The preview the panel would show for `ops` on the fake table as it is now,
+        /// planned without a read through the manager (a plan that fails gives a preview
+        /// that cannot match: the commit then fails on its own plan first).
+        fn planned(s: &DdlSession, ops: &[AlterOp]) -> StructurePreview {
+            let ctx = s.ctx.lock().unwrap().clone();
+            ddl::plan(&ctx, ops).map_or_else(
+                |_| approval(&["-- not plannable".to_string()]),
+                |p| p.preview(),
+            )
+        }
+
         async fn commit(
             fx: &Fx,
             ops: &[AlterOp],
@@ -7061,10 +7065,14 @@ mod tests {
         }
 
         /// Starts a commit of [`two_ops`] that the test leaves in flight.
-        fn start_commit(fx: &Fx) -> tokio::task::JoinHandle<AppResult<StructureOutcome>> {
+        fn start_commit(
+            fx: &Fx,
+            s: &DdlSession,
+        ) -> tokio::task::JoinHandle<AppResult<StructureOutcome>> {
             let mgr = fx.mgr.clone();
+            let seen = planned(s, &two_ops());
             tokio::spawn(async move {
-                mgr.structure_apply(WS, &items(), &two_ops(), false, None)
+                mgr.structure_apply(WS, &items(), &two_ops(), false, Some(&seen))
                     .await
             })
         }
@@ -7126,7 +7134,7 @@ mod tests {
             let s = ddl_workspace(&fx);
             prod(&fx);
             seed_caches(&fx, &["items"]);
-            let e = commit(&fx, &two_ops(), false, None).await.unwrap_err();
+            let e = commit(&fx, &two_ops(), false, Some(&planned(&s, &two_ops()))).await.unwrap_err();
             assert_eq!(
                 (e.kind, e.message.as_str()),
                 (ErrorKind::ConfirmationRequired, "0,1")
@@ -7239,7 +7247,7 @@ mod tests {
                     name: "items2".into(),
                 },
             ];
-            let e = commit(&fx, &ops, false, None).await.unwrap_err();
+            let e = commit(&fx, &ops, false, Some(&planned(&s, &ops))).await.unwrap_err();
             assert_eq!(
                 (e.kind, e.message.as_str()),
                 (ErrorKind::ConfirmationRequired, "0,1,2")
@@ -7258,7 +7266,7 @@ mod tests {
                 c.env_tag = EnvTag::Local;
                 c.safe_mode = Some(SafeMode::ConfirmAll);
             });
-            let e = commit(&fx, &ops, false, None).await.unwrap_err();
+            let e = commit(&fx, &ops, false, Some(&planned(&s, &ops))).await.unwrap_err();
             assert_eq!(
                 (e.kind, e.message.as_str()),
                 (ErrorKind::ConfirmationRequired, "0,1,2")
@@ -7269,7 +7277,7 @@ mod tests {
                 c.env_tag = EnvTag::Prod;
                 c.safe_mode = Some(SafeMode::Off);
             });
-            let o = commit(&fx, &ops, false, None).await.unwrap();
+            let o = commit(&fx, &ops, false, Some(&planned(&s, &ops))).await.unwrap();
             assert!(o.applied);
             assert_eq!(s.applied(), vec![shown]);
         }
@@ -7365,20 +7373,34 @@ mod tests {
                 (ErrorKind::Invalid, STRUCTURE_CHANGED)
             );
             assert!(s.applied().is_empty());
-            // Without a list of seen statements, the commit runs the plan of the table as it is.
+            // Without the preview that was seen, nothing runs (#560 gate 3); with the
+            // preview of the table as it is now, the commit runs it.
+            let e = commit(&fx, &ops, false, None).await.unwrap_err();
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, STRUCTURE_APPROVAL_MISSING)
+            );
+            assert!(s.applied().is_empty());
             let now = preview(&fx, &ops).await;
-            let o = commit(&fx, &ops, false, None).await.unwrap();
+            let o = commit(&fx, &ops, false, Some(&approval(&now))).await.unwrap();
             assert!(o.applied);
             assert_eq!(s.applied(), vec![now]);
         }
 
         #[tokio::test]
-        async fn a_confirmed_commit_without_its_statements_is_refused_before_reading() {
+        async fn a_commit_without_its_statements_is_refused_before_reading() {
             let fx = fixture();
             let s = ddl_workspace(&fx);
-            for tag in [EnvTag::Local, EnvTag::Prod] {
+            // Confirmed or not, on any environment (#560 gate 3: no call runs a plan that
+            // was not shown).
+            for (tag, confirmed) in [
+                (EnvTag::Local, true),
+                (EnvTag::Prod, true),
+                (EnvTag::Local, false),
+                (EnvTag::Prod, false),
+            ] {
                 configure(&fx, |c| c.env_tag = tag);
-                let e = commit(&fx, &two_ops(), true, None).await.unwrap_err();
+                let e = commit(&fx, &two_ops(), confirmed, None).await.unwrap_err();
                 assert_eq!(
                     (e.kind, e.message.as_str()),
                     (ErrorKind::Invalid, STRUCTURE_APPROVAL_MISSING)
@@ -7397,7 +7419,7 @@ mod tests {
             // A row commit holds the slot: the structure commit is refused and reads nothing.
             let running = Arc::new(ApplyCtl::default());
             fx.mgr.state().workspaces.get_mut(WS).unwrap().applying = Some(running.clone());
-            let e = commit(&fx, &two_ops(), false, None).await.unwrap_err();
+            let e = commit(&fx, &two_ops(), false, Some(&planned(&s, &two_ops()))).await.unwrap_err();
             assert_eq!(
                 (e.kind, e.message.as_str()),
                 (ErrorKind::Invalid, COMMIT_ALREADY_RUNNING)
@@ -7410,7 +7432,7 @@ mod tests {
             // A structure commit holds it: a row commit and a second structure commit are
             // refused, and the running one stays cancellable.
             s.set(Apply::UntilCancelled);
-            let task = start_commit(&fx);
+            let task = start_commit(&fx, &s);
             until(|| s.waiting.load(SeqCst)).await;
             let changes = [RowChange::Update {
                 key: RowKey(vec![("id".into(), CellValue::Int(1))]),
@@ -7425,7 +7447,7 @@ mod tests {
                 (e.kind, e.message.as_str()),
                 (ErrorKind::Invalid, COMMIT_ALREADY_RUNNING)
             );
-            let e = commit(&fx, &two_ops(), false, None).await.unwrap_err();
+            let e = commit(&fx, &two_ops(), false, Some(&planned(&s, &two_ops()))).await.unwrap_err();
             assert_eq!(e.message, COMMIT_ALREADY_RUNNING);
             assert_eq!(
                 s.applied().len(),
@@ -7443,7 +7465,7 @@ mod tests {
             let fx = fixture();
             let s = ddl_workspace(&fx);
             s.set(Apply::UntilCancelled);
-            let task = start_commit(&fx);
+            let task = start_commit(&fx, &s);
             until(|| s.waiting.load(SeqCst)).await;
             fx.mgr.changes_cancel(WS).await.unwrap();
             let e = task.await.unwrap().unwrap_err();
@@ -7460,7 +7482,7 @@ mod tests {
             let fx = fixture();
             let s = ddl_workspace(&fx);
             let reading = s.hold.clone().lock_owned().await;
-            let task = start_commit(&fx);
+            let task = start_commit(&fx, &s);
             until(|| s.reads() == 1).await;
             let cancel = {
                 let mgr = fx.mgr.clone();
@@ -7490,7 +7512,7 @@ mod tests {
                 fx.mgr.state().workspaces.get_mut(WS).unwrap().reconnecting = on;
             };
             reconnecting(true);
-            let e = commit(&fx, &two_ops(), false, None).await.unwrap_err();
+            let e = commit(&fx, &two_ops(), false, Some(&planned(&s, &two_ops()))).await.unwrap_err();
             assert_eq!(
                 (e.kind, e.message.as_str()),
                 (ErrorKind::Invalid, RECONNECT_RUNNING)
@@ -7513,7 +7535,7 @@ mod tests {
             assert!(slot_free(&fx));
             // The reconnect over, the workspace commits again.
             reconnecting(false);
-            let o = commit(&fx, &two_ops(), false, None).await.unwrap();
+            let o = commit(&fx, &two_ops(), false, Some(&planned(&s, &two_ops()))).await.unwrap();
             assert!(o.applied);
         }
 
@@ -7577,7 +7599,7 @@ mod tests {
             let fx = fixture();
             let s = ddl_workspace(&fx);
             s.set(Apply::UntilCancelled);
-            let task = start_commit(&fx);
+            let task = start_commit(&fx, &s);
             until(|| s.waiting.load(SeqCst)).await;
             fx.mgr.close_workspace(WS).await.unwrap();
             assert_eq!(task.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
@@ -7602,7 +7624,7 @@ mod tests {
             let again = preview(&fx, &two_ops()).await;
             assert_eq!(again, p.statements);
             assert_eq!(s.reads(), 2);
-            let o = commit(&fx, &two_ops(), false, None).await.unwrap();
+            let o = commit(&fx, &two_ops(), false, Some(&planned(&s, &two_ops()))).await.unwrap();
             assert!(o.applied);
             // The commit read the table again and ran the statements of the preview, handing
             // the driver the context they were written from.
@@ -7645,7 +7667,7 @@ mod tests {
             assert_eq!(s.applied(), vec![shown]);
             // A padded fragment is refused as it is, not trimmed into an accepted one.
             for ops in [add(" integer", "0"), add("integer", "0 ")] {
-                let e = commit(&fx, &ops, false, None).await.unwrap_err();
+                let e = commit(&fx, &ops, false, Some(&planned(&s, &ops))).await.unwrap_err();
                 assert_eq!(e.kind, ErrorKind::Invalid);
                 assert!(e.message.starts_with("change 0: "), "{}", e.message);
             }
@@ -7667,14 +7689,14 @@ mod tests {
             assert_eq!(preview(&fx, &rename).await.len(), 1);
             assert!(cached(&fx, "items") && cached(&fx, "items2") && catalog_cached(&fx));
             // Applied: the old and the new name are forgotten, and the catalogs.
-            let o = commit(&fx, &rename, false, None).await.unwrap();
+            let o = commit(&fx, &rename, false, Some(&planned(&s, &rename))).await.unwrap();
             assert!(o.applied);
             assert!(dropped());
             assert!(cached(&fx, "other"), "other tables keep their metadata");
             // Refused by the server: the outcome says which statement, and the same is forgotten.
             s.set(Apply::Refused);
             seed();
-            let o = commit(&fx, &rename, false, None).await.unwrap();
+            let o = commit(&fx, &rename, false, Some(&planned(&s, &rename))).await.unwrap();
             assert!(!o.applied);
             assert_eq!((o.failed_index, o.committed), (Some(0), 0));
             assert_eq!(o.error.map(|e| e.kind), Some(ErrorKind::Query));
@@ -7684,7 +7706,7 @@ mod tests {
             let gone = vec![AlterOp::DropColumn {
                 name: "gone".into(),
             }];
-            let e = commit(&fx, &gone, false, None).await.unwrap_err();
+            let e = commit(&fx, &gone, false, Some(&planned(&s, &gone))).await.unwrap_err();
             assert_eq!(e.kind, ErrorKind::Invalid);
             assert!(!cached(&fx, "items") && !catalog_cached(&fx));
             assert!(slot_free(&fx));
@@ -7705,7 +7727,7 @@ mod tests {
                 .unwrap_err();
             assert_eq!(shown.kind, ErrorKind::Invalid);
             assert!(shown.message.starts_with("change 2: "), "{}", shown.message);
-            let e = commit(&fx, &ops, false, None).await.unwrap_err();
+            let e = commit(&fx, &ops, false, Some(&planned(&s, &ops))).await.unwrap_err();
             assert_eq!((e.kind, &e.message), (ErrorKind::Invalid, &shown.message));
             assert!(s.applied().is_empty());
             assert!(slot_free(&fx));
@@ -7713,7 +7735,7 @@ mod tests {
             let long = vec![AlterOp::DropColumn {
                 name: format!("{}\u{202e}", "x".repeat(5000)),
             }];
-            let e = commit(&fx, &long, false, None).await.unwrap_err();
+            let e = commit(&fx, &long, false, Some(&planned(&s, &long))).await.unwrap_err();
             assert!(e.message.starts_with("change 0: "));
             assert!(e.message.chars().count() < 150, "{}", e.message.len());
         }
@@ -7728,7 +7750,7 @@ mod tests {
                 let s = ddl_workspace(&fx);
                 s.set(apply);
                 seed_caches(&fx, &["items"]);
-                let e = commit(&fx, &two_ops(), false, None).await.unwrap_err();
+                let e = commit(&fx, &two_ops(), false, Some(&planned(&s, &two_ops()))).await.unwrap_err();
                 // Neither applied nor failed: the structure may or may not have changed.
                 assert_eq!(
                     (e.kind, e.message.as_str()),
@@ -8012,7 +8034,7 @@ mod tests {
                     .await
             });
             until(|| s.waiting.load(SeqCst)).await;
-            let e = commit(&fx, &two_ops(), false, None).await.unwrap_err();
+            let e = commit(&fx, &two_ops(), false, Some(&planned(&s, &two_ops()))).await.unwrap_err();
             assert_eq!(e.message, COMMIT_ALREADY_RUNNING);
             let e = act(&fx, &DROP, false, Some(&seen)).await.unwrap_err();
             assert_eq!(e.message, COMMIT_ALREADY_RUNNING);
@@ -8028,13 +8050,13 @@ mod tests {
             let s = ddl_workspace(&fx);
             s.set(Apply::Panics);
             seed_caches(&fx, &["items"]);
-            let joined = start_commit(&fx).await;
+            let joined = start_commit(&fx, &s).await;
             assert!(joined.unwrap_err().is_panic());
             assert!(slot_free(&fx));
             assert!(!cached(&fx, "items") && !catalog_cached(&fx));
             // The workspace commits again, rows or structure.
             s.set(Apply::Done);
-            let o = commit(&fx, &two_ops(), false, None).await.unwrap();
+            let o = commit(&fx, &two_ops(), false, Some(&planned(&s, &two_ops()))).await.unwrap();
             assert!(o.applied);
         }
 
@@ -8053,7 +8075,7 @@ mod tests {
             assert_eq!((e.kind, &e.message), (ErrorKind::Invalid, &unavailable));
             let e = fx
                 .mgr
-                .structure_apply("w-meta", &items(), &two_ops(), false, None)
+                .structure_apply("w-meta", &items(), &two_ops(), false, Some(&approval(&["-".into()])))
                 .await
                 .unwrap_err();
             assert_eq!((e.kind, &e.message), (ErrorKind::Invalid, &unavailable));
@@ -8066,7 +8088,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(e.message, unavailable);
-            let e = commit(&fx, &two_ops(), false, None).await.unwrap_err();
+            let e = commit(&fx, &two_ops(), false, Some(&planned(&s, &two_ops()))).await.unwrap_err();
             assert_eq!((e.kind, &e.message), (ErrorKind::Invalid, &unavailable));
             assert!(s.applied().is_empty());
             assert!(slot_free(&fx));
@@ -8100,7 +8122,7 @@ mod tests {
                     .unwrap_err(),
             ];
             s.set(Apply::Lost);
-            made.push(commit(&fx, &two_ops(), false, None).await.unwrap_err());
+            made.push(commit(&fx, &two_ops(), false, Some(&planned(&s, &two_ops()))).await.unwrap_err());
             for e in &made {
                 for secret in ["items", "note", "db.internal", "admin_user", "payroll"] {
                     assert!(!e.message.contains(secret), "{}", e.message);
@@ -13661,7 +13683,7 @@ mod tests {
                 ("changes_preview", m.changes_preview(ws, &key, &changes).await.unwrap_err()),
                 ("changes_apply", m.changes_apply(ws, &key, &changes, true).await.unwrap_err()),
                 ("structure_preview", m.structure_preview(ws, &key, &ops).await.unwrap_err()),
-                ("structure_apply", m.structure_apply(ws, &key, &ops, true, None).await.unwrap_err()),
+                ("structure_apply", m.structure_apply(ws, &key, &ops, true, Some(&approved)).await.unwrap_err()),
                 ("table_action_preview", m.table_action_preview(ws, &key, &drop).await.unwrap_err()),
                 ("table_action_apply", m.table_action_apply(ws, &key, &drop, true, Some("srv/1"), Some(&approved)).await.unwrap_err()),
                 ("cell_value", m.cell_value(ws, &key, &row, "v").await.unwrap_err()),
