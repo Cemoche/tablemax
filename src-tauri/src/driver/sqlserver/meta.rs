@@ -18,14 +18,19 @@
 //!
 //! # Table identity (#791)
 //!
-//! `TableInfo::identity` is `<object_id>:<create_date>` of `sys.objects`, after the server
-//! identity of the session (`dml::bind_server`, #790; see `connect::SERVER_QUERY`). A table
-//! dropped and created again gets a new `create_date` even when SQL Server gives it the
-//! same `object_id` back. What it does not see: an `ALTER TABLE` (columns added, dropped or
-//! retyped) keeps both, as PostgreSQL's `oid` does; the commit's statements then fail on the
-//! server like any statement on a changed table. `create_date` is a `datetime` (steps of
-//! about 3 ms): a table dropped and created again with the same `object_id` within the same
-//! step is not told apart.
+//! `TableInfo::identity` is, after the server identity of the session (`dml::bind_server`,
+//! #790; see `connect::SERVER_QUERY`), `<object_id>:<sha256>` where the SHA-256 covers the
+//! table's `create_date` and its column list in `column_id` order (name, `user_type_id`,
+//! `max_length`, `precision`, `scale`, `is_nullable`, `collation_name`, `is_identity`,
+//! `is_computed`; [`COLUMNS_SIGNATURE`]), as MySQL / MariaDB do. A table dropped and created
+//! again gets a new `create_date` even when SQL Server gives it the same `object_id` back;
+//! an `ALTER TABLE` that adds, drops, retypes or renames a column (two columns swapped with
+//! `sp_rename`) changes the column list. `modify_date` is not used: it also moves when an
+//! index is created, which must not refuse a commit. What it does not see: a change that
+//! leaves every listed property as it was (a constraint, a default, a trigger, an index),
+//! and a table dropped and created again, identical, with the same `object_id` within the
+//! same `create_date` step (a `datetime`, about 3 ms). The column list is what the login
+//! may see (`sys.columns`), the same at both reads.
 
 use super::SqlServerSession;
 use super::browse::read;
@@ -40,23 +45,54 @@ use crate::driver::sql::{qualified, quote_ident};
 use crate::driver::{Dialect, ObjectKind, ObjectRef, RowCount, Session};
 use crate::error::{AppError, AppResult, ErrorKind};
 
-/// The table or view `@P1` in the schema `@P2`: id, schema, name, view flag, creation.
-pub(crate) const OBJECT_SQL: &str = "SET LOCK_TIMEOUT 5000; \
-     SELECT CONVERT(nvarchar(11), o.object_id), SCHEMA_NAME(o.schema_id), o.name, \
-     CONVERT(int, CASE o.type WHEN 'V' THEN 1 ELSE 0 END), \
-     CONVERT(nvarchar(30), o.create_date, 126) \
-     FROM sys.objects AS o \
-     WHERE o.schema_id = SCHEMA_ID(@P2) AND o.name = @P1 \
-     AND o.type IN ('U', 'V') AND o.is_ms_shipped = 0";
+/// The column list of the object `o` hashed into its identity (module docs), one text:
+/// each column as `<name length>:<name>|<user_type_id>|<max_length>|<precision>|<scale>|
+/// <is_nullable>|<collation>|<is_identity>|<is_computed>;`, in `column_id` order. Built with
+/// `FOR XML PATH` (no `STRING_AGG` before SQL Server 2017); `.value` gives back the text.
+macro_rules! columns_signature {
+    () => {
+        "ISNULL(CONVERT(nvarchar(max), (SELECT \
+         CONVERT(nvarchar(11), DATALENGTH(c.name) / 2) + N':' + c.name \
+         + N'|' + CONVERT(nvarchar(11), c.user_type_id) \
+         + N'|' + CONVERT(nvarchar(6), c.max_length) \
+         + N'|' + CONVERT(nvarchar(3), c.precision) \
+         + N'|' + CONVERT(nvarchar(3), c.scale) \
+         + N'|' + CONVERT(nvarchar(1), c.is_nullable) \
+         + N'|' + ISNULL(c.collation_name, N'') \
+         + N'|' + CONVERT(nvarchar(1), c.is_identity) \
+         + N'|' + CONVERT(nvarchar(1), c.is_computed) + N';' \
+         FROM sys.columns AS c WHERE c.object_id = o.object_id ORDER BY c.column_id \
+         FOR XML PATH(''), TYPE).value('.', 'nvarchar(max)')), N'')"
+    };
+}
+
+/// [`columns_signature!`] as a value, for the tests.
+#[cfg(test)]
+pub(crate) const COLUMNS_SIGNATURE: &str = columns_signature!();
+
+macro_rules! object_sql {
+    ($schema:literal) => {
+        concat!(
+            "SET LOCK_TIMEOUT 5000; \
+             SELECT CONVERT(nvarchar(11), o.object_id), SCHEMA_NAME(o.schema_id), o.name, \
+             CONVERT(int, CASE o.type WHEN 'V' THEN 1 ELSE 0 END), \
+             CONVERT(nvarchar(30), o.create_date, 126), ",
+            columns_signature!(),
+            " FROM sys.objects AS o \
+             WHERE o.schema_id = ",
+            $schema,
+            " AND o.name = @P1 \
+             AND o.type IN ('U', 'V') AND o.is_ms_shipped = 0"
+        )
+    };
+}
+
+/// The table or view `@P1` in the schema `@P2`: id, schema, name, view flag, creation,
+/// column signature (module docs, "Table identity").
+pub(crate) const OBJECT_SQL: &str = object_sql!("SCHEMA_ID(@P2)");
 
 /// [`OBJECT_SQL`] in the user's default schema.
-pub(crate) const OBJECT_DEFAULT_SCHEMA_SQL: &str = "SET LOCK_TIMEOUT 5000; \
-     SELECT CONVERT(nvarchar(11), o.object_id), SCHEMA_NAME(o.schema_id), o.name, \
-     CONVERT(int, CASE o.type WHEN 'V' THEN 1 ELSE 0 END), \
-     CONVERT(nvarchar(30), o.create_date, 126) \
-     FROM sys.objects AS o \
-     WHERE o.schema_id = SCHEMA_ID() AND o.name = @P1 \
-     AND o.type IN ('U', 'V') AND o.is_ms_shipped = 0";
+pub(crate) const OBJECT_DEFAULT_SCHEMA_SQL: &str = object_sql!("SCHEMA_ID()");
 
 macro_rules! columns_sql {
     ($generated:literal) => {
@@ -231,6 +267,8 @@ pub(crate) struct Resolved {
     pub name: String,
     pub kind: ObjectKind,
     pub created: String,
+    /// The column list ([`columns_signature!`]).
+    pub columns: String,
 }
 
 impl Resolved {
@@ -247,7 +285,27 @@ impl Resolved {
 
     /// The table's own part of its identity (module docs).
     pub fn identity(&self) -> String {
-        format!("{}:{}", self.object_id, self.created)
+        let hashed = dml::server_identity_of(&format!("{}\n{}", self.created, self.columns));
+        format!("{}:{hashed}", self.object_id)
+    }
+
+    /// The object of an [`OBJECT_SQL`] row.
+    pub(crate) fn from_row(row: &tiberius::Row) -> AppResult<Resolved> {
+        let object_id = text(row, 0)?;
+        // Bound again as `CONVERT(int, @P1)`: it must be the integer the server wrote.
+        object_id.parse::<i32>().map_err(|_| unexpected())?;
+        Ok(Resolved {
+            object_id,
+            schema: text(row, 1)?,
+            name: text(row, 2)?,
+            kind: if int(row, 3)? == 1 {
+                ObjectKind::View
+            } else {
+                ObjectKind::Table
+            },
+            created: text(row, 4)?,
+            columns: opt_text(row, 5)?.unwrap_or_default(),
+        })
     }
 }
 
@@ -273,20 +331,7 @@ pub(crate) async fn resolve(s: &SqlServerSession, obj: &ObjectRef) -> AppResult<
     let (sql, params) = object_statement(obj);
     let rows = read(s, sql, &params).await?;
     let row = rows.rows.first().ok_or_else(|| not_found(obj))?;
-    let object_id = text(row, 0)?;
-    // Bound again as `CONVERT(int, @P1)`: it must be the integer the server wrote.
-    object_id.parse::<i32>().map_err(|_| unexpected())?;
-    Ok(Resolved {
-        object_id,
-        schema: text(row, 1)?,
-        name: text(row, 2)?,
-        kind: if int(row, 3)? == 1 {
-            ObjectKind::View
-        } else {
-            ObjectKind::Table
-        },
-        created: text(row, 4)?,
-    })
+    Resolved::from_row(row)
 }
 
 /// A column's type as `sys.columns` and `sys.types` describe it.
@@ -946,7 +991,10 @@ mod tests {
             for l in literals {
                 assert!(
                     ["V", "U", "P", "PC", "FN", "IF", "TF", "FS", "FT", "MS_Description"]
-                        .contains(&l),
+                        .contains(&l)
+                        // The column signature's separators and its `FOR XML` text read.
+                        || (sql.contains(COLUMNS_SIGNATURE)
+                            && ["", ":", "|", ";", ".", "nvarchar(max)"].contains(&l)),
                     "{l} in {sql}"
                 );
             }
@@ -1277,7 +1325,37 @@ mod tests {
             name: "t".into(),
             kind,
             created: "2026-12-19T10:00:00.123".into(),
+            columns: "2:id|56|4|10|0|0||1|0;".into(),
         }
+    }
+
+    /// #791 / review of #944: the identity moves with the creation and with any change of
+    /// the column list (a rename swap, a retype), never with the object id alone.
+    #[test]
+    fn identity_hashes_creation_and_columns() {
+        let base = resolved(ObjectKind::Table);
+        let id = base.identity();
+        assert!(id.starts_with("245575913:"), "{id}");
+        assert_eq!(id.len(), "245575913:".len() + 64);
+        let changed = |f: &dyn Fn(&mut Resolved)| {
+            let mut r = base.clone();
+            f(&mut r);
+            r.identity()
+        };
+        assert_ne!(changed(&|r| r.created = "2026-12-19T10:00:00.127".into()), id);
+        assert_ne!(changed(&|r| r.columns = "2:id|56|4|10|0|1||1|0;".into()), id);
+        assert_ne!(changed(&|r| r.columns.clear()), id);
+        assert_eq!(changed(&|r| r.name = "other".into()), id, "the name is the guard's object");
+        // Every listed property is in the signature, in column order.
+        for part in [
+            "DATALENGTH(c.name)", "c.user_type_id", "c.max_length", "c.precision", "c.scale",
+            "c.is_nullable", "c.collation_name", "c.is_identity", "c.is_computed",
+            "ORDER BY c.column_id",
+        ] {
+            assert!(COLUMNS_SIGNATURE.contains(part), "{part}");
+        }
+        assert!(!OBJECT_SQL.contains("modify_date"));
+        assert!(OBJECT_SQL.contains(COLUMNS_SIGNATURE) && OBJECT_DEFAULT_SCHEMA_SQL.contains(COLUMNS_SIGNATURE));
     }
 
     #[test]
@@ -1308,13 +1386,14 @@ mod tests {
         );
         assert_eq!(info.row_key, Some(vec!["code".to_string()]));
         assert!(info.editable());
-        assert_eq!(info.identity.as_deref(), Some("srv/245575913:2026-12-19T10:00:00.123"));
+        let own = resolved(ObjectKind::Table).identity();
+        assert_eq!(info.identity, Some(format!("srv/{own}")));
         assert_eq!(info.object.schema.as_deref(), Some("s"));
         // A heap: no key.
         let heap = assemble(None, resolved(ObjectKind::Table), vec![col("n", false)], Vec::new(), Vec::new());
         assert_eq!(heap.row_key, None);
         assert!(!heap.editable());
-        assert_eq!(heap.identity.as_deref(), Some("/245575913:2026-12-19T10:00:00.123"));
+        assert_eq!(heap.identity, Some(format!("/{own}")));
         // A view is never editable.
         let view = assemble(None, resolved(ObjectKind::View), vec![col("n", false)], Vec::new(), Vec::new());
         assert!(!view.editable());

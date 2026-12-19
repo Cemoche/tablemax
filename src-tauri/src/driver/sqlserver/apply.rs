@@ -3,9 +3,11 @@
 //! The whole commit is ONE call on the session's connection (`conn.rs`): nothing else runs
 //! on it meanwhile (a grid page waits), and the session's canceller reaches it. In that call:
 //!
-//! 1. `SET NOCOUNT OFF; SET XACT_ABORT ON; SET LOCK_TIMEOUT <ms>; BEGIN TRANSACTION` as a
-//!    SQL batch (its `SET`s stay on the connection), after `SET DATEFORMAT ymd` when no grid
-//!    statement sent it yet. `NOCOUNT OFF`: every change reports its own count even when the
+//! 1. `SET NOCOUNT OFF; SET XACT_ABORT ON; SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+//!    SET LOCK_TIMEOUT <ms>; BEGIN TRANSACTION` as a SQL batch (its `SET`s stay on the
+//!    connection), after `SET DATEFORMAT ymd` when no grid statement sent it yet. The
+//!    isolation level is pinned: a session left in `SNAPSHOT` or `SERIALIZABLE` by an earlier
+//!    statement would change what the guard and the changes lock. `NOCOUNT OFF`: every change reports its own count even when the
 //!    login, the server's `user options` or an earlier SQL statement on the session turned
 //!    it on. `XACT_ABORT ON`: a run-time error, and an attention (cancel), roll the
 //!    transaction back on the server itself. `LOCK_TIMEOUT`: a change waits at most
@@ -18,13 +20,15 @@
 //!    10, as the SQL tab's single DML statement). `@@ROWCOUNT` is not used: what it reads
 //!    after a statement that fired a trigger is not documented. A trigger running
 //!    `SET NOCOUNT ON` sends no count of its own. An UPDATE / DELETE that touched no row is
-//!    probed in the same transaction (`dml::build_probe`): a row still there was skipped
-//!    (an INSTEAD OF trigger that did nothing: `dml::SKIPPED_ROW`), else it is stale.
+//!    probed in the same transaction (`dml::build_probe`): a row still there was skipped,
+//!    else it is stale. An INSTEAD OF trigger is not seen: SQL Server counts the rows the
+//!    statement handed to it, whatever the trigger did with them.
 //! 4. `COMMIT TRANSACTION`; on any failure `IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION` (the
 //!    transaction may already be gone: `XACT_ABORT`). Both end with `SET LOCK_TIMEOUT -1`,
 //!    so later grid pages wait for locks as before (cancellable).
 //!
-//! A cancel stops the call (`conn.rs`): between two steps the call rolls back itself; inside
+//! A cancel stops the call (`conn.rs`): between two steps (also after the last change,
+//! before `COMMIT`) the call rolls back itself; inside
 //! a step the attention interrupts it, and with `XACT_ABORT ON` the server rolls the
 //! transaction back; once the call is over, the rollback is sent again on the (still usable)
 //! connection. A rollback the server refused, or that could not be sent, closes the
@@ -39,21 +43,22 @@
 //! on the table) until the transaction ends, then its identity (`meta.rs`: `object_id` plus
 //! `create_date`) is read again:
 //!
-//! - `SELECT TOP (1) … WITH (REPEATABLEREAD)` reads one row: its shared row lock and the
-//!   intent-shared lock on the table above it are held until the transaction ends. Other
-//!   sessions can still read and write every other row; a write to that one row waits for
-//!   the commit.
-//! - When that read finds no row (an empty table, or every row hidden by row-level
-//!   security), nothing would be held: `SELECT TOP (1) … WITH (TABLOCK, HOLDLOCK)` takes a
-//!   shared lock on the whole table instead, held until the transaction ends. Other
-//!   sessions can read it; their writes wait for the commit. Two commits that both took it
-//!   and then both write deadlock: the server picks one, which fails (error 1205) and is
-//!   rolled back.
+//! - `SELECT TOP (1) … WITH (REPEATABLEREAD, READPAST)` reads one row that no other
+//!   transaction holds (`READPAST`: a locked first row does not make every commit wait
+//!   for it): its shared row lock and the intent-shared lock on the table above it are
+//!   held until the transaction ends. Other sessions can still read and write every other
+//!   row; a write to that one row waits for the commit.
+//! - When that read finds no row (an empty table, every row locked by others or hidden by
+//!   row-level security), nothing would be held: `SELECT TOP (1) … WITH (TABLOCK, UPDLOCK,
+//!   HOLDLOCK)` takes an exclusive lock on the whole table instead (SQL Server turns a
+//!   table-level `UPDLOCK` into `X`), held until the transaction ends. Two commits on an
+//!   empty table then wait for each other instead of deadlocking; meanwhile other sessions'
+//!   reads wait too, except under row versioning (`READ_COMMITTED_SNAPSHOT`).
 //!
-//! What it misses: an `ALTER TABLE` keeps the table's identity (see `meta.rs`): one done
-//! before the lock was taken passes, and the changes then fail on the server like any
-//! statement on a changed table. A table name that no longer resolves (error 208) is a
-//! table gone: `dml::TABLE_REPLACED`.
+//! What it misses: a change the identity does not cover (`meta.rs`, "Table identity": a
+//! constraint, a default, a trigger, an index) passes, and the statements then run against
+//! the table as it is now (a new constraint refuses them on the server). A table name that
+//! no longer resolves (error 208) is a table gone: `dml::TABLE_REPLACED`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -66,7 +71,7 @@ use crate::driver::cancel;
 use crate::driver::dml::{self, ApplyOutcome, TableGuard};
 use crate::driver::query::Statement;
 use crate::driver::sql::qualified;
-use crate::driver::{Dialect, ObjectKind, Session};
+use crate::driver::{Dialect, Session};
 use crate::error::AppResult;
 
 /// The SQL Server error of a name that does not resolve ("Invalid object name").
@@ -87,7 +92,8 @@ pub(crate) fn begin_sql(dates: bool, lock_timeout_secs: u64) -> String {
         String::new()
     };
     format!(
-        "{dates}SET NOCOUNT OFF; SET XACT_ABORT ON; SET LOCK_TIMEOUT {}; BEGIN TRANSACTION",
+        "{dates}SET NOCOUNT OFF; SET XACT_ABORT ON; SET TRANSACTION ISOLATION LEVEL READ COMMITTED; \
+         SET LOCK_TIMEOUT {}; BEGIN TRANSACTION",
         lock_timeout_secs.saturating_mul(1000)
     )
 }
@@ -99,8 +105,8 @@ pub fn guard_sql(guard: &TableGuard) -> (String, Vec<crate::driver::query::SqlPa
     let (object_sql, params) = meta::object_statement(&guard.object);
     let sql = format!(
         "DECLARE @tablemax_guard int; \
-         SELECT TOP (1) @tablemax_guard = 1 FROM {table} WITH (REPEATABLEREAD); \
-         IF @@ROWCOUNT = 0 SELECT TOP (1) @tablemax_guard = 1 FROM {table} WITH (TABLOCK, HOLDLOCK); \
+         SELECT TOP (1) @tablemax_guard = 1 FROM {table} WITH (REPEATABLEREAD, READPAST); \
+         IF @@ROWCOUNT = 0 SELECT TOP (1) @tablemax_guard = 1 FROM {table} WITH (TABLOCK, UPDLOCK, HOLDLOCK); \
          {object_sql}"
     );
     (sql, params)
@@ -141,18 +147,7 @@ fn found_identity(rows: &[tiberius::Row]) -> AppResult<Option<String>> {
     let Some(row) = rows.first() else {
         return Ok(None);
     };
-    let resolved = Resolved {
-        object_id: meta::text(row, 0)?,
-        schema: meta::text(row, 1)?,
-        name: meta::text(row, 2)?,
-        kind: if meta::int(row, 3)? == 1 {
-            ObjectKind::View
-        } else {
-            ObjectKind::Table
-        },
-        created: meta::text(row, 4)?,
-    };
-    Ok(Some(resolved.identity()))
+    Ok(Some(Resolved::from_row(row)?.identity()))
 }
 
 /// What the call shares with its caller.
@@ -266,6 +261,11 @@ pub(crate) async fn apply_checked(
                         return Ok(halt.into_result());
                     }
                 }
+                // A cancel during the last change: nothing is committed yet.
+                if this.is_requested() {
+                    rollback!();
+                    return Ok(Err(cancel::cancelled()));
+                }
                 p.stage.store(COMMIT, Ordering::SeqCst);
                 match split(batch(client, COMMIT_SQL).await)? {
                     Ok(()) => Ok(Ok(dml::applied(affected))),
@@ -340,7 +340,8 @@ mod tests {
     fn begin_sets_counts_abort_and_lock_bound() {
         assert_eq!(
             begin_sql(false, 30),
-            "SET NOCOUNT OFF; SET XACT_ABORT ON; SET LOCK_TIMEOUT 30000; BEGIN TRANSACTION"
+            "SET NOCOUNT OFF; SET XACT_ABORT ON; SET TRANSACTION ISOLATION LEVEL READ COMMITTED; \
+             SET LOCK_TIMEOUT 30000; BEGIN TRANSACTION"
         );
         assert!(begin_sql(true, 1).starts_with("SET DATEFORMAT ymd; SET NOCOUNT OFF;"));
         assert!(begin_sql(true, 1).contains("SET LOCK_TIMEOUT 1000;"));
@@ -358,8 +359,8 @@ mod tests {
             identity: "a/1:2".into(),
         };
         let (sql, params) = guard_sql(&guard);
-        assert!(sql.contains("FROM [s]]x].[t] WITH (REPEATABLEREAD)"), "{sql}");
-        assert!(sql.contains("FROM [s]]x].[t] WITH (TABLOCK, HOLDLOCK)"), "{sql}");
+        assert!(sql.contains("FROM [s]]x].[t] WITH (REPEATABLEREAD, READPAST)"), "{sql}");
+        assert!(sql.contains("FROM [s]]x].[t] WITH (TABLOCK, UPDLOCK, HOLDLOCK)"), "{sql}");
         assert!(sql.ends_with(meta::OBJECT_SQL), "{sql}");
         assert_eq!(
             params,
@@ -489,8 +490,42 @@ mod tests {
         assert_eq!(e.message, dml::TABLE_REPLACED);
         let got = script.finish().await;
         assert_eq!(got.len(), 3, "no change was sent");
-        assert!(sent(&got[1].1).contains("WITH (REPEATABLEREAD)"));
+        assert!(sent(&got[1].1).contains("WITH (REPEATABLEREAD, READPAST)"));
         assert!(sent(&got[2].1).contains(ROLLBACK_SQL));
+    }
+
+    /// Review of #944: a cancel that arrives while the last change runs ends before
+    /// `COMMIT`: rolled back, "cancelled", never an unknown outcome.
+    #[tokio::test]
+    async fn a_cancel_during_the_last_change_is_cancelled_not_unknown() {
+        use crate::driver::SessionBase;
+        use tokio::io::AsyncWriteExt;
+        let (session, mut server) = fake::session().await;
+        let canceller = session.canceller();
+        let serve = tokio::spawn(async move {
+            let mut got = Vec::new();
+            got.push(fake::read_message(&mut server).await.unwrap());
+            server.write_all(&fake::done_answer()).await.unwrap();
+            got.push(fake::read_message(&mut server).await.unwrap());
+            // The change answers after the cancel, within the call's grace.
+            tokio::time::sleep(std::time::Duration::from_millis(70)).await;
+            server.write_all(&fake::counts_answer(&[1])).await.unwrap();
+            got.push(fake::read_message(&mut server).await.unwrap());
+            server.write_all(&fake::done_answer()).await.unwrap();
+            got
+        });
+        let changes = [change("UPDATE a")];
+        let apply = session.apply(&changes, &[true]);
+        tokio::pin!(apply);
+        let cancel = async {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            canceller.cancel().await.unwrap();
+        };
+        let (out, ()) = tokio::join!(&mut apply, cancel);
+        assert_eq!(out.unwrap_err().kind, ErrorKind::Cancelled);
+        let got = serve.await.unwrap();
+        assert!(sent(&got[2].1).contains(ROLLBACK_SQL), "rolled back, no COMMIT");
+        assert!(!session.conn_is_lost());
     }
 
     #[tokio::test]
