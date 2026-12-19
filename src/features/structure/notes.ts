@@ -8,6 +8,7 @@ import { shownName } from "./shownText";
 export const MAX_NOTE_NAMES = 20;
 
 const c = strings.structureEdit.changes;
+const t = strings.tableActions.notes;
 
 /** The names of a note, shown, the first `MAX_NOTE_NAMES` listed and the rest counted. */
 function listedNames(names: unknown): string {
@@ -49,6 +50,20 @@ export function noteText(note: DdlNote): string {
       return c.notes.tableLocked(String(note.waits));
     case "tableRewrite":
       return c.notes.tableRewrite(String(note.reason), listedNames(note.names));
+    // Table actions (Task 11 / Task 16). `cascade` alone does not say which action: the dialog
+    // words it with `tableActionNoteText`; here it reads as the drop's, the wider one.
+    case "cascade":
+      return t.cascadeDrop;
+    case "autoIncrementReset":
+      return t.autoIncrementReset;
+    case "deleteTriggersSkipped":
+      return t.deleteTriggersSkipped;
+    case "deleteTriggersFire":
+      return t.deleteTriggersFire;
+    case "referencedBy":
+      return t.referencedBy(listedNames(note.tables));
+    case "viewsBroken":
+      return t.viewsBroken(listedNames(note.names));
     default:
       return c.notes.unknown(shownName(String((note as { kind: unknown }).kind)));
   }
@@ -60,4 +75,10 @@ export function noteText(note: DdlNote): string {
  */
 export function planRemarks(preview: StructurePreview): string[] {
   return [...(preview.transactional ? [c.allOrNothing] : []), ...preview.notes.map(noteText)];
+}
+
+/** A note of a truncate or drop preview in words: `cascade` says what it does for that action. */
+export function tableActionNoteText(note: DdlNote, action: "truncate" | "drop"): string {
+  if (note.kind === "cascade") return action === "truncate" ? t.cascadeTruncate : t.cascadeDrop;
+  return noteText(note);
 }
