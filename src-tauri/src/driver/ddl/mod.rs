@@ -254,6 +254,15 @@ pub enum DdlNote {
         sequence: String,
         type_name: String,
     },
+    /// PostgreSQL: the table has inheritance children or partitions, and the commit changes
+    /// columns (drops, adds, renames, type, nullability or default changes). `ALTER TABLE`
+    /// without `ONLY` makes the same change on every descendant table, at every level: a
+    /// dropped column goes from each child that only inherited it, a type change rewrites
+    /// each child. `tables` names the first [`postgres::CHILDREN_NAMED`] of them
+    /// (`schema.name`, ordered by schema then name), `count` is how many there are in all.
+    /// MySQL, MariaDB and SQLite have no table inheritance (a MySQL / MariaDB partition is
+    /// part of its table, not a table of its own), so only PostgreSQL emits it.
+    ChildrenAffected { tables: Vec<String>, count: u32 },
     /// Table actions (`table_action`), PostgreSQL: the user chose `CASCADE`. A drop also
     /// drops every object that depends on the table, recursively: views, foreign keys of
     /// other tables, inheritance children (the whole child table, not only its link to the
@@ -1037,6 +1046,10 @@ mod tests {
                 exclusion: false,
                 partitions: 3,
             },
+            DdlNote::ChildrenAffected {
+                tables: vec!["public.t_2026".into()],
+                count: 2,
+            },
             DdlNote::Cascade,
             DdlNote::AutoIncrementReset,
             DdlNote::DeleteTriggersSkipped,
@@ -1094,6 +1107,7 @@ mod tests {
                     "typeName": "integer"},
                 {"kind": "constraintDropped", "index": "t_a_key", "constraint": "t_a_key",
                     "exclusion": false, "partitions": 3},
+                {"kind": "childrenAffected", "tables": ["public.t_2026"], "count": 2},
                 {"kind": "cascade"},
                 {"kind": "autoIncrementReset"},
                 {"kind": "deleteTriggersSkipped"},
@@ -1183,6 +1197,10 @@ mod tests {
                 reason: RewriteReason::TypeChange,
                 names: vec!["a".into()],
             },
+            DdlNote::ChildrenAffected {
+                tables: vec!["public.t_2026".into()],
+                count: 2,
+            },
         ];
         let mut covered = std::collections::BTreeSet::new();
         for note in &notes {
@@ -1204,10 +1222,11 @@ mod tests {
                 DdlNote::DeleteTriggersFire => 13,
                 DdlNote::TableLocked { .. } => 14,
                 DdlNote::TableRewrite { .. } => 15,
+                DdlNote::ChildrenAffected { .. } => 16,
             };
             covered.insert(kind);
         }
-        assert_eq!(covered.len(), 16, "one note of each kind");
+        assert_eq!(covered.len(), 17, "one note of each kind");
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../../tests/fixtures/structure/ddl-notes.json"
         ))

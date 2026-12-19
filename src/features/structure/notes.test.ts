@@ -12,7 +12,7 @@ const notes = fixture as DdlNote[];
 
 describe("noteText", () => {
   it("covers every backend note kind", () => {
-    expect(notes.length).toBe(16);
+    expect(notes.length).toBe(17);
     expect(new Set(notes.map((n) => n.kind)).size).toBe(notes.length);
   });
 
@@ -25,5 +25,12 @@ describe("noteText", () => {
   it("names what a table-action note lists", () => {
     expect(noteText({ kind: "referencedBy", tables: ["child", "other"] })).toContain("child, other");
     expect(noteText({ kind: "viewsBroken", names: ["v1"] })).toContain("v1");
+  });
+
+  it("names the children a column change reaches and counts the rest", () => {
+    const text = noteText({ kind: "childrenAffected", tables: ["public.c1", "public.c2"], count: 5 });
+    expect(text).toContain("all 5 tables that inherit");
+    expect(text).toContain("public.c1, public.c2");
+    expect(text).toContain(c.notes.moreNames(3));
   });
 });
