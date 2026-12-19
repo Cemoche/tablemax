@@ -224,7 +224,12 @@ function TableDataView({
   // dialect alone; unknown: off). A boolean selector, so the object below is stable.
   const gridEditing = useWorkspaces((st) => gridEditingOf(st.workspaces.find((w) => w.id === workspaceId)));
   const sqlEditor = useWorkspaces((st) => st.workspaces.find((w) => w.id === workspaceId)?.capabilities?.sqlEditor);
-  const caps = useMemo(() => ({ gridEditing, sqlEditor }), [gridEditing, sqlEditor]);
+  // SQL Server generates identity values and refuses to update them: those cells stay read-only.
+  const identityReadOnly = dialect === "sqlServer";
+  const caps = useMemo(
+    () => ({ gridEditing, sqlEditor, identityReadOnly }),
+    [gridEditing, sqlEditor, identityReadOnly],
+  );
   const e = useTableEditing({ workspaceId, tabId, object, result: t.result, reload: t.reload, caps });
   const cancelFailure = usePendingChanges((st) => st.cancelFailures[tabId]);
   // The table's structure changed (a structure commit in this tab, or in another tab or pane
