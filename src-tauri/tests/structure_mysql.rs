@@ -752,7 +752,8 @@ async fn privilege_and_time_limit_refusals_say_so() {
         let show = fx.show("t").await;
         let ops = [add("n", "int", ColumnDefault::None)];
         // A user that reads the table but may not alter it.
-        let user = format!("{}_r", fx.db);
+        // MySQL user names stop at 32 characters.
+        let user: String = format!("r{}", fx.db.chars().rev().take(16).collect::<String>());
         let host_user = format!("'{user}'@'%'");
         fx.run(&format!("DROP USER IF EXISTS {host_user}")).await;
         fx.run(&format!("CREATE USER {host_user} IDENTIFIED BY 'tablemax'")).await;
