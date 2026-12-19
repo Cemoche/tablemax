@@ -88,6 +88,7 @@ pub fn run() {
             commands::schemas_list,
             commands::objects_list,
             commands::table_page,
+            commands::table_page_cancel,
             commands::table_count,
             commands::table_count_cancel,
             commands::filters_preview_sql,

@@ -313,6 +313,8 @@ struct Workspace {
     database_epoch: u64,
     /// The counts started with an id ([`SessionManager::table_count_with_id`]).
     counts: Counts,
+    /// The grid pages started with an id ([`SessionManager::table_page_with_id`]).
+    pages: Counts,
     /// PostgreSQL database chosen by `switch_database`. Kept apart from `config`
     /// (the saved connection's identity, which guards the keyring on reconnect) and
     /// applied to the browse connection and to every SQL session opened afterwards.
@@ -444,7 +446,8 @@ impl Drop for EndSwitch<'_> {
 /// How many ids [`Counts::cancelled_early`] keeps.
 const EARLY_CANCELS_KEPT: usize = 32;
 
-/// The running counts of a workspace that can be stopped, by id.
+/// The running browse reads of one kind (filtered counts, or grid pages) of a workspace
+/// that can be stopped, by id.
 #[derive(Default)]
 struct Counts {
     running: HashMap<String, Arc<CountCtl>>,
@@ -454,43 +457,122 @@ struct Counts {
     cancelled_early: VecDeque<String>,
 }
 
-/// Control flags of one count started with an id, installed in its workspace while it runs.
+/// Control flags of one count or page started with an id, installed in its workspace while
+/// it runs.
 #[derive(Default)]
 struct CountCtl {
-    /// The count's statement: the driver arms it only while the statement holds the
+    /// The read's statement: the driver arms it only while the statement holds the
     /// browse connection alone (`Session::query_cancellable`).
     cancel: StatementCancel,
-    /// The count returned.
+    /// The read returned.
     finished: AtomicBool,
-    /// A cancel loop is re-sending cancels for this count.
+    /// A cancel loop is re-sending cancels for this read.
     cancelling: AtomicBool,
+    /// The browse connection the statement runs on (pages): marked lost when a cancel is
+    /// not confirmed in time, so the next call rebuilds it
+    /// ([`SessionManager::table_page_cancel`]).
+    on: Mutex<Option<Arc<dyn Session>>>,
+}
+
+impl CountCtl {
+    fn set_on(&self, browse: &Arc<dyn Session>) {
+        *self.on.lock().unwrap_or_else(|e| e.into_inner()) = Some(browse.clone());
+    }
+
+    fn on(&self) -> Option<Arc<dyn Session>> {
+        self.on.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// The browse reads started with an id, each kind with ids of its own.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum IdRead {
+    /// [`SessionManager::table_count_with_id`].
+    Count,
+    /// [`SessionManager::table_page_with_id`].
+    Page,
+}
+
+impl IdRead {
+    fn of(self, ws: &mut Workspace) -> &mut Counts {
+        match self {
+            IdRead::Count => &mut ws.counts,
+            IdRead::Page => &mut ws.pages,
+        }
+    }
+
+    fn cancelled(self) -> AppError {
+        match self {
+            IdRead::Count => count_cancelled(),
+            IdRead::Page => page_cancelled(),
+        }
+    }
+
+    fn already_running(self) -> &'static str {
+        match self {
+            IdRead::Count => "a count with this id is already running",
+            IdRead::Page => "a page with this id is already running",
+        }
+    }
 }
 
 fn count_cancelled() -> AppError {
     AppError::new(ErrorKind::Cancelled, "count cancelled")
 }
 
-/// Marks the count finished and uninstalls its ctl (also on error, panic or drop).
+/// The message of a grid page stopped by [`SessionManager::table_page_cancel`] (#946).
+pub const PAGE_CANCELLED: &str = "page cancelled";
+
+fn page_cancelled() -> AppError {
+    AppError::new(ErrorKind::Cancelled, PAGE_CANCELLED)
+}
+
+/// Marks the count or page finished and uninstalls its ctl (also on error, panic or drop).
 struct EndCount<'a> {
     mgr: &'a SessionManager,
     workspace_id: &'a str,
     id: &'a str,
     ctl: Arc<CountCtl>,
+    kind: IdRead,
 }
 
 impl Drop for EndCount<'_> {
     fn drop(&mut self) {
         self.ctl.finished.store(true, SeqCst);
-        if let Some(ws) = self.mgr.state().workspaces.get_mut(self.workspace_id)
-            && ws
-                .counts
+        if let Some(ws) = self.mgr.state().workspaces.get_mut(self.workspace_id) {
+            let reads = self.kind.of(ws);
+            if reads
                 .running
                 .get(self.id)
                 .is_some_and(|c| Arc::ptr_eq(c, &self.ctl))
-        {
-            ws.counts.running.remove(self.id);
+            {
+                reads.running.remove(self.id);
+            }
         }
     }
+}
+
+/// The cancel loop of a count or page started with an id (see
+/// [`SessionManager::table_count_cancel`]): requests the cancel, then re-sends it until the
+/// read returns, for at most [`CANCEL_TIMEOUT`]. Never `Ok` while the read runs (#733): a
+/// call made while another one re-sends waits for that loop's outcome.
+async fn cancel_read(ctl: &CountCtl) -> AppResult<()> {
+    ctl.cancel.request();
+    if ctl.cancelling.swap(true, SeqCst) {
+        while ctl.cancelling.load(SeqCst) && !ctl.finished.load(SeqCst) {
+            tokio::time::sleep(POLL).await;
+        }
+        if !ctl.finished.load(SeqCst) {
+            return Err(AppError::new(ErrorKind::Connection, CANCEL_TIMED_OUT));
+        }
+        return Ok(());
+    }
+    // Frees the loop slot when the loop ends, so a later press re-sends.
+    let _end = EndCancelLoop(&ctl.cancelling);
+    resend_cancel(&ctl.finished, move || async move {
+        ctl.cancel.send().await.map(|_| ())
+    })
+    .await
 }
 
 /// Calls `send` (a cancel, when there is something to cancel) every
@@ -2092,6 +2174,7 @@ impl SessionManager {
                 switching: false,
                 database_epoch: 0,
                 counts: Counts::default(),
+                pages: Counts::default(),
                 database: None,
                 opened_database: info.database.clone(),
                 traffic,
@@ -3254,23 +3337,64 @@ impl SessionManager {
         workspace_id: &str,
         req: &PageRequest,
     ) -> AppResult<TablePage> {
+        self.table_page_with_id(workspace_id, req, None).await
+    }
+
+    /// [`Self::table_page_keyed`]; with a `page_id` (unique in the workspace while it
+    /// runs), [`Self::table_page_cancel`] can stop it (#946): it then fails with
+    /// `Cancelled` ([`PAGE_CANCELLED`]). A page whose id was cancelled before it started
+    /// fails with `Cancelled` at once; an id already running is `Invalid`.
+    pub async fn table_page_with_id(
+        &self,
+        workspace_id: &str,
+        req: &PageRequest,
+        page_id: Option<&str>,
+    ) -> AppResult<TablePage> {
+        let ctl = match page_id {
+            Some(id) => Some(self.begin_read(workspace_id, IdRead::Page, id)?),
+            None => None,
+        };
+        let _end = page_id.zip(ctl.clone()).map(|(id, ctl)| EndCount {
+            mgr: self,
+            workspace_id,
+            id,
+            ctl,
+            kind: IdRead::Page,
+        });
+        let ctl = ctl.as_deref();
         // The metadata of the database the page is read from (#542).
         let epoch = self.database_epoch(workspace_id)?;
         let info = self.table_info(workspace_id, &req.object).await?;
-        self.on_browse_at(workspace_id, epoch, |browse| {
-            let info = info.clone();
-            async move {
-                let d = browse.dialect();
-                let stmt = build_page(d, &info, req)?;
-                // Just before the rows: a table replaced in between gives rows of the new
-                // table under the old identity, which a commit refuses, never the reverse.
-                let identity = browse.table_identity(&info.object).await?;
-                let mut page = split_row_ids(d, &info, browse.query(&stmt).await?);
-                page.table_identity = identity;
-                Ok(page)
+        let out = self
+            .on_browse_at(workspace_id, epoch, |browse| {
+                let info = info.clone();
+                async move {
+                    let d = browse.dialect();
+                    let stmt = build_page(d, &info, req)?;
+                    // Just before the rows: a table replaced in between gives rows of the
+                    // new table under the old identity, which a commit refuses, never the
+                    // reverse.
+                    let identity = browse.table_identity(&info.object).await?;
+                    let rs = match ctl {
+                        Some(ctl) => {
+                            ctl.set_on(&browse);
+                            browse.query_cancellable(&stmt, &ctl.cancel).await?
+                        }
+                        None => browse.query(&stmt).await?,
+                    };
+                    let mut page = split_row_ids(d, &info, rs);
+                    page.table_identity = identity;
+                    Ok(page)
+                }
+            })
+            .await;
+        match out {
+            // The driver's own text ("query cancelled") for one the user stopped.
+            Err(e) if e.kind == ErrorKind::Cancelled && ctl.is_some_and(|c| c.cancel.is_requested()) => {
+                Err(page_cancelled())
             }
-        })
-        .await
+            other => other,
+        }
     }
 
     /// Rows of a table or view, `exact_threshold` being the user's exact count threshold
@@ -3304,7 +3428,7 @@ impl SessionManager {
         count_id: Option<&str>,
     ) -> AppResult<RowCount> {
         let ctl = match count_id {
-            Some(id) => Some(self.begin_count(workspace_id, id)?),
+            Some(id) => Some(self.begin_read(workspace_id, IdRead::Count, id)?),
             None => None,
         };
         let _end = count_id.zip(ctl.clone()).map(|(id, ctl)| EndCount {
@@ -3312,6 +3436,7 @@ impl SessionManager {
             workspace_id,
             id,
             ctl,
+            kind: IdRead::Count,
         });
         let ctl = ctl.as_deref();
         if filters.is_empty() {
@@ -3343,26 +3468,24 @@ impl SessionManager {
         .await
     }
 
-    /// Installs the ctl of count `id` in the workspace (see [`Self::table_count_with_id`]).
-    fn begin_count(&self, workspace_id: &str, id: &str) -> AppResult<Arc<CountCtl>> {
+    /// Installs the ctl of count or page `id` in the workspace (see
+    /// [`Self::table_count_with_id`], [`Self::table_page_with_id`]).
+    fn begin_read(&self, workspace_id: &str, kind: IdRead, id: &str) -> AppResult<Arc<CountCtl>> {
         let mut st = self.state();
-        let counts = &mut st
-            .workspaces
-            .get_mut(workspace_id)
-            .ok_or_else(|| workspace_not_found(workspace_id))?
-            .counts;
-        if let Some(at) = counts.cancelled_early.iter().position(|c| c == id) {
-            counts.cancelled_early.remove(at);
-            return Err(count_cancelled());
+        let reads = kind.of(
+            st.workspaces
+                .get_mut(workspace_id)
+                .ok_or_else(|| workspace_not_found(workspace_id))?,
+        );
+        if let Some(at) = reads.cancelled_early.iter().position(|c| c == id) {
+            reads.cancelled_early.remove(at);
+            return Err(kind.cancelled());
         }
-        if counts.running.contains_key(id) {
-            return Err(AppError::new(
-                ErrorKind::Invalid,
-                "a count with this id is already running",
-            ));
+        if reads.running.contains_key(id) {
+            return Err(AppError::new(ErrorKind::Invalid, kind.already_running()));
         }
         let ctl = Arc::new(CountCtl::default());
-        counts.running.insert(id.to_string(), ctl.clone());
+        reads.running.insert(id.to_string(), ctl.clone());
         Ok(ctl)
     }
 
@@ -3378,45 +3501,64 @@ impl SessionManager {
     /// commit; it stops once it gets the connection). An id that is not running is
     /// remembered (the cancel may have overtaken its count) and `Ok`.
     pub async fn table_count_cancel(&self, workspace_id: &str, count_id: &str) -> AppResult<()> {
-        let ctl = {
-            let mut st = self.state();
-            let counts = &mut st
-                .workspaces
-                .get_mut(workspace_id)
-                .ok_or_else(|| workspace_not_found(workspace_id))?
-                .counts;
-            match counts.running.get(count_id) {
-                Some(ctl) => ctl.clone(),
-                None => {
-                    if !counts.cancelled_early.iter().any(|c| c == count_id) {
-                        if counts.cancelled_early.len() == EARLY_CANCELS_KEPT {
-                            counts.cancelled_early.pop_front();
-                        }
-                        counts.cancelled_early.push_back(count_id.to_string());
-                    }
-                    return Ok(());
-                }
-            }
-        };
-        ctl.cancel.request();
-        if ctl.cancelling.swap(true, SeqCst) {
-            // Another loop is already re-sending for this count: wait for its outcome,
-            // never `Ok` while the count runs (#733).
-            while ctl.cancelling.load(SeqCst) && !ctl.finished.load(SeqCst) {
-                tokio::time::sleep(POLL).await;
-            }
-            if !ctl.finished.load(SeqCst) {
-                return Err(AppError::new(ErrorKind::Connection, CANCEL_TIMED_OUT));
-            }
+        let Some(ctl) = self.running_read(workspace_id, IdRead::Count, count_id)? else {
             return Ok(());
+        };
+        cancel_read(&ctl).await
+    }
+
+    /// Stops the grid page started with `page_id` ([`Self::table_page_with_id`], #946), as
+    /// [`Self::table_count_cancel`] stops a count: the page does not start its statement,
+    /// or the statement is interrupted by the engine's own mechanism (PostgreSQL cancel
+    /// request, MySQL / MariaDB `KILL QUERY` of the browse connection's thread, SQLite
+    /// interrupt, SQL Server attention), armed only while that statement holds the browse
+    /// connection alone, so a commit it waited behind or the next page is never hit, and
+    /// never sent once it returned. The page fails with `Cancelled`. When the server
+    /// confirms (the statement comes back), the browse connection is kept. When the page
+    /// still holds the connection at [`CANCEL_TIMEOUT`], the cancel was not carried out:
+    /// that connection is marked lost, so the next call rebuilds it instead of queuing
+    /// behind the page, and the error is Connection [`CANCEL_TIMED_OUT`] (or the
+    /// canceller's own). An id that is not running is remembered and `Ok`.
+    pub async fn table_page_cancel(&self, workspace_id: &str, page_id: &str) -> AppResult<()> {
+        let Some(ctl) = self.running_read(workspace_id, IdRead::Page, page_id)? else {
+            return Ok(());
+        };
+        let out = cancel_read(&ctl).await;
+        if out.is_err()
+            && !ctl.finished.load(SeqCst)
+            && ctl.cancel.is_armed()
+            && let Some(browse) = ctl.on()
+        {
+            let browse: &dyn SessionBase = &*browse;
+            self.mark_browse_lost(workspace_id, browse);
         }
-        let ctl = &*ctl;
-        // Frees the loop slot when the loop ends, so a later press re-sends.
-        let _end = EndCancelLoop(&ctl.cancelling);
-        resend_cancel(&ctl.finished, move || async move {
-            ctl.cancel.send().await.map(|_| ())
-        })
-        .await
+        out
+    }
+
+    /// The ctl of the read `id` of `kind` while it runs; else the id is remembered as
+    /// cancelled early (the cancel may have overtaken its read) and `None`.
+    fn running_read(
+        &self,
+        workspace_id: &str,
+        kind: IdRead,
+        id: &str,
+    ) -> AppResult<Option<Arc<CountCtl>>> {
+        let mut st = self.state();
+        let reads = kind.of(
+            st.workspaces
+                .get_mut(workspace_id)
+                .ok_or_else(|| workspace_not_found(workspace_id))?,
+        );
+        if let Some(ctl) = reads.running.get(id) {
+            return Ok(Some(ctl.clone()));
+        }
+        if !reads.cancelled_early.iter().any(|c| c == id) {
+            if reads.cancelled_early.len() == EARLY_CANCELS_KEPT {
+                reads.cancelled_early.pop_front();
+            }
+            reads.cancelled_early.push_back(id.to_string());
+        }
+        Ok(None)
     }
 
     /// The WHERE clause the grid's page uses for `filters` joined by `combine`, with its
@@ -6699,6 +6841,89 @@ mod tests {
         assert!(tries.load(SeqCst) > 1, "re-sent until the deadline");
     }
 
+    /// A page whose cancel the server never carries out (#946): at the deadline the browse
+    /// connection it holds is marked lost (the next call rebuilds it); a page that ends
+    /// while the cancel is re-sent leaves it alone, and so does a page on a connection that
+    /// is no longer the workspace's.
+    #[tokio::test]
+    async fn page_cancel_not_confirmed_marks_the_browse_connection_lost() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await.workspace_id;
+        let browse = fx.mgr.browse(&ws).await.unwrap();
+        let page = |id: &str, on: Option<&Arc<dyn Session>>| {
+            let ctl = Arc::new(CountCtl::default());
+            ctl.cancel
+                .arm(Arc::new(CountingCanceller(Arc::new(AtomicUsize::new(0)), Duration::ZERO)))
+                .unwrap();
+            if let Some(on) = on {
+                ctl.set_on(on);
+            }
+            fx.mgr
+                .state()
+                .workspaces
+                .get_mut(&ws)
+                .unwrap()
+                .pages
+                .running
+                .insert(id.to_string(), ctl.clone());
+            ctl
+        };
+        let lost = || fx.mgr.state().workspaces[&ws].browse_lost;
+        tokio::time::pause();
+
+        // Ends while the cancel is re-sent: Ok, the connection is kept.
+        let ctl = page("ends", Some(&browse));
+        let ends = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            ctl.cancel.disarm().await;
+            ctl.finished.store(true, SeqCst);
+        };
+        let (out, ()) = tokio::join!(fx.mgr.table_page_cancel(&ws, "ends"), ends);
+        out.unwrap();
+        assert!(!lost());
+
+        // On a connection that is not the workspace's any more: nothing to mark.
+        let other: Arc<dyn Session> = Arc::new(StubbornSession {
+            delay: Duration::ZERO,
+            cancel_delay: Duration::ZERO,
+            cancels: Arc::new(AtomicUsize::new(0)),
+            running: tokio::sync::Mutex::new(()),
+        });
+        page("elsewhere", Some(&other));
+        let e = fx.mgr.table_page_cancel(&ws, "elsewhere").await.unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Connection, CANCEL_TIMED_OUT));
+        assert!(!lost());
+
+        // Still holding the browse connection at the deadline: marked lost.
+        page("stuck", Some(&browse));
+        let e = fx.mgr.table_page_cancel(&ws, "stuck").await.unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Connection, CANCEL_TIMED_OUT));
+        assert!(lost());
+    }
+
+    /// Page and count ids are apart: a cancel of one kind never reaches the other.
+    #[tokio::test]
+    async fn page_and_count_ids_are_apart() {
+        let fx = fixture();
+        let ws = sqlite_ws(&fx).await.workspace_id;
+        let count = fake_running_count(
+            &fx,
+            &ws,
+            "x",
+            Arc::new(CountingCanceller(Arc::new(AtomicUsize::new(0)), Duration::ZERO)),
+        );
+        // No page "x" runs: remembered as a page cancelled early, the count untouched.
+        fx.mgr.table_page_cancel(&ws, "x").await.unwrap();
+        assert!(!count.cancel.is_requested());
+        let refused = |r: AppResult<Arc<CountCtl>>| r.err().expect("refused");
+        let e = refused(fx.mgr.begin_read(&ws, IdRead::Page, "x"));
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Cancelled, PAGE_CANCELLED));
+        // Forgotten once used.
+        assert!(fx.mgr.begin_read(&ws, IdRead::Page, "x").is_ok());
+        let e = refused(fx.mgr.begin_read(&ws, IdRead::Page, "x"));
+        assert_eq!(e.kind, ErrorKind::Invalid);
+    }
+
     /// One commit per workspace: a second one is refused while the first runs, and the
     /// refused call leaves the running commit's ctl in place (still cancellable).
     #[tokio::test]
@@ -9745,6 +9970,7 @@ mod tests {
                 switching: false,
                 database_epoch: 0,
                 counts: Counts::default(),
+                pages: Counts::default(),
                 database: None,
                 opened_database: None,
                 traffic: Default::default(),
@@ -10375,6 +10601,7 @@ mod tests {
                 switching: false,
                 database_epoch: 0,
                 counts: Counts::default(),
+                pages: Counts::default(),
                 database: None,
                 opened_database: None,
                 traffic: Default::default(),
@@ -10579,6 +10806,7 @@ mod tests {
                 switching: false,
                 database_epoch: 0,
                 counts: Counts::default(),
+                pages: Counts::default(),
                 database: None,
                 opened_database: None,
                 traffic: Default::default(),
@@ -10756,6 +10984,7 @@ mod tests {
                 switching: false,
                 database_epoch: 0,
                 counts: Counts::default(),
+                pages: Counts::default(),
                 database: None,
                 opened_database: None,
                 traffic: Default::default(),
@@ -12986,6 +13215,7 @@ mod tests {
             switching: false,
             database_epoch: 0,
             counts: Counts::default(),
+            pages: Counts::default(),
             database: None,
             opened_database: None,
             traffic,

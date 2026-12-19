@@ -291,13 +291,29 @@ pub async fn objects_list(
         .await
 }
 
+/// With a `page_id`, `table_page_cancel` can stop the page (#946).
 #[tauri::command]
 pub async fn table_page(
     state: State<'_, SessionManager>,
     workspace_id: String,
     request: PageRequest,
+    page_id: Option<String>,
 ) -> AppResult<TablePage> {
-    state.table_page_keyed(&workspace_id, &request).await
+    state
+        .table_page_with_id(&workspace_id, &request, page_id.as_deref())
+        .await
+}
+
+/// Stops the page started with `page_id` (`table_page`): it fails with `Cancelled`. The
+/// browse connection is kept when the server confirms, rebuilt by the next call when not.
+/// `Ok` when no such page runs.
+#[tauri::command]
+pub async fn table_page_cancel(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    page_id: String,
+) -> AppResult<()> {
+    state.table_page_cancel(&workspace_id, &page_id).await
 }
 
 /// `filters` may be omitted (no filter), `combine` too (AND). The exact count threshold
