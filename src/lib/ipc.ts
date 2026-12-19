@@ -415,17 +415,52 @@ export const structureApply = (
   approved: StructurePreview,
 ) => invoke<StructureOutcome>("structure_apply", { workspaceId, tab: { database, target }, object, ops, confirmed, approved });
 
-/** The exact SQL that truncating or dropping the table would run; never executed. */
-export const tableActionPreview = (workspaceId: string, object: ObjectRef, action: TableAction) =>
-  invoke<StructurePreview>("table_action_preview", { workspaceId, object, action });
-
-/** Truncates or drops the table; rejects like `structureApply`. */
-export const tableActionApply = (
+/**
+ * The exact SQL that truncating or dropping the table would run, planned on the table read
+ * from the database now (a view is refused); never executed. Rejects with invalid for a
+ * view, a system table or an option the engine does not have, or (#725, #768) when the workspace
+ * is no longer on `database` / reaches another `target` than the table tab was opened on (or,
+ * from the sidebar, the workspace's `database` and `target` read when the dialog opened, not at
+ * confirm time). `tableActionApply` sends the same values and is refused the same way, right
+ * before the statement.
+ */
+export const tableActionPreview = (
   workspaceId: string,
+  database: string | null,
+  target: string | null,
   object: ObjectRef,
   action: TableAction,
-  confirmed = false,
-) => invoke<StructureOutcome>("table_action_apply", { workspaceId, object, action, confirmed });
+) => invoke<StructurePreview>("table_action_preview", { workspaceId, tab: { database, target }, object, action });
+
+/**
+ * Truncates or drops the table; rejects like `structureApply`. `approved` (the whole
+ * `tableActionPreview()` result the dialog showed) is required, confirmed or not: when the
+ * plan made now differs in any field, nothing runs (invalid, `isStructureChanged`).
+ * connectionLost / connection: outcome unknown, the table may or may not have changed.
+ *
+ * `identity`: the `TableInfo.identity` the tab read, as for `changesApply` (required: null is
+ * rejected, `isTableNotIdentified`). Rejects with invalid, nothing run, when the table was
+ * dropped and created again since (`isTableReplaced`) or the connection reaches another server
+ * (`isServerChanged`) (#791, #790), before the safe mode question.
+ */
+export const tableActionApply = (
+  workspaceId: string,
+  database: string | null,
+  target: string | null,
+  object: ObjectRef,
+  action: TableAction,
+  confirmed: boolean,
+  identity: string | null,
+  approved: StructurePreview,
+) => invoke<StructureOutcome>("table_action_apply", {
+    workspaceId,
+    tab: { database, target },
+    object,
+    action,
+    confirmed,
+    identity,
+    approved,
+  });
 
 // ---- end of structure editing
 

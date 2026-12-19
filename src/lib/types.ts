@@ -738,7 +738,24 @@ export type DdlNote =
    * (type affinity), and a value a STRICT type cannot store fails the commit. */
   | { kind: "valuesConverted"; columns: string[] }
   /** The index of a UNIQUE (or EXCLUDE) constraint is dropped with its constraint (PostgreSQL DROP CONSTRAINT), and its copy on each of `partitions` partitions of a partitioned table (0: none). */
-  | { kind: "constraintDropped"; index: string; constraint: string; exclusion: boolean; partitions: number };
+  | { kind: "constraintDropped"; index: string; constraint: string; exclusion: boolean; partitions: number }
+  /** Table actions, PostgreSQL: CASCADE chosen. Drop: also drops every object that depends on the
+   * table, recursively (views, foreign keys of other tables, inheritance children, columns typed
+   * with its row type ...). Truncate: also empties every table that references it, transitively.
+   * The preview names none of them. */
+  | { kind: "cascade" }
+  /** Table actions, MySQL / MariaDB: TRUNCATE resets AUTO_INCREMENT to its start value. */
+  | { kind: "autoIncrementReset" }
+  /** Table actions, PostgreSQL and MySQL / MariaDB: TRUNCATE runs no ON DELETE trigger. */
+  | { kind: "deleteTriggersSkipped" }
+  /** Table actions, SQLite: foreign keys of these tables reference it (their ON DELETE actions
+   * apply when foreign keys are enforced; otherwise their rows are left orphaned). */
+  | { kind: "referencedBy"; tables: string[] }
+  /** Table actions, SQLite drop: these views name the table and fail once it is gone. */
+  | { kind: "viewsBroken"; names: string[] }
+  /** Table actions, SQLite truncate: DELETE FROM fires the table's DELETE triggers (TRUNCATE elsewhere
+   * does not) and applies ON DELETE actions of referencing foreign keys. Shown for every SQLite truncate. */
+  | { kind: "deleteTriggersFire" };
 
 /** The exact SQL a structure commit runs (never executed by the preview). */
 export interface StructurePreview {

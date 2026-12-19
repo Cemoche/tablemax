@@ -1,6 +1,13 @@
 import { beforeEach, expect, test, vi } from "vitest";
-import { changesApply, changesPreview, structureApply, structurePreview } from "./ipc";
-import type { AlterOp, RowChange, StructurePreview } from "./types";
+import {
+  changesApply,
+  changesPreview,
+  structureApply,
+  structurePreview,
+  tableActionApply,
+  tableActionPreview,
+} from "./ipc";
+import type { AlterOp, RowChange, StructurePreview, TableAction } from "./types";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke, Channel: class {} }));
@@ -36,5 +43,20 @@ test("the commit and preview commands always send the tab's database and target"
       ["structure_apply", { workspaceId: "w1", tab: { database, target }, object, ops, confirmed: false, approved }],
     ]);
     for (const [, args] of invoke.mock.calls) expect(Object.keys(args.tab).sort()).toEqual(["database", "target"]);
+  }
+});
+
+// #725: the destructive table actions carry the database too, on the preview and on the apply.
+test("the truncate / drop commands always send the database the dialog opened on", async () => {
+  const action: TableAction = { kind: "drop", cascade: false };
+  for (const database of ["app", null]) {
+    invoke.mockClear();
+    await tableActionPreview("w1", database, "t1", object, action);
+    await tableActionApply("w1", database, "t1", object, action, true, "srv/1", approved);
+    const tab = { database, target: "t1" };
+    expect(invoke.mock.calls).toEqual([
+      ["table_action_preview", { workspaceId: "w1", tab, object, action }],
+      ["table_action_apply", { workspaceId: "w1", tab, object, action, confirmed: true, identity: "srv/1", approved }],
+    ]);
   }
 });

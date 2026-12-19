@@ -12,7 +12,7 @@ use tauri_plugin_dialog::DialogExt;
 use crate::boards::{Board, BoardSaveOutcome, BoardSummary};
 use crate::driver::accounts::{AccountDetail, AccountList, AccountRef};
 use crate::driver::catalog::{Catalog, DbRoutine};
-use crate::driver::ddl::{AlterOp, StructureOutcome, StructurePreview};
+use crate::driver::ddl::{AlterOp, StructureOutcome, StructurePreview, TableAction};
 use crate::driver::dml::{ApplyOutcome, RowChange, RowKey};
 use crate::driver::graph::SchemaGraph;
 use crate::driver::keyvalue::{DbKeyspace, KeyInfo, KeyScan, KeyScanPage};
@@ -749,6 +749,62 @@ pub async fn structure_apply(
             &object,
             &ops,
             confirmed,
+            approved.as_ref(),
+        )
+        .await
+}
+
+/// The exact SQL that truncating or dropping the table would run now, planned by the
+/// backend from the table's name as the database reports it; never executed. `Invalid` for
+/// a view, a system table or an option the engine does not have.
+#[tauri::command]
+pub async fn table_action_preview(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    tab: TabPlace,
+    object: ObjectRef,
+    action: TableAction,
+) -> AppResult<StructurePreview> {
+    state
+        .table_action_preview_on(&workspace_id, &tab, &object, &action)
+        .await
+}
+
+/// Truncates or drops the table on the browse connection. `approved`: the preview the
+/// dialog showed (`table_action_preview`, sent back whole), required: when the preview
+/// planned now differs in any field, `Invalid` (`manager::STRUCTURE_CHANGED`) and nothing
+/// runs. Without `confirmed`, refused with `ConfirmationRequired` on a connection whose safe
+/// mode wants writes confirmed (nothing read or run). `Invalid` while another commit of the
+/// workspace runs or while it reconnects; cancelled by `changes_cancel`. `tab`: where the
+/// table tab (or the sidebar, when the dialog opened) was; nothing is read or run when the
+/// workspace is on another database or reaches another target (#725, #768), preview and
+/// apply alike. `identity`: the `TableInfo.identity` the tab read, required (`Invalid`
+/// `manager::TABLE_NOT_IDENTIFIED`); `Invalid` (`dml::TABLE_REPLACED`, or
+/// `dml::DATABASE_STRUCTURE_CHANGED` on SQLite) when the table is no longer that one, dropped
+/// and created again included, and (`dml::SERVER_CHANGED`) when the connection reaches another
+/// server than the one it was read on (#791, #790), as for `changes_apply`; checked before the
+/// safe mode question and again against the table the plan is made from.
+// The wire arguments are flat, like `changes_apply`'s.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn table_action_apply(
+    state: State<'_, SessionManager>,
+    workspace_id: String,
+    tab: TabPlace,
+    object: ObjectRef,
+    action: TableAction,
+    confirmed: bool,
+    identity: Option<String>,
+    approved: Option<StructurePreview>,
+) -> AppResult<StructureOutcome> {
+    state
+        .table_action_apply_on(
+            &workspace_id,
+            &tab,
+            &object,
+            &action,
+            confirmed,
+            identity.as_deref(),
             approved.as_ref(),
         )
         .await
