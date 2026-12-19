@@ -605,7 +605,7 @@ pub(crate) async fn open(
     watch.logged_in();
     let tls = negotiated_tls(ctx.mode, watch.server_encryption());
     let (server, identity) = set_up(&mut client).await?;
-    Ok(SqlServerSession::new(client, server, tls).with_server_identity(identity))
+    Ok(SqlServerSession::new(client, watch, server, tls).with_server_identity(identity))
 }
 
 /// What a login in `mode` negotiated, given the server's pre-login encryption flag (#612).

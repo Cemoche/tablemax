@@ -16,6 +16,10 @@
 //!
 //! Once logged in the stream is passed through unchanged. A refusal is an I/O error for
 //! tiberius; the connect code reads the [`Watch`] to say why (`errors::connect_error`).
+//!
+//! For the whole session the [`Watch`] also says whether a write is in progress (bytes
+//! written and not flushed yet, [`Watch::sending`]): a cancel waits for the request to be
+//! on the wire before it abandons the call (`conn.rs`, spec decision 11).
 
 use std::io;
 use std::pin::Pin;
@@ -88,6 +92,8 @@ pub(crate) struct Watch {
     received: AtomicU64,
     refusal: AtomicU8,
     server_encryption: AtomicU8,
+    /// Bytes were written and not flushed yet.
+    writing: AtomicBool,
 }
 
 impl Default for Watch {
@@ -97,6 +103,7 @@ impl Default for Watch {
             received: AtomicU64::new(0),
             refusal: AtomicU8::new(0),
             server_encryption: AtomicU8::new(UNKNOWN),
+            writing: AtomicBool::new(false),
         }
     }
 }
@@ -105,6 +112,12 @@ impl Watch {
     /// The login is done: from now on the stream is passed through.
     pub(crate) fn logged_in(&self) {
         self.logged_in.store(true, Ordering::SeqCst);
+    }
+
+    /// A write is in progress: bytes were handed to the stream and not flushed yet. tiberius
+    /// flushes after each packet it sends, so a call waiting for its answer is not sending.
+    pub(crate) fn sending(&self) -> bool {
+        self.writing.load(Ordering::SeqCst)
     }
 
     /// Why the guard stopped the login, if it did.
@@ -269,7 +282,11 @@ impl AsyncWrite for Guarded {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+        let this = self.get_mut();
+        if !buf.is_empty() {
+            this.watch.writing.store(true, Ordering::SeqCst);
+        }
+        Pin::new(&mut this.inner).poll_write(cx, buf)
     }
 
     fn poll_write_vectored(
@@ -277,7 +294,11 @@ impl AsyncWrite for Guarded {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+        let this = self.get_mut();
+        if bufs.iter().any(|b| !b.is_empty()) {
+            this.watch.writing.store(true, Ordering::SeqCst);
+        }
+        Pin::new(&mut this.inner).poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -285,7 +306,12 @@ impl AsyncWrite for Guarded {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+        let this = self.get_mut();
+        let flushed = ready!(Pin::new(&mut this.inner).poll_flush(cx));
+        if flushed.is_ok() {
+            this.watch.writing.store(false, Ordering::SeqCst);
+        }
+        Poll::Ready(flushed)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -296,6 +322,7 @@ impl AsyncWrite for Guarded {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// A pre-login answer (packet type 4, one packet) with `encryption` as its flag.
@@ -413,6 +440,37 @@ pub(crate) mod tests {
         writer.await.unwrap();
         assert_eq!(watch.refusal(), None);
         assert_eq!(watch.received(), 0);
+    }
+
+    #[tokio::test]
+    async fn sending_lasts_from_a_write_to_its_flush() {
+        let (client, mut far) = tokio::io::duplex(64);
+        let watch = Arc::new(Watch::default());
+        let mut guarded = Guarded::new(Box::new(client), watch.clone());
+        assert!(!watch.sending());
+        guarded.write_all(&[]).await.unwrap();
+        assert!(!watch.sending(), "an empty write sends nothing");
+        guarded.write_all(&[1, 2, 3]).await.unwrap();
+        assert!(watch.sending());
+        guarded.flush().await.unwrap();
+        assert!(!watch.sending());
+        // A write the other end does not read yet is still in progress.
+        let big = vec![9u8; 200];
+        let write = async {
+            guarded.write_all(&big).await.unwrap();
+            guarded.flush().await.unwrap();
+        };
+        tokio::pin!(write);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut write)
+                .await
+                .is_err()
+        );
+        assert!(watch.sending());
+        let mut sink = vec![0u8; 203];
+        let (_, read) = tokio::join!(&mut write, far.read_exact(&mut sink));
+        read.unwrap();
+        assert!(!watch.sending());
     }
 
     #[test]

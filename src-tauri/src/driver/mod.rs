@@ -194,7 +194,8 @@ pub struct StatementOutcome {
     pub rows_affected: Option<u64>,
     pub elapsed_ms: u64,
     /// The result sets the same statement sent after `result`, in order: a MySQL / MariaDB
-    /// `CALL` sends one per SELECT its procedure runs (#36). Empty (and absent on the wire)
+    /// `CALL` sends one per SELECT its procedure runs (#36), a SQL Server batch one per
+    /// SELECT in it. Empty (and absent on the wire)
     /// for every statement that returns one set or none, so a caller that reads `result`
     /// alone (boards, exports, history, `query`) sees what it always saw. Rows are capped
     /// for the whole statement (`MAX_RESULT_ROWS`), sets at `MAX_RESULT_SETS`.

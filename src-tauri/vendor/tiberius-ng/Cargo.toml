@@ -1,0 +1,256 @@
+# tiberius-ng 0.13.2 from crates.io, vendored by TableMax for one change only (#330):
+# `Connection::cancel_request` in `src/client/connection.rs` reads message after message
+# until the server's attention acknowledgement, which SQL Server sends in a message of its
+# own when it ends the interrupted request with a DONE of its own (a `WAITFOR`), decoding
+# every token on the way as before (ENVCHANGE keeps the transaction descriptor right), and
+# refuses to send an attention on a connection poisoned by a half-sent message or left in
+# the middle of a token by a dropped reader (`Connection::mid_token`, kept by
+# `TokenStream::try_unfold` in `src/tds/stream/token.rs`); marked `TableMax (#330)`. Used through `[patch.crates-io]` in `src-tauri/Cargo.toml`.
+# Drop this copy once a released tiberius-ng (or tiberius) acknowledges an attention that
+# way (#330 has the wire capture).
+# Only `src/` and the two licence files were kept. Otherwise as published, except: the
+# examples, tests and dev-dependencies, the `readme` key and the mail addresses of the
+# `authors` list below (names kept) were removed, and `src/lib.rs` allows its warnings.
+
+[package]
+edition = "2021"
+rust-version = "1.88"
+name = "tiberius-ng"
+version = "0.13.2"
+authors = [
+    "Matthew Jackson",
+    "Steffen Butzer",
+    "Julius de Bruijn",
+    "Eric Sheppard",
+    "Yoshua Wuyts",
+]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "A TDS (Microsoft SQL Server) driver for Rust — actively-maintained community continuation of tiberius"
+homepage = "https://github.com/MattJackson/tiberius-ng"
+documentation = "https://docs.rs/tiberius-ng/"
+keywords = [
+    "tds",
+    "mssql",
+    "sql",
+    "sqlserver",
+    "database",
+]
+categories = ["database"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/MattJackson/tiberius-ng"
+
+[package.metadata.docs.rs]
+features = ["all"]
+rustdoc-args = [
+    "--cfg",
+    "docsrs",
+]
+
+[features]
+all = [
+    "chrono",
+    "time",
+    "tds73",
+    "tds80",
+    "sql-browser-tokio",
+    "sql-browser-smol",
+    "integrated-auth-gssapi",
+    "rust_decimal",
+    "bigdecimal",
+    "native-tls",
+    "serde",
+    "sspi-rs",
+]
+bigdecimal = ["bigdecimal_"]
+default = [
+    "tds80",
+    "winauth",
+    "native-tls",
+]
+integrated-auth-gssapi = ["libgssapi"]
+native-tls = ["async-native-tls"]
+rustls = [
+    "rustls-no-provider",
+    "tokio-rustls/default",
+]
+rustls-no-provider = [
+    "tokio-rustls",
+    "tokio-util",
+    "rustls-native-certs",
+]
+serde = [
+    "dep:serde",
+    "uuid/serde",
+]
+sql-browser-smol = [
+    "async-io",
+    "async-net",
+    "futures-lite",
+]
+sql-browser-tokio = [
+    "tokio",
+    "tokio-util",
+]
+sspi-rs = ["sspi"]
+tds73 = []
+tds80 = ["tds73"]
+vendored-openssl = ["opentls"]
+
+[lib]
+name = "tiberius"
+path = "src/lib.rs"
+
+[dependencies.async-io]
+version = "2"
+optional = true
+
+[dependencies.async-native-tls]
+version = "0.6"
+optional = true
+
+[dependencies.async-net]
+version = "2"
+optional = true
+
+[dependencies.async-trait]
+version = "0.1"
+
+[dependencies.asynchronous-codec]
+version = "0.7"
+
+[dependencies.bigdecimal_]
+version = "0.4"
+optional = true
+package = "bigdecimal"
+
+[dependencies.byteorder]
+version = "1.0"
+
+[dependencies.bytes]
+version = "1.0"
+
+[dependencies.chrono]
+version = "0.4"
+optional = true
+default-features = false
+
+[dependencies.connection-string]
+version = "0.2"
+
+[dependencies.encoding_rs]
+version = "0.8"
+
+[dependencies.enumflags2]
+version = "0.7"
+
+[dependencies.futures-lite]
+version = "2"
+optional = true
+
+[dependencies.futures-util]
+version = "0.3"
+features = [
+    "io",
+    "sink",
+]
+default-features = false
+
+[dependencies.num-traits]
+version = "0.2"
+
+[dependencies.once_cell]
+version = "1.3"
+
+[dependencies.opentls]
+version = "0.2.1"
+features = [
+    "io-async-std",
+    "vendored",
+]
+optional = true
+
+[dependencies.pin-project-lite]
+version = "0.2"
+
+[dependencies.pretty-hex]
+version = "0.4"
+
+[dependencies.rust_decimal]
+version = "1.6"
+optional = true
+
+[dependencies.rustls-native-certs]
+version = "0.8"
+optional = true
+
+[dependencies.serde]
+version = "1.0"
+features = [
+    "derive",
+    "rc",
+]
+optional = true
+
+[dependencies.thiserror]
+version = "2"
+
+[dependencies.tiberius-ng-macros]
+version = "0.1.0"
+
+[dependencies.time]
+version = "0.3"
+optional = true
+
+[dependencies.tokio]
+version = "1.0"
+features = [
+    "net",
+    "time",
+]
+optional = true
+
+[dependencies.tokio-rustls]
+version = "0.26"
+optional = true
+default-features = false
+
+[dependencies.tokio-util]
+version = "0.7"
+features = ["compat"]
+optional = true
+
+[dependencies.tracing]
+version = "0.1"
+features = ["log"]
+
+[dependencies.uuid]
+version = "1.0"
+
+[dependencies.zeroize]
+version = "1.8.2"
+
+[target."cfg(unix)".dependencies.libc]
+version = "0.2"
+
+[target."cfg(unix)".dependencies.libgssapi]
+version = "0.11"
+optional = true
+default-features = false
+
+[target."cfg(unix)".dependencies.sspi]
+version = "0.18"
+optional = true
+
+[target."cfg(windows)".dependencies.winauth]
+version = "0.0.5"
+optional = true
+
+[lints.rust.unexpected_cfgs]
+level = "warn"
+priority = 0
+check-cfg = ["cfg(docsrs)"]

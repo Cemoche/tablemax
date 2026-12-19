@@ -359,7 +359,7 @@ pinned to an exact version in `Cargo.toml` because of that guard.
 
 ## Vendored crates (`vendor/`)
 
-Three crates are copies used through `[patch.crates-io]` in `Cargo.toml`, each the published
+Four crates are copies used through `[patch.crates-io]` in `Cargo.toml`, each the published
 `.crate` with a small patch whose every hunk is marked, described in one module that lists the
 files it touches; the header of each copy's `Cargo.toml` says what else was left out.
 cargo-deny does not check a path dependency: `scripts/vendored-advisories.mjs` does (its
@@ -403,6 +403,26 @@ cargo-deny does not check a path dependency: `scripts/vendored-advisories.mjs` d
   rewrite `Cargo.toml` the same way (no dev-dependencies, build script or mail addresses),
   re-apply the marked hunk and `#![allow(warnings)]`, update `VENDORED`, and run
   `tests/mysql_auth_plugins.rs`. Never run rustfmt over a copy.
+
+- `vendor/tiberius-ng` 0.13.2 (#330, `TableMax (#330)`, `src/client/connection.rs`,
+  `src/tds/stream/token.rs`):
+  `Connection::cancel_request` reads message after message until the attention
+  acknowledgement (SQL Server 2022 ends an interrupted `WAITFOR` with a DONE of its own and
+  sends the acknowledgement as the next message; the published copy stopped at that first
+  end and the session was lost), decoding every token on the way as the published code does
+  (an ENVCHANGE of the interrupted request, such as the rollback of `XACT_ABORT`, must reach
+  the transaction descriptor, or every later request fails with error 3971); it refuses a
+  connection poisoned by a half-sent message instead of writing an attention into it, and one
+  a dropped reader left in the middle of a token (`Connection::mid_token`, set by a second
+  hunk in `src/tds/stream/token.rs` `try_unfold`): decoding from there would read a value's
+  bytes as tokens, `FD 20 00…` as a false acknowledgement.
+  `src/lib.rs` allows its warnings. Checked by the fake-server tests of
+  `driver/sqlserver/exec.rs` and, against the server, by `tests/sqlserver_exec.rs`
+  (`cancel_waitfor_returns_within_a_second`, `cancel_while_streaming_rows`,
+  `cancel_in_a_transaction_*`). At a bump: replace `src/` and the licence files from the
+  `.crate` (SHA-256 checked against the one crates.io lists), rewrite `Cargo.toml` as its
+  header says, re-apply the marked hunks, update `VENDORED`, run those tests. Never run
+  rustfmt over a copy. Dropped once a release acknowledges an attention that way.
 
 ## Errors
 
