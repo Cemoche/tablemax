@@ -45,6 +45,10 @@ export function noteText(note: DdlNote): string {
         note.exclusion === true,
         typeof note.partitions === "number" ? note.partitions : 0,
       );
+    case "tableLocked":
+      return c.notes.tableLocked(String(note.waits));
+    case "tableRewrite":
+      return c.notes.tableRewrite(String(note.reason), listedNames(note.names));
     default:
       return c.notes.unknown(shownName(String((note as { kind: unknown }).kind)));
   }
