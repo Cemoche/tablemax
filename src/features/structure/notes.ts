@@ -46,6 +46,13 @@ export function noteText(note: DdlNote): string {
         note.exclusion === true,
         typeof note.partitions === "number" ? note.partitions : 0,
       );
+    case "childrenAffected": {
+      const listed = Array.isArray(note.tables) ? note.tables.filter((n): n is string => typeof n === "string") : [];
+      const count = typeof note.count === "number" && note.count >= listed.length ? note.count : listed.length;
+      const shown = listed.slice(0, MAX_NOTE_NAMES).map((n) => shownName(n));
+      if (count > shown.length) shown.push(c.notes.moreNames(count - shown.length));
+      return c.notes.childrenAffected(shown.join(c.notes.nameSeparator), count);
+    }
     case "tableLocked":
       return c.notes.tableLocked(String(note.waits));
     case "tableRewrite":

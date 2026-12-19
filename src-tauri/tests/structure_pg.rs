@@ -1816,6 +1816,10 @@ async fn system_and_foreign_temporary_tables_are_refused() {
         for obj in [
             refused("pg_catalog", "pg_class"),
             refused("information_schema", "tables"),
+            // Issue #560, gate 5: TOAST tables, whether the lookup lists them or not.
+            refused("pg_toast", "pg_toast_1255"),
+            refused("pg_toast", "no_such_toast"),
+            refused("pg_toast_temp_1", "pg_toast_1"),
         ] {
             let e = db.s.ddl_context(&obj).await.unwrap_err();
             assert_eq!(e.kind, ErrorKind::Invalid, "{obj:?}");
@@ -1928,27 +1932,30 @@ async fn dropped_schema_is_a_changed_table() {
     }
 }
 
-/// Today's behaviour on an inheritance parent, pinned: a `DROP COLUMN` and a type change
-/// reach its children, and no note says so (a `childrenAffected` note is a follow-up).
+/// Issue #560, gate 4: a `DROP COLUMN` and a type change on an inheritance parent reach
+/// its children (grandchildren included); the plan says so with a `childrenAffected` note
+/// naming them, and a child added after the preview makes the commit refuse.
 #[tokio::test]
-async fn inheritance_parent_changes_reach_its_children_without_a_note() {
+async fn inheritance_parent_changes_name_the_children_they_reach() {
     for url in pg_urls() {
         let db = db(&url).await;
+        let s = db.schema.clone();
         db.exec(&format!(
             "CREATE TABLE {} (id int, v int, w int)",
             db.q("parent")
         ))
         .await;
-        db.exec(&format!(
-            "CREATE TABLE {} () INHERITS ({})",
-            db.q("child"),
-            db.q("parent")
-        ))
-        .await;
-        let (ctx, plan) = db
-            .plan("parent", &[drop_column("v"), retype("w", "bigint")])
+        for (child, of) in [("child_b", "parent"), ("child_a", "parent"), ("grand", "child_a")] {
+            db.exec(&format!(
+                "CREATE TABLE {} () INHERITS ({})",
+                db.q(child),
+                db.q(of)
+            ))
             .await;
-        // Only the rewrite of the type change is said (#560 gate 1), nothing of the child.
+        }
+        let ops = [drop_column("v"), retype("w", "bigint")];
+        let (ctx, plan) = db.plan("parent", &ops).await;
+        // The rewrite of the type change (gate 1), then the children it reaches (gate 4).
         assert_eq!(
             plan.notes,
             [
@@ -1959,17 +1966,108 @@ async fn inheritance_parent_changes_reach_its_children_without_a_note() {
                     reason: RewriteReason::TypeChange,
                     names: vec!["w".into()],
                 },
+                DdlNote::ChildrenAffected {
+                    tables: vec![
+                        format!("{s}.child_a"),
+                        format!("{s}.child_b"),
+                        format!("{s}.grand"),
+                    ],
+                    count: 3,
+                },
             ]
         );
+        // A comment stays on the parent: no note.
+        let (_, only_comment) = db.plan("parent", &[comment("w", "x")]).await;
+        assert!(only_comment.notes.is_empty(), "{:?}", only_comment.notes);
+
+        // A new child since the preview: the context read under the lock differs.
+        db.exec(&format!(
+            "CREATE TABLE {} () INHERITS ({})",
+            db.q("late"),
+            db.q("parent")
+        ))
+        .await;
+        let e = db.s.apply_ddl(&ctx, &plan).await.unwrap_err();
+        assert_eq!(
+            (e.kind, e.message.as_str()),
+            (ErrorKind::Invalid, STRUCTURE_CHANGED)
+        );
+        db.exec(&format!("DROP TABLE {}", db.q("late"))).await;
+
         let o = db.s.apply_ddl(&ctx, &plan).await.unwrap();
         assert!(applied(&o), "{o:?}");
-        let child = db.raw.table_info(&db.obj("child")).await.unwrap();
-        let columns: Vec<String> = child
-            .columns
-            .iter()
-            .map(|c| format!("{} {}", c.name, c.type_name))
-            .collect();
-        assert_eq!(columns, ["id integer", "w bigint"]);
+        for child in ["child_a", "grand"] {
+            let info = db.raw.table_info(&db.obj(child)).await.unwrap();
+            let columns: Vec<String> = info
+                .columns
+                .iter()
+                .map(|c| format!("{} {}", c.name, c.type_name))
+                .collect();
+            assert_eq!(columns, ["id integer", "w bigint"], "{child}");
+        }
+    }
+}
+
+/// Gate 4 on declarative partitions: every partition, sub-partitions included, is named,
+/// and the list is bounded (`CHILDREN_NAMED`) while the count is not.
+#[tokio::test]
+async fn partitioned_table_changes_name_and_count_its_partitions() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        let s = db.schema.clone();
+        db.exec(&format!(
+            "CREATE TABLE {} (k int, v int) PARTITION BY RANGE (k)",
+            db.q("pt")
+        ))
+        .await;
+        db.exec(&format!(
+            "CREATE TABLE {} PARTITION OF {} FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (k)",
+            db.q("p_sub"),
+            db.q("pt")
+        ))
+        .await;
+        db.exec(&format!(
+            "CREATE TABLE {} PARTITION OF {} FOR VALUES FROM (0) TO (50)",
+            db.q("p_sub_a"),
+            db.q("p_sub")
+        ))
+        .await;
+        let (_, plan) = db.plan("pt", &[retype("v", "bigint")]).await;
+        let children = |notes: &[DdlNote]| {
+            notes
+                .iter()
+                .filter(|n| matches!(n, DdlNote::ChildrenAffected { .. }))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            children(&plan.notes),
+            [DdlNote::ChildrenAffected {
+                tables: vec![format!("{s}.p_sub"), format!("{s}.p_sub_a")],
+                count: 2,
+            }],
+            "{:?}",
+            plan.notes
+        );
+        let named = ddl::postgres::CHILDREN_NAMED;
+        for i in 0..named {
+            let low = 100 + i * 10;
+            db.exec(&format!(
+                "CREATE TABLE {} PARTITION OF {} FOR VALUES FROM ({low}) TO ({})",
+                db.q(&format!("p_{i:02}")),
+                db.q("pt"),
+                low + 10
+            ))
+            .await;
+        }
+        let (_, plan) = db.plan("pt", &[drop_column("v")]).await;
+        let listed = children(&plan.notes);
+        let [DdlNote::ChildrenAffected { tables, count }] = listed.as_slice() else {
+            panic!("{:?}", plan.notes);
+        };
+        assert_eq!(*count as usize, named + 2);
+        assert_eq!(tables.len(), named);
+        assert_eq!(tables[0], format!("{s}.p_00"));
     }
 }
 
@@ -2330,5 +2428,120 @@ async fn dropping_a_constraint_of_a_partitioned_table_counts_the_partitions() {
             let info = db.raw.table_info(&db.obj(t)).await.unwrap();
             assert!(info.indexes.is_empty(), "{t}: {:?}", info.indexes);
         }
+    }
+}
+
+/// Issue #560, gate 6: relations and functions named like the catalog's, in a schema ahead
+/// of `pg_catalog` in the session's `search_path` (and a temporary table, whose schema is
+/// searched before `pg_catalog` unless the path names it), change nothing the app reads
+/// about a table: every catalog name of the metadata queries is qualified.
+#[tokio::test]
+async fn catalog_shadows_on_the_search_path_change_no_metadata() {
+    for url in pg_urls() {
+        let mut db = db(&url).await;
+        let s = db.schema.clone();
+        let shadow = format!("{s}_shadow");
+        db.cleanup
+            .sqls
+            .insert(0, format!("DROP SCHEMA IF EXISTS \"{shadow}\" CASCADE"));
+        db.exec(&format!("CREATE SCHEMA \"{shadow}\"")).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id serial PRIMARY KEY, code text UNIQUE, n int DEFAULT 1 \
+             CHECK (n > 0), ref int REFERENCES {} (id))",
+            db.q("t"),
+            db.q("t")
+        ))
+        .await;
+        db.exec(&format!("CREATE INDEX t_n_idx ON {} (n)", db.q("t")))
+            .await;
+        db.exec(&format!("COMMENT ON COLUMN {}.n IS 'count'", db.q("t")))
+            .await;
+        db.exec(&format!("CREATE TABLE {} () INHERITS ({})", db.q("kid"), db.q("t")))
+            .await;
+        db.exec(&format!(
+            "CREATE VIEW {} AS SELECT id FROM {}",
+            db.q("v"),
+            db.q("t")
+        ))
+        .await;
+        db.exec(&format!(
+            "CREATE FUNCTION \"{s}\".f() RETURNS int LANGUAGE sql AS 'SELECT 1'"
+        ))
+        .await;
+        db.s.execute(&format!("SET search_path = \"{shadow}\", \"{s}\", pg_catalog"))
+            .await
+            .unwrap();
+
+        let schema = Some(s.as_str());
+        async fn read(db: &Db, schema: Option<&str>) -> String {
+            let s = &*db.s;
+            // Other tests create and drop schemas meanwhile: only whether this one is listed.
+            let listed = s
+                .list_schemas()
+                .await
+                .unwrap()
+                .iter()
+                .any(|n| Some(n.as_str()) == schema);
+            format!(
+                "{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}\n{:?}",
+                s.table_info(&db.obj("t")).await.unwrap(),
+                s.table_info(&db.obj("v")).await.unwrap(),
+                s.ddl_context(&db.obj("t")).await.unwrap(),
+                s.table_ddl(&db.obj("t")).await.unwrap(),
+                s.list_objects(schema).await.unwrap(),
+                s.catalog(schema).await.unwrap(),
+                s.list_routines(schema).await.unwrap(),
+                listed,
+            )
+        }
+        let before = read(&db, schema).await;
+        assert!(before.contains("t_n_idx") && before.contains("count"), "{before}");
+        assert!(before.contains(&format!("{s}.kid")), "{before}");
+        assert!(before.ends_with("\ntrue"), "{before}");
+
+        for rel in [
+            "pg_class",
+            "pg_namespace",
+            "pg_attribute",
+            "pg_attrdef",
+            "pg_index",
+            "pg_constraint",
+            "pg_type",
+            "pg_inherits",
+            "pg_depend",
+            "pg_sequence",
+            "pg_proc",
+            "pg_database",
+        ] {
+            db.exec(&format!("CREATE TABLE \"{shadow}\".{rel} (x int)"))
+                .await;
+        }
+        for f in [
+            "format_type(oid, integer)",
+            "quote_ident(text)",
+            "col_description(oid, integer)",
+            "pg_get_indexdef(oid)",
+            "pg_get_expr(pg_node_tree, oid)",
+            "pg_table_is_visible(oid)",
+        ] {
+            let returns = if f.starts_with("pg_table_is_visible") {
+                "boolean LANGUAGE sql AS 'SELECT false'"
+            } else {
+                "text LANGUAGE sql AS 'SELECT ''shadowed'''"
+            };
+            db.exec(&format!("CREATE FUNCTION \"{shadow}\".{f} RETURNS {returns}"))
+                .await;
+        }
+        assert_eq!(read(&db, schema).await, before, "shadowed in {shadow}");
+
+        // The session's temporary schema is searched first for relations when the path
+        // does not name `pg_temp` (it does not here, nor by default).
+        db.s.execute("CREATE TEMP TABLE pg_attribute (x int)")
+            .await
+            .unwrap();
+        db.s.execute("CREATE TEMP TABLE pg_class (x int)")
+            .await
+            .unwrap();
+        assert_eq!(read(&db, schema).await, before, "shadowed by temporary tables");
     }
 }

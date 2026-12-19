@@ -1010,7 +1010,8 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
       {"kind":"tableRewrite","reason":"nullability","names":["c"]},
       {"kind":"tableRewrite","reason":"addedDefault","names":["c"]},
       {"kind":"tableRewrite","reason":"indexBuild","names":["i"]},
-      {"kind":"tableRewrite","reason":"dropColumn","names":["f"]}
+      {"kind":"tableRewrite","reason":"dropColumn","names":["f"]},
+      {"kind":"childrenAffected","tables":["public.t_2026"],"count":2}
     ]
   }`);
   expect(preview.statements).toEqual([`ALTER TABLE "t" DROP COLUMN "f"`]);
@@ -1047,10 +1048,11 @@ test("AlterOp, TableAction, StructurePreview and StructureOutcome", () => {
     "tableRewrite",
     "tableRewrite",
     "tableRewrite",
+    "childrenAffected",
   ]);
   const locked = notes[14];
   if (locked.kind === "tableLocked") expect(locked.waits).toBe("readsAndWrites");
-  expect(notes.slice(16).map((n) => (n.kind === "tableRewrite" ? n.reason : null))).toEqual([
+  expect(notes.slice(16, 21).map((n) => (n.kind === "tableRewrite" ? n.reason : null))).toEqual([
     "typeChange",
     "nullability",
     "addedDefault",

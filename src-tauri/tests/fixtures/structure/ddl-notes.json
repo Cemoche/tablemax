@@ -14,5 +14,6 @@
   { "kind": "viewsBroken", "names": ["v"] },
   { "kind": "deleteTriggersFire" },
   { "kind": "tableLocked", "waits": "readsAndWrites" },
-  { "kind": "tableRewrite", "reason": "typeChange", "names": ["a"] }
+  { "kind": "tableRewrite", "reason": "typeChange", "names": ["a"] },
+  { "kind": "childrenAffected", "tables": ["public.t_2026"], "count": 2 }
 ]
