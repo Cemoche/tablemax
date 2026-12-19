@@ -51,7 +51,9 @@
 //!    rolls back) rather than handed back with other settings: the session is then lost.
 //!
 //! An interrupt (`canceller()`, `changes_cancel`) stops the running statement: everything
-//! is rolled back and the result is `Cancelled`. Once `COMMIT` went through, the result
+//! is rolled back and the result is `Cancelled`. The user's Cancel (`StatementCancel`) is
+//! also checked before `BEGIN`, before each statement, before the foreign key check and
+//! before `COMMIT`, since an interrupt that comes while no statement runs stops nothing. Once `COMMIT` went through, the result
 //! is the applied outcome whatever came after.
 //!
 //! A rebuild drops and re-creates every trigger that names the table, those of other
@@ -65,6 +67,7 @@ use std::time::{Duration, Instant};
 use rusqlite::{Connection, OptionalExtension};
 
 use super::{file_identity, map_err, table_info_of};
+use crate::driver::cancel::StatementCancel;
 use crate::driver::dml;
 use crate::driver::retry::{INTERRUPTED_BOUND, INTERRUPTED_PAUSE, OTHER_FAILURES};
 use crate::driver::ddl::sqlite::{
@@ -373,11 +376,15 @@ fn not_applied(failed_index: Option<usize>, error: AppError) -> StructureOutcome
     }
 }
 
+fn commit_cancelled() -> AppError {
+    AppError::new(ErrorKind::Cancelled, "commit cancelled")
+}
+
 /// A failure inside the transaction: a cancel stays `Err(Cancelled)` (everything is rolled
 /// back by the caller), anything else is an outcome that is not applied.
 fn failed(failed_index: Option<usize>, e: AppError) -> AppResult<StructureOutcome> {
     if e.kind == ErrorKind::Cancelled {
-        Err(AppError::new(ErrorKind::Cancelled, "commit cancelled"))
+        Err(commit_cancelled())
     } else {
         Ok(not_applied(failed_index, e))
     }
@@ -432,9 +439,13 @@ pub(super) fn apply(
     ctx: &DdlContext,
     plan: &DdlPlan,
     file: &Path,
+    cancel: &StatementCancel,
 ) -> (AppResult<StructureOutcome>, bool) {
     if let Err(e) = check_plan(ctx, plan) {
         return (Err(e), false);
+    }
+    if cancel.is_requested() {
+        return (Err(commit_cancelled()), false);
     }
     if !c.is_autocommit() {
         return (Err(invalid(DDL_TX_OPEN)), false);
@@ -443,7 +454,7 @@ pub(super) fn apply(
         Ok(saved) => saved,
         Err(e) => return (Err(e), false),
     };
-    let result = set_and_run(c, ctx, plan, file, &saved);
+    let result = set_and_run(c, ctx, plan, file, &saved, cancel);
     let rolled_back = until_through(|| {
         if !c.is_autocommit() {
             c.execute_batch("ROLLBACK").map_err(map_err)?;
@@ -520,7 +531,17 @@ fn set_and_run(
     plan: &DdlPlan,
     file: &Path,
     saved: &Saved,
+    cancel: &StatementCancel,
 ) -> AppResult<StructureOutcome> {
+    // The user's Cancel, seen between two steps: an interrupt that came while no statement
+    // ran stopped nothing. The caller rolls back.
+    let stop = || -> AppResult<()> {
+        if cancel.is_requested() {
+            Err(commit_cancelled())
+        } else {
+            Ok(())
+        }
+    };
     if plan.rebuild && saved.foreign_keys {
         c.execute_batch("PRAGMA foreign_keys = OFF").map_err(map_err)?;
         if pragma(c, "foreign_keys")? != 0 {
@@ -534,6 +555,7 @@ fn set_and_run(
     let wait = Duration::from_secs(ddl::ddl_lock_timeout_secs());
     c.execute_batch(&format!("PRAGMA busy_timeout = {}", wait.as_millis()))
         .map_err(map_err)?;
+    stop()?;
     if let Err(e) = c.execute_batch("BEGIN IMMEDIATE").map_err(map_err) {
         let e = if e.code == Some(5) {
             // SQLITE_BUSY: another connection holds the write lock.
@@ -575,10 +597,12 @@ fn set_and_run(
         }
     }
     for (i, sql) in plan.statements.iter().enumerate() {
+        stop()?;
         if let Err(e) = run_one(c, sql) {
             return failed(Some(i), explain_rename_failure(sql, e));
         }
     }
+    stop()?;
     if plan.rebuild {
         let DialectContext::Sqlite(lite) = &ctx.dialect else {
             return Err(ddl::not_available());
@@ -606,6 +630,7 @@ fn set_and_run(
             return Ok(not_applied(None, AppError::new(ErrorKind::Query, message)));
         }
     }
+    stop()?;
     match c.execute_batch("COMMIT").map_err(map_err) {
         Ok(()) => Ok(StructureOutcome {
             applied: true,

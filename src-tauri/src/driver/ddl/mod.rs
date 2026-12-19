@@ -44,6 +44,61 @@ pub fn set_ddl_lock_timeout_secs(secs: u64) {
     LOCK_TIMEOUT_SECS.store(secs.max(1), Ordering::Relaxed);
 }
 
+/// How long one statement of a PostgreSQL structure commit may run (`SET LOCAL
+/// statement_timeout`, or the session's own limit when it is shorter): 10 minutes. A type
+/// change rewrites the table and an index build reads all of it, under a lock that keeps
+/// writers (and for a rewrite readers) waiting the whole time; past this bound the commit
+/// is rolled back rather than keep the table out of reach for an unbounded time. A change
+/// that needs longer belongs to a maintenance window (or `CREATE INDEX CONCURRENTLY`, which
+/// the editor never writes). The interface's Cancel stops it sooner.
+pub const DDL_STATEMENT_TIMEOUT_SECS: u64 = 600;
+
+static STATEMENT_TIMEOUT_MS: AtomicU64 = AtomicU64::new(DDL_STATEMENT_TIMEOUT_SECS * 1000);
+
+/// The statement time bound of a structure commit, in milliseconds
+/// ([`DDL_STATEMENT_TIMEOUT_SECS`]).
+pub fn ddl_statement_timeout_ms() -> u64 {
+    STATEMENT_TIMEOUT_MS.load(Ordering::Relaxed)
+}
+
+/// Tests only (never in a release build): shortens the statement time bound.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn set_ddl_statement_timeout_ms(ms: u64) {
+    STATEMENT_TIMEOUT_MS.store(ms.max(1), Ordering::Relaxed);
+}
+
+/// Who waits while a commit holds its table ([`DdlNote::TableLocked`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LockWaits {
+    /// Readers and writers (PostgreSQL `ACCESS EXCLUSIVE`).
+    ReadsAndWrites,
+    /// Writers only: reads go on (PostgreSQL `SHARE` / `SHARE ROW EXCLUSIVE`, MySQL /
+    /// MariaDB `LOCK=SHARED`).
+    Writes,
+}
+
+/// Why a commit may read or rewrite the whole table ([`DdlNote::TableRewrite`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RewriteReason {
+    /// A column changes type: PostgreSQL rewrites the table and its indexes (unless the old
+    /// type is binary coercible to the new one), MySQL / MariaDB copy it.
+    TypeChange,
+    /// PostgreSQL `SET NOT NULL` reads every row to check it; MySQL / MariaDB rebuild the
+    /// table when a column's nullability changes either way.
+    Nullability,
+    /// PostgreSQL: an added column whose default is not a constant (a volatile function such
+    /// as `clock_timestamp()`, or a serial type) is computed for every row: a rewrite.
+    AddedDefault,
+    /// A new index reads the whole table to build it.
+    IndexBuild,
+    /// MySQL / MariaDB: dropping a column rebuilds the table on servers without an instant
+    /// drop.
+    DropColumn,
+}
+
 /// The default of a column, as the interface edits it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", content = "v", rename_all = "camelCase")]
@@ -230,6 +285,16 @@ pub enum DdlNote {
     /// whether the table has a `DELETE` trigger, so the note is emitted for every SQLite
     /// truncate.
     DeleteTriggersFire,
+    /// The commit keeps the table out of reach of other sessions (`waits`) while a long step
+    /// runs (with a [`DdlNote::TableRewrite`]): PostgreSQL takes the weakest lock its
+    /// statements need, before the first one; MySQL / MariaDB a shared lock for a copy.
+    TableLocked { waits: LockWaits },
+    /// The commit may read or rewrite the whole table (`reason`), which takes a while on a
+    /// large one: `names` are the columns (or indexes, for an index build) concerned.
+    TableRewrite {
+        reason: RewriteReason,
+        names: Vec<String>,
+    },
 }
 
 /// The SQL of a commit, as the interface shows it before running it, and as it sends it
@@ -982,6 +1047,32 @@ mod tests {
                 names: vec!["v".into()],
             },
             DdlNote::DeleteTriggersFire,
+            DdlNote::TableLocked {
+                waits: LockWaits::ReadsAndWrites,
+            },
+            DdlNote::TableLocked {
+                waits: LockWaits::Writes,
+            },
+            DdlNote::TableRewrite {
+                reason: RewriteReason::TypeChange,
+                names: vec!["c".into()],
+            },
+            DdlNote::TableRewrite {
+                reason: RewriteReason::Nullability,
+                names: vec!["c".into()],
+            },
+            DdlNote::TableRewrite {
+                reason: RewriteReason::AddedDefault,
+                names: vec!["c".into()],
+            },
+            DdlNote::TableRewrite {
+                reason: RewriteReason::IndexBuild,
+                names: vec!["i".into()],
+            },
+            DdlNote::TableRewrite {
+                reason: RewriteReason::DropColumn,
+                names: vec!["f".into()],
+            },
         ];
         let plan = DdlPlan {
             statements: vec!["ALTER TABLE \"t\" DROP COLUMN \"f\"".into()],
@@ -1008,7 +1099,14 @@ mod tests {
                 {"kind": "deleteTriggersSkipped"},
                 {"kind": "referencedBy", "tables": ["child"]},
                 {"kind": "viewsBroken", "names": ["v"]},
-                {"kind": "deleteTriggersFire"}
+                {"kind": "deleteTriggersFire"},
+                {"kind": "tableLocked", "waits": "readsAndWrites"},
+                {"kind": "tableLocked", "waits": "writes"},
+                {"kind": "tableRewrite", "reason": "typeChange", "names": ["c"]},
+                {"kind": "tableRewrite", "reason": "nullability", "names": ["c"]},
+                {"kind": "tableRewrite", "reason": "addedDefault", "names": ["c"]},
+                {"kind": "tableRewrite", "reason": "indexBuild", "names": ["i"]},
+                {"kind": "tableRewrite", "reason": "dropColumn", "names": ["f"]}
             ]
         });
         assert_eq!(serde_json::to_value(plan.preview()).unwrap(), preview_wire);

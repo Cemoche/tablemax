@@ -10,9 +10,10 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use common::{mysql_urls, params_from_url, unique_schema};
+use tablemax_lib::driver::cancel::StatementCancel;
 use tablemax_lib::driver::ddl::{
     self, AlterOp, ColumnDefault, ColumnPatch, DDL_TX_OPEN, DdlContext, DdlNote, DdlPlan,
-    NewColumn, NewIndex, STRUCTURE_CHANGED, StructureOutcome,
+    NewColumn, NewIndex, RewriteReason, STRUCTURE_CHANGED, StructureOutcome,
 };
 use tablemax_lib::driver::mysql::{
     AUTOCOMMIT_OFF, DDL_SYSTEM_TABLE, EMPTY_STRING_MODE, MSSQL_MODE, NOT_THIS_TABLE, NOT_UTF8,
@@ -1055,6 +1056,50 @@ async fn cancel_during_a_long_alter() {
         }
         assert!(!fx.s.is_lost());
         assert_eq!(text(&fx.value("SELECT COUNT(*) FROM t").await), "300000");
+    }
+}
+
+/// Gate 2 of #560: the user's Cancel, requested while no statement runs (a `KILL QUERY`
+/// then meets nothing), keeps the `ALTER` from being sent; gate 1: the preview says the
+/// type change copies the table.
+#[tokio::test]
+async fn requested_cancel_sends_no_alter() {
+    for (url, kind) in targets() {
+        let fx = fixture(&url, kind).await;
+        fx.run("CREATE TABLE t (id int PRIMARY KEY, a int)").await;
+        let before = fx.show("t").await;
+        let (ctx, plan) = fx
+            .plan(
+                "t",
+                &[alter(
+                    "a",
+                    ColumnPatch {
+                        type_name: Some("bigint".into()),
+                        ..ColumnPatch::default()
+                    },
+                )],
+            )
+            .await;
+        assert!(
+            plan.notes.contains(&DdlNote::TableRewrite {
+                reason: RewriteReason::TypeChange,
+                names: vec!["a".into()],
+            }),
+            "{kind:?} {:?}",
+            plan.notes
+        );
+        let cancel = StatementCancel::default();
+        cancel.request();
+        let e = fx
+            .s
+            .apply_ddl_cancellable(&ctx, &plan, &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Cancelled, "{kind:?} {e:?}");
+        assert_eq!(fx.show("t").await, before, "{kind:?}");
+        assert!(!fx.s.is_lost());
+        // The session is as it was: the same plan goes through without a cancel.
+        assert!(fx.s.apply_ddl(&ctx, &plan).await.unwrap().applied, "{kind:?}");
     }
 }
 

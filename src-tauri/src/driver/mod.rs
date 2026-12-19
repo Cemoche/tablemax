@@ -582,8 +582,10 @@ pub trait Session: SessionBase {
     /// `ddl_context` of the same commit), exactly as written and in order. Those statements
     /// are what the user approved: the driver adds only what frames them and is not in the
     /// list (`BEGIN`, the lock wait bound of `ddl::ddl_lock_timeout_secs`, PostgreSQL's
-    /// table lock taken first and its idle-in-transaction bound, `COMMIT` / `ROLLBACK`,
-    /// SQLite's `foreign_keys` around a rebuild). Nothing else runs on the session
+    /// table lock taken first (the weakest that covers every statement,
+    /// `ddl::postgres::lock_of`), its statement and idle-in-transaction bounds,
+    /// `COMMIT` / `ROLLBACK`, SQLite's `foreign_keys` around a rebuild). Nothing else runs
+    /// on the session
     /// meanwhile. The driver's obligations:
     ///
     /// - **All or nothing** where `plan.transactional`: one transaction, rolled back at the
@@ -619,10 +621,34 @@ pub trait Session: SessionBase {
     ///
     /// `Invalid` ([`ddl::not_available`]) where the driver does not edit structure (the
     /// default).
+    ///
+    /// [`Self::apply_ddl_cancellable`] with a cancel nobody requests (tests and callers that
+    /// stop a commit through `canceller()` only): drivers implement that one, not this.
     async fn apply_ddl(
+        &self,
+        ctx: &ddl::DdlContext,
+        plan: &ddl::DdlPlan,
+    ) -> AppResult<ddl::StructureOutcome> {
+        self.apply_ddl_cancellable(ctx, plan, &StatementCancel::default())
+            .await
+    }
+    /// [`Self::apply_ddl`], stopped by `cancel` too: a cancel request reaches the statement
+    /// running on the server (`canceller()`), but one that lands between two statements does
+    /// nothing there (PostgreSQL ignores a cancel for an idle backend, SQLite an interrupt
+    /// when no statement runs, a `KILL QUERY` meets nothing), so the next one, perhaps the
+    /// long rewrite, would still run. The driver checks [`StatementCancel::is_requested`]
+    /// before each statement of the plan (and each step of its frame before `COMMIT`) and,
+    /// when it is, sends nothing more but its rollback: `Cancelled` where everything was
+    /// rolled back, the not-applied outcome with `committed` where statements already took
+    /// effect (MySQL / MariaDB). The caller requests it before it sends the cancel. A
+    /// statement stopped by the commit's own time bound (PostgreSQL `statement_timeout`,
+    /// [`ddl::ddl_statement_timeout_ms`]) while no cancel was requested or sent is a
+    /// refusal (`Query`), not `Cancelled`.
+    async fn apply_ddl_cancellable(
         &self,
         _ctx: &ddl::DdlContext,
         _plan: &ddl::DdlPlan,
+        _cancel: &StatementCancel,
     ) -> AppResult<ddl::StructureOutcome> {
         Err(ddl::not_available())
     }

@@ -17,9 +17,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{params_from_url, pg_urls, unique_schema};
+use tablemax_lib::driver::cancel::StatementCancel;
 use tablemax_lib::driver::ddl::{
-    self, AlterOp, ColumnDefault, ColumnPatch, DdlContext, DdlNote, DdlPlan, NewColumn, NewIndex,
-    STRUCTURE_CHANGED, StructureOutcome, set_ddl_lock_timeout_secs,
+    self, AlterOp, ColumnDefault, ColumnPatch, DdlContext, DdlNote, DdlPlan, LockWaits, NewColumn,
+    NewIndex, RewriteReason, STRUCTURE_CHANGED, StructureOutcome, set_ddl_lock_timeout_secs,
 };
 use tablemax_lib::driver::meta::{IndexOwner, IndexOwnerKind, TableInfo};
 use tablemax_lib::driver::postgres::{connect_postgres, connect_postgres_editing_structure};
@@ -240,6 +241,7 @@ async fn assert_clean(s: &dyn Session, what: &str) {
         "{what}: a transaction is still open"
     );
     assert_eq!(text(s, "SHOW lock_timeout").await, "0", "{what}");
+    assert_eq!(text(s, "SHOW statement_timeout").await, "0", "{what}");
     assert_eq!(
         text(s, "SHOW idle_in_transaction_session_timeout").await,
         "0",
@@ -1078,6 +1080,201 @@ async fn writer_is_never_deadlocked_by_a_commit() {
     }
 }
 
+/// Gate 1 of #560: an index-only commit takes `SHARE`, not `ACCESS EXCLUSIVE`. While it
+/// waits behind a writer, a reader of the table is not queued behind it (an `ACCESS
+/// EXCLUSIVE` request in the queue would hold every new reader until it gives up), and the
+/// index is built once the writer is done.
+#[tokio::test]
+async fn an_index_only_commit_never_blocks_readers() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, v int)",
+            db.q("t")
+        ))
+        .await;
+        db.exec(&format!(
+            "INSERT INTO {} SELECT g, g FROM generate_series(1, 1000) g",
+            db.q("t")
+        ))
+        .await;
+        let ops = [add_index("t_v_idx", &["v"], false)];
+        let (ctx, plan) = db.plan("t", &ops).await;
+        assert!(
+            plan.notes.contains(&DdlNote::TableLocked {
+                waits: LockWaits::Writes
+            }),
+            "{:?}",
+            plan.notes
+        );
+        let writer = connect_postgres(&db.params).await.unwrap();
+        writer.execute("BEGIN").await.unwrap();
+        writer
+            .execute(&format!("UPDATE {} SET v = v WHERE id = 1", db.q("t")))
+            .await
+            .unwrap();
+        let pid = Db::pid(&*db.s).await;
+        let s = db.s.clone();
+        let commit = tokio::spawn(async move { s.apply_ddl(&ctx, &plan).await });
+        db.until_waiting(&pid).await;
+        let reader = connect_postgres(&db.params).await.unwrap();
+        let count = tokio::time::timeout(
+            WAIT,
+            text(&*reader, &format!("SELECT count(*)::text FROM {}", db.q("t"))),
+        )
+        .await
+        .expect("the reader answers");
+        assert_eq!(count, "1000");
+        // The reader went past the commit while it was still waiting for its lock.
+        let waiting = format!(
+            "SELECT (count(*) > 0)::text FROM pg_locks WHERE pid = {pid} AND NOT granted"
+        );
+        assert_eq!(text(&*db.raw, &waiting).await, "true", "the commit gave up first");
+        writer.execute("COMMIT").await.unwrap();
+        let o = commit.await.unwrap().unwrap();
+        assert!(applied(&o), "{o:?}");
+        let index = format!(
+            "SELECT (to_regclass('{}') IS NOT NULL)::text",
+            db.q("t_v_idx").replace('\'', "''")
+        );
+        assert_eq!(text(&*db.raw, &index).await, "true");
+        assert_clean(&*db.s, "after the index").await;
+    }
+}
+
+/// Gate 1 of #560: a statement that runs past the statement bound (here the session's own
+/// `statement_timeout`, shorter than the commit's) is stopped and everything rolled back:
+/// a refusal that says the bound, not a cancel; the session keeps its own setting.
+#[tokio::test]
+async fn statement_timeout_rolls_the_commit_back() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, v int)",
+            db.q("t")
+        ))
+        .await;
+        db.exec(&format!(
+            "INSERT INTO {} SELECT g, g FROM generate_series(1, 2000) g",
+            db.q("t")
+        ))
+        .await;
+        let before = db.snapshot("t").await;
+        // Each row's default sleeps: the rewrite outlasts the bound whatever the machine.
+        let ops = [
+            comment("v", "first"),
+            add(
+                "slow",
+                "int",
+                true,
+                expr("pg_catalog.length(pg_catalog.pg_sleep(0.01)::pg_catalog.text)"),
+            ),
+        ];
+        let (ctx, plan) = db.plan("t", &ops).await;
+        assert!(
+            plan.notes.iter().any(|n| matches!(
+                n,
+                DdlNote::TableRewrite {
+                    reason: RewriteReason::AddedDefault,
+                    ..
+                }
+            )),
+            "{:?}",
+            plan.notes
+        );
+        let slow = plan
+            .statements
+            .iter()
+            .position(|s| s.contains("pg_sleep"))
+            .expect("the slow statement");
+        db.s.execute("SET statement_timeout = '300ms'").await.unwrap();
+        let started = Instant::now();
+        let o = tokio::time::timeout(WAIT, db.s.apply_ddl(&ctx, &plan))
+            .await
+            .expect("bounded")
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!o.applied, "{o:?}");
+        assert_eq!(o.failed_index, Some(slow));
+        let e = o.error.unwrap();
+        assert_eq!(e.kind, ErrorKind::Query, "{e:?}");
+        assert!(
+            e.message.contains("may run for at most"),
+            "{}",
+            e.message
+        );
+        assert_eq!(db.snapshot("t").await, before);
+        assert_eq!(text(&*db.s, "SHOW statement_timeout").await, "300ms");
+        db.s.execute("RESET statement_timeout").await.unwrap();
+        assert_clean(&*db.s, "after the timeout").await;
+    }
+}
+
+/// Gate 2 of #560: the user's Cancel lands while the backend is between two statements
+/// (a cancel request there does nothing; here none is sent at all): the commit sends no
+/// further statement, rolls back, and is `Cancelled`.
+#[tokio::test]
+async fn cancel_between_statements_stops_before_the_next() {
+    for url in pg_urls() {
+        let db = db(&url).await;
+        db.exec(&format!(
+            "CREATE TABLE {} (id int PRIMARY KEY, v int)",
+            db.q("t")
+        ))
+        .await;
+        db.exec(&format!(
+            "INSERT INTO {} SELECT g, g FROM generate_series(1, 300000) g",
+            db.q("t")
+        ))
+        .await;
+        let before = db.snapshot("t").await;
+        let ops = [
+            retype_with_comment("v", "bigint", "after the rewrite"),
+            rename_table("t2"),
+        ];
+        let (ctx, plan) = db.plan("t", &ops).await;
+        assert!(plan.statements.len() >= 3, "{:?}", plan.statements);
+        assert!(plan.statements[0].starts_with("ALTER TABLE"), "{:?}", plan.statements);
+        let pid = Db::pid(&*db.s).await;
+        let cancel = StatementCancel::default();
+        let (s, c) = (db.s.clone(), cancel.clone());
+        let commit =
+            tokio::spawn(async move { s.apply_ddl_cancellable(&ctx, &plan, &c).await });
+        // The rewrite (the first statement) is running: ask for the cancel, send nothing.
+        let running = format!(
+            "SELECT (count(*) > 0)::text FROM pg_stat_activity WHERE pid = {pid} \
+             AND state = 'active' AND query LIKE 'ALTER TABLE%TYPE bigint%'"
+        );
+        let started = Instant::now();
+        while text(&*db.raw, &running).await != "true" {
+            assert!(started.elapsed() < WAIT, "the rewrite never ran");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        cancel.request();
+        let e = tokio::time::timeout(WAIT, commit)
+            .await
+            .expect("bounded")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Cancelled, "{e:?}");
+        assert_eq!(db.snapshot("t").await, before);
+        assert!(!db.exists("t2").await);
+        assert_clean(&*db.s, "after the cancel").await;
+        // A cancel asked for before the commit: nothing is sent.
+        let (ctx, plan) = db.plan("t", &ops).await;
+        let early = StatementCancel::default();
+        early.request();
+        let e = db
+            .s
+            .apply_ddl_cancellable(&ctx, &plan, &early)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Cancelled);
+        assert_eq!(db.snapshot("t").await, before);
+        assert_clean(&*db.s, "after the early cancel").await;
+    }
+}
+
 #[tokio::test]
 async fn cancel_while_waiting_for_the_lock_changes_nothing() {
     for url in pg_urls() {
@@ -1707,7 +1904,19 @@ async fn inheritance_parent_changes_reach_its_children_without_a_note() {
         let (ctx, plan) = db
             .plan("parent", &[drop_column("v"), retype("w", "bigint")])
             .await;
-        assert!(plan.notes.is_empty(), "{:?}", plan.notes);
+        // Only the rewrite of the type change is said (#560 gate 1), nothing of the child.
+        assert_eq!(
+            plan.notes,
+            [
+                DdlNote::TableLocked {
+                    waits: LockWaits::ReadsAndWrites
+                },
+                DdlNote::TableRewrite {
+                    reason: RewriteReason::TypeChange,
+                    names: vec!["w".into()],
+                },
+            ]
+        );
         let o = db.s.apply_ddl(&ctx, &plan).await.unwrap();
         assert!(applied(&o), "{o:?}");
         let child = db.raw.table_info(&db.obj("child")).await.unwrap();
@@ -1833,11 +2042,20 @@ async fn serial_type_change_notes_the_sequence_it_keeps() {
         let (ctx, plan) = db.plan("t", &ops).await;
         assert_eq!(
             plan.notes,
-            [DdlNote::SequenceTypeKept {
-                column: "id".into(),
-                sequence: "t_id_seq".into(),
-                type_name: "integer".into(),
-            }]
+            [
+                DdlNote::SequenceTypeKept {
+                    column: "id".into(),
+                    sequence: "t_id_seq".into(),
+                    type_name: "integer".into(),
+                },
+                DdlNote::TableLocked {
+                    waits: LockWaits::ReadsAndWrites
+                },
+                DdlNote::TableRewrite {
+                    reason: RewriteReason::TypeChange,
+                    names: vec!["id".into(), "n".into()],
+                },
+            ]
         );
         let o = db.s.apply_ddl(&ctx, &plan).await.unwrap();
         assert!(applied(&o), "{o:?}");

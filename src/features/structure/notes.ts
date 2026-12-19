@@ -46,6 +46,10 @@ export function noteText(note: DdlNote): string {
         note.exclusion === true,
         typeof note.partitions === "number" ? note.partitions : 0,
       );
+    case "tableLocked":
+      return c.notes.tableLocked(String(note.waits));
+    case "tableRewrite":
+      return c.notes.tableRewrite(String(note.reason), listedNames(note.names));
     // Table actions (Task 11 / Task 16). `cascade` alone does not say which action: the dialog
     // words it with `tableActionNoteText`; here it reads as the drop's, the wider one.
     case "cascade":
