@@ -169,6 +169,15 @@ impl SqlServerSession {
         self.conn.is_lost()
     }
 
+    /// No call holds the client, and a lost session's client was dropped.
+    #[cfg(test)]
+    pub(crate) fn client_is_released(&self) -> bool {
+        match self.conn.client.try_lock() {
+            Ok(slot) => !self.conn.is_lost() || slot.is_none(),
+            Err(_) => false,
+        }
+    }
+
     /// Ends the session: it is lost from now on, and its stream is closed once no call
     /// holds it (a call in flight drops it when it ends); waits [`CLOSE_GRACE`] at most
     /// for each step.

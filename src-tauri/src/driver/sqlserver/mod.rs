@@ -9,7 +9,7 @@
 //! - `conn.rs`: the one connection of a session and every call on it (`with_client`,
 //!   `rows`), lost on a broken link or an abandoned call; the canceller (Task 10).
 //! - `errors.rs`: tiberius errors as `AppError`s, never with the password.
-//! - `browse.rs`: databases, schemas, tables and views.
+//! - `browse.rs`: databases, schemas, tables and views, each read bounded in time.
 //! - Built by later tasks, `Invalid` "… not built yet" until then: `exec.rs` and
 //!   `value.rs` (Task 10), `meta.rs` (Task 11), `ddl.rs` (Task 12), `apply.rs` (Task 13).
 //!
