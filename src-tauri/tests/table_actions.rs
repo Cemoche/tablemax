@@ -2,11 +2,11 @@
 //! `Session::ddl_context`, `ddl::table_action::plan_table_action` and `Session::apply_ddl`,
 //! the path `SessionManager::table_action_apply` takes, against the real servers.
 //!
-//! Structure editing is not switched on yet (`structure_editing_ready` is false for every
-//! driver until the activation pull request, #560): PostgreSQL and MySQL / MariaDB sessions
-//! come from their test-only `connect_*_editing_structure`. SQLite has no `apply_ddl` yet
-//! (Task 10, #210): its tests run the generated statements as they are on a real database
-//! file, to check what they do, and check that the session refuses a table action.
+//! PostgreSQL and MySQL / MariaDB sessions come from their test-only
+//! `connect_*_editing_structure` (written while the capability was off; it is on since the
+//! activation, #560). The SQLite tests (written before its `apply_ddl`, Task 10) run the
+//! generated statements as they are on a real database file, to check what they do, and
+//! check that the session refuses a plan made from a hand-made context.
 //!
 //! Each test creates its own schema / database and drops it at the end.
 
@@ -559,7 +559,8 @@ async fn sqlite_truncate_resets_autoincrement() {
     sqlite_run(&*s, &plan).await;
     run(&*s, &format!("INSERT INTO {t} (v) VALUES ('d')")).await;
     assert_eq!(first(&*s, &format!("SELECT id FROM {t}")).await, "1");
-    // The table is still there; the session refuses a table action until Task 10 (#210).
+    // The table is still there; the session refuses a plan made from this hand-made
+    // context (not the one it reads under its lock).
     assert!(s.table_info(&ctx.info.object).await.is_ok());
     let e = s.apply_ddl(&ctx, &plan).await.unwrap_err();
     assert_eq!(e.kind, ErrorKind::Invalid);

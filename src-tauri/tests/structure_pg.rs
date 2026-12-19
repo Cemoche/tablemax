@@ -2,10 +2,9 @@
 //! Task 8): `Session::ddl_context`, `ddl::plan` and `Session::apply_ddl`, the path
 //! `SessionManager::structure_apply` takes, against the real server.
 //!
-//! PostgreSQL structure editing is not switched on yet (`structure_editing_ready` stays
-//! false until its own pull request, with the interface): these tests open their editing
-//! sessions with `connect_postgres_editing_structure`, the test-only constructor, and
-//! `structure_editing_stays_off_until_activated` checks that every other session refuses.
+//! These tests open their editing sessions with `connect_postgres_editing_structure`, the
+//! test-only constructor (written while the capability was off); since the activation
+//! (#560) `structure_editing_is_offered` checks that the app's own sessions edit too.
 //!
 //! Each test creates its own schema `t_<random>` and drops it at the end, even when an
 //! assertion fails. Own binary: it shortens the process-wide lock wait bound to
@@ -2331,17 +2330,16 @@ async fn role_without_ownership_is_refused_cleanly() {
 }
 
 // ---------------------------------------------------------------------------------------
-// Not switched on yet
+// Switched on (activation, #560)
 // ---------------------------------------------------------------------------------------
 
-/// Until its own pull request turns the PostgreSQL arm of `structure_editing_ready` on,
-/// the capability is off and every session the app opens (`driver::connect`, what the
-/// manager calls) refuses to read a structure context or run a plan. That pull request
-/// turns this test into `structure_editing_is_offered`.
+/// The activation pull request turned the PostgreSQL arm of `structure_editing_ready` on:
+/// every session the app opens (`driver::connect`, what the manager calls) reads a structure
+/// context and runs a plan, as the test-only editing sessions do.
 #[tokio::test]
-async fn structure_editing_stays_off_until_activated() {
-    assert!(!structure_editing_ready(DriverKind::Postgres));
-    assert!(!capabilities(DriverKind::Postgres).structure_editing);
+async fn structure_editing_is_offered() {
+    assert!(structure_editing_ready(DriverKind::Postgres));
+    assert!(capabilities(DriverKind::Postgres).structure_editing);
     for url in pg_urls() {
         let db = db(&url).await;
         db.exec(&format!(
@@ -2349,17 +2347,14 @@ async fn structure_editing_stays_off_until_activated() {
             db.q("t")
         ))
         .await;
-        let (ctx, plan) = db.plan("t", &[comment("v", "x")]).await;
         let before = db.snapshot("t").await;
         let any = tablemax_lib::driver::connect(&db.params).await.unwrap();
         let app = any.sql().unwrap();
-        let off = ddl::not_available().message;
-        assert_eq!(
-            app.ddl_context(&db.obj("t")).await.unwrap_err().message,
-            off
-        );
-        assert_eq!(app.apply_ddl(&ctx, &plan).await.unwrap_err().message, off);
-        assert_eq!(db.snapshot("t").await, before);
+        let ctx = app.ddl_context(&db.obj("t")).await.unwrap();
+        let plan = ddl::plan(&ctx, &[comment("v", "x")]).unwrap();
+        let o = app.apply_ddl(&ctx, &plan).await.unwrap();
+        assert!(applied(&o), "{o:?}");
+        assert_ne!(db.snapshot("t").await, before);
         app.close().await.unwrap();
     }
 }

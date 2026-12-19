@@ -1528,8 +1528,8 @@ async fn a_replaced_table_is_refused_before_the_safe_mode_question() {
 /// again under the same name, a tab bound on another server and a tab that sent no identity
 /// are refused with the grid commit's messages before the safe mode question, whatever the
 /// confirmation, and nothing is run: the table keeps its rows. The tab's own identity gets
-/// past the checks (the structure editing capability is off here: the answer is then the
-/// capability's refusal, not an identity one).
+/// past the checks and reaches the plan, which differs from the (empty) preview sent: the
+/// approval's refusal, not an identity one, and still nothing runs.
 #[tokio::test]
 async fn a_recreated_table_or_another_server_refuses_truncate_and_drop() {
     for fx in all_fixtures().await {
@@ -1538,8 +1538,10 @@ async fn a_recreated_table_or_another_server_refuses_truncate_and_drop() {
         fx.run(&create).await;
         fx.run(&format!("INSERT INTO {t} VALUES (1, 1)")).await;
         let read = identity(&fx.mgr, &fx.ws, &obj).await.expect("an identity");
+        // Never the plan of either action: whatever gets past the identity checks stops at
+        // the comparison with the approved preview.
         let shown = StructurePreview {
-            statements: vec![format!("DROP TABLE {t}")],
+            statements: vec![],
             transactional: true,
             notes: vec![],
         };
@@ -1571,9 +1573,13 @@ async fn a_recreated_table_or_another_server_refuses_truncate_and_drop() {
             // No identity at all.
             let e = apply(action, true, None).await.unwrap_err();
             assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, TABLE_NOT_IDENTIFIED), "{k:?}");
-            // The tab's own identity: past both checks, stopped by the capability.
+            // The tab's own identity: past both checks, stopped by the approval.
             let e = apply(action, true, Some(&read)).await.unwrap_err();
-            assert_eq!(e.message, tablemax_lib::driver::ddl::not_available().message, "{k:?} {action:?}");
+            assert_eq!(
+                (e.kind, e.message.as_str()),
+                (ErrorKind::Invalid, tablemax_lib::driver::ddl::STRUCTURE_CHANGED),
+                "{k:?} {action:?}"
+            );
         }
         assert_eq!(int(&cell(&fx.page("ta").await, 0, "v")), 1, "{k:?}: the table was written");
 
