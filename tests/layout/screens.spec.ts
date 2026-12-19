@@ -342,6 +342,22 @@ const SCREENS: Screen[] = [
       },
     }),
   ),
+  ...(["Truncate", "Drop"] as const).map(
+    (action): Screen => ({
+      // Structure editing, Task 16: off on every engine in a default build, on in this scenario.
+      name: `${action} table dialog from the sidebar, long table name`,
+      scenario: { connections: THREE, structureEditing: true },
+      open: async (page) => {
+        await openWorkspace(page, LONG_ROW);
+        await page.getByRole("treeitem", { name: /^table_an_extremely_long/ }).click({ button: "right" });
+        await page.getByRole("menuitem", { name: `${action}…` }).click();
+        const dialog = page.getByRole("dialog", { name: `${action} table` });
+        await expect(dialog).toBeVisible();
+        await dialog.getByRole("checkbox", { name: "Cascade" }).check();
+        await expect(dialog.getByText(/ CASCADE$/)).toBeVisible();
+      },
+    }),
+  ),
   {
     name: "CSV import window from the sidebar, long names",
     scenario: { connections: THREE },

@@ -30,6 +30,8 @@ export interface FakeScenario {
    * `available` is what a manual check finds (`null`, the default: up to date).
    */
   updates?: { askNow?: boolean; available?: Record<string, unknown> | null };
+  /** The connection edits structure (off on every engine in a default build): Truncate… / Drop…. */
+  structureEditing?: boolean;
 }
 
 export const FAKE_MARKER = "tablemax-layout-fake-backend";
@@ -128,7 +130,7 @@ export function installFakeBackend(scenario: FakeScenario): void {
     documents: false,
     databaseSwitch: true,
     throughput: false,
-    structureEditing: false,
+    structureEditing: s.structureEditing === true,
     boards: false,
     diagrams: false,
     users: false,
@@ -264,7 +266,21 @@ export function installFakeBackend(scenario: FakeScenario): void {
       foreignKeys: [],
       rowKey: ["id"],
       hasRowid: false,
+      identity: "layout-identity",
     }),
+    // Truncate / drop (structure editing, Task 16): the statement and a long note.
+    table_action_preview: (a) => {
+      const o = a.object as { schema: string | null; name: string };
+      const action = a.action as { kind: string; cascade?: boolean };
+      const name = `"${o.schema ?? "public"}"."${o.name}"`;
+      return {
+        statements: [
+          `${action.kind === "drop" ? "DROP TABLE" : "TRUNCATE TABLE"} ${name}${action.cascade ? " CASCADE" : ""}`,
+        ],
+        transactional: true,
+        notes: action.cascade ? [{ kind: "cascade" }] : [{ kind: "deleteTriggersSkipped" }],
+      };
+    },
     // The SQL the pending changes of a table tab would run (shown under the grid once a cell is edited).
     changes_preview: () => ["UPDATE wide_table SET col_1 = 'edited' WHERE id = 1;"],
     table_page: (a) => {

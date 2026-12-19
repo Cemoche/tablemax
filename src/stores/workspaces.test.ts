@@ -152,6 +152,24 @@ test("opening the same table twice activates the existing tab", async () => {
   expect(ws().activeTabId).toBe(ws().tabs[0].id);
 });
 
+test("closeTableTabs closes every tab of the dropped table and only those", async () => {
+  const id = await open();
+  const { openTableTab, openQueryTab, closeTableTabs } = useWorkspaces.getState();
+  openTableTab(id, { schema: "public", name: "users" });
+  openTableTab(id, { schema: "public", name: "orders" });
+  openTableTab(id, { schema: "audit", name: "users" });
+  openQueryTab(id);
+  closeTableTabs(id, { schema: "public", name: "users" });
+  expect(ws().tabs.map((t) => (t.kind === "table" ? `${t.object.schema}.${t.object.name}` : t.kind))).toEqual([
+    "public.orders",
+    "audit.users",
+    "query",
+  ]);
+  // Nothing of the table left: no-op.
+  closeTableTabs(id, { schema: "public", name: "users" });
+  expect(ws().tabs).toHaveLength(3);
+});
+
 test("can open 200 tabs without limit", async () => {
   const id = await open();
   for (let i = 0; i < 200; i++) useWorkspaces.getState().openQueryTab(id);
