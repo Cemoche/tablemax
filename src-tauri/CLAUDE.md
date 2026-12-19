@@ -106,6 +106,23 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   `MAX_MESSAGE_BYTES` (a database quotes the value it refuses). MySQL / MariaDB: only a
   base table on a transactional engine without an `INSERT` trigger (fails closed). The
   caller applies safe mode first.
+  `ddl/` (structure editing, plan `2026-12-08-tablemax-structure-editing-01.md`): the wire
+  types (`AlterOp`, `TableAction`, `DdlNote`, `StructurePreview`), the common validation
+  (`validate`, `fragment.rs`: a typed type or default is one expression, written byte for
+  byte), one generator per engine (`postgres.rs`, `mysql.rs`, `sqlite.rs` with
+  `sqlite_create.rs` for the rebuild, `table_action.rs` for truncate / drop): `plan(ctx, ops)`
+  is a pure function of the structure read from the database (`Session::ddl_context`, never
+  the `table_info` cache), so the preview and the commit share it. `Session::apply_ddl`
+  (`apply_ddl_cancellable`, per driver in `postgres.rs`, `mysql/structure.rs`,
+  `sqlite/structure.rs`) runs a plan: only statements of the generator's shapes naming the
+  context's table (table actions: exactly the plan `plan_table_action` writes), the context
+  read again under the table's lock (`STRUCTURE_CHANGED` otherwise), lock waits bounded
+  (`ddl_lock_timeout_secs`), the user's Cancel checked between statements. The capability is
+  `driver::structure_editing_ready` (mirror `STRUCTURE_EDITING` in `src/stores/workspaces.ts`).
+  Rule: **every DDL write path goes through the manager's safe mode guard**
+  (`SessionManager::structure_apply` / `table_action_apply`: unconfirmed writes refused on a
+  protected connection before anything is read, the approved preview required and compared
+  field by field with the plan made at commit time). Never call `apply_ddl` from elsewhere.
   `accounts/`: users, roles and privileges, read only (`list_accounts`, `account_detail`
   dispatch by dialect to `postgres.rs` / `mysql.rs`; every statement in the file's
   `ALL_SQL`, tested to be a read that never names a password or hash column nor reads

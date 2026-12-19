@@ -2,10 +2,9 @@
 //! Task 10): `Session::ddl_context`, `ddl::plan` and `Session::apply_ddl`, the path
 //! `SessionManager::structure_apply` takes, on real database files in temporary folders.
 //!
-//! SQLite structure editing is not switched on yet (`structure_editing_ready` stays false
-//! until its own pull request, with the interface): these tests open their editing sessions
-//! with `connect_sqlite_editing_structure`, the test-only constructor, and
-//! `structure_editing_stays_off_until_activated` checks that every other session refuses.
+//! These tests open their editing sessions with `connect_sqlite_editing_structure`, the
+//! test-only constructor (written while the capability was off); since the activation
+//! (#560) `structure_editing_is_offered` checks that the app's own sessions edit too.
 //!
 //! What is checked from outside goes through a second rusqlite connection on the same file
 //! (never `std::fs` on a file a connection holds: closing it would drop SQLite's locks).
@@ -985,18 +984,19 @@ async fn context_reads_dependents_references_and_counter() {
     assert!(ctx.info.identity.is_some());
 }
 
+/// Since the activation (#560) every session the app opens (`connect_sqlite`) reads a
+/// structure context and runs a plan, a rebuild included.
 #[tokio::test]
-async fn structure_editing_stays_off_until_activated() {
-    assert!(!structure_editing_ready(DriverKind::Sqlite));
-    assert!(!capabilities(DriverKind::Sqlite).structure_editing);
+async fn structure_editing_is_offered() {
+    assert!(structure_editing_ready(DriverKind::Sqlite));
+    assert!(capabilities(DriverKind::Sqlite).structure_editing);
     let db = db("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);").await;
-    let (ctx, plan) = db.plan("t", &[retype("v", "BLOB")]).await;
     let before = db.snapshot(&["t"]);
     let app = connect_sqlite(&db.path).await.unwrap();
-    let off = ddl::not_available().message;
-    assert_eq!(app.ddl_context(&obj("t")).await.unwrap_err().message, off);
-    assert_eq!(app.apply_ddl(&ctx, &plan).await.unwrap_err().message, off);
-    assert_eq!(db.snapshot(&["t"]), before);
+    let ctx = app.ddl_context(&obj("t")).await.unwrap();
+    let plan = ddl::plan(&ctx, &[retype("v", "BLOB")]).unwrap();
+    assert_applied(&app.apply_ddl(&ctx, &plan).await);
+    assert_ne!(db.snapshot(&["t"]), before);
     app.close().await.unwrap();
 }
 

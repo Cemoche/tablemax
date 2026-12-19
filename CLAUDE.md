@@ -16,6 +16,8 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
 - `src-tauri/` — Rust backend and Tauri app (rules: `src-tauri/CLAUDE.md`).
 - `docs/superpowers/specs/` — design spec: `2026-10-16-tablemax-design.md` (goals, non-goals, anti-goals);
   UI redesign: `2026-10-19-tablemax-ui-redesign-design.md` (with dated amendments).
+  Structure editing: `2026-12-08-tablemax-structure-editing-design.md` (roadmap of four steps,
+  SQL per engine, decisions; dated amendment of the activation).
 - `docs/superpowers/plans/` — implementation plans, one per milestone (`### Task N` sections).
 - `docs/release-notes/` — the curated notes of each release, `<version>.md`, and what may be
   announced (`README.md`).
@@ -24,7 +26,9 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
   the UI redesign's (`ui-redesign-followups.md`, `ui-redesign-manual-check.md`), distribution's
   (`distribution-01-followups.md`, `distribution-01-manual-check.md`: Linux, Mac and Windows
   checks a human must do, updates included), `team-setup.md`,
-  import and export step 1's (`import-export-01-followups.md`, `import-export-01-manual-check.md`).
+  import and export step 1's (`import-export-01-followups.md`, `import-export-01-manual-check.md`),
+  structure editing step 1's (`structure-editing-01-followups.md`,
+  `structure-editing-01-manual-check.md`: the checks before the activation, #560).
 - `scripts/` — test stack (`test-dbs.sh`, `test-secrets.sh`), `demo-db.sh` (seeds from
   `scripts/demo/`, MongoDB's `shop` from `mongo.js`), team tooling
   (`plan-to-issues.mjs`, `github-bootstrap.sh`, `check-no-secrets.sh`), release checks

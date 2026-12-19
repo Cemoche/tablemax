@@ -357,3 +357,46 @@ Le plan ne dépend d'aucune réponse ; chacune changerait une tâche précise.
 - Le texte exact des messages d'erreur du backend, en anglais, avec le format « change <i>: … »
   quand une opération est en cause.
 - Le découpage fin des tests au-delà de ceux que le plan nomme.
+
+## Amendement 2026-12-19 — livré, écarts, activation (#218, #560)
+
+Livré (Tasks 1 à 16, puis les portes de #560 : PR #929, #930, #927) : tout le §3 et le §4 de
+l'étape 1, sur PostgreSQL, MySQL, MariaDB et SQLite. La capacité `structureEditing` est
+allumée pour ces quatre moteurs par la PR d'activation (brouillon tant que la vérification
+manuelle `docs/notes/structure-editing-01-manual-check.md` n'est pas faite par le
+propriétaire). Écarts et précisions par rapport au texte ci-dessus :
+
+- **Verrou PostgreSQL** : pas toujours `ACCESS EXCLUSIVE`. Un seul `LOCK TABLE` avant la
+  première instruction, dans le mode le plus faible qui couvre tout le plan
+  (`ddl::postgres::lock_of`) : `SHARE` pour des créations d'index seules (les lecteurs
+  continuent), `SHARE UPDATE EXCLUSIVE` pour des commentaires seuls, `SHARE ROW EXCLUSIVE` pour
+  les deux, `ACCESS EXCLUSIVE` sinon. Plus `statement_timeout` de 10 min par instruction
+  (`DDL_STATEMENT_TIMEOUT_SECS`, ou la limite plus courte du rôle) et
+  `idle_in_transaction_session_timeout`.
+- **Nouvelles notes** (toutes avec leur texte dans `strings.structureEdit.changes.notes`, une
+  fixture `src-tauri/tests/fixtures/structure/ddl-notes.json` garde la liste complète) :
+  `tableLocked` (qui attend), `tableRewrite` (changement de type, nullabilité, défaut calculé
+  par ligne, construction d'index, suppression de colonne MySQL), `childrenAffected`
+  (enfants d'héritage et partitions PostgreSQL, 20 nommés + total), `constraintsAffected`,
+  `constraintDropped`, `sequenceTypeKept`, `valuesConverted` (SQLite), et pour vider /
+  supprimer `cascade`, `autoIncrementReset`, `deleteTriggersSkipped`, `deleteTriggersFire`,
+  `referencedBy`, `viewsBroken`.
+- **MySQL / MariaDB** : aucune clause `ALGORITHM` / `LOCK` (le serveur choisit ; un `LOCK=NONE`
+  explicite refuserait des `ALTER` qu'il sait faire) ; l'aperçu dit ce qui peut copier ou
+  verrouiller. **Reste ouvert** (décision du propriétaire à l'activation) : entre la relecture
+  du contexte et le verrou de métadonnées de l'`ALTER`, un `ALTER` d'une autre connexion déjà
+  en file peut être défait en silence (`driver/mysql/structure.rs`, « What is left open »).
+- **Annulation entre deux instructions** : `Session::apply_ddl_cancellable` vérifie le Cancel
+  de l'utilisateur avant chaque instruction (une annulation envoyée au serveur entre deux
+  instructions ne stoppait rien).
+- **Aperçu approuvé obligatoire** pour tout commit de structure et toute action de table : le
+  commit compare champ par champ (instructions, notes, transactionnel) l'aperçu montré et celui
+  recalculé, et n'exécute rien s'ils diffèrent.
+- **Objets système** refusés dans `ddl_context` sur les trois familles (PostgreSQL
+  `pg_catalog`, `information_schema`, `pg_toast*`, `pg_temp_*` d'une autre session ; MySQL
+  `mysql`, `information_schema`, `performance_schema`, `sys` ; SQLite `sqlite_*`), et toutes les
+  lectures de catalogue PostgreSQL qualifiées par `pg_catalog.` (opérateurs et casts : #928).
+- **Vider / supprimer** : la suppression demande de taper le nom de la table ; l'action vérifie
+  l'identité de la table lue par l'onglet (table recréée, autre serveur ou autre fichier :
+  rien ne part). `CASCADE` ne nomme pas encore ce qu'il atteint (#729).
+- Suites : `docs/notes/structure-editing-01-followups.md`.

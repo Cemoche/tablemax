@@ -1,8 +1,9 @@
 //! Structure editing on MySQL 8.4 and MariaDB 11.4 (`Session::ddl_context`,
 //! `Session::apply_ddl`; plan `2026-12-08-tablemax-structure-editing-01.md`, Task 9), on the
 //! real servers of `scripts/test-dbs.sh env`. Every test works in its own database, dropped
-//! at the end. The sessions under test come from `connect_mysql_editing_structure`:
-//! the capability stays off until the interface ships (`structure_editing_is_not_offered_yet`).
+//! at the end. The sessions under test come from `connect_mysql_editing_structure` (written
+//! while the capability was off); since the activation (#560) `structure_editing_is_offered`
+//! checks that the app's own sessions edit too.
 
 mod common;
 
@@ -306,24 +307,22 @@ fn assert_refused(r: Result<StructureOutcome, AppError>, message: &str, what: &s
     }
 }
 
-/// The capability stays off for this PR: the app's sessions (`connect_mysql`) refuse
-/// structure editing, whatever the plan.
+/// Since the activation (#560) the app's own sessions (`connect_mysql`) edit structure.
 #[tokio::test]
-async fn structure_editing_is_not_offered_yet() {
+async fn structure_editing_is_offered() {
     for kind in [DriverKind::MySql, DriverKind::MariaDb] {
-        assert!(!structure_editing_ready(kind));
-        assert!(!capabilities(kind).structure_editing);
+        assert!(structure_editing_ready(kind));
+        assert!(capabilities(kind).structure_editing);
     }
     for (url, kind) in targets() {
         let fx = fixture(&url, kind).await;
         fx.run("CREATE TABLE t (a int)").await;
-        let ctx = fx.context("t").await;
-        let plan = ddl::plan(&ctx, &[alter("a", comment("k"))]).unwrap();
         let app = connect_mysql(&fx.params).await.unwrap();
-        let refused = ddl::not_available().message;
-        assert_eq!(app.ddl_context(&fx.obj("t")).await.unwrap_err().message, refused);
-        assert_refused(app.apply_ddl(&ctx, &plan).await, &refused, "app session");
-        assert_eq!(fx.column_info("t", "a", "COLUMN_COMMENT").await, CellValue::Text(String::new()));
+        let ctx = app.ddl_context(&fx.obj("t")).await.unwrap();
+        let plan = ddl::plan(&ctx, &[alter("a", comment("k"))]).unwrap();
+        let out = app.apply_ddl(&ctx, &plan).await.unwrap();
+        assert!(out.applied && out.error.is_none(), "{kind:?}: {out:?}");
+        assert_eq!(fx.column_info("t", "a", "COLUMN_COMMENT").await, CellValue::Text("k".into()));
     }
 }
 

@@ -124,6 +124,9 @@ test("object_context_menu_actions: the items, in order, and what each does", asy
     M.copyName,
     M.copyCreate,
     M.copySelectTop,
+    // Structure editing is on for PostgreSQL (activation, #560).
+    strings.tableActions.menu.truncate,
+    strings.tableActions.menu.drop,
     M.refresh,
   ]);
   // The two scripts sit under a "Copy script as" heading.
@@ -384,8 +387,10 @@ test("export_entry_for_tables_and_views", async () => {
 
 test("menu_offers_truncate_and_drop_for_tables_with_the_capability", async () => {
   const T = strings.tableActions.menu;
-  // Off on every engine today: the default menu has neither entry.
-  let view = render(<ObjectSidebar workspace={workspace} />);
+  // A connection without the capability (an engine that does not edit structure): neither entry.
+  const readOnly = { ...workspace, capabilities: { ...sqlCapabilities("postgres"), structureEditing: false } };
+  useWorkspaces.setState({ workspaces: [readOnly] });
+  let view = render(<ObjectSidebar workspace={readOnly} />);
   let menu = await openMenu(/orders/);
   expect(within(menu).queryByRole("menuitem", { name: T.truncate })).toBeNull();
   expect(within(menu).queryByRole("menuitem", { name: T.drop })).toBeNull();

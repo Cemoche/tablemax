@@ -828,21 +828,16 @@ pub struct Capabilities {
     pub processes: bool,
 }
 
-/// Structure editing is offered once the task that ships it for a driver turns its arm on
-/// (plan `2026-12-08-tablemax-structure-editing-01.md`: Task 8 PostgreSQL, Task 9 MySQL and
-/// MariaDB, Task 10 SQLite); never on MongoDB. One arm per line, kept apart by the comment
-/// lines, so those tasks merge without conflicts. Mirror: `STRUCTURE_EDITING` in
-/// `src/stores/workspaces.ts`.
+/// Structure editing (plan `2026-12-08-tablemax-structure-editing-01.md`): on for
+/// PostgreSQL, MySQL, MariaDB and SQLite since the activation PR (issue #560, its gates met;
+/// manual check `docs/notes/structure-editing-01-manual-check.md`); never on MongoDB, and
+/// off for any other driver until a task of its own turns it on. Mirror:
+/// `STRUCTURE_EDITING` in `src/stores/workspaces.ts`.
 pub fn structure_editing_ready(kind: DriverKind) -> bool {
     match kind {
-        // Task 8
-        DriverKind::Postgres => false,
-        // Task 9
-        DriverKind::MySql => false,
-        DriverKind::MariaDb => false,
-        // Task 10
-        DriverKind::Sqlite => false,
-        // MongoDB (read-only documents) and any driver added later: off until its own task.
+        DriverKind::Postgres | DriverKind::MySql | DriverKind::MariaDb | DriverKind::Sqlite => true,
+        // MongoDB (read-only documents), Redis, SQL Server, ClickHouse and any driver added
+        // later: off until its own task.
         _ => false,
     }
 }
@@ -1295,19 +1290,18 @@ mod tests {
         assert_eq!(wire["sqlEditor"], false);
     }
 
-    /// Structure editing stays off until the task that ships a driver turns it on.
-    /// Each of Tasks 8 to 10 removes only its own assertion line(s), never the comment
-    /// lines, so their branches merge without conflicts.
+    /// Structure editing is on for the four SQL engines of step 1 (activation, #560).
     #[test]
-    fn structure_editing_not_ready_yet() {
-        // Task 8
-        assert!(!structure_editing_ready(DriverKind::Postgres));
-        // Task 9
-        assert!(!structure_editing_ready(DriverKind::MySql));
-        assert!(!structure_editing_ready(DriverKind::MariaDb));
-        // Task 10
-        assert!(!structure_editing_ready(DriverKind::Sqlite));
-        // End of the per-driver lines.
+    fn structure_editing_is_on_for_the_step_1_engines() {
+        for kind in [
+            DriverKind::Postgres,
+            DriverKind::MySql,
+            DriverKind::MariaDb,
+            DriverKind::Sqlite,
+        ] {
+            assert!(structure_editing_ready(kind), "{kind:?}");
+            assert!(capabilities(kind).structure_editing, "{kind:?}");
+        }
     }
 
     /// A document session with no data: enough to exercise `AnySession` before the
