@@ -383,16 +383,17 @@ async fn trigger_counts_do_not_break_expect_one() {
         let mut f = Fixture::new(url).await;
         f.run(ORDERS).await;
         f.run("CREATE TABLE $s.audit (id int IDENTITY PRIMARY KEY, what nvarchar(20))").await;
-        // A trigger without SET NOCOUNT ON: its own counts (3 rows, then 1) reach the client.
+        // A trigger without SET NOCOUNT ON whose LAST statement touches 3 rows: its counts
+        // reach the client before the statement's own 1.
         f.run(
             "CREATE TRIGGER $s.orders_audit ON $s.orders AFTER UPDATE, DELETE AS \
              BEGIN \
-               INSERT INTO $s.audit (what) VALUES (N'a'), (N'b'), (N'c'); \
                UPDATE $s.audit SET what = N'z' WHERE what = N'a'; \
+               INSERT INTO $s.audit (what) VALUES (N'a'), (N'b'), (N'c'); \
              END",
         )
         .await;
-        // An INSTEAD OF trigger that does nothing: the row is skipped, not stale.
+        // An INSTEAD OF trigger that does nothing.
         f.run("CREATE TABLE $s.frozen (id int NOT NULL PRIMARY KEY, v int)").await;
         f.run("INSERT INTO $s.frozen VALUES (1, 1)").await;
         f.run("CREATE TRIGGER $s.frozen_keep ON $s.frozen INSTEAD OF UPDATE AS BEGIN SET NOCOUNT ON; END")
@@ -422,11 +423,11 @@ async fn trigger_counts_do_not_break_expect_one() {
         }];
         let (stmts, expect, probes) = built(&frozen, &change);
         let out = s.apply_probed(&stmts, &expect, &probes).await.unwrap();
-        // The INSTEAD OF trigger's statement reports the row as touched or not: either way
-        // nothing is called stale while the row is there.
-        if !out.applied {
-            assert_eq!(out.error.unwrap().message, dml::SKIPPED_ROW);
-        }
+        // SQL Server counts the row handed to the INSTEAD OF trigger as touched: the commit
+        // is applied although the trigger kept the row as it was (a limit, `apply.rs` docs).
+        assert!(out.applied, "{out:?}");
+        assert_eq!(out.affected, [1]);
+        assert_eq!(f.scalar("SELECT v FROM $s.frozen WHERE id = 1").await, 1);
         f.drop_all().await;
     }
 }
@@ -514,6 +515,105 @@ async fn replaced_table_is_refused() {
         assert_eq!(e.message, dml::TABLE_REPLACED);
         let left = s.execute("SELECT @@TRANCOUNT AS n").await.unwrap();
         assert_eq!(int_of(&left.result.unwrap().rows[0][0]), 0);
+        f.drop_all().await;
+    }
+}
+
+/// Review of #944: the identity covers the column list. Two columns swapped with
+/// `sp_rename`, or a column retyped, after the tab read the table: the commit is refused
+/// and nothing is written. A new index changes nothing a commit relies on: it goes through.
+#[tokio::test]
+async fn column_changes_are_refused_index_changes_are_not() {
+    let Some(urls) = mssql_urls() else { return };
+    for url in &urls {
+        let mut f = Fixture::new(url).await;
+        let create = "CREATE TABLE $s.people (id int NOT NULL PRIMARY KEY, \
+                      first_name nvarchar(20) NULL, last_name nvarchar(20) NULL); \
+                      INSERT INTO $s.people VALUES (1, N'Ada', N'Lovelace');";
+        f.run(create).await;
+        let s = session(url).await;
+        let edit = |info: &TableInfo| {
+            built(
+                info,
+                &[RowChange::Update {
+                    key: key(1),
+                    set: vec![("first_name".into(), text("Grace"))],
+                }],
+            )
+        };
+        let q = f.q.clone();
+        let rename = |from: &str, to: &str| {
+            format!("EXEC sp_rename N'{q}.people.{from}', N'{to}', 'COLUMN';")
+        };
+
+        // Swapped names: the UPDATE would write the last name.
+        let info = s.table_info(&f.obj("people")).await.unwrap();
+        let (stmts, expect, probes) = edit(&info);
+        f.run(&format!(
+            "{} {} {}",
+            rename("first_name", "tmp_name"),
+            rename("last_name", "first_name"),
+            rename("tmp_name", "last_name")
+        ))
+        .await;
+        let e = s.apply_guarded(&stmts, &expect, &probes, &guard(&info)).await.unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Invalid, dml::TABLE_REPLACED));
+        assert_eq!(f.scalar("SELECT COUNT(*) FROM $s.people WHERE first_name = N'Grace' OR last_name = N'Grace'").await, 0);
+
+        // Retyped under the same name.
+        let info = s.table_info(&f.obj("people")).await.unwrap();
+        let (stmts, expect, probes) = edit(&info);
+        f.run("ALTER TABLE $s.people ALTER COLUMN first_name nvarchar(40) NULL").await;
+        let e = s.apply_guarded(&stmts, &expect, &probes, &guard(&info)).await.unwrap_err();
+        assert_eq!(e.message, dml::TABLE_REPLACED);
+
+        // A new index: the same table for a commit.
+        let info = s.table_info(&f.obj("people")).await.unwrap();
+        let (stmts, expect, probes) = edit(&info);
+        f.run("CREATE INDEX ix_people_last ON $s.people (last_name)").await;
+        let out = s.apply_guarded(&stmts, &expect, &probes, &guard(&info)).await.unwrap();
+        assert!(out.applied, "{out:?}");
+        assert_eq!(f.scalar("SELECT COUNT(*) FROM $s.people WHERE first_name = N'Grace'").await, 1);
+        f.drop_all().await;
+    }
+}
+
+/// Review of #944: two commits on an empty table (the guard's exclusive table lock) end
+/// clearly: the second waits for the first, then commits too.
+#[tokio::test]
+async fn concurrent_commits_on_an_empty_table_both_end() {
+    let Some(urls) = mssql_urls() else { return };
+    for url in &urls {
+        let mut f = Fixture::new(url).await;
+        f.run("CREATE TABLE $s.empty (id int IDENTITY NOT NULL PRIMARY KEY, note nvarchar(20) NULL)").await;
+        let (a, b) = (session(url).await, session(url).await);
+        let info = a.table_info(&f.obj("empty")).await.unwrap();
+        let insert = |note: &str| {
+            built(
+                &info,
+                &[RowChange::Insert {
+                    values: vec![("note".into(), text(note))],
+                }],
+            )
+        };
+        let (sa, ea, pa) = insert("a");
+        let (sb, eb, pb) = insert("b");
+        let g = guard(&info);
+        let (ra, rb) = tokio::time::timeout(
+            Duration::from_secs(40),
+            async {
+                tokio::join!(
+                    a.apply_guarded(&sa, &ea, &pa, &g),
+                    b.apply_guarded(&sb, &eb, &pb, &g)
+                )
+            },
+        )
+        .await
+        .expect("both commits end");
+        for out in [ra.unwrap(), rb.unwrap()] {
+            assert!(out.applied, "{out:?}");
+        }
+        assert_eq!(f.scalar("SELECT COUNT(*) FROM $s.empty").await, 2);
         f.drop_all().await;
     }
 }
