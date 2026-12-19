@@ -3,8 +3,9 @@
 # until the server's attention acknowledgement, which SQL Server sends in a message of its
 # own when it ends the interrupted request with a DONE of its own (a `WAITFOR`), decoding
 # every token on the way as before (ENVCHANGE keeps the transaction descriptor right), and
-# refuses to send an attention on a connection poisoned by a half-sent message (marked
-# `TableMax (#330)` there). Used through `[patch.crates-io]` in `src-tauri/Cargo.toml`.
+# refuses to send an attention on a connection poisoned by a half-sent message or left in
+# the middle of a token by a dropped reader (`Connection::mid_token`, kept by
+# `TokenStream::try_unfold` in `src/tds/stream/token.rs`); marked `TableMax (#330)`. Used through `[patch.crates-io]` in `src-tauri/Cargo.toml`.
 # Drop this copy once a released tiberius-ng (or tiberius) acknowledges an attention that
 # way (#330 has the wire capture).
 # Only `src/` and the two licence files were kept. Otherwise as published, except: the

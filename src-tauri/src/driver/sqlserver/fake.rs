@@ -215,6 +215,24 @@ pub(crate) fn more_rows(values: &[i32]) -> Vec<u8> {
     out
 }
 
+/// [`open_int_set`] whose packet ends inside one more row: its token type and value length
+/// are sent, its 4 value bytes are not.
+pub(crate) fn open_int_set_cut(values: &[i32]) -> Vec<u8> {
+    let mut tokens = int_set_start(values);
+    tokens.extend_from_slice(&[0xD1, 4]);
+    let mut out = packet(4, &tokens);
+    out[1] = 0x00;
+    out
+}
+
+/// The rest of that row, built to look like an attention acknowledgement (`FD 20 00 00` as
+/// its value, then 9 bytes): what a reader starting there would take for one.
+pub(crate) fn false_ack_rest() -> Vec<u8> {
+    let mut tokens = vec![0xFD, 0x20, 0x00, 0x00];
+    tokens.extend_from_slice(&[0; 9]);
+    packet(4, &tokens)
+}
+
 /// The acknowledgement of an attention: DONE with its ATTN bit.
 pub(crate) fn attention_ack() -> Vec<u8> {
     packet(4, &done(0x20, 0))

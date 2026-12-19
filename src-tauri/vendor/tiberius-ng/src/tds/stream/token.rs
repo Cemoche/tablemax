@@ -325,6 +325,9 @@ where
             }
 
             let ty_byte = this.conn.read_u8().await?;
+            // TableMax (#330): from here to the end of the token, a dropped reader leaves the
+            // connection in the middle of it (`Connection::cancel_request` refuses that).
+            this.conn.mid_token = true;
 
             let ty = TokenType::try_from(ty_byte)
                 .map_err(|_| Error::Protocol(format!("invalid token type {:x}", ty_byte).into()))?;
@@ -362,6 +365,7 @@ where
                 }
             };
 
+            this.conn.mid_token = false;
             Ok(Some((token, this)))
         });
 

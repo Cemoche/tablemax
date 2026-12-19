@@ -70,6 +70,9 @@ where
     /// the same connection fails cleanly instead of appending a second message
     /// after a half-sent one and silently desyncing the server.
     poisoned: bool,
+    /// TableMax (#330): a token's type byte was read and the token not decoded to its end
+    /// yet (a reader dropped there left `buf` in the middle of it).
+    pub(crate) mid_token: bool,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Debug for Connection<S> {
@@ -138,6 +141,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             flushed: false,
             buf: BytesMut::new(),
             poisoned: false,
+            mid_token: false,
         };
 
         let fed_auth_required = matches!(config.auth, AuthMethod::AADToken(_));
@@ -350,9 +354,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     /// as a single end-of-message packet. Draining the acknowledgement leaves
     /// the connection clean and ready to be reused for further queries.
     pub(crate) async fn cancel_request(&mut self) -> crate::Result<TokenDone> {
-        // TableMax (#330): never an attention inside a half-sent message; the caller drops a
-        // connection that refuses it.
+        // TableMax (#330): never an attention inside a half-sent message, nor one whose
+        // acknowledgement would be looked for from the middle of a token a dropped reader left
+        // half read (a large value spanning packets): its bytes would be read as tokens, an
+        // `FD 20 00…` inside it as a false acknowledgement. The caller drops a connection that
+        // refuses it.
         self.ensure_not_poisoned()?;
+        if self.mid_token {
+            return Err(crate::Error::Protocol(
+                "an attention cannot follow a token read in part; open a new connection".into(),
+            ));
+        }
 
         let id = self.context.next_packet_id();
         let header = PacketHeader::attention(id);
@@ -403,6 +415,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         // if a previous result stream was dropped part-way through a value
         // (the lost bytes belonged to a packet we are discarding anyway).
         self.buf.truncate(0);
+        // TableMax (#330): what was left of a token goes with the discarded payload.
+        self.mid_token = false;
 
         if self.flushed {
             return Ok(());
@@ -780,6 +794,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                     flushed: false,
                     buf: BytesMut::new(),
                     poisoned: false,
+                    mid_token: false,
                 })
             }
         }

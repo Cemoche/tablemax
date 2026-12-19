@@ -31,8 +31,11 @@
 //!    two items and stops there ([`CallCancel::stop`]), so the response is left at a token
 //!    boundary; a call that completed meanwhile returns its result (the cancel came too
 //!    late);
-//! 3. otherwise its future is dropped (it waits for the server: nothing half read), and
-//!    `Client::cancel_query` sends the attention on the same connection and reads up to
+//! 3. otherwise its future is dropped, usually while it waits for the server between two
+//!    tokens. Dropped in the middle of a token (a large value spanning packets on a slow
+//!    link), the connection cannot find the acknowledgement: the vendored tiberius-ng
+//!    refuses the attention, and the call is `Cancelled` and the session lost (nothing read
+//!    from the middle of a value). Otherwise `Client::cancel_query` sends the attention on the same connection and reads up to
 //!    the server's acknowledgement, at most [`ATTENTION_BOUND`], decoding what comes before
 //!    it (the vendored tiberius-ng reads past the end of the interrupted response, #330).
 //!    Acknowledged: the call is `Cancelled` and the session usable; not acknowledged,

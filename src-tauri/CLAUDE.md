@@ -404,14 +404,18 @@ cargo-deny does not check a path dependency: `scripts/vendored-advisories.mjs` d
   re-apply the marked hunk and `#![allow(warnings)]`, update `VENDORED`, and run
   `tests/mysql_auth_plugins.rs`. Never run rustfmt over a copy.
 
-- `vendor/tiberius-ng` 0.13.2 (#330, `TableMax (#330)`, `src/client/connection.rs`):
+- `vendor/tiberius-ng` 0.13.2 (#330, `TableMax (#330)`, `src/client/connection.rs`,
+  `src/tds/stream/token.rs`):
   `Connection::cancel_request` reads message after message until the attention
   acknowledgement (SQL Server 2022 ends an interrupted `WAITFOR` with a DONE of its own and
   sends the acknowledgement as the next message; the published copy stopped at that first
   end and the session was lost), decoding every token on the way as the published code does
   (an ENVCHANGE of the interrupted request, such as the rollback of `XACT_ABORT`, must reach
   the transaction descriptor, or every later request fails with error 3971); it refuses a
-  connection poisoned by a half-sent message instead of writing an attention into it.
+  connection poisoned by a half-sent message instead of writing an attention into it, and one
+  a dropped reader left in the middle of a token (`Connection::mid_token`, set by a second
+  hunk in `src/tds/stream/token.rs` `try_unfold`): decoding from there would read a value's
+  bytes as tokens, `FD 20 00…` as a false acknowledgement.
   `src/lib.rs` allows its warnings. Checked by the fake-server tests of
   `driver/sqlserver/exec.rs` and, against the server, by `tests/sqlserver_exec.rs`
   (`cancel_waitfor_returns_within_a_second`, `cancel_while_streaming_rows`,

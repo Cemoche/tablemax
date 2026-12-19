@@ -512,6 +512,36 @@ mod tests {
         assert_eq!(descriptor(&got[3].1), [0; 8], "the rolled back transaction is gone");
     }
 
+    /// A reader dropped in the middle of a row (its value split over two packets, the second
+    /// late): no attention is sent and the session is lost, rather than looking for the
+    /// acknowledgement from inside the value, where `FD 20 00…` reads as a false one.
+    #[tokio::test]
+    async fn no_attention_from_the_middle_of_a_token() {
+        let (session, mut far) = fake::session().await;
+        let session = Arc::new(session);
+        let serve = tokio::spawn(async move {
+            fake::read_message(&mut far).await.unwrap();
+            far.write_all(&fake::open_int_set_cut(&[1, 2])).await.unwrap();
+            // An attention, if one comes, gets the rest of the row: a false acknowledgement.
+            let attention =
+                tokio::time::timeout(Duration::from_secs(1), fake::read_message(&mut far)).await;
+            let attention = matches!(attention, Ok(Ok((0x06, _))));
+            if attention {
+                far.write_all(&fake::false_ack_rest()).await.unwrap();
+            }
+            attention
+        });
+        let running = {
+            let session = session.clone();
+            tokio::spawn(async move { session.execute("SELECT big FROM t").await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        session.canceller().cancel().await.unwrap();
+        assert_eq!(running.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+        assert!(session.is_lost(), "no acknowledgement can be trusted from there");
+        assert!(!serve.await.unwrap(), "no attention was sent");
+    }
+
     /// A request still being written when the send bound ends is dropped mid-write: no
     /// attention goes into the half-sent message, the session is lost.
     #[tokio::test]
