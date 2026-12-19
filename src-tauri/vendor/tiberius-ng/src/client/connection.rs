@@ -350,9 +350,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     /// as a single end-of-message packet. Draining the acknowledgement leaves
     /// the connection clean and ready to be reused for further queries.
     pub(crate) async fn cancel_request(&mut self) -> crate::Result<TokenDone> {
-        // TableMax (#330): whether the message being read (the interrupted response) has
-        // already ended, before the attention's write resets it.
-        let message_ended = self.flushed;
+        // TableMax (#330): never an attention inside a half-sent message; the caller drops a
+        // connection that refuses it.
+        self.ensure_not_poisoned()?;
 
         let id = self.context.next_packet_id();
         let header = PacketHeader::attention(id);
@@ -361,44 +361,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         self.write_to_wire(header, BytesMut::new()).await?;
         self.flush_sink().await?;
 
-        // TableMax (#330): the acknowledgement is the DONE token (DONE_ATTN set) that ends a
-        // message, but not always the message being read: SQL Server ends an interrupted
-        // `WAITFOR` with a DONE of its own (DONE_ERROR) and sends the acknowledgement as the
-        // next message. And what comes before it (the rest of a large result) needs no
-        // decoding. So read whole packets, message after message, and look only at the last
-        // token of each message. The bytes of the current packet left unread by the
-        // interrupted response start the first message's tail.
-        let done_len = 1 + 2 + 2 + usize::from(self.context.version().done_row_count_bytes());
-        let mut tail: Vec<u8> = if message_ended {
-            Vec::new()
-        } else {
-            self.buf[self.buf.len().saturating_sub(done_len)..].to_vec()
-        };
-        self.buf.truncate(0);
-        if message_ended && is_attention_done(&tail, done_len) {
-            return Ok(TokenDone::default());
-        }
+        // TableMax (#330): the acknowledgement is a DONE token with DONE_ATTN, but not always
+        // in the message being read: SQL Server ends an interrupted `WAITFOR` with a DONE of
+        // its own (DONE_ERROR, end of message) and sends the acknowledgement as the next
+        // message. So read message after message until it. Every token is decoded, as the
+        // published code does in one message: an ENVCHANGE of the interrupted request (a
+        // transaction begun, committed or rolled back by `XACT_ABORT`) must still update the
+        // transaction descriptor, or every later request carries a dead one (error 3971).
+        // The rows still in flight are decoded too: the price of that guarantee.
         loop {
-            let packet = match self.try_next().await? {
-                Some(packet) => packet,
-                None => {
-                    return Err(crate::Error::Protocol(
-                        "Never got a DONE token acknowledging the Attention signal.".into(),
-                    ))
+            match TokenStream::new(&mut *self).flush_done_attention().await {
+                Ok(done) => return Ok(done),
+                // The message ended without it (its own error, or none): it follows.
+                Err(crate::Error::Server(_)) if self.is_eof() => self.flushed = false,
+                Err(crate::Error::Protocol(m))
+                    if self.is_eof() && m.starts_with("Never got a DONE token acknowledging") =>
+                {
+                    self.flushed = false
                 }
-            };
-            let last = packet.is_last();
-            let (_, payload) = packet.into_parts();
-            tail.extend_from_slice(&payload);
-            let keep = tail.len().saturating_sub(done_len);
-            tail.drain(..keep);
-            if last {
-                if is_attention_done(&tail, done_len) {
-                    return Ok(TokenDone::default());
-                }
-                // Another message follows: the acknowledgement is still to come.
-                tail.clear();
-                self.flushed = false;
+                Err(e) => return Err(e),
             }
         }
     }
@@ -872,15 +853,6 @@ mod tests {
         assert!(check_tls_backend_available(EncryptionLevel::Off).is_ok());
         assert!(check_tls_backend_available(EncryptionLevel::NotSupported).is_ok());
     }
-}
-
-/// TableMax (#330): whether `tail`, the last bytes of a message, is a DONE, DONEPROC or
-/// DONEINPROC token with DONE_ATTN set (MS-TDS 2.2.7.6: token, status, current command, row
-/// count of `done_len - 5` bytes).
-fn is_attention_done(tail: &[u8], done_len: usize) -> bool {
-    tail.len() == done_len
-        && matches!(tail[0], 0xFD | 0xFE | 0xFF)
-        && u16::from_le_bytes([tail[1], tail[2]]) & 0x0020 != 0
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> Stream for Connection<S> {

@@ -4,8 +4,9 @@
 //!   `numeric` → `Decimal`, the exact digits at the column's scale; `real` → `Float` from its
 //!   shortest text (`0.1`, not `0.100000001…`), `float` → `Float`;
 //! - `money` / `smallmoney` (told by the column's type: tiberius decodes them as `f64`) →
-//!   `Decimal` with 4 decimals. Exact up to ±9·10¹¹ (2^53 ten-thousandths); past it the last
-//!   digit may differ (spec decision 14). A `money` inside a `sql_variant` has no money
+//!   `Decimal` with 4 decimals. Exact below ±2^39 ≈ ±5.4976·10¹¹, where an f64 still tells
+//!   one ten-thousandth from the next; past it the last digit may differ
+//!   (`549755813888.0003` reads `549755813888.0002`; spec decision 14). A `money` inside a `sql_variant` has no money
 //!   column to tell it: it is a `Float`;
 //! - character types, `text`, `ntext` and `xml` → `Text`, cut to `LongText` like every
 //!   engine unless `full`; `uniqueidentifier` → its text in upper case, as SQL Server
@@ -305,16 +306,22 @@ mod tests {
         // Money as tiberius decodes it: two 32-bit words, (high << 32 + low) / 1e4.
         let wire = |units: i64| ((units >> 32) << 32) as f64 + (units & 0xFFFF_FFFF) as f64;
         let decoded = |units: i64| money(ColumnType::Money, wire(units) / 1e4);
+        // Past 2^39 a value may still read back (this one does, `tests/sqlserver_exec.rs`)…
         assert_eq!(decoded(9_223_372_036_854_775), CellValue::Decimal("922337203685.4775".into()));
         // The largest money is past what an f64 holds: its last digits differ (decision 14).
         let CellValue::Decimal(max) = decoded(i64::MAX) else { panic!() };
         assert!(max.starts_with("922337203685477."), "{max}");
-        // Every amount below 2^53 ten-thousandths reads back exactly.
-        for units in [1i64, 7, 99_999, 123_456_789, 9_007_199_254_740_991] {
+        // Every amount below 2^39 reads back exactly…
+        for units in [1i64, 7, 99_999, 123_456_789, (1 << 39) * 10_000 - 1] {
             let v = units as f64 / 1e4;
             let CellValue::Decimal(text) = money(ColumnType::Money, v) else { panic!() };
             assert_eq!(text.replace('.', "").trim_start_matches('0'), units.to_string(), "{units}");
         }
+        // …and not past it: two ten-thousandths share an f64 there.
+        assert_eq!(
+            decoded(5_497_558_138_880_003),
+            CellValue::Decimal("549755813888.0002".into())
+        );
         // A float column is not money.
         assert_eq!(money(ColumnType::Float8, 12.5), CellValue::Float(12.5));
     }

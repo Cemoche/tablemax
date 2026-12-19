@@ -1,8 +1,9 @@
 # tiberius-ng 0.13.2 from crates.io, vendored by TableMax for one change only (#330):
-# `Connection::cancel_request` in `src/client/connection.rs` reads past the end of the
-# interrupted response until the server's attention acknowledgement, which SQL Server sends
-# in a message of its own when the request was not sending rows (a `WAITFOR`), and skips
-# what comes before it packet by packet instead of decoding every row (marked
+# `Connection::cancel_request` in `src/client/connection.rs` reads message after message
+# until the server's attention acknowledgement, which SQL Server sends in a message of its
+# own when it ends the interrupted request with a DONE of its own (a `WAITFOR`), decoding
+# every token on the way as before (ENVCHANGE keeps the transaction descriptor right), and
+# refuses to send an attention on a connection poisoned by a half-sent message (marked
 # `TableMax (#330)` there). Used through `[patch.crates-io]` in `src-tauri/Cargo.toml`.
 # Drop this copy once a released tiberius-ng (or tiberius) acknowledges an attention that
 # way (#330 has the wire capture).

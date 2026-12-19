@@ -24,22 +24,28 @@
 //!
 //! 1. finishes sending its request: the request is never cut (a half-sent message would
 //!    poison the connection); the stream says when nothing is left unflushed
-//!    (`guard::Watch::sending`), bounded by [`ATTENTION_BOUND`];
+//!    (`guard::Watch::sending`), bounded by [`ATTENTION_BOUND`]. Still sending past it, the
+//!    call is dropped mid-write: no attention is sent (it would land inside the half-sent
+//!    message), the call is `Cancelled` and the session lost;
 //! 2. may still end on its own within [`STOP_GRACE`]: a reader checks its cancel between
 //!    two items and stops there ([`CallCancel::stop`]), so the response is left at a token
 //!    boundary; a call that completed meanwhile returns its result (the cancel came too
 //!    late);
 //! 3. otherwise its future is dropped (it waits for the server: nothing half read), and
 //!    `Client::cancel_query` sends the attention on the same connection and reads up to
-//!    the server's acknowledgement, at most [`ATTENTION_BOUND`]. Acknowledged: the call is
-//!    `Cancelled` and the session usable; not acknowledged, failed or poisoned: the call is
-//!    `Cancelled` and the session lost.
+//!    the server's acknowledgement, at most [`ATTENTION_BOUND`], decoding what comes before
+//!    it (the vendored tiberius-ng reads past the end of the interrupted response, #330).
+//!    Acknowledged: the call is `Cancelled` and the session usable; not acknowledged,
+//!    failed or poisoned: the call is `Cancelled` and the session lost.
+//!
+//! A cancel therefore returns within about 10.1 s at worst: [`ATTENTION_BOUND`] for the
+//! request to be sent, [`STOP_GRACE`], then [`ATTENTION_BOUND`] for the acknowledgement.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
@@ -373,6 +379,11 @@ where
     match ended {
         Some(result) if !this.stopped() => Outcome::Done(result),
         Some(Err(e)) if errors::is_connection_error(&e) => Outcome::Done(Err(e)),
+        // Still writing the request past the bound: dropped mid-write, the connection is
+        // poisoned and an attention would land inside the half-sent message.
+        _ if watch.sending() => Outcome::Cancelled {
+            acknowledged: false,
+        },
         _ => {
             let acknowledged = matches!(
                 tokio::time::timeout(ATTENTION_BOUND, client.cancel_query()).await,
@@ -386,7 +397,7 @@ where
 /// A cancelled call: lets it finish sending its request, then gives it [`STOP_GRACE`] to
 /// end at an item boundary. Its result when it ended meanwhile.
 async fn settle<F: Future + Unpin>(running: &mut F, watch: &Watch) -> Option<F::Output> {
-    let start = Instant::now();
+    let start = tokio::time::Instant::now();
     while watch.sending() && start.elapsed() < ATTENTION_BOUND {
         if let Ok(result) = tokio::time::timeout(SEND_POLL, &mut *running).await {
             return Some(result);

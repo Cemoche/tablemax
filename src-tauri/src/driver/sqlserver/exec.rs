@@ -462,8 +462,81 @@ mod tests {
         script.finish().await;
     }
 
+    /// The transaction descriptor a SQL batch carries (ALL_HEADERS: total length, header
+    /// length, type 2, descriptor).
+    fn descriptor(payload: &[u8]) -> [u8; 8] {
+        assert_eq!(&payload[8..10], &2u16.to_le_bytes(), "a transaction descriptor header");
+        payload[10..18].try_into().unwrap()
+    }
+
+    /// `XACT_ABORT` rolls the transaction back when the attention stops the batch: the
+    /// ENVCHANGE that says so comes in the interrupted response, before the
+    /// acknowledgement's own message, and must still reset the descriptor (#330 review).
+    #[tokio::test]
+    async fn rollback_before_the_ack_resets_the_transaction() {
+        let (session, mut far) = fake::session().await;
+        let session = Arc::new(session);
+        let desc = [1, 2, 3, 4, 5, 6, 7, 8];
+        let serve = tokio::spawn(async move {
+            let mut got = Vec::new();
+            got.push(fake::read_message(&mut far).await.unwrap());
+            far.write_all(&fake::tokens_answer(fake::transaction_change(8, &desc, &[]), 0))
+                .await
+                .unwrap();
+            got.push(fake::read_message(&mut far).await.unwrap());
+            got.push(fake::read_message(&mut far).await.unwrap());
+            let mut after =
+                fake::tokens_answer(fake::transaction_change(10, &[], &desc), 0x02);
+            after.extend(fake::attention_ack());
+            far.write_all(&after).await.unwrap();
+            got.push(fake::read_message(&mut far).await.unwrap());
+            far.write_all(&fake::int_sets_answer(&[&[0]])).await.unwrap();
+            got
+        });
+        session.execute("BEGIN TRAN").await.unwrap();
+        let running = {
+            let session = session.clone();
+            tokio::spawn(async move {
+                session.execute("SET XACT_ABORT ON; UPDATE t SET a = 1; WAITFOR DELAY '00:01:00'").await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        session.canceller().cancel().await.unwrap();
+        assert_eq!(running.await.unwrap().unwrap_err().kind, ErrorKind::Cancelled);
+        assert!(!session.is_lost());
+        session.execute("SELECT @@TRANCOUNT").await.unwrap();
+        let got = serve.await.unwrap();
+        assert_eq!(got[1].0, 0x01);
+        assert_eq!(descriptor(&got[1].1), desc, "the batch ran in the transaction");
+        assert_eq!(got[2].0, 0x06);
+        assert_eq!(descriptor(&got[3].1), [0; 8], "the rolled back transaction is gone");
+    }
+
+    /// A request still being written when the send bound ends is dropped mid-write: no
+    /// attention goes into the half-sent message, the session is lost.
+    #[tokio::test]
+    async fn no_attention_into_a_request_still_being_sent() {
+        let (session, far) = fake::session().await;
+        let session = Arc::new(session);
+        let sql = format!("SELECT 1 --{}", "x".repeat(1_200_000));
+        let running = {
+            let session = session.clone();
+            tokio::spawn(async move { session.execute(&sql).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::pause();
+        session.canceller().cancel().await.unwrap();
+        let e = running.await.unwrap().unwrap_err();
+        tokio::time::resume();
+        assert_eq!(e.kind, ErrorKind::Cancelled);
+        assert!(session.is_lost());
+        // The server never read the request: nothing but its start was written.
+        drop(far);
+        assert_eq!(session.execute("SELECT 1").await.unwrap_err().kind, ErrorKind::ConnectionLost);
+    }
+
     /// Rows still on their way when the attention leaves come before its acknowledgement, in
-    /// the same message: they are skipped whole packets at a time.
+    /// the same message: they are read and dropped.
     #[tokio::test]
     async fn rows_in_flight_before_the_ack_are_skipped() {
         let (session, far) = fake::session().await;

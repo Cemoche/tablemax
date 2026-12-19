@@ -415,9 +415,9 @@ async fn iso_dates_read_the_same_under_a_french_login() {
     }
 }
 
-/// `sql` is cancelled after `after`: `Cancelled` within a second of the cancel, and the
+/// `sql` is cancelled after `after`: `Cancelled` within `within` of the cancel, and the
 /// same session runs `SELECT 1` next.
-async fn cancel_then_reuse(s: &Arc<SqlServerSession>, sql: &str, after: Duration) {
+async fn cancel_then_reuse(s: &Arc<SqlServerSession>, sql: &str, after: Duration, within: Duration) {
     let running = {
         let (s, sql) = (s.clone(), sql.to_owned());
         tokio::spawn(async move { s.execute(&sql).await })
@@ -427,7 +427,7 @@ async fn cancel_then_reuse(s: &Arc<SqlServerSession>, sql: &str, after: Duration
     s.canceller().cancel().await.unwrap();
     let e = running.await.unwrap().unwrap_err();
     assert_eq!(e.kind, ErrorKind::Cancelled, "{}", e.message);
-    assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    assert!(started.elapsed() < within, "{:?}", started.elapsed());
     assert!(!s.is_lost());
     assert_eq!(scalar(s, "SELECT 1").await, CellValue::Int(1));
 }
@@ -437,7 +437,8 @@ async fn cancel_waitfor_returns_within_a_second() {
     let Some(urls) = mssql_urls() else { return };
     for url in &urls {
         let s = connect(&params(url)).await;
-        cancel_then_reuse(&s, "WAITFOR DELAY '00:01:00'", Duration::from_millis(300)).await;
+        let second = Duration::from_secs(1);
+        cancel_then_reuse(&s, "WAITFOR DELAY '00:01:00'", Duration::from_millis(300), second).await;
         s.close().await.unwrap();
     }
 }
@@ -449,8 +450,60 @@ async fn cancel_while_streaming_rows() {
         let s = connect(&params(url)).await;
         let big = "SELECT TOP (10000000) a.object_id FROM sys.all_objects a \
                    CROSS JOIN sys.all_objects b CROSS JOIN sys.all_objects c";
-        cancel_then_reuse(&s, big, Duration::from_millis(500)).await;
+        // The rows already on their way are decoded before the acknowledgement (their
+        // ENVCHANGEs count): within the acknowledgement's bound, not a second.
+        let bound = sqlserver::conn::ATTENTION_BOUND;
+        cancel_then_reuse(&s, big, Duration::from_millis(500), bound).await;
         s.close().await.unwrap();
+    }
+}
+
+/// A cancel inside a transaction that `XACT_ABORT` rolls back: the same session goes on
+/// outside it (the rollback's ENVCHANGE reached the driver, #330 review).
+async fn cancel_in_a_transaction(url: &str, last: &str) {
+    let mut schema = Schema::new(url).await;
+    schema.run("CREATE TABLE $s.t (id int PRIMARY KEY, a int); INSERT INTO $s.t VALUES (1, 0);").await;
+    let s = connect(&params(url)).await;
+    s.execute("BEGIN TRAN").await.unwrap();
+    assert_eq!(scalar(&s, "SELECT @@TRANCOUNT").await, CellValue::Int(1));
+    let running = {
+        let (s, sql) = (
+            s.clone(),
+            format!("SET XACT_ABORT ON; UPDATE [{}].t SET a = 1; {last}", schema.name),
+        );
+        tokio::spawn(async move { s.execute(&sql).await })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    s.canceller().cancel().await.unwrap();
+    let e = running.await.unwrap().unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Cancelled, "{}", e.message);
+    assert!(!s.is_lost());
+    let n = s.execute("SELECT @@TRANCOUNT").await.unwrap_or_else(|e| panic!("{}", e.message));
+    assert_eq!(first(&n.result), [CellValue::Int(0)]);
+    let a = scalar(&s, &format!("SELECT a FROM [{}].t", schema.name)).await;
+    assert_eq!(a, CellValue::Int(0), "the UPDATE was rolled back");
+    s.close().await.unwrap();
+    schema.drop_all().await;
+}
+
+#[tokio::test]
+async fn cancel_in_a_transaction_during_waitfor() {
+    let Some(urls) = mssql_urls() else { return };
+    for url in &urls {
+        cancel_in_a_transaction(url, "WAITFOR DELAY '00:01:00'").await;
+    }
+}
+
+#[tokio::test]
+async fn cancel_in_a_transaction_while_streaming_rows() {
+    let Some(urls) = mssql_urls() else { return };
+    for url in &urls {
+        cancel_in_a_transaction(
+            url,
+            "SELECT TOP (10000000) a.object_id FROM sys.all_objects a \
+             CROSS JOIN sys.all_objects b CROSS JOIN sys.all_objects c",
+        )
+        .await;
     }
 }
 

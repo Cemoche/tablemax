@@ -178,6 +178,25 @@ pub(crate) fn open_int_set(values: &[i32]) -> Vec<u8> {
     out
 }
 
+/// An ENVCHANGE token of a transaction: `ty` 8 (begun: `new` is its descriptor) or 9, 10
+/// (committed, rolled back: `old` is).
+pub(crate) fn transaction_change(ty: u8, new: &[u8], old: &[u8]) -> Vec<u8> {
+    let mut body = vec![ty, new.len() as u8];
+    body.extend_from_slice(new);
+    body.push(old.len() as u8);
+    body.extend_from_slice(old);
+    let mut out = vec![0xE3];
+    out.extend_from_slice(&(body.len() as u16).to_le_bytes());
+    out.extend(body);
+    out
+}
+
+/// A response of `tokens` then a final DONE (`status`).
+pub(crate) fn tokens_answer(mut tokens: Vec<u8>, status: u16) -> Vec<u8> {
+    tokens.extend(done(status, 0));
+    packet(4, &tokens)
+}
+
 /// The end of a response a server interrupted: DONE with its ERROR bit, end of message.
 pub(crate) fn interrupted_answer() -> Vec<u8> {
     packet(4, &done(0x02, 0))

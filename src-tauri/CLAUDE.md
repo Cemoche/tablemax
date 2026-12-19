@@ -403,18 +403,20 @@ cargo-deny does not check a path dependency: `scripts/vendored-advisories.mjs` d
   `tests/mysql_auth_plugins.rs`. Never run rustfmt over a copy.
 
 - `vendor/tiberius-ng` 0.13.2 (#330, `TableMax (#330)`, `src/client/connection.rs`):
-  `Connection::cancel_request` reads past the end of the interrupted response until the
-  attention acknowledgement (SQL Server 2022 ends an interrupted `WAITFOR` with a DONE of its
-  own and sends the acknowledgement as the next message; the published copy stopped at that
-  first end and the session was lost), and skips what comes before it packet by packet,
-  looking only at the last token of each message (decoding the rows of a large result in
-  flight took seconds). `src/lib.rs` allows its warnings. Checked by the fake-server tests of
+  `Connection::cancel_request` reads message after message until the attention
+  acknowledgement (SQL Server 2022 ends an interrupted `WAITFOR` with a DONE of its own and
+  sends the acknowledgement as the next message; the published copy stopped at that first
+  end and the session was lost), decoding every token on the way as the published code does
+  (an ENVCHANGE of the interrupted request, such as the rollback of `XACT_ABORT`, must reach
+  the transaction descriptor, or every later request fails with error 3971); it refuses a
+  connection poisoned by a half-sent message instead of writing an attention into it.
+  `src/lib.rs` allows its warnings. Checked by the fake-server tests of
   `driver/sqlserver/exec.rs` and, against the server, by `tests/sqlserver_exec.rs`
-  (`cancel_waitfor_returns_within_a_second`, `cancel_while_streaming_rows`). At a bump:
-  replace `src/` and the licence files from the `.crate` (SHA-256 checked against the one
-  crates.io lists), rewrite `Cargo.toml` as the header says, re-apply the marked hunks,
-  update `VENDORED`, run those tests. Dropped once a release acknowledges an attention that
-  way.
+  (`cancel_waitfor_returns_within_a_second`, `cancel_while_streaming_rows`,
+  `cancel_in_a_transaction_*`). At a bump: replace `src/` and the licence files from the
+  `.crate` (SHA-256 checked against the one crates.io lists), rewrite `Cargo.toml` as its
+  header says, re-apply the marked hunks, update `VENDORED`, run those tests. Never run
+  rustfmt over a copy. Dropped once a release acknowledges an attention that way.
 
 ## Errors
 

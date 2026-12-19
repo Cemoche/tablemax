@@ -304,7 +304,12 @@ TDS 7.x négocie TLS 1.2 (TLS 1.3 n'existe qu'en mode strict TDS 8.0, étape 2).
     accusé au plus 5 s ; au-delà, ou si la connexion est empoisonnée (écriture interrompue), la
     session est perdue (`is_lost`) et l'appel rend `Cancelled`. L'envoi de la requête elle-même
     n'est jamais interrompu (il est court) : une annulation arrivée pendant l'envoi agit dès le
-    début de la lecture.
+    début de la lecture. Au pire une annulation rend la main en 10,1 s environ : 5 s pour finir
+    l'envoi (au-delà, pas d'attention, session perdue), 0,1 s de grâce, 5 s pour l'accusé.
+    tiberius-ng est vendorisé (#330) pour lire l'accusé au-delà de la fin de la réponse
+    interrompue (SQL Server l'envoie dans un message à lui après un `WAITFOR`), en décodant
+    tout ce qui précède (un ENVCHANGE de rollback doit atteindre le descripteur de
+    transaction).
 12. **Écriture** : le script du §4. `NOCOUNT OFF` protège des serveurs dont l'option `user options`
     coupe les comptes ; `XACT_ABORT ON` annule toute la transaction à la première erreur et à une
     attention ; `LOCK_TIMEOUT` borne l'attente d'un verrou comme `lock_timeout` (PostgreSQL) et
@@ -318,7 +323,8 @@ TDS 7.x négocie TLS 1.2 (TLS 1.3 n'existe qu'en mode strict TDS 8.0, étape 2).
     - `bit` → `Bool` ; `tinyint`, `smallint`, `int`, `bigint` → `Int` (ou `BigInt` au-delà de
       2^53) ; `decimal`, `numeric` → `Decimal` exact ; `real`, `float` → `Float` ;
     - `money`, `smallmoney` → `Decimal` à 4 décimales (tiberius-ng les décode en `f64` : exact
-      jusqu'à ±9·10¹¹, au-delà le dernier chiffre peut différer ; étape 3) ;
+      en dessous de ±2^39 ≈ ±5,4976·10¹¹, au-delà le dernier chiffre peut différer, par exemple
+      `549755813888.0003` lu `549755813888.0002` ; étape 3) ;
     - `char`, `varchar`, `nchar`, `nvarchar`, `text`, `ntext`, `xml` → `Text` / `LongText` (même
       troncature que les autres moteurs) ; `uniqueidentifier` → texte en majuscules, comme SQL
       Server l'affiche ;
