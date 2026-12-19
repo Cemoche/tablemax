@@ -12,7 +12,7 @@
 use tiberius::error::{Error, IoErrorKind};
 
 use super::guard::{ENCRYPT_OFF, Refusal, Watch};
-use crate::driver::tls::SslMode;
+use crate::driver::tls::{self, SslMode};
 use crate::error::{AppError, ErrorKind};
 
 /// Login failed (wrong user name or password, among other causes the server keeps to
@@ -167,8 +167,91 @@ pub(crate) fn login_refused(code: u32, message: &str, ctx: &ConnectContext<'_>) 
     }
 }
 
-/// A TLS failure, with what to do about it for the TLS mode in use.
+/// How rustls 0.23 writes a refused certificate (`Error::InvalidCertificate`'s `Display`).
+/// tiberius-ng keeps rustls's errors as text only (`Error::Tls(e.to_string())`, or the text
+/// of tokio-rustls's I/O error), so the typed [`tls::certificate_error`] cannot be used:
+/// [`certificate_refusal`] reads that text back, and its test formats every rustls
+/// `CertificateError` so that a rustls update that changes the text fails a test.
+const RUSTLS_INVALID_CERTIFICATE: &str = "invalid peer certificate: ";
+
+/// The leading identifier of `s` (a variant name in a `Debug` text).
+fn leading_name(s: &str) -> &str {
+    let end = s
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(s.len());
+    &s[..end]
+}
+
+/// A refused server certificate in a TLS error text, as the other TLS engines report it
+/// (#588): `CertificateUntrusted` with one of the fixed `tls::CERT_*` texts (no host name, no
+/// file path, nothing of rustls's own text), or `Connection` for a signature that does not
+/// verify or a distrusted authority, which no lower mode gets past. `None` when `message`
+/// is not a refused certificate.
+pub(crate) fn certificate_refusal(message: &str) -> Option<AppError> {
+    let at = message.find(RUSTLS_INVALID_CERTIFICATE)?;
+    let cause = &message[at + RUSTLS_INVALID_CERTIFICATE.len()..];
+    let untrusted = |text: &str| Some(AppError::new(ErrorKind::CertificateUntrusted, text));
+    let refused = |text: &str| Some(AppError::new(ErrorKind::Connection, text));
+    // The variants rustls writes in words (their `…Context` forms).
+    for (start, text) in [
+        ("certificate not valid for name", tls::CERT_WRONG_HOST),
+        ("certificate expired:", tls::CERT_EXPIRED),
+        ("certificate not valid yet:", tls::CERT_NOT_YET_VALID),
+        ("certificate does not allow extended key usage", tls::CERT_WRONG_PURPOSE),
+        ("certificate revocation list expired", tls::CERT_NOT_VERIFIED),
+    ] {
+        if cause.starts_with(start) {
+            return untrusted(text);
+        }
+    }
+    // The others are written as their `Debug`: the variant's name first.
+    match leading_name(cause) {
+        "BadSignature" => refused(tls::TLS_SIGNATURE_INVALID),
+        "UnknownIssuer" => untrusted(tls::CERT_UNTRUSTED),
+        "NotValidForName" | "NotValidForNameContext" => untrusted(tls::CERT_WRONG_HOST),
+        "Expired" | "ExpiredContext" => untrusted(tls::CERT_EXPIRED),
+        "NotValidYet" | "NotValidYetContext" => untrusted(tls::CERT_NOT_YET_VALID),
+        "Revoked" => untrusted(tls::CERT_REVOKED),
+        "BadEncoding"
+        | "UnhandledCriticalExtension"
+        | "UnsupportedSignatureAlgorithm"
+        | "UnsupportedSignatureAlgorithmContext"
+        | "UnsupportedSignatureAlgorithmForPublicKeyContext" => untrusted(tls::CERT_MALFORMED),
+        "InvalidPurpose" | "InvalidPurposeContext" => untrusted(tls::CERT_WRONG_PURPOSE),
+        // webpki's own error, which rustls passes on as `Other(OtherError(<its Debug>))`.
+        "Other" => {
+            let inner = cause.strip_prefix("Other(OtherError(").map_or("", leading_name);
+            match inner {
+                "InvalidSignatureForPublicKey" => refused(tls::TLS_SIGNATURE_INVALID),
+                "CertDistrusted" => refused(tls::CERT_DISTRUSTED),
+                "CaUsedAsEndEntity" | "UnknownIssuer" => untrusted(tls::CERT_UNTRUSTED),
+                "BadDer"
+                | "BadDerTime"
+                | "TrailingData"
+                | "EmptyEkuExtension"
+                | "ExtensionValueInvalid"
+                | "InvalidSerialNumber"
+                | "MalformedDnsIdentifier"
+                | "MalformedExtensions"
+                | "MalformedNameConstraint"
+                | "InvalidNetworkMaskConstraint"
+                | "SignatureAlgorithmMismatch"
+                | "UnsupportedCertVersion"
+                | "UnsupportedCriticalExtension"
+                | "UnsupportedNameType" => untrusted(tls::CERT_MALFORMED),
+                _ => untrusted(tls::CERT_NOT_VERIFIED),
+            }
+        }
+        _ => untrusted(tls::CERT_NOT_VERIFIED),
+    }
+}
+
+/// A TLS failure, with what to do about it for the TLS mode in use. A refused certificate
+/// first, in any mode ([`certificate_refusal`]).
 fn tls_error(message: &str, ctx: &ConnectContext<'_>) -> AppError {
+    if let Some(e) = certificate_refusal(message) {
+        return e;
+    }
     let lower = message.to_ascii_lowercase();
     if ctx.mode != SslMode::VerifyFull {
         return connection(format!("the TLS handshake with the server failed: {message}"));
@@ -205,6 +288,9 @@ pub(crate) fn connect_error(e: Error, ctx: &ConnectContext<'_>) -> AppError {
                 host_port(ctx.host, ctx.port)
             ));
         }
+        // `Connection`, not `TlsUnavailable`: that kind offers a lower mode, and no mode of
+        // this driver helps (even `disable` encrypts the login, and a login is never sent
+        // unencrypted).
         Some(Refusal::NoEncryption) => return connection(NO_ENCRYPTION),
         Some(Refusal::TooMuch) => return connection(TOO_MUCH_AT_LOGIN),
         None => {}
@@ -381,39 +467,131 @@ mod tests {
     fn tls_failures_say_what_to_do() {
         let watch = Watch::default();
         let unknown = "invalid peer certificate: UnknownIssuer";
+        // A refused certificate is `CertificateUntrusted` with a fixed text, however tiberius
+        // passes it on (TLS text, or tokio-rustls's I/O error), with or without a CA file.
+        for (e, ca) in [
+            (Error::Tls(unknown.into()), None),
+            (Error::Tls(unknown.into()), Some("/etc/ca.pem")),
+            (
+                Error::Io {
+                    kind: IoErrorKind::InvalidData,
+                    message: unknown.into(),
+                },
+                None,
+            ),
+        ] {
+            let e = connect_error(e, &ctx(&watch, SslMode::VerifyFull, ca));
+            assert_eq!(e.kind, ErrorKind::CertificateUntrusted, "{}", e.message);
+            assert_eq!(e.message, tls::CERT_UNTRUSTED);
+        }
         let e = connect_error(
-            Error::Tls(unknown.into()),
-            &ctx(&watch, SslMode::VerifyFull, None),
+            Error::Tls(
+                "invalid peer certificate: certificate not valid for name \"db.example\"; \
+                 certificate is only valid for mssql"
+                    .into(),
+            ),
+            &ctx(&watch, SslMode::VerifyFull, Some("/etc/ca.pem")),
+        );
+        assert_eq!(e.kind, ErrorKind::CertificateUntrusted);
+        assert_eq!(e.message, tls::CERT_WRONG_HOST);
+        // A forged signature: no prompt, in any mode.
+        let e = connect_error(
+            Error::Tls("invalid peer certificate: BadSignature".into()),
+            &ctx(&watch, SslMode::Require, None),
         );
         assert_eq!(e.kind, ErrorKind::Connection);
-        assert!(e.message.contains("CA file"), "{}", e.message);
-        assert!(e.message.contains("require"), "{}", e.message);
-        let e = connect_error(
-            Error::Tls(unknown.into()),
-            &ctx(&watch, SslMode::VerifyFull, Some("/etc/ca.pem")),
-        );
-        assert!(e.message.contains("\"/etc/ca.pem\""), "{}", e.message);
-        let e = connect_error(
-            Error::Tls("invalid peer certificate: NotValidForName".into()),
-            &ctx(&watch, SslMode::VerifyFull, Some("/etc/ca.pem")),
-        );
-        assert!(e.message.contains("\"db.example\""), "{}", e.message);
-        assert!(e.message.contains("require"), "{}", e.message);
+        assert_eq!(e.message, tls::TLS_SIGNATURE_INVALID);
+        // Another TLS failure keeps its explanation.
         let e = connect_error(
             Error::Tls("peer is incompatible".into()),
             &ctx(&watch, SslMode::Require, None),
         );
+        assert_eq!(e.kind, ErrorKind::Connection);
         assert!(e.message.starts_with("the TLS handshake"), "{}", e.message);
-        // As tokio-rustls reports a refused certificate.
-        let e = connect_error(
-            Error::Io {
-                kind: IoErrorKind::InvalidData,
-                message: unknown.into(),
+    }
+
+    /// Every rustls `CertificateError`, written as rustls writes it, is read back to what
+    /// the typed reading of the other drivers (`tls::certificate_error`) gives: a rustls
+    /// update that changes a text fails here, not at a user's connect.
+    #[test]
+    #[allow(deprecated)]
+    fn rustls_certificate_texts_read_like_the_typed_errors() {
+        use rustls::pki_types::{ServerName, UnixTime};
+        use rustls::{CertificateError as C, ExtendedKeyPurpose, OtherError};
+        use std::sync::Arc;
+        use std::time::Duration;
+        let t = |s| UnixTime::since_unix_epoch(Duration::from_secs(s));
+        let other = |e: webpki::Error| C::Other(OtherError(Arc::new(e)));
+        let causes = vec![
+            C::BadEncoding,
+            C::Expired,
+            C::ExpiredContext {
+                time: t(2_000),
+                not_after: t(1_000),
             },
-            &ctx(&watch, SslMode::VerifyFull, None),
-        );
-        assert!(e.message.contains("CA file"), "{}", e.message);
-        assert!(e.message.contains("require"), "{}", e.message);
+            C::NotValidYet,
+            C::NotValidYetContext {
+                time: t(1_000),
+                not_before: t(2_000),
+            },
+            C::Revoked,
+            C::UnhandledCriticalExtension,
+            C::UnknownIssuer,
+            C::UnknownRevocationStatus,
+            C::ExpiredRevocationList,
+            C::ExpiredRevocationListContext {
+                time: t(2_000),
+                next_update: t(1_000),
+            },
+            C::BadSignature,
+            C::UnsupportedSignatureAlgorithm,
+            C::UnsupportedSignatureAlgorithmContext {
+                signature_algorithm_id: vec![1, 2],
+                supported_algorithms: Vec::new(),
+            },
+            C::UnsupportedSignatureAlgorithmForPublicKeyContext {
+                signature_algorithm_id: vec![1],
+                public_key_algorithm_id: vec![2],
+            },
+            C::NotValidForName,
+            C::NotValidForNameContext {
+                expected: ServerName::try_from("db.example").unwrap().to_owned(),
+                presented: vec!["mssql".into(), "other".into()],
+            },
+            C::NotValidForNameContext {
+                expected: ServerName::try_from("db.example").unwrap().to_owned(),
+                presented: Vec::new(),
+            },
+            C::InvalidPurpose,
+            C::InvalidPurposeContext {
+                required: ExtendedKeyPurpose::ServerAuth,
+                presented: vec![ExtendedKeyPurpose::ClientAuth],
+            },
+            C::InvalidOcspResponse,
+            C::ApplicationVerificationFailure,
+            other(webpki::Error::UnknownIssuer),
+            other(webpki::Error::CaUsedAsEndEntity),
+            other(webpki::Error::CertDistrusted),
+            other(webpki::Error::InvalidSignatureForPublicKey),
+            other(webpki::Error::BadDer),
+            other(webpki::Error::TrailingData(webpki::DerTypeId::Certificate)),
+            other(webpki::Error::UnsupportedNameType),
+            other(webpki::Error::MaximumPathDepthExceeded),
+        ];
+        let watch = Watch::default();
+        for cause in causes {
+            let typed = rustls::Error::InvalidCertificate(cause.clone());
+            let expected = tls::certificate_error(&typed).expect("a certificate error");
+            let text = typed.to_string();
+            let read = certificate_refusal(&text).unwrap_or_else(|| panic!("not read: {text}"));
+            assert_eq!(read.kind, expected.kind, "{text}");
+            assert_eq!(read.message, expected.message, "{text}");
+            // Through `connect_error` too, in the mode that verifies.
+            let e = connect_error(Error::Tls(text.clone()), &ctx(&watch, SslMode::VerifyFull, None));
+            assert_eq!(e.message, expected.message, "{text}");
+            assert!(!e.message.contains("db.example"), "{text}");
+        }
+        assert!(certificate_refusal("received fatal alert: HandshakeFailure").is_none());
     }
 
     #[test]

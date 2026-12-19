@@ -21,7 +21,7 @@ use tablemax_lib::driver::sql::quote_ident;
 use tablemax_lib::driver::sqlserver::connect::{CA_ONE_CERTIFICATE, CONNECT_TIMEOUT};
 use tablemax_lib::driver::sqlserver::errors;
 use tablemax_lib::driver::sqlserver::{self, SqlServerSession};
-use tablemax_lib::driver::tls::SslMode;
+use tablemax_lib::driver::tls::{self, SslMode, TlsState};
 use tablemax_lib::driver::{
     self, ConnectParams, Dialect, DriverKind, ObjectKind, Session, SessionBase,
 };
@@ -302,28 +302,28 @@ async fn tls_modes() {
             assert!(s.list_schemas().await.unwrap().contains(&"dbo".to_string()));
             s.close().await.unwrap();
         }
-        // Verified against the system's roots: not trusted, and the message says what to do.
+        // Verified against the system's roots: not trusted, the prompt of every TLS engine
+        // (#588) with its fixed text.
         let e = connect(&localhost(mssql_params(url, ssl(SslMode::VerifyFull, None))))
             .await
             .expect_err("the test CA is not a system root");
-        assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
-        assert!(e.message.contains("CA file"), "{}", e.message);
-        assert!(e.message.contains("require"), "{}", e.message);
+        assert_eq!(e.kind, ErrorKind::CertificateUntrusted, "{}", e.message);
+        assert_eq!(e.message, tls::CERT_UNTRUSTED);
         // The right CA, a name the certificate does not hold.
         let e = connect(&mssql_params(url, ssl(SslMode::VerifyFull, Some("ca.pem"))))
             .await
             .expect_err("127.0.0.1 is not in the certificate");
-        assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
-        assert!(e.message.contains("\"127.0.0.1\""), "{}", e.message);
-        // Another CA.
+        assert_eq!(e.kind, ErrorKind::CertificateUntrusted, "{}", e.message);
+        assert_eq!(e.message, tls::CERT_WRONG_HOST);
+        // Another CA: nothing of the file's path in the message.
         let e = connect(&localhost(mssql_params(
             url,
             ssl(SslMode::VerifyFull, Some("foreign-ca.pem")),
         )))
         .await
         .expect_err("signed by another CA");
-        assert_eq!(e.kind, ErrorKind::Connection, "{}", e.message);
-        assert!(e.message.contains("foreign-ca.pem"), "{}", e.message);
+        assert_eq!(e.kind, ErrorKind::CertificateUntrusted, "{}", e.message);
+        assert_eq!(e.message, tls::CERT_UNTRUSTED);
     }
 }
 
@@ -343,6 +343,13 @@ async fn disable_connects_with_clear_data() {
                 .await
                 .unwrap();
             assert_eq!(text(&s, encrypted).await.as_deref(), Some(expected), "{mode:?}");
+            // What the session reports (#612).
+            let state = match mode {
+                SslMode::Disable => TlsState::Off,
+                SslMode::VerifyFull => TlsState::Verified,
+                _ => TlsState::Unverified,
+            };
+            assert_eq!(s.tls_state(), state, "{mode:?}");
             s.close().await.unwrap();
         }
     }
@@ -883,6 +890,42 @@ async fn prefer_never_falls_back_to_login_only_encryption() {
         .expect_err("login-only server");
     assert_eq!(e.message, errors::LOGIN_ONLY_ENCRYPTION);
     assert_ne!(server.await.unwrap(), Some(LOGIN7));
+}
+
+/// The first bytes of the next client message after the pre-login: its packet type and the
+/// start of its body.
+async fn read_message_start(s: &mut TcpStream) -> Option<(u8, u8)> {
+    let mut header = [0u8; 8];
+    s.read_exact(&mut header).await.ok()?;
+    let mut first = [0u8; 1];
+    s.read_exact(&mut first).await.ok()?;
+    Some((header[0], first[0]))
+}
+
+/// TLS record type of a handshake message (ClientHello).
+const TLS_HANDSHAKE: u8 = 0x16;
+
+/// `require` and `verify-full` against a server that answers the pre-login with
+/// `ENCRYPT_OFF`: the client goes on with a TLS handshake inside a pre-login packet, never a
+/// login in clear text (pins tiberius-ng's negotiation, whose catch-all turns that answer
+/// into full encryption).
+#[tokio::test]
+async fn encrypt_off_answer_gets_tls_never_a_clear_login() {
+    for mode in [SslMode::Require, SslMode::VerifyFull] {
+        let (port, server) = fake_server(|mut s| async move {
+            read_message(&mut s).await;
+            s.write_all(&prelogin_answer(0)).await.unwrap();
+            read_message_start(&mut s).await
+        })
+        .await;
+        let e = connect(&fake_params(port, mode))
+            .await
+            .expect_err("the fake server ends there");
+        no_password(&e.message);
+        let next = server.await.unwrap();
+        assert_eq!(next, Some((PRELOGIN, TLS_HANDSHAKE)), "{mode:?}");
+        assert_ne!(next.map(|(kind, _)| kind), Some(LOGIN7), "{mode:?}");
+    }
 }
 
 #[tokio::test]

@@ -32,7 +32,7 @@ use super::errors::{self, ConnectContext};
 use super::guard::{Guarded, Io, Watch};
 use super::SqlServerSession;
 use crate::driver::ConnectParams;
-use crate::driver::tls::{SslConfig, SslMode, install_crypto_provider, off_runtime};
+use crate::driver::tls::{SslConfig, SslMode, TlsState, install_crypto_provider, off_runtime};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::relay::Route;
 use crate::traffic::Traffic;
@@ -458,8 +458,20 @@ pub(crate) async fn open(
         .await
         .map_err(|e| errors::connect_error(e, &ctx))?;
     watch.logged_in();
+    let tls = negotiated_tls(ctx.mode, watch.server_encryption());
     let server = set_up(&mut client).await?;
-    Ok(SqlServerSession::new(client, server))
+    Ok(SqlServerSession::new(client, server, tls))
+}
+
+/// What a login in `mode` negotiated, given the server's pre-login encryption flag (#612).
+/// `disable` encrypts the login only, unless the server asks for encryption (a flag other
+/// than `ENCRYPT_OFF`): tiberius then keeps TLS for the whole session, unverified. The
+/// other modes always encrypt the session (a server that would not is refused before the
+/// login); only `verify-full` checks the certificate.
+pub(crate) fn negotiated_tls(mode: SslMode, server_encryption: Option<u8>) -> TlsState {
+    let encrypted = mode != SslMode::Disable
+        || server_encryption.is_some_and(|flag| flag != super::guard::ENCRYPT_OFF);
+    TlsState::negotiated(mode, encrypted)
 }
 
 /// Reads and checks the server, then sets [`SESSION_OPTIONS`].
@@ -491,6 +503,32 @@ async fn set_up(client: &mut TdsClient) -> AppResult<ServerInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #612: disable is clear data unless the server forced encryption; prefer and require
+    /// are unverified TLS; verify-full is verified.
+    #[test]
+    fn negotiated_tls_per_mode() {
+        use super::super::guard::ENCRYPT_OFF;
+        const ENCRYPT_ON: u8 = 1;
+        const ENCRYPT_REQ: u8 = 3;
+        assert_eq!(negotiated_tls(SslMode::Disable, Some(ENCRYPT_OFF)), TlsState::Off);
+        assert_eq!(negotiated_tls(SslMode::Disable, None), TlsState::Off);
+        for forced in [ENCRYPT_ON, ENCRYPT_REQ] {
+            assert_eq!(
+                negotiated_tls(SslMode::Disable, Some(forced)),
+                TlsState::Unverified
+            );
+        }
+        for flag in [ENCRYPT_OFF, ENCRYPT_ON, ENCRYPT_REQ] {
+            for mode in [SslMode::Prefer, SslMode::Require] {
+                assert_eq!(negotiated_tls(mode, Some(flag)), TlsState::Unverified);
+            }
+            assert_eq!(
+                negotiated_tls(SslMode::VerifyFull, Some(flag)),
+                TlsState::Verified
+            );
+        }
+    }
     use crate::driver::DriverKind;
     use crate::driver::sqlserver::fake;
 

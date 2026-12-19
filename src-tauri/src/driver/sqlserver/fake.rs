@@ -178,7 +178,7 @@ pub(crate) async fn client() -> (super::conn::TdsClient, DuplexStream) {
 /// A session logged in to the fake server, and the server's end of the stream.
 pub(crate) async fn session() -> (SqlServerSession, DuplexStream) {
     let (client, far) = client().await;
-    (SqlServerSession::new(client, server_info()), far)
+    (SqlServerSession::new(client, server_info(), crate::driver::tls::TlsState::Unverified), far)
 }
 
 /// A server that answers each request with the next canned answer, recording what it got.

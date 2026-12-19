@@ -49,6 +49,8 @@ pub use connect::{ServerInfo, connect};
 pub struct SqlServerSession {
     conn: conn::Conn,
     server: ServerInfo,
+    /// What the login negotiated (#612), see [`connect::negotiated_tls`].
+    tls: super::tls::TlsState,
 }
 
 /// No secret is kept after the login; the connection's state only.
@@ -62,10 +64,15 @@ impl std::fmt::Debug for SqlServerSession {
 }
 
 impl SqlServerSession {
-    pub(crate) fn new(client: conn::TdsClient, server: ServerInfo) -> SqlServerSession {
+    pub(crate) fn new(
+        client: conn::TdsClient,
+        server: ServerInfo,
+        tls: super::tls::TlsState,
+    ) -> SqlServerSession {
         SqlServerSession {
             conn: conn::Conn::new(client),
             server,
+            tls,
         }
     }
 
@@ -108,6 +115,10 @@ impl SessionBase for SqlServerSession {
 
     fn is_lost(&self) -> bool {
         self.conn_is_lost()
+    }
+
+    fn tls_state(&self) -> super::tls::TlsState {
+        self.tls
     }
 
     async fn catalog(&self, schema: Option<&str>) -> AppResult<Catalog> {
