@@ -23,6 +23,7 @@ export const VENDORED = [
   { name: "bson", version: "2.15.0" },
   { name: "mongodb", version: "3.9.1" },
   { name: "mysql_common", version: "0.37.3" },
+  { name: "tiberius-ng", version: "0.13.2" },
 ];
 
 /**

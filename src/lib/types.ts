@@ -505,7 +505,7 @@ export interface StatementOutcome {
   elapsedMs: number;
   /**
    * The result sets the same statement sent after `result`, in order (a MySQL / MariaDB CALL sends
-   * one per SELECT its procedure runs, #36). Absent when the statement returned one set or none.
+   * one per SELECT its procedure runs, #36; a SQL Server batch one per SELECT in it). Absent when the statement returned one set or none.
    */
   more?: ResultSet[];
   /** Result sets read past MAX_RESULT_SETS and not kept. Absent when none. */

@@ -6,12 +6,15 @@
 //!   gate and the session options.
 //! - `guard.rs`: the stream under tiberius, bounding what a server not trusted yet may
 //!   send (not TDS, no encryption, too much data before the login is done).
-//! - `conn.rs`: the one connection of a session and every call on it (`with_client`,
-//!   `rows`), lost on a broken link or an abandoned call; the canceller (Task 10).
+//! - `conn.rs`: the one connection of a session and every call on it (`call`,
+//!   `rows`), lost on a broken link or an abandoned call; cancel by
+//!   attention on the same connection.
 //! - `errors.rs`: tiberius errors as `AppError`s, never with the password.
 //! - `browse.rs`: databases, schemas, tables and views, each read bounded in time.
-//! - Built by later tasks, `Invalid` "… not built yet" until then: `exec.rs` and
-//!   `value.rs` (Task 10), `meta.rs` (Task 11), `ddl.rs` (Task 12), `apply.rs` (Task 13).
+//! - `exec.rs`: the SQL tab's batches (several result sets, one row budget) and the
+//!   grid's parameterized statements; `value.rs`: values as cells.
+//! - Built by later tasks, `Invalid` "… not built yet" until then: `meta.rs` (Task 11),
+//!   `ddl.rs` (Task 12), `apply.rs` (Task 13).
 //!
 //! [`SqlServerSession`] implements `SessionBase` and `Session` by delegating each method to
 //! its file, so the tasks that build them do not touch this one.
@@ -48,6 +51,8 @@ pub use connect::{ServerInfo, connect};
 /// A live SQL Server session: one TDS connection (`conn.rs`) and what the server is.
 pub struct SqlServerSession {
     conn: conn::Conn,
+    /// `SET DATEFORMAT ymd` was sent, before the first grid statement (`exec::query`).
+    dates_ymd: std::sync::atomic::AtomicBool,
     server: ServerInfo,
     /// What the login negotiated (#612), see [`connect::negotiated_tls`].
     tls: super::tls::TlsState,
@@ -66,11 +71,13 @@ impl std::fmt::Debug for SqlServerSession {
 impl SqlServerSession {
     pub(crate) fn new(
         client: conn::TdsClient,
+        watch: Arc<guard::Watch>,
         server: ServerInfo,
         tls: super::tls::TlsState,
     ) -> SqlServerSession {
         SqlServerSession {
-            conn: conn::Conn::new(client),
+            conn: conn::Conn::new(client, watch),
+            dates_ymd: std::sync::atomic::AtomicBool::new(false),
             server,
             tls,
         }
@@ -205,17 +212,8 @@ mod tests {
             assert_eq!(e.message, text);
             assert!(e.message.ends_with("not built yet"));
         };
-        not_built(s.execute("SELECT 1").await.map(drop), exec::EXECUTE_NOT_BUILT);
-        let failed = s.execute_with_received("SELECT 1").await.unwrap_err();
-        assert!(failed.received.is_none());
-        not_built(Err(failed.error), exec::EXECUTE_NOT_BUILT);
-        not_built(s.query(&stmt).await.map(drop), exec::QUERY_NOT_BUILT);
-        not_built(s.query_full(&stmt).await.map(drop), exec::QUERY_NOT_BUILT);
+        // A grid statement whose cancel was requested before does not run.
         let cancel = StatementCancel::default();
-        not_built(
-            s.query_cancellable(&stmt, &cancel).await.map(drop),
-            exec::QUERY_NOT_BUILT,
-        );
         cancel.request();
         assert_eq!(
             s.query_cancellable(&stmt, &cancel).await.unwrap_err().kind,

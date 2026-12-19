@@ -2,35 +2,56 @@
 //!
 //! A tiberius `Client` runs one request at a time and needs `&mut`: it lives in a tokio
 //! mutex ([`Conn`]) that a call holds for its whole request and response
-//! ([`SqlServerSession::with_client`]); no `std::sync::Mutex` guard is ever held across an
+//! ([`SqlServerSession::call`]); no `std::sync::Mutex` guard is ever held across an
 //! `.await`. The session is lost ([`SqlServerSession::is_lost`], every later call is
 //! `ConnectionLost` at once) and its client dropped, which closes the stream:
 //!
 //! - when a call fails with an I/O, protocol or TLS error (`errors::is_connection_error`);
 //! - when a call's future is dropped before it finished (a caller that gave up): the
 //!   request may be half sent or its response half read, and the next call would read the
-//!   rest as its own answer. Task 10 of the plan adds cancel by attention inside
-//!   [`SqlServerSession::with_client`]; until then [`canceller`] does nothing.
+//!   rest as its own answer;
+//! - when a cancel's attention is not acknowledged (below).
 //!
 //! A server error (`Error::Server`) leaves the session usable: tiberius reports it once
 //! the response was read to its end.
+//!
+//! # Cancel by attention (spec decision 11)
+//!
+//! Every call gets an id and a [`CallCancel`]; the session's canceller ([`canceller`])
+//! cancels the call in flight when it is asked, and nothing when no call runs (a cancel
+//! never reaches the next call). A [`StatementCancel`] is armed with a canceller of its own
+//! call only. Once cancelled, a call:
+//!
+//! 1. finishes sending its request: the request is never cut (a half-sent message would
+//!    poison the connection); the stream says when nothing is left unflushed
+//!    (`guard::Watch::sending`), bounded by [`ATTENTION_BOUND`];
+//! 2. may still end on its own within [`STOP_GRACE`]: a reader checks its cancel between
+//!    two items and stops there ([`CallCancel::stop`]), so the response is left at a token
+//!    boundary; a call that completed meanwhile returns its result (the cancel came too
+//!    late);
+//! 3. otherwise its future is dropped (it waits for the server: nothing half read), and
+//!    `Client::cancel_query` sends the attention on the same connection and reads up to
+//!    the server's acknowledgement, at most [`ATTENTION_BOUND`]. Acknowledged: the call is
+//!    `Cancelled` and the session usable; not acknowledged, failed or poisoned: the call is
+//!    `Cancelled` and the session lost.
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdGuard};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
 use tiberius::{QueryItem, QueryStream, ToSql};
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{Mutex, MutexGuard, Notify};
 use tokio_util::compat::Compat;
 
 use super::SqlServerSession;
 use super::errors;
-use super::guard::Guarded;
+use super::guard::{Guarded, Watch};
 use crate::driver::Canceller;
+use crate::driver::cancel::{self, StatementCancel};
 use crate::driver::query::SqlParam;
 use crate::error::AppResult;
 use crate::value::MAX_RESULT_ROWS;
@@ -38,29 +59,127 @@ use crate::value::MAX_RESULT_ROWS;
 /// The client of a session.
 pub(crate) type TdsClient = tiberius::Client<Compat<Guarded>>;
 
-/// What a [`SqlServerSession::with_client`] call runs on the client.
+/// What a [`SqlServerSession::call`] runs on the client.
 pub(crate) type ClientFuture<'c, T> =
     Pin<Box<dyn Future<Output = Result<T, tiberius::error::Error>> + Send + 'c>>;
 
 /// How long `close` waits for a call in flight, then for the stream to close.
 pub(crate) const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
-/// The connection of a session: its client while it is usable, and whether it is lost.
+/// How long a cancel waits for the request to be sent, then for the server to
+/// acknowledge its attention; past it the session is lost.
+pub const ATTENTION_BOUND: Duration = Duration::from_secs(5);
+
+/// How long a cancelled call may still run to stop between two items of its response.
+pub(crate) const STOP_GRACE: Duration = Duration::from_millis(100);
+
+/// How often a cancel looks whether the request is sent.
+const SEND_POLL: Duration = Duration::from_millis(5);
+
+/// The connection of a session: its client while it is usable, whether it is lost, the
+/// call in flight and the stream's watch.
 pub(crate) struct Conn {
     client: Mutex<Option<TdsClient>>,
     lost: AtomicBool,
+    calls: Arc<Calls>,
+    watch: Arc<Watch>,
 }
 
 impl Conn {
-    pub(crate) fn new(client: TdsClient) -> Conn {
+    pub(crate) fn new(client: TdsClient, watch: Arc<Watch>) -> Conn {
         Conn {
             client: Mutex::new(Some(client)),
             lost: AtomicBool::new(false),
+            calls: Arc::default(),
+            watch,
         }
     }
 
     fn is_lost(&self) -> bool {
         self.lost.load(Ordering::SeqCst)
+    }
+}
+
+/// The cancel of one call.
+pub(crate) struct CallCancel {
+    id: u64,
+    requested: AtomicBool,
+    stopped: AtomicBool,
+    notify: Notify,
+}
+
+impl CallCancel {
+    fn new(id: u64) -> CallCancel {
+        CallCancel {
+            id,
+            requested: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            notify: Notify::new(),
+        }
+    }
+
+    /// Whether the call was cancelled: a reader checks it between two items.
+    pub(crate) fn is_requested(&self) -> bool {
+        self.requested.load(Ordering::SeqCst)
+    }
+
+    /// A reader stops here, its response not read to the end: the call sends an attention
+    /// whatever it returns.
+    pub(crate) fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Cancels the call; again does nothing.
+    fn request(&self) {
+        if !self.requested.swap(true, Ordering::SeqCst) {
+            self.notify.notify_waiters();
+        }
+    }
+
+    /// Returns once the call is cancelled.
+    async fn requested(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_requested() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// The calls of a session: the next id and the one in flight.
+#[derive(Default)]
+pub(crate) struct Calls {
+    next: AtomicU64,
+    current: StdMutex<Option<Arc<CallCancel>>>,
+}
+
+impl Calls {
+    fn current(&self) -> StdGuard<'_, Option<Arc<CallCancel>>> {
+        self.current.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Records a new call in flight.
+    fn start(&self) -> Arc<CallCancel> {
+        let call = Arc::new(CallCancel::new(self.next.fetch_add(1, Ordering::SeqCst) + 1));
+        *self.current() = Some(call.clone());
+        call
+    }
+}
+
+/// The call is no longer in flight once this is dropped: no cancel reaches it after.
+struct InFlight<'a>(&'a Calls);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        *self.0.current() = None;
     }
 }
 
@@ -97,14 +216,23 @@ impl Drop for Call<'_> {
     }
 }
 
+/// How a call ended.
+enum Outcome<T> {
+    Done(Result<T, tiberius::error::Error>),
+    /// Cancelled; whether the server acknowledged the attention.
+    Cancelled { acknowledged: bool },
+}
+
 impl SqlServerSession {
     /// Runs `f` with the session's client, alone on the connection: other calls wait.
     /// `f`'s error is mapped (`errors::map_error`); one that breaks the connection, or
-    /// dropping this future before it ends, makes the session lost.
-    pub(crate) async fn with_client<T, F>(&self, f: F) -> AppResult<T>
+    /// dropping this future before it ends, makes the session lost. `f` gets its call's
+    /// cancel, to check between the items it reads (module docs); `arm`: a statement's cancel, armed for this call only once it holds
+    /// the connection, and disarmed before it releases it.
+    pub(crate) async fn call<T, F>(&self, arm: Option<&StatementCancel>, f: F) -> AppResult<T>
     where
         T: Send,
-        F: for<'c> FnOnce(&'c mut TdsClient) -> ClientFuture<'c, T> + Send,
+        F: for<'c> FnOnce(&'c mut TdsClient, &'c CallCancel) -> ClientFuture<'c, T> + Send,
     {
         if self.conn.is_lost() {
             return Err(errors::lost());
@@ -122,14 +250,42 @@ impl SqlServerSession {
                 return Err(errors::lost());
             }
         };
-        let result = f(client).await;
-        if let Err(e) = &result
-            && errors::is_connection_error(e)
-        {
-            self.conn.lost.store(true, Ordering::SeqCst);
+        let this = self.conn.calls.start();
+        let in_flight = InFlight(&self.conn.calls);
+        if let Some(statement) = arm {
+            let own = Arc::new(SqlServerCanceller {
+                calls: self.conn.calls.clone(),
+                only: Some(this.id),
+            });
+            if let Err(e) = statement.arm(own) {
+                drop(in_flight);
+                call.finish();
+                return Err(e);
+            }
+        }
+        let outcome = run(client, &this, &self.conn.watch, f).await;
+        drop(in_flight);
+        let result = match outcome {
+            Outcome::Done(result) => {
+                if let Err(e) = &result
+                    && errors::is_connection_error(e)
+                {
+                    self.conn.lost.store(true, Ordering::SeqCst);
+                }
+                result.map_err(errors::map_error)
+            }
+            Outcome::Cancelled { acknowledged } => {
+                if !acknowledged {
+                    self.conn.lost.store(true, Ordering::SeqCst);
+                }
+                Err(cancel::cancelled())
+            }
+        };
+        if let Some(statement) = arm {
+            statement.disarm().await;
         }
         call.finish();
-        result.map_err(errors::map_error)
+        result
     }
 
     /// The first result set of `sql` with `params` bound in order (`@P1`, `@P2`…: text as
@@ -148,17 +304,11 @@ impl SqlServerSession {
     ) -> AppResult<Rows> {
         let sql = sql.to_owned();
         let params = params.to_vec();
-        self.with_client(move |client| {
+        self.call(None, move |client, this| {
             Box::pin(async move {
-                let bound: Vec<&dyn ToSql> = params
-                    .iter()
-                    .map(|p| match p {
-                        SqlParam::Text(text) => text as &dyn ToSql,
-                        SqlParam::Bytes(bytes) => bytes as &dyn ToSql,
-                    })
-                    .collect();
+                let bound = bind(&params);
                 let mut stream = client.query(sql.as_str(), &bound).await?;
-                first_set(&mut stream, cap).await
+                first_set(&mut stream, cap, this).await
             })
         })
         .await
@@ -193,15 +343,73 @@ impl SqlServerSession {
     }
 }
 
-/// Reads a whole response, keeping the rows of its first result set (at most `cap`).
+/// Parameters as tiberius values, in order: text as `nvarchar`, bytes as `varbinary`.
+pub(crate) fn bind(params: &[SqlParam]) -> Vec<&dyn ToSql> {
+    params
+        .iter()
+        .map(|p| match p {
+            SqlParam::Text(text) => text as &dyn ToSql,
+            SqlParam::Bytes(bytes) => bytes as &dyn ToSql,
+        })
+        .collect()
+}
+
+/// Runs `f` on `client` until it ends or is cancelled (module docs).
+async fn run<T, F>(client: &mut TdsClient, this: &CallCancel, watch: &Watch, f: F) -> Outcome<T>
+where
+    F: for<'c> FnOnce(&'c mut TdsClient, &'c CallCancel) -> ClientFuture<'c, T>,
+{
+    let mut running = f(&mut *client, this);
+    let early = tokio::select! {
+        biased;
+        result = &mut running => Some(result),
+        () = this.requested() => None,
+    };
+    let ended = match early {
+        Some(result) => Some(result),
+        None => settle(&mut running, watch).await,
+    };
+    drop(running);
+    match ended {
+        Some(result) if !this.stopped() => Outcome::Done(result),
+        Some(Err(e)) if errors::is_connection_error(&e) => Outcome::Done(Err(e)),
+        _ => {
+            let acknowledged = matches!(
+                tokio::time::timeout(ATTENTION_BOUND, client.cancel_query()).await,
+                Ok(Ok(()))
+            );
+            Outcome::Cancelled { acknowledged }
+        }
+    }
+}
+
+/// A cancelled call: lets it finish sending its request, then gives it [`STOP_GRACE`] to
+/// end at an item boundary. Its result when it ended meanwhile.
+async fn settle<F: Future + Unpin>(running: &mut F, watch: &Watch) -> Option<F::Output> {
+    let start = Instant::now();
+    while watch.sending() && start.elapsed() < ATTENTION_BOUND {
+        if let Ok(result) = tokio::time::timeout(SEND_POLL, &mut *running).await {
+            return Some(result);
+        }
+    }
+    tokio::time::timeout(STOP_GRACE, running).await.ok()
+}
+
+/// Reads a whole response, keeping the rows of its first result set (at most `cap`);
+/// stops between two items once `this` is cancelled.
 async fn first_set(
     stream: &mut QueryStream<'_>,
     cap: usize,
+    this: &CallCancel,
 ) -> Result<Rows, tiberius::error::Error> {
     let mut rows = Vec::new();
     let mut truncated = false;
     let mut sets = 0usize;
     while let Some(item) = stream.try_next().await? {
+        if this.is_requested() {
+            this.stop();
+            break;
+        }
         match item {
             QueryItem::Metadata(_) => sets += 1,
             QueryItem::Row(row) if sets <= 1 => {
@@ -217,18 +425,29 @@ async fn first_set(
     Ok(Rows { rows, truncated })
 }
 
-/// The session's canceller. Task 10 makes it send an attention for the call in flight;
-/// for now it does nothing.
-pub(crate) fn canceller(_session: &SqlServerSession) -> Arc<dyn Canceller> {
-    Arc::new(SqlServerCanceller)
+/// The session's canceller: cancels the call in flight when it is asked, if any.
+pub(crate) fn canceller(session: &SqlServerSession) -> Arc<dyn Canceller> {
+    Arc::new(SqlServerCanceller {
+        calls: session.conn.calls.clone(),
+        only: None,
+    })
 }
 
-/// Does nothing yet (see [`canceller`]).
-pub(crate) struct SqlServerCanceller;
+/// Cancels the call in flight; `only`: when it is that call.
+pub(crate) struct SqlServerCanceller {
+    calls: Arc<Calls>,
+    only: Option<u64>,
+}
 
 #[async_trait]
 impl Canceller for SqlServerCanceller {
     async fn cancel(&self) -> AppResult<()> {
+        let current = self.calls.current().clone();
+        if let Some(call) = current
+            && self.only.is_none_or(|id| id == call.id)
+        {
+            call.request();
+        }
         Ok(())
     }
 }
@@ -389,7 +608,7 @@ mod tests {
             let session = &session;
             async move {
                 session
-                    .with_client(move |client| {
+                    .call(None, move |client, _| {
                         Box::pin(async move {
                             let n = inside.fetch_add(1, Ordering::SeqCst) + 1;
                             most.fetch_max(n, Ordering::SeqCst);
@@ -445,7 +664,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_canceller_does_nothing_yet() {
+    async fn a_cancel_without_a_call_does_nothing() {
         let (session, _server) = fake::session().await;
         canceller(&session).cancel().await.unwrap();
         assert!(!session.conn_is_lost());

@@ -218,3 +218,4 @@ strip = true
 bson = { path = "vendor/bson" }
 mongodb = { path = "vendor/mongodb" }
 mysql_common = { path = "vendor/mysql_common" }
+tiberius-ng = { path = "vendor/tiberius-ng" }
