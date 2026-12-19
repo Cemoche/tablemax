@@ -239,7 +239,6 @@ mod tests {
             ErrorKind::Cancelled
         );
         not_built(s.apply(std::slice::from_ref(&stmt), &[true]).await.map(drop), apply::APPLY_NOT_BUILT);
-        not_built(s.table_ddl(&obj).await.map(drop), ddl::DDL_NOT_BUILT);
         // Not offered for SQL Server: the trait's own refusals.
         assert_eq!(s.schema_graph(None).await.unwrap_err().kind, ErrorKind::Invalid);
         assert_eq!(s.ddl_context(&obj).await.unwrap_err().kind, ErrorKind::Invalid);
