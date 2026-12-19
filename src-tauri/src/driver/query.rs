@@ -711,6 +711,90 @@ pub fn read_count(rs: &ResultSet, cap: u64) -> AppResult<RowCount> {
     })
 }
 
+/// A raw SQL filter on SQL Server that is more than a condition (it would add a statement
+/// to the page's batch, or one the safe mode reader cannot call a read).
+pub const RAW_FILTER_NOT_A_CONDITION: &str =
+    "filter on raw SQL: on SQL Server it must be a condition that only reads";
+
+/// T-SQL: whether `sql` closes a parenthesis it did not open (`1=1) SELECT … WHERE (1=1`
+/// would close the filter's own one), outside strings (`'…'`, `''` doubled), delimited
+/// names (`[…]`, `]]` doubled; `"…"`) and comments (`--`, nested `/* */`). A text cut in
+/// one of them counts as closing too much (refused).
+fn closes_more_than_it_opens(sql: &str) -> bool {
+    let b = sql.as_bytes();
+    let (mut i, mut depth) = (0usize, 0i64);
+    // The end of a quoted run that `close` ends and doubles; `None` when cut.
+    let quoted = |mut i: usize, close: u8| -> Option<usize> {
+        while i < b.len() {
+            if b[i] == close {
+                if b.get(i + 1) == Some(&close) {
+                    i += 2;
+                    continue;
+                }
+                return Some(i + 1);
+            }
+            i += 1;
+        }
+        None
+    };
+    while i < b.len() {
+        match b[i] {
+            b'\'' => match quoted(i + 1, b'\'') {
+                Some(end) => i = end,
+                None => return true,
+            },
+            b'[' => match quoted(i + 1, b']') {
+                Some(end) => i = end,
+                None => return true,
+            },
+            b'"' => match quoted(i + 1, b'"') {
+                Some(end) => i = end,
+                None => return true,
+            },
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                while i < b.len() && b[i] != b'\n' && b[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                let mut nested = 0usize;
+                loop {
+                    if i + 1 >= b.len() {
+                        return true;
+                    }
+                    match (b[i], b[i + 1]) {
+                        (b'/', b'*') => {
+                            nested += 1;
+                            i += 2;
+                        }
+                        (b'*', b'/') => {
+                            nested -= 1;
+                            i += 2;
+                            if nested == 0 {
+                                break;
+                            }
+                        }
+                        _ => i += 1,
+                    }
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return true;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 fn invalid(msg: impl Into<String>) -> AppError {
     AppError::new(ErrorKind::Invalid, msg)
 }
@@ -1237,6 +1321,19 @@ impl Builder {
         if f.op == FilterOp::Raw {
             return match f.values.as_slice() {
                 // Own lines: a trailing `--` comment cannot swallow the parenthesis.
+                // T-SQL needs no `;` between statements: `1=1) DROP TABLE x SELECT 1 WHERE (1`
+                // would append a statement to the page. Only a condition passes: the
+                // safe mode reader must see `SELECT 1 WHERE (<raw>)` as a read.
+                [sql]
+                    if self.d == Dialect::SqlServer
+                        && (closes_more_than_it_opens(sql)
+                            || crate::safety::classify(
+                            Dialect::SqlServer,
+                            &format!("SELECT 1 WHERE (\n{sql}\n)"),
+                        ) != crate::safety::StatementClass::Read) =>
+                {
+                    Err(invalid(RAW_FILTER_NOT_A_CONDITION))
+                }
                 [sql] if !sql.trim().is_empty() => Ok(format!("(\n{sql}\n)")),
                 _ => Err(invalid("filter on raw SQL: expected 1 value(s)")),
             };
@@ -2892,6 +2989,51 @@ mod tests {
             offset: 600,
             ..req_with(filters)
         }
+    }
+
+    /// Review of PR #403: T-SQL batches need no `;`, so a raw filter could append a
+    /// statement to the page. Only a condition that reads passes.
+    #[test]
+    fn raw_filter_cannot_append_a_statement() {
+        for raw in [
+            "1=1) DROP TABLE x SELECT * FROM t WHERE (1=1",
+            "1=1) UPDATE t SET a = 1 SELECT 1 WHERE (1=1",
+            "1=1) EXEC sp_who --",
+            "id IN (SELECT id FROM t) INSERT INTO t DEFAULT VALUES",
+            // Reads only, but it would close the filter's parenthesis.
+            "1=1) SELECT name FROM sys.sql_logins WHERE (1=1",
+            "1=1) OR (1=1",
+            "[a)] = 1 OR 1=1)",
+            "'unclosed",
+        ] {
+            let e = build_page(Dialect::SqlServer, &ms_info(), &ms_req(vec![f("id", FilterOp::Raw, &[raw])]))
+                .unwrap_err();
+            assert_eq!(e.message, RAW_FILTER_NOT_A_CONDITION, "{raw}");
+            let e = build_filtered_count(
+                Dialect::SqlServer,
+                &ms_info(),
+                &ms_req(vec![f("id", FilterOp::Raw, &[raw])]).filters,
+                FilterCombine::And,
+                10,
+            );
+            assert!(e.is_err(), "{raw}");
+        }
+        for raw in [
+            "[id] % 2 = 0 -- even",
+            "[note] LIKE N'%drop table%'",
+            "id IN (SELECT 1)",
+            "[note] = N')' AND [x)] = 1 /* ) */ -- )",
+            "((id = 1) OR (id = 2))",
+        ] {
+            let s = build_page(Dialect::SqlServer, &ms_info(), &ms_req(vec![f("id", FilterOp::Raw, &[raw])]))
+                .unwrap();
+            assert!(s.sql.contains(raw), "{raw}");
+        }
+        // The other dialects are unchanged.
+        assert!(
+            build_page(Dialect::Postgres, &ms_info(), &ms_req(vec![f("id", FilterOp::Raw, &["1=1) DROP TABLE x SELECT 1 WHERE (1=1"])]))
+                .is_ok()
+        );
     }
 
     #[test]

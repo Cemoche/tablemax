@@ -386,7 +386,8 @@ async fn missing_table_is_not_found() {
 }
 
 /// #790 / #791: two sessions on the same server read the same server identity; a table
-/// dropped and created again under its name has another identity.
+/// dropped and created again under its name, or whose columns changed, has another
+/// identity; a new index does not change it.
 #[tokio::test]
 async fn table_and_server_identity() {
     let Some(urls) = mssql_urls() else { return };
@@ -402,8 +403,13 @@ async fn table_and_server_identity() {
         assert!(first.starts_with(&format!("{server}/")), "{first}");
         assert_eq!(a.table_identity(&t).await.unwrap(), Some(first.clone()));
         assert_eq!(b.table_identity(&t).await.unwrap(), Some(first.clone()));
-        run(&mut c, &format!("ALTER TABLE {q}.t ADD extra int NULL")).await;
+        // An index leaves it as it was; a column added changes it (review of #944).
+        run(&mut c, &format!("CREATE INDEX ix_t ON {q}.t (id DESC)")).await;
         assert_eq!(a.table_identity(&t).await.unwrap(), Some(first.clone()));
+        run(&mut c, &format!("ALTER TABLE {q}.t ADD extra int NULL")).await;
+        let altered = a.table_identity(&t).await.unwrap();
+        assert_ne!(altered, Some(first.clone()));
+        assert_eq!(a.table_info(&t).await.unwrap().identity, altered);
         run(
             &mut c,
             &format!("DROP TABLE {q}.t; CREATE TABLE {q}.t (id int NOT NULL PRIMARY KEY)"),
