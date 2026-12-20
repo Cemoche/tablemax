@@ -25,7 +25,7 @@ const UNSUPPORTED_KEY: AppError = {
 test("a required passphrase prompts, then retries with it and keeps the password", async () => {
   const run = vi
     .fn()
-    .mockRejectedValueOnce({ kind: "auth", message: "ssh passphrase required" })
+    .mockRejectedValueOnce({ kind: "auth", ssh: true, message: "ssh passphrase required" })
     .mockResolvedValueOnce("ok");
   const { result } = renderHook(() => useConnectFlow(run));
   let outcome: Promise<unknown> = Promise.resolve();
@@ -45,7 +45,7 @@ test("a required passphrase prompts, then retries with it and keeps the password
 test("a key format that cannot be read ends the flow with its error after a passphrase was asked (#583)", async () => {
   const run = vi
     .fn()
-    .mockRejectedValueOnce({ kind: "auth", message: "ssh passphrase required" })
+    .mockRejectedValueOnce({ kind: "auth", ssh: true, message: "ssh passphrase required" })
     .mockRejectedValueOnce(UNSUPPORTED_KEY);
   const { result } = renderHook(() => useConnectFlow(run));
   let outcome: Promise<unknown> = Promise.resolve();
@@ -64,8 +64,8 @@ test("a key format that cannot be read ends the flow with its error after a pass
 test("a wrong passphrase prompts again with an error", async () => {
   const run = vi
     .fn()
-    .mockRejectedValueOnce({ kind: "auth", message: "ssh passphrase required" })
-    .mockRejectedValueOnce({ kind: "auth", message: "ssh passphrase required" })
+    .mockRejectedValueOnce({ kind: "auth", ssh: true, message: "ssh passphrase required" })
+    .mockRejectedValueOnce({ kind: "auth", ssh: true, message: "ssh passphrase required" })
     .mockResolvedValueOnce("ok");
   const { result } = renderHook(() => useConnectFlow(run));
   let outcome: Promise<unknown> = Promise.resolve();
@@ -91,7 +91,7 @@ test("DB password and SSH password prompts chain and keep each other's answer", 
   const run = vi
     .fn()
     .mockRejectedValueOnce({ kind: "auth", message: "password required" })
-    .mockRejectedValueOnce({ kind: "auth", message: "ssh password required" })
+    .mockRejectedValueOnce({ kind: "auth", ssh: true, message: "ssh password required" })
     .mockResolvedValueOnce("ok");
   const { result } = renderHook(() => useConnectFlow(run));
   let outcome: Promise<unknown> = Promise.resolve();
@@ -163,7 +163,7 @@ test("a changed host key rejects with the explanation and never prompts", async 
 });
 
 test("other errors reject unchanged", async () => {
-  const err = { kind: "auth", message: "ssh authentication failed" };
+  const err = { kind: "auth", ssh: true, message: "ssh authentication failed" };
   const run = vi.fn().mockRejectedValue(err);
   const { result } = renderHook(() => useConnectFlow(run));
   await act(async () => {
@@ -185,7 +185,7 @@ function deferredRun() {
 test("a new start supersedes a flow waiting on a prompt; answers go to the new flow only", async () => {
   const run = vi.fn(async (s: FlowSecrets, ctx: string) => {
     if (ctx === "A") throw { kind: "hostKeyUnknown", message: FP };
-    if (s.sshSecret === null) throw { kind: "auth", message: "ssh passphrase required" };
+    if (s.sshSecret === null) throw { kind: "auth", ssh: true, message: "ssh passphrase required" };
     return `B:${s.sshSecret}:${s.acceptFingerprint}`;
   });
   const { result } = renderHook(() => useConnectFlow(run));
@@ -230,7 +230,7 @@ test("a superseded flow whose run fails later neither prompts nor clears the new
   });
   await waitFor(() => expect(result.current.prompt?.kind).toBe("password"));
   await act(async () => {
-    settle("A").reject({ kind: "auth", message: "ssh password required" });
+    settle("A").reject({ kind: "auth", ssh: true, message: "ssh password required" });
     await expect(a).resolves.toBeUndefined();
   });
   expect(result.current.prompt).toEqual({ kind: "password", error: null });
@@ -311,13 +311,17 @@ describe("promptFor: the secrets rule, one table for Test, Save and Connect", ()
     ["a password given and still required", { kind: "auth", message: "password required" }, { ...none, password: "x" }, T, { kind: "password", error: strings.secretPrompt.password.retry }],
     ["the server refused the login (typed or stored)", refused, none, T, { kind: "password", error: refused.message }],
     ["a refused login of a connection without password", refused, none, { ...T, dbPassword: false }, null],
-    ["an SSH password required", { kind: "auth", message: "ssh password required" }, none, T, { kind: "sshPassword", error: null }],
-    ["a passphrase required, stored one rejected", { kind: "auth", message: "ssh passphrase required" }, none, { ...T, sshAuth: "key", sshSecretStored: true }, { kind: "sshPassphrase", error: strings.secretPrompt.sshPassphrase.retry }],
-    ["an SSH password refused", { kind: "auth", message: "ssh authentication failed" }, none, { ...T, sshAuth: "password" }, { kind: "sshPassword", error: strings.secretPrompt.sshPassword.retry }],
-    ["an SSH key refused: no password to ask", { kind: "auth", message: "ssh authentication failed" }, none, { ...T, sshAuth: "key" }, null],
-    ["the SSH agent is not there: not a DB login", { kind: "auth", message: "ssh agent not available" }, none, T, null],
+    ["an SSH password required", { kind: "auth", ssh: true, message: "ssh password required" }, none, T, { kind: "sshPassword", error: null }],
+    ["a passphrase required, stored one rejected", { kind: "auth", ssh: true, message: "ssh passphrase required" }, none, { ...T, sshAuth: "key", sshSecretStored: true }, { kind: "sshPassphrase", error: strings.secretPrompt.sshPassphrase.retry }],
+    ["an SSH password refused", { kind: "auth", ssh: true, message: "ssh authentication failed" }, none, { ...T, sshAuth: "password" }, { kind: "sshPassword", error: strings.secretPrompt.sshPassword.retry }],
+    ["an SSH key refused: no password to ask", { kind: "auth", ssh: true, message: "ssh authentication failed" }, none, { ...T, sshAuth: "key" }, null],
+    ["the SSH agent is not there: not a DB login", { kind: "auth", ssh: true, message: "ssh agent not available" }, none, T, null],
     ["an unknown host key", { kind: "hostKeyUnknown", message: FP, host: "b:22" }, none, T, { kind: "hostKey", fingerprint: FP, host: "b:22" }],
     ["a connection error", { kind: "connection", message: "refused" }, none, T, null],
+    // #608: where a refusal comes from is the backend's marker, never the text.
+    ["a database refusal worded like SSH's: the DB password, never the SSH one", { kind: "auth", message: "ssh authentication failed" }, none, { ...T, sshAuth: "password" }, { kind: "password", error: "ssh authentication failed" }],
+    ["a database asking for the SSH password in words: the DB password", { kind: "auth", message: "ssh password required" }, none, T, { kind: "password", error: "ssh password required" }],
+    ["a login method TableMax does not answer (#608): no prompt", { kind: "authUnsupported", message: "this server asks for dialog authentication, which TableMax does not support yet" }, { ...none, password: "x" }, T, null],
     ["an SSH key format that cannot be read (#583): never a passphrase prompt", UNSUPPORTED_KEY, { ...none, sshSecret: "pp" }, { ...T, sshAuth: "key", sshSecretStored: true }, null],
     // #717: the backend gives a pg_hba.conf refusal `connection`, not `auth`: no password
     // prompt, even with a password typed.
@@ -418,8 +422,8 @@ test("a changed host key names the known_hosts line holding the other key", asyn
 test("a rejected SSH password prompts for it again", async () => {
   const run = vi
     .fn()
-    .mockRejectedValueOnce({ kind: "auth", message: "ssh authentication failed" })
-    .mockRejectedValueOnce({ kind: "auth", message: "ssh authentication failed" })
+    .mockRejectedValueOnce({ kind: "auth", ssh: true, message: "ssh authentication failed" })
+    .mockRejectedValueOnce({ kind: "auth", ssh: true, message: "ssh authentication failed" })
     .mockResolvedValueOnce("ok");
   const { result } = renderHook(() => useConnectFlow(run));
   let outcome: Promise<unknown> = Promise.resolve();
@@ -441,7 +445,7 @@ test("a rejected SSH password prompts for it again", async () => {
 
 test("a failed key or agent login is not a password prompt", async () => {
   for (const sshAuth of ["key", "agent"] as const) {
-    const err = { kind: "auth", message: "ssh authentication failed" };
+    const err = { kind: "auth", ssh: true, message: "ssh authentication failed" };
     const run = vi.fn().mockRejectedValue(err);
     const { result } = renderHook(() => useConnectFlow(run));
     await act(async () => {
@@ -456,7 +460,7 @@ test("a failed key or agent login is not a password prompt", async () => {
 test("a stored passphrase that no longer works prompts with the wrong-passphrase text", async () => {
   const run = vi
     .fn()
-    .mockRejectedValueOnce({ kind: "auth", message: "ssh passphrase required" })
+    .mockRejectedValueOnce({ kind: "auth", ssh: true, message: "ssh passphrase required" })
     .mockResolvedValueOnce("ok");
   const { result } = renderHook(() => useConnectFlow(run));
   act(() => {

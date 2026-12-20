@@ -227,7 +227,7 @@ async fn clear_password_is_never_answered() {
         Step::Recv,
     ])
     .await;
-    assert_eq!(e.kind, ErrorKind::Auth, "{}", e.message);
+    assert_eq!(e.kind, ErrorKind::AuthUnsupported, "{}", e.message);
     assert!(e.message.contains("mysql_clear_password"), "{}", e.message);
     assert!(after_handshake(&got).is_empty(), "{got:?}");
 }
@@ -239,7 +239,7 @@ async fn old_password_is_never_answered() {
         Step::Recv,
     ])
     .await;
-    assert_eq!(e.kind, ErrorKind::Auth, "{}", e.message);
+    assert_eq!(e.kind, ErrorKind::AuthUnsupported, "{}", e.message);
     assert!(e.message.contains("mysql_old_password"), "{}", e.message);
     assert!(after_handshake(&got).is_empty(), "{got:?}");
 }
@@ -258,7 +258,7 @@ async fn unsupported_plugins_are_named_and_refused() {
             Step::Recv,
         ])
         .await;
-        assert_eq!(e.kind, ErrorKind::Auth, "{name}: {}", e.message);
+        assert_eq!(e.kind, ErrorKind::AuthUnsupported, "{name}: {}", e.message);
         assert!(
             e.message
                 .contains(&format!("asks for {name} authentication")),
@@ -288,7 +288,7 @@ async fn a_hostile_plugin_name_is_not_shown() {
             Step::Recv,
         ])
         .await;
-        assert_eq!(e.kind, ErrorKind::Auth, "{}", e.message);
+        assert_eq!(e.kind, ErrorKind::AuthUnsupported, "{}", e.message);
         assert!(
             e.message.contains("an unknown authentication method"),
             "{}",
@@ -329,7 +329,7 @@ async fn a_second_switch_is_refused() {
         Step::Recv,
     ])
     .await;
-    assert_eq!(e.kind, ErrorKind::Auth, "{}", e.message);
+    assert_eq!(e.kind, ErrorKind::AuthUnsupported, "{}", e.message);
     assert!(e.message.contains("unexpected reply"), "{}", e.message);
 }
 

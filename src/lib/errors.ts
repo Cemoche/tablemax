@@ -10,37 +10,41 @@ export function toAppError(e: unknown): AppError {
   return { kind: "io", message };
 }
 
+/**
+ * The error comes from the SSH side of the connection (#608): marked by the backend
+ * (`AppError::from_ssh`), never read from the text, which a database server could word as it
+ * likes.
+ */
+export function isFromSsh(e: AppError): boolean {
+  return e.ssh === true;
+}
+
 export function isPasswordRequired(e: AppError): boolean {
-  return e.kind === "auth" && e.message === "password required";
+  return e.kind === "auth" && !isFromSsh(e) && e.message === "password required";
 }
 
 export function isSshPasswordRequired(e: AppError): boolean {
-  return e.kind === "auth" && e.message === "ssh password required";
+  return e.kind === "auth" && isFromSsh(e) && e.message === "ssh password required";
 }
 
 export function isSshPassphraseRequired(e: AppError): boolean {
-  return e.kind === "auth" && e.message === "ssh passphrase required";
+  return e.kind === "auth" && isFromSsh(e) && e.message === "ssh passphrase required";
 }
 
 /** The SSH server refused the credentials (password, key or agent identities). */
 export function isSshAuthFailed(e: AppError): boolean {
-  return e.kind === "auth" && e.message === "ssh authentication failed";
+  return e.kind === "auth" && isFromSsh(e) && e.message === "ssh authentication failed";
 }
 
 /**
- * The database server refused the login (#597): an `auth` error that is neither a secret the
- * backend asks for ("… required") nor about SSH (every SSH and agent refusal starts with
- * "ssh "). Its message is the server's own words ("password authentication failed for user
- * …", "Access denied for user …", an authentication method TableMax does not support).
+ * The database server refused the login (#597): an `auth` error that is neither the password
+ * the backend asks for ("password required") nor from the SSH side (`isFromSsh`, #608). Its
+ * message is the server's own words ("password authentication failed for user …", "Access
+ * denied for user …"). A login method TableMax does not answer is `authUnsupported`, not this:
+ * no password can help there (#608).
  */
 export function isDbLoginRefused(e: AppError): boolean {
-  return (
-    e.kind === "auth" &&
-    !isPasswordRequired(e) &&
-    !isSshPasswordRequired(e) &&
-    !isSshPassphraseRequired(e) &&
-    !e.message.startsWith("ssh ")
-  );
+  return e.kind === "auth" && !isFromSsh(e) && !isPasswordRequired(e);
 }
 
 /** Message = the server key's "SHA256:…" fingerprint; `host` = the server checked. */

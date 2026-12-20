@@ -439,7 +439,7 @@ test("Save asking for the SSH password again asks in a prompt that says why (#59
     ...saved,
     ssh: { host: "bastion", port: null, user: null, auth: "password", keyFile: null, secretMode: "keyring" },
   };
-  vi.mocked(ipc.connectionSave).mockRejectedValue({ kind: "auth", message: "ssh password required" });
+  vi.mocked(ipc.connectionSave).mockRejectedValue({ kind: "auth", ssh: true, message: "ssh password required" });
   render(<ConnectionForm connection={withSsh} onConnect={vi.fn()} />);
   await user.type(screen.getByLabelText("SSH host"), "2");
   await user.click(screen.getByRole("button", { name: "Save" }));
@@ -473,7 +473,7 @@ test("Test asks to trust an unknown host key, then retries accepting it", async 
 test("Test prompts for a missing passphrase and retries with it", async () => {
   const user = userEvent.setup();
   vi.mocked(ipc.connectionTest)
-    .mockRejectedValueOnce({ kind: "auth", message: "ssh passphrase required" })
+    .mockRejectedValueOnce({ kind: "auth", ssh: true, message: "ssh passphrase required" })
     .mockResolvedValueOnce("16.4");
   render(<ConnectionForm connection={saved} onConnect={vi.fn()} />);
   await user.click(screen.getByRole("button", { name: "Test" }));
@@ -1700,7 +1700,7 @@ describe("Escape closes the form (#118)", () => {
     const onClose = vi.fn();
     vi.mocked(ipc.connectionTest)
       .mockRejectedValueOnce({ kind: "hostKeyUnknown", message: FP, host: "bastion:22" })
-      .mockRejectedValueOnce({ kind: "auth", message: "ssh passphrase required" });
+      .mockRejectedValueOnce({ kind: "auth", ssh: true, message: "ssh passphrase required" });
     render(<ConnectionForm connection={saved} onConnect={vi.fn()} onClose={onClose} />);
     const testButton = screen.getByRole("button", { name: "Test" });
     await user.click(testButton);
