@@ -582,8 +582,7 @@ impl ToolRelay {
     }
 
     /// Why the tool's connection did not work, if the relay knows: the server could not be
-    /// reached through the tunnel, the forwarding failed, the connections could not be
-    /// checked or accepted, or only connections of other processes came ([`NOT_THE_TOOL`]).
+    /// reached through the tunnel, the connections could not be checked or accepted, or only connections of other processes came ([`NOT_THE_TOOL`]).
     pub fn failure(&self) -> Option<AppError> {
         let mut seen = self.seen.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(e) = seen.failure.take() {
@@ -651,23 +650,17 @@ async fn relay_tool(
                 let (route, seen) = (route.clone(), seen.clone());
                 forwards.spawn(async move {
                     let _ = sock.set_nodelay(true);
-                    let failed = match route.connect().await {
-                        Ok((mut server, _)) => forward(&mut sock, &mut server)
-                            .await
-                            .err()
-                            .map(|e| {
-                                AppError::new(
-                                    ErrorKind::Connection,
-                                    format!("the connection through this app's local relay failed: {e}"),
-                                )
-                            }),
-                        Err(e) => Some(e),
-                    };
-                    // Recorded before `sock` drops, so the tool's error comes after it.
-                    if let Some(e) = failed {
-                        note(&seen, |s| {
+                    match route.connect().await {
+                        // A forwarding error is not kept: the tool often resets its side
+                        // after the server refused it (its own message is the cause), and a
+                        // connection broken on the way is reported by the tool itself.
+                        Ok((mut server, _)) => {
+                            let _ = forward(&mut sock, &mut server).await;
+                        }
+                        // Recorded before `sock` drops, so the tool's error comes after it.
+                        Err(e) => note(&seen, |s| {
                             s.failure.get_or_insert(e);
-                        });
+                        }),
                     }
                 });
             }

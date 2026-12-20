@@ -47,25 +47,25 @@ fn via_ssh(mut cfg: ConnectionConfig, host: &str, port: u16) -> ConnectionConfig
 }
 
 /// Saves the connection with the hostile database password and the sshd's password, and
-/// opens it, confirming the sshd's host key as the UI does. Returns the workspace.
+/// opens it, confirming the sshd's host key as the UI does when it is not known yet. Returns the workspace.
 async fn open_ssh(fx: &Fx, cfg: ConnectionConfig) -> String {
     let saved = fx
         .mgr
         .save_connection(cfg, Some(PASSWORD.into()), Some(SSH_PASSWORD.into()))
         .await
         .unwrap();
-    let e = fx
-        .mgr
-        .open_workspace(&saved.id, None, None, None)
-        .await
-        .expect_err("an unknown host key must not connect");
-    assert_eq!(e.kind, ErrorKind::HostKeyUnknown, "{}", e.message);
-    let ws = fx
-        .mgr
-        .open_workspace(&saved.id, None, None, Some(e.message))
-        .await
-        .unwrap()
-        .workspace_id;
+    // The sshd's host key is confirmed the first time, as the UI does; known afterwards.
+    let ws = match fx.mgr.open_workspace(&saved.id, None, None, None).await {
+        Ok(info) => info.workspace_id,
+        Err(e) => {
+            assert_eq!(e.kind, ErrorKind::HostKeyUnknown, "{}", e.message);
+            fx.mgr
+                .open_workspace(&saved.id, None, None, Some(e.message))
+                .await
+                .unwrap()
+                .workspace_id
+        }
+    };
     fx.secrets.reset();
     ws
 }
@@ -160,7 +160,10 @@ async fn pg_backup_through_ssh_round_trips() {
     let mut events = backup(&fx, &ws, request(BackupFormat::Custom), &target).await;
     // While it runs, a connection to the relay that is not the tool's is dropped unread:
     // from another process, and from this very process (the app).
-    if let Some(port) = relay_port(&idle).await {
+    let port = relay_port(&idle).await;
+    // On Linux the relay is seen (its listening port is read from /proc): the probe runs.
+    assert!(port.is_some() || !cfg!(target_os = "linux"), "the job's relay is not listening");
+    if let Some(port) = port {
         for own in [false, true] {
             let got = tokio::task::spawn_blocking(move || probe(port, own)).await.unwrap();
             assert!(got.is_empty(), "own={own}: the server answered through the relay: {got:?}");
