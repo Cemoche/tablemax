@@ -8,6 +8,7 @@
 #   TABLEMAX_TEST_PG_PORT       PostgreSQL 16 host port  (default 54321)
 #   TABLEMAX_TEST_MYSQL_PORT    MySQL 8.4 host port      (default 33061)
 #   TABLEMAX_TEST_MARIADB_PORT  MariaDB 11.4 host port   (default 33062)
+#   TABLEMAX_TEST_TOOLS_DIR     backup tools folder      (default ${XDG_CACHE_HOME:-~/.cache}/tablemax/test-tools)
 #   TABLEMAX_TEST_SSH_PORT      test sshd host port      (default 2222)
 #   TABLEMAX_TEST_MONGO_PORT    MongoDB 7.0 host port    (default 27117)
 #   TABLEMAX_TEST_MSSQL_PORT    SQL Server 2022 host port (default 14331)
@@ -125,7 +126,7 @@ compose_up() {
 case "${1:-}" in
   up)
     bash scripts/test-secrets.sh
-    # Pinned pg_dump / mysqldump / mariadb-dump for the backup tests (.test-tools/, no root).
+    # Pinned pg_dump / mysqldump / mariadb-dump for the backup tests (no root).
     bash scripts/test-tools.sh
     if [[ "$SQLSERVER" == 1 ]]; then
       compose_up "${MSSQL_PROFILE[@]}"
@@ -164,8 +165,8 @@ case "${1:-}" in
     echo "export TABLEMAX_TEST_REDIS_URLS='${REDIS_URLS}'"
     echo "export TABLEMAX_TEST_REDIS_READER_URL='${REDIS_READER_URL}'"
     echo "export TABLEMAX_TEST_REDIS_TLS_URL='${REDIS_TLS_URL}'"
-    # The backup tools of scripts/test-tools.sh, installed by `up` in this checkout.
-    echo "export TABLEMAX_TEST_TOOLS_DIR=$(pwd)/.test-tools"
+    # The backup tools of scripts/test-tools.sh, installed by `up` (shared by every checkout).
+    echo "export TABLEMAX_TEST_TOOLS_DIR=${TABLEMAX_TEST_TOOLS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/tablemax/test-tools}"
     echo "export TABLEMAX_TEST_TLS_DIR=${SECRETS_ROOT}/.test-secrets/tls"
     echo "export TABLEMAX_TEST_SSH=127.0.0.1:${TABLEMAX_TEST_SSH_PORT}"
     echo "export TABLEMAX_TEST_SSH_DIR=${SECRETS_ROOT}/.test-secrets/ssh"

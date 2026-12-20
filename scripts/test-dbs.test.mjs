@@ -249,7 +249,7 @@ describe.skipIf(onWindows)("scripts/test-dbs.sh and SQL Server on demand", () =>
     writeFileSync(toolsLog, "");
     run("up");
     expect(readFileSync(toolsLog, "utf8")).toBe("ran\n");
-    expect(run("env").out).toMatch(/^export TABLEMAX_TEST_TOOLS_DIR=\S+\/\.test-tools$/m);
+    expect(run("env").out).toMatch(/^export TABLEMAX_TEST_TOOLS_DIR=\S+\/tablemax\/test-tools$/m);
   });
 
   it("env prints no SQL Server URL unless it was asked for", () => {

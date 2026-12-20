@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Install the native backup tools the backup tests drive, into .test-tools/ (git-ignored):
-#   .test-tools/pg16/bin/{pg_dump,pg_restore,psql}           PostgreSQL 16 client
-#   .test-tools/mysql80/bin/{mysqldump,mysql}                MySQL 8.0 client
-#   .test-tools/mariadb1011/bin/{mariadb-dump,mariadb}       MariaDB 10.11 client
+# Install the native backup tools the backup tests drive, into ${TABLEMAX_TEST_TOOLS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/tablemax/test-tools}
+# (outside the repository, shared by every worktree):
+#   <dir>/pg16/bin/{pg_dump,pg_restore,psql}           PostgreSQL 16 client
+#   <dir>/mysql80/bin/{mysqldump,mysql}                MySQL 8.0 client
+#   <dir>/mariadb1011/bin/{mariadb-dump,mariadb}       MariaDB 10.11 client
 # Each file is a `#!/bin/sh` wrapper that sets LD_LIBRARY_PATH to the extracted libraries and
 # execs the extracted binary, so the tools run on a machine that has none of them. Called by
 # `scripts/test-dbs.sh up`; `scripts/test-dbs.sh env` prints TABLEMAX_TEST_TOOLS_DIR.
@@ -17,13 +18,14 @@
 #
 # Idempotent: a witness file holds the fingerprint of the pinned list below; with the same
 # fingerprint nothing is downloaded. A different fingerprint stops the script (no warning):
-# delete .test-tools/ and run it again. Only amd64 is supported.
+# delete that folder and run it again. Only amd64 is supported.
 #
 # To change a pin: edit PKGS (get the line from the noble Packages index: Filename, SHA256).
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-ROOT="$(pwd)/.test-tools"
+# Outside the repository, shared by every worktree: one download per machine.
+ROOT="${TABLEMAX_TEST_TOOLS_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/tablemax/test-tools}"
 MIRROR="${TABLEMAX_TEST_TOOLS_MIRROR:-http://archive.ubuntu.com/ubuntu}"
 
 # name|pool path|sha256
@@ -51,10 +53,17 @@ fingerprint="$(printf '%s\n%s\n' "$WRAPPER_VERSION" "$PKGS" | sha256sum | cut -d
 witness="$ROOT/.installed"
 if [[ -f "$witness" ]]; then
   [[ "$(cat "$witness")" == "$fingerprint" ]] \
-    || die "$ROOT was installed from a different list of packages: delete it (rm -rf .test-tools) and run scripts/test-tools.sh again"
+    || die "$ROOT was installed from a different list of packages: delete it (rm -rf $ROOT) and run scripts/test-tools.sh again"
   exit 0
 fi
-[[ ! -e "$ROOT/pkg" ]] || die "$ROOT is half installed: delete it (rm -rf .test-tools) and run scripts/test-tools.sh again"
+[[ ! -e "$ROOT" ]] || die "$ROOT exists without a finished install: delete it (rm -rf $ROOT) and run scripts/test-tools.sh again"
+
+# Build in a staging folder, then rename it: two worktrees running `up` at once never see a
+# half installed folder (the loser of the rename throws its copy away).
+FINAL="$ROOT"
+ROOT="$FINAL.stage.$$"
+trap 'rm -rf "$ROOT"' EXIT
+mkdir -p "$(dirname "$FINAL")"
 
 mkdir -p "$ROOT/dl" "$ROOT/pkg"
 while IFS='|' read -r name path sha; do
@@ -118,5 +127,10 @@ for f in "$ROOT"/pg16/bin/* "$ROOT"/mysql80/bin/* "$ROOT"/mariadb1011/bin/*; do
 done
 (( missing == 0 )) || die "missing libraries (see above): add the package that ships them to PKGS"
 
-echo "$fingerprint" >"$witness"
-echo "test-tools: installed in $ROOT"
+echo "$fingerprint" >"$ROOT/.installed"
+if mv -T "$ROOT" "$FINAL" 2>/dev/null; then
+  trap - EXIT
+else
+  [[ "$(cat "$FINAL/.installed" 2>/dev/null)" == "$fingerprint" ]] || die "could not install into $FINAL"
+fi
+echo "test-tools: installed in $FINAL"
