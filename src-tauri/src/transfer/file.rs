@@ -410,13 +410,24 @@ impl FileSink {
     }
 }
 
-/// A part file written by someone else than the app (a dump tool given its path, or a
-/// blocking compressor): reserved empty next to the target like [`FileSink`]'s (same name
-/// rule, exclusive, owner-only on Unix, registered on the job for app exit), moved to the
-/// target only by [`PartFile::commit`]. Dropped without it, the file is removed. A file
-/// that existed under the chosen name when it was reserved was confirmed by the save
-/// dialog and is replaced only at the commit; one created meanwhile is kept.
+/// A part file written through a handle the app holds (a dump tool given it as stdout, a
+/// compressor), reserved next to the target like [`FileSink`]'s (same name rule, exclusive,
+/// never through a link, owner-only on Unix, registered on the job for app exit) and moved to
+/// the target only by [`PartFile::commit`]. Dropped without it, the file is removed.
+///
+/// The handle opened by the exclusive create is kept and is the only way the file is
+/// written, read back, synced and made owner-only: a process that swaps the name for a link
+/// or another file meanwhile never gets anything written through it, and `commit` refuses
+/// to move a name that no longer is this file (Unix: same device and inode). What `commit`
+/// cannot rule out: a swap between that check and the rename (the link would be moved to
+/// the target name; nothing is written through it).
+///
+/// How the part becomes the target ([`Finish`]) is decided once, when the first part is
+/// reserved right after the save dialog; a [`PartFile::sibling`] (the gzip) inherits it.
+/// A crash (not a quit: `Transfers::shutdown` removes the parts) leaves the hidden,
+/// owner-only `.<name>.<tag>.tablemax-part` next to the target.
 pub struct PartFile {
+    file: File,
     path: PathBuf,
     target: PathBuf,
     how: Finish,
@@ -424,78 +435,127 @@ pub struct PartFile {
     committed: bool,
 }
 
+/// Creates a part of `target` with `how` already decided. Blocking.
+fn reserve_part(target: &Path, how: Option<Finish>, job: &Job) -> AppResult<PartFile> {
+    if job.is_cancelled() {
+        return Err(cancelled());
+    }
+    let path = part_path(target)?;
+    let parts = job.part_paths();
+    parts.add(path.clone());
+    let how = match how {
+        Some(how) => Ok(how),
+        None => match fs::symlink_metadata(target) {
+            Ok(_) => Ok(Finish::Replace),
+            Err(_) => Ok(Finish::Keep),
+        },
+    };
+    let made = how.and_then(|how| {
+        private_fs::create_new_private_rw(&path)
+            .map(|file| (file, how))
+            .map_err(|e| io_err("could not create the file", e))
+    });
+    match made {
+        Ok((file, how)) => Ok(PartFile {
+            file,
+            path,
+            target: target.to_path_buf(),
+            how,
+            parts,
+            committed: false,
+        }),
+        Err(e) => {
+            parts.remove(&path);
+            Err(e)
+        }
+    }
+}
+
+/// The name still is the file of `file`: a regular file, not a link, same device and inode.
+#[cfg(unix)]
+fn same_file(path: &Path, file: &File) -> AppResult<()> {
+    use std::os::unix::fs::MetadataExt;
+    let swapped = || AppError::new(ErrorKind::Io, "could not save the file: its part file was replaced meanwhile");
+    let named = fs::symlink_metadata(path).map_err(|_| swapped())?;
+    let held = file.metadata().map_err(|e| io_err("could not write the file", e))?;
+    if !named.file_type().is_file() || named.dev() != held.dev() || named.ino() != held.ino() {
+        return Err(swapped());
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn same_file(path: &Path, _file: &File) -> AppResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_file() => Ok(()),
+        _ => Err(AppError::new(ErrorKind::Io, "could not save the file: its part file was replaced meanwhile")),
+    }
+}
+
 impl PartFile {
-    /// Reserves the empty part file of `target` for `job`. Blocking: call it through
-    /// `spawn_blocking`. A cancelled job reserves nothing (`Cancelled`).
+    /// Reserves the empty part file of `target` for `job`, right after the save dialog: a
+    /// file at `target` now is the one the dialog confirmed replacing. Blocking: call it
+    /// through `spawn_blocking`. A cancelled job reserves nothing (`Cancelled`).
     pub fn reserve(target: &Path, job: &Job) -> AppResult<PartFile> {
-        if job.is_cancelled() {
-            return Err(cancelled());
-        }
-        let path = part_path(target)?;
-        let parts = job.part_paths();
-        parts.add(path.clone());
-        match create_part(&path, target, true) {
-            Ok((file, how)) => {
-                drop(file);
-                Ok(PartFile {
-                    path,
-                    target: target.to_path_buf(),
-                    how,
-                    parts,
-                    committed: false,
-                })
-            }
-            Err(e) => {
-                parts.remove(&path);
-                Err(e)
-            }
-        }
+        reserve_part(target, None, job)
+    }
+
+    /// A second part of the same target (a compressed copy), which will be moved by the
+    /// first one's rule: a file that appeared at the target since the dialog is kept.
+    /// Blocking.
+    pub fn sibling(&self, job: &Job) -> AppResult<PartFile> {
+        reserve_part(&self.target, Some(self.how), job)
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
 
-    pub fn target(&self) -> &Path {
-        &self.target
+    /// The held handle (read and write).
+    pub fn file(&self) -> &File {
+        &self.file
     }
 
-    /// Its size now (0 when it cannot be read).
+    /// Its size now, read on the held handle (0 when it cannot be read).
     pub fn size(&self) -> u64 {
-        fs::symlink_metadata(&self.path).map_or(0, |m| m.len())
+        self.file.metadata().map_or(0, |m| m.len())
     }
 
-    /// Syncs the file, keeps it owner-only (Unix) and moves it to the target (the rule of
-    /// [`FileSink::commit`]); returns its size. Blocking. On error the part is removed.
-    pub fn commit(mut self) -> AppResult<u64> {
-        let moved = (|| {
-            // Write access: Windows' `FlushFileBuffers` (`sync_all`) refuses a read-only handle.
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&self.path)
-                .map_err(|e| io_err("could not write the file", e))?;
-            if !file
-                .metadata()
-                .map_err(|e| io_err("could not write the file", e))?
-                .is_file()
-            {
-                return Err(AppError::new(ErrorKind::Io, "could not save the file: not a regular file"));
+    /// Syncs the held handle, makes it owner-only through it, checks the name still is this
+    /// file, then moves it to the target (the rule of [`FileSink::commit`]); returns its
+    /// size. Gives up after [`COMMIT_TIMEOUT`] on a disk that does not answer (the part is
+    /// then not moved, and removed at exit). On error the part is removed.
+    pub async fn commit(self) -> AppResult<u64> {
+        self.commit_within(COMMIT_TIMEOUT).await
+    }
+
+    /// [`Self::commit`] with another time limit (tests).
+    pub async fn commit_within(self, limit: Duration) -> AppResult<u64> {
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let flag = abandoned.clone();
+        let work = tokio::task::spawn_blocking(move || self.commit_now(&flag));
+        match tokio::time::timeout(limit, work).await {
+            Ok(done) => done?,
+            Err(_) => {
+                abandoned.store(true, Ordering::SeqCst);
+                Err(timed_out())
             }
-            file.sync_all()
-                .map_err(|e| io_err("could not write the file", e))?;
-            let size = file.metadata().map_or(0, |m| m.len());
-            drop(file);
-            private_fs::restrict_mode(&self.path, 0o600)
-                .map_err(|e| io_err("could not save the file", e))?;
-            finish(&self.path, &self.target, self.how)?;
-            Ok(size)
-        })();
-        if moved.is_ok() {
-            self.committed = true;
-            self.parts.remove(&self.path);
         }
-        moved
+    }
+
+    fn commit_now(mut self, abandoned: &AtomicBool) -> AppResult<u64> {
+        let write_err = |e| io_err("could not write the file", e);
+        self.file.sync_all().map_err(write_err)?;
+        private_fs::restrict_open_file(&self.file, 0o600).map_err(write_err)?;
+        let size = self.size();
+        if abandoned.load(Ordering::SeqCst) {
+            return Err(timed_out());
+        }
+        same_file(&self.path, &self.file)?;
+        finish(&self.path, &self.target, self.how)?;
+        self.committed = true;
+        self.parts.remove(&self.path);
+        Ok(size)
     }
 }
 
@@ -511,6 +571,7 @@ impl std::fmt::Debug for PartFile {
 impl Drop for PartFile {
     fn drop(&mut self) {
         if !self.committed {
+            // Only the name this part still has: a link swapped in is removed, never followed.
             let _ = fs::remove_file(&self.path);
             self.parts.remove(&self.path);
         }
@@ -890,10 +951,11 @@ mod tests {
         assert!(!dir.exists());
     }
 
-    /// A part file someone else writes: reserved empty and owner-only next to the target,
-    /// moved only by `commit` (replacing a file the dialog confirmed), removed when dropped.
-    #[test]
-    fn part_file_reserve_commit_and_drop() {
+    /// A part file written through its held handle: reserved empty and owner-only next to
+    /// the target, moved only by `commit` (replacing a file the dialog confirmed), removed
+    /// when dropped.
+    #[tokio::test]
+    async fn part_file_reserve_commit_and_drop() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("shop.dump");
         fs::write(&target, "old").unwrap();
@@ -911,17 +973,17 @@ mod tests {
             let mode = fs::metadata(part.path()).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
-        // Written by the tool; dropped without commit: gone, the old file intact.
-        fs::write(part.path(), "half").unwrap();
+        // Written; dropped without commit: gone, the old file intact.
+        part.file().write_all(b"half").unwrap();
         drop(part);
         assert_eq!(names(dir.path()), vec!["shop.dump"]);
         assert_eq!(fs::read_to_string(&target).unwrap(), "old");
         assert!(job.part_paths().list().is_empty());
 
         let part = PartFile::reserve(&target, &job).unwrap();
-        fs::write(part.path(), "dump!").unwrap();
+        part.file().write_all(b"dump!").unwrap();
         assert_eq!(part.size(), 5);
-        assert_eq!(part.commit().unwrap(), 5);
+        assert_eq!(part.commit().await.unwrap(), 5);
         assert_eq!(fs::read_to_string(&target).unwrap(), "dump!");
         assert_eq!(names(dir.path()), vec!["shop.dump"]);
         assert!(job.part_paths().list().is_empty());
@@ -932,11 +994,15 @@ mod tests {
             assert_eq!(mode, 0o600, "the backup is owner-only");
         }
 
-        // A file created meanwhile under a name that did not exist is kept.
+        // A file created meanwhile under a name that did not exist is kept, and so it is for
+        // a sibling part (the gzip) reserved after it appeared.
         let fresh = dir.path().join("new.sql");
         let part = PartFile::reserve(&fresh, &job).unwrap();
         fs::write(&fresh, "theirs").unwrap();
-        assert_eq!(part.commit().unwrap_err().kind, ErrorKind::Io);
+        let gz = part.sibling(&job).unwrap();
+        drop(part);
+        let e = gz.commit().await.unwrap_err();
+        assert!(e.message.contains("was created meanwhile"), "{}", e.message);
         assert_eq!(fs::read_to_string(&fresh).unwrap(), "theirs");
         assert_eq!(names(dir.path()), vec!["new.sql", "shop.dump"]);
 
@@ -944,5 +1010,36 @@ mod tests {
         t.shutdown();
         assert_eq!(PartFile::reserve(&target, &job).unwrap_err().kind, ErrorKind::Cancelled);
         assert_eq!(names(dir.path()), vec!["new.sql", "shop.dump"]);
+    }
+
+    /// The part's name swapped for a link (or another file) right after the reserve: nothing
+    /// is written through it, the link's target is untouched, and commit refuses to move it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn part_swapped_for_a_link_is_never_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("authorized_keys");
+        fs::write(&victim, "keep me").unwrap();
+        let target = dir.path().join("shop.sql");
+        let t = Transfers::new();
+        let job = t.begin("w", JobKind::Backup).unwrap();
+        let part = PartFile::reserve(&target, &job).unwrap();
+        fs::remove_file(part.path()).unwrap();
+        std::os::unix::fs::symlink(&victim, part.path()).unwrap();
+        part.file().write_all(b"the dump").unwrap();
+        assert_eq!(part.size(), 8);
+        let e = part.commit().await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Io);
+        assert!(e.message.contains("replaced meanwhile"), "{}", e.message);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
+        assert!(!target.exists());
+        assert_eq!(names(dir.path()), vec!["authorized_keys"], "the link is removed, not followed");
+
+        // A foreign file swapped in is not moved either.
+        let part = PartFile::reserve(&target, &job).unwrap();
+        fs::remove_file(part.path()).unwrap();
+        fs::write(part.path(), "foreign").unwrap();
+        assert!(part.commit().await.is_err());
+        assert!(!target.exists());
     }
 }

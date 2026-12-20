@@ -1,13 +1,23 @@
 //! The backup job (Task 7): a PostgreSQL, MySQL or MariaDB database dumped by the native
 //! tool over a direct connection, as a transfer job of kind `JobKind::Backup`.
 //!
-//! [`start`] checks everything it can before creating anything (the request for the
-//! engine, the target, the tool, the arguments with placeholders: a refused TLS combination
-//! fails here), then registers the job (`Transfers::begin`: the window guard knows it,
-//! closing the workspace or quitting cancels it), reserves the part file next to the chosen
-//! one (`transfer::file::PartFile`), reads the password (`SessionManager::backup_password`,
-//! the keyring right before the run), writes it to the job's password file
-//! (`child::SecretFile`) and drops it, builds the real arguments and spawns the job's task.
+//! [`start`] checks the request for the engine, registers the job (`Transfers::begin`: the
+//! window guard knows it, closing the workspace or quitting cancels it) and reserves the part
+//! file next to the chosen one right away (`transfer::file::PartFile`: whether a file at the
+//! target is replaced is decided there, right after the dialog), then checks the target, the
+//! tool and the arguments with placeholders (a refused TLS combination fails before the
+//! keyring is read), reads the password (`SessionManager::backup_password`, right before the
+//! run), writes it to the job's password file (`child::SecretFile`) and wipes it, builds the
+//! real arguments and spawns the job's task.
+//!
+//! The dump reaches the part file through the handle its exclusive create returned: on Unix
+//! that handle is the tool's stdout (no `--file=` / `--result-file=`: a tool opening a path
+//! would follow a link swapped in at the part's name and truncate its target); the gzip reads
+//! and writes held handles; the commit syncs, makes owner-only and checks the name through
+//! them. Windows keeps the output argument (text-mode stdout; links there need a privilege).
+//! At app exit `Transfers::shutdown` kills the tool synchronously (`child::TreeKiller`), as
+//! macOS would otherwise leave it running. A crash of the app (not a quit) leaves the hidden,
+//! owner-only `.<name>.<tag>.tablemax-part` next to the target; nothing sweeps it yet (#984).
 //!
 //! The task starts the tool (`child::Running::spawn`, from the async task: never from
 //! `spawn_blocking`, whose short-lived threads would fire Linux's per-thread
@@ -31,7 +41,7 @@
 //! Through SSH (Task 8) and SQLite (Task 9) are refused here until those tasks land.
 
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
@@ -40,6 +50,8 @@ use super::args::{self, ArgsInput, Endpoint, OUTPUT_FILE_PLACEHOLDER, PASSWORD_F
 use super::child::{self, ChildSpec, Running, Scrubber, SecretFile, SecretFormat};
 use super::tools::{self, Choice, TOOL_NOT_USABLE};
 use super::{BackupRequest, BackupState, MissingTool, Platform, ToolKind};
+use zeroize::Zeroizing;
+
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::manager::{BackupTarget, SessionManager};
 use crate::transfer::file::PartFile;
@@ -124,6 +136,14 @@ pub async fn start(
     let kind = mgr.workspace_kind(workspace_id)?;
     args::check_request(kind, &req)?;
     let run_dir = backup.run_dir()?.to_path_buf();
+    let job = mgr.transfers().begin(workspace_id, JobKind::Backup)?;
+    // Right after the dialog, before anything that waits on the server or the tools: a file
+    // that exists now is the one the dialog confirmed replacing; one that appears later is
+    // kept.
+    let part = {
+        let (target, job) = (target.clone(), Arc::clone(&*job));
+        tokio::task::spawn_blocking(move || PartFile::reserve(&target, &job)).await??
+    };
     let reached = mgr
         .backup_target(workspace_id, req.database.as_deref())
         .await?;
@@ -153,18 +173,12 @@ pub async fn start(
             output,
         })
     };
-    // Every refusal of the arguments (TLS, options) before anything is created.
+    // Every refusal of the arguments (TLS, options) before the keyring is read.
     input(Path::new(PASSWORD_FILE_PLACEHOLDER), Path::new(OUTPUT_FILE_PLACEHOLDER))?;
 
-    let job = mgr.transfers().begin(workspace_id, JobKind::Backup)?;
-    // Right after the dialog: a file that exists now is the one it confirmed replacing.
-    let part = {
-        let (target, job) = (target.clone(), Arc::clone(&*job));
-        tokio::task::spawn_blocking(move || PartFile::reserve(&target, &job)).await??
-    };
-    // The keyring is read here, right before the run; the string goes once it is written.
-    let password = mgr.backup_password(workspace_id).await?;
-    let scrub = Scrubber::new(password.as_deref());
+    // The keyring is read here, right before the run; the string is wiped once written.
+    let password = mgr.backup_password(workspace_id).await?.map(Zeroizing::new);
+    let scrub = Scrubber::new(password.as_deref().map(String::as_str));
     let format = match tool.kind {
         ToolKind::PgDump => SecretFormat::PgPass,
         ToolKind::MysqlDump | ToolKind::MariadbDump => SecretFormat::MySqlOptions,
@@ -172,13 +186,13 @@ pub async fn start(
     let secret = {
         let dir = run_dir.clone();
         tokio::task::spawn_blocking(move || {
-            let written = SecretFile::write(&dir, format, password.as_deref().unwrap_or(""));
+            let written = SecretFile::write(&dir, format, password.as_deref().map_or("", String::as_str));
             drop(password);
             written
         })
         .await??
     };
-    let argv = input(secret.path(), part.path())?;
+    let argv = output_by_handle(input(secret.path(), part.path())?, tool.kind, part.path())?;
     let program = PathBuf::from(&tool.path);
     let tool_dir = program.parent().map(Path::to_path_buf).unwrap_or_default();
     let spec = ChildSpec {
@@ -205,6 +219,27 @@ pub async fn start(
     };
     tokio::spawn(run_job(job, run, warnings, sink));
     Ok(started)
+}
+
+/// On Unix the tool writes the dump to its standard output, which is the part file's
+/// handle the app holds: its `--file=` / `--result-file=` argument goes, so the tool never
+/// opens a path (one swapped for a link would be followed and truncated). Windows keeps it
+/// (a text-mode stdout would turn `\n` into `\r\n`; a link there needs a privilege).
+fn output_by_handle(argv: Vec<OsString>, tool: ToolKind, part: &Path) -> AppResult<Vec<OsString>> {
+    if cfg!(windows) {
+        return Ok(argv);
+    }
+    let mut option = OsString::from(match tool {
+        ToolKind::PgDump => "--file=",
+        ToolKind::MysqlDump | ToolKind::MariadbDump => "--result-file=",
+    });
+    option.push(part.as_os_str());
+    let before = argv.len();
+    let argv: Vec<OsString> = argv.into_iter().filter(|a| *a != option).collect();
+    if argv.len() + 1 != before {
+        return Err(AppError::new(ErrorKind::Io, "the dump tool's output argument was not found"));
+    }
+    Ok(argv)
 }
 
 /// What the job's task works with.
@@ -322,9 +357,21 @@ async fn dump(job: &Arc<Job>, run: Run, sink: &EventSink, log: &mut Vec<String>)
         return Err(cancelled());
     }
     // From the job's own task (see the module docs): never `spawn_blocking`.
-    let running = Running::spawn(&spec)?;
+    let running = if cfg!(windows) {
+        Running::spawn(&spec)?
+    } else {
+        let stdout = part
+            .file()
+            .try_clone()
+            .map_err(|e| AppError::new(ErrorKind::Io, format!("could not write the file: {e}")))?;
+        Running::spawn_to(&spec, std::process::Stdio::from(stdout))?
+    };
     let killer = running.killer();
     job.set_canceller(killer.clone());
+    // App exit kills it synchronously (no runtime is left to run the canceller then).
+    let tree = running.tree_killer();
+    job.set_hard_kill(Arc::new(move || tree.kill_now()));
+    // A cancel (or exit) raised before the two lines above only set the flag.
     if job.is_cancelled() {
         let _ = killer.cancel().await;
     }
@@ -367,17 +414,23 @@ async fn dump(job: &Arc<Job>, run: Run, sink: &EventSink, log: &mut Vec<String>)
     if job.is_cancelled() {
         return Err(cancelled());
     }
-    tokio::task::spawn_blocking(move || done.commit()).await?
+    done.commit().await
 }
 
 /// Gzips the complete `plain` part into a second part file of the same target (the first
 /// is removed), reporting `Compressing` with the total; stops at a cancel.
 async fn compress(job: &Arc<Job>, plain: PartFile, sink: &EventSink) -> AppResult<PartFile> {
     let total = plain.size();
-    let gz = {
-        let (target, job) = (plain.target().to_path_buf(), Arc::clone(job));
-        tokio::task::spawn_blocking(move || PartFile::reserve(&target, &job)).await??
+    // The first part's rule: a file created at the target during the dump is kept.
+    let (plain, gz) = {
+        let job = Arc::clone(job);
+        tokio::task::spawn_blocking(move || {
+            let gz = plain.sibling(&job);
+            (plain, gz)
+        })
+        .await?
     };
+    let gz = gz?;
     let read = Arc::new(AtomicU64::new(0));
     sink(progress(0, Some(total), STEP_COMPRESSING));
     let work = {
@@ -396,15 +449,10 @@ async fn compress(job: &Arc<Job>, plain: PartFile, sink: &EventSink) -> AppResul
 
 fn gzip_into(plain: &PartFile, gz: PartFile, job: &Job, read: &AtomicU64) -> AppResult<PartFile> {
     let io = |e: std::io::Error| AppError::new(ErrorKind::Io, format!("could not compress the backup: {e}"));
-    let mut input = std::fs::File::open(plain.path()).map_err(io)?;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    let output = options.open(gz.path()).map_err(io)?;
+    // Both through the handles held since the exclusive create, never by name.
+    let mut input = plain.file();
+    input.seek(std::io::SeekFrom::Start(0)).map_err(io)?;
+    let output = gz.file();
     let mut encoder = flate2::write::GzEncoder::new(
         std::io::BufWriter::with_capacity(GZIP_CHUNK, output),
         flate2::Compression::default(),
@@ -446,7 +494,8 @@ pub fn classify(tool: ToolKind, log: &[String]) -> AppError {
     };
     if let Some(l) = find(&[
         "password authentication failed",
-        "access denied for user",
+        "(using password:",
+        "error: 1045",
         "authentication failed",
         "no password supplied",
         "password is required",
@@ -506,27 +555,28 @@ mod tests {
     /// The documented, deliberately hostile fake password of the backup tests.
     const PASSWORD: &str = "p:a\\ss\"w'o#rd ;$x";
 
+    /// The dump goes to stdout (the part file's handle); an output argument is an error.
     const SCRIPT: &str = r#"#!/bin/sh
 case "$1" in --version) echo '@VERSION@'; exit 0;; esac
 here=$(dirname "$0")
 mode=$(cat "$here/mode" 2>/dev/null)
-out=""; cred=""
+cred=""
 for a in "$@"; do
   case "$a" in
-    --file=*) out="${a#--file=}";;
-    --result-file=*) out="${a#--result-file=}";;
+    --file=*|--result-file=*) echo "output argument: $a" >&2; exit 8;;
     --defaults-file=*) cred="${a#--defaults-file=}";;
   esac
 done
 echo "$$" > "$here/pid"
+if [ -f "$here/target" ]; then echo theirs > "$(cat "$here/target")"; fi
 case "$mode" in
-  ok) echo "dumping contents of table public.orders" >&2; printf 'CREATE TABLE orders ();\n' > "$out"; exit 0;;
-  big) i=0; while [ $i -lt 3000 ]; do echo "INSERT INTO t VALUES ($i, 'abcdefghij');"; i=$((i+1)); done > "$out"; exit 0;;
-  fail) printf 'half' > "$out"; echo "mysqldump: Got error: 1045: Access denied for user 'app'@'10.0.0.1' (using password: YES)" >&2; exit 2;;
+  ok) echo "dumping contents of table public.orders" >&2; printf 'CREATE TABLE orders ();\n'; exit 0;;
+  big) i=0; while [ $i -lt 3000 ]; do echo "INSERT INTO t VALUES ($i, 'abcdefghij');"; i=$((i+1)); done; exit 0;;
+  fail) printf 'half'; echo "mysqldump: Got error: 1045: Access denied for user 'app'@'10.0.0.1' (using password: YES)" >&2; exit 2;;
   refused) echo 'pg_dump: error: connection to server at "db" (10.0.0.1), port 5432 failed: Connection refused' >&2; exit 1;;
-  leak) cat "$cred" >&2; printf 'half' > "$out"; exit 3;;
-  hang) printf 'partial' > "$out"; echo 'dumping' >&2; exec sleep 60;;
-  slow) printf 'partial' > "$out"; echo 'dumping table one' >&2; sleep 1; printf 'more' >> "$out"; exit 0;;
+  leak) cat "$cred" >&2; printf 'half'; exit 3;;
+  hang) printf 'partial'; echo 'dumping' >&2; exec sleep 60;;
+  slow) printf 'partial'; echo 'dumping table one' >&2; sleep 1; printf 'more'; exit 0;;
 esac
 exit 9
 "#;
@@ -944,6 +994,65 @@ exit 9
         assert_eq!(fx.secrets.gets.load(Ordering::SeqCst), 1);
     }
 
+    /// The gzip part keeps the first part's rule: a file created at a target that did not
+    /// exist when the dialog closed is kept, and the backup fails saying so.
+    #[tokio::test]
+    async fn file_created_during_the_dump_is_kept() {
+        let fx = fixture();
+        let t = pg_tool(&fx).await;
+        mode(&t, "big");
+        insert(&fx, "w", pg_cfg(), "16.4", TlsState::Off);
+        let target = out_dir(&fx).join("shop.sql.gz");
+        std::fs::write(Path::new(&t.path).parent().unwrap().join("target"), target.as_os_str().as_encoded_bytes()).unwrap();
+        let mut req = with_tool(BackupFormat::Plain, &t);
+        req.gzip = true;
+        let (_, mut events) = go(&fx, "w", req, &target).await;
+        let TransferEvent::Failed { error, .. } = events.last().await else {
+            panic!("{:?}", events.seen);
+        };
+        assert!(error.message.contains("was created meanwhile"), "{}", error.message);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "theirs\n");
+        assert_eq!(files(target.parent().unwrap()), ["shop.sql.gz"]);
+    }
+
+    /// App exit (`Transfers::shutdown`, no runtime needed) kills a running tool at once and
+    /// removes its part.
+    #[tokio::test]
+    async fn shutdown_kills_a_running_tool() {
+        let fx = fixture();
+        let t = pg_tool(&fx).await;
+        mode(&t, "hang");
+        insert(&fx, "w", pg_cfg(), "16.4", TlsState::Off);
+        let target = out_dir(&fx).join("shop.dump");
+        let (_, mut events) = go(&fx, "w", with_tool(BackupFormat::Custom, &t), &target).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while tool_pid(&t).is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // The tool is started and its hard kill registered right after the pid is written.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let pid = tool_pid(&t).unwrap();
+        let tools = fx.mgr.transfers();
+        std::thread::spawn(move || tools.shutdown()).join().unwrap();
+        assert!(files(target.parent().unwrap()).is_empty(), "the part is gone at once");
+        let dead = |pid: i32| {
+            // A zombie (killed, not reaped yet) counts as dead.
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            // SAFETY: signal 0 only checks whether the process exists.
+            stat.split(") ").nth(1).is_some_and(|r| r.starts_with('Z')) || unsafe { libc::kill(pid, 0) } != 0
+        };
+        let at = Instant::now();
+        while !dead(pid) && at.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(dead(pid), "shutdown killed the tool");
+        assert!(matches!(events.last().await, TransferEvent::Cancelled { .. }));
+        no_cred_left(&fx);
+    }
+
     #[test]
     fn classify_reads_the_cause() {
         let c = |tool, lines: &[&str]| {
@@ -953,6 +1062,11 @@ exit 9
         assert_eq!(e.kind, ErrorKind::Auth);
         let e = c(ToolKind::MysqlDump, &["mysqldump: Got error: 2003: Can't connect to MySQL server on 'db:3306' (111) when trying to connect"]);
         assert_eq!(e.kind, ErrorKind::Connection);
+        // 1044: the account lacks a right on the database, not a wrong password.
+        let e = c(ToolKind::MysqlDump, &["mysqldump: Got error: 1044: Access denied for user 'app'@'%' to database 'shop' when selecting the database"]);
+        assert_eq!((e.kind, e.message.starts_with("the account lacks")), (ErrorKind::Query, true));
+        let e = c(ToolKind::MariadbDump, &["mariadb-dump: Got error: 1045: Access denied for user 'app'@'10.0.0.1' (using password: YES) when trying to connect"]);
+        assert_eq!(e.kind, ErrorKind::Auth);
         let e = c(ToolKind::PgDump, &["pg_dump: error: aborting because of server version mismatch"]);
         assert_eq!(e.kind, ErrorKind::Invalid);
         let e = c(ToolKind::PgDump, &["pg_dump: error: query failed: ERROR:  canceling statement due to lock timeout"]);

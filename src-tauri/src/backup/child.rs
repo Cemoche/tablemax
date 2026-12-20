@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use zeroize::Zeroizing;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::sync::Notify;
@@ -247,16 +248,18 @@ fn mysql_escape(password: &str) -> String {
 
 /// The one line of a libpq password file matching any server: `*:*:*:*:<password>`, `\` and
 /// `:` escaped. A password with a line break or a NUL is refused (`Invalid`).
-pub fn pgpass_line(password: &str) -> AppResult<String> {
+pub fn pgpass_line(password: &str) -> AppResult<Zeroizing<String>> {
     check_password(password)?;
-    Ok(format!("*:*:*:*:{}\n", pgpass_escape(password)))
+    let escaped = Zeroizing::new(pgpass_escape(password));
+    Ok(Zeroizing::new(format!("*:*:*:*:{}\n", escaped.as_str())))
 }
 
 /// A MySQL / MariaDB option file giving the password to the client: `\` and `"` escaped in a
 /// double-quoted value. A password with a line break or a NUL is refused (`Invalid`).
-pub fn mysql_option_file(password: &str) -> AppResult<String> {
+pub fn mysql_option_file(password: &str) -> AppResult<Zeroizing<String>> {
     check_password(password)?;
-    Ok(format!("[client]\npassword=\"{}\"\n", mysql_escape(password)))
+    let escaped = Zeroizing::new(mysql_escape(password));
+    Ok(Zeroizing::new(format!("[client]\npassword=\"{}\"\n", escaped.as_str())))
 }
 
 /// The password file of one job. It holds no copy of the password in memory: `Debug` prints
@@ -555,11 +558,39 @@ impl Canceller for Killer {
 #[derive(Debug)]
 pub struct Running {
     child: Child,
-    tree: Tree,
-    /// The tool was waited for: its pid (and group id) may belong to another process now.
-    reaped: bool,
+    /// The tool's process group / job and whether it was reaped, shared with every
+    /// [`TreeKiller`]: checked and changed under its lock.
+    tree: Arc<std::sync::Mutex<Tree>>,
     kill: Arc<KillSwitch>,
     program: PathBuf,
+}
+
+/// How often [`Running::wait`] reaps: `try_wait` under the tree's lock, so a
+/// [`TreeKiller`] never signals a pid the system may have given to another process.
+const REAP_POLL: Duration = Duration::from_millis(20);
+
+fn lock_tree(tree: &std::sync::Mutex<Tree>) -> std::sync::MutexGuard<'_, Tree> {
+    tree.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Kills a running tool's tree synchronously, from any thread (app exit:
+/// `Transfers::shutdown`). Does nothing once the tool was reaped or its `Running` dropped.
+#[derive(Clone)]
+pub struct TreeKiller(Arc<std::sync::Mutex<Tree>>);
+
+impl TreeKiller {
+    pub fn kill_now(&self) {
+        let tree = lock_tree(&self.0);
+        if !tree.reaped {
+            signal_tree(&tree);
+        }
+    }
+}
+
+impl fmt::Debug for TreeKiller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TreeKiller").finish_non_exhaustive()
+    }
 }
 
 fn spawn_error(program: &Path, e: std::io::Error) -> AppError {
@@ -570,6 +601,9 @@ fn spawn_error(program: &Path, e: std::io::Error) -> AppError {
 #[derive(Debug)]
 struct Tree {
     pid: Option<u32>,
+    /// The tool was waited for (or its `Running` dropped, after a kill): its pid and group
+    /// id may belong to another process now, nothing is signalled any more.
+    reaped: bool,
     #[cfg(windows)]
     job: JobObject,
 }
@@ -582,7 +616,7 @@ impl Tree {
         #[cfg(windows)]
         {
             match JobObject::for_child(child) {
-                Ok(job) => Ok(Tree { pid, job }),
+                Ok(job) => Ok(Tree { pid, reaped: false, job }),
                 Err(e) => {
                     let _ = child.start_kill();
                     Err(AppError::new(ErrorKind::Io, format!("cannot contain {}: {e}", program.display())))
@@ -592,7 +626,7 @@ impl Tree {
         #[cfg(not(windows))]
         {
             let _ = program;
-            Ok(Tree { pid })
+            Ok(Tree { pid, reaped: false })
         }
     }
 }
@@ -700,9 +734,10 @@ fn command(spec: &ChildSpec) -> Command {
     cmd
 }
 
-/// Kills the tool and, on Unix, its process group (Windows: its job). Only called while the
-/// tool has not been reaped: its pid, and so its group id, cannot belong to anyone else yet.
-fn kill_tree(child: &mut Child, tree: &Tree) {
+/// Signals the tool's process group (Unix) or terminates its job (Windows). Called under
+/// the tree's lock while it is not reaped: its pid, and so its group id, cannot belong to
+/// anyone else yet.
+fn signal_tree(tree: &Tree) {
     #[cfg(windows)]
     tree.job.terminate();
     #[cfg(unix)]
@@ -712,7 +747,17 @@ fn kill_tree(child: &mut Child, tree: &Tree) {
             libc::kill(-pid, libc::SIGKILL);
         }
     }
-    let _ = child.start_kill();
+    #[cfg(not(any(unix, windows)))]
+    let _ = tree;
+}
+
+/// Kills the tool and its group / job unless it was reaped.
+fn kill_tree(child: &mut Child, tree: &std::sync::Mutex<Tree>) {
+    let tree = lock_tree(tree);
+    if !tree.reaped {
+        signal_tree(&tree);
+        let _ = child.start_kill();
+    }
 }
 
 impl Running {
@@ -720,21 +765,31 @@ impl Running {
     /// and stdout null (the tool writes its output file itself), stderr read by `wait`.
     /// The error names the tool's path, never its arguments.
     pub fn spawn(spec: &ChildSpec) -> AppResult<Running> {
+        Self::spawn_to(spec, Stdio::null())
+    }
+
+    /// [`Self::spawn`] with `stdout` as the tool's standard output (a backup's part file,
+    /// given as an open handle so the tool never opens a path the app does not hold).
+    pub fn spawn_to(spec: &ChildSpec, stdout: Stdio) -> AppResult<Running> {
         let mut cmd = command(spec);
-        cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+        cmd.stdout(stdout).stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(|e| spawn_error(&spec.program, e))?;
         let tree = Tree::of(&mut child, &spec.program)?;
         Ok(Running {
-            tree,
+            tree: Arc::new(std::sync::Mutex::new(tree)),
             child,
-            reaped: false,
             kill: Arc::new(KillSwitch::default()),
             program: spec.program.clone(),
         })
     }
 
     pub fn id(&self) -> Option<u32> {
-        self.tree.pid
+        lock_tree(&self.tree).pid
+    }
+
+    /// A synchronous kill of the tool's tree (see [`TreeKiller`]).
+    pub fn tree_killer(&self) -> TreeKiller {
+        TreeKiller(self.tree.clone())
     }
 
     /// Kills the tool (and its group) through [`Running::wait`]: idempotent, a cancel after
@@ -758,6 +813,8 @@ impl Running {
         let mut killed = false;
         let mut drain_until = tokio::time::Instant::now() + Duration::from_secs(86_400);
         let kill = self.kill.clone();
+        let mut reap = tokio::time::interval(REAP_POLL);
+        reap.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut handle = |line: String| {
             ring.push(&line);
             on_line(&line);
@@ -771,12 +828,24 @@ impl Running {
                     Ok(n) if n > 0 => splitter.feed(&buf[..n], &mut handle),
                     _ => stderr = None,
                 },
-                s = self.child.wait(), if status.is_none() => {
-                    self.reaped = true;
-                    status = Some(s.map_err(|e| {
-                        AppError::new(ErrorKind::Io, format!("lost {}: {e}", self.program.display()))
-                    })?);
-                    drain_until = tokio::time::Instant::now() + STDERR_DRAIN;
+                _ = reap.tick(), if status.is_none() => {
+                    // Reaped under the tree's lock: a `TreeKiller` sees `reaped` set before
+                    // the pid can be reused.
+                    let mut tree = lock_tree(&self.tree);
+                    match self.child.try_wait() {
+                        Ok(Some(s)) => {
+                            tree.reaped = true;
+                            status = Some(s);
+                            drain_until = tokio::time::Instant::now() + STDERR_DRAIN;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            return Err(AppError::new(
+                                ErrorKind::Io,
+                                format!("lost {}: {e}", self.program.display()),
+                            ));
+                        }
+                    }
                 }
                 _ = kill.notify.notified(), if status.is_none() && !killed => {
                     killed = true;
@@ -795,9 +864,10 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if !self.reaped {
-            kill_tree(&mut self.child, &self.tree);
-        }
+        kill_tree(&mut self.child, &self.tree);
+        // Tokio reaps a dropped child on its own, at a time we do not see: from here on
+        // nothing may signal its pid.
+        lock_tree(&self.tree).reaped = true;
     }
 }
 
@@ -858,7 +928,8 @@ async fn probe_within(program: &Path, run_dir: &Path, limit: Duration) -> AppRes
     let answer = tokio::time::timeout(limit, run).await;
     let Ok((mut out, err, status)) = answer else {
         if !reaped.load(Ordering::SeqCst) {
-            kill_tree(&mut child, &tree);
+            signal_tree(&tree);
+            let _ = child.start_kill();
         }
         return Err(AppError::new(
             ErrorKind::Io,
@@ -883,14 +954,14 @@ mod tests {
 
     #[test]
     fn pgpass_escapes_colon_and_backslash() {
-        assert_eq!(pgpass_line(HOSTILE).unwrap(), "*:*:*:*:p\\:a\\\\ss\"w'o#rd ;$x\n");
-        assert_eq!(pgpass_line("plain").unwrap(), "*:*:*:*:plain\n");
+        assert_eq!(pgpass_line(HOSTILE).unwrap().as_str(), "*:*:*:*:p\\:a\\\\ss\"w'o#rd ;$x\n");
+        assert_eq!(pgpass_line("plain").unwrap().as_str(), "*:*:*:*:plain\n");
     }
 
     #[test]
     fn mysql_option_value_escapes_quotes_and_backslash() {
         assert_eq!(
-            mysql_option_file(HOSTILE).unwrap(),
+            mysql_option_file(HOSTILE).unwrap().as_str(),
             "[client]\npassword=\"p:a\\\\ss\\\"w'o#rd ;$x\"\n"
         );
     }
@@ -928,7 +999,7 @@ mod tests {
         assert_eq!(f.path().parent().unwrap(), dir);
         let name = f.path().file_name().unwrap().to_str().unwrap();
         assert!(name.starts_with("backup-") && name.ends_with(".cred") && name.len() == 7 + 16 + 5, "{name}");
-        assert_eq!(std::fs::read_to_string(f.path()).unwrap(), mysql_option_file(HOSTILE).unwrap());
+        assert_eq!(std::fs::read_to_string(f.path()).unwrap(), mysql_option_file(HOSTILE).unwrap().as_str());
         drop(f);
         // An existing, more open folder is brought back to 0700.
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
