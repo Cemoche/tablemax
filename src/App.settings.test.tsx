@@ -6,6 +6,8 @@ import { ConfirmRunDialog } from "./features/safety/ConfirmRunDialog";
 import * as ipc from "./lib/ipc";
 import { type MenuActionId, onMenuAction } from "./lib/macosMenu";
 import { strings } from "./lib/strings";
+import type { BackupToolsState } from "./lib/types";
+import { useChrome } from "./stores/chrome";
 
 vi.mock("./lib/ipc");
 // Only the event listener is replaced: the test plays the backend's `menu-action` event.
@@ -125,4 +127,17 @@ test("a menu action does nothing while another modal (the run confirmation) is o
   await act(async () => {});
   act(() => menuListeners[0]("settings.open"));
   expect(settingsDialog()).toBeNull();
+});
+
+test("a request for Backup Tools opens the settings on that section; the gear opens General", async () => {
+  vi.mocked(ipc.backupTools).mockResolvedValue({ folders: [], tools: [] } as unknown as BackupToolsState);
+  render(<App />);
+  act(() => useChrome.getState().requestSettings("backupTools"));
+  expect(await screen.findByRole("tab", { name: strings.settings.sections.backupTools })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await userEvent.keyboard("{Escape}");
+  await userEvent.click(screen.getByRole("button", { name: strings.settings.open }));
+  expect(screen.getByRole("tab", { name: strings.settings.sections.general })).toHaveAttribute("aria-selected", "true");
 });
