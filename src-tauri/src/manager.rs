@@ -98,7 +98,12 @@ use crate::traffic::{RateWindow, Throughput, Totals, Traffic};
 use crate::transfer::jobs::Transfers;
 use crate::value::{CellValue, MAX_EDIT_BYTES, filtered_count_cap};
 
+mod backup_target;
 mod board_sessions;
+
+pub use backup_target::{
+    BACKUP_DATABASE_NOT_FOUND, BACKUP_NEEDS_DATABASE, BACKUP_NOT_SUPPORTED, BackupTarget,
+};
 pub use board_sessions::{BOARD_QUERY_RUNNING, BOARD_SESSION_CLOSED, MAX_BOARD_SESSIONS};
 
 /// `changes_apply` while another commit of the same workspace is running.

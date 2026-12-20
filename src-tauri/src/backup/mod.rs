@@ -33,11 +33,174 @@ pub mod preview;
 pub mod sqlite;
 pub mod tools;
 
+use std::ffi::OsString;
 use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
 use crate::driver::ObjectRef;
+use crate::error::{AppError, AppResult, ErrorKind};
+use tools::ToolRegistry;
+
+/// The file, in the app's data folder, that keeps the folders the user added.
+pub const TOOLS_FILE: &str = "backup-tools.json";
+/// Refusal when the private run folder could not be made at start.
+pub const NO_RUN_DIR: &str = "the private folder for backups could not be made";
+
+/// Where a scan looks: the platform, the root of the known places (`/` in the app), the
+/// `PATH` and the variables a Windows pattern names. Tests give a fake tree and no `PATH`.
+#[derive(Clone)]
+pub struct ScanEnv {
+    pub platform: Platform,
+    pub root: PathBuf,
+    pub path_var: Option<OsString>,
+    pub var: fn(&str) -> Option<String>,
+}
+
+fn process_var(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+impl ScanEnv {
+    /// The app's own: this system, `/`, the process's `PATH` and variables.
+    pub fn system() -> ScanEnv {
+        ScanEnv {
+            platform: Platform::current(),
+            root: PathBuf::from("/"),
+            path_var: std::env::var_os("PATH"),
+            var: process_var,
+        }
+    }
+}
+
+/// The backup state managed by Tauri: the tool registry, the private run folder (None when
+/// it could not be made: every backup command then says so, the app still starts) and where
+/// scans look.
+pub struct BackupState {
+    pub tools: Arc<ToolRegistry>,
+    run_dir: Option<PathBuf>,
+    scan_env: ScanEnv,
+}
+
+impl BackupState {
+    pub fn new(tools: ToolRegistry, run_dir: Option<PathBuf>, scan_env: ScanEnv) -> BackupState {
+        BackupState {
+            tools: Arc::new(tools),
+            run_dir,
+            scan_env,
+        }
+    }
+
+    /// At app start (`lib.rs` `setup`): the private run folder of this process
+    /// (`child::run_dir`), then [`child::sweep`] (password files a crash left behind, folders
+    /// of instances that are gone), before any backup command can run; the registry loads the
+    /// added folders from `<data_dir>/backup-tools.json`. Blocking (small file system work).
+    pub fn start(runtime: Option<PathBuf>, local_data: &Path, data_dir: &Path) -> BackupState {
+        let run_dir = match child::run_dir(runtime, local_data) {
+            Ok(dir) => {
+                child::sweep(&dir);
+                Some(dir)
+            }
+            Err(e) => {
+                crate::stderr::notice(&format!(
+                    "tablemax: the backup run folder could not be made: {}",
+                    e.message
+                ));
+                None
+            }
+        };
+        BackupState::new(
+            ToolRegistry::new(data_dir.join(TOOLS_FILE)),
+            run_dir,
+            ScanEnv::system(),
+        )
+    }
+
+    /// At app exit (`lib.rs`, after `Transfers::shutdown`): this process's run folder goes.
+    pub fn shutdown(&self) {
+        if let Some(dir) = &self.run_dir {
+            child::remove_own(dir);
+        }
+    }
+
+    /// The private run folder (the tools run there, the password file is written there).
+    pub fn run_dir(&self) -> AppResult<&Path> {
+        self.run_dir
+            .as_deref()
+            .ok_or_else(|| AppError::new(ErrorKind::Io, NO_RUN_DIR))
+    }
+
+    /// A new scan of every folder (versions read by `child::probe_version`).
+    pub async fn rescan(&self) -> AppResult<Vec<DumpTool>> {
+        let run_dir = self.run_dir()?.to_path_buf();
+        let env = &self.scan_env;
+        let var = env.var;
+        Ok(self
+            .tools
+            .scan(
+                env.platform,
+                &env.root,
+                env.path_var.as_deref(),
+                &var,
+                |path: PathBuf| {
+                    let run_dir = run_dir.clone();
+                    async move { child::probe_version(&path, &run_dir).await }
+                },
+            )
+            .await)
+    }
+
+    /// The last scan's tools, or a first scan.
+    pub async fn tools_or_scan(&self) -> AppResult<Vec<DumpTool>> {
+        match self.tools.last_scan() {
+            Some(tools) => Ok(tools),
+            None => self.rescan().await,
+        }
+    }
+
+    fn state_of(&self, tools: Vec<DumpTool>) -> BackupToolsState {
+        BackupToolsState {
+            folders: self
+                .tools
+                .folders()
+                .iter()
+                .map(|f| f.to_string_lossy().into_owned())
+                .collect(),
+            tools,
+        }
+    }
+
+    /// `backup_tools`: the folders and a new scan.
+    pub async fn tools_state(&self) -> AppResult<BackupToolsState> {
+        let tools = self.rescan().await?;
+        Ok(self.state_of(tools))
+    }
+
+    /// `backup_tools_add_folder` after the dialog: `dir` is added when it holds a dump tool
+    /// (`Invalid`, `tools::NO_TOOL_IN_FOLDER`, otherwise), then everything is scanned again.
+    pub async fn add_folder(&self, dir: PathBuf) -> AppResult<BackupToolsState> {
+        let run_dir = self.run_dir()?.to_path_buf();
+        let found = self
+            .tools
+            .scan_folder(self.scan_env.platform, &dir, |path: PathBuf| {
+                let run_dir = run_dir.clone();
+                async move { child::probe_version(&path, &run_dir).await }
+            })
+            .await;
+        let tools = self.tools.clone();
+        tokio::task::spawn_blocking(move || tools.add_folder(dir, &found)).await??;
+        self.tools_state().await
+    }
+
+    /// `backup_tools_remove_folder`: the added folder at `index` goes, then a new scan.
+    pub async fn remove_folder(&self, index: usize) -> AppResult<BackupToolsState> {
+        let tools = self.tools.clone();
+        tokio::task::spawn_blocking(move || tools.remove_folder(index)).await??;
+        self.tools_state().await
+    }
+}
 
 /// The system the app runs on: where tools are looked for and how they are named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -450,6 +613,51 @@ mod tests {
             Platform::Linux
         };
         assert_eq!(Platform::current(), expected);
+    }
+
+    /// The start `lib.rs` runs: this process's run folder is made and swept (a password file
+    /// a crash left behind goes, so does the folder of an instance that is gone), the added
+    /// folders are loaded; the exit removes the folder.
+    #[test]
+    fn start_sweeps_and_shutdown_removes_the_run_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let local = tmp.path().join("local");
+        std::fs::create_dir_all(&data).unwrap();
+        let added = tmp.path().join("pg").join("bin");
+        std::fs::write(
+            data.join(TOOLS_FILE),
+            serde_json::to_vec(&json!({"version": 1, "folders": [added]})).unwrap(),
+        )
+        .unwrap();
+        let own = child::run_dir(None, &local).unwrap();
+        let leftover = own.join("backup-0123456789abcdef.cred");
+        std::fs::write(&leftover, "*:*:*:*:x").unwrap();
+        // An instance whose process is gone (no pid is this large on any test machine).
+        let gone = own.parent().unwrap().join("4294967290");
+        std::fs::create_dir_all(&gone).unwrap();
+        std::fs::write(gone.join("backup-fedcba9876543210.cred"), "x").unwrap();
+
+        let state = BackupState::start(None, &local, &data);
+        assert_eq!(state.run_dir().unwrap(), own);
+        assert!(own.is_dir());
+        assert!(!leftover.exists() && !gone.exists());
+        assert_eq!(state.tools.folders(), [added]);
+
+        state.shutdown();
+        assert!(!own.exists());
+    }
+
+    /// A run folder that cannot be made does not stop the start: the commands say why.
+    #[test]
+    fn start_without_a_run_folder_still_starts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let local = tmp.path().join("not-a-folder");
+        std::fs::write(&local, "").unwrap();
+        let state = BackupState::start(None, &local, tmp.path());
+        let e = state.run_dir().unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), (ErrorKind::Io, NO_RUN_DIR));
+        state.shutdown();
     }
 
     /// Child processes are started by `tokio::process` from Rust: the `shell` plugin (which

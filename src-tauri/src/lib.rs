@@ -170,6 +170,10 @@ pub fn run() {
             commands::window_start_resize,
             commands::window_close,
             commands::transfer_cancel,
+            commands::backup_tools,
+            commands::backup_tools_add_folder,
+            commands::backup_tools_remove_folder,
+            commands::backup_preview,
             commands::export_start,
             commands::import_csv_pick,
             commands::import_csv_preview,
@@ -294,6 +298,14 @@ fn start(app: &mut tauri::App) -> Result<(), SetupError> {
             // The daily keyring cleanup, after the first keyring use (`keyring_sweep`).
             .with_keyring_sweep(),
     );
+    // Backups (off for users until the plan's Task 12): this process's private run folder,
+    // swept of what a crash left (password files, folders of instances that are gone)
+    // before any backup command can run, and removed at exit (`run_event`).
+    app.manage(backup::BackupState::start(
+        backup::child::default_runtime(),
+        &app.path().app_local_data_dir().unwrap_or_else(|_| dir.clone()),
+        &dir,
+    ));
     app.manage(close_gate::CloseGate::default());
     app.manage(windows::WindowRegistry::default());
     // Windows are built hidden and shown when their page reports in (#804).
@@ -510,6 +522,12 @@ fn run_event<R: tauri::Runtime>(app: &tauri::AppHandle<R>, event: &tauri::RunEve
     {
         manager.transfers().shutdown();
     }
+    // Then the backup run folder (a running dump's password file goes with it).
+    if let tauri::RunEvent::Exit = event
+        && let Some(backup) = app.try_state::<backup::BackupState>()
+    {
+        backup.shutdown();
+    }
     held
 }
 
@@ -544,6 +562,24 @@ mod tests {
         let hook = &source[source.find("pub fn on_page_load").unwrap()..source.find("fn releases_the_window").unwrap()];
         assert!(hook.contains("if releases_the_window(payload.event()) {"), "{hook}");
         assert!(hook.contains("page_started(&webview.window());"), "{hook}");
+    }
+
+    /// The backup run folder (backup plan Tasks 3 and 6): made and swept by the start before
+    /// the window (so before any backup command), removed at exit after the transfers shut
+    /// down, both through `BackupState`, whose own tests check what they do.
+    #[test]
+    fn backup_run_folder_is_swept_at_start_and_removed_at_exit() {
+        let source = include_str!("lib.rs");
+        let start = &source[source.find("fn start(app").unwrap()..source.find("fn start_auto_checks").unwrap()];
+        let swept = start.find("backup::BackupState::start(").expect("start makes the backup state");
+        assert!(swept < start.find("commands::build_window(").unwrap(), "{start}");
+        let exit = &source[source.find("fn run_event<").unwrap()..source.find("#[cfg(test)]").unwrap()];
+        let transfers = exit.find("manager.transfers().shutdown();").unwrap();
+        let removed = exit.find("backup.shutdown();").expect("the exit removes the run folder");
+        assert!(transfers < removed, "{exit}");
+        for command in ["backup_tools,", "backup_tools_add_folder,", "backup_tools_remove_folder,", "backup_preview,"] {
+            assert!(source.contains(&format!("commands::{command}")), "{command}");
+        }
     }
 
     /// A line that opens an inline module: an optional visibility (`pub`, `pub(crate)`,
