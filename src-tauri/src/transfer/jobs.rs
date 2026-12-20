@@ -32,6 +32,9 @@ pub const IMPORT_RUNNING: &str = "an import of this file is running";
 pub enum JobKind {
     Export,
     Import,
+    /// A database backup (`backup::job`, backup plan Task 7): a dump tool's process or a
+    /// SQLite `VACUUM INTO`, cancelled through the job's canceller.
+    Backup,
 }
 
 /// One running transfer. Shared by its task (through the [`JobGuard`]) and the registry
@@ -512,6 +515,16 @@ mod tests {
     fn job_kind_serde() {
         assert_eq!(serde_json::to_value(JobKind::Export).unwrap(), "export");
         assert_eq!(serde_json::to_value(JobKind::Import).unwrap(), "import");
+    }
+
+    /// A backup is a job like the others: same registry, same cancel, same window guard.
+    #[test]
+    fn job_kind_backup_wire() {
+        assert_eq!(serde_json::to_value(JobKind::Backup).unwrap(), "backup");
+        let t = Transfers::new();
+        let job = t.begin("w", JobKind::Backup).unwrap();
+        assert_eq!(job.kind, JobKind::Backup);
+        assert!(t.job_workspaces().iter().any(|(id, w)| *id == job.id && w == "w"));
     }
 
     #[tokio::test(start_paused = true)]

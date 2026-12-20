@@ -165,6 +165,7 @@ async fn run_job(
                 } else {
                     Vec::new()
                 },
+                log: Vec::new(),
             },
             Err(e) => failed(done, e),
         },
@@ -213,6 +214,7 @@ async fn read_and_write(
                     rows: rows.load(SeqCst),
                     bytes,
                     total_bytes: None,
+                    step: None,
                 });
             }
         }

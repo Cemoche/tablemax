@@ -63,6 +63,7 @@ import type { ResizeDirection } from "./types";
 import type { WindowReady } from "./types";
 import type { AlterOp, StructureOutcome, StructurePreview, TableAction } from "./types";
 import type { DocExportRequest, ExplainResult, ExportRequest, TransferEvent, TransferStart } from "./types";
+import type { BackupPreview, BackupRequest, BackupToolsState } from "./types";
 import type { CsvPick, CsvPreview, CsvReadOptions, ImportRequest } from "./types";
 import type { DataFolderNotice, RepairNotice } from "./types";
 import type { UpdateEvent, UpdateInfo, UpdateStatus } from "./types";
@@ -510,7 +511,7 @@ export const sqlExecute = (
 export const sqlCancel = (sessionId: string) => invoke<void>("sql_cancel", { sessionId });
 
 /**
- * Cancels a file transfer (export or import); resolves once it ended or after 5 s. The
+ * Cancels a file transfer (export, import or backup); resolves once it ended or after 5 s. The
  * transfer's own channel then reports `cancelled`. An unknown or finished job is a no-op.
  */
 export const transferCancel = (jobId: string) => invoke<void>("transfer_cancel", { jobId });
@@ -566,6 +567,44 @@ export const importCsvStart = (
   const channel = new Channel<TransferEvent>();
   channel.onmessage = onEvent;
   return invoke<TransferStart>("import_csv_start", { workspaceId, importId, request, confirmed, onEvent: channel });
+};
+
+// ---- Database backup (backup/; commands registered by Tasks 6 and 7 of the backup plan) ----
+
+/** The Backup Tools settings: added folders and the tools found (scans again). */
+export const backupTools = () => invoke<BackupToolsState>("backup_tools");
+
+/**
+ * Opens the native folder dialog (from the backend: no path goes through the webview) and
+ * adds the folder. Resolves `null` when the dialog is cancelled; rejects (`invalid`) when the
+ * folder holds no dump tool.
+ */
+export const backupToolsAddFolder = () => invoke<BackupToolsState | null>("backup_tools_add_folder");
+
+/** Removes an added folder by its index in `BackupToolsState.folders`. */
+export const backupToolsRemoveFolder = (index: number) =>
+  invoke<BackupToolsState>("backup_tools_remove_folder", { index });
+
+/** What a backup would do: the tool picked, warnings, the command (placeholders, no secret), the file name. */
+export const backupPreview = (workspaceId: string, request: BackupRequest) =>
+  invoke<BackupPreview>("backup_preview", { workspaceId, request });
+
+/**
+ * Backs up a database to a file: rejects with `confirmationRequired` on a protected
+ * connection before anything else (call again with `confirmed = true` once the user
+ * confirmed), then the backend opens the save dialog itself and starts the job. Resolves
+ * `null` when the dialog is cancelled, else the started transfer; its events (with `step`,
+ * then `log` at the end) arrive on `onEvent`, possibly before the promise resolves.
+ */
+export const backupStart = (
+  workspaceId: string,
+  request: BackupRequest,
+  onEvent: (e: TransferEvent) => void,
+  confirmed = false,
+) => {
+  const channel = new Channel<TransferEvent>();
+  channel.onmessage = onEvent;
+  return invoke<TransferStart | null>("backup_start", { workspaceId, request, confirmed, onEvent: channel });
 };
 
 /** Forgets the picked file (the import window closed without importing). */
