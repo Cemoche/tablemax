@@ -659,11 +659,15 @@ fn login_refusal(e: &MyError) -> Option<AppError> {
              support"
                 .to_string()
         }
-        // Only the authentication steps raise it (e.g. a second change of plugin).
+        // Only the authentication steps raise it (e.g. a second change of plugin). MariaDB's
+        // `VIA ed25519 OR mysql_native_password` switches a second time on a wrong ed25519
+        // password too: it stays `Auth`, where another password can help (#608).
         MyError::Driver(DriverError::UnexpectedPacket { .. }) => {
-            "unexpected reply from the server during authentication (TableMax follows one \
-             change of authentication method, not more)"
-                .to_string()
+            return Some(AppError::new(
+                ErrorKind::Auth,
+                "unexpected reply from the server during authentication (TableMax follows one \
+                 change of authentication method, not more)",
+            ));
         }
         _ => return None,
     };

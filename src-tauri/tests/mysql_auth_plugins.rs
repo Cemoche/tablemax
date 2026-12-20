@@ -329,7 +329,7 @@ async fn a_second_switch_is_refused() {
         Step::Recv,
     ])
     .await;
-    assert_eq!(e.kind, ErrorKind::AuthUnsupported, "{}", e.message);
+    assert_eq!(e.kind, ErrorKind::Auth, "{}", e.message);
     assert!(e.message.contains("unexpected reply"), "{}", e.message);
 }
 
