@@ -737,7 +737,9 @@ pub fn choose(
 mod tests {
     use super::*;
     use std::path::Component;
+    #[cfg(unix)]
     use std::sync::Arc;
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// True when `path` has no `..`.
