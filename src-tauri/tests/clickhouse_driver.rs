@@ -1360,3 +1360,354 @@ async fn readonly_user_reads_structure_and_pages() {
     assert!(ddl.starts_with("CREATE TABLE"), "{ddl}");
     run(&c, &format!("DROP TABLE tablemax_test.{table} SYNC")).await;
 }
+
+// ---- Task 9: the SQL tab (execute, server session, read guard, cap, cancel) ----
+
+use tablemax_lib::driver::StatementOutcome;
+use tablemax_lib::driver::clickhouse::session::{RequestKind, TEXT_RESULT_COLUMN};
+use tablemax_lib::error::AppError;
+
+async fn exec(s: &ClickHouseSession, sql: &str) -> StatementOutcome {
+    s.execute(sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {:?} {}", e.kind, e.message))
+}
+
+async fn exec_err(s: &ClickHouseSession, sql: &str) -> AppError {
+    match s.execute(sql).await {
+        Ok(out) => panic!("{sql}: succeeded: {out:?}"),
+        Err(e) => e,
+    }
+}
+
+fn names_and_types(rs: &ResultSet) -> Vec<(String, String)> {
+    rs.columns
+        .iter()
+        .map(|c| (c.name.clone(), c.type_name.clone()))
+        .collect()
+}
+
+fn texts(rs: &ResultSet) -> Vec<CellValue> {
+    rs.rows.iter().map(|r| r[0].clone()).collect()
+}
+
+async fn count_of(c: &HttpClient, table: &str) -> u64 {
+    run(c, &format!("SELECT count() FROM {table}")).await.trim().parse().unwrap()
+}
+
+/// Names, types and rows; also that the error codes the session's retries rely on are
+/// the server's.
+#[tokio::test]
+async fn execute_select_names_types_rows() {
+    for url in clickhouse_urls() {
+        let s = connect(&url).await;
+        let out = exec(&s, "SELECT number AS n, toString(number) AS s FROM numbers(3)").await;
+        let rs = out.result.expect("a result");
+        assert_eq!(
+            names_and_types(&rs),
+            [("n".into(), "UInt64".into()), ("s".into(), "String".into())]
+        );
+        assert_eq!(column(&rs, "n"), ints(&[0, 1, 2]));
+        assert!(!rs.truncated);
+        assert_eq!(out.rows_affected, None);
+        // A statement ending with a comma (25.8 runs it) gets no clause of ours, but the
+        // `default_format` of the request: still names and types.
+        let rs = exec(&s, "SELECT 1,").await.result.unwrap();
+        assert_eq!(names_and_types(&rs), [("1".into(), "UInt8".into())]);
+        let rs = exec(
+            &s,
+            "SELECT errorCodeToName(372) AS a, errorCodeToName(373) AS b, \
+             errorCodeToName(374) AS c",
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(
+            rs.rows,
+            vec![vec![
+                CellValue::Text("SESSION_NOT_FOUND".into()),
+                CellValue::Text("SESSION_IS_LOCKED".into()),
+                CellValue::Text("INVALID_SESSION_TIMEOUT".into()),
+            ]]
+        );
+        // A server error is a Query error; the tab goes on.
+        let e = exec_err(&s, "SELECT no_such_function()").await;
+        assert_eq!(e.kind, ErrorKind::Query, "{}", e.message);
+        assert!(exec(&s, "SELECT 1").await.result.is_some());
+    }
+}
+
+#[tokio::test]
+async fn execute_insert_reports_written_rows() {
+    for url in clickhouse_urls() {
+        let c = admin(&url);
+        let db = dataset(&c).await;
+        let s = connect(&url).await;
+        exec(&s, &format!("CREATE TABLE {db}.w (n UInt64) ENGINE = MergeTree ORDER BY n")).await;
+        let out = exec(&s, &format!("INSERT INTO {db}.w SELECT number FROM numbers(7)")).await;
+        assert_eq!(out.rows_affected, Some(7));
+        assert!(out.result.is_none(), "{out:?}");
+        let out = exec(&s, &format!("INSERT INTO {db}.w VALUES (100), (101)")).await;
+        assert_eq!(out.rows_affected, Some(2));
+        assert_eq!(count_of(&c, &format!("{db}.w")).await, 9);
+        drop_db(&c, &db).await;
+    }
+}
+
+#[tokio::test]
+async fn server_session_keeps_use_set_and_temporary_tables() {
+    for url in clickhouse_urls() {
+        let c = admin(&url);
+        let db = dataset(&c).await;
+        let s = connect(&url).await;
+        exec(&s, &format!("USE {db}")).await;
+        let rs = exec(&s, "SELECT currentDatabase() AS d").await.result.unwrap();
+        assert_eq!(texts(&rs), [CellValue::Text(db.clone())]);
+        // The unqualified name is the session's database's.
+        let rs = exec(&s, "SELECT count() AS n FROM events").await.result.unwrap();
+        assert_eq!(texts(&rs), ints(&[5]));
+        exec(&s, "SET max_threads = 3").await;
+        let rs = exec(&s, "SELECT toString(getSetting('max_threads')) AS v").await.result.unwrap();
+        assert_eq!(texts(&rs), [CellValue::Text("3".into())]);
+        exec(&s, "CREATE TEMPORARY TABLE tmp (a UInt8)").await;
+        exec(&s, "INSERT INTO tmp VALUES (1), (2)").await;
+        let rs = exec(&s, "SELECT count() AS n FROM tmp").await.result.unwrap();
+        assert_eq!(texts(&rs), ints(&[2]));
+        // TableMax's own reads are not in the tab's session.
+        assert_eq!(s.current_database(), "tablemax_test");
+        // Another tab has its own session.
+        let other = connect(&url).await;
+        let rs = exec(&other, "SELECT currentDatabase() AS d").await.result.unwrap();
+        assert_eq!(texts(&rs), [CellValue::Text("tablemax_test".into())]);
+        assert!(exec_err(&other, "SELECT count() FROM tmp").await.message.contains("tmp"));
+        drop_db(&c, &db).await;
+    }
+}
+
+#[tokio::test]
+async fn own_format_clause_is_shown_as_text() {
+    for url in clickhouse_urls() {
+        let s = connect(&url).await;
+        let rs = exec(&s, "SELECT number FROM numbers(3) FORMAT JSONEachRow").await.result.unwrap();
+        assert_eq!(
+            names_and_types(&rs),
+            [(TEXT_RESULT_COLUMN.into(), "String".into())]
+        );
+        assert_eq!(
+            texts(&rs),
+            ["{\"number\":0}", "{\"number\":1}", "{\"number\":2}"]
+                .map(|t| CellValue::Text(t.into()))
+        );
+        let rs = exec(&s, "SELECT 1 AS a FORMAT TabSeparatedWithNamesAndTypes").await.result.unwrap();
+        assert_eq!(names_and_types(&rs), [("a".into(), "UInt8".into())]);
+    }
+}
+
+#[tokio::test]
+async fn rows_capped_and_query_stopped() {
+    for url in clickhouse_urls() {
+        let c = admin(&url);
+        let s = connect(&url).await;
+        let marker = uuid::Uuid::new_v4().simple().to_string();
+        let started = Instant::now();
+        let rs = exec(&s, &format!("SELECT number FROM numbers(1000000000) /* {marker} */"))
+            .await
+            .result
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+        assert_eq!(rs.rows.len(), tablemax_lib::value::MAX_RESULT_ROWS);
+        assert!(rs.truncated);
+        wait_gone(&c, &marker, Instant::now(), "row cap").await;
+        // The same in a text format.
+        let rs = exec(
+            &s,
+            &format!("SELECT number FROM numbers(1000000000) FORMAT CSV /* {marker} */"),
+        )
+        .await
+        .result
+        .unwrap();
+        assert_eq!(rs.rows.len(), tablemax_lib::value::MAX_RESULT_ROWS);
+        assert!(rs.truncated);
+        wait_gone(&c, &marker, Instant::now(), "row cap").await;
+        // The session is free again.
+        assert!(exec(&s, "SELECT 1").await.result.is_some());
+    }
+}
+
+#[tokio::test]
+async fn mid_stream_exception_is_an_error() {
+    for url in clickhouse_urls() {
+        let s = connect(&url).await;
+        for format in ["", " FORMAT CSV"] {
+            let e = exec_err(
+                &s,
+                &format!(
+                    "SELECT number, repeat('x', 1000) AS pad, throwIf(number = 5000, 'boom') \
+                     FROM numbers(10000) SETTINGS max_block_size = 100, max_threads = 1{format}"
+                ),
+            )
+            .await;
+            assert_eq!(e.kind, ErrorKind::Query, "{format}: {}", e.message);
+            assert!(e.message.contains("boom"), "{format}: {}", e.message);
+        }
+    }
+}
+
+#[tokio::test]
+async fn read_guard_refuses_a_write_sent_as_read() {
+    for url in clickhouse_urls() {
+        let c = admin(&url);
+        let db = dataset(&c).await;
+        let s = connect(&url).await;
+        let e = s
+            .execute_as_kind(&format!("INSERT INTO {db}.logt VALUES (9)"), RequestKind::UserRead)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Query, "{}", e.message);
+        assert!(e.message.contains("readonly"), "{}", e.message);
+        assert_eq!(count_of(&c, &format!("{db}.logt")).await, 3);
+        drop_db(&c, &db).await;
+    }
+}
+
+/// URL settings belong to their request: the `readonly=2` of a read does not stay in the
+/// server session.
+#[tokio::test]
+async fn read_guard_does_not_stick_to_the_session() {
+    for url in clickhouse_urls() {
+        let c = admin(&url);
+        let db = dataset(&c).await;
+        let s = connect(&url).await;
+        let rs = exec(&s, "SELECT toString(getSetting('readonly')) AS r").await.result.unwrap();
+        assert_eq!(texts(&rs), [CellValue::Text("2".into())], "the read is guarded");
+        let out = exec(&s, &format!("INSERT INTO {db}.logt VALUES (9)")).await;
+        assert_eq!(out.rows_affected, Some(1));
+        let rs = s
+            .execute_as_kind("SELECT toString(getSetting('readonly')) AS r", RequestKind::UserWrite)
+            .await
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(texts(&rs), [CellValue::Text("0".into())]);
+        assert_eq!(count_of(&c, &format!("{db}.logt")).await, 4);
+        drop_db(&c, &db).await;
+    }
+}
+
+#[tokio::test]
+async fn readonly_user_sql_tab() {
+    let url = clickhouse_urls().remove(0);
+    let c = admin(&url);
+    let table = unique("tmx_ch");
+    run(&c, &format!("CREATE TABLE tablemax_test.{table} (n UInt8) ENGINE = Log")).await;
+    let s = connect(&clickhouse_reader_url()).await;
+    assert_eq!(s.server_readonly(), 1);
+    let rs = exec(&s, "SELECT 1 AS a, 'x' AS b;").await.result.unwrap();
+    assert_eq!(
+        names_and_types(&rs),
+        [("a".into(), "UInt8".into()), ("b".into(), "String".into())]
+    );
+    // No clause can be added after a comma, and the reader may not set `default_format`:
+    // the server's own output, as text.
+    let rs = exec(&s, "SELECT 1,").await.result.unwrap();
+    assert_eq!(names_and_types(&rs), [(TEXT_RESULT_COLUMN.into(), "String".into())]);
+    assert_eq!(texts(&rs), [CellValue::Text("1".into())]);
+    exec(&s, "USE tablemax_test").await;
+    let rs = exec(&s, &format!("SELECT count() AS n FROM {table}")).await.result.unwrap();
+    assert_eq!(texts(&rs), ints(&[0]));
+    let e = exec_err(&s, &format!("INSERT INTO {table} VALUES (1)")).await;
+    assert_eq!(e.kind, ErrorKind::Query, "{}", e.message);
+    assert!(e.message.contains("DB::Exception"), "{}", e.message);
+    assert_eq!(count_of(&c, &format!("tablemax_test.{table}")).await, 0);
+    run(&c, &format!("DROP TABLE tablemax_test.{table} SYNC")).await;
+}
+
+#[tokio::test]
+async fn cancel_slow_select_frees_the_session() {
+    for url in clickhouse_urls() {
+        let c = admin(&url);
+        let s = Arc::new(connect(&url).await);
+        let marker = uuid::Uuid::new_v4().simple().to_string();
+        let sql = format!(
+            "SELECT sum(sleepEachRow(0.5)) FROM numbers(40) SETTINGS max_block_size = 1 /* {marker} */"
+        );
+        let task = {
+            let s = s.clone();
+            tokio::spawn(async move { s.execute(&sql).await })
+        };
+        wait_running(&c, &marker).await;
+        let cancel_at = Instant::now();
+        s.canceller().cancel().await.unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("returns within 1 s of the cancel")
+            .unwrap();
+        assert_eq!(out.unwrap_err().kind, ErrorKind::Cancelled);
+        wait_gone(&c, &marker, cancel_at, "cancel").await;
+        let rs = exec(&s, "SELECT 1 AS one").await.result.unwrap();
+        assert_eq!(texts(&rs), ints(&[1]));
+    }
+}
+
+#[tokio::test]
+async fn cancel_insert_select_is_killed() {
+    for url in clickhouse_urls() {
+        let c = admin(&url);
+        let db = dataset(&c).await;
+        run(&c, &format!("CREATE TABLE {db}.slow (s UInt8, n UInt64) ENGINE = Log")).await;
+        let s = Arc::new(connect(&url).await);
+        let marker = uuid::Uuid::new_v4().simple().to_string();
+        let sql = format!(
+            "INSERT INTO {db}.slow SELECT sleepEachRow(0.5), number FROM numbers(100) \
+             SETTINGS max_block_size = 1 /* {marker} */"
+        );
+        let task = {
+            let s = s.clone();
+            tokio::spawn(async move { s.execute(&sql).await })
+        };
+        wait_running(&c, &marker).await;
+        let cancel_at = Instant::now();
+        s.canceller().cancel().await.unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("returns within 1 s of the cancel")
+            .unwrap();
+        assert_eq!(out.unwrap_err().kind, ErrorKind::Cancelled);
+        wait_gone(&c, &marker, cancel_at, "cancel").await;
+        assert!(count_of(&c, &format!("{db}.slow")).await < 100);
+        // The tab goes on in its session.
+        assert!(exec(&s, "SELECT 1").await.result.is_some());
+        drop_db(&c, &db).await;
+    }
+}
+
+#[tokio::test]
+async fn expired_server_session_is_connection_lost() {
+    for url in clickhouse_urls() {
+        let s = connect(&url).await;
+        s.set_tab_session_timeout(1);
+        exec(&s, "SELECT 1").await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let e = exec_err(&s, "SELECT 1").await;
+        assert_eq!(e.kind, ErrorKind::ConnectionLost, "{}", e.message);
+        assert!(s.is_lost());
+    }
+}
+
+#[tokio::test]
+async fn two_statements_are_refused() {
+    for url in clickhouse_urls() {
+        let c = admin(&url);
+        let db = dataset(&c).await;
+        let s = connect(&url).await;
+        for sql in [
+            "SELECT 1; SELECT 2".to_string(),
+            format!("INSERT INTO {db}.logt SELECT 7; INSERT INTO {db}.logt SELECT 8"),
+        ] {
+            let e = exec_err(&s, &sql).await;
+            assert_eq!(e.kind, ErrorKind::Query, "{sql}: {}", e.message);
+        }
+        assert_eq!(count_of(&c, &format!("{db}.logt")).await, 3);
+        drop_db(&c, &db).await;
+    }
+}
