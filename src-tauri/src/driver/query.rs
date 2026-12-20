@@ -1067,8 +1067,9 @@ fn sql_server_character(base_type: &str) -> bool {
 ///   `smalldatetime` style 120 (no milliseconds);
 /// - `money` / `smallmoney`: style 2, four decimals and no commas;
 /// - `float`: [`sql_server_float_text`]; `real`: [`sql_server_real_text`];
-/// - `xml`: CONVERT option 1 (no white-space protection entities);
-/// - anything else (`uniqueidentifier` in upper case, `decimal` at its scale…): a CAST.
+/// - anything else: a CAST (`xml` in the server's default serialisation, the one the grid
+///   receives, white-space protection entities included; `uniqueidentifier` in upper case;
+///   `decimal` at its scale).
 fn sql_server_text(c: &str, base_type: &str) -> String {
     let t = base_type.trim().to_ascii_lowercase();
     match base_name(&t) {
@@ -1077,7 +1078,6 @@ fn sql_server_text(c: &str, base_type: &str) -> String {
         "money" | "smallmoney" => format!("CONVERT(nvarchar(max), {c}, 2)"),
         "float" => sql_server_float_text(c),
         "real" => sql_server_real_text(c),
-        "xml" => format!("CONVERT(nvarchar(max), {c}, 1)"),
         _ => format!("CAST({c} AS nvarchar(max))"),
     }
 }
@@ -3405,8 +3405,8 @@ mod tests {
         // money / smallmoney: style 2, four decimals and no commas (`1234.5678`).
         assert_eq!(lhs(&contains("m", "1234.5678")), "CONVERT(nvarchar(max), [m], 2)");
         assert_eq!(lhs(&contains("sm", "0.5")), "CONVERT(nvarchar(max), [sm], 2)");
-        // xml: serialised without the white-space protection rule (CONVERT option 1).
-        assert_eq!(lhs(&contains("x", "hello")), "CONVERT(nvarchar(max), [x], 1)");
+        // xml: the server's default serialisation, the text the grid receives.
+        assert_eq!(lhs(&contains("x", "hello")), "CAST([x] AS nvarchar(max))");
         // uniqueidentifier: SQL Server's own text, upper case like the grid.
         assert_eq!(lhs(&contains("g", "AB")), "CAST([g] AS nvarchar(max))");
         // smalldatetime: `yyyy-mm-dd hh:mi:ss` (style 120), no milliseconds; datetime 121.
