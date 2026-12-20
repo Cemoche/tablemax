@@ -669,9 +669,11 @@ test("open_diagram_needs_the_capability_and_a_schema", () => {
   const DIAGRAMS: Capabilities = { ...sqlCapabilities("postgres"), diagrams: true };
   expect(t.openDiagram).toBe("Open ER Diagram");
   const offered = (w: Workspace | null) => visibleActions(ctx(w)).some((a) => a.id === "diagram.open");
-  // Off until the connection says it draws diagrams (the experimental flag, a SQL driver).
-  expect(offered(ws())).toBe(false);
-  expect(offered(ws({ capabilities: sqlCapabilities("postgres") }))).toBe(false);
+  // Offered where the connection draws diagrams (a SQL driver that has a schema graph reader, no flag since #349).
+  const NO_DIAGRAMS: Capabilities = { ...sqlCapabilities("postgres"), diagrams: false };
+  expect(offered(ws({ capabilities: NO_DIAGRAMS }))).toBe(false);
+  expect(offered(ws({ capabilities: sqlCapabilities("sqlServer") }))).toBe(false);
+  expect(offered(ws({ capabilities: sqlCapabilities("postgres") }))).toBe(true);
   expect(offered(ws({ dialect: null, kind: "mongoDb", capabilities: documentCapabilities }))).toBe(false);
   expect(offered(ws({ dialect: null, kind: "redis", capabilities: keyValueCapabilities }))).toBe(false);
   expect(offered(null)).toBe(false);
@@ -717,7 +719,7 @@ test("show_table_in_diagram_on_a_table_tab", () => {
   const offered = (w: Workspace) => visibleActions(ctx(w)).some((a) => a.id === "diagram.showTable");
   // A table tab, on a connection that draws diagrams; not a query tab, not without the capability.
   expect(offered(withTable())).toBe(true);
-  expect(offered(withTable({ capabilities: sqlCapabilities("postgres") }))).toBe(false);
+  expect(offered(withTable({ capabilities: { ...sqlCapabilities("postgres"), diagrams: false } }))).toBe(false);
   expect(offered(ws({ capabilities: DIAGRAMS }))).toBe(false);
   expect(offered(withTable({ status: "disconnected" }))).toBe(false);
   expect(isKeymapActionId("diagram.showTable")).toBe(false);

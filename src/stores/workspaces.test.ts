@@ -1497,14 +1497,18 @@ test("a workspace closed while reconnecting closes the backend one when it arriv
   expect(useWorkspaces.getState().workspaces).toHaveLength(0);
 });
 
-test("capability mirrors: no diagrams before the connection says so (experimental flag)", () => {
-  // Rust turns `diagrams` on only with TABLEMAX_EXPERIMENTAL=diagrams (`diagrams_on`).
-  expect(sqlCapabilities("postgres").diagrams).toBe(false);
-  expect(sqlCapabilities("sqlite").diagrams).toBe(false);
+test("sql_capabilities_offer_diagrams: the SQL engines that draw them offer them at once, without any flag (#349)", () => {
+  // `driver::capabilities` (the schema graph readers): PostgreSQL, MySQL, MariaDB, SQLite.
+  expect(sqlCapabilities("postgres").diagrams).toBe(true);
+  expect(sqlCapabilities("mySql").diagrams).toBe(true);
+  expect(sqlCapabilities("sqlite").diagrams).toBe(true);
+  expect(sqlCapabilities("sqlServer").diagrams).toBe(false);
+  expect(sqlCapabilities("clickHouse").diagrams).toBe(false);
   expect(documentCapabilities.diagrams).toBe(false);
   expect(keyValueCapabilities.diagrams).toBe(false);
-  expect(capabilitiesOf({ dialect: "mySql", capabilities: undefined }).diagrams).toBe(false);
-  expect(capabilitiesOf({ dialect: "mySql", capabilities: { ...PG_CAPS, diagrams: true } }).diagrams).toBe(true);
+  // A restored workspace, before its connection reports: by its dialect.
+  expect(capabilitiesOf({ dialect: "mySql", capabilities: undefined }).diagrams).toBe(true);
+  expect(capabilitiesOf({ dialect: "mySql", capabilities: { ...PG_CAPS, diagrams: false } }).diagrams).toBe(false);
 });
 
 test("sql_server_capabilities_and_dbo_default", async () => {
@@ -1512,6 +1516,7 @@ test("sql_server_capabilities_and_dbo_default", async () => {
   // with every capability another plan added switched off; rows editable (Task 13).
   expect(sqlCapabilities("sqlServer")).toEqual({
     ...sqlCapabilities("postgres"),
+    diagrams: false,
     structureEditing: false,
     boards: false,
     users: false,
@@ -1791,6 +1796,7 @@ test("reconnect_on_another_database_closes_diagram_tabs", async () => {
   expect(ws()).toMatchObject({ activeTabId: "t2", mru: ["t2"] });
   // On its own database the tab stays, whatever the connection now offers (the tab says so itself).
   restore({ tabs: [{ id: "d1", kind: "diagram", title: "Diagram: audit", schema: "audit" }], activeTabId: "d1", mru: ["d1"] });
+  vi.mocked(ipc.workspaceOpen).mockResolvedValue(info({ capabilities: { ...PG_CAPS, diagrams: false } }));
   await useWorkspaces.getState().openWorkspace("c1");
   expect(ws().tabs.map((t) => t.id)).toEqual(["d1"]);
   expect(capabilitiesOf(ws()).diagrams).toBe(false);

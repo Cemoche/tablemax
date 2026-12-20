@@ -31,7 +31,9 @@ the list below.
 
 - Redis, SQL Server and ClickHouse connections (experimental engines). MongoDB (read only)
   is in the default build since #76.
-- ER diagrams.
+- ER diagrams (step 1) are in the default build since #349: the version PR of the next release
+  announces them (read the limits in the README's Diagrams section first). Not wired: views,
+  several schemas in one diagram, editing from the diagram, MongoDB.
 - Metrics boards.
 - The process list.
 - Users and privileges.

@@ -10,6 +10,7 @@ import { strings } from "../lib/strings";
 import type { StructureOutcome } from "../lib/types";
 import { tableInfo } from "../test/tableInfo";
 import { useGridViews } from "./gridViews";
+import { useCatalog } from "./catalog";
 import { guardPending, usePendingChanges } from "./pendingChanges";
 import { windowCloseTotals } from "./session";
 import { type Workspace, useWorkspaces } from "./workspaces";
@@ -171,6 +172,9 @@ test("the palette offers Discard and Preview for a structure draft", () => {
     pickSchema: vi.fn(),
     pickDatabase: vi.fn(),
   });
+  // ER diagrams are offered on a table tab since #349: "Show Table in Diagram" reads the catalog
+  // store, which earlier tests of this file filled through the mocked ipc (entries with no catalog).
+  useCatalog.setState({ catalogs: {} });
   const ids = () => visibleActions(ctx()).map((a) => a.id);
   expect(ids()).not.toContain("grid.discard");
   draft();

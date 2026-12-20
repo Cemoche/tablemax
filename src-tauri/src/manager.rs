@@ -1119,15 +1119,8 @@ fn counted(cfg: &ConnectionConfig) -> bool {
 fn workspace_capabilities(cfg: &ConnectionConfig) -> Capabilities {
     Capabilities {
         throughput: counted(cfg),
-        diagrams: diagrams_on(cfg.kind, std::env::var(flags::ENV_VAR).ok().as_deref()),
         ..driver::capabilities(cfg.kind)
     }
-}
-
-/// Whether a workspace of `kind` offers ER diagrams: its driver draws them and, while they
-/// are being built, `experimental` (the `TABLEMAX_EXPERIMENTAL` value) names `diagrams`.
-fn diagrams_on(kind: DriverKind, experimental: Option<&str>) -> bool {
-    driver::capabilities(kind).diagrams && flags::experimental_in(experimental, "diagrams")
 }
 
 fn connect_params(
@@ -13358,8 +13351,6 @@ mod tests {
             caps,
             Capabilities {
                 throughput: false,
-                // Decided by the experimental flag (`diagrams_capability_needs_the_flag`).
-                diagrams: caps.diagrams,
                 ..driver::capabilities(DriverKind::Postgres)
             }
         );
@@ -13648,22 +13639,31 @@ mod tests {
         assert_eq!(err.kind, ErrorKind::NotFound);
     }
 
+    /// ER diagrams follow the driver (#349): true for the SQL kinds, false for MongoDB and
+    /// Redis, whatever `TABLEMAX_EXPERIMENTAL` says (no experimental flag since the activation).
     #[test]
-    fn diagrams_capability_needs_the_flag() {
+    fn diagrams_on_for_sql_kinds_without_flag() {
         for kind in [
             DriverKind::Postgres,
             DriverKind::MySql,
             DriverKind::MariaDb,
             DriverKind::Sqlite,
         ] {
-            assert!(diagrams_on(kind, Some("diagrams")), "{kind:?}");
-            assert!(diagrams_on(kind, Some("mongodb, diagrams")), "{kind:?}");
-            assert!(!diagrams_on(kind, None), "{kind:?}");
-            assert!(!diagrams_on(kind, Some("mongodb")), "{kind:?}");
+            assert!(
+                workspace_capabilities(&cfg(kind, PasswordMode::None)).diagrams,
+                "{kind:?}"
+            );
+            assert_eq!(
+                workspace_capabilities(&cfg(kind, PasswordMode::None)).diagrams,
+                driver::capabilities(kind).diagrams
+            );
         }
-        assert!(!diagrams_on(DriverKind::MongoDb, Some("diagrams,mongodb")));
-        assert!(!diagrams_on(DriverKind::MongoDb, None));
-        assert!(!diagrams_on(DriverKind::Redis, Some("diagrams")));
+        for kind in [DriverKind::MongoDb, DriverKind::Redis] {
+            assert!(
+                !workspace_capabilities(&cfg(kind, PasswordMode::None)).diagrams,
+                "{kind:?}"
+            );
+        }
     }
 
     /// A session of neither SQL family: keys or documents, whatever the trait defaults

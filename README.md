@@ -837,9 +837,8 @@ or replace), other encodings, and MongoDB.
 ## Diagrams
 
 TableMax draws the tables of a schema and their foreign keys as an ER diagram, on PostgreSQL,
-MySQL, MariaDB and SQLite (not MongoDB: no entry is offered there). **Experimental until the
-manual check of `docs/notes/er-diagrams-01-manual-check.md` is done:** start TableMax with
-`TABLEMAX_EXPERIMENTAL=diagrams` to see it.
+MySQL, MariaDB and SQLite (not MongoDB: no entry is offered there). It is in every build; the
+manual check is `docs/notes/er-diagrams-01-manual-check.md`.
 
 **Opening.** `Ctrl+P`, **Open ER Diagram** (the current schema of the workspace), or the menu of a
 table in the sidebar, **Show in Diagram** (also **Show Table in Diagram** in the palette, on a

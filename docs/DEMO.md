@@ -85,8 +85,7 @@ the procedure `orders_of`) and adds **Demo · SQL Server** (login `sa`, password
    background), and the results come in **Data** and **Message** tabs. `Ctrl+S` saves the
    query by name: it is listed in the sidebar under **Queries**. `Ctrl+Shift+H` opens
    **History** in the sidebar; a click opens a past statement in a new SQL tab.
-10. **ER diagram.** Connect **Demo · Postgres 16** (password `tablemax`; it is behind
-    `TABLEMAX_EXPERIMENTAL=diagrams` for now), press `Ctrl+P`, type `diagram` and choose **Open ER
+10. **ER diagram.** Connect **Demo · Postgres 16** (password `tablemax`), press `Ctrl+P`, type `diagram` and choose **Open ER
     Diagram**: the five tables of `shop` appear with their keys and crow's foot links
     (`order_items` references `orders` and `products`, `orders` references `customers`). Drag
     `orders` somewhere else: the links follow and the places are kept for next time. Click

@@ -528,6 +528,15 @@ const GRID_EDITING: Record<Dialect, boolean> = {
   clickHouse: false,
 };
 
+/** ER diagrams per dialect (mirror of `driver::capabilities`: the schema graph readers; no flag since #349). */
+const DIAGRAMS: Record<Dialect, boolean> = {
+  postgres: true,
+  mySql: true,
+  sqlite: true,
+  sqlServer: false,
+  clickHouse: false,
+};
+
 /** Dialects whose connection moves to another database of the server (the others use the schema). */
 const SWITCHES_DATABASE: Record<Dialect, boolean> = {
   postgres: true,
@@ -586,8 +595,7 @@ export function sqlCapabilities(dialect: Dialect): Capabilities {
     throughput: dialect !== "sqlite",
     structureEditing: STRUCTURE_EDITING[dialect],
     boards: false,
-    // Only the backend knows the experimental flag: off until the connection reports it.
-    diagrams: false,
+    diagrams: DIAGRAMS[dialect],
     // Off until the Users and Privileges dialog is complete (user management étape 1).
     users: false,
     processes: false,

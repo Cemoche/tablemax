@@ -15,13 +15,12 @@ the SSH tunnel user `tunnel`, password `tunnel-pass`).
 
 ```bash
 bash scripts/test-dbs.sh up                             # PostgreSQL 54321, MySQL 33061, MariaDB 33062, the test sshd 2222
-TABLEMAX_EXPERIMENTAL=diagrams pnpm tauri dev           # once, then close the window (creates app.db)
+pnpm tauri dev                                          # once, then close the window (creates app.db)
 pnpm demo:db                                            # the "shop" data and the Demo connections
-TABLEMAX_EXPERIMENTAL=diagrams pnpm tauri dev
+pnpm tauri dev
 ```
 
-(The draft pull request removes the flag: then run the same without `TABLEMAX_EXPERIMENTAL`.)
-The demo databases hold five tables (`customers`, `products`, `orders`, `order_items`,
+(This branch has no experimental flag: diagrams are in every build.) The demo databases hold five tables (`customers`, `products`, `orders`, `order_items`,
 `edge_cases`) with three foreign keys: `orders` → `customers`, `order_items` → `orders` and
 `products`.
 
@@ -67,8 +66,8 @@ Remove it with `DROP DATABASE er1500`.
 
 | | Step | Expected | Automated |
 |---|---|---|---|
-| [ ] | Start WITHOUT `TABLEMAX_EXPERIMENTAL`, connect **Demo · Postgres 16**, `Ctrl+P`, type `diagram` | No diagram action; the table menu in the sidebar has no "Show in Diagram" (before the flag removal only) | `diagrams_capability_needs_the_flag` |
-| [ ] | Start with `TABLEMAX_EXPERIMENTAL=diagrams`, same steps | **Open ER Diagram** is listed; right-click a table in the sidebar: **Show in Diagram** | palette and sidebar tests |
+| [ ] | Start WITHOUT `TABLEMAX_EXPERIMENTAL` (check with `env \| grep TABLEMAX_`), connect **Demo · Postgres 16**, `Ctrl+P`, type `diagram` | **Open ER Diagram** is listed; right-click a table in the sidebar: **Show in Diagram** | `diagrams_on_for_sql_kinds_without_flag`, `sql_capabilities_offer_diagrams`, palette and sidebar tests |
+| [ ] | Start with `TABLEMAX_EXPERIMENTAL=diagrams` anyway | Nothing changes: the name is unknown and ignored | same |
 | [ ] | Connect **Demo · MongoDB** | No diagram entry anywhere: not in the palette, not in the table menu | `capabilities` fixture (`diagrams` false for MongoDB) |
 | [ ] | A disconnected workspace (restored session) | No call is made until it is reconnected; the tab says nothing is available rather than failing | `DiagramTab.test.tsx` |
 
@@ -217,7 +216,7 @@ Start Orca (`orca`), then TableMax.
 
 | | Step | Expected | Automated |
 |---|---|---|---|
-| [ ] | `pnpm build:app`, install the `.deb` (or run the AppImage) from `src-tauri/target/release/bundle/`, start it WITHOUT `TABLEMAX_EXPERIMENTAL` if the flag is already removed (else with `diagrams`) | The app starts | n/a |
+| [ ] | `pnpm build:app`, install the `.deb` (or run the AppImage) from `src-tauri/target/release/bundle/`, start it WITHOUT `TABLEMAX_EXPERIMENTAL` | The app starts | n/a |
 | [ ] | Connect **Demo · Postgres 16**, open the diagram of `er400` | The layout is computed ("Laying out…" then the picture): the worker starts under the production CSP (`default-src 'self'`, no `blob:`); in the app's console there is no "Refused to create a worker" message (open it with `Ctrl+Shift+I` if the build allows, else note "console not available") | `runLayout.test.ts` (the fallback only: the worker under the CSP is what this line checks) |
 | [ ] | Export PNG and SVG from the installed app | Same as in section 11 | same |
 | [ ] | Restore: quit with a diagram tab open, start the app, reconnect | The tab comes back and reads again | session tests |

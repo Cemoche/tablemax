@@ -815,7 +815,7 @@ export interface Capabilities {
   structureEditing: boolean;
   /** Metrics boards (off everywhere until the feature ships). */
   boards: boolean;
-  /** ER diagrams (`schema_graph`): SQL drivers, while `TABLEMAX_EXPERIMENTAL=diagrams` is set. */
+  /** ER diagrams (`schema_graph`): PostgreSQL, MySQL, MariaDB and SQLite (no flag since #349). */
   diagrams: boolean;
   /** Users and privileges can be read (`users_list`, `user_detail`); off until its dialog is complete. */
   users: boolean;

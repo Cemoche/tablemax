@@ -60,10 +60,10 @@ Diagram), #712, #726 (keyboard and announcements), #805, #836 (performance), #87
   carries all the information as text. The stable keys are the area's own, not entries of the
   shortcut registry. Checked by the tests with the DOM only: Orca is part of the manual check.
 - **MongoDB**: no entry (`diagrams` false); inferred relations are step 4.
-- **Flag**: until the draft pull request is merged the feature is behind
-  `TABLEMAX_EXPERIMENTAL=diagrams`; `ensure_diagrams_enabled` of the commands `schema_graph` and
-  `diagram_export_save`, `diagrams_on` of the manager and the `diagrams: false` of the frontend's
-  default capabilities go with it.
+- **Flag**: gone with the draft pull request (#349): `ensure_diagrams_enabled` of the commands
+  `schema_graph` and `diagram_export_save` and `diagrams_on` of the manager are removed, the
+  frontend's `sqlCapabilities` says `diagrams` per dialect like the Rust side;
+  `TABLEMAX_EXPERIMENTAL=diagrams` is an unknown name, ignored.
 
 ## Open issues about the step
 
