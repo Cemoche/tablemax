@@ -105,11 +105,15 @@
 //!   position, because it is also the scalar `format('{}', x)`;
 //! - **any** name that is not in [`LOCAL_TABLE_FUNCTIONS`] in a table position is a
 //!   `Write`: a table function this list does not know (a newer server's) fails closed.
-//!   A table position is the place after `FROM` (not `IS DISTINCT FROM`, `WITH FILL
-//!   FROM` or `EXTRACT(… FROM …)`), after `JOIN` (not `ARRAY JOIN`), after a `,` of a
-//!   `FROM` list, after `DESCRIBE` / `DESC` [`TABLE`], after the `ELSE` of
-//!   `viewIfPermitted(…)` (also a `CASE … ELSE` at that level: closed), for the whole
-//!   qualified name.
+//!   A table position is the place after `FROM` (not the end of `a IS [NOT] DISTINCT
+//!   FROM` after an operand, of `WITH FILL FROM` in an `ORDER BY` of the same level, nor
+//!   `EXTRACT(… FROM …)`: `SELECT 1 AS distinct FROM f()` is one, #624), after `JOIN`
+//!   (`ARRAY JOIN` too, and `IN`: 25.8 refuses a table function there, a newer server
+//!   might not, so `x IN tuple(1, 2)` and `ARRAY JOIN range(3)` cost a confirmation),
+//!   right inside parentheses opened in a table position (`FROM (f(1))`, but not the
+//!   list of `IN (…)`), after a `,` of a `FROM` list (also inside such parentheses),
+//!   after `DESCRIBE` / `DESC` [`TABLE`], after the `ELSE` of `viewIfPermitted(…)` (also
+//!   a `CASE … ELSE` at that level: closed), for the whole qualified name.
 //!
 //! Dictionaries are reads: `dictGet…` and `joinGet` read objects whose source their
 //! owner chose (`CREATE DICTIONARY`), like a table with a `URL` or `MySQL` engine; the
@@ -125,13 +129,18 @@
 //! parallel replicas reach other servers), so: a `SETTINGS` clause is a read only when
 //! every name it sets is in [`HARMLESS_SETTINGS`] (limits, threads, timeouts, join and
 //! read-order choices, `DESCRIBE` columns: the same rows or fewer, or an error), written
-//! unquoted, each set to a number, a string, `true`, `false`, `NULL` or `DEFAULT`. Any
-//! other name (unknown, quoted, compound) is a `Write`. `SHOW [CHANGED] SETTINGS LIKE
+//! unquoted, each set to a number, a string, `true`, `false`, `NULL` or `DEFAULT`; a
+//! `max_…` limit only to a number of at least 1 (#624: `0` lifts it, `DEFAULT` may, and
+//! the other literals may convert to 0). Any other name (unknown, quoted, compound) is a
+//! `Write`. A large limit still raises the one a profile set, within the profile's
+//! constraints: more work for the server, never another kind of work. `SHOW [CHANGED] SETTINGS LIKE
 //! '…'` is a statement, not a clause, and a `SETTINGS` followed by a clause word (`FROM`,
 //! `AS`…) is a column (`SELECT Settings FROM system.processes`).
 //!
 //! # Limits
 //!
+//! - A text longer than [`MAX_READ_BYTES`] is a `Write` without being read (#624): the
+//!   classifier runs on the async runtime.
 //! - User-defined functions (SQL and executable) are reads, as for the other engines
 //!   ([`side_effects`]): an executable UDF runs a program on the server.
 //! - Tables whose engine reaches outside (`URL`, `S3`, `MySQL`…; dictionaries with such
@@ -198,6 +207,13 @@ const READINGS: [Reading; 4] = [
 /// Deepest nesting of parentheses a read may have (25.8's default `max_parser_depth` is
 /// 1000; nobody writes 256 by hand).
 const MAX_DEPTH: usize = 256;
+
+/// Longest text read as a possible read (#624): the classifier runs on the async runtime,
+/// once per statement before a batch and once more when it is sent, and reads a text four
+/// ways; a debug build took 1.3 s for a 5 MiB `SELECT` and 4 to 10 s for adversarial
+/// shapes. A longer statement is a `Write` (a confirmation on a protected connection),
+/// never read. A quarter of a MiB is far beyond a statement typed or pasted by hand.
+pub const MAX_READ_BYTES: usize = 256 * 1024;
 
 /// Longest quoted name kept as a possible function or setting name.
 const MAX_NAME_BYTES: usize = 128;
@@ -900,6 +916,47 @@ struct Frame {
     from_list: bool,
     /// The arguments of `viewIfPermitted(SELECT … ELSE f(…))`: a table follows `ELSE`.
     view_if_permitted: bool,
+    /// Parentheses opened in a table position (`FROM (f(1))`): a name called right after
+    /// the `(` is in a table position too.
+    table: bool,
+    /// After `ORDER BY` at this level (until a word of [`END_OF_FROM_LIST`]): the only
+    /// place where `WITH FILL FROM` is not followed by a table.
+    order_by: bool,
+}
+
+/// Words that cannot end the operand before `IS [NOT] DISTINCT FROM` (a keyword there
+/// makes `is` and `distinct` names: `SELECT a AS is distinct FROM f()`).
+const NOT_AN_OPERAND: &[&str] = &["BY", "CASE", "DISTINCT", "INTERVAL", "SELECT", "TOP"];
+
+/// Whether `t` may end an operand: a literal, a name that is not a keyword, a closing
+/// parenthesis or bracket, a query parameter.
+fn ends_operand(t: Option<&Tok>) -> bool {
+    match t.map(|t| &t.kind) {
+        Some(
+            Kind::Num | Kind::Str | Kind::Name(_) | Kind::Param | Kind::Close | Kind::Punct(b']'),
+        ) => true,
+        Some(Kind::Word(w)) => !listed(CLAUSE_WORDS, w) && !listed(NOT_AN_OPERAND, w),
+        _ => false,
+    }
+}
+
+/// Whether the `FROM` at `toks[i]` ends an operator rather than starting a table list:
+/// `a IS [NOT] DISTINCT FROM b` after an operand, `ORDER BY a WITH FILL FROM b` after an
+/// `ORDER BY` of the same level. Any other `FROM` (`SELECT 1 AS distinct FROM f()`, `SELECT
+/// with fill FROM f()`) is followed by tables (#624).
+fn from_is_operator(toks: &[Tok], i: usize, frame: Frame) -> bool {
+    let at = |k: usize| i.checked_sub(k).and_then(|p| toks.get(p));
+    if is_word(at(1), &["DISTINCT"]) {
+        let is = if is_word(at(2), &["IS"]) {
+            2
+        } else if is_word(at(2), &["NOT"]) && is_word(at(3), &["IS"]) {
+            3
+        } else {
+            return false;
+        };
+        return ends_operand(at(is + 1));
+    }
+    is_word(at(1), &["FILL"]) && is_word(at(2), &["WITH"]) && frame.order_by
 }
 
 /// True when the name ending at `toks[k]` (with its qualifiers before it) is where a
@@ -916,9 +973,12 @@ fn table_position(toks: &[Tok], k: usize, frame: Frame) -> bool {
     let before = s.checked_sub(2).map(|p| &toks[p]);
     match &prev.kind {
         Kind::Word(w) if w.eq_ignore_ascii_case("FROM") => {
-            frame.query && !is_word(before, &["DISTINCT", "FILL"])
+            frame.query && !from_is_operator(toks, s - 1, frame)
         }
-        Kind::Word(w) if w.eq_ignore_ascii_case("JOIN") => !is_word(before, &["ARRAY"]),
+        // `ARRAY JOIN f()` and `x IN f()`: 25.8 refuses a table function there, a newer
+        // server might not (#624).
+        Kind::Word(w) if w.eq_ignore_ascii_case("JOIN") || w.eq_ignore_ascii_case("IN") => true,
+        Kind::Open => frame.table,
         Kind::Word(w) if w.eq_ignore_ascii_case("DESCRIBE") || w.eq_ignore_ascii_case("DESC") => {
             true
         }
@@ -966,9 +1026,29 @@ fn literal_at(toks: &[Tok], j: usize) -> Option<usize> {
     }
 }
 
+/// A value a `max_…` setting of a read may be set to, starting at `toks[j]`: a number of
+/// at least 1, possibly after a `+` (the index after it). `0` lifts the limit (unlimited),
+/// `DEFAULT` may too (the default of `max_memory_usage` is 0), and a string, a boolean, a
+/// fraction or a negative number may convert to 0 (#624). A large number still raises a
+/// limit as far as the profile's constraints allow (see Settings in the module docs).
+fn limit_at(sql: &str, toks: &[Tok], j: usize) -> Option<usize> {
+    let j = j + usize::from(toks.get(j).map(|t| &t.kind) == Some(&Kind::Punct(b'+')));
+    let t = toks.get(j).filter(|t| t.kind == Kind::Num)?;
+    let digits: String = sql[t.start..t.end].chars().filter(|&c| c != '_').collect();
+    let lower = digits.to_ascii_lowercase();
+    let at_least_one = if let Some(hex) = lower.strip_prefix("0x") {
+        hex.bytes().any(|c| c != b'0')
+    } else if let Some(bin) = lower.strip_prefix("0b") {
+        bin.bytes().any(|c| c != b'0')
+    } else {
+        lower.parse::<f64>().is_ok_and(|v| v >= 1.0)
+    };
+    at_least_one.then_some(j + 1)
+}
+
 /// Whether the `SETTINGS` at `toks[i]` may be part of a read (see Settings in the module
 /// docs).
-fn settings_allowed(toks: &[Tok], i: usize) -> bool {
+fn settings_allowed(sql: &str, toks: &[Tok], i: usize) -> bool {
     let next = toks.get(i + 1);
     let pair_follows = is_name(next)
         && matches!(
@@ -992,7 +1072,12 @@ fn settings_allowed(toks: &[Tok], i: usize) -> bool {
         if !harmless || toks.get(j + 1).map(|t| &t.kind) != Some(&Kind::Punct(b'=')) {
             return false;
         }
-        let Some(after) = literal_at(toks, j + 2) else {
+        let after = if word(toks.get(j)).is_some_and(|w| w.starts_with("max_")) {
+            limit_at(sql, toks, j + 2)
+        } else {
+            literal_at(toks, j + 2)
+        };
+        let Some(after) = after else {
             return false;
         };
         if toks.get(after).map(|t| &t.kind) != Some(&Kind::Punct(b',')) {
@@ -1040,7 +1125,7 @@ fn explain_is_read(rest: &[Tok]) -> bool {
 }
 
 /// Whether one reading's tokens are a read (rules 2 to 4 of the module docs).
-fn is_read(toks: &[Tok], work: &mut u64) -> bool {
+fn is_read(sql: &str, toks: &[Tok], work: &mut u64) -> bool {
     let end = toks
         .iter()
         .position(|t| t.kind == Kind::Semi)
@@ -1069,6 +1154,8 @@ fn is_read(toks: &[Tok], work: &mut u64) -> bool {
         query: true,
         from_list: false,
         view_if_permitted: false,
+        table: false,
+        order_by: false,
     }];
     for (i, t) in body.iter().enumerate() {
         *work += 1;
@@ -1087,10 +1174,18 @@ fn is_read(toks: &[Tok], work: &mut u64) -> bool {
                     return false;
                 }
                 let subquery = is_word(body.get(i + 1), &["SELECT", "WITH"]);
+                // `FROM (f(1))`, `FROM (t, f(1))`: tables inside (`call` is true there too:
+                // `FROM` is a word). Not `x IN (f(1), 2)`, a list of values. A real call's
+                // `(` follows a name, never a table position.
+                let table = !subquery
+                    && !is_word(body.get(i.wrapping_sub(1)), &["IN"])
+                    && table_position(body, i, frame);
                 stack.push(Frame {
                     query: subquery || !call,
-                    from_list: false,
+                    from_list: table,
                     view_if_permitted: call && is_word(body.get(i - 1), &["viewIfPermitted"]),
+                    table,
+                    order_by: false,
                 });
             }
             Kind::Close => {
@@ -1105,7 +1200,7 @@ fn is_read(toks: &[Tok], work: &mut u64) -> bool {
                     "INSERT" | "INTO" | "INFILE" | "OUTFILE" => return false,
                     "PARALLEL" if is_word(body.get(i + 1), &["WITH"]) => return false,
                     "EXPLAIN" if i > 0 => return false,
-                    "SETTINGS" if !settings_allowed(body, i) => return false,
+                    "SETTINGS" if !settings_allowed(sql, body, i) => return false,
                     "APPLY" => {
                         let f = if body.get(i + 1).map(|t| &t.kind) == Some(&Kind::Open) {
                             i + 2
@@ -1123,15 +1218,18 @@ fn is_read(toks: &[Tok], work: &mut u64) -> bool {
                     _ => {}
                 }
                 let top = stack.last_mut().expect("the statement's frame");
-                if w == "FROM"
-                    && top.query
-                    && !is_word(body.get(i.wrapping_sub(1)), &["DISTINCT", "FILL"])
-                {
+                if w == "FROM" && top.query && !from_is_operator(body, i, *top) {
                     top.from_list = true;
                 } else if w == "JOIN" {
                     top.from_list = !is_word(body.get(i.wrapping_sub(1)), &["ARRAY"]);
                 } else if END_OF_FROM_LIST.contains(&w.as_str()) {
                     top.from_list = false;
+                }
+                if END_OF_FROM_LIST.contains(&w.as_str()) {
+                    top.order_by = false;
+                }
+                if w == "BY" && is_word(body.get(i.wrapping_sub(1)), &["ORDER"]) {
+                    top.order_by = true;
                 }
             }
             _ => {}
@@ -1147,7 +1245,7 @@ fn classify_counting(sql: &str, work: &mut u64) -> StatementClass {
     }
     for reading in READINGS {
         let lexed = lex(sql, reading, work);
-        if !lexed.complete || !is_read(&params(lexed.toks, work), work) {
+        if !lexed.complete || !is_read(sql, &params(lexed.toks, work), work) {
             return StatementClass::Write;
         }
     }
@@ -1155,8 +1253,11 @@ fn classify_counting(sql: &str, work: &mut u64) -> StatementClass {
 }
 
 /// The class of one ClickHouse statement (see the module docs): `Read` only when it is
-/// certain.
+/// certain. A text over [`MAX_READ_BYTES`] is a `Write` without being read.
 pub(super) fn classify(sql: &str) -> StatementClass {
+    if sql.len() > MAX_READ_BYTES {
+        return StatementClass::Write;
+    }
     classify_counting(sql, &mut 0)
 }
 
@@ -1410,7 +1511,7 @@ mod tests {
                 "(WITH 1 AS x SELECT x)",
                 "SELECT count() FROM t SAMPLE 1/10 FINAL",
                 "SELECT a, b FROM t ARRAY JOIN arr AS a, arrayEnumerate(arr) AS b",
-                "SELECT * FROM t LEFT ARRAY JOIN range(3) AS r",
+                "SELECT * FROM t LEFT ARRAY JOIN arr AS r",
                 "SELECT * FROM t1 GLOBAL ANY LEFT JOIN t2 USING (id)",
                 "SELECT * FROM t1 JOIN t2 ON t1.id = t2.id, t3",
                 "SELECT * FROM t WHERE x IN (SELECT y FROM u)",
@@ -1606,6 +1707,74 @@ mod tests {
         assert_eq!(classify(&format!("SELECT `{long}` FROM t")), Read);
     }
 
+    /// #624: a `FROM` is followed by tables unless it ends `IS [NOT] DISTINCT FROM` after an
+    /// operand or `WITH FILL FROM` in an `ORDER BY`; `IN f()`, `ARRAY JOIN f()` and
+    /// `FROM (f())` are table positions (a newer server's table function fails closed).
+    #[test]
+    fn table_positions_behind_aliases_and_parentheses() {
+        check(
+            &[
+                "SELECT x IS DISTINCT FROM y FROM t",
+                "SELECT x IS NOT DISTINCT FROM toUInt8(1) FROM t",
+                "SELECT (x) IS DISTINCT FROM someFunction(1), 2 FROM t",
+                "SELECT 'a' is not distinct from lower(s) FROM t",
+                "SELECT n FROM t ORDER BY n WITH FILL FROM toUInt64(0) TO 20",
+                "SELECT n FROM t ORDER BY n DESC WITH FILL FROM someFunction(9) TO 0 STEP -1",
+                "SELECT 1 AS distinct FROM numbers(1)",
+                "SELECT 1 AS fill FROM t, numbers(2)",
+                "SELECT * FROM (numbers(3))",
+                "SELECT * FROM (t)",
+                "SELECT * FROM (SELECT lower('a'))",
+                "SELECT 1 IN (1, 2), 1 IN (lower('a'), 'b'), 1 IN (SELECT 1)",
+                "SELECT 1 IN numbers(2)",
+                "SELECT a, b FROM t ARRAY JOIN arr AS a, arrayEnumerate(arr) AS b",
+            ],
+            Read,
+        );
+        check(
+            &[
+                "SELECT x AS distinct FROM newtf()",
+                "SELECT x AS fill FROM newtf()",
+                "SELECT x distinct FROM newtf()",
+                "SELECT x AS is distinct FROM newtf()",
+                "SELECT is distinct FROM newtf()",
+                "SELECT is not distinct FROM newtf()",
+                "SELECT DISTINCT is distinct FROM newtf()",
+                "SELECT with fill FROM newtf()",
+                "SELECT x with fill FROM newtf()",
+                "SELECT x AS with fill FROM newtf()",
+                "SELECT x FROM t ORDER BY x LIMIT 1 WITH FILL FROM newtf()",
+                "SELECT 1 AS distinct FROM t, newtf()",
+                "SELECT 1 IN newtf(1)",
+                "SELECT 1 NOT IN newtf(1)",
+                "SELECT 1 GLOBAL IN newtf(1)",
+                "SELECT 1 GLOBAL NOT IN db.newtf(1)",
+                "SELECT 1 IN url('http://h/', CSV, 'a UInt8')",
+                "SELECT * FROM (newtf(1))",
+                "SELECT * FROM ((newtf(1)))",
+                "SELECT * FROM t, (newtf(1))",
+                "SELECT * FROM (t, newtf(1))",
+                "SELECT * FROM t JOIN (newtf(1)) USING (id)",
+                "DESCRIBE (newtf(1))",
+                "SELECT * FROM t ARRAY JOIN newtf()",
+                "SELECT * FROM t LEFT ARRAY JOIN newtf() AS x",
+                // A scalar there costs a confirmation (the name could be a table function).
+                "SELECT * FROM t LEFT ARRAY JOIN range(3) AS r",
+            ],
+            Write,
+        );
+    }
+
+    /// #624: a statement over the cap is a write without being read.
+    #[test]
+    fn long_statements_are_writes() {
+        let padded = |n: usize| format!("SELECT '{}'", "x".repeat(n - 9));
+        assert_eq!(padded(MAX_READ_BYTES).len(), MAX_READ_BYTES);
+        assert_eq!(classify(&padded(MAX_READ_BYTES)), Read);
+        assert_eq!(classify(&padded(MAX_READ_BYTES + 1)), Write);
+        assert_eq!(classify(&"(".repeat(64 * MAX_READ_BYTES)), Write);
+    }
+
     #[test]
     fn scalar_functions_with_outside_reach() {
         check(
@@ -1640,7 +1809,6 @@ mod tests {
                 "SELECT 1 SETTINGS max_threads = 1",
                 "SELECT 1 SETTINGS max_threads = 1, max_execution_time = 10",
                 "SELECT * FROM t SETTINGS join_algorithm = 'hash', join_use_nulls = true",
-                "SELECT 1 SETTINGS max_threads = DEFAULT",
                 "SELECT 1 SETTINGS max_result_rows = 10, result_overflow_mode = 'break'",
                 "SELECT 1 SETTINGS limit = 5",
                 "SELECT 1 SETTINGS final = 1",
@@ -1650,6 +1818,9 @@ mod tests {
                 "DESCRIBE t SETTINGS describe_include_subcolumns = 1",
                 "EXPLAIN SELECT 1 SETTINGS max_threads = 1",
                 "SELECT 1 SETTINGS log_comment = 'x', max_threads = +2",
+                "SELECT 1 SETTINGS max_threads = 0x10, max_memory_usage = 1e9",
+                "SELECT 1 SETTINGS max_rows_to_read = 1_000, max_execution_time = 1.5",
+                "SELECT 1 SETTINGS max_threads = 0b1, limit = 0",
             ],
             Read,
         );
@@ -1676,6 +1847,24 @@ mod tests {
                 "SELECT Settings s FROM system.processes",
                 "SHOW SETTINGS readonly = 0",
                 "EXPLAIN PLAN readonly = 0 SELECT 1 SETTINGS readonly = 0",
+                // A `max_…` limit lifted, or a value that may convert to 0 (#624).
+                "SELECT 1 SETTINGS max_memory_usage = 0, max_execution_time = 0",
+                "SELECT 1 SETTINGS max_execution_time = 0",
+                "SELECT 1 SETTINGS max_threads = 1, max_memory_usage = 0",
+                "SELECT 1 SETTINGS max_threads = DEFAULT",
+                "SELECT 1 SETTINGS max_threads = NULL",
+                "SELECT 1 SETTINGS max_threads = false",
+                "SELECT 1 SETTINGS max_threads = true",
+                "SELECT 1 SETTINGS max_result_rows = '0'",
+                "SELECT 1 SETTINGS max_result_rows = '1000'",
+                "SELECT 1 SETTINGS max_rows_to_read = 0.5",
+                "SELECT 1 SETTINGS max_rows_to_read = -1",
+                "SELECT 1 SETTINGS max_rows_to_read = 0x0",
+                "SELECT 1 SETTINGS max_rows_to_read = 0b0",
+                "SELECT 1 SETTINGS max_rows_to_read = 0_0",
+                "SELECT 1 SETTINGS max_rows_to_read = 1e-400",
+                "SELECT 1 SETTINGS max_rows_to_read = +0",
+                "SELECT (SELECT 1 SETTINGS max_memory_usage = 0)",
             ],
             Write,
         );
