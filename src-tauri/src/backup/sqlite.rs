@@ -397,15 +397,29 @@ mod tests {
         assert_eq!(plain_path(Path::new("file:a.db?mode=memory")), Path::new("./file:a.db?mode=memory"));
     }
 
-    /// A scratch file whose name was replaced after SQLite wrote it is not read.
+    /// The scratch file's name cannot stand for another file when it is read. Unix: a name
+    /// replaced after SQLite wrote it is refused. Windows: while held (no delete sharing)
+    /// the name cannot be replaced at all, and the copy into it still completes.
     #[test]
     fn replaced_scratch_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = private_dir(tmp.path());
         let scratch = Scratch::create(&dir).unwrap();
-        std::fs::rename(scratch.path(), dir.join("moved")).unwrap();
-        std::fs::write(scratch.path(), "other").unwrap();
-        assert_eq!(scratch.check().unwrap_err().kind, ErrorKind::Io);
+        let moved = std::fs::rename(scratch.path(), dir.join("moved"));
+        if cfg!(windows) {
+            assert!(moved.is_err(), "a held scratch file was renamed");
+            let db = tmp.path().join("a.db");
+            seed(&db);
+            let (conn, _) = open_source(&db).unwrap();
+            vacuum_into(&conn, scratch.path()).unwrap();
+            drop(conn);
+            scratch.check().unwrap();
+            assert_eq!(count(scratch.path()), 2000);
+        } else {
+            moved.unwrap();
+            std::fs::write(scratch.path(), "other").unwrap();
+            assert_eq!(scratch.check().unwrap_err().kind, ErrorKind::Io);
+        }
     }
 
     /// The part's name swapped for a link to another file before the copy: nothing is
