@@ -3825,6 +3825,30 @@ describe("ClickHouse (experimental, plan ClickHouse step 1, Task 12)", () => {
       else delete (navigator as unknown as Record<string, unknown>).clipboard;
     }
   });
+
+  test("a TLS refusal lowered to Disable moves the port only while it is the previous mode's default (#991)", async () => {
+    const NO_TLS = "The server, or something on the network path, refused an encrypted connection (TLS).";
+    for (const [port, expected] of [
+      [8443, 8123],
+      [9443, 9443],
+    ] as const) {
+      const user = userEvent.setup();
+      vi.mocked(ipc.connectionTest).mockReset();
+      vi.mocked(ipc.connectionTest)
+        .mockRejectedValueOnce({ kind: "tlsUnavailable", message: NO_TLS })
+        .mockResolvedValueOnce("24.3");
+      const view = render(<ConnectionForm connection={{ ...savedCh, port }} clickhouse onConnect={vi.fn()} />);
+      await user.click(screen.getByRole("button", { name: "Test" }));
+      const dialog = await screen.findByRole("dialog", { name: strings.tls.unavailableTitle });
+      await user.click(within(dialog).getByRole("button", { name: strings.tls.connectUnencrypted }));
+      expect(await screen.findByText(/24\.3/)).toBeInTheDocument();
+      expect(sslMode()).toBe("disable");
+      expect(dbPort().value, String(port)).toBe(String(expected));
+      const calls = vi.mocked(ipc.connectionTest).mock.calls;
+      expect(calls[1][0].port, String(port)).toBe(expected);
+      view.unmount();
+    }
+  });
 });
 
 describe("a URL's password never reaches what is saved, whatever the engine (#483)", () => {
