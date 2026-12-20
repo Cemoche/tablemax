@@ -51,10 +51,63 @@ pub fn now_ms() -> i64 {
 
 /// True when `sql` may carry a password: it holds the word IDENTIFIED or PASSWORD (any
 /// case, as a whole word: `CREATE/ALTER USER … IDENTIFIED BY`, `SET PASSWORD`,
-/// PostgreSQL `… PASSWORD '…'`). Such statements are never recorded.
+/// PostgreSQL `… PASSWORD '…'`), or calls (a whole word followed by `(`, any case) one of
+/// ClickHouse's table functions that take credentials as arguments
+/// ([`CREDENTIAL_TABLE_FUNCTIONS`], [`CREDENTIAL_TABLE_FUNCTION_FAMILIES`]). Such
+/// statements are never recorded. Fail-safe: the same text inside a string or a comment
+/// counts too.
 pub fn has_credentials(sql: &str) -> bool {
-    sql.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .any(|w| w.eq_ignore_ascii_case("identified") || w.eq_ignore_ascii_case("password"))
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut rest = sql;
+    while let Some(start) = rest.find(is_word) {
+        let tail = &rest[start..];
+        let len = tail.find(|c: char| !is_word(c)).unwrap_or(tail.len());
+        let (word, after) = tail.split_at(len);
+        if word.eq_ignore_ascii_case("identified") || word.eq_ignore_ascii_case("password") {
+            return true;
+        }
+        if after.trim_start().starts_with('(') && takes_credentials(word) {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+/// ClickHouse table functions whose arguments may hold a password, a key or a connection
+/// string (compared without case), with their `…Cluster` forms.
+pub const CREDENTIAL_TABLE_FUNCTIONS: &[&str] = &[
+    "remote",
+    "remoteSecure",
+    "mysql",
+    "postgresql",
+    "mongodb",
+    "redis",
+    "s3",
+    "s3Cluster",
+    "gcs",
+    "azureBlobStorage",
+    "azureBlobStorageCluster",
+    "url",
+    "urlCluster",
+    "hdfs",
+    "hdfsCluster",
+    "odbc",
+    "jdbc",
+];
+
+/// Prefixes of ClickHouse table function families that take credentials (`icebergS3`,
+/// `deltaLakeCluster`, `hudiCluster`…), compared without case.
+pub const CREDENTIAL_TABLE_FUNCTION_FAMILIES: &[&str] = &["iceberg", "deltaLake", "hudi"];
+
+fn takes_credentials(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    CREDENTIAL_TABLE_FUNCTIONS
+        .iter()
+        .any(|f| f.eq_ignore_ascii_case(word))
+        || CREDENTIAL_TABLE_FUNCTION_FAMILIES
+            .iter()
+            .any(|p| lower.starts_with(&p.to_ascii_lowercase()))
 }
 
 pub fn record(store: &ConnectionStore, e: NewHistoryEntry) -> AppResult<()> {
@@ -248,5 +301,47 @@ mod tests {
         assert_eq!(rows(&store), 0, "the first insert was rolled back");
         record_many(&store, vec![entry("select 1"), entry("select 2")], false).unwrap();
         assert_eq!(rows(&store), 2);
+    }
+
+    /// ClickHouse table functions take credentials as plain arguments: a call to one is
+    /// never recorded; the same word as a column or a table name is.
+    #[test]
+    fn has_credentials_clickhouse_table_functions() {
+        for sql in [
+            "SELECT * FROM s3('https://bucket.example.com/f.csv', 'KEY', 'SECRET')",
+            "SELECT * FROM S3 ('https://bucket.example.com/f.csv', 'KEY', 'SECRET')",
+            "SELECT * FROM s3Cluster('c', 'https://h.example.com/f', 'KEY', 'SECRET')",
+            "SELECT * FROM remote('h:9000', db.t, 'user', 'pw')",
+            "SELECT * FROM remoteSecure('h:9440', db.t, 'user', 'pw')",
+            "SELECT * FROM mysql('h:3306', 'db', 't', 'user', 'pw')",
+            "SELECT * FROM postgresql('h:5432', 'db', 't', 'user', 'pw')",
+            "SELECT * FROM mongodb('h:27017', 'db', 'c', 'user', 'pw', 'x String')",
+            "SELECT * FROM redis('h:6379', 'k', 'k String, v String', 0, 'pw')",
+            "SELECT * FROM gcs('https://storage.example.com/b/f', 'KEY', 'SECRET')",
+            "SELECT * FROM azureBlobStorage('conn', 'c', 'f')",
+            "SELECT * FROM url('https://h.example.com/f.csv', CSV)",
+            "SELECT * FROM hdfs('hdfs://h:9000/f', 'TSV', 'a String')",
+            "SELECT * FROM odbc('dsn', 'db', 't')",
+            "SELECT * FROM jdbc('datasource', 'db', 't')",
+            "SELECT * FROM iceberg('https://h.example.com/t', 'KEY', 'SECRET')",
+            "SELECT * FROM icebergS3('https://h.example.com/t', 'KEY', 'SECRET')",
+            "SELECT * FROM deltaLake('https://h.example.com/t', 'KEY', 'SECRET')",
+            "SELECT * FROM hudi('https://h.example.com/t', 'KEY', 'SECRET')",
+            "INSERT INTO FUNCTION s3('https://h.example.com/f', 'KEY', 'SECRET') SELECT 1",
+            "SELECT * FROM x JOIN\n\tREMOTE\n(\n'h', db.t, 'u', 'p') USING id",
+        ] {
+            assert!(has_credentials(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT url FROM t",
+            "SELECT url, s3 FROM t WHERE mysql = 1",
+            "SELECT * FROM remote_hosts",
+            "SELECT my_url(1)",
+            "SELECT s3_key FROM t",
+            "SELECT `url` FROM t",
+            "SELECT 1",
+        ] {
+            assert!(!has_credentials(sql), "{sql}");
+        }
     }
 }
