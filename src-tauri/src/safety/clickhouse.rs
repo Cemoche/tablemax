@@ -1325,6 +1325,65 @@ pub fn clickhouse_output(sql: &str) -> OutputClause {
     output_counting(sql, &mut 0)
 }
 
+/// The statements that leave the settings and the identity of the server session as they
+/// were (#643): queries, `SHOW` / `DESCRIBE` / `EXISTS` / `EXPLAIN`, DML, DDL of tables
+/// and databases (see [`changes_session`] for `CREATE` / `ALTER` / `ATTACH` of access
+/// entities), `USE` (the current database: names resolve elsewhere, nothing reads more),
+/// `KILL`, `SYSTEM`, `CHECK`, `WATCH`, `BACKUP`, `RESTORE`. Not here: `SET` (settings,
+/// `SET ROLE`), `EXECUTE AS` (another user), `GRANT` / `REVOKE` (a role carries a settings
+/// profile), transactions, and every statement not named. Compared without case.
+const KEEPS_SESSION: &[&str] = &[
+    "ALTER", "ATTACH", "BACKUP", "CHECK", "CREATE", "DELETE", "DESC", "DESCRIBE", "DETACH", "DROP",
+    "EXCHANGE", "EXISTS", "EXPLAIN", "INSERT", "KILL", "OPTIMIZE", "RENAME", "RESTORE", "SELECT",
+    "SHOW", "SYSTEM", "TRUNCATE", "UNDROP", "UPDATE", "USE", "WATCH", "WITH",
+];
+
+/// Words that make a `CREATE`, `ALTER` or `ATTACH` one of an access entity or of a
+/// setting (`ALTER USER … SETTINGS`, `CREATE SETTINGS PROFILE`, `ALTER TABLE … MODIFY
+/// SETTING`, `CREATE ROLE`…): looked for among its first [`ENTITY_WORDS`] words.
+const ACCESS_WORDS: &[&str] = &[
+    "POLICY", "PROFILE", "QUOTA", "ROLE", "SETTING", "SETTINGS", "USER",
+];
+
+/// How many words of a `CREATE`, `ALTER` or `ATTACH` are looked at for [`ACCESS_WORDS`].
+const ENTITY_WORDS: usize = 8;
+
+/// How much of a statement [`changes_session`] reads: the first words are enough, and a
+/// statement whose first word is not in this prefix changes the session.
+const SESSION_PREFIX_BYTES: usize = 4096;
+
+/// Whether `sql` may change what later statements of the server session do (#643): `true`
+/// unless, under every reading of [`READINGS`], its first word (after opening parentheses)
+/// is in [`KEEPS_SESSION`], and a `CREATE`, `ALTER` or `ATTACH` names none of
+/// [`ACCESS_WORDS`] among its first words. Fails closed: a text whose first word cannot be
+/// read (a NUL, a long or unclosed leading comment, a character this reader stops at) is
+/// `true`. Only the first [`SESSION_PREFIX_BYTES`] are read.
+pub fn changes_session(sql: &str) -> bool {
+    if sql.contains('\0') {
+        return true;
+    }
+    let mut end = sql.len().min(SESSION_PREFIX_BYTES);
+    while !sql.is_char_boundary(end) {
+        end -= 1;
+    }
+    let prefix = &sql[..end];
+    READINGS.iter().any(|&reading| {
+        let toks = lex(prefix, reading, &mut 0).toks;
+        let lead = toks.iter().take_while(|t| t.kind == Kind::Open).count();
+        let first = toks.get(lead);
+        // A word cut by the prefix is not one of the list's, or is followed by more.
+        let whole = first.is_some_and(|t| t.end < prefix.len() || end == sql.len());
+        if !whole || !is_word(first, KEEPS_SESSION) {
+            return true;
+        }
+        is_word(first, &["CREATE", "ALTER", "ATTACH"])
+            && toks[lead..]
+                .iter()
+                .take(ENTITY_WORDS)
+                .any(|t| is_word(Some(t), ACCESS_WORDS))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1705,6 +1764,70 @@ mod tests {
         assert_eq!(classify(&format!("SELECT * FROM `{long}`(1)")), Write);
         assert_eq!(classify(&format!("SELECT `{long}`(1)")), Write);
         assert_eq!(classify(&format!("SELECT `{long}` FROM t")), Read);
+    }
+
+    /// #643: what may change the server session's settings or identity, so that later
+    /// statements of the session can no longer be classified one by one.
+    #[test]
+    fn statements_that_change_the_session() {
+        for sql in [
+            "SELECT 1",
+            "(SELECT 1)",
+            "/* c */ select 1",
+            "WITH 1 AS x SELECT x",
+            "SHOW TABLES",
+            "DESCRIBE t",
+            "EXPLAIN SELECT 1",
+            "INSERT INTO t FORMAT CSV 1,'x",
+            "INSERT INTO t VALUES ('unclosed",
+            "CREATE TABLE t (id UInt8) ENGINE = MergeTree ORDER BY id SETTINGS index_granularity = 1",
+            "ALTER TABLE t DELETE WHERE 1",
+            "DROP TABLE t",
+            "TRUNCATE TABLE t",
+            "OPTIMIZE TABLE t FINAL",
+            "USE system",
+            "KILL QUERY WHERE 0",
+            "SYSTEM FLUSH LOGS",
+        ] {
+            assert!(!changes_session(sql), "{sql:?}");
+        }
+        for sql in [
+            "SET stream_like_engine_allow_direct_select = 1",
+            "set dialect = 'prql'",
+            "SET max_threads = 2",
+            "/* c */ SET dialect = 'kusto'",
+            "-- c\nSET dialect = 'kusto'",
+            "SET ROLE ALL",
+            "SET DEFAULT ROLE ALL TO u",
+            "EXECUTE AS u",
+            "GRANT r TO u",
+            "REVOKE r FROM u",
+            "BEGIN TRANSACTION",
+            "CREATE USER u SETTINGS dialect = 'prql'",
+            "ALTER USER CURRENT_USER SETTINGS stream_like_engine_allow_direct_select = 1",
+            "CREATE SETTINGS PROFILE p SETTINGS dialect = 'prql' TO u",
+            "ALTER ROLE r SETTINGS dialect = 'prql'",
+            "ALTER TABLE t MODIFY SETTING x = 1",
+            "CREATE ROW POLICY p ON t USING 1 TO u",
+            // Read another way by one reading, or not read at all.
+            "/* /* */ SET dialect = 'prql' -- */ SELECT 1",
+            "$x$ SELECT $x$ SET dialect = 'prql'",
+            "",
+            " ; ",
+            "SELECT 1\0",
+            "/* unclosed",
+            "\u{a0}SELECT 1",
+            "WHATEVER 1",
+        ] {
+            assert!(changes_session(sql), "{sql:?}");
+        }
+        // Only a prefix is read: a first word past it changes the session.
+        let lead = format!("/* {} */ SELECT 1", "x".repeat(SESSION_PREFIX_BYTES));
+        assert!(changes_session(&lead));
+        let long = format!("SELECT '{}'", "x".repeat(4 * SESSION_PREFIX_BYTES));
+        assert!(!changes_session(&long));
+        let cut = format!("{}SELECT 1", " ".repeat(SESSION_PREFIX_BYTES - 3));
+        assert!(changes_session(&cut), "a word cut by the prefix");
     }
 
     /// #624: a `FROM` is followed by tables unless it ends `IS [NOT] DISTINCT FROM` after an
