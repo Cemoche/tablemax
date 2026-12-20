@@ -671,7 +671,8 @@ fn family_name(f: Flavor) -> &'static str {
     }
 }
 
-fn tool_label(t: &DumpTool) -> String {
+/// `mariadb-dump 11.4.10`: the tool's name and version, as warnings name it.
+pub(crate) fn tool_label(t: &DumpTool) -> String {
     let name = match t.kind {
         ToolKind::PgDump => "pg_dump",
         ToolKind::MysqlDump => "mysqldump",

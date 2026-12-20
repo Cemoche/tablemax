@@ -17,7 +17,9 @@ use super::args::{
     self, ArgsInput, Endpoint, OUTPUT_FILE_PLACEHOLDER, PASSWORD_FILE_PLACEHOLDER, PinnedTls,
 };
 use super::tools::{self, Choice, TOOL_NOT_USABLE};
-use super::{BackupFormat, BackupPreview, BackupRequest, BackupState, ToolKind};
+use super::{
+    BackupFormat, BackupPreview, BackupRequest, BackupState, DumpTool, ServerVersion, ToolKind,
+};
 use crate::error::{AppError, AppResult, ErrorKind};
 use crate::manager::{BackupTarget, SessionManager};
 use crate::transfer::dialog::{SaveKind, suggested_name};
@@ -49,50 +51,53 @@ pub async fn preview(
     let database = target.config.database.clone().unwrap_or_default();
     let file_name = file_name(&database, req);
     let tools = state.tools_or_scan().await?;
-    let (tool, alternatives, warnings) =
-        match tools::choose(&server, &tools, req.tool_id.as_deref())? {
-            Choice::Missing(missing) => {
-                return Ok(BackupPreview {
-                    server_version: target.server_text,
-                    flavor: Some(server.flavor),
-                    tool: None,
-                    alternatives: vec![],
-                    warnings: vec![],
-                    command: None,
-                    file_name,
-                    missing: Some(missing),
-                });
-            }
-            Choice::Picked {
-                tool,
-                alternatives,
-                warnings,
-            } => (tool, alternatives, warnings),
-        };
-    let tool_version = tools::tool_version(&tool)
-        .ok_or_else(|| AppError::new(ErrorKind::Invalid, TOOL_NOT_USABLE))?;
+    let picked = match tools::choose(&server, &tools, req.tool_id.as_deref())? {
+        Choice::Missing(missing) => {
+            return Ok(BackupPreview {
+                server_version: target.server_text,
+                flavor: Some(server.flavor),
+                tool: None,
+                alternatives: vec![],
+                warnings: vec![],
+                command: None,
+                file_name,
+                missing: Some(missing),
+            });
+        }
+        picked => picked,
+    };
     let endpoint = Endpoint {
         host: target.endpoint_host.clone(),
         port: target.endpoint_port,
         relay: target.through_ssh.then_some(PREVIEW_RELAY),
     };
-    let input = ArgsInput {
-        tool: tool.kind,
-        tool_flavor: tool.flavor,
-        tool_version,
-        server: &server,
-        endpoint: &endpoint,
-        user: &target.config.user,
-        database: &database,
-        ssl: PinnedTls::new(&target.config.ssl, target.tls),
-        request: req,
-        secret_file: Path::new(PASSWORD_FILE_PLACEHOLDER),
-        output: Path::new(OUTPUT_FILE_PLACEHOLDER),
+    let build = |tool: &DumpTool| -> AppResult<Vec<OsString>> {
+        let tool_version = tools::tool_version(tool)
+            .ok_or_else(|| AppError::new(ErrorKind::Invalid, TOOL_NOT_USABLE))?;
+        let input = ArgsInput {
+            tool: tool.kind,
+            tool_flavor: tool.flavor,
+            tool_version,
+            server: &server,
+            endpoint: &endpoint,
+            user: &target.config.user,
+            database: &database,
+            ssl: PinnedTls::new(&target.config.ssl, target.tls),
+            request: req,
+            secret_file: Path::new(PASSWORD_FILE_PLACEHOLDER),
+            output: Path::new(OUTPUT_FILE_PLACEHOLDER),
+        };
+        match tool.kind {
+            ToolKind::PgDump => args::pg_dump_args(&input),
+            ToolKind::MysqlDump | ToolKind::MariadbDump => args::mysqldump_args(&input),
+        }
     };
-    let mut argv = match tool.kind {
-        ToolKind::PgDump => args::pg_dump_args(&input)?,
-        ToolKind::MysqlDump | ToolKind::MariadbDump => args::mysqldump_args(&input)?,
-    };
+    let Runnable {
+        tool,
+        alternatives,
+        warnings,
+        mut argv,
+    } = runnable(&server, &tools, picked, req.tool_id.is_some(), build)?;
     if target.through_ssh {
         argv = argv.into_iter().map(show_tunnel_port).collect();
     }
@@ -107,6 +112,78 @@ pub async fn preview(
         file_name,
         missing: None,
     })
+}
+
+/// The tool a backup runs, with its arguments: `choose`'s pick, the other usable tools, the
+/// warnings.
+pub struct Runnable {
+    pub tool: DumpTool,
+    pub alternatives: Vec<DumpTool>,
+    pub warnings: Vec<String>,
+    pub argv: Vec<OsString>,
+}
+
+/// `picked` (from [`tools::choose`]) with the arguments `build` makes for it. When `build`
+/// refuses it (`Invalid`: the tool cannot keep the connection's settings, e.g. #974's TLS
+/// rules) and the user did not pick it (`chosen_by_user`), the next alternative of the SAME
+/// family that `build` accepts is used instead, with a warning that names both (#977); never
+/// a tool of another family (MySQL's `mysqldump` does not dump MariaDB faithfully: it stays
+/// a tool the user picks). None accepted: the first refusal. The refused tool stays among the
+/// alternatives. The job must run the tool chosen this way.
+pub fn runnable(
+    server: &ServerVersion,
+    tools: &[DumpTool],
+    picked: Choice,
+    chosen_by_user: bool,
+    build: impl Fn(&DumpTool) -> AppResult<Vec<OsString>>,
+) -> AppResult<Runnable> {
+    let Choice::Picked {
+        tool,
+        alternatives,
+        warnings,
+    } = picked
+    else {
+        return Err(AppError::new(ErrorKind::Invalid, TOOL_NOT_USABLE));
+    };
+    let refusal = match build(&tool) {
+        Ok(argv) => {
+            return Ok(Runnable {
+                tool,
+                alternatives,
+                warnings,
+                argv,
+            });
+        }
+        Err(e) if e.kind == ErrorKind::Invalid && !chosen_by_user => e,
+        Err(e) => return Err(e),
+    };
+    for alt in alternatives.iter().filter(|t| t.flavor == tool.flavor) {
+        let Ok(argv) = build(alt) else { continue };
+        let Choice::Picked {
+            tool: used,
+            alternatives,
+            mut warnings,
+        } = tools::choose(server, tools, Some(&alt.id))?
+        else {
+            continue;
+        };
+        warnings.insert(
+            0,
+            format!(
+                "{} cannot be used for this connection ({}): {} is used instead",
+                tools::tool_label(&tool),
+                refusal.message,
+                tools::tool_label(&used)
+            ),
+        );
+        return Ok(Runnable {
+            tool: used,
+            alternatives,
+            warnings,
+            argv,
+        });
+    }
+    Err(refusal)
 }
 
 fn sqlite_preview(target: &BackupTarget, req: &BackupRequest) -> AppResult<BackupPreview> {
@@ -609,6 +686,58 @@ mod tests {
         // Shown quoted (`--port='<tunnel port>'`): `display_command` quotes `<` and spaces.
         assert!(command.contains("--port=") && command.contains(TUNNEL_PORT_PLACEHOLDER), "{command}");
         assert!(!command.contains("--port=0"), "{command}");
+    }
+
+    /// #977: when `args` refuses the tool `choose` picked, the next usable tool of the same
+    /// family is tried before refusing, and a warning names both; never another family, and
+    /// never in place of a tool the user picked.
+    #[tokio::test]
+    async fn preview_falls_back_to_the_next_tool_of_the_family() {
+        let fx = fixture();
+        // MariaDB 10.11 through SSH; a `Prefer` session that negotiated TLS pins `Require`,
+        // no CA file: mariadb-dump 10.11 cannot keep it there, MySQL's mysqldump could.
+        let mut c = cfg(DriverKind::MySql);
+        c.port = 3306;
+        c.ssh = Some(SshSettings {
+            host: "bastion.example.test".into(),
+            port: None,
+            user: None,
+            auth: SshAuth::Agent,
+            key_file: None,
+            secret_mode: PasswordMode::None,
+        });
+        insert(&fx, "ma", c, "10.11.6-MariaDB-0+deb12u1", TlsState::Unverified);
+        let e = run(&fx, "ma", &request(BackupFormat::Plain)).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Invalid);
+        assert!(e.message.contains("mariadb-dump 11.4 or later"), "{}", e.message);
+
+        // An 11.4 mariadb-dump found elsewhere: used, the refused one stays listed.
+        let maria114 = fx.dir.path().join("maria114");
+        fake_tool(
+            &maria114.join("mariadb-dump"),
+            "mariadb-dump from 11.4.10-MariaDB, client 10.19 for debian-linux-gnu (x86_64)",
+        );
+        fx.state.add_folder(maria114).await.unwrap();
+        let p = run(&fx, "ma", &request(BackupFormat::Plain)).await.unwrap();
+        let tool = p.tool.clone().unwrap();
+        assert_eq!((tool.kind, tool.version.as_str()), (ToolKind::MariadbDump, "11.4.10"));
+        let first = p.alternatives.first().unwrap();
+        assert_eq!((first.kind, first.version.as_str()), (ToolKind::MariadbDump, "10.11.7"));
+        assert!(
+            p.warnings.iter().any(|w| w.starts_with("mariadb-dump 10.11.7 cannot")
+                && w.contains("mariadb-dump 11.4.10 is used instead")),
+            "{:?}",
+            p.warnings
+        );
+        let command = p.command.unwrap();
+        assert!(command.contains("--ssl-verify-server-cert"), "{command}");
+        assert!(command.contains("maria114"), "{command}");
+
+        // Picked by the user: refused as before, no other tool instead.
+        let mut r = request(BackupFormat::Plain);
+        r.tool_id = Some(first.id.clone());
+        let e = run(&fx, "ma", &r).await.unwrap_err();
+        assert!(e.message.contains("mariadb-dump 11.4 or later"), "{}", e.message);
     }
 
     /// `backup_preview` reuses the last scan (the first call scans); `backup_tools` scans again.

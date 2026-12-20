@@ -286,7 +286,8 @@ pub fn tls_file(name: &str) -> String {
 }
 
 /// The folder `scripts/test-tools.sh` installed the native backup tools into
-/// (`TABLEMAX_TEST_TOOLS_DIR`): `pg16/bin`, `mysql80/bin`, `mariadb1011/bin`.
+/// (`TABLEMAX_TEST_TOOLS_DIR`): `pg16/bin`, `mysql80/bin`, `mariadb1011/bin`, and
+/// `mariadb114/bin` (not in [`tool_folders`]: the TLS tests of #977 use it by name).
 pub fn tools_dir() -> PathBuf {
     let dir = std::env::var("TABLEMAX_TEST_TOOLS_DIR").unwrap_or_else(|_| {
         panic!("TABLEMAX_TEST_TOOLS_DIR is not set: run `pnpm test:rust` (scripts/test-dbs.sh up)")
