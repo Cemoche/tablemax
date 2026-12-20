@@ -43,20 +43,27 @@
 //! on the table, intent locks included) until the transaction ends, then its identity
 //! (`meta.rs`: `object_id` plus `create_date`) is read again:
 //!
-//! `SELECT TOP (1) … WITH (REPEATABLEREAD, READPAST)` reads at most one row that no other
-//! transaction holds (`READPAST`: a locked first row does not make every commit wait for
-//! it). `REPEATABLEREAD` keeps every lock of that read until the transaction ends: the
-//! intent-shared (`IS`) lock on the table, which is taken and kept even when the read finds
-//! no row (an empty table, every row locked by others or hidden by row-level security), and
-//! the shared lock of the row it read, if any. Other sessions can still read and write every
-//! other row; a write to that one row waits for the commit.
+//! `SELECT TOP (1) … WITH (REPEATABLEREAD) WHERE 1 = 0` reads no row and takes the table's
+//! intent-shared (`IS`) lock, which `REPEATABLEREAD` keeps until the transaction ends (the
+//! table lock of a locking read is taken even when no row can qualify: Microsoft's locking
+//! guide holds a table that way with `WHERE 1 = 0`). `IS` is compatible with every lock but
+//! `X` on the table: other sessions read and write every row meanwhile, a row another
+//! transaction holds does not make the guard wait, and only `DROP` / `ALTER` (`Sch-M`) and
+//! a whole-table `X` wait for the commit.
 //!
-//! Nothing stronger is taken on an empty table (#949): an earlier version then added
-//! `WITH (TABLOCK, UPDLOCK, HOLDLOCK)`, an `X` table lock, on top of the `IS` already held.
-//! Two commits that both passed the first read each held an `IS` and asked to convert it to
-//! `X`, which is incompatible with the other's `IS`: a conversion deadlock (error 1205).
-//! `IS` is compatible with the `IS` / `IX` of other commits, so two commits on an empty
-//! table neither wait for each other nor deadlock in the guard.
+//! The guard holds no row (#951): an earlier version read the first row that no other
+//! transaction held (`TOP (1) … WITH (REPEATABLEREAD, READPAST)`) and kept its shared lock.
+//! Two commits that both passed the guard then both held `S` on that row, and when both
+//! updated it each waited for the other's `S`: a conversion deadlock (error 1205). An
+//! update lock instead (`UPDLOCK`) would make the second guard skip that row and hold the
+//! next one, which only moves the deadlock to two commits updating each other's guard rows.
+//! A commit now holds no lock on a row it does not change, so two commits on the same rows
+//! wait for each other as any two writers do.
+//!
+//! Nothing stronger is taken either (#949): an earlier version added
+//! `WITH (TABLOCK, UPDLOCK, HOLDLOCK)` on an empty table, an `X` table lock on top of the
+//! `IS`; two commits that both passed the first read each asked to convert their `IS` to
+//! `X`, incompatible with the other's `IS`: a conversion deadlock too.
 //!
 //! What it misses: a change the identity does not cover (`meta.rs`, "Table identity": a
 //! constraint, a default, a trigger, an index) passes, and the statements then run against
@@ -108,7 +115,7 @@ pub fn guard_sql(guard: &TableGuard) -> (String, Vec<crate::driver::query::SqlPa
     let (object_sql, params) = meta::object_statement(&guard.object);
     let sql = format!(
         "DECLARE @tablemax_guard int; \
-         SELECT TOP (1) @tablemax_guard = 1 FROM {table} WITH (REPEATABLEREAD, READPAST); \
+         SELECT TOP (1) @tablemax_guard = 1 FROM {table} WITH (REPEATABLEREAD) WHERE 1 = 0; \
          {object_sql}"
     );
     (sql, params)
@@ -361,10 +368,12 @@ mod tests {
             identity: "a/1:2".into(),
         };
         let (sql, params) = guard_sql(&guard);
-        assert!(sql.contains("FROM [s]]x].[t] WITH (REPEATABLEREAD, READPAST)"), "{sql}");
-        // #949: no second, stronger table lock (its conversion from the read's IS deadlocked).
+        assert!(sql.contains("FROM [s]]x].[t] WITH (REPEATABLEREAD) WHERE 1 = 0;"), "{sql}");
+        // #949: no second, stronger table lock (its conversion from the read's IS deadlocked);
+        // #951: no row held (two commits updating it deadlocked).
         assert_eq!(sql.matches("FROM [s]]x].[t]").count(), 1, "{sql}");
         assert!(!sql.contains("TABLOCK") && !sql.contains("UPDLOCK"), "{sql}");
+        assert!(!sql.contains("READPAST"), "{sql}");
         assert!(sql.ends_with(meta::OBJECT_SQL), "{sql}");
         assert_eq!(
             params,
@@ -494,7 +503,7 @@ mod tests {
         assert_eq!(e.message, dml::TABLE_REPLACED);
         let got = script.finish().await;
         assert_eq!(got.len(), 3, "no change was sent");
-        assert!(sent(&got[1].1).contains("WITH (REPEATABLEREAD, READPAST)"));
+        assert!(sent(&got[1].1).contains("WITH (REPEATABLEREAD) WHERE 1 = 0"));
         assert!(sent(&got[2].1).contains(ROLLBACK_SQL));
     }
 
