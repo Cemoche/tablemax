@@ -22,9 +22,21 @@
 //!     `127.0.0.1` and would check the certificate against that name); `pg_dump` keeps
 //!     `host=<name>` for the check and dials `hostaddr=` (the relay).
 //!   - A MySQL `mysqldump` older than 5.7.11 has no `--ssl-mode`: refused.
-//!   - A MariaDB tool older than 10.2 (before MariaDB's Connector/C, which fails when TLS
-//!     is asked and the server has none) may fall back to clear text under `--ssl`: refused
-//!     for every mode but `Disable`.
+//!   - `Require` with a MariaDB tool: MariaDB's Connector/C refuses a server without TLS
+//!     only when it checks the certificate (or a fingerprint); `--ssl` alone falls back to
+//!     clear text when the server (or someone on the path) offers no TLS. So `Require` is
+//!     made stricter, `--ssl --ssl-verify-server-cert --ssl-ca=<CA>`, when the connection has
+//!     a CA file and no SSH relay (whose `127.0.0.1` fails the name check), and refused
+//!     otherwise. MySQL's `mysqldump` (`--ssl-mode=REQUIRED`) has no such gap: picking it
+//!     is the tool choice's business (`tools::choose`), not this file's.
+//!   - A MariaDB tool older than 10.2 (before Connector/C) is refused when TLS must be
+//!     checked (`VerifyFull`, or `Require` made stricter). `Prefer` keeps its fallback, as
+//!     the app's `Prefer` does.
+//! - `pg_dump` 12 or later: an older one cannot be told `gssencmode=disable`, and a newer
+//!   libpq under it would still try GSS encryption first when a ticket cache exists.
+//! - A PostgreSQL socket host (starting with `/`) is local: refused with a relay (the tool
+//!   would reach this machine's socket, not the tunnel) and with a mode that promises TLS
+//!   (libpq ignores `sslmode` on a socket).
 //! - The CA, client certificate and key files are the paths of the connection's
 //!   [`SslConfig`] (the files the app's own drivers check), and must be absolute: the tool
 //!   runs in the private folder, where a relative path would name another file.
@@ -34,7 +46,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 use super::{BackupContent, BackupFormat, BackupRequest, Flavor, ServerVersion, ToolKind, Version};
-use crate::driver::tls::{SslConfig, SslMode};
+use crate::driver::tls::{SslConfig, SslMode, TlsState};
 use crate::driver::{DriverKind, ObjectRef};
 use crate::error::{AppError, AppResult, ErrorKind};
 
@@ -52,6 +64,35 @@ pub struct Endpoint {
     pub relay: Option<SocketAddr>,
 }
 
+/// The connection's TLS settings with the mode a later connection of its session must use
+/// ([`SslMode::pinned`]): a `Prefer` session that negotiated TLS gives the tool `Require`,
+/// so the dump never falls back to clear text where the session did not. Built only by
+/// [`PinnedTls::new`], from the saved settings and the session's recorded state.
+#[derive(Debug, Clone, Copy)]
+pub struct PinnedTls<'a> {
+    config: &'a SslConfig,
+    mode: SslMode,
+}
+
+impl<'a> PinnedTls<'a> {
+    pub fn new(saved: &'a SslConfig, recorded: TlsState) -> Self {
+        PinnedTls {
+            config: saved,
+            mode: saved.mode.pinned(recorded),
+        }
+    }
+
+    /// The mode the tool must keep.
+    pub fn mode(&self) -> SslMode {
+        self.mode
+    }
+
+    /// The saved files (CA, client certificate and key).
+    pub fn config(&self) -> &'a SslConfig {
+        self.config
+    }
+}
+
 /// Everything the arguments are built from. No password.
 #[derive(Debug, Clone, Copy)]
 pub struct ArgsInput<'a> {
@@ -62,7 +103,7 @@ pub struct ArgsInput<'a> {
     pub endpoint: &'a Endpoint,
     pub user: &'a str,
     pub database: &'a str,
-    pub ssl: &'a SslConfig,
+    pub ssl: PinnedTls<'a>,
     pub request: &'a BackupRequest,
     pub secret_file: &'a Path,
     pub output: &'a Path,
@@ -82,11 +123,11 @@ const fn v(major: u32, minor: u32, patch: u32) -> Version {
 
 /// `--ssl-mode` appeared in MySQL's clients in 5.7.11.
 const MYSQL_SSL_MODE_SINCE: Version = v(5, 7, 11);
-/// MariaDB's clients use Connector/C from 10.2, which refuses a server without TLS when
-/// TLS is asked for.
+/// MariaDB's clients use Connector/C from 10.2, which refuses a server without TLS when it
+/// checks the server certificate (never for `--ssl` alone).
 const MARIADB_TLS_ENFORCED_SINCE: Version = v(10, 2, 0);
-/// libpq's `gssencmode` appeared in 12.
-const PG_GSSENCMODE_SINCE: u32 = 12;
+/// The oldest `pg_dump` used: libpq's `gssencmode` appeared in 12.
+const PG_DUMP_MIN_MAJOR: u32 = 12;
 /// libpq's `sslrootcert=system` appeared in 16.
 const PG_SYSTEM_ROOTS_SINCE: u32 = 16;
 
@@ -211,6 +252,13 @@ fn check_value(s: &str, what: &str) -> AppResult<()> {
 
 /// The libpq connection string given to `pg_dump --dbname=`.
 pub fn pg_conninfo(i: &ArgsInput) -> AppResult<String> {
+    if i.tool_version.major < PG_DUMP_MIN_MAJOR {
+        return Err(invalid(format!(
+            "pg_dump {} cannot be told not to use GSS encryption \
+             (pg_dump {PG_DUMP_MIN_MAJOR} or later is needed)",
+            i.tool_version
+        )));
+    }
     let e = i.endpoint;
     check_value(&e.host, "host name")?;
     check_value(i.user, "user name")?;
@@ -220,9 +268,24 @@ pub fn pg_conninfo(i: &ArgsInput) -> AppResult<String> {
         return Err(invalid("invalid host name"));
     }
     let socket = e.host.starts_with('/');
+    if socket && e.relay.is_some() {
+        return Err(invalid(
+            "a Unix socket host is local: it cannot be reached through the SSH tunnel",
+        ));
+    }
+    if socket
+        && matches!(
+            i.ssl.mode(),
+            SslMode::Require | SslMode::VerifyCa | SslMode::VerifyFull
+        )
+    {
+        return Err(invalid(
+            "a Unix socket connection has no TLS: use \"prefer\" or \"disable\" for it",
+        ));
+    }
     let mut parts = vec![format!("host={}", conn_value(&e.host))];
     match e.relay {
-        Some(relay) if !socket => {
+        Some(relay) => {
             parts.push(format!("hostaddr={}", relay.ip()));
             parts.push(format!("port={}", relay.port()));
         }
@@ -231,9 +294,10 @@ pub fn pg_conninfo(i: &ArgsInput) -> AppResult<String> {
     parts.push(format!("user={}", conn_value(i.user)));
     parts.push(format!("dbname={}", conn_value(i.database)));
 
-    let ssl = i.ssl;
+    let mode = i.ssl.mode();
+    let ssl = i.ssl.config();
     let ca = tls_file(&ssl.ca_file, "CA certificate")?;
-    match ssl.mode {
+    match mode {
         SslMode::Disable => parts.push("sslmode=disable".into()),
         SslMode::Prefer => parts.push("sslmode=prefer".into()),
         SslMode::Require => parts.push("sslmode=require".into()),
@@ -262,7 +326,7 @@ pub fn pg_conninfo(i: &ArgsInput) -> AppResult<String> {
             }
         }
     }
-    if ssl.mode != SslMode::Disable
+    if mode != SslMode::Disable
         && let Some((cert, key)) = client_identity(ssl)?
     {
         parts.push(format!("sslcert={}", conn_value(cert)));
@@ -272,9 +336,7 @@ pub fn pg_conninfo(i: &ArgsInput) -> AppResult<String> {
         "passfile={}",
         conn_value(utf8_path(i.secret_file, "password file")?)
     ));
-    if i.tool_version.major >= PG_GSSENCMODE_SINCE {
-        parts.push("gssencmode=disable".into());
-    }
+    parts.push("gssencmode=disable".into());
     parts.push("connect_timeout=10".into());
     parts.push(format!(
         "application_name={}",
@@ -346,19 +408,32 @@ pub fn pg_dump_args(i: &ArgsInput) -> AppResult<Vec<OsString>> {
 
 /// TLS options of a MySQL or MariaDB tool for the app's mode (never weaker).
 fn mysql_tls_args(i: &ArgsInput) -> AppResult<Vec<OsString>> {
-    let ssl = i.ssl;
+    let mode = i.ssl.mode();
+    let ssl = i.ssl.config();
     let tool = match i.tool_flavor {
         Flavor::Mysql => "mysqldump",
         _ => "mariadb-dump",
     };
-    if ssl.mode == SslMode::VerifyCa {
+    if mode == SslMode::VerifyCa {
         return Err(invalid(
             "\"verify CA\" is not available for MySQL and MariaDB connections",
         ));
     }
     let ca = tls_file(&ssl.ca_file, "CA certificate")?;
     let mut a: Vec<OsString> = Vec::new();
-    if ssl.mode == SslMode::VerifyFull {
+    let mut mode = mode;
+    if i.tool_flavor != Flavor::Mysql && mode == SslMode::Require {
+        // `--ssl` alone falls back to clear text: only a checked certificate enforces TLS.
+        if ca.is_none() || i.endpoint.relay.is_some() {
+            return Err(invalid(format!(
+                "{tool} refuses a server without TLS only when it checks the server \
+                 certificate: set a CA certificate file for this connection and connect \
+                 without SSH, or add MySQL's mysqldump"
+            )));
+        }
+        mode = SslMode::VerifyFull;
+    }
+    if mode == SslMode::VerifyFull {
         if ca.is_none() {
             return Err(invalid(format!(
                 "{tool} cannot check the server certificate against the system's \
@@ -367,8 +442,8 @@ fn mysql_tls_args(i: &ArgsInput) -> AppResult<Vec<OsString>> {
         }
         if i.endpoint.relay.is_some() {
             return Err(invalid(format!(
-                "{tool} cannot check the server's name through the SSH tunnel: use \
-                 \"require\" for this backup or connect without SSH"
+                "{tool} cannot check the server's name through the SSH tunnel: connect \
+                 without SSH for this backup"
             )));
         }
     }
@@ -381,7 +456,7 @@ fn mysql_tls_args(i: &ArgsInput) -> AppResult<Vec<OsString>> {
                 )));
             }
             a.push(
-                match ssl.mode {
+                match mode {
                     SslMode::Disable => "--ssl-mode=DISABLED",
                     SslMode::Prefer => "--ssl-mode=PREFERRED",
                     SslMode::Require => "--ssl-mode=REQUIRED",
@@ -392,16 +467,16 @@ fn mysql_tls_args(i: &ArgsInput) -> AppResult<Vec<OsString>> {
             );
         }
         _ => {
-            if ssl.mode != SslMode::Disable && i.tool_version < MARIADB_TLS_ENFORCED_SINCE {
+            if mode == SslMode::VerifyFull && i.tool_version < MARIADB_TLS_ENFORCED_SINCE {
                 return Err(invalid(format!(
                     "{tool} {} cannot be made to refuse a connection without TLS \
                      (10.2 or later is needed)",
                     i.tool_version
                 )));
             }
-            match ssl.mode {
+            match mode {
                 SslMode::Disable => a.push("--skip-ssl".into()),
-                SslMode::Prefer | SslMode::Require => {
+                SslMode::Prefer => {
                     a.push("--ssl".into());
                     a.push("--skip-ssl-verify-server-cert".into());
                 }
@@ -409,16 +484,18 @@ fn mysql_tls_args(i: &ArgsInput) -> AppResult<Vec<OsString>> {
                     a.push("--ssl".into());
                     a.push("--ssl-verify-server-cert".into());
                 }
-                SslMode::VerifyCa => unreachable!("refused above"),
+                SslMode::Require | SslMode::VerifyCa => {
+                    unreachable!("refused or made stricter above")
+                }
             }
         }
     }
-    if ssl.mode == SslMode::VerifyFull
+    if mode == SslMode::VerifyFull
         && let Some(ca) = ca
     {
         a.push(format!("--ssl-ca={ca}").into());
     }
-    if ssl.mode != SslMode::Disable
+    if mode != SslMode::Disable
         && let Some((cert, key)) = client_identity(ssl)?
     {
         a.push(format!("--ssl-cert={cert}").into());
@@ -633,6 +710,8 @@ mod tests {
         server: ServerVersion,
         endpoint: Endpoint,
         ssl: SslConfig,
+        /// What the workspace's session negotiated (`Unknown`: the saved mode as is).
+        recorded: TlsState,
         request: BackupRequest,
         user: String,
         database: String,
@@ -647,6 +726,7 @@ mod tests {
                 server: server(Flavor::Postgres, 16, 4),
                 endpoint: endpoint(),
                 ssl: ssl(SslMode::Prefer, false),
+                recorded: TlsState::Unknown,
                 request: request(BackupFormat::Custom),
                 user: "alice".into(),
                 database: "shop".into(),
@@ -667,6 +747,7 @@ mod tests {
                     ..endpoint()
                 },
                 ssl: ssl(SslMode::Prefer, false),
+                recorded: TlsState::Unknown,
                 request: request(BackupFormat::Plain),
                 user: "alice".into(),
                 database: "shop".into(),
@@ -681,7 +762,7 @@ mod tests {
                 endpoint: &self.endpoint,
                 user: &self.user,
                 database: &self.database,
-                ssl: &self.ssl,
+                ssl: PinnedTls::new(&self.ssl, self.recorded),
                 request: &self.request,
                 secret_file: Path::new("/run/tm/backup-0123456789abcdef.cred"),
                 output: Path::new("/out/shop.dump.part"),
@@ -840,6 +921,18 @@ mod tests {
                 .unwrap()
                 .starts_with("host='/var/run/postgresql' port=5432 user=")
         );
+        // A socket is local: with a relay, pg_dump would send the password file to whatever
+        // listens on this machine's socket instead of going through the tunnel.
+        c.endpoint.relay = relay();
+        refused(c.conninfo(), "socket");
+        // libpq ignores sslmode on a socket: a mode that promises TLS cannot be kept.
+        c.endpoint.relay = None;
+        for mode in [SslMode::Require, SslMode::VerifyCa, SslMode::VerifyFull] {
+            c.ssl = ssl(mode, true);
+            refused(c.conninfo(), "socket");
+        }
+        c.ssl = ssl(SslMode::Disable, false);
+        assert!(c.conninfo().is_ok());
     }
 
     #[test]
@@ -850,8 +943,11 @@ mod tests {
     }
 
     #[test]
-    fn pg_gssencmode_only_from_12() {
-        assert!(!Case::pg(11).conninfo().unwrap().contains("gssencmode"));
+    fn pg_dump_before_12_refused() {
+        // Before 12, `gssencmode` is unknown to pg_dump's own checks while a newer libpq
+        // would still try GSS encryption first: refused rather than run without it.
+        refused(Case::pg(11).conninfo(), "12 or later");
+        refused(Case::pg(10).pg_args(), "12 or later");
         assert!(
             Case::pg(12)
                 .conninfo()
@@ -896,18 +992,18 @@ mod tests {
             (SslMode::Prefer, false, 16, Ok("sslmode=prefer".into())),
             // The CA is passed for the verifying modes only.
             (SslMode::Prefer, true, 16, Ok("sslmode=prefer".into())),
-            (SslMode::Require, true, 10, Ok("sslmode=require".into())),
+            (SslMode::Require, true, 12, Ok("sslmode=require".into())),
             (
                 SslMode::VerifyCa,
                 true,
-                10,
+                12,
                 Ok(format!("sslmode=verify-ca sslrootcert={ca}")),
             ),
             (SslMode::VerifyCa, false, 16, Err("needs a CA certificate")),
             (
                 SslMode::VerifyFull,
                 true,
-                10,
+                12,
                 Ok(format!("sslmode=verify-full sslrootcert={ca}")),
             ),
             (
@@ -1203,7 +1299,37 @@ mod tests {
             (Disable, false, false, v(10, 1, 48), Ok(&["--skip-ssl"])),
             (Prefer, false, false, new, Ok(unchecked)),
             (Prefer, true, true, new, Ok(unchecked)),
-            (Require, false, false, v(10, 2, 0), Ok(unchecked)),
+            // `--ssl` alone falls back to clear text when the server offers no TLS
+            // (Connector/C fails only when it checks the certificate): Require is checked
+            // against the CA when there is one, refused otherwise.
+            (
+                Require,
+                false,
+                false,
+                v(10, 2, 0),
+                Err("checks the server certificate"),
+            ),
+            (
+                Require,
+                false,
+                false,
+                new,
+                Err("checks the server certificate"),
+            ),
+            (
+                Require,
+                true,
+                false,
+                v(10, 2, 0),
+                Ok(&["--ssl", "--ssl-verify-server-cert", "CA"]),
+            ),
+            (
+                Require,
+                true,
+                true,
+                new,
+                Err("checks the server certificate"),
+            ),
             (
                 VerifyFull,
                 true,
@@ -1220,11 +1346,57 @@ mod tests {
             ),
             (VerifyFull, true, true, new, Err("through the SSH tunnel")),
             (VerifyCa, true, false, new, Err("not available")),
-            // Before Connector/C, `--ssl` may fall back to clear text: refused.
-            (Require, false, false, v(10, 1, 48), Err("10.2 or later")),
-            (Prefer, false, false, v(10, 1, 48), Err("10.2 or later")),
+            // Before Connector/C, even a checked certificate may not stop a fallback.
+            (Require, true, false, v(10, 1, 48), Err("10.2 or later")),
+            (VerifyFull, true, false, v(10, 1, 48), Err("10.2 or later")),
+            // Prefer may fall back to clear text in the app too.
+            (Prefer, false, false, v(10, 1, 48), Ok(unchecked)),
         ];
         check_tls_rows(Flavor::Mariadb, rows);
+    }
+
+    #[test]
+    fn mariadb_require_needs_a_checked_certificate() {
+        let mut c = Case::my(Flavor::Mariadb, v(11, 4, 2), Flavor::Mariadb, 11);
+        c.ssl = ssl(SslMode::Require, false);
+        refused(c.my_args(), "checks the server certificate");
+        c.ssl = ssl(SslMode::Require, true);
+        let a = c.my_args().unwrap();
+        assert!(a.contains(&"--ssl-verify-server-cert".to_string()), "{a:?}");
+        assert!(!a.iter().any(|s| s == "--skip-ssl-verify-server-cert"));
+        assert!(a.contains(&format!("--ssl-ca={}", abs("ca.pem"))));
+        c.endpoint.relay = relay();
+        refused(c.my_args(), "checks the server certificate");
+        // MySQL's tool has a real REQUIRED mode, without a CA and through the relay.
+        let mut c = Case::my(Flavor::Mysql, v(8, 4, 3), Flavor::Mariadb, 11);
+        c.ssl = ssl(SslMode::Require, false);
+        c.endpoint.relay = relay();
+        assert!(
+            c.my_args()
+                .unwrap()
+                .contains(&"--ssl-mode=REQUIRED".to_string())
+        );
+    }
+
+    /// The tool gets the session's pinned mode: a Prefer session that negotiated TLS
+    /// never lets the dump fall back to clear text.
+    #[test]
+    fn pinned_prefer_session_requires_tls() {
+        let mut c = Case::pg(16);
+        c.recorded = TlsState::Unverified;
+        assert!(c.conninfo().unwrap().contains(" sslmode=require "));
+        c.recorded = TlsState::Off;
+        assert!(c.conninfo().unwrap().contains(" sslmode=prefer "));
+        let mut c = Case::my(Flavor::Mysql, v(8, 4, 3), Flavor::Mysql, 8);
+        c.recorded = TlsState::Verified;
+        assert!(
+            c.my_args()
+                .unwrap()
+                .contains(&"--ssl-mode=REQUIRED".to_string())
+        );
+        let mut c = Case::my(Flavor::Mariadb, v(11, 4, 2), Flavor::Mariadb, 11);
+        c.recorded = TlsState::Unverified;
+        refused(c.my_args(), "checks the server certificate");
     }
 
     #[test]
