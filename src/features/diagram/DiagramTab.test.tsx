@@ -222,12 +222,13 @@ test("a name of any length in an error is text, cut with the whole of it in the 
 });
 
 test("a restored tab on a connection without diagrams says so and asks the backend nothing", async () => {
-  // The flag removed (the capability is off), another driver, a workspace that never connected.
+  // A connection that reports no diagrams, another driver (documents, keys, a SQL engine with no
+  // schema graph reader: SQL Server, by its dialect alone).
   const without: Partial<Workspace>[] = [
     { capabilities: { ...DIAGRAMS, diagrams: false } },
     { dialect: null, kind: "mongoDb", capabilities: documentCapabilities },
     { dialect: null, kind: "redis", capabilities: keyValueCapabilities },
-    { capabilities: undefined },
+    { dialect: "sqlServer", kind: "sqlServer", capabilities: undefined },
   ];
   for (const over of without) {
     const view = render(<DiagramTab workspace={ws(over)} tab={TAB} />);

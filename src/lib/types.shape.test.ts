@@ -487,7 +487,7 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
     '{"workspaceId":"w","connectionId":"c","dialect":"sqlite","serverVersion":"3","database":null,' +
       '"security":{"tls":"notApplicable","sshTunnel":false},"target":"0f3a",' +
       '"capabilities":{"keyValue":false,"sqlEditor":true,"gridEditing":true,"routines":true,"ddl":true,"foreignKeys":true,' +
-      '"documents":false,"databaseSwitch":false,"throughput":false,"structureEditing":false,"boards":false,"diagrams":false,' +
+      '"documents":false,"databaseSwitch":false,"throughput":false,"structureEditing":false,"boards":false,"diagrams":true,' +
       '"users":false,"processes":false,"backup":false}}',
   );
   expect(info.dialect).toBe("sqlite");
@@ -506,8 +506,8 @@ test("WorkspaceInfo, RowCount and ConnectionConfig fixtures", () => {
     throughput: false,
     structureEditing: false,
     boards: false,
-    // What a workspace reports without TABLEMAX_EXPERIMENTAL=diagrams.
-    diagrams: false,
+    // What a SQLite workspace reports (no experimental flag since #349).
+    diagrams: true,
     users: false,
     processes: false,
     // Off everywhere until the backup plan's Task 12.

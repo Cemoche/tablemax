@@ -85,14 +85,20 @@ the procedure `orders_of`) and adds **Demo · SQL Server** (login `sa`, password
    background), and the results come in **Data** and **Message** tabs. `Ctrl+S` saves the
    query by name: it is listed in the sidebar under **Queries**. `Ctrl+Shift+H` opens
    **History** in the sidebar; a click opens a past statement in a new SQL tab.
-10. **Session restore.** Close TableMax and start it again: workspaces and tabs come back,
+10. **ER diagram.** Connect **Demo · Postgres 16** (password `tablemax`), press `Ctrl+P`, type `diagram` and choose **Open ER
+    Diagram**: the five tables of `shop` appear with their keys and crow's foot links
+    (`order_items` references `orders` and `products`, `orders` references `customers`). Drag
+    `orders` somewhere else: the links follow and the places are kept for next time. Click
+    `customers`, switch on **Neighbours**, then **Export** → **SVG Image…**. `Tab` into the diagram and
+    use the arrow keys to walk from table to table.
+11. **Session restore.** Close TableMax and start it again: workspaces and tabs come back,
     disconnected until you click **Reconnect**, select a tab or press `Ctrl+Shift+R`.
-11. **Import from TablePlus.** On the connections screen, click **Import connections…** on the
+12. **Import from TablePlus.** On the connections screen, click **Import connections…** on the
     left, choose `src-tauri/tests/fixtures/tableplus/all-with-passwords.tableplusconnection`,
     enter the export password `fixture-pass`, review the list (duplicates and SSH hosts are
     flagged) and click **Import *N* connections**.
 
-12. **MongoDB, read only.** Connect **Demo · MongoDB** (password `tablemax`) and pick the
+13. **MongoDB, read only.** Connect **Demo · MongoDB** (password `tablemax`) and pick the
     `shop` database at the foot of the sidebar. Rest the pointer on `orders`: its tooltip
     gives the documents, sizes and indexes. Open `orders`: the documents are sorted by `_id`,
     and the tab says **Read only**. In **Filter**, type `{ status: 'paid', 'items.qty': { $gte: 2 } }`

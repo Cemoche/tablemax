@@ -488,9 +488,14 @@ test("selected_row_contrast: the selected row is --accent-strong with white text
 test("palette_ranks_actions: the actions come best match first, not in registry order (#41)", async () => {
   const user = await openActions();
   await user.type(screen.getByRole("combobox"), "open");
-  // Both start with the word; the shorter title first (Open SQLite file… comes first in the registry).
+  // All start with the word; the shortest title first (Open SQLite file… comes first in the registry,
+  // Open ER Diagram is offered on a SQL connection since #349).
   const titles = screen.getAllByRole("option").map((o) => o.firstElementChild?.textContent);
-  expect(titles).toEqual([strings.palette.action.openHistory, strings.palette.action.openSqliteFile]);
+  expect(titles).toEqual([
+    strings.palette.action.openHistory,
+    strings.palette.action.openDiagram,
+    strings.palette.action.openSqliteFile,
+  ]);
 });
 
 test("palette_enter_selects: Enter runs the first match (#41)", async () => {

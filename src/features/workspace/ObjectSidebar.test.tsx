@@ -119,6 +119,7 @@ test("object_context_menu_actions: the items, in order, and what each does", asy
   expect(within(menu).getAllByRole("menuitem").map((i) => i.getAttribute("aria-label") ?? i.textContent)).toEqual([
     M.openNewTab,
     M.openStructure,
+    M.showInDiagram,
     M.export,
     M.importCsv,
     M.copyName,
@@ -1222,7 +1223,7 @@ test("show_in_diagram_opens_the_diagram_on_the_table", async () => {
 });
 
 test("no_show_in_diagram_without_the_capability", async () => {
-  render(<ObjectSidebar workspace={{ ...workspace, capabilities: sqlCapabilities("postgres") }} />);
+  render(<ObjectSidebar workspace={{ ...workspace, capabilities: { ...sqlCapabilities("postgres"), diagrams: false } }} />);
   const menu = await openMenu(/orders/);
   expect(within(menu).queryByRole("menuitem", { name: M.showInDiagram })).toBeNull();
 });

@@ -1051,32 +1051,15 @@ pub async fn import_csv_discard(
     Ok(())
 }
 
-/// Refuses diagram commands while they are experimental (`enabled` is
-/// `experimental("diagrams")`); the plan's Task 15 removes this guard.
-fn ensure_diagrams_enabled(enabled: bool) -> AppResult<()> {
-    if enabled {
-        Ok(())
-    } else {
-        Err(AppError::new(
-            ErrorKind::Invalid,
-            format!(
-                "ER diagrams are experimental and switched off; set {}=diagrams to use them",
-                crate::flags::ENV_VAR
-            ),
-        ))
-    }
-}
-
 /// The ER graph of `schema` (`None` = the engine's default), read on the dedicated SQL
 /// session `session_id` as its batch: `sql_cancel` stops it. Catalog reads only: no
-/// history, no safe mode. `Invalid` while `TABLEMAX_EXPERIMENTAL` does not name `diagrams`.
+/// history, no safe mode.
 #[tauri::command]
 pub async fn schema_graph(
     state: State<'_, SessionManager>,
     session_id: String,
     schema: Option<String>,
 ) -> AppResult<SchemaGraph> {
-    ensure_diagrams_enabled(crate::flags::experimental("diagrams"))?;
     state.schema_graph(&session_id, schema.as_deref()).await
 }
 
@@ -1085,15 +1068,13 @@ pub async fn schema_graph(
 /// sends the bytes as the raw body and, in headers, the format (`x-tablemax-format`:
 /// `png` | `svg`) and a suggested name (`x-tablemax-name`, percent-encoded), never a path.
 /// The image is checked before the dialog opens (`transfer::image::check_image`); `None`
-/// when the dialog is cancelled; one dialog at a time per window. `Invalid` while
-/// `TABLEMAX_EXPERIMENTAL` does not name `diagrams`.
+/// when the dialog is cancelled; one dialog at a time per window.
 #[tauri::command]
 pub async fn diagram_export_save(
     window: tauri::Window,
     request: tauri::ipc::Request<'_>,
 ) -> AppResult<Option<crate::transfer::image::SavedFile>> {
     use crate::transfer::{dialog, image};
-    ensure_diagrams_enabled(crate::flags::experimental("diagrams"))?;
     let bytes = image::raw_body(request.body())?;
     let (format, name) = image::parse_headers(request.headers())?;
     // Before the body is copied: a call while this window's dialog is open, or a body out
@@ -1735,8 +1716,7 @@ mod tests {
 
     /// The webview chooses the bytes, never the place: the command takes the calling
     /// window (Tauri resolves it, a page cannot name another) and the raw request, no
-    /// path and no other argument; it is behind the diagrams flag and opens its dialog
-    /// over that window, one at a time.
+    /// path and no other argument; it opens its dialog over that window, one at a time.
     #[test]
     fn diagram_export_save_takes_no_path() {
         let source = include_str!("commands.rs");
@@ -1748,7 +1728,6 @@ mod tests {
         let params: Vec<&str> = params.split(',').map(str::trim).filter(|p| !p.is_empty()).collect();
         assert_eq!(params, ["window: tauri::Window", "request: tauri::ipc::Request<'_>"]);
         for call in [
-            "ensure_diagrams_enabled(crate::flags::experimental(\"diagrams\"))?",
             "image::SAVE_DIALOGS.open(window.label())?",
             "dialog::pick_save_over(&window, &stem, kind)",
         ] {
@@ -1758,17 +1737,6 @@ mod tests {
         let at = |what: &str| command.find(what).unwrap_or_else(|| panic!("{what}"));
         assert!(at("SAVE_DIALOGS.open(") < at("check_size(bytes)?"));
         assert!(at("check_size(bytes)?") < at("bytes.to_vec()"));
-    }
-
-    #[test]
-    fn schema_graph_needs_the_diagrams_flag() {
-        assert!(ensure_diagrams_enabled(true).is_ok());
-        let err = ensure_diagrams_enabled(false).unwrap_err();
-        assert_eq!(err.kind, ErrorKind::Invalid);
-        assert_eq!(
-            err.message,
-            "ER diagrams are experimental and switched off; set TABLEMAX_EXPERIMENTAL=diagrams to use them"
-        );
     }
 
     #[test]
