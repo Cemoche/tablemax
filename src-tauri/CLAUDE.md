@@ -126,6 +126,17 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   users and roles; logins and server roles are not read); every statement in the file's
   `ALL_SQL`, tested to be a read that never names a password or hash column nor reads
   `*`: `accounts::secrets_in`, `safety::star_outside_count`).
+  `graph.rs` (ER diagrams, plan `2026-12-08-tablemax-er-diagrams-01.md`): the `SchemaGraph`
+  contract (`GraphTable`, `GraphColumn`, `GraphLink`, `GraphNote`), `GraphBuilder` (what the
+  three readers of `postgres.rs`, `mysql.rs` and `sqlite.rs` give it: keys that name an unknown
+  column are dropped, `REFERENCES p` takes `p`'s primary key, case folding for MySQL and SQLite)
+  and `GraphLimits` (`DEFAULT`: 2,000 tables, 200,000 columns, 50,000 links, 32 MiB of names,
+  30 s; `Session::schema_graph_limited` is the test hook). A read runs as the batch of a dedicated
+  SQL session (`SessionManager::schema_graph`, cancelled by `sql_cancel`), never on the browse
+  session, with no history and no safe mode. `transfer/image.rs`: the diagram export, the bytes
+  come as the raw body of `diagram_export_save` with the format and a suggested name in headers,
+  `check_image` (PNG signature; SVG scanned against an allow-list), one save dialog per window,
+  the answer is a file name and a size, never a path.
   `clickhouse/` (the server's HTTP interface, no native protocol; plan
   `2026-12-08-tablemax-clickhouse-01.md`): `http.rs` (hyper 1 on a stream the app opens itself,
   through `relay::Route`, TLS with `tls::rustls_client_config`, SSH without a local port; the
@@ -195,8 +206,9 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   import fails or is cancelled; a taken name is refused before anything). No command takes a path: files are chosen in dialogs opened by Rust, and
   requests use `deny_unknown_fields`. A table export or import runs on its own connection
   (`SessionManager::open_job_session`); closing a workspace cancels its jobs first.
-- `manager.rs` — `SessionManager`: open workspaces, dedicated SQL sessions, batches,
-  cancellation, secret resolution; document reads (`documents_*`) on the browse
+- `manager.rs` — `SessionManager`: open workspaces (an open in flight is stopped by
+  `cancel_open`, the Connect's Cancel: tunnel and connection closed, `Cancelled`, #608),
+  dedicated SQL sessions, batches, cancellation, secret resolution; document reads (`documents_*`) on the browse
   connection, cancelled per collection by `documents_cancel` (same contract as `cancel`). `manager/board_sessions.rs`:
   metrics board sessions (registered with the SQL sessions, marked: `sql_entry` refuses
   them, so only `board_query`, `cancel` and `close_sql_session` reach one; SQLite opened
@@ -468,8 +480,13 @@ cargo-deny does not check a path dependency: `scripts/vendored-advisories.mjs` d
   the drivers for backend decisions and never serialized. Kinds (`ErrorKind`):
   `Connection`, `Auth`, `Query`, `Cancelled`, `ConnectionLost`, `NotFound`, `Secret`,
   `Io`, `Invalid`, `HostKeyUnknown`, `HostKeyChanged`, `OpenInOtherWindow`,
-  `ConfirmationRequired`, `CertificateUntrusted`, `TlsUnavailable`. Pick the kind the
+  `ConfirmationRequired`, `CertificateUntrusted`, `TlsUnavailable`, `AuthUnsupported` (a
+  login method TableMax does not answer: no password prompt can help, #608). Pick the kind the
   frontend should branch on; a new kind also goes into `ErrorKind` in `src/lib/types.ts`.
+- `ssh` (serialized `"ssh": true` only when set): the error comes from the SSH side, set by
+  TableMax (`AppError::from_ssh`; `manager::open_tunnel` marks everything opening a tunnel
+  returns), never read from a text a database server could send (#608). The frontend asks
+  for an SSH secret only on marked errors.
 - `ConfirmationRequired`: `execute_batch` refuses an unconfirmed batch on a protected
   connection before anything of it runs (message: the indices to confirm). Grid commits
   (`changes_apply`) go through the same guard, every change counting as a write, before

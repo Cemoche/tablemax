@@ -235,6 +235,8 @@ export const strings = {
     testing: "Testing…",
     /** Ends a running Test (#597): its answer is dropped. */
     cancelTest: "Cancel",
+    /** Ends a running Connect (#608): the attempt stops, nothing is left open. */
+    cancelConnect: "Cancel",
     save: "Save",
     saving: "Saving…",
     connecting: "Connecting…",
@@ -306,6 +308,9 @@ export const strings = {
     /** The OK button of a prompt that Save asks (#597): nothing connects. */
     okSave: "Save",
     cancel: "Cancel",
+    /** The password prompt's choice for an account that has none (#608). */
+    noPassword: "No password",
+    noPasswordTip: "This account has no password: Password storage becomes None, and TableMax stops asking",
     password: {
       title: "Password required",
       label: "Password",

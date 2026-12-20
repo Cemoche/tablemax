@@ -910,6 +910,77 @@ sent anywhere but the database and the file you chose.
 Not yet: Excel files, exporting several tables at once, conflict handling on import (update
 or replace), other encodings, and MongoDB.
 
+## Diagrams
+
+TableMax draws the tables of a schema and their foreign keys as an ER diagram, on PostgreSQL,
+MySQL, MariaDB and SQLite (not MongoDB: no entry is offered there). **Experimental until the
+manual check of `docs/notes/er-diagrams-01-manual-check.md` is done:** start TableMax with
+`TABLEMAX_EXPERIMENTAL=diagrams` to see it.
+
+**Opening.** `Ctrl+P`, **Open ER Diagram** (the current schema of the workspace), or the menu of a
+table in the sidebar, **Show in Diagram** (also **Show Table in Diagram** in the palette, on a
+table tab). A diagram is one tab per workspace and schema (the tab is called `Diagram: <schema>`
+and can be renamed); opening it again shows the open one. The tab reads the catalog on a
+connection of its own, in a fixed number of queries whatever the number of tables, shows
+**Reading schema…** with **Cancel**, and reads again with **Reload** (`Ctrl+R`) or Refresh. A
+restored tab reads again when it is shown. Navigation never waits for the read.
+
+**What is drawn.** Tables only (views are not drawn; a partitioned PostgreSQL table is one
+table). Each table is a box: its name, then a row per column with its type and the `PK` and `FK`
+badges (the first 40 columns, then the key columns, then "+ N more columns"); **Keys Only**
+shows the key columns alone. Each foreign key is a link from its column to the referenced one,
+in crow's foot notation: one (a bar) on the referenced side, a zero-or-one circle when a column
+of the key accepts `NULL`, many (the foot) on the side that references, or one when the key's
+columns are the primary key or a unique key. A table that references a table of another schema
+or a table that does not exist is drawn as a dashed placeholder (`not found`). A schema of more
+than 2,000 tables is not drawn: the tab says so.
+
+**Mouse.** Wheel scrolls (Shift: sideways); `Ctrl` + wheel or a pinch zooms (10 % to 200 %)
+around the pointer; drag the background, or use the middle button or `Space`, to pan; drag a
+table to move it (its links follow, `Esc` puts it back); click selects (its links light up),
+double-click opens its data. Text is drawn at 50 % and more; between 20 % and 50 % only table
+names; below, boxes.
+
+**Keyboard.** The diagram area is one tab stop (`Tab` leaves it). Arrow keys move to the nearest
+table that way and the view follows, `Home` and `End` go to the first and last table by name,
+`Enter` opens the data, `Space` selects, `Shift` + arrow moves the table by 16 px, `+` and `-`
+zoom, `0` fits the diagram, `Esc` clears the selection, and any other character starts a search
+in Find. A screen reader hears the area as "Diagram of schema `public`: 312 tables, 455
+relationships" and each table reached with its columns and links; the **Tables Panel** holds
+the same information as text.
+
+**Toolbar and panel.** Zoom out, the zoom level (click: 100 %), zoom in, **Fit**, **Keys Only**,
+**Reset Layout**, **Find table** (filters the panel, marks the tables found; `Enter` selects and
+centres the first), **Neighbours** with a depth of 1 or 2 links (the selected table and the
+tables it references or that reference it, laid out apart; **All tables** returns to the saved
+layout), **Open Data**, **Refresh**, **Export** and the **Tables Panel**. The panel lists the
+tables (searchable), and for the selected one its columns (name, type, key, nullable),
+**References** and **Referenced by** (a button each: it selects and centres the other table),
+**Open Data**, **Open Structure** and **Show Neighbours**.
+
+**Positions.** The first layout is automatic (referenced tables left, the ones that reference
+them right, isolated tables in a grid at the end) and is computed off the interface thread, the
+same for the same schema. As soon as you move a table the positions of all tables and the view
+are kept on this machine for that connection, database and schema (the 50 most recent diagrams).
+On return the diagram takes them again; new tables are placed on the right of the set and a line
+says so, tables that were dropped are forgotten. **Reset Layout** forgets the saved places. The
+Neighbours view does not save its positions.
+
+**Export.** **Export** gives **PNG Image…** or **SVG Image…** for what is shown (every table, or
+the neighbours; Keys Only respected), whole and at full detail whatever the zoom, in the current
+theme, with no selection or highlight; the native save dialog opens (`<schema>-diagram.png`).
+PNG is drawn at twice the size of the diagram, reduced to fit 16,384 px on a side and 64 million
+pixels; below half that scale it is refused with "Too large for PNG; export as SVG". SVG is plain
+vector text without script, link or embedded font. The result is "Saved <file name>" (the folder is
+not shown).
+
+**What it does not do yet.** Views and their dependencies, several schemas in one diagram, named
+sub-set diagrams, a mini map, grouping by name prefix, orthogonal links routed around tables, the
+path between two tables, copy to the clipboard, reading by neighbourhood above 2,000 tables
+(step 2); drawing a link to create a foreign key and every edit (step 3, through structure
+editing); relations inferred for MongoDB (step 4). The notes of
+`docs/notes/er-diagrams-01-followups.md` list the details.
+
 ## Safe mode
 
 Each connection has a safe mode, set in its form or from the toolbar: **Off**, **Confirm

@@ -27,6 +27,11 @@ pub enum ErrorKind {
     /// The SSL mode asks for TLS and the server offers none (fixed text,
     /// `driver::tls::TLS_UNAVAILABLE`).
     TlsUnavailable,
+    /// The server asks for a login method TableMax does not answer (MySQL / MariaDB:
+    /// `mysql_clear_password`, `mysql_old_password`, an unknown plugin, a second change of
+    /// method; `driver::mysql::login_refusal`). Not `Auth`: another password cannot help, so
+    /// the interface shows the message instead of asking for one (#608). TableMax's own text.
+    AuthUnsupported,
 }
 
 #[derive(Debug, Clone, thiserror::Error, Serialize)]
@@ -62,6 +67,13 @@ pub struct AppError {
     /// For the backend only (a timed-out write may still take effect). Never serialized.
     #[serde(skip)]
     pub keyring: Option<KeyringUnanswered>,
+    /// The error comes from the SSH side of the connection (the tunnel, its server, the SSH
+    /// agent, a missing SSH secret), never from the database server (#608). Set by TableMax
+    /// only ([`AppError::from_ssh`]: `manager` marks everything opening a tunnel returns), so
+    /// a database server cannot pass its refusal off as an SSH one by its text. Serialized
+    /// as `"ssh": true` only when set.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ssh: bool,
 }
 
 /// Why a keyring call has no answer (#386).
@@ -84,7 +96,14 @@ impl AppError {
             code: None,
             sqlstate: None,
             keyring: None,
+            ssh: false,
         }
+    }
+
+    /// The same error, marked as coming from the SSH side ([`Self::ssh`]).
+    pub fn from_ssh(mut self) -> Self {
+        self.ssh = true;
+        self
     }
 
     /// The same error, marked as a keyring call without an answer.
@@ -207,6 +226,26 @@ mod tests {
             let out = withhold_if_password(err, pw, "Redis");
             assert_eq!(out.message, "cannot reach the server: refused", "{pw:?}");
         }
+    }
+
+    #[test]
+    fn the_ssh_marker_is_serialized_only_when_set() {
+        let ssh = AppError::new(ErrorKind::Auth, "ssh authentication failed").from_ssh();
+        assert_eq!(
+            serde_json::to_string(&ssh).unwrap(),
+            r#"{"kind":"auth","message":"ssh authentication failed","ssh":true}"#
+        );
+        // A database server's text, whatever it says, carries no marker.
+        let db = AppError::new(ErrorKind::Auth, "ssh authentication failed");
+        assert_eq!(
+            serde_json::to_string(&db).unwrap(),
+            r#"{"kind":"auth","message":"ssh authentication failed"}"#
+        );
+        let unsupported = AppError::new(ErrorKind::AuthUnsupported, "x");
+        assert_eq!(
+            serde_json::to_string(&unsupported).unwrap(),
+            r#"{"kind":"authUnsupported","message":"x"}"#
+        );
     }
 
     #[test]
