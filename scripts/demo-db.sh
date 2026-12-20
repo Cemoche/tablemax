@@ -2,6 +2,9 @@
 # Seed a "shop" demo database (tablemax_demo; MongoDB: shop) into the test containers and a
 # SQLite file, then register one TableMax connection per engine. Usage: demo-db.sh [--no-register]
 # Re-running drops and recreates the demo data. Requires: docker, sqlite3, test-dbs.sh up.
+# SQL Server is on demand (about 2 GB of RAM): TABLEMAX_DEMO_SQLSERVER=1 also starts it, seeds
+# the database `shop` and registers "Demo · SQL Server" (like TABLEMAX_TEST_SQLSERVER=1 for the
+# tests). Never started without that variable.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -14,6 +17,14 @@ PG_PORT="${TABLEMAX_TEST_PG_PORT:-54321}"
 MYSQL_PORT="${TABLEMAX_TEST_MYSQL_PORT:-33061}"
 MARIADB_PORT="${TABLEMAX_TEST_MARIADB_PORT:-33062}"
 MONGO_PORT="${TABLEMAX_TEST_MONGO_PORT:-27117}"
+MSSQL_PORT="${TABLEMAX_TEST_MSSQL_PORT:-14331}"
+case "${TABLEMAX_DEMO_SQLSERVER:-}" in
+  1) DEMO_SQLSERVER=1 ;;
+  "") DEMO_SQLSERVER=0 ;;
+  *) echo "$0: TABLEMAX_DEMO_SQLSERVER='${TABLEMAX_DEMO_SQLSERVER}' is not understood: use 1 or leave it unset." >&2; exit 2 ;;
+esac
+# test-dbs.sh starts the mssql service only with TABLEMAX_TEST_SQLSERVER=1.
+if [[ "$DEMO_SQLSERVER" == 1 ]]; then export TABLEMAX_TEST_SQLSERVER=1; fi
 
 bash scripts/test-dbs.sh up
 
@@ -37,6 +48,14 @@ done
 echo "seeding mongo7…"
 docker exec -i "$PROJECT-mongo7-1" mongosh --quiet -u root -p tablemax --authenticationDatabase admin \
   < scripts/demo/mongo.js
+
+if [[ "$DEMO_SQLSERVER" == 1 ]]; then
+  echo "seeding sql server 2022…"
+  # sa and its password are the fake, documented ones of the test stack (-b: stop at an error).
+  sqlcmd_in() { docker exec -i "$PROJECT-mssql-1" /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P Tablemax-test-1 -b -r0 "$@"; }
+  sqlcmd_in -Q "IF DB_ID(N'shop') IS NOT NULL BEGIN ALTER DATABASE shop SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE shop; END; CREATE DATABASE shop" >/dev/null
+  sqlcmd_in -d shop < scripts/demo/sqlserver.sql >/dev/null
+fi
 
 echo "seeding sqlite → $SQLITE_FILE"
 # Owner-only, like the data directory TableMax creates (it tightens an existing one too).
@@ -72,4 +91,12 @@ conn demo-mariadb "Demo · MariaDB 11"  swatch-5 prod    mariaDb "$MARIADB_PORT"
 # MongoDB: TLS off (the test server takes both), its own settings, authentication on admin.
 mongo_json="{\"id\":\"demo-mongo\",\"name\":\"Demo · MongoDB\",\"color\":\"swatch-4\",\"envTag\":\"dev\",\"kind\":\"mongoDb\",\"host\":\"127.0.0.1\",\"port\":$MONGO_PORT,\"user\":\"root\",\"database\":\"shop\",\"sqlitePath\":null,\"passwordMode\":\"ask\",\"group\":\"Demo\",\"ssl\":{\"mode\":\"disable\"},\"mongo\":{\"srv\":false,\"extraHosts\":[],\"authSource\":\"admin\",\"authMechanism\":\"default\",\"replicaSet\":null,\"options\":[]}}"
 sqlite3 "$APP_DB" "INSERT OR REPLACE INTO connections (id, name, config_json) VALUES ('demo-mongo', 'Demo · MongoDB', '$mongo_json')"
-echo "registered 5 demo connections (server password: tablemax)"
+registered=5
+if [[ "$DEMO_SQLSERVER" == 1 ]]; then
+  # TLS prefer (what a local server gets by default: encrypted, certificate not checked). The
+  # server password is `Tablemax-test-1` (SQL Server refuses a simpler one); never stored.
+  mssql_json="{\"id\":\"demo-sqlserver\",\"name\":\"Demo · SQL Server\",\"color\":\"swatch-6\",\"envTag\":\"dev\",\"kind\":\"sqlServer\",\"host\":\"127.0.0.1\",\"port\":$MSSQL_PORT,\"user\":\"sa\",\"database\":\"shop\",\"sqlitePath\":null,\"passwordMode\":\"ask\",\"group\":\"Demo\",\"ssl\":{\"mode\":\"prefer\"}}"
+  sqlite3 "$APP_DB" "INSERT OR REPLACE INTO connections (id, name, config_json) VALUES ('demo-sqlserver', 'Demo · SQL Server', '$mssql_json')"
+  registered=6
+fi
+echo "registered $registered demo connections (server password: tablemax; SQL Server: Tablemax-test-1)"

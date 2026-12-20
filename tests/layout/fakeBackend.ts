@@ -30,6 +30,11 @@ export interface FakeScenario {
    * `available` is what a manual check finds (`null`, the default: up to date).
    */
   updates?: { askNow?: boolean; available?: Record<string, unknown> | null };
+  /**
+   * `backup_tools` answer (backup plan, Task 10); the default lists tools with long paths
+   * and added folders. `{ folders: [], tools: [] }` shows the install help.
+   */
+  backupTools?: { folders: string[]; tools: Record<string, unknown>[] };
   /** The connection edits structure (off on every engine in a default build): Truncate… / Drop…. */
   structureEditing?: boolean;
 }
@@ -197,6 +202,17 @@ export function installFakeBackend(scenario: FakeScenario): void {
     update_check: () => s.updates?.available ?? null,
     update_skip: () => null,
     update_cancel: () => null,
+    // Backup tools (no scan: a fixed list, long paths to see where they are cut)
+    backup_tools: () =>
+      s.backupTools ?? {
+        folders: ["/usr/lib/postgresql/16/bin", `/opt/${LONG}/${LONG}/bin`],
+        tools: [
+          { id: "a1", kind: "pgDump", flavor: "postgres", version: "16.4", path: "/usr/lib/postgresql/16/bin/pg_dump", source: "folder" },
+          { id: "a2", kind: "pgDump", flavor: "postgres", version: "17.2", path: `/opt/${LONG}/${LONG}/bin/pg_dump`, source: "folder" },
+          { id: "a3", kind: "mysqlDump", flavor: "mysql", version: "8.0.40", path: "/usr/bin/mysqldump", source: "path" },
+          { id: "a4", kind: "mariadbDump", flavor: "mariadb", version: "11.4.2", path: "/usr/local/bin/mariadb-dump", source: "known" },
+        ],
+      },
     connections_repair_notice: () => ({ repaired: [], check: [], rebuilt: [] }),
     ssh_hosts_list: () => ["bastion", "build-server-with-a-rather-long-alias.internal.example.test"],
     connection_save: (a) => {
