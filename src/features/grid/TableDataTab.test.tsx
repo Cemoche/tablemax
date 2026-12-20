@@ -3297,10 +3297,10 @@ test("grid_menu_export_entries: Selected rows is off with its reason on a view; 
   unmount();
 
   useWorkspaces.setState({
-    workspaces: [workspaceOf({ dialect: "clickHouse", capabilities: clickHouseCapabilities })],
+    workspaces: [workspaceOf({ dialect: "sqlServer", capabilities: sqlCapabilities("sqlServer") })],
   });
   vi.mocked(ipc.tableInfo).mockResolvedValue(tableInfo());
-  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="clickHouse" />);
+  render(<TableDataTab workspaceId="w1" tabId="t1" object={obj} dialect="sqlServer" />);
   await waitFor(() => expect(grid).not.toBeNull());
   act(() => grid!.editing?.onContextMenu(0, null, 5, 5));
   expect(screen.queryByRole("menuitem", { name: strings.grid.menu.exportAllLabel })).toBeNull();

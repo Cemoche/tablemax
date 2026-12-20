@@ -7,9 +7,10 @@
 //! [`MAX_TYPE_NAME_BYTES`]. A name it cannot read is an unknown type: shown as text, its name
 //! kept, never a panic.
 
+use super::tsv::Fidelity;
 use crate::value::{
-    BYTES_PREVIEW, CellValue, TEXT_PREVIEW_CHARS, bytes_value, decimal_cell, float_value,
-    int_value, json_cell, text_cell,
+    BYTES_PREVIEW, CellValue, TEXT_PREVIEW_CHARS, bytes_value, bytes_whole, decimal_cell,
+    float_value, int_value, json_cell, text_cell,
 };
 
 /// Deepest nesting of type arguments read (`Array(Array(…))`); deeper is an unknown type.
@@ -169,14 +170,17 @@ impl Seen<'_> {
     }
 }
 
-/// The cell of one non-`NULL` field of a column of type `ty` (spec §6.3). `full`: text and
-/// JSON whole (the caller bounded the field); otherwise cut to `TEXT_PREVIEW_CHARS`. A
-/// value that does not read as its type is shown as text, never lost.
-pub(super) fn cell(ty: &ChType, v: &Seen<'_>, full: bool) -> CellValue {
-    let text = || string_cell(v, full);
+/// The cell of one non-`NULL` field of a column of type `ty` (spec §6.3). `Full`: text and
+/// JSON whole (the caller bounded the field); `Whole`: bytes too, every byte; `Preview`:
+/// cut to `TEXT_PREVIEW_CHARS` / `BYTES_PREVIEW`. A value that does not read as its type
+/// is shown as text, never lost.
+pub(super) fn cell(ty: &ChType, v: &Seen<'_>, fidelity: Fidelity) -> CellValue {
+    let full = fidelity != Fidelity::Preview;
+    let whole = fidelity == Fidelity::Whole;
+    let text = || string_cell(v, full, whole);
     match ty.kind {
-        ChKind::AggregateState => bytes_cell(v),
-        ChKind::FixedString => fixed_string_cell(v, full),
+        ChKind::AggregateState => bytes_cell(v, whole),
+        ChKind::FixedString => fixed_string_cell(v, full, whole),
         ChKind::Int { signed, .. } => v
             .whole_str()
             .and_then(|s| int_cell(s, signed))
@@ -205,14 +209,14 @@ pub(super) fn cell(ty: &ChType, v: &Seen<'_>, full: bool) -> CellValue {
 
 /// Text (cut to its preview unless `full`) when the field is UTF-8, else bytes: never a
 /// lossy U+FFFD.
-fn string_cell(v: &Seen<'_>, full: bool) -> CellValue {
+fn string_cell(v: &Seen<'_>, full: bool, whole: bool) -> CellValue {
     if !v.utf8 {
-        return bytes_cell(v);
+        return bytes_cell(v, whole);
     }
     if !v.cut() {
         return match std::str::from_utf8(v.kept) {
             Ok(s) => text_cell(s.to_string(), full),
-            Err(_) => bytes_cell(v),
+            Err(_) => bytes_cell(v, whole),
         };
     }
     // Cut: the kept start holds at least `TEXT_PREVIEW_CHARS` characters (the decoder keeps
@@ -231,8 +235,12 @@ fn string_cell(v: &Seen<'_>, full: bool) -> CellValue {
     }
 }
 
-/// Bytes: the length of the whole field, the preview of its start.
-fn bytes_cell(v: &Seen<'_>) -> CellValue {
+/// Bytes: the length of the whole field, the preview of its start (`whole`, a field the
+/// decoder kept whole: every byte).
+fn bytes_cell(v: &Seen<'_>, whole: bool) -> CellValue {
+    if whole && !v.cut() {
+        return bytes_whole(v.kept);
+    }
     match bytes_value(&v.kept[..v.kept.len().min(BYTES_PREVIEW)]) {
         CellValue::Bytes { hex_preview, .. } => CellValue::Bytes {
             len: v.len,
@@ -244,19 +252,19 @@ fn bytes_cell(v: &Seen<'_>) -> CellValue {
 
 /// `FixedString(N)`: trailing zeros removed; text if the rest is UTF-8 without a NUL, else
 /// bytes (every byte, trailing zeros included).
-fn fixed_string_cell(v: &Seen<'_>, full: bool) -> CellValue {
+fn fixed_string_cell(v: &Seen<'_>, full: bool, whole: bool) -> CellValue {
     if v.cut() {
         return if v.nul {
-            bytes_cell(v)
+            bytes_cell(v, whole)
         } else {
-            string_cell(v, full)
+            string_cell(v, full, whole)
         };
     }
     let end = v.kept.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
     let rest = &v.kept[..end];
     match std::str::from_utf8(rest) {
         Ok(s) if !rest.contains(&0) => text_cell(s.to_string(), full),
-        _ => bytes_cell(v),
+        _ => bytes_cell(v, whole),
     }
 }
 
@@ -831,36 +839,36 @@ mod tests {
         let u64t = parse_type("UInt64");
         let i256 = parse_type("Int256");
         let u8t = parse_type("UInt8");
-        assert_eq!(cell(&u8t, &seen(b"255"), false), CellValue::Int(255));
+        assert_eq!(cell(&u8t, &seen(b"255"), Fidelity::Preview), CellValue::Int(255));
         assert_eq!(
-            cell(&u64t, &seen(b"18446744073709551615"), false),
+            cell(&u64t, &seen(b"18446744073709551615"), Fidelity::Preview),
             CellValue::BigInt("18446744073709551615".into())
         );
         assert_eq!(
-            cell(&u64t, &seen(b"9007199254740992"), false),
+            cell(&u64t, &seen(b"9007199254740992"), Fidelity::Preview),
             CellValue::BigInt("9007199254740992".into())
         );
         assert_eq!(
-            cell(&u64t, &seen(b"9007199254740991"), false),
+            cell(&u64t, &seen(b"9007199254740991"), Fidelity::Preview),
             CellValue::Int(9_007_199_254_740_991)
         );
         let min256 =
             "-57896044618658097711785492504343953926634992332820282019728792003956564819968";
         assert_eq!(
-            cell(&i256, &seen(min256.as_bytes()), false),
+            cell(&i256, &seen(min256.as_bytes()), Fidelity::Preview),
             CellValue::BigInt(min256.into())
         );
         // Not an integer: kept as text.
         assert_eq!(
-            cell(&u64t, &seen(b"-1"), false),
+            cell(&u64t, &seen(b"-1"), Fidelity::Preview),
             CellValue::Text("-1".into())
         );
         assert_eq!(
-            cell(&u64t, &seen(b"1e3"), false),
+            cell(&u64t, &seen(b"1e3"), Fidelity::Preview),
             CellValue::Text("1e3".into())
         );
         assert_eq!(
-            cell(&u64t, &seen(b""), false),
+            cell(&u64t, &seen(b""), Fidelity::Preview),
             CellValue::Text(String::new())
         );
     }
@@ -868,26 +876,26 @@ mod tests {
     #[test]
     fn floats_decimals_bools() {
         let f = parse_type("Float64");
-        assert_eq!(cell(&f, &seen(b"1.5"), false), CellValue::Float(1.5));
+        assert_eq!(cell(&f, &seen(b"1.5"), Fidelity::Preview), CellValue::Float(1.5));
         assert_eq!(
-            cell(&f, &seen(b"nan"), false),
+            cell(&f, &seen(b"nan"), Fidelity::Preview),
             CellValue::Text("NaN".into())
         );
         assert_eq!(
-            cell(&f, &seen(b"-nan"), false),
+            cell(&f, &seen(b"-nan"), Fidelity::Preview),
             CellValue::Text("NaN".into())
         );
         assert_eq!(
-            cell(&f, &seen(b"inf"), false),
+            cell(&f, &seen(b"inf"), Fidelity::Preview),
             CellValue::Text("Infinity".into())
         );
         assert_eq!(
-            cell(&f, &seen(b"-inf"), false),
+            cell(&f, &seen(b"-inf"), Fidelity::Preview),
             CellValue::Text("-Infinity".into())
         );
-        assert_eq!(cell(&f, &seen(b"1e-7"), false), CellValue::Float(1e-7));
+        assert_eq!(cell(&f, &seen(b"1e-7"), Fidelity::Preview), CellValue::Float(1e-7));
         assert_eq!(
-            cell(&f, &seen(b"infinity!"), false),
+            cell(&f, &seen(b"infinity!"), Fidelity::Preview),
             CellValue::Text("infinity!".into())
         );
         let d = parse_type("Decimal(38, 10)");
@@ -895,46 +903,46 @@ mod tests {
             cell(
                 &d,
                 &seen(b"-1234567890123456789012345678.0123456789"),
-                false
+                Fidelity::Preview
             ),
             CellValue::Decimal("-1234567890123456789012345678.0123456789".into())
         );
         assert_eq!(
-            cell(&d, &seen(b"12"), false),
+            cell(&d, &seen(b"12"), Fidelity::Preview),
             CellValue::Decimal("12".into())
         );
-        assert_eq!(cell(&d, &seen(b"1."), false), CellValue::Text("1.".into()));
+        assert_eq!(cell(&d, &seen(b"1."), Fidelity::Preview), CellValue::Text("1.".into()));
         let b = parse_type("Bool");
-        assert_eq!(cell(&b, &seen(b"true"), false), CellValue::Bool(true));
-        assert_eq!(cell(&b, &seen(b"false"), false), CellValue::Bool(false));
-        assert_eq!(cell(&b, &seen(b"1"), false), CellValue::Text("1".into()));
+        assert_eq!(cell(&b, &seen(b"true"), Fidelity::Preview), CellValue::Bool(true));
+        assert_eq!(cell(&b, &seen(b"false"), Fidelity::Preview), CellValue::Bool(false));
+        assert_eq!(cell(&b, &seen(b"1"), Fidelity::Preview), CellValue::Text("1".into()));
     }
 
     #[test]
     fn strings_fixed_strings_and_states() {
         let s = parse_type("String");
         assert_eq!(
-            cell(&s, &seen(b"\xff\x00"), false),
+            cell(&s, &seen(b"\xff\x00"), Fidelity::Preview),
             CellValue::Bytes {
                 len: 2,
                 hex_preview: "ff00".into()
             }
         );
         assert_eq!(
-            cell(&s, &seen("é".as_bytes()), false),
+            cell(&s, &seen("é".as_bytes()), Fidelity::Preview),
             CellValue::Text("é".into())
         );
         let fx = parse_type("FixedString(4)");
         assert_eq!(
-            cell(&fx, &seen(b"ab\0\0"), false),
+            cell(&fx, &seen(b"ab\0\0"), Fidelity::Preview),
             CellValue::Text("ab".into())
         );
         assert_eq!(
-            cell(&fx, &seen(b"\0\0\0\0"), false),
+            cell(&fx, &seen(b"\0\0\0\0"), Fidelity::Preview),
             CellValue::Text(String::new())
         );
         assert_eq!(
-            cell(&fx, &seen(b"a\0b\0"), false),
+            cell(&fx, &seen(b"a\0b\0"), Fidelity::Preview),
             CellValue::Bytes {
                 len: 4,
                 hex_preview: "61006200".into()
@@ -942,7 +950,7 @@ mod tests {
         );
         let state = parse_type("AggregateFunction(uniq, UInt64)");
         assert_eq!(
-            cell(&state, &seen(b"abc"), false),
+            cell(&state, &seen(b"abc"), Fidelity::Preview),
             CellValue::Bytes {
                 len: 3,
                 hex_preview: "616263".into()
