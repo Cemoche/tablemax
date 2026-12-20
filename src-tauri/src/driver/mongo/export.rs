@@ -26,14 +26,16 @@
 //! workspace closing, `out` closing) drops the cursor, which the driver kills on the
 //! server (`killCursors`). That alone leaves a cursor open when the future is dropped
 //! before the driver built the cursor, while the `find` runs or after it answered: the
-//! server finishes the `find` whatever happens to the connection and opens the cursor,
-//! which no one kills before the server's ten-minute idle timeout (#912). So the `find`
+//! server stops a `find` whose connection closed only if it notices in time
+//! (`ClientDisconnect`), else it finishes it and opens the cursor, which no one kills
+//! before the server's ten-minute idle timeout (#912). So the `find`
 //! and its `getMore`s run in an explicit session of their own, and a future dropped before
 //! the cursor is exhausted sends `killSessions` for it (`ExportSession`: the server kills
 //! the session's operation in progress and closes its cursors; a user may always kill its
 //! own sessions; the session goes back to the pool only once the kill is answered). The
 //! kill goes to the server the `find` was sent to (#915), not wherever the read preference
-//! would pick again. A server without sessions gets the `find` in no session, with only the
+//! would pick again. The kill is sent in the background: a `find` that answers before it
+//! lands opens its cursor, which the kill then closes (#983). A server without sessions gets the `find` in no session, with only the
 //! driver's `killCursors`.
 //!
 //! Formats. JSON: an array, one document per line, in relaxed or canonical Extended JSON
