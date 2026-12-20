@@ -53,7 +53,13 @@ pub struct Job {
     canceller: Mutex<Option<Arc<dyn Canceller>>>,
     /// The part files being written, removed at app exit.
     parts: PartPaths,
+    /// Kills the job's external process synchronously (a backup's dump tool), at app exit.
+    hard_kill: Mutex<Option<HardKill>>,
 }
+
+/// A synchronous kill of a job's process, safe to call at any time (a no-op once the
+/// process was reaped).
+pub type HardKill = Arc<dyn Fn() + Send + Sync>;
 
 impl std::fmt::Debug for Job {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -83,6 +89,7 @@ impl Job {
             finished: watch::Sender::new(false),
             canceller: Mutex::new(None),
             parts: PartPaths::default(),
+            hard_kill: Mutex::new(None),
         }
     }
 
@@ -102,6 +109,13 @@ impl Job {
     /// [`Self::is_cancelled`] after setting it.
     pub fn set_canceller(&self, canceller: Arc<dyn Canceller>) {
         *lock(&self.canceller) = Some(canceller);
+    }
+
+    /// What kills the job's process at app exit ([`Transfers::shutdown`]), where no runtime
+    /// is left to run the canceller and no system kills it for us (macOS has neither
+    /// `PR_SET_PDEATHSIG` nor job objects).
+    pub fn set_hard_kill(&self, kill: HardKill) {
+        *lock(&self.hard_kill) = Some(kill);
     }
 
     /// The part files the job writes (removed by [`Transfers::shutdown`]): a writer adds
@@ -314,13 +328,18 @@ impl Transfers {
         .await;
     }
 
-    /// At app exit (synchronous, no runtime needed): raises every job's flag and removes
-    /// their part files, so no partial file outlives the app.
+    /// At app exit (synchronous, no runtime needed): raises every job's flag, kills its
+    /// process (a dump tool that would otherwise go on writing, or recreate a part's name),
+    /// and removes their part files, so no partial file outlives the app.
     pub fn shutdown(&self) {
         let jobs: Vec<Arc<Job>> = lock(&self.jobs).values().cloned().collect();
         for job in jobs {
             // Flag first: a writer creating its part checks it after the file exists.
             job.cancelled.store(true, SeqCst);
+            let kill = lock(&job.hard_kill).clone();
+            if let Some(kill) = kill {
+                kill();
+            }
             for part in job.parts.take_all() {
                 let _ = std::fs::remove_file(part);
             }

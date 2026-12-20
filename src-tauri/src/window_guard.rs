@@ -543,6 +543,7 @@ mod tests {
         ("workspace_switch_database", "workspace_id"),
         ("transfer_cancel", "job_id"),
         ("backup_preview", "workspace_id"),
+        ("backup_start", "workspace_id"),
     ];
 
     /// For every command of the table in `lib.rs` and every parameter it reads from the

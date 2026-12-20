@@ -135,6 +135,31 @@ impl SessionManager {
         })
     }
 
+    /// Safe mode for a backup (`backup_start` calls it first, before the save dialog, any
+    /// keyring read or process): on a workspace whose effective mode
+    /// (`workspace_safe_mode`, fails closed) is not `Off`, an unconfirmed backup is refused
+    /// with `ConfirmationRequired` (message `"0"`). Nothing is recorded in the history.
+    pub async fn backup_guard(&self, workspace_id: &str, confirmed: bool) -> AppResult<()> {
+        let mode = self.workspace_safe_mode(workspace_id).await?;
+        if mode != crate::store::SafeMode::Off && !confirmed {
+            return Err(AppError::new(ErrorKind::ConfirmationRequired, "0"));
+        }
+        Ok(())
+    }
+
+    /// The password a backup of `workspace_id` connects with, read right before the dump
+    /// starts, by the rules of a new connection of the workspace (`connect_sql`): the
+    /// secret the workspace holds (asked at connect), else the keyring entry while it still
+    /// follows the workspace's connection (`unbind_stale_keyring`, then `bound_secret`
+    /// under the identity lock). `None` for a connection without password. The caller
+    /// writes it to the password file and drops it.
+    pub async fn backup_password(&self, workspace_id: &str) -> AppResult<Option<String>> {
+        let mut r = self.reconnect_material(workspace_id)?;
+        self.unbind_stale_keyring(&mut r).await?;
+        let opened = r.config.clone();
+        self.resolve_password(&opened, r.password.take()).await
+    }
+
     /// Puts a workspace with the given browse connection in the state, as if it had been
     /// opened (preview and job tests with fake sessions).
     #[cfg(any(test, feature = "test-hooks"))]

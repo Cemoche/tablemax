@@ -939,6 +939,44 @@ pub async fn backup_preview(
     backup::preview::preview(&state, &backup, &workspace_id, &request).await
 }
 
+/// Backs up a database to a file chosen in the native save dialog, which this command
+/// opens (backup plan Task 7). In order: safe mode (`backup_guard`: an unconfirmed backup
+/// of a protected connection is `ConfirmationRequired` before the dialog, any keyring read
+/// or process), the request and its tool (`backup_preview`: refusals, and `NotFound` naming
+/// the missing tool), the dialog (`None` when cancelled), then the job
+/// (`backup::job::start`), whose events arrive on `on_event`.
+#[tauri::command]
+pub async fn backup_start(
+    window: tauri::Window,
+    state: State<'_, SessionManager>,
+    backup: State<'_, BackupState>,
+    workspace_id: String,
+    request: BackupRequest,
+    confirmed: bool,
+    on_event: Channel<TransferEvent>,
+) -> AppResult<Option<TransferStart>> {
+    state.backup_guard(&workspace_id, confirmed).await?;
+    let preview = backup::preview::preview(&state, &backup, &workspace_id, &request).await?;
+    if let Some(missing) = &preview.missing {
+        return Err(backup::job::missing_error(missing));
+    }
+    // The job runs exactly this tool, or refuses.
+    let shown_tool = preview.tool.as_ref().map(|t| t.id.clone()).unwrap_or_default();
+    let kind = backup::preview::save_kind(&request);
+    let suffix = format!(".{}", kind.extension());
+    let stem = preview.file_name.strip_suffix(&suffix).unwrap_or(&preview.file_name);
+    let Some(target) = dialog::pick_save_over(&window, stem, kind).await? else {
+        return Ok(None);
+    };
+    let sink: EventSink = Arc::new(move |event| {
+        // A closed webview just drops the event; the job still ends and cleans up.
+        let _ = on_event.send(event);
+    });
+    backup::job::start(&state, &backup, &workspace_id, request, &shown_tool, target, sink)
+        .await
+        .map(Some)
+}
+
 /// Exports rows to a file chosen in the native save dialog, which this command opens (no
 /// path ever comes from the webview). The request is refused before the dialog when the
 /// export would refuse it (`transfer::export::check`); `None` when the dialog is
