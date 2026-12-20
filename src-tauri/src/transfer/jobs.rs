@@ -6,13 +6,14 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use serde::Serialize;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use super::ledger::PartLedger;
 use super::{MAX_JOBS_PER_WORKSPACE, PROGRESS_EVERY};
 use crate::driver::Canceller;
 use crate::error::{AppError, AppResult, ErrorKind};
@@ -79,7 +80,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Job {
-    fn new(workspace_id: &str, kind: JobKind) -> Self {
+    fn new(workspace_id: &str, kind: JobKind, ledger: Option<Arc<PartLedger>>) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             workspace_id: workspace_id.to_string(),
@@ -88,7 +89,7 @@ impl Job {
             cancelling: AtomicBool::new(false),
             finished: watch::Sender::new(false),
             canceller: Mutex::new(None),
-            parts: PartPaths::default(),
+            parts: PartPaths::with_ledger(ledger),
             hard_kill: Mutex::new(None),
         }
     }
@@ -129,27 +130,74 @@ impl Job {
     }
 }
 
+/// A part file and its ledger record, once written.
+type PartEntry = (PathBuf, Option<PathBuf>);
+
 /// The part files of one job (a job may write several, e.g. a dump then its gzip). A
-/// shared handle: a writer thread keeps it to remove its part once done.
+/// shared handle: a writer thread keeps it to remove its part once done. With the app's
+/// [`PartLedger`], each part that exists is also recorded on disk until it is moved or
+/// removed, so the next start removes it after a crash (#984).
 #[derive(Clone, Default)]
-pub struct PartPaths(Arc<Mutex<Vec<PathBuf>>>);
+pub struct PartPaths {
+    /// Each part, with its ledger record once written.
+    parts: Arc<Mutex<Vec<PartEntry>>>,
+    ledger: Option<Arc<PartLedger>>,
+}
 
 impl PartPaths {
-    pub fn add(&self, path: PathBuf) {
-        lock(&self.0).push(path);
+    fn with_ledger(ledger: Option<Arc<PartLedger>>) -> Self {
+        PartPaths {
+            parts: Arc::default(),
+            ledger,
+        }
     }
 
+    /// Registers `path` before it is created (an exit meanwhile still removes it).
+    pub fn add(&self, path: PathBuf) {
+        lock(&self.parts).push((path, None));
+    }
+
+    /// The part at `path` now exists, held as `file`: recorded in the ledger (best effort).
+    /// Blocking.
+    pub fn created(&self, path: &Path, file: &std::fs::File) {
+        let Some(ledger) = &self.ledger else { return };
+        let Some(record) = ledger.record(path, file) else { return };
+        let mut parts = lock(&self.parts);
+        match parts.iter_mut().find(|(p, r)| p == path && r.is_none()) {
+            Some(entry) => entry.1 = Some(record),
+            // Removed meanwhile (an exit): the record goes too.
+            None => PartLedger::forget(&record),
+        }
+    }
+
+    /// The part at `path` was moved or removed: no longer registered, its record goes.
+    /// Blocking (a small file removal).
     pub fn remove(&self, path: &Path) {
-        lock(&self.0).retain(|p| p != path);
+        let gone: Vec<Option<PathBuf>> = {
+            let mut parts = lock(&self.parts);
+            let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut *parts).into_iter().partition(|(p, _)| p == path);
+            *parts = kept;
+            gone.into_iter().map(|(_, r)| r).collect()
+        };
+        for record in gone.into_iter().flatten() {
+            PartLedger::forget(&record);
+        }
     }
 
     /// The registered paths (tests, diagnostics).
     pub fn list(&self) -> Vec<PathBuf> {
-        lock(&self.0).clone()
+        lock(&self.parts).iter().map(|(p, _)| p.clone()).collect()
     }
 
-    fn take_all(&self) -> Vec<PathBuf> {
-        std::mem::take(&mut *lock(&self.0))
+    /// At exit: every part file is removed, then its record.
+    fn remove_all(&self) {
+        let all = std::mem::take(&mut *lock(&self.parts));
+        for (part, record) in all {
+            let _ = std::fs::remove_file(part);
+            if let Some(record) = record {
+                PartLedger::forget(&record);
+            }
+        }
     }
 }
 
@@ -245,11 +293,19 @@ pub struct Picked {
 pub struct Transfers {
     jobs: JobMap,
     picks: Mutex<HashMap<String, Pick>>,
+    /// Where the part files of jobs are recorded (#984), set once at app start.
+    ledger: OnceLock<Arc<PartLedger>>,
 }
 
 impl Transfers {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// At app start, before any job: the part files of later jobs are recorded in `ledger`.
+    /// A second call is ignored.
+    pub fn set_ledger(&self, ledger: PartLedger) {
+        let _ = self.ledger.set(Arc::new(ledger));
     }
 
     /// Registers a job of `workspace_id`; `Invalid` ([`TOO_MANY_JOBS`]) when
@@ -263,7 +319,7 @@ impl Transfers {
         if running >= MAX_JOBS_PER_WORKSPACE {
             return Err(AppError::new(ErrorKind::Invalid, TOO_MANY_JOBS));
         }
-        let job = Arc::new(Job::new(workspace_id, kind));
+        let job = Arc::new(Job::new(workspace_id, kind, self.ledger.get().cloned()));
         jobs.insert(job.id.clone(), job.clone());
         Ok(JobGuard {
             job,
@@ -340,9 +396,7 @@ impl Transfers {
             if let Some(kill) = kill {
                 kill();
             }
-            for part in job.parts.take_all() {
-                let _ = std::fs::remove_file(part);
-            }
+            job.parts.remove_all();
         }
     }
 

@@ -293,12 +293,21 @@ fn start(app: &mut tauri::App) -> Result<(), SetupError> {
         )),
         app: dir.join("known_hosts"),
     };
-    app.manage(
-        SessionManager::new(Arc::new(store), os_keyring(), known_hosts)
-            .with_queries_dir(dir.join("queries"))
-            // The daily keyring cleanup, after the first keyring use (`keyring_sweep`).
-            .with_keyring_sweep(),
-    );
+    let manager = SessionManager::new(Arc::new(store), os_keyring(), known_hosts)
+        .with_queries_dir(dir.join("queries"))
+        // The daily keyring cleanup, after the first keyring use (`keyring_sweep`).
+        .with_keyring_sweep();
+    // Before any transfer: the part files a crash of an earlier instance left next to the
+    // user's files are removed (only the recorded ones, still the same file), and the parts
+    // of this instance's jobs are recorded from now on (#984).
+    match transfer::ledger::PartLedger::open(dir.join(transfer::ledger::LEDGER_DIR)) {
+        Ok(ledger) => {
+            ledger.sweep(&backup::child::pid_alive);
+            manager.transfers().set_ledger(ledger);
+        }
+        Err(e) => stderr::notice(&format!("tablemax: the transfer part ledger could not be made: {e}")),
+    }
+    app.manage(manager);
     // Backups (off for users until the plan's Task 12): this process's private run folder,
     // swept of what a crash left (password files, folders of instances that are gone)
     // before any backup command can run, and removed at exit (`run_event`).
