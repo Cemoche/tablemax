@@ -10,9 +10,12 @@
 //! - In the content buffer [`SecretFile::write`] builds ([`pgpass_line`] /
 //!   [`mysql_option_file`]), dropped before it returns.
 //! - In the file `<run dir>/backup-<16 hex>.cred`: created `O_EXCL` (never through a link),
-//!   0600 on Unix, in the run folder (0700 on Unix; `$XDG_RUNTIME_DIR/tablemax`, a tmpfs, on
-//!   Linux when it exists). It is removed when the [`SecretFile`] is dropped (success,
-//!   failure, cancel, panic unwinding) and by [`sweep`] at the next start (a crash, a kill).
+//!   0600 on Unix, in this process's run folder `<base>/<pid>` (both 0700 and checked to be
+//!   the user's own on Unix; `<base>` is `$XDG_RUNTIME_DIR/tablemax`, a tmpfs, on Linux and
+//!   `$TMPDIR/tablemax` on macOS when that folder is the user's and closed to others, else
+//!   `<local data>/run`). It is removed when the [`SecretFile`] is dropped (success,
+//!   failure, cancel, panic unwinding), by [`remove_own`] at exit, and by [`sweep`] at the
+//!   next start (a crash, a kill), which spares the folders of instances still running.
 //! - Never in argv (the tool is given the file's path), in an environment (the child's is a
 //!   short allow-list, [`child_env`]; the app's own is not inherited), stdin (null), a log,
 //!   an error or a `Debug` output.
@@ -55,38 +58,167 @@ const UNSAFE_PASSWORD: &str = "this password cannot be passed to the dump tool s
 const CRED_PREFIX: &str = "backup-";
 const CRED_SUFFIX: &str = ".cred";
 
-/// The private run folder: `<runtime>/tablemax` when the system has a per-user runtime folder
-/// (`$XDG_RUNTIME_DIR` on Linux, an absolute path), else `<local_data>/run`. Created 0700 on
-/// Unix, an existing one tightened to 0700; a symbolic link there is refused. Blocking.
+/// The system's per-user private folder for short-lived files, for [`run_dir`]: Linux
+/// `$XDG_RUNTIME_DIR` (a tmpfs), macOS `$TMPDIR` (the per-user `/var/folders/…/T`, outside
+/// Time Machine). `None` on Windows, where the run folder stays in the local app data.
+pub fn default_runtime() -> Option<PathBuf> {
+    match Platform::current() {
+        Platform::Linux => std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+        Platform::MacOs => std::env::var_os("TMPDIR").map(PathBuf::from),
+        Platform::Windows => None,
+    }
+}
+
+/// A runtime folder may hold the run folder only when it is the user's own (`uid` is the
+/// effective user) and neither the group nor others may write in it: otherwise another
+/// user could have created `tablemax` there first, or swap what is in it.
+#[cfg(unix)]
+fn runtime_is_private(uid: u32, mode: u32, euid: u32) -> bool {
+    uid == euid && mode & 0o022 == 0
+}
+
+/// The run folder (and the per-process folder in it) must be the user's own and owner-only.
+#[cfg(unix)]
+fn folder_is_ours(uid: u32, mode: u32, euid: u32) -> bool {
+    uid == euid && mode & 0o077 == 0
+}
+
+#[cfg(unix)]
+fn euid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// Whether `runtime` (absolute, a folder) passes [`runtime_is_private`].
+fn runtime_usable(runtime: &Path) -> bool {
+    if !runtime.is_absolute() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(runtime)
+            .is_ok_and(|m| m.is_dir() && runtime_is_private(m.uid(), m.mode() & 0o7777, euid()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(runtime).is_ok_and(|m| m.is_dir())
+    }
+}
+
+/// Creates `dir` owner-only (an existing one tightened, a link refused), then checks through
+/// a descriptor opened without following a link that it is a folder of this user, 0700.
+fn private_folder(dir: &Path) -> std::io::Result<()> {
+    crate::private_fs::create_private_dir_all(dir)?;
+    crate::private_fs::restrict_mode(dir, 0o700)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(dir)?;
+        let m = f.metadata()?;
+        if !m.is_dir() || !folder_is_ours(m.uid(), m.mode() & 0o7777, euid()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "the folder belongs to another user or is open to others",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    if !std::fs::symlink_metadata(dir)?.is_dir() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a folder"));
+    }
+    Ok(())
+}
+
+/// This process's private run folder, `<base>/<pid>`: `<runtime>/tablemax` when `runtime`
+/// ([`default_runtime`]) is absolute and [`runtime_is_private`], else `<local_data>/run`.
+/// Both levels are created owner-only and checked to be this user's own, 0700 (Unix).
+/// One folder per running instance, so one app's start-up [`sweep`] never removes another's
+/// password file. Blocking.
 pub fn run_dir(runtime: Option<PathBuf>, local_data: &Path) -> AppResult<PathBuf> {
-    let dir = match runtime {
-        Some(r) if r.is_absolute() => r.join("tablemax"),
+    let base = match runtime {
+        Some(r) if runtime_usable(&r) => r.join("tablemax"),
         _ => local_data.join("run"),
     };
-    let fail = |e: std::io::Error| {
-        AppError::new(ErrorKind::Io, format!("cannot prepare the private folder {}: {e}", dir.display()))
-    };
-    crate::private_fs::create_private_dir_all(&dir).map_err(fail)?;
-    let meta = std::fs::symlink_metadata(&dir).map_err(fail)?;
-    if !meta.is_dir() {
-        return Err(fail(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a folder")));
+    let dir = base.join(std::process::id().to_string());
+    for d in [&base, &dir] {
+        private_folder(d).map_err(|e| {
+            AppError::new(ErrorKind::Io, format!("cannot prepare the private folder {}: {e}", d.display()))
+        })?;
     }
-    crate::private_fs::restrict_mode(&dir, 0o700).map_err(fail)?;
     Ok(dir)
 }
 
-/// Removes the password files a previous run left in `run_dir` (a crash, a kill). Errors
-/// are ignored: a file that cannot be removed now is tried again at the next start.
-pub fn sweep(run_dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(run_dir) else { return };
+fn is_cred(name: &str) -> bool {
+    name.starts_with(CRED_PREFIX) && name.ends_with(CRED_SUFFIX)
+}
+
+fn remove_creds(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if name.starts_with(CRED_PREFIX) && name.ends_with(CRED_SUFFIX) {
+        if entry.file_name().to_str().is_some_and(is_cred) {
             // `remove_file` on a link removes the link, never its target.
             let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+/// Whether a process with this id runs (an access refusal counts as running).
+pub fn pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
+        if pid <= 0 {
+            return false;
+        }
+        // SAFETY: signal 0 only checks that the process exists.
+        let found = unsafe { libc::kill(pid, 0) } == 0;
+        found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+        // SAFETY: plain Win32 calls on a handle opened here and closed before returning.
+        unsafe {
+            let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let running = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+            CloseHandle(h);
+            running
+        }
+    }
+}
+
+/// At start (Task 6 calls it from `setup`, before any backup can run): removes the password
+/// files a crashed earlier run left. `run_dir` is this instance's [`run_dir`]: its own
+/// leftovers go (a recycled pid), and so does the folder of every instance whose process
+/// is gone; a live instance's folder is left alone. Errors are ignored: what cannot be
+/// removed now is tried again at the next start.
+pub fn sweep(run_dir: &Path) {
+    remove_creds(run_dir);
+    let Some(base) = run_dir.parent() else { return };
+    remove_creds(base);
+    let own = std::process::id();
+    let Ok(entries) = std::fs::read_dir(base) else { return };
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else { continue };
+        if pid != own && !pid_alive(pid) {
+            // Never follows a link: a link is removed, not its target.
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// At exit (Task 6 calls it after the transfers shut down): removes this instance's run
+/// folder and what is left in it.
+pub fn remove_own(run_dir: &Path) {
+    let _ = std::fs::remove_dir_all(run_dir);
 }
 
 /// The file format the tool reads its password from.
@@ -251,6 +383,11 @@ impl Scrubber {
         Scrubber { needles }
     }
 
+    /// Bytes of the longest form it blanks (0 when it blanks nothing).
+    pub fn longest(&self) -> usize {
+        self.needles.first().map_or(0, String::len)
+    }
+
     pub fn clean(&self, line: &str) -> String {
         let mut out = line.to_string();
         for n in &self.needles {
@@ -310,19 +447,23 @@ fn cut(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
-/// Splits a byte stream into lines, each kept to [`MAX_LINE_BYTES`] (the rest of a longer
-/// line is dropped, so a tool printing without line breaks cannot grow memory).
-#[derive(Default)]
+/// Splits a byte stream into lines, each kept to `cap` bytes (the rest of a longer line is
+/// dropped, so a tool printing without line breaks cannot grow memory).
 struct LineSplitter {
     current: Vec<u8>,
+    cap: usize,
 }
 
 impl LineSplitter {
+    fn new(cap: usize) -> LineSplitter {
+        LineSplitter { current: Vec::new(), cap }
+    }
+
     fn feed(&mut self, bytes: &[u8], mut emit: impl FnMut(String)) {
         for &b in bytes {
             if b == b'\n' {
                 emit(self.take());
-            } else if self.current.len() < MAX_LINE_BYTES {
+            } else if self.current.len() < self.cap {
                 self.current.push(b);
             }
         }
@@ -340,6 +481,34 @@ impl LineSplitter {
             line.pop();
         }
         String::from_utf8_lossy(&line).into_owned()
+    }
+}
+
+/// A tool's stderr as scrubbed lines of at most [`MAX_LINE_BYTES`]: a line is read up to
+/// [`MAX_LINE_BYTES`] plus the longest form of the password, scrubbed, and only then cut,
+/// so a password crossing the cap is blanked before anything of it is kept.
+struct StderrLines<'a> {
+    scrub: &'a Scrubber,
+    split: LineSplitter,
+}
+
+impl<'a> StderrLines<'a> {
+    fn new(scrub: &'a Scrubber) -> StderrLines<'a> {
+        StderrLines { scrub, split: LineSplitter::new(MAX_LINE_BYTES + scrub.longest()) }
+    }
+
+    fn clean(scrub: &Scrubber, line: &str) -> String {
+        cut(&scrub.clean(line), MAX_LINE_BYTES).to_string()
+    }
+
+    fn feed(&mut self, bytes: &[u8], mut emit: impl FnMut(String)) {
+        let scrub = self.scrub;
+        self.split.feed(bytes, |l| emit(Self::clean(scrub, &l)));
+    }
+
+    fn finish(&mut self, mut emit: impl FnMut(String)) {
+        let scrub = self.scrub;
+        self.split.finish(|l| emit(Self::clean(scrub, &l)));
     }
 }
 
@@ -377,13 +546,16 @@ impl Canceller for Killer {
     }
 }
 
-/// A running dump tool. It runs in its own process group on Unix: a kill reaches what it
-/// started too. Dropped before [`Running::wait`] returned (a panic, an aborted task), the
-/// tool and its group are killed.
+/// A running dump tool. It runs in its own process group on Unix and in its own job object on
+/// Windows: a kill reaches what it started too (a Scoop or Chocolatey shim's real tool).
+/// Dropped before [`Running::wait`] returned (a panic, an aborted task), the tool and its
+/// group / job are killed. If the app itself dies, the tool dies with it: on Linux by
+/// `PR_SET_PDEATHSIG`, on Windows because the job is closed with the app's last handle
+/// (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`). macOS has neither: a tool outlives a crashed app.
 #[derive(Debug)]
 pub struct Running {
     child: Child,
-    pid: Option<u32>,
+    tree: Tree,
     /// The tool was waited for: its pid (and group id) may belong to another process now.
     reaped: bool,
     kill: Arc<KillSwitch>,
@@ -392,6 +564,102 @@ pub struct Running {
 
 fn spawn_error(program: &Path, e: std::io::Error) -> AppError {
     AppError::new(ErrorKind::Io, format!("cannot start {}: {e}", program.display()))
+}
+
+/// What a kill must reach besides the tool itself.
+#[derive(Debug)]
+struct Tree {
+    pid: Option<u32>,
+    #[cfg(windows)]
+    job: JobObject,
+}
+
+impl Tree {
+    /// Puts the tool just started in its own job object (Windows); on failure the tool is
+    /// killed and nothing runs uncontained.
+    fn of(child: &mut Child, program: &Path) -> AppResult<Tree> {
+        let pid = child.id();
+        #[cfg(windows)]
+        {
+            match JobObject::for_child(child) {
+                Ok(job) => Ok(Tree { pid, job }),
+                Err(e) => {
+                    let _ = child.start_kill();
+                    Err(AppError::new(ErrorKind::Io, format!("cannot contain {}: {e}", program.display())))
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = program;
+            Ok(Tree { pid })
+        }
+    }
+}
+
+/// A Windows job object that kills its processes when it is terminated or when its last
+/// handle closes (a drop, or the app's end, crash included).
+#[cfg(windows)]
+#[derive(Debug)]
+struct JobObject(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: a job object handle may be used and closed from any thread.
+#[cfg(windows)]
+unsafe impl Send for JobObject {}
+// SAFETY: as above; the handle is only read.
+#[cfg(windows)]
+unsafe impl Sync for JobObject {}
+
+#[cfg(windows)]
+impl JobObject {
+    fn for_child(child: &Child) -> std::io::Result<JobObject> {
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        };
+        let process = child.raw_handle().ok_or_else(|| std::io::Error::other("the tool already ended"))?;
+        // SAFETY: Win32 calls on a job created here (closed by `Drop`) and on the child's own
+        // process handle, which tokio keeps open while `child` lives.
+        unsafe {
+            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if handle.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let job = JobObject(handle);
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                (&raw const info).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            if AssignProcessToJobObject(job.0, process.cast()) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(job)
+        }
+    }
+
+    fn terminate(&self) {
+        // SAFETY: the handle is open until `Drop`.
+        unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for JobObject {
+    fn drop(&mut self) {
+        // SAFETY: closes the handle created in `for_child`, once.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
 }
 
 fn command(spec: &ChildSpec) -> Command {
@@ -404,6 +672,26 @@ fn command(spec: &ChildSpec) -> Command {
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
+    #[cfg(target_os = "linux")]
+    {
+        let parent = std::process::id();
+        // SAFETY: between fork and exec only async-signal-safe calls run (prctl, getppid).
+        // The death signal follows the THREAD that spawns: call `Running::spawn` from an async
+        // task (a runtime worker lives as long as the runtime), never from `spawn_blocking`,
+        // whose idle threads exit.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // The app died before the signal was armed: do not run orphaned.
+                if libc::getppid() != parent as libc::pid_t {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
+    }
     #[cfg(windows)]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -412,18 +700,18 @@ fn command(spec: &ChildSpec) -> Command {
     cmd
 }
 
-/// Kills the tool and, on Unix, its process group. Only called while the tool has not been
-/// reaped: its pid, and so its group id, cannot belong to anyone else yet.
-fn kill_tree(child: &mut Child, pid: Option<u32>) {
+/// Kills the tool and, on Unix, its process group (Windows: its job). Only called while the
+/// tool has not been reaped: its pid, and so its group id, cannot belong to anyone else yet.
+fn kill_tree(child: &mut Child, tree: &Tree) {
+    #[cfg(windows)]
+    tree.job.terminate();
     #[cfg(unix)]
-    if let Some(pid) = pid.and_then(|p| libc::pid_t::try_from(p).ok()).filter(|p| *p > 0) {
+    if let Some(pid) = tree.pid.and_then(|p| libc::pid_t::try_from(p).ok()).filter(|p| *p > 0) {
         // SAFETY: sends SIGKILL to the process group the tool leads (`process_group(0)`).
         unsafe {
             libc::kill(-pid, libc::SIGKILL);
         }
     }
-    #[cfg(not(unix))]
-    let _ = pid;
     let _ = child.start_kill();
 }
 
@@ -434,9 +722,10 @@ impl Running {
     pub fn spawn(spec: &ChildSpec) -> AppResult<Running> {
         let mut cmd = command(spec);
         cmd.stdout(Stdio::null()).stderr(Stdio::piped());
-        let child = cmd.spawn().map_err(|e| spawn_error(&spec.program, e))?;
+        let mut child = cmd.spawn().map_err(|e| spawn_error(&spec.program, e))?;
+        let tree = Tree::of(&mut child, &spec.program)?;
         Ok(Running {
-            pid: child.id(),
+            tree,
             child,
             reaped: false,
             kill: Arc::new(KillSwitch::default()),
@@ -445,7 +734,7 @@ impl Running {
     }
 
     pub fn id(&self) -> Option<u32> {
-        self.pid
+        self.tree.pid
     }
 
     /// Kills the tool (and its group) through [`Running::wait`]: idempotent, a cancel after
@@ -463,16 +752,15 @@ impl Running {
     ) -> AppResult<ChildExit> {
         let mut stderr = self.child.stderr.take();
         let mut ring = LogRing::new();
-        let mut splitter = LineSplitter::default();
+        let mut splitter = StderrLines::new(scrub);
         let mut buf = vec![0u8; 8 * 1024];
         let mut status = None;
         let mut killed = false;
         let mut drain_until = tokio::time::Instant::now() + Duration::from_secs(86_400);
         let kill = self.kill.clone();
         let mut handle = |line: String| {
-            let clean = scrub.clean(&line);
-            ring.push(&clean);
-            on_line(&clean);
+            ring.push(&line);
+            on_line(&line);
         };
         loop {
             if status.is_some() && stderr.is_none() {
@@ -492,7 +780,7 @@ impl Running {
                 }
                 _ = kill.notify.notified(), if status.is_none() && !killed => {
                     killed = true;
-                    kill_tree(&mut self.child, self.pid);
+                    kill_tree(&mut self.child, &self.tree);
                 }
                 _ = tokio::time::sleep_until(drain_until), if status.is_some() && stderr.is_some() => {
                     stderr = None;
@@ -508,7 +796,7 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         if !self.reaped {
-            kill_tree(&mut self.child, self.pid);
+            kill_tree(&mut self.child, &self.tree);
         }
     }
 }
@@ -552,7 +840,7 @@ async fn probe_within(program: &Path, run_dir: &Path, limit: Duration) -> AppRes
     let mut cmd = command(&spec);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| spawn_error(program, e))?;
-    let pid = child.id();
+    let tree = Tree::of(&mut child, program)?;
     let (out, err) = (child.stdout.take(), child.stderr.take());
     let reaped = AtomicBool::new(false);
     let run = async {
@@ -570,7 +858,7 @@ async fn probe_within(program: &Path, run_dir: &Path, limit: Duration) -> AppRes
     let answer = tokio::time::timeout(limit, run).await;
     let Ok((mut out, err, status)) = answer else {
         if !reaped.load(Ordering::SeqCst) {
-            kill_tree(&mut child, pid);
+            kill_tree(&mut child, &tree);
         }
         return Err(AppError::new(
             ErrorKind::Io,
@@ -632,8 +920,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let data = tempfile::tempdir().unwrap();
         let dir = run_dir(None, data.path()).unwrap();
-        assert_eq!(dir, data.path().join("run"));
+        assert_eq!(dir, data.path().join("run").join(std::process::id().to_string()));
         assert_eq!(mode(&dir), 0o700);
+        assert_eq!(mode(dir.parent().unwrap()), 0o700);
         let f = SecretFile::write(&dir, SecretFormat::MySqlOptions, HOSTILE).unwrap();
         assert_eq!(mode(f.path()), 0o600);
         assert_eq!(f.path().parent().unwrap(), dir);
@@ -708,12 +997,13 @@ mod tests {
     fn run_dir_prefers_xdg_runtime() {
         let rt = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
+        let pid = std::process::id().to_string();
         let dir = run_dir(Some(rt.path().to_path_buf()), data.path()).unwrap();
-        assert_eq!(dir, rt.path().join("tablemax"));
+        assert_eq!(dir, rt.path().join("tablemax").join(&pid));
         assert!(dir.is_dir());
         // A relative runtime folder is not trusted.
         let dir = run_dir(Some(PathBuf::from("relative")), data.path()).unwrap();
-        assert_eq!(dir, data.path().join("run"));
+        assert_eq!(dir, data.path().join("run").join(&pid));
     }
 
     #[test]
@@ -781,7 +1071,7 @@ mod tests {
 
     #[test]
     fn splitter_caps_long_lines() {
-        let mut s = LineSplitter::default();
+        let mut s = LineSplitter::new(MAX_LINE_BYTES);
         let mut out = Vec::new();
         let mut long = vec![b'x'; MAX_LINE_BYTES * 3];
         long.extend_from_slice(b"\r\nnext");
@@ -1034,5 +1324,202 @@ mod tests {
         assert_eq!(e.kind, ErrorKind::Io);
         assert!(start.elapsed() < Duration::from_secs(3));
         assert!(probe_fake(&fake, "#!/bin/sh\nexit 1\n", PROBE_TIMEOUT).await.is_err());
+    }
+
+    // ---- review of #961 ----
+
+    /// A password that crosses the line cap is scrubbed before the line is cut.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scrub_happens_before_the_line_is_cut() {
+        let fake = Fake::new();
+        std::fs::write(fake.dir.path().join("pw"), HOSTILE).unwrap();
+        let script = format!(
+            "p=$(cat '{}')\nprintf '%*s' {} '' | tr ' ' x >&2\nprintf '%s\\n' \"$p\" >&2\n",
+            fake.dir.path().join("pw").display(),
+            MAX_LINE_BYTES - 6
+        );
+        let (exit, seen) = fake.run(&script, &Scrubber::new(Some(HOSTILE))).await;
+        assert!(exit.success);
+        for line in seen.iter().chain(&exit.log) {
+            assert!(line.len() <= MAX_LINE_BYTES);
+            assert!(!line.contains("p:a"), "a piece of the password escaped the scrub");
+        }
+        assert!(exit.log[0].ends_with("<redac"), "{}", &exit.log[0][MAX_LINE_BYTES - 12..]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreign_or_open_folders_are_refused() {
+        let me = 1000;
+        assert!(runtime_is_private(me, 0o700, me));
+        assert!(runtime_is_private(me, 0o755, me), "readable by others is fine for the parent");
+        assert!(!runtime_is_private(0, 0o700, me), "another user's runtime folder (su without -)");
+        assert!(!runtime_is_private(me, 0o1777, me), "a world-writable /tmp");
+        assert!(!runtime_is_private(me, 0o770, me), "group-writable");
+        assert!(!runtime_is_private(me, 0o700, 0), "root (sudo -E) with the user's folder");
+        assert!(folder_is_ours(me, 0o700, me));
+        assert!(!folder_is_ours(1001, 0o700, me), "pre-created by another user");
+        assert!(!folder_is_ours(me, 0o750, me));
+        // The real refusals: a runtime folder another user owns falls back to the local data.
+        let data = tempfile::tempdir().unwrap();
+        if euid() != 0 {
+            let dir = run_dir(Some(PathBuf::from("/")), data.path()).unwrap();
+            assert!(dir.starts_with(data.path()), "{}", dir.display());
+        }
+    }
+
+    /// A runtime folder other users can write to is not used.
+    #[cfg(unix)]
+    #[test]
+    fn open_runtime_dir_falls_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let rt = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(rt.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let dir = run_dir(Some(rt.path().to_path_buf()), data.path()).unwrap();
+        assert!(dir.starts_with(data.path().join("run")), "{}", dir.display());
+        assert!(!rt.path().join("tablemax").exists());
+    }
+
+    /// Each instance has its own folder; the start-up sweep spares live instances' files.
+    #[cfg(unix)]
+    #[test]
+    fn run_dir_is_per_process_and_sweep_spares_live_instances() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = run_dir(None, data.path()).unwrap();
+        assert_eq!(dir, data.path().join("run").join(std::process::id().to_string()));
+        let base = data.path().join("run");
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let dead = gone.id();
+        gone.wait().unwrap();
+        let live = std::os::unix::process::parent_id();
+        for pid in [dead, live] {
+            std::fs::create_dir(base.join(pid.to_string())).unwrap();
+            std::fs::write(base.join(pid.to_string()).join("backup-0123456789abcdef.cred"), "x").unwrap();
+        }
+        let mine = SecretFile::write(&dir, SecretFormat::PgPass, "pw").unwrap();
+        let mine_path = mine.path().to_path_buf();
+        std::mem::forget(mine);
+        sweep(&dir);
+        assert!(!base.join(dead.to_string()).exists(), "a dead instance's folder is removed");
+        assert!(base.join(live.to_string()).join("backup-0123456789abcdef.cred").exists(), "a live one is kept");
+        assert!(!mine_path.exists(), "this instance's own leftovers are removed");
+        remove_own(&dir);
+        assert!(!dir.exists(), "removed at exit");
+    }
+
+    #[cfg(target_os = "linux")]
+    const APP_CHILD: &str = "TABLEMAX_TEST_BACKUP_APP_CHILD";
+
+    /// The app dies without dropping anything (a crash, a SIGKILL): its tool dies with it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tool_dies_with_the_app() {
+        if let Some(pidfile) = std::env::var_os(APP_CHILD) {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let fake = Fake::new();
+                let running = Running::spawn(&fake.spec("sleep 30\n")).unwrap();
+                std::fs::write(&pidfile, running.id().unwrap().to_string()).unwrap();
+                // Leave without any destructor, as a crash would.
+                std::process::exit(0);
+            });
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["backup::child::tests::tool_dies_with_the_app", "--exact", "--test-threads=1"])
+            .env(APP_CHILD, &pidfile)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let tool: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while alive(tool) {
+            assert!(std::time::Instant::now() < deadline, "the tool outlived the app");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    const SHIM: &str = "TABLEMAX_TEST_BACKUP_SHIM";
+    const SHIM_PIDFILE: &str = "TABLEMAX_TEST_BACKUP_SHIM_PIDFILE";
+
+    fn this_test_binary(name: &str) -> Vec<OsString> {
+        ["--exact", "--test-threads=1", "--nocapture"]
+            .iter()
+            .map(OsString::from)
+            .chain(std::iter::once(OsString::from(format!("backup::child::tests::{name}"))))
+            .collect()
+    }
+
+    /// Plays a shim (Scoop, Chocolatey) and the real tool behind it, when a test asks for it;
+    /// does nothing in an ordinary run.
+    #[test]
+    fn shim_helper() {
+        match std::env::var(SHIM).as_deref() {
+            Ok("parent") => {
+                let mut real = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(this_test_binary("shim_helper"))
+                    .env(SHIM, "tool")
+                    .spawn()
+                    .unwrap();
+                std::fs::write(std::env::var_os(SHIM_PIDFILE).unwrap(), real.id().to_string()).unwrap();
+                let _ = real.wait();
+            }
+            Ok("tool") => std::thread::sleep(Duration::from_secs(30)),
+            _ => {}
+        }
+    }
+
+    fn test_alive(pid: u32) -> bool {
+        #[cfg(unix)]
+        return alive(pid as i32);
+        #[cfg(windows)]
+        return pid_alive(pid);
+    }
+
+    /// Cancel, and a drop, end the process a shim started too (Unix: the group; Windows:
+    /// the job object).
+    #[tokio::test]
+    async fn cancel_and_drop_end_a_shims_child() {
+        for cancel in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let run = run_dir(None, dir.path()).unwrap();
+            let pidfile = dir.path().join("real.pid");
+            let exe = std::env::current_exe().unwrap();
+            let mut env = child_env(Platform::current(), exe.parent().unwrap(), &run, &|k| std::env::var_os(k));
+            env.push((SHIM.to_string(), OsString::from("parent")));
+            env.push((SHIM_PIDFILE.to_string(), pidfile.clone().into_os_string()));
+            let spec = ChildSpec { program: exe, args: this_test_binary("shim_helper"), env, cwd: run.clone() };
+            let running = Running::spawn(&spec).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let real: u32 = loop {
+                if let Ok(s) = std::fs::read_to_string(&pidfile)
+                    && let Ok(p) = s.trim().parse()
+                {
+                    break p;
+                }
+                assert!(std::time::Instant::now() < deadline, "the shim never started its tool");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            if cancel {
+                let killer = running.killer();
+                killer.cancel().await.unwrap();
+                let exit = tokio::time::timeout(Duration::from_secs(5), running.wait(&Scrubber::new(None), &mut |_| {}))
+                    .await
+                    .expect("cancel ends the wait")
+                    .unwrap();
+                assert!(exit.killed);
+            } else {
+                drop(running);
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while test_alive(real) {
+                assert!(std::time::Instant::now() < deadline, "the shim's tool survived (cancel: {cancel})");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
     }
 }
