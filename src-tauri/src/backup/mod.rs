@@ -169,6 +169,7 @@ impl BackupState {
                 .map(|f| f.to_string_lossy().into_owned())
                 .collect(),
             tools,
+            pg_dump_min_major: tools::PG_DUMP_MIN_MAJOR,
         }
     }
 

@@ -647,6 +647,7 @@ mod tests {
         let state = fx.state.remove_folder(0).await.unwrap();
         assert!(state.folders.is_empty());
         assert_eq!(state.tools.len(), 3);
+        assert_eq!(state.pg_dump_min_major, crate::backup::tools::PG_DUMP_MIN_MAJOR);
     }
 
     #[tokio::test]
