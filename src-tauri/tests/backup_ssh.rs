@@ -116,27 +116,30 @@ async fn relay_port(before: &[u16]) -> Option<u16> {
 const SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
 
 /// What a connection to the relay's `port` gets after sending `SSL_REQUEST`, from this
-/// process (`own`) or from another one (`sh`): nothing, if the relay dropped it unread.
-fn probe(port: u16, own: bool) -> Vec<u8> {
+/// process (`own`) or from another one (bash): `None` when it could not connect at all (the
+/// job ended first: the probe proved nothing), else what came back (nothing, if the relay
+/// dropped it unread).
+fn probe(port: u16, own: bool) -> Option<Vec<u8>> {
     if own {
-        let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", port)) else {
-            return Vec::new();
-        };
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).ok()?;
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let _ = s.write_all(&SSL_REQUEST);
         let mut got = Vec::new();
         let _ = s.read_to_end(&mut got);
-        return got;
+        return Some(got);
     }
-    // Another process: bash's `/dev/tcp`, the request written as octal escapes.
+    // Another process: bash's `/dev/tcp`, the request written as octal escapes; it says on
+    // stderr whether it connected.
     let script = format!(
-        "exec 3<>/dev/tcp/127.0.0.1/{port} || exit 0; printf '\\0\\0\\0\\010\\004\\322\\026\\057' >&3; timeout 5 cat <&3"
+        "exec 3<>/dev/tcp/127.0.0.1/{port} || exit 7; echo connected >&2; printf '\\0\\0\\0\\010\\004\\322\\026\\057' >&3; timeout 5 cat <&3"
     );
     let out = std::process::Command::new("bash")
         .args(["-c", &script])
         .output()
         .expect("bash runs");
-    out.stdout
+    String::from_utf8_lossy(&out.stderr)
+        .contains("connected")
+        .then_some(out.stdout)
 }
 
 #[tokio::test]
@@ -166,6 +169,7 @@ async fn pg_backup_through_ssh_round_trips() {
     if let Some(port) = port {
         for own in [false, true] {
             let got = tokio::task::spawn_blocking(move || probe(port, own)).await.unwrap();
+            let got = got.unwrap_or_else(|| panic!("own={own}: the probe did not connect"));
             assert!(got.is_empty(), "own={own}: the server answered through the relay: {got:?}");
         }
     }

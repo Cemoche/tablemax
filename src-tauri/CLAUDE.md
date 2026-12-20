@@ -548,10 +548,13 @@ What these rules do not cover (say it again in a PR that touches them):
   the seconds of a `OneShot`: more time to probe it or keep its queue full. The check names
   the tool's process: whoever can act inside it (its own user, who can debug it) can use the
   relay. The tool must connect itself: a wrapper that starts it as another process is
-  refused (`relay::NOT_THE_TOOL`). Linux reads the tool's descriptors in `/proc/<pid>/fd`
-  (a set-uid tool or a `/proc` that hides them: refused, closed). Between the tool's exit
-  (reaped by `wait`) and the relay's drop its pid could in theory name a new process
-  (Linux, macOS; Windows keeps it while the app holds the process handle).
+  refused (`relay::NOT_THE_TOOL`), except on Windows, where a process of the tool's job
+  object counts (a Scoop / Chocolatey shim's real tool). Linux reads the tool's descriptors
+  in `/proc/<pid>/fd` (a set-uid tool or a `/proc` that hides them: refused, closed). The
+  tool's pid is released when `child::Running::wait` reaps it (its first poll after the
+  exit; on Windows tokio closes the process handle then), up to 2 s before the relay is
+  dropped: a connection is forwarded only if, after its socket was found under that pid,
+  the tool is still not reaped (`relay::ToolProcess::reaped`, read under the reap's lock).
 - A PostgreSQL consumer that stops reading stalls every channel of its tunnel, cancel
   requests included (they share one SSH session).
 - A `relay::OneShot` that cannot accept (lasting `accept` failures, retried 50 ms to 800 ms

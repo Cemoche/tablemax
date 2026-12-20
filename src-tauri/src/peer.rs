@@ -63,8 +63,12 @@ pub async fn is_this_process(
 }
 
 /// Whether the other end of a loopback connection (accepted from `peer` on the listener
-/// `local`) is a socket that process `pid` holds: a process this one started and has not
-/// reaped yet (a backup's dump tool, #316), so `pid` names it and no other.
+/// `local`) is a socket that process `pid` holds (a backup's dump tool, #316). `pid` names
+/// the started process only until it is reaped (the system may give it to another process,
+/// another user's, at once): a caller trusts a `true` only if it then checks, under the
+/// lock of the reap, that the process was not reaped (`relay::ToolProcess::reaped`; it
+/// only goes from false to true, so "not reaped after the answer" means "not reaped when
+/// the socket was found").
 ///
 /// - Linux: the connection's socket is found by its two addresses in this process's view
 ///   of the TCP table (`/proc/self/net/tcp`, its inode), then looked for among `pid`'s
@@ -79,12 +83,24 @@ pub async fn is_this_process(
 /// `Ok(false)`: not `pid`'s, gone, or `pid` has ended. An error: `pid`'s sockets could not
 /// be read at all, and the caller fails closed. IPv4 only (the listeners bind `127.0.0.1`).
 pub async fn is_process(peer: SocketAddr, local: SocketAddr, pid: u32) -> io::Result<bool> {
+    is_process_or(peer, local, pid, |_| false).await
+}
+
+/// [`is_process`], and on Windows also true when the peer socket's owner is a process for
+/// which `also` says yes (a process of the tool's job object: the real tool behind a shim).
+/// Elsewhere `also` is not asked.
+pub async fn is_process_or(
+    peer: SocketAddr,
+    local: SocketAddr,
+    pid: u32,
+    also: impl Fn(u32) -> bool + Send + 'static,
+) -> io::Result<bool> {
     #[cfg(test)]
     if tests::LISTING_FAILS_FOR.load(std::sync::atomic::Ordering::SeqCst) == local.port() {
         return Err(io::Error::other("the listing was made to fail (test)"));
     }
     let ends = Ends { peer, local };
-    tokio::task::spawn_blocking(move || of_pid::holds_peer(ends, pid))
+    tokio::task::spawn_blocking(move || of_pid::holds_peer(ends, pid, also))
         .await
         .map_err(io::Error::other)?
 }
@@ -192,7 +208,10 @@ mod imp {
             match code {
                 NO_ERROR => return Ok(owner_in_table(&table, ends)),
                 ERROR_INSUFFICIENT_BUFFER => {
-                    table = vec![0; (size as usize).div_ceil(4)];
+                    // With room for connections opened before the next call (+25%): a
+                    // flood of connections must not exhaust the tries.
+                    let words = (size as usize).div_ceil(4);
+                    table = vec![0; words + words / 4 + 16];
                     size = (table.len() * 4) as u32;
                 }
                 other => return Err(io::Error::from_raw_os_error(other as i32)),
@@ -237,7 +256,7 @@ mod of_pid {
 
     use super::{Ends, inode_in_tcp_table};
 
-    pub fn holds_peer(ends: Ends, pid: u32) -> io::Result<bool> {
+    pub fn holds_peer(ends: Ends, pid: u32, _also: impl Fn(u32) -> bool) -> io::Result<bool> {
         let table = std::fs::read_to_string("/proc/self/net/tcp")?;
         // The peer's own socket: its local address is the accepted connection's peer.
         let Some(inode) = inode_in_tcp_table(&table, ends)? else {
@@ -300,7 +319,7 @@ mod of_pid {
         SocketAddr::from((ip, u16::from_be(int_at(b, port_at) as u16)))
     }
 
-    pub fn holds_peer(ends: Ends, pid: u32) -> io::Result<bool> {
+    pub fn holds_peer(ends: Ends, pid: u32, _also: impl Fn(u32) -> bool) -> io::Result<bool> {
         let pid = libc::c_int::try_from(pid).map_err(io::Error::other)?;
         let entry = std::mem::size_of::<libc::proc_fdinfo>();
         // SAFETY: a null buffer of size 0 only asks for the size the list needs.
@@ -365,8 +384,8 @@ mod of_pid {
 
     use super::Ends;
 
-    pub fn holds_peer(ends: Ends, pid: u32) -> io::Result<bool> {
-        Ok(super::imp::owner(ends)? == Some(pid))
+    pub fn holds_peer(ends: Ends, pid: u32, also: impl Fn(u32) -> bool) -> io::Result<bool> {
+        Ok(super::imp::owner(ends)?.is_some_and(|owner| owner == pid || also(owner)))
     }
 }
 
@@ -376,7 +395,7 @@ mod of_pid {
 
     use super::Ends;
 
-    pub fn holds_peer(_: Ends, _: u32) -> io::Result<bool> {
+    pub fn holds_peer(_: Ends, _: u32, _: impl Fn(u32) -> bool) -> io::Result<bool> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "this system cannot tell which process a loopback connection comes from",
@@ -446,6 +465,9 @@ pub(crate) mod foreign {
     pub const SEND: &str = "TABLEMAX_TEST_FOREIGN_SEND";
     /// Set: the child resets its connection at once (`SO_LINGER` 0, close) and reports.
     pub const RESET: &str = "TABLEMAX_TEST_FOREIGN_RESET";
+    /// Set: the child is a shim: it starts itself again without this variable (that
+    /// grandchild connects), waits for it and exits with its status.
+    pub const SHIM: &str = "TABLEMAX_TEST_FOREIGN_SHIM";
     /// What the child prints before its result.
     pub const REPORT: &str = "foreign-child-report=";
 
@@ -624,6 +646,15 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "run by peer::foreign::connect in a child process"]
     fn foreign_child() {
+        if std::env::var_os(foreign::SHIM).is_some() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["peer::tests::foreign_child", "--exact", "--ignored", "--nocapture"])
+                .env_remove(foreign::SHIM)
+                .status()
+                .unwrap();
+            assert!(status.success(), "the shim's tool failed: {status}");
+            return;
+        }
         let addr = std::env::var(foreign::ADDR).expect("run by peer::foreign::connect");
         let send = std::env::var(foreign::SEND).unwrap_or_default();
         let Ok(stream) = std::net::TcpStream::connect(addr) else {

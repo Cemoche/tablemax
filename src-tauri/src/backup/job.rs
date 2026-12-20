@@ -58,9 +58,10 @@
 //! dropped unread (another user's process, or this app's own, never passes); keep the
 //! accept queue full to slow the tool down. A process of the SAME user can debug the tool
 //! (or read its password file): it is not kept out, as it is not of any other part of the
-//! app. Before the relay is dropped the tool has been reaped, so its pid could in theory
-//! be reused by a new process in that instant (Linux, macOS; Windows keeps it while the
-//! app holds the process handle).
+//! app. The tool is reaped by `Running::wait` (its pid released) before the relay is
+//! dropped, stderr being drained up to 2 s in between: a connection is forwarded only when
+//! the tool was not reaped after its socket was found, so a process that gets the pid then
+//! is refused.
 //!
 //! SQLite (Task 9) is refused here until that task lands.
 
@@ -421,11 +422,13 @@ async fn dump(job: &Arc<Job>, run: Run, sink: &EventSink, log: &mut Vec<String>)
         Running::spawn_to(&spec, std::process::Stdio::from(stdout))?
     };
     if let Some(relay) = relay.as_mut() {
-        // Spawned, not yet reaped: its pid names it until `wait` below returns.
-        let pid = running
-            .id()
+        // Its pid names it only until `wait` below reaps it (on its first poll after the
+        // exit, before stderr is drained and the relay dropped): the relay checks `reaped`
+        // after each positive peer check (`relay::ToolProcess`).
+        let probe = running
+            .probe()
             .ok_or_else(|| AppError::new(ErrorKind::Io, "the backup tool has no process id"))?;
-        relay.serve(pid);
+        relay.serve(Arc::new(probe));
     }
     let killer = running.killer();
     job.set_canceller(killer.clone());
