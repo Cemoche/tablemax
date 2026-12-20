@@ -1050,6 +1050,87 @@ fn sql_server_temporal(base_type: &str) -> bool {
     )
 }
 
+/// SQL Server character types: LIKE reads them as they are (a prefix pattern can use the
+/// key); every other type goes through [`sql_server_text`].
+fn sql_server_character(base_type: &str) -> bool {
+    let t = base_type.trim().to_ascii_lowercase();
+    matches!(
+        base_name(&t),
+        "char" | "varchar" | "nchar" | "nvarchar" | "text" | "ntext" | "sysname"
+    )
+}
+
+/// A SQL Server column as the text the grid shows (`driver/sqlserver/value.rs` and the
+/// frontend's `shortFloat`), so that a search finds what is on screen (#456). The server's
+/// own conversion is lossy: `CAST(float AS nvarchar)` keeps 6 digits, money 2 decimals.
+/// - dates and times: style 121 (`yyyy-mm-dd hh:mi:ss.fff…`, the value's scale, offset);
+///   `smalldatetime` style 120 (no milliseconds);
+/// - `money` / `smallmoney`: style 2, four decimals and no commas;
+/// - `float`: [`sql_server_float_text`]; `real`: [`sql_server_real_text`];
+/// - anything else: a CAST (`xml` in the server's default serialisation, the one the grid
+///   receives, white-space protection entities included; `uniqueidentifier` in upper case;
+///   `decimal` at its scale).
+fn sql_server_text(c: &str, base_type: &str) -> String {
+    let t = base_type.trim().to_ascii_lowercase();
+    match base_name(&t) {
+        "smalldatetime" => format!("CONVERT(nvarchar(max), {c}, 120)"),
+        _ if sql_server_temporal(&t) => format!("CONVERT(nvarchar(max), {c}, 121)"),
+        "money" | "smallmoney" => format!("CONVERT(nvarchar(max), {c}, 2)"),
+        "float" => sql_server_float_text(c),
+        "real" => sql_server_real_text(c),
+        _ => format!("CAST({c} AS nvarchar(max))"),
+    }
+}
+
+/// The text of a decimal(38, 20) value without trailing zeros nor a trailing point
+/// (`15.30000…` → `15.3`, `10.000…` → `10`): zeros become spaces for RTRIM and come back,
+/// then the point the same way (the text holds no space and one point).
+fn sql_server_trimmed(dec: &str) -> String {
+    format!(
+        "REPLACE(RTRIM(REPLACE(REPLACE(RTRIM(REPLACE(CONVERT(nvarchar(60), {dec}), \
+         N'0', N' ')), N' ', N'0'), N'.', N' ')), N' ', N'.')"
+    )
+}
+
+/// `float` as the grid shows it (`shortFloat`): a whole number below 2^53 in digits;
+/// otherwise rounded to 15 significant digits, trailing zeros dropped. The rounding is done
+/// on `decimal(38, 20)` (exact from SQL Server 2016 on), so only [1e-6, 1e15) is covered;
+/// outside it (where the grid uses an exponent) the lossless style 3 (17 digits).
+fn sql_server_float_text(c: &str) -> String {
+    let e = format!("CAST(FLOOR(LOG10(ABS({c}))) AS int)");
+    let rounded = format!("ROUND(CAST({c} AS decimal(38, 20)), 14 - {e})");
+    format!(
+        "CASE WHEN {c} = FLOOR({c}) AND ABS({c}) < 9007199254740992e0 \
+         THEN CONVERT(nvarchar(60), CAST({c} AS decimal(38, 0))) \
+         WHEN ABS({c}) >= 1e-6 AND ABS({c}) < 1e15 THEN {} \
+         ELSE CONVERT(nvarchar(max), {c}, 3) END",
+        sql_server_trimmed(&rounded)
+    )
+}
+
+/// `real` as the grid shows it: its shortest text (`0.1`, `123456790`), the first of 6, 7,
+/// 8 or 9 significant digits that reads back as the same `real`. Same range and fallback as
+/// [`sql_server_float_text`].
+fn sql_server_real_text(c: &str) -> String {
+    let e = format!("CAST(FLOOR(LOG10(ABS({c}))) AS int)");
+    let round = |p: u8| format!("ROUND(CAST({c} AS decimal(38, 20)), {} - {e})", p - 1);
+    let mut ladder = String::new();
+    for p in 6..=8 {
+        ladder.push_str(&format!(
+            "WHEN CAST({} AS real) = {c} THEN {} ",
+            round(p),
+            sql_server_trimmed(&round(p))
+        ));
+    }
+    format!(
+        "CASE WHEN {c} = 0 THEN N'0' \
+         WHEN ABS({c}) >= 1e-6 AND ABS({c}) < 1e15 \
+         THEN CASE {ladder}ELSE {} END \
+         ELSE CONVERT(nvarchar(max), {c}, 3) END",
+        sql_server_trimmed(&round(9))
+    )
+}
+
 /// Accumulates SQL and its parameters, binding values in textual order (also used by
 /// `dml`).
 pub(super) struct Builder {
@@ -1273,16 +1354,13 @@ impl Builder {
     }
 
     /// A column of type `base_type` as text (any-column search, and LIKE on PostgreSQL
-    /// where non-text types have no LIKE operator). Only SQL Server looks at the type:
-    /// dates and times in the grid's form (`CONVERT(nvarchar(max), c, 121)`). ClickHouse:
+    /// where non-text types have no LIKE operator). SQL Server looks at the type: the text
+    /// the grid shows ([`sql_server_text`]). ClickHouse:
     /// `toString(c)`, the text the grid shows (dates in the column's time zone, arrays and
     /// tuples as ClickHouse literals).
     fn as_text(&self, quoted: &str, base_type: &str) -> String {
         let ty = match self.d {
-            Dialect::SqlServer if sql_server_temporal(base_type) => {
-                return format!("CONVERT(nvarchar(max), {quoted}, 121)");
-            }
-            Dialect::SqlServer => "nvarchar(max)",
+            Dialect::SqlServer => return sql_server_text(quoted, base_type),
             Dialect::Postgres => "text",
             Dialect::MySql => "CHAR",
             Dialect::Sqlite => "TEXT",
@@ -1421,13 +1499,16 @@ impl Builder {
     }
 
     /// LIKE's left-hand side: PostgreSQL has no LIKE on non-text types; SQL Server would
-    /// match dates against its default `mon dd yyyy` text, not the one the grid shows.
+    /// match a non-character column against its default conversion (`mon dd yyyy`, 6
+    /// float digits, 2 money decimals; none at all for `xml`), not the text the grid shows.
     /// ClickHouse's LIKE takes `String` and `FixedString` only: any other column through
     /// `toString` (a text column stays bare, so a prefix pattern can still use the key).
     fn pattern_lhs(&self, quoted: &str, base_type: &str) -> String {
         match self.d {
             Dialect::Postgres => self.as_text(quoted, base_type),
-            Dialect::SqlServer if sql_server_temporal(base_type) => self.as_text(quoted, base_type),
+            Dialect::SqlServer if !sql_server_character(base_type) => {
+                self.as_text(quoted, base_type)
+            }
             Dialect::ClickHouse if !clickhouse_text(base_type) => self.as_text(quoted, base_type),
             Dialect::MySql | Dialect::Sqlite | Dialect::SqlServer | Dialect::ClickHouse => {
                 quoted.to_string()
@@ -3239,7 +3320,7 @@ mod tests {
             date("t", 4),
             date("dt", 5),
             date("dt2", 6),
-            date("sdt", 7),
+            "CONVERT(nvarchar(max), [sdt], 120) LIKE N'%' + @P7 + N'%' ESCAPE '!'".to_string(),
             date("dto", 8),
         ]
         .join(" OR ");
@@ -3287,6 +3368,106 @@ mod tests {
             "{}",
             s.sql
         );
+    }
+
+    /// #456: a search reads each column as the text the grid shows, never the server's
+    /// lossy default conversion (6 digits for a float, 2 decimals for money).
+    #[test]
+    fn sql_server_search_reads_each_type_as_the_grid_shows_it() {
+        let info = info_with(
+            "dbo",
+            vec![
+                ms_column("f", "float"),
+                ms_column("r", "real"),
+                ms_column("m", "money"),
+                ms_column("sm", "smallmoney"),
+                ms_column("x", "xml"),
+                ms_column("g", "uniqueidentifier"),
+                ms_column("sdt", "smalldatetime"),
+                ms_column("dt", "datetime"),
+                ms_column("note", "nvarchar(20)"),
+            ],
+        );
+        let contains = |col: &str, v: &str| {
+            build_page(
+                Dialect::SqlServer,
+                &info,
+                &ms_req(vec![f(col, FilterOp::Contains, &[v])]),
+            )
+            .unwrap()
+        };
+        let lhs = |s: &Statement| {
+            let start = s.sql.find(" WHERE ").unwrap() + 7;
+            let end = s.sql.find(" LIKE N'%' + @P1 + N'%' ESCAPE '!'").unwrap();
+            s.sql[start..end].to_string()
+        };
+
+        // money / smallmoney: style 2, four decimals and no commas (`1234.5678`).
+        assert_eq!(lhs(&contains("m", "1234.5678")), "CONVERT(nvarchar(max), [m], 2)");
+        assert_eq!(lhs(&contains("sm", "0.5")), "CONVERT(nvarchar(max), [sm], 2)");
+        // xml: the server's default serialisation, the text the grid receives.
+        assert_eq!(lhs(&contains("x", "hello")), "CAST([x] AS nvarchar(max))");
+        // uniqueidentifier: SQL Server's own text, upper case like the grid.
+        assert_eq!(lhs(&contains("g", "AB")), "CAST([g] AS nvarchar(max))");
+        // smalldatetime: `yyyy-mm-dd hh:mi:ss` (style 120), no milliseconds; datetime 121.
+        assert_eq!(lhs(&contains("sdt", "2024")), "CONVERT(nvarchar(max), [sdt], 120)");
+        assert_eq!(lhs(&contains("dt", "2024")), "CONVERT(nvarchar(max), [dt], 121)");
+        // Character columns stay bare.
+        assert_eq!(lhs(&contains("note", "a")), "[note]");
+
+        // float: whole numbers up to 2^53 as digits, others rounded to 15 significant
+        // digits with the trailing zeros dropped (the grid's `shortFloat`); outside
+        // [1e-6, 1e15) the lossless style 3.
+        let digits = "REPLACE(RTRIM(REPLACE(REPLACE(RTRIM(REPLACE(CONVERT(nvarchar(60), ";
+        let trim = "), N'0', N' ')), N' ', N'0'), N'.', N' ')), N' ', N'.')";
+        let e = "CAST(FLOOR(LOG10(ABS([f]))) AS int)";
+        assert_eq!(
+            lhs(&contains("f", "3.1415926")),
+            format!(
+                "CASE WHEN [f] = FLOOR([f]) AND ABS([f]) < 9007199254740992e0 \
+                 THEN CONVERT(nvarchar(60), CAST([f] AS decimal(38, 0))) \
+                 WHEN ABS([f]) >= 1e-6 AND ABS([f]) < 1e15 \
+                 THEN {digits}ROUND(CAST([f] AS decimal(38, 20)), 14 - {e}){trim} \
+                 ELSE CONVERT(nvarchar(max), [f], 3) END"
+            )
+        );
+        // real: the shortest of 6, 7, 8 or 9 significant digits that reads back as the
+        // value (the grid shows a real's shortest text).
+        let e = "CAST(FLOOR(LOG10(ABS([r]))) AS int)";
+        let round = |p: u8| format!("ROUND(CAST([r] AS decimal(38, 20)), {p} - {e})");
+        let when = |p: u8| {
+            format!(
+                "WHEN CAST({} AS real) = [r] THEN {digits}{}{trim} ",
+                round(p),
+                round(p)
+            )
+        };
+        assert_eq!(
+            lhs(&contains("r", "0.1")),
+            format!(
+                "CASE WHEN [r] = 0 THEN N'0' \
+                 WHEN ABS([r]) >= 1e-6 AND ABS([r]) < 1e15 \
+                 THEN CASE {}{}{}ELSE {digits}{}{trim} END \
+                 ELSE CONVERT(nvarchar(max), [r], 3) END",
+                when(5),
+                when(6),
+                when(7),
+                round(8)
+            )
+        );
+
+        // The user's text is bound, its wildcards escaped.
+        let s = contains("f", "1_5%[");
+        assert_eq!(s.params, texts(&["1!_5!%!["]));
+        // The any-column search reads them the same way.
+        let s = build_page(
+            Dialect::SqlServer,
+            &info,
+            &ms_req(vec![any(FilterOp::Contains, "1234.5678")]),
+        )
+        .unwrap();
+        assert!(s.sql.contains("CONVERT(nvarchar(max), [m], 2) LIKE N'%' + @P3 + N'%'"), "{}", s.sql);
+        assert!(s.sql.contains("ELSE CONVERT(nvarchar(max), [f], 3) END LIKE N'%' + @P1"), "{}", s.sql);
     }
 
     #[test]
