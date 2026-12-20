@@ -15,7 +15,7 @@ the Tauri system packages (WebKitGTK 4.1).
 pnpm install
 bash scripts/test-dbs.sh up   # PostgreSQL, MySQL, MariaDB, MongoDB + an SSH server, in Docker
 pnpm tauri dev                # first start creates the app database; close the window
-pnpm demo:db                  # seeds a "shop" database and adds 5 demo connections
+pnpm demo:db                  # seeds a "shop" database and adds 6 demo connections
 pnpm tauri dev
 ```
 
@@ -30,6 +30,11 @@ SQL Server is not part of the default demo (it needs about 2 GB of RAM and an am
 `shop` (`customers` and `orders` with identity keys and a foreign key, the view `paid_orders`,
 the procedure `orders_of`) and adds **Demo · SQL Server** (login `sa`, password
 `Tablemax-test-1`, asked at each connect). It is still behind `TABLEMAX_EXPERIMENTAL=sqlserver`.
+
+ClickHouse comes with the test stack: `pnpm demo:db` also seeds the database `tablemax_demo`
+(`events`, one million rows, `daily_events` a materialized view, `country_names` a dictionary,
+`recent_events` a view) and adds **Demo · ClickHouse** (HTTP on port 18123, user `tablemax`,
+password `tablemax`, asked at each connect). It is still behind `TABLEMAX_EXPERIMENTAL=clickhouse`.
 
 ## The tour
 

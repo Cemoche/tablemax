@@ -126,6 +126,22 @@ Rust 1.96, edition 2024, Tauri 2, tokio. Library crate `tablemax_lib` (`src/lib.
   users and roles; logins and server roles are not read); every statement in the file's
   `ALL_SQL`, tested to be a read that never names a password or hash column nor reads
   `*`: `accounts::secrets_in`, `safety::star_outside_count`).
+  `clickhouse/` (the server's HTTP interface, no native protocol; plan
+  `2026-12-08-tablemax-clickhouse-01.md`): `http.rs` (hyper 1 on a stream the app opens itself,
+  through `relay::Route`, TLS with `tls::rustls_client_config`, SSH without a local port; the
+  settings table of spec §6.4 by `readonly` level: nothing at level 1), `session.rs`
+  (`ClickHouseSession`: the probe at connect, `settings_for`, a SQL tab's server session
+  `session_id = tablemax-<uuid>`, one request per statement, the row cap
+  `MAX_RESULT_ROWS`, cancel = abort + `KILL QUERY ... ASYNC` on a new connection, `stream_rows`
+  for exports), `meta.rs` (`system.*` reads, parameterized, table identity = UUID + column hash),
+  `tsv.rs` (the streaming `TabSeparatedWithNamesAndTypes` decoder, `Fidelity::Whole` for
+  exports), `types.rs`. Read only in the grid (`grid_editing` off: `changes_apply` and
+  `changes_preview` refuse first). Safe mode: `safety/clickhouse.rs` (reads only, fail closed;
+  every read also goes with `readonly=2`; after a `SET` every later statement of that tab is a
+  write). Tests: `clickhouse_http.rs`, `clickhouse_driver.rs`, `manager_clickhouse.rs`,
+  `clickhouse_safety_fuzz.rs` (the classifier against the real server), `stream_rows.rs`,
+  `transfer_export.rs`, against the `clickhouse25` service (`TABLEMAX_TEST_CLICKHOUSE_URLS`,
+  `TABLEMAX_TEST_CLICKHOUSE_READER_URL`, `TABLEMAX_TEST_CLICKHOUSE_TLS_PORT`).
 - `ssh/` — tunnels with russh (`tunnel.rs`), `~/.ssh/config` aliases (`config.rs`),
   host key checks (`known_hosts.rs`: OpenSSH's user and global files as the config sets
   them, `HostKeyAlias`, the app file the only one written; a changed key names its

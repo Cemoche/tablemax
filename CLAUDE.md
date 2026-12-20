@@ -25,10 +25,11 @@ Any global rule about Azure DevOps, Ticky, `develop` or Husky hooks does not app
   (`distribution-01-followups.md`, `distribution-01-manual-check.md`: Linux, Mac and Windows
   checks a human must do, updates included), `team-setup.md`,
   import and export step 1's (`import-export-01-followups.md`, `import-export-01-manual-check.md`),
-  SQL Server step 1's (`sqlserver-01-followups.md`, `sqlserver-01-manual-check.md`).
+  SQL Server step 1's (`sqlserver-01-followups.md`, `sqlserver-01-manual-check.md`),
+  ClickHouse step 1's (`clickhouse-01-followups.md`, `clickhouse-01-manual-check.md`).
 - `scripts/` — test stack (`test-dbs.sh`, `test-secrets.sh`), `demo-db.sh` (seeds from
   `scripts/demo/`, MongoDB's `shop` from `mongo.js`, SQL Server's from `sqlserver.sql` only with
-  `TABLEMAX_DEMO_SQLSERVER=1`), team tooling
+  `TABLEMAX_DEMO_SQLSERVER=1`, ClickHouse's `tablemax_demo` from `clickhouse.sql`), team tooling
   (`plan-to-issues.mjs`, `github-bootstrap.sh`, `check-no-secrets.sh`), release checks
   (`release-bump.sh`, `release-check-version.sh`, `release-check-order.sh`: no stable after its
   own pre-release, `release-notes.sh`: curated notes of a version,
