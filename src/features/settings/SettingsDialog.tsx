@@ -678,7 +678,17 @@ function UpdatesGroup() {
   );
 }
 
-function SectionContent({ section, version, shown }: { section: SectionId; version: string | null; shown: boolean }) {
+function SectionContent({
+  section,
+  version,
+  shown,
+  focusHeading,
+}: {
+  section: SectionId;
+  version: string | null;
+  shown: boolean;
+  focusHeading: boolean;
+}) {
   const settings = useSettings((s) => s.settings);
   const update = useSettings((s) => s.update);
   switch (section) {
@@ -741,7 +751,7 @@ function SectionContent({ section, version, shown }: { section: SectionId; versi
     case "fonts":
       return <FontsSection />;
     case "backupTools":
-      return <BackupToolsSection shown={shown} />;
+      return <BackupToolsSection shown={shown} focusHeading={focusHeading} />;
     case "keymap":
       return <KeymapSection />;
   }
@@ -753,7 +763,7 @@ function SectionContent({ section, version, shown }: { section: SectionId; versi
  * the right. Valid changes are saved through the settings store at once (the font family
  * and numbers on Enter or blur; the interface size zooms the window at once).
  */
-export function SettingsDialog({ onClose }: { onClose: () => void }) {
+export function SettingsDialog({ onClose, initialSection }: { onClose: () => void; initialSection?: SectionId }) {
   const dialogRef = useRef<HTMLDivElement>(null);
   // Tab stays inside, even after a press on the background; the hidden sections stay
   // mounted (their drafts survive a switch) and are skipped.
@@ -761,14 +771,15 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
   useModalFocus(dialogRef, undefined, onClose);
   const error = useSettings((s) => s.error);
   const [version, setVersion] = useState<string | null>(null);
-  const [section, setSection] = useState<SectionId>("general");
+  const [section, setSection] = useState<SectionId>(initialSection ?? "general");
   const closeRef = useRef<HTMLButtonElement>(null);
   const domId = useId();
   const tabId = (s: SectionId) => `${domId}-tab-${s}`;
   const panelId = (s: SectionId) => `${domId}-panel-${s}`;
 
   useEffect(() => {
-    closeRef.current?.focus();
+    // Opened on a section: that section's own heading takes the focus (it does, when shown).
+    if (!initialSection) closeRef.current?.focus();
     let live = true;
     ipc
       .appVersion()
@@ -854,7 +865,7 @@ export function SettingsDialog({ onClose }: { onClose: () => void }) {
               hidden={section !== s}
               className="flex min-h-0 min-w-0 flex-1 flex-col gap-6 overflow-y-auto px-6 py-5"
             >
-              <SectionContent section={s} version={version} shown={section === s} />
+              <SectionContent section={s} version={version} shown={section === s} focusHeading={s === initialSection} />
             </div>
           ))}
         </div>

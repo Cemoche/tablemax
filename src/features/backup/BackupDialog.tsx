@@ -327,7 +327,7 @@ export function BackupDialog({ workspace, onClose }: Props) {
                           className={smallButton}
                           onClick={() => {
                             onClose();
-                            useChrome.getState().requestSettings();
+                            useChrome.getState().requestSettings("backupTools");
                           }}
                         >
                           {S.openSettings}
